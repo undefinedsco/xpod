@@ -39,7 +39,7 @@ describe('single-binary Task SDK', () => {
         (async () => {
           const sdk = await new PiAgentRuntimeDriver().loadPiSdk();
           if (typeof sdk.createAgentSession !== 'function') throw new Error('SDK factory missing');
-          console.log(JSON.stringify({ compiledLoader: true }));
+          console.log(JSON.stringify({ compiledLoader: true, sdkVersion: sdk.VERSION }));
         })().catch(error => { console.error(error); process.exitCode = 1; });
       `, { loader: 'ts', format: 'cjs', target: 'node22' });
       fs.mkdirSync(path.join(stageRoot, 'dist'));
@@ -57,7 +57,7 @@ describe('single-binary Task SDK', () => {
       execFileSync('bun', ['build', '--compile', entry, '--outfile', binary], { timeout: 60_000, stdio: 'pipe' });
       const output = execFileSync(binary, [], { cwd: temporary, encoding: 'utf8', timeout: 30_000,
         env: { ...process.env, XPOD_BUN_SINGLE_CACHE_DIR: path.join(temporary, 'cache'), NODE_PATH: '' } });
-      expect(JSON.parse(output.trim())).toEqual({ compiledLoader: true });
+      expect(JSON.parse(output.trim())).toEqual({ compiledLoader: true, sdkVersion: '1.7.0' });
     } finally {
       fs.rmSync(temporary, { recursive: true, force: true });
     }
@@ -87,7 +87,7 @@ describe('single-binary Task SDK', () => {
         const sdk = await import(pathToFileURL(path.join(stagedRoot, 'dist/index.js')));
         // V01: report the version the staged artifact actually loaded, not just the manifest pin.
         const sdkVersion = sdk.VERSION ?? sdk.default?.VERSION;
-        if (sdkVersion !== '1.6.0') {
+        if (sdkVersion !== '1.7.0') {
           throw new Error('Staged SDK version mismatch: ' + sdkVersion);
         }
         const cwd = path.join(root, 'workspace');
@@ -118,7 +118,7 @@ describe('single-binary Task SDK', () => {
         console.log(JSON.stringify({ imported: true, sessionCreated: true, isolated: true,
           sdkVersion }));
       `], { cwd: stageRoot, encoding: 'utf8', timeout: 30_000, env: { ...process.env, NODE_PATH: '' } });
-      expect(JSON.parse(output.trim())).toEqual({ imported: true, sessionCreated: true, isolated: true, sdkVersion: '1.6.0' });
+      expect(JSON.parse(output.trim())).toEqual({ imported: true, sessionCreated: true, isolated: true, sdkVersion: '1.7.0' });
     } finally {
       fs.rmSync(stageRoot, { recursive: true, force: true });
     }
