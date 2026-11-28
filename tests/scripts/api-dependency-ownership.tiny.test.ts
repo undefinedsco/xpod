@@ -136,7 +136,7 @@ describe('API declaration ownership proposal, not installer proof',()=>{
  });
 });
 
-it('locks the current Pi SDK at 1.6.0 in both application manifests and the API runtime graph', () => {
+it('locks the current Pi SDK at 1.7.0 in both application manifests and the API runtime graph', () => {
   const sdk = '@earendil-works/pi-coding-agent';
   const manifestPaths = ['package.json', 'packages/xpod-api/package.json'] as const;
   const liveLock = JSONC.parse(readFileSync('bun.lock', 'utf8'));
@@ -145,11 +145,11 @@ it('locks the current Pi SDK at 1.6.0 in both application manifests and the API 
     const prior = current(file);
     const { '@mariozechner/pi-coding-agent': historicalPi, ...unchanged } = prior.dependencies;
     expect(historicalPi).toBe('^0.55.1');
-    expect(live.dependencies).toEqual({ ...unchanged, [sdk]: '1.6.0' });
+    expect(live.dependencies).toEqual({ ...unchanged, [sdk]: '1.7.0' });
     const workspace = file === 'package.json' ? '' : 'packages/xpod-api';
     expect(liveLock.workspaces[workspace].dependencies).toEqual(live.dependencies);
   }
   for (const pkg of [sdk, '@earendil-works/pi-ai', '@earendil-works/pi-agent-core']) {
-    expect(liveLock.packages[pkg][0]).toBe(pkg + '@1.6.0');
+    expect(liveLock.packages[pkg][0]).toBe(pkg + '@1.7.0');
   }
 });
