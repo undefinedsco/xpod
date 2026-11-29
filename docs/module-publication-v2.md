@@ -54,7 +54,7 @@
 | 模块产物契约 v1、`ModuleStore` 下载校验、`module-catalog.ts` | 保留，安装端权威 |
 | 平台原生文件检查（`physical-module-native.ts`）、安装验收脚本 | 保留，接入新流程 |
 | 各模块 producer（`api-module-producer.py` 等） | 保留构建部分；去掉“源码归档进包”和与逐文件登记相关的输出 |
-| `independent-publication.yml`、`independent-publication-wave.yml`、发布组中央准入 | 新流程通过后删除 |
+| `independent-publication.yml`、`independent-publication-wave.yml`、发布组中央准入 | 入口已删除（2026-11-29，新流程首发 run 46221518632 通过回读与安装验收后）；发布组准入库代码仍被服务准入共享，见 `retire-source-registration.md` |
 | `scripts/lib/independent-admission/` 中只服务模块发布的部分 | 删除；同时被服务 RC 使用的部分保留，逐项核对后再动 |
 | 冻结的历史快照（`consumer-execution-*-snapshot.json` 等） | 不改写；只在确认没有服务路径读取后整体删除 |
 

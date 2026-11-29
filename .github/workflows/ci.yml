@@ -4,36 +4,21 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: 'Explicit route: publication control, or the manual session diagnostic'
+        description: 'Manual diagnostic route'
         required: true
         type: choice
-        options: [independent-publication, session-diagnostic, session-matrix-diagnostic, desktop-launch-diagnostic]
+        options: [session-diagnostic, session-matrix-diagnostic, desktop-launch-diagnostic]
       diagnostic_image:
         description: 'Session diagnostic only: immutable repo@sha256 app image'
         required: false
         type: string
-      source_sha:
-        description: 'independent-publication only: reviewed immutable staging source SHA'
-        required: false
-        type: string
-      producer_coordinates:
-        description: 'independent-publication only: complete immutable product selector request'
-        required: false
-        type: string
-      mode:
-        description: 'independent-publication only: prepare evidence, or publish after all gates'
-        required: false
-        type: choice
-        options: [prepare, publish]
-        default: prepare
   push:
     branches: [main, staging]
   pull_request:
     branches: [main, staging]
 
 concurrency:
-  # The diagnostic gets its OWN queue so it can run beside PR CI without sharing
-  # (or blocking) the independent-publication control lock. Legacy stays as-is.
+  # Each diagnostic gets its OWN queue so it can run beside PR CI.
   group: >-
     ${{
       github.event_name == 'workflow_dispatch' && inputs.operation == 'desktop-launch-diagnostic'
@@ -42,8 +27,7 @@ concurrency:
         && format('session-matrix-diagnostic-{0}', github.ref))
         || (github.event_name == 'workflow_dispatch' && inputs.operation == 'session-diagnostic'
         && format('session-diagnostic-{0}', github.ref))
-        || (github.event_name == 'workflow_dispatch' && 'independent-publication-control'
-            || format('ci-{0}', github.ref))
+        || format('ci-{0}', github.ref)
     }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
@@ -798,55 +782,6 @@ jobs:
 
       - name: Full integration tests
         run: bun run test:integration:full
-
-  publication-control:
-    # The independent-publication route validation is meaningful ONLY for its own
-    # operation. Narrowing the guard keeps that route's semantics intact while
-    # letting the manual session diagnostic dispatch without failing here.
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'independent-publication' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Validate dedicated staging publication control route
-        env:
-          CONTROL_EVENT: ${{ github.event_name }}
-          CONTROL_REF: ${{ github.ref }}
-          CONTROL_OPERATION: ${{ inputs.operation }}
-          CONTROL_SOURCE_SHA: ${{ inputs.source_sha }}
-          CONTROL_MODE: ${{ inputs.mode }}
-          CONTROL_COORDINATES: ${{ inputs.producer_coordinates }}
-        run: node scripts/lib/publication-control-input.cjs
-
-  independent-publication:
-    name: independent-publication
-    needs: publication-control
-    # The dispatch INPUTS became optional at the UI level only so the diagnostic
-    # route is not forced to supply publication-only fields. This guard therefore
-    # re-asserts them strictly: without a real source SHA and selector the route
-    # must NOT run. The publication validator below re-checks the same values.
-    if: >-
-      ${{ github.event_name == 'workflow_dispatch'
-          && github.ref == 'refs/heads/staging'
-          && inputs.operation == 'independent-publication'
-          && (inputs.mode == 'prepare' || inputs.mode == 'publish')
-          && inputs.source_sha != ''
-          && inputs.producer_coordinates != '' }}
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/independent-publication.yml
-    with:
-      source_sha: ${{ inputs.source_sha }}
-      producer_coordinates: ${{ inputs.producer_coordinates }}
-      mode: ${{ inputs.mode }}
-    secrets:
-      NPM_TOKEN: ${{ inputs.mode == 'publish' && secrets.NPM_TOKEN || '' }}
 
   session-diagnostic:
     name: ${{ inputs.operation }} (manual, NOT release acceptance)

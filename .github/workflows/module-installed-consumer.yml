@@ -6,8 +6,6 @@ on:
     branches: [staging, main]
     paths:
       - '.github/workflows/module-installed-consumer.yml'
-      - '.github/workflows/independent-archive-consumer.yml'
-      - '.github/workflows/independent-registry-consumer.yml'
       - 'scripts/prepare-module-consumer-plan.ts'
       - 'scripts/api-module-consumer.py'
       - 'scripts/css-module-consumer.py'
