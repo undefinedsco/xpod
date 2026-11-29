@@ -105,10 +105,10 @@ export async function verifyPublished(tarballs: string[], out: string, expected:
     try {
       writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'audit', private: true }));
       const install = spawnSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', ...installs], { cwd: project, encoding: 'utf8' });
-      if (install.status !== 0) failures.push(`npm install of published versions failed: ${install.stderr.slice(0, 600)}`);
+      if (install.status !== 0) failures.push(`npm install of published versions failed: ${install.error?.message ?? install.stderr.slice(0, 600)}`);
       else {
         const audit = spawnSync('npm', ['audit', 'signatures'], { cwd: project, encoding: 'utf8' });
-        if (audit.status !== 0) failures.push(`npm audit signatures failed: ${(audit.stdout + audit.stderr).slice(0, 600)}`);
+        if (audit.status !== 0) failures.push(`npm audit signatures failed: ${audit.error?.message ?? (audit.stdout + audit.stderr).slice(0, 600)}`);
       }
     } finally {
       rmSync(project, { recursive: true, force: true });
