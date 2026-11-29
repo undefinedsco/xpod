@@ -21,30 +21,6 @@ it('rejects PR heads, malformed identifiers and oversized requests before any tr
   expect(() => parseIndependentPublicationRequest(' '.repeat(4097))).toThrow('budget');
 });
 
-it('keeps the publication workflow separate from service RC and defaults to preparation', () => {
-  const workflow = JSON.parse(execFileSync(process.execPath, ['-e',
-    'console.log(JSON.stringify(Bun.YAML.parse(require("node:fs").readFileSync(process.argv[1],"utf8"))))',
-    '.github/workflows/independent-publication.yml'], { encoding: 'utf8' }));
-  expect(Object.keys(workflow.on)).toEqual(['workflow_call', 'workflow_dispatch']);
-  expect(Object.keys(workflow.on.workflow_call.inputs)).toEqual(['source_sha', 'producer_coordinates', 'mode']);
-  expect(workflow.on.workflow_call.secrets).toEqual({ NPM_TOKEN: { required: false } });
-  expect(workflow.jobs.publication.needs).toBe('control');
-  expect(workflow.jobs['consumer-matrix'].needs).toBe('control');
-  expect(workflow.on.workflow_dispatch.inputs.mode.default).toBe('prepare');
-  expect(workflow.permissions).toEqual({ contents: 'read', actions: 'read' });
-  expect(workflow.concurrency['cancel-in-progress']).toBe(false);
-  const job = workflow.jobs.publication;
-  expect(job.if).toContain("github.ref == 'refs/heads/staging'");
-  const steps = job.steps as any[];
-  const ancestry = steps.findIndex(step => step.run?.includes('git merge-base --is-ancestor'));
-  const install = steps.findIndex(step => step.run === 'bun install --frozen-lockfile');
-  const execute = steps.findIndex(step => step.run?.includes('bun scripts/run-independent-publication.ts'));
-  expect(ancestry >= 0).toBe(true); expect(install > ancestry).toBe(true);
-  expect(execute > install).toBe(true);
-  expect(steps[execute].env.NPM_TOKEN).toContain("inputs.mode == 'publish'");
-});
-
-
 it('grouped entry accepts only live in-process capabilities, never serialized passed reports', async () => {
   const fake: any = { schemaVersion: 2, products: [{ artifact: { status: 'verified' }, source: { status: 'verified' } }] };
   expect(() => parseIndependentPublicationRequest(JSON.stringify(fake))).toThrow();
@@ -105,27 +81,6 @@ it('matching-host registry consumer route derives native runners and shared arti
   expect('mutationAllowed' in darwin).toBe(false);
 });
 
-it('registry consumer reusable workflow defaults to prepare, fixes names and never receives publish credentials', () => {
-  const workflow = JSON.parse(execFileSync(process.execPath, ['-e',
-    'console.log(JSON.stringify(Bun.YAML.parse(require("node:fs").readFileSync(process.argv[1],"utf8"))))',
-    '.github/workflows/independent-registry-consumer.yml'], { encoding: 'utf8' }));
-  expect(Object.keys(workflow.on)).toEqual(['workflow_call']);
-  expect(workflow.on.workflow_call.inputs.mode.default).toBe('prepare');
-  expect(workflow.on.workflow_call.inputs.runner).toBeUndefined();
-  expect(workflow.on.workflow_call.inputs.profile).toBeUndefined();
-  expect(workflow.permissions).toEqual({ contents: 'read', actions: 'read' });
-  expect(workflow.jobs.consume.name).toBe('registry-consumer-${{ inputs.module }}-${{ inputs.target }}');
-  expect(workflow.jobs.consume['runs-on']).toBe('${{ needs.resolve.outputs.runner }}');
-  expect(workflow.jobs.consume.if).toContain("inputs.mode == 'publish'");
-  expect(workflow.jobs.consume['timeout-minutes']).toBe("${{ inputs.module == 'afs' && fromJSON(needs.resolve.outputs.afs_job_minutes) || 45 }}");
-  const command = workflow.jobs.consume.steps.find((row: any) => row.name === 'Run fixed registry-installed product consumer');
-  expect(command.run).toBe('bun scripts/run-independent-publication.ts');
-  expect(command.env.INDEPENDENT_PUBLICATION_PHASE).toBe('registry-consumer');
-  expect(JSON.stringify(workflow).includes('NPM_TOKEN')).toBe(false);
-  expect(workflow.jobs.consume.steps.find((row: any) => row.id === 'upload').with.name).toBe('${{ needs.resolve.outputs.artifact_name }}');
-});
-
-
 it('actual parent supervision leaves observer output fresh and preserves its own native supervision', async () => {
   const fs = require('node:fs') as typeof import('node:fs');
   const path = require('node:path') as typeof import('node:path');
@@ -153,68 +108,3 @@ console.log('owned observer child closed');`);
   } finally { fs.rmSync(root, { recursive:true, force:true }); }
 }, 10000);
 
-
-it('archive preconsumer has distinct fixed artifact/job/transport and shares supervised producer', () => {
-  const selectors = { schemaVersion: 2, sourceSha: coordinate.sourceSha, products: [
-    { ...coordinate, schemaVersion: undefined, module: 'client' },
-  ] };
-  const pre = resolveRegistryConsumerRoute(JSON.stringify(selectors), 'client', 'portable', { runId: 12, runAttempt: 2 }, 'prepublish');
-  const post = resolveRegistryConsumerRoute(JSON.stringify(selectors), 'client', 'portable', { runId: 12, runAttempt: 2 });
-  expect(pre.runner).toBe(post.runner);
-  expect(pre.artifactName).toBe('xpod-archive-consumer-client-portable-' + coordinate.sourceSha + '-12-2');
-  expect(pre.artifactName === post.artifactName).toBe(false);
-  expect(productConsumerStage('prepublish')).toBe('prepublish');
-  expect(() => productConsumerStage('verified')).toThrow('Fixed consumer stage');
-  const workflow = JSON.parse(execFileSync(process.execPath, ['-e',
-    'console.log(JSON.stringify(Bun.YAML.parse(require("node:fs").readFileSync(process.argv[1],"utf8"))))',
-    '.github/workflows/independent-archive-consumer.yml'], { encoding: 'utf8' }));
-  expect(workflow.jobs.consume.name).toBe('archive-consumer-${{ inputs.module }}-${{ inputs.target }}');
-  const step = workflow.jobs.consume.steps.find((value: { name?: string }) => value.name === 'Run fixed archive-installed product consumer');
-  expect(step.env.PRODUCT_CONSUMER_STAGE).toBe('prepublish');
-  expect(step.env.INDEPENDENT_PUBLICATION_PHASE).toBe('registry-consumer');
-  expect(Object.keys(step.env).includes('NPM_TOKEN')).toBe(false);
-  expect(workflow.jobs.consume.steps.find((value: { id?: string }) => value.id === 'upload').with.path)
-    .toBe('.test-data/independent-archive-consumer/');
-});
-
-
-it('main workflow preserves14 dependency waves and isolates registry credentials to candidate/tag writers', () => {
-  const read = (file: string) => JSON.parse(execFileSync(process.execPath, ['-e',
-    'console.log(JSON.stringify(Bun.YAML.parse(require("node:fs").readFileSync(process.argv[1],"utf8"))))', file], { encoding: 'utf8' }));
-  const main = read('.github/workflows/independent-publication.yml');
-  for (let wave = 1; wave <= 14; wave++) {
-    const id = 'wave-' + String(wave).padStart(2, '0');
-    expect(main.jobs[id].needs).toBe(wave === 1 ? 'archive' : 'wave-' + String(wave - 1).padStart(2, '0'));
-    expect(main.jobs[id].uses).toBe('./.github/workflows/independent-publication-wave.yml');
-    expect(main.jobs[id].with.wave).toBe(String(wave).padStart(2, '0'));
-  }
-  expect(main.jobs.archive.name).toBe('pre-${{ matrix.module }}-${{ matrix.target }}');
-  expect(main.jobs.promotion.needs).toBe('wave-14');
-  expect(main.jobs.promotion['timeout-minutes']).toBe(135);
-  const wave = read('.github/workflows/independent-publication-wave.yml');
-  expect(wave.jobs.registry.name).toBe('registry-${{ matrix.module }}-${{ matrix.target }}');
-  expect(wave.jobs.registry.needs).toEqual(['plan', 'stage']);
-  expect(wave.jobs.stage.strategy['max-parallel']).toBe(1);
-  expect(wave.jobs.stage['timeout-minutes']).toBe(120);
-  expect(wave.jobs.plan.steps.some((step: { env?: Record<string, unknown> }) => step.env && 'NPM_TOKEN' in step.env)).toBe(false);
-  expect(wave.jobs.registry.secrets).toBe(undefined);
-});
-
-
-it('reviewed phase workflow command/install/upload windows exactly match the executable planner policies', async () => {
-  const { publicationPhaseTimePolicy } = await import('../../scripts/lib/independent-admission/publication-executor');
-  for (const phase of ['stage', 'promotion'] as const) {
-    const file = phase === 'stage' ? 'independent-publication-wave.yml' : 'independent-publication.yml';
-    const workflow = JSON.parse(execFileSync(process.execPath, ['-e',
-      'console.log(JSON.stringify(Bun.YAML.parse(require("node:fs").readFileSync(process.argv[1],"utf8"))))',
-      '.github/workflows/' + file], { encoding: 'utf8' }));
-    const job = workflow.jobs[phase];
-    const command = phase === 'stage' ? 'Stage admitted family candidates without promotion' : 'Reobserve complete cohort and authorize single-use promotion';
-    const upload = phase === 'stage' ? 'Upload family stage originals' : 'Upload final admission and promotion originals';
-    const policy = publicationPhaseTimePolicy[phase];
-    expect(job['timeout-minutes']).toBe(policy.jobMinutes);
-    expect(job.steps.find((step: { name?: string }) => step.name === command)['timeout-minutes']).toBe(policy.executionMinutes);
-    expect(job.steps.find((step: { name?: string }) => step.name === upload)['timeout-minutes']).toBe(policy.uploadMinutes);
-    expect(job.steps.find((step: { name?: string }) => step.name === 'Install reviewed publication toolchain')['timeout-minutes']).toBe(policy.installationMinutes);
-  }
-});

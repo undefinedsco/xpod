@@ -91,7 +91,4 @@ test('Bun consumer contracts live in the Bun runner directory and are actually d
 test('PR contract executes the shared-budget workflow checks without installing or running mounted profiles', () => {
   const contracts = workflow.slice(workflow.indexOf('  contracts:'), workflow.indexOf('  select:'));
   assert.match(contracts, /bun test tests\/bun\/independent-consumer-workflow-budget.test.ts/);
-  for (const name of ['independent-archive-consumer.yml', 'independent-registry-consumer.yml']) {
-    assert.ok(workflow.includes("- '.github/workflows/" + name + "'"));
-  }
 });

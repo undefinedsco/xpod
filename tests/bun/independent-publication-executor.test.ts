@@ -299,12 +299,6 @@ test('phase planners refuse work outside the real command windows instead of app
 });
 
 
-test('actual runtime workflow-window guard reads both reviewed literal command limits', () => {
-  for (const phase of ['stage', 'promotion'] as const)
-    expect(() => assertReviewedPublicationPhaseTimeWindow(process.execPath, phase)).not.toThrow();
-});
-
-
 test('actual preparation time consumes the command window and cannot use the enclosing job slack', () => {
   expect(() => assertPublicationCommandTimeRemaining(20 * 60_000, 80 * 60_000, 100 * 60_000)).not.toThrow();
   expect(() => assertPublicationCommandTimeRemaining(21 * 60_000, 80 * 60_000, 100 * 60_000)).toThrow('actual command time remaining');

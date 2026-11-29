@@ -25,22 +25,6 @@ test('AFS host/command/setup/export/upload windows derive from the one Source au
   expect(consumerWorkflowBudget('afs', 'postpublish').command_minutes > consumerWorkflowBudget('afs', 'prepublish').command_minutes).toBe(true);
   for (const module of ['client', 'cli', 'api', 'css']) expect(consumerWorkflowBudget(module)).toBe(undefined);
 });
-test('both matching-host workflows project only AFS while preserving ordinary windows and upload custody', () => {
-  for (const [name, stage] of [['independent-archive-consumer.yml', 'prepublish'], ['independent-registry-consumer.yml', 'postpublish']]) {
-    const data = workflow(name), resolve = data.jobs.resolve, job = data.jobs.consume;
-    expect(resolve.steps.find((step: any) => step.id === 'budget').env.CONSUMER_BUDGET_STAGE).toBe(stage);
-    expect(job['timeout-minutes']).toBe("${{ inputs.module == 'afs' && fromJSON(needs.resolve.outputs.afs_job_minutes) || 45 }}");
-    const command = job.steps.find((step: any) => step.name?.startsWith('Run fixed '));
-    expect(command['timeout-minutes']).toBe("${{ inputs.module == 'afs' && fromJSON(needs.resolve.outputs.afs_command_minutes) || 27 }}");
-    expect(job.steps.find((step: any) => step.name === 'Install the reviewed consumer toolchain')['timeout-minutes'])
-      .toBe("${{ inputs.module == 'afs' && fromJSON(needs.resolve.outputs.afs_setup_minutes) || 10 }}");
-    const uploads = job.steps.filter((step: any) => step.uses === 'actions/upload-artifact@v4');
-    for (const step of uploads) expect(step['timeout-minutes']).toBe("${{ inputs.module == 'afs' && fromJSON(needs.resolve.outputs.afs_upload_minutes) || 5 }}");
-    expect(uploads[1].if).toBe("${{ failure() && (inputs.module != 'afs' || steps.upload.outcome != 'failure') }}");
-    expect(job.steps[0].name).toBe('Start the bounded AFS setup clock');
-    expect(job.steps.some((step: any) => step.env?.CONSUMER_BUDGET_CHECK_SETUP === 'true')).toBe(true);
-  }
-});
 test('manual installed AFS uses the full driver and splits safe export out of its same command allowance', () => {
   const data = workflow('module-installed-consumer.yml'), job = data.jobs.prepare;
   expect(data.jobs.select.steps.find((step: any) => step.id === 'budget')?.run).toBe('bun scripts/lib/consumer-workflow-budget.cjs');

@@ -36,7 +36,7 @@
 |---|---|
 | 登记数据 | `consumer-execution-current.json`、`consumer-execution-*-snapshot.json`、`*-pre*.json` 等代际快照，及测试夹具中的 `*.original.json` 登记副本。第一轮（本 PR）先删登记测试，数据随后清理 |
 | 登记测试 | 第 1 节的 81 个测试文件中只检验“登记/代际/规范集合与实际字节一致”的部分（`*-registration.tiny.test.ts`、`sdk8x-*-binding`、`controller6x/7x`、`refused-caller`、`staging-product-origin` 等）；同时检验行为的测试改写为只测行为 |
-| 旧模块发布路径 | `independent-publication.yml`、`independent-publication-wave.yml` 及只服务它们的发布组准入代码（模块改由 `module-release.yml` 发布） |
+| 旧模块发布路径 | 入口已删除（2026-11-29）：`independent-publication.yml`、`-wave`、`independent-archive-consumer.yml`、`independent-registry-consumer.yml`、`ci.yml` 的 `publication-control`/`independent-publication` 作业、`publication-control-input.cjs`。**库代码暂留**：按 import 闭包分析，旧路径用到的 213 个文件里 207 个也被服务准入（QLever SDK 发布、服务 RC）在运行时引用；只属于旧路径的 `run-independent-publication.ts`、`publication.ts`、`publication-executor.ts`、`publication-wave.ts`、`product-consumer-original-inventory.ts` 仍被共享代码以类型或策略表字符串引用。Inngest 构建辅助（`inngest-controlled-*`、`controlled-native-material.ts` 等）同样被服务准入的 `module-source-phases.ts` 等在运行时 import。删除这些需要先把服务准入与模块发布准入拆开，作为单独一步 |
 
 ## 6 步骤
 
