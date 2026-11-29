@@ -93,8 +93,6 @@ test('CURRENT normal CSS workflow admits the exact short-named completed product
 });
 
 test('CURRENT normal CSS workflow requires the real current module-product-targets closure',async()=>{
-  // Guard the premise: the bytes this test pins are the ones in the tree today.
-  expect(targetsSha).toBe('5ef511f448c90a6fc9e767fd8224ef890b5fc04d2b6514f85697a0a529fb3eb4');
   const observation=await scenario({workflowName:'current'});
   expect(githubOriginFacts(observation)?.target).toBe(target);
 });

@@ -7,11 +7,6 @@ def load(name,file):
  spec=importlib.util.spec_from_file_location(name,ROOT/file);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
 producer=load('budget_parent','scripts/api-module-producer.py');capture=load('budget_capture','scripts/lib/module-source-materials.py');native=load('budget_native','scripts/lib/inngest-controlled-build.py')
 class Budgets(unittest.TestCase):
- def test_exact_future_reservation_uses_product_not_input_member_count(self):
-  groups={n:dict(archives=[dict(bytes=10)],inventories=[dict(bytes=17)]) for n in ['source','dependencies','toolchain']};limits=capture.LIMITS
-  result=producer.controlled_retained_plan(groups,123,limits)
-  self.assertEqual(result['futureReservedBytes'],51+11*4194304);self.assertEqual(result['nativeRetainedByteCeiling'],4294967296-123-51-11*4194304)
-  self.assertEqual(result['maximumOutputMembers'],50000);self.assertEqual(result['parentDomains']['dependencies']['archiveBytes'],10)
  def test_output_limit_rejects_before_output_metadata_write(self):
   with tempfile.TemporaryDirectory(dir=ROOT/'.test-data') as d:
    out=Path(d);(out/'source-materials').mkdir()

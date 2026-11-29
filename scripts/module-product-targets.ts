@@ -1,6 +1,5 @@
 /** Producer capabilities projected from the canonical installation target catalog. */
 import { MODULE_TARGETS, modulePackageName } from '../packages/xpod-cli/src/module-catalog';
-import inngestPins from '../packages/xpod-api/scripts/inngest-input-pins.json';
 
 /** Native CI routing only; this does not declare any product/native source available. */
 export function moduleProductRunner(platform: string, arch: string): string {
@@ -29,8 +28,9 @@ export function productTargets(module: string) {
   return MODULE_TARGETS.map(({ platform, arch }) => {
     const target = `${platform}-${arch}`;
     const runner = moduleProductRunner(platform, arch);
-    // CSS currently has one actual native producer; a supported layout is not a native source.
-    const nativeSourceAvailable = module === 'api' ? Object.prototype.hasOwnProperty.call(inngestPins.assets, target) : target === 'darwin-arm64';
+    // The API carries no separately produced native (Inngest is an optional download);
+    // CSS currently has one actual native producer, and a supported layout is not a native source.
+    const nativeSourceAvailable = module === 'api' || target === 'darwin-arm64';
     return { ...(module === 'css' ? {nativeProducer:cssNativeProducer(target)} : {}), target, platform, arch, runner, name: modulePackageName(module, platform, arch)!, nativeSourceAvailable,
       status: nativeSourceAvailable ? 'production-declared-unverified' : 'pending-native-source',
       ...(nativeSourceAvailable ? {} : { reason: 'No current same-source native producer declared; no product archive or acceptance inferred' }) };
