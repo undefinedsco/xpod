@@ -88,4 +88,13 @@ describe('module release workflow', () => {
     expect(jobs.publish.steps.map(step => step.run ?? '').join('\n')).toContain('--provenance --access public --tag next');
     expect(jobs.promote.if).toContain('inputs.promote');
   });
+
+  it('names the tarball artifact once per run so a rerun job finds what the build produced', () => {
+    const names = Object.values(workflow.jobs as Record<string, { steps: { uses?: string; with?: { name?: string } }[] }>)
+      .flatMap(job => job.steps.filter(step => /actions\/(upload|download)-artifact/u.test(step.uses ?? '')).map(step => step.with?.name ?? ''))
+      .filter(name => !name.includes('-reports-'));
+    expect(names.length).toBeGreaterThan(1);
+    expect(new Set(names).size).toBe(1);
+    expect(names[0].includes('run_attempt')).toBe(false);
+  });
 });
