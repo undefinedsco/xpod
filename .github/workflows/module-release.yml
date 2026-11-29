@@ -4,6 +4,9 @@ name: Module release
 # package, install and start it, publish with npm provenance to `next`, read it back
 # from the registry, then optionally promote to `latest` and tag `<module>-v<version>`.
 # `check` mode stops after the install check and never publishes.
+#
+# Each module has its own build and check jobs; publish, read-back and promotion take
+# every tarball the module's build produced, so they are the same for all modules.
 on:
   workflow_dispatch:
     inputs:
@@ -11,7 +14,7 @@ on:
         description: Module to release
         required: true
         type: choice
-        options: [cli]
+        options: [cli, api]
       mode:
         description: check builds and verifies only; publish also publishes to next
         required: true
@@ -33,11 +36,9 @@ permissions:
 
 jobs:
   build:
+    if: ${{ inputs.module == 'cli' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    outputs:
-      cli_version: ${{ steps.versions.outputs.cli }}
-      client_version: ${{ steps.versions.outputs.client }}
     steps:
       - name: Require staging
         run: test "$GITHUB_REF" = refs/heads/staging || { echo "::error::module releases build only from staging"; exit 1; }
@@ -59,7 +60,6 @@ jobs:
       # The stamp step reads and writes tarballs with the repository's tar library.
       - run: bun install --frozen-lockfile
       - name: Collect tarballs
-        id: versions
         run: |
           set -euo pipefail
           mkdir -p dist/module-release
@@ -68,15 +68,11 @@ jobs:
           for role in cli client; do
             bun scripts/module-release/stamp-repository.ts ".test-data/cli-publication-preparation/$role.tgz" "dist/module-release/$role.tgz" --directory "packages/xpod-$role"
           done
-          for role in cli client; do
-            version="$(tar -xzOf "dist/module-release/$role.tgz" package/package.json | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).version)')"
-            echo "$role=$version" >> "$GITHUB_OUTPUT"
-          done
       - uses: actions/upload-artifact@v4
         with:
           # One name per run: a rerun of a later job reads the tarballs the build job
           # of an earlier attempt produced, and a full rerun replaces them.
-          name: module-release-${{ inputs.module }}-${{ github.sha }}-${{ github.run_id }}
+          name: module-release-cli-packages-${{ github.sha }}-${{ github.run_id }}
           path: dist/module-release/
           if-no-files-found: error
           overwrite: true
@@ -98,7 +94,7 @@ jobs:
           node-version: 22
       - uses: actions/download-artifact@v4
         with:
-          name: module-release-${{ inputs.module }}-${{ github.sha }}-${{ github.run_id }}
+          name: module-release-cli-packages-${{ github.sha }}-${{ github.run_id }}
           path: dist/module-release
       - name: Package checks
         run: |
@@ -110,14 +106,89 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: module-release-${{ inputs.module }}-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          name: module-release-cli-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+
+  api-targets:
+    if: ${{ inputs.module == 'api' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - name: Require staging
+        run: test "$GITHUB_REF" = refs/heads/staging || { echo "::error::module releases build only from staging"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - id: targets
+        run: bun -e 'const {productTargets}=await import("./scripts/module-product-targets.ts");console.log("matrix="+JSON.stringify({include:productTargets("api").filter(row=>row.nativeSourceAvailable).map(({target,runner})=>({target,runner}))}));' >> "$GITHUB_OUTPUT"
+
+  # Each platform package is built, checked and installed on its own native runner.
+  api-build:
+    needs: api-targets
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.api-targets.outputs.matrix) }}
+    name: api-build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.21.1
+      - name: Produce the API platform package
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$GITHUB_WORKSPACE/.test-data"
+          root="$GITHUB_WORKSPACE/.test-data/api-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ matrix.target }}"
+          echo "API_PRODUCT_ROOT=$root" >> "$GITHUB_ENV"
+          python3 scripts/api-module-producer.py --target "${{ matrix.target }}" --out "$root" --workspace-recipe api-ui-root-minimal-v2
+      # The producer installs only the API workspaces; the release scripts need the root ones.
+      - run: bun install --frozen-lockfile
+      - name: Stamp, check and install with the CLI it ships for
+        run: |
+          set -euo pipefail
+          mkdir -p dist/module-release dist/cli
+          tarball="dist/module-release/api-${{ matrix.target }}.tgz"
+          bun scripts/module-release/stamp-repository.ts "$API_PRODUCT_ROOT/product.tgz" "$tarball" --directory packages/xpod-api --publishable
+          bun scripts/module-release/check-package.ts "$tarball" --module api --target "${{ matrix.target }}" --out reports/package
+          # The API installs through the CLI of the same source, which must already be on the registry.
+          for role in cli client; do
+            version="$(node -p "require('./packages/xpod-$role/package.json').version")"
+            npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null || { echo "::error::@undefineds.co/xpod-$role@$version is not on the registry; release the CLI first"; exit 1; }
+            mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
+          done
+          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package "$tarball" --runtimes bun,node --out reports/install
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-release-api-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-api-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: reports/
 
   publish:
-    needs: [build, check]
-    if: ${{ inputs.mode == 'publish' }}
+    needs: [check, api-build]
+    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || needs.api-build.result == 'success') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     # id-token signs the npm provenance statement; only this job holds it and the token.
     permissions:
       contents: read
@@ -131,14 +202,14 @@ jobs:
           registry-url: https://registry.npmjs.org
       - uses: actions/download-artifact@v4
         with:
-          name: module-release-${{ inputs.module }}-${{ github.sha }}-${{ github.run_id }}
+          pattern: module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}
+          merge-multiple: true
           path: dist/module-release
       # Client first: the CLI depends on the exact client version.
       - name: Publish to next with provenance
         run: |
           set -euo pipefail
-          for role in client cli; do
-            tarball="dist/module-release/$role.tgz"
+          for tarball in $(ls dist/module-release/client.tgz 2>/dev/null; ls dist/module-release/*.tgz | grep -v '/client\.tgz$'); do
             name="$(tar -xzOf "$tarball" package/package.json | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).name)')"
             version="$(tar -xzOf "$tarball" package/package.json | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).version)')"
             local_integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w0)"
@@ -153,7 +224,8 @@ jobs:
           done
 
   verify:
-    needs: [build, publish]
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -169,38 +241,93 @@ jobs:
           node-version: 22
       - uses: actions/download-artifact@v4
         with:
-          name: module-release-${{ inputs.module }}-${{ github.sha }}-${{ github.run_id }}
+          pattern: module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}
+          merge-multiple: true
           path: dist/module-release
       - name: Read back from the registry
         env:
           EXPECTED_REPOSITORY: ${{ github.repository }}
           EXPECTED_SHA: ${{ github.sha }}
           EXPECTED_RUN: ${{ github.run_id }}
-        run: bun scripts/module-release/verify-published.ts dist/module-release/client.tgz dist/module-release/cli.tgz --out dist/registry
+        run: bun scripts/module-release/verify-published.ts dist/module-release/*.tgz --out dist/registry
       - name: Install the registry copies and start under Bun and Node
+        if: ${{ inputs.module == 'cli' }}
         run: bun scripts/module-release/install-check.ts --cli dist/registry/cli.tgz --client dist/registry/client.tgz --runtimes bun,node --out reports/registry-install
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.module == 'api' }}
+        with:
+          name: module-release-registry-copies-${{ github.sha }}-${{ github.run_id }}
+          path: dist/registry/
+          if-no-files-found: error
+          overwrite: true
+
+  api-registry-install:
+    needs: [api-targets, verify]
+    if: ${{ !cancelled() && inputs.module == 'api' && needs.verify.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.api-targets.outputs.matrix) }}
+    name: api-registry-install (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.21.1
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-release-registry-copies-${{ github.sha }}-${{ github.run_id }}
+          path: dist/registry
+      - name: Install the registry copy and start under Bun and Node
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cli
+          for role in cli client; do
+            version="$(node -p "require('./packages/xpod-$role/package.json').version")"
+            npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null
+            mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
+          done
+          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package "dist/registry/api-${{ matrix.target }}.tgz" --runtimes bun,node --out reports/registry-install
 
   promote:
-    needs: [build, verify]
-    if: ${{ inputs.mode == 'publish' && inputs.promote }}
+    needs: [verify, api-registry-install]
+    if: ${{ !cancelled() && inputs.mode == 'publish' && inputs.promote && needs.verify.result == 'success' && (inputs.module == 'cli' || needs.api-registry-install.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     env:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      CLI_VERSION: ${{ needs.build.outputs.cli_version }}
-      CLIENT_VERSION: ${{ needs.build.outputs.client_version }}
       GH_TOKEN: ${{ github.token }}
+      MODULE: ${{ inputs.module }}
     steps:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-      - name: Move latest
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}
+          merge-multiple: true
+          path: dist/module-release
+      - name: Move latest and tag the released commit
         run: |
           set -euo pipefail
-          npm dist-tag add "@undefineds.co/xpod-client@$CLIENT_VERSION" latest
-          npm dist-tag add "@undefineds.co/xpod-cli@$CLI_VERSION" latest
-      - name: Tag the released commit
-        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/cli-v$CLI_VERSION" -f sha="$GITHUB_SHA"
+          tag_version=""
+          for tarball in dist/module-release/*.tgz; do
+            manifest="$(tar -xzOf "$tarball" package/package.json)"
+            name="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).name)' "$manifest")"
+            version="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).version)' "$manifest")"
+            npm dist-tag add "$name@$version" latest
+            # The module tag carries the version of the module's own package.
+            case "$(basename "$tarball")" in client.tgz) ;; *) tag_version="$version" ;; esac
+          done
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$MODULE-v$tag_version" -f sha="$GITHUB_SHA"

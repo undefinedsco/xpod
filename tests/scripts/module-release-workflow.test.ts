@@ -89,12 +89,32 @@ describe('module release workflow', () => {
     expect(jobs.promote.if).toContain('inputs.promote');
   });
 
-  it('names the tarball artifact once per run so a rerun job finds what the build produced', () => {
-    const names = Object.values(workflow.jobs as Record<string, { steps: { uses?: string; with?: { name?: string } }[] }>)
-      .flatMap(job => job.steps.filter(step => /actions\/(upload|download)-artifact/u.test(step.uses ?? '')).map(step => step.with?.name ?? ''))
+  it('names package artifacts once per run so a rerun job finds what the build produced', () => {
+    type Step = { uses?: string; with?: { name?: string; pattern?: string } };
+    const steps = Object.values(workflow.jobs as Record<string, { steps: Step[] }>).flatMap(job => job.steps)
+      .filter(step => /actions\/(upload|download)-artifact/u.test(step.uses ?? ''))
+      .map(step => step.with?.name ?? step.with?.pattern ?? '')
       .filter(name => !name.includes('-reports-'));
-    expect(names.length).toBeGreaterThan(1);
-    expect(new Set(names).size).toBe(1);
-    expect(names[0].includes('run_attempt')).toBe(false);
+    expect(steps.length).toBeGreaterThan(4);
+    for (const name of steps) {
+      expect(name.includes('run_attempt')).toBe(false);
+      expect(name.endsWith('-${{ github.sha }}-${{ github.run_id }}')).toBe(true);
+    }
+    // The module-independent jobs read every package artifact of the module by one pattern.
+    for (const job of ['publish', 'verify', 'promote']) {
+      const download = (workflow.jobs[job].steps as Step[]).find(step => step.uses?.startsWith('actions/download-artifact'));
+      expect(download?.with?.pattern).toBe('module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}');
+    }
+  });
+
+  it('builds each API platform package on its own runner from staging and publishes it as a public package', () => {
+    const api = workflow.jobs['api-build'] as { 'runs-on': string; steps: { run?: string }[] };
+    expect(api['runs-on']).toBe('${{ matrix.runner }}');
+    expect(workflow.jobs['api-targets'].steps[0].run).toContain('refs/heads/staging');
+    const commands = api.steps.map(step => step.run ?? '').join('\n');
+    expect(commands).toContain('scripts/api-module-producer.py');
+    expect(commands).toContain('--directory packages/xpod-api --publishable');
+    expect(commands).toContain('check-package.ts "$tarball" --module api --target');
+    expect(commands).toContain('install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api');
   });
 });
