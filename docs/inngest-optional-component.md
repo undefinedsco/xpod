@@ -30,8 +30,8 @@
 
 | 步骤 | 内容 | 状态 |
 |---|---|---|
-| 1 | 运行时按需下载与校验（本文第 2 节） | 本 PR |
-| 2 | API 模块不再依赖 `inngest-cli`：去掉 `packages/xpod-api` 依赖、API 产出里的 Inngest 源码受控构建（`inngest-controlled-build.py` 等）、消费者探针里的 Inngest 安装字节校验，以及桌面 API 能力里的对应部分 | 待做 |
+| 1 | 运行时按需下载与校验（本文第 2 节） | #249 |
+| 2 | API 模块不再依赖 `inngest-cli`：去掉 `packages/xpod-api` 依赖、API 产出里的 Inngest 源码受控构建（`inngest-controlled-build.py` 等）、消费者探针里的 Inngest 安装字节校验，以及桌面 API 能力里的对应部分。旧模块发布路径的准入代码仍引用这些辅助文件，随旧路径一起删除 | 本 PR |
 | 3 | 根包的 `inngest-cli` 依赖与 `trustedDependencies` 改为只服务开发与集成测试，或改用本组件；它的 postinstall 下载是 `bun install` 卡住的已知原因 | 待做 |
 | 4 | 更新 `docs/RELEASE.md`、`docs/bun-runtime-distribution.md` 中内嵌 `inngest-cli` 的段落 | 随第 2 步 |
 | 5 | 收敛进统一的扩展安装器与发现（[`xpod-extension-todo.md`](xpod-extension-todo.md)）；`InngestComponent` 是过渡实现 | 待设计 |

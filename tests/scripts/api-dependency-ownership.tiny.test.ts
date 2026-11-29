@@ -145,6 +145,8 @@ it('locks the current Pi SDK at 1.7.0 in both application manifests and the API 
     const prior = current(file);
     const { '@mariozechner/pi-coding-agent': historicalPi, ...unchanged } = prior.dependencies;
     expect(historicalPi).toBe('^0.55.1');
+    // The API no longer ships inngest-cli: local spawn mode downloads it on first use.
+    if (file === 'packages/xpod-api/package.json') delete unchanged['inngest-cli'];
     expect(live.dependencies).toEqual({ ...unchanged, [sdk]: '1.7.0' });
     const workspace = file === 'package.json' ? '' : 'packages/xpod-api';
     expect(liveLock.workspaces[workspace].dependencies).toEqual(live.dependencies);

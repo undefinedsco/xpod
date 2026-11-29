@@ -18,7 +18,9 @@ test('normal phase plan includes real shared build prerequisites, API-owned UI b
   const result = JSON.parse(python(`rows=m.phase_plan(repo,base/'out','0.0.0-preview.1','darwin-arm64');print(json.dumps(rows))`));
   const names = result.map((row: [string, string[]]) => row[0]);
   expect(names.indexOf('shared-packages') < names.indexOf('api-build')).toBe(true);
-  expect(names.indexOf('native-inputs') < names.indexOf('native-material')).toBe(true);
+  // Inngest is an optional runtime download: no native input or material phase.
+  expect(names).not.toContain('native-inputs');
+  expect(names).not.toContain('native-material');
   expect(names.indexOf('notices') < names.indexOf('pack')).toBe(true);
   expect(result.find((row: [string]) => row[0] === 'stage')[1].slice(-2)).toEqual(['preview', '0.0.0-preview.1']);
   expect(result.flat().join(' ')).not.toContain('build:ui');
@@ -41,11 +43,10 @@ test('PR event head and actual merge checkout remain distinct immutable fields',
 `);
 });
 
-test('read token is scoped to official native preparation, never normal install/build/pack', () => {
+test('read tokens never reach any producer phase', () => {
   python(`env={'GH_TOKEN':'test-secret','GITHUB_TOKEN':'another-secret','PATH':'unchanged'}
-for phase in ['install','shared-packages','api-build','pack']:
+for phase in ['install','shared-packages','api-build','stage','notices','pack']:
  value=m.phase_environment(env,phase);assert value=={'PATH':'unchanged'}
-assert m.phase_environment(env,'native-inputs')=={'PATH':'unchanged','GH_TOKEN':'test-secret'}
 assert env['GH_TOKEN']=='test-secret'
 `);
 });
@@ -67,26 +68,22 @@ with tempfile.TemporaryDirectory(dir=base) as directory:
 `);
 });
 
-test('receipt facts reject missing materials, source substitution and native/terms drift without fabricating clearance', () => {
+test('receipt facts reject missing materials, source substitution and terms drift without fabricating clearance', () => {
   python(`with tempfile.TemporaryDirectory(dir=base) as directory:
  out=pathlib.Path(directory);stage=out/'stage';stage.mkdir();archive=out/'product.tgz';archive.write_bytes(b'tiny contract bytes, not a product archive')
  packed={'archive':str(archive),'sha256':m.sha_file(archive),'integrity':'sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode(),'members':1}
  declaration={'name':'@undefineds.co/xpod-api-darwin-arm64','cliApiVersion':1};version='0.0.0-preview.1';source='a'*40
- records={'package.json':{'name':declaration['name'],'version':version,'private':True,'xpodModule':{'id':'api','platform':'darwin','arch':'arm64','cliApiVersion':1}},'provenance/source-inventory.json':{'sourceAuthority':{'sourceCommit':source,'dirty':False}},'provenance/release-status.json':{'sourceAuthority':{'sourceCommit':source,'dirty':False}},'provenance/publication.json':{'mode':'preview','version':version,'sourceCommit':None},'provenance/terms/index.json':{'status':'original-material-collection','legalClearance':False,'missingNamedOriginalTerms':[{'name':'missing-original','version':'1.0.0'}]},'provenance/native/inngest/index.json':{'platform':'darwin','arch':'arm64','legalClearance':False}}
+ records={'package.json':{'name':declaration['name'],'version':version,'private':True,'xpodModule':{'id':'api','platform':'darwin','arch':'arm64','cliApiVersion':1}},'provenance/source-inventory.json':{'sourceAuthority':{'sourceCommit':source,'dirty':False}},'provenance/release-status.json':{'sourceAuthority':{'sourceCommit':source,'dirty':False}},'provenance/publication.json':{'mode':'preview','version':version,'sourceCommit':None},'provenance/terms/index.json':{'status':'original-material-collection','legalClearance':False,'missingNamedOriginalTerms':[{'name':'missing-original','version':'1.0.0'}]}}
  for name,value in records.items():
   p=stage/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps(value))
  value=m.collect_facts(out,packed,source,version,declaration,'darwin-arm64');assert value['missingNamedOriginalTerms']==[{'name':'missing-original','version':'1.0.0'}]
  for target in ['darwin-arm64','darwin-x64','linux-arm64','linux-x64']:
   platform,arch=target.split('-');decl=dict(declaration,name='@undefineds.co/xpod-api-'+target)
   product=dict(records['package.json'],name=decl['name'],xpodModule=dict(records['package.json']['xpodModule'],platform=platform,arch=arch))
-  (stage/'package.json').write_text(json.dumps(product));(stage/'provenance/native/inngest/index.json').write_text(json.dumps({'platform':platform,'arch':arch,'legalClearance':False}))
+  (stage/'package.json').write_text(json.dumps(product))
   m.collect_facts(out,packed,source,version,decl,target)
-  (stage/'provenance/native/inngest/index.json').write_text(json.dumps({'platform':platform,'arch':'wrong','legalClearance':False}))
-  try:m.collect_facts(out,packed,source,version,decl,target)
-  except ValueError:pass
-  else:raise AssertionError('different native target accepted')
- for name in ['package.json','provenance/native/inngest/index.json']:(stage/name).write_text(json.dumps(records[name]))
- for name,delta in [('provenance/release-status.json',{'sourceAuthority':{'sourceCommit':'b'*40,'dirty':False}}),('provenance/native/inngest/index.json',{'platform':'linux'}),('provenance/terms/index.json',{'legalClearance':True})]:
+ (stage/'package.json').write_text(json.dumps(records['package.json']))
+ for name,delta in [('provenance/release-status.json',{'sourceAuthority':{'sourceCommit':'b'*40,'dirty':False}}),('provenance/terms/index.json',{'legalClearance':True})]:
   p=stage/name;original=p.read_bytes();p.write_text(json.dumps(dict(records[name],**delta)))
   try:m.collect_facts(out,packed,source,version,declaration,'darwin-arm64')
   except ValueError:pass
@@ -132,10 +129,9 @@ test('workflow keeps pilot preview permissions, triggers and separate failed dia
   expect(source).not.toContain('workflow_call');
 });
 
-test('one API phase plan passes each declared target to the official native input producer', () => {
+test('every declared target runs the same phase names with no Inngest phase', () => {
   const rows = JSON.parse(python(`targets=['darwin-arm64','darwin-x64','linux-arm64','linux-x64'];print(json.dumps([m.phase_plan(repo,base/'out','0.0.0-preview.1',target) for target in targets]))`));
-  for (const [index, target] of ['darwin-arm64','darwin-x64','linux-arm64','linux-x64'].entries()) {
-    const native = rows[index].find((row: [string, string[]]) => row[0] === 'native-inputs')[1];
-    expect(native[native.indexOf('--target') + 1]).toBe(target);
-  }
+  const names = rows.map((plan: [string][]) => plan.map(row => row[0]));
+  for (const plan of names) expect(plan).toEqual(names[0]);
+  expect(/inngest/iu.test(rows.flat(3).join(" "))).toBe(false);
 });
