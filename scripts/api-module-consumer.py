@@ -22,7 +22,6 @@ def load(name, filename):
 
 lifecycle = load('xpod_module_consumer', 'module-consumer.py')
 probes = load('xpod_api_consumer_probes', 'api-consumer-probes.py')
-inngest = load('xpod_inngest_runtime_probe', 'inngest-runtime-probe.py')
 require = lifecycle.require
 
 
@@ -38,8 +37,7 @@ def validate(plan):
         sourceInventory='package/provenance/source-inventory.json',
         releaseStatus='package/provenance/release-status.json',
         publication='package/provenance/publication.json',
-        termsIndex='package/provenance/terms/index.json',
-        nativeIndex='package/provenance/native/inngest/index.json')
+        termsIndex='package/provenance/terms/index.json')
     return lifecycle.validate_consumer_plan(plan, dict(
         id='api', projectionKind='api-product-input-projection',
         projectionFlags=['actualCheckoutVerified', 'exactAttemptAdmitted', 'collectorExecuted', 'published', 'releaseQualified'],
@@ -54,27 +52,16 @@ def validate(plan):
 class Runner(lifecycle.ModuleConsumerRunner):
     module_id = 'api'
     driver_path = __file__
-    additional_drivers = [pathlib.Path(probes.__file__),pathlib.Path(inngest.__file__),pathlib.Path(inngest.__file__).with_name('inngest-runtime-policy.json'),inngest.controlled_policy_file()]
-
-    def total_deadline_seconds(self):
-        return super().total_deadline_seconds()+inngest.additional_seconds()
-
-    def command_timeout_seconds(self, label):
-        fixed={runtime+'-'+role for runtime in inngest.POLICY['profiles'] for role in ['inngest-version','inngest-loader']}
-        return min(super().command_timeout_seconds(label),inngest.POLICY['commandSeconds']) if label in fixed else super().command_timeout_seconds(label)
+    additional_drivers = [pathlib.Path(probes.__file__)]
 
     def verify_installed(self, runtime, package_root, installed_package):
         require(installed_package['xpodModule']['id'] == 'api', 'installed API module id differs')
-        declaration = self.checked['target']
-        native_index = inngest.bounded_json(package_root / 'provenance/native/inngest/index.json')
-        expected, expected_size = inngest.installed_binary_expectation(native_index, declaration['target'])
-        actual = package_root / 'node_modules/inngest-cli/bin/inngest'
-        require(expected == lifecycle.digest(actual) and (expected_size is None or expected_size == actual.stat().st_size), 'Inngest actual installed bytes differ')
+        # Inngest is an optional download, never part of the product.
+        require(not (package_root / 'node_modules/inngest-cli').exists(), 'API product must not carry inngest-cli')
         return dict(nativeTargetVerification=lifecycle.targets.native_files(package_root, installed_package,
-            self.checked['target']['target'], self.plan['bun'], ['node_modules/inngest-cli/bin/inngest'], self.module_id))
+            self.checked['target']['target'], self.plan['bun'], [], self.module_id))
 
     def exercise_service(self, runtime, cli, env, cycle, data, package_root, installed_package):
-        inngest.capture(self,runtime,cli,env,cycle,package_root,installed_package)
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]

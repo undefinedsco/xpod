@@ -32,13 +32,6 @@ class TestSnapshot(unittest.TestCase):
                 name=b'/usr/lib/libSystem.B.dylib\0';size=(24+len(name)+7)//8*8
                 body=bytearray(32+size);body[:4]=b'\xcf\xfa\xed\xfe';struct.pack_into('<I',body,4,cpu);struct.pack_into('<II',body,16,1,size);struct.pack_into('<III',body,32,0xc,size,24);body[56:56+len(name)]=name;p.write_bytes(body);p.chmod(0o755)
                 value=probe.snapshot(p,hashlib.sha256(body).hexdigest(),target,lambda:None);self.assertEqual(value['loader']['libraries'],['/usr/lib/libSystem.B.dylib'])
-    def test_fixed_new_commands_cannot_inherit_caller_long_timeout(self):
-        spec=importlib.util.spec_from_file_location('api_driver',ROOT/'scripts/api-module-consumer.py');driver=importlib.util.module_from_spec(spec);spec.loader.exec_module(driver)
-        runner=driver.Runner.__new__(driver.Runner);runner.plan={'timeoutSeconds':600}
-        self.assertEqual(runner.total_deadline_seconds(),720)
-        self.assertEqual(runner.command_timeout_seconds('node-inngest-version'),30)
-        self.assertEqual(runner.command_timeout_seconds('bun-inngest-loader'),30)
-        self.assertEqual(runner.command_timeout_seconds('node-api-service'),600)
     def test_explicit_schema2_selector_uses_the_single_policy_without_granting_authority(self):
         import json
         policy=json.loads(probe.controlled_policy_file().read_text());sha='a'*64

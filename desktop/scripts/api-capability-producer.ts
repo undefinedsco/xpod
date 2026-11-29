@@ -6,8 +6,8 @@
  *
  *   1. `prepareApiCapability()` runs ONCE, before any version rewrite, and drives
  *      the ONE existing producer in `scripts/api-module-producer.py` (which runs
- *      the normal `packages/xpod-api` entrypoints: build, controlled Inngest
- *      original materials, native-material, notices, `stage`, `pack`). Only
+ *      the normal `packages/xpod-api` entrypoints: build, notices, `stage`,
+ *      `pack`; Inngest is an optional runtime download, not built here). Only
  *      `packPhysicalModule()` writes `xpodModule`. The result is written to a
  *      canonical derived path keyed by the source SHA.
  *
@@ -50,7 +50,6 @@ export interface PrepareApiCapabilityOptions {
   repoRoot: string
   /** Defaults to the canonical `<repo>/.test-data/api-capability-<sourceSha>`. */
   outputDir?: string
-  sourceKind?: 'xpod-controlled-inngest-build-v1'
   workspaceRecipe?: 'global-v1' | 'api-ui-root-minimal-v2'
   /** Test seam: replaces the producer child process. Never used in production. */
   runProducer?: (request: LocalProducerRequest) => ProducerRun
@@ -61,7 +60,6 @@ interface LocalProducerRequest {
   output: string
   target: string
   identity: { kind: 'local-desktop-build'; actualCheckoutSha: string }
-  sourceKind: string
   workspaceRecipe: string
 }
 
@@ -71,7 +69,6 @@ interface ProducerRun {
   stderr?: string
 }
 
-const CONTROLLED_SOURCE_KIND = 'xpod-controlled-inngest-build-v1'
 const DEFAULT_WORKSPACE_RECIPE = 'api-ui-root-minimal-v2'
 const VERSION = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?$/u
 
@@ -101,7 +98,6 @@ export function prepareApiCapability(options: PrepareApiCapabilityOptions): Prep
     target: `${process.platform}-${process.arch}`,
     // The producer re-reads HEAD and refuses a dirty tree; this cannot be forged.
     identity: { kind: 'local-desktop-build', actualCheckoutSha: sourceSha },
-    sourceKind: options.sourceKind ?? CONTROLLED_SOURCE_KIND,
     workspaceRecipe: options.workspaceRecipe ?? DEFAULT_WORKSPACE_RECIPE,
   }
   const run = options.runProducer ?? runLocalProducer
@@ -170,13 +166,7 @@ function runLocalProducer(request: LocalProducerRequest): ProducerRun {
 const CANONICAL_PHASES = new Set([
   'install-selection', 'install', 'postinstall', 'declarations', 'install-graph',
   'shared-packages', 'dependency-state',
-  'api-build', 'native-inputs', 'stage', 'native-material', 'notices', 'pack',
-  'pack-result', 'notice-verifier-acquire', 'inngest-controlled-acquire',
-  'inngest-controlled-prepare', 'inngest-controlled-go-version',
-  'inngest-controlled-node-version', 'inngest-controlled-pnpm-version',
-  'inngest-controlled-ui-install', 'inngest-controlled-inputs',
-  'inngest-controlled-ui-build', 'inngest-controlled-ui-materialize',
-  'inngest-controlled-go-build', 'inngest-controlled-finalize',
+  'api-build', 'stage', 'notices', 'pack', 'pack-result', 'notice-verifier-acquire',
 ])
 
 /** The producer's ONLY fixed failure shape for an unclosed phase. */
