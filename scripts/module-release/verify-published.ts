@@ -31,10 +31,32 @@ function packageIdentity(tarball: string): { name: string; version: string } {
   return { name: manifest.name, version: manifest.version };
 }
 
-async function json(url: string): Promise<any> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-  if (!response.ok) throw new Error(`${url} answered ${response.status}`);
-  return response.json();
+/**
+ * A first publish reaches the registry's version endpoint, its packument and its
+ * attestations at different times; 404 and 5xx right after publishing are
+ * propagation, so they are retried until the wait is spent.
+ */
+export async function waitForRegistry<T>(read: () => Promise<Response>, parse: (response: Response) => Promise<T>,
+  { waitMs = 10 * 60_000, firstDelayMs = 5_000, sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms)) } = {}): Promise<T> {
+  const deadline = Date.now() + waitMs;
+  for (let delay = firstDelayMs; ; delay = Math.min(delay * 2, 60_000)) {
+    let reason: string;
+    try {
+      const response = await read();
+      if (response.ok) return await parse(response);
+      if (response.status !== 404 && response.status < 500) throw new Error(`${response.url} answered ${response.status}`);
+      reason = `answered ${response.status}`;
+    } catch (error) {
+      if (error instanceof Error && / answered 4\d\d$/u.test(error.message)) throw error;
+      reason = error instanceof Error ? error.message : String(error);
+    }
+    if (Date.now() + delay > deadline) throw new Error(`registry not ready after ${Math.round(waitMs / 1000)}s: ${reason}`);
+    await sleep(delay);
+  }
+}
+
+function json(url: string): Promise<any> {
+  return waitForRegistry(() => fetch(url, { signal: AbortSignal.timeout(30_000) }), response => response.json());
 }
 
 /** The SLSA provenance statement must bind this package digest to this repo, branch, commit and run. */
@@ -62,6 +84,9 @@ export async function verifyPublished(tarballs: string[], out: string, expected:
     const local = readFileSync(tarball);
     const integrity = `sha512-${createHash('sha512').update(local).digest('base64')}`;
     const metadata = await json(`${REGISTRY}/${name.replace('/', '%2f')}/${version}`);
+    // npm install resolves through the abbreviated packument, which can lag the version endpoint.
+    await waitForRegistry(() => fetch(`${REGISTRY}/${name.replace('/', '%2f')}`, { headers: { accept: 'application/vnd.npm.install-v1+json' }, signal: AbortSignal.timeout(30_000) }),
+      async response => { if (!(await response.json()).versions?.[version]) throw new Error(`packument lacks ${version}`); });
     if (metadata.dist?.integrity !== integrity) { failures.push(`${name}@${version}: registry integrity differs from the built tarball`); continue; }
     const remote = Buffer.from(await (await fetch(metadata.dist.tarball, { signal: AbortSignal.timeout(120_000) })).arrayBuffer());
     if (!remote.equals(local)) { failures.push(`${name}@${version}: registry tarball bytes differ`); continue; }
@@ -80,10 +105,10 @@ export async function verifyPublished(tarballs: string[], out: string, expected:
     try {
       writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'audit', private: true }));
       const install = spawnSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', ...installs], { cwd: project, encoding: 'utf8' });
-      if (install.status !== 0) failures.push(`npm install of published versions failed: ${install.stderr.slice(0, 600)}`);
+      if (install.status !== 0) failures.push(`npm install of published versions failed: ${install.error?.message ?? install.stderr.slice(0, 600)}`);
       else {
         const audit = spawnSync('npm', ['audit', 'signatures'], { cwd: project, encoding: 'utf8' });
-        if (audit.status !== 0) failures.push(`npm audit signatures failed: ${(audit.stdout + audit.stderr).slice(0, 600)}`);
+        if (audit.status !== 0) failures.push(`npm audit signatures failed: ${audit.error?.message ?? (audit.stdout + audit.stderr).slice(0, 600)}`);
       }
     } finally {
       rmSync(project, { recursive: true, force: true });

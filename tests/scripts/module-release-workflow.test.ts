@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { parse } from 'yaml';
-import { provenanceProblems } from '../../scripts/module-release/verify-published';
+import { provenanceProblems, waitForRegistry } from '../../scripts/module-release/verify-published';
 
 const root = path.resolve(import.meta.dir, '../..');
 const workflow = parse(readFileSync(path.join(root, '.github/workflows/module-release.yml'), 'utf8'));
@@ -39,6 +39,33 @@ describe('module release provenance read-back', () => {
   });
 });
 
+describe('module release registry wait', () => {
+  const responses = (...statuses: number[]) => {
+    const queue = [...statuses];
+    return async () => new Response(JSON.stringify({ ok: true }), { status: queue.shift() ?? 200 });
+  };
+  const fast = { waitMs: 60_000, firstDelayMs: 1, sleep: async () => {} };
+
+  it('retries the 404 and 5xx of a first publish until the registry answers', async () => {
+    expect(await waitForRegistry(responses(404, 503, 404, 200), response => response.json(), fast)).toEqual({ ok: true });
+  });
+
+  it('fails at once on other client errors and after the wait on lasting propagation', async () => {
+    let error: unknown;
+    await waitForRegistry(responses(403), response => response.json(), fast).catch(caught => { error = caught; });
+    expect(String(error)).toContain('answered 403');
+    error = undefined;
+    await waitForRegistry(async () => new Response('', { status: 404 }), response => response.json(), { ...fast, waitMs: 0 }).catch(caught => { error = caught; });
+    expect(String(error)).toContain('registry not ready');
+  });
+
+  it('retries while the parsed answer is not ready yet', async () => {
+    let reads = 0;
+    const value = await waitForRegistry(async () => new Response('{}'), async () => { reads += 1; if (reads < 3) throw new Error('packument lacks 1.0.0'); return reads; }, fast);
+    expect(value).toEqual(3);
+  });
+});
+
 describe('module release workflow', () => {
   const jobs = workflow.jobs as Record<string, { permissions?: Record<string, string>; env?: Record<string, string>; if?: string; steps: { run?: string }[] }>;
 
@@ -60,5 +87,14 @@ describe('module release workflow', () => {
     expect(jobs.publish.if).toContain("inputs.mode == 'publish'");
     expect(jobs.publish.steps.map(step => step.run ?? '').join('\n')).toContain('--provenance --access public --tag next');
     expect(jobs.promote.if).toContain('inputs.promote');
+  });
+
+  it('names the tarball artifact once per run so a rerun job finds what the build produced', () => {
+    const names = Object.values(workflow.jobs as Record<string, { steps: { uses?: string; with?: { name?: string } }[] }>)
+      .flatMap(job => job.steps.filter(step => /actions\/(upload|download)-artifact/u.test(step.uses ?? '')).map(step => step.with?.name ?? ''))
+      .filter(name => !name.includes('-reports-'));
+    expect(names.length).toBeGreaterThan(1);
+    expect(new Set(names).size).toBe(1);
+    expect(names[0].includes('run_attempt')).toBe(false);
   });
 });
