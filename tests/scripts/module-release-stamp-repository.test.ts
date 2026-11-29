@@ -35,4 +35,15 @@ describe('module release repository stamp', () => {
     const input = pack({ name: '@undefineds.co/xpod-cli', version: '1.0.0', repository: 'https://github.com/someone/fork' });
     await expect(stampRepository(input, path.join(path.dirname(input), 'out.tgz'), 'packages/xpod-cli')).rejects.toThrow('already names a different repository');
   });
+
+  it('clears private only when the release asks for a publishable package', async () => {
+    const input = pack({ name: '@undefineds.co/xpod-api-linux-x64', version: '1.0.0', private: true });
+    const kept = path.join(path.dirname(input), 'kept.tgz');
+    const publishable = path.join(path.dirname(input), 'publishable.tgz');
+    await stampRepository(input, kept, 'packages/xpod-api');
+    await stampRepository(input, publishable, 'packages/xpod-api', { publishable: true });
+    expect(JSON.parse(read(kept, 'package/package.json')).private).toBe(true);
+    expect(JSON.parse(read(publishable, 'package/package.json')).private).toBe(false);
+    expect(read(publishable, 'package/bin/tool')).toBe('#!/bin/sh\necho ok\n');
+  });
 });

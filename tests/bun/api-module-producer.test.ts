@@ -43,6 +43,18 @@ test('PR event head and actual merge checkout remain distinct immutable fields',
 `);
 });
 
+test('the module release workflow may produce the API, other workflows may not', () => {
+  python(`with tempfile.TemporaryDirectory(dir=base) as directory:
+ p=pathlib.Path(directory)/'event.json';p.write_text(json.dumps({}))
+ env={'GITHUB_REPOSITORY':'undefinedsco/xpod','GITHUB_SHA':'a'*40,'GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_EVENT_PATH':str(p),'GITHUB_RUN_ID':'42','GITHUB_RUN_ATTEMPT':'1','GITHUB_WORKFLOW_SHA':'c'*40}
+ for workflow in ['.github/workflows/api-module-product.yml','.github/workflows/module-release.yml']:
+  value=m.context(dict(env,GITHUB_WORKFLOW_REF='undefinedsco/xpod/'+workflow+'@refs/heads/staging'),{'sha':'a'*40,'status':''});assert value['workflowPath']==workflow
+ try:m.context(dict(env,GITHUB_WORKFLOW_REF='undefinedsco/xpod/.github/workflows/ci.yml@refs/heads/staging'),{'sha':'a'*40,'status':''})
+ except ValueError:pass
+ else:raise AssertionError('other workflow accepted')
+`);
+});
+
 test('read tokens never reach any producer phase', () => {
   python(`env={'GH_TOKEN':'test-secret','GITHUB_TOKEN':'another-secret','PATH':'unchanged'}
 for phase in ['install','shared-packages','api-build','stage','notices','pack']:

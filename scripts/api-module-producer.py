@@ -22,7 +22,8 @@ FRESH_BYTES = 8 * 1024**3
 FLOOR_BYTES = 2 * 1024**3
 ARCHIVE_LIMIT = 512 * 1024**2
 REPOSITORY = 'undefinedsco/xpod'
-WORKFLOW = '.github/workflows/api-module-product.yml'
+# The preview product workflow, and the module release that builds what it publishes.
+WORKFLOWS = ('.github/workflows/api-module-product.yml', '.github/workflows/module-release.yml')
 
 
 _original_deadline = None
@@ -106,14 +107,15 @@ def context(environment, source):
     if run_id < 1 or attempt < 1:
         raise ValueError('Exact run and attempt required')
     workflow_ref = environment.get('GITHUB_WORKFLOW_REF', '')
-    if not workflow_ref.startswith(REPOSITORY + '/' + WORKFLOW + '@'):
+    workflow = next((path for path in WORKFLOWS if workflow_ref.startswith(REPOSITORY + '/' + path + '@')), None)
+    if workflow is None:
         raise ValueError('Unexpected producer workflow')
     workflow_sha = environment.get('GITHUB_WORKFLOW_SHA', '')
     if len(workflow_sha) != 40 or any(c not in '0123456789abcdef' for c in workflow_sha):
         raise ValueError('Immutable workflow source missing')
-    if event_name == 'push' and (workflow_ref != REPOSITORY + '/' + WORKFLOW + '@refs/heads/staging' or workflow_sha != source['sha']):
+    if event_name == 'push' and (workflow_ref != REPOSITORY + '/' + workflow + '@refs/heads/staging' or workflow_sha != source['sha']):
         raise ValueError('Exact staging push workflow required')
-    return dict(repository=REPOSITORY, workflowPath=WORKFLOW, workflowRef=workflow_ref,
+    return dict(repository=REPOSITORY, workflowPath=workflow, workflowRef=workflow_ref,
                 workflowSha=workflow_sha, runId=run_id, runAttempt=attempt,
                 event=event_name, runHeadSha=head, githubSha=environment['GITHUB_SHA'], actualCheckoutSha=source['sha'])
 

@@ -30,7 +30,7 @@ class Contract(unittest.TestCase):
  def test_exact_staging_context(self):
   with tempfile.TemporaryDirectory(dir=ROOT/'.test-data') as temp:
    event=Path(temp)/'event.json';sha='a'*40
-   env=dict(GITHUB_REPOSITORY=api.REPOSITORY,GITHUB_SHA=sha,GITHUB_EVENT_NAME='push',GITHUB_REF='refs/heads/staging',GITHUB_EVENT_PATH=str(event),GITHUB_RUN_ID='1',GITHUB_RUN_ATTEMPT='1',GITHUB_WORKFLOW_REF=api.REPOSITORY+'/'+api.WORKFLOW+'@refs/heads/staging',GITHUB_WORKFLOW_SHA=sha)
+   env=dict(GITHUB_REPOSITORY=api.REPOSITORY,GITHUB_SHA=sha,GITHUB_EVENT_NAME='push',GITHUB_REF='refs/heads/staging',GITHUB_EVENT_PATH=str(event),GITHUB_RUN_ID='1',GITHUB_RUN_ATTEMPT='1',GITHUB_WORKFLOW_REF=api.REPOSITORY+'/'+api.WORKFLOWS[0]+'@refs/heads/staging',GITHUB_WORKFLOW_SHA=sha)
    body=dict(ref='refs/heads/staging',after=sha,deleted=False);event.write_text(json.dumps(body))
    self.assertEqual(api.context(env,dict(sha=sha,status=''))['runHeadSha'],sha)
    for key,value in [('after','b'*40),('ref','refs/heads/main'),('deleted',True)]:

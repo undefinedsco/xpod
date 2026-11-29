@@ -8,7 +8,10 @@
  * that field changes; every other file keeps its bytes and mode. The stamped tarball
  * is what the package check, install check and publish then use.
  *
- * Usage: bun scripts/module-release/stamp-repository.ts <in.tgz> <out.tgz> --directory <packages/xpod-…>
+ * `--publishable` also clears `private`: module producers pack previews as private so
+ * nothing else can publish them, and this release step is the one that does.
+ *
+ * Usage: bun scripts/module-release/stamp-repository.ts <in.tgz> <out.tgz> --directory <packages/xpod-…> [--publishable]
  */
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -17,7 +20,7 @@ import { c as createTar, t as listTar, x as extractTar } from 'tar';
 
 export const RELEASE_REPOSITORY_URL = 'git+https://github.com/undefinedsco/xpod.git';
 
-export async function stampRepository(input: string, output: string, directory: string): Promise<void> {
+export async function stampRepository(input: string, output: string, directory: string, { publishable = false } = {}): Promise<void> {
   if (!/^packages\/[a-z0-9-]+$/.test(directory)) throw new Error(`invalid package directory: ${directory}`);
   const work = mkdtempSync(path.join(tmpdir(), 'xpod-stamp-repository-'));
   try {
@@ -32,6 +35,7 @@ export async function stampRepository(input: string, output: string, directory: 
       throw new Error(`package already names a different repository: ${JSON.stringify(existing)}`);
     }
     manifest.repository = { type: 'git', url: RELEASE_REPOSITORY_URL, directory };
+    if (publishable) manifest.private = false;
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     // `portable` drops host uid/gid/uname so the archive does not depend on the runner.
     await createTar({ gzip: true, file: output, cwd: work, portable: true, noDirRecurse: true }, members);
@@ -41,10 +45,10 @@ export async function stampRepository(input: string, output: string, directory: 
 }
 
 if (import.meta.main) {
-  const [input, output, flag, directory] = process.argv.slice(2);
-  if (!input || !output || flag !== '--directory' || !directory) {
-    console.error('usage: stamp-repository.ts <in.tgz> <out.tgz> --directory <packages/xpod-…>');
+  const [input, output, flag, directory, ...rest] = process.argv.slice(2);
+  if (!input || !output || flag !== '--directory' || !directory || rest.some(arg => arg !== '--publishable')) {
+    console.error('usage: stamp-repository.ts <in.tgz> <out.tgz> --directory <packages/xpod-…> [--publishable]');
     process.exit(64);
   }
-  await stampRepository(path.resolve(input), path.resolve(output), directory);
+  await stampRepository(path.resolve(input), path.resolve(output), directory, { publishable: rest.includes('--publishable') });
 }
