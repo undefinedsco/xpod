@@ -483,12 +483,12 @@ XPOD_INNGEST_BASE_URL=...           # xpod API -> Inngest service；cloud/manage
 XPOD_API_BASE_URL=...               # 可选；覆盖 xpod 推导出的 API callback base
 XPOD_INNGEST_EVENT_KEY=...          # Inngest event key；cloud/managed 必填
 XPOD_INNGEST_SIGNING_KEY=...        # Inngest signing key；cloud/managed 必填；self-hosted start 要求偶数长度 hex
-XPOD_INNGEST_BIN=...                # local spawn 时覆盖 inngest CLI 路径
+XPOD_INNGEST_BIN=...                # local spawn 时指定 inngest 二进制；设了就不自动下载
 XPOD_INNGEST_SQLITE_DIR=...         # local spawn 的 Inngest SQLite/state 目录
 CSS_REDIS_CLIENT / REDIS_URL        # cloud spawn/cluster 可供 Inngest 使用的 Redis URL
 ```
 
-若本地显式启用了 `XPOD_INNGEST_MODE=spawn`，但 `inngest-cli` 的 native binary 因安装脚本未执行而不可用，xpod 会让 Chat 走 inline runner，`durableDelivery=false`。这只是本地开发降级；生产/cloud 应保证 `XPOD_INNGEST_BASE_URL` 指向可用的 Inngest service，并提供显式 event/signing key。
+本地 `spawn` 模式用的 Inngest 二进制是可选组件，不随 Xpod 发布：首次启用时从上游官方发布下载并按声明的 sha256 校验，装到 `<数据根>/.components/inngest/<版本>/<平台>/`（见 [`inngest-optional-component.md`](inngest-optional-component.md)）。显式设了 `XPOD_INNGEST_BIN` 时只用它、不下载。下载失败或二进制不可用时，xpod 记录告警并让 Chat 走 inline runner，`durableDelivery=false`；生产/cloud 应保证 `XPOD_INNGEST_BASE_URL` 指向可用的 Inngest service，并提供显式 event/signing key。
 
 集群模型:
 
