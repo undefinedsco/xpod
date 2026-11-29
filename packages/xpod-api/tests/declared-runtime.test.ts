@@ -33,7 +33,7 @@ test('capability manifest resolves its installed SDK instead of a different repo
 }, API_BUILD_INTEGRATION_TIMEOUT_MS);
 
 test('API native-import SDK uses declared runtime packages and their transitive closure outside the input tree', () => {
-  assert.equal(manifest.dependencies['@earendil-works/pi-coding-agent'], '1.6.0');
+  assert.equal(manifest.dependencies['@earendil-works/pi-coding-agent'], '1.7.0');
   const root = mkdtempSync(path.join(tmpdir(), 'xpod-api-input-'));
   const output = mkdtempSync(path.join(tmpdir(), 'xpod-api-output-'));
   rmSync(output, { recursive: true });
