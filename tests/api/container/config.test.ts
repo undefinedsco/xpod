@@ -265,8 +265,12 @@ describe('loadConfigFromEnv', () => {
     expect((service as any).adapters.size).toBeGreaterThan(0);
     expect((service as any).registry).toBeTruthy();
     expect(quotaService).toBeTruthy();
-    expect(quotaService.adapters.get('openai')).toHaveLength(2);
-    expect(quotaService.adapters.get('anthropic')).toHaveLength(2);
+    // OpenAI installs only its ordinary API-platform quota adapter: the bespoke
+    // ChatGPT subscription usage client is not part of this build.
+    expect(quotaService.adapters.get('openai')).toHaveLength(1);
+    // Anthropic installs only its ordinary API-platform quota adapter: the
+    // bespoke Claude subscription usage client is not part of this build.
+    expect(quotaService.adapters.get('anthropic')).toHaveLength(1);
     expect(quotaService.adapters.get('kimi')).toHaveLength(2);
   });
 

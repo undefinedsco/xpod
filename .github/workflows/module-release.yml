@@ -5,8 +5,8 @@ name: Module release
 # from the registry, then optionally promote to `latest` and tag `<module>-v<version>`.
 # `check` mode stops after the install check and never publishes.
 #
-# Each module has its own build and check jobs; publish, read-back and promotion take
-# every tarball the module's build produced, so they are the same for all modules.
+# CLI/client publication uses the build below. The API producer currently returns
+# controlled previews, so its four targets run package and installation checks only.
 on:
   workflow_dispatch:
     inputs:
@@ -16,7 +16,7 @@ on:
         type: choice
         options: [cli, api]
       mode:
-        description: check builds and verifies only; publish also publishes to next
+        description: check builds and verifies; CLI publish also publishes to next
         required: true
         type: choice
         options: [check, publish]
@@ -118,6 +118,14 @@ jobs:
     steps:
       - name: Require staging
         run: test "$GITHUB_REF" = refs/heads/staging || { echo "::error::module releases build only from staging"; exit 1; }
+      - name: Require API check mode
+        env:
+          RELEASE_MODE: ${{ inputs.mode }}
+        run: |
+          if [ "$RELEASE_MODE" != check ]; then
+            echo "::error::API publication requires verified release materials. This producer builds private previews only."
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -163,7 +171,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist/module-release dist/cli
           tarball="dist/module-release/api-${{ matrix.target }}.tgz"
-          bun scripts/module-release/stamp-repository.ts "$API_PRODUCT_ROOT/product.tgz" "$tarball" --directory packages/xpod-api --publishable
+          bun scripts/module-release/stamp-repository.ts "$API_PRODUCT_ROOT/product.tgz" "$tarball" --directory packages/xpod-api
           bun scripts/module-release/check-package.ts "$tarball" --module api --target "${{ matrix.target }}" --out reports/package
           # The API installs through the CLI of the same source, which must already be on the registry.
           for role in cli client; do
@@ -185,8 +193,8 @@ jobs:
           path: reports/
 
   publish:
-    needs: [check, api-build]
-    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || needs.api-build.result == 'success') }}
+    needs: check
+    if: ${{ !cancelled() && inputs.module == 'cli' && inputs.mode == 'publish' && needs.check.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # id-token signs the npm provenance statement; only this job holds it and the token.

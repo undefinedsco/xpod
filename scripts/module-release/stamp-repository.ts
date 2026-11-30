@@ -8,12 +8,12 @@
  * that field changes; every other file keeps its bytes and mode. The stamped tarball
  * is what the package check, install check and publish then use.
  *
- * `--publishable` also clears `private`: module producers pack previews as private so
- * nothing else can publish them, and this release step is the one that does.
+ * `--publishable` can clear `private` for other module archives. API previews stay
+ * private because repository metadata does not verify release materials.
  *
  * Usage: bun scripts/module-release/stamp-repository.ts <in.tgz> <out.tgz> --directory <packages/xpod-…> [--publishable]
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { c as createTar, t as listTar, x as extractTar } from 'tar';
@@ -22,14 +22,34 @@ export const RELEASE_REPOSITORY_URL = 'git+https://github.com/undefinedsco/xpod.
 
 export async function stampRepository(input: string, output: string, directory: string, { publishable = false } = {}): Promise<void> {
   if (!/^packages\/[a-z0-9-]+$/.test(directory)) throw new Error(`invalid package directory: ${directory}`);
-  const work = mkdtempSync(path.join(tmpdir(), 'xpod-stamp-repository-'));
+  const work = realpathSync(mkdtempSync(path.join(tmpdir(), 'xpod-stamp-repository-')));
   try {
     // Keep the original member list and order: npm packs files only, no directory entries.
-    const members: string[] = [];
-    await listTar({ file: input, onReadEntry: entry => { if (entry.type === 'File') members.push(entry.path); } });
+    const members = new Map<string, number>();
+    await listTar({ file: input, onReadEntry: entry => {
+      if (entry.type !== 'File') return;
+      if (members.has(entry.path) || typeof entry.mode !== 'number') throw new Error('Invalid module archive file entry');
+      members.set(entry.path, entry.mode & 0o777);
+    } });
+    if (!members.has('package/package.json')) throw new Error('Module archive is missing its package manifest');
     await extractTar({ file: input, cwd: work, strict: true });
+    // Extraction inherits the process umask. Restore the archived rwx modes
+    // before the filesystem is read to create the replacement archive.
+    for (const [member, mode] of members) {
+      const file = path.resolve(work, member);
+      if (!file.startsWith(work + path.sep) || realpathSync(file) !== file || !lstatSync(file).isFile()) {
+        throw new Error('Module archive file is outside the staging directory or is not regular');
+      }
+      chmodSync(file, mode);
+    }
     const manifestPath = path.join(work, 'package', 'package.json');
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+
+    if (publishable && (directory === 'packages/xpod-api' ||
+        manifest.xpodModule?.id === 'api' ||
+        (typeof manifest.name === 'string' && manifest.name.startsWith('@undefineds.co/xpod-api-')))) {
+      throw new Error('API publication requires verified release materials; repository stamping cannot make an API archive public');
+    }
     const existing = manifest.repository;
     if (existing !== undefined && JSON.stringify(existing) !== JSON.stringify({ type: 'git', url: RELEASE_REPOSITORY_URL, directory })) {
       throw new Error(`package already names a different repository: ${JSON.stringify(existing)}`);
@@ -38,7 +58,7 @@ export async function stampRepository(input: string, output: string, directory: 
     if (publishable) manifest.private = false;
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     // `portable` drops host uid/gid/uname so the archive does not depend on the runner.
-    await createTar({ gzip: true, file: output, cwd: work, portable: true, noDirRecurse: true }, members);
+    await createTar({ gzip: true, file: output, cwd: work, portable: true, noDirRecurse: true }, [...members.keys()]);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

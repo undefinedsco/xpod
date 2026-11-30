@@ -37,6 +37,7 @@ describe('ChatKitService + ACP real auth flow', () => {
       store,
       aiProvider,
       enableAgentRuntime: true,
+      acpExecutors: [ 'codebuddy' ],
       runExecutionBackend: new AcpRunExecutionBackend(),
     });
 

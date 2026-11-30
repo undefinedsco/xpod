@@ -4,12 +4,55 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {gunzipSync} from 'node:zlib';
+import * as yauzl from 'yauzl';
 import {reviewedNoticeVerifierPlan,noticeVerifierRequired} from './notice-source-attestation';
 const {parseTar}=createRequire(import.meta.url)('../workspace-package-payload.cjs');
 const SHA=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
 const need=(v:unknown,m:string)=>{if(!v)throw new Error('Notice verifier acquisition: '+m);};
 const identity=(s:any)=>[s.dev,s.ino,s.mode,s.size,s.mtimeNs,s.ctimeNs,s.nlink].join(':');
 export {noticeVerifierRequired} from './notice-source-attestation';
+
+async function readVerifierZip(archive:Buffer,member:string,expectedBytes:number,check:()=>void):Promise<Buffer>{
+ const zip=await new Promise<yauzl.ZipFile>((resolve,reject)=>{
+  yauzl.fromBuffer(archive,{lazyEntries:true,autoClose:false,validateEntrySizes:true,strictFileNames:true},(error,file)=>{
+   if(error)reject(error);else resolve(file);
+  });
+ });
+ try{
+  return await new Promise<Buffer>((resolve,reject)=>{
+   let executable:Buffer|undefined;
+   zip.on('error',reject);
+   zip.on('end',()=>{
+    if(executable)resolve(executable);else reject(new Error('Reviewed ZIP executable member missing'));
+   });
+   zip.on('entry',async entry=>{
+    try{
+     check();
+     if(entry.fileName===member){
+      need(!executable&&entry.uncompressedSize===expectedBytes&&
+       ((entry.externalFileAttributes>>>16)&0o170000)===0o100000,'unique regular ZIP executable member');
+      const stream=await new Promise<NodeJS.ReadableStream>((resolveStream,rejectStream)=>{
+       zip.openReadStream(entry,(error,body)=>error?rejectStream(error):resolveStream(body));
+      });
+      const parts:Buffer[]=[];
+      let size=0;
+      for await(const chunk of stream){
+       check();
+       if(!Buffer.isBuffer(chunk))throw new Error('Notice verifier ZIP returned non-binary data');
+       size+=chunk.length;
+       need(size<=expectedBytes,'expanded ZIP executable bound');
+       parts.push(chunk);
+      }
+      need(size===expectedBytes,'expanded ZIP executable size');
+      executable=Buffer.concat(parts,size);
+     }
+     zip.readEntry();
+    }catch(error){reject(error);}
+   });
+   zip.readEntry();
+  });
+ }finally{zip.close();}
+}
 
 function original(filename:string,maximum:number,check:()=>void):Buffer{
  check();need(path.isAbsolute(filename)&&realpathSync(filename)===filename&&!lstatSync(filename).isSymbolicLink(),'canonical original required');
@@ -27,10 +70,26 @@ export async function acquireNoticeVerifier(out:string,requestPath:string){
  const supplement=path.resolve(request.supplements[0]);const index=JSON.parse(original(path.join(supplement,'index.json'),4*1024**2,check).toString('utf8'));need(noticeVerifierRequired(index),'immutable attestation requirement missing');
  const roots:Buffer[]=[];for(const row of index.entries){const ref=row?.sourceOriginals?.attestation?.trustedRoot;if(!ref)continue;need(typeof ref.path==='string'&&!path.isAbsolute(ref.path)&&ref.path.split('/').every((x:string)=>x&&x!=='.'&&x!=='..')&&ref.bytes===plan.trustedRoot.bytes&&ref.sha256===plan.trustedRoot.sha256,'reviewed root reference');const body=original(path.join(supplement,ref.path),plan.trustedRoot.bytes,check);need(body.length===ref.bytes&&SHA(body)===ref.sha256,'reviewed root bytes');roots.push(body);}
  need(roots.length>0&&roots.every(row=>row.equals(roots[0]!)),'unique reviewed root bytes');
+ return retainNoticeVerifier(out,plan,roots[0]!,requestRaw,end,()=>need(original(requestPath,4096,check).equals(requestRaw),'parent request changed during acquisition'));
+}
+
+/** Acquire the same pinned tool from the fixed original URLs for a
+ * program-owned trusted-root original. This grants no package authority. */
+export async function acquireNoticeVerifierForRoot(out:string,root:Buffer,end:number){
+ const plan=reviewedNoticeVerifierPlan();
+ need(root.length===plan.trustedRoot.bytes&&SHA(root)===plan.trustedRoot.sha256,'reviewed root bytes');
+ const requestRaw=Buffer.from(JSON.stringify({schemaVersion:1,kind:'reviewed-notice-root-request',
+  deadlineUnixSeconds:end/1000,ceilingBytes:64*1024**2,trustedRoot:plan.trustedRoot})+'\n');
+ return retainNoticeVerifier(out,plan,root,requestRaw,end,()=>{});
+}
+
+async function retainNoticeVerifier(out:string,plan:ReturnType<typeof reviewedNoticeVerifierPlan>,root:Buffer,
+ requestRaw:Buffer,end:number,assertRequest:()=>void){
+ const check=()=>need(Number.isFinite(end)&&Date.now()<end,'parent absolute deadline');check();
 out=path.resolve(out);need(realpathSync(path.dirname(out))===path.dirname(out),'canonical owned output parent');mkdirSync(out,{mode:0o700});mkdirSync(path.join(out,'http'),{mode:0o700});
- let charged=0;const claim=(size:number)=>{check();need(Number.isSafeInteger(size)&&size>=0&&charged+size<=request.ceilingBytes,'shared retained reservation exhausted');charged+=size;};
+ let charged=0;const claim=(size:number)=>{check();need(Number.isSafeInteger(size)&&size>=0&&charged+size<=64*1024**2,'shared retained reservation exhausted');charged+=size;};
  const save=(name:string,body:Buffer)=>{if(name.startsWith('http/')&&name.endsWith('.json'))need(body.length<=512*1024,'HTTP metadata original bound');claim(body.length);const filename=path.join(out,name),fd=openSync(filename,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);try{for(let offset=0;offset<body.length;){check();const block=body.subarray(offset,offset+65536),written=writeSync(fd,block);need(written===block.length,'short original write');offset+=written;}fsyncSync(fd);}finally{closeSync(fd);}return {path:name,bytes:body.length,sha256:SHA(body)};};
- const requestRef=save('request.original.json',requestRaw),trustedRoot=save(plan.trustedRoot.path,roots[0]!);
+ const requestRef=save('request.original.json',requestRaw),trustedRoot=save(plan.trustedRoot.path,root);
  const readResponse=async(name:string,responseName:string,url:string,maximum:number)=>{
   check();const response=await fetch(url,{headers:{'User-Agent':'xpod-reviewed-notice-verifier'},signal:AbortSignal.timeout(Math.max(1,Math.floor(end-Date.now())))});
   const observation={url,status:response.status,contentType:response.headers.get('content-type'),contentLength:response.headers.get('content-length')};
@@ -53,9 +112,19 @@ out=path.resolve(out);need(realpathSync(path.dirname(out))===path.dirname(out),'
  const downloaded=await readResponse(plan.archive.path,'http/asset-response.original.json',plan.archive.url,plan.archive.bytes);need(downloaded.body.length===plan.archive.bytes&&SHA(downloaded.body)===plan.archive.sha256,'complete official archive identity');
  const archive=downloaded.reference,assetRef=downloaded.responseRef;
  const checksum=await readResponse(plan.checksums.path,'http/checksum-response.original.json',plan.checksums.url,plan.checksums.bytes);need(checksum.body.length===plan.checksums.bytes&&SHA(checksum.body)===plan.checksums.sha256,'official checksums identity');const checksums=checksum.reference;
- const raw=gunzipSync(downloaded.body,{maxOutputLength:64*1024**2});check();const entries=parseTar(raw,{expandedBytes:64*1024**2,members:10000,gnuLongNames:true}),matches=entries.filter((row:any)=>row.path===plan.archive.member);
- need(matches.length===1&&matches[0].type==='file'&&matches[0].content.length===plan.executable.bytes&&SHA(matches[0].content)===plan.executable.sha256,'reviewed archive executable member');
- const executable=save(plan.executable.path,matches[0].content);chmodSync(path.join(out,plan.executable.path),0o500);
- need(original(requestPath,4096,check).equals(requestRaw),'parent request changed during acquisition');const receipt={schemaVersion:1,kind:'reviewed-notice-attestation-verifier-originals',plan,archive,executable,trustedRoot,checksums,acquisitionOriginals:[releaseRef,release.headerRef,release.responseRef,downloaded.headerRef,assetRef,checksum.headerRef,checksum.responseRef],request:requestRef,chargedBytesBeforeReceipt:charged,authority:false};save('acquisition.original.json',Buffer.from(JSON.stringify(receipt)+'\n'));return receipt;
+ let executableBytes:Buffer;
+ if(plan.platform==='darwin'){
+  executableBytes=await readVerifierZip(downloaded.body,plan.archive.member,plan.executable.bytes,check);
+ }else{
+  const raw=gunzipSync(downloaded.body,{maxOutputLength:64*1024**2});
+  check();
+  const entries=parseTar(raw,{expandedBytes:64*1024**2,members:10000,gnuLongNames:true});
+  const matches=entries.filter((row:any)=>row.path===plan.archive.member);
+  need(matches.length===1&&matches[0].type==='file','reviewed archive executable member');
+  executableBytes=matches[0].content;
+ }
+ need(executableBytes.length===plan.executable.bytes&&SHA(executableBytes)===plan.executable.sha256,'reviewed archive executable identity');
+ const executable=save(plan.executable.path,executableBytes);chmodSync(path.join(out,plan.executable.path),0o500);
+ assertRequest();const receipt={schemaVersion:1,kind:'reviewed-notice-attestation-verifier-originals',plan,archive,executable,trustedRoot,checksums,acquisitionOriginals:[releaseRef,release.headerRef,release.responseRef,downloaded.headerRef,assetRef,checksum.headerRef,checksum.responseRef],request:requestRef,chargedBytesBeforeReceipt:charged,authority:false};save('acquisition.original.json',Buffer.from(JSON.stringify(receipt)+'\n'));return receipt;
 }
 if(import.meta.main){const args=process.argv.slice(2);need(args.length===2,'fixed owned output/request arguments');await acquireNoticeVerifier(args[0]!,args[1]!);}

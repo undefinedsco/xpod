@@ -7,6 +7,8 @@ import {
   type GatewayMessage,
   type GatewayProtocolFrontend,
   type GatewayRequest,
+  type GatewayStreamContext,
+  mapGatewayFinishReasonToChat,
   mapGatewayUsageToChatCompletions,
   normalizeMessage,
   normalizeToolFromChat,
@@ -24,6 +26,7 @@ const CHAT_COMPLETIONS_NORMALIZED_KEYS = [
   'max_tokens',
   'max_completion_tokens',
   'stream',
+  'stream_options',
 ] as const;
 
 export class ChatCompletionsFrontend implements GatewayProtocolFrontend {
@@ -42,6 +45,10 @@ export class ChatCompletionsFrontend implements GatewayProtocolFrontend {
     const messages = normalizedMessages
       .filter((message): message is GatewayMessage => message.role !== 'system' && message.role !== 'developer');
 
+    const streamOptions = record.stream_options && typeof record.stream_options === 'object'
+      ? record.stream_options as Record<string, unknown>
+      : undefined;
+
     return {
       model: stringOrUndefined(record.model) ?? '',
       instructions: instructions || undefined,
@@ -54,12 +61,13 @@ export class ChatCompletionsFrontend implements GatewayProtocolFrontend {
         : { effort: String(record.reasoning_effort) },
       maxOutputTokens: numberOrUndefined(record.max_completion_tokens) ?? numberOrUndefined(record.max_tokens),
       stream: booleanValue(record.stream),
+      includeUsage: streamOptions?.include_usage === true,
       protocolExtensions: extractExtension(record, this.protocol, CHAT_COMPLETIONS_NORMALIZED_KEYS),
     };
   }
 
-  public createEventSerializer(): GatewayEventSerializer {
-    return new ChatCompletionsEventSerializer();
+  public createEventSerializer(context?: GatewayStreamContext): GatewayEventSerializer {
+    return new ChatCompletionsEventSerializer(context?.model, context?.includeUsage === true);
   }
 }
 
@@ -104,60 +112,138 @@ function numberOrUndefined(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
+/**
+ * Canonical Chat Completions chunk stream. Every frame is a complete
+ * `chat.completion.chunk` envelope, including the usage-only frame, because the
+ * official SDK reads `chunk.choices` unconditionally. Choice and tool indexes
+ * are numeric and stable; terminal reasons are the public enum only.
+ */
 class ChatCompletionsEventSerializer implements GatewayEventSerializer {
   private readonly toolArguments = new ToolArgumentTracker();
+  private readonly model: string;
+  private readonly includeUsage: boolean;
+  private responseId = 'chatcmpl_0';
+  private created = Math.floor(Date.now() / 1000);
+  private started = false;
+  private usage: Record<string, unknown> | undefined;
 
-  public serializeEvent(event: GatewayEvent): Record<string, unknown> {
+  public constructor(model: string | undefined, includeUsage: boolean) {
+    this.model = typeof model === 'string' && model.trim() ? model.trim() : 'unknown';
+    this.includeUsage = includeUsage;
+  }
+
+  public serializeEvent(event: GatewayEvent): Record<string, unknown> | Record<string, unknown>[] {
     switch (event.type) {
       case 'response.started':
-        this.toolArguments.reset();
-        return { id: event.id, choices: [{ index: 0, delta: { role: 'assistant' } }] };
+        this.reset();
+        this.responseId = event.id.trim() || 'chatcmpl_0';
+        this.started = true;
+        return this.chunk({ delta: { role: 'assistant' } });
       case 'text.delta':
-        return { choices: [{ index: 0, delta: { content: event.text } }] };
+        return [...this.ensureStarted(), this.chunk({ delta: { content: event.text } })];
       case 'reasoning.delta':
-        return { choices: [{ index: 0, delta: { reasoning_content: event.text } }] };
+        return [...this.ensureStarted(), this.chunk({ delta: { reasoning_content: event.text } })];
       case 'reasoning.signature':
-        return { choices: [{ index: 0, delta: { reasoning_signature: event.signature } }] };
+        return [...this.ensureStarted(), this.chunk({ delta: { reasoning_signature: event.signature } })];
       case 'tool.started': {
+        const frames = this.ensureStarted();
         const index = this.toolArguments.start(event.callId);
-        return {
-          choices: [{
-            index: 0,
-            delta: {
-              tool_calls: [{
-                index,
-                id: event.callId,
-                type: 'function',
-                function: { name: event.name, arguments: '' },
-              }],
-            },
-          }],
-        };
+        frames.push(this.chunk({
+          delta: {
+            tool_calls: [{
+              index,
+              id: event.callId,
+              type: 'function',
+              function: { name: event.name, arguments: '' },
+            }],
+          },
+        }));
+        return frames;
       }
       case 'tool.arguments.delta': {
+        const frames = this.ensureStarted();
         const index = this.toolArguments.append(event.callId, event.delta);
-        return {
-          choices: [{
-            index: 0,
-            delta: {
-              tool_calls: [{
-                index,
-                function: { arguments: event.delta },
-              }],
-            },
-          }],
-        };
+        frames.push(this.chunk({
+          delta: {
+            tool_calls: [{
+              index,
+              function: { arguments: event.delta },
+            }],
+          },
+        }));
+        return frames;
       }
       case 'tool.completed':
         this.toolArguments.complete(event.callId);
-        return { choices: [{ index: 0, delta: {} }] };
+        // The arguments already streamed; no extra empty frame is required.
+        return [];
       case 'usage':
-        return { usage: mapGatewayUsageToChatCompletions(event.usage) };
+        this.usage = mapGatewayUsageToChatCompletions(event.usage);
+        // Usage is reported on the trailing metrics frame, after the finish
+        // chunk, exactly once and only when the caller asked for it.
+        return [];
       case 'response.completed':
-        this.toolArguments.reset();
-        return { choices: [{ index: 0, delta: {}, finish_reason: event.finishReason }] };
+        return this.complete(event.finishReason);
       default:
         return unsupportedEvent(event);
     }
+  }
+
+  private complete(finishReason: string): Record<string, unknown>[] {
+    // A terminal-only stream still needs the assistant role and a public finish
+    // reason, otherwise the official accumulator rejects the completion.
+    const frames = this.ensureStarted();
+    const publicFinishReason = mapGatewayFinishReasonToChat(finishReason);
+    this.toolArguments.reset();
+    frames.push(this.chunk({ delta: {}, finishReason: publicFinishReason }));
+    if (this.includeUsage) {
+      // The usage-only chunk is part of the canonical contract only when the
+      // caller opted in; it still carries a valid (empty) choice list.
+      frames.push(this.usageChunk());
+    }
+    return frames;
+  }
+
+  private ensureStarted(): Record<string, unknown>[] {
+    if (this.started) return [];
+    this.started = true;
+    return [this.chunk({ delta: { role: 'assistant' } })];
+  }
+
+  private usageChunk(): Record<string, unknown> {
+    return {
+      id: this.responseId,
+      object: 'chat.completion.chunk',
+      created: this.created,
+      model: this.model,
+      choices: [],
+      usage: this.usage ?? mapGatewayUsageToChatCompletions({}),
+    };
+  }
+
+  private chunk(choice: {
+    delta: Record<string, unknown>;
+    finishReason?: string;
+  }): Record<string, unknown> {
+    return {
+      id: this.responseId,
+      object: 'chat.completion.chunk',
+      created: this.created,
+      model: this.model,
+      choices: [{
+        index: 0,
+        delta: choice.delta,
+        logprobs: null,
+        finish_reason: choice.finishReason ?? null,
+      }],
+    };
+  }
+
+  private reset(): void {
+    this.toolArguments.reset();
+    this.responseId = 'chatcmpl_0';
+    this.created = Math.floor(Date.now() / 1000);
+    this.started = false;
+    this.usage = undefined;
   }
 }

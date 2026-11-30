@@ -179,6 +179,8 @@ function messageForSafeErrorCode(
       return LOCAL_SESSION_REAUTH_REQUIRED_MESSAGE
     case 'models_persistence_failed':
       return '模型已获取，但保存到 Pod 失败。请重试同步模型。'
+    case 'model_selection_member_unknown':
+      return '模型归属无法确认，请先刷新模型目录。'
     case 'quota_credential_not_found':
       return '当前身份没有可用的额度凭证。'
     case 'account_client_credentials_unavailable':

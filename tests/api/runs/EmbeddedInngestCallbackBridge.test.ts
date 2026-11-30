@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { InngestRunExecutionBackend } from '../../../src/api/runs/InngestRunExecutionBackend';
+import { InlineRunExecutionBackend } from '../../../src/api/runs/InlineRunExecutionBackend';
 import { EmbeddedInngestService } from '../../../src/api/runs/EmbeddedInngestService';
 import { registerInngestRoutes } from '../../../src/api/handlers/InngestHandler';
 import type { ApiServer, RouteHandler } from '../../../src/api/ApiServer';
@@ -55,15 +55,13 @@ function runtimeConfig(functionEndpoint: string): EmbeddedInngestRuntimeConfig {
   };
 }
 
-function buildBackend(): InngestRunExecutionBackend {
-  return new InngestRunExecutionBackend({
+function buildBackend(): InlineRunExecutionBackend {
+  return new InlineRunExecutionBackend({
     source: 'test',
     baseUrl: 'http://127.0.0.1:8288',
     eventKey: 'event-key',
     signingKey: 'signing-key',
     isDev: true,
-    durableDelivery: true,
-    executeInline: false,
   });
 }
 

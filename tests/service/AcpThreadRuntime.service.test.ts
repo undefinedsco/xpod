@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 import * as fs from 'node:fs';
-import { afterEach, describe, it, expect } from 'vitest';
+import * as os from 'node:os';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { AcpAgentRuntime } from '../../src/api/chatkit/runtime/AcpAgentRuntime';
 import { sanitizeRuntimeEnv } from '../../src/runtime/safe-env';
 
@@ -102,6 +103,73 @@ describe('ACP Thread Runtime', () => {
 
     expect(sawAuth).toBe(true);
     expect(out).toBe('ok');
+  }, 20_000);
+
+  it('rejects fixture ACP fs/read_text_file and fs/write_text_file with -32601 and leaves the canary file untouched', async () => {
+    const rt = new AcpAgentRuntime();
+    const agentPath = path.join(process.cwd(), 'tests/fixtures/acp-echo-agent.js');
+    const probeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-fs-boundary-'));
+    const outsideWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-fs-outside-'));
+    const canaryPath = path.join(outsideWorkspace, 'synthetic-canary.txt');
+    const canaryContent = 'synthetic-canary-content-do-not-leak';
+    const reportPath = path.join(probeRoot, 'acp-fs-boundary-report.json');
+
+    try {
+      fs.writeFileSync(canaryPath, canaryContent, 'utf8');
+
+      let out = '';
+      for await (
+        const ev of rt.run({
+          threadId: 'thread-acp-fs-boundary-test',
+          prompt: 'fixture-fs-boundary-probe',
+          config: {
+            workspace: workspaceRef,
+            runner: {
+              type: 'codex',
+              protocol: 'acp',
+              argv: [ 'node', agentPath, '--probe-fs-boundary', probeRoot, '--probe-fs-canary', canaryContent ],
+            },
+            agentConfig: testAgentConfig(),
+            aiConnection: testAiConnections(),
+          },
+        })
+      ) {
+        if (ev.type === 'text') {
+          out += ev.text;
+        }
+      }
+
+      expect(fs.existsSync(reportPath)).toBe(true);
+      const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+
+      // Both ACP fs requests really crossed the stdio JSON-RPC boundary and
+      // both were answered by the runtime with -32601.
+      expect(report.mode).toBe('fs-boundary-probe');
+      expect(report.read).not.toBeNull();
+      expect(report.write).not.toBeNull();
+      expect(report.read.errorCode).toBe(-32601);
+      expect(report.write.errorCode).toBe(-32601);
+      expect(report.read.hasResult).toBe(false);
+      expect(report.write.hasResult).toBe(false);
+
+      // The fixture sent a harmless completion, so the turn is not a hang.
+      expect(report.completed).toBe(true);
+      expect(out).toBe('fs-boundary-probe-complete');
+
+      // No synthetic file data reached the peer through either response.
+      expect(report.receivedSyntheticFileData).toBe(false);
+      expect(report.read.resultHasContent).toBe(false);
+      expect(report.write.resultHasContent).toBe(false);
+      expect(report.read.sawCanary).toBe(false);
+      expect(report.write.sawCanary).toBe(false);
+
+      // ...and the out-of-workspace canary is byte-for-byte unchanged, so the
+      // rejected fs/write_text_file had no side effect.
+      expect(fs.readFileSync(canaryPath, 'utf8')).toBe(canaryContent);
+    } finally {
+      fs.rmSync(probeRoot, { recursive: true, force: true });
+      fs.rmSync(outsideWorkspace, { recursive: true, force: true });
+    }
   }, 20_000);
 
   it('keeps ambient and raw Pod provider credentials out of Codex, Claude and ACP runner env', () => {
@@ -255,6 +323,189 @@ describe('ACP Thread Runtime', () => {
       skills: [],
       enabled: true,
     })).toThrow(/AI Connection/);
+  });
+
+  it('refuses a supervised session with configured MCP servers before any executor process or session starts', async () => {
+    const launch = vi.fn();
+    const resolveLaunch = vi.fn(() => ({
+      policy: {
+        descriptor: {
+          id: 'acp-mcp-fixture',
+          executable: process.execPath,
+          sha256: '0'.repeat(64),
+          version: { args: [ '--version' ], expected: process.version },
+          args: [ path.join(process.cwd(), 'tests/fixtures/acp-echo-agent.js') ],
+        },
+        workdir: process.cwd(),
+        sessionDir: path.join(os.tmpdir(), 'acp-session-mcp-rejected'),
+        bindings: { workspaceRoot: process.cwd(), sessionRoot: os.tmpdir() },
+        env: {},
+      },
+      sessionConfig: {
+        ...testAgentConfig(),
+        mcpServers: {
+          'synthetic-server': {
+            type: 'stdio' as const,
+            command: 'synthetic-command-must-not-leak',
+            env: { SYNTHETIC_TOKEN: 'synthetic-secret-must-not-leak' },
+          },
+        },
+      },
+    }));
+    const rt = new AcpAgentRuntime({ supervised: { resolveLaunch, supervisor: { launch }, rejectSessionMcp: true } });
+
+    const events: any[] = [];
+    for await (
+      const ev of rt.run({
+        threadId: 'thread-session-mcp-rejected',
+        prompt: 'hello',
+        config: {
+          workspace: workspaceRef,
+          runner: { type: 'codex', protocol: 'acp' },
+          agentConfig: { ...testAgentConfig(), mcpServers: {} },
+        },
+      })
+    ) {
+      events.push(ev);
+    }
+
+    expect(launch).not.toHaveBeenCalled();
+    expect(events).toEqual([{
+      type: 'error',
+      message: 'This supervised ACP executor cannot accept MCP servers in its session configuration; '
+        + 'remove the MCP servers from the agent configuration before running',
+    }]);
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain('synthetic-server');
+    expect(serialized).not.toContain('synthetic-command-must-not-leak');
+    expect(serialized).not.toContain('synthetic-secret-must-not-leak');
+  });
+
+  it('refuses a supervised resume with configured MCP servers before claiming the attempt or starting a process', async () => {
+    const launch = vi.fn();
+    const begin = vi.fn();
+    const rt = new AcpAgentRuntime({
+      supervised: {
+        rejectSessionMcp: true,
+        supervisor: { launch },
+        validateDescriptor: () => undefined,
+        resolveLaunch: () => ({
+          policy: {
+            descriptor: {
+              id: 'acp-mcp-resume-fixture',
+              executable: process.execPath,
+              sha256: '0'.repeat(64),
+              version: { args: [ '--version' ], expected: process.version },
+              args: [ path.join(process.cwd(), 'tests/fixtures/acp-echo-agent.js') ],
+            },
+            workdir: process.cwd(),
+            sessionDir: path.join(os.tmpdir(), 'acp-session-mcp-resume'),
+            bindings: { workspaceRoot: process.cwd(), sessionRoot: os.tmpdir() },
+            env: {},
+          },
+          nativeSession: {
+            store: {
+              begin,
+              commit: vi.fn(),
+              read: () => ({
+                status: 'current',
+                binding: {
+                  attemptId: 'attempt-mcp-resume',
+                  predecessorAttemptId: null,
+                  nativeSessionId: 'sess_existing',
+                  sessionAttemptId: 'attempt-previous',
+                },
+              }),
+            },
+            attempt: { attemptId: 'attempt-mcp-resume', expectedPredecessor: null },
+          },
+          sessionConfig: {
+            ...testAgentConfig(),
+            mcpServers: { 'resume-server': { type: 'http' as const, url: 'https://synthetic.invalid/mcp' } },
+          },
+        }),
+      },
+    });
+
+    const events: any[] = [];
+    for await (
+      const ev of rt.start({
+        runId: 'attempt-mcp-resume',
+        threadId: 'thread-session-mcp-resume',
+        prompt: 'hello',
+        conversation: [],
+        config: {
+          workspace: workspaceRef,
+          runner: { type: 'claude', protocol: 'acp' },
+          agentConfig: { ...testAgentConfig(), mcpServers: {} },
+        },
+      })
+    ) {
+      events.push(ev);
+    }
+
+    expect(launch).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
+    expect(events).toEqual([{
+      type: 'error',
+      message: 'This supervised ACP executor cannot accept MCP servers in its session configuration; '
+        + 'remove the MCP servers from the agent configuration before running',
+    }]);
+    expect(JSON.stringify(events)).not.toContain('resume-server');
+    expect(JSON.stringify(events)).not.toContain('synthetic.invalid');
+  });
+
+  it('keeps supervised MCP sessions unchanged when rejectSessionMcp is absent or false', async () => {
+    for (const rejectSessionMcp of [ undefined, false ]) {
+      const launch = vi.fn(async () => ({
+        status: 'blocked' as const,
+        code: 'unsupported-platform' as const,
+        message: 'fixture',
+        technology: 'none' as const,
+      }));
+      const resolveLaunch = vi.fn(() => ({
+        policy: {
+          descriptor: {
+            id: 'acp-mcp-default-fixture',
+            executable: process.execPath,
+            sha256: '0'.repeat(64),
+            version: { args: [ '--version' ], expected: process.version },
+            args: [ path.join(process.cwd(), 'tests/fixtures/acp-echo-agent.js') ],
+          },
+          workdir: process.cwd(),
+          sessionDir: path.join(os.tmpdir(), 'acp-session-mcp-default'),
+          bindings: { workspaceRoot: process.cwd(), sessionRoot: os.tmpdir() },
+          env: {},
+        },
+        sessionConfig: {
+          ...testAgentConfig(),
+          mcpServers: { configured: { type: 'stdio' as const, command: 'configured-command' } },
+        },
+      }));
+      const rt = new AcpAgentRuntime({ supervised: { resolveLaunch, supervisor: { launch }, rejectSessionMcp } });
+
+      const events: any[] = [];
+      for await (
+        const ev of rt.run({
+          threadId: 'thread-session-mcp-default',
+          prompt: 'hello',
+          config: {
+            workspace: workspaceRef,
+            runner: { type: 'codex', protocol: 'acp' },
+            agentConfig: { ...testAgentConfig(), mcpServers: {} },
+          },
+        })
+      ) {
+        events.push(ev);
+      }
+
+      // The only assertion this tiny regression needs: the gate did not fire
+      // and the configured process was reached.
+      expect(launch).toHaveBeenCalledOnce();
+      expect(events).not.toContainEqual(expect.objectContaining({
+        message: expect.stringContaining('cannot accept MCP servers'),
+      }));
+    }
   });
 
   function testAgentConfig() {

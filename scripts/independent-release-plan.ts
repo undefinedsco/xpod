@@ -123,7 +123,11 @@ export function planIndependentRelease(input: ReleaseInput, root = process.cwd()
     if (receipt.schemaVersion !== 1 || receipt.kind !== 'independent-product-input' || receipt.sourceSha !== input.sourceSha
       || receipt.package !== name || receipt.version !== item.version || receipt.target !== item.target
       || receipt.archiveSHA256 !== item.archive.sha256 || receipt.integrity !== integrity) fail('receipt identity mismatch');
-    const gates: Gate[] = module ? ['runtime-closure', 'source', 'native', 'legal', 'consumer'] : ['runtime-closure', 'source', 'legal', 'consumer'];
+    // Native admission exists only for executable modules. A registered library
+    // family (pi-durable) keeps source/runtime-closure/notice/consumer gates and
+    // never inherits an executable's native permission from its target package.
+    const gates: Gate[] = module && module.kind === 'executable'
+      ? ['runtime-closure', 'source', 'native', 'legal', 'consumer'] : ['runtime-closure', 'source', 'legal', 'consumer'];
     const blockers: Array<{ gate: string; reason: string }> = [];
     const runtimeClosureMaterials = inspected.entries.filter((entry: any) => entry.type === 'file'
       && (entry.path === 'package/provenance/identity-dedup.json'
@@ -158,10 +162,20 @@ export function planIndependentRelease(input: ReleaseInput, root = process.cwd()
       if (reference && admission.facts) evidenceFiles[evidenceFiles.length - 1].facts = admission.facts;
       if (admission.status !== 'verified') blockers.push({ gate, reason: admission.reason });
     }
-    return { key, name, item, manifest, receipt, blockers, evidenceFiles, integrity, runtimeClosureMaterials };
+    return { key, name, family: module?.id, item, manifest, receipt, blockers, evidenceFiles, integrity, runtimeClosureMaterials };
   });
   const client = accepted.find(row => row.key === 'client');
   const cli = accepted.find(row => row.key === 'cli');
+  // One exact version per platform family. Registering a family (for example the
+  // Pi library) is identity only: it grants no gate result or publication permit.
+  // The single input/receipt source binding already keeps the cohort on one source.
+  const families = new Map<string, typeof accepted>();
+  for (const row of accepted) if (row.family) {
+    const rows = families.get(row.family) ?? []; rows.push(row); families.set(row.family, rows);
+  }
+  for (const [family, rows] of families) {
+    if (new Set(rows.map(row => row.item.version)).size !== 1) fail(family + ' targets must share one exact version');
+  }
   if (cli && !exactVersion(cli.manifest.dependencies?.['@undefineds.co/xpod-client'])) fail('CLI requires exact runtime client version');
   if (cli && cli.manifest.dependencies?.['@undefineds.co/xpod-client'] !== (client?.item.version ?? cli.receipt.runtimeClient?.version)) fail('CLI requires exact runtime client version');
   if (cli && !client) {

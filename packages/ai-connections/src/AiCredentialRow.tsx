@@ -84,7 +84,7 @@ export function AiCredentialRow({
       {failure ? (
         <div role="alert" className="order-last flex w-full flex-wrap items-center gap-2 text-sm text-destructive">
           <span>{failure.message}</span>
-          {failure.action === 'key' || failure.action === 'login' ? <Button size="sm" variant="outline" disabled={actionDisabled}
+          {(failure.action === 'key' && onEdit) || (failure.action === 'login' && onReconnect) ? <Button size="sm" variant="outline" disabled={actionDisabled}
             onClick={failure.action === 'key' ? onEdit : onReconnect}>
             {failure.action === 'key' ? '换一把 Key' : '重新登录'}
           </Button> : null}

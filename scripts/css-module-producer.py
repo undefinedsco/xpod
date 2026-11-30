@@ -260,9 +260,12 @@ def unpack_native(originals, runtime, target):
         final=json.loads(material_final.read_text())
         if final.get('binary')!=source_ref(runtime/'bin/xpod_qlever_local_runtime',runtime): raise ValueError('Native final/runtime binary hash mismatch')
     if linux:
-        final=json.loads((originals/receipt).read_text())
-        if final.get('runtimeBinarySha256')!=sha_file(runtime/'bin/xpod_qlever_local_runtime') or final.get('physicalManifestSha256')!=sha_file(runtime/'manifest.json'):
-            raise ValueError('Linux final/runtime hash mismatch')
+        physical=json.loads((originals/'physical/abi/physical-runtime.receipt.safe.json').read_text())
+        expected={row['path']: row for row in physical['files']}
+        actual={file.relative_to(runtime).as_posix(): reference(file,runtime)
+                for file in runtime.rglob('*') if file.is_file()}
+        if actual!=expected:
+            raise ValueError('Linux archive differs from observed physical runtime inventory')
     return dict(runtimeRoot=str(runtime),materialsRoot=str(originals),manifest=source_ref(runtime/'manifest.json',runtime),
                 archive=source_ref(originals/archive_name,originals),originalZip=source_ref(originals/'native.zip',originals),
                 **(dict(format='linux-native-materials',producerReceipt=source_ref(originals/receipt,originals)) if linux

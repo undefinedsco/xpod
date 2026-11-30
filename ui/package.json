@@ -22,7 +22,7 @@
     "@inrupt/solid-client-authn-browser": "^3.1.1",
     "@openai/chatkit-react": "^1.4.1",
     "@undefineds.co/ai-connections": "workspace:*",
-    "@undefineds.co/drizzle-solid": "0.3.25",
+    "@undefineds.co/drizzle-solid": "catalog:api-producer",
     "@undefineds.co/extension-sdk": "workspace:*",
     "@undefineds.co/models": "0.2.60",
     "@undefineds.co/shared-ui": "workspace:*",

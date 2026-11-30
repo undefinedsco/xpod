@@ -5,11 +5,12 @@ import { BailianRuntimeAdapter } from './BailianRuntimeAdapter';
 import { DeepSeekRuntimeAdapter } from './DeepSeekRuntimeAdapter';
 import { KimiRuntimeAdapter } from './KimiRuntimeAdapter';
 import { OpenAiRuntimeAdapter } from './OpenAiRuntimeAdapter';
-import { OpenAiCompatibleRuntimeAdapter } from './ProviderRuntimeAdapter';
 import { CustomRuntimeAdapter } from './CustomRuntimeAdapter';
+import { PiCompatibleChatRuntimeAdapter } from './PiCompatibleChatRuntimeAdapter';
 import {
   createDefaultProviderRegistry,
   normalizeProviderId,
+  type ProviderDescriptor,
   type ProviderRegistry,
 } from './ProviderRegistry';
 import type { ProviderRuntimeAdapter } from './ProviderRuntimeAdapter';
@@ -35,6 +36,19 @@ export class ProviderRuntimeRegistry {
     // Discovery replaces registry descriptors after these singleton adapters are created.
     const resolveModel = (provider: string, model: string) => registry.requireProvider(provider)
       .models.find((candidate) => candidate.id === model);
+    const compatibleRuntime = (descriptor: ProviderDescriptor, supportsImages = descriptor.capabilities.imageInput) =>
+      new PiCompatibleChatRuntimeAdapter({
+        transport: descriptor.deploymentManaged ? options.deploymentTransport ?? transport : transport,
+        resolveModel,
+        provider: descriptor.id,
+        descriptor,
+        defaultBaseUrl: descriptor.defaultBaseUrl,
+        safeBaseUrls: descriptor.safeBaseUrls,
+        supportsImages,
+        supportsDeveloperMessages: true,
+        preserveCompatibleMessageFields: true,
+        reasoningEffortMapper: () => undefined,
+      });
     this.adapters.set('openai', new OpenAiRuntimeAdapter({
       transport,
       provider: registry.requireProvider('openai'),
@@ -51,30 +65,8 @@ export class ProviderRuntimeRegistry {
       resolveModel,
       provider: registry.requireProvider('deepseek'),
     }));
-    const zhipu = registry.requireProvider('zhipu');
-    this.adapters.set('zhipu', new OpenAiCompatibleRuntimeAdapter({
-      transport,
-      resolveModel,
-      provider: 'zhipu',
-      descriptor: zhipu,
-      defaultBaseUrl: zhipu.defaultBaseUrl,
-      safeBaseUrls: zhipu.safeBaseUrls,
-      supportsImages: zhipu.capabilities.imageInput,
-      supportsDeveloperMessages: true,
-      allowToolChoiceRequired: true,
-    }));
-    const ollama = registry.requireProvider('ollama');
-    this.adapters.set('ollama', new OpenAiCompatibleRuntimeAdapter({
-      transport,
-      resolveModel,
-      provider: 'ollama',
-      descriptor: ollama,
-      defaultBaseUrl: ollama.defaultBaseUrl,
-      safeBaseUrls: ollama.safeBaseUrls,
-      supportsImages: false,
-      supportsDeveloperMessages: true,
-      allowToolChoiceRequired: true,
-    }));
+    this.adapters.set('zhipu', compatibleRuntime(registry.requireProvider('zhipu')));
+    this.adapters.set('ollama', compatibleRuntime(registry.requireProvider('ollama'), false));
     const custom = registry.requireProvider('custom');
     this.adapters.set('custom', new CustomRuntimeAdapter({
       transport,
@@ -83,17 +75,7 @@ export class ProviderRuntimeRegistry {
     }));
     for (const descriptor of registry.listProviders()) {
       if (descriptor.runtimeProtocol !== 'openai-compatible') continue;
-      this.adapters.set(descriptor.id, new OpenAiCompatibleRuntimeAdapter({
-        transport: descriptor.deploymentManaged ? options.deploymentTransport ?? transport : transport,
-        resolveModel,
-        provider: descriptor.id,
-        descriptor,
-        defaultBaseUrl: descriptor.defaultBaseUrl,
-        safeBaseUrls: descriptor.safeBaseUrls,
-        supportsImages: descriptor.capabilities.imageInput,
-        supportsDeveloperMessages: true,
-        allowToolChoiceRequired: true,
-      }));
+      this.adapters.set(descriptor.id, compatibleRuntime(descriptor));
     }
   }
 

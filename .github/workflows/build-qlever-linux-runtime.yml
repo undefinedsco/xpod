@@ -11,16 +11,16 @@ on:
         required: true
       sdk_artifact_id:
         type: string
-        default: ''
+        required: true
       sdk_artifact_digest:
         type: string
-        default: ''
+        required: true
       sdk_master_sha256:
         type: string
-        default: ''
+        required: true
       sdk_master_bytes:
         type: string
-        default: ''
+        required: true
     outputs:
       artifact_name:
         value: ${{ jobs.archive.outputs.artifact_name }}
@@ -30,14 +30,6 @@ on:
         value: ${{ jobs.archive.outputs.artifact_digest }}
       source_sha:
         value: ${{ github.sha }}
-  workflow_dispatch:
-    inputs:
-      target:
-        type: string
-        required: true
-      module_sdk_image:
-        type: string
-        required: true
 permissions:
   contents: read
   packages: write
@@ -51,8 +43,30 @@ jobs:
       target: ${{ inputs.target }}
       platform: linux
       sdk_profile: module-bookworm-gcc12
+  sdk_inputs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate SDK archive coordinates
+        env:
+          TARGET: ${{ inputs.target }}
+          SDK_IMAGE: ${{ inputs.module_sdk_image }}
+          SDK_ORIGINAL_ARTIFACT_ID: ${{ inputs.sdk_artifact_id }}
+          SDK_ORIGINAL_ARTIFACT_DIGEST: ${{ inputs.sdk_artifact_digest }}
+          SDK_ORIGINAL_MASTER_SHA256: ${{ inputs.sdk_master_sha256 }}
+          SDK_ORIGINAL_MASTER_BYTES: ${{ inputs.sdk_master_bytes }}
+        run: |
+          set -euo pipefail
+          python3 qlever/scripts/produce-linux-runtime-archive.py --check-sdk-inputs-only \
+            --target "$TARGET" --sdk-image "$SDK_IMAGE" --source-sha "$GITHUB_SHA"
   runtime:
-    needs: resolve
+    needs: [resolve, sdk_inputs]
     uses: ./.github/workflows/publish-qlever-local-runtime.yml
     with:
       target: ${{ needs.resolve.outputs.target }}

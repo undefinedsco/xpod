@@ -1,5 +1,7 @@
 import { createRequire } from 'node:module';
-import type { CollectedArtifactView } from './artifact-contract';
+import { modulePackageName } from '../../../packages/xpod-cli/src/module-catalog';
+import moduleArtifactLimits from '../module-artifact-limits.json';
+import type { CollectedArtifactIdentity, CollectedArtifactView } from './artifact-contract';
 const require = createRequire(import.meta.url);
 const { MANIFEST_MAX_BYTES } = require('../../workspace-package-payload.cjs') as { MANIFEST_MAX_BYTES: number };
 interface StreamingParser {
@@ -11,6 +13,20 @@ interface StreamingParser {
   write(bytes: Buffer): void;
 }
 const Parser = require('jsonparse') as new () => StreamingParser;
+
+/** The Pi Durable device module bundles one notice index for its entire graph.
+ * Its canonical root index uses the existing module metadata budget. */
+export function legalNoticeIndexLimit(identity: CollectedArtifactIdentity, path: string): number {
+  if (path === 'licenses/index.json' && identity.target) {
+    const [platform, arch] = identity.target.split('-');
+    const name = platform && arch && identity.target === platform + '-' + arch
+      ? modulePackageName('pi-durable', platform, arch)
+      : undefined;
+    if (name && identity.package === name) return moduleArtifactLimits.metadataBytes;
+  }
+  return 1024 ** 2;
+}
+
 /** Project identity only, discarding provenance rows as they complete. The
  * canonical product manifest limit stays 16MiB; no full manifest Buffer/string
  * is constructed and every custody read is at most 64KiB. No authority issued. */

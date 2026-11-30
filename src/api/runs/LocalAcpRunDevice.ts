@@ -1,0 +1,344 @@
+import { mkdir, lstat } from 'node:fs/promises';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { getLoggerFor } from 'global-logger-factory';
+import { getSqliteRuntime, type SqliteDatabase } from '../../storage/SqliteRuntime';
+import type { StoreContext } from '../chatkit/store';
+import { createAgentPermissionBridge } from './AgentPermissionBridge';
+import type { AgentRuntimeRegistry } from './AgentRuntimeRegistry';
+import { parseRunnerReference, type AcpRunnerType, type AgentRuntimeFailureReason } from './AgentRuntimeTypes';
+import { LocalRunDispatchStore, type LocalRunDispatch, type LocalRunDispatchReceipt, type LocalRunProjectionSeed,
+  type PendingLocalRunDispatch } from './LocalRunDispatchStore';
+import { LocalStorageLock } from './PiDurableStorageLock';
+import { RunProjectionOutbox, type RunProjectionScope } from './RunProjectionOutbox';
+import type { RunApprovalSource } from './RunApprovalDelivery';
+import { resolveDataResource, type RunRecordData } from './store';
+import type { ScheduledLocalRunReceipt } from './ScheduledLocalRun';
+
+interface LocalAcpRunDeviceOptions {
+  storageDir: string;
+  scope: RunProjectionScope;
+  registry: Pick<AgentRuntimeRegistry, 'start' | 'hasProbedRuntime'> & Partial<Pick<AgentRuntimeRegistry, 'hasRestorableRuntime'>>;
+  resolveContext(signal: AbortSignal): Promise<StoreContext | undefined>;
+  verifyExecution?(workspace: string, executor: AcpRunnerType, signal: AbortSignal): Promise<boolean>;
+  hasNativeSession?(input: {
+    workspace: string; executor: AcpRunnerType; threadId: string; runId: string; attemptId: string; signal: AbortSignal;
+  }): Promise<boolean>;
+  syncNextProjection(outbox: RunProjectionOutbox, dispatch: LocalRunDispatchStore, signal: AbortSignal): Promise<boolean>;
+  resolveCancellation?(run: LocalRunDispatchReceipt, signal: AbortSignal): Promise<boolean>;
+  resolveApprovals?(run: Pick<LocalRunDispatchReceipt, 'runId' | 'attemptId'>, signal: AbortSignal): Promise<RunApprovalSource | undefined>;
+}
+
+interface ActiveAcpRun {
+  receipt: LocalRunDispatchReceipt;
+  workspace: string;
+  executor: AcpRunnerType;
+  controller: AbortController;
+  stopped: boolean;
+  cancellation?: Promise<void>;
+  cancellationAbort?: AbortController;
+}
+
+const INITIAL_CANCELLATION_WAIT_MS = 1_000;
+const CANCELLATION_READ_TIMEOUT_MS = 10_000;
+
+/** Executes only durably accepted native ACP turns and publishes metadata through the device outbox. */
+export class LocalAcpRunDevice {
+  private readonly logger = getLoggerFor(this);
+  private readonly controller = new AbortController();
+  private readonly dispatch: LocalRunDispatchStore;
+  private readonly outbox: RunProjectionOutbox;
+  private readonly timer: ReturnType<typeof setInterval>;
+  private drain?: Promise<void>;
+  private drainRequested = false;
+  private syncing?: Promise<void>;
+  private checkingAuthority?: Promise<void>;
+  private active?: ActiveAcpRun;
+  private closing?: Promise<void>;
+
+  private constructor(private readonly options: LocalAcpRunDeviceOptions, private readonly db: SqliteDatabase,
+    private readonly lock: LocalStorageLock) {
+    this.dispatch = new LocalRunDispatchStore(db, options.scope);
+    this.outbox = new RunProjectionOutbox(db, options.scope);
+    for (const attempt of this.dispatch.unfinishedAcp()) this.finish(attempt, 'failed');
+    this.timer = setInterval(() => this.kick(), 2_000);
+    this.timer.unref?.();
+    this.kick();
+  }
+
+  static async open(options: LocalAcpRunDeviceOptions): Promise<LocalAcpRunDevice> {
+    if (!path.isAbsolute(options.storageDir)) throw new Error('ACP storage must be an absolute device-owned directory');
+    await mkdir(options.storageDir, { recursive: true, mode: 0o700 });
+    const directory = await lstat(options.storageDir);
+    if (!directory.isDirectory() || (directory.mode & 0o077) !== 0) throw new Error('ACP storage directory must be private');
+    const lock = await LocalStorageLock.acquire(options.storageDir);
+    let db: SqliteDatabase | undefined;
+    try {
+      db = getSqliteRuntime().openDatabase(path.join(options.storageDir, 'device.sqlite'));
+      return new LocalAcpRunDevice(options, db, lock);
+    } catch (error) {
+      try { db?.close(); } finally { await lock.release(); }
+      throw error;
+    }
+  }
+
+  public accept(request: LocalRunDispatch, authority: RunProjectionScope): LocalRunDispatchReceipt {
+    if (this.controller.signal.aborted) throw new Error('ACP execution device is closed');
+    const runner = parseRunnerReference(request.projection?.runner);
+    if (!runner || runner.protocol !== 'acp' || runner.type === 'pi') throw new Error('ACP execution requires an ACP Run');
+    if (!this.dispatch.receiptForScope(request.requestId, authority) && !this.options.registry.hasProbedRuntime(runner.type)) {
+      throw new Error('The requested native ACP executor is unavailable');
+    }
+    const receipt = this.dispatch.accept(request, authority);
+    this.kick();
+    return receipt;
+  }
+
+  /** A retry may read its exact committed receipt after the executor was disabled. */
+  public async acceptAuthorized(request: LocalRunDispatch, authority: RunProjectionScope): Promise<LocalRunDispatchReceipt> {
+    if (this.dispatch.receiptForScope(request.requestId, authority)) return this.accept(request, authority);
+    const verify = this.options.verifyExecution;
+    const runner = parseRunnerReference(request.projection?.runner);
+    const signal = this.controller.signal;
+    const { workspace, continueFrom } = request.projection;
+    if (runner?.protocol !== 'acp' || runner.type === 'pi' || (verify && !await verify(workspace, runner.type, signal))) {
+      throw new Error('Native ACP execution authority is unavailable');
+    }
+    if (continueFrom) await this.verifyContinuation(request.projection, runner.type, signal);
+    return this.accept(request, authority);
+  }
+
+  public async checkContinuation(input: PendingLocalRunDispatch, authority: RunProjectionScope): Promise<void> {
+    const signal = this.controller.signal;
+    signal.throwIfAborted();
+    if (input.targetDeviceId !== this.options.scope.deviceId) throw new Error('Original device is unavailable');
+    const receipt = this.dispatch.receiptForScope(input.requestId, authority);
+    if (receipt) {
+      const { seed } = this.dispatch.requireProjection(receipt.runId, authority);
+      if (receipt.runId === input.runId && JSON.stringify(seed) === JSON.stringify(input.projection)) return;
+      throw new Error('Run continuation does not match the committed receipt');
+    }
+    const runner = parseRunnerReference(input.projection.runner);
+    if (runner?.protocol !== 'acp' || runner.type === 'pi' || (this.options.verifyExecution &&
+        !await this.options.verifyExecution(input.projection.workspace, runner.type, signal))) {
+      throw new Error('Native ACP execution authority is unavailable');
+    }
+    await this.verifyContinuation(input.projection, runner.type, signal);
+  }
+
+  private async verifyContinuation(seed: LocalRunProjectionSeed, executor: AcpRunnerType, signal: AbortSignal): Promise<void> {
+    const predecessor = this.dispatch.requireAcpPredecessor(seed);
+    if (!this.options.registry.hasRestorableRuntime?.(executor) || !await this.options.hasNativeSession?.({
+      workspace: seed.workspace, executor, threadId: seed.thread, runId: predecessor.runId, attemptId: predecessor.attemptId, signal,
+    })) throw new Error('The recorded native ACP session is unavailable');
+    signal.throwIfAborted();
+  }
+
+  public findNativeHistoryBinding(runId: string, scope: RunProjectionScope) {
+    if (this.controller.signal.aborted) throw new Error('Native ACP execution device is closed');
+    const accepted = this.dispatch.findProjection(runId, scope);
+    if (!accepted) return undefined;
+    const { seed, receipt } = accepted;
+    const runner = parseRunnerReference(seed.runner);
+    if (runner?.protocol !== 'acp' || runner.type === 'pi') return undefined;
+    return { scope, workspace: seed.workspace, executor: runner.type, threadId: seed.thread,
+      runId: receipt.runId, attemptId: receipt.attemptId };
+  }
+
+  /**
+   * The typed cause of this accepted Run attempt's terminal failure, if any.
+   *
+   * Only this device's exact accepted attempt can answer; a missing, foreign or
+   * unfinished Run has no reason.
+   */
+  public failureReasonFor(runId: string, scope: RunProjectionScope): AgentRuntimeFailureReason | undefined {
+    if (this.controller.signal.aborted) throw new Error('Native ACP execution device is closed');
+    return this.dispatch.acpFailureReason(runId, scope);
+  }
+
+  public scheduledReceiptForScope(requestId: string, scope: RunProjectionScope): ScheduledLocalRunReceipt | undefined {
+    if (this.controller.signal.aborted) throw new Error('Native ACP execution device is closed');
+    return this.dispatch.scheduledReceiptForScope(requestId, scope);
+  }
+
+  public hasAcceptedTask(task: string, scope: RunProjectionScope): boolean {
+    if (this.controller.signal.aborted) throw new Error('Native ACP execution device is closed');
+    return this.dispatch.hasAcceptedTask(task, scope);
+  }
+
+  public close(): Promise<void> {
+    return this.closing ??= this.shutdown();
+  }
+
+  private async shutdown(): Promise<void> {
+    const active = this.active;
+    this.controller.abort();
+    active?.controller.abort();
+    clearInterval(this.timer);
+    try {
+      await Promise.allSettled([this.drain, this.syncing, active?.cancellation, this.checkingAuthority]);
+      this.db.close();
+    } finally {
+      await this.lock.release();
+    }
+  }
+
+  private kick(): void {
+    if (this.controller.signal.aborted) return;
+    this.drainRequested = true;
+    this.drain ??= this.drainAccepted().catch(() => {
+      if (!this.controller.signal.aborted) this.logger.warn('Native ACP execution is awaiting recovery');
+    }).finally(() => {
+      this.drain = undefined;
+      if (this.drainRequested) this.kick();
+    });
+    this.syncing ??= this.project().catch(() => {
+      if (!this.controller.signal.aborted) this.logger.warn('Native ACP Run projection is awaiting authorized Pod access');
+    }).finally(() => { this.syncing = undefined; });
+    if (this.active) void this.checkActiveCancellation(this.active);
+    this.checkingAuthority ??= this.checkActiveAuthority().catch(() => {
+      if (!this.controller.signal.aborted) this.logger.warn('Native ACP execution authority could not be checked');
+    }).finally(() => { this.checkingAuthority = undefined; });
+  }
+
+  private async project(): Promise<void> {
+    const signal = this.controller.signal;
+    while (!signal.aborted && await this.options.syncNextProjection(this.outbox, this.dispatch, signal)) { /* ordered outbox */ }
+  }
+
+  private async checkActiveCancellation(active: ActiveAcpRun): Promise<void> {
+    const resolve = this.options.resolveCancellation;
+    if (!resolve || active.stopped || active.controller.signal.aborted) return;
+    if (active.cancellation) return active.cancellation;
+    const controller = new AbortController();
+    active.cancellationAbort = controller;
+    const signal = AbortSignal.any([active.controller.signal, controller.signal]);
+    return active.cancellation = (async () => {
+      try {
+        // Keep a single bounded read on the exact attempt. A delayed Stop
+        // can still cancel that attempt while the executor is active.
+        const stopped = await Promise.race([
+          resolve(active.receipt, signal),
+          delay(CANCELLATION_READ_TIMEOUT_MS, false, { signal, ref: false }),
+        ]);
+        if (stopped && !signal.aborted) this.stopActive(active);
+      } catch {
+        // The next poll can read the same attempt once the Pod is reachable.
+      } finally {
+        controller.abort();
+      }
+    })().finally(() => {
+      active.cancellation = undefined;
+      active.cancellationAbort = undefined;
+    });
+  }
+
+  private async checkActiveAuthority(): Promise<void> {
+    const { active } = this;
+    const verify = this.options.verifyExecution;
+    if (!active || active.stopped || !verify) return;
+    if (!await verify(active.workspace, active.executor, this.controller.signal)) this.stopActive(active);
+  }
+
+  private stopActive(active: ActiveAcpRun): void {
+    if (active !== this.active || active.stopped || this.controller.signal.aborted) return;
+    active.stopped = true;
+    active.controller.abort();
+  }
+
+  private async drainAccepted(): Promise<void> {
+    while (this.drainRequested && !this.controller.signal.aborted) {
+      this.drainRequested = false;
+      await this.executeAccepted();
+    }
+  }
+
+  private async executeAccepted(): Promise<void> {
+    const signal = this.controller.signal;
+    let sequence = 0;
+    while (!signal.aborted) {
+      const accepted = this.dispatch.nextAcceptedAcp(sequence);
+      if (!accepted) return;
+      sequence = accepted.sequence;
+      const runner = parseRunnerReference(accepted.seed.runner);
+      if (!runner || runner.protocol !== 'acp' || runner.type === 'pi') throw new Error('Invalid accepted ACP executor');
+      const context = await this.options.resolveContext(signal);
+      if (!context || signal.aborted) return;
+      if (!this.options.registry.hasProbedRuntime(runner.type) ||
+          (this.options.verifyExecution && !await this.options.verifyExecution(accepted.seed.workspace, runner.type, signal))) continue;
+      if (signal.aborted) return;
+      const startedAt = Date.now() / 1_000;
+      if (!this.dispatch.beginAcp(accepted, () => {
+        this.outbox.reconcileNativeStatusInTransaction({ runId: accepted.runId, status: 'running', startedAt, updatedAt: startedAt });
+      })) continue;
+
+      const { requestId, runId, targetDeviceId, attemptId } = accepted;
+      const active: ActiveAcpRun = {
+        receipt: { requestId, runId, targetDeviceId, attemptId }, workspace: accepted.seed.workspace, executor: runner.type,
+        controller: new AbortController(), stopped: false,
+      };
+      this.active = active;
+      let outcome: RunRecordData['status'] = 'failed';
+      let terminalFailureReason: AgentRuntimeFailureReason | undefined;
+      try {
+        if (!signal.aborted && this.options.resolveCancellation) {
+          await Promise.race([
+            this.checkActiveCancellation(active),
+            delay(INITIAL_CANCELLATION_WAIT_MS, undefined, { signal: active.controller.signal, ref: false })
+              .catch(() => undefined),
+          ]);
+        }
+        if (!signal.aborted) await this.checkActiveAuthority();
+        if (!signal.aborted && !active.stopped) {
+          const resolveApprovals = this.options.resolveApprovals;
+          const permissionBridge = resolveApprovals && createAgentPermissionBridge({
+            attemptId, target: resolveDataResource(this.options.scope.podIri, runId), deviceSignal: active.controller.signal,
+            resolveSource: approvalSignal => resolveApprovals({ runId, attemptId }, approvalSignal),
+            setWaiting: waiting => {
+              if (this.active !== active || active.controller.signal.aborted) return;
+              const status = waiting ? 'waiting_input' : 'running';
+              this.outbox.reconcileNativeStatus({ runId, status, updatedAt: Date.now() / 1_000 });
+              this.kick();
+            },
+          });
+          let completed = false;
+          let failed = false;
+          let failureReason: AgentRuntimeFailureReason | undefined;
+          for await (const event of this.options.registry.start({
+            runId: accepted.runId, threadId: accepted.seed.thread, prompt: accepted.body, conversation: [],
+            config: { workspace: accepted.seed.workspace, runner }, context, signal: active.controller.signal,
+            localExecution: { scope: this.options.scope, requestId, attemptId,
+              confirmTurnCompleted: () => { completed = true; },
+              ...(accepted.seed.continueFrom && { requiresExistingSession: true }), ...(permissionBridge && { permissionBridge }) },
+          })) {
+            if (event.type === 'error') {
+              failed = true;
+              // Only the runtime's typed, allowlisted fact is retained; the
+              // message itself is never persisted or inferred from.
+              failureReason ??= event.failureReason;
+            }
+          }
+          if (completed && !failed && !signal.aborted && !active.controller.signal.aborted) {
+            outcome = 'completed';
+            failureReason = undefined;
+          }
+          terminalFailureReason = failureReason;
+        }
+      } finally {
+        active.cancellationAbort?.abort();
+        this.active = undefined;
+        const status = active.stopped ? 'cancelled' : outcome;
+        // A cancelled or completed Run never carries a sign-in cause; only the
+        // exact failed attempt keeps the reason observed during its turn.
+        this.finish(accepted, status, status === 'failed' ? terminalFailureReason : undefined);
+      }
+    }
+  }
+
+  private finish(receipt: LocalRunDispatchReceipt, status: RunRecordData['status'],
+    failureReason?: AgentRuntimeFailureReason): void {
+    this.dispatch.finishAcp(receipt, () => {
+      this.outbox.reconcileNativeStatusInTransaction({ runId: receipt.runId, status, updatedAt: Date.now() / 1_000 });
+    }, failureReason);
+  }
+}

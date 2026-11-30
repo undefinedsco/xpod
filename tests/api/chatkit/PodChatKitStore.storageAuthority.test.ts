@@ -1,6 +1,7 @@
 import { asValue, createContainer } from 'awilix';
 import { describe, expect, it, vi } from 'vitest';
 import { drizzle } from '@undefineds.co/drizzle-solid';
+import { taskResource } from '@undefineds.co/models';
 import { PodChatKitStore, type PodChatKitStoreOptions } from '../../../src/api/chatkit/pod-store';
 import { registerCommonServices } from '../../../src/api/container/common';
 import type { StoreContext } from '../../../src/api/chatkit/store';
@@ -40,6 +41,25 @@ function wiredStore(roots: string[], request: typeof fetch) {
 }
 
 describe('ChatKit authoritative Pod storage', () => {
+  it('identifies the embedding connection by its resource in the verified Pod', async () => {
+    const base = transport();
+    const credentialIri = `${STORAGE}settings/credentials.ttl#exact-connection`;
+    const request = vi.fn<Parameters<typeof fetch>, ReturnType<typeof fetch>>(async (input, init) => {
+      if (String(input) !== `${STORAGE}settings/-/sparql`) return base(input, init);
+      return Response.json({ results: { bindings: [{
+        cred: { type: 'uri', value: credentialIri },
+        provider: { type: 'uri', value: `${STORAGE}settings/providers/openai.ttl` },
+        providerBaseUrl: { type: 'literal', value: 'https://api.openai.com/v1' },
+        apiKey: { type: 'literal', value: 'fixture-only' },
+      }] } });
+    });
+    const { store } = wiredStore([STORAGE], request);
+    await expect(store.getAiConfig(context())).resolves.toMatchObject({
+      credentialId: 'credentials.ttl#exact-connection', credentialIri, providerId: 'openai',
+    });
+    expect(request.mock.calls.every(([input]) => String(input).startsWith(STORAGE))).toBe(true);
+  });
+
   it('creates the Task thread through real drizzle at Local storage and never Cloud card data', async () => {
     const request = transport();
     const { store } = wiredStore([STORAGE], request);
@@ -47,6 +67,30 @@ describe('ChatKit authoritative Pod storage', () => {
     const targets = request.mock.calls.map(([input, init]) => ({ url: String(input), method: init?.method ?? 'GET' }));
     expect(targets.some(row => row.url === `${STORAGE}.data/task/task_1/index.ttl` && ['PUT', 'PATCH'].includes(row.method))).toBe(true);
     expect(targets.every(row => row.url.startsWith(STORAGE))).toBe(true);
+  });
+
+  it('reads the committed Task through the authenticated Pod binding', async () => {
+    const id = 'index.ttl#task_1';
+    const document = `${STORAGE}.data/task/index.ttl`;
+    const fallback = transport();
+    let status = 'active';
+    const request = vi.fn<Parameters<typeof fetch>, ReturnType<typeof fetch>>(async (input, init) => {
+      if (String(input) !== document) return fallback(input, init);
+      const turtle = `<#task_1> a <${taskResource.config.type}>; <${taskResource.columns.status.options.predicate}> "${status}".`;
+      return new Response(turtle, { headers: { 'content-type': 'text/turtle' } });
+    });
+    const { store } = wiredStore([STORAGE], request);
+    const bound = { ...context(), podUrl: STORAGE } as StoreContext;
+    await expect(store.loadTask(id, bound)).resolves.toMatchObject({ id, status: 'active' });
+    status = 'blocked';
+    request.mockClear();
+    await expect(store.loadCommittedTask(id, bound)).resolves.toMatchObject({ id, status: 'blocked' });
+    expect(request.mock.calls.some(([input]) => String(input) === document)).toBe(true);
+
+    request.mockClear();
+    bound.podUrl = 'https://other.example/alice/';
+    await expect(store.loadCommittedTask(id, bound)).rejects.toThrow(/storage.*binding.*changed/i);
+    expect(request).not.toHaveBeenCalled();
   });
 
   it('fails before data access when no owned storage binding is available', async () => {

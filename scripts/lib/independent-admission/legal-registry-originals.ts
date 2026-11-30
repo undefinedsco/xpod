@@ -4,8 +4,11 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { Readable } from 'node:stream';
 import { createGunzip } from 'node:zlib';
-import { collectedArtifactView } from './artifact-collector';
-import { derivedSourceView } from './source-context';
+import { assertCollectedPublicationCustody, collectedArtifactView, publicationMaterialView } from './artifact-collector';
+import { assertDerivedSourceCurrent, derivedSourceView } from './source-context';
+import { legalNoticeIndexLimit } from './legal-product-manifest';
+import { PI_DURABLE_PRODUCT_WORKFLOW } from '../../pi-durable/product-contract';
+import { piDurableRegistryPlacementDifferences } from './pi-durable-registry-comparison';
 import type { CollectedArtifactMember, DerivedSourceView } from './artifact-contract';
 const { inspectTarballBuffer } = createRequire(import.meta.url)('../../workspace-package-payload.cjs');
 function fail(message: string): never { throw Error('Legal registry originals: ' + message); }
@@ -243,13 +246,154 @@ export async function observeRegistryLegalOriginal(input: { artifact: unknown; s
   }
   if (!found) {
     for (const member of artifact.members.filter(row => /(?:^|\/)licenses\/index\.json$/u.test(row.path)).slice(0, 64)) {
-      const index = JSON.parse(artifact.readMember(member.path, 1024 * 1024).toString());
+      const index = JSON.parse(artifact.readMember(member.path, legalNoticeIndexLimit(artifact.identity, member.path)).toString());
       if (index.packages?.some((row: any) => row.name === input.name && row.version === input.version)) found = true;
+    }
+  }
+  if (!found && publicationMaterialView(input.artifact)?.producer.workflowPath === PI_DURABLE_PRODUCT_WORKFLOW) {
+    const { collectPiDurableReplayInputs, piDurableReplayCompilerOriginals } = await import('./pi-durable-source-inputs');
+    found = collectPiDurableReplayInputs(artifact, source)?.registry.some(row =>
+      row.name === input.name && row.version === input.version) ?? false;
+    if (!found) {
+      const compiler = piDurableReplayCompilerOriginals(artifact, source);
+      found = compiler?.version === input.version && compiler.originals.some(pin => pin.name === input.name);
     }
   }
   if (!found || !source.trackedPaths.includes('bun.lock')) fail('actual package and immutable lock identity required');
   return acquireRegistryOriginal(input.artifact as object, source, input.name, input.version);
 }
+
+interface PiDurableRegistrySourceReport {
+  readonly trackedInputs: number;
+  readonly dependencyInputs: number;
+  readonly lockedPackages: number;
+  readonly registryOriginalCount: number;
+  readonly replayedInputs: number;
+  readonly replayedManifests: number;
+  readonly originalBytes: number;
+  readonly dependencyPlanSha256: string;
+  readonly reusedFromArchiveSha256?: string;
+}
+const piDurableSourceReports = new WeakMap<object, WeakMap<object, PiDurableRegistrySourceReport>>();
+const piDurableSourceActive = new WeakSet<object>();
+
+function piDurableSourceBinding(input: { artifact: unknown; source: unknown }) {
+  const artifact = collectedArtifactView(input.artifact), source = derivedSourceView(input.source);
+  const material = publicationMaterialView(input.artifact);
+  if (!artifact || !source || source.sourceSha !== artifact.identity.sourceSha
+    || material?.producer.workflowPath !== PI_DURABLE_PRODUCT_WORKFLOW) return undefined;
+  assertCollectedPublicationCustody(input.artifact);
+  assertDerivedSourceCurrent(input.source);
+  return { artifact, source, artifactKey: input.artifact as object, sourceKey: input.source as object };
+}
+
+/** One in-process observation of the exact product's locked original inputs. */
+export function piDurableRegistrySourceReadback(input: { artifact: unknown; source: unknown }) {
+  const binding = piDurableSourceBinding(input);
+  return binding && piDurableSourceReports.get(binding.artifactKey)?.get(binding.sourceKey);
+}
+
+interface RegistryOriginalBatch {
+  readonly lockBytes: Buffer;
+  readonly integrities: ReadonlyMap<string, string>;
+  remainingMs(): number;
+  remainingBytes(): number;
+  charge(bytes: number): void;
+  settleExpansion(maximum: number, actual: number): void;
+}
+
+/** Resolve the exact physical input graph against public npm originals from
+ * the Git lock. Reuse the fixed issuer, completing each window and releasing
+ * original buffers before opening the next one. */
+export async function observePiDurableRegistrySource(input: {
+  artifact: unknown; source: unknown; previous?: { artifact: unknown; source: unknown };
+}) {
+  const binding = piDurableSourceBinding(input);
+  if (!binding) return fail('controlled Pi Durable product and Git source required');
+  const { artifact, source, artifactKey, sourceKey } = binding;
+  const cached = piDurableSourceReports.get(artifactKey)?.get(sourceKey);
+  if (cached) return cached;
+  if (piDurableSourceActive.has(artifactKey)) return fail('Pi Durable original acquisition already active');
+  piDurableSourceActive.add(artifactKey);
+  try {
+    const [{ collectPiDurableSourceInputs }, { projectReviewedInstalledPackage }] = await Promise.all([
+      import('./pi-durable-source-inputs'), import('./afs-verifier-patch-originals'),
+    ]);
+    const { registryOriginals, ...inputs } = collectPiDurableSourceInputs(artifact, source);
+    const dependencyPlanSha256 = digest(Buffer.from(JSON.stringify(registryOriginals))).toString('hex');
+    const remember = (values: Omit<PiDurableRegistrySourceReport, keyof typeof inputs | 'dependencyPlanSha256'>) => {
+      const report = Object.freeze({ ...inputs, ...values, dependencyPlanSha256 });
+      const bySource = piDurableSourceReports.get(artifactKey) ?? new WeakMap<object, PiDurableRegistrySourceReport>();
+      bySource.set(sourceKey, report);
+      piDurableSourceReports.set(artifactKey, bySource);
+      return report;
+    };
+    // Matching-host builds of the same release often emit the same input
+    // graph. Prove the new archive's own tracked inputs and exact registry
+    // placement plan before using already observed original bytes.
+    const previous = input.previous && piDurableSourceBinding(input.previous);
+    const observed = previous && piDurableSourceReports.get(previous.artifactKey)?.get(previous.sourceKey);
+    if (previous && observed?.dependencyPlanSha256 === dependencyPlanSha256
+      && previous.source.sourceSha === source.sourceSha && previous.artifact.identity.version === artifact.identity.version) {
+      if (!piDurableSourceBinding(input)) return fail('Pi Durable source binding changed');
+      return remember({ registryOriginalCount: registryOriginals.length,
+        replayedInputs: observed.replayedInputs, replayedManifests: observed.replayedManifests,
+        originalBytes: observed.originalBytes, reusedFromArchiveSha256: previous.artifact.identity.archiveSha256 });
+    }
+    const lockBytes = source.readTracked('bun.lock');
+    const patched = new Set(Object.keys(JSON.parse(source.readTracked('package.json').toString()).patchedDependencies ?? {}));
+    const deadline = performance.now() + moduleArtifactLimits.captureTimeoutMs;
+    let originalBytes = 0;
+    const batch: RegistryOriginalBatch = {
+      lockBytes, integrities: registryLegalLockEntries(lockBytes),
+      remainingMs: () => deadline - performance.now(),
+      remainingBytes: () => moduleArtifactLimits.dependencyBytes - originalBytes,
+      charge(bytes) {
+        if (bytes > this.remainingBytes()) fail('Pi Durable aggregate original bytes exceeded');
+        originalBytes += bytes;
+      },
+      settleExpansion(maximum, actual) { originalBytes -= maximum - actual; },
+    };
+    let owner = {}, replayedInputs = 0, replayedManifests = 0;
+    for (const group of registryOriginals) {
+      const current = groups.get(owner), limits = REGISTRY_LEGAL_ORIGINAL_LIMITS;
+      if (current && (current.attempts >= limits.groupAttempts
+        || current.packed > limits.groupPackedBytes - limits.packagePackedBytes
+        || current.expanded > limits.groupExpandedBytes - limits.packageExpandedBytes
+        || Date.now() - current.started >= limits.groupTimeoutMs - limits.requestTimeoutMs)) {
+        owner = {};
+        if (!piDurableSourceBinding(input)) return fail('Pi Durable source binding changed');
+      }
+      const key = group.name + '@' + group.version;
+      if (batch.integrities.get(key) !== group.integrity) return fail('Pi Durable dependency lock identity differs: ' + key);
+      const capability = await acquireRegistryOriginal(owner, source, group.name, group.version, undefined, batch);
+      try {
+        const original = registryLegalOriginalView(capability)!;
+        const members = new Map(original.members.map(row => [row.path, row]));
+        for (const placement of group.placements) {
+          const installed = scope.has(group.name) || patched.has(key)
+            ? projectReviewedInstalledPackage({ source: input.source, original: capability, logicalPaths: [placement.logicalPath] }).members
+            : members;
+          const mismatch = piDurableRegistryPlacementDifferences(placement, installed);
+          if (mismatch.length) return fail('Pi Durable source original differs: ' + placement.logicalPath + '/' + mismatch[0]);
+          if (installed !== members) {
+            const direct = new Set(piDurableRegistryPlacementDifferences(placement, members));
+            replayedInputs += placement.files.filter(row => direct.has(row.path)).length;
+            if (direct.has('package.json')) replayedManifests++;
+          }
+        }
+      } finally {
+        groups.get(owner)?.caps.delete(key);
+      }
+    }
+    if (!piDurableSourceBinding(input)) return fail('Pi Durable source binding changed');
+    if (batch.remainingMs() <= 0) return fail('Pi Durable registry source deadline exhausted');
+    return remember({ registryOriginalCount: registryOriginals.length, replayedInputs, replayedManifests, originalBytes });
+  } finally {
+    piDurableSourceActive.delete(artifactKey);
+  }
+}
+
 /** Fixed patched-verifier upstream scope only. This authenticates official
  * tar bytes under immutable Git lock SRI, never the installed/patched snapshot
  * or a tool grant. Source's mechanical reader must compare that actual input. */
@@ -446,11 +590,12 @@ export async function observeCandidateServiceRetainedBuildDependencyOriginal(inp
   }finally{group.active=false;}
 }
 
-async function acquireRegistryOriginal(owner: object, source: DerivedSourceView, name: string, version: string, parent?:(ServiceRegistryAcquisitionBudget&{reservationOwner?:object})): Promise<object> {
+async function acquireRegistryOriginal(owner: object, source: DerivedSourceView, name: string, version: string,
+  parent?:(ServiceRegistryAcquisitionBudget&{reservationOwner?:object}), batch?: RegistryOriginalBatch): Promise<object> {
   if (!source.trackedPaths.includes('bun.lock')) fail('immutable Bun lock required');
-  const lockBytes = source.readTracked('bun.lock');
+  const lockBytes = batch?.lockBytes ?? source.readTracked('bun.lock');
   const key = name + '@' + version;
-  const integrity = registryLegalLockEntries(lockBytes).get(key);
+  const integrity = (batch?.integrities ?? registryLegalLockEntries(lockBytes)).get(key);
   if (!integrity) fail('immutable registry SRI missing');
   // A reviewed public coordinate is bound to its actual published SRI here, at
   // the sole issuer, so no caller path can accept a relabelled 25/26 payload.
@@ -459,7 +604,9 @@ async function acquireRegistryOriginal(owner: object, source: DerivedSourceView,
   const policy = REGISTRY_LEGAL_ORIGINAL_LIMITS;
   const group = groups.get(owner) ?? { started: Date.now(), attempts: 0, packed: 0, expanded: 0, active: false, caps: new Map<string, object>() };
   groups.set(owner, group);
-  const checkParent=()=>{if(parent){parent.check();if(!Number.isFinite(parent.remainingMs())||parent.remainingMs()<=0)fail('inherited service acquisition deadline exhausted');}};checkParent();
+  const checkParent=()=>{if(parent){parent.check();if(!Number.isFinite(parent.remainingMs())||parent.remainingMs()<=0)fail('inherited service acquisition deadline exhausted');}
+    if (batch && batch.remainingMs() <= 0) fail('Pi Durable registry source deadline exhausted');
+  };checkParent();
   const existing = group.caps.get(key); if (existing) return existing;
   if (group.active || group.attempts >= policy.groupAttempts || group.packed >= policy.groupPackedBytes || group.expanded >= policy.groupExpandedBytes || Date.now() - group.started >= policy.groupTimeoutMs) fail('artifact group budget exhausted or acquisition already active; original admission pending');
   group.attempts++; group.active = true;
@@ -472,7 +619,7 @@ async function acquireRegistryOriginal(owner: object, source: DerivedSourceView,
   const token=parent?.reserveOriginalMaximum?.(maximum);
   if(parent?.reserveOriginalMaximum&&(!token||typeof token!=='object'))fail('actual existing parent reservation token required');
   if(parent&&!parent.reserveOriginalMaximum)parent.reserveBytes(maximum);
-  const signal = AbortSignal.timeout(Math.max(1,Math.floor(Math.min(policy.requestTimeoutMs, policy.groupTimeoutMs - (Date.now() - group.started),parent?parent.remainingMs():Infinity))));
+  const signal = AbortSignal.timeout(Math.max(1,Math.floor(Math.min(policy.requestTimeoutMs, policy.groupTimeoutMs - (Date.now() - group.started),parent?parent.remainingMs():Infinity,batch?.remainingMs()??Infinity))));
   const read = async (url: string, maximum: number, packed = false): Promise<Buffer> => {
     checkParent();const parsed = new URL(url);
     if (parsed.origin !== 'https://registry.npmjs.org' || parsed.username || parsed.password || parsed.hash) fail('noncanonical registry origin');
@@ -489,6 +636,7 @@ async function acquireRegistryOriginal(owner: object, source: DerivedSourceView,
       }
       for(;;){
         checkParent();const next=await reader.read();checkParent();if(next.done)break;
+        batch?.charge(next.value.length);
         if(packed)group.packed+=next.value.length;
         if(size+next.value.length>maximum||group.packed>policy.groupPackedBytes)fail('registry byte budget exceeded; original admission pending');
         chunks.push(Buffer.from(next.value));size+=next.value.length;
@@ -510,16 +658,19 @@ async function acquireRegistryOriginal(owner: object, source: DerivedSourceView,
   const metadataBytes = await read('https://registry.npmjs.org/' + encodeURIComponent(name) + '/' + encodeURIComponent(version), policy.metadataBytes);
   checkParent();const metadata = JSON.parse(metadataBytes.toString());
   if (metadata.name !== name || metadata.version !== version || metadata.dist?.integrity !== integrity) fail('registry metadata conflicts with immutable lock');
-  if(parent&&metadata.dist.tarball!==canonicalServiceRegistryTarball(name,version))fail('fixed canonical service registry tarball required');
+  if((parent||batch)&&metadata.dist.tarball!==canonicalServiceRegistryTarball(name,version))
+    fail(parent ? 'fixed canonical service registry tarball required' : 'fixed canonical Pi Durable registry tarball required');
   const archive = await read(metadata.dist.tarball, Math.min(policy.packagePackedBytes, policy.groupPackedBytes - group.packed), true);
-  const expansionBudget = Math.min(policy.packageExpandedBytes, policy.groupExpandedBytes - group.expanded);
+  const expansionBudget = Math.min(policy.packageExpandedBytes, policy.groupExpandedBytes - group.expanded, batch?.remainingBytes() ?? Infinity);
   // Reserve the full expansion ceiling even on malformed gzip/parser failure.
   group.expanded += expansionBudget;
+  batch?.charge(expansionBudget);
   const inspected = inspectRegistryLegalArchive({ name: name, version: version, integrity }, metadataBytes, archive, expansionBudget);
   const expandedBytes = await measureRegistryArchiveExpansion(archive, expansionBudget, signal);
   // Keep full reservation on parser/measurement failure. Successful originals
   // debit their actual complete tar expansion, retaining all hard group bounds.
   group.expanded -= expansionBudget - expandedBytes;
+  batch?.settleExpansion(expansionBudget, expandedBytes);
 
   checkParent();const cap = issueRegistryOriginal({ source, name, version, integrity, lockBytes, metadataBytes, archive, expandedBytes, inspected });
   if(token){if(!parent?.settleOriginalReservation||!parent.reservationOwner)fail('same existing parent token owner required');const actual=2*metadataBytes.length+2*archive.length+2*expandedBytes;if(!Number.isSafeInteger(actual)||actual<=0||actual>maximum)fail('actual complete original representation byte settlement bound');serviceOriginalReservations.set(cap,{owner:parent.reservationOwner,token,actual,settled:false,settle:parent.settleOriginalReservation});}

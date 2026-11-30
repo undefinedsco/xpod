@@ -1,9 +1,13 @@
 import { scopeAccountUrl } from '../utils/account-interaction-url';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import type { StorageBinding } from '@undefineds.co/solid-sdk';
 import { LogOut, Key, Copy, Check, ChevronDown, Info, AlertCircle, X } from 'lucide-react';
-import { useAuth } from '../context/AuthContextValue';
+import {
+  useAuth,
+  type Controls,
+  type SanitizedAccountIdentity,
+} from '../context/AuthContextValue';
 import {
   clearStoredProvisionCode,
   getStoredProvisionCode,
@@ -26,6 +30,10 @@ import {
   xpodFirstPodErrors,
 } from '../auth/xpod-account-copy';
 import { fetchAccountStorageBindings } from '../auth/account-storage-bindings';
+import {
+  createAccountClientCredentialsCapability,
+  listAccountClientCredentials,
+} from '../auth/account-client-credentials';
 import {
   ConsentResumeBanner,
   CredentialSection,
@@ -70,14 +78,11 @@ interface AccountWebIdResponse {
   webIdLinks?: Record<string, string>;
 }
 
-interface AccountClientCredentialsResponse {
-  clientCredentials?: Record<string, string>;
-}
-
 interface CredentialView {
   id: string;
+  /** The authenticated CSS detail URL, which is the resource a DELETE targets. */
   resourceUrl: string;
-  webId?: string;
+  webId: string;
 }
 
 type RemovalAction =
@@ -155,15 +160,6 @@ function attachInventoryManagement(pod: PodView, inventory: PodView[]): PodView 
   return match ? { ...pod, resourceUrl: match.resourceUrl, deletionUrl: match.deletionUrl, authorizationUrl: match.authorizationUrl } : pod;
 }
 
-function credentialIdFromUrl(resourceUrl: string): string {
-  try {
-    const segments = new URL(resourceUrl).pathname.split('/').filter(Boolean);
-    return segments[segments.length - 1] ?? resourceUrl;
-  } catch {
-    return resourceUrl.split('/').filter(Boolean).pop() ?? resourceUrl;
-  }
-}
-
 function localProvisionError(value: unknown, fallback: string): string {
   const message = value instanceof Error ? value.message : '';
   if (
@@ -201,15 +197,155 @@ const quietButtonClass = 'text-muted-foreground hover:text-foreground hover:bg-m
 const inputClass = 'bg-background border border-input rounded-lg text-sm text-foreground focus:border-primary focus:outline-none';
 const copyButtonClass = 'p-1.5 text-muted-foreground hover:text-foreground hover:bg-muted rounded transition-colors shrink-0';
 
+// Stable empty values: a session change must render as "not loaded yet", never as
+// the previous Account's inventory, so a reset replaces the arrays instead of
+// mutating them and React can compare them by identity.
+const EMPTY_WEB_IDS: readonly string[] = [];
+const EMPTY_PODS: readonly PodView[] = [];
+const EMPTY_BINDINGS: readonly StorageBinding[] = [];
+const EMPTY_CREDENTIALS: readonly CredentialView[] = [];
+
+/** Ask the Account session capability whether the captured session is still current. */
+function accountCapabilityIsCurrent(assertAccount: (() => void) | undefined): boolean {
+  if (!assertAccount) return true;
+  try {
+    assertAccount();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The Account this page answers.
+ *
+ * The authority, the authoritative Account id and the interaction scope identify
+ * one session; the advertised control strings are part of the key because a
+ * transient disagreement between evidence sources must not read as "the same
+ * Account". Control URLs alone are not enough: `scopeAccountUrl` can make two
+ * different interactions resolve to the same final URL.
+ */
+function accountSessionScopeKey(
+  controls: Controls | null,
+  idpIndex: string,
+  identity: SanitizedAccountIdentity | undefined,
+): string {
+  return JSON.stringify([
+    idpIndex,
+    currentInteractionScope() ?? null,
+    resolveAuthoritativeAccountId(controls, identity) ?? null,
+    controls?.account?.id ?? null,
+    controls?.account?.logout ?? null,
+    controls?.account?.clientCredentials ?? null,
+    controls?.account?.bindings ?? null,
+    controls?.account?.pod ?? null,
+    controls?.account?.webId ?? null,
+    identity?.id ?? null,
+    identity?.webId ?? null,
+  ]);
+}
+
+/** A read bound to one session and ordered against the other reads of that session. */
+interface AccountReadCapture {
+  generation: number;
+  scopeKey: string;
+  read: number;
+  /** Proves the token and transport behind the read are still the bound ones. */
+  assertAccount?: () => void;
+}
+
+/**
+ * Everything one Account read may publish.
+ *
+ * `generation` names the session and `read` orders reads inside it, so a slower
+ * earlier read can never commit over a newer one. Keeping the inventory in one
+ * value means a session change replaces all of it at once instead of clearing
+ * state piece by piece after the previous Account was already on screen.
+ */
+interface AccountView {
+  scopeKey: string;
+  generation: number;
+  read: number;
+  webIds: readonly string[];
+  pods: readonly PodView[];
+  bindings: readonly StorageBinding[];
+  credentials: readonly CredentialView[];
+  credentialsError: string | null;
+  /** A page-level failure to report, unless an action error is showing. */
+  loadError: string | null;
+  /**
+   * The inventory could not be read at all. The sections that would otherwise
+   * say "no WebIDs" or "no credentials" stay hidden: an empty list is a claim
+   * this page cannot make when the read failed.
+   */
+  inventoryUnknown: boolean;
+}
+
+/**
+ * Control URLs resolved for exactly one session.
+ *
+ * `resolved` separates "this Account advertises nothing" from "the advertisement
+ * has not been read yet": without it the first render would publish an empty
+ * inventory that the page would then have to retract.
+ */
+interface AccountControlUrls {
+  scopeKey: string;
+  resolved: boolean;
+  webId?: string;
+  pod?: string;
+  bindings?: string;
+  clientCredentials?: string;
+  logout?: string;
+}
+
+function sameControlUrls(left: AccountControlUrls, right: AccountControlUrls): boolean {
+  return left.scopeKey === right.scopeKey
+    && left.webId === right.webId
+    && left.pod === right.pod
+    && left.bindings === right.bindings
+    && left.clientCredentials === right.clientCredentials
+    && left.logout === right.logout;
+}
+
+function emptyAccountView(scopeKey: string, generation: number, read: number): AccountView {
+  return {
+    scopeKey,
+    generation,
+    read,
+    webIds: EMPTY_WEB_IDS,
+    pods: EMPTY_PODS,
+    bindings: EMPTY_BINDINGS,
+    credentials: EMPTY_CREDENTIALS,
+    credentialsError: null,
+    loadError: null,
+    inventoryUnknown: true,
+  };
+}
+
 export function AccountPage({ locale }: { locale?: string } = {}) {
   const { bindAccountCapability, controls, refetchControls, hasOidcPending, idpIndex, identity } = useAuth();
-  const copy = xpodAccountDashboardCopy(resolveXpodAccountPageLocale(locale));
+  const accountLocale = resolveXpodAccountPageLocale(locale);
+  const copy = xpodAccountDashboardCopy(accountLocale);
   const navigate = useNavigate();
+  /**
+   * The current Account session, derived during render.
+   *
+   * A session change must not leave the previous Account's inventory or error on
+   * screen even for one frame, so the reset happens in the render that first sees
+   * the new key rather than in an effect that runs after it was committed.
+   */
+  const scopeKey = accountSessionScopeKey(controls, idpIndex, identity);
+  const [session, setSession] = useState(() => ({ scopeKey, generation: 0, view: emptyAccountView(scopeKey, 0, 0) }));
+  const resetSession = useMemo(() => {
+    // Only ever used by the render that first sees a new scope key.
+    const generation = session.scopeKey === scopeKey ? session.generation : session.generation + 1;
+    return { scopeKey, generation, view: emptyAccountView(scopeKey, generation, 0) };
+  }, [scopeKey, session.generation, session.scopeKey]);
+  const current = session.scopeKey === scopeKey ? session : resetSession;
+  if (current !== session) setSession(current);
+  const { generation, view } = current;
+  const { webIds, pods, bindings, credentials, credentialsError, inventoryUnknown } = view;
   const [isLoading, setIsLoading] = useState(false);
-  const [webIds, setWebIds] = useState<string[]>([]);
-  const [pods, setPods] = useState<PodView[]>([]);
-  const [bindings, setBindings] = useState<StorageBinding[]>([]);
-  const [credentials, setCredentials] = useState<CredentialView[]>([]);
   const [newCredential, setNewCredential] = useState<{ id: string; secret: string } | null>(null);
   const [showCreateCredential, setShowCreateCredential] = useState(false);
   const [credentialWebId, setCredentialWebId] = useState('');
@@ -222,13 +358,23 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
   const [removalPending, setRemovalPending] = useState(false);
   const removalPendingRef = useRef(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
-  const [accountWebIdUrl, setAccountWebIdUrl] = useState<string>();
-  const [accountPodUrl, setAccountPodUrl] = useState<string>();
-  const [accountBindingsUrl, setAccountBindingsUrl] = useState<string>();
-  const [accountClientCredentialsUrl, setAccountClientCredentialsUrl] = useState<string>();
-  const [accountLogoutUrl, setAccountLogoutUrl] = useState<string>();
   const passwordForgotUrl = resolveSameOriginAccountControlUrl(controls?.password?.forgot)
     ?? scopeAccountUrl('/.account/login/password/forgot/');
+
+  // Store-previous-render: async work compares the generation it started under
+  // with the one currently in flight. Keeping the refs in step within the same
+  // commit means a read that was already past its last await when the Account
+  // changed still sees the switch, and a read kicked off from a stale closure
+  // can tell that the session it was meant for is gone.
+  const generationRef = useRef(generation);
+  const scopeKeyRef = useRef(scopeKey);
+  useLayoutEffect(() => {
+    generationRef.current = generation;
+    scopeKeyRef.current = scopeKey;
+  }, [generation, scopeKey]);
+  // Read ordering lives in a ref so reads started from an event handler and from
+  // an effect can never both believe they are the newest.
+  const latestReadRef = useRef(0);
 
   useEffect(() => {
     let active = true;
@@ -238,9 +384,25 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
       setRemovalError(null);
     });
     return () => { active = false; };
-  }, [controls, idpIndex]);
+  }, [scopeKey]);
+
+  /**
+   * Resolve this session's control URLs.
+   *
+   * The closure proves the session (token and transport) that started the
+   * resolution; a resolution that finishes after a switch must not publish its
+   * URLs, because the next read would otherwise address the previous Account's
+   * authority through them.
+   */
+  const [controlUrls, setControlUrls] = useState<AccountControlUrls>(() => ({ scopeKey, resolved: false }));
+  // Memoised so the reset object keeps one identity per session: the read effect
+  // depends on it, and a fresh object on every render would restart the read.
+  const resetControlUrls = useMemo<AccountControlUrls>(() => ({ scopeKey, resolved: false }), [scopeKey]);
+  const resolvedControlUrls = controlUrls.scopeKey === scopeKey ? controlUrls : resetControlUrls;
+  if (resolvedControlUrls !== controlUrls) setControlUrls(resolvedControlUrls);
 
   useEffect(() => {
+    const assertAccount = bindAccountCapability?.();
     let active = true;
     void Promise.all([
       resolveHostedAccountControlUrl(controls?.account?.webId, fetch, idpIndex),
@@ -248,18 +410,21 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
       resolveHostedAccountControlUrl(controls?.account?.bindings, fetch, idpIndex),
       resolveHostedAccountControlUrl(controls?.account?.clientCredentials, fetch, idpIndex),
       resolveHostedAccountControlUrl(controls?.account?.logout, fetch, idpIndex),
-    ]).then(([webIdUrl, podUrl, bindingsUrl, clientCredentialsUrl, logoutUrl]) => {
-      if (!active) return;
-      setAccountWebIdUrl(webIdUrl);
-      setAccountPodUrl(podUrl);
-      setAccountBindingsUrl(bindingsUrl);
-      setAccountClientCredentialsUrl(clientCredentialsUrl);
-      setAccountLogoutUrl(logoutUrl);
+    ]).then(([webId, pod, bindings, clientCredentials, logout]) => {
+      if (!active
+        || generation !== generationRef.current
+        || scopeKey !== scopeKeyRef.current
+        || !accountCapabilityIsCurrent(assertAccount)) return;
+      const next = { scopeKey, resolved: true, webId, pod, bindings, clientCredentials, logout };
+      // Re-resolving the same advertisement must not restart the read: Auth
+      // Providers legitimately hand out a fresh `controls` object per update.
+      setControlUrls((previous) => (previous.scopeKey === scopeKey && sameControlUrls(previous, next)
+        ? previous : next));
     });
     return () => {
       active = false;
     };
-  }, [controls, idpIndex]);
+  }, [bindAccountCapability, controls, generation, idpIndex, scopeKey]);
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -311,7 +476,25 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
     }
   };
 
-  const fetchData = useCallback(async () => {
+  /**
+   * Publish one read, but only if it still answers the session it started in and
+   * is the newest read of that session. A read that lost either race is dropped
+   * whole: half of an older Account's inventory must never merge into the
+   * current one.
+   */
+  const publishAccountView = useCallback((
+    capture: AccountReadCapture,
+    change: (view: AccountView) => AccountView,
+  ) => {
+    if (capture.generation !== generationRef.current
+      || capture.read !== latestReadRef.current
+      || !accountCapabilityIsCurrent(capture.assertAccount)) return;
+    setSession((previous) => (previous.generation === capture.generation
+      ? { ...previous, view: change(previous.view) }
+      : previous));
+  }, []);
+
+  const fetchData = useCallback(async (capture: AccountReadCapture, urls: AccountControlUrls) => {
     try {
       // The Cloud Account UI is not a Local Xpod host and must not probe its
       // own origin for `/provision/status`. A signed code arriving from the
@@ -321,28 +504,26 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
       const provisionCode = getStoredProvisionCode();
       const scope = currentStorageScope(window.location.origin, provisionCode);
       let scopedLookupError: string | null = null;
-      let nextWebIds: string[] = [];
+      let nextBindings: readonly StorageBinding[] = EMPTY_BINDINGS;
       let allWebIds: string[] = [];
       let allPods: PodView[] = [];
       let scopedEntries: ScopedWebIdEntry[] = [];
-      if (accountBindingsUrl) {
+      if (urls.bindings) {
         const bindings = await fetchAccountStorageBindings({
-          controls: { account: { bindings: accountBindingsUrl } },
+          controls: { account: { bindings: urls.bindings } },
           origin: window.location.origin,
           trustedAccountIndex: idpIndex,
         });
-        setBindings(bindings);
+        nextBindings = bindings;
         allWebIds = bindings.map((entry) => entry.webId);
         allPods = podsFromScopedEntries(bindings.map((entry) => ({
           webId: entry.webId,
           storageUrl: entry.storageUrl,
           storageMode: storageModeFor(entry.webId, entry.storageUrl),
         })));
-      } else {
-        setBindings([]);
       }
-      if (accountWebIdUrl) {
-        const res = await fetch(scopeAccountUrl(accountWebIdUrl), { headers: storedAccountTokenHeaders(), credentials: 'include' });
+      if (urls.webId) {
+        const res = await fetch(scopeAccountUrl(urls.webId), { headers: storedAccountTokenHeaders(), credentials: 'include' });
         if (res.ok) {
           const json = await res.json() as AccountWebIdResponse;
           const links = json.webIdLinks || {};
@@ -350,8 +531,8 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
         }
       }
 
-      if (accountPodUrl) {
-        const res = await fetch(scopeAccountUrl(accountPodUrl), { headers: storedAccountTokenHeaders(), credentials: 'include' });
+      if (urls.pod) {
+        const res = await fetch(scopeAccountUrl(urls.pod), { headers: storedAccountTokenHeaders(), credentials: 'include' });
         if (res.ok) {
           const json = await res.json() as AccountPodResponse;
           allPods = mergePodsByStorageUrl(allPods, normalizePods(json));
@@ -377,7 +558,7 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
       // Identity is Cloud-owned. A local provision scope only filters storage,
       // not the user's WebID. Hiding Cloud WebIDs made this page look like a
       // stuck sync when this device simply has no Pod yet.
-      nextWebIds = allWebIds;
+      const nextWebIds = allWebIds;
       const nextPods = scope?.serviceToken
         ? podsFromScopedEntries(scopedEntries).map((pod) => attachInventoryManagement(pod, allPods))
         : scope
@@ -389,65 +570,141 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
           }))
           : allPods;
 
-      setWebIds(nextWebIds);
-      setPods(nextPods);
-
-      if (accountClientCredentialsUrl) {
-        const res = await fetch(scopeAccountUrl(accountClientCredentialsUrl), { headers: storedAccountTokenHeaders(), credentials: 'include' });
-        if (res.ok) {
-          const json = await res.json() as AccountClientCredentialsResponse;
-          const creds = json.clientCredentials || {};
-          const scopedWebIds = new Set(nextWebIds);
-          const resolvedCredentials = await Promise.all(Object.entries(creds)
-            .map(async ([resourceUrl, webId]) => {
-              const resolvedResourceUrl = await resolveHostedAccountControlUrl(resourceUrl, fetch, idpIndex);
-              if (!resolvedResourceUrl) return undefined;
-              const credential: CredentialView = {
-                id: credentialIdFromUrl(resolvedResourceUrl),
-                resourceUrl: resolvedResourceUrl,
-                webId: typeof webId === 'string' ? webId : undefined,
-              };
-              return credential;
-            }));
-          setCredentials(resolvedCredentials
-            .filter((credential): credential is CredentialView => credential !== undefined)
-            .filter((credential) => credential.webId && scopedWebIds.has(credential.webId)));
-        } else {
-          setCredentials([]);
+      // The inventory above and the credential listing below are separate
+      // reads; the inventory's success must not be published while the
+      // credentials are still unresolved, or the page would flash "no
+      // credentials" for an Account that has them. A credential failure is
+      // reported in its own section instead of discarding a valid WebID/Pod
+      // inventory.
+      let nextCredentials: readonly CredentialView[] = EMPTY_CREDENTIALS;
+      let nextCredentialsError: string | null = null;
+      if (urls.clientCredentials) {
+        try {
+          // The shared reader resolves each advertised detail URL under the
+          // captured Account issuer, so the collection label is never mistaken
+          // for the resource and no auth follows an unrelated origin.
+          const listed = await listAccountClientCredentials({
+            collection: urls.clientCredentials,
+            accountIndex: idpIndex,
+            assertCurrent: () => {
+              if (capture.generation !== generationRef.current
+                || capture.scopeKey !== scopeKeyRef.current) {
+                throw new Error('xpod-account-session-changed');
+              }
+              capture.assertAccount?.();
+            },
+          });
+          // The client-credential collection is already scoped by the
+          // authenticated Account. The WebID inventory is a separate resource
+          // and can be incomplete (a failed WebID request, a local provision
+          // scope, or an Account that owns several WebIDs), so it must never
+          // hide credentials the Account actually owns.
+          nextCredentials = listed.credentials.map((credential) => ({
+            id: credential.clientId,
+            resourceUrl: credential.resource,
+            webId: credential.webId,
+          }));
+          // A 200 detail that cannot prove the collection label's owner is
+          // malformed data, not an empty Account. Do not present the remaining
+          // rows as the authoritative inventory; surface the dedicated error.
+          if (listed.unverified > 0) nextCredentialsError = copy.credentialsLoadFailed;
+        } catch {
+          // A switched session is not a credential failure: publish nothing for
+          // the old read instead of showing its error on the new Account.
+          if (capture.generation !== generationRef.current
+            || capture.scopeKey !== scopeKeyRef.current
+            || !accountCapabilityIsCurrent(capture.assertAccount)) return;
+          // A failed listing is not proof that the Account has no credentials.
+          nextCredentialsError = copy.credentialsLoadFailed;
         }
-      } else {
-        setCredentials([]);
       }
-      setAccountError(scopedLookupError);
+
+      publishAccountView(capture, () => ({
+        scopeKey: capture.scopeKey,
+        generation: capture.generation,
+        read: capture.read,
+        webIds: nextWebIds,
+        pods: nextPods,
+        bindings: nextBindings,
+        credentials: nextCredentials,
+        credentialsError: nextCredentialsError,
+        loadError: scopedLookupError,
+        inventoryUnknown: false,
+      }));
     } catch (err) {
       console.error('Failed to fetch account data:', err);
-      setWebIds([]);
-      setPods([]);
-      setCredentials([]);
-      setAccountError(accountActionError(err, '无法加载账号信息，请重试。'));
+      // The read failed as a whole, so nothing is known about this Account's
+      // inventory. The view is emptied and the failure is reported once; the
+      // sections that would otherwise claim "none" are not rendered while this
+      // error stands.
+      publishAccountView(capture, (view) => ({
+        ...view,
+        webIds: EMPTY_WEB_IDS,
+        pods: EMPTY_PODS,
+        bindings: EMPTY_BINDINGS,
+        credentials: EMPTY_CREDENTIALS,
+        credentialsError: null,
+        loadError: accountActionError(err, '无法加载账号信息，请重试。'),
+        inventoryUnknown: true,
+      }));
     }
-  }, [accountBindingsUrl, accountClientCredentialsUrl, accountPodUrl, accountWebIdUrl, idpIndex]);
+  }, [copy.credentialsLoadFailed, idpIndex, publishAccountView]);
+
+  /**
+   * Start one read of the current session, ordered against every other read.
+   *
+   * The capability closure is bound here, at kickoff, so a logout or account
+   * switch that happens while the request is in flight is visible to the read
+   * after its last await instead of only cancelling the effect that started it.
+   */
+  const startRead = useCallback((urls: AccountControlUrls) => {
+    // A kickoff can be deferred past the commit that superseded it. The scope key
+    // is part of the check because a switch always produces a new one, while the
+    // generation alone would let a stale closure read the new session's URLs.
+    if (!urls.resolved || urls.scopeKey !== scopeKeyRef.current) return;
+    const capture: AccountReadCapture = {
+      generation: generationRef.current,
+      scopeKey: urls.scopeKey,
+      read: latestReadRef.current + 1,
+      assertAccount: bindAccountCapability?.(),
+    };
+    latestReadRef.current = capture.read;
+    void fetchData(capture, urls);
+  }, [bindAccountCapability, fetchData]);
+
+  const reloadAccount = useCallback(() => startRead(resolvedControlUrls), [resolvedControlUrls, startRead]);
 
   useEffect(() => {
-    let active = true;
-    void Promise.resolve().then(() => {
-      if (active) {
-        void fetchData();
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [fetchData]);
+    // Deferred one microtask so a superseded kickoff never starts a request it
+    // would immediately have to discard; `startRead` re-checks the session.
+    void Promise.resolve().then(() => startRead(resolvedControlUrls));
+  }, [resolvedControlUrls, startRead]);
+
+  // One alert slot, two sources: an action that just failed is what the user
+  // needs to read first, while a read failure stays visible until dismissed or
+  // replaced by a successful read of the same session.
+  const pageError = accountError ?? view.loadError;
+  const dismissPageError = useCallback(() => {
+    setAccountError(null);
+    if (view.loadError === null) return;
+    setSession((previous) => (previous.generation === generation
+      ? { ...previous, view: { ...previous.view, loadError: null } }
+      : previous));
+    // Dismissing a failed read must not strand the page with its sections
+    // hidden, so the dismissal is also the retry.
+    void reloadAccount();
+  }, [generation, reloadAccount, view.loadError]);
+  // An unread inventory shows no section that would claim the Account is empty.
+  const showInventory = !inventoryUnknown;
 
   const handleLogout = async () => {
     clearConsentContinuation();
     clearManagementContinuation();
-    if (!accountLogoutUrl) return;
+    if (!resolvedControlUrls.logout) return;
     setIsLoading(true);
     setAccountError(null);
     try {
-      const res = await fetch(scopeAccountUrl(accountLogoutUrl), {
+      const res = await fetch(scopeAccountUrl(resolvedControlUrls.logout), {
         method: 'POST',
         headers: storedAccountTokenHeaders(),
         credentials: 'include',
@@ -485,13 +742,41 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
     setRemovalError(null);
     try {
       action.assertAccount?.();
-      const resourceUrl = await resolveHostedAccountControlUrl(action.kind === 'pod' ? action.target.deletionUrl : action.target.resourceUrl, fetch, idpIndex);
+      if (action.kind === 'credential') {
+        // Revoke through the same shared Account capability the applet uses:
+        // it re-reads the advertised detail URL, verifies the exact id/WebID,
+        // and only then DELETEs, without following redirects.
+        if (!resolvedControlUrls.clientCredentials) throw new Error('xpod-account-session-changed');
+        const capability = createAccountClientCredentialsCapability({
+          collection: resolvedControlUrls.clientCredentials,
+          accountIndex: idpIndex,
+          assertCurrent: () => {
+            action.assertAccount?.();
+            if (generation !== generationRef.current || scopeKey !== scopeKeyRef.current) {
+              throw new Error('xpod-account-session-changed');
+            }
+          },
+        });
+        await capability.revoke({
+          clientId: action.target.id,
+          resource: action.target.resourceUrl,
+          webId: action.target.webId,
+        });
+        action.assertAccount?.();
+        await reloadAccount();
+        action.assertAccount?.();
+        setPendingRemoval(null);
+        return;
+      }
+      const resourceUrl = await resolveHostedAccountControlUrl(action.target.deletionUrl, fetch, idpIndex);
       action.assertAccount?.();
       if (!resourceUrl) throw new Error('xpod-account-session-changed');
-      const res = await fetch(scopeAccountUrl(resourceUrl), { method: 'DELETE', headers: storedAccountTokenHeaders(), credentials: 'include' });
+      const res = await fetch(scopeAccountUrl(resourceUrl), {
+        method: 'DELETE', headers: storedAccountTokenHeaders(), credentials: 'include',
+      });
       action.assertAccount?.();
       if (res.ok) {
-        await fetchData();
+        await reloadAccount();
         action.assertAccount?.();
         setPendingRemoval(null);
       } else {
@@ -555,14 +840,15 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
 
   const handleCreateCredential = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!accountClientCredentialsUrl || !credentialWebId || !credentialName.trim()) return;
+    if (!resolvedControlUrls.clientCredentials || !credentialWebId || !credentialName.trim()) return;
     setIsLoading(true);
     setAccountError(null);
     try {
-      const res = await fetch(scopeAccountUrl(accountClientCredentialsUrl), {
+      const res = await fetch(scopeAccountUrl(resolvedControlUrls.clientCredentials), {
         method: 'POST',
-        headers: storedAccountTokenHeaders({ 'Content-Type': 'application/json', Accept: 'application/json' }),
+        headers: storedAccountTokenHeaders({ 'Content-Type': 'application/json', Accept: 'application/json' }, idpIndex),
         credentials: 'include',
+        redirect: 'error',
         body: JSON.stringify({ name: credentialName.trim(), webId: credentialWebId }),
       });
       if (res.ok) {
@@ -571,7 +857,7 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
         setShowCreateCredential(false);
         setCredentialWebId('');
         setCredentialName('');
-        await fetchData();
+        await reloadAccount();
       } else {
         setAccountError(await responseError(res, '无法创建客户端凭据，请重试。'));
       }
@@ -592,7 +878,6 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
     setShowCreateCredential(true);
   };
 
-  const accountLocale = resolveXpodAccountPageLocale(locale);
   const signInCopy = resolvePodSignInCopy(accountLocale);
   const pendingInteraction = currentInteractionScope();
   // Only the provider's own pending flag, together with this page's scoped
@@ -656,9 +941,7 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
   const credentialEntries: CredentialEntry[] = credentials.map((credential) => ({
     id: credential.id,
     label: credential.id,
-    webIdName: credential.webId
-      ? webIdLabelById.get(credential.webId) ?? webIdShortName(credential.webId)
-      : '',
+    webIdName: webIdLabelById.get(credential.webId) ?? webIdShortName(credential.webId),
   }));
 
   const handleRemoveWebIdEntry = (entry: WebIdEntry) => {
@@ -758,13 +1041,13 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
           </div>
         </div>
 
-        {accountError ? (
+        {pageError ? (
           <div role="alert" className="flex items-start gap-3 rounded-xl border border-destructive/30 bg-destructive/10 p-4 text-destructive">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-            <p className="min-w-0 flex-1 text-sm leading-5">{accountError}</p>
+            <p className="min-w-0 flex-1 text-sm leading-5">{pageError}</p>
             <button
               type="button"
-              onClick={() => setAccountError(null)}
+              onClick={dismissPageError}
               className="rounded p-1 text-destructive/70 transition-colors hover:bg-destructive/10 hover:text-destructive"
               aria-label={copy.closeError}
             >
@@ -790,7 +1073,7 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
           />
         ) : null}
 
-        {accountPodUrl ? (
+        {resolvedControlUrls.pod ? (
           <section aria-label={copy.workspaceTitle} className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0">
               <h2 className="text-sm font-semibold">{copy.workspaceTitle}</h2>
@@ -800,23 +1083,30 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
           </section>
         ) : null}
 
-        <WebIdSection
-          webIds={webIdEntries}
-          locale={accountLocale}
-          onRemoveStorage={handleRemoveWebIdEntry}
-          removeStorageLabel={copy.deletePod}
-          authorizeStorageLabel={copy.enablePodDeletion}
-          onAuthorizeStorage={(entry) => void beginDeletionAuthorization(podForWebId(entry.id))}
-          onAuthorizeUnlinkedPod={(entry) => void beginDeletionAuthorization(pods.find((pod) => pod.id === entry.id))}
-          unlinkedPods={unlinkedPodEntries}
-          onRemoveUnlinkedPod={handleRemoveUnlinkedPod}
-        />
-        {webIds.length > 0 && pods.length === 0 ? (
+        {showInventory ? (
+          <WebIdSection
+            webIds={webIdEntries}
+            locale={accountLocale}
+            onRemoveStorage={handleRemoveWebIdEntry}
+            removeStorageLabel={copy.deletePod}
+            authorizeStorageLabel={copy.enablePodDeletion}
+            onAuthorizeStorage={(entry) => void beginDeletionAuthorization(podForWebId(entry.id))}
+            onAuthorizeUnlinkedPod={(entry) => void beginDeletionAuthorization(pods.find((pod) => pod.id === entry.id))}
+            unlinkedPods={unlinkedPodEntries}
+            onRemoveUnlinkedPod={handleRemoveUnlinkedPod}
+          />
+        ) : null}
+        {showInventory && webIds.length > 0 && pods.length === 0 ? (
           <p className="text-[13px] text-muted-foreground">{copy.noPodOnDevice}</p>
         ) : null}
 
-        {accountClientCredentialsUrl ? (
+        {resolvedControlUrls.clientCredentials && showInventory ? (
           <>
+            {credentialsError ? (
+              <section role="alert" aria-label={copy.credentialsTitle} className={`${cardClass} p-4`}>
+                <p className="text-sm text-destructive">{credentialsError}</p>
+              </section>
+            ) : (
             <CredentialSection
               credentials={credentialEntries}
               canCreate={webIds.length > 0 && !isLoading}
@@ -834,6 +1124,7 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
                 revokeCredential: copy.revokeCredential,
               }}
             />
+            )}
 
             {showCreateCredential ? (
               <form onSubmit={handleCreateCredential} className={`${cardClass} space-y-3 p-4`}>

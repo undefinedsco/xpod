@@ -10,8 +10,10 @@ import type { ProviderRuntimeExecuteInput } from '../../../src/api/ai-gateway/pr
 import type { GatewayEvent } from '../../../src/api/ai-gateway/types';
 import { InMemorySessionAffinityStore } from '../../../src/api/ai-gateway/routing/InMemorySessionAffinityStore';
 import { ModelRouter } from '../../../src/api/ai-gateway/routing/ModelRouter';
+import type { WorkloadAdmission } from '../../../src/api/ai-gateway/routing/WorkloadAdmission';
 import { ProviderHttpTransport } from '../../../src/api/service/provider-http-transport';
 import type { AuthContext } from '../../../src/api/auth/AuthContext';
+import { VectorService } from '../../../src/api/service/VectorService';
 
 const WEB_ID = 'https://id.example/alice/profile/card#me';
 const AUTH: AuthContext = {
@@ -78,6 +80,7 @@ function serviceWith(
     renewCredential?: GatewayCredentialStore['renewCredential'];
     vaultOpen?: CredentialVault['open'];
     execute?: (input: ProviderRuntimeExecuteInput) => AsyncIterable<GatewayEvent>;
+    workloadAdmission?: WorkloadAdmission;
   } = {},
 ): {
   service: AiGatewayService;
@@ -127,12 +130,25 @@ function serviceWith(
         now: () => now,
       }),
       credentials: store,
+      workloadAdmission: options.workloadAdmission,
       vault,
       runtimes,
       now: () => now,
       usageRecorder: options.usageRecorder,
     }),
   };
+}
+
+function jsonSse(events: Array<Record<string, unknown>>): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  return new ReadableStream({
+    start(controller) {
+      for (const event of events) {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      }
+      controller.close();
+    },
+  });
 }
 
 function kimiSse(): ReadableStream<Uint8Array> {
@@ -147,6 +163,121 @@ function kimiSse(): ReadableStream<Uint8Array> {
 }
 
 describe('AiGatewayService', () => {
+  it('preempts an index request on the same connection before starting interactive inference', async () => {
+    const row = credential({ id: 'same-account', provider: 'openai', models: ['gpt-5'] });
+    const workloadAdmission = new InMemorySessionAffinityStore({ secret: '0123456789abcdef0123456789abcdef' }).workloadAdmission;
+    const order: string[] = [];
+    const fixture = serviceWith([row], undefined, {
+      workloadAdmission,
+      execute: async function* () {
+        order.push('interactive-start');
+        yield { type: 'response.started', id: 'fixture' };
+        yield { type: 'text.delta', text: 'ok' };
+        yield { type: 'response.completed', finishReason: 'stop' };
+      },
+    });
+    let announceIndex!: () => void;
+    const indexStarted = new Promise<void>((resolve) => { announceIndex = resolve; });
+    const index = fixture.service.runIndexRequest(WEB_ID, {
+      provider: 'openai', model: 'text-embedding-3-small', credentialId: row.id, credentialIri: row.credentialIri,
+    }, async (signal) => {
+      announceIndex();
+      await new Promise((_, reject) => signal.addEventListener('abort', () => {
+        order.push('index-cancelled');
+        reject(signal.reason);
+      }, { once: true }));
+    });
+    await indexStarted;
+    await fixture.service.complete({
+      auth: AUTH, protocol: 'chatCompletions',
+      body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] },
+    });
+    await expect(index).resolves.toBeUndefined();
+    expect(order).toEqual(['index-cancelled', 'interactive-start']);
+    expect(fixture.store.recordFailure).not.toHaveBeenCalled();
+  });
+
+  it('uses the same reservation for the standalone vector service and its selected Pod connection', async () => {
+    const model = 'text-embedding-3-small';
+    const row = credential({ id: 'vector-account', provider: 'openai', models: [model] });
+    const chat = credential({ id: 'chat-account', provider: 'openai', models: ['gpt-5'], priority: 1 });
+    const workloadAdmission = new InMemorySessionAffinityStore({ secret: '0123456789abcdef0123456789abcdef' }).workloadAdmission;
+    const { service, vault } = serviceWith([chat, row], undefined, { workloadAdmission });
+    const binding = {
+      provider: 'openai', model, credentialId: row.id, credentialIri: row.credentialIri,
+    };
+    const embeddingService = {
+      embed: vi.fn(),
+      embedBatch: vi.fn(async () => {
+        await expect(service.runIndexRequest(WEB_ID, binding, async () => 'index')).resolves.toBeUndefined();
+        return [[0.3, 0.6]];
+      }),
+    };
+    const vector = new VectorService({
+      embeddingService, cssBaseUrl: 'https://pod.example', gateway: service,
+    });
+    await expect(vector.embedBatch(['fixture'], binding.model, AUTH)).resolves.toEqual([[0.3, 0.6]]);
+    expect(embeddingService.embedBatch).toHaveBeenNthCalledWith(
+      1, ['fixture'], expect.objectContaining({ provider: 'openai' }), binding.model,
+      { abortSignal: expect.any(AbortSignal), maxRetries: 0 },
+    );
+    await expect(vector.embed('fixture', `openai/${model}`, AUTH)).resolves.toEqual([0.3, 0.6]);
+    expect(embeddingService.embedBatch).toHaveBeenNthCalledWith(
+      2, ['fixture'], expect.objectContaining({ provider: 'openai' }), model,
+      { abortSignal: expect.any(AbortSignal), maxRetries: 0 },
+    );
+    await expect(vector.embed('fixture', 'gpt-5', AUTH)).rejects.toMatchObject({ code: 'model_not_available' });
+    await expect(vector.embed('fixture', 'missing-embedding', AUTH)).rejects.toMatchObject({ code: 'model_not_available' });
+    expect(embeddingService.embedBatch).toHaveBeenCalledTimes(2);
+    expect(vault.open).toHaveBeenCalledTimes(2);
+    expect(vault.open).toHaveBeenNthCalledWith(1, { webId: WEB_ID }, row.credentialIri, row.provider, row.encryptedSecret);
+    expect(vault.open).toHaveBeenNthCalledWith(2, { webId: WEB_ID }, row.credentialIri, row.provider, row.encryptedSecret);
+    await expect(service.runIndexRequest(WEB_ID, binding, async () => 'index')).resolves.toEqual({ value: 'index' });
+  });
+
+  it('does not open a Messages credential that advertises the same embedding model', async () => {
+    const model = 'opaque-model-id';
+    const connection = (id: string, offeringId: string, priority: number) => ({
+      ...credential({ id, provider: 'custom', models: [model], metadata: { offeringId }, priority }),
+      embeddingModels: [model],
+      runtimeCredential: { baseUrl: 'https://fixture.invalid/v1' },
+    });
+    const messages = connection('messages', 'anthropic-compatible', 1);
+    const vectors = connection('vectors', 'openai-compatible', 2);
+    const { service, vault } = serviceWith([messages, vectors]);
+    const dispatch = vi.fn(async () => [0.1]);
+    await expect(service.executePodEmbedding(AUTH, model, dispatch)).resolves.toEqual([0.1]);
+    expect(dispatch).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'custom', baseUrl: 'https://fixture.invalid/v1' }), model, undefined,
+    );
+    expect(vault.open).toHaveBeenCalledTimes(1);
+    expect(vault.open).toHaveBeenCalledWith(
+      { webId: WEB_ID }, vectors.credentialIri, vectors.provider, vectors.encryptedSecret,
+    );
+  });
+
+  it('resolves an index connection from the exact task Pod and retains it after exhaustion', async () => {
+    const owner = { webId: WEB_ID, podUrl: 'https://pod.example/alice/' };
+    const model = { provider: 'openai', model: 'text-embedding-3-small' };
+    const first = credential({
+      id: 'first', provider: 'openai', priority: 10,
+      metadata: { offeringId: 'api-platform', baseUrl: 'https://unused.example.invalid/v1' },
+    });
+    const second = credential({ id: 'second', provider: 'openai', priority: 20 });
+    const { service, store, vault } = serviceWith([first, second]);
+    const selected = await service.resolveIndexEmbedding(owner, model);
+    expect(selected?.config).toMatchObject({ baseUrl: 'https://api.openai.com/v1', credentialId: 'first' });
+    expect(store.listCredentials).toHaveBeenCalledWith({
+      webId: WEB_ID, deployment: 'cloud', taskPodUrl: owner.podUrl,
+    });
+    expect(vault.open).toHaveBeenCalledWith({ webId: WEB_ID, podUrl: owner.podUrl }, first.credentialIri, 'openai', first.encryptedSecret);
+    expect(selected?.binding).toEqual({ ...model, credentialId: first.id, credentialIri: first.credentialIri });
+
+    first.quota = { status: 'exhausted' };
+    await expect(service.resolveIndexEmbedding(owner, model, selected!.binding)).resolves.toBeUndefined();
+    expect(vault.open).toHaveBeenCalledTimes(1);
+  });
+
   it('records final upstream token usage once for the resolved Pod principal', async () => {
     const usageRecorder = vi.fn(async() => {});
     const { service } = serviceWith([
@@ -256,6 +387,21 @@ describe('AiGatewayService', () => {
     ]);
 
     await expect(service.listModels(AUTH)).resolves.toEqual([]);
+  });
+
+  it('qualifies only ambiguous model ids whose existing qualified route is unshadowed', async () => {
+    const shared = 'team/shared';
+    const shadowed = 'openai/' + shared;
+    const { service } = serviceWith([
+      credential({ id: 'openai', provider: 'openai', models: [shared] }),
+      credential({ id: 'deepseek', provider: 'deepseek', models: [shared, shadowed] }),
+    ]);
+    const models = await service.listModels(AUTH);
+    expect(models.map(({ id, owned_by, xpod_route_id }) => [id, owned_by, xpod_route_id])).toEqual([
+      [shared, 'openai', undefined],
+      [shared, 'deepseek', 'deepseek/team/shared'],
+      [shadowed, 'deepseek', undefined],
+    ]);
   });
 
   it('lists provider registry and discovered models only when an active unrestricted credential exists for that provider', async () => {
@@ -863,18 +1009,73 @@ describe('AiGatewayService', () => {
     ]);
   });
 
-  it('accepts a locally imported OAuth subscription session for a local-connect offering', async() => {
+  it('refuses an imported OpenAI CLI subscription before opening or refreshing it', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
     const runtimeExecute = vi.fn(async function* () {
-      yield { type: 'response.started' as const, id: 'chatcmpl-local-subscription' };
+      yield { type: 'response.started' as const, id: 'unreachable' };
       yield { type: 'response.completed' as const, finishReason: 'stop' };
     });
+    const vaultOpen = vi.fn(async () => ({ accessToken: 'local-subscription-token', refreshToken: 'fixture-refresh' }));
+    const renewCredential = vi.fn(async () => true);
     const registry = createDefaultProviderRegistry();
     const credentials = [credential({
       id: 'openai_local_subscription',
       provider: 'openai',
       authMode: 'deviceCodeOAuth',
       models: ['gpt-5'],
+      // Already expired, so any admitted path would try to renew it first.
+      expiresAt: new Date('2026-07-22T00:00:00.000Z'),
       metadata: { offeringId: 'official-subscription', source: 'local-codex-auth-json' },
+    })];
+    const store: GatewayCredentialStore = { listCredentials: vi.fn(async() => credentials), renewCredential };
+    const service = new AiGatewayService({
+      deployment: 'local',
+      registry,
+      router: new ModelRouter({
+        registry,
+        affinityStore: new InMemorySessionAffinityStore({ secret: '0123456789abcdef0123456789abcdef' }),
+        credentials: store.listCredentials,
+      }),
+      credentials: store,
+      vault: {
+        seal: vi.fn(),
+        rewrap: vi.fn(),
+        open: vaultOpen,
+      },
+      runtimes: { get: vi.fn(() => ({ execute: runtimeExecute })) } as unknown as ProviderRuntimeRegistry,
+    });
+
+    await expect(service.complete({
+      auth: AUTH,
+      protocol: 'chatCompletions',
+      body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] },
+    })).rejects.toMatchObject({
+      code: 'credential_unavailable',
+      status: 403,
+      details: {
+        provider: 'openai',
+        offeringId: 'official-subscription',
+        reason: 'application_registration_unavailable',
+      },
+    });
+    // No credential secret was opened, no refresh token was spent, and the
+    // provider runtime never ran.
+    expect(vaultOpen).not.toHaveBeenCalled();
+    expect(renewCredential).not.toHaveBeenCalled();
+    expect(runtimeExecute).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+  });
+
+  it('keeps the OpenAI API-key route unchanged while the subscription is unadmitted', async () => {
+    const captured: string[] = [];
+    const registry = createDefaultProviderRegistry();
+    const credentials = [credential({
+      id: 'openai_api_key',
+      provider: 'openai',
+      authMode: 'apiKey',
+      models: ['gpt-5'],
+      metadata: { offeringId: 'api-platform' },
     })];
     const store: GatewayCredentialStore = { listCredentials: vi.fn(async() => credentials) };
     const service = new AiGatewayService({
@@ -889,17 +1090,29 @@ describe('AiGatewayService', () => {
       vault: {
         seal: vi.fn(),
         rewrap: vi.fn(),
-        open: vi.fn(async() => ({ accessToken: 'local-subscription-token' })),
+        open: vi.fn(async() => ({ apiKey: 'sk-openai-api-key' })),
       },
-      runtimes: { get: vi.fn(() => ({ execute: runtimeExecute })) } as unknown as ProviderRuntimeRegistry,
+      runtimes: new ProviderRuntimeRegistry({
+        registry,
+        transport: new ProviderHttpTransport({
+          fetch: (async(url: string | URL | Request) => {
+            captured.push(String(url));
+            return new Response(jsonSse([
+              { type: 'response.created', response: { id: 'resp_api_key' } },
+              { type: 'response.output_text.delta', delta: 'ok' },
+              { type: 'response.completed', response: { status: 'completed' } },
+            ]), { status: 200 });
+          }) as typeof fetch,
+        }),
+      }),
     });
 
-    await expect(service.complete({
+    await service.complete({
       auth: AUTH,
       protocol: 'chatCompletions',
       body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] },
-    })).resolves.toBeDefined();
-    expect(runtimeExecute).toHaveBeenCalledOnce();
+    });
+    expect(captured).toEqual(['https://api.openai.com/v1/responses']);
   });
 
   it('rejects Kimi API-key credentials with OAuth-only offering metadata before runtime dispatch', async() => {
@@ -1038,11 +1251,20 @@ describe('AiGatewayService', () => {
     expect(fixture.store.listCredentials).toHaveBeenNthCalledWith(2, expect.objectContaining({ auth: AUTH }));
   });
 
-  it('fails over before client events when a runtime preserves an untyped HTTP 429', async() => {
+  it.each([
+    [undefined, 60_000],
+    ['95', 95_000],
+    ['Thu, 23 Jul 2026 00:02:00 GMT', 120_000],
+  ])('fails over before client events and records the HTTP 429 cooldown for %s', async(retryAfter, delayMs) => {
     const attempts: string[] = [];
     const runtimeExecute = vi.fn(async function* (input) {
       attempts.push(input.apiKey);
       if (attempts.length === 1) {
+        if (retryAfter) {
+          throw new GatewayProtocolError('Provider is rate limited', {
+            code: 'provider_error', status: 429, details: { classification: 'rate_limited', retryAfter },
+          });
+        }
         throw Object.assign(new Error('rate limited'), { status: 429 });
       }
       yield { type: 'response.started' as const, id: 'resp_1' };
@@ -1082,7 +1304,7 @@ describe('AiGatewayService', () => {
       auth: AUTH,
     }));
     const recorded = vi.mocked(fixture.store.recordFailure!).mock.calls[0][0];
-    expect(recorded.rateLimitResetAt!.getTime() - recorded.occurredAt!.getTime()).toBe(60_000);
+    expect(recorded.rateLimitResetAt!.getTime() - recorded.occurredAt!.getTime()).toBe(delayMs);
   });
 /** Drains an execution event stream, surfacing any upstream failure to the caller. */
 async function drain(events: AsyncIterable<unknown>): Promise<void> {
@@ -1420,5 +1642,307 @@ describe('AiGatewayService credential failure version guard', () => {
 
     expect(vi.mocked(store.recordFailure!).mock.calls[0][0].expectedVersion).toBe(1);
     expect(row.health).toBe('healthy');
+  });
+});
+
+describe('AiGatewayService transient-failure offering scope', () => {
+  // Bailian ships a metered `pay-as-you-go` API platform and an included
+  // `token-plan` behind the same runtime provider, so a 429 on the included plan
+  // must not drift the retry onto metered billing.
+  const tokenPlan = (id: string, priority: number) => credential({
+    id, provider: 'bailian', models: ['qwen-max'], priority,
+    metadata: { offeringId: 'token-plan' },
+  });
+  const metered = (id: string, priority: number) => credential({
+    id, provider: 'bailian', models: ['qwen-max'], priority,
+    metadata: { offeringId: 'pay-as-you-go' },
+  });
+  const rateLimited = (retryAfter = '17') => new GatewayProtocolError('Provider is rate limited', {
+    code: 'provider_error',
+    status: 429,
+    details: { classification: 'rate_limited', retryAfter },
+  });
+
+  it('replaces a transient 429 with a same-offering peer and never calls the metered credential', async() => {
+    const attempted: string[] = [];
+    const fixture = serviceWith(
+      [tokenPlan('included_primary', 1), tokenPlan('included_peer', 2), metered('metered', 3)],
+      undefined,
+      { vaultOpen: vi.fn(async(_principal, credentialIri) => ({ apiKey: credentialIri.split('#')[1] })) },
+    );
+    (fixture.service as unknown as { runtimes: ProviderRuntimeRegistry }).runtimes = {
+      get: vi.fn(() => ({
+        execute: vi.fn(async function* (input: ProviderRuntimeExecuteInput) {
+          attempted.push(input.apiKey);
+          if (input.apiKey === 'included_primary') throw rateLimited();
+          yield { type: 'response.started' as const, id: 'resp_1' };
+          yield { type: 'response.completed' as const, finishReason: 'stop' };
+        }),
+      })),
+    } as unknown as ProviderRuntimeRegistry;
+
+    await expect(fixture.service.complete({
+      auth: AUTH,
+      protocol: 'chatCompletions',
+      body: { model: 'qwen-max', messages: [{ role: 'user', content: 'hi' }] },
+    })).resolves.toBeDefined();
+    // The same-offering peer serves the retry; the metered row is never dispatched.
+    expect(attempted).toEqual(['included_primary', 'included_peer']);
+    expect(vi.mocked(fixture.store.recordFailure!)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(fixture.store.recordFailure!).mock.calls[0][0].credentialId).toBe('included_primary');
+  });
+
+  it('preserves the original 429 and its Retry-After when only a different offering remains', async() => {
+    const attempted: string[] = [];
+    const fixture = serviceWith([tokenPlan('included_primary', 1), metered('metered', 2)]);
+    (fixture.service as unknown as { runtimes: ProviderRuntimeRegistry }).runtimes = {
+      get: vi.fn(() => ({
+        execute: vi.fn(async function* (input: ProviderRuntimeExecuteInput) {
+          attempted.push(input.apiKey);
+          throw rateLimited();
+        }),
+      })),
+    } as unknown as ProviderRuntimeRegistry;
+
+    await expect(fixture.service.complete({
+      auth: AUTH,
+      protocol: 'chatCompletions',
+      body: { model: 'qwen-max', messages: [{ role: 'user', content: 'hi' }] },
+    })).rejects.toMatchObject({
+      code: 'provider_error',
+      status: 429,
+      details: { classification: 'rate_limited', retryAfter: '17' },
+    });
+    expect(attempted).toEqual(['sk-primary']);
+    // The included 429 still cools down; the metered row is never touched.
+    expect(vi.mocked(fixture.store.recordFailure!)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(fixture.store.recordFailure!).mock.calls[0][0].credentialId).toBe('included_primary');
+  });
+
+  it('keeps ordinary API-key failover working when the catalog proves one offering', async() => {
+    const attempted: string[] = [];
+    const fixture = serviceWith([
+      credential({ id: 'primary', provider: 'openai', models: ['gpt-5'], priority: 1 }),
+      credential({ id: 'backup', provider: 'openai', models: ['gpt-5'], priority: 2 }),
+    ]);
+    (fixture.service as unknown as { runtimes: ProviderRuntimeRegistry }).runtimes = {
+      get: vi.fn(() => ({
+        execute: vi.fn(async function* (input: ProviderRuntimeExecuteInput) {
+          attempted.push(input.apiKey);
+          if (input.apiKey === 'sk-primary') throw rateLimited();
+          yield { type: 'response.started' as const, id: 'resp_1' };
+          yield { type: 'response.completed' as const, finishReason: 'stop' };
+        }),
+      })),
+    } as unknown as ProviderRuntimeRegistry;
+
+    await expect(fixture.service.complete({
+      auth: AUTH,
+      protocol: 'chatCompletions',
+      body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] },
+    })).resolves.toBeDefined();
+    expect(attempted).toEqual(['sk-primary', 'sk-backup']);
+  });
+
+  it('fails closed on an unresolved declared offering instead of retrying another billing', async() => {
+    const attempted: string[] = [];
+    // Two Bailian token-plan offerings share the `bailian-token-plan` runtime id,
+    // so an id-less row cannot prove which billing it belongs to.
+    const fixture = serviceWith([
+      credential({ id: 'ambiguous', provider: 'bailian-token-plan', models: ['qwen-max'], priority: 1 }),
+      credential({ id: 'token_plan', provider: 'bailian-token-plan', models: ['qwen-max'], priority: 2,
+        metadata: { offeringId: 'token-plan' } }),
+    ]);
+    (fixture.service as unknown as { runtimes: ProviderRuntimeRegistry }).runtimes = {
+      get: vi.fn(() => ({
+        execute: vi.fn(async function* (input: ProviderRuntimeExecuteInput) {
+          attempted.push(input.apiKey);
+          throw rateLimited();
+        }),
+      })),
+    } as unknown as ProviderRuntimeRegistry;
+
+    await expect(fixture.service.complete({
+      auth: AUTH,
+      protocol: 'chatCompletions',
+      body: { model: 'qwen-max', messages: [{ role: 'user', content: 'hi' }] },
+    })).rejects.toMatchObject({
+      code: 'provider_error',
+      status: 429,
+      details: { classification: 'rate_limited', retryAfter: '17' },
+    });
+    expect(attempted).toEqual(['sk-primary']);
+  });
+});
+
+describe('AiGatewayService request-level rotation', () => {
+  it('rotates equal-priority same-offering connections across independent requests', async() => {
+    const attempted: string[] = [];
+    const fixture = serviceWith([
+      credential({ id: 'first', provider: 'openai', models: ['gpt-5'], priority: 1 }),
+      credential({ id: 'second', provider: 'openai', models: ['gpt-5'], priority: 1 }),
+    ], undefined, {
+      vaultOpen: vi.fn(async(_principal, credentialIri) => ({ apiKey: credentialIri.split('#')[1] })),
+      execute: async function* (input: ProviderRuntimeExecuteInput) {
+        attempted.push(input.apiKey);
+        yield { type: 'response.started' as const, id: 'resp_1' };
+        yield { type: 'response.completed' as const, finishReason: 'stop' };
+      },
+    });
+    for (let count = 0; count < 4; count += 1) {
+      await fixture.service.complete({
+        auth: AUTH, protocol: 'chatCompletions',
+        body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] },
+      });
+    }
+    expect(attempted).toEqual(['first', 'second', 'first', 'second']);
+  });
+
+  it('keeps a lower-priority connection out of the rotation while a best-priority peer is healthy', async() => {
+    const attempted: string[] = [];
+    const fixture = serviceWith([
+      credential({ id: 'first', provider: 'openai', models: ['gpt-5'], priority: 1 }),
+      credential({ id: 'second', provider: 'openai', models: ['gpt-5'], priority: 1 }),
+      credential({ id: 'lower', provider: 'openai', models: ['gpt-5'], priority: 50 }),
+    ], undefined, {
+      vaultOpen: vi.fn(async(_principal, credentialIri) => ({ apiKey: credentialIri.split('#')[1] })),
+      execute: async function* (input: ProviderRuntimeExecuteInput) {
+        attempted.push(input.apiKey);
+        yield { type: 'response.started' as const, id: 'resp_1' };
+        yield { type: 'response.completed' as const, finishReason: 'stop' };
+      },
+    });
+    for (let count = 0; count < 6; count += 1) {
+      await fixture.service.complete({
+        auth: AUTH, protocol: 'chatCompletions',
+        body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] },
+      });
+    }
+    expect(attempted).toEqual(['first', 'second', 'first', 'second', 'first', 'second']);
+    expect(attempted).not.toContain('lower');
+  });
+
+  it('does not rotate a request pinned to an explicit credential', async() => {
+    const attempted: string[] = [];
+    const fixture = serviceWith([
+      credential({ id: 'first', provider: 'openai', models: ['gpt-5'], priority: 1 }),
+      credential({ id: 'second', provider: 'openai', models: ['gpt-5'], priority: 1 }),
+    ], undefined, {
+      vaultOpen: vi.fn(async(_principal, credentialIri) => ({ apiKey: credentialIri.split('#')[1] })),
+      execute: async function* (input: ProviderRuntimeExecuteInput) {
+        attempted.push(input.apiKey);
+        yield { type: 'response.started' as const, id: 'resp_1' };
+        yield { type: 'response.completed' as const, finishReason: 'stop' };
+      },
+    });
+    for (let count = 0; count < 2; count += 1) {
+      await fixture.service.complete({
+        auth: AUTH, protocol: 'chatCompletions',
+        body: {
+          model: 'gpt-5',
+          messages: [{ role: 'user', content: 'hi' }],
+          xpod_credential_id: 'second',
+        },
+      });
+    }
+    expect(attempted).toEqual(['second', 'second']);
+  });
+});
+
+describe('AiGatewayService transient-failure endpoint scope', () => {
+  const custom = (id: string, priority: number, baseUrl: string, extra: Partial<StoredGatewayCredential> = {}) =>
+    credential({
+      id, provider: 'custom', models: ['fixture-chat'], priority,
+      metadata: { offeringId: 'openai-compatible', baseUrl },
+      ...extra,
+    });
+  const rateLimited = () => new GatewayProtocolError('Provider is rate limited', {
+    code: 'provider_error',
+    status: 429,
+    details: { classification: 'rate_limited', retryAfter: '17' },
+  });
+
+  const fixture = (rows: StoredGatewayCredential[]) => {
+    const attempted: string[] = [];
+    const built = serviceWith(rows, undefined, {
+      vaultOpen: vi.fn(async(_principal, credentialIri) => ({ apiKey: credentialIri.split('#')[1] })),
+      execute: async function* (input: ProviderRuntimeExecuteInput) {
+        attempted.push(input.apiKey);
+        if (input.apiKey === 'anchor') throw rateLimited();
+        yield { type: 'response.started' as const, id: 'resp_1' };
+        yield { type: 'response.completed' as const, finishReason: 'stop' };
+      },
+    });
+    return { ...built, attempted };
+  };
+
+  it('retries a transient 429 on a same offering and same effective endpoint peer', async() => {
+    const { service, attempted } = fixture([
+      custom('anchor', 1, 'https://included.example/v1'),
+      custom('peer', 2, 'https://included.example/v1'),
+    ]);
+    await expect(service.complete({
+      auth: AUTH, protocol: 'chatCompletions',
+      body: { model: 'custom/fixture-chat', messages: [{ role: 'user', content: 'hi' }] },
+    })).resolves.toBeDefined();
+    expect(attempted).toEqual(['anchor', 'peer']);
+  });
+
+  it('preserves the original 429 when the only peer is the same offering on a different endpoint', async() => {
+    const { service, attempted } = fixture([
+      custom('anchor', 1, 'https://included.example/v1'),
+      custom('remote', 2, 'https://alternate.example/v1'),
+    ]);
+    await expect(service.complete({
+      auth: AUTH, protocol: 'chatCompletions',
+      body: { model: 'custom/fixture-chat', messages: [{ role: 'user', content: 'hi' }] },
+    })).rejects.toMatchObject({
+      code: 'provider_error',
+      status: 429,
+      details: { classification: 'rate_limited', retryAfter: '17' },
+    });
+    // The alternate destination is never dispatched.
+    expect(attempted).toEqual(['anchor']);
+  });
+
+  it('bounds the stored explicit runtime endpoint that overrides identical metadata', async() => {
+    const { service, attempted } = fixture([
+      custom('anchor', 1, 'https://included.example/v1'),
+      custom('stored', 2, 'https://included.example/v1',
+        { runtimeCredential: { baseUrl: 'https://alternate.example/v1' } }),
+    ]);
+    await expect(service.complete({
+      auth: AUTH, protocol: 'chatCompletions',
+      body: { model: 'custom/fixture-chat', messages: [{ role: 'user', content: 'hi' }] },
+    })).rejects.toMatchObject({ status: 429, details: { retryAfter: '17' } });
+    expect(attempted).toEqual(['anchor']);
+  });
+
+  it('bounds a nested runtime endpoint override that metadata.baseUrl does not reveal', async() => {
+    const nested = (id: string, priority: number, baseUrl: string) => credential({
+      id, provider: 'custom', models: ['fixture-chat'], priority,
+      metadata: { offeringId: 'openai-compatible', runtimeCredential: { baseUrl } },
+    });
+    const { service, attempted } = fixture([
+      nested('anchor', 1, 'https://included.example/v1'),
+      nested('remote', 2, 'https://alternate.example/v1'),
+    ]);
+    await expect(service.complete({
+      auth: AUTH, protocol: 'chatCompletions',
+      body: { model: 'custom/fixture-chat', messages: [{ role: 'user', content: 'hi' }] },
+    })).rejects.toMatchObject({ status: 429, details: { retryAfter: '17' } });
+    expect(attempted).toEqual(['anchor']);
+  });
+
+  it('treats the same normalized endpoint as one scope and the same offering as required', async() => {
+    const { service, attempted } = fixture([
+      custom('anchor', 1, 'https://included.example/v1'),
+      custom('peer', 2, 'https://included.example/v1/'),
+    ]);
+    await expect(service.complete({
+      auth: AUTH, protocol: 'chatCompletions',
+      body: { model: 'custom/fixture-chat', messages: [{ role: 'user', content: 'hi' }] },
+    })).resolves.toBeDefined();
+    expect(attempted).toEqual(['anchor', 'peer']);
   });
 });

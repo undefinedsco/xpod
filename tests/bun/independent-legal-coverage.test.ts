@@ -48,6 +48,18 @@ test('the accounting join cannot cover absent members or silently treat static/n
   expect(report.uncovered.find(row => row.path === 'engine.node')?.reason).toBe('Native bytes require original native grant scope');
   expect(report.uncovered.find(row => row.path === 'static/app.js')?.reason).toBe('Static or UI generated output lacks verified source and grant mapping');
 });
+test('source grant requires actual notices but not similarly named verifier program inputs', () => {
+  const f = fixture();
+  const base = 'packages/xpod-client/';
+  f.files[base + 'notice-source-archive.ts'] = Buffer.from('export const format = 1;');
+  f.files[base + 'notice-verifier-trusted-root.original.jsonl'] = Buffer.from('{}\n');
+  const binding = { path: 'index.ts', sourcePath: base + 'index.ts', grantSourcePath: 'LICENSE' };
+  const check = () => inspectExactSourceGrantBinding(binding, f.view(), f.source(),
+    bytes => verifyMitGrantText(bytes, template), explicitLicenseConflicts);
+  expect(check()).toEqual([]);
+  f.files[base + 'NOTICE-Upstream.md'] = Buffer.from('Original upstream attribution');
+  expect(check()).toEqual(['Applicable original notice is not retained: ' + base + 'NOTICE-Upstream.md']);
+});
 test('supported Apache source declarations do not mask other explicit grants', () => {
   expect(explicitLicenseConflicts(Buffer.from('// SPDX-License-Identifier: Apache-2.0'), 'Apache-2.0')).toEqual([]);
   expect(explicitLicenseConflicts(Buffer.from('// SPDX-License-Identifier: GPL-3.0-only'), 'Apache-2.0').length > 0).toBe(true);

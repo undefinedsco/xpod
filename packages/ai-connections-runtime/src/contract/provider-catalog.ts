@@ -65,6 +65,8 @@ export const BROWSER_LOGIN_METHOD: AiProviderAuthorizationMethod = {
 /** Both ways a key arrives, for an offering whose provider has a console. */
 const API_KEY_METHODS: AiProviderAuthorizationMethod[] = [API_KEY_METHOD, BROWSER_LOGIN_METHOD];
 
+export const OPENCODE_GO_USAGE_URL = 'https://opencode.ai/inference/go/v1/usage';
+
 export const CUSTOM_DEFAULT_OFFERINGS: AiProviderOffering[] = [
   {
     id: 'openai-compatible',
@@ -94,7 +96,31 @@ export const CUSTOM_DEFAULT_OFFERINGS: AiProviderOffering[] = [
     modelDiscovery: { strategy: 'anthropic', path: '/models', endpointProtocol: 'anthropic' },
     quota: { strategy: 'unsupported', url: 'https://undefineds.co' },
   },
+  {
+    id: 'opencode-go',
+    credentialMigrationFrom: ['openai-compatible'],
+    label: 'OpenCode Go',
+    kind: 'token-plan',
+    lifecycle: 'active',
+    authModes: ['apiKey'],
+    authorizationMethods: [API_KEY_METHOD],
+    runtimeProviderIds: ['custom'],
+    consoleUrl: 'https://opencode.ai/console/',
+    subscriptionUrl: 'https://opencode.ai/console/go',
+    endpoints: [{ protocol: 'chatCompletions', baseUrl: 'https://opencode.ai/inference/go/openai/v1' }],
+    modelDiscovery: { strategy: 'openaiCompatible', baseUrl: 'https://opencode.ai/inference/go/v1', path: '/models', endpointProtocol: 'chatCompletions' },
+    quota: { strategy: 'subscription', url: 'https://opencode.ai/console/go' },
+  },
 ];
+
+/**
+ * OpenAI's public API authority.
+ *
+ * Both the paid API Platform offering and the dormant subscription offering
+ * address it: the published open-source sign-in path uses the public Responses
+ * API with the granted token, never the retired first-party ChatGPT backend.
+ */
+const OPENAI_API_BASE_URL = 'https://api.openai.com/v1';
 
 const KIMI_SUBSCRIPTION_URL = 'https://www.kimi.com/code';
 const KIMI_SUBSCRIPTION_CONSOLE_URL = 'https://www.kimi.com/code/console';
@@ -119,19 +145,30 @@ export const PROVIDER_OFFERINGS: Partial<Record<AiConnectionsProvider, AiProvide
       label: 'OpenAI Subscription',
       kind: 'oauth-subscription',
       lifecycle: 'unavailable',
-      // Two distinct ways in, and the product keeps them apart: starting an
-      // authorization (browser or device code) versus collecting the login state
-      // an already-signed-in local client holds. AuthorizationMethods below name
-      // the concrete methods.
-      authModes: ['oauth', 'local'],
+      // The published open-source path is interactive browser OAuth with a
+      // per-account issued client and an exact loopback callback. `authModes`
+      // says what a granted session would produce (an OAuth credential at Xpod's
+      // own custody); the only entry is the browser authorization-code flow.
+      // No device-code entry and no host-session import ships for this offering,
+      // so a Pod read that never reaches the Gateway capability route still
+      // cannot render a path this build is not registered for.
+      authModes: ['oauth'],
+      authorizationMethods: [{
+        id: 'browser-oauth',
+        authMode: 'oauth',
+        connectMode: 'authorizationCodeOAuth',
+        lifecycle: 'unavailable',
+      }],
       productLabel: 'OpenAI',
       runtimeProviderIds: ['openai'],
       credentialPrefixHints: [],
       consoleUrl: 'https://chatgpt.com/codex',
       subscriptionUrl: 'https://chatgpt.com/codex',
-      // The Codex backend this subscription actually calls; without it the
-      // offering has no inference route at all.
-      endpoints: [{ protocol: 'responses', baseUrl: 'https://chatgpt.com/backend-api/codex' }],
+      // Dormant prospective route only: the granted token reaches the public
+      // Responses API (and GET /models) at this authority. The retired ChatGPT
+      // backend is not a route this product may advertise or call, and no
+      // registration, credential custody or model verification ships here.
+      endpoints: [{ protocol: 'responses', baseUrl: OPENAI_API_BASE_URL }],
       modelDiscovery: { strategy: 'unsupported', path: '/models', endpointProtocol: 'responses' },
       quota: { strategy: 'subscription', url: 'https://chatgpt.com/codex' },
       usagePolicyUrl: 'https://openai.com/policies/usage-policies/',
@@ -150,12 +187,13 @@ export const PROVIDER_OFFERINGS: Partial<Record<AiConnectionsProvider, AiProvide
       consoleUrl: 'https://platform.openai.com/api-keys',
       subscriptionUrl: 'https://platform.openai.com/settings/organization/billing/overview',
       endpoints: [
-        { protocol: 'responses', baseUrl: 'https://api.openai.com/v1' },
-        { protocol: 'chatCompletions', baseUrl: 'https://api.openai.com/v1' },
+        { protocol: 'responses', baseUrl: OPENAI_API_BASE_URL },
+        { protocol: 'chatCompletions', baseUrl: OPENAI_API_BASE_URL },
       ],
       modelDiscovery: { strategy: 'openaiCompatible', path: '/models', endpointProtocol: 'responses' },
       quota: { strategy: 'providerApi', url: 'https://platform.openai.com/usage' },
       usagePolicyUrl: 'https://openai.com/policies/usage-policies/',
+      workloads: ['index'],
       region: 'global',
     },
   ],
@@ -234,7 +272,10 @@ export const PROVIDER_OFFERINGS: Partial<Record<AiConnectionsProvider, AiProvide
     }),
   ],
   bailian: [
-    bailianOffering({ id: 'pay-as-you-go', label: 'Pay as You Go', kind: 'api-platform', runtimeProviderIds: ['bailian'], credentialPrefixHints: ['sk-'], region: 'cn', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', anthropicBaseUrl: 'https://dashscope.aliyuncs.com/apps/anthropic', quotaStrategy: 'console', consoleUrl: BAILIAN_CONSOLE_URL, usagePolicyUrl: BAILIAN_USAGE_POLICY_URL }),
+    {
+      ...bailianOffering({ id: 'pay-as-you-go', label: 'Pay as You Go', kind: 'api-platform', runtimeProviderIds: ['bailian'], credentialPrefixHints: ['sk-'], region: 'cn', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', anthropicBaseUrl: 'https://dashscope.aliyuncs.com/apps/anthropic', quotaStrategy: 'console', consoleUrl: BAILIAN_CONSOLE_URL, usagePolicyUrl: BAILIAN_USAGE_POLICY_URL }),
+      workloads: ['index'],
+    },
     bailianOffering({ id: 'token-plan', label: 'Token Plan Personal', kind: 'token-plan', runtimeProviderIds: ['bailian-token-plan'], credentialPrefixHints: ['sk-'], region: 'cn-beijing', baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', anthropicBaseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic', quotaStrategy: 'subscription', consoleUrl: BAILIAN_CONSOLE_URL, usagePolicyUrl: BAILIAN_USAGE_POLICY_URL }),
     bailianOffering({ id: 'token-plan-team', label: 'Token Plan Team', kind: 'token-plan', runtimeProviderIds: ['bailian-token-plan'], credentialPrefixHints: ['sk-'], region: 'cn-beijing', baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', anthropicBaseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic', quotaStrategy: 'subscription', consoleUrl: BAILIAN_CONSOLE_URL, usagePolicyUrl: BAILIAN_USAGE_POLICY_URL }),
     bailianOffering({ id: 'coding-plan', label: 'Coding Plan Pro', kind: 'token-plan', runtimeProviderIds: ['bailian-coding-plan'], credentialPrefixHints: ['sk-sp-'], region: 'cn', baseUrl: 'https://coding.dashscope.aliyuncs.com/v1', anthropicBaseUrl: 'https://coding.dashscope.aliyuncs.com/apps/anthropic', quotaStrategy: 'subscription', consoleUrl: BAILIAN_CONSOLE_URL, usagePolicyUrl: BAILIAN_USAGE_POLICY_URL }),
@@ -404,28 +445,17 @@ function offeringEndpoints(
   ];
 }
 
-export function providerOfferings(
-  provider: AiConnectionsProvider,
-  openAiSubscriptionImportAvailable = false,
-): AiProviderOffering[] {
-  return (PROVIDER_OFFERINGS[provider] ?? DEFAULT_PROVIDER_OFFERINGS).map((offering) => {
-    if (
-      provider === 'openai'
-      && offering.id === 'official-subscription'
-      && openAiSubscriptionImportAvailable
-    ) {
-      return {
-        ...offering,
-        lifecycle: 'active',
-        authModes: Array.from(new Set([...(offering.authModes ?? []), 'local'])),
-        authorizationMethods: [
-          { id: 'device-code', authMode: 'deviceCode', connectMode: 'deviceCodeOAuth', lifecycle: 'active' },
-          { id: 'local-session-import', authMode: 'local', lifecycle: 'active' },
-        ],
-      };
-    }
-    return { ...offering };
-  });
+/**
+ * Built-in offerings of one provider as the catalogue publishes them.
+ *
+ * There is deliberately no per-build or per-deployment variant: an offering's
+ * entries and lifecycle are catalog content, and a caller cannot synthesize an
+ * active subscription (or a device-code/import entry) by passing a flag. What a
+ * deployment may actually start is the Gateway declaration's decision, not a
+ * projection of this function.
+ */
+export function providerOfferings(provider: AiConnectionsProvider): AiProviderOffering[] {
+  return builtinOfferings(provider).map((offering) => ({ ...offering }));
 }
 
 /**
@@ -538,4 +568,62 @@ export function credentialOfferingMetadata(input: {
     health: input.health ?? 'unknown',
     ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
   };
+}
+
+/** Offering transitions are opt-in catalog content, never inferred from endpoint URLs. */
+export function canChangeCredentialOffering(provider: AiConnectionsProvider, from: string, to: string): boolean {
+  const target = builtinOfferings(provider).find((offering) => offering.id === to);
+  return Boolean(target?.authModes?.includes('apiKey') && (from === to || target.credentialMigrationFrom?.includes(from)));
+}
+
+/**
+ * Endpoint a declared transition is allowed to keep.
+ *
+ * A migration preserves the stored secret, so it may only happen where the stored
+ * credential already addresses exactly the target offering's own authority and path.
+ * A row pointing at some other gateway would otherwise send an existing key to a
+ * different host (or a narrower path) while merely being relabelled.
+ */
+export function credentialMigrationEndpoint(
+  provider: AiConnectionsProvider,
+  from: string,
+  to: string,
+): string | undefined {
+  if (!canChangeCredentialOffering(provider, from, to)) return undefined;
+  const target = builtinOfferings(provider).find((offering) => offering.id === to);
+  if (!target) return undefined;
+  const protocol = target.modelDiscovery?.endpointProtocol;
+  return target.endpoints?.find((endpoint) => endpoint.protocol === protocol)?.baseUrl
+    ?? target.endpoints?.[0]?.baseUrl;
+}
+
+/**
+ * Whether a stored endpoint is the declared target's own canonical endpoint.
+ *
+ * Comparison is on the effective HTTP authority plus path with a single trailing
+ * slash trimmed, so `/v1` and `/v1/` are the same endpoint but a different host,
+ * port, scheme, query or deeper path is not.
+ */
+export function isCredentialMigrationEndpoint(
+  endpoint: string | undefined,
+  expected: string | undefined,
+): boolean {
+  const left = normalizeEndpointForComparison(endpoint);
+  const right = normalizeEndpointForComparison(expected);
+  return left !== undefined && left === right;
+}
+
+function normalizeEndpointForComparison(value: string | undefined): string | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  let url: URL;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    return undefined;
+  }
+  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password || url.search || url.hash) {
+    return undefined;
+  }
+  const path = url.pathname.replace(/\/+$/u, '');
+  return `${url.origin}${path}`.toLowerCase();
 }

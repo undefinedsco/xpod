@@ -40,6 +40,8 @@ import {
  */
 export type StoreContext = Record<string, unknown>;
 
+export type LegacyTurnClaim = 'claimed' | 'duplicate' | 'conflict';
+
 export interface ClientToolContinuationClaim {
   claimId: string;
   threadRef: ThreadRef;
@@ -52,20 +54,27 @@ export interface ClientToolContinuationClaim {
  */
 export interface ChatKitStore<TContext = StoreContext> extends Partial<RunStore<TContext>>, RunApprovalStore<TContext> {
   // ID Generation
-  generateThreadId(context: TContext): string;
+  generateThreadId(context: TContext, key?: string): string;
   generateItemId(itemType: StoreItemType, thread: ThreadMetadata, context: TContext): string;
 
   // Thread operations
   loadThread(thread: ThreadRef, context: TContext): Promise<ThreadMetadata>;
+  hasLocalRunForThread?(thread: ThreadRef, context: TContext): Promise<boolean>;
   saveThread(thread: ThreadMetadata, context: TContext): Promise<void>;
   loadThreads(limit: number, after: string | undefined, order: string, context: TContext): Promise<Page<ThreadMetadata>>;
   deleteThread(thread: ThreadRef, context: TContext): Promise<void>;
+
+  /** Atomically reserve an explicit request before legacy history or execution is changed. */
+  claimLegacyTurn?(
+    thread: ThreadRef, requestId: string, fingerprint: string, context: TContext,
+  ): Promise<LegacyTurnClaim>;
 
   // Thread Item operations
   loadThreadItems(thread: ThreadRef, after: string | undefined, limit: number, order: string, context: TContext): Promise<Page<ThreadItem>>;
   addThreadItem(thread: ThreadRef, item: ThreadItem, context: TContext): Promise<void>;
   saveItem(thread: ThreadRef, item: ThreadItem, context: TContext): Promise<void>;
-  loadItem(thread: ThreadRef, itemId: string, context: TContext): Promise<ThreadItem>;
+  /** A history import may read only an original user or assistant message. */
+  loadItem(thread: ThreadRef, itemId: string, context: TContext, purpose?: 'history-import'): Promise<ThreadItem>;
   deleteThreadItem(thread: ThreadRef, itemId: string, context: TContext): Promise<void>;
   claimClientToolContinuation?(
     input: {
@@ -131,8 +140,8 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
   }
 
   // ID Generation
-  generateThreadId(_context: TContext): string {
-    return `chat/default/index.ttl#${generateId('thread')}`;
+  generateThreadId(_context: TContext, key = generateId('thread')): string {
+    return `chat/default/index.ttl#${key}`;
   }
 
   generateItemId(itemType: StoreItemType, thread: ThreadMetadata, _context: TContext): string {
@@ -388,6 +397,11 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
       throw new Error(`Run not found: ${runId}`);
     }
     return { ...run };
+  }
+
+  /** Committed in-memory state is already exact; admission reads it directly. */
+  async loadCommittedRun(runId: string, context: TContext): Promise<RunRecordData> {
+    return this.loadRun(runId, context);
   }
 
   async listRuns(options: RunListOptions, context: TContext): Promise<RunRecordData[]> {

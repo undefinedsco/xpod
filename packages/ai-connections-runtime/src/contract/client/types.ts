@@ -137,6 +137,8 @@ export interface CreatedGatewayKey {
 
 export interface AiGatewayModel extends AiConnectionsModelSelection {
   provider: AiConnectionsProvider
+  /** Gateway-issued request identifier when the raw model id is ambiguous. */
+  routeId?: string
   /**
    * What kind of model this row is, when the Pod or the provider catalog knows.
    *
@@ -144,8 +146,9 @@ export interface AiGatewayModel extends AiConnectionsModelSelection {
    * it as the same capability mark the Gateway projection uses.
    */
   modelType?: AIModelClass
-  /** Owning credential for providers that allow multiple independent custom endpoints. */
+  /** Owning connection when a catalog row comes from an exact credential. */
   credentialId?: string
+  metadata?: DiscoveredProviderModel['metadata']
   displayName?: string
   availability?: 'available' | 'unavailable'
   contextWindow?: number
@@ -161,6 +164,7 @@ export interface AiGatewayModel extends AiConnectionsModelSelection {
 /** Public Gateway directory entries can belong to a platform or an unknown provider. */
 export interface AiGatewayCatalogModel {
   id: string
+  routeId?: string
   displayName?: string
   provider?: string
 }
@@ -200,8 +204,20 @@ export interface DiscoveredProviderModel {
   displayName?: string
   capabilities?: string[]
   modelType?: DiscoveredProviderModelType
+  offeringId?: string
+  credentialId?: string
+  availability?: 'available' | 'unavailable'
+  metadata?: { sources: ProviderModelDiscoverySource[] }
 }
 
+export interface ProviderModelDiscoverySource {
+  credential: string
+  source: string
+  status: 'available' | 'unavailable' | 'error'
+  offeringId?: string
+  custody?: 'execution-host'
+  evidence?: Pick<DiscoveredProviderModel, 'modelType' | 'capabilities'>
+}
 export interface CustomProviderModel {
   id: string
   displayName?: string
@@ -245,6 +261,7 @@ export interface AiProviderAuthorizationMethod {
   label?: string
   lifecycle: 'active' | 'unavailable'
   reason?: string
+  custody?: 'execution-host'
 }
 
 export interface AiProviderAuthorizationMethodsSummary {
@@ -257,6 +274,7 @@ export interface AiProviderAuthorizationMethodsSummary {
 export interface AiConnectionBeginOptions {
   offeringId?: string
   authorizationMethodId?: string
+  credentialId?: string
 }
 
 export interface AiProviderOffering {
@@ -272,9 +290,12 @@ export interface AiProviderOffering {
   consoleUrl?: string
   subscriptionUrl?: string
   endpoints?: Array<{ protocol: string; baseUrl: string; region?: string; supportsDeveloperMessages?: boolean }>
-  modelDiscovery?: { strategy: string; path: string; endpointProtocol: string }
+  credentialMigrationFrom?: string[]
+  modelDiscovery?: { strategy: string; path: string; baseUrl?: string; endpointProtocol: string }
   quota?: { strategy: string; url: string }
   usagePolicyUrl?: string
+  /** Additional workloads verified for this offering by the program catalog. */
+  workloads?: readonly 'index'[]
   region?: string
 }
 
@@ -298,6 +319,9 @@ export interface AiProviderCredentialSummary {
   failCount?: number
   expiresAt?: string
   version: number
+  custody?: 'execution-host'
+  modelSelectionRef?: string
+  actions?: ReadonlyArray<'test' | 'revoke' | 'reauthorize'>
 }
 
 export interface AiProviderSummary {
@@ -306,6 +330,8 @@ export interface AiProviderSummary {
   offerings: AiProviderOffering[]
   credentials: AiProviderCredentialSummary[]
   selectedModels: AiGatewayModel[]
+  /** Connections with an explicit Pod selection, including an empty one. */
+  selectedModelConnectionIds?: string[]
   status: 'unconfigured' | 'configured' | 'available' | 'attention' | 'unavailable'
 }
 
@@ -327,6 +353,8 @@ export interface CreateApiKeyCredentialInput {
 }
 
 export interface UpdateProviderCredentialInput {
+  /** Explicit API-key offering selection; omission preserves the current offering. */
+  offeringId?: string
   /** Nonempty replacement only; omission preserves the existing secret. */
   apiKey?: string
   expectedVersion: number
@@ -373,7 +401,7 @@ export interface AiConnectionsClient {
    */
   readonly podBaseUrl: string
   getServiceAccess(): Promise<unknown>
-  listProviders(): Promise<AiProviderSummary[]>
+  listProviders(options?: { custody?: 'execution-host' }): Promise<AiProviderSummary[]>
   /**
    * Deployment-owned read-only providers declared by the server itself
    * (`builtin: true` + `readOnly: true`), independent of the Pod provider
@@ -442,6 +470,7 @@ export interface AiConnectionsClient {
   discoverModels(provider: AiConnectionsProvider, input?: {
     credentialId?: string
     offeringId?: string
+    custody?: 'execution-host'
     authMode?: 'apiKey' | 'deviceCodeOAuth' | 'local'
     secret?: Record<string, unknown>
     apiKey?: string

@@ -1,10 +1,24 @@
 /** Program capabilities, never user Pod data. One registration per capability. */
 export const MODULE_CATALOG = [
-  { id: 'css', commands: ['css'], packagePrefix: '@undefineds.co/xpod-css' },
-  { id: 'api', commands: ['api'], packagePrefix: '@undefineds.co/xpod-api' },
-  { id: 'afs', commands: ['afs', 'agent-fs'], packagePrefix: '@undefineds.co/xpod-afs' },
+  { id: 'css', kind: 'executable', commands: ['css'], packagePrefix: '@undefineds.co/xpod-css' },
+  { id: 'api', kind: 'executable', commands: ['api'], packagePrefix: '@undefineds.co/xpod-api' },
+  { id: 'pi-durable', kind: 'library', commands: [], packagePrefix: '@undefineds.co/xpod-pi-durable' },
+  { id: 'afs', kind: 'executable', commands: ['afs', 'agent-fs'], packagePrefix: '@undefineds.co/xpod-afs' },
+  // Optional ACP adapter artifact: library only, no command or default service,
+  // and never auto-provisioned. A generic verified library first-use path loads
+  // its adapter descriptor when a consumer explicitly asks for it.
+  { id: 'claude-acp', kind: 'library', commands: [], packagePrefix: '@undefineds.co/xpod-claude-acp', previewOnly: true },
+  { id: 'codex-acp', kind: 'library', commands: [], packagePrefix: '@undefineds.co/xpod-codex-acp', previewOnly: true },
 ] as const;
+// The existing independent executable publication workflow accepts only these roles.
+export const EXECUTABLE_MODULE_CATALOG = MODULE_CATALOG.filter(row => row.kind === 'executable');
+type PublicationModule = Exclude<typeof MODULE_CATALOG[number], { readonly previewOnly: true }>;
+export const PUBLICATION_MODULE_CATALOG = MODULE_CATALOG.filter(
+  (row): row is PublicationModule => !('previewOnly' in row),
+);
+export type ExecutableModuleId = typeof EXECUTABLE_MODULE_CATALOG[number]['id'];
 export type ModuleId = typeof MODULE_CATALOG[number]['id'];
+export type PublicationModuleId = typeof PUBLICATION_MODULE_CATALOG[number]['id'];
 /**
  * Capabilities a NORMAL `xpod start` binds when the user selects none.
  *
@@ -13,6 +27,8 @@ export type ModuleId = typeof MODULE_CATALOG[number]['id'];
  */
 export const DEFAULT_SERVICE_MODULES = ['css', 'api'] as const satisfies readonly ModuleId[];
 export const MODULE_API_VERSION = 1;
+/** Exact version syntax accepted in module registry requests and install paths. */
+export const MODULE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?$/u;
 
 /** Supported artifact targets, shared by installation and release tooling. */
 export const MODULE_TARGETS = [

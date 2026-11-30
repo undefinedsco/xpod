@@ -14,11 +14,12 @@ import {
   defaultProviderAddressResolver,
   isProviderAddressUnsafe,
   resolveProviderTarget,
+  type ProviderRequestDeadline,
   type ProviderTargetResolution,
   type ProviderAddressResolver,
 } from './provider-http-policy';
 
-export type { ProviderAddressResolver, ProviderResolvedAddress } from './provider-http-policy';
+export type { ProviderAddressResolver, ProviderResolvedAddress, ProviderRequestDeadline } from './provider-http-policy';
 
 export function normalizeProviderProxyUrl(value: string | undefined | null): string | undefined {
   if (value === undefined || value === null || !value.trim()) return undefined;
@@ -183,6 +184,13 @@ export interface ProviderHttpRequestOptions {
   body?: BodyInit | null;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /**
+   * Who owns the request's total deadline. The default `transport` keeps the ordinary provider
+   * request timeout across header wait and body consumption. `caller` is only for streaming
+   * inference whose liveness guard renews on business progress: it requires `signal` and adds no
+   * independent total timer, so the caller's bounded phases stay authoritative.
+   */
+  deadline?: ProviderRequestDeadline;
   proxy?: string;
   redirect?: 'manual' | 'error';
   allowPrivateNetwork?: boolean;
@@ -209,7 +217,11 @@ export class ProviderHttpTransport {
   public async request(options: ProviderHttpRequestOptions): Promise<Response> {
     const redirect = options.redirect ?? 'manual';
     if (redirect !== 'manual' && redirect !== 'error') throw new Error('invalid_provider_redirect_policy');
-    const { signal, cleanup } = createProviderRequestSignal(options.signal, options.timeoutMs ?? this.timeoutMs);
+    const { signal, cleanup } = createProviderRequestSignal(
+      options.signal,
+      options.timeoutMs ?? this.timeoutMs,
+      options.deadline ?? 'transport',
+    );
     let request: PreparedProviderRequest | undefined;
     try {
       signal.throwIfAborted();
@@ -248,7 +260,7 @@ export class ProviderHttpTransport {
     headers.set('Content-Type', 'application/json');
     headers.set('Authorization', `Bearer ${options.apiKey}`);
 
-    const { signal, cleanup } = createProviderRequestSignal(options.signal, this.timeoutMs);
+    const { signal, cleanup } = createProviderRequestSignal(options.signal, this.timeoutMs, 'transport');
     try {
       const response = await request.fetch(options.url, {
         method: 'POST',
@@ -283,7 +295,7 @@ export class ProviderHttpTransport {
     headers.set('Content-Type', 'application/json');
     headers.set('Authorization', `Bearer ${options.apiKey}`);
 
-    const { signal, cleanup } = createProviderRequestSignal(options.signal, this.timeoutMs);
+    const { signal, cleanup } = createProviderRequestSignal(options.signal, this.timeoutMs, 'transport');
     let response: Response;
     try {
       response = await request.fetch(options.url, {
@@ -337,7 +349,7 @@ export class ProviderHttpTransport {
       headers.set('Authorization', `Bearer ${options.apiKey}`);
     }
 
-    const { signal, cleanup } = createProviderRequestSignal(options.signal, this.timeoutMs);
+    const { signal, cleanup } = createProviderRequestSignal(options.signal, this.timeoutMs, 'transport');
     try {
       const response = await request.fetch(options.url, {
         method: 'POST',
@@ -379,7 +391,7 @@ export class ProviderHttpTransport {
     const request = await this.prepareRequest(options.url, options.proxy, options.allowPrivateNetwork);
     const headers = new Headers(options.headers);
     if (options.apiKey) headers.set('Authorization', `Bearer ${options.apiKey}`);
-    const { signal, cleanup } = createProviderRequestSignal(options.signal, this.timeoutMs);
+    const { signal, cleanup } = createProviderRequestSignal(options.signal, this.timeoutMs, 'transport');
     try {
       const response = await request.fetch(options.url, {
         method: 'GET',
@@ -531,12 +543,29 @@ function stripIpv6Brackets(value: string): string {
   return value.startsWith('[') && value.endsWith(']') ? value.slice(1, -1) : value;
 }
 
+/**
+ * Compose the transport's own deadline with the caller's signal.
+ *
+ * `deadline: 'caller'` means the caller already carries a bounded liveness policy (streaming
+ * inference renews it on business progress), so the transport adds no independent total timer.
+ * The caller's signal is still composed through a controller and detached when the body finishes,
+ * exactly like the transport deadline: the abort reason, including a liveness timeout reason,
+ * reaches the pinned dispatcher and body reader unchanged while the request is live, and a
+ * finished response does not keep observing later caller aborts. Such a caller must always supply
+ * the signal; a missing one fails closed instead of silently running unbounded.
+ */
 function createProviderRequestSignal(
   upstreamSignal: AbortSignal | undefined,
   timeoutMs: number,
+  deadline: ProviderRequestDeadline,
 ): { signal: AbortSignal; cleanup: () => void } {
+  if (deadline === 'caller' && !upstreamSignal) {
+    throw new Error('provider_request_deadline_requires_signal');
+  }
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new Error('provider_request_timeout')), timeoutMs);
+  const timeout = deadline === 'caller'
+    ? undefined
+    : setTimeout(() => controller.abort(new Error('provider_request_timeout')), timeoutMs);
   const abortFromUpstream = () => controller.abort(upstreamSignal?.reason);
   if (upstreamSignal?.aborted) {
     abortFromUpstream();
@@ -546,7 +575,7 @@ function createProviderRequestSignal(
   return {
     signal: controller.signal,
     cleanup: () => {
-      clearTimeout(timeout);
+      if (timeout !== undefined) clearTimeout(timeout);
       upstreamSignal?.removeEventListener('abort', abortFromUpstream);
     },
   };

@@ -39,6 +39,15 @@ function pack(files: Record<string, string | Buffer>, options: { name?: string; 
 const dependency = (license: string) => JSON.stringify({ name: 'dep', version: '1.0.0', license });
 
 describe('module release package check', () => {
+  it('compares the actual archive permissions with the inventory under a private umask', () => {
+    const { tarball, out } = pack({ 'dist/entry.mjs': 'export {}' });
+    const script = path.resolve(import.meta.dir, '../../scripts/module-release/check-package.ts');
+    const result = spawnSync('sh', ['-c', 'umask 077; exec "$@"', 'sh', process.execPath, script,
+      tarball, '--module', 'api', '--target', 'darwin-arm64', '--out', out], { encoding: 'utf8' });
+    expect(JSON.parse(result.stdout).failures).toEqual([]);
+    expect(result.status).toBe(0);
+  });
+
   it('accepts an exact inventory with target natives and permissive licences', () => {
     const { tarball, out } = pack({ 'dist/entry.mjs': 'export {}', 'node_modules/dep/package.json': dependency('MIT'), 'bin/helper': mach(true) });
     const report = checkPackage(tarball, 'api', 'darwin-arm64', out);

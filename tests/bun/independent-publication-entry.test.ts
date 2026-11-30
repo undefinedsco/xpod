@@ -29,24 +29,30 @@ it('grouped entry accepts only live in-process capabilities, never serialized pa
 });
 
 
-import { MODULE_CATALOG, MODULE_TARGETS } from '../../packages/xpod-cli/src/module-catalog';
+import { PUBLICATION_MODULE_CATALOG, MODULE_TARGETS } from '../../packages/xpod-cli/src/module-catalog';
 function groupSelectors() {
   const { schemaVersion: _schema, ...position } = coordinate;
   return { schemaVersion: 2, sourceSha: coordinate.sourceSha, products: [
     { module: 'client', ...position, sourceSha: 'c'.repeat(40), runHeadSha: 'c'.repeat(40) },
     { module: 'cli', ...position },
-    ...MODULE_CATALOG.flatMap(module => MODULE_TARGETS.map(target => ({ module: module.id,
+    ...PUBLICATION_MODULE_CATALOG.flatMap(module => MODULE_TARGETS.map(target => ({ module: module.id,
       target: `${target.platform}-${target.arch}`, ...position }))),
   ] };
 }
-it('formal workflow JSON selects the complete CLI/API/CSS/AFS cohort by immutable coordinates only', () => {
+it('formal workflow JSON selects every publishable catalog target by immutable coordinates only', () => {
   const input = groupSelectors();
   const parsed = parseIndependentPublicationRequest(JSON.stringify(input));
   expect(parsed).toEqual(input);
   if (parsed.schemaVersion !== 2) throw Error('group parser expected');
-  expect(parsed.products).toHaveLength(14);
+  expect(parsed.products).toHaveLength(2 + PUBLICATION_MODULE_CATALOG.length * MODULE_TARGETS.length);
+  expect(parsed.products.filter(product => product.module === 'pi-durable')).toHaveLength(MODULE_TARGETS.length);
+  expect(() => parseIndependentPublicationRequest(JSON.stringify({
+    ...input,
+    products: input.products.map(product => product.module === 'pi-durable'
+      ? { ...product, module: 'claude-acp' } : product),
+  }))).toThrow('Exact registered product/target coordinates required');
   expect(Object.isFrozen(parsed.products)).toBe(true);
-  expect(Object.isFrozen(parsed.products[13])).toBe(true);
+  expect(Object.isFrozen(parsed.products.at(-1))).toBe(true);
   expect(parsed.products[0].sourceSha).not.toBe(parsed.products[1].sourceSha);
   expect('mutationAllowed' in parsed).toBe(false);
 });
@@ -59,6 +65,8 @@ it('rejects partial/duplicate/mixed-source selectors and publication claims befo
     { ...input, registry: 'https://elsewhere.invalid' },
     { ...input, products: input.products.map((row, index) => index ? row : { ...row, target: 'linux-x64' }) },
     { ...input, products: input.products.map((row, index) => index !== 2 ? row : { ...row, target: 'win32-x64' }) },
+    { ...input, products: input.products.map(row => row.module !== 'pi-durable' || !('target' in row) || row.target !== 'linux-arm64' ? row
+      : { ...row, module: 'custom-library' }) },
     { ...input, products: input.products.map((row, index) => index !== 2 ? row : { ...row, sourceSha: 'd'.repeat(40), runHeadSha: 'd'.repeat(40) }) },
   ]) expect(() => parseIndependentPublicationRequest(JSON.stringify(change))).toThrow();
   for (const extra of [{ version: '1.2.3' }, { tag: 'latest' }, { legalQualified: true }, { path: '/tmp/file' }, { archiveBytes: 1 }, { registryConsumer: { passed: true } }]) {
@@ -75,6 +83,9 @@ it('matching-host registry consumer route derives native runners and shared arti
   expect(darwin.runner).toBe('macos-15-intel');
   expect(darwin.artifactName).toBe('xpod-registry-consumer-afs-darwin-x64-' + coordinate.sourceSha + '-42-2');
   expect(resolveRegistryConsumerRoute(input, 'api', 'linux-arm64', { runId: 42, runAttempt: 2 }).runner).toBe('ubuntu-24.04-arm');
+  const pi = resolveRegistryConsumerRoute(input, 'pi-durable', 'linux-arm64', { runId: 42, runAttempt: 2 }, 'prepublish');
+  expect(pi.runner).toBe('ubuntu-24.04-arm');
+  expect(pi.artifactName).toBe('xpod-archive-consumer-pi-durable-linux-arm64-' + coordinate.sourceSha + '-42-2');
   expect(resolveRegistryConsumerRoute(input, 'cli', 'portable', { runId: 42, runAttempt: 2 }).runner).toBe('ubuntu-24.04');
   expect(() => resolveRegistryConsumerRoute(input, 'cli', 'linux-x64', { runId: 42, runAttempt: 2 })).toThrow('exact admitted product locator');
   expect(() => resolveRegistryConsumerRoute(input, 'css', 'win32-x64', { runId: 42, runAttempt: 2 })).toThrow();

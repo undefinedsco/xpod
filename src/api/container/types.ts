@@ -1,3 +1,5 @@
+import type { openManagedRunPodAuthority } from '../runs/ManagedRunPodBindings';
+import type { RunProjectionScope } from '../runs/RunProjectionOutbox';
 import type { PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
 /**
  * API Container 依赖类型定义
@@ -29,6 +31,10 @@ import type { DdnsRepository } from '../../identity/drizzle/DdnsRepository';
 import type { PodLookupRepository } from '../../identity/drizzle/PodLookupRepository';
 import type { AccountRoleRepository } from '../../identity/drizzle/AccountRoleRepository';
 import type { ChatKitService, AiProvider } from '../chatkit';
+import type { LocalChatKitHistory, LocalChatKitStart, LocalChatKitTurn } from '../chatkit/LocalPiThreadHistory';
+import type { LocalPendingToolRecovery } from '../runs/PiDurableHarnessHost';
+import type { ToolRecoveryDecision } from '../runs/PiDurableToolRecovery';
+import type { RunRecordData } from '../runs/store';
 import type { StoreContext } from '../chatkit/store';
 import type { PodChatKitStore } from '../chatkit/pod-store';
 import type { RuntimeHost } from '../../runtime/host/types';
@@ -36,19 +42,23 @@ import type { ProviderRegistry, EmbeddingService, EmbeddingModelPolicy } from '.
 import type { VectorService } from '../service/VectorService';
 import type { RdfSearchIndexingService } from '../service/RdfSearchIndexingService';
 import type { RdfSearchReconciliationRepository } from '../../search/RdfSearchReconciliationRepository';
-import type { RdfSearchReconciliationWorker } from '../service/RdfSearchReconciliationWorker';
 import type { RdfStorageStatsService } from '../service/RdfStorageStatsService';
-import type { InngestRunExecutionBackend } from '../runs/InngestRunExecutionBackend';
+import type { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBackend';
+import type { InstalledAcpDevices, LocalAcpInstallation } from '../runs/InstalledAcpDevices';
+import type { InstalledTaskScheduleProvider, InstalledTaskDevices } from '../runs/InstalledTaskDevices';
 import type { RunContextRetriever } from '../runs/RunExecutionBackend';
 import type { EmbeddedInngestRuntimeConfig } from '../runs/EmbeddedInngestService';
 import type { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
 import type { TaskAuthBindingService, TaskService, InngestTaskScheduler } from '../tasks';
+import type { TaskServiceOptions } from '../tasks/TaskService';
+import type { LocalRunDeliveryHandlerOptions } from '../handlers/LocalRunDeliveryHandler';
 import type { PodMatrixStore } from '../matrix';
 import type { ClientReconcilerCoordinator, ServerGroupReconcilerService } from '../reconciler';
 import type { AuthMode } from '../../authorization/AuthMode';
 import type { RdfEngineLike } from '../../storage/rdf';
 import type { CredentialVault } from '../ai-gateway/credentials/CredentialVault';
-import type { ProviderConnectService } from '../ai-gateway/connect';
+import type { PodConnectedCredentialRepository, ProviderConnectService } from '../ai-gateway/connect';
+import type { InstalledChatGptPlan } from '../ai-gateway/connect/InstalledChatGptPlan';
 import type { ProviderQuotaService } from '../ai-gateway/quota';
 import type { ProviderCustomModelsService, ProviderModelsService } from '../ai-gateway/models';
 import type { AiGatewayService, GatewayCredentialStore } from '../ai-gateway/AiGatewayService';
@@ -62,6 +72,32 @@ import type { OwnerPodAccess } from '../ai-gateway/pod/OwnerPodAccess';
 import type { PodModelSelectionRepository } from '../ai-gateway/models/PodModelSelectionRepository';
 import type { ProviderModelSelectionService } from '../ai-gateway/models/ProviderModelSelectionService';
 import type { AiClientConfigurationService } from '../service/AiClientConfigurationService';
+
+/** The minimal Run receipt the local tool-recovery entry may inspect. */
+export type LocalRunToolRecoveryRun = Pick<RunRecordData, 'id' | 'runner' | 'deliveryState' | 'executionDeviceId'>;
+
+/**
+ * The verified caller selection a local tool-recovery entry opens.
+ *
+ * The caller proves the Solid WebID; the Pod is the exact root the browser selected. Neither is
+ * a credential: the installed device must already be enrolled for this exact owner, Pod and local
+ * device, and reads the Run with that binding's own authorized Pod context.
+ */
+export interface LocalRunToolRecoveryOpen {
+  runId: string;
+  webId: string;
+  podIri: string;
+}
+
+/** One installed writer's tool-recovery surface for an already resolved Run scope. */
+export interface LocalRunToolRecoveryEndpoint {
+  /** The exact accepted Run read through the enrolled binding's own Pod context. */
+  readonly run: LocalRunToolRecoveryRun;
+  /** Live parked unverifiable tools; the caller supplies no native identity. */
+  list(signal?: AbortSignal): Promise<readonly LocalPendingToolRecovery[] | undefined>;
+  /** Decide one parked operation by its opaque reference. */
+  decide(reference: string, decision: ToolRecoveryDecision): Promise<'delivered' | 'duplicate' | 'closed' | 'stale' | undefined>;
+}
 
 /**
  * 容器配置
@@ -128,6 +164,53 @@ export interface ApiContainerConfig {
 
   /** Resolved runtime config passed from API bootstrap after starting/locating Inngest. */
   inngestRuntimeConfig?: EmbeddedInngestRuntimeConfig;
+
+  /** Program-owned bindings from the installed local execution component. */
+  localAcpInstallation?: LocalAcpInstallation;
+  /** Exact, device-owned Cloud bindings for native Run execution only. */
+  managedRunPodAuthority?: Awaited<ReturnType<typeof openManagedRunPodAuthority>>;
+
+  /** Program-owned bindings from the installed local Pi component. */
+  localRunExecution?: {
+    /**
+     * Start durable recovery. An installation that can confirm Cloud pairings also
+     * accepts the authenticated node reconciler so a Pi-only mini refreshes its own
+     * confirmed ownership without needing a reviewed ACP installation.
+     */
+    start?: (reconcilePairings?: (signal: AbortSignal) => Promise<void>) => void;
+    /**
+     * Independently approve one pending Cloud pairing for this installation.
+     *
+     * Cloud proves owner/Pod/device/route over the authenticated node channel; the
+     * receiving installation still refuses unless it has the exact active owner
+     * grant and its own verified scope. It creates no token and no model choice.
+     */
+    approvesRemotePairing?: (scope: RunProjectionScope, signal: AbortSignal) => Promise<boolean>;
+    taskWorkspace?: (context: StoreContext) => Promise<{
+      deviceId: string; piWorkspace: string; continuesPi?: true; acceptsManagedSchedules?: true;
+    } | undefined>;
+    notifyCancellation?: (context: StoreContext) => Promise<void>;
+    receiver?: LocalRunDeliveryHandlerOptions;
+    /**
+     * Schedule-only surface of this installation. The API selects Pi by the
+     * persisted `pi:pi` runner and this provider still proves its own device,
+     * Pod, pairing and matching grant before admitting the Task.
+     */
+    schedule?: InstalledTaskScheduleProvider;
+    chatHistory?: LocalChatKitHistory<StoreContext>;
+    chatStart?: LocalChatKitStart<StoreContext>;
+    chatTurn?: LocalChatKitTurn<StoreContext>;
+    resolveScheduledDevice?: TaskServiceOptions<StoreContext>['resolveScheduledDevice'];
+    /**
+     * Open the writable local entry for one accepted `pi:pi` Run of this installation's device.
+     *
+     * The implementation resolves an existing enrollment for the exact WebID, selected Pod and
+     * local device, reads the exact accepted Run through that binding's own authorized Pod context,
+     * and only then exposes list/decide. It never enrolls and never uses the caller's credential.
+     */
+    toolRecovery?: (input: LocalRunToolRecoveryOpen) => Promise<LocalRunToolRecoveryEndpoint | undefined>;
+    close?: () => void | Promise<void>;
+  };
 
   /** CORS 允许的源 */
   corsOrigins: string[];
@@ -284,6 +367,8 @@ export interface ApiContainerCradle {
   invocationTokenCodec?: InvocationTokenCodec;
   aiConnectionInvocationKeyIssuer?: AiConnectionsInvocationKeyIssuer;
   aiConnectionsPodBaseUrlResolver: PodBaseUrlResolver;
+  aiConnectionsCredentialRepository: PodConnectedCredentialRepository;
+  installedChatGptPlan?: InstalledChatGptPlan;
   aiClientConfigurationService?: AiClientConfigurationService;
   providerConnectService: ProviderConnectService;
   providerQuotaService?: ProviderQuotaService;
@@ -291,6 +376,7 @@ export interface ApiContainerCradle {
   podModelSelectionRepository: PodModelSelectionRepository;
   providerModelSelectionService: ProviderModelSelectionService;
   providerCustomModelsService?: ProviderCustomModelsService;
+  gatewayProviderAuthorizationRegistry: GatewayProviderRegistry;
   gatewayProviderRegistry: GatewayProviderRegistry;
   gatewayCredentialStore: GatewayCredentialStore;
   platformGatewayConfiguration?: import('../ai-gateway/credentials/PlatformGatewayCredentialStore').PlatformGatewayConfiguration;
@@ -307,6 +393,10 @@ export interface ApiContainerCradle {
 
   // ChatKit 服务 (OpenAI ChatKit 协议)
   chatKitStore: PodChatKitStore;
+  installedLocalRunExecution?: ApiContainerConfig['localRunExecution'];
+  installedAcpDevices?: InstalledAcpDevices;
+  /** Single server-owned selection across this installation's Pi and ACP executors. */
+  installedTaskDevices?: InstalledTaskDevices;
   chatKitAiProvider: AiProvider;
   inngestRuntimeConfig: EmbeddedInngestRuntimeConfig | undefined;
   runAuthContextRegistry: RunAuthContextRegistry;
@@ -314,10 +404,11 @@ export interface ApiContainerCradle {
   runContextRetriever: RunContextRetriever<StoreContext> | undefined;
   rdfSearchIndexingService: RdfSearchIndexingService | undefined;
   rdfSearchReconciliationRepository: RdfSearchReconciliationRepository;
-  rdfSearchReconciliationWorker: RdfSearchReconciliationWorker;
-  runExecutionBackend: InngestRunExecutionBackend;
+  runExecutionBackend: InlineRunExecutionBackend;
   taskAuthBindingService: TaskAuthBindingService<StoreContext>;
+  managedDeviceTaskStore?: PodChatKitStore;
   taskService: TaskService<StoreContext>;
+  managedDeviceTaskService?: TaskService<StoreContext>;
   inngestTaskScheduler: InngestTaskScheduler<StoreContext>;
   chatKitService: ChatKitService<StoreContext>;
   matrixStore: PodMatrixStore;

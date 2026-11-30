@@ -13,6 +13,9 @@ import { createHash } from 'node:crypto';
 import { CLI_PRODUCT_WORKFLOW, cliPublicationArtifactNames, type ArtifactAcquisitionInput } from '../../acquire-independent-product-input';
 import { candidateNonterminalRunState } from './candidate-run-state';
 import { productTarget } from '../../module-product-targets';
+import { PI_DURABLE_PRODUCT_WORKFLOW, piDurableProductArtifactName } from '../../pi-durable/product-contract';
+import { piDurableProductTarget } from '../../pi-durable/product-targets';
+import { PI_DURABLE_ORIGIN_POLICY } from './pi-durable-origin-policy';
 import { MODULE_TARGETS } from '../../../packages/xpod-cli/src/module-catalog';
 import {candidateServiceNativeRuntimeArtifactName} from './candidate-service-native-runtime-contract';
 
@@ -1424,8 +1427,21 @@ const CSS_NORMAL_PREVIOUS_WORKFLOW_SHA='16f3781aa25d8a89167538babfcd6bd1eaa8556a
 
 /** Product origin uses the canonical target/native-source declaration. A
  * declared target is still unverified until its exact successful run is seen. */
-export async function observeModuleProductGitHubOrigin(input: ArtifactAcquisitionInput, module: 'api' | 'css',
+export async function observeModuleProductGitHubOrigin(input: ArtifactAcquisitionInput, module: 'api' | 'css' | 'pi-durable',
   target: string, options: { token?: string } = {}): Promise<GitHubOriginObservation> {
+  if (module === 'pi-durable') {
+    const row = piDurableProductTarget(target);
+    const observation = await observeGitHubOrigin(input, options, {
+      ...PI_DURABLE_ORIGIN_POLICY, workflowPath: PI_DURABLE_PRODUCT_WORKFLOW,
+      events: ['workflow_dispatch'], requiredBranch: 'staging', target: row.target,
+      artifactNames: coordinates => [piDurableProductArtifactName(row.target, coordinates)],
+      jobName: () => `Pi Durable candidate (${row.target})`,
+      requiredStep: 'Build the source-bound library and exercise its actual archive',
+      requiredSteps: ['Retain candidate and original evidence', 'Upload original candidate and evidence'],
+    });
+    normalModuleOrigins.add(observation);
+    return observation;
+  }
   const row = productTarget(module, target);
   if (!row.nativeSourceAvailable&&module!=='css') return fail('module target has no declared native source');
   const policies = {
@@ -1700,7 +1716,7 @@ export async function observeQleverSdkNormalBuildGitHubOrigin(input:ArtifactAcqu
 /** Consumer-only policy allows a live reviewed controller run to re-observe
  * its already closed matching-host job. Other producer policies stay closed. */
 export async function observeProductConsumerGitHubOrigin(input:ArtifactAcquisitionInput,
-  product:{module:'client'|'cli'|'api'|'css'|'afs';target?:string;stage:'prepublish'|'postpublish'},options:{token?:string}={}):Promise<GitHubOriginObservation>{
+  product:{module:import('./publication-product-roles').PublicationProductRole;target?:string;stage:'prepublish'|'postpublish'},options:{token?:string}={}):Promise<GitHubOriginObservation>{
   const coordinates={...product,sourceSha:input.sourceSha,runId:input.runId,runAttempt:input.runAttempt};
   const expected=product.stage==='prepublish'?archiveConsumerArtifactName(coordinates):registryConsumerArtifactName(coordinates);
   if(!['prepublish','postpublish'].includes(product.stage))return fail('fixed consumer stage required');

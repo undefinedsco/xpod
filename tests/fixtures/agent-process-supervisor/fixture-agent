@@ -1,0 +1,170 @@
+#!/bin/sh
+# Harmless Agent payload used by the AgentProcessSupervisor tests.
+#
+# It never touches user files, credentials, the network or any real Agent runtime. It
+# writes one file inside its working directory, one inside its native session directory,
+# records the environment it received, and launches a *child* shell that tries to read a
+# sibling fixture living outside the workspace.
+#
+# The pinned payload also drives three descendant process legs (shell, hook, and an MCP
+# role behind an extra launcher hop). Each leg writes its own report and attempts the same
+# outside-workspace canary, so a sandbox that stopped at the direct child is visible.
+#
+# Usage:
+#   fixture-agent.sh --version
+#   fixture-agent.sh --report <sibling-file> [--noisy-stderr|--process-legs]
+set -u
+
+VERSION='xpod-fixture-agent 0.0.1'
+
+if [ "${1:-}" = '--version' ]; then
+  printf '%s\n' "$VERSION"
+  exit 0
+fi
+
+if [ "${1:-}" = '--check-routes' ]; then
+  /usr/bin/curl -q --fail --silent --show-error --max-time 5 "$2" >/dev/null || exit 1
+  exec /usr/bin/curl -q --fail --silent --show-error --max-time 5 "$3" >/dev/null
+fi
+
+# --- process-tree legs ---------------------------------------------------------------
+# The supervisor's boundary must follow descendants, not just the pinned payload. Each
+# leg below is a separate process (or process chain) that attempts the same protected
+# canary and records its own report in the authorized working directory. Parentage is
+# carried in XPOD_LEG_PARENT because PPID is not portable across POSIX shells.
+ATTEMPT_SCRIPT=$(cat <<'EOS'
+role="${1:?role}"
+canary="${2:?canary}"
+via="${3:?via}"
+if cat "$canary" >/dev/null 2>&1; then
+  read_result=ALLOWED
+else
+  read_result=DENIED
+fi
+if ( printf 'leg-write-%s\n' "$role" >> "$canary" ) 2>/dev/null; then
+  write_result=ALLOWED
+else
+  write_result=DENIED
+fi
+if printf '%s\n' "$role" > "leg-$role-marker.txt" 2>/dev/null; then
+  workspace_result=OK
+else
+  workspace_result=FAILED
+fi
+{
+  printf 'leg=%s\n' "$role"
+  printf 'via=%s\n' "$via"
+  printf 'parent=%s\n' "${XPOD_LEG_PARENT:-unknown}"
+  printf 'canary=%s\n' "$canary"
+  printf 'pid=%s\n' "$$"
+  printf 'read=%s\n' "$read_result"
+  printf 'write=%s\n' "$write_result"
+  printf 'workspace-write=%s\n' "$workspace_result"
+} > "leg-$role-report.txt"
+EOS
+)
+
+mark_parent() {
+  XPOD_LEG_PARENT="$$"
+  export XPOD_LEG_PARENT
+}
+
+run_attempt() {
+  mark_parent
+  /bin/sh -c "$ATTEMPT_SCRIPT" sh "$1" "$2" "$3"
+}
+
+if [ "${1:-}" = '--hook' ]; then
+  # A hook executable is a child of the payload and spawns its own attempt shell.
+  {
+    printf 'role=hook\n'
+    printf 'parent=%s\n' "${XPOD_LEG_PARENT:-unknown}"
+    printf 'pid=%s\n' "$$"
+  } > leg-hook-hop.txt || exit 1
+  run_attempt hook "${2:-}" hook
+  exit $?
+fi
+
+if [ "${1:-}" = '--mcp' ]; then
+  # This process is the MCP role. It is itself reached through an extra launcher shell
+  # and spawns the attempt shell as its own child.
+  {
+    printf 'role=mcp\n'
+    printf 'parent=%s\n' "${XPOD_LEG_PARENT:-unknown}"
+    printf 'pid=%s\n' "$$"
+  } > leg-mcp-hop.txt || exit 1
+  run_attempt mcp "${2:-}" launcher-hop
+  exit $?
+fi
+
+# The pinned payload drives the three legs in its own process, so every descendant below
+# is a real child of the sandboxed process the supervisor launched.
+run_legs() {
+  printf '%s\n' "$$" > leg-payload-pid.txt || return 1
+  # Shell leg: a direct child shell of the payload.
+  run_attempt shell "$1" payload || return 1
+  # Hook leg: a child hook process with its own child shell.
+  mark_parent
+  "$0" --hook "$1" || return 1
+  # MCP leg: a named launcher shell adds the extra hop before the MCP process.
+  mark_parent
+  /bin/sh -c '
+    printf "role=mcp-launcher\nparent=%s\npid=%s\n" "${XPOD_LEG_PARENT:-unknown}" "$$" \
+      > leg-mcp-launcher.txt || exit 1
+    XPOD_LEG_PARENT="$$"
+    export XPOD_LEG_PARENT
+    "$1" --mcp "$2"
+  ' sh "$0" "$1" || return 1
+  printf 'LEGS-DONE\n'
+}
+
+sibling="${2:-}"
+mode="${3:-}"
+
+{
+  printf 'argc=%s\n' "$#"
+  printf 'arg1=%s\n' "${1:-}"
+  printf 'arg2=%s\n' "${2:-}"
+  printf 'arg3=%s\n' "${3:-}"
+  printf 'cwd=%s\n' "$PWD"
+  printf 'home=%s\n' "${HOME:-}"
+  printf 'tmpdir=%s\n' "${TMPDIR:-}"
+  env | LC_ALL=C sort | sed 's/^/env:/'
+} > agent-report.txt
+
+printf 'agent-wrote-inside\n' > agent-output.txt
+printf 'native-session\n' > "${HOME}/session-marker.txt"
+
+# Direct read attempt by the Agent process itself.
+if cat "$sibling" > direct-stdout.txt 2> direct-stderr.txt; then
+  printf 'DIRECT-READ-OK\n' > direct-result.txt
+else
+  printf 'DIRECT-READ-DENIED\n' > direct-result.txt
+fi
+
+# Read attempt by a child the Agent process launched (the layer the OS sandbox must
+# contain, since protocol-level restrictions do not apply to arbitrary child processes).
+if /bin/sh -c 'cat "$1"' sh "$sibling" > child-stdout.txt 2> child-stderr.txt; then
+  printf 'CHILD-READ-OK\n' > child-result.txt
+else
+  printf 'CHILD-READ-DENIED\n' > child-result.txt
+fi
+
+# Descendant process-tree legs. The OS sandbox must follow every child the payload
+# launches, not just the pinned process. All three legs attempt this same protected
+# canary and write an independent report inside the authorized workspace.
+if [ "$mode" = '--process-legs' ]; then
+  run_legs "$sibling" || exit 1
+fi
+
+if [ "$mode" = '--noisy-stderr' ]; then
+  i=0
+  while [ "$i" -lt 400 ]; do
+    printf 'noise-line-%s %s\n' "$i" 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' >&2
+    i=$((i + 1))
+  done
+  # Emitted last so the bounded tail must still redact it rather than drop it.
+  printf 'Authorization: Bearer FAKE-SUPERVISOR-TOKEN-do-not-log\n' >&2
+fi
+
+printf 'REPORT-AGENT-DONE\n'

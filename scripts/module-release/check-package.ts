@@ -106,7 +106,8 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
   const failures: string[] = [];
   const work = mkdtempSync(path.join(tmpdir(), 'xpod-module-check-'));
   try {
-    const extracted = spawnSync('tar', ['-xzf', tarball, '-C', work, '--no-same-owner'], { encoding: 'utf8' });
+    // The inventory binds archived permissions independently of the runner's umask.
+    const extracted = spawnSync('tar', ['-xpzf', tarball, '-C', work, '--no-same-owner'], { encoding: 'utf8' });
     if (extracted.status !== 0) throw new Error(`tarball extraction failed: ${extracted.stderr.trim()}`);
     const root = path.join(work, 'package');
     const manifest = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));

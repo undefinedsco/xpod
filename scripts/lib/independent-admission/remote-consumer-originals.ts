@@ -10,13 +10,14 @@ import {verifyRegistryConsumerOriginalBundle} from './registry-consumer-bundle';
 import {lazyZipOriginals} from './lazy-zip-originals';
 import {productConsumerOriginalLimits} from './product-consumer-limits';
 import type {CollectedArtifactIdentity,CollectedArtifactMember} from './artifact-contract';
+import type {PublicationProductRole} from './publication-product-roles';
 const fail=(reason:string):never=>{throw Error('Remote product consumer originals: '+reason);};
 /** Re-observe fixed GitHub originals, then validate bytes against actual central
  * collector identities. This helper never issues a consumer capability. */
 export async function inspectRemoteProductConsumerOriginals(input:{
  source?:unknown;runtimeOriginals?:readonly unknown[];
  product:Readonly<CollectedArtifactIdentity>;productMembers:readonly CollectedArtifactMember[];
- module:'client'|'cli'|'api'|'css'|'afs';tools:readonly Readonly<CollectedArtifactIdentity>[];
+ module:PublicationProductRole;tools:readonly Readonly<CollectedArtifactIdentity>[];
  consumerRun:ArtifactAcquisitionInput;stage:'prepublish'|'postpublish';evidenceDirectory:string;token?:string;
  portableExpectations?:{labels:readonly string[];profiles:readonly string[];installations:number};
 }){

@@ -2,10 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { drizzle, type AnyPodTable, type PodColumn } from '@undefineds.co/drizzle-solid';
 import { TripleBuilderImpl, handlerRegistry, type Triple } from '../../../node_modules/@undefineds.co/drizzle-solid/dist/core/triple/index.js';
 import { AI_MODEL_CAPABILITY, AI_MODEL_CLASS, UDFS, aiModelResource, aiProviderResource, credentialResource } from '@undefineds.co/models';
-import type { AiGatewayModel } from '@undefineds.co/ai-connections/client';
+import { customCredentialProviderRelation, type AiGatewayModel } from '@undefineds.co/ai-connections/client';
 import { Parser as SparqlParser } from 'sparqljs';
 import { modelCatalogId } from '../../../packages/ai-connections/src/AiModelCatalog';
-import { createXpodAiConnectionsPodStore } from './XpodAiConnectionsPodStore';
+import { groupCustomConnections } from '../../../packages/ai-connections/src/custom-provider-groups';
+import { canChangeCredentialOffering } from '@undefineds.co/ai-connections/provider-catalog';
+import { createXpodAiConnectionsPodStore, podModelReference } from './XpodAiConnectionsPodStore';
 
 const WEB_ID = 'https://pod.example/alice/profile/card#me';
 const POD_URL = 'https://pod.example/alice/';
@@ -67,6 +69,9 @@ function createModelRdfDatabase(initialRows?: Map<unknown, Map<string, Record<st
     return row;
   };
   const apply = (query: string) => {
+    if (refusedDocument && query.includes(refusedDocument)) {
+      throw new Error('fixture_write_refused:503');
+    }
     queries.push(query);
     const parsed = new SparqlParser().parse(query);
     if (parsed.type !== 'update') throw new Error('fixture expected SPARQL update');
@@ -104,9 +109,49 @@ function createModelRdfDatabase(initialRows?: Map<unknown, Map<string, Record<st
     return materialize(subject);
   };
   for (const resource of [aiModelResource, aiProviderResource]) for (const row of rows.get(resource)?.values() ?? []) persist(resource, row);
+  /** One document whose writes the Pod refuses, as a member write failure does. */
+  let refusedDocument: string | undefined;
+  const refuseWritesTo = (document: string | undefined) => { refusedDocument = document; };
+  const isRefused = (iri: string) => refusedDocument !== undefined
+    && String(iri).split('#', 1)[0] === refusedDocument;
   const authenticatedFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+    if (isRefused(String(_url))) {
+      return new Response('fixture write refused', { status: 503 });
+    }
     if (init?.method === 'PATCH') apply(String(init.body));
     return new Response(null, { status: 204 });
+  });
+  /**
+   * Reproduce the ORM's lossy read projection.
+   *
+   * A custom provider document encodes the credential key into its file name
+   * (`custom-instance-credentials.ttl%23<credential>.ttl`). The generic id
+   * template parser decodes that `%23`, so a SELECT reports an `id` whose
+   * document is truncated at the first fragment separator. The physical
+   * subject (`@id`) is untouched: the Pod still stores the encoded document.
+   */
+  const decodeProjectedId = (resource: AnyPodTable, row: Record<string, unknown>) => {
+    const subject = String(row['@id'] ?? '');
+    if (!subject.startsWith(POD_URL)) return row;
+    const tableBase = String((resource as { getResourcePath?: () => string }).getResourcePath?.() ?? '')
+      .replace(/^\/+/u, '');
+    const relative = subject.slice(POD_URL.length);
+    const withoutBase = tableBase && relative.startsWith(tableBase) ? relative.slice(tableBase.length) : relative;
+    const hash = withoutBase.lastIndexOf('#');
+    const document = hash < 0 ? withoutBase : withoutBase.slice(0, hash);
+    if (!document.includes('%23')) return row;
+    const fragment = hash < 0 ? '' : withoutBase.slice(hash);
+    return { ...row, id: `${decodeURIComponent(document)}${fragment}` };
+  };
+  let projectingIds = false;
+  /** Make subsequent reads report the same decoded `id` the real Pod SELECT does. */
+  const projectIds = (enabled = true) => { projectingIds = enabled; };
+  /** Exact-subject update, the public ORM entry point a fresh read must use. */
+  const updateByIri = vi.fn(async (resource: AnyPodTable, iri: string, patch: Record<string, unknown>) => {
+    const target = targets.get(iri);
+    if (!target) return null;
+    apply(orm.session.update(resource).set(patch).whereByIri(iri).toSPARQL().query);
+    return rows.get(resource)?.get(target.id) ?? null;
   });
   // Only transport/storage is substituted. Public session.execute itself still
   // owns initialization, conversion dispatch and subject-index registration.
@@ -117,10 +162,11 @@ function createModelRdfDatabase(initialRows?: Map<unknown, Map<string, Record<st
     apply(converter.convertInsert(operation.plan).query);
     return operation.plan.rows.map(row => rows.get(operation.table)!.get(String(row.id))!);
   });
-  return { rows, graph, queries, persist, authenticatedFetch, database: {
+  return { rows, graph, queries, persist, projectIds, refuseWritesTo, authenticatedFetch, database: {
     init: vi.fn(),
     session: orm.session,
-    select: () => ({ from: (resource: unknown) => ({ execute: async () => [...rows.get(resource)!.values()] }) }),
+    select: () => ({ from: (resource: unknown) => ({ execute: async () => [...(rows.get(resource)?.values() ?? [])]
+      .map(row => projectingIds ? decodeProjectedId(resource as AnyPodTable, row) : row) }) }),
     findById: vi.fn(async (resource: unknown, id: string) => rows.get(resource)?.get(id) ?? null),
     insert: (resource: AnyPodTable) => ({ values: (value: Record<string, unknown>) => {
       const insert = orm.insert(resource).values(value);
@@ -131,6 +177,7 @@ function createModelRdfDatabase(initialRows?: Map<unknown, Map<string, Record<st
         return plan.rows.map(row => rows.get(resource)!.get(String(row.id))!);
       } };
     } }),
+    updateByIri,
     updateById: vi.fn(async (resource: AnyPodTable, id: string, patch: Record<string, unknown>) => {
       if (!rows.get(resource)?.has(id)) return null;
       const subject = register(resource, id);
@@ -282,7 +329,7 @@ describe('XpodAiConnectionsPodStore', () => {
     });
   });
 
-  it('exposes host session import as OpenAI Subscription only when the desktop host enables it', async () => {
+  it('publishes the dormant OpenAI subscription from the catalog for every store', async () => {
     const database = {
       init: vi.fn(),
       select: () => ({
@@ -290,38 +337,36 @@ describe('XpodAiConnectionsPodStore', () => {
       }),
     };
 
-    const disabled = await createXpodAiConnectionsPodStore({
+    const first = await createXpodAiConnectionsPodStore({
       database: database as never,
       podUrl: POD_URL,
       webId: WEB_ID,
     }).listProviders();
-    const enabled = await createXpodAiConnectionsPodStore({
+    const second = await createXpodAiConnectionsPodStore({
       database: database as never,
       podUrl: POD_URL,
       webId: WEB_ID,
-      openAiSubscriptionImportAvailable: true,
     }).listProviders();
 
-    expect(disabled.find((provider) => provider.id === 'openai')?.offerings[0]).toMatchObject({
+    const offering = {
       id: 'official-subscription',
       label: 'OpenAI Subscription',
       lifecycle: 'unavailable',
-      // Both ways in stay declared; availability is expressed by lifecycle.
-      authModes: ['oauth', 'local'],
-    });
-    expect(enabled.find((provider) => provider.id === 'openai')?.offerings[0]).toMatchObject({
-      id: 'official-subscription',
-      label: 'OpenAI Subscription',
-      lifecycle: 'active',
-      authModes: expect.arrayContaining(['oauth', 'local']),
-      authorizationMethods: expect.arrayContaining([
-        expect.objectContaining({ id: 'device-code' }),
-        expect.objectContaining({ id: 'local-session-import' }),
-      ]),
-    });
+      // The published OSS path is browser authorization-code OAuth only. A Pod
+      // read cannot synthesize an active device-code or host-import entry, and
+      // the prospective route is the public API, never the retired Codex backend.
+      authModes: ['oauth'],
+      authorizationMethods: [expect.objectContaining({
+        id: 'browser-oauth', authMode: 'oauth', connectMode: 'authorizationCodeOAuth', lifecycle: 'unavailable',
+      })],
+      endpoints: [{ protocol: 'responses', baseUrl: 'https://api.openai.com/v1' }],
+    };
+    expect(first.find((provider) => provider.id === 'openai')?.offerings[0]).toMatchObject(offering);
+    expect(second.find((provider) => provider.id === 'openai')?.offerings[0]).toMatchObject(offering);
+    expect(JSON.stringify(first)).not.toContain('chatgpt.com/backend-api');
   });
 
-  it('keeps legacy OpenAI subscription credentials in the subscription offering after toggling', async () => {
+  it('keeps legacy OpenAI subscription credentials in the subscription offering', async () => {
     const row = {
       id: 'credentials.ttl#openai-subscription',
       owner: WEB_ID,
@@ -344,9 +389,10 @@ describe('XpodAiConnectionsPodStore', () => {
       database: database as never,
       podUrl: POD_URL,
       webId: WEB_ID,
-      openAiSubscriptionImportAvailable: true,
     }).listProviders();
 
+    // Stored previous OpenAI rows stay listed for management/revocation. Reading
+    // them does not make the offering usable, and the row keeps its own id.
     expect(providers.find((provider) => provider.id === 'openai')?.credentials[0]).toMatchObject({
       offeringId: 'official-subscription',
       enabled: false,
@@ -638,6 +684,14 @@ describe('XpodAiConnectionsPodStore', () => {
           modelDiscovery: { strategy: 'openaiCompatible', path: '/models', endpointProtocol: 'chatCompletions' },
           endpoints: [{ protocol: 'chatCompletions', baseUrl: 'https://timicc.com/v1' }],
         }),
+        // The declared migration target is listed but not selected: the row
+        // above stays openai-compatible until the user explicitly switches.
+        expect.objectContaining({
+          id: 'opencode-go',
+          label: 'OpenCode Go',
+          endpoints: [{ protocol: 'chatCompletions', baseUrl: 'https://opencode.ai/inference/go/openai/v1' }],
+          modelDiscovery: { strategy: 'openaiCompatible', baseUrl: 'https://opencode.ai/inference/go/v1', path: '/models', endpointProtocol: 'chatCompletions' },
+        }),
       ],
       credentials: [
         expect.objectContaining({
@@ -694,6 +748,288 @@ describe('XpodAiConnectionsPodStore', () => {
     expect([...rowsByResource.get(aiProviderResource)!.values()].find(row => row['@id'] === secondProviderId)?.hasModel).toEqual([
       `${secondProviderId.split('#', 1)[0]}#shared-model`,
     ]);
+    const refreshed = (await store.listProviders()).find(product => product.id === 'custom')!;
+    expect(refreshed.selectedModels).toEqual([
+      expect.objectContaining({ id: 'shared-model', credentialId: second.id }),
+    ]);
+  });
+
+  /** The exact, base-relative model row id of a custom member's model. */
+  function customModelRowId(credentialId: string, modelKey: string): string {
+    return `${customCredentialProviderRelation(credentialId).split('#', 1)[0]}#${modelKey}`;
+  }
+
+  /**
+   * Two custom members with the same endpoint, one shared model and one model
+   * each, both selected - then the read projection the real Pod SELECT reports.
+   *
+   * The document name of a custom provider encodes the credential key
+   * (`custom-instance-credentials.ttl%23<credential>.ttl`), and the generic id
+   * template parser decodes that `%23`. A reopened store therefore sees rows
+   * whose `id` no longer names their physical subject while `@id` still does.
+   */
+  async function customMemberFixture() {
+    const rowsByResource = new Map<unknown, Map<string, Record<string, unknown>>>([
+      [credentialResource, new Map()],
+      [aiProviderResource, new Map()],
+      [aiModelResource, new Map()],
+    ]);
+    const fixture = createModelRdfDatabase(rowsByResource);
+    const open = () => createXpodAiConnectionsPodStore({
+      database: fixture.database as never,
+      authenticatedFetch: fixture.authenticatedFetch,
+      podUrl: POD_URL,
+      webId: WEB_ID,
+    });
+    const store = open();
+    const create = (label: string) => store.createApiKeyCredential!('custom', {
+      apiKey: `sk-${label}`, label: `OpenCode Go ${label}`, offeringId: 'openai-compatible',
+      baseUrl: 'https://opencode.example/v1', compatibility: 'openai',
+    } as never) as Promise<{ id: string }>;
+    const first = await create('A');
+    const second = await create('B');
+    await store.saveDiscoveredModels!('custom', first.id, [{ id: 'shared-model' }, { id: 'only-a' }]);
+    await store.saveDiscoveredModels!('custom', second.id, [{ id: 'shared-model' }, { id: 'only-b' }]);
+    await store.saveModelSelection!('custom', [{ id: 'shared-model' }], first.id);
+    await store.saveModelSelection!('custom', [{ id: 'shared-model' }], second.id);
+    fixture.projectIds();
+    return { fixture, rowsByResource, open, first, second };
+  }
+
+  it('restores both custom members’ models by exact subject when the read decodes the document name', async () => {
+    const { open, first, second } = await customMemberFixture();
+
+    const models = await open().listModels!() as AiGatewayModel[];
+    const shared = models.filter((model) => model.id === 'shared-model');
+    expect(shared).toHaveLength(2);
+    expect(new Set(shared.map((model) => model.credentialId))).toEqual(new Set([first.id, second.id]));
+    expect(shared.map((model) => model.resourceId)).toEqual(expect.arrayContaining([
+      customModelRowId(first.id, 'shared-model'),
+      customModelRowId(second.id, 'shared-model'),
+    ]));
+    // The physical row keeps the encoded document name; the decoded projection
+    // must never become the resource identity.
+    for (const model of shared) {
+      expect(model.resourceId).toContain('%23');
+      expect(model.resourceId?.match(/#/gu)).toHaveLength(1);
+    }
+  });
+
+  it('reopens custom connections as one group with both members’ exact selections', async () => {
+    const { fixture, open, first, second } = await customMemberFixture();
+    const reopened = open();
+
+    const custom = (await reopened.listProviders()).find((provider) => provider.id === 'custom')!;
+    expect(custom.credentials).toHaveLength(2);
+    expect(new Set(custom.credentials.map((credential) => credential.id))).toEqual(new Set([first.id, second.id]));
+    const groups = groupCustomConnections(custom.credentials);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({ name: 'OpenCode Go' });
+    expect(new Set(groups[0]!.credentialIds)).toEqual(new Set([first.id, second.id]));
+
+    expect(custom.selectedModels).toHaveLength(2);
+    expect(new Set(custom.selectedModels.map((model) => model.credentialId))).toEqual(new Set([first.id, second.id]));
+    expect(custom.selectedModels.map((model) => model.resourceId)).toEqual(expect.arrayContaining([
+      customModelRowId(first.id, 'shared-model'),
+      customModelRowId(second.id, 'shared-model'),
+    ]));
+
+    // Each member's own document keeps its exact NamedNode selection, and both
+    // the shared clone and the member-only model reload from it.
+    for (const member of [first, second]) {
+      const document = reopened.providerTableDocument!('custom', member.id);
+      const selectedIri = aiModelResource.buildIri(POD_URL, { id: customModelRowId(member.id, 'shared-model') });
+      expect(selectedIri.split('#', 1)[0]).toBe(document);
+      expect((await reopened.listModels!() as AiGatewayModel[])
+        .map((model) => model.resourceId)).toContain(customModelRowId(member.id, 'shared-model'));
+    }
+    const models = await reopened.listModels!() as AiGatewayModel[];
+    for (const key of ['only-a', 'only-b']) {
+      expect(models.some((model) => model.id === key)).toBe(true);
+    }
+
+    // Rewriting the same picks on a reopened store still addresses each member's
+    // exact document, so the Pod never sees the truncated filename.
+    fixture.authenticatedFetch.mockClear();
+    await reopened.saveModelSelection!('custom', [{ id: 'shared-model' }], first.id);
+    await reopened.saveModelSelection!('custom', [{ id: 'shared-model' }], second.id);
+    const patchTargets = fixture.authenticatedFetch.mock.calls
+      .filter(([, init]) => init?.method === 'PATCH' && String(init.body).includes('hasModel'))
+      .map(([url]) => String(url));
+    expect(patchTargets).toHaveLength(2);
+    expect(patchTargets.every((url) => url.includes('%23'))).toBe(true);
+    expect(new Set(patchTargets)).toEqual(new Set([
+      reopened.providerTableDocument!('custom', first.id),
+      reopened.providerTableDocument!('custom', second.id),
+    ]));
+    expect((await reopened.listProviders()).find((provider) => provider.id === 'custom')!.selectedModels)
+      .toHaveLength(2);
+  });
+
+  it('retires a stale custom model through its exact subject, never the decoded id', async () => {
+    const { fixture, rowsByResource, open, first } = await customMemberFixture();
+    fixture.database.updateByIri.mockClear();
+    fixture.database.updateById.mockClear();
+
+    await open().saveDiscoveredModels!('custom', first.id, [{ id: 'shared-model' }]);
+
+    const staleIri = aiModelResource.buildIri(POD_URL, { id: customModelRowId(first.id, 'only-a') });
+    expect(fixture.database.updateByIri).toHaveBeenCalledWith(
+      aiModelResource,
+      staleIri,
+      expect.objectContaining({ status: 'unavailable' }),
+    );
+    expect([...rowsByResource.get(aiModelResource)!.values()]
+      .find((row) => row['@id'] === staleIri)?.status).toBe('unavailable');
+    // A decoded `custom-instance-…ttl#<credential>.ttl#<model>` id would truncate
+    // the document at its first `#`; it must never reach updateById.
+    for (const [resource, id] of fixture.database.updateById.mock.calls) {
+      expect(resource).not.toBe(aiModelResource);
+      expect(String(id).match(/#/gu)?.length ?? 0).toBeLessThan(2);
+    }
+  });
+
+  it('keeps a failed custom member’s catalog and selections while its sibling saves', async () => {
+    const { fixture, open, first, second } = await customMemberFixture();
+    const secondDocument = open().providerTableDocument!('custom', second.id);
+    const beforeProvider = JSON.stringify([...fixture.graph].filter(([subject]) => subject.startsWith(secondDocument)));
+    const beforeSelected = (await open().listProviders()).find((provider) => provider.id === 'custom')!
+      .selectedModels.filter((model) => model.credentialId === second.id);
+
+    fixture.refuseWritesTo(secondDocument);
+    await expect(open().saveDiscoveredModels!('custom', second.id, [
+      { id: 'shared-model' }, { id: 'should-not-appear' },
+    ])).rejects.toThrow('fixture_write_refused');
+    fixture.refuseWritesTo(undefined);
+
+    await open().saveDiscoveredModels!('custom', first.id, [{ id: 'shared-model' }, { id: 'only-a-refreshed' }]);
+
+    // The refused member is byte-stable and its selection is untouched; its
+    // sibling still discovered and saved a new model.
+    expect(JSON.stringify([...fixture.graph].filter(([subject]) => subject.startsWith(secondDocument)))).toBe(beforeProvider);
+    const reopened = open();
+    const custom = (await reopened.listProviders()).find((provider) => provider.id === 'custom')!;
+    expect(custom.selectedModels.filter((model) => model.credentialId === second.id)).toEqual(beforeSelected);
+    expect(custom.selectedModels.filter((model) => model.credentialId === first.id)).toEqual([
+      expect.objectContaining({ id: 'shared-model' }),
+    ]);
+    expect((await reopened.listModels!() as AiGatewayModel[])
+      .some((model) => model.credentialId === first.id && model.id === 'only-a-refreshed')).toBe(true);
+    expect((await reopened.listModels!() as AiGatewayModel[])
+      .some((model) => model.id === 'should-not-appear')).toBe(false);
+  });
+
+  it('keeps older rows without an exact subject readable and updated by resource id', async () => {
+    const legacyId = 'openai.ttl#legacy-gpt';
+    const rowsByResource = new Map<unknown, Map<string, Record<string, unknown>>>([
+      [credentialResource, new Map()],
+      [aiProviderResource, new Map()],
+      [aiModelResource, new Map([[legacyId, {
+        id: legacyId,
+        displayName: 'Legacy GPT',
+        isProvidedBy: 'openai.ttl#this',
+        status: 'active',
+      }]])],
+    ]);
+    // Rows written before reads reported an exact subject have no `@id`; the
+    // declared resource id is then the only identity, and must keep working.
+    const fixture = createModelRdfDatabase(rowsByResource);
+    delete rowsByResource.get(aiModelResource)!.get(legacyId)!['@id'];
+    const store = createXpodAiConnectionsPodStore({
+      database: fixture.database as never,
+      authenticatedFetch: fixture.authenticatedFetch,
+      podUrl: POD_URL,
+      webId: WEB_ID,
+    });
+
+    await expect(store.listModels!()).resolves.toEqual([
+      expect.objectContaining({ id: 'legacy-gpt', resourceId: legacyId, provider: 'openai' }),
+    ]);
+    await store.saveDiscoveredModels!('openai', 'credentials.ttl#openai-primary', [
+      { id: 'legacy-gpt', displayName: 'Refreshed Legacy GPT' },
+    ]);
+
+    expect(fixture.database.updateByIri).not.toHaveBeenCalled();
+    expect(fixture.database.updateById).toHaveBeenCalledWith(
+      aiModelResource,
+      legacyId,
+      expect.objectContaining({ displayName: 'Refreshed Legacy GPT' }),
+    );
+    expect(rowsByResource.get(aiModelResource)!.get(legacyId)?.displayName).toBe('Refreshed Legacy GPT');
+  });
+
+  it('still reads a model that only an older offering document names', async () => {
+    const legacyId = 'openai-official-subscription.ttl#legacy-gpt';
+    const fixture = createModelRdfDatabase(new Map<unknown, Map<string, Record<string, unknown>>>([
+      [credentialResource, new Map()],
+      [aiProviderResource, new Map()],
+      [aiModelResource, new Map([[legacyId, {
+        id: legacyId,
+        displayName: 'Legacy GPT',
+        isProvidedBy: 'openai-official-subscription.ttl#this',
+        status: 'active',
+      }]])],
+    ]));
+
+    const models = await createXpodAiConnectionsPodStore({
+      database: fixture.database as never,
+      authenticatedFetch: fixture.authenticatedFetch,
+      podUrl: POD_URL,
+      webId: WEB_ID,
+    }).listModels!();
+
+    expect(models).toEqual([
+      expect.objectContaining({
+        id: 'legacy-gpt',
+        provider: 'openai',
+        resourceId: legacyId,
+        offeringId: 'official-subscription',
+      }),
+    ]);
+  });
+
+  it('never projects a model row whose exact subject is outside this Pod’s provider table', async () => {
+    const fixture = createModelRdfDatabase();
+    fixture.rows.get(aiModelResource)!.set('openai.ttl#local', {
+      id: 'openai.ttl#local', '@id': `${POD_URL}settings/providers/openai.ttl#local`,
+      displayName: 'Local', isProvidedBy: 'openai.ttl#this', status: 'active',
+    });
+    fixture.rows.get(aiModelResource)!.set('openai.ttl#foreign-pod', {
+      id: 'openai.ttl#foreign-pod',
+      '@id': 'https://other.example/alice/settings/providers/openai.ttl#foreign-pod',
+      displayName: 'Foreign Pod', isProvidedBy: 'openai.ttl#this', status: 'active',
+    });
+    fixture.rows.get(aiModelResource)!.set('openai.ttl#other-table', {
+      id: 'openai.ttl#other-table',
+      '@id': `${POD_URL}settings/credentials.ttl#other-table`,
+      displayName: 'Other table', isProvidedBy: 'openai.ttl#this', status: 'active',
+    });
+
+    const models = await createXpodAiConnectionsPodStore({
+      database: fixture.database as never,
+      authenticatedFetch: fixture.authenticatedFetch,
+      podUrl: POD_URL,
+      webId: WEB_ID,
+    }).listModels!() as AiGatewayModel[];
+
+    // A foreign subject must not fall back to its decoded local-looking `id`:
+    // that projection names a different document inside this Pod.
+    expect(models).toEqual([expect.objectContaining({ id: 'local', resourceId: 'openai.ttl#local' })]);
+  });
+
+  it('round-trips an exact model key within its own table only', () => {
+    const key = 'custom-instance-credentials.ttl%23cred_1.ttl#team%2Fshared';
+    expect(podModelReference(POD_URL, key)).toBe(aiModelResource.buildIri(POD_URL, { id: key }));
+    expect(podModelReference(POD_URL, '../credentials.ttl#outside')).toBeUndefined();
+    expect(podModelReference(POD_URL, `https://other.example/alice/settings/providers/${key}`)).toBeUndefined();
+    expect(podModelReference(POD_URL, 'openai.ttl')).toBeUndefined();
+  });
+
+  it('rejects a custom selection scoped to a credential the Pod does not hold', async () => {
+    const { open } = await customMemberFixture();
+
+    await expect(open().saveModelSelection!('custom', [{ id: 'shared-model' }], 'credentials.ttl#missing'))
+      .rejects.toThrow('credential_not_found');
   });
 
   it('persists credential health after a connection test', async () => {
@@ -1319,6 +1655,29 @@ describe('XpodAiConnectionsPodStore', () => {
     await expect(store.listModels!()).resolves.toEqual([expect.objectContaining({ modelType: 'embedding', capabilities: ['vision', 'embedding'] })]);
   });
 
+  it('adds and reactivates confirmed models from a partial refresh without overwriting other evidence', async () => {
+    const { rows, database, authenticatedFetch } = createModelRdfDatabase();
+    const store = createXpodAiConnectionsPodStore({ database: database as never, authenticatedFetch, podUrl: POD_URL, webId: WEB_ID });
+    const shared = { id: 'shared', displayName: 'Existing label', modelType: 'chat', capabilities: ['vision'] };
+    await store.saveDiscoveredModels!('openai', 'credentials.ttl#first', [shared, { id: 'other-account' }, { id: 'returned' }]);
+    await store.saveDiscoveredModels!('openai', 'credentials.ttl#first', [shared, { id: 'other-account' }]);
+    const records = rows.get(aiModelResource)!;
+    expect(records.get('openai.ttl#returned')?.status).toBe('unavailable');
+
+    await store.upsertDiscoveredModels!('openai', 'credentials.ttl#second', [
+      { id: 'shared', displayName: 'Account-specific label', modelType: 'embedding', capabilities: ['embedding'] },
+      { id: 'new' }, { id: 'returned' },
+    ]);
+    expect(records.get('openai.ttl#shared')).toMatchObject({
+      status: 'active', displayName: 'Existing label', capabilities: [AI_MODEL_CAPABILITY.vision],
+      rdfType: expect.arrayContaining([AI_MODEL_CLASS.chat]),
+    });
+    expect(records.get('openai.ttl#shared')?.rdfType).not.toContain(AI_MODEL_CLASS.embedding);
+    expect(records.get('openai.ttl#other-account')?.status).toBe('active');
+    expect(records.get('openai.ttl#new')?.status).toBe('active');
+    expect(records.get('openai.ttl#returned')?.status).toBe('active');
+  });
+
   it('does not turn missing or unknown discovery types into chat', async () => {
     const { rows, database, authenticatedFetch } = createModelRdfDatabase();
     const store = createXpodAiConnectionsPodStore({ database: database as never, authenticatedFetch, podUrl: POD_URL, webId: WEB_ID });
@@ -1357,11 +1716,13 @@ describe('XpodAiConnectionsPodStore', () => {
 
   it('propagates authenticated URI metadata failure and does not claim discovery persistence', async () => {
     const { database, authenticatedFetch, rows } = createModelRdfDatabase();
-    authenticatedFetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
     const store = createXpodAiConnectionsPodStore({ database: database as never, authenticatedFetch, podUrl: POD_URL, webId: WEB_ID });
+    await store.saveDiscoveredModels!('openai', 'credentials.ttl#key', [{ id: 'previous' }]);
+    authenticatedFetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
     await expect(store.saveDiscoveredModels!('openai', 'credentials.ttl#key', [{ id: 'failure', modelType: 'chat' }])).rejects.toThrow('uri_array_persist_failed:503');
+    expect(rows.get(aiModelResource)?.get('openai.ttl#previous')?.status).toBe('active');
     expect(rows.get(aiModelResource)?.get('openai.ttl#failure')?.rdfType).toEqual([aiModelResource.getType()]);
-    expect((await store.listModels!() as AiGatewayModel[])[0]?.capabilities).toBeUndefined();
+    expect((await store.listModels!() as AiGatewayModel[]).find(model => model.id === 'failure')?.capabilities).toBeUndefined();
   });
 
   it('preserves scalar insert rejection through the public ORM session before URI metadata writes', async () => {
@@ -1622,4 +1983,73 @@ describe('XpodAiConnectionsPodStore', () => {
     expect(customDocument.endsWith('.ttl')).toBe(true);
     expect(customDocument).not.toContain('#');
   });
+});
+
+it('lists the declared Go target for a legacy row without switching it, and keeps ordinary offerings unchanged', async () => {
+  const id = 'credentials.ttl#custom-legacy';
+  const row = { id, provider: 'providers/custom-legacy.ttl#this', service: 'ai', authMode: 'apiKey', status: 'active', keyVersion: '2', offeringId: 'openai-compatible', accountLabel: 'Legacy', encryptedSecret: 'opaque-legacy', baseUrl: 'https://gateway.example/v1', metadata: { offeringId: 'openai-compatible', enabled: true, health: 'healthy', priority: 7 } };
+  const database = { init: vi.fn(), select: () => ({ from: (resource: unknown) => ({ execute: async () => resource === credentialResource ? [row] : [] }) }) };
+  const store = createXpodAiConnectionsPodStore({ database: database as never, podUrl: POD_URL, webId: WEB_ID });
+  const custom = (await store.listProviders()).find((provider) => provider.id === 'custom')!;
+  expect(custom.credentials).toEqual([expect.objectContaining({ id, offeringId: 'openai-compatible', baseUrl: row.baseUrl })]);
+  expect(custom.offerings.map((offering) => offering.id)).toEqual(['openai-compatible', 'opencode-go']);
+  // The declared target is catalog content; nothing is switched by reading it.
+  expect(custom.credentials[0]?.offeringId).toBe('openai-compatible');
+  expect(custom.offerings.find((offering) => offering.id === 'opencode-go')).toMatchObject({
+    label: 'OpenCode Go',
+    endpoints: [{ protocol: 'chatCompletions', baseUrl: 'https://opencode.ai/inference/go/openai/v1' }],
+    quota: { strategy: 'subscription', url: 'https://opencode.ai/console/go' },
+  });
+  // Anthropic Compatible publishes no Go transition, so it never appears for
+  // that connection and is not a migration source.
+  expect(canChangeCredentialOffering('custom', 'anthropic-compatible', 'opencode-go')).toBe(false);
+});
+
+it('switches an owned compatible credential to Go without rewriting its secret or model rows', async () => {
+  const id = 'credentials.ttl#custom-kept';
+  const original = { id, provider: 'providers/custom-kept.ttl#this', service: 'ai', authMode: 'apiKey', status: 'active', keyVersion: '4', offeringId: 'openai-compatible', accountLabel: 'Kept', encryptedSecret: 'opaque-secret-preserved', baseUrl: 'https://opencode.ai/inference/go/openai/v1', metadata: { offeringId: 'openai-compatible', enabled: true, health: 'healthy', priority: 7 } };
+  let row = { ...original };
+  const database = { init: vi.fn(), findById: vi.fn(async () => row), updateById: vi.fn(async (_table, _id, patch) => (row = { ...row, ...patch })) };
+  const store = createXpodAiConnectionsPodStore({ database: database as never, podUrl: POD_URL, webId: WEB_ID });
+  const updated = await store.updateProviderCredential!('custom', id, { expectedVersion: 4, offeringId: 'opencode-go' });
+  expect(updated).toMatchObject({ id, offeringId: 'opencode-go', version: 5, baseUrl: original.baseUrl, priority: 7 });
+  expect(row.encryptedSecret).toBe(original.encryptedSecret);
+  expect(database.updateById).toHaveBeenCalledTimes(1);
+  expect(database.updateById.mock.calls[0][0]).toBe(credentialResource);
+  await expect(store.updateProviderCredential!('custom', id, { expectedVersion: 4, offeringId: 'opencode-go' })).rejects.toThrow('credential_version_conflict');
+  await expect(store.updateProviderCredential!('custom', id, { expectedVersion: 5, offeringId: 'anthropic-compatible' })).rejects.toThrow('invalid_credential_offering');
+  expect(database.updateById).toHaveBeenCalledTimes(1);
+});
+
+it('refuses to relabel a connection whose endpoint is not the Go authority', async () => {
+  const id = 'credentials.ttl#custom-elsewhere';
+  const original = { id, provider: 'providers/custom-elsewhere.ttl#this', service: 'ai', authMode: 'apiKey', status: 'active', keyVersion: '2', offeringId: 'openai-compatible', accountLabel: 'Elsewhere', encryptedSecret: 'opaque-secret-preserved', baseUrl: 'https://gateway.example/v1', metadata: { offeringId: 'openai-compatible', enabled: true, health: 'healthy', priority: 5 } };
+  let row = { ...original };
+  const database = { init: vi.fn(), findById: vi.fn(async () => row), updateById: vi.fn(async (_table, _id, patch) => (row = { ...row, ...patch })) };
+  const store = createXpodAiConnectionsPodStore({ database: database as never, podUrl: POD_URL, webId: WEB_ID });
+
+  // The Go target stays listed so the dialog can offer it, but selecting it does not
+  // rewrite a key that currently addresses a different authority.
+  await expect(store.updateProviderCredential!('custom', id, { expectedVersion: 2, offeringId: 'opencode-go' }))
+    .rejects.toThrow('invalid_credential_offering_endpoint');
+  expect(database.updateById).not.toHaveBeenCalled();
+  expect(row.offeringId).toBe('openai-compatible');
+  expect(row.encryptedSecret).toBe(original.encryptedSecret);
+
+  // A different authority in the same edit is still refused: the migration may only
+  // adopt the endpoint it names, never redirect the stored key somewhere else.
+  await expect(store.updateProviderCredential!('custom', id, {
+    expectedVersion: 2, offeringId: 'opencode-go', baseUrl: 'https://elsewhere.example/v1',
+  })).rejects.toThrow('invalid_credential_offering_endpoint');
+  expect(database.updateById).not.toHaveBeenCalled();
+
+  // Naming the declared endpoint explicitly is the intended path, and it preserves
+  // the secret while adopting that endpoint.
+  const migrated = await store.updateProviderCredential!('custom', id, {
+    expectedVersion: 2, offeringId: 'opencode-go', baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+  });
+  expect(migrated).toMatchObject({
+    id, offeringId: 'opencode-go', version: 3, baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+  });
+  expect(row.encryptedSecret).toBe(original.encryptedSecret);
 });

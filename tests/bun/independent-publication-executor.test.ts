@@ -177,6 +177,14 @@ test('actual executor material builder omits a second client for primary client 
   const primary = buildPublicationConsumerMaterials({ artifact: client, package: '@undefineds.co/xpod-client', candidates: registryCandidates });
   expect(primary.artifact).toBe(client);
   expect('client' in primary).toBe(false);
+  const pi = Object.freeze({ fixture: 'standalone-library' });
+  const piPackage = '@undefineds.co/xpod-pi-durable-darwin-arm64';
+  const piMaterials = buildPublicationConsumerMaterials({ artifact: pi, package: piPackage,
+    target: 'darwin-arm64', candidates: [] });
+  expect(piMaterials.artifact).toBe(pi);
+  expect('client' in piMaterials).toBe(false);
+  expect(() => buildPublicationConsumerMaterials({ artifact: pi, package: piPackage,
+    target: 'linux-arm64', candidates: [] })).toThrow('one exact');
   for (const [artifact, name] of [[cli, '@undefineds.co/xpod-cli'], [api, '@undefineds.co/xpod-api-linux-x64']] as const) {
     const materials = buildPublicationConsumerMaterials({ artifact, package: name, candidates: registryCandidates,
       peerPlan, dependencies: [client], peers: [] });

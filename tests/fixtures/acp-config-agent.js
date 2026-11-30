@@ -69,8 +69,8 @@ rl.on('line', (line) => {
         params: {
           sessionId,
           update: {
-            type: 'agent_message_chunk',
-            content: { content: { type: 'text', text: payload } },
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: payload },
           },
         },
       });

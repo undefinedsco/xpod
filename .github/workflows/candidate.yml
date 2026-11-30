@@ -1386,10 +1386,22 @@ jobs:
             if (!diagnostic) process.exit(0);
           }
           const booleanFields = ['ok', 'queuedAck', 'approvalPending', 'sessionPaused', 'sessionCompleted',
-            'sameRun', 'markerMatches', 'markerAbsent', 'duplicateResume', 'stableAfterDuplicateOrStop'];
+            'sameRun', 'markerMatches', 'markerAbsent', 'stableAfterDuplicateOrStop'];
           const cases = (task?.cases ?? []).filter(row => row && ['approved', 'rejected', 'stopped'].includes(row.kind)).map(row => {
             const safe = { kind: row.kind };
             for (const field of booleanFields) if (typeof row[field] === 'boolean') safe[field] = row[field];
+            if (row.native?.mode === 'device') {
+              const native = { mode: 'device' };
+              for (const field of ['projectionVerified', 'approvalBound', 'duplicateManualDelivery', 'duplicateStop']) {
+                if (typeof row.native[field] === 'boolean') native[field] = row.native[field];
+              }
+              if (row.native.legacyResume === false) native.legacyResume = false;
+              if (['delivered', 'duplicate', 'closed'].includes(row.native.approvalReceipt)) native.approvalReceipt = row.native.approvalReceipt;
+              if (typeof row.duplicateNativeDelivery === 'boolean') safe.duplicateNativeDelivery = row.duplicateNativeDelivery;
+              safe.native = native;
+            } else if (typeof row.duplicateResume === 'boolean') {
+              safe.duplicateResume = row.duplicateResume;
+            }
             if (['approved', 'rejected'].includes(row.decision)) safe.decision = row.decision;
             if (['completed', 'cancelled', 'failed'].includes(row.terminalStatus)) safe.terminalStatus = row.terminalStatus;
             if (row.acceptancePhase !== undefined) {
@@ -1401,7 +1413,12 @@ jobs:
               const substages = ['queued-request', 'queued-assert', 'checkpoint-run-read', 'checkpoint-approval-read',
                 'checkpoint-match', 'checkpoint-session-read', 'checkpoint-session-assert', 'checkpoint-marker-read',
                 'checkpoint-marker-assert', 'decision-request', 'decision-assert', 'decision-persisted-read',
-                'decision-persisted-assert', 'decision-resume-request', 'decision-resume-assert', 'other'];
+                'decision-persisted-assert', 'decision-resume-request', 'decision-resume-assert',
+                'device-execution-request', 'device-execution-assert', 'device-create-request', 'device-create-assert',
+                'device-run-request', 'device-run-assert', 'device-run-duplicate-request', 'device-run-duplicate-assert',
+                'device-run-read', 'device-marker-read', 'device-marker-assert', 'device-approval-read', 'device-approval-match',
+                'device-receipt-wait', 'device-session-read', 'device-session-assert', 'device-terminal', 'device-marker-final', 'device-stable',
+                'other'];
               const names = ['LiveTaskEvidenceError', 'Error', 'TypeError', 'SyntaxError', 'AbortError', 'TimeoutError', 'DOMException', 'other'];
               const codes = ['ENOSPC', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EACCES', 'ERR_INVALID_URL'];
               if (!details || typeof details !== 'object' || Array.isArray(details)
@@ -1417,7 +1434,7 @@ jobs:
               if (details.taskResumeFailure !== undefined) {
                 const failure = details.taskResumeFailure;
                 const failureNames = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError'];
-                const modules = ['api/runs/RunStateCenter', 'api/runs/InngestRunExecutionBackend', 'api/runs/ConditionalResourceDocument',
+                const modules = ['api/runs/RunStateCenter', 'api/runs/InlineRunExecutionBackend', 'api/runs/InngestRunExecutionBackend', 'api/runs/ConditionalResourceDocument',
                   'api/runs/RunApproval', 'api/runs/RunCancellation', 'api/runs/ManagedRunWorker', 'api/runs/store',
                   'api/chatkit/pod-store', 'api/tasks/TaskMaterializer', 'api/tasks/TaskService', 'api/handlers/TaskHandler'];
                 const record = value => value && typeof value === 'object' && !Array.isArray(value);

@@ -58,7 +58,7 @@ export function registerChatKitRoutes(server: ApiServer, options: ChatKitHandler
         return;
       }
 
-      logger.debug(`ChatKit request from ${userId}: ${body.slice(0, 200)}...`);
+      logger.debug(`ChatKit request from ${userId}`);
 
       // Process the request
       const result = await chatKitService.process(body, context);
@@ -130,8 +130,13 @@ async function streamResponse(response: ServerResponse, result: StreamingResult)
   // Flush headers immediately
   response.flushHeaders?.();
 
+  const client = new AbortController();
+  const disconnect = (): void => client.abort();
+  response.once('close', disconnect);
+  if (response.destroyed) disconnect();
+
   try {
-    for await (const chunk of result.stream()) {
+    for await (const chunk of result.stream(client.signal)) {
       if (response.writableEnded) {
         break;
       }
@@ -150,6 +155,7 @@ async function streamResponse(response: ServerResponse, result: StreamingResult)
       response.write(`data: ${JSON.stringify(errorEvent)}\n\n`);
     }
   } finally {
+    response.removeListener('close', disconnect);
     if (!response.writableEnded) {
       response.end();
     }

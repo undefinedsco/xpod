@@ -12,6 +12,10 @@ const CAPABILITY_KEYS = [
 ] as const;
 const PROTOCOLS = new Set(['chatCompletions', 'responses', 'anthropic']);
 
+export function gatewayModelIdentity(model: Pick<GatewayModelProjection, 'id' | 'owned_by'>): string {
+  return JSON.stringify([model.owned_by, model.id]);
+}
+
 /** Projects the public /v1/models contract; raw upstream objects never escape. */
 export function parseGatewayModelList(payload: unknown, options: GatewayModelProjectionOptions = {}): GatewayModelProjection[] {
   const record = objectRecord(payload);
@@ -21,8 +25,10 @@ export function parseGatewayModelList(payload: unknown, options: GatewayModelPro
   const seen = new Set<string>();
   for (const item of data) {
     const model = projectGatewayModel(item, options);
-    if (!model || seen.has(model.id)) continue;
-    seen.add(model.id);
+    if (!model) continue;
+    const key = gatewayModelIdentity(model);
+    if (seen.has(key)) continue;
+    seen.add(key);
     models.push(model);
   }
   return models;

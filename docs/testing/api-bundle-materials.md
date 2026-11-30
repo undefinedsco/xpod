@@ -22,6 +22,8 @@ bundle 构建材料与运行资格分开。无法声明闭合的非字面量 imp
 
 每份索引的 `schemaVersion` 为 1、`role` 为 `source-only`，包含单段 `rootName` 和 `files`；每个文件记录 `path`、`sha256`、`sizeBytes`、规范模式 `0644` 或 `0755`。归档中的 `<rootName>/source-kit.json` 必须和外部索引逐字节一致。
 
+构建时生成的两份 UI 原始日志保存在包外的 `source-materials/static-builds/`。制品内 `provenance/static-products.json` 绑定对应日志摘要、源码与静态资产。历史校验使用该次生产的构建记录和日志。 新构建记录声明 UI 工作目录，输出参数相对该目录，便于在另一处检出路径复验。早期绝对路径记录仍按当时的路径核验。
+
 ## 当前验收边界
 
 bundle/sourcekit 的独立夹具验证不能替代正常静态页面构建、真实 API 安装、原生依赖绑定或真实 Gateway/Chat 验收。未知动态资源、缺失原材料或 notice 都必须阻断 stage。共享 ORM 初始化问题另见 `docs/issues/drizzle-solid-bundled-comunica-initialization.md`，不得用工作目录或运行时回退掩盖。
@@ -60,7 +62,50 @@ API 的程序声明同时外置 Comunica Solid engine、两个直接导入的 Ac
 
 源码归档直接从已绑定原件分块读取并写入 USTAR/gzip，不创建第二份展开源码。写前校验 USTAR 可表示性、成员与字节预算；读取前后核对文件身份、size、mode、时间戳与内容哈希。流写失败清理本次新建的半成品，不覆盖或清理既有归档。index 逐条编码，超过 32 MiB 即拒绝；完整归档随后使用同一个有界验证器复核。pack 还会重新计算实际原件库存，与归档索引逐字节对位。
 
-sourcekit 的原始 package manifest 和具名条款路径另有可重算库存；缺失具名条款保留为显式 pending。controlled preview 不授予发布资格；formal release 同时要求该库存无缺项、现有 NOTICE 原件验证、native 原件验证和干净 Git 权威。完整正常静态构建、实际 API stage/pack、脱离源码的 API/Comunica consumer 及最终全量集成回归仍待完成。
+sourcekit 的原始 package manifest、具名条款和 README 中的完整原始条款另有可重算库存。README 只从包根按 sourcekit 路径、大小和 SHA-256 重新验证，复用运行侧的完整文本校验。只有许可名称、链接或不完整文本的包继续留在 `missingOriginalTerms`。`missingNamedOriginalTerms` 单独记录缺少具名条款文件的原始库存。
+
+正式发布重验运行侧保留的 npm 发行物和原始条款，所用锁文件须与生产者的 `bun.lock` 字节相同。只有包名、版本、完整文件路径集合和每个文件的大小及 SHA-256 一致的源码原件可以复用这份证据。打过补丁、增删文件或仅同名同版本的包仍需自己的证据。两个库存字段仍记录附加证据验证前的状态。受控预览不授予发布资格。正式发布要求原始条款库存无缺项，并通过 NOTICE 原件、native 原件和干净 Git 权威的独立验证。
+
+### API 预览的运行依赖原件
+
+已从 API 预览 `0.0.0-pi17-validation.24` 的归档读取模块清单、运行时导入和实际的 683 个依赖安装位置。归档 SHA-256 为 `daa8ae7d7a80e6e9a2818477eba85963045eaa851bdd2075dd82c5b07bb30093`。下表按依赖入口归纳 12 个仍缺原件的精确版本。依赖链说明它们如何进入归档。具体调用仍须在对应功能上验证。
+
+| API 依赖入口 | 仍缺原件的包 |
+| --- | --- |
+| Pi 推理与 Agent | `@aws-sdk/credential-provider-http@3.972.87`、`@aws-sdk/credential-provider-login@3.972.93`、`@aws-sdk/nested-clients@3.998.4`、`proxy-agent-negotiate@1.1.0`、`@earendil-works/pi-tui@1.7.0` |
+| Comunica Solid 查询、结果序列化及 `cross-fetch` | `asyncjoin@1.2.4`、`negotiate@1.0.1`、`sparqlalgebrajs@4.3.8`、`sparqlalgebrajs@5.0.2`、`tr46@0.0.3`、`uritemplate@0.3.4` |
+| Codex ACP | `@zed-industries/codex-acp-darwin-arm64@0.9.5` |
+
+补件时分别绑定实际发布包和精确版本。含原生制品的包还需核对实际构建输入及适用条款。源码包库存单独复验。
+
+macOS arm64 的 `.24` 预览解包为 384.26 MiB，其中 Codex ACP 的入口和平台包占 75.61 MiB。生产 API 的通用运行入口注册 Pi，本机 ACP 路径只装配已审查的 Claude 和 AGY。移除 API 专属依赖声明后，实际重打包的 `.25` 预览解包为 323,484,359 字节（308.50 MiB），通过模块发布 v2 的 360 MiB 包检查，同时保留根包原有的 Codex 兼容依赖。用正式注册表取得的 CLI 和 client 安装后，Bun 与 Node 均通过 API 健康检查。独立安装验收也通过真实 Pod 读写、无效凭据拒绝、模型列表和受控 Chat。
+
+`.25` 仍缺 11 个运行依赖的原始条款。Codex ACP 的可选组件已通过私有预览包的首次安装、离线复用和 ACP 协商。正式分发与执行切换仍需审核原件，并核实已有会话可以续接。[私有预览打包入口](../../scripts/codex-acp/pack-preview.ts)
+
+干净 APFS 工作区的标准 API 生产器使用正式锁完成冻结安装和依赖检查。公开 Models 0.2.63 缺少两个模型选择资源导出，API 编译因此失败。仅在隔离工作区换入已校验的私有 Models 0.2.64 后，实际打出的 macOS arm64 API `.26` 预览解包为 322,253,164 字节（307.32 MiB）。在 `umask 077` 下，仓库元数据盖章前后逐一比对其余 34,421 个归档成员，内容及权限一致。包检查使用归档权限验证清单，仍会拒绝真实的权限不匹配。
+
+`.26` 经模块发布 v2 检查和实际 CLI 安装。Bun 和 Node 各自启动独立 Standalone Gateway，通过已认证的 Pod 读写、无效凭据 401、模型列表及回环上游的 Chat 和 Embeddings。它仍是私有预览。正式锁的编译阻塞与 11 项运行原件缺口仍待解决。
+
+同一源码树也在 Apple Silicon 的 Rosetta 环境，以实际 x64 Bun 和 Node 构建了 macOS x64 API `.26` 私有预览。正式锁同样在两个 Models 导出处停止。隔离替换后通过原件校验、盖章、包检查及 CLI 安装，Bun 和 Node 的 API 健康检查均通过。解包为 322,223,981 字节。两种 macOS 架构的 681 个运行依赖落点逐一核对了包名、版本与文件数。同一 x64 归档随后由 Bun 和 Node 分别启动 API-only Gateway，连接独立的 arm64 CSS 签发方和 Pod。两次都验证了 Pod 读写、无效凭据 401、模型列表、回环上游的流式和非流式 Chat、单条和批量 Embeddings。双服务均正常退出。全 x64 部署仍需同架构 CSS 制品，Intel 实机和 Linux 当前制品也待验收。
+
+修复自定义连接模型选择串线后的同一 `.27` 源码树，已在原生 Linux ARM64 虚拟机复验。正式锁完成冻结安装和共享包构建，API 编译仍因 Models 0.2.63 缺少两个导出而停止。隔离环境换入同一份私有 0.2.64 后，原件重验、打包及模块发布 v2 包检查通过。实际 CLI 安装后，Linux ARM64 的 Bun 和 Node 均通过 API 健康检查。归档解包为 322,092,841 字节，仍缺 11 项运行原件。同树的 Linux x64 私有归档也已在 ARM64 虚拟机内由 Rosetta 转译的 x64 Bun 与 Node 完成成包、检查和安装验证，解包为 322,044,325 字节。至此四个目标的私有 API 归档均通过包检查和两种运行时的 API 健康检查。Linux ARM64 的同一归档也在独立虚拟机完成 Gateway 业务复验。两种运行时连接宿主机真 CSS 签发方，读取测试账号签发时的真实身份存储快照，验证 Pod 读写、鉴权、模型目录、Chat、Responses 工具续作、Messages 和 Embeddings。该夹具使用环回上游。Linux x64 随后在 Rosetta 转译的 Linux 虚拟机通过同一组业务复验。四个目标的私有 API 均已用 Bun 和 Node 验证，Linux 两种架构通过独立 CSS 签发方和签发时的身份快照完成。完整 Linux 联合部署、身份增量同步、x64 实机及正式分发仍待验收。
+
+发布输入收集器从四份 `.27` 原归档和各自的打包回执复验了包摘要、成员库存和源码绑定。四份归档的 778 个源码文件逐一匹配验收树，包内记录的提交仍是四个不同的本地验证提交。将另一平台的提交号作为期望值时，收集器拒绝通过。正式四平台制品须从同一不可变提交重新生产，各自携带对应的原生及许可材料，再按正式消费者流程验收。
+
+### Pi 1.7 四平台 API 预览
+
+四个 `0.0.0-pi17-validation.31` 私有 API 归档从源码树 `ab2a3d7abe6f2531430e8ee8399fdd36b4ccfa15` 分别生成。不同平台的本地验证提交各自写入包内。两种运行时均通过安装和健康检查，原归档的清单成员逐字节检查，并与包内记录核对了权限和大小。
+
+| 目标 | 原始归档 SHA-256 | 清单成员 | 构建环境 |
+| --- | --- | ---: | --- |
+| darwin-arm64 | `b1e98c344be7f9bdecef1d735939d546cd218caa527c1784f7d90891906e7735` | 34,421 | 原生 macOS |
+| darwin-x64 | `f8201f9a5354d54a0a0af577d973304b2fb5594275f417c1cf7ba3e40d5c0e25` | 34,421 | Apple Silicon 上的 Rosetta |
+| linux-arm64 | `743dcb33d82f09d16f21679b75d1f53acf6b063fa22bb1cf30038dda85b0665e` | 34,414 | 原生 ARM64 Linux 虚拟机 |
+| linux-x64 | `458b18db0fe124c426704f957aad4b97754106ca03dae169dbe0dc9fee6d0b88` | 34,414 | ARM64 Linux 虚拟机内的 Rosetta |
+
+四次构建都保留两份原始 UI 构建日志，其摘要与包内收据一致。两个 macOS 目标也保留并核验了各自的外置 sourcekit，其发布输入收集结果仍为阻塞。两次 Linux 验收保留了原始日志，未留存这两份归档对应的外置 sourcekit。四次正式锁构建都因公共 Models 0.2.63 缺少两个模型选择导出而停止，私有预览使用已核验的 0.2.64。每个目标仍缺 11 项运行依赖原件。[部署环境与正式验收](../pi-runtime-migration.md#pi-17-候选的验收状态)
+
+同一产品源码树重新生成的 Linux `.32` 私有预览为两个架构分别留存了同次构建的外置 sourcekit 和原始 UI 构建日志。ARM64 核对了 68,881 个 sourcekit 成员，x64 核对了 68,884 个 sourcekit 成员。每个成员的字节、模式和大小与索引一致。两种架构的运行文件清单与各自的 `.31` 归档一致。发布输入收集器在两种 Linux 构建环境中完成源码校验，正式结果仍为阻塞。两份重新生成的 sourcekit 也分别与对应 `.31` 归档记录的 SHA-256 完全一致，因此可以按原摘要找回 `.31` 的外置源码材料。随后在两个新 Linux 工作区恢复了原源码提交及每个目标的 101 个构建输入，其中 88 个为静态资产。复验仅重装依赖和构建共享包，API 和 UI 的已验证输出取自原归档。两次源码门禁均通过，单独篡改测试副本的构建日志后均被拒绝。11 项运行原件以及正式原生、许可和消费者准入继续列为发布条件。
 
 API 的 Bun 构建类型位于模块内部的 `bun-build-api.ts`，producer 与真实 Bun 夹具共用实际 `Bun.build` binding。API 专用 tsconfig 显式使用 Node 类型及仓内既有的窄 `bun:test` / ImportMeta 声明；不安装完整 Bun 全局类型，也不改变业务 fetch。仅给完整 Bun 类型包取 alias 仍不隔离：上游 drizzle-orm 0.28.6 的 sqlite blob 声明显式引用 `bun-types`，正常 hoist 会使其全局 fetch/stream 声明进入其他模块。修复依赖声明后，旧安装中的 orphan 类型目录可能仍被 Bun 保留，需通过已授权的完整自有安装目录 clean reinstall 恢复实际解析图；不得改第三方文件或给业务 wrapper 增加 preconnect 来掩盖。
 
@@ -75,3 +120,15 @@ API 的 Bun 构建类型位于模块内部的 `bun-build-api.ts`，producer 与�
 API 的正常构建继续执行 Dashboard、Settings 各自的 UI 构建命令，通过命令参数将输出定向到 `packages/xpod-api/dist/static/<target>`。这些目录必须被 Git 忽略且没有已跟踪文件；主线 UI 命令的默认输出和 CSS 静态资源契约保持原样。
 
 `static-products.json` schema 2 使用同一份 roots 声明绑定生产者 `sourceRoot` 与安装包 `destinationRoot`。资产同时记录 `sourcePath`、运行路径 `path`、大小和摘要；stage 先验证 receipt，再将实际输出复制到安装包 `static/dashboard`、`static/settings`，保留运行 URL。旧 schema、越界或未知 root、重复映射、源文件或资源漂移及符号链接均拒绝。
+
+仅出现在 sourcekit 的包也可以收录上游许可原件。收录和回读都必须校验锁文件中的 npm 完整性摘要，且发布包的完整文件集合指纹必须匹配实际 sourcekit 包。此类条目的运行时 placements 为空。正式校验重新读取归档原件，并用生产者锁文件和重新计算的 sourcekit 文件指纹判定覆盖范围。
+
+已验证发布签名的源码补件可声明 `sourceOriginals.archiveFormat: git-object-paths-v1`。原件保留提交、路径经过的 Git 树及原始 blob。收录和离线复验均从发布签名绑定的提交出发，校验 Git 对象、路径及 SHA-256。只接受普通文件，原件计入现有聚合预算。Pi TUI 的原生历史核验继续使用完整源码归档。
+
+Pi TUI 1.7.0 的许可补件可以附带 `nativeHistory.archive`。收录和回读从已验证的发布签名出发，核对历史 Git 对象、父提交关系、发布包中六个预编译件及其对应的历史源文件。归档计入现有许可预算，旧版 MIT 原文独立保留并列入 NOTICE。原生许可完整性仍由发布门禁判定。
+
+离线打包与复验可以合并多批已保留的原件，每次最多检查 128 份 npm 归档。线上获取每批仍最多尝试 16 次。离线处理继续校验锁文件完整性、原件身份和内容，并保留每份归档的大小限制。每次离线复验的累计上限为压缩 64 MiB、解压 160 MiB，线上获取的大小限制保持原值。
+
+### AWS SDK 发布源材料
+
+.33 归档中的 `@aws-sdk/nested-clients@3.998.4`、`@aws-sdk/credential-provider-http@3.972.87` 和 `@aws-sdk/credential-provider-login@3.972.93` 均核对到 AWS SDK 的同一个发布提交。实际子包路径位于 `packages-internal`。三个 npm 原包均匹配锁文件的完整性值，版本和 README 与发布树匹配，依赖范围差异可由发布时移除 `workspace:` 前缀解释。仓库根 LICENSE 原文也与发布树的 Git 对象匹配。子包和 npm 原包均未附独立具名条款，npm 元数据也未提供签名或源码绑定。发布标签和提交均未签名，正式原件门禁仍保留这三项缺口。 [AWS SDK 发布标签](https://github.com/aws/aws-sdk-js-v3/tree/v3.1175.0)

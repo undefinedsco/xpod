@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { inspectPhysicalLegalMaterials } from '../../scripts/lib/independent-admission/legal-material-inventory';
+import { inspectOriginalPackageInputGrant, inspectPhysicalLegalMaterials } from '../../scripts/lib/independent-admission/legal-material-inventory';
 import { registryLegalLockEntries, registryLegalOriginalView, observeRegistryLegalOriginal } from '../../scripts/lib/independent-admission/legal-registry-originals';
 import type { CollectedArtifactView } from '../../scripts/lib/independent-admission/artifact-contract';
 function fixture(missing = false) {
@@ -73,4 +73,28 @@ test('actual official ms@2.1.3 tar fixture binds immutable lock SRI, manifest, a
 test('legacy archive still rederives each missing original without trusting a missing terms index', () => {
   const f = fixture(true); delete f.files['provenance/terms/index.json'];
   expect(inspectPhysicalLegalMaterials(f.view())?.pending).toContain('Original terms missing: example@1.0.0');
+});
+
+test('an explicit third-party notice directory contributes originals outside the input ancestors', () => {
+  const files = new Map([
+    ['LICENSE', Buffer.from('package terms')],
+    ['dist/formats/vendor.js', Buffer.from('export const schema = 1;')],
+    ['THIRD_PARTY_NOTICES/vendor-LICENSE', Buffer.from('vendor terms')],
+    ['test/fixtures/other/LICENSE', Buffer.from('test-only terms')],
+  ]);
+  const originalMembers = new Map([...files].map(([path, bytes]) => [path, {
+    path, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), mode: 0o644,
+  }]));
+  const relative = 'dist/formats/vendor.js';
+  const notice = 'THIRD_PARTY_NOTICES/vendor-LICENSE';
+  const check = (retain: boolean) => inspectOriginalPackageInputGrant({
+    original: { members: [...originalMembers.values()], readMember: path => files.get(path)!,
+      readMemberRange: (path, offset, length) => files.get(path)!.subarray(offset, offset + length) },
+    originalMembers, member: originalMembers.get(relative)!, relative, placement: 'node_modules/example',
+    retainedNotice: member => member.path.startsWith('test/') || (member.path === notice && !retain)
+      ? undefined : originalMembers.get(member.path),
+    declaredLicense: 'MIT', verifyGrant: terms => terms.equals(files.get('LICENSE')!), declarations: () => [],
+  });
+  expect(check(true)).toEqual([]);
+  expect(check(false)).toEqual(['Applicable original notice is not retained: node_modules/example/' + notice]);
 });

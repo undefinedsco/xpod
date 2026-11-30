@@ -3,8 +3,8 @@ import { AddressInfo } from 'node:net';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { InngestRunExecutionBackend } from '../../../src/api/runs/InngestRunExecutionBackend';
-import { registerInngestRoutes } from '../../../src/api/handlers/InngestHandler';
+import { InlineRunExecutionBackend } from '../../../src/api/runs/InlineRunExecutionBackend';
+import { collectInngestFunctions, registerInngestRoutes } from '../../../src/api/handlers/InngestHandler';
 import type { ApiServer, RouteHandler } from '../../../src/api/ApiServer';
 import type { EmbeddedInngestRuntimeConfig } from '../../../src/api/runs/EmbeddedInngestService';
 import { createGatewayAdminProxyHeaders } from '../../../src/runtime/GatewayAdminProxyAuth';
@@ -20,15 +20,13 @@ import { createGatewayAdminProxyHeaders } from '../../../src/runtime/GatewayAdmi
 //   - spawn (mode "spawn"): the unsigned callback the spawned `inngest dev`
 //     executor sends from loopback is accepted (otherwise the original bug
 //     returns), while a Gateway-reported non-loopback caller is rejected 403.
-function buildBackend(mode: 'managed' | 'spawn'): InngestRunExecutionBackend {
-  return new InngestRunExecutionBackend({
+function buildBackend(mode: 'managed' | 'spawn'): InlineRunExecutionBackend {
+  return new InlineRunExecutionBackend({
     source: 'test',
     baseUrl: mode === 'spawn' ? 'http://127.0.0.1:8288' : 'http://xpod-inngest:8288',
     eventKey: 'event-key',
     signingKey: 'signing-key',
     isDev: mode === 'spawn',
-    durableDelivery: true,
-    executeInline: false,
   });
 }
 
@@ -53,8 +51,20 @@ function serveRegistered(
   const server = {
     all: (_path: string, handler: RouteHandler) => { captured = handler; },
   } as unknown as ApiServer;
+  const backend = buildBackend(mode);
+  const client = backend.getClient();
+  const scheduled = client.createFunction(
+    { id: 'task-due', triggers: [{ event: 'xpod/test/task.due' }] },
+    async () => ({ delivered: true }),
+  );
+  const indexed = client.createFunction(
+    { id: 'index-rebuild', triggers: [{ event: 'xpod/test/index.rebuild' }] },
+    async () => ({ indexed: true }),
+  );
   registerInngestRoutes(server, {
-    backend: buildBackend(mode),
+    backend,
+    taskScheduler: { getFunctions: () => [scheduled] } as any,
+    indexFunctions: [indexed],
     runtimeConfig: runtimeConfig(mode),
     gatewayAdminProxyAuthSecret: secret,
   });
@@ -125,6 +135,25 @@ afterEach(async () => {
 const SECRET = 'test-gateway-admin-proxy-secret';
 
 describe('Inngest callback signature boundary (HTTP)', () => {
+  it('collects only task delivery and index functions', () => {
+    const scheduled = { id: 'task-due' };
+    const indexed = { id: 'index-rebuild' };
+    expect(collectInngestFunctions({
+      taskScheduler: { getFunctions: () => [scheduled] } as any,
+      indexFunctions: [indexed],
+    })).toEqual([scheduled, indexed]);
+  });
+
+  it('registers only the task and index callbacks over HTTP', async () => {
+    const { server } = serveRegistered('spawn', SECRET);
+    servers.push(server);
+    await withServer(server, async (base) => {
+      const response = await fetch(`${base}/api/inngest`);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ function_count: 2 });
+    });
+  });
+
   it('rejects an unsigned /api/inngest callback in managed mode with 401', async () => {
     const { server } = serveRegistered('managed', SECRET);
     servers.push(server);

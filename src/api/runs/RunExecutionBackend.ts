@@ -3,6 +3,8 @@ import type {
   AgentRuntimeEvent,
 } from './AgentRuntimeTypes';
 import type { StoreContext } from '../chatkit/store';
+import type { AcpPermissionBridge } from '../chatkit/runtime/AcpAgentRuntime';
+import type { RunProjectionScope } from './RunProjectionOutbox';
 
 export type RunConversationMessage =
   | { role: 'user'; text: string; createdAt: number }
@@ -46,13 +48,23 @@ export interface RunContextRetriever<TContext = StoreContext> {
 export interface RunExecutionInput {
   /** In-process cancellation only; never serialized into durable queue events. */
   signal?: AbortSignal;
+  /** Exact device admission, provided in-process by the local writer. */
+  localExecution?: Readonly<{
+    scope: RunProjectionScope;
+    requestId: string;
+    attemptId: string;
+    requiresExistingSession?: true;
+    permissionBridge?: AcpPermissionBridge;
+    /** Confirms the native agent returned a successful terminal prompt result for this attempt. */
+    confirmTurnCompleted?: () => void;
+  }>;
   runId: string;
   threadId: string;
   prompt: string;
   /**
-   * Durable conversation projection loaded by Xpod from Pod state before this
-   * execution starts. Runtime drivers must treat their own sessions as
-   * request-scoped caches and restore from this input on every run.
+   * Conversation context for drivers backed by the Run projection. A native
+   * external runtime resumes its own session through the device's authorized
+   * binding and does not recreate it from these messages.
    */
   conversation: RunConversationMessage[];
   /**

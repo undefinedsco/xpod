@@ -71,7 +71,7 @@
 | S1 | 包检查与安装验收脚本独立成可单独运行的命令（复用现有平台检查与 consumer 脚本） | 无 |
 | S2 | 新发布工作流（构建 → 检查 → 验收 → `--provenance` 发布到 `next` → 回读验收 → 提升），先用 CLI/client 跑通 | S1 |
 | S3 | API 瘦身：剔除其他平台原生文件；源码归档移出运行包，改为 Release 附件；ACP 适配器移出（等 ACP 线定下安装方式） | pi 升级合入（`package.json`/`bun.lock` 变动） |
-| S4 | API、CSS、AFS 接入新工作流，四平台首发到 `next`，验收后提升。API 已接入（`module=api`：四平台各在原生 runner 上构建、`--publishable` 打标、包检查、用同源 CLI 安装启动；发布/回读/提升与模块无关）；首发等包检查通过——2026-11-29 实测 darwin-arm64 解包 398.8 MiB 超 360 MiB 预算，且 `claude-agent-sdk` 许可未放行，二者都随 ACP 适配器移出解决 | S2、S3 |
+| S4 | API、CSS、AFS 接入新工作流，四平台首发到 `next`，验收后提升。API 已接入 `module=api, mode=check`。四平台在原生 runner 上构建私有预览、检查包并用同源 CLI 安装启动。正式发布需接入已验证的源码、原生制品与许可原件，再走发布、回读和提升 | S2、S3 |
 | S5 | 桌面去掉 API 预置，改为首次使用时经 `ModuleStore` 下载；RC 与 stable 的桌面构建删去 API 构建步骤 | S4 |
 | S6 | 删除旧独立发布工作流与只服务模块发布的准入代码 | S4 稳定运行后 |
 

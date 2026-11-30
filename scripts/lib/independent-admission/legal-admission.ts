@@ -1,8 +1,8 @@
 import {inspectNativeGitInputGrants} from './candidate-service-native-grant';
 import type {candidateServiceNativeLegalMaterials} from './candidate-service-native-legal-materials';
-import { readLegalProductManifest } from './legal-product-manifest';
+import { legalNoticeIndexLimit, readLegalProductManifest } from './legal-product-manifest';
 import path from 'node:path';
-import { inspectExactSourceGrantBinding, type ExactSourceGrantBinding as Binding } from './legal-exact-source';
+import { inspectExactSourceGrantBinding, inspectTrackedOriginalGrant, type ExactSourceGrantBinding as Binding } from './legal-exact-source';
 import { LegalCoverageLedger, type LegalCoverageReport } from './legal-coverage';
 import { inspectTranspiledLegalMappings } from './legal-source-mappings';
 import { inspectBundleLegalMaterials } from './legal-bundle-materials';
@@ -11,6 +11,9 @@ import { createHash } from 'node:crypto';
 import { collectedArtifactView, candidateServiceRuntimeArtifactPath } from './artifact-collector';
 import { canonicalServiceRegistryTarball, registryLegalOriginalArchiveModes, registryLegalOriginalView, serviceRegistrySelectedInputView } from './legal-registry-originals';
 import { derivedSourceView } from './source-context';
+import { isPiDurableConsumerProduct } from './pi-durable-consumer';
+import { replayedPiDurableMetadata } from './pi-durable-bundle-replay';
+import { inspectPiDurableOwnedMetadata } from './pi-durable-owned-metadata';
 import type { CollectedArtifactMember, CollectedArtifactView, DerivedSourceView } from './artifact-contract';
 import type { AdmissionContext } from './index';
 
@@ -37,29 +40,46 @@ const normalize = (value: string) => value.replace(/\s+/gu, ' ').trim();
 function originalCopyrightLines(lines: string[]): boolean {
   return lines.length > 0 && !lines.some(line => {
     if (!/^Copyright\s+/iu.test(line) || /<year>|<copyright holders?>|\[year\]|\[fullname\]|\[copyright holders?\]/iu.test(line)) return true;
-    const holder = line.replace(/^Copyright\s+(?:(?:\(c\)|©)\s*)?/iu, '').replace(/^\[?\d{4}\]?[\d\s,–—-]*/u, '').replace(/^\[|\]$/gu, '').trim();
+    const holder = line.replace(/^Copyright\s+(?:(?:\(c\)|©)\s*)?/iu, '').replace(/^\[?\d{4}\]?[\d\s,–—-]*/u, '')
+      .replace(/(?:^|[.\s]+)all rights reserved\.?$/iu, '').replace(/^\[|\]$/gu, '').trim();
     return !/[\p{L}]/u.test(holder) || /^(?:copyright holders?|fullname|name|year|authors?)\.?$/iu.test(holder);
   });
 }
 
+const MIT_GRANT_MARKER = 'Permission is hereby granted';
+const MIT_SINGLE_HEADINGS: ReadonlySet<string> = new Set(['MIT License', 'The MIT License (MIT)', '(The MIT License)']);
+// Two complete grants retained from Node.js and the original Joyent tree.
+const MIT_DUAL_GRANT = /^Node\.js is licensed for use as follows:\n\n"""\n([\s\S]*?)\n"""\n\nThis license applies to parts of Node\.js originating from the\nhttps:\/\/github\.com\/joyent\/node repository:\n\n"""\n([\s\S]*?)\n"""$/u;
+
+function verifyMitGrantBlock(text: string, normative: string, single: boolean): boolean {
+  const offset = text.indexOf(MIT_GRANT_MARKER);
+  if (offset < 0) return false;
+  const lines = text.slice(0, offset).split('\n').map(line => line.trim()).filter(Boolean);
+  if (single) {
+    if ((lines[0] === '# License' && lines[1] === 'The MIT License (MIT)')
+      || (lines[0] === '(The MIT License)' && lines[1] === 'MIT License')) lines.splice(0, 2);
+    else if (MIT_SINGLE_HEADINGS.has(lines[0] ?? '')) lines.shift();
+  }
+  if (!originalCopyrightLines(lines)) return false;
+  const terms = normalize(text.slice(offset));
+  return terms === normative || (single && terms === normative
+    .replace('(the "Software")', "(the 'Software')").replace('PROVIDED "AS IS"', "PROVIDED 'AS IS'"));
+}
+
 /** Exact normative MIT terms plus an actual retained copyright notice. This is
- * a text predicate only, never package ownership or a legal admission token. */
+ * a text predicate only. The caller separately verifies origin and retention. */
 export function verifyMitGrantText(original: Buffer, standardTemplate: Buffer): boolean {
   if (hash(standardTemplate) !== MIT_TEMPLATE_SHA) return false;
   let text = original.toString('utf8').replace(/\r\n/gu, '\n').trim();
   if (text.endsWith('End license text.Source Distributions')) text = text.slice(0, -'Source Distributions'.length);
   if (text.startsWith('Begin license text.\n') && text.endsWith('\nEnd license text.')) text = text.slice('Begin license text.\n'.length, -'\nEnd license text.'.length).trim();
   const template = standardTemplate.toString('utf8');
-  const marker = 'Permission is hereby granted';
-  const offset = text.indexOf(marker), templateOffset = template.indexOf(marker);
-  if (offset < 0 || templateOffset < 0 || text.indexOf(marker, offset + marker.length) !== -1) return false;
-  const heading = text.slice(0, offset).trim();
-  // No invented holders, placeholder-only template copyright, or additional
-  // restrictions in the heading. Other grant forms require their own adapter.
-  const lines = heading.split('\n').map(line => line.trim()).filter(Boolean);
-  if (lines[0] === 'MIT License' || lines[0] === 'The MIT License (MIT)') lines.shift();
-  if (!originalCopyrightLines(lines)) return false;
-  return normalize(text.slice(offset)) === normalize(template.slice(templateOffset));
+  const templateOffset = template.indexOf(MIT_GRANT_MARKER);
+  if (templateOffset < 0) return false;
+  const normative = normalize(template.slice(templateOffset));
+  const dual = MIT_DUAL_GRANT.exec(text);
+  return dual ? verifyMitGrantBlock(dual[1]!, normative, false) && verifyMitGrantBlock(dual[2]!, normative, false)
+    : verifyMitGrantBlock(text, normative, true);
 }
 /** Full unchanged ISC grant and an actual original holder, scoped only by an
  * original manifest that declares ISC. No inference from SPDX labels alone. */
@@ -181,11 +201,21 @@ export function verifyLegalAdmission(evidence: unknown, context: Pick<AdmissionC
   const template = source.trackedPaths.includes(MIT_TEMPLATE) ? source.readTracked(MIT_TEMPLATE) : undefined;
   const apacheTemplate = source.trackedPaths.includes(APACHE_TEMPLATE) ? source.readTracked(APACHE_TEMPLATE) : undefined;
   const iscTemplate = source.trackedPaths.includes(ISC_TEMPLATE) ? source.readTracked(ISC_TEMPLATE) : undefined;
-  const physical = inspectPhysicalLegalMaterials(artifact, context.legalOriginals, (bytes, declaredLicense) =>
-    Boolean(template && (declaredLicense === undefined || declaredLicense === 'MIT') && verifyMitGrantText(bytes, template)) || Boolean(apacheTemplate && verifyApacheGrantText(bytes, apacheTemplate, declaredLicense)) || Boolean(iscTemplate && verifyIscGrantText(bytes, iscTemplate, declaredLicense)),
-    (bytes, declaredLicense) => explicitLicenseConflicts(bytes, declaredLicense === 'Apache-2.0' ? 'Apache-2.0' : declaredLicense === 'ISC' ? 'ISC' : 'MIT'), { source, materials: context.legalSourceMaterials, artifactCapability: context.collectedArtifact });
+  const grantChecks = {
+    verifyGrant: (bytes: Buffer, declaredLicense?: unknown) =>
+      Boolean(template && (declaredLicense === undefined || declaredLicense === 'MIT') && verifyMitGrantText(bytes, template))
+      || Boolean(apacheTemplate && verifyApacheGrantText(bytes, apacheTemplate, declaredLicense))
+      || Boolean(iscTemplate && verifyIscGrantText(bytes, iscTemplate, declaredLicense)),
+    declarations: (bytes: Buffer, declaredLicense?: unknown) =>
+      explicitLicenseConflicts(bytes, declaredLicense === 'Apache-2.0' ? 'Apache-2.0' : declaredLicense === 'ISC' ? 'ISC' : 'MIT'),
+  };
+  const originals = { source, materials: context.legalSourceMaterials, artifactCapability: context.collectedArtifact };
+  const physical = inspectPhysicalLegalMaterials(artifact, context.legalOriginals, grantChecks.verifyGrant, grantChecks.declarations, originals);
   if (physical) { pending.push(...physical.pending); for (const filename of physical.qualifiedPaths) ledger.cover(filename, 'physical-original', 'exact registry or observed-installed-source bytes and applicable scoped grant'); }
-  pending.push(...inspectBundleLegalMaterials(artifact, context.legalOriginals, { source, materials: context.legalSourceMaterials, artifactCapability: context.collectedArtifact }).pending);
+  const bundle = inspectBundleLegalMaterials(artifact, context.legalOriginals, originals, grantChecks);
+  pending.push(...bundle.pending);
+  for (const [filename, original] of bundle.originalNotices ?? []) ledger.cover(filename, 'physical-original', original);
+  for (const [filename, original] of bundle.generatedOutputs ?? []) ledger.cover(filename, 'transpiled-source', original);
   const transpiled = inspectTranspiledLegalMappings(artifact, source, context.legalSourceMaterials, bytes => Boolean(template && verifyMitGrantText(bytes, template)), context.legalOriginals,
     (bytes, declaredLicense) => Boolean(apacheTemplate && verifyApacheGrantText(bytes, apacheTemplate, declaredLicense)), explicitLicenseConflicts);
   pending.push(...transpiled.pending);
@@ -194,7 +224,7 @@ export function verifyLegalAdmission(evidence: unknown, context: Pick<AdmissionC
   // Read the real packed inventories as diagnostics, never as approval. This
   // includes missing originals such as global-logger-factory; no exception list.
   for (const member of artifact.members.filter(row => /(?:^|\/)(?:licenses|notices|terms)\/.*index\.json$/u.test(row.path)).slice(0, 64)) {
-    const index = JSON.parse(artifact.readMember(member.path, 1024 * 1024).toString());
+    const index = JSON.parse(artifact.readMember(member.path, legalNoticeIndexLimit(artifact.identity, member.path)).toString());
     for (const item of [...(Array.isArray(index.packages) ? index.packages : []), ...(Array.isArray(index.entries) ? index.entries : [])]) {
       if (!item || typeof item !== 'object') continue;
       if (item.noticeStatus === 'missing-original' || (Array.isArray(item.originals) && !item.originals.length && !item.supplements?.length)) pending.push(`Original terms missing: ${item.name}@${item.version}`);
@@ -202,7 +232,31 @@ export function verifyLegalAdmission(evidence: unknown, context: Pick<AdmissionC
     for (const item of Array.isArray(index.missingNamedOriginalTerms) ? index.missingNamedOriginalTerms : []) pending.push(`Original terms missing: ${item.name}@${item.version}`);
   }
   let bindings: Binding[] = [];
-  if (evidence === undefined) {
+  if (isPiDurableConsumerProduct(artifact.identity)) {
+    if (artifact.members.some(member => member.path === 'LICENSE') && source.trackedPaths.includes('LICENSE')) {
+      bindings.push({ path: 'LICENSE', sourcePath: 'LICENSE', grantSourcePath: 'LICENSE' });
+    }
+    const owned = inspectPiDurableOwnedMetadata(artifact, source);
+    pending.push(...owned.pending);
+    const replayed = replayedPiDurableMetadata(artifact, source, context.legalOriginals ?? []);
+    const recipes = [
+      ['package.json', ['scripts/pi-durable/pack-preview.ts', 'scripts/lib/physical-module-archive.ts']],
+      ['provenance/publication.json', ['scripts/pi-durable/pack-preview.ts']],
+      ['provenance/build.json', ['scripts/pi-durable/pack-preview.ts']],
+      ['licenses/index.json', ['packages/xpod-cli/src/javascript-notices.ts']],
+    ] as const;
+    const verified = new Set([...owned.verified, ...replayed]);
+    for (const [member, recipesForMember] of recipes) {
+      if (!verified.has(member)) continue;
+      const grants = recipesForMember.flatMap(recipe => source.trackedPaths.includes(recipe)
+        ? inspectTrackedOriginalGrant(source, artifact, recipe, source.readTracked(recipe),
+          bytes => grantChecks.verifyGrant(bytes), explicitLicenseConflicts)
+        : ['Immutable Pi Durable metadata recipe missing: ' + recipe]);
+      pending.push(...grants);
+      if (!grants.length) ledger.cover(member, 'derived-metadata', recipesForMember.join(', '));
+    }
+    if (evidence !== undefined) pending.push('Pi Durable requires independently derived archive member bindings');
+  } else if (evidence === undefined) {
     const module = manifest.xpodModule?.id;
     const leaf = typeof module === 'string' && ['api', 'css', 'afs'].includes(module) ? 'xpod-' + module : context.package.split('/').pop();
     if (!leaf || !/^xpod-(?:client|cli|api|css|afs)$/u.test(leaf)) pending.push('Unregistered exact source layout');

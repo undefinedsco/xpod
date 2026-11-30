@@ -22,6 +22,14 @@ import { getSqliteRuntime } from '../../src/storage/SqliteRuntime';
 /** Bound every synchronous Docker call so a stuck daemon cannot hang the runner. */
 const DOCKER_TIMEOUT_MS = 30_000;
 const DOCKER_READY_TIMEOUT_MS = 10_000;
+/**
+ * This fixture covers grant callbacks and Pod data deletion, not Task/Run
+ * delivery. Neither stack needs an executor, so make that choice explicit
+ * instead of inheriting a native runner's `XPOD_INNGEST_BIN`: the Cloud API
+ * would otherwise select managed Inngest and demand keys this fixture must not
+ * borrow from the surrounding orchestration.
+ */
+const FIXTURE_INNGEST_DISABLED = { XPOD_INNGEST_ENABLED: 'false' } as const;
 
 interface FixtureInfra {
   external: boolean;
@@ -120,6 +128,7 @@ it.runIf(process.env.XPOD_RUN_INTEGRATION_TESTS === 'true')('deletes Cloud and m
         CSS_MINIO_ACCESS_KEY: session.objectStore.accessKey, CSS_MINIO_SECRET_KEY: session.objectStore.secretKey, CSS_MINIO_BUCKET_NAME: session.bucket,
         CSS_EMAIL_CONFIG_HOST: '', CSS_EMAIL_CONFIG_PORT: '587', CSS_EMAIL_CONFIG_AUTH_USER: '', CSS_EMAIL_CONFIG_AUTH_PASS: '',
         CSS_ALLOWED_HOSTS: 'localhost,127.0.0.1', XPOD_EDGE_NODES_ENABLED: 'false',
+        ...FIXTURE_INNGEST_DISABLED,
       },
     });
     const localStatePath = path.join(root, 'local-state.json');
@@ -131,6 +140,7 @@ it.runIf(process.env.XPOD_RUN_INTEGRATION_TESTS === 'true')('deletes Cloud and m
       env: {
         XPOD_NODE_ID: `pod-delete-local-${process.pid}`, SOLID_OIDC_ISSUER: cloud.baseUrl,
         XPOD_LOCAL_SETUP_PATH: localStatePath,
+        ...FIXTURE_INNGEST_DISABLED,
         ...(process.env.XPOD_QLEVER_LOCAL_RUNTIME_COMMAND ? { XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: process.env.XPOD_QLEVER_LOCAL_RUNTIME_COMMAND } : {}),
       },
     }, (plan) => {

@@ -226,7 +226,7 @@ describe('AI Connection settings', () => {
       await waitFor(() => expect(current.quota).toHaveBeenCalledWith(definition.id, true, {
         offeringId, credentialId, credentialIri: credentialId,
       }))
-      expect(await screen.findByText('官方额度接口不支持')).toBeTruthy()
+      expect(await screen.findByText('当前连接尚未接入额度查询')).toBeTruthy()
       fireEvent.click(screen.getByRole('button', { name: /额度详情$/ }))
       expect(screen.getByText(`来源：${definition.id}:console-only`)).toBeTruthy()
     },
@@ -523,10 +523,12 @@ describe('AI Connection settings', () => {
       },
     }} />)
 
-    // The offering declares oauth + local, so both entries render - disabled,
-    // because this deployment cannot run them. Nothing else appears beside them.
-    expect(screen.getByRole('button', { name: '设备码登录' })).toHaveProperty('disabled', true)
-    expect(screen.getByRole('button', { name: '已有登录态' })).toHaveProperty('disabled', true)
+    // The offering declares the browser authorization-code entry alone; it
+    // renders disabled because this deployment cannot run it, and no
+    // device-code or host-import action exists to render beside it.
+    expect(screen.getByRole('button', { name: '浏览器登录' })).toHaveProperty('disabled', true)
+    expect(screen.queryByRole('button', { name: '设备码登录' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '已有登录态' })).toBeNull()
     expect(screen.queryByRole('button', { name: '登录' })).toBeNull()
     expect(screen.queryByRole('button', { name: '添加 API Key' })).toBeNull()
     expect(screen.queryByRole('button', { name: /配置 API Key/ })).toBeNull()
@@ -1830,6 +1832,58 @@ describe('AI Connection settings', () => {
     expect(screen.getByRole('button', { name: '同步模型' })).toBeTruthy()
   })
 
+  it('manages a host connection in the same pool and preserves its selected id on a login retry', async () => {
+    const hosted = makeCredential({
+      id: 'host-plan-connection', offeringId: 'official-subscription', authMode: 'oauth',
+      label: 'Plan account', health: 'expired', priority: 15,
+      custody: 'execution-host', actions: ['test', 'revoke', 'reauthorize'],
+    })
+    const primary = makeCredential({ id: 'primary-api-key', offeringId: 'api-platform', label: 'Primary key', priority: 10 })
+    const backup = makeCredential({ id: 'backup-api-key', offeringId: 'api-platform', label: 'Backup key', priority: 20 })
+    const current = client({
+      beginConnect: vi.fn(async (provider, mode) => ({ provider, mode, status: 'denied' })),
+    })
+    const hostedOffering = catalogOffering('openai', 'official-subscription', {
+      patch: { authorizationMethods: [{
+        id: 'browser-oauth', authMode: 'oauth', connectMode: 'authorizationCodeOAuth',
+        lifecycle: 'active', custody: 'execution-host',
+      }] },
+    })
+    render(<AiConnectionsPanel client={current} selectedProvider="openai" providerProducts={{
+      openai: catalogProvider('openai', {
+        offerings: [catalogOffering('openai', 'api-platform'), hostedOffering],
+        credentials: [primary, hosted, backup],
+        status: 'attention',
+      }),
+    }} />)
+
+    expect(await screen.findByText('Plan account')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '停用 Plan account' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '拖动排序 Plan account' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '重新登录' }))
+    await waitFor(() => expect(current.beginConnect).toHaveBeenCalledWith('openai', 'authorizationCodeOAuth', {
+      offeringId: hosted.offeringId, authorizationMethodId: 'browser-oauth', credentialId: hosted.id,
+    }))
+    fireEvent.click(await screen.findByRole('button', { name: '重试登录' }))
+    await waitFor(() => expect(current.beginConnect).toHaveBeenCalledTimes(2))
+    expect(current.beginConnect).toHaveBeenLastCalledWith('openai', 'authorizationCodeOAuth', {
+      offeringId: hosted.offeringId, authorizationMethodId: 'browser-oauth', credentialId: hosted.id,
+    })
+    fireEvent.click(within(screen.getByRole('dialog')).getAllByRole('button', { name: '关闭' })[0]!)
+    fireEvent.click(await screen.findByRole('button', { name: '测试连接 Plan account' }))
+    await waitFor(() => expect(current.testProviderCredential).toHaveBeenCalledWith('openai', { credentialId: hosted.id }))
+    await waitFor(() => expect(screen.getByText('测试通过')).toBeTruthy())
+
+    fireEvent.keyDown(screen.getByRole('button', { name: '拖动排序 Backup key' }), { key: 'ArrowUp' })
+    await waitFor(() => expect(current.updateProviderCredential).toHaveBeenCalledWith('openai', backup.id, {
+      expectedVersion: backup.version, priority: 10,
+    }))
+    expect(vi.mocked(current.updateProviderCredential).mock.calls.every(([, id]) => id !== hosted.id)).toBe(true)
+    fireEvent.click(await screen.findByRole('button', { name: 'Plan account 移除' }))
+    await waitFor(() => expect(current.deleteProviderCredential).toHaveBeenCalledWith('openai', hosted.id))
+    expect(current.disconnect).not.toHaveBeenCalled()
+  })
+
   it('edits, toggles, deletes, tests, and reorders individual API key credentials', async () => {
     const current = client()
     render(
@@ -2275,7 +2329,7 @@ describe('AI Connection settings', () => {
     await waitFor(() => expect(current.quota).toHaveBeenCalledWith('openai', true, {
       offeringId: 'official-subscription', credentialId: 'imported-account', credentialIri: 'imported-account',
     }))
-    expect(screen.getByText('官方额度接口不支持')).toBeTruthy()
+    expect(screen.getByText('当前连接尚未接入额度查询')).toBeTruthy()
   })
 
   it('states unsupported quota honestly', async () => {
@@ -2291,7 +2345,7 @@ describe('AI Connection settings', () => {
       credentialId: 'openai-api-key',
       credentialIri: 'openai-api-key',
     }))
-    expect(screen.getByText('官方额度接口不支持')).toBeTruthy()
+    expect(screen.getByText('当前连接尚未接入额度查询')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /额度详情$/ }))
     expect(screen.getByText('来源：openai:console-only')).toBeTruthy()
   })
@@ -2674,4 +2728,263 @@ it('keeps account import beside New and shows import failures without opening a 
   expect(importButton).toHaveProperty('disabled', true)
   fireEvent.click(importButton)
   expect(onCreateLocalCredential).toHaveBeenCalledTimes(1)
+})
+
+describe('custom service groups', () => {
+  const groupCredentials = [
+    { id: 'custom-a', provider: 'custom' as const, offeringId: 'openai-compatible', authMode: 'apiKey' as const,
+      label: 'OpenCode Go A', enabled: true, priority: 10, health: 'healthy' as const,
+      baseUrl: 'https://opencode.ai/zen/go/v1', compatibility: 'openai' as const, version: 1 },
+    { id: 'custom-b', provider: 'custom' as const, offeringId: 'openai-compatible', authMode: 'apiKey' as const,
+      label: 'OpenCode Go B', enabled: true, priority: 20, health: 'healthy' as const,
+      baseUrl: 'https://opencode.ai/zen/go/v1', compatibility: 'openai' as const, version: 1 },
+  ]
+
+  it('renders one sidebar service for two credentials of the same endpoint and selects it from either member', () => {
+    const controller = {
+      selectedProvider: 'custom',
+      selectedCredentialId: 'custom-b',
+      searchQuery: '',
+      providerStates: { custom: 'configured' },
+      providerSummaries: { custom: {
+        id: 'custom', name: 'Custom', status: 'available', offerings: [], selectedModels: [],
+        credentials: groupCredentials,
+      } },
+      subscribe: vi.fn(() => () => undefined),
+      selectProvider: vi.fn(),
+      cancelProviderLoads: () => undefined,
+    } as unknown as AiConnectionsController
+
+    render(<AiConnectionsList controller={controller} />)
+
+    const options = screen.getAllByRole('option').filter(option => /OpenCode/u.test(option.getAttribute('aria-label') ?? ''))
+    expect(options).toHaveLength(1)
+    expect(options[0].getAttribute('aria-label')).toBe('OpenCode Go')
+    expect(options[0].getAttribute('aria-selected')).toBe('true')
+    expect(screen.queryByRole('option', { name: /OpenCode Go A/u })).toBeNull()
+    fireEvent.click(options[0])
+    expect(controller.selectProvider).toHaveBeenCalledWith('custom', 'custom-a')
+  })
+
+  it('shows the group title in the header and card, and scopes the group model union', async () => {
+    const current = client({
+      listModels: vi.fn(async () => [
+        { id: 'shared-model', provider: 'custom' as const, credentialId: 'custom-a', resourceId: 'res-a' },
+        { id: 'shared-model', provider: 'custom' as const, credentialId: 'custom-b', resourceId: 'res-b' },
+        { id: 'sibling-only', provider: 'custom' as const, credentialId: 'custom-c', resourceId: 'res-c' },
+      ]),
+    })
+    const controller = {
+      client: current,
+      selectedProvider: 'custom',
+      selectedCredentialId: 'custom-b',
+      sessionStatus: 'authenticated',
+      podStatus: 'ready',
+      searchQuery: '',
+      providerStates: { custom: 'configured' },
+      providerSummaries: { custom: {
+        id: 'custom', name: 'Custom', status: 'available',
+        offerings: [{ id: 'openai-compatible', label: 'OpenAI compatible', authModes: ['apiKey' as const] }],
+        credentials: [...groupCredentials, {
+          id: 'custom-c', provider: 'custom' as const, offeringId: 'openai-compatible', authMode: 'apiKey' as const,
+          label: 'Sibling', enabled: true, priority: 30, health: 'healthy' as const,
+          baseUrl: 'https://sibling.example/v1', version: 1,
+        }],
+        selectedModels: [],
+      } },
+      loadProviders: vi.fn(async () => undefined),
+      subscribe: vi.fn(() => () => undefined),
+      watchPageTables: vi.fn(() => () => undefined),
+      setProviderState: vi.fn(),
+      cancelProviderLoads: () => undefined,
+    } as unknown as AiConnectionsController
+
+    render(<AiConnectionsMain controller={controller} />)
+
+    expect(await screen.findByRole('heading', { name: 'OpenCode Go' })).toBeTruthy()
+    expect(await screen.findByText('shared-model')).toBeTruthy()
+    expect(screen.queryByText('sibling-only')).toBeNull()
+    expect(screen.getAllByText('shared-model')).toHaveLength(1)
+    const select = screen.getByRole('button', { name: '启用 shared-model' })
+    await waitFor(() => expect(select).toHaveProperty('disabled', false))
+    fireEvent.click(select)
+    await waitFor(() => expect(current.saveModelSelection).toHaveBeenCalledWith(
+      'custom', [{ id: 'shared-model', resourceId: 'res-a' }], 'custom-a',
+    ))
+    expect(current.saveModelSelection).toHaveBeenCalledWith(
+      'custom', [{ id: 'shared-model', resourceId: 'res-b' }], 'custom-b',
+    )
+    expect(current.saveModelSelection).not.toHaveBeenCalledWith('custom', expect.anything(), 'custom-c')
+    expect(document.body.textContent).not.toContain('res-c')
+  })
+
+  it('preserves unavailable picks and writes only the member whose exact selection changed', async () => {
+    const oldAccountA = {
+      id: 'older-a', provider: 'custom' as const, credentialId: 'custom-a',
+      resourceId: 'older-a-ref', availability: 'unavailable' as const,
+    }
+    const oldAccountB = {
+      id: 'older-b', provider: 'custom' as const, credentialId: 'custom-b',
+      resourceId: 'older-b-ref', availability: 'unavailable' as const,
+    }
+    const newAccountA = {
+      id: 'new-a', provider: 'custom' as const, credentialId: 'custom-a', resourceId: 'new-a-ref',
+    }
+    const current = client({ listModels: vi.fn(async () => [oldAccountA, oldAccountB, newAccountA]) })
+    render(<AiConnectionsPanel
+      client={current}
+      selectedProvider="custom"
+      selectedCredentialIds={['custom-a', 'custom-b']}
+      selectedGroupName="OpenCode Go"
+      providerProducts={{ custom: {
+        id: 'custom', name: 'Custom', status: 'available', offerings: [], credentials: groupCredentials,
+        selectedModels: [oldAccountA, oldAccountB],
+      } }}
+    />)
+    fireEvent.click(await screen.findByRole('button', { name: '启用 new-a' }))
+    await waitFor(() => expect(current.saveModelSelection).toHaveBeenCalledTimes(1))
+    expect(current.saveModelSelection).toHaveBeenCalledWith('custom', [
+      { id: 'older-a', resourceId: 'older-a-ref' }, { id: 'new-a', resourceId: 'new-a-ref' },
+    ], 'custom-a')
+    expect(screen.getByRole('button', { name: '停用 older-b' })).toBeTruthy()
+
+    const remove = await screen.findByRole('button', { name: '停用 older-a' })
+    await waitFor(() => expect(remove).toHaveProperty('disabled', false))
+    fireEvent.click(remove)
+    await waitFor(() => expect(current.saveModelSelection).toHaveBeenCalledTimes(2))
+    expect(current.saveModelSelection).toHaveBeenLastCalledWith('custom', [
+      { id: 'new-a', resourceId: 'new-a-ref' },
+    ], 'custom-a')
+  })
+
+  it('retains successful model writes when a different member rejects its selection', async () => {
+    let reject!: (cause: Error) => void
+    const stalled = new Promise<void>((_resolve, rejectWrite) => { reject = rejectWrite })
+    const save = vi.fn(async (_provider, _models, memberId) => {
+      if (memberId === 'custom-a') await stalled
+    })
+    const shared = ['custom-a', 'custom-b'].map((id) => ({
+      id: 'shared-model', provider: 'custom' as const, credentialId: id, resourceId: id + '-ref',
+    }))
+    const current = client({ listModels: vi.fn(async () => shared), saveModelSelection: save })
+    const onSelection = vi.fn()
+    render(<AiConnectionsPanel
+      client={current}
+      selectedProvider="custom"
+      selectedCredentialIds={['custom-a', 'custom-b']}
+      providerProducts={{ custom: {
+        id: 'custom', name: 'Custom', status: 'available', offerings: [], credentials: groupCredentials, selectedModels: [],
+      } }}
+      onModelSelectionChange={onSelection}
+    />)
+    fireEvent.click(await screen.findByRole('button', { name: '启用 shared-model' }))
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
+    const toggle = await screen.findByRole('button', { name: '停用 shared-model' })
+    expect(toggle).toHaveProperty('disabled', true)
+    fireEvent.click(toggle)
+    expect(save).toHaveBeenCalledTimes(2)
+    reject(new Error('fixture member unavailable'))
+    await waitFor(() => expect(onSelection).toHaveBeenLastCalledWith('custom', ['custom-b-ref']))
+    expect(await screen.findByText('部分连接的模型选择保存失败。')).toBeTruthy()
+    expect(await screen.findByRole('button', { name: '停用 shared-model' })).toBeTruthy()
+  })
+
+  it('leaves ambiguous grouped selections unwritten while exact model references are missing', async () => {
+    const current = client({
+      listModels: vi.fn(async () => ['custom-a', 'custom-b'].map((credentialId) => ({
+        id: 'shared-model', provider: 'custom' as const, credentialId,
+      }))),
+    })
+    render(<AiConnectionsPanel
+      client={current}
+      selectedProvider="custom"
+      selectedCredentialIds={['custom-a', 'custom-b']}
+      providerProducts={{ custom: {
+        id: 'custom', name: 'Custom', status: 'available', offerings: [], credentials: groupCredentials, selectedModels: [],
+      } }}
+    />)
+    fireEvent.click(await screen.findByRole('button', { name: '启用 shared-model' }))
+    expect(await screen.findByText('模型归属无法确认，请先刷新模型目录。')).toBeTruthy()
+    expect(current.saveModelSelection).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: '启用 shared-model' })).toBeTruthy()
+  })
+
+  it('keeps one member\'s sync failure until a complete group retry succeeds', async () => {
+    let failFirstMember = true
+    const discoverModels = vi.fn(async (_provider: string, input?: { credentialId?: string }) => {
+      if (failFirstMember && input?.credentialId === 'custom-a') throw new Error('第一个连接同步失败')
+      return {
+        provider: 'custom' as const,
+        credential: input?.credentialId ?? 'custom',
+        models: [{ id: 'shared-model' }],
+        observedAt: '2026-08-06T00:00:00.000Z',
+      }
+    })
+    const current = client({ discoverModels } as Partial<AiConnectionsClient>)
+    render(<AiConnectionsPanel
+      client={current}
+      selectedProvider="custom"
+      selectedCredentialId="custom-a"
+      selectedCredentialIds={['custom-a', 'custom-b']}
+      selectedGroupName="OpenCode Go"
+      providerProducts={{ custom: {
+        id: 'custom', name: 'Custom', status: 'available',
+        offerings: [{ id: 'openai-compatible', label: 'OpenAI compatible', authModes: ['apiKey'] }],
+        credentials: groupCredentials,
+        selectedModels: [],
+      } }}
+    />)
+    // An empty catalog offers 同步模型; the same callback discovers every member.
+    fireEvent.click(await screen.findByRole('button', { name: '同步模型' }))
+    await waitFor(() => expect(discoverModels).toHaveBeenCalledWith('custom', { credentialId: 'custom-b' }))
+    // Both members are attempted independently...
+    expect(discoverModels).toHaveBeenCalledWith('custom', { credentialId: 'custom-a' })
+    // ...and the later success neither clears the earlier failure nor claims a
+    // full-group success (`V05`: 单源失败不覆盖其他来源).
+    // The failure stays the page's error; a sanitised sentence is what the user
+    // reads, and the point is that it is still there after the later success.
+    expect(await screen.findByRole('alert')).toBeTruthy()
+    expect(screen.queryByText('已同步所选服务的全部连接')).toBeNull()
+    failFirstMember = false
+    fireEvent.click(screen.getByRole('button', { name: /^(?:刷新模型|同步模型)$/u }))
+    await waitFor(() => expect(discoverModels).toHaveBeenCalledTimes(4))
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+  })
+
+  it('syncs every group member and shows a model selected by any member once', async () => {
+    const current = client()
+    render(<AiConnectionsPanel
+      client={current}
+      selectedProvider="custom"
+      selectedCredentialId="custom-b"
+      selectedCredentialIds={['custom-a', 'custom-b']}
+      selectedGroupName="OpenCode Go"
+      providerProducts={{ custom: {
+        id: 'custom', name: 'Custom', status: 'available',
+        offerings: [{ id: 'openai-compatible', label: 'OpenAI compatible', authModes: ['apiKey'] }],
+        credentials: groupCredentials,
+        selectedModels: [{ id: 'shared-model', provider: 'custom', credentialId: 'custom-b', resourceId: 'res-b' }],
+      } }}
+    />)
+    expect(await screen.findByRole('heading', { name: 'OpenCode Go' })).toBeTruthy()
+    expect(screen.getAllByText('shared-model')).toHaveLength(1)
+    const toggle = screen.getByRole('button', { name: '停用 shared-model' })
+    expect(toggle).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '刷新模型' }))
+    await waitFor(() => expect(current.discoverModels).toHaveBeenCalledWith('custom', { credentialId: 'custom-a' }))
+    expect(current.discoverModels).toHaveBeenCalledWith('custom', { credentialId: 'custom-b' })
+    expect(document.body.textContent).not.toContain('sk-')
+  })
+})
+
+it('exposes the declared Go transition in the actual custom connection edit dialog', async () => {
+  const credential = { id: 'custom-go-existing', offeringId: 'openai-compatible', authMode: 'apiKey' as const, label: 'Go existing', enabled: true, priority: 7, health: 'healthy' as const, version: 4, baseUrl: 'https://opencode.ai/inference/go/openai/v1' }
+  const product: AiProviderSummary = { ...createDefaultProviderRegistry().requireProduct('custom'), status: 'available', credentials: [credential], selectedModels: [] }
+  const current = client({ updateProviderCredential: vi.fn(async (_provider, _id, patch) => ({ ...credential, ...patch, version: 5 })) })
+  render(<AiConnectionsPanel client={current} selectedProvider="custom" selectedCredentialId={credential.id} providerProducts={{ custom: product }} />)
+  fireEvent.click(await screen.findByRole('button', { name: '编辑 Go existing' }))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Custom 套餐 / 区域' }), { target: { value: 'opencode-go' } })
+  fireEvent.click(screen.getByRole('button', { name: '保存凭证' }))
+  await waitFor(() => expect(current.updateProviderCredential).toHaveBeenCalledWith('custom', credential.id, { expectedVersion: 4, offeringId: 'opencode-go', label: credential.label, baseUrl: credential.baseUrl }))
+  expect(current.createApiKeyCredential).not.toHaveBeenCalled()
 })

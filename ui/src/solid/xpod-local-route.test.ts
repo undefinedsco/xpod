@@ -210,9 +210,11 @@ describe('fetchCurrentProvisionRouteStatus', () => {
       vi.fn(async () => new Response('plain text', { status: 200 })) as unknown as typeof fetch,
     )).resolves.toEqual({});
 
+    // A host with no provisioning endpoint declares no Cloud pairing. That is
+    // an answer ("unmanaged"), and it stays distinct from an unreadable one.
     await expect(fetchCurrentProvisionRouteStatus(
       vi.fn(async () => new Response('', { status: 404 })) as unknown as typeof fetch,
-    )).resolves.toEqual({});
+    )).resolves.toEqual({ managed: false });
   });
 });
 

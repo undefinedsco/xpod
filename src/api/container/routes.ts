@@ -1,5 +1,7 @@
 import { registerPodDeletionGrantRoutes } from '../handlers/PodDeletionGrantHandler';
 import { PodDeletionOperationRepository } from '../../identity/drizzle/PodDeletionOperationRepository';
+import { RunDevicePairingRepository } from '../../identity/drizzle/RunDevicePairingRepository';
+import { registerRunDevicePairingRoutes } from '../handlers/RunDevicePairingHandler';
 import { NodeTokenAuthenticator } from '../auth/NodeTokenAuthenticator';
 import { createMatrixPodResolver, resolveMatrixContext } from '../matrix/MatrixPodResolver';
 import { AgentWakeRuntimeService } from '../reconciler/AgentWakeRuntimeService';
@@ -29,10 +31,13 @@ import { registerDdnsRoutes } from '../handlers/DdnsHandler';
 import { registerChatKitRoutes } from '../handlers/ChatKitHandler';
 import { registerChatKitV1Routes } from '../handlers/ChatKitV1Handler';
 import { registerInngestRoutes } from '../handlers/InngestHandler';
-import { createGrantedTaskAgentResolver } from '../tasks/TaskAgentBinding';
-import { createTaskCredentialSource } from '../tasks/TaskCredentialStore';
-import { registerTaskRoutes } from '../handlers/TaskHandler';
+import { registerTaskRoutes, type TaskHandlerOptions } from '../handlers/TaskHandler';
+import { taskExecutionDevice } from '../tasks/store';
+import type { StoreContext } from '../chatkit/store';
+import type { TaskService } from '../tasks/TaskService';
+import type { InstalledTaskDevices } from '../runs/InstalledTaskDevices';
 import { registerRunRoutes } from '../handlers/RunHandler';
+import { registerLocalRunDeliveryRoute, type LocalRunDeliveryHandlerOptions } from '../handlers/LocalRunDeliveryHandler';
 import { registerMatrixRoutes } from '../handlers/MatrixHandler';
 import { registerCoordinationRoutes } from '../handlers/CoordinationHandler';
 import { registerDashboardRoutes } from '../handlers/DashboardHandler';
@@ -46,8 +51,12 @@ import { registerPodManagementRoutes } from '../handlers/PodManagementHandler';
 import { DrizzlePodAiConnectionsStatusReader, registerPodSettingsRoutes } from '../handlers/PodSettingsHandler';
 import { registerAiConfigRoutes } from '../handlers/AiConfigHandler';
 import { DrizzlePodAiConfigStore } from '../ai-config/AiConfigStore';
-import { RuntimeAiConfigLifecycleService } from '../ai-config/AiConfigLifecycleService';
-import { PodSearchIndexRebuilder } from '../ai-config/PodSearchIndexRebuilder';
+import { RdfSearchAutomaticIndexing } from '../ai-config/RdfSearchAutomaticIndexing';
+import { AiIndexRebuildJobStore } from '../ai-config/AiIndexRebuildJobStore';
+import { InngestAiIndexRebuildService } from '../ai-config/InngestAiIndexRebuildService';
+import { IndexRebuildDeferred, PodSearchIndexRebuilder, type PodSearchIndexRebuildStep } from '../ai-config/PodSearchIndexRebuilder';
+import { parseEmbeddingModelRef } from '../../ai/service/EmbeddingModelPolicy';
+import type { IndexRebuildRunContext } from '../ai-config/InngestAiIndexRebuildService';
 import { NetworkEnvironmentConfigurationStore } from '../network/NetworkEnvironmentConfigurationStore';
 import {
   createAddressReaders,
@@ -62,6 +71,7 @@ import { registerQuotaRoutes } from '../handlers/QuotaHandler';
 import { createPodLookupUsageOwnershipResolver, registerUsageRoutes } from '../handlers/UsageHandler';
 import { registerRdfStatsRoutes } from '../handlers/RdfStatsHandler';
 import { registerAiGatewayManagementRoutes } from '../handlers/AiGatewayManagementHandler';
+import { registerEmbeddingRoute } from '../handlers/VectorHandler';
 import { registerTaskCredentialRoutes } from '../handlers/TaskCredentialHandler';
 import { registerAiClientConfigurationRoutes } from '../handlers/AiClientConfigurationHandler';
 import { registerDeviceNotificationRuntime, type DeviceNotificationRuntimeOptions } from '../handlers/DeviceNotificationRuntime';
@@ -87,9 +97,23 @@ import { resolveLocalStorageProviderBaseUrl } from './storage-base-url';
 export function registerRoutes(container: AwilixContainer<ApiContainerCradle>): void {
   const server = container.resolve('apiServer') as ApiServer;
   const config = container.resolve('config') as ApiContainerConfig;
+  const localExecution = container.resolve('installedLocalRunExecution');
+  const acp = container.resolve('installedAcpDevices');
 
   if (config.edition === 'cloud') {
-    registerPodDeletionGrantRoutes(server, new PodDeletionOperationRepository(config.databaseUrl), new NodeTokenAuthenticator({ repository: container.resolve('nodeRepo') }), { pods: container.resolve('podLookupRepo')!, nodes: container.resolve('nodeRepo') });
+    const nodes = container.resolve('nodeRepo');
+    const pods = container.resolve('podLookupRepo');
+    const nodeAuth = new NodeTokenAuthenticator({ repository: nodes });
+    registerPodDeletionGrantRoutes(server, new PodDeletionOperationRepository(config.databaseUrl), nodeAuth, pods && { pods, nodes });
+    registerRunDevicePairingRoutes(server, {
+      store: new RunDevicePairingRepository(config.databaseUrl),
+      nodeAuth, resolvePod: container.resolve('aiConnectionsPodBaseUrlResolver'),
+      getDevice: id => nodes.getSpNode(id),
+      async ownedDeviceIds(webId) {
+        const owned = await pods?.findAllByWebId(webId) ?? [];
+        return [...new Set(owned.flatMap(pod => [pod.edgeNodeId, pod.nodeId]).filter(id => id !== undefined))];
+      },
+    });
   }
 
   // 公共健康检查端点
@@ -110,7 +134,52 @@ export function registerRoutes(container: AwilixContainer<ApiContainerCradle>): 
     registerCloudRoutes(container, server);
   } else {
     registerLocalRoutes(container, server);
+    const taskDevices = container.resolve('installedTaskDevices', { allowUnregistered: true });
+    if (localExecution?.receiver || acp || taskDevices) {
+      const receiver: LocalRunDeliveryHandlerOptions = localExecution?.receiver ?? {
+        podBaseUrlResolver: container.resolve('aiConnectionsPodBaseUrlResolver'),
+        resolveDevice: async () => undefined,
+      };
+      registerLocalRunDeliveryRoute(server, {
+        ...receiver,
+        resolveNativeAcpPod: receiver.resolveNativeAcpPod ?? config.managedRunPodAuthority?.resolveAdmission,
+        resolveAcpDevice: receiver.resolveAcpDevice ?? (acp ? (scope, executor) => acp.resolve(scope, executor) : undefined),
+        gatewayProxySecret: config.gatewayAdminProxyAuthSecret,
+        readAcpHistory: receiver.readAcpHistory ?? acp?.readSessionHistory.bind(acp),
+        checkAcpContinuation: receiver.checkAcpContinuation ?? acp?.checkContinuation.bind(acp),
+        // The provider that owns the assigned runner re-leases the installation's
+        // own task grant and reads through the device-bound store. The caller's
+        // browser credential never becomes the execution authority.
+        loadScheduledTask: receiver.loadScheduledTask
+          ?? taskDevices?.loadScheduledTask.bind(taskDevices)
+          ?? ((taskId, scope, auth) => container.resolve('chatKitStore')
+            .loadCommittedTask(taskId, { userId: scope.webId, auth: { ...auth, authorizedPodUrl: scope.podIri } })),
+        claimScheduledOccurrence: receiver.claimScheduledOccurrence ?? (async (reference, task, scope, auth) => {
+          const admitted = await taskDevices?.occurrenceClaimContext(task, scope);
+          const store = (admitted && container.resolve('managedDeviceTaskStore')) ?? container.resolve('chatKitStore');
+          const context = admitted ?? { userId: scope.webId, auth: { ...auth, authorizedPodUrl: scope.podIri } };
+          const claim = await store.claimScheduledTaskOccurrence?.({
+            taskId: reference.taskId, schedule: reference.schedule, scheduledFor: reference.scheduledFor,
+            owner: { kind: 'device', deviceId: scope.deviceId },
+          }, context);
+          return Boolean(claim && claim.status !== 'refused' &&
+            claim.owner.kind === 'device' && claim.owner.deviceId === scope.deviceId);
+        }),
+        loadEventPayload: receiver.loadEventPayload
+          ?? (taskDevices ? (event, scope) => Promise.resolve(taskDevices.loadEventPayload(event, scope)) : undefined),
+        verifyAssignedTask: receiver.verifyAssignedTask ?? ((task, scope, auth) =>
+          taskDevices?.verifyTaskAssignment(task, scope, { userId: scope.webId, auth: { ...auth, authorizedPodUrl: scope.podIri } })
+            ?? Promise.resolve(false)),
+        findScheduledReceipt: receiver.findScheduledReceipt
+          ?? taskDevices?.findScheduledReceipt.bind(taskDevices),
+      });
+    }
   }
+  if (localExecution?.close) {
+    const close = localExecution.close;
+    server.addShutdownHandler(close);
+  }
+  if (acp) server.addShutdownHandler(() => acp.close());
 }
 
 /**
@@ -205,15 +274,59 @@ function registerSharedRoutes(
       aiGatewayService,
       acceptanceEndpointsEnabled: process.env.XPOD_ACCEPTANCE_ENDPOINTS_ENABLED === 'true',
     });
+    registerEmbeddingRoute(server, container.resolve('vectorService'));
   }
   registerChatKitRoutes(server, { chatKitService });
-  registerChatKitV1Routes(server, { store: chatKitStore });
-  registerRunRoutes(server, { runStore: chatKitStore });
-  const taskCredentialStore = container.resolve('taskCredentialStore', { allowUnregistered: true });
-  const taskIssuer = config.solidBaseUrl ?? config.publicUrl;
+  registerChatKitV1Routes(server, {
+    store: chatKitStore,
+    loadItemsForThread: (...args) => chatKitService.loadItemsForThread(...args),
+  });
+  const installedPiExecution = container.resolve('installedLocalRunExecution');
+  const installedPiRecovery = installedPiExecution?.toolRecovery;
+  registerRunRoutes(server, {
+    runStore: chatKitStore, notifyCancellation: installedPiExecution?.notifyCancellation,
+    publishPending: (pending, owner, context) => chatKitStore.publishPendingLocalRun(pending, owner, context),
+    // A bodyless manual occurrence names a Task instead of a Run, so exactly that request reads
+    // the canonical Task from the same authoritative Pod context it publishes with.
+    loadTask: (taskId, context) => chatKitStore.loadTask(taskId, context),
+    ...(installedPiRecovery ? {
+      // One public route scope: the installed writer resolves its own enrolled device and reads the
+      // Run with that binding's authorized Pod context; the caller never supplies a device, task,
+      // native identifier or Pod credential.
+      toolRecovery: {
+        open: input => installedPiRecovery(input),
+      },
+    } : {}),
+  });
+  const taskDevices = container.resolve('installedTaskDevices', { allowUnregistered: true });
+  const managedDeviceTaskService = container.resolve('managedDeviceTaskService');
+  // A manual start of a Task already assigned to this installation. Only an
+  // admitted device/Pod scope and its exact active grant may name the Task;
+  // once assigned, a refused assignment is an error rather than a fallback to
+  // the deployment store, which would execute it on another host.
+  const runAssignedTask = taskDevices && managedDeviceTaskService && config.nodeId
+    ? createAssignedTaskRunner(taskDevices, managedDeviceTaskService, config.nodeId)
+    : undefined;
   registerTaskRoutes(server, {
     taskService: container.resolve('taskService'), runStore: chatKitStore,
-    ...(taskCredentialStore && taskIssuer ? { resolveAgentBinding: createGrantedTaskAgentResolver(createTaskCredentialSource({ store: taskCredentialStore, issuer: taskIssuer })) } : {}),
+    listTaskExecutors: taskDevices && (context => taskDevices.taskExecutors(context)),
+    resolveDeviceTaskCreation: managedDeviceTaskService && (async (context, deviceId) => {
+      const taskAgent = await taskDevices?.resolveDeviceTaskCreation(context, deviceId);
+      return taskAgent && { ...taskAgent, service: managedDeviceTaskService };
+    }),
+    ...(runAssignedTask ? { runAssignedTask } : {}),
+    submitDeviceEvent: taskDevices && (async (event, context) => {
+      const { reference, confirmed } = await taskDevices.stageTaskEvent(event, context);
+      if (confirmed) return { event: reference, delivery: 'accepted' as const };
+      try {
+        await container.resolve('inngestTaskScheduler').materializeEventTasks({ eventName: event.eventName, reference, context });
+        const staged = await taskDevices.readStagedEvent(event.eventName, reference, context);
+        return { event: reference, delivery: staged.confirmed ? 'accepted' as const : 'pending' as const };
+      } catch {
+        // The source already committed. Its device recovery loop retries the same event.
+        return { event: reference, delivery: 'pending' as const };
+      }
+    }),
     resolveExecutionContext: (task, context) => task.authBinding ? container.resolve('taskAuthBindingService').resolveRunContext(task.authBinding.id, context) : Promise.resolve(undefined),
   });
   const matrixPodResolver = createMatrixPodResolver(podLookupRepository);
@@ -223,12 +336,6 @@ function registerSharedRoutes(
     resolveContext: request => resolveMatrixContext(request, matrixPodResolver),
   });
   registerCoordinationRoutes(server, { clientReconcilerCoordinator });
-  registerInngestRoutes(server, {
-    backend: runExecutionBackend,
-    taskScheduler: inngestTaskScheduler,
-    runtimeConfig: inngestRuntimeConfig,
-    gatewayAdminProxyAuthSecret: config.gatewayAdminProxyAuthSecret,
-  });
   registerRdfStatsRoutes(server, {
     rdfStorageStatsService,
   });
@@ -270,46 +377,102 @@ function registerSharedRoutes(
     podAccess: ownerPodAccess,
   });
   const ftsRebuildAvailable = Boolean(ownerPodAccess && rdfEngine?.indexTextSource);
-  const vectorRebuildAvailable = Boolean(ownerPodAccess && rdfSearchIndexingService && chatKitStore.createTrustedContext);
-  const rebuildFts = async (owner: { webId: string; podUrl: string }) => {
-    // Background work uses the owner's task-layer grant: the rebuild is exactly the kind of run
-    // that happens while nobody is watching.
+  const vectorRebuildAvailable = Boolean(ownerPodAccess && rdfSearchIndexingService && aiGatewayService);
+  const indexPodFetch = async (owner: { webId: string; podUrl: string }) => {
     const trustedFetch = await ownerPodAccess.getPodFetch(owner.webId, {
       podBaseUrl: owner.podUrl,
       taskCredential: { ownerGrant: true },
     });
-    if (!trustedFetch || !rdfEngine?.indexTextSource) throw new Error('fts_rebuild_unavailable');
+    if (!trustedFetch) throw new Error('service_access_missing');
+    return trustedFetch;
+  };
+  const rebuildFts = async (
+    owner: { webId: string; podUrl: string }, step: PodSearchIndexRebuildStep, job: IndexRebuildRunContext,
+  ) => {
+    // Background work uses the owner's task-layer grant: the rebuild is exactly the kind of run
+    // that happens while nobody is watching.
+    const trustedFetch = await indexPodFetch(owner);
+    if (!rdfEngine?.indexTextSource) throw new Error('fts_rebuild_unavailable');
     const result = await new PodSearchIndexRebuilder({
       trustedFetch,
       indexTextSource: async (source, text) => {
+        await job.assertActive();
         await rdfEngine.indexTextSource!(source, text);
       },
-    }).rebuildText(owner);
+    }).rebuildText(owner, step, job.checkpoints.fts);
     if (result.failed > 0) throw new Error('fts_rebuild_incomplete');
   };
-  const rebuildVector = async (owner: { webId: string; podUrl: string }) => {
-    const trustedFetch = await ownerPodAccess.getPodFetch(owner.webId, {
-      podBaseUrl: owner.podUrl,
-      taskCredential: { ownerGrant: true },
-    });
-    if (!trustedFetch || !rdfSearchIndexingService) throw new Error('vector_rebuild_unavailable');
-    const context = await chatKitStore.createTrustedContext({ ...owner, fetch: trustedFetch });
+  const rebuildVector = async (
+    owner: { webId: string; podUrl: string }, step: PodSearchIndexRebuildStep, job: IndexRebuildRunContext,
+  ) => {
+    const trustedFetch = await indexPodFetch(owner);
+    if (!rdfSearchIndexingService || !aiGatewayService) throw new Error('vector_rebuild_unavailable');
     const result = await new PodSearchIndexRebuilder({
       trustedFetch,
       indexVectorSource: async (source, text) => {
-        const indexed = await rdfSearchIndexingService.indexVectorSource({ context, source, text });
+        const bound = await job.indexConnection();
+        const ref = bound ? undefined : (await aiConfigStore.readForTask(owner)).models.embeddingModel;
+        const target = bound ?? (ref ? parseEmbeddingModelRef(ref) : undefined);
+        const selection = target ? await aiGatewayService.resolveIndexEmbedding(owner, target, bound) : undefined;
+        if (!selection) throw new IndexRebuildDeferred('embedding_connection_unavailable');
+        if (!bound) await job.bindIndexConnection(selection.binding);
+        const admitted = await aiGatewayService.runIndexRequest(owner.webId, selection.binding, async (signal) => {
+          await job.assertActive();
+          const executionSignal = job.executionSignal();
+          return rdfSearchIndexingService.indexVectorSource({
+            embeddingConfig: selection.config, source, text,
+            embeddingRequest: {
+              abortSignal: executionSignal ? AbortSignal.any([signal, executionSignal]) : signal,
+              maxRetries: 0, maxParallelCalls: 1,
+            },
+            beforeWrite: () => job.assertActive(),
+          });
+        });
+        if (!admitted) throw new IndexRebuildDeferred('embedding_budget_unavailable');
+        const indexed = admitted.value;
+        if (indexed.status === 'retryable') throw new IndexRebuildDeferred(indexed.reason, undefined, indexed.retryAt);
+        if (indexed.status === 'skipped' &&
+            (indexed.reason === 'embedding_authentication_failed' || indexed.reason === 'embedding_authorization_failed')) {
+          throw new IndexRebuildDeferred('embedding_connection_unavailable');
+        }
         if (indexed.status !== 'indexed') throw new Error(indexed.reason);
       },
-    }).rebuildVector(owner);
+    }).rebuildVector(owner, step, job.checkpoints.vector);
     if (result.failed > 0) throw new Error('vector_rebuild_incomplete');
   };
-  const aiConfigLifecycle = new RuntimeAiConfigLifecycleService({
-    executors: {
-      ...(ftsRebuildAvailable ? { fts: rebuildFts } : {}),
-      ...(vectorRebuildAvailable ? { vector: rebuildVector } : {}),
-      ...(ftsRebuildAvailable && vectorRebuildAvailable ? { all: async (owner) => { await rebuildFts(owner); await rebuildVector(owner); } } : {}),
-    },
-    configurationVersion: async (owner) => (await aiConfigStore.read(owner)).updatedAt,
+  const aiConfigLifecycle = inngestRuntimeConfig?.enabled && inngestRuntimeConfig.durableDelivery
+    ? new InngestAiIndexRebuildService({
+      client: runExecutionBackend.getClient(),
+      jobs: new AiIndexRebuildJobStore(container.resolve('db')),
+      verifyOwnerAccess: async (owner) => { await indexPodFetch(owner); },
+      ...(ownerPodAccess && rdfSearchIndexingService && aiGatewayService ? {
+        automatic: new RdfSearchAutomaticIndexing({
+          repository: container.resolve('rdfSearchReconciliationRepository'),
+          lookup: podLookupRepository,
+          policy: aiConfigStore,
+          gateway: aiGatewayService,
+          indexing: rdfSearchIndexingService,
+          getOwnerFetch: ({ webId, podUrl }) => ownerPodAccess.getPodFetch(webId, {
+            podBaseUrl: podUrl, taskCredential: { ownerGrant: true },
+          }),
+        }),
+      } : {}),
+      executors: {
+        ...(ftsRebuildAvailable ? { fts: rebuildFts } : {}),
+        ...(vectorRebuildAvailable ? { vector: rebuildVector } : {}),
+        ...(ftsRebuildAvailable && vectorRebuildAvailable ? { all: async (owner, step, checkpoints) => {
+          await rebuildFts(owner, step, checkpoints);
+          await rebuildVector(owner, step, checkpoints);
+        } } : {}),
+      },
+      configurationVersion: async (owner) => (await aiConfigStore.read(owner)).updatedAt,
+    }) : undefined;
+  registerInngestRoutes(server, {
+    backend: runExecutionBackend,
+    taskScheduler: inngestTaskScheduler,
+    indexFunctions: aiConfigLifecycle?.functions,
+    runtimeConfig: inngestRuntimeConfig,
+    gatewayAdminProxyAuthSecret: config.gatewayAdminProxyAuthSecret,
   });
   registerAiConfigRoutes(server, {
     podLookupRepository,
@@ -323,8 +486,8 @@ function registerSharedRoutes(
     capabilities: () => ({
       textBackends: config.edition === 'cloud' && config.sparqlEndpoint ? ['postgres-fts'] : [],
       vectorBackends: config.edition === 'cloud' && config.sparqlEndpoint ? ['pgvector'] : ['vec'],
-      rebuildSupported: aiConfigLifecycle.supportedTargets().length > 0,
-      rebuildTargets: aiConfigLifecycle.supportedTargets(),
+      rebuildSupported: Boolean(aiConfigLifecycle?.supportedTargets().length),
+      rebuildTargets: aiConfigLifecycle?.supportedTargets() ?? [],
     }),
   });
   registerNetworkSettingsRoutes(server, {
@@ -376,6 +539,34 @@ function registerSharedRoutes(
 }
 
 type DeviceNotificationTopicAuthorizer = NonNullable<DeviceNotificationRuntimeOptions['authorizeTopic']>;
+
+/**
+ * Manual start for a Task this installation's own device was assigned.
+ *
+ * The only key to the Task is the admitted device/Pod/grant context resolved
+ * here from the authenticated caller; a caller-supplied device, runner or Pod
+ * never selects the execution host. A Task without an assignment keeps the
+ * ordinary route, while an assigned Task that this device does not accept is
+ * refused instead of being retried through the deployment store.
+ */
+function createAssignedTaskRunner(
+  devices: InstalledTaskDevices,
+  service: TaskService<StoreContext>,
+  deviceId: string,
+): NonNullable<TaskHandlerOptions['runAssignedTask']> {
+  return async (caller, taskId, invocation) => {
+    const admitted = await devices.managedTaskContext(caller, deviceId).catch(() => undefined);
+    if (!admitted) return undefined;
+    // Past admission the device-owned read is authoritative: a failure must not
+    // be retried against the deployment store on this host.
+    const task = await service.loadTask(taskId, admitted);
+    if (taskExecutionDevice(task) === undefined) return undefined;
+    if (!devices.acceptsManagedTask(task, admitted)) {
+      throw new Error('Assigned task is not executable on this device');
+    }
+    return service.runNow(task.id, admitted, invocation);
+  };
+}
 
 function createOwnerOnlyNotificationTopicAuthorizer(origin: string): DeviceNotificationTopicAuthorizer {
   return async ({ identity, topic }) => {

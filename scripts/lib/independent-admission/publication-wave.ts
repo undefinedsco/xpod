@@ -3,7 +3,7 @@ import { modulePackageName } from '../../../packages/xpod-cli/src/module-catalog
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseIndependentPublicationRequest, verifyPublicationSelectorBindings,
-  type PublicationGroupSelectorRequest, type PublicationProductSelector, type GroupPreparationDispatcher } from '../../run-independent-publication';
+  type PublicationGroupSelectorRequest, type GroupPreparationDispatcher } from '../../run-independent-publication';
 import { validatePublicationConsumerRuns, type PublicationConsumerRunLocator } from './consumer-run-locators';
 import * as collector from './artifact-collector';
 import { normalizePublicationInput, planIndependentPublication, type ProductGroupPublicationInput } from './publication';
@@ -11,6 +11,7 @@ import { planIndependentPublicationFrontier, planPublicationStageBatch, stageInd
   authorizeIndependentPromotion, promoteIndependentPublication, independentPublicationEvidence } from './publication-executor';
 import { archiveConsumerArtifactName } from './archive-consumer-originals';
 import { registryConsumerArtifactName } from './registry-consumer-originals';
+import { isPublicationProductRole } from './publication-product-roles';
 const fail = (message: string): never => { throw Error('Publication wave: ' + message); };
 interface WaveFactory {
   preparePublicationGroup?: (input: Parameters<NonNullable<GroupPreparationDispatcher['preparePublicationGroup']>>[0]
@@ -111,8 +112,8 @@ export async function runPublicationWavePhase(phase: string): Promise<void> {
   }
   if (phase === 'family-stage') {
     const family = process.env.PUBLICATION_FAMILY;
-    if (!['client', 'cli', 'api', 'css', 'afs'].includes(family ?? '')) return fail('fixed stage family required');
-    const result = await stageIndependentPublication({ ...group, token: process.env.NPM_TOKEN ?? '' }, family as PublicationProductSelector['module']);
+    if (!isPublicationProductRole(family)) return fail('fixed stage family required');
+    const result = await stageIndependentPublication({ ...group, token: process.env.NPM_TOKEN ?? '' }, family);
     fs.writeFileSync(path.join(directory, 'stage.json'), JSON.stringify(result) + '\n', { flag: 'wx', mode: 0o600 });
     retainPublisherAudit(result.evidenceDirectory, path.join(directory, 'stage-originals')); return;
   }
@@ -121,10 +122,10 @@ export async function runPublicationWavePhase(phase: string): Promise<void> {
   const identities = normalized.bindings.map(binding => collector.collectedArtifactView(binding.artifact)!.identity);
   const dependencies = normalized.registryDependencies.map(binding => collector.collectedArtifactView(binding.artifact)!.identity);
   const stages: { family: string }[] = [], consumers: { module: string; target: string }[] = [];
-  for (const family of ['client', 'cli', 'api', 'css', 'afs']) {
+  for (const family of new Set(request.products.map(selector => selector.module))) {
     const selectors = request.products.filter(selector => selector.module === family);
     const ready = selectors.map(selector => ({ selector, identity: identities.find(identity => identity.target === selector.target
-      && identity.package === (selector.target ? modulePackageName(selector.module as 'api' | 'css' | 'afs', selector.target.split('-')[0], selector.target.split('-')[1]) : '@undefineds.co/xpod-' + family))! }))
+      && identity.package === (selector.target ? modulePackageName(selector.module, selector.target.split('-')[0], selector.target.split('-')[1]) : '@undefineds.co/xpod-' + family))! }))
       .filter(row => row.identity && frontier.frontier.includes(row.identity.package))
       .sort((left, right) => normalized.cohort.order.indexOf(left.identity.package) - normalized.cohort.order.indexOf(right.identity.package));
     if (!ready.length) continue;

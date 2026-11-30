@@ -6,13 +6,13 @@ import { AiConnectionsPanel } from '../src'
 import type { AiConnectionsClient } from '../src/contract/ai-connections-client'
 import { catalogProvider } from './fixtures'
 
-// The real OpenAI subscription declares this Codex backend. Design §4.1 line 127
-// keeps read-only interface addresses out of the normal UI; only developer mode
-// may reveal them.
-const CODEX_ENDPOINT = 'https://chatgpt.com/backend-api/codex'
+// The real OpenAI subscription declares the prospective public Responses route.
+// Design §4.1 line 127 keeps read-only interface addresses out of the normal UI;
+// only developer mode may reveal them.
+const SUBSCRIPTION_ENDPOINT = 'https://api.openai.com/v1'
 // `AiEndpointList` renders the compact form; assert both the visible text and the
 // full address on the row's title attribute.
-const CODEX_DISPLAY = 'chatgpt.com/backend-api/codex'
+const SUBSCRIPTION_DISPLAY = 'api.openai.com/v1'
 const SUBSCRIPTION_TITLE = 'OpenAI Subscription'
 
 afterEach(() => {
@@ -42,8 +42,8 @@ function panelProps(developerMode?: boolean) {
 }
 
 function expectEndpointHidden() {
-  expect(screen.queryByTitle(CODEX_ENDPOINT)).toBeNull()
-  expect(screen.queryByText(CODEX_DISPLAY)).toBeNull()
+  expect(screen.queryByTitle(SUBSCRIPTION_ENDPOINT)).toBeNull()
+  expect(screen.queryByText(SUBSCRIPTION_DISPLAY)).toBeNull()
 }
 
 describe('provider read-only endpoint addresses are developer-mode only', () => {
@@ -63,8 +63,8 @@ describe('provider read-only endpoint addresses are developer-mode only', () => 
   it('reveals the endpoint only when developerMode is true, and hides it again when turned off', async () => {
     const view = render(<AiConnectionsPanel {...panelProps(true)} />)
     expect(await screen.findByRole('heading', { name: SUBSCRIPTION_TITLE })).toBeTruthy()
-    expect(await screen.findByTitle(CODEX_ENDPOINT)).toBeTruthy()
-    expect(screen.getByText(CODEX_DISPLAY)).toBeTruthy()
+    expect(await screen.findByTitle(SUBSCRIPTION_ENDPOINT)).toBeTruthy()
+    expect(screen.getByText(SUBSCRIPTION_DISPLAY)).toBeTruthy()
     view.rerender(<AiConnectionsPanel {...panelProps(false)} />)
     await waitFor(() => expectEndpointHidden())
   })

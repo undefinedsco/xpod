@@ -10,13 +10,14 @@ import {
 import { getProviderAvatar, getProviderAvatarBackground } from './provider-visuals'
 import type {
   AiConnectAttempt,
-  AiConnectionsMode,
   AiGatewayModel,
   AiProviderCredentialSummary,
   AiProviderAuthorizationMethod,
   AiProviderOffering,
   AiProviderSummary,
 } from './contract/ai-connections-client'
+import type { BeginOfferingAuthorization } from './useAiConnectDialog'
+import type { ModelCatalogReadState } from './useModelCatalog'
 import {
   Box,
   Check,
@@ -34,6 +35,7 @@ import {
 import {
   AiModelSearchInput,
   AiModelRow,
+  ModelCatalogReadNotice,
   modelIconTokens,
 } from './AiModelCatalog'
 
@@ -64,6 +66,8 @@ export function AiProviderCard({
   error,
   quotas,
   models,
+  modelCatalogState,
+  modelSelectionDisabled,
   verifyPending = false,
   onApiKeyChange,
   onBaseUrlChange,
@@ -103,11 +107,13 @@ export function AiProviderCard({
   error?: AiOfferingActionError
   quotas?: Partial<Record<string, AiOfferingQuotaState>>
   models: AiGatewayModel[]
+  modelCatalogState?: ModelCatalogReadState
+  modelSelectionDisabled?: boolean
   verifyPending?: boolean
   onApiKeyChange: (value: string) => void
   onBaseUrlChange?: (value: string) => void
   onBeginApiKey: () => void
-  onBeginOffering?: (offering: AiProviderOffering, mode: AiConnectionsMode, method?: AiProviderAuthorizationMethod) => void
+  onBeginOffering?: BeginOfferingAuthorization
   onCancelConnect?: (attempt: Pick<AiConnectAttempt, 'attemptId' | 'state' | 'signature'>) => void
   onBeginBrowser: () => void
   onSaveApiKey: () => void
@@ -309,9 +315,12 @@ export function AiProviderCard({
             </div>
           </div>
 
+          <ModelCatalogReadNotice name="个人模型目录" state={modelCatalogState} showLoading={models.length === 0 && !catalogError} />
           {selectedClass ? <AiModelClassTabs classes={modelClasses} selected={selectedClass} onChange={setModelClass} /> : null}
           {models.length === 0 ? (
-            <EmptyState className={catalogError ? 'text-destructive' : undefined} description={catalogError ?? '暂无可用模型'} />
+            catalogError || !modelCatalogState || modelCatalogState.status === 'ready'
+              ? <EmptyState className={catalogError ? 'text-destructive' : undefined} description={catalogError ?? '暂无可用模型'} />
+              : null
           ) : visibleModels.length === 0 ? (
             <EmptyState description="未找到匹配的模型" />
           ) : (
@@ -321,15 +330,14 @@ export function AiProviderCard({
                 const isSelected = isModelSelected(model)
                 const isUnavailable = model.availability === 'unavailable'
                 const modelLabel = model.displayName ?? model.id
-                const iconTokens = modelIconTokens(model)
                 return (
                   <AiModelRow
                     key={selectionId}
                     label={modelLabel}
                     modelId={model.id}
-                    iconTokens={iconTokens}
+                    iconTokens={model.iconTokens}
                     enabled={isSelected}
-                    toggleDisabled={disabled || busy || (isUnavailable && !isSelected)}
+                    toggleDisabled={disabled || busy || modelSelectionDisabled || (isUnavailable && !isSelected)}
                     onToggle={() => toggleModel(model)}
                     onEdit={model.custom && onEditModel ? () => onEditModel(model) : undefined}
                     onDelete={model.custom && onDeleteModel ? () => onDeleteModel(model) : undefined}
@@ -377,32 +385,41 @@ function modelSelectionId(model: AiGatewayModel): string {
 type CatalogModel = AiGatewayModel & {
   selectionIds: string[]
   availableSelectionIds: string[]
+  iconTokens: ReturnType<typeof modelIconTokens>
   searchText: string
 }
 
 function aggregateProviderModels(models: AiGatewayModel[]): CatalogModel[] {
   const catalog = new Map<string, CatalogModel>()
   for (const model of models) {
-    const key = `${model.provider}\0${model.id}`
+    const key = `${model.provider}\0${model.id}\0${catalogModelClass(model)}`
     const selectionId = modelSelectionId(model)
     const existing = catalog.get(key)
     const searchText = [model.id, model.displayName].filter(Boolean).join('\n').toLocaleLowerCase()
+    const available = model.availability !== 'unavailable'
+    const iconTokens = available ? modelIconTokens(model) : []
     if (!existing) {
       catalog.set(key, {
         ...model,
         selectionIds: [selectionId],
-        availableSelectionIds: model.availability === 'unavailable' ? [] : [selectionId],
+        availableSelectionIds: available ? [selectionId] : [],
+        iconTokens,
+        dimension: available ? model.dimension : undefined,
         searchText,
       })
       continue
     }
     if (!existing.selectionIds.includes(selectionId)) existing.selectionIds.push(selectionId)
-    if (model.availability !== 'unavailable' && !existing.availableSelectionIds.includes(selectionId)) {
-      existing.availableSelectionIds.push(selectionId)
+    if (available) {
+      const hasAvailable = existing.availableSelectionIds.length > 0
+      existing.iconTokens = hasAvailable ? existing.iconTokens.filter((token) => iconTokens.includes(token)) : iconTokens
+      if (!hasAvailable || existing.dimension === model.dimension) existing.dimension = model.dimension
+      else existing.dimension = undefined
+      if (!existing.availableSelectionIds.includes(selectionId)) {
+        existing.availableSelectionIds.push(selectionId)
+      }
+      existing.availability = model.availability
     }
-    if (model.availability !== 'unavailable') existing.availability = model.availability
-    existing.capabilities = [...new Set([...(existing.capabilities ?? []), ...(model.capabilities ?? [])])]
-    existing.inputModalities = [...new Set([...(existing.inputModalities ?? []), ...(model.inputModalities ?? [])])]
     existing.searchText += `\n${searchText}`
   }
   return [...catalog.values()]

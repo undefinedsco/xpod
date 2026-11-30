@@ -174,6 +174,7 @@ export function parseGatewayModel(value: unknown): AiGatewayModel | undefined {
   return compactObject({
     id: value.id,
     provider,
+    routeId: stringValue(value.xpod_route_id) || undefined,
     offeringId: stringValue(value.offeringId),
     resourceId: stringValue(value.resourceId),
     displayName: stringValue(value.displayName) ?? stringValue(value.display_name) ?? stringValue(value.name),
@@ -195,6 +196,7 @@ export function parseGatewayCatalogModel(value: unknown): AiGatewayCatalogModel 
   if (!isRecord(value) || typeof value.id !== 'string' || !value.id) return undefined
   return compactObject({
     id: value.id,
+    routeId: stringValue(value.xpod_route_id) || undefined,
     displayName: stringValue(value.displayName) ?? stringValue(value.display_name) ?? stringValue(value.name),
     provider: stringValue(value.provider) ?? stringValue(value.providerId) ?? stringValue(value.owned_by),
   }) as AiGatewayCatalogModel
@@ -352,6 +354,20 @@ export function parseBuiltinProviderSummaries(values: unknown[]): AiBuiltinProvi
   return providers
 }
 
+/**
+ * The same rule for a caller holding the whole `{ data: [...] }` response.
+ *
+ * The envelope is the part a reader can get wrong on its own, and getting it
+ * wrong inverts the meaning of an empty page: `undefined` says "this was not a
+ * directory" (a failed read), while `[]` says "this deployment declares none".
+ * Both the Gateway client and the hosted adapter read through this function, so
+ * there is one answer to that question rather than one per caller.
+ */
+export function parseBuiltinProviderDirectory(payload: unknown): AiBuiltinProviderSummary[] | undefined {
+  if (!isRecord(payload) || !Array.isArray(payload.data)) return undefined
+  return parseBuiltinProviderSummaries(payload.data)
+}
+
 function parseBuiltinProviderSummary(value: unknown): AiBuiltinProviderSummary | undefined {
   if (!isRecord(value)
     || value.builtin !== true
@@ -405,6 +421,8 @@ function parseProviderOffering(value: unknown): AiProviderOffering | undefined {
     consoleUrl: stringValue(value.consoleUrl),
     subscriptionUrl: stringValue(value.subscriptionUrl),
     endpoints: arrayValue(value.endpoints, parseOfferingEndpoint),
+    credentialMigrationFrom: Array.isArray(value.credentialMigrationFrom)
+      ? value.credentialMigrationFrom.filter((item): item is string => typeof item === 'string') : undefined,
     modelDiscovery: parseOfferingModelDiscovery(value.modelDiscovery),
     quota: parseOfferingQuota(value.quota),
     usagePolicyUrl: stringValue(value.usagePolicyUrl),
@@ -438,6 +456,7 @@ function parseAuthorizationMethod(value: unknown): AiProviderAuthorizationMethod
     label: stringValue(value.label),
     lifecycle,
     reason: stringValue(value.reason),
+    custody: value.custody === 'execution-host' ? value.custody : undefined,
   }) as unknown as AiProviderAuthorizationMethod
 }
 
@@ -464,7 +483,7 @@ function parseOfferingModelDiscovery(value: unknown): AiProviderOffering['modelD
   const strategy = stringValue(value.strategy)
   const path = stringValue(value.path)
   const endpointProtocol = stringValue(value.endpointProtocol)
-  return strategy && path && endpointProtocol ? { strategy, path, endpointProtocol } : undefined
+  return strategy && path && endpointProtocol ? { strategy, path, endpointProtocol, ...(stringValue(value.baseUrl) ? { baseUrl: stringValue(value.baseUrl) } : {}) } : undefined
 }
 
 function parseOfferingQuota(value: unknown): AiProviderOffering['quota'] | undefined {
@@ -507,6 +526,10 @@ export function parseProviderCredentialSummary(value: unknown): AiProviderCreden
     rateLimitResetAt: stringValue(value.rateLimitResetAt),
     failCount: numberValue(value.failCount),
     version: value.version,
+    custody: value.custody === 'execution-host' ? value.custody : undefined,
+    modelSelectionRef: value.custody === 'execution-host' ? stringValue(value.modelSelectionRef) : undefined,
+    actions: Array.isArray(value.actions)
+      ? value.actions.filter((action) => action === 'test' || action === 'revoke' || action === 'reauthorize') : undefined,
   }) as unknown as AiProviderCredentialSummary
 }
 
@@ -768,18 +791,15 @@ export function parseModelDiscovery(
   const models = value.models
     .map((item): DiscoveredProviderModel | undefined => {
       if (!isRecord(item) || typeof item.id !== 'string' || !item.id) return undefined
-      const capabilities = Array.isArray(item.capabilities)
-        ? item.capabilities.filter((cap): cap is string => typeof cap === 'string')
-        : undefined
-      const modelType = discoveredModelType(item.modelType)
+      const sources = isRecord(item.metadata)
+        ? arrayValue(item.metadata.sources, parseModelDiscoverySource) : []
       return compactObject({
         id: item.id,
         displayName: stringValue(item.displayName),
-        // A provider that declares capabilities sends them; otherwise the type
-        // is the only evidence a row has, and an embedding model without it is
-        // listed as if it were a chat model.
-        capabilities: capabilities ?? (modelType === 'embedding' ? ['embedding'] : undefined),
-        modelType,
+        ...parseDiscoveredModelEvidence(item),
+        availability: item.availability === 'available' || item.availability === 'unavailable'
+          ? item.availability : undefined,
+        ...(sources.length > 0 ? { metadata: { sources } } : {}),
       }) as unknown as DiscoveredProviderModel
     })
     .filter(isDefined)
@@ -789,7 +809,32 @@ export function parseModelDiscovery(
     models,
     observedAt: typeof value.observedAt === 'string' ? value.observedAt : new Date(0).toISOString(),
     source: typeof value.source === 'string' ? value.source : '',
+    ...(value.complete === false ? { complete: false } : {}),
   }
+}
+
+function parseModelDiscoverySource(value: unknown): NonNullable<DiscoveredProviderModel['metadata']>['sources'][number] | undefined {
+  if (!isRecord(value)
+    || typeof value.credential !== 'string' || !value.credential
+    || typeof value.source !== 'string'
+    || (value.status !== 'available' && value.status !== 'unavailable' && value.status !== 'error')) return undefined
+  return {
+    credential: value.credential,
+    source: value.source,
+    status: value.status,
+    ...(typeof value.offeringId === 'string' ? { offeringId: value.offeringId } : {}),
+    ...(value.custody === 'execution-host' ? { custody: value.custody } : {}),
+    ...(value.status === 'available' && isRecord(value.evidence)
+      ? { evidence: parseDiscoveredModelEvidence(value.evidence) } : {}),
+  }
+}
+
+function parseDiscoveredModelEvidence(value: Record<string, unknown>): Pick<DiscoveredProviderModel, 'modelType' | 'capabilities'> {
+  const modelType = discoveredModelType(value.modelType)
+  const capabilities = Array.isArray(value.capabilities)
+    ? value.capabilities.filter((capability): capability is string => typeof capability === 'string')
+    : modelType === 'embedding' ? ['embedding'] : undefined
+  return compactObject({ modelType, capabilities })
 }
 
 export function compactObject<T extends Record<string, unknown>>(value: T): T {

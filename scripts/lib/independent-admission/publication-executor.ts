@@ -12,6 +12,8 @@ import type { CollectedArtifactIdentity } from './artifact-contract';
 import { collectedArtifactView } from './artifact-collector';
 import { consumerObservationView, type ClientConsumerObservation } from './consumer-context';
 import { observeRegistryArtifact, observeRegistryArtifactIfPublished, registryArtifactView } from './registry-context';
+import { isPublicationProductRole, type PublicationProductRole } from './publication-product-roles';
+import { isPiDurableConsumerProduct } from './pi-durable-consumer';
 const { runPublicationCommand } = createRequire(import.meta.url)('../afs-publication-command.cjs');
 const { valid: validVersion, validRange } = createRequire(import.meta.url)('semver');
 const { assertSafeFixturePublishConfig } = createRequire(import.meta.url)('../../check-package-registry-consumer.cjs');
@@ -217,14 +219,14 @@ export interface FixedRegistryConsumers {
 /** Data-only material construction, never a capability issuer. The executor
  * supplies descriptors obtained from private collected views after normalization. */
 export function buildPublicationConsumerMaterials(input: {
-  artifact: unknown; package: string;
+  artifact: unknown; package: string; target?: string;
   candidates: readonly { readonly artifact: unknown; readonly identity: Pick<CollectedArtifactIdentity, 'package'> }[];
   peerPlan?: PublicationPeerInputPlanCapability; peers?: readonly unknown[]; dependencies?: readonly unknown[];
 }): RegistryConsumerMaterials {
   const materials = { artifact: input.artifact, ...(input.peerPlan ? { peerPlan: input.peerPlan } : {}), peers: Object.freeze([...(input.peers ?? [])]),
     dependencies: Object.freeze([...(input.dependencies ?? [])]) };
   // The primary client must never be passed as its own second client input.
-  if (input.package === '@undefineds.co/xpod-client') return Object.freeze(materials);
+  if (input.package === '@undefineds.co/xpod-client' || isPiDurableConsumerProduct(input)) return Object.freeze(materials);
   const clients = input.candidates.filter(row => row.identity.package === '@undefineds.co/xpod-client');
   if (clients.length !== 1) return fail('one exact cohort or registry client material required');
   return Object.freeze({ ...materials, client: clients[0].artifact });
@@ -310,8 +312,8 @@ async function writeCandidateArchive(input: {
  * This controller does not invoke or bypass a native runner on the wrong host.
  * Returned coordinates are scheduling evidence and never a promotion permit. */
 export async function stageIndependentPublication(request: IndependentPublicationExecutionInput,
-  family: 'client' | 'cli' | 'api' | 'css' | 'afs') {
-  if (!['client', 'cli', 'api', 'css', 'afs'].includes(family)) return fail('fixed product family required');
+  family: PublicationProductRole) {
+  if (!isPublicationProductRole(family)) return fail('fixed product family required');
   const requestInput: IndependentPublicationRequest = 'schemaVersion' in request ? { schemaVersion: request.schemaVersion,
     products: request.products, registryDependencies: request.registryDependencies } : request;
   const normalized = preflight(requestInput);
@@ -461,7 +463,7 @@ export async function executeIndependentPublication(request: IndependentPublicat
   const products = normalized.cohort.order.map((name, index) => {
     const binding = byName.get(name)!; const view = collectedArtifactView(binding.artifact)!;
     const runner = fixedRunner(dispatch, name);
-    const materials = buildPublicationConsumerMaterials({ artifact: binding.artifact, package: name, candidates,
+    const materials = buildPublicationConsumerMaterials({ artifact: binding.artifact, package: name, target: view.identity.target, candidates,
       peerPlan: binding.peerPlan, peers: binding.peers, dependencies: binding.dependencies });
     const consumerBudget: unknown = runner.check(materials);
     // Existing portable consumer has two separate180s deadlines plus60s teardown reserve.

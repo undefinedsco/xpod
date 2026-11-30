@@ -1,3 +1,5 @@
+import type { AuthContext } from '../auth/AuthContext';
+import { taskExecutionDevice } from '../tasks/store';
 import { getSocketPathForOrigin } from '../../runtime/socket-origin-registry';
 import { SqlMatrixEventJournal } from '../matrix/MatrixEventJournal';
 /**
@@ -8,6 +10,7 @@ import { SqlMatrixEventJournal } from '../matrix/MatrixEventJournal';
 
 import { asFunction, type AwilixContainer } from 'awilix';
 import { randomBytes } from 'node:crypto';
+import path from 'node:path';
 import { getLoggerFor } from 'global-logger-factory';
 import type { ApiContainerCradle } from './types';
 import { resolveLocalStorageProviderBaseUrl } from './storage-base-url';
@@ -26,13 +29,17 @@ import { ServiceTokenAuthenticator } from '../auth/ServiceTokenAuthenticator';
 import { MultiAuthenticator } from '../auth/MultiAuthenticator';
 import { InvocationTokenAuthenticator } from '../ai-gateway/auth/InvocationTokenAuthenticator';
 import { AiConnectionsInvocationKeyIssuer } from '../ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
+import { localExecutionProofInput } from '../ai-gateway/auth/LocalExecutionProof';
 import { AesInvocationTokenCodec } from '../ai-gateway/auth/InvocationTokenCodec';
 import { GatewayApiKeyAuthenticator } from '../ai-gateway/auth/GatewayApiKeyAuthenticator';
-import { createOwnerPodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
+import { createOwnerPodBaseUrlResolver, resolveOwnerPodBaseUrl, type PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
 import { OwnerPodAccess } from '../ai-gateway/pod/OwnerPodAccess';
 import { resolveHostedPodRoute } from '../ai-gateway/pod/HostedPodRoute';
 import { getTaskCredentialDatabase, resolveTaskCredentialDatabaseUrl } from '../tasks/TaskCredentialDatabase';
-import { createTaskCredentialSource, TaskCredentialStore } from '../tasks/TaskCredentialStore';
+import { createTaskCredentialSource, createTaskExecutionGrantVerifier, TaskCredentialStore } from '../tasks/TaskCredentialStore';
+import { createInstalledLocalPiExecution, localPiStorageRoot } from '../runs/createInstalledLocalPiExecution';
+import { InstalledAcpDevices, nativeAcpDeviceStorageRoot } from '../runs/InstalledAcpDevices';
+import { InstalledTaskDevices } from '../runs/InstalledTaskDevices';
 import { PodInterfaceKeyRepository } from '../../identity/drizzle/PodInterfaceKeyRepository';
 import { PodInterfaceKeyStore } from '../ai-gateway/pod/PodInterfaceKeyStore';
 import { migratePodInterfaceKeysToTaskCredentials } from '../tasks/PodInterfaceKeyMigration';
@@ -43,6 +50,7 @@ import { PlaintextCredentialVault } from '../ai-gateway/credentials/PlaintextCre
 import { PlatformGatewayCredentialStore, platformGatewayConfiguration, registerPlatformGatewayProvider } from '../ai-gateway/credentials/PlatformGatewayCredentialStore';
 import { createAiCredentialSecretDecoder } from '../ai-gateway/credentials/AiCredentialSecretDecoder';
 import type { CredentialVault } from '../ai-gateway/credentials/CredentialVault';
+import { withExecutionHostCredentialLookup } from '../ai-gateway/credentials/ExecutionHostConnection';
 import {
   BrowserAssistedApiKeyConnectAdapter,
   InMemoryConnectAttemptStore,
@@ -52,8 +60,9 @@ import {
   ProviderConnectService,
 } from '../ai-gateway/connect';
 import { LoopbackAuthorizationCallbackReceiver } from '../ai-gateway/connect/LoopbackAuthorizationCallbackReceiver';
+import { createInstalledChatGptPlan } from '../ai-gateway/connect/InstalledChatGptPlan';
 import { FileSessionImportAdapter } from '../ai-gateway/connect/FileSessionImportAdapter';
-import { OPENAI_CODEX_SESSION_IMPORT_PROFILE, KIMI_CODE_SESSION_IMPORT_PROFILE } from '../ai-gateway/connect/SessionImportProfiles';
+import { KIMI_CODE_SESSION_IMPORT_PROFILE } from '../ai-gateway/connect/SessionImportProfiles';
 import { createProviderOAuthIntegrations, createBrowserOAuthIntegrations } from '../ai-gateway/connect/ProviderAuthorizationProfiles';
 import {
   createDefaultProviderRegistry as createDefaultGatewayProviderRegistry,
@@ -78,8 +87,7 @@ import { RedisSessionAffinityStore } from '../ai-gateway/routing/RedisSessionAff
 import {
   AnthropicQuotaAdapter,
   BailianQuotaAdapter,
-  ClaudeSubscriptionQuotaAdapter,
-  CodexSubscriptionQuotaAdapter,
+  DeclaredUsageQuotaAdapter,
   DeepSeekQuotaAdapter,
   KimiQuotaAdapter,
   KimiCodeSubscriptionQuotaAdapter,
@@ -90,7 +98,6 @@ import {
 } from '../ai-gateway/quota';
 import {
   AnthropicModelsAdapter,
-  CodexSubscriptionModelsAdapter,
   createGatewayEmbeddingModelCatalog,
   OpenAiCompatibleModelsAdapter,
   ProviderCustomModelsService,
@@ -102,12 +109,14 @@ import { discoverSystemProviderProxy, ProviderHttpTransport } from '../service/p
 import { VectorService } from '../service/VectorService';
 import { RdfStorageStatsService } from '../service/RdfStorageStatsService';
 import { RdfSearchReconciliationRepository } from '../../search/RdfSearchReconciliationRepository';
-import { RdfSearchReconciliationWorker } from '../service/RdfSearchReconciliationWorker';
 import { ApiServer } from '../ApiServer';
-import { ChatKitService, PodChatKitStore, VercelAiProvider } from '../chatkit';
+import { ChatKitService } from '../chatkit/service';
+import { PodChatKitStore } from '../chatkit/pod-store';
+import { VercelAiProvider } from '../chatkit/ai-provider';
 import { createMatrixStorageVerifier, PodMatrixStore, SqlMatrixRoomDirectory } from '../matrix';
 import { ClientReconcilerCoordinator, ServerGroupReconcilerService } from '../reconciler';
-import { InngestRunExecutionBackend } from '../runs/InngestRunExecutionBackend';
+import { AgentRuntimeRegistry } from '../runs/AgentRuntimeRegistry';
+import { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBackend';
 import { PiAgentRuntimeDriver } from '../runs/PiAgentRuntimeDriver';
 import { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
 import { InngestTaskScheduler, TaskAuthBindingService, TaskService } from '../tasks';
@@ -119,6 +128,29 @@ import {
 } from '../../edge/EdgeNodeCertificateCapabilityBridge';
 
 const logger = getLoggerFor('ApiContainer');
+
+function queuedRunContextResolver(
+  contexts: RunAuthContextRegistry,
+  bindings: TaskAuthBindingService,
+  resolvePod: PodBaseUrlResolver,
+) {
+  return async (data: { webId?: string; podIri?: string; authBindingId?: string }) => {
+    if (typeof data.webId !== 'string' || !data.webId) return undefined;
+    let podIri = data.podIri;
+    if (podIri === undefined) {
+      try {
+        podIri = await resolveOwnerPodBaseUrl(data.webId, resolvePod);
+      } catch {
+        // An older event identified the owner only. It cannot choose between Pods.
+        return undefined;
+      }
+    }
+    const context = contexts.resolve({ webId: data.webId, podIri });
+    if (!context || data.authBindingId === undefined) return context;
+    if (typeof data.authBindingId !== 'string' || !data.authBindingId) return undefined;
+    return bindings.resolveRunContext(data.authBindingId, context);
+  };
+}
 
 function resolveCssServiceBaseUrl(): string {
   return `http://127.0.0.1:${process.env.CSS_PORT ?? '3000'}/`;
@@ -172,6 +204,32 @@ function resolveAiConnectionsAudience(config: ApiContainerCradle['config']): str
 
 function podBaseUrlResolver(cradle: ApiContainerCradle, selection: 'first' | 'unique' = 'first') {
   return createOwnerPodBaseUrlResolver(cradle.podLookupRepo, selection);
+}
+
+function createChatKitStore(cradle: ApiContainerCradle, resolver: PodBaseUrlResolver = cradle.aiConnectionsPodBaseUrlResolver) {
+  const { config, ownerPodAccess, serverGroupReconcilerService } = cradle;
+  return new PodChatKitStore({
+    podAccess: ownerPodAccess,
+    podBaseUrlResolver: resolver,
+    serverGroupReconcilerService,
+    deployment: config.edition,
+    credentialSecretDecoder: createAiCredentialSecretDecoder({ vault: credentialVaultForConfig(config) }),
+  });
+}
+
+function createTaskAuthBindingService(
+  cradle: ApiContainerCradle,
+  repository = cradle.chatKitStore,
+  resolver = cradle.aiConnectionsPodBaseUrlResolver,
+) {
+  const { config, taskCredentialStore } = cradle;
+  const issuer = config.solidBaseUrl ?? config.publicUrl;
+  return new TaskAuthBindingService({
+    repository, podBaseUrlResolver: resolver,
+    ...(taskCredentialStore && issuer
+      ? { taskCredentials: createTaskCredentialSource({ store: taskCredentialStore, issuer }) }
+      : {}),
+  });
 }
 
 /**
@@ -300,24 +358,47 @@ export function registerCommonServices(
           const models = await cradle.aiGatewayService?.listModels(auth);
           return models?.find((model) => typeof model.id === 'string' && model.id.trim().length > 0)?.id;
         },
+        // Execution evidence is verified against the grants this deployment sealed
+        // for the owner. Nothing new is stored, and a context that names no grant
+        // simply issues the same token it issued before.
+        ...(cradle.taskCredentialStore
+          ? { taskCredentials: createTaskCredentialSource({
+            store: cradle.taskCredentialStore,
+            issuer: config.solidBaseUrl ?? config.publicUrl ?? '',
+          }) }
+          : {}),
       });
     }).singleton(),
 
+    aiConnectionsCredentialRepository: asFunction((cradle: ApiContainerCradle) => new PodConnectedCredentialRepository({
+      podAccess: cradle.ownerPodAccess,
+      podBaseUrlResolver: cradle.aiConnectionsPodBaseUrlResolver,
+    })).singleton(),
+
+    gatewayProviderAuthorizationRegistry: asFunction(({ config }: ApiContainerCradle) => createDefaultGatewayProviderRegistry({
+      products: providerProductsForDeployment(config.edition),
+    })).singleton(),
+
+    installedChatGptPlan: asFunction((cradle: ApiContainerCradle) => createInstalledChatGptPlan({
+      edition: cradle.config.edition,
+      databaseUrl: cradle.config.databaseUrl,
+      servedRoot: cradle.config.solidRootFilePath,
+      registry: cradle.gatewayProviderAuthorizationRegistry,
+      podBaseUrlResolver: cradle.aiConnectionsPodBaseUrlResolver,
+      transport: cradle.providerHttpTransport,
+      secretCellVaultFactory: cradle.config.secretCellCredentialVaultFactory,
+    })).singleton(),
+
     providerConnectService: asFunction((cradle: ApiContainerCradle) => {
       const { config } = cradle;
-      const credentialRepository = new PodConnectedCredentialRepository({
-        podAccess: cradle.ownerPodAccess,
-        podBaseUrlResolver: cradle.aiConnectionsPodBaseUrlResolver,
-      });
+      const credentialRepository = cradle.aiConnectionsCredentialRepository;
       const vault = credentialVaultForConfig(config);
       // AI Gateway Connect has no on/off switch: installing ai-connections
       // means Connect is available. Connect attempts are short-lived in-memory
       // state, so a process-random signing secret is sufficient by default.
       const signingSecret = config.aiGatewayConnectSigningSecret ?? randomBytes(32).toString('hex');
       const attempts = new InMemoryConnectAttemptStore();
-      const registry = createDefaultGatewayProviderRegistry({
-        products: providerProductsForDeployment(config.edition),
-      });
+      const registry = cradle.gatewayProviderAuthorizationRegistry;
       const adapterOptions = {
         attempts, credentialRepository, vault, deployment: config.edition, signingSecret,
         // Connect owns its official endpoints, form bodies and timeout signal;
@@ -337,6 +418,10 @@ export function registerCommonServices(
         },
       };
       const callbackReceiver = new LoopbackAuthorizationCallbackReceiver();
+      const installedPlan = cradle.installedChatGptPlan;
+      const installedBrowser = installedPlan?.authorization;
+      const browserIntegrations = config.edition === 'local'
+        ? createBrowserOAuthIntegrations(installedBrowser ? [installedBrowser.integration] : []) : [];
       const adapters = [
         ...registry.listProviders()
           .filter((provider) => provider.connect?.mode === 'browserAssistedApiKey')
@@ -350,9 +435,10 @@ export function registerCommonServices(
               return registry.requireOffering(provider.id, offeringId).consoleUrl;
             },
           })),
-        ...(config.edition === 'local' ? createBrowserOAuthIntegrations().map((integration) => new AuthorizationCodeConnectAdapter({
+        ...browserIntegrations.map((integration) => new AuthorizationCodeConnectAdapter({
           ...adapterOptions, integration, callbackReceiver,
-        })) : []),
+          ...(installedBrowser?.integration === integration ? { localSession: installedBrowser.localSession } : {}),
+        })),
         ...createProviderOAuthIntegrations().map((integration) => new DeviceCodeConnectAdapter({
           ...adapterOptions,
           integration,
@@ -361,11 +447,15 @@ export function registerCommonServices(
       return new ProviderConnectService({
         registry,
         adapters,
+        // Only profiles the program actually declares are installed. The OpenAI
+        // host session is not one of them: its token custody is the CLI's, not
+        // Xpod's, so no importer exists for that offering in any deployment.
         localSessionImporters: config.edition === 'local'
-          ? [OPENAI_CODEX_SESSION_IMPORT_PROFILE, KIMI_CODE_SESSION_IMPORT_PROFILE]
+          ? [KIMI_CODE_SESSION_IMPORT_PROFILE]
             .map((profile) => new FileSessionImportAdapter({ profile }))
           : [],
         credentialRepository,
+        executionHostCredentialPools: installedPlan ? [installedPlan.connection] : [],
         vault,
       });
     }).singleton(),
@@ -375,16 +465,9 @@ export function registerCommonServices(
     gatewayProviderRegistry: asFunction(({ config, platformGatewayConfiguration }: ApiContainerCradle) => {
       const registry = createDefaultGatewayProviderRegistry({
         products: providerProductsForDeployment(config.edition),
+        deploymentBaseUrls: config.aiGatewayProviderBaseUrls,
       });
       if (platformGatewayConfiguration) registerPlatformGatewayProvider(registry, platformGatewayConfiguration);
-      const openAiBaseUrl = config.aiGatewayProviderBaseUrls?.openai;
-      if (openAiBaseUrl) {
-        registry.register({
-          ...registry.requireProvider('openai'),
-          defaultBaseUrl: openAiBaseUrl,
-          safeBaseUrls: [openAiBaseUrl],
-        });
-      }
       void syncProviderRegistryFromModelsDev(registry, { url: config.aiGatewayModelsDevUrl })
         .catch((error: unknown) => {
           getLoggerFor('GatewayProviderRegistry').warn(`models.dev sync failed: ${(error as Error).message}`);
@@ -404,11 +487,7 @@ export function registerCommonServices(
     })).singleton(),
 
     gatewayCredentialStore: asFunction((cradle: ApiContainerCradle) => {
-      const { ownerPodAccess } = cradle;
-      const store = new PodConnectedCredentialRepository({
-        podAccess: ownerPodAccess,
-        podBaseUrlResolver: cradle.aiConnectionsPodBaseUrlResolver,
-      });
+      const store = cradle.aiConnectionsCredentialRepository;
       // Use-time OAuth renewal belongs to the shared credential lifecycle: inference only asks the
       // store for a usable session. Delegated lazily to the composed Connect service so the
       // container keeps no construction-time cycle, and the hook stays absent for stores that
@@ -495,16 +574,51 @@ export function registerCommonServices(
       const { config } = cradle;
       const gatewayProviderRegistry = cradle.gatewayProviderRegistry;
       const gatewayCredentialStore = cradle.gatewayCredentialStore;
+      const installedConnection = cradle.installedChatGptPlan?.connection;
+      const listCredentials = gatewayCredentialStore.listCredentials.bind(gatewayCredentialStore);
       const gatewayRuntimeRegistry = cradle.gatewayRuntimeRegistry;
       const gatewaySessionAffinityStore = cradle.gatewaySessionAffinityStore;
       const usageRepository = new UsageRepository(cradle.db);
+      // One verification of the sealed task grant serves both routing (which must
+      // refuse a declared offering before opening a credential) and dispatch.
+      const executionGrants = cradle.taskCredentialStore
+        ? createTaskExecutionGrantVerifier({
+          store: cradle.taskCredentialStore,
+          issuer: config.solidBaseUrl ?? config.publicUrl ?? '',
+          verifiesLocalExecution: input => cradle.aiConnectionInvocationKeyIssuer?.verifiesLocalExecution(input) === true,
+        })
+        : undefined;
       const router = new ModelRouter({
         registry: gatewayProviderRegistry,
         affinityStore: gatewaySessionAffinityStore,
-        credentials: gatewayCredentialStore.listCredentials.bind(gatewayCredentialStore),
+        credentials: installedConnection ? withExecutionHostCredentialLookup({
+          registry: gatewayProviderRegistry,
+          credentials: listCredentials,
+          resolve: installedConnection.resolve,
+          recognizes: installedConnection.recognizes,
+          async selectedModels(input, connection) {
+            const models = await cradle.aiConnectionsCredentialRepository.listSelectedOfferingModels({
+              webId: input.webId, auth: input.auth,
+              provider: connection.provider, offeringId: connection.offeringId,
+              connectionRef: connection.modelSelectionRef,
+            });
+            if (models.length === 0) return [];
+            const available = await connection.discoverModels(input.signal, { allowCached: true });
+            const availableIds = new Set(available.map((model) => model.id));
+            return models.filter((model) => availableIds.has(model.id)).map((model) => model.id);
+          },
+        }) : listCredentials,
         embeddingModelPolicy: cradle.embeddingModelPolicy,
         defaultProvider: cradle.platformGatewayConfiguration?.provider,
         defaultModel: cradle.platformGatewayConfiguration?.defaultModel,
+        ...(executionGrants ? {
+          dispatchEvidence: {
+            async verify({ webId, auth }) {
+              const proof = localExecutionProofInput(auth, webId);
+              return Boolean(proof && await executionGrants.verify(proof));
+            },
+          },
+        } : {}),
       });
       const cloudGatewayOrigin = resolveCloudModelsGatewayOrigin({
         edition: config.edition,
@@ -516,6 +630,8 @@ export function registerCommonServices(
         deployment: config.edition,
         registry: gatewayProviderRegistry,
         router,
+        workloadAdmission: config.edition === 'local' || config.redisUrl
+          ? gatewaySessionAffinityStore.workloadAdmission : undefined,
         credentials: gatewayCredentialStore,
         runtimes: gatewayRuntimeRegistry,
         vault: credentialVaultForConfig(config),
@@ -523,6 +639,9 @@ export function registerCommonServices(
           ? new CloudGatewayModelsClient({ cloudGatewayOrigin })
           : undefined,
         builtin: cradle.deploymentBuiltinConnection ?? undefined,
+        // Program-side dispatch evidence: revalidate the caller's own client
+        // credential against the grant this deployment sealed for the owner.
+        ...(executionGrants ? { executionGrants } : {}),
         usageRecorder: async ({ webId, apiKeyId, totalTokens }) => {
           const pod = await cradle.podLookupRepo?.findByWebId(webId);
           if (!pod) {
@@ -553,9 +672,8 @@ export function registerCommonServices(
         providerRegistry: cradle.gatewayProviderRegistry,
         adapters: [
           new UnsupportedQuotaAdapter(),
-          new CodexSubscriptionQuotaAdapter({ transport: cradle.providerHttpTransport }),
+          new DeclaredUsageQuotaAdapter({ providerRegistry: cradle.gatewayProviderRegistry, transport: cradle.providerHttpTransport }),
           new OpenAiQuotaAdapter(),
-          new ClaudeSubscriptionQuotaAdapter({ transport: cradle.providerHttpTransport }),
           new AnthropicQuotaAdapter(),
           new KimiCodeSubscriptionQuotaAdapter({ transport: cradle.providerHttpTransport }),
           new KimiQuotaAdapter({ transport: cradle.providerHttpTransport }),
@@ -567,7 +685,6 @@ export function registerCommonServices(
 
     providerModelsService: asFunction((cradle: ApiContainerCradle) => {
       const { config } = cradle;
-      const podAccess = cradle.ownerPodAccess;
       const registry = cradle.gatewayProviderRegistry;
       const safeBaseUrls = (provider: string): string[] => [
         ...registry.requireProvider(provider).safeBaseUrls,
@@ -575,14 +692,11 @@ export function registerCommonServices(
           offering.endpoints.map((endpoint) => endpoint.baseUrl)) ?? []),
       ];
       return new ProviderModelsService({
-        credentialRepository: new PodConnectedCredentialRepository({
-          podAccess,
-          podBaseUrlResolver: cradle.aiConnectionsPodBaseUrlResolver,
-        }),
+        credentialRepository: cradle.aiConnectionsCredentialRepository,
         vault: credentialVaultForConfig(config),
         providerRegistry: registry,
+        executionHostPool: cradle.installedChatGptPlan?.connection,
         adapters: [
-          new CodexSubscriptionModelsAdapter({ transport: cradle.providerHttpTransport }),
           new OpenAiCompatibleModelsAdapter({
             protocol: 'openai-models',
             registry,
@@ -721,8 +835,11 @@ export function registerCommonServices(
       });
     }).singleton(),
 
-    authMiddleware: asFunction(({ authenticator }: ApiContainerCradle) => {
-      return new AuthMiddleware({ authenticator });
+    authMiddleware: asFunction(({ authenticator, config }: ApiContainerCradle) => {
+      return new AuthMiddleware({
+        authenticator,
+        executionHost: config.edition === 'local' ? { proxySecret: config.gatewayAdminProxyAuthSecret } : undefined,
+      });
     }).singleton(),
 
     // Reconciler / Wake 运行态协调
@@ -733,17 +850,73 @@ export function registerCommonServices(
     }).singleton(),
 
     // ChatKit 存储与服务
-    chatKitStore: asFunction((cradle: ApiContainerCradle) => {
-      const { config, ownerPodAccess, serverGroupReconcilerService } = cradle;
-      return new PodChatKitStore({
-        podAccess: ownerPodAccess,
-        podBaseUrlResolver: cradle.aiConnectionsPodBaseUrlResolver,
-        serverGroupReconcilerService,
-        deployment: config.edition,
-        credentialSecretDecoder: createAiCredentialSecretDecoder({
-          vault: credentialVaultForConfig(config),
-        }),
+    chatKitStore: asFunction((cradle: ApiContainerCradle) => createChatKitStore(cradle)).singleton(),
+
+    managedDeviceTaskStore: asFunction((cradle: ApiContainerCradle) => {
+      const authority = cradle.config.managedRunPodAuthority;
+      return authority ? createChatKitStore(cradle, authority.resolveKnown) : undefined;
+    }).singleton(),
+
+    installedLocalRunExecution: asFunction((cradle: ApiContainerCradle) => {
+      const { config } = cradle;
+      if (config.edition !== 'local') return undefined;
+      if (config.localRunExecution) return config.localRunExecution;
+      const issuer = config.solidBaseUrl ?? config.publicUrl;
+      const { taskCredentialStore, aiConnectionInvocationKeyIssuer, managedDeviceTaskStore } = cradle;
+      if (!config.nodeId || !config.solidRootFilePath || !issuer || !taskCredentialStore || !aiConnectionInvocationKeyIssuer) return undefined;
+      const storageRoot = localPiStorageRoot(config.databaseUrl, config.solidRootFilePath);
+      if (!storageRoot) return undefined;
+      const authority = config.managedRunPodAuthority;
+      return createInstalledLocalPiExecution({
+        storageRoot, deviceId: config.nodeId,
+        // A managed installation reads and writes a confirmed Cloud Pod through its
+        // exact device-owned binding; a Local one uses the deployment resolver.
+        pod: managedDeviceTaskStore ?? cradle.chatKitStore,
+        resolvePod: authority?.resolveAdmission ?? cradle.aiConnectionsPodBaseUrlResolver,
+        ...(authority ? { recoveryPod: authority.resolveKnown, managedPairings: true } : {}),
+        // The installed workspace read tool asks this owner-bound transport for a
+        // fetch on every call; it never receives a stored token.
+        podAccess: cradle.ownerPodAccess,
+        grants: createTaskCredentialSource({ store: taskCredentialStore, issuer }),
+        invocationKeys: aiConnectionInvocationKeyIssuer,
+        gateway: {
+          canonicalBaseUrl: resolveAiConnectionsBaseUrl(config),
+          runtimeBaseUrl: resolveAiConnectionsRuntimeBaseUrl(config),
+        },
       });
+    }).singleton(),
+
+    installedAcpDevices: asFunction((cradle: ApiContainerCradle) => {
+      const { config, chatKitStore, taskAuthBindingService, aiConnectionsPodBaseUrlResolver, managedDeviceTaskStore } = cradle;
+      const { localAcpInstallation: installation, nodeId, solidRootFilePath, managedRunPodAuthority } = config;
+      if (config.edition !== 'local' || !installation || !nodeId || !solidRootFilePath) return undefined;
+      const root = localPiStorageRoot(config.databaseUrl, solidRootFilePath);
+      if (!root) return undefined;
+      const bindings = managedDeviceTaskStore && managedRunPodAuthority
+        ? createTaskAuthBindingService(cradle, managedDeviceTaskStore, managedRunPodAuthority.resolveKnown)
+        : taskAuthBindingService;
+      return new InstalledAcpDevices({
+        storageRoot: nativeAcpDeviceStorageRoot(root), deviceId: nodeId, installation,
+        pod: managedDeviceTaskStore ?? chatKitStore,
+        resolvePod: managedRunPodAuthority?.resolveAdmission ?? aiConnectionsPodBaseUrlResolver,
+        managedPairings: Boolean(managedRunPodAuthority),
+        ownsRemoteTaskScope: managedRunPodAuthority?.ownsRemoteScope,
+        authorizeScheduledTask: async (task, context) => Boolean(task.authBinding &&
+          await bindings.resolveRunContext(task.authBinding.id, context)),
+      });
+    }).singleton(),
+
+    /**
+     * One server-owned schedule selection over the installed Pi and ACP
+     * executors. The persisted runner reference picks the provider; each still
+     * proves its own current owner/Pod/device scope, pairing and exact grant.
+     */
+    installedTaskDevices: asFunction((cradle: ApiContainerCradle) => {
+      const { config, installedLocalRunExecution, installedAcpDevices } = cradle;
+      if (config.edition !== 'local' || !config.nodeId) return undefined;
+      const pi = config.localRunExecution?.schedule ?? installedLocalRunExecution?.schedule;
+      if (!pi && !installedAcpDevices) return undefined;
+      return new InstalledTaskDevices({ deviceId: config.nodeId, pi, acp: installedAcpDevices });
     }).singleton(),
 
     clientReconcilerCoordinator: asFunction(({ config }: ApiContainerCradle) => {
@@ -776,58 +949,28 @@ export function registerCommonServices(
       return new VercelAiProvider({ store: chatKitStore, aiGatewayService });
     }).singleton(),
 
-    runAuthContextRegistry: asFunction(() => {
-      return new RunAuthContextRegistry();
+    runAuthContextRegistry: asFunction(({ chatKitStore }: ApiContainerCradle) => {
+      return new RunAuthContextRegistry(context => chatKitStore.getPodBaseUrl(context));
     }).singleton(),
 
-    taskAuthBindingService: asFunction(({ chatKitStore, taskCredentialStore, config }: ApiContainerCradle) => {
-      const issuer = config.solidBaseUrl ?? config.publicUrl;
-      return new TaskAuthBindingService({
-        repository: chatKitStore,
-        // Unattended runs take their credential from the task layer; the Pod-stored credential
-        // stays the fallback until every binding names a grant.
-        ...(taskCredentialStore && issuer
-          ? { taskCredentials: createTaskCredentialSource({ store: taskCredentialStore, issuer }) }
-          : {}),
-      });
-    }).singleton(),
+    taskAuthBindingService: asFunction((cradle: ApiContainerCradle) => createTaskAuthBindingService(cradle)).singleton(),
 
     rdfEngine: asFunction(({ config }: ApiContainerCradle) => {
       return createApiRdfEngine(config);
     }).singleton(),
 
     runContextRetriever: asFunction((cradle: ApiContainerCradle) => {
-      const { rdfEngine, chatKitStore, embeddingService, ownerPodAccess } = cradle;
-      return createApiRunContextRetriever(rdfEngine, { chatKitStore, embeddingService,
+      const { rdfEngine, chatKitStore, embeddingService, ownerPodAccess, aiGatewayService } = cradle;
+      return createApiRunContextRetriever(rdfEngine, { chatKitStore, embeddingService, gateway: aiGatewayService,
         podAccess: ownerPodAccess, podBaseUrlResolver: podBaseUrlResolver(cradle) });
     }).singleton(),
 
-    rdfSearchIndexingService: asFunction(({ rdfEngine, chatKitStore, embeddingService }: ApiContainerCradle) => {
-      return createApiRdfSearchIndexingService(rdfEngine, { chatKitStore, embeddingService });
+    rdfSearchIndexingService: asFunction(({ rdfEngine, embeddingService }: ApiContainerCradle) => {
+      return createApiRdfSearchIndexingService(rdfEngine, { embeddingService });
     }).singleton(),
 
     rdfSearchReconciliationRepository: asFunction(({ db }: ApiContainerCradle) => {
       return new RdfSearchReconciliationRepository(db);
-    }).singleton(),
-
-    rdfSearchReconciliationWorker: asFunction(({
-      rdfSearchReconciliationRepository,
-      rdfSearchIndexingService,
-      runAuthContextRegistry,
-      chatKitStore,
-      rdfEngine,
-    }: ApiContainerCradle) => {
-      const logger = getLoggerFor('RdfSearchReconciliationWorker');
-      return new RdfSearchReconciliationWorker({
-        repository: rdfSearchReconciliationRepository,
-        indexingService: rdfSearchIndexingService,
-        contextRegistry: runAuthContextRegistry,
-        store: chatKitStore,
-        rdfEngine,
-        onError: (error, input) => {
-          logger.error(`Failed RDF search ${input.phase} for ${input.sourceUri ?? input.sourceKey ?? 'unknown source'}: ${error}`);
-        },
-      });
     }).singleton(),
 
     rdfStorageStatsService: asFunction(({ config, rdfEngine }: ApiContainerCradle) => {
@@ -838,8 +981,9 @@ export function registerCommonServices(
       });
     }).singleton(),
 
-    runExecutionBackend: asFunction(({ config, inngestRuntimeConfig, chatKitStore, taskAuthBindingService, runAuthContextRegistry, runContextRetriever, rdfSearchIndexingService, rdfSearchReconciliationRepository, aiConnectionInvocationKeyIssuer, ownerPodAccess }: ApiContainerCradle) => {
-      return new InngestRunExecutionBackend({
+    runExecutionBackend: asFunction((cradle: ApiContainerCradle) => {
+      const { config, inngestRuntimeConfig, runAuthContextRegistry, ownerPodAccess } = cradle;
+      return new InlineRunExecutionBackend({
         baseUrl: inngestRuntimeConfig?.baseUrl,
         eventKey: inngestRuntimeConfig?.eventKey,
         signingKey: inngestRuntimeConfig?.signingKey,
@@ -850,19 +994,10 @@ export function registerCommonServices(
         // durableDelivery made a durable spawned executor reject every callback
         // with 401 and stall Task Runs in queued.
         isDev: inngestRuntimeConfig?.enabled ? inngestRuntimeConfig.mode === 'spawn' : true,
-        durableDelivery: inngestRuntimeConfig?.durableDelivery ?? false,
-        store: chatKitStore,
-        contextRetriever: runContextRetriever,
-        aiConnectionInvocationKeyIssuer,
-        contextRecorder: (context) => runAuthContextRegistry.remember(context),
-        contextResolver: async (data) => {
-          const fallback = runAuthContextRegistry.resolve({ webId: data.webId });
-          if (data.authBindingId && fallback) {
-            return await taskAuthBindingService.resolveRunContext(data.authBindingId, fallback) ?? fallback;
-          }
-          return fallback;
-        },
-        runtimeDriver: new PiAgentRuntimeDriver({
+        // Explicit turns stream here. Scheduled tasks and indexing share the
+        // Inngest client without registering a whole-turn replay handler.
+        contextRecorder: context => runAuthContextRegistry.record(context),
+        runtimeDriver: new AgentRuntimeRegistry(new PiAgentRuntimeDriver({
           podWorkspaceMapping: config.solidBaseUrl && config.solidRootFilePath
             ? { baseUrl: config.solidBaseUrl, rootFilePath: config.solidRootFilePath }
             : undefined,
@@ -874,15 +1009,16 @@ export function registerCommonServices(
           },
           agentLoopIsolation: config.edition === 'cloud' ? 'sandboxed-process' : 'in-process',
           requireSandbox: config.edition === 'cloud',
-          rdfSearchIndexingService,
-          rdfSearchReconciliationRepository,
-        }),
+        })),
       });
     }).singleton(),
 
-    chatKitService: asFunction(({ chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer }: ApiContainerCradle) => {
+    chatKitService: asFunction(({ installedLocalRunExecution: localExecution, chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer }: ApiContainerCradle) => {
       return new ChatKitService({
         store: chatKitStore,
+        localHistory: localExecution?.chatHistory,
+        localStart: localExecution?.chatStart,
+        localTurn: localExecution?.chatTurn,
         aiProvider: chatKitAiProvider,
         enableAgentRuntime: true,
         runExecutionBackend,
@@ -892,29 +1028,72 @@ export function registerCommonServices(
       });
     }).singleton(),
 
-    taskService: asFunction(({ chatKitStore, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer }: ApiContainerCradle) => {
+    taskService: asFunction(({
+      config, chatKitStore, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer,
+      installedTaskDevices,
+    }: ApiContainerCradle) => {
       return new TaskService({
         store: chatKitStore,
         executionBackend: runExecutionBackend,
         contextRetriever: runContextRetriever,
+        bindExecutionDevice: installedTaskDevices?.bindTaskExecution,
+        resolveScheduledDevice: installedTaskDevices
+          ? installedTaskDevices.resolveScheduledDevice.bind(installedTaskDevices)
+          : config.localRunExecution?.resolveScheduledDevice,
         aiConnectionInvocationKeyIssuer,
         requireAiConnectionsInvocationKeyIssuer: true,
+        ...(config.edition === 'cloud' && { acceptsScheduledTask: task => taskExecutionDevice(task) === undefined }),
       });
     }).singleton(),
 
-    inngestTaskScheduler: asFunction(({ runExecutionBackend, taskService, taskAuthBindingService, inngestRuntimeConfig, runAuthContextRegistry }: ApiContainerCradle) => {
+    /**
+     * The Task service used when the caller selected an installed device.
+     *
+     * A managed installation writes through its confirmed Cloud Pod store; a
+     * Local one writes through the deployment store. Both bind and schedule
+     * through the same server-owned provider selection, so Pi and ACP share one
+     * path and neither can act on the other's assignment.
+     */
+    managedDeviceTaskService: asFunction(({
+      installedTaskDevices, managedDeviceTaskStore, chatKitStore, runExecutionBackend,
+    }: ApiContainerCradle) => {
+      if (!installedTaskDevices) return undefined;
+      const store = managedDeviceTaskStore ?? chatKitStore;
+      return new TaskService({
+        store, executionBackend: runExecutionBackend,
+        bindExecutionDevice: installedTaskDevices.bindTaskExecution,
+        verifyTaskExecutionBinding: installedTaskDevices.verifyTaskExecutionBinding,
+        resolveScheduledDevice: installedTaskDevices.resolveScheduledDevice.bind(installedTaskDevices),
+        // Only a paired Cloud Pod needs the assignment index to read its own
+        // managed Tasks. A Local Pod keeps the existing deployment scheduler.
+        ...(managedDeviceTaskStore && {
+          listScheduledTasks: (options, context) => installedTaskDevices.managedTasks(managedDeviceTaskStore, options, context),
+          acceptsScheduledTask: (task, context) => installedTaskDevices.acceptsManagedTask(task, context),
+        }),
+      });
+    }).singleton(),
+
+    inngestTaskScheduler: asFunction((cradle: ApiContainerCradle) => {
+      const { runExecutionBackend, taskService, taskAuthBindingService, inngestRuntimeConfig, runAuthContextRegistry,
+        installedTaskDevices, managedDeviceTaskService, managedDeviceTaskStore } = cradle;
       return new InngestTaskScheduler({
         backend: runExecutionBackend,
         taskService,
         getContexts: () => runAuthContextRegistry.list(),
-        recordContext: (context) => runAuthContextRegistry.remember(context),
-        resolveContext: async (data) => {
-          const fallback = runAuthContextRegistry.resolve({ webId: data.webId });
-          if (data.authBindingId && fallback) {
-            return await taskAuthBindingService.resolveRunContext(data.authBindingId, fallback) ?? fallback;
-          }
-          return fallback;
-        },
+        recordContext: context => runAuthContextRegistry.record(context),
+        readStagedEvent: installedTaskDevices?.readStagedEvent.bind(installedTaskDevices),
+        managedTasks: installedTaskDevices && managedDeviceTaskStore && managedDeviceTaskService ? {
+          service: managedDeviceTaskService,
+          contexts: () => installedTaskDevices.managedScheduleContexts(),
+          identifyEvent: async (context, deviceId) => {
+            const scoped = await installedTaskDevices.managedTaskContext(context, deviceId);
+            const auth = scoped?.auth as AuthContext | undefined;
+            return auth?.type === 'solid' && auth.authorizedPodUrl
+              ? { webId: auth.webId, podIri: auth.authorizedPodUrl } : undefined;
+          },
+          resolveEvent: data => installedTaskDevices.managedTaskContextFor(data),
+        } : undefined,
+        resolveContext: queuedRunContextResolver(runAuthContextRegistry, taskAuthBindingService, podBaseUrlResolver(cradle, 'unique')),
         durableDelivery: inngestRuntimeConfig?.durableDelivery ?? false,
         executeInline: true,
       });
@@ -931,15 +1110,16 @@ export function registerCommonServices(
       });
     }).singleton(),
 
-    embeddingService: asFunction(({ providerRegistry, embeddingModelPolicy }: ApiContainerCradle) => {
-      return new EmbeddingServiceImpl(providerRegistry, { policy: embeddingModelPolicy });
+    embeddingService: asFunction(({ providerRegistry, embeddingModelPolicy, providerHttpTransport }: ApiContainerCradle) => {
+      return new EmbeddingServiceImpl(providerRegistry, { policy: embeddingModelPolicy, transport: providerHttpTransport });
     }).singleton(),
 
-    vectorService: asFunction(({ chatKitStore, embeddingService }: ApiContainerCradle) => {
+    vectorService: asFunction(({ embeddingService, aiGatewayService }: ApiContainerCradle) => {
+      if (!aiGatewayService) throw new Error('Vector service requires the AI Gateway');
       return new VectorService({
         cssBaseUrl: resolveCssServiceBaseUrl(),
-        store: chatKitStore,
         embeddingService,
+        gateway: aiGatewayService,
       });
     }).singleton(),
 

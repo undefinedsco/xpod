@@ -26,6 +26,7 @@
     "@solid/community-server": "catalog:api-producer",
     "@types/node": "^22",
     "@types/semver": "catalog:api-producer",
+    "@types/yauzl": "catalog:api-producer",
     "@undefineds.co/ai-connections-runtime": "workspace:*",
     "@undefineds.co/drizzle-solid": "catalog:api-producer",
     "@undefineds.co/models": "catalog:api-producer",
@@ -63,9 +64,8 @@
     "@comunica/actor-query-result-serialize-stats": "catalog:api-producer",
     "@comunica/query-sparql-solid": "catalog:api-producer",
     "@electric-sql/pglite": "catalog:api-producer",
+    "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.7.0",
-    "@zed-industries/claude-code-acp": "^0.16.1",
-    "@zed-industries/codex-acp": "^0.9.2",
     "awilix": "catalog:api-producer",
     "ws": "8.21.1"
   }

@@ -2,6 +2,7 @@ import { useContext, useRef, type KeyboardEvent, type MutableRefObject, type Rea
 import { Avatar, AvatarFallback, AvatarImage, InlineNotice, StatusDot, cn } from '@undefineds.co/shared-ui'
 import { WorkspaceLayoutContext } from '@undefineds.co/extension-sdk/react'
 import { XPOD_AVATAR, getProviderAvatar, getProviderAvatarBackground } from './provider-visuals'
+import { groupCustomConnections } from './custom-provider-groups'
 import type { AiConnectionsController, AiProviderDefinition } from './controller'
 import {
   AI_CONNECTIONS_PINNED_SECTIONS,
@@ -32,8 +33,13 @@ export function AiConnectionsList({ controller }: { controller: AiConnectionsCon
     : PROVIDERS
   const providerItems = visibleProviders.reduce<ProviderListItem[]>((items, provider) => {
     if (provider.id !== 'custom') return [...items, { ...provider }]
-    const credentials = providerProducts.custom?.credentials ?? []
-    return [...items, ...credentials.map((credential) => ({ ...provider, name: credential.label || provider.name, credentialId: credential.id }))]
+    const groups = groupCustomConnections(providerProducts.custom?.credentials ?? [])
+    return [...items, ...groups.map((group) => ({
+      ...provider,
+      name: group.name,
+      credentialId: group.representativeCredentialId,
+      credentialIds: group.credentialIds,
+    }))]
   }, [])
   const providers = searchQuery
     ? providerItems.filter((provider) => providerDisplayName(provider, providerProducts).toLocaleLowerCase().includes(searchQuery))
@@ -47,7 +53,7 @@ export function AiConnectionsList({ controller }: { controller: AiConnectionsCon
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
   const selectedIndex = items.findIndex((item) => item.kind === 'section'
     ? selectedSection === item.id
-    : selectedSection === 'provider' && item.provider.id === selectedProvider && item.provider.credentialId === selectedCredentialId)
+    : selectedSection === 'provider' && item.provider.id === selectedProvider && providerItemSelected(item.provider, selectedCredentialId))
 
   const activate = (item: WorkspaceListItem) => {
     if (item.kind === 'section') controller.selectSection(item.id)
@@ -89,7 +95,7 @@ export function AiConnectionsList({ controller }: { controller: AiConnectionsCon
           const index = items.findIndex((item) => item.kind === 'provider'
             && item.provider.id === provider.id
             && item.provider.credentialId === provider.credentialId)
-          const selected = selectedSection === 'provider' && selectedProvider === provider.id && provider.credentialId === selectedCredentialId
+          const selected = selectedSection === 'provider' && selectedProvider === provider.id && providerItemSelected(provider, selectedCredentialId)
           const state = providerStates[provider.id] ?? 'loading'
           return (
             <WorkspaceOption
@@ -260,7 +266,13 @@ function providerDisplayName(
   return provider.name || products[provider.id]?.name || provider.id
 }
 
-type ProviderListItem = AiProviderDefinition & { credentialId?: string }
+type ProviderListItem = AiProviderDefinition & { credentialId?: string; credentialIds?: string[] }
+
+/** A group is selected whichever of its connections the controller currently names. */
+function providerItemSelected(item: ProviderListItem, selectedCredentialId: string | undefined): boolean {
+  if (!item.credentialIds) return item.credentialId === selectedCredentialId
+  return selectedCredentialId !== undefined && item.credentialIds.includes(selectedCredentialId)
+}
 
 type WorkspaceListItem =
   | { kind: 'section'; id: AiConnectionsPinnedSection; label: string }

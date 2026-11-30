@@ -123,12 +123,12 @@ E2 与 E3 分别达到可激活状态即可分别启用。
 
 | 路径 | 所有权职责 |
 | --- | --- |
-| `src/api/runs/AgentRuntimeRegistry.ts`（拟建） | 单一执行器注册/发现及其 UI 目录投影，独立于 `/v1/models`；注册 AGY/Claude 描述，不建第二张品牌目录。Claude ACP 注册仅在审查过的适配器和真实合同下启用 |
+| [AgentRuntimeRegistry](../src/api/runs/AgentRuntimeRegistry.ts) | 单一执行器注册/发现及其 UI 目录投影，独立于 `/v1/models`；注册 AGY/Claude 描述，不建第二张品牌目录。Claude ACP 注册仅在审查过的适配器和真实合同下启用 |
 | `src/api/chatkit/runtime/AcpRunner.ts`、`AcpAgentRuntime.ts` | 复用 stdio 传输及回合处理，补齐协商、权限和生命周期；生产适配以 `tests/helpers/AcpRunExecutionBackend.ts` 为现状参考，补上取消和续跑语义 |
-| `src/api/runs/AgentProcessSupervisor.ts`（拟建） | 以操作系统沙箱（macOS Seatbelt、Linux Landlock/bubblewrap、容器挂载）启动整个进程树；固定可执行文件与版本，管理参数、环境、工作区和原生会话写入范围，限制输出并回收子进程组 |
-| `src/api/runs/AgentPermissionBridge.ts`（拟建） | 官方权限请求与 Xpod 审批的交集、`waiting_input`、拒绝/超时、禁止 tool replay |
+| [AgentProcessSupervisor](../src/api/runs/AgentProcessSupervisor.ts) | 以操作系统沙箱（macOS Seatbelt、Linux Landlock/bubblewrap、容器挂载）启动整个进程树；固定可执行文件与版本，管理参数、环境、工作区和原生会话写入范围，限制输出并回收子进程组 |
+| [AgentPermissionBridge](../src/api/runs/AgentPermissionBridge.ts) | 官方权限请求与 Xpod 审批的交集、`waiting_input`、拒绝/超时、禁止 tool replay |
 | `packages/tasks/src/`、`ui/src/extensions/` 中的任务宿主适配 | 模型用途与执行器分离的共享视图/host 适配；实施前按已有 slots 确定具体文件，不在 API 包内放 UI |
-| `tests/api/runs/agent-runtime-contract.test.ts`、`agy-acp-driver.test.ts`、`claude-acp.test.ts`、`agent-process-lifecycle.test.ts`、`agent-permission-bridge.test.ts` | 统一合同、AGY 协商、Claude 认证/计费边界、进程清理、权限交集和未知状态；夹具放 `.test-data/pi-agent-spec/`，不放真实 token 或用户文件 |
+| [执行器注册](../tests/api/runs/AgentRuntimeRegistry.test.ts)、[AGY 能力](../tests/api/runs/AgyAcpCapability.test.ts)、[Claude 能力](../tests/api/runs/ClaudeAcpCapability.test.ts)、[进程监督](../tests/api/runs/AgentProcessSupervisor.test.ts)、[设备执行与权限](../tests/integration/InstalledAcpDevice.integration.test.ts) | 统一合同、AGY 协商、Claude 认证/计费边界、进程清理、权限交集和未知状态；夹具放 `.test-data/pi-agent-spec/`，不放真实 token 或用户文件 |
 
 外部 Agent 的真实模式验收由父级执行或复核，不能由 worker 自报代替。
 

@@ -238,6 +238,7 @@ export function credentialCarriers(
       ...(storeProducts[provider]?.credentials ?? []),
       ...(overlayProducts[provider]?.credentials ?? []),
     ]) {
+      if (credential.custody === 'execution-host') continue
       const id = credentialResource.buildId({ id: credential.id })
       const current = byId.get(id)
       // Each persisted mutation advances the version; a later store echo can supersede it.
@@ -249,8 +250,8 @@ export function credentialCarriers(
 }
 
 /**
- * The provider products the page renders, with every credential list rebuilt
- * from the live rows.
+ * The provider products the page renders. The live table owns Pod credentials
+ * and host-owned rows come from the scoped Gateway summary.
  *
  * `carriers` only enriches: which credentials exist, and every field the
  * descriptor declares, come from the rows.
@@ -265,9 +266,14 @@ export function withLiveCredentials(
   for (const provider of AI_CONNECTIONS_PROVIDERS) {
     const product = products[provider]
     if (!product) continue
+    const hosted = product.credentials.filter((credential) => credential.custody === 'execution-host')
+    const ids = new Set(hosted.map((credential) => credential.id))
     live[provider] = {
       ...product,
-      credentials: credentialSummariesForProvider(provider, rows, carriers[provider] ?? []),
+      credentials: [
+        ...credentialSummariesForProvider(provider, rows, carriers[provider] ?? []).filter((credential) => !ids.has(credential.id)),
+        ...hosted,
+      ],
     }
   }
   // Providers outside the catalog keep whatever the store reported: the page

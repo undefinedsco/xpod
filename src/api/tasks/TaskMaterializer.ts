@@ -1,10 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import { withTaskResumeStage } from './TaskResumeDiagnostics';
 import type { TaskFailureStage, TaskRunFailureDiagnostic } from './TaskRunFailureDiagnostic';
 import { monitorRunCancellation } from '../runs/RunCancellation';
 import { getLoggerFor } from 'global-logger-factory';
 import { persistRunApproval, updateRunApprovalSession } from '../runs/RunApproval';
 import { RunStateCenter } from '../runs/RunStateCenter';
+import type { ScheduledLocalRunTransport } from '../runs/LocalRunDelivery';
+import { scheduledLocalRunIdentity, type ScheduledLocalRunReference } from '../runs/ScheduledLocalRun';
 import { nextCronOccurrence } from './cron';
+import { formatTaskInput } from './TaskInput';
 import type { ChatKitStore, StoreContext } from '../chatkit/store';
 import type {
   ThreadItem,
@@ -19,7 +23,7 @@ import {
   nowTimestamp,
   toThreadRef,
 } from '../chatkit/types';
-import { InngestRunExecutionBackend } from '../runs/InngestRunExecutionBackend';
+import { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBackend';
 import type {
   RunContextRetriever,
   RunConversationMessage,
@@ -36,6 +40,7 @@ import {
   type RunStore,
 } from '../runs/store';
 import {
+  parseRunnerReference,
   withInvocationAiConnections,
   type AgentRuntimeConfig,
   type RunnerProtocol,
@@ -43,7 +48,8 @@ import {
 } from '../runs/AgentRuntimeTypes';
 import { isWorkspaceRef } from '../workspace/types';
 import { TaskStatus, TaskTriggerKind } from './schema';
-import type { TaskRecordData } from './store';
+import type { TaskRecordData, TaskStore } from './store';
+import { taskExecutionDevice } from './store';
 import type { AiConnectionsInvocationKeyIssuer } from '../ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
 
 interface TaskExecutionDiagnostic {
@@ -57,33 +63,252 @@ export interface MaterializedTaskRun {
   assistant?: ThreadItem;
 }
 
+export interface ManualTaskRunInvocation {
+  id: string;
+  at: number;
+}
+
+type ScheduledTaskTrigger =
+  | { schedule: 'cron' | 'interval'; scheduledFor: number }
+  | {
+    schedule: 'event';
+    eventName: string;
+    payload?: Record<string, unknown>;
+    hasPayload?: boolean;
+    occurrence?: { id: string; at: number };
+  };
+
 export interface TaskMaterializerOptions<TContext = StoreContext> {
-  store: ChatKitStore<TContext> & RunStore<TContext>;
+  store: ChatKitStore<TContext> & RunStore<TContext> & Pick<TaskStore<TContext>, 'loadTask' | 'loadCommittedTask' | 'claimScheduledTaskOccurrence' | 'advanceScheduledTaskOccurrence' | 'recordRecurringTaskRunTime'>;
   executionBackend?: RunExecutionBackend;
   executeRuns?: boolean;
   contextRetriever?: RunContextRetriever<TContext>;
   aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   requireAiConnectionsInvocationKeyIssuer?: boolean;
+  /** Resolve the registered local target even while it is offline. Only legacy tasks have no binding. */
+  resolveScheduledDevice?(task: TaskRecordData, context: TContext):
+    Promise<{ deviceId: string; deliver: ScheduledLocalRunTransport } | undefined>;
 }
 
 export class TaskMaterializer<TContext = StoreContext> {
-  private readonly store: ChatKitStore<TContext> & RunStore<TContext>;
+  private readonly store: ChatKitStore<TContext> & RunStore<TContext> & Pick<TaskStore<TContext>, 'loadTask' | 'loadCommittedTask' | 'claimScheduledTaskOccurrence' | 'advanceScheduledTaskOccurrence' | 'recordRecurringTaskRunTime'>;
   private readonly executionBackend: RunExecutionBackend;
   private readonly executeRuns: boolean;
   private readonly continuation: RunStateCenter<TContext>;
   private readonly contextRetriever?: RunContextRetriever<TContext>;
   private readonly aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   private readonly requireAiConnectionsInvocationKeyIssuer: boolean;
+  private readonly resolveScheduledDevice?: TaskMaterializerOptions<TContext>['resolveScheduledDevice'];
 
   public constructor(options: TaskMaterializerOptions<TContext>) {
     this.store = options.store;
-    this.executionBackend = options.executionBackend ?? new InngestRunExecutionBackend();
+    this.executionBackend = options.executionBackend ?? new InlineRunExecutionBackend();
     this.executeRuns = options.executeRuns ?? true;
     this.continuation = new RunStateCenter({ store: options.store, enableAgentRuntime: true,
       executionBackend: this.executionBackend, contextRetriever: options.contextRetriever });
     this.contextRetriever = options.contextRetriever;
     this.aiConnectionInvocationKeyIssuer = options.aiConnectionInvocationKeyIssuer;
     this.requireAiConnectionsInvocationKeyIssuer = options.requireAiConnectionsInvocationKeyIssuer ?? false;
+    this.resolveScheduledDevice = options.resolveScheduledDevice;
+  }
+
+  public async materializeScheduled(input: {
+    task: TaskRecordData;
+    context: TContext;
+  } & ScheduledTaskTrigger): Promise<MaterializedTaskRun> {
+    const { context } = input;
+    // The caller's snapshot may predate a committed device assignment or a
+    // schedule edit. Admission always follows the exact current Task, so a
+    // stale copy can neither start the legacy driver nor deliver another
+    // occurrence under authority the Task no longer has.
+    const task = await this.readCurrentTask(input.task, context);
+    this.assertCurrentSchedule(task, input);
+    const device = this.executeRuns ? await this.resolveScheduledDevice?.(task, context) : undefined;
+    if (!device) {
+      // An assigned Task may only run on its own device. Falling back to the
+      // in-process runner would execute it on whichever host scheduled it,
+      // bypassing the assignment the API recorded.
+      if (parseRunnerReference(task.runner)?.protocol === 'acp' || taskExecutionDevice(task) !== undefined) {
+        throw new Error('A scheduled assigned task requires its registered execution device');
+      }
+      if (input.schedule === 'event' && input.hasPayload !== undefined) {
+        throw new Error('Referenced task event requires a registered execution device');
+      }
+    }
+    let claimedRunId: string | undefined;
+    if (this.executeRuns && input.schedule !== 'event' && this.store.claimScheduledTaskOccurrence) {
+      const owner = device ? { kind: 'device' as const, deviceId: device.deviceId } : { kind: 'legacy' as const };
+      const claim = await this.store.claimScheduledTaskOccurrence({
+        taskId: task.id, schedule: input.schedule, scheduledFor: input.scheduledFor, owner,
+        legacyAcpRunner: device && taskExecutionDevice(task) === undefined && parseRunnerReference(task.runner)?.protocol === 'acp'
+          ? task.runner : undefined,
+      }, context);
+      if (claim.status === 'refused') throw new Error('Scheduled Run occurrence claim was refused');
+      if (owner.kind === 'legacy' && claim.owner.kind === 'legacy' &&
+          this.store.createQueuedRunIfAbsent && this.store.claimRun && this.store.startClaimedRun) {
+        return this.materializeClaimedLegacyRun(task, input, claim.runId, context);
+      }
+      if (claim.status === 'existing' && (owner.kind !== 'device' || claim.owner.kind !== 'device' ||
+          claim.owner.deviceId !== owner.deviceId)) {
+        const run = this.store.loadCommittedRun
+          ? await this.store.loadCommittedRun(claim.runId, context)
+          : await this.store.loadRun(claim.runId, context);
+        return { task, run };
+      }
+      claimedRunId = claim.runId;
+    }
+    if (!device) {
+      const trigger = input.schedule === 'event'
+        ? { kind: 'event' as const, eventName: input.eventName, payload: input.payload }
+        : { kind: input.schedule, scheduledFor: input.scheduledFor };
+      return this.materialize({ task, context, trigger }, claimedRunId);
+    }
+    const base = { kind: 'scheduled-task' as const, taskId: task.id, targetDeviceId: device.deviceId };
+    let reference: ScheduledLocalRunReference;
+    if (input.schedule === 'event') {
+      if (!input.occurrence) throw new Error('Local event execution requires a stable event occurrence');
+      reference = {
+        ...base, schedule: 'event', scheduledFor: input.occurrence.at, eventId: input.occurrence.id,
+        eventName: input.eventName, hasPayload: input.hasPayload ?? (input.payload !== undefined),
+      };
+    } else {
+      reference = { ...base, schedule: input.schedule, scheduledFor: input.scheduledFor };
+    }
+    return this.materializeOnDevice(task, context, device.deliver, reference);
+  }
+
+  private async materializeClaimedLegacyRun(
+    task: TaskRecordData,
+    occurrence: Extract<ScheduledTaskTrigger, { schedule: 'cron' | 'interval' }>,
+    runId: string,
+    context: TContext,
+  ): Promise<MaterializedTaskRun> {
+    const { createQueuedRunIfAbsent, claimRun, startClaimedRun } = this.store;
+    if (!createQueuedRunIfAbsent || !claimRun || !startClaimedRun) throw new Error('Scheduled Run recovery requires atomic Pod storage');
+    const threadRef = this.threadRefFromTask(task);
+    const thread = await this.ensureThread(task, context);
+    const prompt = formatTaskInput(task.prompt);
+    const draft = await this.createUserMessage(threadRef, task, context, prompt);
+    const trigger = { kind: occurrence.schedule, scheduledFor: occurrence.scheduledFor };
+    await createQueuedRunIfAbsent.call(this.store, this.buildRun(task, prompt, draft, trigger, runId), context);
+    const readRun = () => this.store.loadCommittedRun ? this.store.loadCommittedRun(runId, context) : this.store.loadRun(runId, context);
+    const reserved = await readRun();
+    const storedTrigger = reserved.metadata?.trigger;
+    if (reserved.task !== task.id || !storedTrigger || typeof storedTrigger !== 'object' ||
+        !('kind' in storedTrigger) || storedTrigger.kind !== trigger.kind ||
+        !('scheduledFor' in storedTrigger) || storedTrigger.scheduledFor !== trigger.scheduledFor) {
+      throw new Error('Persisted Run does not belong to this scheduled Task occurrence');
+    }
+    if (reserved.status !== RunStatus.QUEUED || reserved.startedAt !== undefined || reserved.cancelRequestedAt !== undefined) {
+      await this.advanceSchedule(task, context, occurrence.schedule, occurrence.scheduledFor);
+      return { task, run: reserved };
+    }
+    const leaseOwner = randomUUID();
+    const now = nowTimestamp();
+    const leased = await claimRun.call(this.store, { runId, leaseOwner, now, leaseExpiresAt: now + 60 }, context);
+    if (!leased) return { task, run: await readRun() };
+    const userId = leased.metadata?.userMessageId;
+    if (typeof userId !== 'string' || typeof leased.prompt !== 'string') throw new Error('Scheduled Run is missing its prepared user message');
+    let userMessage: UserMessageItem;
+    try {
+      const item = await this.store.loadItem(threadRef, userId, context);
+      if (item.type !== 'user_message') throw new Error('Prepared Task item is not a user message');
+      userMessage = item;
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== `Item not found: ${userId}`) throw error;
+      userMessage = { ...draft, id: userId, created_at: leased.createdAt, content: [{ type: 'input_text', text: leased.prompt }] };
+      await this.store.addThreadItem(threadRef, userMessage, context);
+    }
+    const executionContext = await this.withInvocationAiConnections(context);
+    const started = await startClaimedRun.call(this.store, { runId, leaseOwner, now: nowTimestamp() }, context);
+    if (!started) return { task, run: await readRun() };
+
+    const diagnostic: TaskExecutionDiagnostic = { stage: 'prepare_execution' };
+    try {
+      const steps = await this.store.loadRunSteps(runId, context);
+      if (!steps.some(step => step.type === RunStepType.CREATED)) await this.recordRunCreated(started, task, trigger, context);
+      await this.recordRunStarted(started, executionContext, diagnostic);
+      await this.advanceSchedule(task, context, occurrence.schedule, occurrence.scheduledFor);
+      const assistant = await this.executeRun({ task, thread, run: started, userMessage, context: executionContext, diagnostic, alreadyStarted: true });
+      return { task, run: started, assistant };
+    } catch (error) {
+      await this.finishRun(started, RunStatus.FAILED, executionContext, String(error));
+      throw error;
+    }
+  }
+
+  /** Admission reads the exact committed Task; the scheduler snapshot is only a lookup key. */
+  private async readCurrentTask(task: TaskRecordData, context: TContext): Promise<TaskRecordData> {
+    const current = this.store.loadCommittedTask
+      ? await this.store.loadCommittedTask(task.id, context)
+      : await this.store.loadTask(task.id, context);
+    if (current.id !== task.id) throw new Error('Scheduled Task read returned another Task');
+    return current;
+  }
+
+  /**
+   * A occurrence is executable only while the current Task still carries that
+   * schedule. Paused, revoked or re-pointed Tasks fail closed instead of
+   * falling through to the legacy in-process driver.
+   */
+  private assertCurrentSchedule(task: TaskRecordData, input: ScheduledTaskTrigger): void {
+    if (task.status !== TaskStatus.ACTIVE) {
+      throw new Error(`Task ${task.id} is not active`);
+    }
+    if (task.authBinding !== undefined && task.authBinding.status !== 'active') {
+      throw new Error('Scheduled task credential is unavailable');
+    }
+    if (task.triggerKind !== input.schedule) {
+      throw new Error('Scheduled Run is not the current due occurrence');
+    }
+    if (input.schedule === 'event') {
+      if (task.eventName !== input.eventName) {
+        throw new Error('Scheduled Run is not the current due occurrence');
+      }
+      return;
+    }
+    if (task.nextRunAt !== input.scheduledFor) {
+      throw new Error('Scheduled Run is not the current due occurrence');
+    }
+  }
+
+  public async materializeManual(task: TaskRecordData, context: TContext, invocation?: ManualTaskRunInvocation): Promise<MaterializedTaskRun> {
+    const device = this.executeRuns ? await this.resolveScheduledDevice?.(task, context) : undefined;
+    if (!device) {
+      if (this.executeRuns && parseRunnerReference(task.runner)?.protocol === 'acp') {
+        throw new Error('ACP 任务需要已绑定的执行设备');
+      }
+      // A manually started Task with a recorded assignment must not fall back to
+      // the legacy in-process runner: that would execute on whichever host
+      // served the request instead of the approved device.
+      if (taskExecutionDevice(task) !== undefined) {
+        throw new Error('An assigned task requires its registered execution device');
+      }
+      return this.materialize({ task, context, trigger: { kind: 'manual' }, background: true });
+    }
+    return this.materializeOnDevice(task, context, device.deliver, {
+      kind: 'scheduled-task', schedule: 'manual', taskId: task.id, targetDeviceId: device.deviceId,
+      invocationId: invocation?.id ?? randomUUID(), scheduledFor: invocation?.at ?? nowTimestamp(),
+    });
+  }
+
+  private async materializeOnDevice(task: TaskRecordData, context: TContext, deliver: ScheduledLocalRunTransport,
+    reference: ScheduledLocalRunReference): Promise<MaterializedTaskRun> {
+    const { scheduledFor } = reference;
+    const expected = scheduledLocalRunIdentity(reference);
+    const receipt = await deliver(reference);
+    if (receipt.requestId !== expected.requestId || receipt.runId !== expected.runId ||
+        receipt.targetDeviceId !== reference.targetDeviceId || !receipt.attemptId.trim() ||
+        receipt.projection.createdAt !== scheduledFor) {
+      throw new Error('Execution device returned a receipt for another scheduled Run');
+    }
+    if (reference.schedule !== 'manual' || scheduledFor > (task.lastRunAt ?? -1)) {
+      await this.advanceSchedule(task, context, reference.schedule, scheduledFor);
+    }
+    const run: RunRecordData = {
+      ...receipt.projection, id: receipt.runId, task: task.id, status: RunStatus.QUEUED, updatedAt: scheduledFor,
+    };
+    return { task, run };
   }
 
   public async materialize(input: {
@@ -97,7 +322,7 @@ export class TaskMaterializer<TContext = StoreContext> {
       eventName?: string;
       payload?: Record<string, unknown>;
     };
-  }): Promise<MaterializedTaskRun> {
+  }, claimedRunId?: string): Promise<MaterializedTaskRun> {
     const { task, context, trigger } = input;
     if (task.status !== TaskStatus.ACTIVE && !(trigger.kind === 'manual' && task.status === TaskStatus.BLOCKED)) {
       throw new Error(`Task ${task.id} is not active`);
@@ -106,25 +331,12 @@ export class TaskMaterializer<TContext = StoreContext> {
 
     const threadRef = this.threadRefFromTask(task);
     const thread = await this.ensureThread(task, context);
-    const prompt = this.buildPrompt(task, trigger);
+    const prompt = formatTaskInput(task.prompt, trigger.kind === 'event' ? trigger.payload : undefined);
     const userMessage = await this.createUserMessage(threadRef, task, context, prompt);
     await this.store.addThreadItem(threadRef, userMessage, context);
 
-    const run = await this.createRun(task, prompt, userMessage, context, trigger);
-    task.lastRunAt = trigger.scheduledFor ?? nowTimestamp();
-    task.updatedAt = nowTimestamp();
-
-    if (task.triggerKind === TaskTriggerKind.ONCE) {
-      task.nextRunAt = undefined;
-    } else if (trigger.kind !== 'manual' && task.triggerKind === TaskTriggerKind.INTERVAL) {
-      task.nextRunAt = this.computeNextIntervalRunAt(task, task.lastRunAt);
-    } else if (trigger.kind !== 'manual' && task.triggerKind === TaskTriggerKind.CRON) {
-      task.nextRunAt = this.computeNextCronRunAt(task, task.lastRunAt);
-    }
-
-    if (this.hasSaveTask(this.store)) {
-      await this.store.saveTask(task, context);
-    }
+    const run = await this.createRun(task, prompt, userMessage, context, trigger, claimedRunId);
+    await this.advanceSchedule(task, context, trigger.kind, trigger.scheduledFor);
 
     if (this.executeRuns) {
       const diagnostic: TaskExecutionDiagnostic = { stage: 'prepare_execution' };
@@ -164,6 +376,37 @@ export class TaskMaterializer<TContext = StoreContext> {
     }
 
     return { task, run };
+  }
+
+  private async advanceSchedule(task: TaskRecordData, context: TContext, kind: string, scheduledFor?: number): Promise<void> {
+    if (this.store.advanceScheduledTaskOccurrence && scheduledFor !== undefined &&
+        (kind === 'interval' || kind === 'cron')) {
+      const schedule = kind === 'interval'
+        ? { schedule: 'interval' as const, intervalSeconds: task.intervalSeconds ?? 0 }
+        : { schedule: 'cron' as const, cron: task.cron ?? '' };
+      const nextRunAt = kind === 'interval' ? this.computeNextIntervalRunAt(task, scheduledFor)
+        : this.computeNextCronRunAt(task, scheduledFor);
+      if (nextRunAt === undefined) throw new Error('Recurring Task has no next occurrence');
+      await this.store.advanceScheduledTaskOccurrence({ taskId: task.id, scheduledFor, nextRunAt, ...schedule }, context);
+      Object.assign(task, await this.readCurrentTask(task, context));
+      return;
+    }
+    if (this.store.recordRecurringTaskRunTime && task.triggerKind !== TaskTriggerKind.ONCE &&
+        (kind === 'manual' || kind === 'event')) {
+      await this.store.recordRecurringTaskRunTime(task.id, kind, scheduledFor ?? nowTimestamp(), context);
+      Object.assign(task, await this.readCurrentTask(task, context));
+      return;
+    }
+    task.lastRunAt = scheduledFor ?? nowTimestamp();
+    task.updatedAt = nowTimestamp();
+    if (task.triggerKind === TaskTriggerKind.ONCE) {
+      task.nextRunAt = undefined;
+    } else if (kind !== 'manual' && task.triggerKind === TaskTriggerKind.INTERVAL) {
+      task.nextRunAt = this.computeNextIntervalRunAt(task, task.lastRunAt);
+    } else if (kind !== 'manual' && task.triggerKind === TaskTriggerKind.CRON) {
+      task.nextRunAt = this.computeNextCronRunAt(task, task.lastRunAt);
+    }
+    if (this.hasSaveTask(this.store)) await this.store.saveTask(task, context);
   }
 
   private async withInvocationAiConnections(context: TContext): Promise<TContext> {
@@ -208,6 +451,7 @@ export class TaskMaterializer<TContext = StoreContext> {
     userMessage: UserMessageItem;
     context: TContext;
     diagnostic: TaskExecutionDiagnostic;
+    alreadyStarted?: boolean;
   }): Promise<ThreadItem | undefined> {
     const { task, thread, run, userMessage, context, diagnostic } = input;
     diagnostic.stage = 'prepare_execution';
@@ -217,7 +461,7 @@ export class TaskMaterializer<TContext = StoreContext> {
     const assistantItem = await this.createAssistantMessage(thread, context);
     diagnostic.stage = 'save_assistant_initial';
     await this.store.addThreadItem(threadRef, assistantItem, context);
-    if (!await this.markRunStarted(run, context, diagnostic)) {
+    if (!input.alreadyStarted && !await this.markRunStarted(run, context, diagnostic)) {
       assistantItem.status = 'incomplete';
       diagnostic.stage = 'save_terminal_assistant';
       await this.store.saveItem(threadRef, assistantItem, context);
@@ -426,11 +670,41 @@ export class TaskMaterializer<TContext = StoreContext> {
       eventName?: string;
       payload?: Record<string, unknown>;
     },
+    claimedRunId?: string,
   ): Promise<RunRecordData> {
-    const now = nowTimestamp();
+    const run = this.buildRun(task, prompt, userMessage, trigger, claimedRunId);
+    await this.store.saveRun(run, context);
+    await this.recordRunCreated(run, task, trigger, context);
+    return run;
+  }
+
+  private async recordRunCreated(
+    run: RunRecordData, task: TaskRecordData, trigger: unknown, context: TContext,
+  ): Promise<void> {
+    await this.appendRunStep(run, RunStepType.CREATED, context, {
+      message: 'Task run created',
+      data: {
+        task: run.task,
+        thread: run.thread,
+        workspace: run.workspace,
+        runner: run.runner,
+        trigger,
+        authBinding: task.authBinding,
+      },
+    });
+  }
+
+  private buildRun(
+    task: TaskRecordData,
+    prompt: string,
+    userMessage: UserMessageItem,
+    trigger: { kind: string; scheduledFor?: number; eventName?: string; payload?: Record<string, unknown> },
+    claimedRunId?: string,
+  ): RunRecordData {
+    const now = claimedRunId ? userMessage.created_at : nowTimestamp();
     const taskParentKey = this.resolveTaskThreadParentKey(task);
-    const run: RunRecordData = {
-      id: generateRunResourceId({
+    return {
+      id: claimedRunId ?? generateRunResourceId({
         key: generateId('run'),
         parentKind: 'task',
         parentKey: taskParentKey,
@@ -454,19 +728,6 @@ export class TaskMaterializer<TContext = StoreContext> {
       createdAt: now,
       updatedAt: now,
     };
-    await this.store.saveRun(run, context);
-    await this.appendRunStep(run, RunStepType.CREATED, context, {
-      message: 'Task run created',
-      data: {
-        task: run.task,
-        thread: run.thread,
-        workspace: run.workspace,
-        runner: run.runner,
-        trigger,
-        authBinding: task.authBinding,
-      },
-    });
-    return run;
   }
 
   private async markRunStarted(run: RunRecordData, context: TContext, diagnostic: TaskExecutionDiagnostic): Promise<boolean> {
@@ -481,13 +742,17 @@ export class TaskMaterializer<TContext = StoreContext> {
       await this.finishRun(run, RunStatus.CANCELLED, context);
       return false;
     }
+    await this.recordRunStarted(run, context, diagnostic);
+    return true;
+  }
+
+  private async recordRunStarted(run: RunRecordData, context: TContext, diagnostic: TaskExecutionDiagnostic): Promise<void> {
     diagnostic.stage = 'update_started_session';
     await updateRunApprovalSession(this.store, run, 'active', context);
     diagnostic.stage = 'append_started_step';
     await this.appendRunStep(run, RunStepType.STARTED, context, {
       message: 'Task run started',
     });
-    return true;
   }
 
   private async finishRun(
@@ -581,21 +846,6 @@ export class TaskMaterializer<TContext = StoreContext> {
     };
   }
 
-  private buildPrompt(
-    task: TaskRecordData,
-    trigger: {
-      kind: string;
-      scheduledFor?: number;
-      eventName?: string;
-      payload?: Record<string, unknown>;
-    },
-  ): string {
-    if (trigger.kind !== 'event' || !trigger.payload) {
-      return task.prompt;
-    }
-    return `${task.prompt}\n\nEvent payload:\n${JSON.stringify(trigger.payload)}`;
-  }
-
   private async createAssistantMessage(
     thread: ThreadMetadata,
     context: TContext,
@@ -658,16 +908,17 @@ export class TaskMaterializer<TContext = StoreContext> {
     };
   }
 
+  /**
+   * Parse the persisted Task runner without redirecting it to another executor.
+   * An unknown reference is refused instead of silently becoming Pi, and AGY is
+   * ACP-only, so `pi:agy` can never start the Pi runtime.
+   */
   private parseRunner(runner: string): { protocol: RunnerProtocol; type: RunnerType } {
-    const [protocol, type] = runner.split(':');
-    return {
-      protocol: protocol === 'acp' ? 'acp' : 'pi',
-      type: this.isRunnerType(type) ? type : 'pi',
-    };
-  }
-
-  private isRunnerType(value: unknown): value is RunnerType {
-    return value === 'pi' || value === 'codex' || value === 'claude' || value === 'codebuddy';
+    const parsed = parseRunnerReference(runner);
+    if (!parsed) {
+      throw new Error(`Unsupported Task runner reference: ${runner}`);
+    }
+    return parsed;
   }
 
   private computeNextIntervalRunAt(task: TaskRecordData, from: number): number | undefined {

@@ -17,14 +17,6 @@ export interface SessionImportProfile {
   importSession(payload: Record<string, unknown>): LocalSessionImportResult;
 }
 
-export const OPENAI_CODEX_SESSION_IMPORT_PROFILE: SessionImportProfile = {
-  id: 'openai-codex-auth-json',
-  provider: 'openai',
-  offeringId: 'official-subscription',
-  resolvePath: (homeDir) => path.join(homeDir, '.codex', 'auth.json'),
-  importSession: importOpenAiCodexSession,
-};
-
 export const KIMI_CODE_SESSION_IMPORT_PROFILE: SessionImportProfile = {
   id: 'kimi-code-credentials-json',
   provider: 'kimi',
@@ -39,35 +31,6 @@ export const KIMI_CODE_SESSION_IMPORT_PROFILE: SessionImportProfile = {
   ),
   importSession: importKimiCodeSession,
 };
-
-function importOpenAiCodexSession(payload: Record<string, unknown>): LocalSessionImportResult {
-  const tokens = objectValue(payload.tokens);
-  const accessToken = stringValue(tokens?.access_token);
-  const refreshToken = stringValue(tokens?.refresh_token);
-  const idToken = stringValue(tokens?.id_token);
-  const accountId = stringValue(tokens?.account_id);
-  const authMode = stringValue(payload.auth_mode);
-  if (!accessToken || !refreshToken) {
-    throw new Error('local_session_missing_tokens');
-  }
-  return {
-    secret: withoutUndefined({
-      type: 'deviceCodeOAuth',
-      authMode,
-      accessToken,
-      refreshToken,
-      idToken,
-      accountId,
-    }),
-    credentialAuthMode: 'deviceCodeOAuth',
-    accountLabel: accountId ? `OpenAI Subscription ${accountId}` : 'OpenAI Subscription',
-    metadata: withoutUndefined({
-      source: 'local-codex-auth-json',
-      authMode,
-      accountId,
-    }),
-  };
-}
 
 function importKimiCodeSession(payload: Record<string, unknown>): LocalSessionImportResult {
   const accessToken = stringValue(payload.access_token);
@@ -95,12 +58,6 @@ function importKimiCodeSession(payload: Record<string, unknown>): LocalSessionIm
       source: 'local-kimi-code-credentials-json',
     },
   };
-}
-
-function objectValue(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
 }
 
 function stringValue(value: unknown): string | undefined {

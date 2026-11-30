@@ -2,6 +2,64 @@
 
 本规范落实用户决定：Xpod 是总产品，`xpod` 是独立发布的 CLI；CSS、API、AFS 按需下载。包边界、依赖和发布以本文为准。内部职责仍按 AGENTS.md：CSS 处理 Solid 协议，API 处理管理接口，共享服务处理业务逻辑。
 
+## 本机 Pi 持久会话模块
+
+已打包的 API 在首次打开经授权的本机 Pi 会话时，通过模块仓库取得当前平台的 `pi-durable`。CLI 和桌面启动默认只需要 CSS 与 API。运行中，服务持有模块的使用锁，直到本机所有 Pi 会话存储都已关闭。首次下载失败可以重试，已安装且通过校验的模块可离线重用。
+
+开发者可在仓库根目录生成私有预览包。打包命令需要一个尚未创建的输出目录。验证器使用本地 registry 响应检查首次安装、失败重试、会话写入和离线重开。
+
+```sh
+bun scripts/pi-durable/pack-preview.ts .test-data/pi-durable-preview
+bun scripts/pi-durable/verify-preview.ts .test-data/pi-durable-preview/pi-durable.tgz
+```
+
+验证实际安装的 JS 服务时，将其 `dist/api/runs/InstalledPiDurableModule.js` 的绝对路径作为验证器的第二个参数。兼容包从下游项目安装，内部服务包在解包目录安装生产依赖。两种方式都从服务所在位置解析 Pi 和模块仓库，首次使用时才取得持久会话 SDK。
+
+预览包版本为 `0.0.0-preview.1`。本地 macOS arm64 安装验收使用 DMG 安装实际应用，并与同版 ZIP 逐项核对。首次授权运行遇到测试仓库返回 503 后，可用同一请求重新安装并完成会话。重启应用后无需再次下载，原审批仍可继续。
+
+`pi-durable-module-product.yml` 在指定提交上使用模块目录的四个目标平台构建候选。提交和包版本均须精确指定，本地也可用相同命令构建当前平台的候选。
+
+```sh
+bun scripts/pi-durable/pack-preview.ts .test-data/pi-durable-candidate \
+  --release-version 0.1.0 --source-commit "$(git rev-parse HEAD)"
+bun scripts/pi-durable/verify-preview.ts .test-data/pi-durable-candidate/pi-durable.tgz --version 0.1.0
+```
+
+候选工作流在 Bun 和 Node 上安装并运行各自平台的实际归档。它保留原始归档、编译输入、打包结果、消费者日志和前后两次 Git 状态。产物收集器按工作流、提交、运行尝试与平台收集这批证据，并核对实际库归档和 Git 中的构建输入。发布还需要独立校验锁定依赖、许可、运行时闭包和包消费者。公开 registry 发布与读回仍待验收。
+
+## 本机 ACP 安装审批
+
+Local API 在启动时从运行数据读取 `<身份 SQLite 文件>.pi-runs/native-acp-review.json`。文件和目录须由运行 Xpod 的用户独占。文件从当前设备已审核的二进制、工作区和任务凭据授权生成。文件缺失时本机执行器保持停用。
+
+审批包含以下字段。
+
+- `schemaVersion` 为 `1`，`deviceId` 为当前节点身份。
+- `executors` 记录精确的已审核原件。AGY 条目含 `id: "agy"`、`executable`、`sha256`、`version`。Claude 条目含 `id: "claude"`、`adapter`、`cli`、`version`，两个可执行文件分别记录绝对路径 `executable` 和摘要 `sha256`。默认使用适配器同目录的 CLI。单独安装的 CLI 需在审核条目中显式写入 `"cliSource": "installed"`。版本使用适配器探针核对的完整版本行。
+- 使用可选 `claude-acp` 模块时，`cli` 仍记录本机独立安装的 CLI 路径与摘要，`cliSource` 为 `"installed"`。审核条目的 `adapter` 使用精确的 `packageVersion` 和官方适配器文件的 `sha256`。`version` 仍是适配器探针核对的版本行。
+- `scopes` 的每项包含 `webId`、带尾部斜杠的规范 `podIri`、`grant` 和 `workspaces`。`grant` 记录已授权任务凭据的 `credentialRef` 和 `version`。`workspaces` 的每项含当前 Pod 的工作区 `uri`、已审核的规范本机目录 `directory` 和对应执行器 `executor`。
+
+审批原件留在本机私有目录。Xpod 核对精确版本和摘要，启动后再分别记录能力、官方登录状态和真实回合结果。从审批中移除某个执行器会撤销它的启动资格，并停止它在此设备上仍活跃的回合。仍获批准的执行器可以继续运行。设备范围和任务授权保留时，已提交的状态仍可同步到 Pod。新增执行器、目录或授权版本由 Local API 重启加载。执行器网络沿用宿主机设置。
+
+设备操作者可在本机终端使用 `xpod api agent-login --help` 查看登录参数。选择正在使用的审批文件，并填写其中已审核的设备、WebID、Pod、工作区和执行器。若设备范围正被 Local API 使用，请在停止该 Local 运行实例后登录。登录期间持有与执行器相同的写入锁。
+
+当审核使用可选模块且该确切版本已有受信归档时，操作者可在相同命令上显式使用 `--install-adapter`，先安装审核的包再进入官方 CLI 登录。启动、状态读取和普通登录只从本机已验证的模块读取。包内含适配器，Xpod 用独立审核的摘要确认它，再与已有 CLI 一起交给系统沙箱。
+
+使用 `bun scripts/claude-acp/pack-preview.ts` 可从已独立审核的适配器成员生成私有验证归档。命令参数为 `--output`、`--package-version`、`--adapter-version`、`--adapter` 和 `--sha256`。预览归档用于本地验证，正式分发还需要原件来源与发行许可。
+
+Claude 登录通过已审核的适配器调用官方 CLI。用户直接在终端完成授权。登录使用临时工作目录，并与后续 ACP 会话共用私有原生目录和 `CLAUDE_CONFIG_DIR`。独立安装模式下，Xpod 从同一次启动审核的文件记录设置 `CLAUDE_CODE_EXECUTABLE`，包括登录状态读取、会话恢复和历史读取。
+
+独立安装模式拒绝带有会话 MCP 配置的回合，并在启动适配器或占用执行尝试前返回原因。官方适配器在这种模式下会把会话 MCP 配置转换为 CLI 参数，环境变量和请求头可能进入进程参数。[Claude ACP 0.112.0 独立安装说明](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.112.0/README.md#standalone-executables)
+
+交互登录结束后，Xpod 持续持有同一写入锁，在同一沙箱和原生目录运行 `claude auth status`。状态读取不占用终端输入，最多读取 64 KiB，超过 15 秒或取消时回收进程。只有 CLI 以状态码 `0` 退出、报告 `loggedIn: true` 与 `authMethod: claude.ai`，并且回报的 `configDirectory` 等于当前工作区的 `<原生目录>/.claude`，命令才确认本地登录。Xpod 不输出或保存原始状态 JSON。登录能否用于真实 ACP 回合、套餐用途及计费仍需分别验证。[Claude CLI 命令参考](https://code.claude.com/docs/en/cli-reference) · [Claude 配置目录与凭据](https://code.claude.com/docs/en/authentication)
+
+受审核的 ACP 进程回报需要登录时，Xpod 提示在执行设备上使用官方客户端登录后，再手动发起回合。登录状态须在审核的原生目录内验证。初始化成功或收到会话 ID 只说明相应协议操作成功。断网夹具中，未登录的 AGY 在新建会话时拒绝请求，Claude ACP 则能创建会话，在执行回合时拒绝请求。两者均返回 ACP 的认证错误。 [ACP 认证规范](https://agentclientprotocol.com/protocol/v1/authentication)
+
+执行设备为该次失败的运行保存固定的登录原因。设备重启后，仍获授权的所有者可以在一次性任务的送达记录或定时任务的运行详情中，通过本机历史读取原因。即使暂时无法载入原生会话，该次运行的原因也可单独读取。Pod 收到的是任务状态。
+
+AGY 的官方客户端会尝试读取操作系统钥匙串。Xpod 的 AGY 登录命令暂不可用，启用前需验证官方钥匙串能按审核范围隔离。 [Google Antigravity 认证文档](https://antigravity.google/docs/install/#local-silent-keyring-sign-in)
+
+AI 连接中的 CLI 状态按执行设备显示。页面通过当前 Pod 的会话读取本机和已确认配对设备的执行目录，配对地址须为 HTTPS，设备返回的标识须与配对记录一致。部分设备无法确认时，仍显示已确认的状态。缺少 CLI 或需要升级时，可打开供应商的官方指南，在执行设备上操作。状态读取不会启动 CLI 或修改设备配置。
+
 ## 包与依赖方向
 
 | 产物 | 所有权与默认安装内容 | 依赖限制 |

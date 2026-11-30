@@ -1,6 +1,6 @@
 import {expect, test} from 'bun:test';
 import {readFileSync} from 'node:fs';
-import {execFileSync} from 'node:child_process';
+import {execFileSync, spawnSync} from 'node:child_process';
 import {cssNativeProducer, productTargets} from '../../scripts/module-product-targets';
 import {MODULE_TARGETS} from '../../packages/xpod-cli/src/module-catalog';
 const workflow = (name: string): any => JSON.parse(execFileSync('bun', ['-e',
@@ -41,4 +41,28 @@ test('same-source workflow dispatches one native family and preserves exact immu
   expect(linux.jobs.archive.needs).toEqual(['resolve','runtime']);
   expect(linux.jobs.archive.steps.find((step:any)=>step.name==='Produce native source and ABI original materials').env.RUNTIME_IMAGE)
     .toBe('${{ needs.runtime.outputs.image }}');
+});
+
+test('the archive producer checks exact SDK originals before any native job', () => {
+  const linux=workflow('build-qlever-linux-runtime.yml');
+  expect(linux.on.workflow_dispatch).toBeUndefined();
+  expect(linux.jobs.runtime.needs).toEqual(['resolve', 'sdk_inputs']);
+  const checked=linux.jobs.sdk_inputs.steps.find((step:any)=>step.name==='Validate SDK archive coordinates');
+  expect(checked.run).toContain('--check-sdk-inputs-only');
+  for(const input of ['sdk_artifact_id', 'sdk_artifact_digest', 'sdk_master_sha256', 'sdk_master_bytes']) {
+    expect(linux.on.workflow_call.inputs[input].required).toBe(true);
+  }
+
+  const producer=new URL('../../qlever/scripts/produce-linux-runtime-archive.py',import.meta.url);
+  const valid={GITHUB_RUN_ID:'123',GITHUB_RUN_ATTEMPT:'1',
+    SDK_ORIGINAL_ARTIFACT_ID:'456',SDK_ORIGINAL_ARTIFACT_DIGEST:'b'.repeat(64),
+    SDK_ORIGINAL_MASTER_SHA256:'c'.repeat(64),SDK_ORIGINAL_MASTER_BYTES:'1024'};
+  const run=(overrides:Record<string,string>={}, image='ghcr.io/undefinedsco/xpod-qlever-runtime-sdk@sha256:'+'d'.repeat(64))=>
+    spawnSync('python3',[decodeURIComponent(producer.pathname),'--check-sdk-inputs-only','--target','linux-arm64',
+      '--sdk-image',image,'--source-sha','a'.repeat(40)],{encoding:'utf8',env:{PATH:process.env.PATH,...valid,...overrides}});
+  expect(run().status).toBe(0);
+  expect(run({SDK_ORIGINAL_ARTIFACT_ID:''}).stderr).toContain('Incomplete SDK original artifact tuple');
+  expect(run({SDK_ORIGINAL_MASTER_BYTES:'0'}).stderr).toContain('Invalid SDK original artifact tuple');
+  expect(run({GITHUB_RUN_ATTEMPT:'0'}).stderr).toContain('Official run coordinates required');
+  expect(run({},'ghcr.io/undefinedsco/xpod-qlever-runtime-sdk:latest').stderr).toContain('Exact immutable GHCR image required');
 });

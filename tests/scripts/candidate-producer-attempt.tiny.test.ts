@@ -27,7 +27,7 @@ import { readTrackedSource } from '../fixtures/independent-admission/cli17-accep
 
 const ROOT=path.resolve(import.meta.dir,'../..');
 const CANDIDATE='.github/workflows/candidate.yml';
-const candidateBytes=readTrackedSource(path.join(ROOT,CANDIDATE));
+const candidateBytes=readFileSync(path.join(ROOT,CANDIDATE));
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 
 // Production resolves the CURRENT candidate workflow contract from the consumer
@@ -157,7 +157,7 @@ function serve(g:ReturnType<typeof graph>,zip?:Buffer){
    const name=decodeURIComponent(relative.slice('contents/'.length).split('?')[0]!);
    if(!fs.existsSync(path.join(ROOT,name)))return new Response('{"message":"Not Found"}',{status:404});
    return new Response(JSON.stringify({type:'file',path:name,encoding:'base64',
-    content:readTrackedSource(path.join(ROOT,name)).toString('base64')}));
+    content:readFileSync(path.join(ROOT,name)).toString('base64')}));
   }
   throw Error('unexpected fixture request '+relative);
  }) as typeof fetch;

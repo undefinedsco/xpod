@@ -1,9 +1,11 @@
 import type { AppletSlotProps } from '@undefineds.co/extension-sdk/web'
+import { groupCustomConnections, customConnectionGroupFor } from './custom-provider-groups'
 import {
   AI_CONNECTIONS_PINNED_SECTIONS,
   PROVIDERS,
   useLiveUpdates,
   useProviderProducts,
+  useSelectedCredentialId,
   useSelectedProvider,
   useSelectedSection,
   type AiConnectionsController,
@@ -28,10 +30,18 @@ export function AiConnectionsMainHeader({
 }: AppletSlotProps<AiConnectionsController>) {
   const selectedSection = useSelectedSection(controller)
   const selectedProvider = useSelectedProvider(controller)
+  const selectedCredentialId = useSelectedCredentialId(controller)
   const providerProducts = useProviderProducts(controller)
+  const selectedGroup = selectedProvider === 'custom'
+    ? customConnectionGroupFor(
+        groupCustomConnections(providerProducts.custom?.credentials ?? []),
+        selectedCredentialId,
+      )
+    : undefined
   const liveUpdates = useLiveUpdates(controller)
   const provider = PROVIDERS.find((candidate) => candidate.id === selectedProvider)
   const title = AI_CONNECTIONS_PINNED_SECTIONS.find((item) => item.id === selectedSection)?.title
+    ?? selectedGroup?.name
     ?? providerProducts[selectedProvider]?.name
     ?? provider?.name
     ?? selectedProvider

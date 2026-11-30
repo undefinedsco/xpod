@@ -1,5 +1,7 @@
 import { GatewayProtocolError } from './errors';
 
+export const GATEWAY_CREDENTIAL_SELECTION_FIELDS = ['credential', 'credential_id', 'xpod_credential_id'] as const;
+
 export type GatewayProtocol = 'responses' | 'anthropic' | 'chatCompletions';
 
 export type GatewayMessageRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool';
@@ -46,15 +48,17 @@ export interface GatewayRequest {
   maxOutputTokens?: number;
   previousResponseId?: string;
   stream: boolean;
+  /** Chat-only: whether the caller requested the trailing usage-only chunk. */
+  includeUsage?: boolean;
   protocolExtensions: Partial<Record<GatewayProtocol, Record<string, unknown>>>;
 }
 
 export type GatewayEvent =
   | { type: 'response.started'; id: string }
   | { type: 'text.delta'; text: string }
-  | { type: 'reasoning.delta'; text: string }
-  | { type: 'reasoning.signature'; provider: string; signature: string }
-  | { type: 'tool.started'; callId: string; name: string }
+  | { type: 'reasoning.delta'; text: string; blockIndex?: number }
+  | { type: 'reasoning.signature'; provider: string; signature: string; blockIndex?: number }
+  | { type: 'tool.started'; callId: string; name: string; namespace?: string; responseItemId?: string }
   | { type: 'tool.arguments.delta'; callId: string; delta: string }
   | { type: 'tool.completed'; callId: string }
   | { type: 'usage'; usage: GatewayUsage }
@@ -62,12 +66,70 @@ export type GatewayEvent =
 
 export interface GatewayEventSerializer {
   serializeEvent(event: GatewayEvent): Record<string, unknown> | Record<string, unknown>[];
+  /**
+   * Protocol-owned terminal error frame used once a stream has already sent
+   * body bytes. Serializers that omit it keep the existing data-only terminal
+   * error envelope.
+   */
+  serializeError?(error: GatewayTerminalError): Record<string, unknown> | Record<string, unknown>[];
+  /**
+   * Whether the common writer should append the OpenAI `data: [DONE]` sentinel.
+   * Defaults to true; Messages terminates on its own message_stop frame.
+   */
+  readonly doneMarker?: boolean;
+}
+
+export interface GatewayStreamContext {
+  /** Publicly resolved model name. Serializers must never infer it from content. */
+  model?: string;
+  /**
+   * Whether the caller asked for a trailing Chat usage chunk. Serializers that
+   * do not use usage envelopes ignore it.
+   */
+  includeUsage?: boolean;
+}
+
+export interface GatewayTerminalError {
+  code: string;
+  message: string;
+  status: number;
+  details?: Record<string, unknown>;
 }
 
 export interface GatewayProtocolFrontend {
   readonly protocol: GatewayProtocol;
   parseRequest(body: unknown): GatewayRequest;
-  createEventSerializer(): GatewayEventSerializer;
+  createEventSerializer(context?: GatewayStreamContext): GatewayEventSerializer;
+}
+
+const GATEWAY_SSE_EVENT_NAME = Symbol('gatewaySseEventName');
+const GATEWAY_SSE_EVENT_NAME_PATTERN = /^[a-z][a-z0-9_]{0,39}$/u;
+
+/**
+ * Attach a protocol-owned SSE event name to one serialized payload. The name is
+ * non-enumerable, so the JSON body stays identical and the writer can prefix
+ * `event: <name>` without changing any classic data-only framing. Only a short
+ * protocol constant is accepted; request or provider text can never supply it.
+ */
+export function withGatewaySseEventName<T extends Record<string, unknown>>(
+  value: T,
+  eventName: string,
+): T {
+  if (!GATEWAY_SSE_EVENT_NAME_PATTERN.test(eventName)) {
+    throw new TypeError('SSE event name must be a bounded protocol identifier');
+  }
+  Object.defineProperty(value, GATEWAY_SSE_EVENT_NAME, {
+    value: eventName,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return value;
+}
+
+export function gatewaySseEventName(value: Record<string, unknown>): string | undefined {
+  const eventName = (value as unknown as Record<symbol, unknown>)[GATEWAY_SSE_EVENT_NAME];
+  return typeof eventName === 'string' ? eventName : undefined;
 }
 
 export function requireObject(value: unknown, context: string): Record<string, unknown> {
@@ -316,6 +378,73 @@ export function mapGatewayUsageToAnthropic(usage: GatewayUsage): Record<string, 
     ...(usage.cacheReadTokens !== undefined ? { cache_read_input_tokens: usage.cacheReadTokens } : {}),
     ...(usage.cacheWriteTokens !== undefined ? { cache_creation_input_tokens: usage.cacheWriteTokens } : {}),
   };
+}
+
+/**
+ * Canonical public Chat Completions `finish_reason` for a normalized terminal
+ * reason. Only the values the OpenAI schema declares are emitted; truncation
+ * stays `length` and tool use stays `tool_calls`.
+ */
+export function mapGatewayFinishReasonToChat(finishReason: string): string {
+  const normalized = finishReason.trim().toLowerCase();
+  if (normalized === 'tool_calls' || normalized === 'tool_use' || normalized === 'function_call' || normalized === 'tooluse') {
+    return 'tool_calls';
+  }
+  if (
+    normalized === 'stop'
+    || normalized === 'completed'
+    || normalized === 'end_turn'
+    || normalized === 'endturn'
+    || normalized === 'stop_sequence'
+    || normalized === 'pause_turn'
+  ) {
+    return 'stop';
+  }
+  if (normalized === 'length' || normalized === 'max_tokens' || normalized === 'incomplete' || normalized === 'max_output_tokens') {
+    return 'length';
+  }
+  if (normalized === 'content_filter' || normalized === 'refusal') {
+    return 'content_filter';
+  }
+  throw new GatewayProtocolError(`Unsupported stop reason for Chat Completions: ${finishReason}`, {
+    code: 'unsupported_protocol_event',
+    status: 500,
+    details: { protocol: 'chatCompletions' },
+  });
+}
+
+/**
+ * Canonical public Responses terminal status. A native output limit is the
+ * `incomplete` / `max_output_tokens` pair, never a completed response.
+ */
+export function mapGatewayTerminalToResponses(finishReason: string): {
+  status: 'completed' | 'incomplete';
+  incompleteReason?: string;
+} {
+  const normalized = finishReason.trim().toLowerCase();
+  if (normalized === 'length' || normalized === 'max_tokens' || normalized === 'incomplete' || normalized === 'max_output_tokens') {
+    return { status: 'incomplete', incompleteReason: 'max_output_tokens' };
+  }
+  if (normalized === 'content_filter' || normalized === 'refusal') {
+    return { status: 'incomplete', incompleteReason: 'content_filter' };
+  }
+  if (
+    normalized === 'stop'
+    || normalized === 'completed'
+    || normalized === 'end_turn'
+    || normalized === 'tool_calls'
+    || normalized === 'tool_use'
+    || normalized === 'function_call'
+    || normalized === 'stop_sequence'
+    || normalized === 'pause_turn'
+  ) {
+    return { status: 'completed' };
+  }
+  throw new GatewayProtocolError(`Unsupported stop reason for Responses: ${finishReason}`, {
+    code: 'unsupported_protocol_event',
+    status: 500,
+    details: { protocol: 'responses' },
+  });
 }
 
 export class ToolArgumentTracker {

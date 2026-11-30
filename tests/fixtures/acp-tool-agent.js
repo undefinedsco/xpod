@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 /* eslint-disable no-console */
-// Minimal ACP stdio agent for tests that triggers a "tool call" (unknown request).
+// ACP stdio agent for tests that triggers an unsupported client request
+// during a turn, waits for the client's JSON-RPC error, then finishes the
+// same prompt with real output.
 //
 // It supports:
 // - initialize
 // - session/new
-// - session/prompt (sends a request and waits for a response before streaming output)
+// - session/prompt (sends tool/example request, waits for response, streams output, end_turn)
 
 const readline = require('node:readline');
 
@@ -17,7 +19,27 @@ const rl = readline.createInterface({ input: process.stdin });
 
 let nextSessionId = 1;
 let pendingSessionId = null;
-let waitingForToolResponse = false;
+let pendingPromptId = null;
+
+function finishAfterTool() {
+  if (pendingSessionId) {
+    write({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: pendingSessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'after-tool' },
+        },
+      },
+    });
+  }
+  if (pendingPromptId !== null) {
+    write({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn' } });
+    pendingPromptId = null;
+  }
+}
 
 rl.on('line', (line) => {
   const trimmed = line.trim();
@@ -30,22 +52,18 @@ rl.on('line', (line) => {
     return;
   }
 
-  // Tool response from client.
-  if (msg && msg.jsonrpc === '2.0' && typeof msg.id === 'number' && msg.id === 4242) {
-    waitingForToolResponse = false;
-    if (pendingSessionId) {
-      write({
-        jsonrpc: '2.0',
-        method: 'session/update',
-        params: {
-          sessionId: pendingSessionId,
-          update: {
-            type: 'agent_message_chunk',
-            content: { content: { type: 'text', text: 'after-tool' } },
-          },
-        },
-      });
+  if (msg && msg.jsonrpc === '2.0' && msg.method === 'session/cancel') {
+    // Official: answer the in-flight prompt even while waiting on a tool.
+    if (pendingPromptId !== null) {
+      write({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'cancelled' } });
+      pendingPromptId = null;
     }
+    return;
+  }
+
+  // Tool response/error from client.
+  if (msg && msg.jsonrpc === '2.0' && typeof msg.id === 'number' && msg.id === 4242) {
+    finishAfterTool();
     return;
   }
 
@@ -66,27 +84,22 @@ rl.on('line', (line) => {
     }
 
     if (method === 'session/new') {
-      const sessionId = `sess_${nextSessionId++}`;
-      pendingSessionId = sessionId;
-      write({ jsonrpc: '2.0', id, result: { sessionId } });
+      pendingSessionId = `sess_${nextSessionId++}`;
+      write({ jsonrpc: '2.0', id, result: { sessionId: pendingSessionId } });
       return;
     }
 
     if (method === 'session/prompt') {
-      const sessionId = params && params.sessionId;
-      pendingSessionId = sessionId;
+      pendingSessionId = params && params.sessionId ? params.sessionId : pendingSessionId;
+      pendingPromptId = id;
 
       // Unknown request => should become a client_tool_call.
-      waitingForToolResponse = true;
       write({
         jsonrpc: '2.0',
         id: 4242,
         method: 'tool/example',
         params: { a: 1 },
       });
-
-      // Return prompt result immediately; we'll stream after we get the tool response.
-      write({ jsonrpc: '2.0', id, result: { stopReason: 'tool_call' } });
       return;
     }
 
@@ -97,4 +110,3 @@ rl.on('line', (line) => {
     });
   }
 });
-

@@ -14,19 +14,24 @@ import { collectPublicationPeerInputPlan, publicationPeerInputPlanView, type Pub
 import { observeClientConsumer, observeCliConsumer } from './consumer-context';
 import { observeRegistryArtifactIfPublished } from './registry-context';
 import type { CollectedArtifactCapability } from './artifact-contract';
+import { MODULE_CATALOG } from '../../../packages/xpod-cli/src/module-catalog';
+import { publicationGates } from './publication';
+import { isPublicationProductTarget, PUBLICATION_PRODUCT_MAX } from './publication-product-roles';
+import { observePiDurableRegistrySource } from './legal-registry-originals';
+import { PI_DURABLE_PRODUCT_WORKFLOW } from '../../pi-durable/product-contract';
 const fail = (message: string): never => { throw Error('Central publication group: ' + message); };
 
 /** Selectors identify immutable products only. Versions, approval flags, local
  * source paths, tags and caller-picked policy never enter the acquisition plan. */
 export function validatePublicationGroupSelectors(selectors: readonly PublicationProductSelector[]): void {
-  if (!Array.isArray(selectors) || selectors.length < 1 || selectors.length > 14) fail('bounded immutable product selectors required');
+  if (!Array.isArray(selectors) || selectors.length < 1 || selectors.length > PUBLICATION_PRODUCT_MAX) fail('bounded immutable product selectors required');
   const selected = new Set<string>(); let sourceSha: string | undefined;
   for (const selector of selectors) {
     if (!selector || typeof selector !== 'object' || Object.keys(selector).some(key => !['module', 'target', 'sourceSha', 'runHeadSha', 'runId', 'runAttempt', 'artifactId', 'artifactSha256'].includes(key))) fail('unknown product selector field');
-    if (!['client', 'cli', 'api', 'css', 'afs'].includes(selector.module) || !/^[a-f0-9]{40}$/u.test(selector.sourceSha)
-      || !/^[a-f0-9]{40}$/u.test(selector.runHeadSha) || !/^[a-f0-9]{64}$/u.test(selector.artifactSha256)
+    if (!/^[a-f0-9]{40}$/u.test(selector.sourceSha)
+      || selector.runHeadSha !== selector.sourceSha || !/^[a-f0-9]{64}$/u.test(selector.artifactSha256)
       || ![selector.runId, selector.runAttempt, selector.artifactId].every(value => Number.isSafeInteger(value) && value > 0)) fail('exact immutable product coordinates required');
-    if (['client', 'cli'].includes(selector.module) ? selector.target !== undefined : !/^(?:linux|darwin)-(?:x64|arm64)$/u.test(selector.target ?? '')) fail('canonical product target required');
+    if (!isPublicationProductTarget(selector.module, selector.target)) fail('canonical product target required');
     if (sourceSha !== undefined && sourceSha !== selector.sourceSha) fail('one immutable source per publication group required');
     sourceSha = selector.sourceSha;
     const key = selector.module + ':' + (selector.target ?? 'portable');
@@ -60,6 +65,7 @@ export async function preparePublicationGroup(input:PublicationGroupPreparationI
  if(resources.status==='pending')return {status:'pending',pending:resources.pending};
  const session:PreparationSession={requests:new Map()},products:import('./publication').ProductGroupPublicationInput['products'][number][]=[],registryDependencies:{artifact:CollectedArtifactCapability;registry:NonNullable<Awaited<ReturnType<typeof observeRegistryArtifactIfPublished>>>}[]=[];
  const selectedNames=new Set<string>(),portableReady=new Set<CollectedArtifactCapability>();
+ let previousPiSource: { artifact: CollectedArtifactCapability; source: ReturnType<typeof deriveAdmissionSource> } | undefined;
  const pending=(selector:PublicationProductSelector,reasons:readonly string[])=>({status:'pending' as const,pending:reasons.map(reason=>selector.module+'/'+(selector.target??'portable')+': '+reason)});
  for(const [index,selector] of input.selectors.entries()){
   const prepared=await prepareRegistryConsumerProductInSession({...input,module:selector.module,target:selector.target,output:path.join(input.output,'product-'+index)},session);
@@ -68,6 +74,12 @@ export async function preparePublicationGroup(input:PublicationGroupPreparationI
   selectedNames.add(view.identity.package);
   const related=[...new Set([session.portable?.cli,session.portable?.client,prepared.client,...prepared.peers,...prepared.dependencies].filter(value=>value!==undefined&&value!==artifact))];
   const base={artifact,derivedSource:source,relatedArtifacts:related};
+  const gates=publicationGates(view.identity), needsNative=gates.includes('native');
+  if (publicationMaterialView(artifact)?.producer.workflowPath === PI_DURABLE_PRODUCT_WORKFLOW) {
+    try { await observePiDurableRegistrySource({ artifact, source, previous: previousPiSource }); }
+    catch (error) { return pending(selector, [error instanceof Error ? error.message : 'Pi Durable registry source observation failed']); }
+    previousPiSource = { artifact, source };
+  }
   const sourceReport=verifyCollectedPublicationAdmission('source',base);
   if(sourceReport.status!=='verified')return pending(selector,[sourceReport.reason]);
   const sourceMaterials=collectedPublicationSourceMaterials(artifact,source);
@@ -87,11 +99,11 @@ export async function preparePublicationGroup(input:PublicationGroupPreparationI
   // the API native leaf joins this exact consumer handle to its official release.
   let nativeMaterials:Awaited<ReturnType<typeof prepareNormalProductNativeContext>>|undefined;
   const nativePending:string[]=[];
-  if(view.identity.target!==undefined){
+  if(needsNative){
    try{nativeMaterials=await prepareNormalProductNativeContext({artifact,source,sourceMaterials,consumerObservation:prepublishConsumer,output:path.join(input.output,'native-'+index),token:input.token});}
    catch(error){nativePending.push(error instanceof Error?error.message:'native original collection failed');}
   }
-  const nativeReport=view.identity.target===undefined?undefined:verifyCollectedPublicationAdmission('native',{...base,consumerObservation:prepublishConsumer,nativeMaterials});
+  const nativeReport=needsNative?verifyCollectedPublicationAdmission('native',{...base,consumerObservation:prepublishConsumer,nativeMaterials}):undefined;
   const nativeGaps=[...nativePending,...(!nativeReport||nativeReport.status==='verified'?[]:[nativeReport.reason])];
   if(nativeGaps.length)return pending(selector,nativeGaps);
   const registry=await observeRegistryArtifactIfPublished(artifact);
@@ -100,13 +112,16 @@ export async function preparePublicationGroup(input:PublicationGroupPreparationI
    evidenceDirectory:path.join(input.output,'post-consumer-'+index),token:input.token}):undefined;
   bindPublicationGateMaterials(artifact,source,{relatedArtifacts:related,legalOriginals:legal.originals,legalSourceMaterials:sourceMaterials,nativeOriginals:nativeMaterials?nativeOriginalBindings.get(nativeMaterials as object)?.nativeOriginals:undefined,relatedNativeOriginals:nativeMaterials?nativeOriginalBindings.get(nativeMaterials as object)?.relatedNativeOriginals:undefined});
   const finalContext={...base,consumerObservation:prepublishConsumer,nativeMaterials,legalOriginals:legal.originals,legalSourceMaterials:sourceMaterials};
-  for(const gate of (view.identity.target===undefined?['source','runtime-closure','legal','consumer']:['source','runtime-closure','native','legal','consumer']) as readonly import('./index').Gate[]){
+  for(const gate of gates){
    const report=verifyCollectedPublicationAdmission(gate,finalContext);
    if(report.status!=='verified')return pending(selector,[report.reason]);
   }
   if(view.identity.target!==undefined){
-   const {compactModuleSourceMaterials}=await import('./module-source-admission');
-   compactModuleSourceMaterials(sourceMaterials);compactCollectedSourceOriginals(artifact);compactCollectedProductProjection(artifact);
+   if(needsNative){
+    const {compactModuleSourceMaterials}=await import('./module-source-admission');
+    compactModuleSourceMaterials(sourceMaterials);
+   }
+   compactCollectedSourceOriginals(artifact);compactCollectedProductProjection(artifact);
    if(nativeMaterials){const originals=nativeOriginalBindings.get(nativeMaterials as object);if(originals){const {compactCollectedNativeOriginals,nativeOriginalsView}=await import('./native-original-collector');for(const original of new Set([originals.nativeOriginals,...originals.relatedNativeOriginals])){assertPublicationNativeOriginalCustody(original);if(nativeOriginalsView(original))compactCollectedNativeOriginals(original);}}}
   }else{
    portableReady.add(artifact);
@@ -208,7 +223,7 @@ async function prepareNormalProductNativeContext(input:{artifact:CollectedArtifa
 
 export interface RegistryConsumerProductPreparationInput {
   readonly selectors: readonly PublicationProductSelector[];
-  readonly module: 'client' | 'cli' | 'api' | 'css' | 'afs';
+  readonly module: PublicationProductSelector['module'];
   readonly target?: string;
   readonly checkout: string;
   readonly output: string;
@@ -216,7 +231,7 @@ export interface RegistryConsumerProductPreparationInput {
 }
 export interface RegistryConsumerProductMaterials {
   readonly status: 'material-ready';
-  readonly peerPlan: PublicationPeerInputPlanCapability;
+  readonly peerPlan?: PublicationPeerInputPlanCapability;
   readonly artifact: CollectedArtifactCapability;
   readonly client?: CollectedArtifactCapability;
   readonly peers: readonly CollectedArtifactCapability[];
@@ -228,6 +243,25 @@ export type RegistryConsumerProductPreparationResult = RegistryConsumerProductMa
 export async function prepareRegistryConsumerProduct(input:RegistryConsumerProductPreparationInput):Promise<RegistryConsumerProductPreparationResult>{
  return prepareRegistryConsumerProductInSession(input,{requests:new Map()});
 }
+
+async function collectSelectedPlatformArtifact(
+  selector: Extract<PublicationProductSelector, { readonly target: string }>,
+  tuple: ArtifactAcquisitionInput, custody: string, checkout: string, token?: string,
+): Promise<CollectedArtifactCapability> {
+  const { observeModuleProductGitHubOrigin, observeAfsModuleProductGitHubOrigin } = await import('./github-origin');
+  const { collectModuleAdmissionArtifact } = await import('./artifact-collector');
+  const { module, target } = selector;
+  const origin = module === 'afs'
+    ? await observeAfsModuleProductGitHubOrigin(tuple, target, { token })
+    : await observeModuleProductGitHubOrigin(tuple, module, target, { token });
+  const acquisitionRoot = path.join(custody, 'module-acquired');
+  await acquireIndependentProductInput(tuple, acquisitionRoot, { token });
+  const artifact = await collectModuleAdmissionArtifact({ module, githubOrigin: origin,
+    acquisitionRoot, projectionOutput: path.join(custody, 'module-projected') });
+  deriveAdmissionSource(artifact, checkout);
+  return artifact;
+}
+
 async function prepareRegistryConsumerProductInSession(input: RegistryConsumerProductPreparationInput,session:PreparationSession): Promise<RegistryConsumerProductPreparationResult> {
   validatePublicationGroupSelectors(input.selectors);
   const selector = input.selectors.find(row => row.module === input.module && row.target === input.target);
@@ -236,17 +270,25 @@ async function prepareRegistryConsumerProductInSession(input: RegistryConsumerPr
   const checkout = fs.realpathSync(input.checkout);
   const git = (args: string[]) => execFileSync('git', args, { cwd: checkout, encoding: 'utf8', maxBuffer: 1024 * 1024 }).trim();
   if (git(['rev-parse', 'HEAD']) !== selector.sourceSha || git(['status', '--porcelain', '--untracked-files=all'])) fail('clean exact source checkout required');
-  const portable = input.selectors.find(row => row.module === 'cli') ?? input.selectors.find(row => row.module === 'client');
-  if (!portable) return { status: 'pending', pending: ['Normal CLI/client producer selector required for fixed registry consumer'] };
+  const platform = selector.target === undefined ? undefined : selector;
+  const standaloneLibrary = platform && MODULE_CATALOG.some(row => row.kind === 'library' && row.id === platform.module) ? platform : undefined;
+  const portable = standaloneLibrary ? undefined
+    : input.selectors.find(row => row.module === 'cli') ?? input.selectors.find(row => row.module === 'client');
+  if (!portable && !standaloneLibrary) return { status: 'pending', pending: ['Normal CLI/client producer selector required for fixed registry consumer'] };
   const tuple = (row: PublicationProductSelector): ArtifactAcquisitionInput => ({ schemaVersion: 1, sourceSha: row.sourceSha,
     runHeadSha: row.runHeadSha, runId: row.runId, runAttempt: row.runAttempt, artifactId: row.artifactId, artifactSha256: row.artifactSha256 });
   const portablePair = input.selectors.filter(row => ['cli', 'client'].includes(row.module));
-  if (portablePair.some(row => JSON.stringify(tuple(row)) !== JSON.stringify(tuple(portable)))) fail('normal CLI/client selectors must bind one real producer artifact');
+  if (portable && portablePair.some(row => JSON.stringify(tuple(row)) !== JSON.stringify(tuple(portable)))) fail('normal CLI/client selectors must bind one real producer artifact');
   fs.mkdirSync(input.output, { mode: 0o700 });
   const custody = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xpod-central-consumer-materials-')); fs.chmodSync(custody, 0o700);
   fs.writeFileSync(path.join(input.output, 'custody-locator.json'), JSON.stringify({ directory: custody, sourceSha: selector.sourceSha }) + '\n', { flag: 'wx', mode: 0o600 });
-  const required=[...(!session.portable?[portable]:[]),...(['api','css','afs'].includes(input.module)?[selector]:[])];
+  const required=[...(!session.portable&&portable?[portable]:[]),...(platform?[platform]:[])];
   if(required.length){const resources=await preflightPublicationResources({selectors:required,output:custody,token:input.token});if(resources.status==='pending')return {status:'pending',pending:resources.pending};}
+  if (!portable && standaloneLibrary) {
+    const artifact = await collectSelectedPlatformArtifact(standaloneLibrary, tuple(standaloneLibrary), custody, checkout, input.token);
+    return Object.freeze({ status: 'material-ready', artifact, peers: Object.freeze([]), dependencies: Object.freeze([]) });
+  }
+  if (!portable) return fail('normal CLI/client material locator required');
   let portableMaterials=session.portable;
   if(!portableMaterials){
   const origin = await observeCliGitHubOrigin(tuple(portable), { token: input.token });
@@ -258,19 +300,8 @@ async function prepareRegistryConsumerProductInSession(input: RegistryConsumerPr
     portableMaterials={cli,client,source};session.portable=portableMaterials;
   }
   const {cli,client,source}=portableMaterials;
-  let artifact = input.module === 'client' ? client : cli;
-  if (input.module === 'api' || input.module === 'css' || input.module === 'afs') {
-    const { observeModuleProductGitHubOrigin, observeAfsModuleProductGitHubOrigin } = await import('./github-origin');
-    const { collectModuleAdmissionArtifact } = await import('./artifact-collector');
-    const moduleOrigin = input.module === 'afs'
-      ? await observeAfsModuleProductGitHubOrigin(tuple(selector), input.target!, { token: input.token })
-      : await observeModuleProductGitHubOrigin(tuple(selector), input.module, input.target!, { token: input.token });
-    const acquired = path.join(custody, 'module-acquired');
-    await acquireIndependentProductInput(tuple(selector), acquired, { token: input.token });
-    artifact = await collectModuleAdmissionArtifact({ module: input.module, githubOrigin: moduleOrigin,
-      acquisitionRoot: acquired, projectionOutput: path.join(custody, 'module-projected') });
-    deriveAdmissionSource(artifact, checkout);
-  }
+  const artifact = platform ? await collectSelectedPlatformArtifact(platform, tuple(platform), custody, checkout, input.token)
+    : input.module === 'client' ? client : cli;
   const peerPlan = session.peerPlan??collectPublicationPeerInputPlan({ cli, client, source }), plan = publicationPeerInputPlanView(peerPlan)!;session.peerPlan=peerPlan;
   const reachable = new Set(input.module === 'client' ? ['client'] : ['cli', 'client']);
   const requestKeys = new Set<string>();
@@ -305,5 +336,5 @@ async function prepareRegistryConsumerProductInSession(input: RegistryConsumerPr
   const { bindPublicationConsumerPeerPlan } = await import('./consumer-context');
   bindPublicationConsumerPeerPlan(artifact, peerPlan);
   return Object.freeze({ status: 'material-ready', peerPlan, artifact, ...(input.module === 'client' ? {} : { client }), peers: Object.freeze(peers),
-    dependencies: Object.freeze(input.module === 'api' || input.module === 'css' || input.module === 'afs' ? [cli, client, ...dependencies] : dependencies) });
+    dependencies: Object.freeze(platform ? [cli, client, ...dependencies] : dependencies) });
 }

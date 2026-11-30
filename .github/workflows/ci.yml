@@ -537,6 +537,18 @@ jobs:
       - name: Build UI artifacts
         run: bun run build:ui
 
+      # The CSS producer packages the tracked Account UI under static/app.
+      - name: Verify tracked Account UI matches the build
+        run: |
+          set -euo pipefail
+          changed=$(git diff --name-status -- static/app)
+          extra=$(git ls-files --others -- static/app)
+          if [[ -n "$changed" || -n "$extra" ]]; then
+            echo "::error::Account UI assets are stale. Run bun run --filter ui build:app and include the static/app changes."
+            printf '%s\n%s\n' "$changed" "$extra"
+            exit 1
+          fi
+
       # Differential CLI tests require the real native ripgrep binary.
       - name: Install native ripgrep for the differential CLI suites
         run: |

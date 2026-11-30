@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import type { ArtifactAcquisitionInput } from '../../acquire-independent-product-input';
 import { preflightPublicationDisk, PUBLICATION_DISK_LIMITS } from './publication-disk-budget';
+import { PUBLICATION_PRODUCT_MAX } from './publication-product-roles';
 /** Resource observation only. It deliberately issues no origin or product cap. */
 export async function preflightPublicationResources(input:{
   selectors:readonly Omit<ArtifactAcquisitionInput,'schemaVersion'>[];
@@ -16,7 +17,8 @@ export async function preflightPublicationResources(input:{
     if(ids.has(row.artifactId)&&ids.get(row.artifactId)!==key) throw Error('Conflicting immutable artifact reservation');
     ids.set(row.artifactId,key);tuples.set(key,row);
   }
-  if(!tuples.size||tuples.size>42)throw Error('Bounded nonempty immutable reservation required');
+  // One producer and up to two matching-host consumer artifacts per product.
+  if(!tuples.size||tuples.size>3*PUBLICATION_PRODUCT_MAX)throw Error('Bounded nonempty immutable reservation required');
   const sizes:number[]=[],observations:{artifactId:number;bytes:number;sha256:string}[]=[];
   const started=Date.now();
   for(const row of tuples.values()){

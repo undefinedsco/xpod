@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AiConfigLifecycleSnapshot } from '../../../api/ai-config';
 
@@ -24,15 +24,28 @@ async function openAssignmentsEditor(): Promise<void> {
  */
 const save = vi.fn(async () => {});
 const saveAndRebuild = vi.fn(async () => {});
+const probe = vi.fn(async () => {});
 // Read lazily by the mocked context: `vi.mock` factories are hoisted above this
 // module body, but the mocked module is only imported at the bottom of the file,
 // so the state below is already initialised when the factory runs. Kept free of
 // `vi.hoisted` so the file runs under vitest and `bun test` alike.
-const state: { lifecycle?: AiConfigLifecycleSnapshot } = {};
+const state: {
+  lifecycle?: AiConfigLifecycleSnapshot;
+  models?: Array<{ id: string; displayName?: string; owner: string; ref: string; capabilities: string[]; routeId?: string }>;
+  gatewayCatalog?: { status: 'available'; models: Array<{ id: string; provider?: string; routeId?: string }> };
+} = {};
 
 const EMBEDDING_SMALL = '/settings/providers/openai.ttl#embedding-small';
 const EMBEDDING_LARGE = '/settings/providers/openai.ttl#embedding-large';
 const CHAT = '/settings/providers/openai.ttl#gpt-5';
+const SHARED_DEEPSEEK = '/settings/providers/deepseek.ttl#team%2Fshared';
+const SHARED_KIMI = '/settings/providers/kimi.ttl#team%2Fshared';
+
+const defaultModels = [
+  { id: 'embedding-small', displayName: 'Embedding Small', owner: 'openai', ref: EMBEDDING_SMALL, capabilities: ['embedding'] },
+  { id: 'embedding-large', displayName: 'Embedding Large', owner: 'openai', ref: EMBEDDING_LARGE, capabilities: ['embedding'] },
+  { id: 'gpt-5', displayName: 'GPT-5', owner: 'openai', ref: CHAT, capabilities: ['chat'] },
+];
 
 vi.mock('./AiConfigContext', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./AiConfigContext')>();
@@ -42,11 +55,8 @@ vi.mock('./AiConfigContext', async (importOriginal) => {
       config: { models: { embeddingModel: EMBEDDING_SMALL, chatModel: CHAT } },
       capabilities: { textBackends: [], vectorBackends: [], rebuildSupported: true, rebuildTargets: ['fts', 'vector'] },
       lifecycle: state.lifecycle,
-      models: [
-        { id: 'embedding-small', displayName: 'Embedding Small', owner: 'openai', ref: EMBEDDING_SMALL, capabilities: ['embedding'] },
-        { id: 'embedding-large', displayName: 'Embedding Large', owner: 'openai', ref: EMBEDDING_LARGE, capabilities: ['embedding'] },
-        { id: 'gpt-5', displayName: 'GPT-5', owner: 'openai', ref: CHAT, capabilities: ['chat'] },
-      ],
+      models: state.models ?? defaultModels,
+      gatewayCatalog: state.gatewayCatalog ?? { status: 'available', models: [] },
       loading: false,
       saving: false,
       rebuilding: false,
@@ -58,6 +68,8 @@ vi.mock('./AiConfigContext', async (importOriginal) => {
     }),
   };
 });
+
+vi.mock('../../../api/ai-config', () => ({ testAiConfigModel: probe }));
 
 vi.mock('../../../solid/useXpodSolidRuntime', () => ({
   useXpodSolidRuntime: () => ({ fetch: vi.fn(async () => new Response('{}')) }),
@@ -73,7 +85,10 @@ const dialogTitle = '切换向量模型并重建索引？';
 beforeEach(() => {
   save.mockClear();
   saveAndRebuild.mockClear();
+  probe.mockClear();
   state.lifecycle = undefined;
+  state.models = undefined;
+  state.gatewayCatalog = undefined;
 });
 
 afterEach(() => {
@@ -182,6 +197,44 @@ describe('embedding model switch flow', () => {
 
     expect(embeddingSelect().disabled).toBe(false);
     expect(screen.getByText(/索引重建完成 · 100%/u)).toBeTruthy();
+  });
+
+  it('probes the chosen owner route when two providers publish the same raw id', async () => {
+    state.models = [
+      ...defaultModels,
+      { id: 'team/shared', owner: 'deepseek', ref: SHARED_DEEPSEEK, capabilities: ['chat'], routeId: 'deepseek/team/shared' },
+      { id: 'team/shared', owner: 'kimi', ref: SHARED_KIMI, capabilities: ['chat'], routeId: 'kimi/team/shared' },
+    ];
+    render(<ModelAssignmentsPanel />);
+    await openAssignmentsEditor();
+
+    fireEvent.change(screen.getByLabelText('对话与通用文本 model'), { target: { value: SHARED_KIMI } });
+    // The saved assignment keeps the exact Pod reference and its provider:
+    // probing has to read the route without rewriting the selected value.
+    expect((screen.getByLabelText('对话与通用文本 model') as HTMLSelectElement).value).toBe(SHARED_KIMI);
+    fireEvent.click(screen.getByRole('button', { name: 'Test 对话与通用文本 model' }));
+
+    await waitFor(() => expect(probe).toHaveBeenCalledWith(expect.anything(), {
+      id: 'kimi/team/shared',
+      capabilities: ['chat'],
+    }));
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('withholds the probe when the chosen owner has no route for an ambiguous raw id', async () => {
+    state.models = [
+      ...defaultModels,
+      { id: 'team/shared', owner: 'deepseek', ref: SHARED_DEEPSEEK, capabilities: ['chat'] },
+      { id: 'team/shared', owner: 'kimi', ref: SHARED_KIMI, capabilities: ['chat'] },
+    ];
+    render(<ModelAssignmentsPanel />);
+    await openAssignmentsEditor();
+
+    fireEvent.change(screen.getByLabelText('对话与通用文本 model'), { target: { value: SHARED_DEEPSEEK } });
+    const test = screen.getByRole('button', { name: 'Test 对话与通用文本 model' }) as HTMLButtonElement;
+    expect(test.disabled).toBe(true);
+    fireEvent.click(test);
+    expect(probe).not.toHaveBeenCalled();
   });
 });
 

@@ -12,6 +12,14 @@ import type { AccountRoleRepository } from '../identity/drizzle/AccountRoleRepos
 import type { RuntimeHost } from '../runtime/host/types';
 import { EmbeddedInngestService, type EmbeddedInngestRuntimeConfig } from './runs/EmbeddedInngestService';
 import { autoProvisionFirstRunLocal } from '../provision/first-run-registration';
+import path from 'node:path';
+import { createReviewedAcpInstallation, nativeAcpRuntimeRoot, type ReviewedAcpInstallationOptions } from './runs/createReviewedAcpInstallation';
+import { openManagedRunPodAuthority } from './runs/ManagedRunPodBindings';
+import { createRunDevicePairingReconciler, registeredRunDeviceOrigin } from './runs/RunDevicePairing';
+import { localPiStorageRoot } from './runs/createInstalledLocalPiExecution';
+import { loadApprovedNativeAcpReview } from './runs/ApprovedNativeAcpReview';
+import { createTaskCredentialSource } from './tasks/TaskCredentialStore';
+import type { RunProjectionScope } from './runs/RunProjectionOutbox';
 
 export interface StartApiServiceOptions {
   config?: ApiContainerConfig;
@@ -19,6 +27,8 @@ export interface StartApiServiceOptions {
   authContext?: AuthContext;
   initializeLogger?: boolean;
   runtimeHost?: RuntimeHost;
+  /** The reviewed local host package supplies executables and the workspace authority. */
+  reviewedAcpInstallation?: Omit<ReviewedAcpInstallationOptions, 'storageRoot'>;
 }
 
 export interface ApiServiceHandle {
@@ -327,8 +337,50 @@ export async function startApiService(options: StartApiServiceOptions = {}): Pro
   }
 
   let server: ApiContainerCradle['apiServer'];
+  let localAcpInstallation: ApiContainerConfig['localAcpInstallation'];
+  // A caller-provided authority is already verified by that caller and stays theirs,
+  // so this process only closes what it opened itself.
+  let managedRunPodAuthority: ApiContainerConfig['managedRunPodAuthority'];
+  let ownsAuthority = false;
+  const closeAuthority = async () => {
+    const authority = ownsAuthority ? managedRunPodAuthority : undefined;
+    managedRunPodAuthority = undefined;
+    ownsAuthority = false;
+    await authority?.close();
+  };
   let backgroundServicesStarted = false;
   try {
+    // A Pi-only mini needs the confirmed Cloud ownership authority and its single
+    // writer lease for the whole service lifetime, with or without a reviewed ACP
+    // installation. Releasing it before serving let a second process take the same
+    // device's authority while this API was still running.
+    managedRunPodAuthority = container.resolve('config', { allowUnregistered: true })?.managedRunPodAuthority;
+    if (!managedRunPodAuthority) {
+      managedRunPodAuthority = await createManagedRunPodAuthority(container).catch(() => {
+        logger.warn('Managed native Run authority could not be opened');
+        return undefined;
+      });
+      ownsAuthority = managedRunPodAuthority !== undefined;
+    }
+    try {
+      localAcpInstallation = await createConfiguredNativeAcp(container, options.reviewedAcpInstallation,
+        managedRunPodAuthority?.resolveKnown);
+    } catch {
+      logger.warn('The reviewed native ACP installation could not be opened');
+    }
+    // A mini that runs Pi without a reviewed ACP installation still needs the
+    // confirmed Cloud binding authority and its writer lease for the whole
+    // service lifetime. Releasing it here let a second process take the same
+    // device's authority while this API was still serving. An ACP failure must
+    // not take Pi's already verified managed ownership away either.
+    if (localAcpInstallation || managedRunPodAuthority) {
+      config = {
+        ...container.resolve('config'),
+        ...(localAcpInstallation ? { localAcpInstallation } : {}),
+        managedRunPodAuthority,
+      };
+      container.register({ config: asValue(config) });
+    }
     registerRoutes(container);
     server = container.resolve('apiServer');
     await container.resolve('rdfEngine', { allowUnregistered: true })?.open?.();
@@ -338,12 +390,42 @@ export async function startApiService(options: StartApiServiceOptions = {}): Pro
     await startBackgroundServices(container, logger);
     backgroundServicesStarted = true;
     await server.start();
+    const pi = container.resolve('installedLocalRunExecution');
+    const acp = container.resolve('installedAcpDevices');
+    const { nodeId, nodeToken, cloudApiEndpoint, publicUrl } = config;
+    // The already configured managed node reconciles its own authenticated Cloud
+    // pairings even when Pi is its only executor. The receiving installation must
+    // approve each pending owner/Pod/device scope itself; Cloud only records it.
+    const approvers = [
+      ...(acp ? [(scope: RunProjectionScope, signal: AbortSignal) => acp.approvesRemotePairing(scope, signal)] : []),
+      ...(pi?.approvesRemotePairing ? [pi.approvesRemotePairing] : []),
+    ];
+    const verifyPairing = approvers.length
+      ? async (scope: RunProjectionScope, signal: AbortSignal) => {
+        for (const approve of approvers) if (await approve(scope, signal)) return true;
+        return false;
+      }
+      : undefined;
+    const reconcilePairings = verifyPairing && nodeId && nodeToken && cloudApiEndpoint && publicUrl
+      ? createRunDevicePairingReconciler({ deviceId: nodeId, nodeToken, cloudApiEndpoint, publicUrl },
+        verifyPairing, fetch, managedRunPodAuthority?.update)
+      : undefined;
+    // One pairing poll per installation: ACP owns it when it is installed,
+    // otherwise the Pi executor does. Both read the same confirmed authority.
+    pi?.start?.(acp ? undefined : reconcilePairings);
+    acp?.start((eventName, reference, context) =>
+      container.resolve('inngestTaskScheduler').materializeEventTasks({ eventName, reference, context }), reconcilePairings);
   } catch (error) {
     if (backgroundServicesStarted) {
       await stopBackgroundServices(container);
     }
     await stopApiRuntimeServices(container);
-    await embeddedInngest.service.stop().catch(() => undefined);
+    try {
+      await localAcpInstallation?.close?.();
+    } catch {
+      logger.warn('The native ACP installation could not be closed after startup failed');
+    }
+    try { await closeAuthority(); } finally { await embeddedInngest.service.stop().catch(() => undefined); }
     throw error;
   }
   logger.info(`API Service active on ${config.socketPath ? `unix://${config.socketPath}` : `${config.host}:${config.port}`}`);
@@ -355,9 +437,50 @@ export async function startApiService(options: StartApiServiceOptions = {}): Pro
     stop: async(): Promise<void> => {
       logger.info('Stopping API Service...');
       await stopBackgroundServices(container);
-      await server.stop();
-      await stopApiRuntimeServices(container);
-      await embeddedInngest.service.stop();
+      try {
+        await server.stop();
+        await stopApiRuntimeServices(container);
+      } finally {
+        try { await closeAuthority(); } finally { await embeddedInngest.service.stop(); }
+      }
     },
   };
+}
+
+async function createManagedRunPodAuthority(container: AwilixContainer<ApiContainerCradle>) {
+  const config = container.resolve('config');
+  const { nodeId, nodeToken, publicUrl, cloudApiEndpoint, solidRootFilePath } = config;
+  if (config.edition !== 'local' || !nodeId || !nodeToken || !publicUrl || !cloudApiEndpoint ||
+      !solidRootFilePath) return undefined;
+  const origin = registeredRunDeviceOrigin(publicUrl);
+  const root = localPiStorageRoot(config.databaseUrl, solidRootFilePath);
+  if (!origin || !root) return undefined;
+  return openManagedRunPodAuthority({
+    storageRoot: root, deviceId: nodeId, cloudApiEndpoint, origin,
+    local: container.resolve('aiConnectionsPodBaseUrlResolver'),
+  });
+}
+
+async function createConfiguredNativeAcp(
+  container: AwilixContainer<ApiContainerCradle>,
+  reviewed: StartApiServiceOptions['reviewedAcpInstallation'],
+  managedPodResolver?: NonNullable<ApiContainerConfig['managedRunPodAuthority']>['resolveKnown'],
+): Promise<ApiContainerConfig['localAcpInstallation']> {
+  const config = container.resolve('config');
+  if (config.edition !== 'local' || config.localAcpInstallation || !config.nodeId || !config.solidRootFilePath) return undefined;
+  const root = localPiStorageRoot(config.databaseUrl, config.solidRootFilePath);
+  if (!root) return undefined;
+  let review = reviewed;
+  if (!review) {
+    const issuer = config.solidBaseUrl ?? config.publicUrl;
+    const store = container.resolve('taskCredentialStore');
+    if (!store || !issuer) return undefined;
+    review = await loadApprovedNativeAcpReview({
+      storageRoot: root,
+      deviceId: config.nodeId,
+      resolvePod: managedPodResolver ?? container.resolve('aiConnectionsPodBaseUrlResolver'),
+      taskCredentials: createTaskCredentialSource({ store, issuer }),
+    });
+  }
+  return review && createReviewedAcpInstallation({ ...review, storageRoot: nativeAcpRuntimeRoot(root) });
 }
