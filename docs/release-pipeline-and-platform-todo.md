@@ -99,8 +99,8 @@ staging 上连续几轮 RC 失败，原因都在外部，已逐个处理（只�
 
 - [x] S1 包检查与安装验收脚本独立成命令（#239）
 - [ ] S2 新发布工作流，先用 CLI/client 跑通到 `next` 并提升（工作流 #240；provenance 需要 `repository.url`，#243 在打包清单里写入；首次发布待重跑）
-- [ ] S3 API 瘦身（他平台原生文件、源码归档移出运行包、ACP 适配器移出），等 pi 升级合入
-- [ ] S4 API/CSS/AFS 四平台首发
+- [ ] S3 API 瘦身：移除 API 包内的 Claude Code ACP 与 Codex ACP。ACP 按需下载由独立主线交付。
+- [ ] S4 API/CSS/AFS 四平台首发。API 在 ACP 移出后从 `staging` 跑四平台 `api/check`，据报告记录解包大小和检查结果。[基线运行](https://github.com/undefinedsco/xpod/actions/runs/46278016883) 的 darwin-arm64、darwin-x64、linux-arm64、linux-x64 分别为 398.8、406.4、413.7、422.7 MiB。
 - [ ] S5 桌面去掉 API 预置，改按需下载；RC/stable 桌面构建删去 API 构建
 - [ ] S6 删除旧独立发布工作流与只服务模块发布的准入代码
   - **提前**：旧准入里 API 构建流水线的"完整源码配方"（`module-source-phases.ts` / `github-origin.ts`）逐字节绑定 CLI/client 的 `package.json`，RC 桌面构建也走同一检查。结果是 CLI 每升一次版本，API 配方和 RC 桌面构建就会失败，CLI 实际上无法独立发版。先解开这层依赖：API 配方不应绑定 CLI 的清单（2026-11-28 #243 发现，当时改用发布时写入打包清单绕开）

@@ -1,7 +1,8 @@
 import * as path from 'node:path';
 import * as fs from 'node:fs';
-import { afterEach, describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { AcpAgentRuntime } from '../../src/api/chatkit/runtime/AcpAgentRuntime';
+import * as packageBins from '../../src/runtime/package-bins';
 import { sanitizeRuntimeEnv } from '../../src/runtime/safe-env';
 
 describe('ACP Thread Runtime', () => {
@@ -38,6 +39,23 @@ describe('ACP Thread Runtime', () => {
       }
     }
   });
+
+  it.each([['claude', 'claude-code-acp'], ['codex', 'codex-acp']] as const)(
+    'reports that the %s ACP adapter is not installed before spawning',
+    async (type, adapter) => {
+      const resolve = vi.spyOn(packageBins, 'packageBinArgv').mockImplementation((_root, bin) => [bin]);
+      try {
+        const runtime = new AcpAgentRuntime();
+        await expect(runtime.run({
+          threadId: 'thread-missing-adapter',
+          prompt: 'hello',
+          config: { workspace: workspaceRef, runner: { type, protocol: 'acp' } },
+        })[Symbol.asyncIterator]().next()).rejects.toThrow(`ACP adapter is not installed: ${adapter}`);
+      } finally {
+        resolve.mockRestore();
+      }
+    },
+  );
 
   it('streams agent_message_chunk from ACP session/update notifications', async () => {
     const rt = new AcpAgentRuntime();

@@ -31,7 +31,13 @@ async function loadClaudeQuery(): Promise<ClaudeQuery> {
   }
 
   // Keep native dynamic import so CJS build can load ESM-only SDK lazily.
-  const mod = await import('@anthropic-ai/claude-agent-sdk') as Record<string, unknown>;
+  const mod = await import('@anthropic-ai/claude-agent-sdk').catch((cause: unknown) => {
+    if (typeof cause === 'object' && cause !== null && 'code' in cause &&
+      (cause.code === 'ERR_MODULE_NOT_FOUND' || cause.code === 'MODULE_NOT_FOUND')) {
+      throw new Error('Claude Agent SDK is not installed', { cause });
+    }
+    throw cause;
+  }) as Record<string, unknown>;
   const maybeQuery = (mod as { query?: unknown }).query;
 
   if (typeof maybeQuery !== 'function') {
