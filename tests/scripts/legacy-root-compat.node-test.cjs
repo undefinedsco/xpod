@@ -128,10 +128,13 @@ test('manifest-only passed cannot replace absent original lane evidence', () => 
 test('actual lane entry refuses a mismatched Node before executing any packaging command', () => {
   const base=path.resolve('.test-data/legacy-root-compat-contract');fs.mkdirSync(base,{recursive:true});const out=path.join(base,'preflight-'+process.pid);
   const actual=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
+  // Pick a real lane; when this process already runs that lane's Node, report a different major for the duration.
+  const lane=rootCompatLanes().find(row=>row.runtime==='node'&&row.os==='ubuntu-latest'),versions=Object.getOwnPropertyDescriptor(process.versions,'node');
+  if(Number(process.versions.node.split('.')[0])===lane.node)Object.defineProperty(process.versions,'node',{...versions,value:`${lane.node-1}.0.0`});
   try {
-    assert.throws(()=>runRootCompatLane({sourceSha:actual,runId:'42',runAttempt:'1',runtime:'node',os:'ubuntu-latest',nodeMajor:String(Number(process.versions.node.split('.')[0])===22?24:22),consumerRoot:path.join(base,'consumer'),out}),/Node mismatch|checkout is dirty/);
+    assert.throws(()=>runRootCompatLane({sourceSha:actual,runId:'42',runAttempt:'1',runtime:'node',os:'ubuntu-latest',nodeMajor:String(lane.node),consumerRoot:path.join(base,'consumer'),out}),/Node mismatch|checkout is dirty/);
     const receipt=JSON.parse(fs.readFileSync(path.join(out,'lane.receipt.json'),'utf8'));assert.equal(receipt.steps.length,0);assert.ok(receipt.failure);
-  } finally {fs.rmSync(out,{recursive:true,force:true});}
+  } finally {Object.defineProperty(process.versions,'node',versions);fs.rmSync(out,{recursive:true,force:true});}
 });
 test('actual YAML keeps standalone triggers, strict matrix, parallel SDK/compat lanes and the deployment join with same accepted proof', () => {
   const names=['legacy-root-compat','ci','candidate','release'];
