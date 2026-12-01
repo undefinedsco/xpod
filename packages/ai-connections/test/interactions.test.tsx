@@ -1670,6 +1670,52 @@ describe('AI Connection settings', () => {
     expect(controller.selectProvider).toHaveBeenCalledWith('custom', 'custom-one')
   })
 
+  it('groups custom credentials for the current and legacy OpenCode Go endpoints while keeping other endpoints separate', async () => {
+    const controller = {
+      client: client(),
+      sessionStatus: 'authenticated',
+      podStatus: 'ready',
+      loadProviders: vi.fn(async () => undefined),
+      watchPageTables: vi.fn(() => () => undefined),
+      setProviderState: vi.fn(),
+      selectedProvider: 'custom',
+      selectedCredentialId: 'custom-opencode-b',
+      searchQuery: '',
+      providerStates: { custom: 'configured' },
+      providerSummaries: {
+        custom: {
+          id: 'custom', name: 'Custom', status: 'available', offerings: [{ id: 'openai-compatible', label: 'OpenAI compatible', authModes: ['apiKey'] }], selectedModels: [],
+          credentials: [
+            { id: 'custom-opencode-a', offeringId: 'openai-compatible', authMode: 'apiKey', label: 'OpenCode Go A', baseUrl: 'https://opencode.ai/inference/go/openai/v1/', enabled: true, priority: 10, health: 'healthy', version: 1 },
+            { id: 'custom-opencode-b', offeringId: 'openai-compatible', authMode: 'apiKey', label: 'OpenCode Go B', baseUrl: 'https://opencode.ai/zen/go/v1', enabled: true, priority: 20, health: 'healthy', version: 1 },
+            { id: 'custom-third', offeringId: 'openai-compatible', authMode: 'apiKey', label: 'timicc', baseUrl: 'https://timicc.com/v1', enabled: true, priority: 30, health: 'healthy', version: 1 },
+          ],
+        },
+      },
+      subscribe: vi.fn(() => () => undefined),
+      selectProvider: vi.fn(),
+      cancelProviderLoads: () => undefined,
+    } as unknown as AiConnectionsController
+
+    const sidebar = render(<AiConnectionsList controller={controller} />)
+
+    expect(screen.getAllByRole('option', { name: 'OpenCode Go' })).toHaveLength(1)
+    expect(screen.queryByRole('option', { name: 'OpenCode Go A' })).toBeNull()
+    expect(screen.queryByRole('option', { name: 'OpenCode Go B' })).toBeNull()
+    expect(screen.getByRole('option', { name: /timicc/u })).toBeTruthy()
+    expect(screen.getByRole('option', { name: 'OpenCode Go' }).getAttribute('aria-selected')).toBe('true')
+
+    sidebar.unmount()
+    render(<AiConnectionsMain controller={controller} />)
+
+    const pool = within(await screen.findByRole('region', { name: '当前连接' }))
+    expect(pool.getByText('OpenCode Go A')).toBeTruthy()
+    expect(pool.getByText('OpenCode Go B')).toBeTruthy()
+    expect(pool.queryByText('timicc')).toBeNull()
+    fireEvent.change(screen.getByLabelText('模型配置所用连接'), { target: { value: 'custom-opencode-a' } })
+    expect(controller.selectProvider).toHaveBeenCalledWith('custom', 'custom-opencode-a')
+  })
+
   it('does not leak legacy or sibling models into a selected custom provider instance', async () => {
     const current = client({
       listModels: vi.fn(async () => [

@@ -96,6 +96,34 @@ export const CUSTOM_DEFAULT_OFFERINGS: AiProviderOffering[] = [
   },
 ];
 
+/** Known service identities for the presentation of legacy custom connections. */
+const CUSTOM_PROVIDER_DISPLAY_GROUPS = [
+  {
+    id: 'opencode-go',
+    label: 'OpenCode Go',
+    endpoints: ['https://opencode.ai/inference/go/openai/v1', 'https://opencode.ai/zen/go/v1'],
+    offeringIds: ['openai-compatible', 'opencode-go'],
+  },
+] as const;
+
+export function resolveCustomProviderDisplayGroup(
+  credential: AiProviderCredentialSummary,
+): { id: string; label: string } | undefined {
+  if (credential.authMode !== 'apiKey' || credential.compatibility === 'anthropic' || !credential.baseUrl) return;
+  let url: URL;
+  try {
+    url = new URL(credential.baseUrl);
+  } catch {
+    return;
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return;
+  const endpoint = `${url.origin}${url.pathname.replace(/\/+$/u, '')}`;
+  const group = CUSTOM_PROVIDER_DISPLAY_GROUPS.find((candidate) => (
+    candidate.endpoints.some((value) => value === endpoint) && candidate.offeringIds.some((id) => id === credential.offeringId)
+  ));
+  return group && { id: group.id, label: group.label };
+}
+
 const KIMI_SUBSCRIPTION_URL = 'https://www.kimi.com/code';
 const KIMI_SUBSCRIPTION_CONSOLE_URL = 'https://www.kimi.com/code/console';
 const KIMI_USAGE_POLICY_URL = 'https://www.kimi.com/user/agreement';
