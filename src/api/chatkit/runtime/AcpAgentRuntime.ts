@@ -309,9 +309,9 @@ export class AcpAgentRuntime {
       case 'codebuddy':
         return [ ...this.resolveLocalBin('codebuddy'), '--acp' ];
       case 'claude':
-        return this.resolveLocalBin('claude-code-acp');
+        return this.resolveRequiredAdapter('claude-code-acp');
       case 'codex':
-        return this.resolveLocalBin('codex-acp');
+        return this.resolveRequiredAdapter('codex-acp');
       default:
         return [ type ];
     }
@@ -319,6 +319,15 @@ export class AcpAgentRuntime {
 
   private resolveLocalBin(binName: string): string[] {
     return packageBinArgv(PACKAGE_ROOT, binName);
+  }
+
+  private resolveRequiredAdapter(binName: string): string[] {
+    const argv = this.resolveLocalBin(binName);
+    // packageBinArgv falls back to the bare name when there is no installed launcher.
+    if (argv.length === 1 && argv[0] === binName) {
+      throw new Error(`ACP adapter is not installed: ${binName}. Install it or supply runner.argv.`);
+    }
+    return argv;
   }
 
   private buildRunnerEnv(
