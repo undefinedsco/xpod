@@ -50,7 +50,13 @@ export class ClaudeAuthenticationError extends Error {
  * 封装 Claude Agent SDK 调用。
  */
 async function loadClaudeQuery(): Promise<(args: { prompt: string; options: Options }) => AsyncIterable<any>> {
-  const mod = await import('@anthropic-ai/claude-agent-sdk');
+  const mod = await import('@anthropic-ai/claude-agent-sdk').catch((cause: unknown) => {
+    if (typeof cause === 'object' && cause !== null && 'code' in cause &&
+      (cause.code === 'ERR_MODULE_NOT_FOUND' || cause.code === 'MODULE_NOT_FOUND')) {
+      throw new Error('Claude Agent SDK is not installed', { cause });
+    }
+    throw cause;
+  });
   const q = (mod as any)?.query;
   if (typeof q !== 'function') {
     throw new Error('Claude SDK is installed but query API is unavailable');
