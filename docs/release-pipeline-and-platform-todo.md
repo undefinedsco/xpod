@@ -99,7 +99,7 @@ staging 上连续几轮 RC 失败，原因都在外部，已逐个处理（只�
 
 - [x] S1 包检查与安装验收脚本独立成命令（#239）
 - [ ] S2 新发布工作流，先用 CLI/client 跑通到 `next` 并提升（工作流 #240；provenance 需要 `repository.url`，#243 在打包清单里写入；首次发布待重跑）
-- [ ] S3 API 瘦身：移除 API 包内的 Claude Code ACP 与 Codex ACP。ACP 按需下载由独立主线交付。
+- [ ] S3 API 瘦身：[#254](https://github.com/undefinedsco/xpod/pull/254) 移除 API 包内的 Claude Code ACP 与 Codex ACP。ACP 按需下载由独立主线交付。
 - [ ] S4 API/CSS/AFS 四平台首发。API 在 ACP 移出后从 `staging` 跑四平台 `api/check`，据报告记录解包大小和检查结果。[基线运行](https://github.com/undefinedsco/xpod/actions/runs/46278016883) 的 darwin-arm64、darwin-x64、linux-arm64、linux-x64 分别为 398.8、406.4、413.7、422.7 MiB。
 - [ ] S5 桌面去掉 API 预置，改按需下载；RC/stable 桌面构建删去 API 构建
 - [ ] S6 删除旧独立发布工作流与只服务模块发布的准入代码
