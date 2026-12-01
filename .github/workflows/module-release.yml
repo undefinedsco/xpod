@@ -51,7 +51,7 @@ jobs:
           bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       # The existing CLI/client producer: isolated build tree, frozen build lock, packed tarballs.
       - name: Build and pack CLI and client
         env:
@@ -91,7 +91,7 @@ jobs:
           bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - uses: actions/download-artifact@v4
         with:
           name: module-release-cli-packages-${{ github.sha }}-${{ github.run_id }}
@@ -198,7 +198,7 @@ jobs:
     steps:
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
       - uses: actions/download-artifact@v4
         with:
@@ -238,7 +238,7 @@ jobs:
           bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - uses: actions/download-artifact@v4
         with:
           pattern: module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}
@@ -311,7 +311,7 @@ jobs:
     steps:
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
       - uses: actions/download-artifact@v4
         with:
