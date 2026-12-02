@@ -622,6 +622,70 @@
       ]
     },
     {
+      "name": "standardwebhooks",
+      "version": "1.3.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/standardwebhooks/1.3.0",
+        "archiveUrl": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.3.0.tgz",
+        "archiveIntegrity": "sha512-5W9skHjqAm2dlA9wWvglTP+oX47JX4lFXVk1aJV7+TG1snvTR4QXaVgPscEzvOw9GRreeavMwbqEeL+MGhZHCg==",
+        "gitHead": "daee8284cfe9d4e435ec16e3e68a8f30084d6aaf",
+        "repositoryUrl": "https://github.com/standard-webhooks/standard-webhooks",
+        "noticeUrl": "https://raw.githubusercontent.com/standard-webhooks/standard-webhooks/daee8284cfe9d4e435ec16e3e68a8f30084d6aaf/libraries/LICENSE"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/standardwebhooks-1.3.0.tgz",
+          "sha256": "acda0e505e6c0d83afdd2856f186c2dba112ec05e699f387260093d71958e5c0",
+          "bytes": 4738
+        },
+        "metadata": {
+          "path": "originals/standardwebhooks-1.3.0.json",
+          "sha256": "ed44549c10bb79750c485fae51bd177cbcf093e97e4c291d081d008d4a29eed0",
+          "bytes": 2277
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/standard-webhooks/standard-webhooks",
+        "commit": "daee8284cfe9d4e435ec16e3e68a8f30084d6aaf",
+        "url": "https://codeload.github.com/standard-webhooks/standard-webhooks/tar.gz/daee8284cfe9d4e435ec16e3e68a8f30084d6aaf",
+        "packageDirectory": "",
+        "archiveFormat": "git-object-paths-v1",
+        "archive": {
+          "path": "originals/standardwebhooks-1.3.0-license-git-objects.tar.gz",
+          "sha256": "d49bf8ed79733a50af88e724e03d2a3bf1ea1aa912e22a5a5cfd089eb58fcf81",
+          "bytes": 4985
+        },
+        "attestation": {
+          "policy": {
+            "repository": "standard-webhooks/standard-webhooks",
+            "commit": "daee8284cfe9d4e435ec16e3e68a8f30084d6aaf",
+            "workflow": ".github/workflows/javascript-release.yml",
+            "ref": "refs/tags/v1.3.0",
+            "packageName": "standardwebhooks",
+            "packageVersion": "1.3.0"
+          },
+          "response": {
+            "path": "originals/standardwebhooks-1.3.0-attestation.json",
+            "sha256": "72a1258d4458c4fc65c53eb085a7dd7d194affbae8ba358cad38c987beaf6831",
+            "bytes": 15329
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c",
+            "bytes": 34634
+          }
+        }
+      },
+      "files": [
+        {
+          "sourcePath": "libraries/LICENSE",
+          "object": "objects/5ec8c7b26b64d881a6706617bed25c049f97f2f35de034c756de8546fd6dbe27.txt",
+          "sha256": "5ec8c7b26b64d881a6706617bed25c049f97f2f35de034c756de8546fd6dbe27",
+          "sourceOrigin": "source-archive"
+        }
+      ]
+    },
+    {
       "name": "type-fest",
       "version": "2.19.0",
       "provenance": {

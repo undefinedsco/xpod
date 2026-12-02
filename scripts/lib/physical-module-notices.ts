@@ -46,7 +46,8 @@ function sourceIdentity(input:any,metadata:Buffer){
  const scope=typeof declared==='object'&&declared?.directory!==undefined?declared.directory:'';
  if(typeof scope!=='string'||scope&&(!scope.split('/').every((part:string)=>part&&part!=='.'&&part!=='..')||scope.includes('\\'))||input.packageDirectory!==scope)throw new Error('Notice source package scope differs');
  const prefix=input.archivePrefix??match[1]!.slice(match[1]!.indexOf('/')+1)+'-'+original.gitHead+'/';
- if(typeof prefix!=='string'||!new RegExp('^[A-Za-z0-9_.-]+-'+original.gitHead+'/$','u').test(prefix))throw new Error('Notice source archive prefix differs');return {scope,prefix};
+ if(typeof prefix!=='string'||!new RegExp('^[A-Za-z0-9_.-]+-'+original.gitHead+'/$','u').test(prefix))throw new Error('Notice source archive prefix differs');
+ return {scope,prefix,standardWebhooks:original.name==='standardwebhooks'&&original.version==='1.3.0'};
 }
 // A release can retain originals from several separately bounded registry acquisitions.
 const MAX_RETAINED_NOTICE_ARCHIVES = 128;
@@ -120,7 +121,33 @@ export function noticeSourceArchiveRouteForVerifiedPolicy(policy:unknown,commit:
   inspect:(archive:Buffer,maximumExpanded:number)=>inspectNoticeSourceArchive(archive,commit,prefix,maximumExpanded),
  };
 }
-function sourceProof(input:any,metadata:Buffer,read:(ref:any,max:number)=>Buffer,budget:NoticeBudget,verifiedPolicy?:unknown){
+/** This publication runs from libraries/javascript, with the shared MIT grant
+ * at libraries/LICENSE. The root Apache grant belongs to other source. */
+export function standardWebhooksNoticeMembers(
+ format: string | undefined,
+ policy: NoticeSourceAttestationPolicy | undefined,
+ members: ReadonlyMap<string,Buffer>,
+): Map<string,Buffer> {
+ if (format!=='git-object-paths-v1' || !policy ||
+   policy.repository!=='standard-webhooks/standard-webhooks' ||
+   policy.commit!=='daee8284cfe9d4e435ec16e3e68a8f30084d6aaf' ||
+   policy.workflow!=='.github/workflows/javascript-release.yml' ||
+   policy.signingWorkflow!==undefined || policy.ref!=='refs/tags/v1.3.0' ||
+   policy.packageName!=='standardwebhooks' || policy.packageVersion!=='1.3.0') {
+  throw new Error('Standard Webhooks notice requires its reviewed signed JavaScript release');
+ }
+ const originals = {
+  '.github/workflows/javascript-release.yml': 'acc7292c308b6eec141a3b02cd9e7307da16845a9c4a2fa8204055e79fa24000',
+  'libraries/javascript/package.json': 'e4ad9ddbe70ae4f97ac950eff3d40f7b5a030bc7edd10049b04fc5f916d83b32',
+  'libraries/LICENSE': '5ec8c7b26b64d881a6706617bed25c049f97f2f35de034c756de8546fd6dbe27',
+ };
+ for (const [name,sha256] of Object.entries(originals)) {
+  const bytes=members.get(name);
+  if (!bytes || hash(bytes)!==sha256) throw new Error('Standard Webhooks publication source original differs');
+ }
+ return new Map([['libraries/LICENSE',members.get('libraries/LICENSE')!]]);
+}
+function sourceProof(input:any,metadata:Buffer,read:(ref:any,max:number)=>Buffer,budget:NoticeBudget,verifiedPolicy?:NoticeSourceAttestationPolicy){
  const identity=sourceIdentity(input,metadata);
  const format=input.archiveFormat;
  if (format!==undefined&&(format!=='git-object-paths-v1'||!verifiedPolicy||input.archivePrefix!==undefined)) {
@@ -132,10 +159,16 @@ function sourceProof(input:any,metadata:Buffer,read:(ref:any,max:number)=>Buffer
  }:noticeSourceArchiveRouteForVerifiedPolicy(verifiedPolicy,input.commit,identity.prefix);
  const archive=read(input.archive,route.maximumPackedBytes),key=input.repository+'@'+input.commit+':'+identity.prefix+':'+(format??'git-archive')+':'+hash(archive);
  let proof=budget.sources.get(key);
- if(proof)return {...proof,scope:identity.scope,archive,format};
- budget.packed+=archive.length;if(budget.packed>REGISTRY_LEGAL_ORIGINAL_LIMITS.groupPackedBytes)throw new Error('Notice aggregate archive byte budget');
- proof=route.inspect(archive,remainingSourceArchiveBytes(budget));
- budget.expanded+=proof.expandedBytes;budget.sources.set(key,proof);return {...proof,scope:identity.scope,archive,format};
+ if(!proof){
+  budget.packed+=archive.length;if(budget.packed>REGISTRY_LEGAL_ORIGINAL_LIMITS.groupPackedBytes)throw new Error('Notice aggregate archive byte budget');
+  proof=route.inspect(archive,remainingSourceArchiveBytes(budget));
+  budget.expanded+=proof.expandedBytes;budget.sources.set(key,proof);
+ }
+ if(identity.standardWebhooks){
+  const members=standardWebhooksNoticeMembers(format,verifiedPolicy,proof.members);
+  return {...proof,members,scope:'libraries',archive,format};
+ }
+ return {...proof,scope:identity.scope,archive,format};
 }
 type NoticeOriginalReference = { object: string; bytes: number; sha256: string };
 type RetainedNativeHistory = {

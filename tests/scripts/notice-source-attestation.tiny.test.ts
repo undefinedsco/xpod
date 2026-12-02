@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { attachPhysicalNotices, verifyPhysicalNotices } from '../../scripts/lib/physical-module-notices';
+import { attachPhysicalNotices, standardWebhooksNoticeMembers, verifyPhysicalNotices } from '../../scripts/lib/physical-module-notices';
 import { tar } from './candidate-service-image-output.fixture';
 import {noticeAttestationBundle,noticeAttestationPolicy,verifyNoticeSourceAttestation,noticeVerifiedStatementMatches,reviewedNoticeVerifierPlan} from '../../scripts/lib/notice-source-attestation';
 import {
@@ -205,4 +205,25 @@ test('repository-only terms cannot clear a package carrying a Mach-O program', (
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+
+test('Standard Webhooks notice is limited to the verified JavaScript publishing scope',()=>{
+ const supplements=path.resolve(import.meta.dir,'../../packages/xpod-api/notice-supplements');
+ const entry=JSON.parse(readFileSync(path.join(supplements,'index.json'),'utf8')).entries
+  .find((row:{name:string})=>row.name==='standardwebhooks');
+ const source=entry.sourceOriginals;
+ const format='git-object-paths-v1';
+ const proof=inspectNoticeGitObjectPaths(readFileSync(path.join(supplements,source.archive.path)),source.commit,1024*1024);
+ const signed=source.attestation.policy;
+ const members=new Map(proof.members).set('LICENSE',Buffer.from('Apache repository root terms'));
+ expect([...standardWebhooksNoticeMembers(format,signed,members).keys()]).toEqual(['libraries/LICENSE']);
+ expect(()=>standardWebhooksNoticeMembers(undefined,signed,members)).toThrow('reviewed signed JavaScript release');
+ expect(()=>standardWebhooksNoticeMembers(format,undefined,members)).toThrow('reviewed signed JavaScript release');
+ expect(()=>standardWebhooksNoticeMembers(format,{...signed,workflow:'.github/workflows/python-release.yml'},members))
+  .toThrow('reviewed signed JavaScript release');
+ for(const key of proof.members.keys()){
+  const changed=new Map(members).set(key,Buffer.from('changed'));
+  expect(()=>standardWebhooksNoticeMembers(format,signed,changed)).toThrow('source original differs');
+ }
 });
