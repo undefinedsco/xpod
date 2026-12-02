@@ -84,6 +84,11 @@ export function matchesObservedJobName(actual: unknown, expected: string): boole
  * caller workflow allowlist or serialized observation can grant this authority.
  * This does not download a product or attest the builder's actual checkout. */
 interface OriginPolicy {
+  currentWorkflowContract?: Readonly<{
+    event: string;
+    branch: string;
+    requiredSteps: readonly string[];
+  }>;
   sourceBindingGroups?:readonly GitHubSourceBindingGroup[];
   workflowPath: string;
   workflowSha256: string;
@@ -1458,6 +1463,11 @@ export async function observeModuleProductGitHubOrigin(input: ArtifactAcquisitio
     ...policies[module], workflowPath: `.github/workflows/${module}-module-product.yml`,
     ...(module==='api'?{stagingPushWorkflowSha256s:['91f8945206ed87a1621a5a37b2762aa2aacfde988b3fa775fe398568a9910377','2db71cbf4f6f46a433c397866585374d91b76c89bf79f173b5aae181dc2087b6','db6ca21afa33d572f24a92e96c88f425d1bf46a86d966a55be4c10de4d812263','c4aa6b7ea6e384adab1e517a903e50d574c8afb2eb92d8c54dc919320652c5b0','b7a91e8c0b61f8a80a3de2c6c93e78f1d2f9637a741bff7ac2592882ba0c831e','04f75d2913e3b6b504cf547d8ba17d1c0011a0a563f42ff708f4ba3f10978153']}:{}),
     events: module==='api'?['workflow_dispatch','pull_request','push']:['workflow_dispatch','pull_request'], target,
+    ...(module==='api'?{currentWorkflowContract:{
+      event: 'workflow_dispatch',
+      branch: 'staging',
+      requiredSteps: ['Upload preview product and its original evidence'],
+    }}:{}),
     sourceBindings: [{ path: 'scripts/module-product-targets.ts', sha256: 'd04fb106ca349179e4b99869c68cbb85b8d9a9f30e8d60b927a5eceab9e2f25f',reviewedSha256:['5ef511f448c90a6fc9e767fd8224ef890b5fc04d2b6514f85697a0a529fb3eb4'] }],
     artifactNames: coordinates => [`${module}-module-products-${target}-${coordinates.sourceSha}-${coordinates.runId}-${coordinates.runAttempt}`],
     jobName: () => `products (${target})`,
@@ -2010,9 +2020,14 @@ async function observeGitHubOrigin(input: ArtifactAcquisitionInput, options: { t
   // repository's workflow on reviewed staging is the authority, so an unregistered
   // workflow hash no longer fails. A registered hash still selects its own historical
   // job contract; anything else uses the policy's current (newest) contract.
-  const reviewedVersion = policy.reviewedWorkflowVersions?.find(row => row.workflowSha256 === workflowSha256)
-    ?? policy.reviewedWorkflowVersions?.find(row => row.workflowSha256 === policy.workflowSha256)
-    ?? policy.reviewedWorkflowVersions?.at(-1);
+  const historicalVersion = policy.reviewedWorkflowVersions?.find(row => row.workflowSha256 === workflowSha256);
+  const currentContract = historicalVersion ? undefined : policy.currentWorkflowContract;
+  const reviewedVersion = historicalVersion ?? (currentContract ? undefined
+    : policy.reviewedWorkflowVersions?.find(row => row.workflowSha256 === policy.workflowSha256)
+      ?? policy.reviewedWorkflowVersions?.at(-1));
+  if(currentContract&&(run.event!==currentContract.event||run.head_branch!==currentContract.branch)) {
+    fail('current workflow requires ' + currentContract.event + ' on ' + currentContract.branch);
+  }
   if((policy.stagingPushWorkflowSha256||policy.stagingPushWorkflowSha256s) && run.event==='push' && (run.head_branch!=='staging' || input.sourceSha!==input.runHeadSha))fail('CSS push requires the staging parent and exact source');
   const expectedJobName = reviewedVersion?.jobName ?? policy.jobName;
   let sourceBindings=[...(reviewedVersion?.sourceBindings ?? policy.sourceBindings ?? [])];
@@ -2091,7 +2106,7 @@ async function observeGitHubOrigin(input: ArtifactAcquisitionInput, options: { t
   if (!observedGitHubJobWindowAccepted(job,artifact,input)
     || !job.steps?.some((step: any) => step.name === (selectedJobContract?.requiredStep??policy.requiredStep)
       && step.status === 'completed' && step.conclusion === 'success')
-    || !(selectedJobContract?.requiredSteps??policy.requiredSteps ?? []).every(name => job.steps?.some((step: any) => step.name === name && step.status === 'completed' && step.conclusion === 'success'))) fail('producer job/attempt window mismatch');
+    || !(selectedJobContract?.requiredSteps??currentContract?.requiredSteps??policy.requiredSteps??[]).every(name => job.steps?.some((step: any) => step.name === name && step.status === 'completed' && step.conclusion === 'success'))) fail('producer job/attempt window mismatch');
   for(const name of policy.sourceGroupAncestorJobs?.(selectedSourceGroup)??policy.requiredAncestorJobs??[]){
     const ancestors=jobs.jobs.filter((candidate:any)=>candidate.name===name);
     if(ancestors.length!==1||!observedGitHubAncestorJobAccepted(ancestors[0],job,input))fail('exact native ancestor job/attempt closure mismatch');
