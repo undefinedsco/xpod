@@ -51,11 +51,11 @@ export function redactProviderProxyUrl(value: string | undefined | null): string
 }
 
 export function discoverSystemProviderProxy(): string | undefined {
-  const environmentProxy = process.env.HTTPS_PROXY ?? process.env.https_proxy
-    ?? process.env.HTTP_PROXY ?? process.env.http_proxy;
-  if (environmentProxy) return normalizeProviderProxyUrl(environmentProxy);
-  if (process.platform !== 'darwin') return undefined;
   try {
+    const environmentProxy = process.env.HTTPS_PROXY ?? process.env.https_proxy
+      ?? process.env.HTTP_PROXY ?? process.env.http_proxy;
+    if (environmentProxy) return normalizeProviderProxyUrl(environmentProxy);
+    if (process.platform !== 'darwin') return undefined;
     const output = execFileSync('/usr/sbin/scutil', ['--proxy'], { encoding: 'utf8', timeout: 1_000 });
     const enabled = /HTTPSEnable\s*:\s*1/u.test(output);
     const host = output.match(/HTTPSProxy\s*:\s*([^\s]+)/u)?.[1];
@@ -434,7 +434,8 @@ export class ProviderHttpTransport {
       ? (hostname) => awaitProviderSignal(() => this.resolver(hostname), signal)
       : this.resolver;
     const targetResolution = await this.resolveTarget(url, allowPrivateNetwork, true, resolver);
-    const normalizedProxy = normalizeProviderProxyUrl(proxy) ?? this.systemProxy;
+    // systemProxy is only an explicit local-proxy trust list; it is never a fallback proxy.
+    const normalizedProxy = normalizeProviderProxyUrl(proxy);
     const trustedLocalSystemProxy = normalizedProxy !== undefined
       && normalizedProxy === this.systemProxy;
     const pinProxyTarget = Boolean(process.versions.bun || signal);

@@ -24,7 +24,7 @@ const RUNTIME_ESM_PACKAGES = [{
 }];
 const RUNTIME_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.json', '.node', '.wasm', '.so', '.dylib', '.dll']);
 const RUNTIME_ESM_BUILD_OPTIONS = {
-  bundle: true, platform: 'node', format: 'esm', target: 'node22', logLevel: 'silent',
+  bundle: true, platform: 'node', format: 'esm', target: 'node24', logLevel: 'silent',
   minify: true, keepNames: true,
   banner: { js: "import { createRequire as __xpodCreateRequire } from 'node:module'; const require = __xpodCreateRequire(import.meta.url);" },
 };

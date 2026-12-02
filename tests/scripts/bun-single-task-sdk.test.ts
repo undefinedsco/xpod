@@ -42,7 +42,7 @@ describe('single-binary Task SDK', () => {
           const gateway = await require('./gateway-probe.cjs').probe();
           console.log(JSON.stringify({ compiledLoader: true, sdkVersion: sdk.VERSION, gateway }));
         })().catch(error => { console.error(error); process.exitCode = 1; });
-      `, { loader: 'ts', format: 'cjs', target: 'node22' });
+      `, { loader: 'ts', format: 'cjs', target: 'node24' });
       fs.mkdirSync(path.join(stageRoot, 'dist'));
       fs.writeFileSync(path.join(stageRoot, 'dist/__cli__.cjs'), cli.code);
       fs.writeFileSync(path.join(stageRoot, 'package.json'), '{}');

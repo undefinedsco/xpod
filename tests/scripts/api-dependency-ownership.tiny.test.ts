@@ -160,11 +160,30 @@ it('locks the current Pi SDK at 1.7.0 in both application manifests and the API 
   for (const file of manifestPaths) {
     const live = JSON.parse(readFileSync(file, 'utf8'));
     const prior = current(file);
-    expect(prior.dependencies['@mariozechner/pi-coding-agent']).toBe('^0.55.1');
+    const { '@mariozechner/pi-coding-agent': historicalPi, ...unchanged } = prior.dependencies;
+    expect(historicalPi).toBe('^0.55.1');
+    if (file === 'packages/xpod-api/package.json') {
+      // Local Inngest starts from an on-demand download. ACP runners use an explicitly installed adapter.
+      delete unchanged['inngest-cli'];
+      delete unchanged['@zed-industries/claude-code-acp'];
+      delete unchanged['@zed-industries/codex-acp'];
+    }
+    // The Pi 1.7 candidate replaces the historical CLI with the programmatic SDK
+    // runtime. Root additionally carries the SDK's own runtime peers; the API
+    // manifest declares only what its capability bundles load.
+    const piRuntime = {
+      '@earendil-works/pi-ai': '1.7.0',
+      [sdk]: '1.7.0',
+      ...(file === 'package.json'
+        ? {
+          '@earendil-works/chord': '1.7.0',
+          '@earendil-works/pi-schema': '1.7.0',
+          tar: '^7.5.3',
+        }
+        : {}),
+    };
+    expect(live.dependencies).toEqual({ ...unchanged, ...piRuntime });
     expect(live.dependencies['@mariozechner/pi-coding-agent']).toBeUndefined();
-    expect(live.dependencies[sdk]).toBe('1.7.0');
-    expect(live.dependencies['@earendil-works/pi-ai']).toBe('1.7.0');
-    if (file === 'packages/xpod-api/package.json') expect(live.dependencies['inngest-cli']).toBeUndefined();
     const workspace = file === 'package.json' ? '' : 'packages/xpod-api';
     expect(liveLock.workspaces[workspace].dependencies).toEqual(live.dependencies);
   }

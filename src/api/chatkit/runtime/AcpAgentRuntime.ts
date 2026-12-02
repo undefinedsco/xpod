@@ -1046,7 +1046,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       case 'codebuddy':
         return [ ...this.resolveLocalBin('codebuddy'), '--acp' ];
       case 'codex':
-        return this.resolveLocalBin('codex-acp');
+        return this.resolveRequiredAdapter('codex-acp');
       default:
         // Claude and AGY only launch through the reviewed installation; a
         // host-bin or former package-bin fallback must never be selected here.
@@ -1056,6 +1056,15 @@ export class AcpAgentRuntime implements RunExecutionBackend {
 
   private resolveLocalBin(binName: string): string[] {
     return packageBinArgv(PACKAGE_ROOT, binName);
+  }
+
+  private resolveRequiredAdapter(binName: string): string[] {
+    const argv = this.resolveLocalBin(binName);
+    // packageBinArgv falls back to the bare name when there is no installed launcher.
+    if (argv.length === 1 && argv[0] === binName) {
+      throw new Error(`ACP adapter is not installed: ${binName}. Install it or supply runner.argv.`);
+    }
+    return argv;
   }
 
   private buildRunnerEnv(

@@ -29,6 +29,8 @@ export const DEFAULT_SERVICE_MODULES = ['css', 'api'] as const satisfies readonl
 export const MODULE_API_VERSION = 1;
 /** Exact version syntax accepted in module registry requests and install paths. */
 export const MODULE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?$/u;
+/** A registry copy may carry every file except package.json in this one uncompressed inner archive. */
+export const MODULE_PAYLOAD_PATH = 'payload.tar';
 
 /** Supported artifact targets, shared by installation and release tooling. */
 export const MODULE_TARGETS = [

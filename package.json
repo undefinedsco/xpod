@@ -28,7 +28,7 @@
     "scripts/patch-jose.js"
   ],
   "engines": {
-    "node": ">=22 <27",
+    "node": ">=24 <25",
     "bun": ">=1.4.2"
   },
   "main": "./dist/index.js",
@@ -191,7 +191,7 @@
     "@playwright/test": "^1.57.0",
     "@types/http-proxy": "^1.17.17",
     "@types/nat-upnp": "^1.1.5",
-    "@types/node": "^22.0.0",
+    "@types/node": "^24.10.1",
     "@types/pg": "^8.10.2",
     "@types/react": "^19.2.5",
     "@types/react-dom": "^18.2.22",
@@ -340,7 +340,7 @@
       "@solid/community-server": "8.0.0-alpha.1",
       "@types/semver": "7.7.1",
       "@undefineds.co/drizzle-solid": "0.3.26",
-      "@undefineds.co/models": "0.2.63",
+      "@undefineds.co/models": "0.2.64",
       "acme-client": "^5.1.3",
       "ai": "^6.0.6",
       "arrayify-stream": "2.0.1",

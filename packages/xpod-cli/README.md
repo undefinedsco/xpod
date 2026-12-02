@@ -23,10 +23,10 @@ preview packages auth and AFS client capabilities; AgentFS is the internal AFS
 engine. Unified optional server-module startup is still a design, not an
 implemented feature. Command display name **Xpod CLI**, binary
 `xpodcli`, candidate package `@undefineds.co/xpod-cli`, candidate version
-`0.1.0-preview.1`.
+`0.1.0-preview.3`.
 
 Current delivery uses an external runtime: installed **Bun >=1.3.8**, or
-**Node.js >=22.13** when Bun is absent. It bundles Node-compatible ESM and the
+**Node.js 24** when Bun is absent. It bundles Node-compatible ESM and the
 native AgentFS helper, with no Bun/Node executable or JavaScriptCore libraries.
 The launcher selects once; a failing command is never retried under another
 runtime. Older embedded-runtime previews are historical artifacts.

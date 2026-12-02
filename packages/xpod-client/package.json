@@ -1,6 +1,6 @@
 {
   "name": "@undefineds.co/xpod-client",
-  "version": "0.1.0-preview.1",
+  "version": "0.1.0-preview.2",
   "description": "Shared Xpod authentication and Pod HTTP runtime client",
   "license": "MIT",
   "type": "module",
@@ -32,11 +32,11 @@
   "devDependencies": {
     "@inrupt/solid-client-authn-node": "^3.1.1",
     "typescript": "5.5",
-    "@types/node": "^22",
+    "@types/node": "^24.10.1",
     "@undefineds.co/xpod-cli": "workspace:*"
   },
   "engines": {
-    "node": ">=22.13"
+    "node": ">=24 <25"
   },
   "peerDependenciesMeta": {
     "@inrupt/solid-client-authn-node": {

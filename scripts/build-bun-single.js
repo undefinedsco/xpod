@@ -345,7 +345,7 @@ async function bundlePackageMain(packageName, packageDir, packageJson, stageDir)
     keepNames: true,
     platform: 'node',
     format: 'cjs',
-    target: 'node22',
+    target: 'node24',
     logLevel: 'silent',
     external: COMMON_BUNDLE_EXTERNALS,
     plugins: [
@@ -524,7 +524,7 @@ async function main() {
     keepNames: true,
     platform: 'node',
     format: 'cjs',
-    target: 'node22',
+    target: 'node24',
     logLevel: 'silent',
     external: COMMON_BUNDLE_EXTERNALS,
     plugins: [kyUniversalBrowserPlugin, sharedDataFactoryPlugin(cliOutputPath), sharedLoggerFactoryPlugin(cliOutputPath)],

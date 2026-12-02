@@ -1,6 +1,6 @@
 {
   "name": "@undefineds.co/ai-connections-runtime",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "private": false,
   "type": "module",
   "license": "MIT",
@@ -48,12 +48,12 @@
     "test": "vitest run --config ../../vitest.packages.config.mts"
   },
   "dependencies": {
-    "@undefineds.co/models": "0.2.63",
+    "@undefineds.co/models": "0.2.64",
     "@undefineds.co/extension-host-contracts": "workspace:*"
   },
   "devDependencies": {
     "typescript": "^6.0.3",
-    "@types/node": "^22",
+    "@types/node": "^24.10.1",
     "vitest": "^4.1.8",
     "@undefineds.co/xpod-cli": "workspace:*"
   },

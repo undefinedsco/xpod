@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { AcpAgentRuntime } from '../../src/api/chatkit/runtime/AcpAgentRuntime';
+import * as packageBins from '../../src/runtime/package-bins';
 import { sanitizeRuntimeEnv } from '../../src/runtime/safe-env';
 
 describe('ACP Thread Runtime', () => {
@@ -37,6 +38,25 @@ describe('ACP Thread Runtime', () => {
       } else {
         process.env[key] = savedEnv[key];
       }
+    }
+  });
+
+  it('reports that the Codex ACP adapter is not installed before spawning', async () => {
+    const resolve = vi.spyOn(packageBins, 'packageBinArgv').mockImplementation((_root, bin) => [bin]);
+    try {
+      const runtime = new AcpAgentRuntime();
+      const events = runtime.run({
+        threadId: 'thread-missing-adapter',
+        prompt: 'hello',
+        config: { workspace: workspaceRef, runner: { type: 'codex', protocol: 'acp' } },
+      })[Symbol.asyncIterator]();
+      await expect(events.next()).resolves.toMatchObject({
+        done: false,
+        value: { type: 'error', message: expect.stringContaining('ACP adapter is not installed: codex-acp') },
+      });
+      await expect(events.next()).resolves.toMatchObject({ done: true });
+    } finally {
+      resolve.mockRestore();
     }
   });
 

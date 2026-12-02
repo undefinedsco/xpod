@@ -458,7 +458,7 @@ test('workflow blocks every lane on the same-run successful producer and uses ar
   assert.equal(acquire.if, "matrix.runtime == 'bun'"); assert.equal(acquire.env.SUPPLY_ARTIFACT_ID, '${{ needs.normal_afs.outputs.artifact-id }}'); assert.equal(acquire.env.SUPPLY_ARTIFACT_SHA256, '${{ needs.normal_afs.outputs.artifact-digest }}');
 });
 
-test('actual Bun entry qualifies Node 22 but refuses an extended parent budget outside the canonical recipe', () => fixture(root => {
+test('actual Bun entry qualifies Node 24 but refuses an extended parent budget outside the canonical recipe', () => fixture(root => {
   const control = path.join(root, 'control'); fs.mkdirSync(control);
   const cliDirectory = path.join(root, 'cli-evidence'), executed = path.join(root, 'candidate-executed');
   write(path.join(root, 'scripts/check-cli-publication.cjs'), `require('node:fs').writeFileSync(${JSON.stringify(executed)},'unexpected')`);
@@ -475,7 +475,7 @@ test('portable fixture isolates and restores a different CI run and attempt in a
   const env = { ...process.env, GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'undefinedsco/xpod', GITHUB_RUN_ID: '38850607818', GITHUB_RUN_ATTEMPT: '7' };
   // Start an independent test runner, rather than inheriting node:test child IPC mode.
   delete env.NODE_TEST_CONTEXT;
-  const result = spawnSync(process.execPath, ['--test', '--test-name-pattern=^portable original verifier', __filename], {
+  const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern=^portable original verifier', __filename], {
     env,
     encoding: 'utf8', timeout: 10000,
   });

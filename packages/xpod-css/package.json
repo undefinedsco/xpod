@@ -10,7 +10,7 @@
     "build:components": "bun scripts/build-components.ts"
   },
   "engines": {
-    "node": ">=22.13",
+    "node": ">=24 <25",
     "bun": ">=1.4.2"
   }
 }

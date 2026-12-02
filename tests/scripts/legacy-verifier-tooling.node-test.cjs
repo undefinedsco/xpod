@@ -8,7 +8,7 @@ const { spawnSync } = require('node:child_process');
 const repository = path.resolve(__dirname, '../..');
 
 test('locked standalone tooling runs original aggregate CLI in a clean Git scope and rejects drift', () => {
-  assert.equal(process.versions.node.split('.')[0], '22', 'This tooling contract runs under the declared Node 22');
+  assert.equal(process.versions.node.split('.')[0], '24', 'This tooling contract runs under the declared Node 24');
   const parent = path.join(fs.realpathSync(os.tmpdir()), '.test-data/xpod-legacy-verifier'); fs.mkdirSync(parent, { recursive: true });
   const owned = fs.mkdtempSync(path.join(parent, 'case-')), root = path.join(owned, 'source'); fs.mkdirSync(root);
   const git = (...args) => { const r = spawnSync('git', args, { cwd: root, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
@@ -39,7 +39,7 @@ test('locked standalone tooling runs original aggregate CLI in a clean Git scope
         const args = ['scripts/release-gate-evidence.cjs', 'verify-root-compat', '--source-sha', fixture.args.sourceSha, '--run-id', fixture.args.runId, '--archive-dir', fixture.root, '--out', path.join(fixture.root, 'compat.receipt.json')];
         const run = override => { fs.rmSync(path.join(tools.directory, 'verification.receipt.json'), { force: true }); return execute(args, { ...env, ...override }); };
         const success = run(); assert.equal(success.status, 0, success.stdout + success.stderr); assert.equal(JSON.parse(fs.readFileSync(path.join(fixture.root, 'compat.receipt.json'))).lanes.length, 6);
-        const facts = JSON.parse(fs.readFileSync(path.join(tools.directory, 'verification.receipt.json'))); assert.equal(facts.actualNode.split('.')[0], '22'); assert.equal(facts.semver.version, '7.8.5'); assert.ok(facts.semver.entry.startsWith(tools['node-path'] + path.sep));
+        const facts = JSON.parse(fs.readFileSync(path.join(tools.directory, 'verification.receipt.json'))); assert.equal(facts.actualNode.split('.')[0], '24'); assert.equal(facts.semver.version, '7.8.5'); assert.ok(facts.semver.entry.startsWith(tools['node-path'] + path.sep));
         const raw = path.join(fixture.receipts[0].directory, fixture.receipts[0].receipt.steps[0].stdout.path); fs.appendFileSync(raw, 'tampered');
         const tampered = run(); assert.notEqual(tampered.status, 0); assert.match(tampered.stderr, /raw|binding|hash/i);
         const semver = path.join(tools['node-path'], 'semver'), absent = path.join(tools['node-path'], 'semver-absent'); fs.renameSync(semver, absent);

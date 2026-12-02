@@ -129,16 +129,16 @@ Cloud 场景使用 Node 启动同一 API 制品和独立 CSS，并在隔离 Bun 
 
 ### Models 依赖的切换顺序
 
-候选版通过共享 Models 的 `aiConnectionModelSelectionResource` 和 `aiConnectionModelSelectionEntryResource` 按连接读写模型选择。已用 Node 和 Bun 读回注册表的 0.2.63 和本机的 0.2.64 候选包。0.2.63 缺少这两个运行时导出，本机 0.2.64 已包含它们。正式依赖目录和锁文件目前仍指定 0.2.63，已验收的本地安装包使用独立构建的 0.2.64 覆盖包。0.2.64 须先通过 Models 仓库的独立发布流程。
+候选版通过共享 Models 的 `aiConnectionModelSelectionResource` 和 `aiConnectionModelSelectionEntryResource` 按连接读写模型选择。已用 Node 和 Bun 读回注册表的 0.2.63 和本机的 0.2.64 候选包。0.2.63 缺少这两个运行时导出，本机 0.2.64 已包含它们。此前验收的本地安装包使用独立构建的 0.2.64 覆盖包。公开注册表现已提供 0.2.64，API 生产器和共享 AI 连接相关工作区已更新依赖与 Bun 锁文件。
 
 合成候选树在干净的 macOS arm64 APFS 工作区运行了标准生产器的本机入口。冻结安装、依赖图核验、共享包构建和依赖状态检查都通过，API 编译在上述两个导出报错。随后仅在隔离工作区替换已安装的 Models 为摘要核对过的 0.2.64 私有候选，Node 成功导入两项，API 编译和预览暂存通过。正式构建仍需以公开发行包更新锁文件。
 
-Models 0.2.64 的本地候选固定在独立仓库提交 `04bfffdd7dd8`。冻结的 Bun 安装和按 Models 发布工作流执行的 Yarn 安装各通过 247 项测试，并生成字节一致的包。该包在独立消费者中通过 Bun 和 Node 的逐连接模型读回及审批条件写入。新归档包含审批序列化结果检查，公开注册表仍未提供该版本。
+Models 0.2.64 的本地候选固定在独立仓库提交 `04bfffdd7dd8`。冻结的 Bun 安装和按 Models 发布工作流执行的 Yarn 安装各通过 247 项测试，并生成字节一致的包。该包在独立消费者中通过 Bun 和 Node 的逐连接模型读回及审批条件写入。该次本地归档包含审批序列化结果检查。
 
 .37 macOS arm64 私有 API 使用新 Models 包和签名桌面 CLI。Bun 与 Node 均从 Gateway 实际读回两份审批静态资源并校验摘要，再在等待审批时终止进程树。重启后读回同一审批和执行回合。旧 ETag 的批准返回 412，有效批准返回 205，重复批准只读取，目标文件只修改一次。Pod 的回合与审批元数据未保存私有编辑内容。
 
-1. Models 发布后，从正式注册表读回版本、源码对应关系和完整性值，再更新 Xpod 的依赖与锁文件。
-2. 在干净工作树从正式注册表按锁文件安装，用 Bun 和 Node 核对两个资源都能加载，并复验逐连接模型选择、旧数据读取与审批送达。
+1. 公开注册表返回 0.2.64，下载的归档 SHA-512 与注册表及 Xpod 锁文件相符。Models 的 [v0.2.64 发布作业](https://github.com/undefinedsco/models/actions/runs/46628109970) 与 [CI](https://github.com/undefinedsco/models/actions/runs/46628038429) 均在标签指向的 `e328135adc7b` 成功。注册表元数据未提供 `gitHead` 或独立构建证明。
+2. 独立工作树使用 `bun install --frozen-lockfile` 安装成功，Bun 1.4.2 和 Node 24 都从正式安装包加载了两个资源。逐连接模型选择、旧数据读取与审批送达还须在合并后的候选实包复验。
 3. 用同一锁文件构建并验收 Xpod 候选产物，记录安装后的 Models 版本和完整性值。
 
 ### .31 流式等待与取消

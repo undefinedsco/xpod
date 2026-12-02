@@ -638,29 +638,36 @@ function rootCompatArchivePath(archive) {
 }
 function retainRootCompatArchive(file, directory, archive) {
   const relative = rootCompatArchivePath(archive), destination = path.join(directory, relative);
-  const stat = fs.lstatSync(file), maximum = 128 * 1024 * 1024;
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== archive.bytes || stat.size > maximum) fail('compat retained archive source invalid');
+  const maximum = 128 * 1024 * 1024;
+  // Path stats and fd stats must both be BigInt: on Windows `fs.stat` reports
+  // numbers while `fstat(..., { bigint: true })` reports exact BigInt inodes, so
+  // mixing them makes the same file look changed once the inode exceeds 2^53.
+  const stat = fs.lstatSync(file, { bigint: true });
+  if (!Number.isSafeInteger(archive.bytes) || archive.bytes < 0 || archive.bytes > maximum
+    || !stat.isFile() || stat.isSymbolicLink() || stat.size !== BigInt(archive.bytes) || stat.size > BigInt(maximum)) {
+    fail('compat retained archive source invalid');
+  }
   fs.mkdirSync(path.join(directory, 'archives'));
-  const archiveDirectory = fs.lstatSync(path.join(directory, 'archives'));
+  const archiveDirectory = fs.lstatSync(path.join(directory, 'archives'), { bigint: true });
   const input = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-  let output, failure, total = 0;
+  let output, failure, total = 0n;
   try {
     const before = fs.fstatSync(input, { bigint: true });
-    if (before.dev !== BigInt(stat.dev) || before.ino !== BigInt(stat.ino)) fail('compat retained archive source changed');
+    if (before.dev !== stat.dev || before.ino !== stat.ino) fail('compat retained archive source changed');
     output = fs.openSync(destination, 'wx', 0o600);
-    const ownedOutput = fs.fstatSync(output);
+    const ownedOutput = fs.fstatSync(output, { bigint: true });
     const buffer = Buffer.alloc(65536), sha256 = createHash('sha256'), sha512 = createHash('sha512');
     for (let count; (count = fs.readSync(input, buffer, 0, buffer.length, null)) > 0;) {
-      total += count;
-      if (total > archive.bytes || total > maximum) fail('compat retained archive source grew');
+      total += BigInt(count);
+      if (total > BigInt(archive.bytes) || total > BigInt(maximum)) fail('compat retained archive source grew');
       const chunk = buffer.subarray(0, count); fs.writeFileSync(output, chunk); sha256.update(chunk); sha512.update(chunk);
     }
     const after = fs.fstatSync(input, { bigint: true });
     if (after.size !== before.size || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs
-      || total !== archive.bytes || sha256.digest('hex') !== archive.sha256
+      || total !== BigInt(archive.bytes) || sha256.digest('hex') !== archive.sha256
       || 'sha512-' + sha512.digest('base64') !== archive.integrity) fail('compat retained archive mismatch');
     fs.fsyncSync(output);
-    const currentDirectory = fs.lstatSync(path.join(directory, 'archives')), currentOutput = fs.lstatSync(destination);
+    const currentDirectory = fs.lstatSync(path.join(directory, 'archives'), { bigint: true }), currentOutput = fs.lstatSync(destination, { bigint: true });
     if (!currentDirectory.isDirectory() || currentDirectory.isSymbolicLink()
       || currentDirectory.dev !== archiveDirectory.dev || currentDirectory.ino !== archiveDirectory.ino
       || !currentOutput.isFile() || currentOutput.isSymbolicLink()

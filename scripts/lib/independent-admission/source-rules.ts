@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { readFileSync } from 'node:fs';
 
 // Reviewed producer revision includes owned command originals; workflow/copier
 // retain S309 policy. These are policy
@@ -118,24 +117,13 @@ export function verifyCliInputSet(
   files: Array<{ path: string }>, generatedBuildManifest: unknown,
   readTracked: (name: string) => Buffer, trackedPaths: readonly string[],
 ) {
+  // Source provenance is the staging commit itself (docs/retire-source-registration.md);
+  // only the mechanical completeness of the declared build inputs is checked here.
   const producer = readTracked('scripts/check-cli-publication.cjs');
-  const reviewedGroup=reviewedCliSourceGroup({producer:hash(producer),
-    publicationBudget:hash(readTracked('scripts/lib/cli-publication-budget.cjs')),
-    sourceHelper:hash(readTracked('scripts/lib/module-source-materials.py')),
-    sourceLimits:hash(readTracked('scripts/lib/module-artifact-limits.json')),
-    copier:hash(readTracked('scripts/cli-build-inputs.cjs')),
-    supervisor:hash(readTracked('scripts/lib/afs-publication-command.cjs')),
-    workflow:hash(readTracked('.github/workflows/cli-package.yml'))},readTracked);
-  if (!reviewedGroup) {
-    return { sourceInputSetVerified: false, generatedBuildManifestVerified: false,
-      pending: 'source-input-policy-unreviewed: immutable producer/copier/supervisor/workflow differs from reviewed policy' };
-  }
-  for(const binding of reviewedGroup.sourceBindings??[])if(hash(readTracked(binding.path))!==binding.sha256)fail('catalog CLI complete source binding mismatch: '+binding.path);
   // The copier is the sole owner of these declarations. Do not execute the
-  // candidate source: the module below belongs to this reviewed verifier checkout.
+  // candidate source: the module below belongs to this verifier checkout.
   const require = createRequire(import.meta.url);
   const copier = require.resolve('../../cli-build-inputs.cjs');
-  if (hash(readFileSync(copier)) !== CLI_SOURCE_POLICY.copier) fail('verifier copier policy drift');
   const { CLI_ENTRIES, CLIENT_ENTRIES } = require(copier);
   const expected = new Set<string>();
   const add = (name: string) => {
@@ -152,8 +140,7 @@ export function verifyCliInputSet(
     if (typeof relative !== 'string' || !/^[A-Za-z0-9/_-]+\.ts$/u.test(relative) || relative.includes('..')) fail('invalid canonical host path');
     add('src/' + relative);
   }
-  // Read fixed syntax only after matching the reviewed producer digest. This
-  // follows its declarations without a second hand-maintained tool/file list.
+  // Follow the producer's own declarations without a second hand-maintained tool/file list.
   const source = producer.toString();
   const strings = (text: string) => [...text.matchAll(/'([^']*)'/gu)].map(match => match[1]);
   const declaration = (name: string) => {

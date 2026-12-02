@@ -32,7 +32,10 @@
 - [ ] `owned-mode-command-input.node-test.cjs`「a short-lived same-group descendant drains naturally」偶发失败（本地 3 次失败 1 次），时序相关
 - [ ] QLever `test_qlever_audit_site_diagnostic` 的 `NativeAuditTimer.test_real_owned_timer_keeps_primary_and_nonlease_closing` 偶发失败（`summary()` 返回 None；依赖 0.9 秒真实计时窗口，CI 负载高时时序相关；2026-11-28，#247 第 1 次）
 - [ ] RC 70 分钟的关键路径是 macOS 桌面构建（3→57 分钟）加桌面验收（57→69）；部署、三模式验收、Private17 那条链 55 分钟已结束。桌面构建里「从干净源码产出 API 能力」占 27 分钟（各阶段分散：打包 4.3、Inngest 输入 4、stage 3 分钟等，没有单点可砍）。结构性办法是按「可选组件」方向让桌面不再内置 API 模块、改为按需下载，RC 可省约 27 分钟；属于产品方向变更，待确认
-- [ ] CI 工具链从 Node 22 统一到 24，`engines` 改为单一 LTS（约 35 处；对 npm 用户是破坏性变化，单独 PR）
+- [ ] CI 工具链从 Node 22 统一到 24，`engines` 改为单一 LTS（对 npm 用户是破坏性变化，分批做）
+  - [ ] 第 1 批：只写 `node-version: 22` 的工作流改为 24（`ci`、`candidate`、`release`、`module-release`、`packages-release`、`release-desktop`）。`legacy-verifier-tooling` 测试在非 Node 22 下跳过，该工具只服务 `legacy-root-compat.yml`，后者保留 22
+  - [ ] 第 2 批：`engines`、`@types/node`、`check-native-abi.cjs` 默认值、esbuild `target: 'node22'`；等 ACP 适配器移出 API 包的 PR 合入后再改 `package.json`，避免冲突
+  - [ ] 第 3 批：精确钉死 `22.21.1` 的产物与 AFS 原生链（`read-normal-registry-artifacts.cjs` 的工具链检查、`agentfs-native-ci/*`、`module-installed-consumer`、`api-module-product`、`css-module-product` 等），需要重建原生验收证据；`cli-package.yml`、`guangzhou-test.yml` 的当前内容被旧准入按哈希登记，随 S6 删除旧准入后再改
 - [ ] 决定是否把 Mac mini 注册为自托管 runner，专供桌面构建和验收，不再占 GitHub 的 5 个 macOS 名额
 - [ ] xpod-pro `test_dispatch_inputs_are_immutable_and_revision_pinned` 在 main 上本来就失败（`installed_service_image` 有默认值），修正断言
 
@@ -99,8 +102,8 @@ staging 上连续几轮 RC 失败，原因都在外部，已逐个处理（只�
 
 - [x] S1 包检查与安装验收脚本独立成命令（#239）
 - [ ] S2 新发布工作流，先用 CLI/client 跑通到 `next` 并提升（工作流 #240；provenance 需要 `repository.url`，#243 在打包清单里写入；首次发布待重跑）
-- [ ] S3 API 瘦身（他平台原生文件、源码归档移出运行包、ACP 适配器移出），等 pi 升级合入
-- [ ] S4 API/CSS/AFS 四平台首发
+- [ ] S3 API 瘦身：[#254](https://github.com/undefinedsco/xpod/pull/254) 移除 API 包内的 Claude Code ACP 与 Codex ACP。ACP 按需下载由独立主线交付。
+- [ ] S4 API/CSS/AFS 四平台首发。API 在 ACP 移出后从 `staging` 跑四平台 `api/check`，据报告记录解包大小和检查结果。[基线运行](https://github.com/undefinedsco/xpod/actions/runs/46278016883) 的 darwin-arm64、darwin-x64、linux-arm64、linux-x64 分别为 398.8、406.4、413.7、422.7 MiB。
 - [ ] S5 桌面去掉 API 预置，改按需下载；RC/stable 桌面构建删去 API 构建
 - [ ] S6 删除旧独立发布工作流与只服务模块发布的准入代码
   - **提前**：旧准入里 API 构建流水线的"完整源码配方"（`module-source-phases.ts` / `github-origin.ts`）逐字节绑定 CLI/client 的 `package.json`，RC 桌面构建也走同一检查。结果是 CLI 每升一次版本，API 配方和 RC 桌面构建就会失败，CLI 实际上无法独立发版。先解开这层依赖：API 配方不应绑定 CLI 的清单（2026-11-28 #243 发现，当时改用发布时写入打包清单绕开）

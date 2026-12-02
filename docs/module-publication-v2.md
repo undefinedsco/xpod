@@ -36,6 +36,7 @@
    - 体积：包大小超过该模块的预算时阻断，预算写在模块目录声明里。
 3. **安装验收**（发布前，阻断）：在干净目录用随包 Bun 和 Node 分别安装该 tarball，经 `ModuleStore` 激活并真实启动模块，探测就绪；CLI 额外跑 `xpod --help` 与 `xpod module list`。
 4. **发布**：`npm publish --provenance --tag next`。provenance 由 GitHub Actions OIDC 签发，把包绑定到仓库、工作流文件、提交和运行编号，可用 `npm audit signatures` 校验。
+   - 发布形态：npm 对上万个文件的上传返回 503（2026-12-02 API darwin-arm64 两次实测，34,344 个文件）。包检查之后，`payload-pack.ts` 把除 `package.json` 外的全部文件放进一个不压缩的内层 `payload.tar`，`xpodModule.payload` 记录其路径、大小与 sha256；文件字节与权限不变。`ModuleStore` 安装时先核对并展开内层包（路径、成员类型与数量上限与外层相同，不得覆盖 `package.json`），再按原清单逐文件校验。安装验收与发布后验收都针对这个形态，因此模块首发前须先发布支持它的 CLI（`0.1.0-preview.3` 起）。
 5. **发布后验收**（阻断提升）：从 registry 重新下载，核对 SRI 与 provenance 指向本次运行，再按第 3 步装一遍。
 6. **提升**：通过后把 dist-tag 改为 `latest`，打 `<模块>-v<版本>` Git tag。失败时停在 `next`，`latest` 不变。
 
@@ -70,8 +71,8 @@
 |---|---|---|
 | S1 | 包检查与安装验收脚本独立成可单独运行的命令（复用现有平台检查与 consumer 脚本） | 无 |
 | S2 | 新发布工作流（构建 → 检查 → 验收 → `--provenance` 发布到 `next` → 回读验收 → 提升），先用 CLI/client 跑通 | S1 |
-| S3 | API 瘦身：剔除其他平台原生文件；源码归档移出运行包，改为 Release 附件；ACP 适配器移出（等 ACP 线定下安装方式） | pi 升级合入（`package.json`/`bun.lock` 变动） |
-| S4 | API、CSS、AFS 接入新工作流，四平台首发到 `next`，验收后提升。API 已接入 `module=api, mode=check`。四平台在原生 runner 上构建私有预览、检查包并用同源 CLI 安装启动。正式发布需接入已验证的源码、原生制品与许可原件，再走发布、回读和提升 | S2、S3 |
+| S3 | API 瘦身：剔除其他平台原生文件并移出源码归档；[#254](https://github.com/undefinedsco/xpod/pull/254) 移除 API 包内的 Claude Code ACP 和 Codex ACP，未安装时给出明确提示，调用方可显式指定 `argv` | ACP 按需安装由独立执行器主线交付 |
+| S4 | API、CSS、AFS 接入新工作流，四平台首发到 `next`，验收后提升。API 已接入；[移出 ACP 前的基线](https://github.com/undefinedsco/xpod/actions/runs/46278016883) 为 darwin-arm64 398.8、darwin-x64 406.4、linux-arm64 413.7、linux-x64 422.7 MiB。Pi 私有预览已在四个目标检查 API 包并用同源 CLI 验证启动。正式发布必须按合入提交的四平台 `api/check` 报告，并核对源码、原生制品与许可原件后再发布、回读和提升 | S2、S3 |
 | S5 | 桌面去掉 API 预置，改为首次使用时经 `ModuleStore` 下载；RC 与 stable 的桌面构建删去 API 构建步骤 | S4 |
 | S6 | 删除旧独立发布工作流与只服务模块发布的准入代码 | S4 稳定运行后 |
 

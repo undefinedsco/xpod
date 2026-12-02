@@ -128,10 +128,13 @@ test('manifest-only passed cannot replace absent original lane evidence', () => 
 test('actual lane entry refuses a mismatched Node before executing any packaging command', () => {
   const base=path.resolve('.test-data/legacy-root-compat-contract');fs.mkdirSync(base,{recursive:true});const out=path.join(base,'preflight-'+process.pid);
   const actual=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
+  // Pick a real lane; when this process already runs that lane's Node, report a different major for the duration.
+  const lane=rootCompatLanes().find(row=>row.runtime==='node'&&row.os==='ubuntu-latest'),versions=Object.getOwnPropertyDescriptor(process.versions,'node');
+  if(Number(process.versions.node.split('.')[0])===lane.node)Object.defineProperty(process.versions,'node',{...versions,value:`${lane.node-1}.0.0`});
   try {
-    assert.throws(()=>runRootCompatLane({sourceSha:actual,runId:'42',runAttempt:'1',runtime:'node',os:'ubuntu-latest',nodeMajor:String(Number(process.versions.node.split('.')[0])===22?24:22),consumerRoot:path.join(base,'consumer'),out}),/Node mismatch|checkout is dirty/);
+    assert.throws(()=>runRootCompatLane({sourceSha:actual,runId:'42',runAttempt:'1',runtime:'node',os:'ubuntu-latest',nodeMajor:String(lane.node),consumerRoot:path.join(base,'consumer'),out}),/Node mismatch|checkout is dirty/);
     const receipt=JSON.parse(fs.readFileSync(path.join(out,'lane.receipt.json'),'utf8'));assert.equal(receipt.steps.length,0);assert.ok(receipt.failure);
-  } finally {fs.rmSync(out,{recursive:true,force:true});}
+  } finally {Object.defineProperty(process.versions,'node',versions);fs.rmSync(out,{recursive:true,force:true});}
 });
 test('actual YAML keeps standalone triggers, strict matrix, parallel SDK/compat lanes and the deployment join with same accepted proof', () => {
   const names=['legacy-root-compat','ci','candidate','release'];
@@ -293,6 +296,30 @@ test('retention copies the original exclusively and rejects changed bytes withou
     assert.throws(()=>retainRootCompatArchive(file,out,archive));
     const bad=path.join(root,'bad');fs.mkdirSync(bad);assert.throws(()=>retainRootCompatArchive(file,bad,{...archive,sha256:'0'.repeat(64)}),/retained archive mismatch/);
   }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('retention compares path and fd identity as BigInt and still fails closed', () => {
+  const {retainRootCompatArchive}=require('../../scripts/release-gate-evidence.cjs');
+  const base=path.resolve('.test-data/legacy-root-retention');fs.mkdirSync(base,{recursive:true});const root=fs.mkdtempSync(path.join(base,'stat-precision-'));
+  const originals={lstatSync:fs.lstatSync,fstatSync:fs.fstatSync,openSync:fs.openSync};
+  // Windows reports Number inodes from lstat and exact BigInt inodes from fstat;
+  // beyond 2^53 those disagree unless both identities are read as BigInt.
+  const ino=2n**63n+1n,dev=2n**63n+3n;let sourceFd,drift=false,overridden=false;
+  const decorate=(stat,exact)=>Object.assign(Object.create(Object.getPrototypeOf(stat)),stat,exact?{dev,ino}:{dev:Number(dev),ino:Number(ino)});
+  try{
+    const bytes=Buffer.from('stat precision archive'),file=path.join(root,'source.tgz'),out=path.join(root,'out');fs.writeFileSync(file,bytes);fs.mkdirSync(out);
+    const archive={filename:'root.tgz',bytes:bytes.length,sha256:digest(bytes),integrity:'sha512-'+crypto.createHash('sha512').update(bytes).digest('base64')};
+    fs.openSync=(target,flags,mode)=>{const fd=originals.openSync(target,flags,mode);if(path.resolve(target)===file)sourceFd=fd;return fd;};
+    fs.lstatSync=(target,options)=>{const stat=originals.lstatSync(target,options);return path.resolve(target)===file?decorate(stat,options?.bigint===true):stat;};
+    fs.fstatSync=(fd,options)=>{const stat=originals.fstatSync(fd,options);return fd===sourceFd?decorate(stat,options?.bigint===true&&!drift):stat;};
+    assert.equal(retainRootCompatArchive(file,out,archive),'archives/root.tgz');
+    assert.deepEqual(fs.readFileSync(path.join(out,'archives/root.tgz')),bytes);
+    fs.rmSync(path.join(out,'archives'),{recursive:true});
+    drift=true;assert.throws(()=>retainRootCompatArchive(file,out,archive),/retained archive source changed/);
+    // Fail closed on a mismatched archive byte count instead of trusting a Number.
+    Object.assign(fs,originals);overridden=true;
+    assert.throws(()=>retainRootCompatArchive(file,out,{...archive,bytes:bytes.length-1}),/retained archive source invalid/);
+  }finally{if(!overridden)Object.assign(fs,originals);fs.rmSync(root,{recursive:true,force:true});}
 });
 
 for (const replacement of ['file', 'directory']) test('retention failure preserves replacement '+replacement+' and primary error', () => {

@@ -1619,7 +1619,7 @@ jobs:
           bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       # Retain the ORIGINAL QLever artifact ZIP and its true source identity. The
       # verified API metadata (artifact id + digest + source) is the only identity
       # authority; the untouched original bytes are preserved for the CSS
@@ -1913,7 +1913,7 @@ jobs:
           bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - run: bun install --frozen-lockfile
       # The acceptance runner imports workspace packages through their dist/.
       - name: Build workspace packages required by the desktop acceptance
@@ -2043,7 +2043,7 @@ jobs:
           bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - name: Bind this matrix job's actual attempt
         id: matrix_identity
         run: |
@@ -2184,7 +2184,7 @@ jobs:
           bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - run: bun install --frozen-lockfile
       - run: bun run build:packages
       - name: Disclose service-image audit scope
