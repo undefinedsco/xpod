@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { parse } from 'yaml';
 import { provenanceProblems, waitForRegistry } from '../../scripts/module-release/verify-published';
@@ -86,8 +85,9 @@ describe('module release workflow', () => {
 
   it('publishes with provenance to next only in publish mode and promotes only on request', () => {
     expect(jobs.publish.if).toContain("inputs.mode == 'publish'");
-    expect(jobs.publish.if).toContain("inputs.module == 'cli'");
-    expect(workflow.jobs.publish.needs).toBe('check');
+    expect(jobs.publish.if).toContain("needs.check.result == 'success'");
+    expect(jobs.publish.if).toContain("needs.api-build.result == 'success'");
+    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build']);
     expect(jobs.publish.steps.map(step => step.run ?? '').join('\n')).toContain('--provenance --access public --tag next');
     expect(jobs.promote.if).toContain('inputs.promote');
   });
@@ -110,24 +110,15 @@ describe('module release workflow', () => {
     }
   });
 
-  it('builds and installs each private API preview on its own native runner', () => {
+  it('builds and installs each API package on its own native runner', () => {
     const api = workflow.jobs['api-build'] as { 'runs-on': string; steps: { run?: string }[] };
     expect(api['runs-on']).toBe('${{ matrix.runner }}');
     expect(workflow.jobs['api-targets'].steps[0].run).toContain('refs/heads/staging');
-    const modeGuard = workflow.jobs['api-targets'].steps.find((step: { name?: string }) => step.name === 'Require API check mode');
-    expect(modeGuard?.env).toEqual({ RELEASE_MODE: '${{ inputs.mode }}' });
-    const runGuard = (mode: string) => spawnSync('sh', ['-c', modeGuard.run], {
-      env: { RELEASE_MODE: mode }, encoding: 'utf8',
-    });
-    expect(runGuard('check').status).toBe(0);
-    const publish = runGuard('publish');
-    expect(publish.status).toBe(1);
-    expect(publish.stdout).toContain('API publication requires verified release materials');
     const commands = api.steps.map(step => step.run ?? '').join('\n');
     expect(commands).toContain('scripts/api-module-producer.py');
     expect(commands).toContain('--notice-supplement packages/xpod-api/notice-supplements');
     expect(commands).toContain('--directory packages/xpod-api');
-    expect(commands).not.toContain('--publishable');
+    expect(commands).toContain('--publishable');
     expect(commands).toContain('check-package.ts "$tarball" --module api --target');
     expect(commands).toContain('install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api');
     // The install check and the publish see the payload form npm accepts, after the package check read the files.
