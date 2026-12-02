@@ -10,7 +10,8 @@ import {
   useSelectedSection,
   type AiConnectionsController,
 } from './controller'
-import { useCredentialRows, type CredentialRow } from './collections'
+import { credentialIdOfRow, providerOfCredentialRow, useCredentialRows, type CredentialRow } from './collections'
+import { resolveCustomProviderDisplayGroup } from './contract/provider-catalog'
 import { AiConnectionsPanel } from './AiConnectionsPanel'
 import { useEffect } from 'react'
 
@@ -57,21 +58,40 @@ function AiConnectionsMainBody({
   const providerLoadError = useProviderLoadError(controller)
   const liveRevision = useLiveRevision(controller)
   const provider = PROVIDERS.find((item) => item.id === selectedProvider)
+  const customProduct = providerProducts.custom
   const selectedCredential = selectedProvider === 'custom'
-    ? providerProducts.custom?.credentials.find((credential) => credential.id === selectedCredentialId)
+    ? customProduct?.credentials.find((credential) => credential.id === selectedCredentialId)
     : undefined
+  const displayGroup = selectedCredential && resolveCustomProviderDisplayGroup(selectedCredential)
+  const scopedCredentials = displayGroup
+    ? customProduct?.credentials.filter((credential) => (
+        resolveCustomProviderDisplayGroup(credential)?.id === displayGroup.id
+      )) ?? []
+    : selectedCredential ? [selectedCredential] : []
+  const scopedCredentialIds = new Set(scopedCredentials.map(({ id }) => id))
+  if (selectedCredentialId) scopedCredentialIds.add(selectedCredentialId)
+  const scopedLiveRows = selectedSection === 'provider' && selectedProvider === 'custom' && selectedCredentialId
+    ? liveCredentialRows?.filter((row) => (
+        providerOfCredentialRow(row) !== 'custom' || scopedCredentialIds.has(credentialIdOfRow(row))
+      ))
+    : liveCredentialRows
   const pinnedLabel = AI_CONNECTIONS_PINNED_SECTIONS.find((item) => item.id === selectedSection)?.title
-  const providerName = selectedCredential?.label ?? providerProducts[selectedProvider]?.name ?? provider?.name ?? selectedProvider
+  const providerName = displayGroup?.label ?? selectedCredential?.label ?? providerProducts[selectedProvider]?.name ?? provider?.name ?? selectedProvider
   const regionLabel = pinnedLabel ?? `${providerName} 详情`
-  const scopedProducts = selectedProvider === 'custom' && selectedCredentialId && providerProducts.custom
+  const customOfferings = customProduct && displayGroup
+    ? [...new Map(scopedCredentials.flatMap((credential) => (
+        scopedCustomOfferings(customProduct, credential).map((offering) => [offering.id, offering] as const)
+      ))).values()]
+    : customProduct && scopedCustomOfferings(customProduct, selectedCredential)
+  const scopedProducts = selectedProvider === 'custom' && selectedCredentialId && customProduct
     ? {
         ...providerProducts,
         custom: {
-          ...providerProducts.custom,
+          ...customProduct,
           name: providerName,
-          offerings: scopedCustomOfferings(providerProducts.custom, selectedCredential),
-          credentials: providerProducts.custom.credentials.filter((credential) => credential.id === selectedCredentialId),
-          selectedModels: providerProducts.custom.selectedModels.filter((model) => model.credentialId === selectedCredentialId),
+          offerings: customOfferings ?? [],
+          credentials: scopedCredentials,
+          selectedModels: customProduct.selectedModels.filter((model) => model.credentialId === selectedCredentialId),
         },
       }
     : providerProducts
@@ -98,6 +118,22 @@ function AiConnectionsMainBody({
 
   return (
     <section role="region" aria-label={regionLabel}>
+      {selectedSection === 'provider' && displayGroup && scopedCredentials.length > 1 ? (
+        <label className="mb-3 flex items-center gap-2 text-sm text-muted-foreground">
+          模型配置所用连接
+          <select
+            className="rounded-md border bg-background px-2 py-1 text-foreground"
+            value={selectedCredentialId}
+            onChange={(event) => controller.selectProvider('custom', event.currentTarget.value)}
+          >
+            {scopedCredentials.map((credential, index) => (
+              <option key={credential.id} value={credential.id}>
+                {credential.label || `连接 ${index + 1}`}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : null}
       <AiConnectionsPanel
         client={controller.client}
         onAuthorizeService={controller.authorizeService}
@@ -106,6 +142,7 @@ function AiConnectionsMainBody({
         selectedSection={selectedSection}
         selectedProvider={selectedProvider}
         selectedCredentialId={selectedCredentialId}
+        selectedProviderLabel={displayGroup?.label}
         openExternal={controller.openExternal}
         providerSummaries={providerSummaries}
         providerProducts={scopedProducts}
@@ -113,7 +150,7 @@ function AiConnectionsMainBody({
         providerLoading={!providerProducts[selectedProvider] && !providerLoadError}
         onProviderStateChange={controller.setProviderState}
         liveRevision={liveRevision}
-        liveCredentialRows={liveCredentialRows}
+        liveCredentialRows={scopedLiveRows}
       />
     </section>
   )

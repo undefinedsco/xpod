@@ -67,6 +67,7 @@ export interface AiConnectionsPanelProps {
   selectedSection?: AiConnectionsWorkspaceSection
   selectedProvider?: AiConnectionsProvider
   selectedCredentialId?: string
+  selectedProviderLabel?: string
   providerSummaries?: Partial<Record<AiConnectionsProvider, AiProviderConnectionSummary>>
   providerProducts?: Partial<Record<AiConnectionsProvider, AiProviderSummary>>
   providerLoadError?: string
@@ -105,6 +106,7 @@ export function AiConnectionsPanel({
   selectedSection = 'provider',
   selectedProvider,
   selectedCredentialId,
+  selectedProviderLabel,
   providerSummaries: providerSummariesInput = EMPTY_PROVIDER_SUMMARIES,
   providerProducts = EMPTY_PROVIDER_PRODUCTS,
   providerLoadError,
@@ -1017,7 +1019,7 @@ export function AiConnectionsPanel({
             return (
             <AiProviderCard
               key={definition.id}
-              definition={definition}
+              definition={selectedProviderLabel ? { ...definition, name: selectedProviderLabel } : definition}
               product={providerProduct}
               status={resolvedConnectionState(
                 connectionStateFor(definition.id),
