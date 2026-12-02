@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { collectedArtifactView } from './artifact-collector';
 import { derivedSourceView } from './source-context';
@@ -17,6 +17,12 @@ import { githubOriginFacts, githubOriginOriginals, API_NOTICE_SOURCE_BINDINGS, A
  * identity so the current tuple can be selected without rewriting any
  * historical selector. */
 const CURRENT_CONTROLLED_API_PRODUCER='cad0d8896b244e22b5e3ffd531e5e6a029154114378f6077864576dc651e1fe1';
+const PREVIEW_API_WITH_OPTIONAL_INNGEST = Object.freeze({
+  producer: '86c45eee0536c997045d8276845413df5057c3f97470ceeec20819a2d16fc7e0',
+  supervisor: '139185a450f07812edc1300e24b68787012d1f334e6f27c2bb9e6b8a84d2af77',
+  materials: 'd0bcdbdec78a1bdb2cebb90910b4dd7c678c5027fc9856fc5475961b3da10dd1',
+});
+
 
 export const moduleSourcePhasePolicy = Object.freeze({
   api: 'f6abdd37eee47c33a1df9f76b7e0fb99ce8efee88c5b40ddcaa1d7a0f66091e6',
@@ -37,6 +43,11 @@ const CSS_DIAGNOSTIC_CURRENT_PRODUCER='1ba30f5eaba9070f55135936649c43b109bf7a4a8
 export function reviewedModuleSupervisorSource(module:'api'|'css'|'afs',readTracked:(path:string)=>Buffer):boolean {
  if(!['api','css','afs'].includes(module))return false;
  const supervisor='scripts/agentfs-native-ci/supervise.py',actual=hash(readTracked(supervisor));
+ if(module==='api'&&hash(readTracked('scripts/api-module-producer.py'))===PREVIEW_API_WITH_OPTIONAL_INNGEST.producer){
+  return actual===PREVIEW_API_WITH_OPTIONAL_INNGEST.supervisor &&
+   hash(readTracked('scripts/lib/module-source-materials.py'))===PREVIEW_API_WITH_OPTIONAL_INNGEST.materials &&
+   hash(readTracked('scripts/lib/module-artifact-limits.json'))===moduleSourcePhasePolicy.limits;
+ }
  if(actual===moduleSourcePhasePolicy.supervisor)return true;
  const versions=[API_ATTESTED_NOTICE_SOURCE_BINDINGS,API_SERVICE_BUILD_SOURCE_BINDINGS];
  const producers=module==='css'?[moduleSourcePhasePolicy.css,CSS_METADATA_REVALIDATION_PRODUCER,CSS_DIAGNOSTIC_CURRENT_PRODUCER]:module==='api'?[moduleSourcePhasePolicy.api,CURRENT_CONTROLLED_API_PRODUCER]:[moduleSourcePhasePolicy[module]];
@@ -63,7 +74,7 @@ export const CSS_SOURCE_PARENT_VERSIONS = Object.freeze([
 ]);
 export function reviewedModuleProducerSource(module: 'api' | 'css' | 'afs', sha256: string): boolean {
   return module === 'css' ? CSS_SOURCE_PARENT_VERSIONS.some(row => row.producerSha256 === sha256)
-    : module === 'api' ? [moduleSourcePhasePolicy.api,CURRENT_CONTROLLED_API_PRODUCER,API_NOTICE_SOURCE_BINDINGS.find(row=>row.path==='scripts/api-module-producer.py')!.sha256,'68ecfb5c66dd0f1882ef707e86a4c74df7d0406bb9bb68eb011bb20872ef23bf', 'bd668dc98e481496f8b2cf6a1ba97541caafc70f39acf8d8757226e4cedca588', '0169bfbf726dce149e5a0fa995fd06bbe618236f1829d0575ccb0bafeea8b450', '8cfb86a4fa5de62e2938e51e459ae9c5c3bbe95cf0aaad88d59de9a9b900e920', '6999603e280c8df1be5fe068eff34cf4c357dc99e9052914040ab6db330ce058', '14fbe7416ad1e1f19ca9384614b1b57404e2ed89d2a766172c490b11cc4667e8', 'eaeddab536d6e606042039cfe5290393d5c5a3e454fb590354cc35e5afe2975f'].includes(sha256) : sha256 === moduleSourcePhasePolicy[module];
+    : module === 'api' ? [PREVIEW_API_WITH_OPTIONAL_INNGEST.producer,moduleSourcePhasePolicy.api,CURRENT_CONTROLLED_API_PRODUCER,API_NOTICE_SOURCE_BINDINGS.find(row=>row.path==='scripts/api-module-producer.py')!.sha256,'68ecfb5c66dd0f1882ef707e86a4c74df7d0406bb9bb68eb011bb20872ef23bf', 'bd668dc98e481496f8b2cf6a1ba97541caafc70f39acf8d8757226e4cedca588', '0169bfbf726dce149e5a0fa995fd06bbe618236f1829d0575ccb0bafeea8b450', '8cfb86a4fa5de62e2938e51e459ae9c5c3bbe95cf0aaad88d59de9a9b900e920', '6999603e280c8df1be5fe068eff34cf4c357dc99e9052914040ab6db330ce058', '14fbe7416ad1e1f19ca9384614b1b57404e2ed89d2a766172c490b11cc4667e8', 'eaeddab536d6e606042039cfe5290393d5c5a3e454fb590354cc35e5afe2975f'].includes(sha256) : sha256 === moduleSourcePhasePolicy[module];
 }
 const PRE_PUBLIC_DESCRIPTOR_API_RECIPE = Object.freeze([
   {
@@ -344,13 +355,26 @@ export function reviewedModulePhasePlan(module: 'api' | 'css' | 'afs', repositor
   if (!Object.prototype.hasOwnProperty.call(moduleSourcePhasePolicy, module) || !['api', 'css', 'afs'].includes(module)) return fail('unsupported producer');
   const file = fileURLToPath(new URL(`../../${module}-module-producer.py`, import.meta.url));
   const before = readFileSync(file);
-  if (!reviewedModuleProducerSource(module, hash(before))) return fail('verifier producer policy drift');
+  const producerHash=hash(before);
+  if (!reviewedModuleProducerSource(module, producerHash)) return fail('verifier producer policy drift');
+  const currentPreview=module==='api'&&producerHash===PREVIEW_API_WITH_OPTIONAL_INNGEST.producer;
+  const controllerRoot=fileURLToPath(new URL('../../../',import.meta.url));
+  const readController=(name:string)=>readFileSync(join(controllerRoot,name));
+  if(currentPreview&&(controlled||!reviewedModuleSupervisorSource(module,readController)))return fail('current API preview phase policy drift');
   if(controlled&&!workspace)return fail('controlled verifier source recipe drift: exact workspace recipe required');
-  const checkControlledController=()=>{if(controlled||workspace)controlledApiSourceRecipe(name=>readFileSync(join(fileURLToPath(new URL('../../../',import.meta.url)),name)),hash(before),target);};
+  const checkControlledController=()=>{if(!currentPreview&&(controlled||workspace))controlledApiSourceRecipe(readController,producerHash,target);};
   checkControlledController();
   const wrapper = "import json,sys; p={'__name__':'reviewed_phase_policy','__file__':sys.argv[1]}; exec(compile(sys.stdin.buffer.read(),sys.argv[1],'exec'),p); a=json.loads(sys.argv[2]); print(json.dumps([{'name':n,'command':c,'timeoutSeconds':t} for n,c,t in p['phase_plan'](*a)]))";
+  const noticeDirectories=noticeSupplements.map(name=>join(repositoryRoot,name));
+  const workspaceArgs=[workspace?.recipe??'global-v1',workspace?.sourceSha??null];
+  const legacyNativeArgs=[controlled?.sourceKind??null,controlled?.retainedByteCeiling??null,controlled?.planVersion??'current'];
+  let phaseInputs: unknown[]=[];
+  if(currentPreview) phaseInputs=[...workspaceArgs,noticeDirectories,noticeVerifier];
+  else if(noticeDirectories.length) phaseInputs=[...legacyNativeArgs,...workspaceArgs,noticeDirectories,noticeVerifier];
+  else if(workspace) phaseInputs=[...legacyNativeArgs,...workspaceArgs];
+  else if(controlled) phaseInputs=legacyNativeArgs;
   const result = spawnSync('/usr/bin/python3', ['-I', '-B', '-c', wrapper, file,
-    JSON.stringify([repositoryRoot, outputRoot, version, target,...(noticeSupplements.length?[controlled?.sourceKind??null,controlled?.retainedByteCeiling??null,controlled?.planVersion??'current',workspace?.recipe??'global-v1',workspace?.sourceSha??null,noticeSupplements.map(name=>join(repositoryRoot,name)),noticeVerifier]:workspace?[controlled?.sourceKind??null,controlled?.retainedByteCeiling??null,controlled?.planVersion??'current',workspace.recipe,workspace.sourceSha]:controlled?[controlled.sourceKind,controlled.retainedByteCeiling,controlled.planVersion??'current']:[])])], { timeout: 2500, maxBuffer: 65536,
+    JSON.stringify([repositoryRoot,outputRoot,version,target,...phaseInputs])], { timeout: 2500, maxBuffer: 65536,
     env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' }, input: before, encoding: 'utf8' });
   if (result.status !== 0 || result.signal || result.error || hash(readFileSync(file)) !== hash(before)) return fail('reviewed phase projection failed');
   checkControlledController();
@@ -410,6 +434,22 @@ export function reviewedModuleSourceWorkflow(module: 'api' | 'css' | 'afs', inpu
     : `.github/workflows/${module}-module-product.yml`);
 }
 
+export function apiPreviewNoticeRoots(command: readonly unknown[]): { repositoryRoot: string; outputRoot: string } {
+  const root = (value: unknown, suffix: string) => {
+    if(typeof value!=='string'||!value.startsWith('/')||!value.endsWith(suffix)||posix.normalize(value)!==value) {
+      return fail('API preview notice phase root binding differs');
+    }
+    const result=value.slice(0,-suffix.length);
+    if(!result) return fail('API preview notice phase root binding differs');
+    return result;
+  };
+  if(command[0]!=='bun') return fail('API preview notice phase command differs');
+  return {
+    repositoryRoot: root(command[1],'/packages/xpod-api/scripts/notice-material.ts'),
+    outputRoot: root(command[2],'/stage'),
+  };
+}
+
 export function inspectModuleSourcePhases(input: { artifact: unknown; source: unknown; origin: unknown }) {
   const artifact = collectedArtifactView(input.artifact), source = derivedSourceView(input.source), origin = githubOriginFacts(input.origin);
   if (!artifact || !source || !origin) return fail('real artifact, immutable Git source and origin capabilities required');
@@ -426,9 +466,11 @@ export function inspectModuleSourcePhases(input: { artifact: unknown; source: un
     || producer.context?.runHeadSha !== origin.runHeadSha || producer.context?.version !== artifact.identity.version
     || producer.sourceBefore?.sha !== source.sourceSha || producer.sourceAfter?.sha !== source.sourceSha
     || producer.sourceBefore?.status !== '' || producer.sourceAfter?.status !== '') return fail('module source/origin identity mismatch');
-  if (!reviewedModuleProducerSource(module, hash(source.readTracked(`scripts/${module}-module-producer.py`)))
+  const producerHash=hash(source.readTracked(`scripts/${module}-module-producer.py`));
+  const currentPreview=module==='api'&&producerHash===PREVIEW_API_WITH_OPTIONAL_INNGEST.producer;
+  if (!reviewedModuleProducerSource(module, producerHash)
     || !reviewedModuleSupervisorSource(module,name=>source.readTracked(name))
-    || ![API_SERVICE_BUILD_SOURCE_BINDINGS.find(row=>row.path==='scripts/lib/module-source-materials.py')!.sha256, moduleSourcePhasePolicy.materials, '07dbfc5531b7b3b812fe6f532141c964255b90f46ed30a05c86f6e42ef2e0ee5', 'c28f194ca9767f2aeddd9cff6f633dac2280ae9c4e5d716d3273706afce81850', 'cc4592e9649eb9f8e92140d9674beb90b78a769d7563df01f5d2971bfdf13258', 'b582490cdbbd2b857fa6ce20d0b5d85a73605c90b96063a3c17bf7b38be93601', '99eb684db2712cee74ae40f7ac17a55c1dcd74682162b75947203cf2628c6e16'].includes(hash(source.readTracked('scripts/lib/module-source-materials.py')))
+    || (!currentPreview&&![API_SERVICE_BUILD_SOURCE_BINDINGS.find(row=>row.path==='scripts/lib/module-source-materials.py')!.sha256, moduleSourcePhasePolicy.materials, '07dbfc5531b7b3b812fe6f532141c964255b90f46ed30a05c86f6e42ef2e0ee5', 'c28f194ca9767f2aeddd9cff6f633dac2280ae9c4e5d716d3273706afce81850', 'cc4592e9649eb9f8e92140d9674beb90b78a769d7563df01f5d2971bfdf13258', 'b582490cdbbd2b857fa6ce20d0b5d85a73605c90b96063a3c17bf7b38be93601', '99eb684db2712cee74ae40f7ac17a55c1dcd74682162b75947203cf2628c6e16'].includes(hash(source.readTracked('scripts/lib/module-source-materials.py'))))
     || hash(source.readTracked('scripts/lib/module-artifact-limits.json')) !== moduleSourcePhasePolicy.limits
     || (module === 'afs' && !reviewedModuleProducerSource('api', hash(source.readTracked('scripts/api-module-producer.py'))))) {
     return { status: 'pending' as const, reason: 'module-source-phase-policy-unreviewed', sourceQualified: false as const };
@@ -438,16 +480,19 @@ export function inspectModuleSourcePhases(input: { artifact: unknown; source: un
   let repositoryRoot = '/reviewed-repository', outputRoot = '';
   const controlled=module==='api'&&producer.nativeSourceKind!==undefined;
   let controlledRecipe:ReturnType<typeof controlledApiSourceRecipe>|undefined;
+  if(currentPreview&&controlled)return fail('current API preview has no controlled native phase');
   if(controlled){
     if(producer.nativeSourceKind!=='xpod-controlled-inngest-build-v1'||!Number.isSafeInteger(producer.nativeRetainedByteCeiling)||producer.nativeRetainedByteCeiling<=0||producer.nativeRetainedByteCeiling>4294967296)return fail('controlled native phase identity/budget');
     const packageScripts=JSON.parse(source.readTracked('packages/xpod-api/package.json').toString()).scripts;
     if(packageScripts?.stage!=='bun scripts/stage.ts'||packageScripts?.pack!=='bun scripts/pack.ts')return fail('controlled native package command recipe mismatch');
     controlledRecipe=controlledApiSourceRecipe(source.readTracked,hash(source.readTracked('scripts/api-module-producer.py')),artifact.identity.target!);
   }
-  const phase = producer.phases.find((row: any) => row.name === (module === 'api' ? controlled?'inngest-controlled-acquire':'native-inputs' : module === 'afs' ? 'afs-build' : 'pack'));
+  const phase = producer.phases.find((row: any) => row.name === (module === 'api' ? controlled?'inngest-controlled-acquire':currentPreview?'notices':'native-inputs' : module === 'afs' ? 'afs-build' : 'pack'));
   const receipt = JSON.parse(artifact.readProducerOriginal(phase?.receipt?.path, 1024 ** 2).toString());
   if (!Array.isArray(receipt.command)) return fail('phase command missing');
-  if (module === 'api' && !controlled) {
+  if (currentPreview) {
+    ({ repositoryRoot, outputRoot } = apiPreviewNoticeRoots(receipt.command));
+  } else if (module === 'api' && !controlled) {
     const suffix = '/packages/xpod-api/scripts/prepare-inngest-inputs.ts';
     if (typeof receipt.command[1] !== 'string' || !receipt.command[1].endsWith(suffix)) return fail('producer repository binding missing');
     repositoryRoot = receipt.command[1].slice(0, -suffix.length);
@@ -464,17 +509,18 @@ export function inspectModuleSourcePhases(input: { artifact: unknown; source: un
   }
   const out = receipt.command.indexOf('--out'), originalOutput = receipt.command[out + 1];
   const suffix = module === 'api' ? '/originals' : module === 'afs' ? '/build' : '/stage';
-  if (!controlled && (out < 0 || typeof originalOutput !== 'string' || !originalOutput.endsWith(suffix)
+  if (!currentPreview && !controlled && (out < 0 || typeof originalOutput !== 'string' || !originalOutput.endsWith(suffix)
     || !originalOutput.startsWith('/') || !repositoryRoot.startsWith('/'))) return fail('producer output binding missing');
-  if(!controlled)outputRoot = originalOutput.slice(0, -suffix.length);
+  if(!currentPreview&&!controlled)outputRoot = originalOutput.slice(0, -suffix.length);
   if(!repositoryRoot.startsWith('/')||!outputRoot!.startsWith('/'))return fail('absolute producer roots required');
   if(producer.workspaceRecipe!==undefined&&(module!=='api'||producer.workspaceRecipe!=='api-ui-root-minimal-v2'))return fail('unsupported exact workspace recipe');
   const workspace=producer.workspaceRecipe===undefined?undefined:{recipe:'api-ui-root-minimal-v2' as const,sourceSha:source.sourceSha};
   const actualNoticeProducer=module==='api'?hash(source.readTracked('scripts/api-module-producer.py')):undefined,priorNoticeProducer=API_NOTICE_SOURCE_BINDINGS.find(row=>row.path==='scripts/api-module-producer.py')!.sha256;
-  if(producer.noticeSupplementInputs!==undefined&&![priorNoticeProducer,moduleSourcePhasePolicy.api].includes(actualNoticeProducer??''))return fail('notice receipt requires exact reviewed producer');
+  if(producer.noticeSupplementInputs!==undefined&&![priorNoticeProducer,moduleSourcePhasePolicy.api,PREVIEW_API_WITH_OPTIONAL_INNGEST.producer].includes(actualNoticeProducer??''))return fail('notice receipt requires exact reviewed producer');
   const noticeDirectories=verifiedNoticeSupplementDirectories(source,producer.noticeSupplementInputs);
   if(noticeDirectories.length&&module!=='api')return fail('notice supplements are API-only');
-  const requiredVerifier=actualNoticeProducer!==priorNoticeProducer&&actualNoticeProducer===moduleSourcePhasePolicy.api&&noticeDirectories.some(directory=>noticeVerifierRequired(JSON.parse(source.readTracked(directory+'/index.json').toString('utf8'))));
+  if(currentPreview&&(!workspace||noticeDirectories.length!==1))return fail('current API preview requires exact workspace and notice inputs');
+  const requiredVerifier=(currentPreview||actualNoticeProducer===moduleSourcePhasePolicy.api)&&noticeDirectories.some(directory=>noticeVerifierRequired(JSON.parse(source.readTracked(directory+'/index.json').toString('utf8'))));
   if(requiredVerifier!==Boolean(producer.noticeVerifierOriginals))return fail('immutable attestation/verifier original requirement differs');
   const plan = reviewedModulePhasePlan(module, repositoryRoot, outputRoot, artifact.identity.version, artifact.identity.target,controlled?{sourceKind:producer.nativeSourceKind,retainedByteCeiling:producer.nativeRetainedByteCeiling,planVersion:controlledRecipe!.planVersion}:undefined,workspace,noticeDirectories,requiredVerifier);
   const closure = verifyClosedModulePhaseReceipts(plan, producer, artifact.producerOriginals, artifact.readProducerOriginal,
