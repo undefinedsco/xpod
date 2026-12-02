@@ -458,8 +458,7 @@ test('workflow blocks every lane on the same-run successful producer and uses ar
   assert.equal(acquire.if, "matrix.runtime == 'bun'"); assert.equal(acquire.env.SUPPLY_ARTIFACT_ID, '${{ needs.normal_afs.outputs.artifact-id }}'); assert.equal(acquire.env.SUPPLY_ARTIFACT_SHA256, '${{ needs.normal_afs.outputs.artifact-digest }}');
 });
 
-// The normal CLI probe refuses anything but Node 22; legacy-root-compat.yml runs that job on Node 22.
-test('actual Bun entry qualifies Node 22 but refuses an extended parent budget outside the canonical recipe', { skip: process.versions.node.split('.')[0] !== '22' && 'normal CLI recipe is pinned to Node 22' }, () => fixture(root => {
+test('actual Bun entry qualifies Node 24 but refuses an extended parent budget outside the canonical recipe', () => fixture(root => {
   const control = path.join(root, 'control'); fs.mkdirSync(control);
   const cliDirectory = path.join(root, 'cli-evidence'), executed = path.join(root, 'candidate-executed');
   write(path.join(root, 'scripts/check-cli-publication.cjs'), `require('node:fs').writeFileSync(${JSON.stringify(executed)},'unexpected')`);

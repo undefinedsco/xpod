@@ -218,7 +218,7 @@ export class SecretCellVault {
   }
 }
 
-async function importAesGcmKey(keyMaterial: Uint8Array, usages: KeyUsage[]): Promise<CryptoKey> {
+async function importAesGcmKey(keyMaterial: Uint8Array, usages: KeyUsage[]): Promise<webcrypto.CryptoKey> {
   return await webcrypto.subtle.importKey(
     'raw',
     toArrayBuffer(keyMaterial),
@@ -228,7 +228,7 @@ async function importAesGcmKey(keyMaterial: Uint8Array, usages: KeyUsage[]): Pro
   );
 }
 
-async function deriveRootWrapKey(rootKey: Uint8Array, keyId: string): Promise<CryptoKey> {
+async function deriveRootWrapKey(rootKey: Uint8Array, keyId: string): Promise<webcrypto.CryptoKey> {
   const hkdfKey = await webcrypto.subtle.importKey('raw', toArrayBuffer(rootKey), 'HKDF', false, ['deriveKey']);
   return await webcrypto.subtle.deriveKey(
     {

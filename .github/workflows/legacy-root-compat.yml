@@ -70,7 +70,7 @@ jobs:
       - uses: actions/setup-node@v4
         timeout-minutes: 5
         with:
-          node-version: 22
+          node-version: 24
       - run: bun install --frozen-lockfile
         timeout-minutes: 3
       - name: Produce original CLI, client and standalone AFS JS distributions

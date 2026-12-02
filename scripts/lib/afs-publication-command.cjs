@@ -21,7 +21,7 @@ function commandBudget(command, args, { cwd, env = {}, label }) {
     if (!before.isFile()) throw new Error('Fixed CLI parent executable is not a regular file');
     const probe = spawnSync(executable, ['--version'], { encoding: 'utf8', timeout: 10000, maxBuffer: 1024, env });
     const after = fs.statSync(executable, { bigint: true });
-    if (probe.error || probe.signal || probe.status !== 0 || !/^v22\.\d+\.\d+\n?$/.test(probe.stdout || '') || probe.stderr || ['dev','ino','size','ctimeNs','mtimeNs','mode'].some(key => before[key] !== after[key])) throw new Error('Fixed CLI parent requires an unchanged actual Node 22 executable');
+    if (probe.error || probe.signal || probe.status !== 0 || !/^v24\.\d+\.\d+\n?$/.test(probe.stdout || '') || probe.stderr || ['dev','ino','size','ctimeNs','mtimeNs','mode'].some(key => before[key] !== after[key])) throw new Error('Fixed CLI parent requires an unchanged actual Node 22 executable');
     const fd = fs.openSync(executable, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW), digest = crypto.createHash('sha256'), block = Buffer.alloc(65536);
     try { for (let count; (count = fs.readSync(fd, block, 0, block.length, null)) > 0;) digest.update(block.subarray(0, count)); } finally { fs.closeSync(fd); }
     const hashed = fs.statSync(executable, { bigint: true });

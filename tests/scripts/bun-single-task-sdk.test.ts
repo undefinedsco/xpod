@@ -41,7 +41,7 @@ describe('single-binary Task SDK', () => {
           if (typeof sdk.createAgentSession !== 'function') throw new Error('SDK factory missing');
           console.log(JSON.stringify({ compiledLoader: true, sdkVersion: sdk.VERSION }));
         })().catch(error => { console.error(error); process.exitCode = 1; });
-      `, { loader: 'ts', format: 'cjs', target: 'node22' });
+      `, { loader: 'ts', format: 'cjs', target: 'node24' });
       fs.mkdirSync(path.join(stageRoot, 'dist'));
       fs.writeFileSync(path.join(stageRoot, 'dist/__cli__.cjs'), cli.code);
       const files = (directory: string): string[] => fs.readdirSync(directory, { withFileTypes: true })
