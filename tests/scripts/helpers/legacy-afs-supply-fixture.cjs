@@ -153,7 +153,7 @@ function buildNormalSupplyFixture(root, options = {}) {
     { ...closed(root, originals, 'producer', 'normal-afs'), command: 'bun', cwd: '/posix/source',
       args: ['/posix/source/packages/xpod-afs/scripts/build-client-publication.ts', '--cli-package', '/posix/cli', '--client-package', '/posix/client', '--output', '/posix/native/afs'] }];
   const nodeRuntime = { ...closed(root, originals, 'producer', 'normal-node'), command: 'node', cwd: '/posix/source', args: ['-e', normal.NODE_PROBE] };
-  write(path.join(originals, 'producer', nodeRuntime.raw[0].path), { execPath: '/posix/node', node: '22.21.1', bun: null });
+  write(path.join(originals, 'producer', nodeRuntime.raw[0].path), { execPath: '/posix/node', node: '24.23.0', bun: null });
   nodeRuntime.raw[0] = { ...helper.reference(path.join(originals, 'producer', nodeRuntime.raw[0].path)), path: nodeRuntime.raw[0].path };
 
   const index = { kind: 'legacy-root-original-afs-supply', nodeRuntime, nativeSourceRoot: '/posix/source',

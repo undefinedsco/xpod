@@ -46,7 +46,7 @@ jobs:
           bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - name: Bind actual checkout
         id: source
         run: |
@@ -84,7 +84,7 @@ jobs:
       - uses: actions/setup-node@v4
         timeout-minutes: 5
         with:
-          node-version: 22
+          node-version: 24
       - name: Bind actual checkout
         timeout-minutes: 1
         id: source

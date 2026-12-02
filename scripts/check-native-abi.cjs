@@ -4,11 +4,11 @@ const path = require('node:path');
 
 const repoRoot = path.resolve(__dirname, '..');
 const packageJson = require(path.join(repoRoot, 'package.json'));
-const supportedRange = packageJson.engines?.node ?? '>=22 <27';
+const supportedRange = packageJson.engines?.node ?? '>=24 <25';
 const currentVersion = process.versions.node;
 const currentMajor = Number(currentVersion.split('.')[0]);
 const nvmrcPath = path.join(repoRoot, '.nvmrc');
-const nvmVersion = fs.existsSync(nvmrcPath) ? fs.readFileSync(nvmrcPath, 'utf8').trim() : '22';
+const nvmVersion = fs.existsSync(nvmrcPath) ? fs.readFileSync(nvmrcPath, 'utf8').trim() : '24';
 
 function fail(message, error) {
   console.error(`[abi-check] ${message}`);
@@ -19,7 +19,7 @@ function fail(message, error) {
   process.exit(1);
 }
 
-if (currentMajor < 22 || currentMajor >= 27) {
+if (currentMajor !== 24) {
   fail([
     `Unsupported Node.js ${process.version}. xpod requires ${supportedRange}.`,
     `Suggested fix: nvm use ${nvmVersion}`,

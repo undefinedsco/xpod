@@ -86,7 +86,7 @@ Gateway (3000) - 统一入口
 - **镜像边界**：Cloud / Local / Standalone 共用同一 Xpod 服务镜像，通过运行配置区分；桌面壳、构建/测试工具与数据库侧原生扩展不得混入服务运行产物。依赖裁剪须先核对实际运行依赖，再以同一 digest 验收三种模式；细则与当前偏差见 [`docs/docker-image-boundaries.md`](docs/docker-image-boundaries.md)。
 
 ## Coding Style & Naming Conventions
-Strict TypeScript is enforced; keep code ES2021-compatible and prefer async/await. Use PascalCase for classes (`ConfigurableLoggerFactory`), camelCase for functions and variables, and mirror existing JSON key casing. Default to single quotes in imports, follow the prevailing two-space indentation, and expose shared symbols via `src/index.ts`. When instrumenting behavior, rely on CSS logging helpers (`getLoggerFor`) instead of raw `console` calls.
+Strict TypeScript is enforced; keep code ES2022-compatible (the single supported Node LTS, 24) and prefer async/await. Use PascalCase for classes (`ConfigurableLoggerFactory`), camelCase for functions and variables, and mirror existing JSON key casing. Default to single quotes in imports, follow the prevailing two-space indentation, and expose shared symbols via `src/index.ts`. When instrumenting behavior, rely on CSS logging helpers (`getLoggerFor`) instead of raw `console` calls.
 - JSON-LD 配置里引用自研组件参数时，先在 `@context` 里声明短别名，再用短名键（如 `UsageTrackingStore_source`），不要直接写长 IRI。
 
 ## 代码品味 (Code Taste)

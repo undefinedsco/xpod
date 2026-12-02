@@ -34,7 +34,7 @@ function copyTree(source, destination) {
     else fs.writeFileSync(target, io().readRegular(original, entry.name === 'artifact.zip' ? 16 * 1024 ** 2 : MAX), { flag: 'wx', mode: 0o600 });
   }
 }
-const NODE_PROBE = "if(process.versions.bun||Number(process.versions.node.split('.')[0])!==22)throw new Error('Normal CLI requires Node 22');process.stdout.write(JSON.stringify({execPath:process.execPath,node:process.versions.node,bun:process.versions.bun??null}))";
+const NODE_PROBE = "if(process.versions.bun||Number(process.versions.node.split('.')[0])!==24)throw new Error('Normal CLI requires Node 24');process.stdout.write(JSON.stringify({execPath:process.execPath,node:process.versions.node,bun:process.versions.bun??null}))";
 async function runNormalCli(root, control, cliDirectory) {
   const runtime = await runPublicationCommand('node', ['-e', NODE_PROBE], { cwd: root, evidence: control, label: 'normal-node' });
   const qualified = verifyNodeRuntime(runtime, control);
@@ -45,7 +45,7 @@ function verifyNodeRuntime(runtime, control) {
   normal.closedOriginal(runtime, control);
   assert.equal(runtime.command, 'node'); assert.deepEqual(runtime.args, ['-e', NODE_PROBE]); assert.equal(runtime.spawnError, null);
   const qualified = json(path.join(control, runtime.raw[0].path));
-  assert.equal(qualified.bun, null); assert.match(qualified.node, /^22\.\d+\.\d+$/);
+  assert.equal(qualified.bun, null); assert.match(qualified.node, /^24\.\d+\.\d+$/);
   assert.ok(path.posix.isAbsolute(qualified.execPath)); assert.equal(path.posix.basename(qualified.execPath), 'node');
   return qualified;
 }

@@ -68,7 +68,7 @@ async function stageRuntimeEsmPackages({ nodeModulesRoot, stageRoot, compileTarg
         resolveDir: directory, sourcefile: 'xpod-runtime-sdk.js',
       },
       outfile: path.join(target, main),
-      bundle: true, platform: 'node', format: 'esm', target: 'node22', logLevel: 'silent',
+      bundle: true, platform: 'node', format: 'esm', target: 'node24', logLevel: 'silent',
       minify: true, keepNames: true,
       // 1.6's SDK core imports pi-tui for terminal capability/keybinding metadata; it is
       // bundled into the single staged entry instead of shipping the interactive UI.

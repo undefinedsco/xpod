@@ -218,7 +218,7 @@ function credentialAadFor(context: KeyWrapContext): Uint8Array {
 async function importAesGcmKey(
   keyMaterial: Uint8Array,
   usages: KeyUsage[],
-): Promise<CryptoKey> {
+): Promise<webcrypto.CryptoKey> {
   return await webcrypto.subtle.importKey(
     'raw',
     toArrayBuffer(keyMaterial),
