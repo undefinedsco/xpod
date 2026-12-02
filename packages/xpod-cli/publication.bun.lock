@@ -22,7 +22,7 @@
     },
     "packages/xpod-cli": {
       "name": "@undefineds.co/xpod-cli",
-      "version": "0.1.0-preview.3",
+      "version": "0.1.0-preview.4",
       "bin": {
         "xpod": "./dist/bin/xpod",
       },

@@ -1,6 +1,6 @@
 {
   "name": "@undefineds.co/xpod-cli",
-  "version": "0.1.0-preview.3",
+  "version": "0.1.0-preview.4",
   "description": "Xpod command-line client with on-demand capability modules",
   "license": "MIT",
   "type": "module",
