@@ -11,7 +11,7 @@
 
 import type { McpServerConfig, ExecutorType } from '../types';
 
-export type AgentRuntimeKind = ExecutorType | 'codex';
+export type AgentRuntimeKind = ExecutorType | 'codex' | 'pi';
 
 /**
  * MCP server definition stored as structured RDF/JSON-like fields on .meta.

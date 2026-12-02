@@ -1,4 +1,15 @@
-import { approvalResource, sessionResource, deliveryResource, type ApprovalRow, type ApprovalInsert, type SessionInsert } from '@undefineds.co/models';
+import {
+  approvalResource,
+  sessionResource,
+  deliveryResource,
+  evidenceResource,
+  issueResource,
+  reportResource,
+  ReportStatus,
+  type ApprovalRow,
+  type ApprovalInsert,
+  type SessionInsert,
+} from '@undefineds.co/models';
 import { DEFAULT_TASK_AGENT } from '../tasks/TaskAgentBinding';
 /**
  * Pod-based ChatKit Store
@@ -12,11 +23,18 @@ import { DEFAULT_TASK_AGENT } from '../tasks/TaskAgentBinding';
  *     #{threadId}                     # Thread (sioc:Thread, sioc:has_parent)
  *   {yyyy}/{MM}/{dd}/messages.ttl     # Messages (meeting:Message)
  */
-import { drizzle, eq, and, asc, parsePodResourceRef } from '@undefineds.co/drizzle-solid';
+import { drizzle, eq, and, asc, parsePodResourceRef, renderDefaultIdTemplate } from '@undefineds.co/drizzle-solid';
 import { getLoggerFor } from 'global-logger-factory';
 import type {
   ChatKitStore,
   ClientToolContinuationClaim,
+  EvidenceInput,
+  EvidenceListFilter,
+  EvidenceRecordData,
+  ReportInput,
+  ReportListFilter,
+  ReportPatch,
+  ReportRecordData,
   StoreContext,
 } from './store';
 import type {
@@ -114,6 +132,8 @@ import { selectReaderAiConfig, type ReaderAiConfig } from '../../document/Reader
 const schema = {
   approvalResource,
   sessionResource,
+  evidenceResource,
+  reportResource,
   chat: Chat,
   thread: Thread,
   message: Message,
@@ -312,9 +332,22 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   public async createTrustedContext(input: { webId: string; podUrl: string; fetch: typeof fetch }): Promise<StoreContext> {
     const db: any = drizzle(
       { fetch: input.fetch, info: { webId: input.webId, isLoggedIn: true } } as any,
-      { schema },
+      { schema, podUrl: input.podUrl },
     );
-    await db.init(Chat, Thread, Message, Run, RunStep, Task, AIConfig, Credential, approvalResource, sessionResource);
+    await db.init(
+      Chat,
+      Thread,
+      Message,
+      Run,
+      RunStep,
+      Task,
+      AIConfig,
+      Credential,
+      approvalResource,
+      sessionResource,
+      evidenceResource,
+      reportResource,
+    );
     const context: StoreContext = {
       webId: input.webId,
       podUrl: input.podUrl,
@@ -417,7 +450,20 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
 
     this.logger.info(`Initializing tables for Pod: ${auth.webId}`);
     try {
-      await db.init(Chat, Thread, Message, Run, RunStep, Task, AIConfig, Credential, approvalResource, sessionResource);
+      await db.init(
+        Chat,
+        Thread,
+        Message,
+        Run,
+        RunStep,
+        Task,
+        AIConfig,
+        Credential,
+        approvalResource,
+        sessionResource,
+        evidenceResource,
+        reportResource,
+      );
       this.logger.info('Tables initialized successfully');
     } catch (initError) {
       this.logger.error(`Failed to init tables: ${initError}`);
@@ -2428,6 +2474,604 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       return undefined;
     }
     return credential;
+  }
+
+  // =========================================================================
+  // Evidence & Report Operations (@undefineds.co/models)
+  // =========================================================================
+
+  /**
+   * Invalidate Comunica's in-process HTTP cache before reading resources with
+   * inline `object()` columns (`metadata`, `metricFacts`) to work around F-13
+   * (docs/issues/2026-12-02-drizzle-solid-findbyid-array-and-idp-sp.md).
+   */
+  private async invalidateInlineCache(db: any, url?: string): Promise<void> {
+    try {
+      const executor = db?.getDialect?.()?.getSPARQLExecutor?.();
+      if (typeof executor?.invalidateHttpCache === 'function') {
+        await executor.invalidateHttpCache(url);
+      }
+    } catch (error) {
+      this.logger.debug(`Failed to invalidate drizzle HTTP cache: ${error}`);
+    }
+  }
+
+  private resolvePodFetchForDatabase(context: StoreContext, db: any): typeof fetch | undefined {
+    const cachedFetch = this.getCachedFetch(context);
+    if (cachedFetch) {
+      return cachedFetch;
+    }
+    const dialectFetch = db?.getDialect?.()?.getFetch?.();
+    if (typeof dialectFetch === 'function') {
+      return dialectFetch;
+    }
+    const sessionFetch = db?.getSession?.()?.fetch ?? db?.session?.fetch;
+    if (typeof sessionFetch === 'function') {
+      return sessionFetch;
+    }
+    return undefined;
+  }
+
+  private toDateValue(value: Date | string | null | undefined): Date | undefined {
+    if (!value) {
+      return undefined;
+    }
+    const parsed = value instanceof Date ? value : new Date(value);
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+  }
+
+  private normalizeTaskRelationInput(value: string | null | undefined): string | undefined {
+    const trimmed = typeof value === 'string' ? value.trim() : '';
+    if (!trimmed) {
+      return undefined;
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+      return trimmed;
+    }
+    const stripped = trimmed.replace(/^\/+/, '').replace(/^\.data\//, '');
+    return stripped.startsWith('task/') ? stripped.slice('task/'.length) : stripped;
+  }
+
+  private normalizeDataRelationInput(value: string | null | undefined): string | undefined {
+    const trimmed = typeof value === 'string' ? value.trim() : '';
+    if (!trimmed) {
+      return undefined;
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+      return trimmed;
+    }
+    return trimmed.replace(/^\/+/, '').replace(/^\.data\//, '');
+  }
+
+  private resolveAboutUriInput(value: string, context: StoreContext): string {
+    const trimmed = value.trim();
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+      return trimmed;
+    }
+    if (trimmed.startsWith('index.ttl#')) {
+      return this.resolveTaskParentResource(trimmed, context);
+    }
+    return this.resolveDataResource(trimmed, context);
+  }
+
+  private resolveLinkedResourceIri(
+    db: any,
+    resource: { buildIriForDatabase(database: any, idOrRow: any): string },
+    value: string | undefined,
+    context: StoreContext,
+    isTask = false,
+  ): string | undefined {
+    if (!value) {
+      return undefined;
+    }
+    const normalized = isTask
+      ? this.normalizeTaskRelationInput(value)
+      : this.normalizeDataRelationInput(value);
+    if (!normalized) {
+      return undefined;
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(normalized)) {
+      return normalized;
+    }
+    if (typeof resource.buildIriForDatabase === 'function' && this.readPodUrlFromDatabase(db)) {
+      try {
+        return resource.buildIriForDatabase(db, normalized);
+      } catch {
+        // Fall through to context-derived Pod base URL.
+      }
+    }
+    return isTask
+      ? this.resolveTaskParentResource(normalized, context)
+      : this.resolveDataResource(normalized, context);
+  }
+
+  private sameLinkedResourceRef(
+    db: any,
+    resource: { buildIriForDatabase(database: any, idOrRow: any): string },
+    left: string | null | undefined,
+    right: string | null | undefined,
+    context: StoreContext,
+    isTask = false,
+  ): boolean {
+    if (!left || !right) {
+      return false;
+    }
+    const leftNorm = isTask ? this.normalizeTaskRelationInput(left) : this.normalizeDataRelationInput(left);
+    const rightNorm = isTask ? this.normalizeTaskRelationInput(right) : this.normalizeDataRelationInput(right);
+    if (!leftNorm || !rightNorm) {
+      return false;
+    }
+    if (leftNorm === rightNorm) {
+      return true;
+    }
+    const leftIri = this.resolveLinkedResourceIri(db, resource, leftNorm, context, isTask);
+    const rightIri = this.resolveLinkedResourceIri(db, resource, rightNorm, context, isTask);
+    return Boolean(leftIri && rightIri && leftIri === rightIri);
+  }
+
+  private resolveInsertResourceId(
+    resource: typeof evidenceResource | typeof reportResource,
+    inputId: string | undefined,
+    templateRow: Record<string, unknown>,
+    fallbackPrefix: string,
+  ): string {
+    const trimmed = inputId?.trim();
+    if (trimmed) {
+      if (/^https?:\/\//i.test(trimmed)) {
+        const parsed = parsePodResourceRef(resource as never, trimmed)?.resourceId;
+        if (parsed) {
+          return parsed;
+        }
+      }
+      if (isBaseRelativeResourceId(trimmed)) {
+        return trimmed;
+      }
+    }
+
+    const localKey = trimmed || generateId(fallbackPrefix);
+    const defaultValue = (resource.columns?.id?.options as { defaultValue?: unknown } | undefined)?.defaultValue;
+    if (typeof defaultValue === 'function') {
+      return String(defaultValue(localKey, templateRow));
+    }
+    if (typeof defaultValue === 'string') {
+      return renderDefaultIdTemplate(defaultValue, {
+        key: localKey,
+        row: templateRow,
+        resource: resource as never,
+      });
+    }
+    return localKey;
+  }
+
+  private async selectAllResourceRows<T>(db: any, resource: any): Promise<T[]> {
+    const query = db.select().from(resource);
+    const rows = typeof query?.execute === 'function' ? await query.execute() : await query;
+    return Array.isArray(rows) ? rows as T[] : [];
+  }
+
+  private formatSparqlIri(value: string): string {
+    if (!/^[a-z][a-z0-9+.-]*:/iu.test(value) || /[\u0000-\u0020\u007f<>"{}|^`\\]/u.test(value)) {
+      throw new Error(`Invalid IRI for report evidence link: ${value}`);
+    }
+    return `<${value}>`;
+  }
+
+  /**
+   * Resolve and validate `reportResource.evidence[]` IRIs before any Pod write
+   * so invalid IRIs fail fast without leaving partial records behind.
+   */
+  private resolveAndValidateEvidenceIris(
+    db: any,
+    context: StoreContext,
+    evidenceRefs: string[],
+  ): string[] {
+    const unique = new Set<string>();
+    for (const ref of evidenceRefs) {
+      if (typeof ref !== 'string' || ref.length === 0 || /[\u0000-\u0020\u007f<>"{}|^`\\]/u.test(ref)) {
+        throw new Error(`Invalid IRI for report evidence link: ${String(ref)}`);
+      }
+      const iri = this.resolveLinkedResourceIri(db, evidenceResource, ref, context) ?? ref;
+      this.formatSparqlIri(iri);
+      unique.add(iri);
+    }
+    return [...unique];
+  }
+
+  /**
+   * Persist `reportResource.evidence[]` as RDF NamedNode triples via a minimal
+   * `application/sparql-update` PATCH.
+   *
+   * Workaround for F-09 (`@undefineds.co/drizzle-solid@0.3.25` collapses URI
+   * `.array()` columns into a single escaped string literal in `insert()` and
+   * `updateById()`, see docs/issues/2026-12-02-drizzle-solid-findbyid-array-and-idp-sp.md).
+   */
+  private async persistReportEvidenceLinks(
+    db: any,
+    podFetch: typeof fetch,
+    context: StoreContext,
+    reportId: string,
+    validatedEvidenceIris: string[],
+  ): Promise<void> {
+    const predicate = reportResource.columns.evidence.options.predicate;
+    if (!predicate) {
+      throw new Error('reportResource.evidence predicate is missing');
+    }
+    const subject = this.resolveLinkedResourceIri(db, reportResource, reportId, context);
+    if (!subject) {
+      throw new Error(`Cannot resolve report subject IRI for id: ${reportId}`);
+    }
+
+    const relation = `${this.formatSparqlIri(subject)} ${this.formatSparqlIri(predicate)}`;
+    const insertTriples = validatedEvidenceIris.map((iri) => `${relation} ${this.formatSparqlIri(iri)} .`).join('\n');
+    const operations = [
+      `DELETE WHERE { ${relation} ?previous . }`,
+      ...(insertTriples ? [`INSERT DATA { ${insertTriples} }`] : []),
+    ];
+
+    const documentUrl = subject.split('#', 1)[0]!;
+    const response = await podFetch(documentUrl, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/sparql-update' },
+      body: operations.join(';\n'),
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      throw new Error(`Failed to persist report evidence links: ${response.status} ${response.statusText} - ${text}`);
+    }
+
+    await this.invalidateInlineCache(db, documentUrl);
+  }
+
+  private parseInlineObject(value: JsonObjectSource): Record<string, unknown> | undefined {
+    const parsed = this.parseJsonObject(value);
+    if (!parsed) {
+      return undefined;
+    }
+    const stripSyntheticNodeKeys = (input: Record<string, unknown>): Record<string, unknown> => {
+      const nodeIri = typeof input['@id'] === 'string' ? input['@id'] : undefined;
+      const result: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(input)) {
+        if (key === '@id') {
+          continue;
+        }
+        if (key === 'id' && nodeIri && typeof entry === 'string' && nodeIri.endsWith(entry)) {
+          continue;
+        }
+        if (entry && typeof entry === 'object' && !Array.isArray(entry) && !(entry instanceof Date)) {
+          result[key] = stripSyntheticNodeKeys(entry as Record<string, unknown>);
+        } else {
+          result[key] = entry;
+        }
+      }
+      return result;
+    };
+    const cleaned = stripSyntheticNodeKeys(parsed);
+    return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+  }
+
+  private evidenceRecordToData(record: Record<string, any>, context: StoreContext): EvidenceRecordData {
+    const rawId = typeof record.id === 'string' && record.id
+      ? record.id
+      : (typeof record['@id'] === 'string' ? record['@id'] : '');
+    const id = this.toResourceRelation(evidenceResource, rawId, context) ?? rawId;
+    return {
+      id,
+      evidenceKind: String(record.evidenceKind ?? ''),
+      about: String(record.about ?? ''),
+      issue: this.toResourceRelation(issueResource, record.issue, context),
+      task: this.toResourceRelation(Task, record.task, context),
+      delivery: this.toResourceRelation(deliveryResource, record.delivery, context),
+      run: this.toResourceRelation(Run, record.run, context),
+      thread: this.toResourceRelation(Thread, record.thread, context),
+      summary: typeof record.summary === 'string' ? record.summary : undefined,
+      source: typeof record.source === 'string' ? record.source : undefined,
+      actor: typeof record.actor === 'string' ? record.actor : undefined,
+      outcome: typeof record.outcome === 'string' ? record.outcome : undefined,
+      metadata: this.parseInlineObject(record.metadata),
+      createdAt: this.toDateValue(record.createdAt) ?? new Date(),
+    };
+  }
+
+  private reportRecordToData(record: Record<string, any>, context: StoreContext): ReportRecordData {
+    const rawId = typeof record.id === 'string' && record.id
+      ? record.id
+      : (typeof record['@id'] === 'string' ? record['@id'] : '');
+    const id = this.toResourceRelation(reportResource, rawId, context) ?? rawId;
+    const rawEvidence = Array.isArray(record.evidence)
+      ? record.evidence
+      : (typeof record.evidence === 'string' && record.evidence.trim() ? [record.evidence] : []);
+    const evidence = [...new Set(
+      rawEvidence
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => this.toResourceRelation(evidenceResource, item, context) ?? item),
+    )];
+
+    return {
+      id,
+      reportKind: String(record.reportKind ?? ''),
+      status: String(record.status ?? ReportStatus.DRAFT),
+      outcome: typeof record.outcome === 'string' ? record.outcome : undefined,
+      about: String(record.about ?? ''),
+      issue: this.toResourceRelation(issueResource, record.issue, context),
+      task: this.toResourceRelation(Task, record.task, context),
+      delivery: this.toResourceRelation(deliveryResource, record.delivery, context),
+      run: this.toResourceRelation(Run, record.run, context),
+      thread: this.toResourceRelation(Thread, record.thread, context),
+      evidence,
+      summary: String(record.summary ?? ''),
+      reviewer: typeof record.reviewer === 'string' ? record.reviewer : undefined,
+      actor: typeof record.actor === 'string' ? record.actor : undefined,
+      source: typeof record.source === 'string' ? record.source : undefined,
+      metricFacts: this.parseInlineObject(record.metricFacts),
+      metadata: this.parseInlineObject(record.metadata),
+      createdAt: this.toDateValue(record.createdAt) ?? new Date(),
+      publishedAt: this.toDateValue(record.publishedAt),
+      updatedAt: this.toDateValue(record.updatedAt) ?? this.toDateValue(record.createdAt) ?? new Date(),
+    };
+  }
+
+  async saveEvidence(context: StoreContext, input: EvidenceInput): Promise<EvidenceRecordData> {
+    const db = await this.getDb(context);
+    const createdAt = this.toDateValue(input.createdAt) ?? new Date();
+    const task = this.normalizeTaskRelationInput(input.task);
+    const run = this.normalizeDataRelationInput(input.run);
+    const thread = this.normalizeDataRelationInput(input.thread);
+    const delivery = this.normalizeDataRelationInput(input.delivery);
+    const issue = this.normalizeDataRelationInput(input.issue);
+    const about = this.resolveAboutUriInput(input.about, context);
+
+    const templateRow = {
+      about,
+      task: this.resolveLinkedResourceIri(db, Task, task, context, true),
+      run: this.resolveLinkedResourceIri(db, Run, run, context),
+      thread: this.resolveLinkedResourceIri(db, Thread, thread, context),
+      delivery: this.resolveLinkedResourceIri(db, deliveryResource, delivery, context),
+      issue: this.resolveLinkedResourceIri(db, issueResource, issue, context),
+      createdAt,
+    };
+    const id = this.resolveInsertResourceId(evidenceResource, input.id, templateRow, 'ev');
+
+    const values: Record<string, unknown> = {
+      id,
+      evidenceKind: input.evidenceKind,
+      about,
+      ...(issue !== undefined ? { issue } : {}),
+      ...(task !== undefined ? { task } : {}),
+      ...(delivery !== undefined ? { delivery } : {}),
+      ...(run !== undefined ? { run } : {}),
+      ...(thread !== undefined ? { thread } : {}),
+      ...(input.summary !== undefined ? { summary: input.summary } : {}),
+      ...(input.source !== undefined ? { source: input.source } : {}),
+      ...(input.actor !== undefined ? { actor: input.actor } : {}),
+      ...(input.outcome !== undefined ? { outcome: input.outcome } : {}),
+      ...(input.metadata !== undefined ? { metadata: this.jsonObjectOrNull(input.metadata ?? undefined) } : {}),
+      createdAt,
+    };
+
+    const insertQuery = db.insert(evidenceResource).values(values);
+    if (typeof insertQuery?.execute === 'function') {
+      await insertQuery.execute();
+    } else {
+      await insertQuery;
+    }
+
+    await this.invalidateInlineCache(db);
+    return this.evidenceRecordToData(values, context);
+  }
+
+  async listEvidence(context: StoreContext, filter?: EvidenceListFilter): Promise<EvidenceRecordData[]> {
+    const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
+    const records = await this.selectAllResourceRows<Record<string, any>>(db, evidenceResource);
+
+    const matched = records.filter((record) => {
+      if (filter?.taskId && !this.sameLinkedResourceRef(db, Task, record.task, filter.taskId, context, true)) {
+        return false;
+      }
+      if (filter?.runId && !this.sameLinkedResourceRef(db, Run, record.run, filter.runId, context)) {
+        return false;
+      }
+      if (filter?.threadId && !this.sameLinkedResourceRef(db, Thread, record.thread, filter.threadId, context)) {
+        return false;
+      }
+      return true;
+    });
+
+    return matched
+      .map((record) => this.evidenceRecordToData(record, context))
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));
+  }
+
+  async getEvidence(context: StoreContext, id: string): Promise<EvidenceRecordData | null> {
+    const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
+    const records = await this.selectAllResourceRows<Record<string, any>>(db, evidenceResource);
+    const found = records.find((record) => {
+      const recordId = typeof record.id === 'string' && record.id
+        ? record.id
+        : (typeof record['@id'] === 'string' ? record['@id'] : undefined);
+      return this.sameLinkedResourceRef(db, evidenceResource, recordId, id, context);
+    });
+    return found ? this.evidenceRecordToData(found, context) : null;
+  }
+
+  async saveReport(context: StoreContext, input: ReportInput): Promise<ReportRecordData> {
+    const db = await this.getDb(context);
+    const createdAt = this.toDateValue(input.createdAt) ?? new Date();
+    const updatedAt = this.toDateValue(input.updatedAt) ?? createdAt;
+    const publishedAt = this.toDateValue(input.publishedAt);
+    const task = this.normalizeTaskRelationInput(input.task);
+    const run = this.normalizeDataRelationInput(input.run);
+    const thread = this.normalizeDataRelationInput(input.thread);
+    const delivery = this.normalizeDataRelationInput(input.delivery);
+    const issue = this.normalizeDataRelationInput(input.issue);
+    const about = this.resolveAboutUriInput(input.about, context);
+    const evidenceRefs = Array.isArray(input.evidence) ? input.evidence : [];
+    const validatedEvidenceIris = this.resolveAndValidateEvidenceIris(db, context, evidenceRefs);
+
+    const templateRow = {
+      about,
+      task: this.resolveLinkedResourceIri(db, Task, task, context, true),
+      run: this.resolveLinkedResourceIri(db, Run, run, context),
+      thread: this.resolveLinkedResourceIri(db, Thread, thread, context),
+      delivery: this.resolveLinkedResourceIri(db, deliveryResource, delivery, context),
+      issue: this.resolveLinkedResourceIri(db, issueResource, issue, context),
+      createdAt,
+    };
+    const id = this.resolveInsertResourceId(reportResource, input.id, templateRow, 'report');
+
+    const podFetch = this.resolvePodFetchForDatabase(context, db);
+    const values: Record<string, unknown> = {
+      id,
+      reportKind: input.reportKind,
+      status: input.status ?? ReportStatus.DRAFT,
+      ...(input.outcome !== undefined ? { outcome: input.outcome } : {}),
+      about,
+      ...(issue !== undefined ? { issue } : {}),
+      ...(task !== undefined ? { task } : {}),
+      ...(delivery !== undefined ? { delivery } : {}),
+      ...(run !== undefined ? { run } : {}),
+      ...(thread !== undefined ? { thread } : {}),
+      summary: input.summary,
+      ...(input.reviewer !== undefined ? { reviewer: input.reviewer } : {}),
+      ...(input.actor !== undefined ? { actor: input.actor } : {}),
+      ...(input.source !== undefined ? { source: input.source } : {}),
+      ...(input.metricFacts !== undefined ? { metricFacts: this.jsonObjectOrNull(input.metricFacts ?? undefined) } : {}),
+      ...(input.metadata !== undefined ? { metadata: this.jsonObjectOrNull(input.metadata ?? undefined) } : {}),
+      createdAt,
+      ...(publishedAt !== undefined ? { publishedAt } : {}),
+      updatedAt,
+    };
+
+    if (!podFetch && validatedEvidenceIris.length > 0) {
+      values.evidence = validatedEvidenceIris;
+    }
+
+    const insertQuery = db.insert(reportResource).values(values);
+    if (typeof insertQuery?.execute === 'function') {
+      await insertQuery.execute();
+    } else {
+      await insertQuery;
+    }
+
+    if (podFetch && validatedEvidenceIris.length > 0) {
+      await this.persistReportEvidenceLinks(db, podFetch, context, id, validatedEvidenceIris);
+    } else {
+      await this.invalidateInlineCache(db);
+    }
+
+    return this.reportRecordToData({
+      ...values,
+      evidence: validatedEvidenceIris,
+    }, context);
+  }
+
+  async listReports(context: StoreContext, filter?: ReportListFilter): Promise<ReportRecordData[]> {
+    const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
+    // Use `select().from(reportResource)` without `.limit()` to avoid F-01
+    // truncation of `reportResource.evidence[]`.
+    const records = await this.selectAllResourceRows<Record<string, any>>(db, reportResource);
+
+    const matched = records.filter((record) => {
+      if (filter?.taskId && !this.sameLinkedResourceRef(db, Task, record.task, filter.taskId, context, true)) {
+        return false;
+      }
+      if (filter?.runId && !this.sameLinkedResourceRef(db, Run, record.run, filter.runId, context)) {
+        return false;
+      }
+      if (filter?.threadId && !this.sameLinkedResourceRef(db, Thread, record.thread, filter.threadId, context)) {
+        return false;
+      }
+      return true;
+    });
+
+    return matched
+      .map((record) => this.reportRecordToData(record, context))
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));
+  }
+
+  async getReport(context: StoreContext, id: string): Promise<ReportRecordData | null> {
+    const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
+    // Avoid `db.findById(reportResource, id)` / `.limit(1)` which silently
+    // truncates `reportResource.evidence[]` to 1 element under F-01.
+    const records = await this.selectAllResourceRows<Record<string, any>>(db, reportResource);
+    const found = records.find((record) => {
+      const recordId = typeof record.id === 'string' && record.id
+        ? record.id
+        : (typeof record['@id'] === 'string' ? record['@id'] : undefined);
+      return this.sameLinkedResourceRef(db, reportResource, recordId, id, context);
+    });
+    return found ? this.reportRecordToData(found, context) : null;
+  }
+
+  async updateReport(context: StoreContext, id: string, patch: ReportPatch): Promise<ReportRecordData | null> {
+    const existing = await this.getReport(context, id);
+    if (!existing) {
+      return null;
+    }
+
+    const db = await this.getDb(context);
+    const podFetch = this.resolvePodFetchForDatabase(context, db);
+    const updatedAt = this.toDateValue(patch.updatedAt) ?? new Date();
+
+    const updateValues: Record<string, unknown> = { updatedAt };
+    if (patch.reportKind !== undefined) updateValues.reportKind = patch.reportKind;
+    if (patch.status !== undefined) updateValues.status = patch.status;
+    if (patch.outcome !== undefined) updateValues.outcome = patch.outcome;
+    if (patch.about !== undefined) updateValues.about = this.resolveAboutUriInput(patch.about, context);
+    if (patch.issue !== undefined) updateValues.issue = patch.issue === null ? null : this.normalizeDataRelationInput(patch.issue);
+    if (patch.task !== undefined) updateValues.task = patch.task === null ? null : this.normalizeTaskRelationInput(patch.task);
+    if (patch.delivery !== undefined) updateValues.delivery = patch.delivery === null ? null : this.normalizeDataRelationInput(patch.delivery);
+    if (patch.run !== undefined) updateValues.run = patch.run === null ? null : this.normalizeDataRelationInput(patch.run);
+    if (patch.thread !== undefined) updateValues.thread = patch.thread === null ? null : this.normalizeDataRelationInput(patch.thread);
+    if (patch.summary !== undefined) updateValues.summary = patch.summary;
+    if (patch.reviewer !== undefined) updateValues.reviewer = patch.reviewer;
+    if (patch.actor !== undefined) updateValues.actor = patch.actor;
+    if (patch.source !== undefined) updateValues.source = patch.source;
+    if (patch.metricFacts !== undefined) updateValues.metricFacts = this.jsonObjectOrNull(patch.metricFacts ?? undefined);
+    if (patch.metadata !== undefined) updateValues.metadata = this.jsonObjectOrNull(patch.metadata ?? undefined);
+    if (patch.publishedAt !== undefined) updateValues.publishedAt = patch.publishedAt === null ? null : this.toDateValue(patch.publishedAt);
+
+    const hasEvidenceUpdate = patch.evidence !== undefined;
+    const validatedEvidenceIris = hasEvidenceUpdate
+      ? this.resolveAndValidateEvidenceIris(db, context, patch.evidence ?? [])
+      : undefined;
+    if (!podFetch && hasEvidenceUpdate) {
+      updateValues.evidence = validatedEvidenceIris;
+    }
+
+    await db.updateById(reportResource, existing.id, updateValues);
+
+    if (podFetch && hasEvidenceUpdate) {
+      await this.persistReportEvidenceLinks(db, podFetch, context, existing.id, validatedEvidenceIris ?? []);
+    } else {
+      await this.invalidateInlineCache(db);
+    }
+
+    const refreshed = await this.getReport(context, existing.id);
+    return refreshed ?? {
+      ...existing,
+      ...(patch.reportKind !== undefined ? { reportKind: patch.reportKind } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.outcome !== undefined ? { outcome: patch.outcome ?? undefined } : {}),
+      ...(patch.about !== undefined ? { about: this.resolveAboutUriInput(patch.about, context) } : {}),
+      ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
+      ...(patch.reviewer !== undefined ? { reviewer: patch.reviewer ?? undefined } : {}),
+      ...(patch.actor !== undefined ? { actor: patch.actor ?? undefined } : {}),
+      ...(patch.source !== undefined ? { source: patch.source ?? undefined } : {}),
+      ...(patch.metricFacts !== undefined ? { metricFacts: patch.metricFacts ?? undefined } : {}),
+      ...(patch.metadata !== undefined ? { metadata: patch.metadata ?? undefined } : {}),
+      ...(patch.publishedAt !== undefined ? { publishedAt: this.toDateValue(patch.publishedAt) } : {}),
+      ...(hasEvidenceUpdate
+        ? {
+          evidence: (validatedEvidenceIris ?? [])
+            .map((iri) => this.toResourceRelation(evidenceResource, iri, context) ?? iri),
+        }
+        : {}),
+      updatedAt,
+    };
   }
 
   // =========================================================================
