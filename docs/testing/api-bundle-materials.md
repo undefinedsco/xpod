@@ -112,11 +112,17 @@ macOS arm64 的 `.24` 预览解包为 384.26 MiB，其中 Codex ACP 的入口和
 
 同一快照另补入七个 Pi 1.7.0 包的 npm 发行物、发布签名、信任根及 Git 对象证明。证明仅保留发布签名绑定的提交、根树和原始 LICENSE blob，压缩为 2,054 字节。以 macOS arm64 审核版验证器从仓库中保留的补件重建并读回后，七项均匹配源码库存和运行副本。累计剩余 54 项源码条款和 12 项运行侧具名条款。Pi TUI 的原生材料继续单独验收。[Pi 发布提交](https://github.com/earendil-works/pi/tree/fb0fe823539f6d04850f6e34748c01f01f212e1f)
 
-`standardwebhooks@1.3.0` 的 npm 包声明 MIT。精确发布提交的仓库根 LICENSE 是 Apache-2.0，MIT 原件位于 `libraries/LICENSE`，且源码中的 JavaScript 包清单也声明 MIT。npm 元数据未声明包目录，现有校验器无法将该子目录的条款绑定到 npm 包，因此这项继续待补。[Standard Webhooks 发布源码](https://github.com/standard-webhooks/standard-webhooks/tree/daee8284cfe9d4e435ec16e3e68a8f30084d6aaf)
+`standardwebhooks@1.3.0` 的 npm 包声明 MIT。精确发布提交的仓库根 LICENSE 是 Apache-2.0，MIT 原件位于 `libraries/LICENSE`，且源码中的 JavaScript 包清单也声明 MIT。npm 元数据未声明包目录。已用锁定发行包离线验签，确认其绑定到该提交及 `javascript-release.yml@refs/tags/v1.3.0`。该发布工作流从 `libraries/javascript` 执行 `npm publish --provenance`，提供了包目录的上游证据。现有条款校验器仍需要 npm 元数据声明目录，且尚未接入这一签名发布路径，因此这项继续待补。[Standard Webhooks 发布源码](https://github.com/standard-webhooks/standard-webhooks/tree/daee8284cfe9d4e435ec16e3e68a8f30084d6aaf)
 
 `@undefineds.co/models` 0.2.60 和 0.2.64 的发布元数据均缺 `license` 和 `gitHead`，对应源码标签的根目录未找到具名条款。两项在实包中的源码库存均无完整条款。需要 Models 发布方提供适用于这些发行物的原件与来源绑定。[Models v0.2.60](https://github.com/undefinedsco/models/tree/v0.2.60) · [Models v0.2.64](https://github.com/undefinedsco/models/tree/v0.2.64)
 
 模块发布的 API `check` 路径将仓库中的补件目录交给同一生产器。生产器根据不可变索引选择目标平台的审核版验证器，构建后按原有流程检查并安装归档。独立制品观察器的四平台证据仍需复验。
+
+### 带补件的 macOS arm64 预览包复验
+
+以 `84cca08e4` 的实际 API `0.0.0-preview.1` stage 为基线，回放 13 项补件后重新归档。库存逐项核对显示，34,238 个已有成员的内容、大小和权限一致。`NOTICE` 和条款索引更新，新增 53 个许可材料文件，发布状态仍为 `publishReady: false`。盖章后归档 SHA-256 为 `6675014d8df2d84be772733a5ba291b63877c0f427956d6dcf91356b63b8bdcb`。
+
+正式包检查命令在这份诊断归档上通过。解包为 299,123,665 字节（285.27 MiB），预算 360 MiB。转换为内层归档后，用同源私有 CLI 和 client 实测安装，并在 Bun 和 Node 上分别通过 API 健康检查。此记录对应上述 macOS arm64 预览 stage 的补件回放。候选提交的源头构建和四平台正式验收仍待验证。
 
 ### Pi 1.7 四平台 API 预览
 
