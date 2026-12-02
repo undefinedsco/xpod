@@ -2,6 +2,49 @@
   "schemaVersion": 1,
   "entries": [
     {
+      "name": "@rubensworks/saxes",
+      "version": "6.0.1",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/@rubensworks%2Fsaxes/6.0.1",
+        "archiveUrl": "https://registry.npmjs.org/@rubensworks/saxes/-/saxes-6.0.1.tgz",
+        "archiveIntegrity": "sha512-UW4OTIsOtJ5KSXo2Tchi4lhZqu+tlHrOAs4nNti7CrtB53kAZl3/hyrTi6HkMihxdbDM6m2Zc3swc/ZewEe1xw==",
+        "gitHead": "0f36739ccb43a87c50408e1e713382cda09e0b05",
+        "repositoryUrl": "https://github.com/rubensworks/saxes",
+        "noticeUrl": "https://raw.githubusercontent.com/rubensworks/saxes/0f36739ccb43a87c50408e1e713382cda09e0b05/LICENSE"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/rubensworks-saxes-6.0.1.tgz",
+          "sha256": "f1b0c3b02664d080671072037a96b8f6dff8c6bf2b2e3202cc0941253a633eab",
+          "bytes": 35464
+        },
+        "metadata": {
+          "path": "originals/rubensworks-saxes-6.0.1.json",
+          "sha256": "1e51484e5954cf98ab43cd491cc9d5750cb6374242b5557010bc432aa02a1b5a",
+          "bytes": 3549
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/rubensworks/saxes",
+        "commit": "0f36739ccb43a87c50408e1e713382cda09e0b05",
+        "url": "https://codeload.github.com/rubensworks/saxes/tar.gz/0f36739ccb43a87c50408e1e713382cda09e0b05",
+        "packageDirectory": "",
+        "archive": {
+          "path": "originals/rubensworks-saxes-6.0.1-source.tar.gz",
+          "sha256": "97b69400570b92cbe803807fe4af84fd8fbce73f673e36a5b2b3621a8042bb31",
+          "bytes": 228118
+        }
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "object": "objects/0fac2374380621b22e6b50451057721a9c52935b02d16d106a9f04897f061d0e.txt",
+          "sha256": "0fac2374380621b22e6b50451057721a9c52935b02d16d106a9f04897f061d0e",
+          "sourceOrigin": "source-archive"
+        }
+      ]
+    },
+    {
       "name": "type-fest",
       "version": "2.19.0",
       "provenance": {
