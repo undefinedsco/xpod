@@ -107,48 +107,50 @@ async function verify(): Promise<void> {
   });
   const proxyPort = await listen(proxy);
   const origin = `https://native.provider.test:${targetPort}`;
+  const proxyUrl = `http://system.proxy.test:${proxyPort}`;
+  const useProxy = { proxy: proxyUrl };
   const resolver = async (host: string) => [{ address: host === 'public.provider.test' ? '203.0.113.10' : '127.0.0.1' }];
   const transport = new ProviderHttpTransport({
     resolver, allowedPrivateOrigins: [origin],
-    systemProxy: `http://system.proxy.test:${proxyPort}`, timeoutMs: 1_000,
+    systemProxy: proxyUrl, timeoutMs: 1_000,
   });
   try {
     // Ambient bypass must not override the explicitly selected proxy.
     process.env.NO_PROXY = '*';
     process.env.no_proxy = '';
-    assert.deepEqual(await transport.getJson({ url: 'http://public.provider.test/models' }), { proxy: true });
+    assert.deepEqual(await transport.getJson({ url: 'http://public.provider.test/models', ...useProxy }), { proxy: true });
     assert.equal(proxyRequests, 1);
     assert.deepEqual(await transport.getJson({
-      url: 'http://public.provider.test/models', proxy: `http://system.proxy.test:${proxyPort}/`,
+      url: 'http://public.provider.test/models', proxy: `${proxyUrl}/`,
     }), { proxy: true });
     assert.equal(proxyRequests, 2);
-    assert.deepEqual(await transport.getJson({ url: `${origin}/json` }), { ok: true, method: 'GET' });
-    assert.deepEqual(await transport.postJson({ url: `${origin}/json`, apiKey: 'fixture', body: {} }), { ok: true, method: 'POST' });
+    assert.deepEqual(await transport.getJson({ ...useProxy, url: `${origin}/json` }), { ok: true, method: 'GET' });
+    assert.deepEqual(await transport.postJson({ ...useProxy, url: `${origin}/json`, apiKey: 'fixture', body: {} }), { ok: true, method: 'POST' });
     const events = [];
-    for await (const event of transport.postSse({ url: `${origin}/stream`, body: {} })) events.push(event.data);
+    for await (const event of transport.postSse({ ...useProxy, url: `${origin}/stream`, body: {} })) events.push(event.data);
     assert.deepEqual(events, ['first', 'second']);
     const abort = new AbortController();
-    const iterator = transport.postSse({ url: `${origin}/abort`, body: {}, signal: abort.signal })[Symbol.asyncIterator]();
+    const iterator = transport.postSse({ ...useProxy, url: `${origin}/abort`, body: {}, signal: abort.signal })[Symbol.asyncIterator]();
     assert.equal((await iterator.next()).value?.data, 'first');
     abort.abort(new Error('fixture_abort'));
     await assert.rejects(iterator.next(), /fixture_abort/u);
-    await assert.rejects(transport.getJson({ url: `${origin}/redirect` }), { status: 302 });
+    await assert.rejects(transport.getJson({ ...useProxy, url: `${origin}/redirect` }), { status: 302 });
     assert.equal(targetRequests, 5);
     assert.equal(tunnels, 5);
 
     const rawAbort = new AbortController();
-    const raw = await transport.postStream({ url: `${origin}/abort`, apiKey: 'fixture', body: {}, signal: rawAbort.signal });
+    const raw = await transport.postStream({ ...useProxy, url: `${origin}/abort`, apiKey: 'fixture', body: {}, signal: rawAbort.signal });
     const rawReader = raw.body!.getReader();
     assert.equal((await rawReader.read()).done, false);
     rawAbort.abort(new Error('raw_fixture_abort'));
     await assert.rejects(rawReader.read(), /raw_fixture_abort/u);
     rawReader.releaseLock();
-    const timed = new ProviderHttpTransport({ resolver, allowedPrivateOrigins: [origin], systemProxy: `http://system.proxy.test:${proxyPort}`, timeoutMs: 100 });
-    await assert.rejects(timed.getJson({ url: `${origin}/slow-json` }), /provider_request_timeout/u);
-    await assert.rejects(transport.postStream({ url: `${origin}/error`, apiKey: 'fixture', body: {} }), (error: any) =>
+    const timed = new ProviderHttpTransport({ resolver, allowedPrivateOrigins: [origin], systemProxy: proxyUrl, timeoutMs: 100 });
+    await assert.rejects(timed.getJson({ ...useProxy, url: `${origin}/slow-json` }), /provider_request_timeout/u);
+    await assert.rejects(transport.postStream({ ...useProxy, url: `${origin}/error`, apiKey: 'fixture', body: {} }), (error: any) =>
       error.status === 429 && error.body === 'x'.repeat(64 * 1024) && error.headers.get('x-fixture') === 'error');
     const tokenResponse = await transport.request({
-      url: `${origin}/oauth/token`, method: 'POST',
+      ...useProxy, url: `${origin}/oauth/token`, method: 'POST',
       body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: 'fixture-only' }),
       headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-client': 'fixture' },
       redirect: 'error', timeoutMs: 10_000,
@@ -157,14 +159,14 @@ async function verify(): Promise<void> {
     assert.equal(tokenResponse.headers.get('x-fixture'), 'oauth-error');
     assert.deepEqual(await tokenResponse.json(), { error: 'invalid_grant' });
     assert.equal(tokenRequests, 1);
-    await assert.rejects(transport.request({ url: `${origin}/redirect`, method: 'POST', body: 'fixture', redirect: 'error' }));
-    const manualRedirect = await transport.request({ url: `${origin}/redirect` });
+    await assert.rejects(transport.request({ ...useProxy, url: `${origin}/redirect`, method: 'POST', body: 'fixture', redirect: 'error' }));
+    const manualRedirect = await transport.request({ ...useProxy, url: `${origin}/redirect` });
     assert.equal(manualRedirect.status, 302);
     await manualRedirect.arrayBuffer();
     assert.equal(redirectRequests, 3);
-    const rawTimedResponse = await timed.request({ url: `${origin}/slow-json` });
+    const rawTimedResponse = await timed.request({ ...useProxy, url: `${origin}/slow-json` });
     await assert.rejects(rawTimedResponse.text(), /provider_request_timeout/u);
-    const cancelledResponse = await transport.request({ url: `${origin}/abort` });
+    const cancelledResponse = await transport.request({ ...useProxy, url: `${origin}/abort` });
     const cancelledReader = cancelledResponse.body!.getReader();
     assert.equal((await cancelledReader.read()).done, false);
     await cancelledReader.cancel('fixture-consumer-cancelled');
@@ -180,7 +182,7 @@ async function verify(): Promise<void> {
         systemProxy: viaProxy ? `http://127.0.0.1:${proxyPort}` : undefined,
         timeoutMs: 1_000,
       });
-      await assert.rejects(rebound.getJson({ url: `http://rebind.provider.test:${targetPort}/models` }), (error: any) =>
+      await assert.rejects(rebound.getJson({ url: `http://rebind.provider.test:${targetPort}/models`, proxy: viaProxy ? `http://127.0.0.1:${proxyPort}` : undefined }), (error: any) =>
         (error.cause?.message ?? error.message) === 'unsafe_provider_target');
       assert.equal(lookups, 2);
     }
@@ -195,11 +197,11 @@ async function verify(): Promise<void> {
     assert.equal(connectionCount, beforeConnections);
 
     // Direct requests ignore ambient proxies and retain checked DNS/TLS identity.
-    process.env.HTTPS_PROXY = 'http://127.0.0.1:1';
+    process.env.HTTPS_PROXY = proxyUrl;
+    process.env.HTTP_PROXY = proxyUrl;
     process.env.NO_PROXY = '';
-    const direct = new ProviderHttpTransport({ resolver, allowedPrivateOrigins: [origin], timeoutMs: 1_000 });
-    assert.deepEqual(await direct.getJson({ url: `${origin}/json` }), { ok: true, method: 'GET' });
-    assert.equal(tunnels, before - proxyRequests);
+    assert.deepEqual(await transport.getJson({ url: `${origin}/json` }), { ok: true, method: 'GET' });
+    assert.equal(proxyRequests + tunnels, before);
     process.stdout.write('native provider transport verified\n');
   } finally {
     for (const socket of sockets) socket.destroy();

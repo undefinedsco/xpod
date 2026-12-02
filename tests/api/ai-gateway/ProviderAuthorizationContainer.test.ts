@@ -1,6 +1,6 @@
 import { asValue, createContainer } from 'awilix';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ProxyAgent } from 'undici/index.js';
+import { Agent } from 'undici/index.js';
 import { ProviderHttpTransport } from '../../../src/api/service/provider-http-transport';
 import { registerCommonServices } from '../../../src/api/container/common';
 import type { ApiContainerCradle } from '../../../src/api/container/types';
@@ -34,10 +34,10 @@ describe('production authorization registration', () => {
     ['local', 'deviceCodeOAuth'],
     ['local', 'authorizationCodeOAuth'],
     ['cloud', 'deviceCodeOAuth'],
-  ] as const)('routes %s %s refresh once through the configured provider proxy', async (edition, mode) => {
-    const bypass = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unconfigured_fetch_bypassed_host_proxy'));
+  ] as const)('routes %s %s refresh once through the provider transport', async (edition, mode) => {
+    const bypass = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('provider_transport_bypassed'));
     const upstream = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      expect((init as RequestInit & { dispatcher?: unknown }).dispatcher).toBeInstanceOf(ProxyAgent);
+      expect((init as RequestInit & { dispatcher?: unknown }).dispatcher).toBeInstanceOf(Agent);
       expect(init?.method).toBe('POST');
       expect(init?.redirect).toBe('error');
       expect(init?.signal).toBeInstanceOf(AbortSignal);
@@ -52,7 +52,6 @@ describe('production authorization registration', () => {
     const transport = new ProviderHttpTransport({
       fetch: upstream,
       resolver: async () => [{ address: '203.0.113.10' }],
-      systemProxy: 'http://127.0.0.1:7890',
     });
     const service = connectService(edition, transport);
     const result = await service.refreshCallerOwned({
@@ -66,7 +65,7 @@ describe('production authorization registration', () => {
   });
 
   it.each(['deviceCodeOAuth', 'authorizationCodeOAuth'] as const)('preserves %s refresh refusal classification without retrying a rotating token', async (mode) => {
-    const bypass = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unconfigured_fetch_bypassed_host_proxy'));
+    const bypass = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('provider_transport_bypassed'));
     const upstream = vi.fn(async () => Response.json({ error: 'invalid_grant' }, { status: 400 }));
     const transport = new ProviderHttpTransport({ fetch: upstream, resolver: async () => [{ address: '203.0.113.10' }] });
     await expect(connectService('local', transport).refreshCallerOwned({
