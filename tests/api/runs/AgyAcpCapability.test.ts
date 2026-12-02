@@ -158,6 +158,7 @@ function materializeSyntheticAgy(
     advertiseUnknown?: boolean;
     acp?: boolean;
     adapter?: boolean;
+    executableName?: string;
     helpStream?: 'stdout' | 'stderr';
     helpText?: string;
     helpExit?: number;
@@ -189,7 +190,7 @@ function materializeSyntheticAgy(
     helpDelayMs: options.helpDelayMs,
     protocolVersion: options.protocolVersion,
   }));
-  const executable = path.join(binDir, 'agy');
+  const executable = path.join(binDir, options.executableName ?? 'agy');
   fs.writeFileSync(executable, `#!/bin/sh\nexec ${quoteShell(process.execPath)} ${quoteShell(script)} "$@"\n`);
   fs.chmodSync(executable, 0o755);
   const version = 'agy-synthetic 1.2.3';
@@ -613,14 +614,12 @@ describe('AGY ACP registration and capability declaration', () => {
     ]);
   });
 
-  it('accepts the official AGY 1.5.x stderr help page and reports the real initialize result', async () => {
+  it.each(['agy', 'agy.real'])('accepts the %s stderr help page and reports the real initialize result', async executableName => {
     fs.mkdirSync(TEST_DATA_ROOT, { recursive: true });
-    // Same shape as official AGY 1.5.17: exit 0, 0 bytes stdout, the whole
-    // `Usage: agy acp [flags]` page on stderr.
-    const stderrHelp = 'Usage: agy acp [flags]\n\nStart the Agent Client Protocol (ACP) stdio server\n\n'
+    const stderrHelp = `Usage: ${executableName} acp [flags]\n\nStart the Agent Client Protocol (ACP) stdio server\n\n`
       + 'Flags:\n  --login                           Log in with Google interactively, then exit (ACP terminal auth)\n';
-    const synthetic = materializeSyntheticAgy(TEST_DATA_ROOT, 'help-stderr', {
-      loadSession: true, helpStream: 'stderr', helpText: stderrHelp,
+    const synthetic = materializeSyntheticAgy(TEST_DATA_ROOT, `help-stderr-${executableName}`, {
+      loadSession: true, helpStream: 'stderr', helpText: stderrHelp, executableName,
     });
     const supervisor = unsandboxedSupervisor();
     const capability = await probeAgyAcpCapability({
@@ -669,12 +668,16 @@ describe('AGY ACP registration and capability declaration', () => {
     ]);
   });
 
-  it('does not treat unrelated stderr diagnostics that mention acp as valid help', async () => {
+  it.each([
+    ['unknown-command', 'unknown command "acp"'],
+    ['different-executable', 'Usage: agy.real.backup acp [flags]'],
+  ])('rejects unrelated stderr help: %s', async (name, helpText) => {
     fs.mkdirSync(TEST_DATA_ROOT, { recursive: true });
-    const synthetic = materializeSyntheticAgy(TEST_DATA_ROOT, 'help-unknown-command', {
+    const synthetic = materializeSyntheticAgy(TEST_DATA_ROOT, `help-${name}`, {
       loadSession: true,
+      executableName: 'agy.real',
       helpStream: 'stderr',
-      helpText: 'unknown command "acp"\n',
+      helpText: `${helpText}\n`,
       helpExit: 0,
     });
     const supervisor = unsandboxedSupervisor();

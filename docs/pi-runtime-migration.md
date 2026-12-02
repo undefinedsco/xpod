@@ -68,6 +68,8 @@ macOS arm64 隔离测试已用 [Claude ACP 0.112.0 官方独立包](https://gith
 
 [AGY 官方 CLI](https://antigravity.google/docs/cli/acp/) 1.5.18 的 macOS arm64 包的 SHA-512 与 Google 发布清单一致，macOS 签名校验通过。隔离环境中，`agy acp --help` 以 0 退出并在标准错误显示用法，ACP v1 初始化正常完成。两项测试均确认进程组已回收。Claude 和 AGY 的执行器选择使用经过审核的 ACP 入口。真实登录、授权工具回合及适用计费仍待分别验证。
 
+在 macOS arm64 隔离 Local Gateway 上复验本机已签名的 AGY 1.5.20 时，已审核文件 `agy.real` 的帮助标题使用该文件名。探针现在接受官方命令名或已固定摘要的可执行文件名，再实际进行 ACP 协商。AGY 1.5.20 声明加载和恢复会话能力。经真实 Pod 凭据读取执行器目录时，AGY 与 Claude ACP 0.112.0 均为已安装、已探测、认证未知、真实运行未验证。写入和移除作用域内的执行器审核配置期间，`/v1/models` 内容一致，三次受控普通 Chat 均收到有效回复。这一验收使用隔离原生目录，没有进行供应商登录或真实授权回合。
+
 Linux arm64 隔离测试使用 Google 发布清单验证 AGY 1.5.18，并用 GitHub 发布记录验证 Claude ACP 0.112.0。支持用户命名空间与独立 `/proc` 挂载的环境中，两个官方执行器通过 Bubblewrap 完成相同的离线 ACP 协商，进程组均已回收。缺少适用的 `/proc` 挂载时，受限测试环境中的 Claude 版本探测结束并拒绝启动。Bubblewrap 先挂载会话临时目录，再以只读方式挂载获准的执行器和伴随程序。测试确认其中位于宿主机 `/tmp` 下的单个文件可以使用，挂入整个宿主机 `/tmp` 的请求会被拒绝。[沙箱实现](../src/api/runs/AgentProcessSupervisor.ts) · [启动回归](../tests/api/runs/AgentProcessSupervisor.test.ts)
 
 真实 Gateway 的验收分别记录所测版本、所选 Pod 的读写、客户端认证、模型列举和一次收到有效内容的 Chat 请求。服务打包或受控上游测试的记录留在各自的验收项中。

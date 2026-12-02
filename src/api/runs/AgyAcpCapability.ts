@@ -14,7 +14,7 @@
  *
  * The official AGY 1.5.x CLI writes its `acp --help` page to stderr, not stdout.
  * Help recognition therefore inspects both supervised streams, requires exit 0
- * and the exact `Usage: agy acp ...` line. A diagnostic that merely mentions
+ * and a usage line naming AGY or the pinned executable. A diagnostic that merely mentions
  * `acp` (for example `unknown command "acp"`) is not help.
  */
 import * as fs from 'node:fs';
@@ -65,7 +65,7 @@ const HELP_STDERR_LIMIT_BYTES = 64 * 1024;
  * anchored to a line start so a diagnostic that merely quotes `acp` (for
  * example `unknown command "acp"`) is never mistaken for help.
  */
-const AGY_ACP_USAGE_LINE = /^Usage: agy acp(?:\s|\[|$)/mu;
+const AGY_ACP_USAGE_LINE = /^Usage: (.+?) acp(?:\s|\[|$)/gmu;
 
 /**
  * Legacy stdout recognition. Older AGY builds and the synthetic fixtures print
@@ -360,17 +360,22 @@ async function captureLaunch(launch: AgentProcessLaunch, timeoutMs: number): Pro
  * Two legitimate shapes are accepted, each only with exit 0:
  * - stdout: the pre-1.5 behaviour (any `acp` token, unchanged from the original
  *   probe so older builds keep working);
- * - stderr: the official 1.5.x `acp --help` page, recognised by its exact
- *   `Usage: agy acp ...` usage line.
+ * - stderr: an exact usage line naming `agy` or the reviewed executable's
+ *   basename. AGY derives the displayed name from the binary it runs.
  *
  * A non-zero exit, a timeout or an unrelated stderr diagnostic such as
  * `unknown command "acp"` fails closed.
  */
-function showsAgyAcpHelp(help: CaptureResult): boolean {
+function showsAgyAcpHelp(help: CaptureResult, executable: string): boolean {
   if (help.timedOut || help.code !== 0) {
     return false;
   }
-  return AGY_ACP_STDOUT_HELP.test(help.stdout) || AGY_ACP_USAGE_LINE.test(help.stderr);
+  if (AGY_ACP_STDOUT_HELP.test(help.stdout)) return true;
+  const executableName = path.basename(executable);
+  for (const [, command] of help.stderr.matchAll(AGY_ACP_USAGE_LINE)) {
+    if (command === 'agy' || command === executableName) return true;
+  }
+  return false;
 }
 
 export interface AgyAcpProbeOptions {
@@ -443,7 +448,7 @@ export async function probeAgyAcpCapability(
     // The launch was admitted, so this is not evidence about the sandbox.
     return probeInconclusive('AGY `acp --help` probe timed out before it could be confirmed', trusted);
   }
-  if (!showsAgyAcpHelp(help)) {
+  if (!showsAgyAcpHelp(help, trusted.executable)) {
     return updateRequired(
       'Installed AGY does not expose `agy acp`; update AGY. Xpod does not fall back to a plain CLI or another executor',
       trusted,
