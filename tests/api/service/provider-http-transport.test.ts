@@ -1,9 +1,11 @@
 import { createServer, type Server } from 'node:http';
 
+import { Agent } from 'undici/index.js';
 import { describe, expect, it, vi, type MockInstance } from 'vitest';
 
 import {
   closeProviderDispatcher,
+  discoverSystemProviderProxy,
   ProviderHttpTransport,
   normalizeProviderProxyUrl,
   type ProviderAddressResolver,
@@ -100,7 +102,7 @@ describe('ProviderHttpTransport network policy', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('pins raw Node proxy targets while retaining their HTTP host', async () => {
+  it('pins explicitly requested raw Node proxy targets while retaining their HTTP host', async () => {
     const proxy = createServer();
     const destinations: string[] = [];
     const requests: string[] = [];
@@ -115,11 +117,14 @@ describe('ProviderHttpTransport network policy', () => {
     await listen(proxy);
     const address = proxy.address();
     if (!address || typeof address === 'string') throw new Error('test_proxy_not_listening');
+    const proxyUrl = `http://127.0.0.1:${address.port}`;
     const transport = new ProviderHttpTransport({
-      resolver: resolverFor(['203.0.113.10']), systemProxy: `http://127.0.0.1:${address.port}`, timeoutMs: 1_000,
+      resolver: resolverFor(['203.0.113.10']), systemProxy: proxyUrl, timeoutMs: 1_000,
     });
     try {
-      const response = await transport.request({ url: 'http://models.example/oauth/token', method: 'POST', body: 'fixture' });
+      const response = await transport.request({
+        url: 'http://models.example/oauth/token', method: 'POST', body: 'fixture', proxy: proxyUrl,
+      });
       expect(await response.json()).toEqual({});
       expect(destinations).toEqual(['203.0.113.10:80']);
       expect(requests).toHaveLength(1);
@@ -325,18 +330,37 @@ describe('ProviderHttpTransport network policy', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('allows the trusted local system proxy supplied by the local host', async () => {
-    const fetchMock = okFetch();
+  it('uses a direct dispatcher when an explicitly trusted proxy was not requested', async () => {
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const dispatcher = (init as RequestInit & { dispatcher?: unknown }).dispatcher;
+      expect(dispatcher).toBeInstanceOf(Agent);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof globalThis.fetch;
+    const resolver = vi.fn(async (hostname: string) => [
+      { address: hostname === 'models.example' ? '203.0.113.10' : '127.0.0.1' },
+    ]);
     const transport = new ProviderHttpTransport({
       fetch: fetchMock,
-      resolver: async (hostname) => [{ address: hostname === 'models.example' ? '203.0.113.10' : '127.0.0.1' }],
-      systemProxy: 'http://127.0.0.1:7890',
+      resolver,
+      systemProxy: 'http://system-proxy.test:7890',
     });
 
     await expect(transport.getJson({
       url: 'https://models.example/v1/models',
     })).resolves.toEqual({ ok: true });
     expect(fetchMock).toHaveBeenCalledOnce();
+    // Only the target is resolved; the unused system proxy is never looked up
+    // and no ProxyAgent is constructed unless the caller requests it.
+    expect(resolver.mock.calls).toEqual([['models.example']]);
+  });
+
+  it('ignores unsupported host proxy settings when discovering explicit proxy trust', () => {
+    vi.stubEnv('HTTPS_PROXY', 'socks5://127.0.0.1:7897');
+    try {
+      expect(discoverSystemProviderProxy()).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('allows an explicit proxy matching the trusted system proxy but rejects other private proxies', async () => {
