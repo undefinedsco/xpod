@@ -129,6 +129,11 @@ test('workflow keeps pilot preview permissions, triggers and separate failed dia
   expect(source).toContain('api-module-products-${{ matrix.target }}-');
   expect(source).toContain('api-module-diagnostics-${{ matrix.target }}-');
   expect(source).not.toContain('NPM_TOKEN');
+  const steps = workflow.jobs.products.steps;
+  const produce = steps.find((step: { name?: string }) => step.name === 'Produce the actual API preview once');
+  expect(produce.run).toContain('producer_args+=(--notice-supplement packages/xpod-api/notice-supplements)');
+  const evidence = steps.find((step: { name?: string }) => step.name === 'Upload preview product and its original evidence');
+  expect(evidence.with.path.split('\n')).toContain('${{ env.API_PRODUCT_ROOT }}/source-materials/');
   // Same-PR preview cancellation is the reviewed policy: it must cancel ONLY
   // pull_request runs, while push and manual dispatches stay in independent
   // groups (run_id fallback), so a staging push or a manual retry is never
