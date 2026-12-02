@@ -132,7 +132,7 @@ mod tests {
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
-            assert!(line.starts_with("PUT /pod/conflict%2D409%2D412 "), "{line}");
+            assert!(line.starts_with("PUT /pod/conflict-409-412 "), "{line}");
             let mut size = 0;
             loop {
                 line.clear();

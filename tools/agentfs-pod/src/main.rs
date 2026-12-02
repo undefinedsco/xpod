@@ -199,14 +199,27 @@ fn run_mount(
         if let Some(token) = &token {
             command.env("XPOD_AGENTFS_TOKEN", token);
         }
-        let child = command.spawn().context("failed to start the mount daemon")?;
-        if mount::wait_for_mount(&mountpoint, Duration::from_secs(15)) {
-            println!("mounted {} at {}", server, mountpoint.display());
-            std::mem::forget(child);
-            return Ok(());
+        let mut child = command.spawn().context("failed to start the mount daemon")?;
+        let start = std::time::Instant::now();
+        let timeout = Duration::from_secs(15);
+        while start.elapsed() < timeout {
+            if mount::is_mounted_in_kernel(&mountpoint) {
+                println!("mounted {} at {}", server, mountpoint.display());
+                std::mem::forget(child);
+                return Ok(());
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                // Unmount first if the child mounted then exited unexpectedly.
+                let _ = mount::unmount_if_mounted(&mountpoint);
+                anyhow::bail!("mount daemon exited prematurely with status {status}");
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        let mut child = child;
+        // Always unmount BEFORE terminating the NFS server child to avoid
+        // leaving an orphaned kernel mountpoint on macOS.
+        let _ = mount::unmount_if_mounted(&mountpoint);
         let _ = child.kill();
+        let _ = child.wait();
         anyhow::bail!("mount did not become ready within 15s (is mount privilege available?)");
     }
 
@@ -222,17 +235,102 @@ fn run_mount(
     let fs = build_fs(server, token, Some(session))?;
     let runtime = agentfs::get_runtime();
     runtime.block_on(async move {
-        let port = mount::mount_nfs(fs, &mountpoint).await?;
-        use std::os::unix::fs::MetadataExt;
-        let device = std::fs::metadata(&mountpoint)?.dev();
-        eprintln!("agentfs-pod: NFS server on 127.0.0.1:{port}; mounted at {}", mountpoint.display());
-        // Stay alive until the mount disappears (e.g. `agentfs-pod unmount`).
+        let mut handle = mount::mount_nfs(fs, &mountpoint).await?;
+        eprintln!(
+            "agentfs-pod: NFS server on 127.0.0.1:{}; mounted at {}",
+            handle.port,
+            mountpoint.display()
+        );
+        #[cfg(unix)]
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .context("failed to register SIGTERM handler")?;
+        #[cfg(unix)]
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            .context("failed to register SIGINT handler")?;
+
+        // Stay alive until unmounted (`agentfs-pod unmount` / `umount`),
+        // signalled, or the NFS server channel closes. On signal or unexpected
+        // server exit, clean up any remaining kernel mount before exiting.
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut needs_unmount = false;
+        let mut shutdown_reason = "signal received";
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if !mount::is_mountpoint(&mountpoint) || std::fs::metadata(&mountpoint).map(|metadata| metadata.dev()).ok() != Some(device) {
-                break;
+            #[cfg(unix)]
+            tokio::select! {
+                _ = sigterm.recv() => {
+                    needs_unmount = true;
+                    break;
+                }
+                _ = sigint.recv() => {
+                    needs_unmount = true;
+                    break;
+                }
+                event = handle.mount_events.recv() => {
+                    match event {
+                        Some(false) => {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            if !mount::is_mounted_in_kernel(&mountpoint) {
+                                break;
+                            }
+                        }
+                        Some(true) => {}
+                        None => {
+                            eprintln!("agentfs-pod: NFS server channel closed unexpectedly; cleaning up mount");
+                            needs_unmount = true;
+                            shutdown_reason = "NFS server exited unexpectedly";
+                            break;
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    if !mount::is_mounted_in_kernel(&mountpoint) {
+                        break;
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            tokio::select! {
+                event = handle.mount_events.recv() => {
+                    match event {
+                        Some(false) => {
+                            if !mount::is_mounted_in_kernel(&mountpoint) {
+                                break;
+                            }
+                        }
+                        Some(true) => {}
+                        None => {
+                            eprintln!("agentfs-pod: NFS server channel closed unexpectedly; cleaning up mount");
+                            needs_unmount = true;
+                            shutdown_reason = "NFS server exited unexpectedly";
+                            break;
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    if !mount::is_mounted_in_kernel(&mountpoint) {
+                        break;
+                    }
+                }
             }
         }
+        if needs_unmount && mount::is_mounted_in_kernel(&mountpoint) {
+            eprintln!(
+                "agentfs-pod: {shutdown_reason}; unmounting {} before stopping NFS server",
+                mountpoint.display()
+            );
+            let mp = mountpoint.clone();
+            let unmount_res = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::task::spawn_blocking(move || mount::unmount_if_mounted(&mp)),
+            ).await;
+            if let Err(error) = unmount_res {
+                eprintln!("agentfs-pod: timed out unmounting on shutdown: {error}");
+            } else if let Ok(Ok(Err(error))) = unmount_res {
+                eprintln!("agentfs-pod: unmount on shutdown failed: {error}");
+            }
+        }
+        handle.server_task.abort();
         Ok::<(), anyhow::Error>(())
     })
 }

@@ -8,7 +8,14 @@ import { PACKAGE_ROOT } from '../../runtime/package-root';
 import { authFetch, requireAuthContext } from '../lib/auth-context';
 import { handleCliError, writeJsonResult } from '../lib/output';
 import { installRgWrapper, renderEnvExports } from '../agent-fs/install';
-import { defaultBackend, describePrerequisites, MountUnavailableError, type MountBackendKind } from '../agent-fs/mount';
+import {
+  cleanupFailedMountAttempt,
+  defaultBackend,
+  describePrerequisites,
+  isMountpointMounted,
+  MountUnavailableError,
+  type MountBackendKind,
+} from '../agent-fs/mount';
 import { startAuthProxy } from '../agent-fs/auth-proxy';
 import { resolveNativeBinary } from '../agent-fs/native';
 import { loadManagedRoots, normalizePodRoot, parseManagedRoots, type ManagedRoot } from '../agent-fs/roots';
@@ -280,22 +287,39 @@ const proxyCommand: CommandModule<object, AgentFsArgs> = {
   },
 };
 
+async function runHelperUnmount(helperPath: string, mountpoint: string, sessionDir: string): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const child = spawn(helperPath, [ 'unmount', '--mountpoint', mountpoint, '--session-dir', sessionDir ], {
+      stdio: 'inherit',
+    });
+    child.on('error', reject);
+    child.on('close', (value) => resolve(value ?? 1));
+  });
+}
+
 const mountCommand: CommandModule<object, AgentFsArgs> = {
   command: 'mount',
   describe: 'Mount the Pod as an AgentFS filesystem (userspace NFS or Linux FUSE)',
   builder: (yargs) => agentFsOptions<AgentFsArgs>(yargs),
   handler: async (argv) => {
     let proxy: ReturnType<typeof spawn> | undefined;
+    let helperPath: string | undefined;
+    let mountpoint: string | undefined;
+    let sessionDir: string | undefined;
+    let mountedBeforeAttempt = false;
     try {
       const backend = resolveBackend(argv);
       const prerequisites = describePrerequisites(PACKAGE_ROOT, process.env, backend);
       if (prerequisites.blockers.length > 0) {
         throw new MountUnavailableError(prerequisites);
       }
-      const sessionDir = argv['session-dir'] ? path.resolve(argv['session-dir']) : defaultSessionDir();
+      sessionDir = argv['session-dir'] ? path.resolve(argv['session-dir']) : defaultSessionDir();
       const podRoot = resolvePodRoot(argv);
-      const mountpoint = path.resolve(argv.mountpoint ?? path.join(sessionDir, 'mnt'));
-      mkdirSync(mountpoint, { recursive: true });
+      mountpoint = path.resolve(argv.mountpoint ?? path.join(sessionDir, 'mnt'));
+      mountedBeforeAttempt = isMountpointMounted(mountpoint);
+      if (!mountedBeforeAttempt) {
+        mkdirSync(mountpoint, { recursive: true });
+      }
       mkdirSync(sessionDir, { recursive: true });
 
       // Start the loopback auth proxy so the Rust helper never owns credentials
@@ -306,14 +330,14 @@ const mountCommand: CommandModule<object, AgentFsArgs> = {
       const podPath = new URL(podRoot.endsWith('/') ? podRoot : `${podRoot}/`).pathname;
       const helperServer = `${origin}${podPath}`;
 
-      const helper = prerequisites.helperPath as string;
+      helperPath = prerequisites.helperPath as string;
       const code = await new Promise<number>((resolve, reject) => {
-        const child = spawn(helper, [
+        const child = spawn(helperPath as string, [
           'mount',
           '--server', helperServer,
-          '--mountpoint', mountpoint,
+          '--mountpoint', mountpoint as string,
           '--backend', backend,
-          '--session-dir', sessionDir,
+          '--session-dir', sessionDir as string,
         ], { stdio: 'inherit', env: {
           ...process.env, XPOD_AGENTFS_CAPABILITY: capability,
           XPOD_AGENTFS_POD_ROOT: podRoot, XPOD_AGENTFS_IDENTITY: identity,
@@ -322,7 +346,18 @@ const mountCommand: CommandModule<object, AgentFsArgs> = {
         child.on('close', (value) => resolve(value ?? 1));
       });
       if (code !== 0) {
-        proxy.kill('SIGTERM');
+        await cleanupFailedMountAttempt({
+          mountedBeforeAttempt,
+          isCurrentlyMounted: () => Boolean(mountpoint) && isMountpointMounted(mountpoint as string),
+          unmount: async () => {
+            if (helperPath && mountpoint && sessionDir) {
+              await runHelperUnmount(helperPath, mountpoint, sessionDir);
+            }
+          },
+          stopProxy: () => {
+            proxy?.kill('SIGTERM');
+          },
+        });
         process.exitCode = code;
         return;
       }
@@ -331,9 +366,18 @@ const mountCommand: CommandModule<object, AgentFsArgs> = {
       proxy.unref();
       process.exitCode = 0;
     } catch (error) {
-      if (proxy) {
-        proxy.kill('SIGTERM');
-      }
+      await cleanupFailedMountAttempt({
+        mountedBeforeAttempt,
+        isCurrentlyMounted: () => Boolean(mountpoint) && isMountpointMounted(mountpoint as string),
+        unmount: async () => {
+          if (helperPath && mountpoint && sessionDir) {
+            await runHelperUnmount(helperPath, mountpoint, sessionDir);
+          }
+        },
+        stopProxy: () => {
+          proxy?.kill('SIGTERM');
+        },
+      });
       if (error instanceof MountUnavailableError) {
         if (argv.json) {
           writeJsonResult({ error: true, code: 'mount_unavailable', ...error.prerequisites });
@@ -374,16 +418,9 @@ const unmountCommand: CommandModule<object, AgentFsArgs> = {
       return;
     }
     const mountpoint = path.resolve(argv.mountpoint ?? path.join(sessionDir, 'mnt'));
-    const code = await new Promise<number>((resolve, reject) => {
-      const args = [ 'unmount' ];
-      if (mountpoint) {
-        args.push('--mountpoint', mountpoint);
-      }
-      args.push('--session-dir', sessionDir);
-      const child = spawn(prerequisites.helperPath as string, args, { stdio: 'inherit' });
-      child.on('error', reject);
-      child.on('close', (value) => resolve(value ?? 1));
-    });
+    // Unmount FIRST while both the NFS helper and auth proxy stay alive; only
+    // shut down the proxy after the kernel confirms unmount succeeded.
+    const code = await runHelperUnmount(prerequisites.helperPath as string, mountpoint, sessionDir);
     if (code === 0) {
       const controlFile = path.join(sessionDir, 'proxy.json');
       try {

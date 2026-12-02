@@ -17,19 +17,28 @@ use agentfs_sdk::{
     DEFAULT_DIR_MODE, DEFAULT_FILE_MODE, S_IFDIR, S_IFREG,
 };
 use async_trait::async_trait;
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    ETAG, IF_MATCH, IF_NONE_MATCH, LINK, RANGE,
+    ETAG, IF_MATCH, IF_NONE_MATCH, LAST_MODIFIED, LINK, RANGE,
 };
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use url::Url;
 
 pub const ROOT_INO: i64 = 1;
+
+/// RFC 3986 unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`)
+/// must stay unencoded in path segments so servers validating DPoP `htu`
+/// (e.g. Community Solid Server) match the canonical URL.
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 #[derive(Debug)]
 pub enum CommitFailure {
@@ -49,6 +58,54 @@ pub struct HeadInfo {
     pub size: u64,
     pub version: Option<String>,
     pub is_dir: bool,
+    pub last_modified: Option<i64>,
+}
+
+/// Parse an HTTP IMF-fixdate header (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`)
+/// into Unix epoch seconds without external date-parsing crates.
+fn parse_http_date(value: &str) -> Option<i64> {
+    let trimmed = value.trim();
+    let rest = trimmed.split_once(',').map(|(_, after)| after.trim()).unwrap_or(trimmed);
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let day: i64 = parts[0].parse().ok()?;
+    let month: i64 = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let mut time_parts = parts[3].split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second: i64 = time_parts.next()?.parse().ok()?;
+    if !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
 // Only an unanchored Link with rel=type describes this resource's LDP kind.
@@ -224,7 +281,7 @@ impl PodClient {
         }
         relative
             .split('/')
-            .map(|segment| utf8_percent_encode(segment, NON_ALPHANUMERIC).to_string())
+            .map(|segment| utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string())
             .collect::<Vec<_>>()
             .join("/")
     }
@@ -391,8 +448,12 @@ impl PodClient {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0);
         let version = headers.get(ETAG).and_then(|value| value.to_str().ok()).map(str::to_string);
+        let last_modified = headers
+            .get(LAST_MODIFIED)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_http_date);
         let is_dir = relative.ends_with('/') || ldp_container_type(&headers)?;
-        Ok(Some(HeadInfo { size, version, is_dir }))
+        Ok(Some(HeadInfo { size, version, is_dir, last_modified }))
     }
 
     pub async fn list(&self, prefix: &str, cursor: Option<&str>) -> SdkResult<ListResponse> {
@@ -602,11 +663,29 @@ impl PodClient {
     }
 }
 
+#[derive(Debug, Clone)]
+struct MetaState {
+    version: Option<String>,
+    size: u64,
+    is_dir: bool,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     by_ino: HashMap<i64, String>,
     by_path: HashMap<String, i64>,
+    dir_inos: HashSet<i64>,
+    meta_by_path: HashMap<String, MetaState>,
     next: i64,
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 pub struct PodHttpFileSystem {
@@ -628,6 +707,7 @@ impl PodHttpFileSystem {
         let mut inner = Inner { next: 2, ..Default::default() };
         inner.by_ino.insert(ROOT_INO, String::new());
         inner.by_path.insert(String::new(), ROOT_INO);
+        inner.dir_inos.insert(ROOT_INO);
         Ok(Self {
             shared: Arc::new(PodClient::new(base, token)?),
             uid,
@@ -662,18 +742,113 @@ impl PodHttpFileSystem {
             .ok_or(SdkError::Fs(FsError::NotFound))
     }
 
+    async fn is_dir_ino(&self, ino: i64) -> bool {
+        self.inner.lock().await.dir_inos.contains(&ino)
+    }
+
     async fn forget_ino(&self, ino: i64) {
         let mut inner = self.inner.lock().await;
+        inner.dir_inos.remove(&ino);
         if let Some(path) = inner.by_ino.remove(&ino) {
             inner.by_path.remove(&path);
+            inner.meta_by_path.remove(&path);
         }
     }
 
-    fn stats_for(&self, ino: i64, info: &HeadInfo) -> Stats {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|value| value.as_secs() as i64)
-            .unwrap_or(0);
+    async fn touch_dir_meta(&self, dir_path: &str) {
+        let mut inner = self.inner.lock().await;
+        let now = now_unix_secs();
+        match inner.meta_by_path.get_mut(dir_path) {
+            Some(existing) => {
+                if now > existing.mtime_sec {
+                    existing.mtime_sec = now;
+                    existing.mtime_nsec = 0;
+                } else {
+                    existing.mtime_nsec = existing.mtime_nsec.saturating_add(1);
+                }
+            }
+            None => {
+                inner.meta_by_path.insert(
+                    dir_path.to_string(),
+                    MetaState {
+                        version: None,
+                        size: 0,
+                        is_dir: true,
+                        mtime_sec: now,
+                        mtime_nsec: 0,
+                    },
+                );
+            }
+        }
+    }
+
+    async fn clear_path_meta(&self, path: &str) {
+        self.inner.lock().await.meta_by_path.remove(path);
+    }
+
+    /// Build stable `Stats` for `(ino, path, info)`:
+    /// - Keeps `mtime`/`ctime` constant across repeated `GETATTR`/`LOOKUP`/
+    ///   `READDIRPLUS` calls when `ETag`/size/kind are unchanged (preventing
+    ///   NFSv3 `cookieverf` churn).
+    /// - Advances `mtime`/`ctime` monotonically whenever `ETag`, `size`, or
+    ///   `is_dir` changes so NFS clients immediately invalidate stale caches.
+    async fn stats_for(&self, ino: i64, path: &str, info: &HeadInfo) -> Stats {
+        let mut inner = self.inner.lock().await;
+        if info.is_dir {
+            inner.dir_inos.insert(ino);
+        } else {
+            inner.dir_inos.remove(&ino);
+        }
+        let (mtime_sec, mtime_nsec) = match inner.meta_by_path.get_mut(path) {
+            Some(prev) => {
+                let version_changed = match (&prev.version, &info.version) {
+                    (Some(old), Some(new)) => old != new,
+                    _ => false,
+                };
+                let changed = version_changed || prev.is_dir != info.is_dir || (!info.is_dir && prev.size != info.size);
+                if changed {
+                    let candidate = info.last_modified.unwrap_or_else(now_unix_secs);
+                    let (sec, nsec) = if candidate > prev.mtime_sec {
+                        (candidate, 0)
+                    } else {
+                        (prev.mtime_sec, prev.mtime_nsec.saturating_add(1))
+                    };
+                    prev.mtime_sec = sec;
+                    prev.mtime_nsec = nsec;
+                    prev.size = info.size;
+                    prev.is_dir = info.is_dir;
+                    if info.version.is_some() {
+                        prev.version = info.version.clone();
+                    }
+                    (sec, nsec)
+                } else {
+                    if prev.version.is_none() && info.version.is_some() {
+                        prev.version = info.version.clone();
+                    }
+                    if let Some(lm) = info.last_modified {
+                        if lm > prev.mtime_sec {
+                            prev.mtime_sec = lm;
+                            prev.mtime_nsec = 0;
+                        }
+                    }
+                    (prev.mtime_sec, prev.mtime_nsec)
+                }
+            }
+            None => {
+                let sec = info.last_modified.unwrap_or_else(now_unix_secs);
+                inner.meta_by_path.insert(
+                    path.to_string(),
+                    MetaState {
+                        version: info.version.clone(),
+                        size: info.size,
+                        is_dir: info.is_dir,
+                        mtime_sec: sec,
+                        mtime_nsec: 0,
+                    },
+                );
+                (sec, 0)
+            }
+        };
         Stats {
             ino,
             mode: if info.is_dir { DEFAULT_DIR_MODE } else { DEFAULT_FILE_MODE },
@@ -681,14 +856,32 @@ impl PodHttpFileSystem {
             uid: self.uid,
             gid: self.gid,
             size: if info.is_dir { 4096 } else { info.size as i64 },
-            atime: now,
-            mtime: now,
-            ctime: now,
-            atime_nsec: 0,
-            mtime_nsec: 0,
-            ctime_nsec: 0,
+            atime: mtime_sec,
+            mtime: mtime_sec,
+            ctime: mtime_sec,
+            atime_nsec: mtime_nsec,
+            mtime_nsec,
+            ctime_nsec: mtime_nsec,
             rdev: 0,
         }
+    }
+
+    async fn resolve_list_entry_info(&self, child: &str, entry: &ListEntry) -> SdkResult<HeadInfo> {
+        let is_dir = entry.kind == "container";
+        if is_dir {
+            return Ok(HeadInfo { size: 0, version: None, is_dir: true, last_modified: None });
+        }
+        if let Some(size) = entry.size {
+            return Ok(HeadInfo { size, version: None, is_dir: false, last_modified: None });
+        }
+        // Live Xpod `/-/agent-directory/list` may omit `size` when container
+        // metadata has no `contentLength`. Fall back to metadata-only `HEAD`
+        // (zero body GET) so NFS `LOOKUP`/`READDIRPLUS` never reports size 0
+        // for a non-empty file.
+        if let Some(head) = self.shared.head(child).await? {
+            return Ok(head);
+        }
+        Ok(HeadInfo { size: 0, version: None, is_dir: false, last_modified: None })
     }
 
     fn child_path(parent: &str, name: &str) -> SdkResult<String> {
@@ -747,37 +940,48 @@ impl FileSystem for PodHttpFileSystem {
             if overlay.is_deleted(&child).map_err(|error| SdkError::Internal(error.to_string()))? { return Ok(None); }
             if let Some((size, _, is_dir)) = overlay.stat(&child).map_err(|error| SdkError::Internal(error.to_string()))? {
                 let ino = self.ino_for(&child).await;
-                return Ok(Some(self.stats_for(ino, &HeadInfo { size, version: None, is_dir })));
+                let info = HeadInfo { size, version: None, is_dir, last_modified: None };
+                return Ok(Some(self.stats_for(ino, &child, &info).await));
             }
         }
         let (prefix, entries) = self.list_prefix(&parent).await?;
         let found = Self::immediate_children(&prefix, &entries).into_iter().find(|(candidate, _)| candidate == name);
         if found.is_none() { return Ok(None); }
         let (_, entry) = found.unwrap();
-        let info = HeadInfo {
-            size: entry.size.unwrap_or(0),
-            version: None,
-            is_dir: entry.kind == "container",
-        };
+        let info = self.resolve_list_entry_info(&child, &entry).await?;
         let ino = self.ino_for(&child).await;
-        Ok(Some(self.stats_for(ino, &info)))
+        Ok(Some(self.stats_for(ino, &child, &info).await))
     }
 
     async fn getattr(&self, ino: i64) -> SdkResult<Option<Stats>> {
         let path = self.path_for(ino).await?;
         if path.is_empty() {
-            return Ok(Some(self.stats_for(ROOT_INO, &HeadInfo { size: 0, version: None, is_dir: true })));
+            let root_info = HeadInfo { size: 0, version: None, is_dir: true, last_modified: None };
+            return Ok(Some(self.stats_for(ROOT_INO, "", &root_info).await));
         }
         if let Some(overlay) = &self.overlay {
             if let Some((size, _content_type, is_dir)) = overlay.stat(&path).map_err(|error| SdkError::Internal(error.to_string()))? {
-                return Ok(Some(self.stats_for(ino, &HeadInfo { size, version: None, is_dir })));
+                let info = HeadInfo { size, version: None, is_dir, last_modified: None };
+                return Ok(Some(self.stats_for(ino, &path, &info).await));
             }
             if overlay.is_deleted(&path).map_err(|error| SdkError::Internal(error.to_string()))? {
                 return Ok(None);
             }
         }
-        match self.shared.head(&path).await? {
-            Some(info) => Ok(Some(self.stats_for(ino, &info))),
+        let container_path = format!("{path}/");
+        let head = if self.is_dir_ino(ino).await {
+            match self.shared.head(&container_path).await? {
+                Some(info) => Some(info),
+                None => self.shared.head(&path).await?,
+            }
+        } else {
+            match self.shared.head(&path).await? {
+                Some(info) => Some(info),
+                None => self.shared.head(&container_path).await?,
+            }
+        };
+        match head {
+            Some(info) => Ok(Some(self.stats_for(ino, &path, &info).await)),
             None => Ok(None),
         }
     }
@@ -832,12 +1036,8 @@ impl FileSystem for PodHttpFileSystem {
         for (name, entry) in merged {
             let child = Self::child_path(&path, &name)?;
             let child_ino = self.ino_for(&child).await;
-            let info = HeadInfo {
-                size: entry.size.unwrap_or(0),
-                version: None,
-                is_dir: entry.kind == "container",
-            };
-            result.push(DirEntry { name, stats: self.stats_for(child_ino, &info) });
+            let info = self.resolve_list_entry_info(&child, &entry).await?;
+            result.push(DirEntry { name, stats: self.stats_for(child_ino, &child, &info).await });
         }
         Ok(Some(result))
     }
@@ -881,7 +1081,9 @@ impl FileSystem for PodHttpFileSystem {
             if self.lookup(parent_ino, name).await?.is_some() { return Err(SdkError::Fs(FsError::AlreadyExists)); }
             overlay.mkdir(&child).map_err(|error| SdkError::Internal(error.to_string()))?;
             let ino = self.ino_for(&child).await;
-            return Ok(self.stats_for(ino, &HeadInfo { size: 0, version: None, is_dir: true }));
+            self.touch_dir_meta(&parent).await;
+            let info = HeadInfo { size: 0, version: None, is_dir: true, last_modified: None };
+            return Ok(self.stats_for(ino, &child, &info).await);
         }
         let container_path = format!("{child}/");
         let url = self.shared.resource_url(&container_path)?;
@@ -897,7 +1099,9 @@ impl FileSystem for PodHttpFileSystem {
             return Err(SdkError::Internal(format!("mkdir {child} failed: {}", response.status())));
         }
         let ino = self.ino_for(&child).await;
-        Ok(self.stats_for(ino, &HeadInfo { size: 0, version: None, is_dir: true }))
+        self.touch_dir_meta(&parent).await;
+        let info = HeadInfo { size: 0, version: None, is_dir: true, last_modified: None };
+        Ok(self.stats_for(ino, &child, &info).await)
     }
 
     async fn create_file(
@@ -925,7 +1129,9 @@ impl FileSystem for PodHttpFileSystem {
             self.shared.put(&child,Vec::new(), true, None, "application/octet-stream").await?
         };
         let ino = self.ino_for(&child).await;
-        let stats = self.stats_for(ino, &HeadInfo { size: 0, version: base.clone(), is_dir: false });
+        self.touch_dir_meta(&parent).await;
+        let info = HeadInfo { size: 0, version: base.clone(), is_dir: false, last_modified: None };
+        let stats = self.stats_for(ino, &child, &info).await;
         let file = Arc::new(PodFile::new(
             self.shared.clone(),
             self.overlay.clone(),
@@ -952,9 +1158,14 @@ impl FileSystem for PodHttpFileSystem {
         let version = self.shared.head(&child).await?.and_then(|info| info.version);
         if let Some(overlay) = &self.overlay {
             overlay.delete(&child, version).map_err(|error| SdkError::Internal(error.to_string()))?;
+            self.clear_path_meta(&child).await;
+            self.touch_dir_meta(&parent).await;
             return Ok(());
         }
-        self.shared.delete(&child, version.as_deref()).await
+        self.shared.delete(&child, version.as_deref()).await?;
+        self.clear_path_meta(&child).await;
+        self.touch_dir_meta(&parent).await;
+        Ok(())
     }
 
     async fn rmdir(&self, parent_ino: i64, name: &str) -> SdkResult<()> {
@@ -968,9 +1179,14 @@ impl FileSystem for PodHttpFileSystem {
         let version = self.shared.head(&container).await?.and_then(|info| info.version);
         if let Some(overlay) = &self.overlay {
             overlay.delete_directory(&child, version).map_err(|error| SdkError::Internal(error.to_string()))?;
+            self.clear_path_meta(&child).await;
+            self.touch_dir_meta(&parent).await;
             return Ok(());
         }
-        self.shared.delete(&container, version.as_deref()).await
+        self.shared.delete(&container, version.as_deref()).await?;
+        self.clear_path_meta(&child).await;
+        self.touch_dir_meta(&parent).await;
+        Ok(())
     }
 
     async fn link(&self, _ino: i64, _newparent_ino: i64, _newname: &str) -> SdkResult<Stats> {
@@ -1002,6 +1218,12 @@ impl FileSystem for PodHttpFileSystem {
                 file.edit_overlay(None, &[], None).await?;
             }
             overlay.rename(&source, &target, from_base, to_base).map_err(|error| SdkError::Internal(error.to_string()))?;
+            self.clear_path_meta(&source).await;
+            self.clear_path_meta(&target).await;
+            self.touch_dir_meta(&old_parent).await;
+            if new_parent != old_parent {
+                self.touch_dir_meta(&new_parent).await;
+            }
             return Ok(());
         }
         let info = self.shared.head(&source).await?.ok_or(SdkError::Fs(FsError::NotFound))?;
@@ -1016,7 +1238,14 @@ impl FileSystem for PodHttpFileSystem {
                 self.shared.put(&target, content, true, None, "application/octet-stream").await?;
             }
         }
-        self.shared.delete(&source, info.version.as_deref()).await
+        self.shared.delete(&source, info.version.as_deref()).await?;
+        self.clear_path_meta(&source).await;
+        self.clear_path_meta(&target).await;
+        self.touch_dir_meta(&old_parent).await;
+        if new_parent != old_parent {
+            self.touch_dir_meta(&new_parent).await;
+        }
+        Ok(())
     }
 
     async fn statfs(&self) -> SdkResult<FilesystemStats> {
@@ -1185,3 +1414,441 @@ impl File for PodFile {
 }
 
 const _: u32 = S_IFREG | S_IFDIR;
+
+#[cfg(test)]
+mod macos_nfs_fix_tests {
+    use super::*;
+    use crate::fixture::FixturePod;
+    use agentfs::nfs::AgentNFS;
+    use agentfs::nfsserve::tcp::{NFSTcp, NFSTcpListener};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener as StdTcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    #[test]
+    fn encode_relative_preserves_rfc3986_unreserved_chars() {
+        assert_eq!(PodClient::encode_relative("seed.txt"), "seed.txt");
+        assert_eq!(PodClient::encode_relative("conflict-409-412"), "conflict-409-412");
+        assert_eq!(
+            PodClient::encode_relative("a_b~1/sub.dir/hello world.txt"),
+            "a_b~1/sub.dir/hello%20world.txt"
+        );
+    }
+
+    #[test]
+    fn parse_http_date_parses_imf_fixdate() {
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT"), Some(1_445_412_480));
+        assert_eq!(parse_http_date("Wed, 21 Oct 2015 -1:28:00 GMT"), None);
+        assert_eq!(parse_http_date("Wed, 21 Oct 2015 07:-1:00 GMT"), None);
+        assert_eq!(parse_http_date("Wed, 21 Oct 2015 07:28:-5 GMT"), None);
+        assert_eq!(parse_http_date("invalid"), None);
+    }
+
+    /// Minimal HTTP fixture simulating live Xpod quirks:
+    /// - `/-/agent-directory/list` omits `size` for files (just like live Xpod when
+    ///   container metadata has no `contentLength`).
+    /// - Container `HEAD /pod/probe` returns 404 while `HEAD /pod/probe/` returns 200
+    ///   with LDP BasicContainer `Link` header.
+    struct LiveQuirkPod {
+        pod_root: String,
+        body_gets: Arc<AtomicUsize>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LiveQuirkPod {
+        fn start() -> Self {
+            let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body_gets = Arc::new(AtomicUsize::new(0));
+            let body_gets_bg = body_gets.clone();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let mut hdr = String::new();
+                    loop {
+                        hdr.clear();
+                        if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" {
+                            break;
+                        }
+                    }
+                    let parts: Vec<&str> = req_line.split_whitespace().collect();
+                    if parts.len() < 2 {
+                        continue;
+                    }
+                    let (method, target) = (parts[0], parts[1]);
+                    let (path, _query) = target.split_once('?').unwrap_or((target, ""));
+                    let resp = match (method, path) {
+                        ("GET", "/-/agent-directory/list") => {
+                            let body = r#"{"entries":[{"path":"seed.txt","type":"file"},{"path":"probe/","type":"container"}],"complete":true}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                        ("HEAD", "/pod/seed.txt") => {
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 14\r\nETag: \"v1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n".to_string()
+                        }
+                        ("GET", "/pod/seed.txt") => {
+                            body_gets_bg.fetch_add(1, Ordering::SeqCst);
+                            let body = "hello-from-pod";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                        ("HEAD", "/pod/probe/") => {
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/turtle\r\nContent-Length: 0\r\nETag: \"d1\"\r\nLink: <http://www.w3.org/ns/ldp#BasicContainer>; rel=\"type\"\r\nConnection: close\r\n\r\n".to_string()
+                        }
+                        ("HEAD", "/pod/probe") => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        }
+                        _ => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        }
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            Self {
+                pod_root: format!("http://{addr}/pod/"),
+                body_gets,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for LiveQuirkPod {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn container_getattr_uses_trailing_slash_and_missing_list_size_uses_head() {
+        let pod = LiveQuirkPod::start();
+        let fs = PodHttpFileSystem::new(&pod.pod_root, None, 501, 20, None).unwrap();
+
+        // readdir_plus resolves file size via HEAD without fetching body.
+        let entries = fs.readdir_plus(ROOT_INO).await.unwrap().unwrap();
+        let seed = entries.iter().find(|e| e.name == "seed.txt").unwrap();
+        let probe = entries.iter().find(|e| e.name == "probe").unwrap();
+        assert_eq!(seed.stats.size, 14);
+        assert_eq!(seed.stats.mtime, 1_445_412_480);
+        assert_eq!(probe.stats.mode & S_IFDIR, S_IFDIR);
+        assert_eq!(pod.body_gets.load(Ordering::SeqCst), 0);
+
+        // getattr on subdirectory sends HEAD /pod/probe/ (not /pod/probe -> 404).
+        let probe_attr = fs.getattr(probe.stats.ino).await.unwrap().expect("container getattr must succeed");
+        assert_eq!(probe_attr.mode & S_IFDIR, S_IFDIR);
+
+        // lookup on seed.txt also resolves real size via HEAD without body GET.
+        let seed_lookup = fs.lookup(ROOT_INO, "seed.txt").await.unwrap().unwrap();
+        assert_eq!(seed_lookup.size, 14);
+        assert_eq!(pod.body_gets.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn stats_mtime_is_stable_when_unchanged_and_advances_on_remote_mutation() {
+        let pod = FixturePod::start(vec![("alpha.txt".into(), "v1\n".into())]).unwrap();
+        let fs = PodHttpFileSystem::new(&pod.pod_root, Some("selftest-token".into()), 501, 20, None).unwrap();
+
+        let first = fs.lookup(ROOT_INO, "alpha.txt").await.unwrap().unwrap();
+        let ino = first.ino;
+        let attr1 = fs.getattr(ino).await.unwrap().unwrap();
+        let attr2 = fs.getattr(ino).await.unwrap().unwrap();
+        assert_eq!((attr1.mtime, attr1.mtime_nsec), (attr2.mtime, attr2.mtime_nsec));
+
+        // Remote mutation changes ETag/size -> mtime/mtime_nsec must advance.
+        pod.mutate("alpha.txt", "v2-updated\n");
+        let attr3 = fs.getattr(ino).await.unwrap().unwrap();
+        assert!(
+            (attr3.mtime, attr3.mtime_nsec) > (attr2.mtime, attr2.mtime_nsec),
+            "expected mtime to advance after remote mutation: before=({}, {}), after=({}, {})",
+            attr2.mtime, attr2.mtime_nsec, attr3.mtime, attr3.mtime_nsec
+        );
+        assert_eq!(attr3.size, 11);
+    }
+
+    fn push_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fn push_u64(buf: &mut Vec<u8>, v: u64) {
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fn push_opaque(buf: &mut Vec<u8>, data: &[u8]) {
+        push_u32(buf, data.len() as u32);
+        buf.extend_from_slice(data);
+        let pad = (4 - (data.len() % 4)) % 4;
+        buf.resize(buf.len() + pad, 0);
+    }
+    fn read_u32(cursor: &mut std::io::Cursor<&[u8]>) -> u32 {
+        let mut b = [0u8; 4];
+        Read::read_exact(cursor, &mut b).unwrap();
+        u32::from_be_bytes(b)
+    }
+    fn read_u64(cursor: &mut std::io::Cursor<&[u8]>) -> u64 {
+        let mut b = [0u8; 8];
+        Read::read_exact(cursor, &mut b).unwrap();
+        u64::from_be_bytes(b)
+    }
+    fn read_opaque(cursor: &mut std::io::Cursor<&[u8]>) -> Vec<u8> {
+        let len = read_u32(cursor) as usize;
+        let mut data = vec![0u8; len];
+        Read::read_exact(cursor, &mut data).unwrap();
+        let pad = (4 - (len % 4)) % 4;
+        let mut skip = [0u8; 4];
+        Read::read_exact(cursor, &mut skip[..pad]).unwrap();
+        data
+    }
+
+    async fn rpc_call(
+        stream: &mut TcpStream,
+        xid: u32,
+        prog: u32,
+        vers: u32,
+        proc_num: u32,
+        uid: u32,
+        gid: u32,
+        args: &[u8],
+    ) -> Vec<u8> {
+        let mut msg = Vec::new();
+        push_u32(&mut msg, xid);
+        push_u32(&mut msg, 0); // CALL
+        push_u32(&mut msg, 2); // RPC version 2
+        push_u32(&mut msg, prog);
+        push_u32(&mut msg, vers);
+        push_u32(&mut msg, proc_num);
+        // AUTH_UNIX credential
+        let mut cred = Vec::new();
+        push_u32(&mut cred, 0); // stamp
+        push_opaque(&mut cred, b"localhost");
+        push_u32(&mut cred, uid);
+        push_u32(&mut cred, gid);
+        push_u32(&mut cred, 0); // aux gids
+        push_u32(&mut msg, 1); // AUTH_UNIX
+        push_opaque(&mut msg, &cred);
+        // AUTH_NONE verifier
+        push_u32(&mut msg, 0);
+        push_u32(&mut msg, 0);
+        msg.extend_from_slice(args);
+
+        let header = (0x8000_0000u32 | (msg.len() as u32)).to_be_bytes();
+        stream.write_all(&header).await.unwrap();
+        stream.write_all(&msg).await.unwrap();
+
+        let mut reply = Vec::new();
+        loop {
+            let mut frag_hdr = [0u8; 4];
+            stream.read_exact(&mut frag_hdr).await.unwrap();
+            let raw = u32::from_be_bytes(frag_hdr);
+            let last = (raw & 0x8000_0000) != 0;
+            let len = (raw & 0x7FFF_FFFF) as usize;
+            let mut frag = vec![0u8; len];
+            stream.read_exact(&mut frag).await.unwrap();
+            reply.extend_from_slice(&frag);
+            if last {
+                break;
+            }
+        }
+        // Strip RPC reply header (xid, mtype=1, rstat=0, verf flavor+len, accept_stat=0)
+        let mut cur = std::io::Cursor::new(reply.as_slice());
+        assert_eq!(read_u32(&mut cur), xid);
+        assert_eq!(read_u32(&mut cur), 1); // REPLY
+        assert_eq!(read_u32(&mut cur), 0); // MSG_ACCEPTED
+        let _verf_flavor = read_u32(&mut cur);
+        let _verf_body = read_opaque(&mut cur);
+        assert_eq!(read_u32(&mut cur), 0); // SUCCESS
+        let pos = cur.position() as usize;
+        reply[pos..].to_vec()
+    }
+
+    #[tokio::test]
+    async fn nfsv3_tcp_loopback_roundtrip_and_readdir_pagination() {
+        let pod = FixturePod::start(vec![
+            ("alpha.txt".into(), "ALPHA_CONTENT\n".into()),
+            ("beta.txt".into(), "BETA_CONTENT\n".into()),
+            ("gamma.txt".into(), "GAMMA_CONTENT\n".into()),
+            ("seed.txt".into(), "hello from pod\n".into()),
+        ])
+        .unwrap();
+        let uid = 501;
+        let gid = 20;
+        let fs: Arc<Mutex<dyn FileSystem + Send>> = Arc::new(Mutex::new(
+            PodHttpFileSystem::new(&pod.pod_root, Some("selftest-token".into()), uid, gid, None).unwrap(),
+        ));
+
+        // Verify IPv6 loopback bind syntax `[::1]:0` works (tcp.rs rsplit_once patch).
+        let ipv6_probe = NFSTcpListener::bind("[::1]:0", AgentNFS::new(fs.clone())).await;
+        assert!(ipv6_probe.is_ok(), "IPv6 bind should parse [::1]:port: {:?}", ipv6_probe.err());
+        drop(ipv6_probe);
+
+        let mut listener = NFSTcpListener::bind("127.0.0.1:0", AgentNFS::new(fs)).await.unwrap();
+        let port = listener.get_listen_port();
+        let (mount_tx, mut mount_rx) = tokio::sync::mpsc::channel::<bool>(8);
+        listener.set_mount_listener(mount_tx);
+        let server = tokio::spawn(async move {
+            let _ = listener.handle_forever().await;
+        });
+
+        let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+
+        // 1. MOUNTPROC3_MNT (prog 100005, vers 3, proc 1)
+        let mut mnt_args = Vec::new();
+        push_opaque(&mut mnt_args, b"/");
+        let mnt_res = rpc_call(&mut stream, 1, 100005, 3, 1, uid, gid, &mnt_args).await;
+        let mut cur = std::io::Cursor::new(mnt_res.as_slice());
+        assert_eq!(read_u32(&mut cur), 0); // MNT3_OK
+        let root_fh = read_opaque(&mut cur);
+        assert_eq!(root_fh.len(), 16);
+        assert_eq!(mount_rx.recv().await, Some(true));
+
+        // 2. NFSPROC3_FSINFO (prog 100003, vers 3, proc 19) -> verify macOS-safe rtpref/rtmult/wtmult
+        let mut fsinfo_args = Vec::new();
+        push_opaque(&mut fsinfo_args, &root_fh);
+        let fsinfo_res = rpc_call(&mut stream, 2, 100003, 3, 19, uid, gid, &fsinfo_args).await;
+        let mut cur = std::io::Cursor::new(fsinfo_res.as_slice());
+        assert_eq!(read_u32(&mut cur), 0); // NFS3_OK
+        let has_attr = read_u32(&mut cur);
+        assert_eq!(has_attr, 1);
+        // fattr3 is 84 bytes (21 u32/u64 words): check ftype (NF3DIR=2) and fsid (1)
+        let ftype = read_u32(&mut cur);
+        assert_eq!(ftype, 2); // NF3DIR
+        let _mode = read_u32(&mut cur);
+        let _nlink = read_u32(&mut cur);
+        let _uid = read_u32(&mut cur);
+        let _gid = read_u32(&mut cur);
+        let _size = read_u64(&mut cur);
+        let _used = read_u64(&mut cur);
+        let _rdev1 = read_u32(&mut cur);
+        let _rdev2 = read_u32(&mut cur);
+        let fsid = read_u64(&mut cur);
+        assert_eq!(fsid, 1, "fsid must be non-zero for macOS NFS");
+        let _fileid = read_u64(&mut cur);
+        for _ in 0..6 { let _ = read_u32(&mut cur); } // atime, mtime, ctime
+        let _rtmax = read_u32(&mut cur);
+        let rtpref = read_u32(&mut cur);
+        let rtmult = read_u32(&mut cur);
+        let _wtmax = read_u32(&mut cur);
+        let _wtpref = read_u32(&mut cur);
+        let wtmult = read_u32(&mut cur);
+        assert_eq!(rtpref, 128 * 1024);
+        assert_eq!(rtmult, 4096);
+        assert_eq!(wtmult, 4096);
+
+        // 3. NFSPROC3_LOOKUP (proc 3) for "seed.txt"
+        let mut lookup_args = Vec::new();
+        push_opaque(&mut lookup_args, &root_fh);
+        push_opaque(&mut lookup_args, b"seed.txt");
+        let lookup_res = rpc_call(&mut stream, 3, 100003, 3, 3, uid, gid, &lookup_args).await;
+        let mut cur = std::io::Cursor::new(lookup_res.as_slice());
+        assert_eq!(read_u32(&mut cur), 0); // NFS3_OK
+        let seed_fh = read_opaque(&mut cur);
+        assert_eq!(seed_fh.len(), 16);
+
+        // 4. NFSPROC3_ACCESS (proc 4)
+        let mut access_args = Vec::new();
+        push_opaque(&mut access_args, &seed_fh);
+        push_u32(&mut access_args, 0x01); // ACCESS3_READ
+        let access_res = rpc_call(&mut stream, 4, 100003, 3, 4, uid, gid, &access_args).await;
+        let mut cur = std::io::Cursor::new(access_res.as_slice());
+        assert_eq!(read_u32(&mut cur), 0);
+        if read_u32(&mut cur) == 1 {
+            cur.set_position(cur.position() + 84);
+        }
+        assert_eq!(read_u32(&mut cur) & 0x01, 0x01);
+
+        // 5. NFSPROC3_READ (proc 6)
+        let mut read_args = Vec::new();
+        push_opaque(&mut read_args, &seed_fh);
+        push_u64(&mut read_args, 0);
+        push_u32(&mut read_args, 4096);
+        let read_res = rpc_call(&mut stream, 5, 100003, 3, 6, uid, gid, &read_args).await;
+        let mut cur = std::io::Cursor::new(read_res.as_slice());
+        assert_eq!(read_u32(&mut cur), 0);
+        if read_u32(&mut cur) == 1 {
+            cur.set_position(cur.position() + 84);
+        }
+        let count = read_u32(&mut cur);
+        let eof = read_u32(&mut cur);
+        let data = read_opaque(&mut cur);
+        assert_eq!(count, 15);
+        assert_eq!(eof, 1);
+        assert_eq!(data, b"hello from pod\n");
+
+        // 6. NFSPROC3_READDIR (proc 16) with non-zero cookie pagination
+        // Use small dircount=290 so only 1-2 entries fit per page, forcing multiple pages!
+        let mut cookie = 0u64;
+        let mut verf = [0u8; 8];
+        let mut collected = Vec::new();
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(pages <= 10, "READDIR pagination looped infinitely; collected={collected:?}");
+            let mut rdir_args = Vec::new();
+            push_opaque(&mut rdir_args, &root_fh);
+            push_u64(&mut rdir_args, cookie);
+            rdir_args.extend_from_slice(&verf);
+            push_u32(&mut rdir_args, 290); // forces multi-page pagination
+            let rdir_res = rpc_call(&mut stream, 10 + pages, 100003, 3, 16, uid, gid, &rdir_args).await;
+            let mut cur = std::io::Cursor::new(rdir_res.as_slice());
+            assert_eq!(read_u32(&mut cur), 0);
+            if read_u32(&mut cur) == 1 {
+                cur.set_position(cur.position() + 84);
+            }
+            Read::read_exact(&mut cur, &mut verf).unwrap();
+            while read_u32(&mut cur) == 1 {
+                let _fileid = read_u64(&mut cur);
+                let name = String::from_utf8(read_opaque(&mut cur)).unwrap();
+                cookie = read_u64(&mut cur);
+                collected.push(name);
+            }
+            let eof = read_u32(&mut cur);
+            if eof == 1 {
+                break;
+            }
+        }
+        assert!(pages >= 2, "expected multi-page READDIR, got {pages} page(s)");
+        collected.sort();
+        assert_eq!(collected, vec!["alpha.txt", "beta.txt", "gamma.txt", "seed.txt"]);
+
+        // 7. Tiny dircount (< 128) must not panic via usize underflow.
+        let mut tiny_args = Vec::new();
+        push_opaque(&mut tiny_args, &root_fh);
+        push_u64(&mut tiny_args, 0);
+        tiny_args.extend_from_slice(&[0u8; 8]);
+        push_u32(&mut tiny_args, 64);
+        let tiny_res = rpc_call(&mut stream, 99, 100003, 3, 16, uid, gid, &tiny_args).await;
+        let mut cur = std::io::Cursor::new(tiny_res.as_slice());
+        assert_eq!(read_u32(&mut cur), 0);
+
+        // 8. MOUNTPROC3_UMNT (prog 100005, vers 3, proc 3) notifies mount_rx
+        let mut umnt_args = Vec::new();
+        push_opaque(&mut umnt_args, b"/");
+        let _ = rpc_call(&mut stream, 100, 100005, 3, 3, uid, gid, &umnt_args).await;
+        assert_eq!(mount_rx.recv().await, Some(false));
+
+        server.abort();
+    }
+}

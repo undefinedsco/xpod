@@ -3,7 +3,12 @@ import { mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { discoverAgentFsHelper } from './support/helperDiscovery';
-import { AGENTFS_UPSTREAM } from '../../src/cli/agent-fs/mount';
+import {
+  AGENTFS_UPSTREAM,
+  assertMountable,
+  cleanupFailedMountAttempt,
+  MountUnavailableError,
+} from '../../src/cli/agent-fs/mount';
 
 const REPO_ROOT = process.cwd();
 const CLI_ENTRY = path.join(REPO_ROOT, 'src', 'cli', 'index.ts');
@@ -83,5 +88,61 @@ describe('AgentFS mount entry points reflect real prerequisites instead of fabri
     const payload = JSON.parse(result.stdout) as { agentfsCommit?: string; mode?: string; fuseAvailable?: boolean };
     expect(payload.agentfsCommit).toBe(AGENTFS_UPSTREAM.commit);
     expect(payload.mode).toBe('prerequisite-shell');
+  });
+
+  it('assertMountable allows macOS userspace NFS without FUSE and rejects non-empty blockers', () => {
+    expect(() => assertMountable({
+      platform: 'darwin',
+      helperPath: '/tmp/agentfs-pod',
+      helperPresent: true,
+      fuseAvailable: false,
+      nfsMountAvailable: true,
+      upstream: AGENTFS_UPSTREAM,
+      blockers: [],
+    })).not.toThrow();
+
+    expect(() => assertMountable({
+      platform: 'darwin',
+      helperPresent: false,
+      fuseAvailable: false,
+      nfsMountAvailable: true,
+      upstream: AGENTFS_UPSTREAM,
+      blockers: [ 'AgentFS Pod helper not built.' ],
+    })).toThrow(MountUnavailableError);
+  });
+
+  it('cleanupFailedMountAttempt never unmounts a pre-existing healthy mount and rolls back partial mounts before stopping proxy', async () => {
+    // 1. Pre-existing healthy mount: must NOT unmount it, only stop our newly spawned proxy.
+    const existingEvents: string[] = [];
+    const existingResult = await cleanupFailedMountAttempt({
+      mountedBeforeAttempt: true,
+      isCurrentlyMounted: () => true,
+      unmount: async () => { existingEvents.push('unmount'); },
+      stopProxy: () => { existingEvents.push('stopProxy'); },
+    });
+    expect(existingResult.unmounted).toBe(false);
+    expect(existingEvents).toEqual([ 'stopProxy' ]);
+
+    // 2. Partial mount created during failed attempt: MUST unmount BEFORE stopping proxy.
+    const partialEvents: string[] = [];
+    const partialResult = await cleanupFailedMountAttempt({
+      mountedBeforeAttempt: false,
+      isCurrentlyMounted: () => true,
+      unmount: async () => { partialEvents.push('unmount'); },
+      stopProxy: () => { partialEvents.push('stopProxy'); },
+    });
+    expect(partialResult.unmounted).toBe(true);
+    expect(partialEvents).toEqual([ 'unmount', 'stopProxy' ]);
+
+    // 3. Failed before mounting: skip unmount, only stop proxy.
+    const unmountedEvents: string[] = [];
+    const unmountedResult = await cleanupFailedMountAttempt({
+      mountedBeforeAttempt: false,
+      isCurrentlyMounted: () => false,
+      unmount: async () => { unmountedEvents.push('unmount'); },
+      stopProxy: () => { unmountedEvents.push('stopProxy'); },
+    });
+    expect(unmountedResult.unmounted).toBe(false);
+    expect(unmountedEvents).toEqual([ 'stopProxy' ]);
   });
 });

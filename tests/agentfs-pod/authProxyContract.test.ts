@@ -31,7 +31,12 @@ vi.mock('../../src/cli/lib/auth-context', () => ({
   },
 }));
 
-const { startAuthProxy } = await import('../../src/cli/agent-fs/auth-proxy');
+const {
+  buildDpopHtu,
+  normalizeUnreservedPathEncoding,
+  resolveLocalGatewayTarget,
+  startAuthProxy,
+} = await import('../../src/cli/agent-fs/auth-proxy');
 
 const POD_ROOT = 'https://pod.example/alice/';
 const CAP = 'test-capability';
@@ -207,5 +212,91 @@ describe('auth-proxy loopback bridge contract (mocked CLI auth, no real credenti
     };
     await fetch(`${proxy.origin}/alice/protected.txt`, { headers: cap() });
     expect(state.requireCount).toBe(2);
+  });
+
+  it('normalizes over-encoded RFC 3986 unreserved path characters while preserving %2F/%25/%20', async () => {
+    expect(normalizeUnreservedPathEncoding('/alice/seed%2Etxt')).toBe('/alice/seed.txt');
+    expect(normalizeUnreservedPathEncoding('/alice/a%2Db%5Fc%7E1/hello%20world%2Fsub%252Etxt')).toBe('/alice/a-b_c~1/hello%20world%2Fsub%252Etxt');
+
+    const response = await fetch(`${proxy.origin}/alice/seed%2Etxt`, { method: 'HEAD', headers: cap() });
+    expect(response.status).toBe(200);
+    expect(state.calls).toHaveLength(1);
+    expect(state.calls[0].url).toBe('https://pod.example/alice/seed.txt');
+  });
+
+  it('builds RFC 9449 DPoP htu without query/fragment and routes Managed Local traffic through localGateway', async () => {
+    expect(buildDpopHtu('https://node.example/-/agent-directory/list?root=https%3A%2F%2Fnode.example%2Falice%2F#top'))
+      .toBe('https://node.example/-/agent-directory/list');
+    expect(buildDpopHtu('https://node.example/alice/seed%2Etxt?foo=bar'))
+      .toBe('https://node.example/alice/seed.txt');
+
+    const resolved = resolveLocalGatewayTarget(
+      'https://node.example/alice/seed%2Etxt?v=1',
+      'http://127.0.0.1:3000',
+    );
+    expect(resolved).toEqual({
+      transportUrl: 'http://127.0.0.1:3000/alice/seed.txt?v=1',
+      forwardedHeaders: {
+        'x-forwarded-host': 'node.example',
+        'x-forwarded-proto': 'https',
+      },
+      htu: 'https://node.example/alice/seed.txt',
+    });
+
+    await proxy.close();
+    proxy = await startAuthProxy({
+      podRoot: 'https://node.example/alice/',
+      capability: CAP,
+      localGateway: 'http://127.0.0.1:3000',
+    });
+
+    // Resource HEAD routes over loopback with canonical X-Forwarded-* headers.
+    const headRes = await fetch(`${proxy.origin}/alice/seed%2Etxt`, { method: 'HEAD', headers: cap() });
+    expect(headRes.status).toBe(200);
+    expect(state.calls).toHaveLength(1);
+    expect(state.calls[0].url).toBe('http://127.0.0.1:3000/alice/seed.txt');
+    expect(state.calls[0].init.headers?.['x-forwarded-host']).toBe('node.example');
+    expect(state.calls[0].init.headers?.['x-forwarded-proto']).toBe('https');
+
+    // Sidecar list rewrites loopback root to canonical Pod root while dispatching to localGateway.
+    state.calls = [];
+    const listRes = await fetch(
+      `${proxy.origin}/-/agent-directory/list?root=${encodeURIComponent(`${proxy.origin}/alice/`)}`,
+      { headers: cap() },
+    );
+    expect(listRes.status).toBe(200);
+    expect(state.calls).toHaveLength(1);
+    const forwardedList = new URL(state.calls[0].url);
+    expect(forwardedList.origin).toBe('http://127.0.0.1:3000');
+    expect(forwardedList.pathname).toBe('/-/agent-directory/list');
+    expect(forwardedList.searchParams.get('root')).toBe('https://node.example/alice/');
+    expect(state.calls[0].init.headers?.['x-forwarded-host']).toBe('node.example');
+    expect(state.calls[0].init.headers?.['x-forwarded-proto']).toBe('https');
+  });
+
+  it('uses only the canonical XPOD_AGENTFS_LOCAL_GATEWAY env key (no alias fallback)', async () => {
+    const prevCanonical = process.env.XPOD_AGENTFS_LOCAL_GATEWAY;
+    const prevAlias = process.env.XPOD_LOCAL_GATEWAY;
+    try {
+      delete process.env.XPOD_AGENTFS_LOCAL_GATEWAY;
+      process.env.XPOD_LOCAL_GATEWAY = 'http://127.0.0.1:3999';
+      await proxy.close();
+      proxy = await startAuthProxy({ podRoot: 'https://node.example/alice/', capability: CAP });
+      await fetch(`${proxy.origin}/alice/a.txt`, { headers: cap() });
+      expect(state.calls[0].url).toBe('https://node.example/alice/a.txt');
+
+      state.calls = [];
+      process.env.XPOD_AGENTFS_LOCAL_GATEWAY = 'http://127.0.0.1:3000';
+      await proxy.close();
+      proxy = await startAuthProxy({ podRoot: 'https://node.example/alice/', capability: CAP });
+      await fetch(`${proxy.origin}/alice/a.txt`, { headers: cap() });
+      expect(state.calls[0].url).toBe('http://127.0.0.1:3000/alice/a.txt');
+      expect(state.calls[0].init.headers?.['x-forwarded-host']).toBe('node.example');
+    } finally {
+      if (prevCanonical === undefined) delete process.env.XPOD_AGENTFS_LOCAL_GATEWAY;
+      else process.env.XPOD_AGENTFS_LOCAL_GATEWAY = prevCanonical;
+      if (prevAlias === undefined) delete process.env.XPOD_LOCAL_GATEWAY;
+      else process.env.XPOD_LOCAL_GATEWAY = prevAlias;
+    }
   });
 });

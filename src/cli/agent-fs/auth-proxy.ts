@@ -10,6 +10,14 @@ export interface AuthProxyOptions {
   podRoot: string;
   /** Fixed capability for tests/helper IPC; a random 32-byte one is generated otherwise. */
   capability?: string;
+  /**
+   * Optional local Xpod gateway origin (e.g. `http://127.0.0.1:3000`) for
+   * Managed Local nodes where the canonical public origin is not reachable
+   * directly. When set (or via `XPOD_AGENTFS_LOCAL_GATEWAY`), requests are
+   * dispatched to the local gateway with `X-Forwarded-Host` and
+   * `X-Forwarded-Proto` set to the canonical Pod origin.
+   */
+  localGateway?: string;
   /** Called after an authenticated local shutdown response has been sent. */
   onShutdown?: () => void;
 }
@@ -36,6 +44,82 @@ const HOP_BY_HOP = new Set([
 
 const CAPABILITY_HEADER = 'x-xpod-agentfs-capability';
 const MAX_REDIRECTS = 3;
+
+const UNRESERVED_PERCENT_RE = /%(2[de]|5f|7e)/gi;
+
+/**
+ * Decode over-encoded RFC 3986 unreserved characters (`-`, `.`, `_`, `~`) in a
+ * URL pathname while preserving reserved/escaped sequences (`%2F`, `%25`, `%20`).
+ * Prevents CSS DPoP `htu` mismatches caused by clients encoding `.` as `%2E`.
+ */
+export function normalizeUnreservedPathEncoding(pathname: string): string {
+  return pathname.replace(UNRESERVED_PERCENT_RE, (match) => {
+    const code = Number.parseInt(match.slice(1), 16);
+    return String.fromCharCode(code);
+  });
+}
+
+/**
+ * Build the RFC 9449 §4.2 DPoP `htu` claim from a canonical HTTP(S) URL:
+ * scheme + host (+ non-default port) + normalized pathname, without query or
+ * fragment components.
+ */
+export function buildDpopHtu(canonicalUrl: string | URL): string {
+  const parsed = typeof canonicalUrl === 'string' ? new URL(canonicalUrl) : canonicalUrl;
+  return `${parsed.origin}${normalizeUnreservedPathEncoding(parsed.pathname)}`;
+}
+
+export interface LocalGatewayTarget {
+  transportUrl: string;
+  forwardedHeaders: Record<string, string>;
+  htu: string;
+}
+
+/**
+ * Resolve the transport URL and `X-Forwarded-*` headers for a canonical Pod
+ * request. When `localGateway` points to a different origin (e.g. Managed Local
+ * `http://127.0.0.1:3000` backing `https://node.example`), traffic routes over
+ * loopback while preserving canonical host/proto headers and RFC 9449 `htu`.
+ */
+export function resolveLocalGatewayTarget(
+  canonicalUrl: string,
+  localGateway?: string | URL,
+): LocalGatewayTarget {
+  const canonical = new URL(canonicalUrl);
+  const htu = buildDpopHtu(canonical);
+  const normalizedPath = htu.slice(canonical.origin.length);
+  if (!localGateway) {
+    return {
+      transportUrl: `${htu}${canonical.search}`,
+      forwardedHeaders: {},
+      htu,
+    };
+  }
+  const gateway = typeof localGateway === 'string' ? new URL(localGateway) : localGateway;
+  if (gateway.origin === canonical.origin) {
+    return {
+      transportUrl: `${htu}${canonical.search}`,
+      forwardedHeaders: {},
+      htu,
+    };
+  }
+  return {
+    transportUrl: `${gateway.origin}${normalizedPath}${canonical.search}`,
+    forwardedHeaders: {
+      'x-forwarded-host': canonical.host,
+      'x-forwarded-proto': canonical.protocol.replace(/:$/, ''),
+    },
+    htu,
+  };
+}
+
+function parseOptionalGateway(raw?: string): URL | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  return new URL(trimmed);
+}
 
 function canonicalTarget(raw: string, realRoot: URL, transportOrigin: string): string | undefined {
   let parsed: URL;
@@ -81,12 +165,16 @@ function rewriteSidecarTargets(search: string, realRoot: URL, transportOrigin: s
  */
 export async function startAuthProxy(options: AuthProxyOptions): Promise<AuthProxy> {
   const realRoot = new URL(options.podRoot.endsWith('/') ? options.podRoot : `${options.podRoot}/`);
-  const podPath = realRoot.pathname;
+  const podPath = normalizeUnreservedPathEncoding(realRoot.pathname);
   const capability = options.capability ?? randomBytes(32).toString('hex');
+  const localGateway = parseOptionalGateway(
+    options.localGateway ?? process.env.XPOD_AGENTFS_LOCAL_GATEWAY,
+  );
 
   const server: Server = createServer((request: IncomingMessage, response: ServerResponse) => {
     void (async () => {
       const incoming = new URL(request.url ?? '/', 'http://127.0.0.1');
+      const incomingPathname = normalizeUnreservedPathEncoding(incoming.pathname);
 
       // 1. Capability gate: header only, never the URL.
       const headerCap = request.headers[CAPABILITY_HEADER];
@@ -96,7 +184,7 @@ export async function startAuthProxy(options: AuthProxyOptions): Promise<AuthPro
         return;
       }
 
-      if (incoming.pathname === '/-/agentfs-proxy/shutdown' && options.onShutdown) {
+      if (incomingPathname === '/-/agentfs-proxy/shutdown' && options.onShutdown) {
         if (request.method !== 'POST') {
           response.writeHead(405, { allow: 'POST' });
           response.end();
@@ -111,10 +199,10 @@ export async function startAuthProxy(options: AuthProxyOptions): Promise<AuthPro
       // 2. Map path: resources live under the Pod path; the sidecar is at root.
       let forwardPath: string;
       let forwardSearch = incoming.search;
-      if (incoming.pathname.startsWith(podPath)) {
-        forwardPath = incoming.pathname;
-      } else if (incoming.pathname.startsWith('/-/agent-directory/')) {
-        forwardPath = incoming.pathname;
+      if (incomingPathname.startsWith(podPath)) {
+        forwardPath = incomingPathname;
+      } else if (incomingPathname.startsWith('/-/agent-directory/')) {
+        forwardPath = incomingPathname;
         const transport = server.address() as AddressInfo;
         const rewritten = rewriteSidecarTargets(incoming.search, realRoot, `http://127.0.0.1:${transport.port}`);
         if ('error' in rewritten) {
@@ -148,16 +236,23 @@ export async function startAuthProxy(options: AuthProxyOptions): Promise<AuthPro
       // streaming mutations. A lost receipt belongs to journal recovery, never
       // to the transport's retry path. Fresh, closing connections avoid it.
       if (hasBody) { headers.connection = 'close'; }
-      const init: RequestInit = {
+      const baseInit: RequestInit = {
         method: request.method,
-        headers,
         redirect: 'manual',
         ...(hasBody ? { keepalive: false } : {}),
         ...(hasBody ? { body: Readable.toWeb(request) as unknown as BodyInit, duplex: 'half' } as RequestInit : {}),
       };
 
-      const fetchOnce = async (url: string, forceRefresh: boolean): Promise<Response> =>
-        authFetch(await requireAuthContext({ forceRefresh }), url, init);
+      const fetchOnce = async (canonicalUrl: string, forceRefresh: boolean): Promise<Response> => {
+        const target = resolveLocalGatewayTarget(canonicalUrl, localGateway);
+        const requestHeaders = Object.keys(target.forwardedHeaders).length > 0
+          ? { ...headers, ...target.forwardedHeaders }
+          : headers;
+        return authFetch(await requireAuthContext({ forceRefresh }), target.transportUrl, {
+          ...baseInit,
+          headers: requestHeaders,
+        });
+      };
 
       try {
         let currentUrl = `${realRoot.origin}${forwardPath}${forwardSearch}`;
@@ -177,12 +272,15 @@ export async function startAuthProxy(options: AuthProxyOptions): Promise<AuthPro
             break;
           }
           const resolved = new URL(location, currentUrl);
-          if (resolved.origin !== realRoot.origin || !resolved.pathname.startsWith(podPath)) {
+          const resolvedPath = normalizeUnreservedPathEncoding(resolved.pathname);
+          const allowedOrigin = resolved.origin === realRoot.origin ||
+            (localGateway !== undefined && resolved.origin === localGateway.origin);
+          if (!allowedOrigin || !resolvedPath.startsWith(podPath)) {
             response.writeHead(403, { 'content-type': 'application/json' });
             response.end(JSON.stringify({ error: 'redirect outside the Pod root' }));
             return;
           }
-          currentUrl = resolved.href;
+          currentUrl = `${realRoot.origin}${resolvedPath}${resolved.search}`;
           upstream = await fetchOnce(currentUrl, false);
           hops += 1;
         }
