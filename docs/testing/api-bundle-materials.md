@@ -134,6 +134,12 @@ API 模块发布的 `check` 和 `publish` 共用同一生产器和仓库内补�
 
 并行核对的 `asyncjoin@1.2.4` 和 `sparqlalgebrajs@4.3.8/5.0.2` 在各自发布源码提交和 npm 归档中均未找到完整条款，现存包清单仅声明 MIT。保留为缺件。[asyncjoin 发布源码](https://github.com/comunica/asyncjoin/tree/46721bc5fbe3e71bd264bf8df8a0884322243650) · [SPARQLAlgebra.js 4.3.8 发布源码](https://github.com/jvherweg/SPARQLAlgebra.js/tree/3b7d4cb389ba804f1d85d46ab9fda0053fb440f6) · [SPARQLAlgebra.js 5.0.2 发布源码](https://github.com/jvherweg/SPARQLAlgebra.js/tree/92b1f000c393b826cb37a883f1a295bf41e84324)
 
+### AWS SDK 运行依赖的发布来源
+
+AWS SDK 的 [v3.1175.0 发布](https://github.com/aws/aws-sdk-js-v3/releases/tag/v3.1175.0) 附件 `assets-3.1175.0.zip` 经 SHA-256 校对，内含的 `updated-packages.md` 列出 `nested-clients@3.998.4`、`credential-provider-http@3.972.87` 和 `credential-provider-login@3.972.93`。标签解引用至 `a13f8d793abd952cf86ec4452d6dd24ae12c7b1b`。三处包清单的版本和 Apache-2.0 声明与 npm 元数据一致，源码根目录有原始 LICENSE。该提交下 `nested-clients` 的实际源码目录是 `packages-internal/nested-clients`，npm 元数据仍指向 `packages/nested-clients`。
+
+发布清单未列出这三份 npm 归档的摘要，标签和提交未签名，npm 元数据也未提供 `gitHead` 或发布证明。这些材料用于定位发布，三项仍保留在缺件清单。另检查了当时公开的后续版 `3.998.5`、`3.972.88/3.972.89` 和 `3.972.94`，其 npm 归档同样未带具名条款文件。
+
 ### Pi 1.7 四平台 API 预览
 
 四个 `0.0.0-pi17-validation.31` 私有 API 归档从源码树 `ab2a3d7abe6f2531430e8ee8399fdd36b4ccfa15` 分别生成。不同平台的本地验证提交各自写入包内。两种运行时均通过安装和健康检查，原归档的清单成员逐字节检查，并与包内记录核对了权限和大小。
