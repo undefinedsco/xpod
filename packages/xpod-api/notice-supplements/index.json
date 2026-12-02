@@ -2,6 +2,454 @@
   "schemaVersion": 1,
   "entries": [
     {
+      "name": "@earendil-works/pi-agent-core",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-agent-core/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.7.0.tgz",
+        "archiveIntegrity": "sha512-pLs/wTAcrUnKDILPHjnd7RiDZSotAhJ965LwVc8x37TeWF+k+vKPMmAW6Z1T8XMQuICbIYusjkT7K0lmjgQwrg==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-agent-core-1.7.0.tgz",
+          "bytes": 63442,
+          "sha256": "60a49caed275e32f899e14a2555caf15944f01e8505a7bf889e14fa8550b2638"
+        },
+        "metadata": {
+          "path": "originals/pi-agent-core-1.7.0.json",
+          "bytes": 2806,
+          "sha256": "7dee14876ef6458ae28692c2a168616a73cbb1b2fc705d8ca07dfdf66ba06175"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/agent",
+        "archive": {
+          "path": "originals/pi-1.7.0-license-git-objects.tar.gz",
+          "bytes": 2054,
+          "sha256": "1575888e16a1c21608b3b5c7c4f1abd7292626d6c2aa2d80d90228bca8c24712"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-agent-core",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-agent-core-1.7.0-attestation.json",
+            "bytes": 14793,
+            "sha256": "3269ab8a60ec58225856cd632b7f18e71f7e7e9e1d67dcf7f88d6e74a4d99118"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ]
+    },
+    {
+      "name": "@earendil-works/pi-ai",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-ai/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.7.0.tgz",
+        "archiveIntegrity": "sha512-iKryMlUYniwWbU7YU0uS7W0+cGd9c6oJ6PzRLOn8j4+1njG4c+BQq1cNawctx/npDqGeOx8ME7Gkgl6K6arPuw==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-ai-1.7.0.tgz",
+          "bytes": 929576,
+          "sha256": "d0dd546e7c7c1dfdab6582be8a177ed1184cc857b6a876d3ef576a1cc8088a12"
+        },
+        "metadata": {
+          "path": "originals/pi-ai-1.7.0.json",
+          "bytes": 4623,
+          "sha256": "0b95a1c2cf3015fc0c7227745ffc7c731877f5ab5df97d54ab3703bf1e6bd94c"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/ai",
+        "archive": {
+          "path": "originals/pi-1.7.0-license-git-objects.tar.gz",
+          "bytes": 2054,
+          "sha256": "1575888e16a1c21608b3b5c7c4f1abd7292626d6c2aa2d80d90228bca8c24712"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-ai",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-ai-1.7.0-attestation.json",
+            "bytes": 14761,
+            "sha256": "8a3f79c5f519bc9d95c221cfb7200a9ca8f43e6c0bc7a967552f097fc00466aa"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ]
+    },
+    {
+      "name": "@earendil-works/pi-codemode",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-codemode/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-codemode/-/pi-codemode-1.7.0.tgz",
+        "archiveIntegrity": "sha512-fhCoh8TLxhdRTOWSEplwp39Uv+JTsu9pCqtgu9gorO8zcaw92vsbVI/G89yFs92csTo2+yB7EsJq/+725Vj+eA==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-codemode-1.7.0.tgz",
+          "bytes": 106951,
+          "sha256": "423b548f690cab0800d1fccf0bb034108cf535652a5072e0bf35f84ed0a919d1"
+        },
+        "metadata": {
+          "path": "originals/pi-codemode-1.7.0.json",
+          "bytes": 3306,
+          "sha256": "a3a9b4baf16f30e2a7b74d95091bd4632a268fc5ead3e88f6226c5d0f7bab571"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/codemode",
+        "archive": {
+          "path": "originals/pi-1.7.0-license-git-objects.tar.gz",
+          "bytes": 2054,
+          "sha256": "1575888e16a1c21608b3b5c7c4f1abd7292626d6c2aa2d80d90228bca8c24712"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-codemode",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-codemode-1.7.0-attestation.json",
+            "bytes": 14685,
+            "sha256": "4ea45c22a189a34d84818c94407eb83e0628b05d2482fd489a0deba3a9f535d2"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ]
+    },
+    {
+      "name": "@earendil-works/pi-coding-agent",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-coding-agent/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.7.0.tgz",
+        "archiveIntegrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-coding-agent-1.7.0.tgz",
+          "bytes": 8016090,
+          "sha256": "cb031ff39b75d042797d748033987dd9c0e567373397172c0b4ed661d0bf4824"
+        },
+        "metadata": {
+          "path": "originals/pi-coding-agent-1.7.0.json",
+          "bytes": 5485,
+          "sha256": "eeff3541c2ec42fa0c2291ef0fb5ab48f07538063065a7da12bb94d2a2479868"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/coding-agent",
+        "archive": {
+          "path": "originals/pi-1.7.0-license-git-objects.tar.gz",
+          "bytes": 2054,
+          "sha256": "1575888e16a1c21608b3b5c7c4f1abd7292626d6c2aa2d80d90228bca8c24712"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-coding-agent",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-coding-agent-1.7.0-attestation.json",
+            "bytes": 14845,
+            "sha256": "7f94b2207c6cc5a0b27e52491091f3d241feeb5bdacc35577c17231d3a201bb6"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ]
+    },
+    {
+      "name": "@earendil-works/pi-mcp",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-mcp/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-mcp/-/pi-mcp-1.7.0.tgz",
+        "archiveIntegrity": "sha512-ScsDjuFXjT9eKioD5oyZqofDXtaWCMhCBa+1aDSh7WmRACLsohfGQJtAX1rv5OmEbaerrRPgyD5jgwJFBjTFNw==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-mcp-1.7.0.tgz",
+          "bytes": 158733,
+          "sha256": "c6e771cdd17d01470f2e38295c5c29de66077fd245f3a84d98f82682b6abc977"
+        },
+        "metadata": {
+          "path": "originals/pi-mcp-1.7.0.json",
+          "bytes": 2936,
+          "sha256": "cd2640da3d98a873246e2f13ee7c0229a0698bad652d3ac11646f67274489e5d"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/mcp",
+        "archive": {
+          "path": "originals/pi-1.7.0-license-git-objects.tar.gz",
+          "bytes": 2054,
+          "sha256": "1575888e16a1c21608b3b5c7c4f1abd7292626d6c2aa2d80d90228bca8c24712"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-mcp",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-mcp-1.7.0-attestation.json",
+            "bytes": 14853,
+            "sha256": "96f06c8f858f7a09c0a40582eccca8c1440ab4e1dce0a2b6327d86a7b586914e"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ]
+    },
+    {
+      "name": "@earendil-works/pi-schema",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-schema/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-schema/-/pi-schema-1.7.0.tgz",
+        "archiveIntegrity": "sha512-skji4McLg9jum3NFWzFa/4QRGEZhMGnSi3QL8b9VljJkc/QopH2/BFuGKI+VcEwYzKGwsd0I8RzvXGnZGfGltQ==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-schema-1.7.0.tgz",
+          "bytes": 145254,
+          "sha256": "37a41ff7758ce75da128176954d0c1b4db3892a5d476ec1649dcbdb51dfd313c"
+        },
+        "metadata": {
+          "path": "originals/pi-schema-1.7.0.json",
+          "bytes": 3009,
+          "sha256": "e12e49b5daaa338b6cd605196986c94626510c0fa5c6ef69a0ebb523ad528cca"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/schema",
+        "archive": {
+          "path": "originals/pi-1.7.0-license-git-objects.tar.gz",
+          "bytes": 2054,
+          "sha256": "1575888e16a1c21608b3b5c7c4f1abd7292626d6c2aa2d80d90228bca8c24712"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-schema",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-schema-1.7.0-attestation.json",
+            "bytes": 14773,
+            "sha256": "0d7112dd52eb16145c63c9640e3fa04ed0de4e59137952bc0b6b2bdc62386aa6"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ]
+    },
+    {
+      "name": "@earendil-works/pi-telemetry",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-telemetry/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-telemetry/-/pi-telemetry-1.7.0.tgz",
+        "archiveIntegrity": "sha512-QZkngqktohuFZ2TZuJSXDuUntld4sCMW1tkUPaD4moMEX/z1lwcjycXnd9ChO9HNxm/Jfo+UTiC+N2hkAF9b0w==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-telemetry-1.7.0.tgz",
+          "bytes": 51971,
+          "sha256": "43e8a99697b3b0e3f8acc78e173d026b554dae1fac3316adba0721c914b48fcf"
+        },
+        "metadata": {
+          "path": "originals/pi-telemetry-1.7.0.json",
+          "bytes": 2908,
+          "sha256": "eaa59a319d9d486554f15353fdf97bc3dd779f7b0fa32d45b9c75880fd33b930"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/telemetry",
+        "archive": {
+          "path": "originals/pi-1.7.0-license-git-objects.tar.gz",
+          "bytes": 2054,
+          "sha256": "1575888e16a1c21608b3b5c7c4f1abd7292626d6c2aa2d80d90228bca8c24712"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-telemetry",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-telemetry-1.7.0-attestation.json",
+            "bytes": 14829,
+            "sha256": "f2d1eff827226e8d4076aa0b437119cc2d35bd8b1d8ee89c81fcdbb09bd34059"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ]
+    },
+    {
       "name": "@inrupt/oidc-client-ext",
       "version": "3.1.1",
       "files": [
