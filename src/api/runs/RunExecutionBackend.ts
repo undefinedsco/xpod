@@ -96,6 +96,15 @@ export interface RunExecutionInput {
   signal?: AbortSignal;
   runId: string;
   threadId: string;
+  /** Optional owning Task resource identifier when this Run belongs to a Task. */
+  taskId?: string;
+  /** Optional budget ceiling inherited by orchestration tools. */
+  budget?: {
+    maxRuns?: number;
+    maxTokens?: number;
+    maxDurationMs?: number;
+    maxCostUsd?: number;
+  };
   prompt: string;
   /**
    * Durable conversation projection loaded by Xpod from Pod state before this

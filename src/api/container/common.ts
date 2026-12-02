@@ -103,9 +103,17 @@ import { ChatKitService, PodChatKitStore, VercelAiProvider } from '../chatkit';
 import { PodMatrixStore } from '../matrix';
 import { ClientReconcilerCoordinator, ServerGroupReconcilerService } from '../reconciler';
 import { InngestRunExecutionBackend } from '../runs/InngestRunExecutionBackend';
+import { createPodAgentProfileResolver } from '../runs/AgentProfileResolver';
 import { PiAgentRuntimeDriver } from '../runs/PiAgentRuntimeDriver';
 import { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
-import { InngestTaskScheduler, TaskAuthBindingService, TaskService } from '../tasks';
+import { SuperAgentHost } from '../runs/SuperAgentHost';
+import {
+  InngestTaskScheduler,
+  TaskAuthBindingKind,
+  TaskAuthBindingService,
+  TaskAuthBindingStatus,
+  TaskService,
+} from '../tasks';
 import { createEmbeddingModelPolicy, EmbeddingServiceImpl, ProviderRegistryImpl } from '../../ai/service';
 import { createApiRdfEngine, createApiRdfSearchIndexingService, createApiRunContextRetriever } from './rdf';
 import {
@@ -822,7 +830,56 @@ export function registerCommonServices(
       });
     }).singleton(),
 
-    runExecutionBackend: asFunction(({ config, inngestRuntimeConfig, chatKitStore, taskAuthBindingService, runAuthContextRegistry, runContextRetriever, rdfSearchIndexingService, rdfSearchReconciliationRepository, aiConnectionInvocationKeyIssuer, ownerPodAccess }: ApiContainerCradle) => {
+    agentProfileResolver: asFunction((cradle: ApiContainerCradle) => {
+      return createPodAgentProfileResolver({
+        podAccess: cradle.ownerPodAccess,
+        podBaseUrlResolver: podBaseUrlResolver(cradle, 'unique'),
+      });
+    }).singleton(),
+
+    superAgentHost: asFunction((cradle: ApiContainerCradle) => {
+      const {
+        config,
+        chatKitStore,
+        taskAuthBindingService,
+        taskCredentialStore,
+        runAuthContextRegistry,
+      } = cradle;
+      const issuer = config.solidBaseUrl ?? config.publicUrl;
+      const taskCredentials = taskCredentialStore && issuer
+        ? createTaskCredentialSource({ store: taskCredentialStore, issuer })
+        : undefined;
+      return new SuperAgentHost({
+        store: chatKitStore,
+        getTaskService: () => cradle.taskService,
+        resolveRunContext: async (bindingId, context) => taskAuthBindingService.resolveRunContext(bindingId, context),
+        resolveAuthBinding: async ({ context }) => {
+          if (!taskCredentials) {
+            return undefined;
+          }
+          const auth = context.auth as { type?: unknown; webId?: unknown } | undefined;
+          const webId = auth?.type === 'solid' && typeof auth.webId === 'string' ? auth.webId : undefined;
+          if (!webId) {
+            return undefined;
+          }
+          const active = await taskCredentials.activeFor(webId);
+          if (!active) {
+            return undefined;
+          }
+          return {
+            id: active.credentialRef,
+            kind: TaskAuthBindingKind.SOLID_CLIENT_CREDENTIALS,
+            webId,
+            clientId: active.clientId,
+            status: TaskAuthBindingStatus.ACTIVE,
+            createdAt: Math.floor(Date.now() / 1000),
+          };
+        },
+        contextRecorder: (context) => runAuthContextRegistry.remember(context),
+      });
+    }).singleton(),
+
+    runExecutionBackend: asFunction(({ config, inngestRuntimeConfig, chatKitStore, taskAuthBindingService, runAuthContextRegistry, runContextRetriever, rdfSearchIndexingService, rdfSearchReconciliationRepository, aiConnectionInvocationKeyIssuer, ownerPodAccess, superAgentHost }: ApiContainerCradle) => {
       return new InngestRunExecutionBackend({
         baseUrl: inngestRuntimeConfig?.baseUrl,
         eventKey: inngestRuntimeConfig?.eventKey,
@@ -838,6 +895,9 @@ export function registerCommonServices(
         store: chatKitStore,
         contextRetriever: runContextRetriever,
         aiConnectionInvocationKeyIssuer,
+        onRunFinished: async (event, context) => {
+          await superAgentHost.handleRunFinished(event, context);
+        },
         contextRecorder: (context) => runAuthContextRegistry.remember(context),
         contextResolver: async (data) => resolveTaskBoundRunContext(data, {
           runAuthContextRegistry,
@@ -857,11 +917,12 @@ export function registerCommonServices(
           requireSandbox: config.edition === 'cloud',
           rdfSearchIndexingService,
           rdfSearchReconciliationRepository,
+          resolveCustomTools: superAgentHost.createCustomToolsResolver(),
         }),
       });
     }).singleton(),
 
-    chatKitService: asFunction(({ chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer }: ApiContainerCradle) => {
+    chatKitService: asFunction(({ chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver }: ApiContainerCradle) => {
       return new ChatKitService({
         store: chatKitStore,
         aiProvider: chatKitAiProvider,
@@ -870,16 +931,18 @@ export function registerCommonServices(
         contextRetriever: runContextRetriever,
         aiConnectionInvocationKeyIssuer,
         requireAiConnectionsInvocationKeyIssuer: true,
+        agentProfileResolver,
       });
     }).singleton(),
 
-    taskService: asFunction(({ chatKitStore, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer }: ApiContainerCradle) => {
+    taskService: asFunction(({ chatKitStore, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver }: ApiContainerCradle) => {
       return new TaskService({
         store: chatKitStore,
         executionBackend: runExecutionBackend,
         contextRetriever: runContextRetriever,
         aiConnectionInvocationKeyIssuer,
         requireAiConnectionsInvocationKeyIssuer: true,
+        agentProfileResolver,
       });
     }).singleton(),
 

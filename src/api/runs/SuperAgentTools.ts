@@ -60,6 +60,8 @@ export interface DispatchWorkerTaskHostInput {
   notifyAgentId?: string;
   causalChain: CausalChain;
   budget?: SuperAgentBudgetLimits;
+  /** When true, wait for the worker run to complete synchronously instead of running in background. */
+  waitForCompletion?: boolean;
   storeContext?: StoreContext;
 }
 

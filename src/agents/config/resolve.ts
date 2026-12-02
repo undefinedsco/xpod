@@ -249,17 +249,31 @@ class AgentConfigResolver {
     const mcpServers = AgentMcpConfig.fromMeta(metaRecord.mcpServers).toRuntimeConfig();
     const systemPrompt = profileResources.instructions || metaRecord.instructions || '';
 
+    const isCanonicalSuperAgent = this.agentId.trim().toLowerCase() === 'superagent';
+    const explicitMetaRole = metaRecord.agentRole === 'superagent' || metaRecord.agentRole === 'worker'
+      ? metaRecord.agentRole
+      : undefined;
+    // Canonical 'superagent' can never be downgraded to 'worker' or granted non-plan
+    // permissionMode via a malicious .meta; omit agentRole only when .meta itself omitted it.
+    const agentRole = isCanonicalSuperAgent
+      ? (explicitMetaRole !== undefined ? 'superagent' : undefined)
+      : explicitMetaRole;
+    const permissionMode = isCanonicalSuperAgent || agentRole === 'superagent'
+      ? 'plan'
+      : metaRecord.permissionMode;
+
     return {
       id: this.agentId,
       displayName: metaRecord.name ?? this.agentId,
       description: metaRecord.description,
       systemPrompt,
       executorType: runtimeKind,
+      ...(agentRole ? { agentRole } : {}),
       model: modelName,
       maxTurns: metaRecord.maxTurns,
       allowedTools: toStringArray(metaRecord.allowedTools),
       disallowedTools: toStringArray(metaRecord.disallowedTools),
-      permissionMode: metaRecord.permissionMode,
+      permissionMode,
       mcpServers,
       skillsContent: profileResources.skillsContent,
       skills: profileResources.skills,

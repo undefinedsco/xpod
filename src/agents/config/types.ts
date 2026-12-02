@@ -45,6 +45,8 @@ export interface AgentMetaRecord {
   provider?: string;
   /** Runtime class selection */
   runtimeKind?: AgentRuntimeKind;
+  /** Optional explicit orchestration role ('superagent' | 'worker') */
+  agentRole?: 'superagent' | 'worker';
   /** URI ref → Credential */
   credential?: string;
   /** URI ref → Model */
@@ -86,6 +88,8 @@ export interface ResolvedAgentConfig {
   // --- Resolved from .meta ---
   /** Executor type (from Agent .meta runtimeKind) */
   executorType: AgentRuntimeKind;
+  /** Optional explicit orchestration role (from Agent .meta agentRole) */
+  agentRole?: 'superagent' | 'worker';
   /** Model name (resolved from Model URI) */
   model?: string;
 

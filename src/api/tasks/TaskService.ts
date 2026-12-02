@@ -16,6 +16,7 @@ import type {
   RunFinishedCallback,
 } from '../runs/RunExecutionBackend';
 import type { AgentRole } from '../runs/AgentRuntimeTypes';
+import type { PodAgentProfileResolver } from '../runs/AgentProfileResolver';
 import {
   advanceCausalChain,
   CausalChainError,
@@ -51,6 +52,8 @@ export interface CreateTaskInput {
   agentRole?: AgentRole;
   causalChain?: CausalChain;
   parentCausalChain?: CausalChain;
+  /** For ONCE tasks, return immediately with the queued Run while execution proceeds in background. */
+  background?: boolean;
   metadata?: Record<string, unknown>;
 }
 
@@ -66,6 +69,7 @@ export interface TaskServiceOptions<TContext = StoreContext> {
   contextRetriever?: RunContextRetriever<TContext>;
   aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   requireAiConnectionsInvocationKeyIssuer?: boolean;
+  agentProfileResolver?: PodAgentProfileResolver<TContext>;
   onRunFinished?: RunFinishedCallback<TContext>;
 }
 
@@ -82,6 +86,7 @@ export class TaskService<TContext = StoreContext> {
       contextRetriever: options.contextRetriever,
       aiConnectionInvocationKeyIssuer: options.aiConnectionInvocationKeyIssuer,
       requireAiConnectionsInvocationKeyIssuer: options.requireAiConnectionsInvocationKeyIssuer,
+      agentProfileResolver: options.agentProfileResolver,
       onRunFinished: options.onRunFinished,
     });
   }
@@ -174,6 +179,7 @@ export class TaskService<TContext = StoreContext> {
       const materialized = await this.materializer.materialize({
         task,
         context,
+        background: input.background,
         trigger: {
           kind: 'once',
           scheduledFor: now,

@@ -14,10 +14,16 @@ import type {
   ClientToolCallItem,
 } from '../chatkit/types';
 import {
+  extractAssistantMessageText,
   generateId,
   nowTimestamp,
   toThreadRef,
 } from '../chatkit/types';
+import {
+  mergeAgentProfileIntoRuntimeConfig,
+  resolvePodAgentProfileForRun,
+  type PodAgentProfileResolver,
+} from '../runs/AgentProfileResolver';
 import { InngestRunExecutionBackend } from '../runs/InngestRunExecutionBackend';
 import {
   isTerminalRunStatus,
@@ -44,12 +50,14 @@ import {
   type RunStore,
 } from '../runs/store';
 import {
+  toPersistedAgentRuntimeConfig,
   withInvocationAiConnections,
   type AgentRole,
   type AgentRuntimeConfig,
   type RunnerProtocol,
   type RunnerType,
 } from '../runs/AgentRuntimeTypes';
+import type { SuperAgentBudgetLimits } from '../runs/SuperAgentTools';
 import { isWorkspaceRef } from '../workspace/types';
 import { TaskStatus, TaskTriggerKind } from './schema';
 import type { TaskRecordData } from './store';
@@ -68,6 +76,8 @@ export interface TaskMaterializerOptions<TContext = StoreContext> {
   contextRetriever?: RunContextRetriever<TContext>;
   aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   requireAiConnectionsInvocationKeyIssuer?: boolean;
+  /** Optional Pod Agent Profile resolver (`/agents/<agentId>/AGENTS.md` + `.meta`). */
+  agentProfileResolver?: PodAgentProfileResolver<TContext>;
   /** Optional controlled callback fired once when a materialized Run reaches a terminal status. */
   onRunFinished?: RunFinishedCallback<TContext>;
 }
@@ -80,6 +90,7 @@ export class TaskMaterializer<TContext = StoreContext> {
   private readonly contextRetriever?: RunContextRetriever<TContext>;
   private readonly aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   private readonly requireAiConnectionsInvocationKeyIssuer: boolean;
+  private readonly agentProfileResolver: PodAgentProfileResolver<TContext>;
   private readonly onRunFinished?: RunFinishedCallback<TContext>;
 
   public constructor(options: TaskMaterializerOptions<TContext>) {
@@ -91,6 +102,8 @@ export class TaskMaterializer<TContext = StoreContext> {
     this.contextRetriever = options.contextRetriever;
     this.aiConnectionInvocationKeyIssuer = options.aiConnectionInvocationKeyIssuer;
     this.requireAiConnectionsInvocationKeyIssuer = options.requireAiConnectionsInvocationKeyIssuer ?? false;
+    this.agentProfileResolver = options.agentProfileResolver
+      ?? ((agentId, ctx) => resolvePodAgentProfileForRun(agentId, ctx as StoreContext | undefined));
     this.onRunFinished = options.onRunFinished;
   }
 
@@ -119,8 +132,9 @@ export class TaskMaterializer<TContext = StoreContext> {
     const prompt = this.buildPrompt(task, trigger);
     const userMessage = await this.createUserMessage(threadRef, task, context, prompt);
     await this.store.addThreadItem(threadRef, userMessage, context);
+    const resolvedRuntimeConfig = await this.buildRuntimeConfigForExecution(task, context);
 
-    const run = await this.createRun(task, prompt, userMessage, context, trigger, causalChain);
+    const run = await this.createRun(task, prompt, userMessage, context, trigger, causalChain, resolvedRuntimeConfig);
     task.lastRunAt = trigger.scheduledFor ?? nowTimestamp();
     task.updatedAt = nowTimestamp();
 
@@ -175,6 +189,7 @@ export class TaskMaterializer<TContext = StoreContext> {
           thread,
           run,
           userMessage,
+          runtimeConfig: resolvedRuntimeConfig,
           causalChain,
           context: executionContext,
         });
@@ -240,15 +255,69 @@ export class TaskMaterializer<TContext = StoreContext> {
     });
     if (!prepared) return false;
     let completed = false;
+    let outputSummary: string | undefined;
     try {
       await withTaskResumeStage('continuation_complete', async () => {
-        for await (const _event of this.continuation.completePreparedClientToolOutput(prepared, executionContext)) { /* Durable state is the result. */ }
+        for await (const event of this.continuation.completePreparedClientToolOutput(prepared, executionContext)) {
+          if (event.type === 'item_done' && event.item.type === 'assistant_message') {
+            outputSummary = extractAssistantMessageText(event.item.content).trim() || outputSummary;
+          }
+        }
       });
       completed = true;
+      await this.finalizeResumedTaskRun(run, outputSummary, context);
       return true;
     } finally {
       if (!completed) await withTaskResumeStage('continuation_release', () => this.continuation.releaseClientToolOutput(prepared, executionContext));
     }
+  }
+
+  private async finalizeResumedTaskRun(
+    run: RunRecordData,
+    outputSummary: string | undefined,
+    context: TContext,
+  ): Promise<void> {
+    let latestRun = run;
+    try {
+      latestRun = await this.store.loadRun(run.id, context);
+    } catch {
+      // Keep the in-memory run if reload fails.
+    }
+    if (!isTerminalRunStatus(latestRun.status)) {
+      return;
+    }
+    let task: TaskRecordData | undefined;
+    if (latestRun.task && this.hasLoadTask(this.store)) {
+      try {
+        task = await this.store.loadTask(latestRun.task, context);
+        if (task.triggerKind === TaskTriggerKind.ONCE) {
+          task.status = latestRun.status === RunStatus.COMPLETED ? TaskStatus.COMPLETED : TaskStatus.FAILED;
+          task.updatedAt = nowTimestamp();
+          if (this.hasSaveTask(this.store)) {
+            await this.store.saveTask(task, context);
+          }
+        }
+      } catch {
+        task = undefined;
+      }
+    }
+    await this.emitRunFinishedIfTerminal({
+      task: task ?? {
+        id: latestRun.task ?? '',
+        prompt: latestRun.prompt ?? '',
+        thread: latestRun.thread,
+        workspace: latestRun.workspace,
+        runner: latestRun.runner,
+        status: latestRun.status === RunStatus.COMPLETED ? TaskStatus.COMPLETED : TaskStatus.FAILED,
+        triggerKind: TaskTriggerKind.ONCE,
+        createdAt: latestRun.createdAt,
+        updatedAt: latestRun.updatedAt,
+      },
+      run: latestRun,
+      outputSummary,
+      error: latestRun.error,
+      context,
+    });
   }
 
   private async executeRun(input: {
@@ -256,11 +325,12 @@ export class TaskMaterializer<TContext = StoreContext> {
     thread: ThreadMetadata;
     run: RunRecordData;
     userMessage: UserMessageItem;
+    runtimeConfig: AgentRuntimeConfig;
     causalChain?: CausalChain;
     context: TContext;
   }): Promise<{ assistant?: ThreadItem; outputSummary?: string }> {
     const { task, thread, run, userMessage, causalChain, context } = input;
-    const runtimeConfig = withInvocationAiConnections(this.buildRuntimeConfig(task), context);
+    const runtimeConfig = withInvocationAiConnections(input.runtimeConfig, context);
     const threadRef = this.threadRefFromTask(task);
     const assistantItem = await this.createAssistantMessage(thread, context);
     await this.store.addThreadItem(threadRef, assistantItem, context);
@@ -290,6 +360,8 @@ export class TaskMaterializer<TContext = StoreContext> {
           signal: monitor.signal,
           runId: run.id,
           threadId: thread.id,
+          taskId: task.id,
+          ...(task.metadata?.budget ? { budget: task.metadata.budget as SuperAgentBudgetLimits } : {}),
           prompt,
           conversation,
           retrievedContext,
@@ -342,9 +414,9 @@ export class TaskMaterializer<TContext = StoreContext> {
             metadata: { runId: run.id, assistantItemId: assistantItem.id },
           };
           await this.store.addThreadItem(threadRef, toolItem, context);
-          await persistRunApproval({ store: this.store, run, event, context });
+          const approvalIri = await persistRunApproval({ store: this.store, run, event, context });
           run.metadata = { ...run.metadata, assistantItemId: assistantItem.id,
-            waitingTool: { itemId: toolItem.id, requestId: event.requestId, name: event.name } };
+            waitingTool: { itemId: toolItem.id, requestId: event.requestId, name: event.name, ...(approvalIri ? { approval: approvalIri } : {}) } };
           await this.finishRun(run, RunStatus.WAITING_INPUT, context, `Tool call ${event.name} requires steering`);
           assistantItem.status = 'incomplete';
           assistantItem.content = [{ type: 'output_text', text: fullText }];
@@ -447,11 +519,13 @@ export class TaskMaterializer<TContext = StoreContext> {
       causalChain?: CausalChain;
     },
     causalChain?: CausalChain,
+    resolvedRuntimeConfig?: AgentRuntimeConfig,
   ): Promise<RunRecordData> {
     const now = nowTimestamp();
     const taskParentKey = this.resolveTaskThreadParentKey(task);
     const taskMeta = task.metadata ?? {};
     const { causalChain: _triggerCausalChain, ...persistedTrigger } = trigger;
+    const runtimeConfig = resolvedRuntimeConfig ?? this.buildRuntimeConfig(task);
     const run: RunRecordData = {
       id: generateRunResourceId({
         key: generateId('run'),
@@ -469,16 +543,18 @@ export class TaskMaterializer<TContext = StoreContext> {
         taskId: task.id,
         threadId: this.extractThreadId(task.thread),
         userMessageId: userMessage.id,
-        runtimeConfig: this.buildRuntimeConfig(task),
+        runtimeConfig: toPersistedAgentRuntimeConfig(runtimeConfig),
         authBinding: task.authBinding,
         authBindingId: task.authBinding?.id,
         trigger: persistedTrigger,
         ...(typeof taskMeta.agentId === 'string' && taskMeta.agentId.trim().length > 0
           ? { agentId: taskMeta.agentId.trim() }
           : {}),
-        ...(taskMeta.agentRole === 'superagent' || taskMeta.agentRole === 'worker'
-          ? { agentRole: taskMeta.agentRole }
-          : {}),
+        ...(runtimeConfig.agentRole
+          ? { agentRole: runtimeConfig.agentRole }
+          : (taskMeta.agentRole === 'superagent' || taskMeta.agentRole === 'worker'
+            ? { agentRole: taskMeta.agentRole }
+            : {})),
         ...(typeof taskMeta.parentTaskId === 'string' && taskMeta.parentTaskId.trim().length > 0
           ? { parentTaskId: taskMeta.parentTaskId.trim() }
           : {}),
@@ -488,6 +564,7 @@ export class TaskMaterializer<TContext = StoreContext> {
         ...(typeof taskMeta.notifyAgentId === 'string' && taskMeta.notifyAgentId.trim().length > 0
           ? { notifyAgentId: taskMeta.notifyAgentId.trim() }
           : {}),
+        ...(taskMeta.budget ? { budget: taskMeta.budget } : {}),
         ...(causalChain ? { causalChain } : {}),
       },
       createdAt: now,
@@ -732,6 +809,47 @@ export class TaskMaterializer<TContext = StoreContext> {
     }
   }
 
+  private async buildRuntimeConfigForExecution(
+    task: TaskRecordData,
+    context: TContext,
+  ): Promise<AgentRuntimeConfig> {
+    const base = this.buildRuntimeConfig(task);
+    const meta = task.metadata ?? {};
+    const agentId = typeof meta.agentId === 'string' && meta.agentId.trim().length > 0
+      ? meta.agentId.trim()
+      : undefined;
+    const explicitRole: AgentRole | undefined = meta.agentRole === 'superagent' || meta.agentRole === 'worker'
+      ? meta.agentRole
+      : undefined;
+    const allowedTools = Array.isArray(meta.allowedTools)
+      ? meta.allowedTools.filter((item): item is string => typeof item === 'string')
+      : undefined;
+    const disallowedTools = Array.isArray(meta.disallowedTools)
+      ? meta.disallowedTools.filter((item): item is string => typeof item === 'string')
+      : undefined;
+    const model = typeof meta.model === 'string' && meta.model.trim().length > 0
+      ? meta.model.trim()
+      : undefined;
+
+    if (!agentId && !explicitRole && !allowedTools?.length && !disallowedTools?.length && !model) {
+      return base;
+    }
+
+    const profile = agentId
+      ? await this.agentProfileResolver(agentId, context)
+      : null;
+
+    return mergeAgentProfileIntoRuntimeConfig({
+      runtimeConfig: base,
+      agentId,
+      profile,
+      explicitRole,
+      allowedTools,
+      disallowedTools,
+      model,
+    });
+  }
+
   private buildRuntimeConfig(task: TaskRecordData): AgentRuntimeConfig {
     if (!isWorkspaceRef(task.workspace)) {
       throw new Error('Task workspace reference is required');
@@ -826,5 +944,9 @@ export class TaskMaterializer<TContext = StoreContext> {
 
   private hasSaveTask(value: unknown): value is { saveTask(task: TaskRecordData, context: TContext): Promise<void> } {
     return typeof (value as { saveTask?: unknown }).saveTask === 'function';
+  }
+
+  private hasLoadTask(value: unknown): value is { loadTask(taskId: string, context: TContext): Promise<TaskRecordData> } {
+    return typeof (value as { loadTask?: unknown }).loadTask === 'function';
   }
 }

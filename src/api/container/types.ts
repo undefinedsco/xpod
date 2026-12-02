@@ -37,6 +37,8 @@ import type { RdfSearchReconciliationRepository } from '../../search/RdfSearchRe
 import type { RdfSearchReconciliationWorker } from '../service/RdfSearchReconciliationWorker';
 import type { RdfStorageStatsService } from '../service/RdfStorageStatsService';
 import type { InngestRunExecutionBackend } from '../runs/InngestRunExecutionBackend';
+import type { PodAgentProfileResolver } from '../runs/AgentProfileResolver';
+import type { SuperAgentHost } from '../runs/SuperAgentHost';
 import type { RunContextRetriever } from '../runs/RunExecutionBackend';
 import type { EmbeddedInngestRuntimeConfig } from '../runs/EmbeddedInngestService';
 import type { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
@@ -312,6 +314,8 @@ export interface ApiContainerCradle {
   rdfSearchIndexingService: RdfSearchIndexingService | undefined;
   rdfSearchReconciliationRepository: RdfSearchReconciliationRepository;
   rdfSearchReconciliationWorker: RdfSearchReconciliationWorker;
+  agentProfileResolver: PodAgentProfileResolver<StoreContext>;
+  superAgentHost: SuperAgentHost<StoreContext>;
   runExecutionBackend: InngestRunExecutionBackend;
   taskAuthBindingService: TaskAuthBindingService<StoreContext>;
   taskService: TaskService<StoreContext>;

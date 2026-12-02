@@ -31,6 +31,7 @@ import {
 } from './RunExecutionBackend';
 import { readCausalChain } from './CausalChain';
 import { buildRunFinishedEvent } from './RunFinishedEvent';
+import type { SuperAgentBudgetLimits } from './SuperAgentTools';
 import { RunStatus, XpodRunStepType as RunStepType } from './schema';
 import {
   canClaimRun,
@@ -150,6 +151,8 @@ export class ManagedRunWorker<TContext = StoreContext> {
           signal: cancellationMonitor.signal,
           runId: run.id,
           threadId: thread.id,
+          ...(run.task ? { taskId: run.task } : {}),
+          ...(run.metadata?.budget ? { budget: run.metadata.budget as SuperAgentBudgetLimits } : {}),
           prompt,
           conversation,
           retrievedContext,
@@ -300,6 +303,8 @@ export class ManagedRunWorker<TContext = StoreContext> {
     return {
       runId: loaded.run.id,
       threadId: loaded.thread.id,
+      ...(loaded.run.task ? { taskId: loaded.run.task } : {}),
+      ...(loaded.run.metadata?.budget ? { budget: loaded.run.metadata.budget as SuperAgentBudgetLimits } : {}),
       prompt,
       conversation,
       retrievedContext,
@@ -469,11 +474,16 @@ export class ManagedRunWorker<TContext = StoreContext> {
         created_at: nowTimestamp(),
       };
       await this.store.addThreadItem(threadRef, toolItem, context);
-      await persistRunApproval({ store: this.store, run, event, context });
+      const approvalIri = await persistRunApproval({ store: this.store, run, event, context });
       run.metadata = {
         ...run.metadata,
         assistantItemId: assistantItem.id,
-        waitingTool: { itemId: toolItem.id, requestId: event.requestId, name: event.name },
+        waitingTool: {
+          itemId: toolItem.id,
+          requestId: event.requestId,
+          name: event.name,
+          ...(approvalIri ? { approval: approvalIri } : {}),
+        },
       };
       assistantItem.status = 'incomplete';
       assistantItem.content = [{ type: 'output_text', text: fullText }];

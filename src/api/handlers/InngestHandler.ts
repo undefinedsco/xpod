@@ -33,6 +33,7 @@ export function registerInngestRoutes(server: ApiServer, options: InngestHandler
     client: options.backend.getClient(),
     functions: [
       options.backend.agentRunFunction,
+      ...(options.backend.runFinishedFunction ? [options.backend.runFinishedFunction] : []),
       ...(options.taskScheduler?.getFunctions() ?? []),
     ] as any[],
     serveOrigin: functionEndpoint?.origin,
