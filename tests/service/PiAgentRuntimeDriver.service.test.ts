@@ -820,4 +820,23 @@ describe('PiAgentRuntimeDriver security and tool-resolution hardening', () => {
     expect(resolveNames({ permissionMode: 'plan' })).toEqual(['read', 'grep', 'find', 'ls']);
     expect(resolveNames(undefined)).toEqual(['read', 'bash', 'edit', 'write']);
   });
+
+  it('prefers explicit agentConfig.model over fallback aiConnection.model and falls back when agentConfig.model is absent', () => {
+    const driver = new PiAgentRuntimeDriver();
+    const withAgentModel = (driver as any).resolvePiConfig({
+      workspace: pathToFileURL(process.cwd()).href,
+      runner: { type: 'pi', protocol: 'pi' },
+      aiConnection: { baseUrl: 'http://127.0.0.1:3000/v1', apiKey: 'xpod_inv_v1.test', model: 'default-first-model' },
+      agentConfig: { id: 'superagent', model: 'kimi-k3', permissionMode: 'plan' },
+    });
+    expect(withAgentModel.model.id).toBe('kimi-k3');
+
+    const withoutAgentModel = (driver as any).resolvePiConfig({
+      workspace: pathToFileURL(process.cwd()).href,
+      runner: { type: 'pi', protocol: 'pi' },
+      aiConnection: { baseUrl: 'http://127.0.0.1:3000/v1', apiKey: 'xpod_inv_v1.test', model: 'default-first-model' },
+      agentConfig: { id: 'worker' },
+    });
+    expect(withoutAgentModel.model.id).toBe('default-first-model');
+  });
 });

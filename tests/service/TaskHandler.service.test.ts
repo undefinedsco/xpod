@@ -130,4 +130,38 @@ describe('public Pod task routes', () => {
     expect((await app.request('post', '/api/tasks', { kind: 'once', prompt: 'Execute', workspace: 'https://pod.test/work/' })).status).toBe(400);
     expect((await app.request('post', '/api/tasks', { kind: 'cron', prompt: 'Execute', workspace: 'https://pod.test/work/', cron: '0 9 * * *' })).status).toBe(400);
   });
+  it('forwards agentId, agentRole, title, and model for granted AI tasks and rejects invalid agentRole', async () => {
+    const source = { activeFor: vi.fn(async () => ({ credentialRef: 'taskcred_super', version: 1, clientId: 'agent-key', clientSecret: 'secret' })) };
+    const app = setup({ resolveAgentBinding: createGrantedTaskAgentResolver(source) });
+    const created = await app.request('post', '/api/tasks', {
+      kind: 'event',
+      eventName: 'superagent.manual',
+      title: 'SuperAgent Review',
+      prompt: 'Inspect workspace and dispatch worker',
+      workspace: 'https://pod.test/work/',
+      agentId: 'superagent',
+      agentRole: 'superagent',
+      model: 'kimi-k3',
+    });
+    expect(created.status).toBe(200);
+    expect(created.body.task).toMatchObject({
+      title: 'SuperAgent Review',
+      agentId: 'superagent',
+      agentRole: 'superagent',
+    });
+    const stored = await app.store.loadTask(created.body.task.id, { userId: owner });
+    expect(stored.metadata).toMatchObject({
+      agentId: 'superagent',
+      agentRole: 'superagent',
+      model: 'kimi-k3',
+    });
+    const badRole = await app.request('post', '/api/tasks', {
+      kind: 'event',
+      eventName: 'superagent.manual',
+      prompt: 'Invalid role',
+      workspace: 'https://pod.test/work/',
+      agentRole: 'admin',
+    });
+    expect(badRole.status).toBe(400);
+  });
 });

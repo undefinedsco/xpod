@@ -630,7 +630,9 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     const connection = requireAiConnectionsRuntimeConfig({
       baseUrl: config.aiConnection?.baseUrl,
       apiKey: config.aiConnection?.apiKey,
-      model: config.aiConnection?.model ?? config.agentConfig?.model ?? 'linx',
+      model: (config.agentConfig?.model?.trim() || undefined)
+        ?? (config.aiConnection?.model?.trim() || undefined)
+        ?? 'linx',
     }, 'pi Agent Runtime');
     const provider = 'xpod';
     const api = this.resolveApiForBaseUrl(connection.baseUrl);
@@ -959,7 +961,9 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     return JSON.stringify({
       workdir,
       baseUrl: connection?.baseUrl ?? '',
-      model: connection?.model ?? agent?.model ?? 'linx',
+      model: (agent?.model?.trim() || undefined)
+        ?? (connection?.model?.trim() || undefined)
+        ?? 'linx',
       apiKeyHash: this.hashSecret(connection?.apiKey),
       systemPrompt: agent?.systemPrompt ?? '',
       skillsContent: agent?.skillsContent ?? '',
