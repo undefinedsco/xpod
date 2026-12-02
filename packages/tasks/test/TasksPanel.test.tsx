@@ -102,6 +102,45 @@ describe('shared task body', () => {
     expect(screen.getByText(/真实运行未验证 · 官方额度未知/)).toBeTruthy();
     expect(screen.getByText('会话仅支持单次执行')).toBeTruthy();
   });
+  it('reports a completed negotiation for a blocked executor while preserving selection, binding and the available label', async () => {
+    const task = {
+      id: 'negotiated', instruction: 'Bound capability work', assignedTo: 'urn:agent:test', status: 'active',
+      createdAt: 1, updatedAt: 1, runner: 'acp:claude', deviceId: 'mini-test',
+    };
+    const client = clientFor([task]);
+    vi.mocked(client.list).mockResolvedValue({
+      tasks: [task], capabilities: { createAi: true, resumeStep: false, handoff: false, approve: true },
+      execution: { deviceId: 'mini-test', executors: [
+        {
+          runner: 'acp:claude', label: 'Claude Code', installed: true, probed: true,
+          availability: 'unavailable', authenticated: 'unknown', verified: false, quota: null,
+          reason: { code: 'capability-missing' },
+        },
+        {
+          runner: 'acp:agy', label: 'AGY', installed: true, probed: true,
+          availability: 'unverified', authenticated: 'unknown', verified: false, quota: null,
+        },
+      ] },
+    });
+    const { container } = render(<TasksPanel client={client} webId={owner} workspace="https://pod.test/work/" selectedTaskId={task.id} />);
+    await screen.findByRole('heading', { name: '执行器' });
+    // A finished handshake that still lacks a required capability is not a pass.
+    expect(screen.getByText('已完成能力协商。缺少任务所需的 ACP 能力，请更新执行器后重新检查。')).toBeTruthy();
+    expect(container.textContent).not.toContain('本机已通过能力检查');
+    // The fix is presentational: selection and the persisted device binding stay.
+    expect(screen.getByRole('button', { name: /Bound capability work/ }).getAttribute('aria-current')).toBe('true');
+    expect(screen.getByText('执行设备 mini-test')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '新建任务' }));
+    fireEvent.click(await screen.findByText('本机执行器状态'));
+    const blocked = screen.getByText('Claude Code').closest('li');
+    const available = screen.getByText('AGY').closest('li');
+    expect(blocked?.textContent).toContain('已安装 · 已完成能力协商 · 登录待确认');
+    expect(blocked?.textContent).toContain('缺少任务所需的 ACP 能力，请更新执行器后重新检查。');
+    expect(blocked?.querySelector('[data-executor-reason="capability-missing"]')).toBeTruthy();
+    // A probed executor whose negotiation actually passed keeps the success label.
+    expect(available?.textContent).toContain('已安装 · 已通过能力检查 · 登录待确认');
+    expect(available?.querySelector('[data-executor-reason]')).toBeNull();
+  });
   it('renders an actionable localized reason without echoing raw vendor or path text', async () => {
     const client = clientFor([]);
     vi.mocked(client.list).mockResolvedValue({

@@ -130,6 +130,29 @@ describe('AI Connection 本机 CLI 连接', () => {
     expect(screen.queryByRole('region', { name: '本机 CLI 连接' })).toBeNull()
   })
 
+  it('reports a completed negotiation without claiming the required capabilities passed', async () => {
+    const controller = createAiConnectionsController(hostWith({
+      list: async () => ({
+        state: 'ready',
+        devices: [{
+          deviceId: 'mini-test',
+          executors: [{
+            ...CLAUDE,
+            availability: 'unavailable',
+            reason: { code: 'capability-missing' },
+          }],
+        }],
+      }),
+    }))
+    render(<AiConnectionsMain controller={controller} renderToaster={false} />)
+
+    const device = await screen.findByRole('region', { name: '执行设备 mini-test' })
+    expect(within(device).getByText(/已完成能力协商/)).toBeTruthy()
+    expect(within(device).queryByText(/已通过能力检查/)).toBeNull()
+    expect(within(device).getByText(/缺少任务所需的 ACP 能力/)).toBeTruthy()
+    expect(within(device).getByText(/官方登录未知/)).toBeTruthy()
+  })
+
   it('hides a known-empty read instead of showing an empty section', async () => {
     const list = vi.fn(async () => ({ state: 'ready' as const, devices: [] }))
     const controller = createAiConnectionsController(hostWith({ list }))

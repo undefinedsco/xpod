@@ -1,5 +1,5 @@
 import { Button, Checkbox, InlineNotice, Input, NativeSelect, SearchInput, SegmentedControl, Textarea,
-  formatExecutorAvailability, formatExecutorReason, interactiveFocusClass } from '@undefineds.co/shared-ui';
+  formatExecutorAvailability, formatExecutorCapabilityCheck, formatExecutorReason, interactiveFocusClass } from '@undefineds.co/shared-ui';
 import { TwoPaneLayout, WorkspaceDrawerContext, useWorkspaceLayout } from '@undefineds.co/extension-sdk/react';
 import { useContext, useEffect, useRef, useState, type ReactNode, type FormEvent } from 'react';
 import { createTaskRunInvocation, isMatchingTaskRunReceipt, type CreateTask, type TaskCapabilities, type TaskExecutors,
@@ -524,10 +524,15 @@ function observedTaskExecutor(task: TaskSummary | undefined, execution?: TaskExe
 
 /** Describe only the facts this device observed for the bound executor. */
 function boundExecutorStatusText(executor: NonNullable<ReturnType<typeof observedTaskExecutor>>): string {
-  if (executor.reason) return formatExecutorReason(executor.reason.code);
-  return executor.probed && executor.availability === 'unverified'
-    ? '本机已通过能力检查；官方登录与实际运行仍未确认。'
-    : `${formatExecutorAvailability(executor.availability)}；请在本机执行器状态中检查。`;
+  if (executor.probed && executor.availability === 'unverified' && !executor.reason) {
+    return '本机已通过能力检查。官方登录与实际运行仍未确认。';
+  }
+  const detail = executor.reason
+    ? formatExecutorReason(executor.reason.code)
+    : `${formatExecutorAvailability(executor.availability)}，请在本机执行器状态中检查。`;
+  return executor.probed && executor.availability !== 'unverified'
+    ? `${formatExecutorCapabilityCheck(executor)}。${detail}`
+    : detail;
 }
 
 function ExecutorStatuses({ execution }: { execution: TaskExecutors }) {
@@ -538,7 +543,7 @@ function ExecutorStatuses({ execution }: { execution: TaskExecutors }) {
         <strong>{executor.label}</strong>
         {executor.version && <small> {executor.version}</small>}
         <p className="task-muted">
-          {executor.installed ? '已安装' : '未确认安装'} · {executor.probed ? '已通过能力检查' : '能力待确认'} · 登录待确认
+          {executor.installed ? '已安装' : '未确认安装'} · {formatExecutorCapabilityCheck(executor)} · 登录待确认
         </p>
         <p className="task-muted">{formatExecutorAvailability(executor.availability)} · 官方额度未知</p>
         {executor.reason && <p className="task-muted" data-executor-reason={executor.reason.code}>{formatExecutorReason(executor.reason.code)}</p>}

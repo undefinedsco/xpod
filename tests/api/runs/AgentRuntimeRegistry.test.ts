@@ -134,6 +134,31 @@ function statuses(...capabilities: ExternalAgentRuntimeCapability[]) {
 }
 
 describe('task executor status reason projection', () => {
+  it('keeps a probed executor out of the selectable catalog when a required ACP capability is missing', async () => {
+    const pi = backend('pi');
+    const external = backend('external');
+    const registry = new AgentRuntimeRegistry(pi, [{
+      id: 'claude',
+      backend: external,
+      capability: {
+        ...negotiatedClaudeCapability(),
+        capabilities: ['acp.initialize', 'acp.prompt', 'acp.session_load'],
+        missingCapabilities: ['acp.cancel'],
+      },
+    }]);
+
+    expect(registry.hasProbedRuntime('claude')).toBe(false);
+    expect(registry.taskExecutorStatuses()).toEqual([{
+      runner: 'acp:claude', label: 'Claude Code', version: '1.0.0',
+      installed: true, probed: true, availability: 'unavailable',
+      authenticated: 'unknown', verified: false, quota: null,
+      reason: { code: 'capability-missing' },
+    }]);
+    await expect(run(registry, { protocol: 'acp', type: 'claude' })).resolves.toMatchObject([{ type: 'error' }]);
+    expect(external.start).not.toHaveBeenCalled();
+    expect(pi.start).not.toHaveBeenCalled();
+  });
+
   it('projects an inconclusive result when a sandboxed version probe fails', () => {
     expect(taskExecutorReasonForLaunchBlock('version-probe-failed')).toBe('probe-inconclusive');
     expect(taskExecutorReasonForLaunchBlock('version-mismatch')).toBe('upgrade-required');

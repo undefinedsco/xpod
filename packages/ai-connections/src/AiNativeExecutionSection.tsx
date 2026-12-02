@@ -6,6 +6,7 @@ import {
   SectionHeader,
   executorOfficialGuide,
   formatExecutorAvailability,
+  formatExecutorCapabilityCheck,
   formatExecutorReason,
 } from '@undefineds.co/shared-ui'
 import { ExternalLink, Loader2, RefreshCcw, Terminal } from 'lucide-react'
@@ -213,7 +214,7 @@ function ExecutionDevice({
                   <p className="mt-1 text-xs leading-normal text-muted-foreground">
                     {executor.installed ? '已安装' : '未确认安装'}
                     {' · '}
-                    {executor.probed ? '已通过能力检查' : '能力待确认'}
+                    {formatExecutorCapabilityCheck(executor)}
                   </p>
                   <p className="mt-0.5 text-xs leading-normal text-muted-foreground">
                     {formatExecutorAvailability(executor.availability)}

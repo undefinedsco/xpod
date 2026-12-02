@@ -88,6 +88,11 @@ export function formatExecutorAvailability(status: string): string {
   return availability.get(status) ?? '执行器状态待确认'
 }
 
+export function formatExecutorCapabilityCheck(status: { probed: boolean; availability: string }): string {
+  if (!status.probed) return '能力待确认'
+  return status.availability === 'unverified' ? '已通过能力检查' : '已完成能力协商'
+}
+
 export function formatExecutorReason(code: string): string {
   return reasons.get(code) ?? '本机检查未通过，暂时无法使用这个执行器。'
 }

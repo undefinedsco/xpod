@@ -78,19 +78,20 @@ export class AgentRuntimeRegistry implements RunExecutionBackend {
   /** Host UI can report a successful probe without claiming vendor login or execution. */
   public taskExecutorStatuses(): TaskExecutorStatus[] {
     return this.listCapabilities().map(capability => {
+      const selectable = isExternalAgentRuntimeSelectable(capability);
       const reason = taskExecutorReason(capability);
       return {
         runner: `acp:${capability.id}`, label: acpExecutorLabel(capability.id),
         version: capability.executable?.version,
         installed: capability.lifecycle.installed,
         probed: capability.lifecycle.probed,
-        availability: capability.status === 'update-required' ? 'update-required'
-          : capability.status === 'unavailable' ? 'unavailable' : 'unverified',
+        availability: selectable ? 'unverified'
+          : capability.status === 'update-required' ? 'update-required' : 'unavailable',
         authenticated: capability.lifecycle.authenticated,
         verified: capability.lifecycle.verified,
         quota: null,
         ...(reason && { reason }),
-        ...(capability.lifecycle.probed && {
+        ...(selectable && {
           sessionRestore: capability.capabilities.includes('acp.session_load') ? 'load' as const
             : capability.capabilities.includes('acp.session_resume') ? 'resume' as const : 'single-turn' as const,
         }),

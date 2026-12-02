@@ -30,11 +30,9 @@ export function isTaskExecutorReasonCode(value: unknown): value is TaskExecutorR
 /**
  * Project a declaration to the safe UI reason, or `undefined` when unproven.
  *
- * A selectable executor has no blocking reason. Only the producer's explicit
- * `reasonCode` may name a specific cause; availability alone never implies one
- * (for example `update-required` is not by itself proof of a missing
- * capability). A missing trusted executable/identity stays `not-installed`
- * because that is a lifecycle fact, not an inferred availability claim.
+ * A selectable executor has no blocking reason. Use the producer's explicit
+ * `reasonCode` when present, or report a missing executable or negotiated
+ * capability when the declaration establishes that fact.
  */
 export function taskExecutorReason(
   capability: ExternalAgentRuntimeCapability,
@@ -42,6 +40,7 @@ export function taskExecutorReason(
   if (isExternalAgentRuntimeSelectable(capability)) return undefined;
   if (isTaskExecutorReasonCode(capability.reasonCode)) return { code: capability.reasonCode };
   if (!capability.lifecycle.installed || !capability.executable) return { code: 'not-installed' };
+  if (capability.lifecycle.probed && !hasRequiredAcpCapabilities(capability)) return { code: 'capability-missing' };
   return undefined;
 }
 
@@ -231,6 +230,10 @@ export function isExternalAgentRuntimeSelectable(
   if (!capability.lifecycle.installed || !capability.lifecycle.probed || !capability.executable) {
     return false;
   }
+  return hasRequiredAcpCapabilities(capability);
+}
+
+function hasRequiredAcpCapabilities(capability: ExternalAgentRuntimeCapability): boolean {
   return REQUIRED_ACP_CAPABILITIES.every((required) =>
     capability.capabilities.includes(required) && !capability.missingCapabilities.includes(required));
 }
