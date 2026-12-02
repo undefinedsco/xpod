@@ -36,6 +36,7 @@
    - 体积：包大小超过该模块的预算时阻断，预算写在模块目录声明里。
 3. **安装验收**（发布前，阻断）：在干净目录用随包 Bun 和 Node 分别安装该 tarball，经 `ModuleStore` 激活并真实启动模块，探测就绪；CLI 额外跑 `xpod --help` 与 `xpod module list`。
 4. **发布**：`npm publish --provenance --tag next`。provenance 由 GitHub Actions OIDC 签发，把包绑定到仓库、工作流文件、提交和运行编号，可用 `npm audit signatures` 校验。
+   - 发布形态：npm 对上万个文件的上传返回 503（2026-12-02 API darwin-arm64 两次实测，34,344 个文件）。包检查之后，`payload-pack.ts` 把除 `package.json` 外的全部文件放进一个不压缩的内层 `payload.tar`，`xpodModule.payload` 记录其路径、大小与 sha256；文件字节与权限不变。`ModuleStore` 安装时先核对并展开内层包（路径、成员类型与数量上限与外层相同，不得覆盖 `package.json`），再按原清单逐文件校验。安装验收与发布后验收都针对这个形态，因此模块首发前须先发布支持它的 CLI（`0.1.0-preview.3` 起）。
 5. **发布后验收**（阻断提升）：从 registry 重新下载，核对 SRI 与 provenance 指向本次运行，再按第 3 步装一遍。
 6. **提升**：通过后把 dist-tag 改为 `latest`，打 `<模块>-v<版本>` Git tag。失败时停在 `next`，`latest` 不变。
 

@@ -165,6 +165,9 @@ jobs:
           tarball="dist/module-release/api-${{ matrix.target }}.tgz"
           bun scripts/module-release/stamp-repository.ts "$API_PRODUCT_ROOT/product.tgz" "$tarball" --directory packages/xpod-api --publishable
           bun scripts/module-release/check-package.ts "$tarball" --module api --target "${{ matrix.target }}" --out reports/package
+          # npm answers 503 to uploads of tens of thousands of files: publish the checked files in one
+          # inner archive, which the CLI restores before verifying every file against the inventory.
+          bun scripts/module-release/payload-pack.ts "$tarball" "$tarball.npm" && mv "$tarball.npm" "$tarball"
           # The API installs through the CLI of the same source, which must already be on the registry.
           for role in cli client; do
             version="$(node -p "require('./packages/xpod-$role/package.json').version")"
