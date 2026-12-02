@@ -201,6 +201,13 @@ jobs:
     env:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -210,23 +217,8 @@ jobs:
           pattern: module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}
           merge-multiple: true
           path: dist/module-release
-      # Client first: the CLI depends on the exact client version.
       - name: Publish to next with provenance
-        run: |
-          set -euo pipefail
-          for tarball in $(ls dist/module-release/client.tgz 2>/dev/null; ls dist/module-release/*.tgz | grep -v '/client\.tgz$'); do
-            name="$(tar -xzOf "$tarball" package/package.json | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).name)')"
-            version="$(tar -xzOf "$tarball" package/package.json | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).version)')"
-            local_integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w0)"
-            published="$(npm view "$name@$version" dist.integrity 2>/dev/null || true)"
-            if [ -n "$published" ]; then
-              # A version is immutable: the same bytes are already there, or this is an error.
-              [ "$published" = "$local_integrity" ] || { echo "::error::$name@$version already published with different contents"; exit 1; }
-              echo "$name@$version already published with identical contents"
-              continue
-            fi
-            npm publish "$tarball" --provenance --access public --tag next
-          done
+        run: bun scripts/module-release/publish-next.ts dist/module-release/*.tgz
 
   verify:
     needs: publish

@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parse } from 'yaml';
 import { provenanceProblems, waitForRegistry } from '../../scripts/module-release/verify-published';
+import { publishNextPackage } from '../../scripts/module-release/publish-next';
 
 const root = path.resolve(import.meta.dir, '../..');
 const workflow = parse(readFileSync(path.join(root, '.github/workflows/module-release.yml'), 'utf8'));
@@ -66,6 +69,70 @@ describe('module release registry wait', () => {
   });
 });
 
+describe('module release upload reconciliation', () => {
+  async function fixture(run: (file: string, metadata: (integrity?: string) => Response) => Promise<void>) {
+    const testRoot = path.join(root, '.test-data');
+    mkdirSync(testRoot, { recursive: true });
+    const temp = mkdtempSync(path.join(testRoot, 'module-publish-next-'));
+    try {
+      mkdirSync(path.join(temp, 'package'));
+      const identity = { name: '@undefineds.co/xpod-test', version: '0.0.0-preview.1' };
+      writeFileSync(path.join(temp, 'package/package.json'), JSON.stringify(identity));
+      const file = path.join(temp, 'fixture.tgz');
+      expect(spawnSync('tar', ['-czf', file, '-C', temp, 'package']).status).toBe(0);
+      const exact = 'sha512-' + createHash('sha512').update(readFileSync(file)).digest('base64');
+      await run(file, (integrity = exact) => Response.json({ ...identity, dist: { integrity } }));
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  }
+
+  it('uses existing identical bytes, and blocks missing integrity, conflicts and preflight outages', async () => {
+    await fixture(async (file, metadata) => {
+      const attempt = () => { throw Error('must not upload'); };
+      expect(await publishNextPackage(file, { readRegistry: async () => metadata(), publishTarball: attempt })).toBe('existing');
+      await expect(publishNextPackage(file, { readRegistry: async () => metadata('different'), publishTarball: attempt })).rejects.toThrow('different contents');
+      await expect(publishNextPackage(file, { readRegistry: async () => Response.json({}), publishTarball: attempt })).rejects.toThrow('invalid registry');
+      await expect(publishNextPackage(file, { readRegistry: async () => new Response(null, { status: 503 }), publishTarball: attempt })).rejects.toThrow('preflight answered 503');
+    });
+  });
+
+  it('reads back after a failed upload without uploading a second time', async () => {
+    await fixture(async (file, metadata) => {
+      const responses = [new Response(null, { status: 404 }), new Response(null, { status: 503 }), metadata()];
+      let attempts = 0;
+      const state = await publishNextPackage(file, {
+        readRegistry: async url => {
+          expect(url).toBe('https://registry.npmjs.org/%40undefineds.co%2Fxpod-test/0.0.0-preview.1');
+          return responses.shift()!;
+        },
+        publishTarball: () => { attempts++; return 1; },
+        readback: { waitMs: 1000, firstDelayMs: 1, sleep: async () => {} },
+      });
+      expect(state).toBe('reconciled');
+      expect(attempts).toBe(1);
+      expect(responses).toHaveLength(0);
+    });
+  });
+
+  it('fails closed when a failed upload has no visible version or another digest', async () => {
+    await fixture(async (file, metadata) => {
+      let attempts = 0;
+      const failed = () => { attempts++; return 1; };
+      const missing = () => new Response(null, { status: 404 });
+      await expect(publishNextPackage(file, {
+        readRegistry: async () => missing(), publishTarball: failed, readback: { waitMs: 0 },
+      })).rejects.toThrow('read-back did not confirm');
+      expect(attempts).toBe(1);
+      const responses = [missing(), metadata('different')];
+      await expect(publishNextPackage(file, {
+        readRegistry: async () => responses.shift()!, publishTarball: failed,
+      })).rejects.toThrow('different contents');
+      expect(attempts).toBe(2);
+    });
+  });
+});
+
 describe('module release workflow', () => {
   const jobs = workflow.jobs as Record<string, { permissions?: Record<string, string>; env?: Record<string, string>; if?: string; steps: { run?: string }[] }>;
 
@@ -88,7 +155,7 @@ describe('module release workflow', () => {
     expect(jobs.publish.if).toContain("needs.check.result == 'success'");
     expect(jobs.publish.if).toContain("needs.api-build.result == 'success'");
     expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build']);
-    expect(jobs.publish.steps.map(step => step.run ?? '').join('\n')).toContain('--provenance --access public --tag next');
+    expect(jobs.publish.steps.map(step => step.run ?? '').join('\n')).toContain('bun scripts/module-release/publish-next.ts dist/module-release/*.tgz');
     expect(jobs.promote.if).toContain('inputs.promote');
   });
 
