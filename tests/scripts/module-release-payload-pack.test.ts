@@ -40,7 +40,9 @@ describe('module payload packing', () => {
   it('publishes two members that the CLI restores to the checked layout and runs', async () => {
     const { dir, tarball } = product();
     const output = path.join(dir, 'npm.tgz');
-    expect(await packPayload(tarball, output)).toEqual({ files: 41, payloadBytes: expect.any(Number) });
+    const packed = await packPayload(tarball, output);
+    expect(packed.files).toBe(41);
+    expect(packed.payloadBytes > 0).toBe(true);
     expect(members(output)).toEqual(['package/package.json', 'package/payload.tar']);
     const bytes = readFileSync(output);
     const integrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
