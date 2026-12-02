@@ -10,7 +10,19 @@ import {
   nowTimestamp,
   toThreadRef,
 } from '../chatkit/types';
-import type { RunContextRetriever, RunExecutionBackend } from '../runs/RunExecutionBackend';
+import type {
+  RunContextRetriever,
+  RunExecutionBackend,
+  RunFinishedCallback,
+} from '../runs/RunExecutionBackend';
+import type { AgentRole } from '../runs/AgentRuntimeTypes';
+import {
+  advanceCausalChain,
+  CausalChainError,
+  DEFAULT_CAUSAL_CHAIN_MAX_VISITS_PER_AGENT,
+  readCausalChain,
+  type CausalChain,
+} from '../runs/CausalChain';
 import { extractResourceLocalId, type RunStore } from '../runs/store';
 import { isWorkspaceRef, type WorkspaceRef } from '../workspace/types';
 import { TaskMaterializer, type MaterializedTaskRun } from './TaskMaterializer';
@@ -32,6 +44,13 @@ export interface CreateTaskInput {
   eventName?: string;
   startAt?: number;
   authBinding: TaskAuthBindingSnapshot;
+  parentTaskId?: string;
+  parentRunId?: string;
+  notifyAgentId?: string;
+  agentId?: string;
+  agentRole?: AgentRole;
+  causalChain?: CausalChain;
+  parentCausalChain?: CausalChain;
   metadata?: Record<string, unknown>;
 }
 
@@ -47,6 +66,7 @@ export interface TaskServiceOptions<TContext = StoreContext> {
   contextRetriever?: RunContextRetriever<TContext>;
   aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   requireAiConnectionsInvocationKeyIssuer?: boolean;
+  onRunFinished?: RunFinishedCallback<TContext>;
 }
 
 export class TaskService<TContext = StoreContext> {
@@ -62,6 +82,7 @@ export class TaskService<TContext = StoreContext> {
       contextRetriever: options.contextRetriever,
       aiConnectionInvocationKeyIssuer: options.aiConnectionInvocationKeyIssuer,
       requireAiConnectionsInvocationKeyIssuer: options.requireAiConnectionsInvocationKeyIssuer,
+      onRunFinished: options.onRunFinished,
     });
   }
 
@@ -76,6 +97,32 @@ export class TaskService<TContext = StoreContext> {
     const triggerKind = input.triggerKind ?? TaskTriggerKind.ONCE;
     this.validateTrigger(input, triggerKind);
     const authBinding = this.normalizeAuthBinding(input.authBinding);
+    const runner = input.runner ?? DEFAULT_TASK_AGENT.runner;
+    const agentId = input.agentId?.trim()
+      || (typeof input.metadata?.agentId === 'string' && input.metadata.agentId.trim().length > 0
+        ? input.metadata.agentId.trim()
+        : undefined);
+    const parentTaskId = input.parentTaskId?.trim()
+      || (typeof input.metadata?.parentTaskId === 'string' && input.metadata.parentTaskId.trim().length > 0
+        ? input.metadata.parentTaskId.trim()
+        : undefined);
+    const parentRunId = input.parentRunId?.trim()
+      || (typeof input.metadata?.parentRunId === 'string' && input.metadata.parentRunId.trim().length > 0
+        ? input.metadata.parentRunId.trim()
+        : undefined);
+    const notifyAgentId = input.notifyAgentId?.trim()
+      || (typeof input.metadata?.notifyAgentId === 'string' && input.metadata.notifyAgentId.trim().length > 0
+        ? input.metadata.notifyAgentId.trim()
+        : undefined);
+    const agentRole = input.agentRole
+      ?? (input.metadata?.agentRole === 'superagent' || input.metadata?.agentRole === 'worker'
+        ? input.metadata.agentRole
+        : undefined);
+    const resolvedCausalChain = this.resolveCreateTaskCausalChain(input, {
+      agentId: agentId ?? runner,
+      parentTaskId,
+      parentRunId,
+    });
 
     const now = nowTimestamp();
     const taskId = generateTaskResourceId({
@@ -86,7 +133,7 @@ export class TaskService<TContext = StoreContext> {
       taskId,
       title: input.title,
       workspace: input.workspace,
-      runner: input.runner ?? DEFAULT_TASK_AGENT.runner,
+      runner,
       metadata: input.metadata,
       context,
     });
@@ -99,7 +146,7 @@ export class TaskService<TContext = StoreContext> {
       prompt: input.prompt,
       thread: thread.id,
       workspace: input.workspace,
-      runner: input.runner ?? DEFAULT_TASK_AGENT.runner,
+      runner,
       status: TaskStatus.ACTIVE,
       triggerKind,
       cron: input.cron,
@@ -110,6 +157,12 @@ export class TaskService<TContext = StoreContext> {
       metadata: {
         ...(input.metadata ?? {}),
         authBinding,
+        ...(agentId ? { agentId } : {}),
+        ...(agentRole ? { agentRole } : {}),
+        ...(parentTaskId ? { parentTaskId } : {}),
+        ...(parentRunId ? { parentRunId } : {}),
+        ...(notifyAgentId ? { notifyAgentId } : {}),
+        ...(resolvedCausalChain ? { causalChain: resolvedCausalChain } : {}),
       },
       createdAt: now,
       updatedAt: now,
@@ -291,8 +344,10 @@ export class TaskService<TContext = StoreContext> {
   public async materializeEventTasks(input: {
     eventName: string;
     payload?: Record<string, unknown>;
+    causalChain?: CausalChain;
     context: TContext;
   }): Promise<MaterializedTaskRun[]> {
+    const incomingChain = readCausalChain(input.causalChain ?? input.payload?.causalChain);
     const tasks = await this.store.listTasks({
       status: TaskStatus.ACTIVE,
       triggerKind: TaskTriggerKind.EVENT,
@@ -301,6 +356,16 @@ export class TaskService<TContext = StoreContext> {
 
     const materialized: MaterializedTaskRun[] = [];
     for (const task of tasks) {
+      let nextCausalChain: CausalChain | undefined;
+      if (incomingChain) {
+        const targetAgentId = this.resolveTaskAgentId(task);
+        const parentRunId = typeof input.payload?.runId === 'string' ? input.payload.runId : undefined;
+        const parentTaskId = typeof input.payload?.taskId === 'string' ? input.payload.taskId : undefined;
+        nextCausalChain = advanceCausalChain(incomingChain, targetAgentId, {
+          parentRunId,
+          parentTaskId,
+        });
+      }
       materialized.push(await this.materializer.materialize({
         task,
         context: input.context,
@@ -308,10 +373,44 @@ export class TaskService<TContext = StoreContext> {
           kind: 'event',
           eventName: input.eventName,
           payload: input.payload,
+          ...(nextCausalChain ? { causalChain: nextCausalChain } : {}),
         },
       }));
     }
     return materialized;
+  }
+
+  private resolveCreateTaskCausalChain(
+    input: CreateTaskInput,
+    details: { agentId: string; parentTaskId?: string; parentRunId?: string },
+  ): CausalChain | undefined {
+    if (input.parentCausalChain) {
+      return advanceCausalChain(input.parentCausalChain, details.agentId, {
+        parentTaskId: details.parentTaskId,
+        parentRunId: details.parentRunId,
+        maxVisitsPerAgent: DEFAULT_CAUSAL_CHAIN_MAX_VISITS_PER_AGENT,
+      });
+    }
+    const existing = readCausalChain(input.causalChain ?? input.metadata?.causalChain);
+    if (existing && existing.hopCount > existing.maxHops) {
+      throw new CausalChainError(
+        'CAUSAL_CHAIN_MAX_HOPS_EXCEEDED',
+        `CausalChain hopCount (${existing.hopCount}) exceeds maxHops (${existing.maxHops})`,
+        { chain: existing, nextAgentId: details.agentId },
+      );
+    }
+    return existing;
+  }
+
+  private resolveTaskAgentId(task: TaskRecordData): string {
+    const metaAgentId = task.metadata?.agentId;
+    if (typeof metaAgentId === 'string' && metaAgentId.trim().length > 0) {
+      return metaAgentId.trim();
+    }
+    if (task.metadata?.agentRole === 'superagent') {
+      return 'superagent';
+    }
+    return task.assignedTo?.trim() || task.runner?.trim() || task.id;
   }
 
   private async createTaskThread(input: {

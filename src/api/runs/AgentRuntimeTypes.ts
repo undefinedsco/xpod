@@ -5,6 +5,7 @@ import type { WorkspaceRef } from '../workspace/types';
 export type RunnerProtocol = 'pi' | 'acp';
 export type AcpRunnerType = 'codebuddy' | 'claude' | 'codex';
 export type RunnerType = 'pi' | AcpRunnerType;
+export type AgentRole = 'superagent' | 'worker';
 
 export type WorktreeSpec =
   | { mode: 'existing'; path: string }
@@ -50,6 +51,11 @@ export interface AgentRuntimeConfig {
    * Resolved non-secret agent profile from /agents/{agentId}/AGENTS.md + .meta.
    */
   agentConfig?: ResolvedAgentConfig;
+  /**
+   * Explicit runtime role for policy/tool isolation. Defaults to 'worker'.
+   * When set to 'superagent', Pi enforces read-only permissionMode='plan'.
+   */
+  agentRole?: AgentRole;
   /**
    * Invocation-scoped Xpod AI Connection. Model runners fail closed without it;
    * raw Pod provider credentials must never be placed in agentConfig.

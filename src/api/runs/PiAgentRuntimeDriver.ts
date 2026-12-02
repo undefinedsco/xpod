@@ -17,10 +17,17 @@ import { RdfSearchIndexingSolidFsSyncer } from '../service/RdfSearchIndexingSoli
 import type { RdfSearchIndexingService } from '../service/RdfSearchIndexingService';
 import type { RdfSearchReconciliationRepository } from '../../search/RdfSearchReconciliationRepository';
 import type {
+  AgentRole,
   AgentRuntimeConfig,
   AgentRuntimeEvent,
 } from './AgentRuntimeTypes';
-import type { RunExecutionBackend, RunExecutionInput } from './RunExecutionBackend';
+import type {
+  CustomToolsResolver,
+  PiCustomToolDefinition,
+  RunExecutionBackend,
+  RunExecutionInput,
+} from './RunExecutionBackend';
+import { SUPERAGENT_ORCHESTRATION_TOOL_NAMES } from './SuperAgentTools';
 
 type PiSdk = typeof import('@mariozechner/pi-coding-agent');
 const xpodVersion = (JSON.parse(fs.readFileSync(path.join(PACKAGE_ROOT, 'package.json'), 'utf8')) as { version: string }).version;
@@ -114,6 +121,18 @@ export interface PiAgentRuntimeDriverOptions {
     RdfSearchReconciliationRepository,
     'upsertRetryable' | 'upsertBlockedConfig' | 'waitForConfig' | 'upsertApplied' | 'deleteSource'
   >;
+  /**
+   * Optional role-aware resolver for host-bound Pi custom tools (for example
+   * SuperAgent orchestration tools). Defaults to returning `[]`.
+   *
+   * Execution boundary with `agentLoopIsolation: 'sandboxed-process'`:
+   * - Runs resolving `[]` (all normal Workers) stay inside the OS sandbox.
+   * - Runs resolving host-bound customTools may execute in-process on the
+   *   trusted host ONLY when effective `permissionMode === 'plan'` (strictly
+   *   read-only base tools, no write/edit/bash). Non-plan runs with host-bound
+   *   customTools fail closed under `sandboxed-process`.
+   */
+  resolveCustomTools?: CustomToolsResolver;
 }
 
 type WarmRuntime = {
@@ -191,7 +210,30 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
         aiConnection: { ...connection, baseUrl: binding.baseUrl },
       } };
     }
+    let customTools: PiCustomToolDefinition[];
+    try {
+      customTools = await this.resolveRunCustomTools(input);
+    } catch (error) {
+      yield { type: 'error', message: this.formatError(error) };
+      return;
+    }
+
     if (this.options.agentLoopIsolation === 'sandboxed-process') {
+      const isReadOnlyPlan = this.resolveEffectivePermissionMode(input.config) === 'plan';
+      if (customTools.length > 0) {
+        if (!isReadOnlyPlan) {
+          yield {
+            type: 'error',
+            message: 'Host-bound customTools require permissionMode="plan" when sandboxed-process isolation is enabled',
+          };
+          return;
+        }
+        // SuperAgent / strictly read-only plan runs execute their host-bound orchestration
+        // tools in-process on the trusted host while write/edit/bash remain physically absent.
+        yield* this.startInProcess(input, customTools);
+        return;
+      }
+
       let workspace: MaterializedWorkspace | undefined;
       let completed = false;
       let pausedForApproval = false;
@@ -213,8 +255,18 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
           }
         }
         if (input.signal?.aborted || pausedForApproval) return;
-        if (!completed) await workspace.commit();
-        completed = true;
+        if (!completed) {
+          if (isReadOnlyPlan) {
+            // Read-only plan runs (including SuperAgent) must never commit stale snapshots
+            // over concurrent Worker changes; dispose the temporary projection instead.
+            await workspace.rollback().catch((error) => {
+              this.logWorkspaceRollbackError(error);
+            });
+          } else {
+            await workspace.commit();
+          }
+          completed = true;
+        }
       } catch (error) {
         yield this.startupErrorToEvent(error);
       } finally {
@@ -227,10 +279,13 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       return;
     }
 
-    yield* this.startInProcess(input);
+    yield* this.startInProcess(input, customTools);
   }
 
-  private async *startInProcess(input: RunExecutionInput): AsyncIterable<AgentRuntimeEvent> {
+  private async *startInProcess(
+    input: RunExecutionInput,
+    customTools: PiCustomToolDefinition[] = [],
+  ): AsyncIterable<AgentRuntimeEvent> {
     const queue = new AsyncPushQueue<AgentRuntimeEvent>();
     let session: Awaited<ReturnType<PiSdk['createAgentSession']>>['session'] | undefined;
     let workspace: MaterializedWorkspace | undefined;
@@ -323,7 +378,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
         } },
         thinkingLevel: runtime.thinkingLevel,
         tools: runtime.tools,
-        customTools: [approvalTool],
+        customTools: [approvalTool, ...customTools],
       });
       session = result.session;
       const originalStreamFn = session.agent.streamFn.bind(session.agent);
@@ -406,7 +461,14 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
         yield event;
       }
       if (!completed && !failed && !pausedForApproval && !input.signal?.aborted) {
-        await workspace.commit();
+        const isReadOnlyPlan = this.resolveEffectivePermissionMode(input.config) === 'plan';
+        if (isReadOnlyPlan) {
+          await workspace.rollback().catch((error) => {
+            this.logWorkspaceRollbackError(error);
+          });
+        } else {
+          await workspace.commit();
+        }
         completed = true;
       }
     } catch (error) {
@@ -468,7 +530,11 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     const onAbort = () => { child.process.kill(); };
     input.signal?.addEventListener('abort', onAbort, { once: true });
     if (input.signal?.aborted) onAbort();
-    const { signal: _signal, ...serializableInput } = input;
+    const {
+      signal: _signal,
+      resolveCustomTools: _resolveCustomTools,
+      ...serializableInput
+    } = input;
     child.process.stdin?.end(JSON.stringify({
       // The host already prepared this workspace and owns all Pod writes. The worker
       // receives only its isolated file view, never the restored Pod credential context.
@@ -617,8 +683,60 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       : 'off';
   }
 
+  private resolveAgentRole(config: AgentRuntimeConfig): AgentRole {
+    if (config.agentRole === 'superagent') {
+      return 'superagent';
+    }
+    if (config.agentRole === 'worker') {
+      return 'worker';
+    }
+    if (config.agentConfig?.id?.trim().toLowerCase() === 'superagent') {
+      return 'superagent';
+    }
+    return 'worker';
+  }
+
+  private resolveEffectivePermissionMode(config: AgentRuntimeConfig): string | undefined {
+    if (this.resolveAgentRole(config) === 'superagent') {
+      return 'plan';
+    }
+    return config.agentConfig?.permissionMode;
+  }
+
+  private async resolveRunCustomTools(input: RunExecutionInput): Promise<PiCustomToolDefinition[]> {
+    const resolver = input.resolveCustomTools ?? this.options.resolveCustomTools;
+    if (!resolver) {
+      return [];
+    }
+    const role = this.resolveAgentRole(input.config);
+    const permissionMode = this.resolveEffectivePermissionMode(input.config);
+    const resolved = await resolver({ input, role, permissionMode });
+    if (!Array.isArray(resolved) || resolved.length === 0) {
+      return [];
+    }
+
+    const seen = new Set<string>(['request_approval']);
+    const tools: PiCustomToolDefinition[] = [];
+    for (const tool of resolved) {
+      if (!tool || typeof tool.name !== 'string') {
+        continue;
+      }
+      const normalizedName = tool.name.trim().toLowerCase();
+      if (!normalizedName || seen.has(normalizedName)) {
+        continue;
+      }
+      if (role !== 'superagent' && SUPERAGENT_ORCHESTRATION_TOOL_NAMES.has(normalizedName)) {
+        continue;
+      }
+      seen.add(normalizedName);
+      tools.push(tool);
+    }
+    return tools;
+  }
+
   private resolveTools(pi: PiSdk, workspace: MaterializedWorkspace, config: AgentRuntimeConfig): PiTool[] {
-    const permissionMode = config.agentConfig?.permissionMode;
+    const role = this.resolveAgentRole(config);
+    const permissionMode = this.resolveEffectivePermissionMode(config);
     const allowed = new Set(config.agentConfig?.allowedTools?.map((tool) => tool.toLowerCase()) ?? []);
     const disallowed = new Set(config.agentConfig?.disallowedTools?.map((tool) => tool.toLowerCase()) ?? []);
     let baseTools: PiTool[];
@@ -642,6 +760,9 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
 
     return baseTools.filter((tool) => {
       const name = tool.name.toLowerCase();
+      if ((role === 'superagent' || permissionMode === 'plan') && PLAN_MODE_FORBIDDEN_TOOLS.has(name)) {
+        return false;
+      }
       if (disallowed.has(name)) {
         return false;
       }
@@ -842,7 +963,8 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       apiKeyHash: this.hashSecret(connection?.apiKey),
       systemPrompt: agent?.systemPrompt ?? '',
       skillsContent: agent?.skillsContent ?? '',
-      permissionMode: agent?.permissionMode ?? '',
+      agentRole: this.resolveAgentRole(config),
+      permissionMode: this.resolveEffectivePermissionMode(config) ?? '',
       allowedTools: agent?.allowedTools ?? [],
       disallowedTools: agent?.disallowedTools ?? [],
       persistPiSessions: this.options.persistPiSessions === true,
@@ -1228,6 +1350,7 @@ function describeAssistantFailure(message: { api?: string; provider?: string; mo
 }
 
 export const PI_AGENT_WORKER_EVENT_PREFIX = 'XPOD_AGENT_EVENT ';
+const PLAN_MODE_FORBIDDEN_TOOLS = new Set(['write', 'edit', 'bash']);
 
 class WaitingRunnerError extends Error {
   public constructor(

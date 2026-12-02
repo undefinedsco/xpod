@@ -1,5 +1,19 @@
 import type { EventPayload } from 'inngest/types';
-import type { InngestRunExecutionBackend } from '../runs/InngestRunExecutionBackend';
+import type { InngestRunExecutionBackend, XpodRunFinishedEvent } from '../runs/InngestRunExecutionBackend';
+import {
+  XPOD_RUN_FINISHED_EVENT,
+  type RunFinishedCallback,
+  type RunFinishedEventData,
+} from '../runs/RunExecutionBackend';
+import {
+  CausalChainError,
+  readCausalChain,
+  type CausalChain,
+} from '../runs/CausalChain';
+import {
+  prepareReverseWakeFromRunFinished,
+  type ReverseWakeRequest,
+} from '../runs/RunFinishedEvent';
 import type { StoreContext } from '../chatkit/store';
 import { generateId } from '../chatkit/types';
 import type { TaskService } from './TaskService';
@@ -9,6 +23,8 @@ export const XPOD_TASK_MATERIALIZE_DUE_EVENT = 'xpod/task.materialize_due';
 export const XPOD_TASK_EVENT = 'xpod/task.event';
 export const XPOD_TASK_MATERIALIZE_DUE_FUNCTION_ID = 'xpod-task-materialize-due-runs';
 export const XPOD_TASK_EVENT_FUNCTION_ID = 'xpod-task-event';
+export const XPOD_TASK_RUN_FINISHED_FUNCTION_ID = 'xpod-task-run-finished';
+export { XPOD_RUN_FINISHED_EVENT };
 
 export interface XpodTaskMaterializeDueEventData {
   source: string;
@@ -30,6 +46,7 @@ export interface XpodTaskEventData {
   webId?: string;
   eventName: string;
   payload?: Record<string, unknown>;
+  causalChain?: CausalChain;
 }
 
 export type XpodTaskEvent = EventPayload<XpodTaskEventData> & {
@@ -45,12 +62,22 @@ export interface InngestTaskSchedulerOptions<TContext = StoreContext> {
     data: Partial<XpodTaskMaterializeDueEventData & XpodTaskEventData>,
   ) => TContext | Promise<TContext | undefined> | undefined;
   recordContext?: (context: TContext | undefined) => void;
+  onRunFinished?: RunFinishedCallback<TContext>;
+  onReverseWake?: (request: ReverseWakeRequest, event: RunFinishedEventData, context: TContext) => void | Promise<void>;
+  onReverseWakeBlocked?: (error: CausalChainError, event: RunFinishedEventData, context: TContext) => void | Promise<void>;
   durableDelivery?: boolean;
   executeInline?: boolean;
 }
 
 type InngestTaskEventContext = {
   event: XpodTaskEvent;
+  step: {
+    run<T>(id: string, fn: () => Promise<T> | T): Promise<T>;
+  };
+};
+
+type InngestRunFinishedTaskContext = {
+  event: XpodRunFinishedEvent;
   step: {
     run<T>(id: string, fn: () => Promise<T> | T): Promise<T>;
   };
@@ -66,20 +93,28 @@ type InngestCronContext = {
 export class InngestTaskScheduler<TContext = StoreContext> {
   public readonly materializeDueRunsFunction;
   public readonly eventTaskFunction;
+  public readonly runFinishedFunction;
 
   private readonly taskService: TaskService<TContext>;
   private readonly getContext: () => TContext | undefined;
   private readonly getContexts?: () => Iterable<TContext> | Promise<Iterable<TContext>>;
   private readonly resolveContext?: InngestTaskSchedulerOptions<TContext>['resolveContext'];
   private readonly recordContext?: InngestTaskSchedulerOptions<TContext>['recordContext'];
+  private readonly onRunFinished?: RunFinishedCallback<TContext>;
+  private readonly onReverseWake?: InngestTaskSchedulerOptions<TContext>['onReverseWake'];
+  private readonly onReverseWakeBlocked?: InngestTaskSchedulerOptions<TContext>['onReverseWakeBlocked'];
   private readonly durableDelivery: boolean;
   private readonly executeInline: boolean;
   private readonly pendingDueTasks = new Map<string, { context: TContext; now?: number; limit?: number }>();
-  private readonly pendingTaskEvents = new Map<string, { context: TContext; eventName: string; payload?: Record<string, unknown> }>();
+  private readonly pendingTaskEvents = new Map<
+    string,
+    { context: TContext; eventName: string; payload?: Record<string, unknown>; causalChain?: CausalChain }
+  >();
   private readonly client: ReturnType<InngestRunExecutionBackend['getClient']>;
   private readonly source: string;
   private readonly materializeDueEventName: string;
   private readonly taskEventName: string;
+  private readonly runFinishedEventName: string;
 
   public constructor(options: InngestTaskSchedulerOptions<TContext>) {
     this.taskService = options.taskService;
@@ -87,6 +122,9 @@ export class InngestTaskScheduler<TContext = StoreContext> {
     this.getContexts = options.getContexts;
     this.resolveContext = options.resolveContext;
     this.recordContext = options.recordContext;
+    this.onRunFinished = options.onRunFinished;
+    this.onReverseWake = options.onReverseWake;
+    this.onReverseWakeBlocked = options.onReverseWakeBlocked;
     this.durableDelivery = options.durableDelivery ?? true;
     this.executeInline = options.executeInline ?? true;
     this.client = options.backend.getClient();
@@ -95,6 +133,7 @@ export class InngestTaskScheduler<TContext = StoreContext> {
     const eventPath = this.source === 'production' ? 'xpod' : `xpod/${this.source}`;
     this.materializeDueEventName = `${eventPath}/task.materialize_due`;
     this.taskEventName = `${eventPath}/task.event`;
+    this.runFinishedEventName = `${eventPath}/run.finished`;
 
     this.materializeDueRunsFunction = this.client.createFunction(
       {
@@ -116,10 +155,20 @@ export class InngestTaskScheduler<TContext = StoreContext> {
       },
       (ctx: any) => this.handleTaskEvent(ctx as InngestTaskEventContext),
     );
+
+    this.runFinishedFunction = this.client.createFunction(
+      {
+        id: `${XPOD_TASK_RUN_FINISHED_FUNCTION_ID}${identitySuffix}`,
+        name: this.source === 'production' ? 'Xpod Task Run Finished' : `Xpod Task Run Finished (${this.source})`,
+        triggers: [{ event: this.runFinishedEventName }],
+        idempotency: 'event.data.executionKey',
+      },
+      (ctx: any) => this.handleRunFinished(ctx as InngestRunFinishedTaskContext),
+    );
   }
 
   public getFunctions(): unknown[] {
-    return [this.materializeDueRunsFunction, this.eventTaskFunction];
+    return [this.materializeDueRunsFunction, this.eventTaskFunction, this.runFinishedFunction];
   }
 
   public async materializeDueTasks(
@@ -156,11 +205,21 @@ export class InngestTaskScheduler<TContext = StoreContext> {
   public async materializeEventTasks(input: {
     eventName: string;
     payload?: Record<string, unknown>;
+    causalChain?: CausalChain;
     context: TContext;
   }): Promise<MaterializedTaskRun[]> {
+    const causalChain = readCausalChain(input.causalChain ?? input.payload?.causalChain);
+    if (causalChain && causalChain.hopCount >= causalChain.maxHops) {
+      throw new CausalChainError(
+        'CAUSAL_CHAIN_MAX_HOPS_EXCEEDED',
+        `CausalChain exceeded maxHops (${causalChain.hopCount}/${causalChain.maxHops}) for event ${input.eventName}`,
+        { chain: causalChain },
+      );
+    }
+
     const requestId = this.sourceRequestId(generateId('task-event'));
     this.recordContext?.(input.context);
-    this.pendingTaskEvents.set(requestId, input);
+    this.pendingTaskEvents.set(requestId, { ...input, causalChain });
     try {
       if (this.durableDelivery) {
         await this.client.send({
@@ -172,13 +231,14 @@ export class InngestTaskScheduler<TContext = StoreContext> {
             ...this.contextEventData(input.context),
             eventName: input.eventName,
             payload: input.payload,
+            ...(causalChain ? { causalChain } : {}),
           },
         });
       }
       if (!this.executeInline) {
         return [];
       }
-      return this.handleTaskEvent(this.createInlineEventContext(requestId, input));
+      return this.handleTaskEvent(this.createInlineEventContext(requestId, { ...input, causalChain }));
     } catch (error) {
       this.pendingTaskEvents.delete(requestId);
       throw error;
@@ -225,6 +285,7 @@ export class InngestTaskScheduler<TContext = StoreContext> {
       return await ctx.step.run('materialize-event-tasks', async () => this.taskService.materializeEventTasks({
         eventName,
         payload: pending?.payload ?? ctx.event.data?.payload,
+        causalChain: pending?.causalChain ?? ctx.event.data?.causalChain,
         context,
       }));
     } finally {
@@ -232,6 +293,53 @@ export class InngestTaskScheduler<TContext = StoreContext> {
         this.pendingTaskEvents.delete(requestId);
       }
     }
+  }
+
+  private async handleRunFinished(ctx: InngestRunFinishedTaskContext): Promise<{
+    runId: string;
+    woken: boolean;
+    blocked: boolean;
+    targetAgentId?: string;
+    errorCode?: string;
+  }> {
+    const data = ctx.event.data;
+    if (!data?.runId) {
+      return { runId: 'unknown', woken: false, blocked: false };
+    }
+    const context = await this.resolveSingleContext({
+      source: data.source,
+      authBindingId: data.authBindingId,
+      webId: data.webId,
+    });
+    if (!context) {
+      return { runId: data.runId, woken: false, blocked: false };
+    }
+
+    return ctx.step.run('handle-task-run-finished', async () => {
+      if (this.onRunFinished) {
+        await this.onRunFinished(data, context);
+      }
+      const decision = prepareReverseWakeFromRunFinished(data);
+      if (decision.shouldWake) {
+        await this.onReverseWake?.(decision.request, data, context);
+        return {
+          runId: data.runId,
+          woken: true,
+          blocked: false,
+          targetAgentId: decision.request.targetAgentId,
+        };
+      }
+      if (decision.blocked) {
+        await this.onReverseWakeBlocked?.(decision.error, data, context);
+        return {
+          runId: data.runId,
+          woken: false,
+          blocked: true,
+          errorCode: decision.error.code,
+        };
+      }
+      return { runId: data.runId, woken: false, blocked: false };
+    });
   }
 
   private createInlineDueContext(requestId: string, options: { now?: number; limit?: number }): InngestCronContext {
@@ -259,6 +367,7 @@ export class InngestTaskScheduler<TContext = StoreContext> {
     input: {
       eventName: string;
       payload?: Record<string, unknown>;
+      causalChain?: CausalChain;
     },
   ): InngestTaskEventContext {
     const pending = this.pendingTaskEvents.get(requestId);
@@ -272,6 +381,7 @@ export class InngestTaskScheduler<TContext = StoreContext> {
           ...(pending ? this.contextEventData(pending.context) : {}),
           eventName: input.eventName,
           payload: input.payload,
+          ...(input.causalChain ? { causalChain: input.causalChain } : {}),
         },
       },
       step: {

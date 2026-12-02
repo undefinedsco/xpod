@@ -19,12 +19,21 @@ import {
   toThreadRef,
 } from '../chatkit/types';
 import { InngestRunExecutionBackend } from '../runs/InngestRunExecutionBackend';
-import type {
-  RunContextRetriever,
-  RunConversationMessage,
-  RunExecutionBackend,
-  RunRetrievedContext,
+import {
+  isTerminalRunStatus,
+  type RunContextRetriever,
+  type RunConversationMessage,
+  type RunExecutionBackend,
+  type RunFinishedCallback,
+  type RunRetrievedContext,
 } from '../runs/RunExecutionBackend';
+import {
+  CausalChainError,
+  preserveCausalChainAcrossMessage,
+  readCausalChain,
+  type CausalChain,
+} from '../runs/CausalChain';
+import { buildRunFinishedEvent } from '../runs/RunFinishedEvent';
 import { RunStatus, XpodRunStepType as RunStepType } from '../runs/schema';
 import {
   extractResourceLocalId,
@@ -36,6 +45,7 @@ import {
 } from '../runs/store';
 import {
   withInvocationAiConnections,
+  type AgentRole,
   type AgentRuntimeConfig,
   type RunnerProtocol,
   type RunnerType,
@@ -58,6 +68,8 @@ export interface TaskMaterializerOptions<TContext = StoreContext> {
   contextRetriever?: RunContextRetriever<TContext>;
   aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   requireAiConnectionsInvocationKeyIssuer?: boolean;
+  /** Optional controlled callback fired once when a materialized Run reaches a terminal status. */
+  onRunFinished?: RunFinishedCallback<TContext>;
 }
 
 export class TaskMaterializer<TContext = StoreContext> {
@@ -68,6 +80,7 @@ export class TaskMaterializer<TContext = StoreContext> {
   private readonly contextRetriever?: RunContextRetriever<TContext>;
   private readonly aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   private readonly requireAiConnectionsInvocationKeyIssuer: boolean;
+  private readonly onRunFinished?: RunFinishedCallback<TContext>;
 
   public constructor(options: TaskMaterializerOptions<TContext>) {
     this.store = options.store;
@@ -78,6 +91,7 @@ export class TaskMaterializer<TContext = StoreContext> {
     this.contextRetriever = options.contextRetriever;
     this.aiConnectionInvocationKeyIssuer = options.aiConnectionInvocationKeyIssuer;
     this.requireAiConnectionsInvocationKeyIssuer = options.requireAiConnectionsInvocationKeyIssuer ?? false;
+    this.onRunFinished = options.onRunFinished;
   }
 
   public async materialize(input: {
@@ -90,12 +104,14 @@ export class TaskMaterializer<TContext = StoreContext> {
       scheduledFor?: number;
       eventName?: string;
       payload?: Record<string, unknown>;
+      causalChain?: CausalChain;
     };
   }): Promise<MaterializedTaskRun> {
     const { task, context, trigger } = input;
     if (task.status !== TaskStatus.ACTIVE && !(trigger.kind === 'manual' && task.status === TaskStatus.BLOCKED)) {
       throw new Error(`Task ${task.id} is not active`);
     }
+    const causalChain = this.resolveCausalChainForTrigger(task, trigger);
     const executionContext = this.executeRuns ? await this.withInvocationAiConnections(context) : context;
 
     const threadRef = this.threadRefFromTask(task);
@@ -104,7 +120,7 @@ export class TaskMaterializer<TContext = StoreContext> {
     const userMessage = await this.createUserMessage(threadRef, task, context, prompt);
     await this.store.addThreadItem(threadRef, userMessage, context);
 
-    const run = await this.createRun(task, prompt, userMessage, context, trigger);
+    const run = await this.createRun(task, prompt, userMessage, context, trigger, causalChain);
     task.lastRunAt = trigger.scheduledFor ?? nowTimestamp();
     task.updatedAt = nowTimestamp();
 
@@ -121,8 +137,47 @@ export class TaskMaterializer<TContext = StoreContext> {
     }
 
     if (this.executeRuns) {
-      const execute = async (): Promise<MaterializedTaskRun> => {
-        const assistant = await this.executeRun({ task, thread, run, userMessage, context: executionContext });
+      let emittedFinished = false;
+      const emitSafely = async (
+        payload: { outputSummary?: string; error?: string },
+        isolateErrors: boolean,
+      ): Promise<void> => {
+        if (emittedFinished) {
+          return;
+        }
+        emittedFinished = true;
+        if (!isolateErrors) {
+          await this.emitRunFinishedIfTerminal({
+            task,
+            run,
+            outputSummary: payload.outputSummary,
+            error: payload.error,
+            context,
+          });
+          return;
+        }
+        try {
+          await this.emitRunFinishedIfTerminal({
+            task,
+            run,
+            outputSummary: payload.outputSummary,
+            error: payload.error,
+            context,
+          });
+        } catch (notifyError) {
+          getLoggerFor(this).error(`Unable to emit background run.finished event: ${String(notifyError)}`);
+        }
+      };
+
+      const execute = async (isolateFinishedErrors: boolean): Promise<MaterializedTaskRun> => {
+        const { assistant, outputSummary } = await this.executeRun({
+          task,
+          thread,
+          run,
+          userMessage,
+          causalChain,
+          context: executionContext,
+        });
         if (task.triggerKind === TaskTriggerKind.ONCE && !this.isWaitingStatus(run.status)) {
           task.status = run.status === RunStatus.COMPLETED ? TaskStatus.COMPLETED : TaskStatus.FAILED;
           task.updatedAt = nowTimestamp();
@@ -130,20 +185,24 @@ export class TaskMaterializer<TContext = StoreContext> {
             await this.store.saveTask(task, context);
           }
         }
+        await emitSafely({ outputSummary }, isolateFinishedErrors);
         return { task, run, assistant };
       };
       if (input.background) {
         const accepted = { task: { ...task }, run: { ...run } };
-        void execute().catch(async error => {
+        void execute(true).catch(async error => {
           try {
-            await this.finishRun(run, RunStatus.FAILED, executionContext, String(error));
+            if (!isTerminalRunStatus(run.status)) {
+              await this.finishRun(run, RunStatus.FAILED, executionContext, String(error));
+            }
           } catch (persistenceError) {
             getLoggerFor(this).error(`Unable to persist background Run failure: ${String(persistenceError)}`);
           }
+          await emitSafely({ error: String(error) }, true);
         });
         return accepted;
       }
-      return execute();
+      return execute(false);
     }
 
     if (task.triggerKind === TaskTriggerKind.ONCE) {
@@ -197,9 +256,10 @@ export class TaskMaterializer<TContext = StoreContext> {
     thread: ThreadMetadata;
     run: RunRecordData;
     userMessage: UserMessageItem;
+    causalChain?: CausalChain;
     context: TContext;
-  }): Promise<ThreadItem | undefined> {
-    const { task, thread, run, userMessage, context } = input;
+  }): Promise<{ assistant?: ThreadItem; outputSummary?: string }> {
+    const { task, thread, run, userMessage, causalChain, context } = input;
     const runtimeConfig = withInvocationAiConnections(this.buildRuntimeConfig(task), context);
     const threadRef = this.threadRefFromTask(task);
     const assistantItem = await this.createAssistantMessage(thread, context);
@@ -207,7 +267,7 @@ export class TaskMaterializer<TContext = StoreContext> {
     if (!await this.markRunStarted(run, context)) {
       assistantItem.status = 'incomplete';
       await this.store.saveItem(threadRef, assistantItem, context);
-      return assistantItem;
+      return { assistant: assistantItem };
     }
 
     let fullText = '';
@@ -235,6 +295,7 @@ export class TaskMaterializer<TContext = StoreContext> {
           retrievedContext,
           config: runtimeConfig,
           authBindingId: task.authBinding?.id,
+          causalChain,
           context: context as StoreContext,
         })
       ) {
@@ -288,7 +349,7 @@ export class TaskMaterializer<TContext = StoreContext> {
           assistantItem.status = 'incomplete';
           assistantItem.content = [{ type: 'output_text', text: fullText }];
           await this.store.saveItem(threadRef, assistantItem, context);
-          return assistantItem;
+          return { assistant: assistantItem, outputSummary: fullText };
         }
 
         if (event.type === 'waiting_runner') {
@@ -301,7 +362,7 @@ export class TaskMaterializer<TContext = StoreContext> {
           assistantItem.status = 'incomplete';
           assistantItem.content = [{ type: 'output_text', text: fullText }];
           await this.store.saveItem(threadRef, assistantItem, context);
-          return assistantItem;
+          return { assistant: assistantItem, outputSummary: fullText };
         }
 
         runtimeError = event.message;
@@ -327,7 +388,7 @@ export class TaskMaterializer<TContext = StoreContext> {
     );
     assistantItem.status = run.status === RunStatus.COMPLETED ? 'completed' : 'incomplete';
     await this.store.saveItem(threadRef, assistantItem, context);
-    return assistantItem;
+    return { assistant: assistantItem, outputSummary: fullText };
   }
 
   private async retrieveRunContext(input: {
@@ -383,10 +444,14 @@ export class TaskMaterializer<TContext = StoreContext> {
       scheduledFor?: number;
       eventName?: string;
       payload?: Record<string, unknown>;
+      causalChain?: CausalChain;
     },
+    causalChain?: CausalChain,
   ): Promise<RunRecordData> {
     const now = nowTimestamp();
     const taskParentKey = this.resolveTaskThreadParentKey(task);
+    const taskMeta = task.metadata ?? {};
+    const { causalChain: _triggerCausalChain, ...persistedTrigger } = trigger;
     const run: RunRecordData = {
       id: generateRunResourceId({
         key: generateId('run'),
@@ -407,7 +472,23 @@ export class TaskMaterializer<TContext = StoreContext> {
         runtimeConfig: this.buildRuntimeConfig(task),
         authBinding: task.authBinding,
         authBindingId: task.authBinding?.id,
-        trigger,
+        trigger: persistedTrigger,
+        ...(typeof taskMeta.agentId === 'string' && taskMeta.agentId.trim().length > 0
+          ? { agentId: taskMeta.agentId.trim() }
+          : {}),
+        ...(taskMeta.agentRole === 'superagent' || taskMeta.agentRole === 'worker'
+          ? { agentRole: taskMeta.agentRole }
+          : {}),
+        ...(typeof taskMeta.parentTaskId === 'string' && taskMeta.parentTaskId.trim().length > 0
+          ? { parentTaskId: taskMeta.parentTaskId.trim() }
+          : {}),
+        ...(typeof taskMeta.parentRunId === 'string' && taskMeta.parentRunId.trim().length > 0
+          ? { parentRunId: taskMeta.parentRunId.trim() }
+          : {}),
+        ...(typeof taskMeta.notifyAgentId === 'string' && taskMeta.notifyAgentId.trim().length > 0
+          ? { notifyAgentId: taskMeta.notifyAgentId.trim() }
+          : {}),
+        ...(causalChain ? { causalChain } : {}),
       },
       createdAt: now,
       updatedAt: now,
@@ -598,13 +679,69 @@ export class TaskMaterializer<TContext = StoreContext> {
     return conversation;
   }
 
+  private resolveCausalChainForTrigger(
+    task: TaskRecordData,
+    trigger: {
+      payload?: Record<string, unknown>;
+      causalChain?: CausalChain;
+    },
+  ): CausalChain | undefined {
+    const taskChain = readCausalChain(task.metadata?.causalChain);
+    const incomingRaw = trigger.causalChain ?? trigger.payload?.causalChain;
+    const incomingChain = readCausalChain(incomingRaw);
+    const resolved = taskChain && incomingChain
+      ? preserveCausalChainAcrossMessage(taskChain, incomingChain, 'event')
+      : incomingChain ?? taskChain;
+
+    if (resolved && resolved.hopCount > resolved.maxHops) {
+      throw new CausalChainError(
+        'CAUSAL_CHAIN_MAX_HOPS_EXCEEDED',
+        `CausalChain hopCount (${resolved.hopCount}) exceeds maxHops (${resolved.maxHops}) for task ${task.id}`,
+        { chain: resolved },
+      );
+    }
+    return resolved;
+  }
+
+  private async emitRunFinishedIfTerminal(input: {
+    task: TaskRecordData;
+    run: RunRecordData;
+    outputSummary?: string;
+    error?: string;
+    context: TContext;
+  }): Promise<void> {
+    if (!isTerminalRunStatus(input.run.status)) {
+      return;
+    }
+    if (!this.onRunFinished && !this.executionBackend.emitRunFinished) {
+      return;
+    }
+    const event = buildRunFinishedEvent({
+      run: input.run,
+      status: input.run.status,
+      outputSummary: input.outputSummary,
+      error: input.error ?? input.run.error,
+      taskMetadata: input.task.metadata,
+      context: input.context as StoreContext,
+    });
+    if (this.onRunFinished) {
+      await this.onRunFinished(event, input.context);
+    }
+    if (this.executionBackend.emitRunFinished) {
+      await this.executionBackend.emitRunFinished(event, input.context as StoreContext);
+    }
+  }
+
   private buildRuntimeConfig(task: TaskRecordData): AgentRuntimeConfig {
     if (!isWorkspaceRef(task.workspace)) {
       throw new Error('Task workspace reference is required');
     }
+    const role = task.metadata?.agentRole;
+    const agentRole: AgentRole | undefined = role === 'superagent' || role === 'worker' ? role : undefined;
     return {
       workspace: task.workspace,
       runner: this.parseRunner(task.runner),
+      ...(agentRole ? { agentRole } : {}),
     };
   }
 

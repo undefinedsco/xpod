@@ -21,12 +21,16 @@ import {
   type RunnerProtocol,
   type RunnerType,
 } from './AgentRuntimeTypes';
-import type {
-  RunContextRetriever,
-  RunExecutionBackend,
-  RunExecutionInput,
-  RunRetrievedContext,
+import {
+  isTerminalRunStatus,
+  type RunContextRetriever,
+  type RunExecutionBackend,
+  type RunExecutionInput,
+  type RunFinishedCallback,
+  type RunRetrievedContext,
 } from './RunExecutionBackend';
+import { readCausalChain } from './CausalChain';
+import { buildRunFinishedEvent } from './RunFinishedEvent';
 import { RunStatus, XpodRunStepType as RunStepType } from './schema';
 import {
   canClaimRun,
@@ -48,6 +52,8 @@ export interface ManagedRunWorkerOptions<TContext = StoreContext> {
   leaseOwner?: string;
   leaseDurationSeconds?: number;
   contextRetriever?: RunContextRetriever<TContext>;
+  /** Optional controlled hook invoked once when a Run reaches a terminal status (completed/failed/cancelled). */
+  onRunFinished?: RunFinishedCallback<TContext>;
 }
 
 export interface ManagedRunExecutionResult {
@@ -82,6 +88,7 @@ export class ManagedRunWorker<TContext = StoreContext> {
   private readonly leaseOwner: string;
   private readonly leaseDurationSeconds: number;
   private readonly contextRetriever?: RunContextRetriever<TContext>;
+  private readonly onRunFinished?: RunFinishedCallback<TContext>;
 
   public constructor(options: ManagedRunWorkerOptions<TContext>) {
     this.store = options.store;
@@ -89,6 +96,7 @@ export class ManagedRunWorker<TContext = StoreContext> {
     this.leaseOwner = options.leaseOwner ?? `worker-${Math.random().toString(36).slice(2)}`;
     this.leaseDurationSeconds = options.leaseDurationSeconds ?? 300;
     this.contextRetriever = options.contextRetriever;
+    this.onRunFinished = options.onRunFinished;
   }
 
   public async executeRun(runId: string, context: TContext): Promise<ManagedRunExecutionResult> {
@@ -123,12 +131,14 @@ export class ManagedRunWorker<TContext = StoreContext> {
     });
 
     const cancellationMonitor = await monitorRunCancellation({ store: this.store, runId: run.id, context });
+    const causalChain = readCausalChain(run.metadata?.causalChain);
     const finishCancellation = async (): Promise<ManagedRunExecutionResult | undefined> => {
       const status = await this.checkCancellation(run, context);
       if (!status) return undefined;
       assistantItem.status = 'incomplete';
       assistantItem.content = [{ type: 'output_text', text: fullText }];
       await this.store.saveItem(threadRef, assistantItem, context);
+      await this.emitRunFinishedIfTerminal(run, context, fullText);
       return { runId, status };
     };
     try {
@@ -145,6 +155,7 @@ export class ManagedRunWorker<TContext = StoreContext> {
           retrievedContext,
           config: runtimeConfig,
           authBindingId: resolveRunAuthBindingId(run),
+          causalChain,
           context: context as StoreContext,
         })
       ) {
@@ -163,6 +174,7 @@ export class ManagedRunWorker<TContext = StoreContext> {
         if (event.type === 'auth_required' || event.type === 'tool_call' || event.type === 'waiting_runner') {
           const terminalStatus = await this.handleRuntimeControlEvent(event, run, assistantItem, threadRef, context, fullText);
           if (terminalStatus) {
+            await this.emitRunFinishedIfTerminal(run, context, fullText);
             return { runId, status: terminalStatus };
           }
           continue;
@@ -191,6 +203,7 @@ export class ManagedRunWorker<TContext = StoreContext> {
     assistantItem.status = run.status === RunStatus.COMPLETED ? 'completed' : 'incomplete';
     assistantItem.content = [{ type: 'output_text', text: fullText }];
     await this.store.saveItem(threadRef, assistantItem, context);
+    await this.emitRunFinishedIfTerminal(run, context, fullText);
     return { runId, status: run.status };
   }
 
@@ -233,6 +246,7 @@ export class ManagedRunWorker<TContext = StoreContext> {
         message: 'Run cancelled before start',
         data: { status: RunStatus.CANCELLED },
       });
+      await this.emitRunFinishedIfTerminal(run, context, undefined, 'Run cancelled before start');
       return false;
     }
     return true;
@@ -291,8 +305,28 @@ export class ManagedRunWorker<TContext = StoreContext> {
       retrievedContext,
       config: loaded.runtimeConfig,
       authBindingId: resolveRunAuthBindingId(loaded.run),
+      causalChain: readCausalChain(loaded.run.metadata?.causalChain),
       context: context as StoreContext,
     };
+  }
+
+  private async emitRunFinishedIfTerminal(
+    run: RunRecordData,
+    context: TContext,
+    outputSummary?: string,
+    error?: string,
+  ): Promise<void> {
+    if (!this.onRunFinished || !isTerminalRunStatus(run.status)) {
+      return;
+    }
+    const event = buildRunFinishedEvent({
+      run,
+      status: run.status,
+      outputSummary,
+      error: error ?? run.error,
+      context: context as StoreContext,
+    });
+    await this.onRunFinished(event, context);
   }
 
   private async loadRunInput(runId: string, context: TContext): Promise<LoadedRunInput<TContext>> {
