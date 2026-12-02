@@ -231,8 +231,41 @@ export function completeEmbeddedNotice(bytes:Buffer,declared:unknown):boolean {
 function actualOriginalTerm(name:string,bytes:Buffer,license:unknown):boolean {
  return /(?:^|\/)(?:licen[cs]e|copying|notice|copyright)(?:[._-]|$)/iu.test(name)||(/(?:^|\/)(?:readme)(?:[._-]|$)/iu.test(name)&&completeEmbeddedNotice(bytes,license));
 }
-function hasArchiveTerms(files:readonly {sourcePath:string}[],members:ReadonlyMap<string,Buffer>,license:unknown):boolean {
- return files.some(row=>{const bytes=members.get(row.sourcePath);return bytes!==undefined&&bytes.length>0&&actualOriginalTerm(row.sourcePath,bytes,license);});
+type NoticePackageManifest = {license?: unknown; licenses?: unknown; main?: unknown};
+
+/** Only complete two-clause grants in the leading comments of a bound JS entry
+ * can satisfy this legacy declaration. Keep the original file intact. */
+export function completeLegacyBsdEntryNotice(name:string,bytes:Buffer,manifest:NoticePackageManifest):boolean {
+ const {license,licenses,main}=manifest;
+ if(license!==undefined||!Array.isArray(licenses)||licenses.length!==1||licenses[0]?.type!=='FreeBSD')return false;
+ if(bytes.length>4*1024*1024)return false;
+ if(typeof main!=='string'||name!==main.replace(/^\.\//u,'')||!/^[a-z0-9_-]+\.js$/iu.test(name))return false;
+ const text=bytes.toString('utf8');
+ if(!Buffer.from(text).equals(bytes)||explicitLicenseConflicts(bytes,'BSD-2-Clause').length)return false;
+ const header=/^(?:\s*\/\*[\s\S]*?\*\/)+/u.exec(text.slice(0,8192))?.[0]??'';
+ const grants=[...header.matchAll(/\/\*([\s\S]*?)\*\//gu)].map(([,comment])=>
+  comment.replace(/^\s*\* ?/gmu,'').replace(/\s+/gu,' ').trim(),
+ ).filter(comment=>/^Copyright /u.test(comment));
+ if(grants.length!==1)return false;
+ const grant=/^Copyright (?:\(c\) )?\d{4} ([^.]{1,100})\.(?: All rights reserved\.)? (Redistribution .+)$/u.exec(grants[0]!);
+ if(!grant)return false;
+ const holder=grant[1]!.toUpperCase();
+ const terms=grant[2]!.toUpperCase()
+  .replace(/``AS IS''/u,'"AS IS"')
+  .replace(`PROVIDED BY ${holder} "AS IS"`,'PROVIDED BY <OWNER> "AS IS"')
+  .replace(`IN NO EVENT SHALL ${holder} OR CONTRIBUTORS`,'IN NO EVENT SHALL <OWNER> OR CONTRIBUTORS');
+ // Digest of the complete BSD-2-Clause wording after normalizing whitespace,
+ // case, historical quote syntax and both references to the declared owner.
+ return hash(Buffer.from(terms))==='2d2a294b52f8f2d327bcc4894581f9d6a3c577e4913f7451125d0cf8c39efc71';
+}
+
+function hasArchiveTerms(files:readonly {sourcePath:string}[],members:ReadonlyMap<string,Buffer>,manifest:NoticePackageManifest):boolean {
+ return files.some(({sourcePath})=>{
+  const bytes=members.get(sourcePath);
+  return bytes!==undefined&&bytes.length>0&&(
+   actualOriginalTerm(sourcePath,bytes,manifest.license)||completeLegacyBsdEntryNotice(sourcePath,bytes,manifest)
+  );
+ });
 }
 function originalMember(file:any,registry:ReadonlyMap<string,Buffer>,source?:ReturnType<typeof sourceProof>):Buffer|undefined {
  if(file.sourceOrigin===undefined||file.sourceOrigin==='registry')return registry.get(file.sourcePath);
@@ -244,8 +277,8 @@ function nativePayload(inspected:ReturnType<typeof inspectRegistryLegalArchive>)
  return Array.isArray(inspected.manifest.os) || Array.isArray(inspected.manifest.cpu) ||
   inspected.entries.some(row => row.type === 'file' && (row.path.endsWith('.node') || isNativeBinary(row.content)));
 }
-function supplementTerms(files:any[],registry:ReadonlyMap<string,Buffer>,license:unknown,source:ReturnType<typeof sourceProof>|undefined,native:boolean){
- const registryTerms=hasArchiveTerms(files.filter(row=>row.sourceOrigin!=='source-archive'),registry,license),sourceTerms=source&&hasArchiveTerms(files.filter(row=>row.sourceOrigin==='source-archive'),source.members,license);
+function supplementTerms(files:any[],registry:ReadonlyMap<string,Buffer>,manifest:NoticePackageManifest,source:ReturnType<typeof sourceProof>|undefined,native:boolean){
+ const registryTerms=hasArchiveTerms(files.filter(row=>row.sourceOrigin!=='source-archive'),registry,manifest),sourceTerms=source&&hasArchiveTerms(files.filter(row=>row.sourceOrigin==='source-archive'),source.members,manifest);
  if(!registryTerms&&!sourceTerms)throw new Error('Registry notice original terms member missing');
  return registryTerms||!!sourceTerms&&!native;
 }
@@ -313,7 +346,7 @@ export function attachPhysicalNotices(stage:string,supplementDirectories:string[
    const provenance:Record<string,string>={};
    for(const key of ['registryUrl','archiveUrl','archiveIntegrity','gitHead','noticeUrl','repositoryUrl','sourceCommit','sourceUrl','tag'] as const){const value=entry.provenance?.[key];if(value===undefined||value===null)continue;if(typeof value!=='string')throw new Error('Invalid notice provenance field');if(key.endsWith('Url')){const url=new URL(value);if(url.protocol!=='https:'||url.username||url.password)throw new Error('Unsafe original notice URL');}if(['gitHead','sourceCommit'].includes(key)&&!/^[a-f0-9]{40}$/u.test(value))throw new Error('Invalid notice commit');if(key==='archiveIntegrity'&&!/^sha512-[A-Za-z0-9+/]+={0,2}$/u.test(value))throw new Error('Invalid original registry integrity');provenance[key]=value;}
    if(!provenance.noticeUrl||(!provenance.gitHead&&!provenance.sourceCommit))throw new Error('Immutable original notice authority missing');
-   let archiveMembers:Map<string,Buffer>|undefined;let registryOriginals:unknown;let archiveLicense:unknown;let source:ReturnType<typeof sourceProof>|undefined;let sourceOriginals:unknown;let native=false;
+   let archiveMembers:Map<string,Buffer>|undefined;let registryOriginals:unknown;let archiveManifest:NoticePackageManifest={};let source:ReturnType<typeof sourceProof>|undefined;let sourceOriginals:unknown;let native=false;
    let nativeHistory:RetainedNativeHistory|undefined;
    if(lock){
     countRetainedNoticeArchive(budget);
@@ -325,7 +358,7 @@ export function attachPhysicalNotices(stage:string,supplementDirectories:string[
     const signed=signedSourceMetadata(entry.sourceOriginals,metadata,archive,integrity,readRef,budget,stage);
     const inspected=registryMembers(entry.name,entry.version,provenance,signed.metadata,archive,integrity,Math.min(REGISTRY_LEGAL_ORIGINAL_LIMITS.packageExpandedBytes,MAX_RETAINED_NOTICE_EXPANDED_BYTES-budget.expanded));
     if(signed.attestation)sourceIdentity(entry.sourceOriginals,Buffer.from(JSON.stringify({...inspected.manifest,gitHead:entry.sourceOriginals.commit})));
-    budget.expanded+=inspected.expandedBytes;registryOriginals={archive:retain(archive),metadata:retain(metadata)};archiveLicense=inspected.manifest.license;native=nativePayload(inspected);
+    budget.expanded+=inspected.expandedBytes;registryOriginals={archive:retain(archive),metadata:retain(metadata)};archiveManifest=inspected.manifest;native=nativePayload(inspected);
     if (entry.sourceOriginals) {
      const original = entry.sourceOriginals;
      const attestation = signed.attestation;
@@ -354,7 +387,7 @@ export function attachPhysicalNotices(stage:string,supplementDirectories:string[
     }
    }
    const files=entry.files.map((file:{sourcePath:string;object:string;sha256:string;sourceOrigin?:string})=>{if(typeof file.sourcePath!=='string'||!file.sourcePath||typeof file.sha256!=='string'||!/^[a-f0-9]{64}$/u.test(file.sha256)||file.object!=='objects/'+file.sha256+'.txt')throw new Error('Invalid notice original object binding');const bytes=lock?boundedOriginal(directory,file.object,4*1024**2):readFileSync(safeFile(directory,file.object));if(hash(bytes)!==file.sha256||!bytes.length)throw new Error('Notice original hash mismatch');if(archiveMembers){const member=originalMember(file,archiveMembers,source);if(!member||!member.equals(bytes))throw new Error('Notice archive member differs');}objects.set(file.sha256,bytes);return {sourcePath:file.sourcePath,object:file.object,sha256:file.sha256,bytes:bytes.length,...(file.sourceOrigin?{sourceOrigin:file.sourceOrigin}:{})};});
-   const originalTermsLocated=archiveMembers?supplementTerms(files,archiveMembers,archiveLicense,source,native):true;
+   const originalTermsLocated=archiveMembers?supplementTerms(files,archiveMembers,archiveManifest,source,native):true;
    if (sourceSets && (!originalTermsLocated || !archiveMembers || !sourceSets.has(publisherFileSet(archiveMembers)))) {
     throw new Error('Sourcekit notice does not match an exact publisher payload');
    }
@@ -408,8 +441,8 @@ export function verifyPhysicalNotices(stage:string, requireComplete=false, expec
    if(requireComplete&&!lock)throw new Error('Strict notice completeness requires retained registry originals');
    if (supplement.sourceOriginals?.archiveFormat !== undefined && !lock) throw new Error('Notice Git object proof requires retained registry originals');
    if(supplement.nativeHistory!==undefined&&!lock)throw new Error('Native notice history requires retained registry originals');
-   let members:Map<string,Buffer>|undefined;let archiveLicense:unknown;let source:ReturnType<typeof sourceProof>|undefined;let native=false;
-   if(lock){countRetainedNoticeArchive(budget);const integrity=lock.get(key);if(!integrity)throw new Error('Notice archive lock identity missing');const archive=readRetained(supplement.registryOriginals?.archive,REGISTRY_LEGAL_ORIGINAL_LIMITS.packagePackedBytes),metadata=readRetained(supplement.registryOriginals?.metadata,REGISTRY_LEGAL_ORIGINAL_LIMITS.metadataBytes);budget.packed+=archive.length;if(budget.packed>REGISTRY_LEGAL_ORIGINAL_LIMITS.groupPackedBytes)throw new Error('Notice aggregate archive byte budget');const signed=signedSourceMetadata(supplement.sourceOriginals,metadata,archive,integrity,readRetained,budget,stage);const inspected=registryMembers(entry.name,entry.version,provenance,signed.metadata,archive,integrity,Math.min(REGISTRY_LEGAL_ORIGINAL_LIMITS.packageExpandedBytes,MAX_RETAINED_NOTICE_EXPANDED_BYTES-budget.expanded));if(signed.attestation)sourceIdentity(supplement.sourceOriginals,Buffer.from(JSON.stringify({...inspected.manifest,gitHead:supplement.sourceOriginals.commit})));archiveLicense=inspected.manifest.license;native=nativePayload(inspected);budget.expanded+=inspected.expandedBytes;if(supplement.sourceOriginals)source=sourceProof(supplement.sourceOriginals,signed.metadata,readRetained,budget,signed.attestation?.policy);members=new Map();for(const row of inspected.entries){if(row.type!=='file')continue;members.set(row.path.slice(8),Buffer.from(row.content));}
+   let members:Map<string,Buffer>|undefined;let archiveManifest:NoticePackageManifest={};let source:ReturnType<typeof sourceProof>|undefined;let native=false;
+   if(lock){countRetainedNoticeArchive(budget);const integrity=lock.get(key);if(!integrity)throw new Error('Notice archive lock identity missing');const archive=readRetained(supplement.registryOriginals?.archive,REGISTRY_LEGAL_ORIGINAL_LIMITS.packagePackedBytes),metadata=readRetained(supplement.registryOriginals?.metadata,REGISTRY_LEGAL_ORIGINAL_LIMITS.metadataBytes);budget.packed+=archive.length;if(budget.packed>REGISTRY_LEGAL_ORIGINAL_LIMITS.groupPackedBytes)throw new Error('Notice aggregate archive byte budget');const signed=signedSourceMetadata(supplement.sourceOriginals,metadata,archive,integrity,readRetained,budget,stage);const inspected=registryMembers(entry.name,entry.version,provenance,signed.metadata,archive,integrity,Math.min(REGISTRY_LEGAL_ORIGINAL_LIMITS.packageExpandedBytes,MAX_RETAINED_NOTICE_EXPANDED_BYTES-budget.expanded));if(signed.attestation)sourceIdentity(supplement.sourceOriginals,Buffer.from(JSON.stringify({...inspected.manifest,gitHead:supplement.sourceOriginals.commit})));archiveManifest=inspected.manifest;native=nativePayload(inspected);budget.expanded+=inspected.expandedBytes;if(supplement.sourceOriginals)source=sourceProof(supplement.sourceOriginals,signed.metadata,readRetained,budget,signed.attestation?.policy);members=new Map();for(const row of inspected.entries){if(row.type!=='file')continue;members.set(row.path.slice(8),Buffer.from(row.content));}
     if (supplement.nativeHistory !== undefined) {
      const history = supplement.nativeHistory;
      const historical = verifyHistoricalNativeTerms(history.archive, readRetained, budget,
@@ -420,7 +453,7 @@ export function verifyPhysicalNotices(stage:string, requireComplete=false, expec
      }
     }
    }
-   const located=members?supplementTerms(supplement.files,members,archiveLicense,source,native):false;
+   const located=members?supplementTerms(supplement.files,members,archiveManifest,source,native):false;
    if(members&&(supplement.originalTermsLocated!==located||Boolean(supplement.nativeContentsTermsPending)!==!located))throw new Error('Notice original terms coverage scope differs');
    for(const row of supplement.files){if(!/^[a-f0-9]{64}$/u.test(row.sha256)||row.object!=='objects/'+row.sha256+'.txt'||typeof row.sourcePath!=='string'||!row.sourcePath)throw new Error('Invalid original notice object');const bytes=lock||requireComplete?boundedOriginal(stage,'provenance/terms/'+row.object,4*1024**2):readFileSync(safeFile(stage,'provenance/terms/'+row.object));if(!bytes.length||bytes.length!==row.bytes||hash(bytes)!==row.sha256)throw new Error('Actual original notice object drift');if(members&&!originalMember(row,members,source)?.equals(bytes))throw new Error('Notice archive member differs');}
    const fingerprint = (sourceSets || expectedRegistryLock) && members && located ? publisherFileSet(members) : undefined;

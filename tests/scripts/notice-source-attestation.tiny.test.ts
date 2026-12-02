@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { attachPhysicalNotices, standardWebhooksNoticeMembers, verifyPhysicalNotices } from '../../scripts/lib/physical-module-notices';
+import { attachPhysicalNotices, completeLegacyBsdEntryNotice, standardWebhooksNoticeMembers, verifyPhysicalNotices } from '../../scripts/lib/physical-module-notices';
 import { tar } from './candidate-service-image-output.fixture';
 import {noticeAttestationBundle,noticeAttestationPolicy,verifyNoticeSourceAttestation,noticeVerifiedStatementMatches,reviewedNoticeVerifierPlan} from '../../scripts/lib/notice-source-attestation';
 import {
@@ -257,4 +257,26 @@ test('Pi TUI historical terms require all compact release members and the origin
   }
   const changedPublisher = new Map(publisher).set(prebuilds[0]!, Buffer.from('unverified binary'));
   expect(() => verify(changedPublisher, release.members)).toThrow('publisher member differs');
+});
+
+test('recognizes the original legacy BSD grant only in the declared JavaScript entry header', () => {
+ const supplements = path.resolve(import.meta.dir, '../../packages/xpod-api/notice-supplements');
+ const read = (name: string) => readFileSync(path.join(supplements, name));
+ const entry = JSON.parse(read('index.json').toString()).entries
+  .find((row: { name: string }) => row.name === 'negotiate');
+ const publisher = inspectRegistryLegalArchive({
+  name: entry.name, version: entry.version, integrity: entry.provenance.archiveIntegrity,
+ }, read(entry.registryOriginals.metadata.path), read(entry.registryOriginals.archive.path));
+ const grantFile = entry.files.find((row: { sourceOrigin: string }) => row.sourceOrigin === 'registry');
+ const original = read(grantFile.object);
+ const shipped = publisher.entries.find(row => row.path === 'package/' + grantFile.sourcePath);
+ expect(original.equals(Buffer.from(shipped.content))).toBe(true);
+ const verify = (bytes: Buffer) => completeLegacyBsdEntryNotice(grantFile.sourcePath, bytes, publisher.manifest);
+ expect(verify(original)).toBe(true);
+ expect(verify(Buffer.from(original.toString().replace('must retain', 'may retain')))).toBe(false);
+ expect(verify(Buffer.from(original.toString().replace('IN NO EVENT', 'IN SOME CASES')))).toBe(false);
+ expect(verify(Buffer.concat([Buffer.from('/* SPDX-License-Identifier: MIT */\n'), original]))).toBe(false);
+ expect(verify(Buffer.concat([Buffer.from('void 0;\n'), original]))).toBe(false);
+ expect(completeLegacyBsdEntryNotice('README.md', original, publisher.manifest)).toBe(false);
+ expect(completeLegacyBsdEntryNotice(grantFile.sourcePath, original, {...publisher.manifest, license: 'MIT'})).toBe(false);
 });

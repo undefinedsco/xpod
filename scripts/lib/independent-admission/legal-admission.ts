@@ -110,10 +110,15 @@ export function verifyApacheGrantText(original: Buffer, standard: Buffer, declar
   return normative(actual.slice(0, at)) === normative(template.slice(0, end))
     && (!tail || tail === normalize(template.slice(end + marker.length)));
 }
-/** Only explicit declarations are interpreted. This adapter supports the exact
- * MIT grant, so every other SPDX expression or explicit license override stays
- * pending; it does not guess permissions from ordinary prose/comments. */
-export function explicitLicenseConflicts(bytes: Buffer, allowed: 'MIT' | 'Apache-2.0' | 'ISC' = 'MIT'): string[] {
+const explicitGrantNames = {
+  MIT: /^(?:the )?MIT(?: License)?\.?$/u,
+  ISC: /^(?:the )?ISC(?: License)?\.?$/u,
+  'Apache-2.0': /^(?:the )?Apache License,? Version 2\.0(?: \(the "License"\))?[.;]?$/u,
+  'BSD-2-Clause': /^(?:the )?BSD-2-Clause(?: License)?\.?$/u,
+};
+
+/** Flags explicit SPDX or named declarations outside the selected grant. */
+export function explicitLicenseConflicts(bytes: Buffer, allowed: keyof typeof explicitGrantNames = 'MIT'): string[] {
   const text = bytes.toString('utf8');
   const declarations: string[] = [];
   for (const match of text.matchAll(/SPDX-License-Identifier:[ \t]*([^\r\n]+)/gu)) {
@@ -128,7 +133,7 @@ export function explicitLicenseConflicts(bytes: Buffer, allowed: 'MIT' | 'Apache
   }
   for (const match of text.matchAll(/^[ \t]*(?:(?:\/\/|#|\*|<!--)[ \t]*)?(?:Licensed (?:under|on the terms of)|License:|Licensing:)[ \t]+([^\r\n]+)/gmu)) {
     const declaration = match[1]!.replace(/[ \t]*(?:\*\/|-->)[ \t]*$/u, '').trim();
-    if (!(allowed === 'MIT' ? /^(?:the )?MIT(?: License)?\.?$/u.test(declaration) : allowed === 'ISC' ? /^(?:the )?ISC(?: License)?\.?$/u.test(declaration) : /^(?:the )?Apache License,? Version 2\.0(?: \(the "License"\))?[.;]?$/u.test(declaration))) declarations.push('Explicit license declaration requires another grant adapter: ' + declaration);
+    if (!explicitGrantNames[allowed].test(declaration)) declarations.push('Explicit license declaration requires another grant adapter: ' + declaration);
   }
   return [...new Set(declarations)].map(message => allowed === 'MIT' ? message : message.replace('another grant adapter', 'a grant outside ' + allowed + ' scope'));
 }

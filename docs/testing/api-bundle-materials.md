@@ -128,6 +128,12 @@ API 模块发布的 `check` 和 `publish` 共用同一生产器和仓库内补�
 
 `module-release.yml` 的 API `check` 模式保留包清单的私有状态，允许执行包检查和安装。GitHub 的四平台检查共用同次运行、同一提交构建的 CLI 和 client。正式发布仍从公开 npm 取锁定版本。查询此候选的 CLI `0.1.0-preview.4` 返回 404，client `0.1.0-preview.2` 返回 200。发布仍要求正式准入。此 macOS 预览仍列出 11 项缺失的运行依赖条款原件，当前提交的四平台正式准入和 npm 发布回读仍待验证。
 
+### 旧版运行依赖的原始条款
+
+`negotiate@1.0.1` 的锁定 npm 包和发布源码提交 `5f9490076026a88a5b5420f69862f238f983531e` 均含完整 BSD 两条款文件头。发布包、源码归档和 macOS arm64 预览包中的 `negotiate.js` 字节一致，SHA-256 为 `aeb5ab8b7942d769681b559bb1271cea5673089484e1eecd4d6329c6b1742818`。校验器要求包清单的旧版 FreeBSD 声明、JS 入口文件和完整文件头同时匹配。补件保留整个原始文件，并校验其与两份上游归档中的成员一致。源码库存中该包的完整文件集摘要也与 npm 发行物一致。用相同冻结锁在 `f976a65fb` 的 macOS arm64 预览 stage 副本重放和复验后，缺失的运行侧条款从 11 项降至 10 项。此记录为原件收集，正式准入仍待完成。[发布源码](https://github.com/RubenVerborgh/negotiate-js/tree/5f9490076026a88a5b5420f69862f238f983531e)
+
+并行核对的 `asyncjoin@1.2.4` 和 `sparqlalgebrajs@4.3.8/5.0.2` 在各自发布源码提交和 npm 归档中均未找到完整条款，现存包清单仅声明 MIT。保留为缺件。[asyncjoin 发布源码](https://github.com/comunica/asyncjoin/tree/46721bc5fbe3e71bd264bf8df8a0884322243650) · [SPARQLAlgebra.js 4.3.8 发布源码](https://github.com/jvherweg/SPARQLAlgebra.js/tree/3b7d4cb389ba804f1d85d46ab9fda0053fb440f6) · [SPARQLAlgebra.js 5.0.2 发布源码](https://github.com/jvherweg/SPARQLAlgebra.js/tree/92b1f000c393b826cb37a883f1a295bf41e84324)
+
 ### Pi 1.7 四平台 API 预览
 
 四个 `0.0.0-pi17-validation.31` 私有 API 归档从源码树 `ab2a3d7abe6f2531430e8ee8399fdd36b4ccfa15` 分别生成。不同平台的本地验证提交各自写入包内。两种运行时均通过安装和健康检查，原归档的清单成员逐字节检查，并与包内记录核对了权限和大小。

@@ -847,6 +847,55 @@
           "sha256": "51f66d15aeba730840f82093820e33a61047c61ce208a37e9aa537ced33a5917"
         }
       }
+    },
+    {
+      "name": "negotiate",
+      "version": "1.0.1",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/negotiate/1.0.1",
+        "archiveUrl": "https://registry.npmjs.org/negotiate/-/negotiate-1.0.1.tgz",
+        "archiveIntegrity": "sha512-KBCIM4dAIT9j/pSXLHHQbZG74NmKNXTtxU2zHN0HG6uzzuFE01m1UdGoUmVHmACiBuCAOL7KwfqSW1oUQBj/vg==",
+        "gitHead": "5f9490076026a88a5b5420f69862f238f983531e",
+        "repositoryUrl": "https://github.com/RubenVerborgh/negotiate-js",
+        "noticeUrl": "https://raw.githubusercontent.com/RubenVerborgh/negotiate-js/5f9490076026a88a5b5420f69862f238f983531e/negotiate.js"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/negotiate-1.0.1.tgz",
+          "sha256": "a60ad0172baf580943d78e33cdcc6cfa0613bd94eccd0fb0a963792049fc8180",
+          "bytes": 16797
+        },
+        "metadata": {
+          "path": "originals/negotiate-1.0.1.json",
+          "sha256": "26544c6d974024f2d0450bcb9bc9047b0cb218b68f1e449df2aa6d2257b3afc1",
+          "bytes": 1347
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/RubenVerborgh/negotiate-js",
+        "commit": "5f9490076026a88a5b5420f69862f238f983531e",
+        "url": "https://codeload.github.com/RubenVerborgh/negotiate-js/tar.gz/5f9490076026a88a5b5420f69862f238f983531e",
+        "packageDirectory": "",
+        "archive": {
+          "path": "originals/negotiate-1.0.1-source.tar.gz",
+          "sha256": "5f4944d9c4653da3fab3de8ab8aa4713939a40cbccaf5837ac43ad761d997c01",
+          "bytes": 17028
+        }
+      },
+      "files": [
+        {
+          "sourcePath": "negotiate.js",
+          "sourceOrigin": "registry",
+          "object": "objects/aeb5ab8b7942d769681b559bb1271cea5673089484e1eecd4d6329c6b1742818.txt",
+          "sha256": "aeb5ab8b7942d769681b559bb1271cea5673089484e1eecd4d6329c6b1742818"
+        },
+        {
+          "sourcePath": "negotiate.js",
+          "sourceOrigin": "source-archive",
+          "object": "objects/aeb5ab8b7942d769681b559bb1271cea5673089484e1eecd4d6329c6b1742818.txt",
+          "sha256": "aeb5ab8b7942d769681b559bb1271cea5673089484e1eecd4d6329c6b1742818"
+        }
+      ]
     }
   ]
 }
