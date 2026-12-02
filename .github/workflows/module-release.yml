@@ -147,7 +147,7 @@ jobs:
           bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.21.1
+          node-version: 24
       - name: Produce the API platform package
         run: |
           set -euo pipefail
@@ -283,7 +283,7 @@ jobs:
           bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.21.1
+          node-version: 24
       - run: bun install --frozen-lockfile
       - uses: actions/download-artifact@v4
         with:

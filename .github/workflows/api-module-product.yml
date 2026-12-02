@@ -59,7 +59,7 @@ jobs:
           bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.21.1
+          node-version: 24
       - name: Produce the actual API preview once
         env:
           GH_TOKEN: ${{ github.token }}
