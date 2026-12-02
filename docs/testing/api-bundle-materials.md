@@ -100,6 +100,16 @@ macOS arm64 的 `.24` 预览解包为 384.26 MiB，其中 Codex ACP 的入口和
 
 已全量安装的工作树曾在过滤安装后留下旧的嵌套 TypeScript 副本。两个 6.0.3 副本的文件内容相同，但 `bin/tsc` 和 `bin/tsserver` 分别为 0700 与 0755，实际 peer 校验按原有规则拒绝。过滤安装现在先清理根目录与已选工作区的依赖树，再按原冻结锁安装。
 
+### 84cca08e4 的原始条款补件
+
+已从 macOS arm64 原始归档（SHA-256 `2e9e17b69c87addd73a57fcb037d8136fb9871dc7d02ee6a229f7852db84344a`）读回源码和运行侧清单。源码有 66 项缺完整原始条款，运行侧库存另记录 24 项缺具名文件。两份库存采用各自的成员口径。
+
+`packages/xpod-api/notice-supplements` 保留 `type-fest@2.19.0` 的 npm 元数据、发行包、精确发布提交的归档及 MIT 和 CC0 两份原始条款。用同一 `bun.lock` 在原 stage 的隔离副本中生成 notice 并读回复验，完整文件库存与实包对应。该快照的待补源码项余 65。[type-fest 发布源码](https://github.com/sindresorhus/type-fest/tree/d07df21f8b79e35ad8411cb9ceb8b5cb8f40f9d4)
+
+`standardwebhooks@1.3.0` 的 npm 包声明 MIT。精确发布提交的仓库根 LICENSE 是 Apache-2.0，MIT 原件位于 `libraries/LICENSE`，且源码中的 JavaScript 包清单也声明 MIT。npm 元数据未声明包目录，现有校验器无法将该子目录的条款绑定到 npm 包，因此这项继续待补。[Standard Webhooks 发布源码](https://github.com/standard-webhooks/standard-webhooks/tree/daee8284cfe9d4e435ec16e3e68a8f30084d6aaf)
+
+`@undefineds.co/models` 0.2.60 和 0.2.64 的发布元数据均缺 `license` 和 `gitHead`，对应源码标签的根目录未找到具名条款。两项在实包中的源码库存均无完整条款。需要 Models 发布方提供适用于这些发行物的原件与来源绑定。[Models v0.2.60](https://github.com/undefinedsco/models/tree/v0.2.60) · [Models v0.2.64](https://github.com/undefinedsco/models/tree/v0.2.64)
+
 ### Pi 1.7 四平台 API 预览
 
 四个 `0.0.0-pi17-validation.31` 私有 API 归档从源码树 `ab2a3d7abe6f2531430e8ee8399fdd36b4ccfa15` 分别生成。不同平台的本地验证提交各自写入包内。两种运行时均通过安装和健康检查，原归档的清单成员逐字节检查，并与包内记录核对了权限和大小。

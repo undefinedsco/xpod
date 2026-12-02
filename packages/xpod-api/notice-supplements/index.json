@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "name": "type-fest",
+      "version": "2.19.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/type-fest/2.19.0",
+        "archiveUrl": "https://registry.npmjs.org/type-fest/-/type-fest-2.19.0.tgz",
+        "archiveIntegrity": "sha512-RAH822pAdBgcNMAfWnCBU3CFZcfZ/i1eZjwFU/dsLKumyuuP3niueg2UAukXYF0E2AAoc82ZSSf9J0WQBinzHA==",
+        "gitHead": "d07df21f8b79e35ad8411cb9ceb8b5cb8f40f9d4",
+        "repositoryUrl": "https://github.com/sindresorhus/type-fest",
+        "noticeUrl": "https://raw.githubusercontent.com/sindresorhus/type-fest/d07df21f8b79e35ad8411cb9ceb8b5cb8f40f9d4/license-cc0"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/type-fest-2.19.0.tgz",
+          "sha256": "5d84c39cfa01071c543b53cab37ac228733c3e22180d0a6eba25b74d359f41ab",
+          "bytes": 61064
+        },
+        "metadata": {
+          "path": "originals/type-fest-2.19.0.json",
+          "sha256": "baa7ab5b2f3b69291c28a826cb28c9f095fc315604af5b9659d7436ab96f2bd8",
+          "bytes": 2975
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/sindresorhus/type-fest",
+        "commit": "d07df21f8b79e35ad8411cb9ceb8b5cb8f40f9d4",
+        "url": "https://codeload.github.com/sindresorhus/type-fest/tar.gz/d07df21f8b79e35ad8411cb9ceb8b5cb8f40f9d4",
+        "packageDirectory": "",
+        "archive": {
+          "path": "originals/type-fest-2.19.0-source.tar.gz",
+          "sha256": "bd401e1fb03276100b3ba6a4379fa47407e09ec97cdd818fe484ebcdc8f9ff0c",
+          "bytes": 1007809
+        }
+      },
+      "files": [
+        {
+          "sourcePath": "license-cc0",
+          "object": "objects/a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499.txt",
+          "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+          "sourceOrigin": "source-archive"
+        },
+        {
+          "sourcePath": "license-mit",
+          "object": "objects/5c932d88256b4ab958f64a856fa48e8bd1f55bc1d96b8149c65689e0c61789d3.txt",
+          "sha256": "5c932d88256b4ab958f64a856fa48e8bd1f55bc1d96b8149c65689e0c61789d3",
+          "sourceOrigin": "source-archive"
+        }
+      ]
+    }
+  ]
+}
