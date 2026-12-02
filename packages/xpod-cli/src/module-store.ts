@@ -6,7 +6,7 @@ import path from 'node:path';
 import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { t as listTar, x as extractTar } from 'tar';
 import { CliCommandError } from './lib/output';
-import { MODULE_API_VERSION, moduleDefinition, modulePackageName, moduleTarget, type ModuleId } from './module-catalog';
+import { MODULE_API_VERSION, MODULE_PAYLOAD_PATH, moduleDefinition, modulePackageName, moduleTarget, type ModuleId } from './module-catalog';
 import { createModuleInstallDiagnostics, type ModuleInstallDiagnosticObserver } from './module-install-diagnostics';
 import { checkInventoryFiles } from './module-inventory-workers';
 import { withModuleOwnedLock } from './module-owned-lock';
@@ -20,6 +20,35 @@ const VERSION = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?$/;
 const safePath = (name: unknown): name is string => typeof name === 'string' && name.length > 0 && !name.includes('\\') && !path.isAbsolute(name)
   && name.split('/').every(part => part && part !== '.' && part !== '..');
 const error = (code: string, message: string) => new CliCommandError(code, message);
+/** Bounds shared by the registry archive and its inner payload. */
+const ARCHIVE_ENTRY_LIMIT = 50_000;
+const ARCHIVE_EXPANDED_LIMIT = 2 * 1024 * 1024 * 1024;
+async function archiveMembersSafe(file: string, accept: (name: string) => boolean): Promise<boolean> {
+  let expanded = 0; let entries = 0; let safe = true;
+  await listTar({ file, strict: true, onReadEntry: entry => {
+    const name = entry.path.replace(/\/$/, '');
+    if (!safePath(name) || !accept(name) || !['File', 'Directory'].includes(entry.type)
+      || ++entries > ARCHIVE_ENTRY_LIMIT || (expanded += entry.size) > ARCHIVE_EXPANDED_LIMIT) safe = false;
+  } });
+  return safe;
+}
+/**
+ * npm refuses uploads of tens of thousands of files, so a registry copy may hold
+ * its files in one inner archive. Restore the published layout before any check;
+ * the unchanged inventory verification then binds every restored file.
+ */
+async function expandPayload(packageDirectory: string): Promise<void> {
+  const payload = (JSON.parse(await readFile(path.join(packageDirectory, 'package.json'), 'utf8')).xpodModule as ModuleManifest | undefined)?.payload;
+  if (payload === undefined) return;
+  if (!payload || payload.path !== MODULE_PAYLOAD_PATH || !/^[a-f0-9]{64}$/.test(payload.sha256) || !Number.isSafeInteger(payload.size) || payload.size <= 0) {
+    throw error('module_payload_invalid', 'Module payload declaration is invalid.');
+  }
+  const archive = path.join(packageDirectory, payload.path); const stat = await lstat(archive);
+  if (!stat.isFile() || stat.size !== payload.size || await fileDigest(archive) !== payload.sha256) throw error('module_payload_invalid', 'Module payload does not match its manifest.');
+  if (!await archiveMembersSafe(archive, name => name !== 'package.json' && name !== payload.path)) throw error('module_archive_invalid', 'Module archive has unsafe or unsupported members.');
+  extractTar({ file: archive, cwd: packageDirectory, strict: true, keep: true, noChmod: false, noMtime: true, sync: true });
+  await rm(archive);
+}
 async function fileDigest(filename: string): Promise<string> {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(filename)) hash.update(chunk);
@@ -28,6 +57,8 @@ async function fileDigest(filename: string): Promise<string> {
 export interface ModuleManifest {
   schemaVersion: 1; id: ModuleId; cliApiVersion: number; platform: string; arch: string; entry: string;
   files: { path: string; sha256: string; size: number; mode: number }[];
+  /** Present only on registry copies whose files travel in one inner archive. */
+  payload?: { path: string; sha256: string; size: number };
 }
 export interface InstalledModule {
   id: ModuleId; package: string; version: string;
@@ -195,18 +226,13 @@ export class ModuleStore {
           if (expected.length !== digest.length || !timingSafeEqual(digest, expected)) throw error('module_integrity_failed', 'Module archive integrity check failed.');
         });
         await diagnostics.run('archive-scan', async () => {
-          let expanded = 0; let entries = 0; let invalidArchive = false;
-          await listTar({ file: tarball, strict: true, onReadEntry: entry => {
-            const name = entry.path.replace(/\/$/, '');
-            if (!safePath(name) || name.split('/')[0] !== 'package' || !['File', 'Directory'].includes(entry.type)
-              || ++entries > 50_000 || (expanded += entry.size) > 2 * 1024 * 1024 * 1024) invalidArchive = true;
-          } });
-          if (invalidArchive) throw error('module_archive_invalid', 'Module archive has unsafe or unsupported members.');
+          if (!await archiveMembersSafe(tarball, name => name.split('/')[0] === 'package')) throw error('module_archive_invalid', 'Module archive has unsafe or unsupported members.');
         });
         // Installation precedes service startup. The public synchronous extractor
         // uses bounded reads and closes every write before returning or throwing.
         await diagnostics.run('archive-extract', () => extractTar({ file: tarball, cwd: stage, strict: true, noChmod: false, noMtime: true, sync: true }));
         await rm(tarball);
+        await diagnostics.run('payload-extract', () => expandPayload(path.join(stage, 'package')));
         const row = await diagnostics.run('manifest-modes', async () => {
           const source = await readFile(path.join(stage, 'package/package.json'));
           const row: InstalledModule = { id: definition.id, package: packageName, version: metadata.version, integrity: metadata.dist.integrity,

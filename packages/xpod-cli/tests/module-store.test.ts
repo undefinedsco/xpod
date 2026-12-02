@@ -15,7 +15,8 @@ const roots: string[] = [];
 const coreSource = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src');
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 async function fixture(options: { version?: string; api?: number; link?: boolean; drift?: boolean; wrongPlatform?: boolean; source?: string;
-  inventoryCase?: 'many' | 'late-tamper' | 'duplicate' | 'extra'; archiveMtime?: Date; blockedParent?: boolean; beforeArchive?: (storeRoot: string) => Promise<void> } = {}) {
+  inventoryCase?: 'many' | 'late-tamper' | 'duplicate' | 'extra'; archiveMtime?: Date; blockedParent?: boolean; beforeArchive?: (storeRoot: string) => Promise<void>;
+  payload?: 'valid' | 'digest' | 'manifest' | 'traversal' | 'unbound' } = {}) {
   const base = path.resolve('.test-data/cli-modules'); await mkdir(base, { recursive: true });
   const root = await mkdtemp(path.join(base, 'case-')); roots.push(root);
   const packageRoot = path.join(root, 'input/package'); await mkdir(path.join(packageRoot, 'dist'), { recursive: true });
@@ -34,6 +35,7 @@ async function fixture(options: { version?: string; api?: number; link?: boolean
     if (options.inventoryCase === 'duplicate') manifest.files.push({ ...manifest.files[12] });
     if (options.inventoryCase === 'extra') await writeFile(path.join(packageRoot, 'dist/undeclared.txt'), 'unbound');
   }
+  if (options.payload) await toPayloadForm(packageRoot, manifest, options.payload);
   await writeFile(path.join(packageRoot, 'package.json'), JSON.stringify({ name: '@undefineds.co/xpod-afs-darwin-arm64', version, xpodModule: manifest,
     scripts: { postinstall: 'exit 99' } }));
   if (options.link) await symlink('/etc/passwd', path.join(packageRoot, 'escape'));
@@ -56,6 +58,27 @@ async function fixture(options: { version?: string; api?: number; link?: boolean
   }) as typeof fetch;
   const store = new ModuleStore({ root: path.join(root, 'store'), platform: 'darwin', arch: 'arm64', fetch: request });
   return { root, store, tarball, integrity, get downloads() { return downloads; }, corrupt: () => { corrupt = true; }, deny: () => { denied = true; } };
+}
+
+/** Move every file into the registry payload archive, optionally hostile, the way module-release publishes it. */
+async function toPayloadForm(packageRoot: string, manifest: ModuleManifest, kind: 'valid' | 'digest' | 'manifest' | 'traversal' | 'unbound') {
+  const archive = path.join(packageRoot, 'payload.tar');
+  if (kind === 'valid' || kind === 'digest') await packTar({ file: archive, cwd: packageRoot, portable: true }, manifest.files.map(file => file.path));
+  else {
+    const extra: [string, string] = kind === 'manifest' ? ['package.json', '{}'] : kind === 'traversal' ? ['../escape.txt', 'escaped'] : ['dist/unbound.txt', 'unbound'];
+    const members: [string, Buffer][] = [...await Promise.all(manifest.files.map(async file => [file.path, await readFile(path.join(packageRoot, file.path))] as [string, Buffer])),
+      [extra[0], Buffer.from(extra[1])]];
+    const chunks: Buffer[] = [];
+    for (const [name, body] of members) {
+      const header = new Header({ path: name, type: 'File', mode: 0o644, size: body.length }); header.encode();
+      chunks.push(header.block!, body, Buffer.alloc((512 - body.length % 512) % 512));
+    }
+    chunks.push(Buffer.alloc(1024)); await writeFile(archive, Buffer.concat(chunks));
+  }
+  const bytes = await readFile(archive);
+  manifest.payload = { path: 'payload.tar', sha256: createHash('sha256').update(kind === 'digest' ? 'other' : bytes).digest('hex'), size: bytes.length };
+  for (const file of manifest.files) await rm(path.join(packageRoot, file.path));
+  await rm(path.join(packageRoot, 'dist'), { recursive: true, force: true });
 }
 
 for (const runtime of ['bun', 'node']) test(`${runtime}: extraction failure closes writes before staging cleanup and preserves the original error`, async () => {
@@ -104,6 +127,20 @@ test('first use installs once, pins the version, relays exit status and never ex
   expect(await f.store.run('afs', ['7'])).toBe(7); expect(f.downloads).toBe(1);
   expect(await f.store.run('agent-fs', ['0'])).toBe(0); expect(f.downloads).toBe(1);
   expect((await f.store.current('afs'))?.version).toBe('0.1.0');
+  expect((await readdir(path.join(f.store.root, 'afs/darwin-arm64'))).some(name => name.startsWith('.install-'))).toBe(false);
+});
+test('a registry payload copy installs the same files, runs and keeps no payload archive', async () => {
+  const f = await fixture({ payload: 'valid', inventoryCase: 'many' });
+  expect(await f.store.run('afs', ['5'])).toBe(5);
+  const installed = path.join(f.store.root, 'afs/darwin-arm64', (await f.store.current('afs'))!.version, 'package');
+  expect((await readdir(installed)).sort()).toEqual(['dist', 'package.json']);
+  expect(await readFile(path.join(installed, 'dist/file-11.txt'), 'utf8')).toBe('inventory-11');
+});
+for (const [kind, code] of [['digest', 'module_payload_invalid'], ['manifest', 'module_archive_invalid'], ['traversal', 'module_archive_invalid'],
+  ['unbound', 'module_inventory_invalid']] as const) test(`a ${kind} payload is refused before any selection`, async () => {
+  const f = await fixture({ payload: kind });
+  expect((await f.store.install('afs').then(() => undefined, error => error))?.code).toBe(code);
+  expect(await f.store.current('afs')).toBeUndefined();
   expect((await readdir(path.join(f.store.root, 'afs/darwin-arm64'))).some(name => name.startsWith('.install-'))).toBe(false);
 });
 test('archive integrity failure leaves no selection or partial install', async () => {
@@ -364,11 +401,11 @@ test('diagnostics: successful phases are ordered, bounded and do not disclose pa
   } });
   const installed = await f.store.install('afs', '0.1.0', event => events.push(event));
   expect(installed.version).toBe('0.1.0');
-  const phases = ['lock-acquire', 'metadata', 'archive-download-hash', 'archive-scan', 'archive-extract', 'manifest-modes',
+  const phases = ['lock-acquire', 'metadata', 'archive-download-hash', 'archive-scan', 'archive-extract', 'payload-extract', 'manifest-modes',
     'verify-manifest', 'verify-files', 'verify-walk', 'publish', 'cleanup'];
   expect(events.filter(event => event.state === 'started').map(event => event.phase)).toEqual(phases);
   expect(events.map(event => event.state)).toEqual(phases.flatMap(() => ['started', 'completed']));
-  expect(events.length).toBe(22);
+  expect(events.length).toBe(24);
   for (let index = 0; index < events.length; index++) {
     const event = events[index];
     expect(event.kind).toBe('module-install-phase');
