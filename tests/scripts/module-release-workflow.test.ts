@@ -185,7 +185,25 @@ describe('module release workflow', () => {
     expect(commands).toContain('scripts/api-module-producer.py');
     expect(commands).toContain('--notice-supplement packages/xpod-api/notice-supplements');
     expect(commands).toContain('--directory packages/xpod-api');
-    expect(commands).toContain('--publishable');
+    const stampStep = workflow.jobs['api-build'].steps.find(
+      (step: { name?: string }) => step.name === 'Stamp, check and install with the CLI it ships for',
+    );
+    const downloadStep = workflow.jobs['api-build'].steps.find(
+      (step: { name?: string }) => step.name === 'Download the same-source CLI and client for check mode',
+    );
+    expect(jobs.build.if).toContain("inputs.module == 'api' && inputs.mode == 'check'");
+    expect(jobs.check.if).toBe("${{ inputs.module == 'cli' }}");
+    expect(workflow.jobs['api-build'].needs).toEqual(['api-targets', 'build']);
+    expect(jobs['api-build'].if).toContain("inputs.mode == 'publish' || needs.build.result == 'success'");
+    expect(downloadStep.if).toBe("${{ inputs.mode == 'check' }}");
+    expect(downloadStep.with).toEqual({
+      name: 'module-release-cli-packages-${{ github.sha }}-${{ github.run_id }}',
+      path: 'dist/cli',
+    });
+    expect(stampStep.env.MODULE_RELEASE_MODE).toBe('${{ inputs.mode }}');
+    expect(stampStep.run).toContain('if [[ "$MODULE_RELEASE_MODE" == publish ]]; then\n  stamp_args+=(--publishable)\nfi');
+    expect(stampStep.run).toContain('stamp_args=(--directory packages/xpod-api)');
+    expect(stampStep.run).toContain('"$tarball" "${stamp_args[@]}"');
     expect(commands).toContain('check-package.ts "$tarball" --module api --target');
     expect(commands).toContain('install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api');
     // The install check and the publish see the payload form npm accepts, after the package check read the files.
