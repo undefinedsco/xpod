@@ -1,6 +1,13 @@
 # Xpod Design
 
-更新于 2026-10-02：合并 10/1 桌面 Shell/applets 规格与 R6 跨产品交接约束。本文是产品设计入口；所有链接中的设计目标均不自动构成当前版本已实现或发布的证据。
+更新于 2026-12-02：新增 SuperAgent / POA 架构与产品故事演进基线入口；合并 10/1 桌面 Shell/applets 规格与 R6 跨产品交接约束。本文是产品设计入口；所有链接中的设计目标均不自动构成当前版本已实现或发布的证据。
+
+## 最新演进设计基线（SuperAgent / POA，未替代当前 10/1 实施合同）
+
+本组文档确立下一阶段产品故事与架构方向（**把人从串联 AI 的上下文中心摘出来，交回用户自己的 Pod 与唯一可替换个人代理 `POD → POA`；对外候选心智口号 `SuperAgent on Pod`，待最终拍板**）。当前在独立外部孵化器中基于真实本地 Xpod 验证演进，**不替代下方 10/1 本机 Shell 实施合同，也不代表已上线发布**：
+
+1. [SuperAgent 架构设计、红队自我拷问与演进方案](docs/superagent-architecture.md)：Solid-native 极简底座、多设备集群、Pi 无状态核心、`Approval → AutonomyGrant` 渐进放权、4 层 Pod 记忆、三层验收（Applet + Pod 文件 + 声明式工作面板）、个人 Living Benchmark 飞轮、11 项代码级红队拷问（Q1–Q11）与 Phase 0–4 演进路线。
+2. [产品故事与 Homepage 叙事基线](docs/superagent-homepage-narrative.md)：反同质化定位、四大用户价值、三层种子用户切入顺序、Homepage 分屏示范文案（零禁用实现词）、诚实边界对照、用语合规卡与 5 项专项拷问（Q12–Q16）。
 
 ## 当前实施入口
 
