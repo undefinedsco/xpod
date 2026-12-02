@@ -118,6 +118,34 @@ describe('Sandbox', () => {
       expect(spawn).toHaveBeenCalled();
       expect(result.technology).toBe('sandbox-exec');
     });
+
+    it('should not leak host process.env secrets into sandboxed child environment', () => {
+      const sandbox = new MacOSSandbox();
+      const prevSecret = process.env.XPOD_SECRET_CELL_KEY;
+      const prevDb = process.env.DATABASE_URL;
+      process.env.XPOD_SECRET_CELL_KEY = 'host-secret-must-not-leak';
+      process.env.DATABASE_URL = 'postgres://host-db-secret';
+      try {
+        sandbox.launch({
+          ...defaultConfig,
+          env: { PATH: '/usr/bin', XPOD_AGENT_LOOP_WORKER: '1' },
+        });
+        const call = (spawn as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
+        const spawnOptions = call[2] as { env: Record<string, string> };
+        expect(spawnOptions.env).toEqual({
+          TERM: 'xterm-256color',
+          PATH: '/usr/bin',
+          XPOD_AGENT_LOOP_WORKER: '1',
+        });
+        expect(spawnOptions.env).not.toHaveProperty('XPOD_SECRET_CELL_KEY');
+        expect(spawnOptions.env).not.toHaveProperty('DATABASE_URL');
+      } finally {
+        if (prevSecret === undefined) delete process.env.XPOD_SECRET_CELL_KEY;
+        else process.env.XPOD_SECRET_CELL_KEY = prevSecret;
+        if (prevDb === undefined) delete process.env.DATABASE_URL;
+        else process.env.DATABASE_URL = prevDb;
+      }
+    });
   });
 
   describe('SandboxFactory', () => {

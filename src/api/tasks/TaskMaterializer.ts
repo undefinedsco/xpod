@@ -123,7 +123,7 @@ export class TaskMaterializer<TContext = StoreContext> {
     if (this.executeRuns) {
       const execute = async (): Promise<MaterializedTaskRun> => {
         const assistant = await this.executeRun({ task, thread, run, userMessage, context: executionContext });
-        if (task.triggerKind === TaskTriggerKind.ONCE) {
+        if (task.triggerKind === TaskTriggerKind.ONCE && !this.isWaitingStatus(run.status)) {
           task.status = run.status === RunStatus.COMPLETED ? TaskStatus.COMPLETED : TaskStatus.FAILED;
           task.updatedAt = nowTimestamp();
           if (this.hasSaveTask(this.store)) {

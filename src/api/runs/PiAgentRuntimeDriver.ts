@@ -10,7 +10,7 @@ import { getLoggerFor } from 'global-logger-factory';
 import type { WorkspaceRef } from '../workspace/types';
 import { GitWorktreeService } from '../chatkit/runtime/GitWorktreeService';
 import { SandboxFactory } from '../../terminal/sandbox';
-import { requireAiConnectionsRuntimeConfig, sanitizeRuntimeEnv } from '../../runtime/safe-env';
+import { buildSandboxedWorkerEnv, requireAiConnectionsRuntimeConfig } from '../../runtime/safe-env';
 import { PACKAGE_ROOT } from '../../runtime/package-root';
 import { CompositeSolidFsSyncer, LocalSolidFS, PodSolidFsHydrator, PodSolidFsSyncer, SolidFsNotFoundError, WorkspaceJournaledSolidFsSyncer, type MaterializedWorkspace, type SolidFS, type SolidFsProjection, type SolidFsSyncer } from '../../solidfs';
 import { RdfSearchIndexingSolidFsSyncer } from '../service/RdfSearchIndexingSolidFsSyncer';
@@ -194,6 +194,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     if (this.options.agentLoopIsolation === 'sandboxed-process') {
       let workspace: MaterializedWorkspace | undefined;
       let completed = false;
+      let pausedForApproval = false;
       try {
         workspace = await this.prepareWorkspace(input);
         if (input.signal?.aborted) return;
@@ -201,15 +202,17 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
           ?? ((runInput, runWorkdir) => this.startSandboxedAgentLoop(runInput, runWorkdir));
         for await (const event of runner(input, workspace.cwd)) {
           if (event.type === 'tool_call' && event.approval) {
-            await workspace.commit();
-            completed = true;
+            // Never commit unapproved workspace changes before human approval completes.
+            pausedForApproval = true;
+            yield event;
+            return;
           }
           yield event;
           if (event.type === 'error') {
             return;
           }
         }
-        if (input.signal?.aborted) return;
+        if (input.signal?.aborted || pausedForApproval) return;
         if (!completed) await workspace.commit();
         completed = true;
       } catch (error) {
@@ -293,9 +296,8 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
             const parsed = new URL(uri);
             if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error('Approval requires absolute Pod and policy URIs');
           }
-          // Keep work already performed before asking; the requested action itself is untouched.
-          await workspace!.commit();
-          completed = true;
+          // Never commit workspace changes while pausing for owner approval; unapproved
+          // edits must be rolled back until the owner explicitly approves and resumes.
           pausedForApproval = true;
           releaseLifecycleWait?.();
           const paused = new Promise<never>((_resolve, reject) => {
@@ -403,7 +405,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
         }
         yield event;
       }
-      if (!completed && !failed && !input.signal?.aborted) {
+      if (!completed && !failed && !pausedForApproval && !input.signal?.aborted) {
         await workspace.commit();
         completed = true;
       }
@@ -616,13 +618,27 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
   }
 
   private resolveTools(pi: PiSdk, workspace: MaterializedWorkspace, config: AgentRuntimeConfig): PiTool[] {
-    const workdir = workspace.cwd;
     const permissionMode = config.agentConfig?.permissionMode;
     const allowed = new Set(config.agentConfig?.allowedTools?.map((tool) => tool.toLowerCase()) ?? []);
     const disallowed = new Set(config.agentConfig?.disallowedTools?.map((tool) => tool.toLowerCase()) ?? []);
-    const baseTools = permissionMode === 'plan' || allowed.size > 0
-      ? this.createSolidFsReadOnlyTools(pi, workspace)
-      : this.createSolidFsCodingTools(pi, workspace);
+    let baseTools: PiTool[];
+    if (permissionMode === 'plan') {
+      baseTools = this.createSolidFsReadOnlyTools(pi, workspace);
+    } else if (allowed.size > 0) {
+      const merged = new Map<string, PiTool>();
+      for (const tool of this.createSolidFsCodingTools(pi, workspace)) {
+        merged.set(tool.name.toLowerCase(), tool);
+      }
+      for (const tool of this.createSolidFsReadOnlyTools(pi, workspace)) {
+        const key = tool.name.toLowerCase();
+        if (!merged.has(key)) {
+          merged.set(key, tool);
+        }
+      }
+      baseTools = Array.from(merged.values());
+    } else {
+      baseTools = this.createSolidFsCodingTools(pi, workspace);
+    }
 
     return baseTools.filter((tool) => {
       const name = tool.name.toLowerCase();
@@ -743,32 +759,41 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
   private createSolidFsWriteOperations(workspace: MaterializedWorkspace): PiWriteOperations {
     return {
       writeFile: async (absolutePath, content) => fs.promises.writeFile(await this.ensureSolidFsWritablePath(workspace, absolutePath), content, 'utf8'),
-      mkdir: (dir) => fs.promises.mkdir(dir, { recursive: true }).then(() => undefined),
+      mkdir: async (dir) => {
+        const safeDir = this.assertWithinWorkspaceRoot(workspace, dir);
+        await fs.promises.mkdir(safeDir, { recursive: true });
+      },
     };
   }
 
+  private assertWithinWorkspaceRoot(workspace: MaterializedWorkspace, targetPath: string): string {
+    const root = path.resolve(workspace.cwd);
+    const resolved = path.resolve(root, targetPath);
+    if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) {
+      throw new Error(`SolidFS path escapes workspace root: ${targetPath}`);
+    }
+    return resolved;
+  }
+
   private async ensureSolidFsWritablePath(workspace: MaterializedWorkspace, absolutePath: string): Promise<string> {
+    const resolved = this.assertWithinWorkspaceRoot(workspace, absolutePath);
     try {
-      return await this.ensureSolidFsPath(workspace, absolutePath);
+      return await this.ensureSolidFsPath(workspace, resolved);
     } catch (error) {
       if (error instanceof SolidFsNotFoundError) {
-        return path.resolve(absolutePath);
+        return resolved;
       }
       throw error;
     }
   }
 
   private async ensureSolidFsPath(workspace: MaterializedWorkspace, absolutePath: string): Promise<string> {
+    const resolved = this.assertWithinWorkspaceRoot(workspace, absolutePath);
     if (!this.canHydrateWorkspace(workspace)) {
-      return absolutePath;
+      return resolved;
     }
 
-    const resolved = path.resolve(absolutePath);
     const root = path.resolve(workspace.cwd);
-    if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) {
-      return absolutePath;
-    }
-
     try {
       await fs.promises.access(resolved, fs.constants.F_OK);
       return resolved;
@@ -933,9 +958,19 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       },
       workspace: input.config.workspace,
       sourcePath: source.sourcePath,
-      projection: this.options.solidfsProjection ?? 'direct',
+      projection: this.defaultSolidFsProjection(input.config.workspace),
       context: input.context,
     });
+  }
+
+  private defaultSolidFsProjection(workspace: WorkspaceRef): SolidFsProjection {
+    if (this.options.solidfsProjection) {
+      return this.options.solidfsProjection;
+    }
+    if (this.options.agentLoopIsolation === 'sandboxed-process' && /^https?:\/\//u.test(workspace)) {
+      return 'copy';
+    }
+    return 'direct';
   }
 
   private async resolveWorkspaceSource(
@@ -1076,9 +1111,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
   }
 
   private workerEnv(): Record<string, string> {
-    const env = sanitizeRuntimeEnv(process.env);
-    env.XPOD_AGENT_LOOP_WORKER = '1';
-    return env;
+    return buildSandboxedWorkerEnv(process.env);
   }
 
   private extractText(content: unknown): string {

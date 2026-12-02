@@ -10,6 +10,7 @@ import { asFunction, type AwilixContainer } from 'awilix';
 import { randomBytes } from 'node:crypto';
 import { getLoggerFor } from 'global-logger-factory';
 import type { ApiContainerCradle } from './types';
+import type { StoreContext } from '../chatkit/store';
 import { resolvePersistentGatewayLocatorSecret } from '../../runtime/gateway-locator-secret';
 
 import { getIdentityDatabase } from '../../identity/drizzle/db';
@@ -838,13 +839,10 @@ export function registerCommonServices(
         contextRetriever: runContextRetriever,
         aiConnectionInvocationKeyIssuer,
         contextRecorder: (context) => runAuthContextRegistry.remember(context),
-        contextResolver: async (data) => {
-          const fallback = runAuthContextRegistry.resolve({ webId: data.webId });
-          if (data.authBindingId && fallback) {
-            return await taskAuthBindingService.resolveRunContext(data.authBindingId, fallback) ?? fallback;
-          }
-          return fallback;
-        },
+        contextResolver: async (data) => resolveTaskBoundRunContext(data, {
+          runAuthContextRegistry,
+          taskAuthBindingService,
+        }),
         runtimeDriver: new PiAgentRuntimeDriver({
           podWorkspaceMapping: config.solidBaseUrl && config.solidRootFilePath
             ? { baseUrl: config.solidBaseUrl, rootFilePath: config.solidRootFilePath }
@@ -891,13 +889,10 @@ export function registerCommonServices(
         taskService,
         getContexts: () => runAuthContextRegistry.list(),
         recordContext: (context) => runAuthContextRegistry.remember(context),
-        resolveContext: async (data) => {
-          const fallback = runAuthContextRegistry.resolve({ webId: data.webId });
-          if (data.authBindingId && fallback) {
-            return await taskAuthBindingService.resolveRunContext(data.authBindingId, fallback) ?? fallback;
-          }
-          return fallback;
-        },
+        resolveContext: async (data) => resolveTaskBoundRunContext(data, {
+          runAuthContextRegistry,
+          taskAuthBindingService,
+        }),
         durableDelivery: inngestRuntimeConfig?.durableDelivery ?? false,
         executeInline: true,
       });
@@ -944,4 +939,28 @@ export function registerCommonServices(
       });
     }).singleton(),
   });
+}
+
+/**
+ * Resolve execution context for background Runs and scheduled Tasks.
+ *
+ * When `authBindingId` is present, resolution fails closed: if the bound
+ * credential was revoked, expired, or cannot be opened, this returns
+ * `undefined` rather than falling back to a cached in-memory caller context.
+ */
+export async function resolveTaskBoundRunContext<TContext extends StoreContext = StoreContext>(
+  data: { webId?: string; authBindingId?: string },
+  deps: {
+    runAuthContextRegistry: { resolve(input: { webId?: string }): TContext | undefined };
+    taskAuthBindingService: { resolveRunContext(bindingId: string, context: TContext): Promise<TContext | undefined> };
+  },
+): Promise<TContext | undefined> {
+  const fallback = deps.runAuthContextRegistry.resolve({ webId: data.webId });
+  if (data.authBindingId) {
+    if (!fallback) {
+      return undefined;
+    }
+    return await deps.taskAuthBindingService.resolveRunContext(data.authBindingId, fallback);
+  }
+  return fallback;
 }

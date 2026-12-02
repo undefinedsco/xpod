@@ -174,6 +174,17 @@ export class TaskCredentialStore {
   ): Promise<TaskCredentialSummary> {
     await this.ensureReady();
     const row = await this.requireRow(credentialRef);
+    const expiresAt = fromDbTimestamp(row.expiresAt);
+    if (expiresAt && expiresAt.getTime() <= this.now().getTime()) {
+      await this.db
+        .update(this.table)
+        .set({ status: 'expired' })
+        .where(and(eq(this.table.credentialId, credentialRef), eq(this.table.status, 'active')));
+      throw new Error(`${TASK_CREDENTIAL_NOT_ACTIVE}:expired`);
+    }
+    if (String(row.status) !== 'active') {
+      throw new Error(`${TASK_CREDENTIAL_NOT_ACTIVE}:${String(row.status)}`);
+    }
     if (Number(row.credentialVersion) !== input.expectedVersion) {
       throw new Error(`${TASK_CREDENTIAL_VERSION_CONFLICT}:${row.credentialVersion}`);
     }
@@ -192,11 +203,17 @@ export class TaskCredentialStore {
         sealedSecret: sealed.sealedSecret,
         sealedSecretKeyId: sealed.keyId,
         credentialVersion: nextVersion,
-        status: 'active',
         rotatedAt: toDbTimestamp(this.db, this.now()),
       })
-      .where(and(eq(this.table.credentialId, credentialRef), eq(this.table.credentialVersion, input.expectedVersion)));
+      .where(and(
+        eq(this.table.credentialId, credentialRef),
+        eq(this.table.credentialVersion, input.expectedVersion),
+        eq(this.table.status, 'active'),
+      ));
     const rotated = await this.requireRow(credentialRef);
+    if (String(rotated.status) !== 'active') {
+      throw new Error(`${TASK_CREDENTIAL_NOT_ACTIVE}:${String(rotated.status)}`);
+    }
     if (Number(rotated.credentialVersion) !== nextVersion) {
       throw new Error(`${TASK_CREDENTIAL_VERSION_CONFLICT}:${rotated.credentialVersion}`);
     }

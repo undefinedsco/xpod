@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 
-import type { SolidFsChange, SolidFsManifest, SolidFsSyncer } from './types';
+import { SolidFsConflictError, type SolidFsChange, type SolidFsManifest, type SolidFsSyncer } from './types';
 import { isRdfDocument } from '../storage/rdf/RdfContentTypes';
 import { PodSolidFsHttpClient, resolvePodWorkspaceResourceUrl, type PodSolidFsHttpClientOptions } from './PodSolidFsHttpClient';
 
@@ -40,11 +40,23 @@ export class PodSolidFsSyncer implements SolidFsSyncer {
     }
 
     const headers = new Headers();
+    if (isHttpEtag(change.sourceVersion)) {
+      headers.set('If-Match', change.sourceVersion);
+    }
     if (change.type === 'deleted') {
       const response = await this.http.request(resourceUrl, {
         method: 'DELETE',
         headers,
       }, context);
+      if (response.status === 409 || response.status === 412) {
+        throw new SolidFsConflictError([{
+          path: change.path,
+          sourcePath: change.sourcePath,
+          expectedVersion: change.sourceVersion,
+          actualVersion: response.headers.get('etag') ?? response.headers.get('last-modified') ?? undefined,
+          message: `Pod resource changed before SolidFS delete sync: ${resourceUrl}`,
+        }]);
+      }
       if (!response.ok && response.status !== 404) {
         throw new Error(`SolidFS delete sync failed for ${resourceUrl}: ${response.status} ${await response.text().catch(() => '')}`);
       }
@@ -61,10 +73,23 @@ export class PodSolidFsSyncer implements SolidFsSyncer {
       headers,
       body,
     } as RequestInit, context);
+    if (response.status === 409 || response.status === 412) {
+      throw new SolidFsConflictError([{
+        path: change.path,
+        sourcePath: change.sourcePath,
+        expectedVersion: change.sourceVersion,
+        actualVersion: response.headers.get('etag') ?? response.headers.get('last-modified') ?? undefined,
+        message: `Pod resource changed before SolidFS write sync: ${resourceUrl}`,
+      }]);
+    }
     if (!response.ok) {
       throw new Error(`SolidFS write sync failed for ${resourceUrl}: ${response.status} ${await response.text().catch(() => '')}`);
     }
   }
+}
+
+function isHttpEtag(value: string | undefined): value is string {
+  return typeof value === 'string' && /^(?:W\/)?".*"$/u.test(value.trim());
 }
 
 export function resolvePodResourceUrl(change: SolidFsChange, workspace: SolidFsManifest): string | undefined {
