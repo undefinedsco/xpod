@@ -478,8 +478,24 @@ createRoot(document.querySelector('#root')).render(
       expect(pairedDeliveries).toHaveLength(3);
 
       device = 'replacement';
+      await second.clock.install();
       await second.goto(link.href);
       await expect(second.getByText('在 mini 继续 Pi 会话')).toBeVisible();
+      await expect(second.getByText('等待原设备')).toBeVisible();
+      await expect(second.getByLabel('设备配对')).toContainText('已配对');
+      await expect(second.getByLabel('浏览器送达记录')).toHaveCount(0);
+
+      // Only the periodic discovery can see the device return. No send, reload,
+      // visibility change or online event should be needed to update the dialog.
+      device = 'mini';
+      await second.clock.fastForward(15_000);
+      await expect(second.getByText('等待原设备')).toHaveCount(0);
+      expect(deliveries).toHaveLength(4);
+      expect(pairedDeliveries).toHaveLength(3);
+      expect(metadata).toHaveLength(4);
+
+      device = 'replacement';
+      await second.clock.fastForward(15_000);
       await expect(second.getByText('等待原设备')).toBeVisible();
       const ownInput = 'Only the next message from the second browser';
       await second.getByLabel('任务内容').fill(ownInput);

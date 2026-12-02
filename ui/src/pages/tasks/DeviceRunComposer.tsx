@@ -101,6 +101,10 @@ export function DeviceRunComposer({ runtime, webId, podIri, continuationRunId, o
   const [open, setOpen] = useState(false);
   const [choiceId, setChoiceId] = useState('');
   const [continuing, setContinuing] = useState<RunContinuation>();
+  // An open continuation needs fresh reachability even before any input is queued.
+  const watchContinuation = useRef(false);
+  const continuationOpen = open && continuing !== undefined;
+  useLayoutEffect(() => { watchContinuation.current = continuationOpen; }, [continuationOpen]);
   const [handoff, setHandoff] = useState<RunContinuation>();
   const [handoffSummary, setHandoffSummary] = useState('');
   const [handoffLinks, setHandoffLinks] = useState('');
@@ -249,7 +253,9 @@ export function DeviceRunComposer({ runtime, webId, podIri, continuationRunId, o
     window.addEventListener('online', retry.current);
     document.addEventListener('visibilitychange', reconnectOnVisibility);
     const timer = window.setInterval(() => {
-      if (needsRetry || waitingForPairing || pendingBoundRunCountRef.current > 0) reconnectOnVisibility();
+      if (needsRetry || waitingForPairing || watchContinuation.current || pendingBoundRunCountRef.current > 0) {
+        reconnectOnVisibility();
+      }
     }, 15_000);
     changePairing.current = async (method, id) => {
       const path = method === 'POST' ? RUN_DEVICE_PAIRINGS_PATH : `${RUN_DEVICE_PAIRINGS_PATH}/${encodeURIComponent(id)}`;
