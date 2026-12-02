@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { IncomingMessage } from 'node:http';
 
 import {
   TaskAuthBindingService,
@@ -6,6 +7,9 @@ import {
 } from '../../../src/api/tasks/TaskAuthBinding';
 import type { StoreContext } from '../../../src/api/chatkit/store';
 import { OwnerPodAccess, POD_INTERFACE_KEY_REJECTED } from '../../../src/api/ai-gateway/pod/OwnerPodAccess';
+import { AiConnectionsInvocationKeyIssuer } from '../../../src/api/ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
+import { AesInvocationTokenCodec } from '../../../src/api/ai-gateway/auth/InvocationTokenCodec';
+import { GatewayApiKeyAuthenticator } from '../../../src/api/ai-gateway/auth/GatewayApiKeyAuthenticator';
 import { createTestSolidSessions } from '../../helpers/solidSessions';
 import type { TaskCredentialSource } from '../../../src/api/ai-gateway/pod/OwnerPodAccess';
 
@@ -62,12 +66,14 @@ describe('TaskAuthBindingService.resolveRunContext', () => {
 
     expect(resolved).toMatchObject({
       userId: OWNER,
+      taskCredential: { credentialRef: GRANT_ID, version: 3 },
       auth: {
         type: 'solid',
         webId: OWNER,
         clientId: 'task-client',
         clientSecret: 'task-secret',
         viaApiKey: true,
+        taskCredential: { credentialRef: GRANT_ID, version: 3 },
       },
     });
     expect(taskCredentials.forRef).toHaveBeenCalledWith({ credentialRef: GRANT_ID, ownerWebId: OWNER });
@@ -196,5 +202,92 @@ describe('Task binding to retained Pod fetch', () => {
     expect(wireAuthorizations).toHaveLength(2);
     expect(previous._cachedFetch).not.toHaveBeenCalled();
     expect(taskCredentials.forRef).toHaveBeenCalledWith({ credentialRef: GRANT_ID, ownerWebId: OWNER, version: 3 });
+  });
+
+  it('issues scoped xpod_inv_v1 for task runs, authenticates on gateway, and revokes Pod access immediately on rotation or revocation', async () => {
+    let activeVersion: number | undefined = 3;
+    const taskCredentials = source({
+      forRef: vi.fn(async ({ credentialRef, ownerWebId, version }) => {
+        if (credentialRef !== GRANT_ID || ownerWebId !== OWNER || activeVersion === undefined) {
+          return undefined;
+        }
+        if (version !== undefined && version !== activeVersion) {
+          return undefined;
+        }
+        return { credentialRef: GRANT_ID, version: activeVersion, clientId: 'task-client', clientSecret: 'task-secret-do-not-leak' };
+      }),
+    });
+    const wire: typeof fetch = async (input) => {
+      if (String(input).endsWith('/.oidc/token')) {
+        return Response.json({ access_token: 'pod-access-token', token_type: 'DPoP', expires_in: 300, webid: OWNER });
+      }
+      return new Response('ai-connections-pod-data', { status: 200 });
+    };
+
+    const binding = new TaskAuthBindingService({ repository: repository(undefined), taskCredentials });
+    const runContext = await binding.resolveRunContext(GRANT_ID, restoredContext());
+    expect(runContext).toBeDefined();
+
+    const now = new Date('2026-08-25T00:00:00.000Z');
+    const codec = new AesInvocationTokenCodec({ active: { kid: 'active', secret: 'sec2-secret' } });
+    const issuer = new AiConnectionsInvocationKeyIssuer({
+      codec,
+      deployment: 'local',
+      baseUrl: 'http://127.0.0.1:3000/v1',
+      audience: 'http://127.0.0.1:3000',
+      now: () => now,
+    });
+    const issued = await issuer.issue(runContext!);
+    expect(issued.apiKey).toMatch(/^xpod_inv_v1\./);
+    expect(issued.apiKey.startsWith('sk-')).toBe(false);
+    expect(issued.apiKey).not.toContain('task-secret-do-not-leak');
+
+    const authenticator = new GatewayApiKeyAuthenticator({
+      deployment: 'local',
+      invocationTokenCodec: codec,
+      invocationTokenAudience: 'http://127.0.0.1:3000',
+      now: () => new Date(now.getTime() + 60_000),
+    });
+    const authResult = await authenticator.authenticate({
+      method: 'POST',
+      url: '/v1/chat/completions',
+      headers: { authorization: `Bearer ${issued.apiKey}` },
+    } as IncomingMessage);
+    expect(authResult.success).toBe(true);
+    if (!authResult.success || authResult.context?.type !== 'solid') {
+      throw new Error('Expected gateway authentication to succeed');
+    }
+    expect(authResult.context.internalInvocation).toBe(true);
+    expect(authResult.context.scopes).toEqual(['models:read', 'inference:write']);
+    expect(authResult.context.taskCredential).toEqual({ credentialRef: GRANT_ID, version: 3 });
+
+    // The same task invocation token must be rejected with 401 on non-inference routes.
+    await expect(authenticator.authenticate({
+      method: 'POST',
+      url: '/v1/chatkit',
+      headers: { authorization: `Bearer ${issued.apiKey}` },
+    } as IncomingMessage)).resolves.toMatchObject({ success: false, statusCode: 401 });
+    await expect(authenticator.authenticate({
+      method: 'GET',
+      url: '/api/tasks',
+      headers: { authorization: `Bearer ${issued.apiKey}` },
+    } as IncomingMessage)).resolves.toMatchObject({ success: false, statusCode: 401 });
+
+    const access = new OwnerPodAccess({
+      taskCredentials,
+      fetch: wire,
+      sessions: createTestSolidSessions({ tokenEndpoint: 'https://pod.example/.oidc/token', fetch: wire }),
+    });
+    const podFetch = await access.getPodFetch(OWNER, { auth: authResult.context });
+    expect(podFetch).toBeTypeOf('function');
+    expect(await (await podFetch!('https://pod.example/alice/settings/credentials.ttl')).text()).toBe('ai-connections-pod-data');
+
+    // Rotate task credential version 3 -> 4: old xpod_inv_v1 immediately loses Pod access before TTL expiry.
+    activeVersion = 4;
+    await expect(access.getPodFetch(OWNER, { auth: authResult.context })).resolves.toBeUndefined();
+
+    // Revoke task credential: still denied.
+    activeVersion = undefined;
+    await expect(access.getPodFetch(OWNER, { auth: authResult.context })).resolves.toBeUndefined();
   });
 });

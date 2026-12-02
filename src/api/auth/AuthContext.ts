@@ -8,6 +8,12 @@
  * - Node Token: edge node provides node API key
  */
 
+export interface TaskCredentialBinding {
+  credentialRef?: string;
+  version?: number;
+  ownerGrant?: true;
+}
+
 export interface SolidAuthContext {
   type: 'solid';
   webId: string;
@@ -32,6 +38,8 @@ export interface SolidAuthContext {
   internalInvocation?: boolean;
   /** Explicit API scopes bound to constrained principals such as invocation tokens. */
   scopes?: string[];
+  /** Task-layer credential binding carried by unattended runs and scoped invocation tokens. */
+  taskCredential?: TaskCredentialBinding;
 }
 
 export interface NodeAuthContext {
@@ -60,6 +68,8 @@ export function hasSolidClientCredentialsAuthority(ctx: AuthContext | undefined)
 } {
   return ctx?.type === 'solid'
     && ctx.viaApiKey === true
+    && ctx.internalInvocation !== true
+    && ctx.viaGatewayApiKey !== true
     && typeof ctx.clientId === 'string'
     && ctx.clientId.length > 0
     && typeof ctx.clientSecret === 'string'

@@ -125,9 +125,13 @@ export class TaskAuthBindingService<TContext extends StoreContext = StoreContext
   public async resolveRunContext(bindingId: string, context: TContext): Promise<TContext | undefined> {
     const granted = await this.resolveTaskGrant(bindingId, context);
     if (granted.outcome === 'resolved') {
+      const taskCredential = { credentialRef: granted.credentialRef, version: granted.version };
+      const built = this.buildContext(granted.binding, granted.clientSecret, context);
+      const builtAuth = this.solidAuthFromContext(built);
       return {
-        ...this.buildContext(granted.binding, granted.clientSecret, context),
-        taskCredential: { credentialRef: granted.credentialRef, version: granted.version },
+        ...built,
+        ...(builtAuth ? { auth: { ...builtAuth, taskCredential } } : {}),
+        taskCredential,
       };
     }
     if (granted.outcome === 'unusable') {

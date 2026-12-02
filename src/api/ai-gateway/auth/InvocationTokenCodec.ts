@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import type { TaskCredentialBinding } from '../../auth/AuthContext';
 
 const PREFIX = 'xpod_inv_v1';
 const AAD_CONTEXT = 'xpod:gateway:internal-invocation:v1';
@@ -8,6 +9,9 @@ const MAX_TOKEN_LENGTH = 8_192;
 const MAX_CIPHERTEXT_BYTES = 4_096;
 const MAX_TTL_MS = 15 * 60_000;
 const MAX_SCOPES = 8;
+const MAX_TASK_CREDENTIAL_REF_LENGTH = 256;
+const BASE_PAYLOAD_KEYS = 'aud,deployment,exp,iat,iss,jti,kid,scopes,v,webId';
+const TASK_CREDENTIAL_PAYLOAD_KEYS = 'aud,deployment,exp,iat,iss,jti,kid,scopes,taskCredential,v,webId';
 
 export interface InvocationTokenClaims {
   version: 1;
@@ -20,6 +24,7 @@ export interface InvocationTokenClaims {
   issuedAt: Date;
   expiresAt: Date;
   jti: string;
+  taskCredential?: TaskCredentialBinding;
 }
 
 export type GatewayDeployment = 'cloud' | 'local';
@@ -38,6 +43,7 @@ export interface InvocationTokenInput {
   issuedAt: Date;
   expiresAt: Date;
   jti?: string;
+  taskCredential?: TaskCredentialBinding;
 }
 
 export interface InvocationTokenCodec {
@@ -76,6 +82,9 @@ export class AesInvocationTokenCodec implements InvocationTokenCodec {
     if (expiresAt <= issuedAt || expiresAt - issuedAt > MAX_TTL_MS) {
       throw new Error(`Invocation token TTL must be between 1 and ${MAX_TTL_MS} milliseconds`);
     }
+    const taskCredential = input.taskCredential !== undefined
+      ? normalizeTaskCredential(input.taskCredential)
+      : undefined;
     const payload = {
       v: 1,
       kid: this.active.kid,
@@ -87,6 +96,7 @@ export class AesInvocationTokenCodec implements InvocationTokenCodec {
       iat: issuedAt,
       exp: expiresAt,
       jti: input.jti ?? randomBytes(18).toString('base64url'),
+      ...(taskCredential ? { taskCredential } : {}),
     };
     const nonce = randomBytes(NONCE_BYTES);
     const aad = Buffer.from(`${AAD_CONTEXT}.${this.active.kid}`);
@@ -142,11 +152,11 @@ export class AesInvocationTokenCodec implements InvocationTokenCodec {
       decipher.setAuthTag(tag);
       const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
       const parsed = JSON.parse(plaintext.toString('utf8')) as Record<string, unknown>;
-      const keys = Object.keys(parsed).sort();
+      const keyList = Object.keys(parsed).sort().join(',');
+      const hasTaskCredential = keyList === TASK_CREDENTIAL_PAYLOAD_KEYS;
       if (
-        keys.join(',') !== 'aud,deployment,exp,iat,iss,jti,kid,scopes,v,webId'
-        ||
-        parsed.v !== 1
+        (!hasTaskCredential && keyList !== BASE_PAYLOAD_KEYS)
+        || parsed.v !== 1
         || parsed.kid !== kid
         || (parsed.deployment !== 'local' && parsed.deployment !== 'cloud')
         || typeof parsed.aud !== 'string'
@@ -169,6 +179,9 @@ export class AesInvocationTokenCodec implements InvocationTokenCodec {
       if (expiresAt <= issuedAt || expiresAt - issuedAt > MAX_TTL_MS) {
         return undefined;
       }
+      const taskCredential = hasTaskCredential
+        ? normalizeTaskCredential(parsed.taskCredential)
+        : undefined;
       return {
         version: 1,
         kid,
@@ -180,6 +193,7 @@ export class AesInvocationTokenCodec implements InvocationTokenCodec {
         issuedAt: new Date(issuedAt),
         expiresAt: new Date(expiresAt),
         jti: parsed.jti,
+        ...(taskCredential ? { taskCredential } : {}),
       };
     } catch {
       return undefined;
@@ -274,4 +288,42 @@ function requireEpoch(value: number): number {
     throw new Error('Invocation token timestamp is invalid');
   }
   return value;
+}
+
+const ALLOWED_TASK_CREDENTIAL_KEYS = new Set(['credentialRef', 'version', 'ownerGrant']);
+
+export function normalizeTaskCredential(value: unknown): TaskCredentialBinding {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('Invocation token taskCredential is invalid');
+  }
+  const candidate = value as Record<string, unknown>;
+  for (const key of Object.keys(candidate)) {
+    if (!ALLOWED_TASK_CREDENTIAL_KEYS.has(key)) {
+      throw new Error('Invocation token taskCredential is invalid');
+    }
+  }
+  const { credentialRef, version, ownerGrant } = candidate;
+  if (credentialRef !== undefined) {
+    if (
+      typeof credentialRef !== 'string'
+      || credentialRef.length === 0
+      || credentialRef.length > MAX_TASK_CREDENTIAL_REF_LENGTH
+      || credentialRef.trim() !== credentialRef
+      || /[\s\u0000-\u001f\u007f]/u.test(credentialRef)
+      || ownerGrant !== undefined
+    ) {
+      throw new Error('Invocation token taskCredential is invalid');
+    }
+    if (version !== undefined) {
+      if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) {
+        throw new Error('Invocation token taskCredential is invalid');
+      }
+      return { credentialRef, version };
+    }
+    return { credentialRef };
+  }
+  if (ownerGrant === true && version === undefined) {
+    return { ownerGrant: true };
+  }
+  throw new Error('Invocation token taskCredential is invalid');
 }

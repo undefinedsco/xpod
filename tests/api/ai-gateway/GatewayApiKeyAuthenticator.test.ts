@@ -9,6 +9,7 @@ import {
   type GatewayAccessKeyRecord,
   type GatewayAccessKeyRepository,
 } from '../../../src/api/ai-gateway/auth/GatewayApiKeyAuthenticator';
+import { AesInvocationTokenCodec } from '../../../src/api/ai-gateway/auth/InvocationTokenCodec';
 import { canManageGatewayKeys } from '../../../src/api/ai-gateway/auth/GatewayPrincipal';
 
 describe('GatewayApiKeyAuthenticator', () => {
@@ -144,6 +145,144 @@ describe('GatewayApiKeyAuthenticator', () => {
       expect(repository.touchLastUsed).not.toHaveBeenCalled();
     },
   );
+
+  it('authenticates taskCredential xpod_inv_v1 tokens only on allowlisted inference routes and methods', async () => {
+    const owner = 'https://pod.example/alice/profile/card#me';
+    const codec = new AesInvocationTokenCodec({
+      active: { kid: 'active', secret: 'gateway-invocation-secret' },
+    });
+    const issuedAt = new Date('2026-08-25T00:00:00.000Z');
+    const expiresAt = new Date('2026-08-25T00:10:00.000Z');
+    const boundToken = codec.encode({
+      deployment: 'local',
+      audience: 'http://127.0.0.1:3000',
+      issuer: 'http://127.0.0.1:3000',
+      webId: owner,
+      scopes: ['models:read', 'inference:write'],
+      issuedAt,
+      expiresAt,
+      taskCredential: { credentialRef: 'taskcred_bg_9', version: 5 },
+    });
+    const overScopedBoundToken = codec.encode({
+      deployment: 'local',
+      audience: 'http://127.0.0.1:3000',
+      issuer: 'http://127.0.0.1:3000',
+      webId: owner,
+      scopes: ['models:read', 'inference:write', 'acceptance:read'],
+      issuedAt,
+      expiresAt,
+      taskCredential: { credentialRef: 'taskcred_bg_9', version: 5 },
+    });
+    const legacyToken = codec.encode({
+      deployment: 'local',
+      audience: 'http://127.0.0.1:3000',
+      issuer: 'http://127.0.0.1:3000',
+      webId: owner,
+      scopes: ['models:read', 'inference:write'],
+      issuedAt,
+      expiresAt,
+    });
+    const authenticator = new GatewayApiKeyAuthenticator({
+      deployment: 'local',
+      invocationTokenCodec: codec,
+      invocationTokenAudience: 'http://127.0.0.1:3000',
+      now: () => new Date('2026-08-25T00:02:00.000Z'),
+    });
+
+    for (const [method, url] of [
+      ['GET', '/v1/models'],
+      ['GET', '/v1/models?limit=10'],
+      ['POST', '/v1/chat/completions'],
+      ['POST', '/v1/responses'],
+      ['POST', '/v1/messages'],
+    ] as const) {
+      const req = bearerRequest(boundToken, { method, url });
+      expect(authenticator.canAuthenticate(req)).toBe(true);
+      const boundResult = await authenticator.authenticate(req);
+      expect(boundResult).toMatchObject({
+        success: true,
+        context: {
+          type: 'solid',
+          webId: owner,
+          accountId: owner,
+          viaGatewayApiKey: true,
+          internalInvocation: true,
+          scopes: ['models:read', 'inference:write'],
+          taskCredential: { credentialRef: 'taskcred_bg_9', version: 5 },
+        },
+      });
+      if (!boundResult.success || !boundResult.context) {
+        throw new Error(`Expected invocation token authentication to succeed for ${method} ${url}`);
+      }
+      expect(canManageGatewayKeys(boundResult.context)).toBe(false);
+    }
+
+    for (const [label, opts] of [
+      ['POST /v1/chatkit', { method: 'POST', url: '/v1/chatkit' }],
+      ['DELETE /v1/chatkit/threads/t1', { method: 'DELETE', url: '/v1/chatkit/threads/t1' }],
+      ['GET /api/tasks', { method: 'GET', url: '/api/tasks' }],
+      ['GET /v1/runs', { method: 'GET', url: '/v1/runs' }],
+      ['POST /api/ai/task-credentials', { method: 'POST', url: '/api/ai/task-credentials' }],
+      ['POST /api/ai/gateway/providers/openai/disconnect', { method: 'POST', url: '/api/ai/gateway/providers/openai/disconnect' }],
+      ['GET /api/pod/settings', { method: 'GET', url: '/api/pod/settings' }],
+      ['GET /api/matrix/rooms', { method: 'GET', url: '/api/matrix/rooms' }],
+      ['POST /v1/models', { method: 'POST', url: '/v1/models' }],
+      ['GET /v1/chat/completions', { method: 'GET', url: '/v1/chat/completions' }],
+      ['path traversal /v1/chatkit/../models', { method: 'GET', url: '/v1/chatkit/../models' }],
+      ['protocol-relative //evil.example/v1/models', { method: 'GET', url: '//evil.example/v1/models' }],
+      ['missing url', { method: 'GET' }],
+      ['missing method', { url: '/v1/models' }],
+      ['missing url and method', {}],
+    ] as Array<[string, { method?: string; url?: string }]>) {
+      const req = bearerRequest(boundToken, opts);
+      // Must claim authentication so MultiAuthenticator terminates with 401 instead of falling through.
+      expect(authenticator.canAuthenticate(req), label).toBe(true);
+      await expect(authenticator.authenticate(req), label).resolves.toMatchObject({
+        success: false,
+        statusCode: 401,
+        category: 'invalid_credentials',
+      });
+    }
+
+    // Extra non-inference scopes on a taskCredential token are rejected even on allowlisted routes.
+    await expect(authenticator.authenticate(bearerRequest(overScopedBoundToken, { method: 'GET', url: '/v1/models' })))
+      .resolves.toMatchObject({
+        success: false,
+        statusCode: 401,
+        category: 'invalid_credentials',
+      });
+
+    // Scope-specific enforcement when authenticator accepts a narrower scope set.
+    const modelsOnlyAuthenticator = new GatewayApiKeyAuthenticator({
+      deployment: 'local',
+      requiredScopes: ['models:read'],
+      invocationTokenCodec: codec,
+      invocationTokenAudience: 'http://127.0.0.1:3000',
+      now: () => new Date('2026-08-25T00:02:00.000Z'),
+    });
+    const modelsOnlyToken = codec.encode({
+      deployment: 'local',
+      audience: 'http://127.0.0.1:3000',
+      issuer: 'http://127.0.0.1:3000',
+      webId: owner,
+      scopes: ['models:read'],
+      issuedAt,
+      expiresAt,
+      taskCredential: { credentialRef: 'taskcred_bg_9', version: 5 },
+    });
+    await expect(modelsOnlyAuthenticator.authenticate(bearerRequest(modelsOnlyToken, { method: 'GET', url: '/v1/models' })))
+      .resolves.toMatchObject({ success: true });
+    await expect(modelsOnlyAuthenticator.authenticate(bearerRequest(modelsOnlyToken, { method: 'POST', url: '/v1/chat/completions' })))
+      .resolves.toMatchObject({ success: false, statusCode: 401 });
+
+    // Legacy tokens without taskCredential keep existing behavior unchanged.
+    const legacyResult = await authenticator.authenticate(bearerRequest(legacyToken));
+    expect(legacyResult.success).toBe(true);
+    if (!legacyResult.success || legacyResult.context?.type !== 'solid') {
+      throw new Error('Expected legacy invocation token authentication to succeed');
+    }
+    expect(legacyResult.context.taskCredential).toBeUndefined();
+  });
 });
 
 function memoryGatewayRepository(record: GatewayAccessKeyRecord): GatewayAccessKeyRepository {
@@ -160,8 +299,10 @@ function memoryGatewayRepository(record: GatewayAccessKeyRecord): GatewayAccessK
   };
 }
 
-function bearerRequest(token: string): IncomingMessage {
+function bearerRequest(token: string, options: { method?: string; url?: string } = {}): IncomingMessage {
   return {
+    ...(options.method !== undefined ? { method: options.method } : {}),
+    ...(options.url !== undefined ? { url: options.url } : {}),
     headers: {
       authorization: `Bearer ${token}`,
     },

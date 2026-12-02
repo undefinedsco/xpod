@@ -7,7 +7,11 @@ import {
 } from '@undefineds.co/models';
 
 import type { AuthContext } from '../../auth/AuthContext';
-import { podAccessError, type PodAccessFetchProvider } from '../pod/OwnerPodAccess';
+import {
+  podAccessError,
+  taskCredentialFromInvocationAuth,
+  type PodAccessFetchProvider,
+} from '../pod/OwnerPodAccess';
 import { resolveOwnerPodBaseUrl, type PodBaseUrlResolver } from '../pod/PodBaseUrlResolver';
 
 export type PodSelectedModelStatus = 'active' | 'inactive';
@@ -451,8 +455,10 @@ export class PodModelSelectionRepository {
     assertOwnerWebId(owner);
     assertAuthOwner(owner, auth);
     const podUrl = await resolveOwnerPodBaseUrl(owner, this.podBaseUrlResolver);
+    const taskCredential = taskCredentialFromInvocationAuth(owner, auth);
     const trustedFetch = await this.podAccess?.getPodFetch(owner, {
       ...(auth ? { auth } : {}),
+      ...(taskCredential ? { taskCredential } : {}),
       podBaseUrl: podUrl,
     });
     if (!trustedFetch) {

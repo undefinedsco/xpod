@@ -1,6 +1,6 @@
 import { buildAuthenticatedFetch } from '@inrupt/solid-client-authn-core';
 import { getLoggerFor } from 'global-logger-factory';
-import { hasSolidClientCredentialsAuthority, type AuthContext } from '../../auth/AuthContext';
+import { hasSolidClientCredentialsAuthority, type AuthContext, type TaskCredentialBinding } from '../../auth/AuthContext';
 import { SolidSessionError, type SolidSession, type SolidSessionFactory, type SolidClientCredential } from '../../auth/SolidSessionFactory';
 import {
   CALLER_DPOP_REPLAY_UNSUPPORTED,
@@ -28,11 +28,26 @@ export interface PodAccessRequestContext {
    * frozen at the `version` its binding recorded. Setting this means the request may not borrow
    * the API's stored key: an unusable grant fails the call so the caller reports why.
    */
-  taskCredential?: {
-    credentialRef?: string;
-    version?: number;
-    ownerGrant?: true;
-  };
+  taskCredential?: TaskCredentialBinding;
+}
+
+/**
+ * Extracts a task-layer credential binding carried by a verified internal invocation principal
+ * for the requested owner. Never returns a binding for a mismatched owner or non-invocation auth.
+ */
+export function taskCredentialFromInvocationAuth(
+  owner: string,
+  auth?: AuthContext,
+): TaskCredentialBinding | undefined {
+  if (
+    auth?.type === 'solid'
+    && auth.webId === owner
+    && auth.viaGatewayApiKey === true
+    && auth.internalInvocation === true
+  ) {
+    return auth.taskCredential;
+  }
+  return undefined;
 }
 
 /** A credential the task layer holds for an owner, with the grant it came from. */
@@ -116,8 +131,9 @@ export class OwnerPodAccess implements PodAccessFetchProvider {
       // A caller authenticated as somebody else never borrows this owner's credential.
       return undefined;
     }
-    if (context.taskCredential) {
-      return await this.taskCredentialFetch(owner, context.taskCredential);
+    const taskCredential = context.taskCredential ?? taskCredentialFromInvocationAuth(owner, auth);
+    if (taskCredential) {
+      return await this.taskCredentialFetch(owner, taskCredential);
     }
     if (hasSolidClientCredentialsAuthority(auth)) {
       // The caller's own interface key, already exchanged while authenticating this request: the
@@ -150,7 +166,9 @@ export class OwnerPodAccess implements PodAccessFetchProvider {
         ownerWebId: owner,
         ...(request.version !== undefined ? { version: request.version } : {}),
       })
-      : await this.taskCredentials.activeFor(owner);
+      : request.ownerGrant === true
+        ? await this.taskCredentials.activeFor(owner)
+        : undefined;
     if (!credential) {
       return undefined;
     }

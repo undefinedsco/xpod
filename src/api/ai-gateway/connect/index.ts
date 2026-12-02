@@ -27,7 +27,11 @@ import {
 } from '../providers/ProviderRegistry';
 import type { OfferingAuthorizationMethod } from '../providers/OfferingAuthorization';
 import type { AuthContext } from '../../auth/AuthContext';
-import { podAccessError, type PodAccessFetchProvider } from '../pod/OwnerPodAccess';
+import {
+  podAccessError,
+  taskCredentialFromInvocationAuth,
+  type PodAccessFetchProvider,
+} from '../pod/OwnerPodAccess';
 import { resolveOwnerPodBaseUrl, type PodBaseUrlResolver } from '../pod/PodBaseUrlResolver';
 import { OAuthConnectCredentialStore } from './OAuthConnectAdapter';
 import type { AuthorizationCodeCallbackReceiver } from './LoopbackAuthorizationCallbackReceiver';
@@ -861,8 +865,10 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
     auth: AuthContext | undefined,
     podBaseUrl: string,
   ): Promise<typeof fetch> {
+    const taskCredential = taskCredentialFromInvocationAuth(owner, auth);
     const podFetch = await this.podAccess?.getPodFetch(owner, {
       ...(auth ? { auth } : {}),
+      ...(taskCredential ? { taskCredential } : {}),
       podBaseUrl,
     });
     if (!podFetch) {

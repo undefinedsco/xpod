@@ -73,6 +73,7 @@ export interface GatewayApiKeyAuthenticatorOptions {
 
 const INVALID_GATEWAY_API_KEY = 'Invalid gateway API key';
 export const DEFAULT_GATEWAY_API_KEY_SCOPES = ['models:read', 'inference:write'] as const;
+const TASK_INVOCATION_ALLOWED_SCOPES = new Set<string>(DEFAULT_GATEWAY_API_KEY_SCOPES);
 
 export class GatewayApiKeyAuthenticator implements Authenticator {
   private readonly repository?: GatewayAccessKeyRepository;
@@ -115,7 +116,7 @@ export class GatewayApiKeyAuthenticator implements Authenticator {
   public async authenticate(request: IncomingMessage): Promise<AuthResult> {
     const bearer = this.readBearer(request);
     if (bearer?.startsWith('xpod_inv_v1.')) {
-      return this.authenticateInvocationToken(bearer);
+      return this.authenticateInvocationToken(bearer, request);
     }
     const parsed = bearer ? parseGatewayApiKey(bearer) : undefined;
     if (!parsed) {
@@ -178,9 +179,9 @@ export class GatewayApiKeyAuthenticator implements Authenticator {
     return { success: true, context };
   }
 
-  private authenticateInvocationToken(token: string): AuthResult {
+  private authenticateInvocationToken(token: string, request: IncomingMessage): AuthResult {
     const claims = this.invocationTokenCodec?.decode(token);
-    if (!claims || !this.validInvocationClaims(claims)) {
+    if (!claims || !this.validInvocationClaims(claims, request)) {
       return invalidGatewayApiKey();
     }
     const context = {
@@ -193,6 +194,7 @@ export class GatewayApiKeyAuthenticator implements Authenticator {
       gatewayKeyFingerprint: fingerprintGatewayBearer(token),
       scopes: claims.scopes,
       tokenType: 'Bearer',
+      ...(claims.taskCredential ? { taskCredential: claims.taskCredential } : {}),
     } as SolidAuthContext & {
       viaGatewayApiKey: true;
       internalInvocation: true;
@@ -203,16 +205,22 @@ export class GatewayApiKeyAuthenticator implements Authenticator {
     return { success: true, context };
   }
 
-  private validInvocationClaims(claims: InvocationTokenClaims): boolean {
+  private validInvocationClaims(claims: InvocationTokenClaims, request: IncomingMessage): boolean {
     const now = this.now().getTime();
-    return (
-      claims.deployment === this.deployment
-      && (!this.invocationTokenAudience || claims.audience === this.invocationTokenAudience)
-      && (!this.invocationTokenIssuer || claims.issuer === this.invocationTokenIssuer)
-      && claims.issuedAt.getTime() <= now + this.maxClockSkewMs
-      && claims.expiresAt.getTime() > now
-      && hasRequiredScopes(claims.scopes, this.requiredScopes)
-    );
+    if (
+      claims.deployment !== this.deployment
+      || (this.invocationTokenAudience && claims.audience !== this.invocationTokenAudience)
+      || (this.invocationTokenIssuer && claims.issuer !== this.invocationTokenIssuer)
+      || claims.issuedAt.getTime() > now + this.maxClockSkewMs
+      || claims.expiresAt.getTime() <= now
+      || !hasRequiredScopes(claims.scopes, this.requiredScopes)
+    ) {
+      return false;
+    }
+    if (claims.taskCredential !== undefined) {
+      return isAllowedTaskInvocationRequest(claims.scopes, request);
+    }
+    return true;
   }
 
   private readBearer(request: IncomingMessage): string | undefined {
@@ -253,4 +261,43 @@ function isExpired(record: GatewayAccessKeyRecord, now: Date): boolean {
 
 function hasRequiredScopes(scopes: string[], requiredScopes: string[]): boolean {
   return requiredScopes.every((scope) => scopes.includes(scope));
+}
+
+function isAllowedTaskInvocationRequest(scopes: string[], request: IncomingMessage): boolean {
+  if (scopes.length === 0 || !scopes.every((scope) => TASK_INVOCATION_ALLOWED_SCOPES.has(scope))) {
+    return false;
+  }
+  const required = requiredTaskInvocationScope(request);
+  return required !== undefined && scopes.includes(required);
+}
+
+function requiredTaskInvocationScope(request: IncomingMessage): 'models:read' | 'inference:write' | undefined {
+  if (typeof request.url !== 'string' || !request.url.startsWith('/') || request.url.startsWith('//')) {
+    return undefined;
+  }
+  if (typeof request.method !== 'string') {
+    return undefined;
+  }
+  const method = request.method.toUpperCase();
+  let pathname: string;
+  try {
+    const parsed = new URL(request.url, 'http://localhost');
+    const rawPath = request.url.split('?', 1)[0];
+    if (parsed.hash || parsed.pathname !== rawPath) {
+      return undefined;
+    }
+    pathname = parsed.pathname;
+  } catch {
+    return undefined;
+  }
+  if (method === 'GET' && pathname === '/v1/models') {
+    return 'models:read';
+  }
+  if (
+    method === 'POST'
+    && (pathname === '/v1/chat/completions' || pathname === '/v1/responses' || pathname === '/v1/messages')
+  ) {
+    return 'inference:write';
+  }
+  return undefined;
 }
