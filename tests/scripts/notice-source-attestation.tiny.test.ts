@@ -10,6 +10,8 @@ import {
   inspectNoticeSourceArchive, inspectNoticeGitObjectPaths, inspectPiDurableNoticeSourceArchive,
   NOTICE_SOURCE_ARCHIVE_PACKED_BYTES, PI_DURABLE_NOTICE_SOURCE_ARCHIVE_PACKED_BYTES,
 } from '../../scripts/lib/notice-source-archive';
+import { inspectRegistryLegalArchive } from '../../scripts/lib/independent-admission/legal-registry-originals';
+import { verifyPiTuiNativeNoticeHistory } from '../../scripts/lib/pi-tui-native-notice-history';
 const policy={repository:'zed-industries/codex-acp',commit:'e979e7c43f068d8e5f166fa38d201dc52ee092c5',workflow:'.github/workflows/release.yml',ref:'refs/heads/main',packageName:'@zed-industries/codex-acp',packageVersion:'0.9.5'};
 test('official verification argv fixes certificate issuer, identity, source and subject algorithm',()=>{
  const argv=noticeAttestationPolicy(policy);expect(argv).toContain('https://token.actions.githubusercontent.com');expect(argv).toContain('https://github.com/zed-industries/codex-acp/.github/workflows/release.yml@refs/heads/main');expect(argv).toContain('--deny-self-hosted-runners');expect(argv).toContain('sha512');
@@ -226,4 +228,33 @@ test('Standard Webhooks notice is limited to the verified JavaScript publishing 
   const changed=new Map(members).set(key,Buffer.from('changed'));
   expect(()=>standardWebhooksNoticeMembers(format,signed,changed)).toThrow('source original differs');
  }
+});
+
+
+test('Pi TUI historical terms require all compact release members and the original prebuilds', () => {
+  const supplements = path.resolve(import.meta.dir, '../../packages/xpod-api/notice-supplements');
+  const read = (name: string) => readFileSync(path.join(supplements, name));
+  const entry = JSON.parse(read('index.json').toString()).entries
+    .find((row: { name: string }) => row.name === '@earendil-works/pi-tui');
+  const source = entry.sourceOriginals;
+  const release = inspectNoticeGitObjectPaths(read(source.archive.path), source.commit, 4 * 1024 ** 2);
+  const npm = inspectRegistryLegalArchive({
+    name: entry.name, version: entry.version, integrity: entry.provenance.archiveIntegrity,
+  }, read(entry.registryOriginals.metadata.path), read(entry.registryOriginals.archive.path));
+  const publisher = new Map<string, Buffer>(npm.entries.filter(row => row.type === 'file')
+    .map(row => [row.path.slice('package/'.length), Buffer.from(row.content)]));
+  const history = read(entry.nativeHistory.archive.path);
+  const verify = (packageFiles: ReadonlyMap<string, Buffer>, released: ReadonlyMap<string, Buffer>) =>
+    verifyPiTuiNativeNoticeHistory(history, source.attestation.policy, packageFiles, released, 4 * 1024 ** 2);
+
+  expect(verify(publisher, release.members).commits).toHaveLength(2);
+  const prebuilds = [...publisher.keys()].filter(name => name.startsWith('native/') && name.endsWith('.node'));
+  expect(prebuilds).toHaveLength(6);
+  for (const name of release.members.keys()) {
+    const incomplete = new Map(release.members);
+    incomplete.delete(name);
+    expect(() => verify(publisher, incomplete)).toThrow('signed release member differs');
+  }
+  const changedPublisher = new Map(publisher).set(prebuilds[0]!, Buffer.from('unverified binary'));
+  expect(() => verify(changedPublisher, release.members)).toThrow('publisher member differs');
 });

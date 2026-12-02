@@ -185,7 +185,9 @@ function verifyHistoricalNativeTerms(
  publisher: ReadonlyMap<string, Buffer>,
  source: ReturnType<typeof sourceProof> | undefined,
 ) {
- if (!source || source.format !== undefined) throw new Error('Native notice history requires signed source originals');
+ if (!source || !policy) throw new Error('Native notice history requires signed source originals');
+ // The history verifier checks every required release-time member against
+ // this signed source map, including for compact Git object proofs.
  const archive = read(reference, PI_TUI_HISTORY_PACKED_BYTES);
  budget.packed += archive.length;
  if (budget.packed > REGISTRY_LEGAL_ORIGINAL_LIMITS.groupPackedBytes) {

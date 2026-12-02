@@ -450,6 +450,77 @@
       ]
     },
     {
+      "name": "@earendil-works/pi-tui",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-tui/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-1.7.0.tgz",
+        "archiveIntegrity": "sha512-C6vkUYGTeDdl/cMIbFOabSEPMRy9HuaUV76PS2BhvSmWifO5y8Rz8/LgFWqGIIFS7RMqu0gdeEpdXfH8jIp05g==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-tui-1.7.0.tgz",
+          "bytes": 557785,
+          "sha256": "6c7a96f2012685c3a6a4323bec7b06a46adb560e31d65e34e60fb4627d82d5b1"
+        },
+        "metadata": {
+          "path": "originals/pi-tui-1.7.0.json",
+          "bytes": 2919,
+          "sha256": "02710e88ca2420a4119af00900b0b450b0b41cb758b34fcfdf18c0b14771680b"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/tui",
+        "archive": {
+          "path": "originals/pi-tui-1.7.0-release-git-objects.tar.gz",
+          "bytes": 52292,
+          "sha256": "f436a966551486a4990e555354754cca31619b51cc9489a9a50398aefa9fcba8"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-tui",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-tui-1.7.0-attestation.json",
+            "bytes": 14569,
+            "sha256": "1d12ae5da28cc8316cb0162505bc4be734a523bb738a1b52b297f8e21d5540f6"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ],
+      "nativeHistory": {
+        "archive": {
+          "path": "originals/pi-tui-1.7.0-native-history-git-objects.tar.gz",
+          "bytes": 969624,
+          "sha256": "56cac06e9d5c4e8b77751d846d6d005163e6fc007b71f12127787f19da2ee4cd"
+        }
+      }
+    },
+    {
       "name": "@inrupt/oidc-client-ext",
       "version": "3.1.1",
       "files": [
