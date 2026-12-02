@@ -393,7 +393,7 @@
     },
     "packages/xpod-client": {
       "name": "@undefineds.co/xpod-client",
-      "version": "0.1.0-preview.2",
+      "version": "0.1.0-preview.3",
       "devDependencies": {
         "@inrupt/solid-client-authn-node": "^3.1.1",
         "@types/node": "^24.10.1",
