@@ -163,7 +163,9 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/.test-data"
           root="$GITHUB_WORKSPACE/.test-data/api-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ matrix.target }}"
           echo "API_PRODUCT_ROOT=$root" >> "$GITHUB_ENV"
-          python3 scripts/api-module-producer.py --target "${{ matrix.target }}" --out "$root" --workspace-recipe api-ui-root-minimal-v2
+          python3 scripts/api-module-producer.py --target "${{ matrix.target }}" --out "$root" \
+            --workspace-recipe api-ui-root-minimal-v2 \
+            --notice-supplement packages/xpod-api/notice-supplements
       # The producer installs only the API workspaces; the release scripts need the root ones.
       - run: bun install --frozen-lockfile
       - name: Stamp, check and install with the CLI it ships for

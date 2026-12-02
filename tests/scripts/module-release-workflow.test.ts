@@ -125,6 +125,7 @@ describe('module release workflow', () => {
     expect(publish.stdout).toContain('API publication requires verified release materials');
     const commands = api.steps.map(step => step.run ?? '').join('\n');
     expect(commands).toContain('scripts/api-module-producer.py');
+    expect(commands).toContain('--notice-supplement packages/xpod-api/notice-supplements');
     expect(commands).toContain('--directory packages/xpod-api');
     expect(commands).not.toContain('--publishable');
     expect(commands).toContain('check-package.ts "$tarball" --module api --target');

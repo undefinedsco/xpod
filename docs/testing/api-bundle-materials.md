@@ -116,6 +116,8 @@ macOS arm64 的 `.24` 预览解包为 384.26 MiB，其中 Codex ACP 的入口和
 
 `@undefineds.co/models` 0.2.60 和 0.2.64 的发布元数据均缺 `license` 和 `gitHead`，对应源码标签的根目录未找到具名条款。两项在实包中的源码库存均无完整条款。需要 Models 发布方提供适用于这些发行物的原件与来源绑定。[Models v0.2.60](https://github.com/undefinedsco/models/tree/v0.2.60) · [Models v0.2.64](https://github.com/undefinedsco/models/tree/v0.2.64)
 
+模块发布的 API `check` 路径将仓库中的补件目录交给同一生产器。生产器根据不可变索引选择目标平台的审核版验证器，构建后按原有流程检查并安装归档。独立制品观察器的四平台证据仍需复验。
+
 ### Pi 1.7 四平台 API 预览
 
 四个 `0.0.0-pi17-validation.31` 私有 API 归档从源码树 `ab2a3d7abe6f2531430e8ee8399fdd36b4ccfa15` 分别生成。不同平台的本地验证提交各自写入包内。两种运行时均通过安装和健康检查，原归档的清单成员逐字节检查，并与包内记录核对了权限和大小。
