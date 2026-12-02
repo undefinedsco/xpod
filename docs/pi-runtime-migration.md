@@ -92,6 +92,10 @@ Linux arm64 隔离测试使用 Google 发布清单验证 AGY 1.5.18，并用 Git
 | 外部执行器 | Claude 与 AGY 的官方客户端已在隔离环境通过 ACP 握手和沙箱探针。 | 分别核对已授权账号的文本、工具、审批、取消、恢复与适用计费。[执行器验收矩阵](external-agent-executors.md#7-验收矩阵) |
 | ChatGPT 订阅 | 本机受控上游覆盖授权、刷新、推理与撤销。 | 确认真实应用身份、套餐权限、部署和用途范围，并完成获授权账号的真实推理后启用。[模型与订阅验收矩阵](pi-native-provider-integration.md#13-验收矩阵) |
 
+提交 `2ef29fb3a7a344223eb73be9ba4ac18d0ec318fa` 的四平台私有 API 预览各通过包检查、Bun 和 Node 安装启动，以及外置源码包和 838 个提交文件的逐文件校验。解包大小介于 317,491,530 与 317,701,722 字节之间。macOS x64 与 Linux x64 使用 Rosetta，Linux arm64 使用原生 ARM64 Alpine 虚拟机。四套输入收集均因正式准入材料未齐而阻塞。
+
+同一提交的 macOS arm64 本地桌面预览 ZIP 摘要为 `18b71f40e7c112ae6761493644c6816f9dfa21a1feef893be3a5cd75aa33eace`。应用使用本地签名和 staging 保留的 QLever 原件。隔离环境从 ZIP 和同一应用树生成的本地 DMG 分别启动 Local Gateway，验证了应用持有的 CLI 子进程与退出清理。真实 Electron 通过 OIDC 登录独立 Pod，显示一个 OpenCode Go 入口、两条连接及一条共享模型。停用共享模型后保留两个独有选择，刷新后重新启用可恢复两条原始模型引用。本地回环更新源验证了临时签名基线 `.0` 更新到原始 `.1` ZIP，下载校验、应用替换和重新启动均通过。正式制品、正式发布版升级基线及目标部署仍待验收。
+
 在 `.26` 私有制品的 arm64 和 x64 Gateway 中，同一 Pod 的 Messages 与 Embeddings 使用独立自定义连接时，连接仓储按服务商合并模型，导致 Messages 请求选错连接。已按各连接对应的 Provider 资源读取模型选择，保留服务商级目录合并。修复后的 `.27` 私有 API 归档来自同一源码树 `2a95fbe79596a735e90bca3b99e559d71d63df77`。四个目标各以 Bun 和 Node 安装并启动一次 Gateway。八次均通过认证 Pod 读写、无效客户端凭据返回 401、有效模型列表返回 200，以及流式和非流式 Chat、Responses、Messages 与单条和批量 Embeddings。Responses 另验证了工具 ID、参数、用量与工具结果续作。上游均为受控回环服务。
 
 同一源码树 `ab2a3d7abe6f2531430e8ee8399fdd36b4ccfa15` 的四个 `.31` 私有归档均通过包检查、Bun 和 Node 安装启动，以及归档文件清单和两份 UI 构建原始日志的摘要核对。

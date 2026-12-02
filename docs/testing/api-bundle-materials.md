@@ -128,11 +128,21 @@ API 模块发布的 `check` 和 `publish` 共用同一生产器和仓库内补�
 
 `module-release.yml` 的 API `check` 模式保留包清单的私有状态，允许执行包检查和安装。GitHub 的四平台检查共用同次运行、同一提交构建的 CLI 和 client。正式发布仍从公开 npm 取锁定版本。查询此候选的 CLI `0.1.0-preview.4` 返回 404，client `0.1.0-preview.2` 返回 200。发布仍要求正式准入。此 macOS 预览仍列出 11 项缺失的运行依赖条款原件，当前提交的四平台正式准入和 npm 发布回读仍待验证。
 
+再次核对 client `0.1.0-preview.2` 时，注册表归档和当前版本的打包产物都包含 26 个文件，入口、运行时、输入清单和归档摘要存在差异。实际调用发布预检后，在进入上传前按不可变版本规则拒绝。工作区 client 因此升至开放的 `0.1.0-preview.3`，根锁与 CLI 发布锁同步更新。CLI 保留仍未占用的 `0.1.0-preview.4`。两个新坐标的公开版本端点均返回 404。正式 CLI/client 发布和 API 公开安装回读仍待完成。[client 注册表版本](https://registry.npmjs.org/%40undefineds.co%2fxpod-client/0.1.0-preview.2)
+
+本地修改树已通过 CLI/client 的正式打包入口。生成的 CLI 清单精确依赖 client `0.1.0-preview.3`，两个包均通过包检查。用该组合安装先前的 macOS arm64 私有 API 归档后，Bun 与 Node 均通过健康检查。这个结果验证了新消费者与既有预览归档的兼容性。正式验收仍需在 staging 的同一不可变提交重新构建并读回注册表制品。
+
+现有 staging 提交 `5c173e753a04bfbd1d55d05582f5a327f6bd3787` 的模块发布运行 `46812562362` 四个 API 构建任务均成功。首次上传 macOS arm64 时，npm 对 `PUT` 返回 HTTP 503，注册表验证和安装任务未执行。随后查询四个 `0.0.0-preview.1` 精确坐标皆返回 404。该运行绑定的源码早于本规格候选。[staging 模块发布运行](https://github.com/undefinedsco/xpod/actions/runs/46812562362)
+
 ### 旧版运行依赖的原始条款
 
 `negotiate@1.0.1` 的锁定 npm 包和发布源码提交 `5f9490076026a88a5b5420f69862f238f983531e` 均含完整 BSD 两条款文件头。发布包、源码归档和 macOS arm64 预览包中的 `negotiate.js` 字节一致，SHA-256 为 `aeb5ab8b7942d769681b559bb1271cea5673089484e1eecd4d6329c6b1742818`。校验器要求包清单的旧版 FreeBSD 声明、JS 入口文件和完整文件头同时匹配。补件保留整个原始文件，并校验其与两份上游归档中的成员一致。源码库存中该包的完整文件集摘要也与 npm 发行物一致。用相同冻结锁在 `f976a65fb` 的 macOS arm64 预览 stage 副本重放和复验后，缺失的运行侧条款从 11 项降至 10 项。此记录为原件收集，正式准入仍待完成。[发布源码](https://github.com/RubenVerborgh/negotiate-js/tree/5f9490076026a88a5b5420f69862f238f983531e)
 
 并行核对的 `asyncjoin@1.2.4` 和 `sparqlalgebrajs@4.3.8/5.0.2` 在各自发布源码提交和 npm 归档中均未找到完整条款，现存包清单仅声明 MIT。保留为缺件。[asyncjoin 发布源码](https://github.com/comunica/asyncjoin/tree/46721bc5fbe3e71bd264bf8df8a0884322243650) · [SPARQLAlgebra.js 4.3.8 发布源码](https://github.com/jvherweg/SPARQLAlgebra.js/tree/3b7d4cb389ba804f1d85d46ab9fda0053fb440f6) · [SPARQLAlgebra.js 5.0.2 发布源码](https://github.com/jvherweg/SPARQLAlgebra.js/tree/92b1f000c393b826cb37a883f1a295bf41e84324)
+
+保留 `tr46@0.0.3` 的缺件状态。带条款的 `tr46@1.0.0` 超出 `whatwg-url@5.0.0` 的 `~0.0.3` 依赖范围，且移除了该父包读取的 `PROCESSING_OPTIONS`。在父包原始实现中换入该版本后，三个测试 URL 均抛出 `TypeError`，包括一个 ASCII 域名和两个国际化域名。升级需要从父包及其调用方验证 URL 行为。[tr46 1.0.0 npm 原始归档](https://registry.npmjs.org/tr46/-/tr46-1.0.0.tgz)
+
+Comunica Hydra 元数据提取器的 `5.5.1` 仍固定依赖 `uritemplate@0.3.4`。三个替代归档都携带具名条款文件，但有兼容差异。`url-template@2.0.8` 直接替换时无法通过真实提取器的搜索表单调用，绑定 `parse` 后三条普通搜索样例通过。它与 `3.1.1` 在原包 29 条发布夹具中各匹配 11 条。`uri-template@2.0.0` 匹配 23 条，并引入 `pct-encode`。已检查的 `pct-encode@1.0.0` 和 `1.0.1` 归档均缺具名条款文件。锁与发布准入维持现状。[Comunica Hydra 提取器 5.5.1 npm 元数据](https://registry.npmjs.org/@comunica%2factor-rdf-metadata-extract-hydra-controls/5.5.1) · [url-template 原始仓库](https://github.com/bramstein/url-template) · [uri-template 原始仓库](https://github.com/grncdr/uri-template)
 
 ### AWS SDK 运行依赖的发布来源
 
