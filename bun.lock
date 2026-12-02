@@ -128,7 +128,7 @@
     },
     "packages/ai-connections": {
       "name": "@undefineds.co/ai-connections",
-      "version": "0.1.7",
+      "version": "0.1.8",
       "dependencies": {
         "@undefineds.co/ai-connections-runtime": "workspace:*",
         "@undefineds.co/extension-sdk": "workspace:*",
@@ -153,7 +153,7 @@
     },
     "packages/ai-connections-runtime": {
       "name": "@undefineds.co/ai-connections-runtime",
-      "version": "0.1.6",
+      "version": "0.1.7",
       "dependencies": {
         "@undefineds.co/extension-host-contracts": "workspace:*",
         "@undefineds.co/models": "0.2.63",
@@ -167,14 +167,14 @@
     },
     "packages/extension-host-contracts": {
       "name": "@undefineds.co/extension-host-contracts",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "devDependencies": {
         "typescript": "5.5",
       },
     },
     "packages/extension-sdk": {
       "name": "@undefineds.co/extension-sdk",
-      "version": "0.1.6",
+      "version": "0.1.7",
       "dependencies": {
         "@inrupt/solid-client": "^3.0.0",
         "@undefineds.co/extension-host-contracts": "workspace:*",
@@ -197,7 +197,7 @@
     },
     "packages/pod-collections": {
       "name": "@undefineds.co/pod-collections",
-      "version": "0.1.6",
+      "version": "0.1.7",
       "dependencies": {
         "@tanstack/db": "0.9.0",
         "@tanstack/react-db": "0.3.8",
@@ -217,7 +217,7 @@
     },
     "packages/pod-settings": {
       "name": "@undefineds.co/pod-settings",
-      "version": "0.1.5",
+      "version": "0.1.6",
       "dependencies": {
         "@undefineds.co/shared-ui": "workspace:*",
       },
@@ -227,7 +227,7 @@
     },
     "packages/shared-ui": {
       "name": "@undefineds.co/shared-ui",
-      "version": "0.1.5",
+      "version": "0.1.6",
       "dependencies": {
         "@radix-ui/react-avatar": "^1.1.11",
         "@radix-ui/react-dialog": "^1.1.15",
@@ -255,7 +255,7 @@
     },
     "packages/solid-sdk": {
       "name": "@undefineds.co/solid-sdk",
-      "version": "0.1.5",
+      "version": "0.1.6",
       "dependencies": {
         "@inrupt/solid-client-authn-browser": "^3.1.1",
         "zustand": "^5.0.13",
@@ -272,7 +272,7 @@
     },
     "packages/tasks": {
       "name": "@undefineds.co/tasks",
-      "version": "0.1.6",
+      "version": "0.1.7",
       "dependencies": {
         "@undefineds.co/extension-sdk": "workspace:*",
         "@undefineds.co/shared-ui": "workspace:*",
