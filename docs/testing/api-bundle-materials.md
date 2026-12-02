@@ -106,7 +106,9 @@ macOS arm64 的 `.24` 预览解包为 384.26 MiB，其中 Codex ACP 的入口和
 
 `packages/xpod-api/notice-supplements` 保留 `type-fest@2.19.0` 的 npm 元数据、发行包、精确发布提交的归档及 MIT 和 CC0 两份原始条款。用同一 `bun.lock` 在原 stage 的隔离副本中生成 notice 并读回复验，完整文件库存与实包对应。[type-fest 发布源码](https://github.com/sindresorhus/type-fest/tree/d07df21f8b79e35ad8411cb9ceb8b5cb8f40f9d4)
 
-同一目录补入 `@rubensworks/saxes@6.0.1` 的锁定 npm 发行物、发布提交归档及其原始 ISC 条款。校验器重新匹配了运行副本与源码库存中的完整发行物，确认两份库存都可使用这份原件。该快照仍有 64 项待补源码条款、23 项待补运行侧具名条款。[saxes 发布源码](https://github.com/rubensworks/saxes/tree/0f36739ccb43a87c50408e1e713382cda09e0b05)
+同一目录补入 `@rubensworks/saxes@6.0.1` 的锁定 npm 发行物、发布提交归档及其原始 ISC 条款。校验器重新匹配了运行副本与源码库存中的完整发行物，确认两份库存都可使用这份原件。[saxes 发布源码](https://github.com/rubensworks/saxes/tree/0f36739ccb43a87c50408e1e713382cda09e0b05)
+
+从先前保留的原件补入 `undici-types@5.26.5` 与三个 Inrupt 3.1.1 包的原始 MIT 条款。实包中四个运行副本均通过验证，源码库存中 `undici-types`、`oidc-client-ext` 和 `solid-client-authn-node` 的发行物文件指纹相符。`solid-client-authn-core` 的源码库存指纹与 npm 归档不同，该项仍待补。当前快照还缺 61 项源码条款和 19 项运行侧具名条款。[Undici 发布源码](https://github.com/nodejs/undici/tree/9197790ae0d015b40b75fd0c5cdb7420704b5272) · [Inrupt 发布源码](https://github.com/inrupt/solid-client-authn-js/tree/94e54693a4fabf67c331c7b9af2bdb5e9d390992)
 
 `standardwebhooks@1.3.0` 的 npm 包声明 MIT。精确发布提交的仓库根 LICENSE 是 Apache-2.0，MIT 原件位于 `libraries/LICENSE`，且源码中的 JavaScript 包清单也声明 MIT。npm 元数据未声明包目录，现有校验器无法将该子目录的条款绑定到 npm 包，因此这项继续待补。[Standard Webhooks 发布源码](https://github.com/standard-webhooks/standard-webhooks/tree/daee8284cfe9d4e435ec16e3e68a8f30084d6aaf)
 

@@ -2,6 +2,135 @@
   "schemaVersion": 1,
   "entries": [
     {
+      "name": "@inrupt/oidc-client-ext",
+      "version": "3.1.1",
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/844fb3d1fcba1b7b2c04887fa108174167fe4ba40e5a4c6e67490c3b71731b49.txt",
+          "sha256": "844fb3d1fcba1b7b2c04887fa108174167fe4ba40e5a4c6e67490c3b71731b49"
+        }
+      ],
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40inrupt%2Foidc-client-ext/3.1.1",
+        "archiveUrl": "https://registry.npmjs.org/@inrupt/oidc-client-ext/-/oidc-client-ext-3.1.1.tgz",
+        "archiveIntegrity": "sha512-vftKD2u5nufZTFkdUDMS3Uxj5xNQwArP11OFaALFkq6/3RwCAhe3lwOv8hNzL7Scv98T+KbAErBM0TwGGrS69g==",
+        "gitHead": "94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "noticeUrl": "https://codeload.github.com/inrupt/solid-client-authn-js/tar.gz/94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "repositoryUrl": "https://github.com/inrupt/solid-client-authn-js"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/inrupt-oidc-client-ext-3.1.1.tgz",
+          "bytes": 19556,
+          "sha256": "236cdfe76e8508585d45bd6b962e1a97a112a401f2ce23e14e8dd57df3d159e5"
+        },
+        "metadata": {
+          "path": "originals/inrupt-oidc-client-ext-3.1.1.json",
+          "bytes": 3210,
+          "sha256": "eb247cc29a49f4a40bcb4bd43422d15348e227520e9114e96999a43e5f3043db"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/inrupt/solid-client-authn-js",
+        "commit": "94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "url": "https://codeload.github.com/inrupt/solid-client-authn-js/tar.gz/94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "packageDirectory": "",
+        "archive": {
+          "path": "originals/inrupt-solid-client-authn-3.1.1-source.tar.gz",
+          "bytes": 1570312,
+          "sha256": "133deb71656abf36e351b7916d6abfe2aa3608c7405c9a566d48ee3802105909"
+        }
+      }
+    },
+    {
+      "name": "@inrupt/solid-client-authn-core",
+      "version": "3.1.1",
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/844fb3d1fcba1b7b2c04887fa108174167fe4ba40e5a4c6e67490c3b71731b49.txt",
+          "sha256": "844fb3d1fcba1b7b2c04887fa108174167fe4ba40e5a4c6e67490c3b71731b49"
+        }
+      ],
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40inrupt%2Fsolid-client-authn-core/3.1.1",
+        "archiveUrl": "https://registry.npmjs.org/@inrupt/solid-client-authn-core/-/solid-client-authn-core-3.1.1.tgz",
+        "archiveIntegrity": "sha512-1oDSQCh/pVtPlTyvLQ2uwHo+hpLJF7izg82tjB+Ge8jqGYwkQyId0BrfncpCk//uJXxgRIcfAQp2MhXYbZo80Q==",
+        "gitHead": "94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "noticeUrl": "https://codeload.github.com/inrupt/solid-client-authn-js/tar.gz/94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "repositoryUrl": "https://github.com/inrupt/solid-client-authn-js"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/inrupt-solid-client-authn-core-3.1.1.tgz",
+          "bytes": 74531,
+          "sha256": "23184dcebab342826845acebdfa7e67a08d85cc8e8fa6ed89ae998cae042881f"
+        },
+        "metadata": {
+          "path": "originals/inrupt-solid-client-authn-core-3.1.1.json",
+          "bytes": 3088,
+          "sha256": "827a151c8400ebf5da0497d1e89f78bf9f7a062a67b1863d681232780cc4be57"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/inrupt/solid-client-authn-js",
+        "commit": "94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "url": "https://codeload.github.com/inrupt/solid-client-authn-js/tar.gz/94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "packageDirectory": "",
+        "archive": {
+          "path": "originals/inrupt-solid-client-authn-3.1.1-source.tar.gz",
+          "bytes": 1570312,
+          "sha256": "133deb71656abf36e351b7916d6abfe2aa3608c7405c9a566d48ee3802105909"
+        }
+      }
+    },
+    {
+      "name": "@inrupt/solid-client-authn-node",
+      "version": "3.1.1",
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/844fb3d1fcba1b7b2c04887fa108174167fe4ba40e5a4c6e67490c3b71731b49.txt",
+          "sha256": "844fb3d1fcba1b7b2c04887fa108174167fe4ba40e5a4c6e67490c3b71731b49"
+        }
+      ],
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40inrupt%2Fsolid-client-authn-node/3.1.1",
+        "archiveUrl": "https://registry.npmjs.org/@inrupt/solid-client-authn-node/-/solid-client-authn-node-3.1.1.tgz",
+        "archiveIntegrity": "sha512-Xv+xFA2SG/wx2Yok4wmnwq2aIXjdE1pPc6Vx5JtucIm4sbqoxeXAf6xHW0vrxvILBETLMQzxNP+sLZtL/gfjQw==",
+        "gitHead": "94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "noticeUrl": "https://codeload.github.com/inrupt/solid-client-authn-js/tar.gz/94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "repositoryUrl": "https://github.com/inrupt/solid-client-authn-js"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/inrupt-solid-client-authn-node-3.1.1.tgz",
+          "bytes": 118749,
+          "sha256": "9d84408a5e3aa50d2bef117ebda9ba1d05b88b0b6d58434814a8c93decc52e44"
+        },
+        "metadata": {
+          "path": "originals/inrupt-solid-client-authn-node-3.1.1.json",
+          "bytes": 3285,
+          "sha256": "8454be732678396f1c3162ca2b636aaf583cbc6dfa8ce0bfbf4a48772f7b7725"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/inrupt/solid-client-authn-js",
+        "commit": "94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "url": "https://codeload.github.com/inrupt/solid-client-authn-js/tar.gz/94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "packageDirectory": "",
+        "archive": {
+          "path": "originals/inrupt-solid-client-authn-3.1.1-source.tar.gz",
+          "bytes": 1570312,
+          "sha256": "133deb71656abf36e351b7916d6abfe2aa3608c7405c9a566d48ee3802105909"
+        }
+      }
+    },
+    {
       "name": "@rubensworks/saxes",
       "version": "6.0.1",
       "provenance": {
@@ -92,6 +221,49 @@
           "sourceOrigin": "source-archive"
         }
       ]
+    },
+    {
+      "name": "undici-types",
+      "version": "5.26.5",
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/a6db8096b2707bc0102d256917d4d33f298ba36d8c3f25de067a2b5bb379db27.txt",
+          "sha256": "a6db8096b2707bc0102d256917d4d33f298ba36d8c3f25de067a2b5bb379db27"
+        }
+      ],
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/undici-types/5.26.5",
+        "archiveUrl": "https://registry.npmjs.org/undici-types/-/undici-types-5.26.5.tgz",
+        "archiveIntegrity": "sha512-JlCMO+ehdEIKqlFxk6IfVoAUVmgz7cU7zD/h9XZ0qzeosSHmUJVOzSQvvYSYWXkFXC+IfLKSIffhv0sVZup6pA==",
+        "gitHead": "9197790ae0d015b40b75fd0c5cdb7420704b5272",
+        "noticeUrl": "https://codeload.github.com/nodejs/undici/tar.gz/9197790ae0d015b40b75fd0c5cdb7420704b5272",
+        "repositoryUrl": "https://github.com/nodejs/undici"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/undici-types-5.26.5.tgz",
+          "bytes": 17979,
+          "sha256": "503bffdea1bee0526fb2ac75a4ac01ee5e712f251fabdeb8da4b408a519ed465"
+        },
+        "metadata": {
+          "path": "originals/undici-types-5.26.5.json",
+          "bytes": 1724,
+          "sha256": "fc08f82c353267e977c38171339ed689d541661296da62ad30d1285e6046c977"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/nodejs/undici",
+        "commit": "9197790ae0d015b40b75fd0c5cdb7420704b5272",
+        "url": "https://codeload.github.com/nodejs/undici/tar.gz/9197790ae0d015b40b75fd0c5cdb7420704b5272",
+        "packageDirectory": "",
+        "archive": {
+          "path": "originals/undici-types-5.26.5-source.tar.gz",
+          "bytes": 2296840,
+          "sha256": "51f66d15aeba730840f82093820e33a61047c61ce208a37e9aa537ced33a5917"
+        }
+      }
     }
   ]
 }
