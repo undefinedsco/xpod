@@ -396,6 +396,7 @@ export function registerCommonServices(
       // The hermetic acceptance stack may allow only its own exact loopback origin.
       allowedPrivateOrigins: process.env.XPOD_ACCEPTANCE_PROVIDER_ORIGIN
         ? [process.env.XPOD_ACCEPTANCE_PROVIDER_ORIGIN] : [],
+      // Trust the local host proxy for explicitly configured connections.
       systemProxy: config.edition === 'local' ? discoverSystemProviderProxy() : undefined,
     })).singleton(),
 
