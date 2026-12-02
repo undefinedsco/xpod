@@ -116,5 +116,8 @@ describe('module release workflow', () => {
     expect(commands).toContain('--directory packages/xpod-api --publishable');
     expect(commands).toContain('check-package.ts "$tarball" --module api --target');
     expect(commands).toContain('install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api');
+    // The install check and the publish see the payload form npm accepts, after the package check read the files.
+    const payload = commands.indexOf('payload-pack.ts "$tarball"');
+    expect(payload > commands.indexOf('check-package.ts "$tarball"') && payload < commands.indexOf('install-check.ts --cli dist/cli/cli.tgz')).toBe(true);
   });
 });

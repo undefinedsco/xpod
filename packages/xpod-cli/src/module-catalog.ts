@@ -13,6 +13,8 @@ export type ModuleId = typeof MODULE_CATALOG[number]['id'];
  */
 export const DEFAULT_SERVICE_MODULES = ['css', 'api'] as const satisfies readonly ModuleId[];
 export const MODULE_API_VERSION = 1;
+/** A registry copy may carry every file except package.json in this one uncompressed inner archive. */
+export const MODULE_PAYLOAD_PATH = 'payload.tar';
 
 /** Supported artifact targets, shared by installation and release tooling. */
 export const MODULE_TARGETS = [
