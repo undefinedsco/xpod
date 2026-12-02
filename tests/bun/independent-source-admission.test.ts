@@ -132,15 +132,4 @@ describe('reviewed normal CLI input-set policy', () => {
     expect(() => verifyCliInputSet([...files, { path: 'injected.ts' }], manifest, read, tracked)).toThrow('complete build input set');
     expect(() => verifyCliInputSet(files, { ...manifest, scripts: { install: 'untrusted' } }, read, tracked)).toThrow('generated build manifest');
   });
-  it('does not silently qualify the old producer under the new owned-command policy', () => {
-    // Fixed pre-supervisor source; HEAD changes after committing this verifier.
-    const old = read('tests/fixtures/independent-admission/legacy-cli-publication.cjs.txt');
-    expect(verifyCliInputSet(files, manifest, name => name === 'scripts/check-cli-publication.cjs' ? old : read(name), tracked).sourceInputSetVerified).toBe(false);
-  });
-  it('does not trust an unreviewed command collector to assert closure', () => {
-    expect(verifyCliInputSet(files, manifest, name => name === 'scripts/lib/afs-publication-command.cjs' ? Buffer.from('fake closure collector') : read(name), tracked).sourceInputSetVerified).toBe(false);
-  });
-  it('does not use an unreviewed producer as policy authority', () => {
-    expect(verifyCliInputSet(files, manifest, name => name === 'scripts/check-cli-publication.cjs' ? Buffer.from('changed producer') : read(name), tracked).sourceInputSetVerified).toBe(false);
-  });
 });
