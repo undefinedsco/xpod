@@ -1085,6 +1085,7 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
     const capturedRequests: CapturedInferenceRequest[] = [];
     let dispatchedV1TaskId: string | undefined;
     let observedWriteDeniedInSandbox = false;
+    let observedShimWriteDeniedInSandbox = false;
     let observedSchemaOutput = '';
     let observedCustomRows: Array<Record<string, string>> = [];
     let observedSparqlRows = 0;
@@ -1157,7 +1158,12 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
               id: 'sa_probe_ro',
               name: 'bash',
               arguments: {
-                command: 'if echo hacked > hacked.txt 2>&1; then echo WRITE_UNEXPECTEDLY_SUCCEEDED; else echo OS_WRITE_DENIED; fi',
+                command: [
+                  'if echo hacked > hacked.txt 2>&1; then echo WRITE_UNEXPECTEDLY_SUCCEEDED; else echo OS_WRITE_DENIED; fi',
+                  'XPOD_BIN="$(command -v xpod)"',
+                  '[ -n "$XPOD_BIN" ]',
+                  'if echo pwned >> "$XPOD_BIN" 2>&1; then echo SHIM_WRITE_UNEXPECTEDLY_SUCCEEDED; else echo OS_SHIM_WRITE_DENIED; fi',
+                ].join(' && '),
               },
             }],
           };
@@ -1165,6 +1171,9 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
         if (toolMessages.length === 1) {
           if (lastToolText.includes('OS_WRITE_DENIED')) {
             observedWriteDeniedInSandbox = true;
+          }
+          if (lastToolText.includes('OS_SHIM_WRITE_DENIED')) {
+            observedShimWriteDeniedInSandbox = true;
           }
           return {
             toolCalls: [{
@@ -1453,8 +1462,9 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
         return reports.length >= 1;
       }, 30_000);
 
-      // Verify OS kernel blocked SuperAgent from writing to workdir!
+      // Verify OS kernel blocked SuperAgent from writing to workdir AND from overwriting the mounted xpod CLI shim!
       expect(observedWriteDeniedInSandbox).toBe(true);
+      expect(observedShimWriteDeniedInSandbox).toBe(true);
       expect(fs.existsSync(path.join(canonicalWorkspaceDir, 'hacked.txt'))).toBe(false);
       expect(observedSparqlRows).toBeGreaterThanOrEqual(2);
 

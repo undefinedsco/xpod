@@ -3,12 +3,14 @@ import { spawnSync } from 'child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildSparqlPatch,
   documentResourceInput,
+  executeRdfSparqlCommand,
   executeRdfTextRebuildCommand,
   resolveSparqlEndpoint,
+  type PodSparqlLiveSchemaSummary,
 } from '../../src/cli/commands/rdf';
 import { RdfTextIndex } from '../../src/storage/rdf';
 
@@ -103,6 +105,95 @@ describe('rdf command helpers', () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it('runs custom-table follow-up query with FILTER(?type NOT IN (...)) when primary --schema introspection is truncated', async () => {
+    const receivedQueries: string[] = [];
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as { scope?: string; query?: string };
+      receivedQueries.push(payload.query ?? '');
+      if (receivedQueries.length === 1) {
+        return new Response(JSON.stringify({
+          ok: true,
+          scope: '.data/',
+          rowCount: 1,
+          truncated: true,
+          vars: ['type', 'p'],
+          rows: [
+            { type: 'https://undefineds.co/ns#Task', p: 'https://undefineds.co/ns#status' },
+          ],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        scope: '.data/',
+        rowCount: 2,
+        truncated: false,
+        vars: ['type', 'p'],
+        rows: [
+          { type: 'https://example.org/ns#CustomOrder', p: 'https://example.org/ns#orderTotal' },
+          { type: 'https://example.org/ns#CustomOrder', p: 'https://example.org/ns#buyer' },
+        ],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+
+    const summary = await executeRdfSparqlCommand(
+      { schema: true },
+      {
+        env: { XPOD_GATEWAY_URL: 'http://127.0.0.1:3000', XPOD_INVOCATION_TOKEN: 'xpod_inv_v1.test' },
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+      },
+    ) as PodSparqlLiveSchemaSummary;
+
+    expect(receivedQueries).toHaveLength(2);
+    expect(receivedQueries[1]).toContain('FILTER(?type NOT IN (');
+    expect(receivedQueries[1]).toContain('<https://undefineds.co/ns#Task>');
+    expect(summary.liveIntrospection.succeeded).toBe(true);
+    expect(summary.liveIntrospection.truncated).toBe(false);
+    expect(summary.liveIntrospectionError).toBeUndefined();
+    expect(summary.resources.some((r) => r.name === 'task')).toBe(true);
+    const customOrder = summary.customResources.find((r) => r.classUri === 'https://example.org/ns#CustomOrder');
+    expect(customOrder).toBeDefined();
+    expect(customOrder?.predicates.map((p) => p.predicate)).toEqual([
+      'https://example.org/ns#buyer',
+      'https://example.org/ns#orderTotal',
+    ]);
+  });
+
+  it('preserves primary discovered custom tables and succeeded=true when truncated follow-up fails', async () => {
+    let call = 0;
+    const fetchImpl = vi.fn(async () => {
+      call += 1;
+      if (call === 1) {
+        return new Response(JSON.stringify({
+          ok: true,
+          scope: '.data/',
+          rowCount: 1,
+          truncated: true,
+          vars: ['type', 'p'],
+          rows: [
+            { type: 'https://example.org/ns#PartialTable', p: 'https://example.org/ns#code' },
+          ],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ error: { code: 'UPSTREAM_ERROR', message: 'follow-up timeout' } }), {
+        status: 504,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const summary = await executeRdfSparqlCommand(
+      { schema: true },
+      {
+        env: { XPOD_GATEWAY_URL: 'http://127.0.0.1:3000', XPOD_INVOCATION_TOKEN: 'xpod_inv_v1.test' },
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+      },
+    ) as PodSparqlLiveSchemaSummary;
+
+    expect(call).toBe(2);
+    expect(summary.liveIntrospection.succeeded).toBe(true);
+    expect(summary.liveIntrospectionError).toContain('follow-up timeout');
+    expect(summary.customResources.map((r) => r.classUri)).toContain('https://example.org/ns#PartialTable');
   });
 });
 

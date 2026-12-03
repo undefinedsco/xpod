@@ -1301,12 +1301,27 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
       throw new Error(`Refusing to write xpod CLI shim into non-directory path: ${binDir}`);
     }
+    if (typeof process.getuid === 'function' && dirStat.uid !== process.getuid()) {
+      throw new Error(`Refusing to use xpod CLI shim directory not owned by current user: ${binDir}`);
+    }
+    if ((dirStat.mode & 0o022) !== 0) {
+      throw new Error(`Refusing to use group/world-writable xpod CLI shim directory: ${binDir}`);
+    }
 
     if (!isValidCliShimFile(shimPath, script)) {
       const tempPath = path.join(binDir, `.xpod.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
-      fs.writeFileSync(tempPath, script, { encoding: 'utf8', mode: 0o755 });
-      fs.chmodSync(tempPath, 0o755);
-      fs.renameSync(tempPath, shimPath);
+      try {
+        fs.writeFileSync(tempPath, script, { encoding: 'utf8', mode: 0o755, flag: 'wx' });
+        fs.chmodSync(tempPath, 0o755);
+        fs.renameSync(tempPath, shimPath);
+      } catch (error) {
+        try {
+          fs.rmSync(tempPath, { force: true });
+        } catch {
+          // Best-effort cleanup of temp shim file.
+        }
+        throw error;
+      }
     }
 
     const shim: XpodCliShim = {

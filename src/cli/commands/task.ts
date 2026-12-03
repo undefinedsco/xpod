@@ -23,7 +23,6 @@ interface TaskDispatchArgs extends TaskBaseArgs {
   model?: string;
   runner?: string;
   'notify-on-finish'?: boolean;
-  notify?: boolean;
   'wait-for-completion'?: boolean;
 }
 
@@ -173,10 +172,9 @@ const dispatchCommand: CommandModule<object, TaskDispatchArgs> = {
         description: 'Optional runner binding (e.g. pi:pi)',
       })
       .option('notify-on-finish', {
-        alias: 'notify',
         type: 'boolean',
         default: true,
-        description: 'Wake caller on finish (use --no-notify-on-finish or --no-notify to disable)',
+        description: 'Wake caller on finish (use --no-notify-on-finish to disable)',
       })
       .option('wait-for-completion', {
         type: 'boolean',
@@ -195,7 +193,7 @@ const dispatchCommand: CommandModule<object, TaskDispatchArgs> = {
         workspace: argv.workspace,
         model: argv.model,
         runner: argv.runner,
-        notifyOnFinish: argv['notify-on-finish'] ?? argv.notify,
+        notifyOnFinish: argv['notify-on-finish'],
         ...(typeof argv['wait-for-completion'] === 'boolean'
           ? { waitForCompletion: argv['wait-for-completion'] }
           : {}),

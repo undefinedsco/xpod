@@ -568,13 +568,14 @@ async function buildLivePodSparqlSchema(
       collectTypePredicates(primary.rows, byClass);
     }
     truncated = Boolean(primary?.truncated);
+    succeeded = true;
 
     // If a busy Pod hit LIMIT 100 on built-in classes, run one follow-up query excluding
     // built-in model classes so user/Applet custom tables are never crowded out.
     if (truncated) {
       const builtInIris = baseSummary.resources
         .map((resource) => resource.classUri)
-        .filter((uri) => uri.length > 0 && !/[<>\\s]/u.test(uri));
+        .filter((uri) => uri.length > 0 && !/[\u0000-\u0020<>"{}|^`\\]/u.test(uri));
       if (builtInIris.length > 0) {
         const customOnlyQuery = [
           'SELECT DISTINCT ?type ?p WHERE {',
@@ -583,19 +584,21 @@ async function buildLivePodSparqlSchema(
           `  FILTER(?type NOT IN (${builtInIris.map((uri) => `<${uri}>`).join(', ')}))`,
           '} LIMIT 100',
         ].join('\n');
-        const { data: followUp } = await callGatewayApi<LiveSparqlSelectResponse>(client, {
-          method: 'POST',
-          path: '/v1/pod/sparql',
-          body: { scope, query: customOnlyQuery },
-        });
-        if (Array.isArray(followUp?.rows)) {
-          collectTypePredicates(followUp.rows, byClass);
+        try {
+          const { data: followUp } = await callGatewayApi<LiveSparqlSelectResponse>(client, {
+            method: 'POST',
+            path: '/v1/pod/sparql',
+            body: { scope, query: customOnlyQuery },
+          });
+          if (Array.isArray(followUp?.rows)) {
+            collectTypePredicates(followUp.rows, byClass);
+          }
+          truncated = Boolean(followUp?.truncated);
+        } catch (error) {
+          liveIntrospectionError = error instanceof Error ? error.message : String(error);
         }
-        truncated = Boolean(followUp?.truncated);
       }
     }
-
-    succeeded = true;
   } catch (error) {
     liveIntrospectionError = error instanceof Error ? error.message : String(error);
   }
