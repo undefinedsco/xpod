@@ -393,12 +393,12 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
     }
   });
 
-  it('routes Authorization: Bearer xpod_inv_v1.* on Solid Pod URLs to API server while keeping human DPoP/Bearer/anonymous traffic on CSS', async () => {
-    const apiHits: Array<{ method?: string; url?: string; auth?: string }> = [];
+  it('routes Authorization: Bearer xpod_inv_v1.* on Solid Pod URLs to API server without admin proxy attestation headers while keeping human DPoP/Bearer/anonymous traffic on CSS', async () => {
+    const apiHits: Array<{ method?: string; url?: string; auth?: string; headers: http.IncomingHttpHeaders }> = [];
     const cssHits: Array<{ method?: string; url?: string; auth?: string }> = [];
 
     const apiServer = http.createServer((req, res) => {
-      apiHits.push({ method: req.method, url: req.url, auth: req.headers.authorization });
+      apiHits.push({ method: req.method, url: req.url, auth: req.headers.authorization, headers: { ...req.headers } });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ target: 'api', url: req.url }));
     });
@@ -422,6 +422,7 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
 
     const proxy = new GatewayProxy(0, fakeSupervisor, '127.0.0.1', {
       baseUrl: 'http://127.0.0.1',
+      internalAdminAuthSecret: 'test-internal-admin-secret-never-attach-to-agents',
     });
     proxy.setTargets({
       api: `http://127.0.0.1:${apiPort}`,
@@ -432,12 +433,13 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
     const proxyUrl = `http://127.0.0.1:${proxyPort}`;
 
     try {
-      // Agent invocation token on Solid Pod URLs -> routed to API Server!
+      // Agent invocation token on Solid Pod URLs -> routed to API Server with ZERO admin proxy attestation headers!
       const invSparql = await fetch(`${proxyUrl}/alice/.data/-/sparql`, {
         method: 'POST',
         headers: {
           authorization: 'Bearer   xpod_inv_v1.test.payload',
           'content-type': 'application/sparql-query',
+          'x-xpod-admin-proxy-loopback': '1',
         },
         body: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 1',
       });
@@ -455,7 +457,14 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       expect(invPatch.status).toBe(200);
       expect(await invPatch.json()).toMatchObject({ target: 'api', url: '/alice/.data/task/index.ttl' });
 
-      // Human Solid DPoP, normal OIDC Bearer, lowercase non-matching prefix, and anonymous -> routed to CSS!
+      // B4: Untrusted agent invocation requests must NEVER carry x-xpod-admin-proxy-* headers!
+      expect(apiHits).toHaveLength(2);
+      for (const hit of apiHits) {
+        const adminHeaderKeys = Object.keys(hit.headers).filter((key) => key.toLowerCase().startsWith('x-xpod-admin-proxy'));
+        expect(adminHeaderKeys, `admin proxy headers on ${hit.url}`).toEqual([]);
+      }
+
+      // Human Solid DPoP, normal OIDC Bearer, and anonymous -> routed to CSS!
       for (const [label, authHeader] of [
         ['DPoP', 'DPoP eyJhbGciOiJFUzI1NiJ9.human'],
         ['OIDC Bearer', 'Bearer eyJhbGciOiJSUzI1NiJ9.human-oidc'],
@@ -469,12 +478,151 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
         expect(await res.json(), label).toMatchObject({ target: 'css', url: '/alice/notes/item.ttl' });
       }
 
-      expect(apiHits).toHaveLength(2);
       expect(cssHits).toHaveLength(3);
     } finally {
       await proxy.stop();
       await new Promise<void>((resolve) => apiServer.close(() => resolve()));
       await new Promise<void>((resolve) => cssServer.close(() => resolve()));
+    }
+  });
+
+  it('blocks upstream 3xx redirects (redirect: manual) and enforces bounded streaming limits on LDP and SPARQL reads (B1)', async () => {
+    const observedRedirects: Array<RequestRedirect | undefined> = [];
+    let streamChunksRead = 0;
+
+    const fakePodFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      observedRedirects.push(init?.redirect);
+      const url = String(input);
+      if (url.includes('redirect-target')) {
+        return new Response('', {
+          status: 302,
+          headers: { location: `${POD_URL}settings/credentials.ttl` },
+        });
+      }
+      if (url.includes('redirect-scope/-/sparql')) {
+        return new Response('', {
+          status: 302,
+          headers: { location: `${POD_URL}settings/-/sparql` },
+        });
+      }
+      if (url.includes('huge-ldp.bin')) {
+        // Streaming >4 MiB payload with no Content-Length to prove incremental abort stops reading early!
+        const chunkSize = 256 * 1024;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            streamChunksRead += 1;
+            if (streamChunksRead > 64) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(new Uint8Array(chunkSize));
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'application/octet-stream' },
+        });
+      }
+      if (url.includes('huge-sparql/-/sparql')) {
+        return new Response('x', {
+          status: 200,
+          headers: {
+            'content-type': 'application/sparql-results+json',
+            'content-length': String(9 * 1024 * 1024),
+          },
+        });
+      }
+      return new Response('ok', { status: 200 });
+    });
+
+    const codec = new AesInvocationTokenCodec({
+      active: { kid: 'b1', secret: '1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef' },
+    });
+    const server = new ApiServer({
+      port: 0,
+      host: '127.0.0.1',
+      authMiddleware: new AuthMiddleware({
+        authenticator: new GatewayApiKeyAuthenticator({
+          deployment: 'local',
+          invocationTokenCodec: codec,
+        }),
+      }),
+    });
+    registerPodInvocationProxyRoutes(server, {
+      superAgentHost: {} as any,
+      store: {} as any,
+      podAccess: { getPodFetch: async () => fakePodFetch as unknown as typeof fetch } as any,
+      podBaseUrlResolver: async (owner) => (owner === WEB_ID ? POD_URL : undefined),
+    });
+
+    await server.start();
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') {
+      throw new Error('Failed to start B1 test server');
+    }
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const now = new Date();
+      const token = codec.encode({
+        deployment: 'local',
+        audience: baseUrl,
+        issuer: baseUrl,
+        webId: WEB_ID,
+        scopes: ['models:read', 'inference:write', 'sparql:read'],
+        issuedAt: now,
+        expiresAt: new Date(now.getTime() + 60_000),
+        taskCredential: { credentialRef: TASK_CREDENTIAL_REF, version: 1 },
+        actor: {
+          agentRole: 'worker',
+          agentId: 'worker-reader',
+          runId: 'task/t1/2026/12/03/runs.ttl#run_b1',
+          threadId: 'task/t1/index.ttl#th1',
+          taskId: 'index.ttl#t1',
+        },
+      });
+
+      const ldpRedirectRes = await fetch(`${baseUrl}/alice/notes/redirect-target.ttl`, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(ldpRedirectRes.status).toBe(502);
+      expect(await ldpRedirectRes.json()).toMatchObject({ error: { code: 'UPSTREAM_REDIRECT_BLOCKED' } });
+
+      const sparqlRedirectRes = await fetch(`${baseUrl}/alice/redirect-scope/-/sparql`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/sparql-query',
+        },
+        body: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 1',
+      });
+      expect(sparqlRedirectRes.status).toBe(502);
+      expect(await sparqlRedirectRes.json()).toMatchObject({ error: { code: 'UPSTREAM_REDIRECT_BLOCKED' } });
+
+      const hugeLdpRes = await fetch(`${baseUrl}/alice/notes/huge-ldp.bin`, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(hugeLdpRes.status).toBe(413);
+      expect(await hugeLdpRes.json()).toMatchObject({ error: { code: 'PAYLOAD_TOO_LARGE' } });
+      // Must have aborted shortly after crossing 4 MiB (17 chunks of 256 KiB) rather than draining all 64 chunks!
+      expect(streamChunksRead).toBeLessThan(24);
+
+      const hugeSparqlRes = await fetch(`${baseUrl}/alice/huge-sparql/-/sparql`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/sparql-query',
+        },
+        body: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 1',
+      });
+      expect(hugeSparqlRes.status).toBe(502);
+      expect(await hugeSparqlRes.json()).toMatchObject({ error: { code: 'UPSTREAM_RESPONSE_TOO_LARGE' } });
+
+      expect(observedRedirects).toEqual(['manual', 'manual', 'manual', 'manual']);
+    } finally {
+      await server.stop();
     }
   });
 
@@ -806,6 +954,19 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
         headers: { authorization: 'Bearer human-solid-session' },
       })).status).toBe(404);
 
+      // B3: Percent-encoded reserved API prefixes MUST be rejected (401 or 404)!
+      for (const [method, encodedReservedPath] of [
+        ['POST', '/%61pi/tasks'],
+        ['GET', '/%761/admin'],
+        ['GET', '/%73ervice/logs'],
+      ] as const) {
+        const res = await fetch(`${baseUrl}${encodedReservedPath}`, {
+          method,
+          headers: { authorization: `Bearer ${superAgentToken}` },
+        });
+        expect([401, 404], `encoded reserved ${method} ${encodedReservedPath}`).toContain(res.status);
+      }
+
       // 2. Cross-tenant & sensitive path hard blocks (403)!
       for (const [method, badPath, contentType, body] of [
         ['POST', '/bob/.data/-/sparql', 'application/sparql-query', 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5'],
@@ -936,11 +1097,12 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
         expect(res.status).toBe(403);
       }
 
-      // Destructive SPARQL UPDATE ops & cross-document subjects -> 403
+      // Destructive SPARQL UPDATE ops, USING clauses, & cross-document subjects -> 403
       for (const destructiveUpdate of [
         'DROP ALL',
         'CLEAR DEFAULT',
         'DELETE WHERE { ?s ?p ?o }',
+        `PREFIX udfs: <https://undefineds.co/ns#> DELETE { <#x> udfs:status ?s } INSERT { <#x> udfs:status "cancelled" } USING <${POD_URL}settings/credentials.ttl> WHERE { <#x> udfs:status ?s }`,
         `PREFIX udfs: <https://undefineds.co/ns#> INSERT DATA { <${POD_URL}settings/credentials.ttl#x> a udfs:Task ; udfs:instruction "escape" . }`,
       ]) {
         const res = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
@@ -1140,6 +1302,16 @@ INSERT DATA {
     dcterms:abstract "Forged creator" ;
     dcterms:creator <https://id.example/alice/profile/card#me> .
 }`,
+        `PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX schema: <http://schema.org/>
+PREFIX udfs: <https://undefineds.co/ns#>
+INSERT DATA {
+  <#r-spoof-multi> a udfs:Report ;
+    udfs:task "${dispatched.taskId}" ;
+    udfs:outcome "accepted" ;
+    dcterms:abstract "Multi-value reviewer spoofing" ;
+    schema:reviewedBy "superagent", "spoofed" .
+}`,
       ]) {
         const spoofRes = await fetch(`${baseUrl}/alice/.data/reports/2026/12/03/reports.ttl`, {
           method: 'PATCH',
@@ -1150,6 +1322,85 @@ INSERT DATA {
           body: spoofBody,
         });
         expect(spoofRes.status).toBe(403);
+      }
+
+      // B2: Cross-tenant evidence IRIs, unsafe schemes (file://), sensitive evidence paths, and SPARQL-injection literals MUST be rejected!
+      for (const [label, expectedStatus, badEvidenceBody] of [
+        [
+          'cross-tenant evidence IRI',
+          403,
+          `PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX udfs: <https://undefineds.co/ns#>
+INSERT DATA {
+  <#r-ev-bob> a udfs:Report ;
+    udfs:task "${dispatched.taskId}" ;
+    udfs:outcome "accepted" ;
+    dcterms:abstract "Cross-tenant evidence" ;
+    udfs:evidence <https://storage.example/bob/.data/evidence/e1> .
+}`,
+        ],
+        [
+          'file scheme evidence IRI',
+          400,
+          `PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX udfs: <https://undefineds.co/ns#>
+INSERT DATA {
+  <#r-ev-file> a udfs:Report ;
+    udfs:task "${dispatched.taskId}" ;
+    udfs:outcome "accepted" ;
+    dcterms:abstract "File scheme evidence" ;
+    udfs:evidence <file:///etc/passwd> .
+}`,
+        ],
+        [
+          'sensitive path evidence IRI',
+          403,
+          `PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX udfs: <https://undefineds.co/ns#>
+INSERT DATA {
+  <#r-ev-settings> a udfs:Report ;
+    udfs:task "${dispatched.taskId}" ;
+    udfs:outcome "accepted" ;
+    dcterms:abstract "Sensitive path evidence" ;
+    udfs:evidence <${POD_URL}settings/credentials.ttl#cred1> .
+}`,
+        ],
+        [
+          'SPARQL-injection evidence literal',
+          400,
+          `PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX udfs: <https://undefineds.co/ns#>
+INSERT DATA {
+  <#r-ev-inject> a udfs:Report ;
+    udfs:task "${dispatched.taskId}" ;
+    udfs:outcome "accepted" ;
+    dcterms:abstract "Injection evidence literal" ;
+    udfs:evidence "https://storage.example/alice/.data/evidence/e1> ; <https://evil.example/p> <https://evil.example/o" .
+}`,
+        ],
+        [
+          'cross-tenant udfs:run IRI',
+          403,
+          `PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX udfs: <https://undefineds.co/ns#>
+INSERT DATA {
+  <#r-run-bob> a udfs:Report ;
+    udfs:task "${dispatched.taskId}" ;
+    udfs:run <https://storage.example/bob/.data/task/t1/runs.ttl#r1> ;
+    udfs:outcome "accepted" ;
+    dcterms:abstract "Cross-tenant run" .
+}`,
+        ],
+      ] as const) {
+        const badEvRes = await fetch(`${baseUrl}/alice/.data/reports/2026/12/03/reports.ttl`, {
+          method: 'PATCH',
+          headers: {
+            authorization: `Bearer ${superAgentToken}`,
+            'content-type': 'application/sparql-update',
+          },
+          body: badEvidenceBody,
+        });
+        expect(badEvRes.status, label).toBe(expectedStatus);
       }
 
       // Submit multi-evidence report via thin CLI `xpod report submit` (PATCH <pod>/.data/reports/<yyyy>/<MM>/<dd>/reports.ttl)
@@ -1790,7 +2041,7 @@ INSERT DATA {
       const cancelledV1 = await podStore.loadTask(dispatchedV1TaskId!, boundContext!);
       expect(cancelledV1.metadata?.superseded).toBe(true);
 
-      // Verify Review Report persisted via standard POST /api/reports!
+      // Verify Review Report persisted via pure Solid PATCH <pod>/.data/reports/<yyyy>/<MM>/<dd>/reports.ttl!
       const reports = await podStore.listReports(boundContext!);
       expect(reports).toHaveLength(1);
       expect(reports[0]).toMatchObject({

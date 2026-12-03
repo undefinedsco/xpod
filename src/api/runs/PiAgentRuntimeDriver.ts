@@ -1700,7 +1700,13 @@ function resolveXpodCliShimTarget(
 function isValidCliShimFile(shimPath: string, expectedContent: string): boolean {
   try {
     const stat = fs.lstatSync(shimPath);
-    if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o111) === 0) {
+    if (
+      !stat.isFile()
+      || stat.isSymbolicLink()
+      || (stat.mode & 0o111) === 0
+      || (stat.mode & 0o022) !== 0
+      || (typeof process.getuid === 'function' && stat.uid !== process.getuid())
+    ) {
       return false;
     }
     return fs.readFileSync(shimPath, 'utf8') === expectedContent;

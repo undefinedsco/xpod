@@ -357,13 +357,23 @@ export class ApiServer {
 
   private findRoute(method: string, path: string): { route: Route; params: Record<string, string> } | undefined {
     const lowerPath = path.toLowerCase();
+    let decodedLowerPath: string | undefined;
+    try {
+      decodedLowerPath = decodeURIComponent(path).toLowerCase();
+    } catch {
+      decodedLowerPath = undefined;
+    }
     for (const route of this.routes) {
       if (!route.allMethods && route.method !== method) {
         continue;
       }
       if (
         route.excludePrefixes
-        && route.excludePrefixes.some((prefix) => lowerPath === prefix || lowerPath.startsWith(`${prefix}/`))
+        && route.excludePrefixes.some((prefix) =>
+          lowerPath === prefix
+          || lowerPath.startsWith(`${prefix}/`)
+          || (decodedLowerPath !== undefined && (decodedLowerPath === prefix || decodedLowerPath.startsWith(`${prefix}/`))),
+        )
       ) {
         continue;
       }

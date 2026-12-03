@@ -468,7 +468,7 @@ async function runPodSparqlEndpointQuery(
     throw error;
   }
 
-  const { data, headers } = await callPodResource<SparqlResultsJsonPayload>(client, {
+  const { data, headers, contentType } = await callPodResource<SparqlResultsJsonPayload>(client, {
     method: 'POST',
     relativePath: `${scope}-/sparql`,
     contentType: 'application/sparql-query',
@@ -476,7 +476,15 @@ async function runPodSparqlEndpointQuery(
     body: query,
   });
 
-  if (data && typeof data === 'object' && typeof data.boolean === 'boolean') {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new CliCommandError(
+      'invalid_sparql_response',
+      `SPARQL endpoint returned unexpected non-JSON response (Content-Type: ${contentType || 'unknown'})`,
+      1,
+    );
+  }
+
+  if (typeof data.boolean === 'boolean') {
     return {
       ok: true,
       scope,
@@ -484,7 +492,15 @@ async function runPodSparqlEndpointQuery(
     };
   }
 
-  const bindings = Array.isArray(data?.results?.bindings) ? data.results!.bindings! : [];
+  if (!Array.isArray(data.results?.bindings)) {
+    throw new CliCommandError(
+      'invalid_sparql_response',
+      'SPARQL endpoint JSON response is missing results.bindings or boolean',
+      1,
+    );
+  }
+
+  const bindings = data.results.bindings;
   const seenVars = new Set<string>(Array.isArray(data?.head?.vars) ? data.head!.vars! : []);
   const rows: Array<Record<string, string>> = [];
   for (const binding of bindings) {

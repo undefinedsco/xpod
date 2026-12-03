@@ -433,9 +433,9 @@ export class GatewayProxy {
     // 2b. Scoped agent invocation tokens (`Bearer xpod_inv_v1.*`) targeting
     // Solid Pod URLs are routed to the API server's PodInvocationProxyHandler
     // so CSS never receives unverified agent invocation tokens directly.
+    // Never attach internal admin proxy attestation headers to untrusted agent traffic.
     if (agentInvocationRequest) {
       if (this.targets.api) {
-        this.applyInternalAdminProxyHeaders(req, originalClientLoopback);
         this.proxy.web(req, res, { target: this.toProxyTarget(this.targets.api) as any });
       } else {
         res.writeHead(503);

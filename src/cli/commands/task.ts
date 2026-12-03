@@ -89,12 +89,12 @@ function toStringList(values: unknown): string[] | undefined {
 
 function extractTaskFragmentKey(rawTaskId: string): string {
   const trimmed = rawTaskId.trim();
-  if (!trimmed) {
-    throw new CliCommandError('invalid_argument', 'taskId must be a non-empty string', 2);
+  if (!trimmed || /[\u0000-\u0020\u007f<>"{}|^`\\]/u.test(trimmed)) {
+    throw new CliCommandError('invalid_argument', `Invalid task identifier: ${rawTaskId}`, 2);
   }
   const hashIndex = trimmed.lastIndexOf('#');
-  const fragment = hashIndex >= 0 ? trimmed.slice(hashIndex + 1).trim() : trimmed;
-  if (!fragment || /[\u0000-\u0020<>"{}|^`\\]/u.test(fragment)) {
+  const fragment = hashIndex >= 0 ? trimmed.slice(hashIndex + 1) : trimmed;
+  if (!fragment) {
     throw new CliCommandError('invalid_argument', `Invalid task fragment identifier: ${rawTaskId}`, 2);
   }
   return fragment;

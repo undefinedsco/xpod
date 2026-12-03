@@ -221,6 +221,21 @@ describe('rdf command helpers', () => {
     expect(summary.liveIntrospectionError).toContain('follow-up timeout');
     expect(summary.customResources.map((r) => r.classUri)).toContain('https://example.org/ns#PartialTable');
   });
+
+  it('rejects non-JSON / HTML 200 OK responses instead of silently returning 0 rows', async () => {
+    const fetchImpl = vi.fn(async () => new Response('<html><body>Not SPARQL</body></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+    }));
+
+    await expect(executeRdfSparqlCommand(
+      { scope: '.data/', query: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5' },
+      {
+        env: { XPOD_POD_URL: 'http://127.0.0.1:3000/alice/', XPOD_INVOCATION_TOKEN: 'xpod_inv_v1.test' },
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+      },
+    )).rejects.toMatchObject({ code: 'invalid_sparql_response' });
+  });
 });
 
 describe('rdf postgres models benchmark script helpers', () => {

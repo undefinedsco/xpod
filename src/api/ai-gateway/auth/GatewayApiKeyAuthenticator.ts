@@ -357,6 +357,21 @@ function requiredTaskInvocationPermission(request: IncomingMessage): TaskInvocat
   return undefined;
 }
 
+function isReservedNonPodPath(candidate: string): boolean {
+  const lower = candidate.toLowerCase();
+  for (const prefix of RESERVED_NON_POD_PREFIXES) {
+    if (lower === prefix || lower.startsWith(`${prefix}/`)) {
+      return true;
+    }
+  }
+  for (const reserved of RESERVED_NON_POD_EXACT_OR_PREFIX_PATHS) {
+    if (lower === reserved || lower.startsWith(`${reserved}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isCandidateSolidPodPathname(pathname: string): boolean {
   if (!pathname || pathname === '/' || pathname.includes('//') || pathname.includes('\\')) {
     return false;
@@ -367,16 +382,8 @@ function isCandidateSolidPodPathname(pathname: string): boolean {
   if (/%(?:2e|2f|5c|25|00|[01][0-9a-f]|7f)/iu.test(pathname)) {
     return false;
   }
-  const lower = pathname.toLowerCase();
-  for (const prefix of RESERVED_NON_POD_PREFIXES) {
-    if (lower === prefix || lower.startsWith(`${prefix}/`)) {
-      return false;
-    }
-  }
-  for (const reserved of RESERVED_NON_POD_EXACT_OR_PREFIX_PATHS) {
-    if (lower === reserved || lower.startsWith(`${reserved}/`)) {
-      return false;
-    }
+  if (isReservedNonPodPath(pathname)) {
+    return false;
   }
   if (pathname.split('/').some((seg) => seg === '.' || seg === '..')) {
     return false;
@@ -386,6 +393,7 @@ function isCandidateSolidPodPathname(pathname: string): boolean {
     if (
       /[\u0000-\u001f\u007f\\]/u.test(decoded)
       || decoded.includes('//')
+      || isReservedNonPodPath(decoded)
       || decoded.split('/').some((seg) => seg === '.' || seg === '..')
     ) {
       return false;

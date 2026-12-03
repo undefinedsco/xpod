@@ -41,10 +41,23 @@ import {
 } from '../runs/SuperAgentTools';
 
 const MAX_BODY_BYTES = 256 * 1024;
+export const MAX_LDP_READ_BYTES = 4 * 1024 * 1024;
+export const MAX_SPARQL_RESPONSE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 15_000;
 const logger = getLoggerFor('PodInvocationProxyHandler');
 
-const RESERVED_API_PREFIXES = ['/api', '/v1', '/provision', '/_matrix', '/service'] as const;
+const RESERVED_API_PREFIXES = [
+  '/api',
+  '/v1',
+  '/provision',
+  '/_matrix',
+  '/service',
+  '/.well-known',
+  '/health',
+  '/ready',
+  '/auth/callback',
+] as const;
+const DISALLOWED_IRI_CHARS_PATTERN = /[\u0000-\u0020\u007f<>"{}|^`\\]/u;
 const REPORT_RELATIVE_PATH_PATTERN = /^\.data\/(?:[a-zA-Z0-9._-]+\/)*reports\.ttl$/u;
 const TASK_INDEX_RELATIVE_PATH = '.data/task/index.ttl';
 
@@ -273,9 +286,32 @@ function extractRawPathname(rawUrl: string | undefined): string | undefined {
   return beforeQuery;
 }
 
-function isReservedApiPathname(pathname: string): boolean {
-  const lower = pathname.toLowerCase();
+function matchesReservedApiPrefix(candidate: string): boolean {
+  const lower = candidate.toLowerCase();
   return RESERVED_API_PREFIXES.some((prefix) => lower === prefix || lower.startsWith(`${prefix}/`));
+}
+
+function isReservedApiPathname(pathname: string): boolean {
+  if (matchesReservedApiPrefix(pathname)) {
+    return true;
+  }
+  try {
+    const decodedOnce = decodeURIComponent(pathname);
+    if (matchesReservedApiPrefix(decodedOnce)) {
+      return true;
+    }
+    try {
+      const decodedTwice = decodeURIComponent(decodedOnce);
+      if (matchesReservedApiPrefix(decodedTwice)) {
+        return true;
+      }
+    } catch {
+      // Ignore secondary decode errors.
+    }
+  } catch {
+    // Malformed percent-encoding will be rejected downstream if not reserved.
+  }
+  return false;
 }
 
 function canonicalizePodRequestPathname(rawPathname: string): string {
@@ -432,6 +468,7 @@ async function handleScopedSparqlQuery(input: {
   const timer = setTimeout(() => controller.abort(), DEFAULT_UPSTREAM_TIMEOUT_MS);
 
   let upstream: Response;
+  let responseBuffer: Buffer;
   try {
     upstream = await podFetch(upstreamUrl, {
       method: 'POST',
@@ -440,9 +477,35 @@ async function handleScopedSparqlQuery(input: {
         accept,
       },
       body: validated.query,
+      redirect: 'manual',
       signal: controller.signal,
     });
+    assertNoUpstreamRedirect(upstream, controller);
+    if (!upstream.ok) {
+      const detail = (await readBoundedErrorDetail(upstream, controller)).trim().slice(0, 500);
+      const statusCode = upstream.status === 400 || upstream.status === 401 || upstream.status === 403 || upstream.status === 404
+        ? upstream.status
+        : 502;
+      throw new ProxyHttpError(
+        statusCode,
+        'UPSTREAM_ERROR',
+        `Pod SPARQL endpoint returned HTTP ${upstream.status}${detail ? `: ${detail}` : ''}`,
+      );
+    }
+    responseBuffer = await readBoundedResponseBuffer(
+      upstream,
+      MAX_SPARQL_RESPONSE_BYTES,
+      controller,
+      () => new ProxyHttpError(
+        502,
+        'UPSTREAM_RESPONSE_TOO_LARGE',
+        `Pod SPARQL response exceeds maximum size of ${MAX_SPARQL_RESPONSE_BYTES} bytes`,
+      ),
+    );
   } catch (error) {
+    if (error instanceof ProxyHttpError) {
+      throw error;
+    }
     if (controller.signal.aborted) {
       throw new ProxyHttpError(504, 'UPSTREAM_TIMEOUT', `Pod SPARQL query timed out after ${DEFAULT_UPSTREAM_TIMEOUT_MS}ms`);
     }
@@ -455,25 +518,13 @@ async function handleScopedSparqlQuery(input: {
     clearTimeout(timer);
   }
 
-  if (!upstream.ok) {
-    const detail = (await upstream.text().catch(() => '')).trim().slice(0, 500);
-    const statusCode = upstream.status === 400 || upstream.status === 401 || upstream.status === 403 || upstream.status === 404
-      ? upstream.status
-      : 502;
-    throw new ProxyHttpError(
-      statusCode,
-      'UPSTREAM_ERROR',
-      `Pod SPARQL endpoint returned HTTP ${upstream.status}${detail ? `: ${detail}` : ''}`,
-    );
-  }
-
   let payload: {
     head?: { vars?: string[] };
     results?: { bindings?: Array<Record<string, { type?: string; value?: string; datatype?: string; 'xml:lang'?: string }>> };
     boolean?: boolean;
   };
   try {
-    payload = await upstream.json() as typeof payload;
+    payload = JSON.parse(responseBuffer.toString('utf8')) as typeof payload;
   } catch (error) {
     throw new ProxyHttpError(
       502,
@@ -551,13 +602,31 @@ async function handleScopedLdpRead(input: {
   const timer = setTimeout(() => controller.abort(), DEFAULT_UPSTREAM_TIMEOUT_MS);
 
   let upstream: Response;
+  let bodyBuffer: Buffer | undefined;
   try {
     upstream = await podFetch(upstreamUrl, {
       method,
       headers: forwardHeaders,
+      redirect: 'manual',
       signal: controller.signal,
     });
+    assertNoUpstreamRedirect(upstream, controller);
+    if (method !== 'HEAD' && upstream.status !== 204 && upstream.status !== 304) {
+      bodyBuffer = await readBoundedResponseBuffer(
+        upstream,
+        MAX_LDP_READ_BYTES,
+        controller,
+        () => new ProxyHttpError(
+          413,
+          'PAYLOAD_TOO_LARGE',
+          `Pod LDP resource exceeds maximum read size of ${MAX_LDP_READ_BYTES} bytes`,
+        ),
+      );
+    }
   } catch (error) {
+    if (error instanceof ProxyHttpError) {
+      throw error;
+    }
     if (controller.signal.aborted) {
       throw new ProxyHttpError(504, 'UPSTREAM_TIMEOUT', `Pod LDP read timed out after ${DEFAULT_UPSTREAM_TIMEOUT_MS}ms`);
     }
@@ -587,12 +656,11 @@ async function handleScopedLdpRead(input: {
     }
   }
 
-  if (method === 'HEAD' || upstream.status === 204 || upstream.status === 304) {
+  if (method === 'HEAD' || upstream.status === 204 || upstream.status === 304 || !bodyBuffer) {
     response.end();
     return;
   }
 
-  const bodyBuffer = Buffer.from(await upstream.arrayBuffer());
   response.setHeader('Content-Length', String(bodyBuffer.byteLength));
   response.end(bodyBuffer);
 }
@@ -865,12 +933,12 @@ async function handleScopedReportWrite(input: {
   const [, subjectTriples] = reportSubjects[0];
   const metaFields = extractMetadataFields(subjectTriples, subjects);
 
-  // Anti-spoofing: if reviewer/actor/reviewerAgentId is present in RDF, it MUST match signed auth.actor.agentId!
-  const suppliedReviewer = firstValue(subjectTriples, PRED.reviewedBy);
-  const suppliedActor = firstValue(subjectTriples, PRED.creator);
-  const suppliedMetaReviewer = nonEmptyString(metaFields.reviewerAgentId);
-  for (const supplied of [suppliedReviewer, suppliedActor, suppliedMetaReviewer]) {
-    if (supplied && !matchesSignedAgentIdentity(supplied, actor.agentId)) {
+  // Anti-spoofing: inspect ALL reviewer/actor/reviewerAgentId values in RDF; every supplied value MUST match signed auth.actor.agentId!
+  const suppliedReviewers = getLiteralOrIriValues(subjectTriples, PRED.reviewedBy);
+  const suppliedActors = getLiteralOrIriValues(subjectTriples, PRED.creator);
+  const suppliedMetaReviewers = normalizeStringList(metaFields.reviewerAgentId) ?? [];
+  for (const supplied of [...suppliedReviewers, ...suppliedActors, ...suppliedMetaReviewers]) {
+    if (!matchesSignedAgentIdentity(supplied, actor.agentId)) {
       throw new ProxyHttpError(
         403,
         'ACTOR_SPOOFING_FORBIDDEN',
@@ -899,7 +967,13 @@ async function handleScopedReportWrite(input: {
   }
 
   const runId = firstValue(subjectTriples, PRED.run);
+  if (runId) {
+    validateScopedPodResourceRef(runId, podBaseUrl, 'udfs:run');
+  }
   const evidenceIds = normalizeStringList(getLiteralOrIriValues(subjectTriples, PRED.evidence)) ?? [];
+  for (const evidenceId of evidenceIds) {
+    validateScopedPodResourceRef(evidenceId, podBaseUrl, 'udfs:evidence');
+  }
   const findings = normalizeStringList(metaFields.findings) ?? [];
   const nextAction = nonEmptyString(metaFields.nextAction);
 
@@ -1068,8 +1142,8 @@ function parseSparqlUpdateMutation(
       );
     }
 
-    if (op.graph !== undefined) {
-      throw new ProxyHttpError(403, 'FORBIDDEN_OPERATION', 'SPARQL WITH/GRAPH targeting is forbidden');
+    if (op.graph !== undefined || op.using !== undefined) {
+      throw new ProxyHttpError(403, 'FORBIDDEN_OPERATION', 'SPARQL WITH/USING/GRAPH targeting is forbidden');
     }
 
     if (updateType === 'insert') {
@@ -1293,6 +1367,7 @@ function extractMetadataFields(
       'findings',
       'allowedTools',
       'disallowedTools',
+      'reviewerAgentId',
     ]);
 
     for (const st of subTriples) {
@@ -1821,6 +1896,169 @@ function readBudgetLimits(value: unknown): SuperAgentBudgetLimits | undefined {
     result.maxCostUsd = record.maxCostUsd;
   }
   return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function assertNoUpstreamRedirect(upstream: Response, controller: AbortController): void {
+  if (upstream.status >= 300 && upstream.status < 400) {
+    controller.abort();
+    void upstream.body?.cancel().catch(() => undefined);
+    throw new ProxyHttpError(
+      502,
+      'UPSTREAM_REDIRECT_BLOCKED',
+      `Upstream Pod redirect (HTTP ${upstream.status}) is blocked for agent invocation requests`,
+    );
+  }
+}
+
+async function readBoundedErrorDetail(upstream: Response, controller: AbortController): Promise<string> {
+  try {
+    const buf = await readBoundedResponseBuffer(
+      upstream,
+      4096,
+      controller,
+      () => new ProxyHttpError(502, 'UPSTREAM_ERROR', 'Upstream error response truncated'),
+    );
+    return buf.toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+async function readBoundedResponseBuffer(
+  upstream: Response,
+  maxBytes: number,
+  controller: AbortController,
+  onOverflow: () => ProxyHttpError,
+): Promise<Buffer> {
+  const contentLengthHeader = upstream.headers.get('content-length');
+  if (contentLengthHeader !== null) {
+    const declared = Number.parseInt(contentLengthHeader.trim(), 10);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      controller.abort();
+      void upstream.body?.cancel().catch(() => undefined);
+      throw onOverflow();
+    }
+  }
+
+  if (upstream.body && typeof upstream.body.getReader === 'function') {
+    const reader = upstream.body.getReader();
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (!value || value.byteLength === 0) {
+          continue;
+        }
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          controller.abort();
+          await reader.cancel().catch(() => undefined);
+          throw onOverflow();
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, totalBytes);
+  }
+
+  const buffer = Buffer.from(await upstream.arrayBuffer());
+  if (buffer.byteLength > maxBytes) {
+    throw onOverflow();
+  }
+  return buffer;
+}
+
+function validateScopedPodResourceRef(rawRef: string, podBaseUrl: string, label: string): void {
+  const trimmed = rawRef.trim();
+  if (!trimmed || DISALLOWED_IRI_CHARS_PATTERN.test(trimmed)) {
+    throw new ProxyHttpError(
+      400,
+      'INVALID_ARGUMENT',
+      `${label} contains illegal characters or whitespace`,
+    );
+  }
+
+  const podUrl = new URL(podBaseUrl);
+  const podBasePath = podUrl.pathname;
+
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(trimmed) || trimmed.includes(':')) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new ProxyHttpError(400, 'INVALID_ARGUMENT', `${label} is not a valid URI: ${rawRef}`);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new ProxyHttpError(
+        400,
+        'INVALID_ARGUMENT',
+        `${label} must use http or https scheme (got ${parsed.protocol})`,
+      );
+    }
+    if (parsed.username || parsed.password) {
+      throw new ProxyHttpError(400, 'INVALID_ARGUMENT', `${label} must not embed credentials`);
+    }
+    if (parsed.origin !== podUrl.origin) {
+      throw new ProxyHttpError(
+        403,
+        'FORBIDDEN',
+        `${label} origin (${parsed.origin}) escapes authenticated Pod origin`,
+      );
+    }
+    const rawPathPart = trimmed.slice(trimmed.indexOf('://') + 3);
+    const slashIdx = rawPathPart.indexOf('/');
+    const rawPathnameWithQuery = slashIdx >= 0 ? rawPathPart.slice(slashIdx) : '/';
+    const rawPathname = rawPathnameWithQuery.split(/[?#]/u, 1)[0] || '/';
+    const canonicalPathname = canonicalizePodRequestPathname(rawPathname);
+    const relativePath = extractContainedRelativePath(canonicalPathname, podBasePath);
+    assertNonSensitiveRelativePath(relativePath, 'GET');
+    return;
+  }
+
+  // Relative Pod resource reference (e.g. "evidence/2026/12/03/evidence.ttl#ev_1" or "task/t1/.../runs.ttl#r1").
+  if (
+    trimmed.startsWith('/')
+    || trimmed.startsWith('//')
+    || trimmed.includes('\\')
+    || trimmed.includes('?')
+    || /%(?:2e|2f|5c|25|00|[01][0-9a-f]|7f)/iu.test(trimmed)
+  ) {
+    throw new ProxyHttpError(
+      400,
+      'INVALID_ARGUMENT',
+      `${label} relative reference contains forbidden prefix, separator, or percent-encoding`,
+    );
+  }
+  const [pathPart] = trimmed.split('#', 1);
+  if (!pathPart) {
+    throw new ProxyHttpError(400, 'INVALID_ARGUMENT', `${label} relative reference must include a resource path`);
+  }
+  if (pathPart.split('/').some((seg) => !seg || seg === '.' || seg === '..')) {
+    throw new ProxyHttpError(400, 'INVALID_ARGUMENT', `${label} relative reference must not contain empty or dot segments`);
+  }
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(pathPart);
+  } catch {
+    throw new ProxyHttpError(400, 'INVALID_ARGUMENT', `${label} contains malformed percent-encoding`);
+  }
+  if (
+    decodedPath.startsWith('/')
+    || decodedPath.includes('\\')
+    || decodedPath.split('/').some((seg) => !seg || seg === '.' || seg === '..')
+  ) {
+    throw new ProxyHttpError(400, 'INVALID_ARGUMENT', `${label} decoded path is unsafe`);
+  }
+  const forbiddenReason = findForbiddenPodRelativePathReason(pathPart);
+  if (forbiddenReason) {
+    throw new ProxyHttpError(403, 'FORBIDDEN_PATH', `${label}: ${forbiddenReason}`);
+  }
 }
 
 function sendJson(response: ServerResponse, statusCode: number, payload: unknown): void {
