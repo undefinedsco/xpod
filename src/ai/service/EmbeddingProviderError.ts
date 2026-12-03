@@ -4,8 +4,8 @@ import {
   NoSuchModelError,
   RetryError,
 } from 'ai';
-import { isQuotaExhaustedProviderCode } from '../../util/provider-quota-codes';
-import { retryAfterDelayMs, retryAfterHeaderValue } from '../../util/retry-after';
+import { isQuotaExhaustedProviderCode, selectProviderErrorCode } from '../../util/provider-quota-codes';
+import { readProviderRetryAfterHeader, retryAfterDelayMs } from '../../util/retry-after';
 import { isEmbeddingPolicyRejection } from './EmbeddingModelPolicy';
 
 export type EmbeddingProviderFailureCategory =
@@ -30,8 +30,8 @@ function unwrapEmbeddingProviderError(error: unknown): unknown {
     : error;
 }
 
-function embeddingRetryHint(error: APICallError): string | null {
-  return new Headers(error.responseHeaders).get('Retry-After');
+function embeddingRetryHint(error: APICallError): string | undefined {
+  return readProviderRetryAfterHeader(new Headers(error.responseHeaders));
 }
 
 /** Only the upstream HTTP status and a validated retry hint cross the API boundary. */
@@ -40,7 +40,7 @@ export function readEmbeddingProviderHttpError(error: unknown): { status: number
   if (!APICallError.isInstance(cause)) return undefined;
   const status = cause.statusCode;
   if (status === undefined || !Number.isInteger(status) || status < 400 || status > 599) return undefined;
-  return { status, retryAfter: retryAfterHeaderValue(embeddingRetryHint(cause)) };
+  return { status, retryAfter: embeddingRetryHint(cause) };
 }
 
 /** Classify AI SDK failures without inspecting provider-specific message text. */
@@ -94,15 +94,17 @@ export function classifyEmbeddingProviderFailure(failure: unknown): EmbeddingPro
 }
 
 /**
- * Read only the SDK's already-parsed structured error object. A code must be an
- * exact string: provider prose (including message-only quota mentions) and
- * non-string values never change the classification.
+ * Read exact codes and types from the SDK's parsed structured error object.
+ * Provider prose and non-string values never change the classification.
  */
 function apiCallErrorCode(error: APICallError): string | undefined {
   const data = error.data;
   if (!data || typeof data !== 'object' || Array.isArray(data)) return undefined;
   const providerError = (data as Record<string, unknown>).error;
   if (!providerError || typeof providerError !== 'object' || Array.isArray(providerError)) return undefined;
-  const code = (providerError as Record<string, unknown>).code;
-  return typeof code === 'string' ? code : undefined;
+  const { code, type } = providerError as Record<string, unknown>;
+  return selectProviderErrorCode(
+    typeof code === 'string' ? code : undefined,
+    typeof type === 'string' ? type : undefined,
+  );
 }

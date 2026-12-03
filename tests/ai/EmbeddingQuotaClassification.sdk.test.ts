@@ -17,8 +17,10 @@ afterEach(async () => {
 interface UpstreamResponse {
   status: number;
   code?: string;
+  type?: string;
   message: string;
   retryAfter?: string;
+  retryAfterMs?: string;
   location?: string;
 }
 
@@ -43,12 +45,13 @@ async function serve(response: UpstreamResponse, calls: { value: number }): Prom
       reply.writeHead(response.status, {
         'content-type': 'application/json',
         ...(response.retryAfter ? { 'retry-after': response.retryAfter } : {}),
+        ...(response.retryAfterMs ? { 'retry-after-ms': response.retryAfterMs } : {}),
         ...(response.location ? { location: response.location } : {}),
       });
       reply.end(JSON.stringify({
         error: {
           message: response.message,
-          type: response.code === 'slow_down' ? 'rate_limit_error' : 'insufficient_quota',
+          ...(response.type ? { type: response.type } : {}),
           ...(response.code ? { code: response.code } : {}),
         },
       }));
@@ -129,6 +132,41 @@ describe('embedding quota classification with the installed AI SDK', () => {
 
     expect(result).toMatchObject({ status: 'retryable', reason: 'embedding_rate_limited' });
     expect(result.status === 'retryable' ? result.retryAt : undefined).toBeGreaterThanOrEqual(started + 90_000);
+    expect(calls.value).toBe(1);
+  });
+
+  it('uses an explicit quota type when the code only describes a generic throttle', async () => {
+    const calls = { value: 0 };
+    const baseUrl = await serve({
+      status: 429,
+      code: 'rate_limit_exceeded',
+      type: 'insufficient_quota',
+      message: 'fixture limit',
+    }, calls);
+
+    await expect(index(baseUrl)).resolves.toMatchObject({
+      status: 'retryable', reason: 'embedding_quota_exhausted',
+    });
+    expect(calls.value).toBe(1);
+  });
+
+  it('uses the millisecond hint ahead of Retry-After when scheduling index retry', async () => {
+    const calls = { value: 0 };
+    const baseUrl = await serve({
+      status: 429,
+      code: 'slow_down',
+      message: 'fixture temporary rate limit',
+      retryAfter: '60',
+      retryAfterMs: '17001',
+    }, calls);
+    const started = Date.now();
+
+    const result = await index(baseUrl);
+
+    expect(result).toMatchObject({ status: 'retryable', reason: 'embedding_rate_limited' });
+    const retryAt = result.status === 'retryable' ? result.retryAt : undefined;
+    expect(retryAt).toBeGreaterThanOrEqual(started + 18_000);
+    expect(retryAt).toBeLessThanOrEqual(Date.now() + 18_000);
     expect(calls.value).toBe(1);
   });
 
