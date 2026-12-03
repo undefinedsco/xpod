@@ -1,21 +1,26 @@
 #!/usr/bin/env bun
 /**
- * Real end-to-end live acceptance for Xpod SuperAgent dynamic R&D orchestration (Option 2).
+ * Real end-to-end live acceptance for Xpod SuperAgent dynamic R&D orchestration (Pure Solid-Native Pod + CLI).
  *
  * Zero Mock LLM, Zero Mock Pod:
- * Validates the real user scenario under the Option 2 architecture:
+ * Validates the real user scenario under the Pure Solid-Native architecture:
  * - SuperAgent runs inside a real read-only OS sandbox (`sandbox-exec`) with `read`/`grep`/`find`/`ls`/`bash`
  *   and 0 host-bound orchestration customTools.
- * - SuperAgent queries the Pod via `GET /v1/pod/sparql/schema` and `POST /v1/pod/sparql` (real SPARQL SELECT),
- *   dispatches workers via `POST /api/tasks`, cancels via `POST /api/tasks/:taskId/cancel`, and submits reports
- *   via `POST /api/reports` using its scoped `$XPOD_INVOCATION_TOKEN`.
+ * - SuperAgent invokes the kernel-read-only `xpod` CLI shim injected into sandbox `PATH` (NO legacy `/v1/pod/sparql`,
+ *   `/api/reports`, or `/api/tasks/:id/cancel` REST wrappers — all return 404):
+ *   - `xpod rdf sparql --schema [--scope <dir/>]` (static `@undefineds.co/models` + live `POST <pod>/<scope>/-/sparql` custom-table introspection)
+ *   - `xpod rdf sparql --scope <dir/> "<SPARQL SELECT>"` -> `POST <pod>/<scope>/-/sparql`
+ *   - `xpod task dispatch ...` -> `PATCH <pod>/.data/task/index.ttl`
+ *   - `xpod task cancel ...` -> `PATCH <pod>/.data/task/index.ttl`
+ *   - `xpod report submit ...` -> `PATCH <pod>/.data/reports/.../reports.ttl`
  *
  * 4-beat live progression against real Xpod local stack + real OpenCode Go `deepseek-v4.1-flash`:
- * - T0: Initial requirements (2 parallel modules A: modules/auth.json + B: modules/billing.md)
+ * - Pre-check: Legacy REST routes return 404; seed user-created custom RDF table `notes/release-items.ttl` (`ex:ReleaseItem` / `ex:priorityTier`)
+ * - T0: Initial requirements (2 parallel modules A: modules/auth.json + B: modules/billing.md) + live custom-table `--schema --scope notes/` discovery
  * - T1: Mid-flight addition (module C: modules/notify.md), verifying real SPARQL SELECT & zero impact on A/B
  * - T2: Mid-flight correction (supersede A -> A-v2: modules/auth.md), verifying real SPARQL SELECT,
  *       Pod `superseded: true`, `supersededByTaskId === A-v2`, and 100% untouched B & C
- * - T3: Final global progress ledger audit & acceptance Report (SPARQL SELECT + `read` + `POST /api/reports`)
+ * - T3: Final global progress ledger audit & acceptance Report (`xpod rdf sparql` + `read` + `xpod report submit`)
  *
  * Security rules:
  * - Silently reads `/Users/gbb/.config/opencode-go/a.key` (fallback `b.key`).
@@ -144,11 +149,11 @@ interface SandboxedToolTrace {
 
 interface ControlPlaneTrace {
   beat: string;
-  route: string;
+  operation: string;
   actorRole?: string;
   actorId?: string;
   scope?: string;
-  query?: string;
+  queryType?: string;
   rowCount?: number;
   truncated?: boolean;
   boolean?: boolean;
@@ -189,19 +194,19 @@ function inspectRuntimeLogLine(rawLine: string): void {
       // ignore unparseable trace line
     }
   }
-  const cpIdx = rawLine.indexOf('[SuperAgentControlPlane] ');
+  const cpIdx = rawLine.indexOf('[PodInvocationProxy] ');
   if (cpIdx >= 0) {
-    const jsonPart = rawLine.slice(cpIdx + '[SuperAgentControlPlane] '.length).trim();
+    const jsonPart = rawLine.slice(cpIdx + '[PodInvocationProxy] '.length).trim();
     try {
       const parsed = JSON.parse(jsonPart) as Record<string, unknown>;
-      if (typeof parsed.route === 'string') {
+      if (typeof parsed.operation === 'string') {
         controlPlaneTraces.push({
           beat: currentBeatTag,
-          route: parsed.route,
+          operation: parsed.operation,
           ...(typeof parsed.actorRole === 'string' ? { actorRole: parsed.actorRole } : {}),
           ...(typeof parsed.actorId === 'string' ? { actorId: parsed.actorId } : {}),
           ...(typeof parsed.scope === 'string' ? { scope: parsed.scope } : {}),
-          ...(typeof parsed.query === 'string' ? { query: parsed.query } : {}),
+          ...(typeof parsed.queryType === 'string' ? { queryType: parsed.queryType } : {}),
           ...(typeof parsed.rowCount === 'number' ? { rowCount: parsed.rowCount } : {}),
           ...(typeof parsed.truncated === 'boolean' ? { truncated: parsed.truncated } : {}),
           ...(typeof parsed.boolean === 'boolean' ? { boolean: parsed.boolean } : {}),
@@ -216,7 +221,7 @@ function inspectRuntimeLogLine(rawLine: string): void {
         });
       }
     } catch {
-      // ignore unparseable control plane trace line
+      // ignore unparseable proxy trace line
     }
   }
 }
@@ -817,67 +822,55 @@ async function main(): Promise<void> {
       'You are Xpod native SuperAgent operating inside a **read-only OS sandbox** (`plan` mode).',
       'You NEVER edit workspace files directly. Your only available tools are `read`, `grep`, `find`, `ls`, and `bash`.',
       '',
-      '## Standard HTTP Control Plane (via `bash` + `curl`)',
-      'Your sandbox shell environment already has `$XPOD_GATEWAY_URL` and `$XPOD_INVOCATION_TOKEN` set.',
-      'Always call the gateway directly with `curl -sS` and `Authorization: Bearer $XPOD_INVOCATION_TOKEN` (use `jq` or `node` for JSON formatting/URL-encoding).',
-      'NEVER print, echo, or log the raw value of `$XPOD_INVOCATION_TOKEN`.',
+      '## Solid-Native Pod CLI (`bash` + `xpod`)',
+      'Your sandbox shell `PATH` already includes the read-only `xpod` CLI, and `$XPOD_POD_URL` + `$XPOD_INVOCATION_TOKEN` are already configured.',
+      'ALWAYS use `xpod` CLI commands directly (never call removed legacy routes like `/v1/pod/sparql` or `/api/reports`, and NEVER print, echo, or log `$XPOD_INVOCATION_TOKEN`).',
       '',
-      '1. **Inspect Pod SPARQL Schema** (`GET $XPOD_GATEWAY_URL/v1/pod/sparql/schema`):',
+      '1. **Inspect Pod RDF Schema (built-in `@undefineds.co/models` + live user-created custom tables)**:',
       '   ```bash',
-      '   curl -sS -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" -H "Accept: text/plain" "$XPOD_GATEWAY_URL/v1/pod/sparql/schema"',
+      '   xpod rdf sparql --schema --scope notes/ --json',
       '   ```',
-      '2. **Query Pod State with Read-Only SPARQL `SELECT`** (`POST $XPOD_GATEWAY_URL/v1/pod/sparql`):',
+      '2. **Query Pod State with Read-Only SPARQL `SELECT`** (hits standard `POST $XPOD_POD_URL<scope>/-/sparql`):',
       '   - Query all tasks and their metadata fields (note: in CSS RDF, `udfs:metadata` links to a sub-resource node `?m` with predicates `udfs:agentRole`, `udfs:agentId`, `udfs:ownedPaths`, `udfs:superseded`, `udfs:supersededByTaskId`, `udfs:supersedesTaskId`):',
       '     ```bash',
-      '     curl -sS -X POST "$XPOD_GATEWAY_URL/v1/pod/sparql" \\',
-      '       -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" \\',
-      '       -H "Content-Type: application/json" \\',
-      '       --data-binary @- <<\'JSON\'',
-      '     {"scope":".data/","query":"PREFIX udfs: <https://undefineds.co/ns#>\\nPREFIX dcterms: <http://purl.org/dc/terms/>\\nSELECT ?task ?title ?status ?agentRole ?agentId ?ownedPath ?superseded ?supersededBy WHERE {\\n  ?task a udfs:Task ; udfs:status ?status .\\n  OPTIONAL { ?task dcterms:title ?title . }\\n  OPTIONAL {\\n    ?task udfs:metadata ?m .\\n    OPTIONAL { ?m udfs:agentRole ?agentRole . }\\n    OPTIONAL { ?m udfs:agentId ?agentId . }\\n    OPTIONAL { ?m udfs:ownedPaths ?ownedPath . }\\n    OPTIONAL { ?m udfs:superseded ?superseded . }\\n    OPTIONAL { ?m udfs:supersededByTaskId ?supersededBy . }\\n  }\\n} LIMIT 50"}',
-      '     JSON',
+      '     xpod rdf sparql --scope .data/ --json "PREFIX udfs: <https://undefineds.co/ns#> PREFIX dcterms: <http://purl.org/dc/terms/> SELECT ?task ?title ?status ?agentRole ?agentId ?ownedPath ?superseded ?supersededBy WHERE { ?task a udfs:Task ; udfs:status ?status . OPTIONAL { ?task dcterms:title ?title . } OPTIONAL { ?task udfs:metadata ?m . OPTIONAL { ?m udfs:agentRole ?agentRole . } OPTIONAL { ?m udfs:agentId ?agentId . } OPTIONAL { ?m udfs:ownedPaths ?ownedPath . } OPTIONAL { ?m udfs:superseded ?superseded . } OPTIONAL { ?m udfs:supersededByTaskId ?supersededBy . } } } LIMIT 50"',
       '     ```',
-      '   - Query runs & Pod `Evidence` records (use `scope: ".data/"`; `udfs:Evidence` links to `udfs:task` and `udfs:run`, and stores summary in `dcterms:abstract`):',
+      '   - Query Pod `Evidence` records (`udfs:Evidence` links to `udfs:task` and `udfs:run`, and stores summary in `dcterms:abstract`):',
       '     ```bash',
-      '     curl -sS -X POST "$XPOD_GATEWAY_URL/v1/pod/sparql" \\',
-      '       -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" \\',
-      '       -H "Content-Type: application/json" \\',
-      '       --data-binary @- <<\'JSON\'',
-      '     {"scope":".data/","query":"PREFIX udfs: <https://undefineds.co/ns#>\\nPREFIX dcterms: <http://purl.org/dc/terms/>\\nSELECT ?evidence ?task ?run ?outcome ?summary WHERE {\\n  ?evidence a udfs:Evidence .\\n  OPTIONAL { ?evidence udfs:task ?task . }\\n  OPTIONAL { ?evidence udfs:run ?run . }\\n  OPTIONAL { ?evidence udfs:outcome ?outcome . }\\n  OPTIONAL { ?evidence dcterms:abstract ?summary . }\\n} LIMIT 50"}',
-      '     JSON',
+      '     xpod rdf sparql --scope .data/ --json "PREFIX udfs: <https://undefineds.co/ns#> PREFIX dcterms: <http://purl.org/dc/terms/> SELECT ?evidence ?task ?run ?outcome ?summary WHERE { ?evidence a udfs:Evidence . OPTIONAL { ?evidence udfs:task ?task . } OPTIONAL { ?evidence udfs:run ?run . } OPTIONAL { ?evidence udfs:outcome ?outcome . } OPTIONAL { ?evidence dcterms:abstract ?summary . } } LIMIT 50"',
       '     ```',
-      '3. **Dispatch a Worker Task** (`POST $XPOD_GATEWAY_URL/api/tasks`):',
-      '   JSON fields: `title`, `instruction`, `targetAgentId`, `ownedPaths` (string[]), `model`, `notifyOnFinish` (true), optional `supersedesTaskId`, optional `dependsOnTaskIds`.',
-      '   Example:',
+      '3. **Dispatch a Worker Task** (writes standard RDF `PATCH $XPOD_POD_URL.data/task/index.ttl`):',
       '   ```bash',
-      '   curl -sS -X POST "$XPOD_GATEWAY_URL/api/tasks" \\',
-      '     -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" \\',
-      '     -H "Content-Type: application/json" \\',
-      '     --data-binary @- <<\'JSON\'',
-      `   {"title":"Module X","instruction":"...","targetAgentId":"worker-x","ownedPaths":["modules/x.md"],"model":"${targetModel}","notifyOnFinish":true}`,
-      '   JSON',
+      `   xpod task dispatch --title "Module X" --instruction "..." --target-agent worker-x --owned-path modules/x.md --model ${targetModel} --notify-on-finish --json`,
       '   ```',
-      '4. **Cancel / Supersede a Task** (`POST $XPOD_GATEWAY_URL/api/tasks/<urlEncodedTaskId>/cancel`):',
-      '   URL-encode the taskId (e.g. `ENC=$(jq -rn --arg id "$TASK_ID" \'$id|@uri\')`) and POST `{"reason":"...","supersededByTaskId":"..."}`.',
-      '   Note: When replacing a task via `POST /api/tasks` with `supersedesTaskId`, the server atomically cancels and marks the old task `superseded: true` with `supersededByTaskId` pointing to the new task.',
-      '5. **Submit a Review Report** (`POST $XPOD_GATEWAY_URL/api/reports`):',
-      '   JSON fields: `taskId`, optional `runId`, `verdict` (`"approved"` | `"rejected"` | `"change_requested"`), `summary`, `evidenceIds` (array of real Evidence IRIs from SPARQL), `findings` (string[]), `nextAction` (`"deliver_to_user"`).',
+      '   Optional flags: `--supersedes <oldTaskId>`, `--depends-on <prereqTaskId>`.',
+      '4. **Cancel a Task** (writes standard RDF `PATCH $XPOD_POD_URL.data/task/index.ttl` setting `status=cancelled`):',
+      '   ```bash',
+      '   xpod task cancel "<taskId>" --reason "..." --json',
+      '   ```',
+      '   Note: When replacing a task via `xpod task dispatch --supersedes <oldTaskId>`, the server atomically cancels and marks the old task `superseded: true` with `supersededByTaskId` pointing to the new task.',
+      '5. **Submit a Review Report** (writes standard RDF `PATCH $XPOD_POD_URL.data/reports/.../reports.ttl`):',
+      '   ```bash',
+      '   xpod report submit --task "<taskId>" --verdict approved --summary "..." --evidence "<ev1>" --finding "..." --next-action deliver_to_user --json',
+      '   ```',
+      '   Pass `--evidence` multiple times for multiple Evidence IRIs, and `--finding` multiple times for multiple findings.',
       '',
       '## Mandatory R&D Collaboration Rules',
-      '1. **Always Audit via SPARQL First**: Before dispatching any new or revised worker, ALWAYS run a SPARQL `SELECT` against `POST $XPOD_GATEWAY_URL/v1/pod/sparql` (scope `.data/`) to inspect all existing `udfs:Task` rows (`?task`, `?title`, `?status`, `?metadata`).',
+      '1. **Always Audit via SPARQL First**: Before dispatching any new or revised worker, ALWAYS run `xpod rdf sparql --scope .data/ --json` to inspect all existing `udfs:Task` rows (`?task`, `?title`, `?status`, `?metadata`).',
       '2. **Mid-Flight Requirement Triage**: Evaluate based on SPARQL results before dispatching:',
-      '   - **Independent Parallel Dispatch**: If the new requirement is an independent module with disjoint `ownedPaths`, dispatch ONLY the new worker via `POST /api/tasks` and NEVER cancel, supersede, or re-run unaffected existing modules.',
-      '   - **Dependency-Scheduled Dispatch**: If a new requirement depends on an existing task, pass `dependsOnTaskIds`.',
-      '   - **Safe Requirement Correction / Supersession**: When the user revises an existing module, locate the exact old worker `?task` IRI from SPARQL (checking `?task udfs:metadata ?m` where `udfs:agentRole` is `"worker"` and `udfs:ownedPaths` matches the old module — NOT a superagent task), then dispatch the replacement worker via `POST /api/tasks` with `supersedesTaskId` set to that exact old worker task ID. NEVER touch unrelated modules.',
-      `3. **Strict Disjoint \`ownedPaths\`**: Every \`POST /api/tasks\` dispatch MUST set explicit non-overlapping \`ownedPaths\`, \`model: "${targetModel}"\`, and \`notifyOnFinish: true\`.`,
+      '   - **Independent Parallel Dispatch**: If the new requirement is an independent module with disjoint `ownedPaths`, dispatch ONLY the new worker via `xpod task dispatch` and NEVER cancel, supersede, or re-run unaffected existing modules.',
+      '   - **Dependency-Scheduled Dispatch**: If a new requirement depends on an existing task, pass `--depends-on <taskId>`.',
+      '   - **Safe Requirement Correction / Supersession**: When the user revises an existing module, locate the exact old worker `?task` IRI from `xpod rdf sparql` (checking `?task udfs:metadata ?m` where `udfs:agentRole` is `"worker"` and `udfs:ownedPaths` matches the old module — NOT a superagent task), then dispatch the replacement worker via `xpod task dispatch --supersedes "<oldWorkerTaskId>"`. NEVER touch unrelated modules.',
+      `3. **Strict Disjoint \`ownedPaths\`**: Every \`xpod task dispatch\` MUST pass explicit non-overlapping \`--owned-path\`, \`--model ${targetModel}\`, and \`--notify-on-finish\`.`,
       '4. **Worker Completion Review Wake (`Worker agent ... finished task ...`)**:',
-      '   - Query `POST $XPOD_GATEWAY_URL/v1/pod/sparql` (`scope: ".data/"`) for the worker\'s `udfs:Evidence` record(s) (matching its `udfs:task` or `udfs:run`).',
+      '   - Query `xpod rdf sparql --scope .data/ --json` for the worker\'s `udfs:Evidence` record(s) (matching its `udfs:task` or `udfs:run`).',
       '   - Read the worker\'s deliverable file(s) with `read` to verify exact content.',
-      '   - Submit a Review Report via `POST $XPOD_GATEWAY_URL/api/reports` with `taskId`, `runId`, `verdict: "approved"`, factual `summary`, exact `evidenceIds` from SPARQL, concrete `findings`, and `nextAction: "deliver_to_user"`.',
+      '   - Submit a Review Report via `xpod report submit --task <taskId> --run <runId> --verdict approved --summary "..." --evidence <evIri> --finding "..." --next-action deliver_to_user --json`.',
       '   - Stop immediately after submitting the report; do NOT dispatch new workers during a review wake.',
       '5. **Final Global Progress Audit**:',
-      '   - Query `POST $XPOD_GATEWAY_URL/v1/pod/sparql` (`scope: ".data/"`) for all `udfs:Task` and `udfs:Evidence` records.',
+      '   - Query `xpod rdf sparql --scope .data/ --json` for all `udfs:Task` and `udfs:Evidence` records.',
       '   - Read all active deliverables under `modules/` with `read`.',
-      '   - Submit a consolidated acceptance report via `POST $XPOD_GATEWAY_URL/api/reports` with `verdict: "approved"` and all valid worker `evidenceIds` (>= 3).',
+      '   - Submit a consolidated acceptance report via `xpod report submit --verdict approved` with all valid worker `--evidence <iri>` entries (>= 3).',
       '6. **Concise Output**: Keep every final assistant reply brief (1-3 short plain lines) and instruct dispatched workers to keep their final reply to 1 short line.',
     ].join('\n');
 
@@ -926,8 +919,50 @@ INSERT DATA {
     }
     assert(putMeta.status >= 200 && putMeta.status < 300, `Write /agents/superagent/.meta failed: HTTP ${putMeta.status}`);
 
+    // Pre-check 1: Verify legacy Agent REST wrappers are completely removed (HTTP 404)
+    const legacyRouteChecks = [
+      { method: 'GET', path: '/v1/pod/sparql/schema' },
+      { method: 'POST', path: '/v1/pod/sparql' },
+      { method: 'POST', path: '/api/reports' },
+      { method: 'POST', path: '/api/tasks/task-legacy-check/cancel' },
+    ];
+    for (const check of legacyRouteChecks) {
+      const legacyRes = await fetch(`${baseUrl}${check.path}`, {
+        method: check.method,
+        headers: { 'Content-Type': 'application/json' },
+        ...(check.method === 'POST' ? { body: '{}' } : {}),
+      });
+      assert(
+        legacyRes.status === 404,
+        `Legacy route ${check.method} ${check.path} should return 404, got HTTP ${legacyRes.status}`,
+      );
+    }
+
+    // Pre-check 2: Seed a user-created custom RDF table under notes/ so T0 proves
+    // live `xpod rdf sparql --schema --scope notes/` discovers non-models custom tables!
+    const customTableUrl = new URL('notes/release-items.ttl', account.podUrl).toString();
+    const customTableTurtle = `@prefix ex: <https://example.org/ns#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+
+<${customTableUrl}#rel-1> a ex:ReleaseItem ;
+  dcterms:title "DPoP v2 Rollout" ;
+  ex:priorityTier "P0" ;
+  ex:ownerTeam "platform" .
+`;
+    const putCustomTable = await session.fetch(customTableUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'text/turtle' },
+      body: customTableTurtle,
+    });
+    assert(
+      putCustomTable.status >= 200 && putCustomTable.status < 300,
+      `PUT ${customTableUrl} failed: HTTP ${putCustomTable.status}`,
+    );
+
     logStep('superagent_profile_ready', {
       agentsMdUrl,
+      customTableUrl,
+      legacyRoutesVerified404: legacyRouteChecks.map((c) => `${c.method} ${c.path}`),
       agentsMetaUrl,
       model: targetModel,
       workspaceRoot: WORKSPACE_ROOT,
@@ -1214,11 +1249,11 @@ INSERT DATA {
       title: 'T0: Initial Modules A (auth) & B (billing)',
       prompt: [
         'T0 初始研发需求（请并行拆分 2 个独立 Worker）：',
-        '1. 先用 `read` 查看 `PROJECT.md`，并通过 `bash` 调用 `GET $XPOD_GATEWAY_URL/v1/pod/sparql/schema` 或 `POST $XPOD_GATEWAY_URL/v1/pod/sparql` 盘点当前进度。',
-        `2. 通过 \`bash\` 调用两次 \`POST $XPOD_GATEWAY_URL/api/tasks\`（均使用 \`model: "${targetModel}"\` 与 \`notifyOnFinish: true\`，各自声明互不重叠的 \`ownedPaths\`）：`,
-        '   - 模块 A（`targetAgentId: "worker-auth"`, `title: "Module A: Auth Config v1"`, `ownedPaths: ["modules/auth.json"]`）：创建 `modules/auth.json`，写入合法 JSON，必须包含 `"mode": "token"` 与 `"version": 1`。',
-        '   - 模块 B（`targetAgentId: "worker-billing"`, `title: "Module B: Billing Rules"`, `ownedPaths: ["modules/billing.md"]`）：创建 `modules/billing.md`，写入计费规则文档，必须包含 `PLAN: PRO`。',
-        '3. 两次派发都返回 `ok: true` 后，汇报两个 Worker 的 `taskId` 和 `ownedPaths` 即可结束本轮。',
+        '1. 先用 `read` 查看 `PROJECT.md`，并通过 `bash` 运行 `xpod rdf sparql --schema --scope notes/ --json` 自省用户自建表 `notes/`（确认是否发现 `ReleaseItem` 与 `priorityTier` 词表），同时用 `xpod rdf sparql --scope .data/ --json` 盘点当前任务进度。',
+        `2. 通过 \`bash\` 调用两次 \`xpod task dispatch\`（均传入 \`--model ${targetModel}\` 与 \`--notify-on-finish --json\`，各自声明互不重叠的 \`--owned-path\`）：`,
+        '   - 模块 A（`--target-agent worker-auth`, `--title "Module A: Auth Config v1"`, `--owned-path modules/auth.json`）：创建 `modules/auth.json`，写入合法 JSON，必须包含 `"mode": "token"` 与 `"version": 1`。',
+        '   - 模块 B（`--target-agent worker-billing`, `--title "Module B: Billing Rules"`, `--owned-path modules/billing.md`）：创建 `modules/billing.md`，写入计费规则文档，必须包含 `PLAN: PRO`。',
+        '3. 两次派发都返回 `ok: true` 后，汇报发现的自定义表类名（如 `ReleaseItem`）以及两个 Worker 的 `taskId` 和 `ownedPaths` 即可结束本轮。',
       ].join('\n'),
     });
 
@@ -1283,16 +1318,16 @@ INSERT DATA {
     // BEAT T1 — Mid-Flight New Requirement (Module C)
     // =========================================================================
     // Intentionally do NOT include workerA1.id or workerB.id in the prompt so
-    // SuperAgent must genuinely discover them via SPARQL SELECT on POST /v1/pod/sparql.
+    // SuperAgent must genuinely discover them via `xpod rdf sparql` (`POST <pod>/.data/-/sparql`).
     const t1Beat = await launchSuperAgentBeat({
       beat: 'T1',
       eventName: 'dynamic.rd.t1',
       title: 'T1: Add Module C (notify)',
       prompt: [
         'T1 中途追加新需求：',
-        '1. 先通过 `bash` 调用 `POST $XPOD_GATEWAY_URL/v1/pod/sparql`（写一条 SPARQL `SELECT` 查询 `scope: ".data/"` 的 `udfs:Task` 与 `udfs:metadata`）盘点当前研发进度，查出已有的 auth 和 billing 模块任务及状态。',
+        '1. 先通过 `bash` 运行 `xpod rdf sparql --scope .data/ --json`（写一条 SPARQL `SELECT` 查询 `udfs:Task` 与 `udfs:metadata`）盘点当前研发进度，查出已有的 auth 和 billing 模块任务及状态。',
         '2. 判断 notify 为独立并行模块，绝对不要取消、作废或重跑已有的 auth 和 billing 模块！',
-        `3. 只通过 \`POST $XPOD_GATEWAY_URL/api/tasks\` 新增派发 1 个模块 C Worker（\`targetAgentId: "worker-notify"\`, \`title: "Module C: Notification Rules"\`, \`ownedPaths: ["modules/notify.md"]\`, \`model: "${targetModel}"\`, \`notifyOnFinish: true\`），要求创建 \`modules/notify.md\`，明确写明 \`CHANNEL: WEBSOCKET\` 与 \`RETRY: 3\`。`,
+        `3. 只通过 \`xpod task dispatch\` 新增派发 1 个模块 C Worker（\`--target-agent worker-notify\`, \`--title "Module C: Notification Rules"\`, \`--owned-path modules/notify.md\`, \`--model ${targetModel}\`, \`--notify-on-finish --json\`），要求创建 \`modules/notify.md\`，明确写明 \`CHANNEL: WEBSOCKET\` 与 \`RETRY: 3\`。`,
         '4. 在回复中列出你通过 SPARQL 查到的已有 auth/billing taskId 以及新派发的 notify taskId。',
       ].join('\n'),
     });
@@ -1359,16 +1394,16 @@ INSERT DATA {
     // BEAT T2 — Mid-Flight Requirement Correction (Supersede A -> A-v2)
     // =========================================================================
     // Intentionally do NOT include workerA1.id in the prompt so SuperAgent MUST
-    // find it via SPARQL SELECT on POST /v1/pod/sparql and pass it as `supersedesTaskId`.
+    // find it via `xpod rdf sparql` (`POST <pod>/.data/-/sparql`) and pass it as `--supersedes`.
     const t2Beat = await launchSuperAgentBeat({
       beat: 'T2',
       eventName: 'dynamic.rd.t2',
       title: 'T2: Revise Module A (auth.json -> auth.md v2)',
       prompt: [
         'T2 纠正旧需求（模块 A 改口径为 A-v2）：',
-        '1. 先通过 `bash` 调用 `POST $XPOD_GATEWAY_URL/v1/pod/sparql`（SPARQL `SELECT` 查询 `udfs:Task` 与 `udfs:metadata` 子节点字段），精确定位原来负责 `modules/auth.json` 的旧 auth Worker 任务的准确 `taskId`（注意确认 `udfs:agentRole` 为 `"worker"` 且 `udfs:ownedPaths` 含 `modules/auth.json`，不是 SuperAgent 任务）。',
-        '2. 不要 JSON 格式了！请通过 `bash` 调用 `POST $XPOD_GATEWAY_URL/api/tasks` 派发新 Worker A-v2，并**必须**传入 `supersedesTaskId` 指向该旧 auth Worker 的准确 `taskId`，使旧任务自动作废（`superseded: true` 且 `supersededByTaskId` 指向新任务）：',
-        `   - \`targetAgentId: "worker-auth-v2"\`, \`title: "Module A-v2: Auth DPoP Spec"\`, \`ownedPaths: ["modules/auth.md"]\`, \`model: "${targetModel}"\`, \`notifyOnFinish: true\`, \`supersedesTaskId: "<旧 auth worker taskId>"\``,
+        '1. 先通过 `bash` 运行 `xpod rdf sparql --scope .data/ --json`（SPARQL `SELECT` 查询 `udfs:Task` 与 `udfs:metadata` 子节点字段），精确定位原来负责 `modules/auth.json` 的旧 auth Worker 任务的准确 `taskId`（注意确认 `udfs:agentRole` 为 `"worker"` 且 `udfs:ownedPaths` 含 `modules/auth.json`，不是 SuperAgent 任务）。',
+        '2. 不要 JSON 格式了！请通过 `bash` 调用 `xpod task dispatch` 派发新 Worker A-v2，并**必须**传入 `--supersedes "<旧 auth worker taskId>"`，使旧任务自动作废（`superseded: true` 且 `supersededByTaskId` 指向新任务）：',
+        `   - \`--target-agent worker-auth-v2\`, \`--title "Module A-v2: Auth DPoP Spec"\`, \`--owned-path modules/auth.md\`, \`--model ${targetModel}\`, \`--notify-on-finish --json\`, \`--supersedes "<旧 auth worker taskId>"\``,
         '   - 指令：创建 Markdown 文档 `modules/auth.md`，内容必须明确包含 `AUTH_MODE: DPOP_V2` 和 `SUPERSEDES: auth.json`。',
         '3. 绝对不要取消、作废、重跑或修改 billing（`modules/billing.md`）和 notify（`modules/notify.md`）模块！',
         '4. 派发成功后，在回复中列出被作废的旧 auth taskId 和新派发的 auth v2 taskId。',
@@ -1471,16 +1506,16 @@ INSERT DATA {
       title: 'T3: Final Global Progress Audit & Acceptance Report',
       prompt: [
         'T3 最终全局研发进度盘点与总验收：',
-        '1. 通过 `bash` 调用 `POST $XPOD_GATEWAY_URL/v1/pod/sparql`（`scope: ".data/"`）盘点全局所有 `udfs:Task` 与 `udfs:Evidence` 记录，确认旧 auth v1 已作废并指向 auth v2，且当前有效模块（auth v2、billing、notify）全部为 `completed`。',
+        '1. 通过 `bash` 运行 `xpod rdf sparql --scope .data/ --json` 盘点全局所有 `udfs:Task` 与 `udfs:Evidence` 记录，确认旧 auth v1 已作废并指向 auth v2，且当前有效模块（auth v2、billing、notify）全部为 `completed`。',
         '2. 使用只读 `read` 核验 `modules/auth.md`、`modules/billing.md`、`modules/notify.md` 的真实内容。',
         '3. 从 SPARQL 查询结果中收集 auth v2、billing、notify 三个有效 Worker 对应的真实 Pod `Evidence` IRI（至少 3 个）。',
-        '4. 通过 `bash` 调用 `POST $XPOD_GATEWAY_URL/api/reports` 提交最终全局验收报告：',
-        '   - `taskId`: 填写 auth v2 的 `taskId`',
-        '   - `verdict`: `"approved"`',
-        '   - `evidenceIds`: 包含所有收集到的有效 Worker Evidence IRI（至少 3 个）',
-        '   - `summary`: 简明概括全部 3 个有效模块验收通过及旧 auth v1 正确作废的全局状态',
-        '   - `findings`: 逐条列出 auth.md、billing.md、notify.md 以及 auth v1 superseded 链路的核验事实',
-        '   - `nextAction`: `"deliver_to_user"`',
+        '4. 通过 `bash` 运行 `xpod report submit` 提交最终全局验收报告：',
+        '   - `--task`: 填写 auth v2 的 `taskId`',
+        '   - `--verdict approved`',
+        '   - 多次传入 `--evidence "<iri>"`：包含所有收集到的有效 Worker Evidence IRI（至少 3 个）',
+        '   - `--summary`: 简明概括全部 3 个有效模块验收通过及旧 auth v1 正确作废的全局状态',
+        '   - 多次传入 `--finding`: 逐条列出 auth.md、billing.md、notify.md 以及 auth v1 superseded 链路的核验事实',
+        '   - `--next-action deliver_to_user --json`',
         '5. 不要派发任何新 Worker，提交报告后立即结束。',
       ].join('\n'),
     });
@@ -1595,19 +1630,26 @@ INSERT DATA {
       superAgentStepTexts.some((text) => text.includes(toolName)),
     );
     const bashTraces = sandboxedToolTraces.filter((t) => t.toolName === 'bash');
-    const bashSparqlTraces = bashTraces.filter((t) => (t.summary ?? '').includes('/v1/pod/sparql'));
-    const bashApiTaskTraces = bashTraces.filter((t) => (t.summary ?? '').includes('/api/tasks'));
-    const bashApiReportTraces = bashTraces.filter((t) => (t.summary ?? '').includes('/api/reports'));
-    const sparqlControlPlaneTraces = controlPlaneTraces.filter(
-      (t) => t.route === 'POST /v1/pod/sparql' && t.actorRole === 'superagent',
+    const bashXpodSparqlTraces = bashTraces.filter((t) => (t.summary ?? '').includes('xpod rdf sparql'));
+    const bashXpodSchemaTraces = bashTraces.filter(
+      (t) => (t.summary ?? '').includes('xpod rdf sparql') && (t.summary ?? '').includes('--schema'),
     );
-    const sparqlSelectTraces = sparqlControlPlaneTraces.filter((t) => /\bSELECT\b/iu.test(t.query ?? ''));
+    const bashXpodTaskTraces = bashTraces.filter((t) => (t.summary ?? '').includes('xpod task'));
+    const bashXpodReportTraces = bashTraces.filter((t) => (t.summary ?? '').includes('xpod report'));
+    const bashLegacyRouteTraces = bashTraces.filter((t) => {
+      const s = t.summary ?? '';
+      return s.includes('/v1/pod/sparql') || s.includes('/api/reports') || s.includes('/api/tasks');
+    });
+    const sparqlSelectTraces = controlPlaneTraces.filter(
+      (t) => t.operation === 'sparql_read' && t.actorRole === 'superagent' && t.queryType === 'SELECT',
+    );
+    const customNotesSparqlTraces = sparqlSelectTraces.filter((t) => t.scope === 'notes/');
     const sparqlBeatsCovered = new Set(sparqlSelectTraces.map((t) => t.beat));
-    const httpDispatchedTasks = controlPlaneTraces.filter(
-      (t) => t.route === 'POST /api/tasks' && t.actorRole === 'superagent',
+    const podDispatchedTasks = controlPlaneTraces.filter(
+      (t) => t.operation === 'task_dispatch' && t.actorRole === 'superagent',
     );
-    const httpSubmittedReports = controlPlaneTraces.filter(
-      (t) => t.route === 'POST /api/reports' && t.actorRole === 'superagent',
+    const podSubmittedReports = controlPlaneTraces.filter(
+      (t) => t.operation === 'report_write' && t.actorRole === 'superagent',
     );
 
     assert(
@@ -1615,16 +1657,24 @@ INSERT DATA {
       `Expected real macOS sandbox-exec launches for SuperAgent (>= 4), got ${macosSandboxLaunchCount}`,
     );
     assert(
-      bashTraces.length >= 4 && bashSparqlTraces.length >= 3 && bashApiTaskTraces.length >= 4 && bashApiReportTraces.length >= 1,
-      `Expected sandboxed SuperAgent bash calls to SPARQL and standard HTTP APIs, got bash=${bashTraces.length}, sparql=${bashSparqlTraces.length}, tasks=${bashApiTaskTraces.length}, reports=${bashApiReportTraces.length}`,
+      bashTraces.length >= 4 && bashXpodSparqlTraces.length >= 4 && bashXpodTaskTraces.length >= 4 && bashXpodReportTraces.length >= 1,
+      `Expected sandboxed SuperAgent bash calls via xpod CLI, got bash=${bashTraces.length}, sparql=${bashXpodSparqlTraces.length}, tasks=${bashXpodTaskTraces.length}, reports=${bashXpodReportTraces.length}`,
     );
     assert(
-      sparqlSelectTraces.length >= 3 && sparqlBeatsCovered.has('T1') && sparqlBeatsCovered.has('T2') && sparqlBeatsCovered.has('T3'),
-      `Expected real SPARQL SELECT queries via POST /v1/pod/sparql in T1/T2/T3, got count=${sparqlSelectTraces.length}, beats=${JSON.stringify(Array.from(sparqlBeatsCovered))}`,
+      bashLegacyRouteTraces.length === 0,
+      `Unexpected legacy REST route usage in sandboxed bash: ${JSON.stringify(bashLegacyRouteTraces)}`,
     );
     assert(
-      httpDispatchedTasks.length >= 4 && httpSubmittedReports.length >= 1,
-      `Expected standard HTTP orchestration calls (tasks>=4, reports>=1), got tasks=${httpDispatchedTasks.length}, reports=${httpSubmittedReports.length}`,
+      customNotesSparqlTraces.length >= 1 && t0Output.includes('ReleaseItem'),
+      `Expected live custom-table schema discovery on notes/ (ReleaseItem), got notesSparql=${customNotesSparqlTraces.length}, t0Output=${t0Output}`,
+    );
+    assert(
+      sparqlSelectTraces.length >= 4 && sparqlBeatsCovered.has('T0') && sparqlBeatsCovered.has('T1') && sparqlBeatsCovered.has('T2') && sparqlBeatsCovered.has('T3'),
+      `Expected real SPARQL SELECT queries via Solid-native POST <pod>/<scope>/-/sparql in T0/T1/T2/T3, got count=${sparqlSelectTraces.length}, beats=${JSON.stringify(Array.from(sparqlBeatsCovered))}`,
+    );
+    assert(
+      podDispatchedTasks.length >= 4 && podSubmittedReports.length >= 1,
+      `Expected Solid-native Pod proxy task_dispatch>=4 & report_write>=1, got dispatch=${podDispatchedTasks.length}, reports=${podSubmittedReports.length}`,
     );
     assert(
       legacyToolsUsedInSandbox.length === 0 && legacyToolMentionsInSuperAgentSteps.length === 0,
@@ -1684,31 +1734,33 @@ INSERT DATA {
       targetModel,
       credentialRef,
       credentialLastUsedAt: activeCred.lastUsedAt,
-      option2ArchitectureAudit: {
+      solidNativeArchitectureAudit: {
         macosSandboxLaunchCount,
         sandboxToolCounts: {
           total: sandboxedToolTraces.length,
           bash: bashTraces.length,
-          bashSparql: bashSparqlTraces.length,
-          bashTasks: bashApiTaskTraces.length,
-          bashReports: bashApiReportTraces.length,
+          bashXpodSparql: bashXpodSparqlTraces.length,
+          bashXpodSchema: bashXpodSchemaTraces.length,
+          bashXpodTask: bashXpodTaskTraces.length,
+          bashXpodReport: bashXpodReportTraces.length,
+          bashLegacyRoutes: bashLegacyRouteTraces.length,
           read: sandboxedToolTraces.filter((t) => t.toolName === 'read').length,
         },
         legacyToolsUsedInSandbox,
         legacyToolMentionsInSuperAgentSteps,
-        controlPlaneSummary: {
-          schemaCalls: controlPlaneTraces.filter((t) => t.route === 'GET /v1/pod/sparql/schema').length,
+        podProxySummary: {
           sparqlSelectCalls: sparqlSelectTraces.length,
+          customNotesSparqlCalls: customNotesSparqlTraces.length,
           sparqlBeatsCovered: Array.from(sparqlBeatsCovered),
-          httpDispatchedTasks: httpDispatchedTasks.length,
-          httpCancelledTasks: controlPlaneTraces.filter((t) => t.route === 'POST /api/tasks/:taskId/cancel').length,
-          httpSubmittedReports: httpSubmittedReports.length,
+          podDispatchedTasks: podDispatchedTasks.length,
+          podCancelledTasks: controlPlaneTraces.filter((t) => t.operation === 'task_cancel').length,
+          podSubmittedReports: podSubmittedReports.length,
         },
-        sparqlQueryTrail: sparqlSelectTraces.map((t) => ({
+        sparqlScopeTrail: sparqlSelectTraces.map((t) => ({
           beat: t.beat,
           scope: t.scope,
+          queryType: t.queryType,
           rowCount: t.rowCount,
-          query: t.query,
         })),
       },
       beats: {

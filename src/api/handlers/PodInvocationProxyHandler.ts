@@ -1899,7 +1899,7 @@ function readBudgetLimits(value: unknown): SuperAgentBudgetLimits | undefined {
 }
 
 function assertNoUpstreamRedirect(upstream: Response, controller: AbortController): void {
-  if (upstream.status >= 300 && upstream.status < 400) {
+  if (upstream.status >= 300 && upstream.status < 400 && upstream.status !== 304) {
     controller.abort();
     void upstream.body?.cancel().catch(() => undefined);
     throw new ProxyHttpError(

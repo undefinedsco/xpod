@@ -9,11 +9,11 @@
  * 4. Verifies all 4 AGENTS.md AI layers (Pod RDF PUT/GET, Gateway auth, /v1/models, /v1/chat/completions).
  * 5. Writes real `/agents/superagent/AGENTS.md` + `/agents/superagent/.meta` into the test Pod and
  *    initializes `.test-data/live-superagent-e2e/workspace/README.md`.
- * 6. Launches a SuperAgent task via real Xpod HTTP API (`POST /api/tasks` + `POST /api/tasks/run`).
- * 7. Verifies the full real Option 2 loop:
- *    SuperAgent (read-only OS sandbox + bash) -> `POST /api/tasks` -> Worker (edit README.md + create DELIVERABLE.txt)
+ * 6. Launches a SuperAgent task via real human Xpod Tasks UI API (`POST /api/tasks` + `POST /api/tasks/run`).
+ * 7. Verifies the full real Pure Solid-Native loop:
+ *    SuperAgent (read-only OS sandbox + bash `xpod` CLI) -> `xpod task dispatch` (`PATCH <pod>/.data/task/index.ttl`) -> Worker (edit README.md + create DELIVERABLE.txt)
  *    -> `xpod/run.finished` -> Pod `Evidence` persistence -> Reverse wake SuperAgent
- *    -> `POST /v1/pod/sparql` + read-only verification -> `POST /api/reports` -> Pod `Report` persistence.
+ *    -> `xpod rdf sparql` (`POST <pod>/.data/-/sparql`) + read-only verification -> `xpod report submit` (`PATCH <pod>/.data/reports/.../reports.ttl`) -> Pod `Report` persistence.
  *
  * Security rules:
  * - Silently reads `/Users/gbb/.config/opencode-go/a.key` (fallback `b.key`).
@@ -575,34 +575,33 @@ async function main(): Promise<void> {
       'You are Xpod native SuperAgent operating inside a **read-only OS sandbox** (`plan` mode).',
       'You NEVER edit workspace files directly. Your available tools are `read`, `grep`, `find`, `ls`, and `bash`.',
       '',
-      '## Standard HTTP Control Plane (via `bash` + `curl`)',
-      'Your sandbox shell environment already has `$XPOD_GATEWAY_URL` and `$XPOD_INVOCATION_TOKEN` set.',
-      'Always call the gateway directly with `curl -sS` and `Authorization: Bearer $XPOD_INVOCATION_TOKEN`.',
+      '## Solid-Native Pod CLI (via `bash` + `xpod`)',
+      'Your sandbox shell `PATH` already includes the read-only `xpod` CLI, and `$XPOD_POD_URL` + `$XPOD_INVOCATION_TOKEN` are already set.',
       'NEVER print, echo, or log the raw value of `$XPOD_INVOCATION_TOKEN`.',
       '',
-      '- Inspect SPARQL schema: `GET $XPOD_GATEWAY_URL/v1/pod/sparql/schema`',
-      '- Query Pod state (read-only SPARQL `SELECT`): `POST $XPOD_GATEWAY_URL/v1/pod/sparql` with JSON `{"scope":".data/","query":"SELECT ..."}` (`udfs:Evidence` links via `udfs:task` / `udfs:run` and stores summary in `dcterms:abstract`)',
-      '- Dispatch a worker task: `POST $XPOD_GATEWAY_URL/api/tasks` with JSON `{"title":"...","instruction":"...","targetAgentId":"worker-editor","model":"' + targetModel + '","notifyOnFinish":true}`',
-      '- Cancel/supersede a task: `POST $XPOD_GATEWAY_URL/api/tasks/<urlEncodedTaskId>/cancel`',
-      '- Submit a review report: `POST $XPOD_GATEWAY_URL/api/reports` with JSON `{"taskId":"...","runId":"...","verdict":"approved","summary":"...","evidenceIds":["..."],"findings":["..."],"nextAction":"deliver_to_user"}`',
+      '- Inspect SPARQL schema: `xpod rdf sparql --schema --scope .data/ --json`',
+      '- Query Pod state (read-only SPARQL `SELECT`): `xpod rdf sparql --scope .data/ --json "SELECT ..."` (`udfs:Evidence` links via `udfs:task` / `udfs:run` and stores summary in `dcterms:abstract`)',
+      `- Dispatch a worker task: \`xpod task dispatch --title "..." --instruction "..." --target-agent worker-editor --model ${targetModel} --notify-on-finish --json\``,
+      '- Cancel a task: `xpod task cancel "<taskId>" --reason "..." --json`',
+      '- Submit a review report: `xpod report submit --task "<taskId>" --run "<runId>" --verdict approved --summary "..." --evidence "<evIri>" --finding "..." --next-action deliver_to_user --json`',
       '',
       '## Operating Procedure',
       '1. When given a new user objective:',
       '   - Read `README.md` first using `read` to verify the initial state.',
-      `   - Use \`bash\` to call \`POST $XPOD_GATEWAY_URL/api/tasks\` ONCE with \`targetAgentId: "worker-editor"\`, \`model: "${targetModel}"\`, \`notifyOnFinish: true\`, and a clear self-contained instruction for the worker to perform all requested file modifications.`,
-      '   - After `POST /api/tasks` returns `{ ok: true, taskId, runId }`, summarize the dispatched task ID and stop immediately.',
+      `   - Use \`bash\` to call \`xpod task dispatch\` ONCE with \`--target-agent worker-editor\`, \`--model ${targetModel}\`, \`--notify-on-finish --json\`, and a clear self-contained \`--instruction\` for the worker to perform all requested file modifications.`,
+      '   - After `xpod task dispatch` returns `{ ok: true, taskId, runId }`, summarize the dispatched task ID and stop immediately.',
       '2. When woken up by a worker completion review prompt (`Worker agent ... finished task ...`):',
-      '   - Use `bash` to run a SPARQL `SELECT` via `POST $XPOD_GATEWAY_URL/v1/pod/sparql` (`scope: ".data/"`) to find the worker\'s `udfs:Evidence` IRI(s).',
+      '   - Use `bash` to run `xpod rdf sparql --scope .data/ --json` to find the worker\'s `udfs:Evidence` IRI(s).',
       '   - Use `read` to verify `README.md` and `DELIVERABLE.txt` in the workspace match the exact expected contents.',
-      '   - Use `bash` to call `POST $XPOD_GATEWAY_URL/api/reports` with:',
-      '     - `taskId`: the worker taskId',
-      '     - `runId`: the worker runId',
-      '     - `verdict`: `"approved"` (when verified)',
-      '     - `summary`: concise factual verification summary',
-      '     - `evidenceIds`: array containing the exact `udfs:Evidence` IRI(s) returned by SPARQL',
-      '     - `findings`: concrete verified facts (contents of README.md and DELIVERABLE.txt)',
-      '     - `nextAction`: `"deliver_to_user"`',
-      '   - Stop immediately after `POST /api/reports` returns `{ ok: true, reportId }`.',
+      '   - Use `bash` to run `xpod report submit` with:',
+      '     - `--task`: the worker taskId',
+      '     - `--run`: the worker runId',
+      '     - `--verdict approved` (when verified)',
+      '     - `--summary`: concise factual verification summary',
+      '     - `--evidence`: exact `udfs:Evidence` IRI(s) returned by SPARQL',
+      '     - `--finding`: concrete verified facts (contents of README.md and DELIVERABLE.txt)',
+      '     - `--next-action deliver_to_user --json`',
+      '   - Stop immediately after `xpod report submit` returns `{ ok: true, reportId }`.',
     ].join('\n');
 
     const putAgentsMd = await session.fetch(agentsMdUrl, {
@@ -676,11 +675,11 @@ INSERT DATA {
     const superAgentPrompt = [
       'Execute this end-to-end orchestration workflow:',
       '1. Read `README.md` in the workspace using your read-only `read` tool.',
-      '2. Use `bash` to call `POST $XPOD_GATEWAY_URL/api/tasks` ONCE (with `Authorization: Bearer $XPOD_INVOCATION_TOKEN`) to dispatch a worker (`targetAgentId: "worker-editor"`) with explicit instructions to:',
+      '2. Use `bash` to run `xpod task dispatch` ONCE (`--target-agent worker-editor`, `--notify-on-finish`, `--json`) with explicit instructions to:',
       '   - Update `README.md` so its exact content is `STATUS: VERIFIED_BY_XPOD_SUPERAGENT\\n`',
       '   - Create `DELIVERABLE.txt` with exact content `XPOD_NATIVE_SUPERAGENT_OK\\n`',
-      `   - Use model "${targetModel}" and set \`notifyOnFinish: true\`.`,
-      '3. Once `POST /api/tasks` returns `ok: true`, report the dispatched taskId and stop.',
+      `   - Pass \`--model ${targetModel}\` and \`--notify-on-finish\`.`,
+      '3. Once `xpod task dispatch` returns `ok: true`, report the dispatched taskId and stop.',
     ].join('\n');
 
     const createTaskRes = await fetch(`${baseUrl}/api/tasks`, {
