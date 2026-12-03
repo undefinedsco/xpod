@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createFauxCore,
   createModels,
@@ -571,6 +571,80 @@ describe('PiConnectionCredentialStore modify', () => {
     }
     expect(repository.updateCalls).toHaveLength(1);
     await expect(second.read(RUNTIME_PROVIDER)).resolves.toMatchObject({ refresh: 'refresh-rotated' });
+  });
+
+  it('releases a reservation cancelled before the OAuth exchange and permits an independent retry', async () => {
+    const repository = await repositoryWith(await rowFor());
+    const controller = new AbortController();
+    const reason = new Error('caller cancelled after reservation');
+    const claim = repository.claimOAuthRefresh.bind(repository);
+    vi.spyOn(repository, 'claimOAuthRefresh').mockImplementationOnce(async (input) => {
+      const reserved = await claim(input);
+      expect(reserved).toBe(true);
+      controller.abort(reason);
+      return reserved;
+    });
+    const exchange = vi.fn();
+
+    await expect(store(repository).modify(RUNTIME_PROVIDER, exchange, { signal: controller.signal }))
+      .rejects.toBe(reason);
+    expect(exchange).not.toHaveBeenCalled();
+    expect(repository.row(CONNECTION_A_ID).version).toBe(1);
+
+    const next = store(repository, { locks: new PiCredentialLockRegistry() });
+    await expect(next.modify(RUNTIME_PROVIDER, async (current) => ({
+      ...(current as OAuthCredential),
+      access: 'access-after-cancellation',
+      refresh: 'refresh-after-cancellation',
+    }))).resolves.toMatchObject({
+      access: 'access-after-cancellation',
+      refresh: 'refresh-after-cancellation',
+    });
+    expect(repository.updateCalls).toHaveLength(1);
+    expect(repository.row(CONNECTION_A_ID).version).toBe(2);
+  });
+
+  it('blocks an independent retry when cancellation interrupts an already-started OAuth exchange', async () => {
+    const repository = await repositoryWith(await rowFor());
+    const controller = new AbortController();
+    const reason = new Error('caller cancelled while provider outcome was unknown');
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const operation = store(repository).modify(RUNTIME_PROVIDER, () => new Promise((_, reject) => {
+      controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
+      entered();
+    }), { signal: controller.signal });
+
+    await started;
+    controller.abort(reason);
+    await expect(operation).rejects.toBe(reason);
+    expect(repository.updateCalls).toHaveLength(0);
+    expect(repository.row(CONNECTION_A_ID)).toMatchObject({ version: 1, reauthRequired: true });
+
+    const exchange = vi.fn();
+    const next = store(repository, { locks: new PiCredentialLockRegistry() });
+    await expect(next.modify(RUNTIME_PROVIDER, exchange))
+      .rejects.toMatchObject({ code: 'credential_refresh_pending' });
+    expect(exchange).not.toHaveBeenCalled();
+  });
+
+  it('retains a completed token rotation when the caller cancels during the exchange', async () => {
+    const repository = await repositoryWith(await rowFor());
+    const controller = new AbortController();
+
+    await store(repository).modify(RUNTIME_PROVIDER, async (current) => {
+      controller.abort(new Error('caller disconnected before receiving the provider response'));
+      return {
+        ...(current as OAuthCredential),
+        access: 'access-returned-by-provider',
+        refresh: 'refresh-returned-by-provider',
+      };
+    }, { signal: controller.signal });
+
+    expect(repository.updateCalls).toHaveLength(1);
+    expect(repository.row(CONNECTION_A_ID).version).toBe(2);
+    await expect(store(repository, { locks: new PiCredentialLockRegistry() }).read(RUNTIME_PROVIDER))
+      .resolves.toMatchObject({ access: 'access-returned-by-provider', refresh: 'refresh-returned-by-provider' });
   });
 
   it('blocks a new writer after the refresh outcome becomes unknown', async () => {
