@@ -137,6 +137,8 @@ OpenCode Go 的推理 429 通过 `Retry-After` 给出等待时间，正文中的
 
 网关从结构化错误的 `code` 与 `type` 识别明确的额度耗尽标记。即使另一字段是通用限流码，回归仍确认请求停在原连接。有效的 `Retry-After-Ms` 以向上取整的标准秒数返回给调用方，并用于临时限流的冷却。OpenAI Codex 客户端在自身的用量错误协议读取 `resets_at`。Xpod 的 ChatGPT 计划使用公开 Responses 接入，额度耗尽码保留终止语义，重置时间仍采用实际收到的协议提示。[Codex 用量错误格式](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/api_bridge.rs) · [ChatGPT 计划错误说明](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery)
 
+OpenAI 的公开 API 同时存在单模型和模型族共享的限额。其通用 `Retry-After` 只表示等待时间。百炼的限流诊断也说明同一错误码可能由多个维度触发。当前按连接记录冷却。V10 的单模型冷却仍需有明确适用范围的响应字段或已验证的接入声明，再按该范围落键和验收。[OpenAI 限流](https://developers.openai.com/api/docs/guides/rate-limits#how-do-these-rate-limits-work) · [百炼限流应对最佳实践](https://help.aliyun.com/zh/model-studio/rate-limiting-best-practices)
+
 桌面预览 `0.0.0-pi17-desktop-preview.1`（源码 `2ef29fb3`）使用 ZIP 内装的 API 与 CSS，在 Bun 和 Node 各跑过轮询与会话亲和、HTTP 日期冷却、套餐耗尽三组回环用例。临时限流前没有输出时接替一次，秒数与日期冷却到期均恢复该连接的轮询资格，已接替的会话仍沿新绑定发送。模拟 Go 套餐耗尽时返回原 429 与 `Retry-After`，仅发出一次上游请求。流式正文中断后保留已收到的内容，未重发。当前源码 `e1806740` 的 Gateway、Pi adapter 与流式活性 110 项测试通过。真实套餐连接与正式制品矩阵仍待验收。
 
 ### 已安装 API 的回合与同步验收
@@ -201,7 +203,7 @@ macOS arm64 的 .31 私有 API 使用签名 CLI、隔离本机 Pod 和真实 Inn
 
 索引批次执行期间续租。正常补投只重新领取租约已到期的作业，保留作业 ID、检查点和已绑定的向量连接，并推进投递代。旧代无法提交检查点或完成状态。正在升级的旧版运行中作业没有租约，保留其状态，重新收到有效回调时才开始续租。部署切换前须先处理遗留的运行中作业。
 
-.35 的隔离 Cloud 配置使用嵌入式 Inngest、PostgreSQL 和 Redis。Bun 与 Node 均在下一批向量请求等待响应时同时终止 Xpod 和调度器。重启后，原作业由第 1 投递代从第 100 项检查点续跑，已完成文档未重算，最终查回两条 1536 维向量。SQLite 已用旧表结构验证迁移和检查点保留。
+.35 的隔离 Cloud 配置使用嵌入式 Inngest、PostgreSQL 和 Redis。Bun 与 Node 均在下一批向量请求等待响应时同时终止 Xpod 和调度器。重启后，原作业由第 1 投递代从第 100 项检查点续跑，已完成文档未重算，最终查回两条 1536 维向量。SQLite 已用旧表结构验证迁移和检查点保留。 服务回归还覆盖全文和向量两种重建。在第二批写入检查点前中断，租约到期后补投下一代，已提交批次未重做，旧代回调无法推进原作业。
 
 .36 的 macOS arm64 Local 私有预览使用部署方配置的 OpenAI 端点和内嵌 Inngest。Bun 与 Node 均在第二批向量请求等待响应时终止 Gateway 和调度器，重启后同一作业从第 100 项检查点续跑。已完成文档共请求一次，中断文档共请求两次。两边均从 SQLite 查回两条 1536 维向量，且凭据内另一端点及代理均未收到请求。
 

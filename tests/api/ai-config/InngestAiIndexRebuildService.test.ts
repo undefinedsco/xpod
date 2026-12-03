@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Inngest } from 'inngest';
 import { describe, expect, it, vi } from 'vitest';
 import { AiIndexRebuildJobStore, indexRebuildPodKey, type AiIndexRebuildDelivery } from '../../../src/api/ai-config/AiIndexRebuildJobStore';
-import { InngestAiIndexRebuildService } from '../../../src/api/ai-config/InngestAiIndexRebuildService';
+import { InngestAiIndexRebuildService, type InngestAiIndexRebuildServiceOptions } from '../../../src/api/ai-config/InngestAiIndexRebuildService';
 import { PodSearchIndexRebuilder } from '../../../src/api/ai-config/PodSearchIndexRebuilder';
 import { getIdentityDatabase } from '../../../src/identity/drizzle/db';
 
@@ -222,6 +222,68 @@ describe('Inngest AI index rebuild lifecycle', () => {
     ]);
     expect(indexTextSource).toHaveBeenCalledTimes(2);
     await expect(restarted.service.status(owner)).resolves.toMatchObject({
+      pending: 0, recent: [{ id: job.id, status: 'succeeded', progress: 100 }],
+    });
+  });
+
+  it.each(['fts', 'vector'] as const)('resumes %s from the committed batch after losing a running attempt', async (target) => {
+    const db = getIdentityDatabase(`sqlite::memory:ai-index-${randomUUID()}`);
+    const jobs = new AiIndexRebuildJobStore(db);
+    let time = new Date(now);
+    const job = await jobs.create(owner, randomUUID(), target, now);
+    const first = { jobId: job.id, podKey: indexRebuildPodKey(owner.podUrl), generation: 0 };
+    const attempted: string[] = [];
+    const indexSource = async ({ source }: { source: string }) => {
+      attempted.push(source.slice(owner.podUrl.length));
+    };
+
+    const mount = (store: AiIndexRebuildJobStore) => {
+      const client = new Inngest({ id: 'index-recovery-test', isDev: true });
+      const createFunction = vi.spyOn(client, 'createFunction');
+      const rebuild: NonNullable<InngestAiIndexRebuildServiceOptions['executors']['fts']> =
+        async (scope, step, { checkpoints }) => {
+          const rebuilder = new PodSearchIndexRebuilder({
+            batchSize: 2,
+            trustedFetch: async (input) => String(input) === owner.podUrl
+              ? new Response('<> <http://www.w3.org/ns/ldp#contains> <a.txt>, <b.txt>, <c.txt> .', {
+                headers: { 'content-type': 'text/turtle' },
+              })
+              : new Response('fixture', { headers: { 'content-type': 'text/plain' } }),
+            indexTextSource: indexSource,
+            indexVectorSource: indexSource,
+          });
+          if (target === 'fts') await rebuilder.rebuildText(scope, step, checkpoints.fts);
+          else await rebuilder.rebuildVector(scope, step, checkpoints.vector);
+        };
+      new InngestAiIndexRebuildService({
+        client, jobs: store, configurationVersion: async () => now, now: () => time,
+        executors: { [target]: rebuild },
+      });
+      const handle = createFunction.mock.calls[0]?.[1] as unknown as (input: {
+        event: { data: AiIndexRebuildDelivery };
+        step: { run<T>(name: string, callback: () => Promise<T>): Promise<T> };
+      }) => Promise<void>;
+      return (data: AiIndexRebuildDelivery) => handle({ event: { data }, step: { run: (_name, run) => run() } });
+    };
+
+    const interrupted = new Error('process exited before saving the second batch');
+    const save = jobs.saveCheckpoint.bind(jobs);
+    vi.spyOn(jobs, 'saveCheckpoint').mockImplementation(async (...args) => {
+      if (args[2].result.scanned > 2) throw interrupted;
+      return save(...args);
+    });
+    await expect(mount(jobs)(first)).rejects.toBe(interrupted);
+    expect(attempted).toEqual(['a.txt', 'b.txt', 'c.txt']);
+
+    const restarted = new AiIndexRebuildJobStore(db);
+    time = new Date('2026-11-25T00:02:00.000Z');
+    const next = { ...first, generation: 1 };
+    await expect(restarted.pendingDeliveries(10, time.toISOString())).resolves.toEqual([next]);
+    const deliver = mount(restarted);
+    await deliver(first);
+    await deliver(next);
+    expect(attempted).toEqual(['a.txt', 'b.txt', 'c.txt', 'b.txt', 'c.txt']);
+    await expect(restarted.recent(owner, 20)).resolves.toMatchObject({
       pending: 0, recent: [{ id: job.id, status: 'succeeded', progress: 100 }],
     });
   });
