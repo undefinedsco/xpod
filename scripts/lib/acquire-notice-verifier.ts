@@ -103,7 +103,7 @@ out=path.resolve(out);need(realpathSync(path.dirname(out))===path.dirname(out),'
   }fsyncSync(fd);}finally{closeSync(fd);await reader?.cancel();}
   const reference={path:name,bytes:size,sha256:digest.digest('hex')};
   const responseRef=save(responseName,Buffer.from(JSON.stringify({...observation,body:reference})+'\n'));
-  need(response.status===200,'official HTTP status');renameSync(temporary,path.join(out,name));
+  need(response.status===200,`official HTTP status ${response.status} (${responseName})`);renameSync(temporary,path.join(out,name));
   return {body:original(path.join(out,name),maximum,check),reference,responseRef,headerRef};
  };
  const release=await readResponse('http/release-metadata.original.json','http/release-response.original.json','https://api.github.com/repos/cli/cli/releases/tags/v'+plan.version,512*1024),metadata=JSON.parse(release.body.toString('utf8'));

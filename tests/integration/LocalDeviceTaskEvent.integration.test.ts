@@ -45,7 +45,6 @@ it('accepts a local DPoP task event using the verified device grant', async () =
     await stack.start('local', { runtimeRoot: root, transport: 'port', apiOpen: false, logLevel: 'warn', env: {
       XPOD_NODE_ID: deviceId,
       XPOD_INNGEST_ENABLED: 'false',
-      XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: process.env.XPOD_QLEVER_LOCAL_RUNTIME_COMMAND,
       XPOD_ACCEPTANCE_PROVIDER_ORIGIN: origin,
     } });
     const owner = await setupAccount(stack.baseUrl, 'local-event');
