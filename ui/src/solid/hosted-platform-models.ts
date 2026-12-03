@@ -8,6 +8,8 @@ import type {
   AiGatewayCatalogModel,
 } from '@undefineds.co/ai-connections/client';
 
+import { cloudApiEndpointFromIssuer } from '../../../src/runtime/oidc-issuer';
+
 /**
  * The managed platform-model host adapter (V06 / architecture §9.3).
  *
@@ -27,11 +29,6 @@ import type {
  * When that authority is absent, malformed or contradicted, no request is made
  * and callers get a typed local failure instead of a silent fallback.
  */
-
-/** The one Cloud identity origin implied by the Local default issuer (mirrors `src/runtime/oidc-issuer.ts`). */
-const OFFICIAL_CLOUD_IDENTITY_ORIGIN = 'https://id.undefineds.co';
-/** The Cloud API origin belonging to {@link OFFICIAL_CLOUD_IDENTITY_ORIGIN}. */
-const OFFICIAL_CLOUD_API_ORIGIN = 'https://api.undefineds.co';
 
 /** The platform inference endpoint this adapter serves. */
 const HOSTED_CHAT_PATH = '/v1/chat/completions';
@@ -196,8 +193,7 @@ export function resolveHostedPlatformAuthority(
 
 /** The Cloud API origin implied by an identity origin (the server's own rule). */
 export function hostedApiOriginForIssuer(issuer: string): string {
-  const origin = new URL(issuer).origin;
-  return origin === OFFICIAL_CLOUD_IDENTITY_ORIGIN ? OFFICIAL_CLOUD_API_ORIGIN : origin;
+  return cloudApiEndpointFromIssuer(issuer);
 }
 
 /** The live owner facts this adapter is allowed to rely on. */

@@ -510,6 +510,22 @@ describe('AiGatewayHandler task failure diagnostics', () => {
 describe('AiGatewayHandler deployment built-ins', () => {
   afterEach(() => resetInternalLoggerFactory());
 
+  it.each([
+    { method: 'GET', path: '/v1/models', scope: 'models:read', granted: 'inference:write', body: undefined },
+    { method: 'POST', path: '/v1/chat/completions', scope: 'inference:write', granted: 'models:read',
+      body: { model: 'linx-lite', messages: [{ role: 'user', content: 'hello' }] } },
+  ])('requires $scope before serving a deployment model at $path', async ({ method, path, scope, granted, body }) => {
+    const { routes, builtinFetch, runtime } = createFixture({ builtin: true });
+    const res = await callRoute(routes, `${method} ${path}`, request(path, body, {
+      type: 'solid', webId: WEB_ID, scopes: [granted],
+    }));
+
+    expect(res.statusCode).toBe(403);
+    expect(JSON.parse(res.body).error).toMatchObject({ code: 'invalid_request', details: { scope } });
+    expect(builtinFetch).not.toHaveBeenCalled();
+    expect(runtime.execute).not.toHaveBeenCalled();
+  });
+
   it('serves /v1/models for a verified DPoP caller whose Pod is unreadable', async () => {
     const { routes } = createFixture({
       builtin: true,

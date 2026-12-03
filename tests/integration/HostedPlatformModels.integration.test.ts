@@ -165,6 +165,67 @@ async function endpoint(
 }
 
 describe('the hosted platform route over real HTTP', () => {
+  test('signs the CN directory and both platform models for the configured API tenant', async () => {
+    const issuer = 'https://id.undefineds.cn/';
+    const apiOrigin = 'https://api.undefineds.cn';
+    const local = await endpoint(() => ({ status: 404, body: { error: 'local inference was not requested' } }));
+    const cloud = await endpoint(call => {
+      if (call.path === '/v1/models') {
+        return { status: 200, body: { data: [{ id: 'linx' }, { id: 'linx-lite' }] } };
+      }
+      if (call.path === '/v1/chat/completions') {
+        const { model } = JSON.parse(call.body) as { model: string };
+        return { status: 200, body: { choices: [{ message: { content: model } }] } };
+      }
+      return { status: 404, body: {} };
+    });
+    const pairing = {
+      webId: WEB_ID, issuer, configuredIssuer: issuer, cloudUrl: apiOrigin, managed: true,
+      pageOrigin: local.origin, podUrl: `${local.origin}/private-pod/`,
+    };
+    expect(resolveHostedPlatformAuthority({ ...pairing, cloudUrl: 'https://api.undefineds.co' }))
+      .toEqual({ status: 'rejected', reason: 'tenant_mismatch' });
+    const resolution = resolveHostedPlatformAuthority(pairing);
+    expect(resolution).toEqual({
+      status: 'ready', authority: { webId: WEB_ID, issuer, apiOrigin },
+    });
+    if (resolution.status !== 'ready') throw new Error('The CN authority was rejected');
+
+    const signedFetch = buildAuthenticatedFetch(ACCESS_TOKEN, {
+      dpopKey: await generateDpopKeyPair(),
+      fetch: (async (input, init) => {
+        const url = new URL(String(input));
+        expect(url.origin).toBe(apiOrigin);
+        // Preserve the signed headers; only the test transport resolves them
+        // to a loopback fixture. No request reaches the public deployment.
+        const response = await fetch(`${cloud.origin}${url.pathname}${url.search}`, init);
+        // DNS indirection changes neither the effective URL nor its origin.
+        return Object.defineProperty(response, 'url', { value: url.href });
+      }) as typeof fetch,
+    });
+    const hosted = createHostedPlatformModels({
+      authority: resolution.authority,
+      session: sessionFor(() => ({ webId: WEB_ID, issuer }), signedFetch),
+    });
+
+    expect((await hosted.listCatalog()).map(({ id }) => id)).toEqual(['linx', 'linx-lite']);
+    for (const model of ['linx', 'linx-lite']) {
+      const result = await hosted.chat({ model, messages: [{ role: 'user', content: 'fixture prompt' }] });
+      expect(result.status).toBe(200);
+      await expect(result.json()).resolves.toMatchObject({ choices: [{ message: { content: model } }] });
+    }
+    expect(cloud.calls.map(call => [call.method, call.path])).toEqual([
+      ['GET', '/v1/models'], ['POST', '/v1/chat/completions'], ['POST', '/v1/chat/completions'],
+    ]);
+    for (const call of cloud.calls) {
+      expect(call.dpopProof).toMatchObject({
+        validSignature: true, htu: `${apiOrigin}${call.path}`, htm: call.method,
+      });
+      expect(call.podUrl).toBeNull();
+    }
+    expect(local.calls).toEqual([]);
+  });
+
   test('signs the directory and one Chat for the Cloud origin, and calls each exactly once', async () => {
     const cloud = await endpoint((call) => call.path === '/v1/models'
       ? {
