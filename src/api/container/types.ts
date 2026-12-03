@@ -45,6 +45,7 @@ import type { RdfSearchReconciliationRepository } from '../../search/RdfSearchRe
 import type { RdfStorageStatsService } from '../service/RdfStorageStatsService';
 import type { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBackend';
 import type { InstalledAcpDevices, LocalAcpInstallation } from '../runs/InstalledAcpDevices';
+import type { ReplayTaskEvent } from '../runs/InstalledPiDevices';
 import type { InstalledTaskScheduleProvider, InstalledTaskDevices } from '../runs/InstalledTaskDevices';
 import type { RunContextRetriever } from '../runs/RunExecutionBackend';
 import type { EmbeddedInngestRuntimeConfig } from '../runs/EmbeddedInngestService';
@@ -176,8 +177,12 @@ export interface ApiContainerConfig {
      * Start durable recovery. An installation that can confirm Cloud pairings also
      * accepts the authenticated node reconciler so a Pi-only mini refreshes its own
      * confirmed ownership without needing a reviewed ACP installation.
+     *
+     * The optional second callback replays staged task events through the
+     * scheduler. It receives the stable reference, never a staged body, and the
+     * caller re-reads the payload under its own authorization.
      */
-    start?: (reconcilePairings?: (signal: AbortSignal) => Promise<void>) => void;
+    start?: (reconcilePairings?: (signal: AbortSignal) => Promise<void>, replayTaskEvent?: ReplayTaskEvent) => void;
     /**
      * Independently approve one pending Cloud pairing for this installation.
      *

@@ -488,7 +488,18 @@ export function registerCommonServices(
     })).singleton(),
 
     gatewayCredentialStore: asFunction((cradle: ApiContainerCradle) => {
-      const store = cradle.aiConnectionsCredentialRepository;
+      const { managedRunPodAuthority } = cradle.config;
+      const hosted = cradle.aiConnectionsPodBaseUrlResolver;
+      const store = managedRunPodAuthority
+        ? new PodConnectedCredentialRepository({
+          podAccess: cradle.ownerPodAccess,
+          // A paired Pod is available to the model Gateway when explicitly
+          // selected. Account and connection management keep their hosted resolver.
+          podBaseUrlResolver: async (webId, requestedPodUrl) =>
+            await hosted(webId, requestedPodUrl) ??
+            (requestedPodUrl ? managedRunPodAuthority.resolveAdmission(webId, requestedPodUrl) : undefined),
+        })
+        : cradle.aiConnectionsCredentialRepository;
       // Use-time OAuth renewal belongs to the shared credential lifecycle: inference only asks the
       // store for a usable session. Delegated lazily to the composed Connect service so the
       // container keeps no construction-time cycle, and the hook stays absent for stores that

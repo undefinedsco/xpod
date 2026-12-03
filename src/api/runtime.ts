@@ -19,6 +19,8 @@ import { createRunDevicePairingReconciler, registeredRunDeviceOrigin } from './r
 import { localPiStorageRoot } from './runs/createInstalledLocalPiExecution';
 import { loadApprovedNativeAcpReview } from './runs/ApprovedNativeAcpReview';
 import { createTaskCredentialSource } from './tasks/TaskCredentialStore';
+import type { TaskEventReference } from './tasks/LocalTaskEventStore';
+import type { StoreContext } from './chatkit/store';
 import type { RunProjectionScope } from './runs/RunProjectionOutbox';
 
 export interface StartApiServiceOptions {
@@ -412,9 +414,10 @@ export async function startApiService(options: StartApiServiceOptions = {}): Pro
       : undefined;
     // One pairing poll per installation: ACP owns it when it is installed,
     // otherwise the Pi executor does. Both read the same confirmed authority.
-    pi?.start?.(acp ? undefined : reconcilePairings);
-    acp?.start((eventName, reference, context) =>
-      container.resolve('inngestTaskScheduler').materializeEventTasks({ eventName, reference, context }), reconcilePairings);
+    const replayEvent = (eventName: string, reference: TaskEventReference, context: StoreContext) =>
+      container.resolve('inngestTaskScheduler').materializeEventTasks({ eventName, reference, context });
+    pi?.start?.(acp ? undefined : reconcilePairings, replayEvent);
+    acp?.start(replayEvent, reconcilePairings);
   } catch (error) {
     if (backgroundServicesStarted) {
       await stopBackgroundServices(container);

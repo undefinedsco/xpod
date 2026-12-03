@@ -139,10 +139,63 @@ it('keeps the managed authority and confirms its own authenticated node pairings
       expect(await api!.config.managedRunPodAuthority!.resolveAdmission(webId, podIri)).toBe(podIri);
     }, { timeout: 20_000, interval: 50 });
     expect(await pi!.receiver!.podBaseUrlResolver(webId, podIri)).toBe(podIri);
+    const resolveHostedPod = api.container.resolve('aiConnectionsPodBaseUrlResolver');
+    expect(await resolveHostedPod(webId, podIri)).toBeUndefined();
+    expect(await resolveHostedPod.ownedPodUrls?.(webId)).toEqual([]);
+    const gatewayCredentials = api.container.resolve('gatewayCredentialStore');
+    const ownerAccess = api.container.resolve('ownerPodAccess');
+    const listCredentials = (owner: string, root?: string) => gatewayCredentials.listCredentials({
+      webId: owner, deployment: 'local', auth: { type: 'solid', webId: owner, authorizedPodUrl: root },
+    });
+    const expectUnboundModelPod = async (owner: string, root?: string) => {
+      const access = vi.spyOn(ownerAccess, 'getPodFetch').mockResolvedValue(undefined);
+      try {
+        await expect(listCredentials(owner, root)).rejects.toThrow('service_access_missing');
+        expect(access).not.toHaveBeenCalled();
+      } finally {
+        access.mockRestore();
+      }
+    };
+    const access = vi.spyOn(ownerAccess, 'getPodFetch').mockResolvedValue(undefined);
+    try {
+      await expect(listCredentials(webId, podIri)).rejects.toThrow('pod_interface_key_missing');
+      expect(access).toHaveBeenCalledWith(webId, expect.objectContaining({ podBaseUrl: podIri }));
+    } finally {
+      access.mockRestore();
+    }
+    await expectUnboundModelPod(webId);
+    await expectUnboundModelPod(`${cloudOrigin}/other/card#me`, podIri);
+    await expectUnboundModelPod(webId, `${cloudOrigin}/other/`);
     expect(await api!.config.managedRunPodAuthority!.resolveAdmission(`${cloudOrigin}/other/card#me`, podIri))
       .toBeUndefined();
     expect(await api!.config.managedRunPodAuthority!.resolveAdmission(webId, `${cloudOrigin}/other/`)).toBeUndefined();
     expect(blocked).toBeGreaterThanOrEqual(0);
+
+    const devices = api.container.resolve('installedTaskDevices')!;
+    const event = { id: 'managed-pi-replay', eventName: 'fixture.replay', at: Math.floor(Date.now() / 1000) };
+    const ownerContext = { auth: { type: 'solid' as const, webId, authorizedPodUrl: podIri } };
+    const staged = await devices.stageTaskEvent(event, ownerContext);
+    expect(staged.confirmed).toBe(false);
+    const scheduler = api.container.resolve('inngestTaskScheduler');
+    const replay = vi.spyOn(scheduler, 'materializeEventTasks')
+      .mockRejectedValueOnce(new Error('Fixture interrupted the first replay'))
+      .mockImplementation(async input => {
+        expect(input.reference).toEqual(staged.reference);
+        expect(input.context.auth).toMatchObject({ webId, authorizedPodUrl: podIri, viaApiKey: true });
+        const pendingEvent = await devices.readStagedEvent(input.eventName, staged.reference, input.context);
+        expect(pendingEvent.confirmed).toBe(false);
+        pendingEvent.confirm();
+        return [];
+      });
+    await vi.waitFor(async () => {
+      expect((await devices.readStagedEvent(event.eventName, staged.reference, ownerContext)).confirmed).toBe(true);
+    }, { timeout: 35_000, interval: 100 });
+    expect(replay).toHaveBeenCalledTimes(2);
+
+    confirmed = [];
+    await vi.waitFor(async () => {
+      await expectUnboundModelPod(webId, podIri);
+    }, { timeout: 20_000, interval: 50 });
 
     await api.stop();
     api = undefined;

@@ -35,6 +35,9 @@ interface DeviceBinding {
 
 type OpenedDevice = Awaited<ReturnType<typeof openLocalPiDevice>>;
 
+/** Scheduler delivery of a staged event by reference under the device's grant. */
+export type ReplayTaskEvent = (eventName: string, reference: TaskEventReference, context: StoreContext) => Promise<unknown>;
+
 /**
  * `admission` resolves fresh current ownership for new work; `recovery` may use
  * the persisted binding for work this installation already committed.
@@ -131,7 +134,10 @@ export class InstalledPiDevices {
     gateway: { canonicalBaseUrl: string; runtimeBaseUrl: string; fetch?: typeof fetch };
   }) {}
 
-  public start(reconcilePairings?: (signal: AbortSignal) => Promise<void>): void {
+  public start(
+    reconcilePairings?: (signal: AbortSignal) => Promise<void>,
+    replayTaskEvent?: ReplayTaskEvent,
+  ): void {
     if (this.controller.signal.aborted || this.timer) return;
     const resume = () => {
       // A timer callback may already be queued when shutdown clears the interval.
@@ -142,7 +148,12 @@ export class InstalledPiDevices {
           if (!this.controller.signal.aborted) this.logger.debug('Pi pairing requests are awaiting Cloud access');
         }).finally(() => { this.pairingPoll = undefined; });
       }
-      this.recovery ??= Promise.resolve().then(() => this.resume()).catch(() => {
+      this.recovery ??= Promise.resolve().then(async () => {
+        await this.resume();
+        // Replay shares this exact single-flight pass, so a timer tick can never
+        // start a concurrent replay and shutdown already awaits the callback.
+        if (replayTaskEvent && !this.controller.signal.aborted) await this.replayTaskEvents(replayTaskEvent);
+      }).catch(() => {
         if (!this.controller.signal.aborted) this.logger.warn('Local Pi devices are awaiting recovery');
       }).finally(() => { this.recovery = undefined; });
     };
@@ -641,6 +652,21 @@ export class InstalledPiDevices {
         }
       } catch {
         if (!this.controller.signal.aborted) this.logger.warn('A local Pi scope is awaiting authorized access');
+      }
+    }
+  }
+
+  /** Retry unconfirmed events using the current grant for their original scope. */
+  private async replayTaskEvents(replay: ReplayTaskEvent): Promise<void> {
+    const signal = this.controller.signal;
+    for (const { scope, eventName, reference } of this.events().pending()) {
+      if (signal.aborted) return;
+      try {
+        const context = await this.resolveManagedContext(scope, signal);
+        if (!context || signal.aborted) continue;
+        await replay(eventName, reference, context);
+      } catch {
+        if (!signal.aborted) this.logger.warn('A staged Pi task event is awaiting delivery');
       }
     }
   }

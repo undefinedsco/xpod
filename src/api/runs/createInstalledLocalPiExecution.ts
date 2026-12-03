@@ -35,7 +35,7 @@ export function createInstalledLocalPiExecution(
     return opened && { device: opened.device, scope, threadIri };
   };
   return {
-    start: reconcilePairings => devices.start(reconcilePairings),
+    start: (reconcilePairings, replayTaskEvent) => devices.start(reconcilePairings, replayTaskEvent),
     approvesRemotePairing: (scope, signal) => devices.approvesRemotePairing(scope, signal),
     close: () => devices.close(),
     // Schedule selection, assignment proof and the managed Task reader stay on
