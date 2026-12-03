@@ -165,6 +165,18 @@ afterEach(() => {
 });
 
 describe('AgentProcessSupervisor fail-closed policy', () => {
+
+  function policySupervisor(): AgentProcessSupervisor {
+    // A valid launcher path lets policy checks run on hosts without a sandbox.
+    return new AgentProcessSupervisor({
+      capability: {
+        supported: true,
+        platform: 'darwin',
+        technology: 'seatbelt',
+        launcher: '/usr/bin/false',
+      },
+    });
+  }
   it('blocks when the platform has no supported OS sandbox and never spawns', async () => {
     const workspace = makeWorkspace();
     const supervisor = new AgentProcessSupervisor({
@@ -179,7 +191,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
   it('blocks when the pinned hash does not match the executable bytes', async () => {
     const workspace = makeWorkspace();
     const policy = fixturePolicy(workspace);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       descriptor: { ...policy.descriptor, sha256: 'f'.repeat(64) },
     }));
@@ -195,7 +207,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
     fs.chmodSync(companion, 0o755);
     const approved = sha256(companion);
     fs.appendFileSync(companion, '\n# different bytes\n');
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       descriptor: { ...policy.descriptor, companions: [{ executable: companion, sha256: approved }] },
     }));
@@ -209,7 +221,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
     const companion = path.join(workspace.workdir, 'companion');
     fs.copyFileSync(FIXTURE_AGENT, companion);
     fs.chmodSync(companion, 0o755);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       descriptor: { ...policy.descriptor, companions: [{ executable: companion, sha256: sha256(companion) }] },
     }));
@@ -219,7 +231,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
   it('blocks when the pinned executable does not exist', async () => {
     const workspace = makeWorkspace();
     const policy = fixturePolicy(workspace);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       descriptor: { ...policy.descriptor, executable: path.join(workspace.root, 'missing-agent.sh') },
     }));
@@ -229,7 +241,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
   it('blocks a workdir that resolves outside its workspace root', async () => {
     const workspace = makeWorkspace();
     const policy = fixturePolicy(workspace);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       workdir: workspace.siblingDir,
     }));
@@ -241,7 +253,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
     const escapeLink = path.join(workspace.workspaceRoot, 'escape');
     fs.symlinkSync(workspace.siblingDir, escapeLink);
     const policy = fixturePolicy(workspace);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       workdir: path.join(escapeLink, 'task-1'),
     }));
@@ -251,7 +263,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
   it('blocks a session directory that is not under its own binding root', async () => {
     const workspace = makeWorkspace();
     const policy = fixturePolicy(workspace);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       sessionDir: path.join(workspace.workspaceRoot, 'session-in-workspace'),
     }));
@@ -263,7 +275,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
     const nestedSession = path.join(workspace.workdir, 'session');
     fs.mkdirSync(nestedSession);
     const policy = fixturePolicy(workspace);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       sessionDir: nestedSession,
       bindings: { workspaceRoot: workspace.workspaceRoot, sessionRoot: workspace.workdir },
@@ -274,7 +286,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
   it('blocks an environment key outside the reviewed allowlist', async () => {
     const workspace = makeWorkspace();
     const policy = fixturePolicy(workspace);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       env: { ...policy.env, ARBITRARY_POD_VALUE: 'injected' },
     }));
@@ -284,7 +296,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
   it('blocks ambient provider credentials even when a deployment allowlists the key', async () => {
     const workspace = makeWorkspace();
     const policy = fixturePolicy(workspace);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       envAllowlist: [ 'ANTHROPIC_API_KEY' ],
       env: { ...policy.env, ANTHROPIC_API_KEY: 'sk-ant-not-a-real-key' },
@@ -295,7 +307,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
   it('prevents an executor policy from overriding the host network environment', async () => {
     const workspace = makeWorkspace();
     const policy = fixturePolicy(workspace);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       envAllowlist: [ 'https_proxy' ],
       env: { ...policy.env, https_proxy: 'http://executor-proxy.invalid' },
@@ -306,7 +318,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
   it('blocks HOME pointing at the host home directory', async () => {
     const workspace = makeWorkspace();
     const policy = fixturePolicy(workspace);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       env: { ...policy.env, HOME: os.homedir() },
     }));
@@ -316,7 +328,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
   it('blocks TMPDIR outside the native session directory', async () => {
     const workspace = makeWorkspace();
     const policy = fixturePolicy(workspace);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       env: { ...policy.env, TMPDIR: os.tmpdir() },
     }));
@@ -329,7 +341,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
     fs.copyFileSync(FIXTURE_AGENT, mutableAgent);
     fs.chmodSync(mutableAgent, 0o755);
     const policy = fixturePolicy(workspace);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       descriptor: { ...policy.descriptor, executable: mutableAgent, sha256: sha256(mutableAgent) },
     }));
@@ -338,7 +350,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
 
   it('blocks a declared read-only resource that does not exist', async () => {
     const workspace = makeWorkspace();
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...fixturePolicy(workspace),
       readOnlyPaths: [ path.join(workspace.root, 'absent-helper') ],
     }));
@@ -348,7 +360,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
   it('blocks the filesystem root as a binding root', async () => {
     const workspace = makeWorkspace();
     const policy = fixturePolicy(workspace);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       bindings: { workspaceRoot: path.parse(workspace.root).root, sessionRoot: workspace.sessionRoot },
     }));
@@ -357,7 +369,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
 
   it('blocks a read-only resource that overlaps a writable binding', async () => {
     const workspace = makeWorkspace();
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...fixturePolicy(workspace),
       readOnlyPaths: [ workspace.workdir ],
     }));
@@ -367,7 +379,7 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
   it('blocks a descriptor whose argv is not a string array contract', async () => {
     const workspace = makeWorkspace();
     const policy = fixturePolicy(workspace);
-    const result = blocked(await new AgentProcessSupervisor().launch({
+    const result = blocked(await policySupervisor().launch({
       ...policy,
       descriptor: { ...policy.descriptor, args: [ '--report', `bad\0arg` ] },
     }));

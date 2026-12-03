@@ -11,6 +11,7 @@ import {
   PI_DURABLE_PRODUCT_WORKFLOW, piDurableProductArtifactName,
 } from '../../scripts/pi-durable/product-contract';
 import { projectPiDurableProductInput } from '../../scripts/project-pi-durable-product-input';
+import { isCandidateVersion } from '../../scripts/pi-durable/product-version';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -22,6 +23,13 @@ const sourceSha = 'a'.repeat(40);
 const target = 'darwin-arm64';
 const version = '0.1.0';
 const packageName = '@undefineds.co/xpod-pi-durable-darwin-arm64';
+
+test('Pi Durable version must be accepted by both the registry and ModuleStore', () => {
+  for (const value of ['0.1.0', '0.1.0-rc.1']) expect(isCandidateVersion(value)).toBe(true);
+  for (const value of [undefined, 'latest', 'v0.1.0', '00.1.0', '0.1.0+meta', '0.1.0-01', '0.1.0-rc--a']) {
+    expect(isCandidateVersion(value)).toBe(false);
+  }
+});
 
 async function fixture(options: {
   event?: string; artifactName?: string; sourceClaim?: string; logMismatch?: boolean; inputsMismatch?: boolean;
@@ -368,7 +376,7 @@ test('observed Pi producer workflow and fixed source bindings match reviewed byt
   const packer = 'scripts/pi-durable/pack-preview.ts';
   const emittedMap = 'scripts/pi-durable/emitted-source-map.ts';
   const currentPackerSha = sha256(readFileSync(packer));
-  const [legacy, mapped, replay, esbuild, current] = PI_DURABLE_ORIGIN_POLICY.sourceBindingGroups;
+  const [legacy, mapped, replay, esbuild, previous, current] = PI_DURABLE_ORIGIN_POLICY.sourceBindingGroups;
   expect(legacy.selectors[0].sha256).not.toBe(currentPackerSha);
   expect(legacy.sourceBindings.map<string>(row => row.path)).not.toContain(emittedMap);
   expect(mapped.sourceBindings.map<string>(row => row.path)).not.toContain('scripts/pi-durable/build-runtime.ts');
@@ -378,7 +386,9 @@ test('observed Pi producer workflow and fixed source bindings match reviewed byt
   const [catalogue] = current.secondarySelectors;
   const historicalCatalogue = esbuild.sourceBindings.find(row => row.path === catalogue.path)!;
   expect(catalogue.sha256).not.toBe(historicalCatalogue.sha256);
-  for (const [recipe, original] of [[esbuild, historicalCatalogue], [current, catalogue]] as const) {
+  for (const [recipe, original] of [
+    [esbuild, historicalCatalogue], [previous, previous.secondarySelectors[0]], [current, catalogue],
+  ] as const) {
     const observed = new Map([...recipe.selectors, original].map(row => [sourceBindingKey(row), row.sha256]));
     expect(selectGitHubSourceBindingGroup(PI_DURABLE_ORIGIN_POLICY.sourceBindingGroups, observed)).toBe(recipe);
   }

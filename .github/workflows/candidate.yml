@@ -1434,8 +1434,8 @@ jobs:
               if (details.taskResumeFailure !== undefined) {
                 const failure = details.taskResumeFailure;
                 const failureNames = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError'];
-                const modules = ['api/runs/RunStateCenter', 'api/runs/InlineRunExecutionBackend', 'api/runs/InngestRunExecutionBackend', 'api/runs/ConditionalResourceDocument',
-                  'api/runs/RunApproval', 'api/runs/RunCancellation', 'api/runs/ManagedRunWorker', 'api/runs/store',
+                const modules = ['api/runs/RunStateCenter', 'api/runs/InlineRunExecutionBackend', 'api/runs/ConditionalResourceDocument',
+                  'api/runs/RunApproval', 'api/runs/RunCancellation', 'api/runs/store',
                   'api/chatkit/pod-store', 'api/tasks/TaskMaterializer', 'api/tasks/TaskService', 'api/handlers/TaskHandler'];
                 const record = value => value && typeof value === 'object' && !Array.isArray(value);
                 if (!record(failure) || !failureNames.includes(failure.name)

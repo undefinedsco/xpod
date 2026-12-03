@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { createModels, createProvider, hasApi, type Model, type Models } from '@earendil-works/pi-ai';
+import type { Model, Models } from '@earendil-works/pi-ai';
 import type { AIConnectionInvocationConfig } from '../../agents/types';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 import { LOCAL_EXECUTION_PROOF_HEADER } from '../ai-gateway/auth/LocalExecutionProof';
@@ -23,8 +23,12 @@ export async function createLocalPiGatewayModels(options: {
   const runtimeBase = gatewayBase(options.runtimeBaseUrl);
   const podIri = normalizeVerifiedPodRoot(options.podIri);
   const endpoint = `${runtimeBase}/chat/completions`;
-  const sdk = await loadPiSubpath('api/openai-completions') as
-    typeof import('@earendil-works/pi-ai/api/openai-completions');
+  const [modelsSdk, completions] = await Promise.all([
+    loadPiSubpath('models'),
+    loadPiSubpath('api/openai-completions'),
+  ]);
+  const { createModels, createProvider, hasApi } = modelsSdk as typeof import('@earendil-works/pi-ai/models');
+  const sdk = completions as typeof import('@earendil-works/pi-ai/api/openai-completions');
   const transport = options.fetch ?? globalThis.fetch;
   const requestFetch = (sessionId?: string): typeof fetch => async (input, init) => {
     const request = new Request(input, init);

@@ -109,6 +109,24 @@ const currentEsbuildRecipe = {
   }),
 } as const;
 
+// The API no longer carries Inngest native inputs. The shared catalogue also
+// declares a preview-only Codex adapter and the registry payload path.
+const previewCatalogue = {
+  path: currentCatalogue.path,
+  sha256: '30d8009cba0ab9a07ffe54f44e38599320a51eeb66b5e887420febea13644aa0',
+} as const;
+const previewEsbuildRecipe = {
+  ...currentEsbuildRecipe,
+  secondarySelectors: [previewCatalogue],
+  sourceBindings: currentEsbuildRecipe.sourceBindings.map(row => {
+    if (row.path === previewCatalogue.path) return previewCatalogue;
+    if (row.path === 'scripts/module-product-targets.ts') {
+      return { path: row.path, sha256: '12e1bccfbba9538406c83416ce03ef1653094da3b4cc811e55a214b0e80242ee' };
+    }
+    return row;
+  }),
+} as const;
+
 export const PI_DURABLE_ORIGIN_POLICY = {
   workflowSha256: legacy.workflowSha256,
   sourceBindingGroups: [
@@ -117,5 +135,6 @@ export const PI_DURABLE_ORIGIN_POLICY = {
     { selectors: [replayPacker], sourceBindings: [replayBuilder, ...mappedCompanions, ...unchangedSourceBindings] },
     esbuildRecipe,
     currentEsbuildRecipe,
+    previewEsbuildRecipe,
   ],
 } as const;

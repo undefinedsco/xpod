@@ -35,7 +35,6 @@ it('schedules and delivers Pi-only assigned tasks on a paired Cloud Pod', async 
   try {
     await stack.start('local', {
       runtimeRoot: path.join(root, 'cloud'), transport: 'port', apiOpen: false, logLevel: 'warn',
-      env: { XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: process.env.XPOD_QLEVER_LOCAL_RUNTIME_COMMAND },
     });
     const owner = await setupAccount(stack.baseUrl, 'pi-managed-scheduling');
     if (!owner) throw new Error('Fixture could not provision a Pod owner');

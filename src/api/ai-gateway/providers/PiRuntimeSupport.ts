@@ -58,6 +58,7 @@ function packageRequireFromRoot(): NodeRequire {
 }
 
 const piSubpathLoads = {
+  models: () => import('@earendil-works/pi-ai/models'),
   'api/anthropic-messages': () => import('@earendil-works/pi-ai/api/anthropic-messages'),
   'api/openai-completions': () => import('@earendil-works/pi-ai/api/openai-completions'),
   'api/openai-responses': () => import('@earendil-works/pi-ai/api/openai-responses'),

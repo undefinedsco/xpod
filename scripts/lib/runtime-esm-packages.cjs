@@ -29,7 +29,7 @@ const RUNTIME_ESM_BUILD_OPTIONS = {
   banner: { js: "import { createRequire as __xpodCreateRequire } from 'node:module'; const require = __xpodCreateRequire(import.meta.url);" },
 };
 const PI_AI_PACKAGE = '@earendil-works/pi-ai';
-const GATEWAY_PI_AI_SUBPATHS = ['api/anthropic-messages', 'api/openai-completions', 'api/openai-responses', 'utils/transcript'];
+const GATEWAY_PI_AI_SUBPATHS = ['models', 'api/anthropic-messages', 'api/openai-completions', 'api/openai-responses', 'utils/transcript'];
 const GATEWAY_PI_AI_IMPORTS = GATEWAY_PI_AI_SUBPATHS.map(subpath => `${PI_AI_PACKAGE}/${subpath}`);
 
 function copyLicenseFiles(source, target) {

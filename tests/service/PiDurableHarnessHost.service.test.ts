@@ -130,9 +130,9 @@ async function runBunProbe(dir: string, mode?: 'writer'): Promise<number> {
   });
 }
 
-/** The JS runtime that runs a child fixture: Bun when installed, else Node. */
+/** Bun is required for the cross-runtime fixtures and is installed on CI's PATH. */
 function childRuntime(): string {
-  return process.env.BUN_BIN ?? path.join(process.env.HOME ?? '', '.local/bin/bun');
+  return process.env.BUN_BIN ?? 'bun';
 }
 
 beforeAll(async () => {
@@ -1143,7 +1143,7 @@ process.exit(6);
 
 async function runChild(script: string, dir: string, counter: string, mode?: 'retry'): Promise<number> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.env.BUN_BIN ?? path.join(process.env.HOME ?? '', '.local/bin/bun'), [script, dir, counter, ...(mode ? [mode] : [])], {
+    const child = spawn(childRuntime(), [script, dir, counter, ...(mode ? [mode] : [])], {
       cwd: process.cwd(),
       env: { ...process.env, TMPDIR: path.join(ROOT, 'tmp') },
       stdio: ['ignore', 'pipe', 'pipe'],

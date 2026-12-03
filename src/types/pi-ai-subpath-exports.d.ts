@@ -2,6 +2,10 @@
  * The API build uses pre-exports Node resolution. Reuse the public subpaths'
  * published declarations while keeping their runtime imports intact.
  */
+declare module '@earendil-works/pi-ai/models' {
+  export { createModels, createProvider, hasApi } from '@earendil-works/pi-ai';
+}
+
 declare module '@earendil-works/pi-ai/api/anthropic-messages' {
   import type {
     AnthropicOptions,

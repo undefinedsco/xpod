@@ -61,6 +61,7 @@ describe('single-binary Task SDK', () => {
             import { PiCompatibleChatRuntimeAdapter } from './src/api/ai-gateway/providers/PiCompatibleChatRuntimeAdapter';
             import { PiOpenAiResponsesRuntimeAdapter } from './src/api/ai-gateway/providers/PiOpenAiResponsesRuntimeAdapter';
             import { ProviderHttpTransport } from './src/api/service/provider-http-transport';
+            import { loadPiSubpath } from './src/api/ai-gateway/providers/PiRuntimeSupport';
             async function probeAnthropic() {
               const requests = [];
               const frames = [
@@ -116,10 +117,14 @@ describe('single-binary Task SDK', () => {
             export async function probe() {
               const sdkPath = path.resolve(__dirname, '../node_modules/@earendil-works/pi-ai');
               const { version, exports } = JSON.parse(readFileSync(path.join(sdkPath, 'package.json'), 'utf8'));
-              for (const subpath of ['api/anthropic-messages', 'api/openai-completions', 'api/openai-responses', 'utils/transcript']) {
+              for (const subpath of ['models', 'api/anthropic-messages', 'api/openai-completions', 'api/openai-responses', 'utils/transcript']) {
                 assert.equal(exports['./' + subpath], './dist/' + subpath + '.js');
                 assert(existsSync(path.join(sdkPath, exports['./' + subpath])));
               }
+              const { createModels, createProvider, hasApi } = await loadPiSubpath('models');
+              assert.equal(typeof createModels, 'function');
+              assert.equal(typeof createProvider, 'function');
+              assert.equal(typeof hasApi, 'function');
               let requests = 0;
               const adapter = new PiCompatibleChatRuntimeAdapter({
                 provider: 'fixture',

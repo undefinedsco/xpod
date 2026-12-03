@@ -376,7 +376,7 @@ describe('dispatch admission fails closed before vault, renewal or upstream', ()
     const credentials = reached.service['credentials'] as GatewayCredentialStore;
     const stored = await credentials.listCredentials({ webId: WEB_ID, deployment: 'cloud' });
     const route = {
-      provider: createDefaultProviderRegistry().requireProduct('custom'),
+      provider: createDefaultProviderRegistry().requireProvider('custom'),
       model: MODEL,
       credential: stored[0]!,
       source: 'pod-credential' as const,

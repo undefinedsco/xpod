@@ -1,4 +1,4 @@
-import { commonDiscoveredModelEvidence } from '@undefineds.co/ai-connections-runtime/client';
+import { commonDiscoveredModelEvidence } from '@undefineds.co/ai-connections-runtime/model-evidence';
 import type { GatewayDeployment } from '../auth/InvocationTokenCodec';
 import type { AuthContext } from '../../auth/AuthContext';
 import type { PodCredentialRepository } from '../connect';
