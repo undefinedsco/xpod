@@ -163,6 +163,109 @@ function kimiSse(): ReadableStream<Uint8Array> {
   });
 }
 
+describe('AiGatewayService provider extensions', () => {
+  function makeGateway(registry: ReturnType<typeof createDefaultProviderRegistry>, runtimes: ProviderRuntimeRegistry, provider: string) {
+    const credentials = { listCredentials: async () => [credential({
+      id: 'fixture-provider-key', provider, models: ['fixture-model'],
+    })] };
+    return new AiGatewayService({
+      deployment: 'cloud',
+      registry,
+      router: new ModelRouter({
+        registry,
+        affinityStore: new InMemorySessionAffinityStore({ secret: '0123456789abcdef0123456789abcdef' }),
+        credentials: credentials.listCredentials,
+      }),
+      credentials,
+      vault: {
+        seal: vi.fn(), rewrap: vi.fn(),
+        open: vi.fn(async () => ({ apiKey: 'fixture-only-secret' })),
+      },
+      runtimes,
+    });
+  }
+
+  it('lists and runs a new compatible provider from a runtime descriptor', async () => {
+    const registry = createDefaultProviderRegistry();
+    const provider = 'fixture-compatible';
+    const baseUrl = 'https://fixture-compatible.example/v1';
+    const defaults = registry.requireProvider('openai');
+    registry.register({
+      id: provider, label: 'Fixture Compatible', runtimeProtocol: 'openai-compatible',
+      authModes: ['apiKey'], protocols: ['chatCompletions'], defaultBaseUrl: baseUrl,
+      safeBaseUrls: [baseUrl], capabilities: defaults.capabilities, models: [{ id: 'fixture-model' }],
+    });
+    const upstream = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response(jsonSse([
+      { id: 'fixture-response', choices: [{ delta: { role: 'assistant', content: 'compatible fixture' }, finish_reason: 'stop' }] },
+    ]), { headers: { 'content-type': 'text/event-stream' } }));
+    const runtimes = new ProviderRuntimeRegistry({
+      registry,
+      transport: new ProviderHttpTransport({
+        fetch: upstream as typeof fetch,
+        resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+      }),
+    });
+    const service = makeGateway(registry, runtimes, provider);
+
+    await expect(service.listModels(AUTH)).resolves.toContainEqual(expect.objectContaining({
+      id: 'fixture-model', owned_by: provider,
+    }));
+    await expect(service.complete({
+      auth: AUTH, protocol: 'chatCompletions',
+      body: { model: 'fixture-model', messages: [{ role: 'user', content: 'hello' }] },
+    })).resolves.toMatchObject({
+      choices: [{ message: { content: 'compatible fixture' }, finish_reason: 'stop' }],
+    });
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(String(upstream.mock.calls[0][0])).toBe(`${baseUrl}/chat/completions`);
+    expect(JSON.parse(String(upstream.mock.calls[0][1]?.body))).toMatchObject({ model: 'fixture-model' });
+  });
+
+  it('routes a declared provider through an explicitly registered special adapter', async () => {
+    const registry = createDefaultProviderRegistry();
+    const provider = 'fixture-special';
+    const baseUrl = 'https://fixture-special.example/v1';
+    registry.register({
+      id: provider, label: 'Fixture Special', authModes: ['apiKey'],
+      protocols: ['chatCompletions'], defaultBaseUrl: baseUrl, safeBaseUrls: [baseUrl],
+      capabilities: registry.requireProvider('openai').capabilities, models: [{ id: 'fixture-model' }],
+    });
+    const execute = vi.fn(async function* (_input: ProviderRuntimeExecuteInput): AsyncIterable<GatewayEvent> {
+      yield { type: 'response.started', id: 'special-fixture-response' };
+      yield { type: 'text.delta', text: 'special fixture' };
+      yield { type: 'response.completed', finishReason: 'stop' };
+    });
+    const runtimes = new ProviderRuntimeRegistry({ registry, additionalAdapters: [{ provider, execute }] });
+    const service = makeGateway(registry, runtimes, provider);
+
+    await expect(service.listModels(AUTH)).resolves.toContainEqual(expect.objectContaining({
+      id: 'fixture-model', owned_by: provider,
+    }));
+    await expect(service.complete({
+      auth: AUTH, protocol: 'chatCompletions',
+      body: { model: 'fixture-model', messages: [{ role: 'user', content: 'hello' }] },
+    })).resolves.toMatchObject({
+      choices: [{ message: { content: 'special fixture' }, finish_reason: 'stop' }],
+    });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({
+      apiKey: 'fixture-only-secret', request: expect.objectContaining({ model: 'fixture-model' }),
+    }));
+  });
+
+  it.each([
+    ['missing-fixture', 'Missing provider descriptor for runtime adapter: missing-fixture'],
+    ['openai', 'Duplicate provider runtime adapter: openai'],
+  ])('rejects an invalid extra runtime adapter for %s', (provider, expectedError) => {
+    const registry = createDefaultProviderRegistry();
+    const execute = vi.fn();
+    expect(() => new ProviderRuntimeRegistry({
+      registry, additionalAdapters: [{ provider, execute }],
+    })).toThrow(expectedError);
+    expect(execute).not.toHaveBeenCalled();
+  });
+});
+
 describe('AiGatewayService', () => {
   it('preempts an index request on the same connection before starting interactive inference', async () => {
     const row = credential({ id: 'same-account', provider: 'openai', models: ['gpt-5'] });

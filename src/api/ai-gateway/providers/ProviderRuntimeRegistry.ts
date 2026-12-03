@@ -17,6 +17,8 @@ import type { ProviderRuntimeAdapter } from './ProviderRuntimeAdapter';
 
 export interface ProviderRuntimeRegistryOptions {
   registry?: ProviderRegistry;
+  /** Server-installed adapters for declared providers with a special upstream protocol. */
+  additionalAdapters?: readonly ProviderRuntimeAdapter[];
   transport?: ProviderHttpTransport;
   /** Operator endpoints use their own transport trust policy. */
   deploymentTransport?: ProviderHttpTransport;
@@ -76,6 +78,16 @@ export class ProviderRuntimeRegistry {
     for (const descriptor of registry.listProviders()) {
       if (descriptor.runtimeProtocol !== 'openai-compatible') continue;
       this.adapters.set(descriptor.id, compatibleRuntime(descriptor));
+    }
+    for (const adapter of options.additionalAdapters ?? []) {
+      const provider = normalizeProviderId(adapter.provider);
+      if (!registry.getProvider(provider)) {
+        throw new Error(`Missing provider descriptor for runtime adapter: ${provider}`);
+      }
+      if (this.adapters.has(provider)) {
+        throw new Error(`Duplicate provider runtime adapter: ${provider}`);
+      }
+      this.adapters.set(provider, adapter);
     }
   }
 

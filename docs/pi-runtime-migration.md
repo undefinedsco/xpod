@@ -38,6 +38,10 @@
 | Solid 客户端凭据 | 账号总览按当前 Account 授权读取已有凭据元数据。macOS 桌面预览 `0.0.0-pi17-validation.24` 以原包静态资源完成 Chrome 复验。账号本人能看到凭据标签和实际 WebID，响应省略 secret。匿名读取返回 401，其他账号读取返回 403。空列表、详情读取失败和返回数据缺项各有对应状态。 | [账号总览的凭据列表与错误状态](../ui/src/pages/AccountPage.test.tsx) · [账号权威绑定](../ui/src/auth/account-client-credentials.test.ts) · [Cloud 凭据签发与交换](../tests/integration/CloudClientCredentialVisibility.integration.test.ts) |
 | 定时任务的执行位置 | 任务界面从当前设备给出的已审核列表选择执行器和工作区。多个工作区由用户决定，提交绑定准确的设备、执行器和工作区。设备或授权变化后，旧选择需重新确认。Chrome 验收核对了原本被拒绝的 Pod 根目录、实际选中的已审核工作区，以及没有授权工作区的执行器。 | [任务表单](../packages/tasks/src/TasksPanel.tsx) · [任务表单回归](../packages/tasks/test/TasksPanel.test.tsx) · [安装态设备授权](../tests/integration/InstalledAcpDevice.integration.test.ts) |
 
+### 供应商注册
+
+OpenAI 兼容的推理供应商通过运行时描述中的 `runtimeProtocol: 'openai-compatible'` 使用通用适配器。特殊上游协议通过服务端组装 `ProviderRuntimeRegistry` 时传入 `additionalAdapters`。每个适配器实现同一推理接口，供应商须先有目录描述。注册时拒绝未知供应商和重复适配器。受控网关测试验证了两条路径的模型列表和 Chat 调用。正式制品仍待复验。[网关注册回归](../tests/api/ai-gateway/AiGatewayService.test.ts)
+
 ## 本地执行与恢复
 
 | 路径 | 保存与恢复合同 | 验证入口 |
