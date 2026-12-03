@@ -319,7 +319,14 @@ function registerSharedRoutes(
       const { reference, confirmed } = await taskDevices.stageTaskEvent(event, context);
       if (confirmed) return { event: reference, delivery: 'accepted' as const };
       try {
-        await container.resolve('inngestTaskScheduler').materializeEventTasks({ eventName: event.eventName, reference, context });
+        // The inline scheduler cannot replay the caller's DPoP proof, so materialize under the
+        // verified source-device context instead. Without that context the event stays durably
+        // staged and the source device's recovery loop retries it.
+        const managedContext = reference.sourceDeviceId
+          ? await taskDevices.managedTaskContext(context, reference.sourceDeviceId)
+          : undefined;
+        if (!managedContext) return { event: reference, delivery: 'pending' as const };
+        await container.resolve('inngestTaskScheduler').materializeEventTasks({ eventName: event.eventName, reference, context: managedContext });
         const staged = await taskDevices.readStagedEvent(event.eventName, reference, context);
         return { event: reference, delivery: staged.confirmed ? 'accepted' as const : 'pending' as const };
       } catch {
