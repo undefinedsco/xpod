@@ -749,24 +749,28 @@ interface SupervisedLaunchInternals {
  * enough to exercise the supervisor's own stderr collection and `readStderr` closure.
  */
 describe.runIf(process.platform !== 'win32')('AgentProcessSupervisor bounded stderr normalization', () => {
-  it('accepts string chunks after a consumer sets the shared stderr stream to utf8', async () => {
+  it.each([
+    { description: 'redacts a complete credential line after the consumer enables utf8', partial: false },
+    { description: 'drops an oversized partial credential line after the consumer enables utf8', partial: true },
+  ])('$description', async ({ partial }) => {
     const workspace = makeWorkspace();
     const workspaceRoot = fs.realpathSync.native(workspace.workspaceRoot);
     const sessionRoot = fs.realpathSync.native(workspace.sessionRoot);
     const workdir = fs.realpathSync.native(workspace.workdir);
     const sessionDir = fs.realpathSync.native(workspace.sessionDir);
     const marker = path.join(workdir, 'emit-stderr');
+    const tailMarker = path.join(workdir, 'emit-stderr-tail');
+    const credential = partial ? 'FAKE-ENCODING-TOKEN'.repeat(100) : 'FAKE-ENCODING-TOKEN-do-not-log';
     const script = [
       'set -eu',
-      'while [ ! -f "$1" ]; do',
-      '  sleep 0.05 2>/dev/null || sleep 1',
-      'done',
+      'while [ ! -f "$1" ]; do sleep 0.05 2>/dev/null || sleep 1; done',
       'i=0',
       'while [ "$i" -lt 40 ]; do',
       '  printf "noise-%s éééééééééééééééééééé\\n" "$i" >&2',
       '  i=$((i + 1))',
       'done',
-      'printf "Authorization: Bearer FAKE-ENCODING-TOKEN-do-not-log\\n" >&2',
+      'printf "Authorization: Bearer %s\\n" "$3" >&2',
+      'while [ ! -f "$2" ]; do sleep 0.05 2>/dev/null || sleep 1; done',
       'printf "diagnostic: café 日本語 🚀\\n" >&2',
       'printf "encoding-done\\n" >&2',
       '',
@@ -787,7 +791,7 @@ describe.runIf(process.platform !== 'win32')('AgentProcessSupervisor bounded std
         realPath: '/bin/sh',
         sha256: '0'.repeat(64),
         stat: fs.statSync('/bin/sh', { bigint: true }),
-        args: [ marker ],
+        args: [marker, tailMarker, credential],
         version: { args: [ '--version' ], expected: 'unused' },
       },
       companions: [],
@@ -810,9 +814,14 @@ describe.runIf(process.platform !== 'win32')('AgentProcessSupervisor bounded std
       // The supervisor's listener is already attached; this switches the shared stream to
       // string chunks before the fixture emits anything.
       launch.child.stderr?.setEncoding('utf8');
+      let captured = '';
       let sawStringChunk = false;
+      // Make the diagnostic tail arrive in a later read, even when the platform
+      // coalesces the initial noise and credential into one stream chunk.
       launch.child.stderr?.on('data', (chunk: Buffer | string) => {
-        sawStringChunk = sawStringChunk || typeof chunk === 'string';
+        sawStringChunk ||= typeof chunk === 'string';
+        captured += chunk.toString();
+        if (captured.includes(credential + '\n')) fs.writeFileSync(tailMarker, 'go\n');
       });
       fs.writeFileSync(marker, 'go\n');
       expect((await launch.completed).code).toBe(0);
@@ -820,7 +829,8 @@ describe.runIf(process.platform !== 'win32')('AgentProcessSupervisor bounded std
       const stderr = launch.readStderr();
       expect(Buffer.byteLength(stderr, 'utf8')).toBeLessThanOrEqual(512);
       expect(stderr).not.toContain('FAKE-ENCODING-TOKEN');
-      expect(stderr).toContain('[redacted]');
+      if (partial) expect(stderr).toBe('diagnostic: café 日本語 🚀\nencoding-done\n');
+      else expect(stderr).toContain('[redacted]');
       expect(stderr).toContain('café 日本語 🚀');
       expect(stderr).toContain('encoding-done');
     } finally {

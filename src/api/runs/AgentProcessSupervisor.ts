@@ -398,6 +398,7 @@ interface CaptureResult {
 class BoundedTail {
   private readonly chunks: Buffer[] = [];
   private size = 0;
+  private partialFirstLine = false;
 
   public constructor(private readonly limit: number) {}
 
@@ -406,21 +407,27 @@ class BoundedTail {
     // listener is commonly annotated as Buffer. Normalize here, at the single collection
     // boundary, so the byte budget and `Buffer.concat` below always operate on bytes.
     const bytes = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+    if (bytes.length === 0) return;
     this.chunks.push(bytes);
     this.size += bytes.length;
-    while (this.size > this.limit && this.chunks.length > 1) {
-      const removed = this.chunks.shift();
-      this.size -= removed?.length ?? 0;
-    }
-    if (this.size > this.limit && this.chunks.length === 1) {
-      const only = this.chunks[0] as Buffer;
-      this.chunks[0] = only.subarray(only.length - this.limit);
-      this.size = this.limit;
+    while (this.size > this.limit) {
+      const first = this.chunks[0]!;
+      const discard = Math.min(first.length, this.size - this.limit);
+      this.partialFirstLine = first[discard - 1] !== 0x0a;
+      this.size -= discard;
+      if (discard === first.length) this.chunks.shift();
+      else this.chunks[0] = Buffer.from(first.subarray(discard));
     }
   }
 
-  public text(): string {
-    return Buffer.concat(this.chunks).toString('utf8');
+  public text({ discardPartialLine = false } = {}): string {
+    const tail = Buffer.concat(this.chunks, this.size);
+    // A clipped diagnostic line can lose the prefix recognised by the redactor.
+    if (discardPartialLine && this.partialFirstLine) {
+      const newline = tail.indexOf(0x0a);
+      return newline < 0 ? '' : tail.toString('utf8', newline + 1);
+    }
+    return tail.toString('utf8');
   }
 }
 
@@ -606,7 +613,7 @@ async function captureCommand(
         code,
         signal: signal as NodeJS.Signals | null,
         stdout: stdout.text(),
-        stderr: stderr.text(),
+        stderr: stderr.text({ discardPartialLine: true }),
         timedOut,
       });
     });
@@ -1483,7 +1490,7 @@ export class AgentProcessSupervisor {
       sandbox: { launcher: plan.launcher, wrapperArgs: plan.wrapperArgs },
       child,
       pid,
-      readStderr: () => redactDiagnostics(stderrTail.text()),
+      readStderr: () => redactDiagnostics(stderrTail.text({ discardPartialLine: true })),
       terminate: async (signal: NodeJS.Signals = 'SIGTERM') => {
         if (closed) return;
         killProcessGroup(child, signal);
