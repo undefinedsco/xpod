@@ -2110,6 +2110,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
 
   async listRuns(options: RunListOptions, context: StoreContext): Promise<RunRecordData[]> {
     const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
     const conditions = [];
     if (options.task) {
       conditions.push(eq(Run.task, options.task));
@@ -2331,6 +2332,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   async saveTask(task: TaskRecordData, context: StoreContext): Promise<void> {
     const db = await this.getDb(context);
     task.id = buildTaskResourceId(task.id);
+    await this.invalidateInlineCache(db);
     const existing = await db.findById(Task, task.id) as TaskRecord | null;
     // Migration boundary: legacy runtime configuration remains in one Pod metadata adapter.
     const metadata = this.withXpodMetadata(
@@ -2364,6 +2366,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
 
     if (existing) {
       await db.updateById(Task, task.id, values);
+      await this.invalidateInlineCache(db);
       return;
     }
 
@@ -2371,10 +2374,12 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       id: task.id,
       ...values,
     });
+    await this.invalidateInlineCache(db);
   }
 
   async loadTask(taskId: string, context: StoreContext): Promise<TaskRecordData> {
     const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
     const record = await db.findById(Task, taskId) as TaskRecord | null;
     if (!record) {
       throw new Error(`Task not found: ${taskId}`);
@@ -2384,6 +2389,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
 
   async listTasks(options: TaskListOptions, context: StoreContext): Promise<TaskRecordData[]> {
     const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
     const records = await db.select().from(Task) as TaskRecord[];
     const dueAt = options.dueAt ?? nowTimestamp();
     let tasks = records.map((record) => this.taskRecordToData(record, context));
