@@ -1,11 +1,11 @@
+import { resolveCustomCredentialDisplayOffering } from './contract/provider-catalog'
 import type { AiProviderCredentialSummary } from './contract/ai-connections-client'
 
 /**
  * One sidebar/service entry for a set of custom connections.
  *
- * Grouping is generic: it is derived from connection data only (normalized
- * endpoint, declared compatibility and offering), never from a provider
- * identity. A connection that cannot be grouped safely is its own group.
+ * Catalog declarations identify services with multiple endpoint spellings.
+ * Other connections are grouped by endpoint, compatibility and offering.
  */
 export interface CustomConnectionGroup {
   /** Stable across credential ordering: endpoint/offering key, or the id for a singleton. */
@@ -67,11 +67,13 @@ export function customEndpointName(baseUrl?: string): string | undefined {
  * The group key. A connection without a valid endpoint is keyed by its own id,
  * so missing/invalid URLs can never fall into a shared bucket.
  */
-function groupingKey(credential: AiProviderCredentialSummary): string {
+function groupIdentity(credential: AiProviderCredentialSummary): { id: string; name?: string } {
   const endpoint = normalizeCustomEndpoint(credential.baseUrl)
-  if (!endpoint) return `credential:${credential.id}`
+  if (!endpoint) return { id: `credential:${credential.id}` }
+  const declared = resolveCustomCredentialDisplayOffering(credential, endpoint)
+  if (declared) return { id: `offering:${declared.id}`, name: declared.label }
   const compatibility = credential.compatibility ?? compatibilityForOffering(credential.offeringId)
-  return `endpoint:${endpoint}\0${credential.offeringId}\0${compatibility}`
+  return { id: `endpoint:${endpoint}\0${credential.offeringId}\0${compatibility}` }
 }
 
 function compatibilityForOffering(offeringId: string): 'openai' | 'anthropic' {
@@ -100,8 +102,8 @@ function groupName(
 /**
  * Group custom connections for the sidebar and the detail surfaces.
  *
- * Members share an exact normalized endpoint, the same declared offering and
- * the same declared compatibility; everything else stays a separate group.
+ * Otherwise equivalent members may share a catalog identity across endpoint
+ * aliases. Undeclared routes must match the endpoint, offering and compatibility.
  */
 export function groupCustomConnections(
   credentials: readonly AiProviderCredentialSummary[],
@@ -109,19 +111,18 @@ export function groupCustomConnections(
   const ordered = [...credentials].sort((left, right) => (
     left.priority - right.priority || left.id.localeCompare(right.id)
   ))
-  const buckets = new Map<string, AiProviderCredentialSummary[]>()
+  const buckets = new Map<string, { name?: string; members: AiProviderCredentialSummary[] }>()
   for (const credential of ordered) {
-    const key = groupingKey(credential)
-    const bucket = buckets.get(key)
-    if (bucket) bucket.push(credential)
-    else buckets.set(key, [credential])
+    const { id, name } = groupIdentity(credential)
+    const bucket = buckets.get(id)
+    if (bucket) bucket.members.push(credential)
+    else buckets.set(id, { name, members: [credential] })
   }
-  return [...buckets.entries()].map(([key, members]) => {
+  return [...buckets.entries()].map(([id, { name, members }]) => {
     const representative = members[0]
-    const name = groupName(members, representative)
     return {
-      id: key,
-      name,
+      id,
+      name: name ?? groupName(members, representative),
       credentials: members,
       credentialIds: members.map((member) => member.id),
       representativeCredentialId: representative.id,

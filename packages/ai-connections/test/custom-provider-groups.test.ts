@@ -33,15 +33,30 @@ const openCode = (id: string, label: string, priority: number, baseUrl = 'https:
 describe('custom connection grouping', () => {
   it('groups the same normalized endpoint with the same offering and compatibility', () => {
     const groups = groupCustomConnections([
-      openCode('a', 'OpenCode Go A', 10),
-      openCode('b', 'OpenCode Go B', 20),
+      openCode('a', 'Generic Service A', 10, 'https://example.com/v1'),
+      openCode('b', 'Generic Service B', 20, 'https://example.com/v1/'),
     ])
     expect(groups).toHaveLength(1)
     expect(groups[0]).toMatchObject({
-      name: 'OpenCode Go',
+      name: 'Generic Service',
       credentialIds: ['a', 'b'],
       representativeCredentialId: 'a',
     })
+  })
+
+  it('uses one declared service across its legacy and current endpoints', () => {
+    const a = openCode('a', 'First account', 10)
+    const b = { ...openCode('b', 'Second account', 20, 'https://opencode.ai/inference/go/openai/v1/'), offeringId: 'opencode-go' }
+    const unrelated = [
+      { ...b, id: 'query', baseUrl: b.baseUrl + '?mode=other' },
+      { ...b, id: 'protocol', compatibility: 'anthropic' as const },
+      { ...b, id: 'offering', offeringId: 'other-offering' },
+      { ...b, id: 'auth-mode', authMode: 'oauth' as const },
+    ]
+    const groups = groupCustomConnections([a, b, ...unrelated])
+    expect(groups).toHaveLength(5)
+    expect(groups[0]).toMatchObject({ name: 'OpenCode Go', credentialIds: ['a', 'b'] })
+    expect(groups[0].credentials).toEqual([a, b])
   })
 
   it('keeps different paths, offerings and declared compatibility apart', () => {
@@ -69,12 +84,12 @@ describe('custom connection grouping', () => {
   })
 
   it('keeps a singleton label and names a label-less group by endpoint host/path', () => {
-    expect(groupCustomConnections([openCode('a', 'Only label', 10)])[0].name).toBe('Only label')
+    expect(groupCustomConnections([openCode('a', 'Only label', 10, 'https://example.com/v1')])[0].name).toBe('Only label')
     const unnamed = groupCustomConnections([
-      credential('a', { baseUrl: 'https://opencode.ai/zen/go/v1', label: undefined }),
-      credential('b', { baseUrl: 'https://opencode.ai/zen/go/v1', label: undefined }),
+      credential('a', { baseUrl: 'https://example.com/v1', label: undefined }),
+      credential('b', { baseUrl: 'https://example.com/v1', label: undefined }),
     ])
-    expect(unnamed[0].name).toBe('opencode.ai/zen/go/v1')
+    expect(unnamed[0].name).toBe('example.com/v1')
     expect(customEndpointName('https://www.opencode.ai/zen/go/v1/')).toBe('opencode.ai/zen/go/v1')
   })
 

@@ -2737,10 +2737,10 @@ describe('custom service groups', () => {
       baseUrl: 'https://opencode.ai/zen/go/v1', compatibility: 'openai' as const, version: 1 },
     { id: 'custom-b', provider: 'custom' as const, offeringId: 'openai-compatible', authMode: 'apiKey' as const,
       label: 'OpenCode Go B', enabled: true, priority: 20, health: 'healthy' as const,
-      baseUrl: 'https://opencode.ai/zen/go/v1', compatibility: 'openai' as const, version: 1 },
+      baseUrl: 'https://opencode.ai/inference/go/openai/v1', compatibility: 'openai' as const, version: 1 },
   ]
 
-  it('renders one sidebar service for two credentials of the same endpoint and selects it from either member', () => {
+  it('renders one sidebar service for connections using legacy and current endpoints and selects it from either member', () => {
     const controller = {
       selectedProvider: 'custom',
       selectedCredentialId: 'custom-b',

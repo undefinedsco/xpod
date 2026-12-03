@@ -68,6 +68,38 @@ const API_KEY_METHODS: AiProviderAuthorizationMethod[] = [API_KEY_METHOD, BROWSE
 
 export const OPENCODE_GO_USAGE_URL = 'https://opencode.ai/inference/go/v1/usage';
 
+const CUSTOM_DISPLAY_OFFERINGS = [{
+  offering: {
+    id: 'opencode-go',
+    credentialMigrationFrom: ['openai-compatible'],
+    label: 'OpenCode Go',
+    kind: 'token-plan',
+    lifecycle: 'active',
+    authModes: ['apiKey'],
+    authorizationMethods: [API_KEY_METHOD],
+    runtimeProviderIds: ['custom'],
+    consoleUrl: 'https://opencode.ai/console/',
+    subscriptionUrl: 'https://opencode.ai/console/go',
+    endpoints: [{ protocol: 'chatCompletions', baseUrl: 'https://opencode.ai/inference/go/openai/v1' }],
+    modelDiscovery: { strategy: 'openaiCompatible', baseUrl: 'https://opencode.ai/inference/go/v1', path: '/models', endpointProtocol: 'chatCompletions' },
+    quota: { strategy: 'subscription', url: 'https://opencode.ai/console/go' },
+  } satisfies AiProviderOffering,
+  legacyEndpoints: ['https://opencode.ai/zen/go/v1'],
+}];
+
+/** The catalog identity of an API-key connection on a declared service endpoint. */
+export function resolveCustomCredentialDisplayOffering(
+  credential: Pick<AiProviderCredentialSummary, 'authMode' | 'compatibility' | 'offeringId'>,
+  normalizedEndpoint: string,
+): { id: string; label: string } | undefined {
+  if (credential.authMode !== 'apiKey' || credential.compatibility === 'anthropic') return;
+  const entry = CUSTOM_DISPLAY_OFFERINGS.find(({ offering, legacyEndpoints }) => (
+    (credential.offeringId === offering.id || offering.credentialMigrationFrom?.includes(credential.offeringId))
+    && (offering.endpoints.some(({ baseUrl }) => baseUrl === normalizedEndpoint) || legacyEndpoints.includes(normalizedEndpoint))
+  ));
+  if (entry) return { id: entry.offering.id, label: entry.offering.label };
+}
+
 export const CUSTOM_DEFAULT_OFFERINGS: AiProviderOffering[] = [
   {
     id: 'openai-compatible',
@@ -97,21 +129,7 @@ export const CUSTOM_DEFAULT_OFFERINGS: AiProviderOffering[] = [
     modelDiscovery: { strategy: 'anthropic', path: '/models', endpointProtocol: 'anthropic' },
     quota: { strategy: 'unsupported', url: 'https://undefineds.co' },
   },
-  {
-    id: 'opencode-go',
-    credentialMigrationFrom: ['openai-compatible'],
-    label: 'OpenCode Go',
-    kind: 'token-plan',
-    lifecycle: 'active',
-    authModes: ['apiKey'],
-    authorizationMethods: [API_KEY_METHOD],
-    runtimeProviderIds: ['custom'],
-    consoleUrl: 'https://opencode.ai/console/',
-    subscriptionUrl: 'https://opencode.ai/console/go',
-    endpoints: [{ protocol: 'chatCompletions', baseUrl: 'https://opencode.ai/inference/go/openai/v1' }],
-    modelDiscovery: { strategy: 'openaiCompatible', baseUrl: 'https://opencode.ai/inference/go/v1', path: '/models', endpointProtocol: 'chatCompletions' },
-    quota: { strategy: 'subscription', url: 'https://opencode.ai/console/go' },
-  },
+  ...CUSTOM_DISPLAY_OFFERINGS.map(({ offering }) => offering),
 ];
 
 /**
