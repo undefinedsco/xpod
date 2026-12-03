@@ -16,12 +16,19 @@ export const MAX_POD_SPARQL_LIMIT = 100;
 const MAX_POD_SPARQL_QUERY_LENGTH = 32_768;
 const DEFAULT_POD_SPARQL_TIMEOUT_MS = 15_000;
 
-const ALLOWED_SCOPE_ROOTS = new Set(['.data', 'agents']);
+export const FORBIDDEN_POD_SPARQL_SCOPE_ROOTS = [
+  'settings',
+  '.internal',
+  '.well-known',
+  'profile',
+] as const;
+
+const FORBIDDEN_SCOPE_ROOT_SET = new Set<string>(FORBIDDEN_POD_SPARQL_SCOPE_ROOTS);
 const FORBIDDEN_SCOPE_SEGMENT_PATTERNS = [
-  /^\.acl$/iu,
-  /^\.acp$/iu,
-  /^settings$/iu,
-  /^credentials(?:\.ttl)?$/iu,
+  /credentials/iu,
+  /\.acl/iu,
+  /\.acp/iu,
+  /\.meta/iu,
 ];
 
 const FORBIDDEN_SPARQL_KEYWORDS = new Set([
@@ -83,7 +90,7 @@ export interface PodSparqlSchemaResource {
 export interface PodSparqlSchemaSummary {
   version: 1;
   defaultScope: string;
-  allowedScopeRoots: string[];
+  forbiddenScopeRoots: string[];
   defaultLimit: number;
   maxLimit: number;
   prefixes: Record<string, string>;
@@ -147,7 +154,7 @@ type ReflectablePodTable = {
   getColumns?: () => Record<string, ReflectablePodColumn>;
 };
 
-const KNOWN_PREFIXES: Array<[string, string]> = [
+export const KNOWN_POD_SPARQL_PREFIXES: Array<[string, string]> = [
   ['rdf', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#'],
   ['rdfs', 'http://www.w3.org/2000/01/rdf-schema#'],
   ['xsd', 'http://www.w3.org/2001/XMLSchema#'],
@@ -170,10 +177,10 @@ const MODEL_RESOURCES: Array<{ label: string; resource: ReflectablePodTable }> =
   { label: 'message', resource: messageResource as unknown as ReflectablePodTable },
 ];
 
-function compactUri(uri: string, usedPrefixes: Map<string, string>): string | undefined {
-  for (const [prefix, namespace] of KNOWN_PREFIXES) {
+export function compactPodSparqlUri(uri: string, usedPrefixes?: Map<string, string>): string | undefined {
+  for (const [prefix, namespace] of KNOWN_POD_SPARQL_PREFIXES) {
     if (uri.startsWith(namespace)) {
-      usedPrefixes.set(prefix, namespace);
+      usedPrefixes?.set(prefix, namespace);
       return `${prefix}:${uri.slice(namespace.length)}`;
     }
   }
@@ -205,7 +212,7 @@ export function buildPodSparqlSchemaSummary(): PodSparqlSchemaSummary {
         continue;
       }
       const dataType = column.dataType ?? 'string';
-      const curie = compactUri(predicate, usedPrefixes);
+      const curie = compactPodSparqlUri(predicate, usedPrefixes);
       const notes = field === 'metadata' && dataType === 'object'
         ? 'In CSS RDF storage, drizzle-solid materializes object metadata as a linked sub-resource node (?s udfs:metadata ?m . ?m ?p ?o . with udfs:* predicates such as udfs:agentRole, udfs:agentId, udfs:ownedPaths, udfs:superseded, udfs:supersededByTaskId, udfs:supersedesTaskId); older rows may store a JSON-encoded string literal.'
         : undefined;
@@ -219,7 +226,7 @@ export function buildPodSparqlSchemaSummary(): PodSparqlSchemaSummary {
       });
     }
 
-    const classCurie = compactUri(classUri, usedPrefixes);
+    const classCurie = compactPodSparqlUri(classUri, usedPrefixes);
     return {
       name: label,
       classUri,
@@ -238,13 +245,13 @@ export function buildPodSparqlSchemaSummary(): PodSparqlSchemaSummary {
   return {
     version: 1,
     defaultScope: DEFAULT_POD_SPARQL_SCOPE,
-    allowedScopeRoots: Array.from(ALLOWED_SCOPE_ROOTS),
+    forbiddenScopeRoots: [...FORBIDDEN_POD_SPARQL_SCOPE_ROOTS],
     defaultLimit: DEFAULT_POD_SPARQL_LIMIT,
     maxLimit: MAX_POD_SPARQL_LIMIT,
     prefixes,
     notes: [
       'Only read-only SELECT and ASK queries are allowed (no INSERT/DELETE/CONSTRUCT/DESCRIBE/SERVICE/FROM/GRAPH).',
-      'Queries default to scope ".data/" and LIMIT 50 (maximum LIMIT 100).',
+      'Queries default to scope ".data/" and LIMIT 50 (maximum LIMIT 100). Any non-sensitive relative container (e.g. ".data/", "agents/", "notes/", "projects/") is allowed; bare Pod root and sensitive roots (settings/, .internal/, .well-known/, profile/) or credentials/.acl/.acp/.meta segments are blocked.',
       'In CSS RDF storage, drizzle-solid stores object("metadata") (udfs:metadata) as a linked sub-resource node (?task udfs:metadata ?m . ?m ?p ?o . with predicates like udfs:agentRole, udfs:agentId, udfs:ownedPaths, udfs:superseded, udfs:supersededByTaskId, udfs:supersedesTaskId). If a row returns a JSON-encoded string literal instead, parse it with jq.',
     ],
     resources,
@@ -295,7 +302,7 @@ export function buildPodSparqlSchemaSummary(): PodSparqlSchemaSummary {
 export function formatPodSparqlSchemaAsText(summary: PodSparqlSchemaSummary): string {
   const lines: string[] = [
     'Xpod Read-Only Pod SPARQL Schema',
-    `Default scope: ${summary.defaultScope} | Allowed roots: ${summary.allowedScopeRoots.map((root) => `${root}/*`).join(', ')}`,
+    `Default scope: ${summary.defaultScope} | Forbidden roots: ${summary.forbiddenScopeRoots.map((root) => `${root}/`).join(', ')}`,
     `Default LIMIT: ${summary.defaultLimit} | Max LIMIT: ${summary.maxLimit}`,
     '',
     'Prefixes:',
@@ -304,7 +311,7 @@ export function formatPodSparqlSchemaAsText(summary: PodSparqlSchemaSummary): st
     'Notes:',
     ...summary.notes.map((note) => `  - ${note}`),
     '',
-    'Resources:',
+    'Built-in Resources (@undefineds.co/models):',
   ];
 
   for (const resource of summary.resources) {
@@ -332,21 +339,24 @@ export function normalizePodSparqlScope(rawScope: unknown): string {
   if (typeof rawScope !== 'string') {
     throw new PodSparqlError('INVALID_SCOPE', 'SPARQL scope must be a string');
   }
+  if (/[\u0000-\u001f\u007f]/u.test(rawScope)) {
+    throw new PodSparqlError('INVALID_SCOPE', 'SPARQL scope contains forbidden control characters');
+  }
   const trimmed = rawScope.trim();
   if (!trimmed || trimmed === '/') {
-    throw new PodSparqlError('INVALID_SCOPE', 'SPARQL scope must target ".data/*" or "agents/*"');
+    throw new PodSparqlError('INVALID_SCOPE', 'SPARQL scope must target a non-sensitive relative Pod container (bare Pod root is forbidden)');
   }
   if (trimmed.startsWith('/')) {
-    throw new PodSparqlError('INVALID_SCOPE', `SPARQL scope must be a relative Pod path under ".data/" or "agents/": ${rawScope}`);
+    throw new PodSparqlError('INVALID_SCOPE', `SPARQL scope must be a relative Pod container path: ${rawScope}`);
   }
-  if (/[\0\r\n\s\\?#]/u.test(trimmed)) {
+  if (/[\u0000-\u001f\u007f\s\\?#]/u.test(trimmed)) {
     throw new PodSparqlError('INVALID_SCOPE', `SPARQL scope contains forbidden characters: ${rawScope}`);
   }
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(trimmed)) {
     throw new PodSparqlError('INVALID_SCOPE', `SPARQL scope must not contain a URI scheme: ${rawScope}`);
   }
-  if (/%(?:2e|2f|5c|25|00)/iu.test(trimmed)) {
-    throw new PodSparqlError('INVALID_SCOPE', `SPARQL scope must not contain percent-encoded traversal or separators: ${rawScope}`);
+  if (/%(?:2e|2f|5c|25|00|[01][0-9a-f]|7f)/iu.test(trimmed)) {
+    throw new PodSparqlError('INVALID_SCOPE', `SPARQL scope must not contain percent-encoded traversal, control characters, or separators: ${rawScope}`);
   }
 
   let decoded: string;
@@ -356,7 +366,7 @@ export function normalizePodSparqlScope(rawScope: unknown): string {
     throw new PodSparqlError('INVALID_SCOPE', `SPARQL scope contains malformed percent-encoding: ${rawScope}`);
   }
   if (
-    /[\0\r\n\s\\?#]/u.test(decoded)
+    /[\u0000-\u001f\u007f\s\\?#]/u.test(decoded)
     || decoded.startsWith('/')
     || /^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(decoded)
   ) {
@@ -365,12 +375,22 @@ export function normalizePodSparqlScope(rawScope: unknown): string {
 
   const rawWithoutTrailing = trimmed.replace(/\/+$/u, '');
   const decodedWithoutTrailing = decoded.replace(/\/+$/u, '');
+  if (!rawWithoutTrailing || !decodedWithoutTrailing) {
+    throw new PodSparqlError('INVALID_SCOPE', 'SPARQL scope must not target the bare Pod root');
+  }
   const rawSegments = rawWithoutTrailing.split('/');
   const decodedSegments = decodedWithoutTrailing.split('/');
 
   for (const segments of [rawSegments, decodedSegments]) {
     if (segments.length === 0) {
       throw new PodSparqlError('INVALID_SCOPE', 'SPARQL scope must not be empty');
+    }
+    const firstSegmentLower = segments[0].toLowerCase();
+    if (FORBIDDEN_SCOPE_ROOT_SET.has(firstSegmentLower)) {
+      throw new PodSparqlError(
+        'INVALID_SCOPE',
+        `SPARQL scope root "${segments[0]}" is forbidden`,
+      );
     }
     for (const seg of segments) {
       if (!seg || seg === '.' || seg === '..') {
@@ -379,12 +399,6 @@ export function normalizePodSparqlScope(rawScope: unknown): string {
       if (FORBIDDEN_SCOPE_SEGMENT_PATTERNS.some((pattern) => pattern.test(seg))) {
         throw new PodSparqlError('INVALID_SCOPE', `SPARQL scope segment is forbidden: ${seg}`);
       }
-    }
-    if (!ALLOWED_SCOPE_ROOTS.has(segments[0])) {
-      throw new PodSparqlError(
-        'INVALID_SCOPE',
-        `SPARQL scope must start with ".data/" or "agents/": ${rawScope}`,
-      );
     }
   }
 

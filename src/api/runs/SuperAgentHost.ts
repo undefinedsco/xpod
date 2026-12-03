@@ -327,6 +327,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       background,
       metadata: {
         parentThreadId: input.parentThreadId,
+        ...(notifyAgentId === undefined ? { notifyOnFinish: false } : {}),
         ...(input.contextRefs?.length ? { contextRefs: input.contextRefs } : {}),
         ...(ownedPaths?.length ? { ownedPaths } : {}),
         ...(dependsOnTaskIds?.length ? { dependsOnTaskIds } : {}),
@@ -726,6 +727,10 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     const evidenceIds = (effectiveRole !== 'superagent' && Boolean(event.parentTaskId))
       ? await this.ensureWorkerTerminalEvidence(event, context)
       : [];
+
+    if (sourceTask?.metadata?.notifyOnFinish === false || sourceRun?.metadata?.notifyOnFinish === false) {
+      return { evidenceIds, woken: false, blocked: false };
+    }
 
     const decision = prepareReverseWakeFromRunFinished(event);
     if (!decision.shouldWake) {

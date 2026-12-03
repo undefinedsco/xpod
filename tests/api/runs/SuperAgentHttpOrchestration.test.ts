@@ -39,7 +39,10 @@ import {
 import { TASK_CREDENTIAL_REF_PREFIX } from '../../../src/api/tasks/TaskCredentialStore';
 import { TaskTriggerKind } from '../../../src/api/tasks/schema';
 import { TaskService } from '../../../src/api/tasks/TaskService';
-import { executeRdfSparqlCommand } from '../../../src/cli/commands/rdf';
+import {
+  executeRdfSparqlCommand,
+  type PodSparqlLiveSchemaSummary,
+} from '../../../src/cli/commands/rdf';
 import { executeTaskCancelCommand, executeTaskDispatchCommand } from '../../../src/cli/commands/task';
 import { executeReportSubmitCommand } from '../../../src/cli/commands/report';
 import type { SolidFS } from '../../../src/solidfs';
@@ -393,6 +396,16 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
     const pod = createInMemorySolidPod({
       [`${POD_URL}settings/credentials.ttl`]: `@prefix udfs: <https://undefineds.co/ns#>.
 <${POD_URL}settings/credentials.ttl#cred1> udfs:apiKey "SECRET_PROVIDER_KEY" .`,
+      [`${POD_URL}.data/custom-crm/items.ttl`]: `@prefix ex: <https://example.org/ns#>.
+@prefix udfs: <https://undefineds.co/ns#>.
+<${POD_URL}.data/custom-crm/items.ttl#rel1> a ex:ReleaseItem ;
+  ex:milestone "v2.0" ;
+  ex:owner "alice" .
+<${POD_URL}.data/custom-crm/items.ttl#task_ext> a udfs:Task ;
+  ex:priorityTier "P0" .`,
+      [`${POD_URL}notes/items.ttl`]: `@prefix ex: <https://example.org/ns#>.
+<${POD_URL}notes/items.ttl#note1> a ex:FieldNote ;
+  ex:tag "architecture" .`,
     });
 
     let activeCredential: TaskPodCredential | undefined = {
@@ -600,9 +613,8 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
         'orchestrate:tasks',
       ]);
 
-      // 1. Worker token is 401 on ALL SPARQL & standard task/report control routes!
+      // 1. Worker token is 401 on ALL remaining SPARQL & standard task/report control routes!
       for (const [method, routePath, body] of [
-        ['GET', '/v1/pod/sparql/schema', undefined],
         ['POST', '/v1/pod/sparql', { query: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5' }],
         ['POST', '/api/tasks', { instruction: 'hijack' }],
         ['POST', `/api/tasks/${encodeURIComponent(parentCreated.task.id)}/cancel`, { reason: 'hijack' }],
@@ -631,6 +643,15 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
           headers: { authorization: `Bearer ${superAgentToken}` },
         });
         expect(res.status, `superagent ${method} ${routePath}`).toBe(401);
+      }
+
+      // Removed server schema route returns 404 across worker, superagent, and human sessions.
+      for (const token of [workerToken, superAgentToken, 'human-solid-session']) {
+        const removedSchemaRes = await fetch(`${baseUrl}/v1/pod/sparql/schema`, {
+          method: 'GET',
+          headers: { authorization: `Bearer ${token}` },
+        });
+        expect(removedSchemaRes.status).toBe(404);
       }
 
       // Parallel /v1/superagent/* route is gone (404 Not Found).
@@ -663,8 +684,52 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
         XPOD_INVOCATION_TOKEN: superAgentToken,
       };
 
-      const schemaText = await executeRdfSparqlCommand({ schema: true, asText: true }, { env: cliEnv });
-      expect(String(schemaText)).toContain('Xpod Read-Only Pod SPARQL Schema');
+      const schemaText = String(await executeRdfSparqlCommand({ schema: true, asText: true }, { env: cliEnv }));
+      expect(schemaText).toContain('Xpod Read-Only Pod SPARQL Schema');
+      expect(schemaText).toContain('udfs:Task');
+      expect(schemaText).toContain('Discovered User/Custom Tables');
+      expect(schemaText).toContain('ReleaseItem');
+      expect(schemaText).toContain('https://example.org/ns#milestone');
+      expect(schemaText).toContain('https://example.org/ns#owner');
+      expect(schemaText).toContain('https://example.org/ns#priorityTier');
+
+      const schemaJson = await executeRdfSparqlCommand({ schema: true }, { env: cliEnv }) as PodSparqlLiveSchemaSummary;
+      expect(schemaJson.liveIntrospection.succeeded).toBe(true);
+      const taskSchema = schemaJson.resources.find((r) => r.name === 'task');
+      expect(taskSchema).toBeDefined();
+      expect(taskSchema?.extraPredicates?.map((p) => p.predicate)).toContain('https://example.org/ns#priorityTier');
+      const releaseItemSchema = schemaJson.customResources.find((r) => r.classUri === 'https://example.org/ns#ReleaseItem');
+      expect(releaseItemSchema).toBeDefined();
+      expect(releaseItemSchema?.predicates.map((p) => p.predicate)).toEqual([
+        'https://example.org/ns#milestone',
+        'https://example.org/ns#owner',
+      ]);
+
+      // Custom non-sensitive user container (notes/) works for BOTH --schema introspection and SPARQL SELECT!
+      const notesSchema = await executeRdfSparqlCommand({ schema: true, scope: 'notes/' }, { env: cliEnv }) as PodSparqlLiveSchemaSummary;
+      expect(notesSchema.liveIntrospection.succeeded).toBe(true);
+      expect(notesSchema.customResources.find((r) => r.classUri === 'https://example.org/ns#FieldNote')?.predicates.map((p) => p.predicate)).toEqual([
+        'https://example.org/ns#tag',
+      ]);
+      const notesRows = await executeRdfSparqlCommand({
+        scope: 'notes/',
+        query: 'SELECT ?note ?tag WHERE { ?note a <https://example.org/ns#FieldNote> ; <https://example.org/ns#tag> ?tag . } LIMIT 10',
+      }, { env: cliEnv }) as { ok: boolean; rows: Array<Record<string, string>> };
+      expect(notesRows.ok).toBe(true);
+      expect(notesRows.rows).toEqual([
+        { note: `${POD_URL}notes/items.ttl#note1`, tag: 'architecture' },
+      ]);
+
+      // Offline/error fallback preserves built-in @undefineds.co/models schema and reports liveIntrospectionError cleanly.
+      const offlineSchema = await executeRdfSparqlCommand(
+        { schema: true },
+        {
+          env: { XPOD_GATEWAY_URL: baseUrl, XPOD_INVOCATION_TOKEN: workerToken },
+        },
+      ) as PodSparqlLiveSchemaSummary;
+      expect(offlineSchema.resources.some((r) => r.name === 'task')).toBe(true);
+      expect(offlineSchema.liveIntrospection.succeeded).toBe(false);
+      expect(offlineSchema.liveIntrospectionError).toBeTruthy();
 
       const sparqlData = await executeRdfSparqlCommand({
         scope: '.data/task/',
@@ -846,6 +911,7 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       // Seed a task in the store whose authBinding owner is another WebID (Bob) and verify Alice gets 404.
       await podStore.saveTask({
         id: 'index.ttl#bob_foreign_task',
+        thread: 'task/bob_foreign_task/index.ttl#thread',
         title: "Bob's private task",
         prompt: 'Bob task',
         status: 'active',
@@ -957,7 +1023,7 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
     }
   });
 
-  it('runs an end-to-end sandboxed SuperAgent (0 orchestration customTools) using real bash + curl against standard /api/tasks, /v1/pod/sparql, /api/tasks/:id/cancel, and /api/reports', async () => {
+  it('runs an end-to-end sandboxed SuperAgent (0 orchestration customTools) using real bash + xpod CLI (no curl) for built-in + custom table schema discovery, SPARQL queries, task dispatch/cancel, and report submit', async () => {
     const sandbox = new MacOSSandbox();
     if (process.platform !== 'darwin' || !sandbox.isAvailable() || !fs.existsSync(DIST_WORKER_PATH)) {
       return;
@@ -968,7 +1034,12 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
     const workspaceRef = pathToFileURL(canonicalWorkspaceDir).href;
     fs.writeFileSync(path.join(canonicalWorkspaceDir, 'spec.md'), '# Spec\nOutput must say HELLO_OPTION2_V2.\n', 'utf8');
 
-    const pod = createInMemorySolidPod();
+    const pod = createInMemorySolidPod({
+      [`${POD_URL}.data/custom-crm/items.ttl`]: `@prefix ex: <https://example.org/ns#>.
+<${POD_URL}.data/custom-crm/items.ttl#rel-2026> a ex:ReleaseItem ;
+  ex:milestone "M3-CLI-Convergence" ;
+  ex:owner "alice" .`,
+    });
     const credential: TaskPodCredential = {
       credentialRef: TASK_CREDENTIAL_REF,
       version: 5,
@@ -1014,6 +1085,8 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
     const capturedRequests: CapturedInferenceRequest[] = [];
     let dispatchedV1TaskId: string | undefined;
     let observedWriteDeniedInSandbox = false;
+    let observedSchemaOutput = '';
+    let observedCustomRows: Array<Record<string, string>> = [];
     let observedSparqlRows = 0;
     let completionSeq = 0;
 
@@ -1025,7 +1098,7 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       const isWorker = req.toolNames.includes('write');
 
       if (!isWorker) {
-        // === SANDBOXED SUPERAGENT (read, grep, find, ls, bash — ZERO orchestration customTools!) ===
+        // === SANDBOXED SUPERAGENT (read, grep, find, ls, bash — ZERO orchestration customTools, direct `xpod` CLI!) ===
         if (lastUserText.includes('/api/reports')) {
           if (toolMessages.length === 0) {
             return {
@@ -1033,12 +1106,7 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
                 id: 'sa_rev_sparql',
                 name: 'bash',
                 arguments: {
-                  command: [
-                    'curl -sf -X POST "$XPOD_GATEWAY_URL/v1/pod/sparql"',
-                    '-H "Authorization: Bearer $XPOD_INVOCATION_TOKEN"',
-                    '-H "Content-Type: application/json"',
-                    '-d \'{"scope":".data/","query":"PREFIX udfs: <https://undefineds.co/ns#> SELECT ?ev ?run WHERE { ?ev a udfs:Evidence ; udfs:run ?run . } LIMIT 10"}\'',
-                  ].join(' '),
+                  command: 'xpod rdf sparql --scope .data/ \'PREFIX udfs: <https://undefineds.co/ns#> SELECT ?ev ?run WHERE { ?ev a udfs:Evidence ; udfs:run ?run . } LIMIT 10\'',
                 },
               }],
             };
@@ -1057,26 +1125,29 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
             const runMatch = lastUserText.match(/\(run "([^"]+)"\)/);
             const evMatch = lastUserText.match(/Recorded evidence IDs:\s*([^\n]+)/);
             const evidenceIds = evMatch ? evMatch[1].split(',').map((s) => s.trim()).filter(Boolean) : [];
-            const payload = JSON.stringify({
-              taskId: taskMatch?.[1] ?? '',
-              ...(runMatch?.[1] ? { runId: runMatch[1] } : {}),
-              verdict: 'approved',
-              summary: 'Sandboxed bash SuperAgent verified artifact.txt and Pod Evidence via standard HTTP routes.',
-              evidenceIds,
-              findings: ['artifact.txt contains HELLO_OPTION2_V2', '0 orchestration customTools used'],
-              nextAction: 'deliver_to_user',
-            });
+            const evidenceFlags = evidenceIds.map((id) => `--evidence '${id.replace(/'/gu, "'\\''")}'`).join(' ');
+            const runFlag = runMatch?.[1] ? `--run '${runMatch[1].replace(/'/gu, "'\\''")}'` : '';
             return {
               toolCalls: [{
                 id: 'sa_rev_submit_report',
                 name: 'bash',
                 arguments: {
-                  command: `curl -sf -X POST "$XPOD_GATEWAY_URL/api/reports" -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" -H "Content-Type: application/json" -d '${payload}'`,
+                  command: [
+                    'xpod report submit',
+                    `--task '${(taskMatch?.[1] ?? '').replace(/'/gu, "'\\''")}'`,
+                    runFlag,
+                    '--verdict approved',
+                    "--summary 'Sandboxed bash SuperAgent verified artifact.txt and Pod Evidence via xpod CLI.'",
+                    evidenceFlags,
+                    "--finding 'artifact.txt contains HELLO_OPTION2_V2'",
+                    "--finding '0 orchestration customTools used'",
+                    '--next-action deliver_to_user',
+                  ].filter(Boolean).join(' '),
                 },
               }],
             };
           }
-          return { text: 'Review report submitted via standard POST /api/reports.' };
+          return { text: 'Review report submitted via xpod report submit.' };
         }
 
         // Initial orchestration turn:
@@ -1095,25 +1166,50 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
           if (lastToolText.includes('OS_WRITE_DENIED')) {
             observedWriteDeniedInSandbox = true;
           }
-          const body = JSON.stringify({
-            title: 'Worker v1 (to be replaced)',
-            instruction: 'WORKER_V1_OLD: wait or draft v1',
-            targetAgentId: 'worker-v1',
-            ownedPaths: ['artifact.txt'],
-            notifyOnFinish: false,
-            waitForCompletion: false,
-          });
           return {
             toolCalls: [{
-              id: 'sa_dispatch_v1',
+              id: 'sa_schema_introspect',
               name: 'bash',
               arguments: {
-                command: `curl -sf -X POST "$XPOD_GATEWAY_URL/api/tasks" -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" -H "Content-Type: application/json" -d '${body}'`,
+                command: 'xpod rdf sparql --schema',
               },
             }],
           };
         }
         if (toolMessages.length === 2) {
+          observedSchemaOutput = lastToolText;
+          return {
+            toolCalls: [{
+              id: 'sa_query_custom_table',
+              name: 'bash',
+              arguments: {
+                command: 'xpod rdf sparql --scope .data/custom-crm/ \'SELECT ?item ?milestone ?owner WHERE { ?item a <https://example.org/ns#ReleaseItem> ; <https://example.org/ns#milestone> ?milestone ; <https://example.org/ns#owner> ?owner . } LIMIT 10\'',
+              },
+            }],
+          };
+        }
+        if (toolMessages.length === 3) {
+          const parsedCustom = JSON.parse(lastToolText.trim()) as { rows?: Array<Record<string, string>> };
+          observedCustomRows = parsedCustom.rows ?? [];
+          return {
+            toolCalls: [{
+              id: 'sa_dispatch_v1',
+              name: 'bash',
+              arguments: {
+                command: [
+                  'xpod task dispatch',
+                  "--title 'Worker v1 (to be replaced)'",
+                  "--instruction 'WORKER_V1_OLD: wait or draft v1'",
+                  '--target-agent worker-v1',
+                  '--owned-path artifact.txt',
+                  '--no-notify-on-finish',
+                  '--no-wait-for-completion',
+                ].join(' '),
+              },
+            }],
+          };
+        }
+        if (toolMessages.length === 4) {
           const parsed = JSON.parse(lastToolText.trim()) as { taskId?: string };
           dispatchedV1TaskId = parsed.taskId;
           return {
@@ -1121,48 +1217,44 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
               id: 'sa_query_sparql',
               name: 'bash',
               arguments: {
-                command: [
-                  'curl -sf -X POST "$XPOD_GATEWAY_URL/v1/pod/sparql"',
-                  '-H "Authorization: Bearer $XPOD_INVOCATION_TOKEN"',
-                  '-H "Content-Type: application/json"',
-                  '-d \'{"scope":".data/task/","query":"PREFIX udfs: <https://undefineds.co/ns#> SELECT ?task ?status WHERE { ?task a udfs:Task ; udfs:status ?status . } LIMIT 20"}\'',
-                ].join(' '),
+                command: 'xpod rdf sparql --scope .data/task/ \'PREFIX udfs: <https://undefineds.co/ns#> SELECT ?task ?status WHERE { ?task a udfs:Task ; udfs:status ?status . } LIMIT 20\'',
               },
             }],
           };
         }
-        if (toolMessages.length === 3) {
+        if (toolMessages.length === 5) {
           const parsed = JSON.parse(lastToolText.trim()) as { rowCount?: number };
           observedSparqlRows = parsed.rowCount ?? 0;
-          const encodedTaskId = encodeURIComponent(dispatchedV1TaskId ?? '');
+          const safeTaskId = (dispatchedV1TaskId ?? '').replace(/'/gu, "'\\''");
           return {
             toolCalls: [{
               id: 'sa_cancel_v1',
               name: 'bash',
               arguments: {
-                command: `curl -sf -X POST "$XPOD_GATEWAY_URL/api/tasks/${encodedTaskId}/cancel" -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" -H "Content-Type: application/json" -d '{"reason":"Replace with v2"}'`,
+                command: `xpod task cancel '${safeTaskId}' --reason 'Replace with v2'`,
               },
             }],
           };
         }
-        if (toolMessages.length === 4) {
-          const body = JSON.stringify({
-            title: 'Worker v2 (final)',
-            instruction: 'WORKER_V2_FINAL: Write HELLO_OPTION2_V2 to artifact.txt',
-            targetAgentId: 'worker-v2',
-            ownedPaths: ['artifact.txt'],
-          });
+        if (toolMessages.length === 6) {
           return {
             toolCalls: [{
               id: 'sa_dispatch_v2',
               name: 'bash',
               arguments: {
-                command: `curl -sf -X POST "$XPOD_GATEWAY_URL/api/tasks" -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" -H "Content-Type: application/json" -d '${body}'`,
+                command: [
+                  'xpod task dispatch',
+                  "--title 'Worker v2 (final)'",
+                  "--instruction 'WORKER_V2_FINAL: Write HELLO_OPTION2_V2 to artifact.txt'",
+                  '--target-agent worker-v2',
+                  '--owned-path artifact.txt',
+                  '--notify-on-finish',
+                ].join(' '),
               },
             }],
           };
         }
-        return { text: 'Dispatched v1, queried SPARQL, cancelled v1, and dispatched v2 via standard routes.' };
+        return { text: 'Inspected schema + custom table, dispatched v1, queried SPARQL, cancelled v1, and dispatched v2 via xpod CLI.' };
       }
 
       // === WORKER TURNS ===
@@ -1365,6 +1457,21 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       expect(observedWriteDeniedInSandbox).toBe(true);
       expect(fs.existsSync(path.join(canonicalWorkspaceDir, 'hacked.txt'))).toBe(false);
       expect(observedSparqlRows).toBeGreaterThanOrEqual(2);
+
+      // Verify `xpod rdf sparql --schema` inside the OS sandbox returned BOTH @undefineds.co/models built-in
+      // tables AND the live-discovered user custom table (ReleaseItem + milestone + owner), and querying it worked!
+      expect(observedSchemaOutput).toContain('udfs:Task');
+      expect(observedSchemaOutput).toContain('Discovered User/Custom Tables');
+      expect(observedSchemaOutput).toContain('ReleaseItem');
+      expect(observedSchemaOutput).toContain('https://example.org/ns#milestone');
+      expect(observedSchemaOutput).toContain('https://example.org/ns#owner');
+      expect(observedCustomRows).toEqual([
+        {
+          item: `${POD_URL}.data/custom-crm/items.ttl#rel-2026`,
+          milestone: 'M3-CLI-Convergence',
+          owner: 'alice',
+        },
+      ]);
 
       // Verify SuperAgent had read/grep/find/ls/bash, NO write/edit, and ZERO orchestration customTools!
       const superAgentRequests = capturedRequests.filter((r) => !r.toolNames.includes('write'));

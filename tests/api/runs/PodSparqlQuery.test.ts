@@ -29,7 +29,7 @@ describe('PodSparqlQuery', () => {
       expect(summary.defaultScope).toBe(DEFAULT_POD_SPARQL_SCOPE);
       expect(summary.defaultLimit).toBe(DEFAULT_POD_SPARQL_LIMIT);
       expect(summary.maxLimit).toBe(MAX_POD_SPARQL_LIMIT);
-      expect(summary.allowedScopeRoots).toEqual(['.data', 'agents']);
+      expect(summary.forbiddenScopeRoots).toEqual(['settings', '.internal', '.well-known', 'profile']);
       expect(summary.prefixes.udfs).toBe('https://undefineds.co/ns#');
       expect(summary.prefixes.dcterms).toBe('http://purl.org/dc/terms/');
 
@@ -76,39 +76,58 @@ describe('PodSparqlQuery', () => {
   });
 
   describe('normalizePodSparqlScope', () => {
-    it('defaults to .data/ and allows .data/* and agents/*', () => {
+    it('defaults to .data/ and allows arbitrary non-sensitive user containers', () => {
       expect(normalizePodSparqlScope(undefined)).toBe('.data/');
       expect(normalizePodSparqlScope('.data')).toBe('.data/');
       expect(normalizePodSparqlScope('.data/')).toBe('.data/');
       expect(normalizePodSparqlScope('.data/task')).toBe('.data/task/');
       expect(normalizePodSparqlScope('.data/task/')).toBe('.data/task/');
+      expect(normalizePodSparqlScope('.data/custom-crm/')).toBe('.data/custom-crm/');
       expect(normalizePodSparqlScope('agents')).toBe('agents/');
       expect(normalizePodSparqlScope('agents/superagent/')).toBe('agents/superagent/');
+      expect(normalizePodSparqlScope('notes/')).toBe('notes/');
+      expect(normalizePodSparqlScope('notes')).toBe('notes/');
+      expect(normalizePodSparqlScope('projects/app/')).toBe('projects/app/');
+      expect(normalizePodSparqlScope('crm/accounts')).toBe('crm/accounts/');
     });
 
     it.each([
       ['empty string', ''],
       ['whitespace only', '   '],
       ['pod root slash', '/'],
+      ['multiple root slashes', '///'],
       ['leading slash .data', '/.data/'],
       ['settings root', 'settings/'],
+      ['settings ai', 'settings/ai/'],
+      ['settings uppercase root', 'SETTINGS/'],
       ['settings credentials', 'settings/credentials.ttl'],
-      ['nested settings segment', '.data/settings/'],
+      ['internal root', '.internal/'],
+      ['internal uppercase root', '.INTERNAL/state'],
+      ['well-known root', '.well-known/'],
+      ['profile root', 'profile/'],
+      ['profile uppercase root', 'PROFILE/card'],
+      ['nested credentials container', 'foo/credentials/'],
       ['nested credentials segment', '.data/credentials.ttl'],
-      ['acl resource', '.data/.acl'],
+      ['segment containing credentials', 'notes/my-credentials/'],
+      ['acl resource in .data', '.data/.acl'],
+      ['acl resource in user container', 'notes/.acl/'],
       ['acp resource', '.data/task/.acp'],
+      ['meta resource', 'notes/.meta/'],
+      ['segment containing .meta', 'projects/item.meta/'],
       ['parent traversal ..', '.data/../settings/'],
       ['dot segment .', '.data/./task/'],
       ['backslash separator', '.data\\settings'],
+      ['control char null', 'notes/\u0000foo'],
+      ['control char newline', 'notes/\nfoo'],
       ['percent-encoded dot %2e', '.data/%2e%2e/settings/'],
       ['percent-encoded slash %2f', '.data%2fsettings'],
       ['percent-encoded backslash %5c', '.data%5csettings'],
+      ['percent-encoded null %00', 'notes/%00foo'],
       ['double-encoded %252e', '.data/%252e%252e/settings'],
       ['URI scheme http', 'http://evil.example/.data/'],
       ['URI scheme file', 'file:///etc/passwd'],
       ['query string', '.data/?foo=bar'],
       ['fragment', '.data/#frag'],
-      ['unknown root', 'private/secrets/'],
     ])('rejects unsafe scope (%s): %s', (_label, badScope) => {
       expect(() => normalizePodSparqlScope(badScope)).toThrow(PodSparqlError);
       try {

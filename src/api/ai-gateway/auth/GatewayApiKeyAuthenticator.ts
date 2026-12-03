@@ -322,10 +322,7 @@ function requiredTaskInvocationPermission(request: IncomingMessage): TaskInvocat
   ) {
     return { scope: 'inference:write' };
   }
-  if (
-    (method === 'GET' && pathname === '/v1/pod/sparql/schema')
-    || (method === 'POST' && pathname === '/v1/pod/sparql')
-  ) {
+  if (method === 'POST' && pathname === '/v1/pod/sparql') {
     return { scope: 'sparql:read' };
   }
   if (method === 'POST' && (pathname === '/api/tasks' || pathname === '/api/reports')) {

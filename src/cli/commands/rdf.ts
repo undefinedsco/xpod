@@ -2,6 +2,15 @@ import type { Argv, CommandModule } from 'yargs';
 import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { podSchema } from '@undefineds.co/models';
 import {
+  buildPodSparqlSchemaSummary,
+  compactPodSparqlUri,
+  DEFAULT_POD_SPARQL_SCOPE,
+  normalizePodSparqlScope,
+  PodSparqlError,
+  type PodSparqlSchemaResource,
+  type PodSparqlSchemaSummary,
+} from '../../api/runs/PodSparqlQuery';
+import {
   LocalSolidFS,
   RdfIndexSolidFsSyncer,
   type RdfIndexSolidFsRebuildResult,
@@ -94,7 +103,14 @@ function rdfOptions<T>(yargs: Argv): Argv<T> {
 }
 
 export function readInlineOrFile(value: string): string {
-  return existsSync(value) ? readFileSync(value, 'utf-8') : value;
+  if (value.includes('\n') || value.includes('\0')) {
+    return value;
+  }
+  try {
+    return existsSync(value) ? readFileSync(value, 'utf-8') : value;
+  } catch {
+    return value;
+  }
 }
 
 export function documentResourceInput(input: string): string {
@@ -366,19 +382,300 @@ const textRebuildCommand: CommandModule<object, RdfTextRebuildArgs> = {
   },
 };
 
+const RDF_TYPE_URI = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
+const IGNORED_STORAGE_CLASS_URIS = new Set<string>([
+  'http://www.w3.org/ns/ldp#Container',
+  'http://www.w3.org/ns/ldp#BasicContainer',
+  'http://www.w3.org/ns/ldp#DirectContainer',
+  'http://www.w3.org/ns/ldp#IndirectContainer',
+  'http://www.w3.org/ns/ldp#Resource',
+  'http://www.w3.org/ns/ldp#RDFSource',
+  'http://www.w3.org/ns/ldp#NonRDFSource',
+  'http://www.w3.org/ns/posix/stat#Directory',
+  'http://www.w3.org/ns/posix/stat#File',
+]);
+
+export interface DiscoveredSparqlPredicate {
+  predicate: string;
+  curie?: string;
+}
+
+export interface DiscoveredCustomSparqlResource {
+  name: string;
+  classUri: string;
+  classCurie?: string;
+  scope: string;
+  predicates: DiscoveredSparqlPredicate[];
+}
+
+export interface BuiltInSparqlResourceWithExtensions extends PodSparqlSchemaResource {
+  extraPredicates?: DiscoveredSparqlPredicate[];
+}
+
+export interface PodSparqlLiveSchemaSummary extends Omit<PodSparqlSchemaSummary, 'resources'> {
+  scope: string;
+  resources: BuiltInSparqlResourceWithExtensions[];
+  customResources: DiscoveredCustomSparqlResource[];
+  liveIntrospection: {
+    scope: string;
+    succeeded: boolean;
+    discoveredClassCount: number;
+    customClassCount: number;
+    truncated: boolean;
+    error?: string;
+  };
+  liveIntrospectionError?: string;
+}
+
+interface LiveSparqlSelectResponse {
+  ok?: boolean;
+  scope?: string;
+  rowCount?: number;
+  truncated?: boolean;
+  rows?: Array<Record<string, string>>;
+}
+
+function deriveLocalClassName(classUri: string): string {
+  const hashIndex = classUri.lastIndexOf('#');
+  if (hashIndex >= 0 && hashIndex + 1 < classUri.length) {
+    return classUri.slice(hashIndex + 1);
+  }
+  const trimmed = classUri.replace(/\/+$/u, '');
+  const slashIndex = trimmed.lastIndexOf('/');
+  if (slashIndex >= 0 && slashIndex + 1 < trimmed.length) {
+    return trimmed.slice(slashIndex + 1);
+  }
+  return classUri;
+}
+
+function collectTypePredicates(
+  rows: Array<Record<string, string>>,
+  byClass: Map<string, Set<string>>,
+): void {
+  for (const row of rows) {
+    const typeUri = typeof row.type === 'string' ? row.type.trim() : '';
+    if (!typeUri) {
+      continue;
+    }
+    let predicates = byClass.get(typeUri);
+    if (!predicates) {
+      predicates = new Set<string>();
+      byClass.set(typeUri, predicates);
+    }
+    const predUri = typeof row.p === 'string' ? row.p.trim() : '';
+    if (predUri && predUri !== RDF_TYPE_URI) {
+      predicates.add(predUri);
+    }
+  }
+}
+
+export function formatLivePodSparqlSchemaAsText(summary: PodSparqlLiveSchemaSummary): string {
+  const lines: string[] = [
+    'Xpod Read-Only Pod SPARQL Schema',
+    `Introspected scope: ${summary.scope} | Default scope: ${summary.defaultScope} | Forbidden roots: ${summary.forbiddenScopeRoots.map((root) => `${root}/`).join(', ')}`,
+    `Default LIMIT: ${summary.defaultLimit} | Max LIMIT: ${summary.maxLimit}`,
+    '',
+    'Prefixes:',
+    ...Object.entries(summary.prefixes).map(([prefix, iri]) => `  PREFIX ${prefix}: <${iri}>`),
+    '',
+    'Notes:',
+    ...summary.notes.map((note) => `  - ${note}`),
+    '',
+    'Built-in Resources (@undefineds.co/models):',
+  ];
+
+  for (const resource of summary.resources) {
+    lines.push(`- ${resource.name}: ${resource.classCurie ?? `<${resource.classUri}>`} (${resource.containerPath})`);
+    for (const pred of resource.predicates) {
+      const token = pred.curie ?? `<${pred.predicate}>`;
+      const suffix = pred.notes ? ` -- ${pred.notes}` : '';
+      lines.push(`    ${pred.field}: ${token} (${pred.dataType}${pred.isLink ? ', link' : ''})${suffix}`);
+    }
+    if (resource.extraPredicates && resource.extraPredicates.length > 0) {
+      for (const extra of resource.extraPredicates) {
+        const token = extra.curie ?? `<${extra.predicate}>`;
+        lines.push(`    [custom]: ${token} (discovered in Pod)`);
+      }
+    }
+  }
+
+  lines.push('', `Discovered User/Custom Tables (live introspection, scope: ${summary.scope}):`);
+  if (!summary.liveIntrospection.succeeded) {
+    lines.push(`  Live introspection unavailable (liveIntrospectionError): ${summary.liveIntrospectionError ?? 'unknown error'}`);
+  } else if (summary.customResources.length === 0) {
+    lines.push(`  (none discovered in scope "${summary.scope}")`);
+  } else {
+    for (const custom of summary.customResources) {
+      lines.push(`- ${custom.name}: ${custom.classCurie ?? `<${custom.classUri}>`} (scope: ${custom.scope})`);
+      if (custom.predicates.length === 0) {
+        lines.push('    (no additional predicates discovered)');
+      } else {
+        for (const pred of custom.predicates) {
+          lines.push(`    ${pred.curie ?? `<${pred.predicate}>`}`);
+        }
+      }
+    }
+  }
+
+  lines.push('', 'Examples:');
+  for (const example of summary.examples) {
+    lines.push(`# ${example.title} (scope: ${example.scope})`);
+    lines.push(example.query, '');
+  }
+
+  return lines.join('\n').trimEnd() + '\n';
+}
+
+async function buildLivePodSparqlSchema(
+  rawScope: string | undefined,
+  clientOptions: ResolveGatewayClientOptions,
+): Promise<PodSparqlLiveSchemaSummary> {
+  const baseSummary = buildPodSparqlSchemaSummary();
+  let scope = DEFAULT_POD_SPARQL_SCOPE;
+  if (rawScope !== undefined) {
+    try {
+      scope = normalizePodSparqlScope(rawScope);
+    } catch (error) {
+      if (error instanceof PodSparqlError) {
+        throw new CliCommandError(error.code, error.message, 2);
+      }
+      throw error;
+    }
+  }
+
+  const usedPrefixes = new Map<string, string>(Object.entries(baseSummary.prefixes));
+  const byClass = new Map<string, Set<string>>();
+  let succeeded = false;
+  let truncated = false;
+  let liveIntrospectionError: string | undefined;
+
+  try {
+    const client = await resolveGatewayClient(clientOptions);
+    const primaryQuery = [
+      'SELECT DISTINCT ?type ?p WHERE {',
+      '  ?s a ?type ;',
+      '     ?p ?o .',
+      '} LIMIT 100',
+    ].join('\n');
+
+    const { data: primary } = await callGatewayApi<LiveSparqlSelectResponse>(client, {
+      method: 'POST',
+      path: '/v1/pod/sparql',
+      body: { scope, query: primaryQuery },
+    });
+
+    if (Array.isArray(primary?.rows)) {
+      collectTypePredicates(primary.rows, byClass);
+    }
+    truncated = Boolean(primary?.truncated);
+
+    // If a busy Pod hit LIMIT 100 on built-in classes, run one follow-up query excluding
+    // built-in model classes so user/Applet custom tables are never crowded out.
+    if (truncated) {
+      const builtInIris = baseSummary.resources
+        .map((resource) => resource.classUri)
+        .filter((uri) => uri.length > 0 && !/[<>\\s]/u.test(uri));
+      if (builtInIris.length > 0) {
+        const customOnlyQuery = [
+          'SELECT DISTINCT ?type ?p WHERE {',
+          '  ?s a ?type ;',
+          '     ?p ?o .',
+          `  FILTER(?type NOT IN (${builtInIris.map((uri) => `<${uri}>`).join(', ')}))`,
+          '} LIMIT 100',
+        ].join('\n');
+        const { data: followUp } = await callGatewayApi<LiveSparqlSelectResponse>(client, {
+          method: 'POST',
+          path: '/v1/pod/sparql',
+          body: { scope, query: customOnlyQuery },
+        });
+        if (Array.isArray(followUp?.rows)) {
+          collectTypePredicates(followUp.rows, byClass);
+        }
+        truncated = Boolean(followUp?.truncated);
+      }
+    }
+
+    succeeded = true;
+  } catch (error) {
+    liveIntrospectionError = error instanceof Error ? error.message : String(error);
+  }
+
+  const builtInByClassUri = new Map<string, PodSparqlSchemaResource>();
+  for (const resource of baseSummary.resources) {
+    builtInByClassUri.set(resource.classUri, resource);
+  }
+
+  const resources: BuiltInSparqlResourceWithExtensions[] = baseSummary.resources.map((resource) => {
+    const livePreds = byClass.get(resource.classUri);
+    if (!livePreds || livePreds.size === 0) {
+      return { ...resource };
+    }
+    const knownPreds = new Set(resource.predicates.map((p) => p.predicate));
+    const extraPredicates: DiscoveredSparqlPredicate[] = Array.from(livePreds)
+      .filter((predUri) => !knownPreds.has(predUri))
+      .sort()
+      .map((predUri) => {
+        const curie = compactPodSparqlUri(predUri, usedPrefixes);
+        return { predicate: predUri, ...(curie ? { curie } : {}) };
+      });
+    return extraPredicates.length > 0
+      ? { ...resource, extraPredicates }
+      : { ...resource };
+  });
+
+  const customResources: DiscoveredCustomSparqlResource[] = [];
+  for (const [classUri, predSet] of Array.from(byClass.entries()).sort(([a], [b]) => a.localeCompare(b))) {
+    if (builtInByClassUri.has(classUri) || IGNORED_STORAGE_CLASS_URIS.has(classUri)) {
+      continue;
+    }
+    const classCurie = compactPodSparqlUri(classUri, usedPrefixes);
+    const predicates: DiscoveredSparqlPredicate[] = Array.from(predSet)
+      .sort()
+      .map((predUri) => {
+        const curie = compactPodSparqlUri(predUri, usedPrefixes);
+        return { predicate: predUri, ...(curie ? { curie } : {}) };
+      });
+    customResources.push({
+      name: deriveLocalClassName(classUri),
+      classUri,
+      ...(classCurie ? { classCurie } : {}),
+      scope,
+      predicates,
+    });
+  }
+
+  const prefixes: Record<string, string> = {};
+  for (const [prefix, namespace] of usedPrefixes) {
+    prefixes[prefix] = namespace;
+  }
+
+  return {
+    ...baseSummary,
+    scope,
+    prefixes,
+    resources,
+    customResources,
+    liveIntrospection: {
+      scope,
+      succeeded,
+      discoveredClassCount: byClass.size,
+      customClassCount: customResources.length,
+      truncated,
+      ...(liveIntrospectionError ? { error: liveIntrospectionError } : {}),
+    },
+    ...(liveIntrospectionError ? { liveIntrospectionError } : {}),
+  };
+}
+
 export async function executeRdfSparqlCommand(
   input: RdfSparqlClientInput,
   clientOptions: ResolveGatewayClientOptions = {},
 ): Promise<unknown> {
-  const client = await resolveGatewayClient(clientOptions);
   if (input.schema) {
-    const { data, rawText } = await callGatewayApi(client, {
-      method: 'GET',
-      path: '/v1/pod/sparql/schema',
-      accept: input.asText ? 'text/plain' : 'application/json',
-    });
-    return input.asText ? rawText : data;
+    const summary = await buildLivePodSparqlSchema(input.scope, clientOptions);
+    return input.asText ? formatLivePodSparqlSchemaAsText(summary) : summary;
   }
+  const client = await resolveGatewayClient(clientOptions);
   const rawQuery = input.query?.trim();
   if (!rawQuery) {
     throw new CliCommandError('invalid_argument', 'Provide a SPARQL query or pass --schema', 2);
@@ -397,7 +694,7 @@ export async function executeRdfSparqlCommand(
 
 const sparqlCommand: CommandModule<object, RdfSparqlArgs> = {
   command: 'sparql [query]',
-  describe: 'Run a read-only Pod SPARQL query via POST /v1/pod/sparql (or --schema for GET /v1/pod/sparql/schema)',
+  describe: 'Run a read-only Pod SPARQL query via POST /v1/pod/sparql (or --schema to inspect built-in models + live user tables)',
   builder: (yargs) =>
     rdfOptions<RdfSparqlArgs>(yargs)
       .positional('query', {
@@ -407,12 +704,12 @@ const sparqlCommand: CommandModule<object, RdfSparqlArgs> = {
       .option('scope', {
         type: 'string',
         default: '.data/',
-        description: 'Pod-relative subgraph scope (must be under .data/ or agents/)',
+        description: 'Pod-relative non-sensitive container scope (e.g. .data/, notes/, projects/)',
       })
       .option('schema', {
         type: 'boolean',
         default: false,
-        description: 'Fetch the reflected Pod SPARQL vocabulary from GET /v1/pod/sparql/schema',
+        description: 'Reflect @undefineds.co/models built-in vocabulary and introspect live user/custom tables via POST /v1/pod/sparql',
       })
       .check((argv) => {
         if (!argv.schema && (!argv.query || !argv.query.trim())) {

@@ -347,7 +347,6 @@ describe('GatewayApiKeyAuthenticator', () => {
     for (const [method, url] of [
       ['GET', '/v1/models'],
       ['POST', '/v1/chat/completions'],
-      ['GET', '/v1/pod/sparql/schema'],
       ['POST', '/v1/pod/sparql'],
       ['POST', '/api/tasks'],
       ['POST', '/api/tasks/index.ttl%23task_2/cancel'],
@@ -368,6 +367,7 @@ describe('GatewayApiKeyAuthenticator', () => {
       });
     }
     for (const [method, url] of [
+      ['GET', '/v1/pod/sparql/schema'],
       ['POST', '/v1/chatkit'],
       ['GET', '/api/tasks'],
       ['PATCH', '/api/tasks'],

@@ -4,7 +4,7 @@
  * Uses macOS sandbox-exec with Seatbelt profiles for process isolation.
  */
 import { spawn, execSync } from 'child_process';
-import { existsSync, realpathSync, writeFileSync, unlinkSync } from 'fs';
+import { existsSync, realpathSync, statSync, writeFileSync, unlinkSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 import { randomUUID } from 'crypto';
@@ -141,12 +141,25 @@ export class MacOSSandbox implements Sandbox {
       rules.push('(deny network*)');
     }
 
-    // Additional read-only paths (already readable by default)
-    if (config.readonlyPaths) {
+    // Additional read-only paths (already readable by default; deny writes if inside writable temp dirs)
+    if (config.readonlyPaths && config.readonlyPaths.length > 0) {
       rules.push('');
-      rules.push('; Additional read-only paths (already allowed by default)');
+      rules.push('; Additional read-only paths');
+      const seenReadOnly = new Set<string>();
       for (const p of config.readonlyPaths) {
+        if (!p || typeof p !== 'string') {
+          continue;
+        }
         rules.push(`; readonly: ${p.replace(/[\r\n\0]/gu, '')}`);
+        if (isPathUnderTempDir(p, tmpDir) && !isLikelySocketPath(p)) {
+          for (const variant of expandMacOSPathVariants(p)) {
+            if (seenReadOnly.has(variant)) {
+              continue;
+            }
+            seenReadOnly.add(variant);
+            rules.push(`(deny file-write* (subpath "${escapeSeatbeltPath(variant)}"))`);
+          }
+        }
       }
     }
 
@@ -177,6 +190,43 @@ function addMacOSPathVariants(targetPath: string, variants: Set<string>): void {
   } else if (normalized === '/private/var' || normalized.startsWith('/private/var/')) {
     variants.add(normalized.slice('/private'.length));
   }
+}
+
+function isPathUnderTempDir(rawPath: string, tmpDir: string): boolean {
+  if (/[\0\r\n]/u.test(rawPath)) {
+    return false;
+  }
+  const pathVariants = expandMacOSPathVariants(rawPath);
+  const tempRoots = new Set<string>([
+    '/tmp',
+    '/private/tmp',
+    '/var/folders',
+    '/private/var/folders',
+    ...expandMacOSPathVariants(tmpDir),
+  ]);
+  for (const variant of pathVariants) {
+    for (const root of tempRoots) {
+      if (variant === root || variant.startsWith(`${root}/`)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isLikelySocketPath(rawPath: string): boolean {
+  if (rawPath.endsWith('.sock')) {
+    return true;
+  }
+  try {
+    if (typeof existsSync === 'function' && existsSync(rawPath) && typeof statSync === 'function') {
+      const stats = statSync(rawPath);
+      return typeof stats.isSocket === 'function' && stats.isSocket();
+    }
+  } catch {
+    // Ignore stat errors; enforce read-only by default.
+  }
+  return false;
 }
 
 function expandMacOSPathVariants(rawPath: string): string[] {

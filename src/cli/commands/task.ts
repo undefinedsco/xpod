@@ -22,7 +22,9 @@ interface TaskDispatchArgs extends TaskBaseArgs {
   workspace?: string;
   model?: string;
   runner?: string;
+  'notify-on-finish'?: boolean;
   notify?: boolean;
+  'wait-for-completion'?: boolean;
 }
 
 interface TaskCancelArgs extends TaskBaseArgs {
@@ -43,6 +45,7 @@ export interface TaskDispatchClientInput {
   model?: string;
   runner?: string;
   notifyOnFinish?: boolean;
+  waitForCompletion?: boolean;
 }
 
 export interface TaskCancelClientInput {
@@ -92,6 +95,7 @@ export async function executeTaskDispatchCommand(
     ...(input.model ? { model: input.model } : {}),
     ...(input.runner ? { runner: input.runner } : {}),
     ...(input.notifyOnFinish !== undefined ? { notifyOnFinish: input.notifyOnFinish } : {}),
+    ...(input.waitForCompletion !== undefined ? { waitForCompletion: input.waitForCompletion } : {}),
   };
   const { data } = await callGatewayApi<Record<string, unknown>>(client, {
     method: 'POST',
@@ -168,10 +172,15 @@ const dispatchCommand: CommandModule<object, TaskDispatchArgs> = {
         type: 'string',
         description: 'Optional runner binding (e.g. pi:pi)',
       })
-      .option('notify', {
+      .option('notify-on-finish', {
+        alias: 'notify',
         type: 'boolean',
         default: true,
-        description: 'Wake caller on finish (use --no-notify to disable)',
+        description: 'Wake caller on finish (use --no-notify-on-finish or --no-notify to disable)',
+      })
+      .option('wait-for-completion', {
+        type: 'boolean',
+        description: 'Wait for worker completion before returning (use --no-wait-for-completion to dispatch asynchronously)',
       }),
   handler: async (argv) => {
     try {
@@ -186,7 +195,10 @@ const dispatchCommand: CommandModule<object, TaskDispatchArgs> = {
         workspace: argv.workspace,
         model: argv.model,
         runner: argv.runner,
-        notifyOnFinish: argv.notify,
+        notifyOnFinish: argv['notify-on-finish'] ?? argv.notify,
+        ...(typeof argv['wait-for-completion'] === 'boolean'
+          ? { waitForCompletion: argv['wait-for-completion'] }
+          : {}),
       }, { url: argv.url });
       if (argv.json) {
         writeJsonResult(result, 'task_dispatch');

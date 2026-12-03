@@ -163,6 +163,13 @@ type WarmRuntime = {
   tools: PiTool[];
 };
 
+export interface XpodCliShim {
+  binDir: string;
+  shimPath: string;
+  execPath: string;
+  cliEntry?: string;
+}
+
 /**
  * Request-scoped adapter around pi's AgentSession primitives.
  *
@@ -172,6 +179,7 @@ type WarmRuntime = {
  */
 export class PiAgentRuntimeDriver implements RunExecutionBackend {
   private static sdkPromise?: Promise<PiSdk>;
+  private static cachedCliShims = new Map<string, XpodCliShim>();
 
   private readonly logger = getLoggerFor(this);
 
@@ -518,14 +526,15 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     const role = this.resolveAgentRole(input.config);
     const isSuperAgent = role === 'superagent';
     const isReadOnlyPlan = this.resolveEffectivePermissionMode(input.config) === 'plan';
+    const cliShim = this.ensureXpodCliShim();
 
     const child = SandboxFactory.launch({
       workdir,
       command: process.execPath,
       args: [this.resolveWorkerPath()],
-      env: this.workerEnv(input, role),
+      env: this.workerEnv(input, role, cliShim?.binDir),
       isolateNetwork: false,
-      readonlyPaths: this.workerReadonlyPaths(),
+      readonlyPaths: this.workerReadonlyPaths(cliShim),
       ...(isReadOnlyPlan ? { readOnlyWorkdir: true } : {}),
       ...(isSuperAgent ? { denyReadPaths: this.superAgentDenyReadPaths(workdir) } : {}),
     });
@@ -1267,7 +1276,50 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     return path.join(__dirname, `PiAgentRuntimeWorker${path.extname(__filename)}`);
   }
 
-  private workerReadonlyPaths(): string[] {
+  private ensureXpodCliShim(): XpodCliShim | undefined {
+    const resolved = resolveXpodCliShimTarget(this.resolveWorkerPath());
+    if (!resolved) {
+      return undefined;
+    }
+    const script = [
+      '#!/bin/sh',
+      `exec ${[resolved.execPath, ...resolved.execArgs].map(quotePosixShellArg).join(' ')} "$@"`,
+      '',
+    ].join('\n');
+    const cacheKey = script;
+    const cached = PiAgentRuntimeDriver.cachedCliShims.get(cacheKey);
+    if (cached && isValidCliShimFile(cached.shimPath, script)) {
+      return cached;
+    }
+
+    const hash = crypto.createHash('sha256').update(script).digest('hex').slice(0, 16);
+    const binDir = path.join(os.tmpdir(), `xpod-cli-shim-${hash}`);
+    const shimPath = path.join(binDir, 'xpod');
+
+    fs.mkdirSync(binDir, { recursive: true, mode: 0o755 });
+    const dirStat = fs.lstatSync(binDir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+      throw new Error(`Refusing to write xpod CLI shim into non-directory path: ${binDir}`);
+    }
+
+    if (!isValidCliShimFile(shimPath, script)) {
+      const tempPath = path.join(binDir, `.xpod.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+      fs.writeFileSync(tempPath, script, { encoding: 'utf8', mode: 0o755 });
+      fs.chmodSync(tempPath, 0o755);
+      fs.renameSync(tempPath, shimPath);
+    }
+
+    const shim: XpodCliShim = {
+      binDir,
+      shimPath,
+      execPath: resolved.execPath,
+      ...(resolved.cliEntry ? { cliEntry: resolved.cliEntry } : {}),
+    };
+    PiAgentRuntimeDriver.cachedCliShims.set(cacheKey, shim);
+    return shim;
+  }
+
+  private workerReadonlyPaths(cliShim?: XpodCliShim): string[] {
     const paths = [
       path.join(PACKAGE_ROOT, path.extname(this.resolveWorkerPath()) === '.ts' ? 'src' : 'dist'),
       path.join(PACKAGE_ROOT, 'node_modules'),
@@ -1283,6 +1335,26 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       }
     }
     if (this.options.gatewayTransport?.socketPath) paths.push(this.options.gatewayTransport.socketPath);
+    if (cliShim) {
+      if (!paths.includes(cliShim.binDir)) {
+        paths.push(cliShim.binDir);
+      }
+      if (cliShim.cliEntry) {
+        const srcRoot = path.join(PACKAGE_ROOT, 'src');
+        const distRoot = path.join(PACKAGE_ROOT, 'dist');
+        const cliRoot = cliShim.cliEntry.startsWith(`${srcRoot}${path.sep}`)
+          ? srcRoot
+          : cliShim.cliEntry.startsWith(`${distRoot}${path.sep}`)
+            ? distRoot
+            : cliShim.cliEntry;
+        if (!paths.includes(cliRoot)) {
+          paths.push(cliRoot);
+        }
+      }
+      if (cliShim.execPath && !isStandardSystemBinaryPath(cliShim.execPath) && !paths.includes(cliShim.execPath)) {
+        paths.push(cliShim.execPath);
+      }
+    }
     return paths;
   }
 
@@ -1308,8 +1380,12 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     });
   }
 
-  private workerEnv(input?: RunExecutionInput, role?: AgentRole): Record<string, string> {
+  private workerEnv(input?: RunExecutionInput, role?: AgentRole, cliBinDir?: string): Record<string, string> {
     const env = buildSandboxedWorkerEnv(process.env);
+    if (cliBinDir) {
+      const currentParts = (env.PATH ?? '').split(path.delimiter).filter(Boolean);
+      env.PATH = [cliBinDir, ...currentParts.filter((entry) => entry !== cliBinDir)].join(path.delimiter);
+    }
     if (role === 'superagent' && input) {
       const gatewayUrl = deriveGatewayOriginBaseUrl(input.config.aiConnection?.baseUrl);
       if (gatewayUrl) {
@@ -1460,6 +1536,105 @@ function summarizeRedactedToolArgs(toolName: string, args: Record<string, unknow
     return redactSensitiveToolText(args.path);
   }
   return undefined;
+}
+
+function quotePosixShellArg(value: string): string {
+  if (/[\0\r\n]/u.test(value)) {
+    throw new Error(`Unsafe shell path containing control characters: ${JSON.stringify(value)}`);
+  }
+  return `'${value.replace(/'/gu, "'\\''")}'`;
+}
+
+function isStandardSystemBinaryPath(targetPath: string): boolean {
+  const resolved = path.resolve(targetPath);
+  return ['/usr/', '/bin/', '/sbin/', '/lib/', '/lib64/'].some((prefix) => resolved.startsWith(prefix));
+}
+
+function findExecutableOnPath(binaryName: string): string | undefined {
+  const pathEnv = process.env.PATH ?? '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    const trimmed = dir.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const candidate = path.join(trimmed, binaryName);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // Try next PATH entry.
+    }
+  }
+  return undefined;
+}
+
+function resolveXpodCliShimTarget(
+  workerPath: string,
+): { execPath: string; execArgs: string[]; cliEntry?: string } | undefined {
+  const isSingleBinary = process.env.XPOD_BUN_SINGLE_RUNTIME === '1'
+    || /^xpod(?:\.exe)?$/iu.test(path.basename(process.execPath));
+  if (isSingleBinary) {
+    return { execPath: process.execPath, execArgs: [] };
+  }
+
+  const srcEntry = path.join(PACKAGE_ROOT, 'src', 'cli', 'index.ts');
+  const distEntry = path.join(PACKAGE_ROOT, 'dist', 'cli', 'index.js');
+  const workerIsTs = path.extname(workerPath) === '.ts';
+  const currentIsBun = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined'
+    || /^bun(?:\.exe)?$/iu.test(path.basename(process.execPath));
+
+  if (currentIsBun) {
+    const cliEntry = workerIsTs && fs.existsSync(srcEntry)
+      ? srcEntry
+      : fs.existsSync(distEntry)
+        ? distEntry
+        : fs.existsSync(srcEntry)
+          ? srcEntry
+          : undefined;
+    if (!cliEntry) {
+      return undefined;
+    }
+    return {
+      execPath: process.execPath,
+      execArgs: ['--no-env-file', cliEntry],
+      cliEntry,
+    };
+  }
+
+  if (fs.existsSync(distEntry)) {
+    return {
+      execPath: process.execPath,
+      execArgs: [distEntry],
+      cliEntry: distEntry,
+    };
+  }
+
+  if (fs.existsSync(srcEntry)) {
+    const bunPath = findExecutableOnPath('bun');
+    if (bunPath) {
+      return {
+        execPath: bunPath,
+        execArgs: ['--no-env-file', srcEntry],
+        cliEntry: srcEntry,
+      };
+    }
+  }
+
+  return undefined;
+}
+
+function isValidCliShimFile(shimPath: string, expectedContent: string): boolean {
+  try {
+    const stat = fs.lstatSync(shimPath);
+    if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o111) === 0) {
+      return false;
+    }
+    return fs.readFileSync(shimPath, 'utf8') === expectedContent;
+  } catch {
+    return false;
+  }
 }
 
 function deriveGatewayOriginBaseUrl(baseUrl: string | undefined): string | undefined {

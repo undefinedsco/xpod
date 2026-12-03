@@ -20,9 +20,7 @@ import {
   type CausalChain,
 } from '../runs/CausalChain';
 import {
-  buildPodSparqlSchemaSummary,
   executeReadOnlyPodSparql,
-  formatPodSparqlSchemaAsText,
   PodSparqlError,
 } from '../runs/PodSparqlQuery';
 import type { SuperAgentHost } from '../runs/SuperAgentHost';
@@ -54,38 +52,18 @@ export interface PodSparqlAndReportHandlerOptions extends AgentTaskControlOption
 /**
  * Registers the thin standard resource routes shared across human sessions and
  * scoped agent invocation tokens (`xpod_inv_v1`):
- * - GET  /v1/pod/sparql/schema
  * - POST /v1/pod/sparql
  * - POST /api/reports
  *
  * Task dispatch (`POST /api/tasks`) and cancellation (`POST /api/tasks/:taskId/cancel`)
  * are hosted on the canonical task routes in `TaskHandler.ts` using the exported helpers below.
+ * Schema discovery lives in the `xpod rdf sparql --schema` CLI (local `@undefineds.co/models`
+ * reflection + live `POST /v1/pod/sparql` introspection).
  */
 export function registerPodSparqlAndReportRoutes(
   server: ApiServer,
   options: PodSparqlAndReportHandlerOptions,
 ): void {
-  server.get('/v1/pod/sparql/schema', async (request, response) => {
-    const auth = requireSparqlReadAuth(request, response);
-    if (!auth) {
-      return;
-    }
-    const summary = buildPodSparqlSchemaSummary();
-    logger.info(`[SuperAgentControlPlane] ${JSON.stringify({
-      route: 'GET /v1/pod/sparql/schema',
-      actorRole: auth.actor?.agentRole,
-      actorId: auth.actor?.agentId,
-    })}`);
-    const accept = typeof request.headers.accept === 'string' ? request.headers.accept : '';
-    if (accept.includes('text/plain') && !accept.includes('application/json')) {
-      response.statusCode = 200;
-      response.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      response.end(formatPodSparqlSchemaAsText(summary));
-      return;
-    }
-    sendJson(response, 200, summary);
-  });
-
   server.post('/v1/pod/sparql', async (request, response) => {
     const auth = requireSparqlReadAuth(request, response);
     if (!auth) {

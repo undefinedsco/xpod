@@ -218,6 +218,20 @@ describe('Sandbox', () => {
       expect(profile).toContain('(deny file-read* (subpath "/Users/alice/.ssh-link"))');
       expect(profile).toContain('(deny file-read* (subpath "/Volumes/Secrets/real-ssh"))');
     });
+
+    it('should deny writes to readonlyPaths residing inside temp directories while skipping Unix sockets', () => {
+      const sandbox = new MacOSSandbox();
+      sandbox.launch({
+        ...defaultConfig,
+        readonlyPaths: ['/tmp/xpod-cli-shim-abc123', '/tmp/xpod-gateway.sock'],
+      });
+
+      const writeCall = (writeFileSync as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
+      const profile = String(writeCall[1]);
+      expect(profile).toContain('(deny file-write* (subpath "/tmp/xpod-cli-shim-abc123"))');
+      expect(profile).toContain('(deny file-write* (subpath "/private/tmp/xpod-cli-shim-abc123"))');
+      expect(profile).not.toContain('(deny file-write* (subpath "/tmp/xpod-gateway.sock"))');
+    });
   });
 
   describe('SandboxFactory', () => {
