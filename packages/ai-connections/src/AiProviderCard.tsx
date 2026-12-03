@@ -7,7 +7,7 @@ import {
   EmptyState,
   TooltipProvider,
 } from '@undefineds.co/shared-ui'
-import { getProviderAvatar, getProviderAvatarBackground } from './provider-visuals'
+import { getProviderAvatar, getProviderAvatarBackground, getProviderMark } from './provider-visuals'
 import type {
   AiConnectAttempt,
   AiGatewayModel,
@@ -186,11 +186,11 @@ export function AiProviderCard({
       <div className="space-y-8">
         <AiProviderHeader
           name={definition.name}
-          mark={providerMark(definition.id)}
+          mark={getProviderMark(definition.id)}
           avatar={getProviderAvatar(definition.id)}
           avatarBackground={getProviderAvatarBackground(definition.id)}
           infoLabel="提供商说明"
-          infoLines={[definition.description, '连接凭据保存在当前 Pod，由 Pod 权限保护。']}
+          infoLines={[...(definition.description ? [definition.description] : []), '连接凭据保存在当前 Pod，由 Pod 权限保护。']}
           link={{ href: definition.homeUrl, label: '访问官网' }}
           links={workbench ? [{ href: workbench, label: '打开工作台' }] : []}
           badge={(
@@ -362,19 +362,6 @@ export function AiProviderCard({
       </div>
     </TooltipProvider>
   )
-}
-
-function providerMark(provider: AiProviderDefinition['id']): string {
-  switch (provider) {
-    case 'openai': return 'OA'
-    case 'anthropic': return 'A'
-    case 'kimi': return 'K'
-    case 'bailian': return '百'
-    case 'deepseek': return 'DS'
-    case 'zhipu': return '智'
-    case 'ollama': return 'O'
-    case 'custom': return 'C'
-  }
 }
 
 function modelSelectionId(model: AiGatewayModel): string {

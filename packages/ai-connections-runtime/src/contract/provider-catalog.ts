@@ -5,21 +5,22 @@ import type {
   AiProviderOffering,
 } from './ai-connections-client'
 import { AI_CONNECTIONS_PROVIDERS } from './client/types'
+import { AI_CONNECTIONS_PROVIDER_DIRECTORY } from './provider-directory'
 
 // Built-in provider and offering catalog. This is the single place that names a
 // provider or an offering; display layers project from it instead of keeping a
 // second copy, which is how the same offering used to appear under two names.
 
-export const PROVIDER_LABELS: Record<AiConnectionsProvider, string> = {
-  openai: 'OpenAI',
-  anthropic: 'Anthropic',
-  kimi: 'Kimi',
+export { AI_CONNECTIONS_PROVIDER_DIRECTORY, providerPresentation } from './provider-directory'
+
+const LOCALIZED_PROVIDER_LABELS: Partial<Record<AiConnectionsProvider, string>> = {
   bailian: '百炼',
-  deepseek: 'DeepSeek',
   zhipu: '智谱 AI',
-  ollama: 'Ollama',
-  custom: 'Custom',
 };
+
+export const PROVIDER_LABELS = Object.fromEntries(
+  AI_CONNECTIONS_PROVIDER_DIRECTORY.map(({ id, name }) => [id, LOCALIZED_PROVIDER_LABELS[id] ?? name]),
+) as Record<AiConnectionsProvider, string>;
 
 export const DEFAULT_PROVIDER_OFFERINGS: AiProviderOffering[] = [
   { id: 'api-platform', label: 'API Platform', kind: 'api-platform', lifecycle: 'active', authModes: ['apiKey'] },

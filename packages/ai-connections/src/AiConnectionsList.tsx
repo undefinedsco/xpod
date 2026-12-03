@@ -1,7 +1,7 @@
 import { useContext, useRef, type KeyboardEvent, type MutableRefObject, type ReactNode } from 'react'
 import { Avatar, AvatarFallback, AvatarImage, InlineNotice, StatusDot, cn } from '@undefineds.co/shared-ui'
 import { WorkspaceLayoutContext } from '@undefineds.co/extension-sdk/react'
-import { XPOD_AVATAR, getProviderAvatar, getProviderAvatarBackground } from './provider-visuals'
+import { XPOD_AVATAR, getProviderAvatar, getProviderAvatarBackground, getProviderMark } from './provider-visuals'
 import { groupCustomConnections } from './custom-provider-groups'
 import type { AiConnectionsController, AiProviderDefinition } from './controller'
 import {
@@ -115,7 +115,7 @@ export function AiConnectionsList({ controller }: { controller: AiConnectionsCon
               >
                 <AvatarImage src={getProviderAvatar(provider.id)} className="object-cover" />
                 <AvatarFallback className="rounded-md bg-muted text-[10px] font-bold uppercase text-muted-foreground">
-                  {providerMark(provider.id)}
+                  {getProviderMark(provider.id)}
                 </AvatarFallback>
               </Avatar>
               <span className={cn('min-w-0 flex-1 truncate text-sm font-medium', selected ? 'text-foreground' : 'text-foreground/80')}>
@@ -244,19 +244,6 @@ function ProviderStateIndicator({
       <span className="text-[11px] font-normal text-muted-foreground">{providerStateLabel(state)}</span>
     </span>
   )
-}
-
-function providerMark(provider: (typeof PROVIDERS)[number]['id']): string {
-  switch (provider) {
-    case 'openai': return 'OA'
-    case 'anthropic': return 'A'
-    case 'kimi': return 'K'
-    case 'bailian': return '百'
-    case 'deepseek': return 'DS'
-    case 'zhipu': return '智'
-    case 'ollama': return 'O'
-    case 'custom': return 'C'
-  }
 }
 
 function providerDisplayName(

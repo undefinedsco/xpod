@@ -1,3 +1,4 @@
+import { AI_CONNECTIONS_PROVIDER_DIRECTORY } from '../provider-directory'
 import type { AIModelClass } from '@undefineds.co/models'
 /**
  * Wire and view types of the AI connections API. No behaviour.
@@ -8,18 +9,10 @@ import type {
   AiConnectionsOAuthCredential,
 } from '@undefineds.co/extension-host-contracts/ai'
 
-export const AI_CONNECTIONS_PROVIDERS = [
-  'openai',
-  'anthropic',
-  'kimi',
-  'bailian',
-  'deepseek',
-  'zhipu',
-  'ollama',
-  'custom',
-] as const
+export const AI_CONNECTIONS_PROVIDERS: readonly AiConnectionsProvider[] =
+  AI_CONNECTIONS_PROVIDER_DIRECTORY.map(({ id }) => id)
 
-export type AiConnectionsProvider = (typeof AI_CONNECTIONS_PROVIDERS)[number]
+export type AiConnectionsProvider = (typeof AI_CONNECTIONS_PROVIDER_DIRECTORY)[number]['id']
 export type AiConnectionsMode =
   | 'browserAssistedApiKey'
   | 'deviceCodeOAuth'

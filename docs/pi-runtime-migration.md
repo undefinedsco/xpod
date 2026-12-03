@@ -42,6 +42,8 @@
 
 OpenAI 兼容的推理供应商通过运行时描述中的 `runtimeProtocol: 'openai-compatible'` 使用通用适配器。特殊上游协议通过服务端组装 `ProviderRuntimeRegistry` 时传入 `additionalAdapters`。每个适配器实现同一推理接口，供应商须先有目录描述。注册时拒绝未知供应商和重复适配器。受控网关测试验证了两条路径的模型列表和 Chat 调用。正式制品仍待复验。[网关注册回归](../tests/api/ai-gateway/AiGatewayService.test.ts)
 
+连接界面从共享目录读取供应商标识、名称和地址，已有说明文字由 applet 提供。隔离测试只在目录增加一条合成供应商声明，通过客户端标识校验、侧栏选中及通用详情页模型显示。未声明的标识仍在客户端被拒绝。 [供应商目录](../packages/ai-connections-runtime/src/contract/provider-directory.ts)
+
 ## 本地执行与恢复
 
 | 路径 | 保存与恢复合同 | 验证入口 |

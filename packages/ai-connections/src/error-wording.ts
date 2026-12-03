@@ -1,3 +1,4 @@
+import { providerPresentation } from './contract/provider-catalog'
 import type { AiConnectionsClient, AiConnectionsProvider } from './contract/ai-connections-client'
 import { AiConnectionsRequestError, aiConnectionsErrorCode } from './contract/ai-connections-client'
 
@@ -241,16 +242,7 @@ function sanitizeProviderResponseMessage(value: string): string | undefined {
 }
 
 function providerLabel(provider: AiConnectionsProvider): string {
-  switch (provider) {
-    case 'openai': return 'OpenAI'
-    case 'anthropic': return 'Anthropic'
-    case 'kimi': return 'Kimi'
-    case 'bailian': return 'Bailian'
-    case 'deepseek': return 'DeepSeek'
-    case 'zhipu': return 'Zhipu'
-    case 'ollama': return 'Ollama'
-    case 'custom': return 'Custom'
-  }
+  return providerPresentation(provider)?.name ?? provider
 }
 
 /**
