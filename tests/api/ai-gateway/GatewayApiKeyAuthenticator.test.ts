@@ -282,6 +282,108 @@ describe('GatewayApiKeyAuthenticator', () => {
       throw new Error('Expected legacy invocation token authentication to succeed');
     }
     expect(legacyResult.context.taskCredential).toBeUndefined();
+
+    // Worker taskCredential token (even with signed worker actor) MUST get 401 on SPARQL and standard task/report control routes.
+    const workerActorToken = codec.encode({
+      deployment: 'local',
+      audience: 'http://127.0.0.1:3000',
+      issuer: 'http://127.0.0.1:3000',
+      webId: owner,
+      scopes: ['models:read', 'inference:write'],
+      issuedAt,
+      expiresAt,
+      taskCredential: { credentialRef: 'taskcred_bg_9', version: 5 },
+      actor: {
+        agentRole: 'worker',
+        agentId: 'worker-coder',
+        runId: 'task/t2/2026/12/03/runs.ttl#run_w_1',
+        threadId: 'task/t2/index.ttl#thread_2',
+        taskId: 'index.ttl#t2',
+      },
+    });
+    const workerInferenceRes = await authenticator.authenticate(bearerRequest(workerActorToken, { method: 'POST', url: '/v1/chat/completions' }));
+    expect(workerInferenceRes).toMatchObject({
+      success: true,
+      context: {
+        type: 'solid',
+        webId: owner,
+        actor: {
+          agentRole: 'worker',
+          agentId: 'worker-coder',
+        },
+      },
+    });
+    for (const token of [boundToken, workerActorToken]) {
+      for (const [method, url] of [
+        ['GET', '/v1/pod/sparql/schema'],
+        ['POST', '/v1/pod/sparql'],
+        ['POST', '/api/tasks'],
+        ['POST', '/api/tasks/task_1/cancel'],
+        ['POST', '/api/reports'],
+      ] as const) {
+        await expect(authenticator.authenticate(bearerRequest(token, { method, url })), `worker ${method} ${url}`)
+          .resolves.toMatchObject({ success: false, statusCode: 401 });
+      }
+    }
+
+    // SuperAgent actor token allows SPARQL + standard task/report orchestration routes, while STILL rejecting non-allowlisted routes!
+    const superAgentToken = codec.encode({
+      deployment: 'local',
+      audience: 'http://127.0.0.1:3000',
+      issuer: 'http://127.0.0.1:3000',
+      webId: owner,
+      scopes: ['models:read', 'inference:write', 'sparql:read', 'orchestrate:tasks'],
+      issuedAt,
+      expiresAt,
+      taskCredential: { credentialRef: 'taskcred_bg_9', version: 5 },
+      actor: {
+        agentRole: 'superagent',
+        agentId: 'superagent',
+        runId: 'task/t1/2026/12/03/runs.ttl#run_sa_1',
+        threadId: 'task/t1/index.ttl#thread_1',
+        taskId: 'index.ttl#t1',
+      },
+    });
+    for (const [method, url] of [
+      ['GET', '/v1/models'],
+      ['POST', '/v1/chat/completions'],
+      ['GET', '/v1/pod/sparql/schema'],
+      ['POST', '/v1/pod/sparql'],
+      ['POST', '/api/tasks'],
+      ['POST', '/api/tasks/index.ttl%23task_2/cancel'],
+      ['POST', '/api/reports'],
+    ] as const) {
+      const res = await authenticator.authenticate(bearerRequest(superAgentToken, { method, url }));
+      expect(res, `superagent ${method} ${url}`).toMatchObject({
+        success: true,
+        context: {
+          type: 'solid',
+          webId: owner,
+          actor: {
+            agentRole: 'superagent',
+            agentId: 'superagent',
+            runId: 'task/t1/2026/12/03/runs.ttl#run_sa_1',
+          },
+        },
+      });
+    }
+    for (const [method, url] of [
+      ['POST', '/v1/chatkit'],
+      ['GET', '/api/tasks'],
+      ['PATCH', '/api/tasks'],
+      ['POST', '/api/tasks/stop'],
+      ['POST', '/api/ai/task-credentials'],
+      ['GET', '/api/ai/gateway/keys'],
+      ['POST', '/api/tasks/%2e%2e/cancel'],
+      ['POST', '/api/tasks/foo%2f..%2fbar/cancel'],
+      ['POST', '/api/tasks/foo%5cbar/cancel'],
+      ['POST', '/api/tasks/foo%0abar/cancel'],
+      ['POST', '/api/tasks/%0dtask_1/cancel'],
+      ['POST', '/v1/superagent/tasks/dispatch'],
+    ] as const) {
+      await expect(authenticator.authenticate(bearerRequest(superAgentToken, { method, url })), `superagent denied ${method} ${url}`)
+        .resolves.toMatchObject({ success: false, statusCode: 401 });
+    }
   });
 });
 

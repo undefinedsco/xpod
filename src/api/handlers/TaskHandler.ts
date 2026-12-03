@@ -5,15 +5,19 @@ import type { AuthenticatedRequest } from '../middleware/AuthMiddleware';
 import type { StoreContext } from '../chatkit/store';
 import type { TaskService } from '../tasks/TaskService';
 import type { TaskAuthBindingSnapshot } from '../tasks/TaskAuthBinding';
-import type { TaskRecordData } from '../tasks/store';
+import type { TaskRecordData, TaskStore } from '../tasks/store';
 import type { AgentRole } from '../runs/AgentRuntimeTypes';
 import type { RunRecordData, RunStore } from '../runs/store';
+import type { SuperAgentHost } from '../runs/SuperAgentHost';
 import { cancelRun } from '../runs/RunCancellation';
 import { sendPodAccessFailure } from './PodAccessFailureResponse';
+import { handleOrchestratedTaskDispatch, handleTaskCancel } from './SuperAgentHttpHandler';
 
 export interface TaskHandlerOptions {
   taskService: TaskService<StoreContext>;
   runStore: RunStore<StoreContext>;
+  taskStore?: RunStore<StoreContext> & TaskStore<StoreContext>;
+  superAgentHost?: SuperAgentHost<StoreContext>;
   resolveExecutionContext?: (task: TaskRecordData, caller: StoreContext) => Promise<StoreContext | undefined>;
   /** Agent identity and its own granted credential; never inferred from the human's key. */
   resolveAgentBinding?: (request: AuthenticatedRequest) => Promise<{
@@ -48,7 +52,7 @@ export function registerTaskRoutes(server: ApiServer, options: TaskHandlerOption
       capabilities: { createAi: Boolean(await options.resolveAgentBinding?.(_request).catch(() => undefined)), resumeStep: false, handoff: false, approve: true },
     };
   }));
-  server.post('/api/tasks', guarded(async (request, context, owner) => {
+  const createHumanTaskHandler = guarded(async (request, context, owner) => {
     const input = await body(request);
     const prompt = requiredString(input.prompt, 'Instruction');
     const workspace = requiredString(input.workspace, 'Workspace');
@@ -78,7 +82,27 @@ export function registerTaskRoutes(server: ApiServer, options: TaskHandlerOption
       ...(model ? { metadata: { model } } : {}),
     }, context);
     return { task: projectTask(result.task) };
-  }));
+  });
+  server.post('/api/tasks', async (request, response, params) => {
+    if (
+      request.auth?.type === 'solid'
+      && (request.auth.internalInvocation === true || request.auth.viaGatewayApiKey === true)
+    ) {
+      if (!options.superAgentHost || !options.taskStore) {
+        send(response, 403, {
+          ok: false,
+          error: { code: 'FORBIDDEN', message: 'Agent task orchestration is not enabled on this server' },
+        });
+        return;
+      }
+      await handleOrchestratedTaskDispatch(request, response, {
+        superAgentHost: options.superAgentHost,
+        store: options.taskStore,
+      });
+      return;
+    }
+    await createHumanTaskHandler(request, response, params);
+  });
   server.patch('/api/tasks', guarded(async (request, context, owner) => {
     const input = await body(request);
     if (input.completed !== undefined && typeof input.completed !== 'boolean') throw new Error('completed must be boolean');
@@ -142,6 +166,15 @@ export function registerTaskRoutes(server: ApiServer, options: TaskHandlerOption
     });
     return { run: projectRun(run) };
   }));
+  if (options.superAgentHost && options.taskStore) {
+    const cancelControl = {
+      superAgentHost: options.superAgentHost,
+      store: options.taskStore,
+    };
+    server.post('/api/tasks/:taskId/cancel', async (request, response, params) => {
+      await handleTaskCancel(request, response, params, cancelControl);
+    });
+  }
 }
 
 export function projectTask(task: TaskRecordData) {

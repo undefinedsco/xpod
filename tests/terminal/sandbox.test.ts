@@ -18,6 +18,8 @@ vi.mock('fs', () => ({
     const existingPaths = ['/usr', '/lib', '/bin', '/etc/resolv.conf'];
     return existingPaths.includes(path);
   }),
+  realpathSync: vi.fn((p: string) => p),
+  statSync: vi.fn(() => ({ isDirectory: () => true })),
   writeFileSync: vi.fn(),
   unlinkSync: vi.fn(),
 }));
@@ -35,6 +37,7 @@ vi.mock('@solid/community-server', () => ({
 import { SandboxFactory, BubblewrapSandbox, MacOSSandbox } from '../../src/terminal/sandbox';
 import type { SandboxConfig } from '../../src/terminal/sandbox';
 import { spawn, execSync } from 'child_process';
+import { writeFileSync, existsSync, realpathSync, statSync } from 'fs';
 
 describe('Sandbox', () => {
   const defaultConfig: SandboxConfig = {
@@ -46,6 +49,10 @@ describe('Sandbox', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    (existsSync as unknown as ReturnType<typeof vi.fn>).mockImplementation((p: string) =>
+      ['/usr', '/lib', '/bin', '/etc/resolv.conf'].includes(p));
+    (realpathSync as unknown as ReturnType<typeof vi.fn>).mockImplementation((p: string) => p);
+    (statSync as unknown as ReturnType<typeof vi.fn>).mockImplementation(() => ({ isDirectory: () => true }));
   });
 
   describe('BubblewrapSandbox', () => {
@@ -89,6 +96,29 @@ describe('Sandbox', () => {
       const call = (spawn as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
       const args = call[1] as string[];
       expect(args).toContain('--unshare-net');
+    });
+
+    it('should mount workdir read-only and mask directory denyReadPaths with tmpfs and file denyReadPaths with /dev/null', () => {
+      const sandbox = new BubblewrapSandbox();
+      (existsSync as unknown as ReturnType<typeof vi.fn>).mockImplementation((p: string) =>
+        ['/usr', '/lib', '/bin', '/etc/resolv.conf', '/home/user/.ssh', '/home/user/.netrc'].includes(p));
+      (statSync as unknown as ReturnType<typeof vi.fn>).mockImplementation((p: string) => ({
+        isDirectory: () => p !== '/home/user/.netrc',
+      }));
+
+      sandbox.launch({
+        ...defaultConfig,
+        readOnlyWorkdir: true,
+        denyReadPaths: ['/home/user/.ssh', '/home/user/.netrc'],
+      });
+
+      const call = (spawn as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
+      const args = call[1] as string[];
+      expect(args).not.toContain('--bind');
+      expect(args.join(' ')).toContain('--ro-bind /home/user/workspace /home/user/workspace');
+      expect(args.join(' ')).toContain('--tmpfs /home/user/.ssh --remount-ro /home/user/.ssh');
+      expect(args.join(' ')).toContain('--ro-bind /dev/null /home/user/.netrc');
+      expect(args.join(' ')).not.toContain('--tmpfs /home/user/.netrc');
     });
   });
 
@@ -145,6 +175,48 @@ describe('Sandbox', () => {
         if (prevDb === undefined) delete process.env.DATABASE_URL;
         else process.env.DATABASE_URL = prevDb;
       }
+    });
+
+    it('should omit workdir write allow rule, add explicit deny rules for readOnlyWorkdir and denyReadPaths, and escape Seatbelt quotes', () => {
+      const sandbox = new MacOSSandbox();
+      sandbox.launch({
+        ...defaultConfig,
+        workdir: '/Users/alice/ws "quoted"\\dir',
+        readOnlyWorkdir: true,
+        denyReadPaths: ['/Users/alice/.ssh', '/Users/alice/.aws'],
+      });
+
+      const writeCall = (writeFileSync as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
+      const profile = String(writeCall[1]);
+      expect(profile).not.toContain('(allow file-write* (subpath "/Users/alice/ws');
+      expect(profile).toContain('(deny file-write* (subpath "/Users/alice/ws \\"quoted\\"\\\\dir"))');
+      expect(profile).toContain('(deny file-read* (subpath "/Users/alice/.ssh"))');
+      expect(profile).toContain('(deny file-read* (subpath "/Users/alice/.aws"))');
+    });
+
+    it('should expand symlink realpaths for both readOnlyWorkdir and denyReadPaths in Seatbelt profiles', () => {
+      const sandbox = new MacOSSandbox();
+      (existsSync as unknown as ReturnType<typeof vi.fn>).mockImplementation((p: string) =>
+        p === '/Users/alice/ws-link' || p === '/Users/alice/.ssh-link');
+      (realpathSync as unknown as ReturnType<typeof vi.fn>).mockImplementation((p: string) => {
+        if (p === '/Users/alice/ws-link') return '/Volumes/Data/real-ws';
+        if (p === '/Users/alice/.ssh-link') return '/Volumes/Secrets/real-ssh';
+        return p;
+      });
+
+      sandbox.launch({
+        ...defaultConfig,
+        workdir: '/Users/alice/ws-link',
+        readOnlyWorkdir: true,
+        denyReadPaths: ['/Users/alice/.ssh-link'],
+      });
+
+      const writeCall = (writeFileSync as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
+      const profile = String(writeCall[1]);
+      expect(profile).toContain('(deny file-write* (subpath "/Users/alice/ws-link"))');
+      expect(profile).toContain('(deny file-write* (subpath "/Volumes/Data/real-ws"))');
+      expect(profile).toContain('(deny file-read* (subpath "/Users/alice/.ssh-link"))');
+      expect(profile).toContain('(deny file-read* (subpath "/Volumes/Secrets/real-ssh"))');
     });
   });
 

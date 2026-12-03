@@ -18,6 +18,10 @@ export interface SandboxConfig {
   isolateNetwork?: boolean;
   /** Additional read-only paths */
   readonlyPaths?: string[];
+  /** Restrict working directory to read-only access (default: false) */
+  readOnlyWorkdir?: boolean;
+  /** Host paths that must be unreadable from inside the sandbox */
+  denyReadPaths?: string[];
 }
 
 export interface SandboxResult {

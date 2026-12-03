@@ -570,7 +570,7 @@ describe('SuperAgent 4-Beat Dynamic R&D Progress Control Plane (PodChatKitStore 
 
       if (isSuperAgentCall) {
         // --- T3: Reverse-wake review turn for finished workers ---
-        if (lastUserText.includes('submit_review_report')) {
+        if (lastUserText.includes('/api/reports') || lastUserText.includes('submit_review_report')) {
           if (lastMessage?.role === 'tool') {
             const parsed = JSON.parse(flattenMessageText(lastTool));
             if (Array.isArray(parsed.evidences)) {

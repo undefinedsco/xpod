@@ -9,7 +9,12 @@ import {
 import type { LocalRdfIndexAccessor } from '../../storage/accessors/MixDataAccessor';
 import { RdfTextIndex } from '../../storage/rdf';
 import { requireAuthContext } from '../lib/auth-context';
-import { handleCliError, writeJsonResult } from '../lib/output';
+import {
+  callGatewayApi,
+  resolveGatewayClient,
+  type ResolveGatewayClientOptions,
+} from '../lib/agent-gateway';
+import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output';
 import {
   ensureOk,
   fetchResource,
@@ -38,6 +43,19 @@ interface RdfQueryArgs extends RdfArgs {
   sparql: string;
   scope?: string;
   out?: string;
+}
+
+interface RdfSparqlArgs extends RdfArgs {
+  query?: string;
+  scope?: string;
+  schema: boolean;
+}
+
+export interface RdfSparqlClientInput {
+  query?: string;
+  scope?: string;
+  schema?: boolean;
+  asText?: boolean;
 }
 
 interface RdfSchemaArgs extends RdfArgs {
@@ -348,6 +366,83 @@ const textRebuildCommand: CommandModule<object, RdfTextRebuildArgs> = {
   },
 };
 
+export async function executeRdfSparqlCommand(
+  input: RdfSparqlClientInput,
+  clientOptions: ResolveGatewayClientOptions = {},
+): Promise<unknown> {
+  const client = await resolveGatewayClient(clientOptions);
+  if (input.schema) {
+    const { data, rawText } = await callGatewayApi(client, {
+      method: 'GET',
+      path: '/v1/pod/sparql/schema',
+      accept: input.asText ? 'text/plain' : 'application/json',
+    });
+    return input.asText ? rawText : data;
+  }
+  const rawQuery = input.query?.trim();
+  if (!rawQuery) {
+    throw new CliCommandError('invalid_argument', 'Provide a SPARQL query or pass --schema', 2);
+  }
+  const query = readInlineOrFile(rawQuery);
+  const { data } = await callGatewayApi(client, {
+    method: 'POST',
+    path: '/v1/pod/sparql',
+    body: {
+      query,
+      ...(input.scope ? { scope: input.scope } : {}),
+    },
+  });
+  return data;
+}
+
+const sparqlCommand: CommandModule<object, RdfSparqlArgs> = {
+  command: 'sparql [query]',
+  describe: 'Run a read-only Pod SPARQL query via POST /v1/pod/sparql (or --schema for GET /v1/pod/sparql/schema)',
+  builder: (yargs) =>
+    rdfOptions<RdfSparqlArgs>(yargs)
+      .positional('query', {
+        type: 'string',
+        description: 'Read-only SPARQL SELECT/ASK query string or path to a .rq file',
+      })
+      .option('scope', {
+        type: 'string',
+        default: '.data/',
+        description: 'Pod-relative subgraph scope (must be under .data/ or agents/)',
+      })
+      .option('schema', {
+        type: 'boolean',
+        default: false,
+        description: 'Fetch the reflected Pod SPARQL vocabulary from GET /v1/pod/sparql/schema',
+      })
+      .check((argv) => {
+        if (!argv.schema && (!argv.query || !argv.query.trim())) {
+          throw new Error('Provide a SPARQL query argument or pass --schema.');
+        }
+        return true;
+      }),
+  handler: async (argv) => {
+    try {
+      const result = await executeRdfSparqlCommand({
+        query: argv.query,
+        scope: argv.scope,
+        schema: argv.schema,
+        asText: argv.schema && !argv.json,
+      }, { url: argv.url });
+      if (argv.json) {
+        writeJsonResult(result, argv.schema ? 'rdf_sparql_schema' : 'rdf_sparql');
+        return;
+      }
+      if (typeof result === 'string') {
+        process.stdout.write(result.endsWith('\n') ? result : `${result}\n`);
+        return;
+      }
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } catch (error) {
+      handleCliError(error, argv.json);
+    }
+  },
+};
+
 export const rdfCommand: CommandModule<object, RdfArgs> = {
   command: 'rdf',
   describe: 'RDF graph/resource operations',
@@ -356,6 +451,7 @@ export const rdfCommand: CommandModule<object, RdfArgs> = {
       .command(getCommand)
       .command(patchCommand)
       .command(queryCommand)
+      .command(sparqlCommand)
       .command(classesCommand)
       .command(predicatesCommand)
       .command(textRebuildCommand)

@@ -915,9 +915,9 @@ export function registerCommonServices(
           },
           agentLoopIsolation: config.edition === 'cloud' ? 'sandboxed-process' : 'in-process',
           requireSandbox: config.edition === 'cloud',
+          sandboxSuperAgent: true,
           rdfSearchIndexingService,
           rdfSearchReconciliationRepository,
-          resolveCustomTools: superAgentHost.createCustomToolsResolver(),
         }),
       });
     }).singleton(),

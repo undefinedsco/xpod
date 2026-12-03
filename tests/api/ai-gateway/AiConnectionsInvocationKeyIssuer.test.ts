@@ -229,6 +229,120 @@ describe('AiConnectionsInvocationKeyIssuer', () => {
 
     expect(issued.apiKey).toBe(`sk-${Buffer.from('interactive-client:interactive-secret', 'utf8').toString('base64')}`);
   });
+
+  it('issues unified signed actor claims for both Worker and SuperAgent, isolates cache by runId, and keeps Worker scopes narrow', async () => {
+    const now = new Date('2026-07-24T00:00:00.000Z');
+    const codec = new AesInvocationTokenCodec({ active: { kid: 'active', secret: 'invocation-secret' } });
+    const issuer = new AiConnectionsInvocationKeyIssuer({
+      codec,
+      deployment: 'local',
+      baseUrl: 'http://127.0.0.1:3000/v1',
+      audience: 'http://127.0.0.1:3000',
+      now: () => now,
+    });
+
+    const baseCtx = {
+      auth: {
+        type: 'solid' as const,
+        webId: WEB_ID,
+        viaApiKey: true,
+        clientId: 'task-client',
+        clientSecret: 'never-leak',
+        taskCredential: { credentialRef: 'taskcred_sa_1', version: 2 },
+      },
+      taskCredential: { credentialRef: 'taskcred_sa_1', version: 2 },
+    };
+
+    const workerNoActor = await issuer.issue(baseCtx);
+    const workerWithActor = await issuer.issue({
+      ...baseCtx,
+      actor: {
+        agentRole: 'worker',
+        agentId: 'worker-coder',
+        runId: 'run-w-1',
+        threadId: 'thread-w-1',
+        taskId: 'task-w-1',
+      },
+    });
+    const saRun1 = await issuer.issue({
+      ...baseCtx,
+      actor: {
+        agentRole: 'superagent',
+        agentId: 'superagent',
+        runId: 'run-1',
+        threadId: 'thread-1',
+        taskId: 'task-1',
+      },
+    });
+    const saRun2 = await issuer.issue({
+      ...baseCtx,
+      actor: {
+        agentRole: 'superagent',
+        agentId: 'superagent',
+        runId: 'run-2',
+        threadId: 'thread-1',
+        taskId: 'task-1',
+      },
+    });
+
+    expect(workerNoActor.apiKey).toMatch(/^xpod_inv_v1\./);
+    expect(workerWithActor.apiKey).toMatch(/^xpod_inv_v1\./);
+    expect(saRun1.apiKey).toMatch(/^xpod_inv_v1\./);
+    expect(saRun2.apiKey).toMatch(/^xpod_inv_v1\./);
+    expect(workerWithActor.apiKey).not.toBe(workerNoActor.apiKey);
+    expect(saRun1.apiKey).not.toBe(workerWithActor.apiKey);
+    expect(saRun2.apiKey).not.toBe(saRun1.apiKey);
+
+    expect(codec.decode(workerNoActor.apiKey)).toMatchObject({
+      scopes: ['models:read', 'inference:write'],
+    });
+    expect(codec.decode(workerNoActor.apiKey)?.actor).toBeUndefined();
+
+    expect(codec.decode(workerWithActor.apiKey)).toMatchObject({
+      scopes: ['models:read', 'inference:write'],
+      actor: {
+        agentRole: 'worker',
+        agentId: 'worker-coder',
+        runId: 'run-w-1',
+        threadId: 'thread-w-1',
+        taskId: 'task-w-1',
+      },
+    });
+
+    expect(codec.decode(saRun1.apiKey)).toMatchObject({
+      scopes: ['models:read', 'inference:write', 'sparql:read', 'orchestrate:tasks'],
+      actor: {
+        agentRole: 'superagent',
+        agentId: 'superagent',
+        runId: 'run-1',
+        threadId: 'thread-1',
+        taskId: 'task-1',
+      },
+    });
+    expect(codec.decode(saRun2.apiKey)?.actor?.runId).toBe('run-2');
+
+    // Rejects unknown agentRole or smuggled fields (like causalChain / clientSecret)
+    await expect(issuer.issue({
+      ...baseCtx,
+      actor: {
+        agentRole: 'admin',
+        agentId: 'admin-1',
+        runId: 'run-3',
+        threadId: 'thread-1',
+      },
+    })).rejects.toThrow(/actor/);
+
+    await expect(issuer.issue({
+      ...baseCtx,
+      actor: {
+        agentRole: 'superagent',
+        agentId: 'superagent',
+        runId: 'run-3',
+        threadId: 'thread-1',
+        causalChain: { hopCount: 0 },
+      },
+    })).rejects.toThrow(/actor/);
+  });
 });
 
 describe('AesInvocationTokenCodec', () => {

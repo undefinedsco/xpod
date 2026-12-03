@@ -149,7 +149,8 @@ describe('Causal reverse wake & xpod/run.finished anti-loop circuit breaker', ()
         parentTaskId: task.id,
       },
     });
-    expect(wokenRequests[0].reviewPrompt).toContain('submit_review_report');
+    expect(wokenRequests[0].reviewPrompt).toContain('/v1/pod/sparql');
+    expect(wokenRequests[0].reviewPrompt).toContain('/api/reports');
   });
 
   it('does not emit xpod/run.finished when a Run pauses in waiting_input or waiting_runner', async () => {

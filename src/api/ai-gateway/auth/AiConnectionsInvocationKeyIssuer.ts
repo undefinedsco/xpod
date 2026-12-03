@@ -1,13 +1,17 @@
-import type { AuthContext, SolidAuthContext, TaskCredentialBinding } from '../../auth/AuthContext';
+import type { AgentActorTokenContext, AuthContext, SolidAuthContext, TaskCredentialBinding } from '../../auth/AuthContext';
 import type { StoreContext } from '../../chatkit/store';
 import type { AIConnectionInvocationConfig } from '../../../agents/types';
 import {
+  normalizeActorContext,
   normalizeTaskCredential,
   requireCanonicalOrigin,
   requireCanonicalWebId,
   type GatewayDeployment,
   type InvocationTokenCodec,
 } from './InvocationTokenCodec';
+
+const WORKER_INVOCATION_SCOPES = ['models:read', 'inference:write'];
+const SUPERAGENT_INVOCATION_SCOPES = ['models:read', 'inference:write', 'sparql:read', 'orchestrate:tasks'];
 
 // ACP can remain in an interactive authentication wait for five minutes.
 // Ten minutes covers that boundary plus the resumed turn while retaining a
@@ -70,10 +74,14 @@ export class AiConnectionsInvocationKeyIssuer {
   public async issue(context: StoreContext): Promise<AIConnectionInvocationConfig> {
     const rawAuth = context.auth as AuthContext | undefined;
     const taskCredential = resolveContextTaskCredential(rawAuth, context);
+    const actor = resolveContextActor(context);
     const auth = requireTrustedSolidAuth(rawAuth, taskCredential);
     const model = await this.resolveOwnerModel(auth);
     if (taskCredential) {
-      return this.issueScoped(auth, ['models:read', 'inference:write'], model, taskCredential);
+      if (actor?.agentRole === 'superagent') {
+        return this.issueScoped(auth, SUPERAGENT_INVOCATION_SCOPES, model, taskCredential, actor);
+      }
+      return this.issueScoped(auth, WORKER_INVOCATION_SCOPES, model, taskCredential, actor);
     }
     if (auth.viaApiKey === true && auth.clientId && auth.clientSecret) {
       return {
@@ -82,7 +90,7 @@ export class AiConnectionsInvocationKeyIssuer {
         ...(model ? { model } : {}),
       };
     }
-    return this.issueScoped(auth, ['models:read', 'inference:write'], model);
+    return this.issueScoped(auth, WORKER_INVOCATION_SCOPES, model);
   }
 
   public async issueClientConfiguration(context: StoreContext): Promise<AIConnectionInvocationConfig> {
@@ -110,9 +118,10 @@ export class AiConnectionsInvocationKeyIssuer {
     scopes: string[],
     model?: string,
     taskCredential?: TaskCredentialBinding,
+    actor?: AgentActorTokenContext,
   ): Promise<AIConnectionInvocationConfig> {
     const webId = requireCanonicalWebId(auth.webId);
-    const cacheKey = buildInvocationCacheKey(webId, scopes, taskCredential);
+    const cacheKey = buildInvocationCacheKey(webId, scopes, taskCredential, actor);
     const now = this.now();
     const cached = this.cache.get(cacheKey);
     if (cached && cached.expiresAt.getTime() - now.getTime() >= this.reuseSafetyMarginMs) {
@@ -120,7 +129,7 @@ export class AiConnectionsInvocationKeyIssuer {
     }
     let pending = this.pending.get(cacheKey);
     if (!pending) {
-      pending = Promise.resolve().then(() => this.createInvocation(cacheKey, webId, scopes, now, taskCredential));
+      pending = Promise.resolve().then(() => this.createInvocation(cacheKey, webId, scopes, now, taskCredential, actor));
       this.pending.set(cacheKey, pending);
       const clearPending = (): void => {
         if (this.pending.get(cacheKey) === pending) {
@@ -140,6 +149,7 @@ export class AiConnectionsInvocationKeyIssuer {
     scopes: string[],
     createdAt: Date,
     taskCredential?: TaskCredentialBinding,
+    actor?: AgentActorTokenContext,
   ): CachedInvocation {
     this.pruneCache(createdAt);
     const expiresAt = new Date(createdAt.getTime() + this.ttlMs);
@@ -152,6 +162,7 @@ export class AiConnectionsInvocationKeyIssuer {
       issuedAt: createdAt,
       expiresAt,
       ...(taskCredential ? { taskCredential } : {}),
+      ...(actor ? { actor } : {}),
     });
     const cached = { plaintext, expiresAt };
     this.cache.set(cacheKey, cached);
@@ -212,11 +223,20 @@ function requireInteractiveSolidAuth(auth: AuthContext | undefined, context: Sto
     || auth.webId.trim().length === 0
     || auth.viaApiKey === true
     || auth.taskCredential !== undefined
+    || auth.actor !== undefined
     || context.taskCredential !== undefined
+    || context.actor !== undefined
   ) {
     throw new Error('AI Connection client configuration requires an authenticated interactive Solid WebID');
   }
   return auth;
+}
+
+function resolveContextActor(context: StoreContext): AgentActorTokenContext | undefined {
+  if (context.actor === undefined) {
+    return undefined;
+  }
+  return normalizeActorContext(context.actor);
 }
 
 function resolveContextTaskCredential(
@@ -245,15 +265,22 @@ function buildInvocationCacheKey(
   webId: string,
   scopes: string[],
   taskCredential?: TaskCredentialBinding,
+  actor?: AgentActorTokenContext,
 ): string {
   const scopeKey = scopes.join(' ');
-  if (!taskCredential) {
-    return `${webId}\n${scopeKey}`;
+  const parts = [webId, scopeKey];
+  if (taskCredential) {
+    const credentialKey = taskCredential.credentialRef
+      ? `ref:${taskCredential.credentialRef}\nv:${taskCredential.version ?? ''}`
+      : 'ownerGrant:true';
+    parts.push(credentialKey);
   }
-  const credentialKey = taskCredential.credentialRef
-    ? `ref:${taskCredential.credentialRef}\nv:${taskCredential.version ?? ''}`
-    : 'ownerGrant:true';
-  return `${webId}\n${scopeKey}\n${credentialKey}`;
+  if (actor) {
+    parts.push(
+      `actor:${actor.agentRole}:${actor.agentId}:${actor.runId}:${actor.threadId}:${actor.taskId ?? ''}`,
+    );
+  }
+  return parts.join('\n');
 }
 
 function encodeClientCredentialsApiKey(clientId: string, clientSecret: string): string {

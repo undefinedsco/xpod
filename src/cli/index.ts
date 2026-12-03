@@ -13,6 +13,7 @@ const KNOWN_COMMANDS = [
   'rdf', 'obj', 'secret', 'server', 'start', 'stop', 'status', 'logs',
   'auth', 'login', 'import', 'pod',
   'account', 'backup', 'restore', 'doctor', 'agent-fs',
+  'task', 'report',
 ];
 
 function createRootParser() {
@@ -43,6 +44,8 @@ async function createCommandParser() {
     { backupCommand, restoreCommand },
     { doctorCommand },
     { agentFsCommand },
+    { taskCommand },
+    { reportCommand },
   ] = await Promise.all([
     import('./commands/start'),
     import('./commands/stop'),
@@ -61,6 +64,8 @@ async function createCommandParser() {
     import('./commands/backup'),
     import('./commands/doctor'),
     import('./commands/agent-fs'),
+    import('./commands/task'),
+    import('./commands/report'),
   ]);
 
   return createRootParser()
@@ -87,6 +92,8 @@ async function createCommandParser() {
     .command(restoreCommand)
     .command(doctorCommand)
     .command(agentFsCommand)
+    .command(taskCommand)
+    .command(reportCommand)
     .strict()
     .help()
     .version();

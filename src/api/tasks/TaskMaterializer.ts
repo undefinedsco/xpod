@@ -61,6 +61,7 @@ import type { SuperAgentBudgetLimits } from '../runs/SuperAgentTools';
 import { isWorkspaceRef } from '../workspace/types';
 import { TaskStatus, TaskTriggerKind } from './schema';
 import type { TaskRecordData } from './store';
+import type { AgentActorTokenContext } from '../auth/AuthContext';
 import type { AiConnectionsInvocationKeyIssuer } from '../ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
 
 export interface MaterializedTaskRun {
@@ -125,7 +126,9 @@ export class TaskMaterializer<TContext = StoreContext> {
       throw new Error(`Task ${task.id} is not active`);
     }
     const causalChain = this.resolveCausalChainForTrigger(task, trigger);
-    const executionContext = this.executeRuns ? await this.withInvocationAiConnections(context) : context;
+    if (this.executeRuns && !this.aiConnectionInvocationKeyIssuer && this.requireAiConnectionsInvocationKeyIssuer) {
+      throw new Error('AI Connection invocation key issuer is required');
+    }
 
     const threadRef = this.threadRefFromTask(task);
     const thread = await this.ensureThread(task, context);
@@ -135,6 +138,15 @@ export class TaskMaterializer<TContext = StoreContext> {
     const resolvedRuntimeConfig = await this.buildRuntimeConfigForExecution(task, context);
 
     const run = await this.createRun(task, prompt, userMessage, context, trigger, causalChain, resolvedRuntimeConfig);
+    const actor = this.resolveAgentActorContext({
+      task,
+      run,
+      threadId: thread.id,
+      runtimeConfig: resolvedRuntimeConfig,
+    });
+    const executionContext = this.executeRuns
+      ? await this.withInvocationAiConnections(context, actor)
+      : context;
     task.lastRunAt = trigger.scheduledFor ?? nowTimestamp();
     task.updatedAt = nowTimestamp();
 
@@ -226,21 +238,60 @@ export class TaskMaterializer<TContext = StoreContext> {
     return { task, run };
   }
 
-  private async withInvocationAiConnections(context: TContext): Promise<TContext> {
+  private async withInvocationAiConnections(
+    context: TContext,
+    actor?: AgentActorTokenContext,
+  ): Promise<TContext> {
     if (!this.aiConnectionInvocationKeyIssuer) {
       if (this.requireAiConnectionsInvocationKeyIssuer) {
         throw new Error('AI Connection invocation key issuer is required');
       }
       return context;
     }
+    const issueContext: StoreContext = actor
+      ? { ...(context as StoreContext), actor }
+      : (context as StoreContext);
     return {
       ...(context as Record<string, unknown>),
-      aiConnection: await this.aiConnectionInvocationKeyIssuer.issue(context as StoreContext),
+      aiConnection: await this.aiConnectionInvocationKeyIssuer.issue(issueContext),
     } as TContext;
   }
 
+  private resolveAgentActorContext(input: {
+    task?: TaskRecordData;
+    run: RunRecordData;
+    threadId: string;
+    runtimeConfig?: AgentRuntimeConfig;
+  }): AgentActorTokenContext {
+    const taskMeta = input.task?.metadata;
+    const runMeta = input.run.metadata;
+    const runtimeConfig = input.runtimeConfig ?? (runMeta?.runtimeConfig as AgentRuntimeConfig | undefined);
+    const rawAgentId = runtimeConfig?.agentConfig?.id
+      ?? (typeof taskMeta?.agentId === 'string' ? taskMeta.agentId : undefined)
+      ?? (typeof runMeta?.agentId === 'string' ? runMeta.agentId : undefined);
+    const agentId = typeof rawAgentId === 'string' && rawAgentId.trim().length > 0
+      ? rawAgentId.trim()
+      : undefined;
+    const role: 'superagent' | 'worker' = runtimeConfig?.agentRole
+      ?? (taskMeta?.agentRole === 'superagent' || taskMeta?.agentRole === 'worker' ? taskMeta.agentRole : undefined)
+      ?? (runMeta?.agentRole === 'superagent' || runMeta?.agentRole === 'worker' ? runMeta.agentRole : undefined)
+      ?? (agentId?.toLowerCase() === 'superagent' ? 'superagent' : 'worker');
+    const taskId = input.task?.id ?? input.run.task;
+    return {
+      agentRole: role,
+      agentId: agentId ?? (role === 'superagent' ? 'superagent' : 'worker'),
+      runId: input.run.id,
+      threadId: input.threadId,
+      ...(taskId ? { taskId } : {}),
+    };
+  }
+
   public async resumeClientToolOutput(run: RunRecordData, itemId: string, output: string, approval: string, context: TContext): Promise<boolean> {
-    const executionContext = await withTaskResumeStage('invocation_issue', () => this.withInvocationAiConnections(context));
+    const threadId = typeof run.metadata?.threadId === 'string' && run.metadata.threadId.trim().length > 0
+      ? run.metadata.threadId.trim()
+      : run.thread;
+    const actor = this.resolveAgentActorContext({ run, threadId });
+    const executionContext = await withTaskResumeStage('invocation_issue', () => this.withInvocationAiConnections(context, actor));
     const prepared = await withTaskResumeStage('continuation_prepare', async () => {
       const prepared = await this.continuation.prepareClientToolOutput({
         threadRef: toThreadRef({ thread_id: run.thread }), itemId, output, context: executionContext,

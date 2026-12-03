@@ -413,9 +413,22 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       throw new Error('Configured ChatKitStore does not support Report persistence');
     }
 
-    const task = await this.tryLoadTask(input.taskId, context);
+    const taskId = nonEmptyString(input.taskId);
+    if (!taskId) {
+      throw new SuperAgentOrchestrationError('INVALID_ARGUMENT', 'taskId must be a non-empty string');
+    }
+
+    const task = await this.tryLoadTask(taskId, context)
+      ?? (await this.store.listTasks({}, context)).find((candidate) => sameTaskRefId(candidate.id, taskId));
+    if (!task || !this.isTaskWithinOwnerScope(task, context)) {
+      throw new SuperAgentOrchestrationError(
+        'TASK_NOT_FOUND',
+        `Task not found in current owner scope: ${taskId}`,
+      );
+    }
+
     let runId = input.runId?.trim() || undefined;
-    if (!runId && task) {
+    if (!runId) {
       const latest = (await this.store.listRuns({ task: task.id, limit: 1 }, context))[0];
       runId = latest?.id;
     }
@@ -425,10 +438,10 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       reportKind: ReportKind.REVIEW,
       status: ReportStatus.PUBLISHED,
       outcome: input.reportOutcome,
-      about: task?.id ?? input.taskId,
-      task: task?.id ?? input.taskId,
+      about: task.id,
+      task: task.id,
       ...(runId ? { run: runId } : {}),
-      ...(task?.thread ? { thread: task.thread } : {}),
+      ...(task.thread ? { thread: task.thread } : {}),
       evidence: input.evidenceIds,
       summary: input.summary,
       reviewer: toAgentActorUri(input.reviewerAgentId),

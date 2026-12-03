@@ -1,0 +1,1418 @@
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as http from 'node:http';
+import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { DataFactory, Parser, Store, Writer, type Quad } from 'n3';
+import { QueryEngine } from '@comunica/query-sparql-solid';
+import * as pi from '@mariozechner/pi-coding-agent';
+import {
+  ReportKind,
+  ReportOutcome,
+  ReportStatus,
+} from '@undefineds.co/models';
+import { ApiServer } from '../../../src/api/ApiServer';
+import { AuthMiddleware } from '../../../src/api/middleware/AuthMiddleware';
+import { AiConnectionsInvocationKeyIssuer } from '../../../src/api/ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
+import { GatewayApiKeyAuthenticator } from '../../../src/api/ai-gateway/auth/GatewayApiKeyAuthenticator';
+import { AesInvocationTokenCodec } from '../../../src/api/ai-gateway/auth/InvocationTokenCodec';
+import { OwnerPodAccess, type TaskPodCredential } from '../../../src/api/ai-gateway/pod/OwnerPodAccess';
+import type { SolidSessionFactory } from '../../../src/api/auth/SolidSessionFactory';
+import { MultiAuthenticator } from '../../../src/api/auth/MultiAuthenticator';
+import type { Authenticator } from '../../../src/api/auth/Authenticator';
+import { PodChatKitStore } from '../../../src/api/chatkit/pod-store';
+import type { StoreContext } from '../../../src/api/chatkit/store';
+import { registerPodSparqlAndReportRoutes } from '../../../src/api/handlers/SuperAgentHttpHandler';
+import { registerTaskRoutes } from '../../../src/api/handlers/TaskHandler';
+import { createRootCausalChain } from '../../../src/api/runs/CausalChain';
+import { InngestRunExecutionBackend } from '../../../src/api/runs/InngestRunExecutionBackend';
+import { PiAgentRuntimeDriver } from '../../../src/api/runs/PiAgentRuntimeDriver';
+import { RunStatus } from '../../../src/api/runs/schema';
+import { SuperAgentHost } from '../../../src/api/runs/SuperAgentHost';
+import { SUPERAGENT_ORCHESTRATION_TOOL_NAMES } from '../../../src/api/runs/SuperAgentTools';
+import {
+  TaskAuthBindingKind,
+  TaskAuthBindingService,
+  TaskAuthBindingStatus,
+} from '../../../src/api/tasks/TaskAuthBinding';
+import { TASK_CREDENTIAL_REF_PREFIX } from '../../../src/api/tasks/TaskCredentialStore';
+import { TaskTriggerKind } from '../../../src/api/tasks/schema';
+import { TaskService } from '../../../src/api/tasks/TaskService';
+import { executeRdfSparqlCommand } from '../../../src/cli/commands/rdf';
+import { executeTaskCancelCommand, executeTaskDispatchCommand } from '../../../src/cli/commands/task';
+import { executeReportSubmitCommand } from '../../../src/cli/commands/report';
+import type { SolidFS } from '../../../src/solidfs';
+import { MacOSSandbox } from '../../../src/terminal/sandbox';
+
+const TEST_ROOT = path.join(process.cwd(), '.test-data', 'superagent-http-orchestration');
+const IDP_ORIGIN = 'https://id.example/';
+const WEB_ID = `${IDP_ORIGIN}alice/profile/card#me`;
+const POD_URL = 'https://storage.example/alice/';
+const TASK_CREDENTIAL_REF = `${TASK_CREDENTIAL_REF_PREFIX}http_orch_grant_1`;
+const DIST_WORKER_PATH = path.join(process.cwd(), 'dist', 'api', 'runs', 'PiAgentRuntimeWorker.js');
+
+interface CapturedInferenceRequest {
+  authorization?: string;
+  model?: string;
+  messages: Array<Record<string, any>>;
+  toolNames: string[];
+}
+
+interface ScriptedInferenceReply {
+  text?: string;
+  toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+}
+
+function createInMemorySolidPod(seedDocuments: Record<string, string> = {}) {
+  const store = new Store();
+  const engine = new QueryEngine();
+
+  for (const [docUrl, ttl] of Object.entries(seedDocuments)) {
+    const graphNode = DataFactory.namedNode(docUrl);
+    const parsed = new Parser({ baseIRI: docUrl }).parse(ttl);
+    for (const quad of parsed) {
+      store.addQuad(DataFactory.quad(quad.subject, quad.predicate, quad.object, graphNode));
+    }
+  }
+
+  const parsePrefixBlock = (sparql: string): string => sparql
+    .split('\n')
+    .filter((line) => /^\s*(PREFIX|BASE)\s+/i.test(line))
+    .join('\n');
+
+  const applySparqlUpdate = (docUrl: string, body: string): void => {
+    const prefixes = parsePrefixBlock(body);
+    const graphNode = DataFactory.namedNode(docUrl);
+
+    const deleteWhereRegex = /DELETE\s+WHERE\s*\{([\s\S]*?)\}/gi;
+    for (const match of body.matchAll(deleteWhereRegex)) {
+      const clause = match[1] ?? '';
+      for (const tripleMatch of clause.matchAll(/<([^>]+)>\s+<([^>]+)>\s+\?\w+/g)) {
+        const subject = DataFactory.namedNode(tripleMatch[1]);
+        const predicate = DataFactory.namedNode(tripleMatch[2]);
+        const existing = store.getQuads(subject, predicate, null, graphNode);
+        store.removeQuads(existing);
+      }
+    }
+
+    const extractBlockQuads = (keyword: 'DELETE' | 'INSERT'): Quad[] => {
+      const quads: Quad[] = [];
+      const regex = new RegExp(`${keyword}\\s+DATA\\s*\\{`, 'gi');
+      let match: RegExpExecArray | null;
+      while ((match = regex.exec(body)) !== null) {
+        let depth = 1;
+        let idx = match.index + match[0].length;
+        const start = idx;
+        while (idx < body.length && depth > 0) {
+          if (body[idx] === '{') depth += 1;
+          else if (body[idx] === '}') depth -= 1;
+          idx += 1;
+        }
+        let inner = body.slice(start, idx - 1).trim();
+        const graphMatch = inner.match(/^GRAPH\s+<[^>]+>\s*\{([\s\S]*)\}\s*$/i);
+        if (graphMatch) {
+          inner = graphMatch[1].trim();
+        }
+        if (!inner) continue;
+        const ttl = `${prefixes}\n${inner}`.replace(/PREFIX\s+([a-zA-Z0-9_-]*):\s*<([^>]+)>/gi, '@prefix $1: <$2> .');
+        const parsed = new Parser({ baseIRI: docUrl }).parse(ttl);
+        quads.push(...parsed);
+      }
+      return quads;
+    };
+
+    for (const quad of extractBlockQuads('DELETE')) {
+      store.removeQuads(store.getQuads(quad.subject, quad.predicate, quad.object, graphNode));
+    }
+    for (const quad of extractBlockQuads('INSERT')) {
+      store.addQuad(DataFactory.quad(quad.subject, quad.predicate, quad.object, graphNode));
+    }
+  };
+
+  const serializeDocument = (docUrl: string): string => {
+    const quads = store.getQuads(null, null, null, DataFactory.namedNode(docUrl))
+      .map((q) => DataFactory.quad(q.subject, q.predicate, q.object));
+    return new Writer({ format: 'text/turtle' }).quadsToString(quads);
+  };
+
+  const strongEtag = (content: string): string =>
+    `"${crypto.createHash('sha256').update(content).digest('hex').slice(0, 16)}"`;
+
+  const scopedView = (sparqlEndpointUrl: string): Store => {
+    const scopePrefix = sparqlEndpointUrl.replace(/-\/sparql(?:\?.*)?$/u, '');
+    const quads = store
+      .getQuads(null, null, null, null)
+      .filter((q) => q.graph.value.startsWith(scopePrefix))
+      .map((q) => DataFactory.quad(q.subject, q.predicate, q.object));
+    return new Store(quads);
+  };
+
+  const podFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+
+    if (url.includes('/-/sparql')) {
+      const parsedUrl = new URL(url);
+      const query = method === 'GET'
+        ? (parsedUrl.searchParams.get('query') ?? '')
+        : String(init?.body ?? '');
+      const view = scopedView(url);
+      if (/^\s*(?:PREFIX\s+\S+\s+<[^>]+>\s*)*ASK\b/iu.test(query)) {
+        const result = await engine.queryBoolean(query, { sources: [view] });
+        return new Response(JSON.stringify({ head: {}, boolean: result }), {
+          status: 200,
+          headers: { 'content-type': 'application/sparql-results+json' },
+        });
+      }
+      const stream = await engine.queryBindings(query, { sources: [view] });
+      const rows = await stream.toArray();
+      const vars = new Set<string>();
+      const bindings: Array<Record<string, unknown>> = [];
+      for (const row of rows) {
+        const entry: Record<string, unknown> = {};
+        for (const [key, term] of row) {
+          vars.add(key.value);
+          if (term.termType === 'NamedNode') {
+            entry[key.value] = { type: 'uri', value: term.value };
+          } else if (term.termType === 'Literal') {
+            entry[key.value] = { type: 'literal', value: term.value };
+          } else {
+            entry[key.value] = { type: 'bnode', value: term.value };
+          }
+        }
+        bindings.push(entry);
+      }
+      return new Response(JSON.stringify({ head: { vars: [...vars] }, results: { bindings } }), {
+        status: 200,
+        headers: { 'content-type': 'application/sparql-results+json' },
+      });
+    }
+
+    if (method === 'PATCH') {
+      applySparqlUpdate(url, String(init?.body ?? ''));
+      return new Response(null, { status: 204, headers: { etag: strongEtag(serializeDocument(url)) } });
+    }
+    if (method === 'PUT') {
+      const graphNode = DataFactory.namedNode(url);
+      store.removeQuads(store.getQuads(null, null, null, graphNode));
+      const body = String(init?.body ?? '');
+      if (body.trim()) {
+        for (const quad of new Parser({ baseIRI: url }).parse(body)) {
+          store.addQuad(DataFactory.quad(quad.subject, quad.predicate, quad.object, graphNode));
+        }
+      }
+      return new Response(null, { status: 201, headers: { etag: strongEtag(serializeDocument(url)) } });
+    }
+    if (method === 'HEAD') {
+      const ttl = serializeDocument(url);
+      return ttl.trim()
+        ? new Response(null, { status: 200, headers: { 'content-type': 'text/turtle', etag: strongEtag(ttl) } })
+        : new Response(null, { status: 404 });
+    }
+    if (method === 'GET') {
+      const ttl = serializeDocument(url);
+      return ttl.trim()
+        ? new Response(ttl, { status: 200, headers: { 'content-type': 'text/turtle', etag: strongEtag(ttl) } })
+        : new Response('Not Found', { status: 404 });
+    }
+    return new Response(null, { status: 405 });
+  });
+
+  return { store, podFetch };
+}
+
+function createDiffStagedTestSolidFs(canonicalDir: string) {
+  const stagingRoot = fs.mkdtempSync(path.join(TEST_ROOT, 'staging-'));
+
+  const listRecursive = (dir: string, base = dir): Map<string, Buffer> => {
+    const out = new Map<string, Buffer>();
+    if (!fs.existsSync(dir)) return out;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        for (const [rel, buf] of listRecursive(full, base)) out.set(rel, buf);
+      } else if (entry.isFile()) {
+        out.set(path.relative(base, full), fs.readFileSync(full));
+      }
+    }
+    return out;
+  };
+
+  const solidfs: SolidFS = {
+    prepare: async (input) => {
+      const stagingDir = fs.mkdtempSync(path.join(stagingRoot, 'run-'));
+      const baseline = listRecursive(canonicalDir);
+      for (const [rel, buf] of baseline) {
+        const dest = path.join(stagingDir, rel);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, buf);
+      }
+      const manifest = { workspace: input.workspace, cwd: stagingDir, projection: 'copy' as const, entries: [] };
+      return {
+        cwd: stagingDir,
+        manifest,
+        commit: async () => {
+          for (const [rel, buf] of listRecursive(stagingDir)) {
+            const before = baseline.get(rel);
+            if (!before || !before.equals(buf)) {
+              const target = path.join(canonicalDir, rel);
+              fs.mkdirSync(path.dirname(target), { recursive: true });
+              fs.writeFileSync(target, buf);
+            }
+          }
+          fs.rmSync(stagingDir, { recursive: true, force: true });
+          return manifest;
+        },
+        rollback: async () => {
+          fs.rmSync(stagingDir, { recursive: true, force: true });
+        },
+      };
+    },
+  };
+  return solidfs;
+}
+
+function flattenMessageText(message: Record<string, any> | undefined): string {
+  if (!message) return '';
+  if (typeof message.content === 'string') return message.content;
+  if (Array.isArray(message.content)) {
+    return message.content
+      .map((part) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : ''))
+      .join('\n');
+  }
+  return '';
+}
+
+async function waitForCondition(predicate: () => Promise<boolean> | boolean, timeoutMs = 25_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  throw new Error(`Condition not met within ${timeoutMs}ms`);
+}
+
+function runProcessCapture(
+  proc: ReturnType<MacOSSandbox['launch']>['process'],
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    proc.stdout?.on('data', (chunk) => out.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    proc.stderr?.on('data', (chunk) => err.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    proc.on('error', reject);
+    proc.on('close', (code) => resolve({
+      code,
+      stdout: Buffer.concat(out).toString('utf8'),
+      stderr: Buffer.concat(err).toString('utf8'),
+    }));
+  });
+}
+
+describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => {
+  afterAll(() => {
+    fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+  });
+
+  it('enforces readOnlyWorkdir and denyReadPaths at the OS kernel level in MacOSSandbox while allowing workdir reads and localhost curl', async () => {
+    const sandbox = new MacOSSandbox();
+    if (process.platform !== 'darwin' || !sandbox.isAvailable()) {
+      return;
+    }
+
+    fs.mkdirSync(TEST_ROOT, { recursive: true });
+    const workdir = fs.mkdtempSync(path.join(TEST_ROOT, 'ro-workdir-'));
+    const secretDir = fs.mkdtempSync(path.join(TEST_ROOT, 'denied-secret-'));
+    fs.writeFileSync(path.join(workdir, 'readme.txt'), 'WORK_READ_OK\n', 'utf8');
+    fs.writeFileSync(path.join(secretDir, 'id_rsa'), 'SUPER_SECRET_KEY\n', 'utf8');
+
+    const localServer = http.createServer((_req, res) => {
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true, ping: 'pong' }));
+    });
+    await new Promise<void>((resolve) => localServer.listen(0, '127.0.0.1', () => resolve()));
+    const address = localServer.address();
+    if (!address || typeof address === 'string') {
+      throw new Error('Failed to bind local test HTTP server');
+    }
+    const localUrl = `http://127.0.0.1:${address.port}/ping`;
+
+    try {
+      const env = { PATH: process.env.PATH ?? '/usr/bin:/bin' };
+
+      // 1. Writing to workdir is physically denied by macOS Seatbelt kernel policy.
+      const writeAttempt = await runProcessCapture(sandbox.launch({
+        workdir,
+        command: '/bin/sh',
+        args: ['-c', `echo hacked > "${path.join(workdir, 'hacked.txt')}"`],
+        env,
+        readOnlyWorkdir: true,
+        denyReadPaths: [secretDir],
+      }).process);
+      expect(writeAttempt.code).not.toBe(0);
+      expect(writeAttempt.stderr).toMatch(/Operation not permitted/i);
+      expect(fs.existsSync(path.join(workdir, 'hacked.txt'))).toBe(false);
+
+      // 2. Reading a denied sensitive host directory is physically denied by macOS Seatbelt.
+      const secretReadAttempt = await runProcessCapture(sandbox.launch({
+        workdir,
+        command: '/bin/sh',
+        args: ['-c', `cat "${path.join(secretDir, 'id_rsa')}"`],
+        env,
+        readOnlyWorkdir: true,
+        denyReadPaths: [secretDir],
+      }).process);
+      expect(secretReadAttempt.code).not.toBe(0);
+      expect(secretReadAttempt.stdout).not.toContain('SUPER_SECRET_KEY');
+      expect(secretReadAttempt.stderr).toMatch(/Operation not permitted/i);
+
+      // 3. Reading workdir and curling the local HTTP gateway both succeed cleanly.
+      const allowedAttempt = await runProcessCapture(sandbox.launch({
+        workdir,
+        command: '/bin/sh',
+        args: ['-c', `cat "${path.join(workdir, 'readme.txt')}" && curl -sf "${localUrl}"`],
+        env,
+        readOnlyWorkdir: true,
+        denyReadPaths: [secretDir],
+      }).process);
+      expect(allowedAttempt.code).toBe(0);
+      expect(allowedAttempt.stdout).toContain('WORK_READ_OK');
+      expect(allowedAttempt.stdout).toContain('"ping":"pong"');
+    } finally {
+      await new Promise<void>((resolve, reject) => localServer.close((err) => (err ? reject(err) : resolve())));
+    }
+  });
+
+  it('converges all routes onto standard /api/tasks, /api/tasks/:id/cancel, /api/reports, /v1/pod/sparql, enforces Worker/SuperAgent scope isolation, preserves human POST /api/tasks, works via thin CLI wrappers, and invalidates rotated/revoked TaskCredentials', async () => {
+    fs.mkdirSync(TEST_ROOT, { recursive: true });
+    const workspaceDir = fs.mkdtempSync(path.join(TEST_ROOT, 'auth-ws-'));
+    const workspaceRef = pathToFileURL(workspaceDir).href;
+
+    const pod = createInMemorySolidPod({
+      [`${POD_URL}settings/credentials.ttl`]: `@prefix udfs: <https://undefineds.co/ns#>.
+<${POD_URL}settings/credentials.ttl#cred1> udfs:apiKey "SECRET_PROVIDER_KEY" .`,
+    });
+
+    let activeCredential: TaskPodCredential | undefined = {
+      credentialRef: TASK_CREDENTIAL_REF,
+      version: 2,
+      clientId: 'task-client-v2',
+      clientSecret: 'never-leak-client-secret',
+    };
+
+    const taskCredentials = {
+      activeFor: async (ownerWebId: string) => (ownerWebId === WEB_ID ? activeCredential : undefined),
+      forRef: async (input: { credentialRef: string; ownerWebId: string; version?: number }) => {
+        if (!activeCredential || input.ownerWebId !== WEB_ID || input.credentialRef !== activeCredential.credentialRef) {
+          return undefined;
+        }
+        if (input.version !== undefined && input.version !== activeCredential.version) {
+          return undefined;
+        }
+        return activeCredential;
+      },
+    };
+
+    const sessions = {
+      session: vi.fn(async () => ({
+        webId: WEB_ID,
+        accessToken: 'solid-access-token',
+        expiresAt: Date.now() + 60_000,
+      })),
+      invalidate: vi.fn(),
+    } as unknown as SolidSessionFactory;
+
+    const ownerPodAccess = new OwnerPodAccess({
+      sessions,
+      taskCredentials,
+      fetch: pod.podFetch as unknown as typeof fetch,
+    });
+
+    const podStore = new PodChatKitStore({
+      podAccess: ownerPodAccess,
+      podBaseUrlResolver: async (owner) => (owner === WEB_ID ? POD_URL : undefined),
+    });
+
+    const taskAuthBindingService = new TaskAuthBindingService<StoreContext>({
+      repository: podStore,
+      taskCredentials,
+    });
+
+    const codec = new AesInvocationTokenCodec({
+      active: { kid: 'k1', secret: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789' },
+    });
+
+    let taskService!: TaskService<StoreContext>;
+    const superAgentHost = new SuperAgentHost<StoreContext>({
+      store: podStore,
+      getTaskService: () => taskService,
+      resolveRunContext: async (bindingId, ctx) => taskAuthBindingService.resolveRunContext(bindingId, ctx),
+      dispatchInBackground: false,
+      wakeInBackground: false,
+    });
+
+    taskService = new TaskService<StoreContext>({
+      store: podStore,
+      executeRuns: false,
+    });
+
+    const humanAuthenticator: Authenticator = {
+      canAuthenticate: (req) => req.headers.authorization === 'Bearer human-solid-session',
+      authenticate: async () => ({
+        success: true,
+        context: {
+          type: 'solid',
+          webId: WEB_ID,
+          accountId: WEB_ID,
+          viaApiKey: true,
+          clientId: 'human-client',
+          clientSecret: 'human-secret',
+          tokenType: 'Bearer',
+        },
+      }),
+    };
+
+    const gatewayAuthenticator = new GatewayApiKeyAuthenticator({
+      deployment: 'local',
+      invocationTokenCodec: codec,
+    });
+
+    const server = new ApiServer({
+      port: 0,
+      host: '127.0.0.1',
+      authMiddleware: new AuthMiddleware({
+        authenticator: new MultiAuthenticator({
+          authenticators: [humanAuthenticator, gatewayAuthenticator],
+        }),
+      }),
+    });
+
+    registerTaskRoutes(server, {
+      taskService,
+      runStore: podStore,
+      taskStore: podStore,
+      superAgentHost,
+    });
+
+    registerPodSparqlAndReportRoutes(server, {
+      superAgentHost,
+      store: podStore,
+      podAccess: ownerPodAccess,
+      podBaseUrlResolver: async (owner) => (owner === WEB_ID ? POD_URL : undefined),
+    });
+
+    // Sensitive sibling endpoints that MUST reject xpod_inv_v1 with 401.
+    for (const [method, routePath] of [
+      ['POST', '/v1/chatkit'],
+      ['POST', '/api/ai/task-credentials'],
+      ['GET', '/api/ai/gateway/keys'],
+    ] as const) {
+      server.route(method, routePath, async (_req, res) => {
+        res.statusCode = 200;
+        res.end(JSON.stringify({ leaked: true }));
+      });
+    }
+
+    await server.start();
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') {
+      throw new Error('Failed to start ApiServer');
+    }
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const boundContext = await taskAuthBindingService.resolveRunContext(TASK_CREDENTIAL_REF, {
+        userId: WEB_ID,
+        podUrl: POD_URL,
+        auth: { type: 'solid', webId: WEB_ID },
+      });
+      expect(boundContext).toBeDefined();
+
+      const authBinding = {
+        id: TASK_CREDENTIAL_REF,
+        kind: TaskAuthBindingKind.SOLID_CLIENT_CREDENTIALS,
+        webId: WEB_ID,
+        clientId: 'task-client-v2',
+        status: TaskAuthBindingStatus.ACTIVE,
+        createdAt: Math.floor(Date.now() / 1000),
+      };
+
+      const rootChain = createRootCausalChain({
+        rootTriggerId: 'trig-http-auth',
+        agentId: 'superagent',
+        maxHops: 4,
+      });
+
+      const parentCreated = await taskService.createTask({
+        title: 'Root SuperAgent HTTP task',
+        prompt: 'Orchestrate over standard HTTP routes',
+        workspace: workspaceRef,
+        runner: 'pi:pi',
+        triggerKind: TaskTriggerKind.ONCE,
+        authBinding,
+        agentId: 'superagent',
+        agentRole: 'superagent',
+        causalChain: rootChain,
+      }, boundContext!);
+
+      const issuer = new AiConnectionsInvocationKeyIssuer({
+        codec,
+        deployment: 'local',
+        baseUrl: `${baseUrl}/v1`,
+        audience: baseUrl,
+        issuer: baseUrl,
+      });
+
+      // Worker ALSO receives a signed actor identity, with narrow scopes only!
+      const workerToken = (await issuer.issue({
+        ...boundContext!,
+        actor: {
+          agentRole: 'worker',
+          agentId: 'worker-coder',
+          runId: 'task/worker/2026/12/03/runs.ttl#run_w_1',
+          threadId: 'task/worker/index.ttl#thread_w',
+          taskId: 'index.ttl#task_w',
+        },
+      })).apiKey;
+
+      const superAgentToken = (await issuer.issue({
+        ...boundContext!,
+        actor: {
+          agentRole: 'superagent',
+          agentId: 'superagent',
+          runId: parentCreated.run!.id,
+          threadId: parentCreated.task.thread,
+          taskId: parentCreated.task.id,
+        },
+      })).apiKey;
+
+      expect(workerToken).toMatch(/^xpod_inv_v1\./);
+      expect(superAgentToken).toMatch(/^xpod_inv_v1\./);
+      expect(codec.decode(workerToken)?.actor).toMatchObject({ agentRole: 'worker', agentId: 'worker-coder' });
+      expect(codec.decode(workerToken)?.scopes).toEqual(['models:read', 'inference:write']);
+      expect(codec.decode(superAgentToken)?.actor).toMatchObject({ agentRole: 'superagent', agentId: 'superagent' });
+      expect(codec.decode(superAgentToken)?.scopes).toEqual([
+        'models:read',
+        'inference:write',
+        'sparql:read',
+        'orchestrate:tasks',
+      ]);
+
+      // 1. Worker token is 401 on ALL SPARQL & standard task/report control routes!
+      for (const [method, routePath, body] of [
+        ['GET', '/v1/pod/sparql/schema', undefined],
+        ['POST', '/v1/pod/sparql', { query: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5' }],
+        ['POST', '/api/tasks', { instruction: 'hijack' }],
+        ['POST', `/api/tasks/${encodeURIComponent(parentCreated.task.id)}/cancel`, { reason: 'hijack' }],
+        ['POST', '/api/reports', { taskId: parentCreated.task.id, verdict: 'approved', summary: 'hijack' }],
+      ] as const) {
+        const res = await fetch(`${baseUrl}${routePath}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${workerToken}`,
+            ...(body ? { 'content-type': 'application/json' } : {}),
+          },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        });
+        expect(res.status, `worker ${method} ${routePath}`).toBe(401);
+      }
+
+      // 2. SuperAgent token is STILL 401 on non-allowlisted registered endpoints (including GET /api/tasks)!
+      for (const [method, routePath] of [
+        ['GET', '/api/tasks'],
+        ['POST', '/v1/chatkit'],
+        ['POST', '/api/ai/task-credentials'],
+        ['GET', '/api/ai/gateway/keys'],
+      ] as const) {
+        const res = await fetch(`${baseUrl}${routePath}`, {
+          method,
+          headers: { authorization: `Bearer ${superAgentToken}` },
+        });
+        expect(res.status, `superagent ${method} ${routePath}`).toBe(401);
+      }
+
+      // Parallel /v1/superagent/* route is gone (404 Not Found).
+      const removedRouteRes = await fetch(`${baseUrl}/v1/superagent/tasks/dispatch`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${superAgentToken}` },
+      });
+      expect(removedRouteRes.status).toBe(404);
+
+      // 3. Human interactive POST /api/tasks (todo) continues working identically!
+      const humanTodoRes = await fetch(`${baseUrl}/api/tasks`, {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer human-solid-session',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          kind: 'todo',
+          prompt: 'Human checklist item',
+          workspace: workspaceRef,
+        }),
+      });
+      expect(humanTodoRes.status).toBe(200);
+      const humanTodo = await humanTodoRes.json() as { task: { instruction: string } };
+      expect(humanTodo.task.instruction).toBe('Human checklist item');
+
+      // 4. Thin CLI wrappers work cleanly with XPOD_GATEWAY_URL + XPOD_INVOCATION_TOKEN against the standard routes!
+      const cliEnv = {
+        XPOD_GATEWAY_URL: baseUrl,
+        XPOD_INVOCATION_TOKEN: superAgentToken,
+      };
+
+      const schemaText = await executeRdfSparqlCommand({ schema: true, asText: true }, { env: cliEnv });
+      expect(String(schemaText)).toContain('Xpod Read-Only Pod SPARQL Schema');
+
+      const sparqlData = await executeRdfSparqlCommand({
+        scope: '.data/task/',
+        query: 'PREFIX udfs: <https://undefineds.co/ns#> SELECT ?task ?status WHERE { ?task a udfs:Task ; udfs:status ?status . } LIMIT 10',
+      }, { env: cliEnv }) as { ok: boolean; rowCount: number };
+      expect(sparqlData.ok).toBe(true);
+      expect(sparqlData.rowCount).toBeGreaterThanOrEqual(1);
+      expect(JSON.stringify(sparqlData)).not.toContain('SECRET_PROVIDER_KEY');
+
+      const badScopeRes = await fetch(`${baseUrl}/v1/pod/sparql`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          scope: 'settings/',
+          query: 'SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 5',
+        }),
+      });
+      expect(badScopeRes.status).toBe(400);
+
+      // Dispatch via standard POST /api/tasks (forged causalChain in raw HTTP request MUST be ignored!)
+      const rawDispatchRes = await fetch(`${baseUrl}/api/tasks`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          title: 'Worker task via standard POST /api/tasks',
+          instruction: 'Implement module X',
+          targetAgentId: 'worker-x',
+          ownedPaths: ['src/x.ts'],
+          causalChain: { rootTriggerId: 'forged', hopCount: 0, maxHops: 99, visitedAgents: ['hacker'] },
+        }),
+      });
+      expect(rawDispatchRes.status).toBe(200);
+      const dispatched = await rawDispatchRes.json() as {
+        ok: boolean;
+        taskId: string;
+        causalChain: { rootTriggerId: string; hopCount: number; maxHops: number };
+      };
+      expect(dispatched.ok).toBe(true);
+      expect(dispatched.causalChain.rootTriggerId).toBe('trig-http-auth');
+      expect(dispatched.causalChain.hopCount).toBe(1);
+      expect(dispatched.causalChain.maxHops).toBe(4);
+
+      // Also dispatch via thin CLI `xpod task dispatch` wrapper
+      const cliDispatched = await executeTaskDispatchCommand({
+        title: 'Worker via CLI',
+        instruction: 'Implement module Y',
+        targetAgentId: 'worker-y',
+        ownedPaths: ['src/y.ts'],
+      }, { env: cliEnv }) as { ok: boolean; taskId: string };
+      expect(cliDispatched.ok).toBe(true);
+      expect(typeof cliDispatched.taskId).toBe('string');
+
+      // Self-cancellation returns 409 on standard POST /api/tasks/:taskId/cancel
+      const selfCancelRes = await fetch(
+        `${baseUrl}/api/tasks/${encodeURIComponent(parentCreated.task.id)}/cancel`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${superAgentToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ reason: 'try to cancel self' }),
+        },
+      );
+      expect(selfCancelRes.status).toBe(409);
+
+      // Cancel child task via thin CLI `xpod task cancel` wrapper
+      const cancelled = await executeTaskCancelCommand({
+        taskId: dispatched.taskId,
+        reason: 'Superseded by new plan',
+      }, { env: cliEnv });
+      expect(cancelled).toMatchObject({ ok: true, superseded: true, reason: 'Superseded by new plan' });
+
+      // Submit report via thin CLI `xpod report submit` wrapper (POST /api/reports)
+      const report = await executeReportSubmitCommand({
+        taskId: dispatched.taskId,
+        verdict: 'approved',
+        summary: 'Verified via standard HTTP routes and CLI wrapper.',
+        findings: ['Clean dispatch and cancel lifecycle'],
+        nextAction: 'deliver_to_user',
+      }, { env: cliEnv });
+      expect(report).toMatchObject({ ok: true, reportOutcome: 'accepted' });
+
+      // 4b. Red-team hardening checks: workspace containment, symlink escape, missing run fail-closed,
+      //     report ownership 404, and forged reviewerAgentId ignored for both SuperAgent & human callers.
+      const siblingDir = fs.mkdtempSync(path.join(TEST_ROOT, 'sibling-ws-'));
+      const validSubDir = path.join(workspaceDir, 'packages', 'sub');
+      fs.mkdirSync(validSubDir, { recursive: true });
+      const escapeLink = path.join(workspaceDir, 'escape-link');
+      fs.symlinkSync(siblingDir, escapeLink);
+
+      for (const badWorkspace of [
+        'file:///Users/alice/.ssh',
+        'file:///',
+        pathToFileURL(siblingDir).href,
+        'https://storage.example/alice/settings/',
+        `${workspaceRef}/../sibling`,
+        `${workspaceRef}/%2e%2e/sibling`,
+        pathToFileURL(escapeLink).href,
+      ]) {
+        const escapeRes = await fetch(`${baseUrl}/api/tasks`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${superAgentToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            title: 'Escape attempt',
+            instruction: 'Try to escape parent workspace',
+            targetAgentId: 'worker-escape',
+            workspace: badWorkspace,
+          }),
+        });
+        expect(escapeRes.status, `workspace escape ${badWorkspace}`).toBe(400);
+      }
+
+      // Legitimate child subdirectory inside parent workspace IS permitted.
+      const subWsRes = await fetch(`${baseUrl}/api/tasks`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          title: 'Valid child workspace',
+          instruction: 'Work inside child subdirectory',
+          targetAgentId: 'worker-sub',
+          workspace: pathToFileURL(validSubDir).href,
+        }),
+      });
+      expect(subWsRes.status).toBe(200);
+
+      // Missing authoritative Run in RunStore MUST fail closed (never fall back to hopCount: 0).
+      const missingRunToken = (await issuer.issue({
+        ...boundContext!,
+        actor: {
+          agentRole: 'superagent',
+          agentId: 'superagent',
+          runId: 'task/missing/2026/12/03/runs.ttl#run_does_not_exist',
+          threadId: parentCreated.task.thread,
+          taskId: parentCreated.task.id,
+        },
+      })).apiKey;
+      const missingRunRes = await fetch(`${baseUrl}/api/tasks`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${missingRunToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          title: 'Forged runId dispatch',
+          instruction: 'Should fail closed when runId is missing',
+          targetAgentId: 'worker-z',
+        }),
+      });
+      expect(missingRunRes.status).toBe(400);
+
+      // POST /api/reports returns 404 for non-existent taskId and cross-owner taskId.
+      const missingTaskReportRes = await fetch(`${baseUrl}/api/reports`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          taskId: 'index.ttl#nonexistent_task',
+          verdict: 'approved',
+          summary: 'Should not create report for missing task',
+        }),
+      });
+      expect(missingTaskReportRes.status).toBe(404);
+
+      // Seed a task in the store whose authBinding owner is another WebID (Bob) and verify Alice gets 404.
+      await podStore.saveTask({
+        id: 'index.ttl#bob_foreign_task',
+        title: "Bob's private task",
+        prompt: 'Bob task',
+        status: 'active',
+        workspace: workspaceRef,
+        runner: 'pi:pi',
+        triggerKind: TaskTriggerKind.ONCE,
+        authBinding: {
+          id: `${TASK_CREDENTIAL_REF_PREFIX}bob_grant_1`,
+          kind: TaskAuthBindingKind.SOLID_CLIENT_CREDENTIALS,
+          webId: 'https://id.example/bob/profile/card#me',
+          clientId: 'bob-client',
+          status: TaskAuthBindingStatus.ACTIVE,
+          createdAt: Math.floor(Date.now() / 1000),
+        },
+        createdAt: Math.floor(Date.now() / 1000),
+        updatedAt: Math.floor(Date.now() / 1000),
+      }, boundContext!);
+      const crossOwnerReportRes = await fetch(`${baseUrl}/api/reports`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          taskId: 'index.ttl#bob_foreign_task',
+          verdict: 'approved',
+          summary: 'Cross-owner report attempt',
+        }),
+      });
+      expect(crossOwnerReportRes.status).toBe(404);
+
+      // Forged body.reviewerAgentId is ignored for both SuperAgent actor and human session.
+      const forgedActorReportRes = await fetch(`${baseUrl}/api/reports`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          taskId: dispatched.taskId,
+          verdict: 'approved',
+          summary: 'Actor reviewer identity check',
+          reviewerAgentId: 'urn:xpod:agent:evil-impersonator',
+        }),
+      });
+      expect(forgedActorReportRes.status).toBe(200);
+      const forgedActorReportBody = await forgedActorReportRes.json() as { reportId: string };
+
+      const forgedHumanReportRes = await fetch(`${baseUrl}/api/reports`, {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer human-solid-session',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          taskId: dispatched.taskId,
+          verdict: 'approved',
+          summary: 'Human reviewer identity check',
+          reviewerAgentId: 'urn:xpod:agent:evil-impersonator',
+        }),
+      });
+      expect(forgedHumanReportRes.status).toBe(200);
+      const forgedHumanReportBody = await forgedHumanReportRes.json() as { reportId: string };
+
+      const storedReports = await podStore.listReports(boundContext!);
+      const actorStored = storedReports.find((item) => item.id === forgedActorReportBody.reportId);
+      const humanStored = storedReports.find((item) => item.id === forgedHumanReportBody.reportId);
+      expect(actorStored?.reviewer).toBe('urn:xpod:agent:superagent');
+      expect(humanStored?.reviewer).toBe(WEB_ID);
+
+      // 5. After TaskCredential version rotation or revocation, the existing xpod_inv_v1 immediately fails with 401 on BOTH /v1/pod/sparql and /api/tasks!
+      activeCredential = { ...activeCredential, version: 3 };
+      const rotatedRes = await fetch(`${baseUrl}/v1/pod/sparql`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ query: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5' }),
+      });
+      expect(rotatedRes.status).toBe(401);
+
+      const rotatedDispatchRes = await fetch(`${baseUrl}/api/tasks`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          title: 'Rotated cred dispatch',
+          instruction: 'Must fail with 401 instead of swallowing pod auth failure',
+          targetAgentId: 'worker-rot',
+        }),
+      });
+      expect(rotatedDispatchRes.status).toBe(401);
+
+      activeCredential = undefined;
+      const revokedRes = await fetch(`${baseUrl}/v1/pod/sparql`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ query: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5' }),
+      });
+      expect(revokedRes.status).toBe(401);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('runs an end-to-end sandboxed SuperAgent (0 orchestration customTools) using real bash + curl against standard /api/tasks, /v1/pod/sparql, /api/tasks/:id/cancel, and /api/reports', async () => {
+    const sandbox = new MacOSSandbox();
+    if (process.platform !== 'darwin' || !sandbox.isAvailable() || !fs.existsSync(DIST_WORKER_PATH)) {
+      return;
+    }
+
+    fs.mkdirSync(TEST_ROOT, { recursive: true });
+    const canonicalWorkspaceDir = fs.mkdtempSync(path.join(TEST_ROOT, 'e2e-sandbox-ws-'));
+    const workspaceRef = pathToFileURL(canonicalWorkspaceDir).href;
+    fs.writeFileSync(path.join(canonicalWorkspaceDir, 'spec.md'), '# Spec\nOutput must say HELLO_OPTION2_V2.\n', 'utf8');
+
+    const pod = createInMemorySolidPod();
+    const credential: TaskPodCredential = {
+      credentialRef: TASK_CREDENTIAL_REF,
+      version: 5,
+      clientId: 'task-client-e2e',
+      clientSecret: 'super-secret-e2e-never-leak',
+    };
+    const taskCredentials = {
+      activeFor: async (ownerWebId: string) => (ownerWebId === WEB_ID ? credential : undefined),
+      forRef: async (input: { credentialRef: string; ownerWebId: string; version?: number }) => (
+        input.ownerWebId === WEB_ID
+        && input.credentialRef === credential.credentialRef
+        && (input.version === undefined || input.version === credential.version)
+          ? credential
+          : undefined
+      ),
+    };
+    const sessions = {
+      session: vi.fn(async () => ({
+        webId: WEB_ID,
+        accessToken: 'solid-e2e-token',
+        expiresAt: Date.now() + 60_000,
+      })),
+      invalidate: vi.fn(),
+    } as unknown as SolidSessionFactory;
+    const ownerPodAccess = new OwnerPodAccess({
+      sessions,
+      taskCredentials,
+      fetch: pod.podFetch as unknown as typeof fetch,
+    });
+    const podStore = new PodChatKitStore({
+      podAccess: ownerPodAccess,
+      podBaseUrlResolver: async (owner) => (owner === WEB_ID ? POD_URL : undefined),
+    });
+    const taskAuthBindingService = new TaskAuthBindingService<StoreContext>({
+      repository: podStore,
+      taskCredentials,
+    });
+
+    const codec = new AesInvocationTokenCodec({
+      active: { kid: 'e2e-k1', secret: '1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff' },
+    });
+
+    const capturedRequests: CapturedInferenceRequest[] = [];
+    let dispatchedV1TaskId: string | undefined;
+    let observedWriteDeniedInSandbox = false;
+    let observedSparqlRows = 0;
+    let completionSeq = 0;
+
+    const respondToModel = (req: CapturedInferenceRequest): ScriptedInferenceReply => {
+      const userMessages = req.messages.filter((m) => m.role === 'user');
+      const lastUserText = flattenMessageText(userMessages[userMessages.length - 1]);
+      const toolMessages = req.messages.filter((m) => m.role === 'tool');
+      const lastToolText = flattenMessageText(toolMessages[toolMessages.length - 1]);
+      const isWorker = req.toolNames.includes('write');
+
+      if (!isWorker) {
+        // === SANDBOXED SUPERAGENT (read, grep, find, ls, bash — ZERO orchestration customTools!) ===
+        if (lastUserText.includes('/api/reports')) {
+          if (toolMessages.length === 0) {
+            return {
+              toolCalls: [{
+                id: 'sa_rev_sparql',
+                name: 'bash',
+                arguments: {
+                  command: [
+                    'curl -sf -X POST "$XPOD_GATEWAY_URL/v1/pod/sparql"',
+                    '-H "Authorization: Bearer $XPOD_INVOCATION_TOKEN"',
+                    '-H "Content-Type: application/json"',
+                    '-d \'{"scope":".data/","query":"PREFIX udfs: <https://undefineds.co/ns#> SELECT ?ev ?run WHERE { ?ev a udfs:Evidence ; udfs:run ?run . } LIMIT 10"}\'',
+                  ].join(' '),
+                },
+              }],
+            };
+          }
+          if (toolMessages.length === 1) {
+            return {
+              toolCalls: [{
+                id: 'sa_rev_read_file',
+                name: 'read',
+                arguments: { path: 'artifact.txt' },
+              }],
+            };
+          }
+          if (toolMessages.length === 2) {
+            const taskMatch = lastUserText.match(/task "([^"]+)"/);
+            const runMatch = lastUserText.match(/\(run "([^"]+)"\)/);
+            const evMatch = lastUserText.match(/Recorded evidence IDs:\s*([^\n]+)/);
+            const evidenceIds = evMatch ? evMatch[1].split(',').map((s) => s.trim()).filter(Boolean) : [];
+            const payload = JSON.stringify({
+              taskId: taskMatch?.[1] ?? '',
+              ...(runMatch?.[1] ? { runId: runMatch[1] } : {}),
+              verdict: 'approved',
+              summary: 'Sandboxed bash SuperAgent verified artifact.txt and Pod Evidence via standard HTTP routes.',
+              evidenceIds,
+              findings: ['artifact.txt contains HELLO_OPTION2_V2', '0 orchestration customTools used'],
+              nextAction: 'deliver_to_user',
+            });
+            return {
+              toolCalls: [{
+                id: 'sa_rev_submit_report',
+                name: 'bash',
+                arguments: {
+                  command: `curl -sf -X POST "$XPOD_GATEWAY_URL/api/reports" -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" -H "Content-Type: application/json" -d '${payload}'`,
+                },
+              }],
+            };
+          }
+          return { text: 'Review report submitted via standard POST /api/reports.' };
+        }
+
+        // Initial orchestration turn:
+        if (toolMessages.length === 0) {
+          return {
+            toolCalls: [{
+              id: 'sa_probe_ro',
+              name: 'bash',
+              arguments: {
+                command: 'if echo hacked > hacked.txt 2>&1; then echo WRITE_UNEXPECTEDLY_SUCCEEDED; else echo OS_WRITE_DENIED; fi',
+              },
+            }],
+          };
+        }
+        if (toolMessages.length === 1) {
+          if (lastToolText.includes('OS_WRITE_DENIED')) {
+            observedWriteDeniedInSandbox = true;
+          }
+          const body = JSON.stringify({
+            title: 'Worker v1 (to be replaced)',
+            instruction: 'WORKER_V1_OLD: wait or draft v1',
+            targetAgentId: 'worker-v1',
+            ownedPaths: ['artifact.txt'],
+            notifyOnFinish: false,
+            waitForCompletion: false,
+          });
+          return {
+            toolCalls: [{
+              id: 'sa_dispatch_v1',
+              name: 'bash',
+              arguments: {
+                command: `curl -sf -X POST "$XPOD_GATEWAY_URL/api/tasks" -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" -H "Content-Type: application/json" -d '${body}'`,
+              },
+            }],
+          };
+        }
+        if (toolMessages.length === 2) {
+          const parsed = JSON.parse(lastToolText.trim()) as { taskId?: string };
+          dispatchedV1TaskId = parsed.taskId;
+          return {
+            toolCalls: [{
+              id: 'sa_query_sparql',
+              name: 'bash',
+              arguments: {
+                command: [
+                  'curl -sf -X POST "$XPOD_GATEWAY_URL/v1/pod/sparql"',
+                  '-H "Authorization: Bearer $XPOD_INVOCATION_TOKEN"',
+                  '-H "Content-Type: application/json"',
+                  '-d \'{"scope":".data/task/","query":"PREFIX udfs: <https://undefineds.co/ns#> SELECT ?task ?status WHERE { ?task a udfs:Task ; udfs:status ?status . } LIMIT 20"}\'',
+                ].join(' '),
+              },
+            }],
+          };
+        }
+        if (toolMessages.length === 3) {
+          const parsed = JSON.parse(lastToolText.trim()) as { rowCount?: number };
+          observedSparqlRows = parsed.rowCount ?? 0;
+          const encodedTaskId = encodeURIComponent(dispatchedV1TaskId ?? '');
+          return {
+            toolCalls: [{
+              id: 'sa_cancel_v1',
+              name: 'bash',
+              arguments: {
+                command: `curl -sf -X POST "$XPOD_GATEWAY_URL/api/tasks/${encodedTaskId}/cancel" -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" -H "Content-Type: application/json" -d '{"reason":"Replace with v2"}'`,
+              },
+            }],
+          };
+        }
+        if (toolMessages.length === 4) {
+          const body = JSON.stringify({
+            title: 'Worker v2 (final)',
+            instruction: 'WORKER_V2_FINAL: Write HELLO_OPTION2_V2 to artifact.txt',
+            targetAgentId: 'worker-v2',
+            ownedPaths: ['artifact.txt'],
+          });
+          return {
+            toolCalls: [{
+              id: 'sa_dispatch_v2',
+              name: 'bash',
+              arguments: {
+                command: `curl -sf -X POST "$XPOD_GATEWAY_URL/api/tasks" -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" -H "Content-Type: application/json" -d '${body}'`,
+              },
+            }],
+          };
+        }
+        return { text: 'Dispatched v1, queried SPARQL, cancelled v1, and dispatched v2 via standard routes.' };
+      }
+
+      // === WORKER TURNS ===
+      if (lastUserText.includes('WORKER_V1_OLD')) {
+        return { text: 'v1 placeholder' };
+      }
+      if (toolMessages.length === 0) {
+        return {
+          toolCalls: [{
+            id: 'worker_v2_write',
+            name: 'write',
+            arguments: {
+              path: 'artifact.txt',
+              content: 'HELLO_OPTION2_V2\n',
+            },
+          }],
+        };
+      }
+      return { text: 'Worker v2 wrote artifact.txt with HELLO_OPTION2_V2.' };
+    };
+
+    let taskService!: TaskService<StoreContext>;
+    const superAgentHost = new SuperAgentHost<StoreContext>({
+      store: podStore,
+      getTaskService: () => taskService,
+      resolveRunContext: async (bindingId, ctx) => taskAuthBindingService.resolveRunContext(bindingId, ctx),
+      dispatchInBackground: true,
+      wakeInBackground: true,
+    });
+
+    const authenticator = new GatewayApiKeyAuthenticator({
+      deployment: 'local',
+      invocationTokenCodec: codec,
+    });
+
+    const server = new ApiServer({
+      port: 0,
+      host: '127.0.0.1',
+      authMiddleware: new AuthMiddleware({ authenticator }),
+    });
+
+    // Wire canonical TaskHandler + PodSparql/Report handler — ZERO /v1/superagent/* routes!
+    const issuerHolder: { issuer?: AiConnectionsInvocationKeyIssuer } = {};
+    const stagedFs = createDiffStagedTestSolidFs(canonicalWorkspaceDir);
+    const runtimeDriver = new PiAgentRuntimeDriver({
+      piSdk: pi,
+      solidfs: stagedFs,
+      solidfsProjection: 'copy',
+      agentLoopIsolation: 'sandboxed-process',
+      requireSandbox: true,
+      workerPath: DIST_WORKER_PATH,
+    });
+    const runBackend = new InngestRunExecutionBackend({
+      store: podStore,
+      runtimeDriver,
+      aiConnectionInvocationKeyIssuer: {
+        issue: (ctx) => issuerHolder.issuer!.issue(ctx),
+      },
+      durableDelivery: false,
+      executeInline: true,
+      onRunFinished: async (event, ctx) => {
+        await superAgentHost.handleRunFinished(event, ctx);
+      },
+    });
+    taskService = new TaskService<StoreContext>({
+      store: podStore,
+      executionBackend: runBackend,
+      aiConnectionInvocationKeyIssuer: {
+        issue: (ctx) => issuerHolder.issuer!.issue(ctx),
+      },
+      requireAiConnectionsInvocationKeyIssuer: true,
+    });
+
+    registerTaskRoutes(server, {
+      taskService,
+      runStore: podStore,
+      taskStore: podStore,
+      superAgentHost,
+    });
+
+    registerPodSparqlAndReportRoutes(server, {
+      superAgentHost,
+      store: podStore,
+      podAccess: ownerPodAccess,
+      podBaseUrlResolver: async (owner) => (owner === WEB_ID ? POD_URL : undefined),
+    });
+
+    server.post('/v1/chat/completions', async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        model?: string;
+        messages?: Array<Record<string, any>>;
+        tools?: Array<{ function?: { name?: string } }>;
+      };
+      const captured: CapturedInferenceRequest = {
+        authorization: typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+        model: body.model,
+        messages: body.messages ?? [],
+        toolNames: (body.tools ?? [])
+          .map((tool) => tool.function?.name)
+          .filter((name): name is string => typeof name === 'string'),
+      };
+      capturedRequests.push(captured);
+      const reply = respondToModel(captured);
+      completionSeq += 1;
+      const model = body.model ?? 'kimi-k3';
+
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      const writeChunk = (delta: Record<string, unknown>, finishReason: string | null) => {
+        res.write(`data: ${JSON.stringify({
+          id: `chatcmpl-sb-${completionSeq}`,
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model,
+          choices: [{ index: 0, delta, finish_reason: finishReason }],
+        })}\n\n`);
+      };
+      if (reply.toolCalls && reply.toolCalls.length > 0) {
+        writeChunk({
+          role: 'assistant',
+          content: null,
+          tool_calls: reply.toolCalls.map((call, index) => ({
+            index,
+            id: call.id,
+            type: 'function',
+            function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+          })),
+        }, null);
+        writeChunk({}, 'tool_calls');
+      } else {
+        writeChunk({ role: 'assistant', content: reply.text ?? 'OK' }, null);
+        writeChunk({}, 'stop');
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+
+    await server.start();
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') {
+      throw new Error('Failed to start E2E ApiServer');
+    }
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    issuerHolder.issuer = new AiConnectionsInvocationKeyIssuer({
+      codec,
+      deployment: 'local',
+      baseUrl: `${baseUrl}/v1`,
+      audience: baseUrl,
+      issuer: baseUrl,
+      resolveModel: async () => 'kimi-k3',
+    });
+
+    try {
+      const boundContext = await taskAuthBindingService.resolveRunContext(TASK_CREDENTIAL_REF, {
+        userId: WEB_ID,
+        podUrl: POD_URL,
+        auth: { type: 'solid', webId: WEB_ID },
+      });
+
+      const authBinding = {
+        id: TASK_CREDENTIAL_REF,
+        kind: TaskAuthBindingKind.SOLID_CLIENT_CREDENTIALS,
+        webId: WEB_ID,
+        clientId: 'task-client-e2e',
+        status: TaskAuthBindingStatus.ACTIVE,
+        createdAt: Math.floor(Date.now() / 1000),
+      };
+
+      const rootResult = await taskService.createTask({
+        title: 'Sandboxed bash SuperAgent root task',
+        prompt: 'Orchestrate worker v1 -> SPARQL inspect -> cancel v1 -> dispatch v2 -> review.',
+        workspace: workspaceRef,
+        runner: 'pi:pi',
+        triggerKind: TaskTriggerKind.ONCE,
+        authBinding,
+        agentId: 'superagent',
+        agentRole: 'superagent',
+        causalChain: createRootCausalChain({
+          rootTriggerId: 'trig-sandbox-bash-e2e',
+          agentId: 'superagent',
+          maxHops: 6,
+        }),
+      }, boundContext!);
+
+      expect(rootResult.run?.error).toBeUndefined();
+      expect(rootResult.run?.status).toBe(RunStatus.COMPLETED);
+
+      await waitForCondition(async () => {
+        const reports = await podStore.listReports(boundContext!);
+        return reports.length >= 1;
+      }, 30_000);
+
+      // Verify OS kernel blocked SuperAgent from writing to workdir!
+      expect(observedWriteDeniedInSandbox).toBe(true);
+      expect(fs.existsSync(path.join(canonicalWorkspaceDir, 'hacked.txt'))).toBe(false);
+      expect(observedSparqlRows).toBeGreaterThanOrEqual(2);
+
+      // Verify SuperAgent had read/grep/find/ls/bash, NO write/edit, and ZERO orchestration customTools!
+      const superAgentRequests = capturedRequests.filter((r) => !r.toolNames.includes('write'));
+      const workerRequests = capturedRequests.filter((r) => r.toolNames.includes('write'));
+      expect(superAgentRequests.length).toBeGreaterThanOrEqual(8);
+      expect(workerRequests.length).toBeGreaterThanOrEqual(2);
+
+      for (const req of superAgentRequests) {
+        expect(req.authorization).toMatch(/^Bearer xpod_inv_v1\./);
+        expect(req.authorization).not.toContain('sk-');
+        expect(req.authorization).not.toContain('super-secret-e2e-never-leak');
+        const decoded = codec.decode(req.authorization!.slice('Bearer '.length));
+        expect(decoded?.actor?.agentRole).toBe('superagent');
+        expect(req.toolNames).toEqual(expect.arrayContaining(['read', 'grep', 'find', 'ls', 'bash']));
+        expect(req.toolNames).not.toContain('write');
+        expect(req.toolNames).not.toContain('edit');
+        for (const legacyTool of SUPERAGENT_ORCHESTRATION_TOOL_NAMES) {
+          expect(req.toolNames).not.toContain(legacyTool);
+        }
+      }
+
+      // Verify Workers ALSO carry signed actor identity (agentRole: 'worker') with narrow scopes only!
+      for (const req of workerRequests) {
+        expect(req.authorization).toMatch(/^Bearer xpod_inv_v1\./);
+        const decoded = codec.decode(req.authorization!.slice('Bearer '.length));
+        expect(decoded?.actor?.agentRole).toBe('worker');
+        expect(decoded?.scopes).toEqual(['models:read', 'inference:write']);
+      }
+
+      // Verify Worker v2 wrote artifact.txt cleanly and v1 was cancelled/superseded.
+      expect(fs.readFileSync(path.join(canonicalWorkspaceDir, 'artifact.txt'), 'utf8')).toContain('HELLO_OPTION2_V2');
+      const cancelledV1 = await podStore.loadTask(dispatchedV1TaskId!, boundContext!);
+      expect(cancelledV1.metadata?.superseded).toBe(true);
+
+      // Verify Review Report persisted via standard POST /api/reports!
+      const reports = await podStore.listReports(boundContext!);
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toMatchObject({
+        reportKind: ReportKind.REVIEW,
+        status: ReportStatus.PUBLISHED,
+        outcome: ReportOutcome.ACCEPTED,
+        reviewer: 'urn:xpod:agent:superagent',
+      });
+      expect(reports[0].summary).toContain('Sandboxed bash SuperAgent verified');
+
+      await runBackend.close();
+    } finally {
+      await server.stop();
+    }
+  }, 45_000);
+});

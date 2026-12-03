@@ -33,6 +33,7 @@ import { createGrantedTaskAgentResolver } from '../tasks/TaskAgentBinding';
 import { createTaskCredentialSource } from '../tasks/TaskCredentialStore';
 import { registerTaskRoutes } from '../handlers/TaskHandler';
 import { registerRunRoutes } from '../handlers/RunHandler';
+import { registerPodSparqlAndReportRoutes } from '../handlers/SuperAgentHttpHandler';
 import { registerMatrixRoutes } from '../handlers/MatrixHandler';
 import { registerCoordinationRoutes } from '../handlers/CoordinationHandler';
 import { registerDashboardRoutes } from '../handlers/DashboardHandler';
@@ -209,10 +210,23 @@ function registerSharedRoutes(
   registerChatKitRoutes(server, { chatKitService });
   registerChatKitV1Routes(server, { store: chatKitStore });
   registerRunRoutes(server, { runStore: chatKitStore });
+  const superAgentHost = container.resolve('superAgentHost');
+  registerPodSparqlAndReportRoutes(server, {
+    superAgentHost,
+    store: chatKitStore,
+    podAccess: ownerPodAccess,
+    podBaseUrlResolver: async (webId) => {
+      const pod = await podLookupRepository.findByWebId(webId);
+      return pod?.storageUrl ?? pod?.baseUrl;
+    },
+  });
   const taskCredentialStore = container.resolve('taskCredentialStore', { allowUnregistered: true });
   const taskIssuer = config.solidBaseUrl ?? config.publicUrl;
   registerTaskRoutes(server, {
-    taskService: container.resolve('taskService'), runStore: chatKitStore,
+    taskService: container.resolve('taskService'),
+    runStore: chatKitStore,
+    taskStore: chatKitStore,
+    superAgentHost,
     ...(taskCredentialStore && taskIssuer ? { resolveAgentBinding: createGrantedTaskAgentResolver(createTaskCredentialSource({ store: taskCredentialStore, issuer: taskIssuer })) } : {}),
     resolveExecutionContext: (task, context) => task.authBinding ? container.resolve('taskAuthBindingService').resolveRunContext(task.authBinding.id, context) : Promise.resolve(undefined),
   });

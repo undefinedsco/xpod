@@ -103,6 +103,16 @@ export interface PiAgentRuntimeDriverOptions {
    * process if sandbox-exec/bubblewrap is unavailable.
    */
   requireSandbox?: boolean;
+  /**
+   * When true, SuperAgent runs without host-bound customTools automatically execute
+   * inside a read-only OS sandbox (whenever the host provides one), even in local mode.
+   */
+  sandboxSuperAgent?: boolean;
+  /**
+   * Internal flag passed to sandboxed child workers running under `readOnlyWorkdir: true`:
+   * permits `bash` alongside read-only tools for SuperAgent while keeping `write`/`edit` stripped.
+   */
+  sandboxedReadOnlyBash?: boolean;
   workerPath?: string;
   sandboxedLoopRunner?: (input: RunExecutionInput, workdir: string) => AsyncIterable<AgentRuntimeEvent>;
   sessionRootDir?: string;
@@ -218,7 +228,13 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       return;
     }
 
-    if (this.options.agentLoopIsolation === 'sandboxed-process') {
+    const role = this.resolveAgentRole(input.config);
+    const runSuperAgentInSandbox = this.options.sandboxSuperAgent === true
+      && role === 'superagent'
+      && customTools.length === 0
+      && (Boolean(this.options.sandboxedLoopRunner) || SandboxFactory.isAvailable());
+
+    if (this.options.agentLoopIsolation === 'sandboxed-process' || runSuperAgentInSandbox) {
       const isReadOnlyPlan = this.resolveEffectivePermissionMode(input.config) === 'plan';
       if (customTools.length > 0) {
         if (!isReadOnlyPlan) {
@@ -228,8 +244,8 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
           };
           return;
         }
-        // SuperAgent / strictly read-only plan runs execute their host-bound orchestration
-        // tools in-process on the trusted host while write/edit/bash remain physically absent.
+        // Strictly read-only plan runs with explicit host-bound customTools execute in-process
+        // on the trusted host while write/edit/bash remain physically absent.
         yield* this.startInProcess(input, customTools);
         return;
       }
@@ -499,13 +515,19 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       return queue.iterate();
     }
 
+    const role = this.resolveAgentRole(input.config);
+    const isSuperAgent = role === 'superagent';
+    const isReadOnlyPlan = this.resolveEffectivePermissionMode(input.config) === 'plan';
+
     const child = SandboxFactory.launch({
       workdir,
       command: process.execPath,
       args: [this.resolveWorkerPath()],
-      env: this.workerEnv(),
+      env: this.workerEnv(input, role),
       isolateNetwork: false,
       readonlyPaths: this.workerReadonlyPaths(),
+      ...(isReadOnlyPlan ? { readOnlyWorkdir: true } : {}),
+      ...(isSuperAgent ? { denyReadPaths: this.superAgentDenyReadPaths(workdir) } : {}),
     });
 
     if (requireSandbox && !child.sandboxed) {
@@ -545,6 +567,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
         persistPiSessions: this.options.persistPiSessions === true,
         sessionRootDir: this.options.sessionRootDir,
         gatewayTransport: this.options.gatewayTransport,
+        ...(isSuperAgent && child.sandboxed ? { sandboxedReadOnlyBash: true } : {}),
       },
     }));
 
@@ -739,11 +762,15 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
   private resolveTools(pi: PiSdk, workspace: MaterializedWorkspace, config: AgentRuntimeConfig): PiTool[] {
     const role = this.resolveAgentRole(config);
     const permissionMode = this.resolveEffectivePermissionMode(config);
+    const allowSandboxedSuperAgentBash = role === 'superagent' && this.options.sandboxedReadOnlyBash === true;
     const allowed = new Set(config.agentConfig?.allowedTools?.map((tool) => tool.toLowerCase()) ?? []);
     const disallowed = new Set(config.agentConfig?.disallowedTools?.map((tool) => tool.toLowerCase()) ?? []);
     let baseTools: PiTool[];
     if (permissionMode === 'plan') {
       baseTools = this.createSolidFsReadOnlyTools(pi, workspace);
+      if (allowSandboxedSuperAgentBash && !baseTools.some((tool) => tool.name.toLowerCase() === 'bash')) {
+        baseTools = [...baseTools, pi.createBashTool(workspace.cwd) as PiTool];
+      }
     } else if (allowed.size > 0) {
       const merged = new Map<string, PiTool>();
       for (const tool of this.createSolidFsCodingTools(pi, workspace)) {
@@ -760,9 +787,13 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       baseTools = this.createSolidFsCodingTools(pi, workspace);
     }
 
+    const forbiddenTools = allowSandboxedSuperAgentBash
+      ? SUPERAGENT_SANDBOX_FORBIDDEN_TOOLS
+      : PLAN_MODE_FORBIDDEN_TOOLS;
+
     return baseTools.filter((tool) => {
       const name = tool.name.toLowerCase();
-      if ((role === 'superagent' || permissionMode === 'plan') && PLAN_MODE_FORBIDDEN_TOOLS.has(name)) {
+      if ((role === 'superagent' || permissionMode === 'plan') && forbiddenTools.has(name)) {
         return false;
       }
       if (disallowed.has(name)) {
@@ -973,6 +1004,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       disallowedTools: agent?.disallowedTools ?? [],
       persistPiSessions: this.options.persistPiSessions === true,
       agentLoopIsolation: this.options.agentLoopIsolation ?? 'in-process',
+      sandboxedReadOnlyBash: this.options.sandboxedReadOnlyBash === true,
       thinkingLevel: this.resolveThinkingLevel(config),
     });
   }
@@ -1236,8 +1268,41 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     return paths;
   }
 
-  private workerEnv(): Record<string, string> {
-    return buildSandboxedWorkerEnv(process.env);
+  private superAgentDenyReadPaths(workdir: string): string[] {
+    const home = os.homedir();
+    if (!home) {
+      return [];
+    }
+    const candidates = [
+      path.join(home, '.ssh'),
+      path.join(home, '.config', 'opencode-go'),
+      path.join(home, '.config', 'xpod'),
+      path.join(home, '.solid'),
+      path.join(home, '.aws'),
+      path.join(home, 'Library', 'Application Support', 'Xpod'),
+    ];
+    const resolvedWorkdir = path.resolve(workdir);
+    return candidates.filter((candidate) => {
+      const resolvedCandidate = path.resolve(candidate);
+      return resolvedWorkdir !== resolvedCandidate
+        && !resolvedWorkdir.startsWith(`${resolvedCandidate}${path.sep}`)
+        && !resolvedCandidate.startsWith(`${resolvedWorkdir}${path.sep}`);
+    });
+  }
+
+  private workerEnv(input?: RunExecutionInput, role?: AgentRole): Record<string, string> {
+    const env = buildSandboxedWorkerEnv(process.env);
+    if (role === 'superagent' && input) {
+      const gatewayUrl = deriveGatewayOriginBaseUrl(input.config.aiConnection?.baseUrl);
+      if (gatewayUrl) {
+        env.XPOD_GATEWAY_URL = gatewayUrl;
+      }
+      const apiKey = input.config.aiConnection?.apiKey?.trim();
+      if (apiKey && apiKey.startsWith('xpod_inv_v1.')) {
+        env.XPOD_INVOCATION_TOKEN = apiKey;
+      }
+    }
+    return env;
   }
 
   private extractText(content: unknown): string {
@@ -1355,6 +1420,19 @@ function describeAssistantFailure(message: { api?: string; provider?: string; mo
 
 export const PI_AGENT_WORKER_EVENT_PREFIX = 'XPOD_AGENT_EVENT ';
 const PLAN_MODE_FORBIDDEN_TOOLS = new Set(['write', 'edit', 'bash']);
+const SUPERAGENT_SANDBOX_FORBIDDEN_TOOLS = new Set(['write', 'edit']);
+
+function deriveGatewayOriginBaseUrl(baseUrl: string | undefined): string | undefined {
+  const trimmed = baseUrl?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const withoutTrailing = trimmed.replace(/\/+$/u, '');
+  if (withoutTrailing.endsWith('/v1')) {
+    return withoutTrailing.slice(0, -3) || undefined;
+  }
+  return withoutTrailing;
+}
 
 class WaitingRunnerError extends Error {
   public constructor(

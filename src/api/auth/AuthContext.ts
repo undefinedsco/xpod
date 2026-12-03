@@ -14,6 +14,14 @@ export interface TaskCredentialBinding {
   ownerGrant?: true;
 }
 
+export interface AgentActorTokenContext {
+  agentRole: 'superagent' | 'worker';
+  agentId: string;
+  runId: string;
+  threadId: string;
+  taskId?: string;
+}
+
 export interface SolidAuthContext {
   type: 'solid';
   webId: string;
@@ -40,6 +48,8 @@ export interface SolidAuthContext {
   scopes?: string[];
   /** Task-layer credential binding carried by unattended runs and scoped invocation tokens. */
   taskCredential?: TaskCredentialBinding;
+  /** Signed Agent actor identity carried by scoped invocation tokens (superagent and worker). */
+  actor?: AgentActorTokenContext;
 }
 
 export interface NodeAuthContext {

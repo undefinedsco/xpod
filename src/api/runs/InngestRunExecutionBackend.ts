@@ -13,6 +13,7 @@ import {
   type RunFinishedCallback,
   type RunFinishedEventData,
 } from './RunExecutionBackend';
+import type { AgentActorTokenContext } from '../auth/AuthContext';
 import type { AiConnectionsInvocationKeyIssuer } from '../ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
 
 export const XPOD_RUN_REQUESTED_EVENT = 'xpod/run.requested';
@@ -110,6 +111,7 @@ export class InngestRunExecutionBackend implements RunExecutionBackend {
   private readonly continueRequestedEventName: string;
   private readonly finishedEventName: string;
   private readonly runtimeDriver: RunExecutionBackend;
+  private readonly store?: ManagedRunStore<StoreContext>;
   private readonly managedRunWorker?: ManagedRunWorker<StoreContext>;
   private readonly contextResolver?: InngestRunExecutionBackendOptions['contextResolver'];
   private readonly contextRecorder?: InngestRunExecutionBackendOptions['contextRecorder'];
@@ -139,6 +141,7 @@ export class InngestRunExecutionBackend implements RunExecutionBackend {
       isDev: options.isDev ?? !options.durableDelivery,
     });
     this.runtimeDriver = options.runtimeDriver ?? new PiAgentRuntimeDriver();
+    this.store = options.store;
     this.onRunFinished = options.onRunFinished;
     this.managedRunWorker = options.managedRunWorker
       ?? (options.store
@@ -321,10 +324,12 @@ export class InngestRunExecutionBackend implements RunExecutionBackend {
     if (!resolvedContext) {
       return { runId, status: 'not_found' };
     }
+    const actor = await this.resolveStoredRunActor(runId, ctx.event.data?.threadId, resolvedContext);
+    const issueContext = actor ? { ...resolvedContext, actor } : resolvedContext;
     const context = this.aiConnectionInvocationKeyIssuer
       ? {
         ...resolvedContext,
-        aiConnection: await this.aiConnectionInvocationKeyIssuer.issue(resolvedContext),
+        aiConnection: await this.aiConnectionInvocationKeyIssuer.issue(issueContext),
       }
       : resolvedContext;
 
@@ -398,6 +403,44 @@ export class InngestRunExecutionBackend implements RunExecutionBackend {
     this.pendingFinishedContexts.clear();
     this.handledFinishedKeys.clear();
     await (this.runtimeDriver as { close?: () => void | Promise<void> }).close?.();
+  }
+
+  private async resolveStoredRunActor(
+    runId: string,
+    fallbackThreadId: string | undefined,
+    context: StoreContext,
+  ): Promise<AgentActorTokenContext | undefined> {
+    if (!this.store) {
+      return undefined;
+    }
+    try {
+      const run = await this.store.loadRun(runId, context);
+      const runMeta = run.metadata ?? {};
+      const runtimeConfig = runMeta.runtimeConfig as { agentRole?: unknown; agentConfig?: { id?: unknown } } | undefined;
+      const rawAgentId = (typeof runtimeConfig?.agentConfig?.id === 'string' ? runtimeConfig.agentConfig.id : undefined)
+        ?? (typeof runMeta.agentId === 'string' ? runMeta.agentId : undefined);
+      const agentId = rawAgentId?.trim() || undefined;
+      const role: 'superagent' | 'worker' = runtimeConfig?.agentRole === 'superagent' || runMeta.agentRole === 'superagent'
+        ? 'superagent'
+        : (agentId?.toLowerCase() === 'superagent' ? 'superagent' : 'worker');
+      const threadId = (typeof runMeta.threadId === 'string' && runMeta.threadId.trim().length > 0
+        ? runMeta.threadId.trim()
+        : undefined)
+        ?? run.thread
+        ?? fallbackThreadId;
+      if (!threadId) {
+        return undefined;
+      }
+      return {
+        agentRole: role,
+        agentId: agentId ?? (role === 'superagent' ? 'superagent' : 'worker'),
+        runId: run.id,
+        threadId,
+        ...(run.task ? { taskId: run.task } : {}),
+      };
+    } catch {
+      return undefined;
+    }
   }
 
   private createInlineContext(input: RunExecutionInput): InngestHandlerContext {

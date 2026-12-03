@@ -164,7 +164,7 @@ export function prepareReverseWakeFromRunFinished(event: RunFinishedEventData): 
   const reviewPrompt =
     `Worker agent "${event.agentId}" finished task "${taskRef}" (run "${event.runId}") with status "${event.status}".` +
     `${summaryLine}${errorLine}\n` +
-    'Inspect the result and evidence with get_task_run_result, verify against the specification, and submit a structured verdict via submit_review_report.';
+    'Inspect the worker result and Pod Evidence via bash (`xpod rdf sparql` or `POST $XPOD_GATEWAY_URL/v1/pod/sparql` with `Authorization: Bearer $XPOD_INVOCATION_TOKEN`), verify workspace artifacts with `read`, and submit a structured verdict via `xpod report submit` or `POST $XPOD_GATEWAY_URL/api/reports`.';
 
   return {
     shouldWake: true,

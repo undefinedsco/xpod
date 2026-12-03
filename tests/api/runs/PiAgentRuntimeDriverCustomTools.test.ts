@@ -509,4 +509,125 @@ describe('PiAgentRuntimeDriver role-scoped customTools & SuperAgent plan-mode lo
       await app.cleanup();
     }
   });
+
+  it('keeps SuperAgent inside sandboxed-process with 0 orchestration customTools and enables bash (without write/edit) only when sandboxedReadOnlyBash is true', async () => {
+    const sandboxedRunner = vi.fn(async function* () {
+      yield { type: 'text' as const, text: 'from-ro-sandbox' };
+    });
+
+    const app = await createDriverFixture(assistantStream([{ type: 'text', text: 'ok' }]), {
+      agentLoopIsolation: 'sandboxed-process',
+      sandboxedLoopRunner: sandboxedRunner,
+    });
+
+    try {
+      const saEvents = await drainEvents(app.driver, app.makeInput({
+        runId: 'run_sb_sa_zero_custom',
+        config: {
+          workspace: app.workspace,
+          runner: { type: 'pi', protocol: 'pi' },
+          agentRole: 'superagent',
+          aiConnection: {
+            baseUrl: 'http://127.0.0.1:3000/v1',
+            apiKey: 'xpod_inv_v1.test.token',
+            model: 'kimi-k3',
+          },
+        },
+      }));
+      expect(saEvents).toEqual([{ type: 'text', text: 'from-ro-sandbox' }]);
+      expect(sandboxedRunner).toHaveBeenCalledTimes(1);
+      expect(app.commit).not.toHaveBeenCalled();
+      expect(app.rollback).toHaveBeenCalledTimes(1);
+
+      // Verify workerEnv injects XPOD_GATEWAY_URL + XPOD_INVOCATION_TOKEN ONLY for superagent (and never for worker or sk-).
+      const saEnv = (app.driver as any).workerEnv(app.makeInput({
+        config: {
+          workspace: app.workspace,
+          runner: { type: 'pi', protocol: 'pi' },
+          agentRole: 'superagent',
+          aiConnection: {
+            baseUrl: 'http://127.0.0.1:3000/v1',
+            apiKey: 'xpod_inv_v1.test.token',
+          },
+        },
+      }), 'superagent') as Record<string, string>;
+      expect(saEnv.XPOD_GATEWAY_URL).toBe('http://127.0.0.1:3000');
+      expect(saEnv.XPOD_INVOCATION_TOKEN).toBe('xpod_inv_v1.test.token');
+
+      const workerEnv = (app.driver as any).workerEnv(app.makeInput({
+        config: {
+          workspace: app.workspace,
+          runner: { type: 'pi', protocol: 'pi' },
+          agentRole: 'worker',
+          aiConnection: {
+            baseUrl: 'http://127.0.0.1:3000/v1',
+            apiKey: 'xpod_inv_v1.worker.token',
+          },
+        },
+      }), 'worker') as Record<string, string>;
+      expect(workerEnv.XPOD_GATEWAY_URL).toBeUndefined();
+      expect(workerEnv.XPOD_INVOCATION_TOKEN).toBeUndefined();
+
+      const skEnv = (app.driver as any).workerEnv(app.makeInput({
+        config: {
+          workspace: app.workspace,
+          runner: { type: 'pi', protocol: 'pi' },
+          agentRole: 'superagent',
+          aiConnection: {
+            baseUrl: 'http://127.0.0.1:3000/v1',
+            apiKey: 'sk-never-inject',
+          },
+        },
+      }), 'superagent') as Record<string, string>;
+      expect(skEnv.XPOD_INVOCATION_TOKEN).toBeUndefined();
+
+      // Verify sandboxedReadOnlyBash allows bash alongside read/grep/find/ls for SuperAgent while strictly stripping write/edit,
+      // and keeps non-superagent plan mode strictly without bash!
+      const sandboxedWorkerDriver = new PiAgentRuntimeDriver({
+        sandboxedReadOnlyBash: true,
+      });
+      const fakeWorkspace = {
+        cwd: app.workdir,
+        manifest: { workspace: app.workspace, cwd: app.workdir, projection: 'direct' as const, entries: [] },
+        commit: vi.fn(),
+        rollback: vi.fn(),
+      };
+      const saTools = ((sandboxedWorkerDriver as any).resolveTools(pi, fakeWorkspace, {
+        workspace: app.workspace,
+        runner: { type: 'pi', protocol: 'pi' },
+        agentRole: 'superagent',
+        agentConfig: {
+          id: 'superagent',
+          displayName: 'SuperAgent',
+          systemPrompt: '',
+          executorType: 'pi',
+          permissionMode: 'default',
+          allowedTools: ['read', 'grep', 'find', 'ls', 'bash', 'write', 'edit'],
+          mcpServers: {},
+          skills: [],
+          enabled: true,
+        },
+      }) as Array<{ name: string }>).map((t) => t.name);
+      expect(saTools).toEqual(['read', 'grep', 'find', 'ls', 'bash']);
+
+      const normalPlanTools = ((sandboxedWorkerDriver as any).resolveTools(pi, fakeWorkspace, {
+        workspace: app.workspace,
+        runner: { type: 'pi', protocol: 'pi' },
+        agentRole: 'worker',
+        agentConfig: {
+          id: 'readonly-worker',
+          displayName: 'Readonly Worker',
+          systemPrompt: '',
+          executorType: 'pi',
+          permissionMode: 'plan',
+          mcpServers: {},
+          skills: [],
+          enabled: true,
+        },
+      }) as Array<{ name: string }>).map((t) => t.name);
+      expect(normalPlanTools).toEqual(['read', 'grep', 'find', 'ls']);
+    } finally {
+      await app.cleanup();
+    }
+  });
 });

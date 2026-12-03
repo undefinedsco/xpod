@@ -73,7 +73,12 @@ export interface GatewayApiKeyAuthenticatorOptions {
 
 const INVALID_GATEWAY_API_KEY = 'Invalid gateway API key';
 export const DEFAULT_GATEWAY_API_KEY_SCOPES = ['models:read', 'inference:write'] as const;
-const TASK_INVOCATION_ALLOWED_SCOPES = new Set<string>(DEFAULT_GATEWAY_API_KEY_SCOPES);
+const TASK_INVOCATION_ALLOWED_SCOPES = new Set<string>([
+  ...DEFAULT_GATEWAY_API_KEY_SCOPES,
+  'sparql:read',
+  'orchestrate:tasks',
+]);
+const TASK_CANCEL_PATH_PATTERN = /^\/api\/tasks\/([^/]+)\/cancel$/u;
 
 export class GatewayApiKeyAuthenticator implements Authenticator {
   private readonly repository?: GatewayAccessKeyRepository;
@@ -195,6 +200,7 @@ export class GatewayApiKeyAuthenticator implements Authenticator {
       scopes: claims.scopes,
       tokenType: 'Bearer',
       ...(claims.taskCredential ? { taskCredential: claims.taskCredential } : {}),
+      ...(claims.actor ? { actor: claims.actor } : {}),
     } as SolidAuthContext & {
       viaGatewayApiKey: true;
       internalInvocation: true;
@@ -217,8 +223,8 @@ export class GatewayApiKeyAuthenticator implements Authenticator {
     ) {
       return false;
     }
-    if (claims.taskCredential !== undefined) {
-      return isAllowedTaskInvocationRequest(claims.scopes, request);
+    if (claims.taskCredential !== undefined || claims.actor !== undefined) {
+      return isAllowedTaskInvocationRequest(claims, request);
     }
     return true;
   }
@@ -263,15 +269,32 @@ function hasRequiredScopes(scopes: string[], requiredScopes: string[]): boolean 
   return requiredScopes.every((scope) => scopes.includes(scope));
 }
 
-function isAllowedTaskInvocationRequest(scopes: string[], request: IncomingMessage): boolean {
+type TaskInvocationScope = 'models:read' | 'inference:write' | 'sparql:read' | 'orchestrate:tasks';
+
+interface TaskInvocationPermission {
+  scope: TaskInvocationScope;
+  requireSuperAgent?: boolean;
+}
+
+function isAllowedTaskInvocationRequest(claims: InvocationTokenClaims, request: IncomingMessage): boolean {
+  const { scopes, actor } = claims;
   if (scopes.length === 0 || !scopes.every((scope) => TASK_INVOCATION_ALLOWED_SCOPES.has(scope))) {
     return false;
   }
-  const required = requiredTaskInvocationScope(request);
-  return required !== undefined && scopes.includes(required);
+  if (scopes.includes('orchestrate:tasks') && actor?.agentRole !== 'superagent') {
+    return false;
+  }
+  const required = requiredTaskInvocationPermission(request);
+  if (!required || !scopes.includes(required.scope)) {
+    return false;
+  }
+  if (required.requireSuperAgent && actor?.agentRole !== 'superagent') {
+    return false;
+  }
+  return true;
 }
 
-function requiredTaskInvocationScope(request: IncomingMessage): 'models:read' | 'inference:write' | undefined {
+function requiredTaskInvocationPermission(request: IncomingMessage): TaskInvocationPermission | undefined {
   if (typeof request.url !== 'string' || !request.url.startsWith('/') || request.url.startsWith('//')) {
     return undefined;
   }
@@ -291,13 +314,53 @@ function requiredTaskInvocationScope(request: IncomingMessage): 'models:read' | 
     return undefined;
   }
   if (method === 'GET' && pathname === '/v1/models') {
-    return 'models:read';
+    return { scope: 'models:read' };
   }
   if (
     method === 'POST'
     && (pathname === '/v1/chat/completions' || pathname === '/v1/responses' || pathname === '/v1/messages')
   ) {
-    return 'inference:write';
+    return { scope: 'inference:write' };
+  }
+  if (
+    (method === 'GET' && pathname === '/v1/pod/sparql/schema')
+    || (method === 'POST' && pathname === '/v1/pod/sparql')
+  ) {
+    return { scope: 'sparql:read' };
+  }
+  if (method === 'POST' && (pathname === '/api/tasks' || pathname === '/api/reports')) {
+    return { scope: 'orchestrate:tasks', requireSuperAgent: true };
+  }
+  if (method === 'POST') {
+    const cancelMatch = TASK_CANCEL_PATH_PATTERN.exec(pathname);
+    if (cancelMatch && isSafeTaskIdPathSegment(cancelMatch[1])) {
+      return { scope: 'orchestrate:tasks', requireSuperAgent: true };
+    }
   }
   return undefined;
+}
+
+function isSafeTaskIdPathSegment(rawSegment: string): boolean {
+  if (!rawSegment) {
+    return false;
+  }
+  try {
+    const decoded = decodeURIComponent(rawSegment);
+    if (/[\u0000-\u001f\u007f]/u.test(decoded)) {
+      return false;
+    }
+    const trimmed = decoded.trim();
+    if (
+      trimmed.length === 0
+      || trimmed === '.'
+      || trimmed === '..'
+      || trimmed.includes('\\')
+      || /(?:^|\/)\.\.(?:\/|$)/u.test(trimmed)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
