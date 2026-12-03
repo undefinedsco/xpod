@@ -313,6 +313,7 @@ describe('GatewayApiKeyAuthenticator', () => {
         },
       },
     });
+    // Worker taskCredential token (without sparql:read) MUST get 401 on Solid Pod URLs and legacy API routes.
     for (const token of [boundToken, workerActorToken]) {
       for (const [method, url] of [
         ['GET', '/v1/pod/sparql/schema'],
@@ -320,13 +321,59 @@ describe('GatewayApiKeyAuthenticator', () => {
         ['POST', '/api/tasks'],
         ['POST', '/api/tasks/task_1/cancel'],
         ['POST', '/api/reports'],
+        ['POST', '/alice/.data/-/sparql'],
+        ['GET', '/alice/notes/item.ttl'],
+        ['PATCH', '/alice/.data/task/index.ttl'],
+        ['PATCH', '/alice/.data/reports/2026/12/03/reports.ttl'],
+        ['DELETE', '/alice/notes/item.ttl'],
       ] as const) {
         await expect(authenticator.authenticate(bearerRequest(token, { method, url })), `worker ${method} ${url}`)
           .resolves.toMatchObject({ success: false, statusCode: 401 });
       }
     }
 
-    // SuperAgent actor token allows SPARQL + standard task/report orchestration routes, while STILL rejecting non-allowlisted routes!
+    // Worker with sparql:read scope is allowed read-only Solid Pod SPARQL/GET/HEAD,
+    // while STILL rejected on task/report mutations and DELETE!
+    const workerReadOnlyToken = codec.encode({
+      deployment: 'local',
+      audience: 'http://127.0.0.1:3000',
+      issuer: 'http://127.0.0.1:3000',
+      webId: owner,
+      scopes: ['models:read', 'inference:write', 'sparql:read'],
+      issuedAt,
+      expiresAt,
+      taskCredential: { credentialRef: 'taskcred_bg_9', version: 5 },
+      actor: {
+        agentRole: 'worker',
+        agentId: 'worker-reader',
+        runId: 'task/t2/2026/12/03/runs.ttl#run_w_2',
+        threadId: 'task/t2/index.ttl#thread_2',
+        taskId: 'index.ttl#t2',
+      },
+    });
+    for (const [method, url] of [
+      ['POST', '/alice/.data/-/sparql'],
+      ['POST', '/alice/notes/-/sparql'],
+      ['GET', '/alice/notes/item.ttl'],
+      ['HEAD', '/alice/notes/item.ttl'],
+    ] as const) {
+      await expect(authenticator.authenticate(bearerRequest(workerReadOnlyToken, { method, url })), `worker-ro ${method} ${url}`)
+        .resolves.toMatchObject({ success: true });
+    }
+    for (const [method, url] of [
+      ['PATCH', '/alice/.data/task/index.ttl'],
+      ['PUT', '/alice/.data/task/index.ttl'],
+      ['PATCH', '/alice/.data/reports/2026/12/03/reports.ttl'],
+      ['PUT', '/alice/.data/reports/2026/12/03/reports.ttl'],
+      ['DELETE', '/alice/notes/item.ttl'],
+      ['POST', '/api/tasks'],
+      ['POST', '/v1/pod/sparql'],
+    ] as const) {
+      await expect(authenticator.authenticate(bearerRequest(workerReadOnlyToken, { method, url })), `worker-ro denied ${method} ${url}`)
+        .resolves.toMatchObject({ success: false, statusCode: 401 });
+    }
+
+    // SuperAgent actor token allows pure Solid Pod URLs + inference, while rejecting legacy REST wrappers & non-allowlisted paths!
     const superAgentToken = codec.encode({
       deployment: 'local',
       audience: 'http://127.0.0.1:3000',
@@ -347,10 +394,14 @@ describe('GatewayApiKeyAuthenticator', () => {
     for (const [method, url] of [
       ['GET', '/v1/models'],
       ['POST', '/v1/chat/completions'],
-      ['POST', '/v1/pod/sparql'],
-      ['POST', '/api/tasks'],
-      ['POST', '/api/tasks/index.ttl%23task_2/cancel'],
-      ['POST', '/api/reports'],
+      ['POST', '/alice/.data/-/sparql'],
+      ['POST', '/alice/notes/-/sparql'],
+      ['GET', '/alice/notes/item.ttl'],
+      ['HEAD', '/alice/notes/item.ttl'],
+      ['PATCH', '/alice/.data/task/index.ttl'],
+      ['PUT', '/alice/.data/task/index.ttl'],
+      ['PATCH', '/alice/.data/reports/2026/12/03/reports.ttl'],
+      ['PUT', '/alice/.data/reports/2026/12/03/reports.ttl'],
     ] as const) {
       const res = await authenticator.authenticate(bearerRequest(superAgentToken, { method, url }));
       expect(res, `superagent ${method} ${url}`).toMatchObject({
@@ -367,18 +418,24 @@ describe('GatewayApiKeyAuthenticator', () => {
       });
     }
     for (const [method, url] of [
+      ['POST', '/v1/pod/sparql'],
       ['GET', '/v1/pod/sparql/schema'],
+      ['POST', '/api/tasks'],
+      ['POST', '/api/tasks/index.ttl%23task_2/cancel'],
+      ['POST', '/api/reports'],
       ['POST', '/v1/chatkit'],
       ['GET', '/api/tasks'],
       ['PATCH', '/api/tasks'],
       ['POST', '/api/tasks/stop'],
       ['POST', '/api/ai/task-credentials'],
       ['GET', '/api/ai/gateway/keys'],
-      ['POST', '/api/tasks/%2e%2e/cancel'],
-      ['POST', '/api/tasks/foo%2f..%2fbar/cancel'],
-      ['POST', '/api/tasks/foo%5cbar/cancel'],
-      ['POST', '/api/tasks/foo%0abar/cancel'],
-      ['POST', '/api/tasks/%0dtask_1/cancel'],
+      ['DELETE', '/alice/.data/task/index.ttl'],
+      ['DELETE', '/alice/notes/item.ttl'],
+      ['PATCH', '/alice/notes/item.ttl'],
+      ['PUT', '/alice/.data/runs.ttl'],
+      ['GET', '/.well-known/openid-configuration'],
+      ['GET', '/alice/../bob/notes/item.ttl'],
+      ['GET', '/alice/%2e%2e/bob/notes/item.ttl'],
       ['POST', '/v1/superagent/tasks/dispatch'],
     ] as const) {
       await expect(authenticator.authenticate(bearerRequest(superAgentToken, { method, url })), `superagent denied ${method} ${url}`)

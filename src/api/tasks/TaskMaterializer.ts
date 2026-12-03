@@ -137,16 +137,26 @@ export class TaskMaterializer<TContext = StoreContext> {
     await this.store.addThreadItem(threadRef, userMessage, context);
     const resolvedRuntimeConfig = await this.buildRuntimeConfigForExecution(task, context);
 
-    const run = await this.createRun(task, prompt, userMessage, context, trigger, causalChain, resolvedRuntimeConfig);
+    const runCreatedAt = nowTimestamp();
+    const runId = generateRunResourceId({
+      key: generateId('run'),
+      parentKind: 'task',
+      parentKey: this.resolveTaskThreadParentKey(task),
+      createdAt: runCreatedAt,
+    });
     const actor = this.resolveAgentActorContext({
       task,
-      run,
+      runId,
       threadId: thread.id,
       runtimeConfig: resolvedRuntimeConfig,
     });
     const executionContext = this.executeRuns
       ? await this.withInvocationAiConnections(context, actor)
       : context;
+    const run = await this.createRun(task, prompt, userMessage, context, trigger, causalChain, resolvedRuntimeConfig, {
+      runId,
+      createdAt: runCreatedAt,
+    });
     task.lastRunAt = trigger.scheduledFor ?? nowTimestamp();
     task.updatedAt = nowTimestamp();
 
@@ -259,12 +269,13 @@ export class TaskMaterializer<TContext = StoreContext> {
 
   private resolveAgentActorContext(input: {
     task?: TaskRecordData;
-    run: RunRecordData;
+    run?: RunRecordData;
+    runId?: string;
     threadId: string;
     runtimeConfig?: AgentRuntimeConfig;
   }): AgentActorTokenContext {
     const taskMeta = input.task?.metadata;
-    const runMeta = input.run.metadata;
+    const runMeta = input.run?.metadata;
     const runtimeConfig = input.runtimeConfig ?? (runMeta?.runtimeConfig as AgentRuntimeConfig | undefined);
     const rawAgentId = runtimeConfig?.agentConfig?.id
       ?? (typeof taskMeta?.agentId === 'string' ? taskMeta.agentId : undefined)
@@ -276,11 +287,15 @@ export class TaskMaterializer<TContext = StoreContext> {
       ?? (taskMeta?.agentRole === 'superagent' || taskMeta?.agentRole === 'worker' ? taskMeta.agentRole : undefined)
       ?? (runMeta?.agentRole === 'superagent' || runMeta?.agentRole === 'worker' ? runMeta.agentRole : undefined)
       ?? (agentId?.toLowerCase() === 'superagent' ? 'superagent' : 'worker');
-    const taskId = input.task?.id ?? input.run.task;
+    const taskId = input.task?.id ?? input.run?.task;
+    const resolvedRunId = input.run?.id ?? input.runId;
+    if (!resolvedRunId) {
+      throw new Error('Run identifier is required to resolve agent actor context');
+    }
     return {
       agentRole: role,
       agentId: agentId ?? (role === 'superagent' ? 'superagent' : 'worker'),
-      runId: input.run.id,
+      runId: resolvedRunId,
       threadId: input.threadId,
       ...(taskId ? { taskId } : {}),
     };
@@ -606,14 +621,15 @@ export class TaskMaterializer<TContext = StoreContext> {
     },
     causalChain?: CausalChain,
     resolvedRuntimeConfig?: AgentRuntimeConfig,
+    preallocated?: { runId: string; createdAt: number },
   ): Promise<RunRecordData> {
-    const now = nowTimestamp();
+    const now = preallocated?.createdAt ?? nowTimestamp();
     const taskParentKey = this.resolveTaskThreadParentKey(task);
     const taskMeta = task.metadata ?? {};
     const { causalChain: _triggerCausalChain, ...persistedTrigger } = trigger;
     const runtimeConfig = resolvedRuntimeConfig ?? this.buildRuntimeConfig(task);
     const run: RunRecordData = {
-      id: generateRunResourceId({
+      id: preallocated?.runId ?? generateRunResourceId({
         key: generateId('run'),
         parentKind: 'task',
         parentKey: taskParentKey,

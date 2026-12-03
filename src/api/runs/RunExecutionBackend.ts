@@ -161,6 +161,7 @@ export interface RunExecutionInput {
 export interface RunExecutionBackend {
   start(input: RunExecutionInput): AsyncIterable<AgentRuntimeEvent>;
   emitRunFinished?(event: RunFinishedEventData, context?: StoreContext): Promise<void>;
+  emitRunCancel?(runId: string): Promise<void>;
 }
 
 export interface RunEnqueueResult {

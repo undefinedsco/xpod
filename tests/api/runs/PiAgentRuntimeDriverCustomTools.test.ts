@@ -539,8 +539,9 @@ describe('PiAgentRuntimeDriver role-scoped customTools & SuperAgent plan-mode lo
       expect(app.commit).not.toHaveBeenCalled();
       expect(app.rollback).toHaveBeenCalledTimes(1);
 
-      // Verify workerEnv injects XPOD_GATEWAY_URL + XPOD_INVOCATION_TOKEN ONLY for superagent (and never for worker or sk-).
+      // Verify workerEnv injects XPOD_GATEWAY_URL + XPOD_INVOCATION_TOKEN + authoritative XPOD_POD_URL ONLY for superagent (and never for worker or sk-).
       const saEnv = (app.driver as any).workerEnv(app.makeInput({
+        context: { podUrl: 'http://127.0.0.1:3000/alice/' },
         config: {
           workspace: app.workspace,
           runner: { type: 'pi', protocol: 'pi' },
@@ -553,8 +554,10 @@ describe('PiAgentRuntimeDriver role-scoped customTools & SuperAgent plan-mode lo
       }), 'superagent') as Record<string, string>;
       expect(saEnv.XPOD_GATEWAY_URL).toBe('http://127.0.0.1:3000');
       expect(saEnv.XPOD_INVOCATION_TOKEN).toBe('xpod_inv_v1.test.token');
+      expect(saEnv.XPOD_POD_URL).toBe('http://127.0.0.1:3000/alice/');
 
       const workerEnv = (app.driver as any).workerEnv(app.makeInput({
+        context: { podUrl: 'http://127.0.0.1:3000/alice/' },
         config: {
           workspace: app.workspace,
           runner: { type: 'pi', protocol: 'pi' },
@@ -567,6 +570,7 @@ describe('PiAgentRuntimeDriver role-scoped customTools & SuperAgent plan-mode lo
       }), 'worker') as Record<string, string>;
       expect(workerEnv.XPOD_GATEWAY_URL).toBeUndefined();
       expect(workerEnv.XPOD_INVOCATION_TOKEN).toBeUndefined();
+      expect(workerEnv.XPOD_POD_URL).toBeUndefined();
 
       const skEnv = (app.driver as any).workerEnv(app.makeInput({
         config: {

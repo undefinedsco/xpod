@@ -1,6 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import type { Argv, CommandModule } from 'yargs';
 import {
-  callGatewayApi,
+  callPodResource,
+  formatSparqlIriOrLiteral,
+  formatSparqlLiteral,
   resolveGatewayClient,
   type ResolveGatewayClientOptions,
 } from '../lib/agent-gateway';
@@ -8,6 +11,7 @@ import { handleCliError, writeJsonResult } from '../lib/output';
 
 interface ReportBaseArgs {
   url?: string;
+  'pod-url'?: string;
   json: boolean;
 }
 
@@ -38,6 +42,10 @@ function reportOptions<T>(yargs: Argv): Argv<T> {
       type: 'string',
       description: 'Gateway base URL override (defaults to $XPOD_GATEWAY_URL)',
     })
+    .option('pod-url', {
+      type: 'string',
+      description: 'Solid Pod base URL override (defaults to $XPOD_POD_URL or authenticated profile Pod root)',
+    })
     .option('json', {
       type: 'boolean',
       default: false,
@@ -55,30 +63,82 @@ function toStringList(values: unknown): string[] | undefined {
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+export function resolveDailyReportsRelativePath(now: Date = new Date()): string {
+  const yyyy = String(now.getUTCFullYear());
+  const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(now.getUTCDate()).padStart(2, '0');
+  return `.data/reports/${yyyy}/${mm}/${dd}/reports.ttl`;
+}
+
+function mapVerdictToOutcome(verdict: ReportSubmitClientInput['verdict']): string {
+  return verdict === 'approved' ? 'accepted' : verdict;
+}
+
+export function buildReportSubmitSparqlUpdate(input: ReportSubmitClientInput): string {
+  const suffix = randomUUID().replace(/-/gu, '').slice(0, 12);
+  const reportSubject = `<#report-${suffix}>`;
+  const metaSubject = `<#report-${suffix}-meta>`;
+
+  const reportPredicates: string[] = [
+    'a udfs:Report',
+    'udfs:reportKind "review"',
+    'udfs:status "published"',
+    `udfs:outcome ${formatSparqlLiteral(mapVerdictToOutcome(input.verdict))}`,
+    `schema:about ${formatSparqlIriOrLiteral(input.taskId)}`,
+    `udfs:task ${formatSparqlIriOrLiteral(input.taskId)}`,
+    `dcterms:abstract ${formatSparqlLiteral(input.summary)}`,
+  ];
+
+  if (input.runId?.trim()) {
+    reportPredicates.push(`udfs:run ${formatSparqlIriOrLiteral(input.runId.trim())}`);
+  }
+  for (const evidenceId of input.evidenceIds ?? []) {
+    reportPredicates.push(`udfs:evidence ${formatSparqlIriOrLiteral(evidenceId)}`);
+  }
+
+  const metaPredicates: string[] = [
+    `udfs:verdict ${formatSparqlLiteral(input.verdict)}`,
+  ];
+  for (const finding of input.findings ?? []) {
+    metaPredicates.push(`udfs:findings ${formatSparqlLiteral(finding)}`);
+  }
+  if (input.nextAction?.trim()) {
+    metaPredicates.push(`udfs:nextAction ${formatSparqlLiteral(input.nextAction.trim())}`);
+  }
+
+  reportPredicates.push(`udfs:metadata ${metaSubject}`);
+
+  return [
+    'PREFIX dcterms: <http://purl.org/dc/terms/>',
+    'PREFIX schema: <http://schema.org/>',
+    'PREFIX udfs: <https://undefineds.co/ns#>',
+    'INSERT DATA {',
+    `  ${reportSubject} ${reportPredicates.join(' ;\n    ')} .`,
+    `  ${metaSubject} ${metaPredicates.join(' ;\n    ')} .`,
+    '}',
+  ].join('\n');
+}
+
 export async function executeReportSubmitCommand(
   input: ReportSubmitClientInput,
   clientOptions: ResolveGatewayClientOptions = {},
 ): Promise<Record<string, unknown>> {
   const client = await resolveGatewayClient(clientOptions);
-  const { data } = await callGatewayApi<Record<string, unknown>>(client, {
-    method: 'POST',
-    path: '/api/reports',
-    body: {
-      taskId: input.taskId,
-      verdict: input.verdict,
-      summary: input.summary,
-      ...(input.runId ? { runId: input.runId } : {}),
-      ...(input.evidenceIds?.length ? { evidenceIds: input.evidenceIds } : {}),
-      ...(input.findings?.length ? { findings: input.findings } : {}),
-      ...(input.nextAction ? { nextAction: input.nextAction } : {}),
-    },
+  const relativePath = resolveDailyReportsRelativePath();
+  const sparqlUpdate = buildReportSubmitSparqlUpdate(input);
+  const { data } = await callPodResource<Record<string, unknown>>(client, {
+    method: 'PATCH',
+    relativePath,
+    contentType: 'application/sparql-update',
+    accept: 'application/json',
+    body: sparqlUpdate,
   });
   return data;
 }
 
 const submitCommand: CommandModule<object, ReportSubmitArgs> = {
   command: 'submit',
-  describe: 'Submit a structured review report via POST /api/reports',
+  describe: 'Submit a structured review report via SPARQL UPDATE PATCH <podUrl>/.data/reports/<yyyy>/<MM>/<dd>/reports.ttl',
   builder: (yargs) =>
     reportOptions<ReportSubmitArgs>(yargs)
       .option('task', {
@@ -125,7 +185,7 @@ const submitCommand: CommandModule<object, ReportSubmitArgs> = {
         evidenceIds: toStringList(argv.evidence),
         findings: toStringList(argv.finding),
         nextAction: argv['next-action'],
-      }, { url: argv.url });
+      }, { url: argv.url, podUrl: argv['pod-url'] });
       if (argv.json) {
         writeJsonResult(result, 'report_submit');
         return;
@@ -139,7 +199,7 @@ const submitCommand: CommandModule<object, ReportSubmitArgs> = {
 
 export const reportCommand: CommandModule<object, ReportBaseArgs> = {
   command: 'report',
-  describe: 'Review report commands over the standard /api/reports endpoint',
+  describe: 'Review report commands targeting standard Solid Pod Report RDF resources',
   builder: (yargs) =>
     (yargs
       .command(submitCommand)

@@ -876,10 +876,12 @@ export function registerCommonServices(
           };
         },
         contextRecorder: (context) => runAuthContextRegistry.remember(context),
+        emitRunCancel: async (runId) => cradle.runExecutionBackend.emitRunCancel(runId),
       });
     }).singleton(),
 
-    runExecutionBackend: asFunction(({ config, inngestRuntimeConfig, chatKitStore, taskAuthBindingService, runAuthContextRegistry, runContextRetriever, rdfSearchIndexingService, rdfSearchReconciliationRepository, aiConnectionInvocationKeyIssuer, ownerPodAccess, superAgentHost }: ApiContainerCradle) => {
+    runExecutionBackend: asFunction((cradle: ApiContainerCradle) => {
+      const { config, inngestRuntimeConfig, chatKitStore, taskAuthBindingService, runAuthContextRegistry, runContextRetriever, rdfSearchIndexingService, rdfSearchReconciliationRepository, aiConnectionInvocationKeyIssuer, ownerPodAccess, superAgentHost } = cradle;
       return new InngestRunExecutionBackend({
         baseUrl: inngestRuntimeConfig?.baseUrl,
         eventKey: inngestRuntimeConfig?.eventKey,
@@ -908,6 +910,7 @@ export function registerCommonServices(
             ? { baseUrl: config.solidBaseUrl, rootFilePath: config.solidRootFilePath }
             : undefined,
           podAccess: ownerPodAccess,
+          podBaseUrlResolver: podBaseUrlResolver(cradle),
           gatewayTransport: {
             canonicalBaseUrl: resolveAiConnectionsBaseUrl(config),
             baseUrl: resolveAiConnectionsRuntimeBaseUrl(config),

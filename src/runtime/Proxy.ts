@@ -328,6 +328,7 @@ export class GatewayProxy {
     const podDeletion = podDeletionRouteName(req.method, url) !== undefined;
     const apiHost = !podDeletion && this.isApiHost(originalHost);
     const apiPath = this.shouldRouteToApi(pathname, req.method);
+    const agentInvocationRequest = this.isAgentInvocationAuthorization(req.headers.authorization);
     const clientCanonicalUrl = originalClientLoopback
       ? this.firstHeaderValue(req.headers[SOLID_LOCAL_ROUTE_CANONICAL_URL_HEADER])
       : undefined;
@@ -357,9 +358,10 @@ export class GatewayProxy {
       req.headers['x-forwarded-proto'] = 'https';
     }
 
-    // API requests keep their signed ingress origin, including single-origin
-    // /api and /v1 clients. CSS canonicalization must not change the DPoP htu.
-    if (apiHost || apiPath) {
+    // API requests (and scoped agent invocation Pod proxy requests) keep their
+    // signed ingress origin, including single-origin /api and /v1 clients.
+    // CSS canonicalization must not change the DPoP htu.
+    if (apiHost || apiPath || (agentInvocationRequest && !pathname.startsWith('/service/'))) {
       if (originalHost) {
         req.headers.host = originalHost;
         req.headers['x-forwarded-host'] = originalHost;
@@ -428,6 +430,20 @@ export class GatewayProxy {
       return;
     }
 
+    // 2b. Scoped agent invocation tokens (`Bearer xpod_inv_v1.*`) targeting
+    // Solid Pod URLs are routed to the API server's PodInvocationProxyHandler
+    // so CSS never receives unverified agent invocation tokens directly.
+    if (agentInvocationRequest) {
+      if (this.targets.api) {
+        this.applyInternalAdminProxyHeaders(req, originalClientLoopback);
+        this.proxy.web(req, res, { target: this.toProxyTarget(this.targets.api) as any });
+      } else {
+        res.writeHead(503);
+        res.end('API Service Not Available');
+      }
+      return;
+    }
+
     // 3. CSS Routing (Default)
     if (this.targets.css) {
       if (this.shouldRejectRootResourceMutation(req)) {
@@ -451,6 +467,14 @@ export class GatewayProxy {
       res.writeHead(503);
       res.end('CSS Service Not Available');
     }
+  }
+
+  private isAgentInvocationAuthorization(authorization: string | string[] | undefined): boolean {
+    const value = this.firstHeaderValue(authorization);
+    if (!value || !value.startsWith('Bearer ')) {
+      return false;
+    }
+    return value.slice(7).trim().startsWith('xpod_inv_v1.');
   }
 
   private isApiWebProductPath(url: string): boolean {

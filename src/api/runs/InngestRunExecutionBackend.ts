@@ -18,6 +18,7 @@ import type { AiConnectionsInvocationKeyIssuer } from '../ai-gateway/auth/AiConn
 
 export const XPOD_RUN_REQUESTED_EVENT = 'xpod/run.requested';
 export const XPOD_RUN_CONTINUE_REQUESTED_EVENT = 'xpod/run.continue_requested';
+export const XPOD_RUN_CANCEL_REQUESTED_EVENT = 'xpod/run.cancel_requested';
 export const XPOD_AGENT_RUN_FUNCTION_ID = 'xpod-agent-run';
 export const XPOD_RUN_FINISHED_FUNCTION_ID = 'xpod-run-finished';
 export { XPOD_RUN_FINISHED_EVENT };
@@ -109,6 +110,7 @@ export class InngestRunExecutionBackend implements RunExecutionBackend {
   private readonly source: string;
   private readonly requestedEventName: string;
   private readonly continueRequestedEventName: string;
+  private readonly cancelRequestedEventName: string;
   private readonly finishedEventName: string;
   private readonly runtimeDriver: RunExecutionBackend;
   private readonly store?: ManagedRunStore<StoreContext>;
@@ -132,6 +134,7 @@ export class InngestRunExecutionBackend implements RunExecutionBackend {
     const eventPath = this.source === 'production' ? 'xpod' : `xpod/${this.source}`;
     this.requestedEventName = `${eventPath}/run.requested`;
     this.continueRequestedEventName = `${eventPath}/run.continue_requested`;
+    this.cancelRequestedEventName = `${eventPath}/run.cancel_requested`;
     this.finishedEventName = `${eventPath}/run.finished`;
     this.client = options.client ?? new Inngest({
       id: `xpod-managed-agents${identitySuffix}`,
@@ -165,6 +168,9 @@ export class InngestRunExecutionBackend implements RunExecutionBackend {
           { event: this.requestedEventName },
           { event: this.continueRequestedEventName },
         ],
+        cancelOn: [
+          { event: this.cancelRequestedEventName, match: 'data.runId' },
+        ],
         idempotency: 'event.data.executionKey',
       },
       (ctx: any) => this.handleAgentRun(ctx as InngestHandlerContext),
@@ -190,6 +196,24 @@ export class InngestRunExecutionBackend implements RunExecutionBackend {
 
   public getFinishedEventName(): string {
     return this.finishedEventName;
+  }
+
+  public getCancelRequestedEventName(): string {
+    return this.cancelRequestedEventName;
+  }
+
+  public async emitRunCancel(runId: string): Promise<void> {
+    const trimmedRunId = runId.trim();
+    if (!trimmedRunId || !this.durableDelivery) {
+      return;
+    }
+    await this.client.send({
+      name: this.cancelRequestedEventName,
+      data: {
+        source: this.source,
+        runId: trimmedRunId,
+      },
+    });
   }
 
   public async emitRunFinished(event: RunFinishedEventData, context?: StoreContext): Promise<void> {

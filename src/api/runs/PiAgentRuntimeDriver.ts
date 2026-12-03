@@ -93,6 +93,8 @@ export interface PiAgentRuntimeDriverOptions {
   podWorkspaceMapping?: { baseUrl: string; rootFilePath: string };
   /** Shared authenticated Pod access; hydration and sync remain in the host process. */
   podAccess?: PodAccessFetchProvider;
+  /** Optional authoritative Pod base URL resolver for injecting XPOD_POD_URL into sandboxed agents. */
+  podBaseUrlResolver?: (webId: string) => Promise<string | undefined>;
   /**
    * local: run pi's full Agent Loop in the API process.
    * cloud: run the entire pi Agent Loop in a sandboxed worker process.
@@ -264,8 +266,9 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       try {
         workspace = await this.prepareWorkspace(input);
         if (input.signal?.aborted) return;
+        const resolvedPodUrl = await this.resolveAuthoritativePodUrl(input);
         const runner = this.options.sandboxedLoopRunner
-          ?? ((runInput, runWorkdir) => this.startSandboxedAgentLoop(runInput, runWorkdir));
+          ?? ((runInput, runWorkdir) => this.startSandboxedAgentLoop(runInput, runWorkdir, resolvedPodUrl));
         for await (const event of runner(input, workspace.cwd)) {
           if (event.type === 'tool_call' && event.approval) {
             // Never commit unapproved workspace changes before human approval completes.
@@ -513,7 +516,11 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     }
   }
 
-  private startSandboxedAgentLoop(input: RunExecutionInput, workdir: string): AsyncIterable<AgentRuntimeEvent> {
+  private startSandboxedAgentLoop(
+    input: RunExecutionInput,
+    workdir: string,
+    resolvedPodUrl?: string,
+  ): AsyncIterable<AgentRuntimeEvent> {
     const queue = new AsyncPushQueue<AgentRuntimeEvent>();
     const requireSandbox = this.options.requireSandbox ?? true;
 
@@ -532,7 +539,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       workdir,
       command: process.execPath,
       args: [this.resolveWorkerPath()],
-      env: this.workerEnv(input, role, cliShim?.binDir),
+      env: this.workerEnv(input, role, cliShim?.binDir, resolvedPodUrl),
       isolateNetwork: false,
       readonlyPaths: this.workerReadonlyPaths(cliShim),
       ...(isReadOnlyPlan ? { readOnlyWorkdir: true } : {}),
@@ -872,7 +879,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       cwd: workdir,
       settingsManager,
       systemPrompt: config.agentConfig?.systemPrompt,
-      appendSystemPrompt: config.agentConfig?.skillsContent,
+      appendSystemPrompt: this.buildAppendSystemPrompt(config),
       noExtensions: true,
       noSkills: true,
       noPromptTemplates: true,
@@ -1395,8 +1402,58 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     });
   }
 
-  private workerEnv(input?: RunExecutionInput, role?: AgentRole, cliBinDir?: string): Record<string, string> {
-    const env = buildSandboxedWorkerEnv(process.env);
+  private buildAppendSystemPrompt(config: AgentRuntimeConfig): string | undefined {
+    const parts: string[] = [];
+    if (config.agentConfig?.skillsContent?.trim()) {
+      parts.push(config.agentConfig.skillsContent.trim());
+    }
+    if (this.resolveAgentRole(config) === 'superagent' && this.options.sandboxedReadOnlyBash === true) {
+      parts.push([
+        'Xpod SuperAgent CLI Tools (all operations target standard Solid Pod URLs using $XPOD_POD_URL and $XPOD_INVOCATION_TOKEN):',
+        '- Discover Pod schema & custom RDF tables: `xpod rdf sparql --schema [--scope <dir/>]`',
+        '- Run read-only SPARQL queries: `xpod rdf sparql --scope <dir/> \'<SELECT/ASK query>\'`',
+        '- Dispatch a worker task: `xpod task dispatch --instruction \'...\' --target-agent <id> [--title \'...\'] [--owned-path <path>] [--depends-on <taskId>] [--supersedes <taskId>]`',
+        '- Cancel a task run: `xpod task cancel <taskId> --reason \'...\' [--superseded-by <taskId>]`',
+        '- Submit a structured review report: `xpod report submit --task <taskId> --verdict <approved|rejected|change_requested> --summary \'...\' [--run <runId>] [--evidence <iri>] [--finding \'...\'] [--next-action <action>]`',
+      ].join('\n'));
+    }
+    return parts.length > 0 ? parts.join('\n\n') : undefined;
+  }
+
+  private async resolveAuthoritativePodUrl(input: RunExecutionInput): Promise<string | undefined> {
+    const fromContext = extractAuthoritativePodUrlFromContext(input.context);
+    if (fromContext) {
+      return fromContext;
+    }
+    if (this.options.podBaseUrlResolver) {
+      const webId = extractWebIdFromContext(input.context);
+      if (webId) {
+        try {
+          const resolved = normalizeHttpPodUrl(await this.options.podBaseUrlResolver(webId));
+          if (resolved) {
+            return resolved;
+          }
+        } catch {
+          // Best-effort lookup; never fabricate a Pod URL by string concatenation.
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private workerEnv(
+    input?: RunExecutionInput,
+    role?: AgentRole,
+    cliBinDir?: string,
+    resolvedPodUrl?: string,
+  ): Record<string, string> {
+    const authoritativePodUrl = normalizeHttpPodUrl(resolvedPodUrl)
+      ?? extractAuthoritativePodUrlFromContext(input?.context);
+    const envSource: Record<string, string | undefined> = {
+      ...process.env,
+      XPOD_POD_URL: role === 'superagent' ? authoritativePodUrl : undefined,
+    };
+    const env = buildSandboxedWorkerEnv(envSource);
     if (cliBinDir) {
       const currentParts = (env.PATH ?? '').split(path.delimiter).filter(Boolean);
       env.PATH = [cliBinDir, ...currentParts.filter((entry) => entry !== cliBinDir)].join(path.delimiter);
@@ -1650,6 +1707,59 @@ function isValidCliShimFile(shimPath: string, expectedContent: string): boolean 
   } catch {
     return false;
   }
+}
+
+function normalizeHttpPodUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+      return undefined;
+    }
+    parsed.search = '';
+    parsed.hash = '';
+    if (!parsed.pathname.endsWith('/')) {
+      parsed.pathname = `${parsed.pathname}/`;
+    }
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+function extractAuthoritativePodUrlFromContext(context: Record<string, unknown> | undefined): string | undefined {
+  if (!context || typeof context !== 'object') {
+    return undefined;
+  }
+  for (const candidate of [context.podUrl, context.podBaseUrl, context._cachedPodBaseUrl]) {
+    const normalized = normalizeHttpPodUrl(candidate);
+    if (normalized) {
+      return normalized;
+    }
+  }
+  return undefined;
+}
+
+function extractWebIdFromContext(context: Record<string, unknown> | undefined): string | undefined {
+  if (!context || typeof context !== 'object') {
+    return undefined;
+  }
+  const auth = context.auth as { type?: unknown; webId?: unknown } | undefined;
+  if (auth?.type === 'solid' && typeof auth.webId === 'string' && auth.webId.trim().length > 0) {
+    return auth.webId.trim();
+  }
+  for (const candidate of [context.webId, context._cachedWebId]) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return undefined;
 }
 
 function deriveGatewayOriginBaseUrl(baseUrl: string | undefined): string | undefined {

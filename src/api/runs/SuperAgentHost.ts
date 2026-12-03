@@ -94,6 +94,8 @@ export interface SuperAgentHostOptions<TContext extends StoreContext = StoreCont
   wakeInBackground?: boolean;
   /** Optional cancellation implementation override (defaults to `cancelRun`). */
   cancelRun?: typeof cancelRun;
+  /** Optional durable execution cancellation notifier (e.g. Inngest `emitRunCancel`). */
+  emitRunCancel?: (runId: string) => Promise<void> | void;
   /** Optional hook invoked after a reverse-wake SuperAgent review task is created. */
   onReverseWake?: (
     request: ReverseWakeRequest,
@@ -647,6 +649,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
           context,
           resourceIri: (record) => record.id,
         });
+        await this.options.emitRunCancel?.(run.id);
         cancelledRunIds.push(run.id);
       }
     }

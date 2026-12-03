@@ -1,13 +1,19 @@
+import { randomUUID } from 'node:crypto';
 import type { Argv, CommandModule } from 'yargs';
 import {
-  callGatewayApi,
+  callPodResource,
+  formatSparqlIriOrLiteral,
+  formatSparqlLiteral,
   resolveGatewayClient,
   type ResolveGatewayClientOptions,
 } from '../lib/agent-gateway';
-import { handleCliError, writeJsonResult } from '../lib/output';
+import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output';
+
+const TASK_INDEX_RELATIVE_PATH = '.data/task/index.ttl';
 
 interface TaskBaseArgs {
   url?: string;
+  'pod-url'?: string;
   json: boolean;
 }
 
@@ -60,6 +66,10 @@ function taskOptions<T>(yargs: Argv): Argv<T> {
       type: 'string',
       description: 'Gateway base URL override (defaults to $XPOD_GATEWAY_URL)',
     })
+    .option('pod-url', {
+      type: 'string',
+      description: 'Solid Pod base URL override (defaults to $XPOD_POD_URL or authenticated profile Pod root)',
+    })
     .option('json', {
       type: 'boolean',
       default: false,
@@ -77,29 +87,126 @@ function toStringList(values: unknown): string[] | undefined {
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+function extractTaskFragmentKey(rawTaskId: string): string {
+  const trimmed = rawTaskId.trim();
+  if (!trimmed) {
+    throw new CliCommandError('invalid_argument', 'taskId must be a non-empty string', 2);
+  }
+  const hashIndex = trimmed.lastIndexOf('#');
+  const fragment = hashIndex >= 0 ? trimmed.slice(hashIndex + 1).trim() : trimmed;
+  if (!fragment || /[\u0000-\u0020<>"{}|^`\\]/u.test(fragment)) {
+    throw new CliCommandError('invalid_argument', `Invalid task fragment identifier: ${rawTaskId}`, 2);
+  }
+  return fragment;
+}
+
+export function buildTaskDispatchSparqlUpdate(input: TaskDispatchClientInput): string {
+  const suffix = randomUUID().replace(/-/gu, '').slice(0, 12);
+  const taskSubject = `<#task-${suffix}>`;
+  const metaSubject = `<#task-${suffix}-meta>`;
+
+  const taskPredicates: string[] = [
+    'a udfs:Task',
+    `udfs:instruction ${formatSparqlLiteral(input.instruction)}`,
+    `udfs:prompt ${formatSparqlLiteral(input.instruction)}`,
+    'udfs:status "active"',
+  ];
+  if (input.title?.trim()) {
+    taskPredicates.push(`dcterms:title ${formatSparqlLiteral(input.title.trim())}`);
+  }
+  if (input.workspace?.trim()) {
+    taskPredicates.push(`udfs:workspace ${formatSparqlIriOrLiteral(input.workspace.trim())}`);
+  }
+
+  const metaPredicates: string[] = [];
+  if (input.targetAgentId?.trim()) {
+    metaPredicates.push(`udfs:agentId ${formatSparqlLiteral(input.targetAgentId.trim())}`);
+  }
+  for (const ownedPath of input.ownedPaths ?? []) {
+    metaPredicates.push(`udfs:ownedPaths ${formatSparqlLiteral(ownedPath)}`);
+  }
+  for (const depId of input.dependsOnTaskIds ?? []) {
+    metaPredicates.push(`udfs:dependsOnTaskIds ${formatSparqlLiteral(depId)}`);
+  }
+  if (input.supersedesTaskId?.trim()) {
+    metaPredicates.push(`udfs:supersedesTaskId ${formatSparqlLiteral(input.supersedesTaskId.trim())}`);
+  }
+  for (const ref of input.contextRefs ?? []) {
+    metaPredicates.push(`udfs:contextRefs ${formatSparqlLiteral(ref)}`);
+  }
+  if (input.model?.trim()) {
+    metaPredicates.push(`udfs:model ${formatSparqlLiteral(input.model.trim())}`);
+  }
+  if (input.runner?.trim()) {
+    metaPredicates.push(`udfs:runner ${formatSparqlLiteral(input.runner.trim())}`);
+  }
+  if (typeof input.notifyOnFinish === 'boolean') {
+    metaPredicates.push(`udfs:notifyOnFinish ${input.notifyOnFinish ? 'true' : 'false'}`);
+  }
+  if (typeof input.waitForCompletion === 'boolean') {
+    metaPredicates.push(`udfs:waitForCompletion ${input.waitForCompletion ? 'true' : 'false'}`);
+  }
+
+  const triples: string[] = [];
+  if (metaPredicates.length > 0) {
+    taskPredicates.push(`udfs:metadata ${metaSubject}`);
+  }
+  triples.push(`  ${taskSubject} ${taskPredicates.join(' ;\n    ')} .`);
+  if (metaPredicates.length > 0) {
+    triples.push(`  ${metaSubject} ${metaPredicates.join(' ;\n    ')} .`);
+  }
+
+  return [
+    'PREFIX dcterms: <http://purl.org/dc/terms/>',
+    'PREFIX udfs: <https://undefineds.co/ns#>',
+    'INSERT DATA {',
+    ...triples,
+    '}',
+  ].join('\n');
+}
+
+export function buildTaskCancelSparqlUpdate(input: TaskCancelClientInput): string {
+  const fragment = extractTaskFragmentKey(input.taskId);
+  const taskSubject = `<#${fragment}>`;
+  const metaSubject = `<#${fragment}-cancel-${randomUUID().replace(/-/gu, '').slice(0, 8)}>`;
+
+  const metaPredicates: string[] = [
+    `udfs:reason ${formatSparqlLiteral(input.reason)}`,
+  ];
+  if (input.supersededByTaskId?.trim()) {
+    metaPredicates.push(`udfs:supersededByTaskId ${formatSparqlLiteral(input.supersededByTaskId.trim())}`);
+  }
+
+  return [
+    'PREFIX dcterms: <http://purl.org/dc/terms/>',
+    'PREFIX udfs: <https://undefineds.co/ns#>',
+    'DELETE {',
+    `  ${taskSubject} udfs:status ?oldStatus .`,
+    '}',
+    'INSERT {',
+    `  ${taskSubject} udfs:status "cancelled" ;`,
+    `    dcterms:description ${formatSparqlLiteral(input.reason)} ;`,
+    `    udfs:metadata ${metaSubject} .`,
+    `  ${metaSubject} ${metaPredicates.join(' ;\n    ')} .`,
+    '}',
+    'WHERE {',
+    `  OPTIONAL { ${taskSubject} udfs:status ?oldStatus . }`,
+    '}',
+  ].join('\n');
+}
+
 export async function executeTaskDispatchCommand(
   input: TaskDispatchClientInput,
   clientOptions: ResolveGatewayClientOptions = {},
 ): Promise<Record<string, unknown>> {
   const client = await resolveGatewayClient(clientOptions);
-  const payload: Record<string, unknown> = {
-    instruction: input.instruction,
-    ...(input.targetAgentId ? { targetAgentId: input.targetAgentId } : {}),
-    ...(input.title ? { title: input.title } : {}),
-    ...(input.ownedPaths?.length ? { ownedPaths: input.ownedPaths } : {}),
-    ...(input.dependsOnTaskIds?.length ? { dependsOnTaskIds: input.dependsOnTaskIds } : {}),
-    ...(input.supersedesTaskId ? { supersedesTaskId: input.supersedesTaskId } : {}),
-    ...(input.contextRefs?.length ? { contextRefs: input.contextRefs } : {}),
-    ...(input.workspace ? { workspace: input.workspace } : {}),
-    ...(input.model ? { model: input.model } : {}),
-    ...(input.runner ? { runner: input.runner } : {}),
-    ...(input.notifyOnFinish !== undefined ? { notifyOnFinish: input.notifyOnFinish } : {}),
-    ...(input.waitForCompletion !== undefined ? { waitForCompletion: input.waitForCompletion } : {}),
-  };
-  const { data } = await callGatewayApi<Record<string, unknown>>(client, {
-    method: 'POST',
-    path: '/api/tasks',
-    body: payload,
+  const sparqlUpdate = buildTaskDispatchSparqlUpdate(input);
+  const { data } = await callPodResource<Record<string, unknown>>(client, {
+    method: 'PATCH',
+    relativePath: TASK_INDEX_RELATIVE_PATH,
+    contentType: 'application/sparql-update',
+    accept: 'application/json',
+    body: sparqlUpdate,
   });
   return data;
 }
@@ -109,21 +216,20 @@ export async function executeTaskCancelCommand(
   clientOptions: ResolveGatewayClientOptions = {},
 ): Promise<Record<string, unknown>> {
   const client = await resolveGatewayClient(clientOptions);
-  const encodedId = encodeURIComponent(input.taskId);
-  const { data } = await callGatewayApi<Record<string, unknown>>(client, {
-    method: 'POST',
-    path: `/api/tasks/${encodedId}/cancel`,
-    body: {
-      reason: input.reason,
-      ...(input.supersededByTaskId ? { supersededByTaskId: input.supersededByTaskId } : {}),
-    },
+  const sparqlUpdate = buildTaskCancelSparqlUpdate(input);
+  const { data } = await callPodResource<Record<string, unknown>>(client, {
+    method: 'PATCH',
+    relativePath: TASK_INDEX_RELATIVE_PATH,
+    contentType: 'application/sparql-update',
+    accept: 'application/json',
+    body: sparqlUpdate,
   });
   return data;
 }
 
 const dispatchCommand: CommandModule<object, TaskDispatchArgs> = {
   command: 'dispatch',
-  describe: 'Dispatch a worker task via POST /api/tasks',
+  describe: 'Dispatch a worker task via SPARQL UPDATE PATCH <podUrl>/.data/task/index.ttl',
   builder: (yargs) =>
     taskOptions<TaskDispatchArgs>(yargs)
       .option('instruction', {
@@ -197,7 +303,7 @@ const dispatchCommand: CommandModule<object, TaskDispatchArgs> = {
         ...(typeof argv['wait-for-completion'] === 'boolean'
           ? { waitForCompletion: argv['wait-for-completion'] }
           : {}),
-      }, { url: argv.url });
+      }, { url: argv.url, podUrl: argv['pod-url'] });
       if (argv.json) {
         writeJsonResult(result, 'task_dispatch');
         return;
@@ -211,7 +317,7 @@ const dispatchCommand: CommandModule<object, TaskDispatchArgs> = {
 
 const cancelCommand: CommandModule<object, TaskCancelArgs> = {
   command: 'cancel <taskId>',
-  describe: 'Cancel a task run via POST /api/tasks/:taskId/cancel',
+  describe: 'Cancel a task run via SPARQL UPDATE PATCH <podUrl>/.data/task/index.ttl',
   builder: (yargs) =>
     taskOptions<TaskCancelArgs>(yargs)
       .positional('taskId', {
@@ -234,7 +340,7 @@ const cancelCommand: CommandModule<object, TaskCancelArgs> = {
         taskId: argv.taskId,
         reason: argv.reason,
         supersededByTaskId: argv['superseded-by'],
-      }, { url: argv.url });
+      }, { url: argv.url, podUrl: argv['pod-url'] });
       if (argv.json) {
         writeJsonResult(result, 'task_cancel');
         return;
@@ -248,7 +354,7 @@ const cancelCommand: CommandModule<object, TaskCancelArgs> = {
 
 export const taskCommand: CommandModule<object, TaskBaseArgs> = {
   command: 'task',
-  describe: 'Task orchestration commands over the standard /api/tasks endpoints',
+  describe: 'Task orchestration commands targeting standard Solid Pod Task RDF resources',
   builder: (yargs) =>
     (yargs
       .command(dispatchCommand)

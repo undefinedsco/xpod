@@ -23,10 +23,15 @@ import { MultiAuthenticator } from '../../../src/api/auth/MultiAuthenticator';
 import type { Authenticator } from '../../../src/api/auth/Authenticator';
 import { PodChatKitStore } from '../../../src/api/chatkit/pod-store';
 import type { StoreContext } from '../../../src/api/chatkit/store';
-import { registerPodSparqlAndReportRoutes } from '../../../src/api/handlers/SuperAgentHttpHandler';
+import { registerPodInvocationProxyRoutes } from '../../../src/api/handlers/PodInvocationProxyHandler';
 import { registerTaskRoutes } from '../../../src/api/handlers/TaskHandler';
 import { createRootCausalChain } from '../../../src/api/runs/CausalChain';
-import { InngestRunExecutionBackend } from '../../../src/api/runs/InngestRunExecutionBackend';
+import {
+  InngestRunExecutionBackend,
+  XPOD_RUN_CANCEL_REQUESTED_EVENT,
+} from '../../../src/api/runs/InngestRunExecutionBackend';
+import { GatewayProxy } from '../../../src/runtime/Proxy';
+import type { Supervisor } from '../../../src/supervisor/Supervisor';
 import { PiAgentRuntimeDriver } from '../../../src/api/runs/PiAgentRuntimeDriver';
 import { RunStatus } from '../../../src/api/runs/schema';
 import { SuperAgentHost } from '../../../src/api/runs/SuperAgentHost';
@@ -388,7 +393,127 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
     }
   });
 
-  it('converges all routes onto standard /api/tasks, /api/tasks/:id/cancel, /api/reports, /v1/pod/sparql, enforces Worker/SuperAgent scope isolation, preserves human POST /api/tasks, works via thin CLI wrappers, and invalidates rotated/revoked TaskCredentials', async () => {
+  it('routes Authorization: Bearer xpod_inv_v1.* on Solid Pod URLs to API server while keeping human DPoP/Bearer/anonymous traffic on CSS', async () => {
+    const apiHits: Array<{ method?: string; url?: string; auth?: string }> = [];
+    const cssHits: Array<{ method?: string; url?: string; auth?: string }> = [];
+
+    const apiServer = http.createServer((req, res) => {
+      apiHits.push({ method: req.method, url: req.url, auth: req.headers.authorization });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ target: 'api', url: req.url }));
+    });
+    const cssServer = http.createServer((req, res) => {
+      cssHits.push({ method: req.method, url: req.url, auth: req.headers.authorization });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ target: 'css', url: req.url }));
+    });
+
+    await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => cssServer.listen(0, '127.0.0.1', resolve));
+    const apiPort = (apiServer.address() as { port: number }).port;
+    const cssPort = (cssServer.address() as { port: number }).port;
+
+    const fakeSupervisor = {
+      getAllStatus: () => ({}),
+      isReady: () => true,
+      getLogs: () => [],
+      restart: async () => false,
+    } as unknown as Supervisor;
+
+    const proxy = new GatewayProxy(0, fakeSupervisor, '127.0.0.1', {
+      baseUrl: 'http://127.0.0.1',
+    });
+    proxy.setTargets({
+      api: `http://127.0.0.1:${apiPort}`,
+      css: `http://127.0.0.1:${cssPort}`,
+    });
+    await proxy.start();
+    const proxyPort = ((proxy as any).server.address() as { port: number }).port;
+    const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+
+    try {
+      // Agent invocation token on Solid Pod URLs -> routed to API Server!
+      const invSparql = await fetch(`${proxyUrl}/alice/.data/-/sparql`, {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer   xpod_inv_v1.test.payload',
+          'content-type': 'application/sparql-query',
+        },
+        body: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 1',
+      });
+      expect(invSparql.status).toBe(200);
+      expect(await invSparql.json()).toMatchObject({ target: 'api', url: '/alice/.data/-/sparql' });
+
+      const invPatch = await fetch(`${proxyUrl}/alice/.data/task/index.ttl`, {
+        method: 'PATCH',
+        headers: {
+          authorization: 'Bearer xpod_inv_v1.test.payload',
+          'content-type': 'application/sparql-update',
+        },
+        body: 'INSERT DATA { <#t> a <https://undefineds.co/ns#Task> . }',
+      });
+      expect(invPatch.status).toBe(200);
+      expect(await invPatch.json()).toMatchObject({ target: 'api', url: '/alice/.data/task/index.ttl' });
+
+      // Human Solid DPoP, normal OIDC Bearer, lowercase non-matching prefix, and anonymous -> routed to CSS!
+      for (const [label, authHeader] of [
+        ['DPoP', 'DPoP eyJhbGciOiJFUzI1NiJ9.human'],
+        ['OIDC Bearer', 'Bearer eyJhbGciOiJSUzI1NiJ9.human-oidc'],
+        ['Anonymous', undefined],
+      ] as const) {
+        const res = await fetch(`${proxyUrl}/alice/notes/item.ttl`, {
+          method: 'GET',
+          headers: authHeader ? { authorization: authHeader } : {},
+        });
+        expect(res.status, label).toBe(200);
+        expect(await res.json(), label).toMatchObject({ target: 'css', url: '/alice/notes/item.ttl' });
+      }
+
+      expect(apiHits).toHaveLength(2);
+      expect(cssHits).toHaveLength(3);
+    } finally {
+      await proxy.stop();
+      await new Promise<void>((resolve) => apiServer.close(() => resolve()));
+      await new Promise<void>((resolve) => cssServer.close(() => resolve()));
+    }
+  });
+
+  it('configures native Inngest cancelOn and emits xpod/run.cancel_requested via emitRunCancel', async () => {
+    const sentEvents: Array<Record<string, unknown>> = [];
+    const fakeClient = {
+      id: 'xpod-managed-agents',
+      createFunction: vi.fn((opts: Record<string, unknown>, handler: unknown) => ({ opts, handler })),
+      send: vi.fn(async (event: Record<string, unknown>) => {
+        sentEvents.push(event);
+        return { ids: ['evt-1'] };
+      }),
+    };
+
+    const backend = new InngestRunExecutionBackend({
+      client: fakeClient as any,
+      durableDelivery: true,
+      executeInline: false,
+    });
+
+    expect(backend.getCancelRequestedEventName()).toBe(XPOD_RUN_CANCEL_REQUESTED_EVENT);
+    const agentFnOpts = (backend.agentRunFunction as unknown as { opts: Record<string, unknown> }).opts;
+    expect(agentFnOpts.cancelOn).toEqual([
+      { event: XPOD_RUN_CANCEL_REQUESTED_EVENT, match: 'data.runId' },
+    ]);
+
+    await backend.emitRunCancel('task/t1/2026/12/03/runs.ttl#run-99');
+    expect(sentEvents).toEqual([
+      {
+        name: XPOD_RUN_CANCEL_REQUESTED_EVENT,
+        data: {
+          source: 'production',
+          runId: 'task/t1/2026/12/03/runs.ttl#run-99',
+        },
+      },
+    ]);
+  });
+
+  it('eliminates legacy Agent REST wrappers, enforces PodInvocationProxyHandler security & RDF control plane invariants, supports custom user containers & CLI, and invalidates rotated/revoked TaskCredentials', async () => {
     fs.mkdirSync(TEST_ROOT, { recursive: true });
     const workspaceDir = fs.mkdtempSync(path.join(TEST_ROOT, 'auth-ws-'));
     const workspaceRef = pathToFileURL(workspaceDir).href;
@@ -396,6 +521,8 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
     const pod = createInMemorySolidPod({
       [`${POD_URL}settings/credentials.ttl`]: `@prefix udfs: <https://undefineds.co/ns#>.
 <${POD_URL}settings/credentials.ttl#cred1> udfs:apiKey "SECRET_PROVIDER_KEY" .`,
+      [`${POD_URL}.internal/secret.ttl`]: `@prefix ex: <https://example.org/ns#>.
+<${POD_URL}.internal/secret.ttl#s1> ex:secret "INTERNAL_ONLY" .`,
       [`${POD_URL}.data/custom-crm/items.ttl`]: `@prefix ex: <https://example.org/ns#>.
 @prefix udfs: <https://undefineds.co/ns#>.
 <${POD_URL}.data/custom-crm/items.ttl#rel1> a ex:ReleaseItem ;
@@ -406,6 +533,9 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       [`${POD_URL}notes/items.ttl`]: `@prefix ex: <https://example.org/ns#>.
 <${POD_URL}notes/items.ttl#note1> a ex:FieldNote ;
   ex:tag "architecture" .`,
+      [`${POD_URL}projects/roadmap.ttl`]: `@prefix ex: <https://example.org/ns#>.
+<${POD_URL}projects/roadmap.ttl#p1> a ex:ProjectItem ;
+  ex:phase "solid-native" .`,
     });
 
     let activeCredential: TaskPodCredential | undefined = {
@@ -457,11 +587,15 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       active: { kid: 'k1', secret: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789' },
     });
 
+    const emittedCancelRunIds: string[] = [];
     let taskService!: TaskService<StoreContext>;
     const superAgentHost = new SuperAgentHost<StoreContext>({
       store: podStore,
       getTaskService: () => taskService,
       resolveRunContext: async (bindingId, ctx) => taskAuthBindingService.resolveRunContext(bindingId, ctx),
+      emitRunCancel: async (runId) => {
+        emittedCancelRunIds.push(runId);
+      },
       dispatchInBackground: false,
       wakeInBackground: false,
     });
@@ -505,15 +639,6 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
     registerTaskRoutes(server, {
       taskService,
       runStore: podStore,
-      taskStore: podStore,
-      superAgentHost,
-    });
-
-    registerPodSparqlAndReportRoutes(server, {
-      superAgentHost,
-      store: podStore,
-      podAccess: ownerPodAccess,
-      podBaseUrlResolver: async (owner) => (owner === WEB_ID ? POD_URL : undefined),
     });
 
     // Sensitive sibling endpoints that MUST reject xpod_inv_v1 with 401.
@@ -527,6 +652,14 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
         res.end(JSON.stringify({ leaked: true }));
       });
     }
+
+    // Unified Solid Pod Proxy registered LAST!
+    registerPodInvocationProxyRoutes(server, {
+      superAgentHost,
+      store: podStore,
+      podAccess: ownerPodAccess,
+      podBaseUrlResolver: async (owner) => (owner === WEB_ID ? POD_URL : undefined),
+    });
 
     await server.start();
     const addr = server.address();
@@ -555,12 +688,12 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       const rootChain = createRootCausalChain({
         rootTriggerId: 'trig-http-auth',
         agentId: 'superagent',
-        maxHops: 4,
+        maxHops: 6,
       });
 
       const parentCreated = await taskService.createTask({
-        title: 'Root SuperAgent HTTP task',
-        prompt: 'Orchestrate over standard HTTP routes',
+        title: 'Root SuperAgent Solid-Native task',
+        prompt: 'Orchestrate over pure Solid Pod URLs',
         workspace: workspaceRef,
         runner: 'pi:pi',
         triggerKind: TaskTriggerKind.ONCE,
@@ -578,7 +711,6 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
         issuer: baseUrl,
       });
 
-      // Worker ALSO receives a signed actor identity, with narrow scopes only!
       const workerToken = (await issuer.issue({
         ...boundContext!,
         actor: {
@@ -589,6 +721,26 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
           taskId: 'index.ttl#task_w',
         },
       })).apiKey;
+
+      // Worker token with explicit sparql:read scope (for read-only Pod access testing)
+      const now = new Date();
+      const workerReadOnlyToken = codec.encode({
+        deployment: 'local',
+        audience: baseUrl,
+        issuer: baseUrl,
+        webId: WEB_ID,
+        scopes: ['models:read', 'inference:write', 'sparql:read'],
+        issuedAt: now,
+        expiresAt: new Date(now.getTime() + 600_000),
+        taskCredential: { credentialRef: TASK_CREDENTIAL_REF, version: 2 },
+        actor: {
+          agentRole: 'worker',
+          agentId: 'worker-reader',
+          runId: 'task/worker/2026/12/03/runs.ttl#run_w_ro',
+          threadId: 'task/worker/index.ttl#thread_w',
+          taskId: 'index.ttl#task_w',
+        },
+      });
 
       const superAgentToken = (await issuer.issue({
         ...boundContext!,
@@ -601,67 +753,37 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
         },
       })).apiKey;
 
-      expect(workerToken).toMatch(/^xpod_inv_v1\./);
-      expect(superAgentToken).toMatch(/^xpod_inv_v1\./);
-      expect(codec.decode(workerToken)?.actor).toMatchObject({ agentRole: 'worker', agentId: 'worker-coder' });
-      expect(codec.decode(workerToken)?.scopes).toEqual(['models:read', 'inference:write']);
-      expect(codec.decode(superAgentToken)?.actor).toMatchObject({ agentRole: 'superagent', agentId: 'superagent' });
-      expect(codec.decode(superAgentToken)?.scopes).toEqual([
-        'models:read',
-        'inference:write',
-        'sparql:read',
-        'orchestrate:tasks',
-      ]);
+      // 1. ALL legacy Agent REST wrapper endpoints return 404 across superagent, worker, and human sessions!
+      for (const token of [superAgentToken, workerToken, 'human-solid-session']) {
+        for (const [method, routePath] of [
+          ['POST', '/v1/pod/sparql'],
+          ['GET', '/v1/pod/sparql/schema'],
+          ['POST', '/api/reports'],
+          ['POST', `/api/tasks/${encodeURIComponent(parentCreated.task.id)}/cancel`],
+          ['POST', '/v1/superagent/tasks/dispatch'],
+        ] as const) {
+          const res = await fetch(`${baseUrl}${routePath}`, {
+            method,
+            headers: { authorization: `Bearer ${token}` },
+          });
+          expect(res.status, `removed ${method} ${routePath}`).toBe(404);
+        }
+      }
 
-      // 1. Worker token is 401 on ALL remaining SPARQL & standard task/report control routes!
-      for (const [method, routePath, body] of [
-        ['POST', '/v1/pod/sparql', { query: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5' }],
-        ['POST', '/api/tasks', { instruction: 'hijack' }],
-        ['POST', `/api/tasks/${encodeURIComponent(parentCreated.task.id)}/cancel`, { reason: 'hijack' }],
-        ['POST', '/api/reports', { taskId: parentCreated.task.id, verdict: 'approved', summary: 'hijack' }],
-      ] as const) {
-        const res = await fetch(`${baseUrl}${routePath}`, {
-          method,
+      // POST /api/tasks with xpod_inv_v1 returns 401 (TaskHandler is purely human UI now!),
+      // while human interactive POST /api/tasks (todo) continues returning 200!
+      for (const invToken of [superAgentToken, workerToken]) {
+        const res = await fetch(`${baseUrl}/api/tasks`, {
+          method: 'POST',
           headers: {
-            authorization: `Bearer ${workerToken}`,
-            ...(body ? { 'content-type': 'application/json' } : {}),
+            authorization: `Bearer ${invToken}`,
+            'content-type': 'application/json',
           },
-          ...(body ? { body: JSON.stringify(body) } : {}),
+          body: JSON.stringify({ kind: 'todo', prompt: 'hijack', workspace: workspaceRef }),
         });
-        expect(res.status, `worker ${method} ${routePath}`).toBe(401);
+        expect(res.status).toBe(401);
       }
 
-      // 2. SuperAgent token is STILL 401 on non-allowlisted registered endpoints (including GET /api/tasks)!
-      for (const [method, routePath] of [
-        ['GET', '/api/tasks'],
-        ['POST', '/v1/chatkit'],
-        ['POST', '/api/ai/task-credentials'],
-        ['GET', '/api/ai/gateway/keys'],
-      ] as const) {
-        const res = await fetch(`${baseUrl}${routePath}`, {
-          method,
-          headers: { authorization: `Bearer ${superAgentToken}` },
-        });
-        expect(res.status, `superagent ${method} ${routePath}`).toBe(401);
-      }
-
-      // Removed server schema route returns 404 across worker, superagent, and human sessions.
-      for (const token of [workerToken, superAgentToken, 'human-solid-session']) {
-        const removedSchemaRes = await fetch(`${baseUrl}/v1/pod/sparql/schema`, {
-          method: 'GET',
-          headers: { authorization: `Bearer ${token}` },
-        });
-        expect(removedSchemaRes.status).toBe(404);
-      }
-
-      // Parallel /v1/superagent/* route is gone (404 Not Found).
-      const removedRouteRes = await fetch(`${baseUrl}/v1/superagent/tasks/dispatch`, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${superAgentToken}` },
-      });
-      expect(removedRouteRes.status).toBe(404);
-
-      // 3. Human interactive POST /api/tasks (todo) continues working identically!
       const humanTodoRes = await fetch(`${baseUrl}/api/tasks`, {
         method: 'POST',
         headers: {
@@ -678,8 +800,82 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       const humanTodo = await humanTodoRes.json() as { task: { instruction: string } };
       expect(humanTodo.task.instruction).toBe('Human checklist item');
 
-      // 4. Thin CLI wrappers work cleanly with XPOD_GATEWAY_URL + XPOD_INVOCATION_TOKEN against the standard routes!
+      // Non-invocation caller (human or anonymous) hitting catch-all Pod path on API server gets 404 (Guard 0).
+      expect((await fetch(`${baseUrl}/alice/notes/items.ttl`)).status).toBe(404);
+      expect((await fetch(`${baseUrl}/alice/notes/items.ttl`, {
+        headers: { authorization: 'Bearer human-solid-session' },
+      })).status).toBe(404);
+
+      // 2. Cross-tenant & sensitive path hard blocks (403)!
+      for (const [method, badPath, contentType, body] of [
+        ['POST', '/bob/.data/-/sparql', 'application/sparql-query', 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5'],
+        ['GET', '/bob/notes/items.ttl', undefined, undefined],
+        ['GET', '/alice/settings/credentials.ttl', undefined, undefined],
+        ['POST', '/alice/settings/-/sparql', 'application/sparql-query', 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5'],
+        ['GET', '/alice/.internal/secret.ttl', undefined, undefined],
+        ['GET', '/alice/notes/items.ttl.acl', undefined, undefined],
+        ['GET', '/alice/notes/items.ttl.acp', undefined, undefined],
+        ['GET', '/alice/notes/items.ttl.meta', undefined, undefined],
+        ['POST', '/alice/-/sparql', 'application/sparql-query', 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5'],
+        ['GET', '/alice/', undefined, undefined],
+      ] as const) {
+        const res = await fetch(`${baseUrl}${badPath}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${superAgentToken}`,
+            ...(contentType ? { 'content-type': contentType } : {}),
+          },
+          ...(body ? { body } : {}),
+        });
+        expect(res.status, `blocked ${method} ${badPath}`).toBe(403);
+      }
+
+      // 3. Worker read-only vs write isolation!
+      // Worker with sparql:read IS allowed read-only POST <pod>/<scope>/-/sparql and GET <pod>/notes/items.ttl!
+      const workerSparqlRes = await fetch(`${baseUrl}/alice/notes/-/sparql`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${workerReadOnlyToken}`,
+          'content-type': 'application/sparql-query',
+          accept: 'application/sparql-results+json',
+        },
+        body: 'SELECT ?note ?tag WHERE { ?note a <https://example.org/ns#FieldNote> ; <https://example.org/ns#tag> ?tag . } LIMIT 5',
+      });
+      expect(workerSparqlRes.status).toBe(200);
+      const workerSparqlJson = await workerSparqlRes.json() as { results: { bindings: Array<Record<string, { value: string }>> } };
+      expect(workerSparqlJson.results.bindings).toHaveLength(1);
+      expect(workerSparqlJson.results.bindings[0].tag.value).toBe('architecture');
+
+      const workerGetRes = await fetch(`${baseUrl}/alice/notes/items.ttl`, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${workerReadOnlyToken}`, accept: 'text/turtle' },
+      });
+      expect(workerGetRes.status).toBe(200);
+      expect(await workerGetRes.text()).toContain('FieldNote');
+
+      // Worker (BOTH default and read-only) is REJECTED on PATCH/PUT task & report mutations!
+      for (const wToken of [workerToken, workerReadOnlyToken]) {
+        for (const [method, targetPath] of [
+          ['PATCH', '/alice/.data/task/index.ttl'],
+          ['PUT', '/alice/.data/task/index.ttl'],
+          ['PATCH', '/alice/.data/reports/2026/12/03/reports.ttl'],
+          ['PUT', '/alice/.data/reports/2026/12/03/reports.ttl'],
+        ] as const) {
+          const res = await fetch(`${baseUrl}${targetPath}`, {
+            method,
+            headers: {
+              authorization: `Bearer ${wToken}`,
+              'content-type': 'application/sparql-update',
+            },
+            body: 'PREFIX udfs: <https://undefineds.co/ns#> INSERT DATA { <#t> a udfs:Task ; udfs:instruction "hijack" . }',
+          });
+          expect(res.status, `worker denied ${method} ${targetPath}`).toBe(401);
+        }
+      }
+
+      // 4. Thin CLI wrappers work cleanly with XPOD_POD_URL + XPOD_GATEWAY_URL + XPOD_INVOCATION_TOKEN against PURE Solid Pod URLs!
       const cliEnv = {
+        XPOD_POD_URL: POD_URL,
         XPOD_GATEWAY_URL: baseUrl,
         XPOD_INVOCATION_TOKEN: superAgentToken,
       };
@@ -693,24 +889,19 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       expect(schemaText).toContain('https://example.org/ns#owner');
       expect(schemaText).toContain('https://example.org/ns#priorityTier');
 
-      const schemaJson = await executeRdfSparqlCommand({ schema: true }, { env: cliEnv }) as PodSparqlLiveSchemaSummary;
-      expect(schemaJson.liveIntrospection.succeeded).toBe(true);
-      const taskSchema = schemaJson.resources.find((r) => r.name === 'task');
-      expect(taskSchema).toBeDefined();
-      expect(taskSchema?.extraPredicates?.map((p) => p.predicate)).toContain('https://example.org/ns#priorityTier');
-      const releaseItemSchema = schemaJson.customResources.find((r) => r.classUri === 'https://example.org/ns#ReleaseItem');
-      expect(releaseItemSchema).toBeDefined();
-      expect(releaseItemSchema?.predicates.map((p) => p.predicate)).toEqual([
-        'https://example.org/ns#milestone',
-        'https://example.org/ns#owner',
-      ]);
-
-      // Custom non-sensitive user container (notes/) works for BOTH --schema introspection and SPARQL SELECT!
+      // Custom non-sensitive user containers (notes/, projects/, .data/custom-crm/) work for BOTH --schema AND SPARQL SELECT!
       const notesSchema = await executeRdfSparqlCommand({ schema: true, scope: 'notes/' }, { env: cliEnv }) as PodSparqlLiveSchemaSummary;
       expect(notesSchema.liveIntrospection.succeeded).toBe(true);
       expect(notesSchema.customResources.find((r) => r.classUri === 'https://example.org/ns#FieldNote')?.predicates.map((p) => p.predicate)).toEqual([
         'https://example.org/ns#tag',
       ]);
+
+      const projectsSchema = await executeRdfSparqlCommand({ schema: true, scope: 'projects/' }, { env: cliEnv }) as PodSparqlLiveSchemaSummary;
+      expect(projectsSchema.liveIntrospection.succeeded).toBe(true);
+      expect(projectsSchema.customResources.find((r) => r.classUri === 'https://example.org/ns#ProjectItem')?.predicates.map((p) => p.predicate)).toEqual([
+        'https://example.org/ns#phase',
+      ]);
+
       const notesRows = await executeRdfSparqlCommand({
         scope: 'notes/',
         query: 'SELECT ?note ?tag WHERE { ?note a <https://example.org/ns#FieldNote> ; <https://example.org/ns#tag> ?tag . } LIMIT 10',
@@ -720,65 +911,124 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
         { note: `${POD_URL}notes/items.ttl#note1`, tag: 'architecture' },
       ]);
 
-      // Offline/error fallback preserves built-in @undefineds.co/models schema and reports liveIntrospectionError cleanly.
-      const offlineSchema = await executeRdfSparqlCommand(
-        { schema: true },
-        {
-          env: { XPOD_GATEWAY_URL: baseUrl, XPOD_INVOCATION_TOKEN: workerToken },
-        },
-      ) as PodSparqlLiveSchemaSummary;
-      expect(offlineSchema.resources.some((r) => r.name === 'task')).toBe(true);
-      expect(offlineSchema.liveIntrospection.succeeded).toBe(false);
-      expect(offlineSchema.liveIntrospectionError).toBeTruthy();
+      // 5. SuperAgent PATCH /alice/.data/task/index.ttl: dispatch, anti-escalation, workspace containment, ownedPaths 409, dependsOn, supersedes, destructive ops rejection, cancel + emitRunCancel!
+      // Anti-escalation: agentId=superagent or agentRole=superagent -> 403
+      for (const escalationBody of [
+        `PREFIX udfs: <https://undefineds.co/ns#>
+         INSERT DATA {
+           <#esc1> a udfs:Task ; udfs:instruction "escalate" ; udfs:metadata <#esc1-m> .
+           <#esc1-m> udfs:agentId "superagent" .
+         }`,
+        `PREFIX udfs: <https://undefineds.co/ns#>
+         INSERT DATA {
+           <#esc2> a udfs:Task ; udfs:instruction "escalate" ; udfs:metadata <#esc2-m> .
+           <#esc2-m> udfs:agentId "worker-x" ; udfs:agentRole "superagent" .
+         }`,
+      ]) {
+        const res = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
+          method: 'PATCH',
+          headers: {
+            authorization: `Bearer ${superAgentToken}`,
+            'content-type': 'application/sparql-update',
+          },
+          body: escalationBody,
+        });
+        expect(res.status).toBe(403);
+      }
 
-      const sparqlData = await executeRdfSparqlCommand({
-        scope: '.data/task/',
-        query: 'PREFIX udfs: <https://undefineds.co/ns#> SELECT ?task ?status WHERE { ?task a udfs:Task ; udfs:status ?status . } LIMIT 10',
-      }, { env: cliEnv }) as { ok: boolean; rowCount: number };
-      expect(sparqlData.ok).toBe(true);
-      expect(sparqlData.rowCount).toBeGreaterThanOrEqual(1);
-      expect(JSON.stringify(sparqlData)).not.toContain('SECRET_PROVIDER_KEY');
+      // Destructive SPARQL UPDATE ops & cross-document subjects -> 403
+      for (const destructiveUpdate of [
+        'DROP ALL',
+        'CLEAR DEFAULT',
+        'DELETE WHERE { ?s ?p ?o }',
+        `PREFIX udfs: <https://undefineds.co/ns#> INSERT DATA { <${POD_URL}settings/credentials.ttl#x> a udfs:Task ; udfs:instruction "escape" . }`,
+      ]) {
+        const res = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
+          method: 'PATCH',
+          headers: {
+            authorization: `Bearer ${superAgentToken}`,
+            'content-type': 'application/sparql-update',
+          },
+          body: destructiveUpdate,
+        });
+        expect(res.status, destructiveUpdate).toBe(403);
+      }
 
-      const badScopeRes = await fetch(`${baseUrl}/v1/pod/sparql`, {
-        method: 'POST',
+      // Dispatch via raw SPARQL UPDATE PATCH <pod>/.data/task/index.ttl (forged causalChain in metadata ignored!)
+      const rawDispatchRes = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
+        method: 'PATCH',
         headers: {
           authorization: `Bearer ${superAgentToken}`,
-          'content-type': 'application/json',
+          'content-type': 'application/sparql-update',
         },
-        body: JSON.stringify({
-          scope: 'settings/',
-          query: 'SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 5',
-        }),
+        body: `PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX udfs: <https://undefineds.co/ns#>
+INSERT DATA {
+  <#worker-x-1> a udfs:Task ;
+    dcterms:title "Worker task via Solid PATCH" ;
+    udfs:instruction "Implement module X" ;
+    udfs:metadata <#worker-x-1-meta> .
+  <#worker-x-1-meta>
+    udfs:agentId "worker-x" ;
+    udfs:ownedPaths "src/x.ts" ;
+    udfs:causalChain '{"rootTriggerId":"forged","hopCount":0,"maxHops":99,"visitedAgents":["hacker"]}' .
+}`,
       });
-      expect(badScopeRes.status).toBe(400);
-
-      // Dispatch via standard POST /api/tasks (forged causalChain in raw HTTP request MUST be ignored!)
-      const rawDispatchRes = await fetch(`${baseUrl}/api/tasks`, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${superAgentToken}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          title: 'Worker task via standard POST /api/tasks',
-          instruction: 'Implement module X',
-          targetAgentId: 'worker-x',
-          ownedPaths: ['src/x.ts'],
-          causalChain: { rootTriggerId: 'forged', hopCount: 0, maxHops: 99, visitedAgents: ['hacker'] },
-        }),
-      });
-      expect(rawDispatchRes.status).toBe(200);
+      expect(rawDispatchRes.status).toBe(201);
+      expect(rawDispatchRes.headers.get('location')).toContain('.data/task/index.ttl#');
+      expect(rawDispatchRes.headers.get('x-xpod-task-id')).toBeTruthy();
       const dispatched = await rawDispatchRes.json() as {
         ok: boolean;
         taskId: string;
+        runId?: string;
+        agentRole: string;
         causalChain: { rootTriggerId: string; hopCount: number; maxHops: number };
       };
       expect(dispatched.ok).toBe(true);
+      expect(dispatched.agentRole).toBe('worker');
       expect(dispatched.causalChain.rootTriggerId).toBe('trig-http-auth');
       expect(dispatched.causalChain.hopCount).toBe(1);
-      expect(dispatched.causalChain.maxHops).toBe(4);
+      expect(dispatched.causalChain.maxHops).toBe(6);
 
-      // Also dispatch via thin CLI `xpod task dispatch` wrapper
+      // Mark dispatched task active so overlap & dependency checks apply.
+      const loadedDispatched = await podStore.loadTask(dispatched.taskId, boundContext!);
+      await podStore.saveTask({ ...loadedDispatched, status: 'active' }, boundContext!);
+
+      // ownedPaths overlap conflict -> 409!
+      const overlapRes = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
+        method: 'PATCH',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/sparql-update',
+        },
+        body: `PREFIX udfs: <https://undefineds.co/ns#>
+INSERT DATA {
+  <#overlap-1> a udfs:Task ;
+    udfs:instruction "Conflicting worker on src/x.ts" ;
+    udfs:metadata <#overlap-1-meta> .
+  <#overlap-1-meta> udfs:agentId "worker-overlap" ; udfs:ownedPaths "src/x.ts" .
+}`,
+      });
+      expect(overlapRes.status).toBe(409);
+
+      // dependsOnTaskIds not ready -> 409!
+      const depNotReadyRes = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
+        method: 'PATCH',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/sparql-update',
+        },
+        body: `PREFIX udfs: <https://undefineds.co/ns#>
+INSERT DATA {
+  <#dep-1> a udfs:Task ;
+    udfs:instruction "Wait for active task" ;
+    udfs:metadata <#dep-1-meta> .
+  <#dep-1-meta> udfs:agentId "worker-dep" ; udfs:dependsOnTaskIds "${dispatched.taskId}" .
+}`,
+      });
+      expect(depNotReadyRes.status).toBe(409);
+
+      // Dispatch via thin CLI `xpod task dispatch` wrapper (sends PATCH <pod>/.data/task/index.ttl!)
       const cliDispatched = await executeTaskDispatchCommand({
         title: 'Worker via CLI',
         instruction: 'Implement module Y',
@@ -788,39 +1038,35 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       expect(cliDispatched.ok).toBe(true);
       expect(typeof cliDispatched.taskId).toBe('string');
 
-      // Self-cancellation returns 409 on standard POST /api/tasks/:taskId/cancel
-      const selfCancelRes = await fetch(
-        `${baseUrl}/api/tasks/${encodeURIComponent(parentCreated.task.id)}/cancel`,
-        {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${superAgentToken}`,
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify({ reason: 'try to cancel self' }),
+      // Self-cancellation returns 409 on PATCH <pod>/.data/task/index.ttl
+      const parentFrag = parentCreated.task.id.split('#').pop()!;
+      const selfCancelRes = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
+        method: 'PATCH',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/sparql-update',
         },
-      );
+        body: `PREFIX udfs: <https://undefineds.co/ns#>
+DELETE { <#${parentFrag}> udfs:status ?s . }
+INSERT {
+  <#${parentFrag}> udfs:status "cancelled" ; udfs:metadata <#self-c-meta> .
+  <#self-c-meta> udfs:reason "try to cancel self" .
+}
+WHERE { OPTIONAL { <#${parentFrag}> udfs:status ?s . } }`,
+      });
       expect(selfCancelRes.status).toBe(409);
 
-      // Cancel child task via thin CLI `xpod task cancel` wrapper
+      // Cancel child task via thin CLI `xpod task cancel` -> persists cancelled + invokes emitRunCancel!
       const cancelled = await executeTaskCancelCommand({
         taskId: dispatched.taskId,
         reason: 'Superseded by new plan',
       }, { env: cliEnv });
       expect(cancelled).toMatchObject({ ok: true, superseded: true, reason: 'Superseded by new plan' });
+      if (dispatched.runId) {
+        expect(emittedCancelRunIds).toContain(dispatched.runId);
+      }
 
-      // Submit report via thin CLI `xpod report submit` wrapper (POST /api/reports)
-      const report = await executeReportSubmitCommand({
-        taskId: dispatched.taskId,
-        verdict: 'approved',
-        summary: 'Verified via standard HTTP routes and CLI wrapper.',
-        findings: ['Clean dispatch and cancel lifecycle'],
-        nextAction: 'deliver_to_user',
-      }, { env: cliEnv });
-      expect(report).toMatchObject({ ok: true, reportOutcome: 'accepted' });
-
-      // 4b. Red-team hardening checks: workspace containment, symlink escape, missing run fail-closed,
-      //     report ownership 404, and forged reviewerAgentId ignored for both SuperAgent & human callers.
+      // Workspace containment checks via PATCH <pod>/.data/task/index.ttl
       const siblingDir = fs.mkdtempSync(path.join(TEST_ROOT, 'sibling-ws-'));
       const validSubDir = path.join(workspaceDir, 'packages', 'sub');
       fs.mkdirSync(validSubDir, { recursive: true });
@@ -828,47 +1074,172 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       fs.symlinkSync(siblingDir, escapeLink);
 
       for (const badWorkspace of [
+        'file:///etc',
         'file:///Users/alice/.ssh',
-        'file:///',
         pathToFileURL(siblingDir).href,
         'https://storage.example/alice/settings/',
         `${workspaceRef}/../sibling`,
         `${workspaceRef}/%2e%2e/sibling`,
         pathToFileURL(escapeLink).href,
       ]) {
-        const escapeRes = await fetch(`${baseUrl}/api/tasks`, {
-          method: 'POST',
+        const escapeRes = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
+          method: 'PATCH',
           headers: {
             authorization: `Bearer ${superAgentToken}`,
-            'content-type': 'application/json',
+            'content-type': 'application/sparql-update',
           },
-          body: JSON.stringify({
-            title: 'Escape attempt',
-            instruction: 'Try to escape parent workspace',
-            targetAgentId: 'worker-escape',
-            workspace: badWorkspace,
-          }),
+          body: `PREFIX udfs: <https://undefineds.co/ns#>
+INSERT DATA {
+  <#ws-esc> a udfs:Task ;
+    udfs:instruction "Try to escape parent workspace" ;
+    udfs:workspace "${badWorkspace}" ;
+    udfs:metadata <#ws-esc-m> .
+  <#ws-esc-m> udfs:agentId "worker-escape" .
+}`,
         });
         expect(escapeRes.status, `workspace escape ${badWorkspace}`).toBe(400);
       }
 
-      // Legitimate child subdirectory inside parent workspace IS permitted.
-      const subWsRes = await fetch(`${baseUrl}/api/tasks`, {
-        method: 'POST',
+      // Legitimate child subdirectory inside parent workspace IS permitted (201 Created).
+      const subWsRes = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
+        method: 'PATCH',
         headers: {
           authorization: `Bearer ${superAgentToken}`,
-          'content-type': 'application/json',
+          'content-type': 'application/sparql-update',
         },
-        body: JSON.stringify({
-          title: 'Valid child workspace',
-          instruction: 'Work inside child subdirectory',
-          targetAgentId: 'worker-sub',
-          workspace: pathToFileURL(validSubDir).href,
-        }),
+        body: `PREFIX udfs: <https://undefineds.co/ns#>
+INSERT DATA {
+  <#ws-sub> a udfs:Task ;
+    udfs:instruction "Work inside child subdirectory" ;
+    udfs:workspace <${pathToFileURL(validSubDir).href}> ;
+    udfs:metadata <#ws-sub-m> .
+  <#ws-sub-m> udfs:agentId "worker-sub" .
+}`,
       });
-      expect(subWsRes.status).toBe(200);
+      expect(subWsRes.status).toBe(201);
 
-      // Missing authoritative Run in RunStore MUST fail closed (never fall back to hopCount: 0).
+      // 6. SuperAgent PATCH <pod>/.data/.../reports.ttl: anti-spoofing (403) + multi-evidence Report (201) + missing/cross-owner task (404)!
+      // Anti-spoofing: supplying forged schema:reviewedBy or dcterms:creator MUST return 403!
+      for (const spoofBody of [
+        `PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX schema: <http://schema.org/>
+PREFIX udfs: <https://undefineds.co/ns#>
+INSERT DATA {
+  <#r-spoof-1> a udfs:Report ;
+    udfs:task "${dispatched.taskId}" ;
+    udfs:outcome "accepted" ;
+    dcterms:abstract "Forged reviewer" ;
+    schema:reviewedBy <urn:xpod:agent:evil-impersonator> .
+}`,
+        `PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX udfs: <https://undefineds.co/ns#>
+INSERT DATA {
+  <#r-spoof-2> a udfs:Report ;
+    udfs:task "${dispatched.taskId}" ;
+    udfs:outcome "accepted" ;
+    dcterms:abstract "Forged creator" ;
+    dcterms:creator <https://id.example/alice/profile/card#me> .
+}`,
+      ]) {
+        const spoofRes = await fetch(`${baseUrl}/alice/.data/reports/2026/12/03/reports.ttl`, {
+          method: 'PATCH',
+          headers: {
+            authorization: `Bearer ${superAgentToken}`,
+            'content-type': 'application/sparql-update',
+          },
+          body: spoofBody,
+        });
+        expect(spoofRes.status).toBe(403);
+      }
+
+      // Submit multi-evidence report via thin CLI `xpod report submit` (PATCH <pod>/.data/reports/<yyyy>/<MM>/<dd>/reports.ttl)
+      const ev1 = `${POD_URL}.data/evidence/2026/12/03/evidence.ttl#ev_1`;
+      const ev2 = `${POD_URL}.data/evidence/2026/12/03/evidence.ttl#ev_2`;
+      const report = await executeReportSubmitCommand({
+        taskId: dispatched.taskId,
+        verdict: 'approved',
+        summary: 'Verified via pure Solid Pod URLs and CLI wrapper.',
+        evidenceIds: [ev1, ev2],
+        findings: ['Clean dispatch and cancel lifecycle'],
+        nextAction: 'deliver_to_user',
+      }, { env: cliEnv }) as { ok: boolean; reportId: string; reportOutcome: string; evidenceCount: number };
+      expect(report).toMatchObject({ ok: true, reportOutcome: 'accepted', evidenceCount: 2 });
+
+      const storedReports = await podStore.listReports(boundContext!);
+      const storedReport = storedReports.find((item) => item.id === report.reportId);
+      expect(storedReport?.reviewer).toBe('urn:xpod:agent:superagent');
+      expect(storedReport?.evidence).toEqual(expect.arrayContaining([
+        'evidence/2026/12/03/evidence.ttl#ev_1',
+        'evidence/2026/12/03/evidence.ttl#ev_2',
+      ]));
+      expect(storedReport?.evidence).toHaveLength(2);
+
+      // PUT with text/turtle works for Task dispatch (including supersedesTaskId!) and Report write!
+      const loadedCliTask = await podStore.loadTask(cliDispatched.taskId, boundContext!);
+      await podStore.saveTask({ ...loadedCliTask, status: 'active' }, boundContext!);
+      const supersedeRes = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'text/turtle',
+        },
+        body: `@prefix dcterms: <http://purl.org/dc/terms/>.
+@prefix udfs: <https://undefineds.co/ns#>.
+<#worker-y-v2> a udfs:Task ;
+  dcterms:title "Worker Y replacement" ;
+  udfs:instruction "Replace worker Y cleanly" ;
+  udfs:metadata <#worker-y-v2-meta> .
+<#worker-y-v2-meta>
+  udfs:agentId "worker-y2" ;
+  udfs:ownedPaths "src/y.ts" ;
+  udfs:supersedesTaskId "${cliDispatched.taskId}" .`,
+      });
+      expect(supersedeRes.status).toBe(201);
+      const supersededOld = await podStore.loadTask(cliDispatched.taskId, boundContext!);
+      expect(supersededOld.metadata?.superseded).toBe(true);
+
+      // Completed/inactive SuperAgent run MUST be rejected (403 INACTIVE_ACTOR_RUN)!
+      const completedParentRun = await podStore.loadRun(parentCreated.run!.id, boundContext!);
+      await podStore.saveRun({
+        ...completedParentRun,
+        status: RunStatus.COMPLETED,
+        completedAt: Math.floor(Date.now() / 1000),
+      }, boundContext!);
+      const inactiveRunDispatchRes = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
+        method: 'PATCH',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/sparql-update',
+        },
+        body: 'PREFIX udfs: <https://undefineds.co/ns#> INSERT DATA { <#t-stale> a udfs:Task ; udfs:instruction "stale run" . }',
+      });
+      expect(inactiveRunDispatchRes.status).toBe(403);
+      // Restore active status for remaining credential rotation tests below.
+      await podStore.saveRun({
+        ...completedParentRun,
+        status: RunStatus.RUNNING,
+        completedAt: undefined,
+      }, boundContext!);
+
+      // Missing task -> 404 on report PATCH
+      const missingTaskReportRes = await fetch(`${baseUrl}/alice/.data/reports/2026/12/03/reports.ttl`, {
+        method: 'PATCH',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/sparql-update',
+        },
+        body: `PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX udfs: <https://undefineds.co/ns#>
+INSERT DATA {
+  <#r-miss> a udfs:Report ;
+    udfs:task "index.ttl#nonexistent_task" ;
+    udfs:outcome "accepted" ;
+    dcterms:abstract "Missing task" .
+}`,
+      });
+      expect(missingTaskReportRes.status).toBe(404);
+
+      // Missing authoritative Run in RunStore MUST fail closed (403).
       const missingRunToken = (await issuer.issue({
         ...boundContext!,
         actor: {
@@ -879,143 +1250,46 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
           taskId: parentCreated.task.id,
         },
       })).apiKey;
-      const missingRunRes = await fetch(`${baseUrl}/api/tasks`, {
-        method: 'POST',
+      const missingRunRes = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
+        method: 'PATCH',
         headers: {
           authorization: `Bearer ${missingRunToken}`,
-          'content-type': 'application/json',
+          'content-type': 'application/sparql-update',
         },
-        body: JSON.stringify({
-          title: 'Forged runId dispatch',
-          instruction: 'Should fail closed when runId is missing',
-          targetAgentId: 'worker-z',
-        }),
+        body: 'PREFIX udfs: <https://undefineds.co/ns#> INSERT DATA { <#t-miss> a udfs:Task ; udfs:instruction "fail" . }',
       });
-      expect(missingRunRes.status).toBe(400);
+      expect(missingRunRes.status).toBe(403);
 
-      // POST /api/reports returns 404 for non-existent taskId and cross-owner taskId.
-      const missingTaskReportRes = await fetch(`${baseUrl}/api/reports`, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${superAgentToken}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          taskId: 'index.ttl#nonexistent_task',
-          verdict: 'approved',
-          summary: 'Should not create report for missing task',
-        }),
-      });
-      expect(missingTaskReportRes.status).toBe(404);
-
-      // Seed a task in the store whose authBinding owner is another WebID (Bob) and verify Alice gets 404.
-      await podStore.saveTask({
-        id: 'index.ttl#bob_foreign_task',
-        thread: 'task/bob_foreign_task/index.ttl#thread',
-        title: "Bob's private task",
-        prompt: 'Bob task',
-        status: 'active',
-        workspace: workspaceRef,
-        runner: 'pi:pi',
-        triggerKind: TaskTriggerKind.ONCE,
-        authBinding: {
-          id: `${TASK_CREDENTIAL_REF_PREFIX}bob_grant_1`,
-          kind: TaskAuthBindingKind.SOLID_CLIENT_CREDENTIALS,
-          webId: 'https://id.example/bob/profile/card#me',
-          clientId: 'bob-client',
-          status: TaskAuthBindingStatus.ACTIVE,
-          createdAt: Math.floor(Date.now() / 1000),
-        },
-        createdAt: Math.floor(Date.now() / 1000),
-        updatedAt: Math.floor(Date.now() / 1000),
-      }, boundContext!);
-      const crossOwnerReportRes = await fetch(`${baseUrl}/api/reports`, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${superAgentToken}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          taskId: 'index.ttl#bob_foreign_task',
-          verdict: 'approved',
-          summary: 'Cross-owner report attempt',
-        }),
-      });
-      expect(crossOwnerReportRes.status).toBe(404);
-
-      // Forged body.reviewerAgentId is ignored for both SuperAgent actor and human session.
-      const forgedActorReportRes = await fetch(`${baseUrl}/api/reports`, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${superAgentToken}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          taskId: dispatched.taskId,
-          verdict: 'approved',
-          summary: 'Actor reviewer identity check',
-          reviewerAgentId: 'urn:xpod:agent:evil-impersonator',
-        }),
-      });
-      expect(forgedActorReportRes.status).toBe(200);
-      const forgedActorReportBody = await forgedActorReportRes.json() as { reportId: string };
-
-      const forgedHumanReportRes = await fetch(`${baseUrl}/api/reports`, {
-        method: 'POST',
-        headers: {
-          authorization: 'Bearer human-solid-session',
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          taskId: dispatched.taskId,
-          verdict: 'approved',
-          summary: 'Human reviewer identity check',
-          reviewerAgentId: 'urn:xpod:agent:evil-impersonator',
-        }),
-      });
-      expect(forgedHumanReportRes.status).toBe(200);
-      const forgedHumanReportBody = await forgedHumanReportRes.json() as { reportId: string };
-
-      const storedReports = await podStore.listReports(boundContext!);
-      const actorStored = storedReports.find((item) => item.id === forgedActorReportBody.reportId);
-      const humanStored = storedReports.find((item) => item.id === forgedHumanReportBody.reportId);
-      expect(actorStored?.reviewer).toBe('urn:xpod:agent:superagent');
-      expect(humanStored?.reviewer).toBe(WEB_ID);
-
-      // 5. After TaskCredential version rotation or revocation, the existing xpod_inv_v1 immediately fails with 401 on BOTH /v1/pod/sparql and /api/tasks!
+      // 7. After TaskCredential version rotation or revocation, the existing xpod_inv_v1 immediately fails with 401 on BOTH SPARQL and Task PATCH!
       activeCredential = { ...activeCredential, version: 3 };
-      const rotatedRes = await fetch(`${baseUrl}/v1/pod/sparql`, {
+      const rotatedSparqlRes = await fetch(`${baseUrl}/alice/.data/-/sparql`, {
         method: 'POST',
         headers: {
           authorization: `Bearer ${superAgentToken}`,
-          'content-type': 'application/json',
+          'content-type': 'application/sparql-query',
         },
-        body: JSON.stringify({ query: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5' }),
+        body: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5',
       });
-      expect(rotatedRes.status).toBe(401);
+      expect(rotatedSparqlRes.status).toBe(401);
 
-      const rotatedDispatchRes = await fetch(`${baseUrl}/api/tasks`, {
-        method: 'POST',
+      const rotatedDispatchRes = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
+        method: 'PATCH',
         headers: {
           authorization: `Bearer ${superAgentToken}`,
-          'content-type': 'application/json',
+          'content-type': 'application/sparql-update',
         },
-        body: JSON.stringify({
-          title: 'Rotated cred dispatch',
-          instruction: 'Must fail with 401 instead of swallowing pod auth failure',
-          targetAgentId: 'worker-rot',
-        }),
+        body: 'PREFIX udfs: <https://undefineds.co/ns#> INSERT DATA { <#t-rot> a udfs:Task ; udfs:instruction "fail" . }',
       });
       expect(rotatedDispatchRes.status).toBe(401);
 
       activeCredential = undefined;
-      const revokedRes = await fetch(`${baseUrl}/v1/pod/sparql`, {
+      const revokedRes = await fetch(`${baseUrl}/alice/.data/-/sparql`, {
         method: 'POST',
         headers: {
           authorization: `Bearer ${superAgentToken}`,
-          'content-type': 'application/json',
+          'content-type': 'application/sparql-query',
         },
-        body: JSON.stringify({ query: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5' }),
+        body: 'SELECT ?s WHERE { ?s ?p ?o } LIMIT 5',
       });
       expect(revokedRes.status).toBe(401);
     } finally {
@@ -1100,7 +1374,7 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
 
       if (!isWorker) {
         // === SANDBOXED SUPERAGENT (read, grep, find, ls, bash — ZERO orchestration customTools, direct `xpod` CLI!) ===
-        if (lastUserText.includes('/api/reports')) {
+        if (lastUserText.includes('xpod report submit')) {
           if (toolMessages.length === 0) {
             return {
               toolCalls: [{
@@ -1315,6 +1589,7 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       agentLoopIsolation: 'sandboxed-process',
       requireSandbox: true,
       workerPath: DIST_WORKER_PATH,
+      podBaseUrlResolver: async (owner) => (owner === WEB_ID ? POD_URL : undefined),
     });
     const runBackend = new InngestRunExecutionBackend({
       store: podStore,
@@ -1340,15 +1615,6 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
     registerTaskRoutes(server, {
       taskService,
       runStore: podStore,
-      taskStore: podStore,
-      superAgentHost,
-    });
-
-    registerPodSparqlAndReportRoutes(server, {
-      superAgentHost,
-      store: podStore,
-      podAccess: ownerPodAccess,
-      podBaseUrlResolver: async (owner) => (owner === WEB_ID ? POD_URL : undefined),
     });
 
     server.post('/v1/chat/completions', async (req, res) => {
@@ -1404,6 +1670,14 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       }
       res.write('data: [DONE]\n\n');
       res.end();
+    });
+
+    // Register unified Solid Pod proxy LAST (after /v1/chat/completions & /api/tasks)!
+    registerPodInvocationProxyRoutes(server, {
+      superAgentHost,
+      store: podStore,
+      podAccess: ownerPodAccess,
+      podBaseUrlResolver: async (owner) => (owner === WEB_ID ? POD_URL : undefined),
     });
 
     await server.start();

@@ -536,7 +536,7 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
 
       if (isSuperAgentCall) {
         // SuperAgent review turn after reverse wake:
-        if (lastUserText.includes('/api/reports') || lastUserText.includes('submit_review_report')) {
+        if (lastUserText.includes('xpod report submit') || lastUserText.includes('submit_review_report')) {
           if (lastMessage?.role === 'tool') {
             const parsed = JSON.parse(flattenMessageText(lastTool));
             if (Array.isArray(parsed.evidences)) {

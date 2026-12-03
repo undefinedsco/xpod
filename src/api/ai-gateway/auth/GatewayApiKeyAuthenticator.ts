@@ -78,7 +78,21 @@ const TASK_INVOCATION_ALLOWED_SCOPES = new Set<string>([
   'sparql:read',
   'orchestrate:tasks',
 ]);
-const TASK_CANCEL_PATH_PATTERN = /^\/api\/tasks\/([^/]+)\/cancel$/u;
+const RESERVED_NON_POD_PREFIXES = [
+  '/api',
+  '/v1',
+  '/provision',
+  '/_matrix',
+  '/service',
+  '/.well-known',
+] as const;
+const RESERVED_NON_POD_EXACT_OR_PREFIX_PATHS = [
+  '/health',
+  '/ready',
+  '/auth/callback',
+] as const;
+const TASK_CONTROL_POD_PATH_PATTERN = /(?:^|\/)\.data\/task\/index\.ttl$/u;
+const REPORT_CONTROL_POD_PATH_PATTERN = /(?:^|\/)\.data\/(?:[a-zA-Z0-9._-]+\/)*reports\.ttl$/u;
 
 export class GatewayApiKeyAuthenticator implements Authenticator {
   private readonly repository?: GatewayAccessKeyRepository;
@@ -322,42 +336,62 @@ function requiredTaskInvocationPermission(request: IncomingMessage): TaskInvocat
   ) {
     return { scope: 'inference:write' };
   }
-  if (method === 'POST' && pathname === '/v1/pod/sparql') {
+
+  // Non-API Solid Pod paths only (no /api/*, /v1/*, /provision/*, /_matrix/*, /service/*, /.well-known/*).
+  if (!isCandidateSolidPodPathname(pathname)) {
+    return undefined;
+  }
+
+  if (method === 'POST' && pathname.endsWith('/-/sparql')) {
     return { scope: 'sparql:read' };
   }
-  if (method === 'POST' && (pathname === '/api/tasks' || pathname === '/api/reports')) {
-    return { scope: 'orchestrate:tasks', requireSuperAgent: true };
+  if (method === 'GET' || method === 'HEAD') {
+    return { scope: 'sparql:read' };
   }
-  if (method === 'POST') {
-    const cancelMatch = TASK_CANCEL_PATH_PATTERN.exec(pathname);
-    if (cancelMatch && isSafeTaskIdPathSegment(cancelMatch[1])) {
-      return { scope: 'orchestrate:tasks', requireSuperAgent: true };
-    }
+  if (
+    (method === 'PUT' || method === 'PATCH')
+    && (TASK_CONTROL_POD_PATH_PATTERN.test(pathname) || REPORT_CONTROL_POD_PATH_PATTERN.test(pathname))
+  ) {
+    return { scope: 'orchestrate:tasks', requireSuperAgent: true };
   }
   return undefined;
 }
 
-function isSafeTaskIdPathSegment(rawSegment: string): boolean {
-  if (!rawSegment) {
+function isCandidateSolidPodPathname(pathname: string): boolean {
+  if (!pathname || pathname === '/' || pathname.includes('//') || pathname.includes('\\')) {
+    return false;
+  }
+  if (/[\u0000-\u001f\u007f]/u.test(pathname)) {
+    return false;
+  }
+  if (/%(?:2e|2f|5c|25|00|[01][0-9a-f]|7f)/iu.test(pathname)) {
+    return false;
+  }
+  const lower = pathname.toLowerCase();
+  for (const prefix of RESERVED_NON_POD_PREFIXES) {
+    if (lower === prefix || lower.startsWith(`${prefix}/`)) {
+      return false;
+    }
+  }
+  for (const reserved of RESERVED_NON_POD_EXACT_OR_PREFIX_PATHS) {
+    if (lower === reserved || lower.startsWith(`${reserved}/`)) {
+      return false;
+    }
+  }
+  if (pathname.split('/').some((seg) => seg === '.' || seg === '..')) {
     return false;
   }
   try {
-    const decoded = decodeURIComponent(rawSegment);
-    if (/[\u0000-\u001f\u007f]/u.test(decoded)) {
-      return false;
-    }
-    const trimmed = decoded.trim();
+    const decoded = decodeURIComponent(pathname);
     if (
-      trimmed.length === 0
-      || trimmed === '.'
-      || trimmed === '..'
-      || trimmed.includes('\\')
-      || /(?:^|\/)\.\.(?:\/|$)/u.test(trimmed)
+      /[\u0000-\u001f\u007f\\]/u.test(decoded)
+      || decoded.includes('//')
+      || decoded.split('/').some((seg) => seg === '.' || seg === '..')
     ) {
       return false;
     }
-    return true;
   } catch {
     return false;
   }
+  return true;
 }

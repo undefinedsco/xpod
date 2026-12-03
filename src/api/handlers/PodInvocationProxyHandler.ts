@@ -1,0 +1,1830 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { getLoggerFor } from 'global-logger-factory';
+import { Parser as TurtleParser } from 'n3';
+import { Parser as SparqlParser, type Update as SparqlUpdate } from 'sparqljs';
+import type { ApiServer } from '../ApiServer';
+import type { AuthenticatedRequest } from '../middleware/AuthMiddleware';
+import type { AgentActorTokenContext, SolidAuthContext } from '../auth/AuthContext';
+import type { PodAccessFetchProvider } from '../ai-gateway/pod/OwnerPodAccess';
+import { isPodAccessFailure } from '../ai-gateway/pod/OwnerPodAccess';
+import type { StoreContext } from '../chatkit/store';
+import { isTerminalRunStatus } from '../runs/RunExecutionBackend';
+import type { RunRecordData, RunStore } from '../runs/store';
+import type { TaskRecordData, TaskStore } from '../tasks/store';
+import { isWorkspaceRef, type WorkspaceRef } from '../workspace/types';
+import {
+  advanceCausalChain,
+  CausalChainError,
+  createRootCausalChain,
+  DEFAULT_CAUSAL_CHAIN_MAX_VISITS_PER_AGENT,
+  readCausalChain,
+  type CausalChain,
+} from '../runs/CausalChain';
+import {
+  DEFAULT_POD_SPARQL_LIMIT,
+  findForbiddenPodRelativePathReason,
+  PodSparqlError,
+  validateReadOnlyPodSparql,
+} from '../runs/PodSparqlQuery';
+import type { SuperAgentHost } from '../runs/SuperAgentHost';
+import {
+  clampInheritedBudget,
+  mapReviewVerdictToReportOutcome,
+  normalizeOwnedPaths,
+  sameTaskRefId,
+  SUPERAGENT_ORCHESTRATION_TOOL_NAMES,
+  SuperAgentOrchestrationError,
+  type ReviewReportVerdict,
+  type SuperAgentBudgetLimits,
+} from '../runs/SuperAgentTools';
+
+const MAX_BODY_BYTES = 256 * 1024;
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 15_000;
+const logger = getLoggerFor('PodInvocationProxyHandler');
+
+const RESERVED_API_PREFIXES = ['/api', '/v1', '/provision', '/_matrix', '/service'] as const;
+const REPORT_RELATIVE_PATH_PATTERN = /^\.data\/(?:[a-zA-Z0-9._-]+\/)*reports\.ttl$/u;
+const TASK_INDEX_RELATIVE_PATH = '.data/task/index.ttl';
+
+const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
+const UDFS_NS = 'https://undefineds.co/ns#';
+const DCTERMS_NS = 'http://purl.org/dc/terms/';
+const SCHEMA_NS = 'http://schema.org/';
+
+const UDFS_TASK_CLASS = `${UDFS_NS}Task`;
+const UDFS_REPORT_CLASS = `${UDFS_NS}Report`;
+
+const PRED = {
+  title: `${DCTERMS_NS}title`,
+  description: `${DCTERMS_NS}description`,
+  abstract: `${DCTERMS_NS}abstract`,
+  creator: `${DCTERMS_NS}creator`,
+  about: `${SCHEMA_NS}about`,
+  reviewedBy: `${SCHEMA_NS}reviewedBy`,
+  instruction: `${UDFS_NS}instruction`,
+  prompt: `${UDFS_NS}prompt`,
+  workspace: `${UDFS_NS}workspace`,
+  status: `${UDFS_NS}status`,
+  assignedTo: `${UDFS_NS}assignedTo`,
+  metadata: `${UDFS_NS}metadata`,
+  task: `${UDFS_NS}task`,
+  run: `${UDFS_NS}run`,
+  outcome: `${UDFS_NS}outcome`,
+  evidence: `${UDFS_NS}evidence`,
+  reportKind: `${UDFS_NS}reportKind`,
+} as const;
+
+const RELAYED_LDP_RESPONSE_HEADERS = [
+  'content-type',
+  'etag',
+  'last-modified',
+  'link',
+  'allow',
+  'cache-control',
+] as const;
+
+export interface PodInvocationProxyHandlerOptions {
+  superAgentHost: SuperAgentHost<StoreContext>;
+  store: RunStore<StoreContext> & TaskStore<StoreContext>;
+  podAccess: PodAccessFetchProvider;
+  podBaseUrlResolver: (webId: string) => Promise<string | undefined>;
+}
+
+interface ParsedRdfTriple {
+  subjectType: 'NamedNode' | 'BlankNode' | 'Variable';
+  subject: string;
+  predicateType: 'NamedNode' | 'Variable';
+  predicate: string;
+  objectType: 'NamedNode' | 'BlankNode' | 'Literal' | 'Variable';
+  object: string;
+  datatype?: string;
+}
+
+interface ParsedRdfMutation {
+  inserts: ParsedRdfTriple[];
+  deletes: ParsedRdfTriple[];
+  isDeleteWhere: boolean;
+}
+
+class ProxyHttpError extends Error {
+  public readonly statusCode: number;
+  public readonly code: string;
+  public readonly details?: Record<string, unknown>;
+
+  public constructor(
+    statusCode: number,
+    code: string,
+    message: string,
+    details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'ProxyHttpError';
+    this.statusCode = statusCode;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+/**
+ * Registers the single unified scoped Solid Pod proxy for short-lived agent
+ * invocation tokens (`xpod_inv_v1`).
+ *
+ * MUST be registered LAST in `routes.ts` after all API, product, and edition routes.
+ */
+export function registerPodInvocationProxyRoutes(
+  server: ApiServer,
+  options: PodInvocationProxyHandlerOptions,
+): void {
+  server.all('/*path', async (request, response) => {
+    await handlePodInvocationRequest(request, response, options);
+  }, {
+    optionalAuth: true,
+    excludePrefixes: [...RESERVED_API_PREFIXES],
+  });
+}
+
+async function handlePodInvocationRequest(
+  request: AuthenticatedRequest,
+  response: ServerResponse,
+  options: PodInvocationProxyHandlerOptions,
+): Promise<void> {
+  const rawPathname = extractRawPathname(request.url);
+
+  // Guard 0: Non-interference with 404s for non-invocation callers and reserved API prefixes.
+  if (
+    request.auth?.type !== 'solid'
+    || request.auth.internalInvocation !== true
+    || !rawPathname
+    || isReservedApiPathname(rawPathname)
+  ) {
+    sendJson(response, 404, { error: 'Not Found' });
+    return;
+  }
+
+  const auth = request.auth;
+  const method = (request.method ?? 'GET').toUpperCase();
+
+  try {
+    // Guard 1: Authoritative Tenant & Path Containment.
+    const podBaseUrl = await resolveAuthoritativePodBaseUrl(auth.webId, options.podBaseUrlResolver);
+    const canonicalPathname = canonicalizePodRequestPathname(rawPathname);
+    const podBasePath = new URL(podBaseUrl).pathname;
+    const relativePath = extractContainedRelativePath(canonicalPathname, podBasePath);
+
+    // Guard 2: Sensitive Path Physical Hard Block (ALL methods).
+    assertNonSensitiveRelativePath(relativePath, method);
+
+    // Guard 3: Token Revocation / Rotation Check (fail closed).
+    const podFetch = await resolveAuthoritativePodFetch(auth, podBaseUrl, options.podAccess);
+
+    // Operation A: Read-Only Subgraph SPARQL (`POST <pod>/<scope>/-/sparql`).
+    if (method === 'POST' && (relativePath === '-/sparql' || relativePath.endsWith('/-/sparql'))) {
+      await handleScopedSparqlQuery({
+        request,
+        response,
+        auth,
+        podBaseUrl,
+        relativePath,
+        podFetch,
+      });
+      return;
+    }
+
+    // Operation B: Read-Only Pod LDP (`GET` / `HEAD` `<pod>/<non-sensitive-path>`).
+    if (method === 'GET' || method === 'HEAD') {
+      await handleScopedLdpRead({
+        request,
+        response,
+        auth,
+        method,
+        podBaseUrl,
+        relativePath,
+        podFetch,
+      });
+      return;
+    }
+
+    // Operation C: Scoped Control-Plane Task Mutation (`PATCH` / `PUT` `<pod>/.data/task/index.ttl`).
+    if ((method === 'PATCH' || method === 'PUT') && relativePath === TASK_INDEX_RELATIVE_PATH) {
+      await handleScopedTaskMutation({
+        request,
+        response,
+        auth,
+        podBaseUrl,
+        options,
+      });
+      return;
+    }
+
+    // Operation D: Scoped Review Report Write (`PATCH` / `PUT` `<pod>/.data/.../reports.ttl`).
+    if ((method === 'PATCH' || method === 'PUT') && REPORT_RELATIVE_PATH_PATTERN.test(relativePath)) {
+      await handleScopedReportWrite({
+        request,
+        response,
+        auth,
+        podBaseUrl,
+        relativePath,
+        options,
+      });
+      return;
+    }
+
+    throw new ProxyHttpError(
+      403,
+      'FORBIDDEN',
+      `Operation ${method} /${relativePath} is not permitted for agent invocation tokens`,
+    );
+  } catch (error) {
+    handleProxyError(response, error);
+  }
+}
+
+async function resolveAuthoritativePodBaseUrl(
+  webId: string,
+  resolver: (webId: string) => Promise<string | undefined>,
+): Promise<string> {
+  let resolved: string | undefined;
+  try {
+    resolved = await resolver(webId);
+  } catch (error) {
+    throw new ProxyHttpError(
+      502,
+      'POD_RESOLUTION_FAILED',
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+  const trimmed = resolved?.trim();
+  if (!trimmed) {
+    throw new ProxyHttpError(404, 'POD_NOT_FOUND', `Unable to resolve Pod base URL for ${webId}`);
+  }
+  return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+}
+
+function extractRawPathname(rawUrl: string | undefined): string | undefined {
+  if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/')) {
+    return undefined;
+  }
+  const beforeQuery = rawUrl.split('?', 1)[0];
+  if (!beforeQuery || beforeQuery.includes('#')) {
+    return undefined;
+  }
+  return beforeQuery;
+}
+
+function isReservedApiPathname(pathname: string): boolean {
+  const lower = pathname.toLowerCase();
+  return RESERVED_API_PREFIXES.some((prefix) => lower === prefix || lower.startsWith(`${prefix}/`));
+}
+
+function canonicalizePodRequestPathname(rawPathname: string): string {
+  if (
+    !rawPathname.startsWith('/')
+    || rawPathname.startsWith('//')
+    || rawPathname.includes('//')
+    || rawPathname.includes('\\')
+    || /[\u0000-\u001f\u007f]/u.test(rawPathname)
+  ) {
+    throw new ProxyHttpError(403, 'FORBIDDEN', 'Malformed or unsafe Pod request path');
+  }
+  if (/^\/[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(rawPathname)) {
+    throw new ProxyHttpError(403, 'FORBIDDEN', 'Scheme injection in Pod request path is forbidden');
+  }
+  if (/%(?:2e|2f|5c|25|00|[01][0-9a-f]|7f)/iu.test(rawPathname)) {
+    throw new ProxyHttpError(403, 'FORBIDDEN', 'Percent-encoded traversal or separator is forbidden');
+  }
+  if (rawPathname.split('/').some((seg) => seg === '.' || seg === '..')) {
+    throw new ProxyHttpError(403, 'FORBIDDEN', 'Dot segments in Pod request path are forbidden');
+  }
+
+  let decodedOnce: string;
+  try {
+    decodedOnce = decodeURIComponent(rawPathname);
+  } catch {
+    throw new ProxyHttpError(403, 'FORBIDDEN', 'Malformed percent-encoding in Pod request path');
+  }
+  if (
+    !decodedOnce.startsWith('/')
+    || decodedOnce.includes('//')
+    || decodedOnce.includes('\\')
+    || /[\u0000-\u001f\u007f]/u.test(decodedOnce)
+    || decodedOnce.split('/').some((seg) => seg === '.' || seg === '..')
+  ) {
+    throw new ProxyHttpError(403, 'FORBIDDEN', 'Unsafe decoded Pod request path');
+  }
+
+  // Multi-pass decode check to catch any nested encoding bypass.
+  let decodedTwice: string;
+  try {
+    decodedTwice = decodeURIComponent(decodedOnce);
+  } catch {
+    decodedTwice = decodedOnce;
+  }
+  if (
+    decodedTwice.includes('//')
+    || decodedTwice.includes('\\')
+    || /[\u0000-\u001f\u007f]/u.test(decodedTwice)
+    || decodedTwice.split('/').some((seg) => seg === '.' || seg === '..')
+  ) {
+    throw new ProxyHttpError(403, 'FORBIDDEN', 'Multi-pass decoded Pod request path is unsafe');
+  }
+
+  return rawPathname;
+}
+
+function extractContainedRelativePath(canonicalPathname: string, podBasePath: string): string {
+  const normalizedBasePath = podBasePath.endsWith('/') ? podBasePath : `${podBasePath}/`;
+  const podBaseNoTrailing = normalizedBasePath.length > 1
+    ? normalizedBasePath.slice(0, -1)
+    : '/';
+
+  if (canonicalPathname === podBaseNoTrailing || canonicalPathname === normalizedBasePath) {
+    throw new ProxyHttpError(403, 'FORBIDDEN_PATH', 'Bare Pod root access is forbidden');
+  }
+  if (!canonicalPathname.startsWith(normalizedBasePath)) {
+    throw new ProxyHttpError(
+      403,
+      'FORBIDDEN',
+      'Request path is outside the authenticated Pod boundary',
+    );
+  }
+  const relativePath = canonicalPathname.slice(normalizedBasePath.length);
+  if (!relativePath) {
+    throw new ProxyHttpError(403, 'FORBIDDEN_PATH', 'Bare Pod root access is forbidden');
+  }
+  return relativePath;
+}
+
+function assertNonSensitiveRelativePath(relativePath: string, method: string): void {
+  if (relativePath === '-/sparql') {
+    throw new ProxyHttpError(
+      403,
+      'FORBIDDEN_PATH',
+      'Bare Pod root SPARQL endpoint is forbidden; specify a non-sensitive container scope',
+    );
+  }
+
+  const pathToCheck = method === 'POST' && relativePath.endsWith('/-/sparql')
+    ? relativePath.slice(0, -'-/sparql'.length)
+    : relativePath;
+
+  const reason = findForbiddenPodRelativePathReason(pathToCheck);
+  if (reason) {
+    throw new ProxyHttpError(403, 'FORBIDDEN_PATH', reason);
+  }
+}
+
+async function resolveAuthoritativePodFetch(
+  auth: SolidAuthContext,
+  podBaseUrl: string,
+  podAccess: PodAccessFetchProvider,
+): Promise<typeof fetch> {
+  let podFetch: typeof fetch | undefined;
+  try {
+    podFetch = await podAccess.getPodFetch(auth.webId, {
+      auth,
+      podBaseUrl,
+      ...(auth.taskCredential ? { taskCredential: auth.taskCredential } : {}),
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (isPodAccessFailure(message) || /unavailable or revoked|inactive or expired/iu.test(message)) {
+      throw new ProxyHttpError(401, 'POD_ACCESS_UNAVAILABLE', 'Pod credential is unavailable, revoked, or rotated');
+    }
+    throw error;
+  }
+  if (!podFetch) {
+    throw new ProxyHttpError(401, 'POD_ACCESS_UNAVAILABLE', 'Pod credential is unavailable, revoked, or rotated');
+  }
+  return podFetch;
+}
+
+async function handleScopedSparqlQuery(input: {
+  request: AuthenticatedRequest;
+  response: ServerResponse;
+  auth: SolidAuthContext;
+  podBaseUrl: string;
+  relativePath: string;
+  podFetch: typeof fetch;
+}): Promise<void> {
+  const { request, response, auth, podBaseUrl, relativePath, podFetch } = input;
+  if (!auth.scopes?.includes('sparql:read')) {
+    throw new ProxyHttpError(403, 'FORBIDDEN', 'Missing required sparql:read scope');
+  }
+
+  const contentType = (request.headers['content-type'] ?? '').split(';', 1)[0].trim().toLowerCase();
+  if (contentType && contentType !== 'application/sparql-query' && contentType !== 'text/plain') {
+    throw new ProxyHttpError(
+      415,
+      'UNSUPPORTED_MEDIA_TYPE',
+      'SPARQL queries must use Content-Type: application/sparql-query or text/plain',
+    );
+  }
+
+  const rawQuery = await readBodyText(request);
+  const rawScope = relativePath.slice(0, -'-/sparql'.length);
+  const validated = validateReadOnlyPodSparql(rawQuery, rawScope);
+
+  const upstreamUrl = new URL(`${validated.scope}-/sparql`, podBaseUrl).toString();
+  const accept = resolveSafeSparqlAccept(request.headers.accept);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DEFAULT_UPSTREAM_TIMEOUT_MS);
+
+  let upstream: Response;
+  try {
+    upstream = await podFetch(upstreamUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/sparql-query',
+        accept,
+      },
+      body: validated.query,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new ProxyHttpError(504, 'UPSTREAM_TIMEOUT', `Pod SPARQL query timed out after ${DEFAULT_UPSTREAM_TIMEOUT_MS}ms`);
+    }
+    const msg = error instanceof Error ? error.message : String(error);
+    if (isPodAccessFailure(msg)) {
+      throw new ProxyHttpError(401, 'POD_ACCESS_UNAVAILABLE', 'Pod credential is unavailable, revoked, or rotated');
+    }
+    throw new ProxyHttpError(502, 'UPSTREAM_ERROR', `Pod SPARQL request failed: ${msg}`);
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!upstream.ok) {
+    const detail = (await upstream.text().catch(() => '')).trim().slice(0, 500);
+    const statusCode = upstream.status === 400 || upstream.status === 401 || upstream.status === 403 || upstream.status === 404
+      ? upstream.status
+      : 502;
+    throw new ProxyHttpError(
+      statusCode,
+      'UPSTREAM_ERROR',
+      `Pod SPARQL endpoint returned HTTP ${upstream.status}${detail ? `: ${detail}` : ''}`,
+    );
+  }
+
+  let payload: {
+    head?: { vars?: string[] };
+    results?: { bindings?: Array<Record<string, { type?: string; value?: string; datatype?: string; 'xml:lang'?: string }>> };
+    boolean?: boolean;
+  };
+  try {
+    payload = await upstream.json() as typeof payload;
+  } catch (error) {
+    throw new ProxyHttpError(
+      502,
+      'UPSTREAM_ERROR',
+      `Pod SPARQL endpoint returned invalid JSON: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  let responsePayload: Record<string, unknown>;
+  let truncated = false;
+  let rowCount = 0;
+
+  if (validated.queryType === 'ASK') {
+    responsePayload = {
+      head: payload.head ?? {},
+      boolean: Boolean(payload.boolean),
+    };
+  } else {
+    const rawBindings = Array.isArray(payload.results?.bindings) ? payload.results!.bindings! : [];
+    const limit = validated.limit ?? DEFAULT_POD_SPARQL_LIMIT;
+    const bounded = rawBindings.slice(0, limit);
+    truncated = rawBindings.length >= limit;
+    rowCount = bounded.length;
+    const vars = Array.isArray(payload.head?.vars)
+      ? payload.head!.vars!
+      : Array.from(new Set(bounded.flatMap((binding) => (binding && typeof binding === 'object' ? Object.keys(binding) : []))));
+    responsePayload = {
+      head: { vars },
+      results: { bindings: bounded },
+    };
+  }
+
+  logger.info(`[PodInvocationProxy] ${JSON.stringify({
+    operation: 'sparql_read',
+    actorRole: auth.actor?.agentRole,
+    actorId: auth.actor?.agentId,
+    scope: validated.scope,
+    queryType: validated.queryType,
+    ...(validated.queryType === 'SELECT' ? { rowCount, truncated } : { boolean: Boolean(payload.boolean) }),
+  })}`);
+
+  response.statusCode = 200;
+  response.setHeader('Content-Type', 'application/sparql-results+json; charset=utf-8');
+  response.setHeader('X-Xpod-Sparql-Scope', validated.scope);
+  if (truncated) {
+    response.setHeader('X-Xpod-Sparql-Truncated', 'true');
+  }
+  response.end(JSON.stringify(responsePayload));
+}
+
+async function handleScopedLdpRead(input: {
+  request: AuthenticatedRequest;
+  response: ServerResponse;
+  auth: SolidAuthContext;
+  method: 'GET' | 'HEAD';
+  podBaseUrl: string;
+  relativePath: string;
+  podFetch: typeof fetch;
+}): Promise<void> {
+  const { request, response, auth, method, podBaseUrl, relativePath, podFetch } = input;
+  if (!auth.scopes?.includes('sparql:read')) {
+    throw new ProxyHttpError(403, 'FORBIDDEN', 'Missing required sparql:read scope');
+  }
+
+  const upstreamUrl = new URL(relativePath, podBaseUrl).toString();
+  const forwardHeaders: Record<string, string> = {};
+  for (const headerName of ['accept', 'if-none-match', 'if-modified-since'] as const) {
+    const value = request.headers[headerName];
+    if (typeof value === 'string' && value.trim().length > 0) {
+      forwardHeaders[headerName] = value.trim();
+    }
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DEFAULT_UPSTREAM_TIMEOUT_MS);
+
+  let upstream: Response;
+  try {
+    upstream = await podFetch(upstreamUrl, {
+      method,
+      headers: forwardHeaders,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new ProxyHttpError(504, 'UPSTREAM_TIMEOUT', `Pod LDP read timed out after ${DEFAULT_UPSTREAM_TIMEOUT_MS}ms`);
+    }
+    const msg = error instanceof Error ? error.message : String(error);
+    if (isPodAccessFailure(msg)) {
+      throw new ProxyHttpError(401, 'POD_ACCESS_UNAVAILABLE', 'Pod credential is unavailable, revoked, or rotated');
+    }
+    throw new ProxyHttpError(502, 'UPSTREAM_ERROR', `Pod LDP read failed: ${msg}`);
+  } finally {
+    clearTimeout(timer);
+  }
+
+  logger.info(`[PodInvocationProxy] ${JSON.stringify({
+    operation: 'ldp_read',
+    method,
+    actorRole: auth.actor?.agentRole,
+    actorId: auth.actor?.agentId,
+    relativePath,
+    status: upstream.status,
+  })}`);
+
+  response.statusCode = upstream.status;
+  for (const headerName of RELAYED_LDP_RESPONSE_HEADERS) {
+    const value = upstream.headers.get(headerName);
+    if (value !== null) {
+      response.setHeader(headerName, value);
+    }
+  }
+
+  if (method === 'HEAD' || upstream.status === 204 || upstream.status === 304) {
+    response.end();
+    return;
+  }
+
+  const bodyBuffer = Buffer.from(await upstream.arrayBuffer());
+  response.setHeader('Content-Length', String(bodyBuffer.byteLength));
+  response.end(bodyBuffer);
+}
+
+async function handleScopedTaskMutation(input: {
+  request: AuthenticatedRequest;
+  response: ServerResponse;
+  auth: SolidAuthContext;
+  podBaseUrl: string;
+  options: PodInvocationProxyHandlerOptions;
+}): Promise<void> {
+  const { request, response, auth, podBaseUrl, options } = input;
+  const actor = requireSuperAgentOrchestrationActor(auth);
+  const taskDocUrl = new URL(TASK_INDEX_RELATIVE_PATH, podBaseUrl).toString();
+  const rawBody = await readBodyText(request);
+  const mutation = parseScopedRdfMutation({
+    rawBody,
+    contentType: request.headers['content-type'],
+    documentUrl: taskDocUrl,
+    allowDelete: true,
+    allowedDeletePredicates: new Set<string>([PRED.status, PRED.metadata]),
+  });
+
+  const storeContext = buildStoreContext(auth);
+  const authoritative = await loadAuthoritativeActorState(
+    options.store,
+    actor,
+    storeContext,
+    { requireAuthoritativeRun: true, requireActiveRun: true },
+  );
+
+  const subjects = groupTriplesBySubject(mutation.inserts);
+  const taskSubjects = Array.from(subjects.entries()).filter(([subject, triples]) => {
+    if (!subject.startsWith(`${taskDocUrl}#`)) {
+      return false;
+    }
+    return triples.some((t) =>
+      (t.predicate === RDF_TYPE && t.object === UDFS_TASK_CLASS)
+      || t.predicate === PRED.instruction
+      || t.predicate === PRED.prompt
+      || t.predicate === PRED.status,
+    );
+  });
+
+  if (taskSubjects.length !== 1) {
+    throw new ProxyHttpError(
+      400,
+      'INVALID_ARGUMENT',
+      'Task RDF mutation must target exactly one Task subject under .data/task/index.ttl#<id>',
+    );
+  }
+
+  const [subjectIri, subjectTriples] = taskSubjects[0];
+  const metaFields = extractMetadataFields(subjectTriples, subjects);
+  const statusValues = getLiteralOrIriValues(subjectTriples, PRED.status).map((v) => v.toLowerCase());
+  const instruction = firstValue(subjectTriples, PRED.instruction) ?? firstValue(subjectTriples, PRED.prompt);
+  const isCancelMutation = statusValues.includes('cancelled') && !instruction;
+
+  if (isCancelMutation) {
+    const reason = nonEmptyString(metaFields.reason)
+      ?? nonEmptyString(metaFields.cancelledReason)
+      ?? firstValue(subjectTriples, PRED.description);
+    if (!reason) {
+      throw new ProxyHttpError(
+        400,
+        'INVALID_ARGUMENT',
+        'Task cancellation RDF must include a non-empty reason (udfs:reason / udfs:cancelledReason / dcterms:description)',
+      );
+    }
+    const supersededByTaskId = nonEmptyString(metaFields.supersededByTaskId);
+    const result = await options.superAgentHost.cancelTaskRun({
+      taskId: subjectIri,
+      reason,
+      ...(supersededByTaskId ? { supersededByTaskId } : {}),
+      callerTaskId: authoritative.taskId,
+      callerRunId: actor.runId,
+      storeContext,
+    });
+    const location = resolveTaskResourceIri(result.taskId, taskDocUrl);
+
+    logger.info(`[PodInvocationProxy] ${JSON.stringify({
+      operation: 'task_cancel',
+      actorRole: actor.agentRole,
+      actorId: actor.agentId,
+      taskId: result.taskId,
+      cancelledRunIds: result.cancelledRunIds,
+    })}`);
+
+    response.setHeader('Location', location);
+    response.setHeader('X-Xpod-Task-Id', result.taskId);
+    sendJson(response, 200, {
+      ok: true,
+      ...result,
+      location,
+    });
+    return;
+  }
+
+  // Task Dispatch mutation (must not contain DELETEs).
+  if (mutation.deletes.length > 0 || mutation.isDeleteWhere) {
+    throw new ProxyHttpError(
+      400,
+      'INVALID_ARGUMENT',
+      'Task dispatch RDF mutation must only INSERT task triples (no DELETE allowed)',
+    );
+  }
+
+  if (!instruction) {
+    throw new ProxyHttpError(
+      400,
+      'INVALID_ARGUMENT',
+      'Task dispatch RDF must include udfs:instruction or udfs:prompt',
+    );
+  }
+
+  const rawTargetAgent = nonEmptyString(metaFields.targetAgentId)
+    ?? nonEmptyString(metaFields.agentId)
+    ?? stripAgentUriPrefix(firstValue(subjectTriples, PRED.assignedTo))
+    ?? 'worker';
+  const requestedAgentRole = nonEmptyString(metaFields.agentRole);
+
+  // Anti-escalation: SuperAgent can ONLY dispatch workers, never another SuperAgent.
+  if (
+    requestedAgentRole?.toLowerCase() === 'superagent'
+    || rawTargetAgent.toLowerCase() === 'superagent'
+  ) {
+    throw new ProxyHttpError(
+      403,
+      'PRIVILEGE_ESCALATION_FORBIDDEN',
+      'Dispatching a task with agentRole="superagent" or agentId="superagent" is forbidden',
+    );
+  }
+
+  if (!authoritative.workspace || !isWorkspaceRef(authoritative.workspace)) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      'Authoritative parent workspace is unavailable; refusing to dispatch worker task',
+    );
+  }
+
+  const requestedWorkspace = firstValue(subjectTriples, PRED.workspace);
+  const workspace: WorkspaceRef = requestedWorkspace
+    ? assertWorkspaceWithinParent(requestedWorkspace, authoritative.workspace)
+    : authoritative.workspace;
+
+  const ownedPaths = normalizeOwnedPaths(metaFields.ownedPaths);
+  const dependsOnTaskIds = normalizeStringList(metaFields.dependsOnTaskIds);
+  const supersedesTaskId = nonEmptyString(metaFields.supersedesTaskId);
+  const contextRefs = normalizeStringList(metaFields.contextRefs);
+
+  if (supersedesTaskId && authoritative.taskId && sameTaskRefId(supersedesTaskId, authoritative.taskId)) {
+    throw new SuperAgentOrchestrationError(
+      'SELF_CANCELLATION_FORBIDDEN',
+      'Cannot supersede or cancel the currently executing SuperAgent task',
+    );
+  }
+
+  // Server-stamped causalChain: ALWAYS derived from authoritative state, NEVER trusted from client RDF!
+  const nextCausalChain = advanceCausalChain(authoritative.causalChain, rawTargetAgent, {
+    parentRunId: actor.runId,
+    parentTaskId: authoritative.taskId,
+    maxVisitsPerAgent: DEFAULT_CAUSAL_CHAIN_MAX_VISITS_PER_AGENT,
+  });
+
+  const requestedBudget = readBudgetLimits(metaFields.budget);
+  const inheritedBudget = clampInheritedBudget(authoritative.budget, requestedBudget);
+
+  const sanitizedAllowed = normalizeStringList(metaFields.allowedTools)?.filter(
+    (tool) => !SUPERAGENT_ORCHESTRATION_TOOL_NAMES.has(tool.toLowerCase()),
+  );
+  const sanitizedDisallowed = Array.from(new Set([
+    ...(normalizeStringList(metaFields.disallowedTools) ?? []),
+    ...SUPERAGENT_ORCHESTRATION_TOOL_NAMES,
+  ]));
+
+  const notifyOnFinish = readOptionalBoolean(metaFields.notifyOnFinish);
+  const waitForCompletion = readOptionalBoolean(metaFields.waitForCompletion);
+
+  const result = await options.superAgentHost.dispatchWorkerTask({
+    title: firstValue(subjectTriples, PRED.title),
+    instruction,
+    targetAgentId: rawTargetAgent,
+    workspace,
+    ...(contextRefs ? { contextRefs } : {}),
+    ...(ownedPaths ? { ownedPaths } : {}),
+    ...(dependsOnTaskIds ? { dependsOnTaskIds } : {}),
+    ...(supersedesTaskId ? { supersedesTaskId } : {}),
+    ...(sanitizedAllowed && sanitizedAllowed.length > 0 ? { allowedTools: sanitizedAllowed } : {}),
+    disallowedTools: sanitizedDisallowed,
+    model: nonEmptyString(metaFields.model),
+    runner: nonEmptyString(metaFields.runner),
+    agentRole: 'worker',
+    parentTaskId: authoritative.taskId,
+    parentRunId: actor.runId,
+    parentThreadId: actor.threadId,
+    notifyAgentId: notifyOnFinish === false ? undefined : actor.agentId,
+    causalChain: nextCausalChain,
+    budget: inheritedBudget,
+    ...(waitForCompletion !== undefined ? { waitForCompletion } : {}),
+    storeContext,
+  });
+
+  const location = resolveTaskResourceIri(result.taskId, taskDocUrl);
+
+  logger.info(`[PodInvocationProxy] ${JSON.stringify({
+    operation: 'task_dispatch',
+    actorRole: actor.agentRole,
+    actorId: actor.agentId,
+    targetAgentId: rawTargetAgent,
+    taskId: result.taskId,
+    runId: result.runId,
+    ownedPaths: result.ownedPaths,
+    supersedesTaskId: result.supersedesTaskId,
+  })}`);
+
+  response.setHeader('Location', location);
+  response.setHeader('X-Xpod-Task-Id', result.taskId);
+  if (result.runId) {
+    response.setHeader('X-Xpod-Run-Id', result.runId);
+  }
+  sendJson(response, 201, {
+    ok: true,
+    ...result,
+    agentId: result.targetAgentId,
+    agentRole: 'worker',
+    location,
+  });
+}
+
+async function handleScopedReportWrite(input: {
+  request: AuthenticatedRequest;
+  response: ServerResponse;
+  auth: SolidAuthContext;
+  podBaseUrl: string;
+  relativePath: string;
+  options: PodInvocationProxyHandlerOptions;
+}): Promise<void> {
+  const { request, response, auth, podBaseUrl, relativePath, options } = input;
+  const actor = requireSuperAgentOrchestrationActor(auth);
+  const reportDocUrl = new URL(relativePath, podBaseUrl).toString();
+  const rawBody = await readBodyText(request);
+  const mutation = parseScopedRdfMutation({
+    rawBody,
+    contentType: request.headers['content-type'],
+    documentUrl: reportDocUrl,
+    allowDelete: false,
+  });
+
+  const subjects = groupTriplesBySubject(mutation.inserts);
+  const reportSubjects = Array.from(subjects.entries()).filter(([subject, triples]) => {
+    if (!subject.startsWith(`${reportDocUrl}#`)) {
+      return false;
+    }
+    return triples.some((t) =>
+      (t.predicate === RDF_TYPE && t.object === UDFS_REPORT_CLASS)
+      || t.predicate === PRED.outcome
+      || t.predicate === PRED.abstract
+      || t.predicate === PRED.task,
+    );
+  });
+
+  if (reportSubjects.length !== 1) {
+    throw new ProxyHttpError(
+      400,
+      'INVALID_ARGUMENT',
+      'Report RDF mutation must target exactly one Report subject under the target reports.ttl document',
+    );
+  }
+
+  const [, subjectTriples] = reportSubjects[0];
+  const metaFields = extractMetadataFields(subjectTriples, subjects);
+
+  // Anti-spoofing: if reviewer/actor/reviewerAgentId is present in RDF, it MUST match signed auth.actor.agentId!
+  const suppliedReviewer = firstValue(subjectTriples, PRED.reviewedBy);
+  const suppliedActor = firstValue(subjectTriples, PRED.creator);
+  const suppliedMetaReviewer = nonEmptyString(metaFields.reviewerAgentId);
+  for (const supplied of [suppliedReviewer, suppliedActor, suppliedMetaReviewer]) {
+    if (supplied && !matchesSignedAgentIdentity(supplied, actor.agentId)) {
+      throw new ProxyHttpError(
+        403,
+        'ACTOR_SPOOFING_FORBIDDEN',
+        `Supplied reviewer/actor "${supplied}" does not match signed agent identity "${actor.agentId}"`,
+      );
+    }
+  }
+
+  const taskId = firstValue(subjectTriples, PRED.task) ?? firstValue(subjectTriples, PRED.about);
+  if (!taskId) {
+    throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'Report RDF must specify udfs:task or schema:about');
+  }
+  const summary = firstValue(subjectTriples, PRED.abstract);
+  if (!summary) {
+    throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'Report RDF must specify dcterms:abstract (summary)');
+  }
+
+  const rawOutcomeOrVerdict = nonEmptyString(metaFields.verdict) ?? firstValue(subjectTriples, PRED.outcome);
+  const verdict = parseReviewVerdict(rawOutcomeOrVerdict);
+  if (!verdict) {
+    throw new ProxyHttpError(
+      400,
+      'INVALID_ARGUMENT',
+      'Report RDF must specify udfs:outcome (accepted/rejected/change_requested) or verdict (approved/rejected/change_requested)',
+    );
+  }
+
+  const runId = firstValue(subjectTriples, PRED.run);
+  const evidenceIds = normalizeStringList(getLiteralOrIriValues(subjectTriples, PRED.evidence)) ?? [];
+  const findings = normalizeStringList(metaFields.findings) ?? [];
+  const nextAction = nonEmptyString(metaFields.nextAction);
+
+  const storeContext = buildStoreContext(auth);
+  const authoritative = await loadAuthoritativeActorState(
+    options.store,
+    actor,
+    storeContext,
+    { requireAuthoritativeRun: true, requireActiveRun: true },
+  );
+
+  const causalChain = authoritative.causalChain ?? createRootCausalChain({
+    rootTriggerId: taskId,
+    agentId: actor.agentId,
+  });
+
+  const result = await options.superAgentHost.submitReviewReport({
+    taskId,
+    ...(runId ? { runId } : {}),
+    reviewerAgentId: actor.agentId,
+    verdict,
+    reportOutcome: mapReviewVerdictToReportOutcome(verdict),
+    summary,
+    evidenceIds,
+    findings,
+    ...(nextAction ? { nextAction } : {}),
+    causalChain,
+    storeContext,
+  });
+
+  const location = resolveReportResourceIri(result.reportId, podBaseUrl);
+
+  logger.info(`[PodInvocationProxy] ${JSON.stringify({
+    operation: 'report_write',
+    actorRole: actor.agentRole,
+    actorId: actor.agentId,
+    taskId: result.taskId,
+    reportId: result.reportId,
+    verdict: result.verdict,
+    evidenceCount: result.evidenceIds.length,
+  })}`);
+
+  response.setHeader('Location', location);
+  response.setHeader('X-Xpod-Report-Id', result.reportId);
+  sendJson(response, 201, {
+    ok: true,
+    ...result,
+    outcome: result.reportOutcome,
+    evidenceCount: result.evidenceIds.length,
+    location,
+  });
+}
+
+function requireSuperAgentOrchestrationActor(auth: SolidAuthContext): AgentActorTokenContext {
+  if (auth.actor?.agentRole !== 'superagent' || !auth.scopes?.includes('orchestrate:tasks')) {
+    throw new ProxyHttpError(
+      403,
+      'FORBIDDEN',
+      'SuperAgent orchestrate:tasks scope and signed actor identity are required',
+    );
+  }
+  return auth.actor;
+}
+
+function parseScopedRdfMutation(input: {
+  rawBody: string;
+  contentType: string | undefined;
+  documentUrl: string;
+  allowDelete: boolean;
+  allowedDeletePredicates?: Set<string>;
+}): ParsedRdfMutation {
+  const mime = (input.contentType ?? '').split(';', 1)[0].trim().toLowerCase();
+  if (!input.rawBody.trim()) {
+    throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'RDF mutation body must not be empty');
+  }
+
+  if (mime === 'application/sparql-update') {
+    return parseSparqlUpdateMutation(input.rawBody, input.documentUrl, input.allowDelete, input.allowedDeletePredicates);
+  }
+  if (mime === 'text/turtle') {
+    return parseTurtleMutation(input.rawBody, input.documentUrl);
+  }
+
+  throw new ProxyHttpError(
+    415,
+    'UNSUPPORTED_MEDIA_TYPE',
+    'Expected Content-Type: application/sparql-update or text/turtle',
+  );
+}
+
+function parseTurtleMutation(rawBody: string, documentUrl: string): ParsedRdfMutation {
+  let quads;
+  try {
+    const parser = new TurtleParser({ baseIRI: documentUrl });
+    quads = parser.parse(rawBody);
+  } catch (error) {
+    throw new ProxyHttpError(
+      400,
+      'INVALID_RDF',
+      `Invalid Turtle payload: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const inserts: ParsedRdfTriple[] = [];
+  for (const quad of quads) {
+    if (quad.graph && quad.graph.termType !== 'DefaultGraph') {
+      throw new ProxyHttpError(400, 'FORBIDDEN_OPERATION', 'Named graphs are not allowed in scoped Pod mutations');
+    }
+    const triple = toParsedTriple(quad.subject, quad.predicate, quad.object);
+    assertSubjectInDocumentScope(triple, documentUrl);
+    inserts.push(triple);
+  }
+
+  if (inserts.length === 0) {
+    throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'Turtle payload contains no triples');
+  }
+
+  return { inserts, deletes: [], isDeleteWhere: false };
+}
+
+function parseSparqlUpdateMutation(
+  rawBody: string,
+  documentUrl: string,
+  allowDelete: boolean,
+  allowedDeletePredicates?: Set<string>,
+): ParsedRdfMutation {
+  let parsed: ReturnType<InstanceType<typeof SparqlParser>['parse']>;
+  try {
+    const parser = new SparqlParser({ baseIRI: documentUrl });
+    parsed = parser.parse(rawBody);
+  } catch (error) {
+    throw new ProxyHttpError(
+      400,
+      'INVALID_RDF',
+      `Invalid SPARQL Update payload: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  if (parsed.type !== 'update') {
+    throw new ProxyHttpError(400, 'FORBIDDEN_OPERATION', 'Expected a SPARQL Update operation');
+  }
+
+  const update = parsed as SparqlUpdate;
+  const inserts: ParsedRdfTriple[] = [];
+  const deletes: ParsedRdfTriple[] = [];
+  let isDeleteWhere = false;
+
+  for (const op of update.updates as Array<Record<string, unknown>>) {
+    const updateType = typeof op.updateType === 'string' ? op.updateType : '';
+    const opType = typeof op.type === 'string' ? op.type : '';
+
+    // Strictly reject destructive graph management operations.
+    if (
+      opType === 'clear'
+      || opType === 'drop'
+      || opType === 'load'
+      || opType === 'copy'
+      || opType === 'move'
+      || opType === 'add'
+      || opType === 'create'
+    ) {
+      throw new ProxyHttpError(
+        403,
+        'FORBIDDEN_OPERATION',
+        `Destructive SPARQL operation "${opType.toUpperCase()}" is forbidden`,
+      );
+    }
+
+    if (op.graph !== undefined) {
+      throw new ProxyHttpError(403, 'FORBIDDEN_OPERATION', 'SPARQL WITH/GRAPH targeting is forbidden');
+    }
+
+    if (updateType === 'insert') {
+      extractQuadsFromUpdateBlocks(op.insert, documentUrl, inserts, false);
+      continue;
+    }
+
+    if (updateType === 'delete' || updateType === 'deletewhere' || updateType === 'insertdelete') {
+      if (!allowDelete) {
+        throw new ProxyHttpError(403, 'FORBIDDEN_OPERATION', 'DELETE operations are forbidden on this resource');
+      }
+      if (updateType === 'deletewhere') {
+        isDeleteWhere = true;
+      }
+      if (op.delete !== undefined) {
+        const extractedDeletes: ParsedRdfTriple[] = [];
+        extractQuadsFromUpdateBlocks(op.delete, documentUrl, extractedDeletes, true);
+        for (const triple of extractedDeletes) {
+          if (triple.subjectType !== 'NamedNode' || !triple.subject.startsWith(`${documentUrl}#`)) {
+            throw new ProxyHttpError(
+              403,
+              'FORBIDDEN_OPERATION',
+              'DELETE must target an exact concrete subject within the target document',
+            );
+          }
+          if (
+            triple.predicateType !== 'NamedNode'
+            || (allowedDeletePredicates && !allowedDeletePredicates.has(triple.predicate))
+          ) {
+            throw new ProxyHttpError(
+              403,
+              'FORBIDDEN_OPERATION',
+              `DELETE predicate "${triple.predicate}" is forbidden`,
+            );
+          }
+          deletes.push(triple);
+        }
+      }
+      if (op.insert !== undefined) {
+        extractQuadsFromUpdateBlocks(op.insert, documentUrl, inserts, false);
+      }
+      if (op.where !== undefined) {
+        assertSafeUpdateWhereClause(op.where, documentUrl);
+      }
+      continue;
+    }
+
+    throw new ProxyHttpError(
+      403,
+      'FORBIDDEN_OPERATION',
+      `Unsupported or forbidden SPARQL Update operation: ${updateType || opType || 'unknown'}`,
+    );
+  }
+
+  if (inserts.length === 0) {
+    throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'SPARQL Update must insert at least one triple');
+  }
+
+  return { inserts, deletes, isDeleteWhere };
+}
+
+function extractQuadsFromUpdateBlocks(
+  blocks: unknown,
+  documentUrl: string,
+  target: ParsedRdfTriple[],
+  allowVariablesInObject: boolean,
+): void {
+  if (!Array.isArray(blocks)) {
+    return;
+  }
+  for (const block of blocks as Array<Record<string, unknown>>) {
+    if (!block || typeof block !== 'object') {
+      continue;
+    }
+    if (block.type === 'graph') {
+      throw new ProxyHttpError(403, 'FORBIDDEN_OPERATION', 'Named GRAPH blocks are forbidden');
+    }
+    if (block.type !== 'bgp' || !Array.isArray(block.triples)) {
+      throw new ProxyHttpError(403, 'FORBIDDEN_OPERATION', `Unsupported SPARQL Update block type: ${String(block.type)}`);
+    }
+    for (const rawTriple of block.triples as Array<{ subject: any; predicate: any; object: any }>) {
+      const triple = toParsedTriple(rawTriple.subject, rawTriple.predicate, rawTriple.object);
+      if (!allowVariablesInObject && (triple.subjectType === 'Variable' || triple.predicateType === 'Variable' || triple.objectType === 'Variable')) {
+        throw new ProxyHttpError(400, 'FORBIDDEN_OPERATION', 'Variables are not allowed in INSERT triples');
+      }
+      assertSubjectInDocumentScope(triple, documentUrl);
+      target.push(triple);
+    }
+  }
+}
+
+function assertSafeUpdateWhereClause(whereBlocks: unknown, documentUrl: string): void {
+  if (!Array.isArray(whereBlocks)) {
+    return;
+  }
+  for (const block of whereBlocks as Array<Record<string, unknown>>) {
+    if (!block || typeof block !== 'object') {
+      continue;
+    }
+    if (block.type === 'graph' || block.type === 'service') {
+      throw new ProxyHttpError(403, 'FORBIDDEN_OPERATION', `SPARQL ${String(block.type).toUpperCase()} clause is forbidden`);
+    }
+    if (block.type === 'optional' && Array.isArray(block.patterns)) {
+      assertSafeUpdateWhereClause(block.patterns, documentUrl);
+      continue;
+    }
+    if (block.type === 'bgp' && Array.isArray(block.triples)) {
+      for (const rawTriple of block.triples as Array<{ subject: any; predicate: any; object: any }>) {
+        const triple = toParsedTriple(rawTriple.subject, rawTriple.predicate, rawTriple.object);
+        if (triple.subjectType !== 'NamedNode' || !triple.subject.startsWith(`${documentUrl}#`)) {
+          throw new ProxyHttpError(
+            403,
+            'FORBIDDEN_OPERATION',
+            'SPARQL Update WHERE patterns must bind an exact subject inside the target document',
+          );
+        }
+      }
+      continue;
+    }
+    throw new ProxyHttpError(
+      403,
+      'FORBIDDEN_OPERATION',
+      `Unsupported SPARQL Update WHERE pattern type: ${String(block.type)}`,
+    );
+  }
+}
+
+function toParsedTriple(subject: any, predicate: any, object: any): ParsedRdfTriple {
+  const subjectType = subject?.termType === 'NamedNode'
+    ? 'NamedNode'
+    : subject?.termType === 'BlankNode'
+      ? 'BlankNode'
+      : 'Variable';
+  const predicateType = predicate?.termType === 'NamedNode' ? 'NamedNode' : 'Variable';
+  const objectType = object?.termType === 'NamedNode'
+    ? 'NamedNode'
+    : object?.termType === 'BlankNode'
+      ? 'BlankNode'
+      : object?.termType === 'Literal'
+        ? 'Literal'
+        : 'Variable';
+  return {
+    subjectType,
+    subject: typeof subject?.value === 'string' ? subject.value : '',
+    predicateType,
+    predicate: typeof predicate?.value === 'string' ? predicate.value : '',
+    objectType,
+    object: typeof object?.value === 'string' ? object.value : '',
+    ...(object?.datatype?.value ? { datatype: String(object.datatype.value) } : {}),
+  };
+}
+
+function assertSubjectInDocumentScope(triple: ParsedRdfTriple, documentUrl: string): void {
+  if (triple.subjectType === 'BlankNode') {
+    return;
+  }
+  if (triple.subjectType !== 'NamedNode' || !triple.subject.startsWith(`${documentUrl}#`)) {
+    throw new ProxyHttpError(
+      403,
+      'FORBIDDEN_OPERATION',
+      `RDF subject "${triple.subject}" is outside the target document scope "${documentUrl}#..."`,
+    );
+  }
+}
+
+function groupTriplesBySubject(triples: ParsedRdfTriple[]): Map<string, ParsedRdfTriple[]> {
+  const grouped = new Map<string, ParsedRdfTriple[]>();
+  for (const triple of triples) {
+    const key = triple.subjectType === 'BlankNode' ? `_:${triple.subject}` : triple.subject;
+    let list = grouped.get(key);
+    if (!list) {
+      list = [];
+      grouped.set(key, list);
+    }
+    list.push(triple);
+  }
+  return grouped;
+}
+
+function getLiteralOrIriValues(triples: ParsedRdfTriple[], predicate: string): string[] {
+  return triples
+    .filter((t) => t.predicate === predicate && (t.objectType === 'Literal' || t.objectType === 'NamedNode'))
+    .map((t) => t.object.trim())
+    .filter((v) => v.length > 0);
+}
+
+function firstValue(triples: ParsedRdfTriple[], predicate: string): string | undefined {
+  return getLiteralOrIriValues(triples, predicate)[0];
+}
+
+function extractMetadataFields(
+  subjectTriples: ParsedRdfTriple[],
+  allSubjects: Map<string, ParsedRdfTriple[]>,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  const metaTriples = subjectTriples.filter((t) => t.predicate === PRED.metadata);
+
+  for (const metaRef of metaTriples) {
+    if (metaRef.objectType === 'Literal') {
+      try {
+        const parsed = JSON.parse(metaRef.object);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          Object.assign(result, parsed as Record<string, unknown>);
+        }
+      } catch {
+        // Ignore unparseable literal metadata.
+      }
+      continue;
+    }
+
+    const nodeKey = metaRef.objectType === 'BlankNode' ? `_:${metaRef.object}` : metaRef.object;
+    const subTriples = allSubjects.get(nodeKey);
+    if (!subTriples) {
+      continue;
+    }
+
+    const multiFields = new Set([
+      'ownedPaths',
+      'dependsOnTaskIds',
+      'contextRefs',
+      'findings',
+      'allowedTools',
+      'disallowedTools',
+    ]);
+
+    for (const st of subTriples) {
+      const key = st.predicate.startsWith(UDFS_NS)
+        ? st.predicate.slice(UDFS_NS.length)
+        : st.predicate.startsWith(DCTERMS_NS)
+          ? st.predicate.slice(DCTERMS_NS.length)
+          : undefined;
+      if (!key) {
+        continue;
+      }
+      if (key === 'budget') {
+        if (st.objectType === 'Literal') {
+          try {
+            result.budget = JSON.parse(st.object);
+          } catch {
+            // ignore
+          }
+        } else {
+          const budgetKey = st.objectType === 'BlankNode' ? `_:${st.object}` : st.object;
+          const budgetTriples = allSubjects.get(budgetKey) ?? [];
+          const budgetObj: Record<string, number> = {};
+          for (const bt of budgetTriples) {
+            if (!bt.predicate.startsWith(UDFS_NS)) continue;
+            const bField = bt.predicate.slice(UDFS_NS.length);
+            const num = Number(bt.object);
+            if (Number.isFinite(num)) {
+              budgetObj[bField] = num;
+            }
+          }
+          if (Object.keys(budgetObj).length > 0) {
+            result.budget = budgetObj;
+          }
+        }
+        continue;
+      }
+
+      const rawVal = decodeRdfValue(st);
+      if (multiFields.has(key)) {
+        const existing = Array.isArray(result[key]) ? (result[key] as unknown[]) : [];
+        if (Array.isArray(rawVal)) {
+          existing.push(...rawVal);
+        } else if (rawVal !== undefined) {
+          existing.push(rawVal);
+        }
+        result[key] = existing;
+      } else {
+        result[key] = rawVal;
+      }
+    }
+  }
+
+  return result;
+}
+
+function decodeRdfValue(triple: ParsedRdfTriple): unknown {
+  if (triple.objectType === 'NamedNode') {
+    return triple.object;
+  }
+  if (triple.objectType !== 'Literal') {
+    return undefined;
+  }
+  const dt = triple.datatype ?? '';
+  if (dt.endsWith('#boolean')) {
+    return triple.object === 'true' || triple.object === '1';
+  }
+  if (dt.endsWith('#integer') || dt.endsWith('#decimal') || dt.endsWith('#double') || dt.endsWith('#float')) {
+    const n = Number(triple.object);
+    return Number.isFinite(n) ? n : triple.object;
+  }
+  return triple.object;
+}
+
+function stripAgentUriPrefix(value: string | undefined): string | undefined {
+  if (!value) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (trimmed.startsWith('urn:xpod:agent:')) {
+    return trimmed.slice('urn:xpod:agent:'.length).trim() || undefined;
+  }
+  return trimmed || undefined;
+}
+
+function matchesSignedAgentIdentity(supplied: string, signedAgentId: string): boolean {
+  const normalizedSupplied = supplied.trim();
+  const normalizedSigned = signedAgentId.trim();
+  return normalizedSupplied === normalizedSigned
+    || normalizedSupplied === `urn:xpod:agent:${normalizedSigned}`;
+}
+
+function parseReviewVerdict(raw: string | undefined): ReviewReportVerdict | undefined {
+  const normalized = raw?.trim().toLowerCase();
+  if (normalized === 'approved' || normalized === 'accepted') {
+    return 'approved';
+  }
+  if (normalized === 'rejected') {
+    return 'rejected';
+  }
+  if (normalized === 'change_requested' || normalized === 'needs_changes') {
+    return 'change_requested';
+  }
+  return undefined;
+}
+
+function resolveTaskResourceIri(taskId: string, taskDocUrl: string): string {
+  if (/^https?:\/\//iu.test(taskId)) {
+    return taskId;
+  }
+  if (taskId.startsWith('#')) {
+    return `${taskDocUrl}${taskId}`;
+  }
+  return new URL(taskId, taskDocUrl).toString();
+}
+
+function resolveReportResourceIri(reportId: string, podBaseUrl: string): string {
+  if (/^https?:\/\//iu.test(reportId)) {
+    return reportId;
+  }
+  const dataRoot = new URL('.data/', podBaseUrl).toString();
+  return new URL(reportId.replace(/^\/+/u, ''), dataRoot).toString();
+}
+
+function resolveSafeSparqlAccept(rawAccept: string | undefined): string {
+  if (rawAccept && rawAccept.toLowerCase().includes('application/sparql-results+json')) {
+    return 'application/sparql-results+json, application/json';
+  }
+  return 'application/sparql-results+json, application/json';
+}
+
+function buildStoreContext(auth: SolidAuthContext): StoreContext {
+  return {
+    userId: auth.webId,
+    auth,
+    ...(auth.taskCredential ? { taskCredential: auth.taskCredential } : {}),
+  };
+}
+
+async function loadAuthoritativeActorState(
+  store: RunStore<StoreContext> & TaskStore<StoreContext>,
+  actor: AgentActorTokenContext,
+  context: StoreContext,
+  options: { requireAuthoritativeRun?: boolean; requireActiveRun?: boolean } = {},
+): Promise<{
+  taskId?: string;
+  workspace?: string;
+  causalChain: CausalChain;
+  budget?: SuperAgentBudgetLimits;
+}> {
+  let run: RunRecordData | undefined;
+  try {
+    run = await store.loadRun(actor.runId, context);
+  } catch (error) {
+    rethrowIfPodAuthError(error);
+    if (options.requireAuthoritativeRun) {
+      throw new ProxyHttpError(
+        403,
+        'INACTIVE_ACTOR_RUN',
+        `Unable to load authoritative SuperAgent run: ${actor.runId}`,
+      );
+    }
+    run = undefined;
+  }
+
+  if (options.requireAuthoritativeRun && !run) {
+    throw new ProxyHttpError(
+      403,
+      'INACTIVE_ACTOR_RUN',
+      `Authoritative SuperAgent run is missing: ${actor.runId}`,
+    );
+  }
+
+  if (options.requireActiveRun && run) {
+    if (isTerminalRunStatus(run.status) || Boolean(run.cancelRequestedAt)) {
+      throw new ProxyHttpError(
+        403,
+        'INACTIVE_ACTOR_RUN',
+        `SuperAgent run "${actor.runId}" is no longer active (status=${run.status})`,
+      );
+    }
+  }
+
+  const effectiveTaskId = actor.taskId ?? nonEmptyString(run?.task);
+  let task: TaskRecordData | undefined;
+  if (effectiveTaskId) {
+    try {
+      task = await store.loadTask(effectiveTaskId, context);
+    } catch (error) {
+      rethrowIfPodAuthError(error);
+      task = undefined;
+    }
+  }
+
+  const persistedChain = readCausalChain(run?.metadata?.causalChain)
+    ?? readCausalChain(task?.metadata?.causalChain);
+  const causalChain = persistedChain ?? createRootCausalChain({
+    rootTriggerId: actor.runId,
+    agentId: actor.agentId,
+  });
+
+  const workspace = nonEmptyString(run?.workspace) ?? nonEmptyString(task?.workspace);
+  const budget = readBudgetLimits(run?.metadata?.budget) ?? readBudgetLimits(task?.metadata?.budget);
+
+  return {
+    ...(effectiveTaskId ? { taskId: effectiveTaskId } : {}),
+    ...(workspace ? { workspace } : {}),
+    causalChain,
+    ...(budget ? { budget } : {}),
+  };
+}
+
+function rethrowIfPodAuthError(error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  if (isPodAccessFailure(message) || /unavailable or revoked|inactive or expired/iu.test(message)) {
+    throw error;
+  }
+}
+
+export function assertWorkspaceWithinParent(
+  requestedRaw: string,
+  parentRaw: WorkspaceRef,
+): WorkspaceRef {
+  const requested = requestedRaw.trim();
+  if (!isWorkspaceRef(requested)) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `Invalid workspace reference: ${requestedRaw}`,
+    );
+  }
+  if (/[\0\r\n\\]/u.test(requested) || /%(?:2e|2f|5c|25|00)/iu.test(requested)) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `Requested workspace contains forbidden traversal or encoding: ${requestedRaw}`,
+    );
+  }
+
+  let reqUrl: URL;
+  let parentUrl: URL;
+  try {
+    reqUrl = new URL(requested);
+    parentUrl = new URL(parentRaw);
+  } catch {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `Invalid workspace URL: ${requestedRaw}`,
+    );
+  }
+
+  if (reqUrl.protocol !== parentUrl.protocol) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `Requested workspace protocol (${reqUrl.protocol}) does not match parent workspace (${parentUrl.protocol})`,
+    );
+  }
+  if (reqUrl.username || reqUrl.password || reqUrl.search || reqUrl.hash) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      'Requested workspace must not contain credentials, query strings, or fragments',
+    );
+  }
+
+  const rawPathPortion = requested.slice(requested.indexOf('://') + 3);
+  const firstSlash = rawPathPortion.indexOf('/');
+  const rawPathname = firstSlash >= 0 ? rawPathPortion.slice(firstSlash) : '/';
+  if (rawPathname.split('/').some((segment) => segment === '.' || segment === '..')) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `Requested workspace must not contain dot segments: ${requestedRaw}`,
+    );
+  }
+
+  if (reqUrl.protocol === 'http:' || reqUrl.protocol === 'https:') {
+    if (reqUrl.origin !== parentUrl.origin) {
+      throw new SuperAgentOrchestrationError(
+        'INVALID_ARGUMENT',
+        'Requested HTTP workspace must share the parent workspace origin',
+      );
+    }
+    const decodedReq = decodePathnameStrict(reqUrl.pathname, requestedRaw);
+    const decodedParent = decodePathnameStrict(parentUrl.pathname, parentRaw);
+    const normReq = decodedReq.replace(/\/+$/u, '') || '/';
+    const normParent = decodedParent.replace(/\/+$/u, '') || '/';
+    const within = normReq === normParent
+      || (normParent === '/' ? normReq.startsWith('/') : normReq.startsWith(`${normParent}/`));
+    if (!within) {
+      throw new SuperAgentOrchestrationError(
+        'INVALID_ARGUMENT',
+        'Requested workspace escapes parent workspace boundary',
+      );
+    }
+    return requested;
+  }
+
+  if (reqUrl.protocol === 'file:') {
+    const reqHost = normalizeFileAuthority(reqUrl.hostname);
+    const parentHost = normalizeFileAuthority(parentUrl.hostname);
+    if (reqHost !== parentHost) {
+      throw new SuperAgentOrchestrationError(
+        'INVALID_ARGUMENT',
+        'Requested file workspace host does not match parent workspace host',
+      );
+    }
+    const decodedReqPath = decodePathnameStrict(reqUrl.pathname, requestedRaw);
+    const decodedParentPath = decodePathnameStrict(parentUrl.pathname, parentRaw);
+    const resolvedReq = path.resolve(decodedReqPath);
+    const resolvedParent = path.resolve(decodedParentPath);
+    if (!isPathWithin(resolvedReq, resolvedParent)) {
+      throw new SuperAgentOrchestrationError(
+        'INVALID_ARGUMENT',
+        'Requested workspace escapes parent workspace boundary',
+      );
+    }
+    const realReq = resolveRealpathWithAncestors(resolvedReq);
+    const realParent = resolveRealpathWithAncestors(resolvedParent);
+    if (!isPathWithin(realReq, realParent)) {
+      throw new SuperAgentOrchestrationError(
+        'INVALID_ARGUMENT',
+        'Requested workspace resolves outside parent workspace via symlink',
+      );
+    }
+    return requested;
+  }
+
+  throw new SuperAgentOrchestrationError(
+    'INVALID_ARGUMENT',
+    `Unsupported workspace protocol: ${reqUrl.protocol}`,
+  );
+}
+
+function normalizeFileAuthority(hostname: string): string {
+  const lower = hostname.trim().toLowerCase();
+  return lower === '' || lower === 'localhost' ? 'localhost' : lower;
+}
+
+function decodePathnameStrict(pathname: string, raw: string): string {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `Requested workspace contains malformed percent-encoding: ${raw}`,
+    );
+  }
+  if (/[\0\r\n\\]/u.test(decoded)) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `Requested workspace contains forbidden characters: ${raw}`,
+    );
+  }
+  if (decoded.split('/').some((segment) => segment === '.' || segment === '..')) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `Requested workspace must not contain dot segments: ${raw}`,
+    );
+  }
+  return decoded;
+}
+
+function isPathWithin(target: string, parent: string): boolean {
+  const normalizedTarget = path.resolve(target);
+  const normalizedParent = path.resolve(parent);
+  if (normalizedTarget === normalizedParent) {
+    return true;
+  }
+  const prefix = normalizedParent.endsWith(path.sep) ? normalizedParent : `${normalizedParent}${path.sep}`;
+  return normalizedTarget.startsWith(prefix);
+}
+
+function resolveRealpathWithAncestors(targetPath: string): string {
+  let current = path.resolve(targetPath);
+  const trailing: string[] = [];
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return path.resolve(targetPath);
+    }
+    trailing.unshift(path.basename(current));
+    current = parent;
+  }
+  try {
+    const resolvedBase = fs.realpathSync(current);
+    return trailing.length > 0 ? path.join(resolvedBase, ...trailing) : resolvedBase;
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+function handleProxyError(response: ServerResponse, error: unknown): void {
+  if (error instanceof ProxyHttpError) {
+    sendJson(response, error.statusCode, {
+      ok: false,
+      error: {
+        code: error.code,
+        message: error.message,
+        ...(error.details ?? {}),
+      },
+    });
+    return;
+  }
+  if (error instanceof PodSparqlError) {
+    const statusCode = isPodAccessFailure(error.message) ? 401 : error.statusCode;
+    sendJson(response, statusCode, {
+      ok: false,
+      error: {
+        code: error.code,
+        message: error.message,
+      },
+    });
+    return;
+  }
+  if (error instanceof CausalChainError) {
+    sendJson(response, 409, {
+      ok: false,
+      error: {
+        code: error.code,
+        message: error.message,
+        ...(error.nextAgentId ? { nextAgentId: error.nextAgentId } : {}),
+        ...(error.chain ? { causalChain: error.chain } : {}),
+      },
+    });
+    return;
+  }
+  if (error instanceof SuperAgentOrchestrationError) {
+    const statusCode = error.code === 'TASK_NOT_FOUND'
+      ? 404
+      : error.code === 'INVALID_ARGUMENT'
+        ? 400
+        : 409;
+    sendJson(response, statusCode, {
+      ok: false,
+      error: {
+        code: error.code,
+        message: error.message,
+        ...error.details,
+      },
+    });
+    return;
+  }
+
+  const message = error instanceof Error ? error.message : String(error);
+  if (isPodAccessFailure(message) || /unavailable or revoked|inactive or expired/iu.test(message)) {
+    sendJson(response, 401, {
+      ok: false,
+      error: {
+        code: 'POD_ACCESS_UNAVAILABLE',
+        message,
+      },
+    });
+    return;
+  }
+
+  sendJson(response, 500, {
+    ok: false,
+    error: {
+      code: 'INTERNAL_ERROR',
+      message,
+    },
+  });
+}
+
+async function readBodyText(request: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const chunk of request) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (totalBytes > MAX_BODY_BYTES) {
+      throw new ProxyHttpError(413, 'PAYLOAD_TOO_LARGE', `Request body exceeds ${MAX_BODY_BYTES} bytes`);
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readOptionalBoolean(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    if (lower === 'true') return true;
+    if (lower === 'false') return false;
+  }
+  return undefined;
+}
+
+function normalizeStringList(values: unknown): string[] | undefined {
+  if (!Array.isArray(values)) {
+    if (typeof values === 'string' && values.trim().length > 0) {
+      return [values.trim()];
+    }
+    return undefined;
+  }
+  const normalized = values
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  return normalized.length > 0 ? Array.from(new Set(normalized)) : undefined;
+}
+
+function readBudgetLimits(value: unknown): SuperAgentBudgetLimits | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  const result: SuperAgentBudgetLimits = {};
+  if (typeof record.maxRuns === 'number' && Number.isFinite(record.maxRuns) && record.maxRuns > 0) {
+    result.maxRuns = Math.floor(record.maxRuns);
+  }
+  if (typeof record.maxTokens === 'number' && Number.isFinite(record.maxTokens) && record.maxTokens > 0) {
+    result.maxTokens = Math.floor(record.maxTokens);
+  }
+  if (typeof record.maxDurationMs === 'number' && Number.isFinite(record.maxDurationMs) && record.maxDurationMs > 0) {
+    result.maxDurationMs = Math.floor(record.maxDurationMs);
+  }
+  if (typeof record.maxCostUsd === 'number' && Number.isFinite(record.maxCostUsd) && record.maxCostUsd > 0) {
+    result.maxCostUsd = record.maxCostUsd;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function sendJson(response: ServerResponse, statusCode: number, payload: unknown): void {
+  response.statusCode = statusCode;
+  response.setHeader('Content-Type', 'application/json; charset=utf-8');
+  response.end(JSON.stringify(payload));
+}

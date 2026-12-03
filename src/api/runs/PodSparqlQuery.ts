@@ -332,6 +332,40 @@ export function formatPodSparqlSchemaAsText(summary: PodSparqlSchemaSummary): st
   return lines.join('\n').trimEnd() + '\n';
 }
 
+export function findForbiddenPodRelativePathReason(relativePath: string): string | undefined {
+  const withoutLeading = relativePath.replace(/^\/+/u, '');
+  const withoutTrailing = withoutLeading.replace(/\/+$/u, '');
+  if (!withoutTrailing) {
+    return 'Bare Pod root access is forbidden';
+  }
+  const rawSegments = withoutTrailing.split('/');
+  let decodedSegments = rawSegments;
+  try {
+    decodedSegments = decodeURIComponent(withoutTrailing).replace(/\/+$/u, '').split('/');
+  } catch {
+    return `Pod path contains malformed percent-encoding: ${relativePath}`;
+  }
+
+  for (const segments of [rawSegments, decodedSegments]) {
+    if (segments.length === 0) {
+      return 'Pod path must not be empty';
+    }
+    const firstSegmentLower = segments[0].toLowerCase();
+    if (FORBIDDEN_SCOPE_ROOT_SET.has(firstSegmentLower)) {
+      return `Pod path root "${segments[0]}" is forbidden`;
+    }
+    for (const seg of segments) {
+      if (!seg || seg === '.' || seg === '..') {
+        return `Pod path must not contain empty or dot segments: ${relativePath}`;
+      }
+      if (FORBIDDEN_SCOPE_SEGMENT_PATTERNS.some((pattern) => pattern.test(seg))) {
+        return `Pod path segment is forbidden: ${seg}`;
+      }
+    }
+  }
+  return undefined;
+}
+
 export function normalizePodSparqlScope(rawScope: unknown): string {
   if (rawScope === undefined) {
     return DEFAULT_POD_SPARQL_SCOPE;

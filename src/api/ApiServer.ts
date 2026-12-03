@@ -34,6 +34,8 @@ export interface Route {
   optionalAuth?: boolean;
   /** If true, match all methods instead of one method. */
   allMethods?: boolean;
+  /** Optional path prefixes excluded from matching this route (e.g., catch-all proxy routes). */
+  excludePrefixes?: string[];
 }
 
 export interface ApiServerOptions {
@@ -94,6 +96,8 @@ export class ApiServer {
       optionalAuth?: boolean;
       /** If true, match all methods instead of one method */
       allMethods?: boolean;
+      /** Optional path prefixes excluded from matching this route */
+      excludePrefixes?: string[];
     },
   ): void {
     const { pattern, paramNames } = this.pathToRegex(path);
@@ -105,6 +109,7 @@ export class ApiServer {
       public: options?.public,
       optionalAuth: options?.optionalAuth,
       allMethods: options?.allMethods,
+      excludePrefixes: options?.excludePrefixes,
     });
     this.logger.debug(`Registered route: ${method.toUpperCase()} ${path}${options?.public ? ' (public)' : ''}${options?.optionalAuth ? ' (optional auth)' : ''}`);
   }
@@ -132,7 +137,7 @@ export class ApiServer {
     this.route('PATCH', path, handler, options);
   }
 
-  public all(path: string, handler: RouteHandler, options?: { public?: boolean; optionalAuth?: boolean }): void {
+  public all(path: string, handler: RouteHandler, options?: { public?: boolean; optionalAuth?: boolean; excludePrefixes?: string[] }): void {
     this.route('ALL', path, handler, { ...options, allMethods: true });
   }
 
@@ -351,8 +356,15 @@ export class ApiServer {
   }
 
   private findRoute(method: string, path: string): { route: Route; params: Record<string, string> } | undefined {
+    const lowerPath = path.toLowerCase();
     for (const route of this.routes) {
       if (!route.allMethods && route.method !== method) {
+        continue;
+      }
+      if (
+        route.excludePrefixes
+        && route.excludePrefixes.some((prefix) => lowerPath === prefix || lowerPath.startsWith(`${prefix}/`))
+      ) {
         continue;
       }
 

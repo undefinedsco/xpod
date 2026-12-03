@@ -19,8 +19,9 @@ import type { LocalRdfIndexAccessor } from '../../storage/accessors/MixDataAcces
 import { RdfTextIndex } from '../../storage/rdf';
 import { requireAuthContext } from '../lib/auth-context';
 import {
-  callGatewayApi,
+  callPodResource,
   resolveGatewayClient,
+  type GatewayClientConfig,
   type ResolveGatewayClientOptions,
 } from '../lib/agent-gateway';
 import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output';
@@ -57,6 +58,7 @@ interface RdfQueryArgs extends RdfArgs {
 interface RdfSparqlArgs extends RdfArgs {
   query?: string;
   scope?: string;
+  'pod-url'?: string;
   schema: boolean;
 }
 
@@ -427,12 +429,89 @@ export interface PodSparqlLiveSchemaSummary extends Omit<PodSparqlSchemaSummary,
   liveIntrospectionError?: string;
 }
 
-interface LiveSparqlSelectResponse {
-  ok?: boolean;
-  scope?: string;
-  rowCount?: number;
-  truncated?: boolean;
-  rows?: Array<Record<string, string>>;
+interface SparqlResultsJsonPayload {
+  head?: { vars?: string[] };
+  results?: { bindings?: Array<Record<string, { type?: string; value?: string }>> };
+  boolean?: boolean;
+}
+
+interface NormalizedPodSparqlSelectResult {
+  ok: true;
+  scope: string;
+  rowCount: number;
+  truncated: boolean;
+  vars: string[];
+  rows: Array<Record<string, string>>;
+}
+
+interface NormalizedPodSparqlAskResult {
+  ok: true;
+  scope: string;
+  boolean: boolean;
+}
+
+type NormalizedPodSparqlResult = NormalizedPodSparqlSelectResult | NormalizedPodSparqlAskResult;
+
+async function runPodSparqlEndpointQuery(
+  client: GatewayClientConfig,
+  rawScope: string | undefined,
+  query: string,
+  expectedLimit?: number,
+): Promise<NormalizedPodSparqlResult> {
+  let scope: string;
+  try {
+    scope = normalizePodSparqlScope(rawScope ?? DEFAULT_POD_SPARQL_SCOPE);
+  } catch (error) {
+    if (error instanceof PodSparqlError) {
+      throw new CliCommandError(error.code, error.message, 2);
+    }
+    throw error;
+  }
+
+  const { data, headers } = await callPodResource<SparqlResultsJsonPayload>(client, {
+    method: 'POST',
+    relativePath: `${scope}-/sparql`,
+    contentType: 'application/sparql-query',
+    accept: 'application/sparql-results+json',
+    body: query,
+  });
+
+  if (data && typeof data === 'object' && typeof data.boolean === 'boolean') {
+    return {
+      ok: true,
+      scope,
+      boolean: data.boolean,
+    };
+  }
+
+  const bindings = Array.isArray(data?.results?.bindings) ? data.results!.bindings! : [];
+  const seenVars = new Set<string>(Array.isArray(data?.head?.vars) ? data.head!.vars! : []);
+  const rows: Array<Record<string, string>> = [];
+  for (const binding of bindings) {
+    if (!binding || typeof binding !== 'object') {
+      continue;
+    }
+    const row: Record<string, string> = {};
+    for (const [key, term] of Object.entries(binding)) {
+      if (term && typeof term === 'object' && typeof term.value === 'string') {
+        row[key] = term.value;
+        seenVars.add(key);
+      }
+    }
+    rows.push(row);
+  }
+
+  const headerTruncated = headers.get('x-xpod-sparql-truncated')?.toLowerCase() === 'true';
+  const truncated = headerTruncated || (expectedLimit !== undefined && rows.length >= expectedLimit);
+
+  return {
+    ok: true,
+    scope,
+    rowCount: rows.length,
+    truncated,
+    vars: Array.from(seenVars),
+    rows,
+  };
 }
 
 function deriveLocalClassName(classUri: string): string {
@@ -558,16 +637,12 @@ async function buildLivePodSparqlSchema(
       '} LIMIT 100',
     ].join('\n');
 
-    const { data: primary } = await callGatewayApi<LiveSparqlSelectResponse>(client, {
-      method: 'POST',
-      path: '/v1/pod/sparql',
-      body: { scope, query: primaryQuery },
-    });
+    const primary = await runPodSparqlEndpointQuery(client, scope, primaryQuery, 100);
 
-    if (Array.isArray(primary?.rows)) {
+    if ('rows' in primary) {
       collectTypePredicates(primary.rows, byClass);
+      truncated = primary.truncated;
     }
-    truncated = Boolean(primary?.truncated);
     succeeded = true;
 
     // If a busy Pod hit LIMIT 100 on built-in classes, run one follow-up query excluding
@@ -585,15 +660,11 @@ async function buildLivePodSparqlSchema(
           '} LIMIT 100',
         ].join('\n');
         try {
-          const { data: followUp } = await callGatewayApi<LiveSparqlSelectResponse>(client, {
-            method: 'POST',
-            path: '/v1/pod/sparql',
-            body: { scope, query: customOnlyQuery },
-          });
-          if (Array.isArray(followUp?.rows)) {
+          const followUp = await runPodSparqlEndpointQuery(client, scope, customOnlyQuery, 100);
+          if ('rows' in followUp) {
             collectTypePredicates(followUp.rows, byClass);
+            truncated = followUp.truncated;
           }
-          truncated = Boolean(followUp?.truncated);
         } catch (error) {
           liveIntrospectionError = error instanceof Error ? error.message : String(error);
         }
@@ -684,20 +755,12 @@ export async function executeRdfSparqlCommand(
     throw new CliCommandError('invalid_argument', 'Provide a SPARQL query or pass --schema', 2);
   }
   const query = readInlineOrFile(rawQuery);
-  const { data } = await callGatewayApi(client, {
-    method: 'POST',
-    path: '/v1/pod/sparql',
-    body: {
-      query,
-      ...(input.scope ? { scope: input.scope } : {}),
-    },
-  });
-  return data;
+  return await runPodSparqlEndpointQuery(client, input.scope ?? DEFAULT_POD_SPARQL_SCOPE, query);
 }
 
 const sparqlCommand: CommandModule<object, RdfSparqlArgs> = {
   command: 'sparql [query]',
-  describe: 'Run a read-only Pod SPARQL query via POST /v1/pod/sparql (or --schema to inspect built-in models + live user tables)',
+  describe: 'Run a read-only Pod SPARQL query against POST <podUrl>/<scope>/-/sparql (or --schema to inspect built-in models + live user tables)',
   builder: (yargs) =>
     rdfOptions<RdfSparqlArgs>(yargs)
       .positional('query', {
@@ -709,10 +772,14 @@ const sparqlCommand: CommandModule<object, RdfSparqlArgs> = {
         default: '.data/',
         description: 'Pod-relative non-sensitive container scope (e.g. .data/, notes/, projects/)',
       })
+      .option('pod-url', {
+        type: 'string',
+        description: 'Solid Pod base URL override (defaults to $XPOD_POD_URL or authenticated profile Pod root)',
+      })
       .option('schema', {
         type: 'boolean',
         default: false,
-        description: 'Reflect @undefineds.co/models built-in vocabulary and introspect live user/custom tables via POST /v1/pod/sparql',
+        description: 'Reflect @undefineds.co/models built-in vocabulary and introspect live user/custom tables via POST <podUrl>/<scope>/-/sparql',
       })
       .check((argv) => {
         if (!argv.schema && (!argv.query || !argv.query.trim())) {
@@ -727,7 +794,7 @@ const sparqlCommand: CommandModule<object, RdfSparqlArgs> = {
         scope: argv.scope,
         schema: argv.schema,
         asText: argv.schema && !argv.json,
-      }, { url: argv.url });
+      }, { url: argv.url, podUrl: argv['pod-url'] });
       if (argv.json) {
         writeJsonResult(result, argv.schema ? 'rdf_sparql_schema' : 'rdf_sparql');
         return;

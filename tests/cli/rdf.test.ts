@@ -108,43 +108,62 @@ describe('rdf command helpers', () => {
   });
 
   it('runs custom-table follow-up query with FILTER(?type NOT IN (...)) when primary --schema introspection is truncated', async () => {
+    const receivedUrls: string[] = [];
     const receivedQueries: string[] = [];
-    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-      const payload = JSON.parse(String(init?.body ?? '{}')) as { scope?: string; query?: string };
-      receivedQueries.push(payload.query ?? '');
+    const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      receivedUrls.push(String(url));
+      receivedQueries.push(String(init?.body ?? ''));
       if (receivedQueries.length === 1) {
         return new Response(JSON.stringify({
-          ok: true,
-          scope: '.data/',
-          rowCount: 1,
-          truncated: true,
-          vars: ['type', 'p'],
-          rows: [
-            { type: 'https://undefineds.co/ns#Task', p: 'https://undefineds.co/ns#status' },
-          ],
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
+          head: { vars: ['type', 'p'] },
+          results: {
+            bindings: [
+              {
+                type: { type: 'uri', value: 'https://undefineds.co/ns#Task' },
+                p: { type: 'uri', value: 'https://undefineds.co/ns#status' },
+              },
+            ],
+          },
+        }), {
+          status: 200,
+          headers: {
+            'content-type': 'application/sparql-results+json',
+            'x-xpod-sparql-truncated': 'true',
+          },
+        });
       }
       return new Response(JSON.stringify({
-        ok: true,
-        scope: '.data/',
-        rowCount: 2,
-        truncated: false,
-        vars: ['type', 'p'],
-        rows: [
-          { type: 'https://example.org/ns#CustomOrder', p: 'https://example.org/ns#orderTotal' },
-          { type: 'https://example.org/ns#CustomOrder', p: 'https://example.org/ns#buyer' },
-        ],
-      }), { status: 200, headers: { 'content-type': 'application/json' } });
+        head: { vars: ['type', 'p'] },
+        results: {
+          bindings: [
+            {
+              type: { type: 'uri', value: 'https://example.org/ns#CustomOrder' },
+              p: { type: 'uri', value: 'https://example.org/ns#orderTotal' },
+            },
+            {
+              type: { type: 'uri', value: 'https://example.org/ns#CustomOrder' },
+              p: { type: 'uri', value: 'https://example.org/ns#buyer' },
+            },
+          ],
+        },
+      }), {
+        status: 200,
+        headers: { 'content-type': 'application/sparql-results+json' },
+      });
     });
 
     const summary = await executeRdfSparqlCommand(
       { schema: true },
       {
-        env: { XPOD_GATEWAY_URL: 'http://127.0.0.1:3000', XPOD_INVOCATION_TOKEN: 'xpod_inv_v1.test' },
+        env: { XPOD_POD_URL: 'http://127.0.0.1:3000/alice/', XPOD_INVOCATION_TOKEN: 'xpod_inv_v1.test' },
         fetchImpl: fetchImpl as unknown as typeof fetch,
       },
     ) as PodSparqlLiveSchemaSummary;
 
+    expect(receivedUrls).toEqual([
+      'http://127.0.0.1:3000/alice/.data/-/sparql',
+      'http://127.0.0.1:3000/alice/.data/-/sparql',
+    ]);
     expect(receivedQueries).toHaveLength(2);
     expect(receivedQueries[1]).toContain('FILTER(?type NOT IN (');
     expect(receivedQueries[1]).toContain('<https://undefineds.co/ns#Task>');
@@ -166,15 +185,22 @@ describe('rdf command helpers', () => {
       call += 1;
       if (call === 1) {
         return new Response(JSON.stringify({
-          ok: true,
-          scope: '.data/',
-          rowCount: 1,
-          truncated: true,
-          vars: ['type', 'p'],
-          rows: [
-            { type: 'https://example.org/ns#PartialTable', p: 'https://example.org/ns#code' },
-          ],
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
+          head: { vars: ['type', 'p'] },
+          results: {
+            bindings: [
+              {
+                type: { type: 'uri', value: 'https://example.org/ns#PartialTable' },
+                p: { type: 'uri', value: 'https://example.org/ns#code' },
+              },
+            ],
+          },
+        }), {
+          status: 200,
+          headers: {
+            'content-type': 'application/sparql-results+json',
+            'x-xpod-sparql-truncated': 'true',
+          },
+        });
       }
       return new Response(JSON.stringify({ error: { code: 'UPSTREAM_ERROR', message: 'follow-up timeout' } }), {
         status: 504,
@@ -185,7 +211,7 @@ describe('rdf command helpers', () => {
     const summary = await executeRdfSparqlCommand(
       { schema: true },
       {
-        env: { XPOD_GATEWAY_URL: 'http://127.0.0.1:3000', XPOD_INVOCATION_TOKEN: 'xpod_inv_v1.test' },
+        env: { XPOD_POD_URL: 'http://127.0.0.1:3000/alice/', XPOD_INVOCATION_TOKEN: 'xpod_inv_v1.test' },
         fetchImpl: fetchImpl as unknown as typeof fetch,
       },
     ) as PodSparqlLiveSchemaSummary;
