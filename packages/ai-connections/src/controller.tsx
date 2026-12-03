@@ -1,6 +1,7 @@
 import { AI_CONNECTIONS_PROVIDER_DIRECTORY, PROVIDER_LABELS } from './contract/provider-catalog'
 import { useSyncExternalStore } from 'react'
 import type {
+  AiClientConfigurationCapability,
   AiConnectionsPodStore,
   AiNativeExecutionCapability,
   SolidLiveUpdateState,
@@ -23,7 +24,6 @@ import {
 import { PROVIDER_DESCRIPTIONS } from './display-wording'
 import { parseAiConnectionsServiceAccess } from './service-access'
 import { aiConnectionsErrorMessage } from './error-wording'
-import type { AiClientConfigurationBridge } from './AiClientConfigurationSection'
 import {
   credentialCollectionRuntime,
   type CredentialCollection,
@@ -90,7 +90,7 @@ export type AiConnectionsWorkspaceSection = AiConnectionsPinnedSection | 'provid
 export interface AiConnectionsController {
   readonly client: AiConnectionsClient | null
   readonly openExternal: (url: string) => Promise<void>
-  readonly clientConfigurationBridge?: AiClientConfigurationBridge
+  readonly clientConfigurationBridge?: AiClientConfigurationCapability
   readonly aiNativeExecution?: AiNativeExecutionCapability
   readonly authorizeService?: () => Promise<void>
   readonly selectedSection: AiConnectionsWorkspaceSection

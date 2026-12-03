@@ -20,6 +20,8 @@ import { createDefaultProviderRegistry } from '../../src/api/ai-gateway/provider
 import { ModelRouter } from '../../src/api/ai-gateway/routing/ModelRouter';
 import { InMemorySessionAffinityStore } from '../../src/api/ai-gateway/routing/InMemorySessionAffinityStore';
 import { createInterfaceKeyPodAccess } from '../helpers/podInterfaceKeyAccess';
+import { createAiConnectionsController } from '../../packages/ai-connections/src/controller';
+import type { WebExtensionHost } from '@undefineds.co/extension-sdk/web';
 import { createXpodAiConnectionsPodStore } from '../../ui/src/extensions/XpodAiConnectionsPodStore';
 import { XpodTestStack } from '../helpers/XpodTestStack';
 import {
@@ -45,6 +47,141 @@ describe('Local QLever credential repository', () => {
     await stack?.stop();
     if (runtimeRoot) await rm(runtimeRoot, { recursive: true, force: true });
   });
+
+  runtimeTest('reopens same-id selections across providers after a partially failed refresh', async () => {
+    runtimeRoot = path.resolve('.test-data', 'local-qlever-credential-repository', randomUUID());
+    stack = new XpodTestStack();
+    await stack.start('local', {
+      authMode: 'acp',
+      open: false,
+      transport: 'port',
+      runtimeRoot,
+      logLevel: 'error',
+      env: { XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: runtimeCommand! },
+    });
+    const account = (await setupAccount(stack.baseUrl.replace(/\/$/u, ''), 'cross-provider-selection'))!;
+    session = await loginWithClientCredentials(account);
+    const { webId, podUrl } = account;
+    const newDatabase = () => drizzle(session!, {
+      podUrl,
+      schema: { aiProvider: aiProviderResource, aiModel: aiModelResource, credential: credentialResource },
+      autoConnect: false,
+      resourcePreparation: 'off',
+    }) as SolidDatabase;
+    const newStore = () => createXpodAiConnectionsPodStore({
+      database: newDatabase(), authenticatedFetch: session!.fetch, webId, podUrl,
+    });
+
+    const sources = [
+      { provider: 'openai', id: credentialResource.buildId({ id: 'openai-selected' }), selected: true },
+      { provider: 'openai', id: credentialResource.buildId({ id: 'openai-other' }), selected: false },
+      { provider: 'deepseek', id: credentialResource.buildId({ id: 'deepseek-selected' }), selected: true },
+    ] as const;
+    const writer = newStore();
+    for (const source of sources) {
+      const created = await writer.createApiKeyCredential!(source.provider, {
+        id: source.id, offeringId: 'api-platform', apiKey: 'fixture-api-key',
+      }) as { version: number };
+      await writer.markCredentialHealth!(source.provider, source.id, 'healthy', created.version);
+    }
+
+    const sharedId = 'cross-provider-fixture';
+    let refreshed = false;
+    const modelRequests: { provider: string; credentialId: string; status: number }[] = [];
+    const upstream: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const provider = url.pathname.match(/\/api\/ai\/gateway\/providers\/(openai|deepseek)\/models\/refresh$/u)?.[1];
+      if (url.origin !== new URL(podUrl).origin || init?.method !== 'POST' || !provider) {
+        throw new Error('Unexpected model fixture request');
+      }
+      const { credentialId } = JSON.parse(String(init.body)) as { credentialId: string };
+      const source = sources.find(candidate => candidate.provider === provider && candidate.id === credentialId);
+      if (!source) throw new Error('Discovery selected an unexpected connection');
+      const status = refreshed && source === sources[0] ? 503 : 200;
+      modelRequests.push({ provider, credentialId, status });
+      if (status === 503) return Response.json({ error: 'fixture temporarily unavailable' }, { status });
+      const id = source.selected ? sharedId : 'other-model';
+      return Response.json({
+        provider, credential: credentialId, source: 'fixture:/models',
+        models: [{ id, modelType: 'chat', displayName: `${provider} ${refreshed ? 'refreshed' : 'initial'}` }],
+      });
+    };
+    const newClient = () => createAiConnectionsController({
+      solid: {
+        session: { fetch: upstream, getSnapshot: () => ({ status: 'authenticated', webId }), subscribe: () => () => undefined },
+        pod: { status: 'ready', current: { webId, podUrl, database: newDatabase(), collections: 'ready' } },
+        requireLogin: async () => undefined,
+      },
+      navigation: { openExternal: async () => undefined },
+      capabilities: { aiConnectionsPodStore: newStore() },
+    } as WebExtensionHost).client!;
+
+    const client = newClient();
+    for (const provider of ['openai', 'deepseek'] as const) {
+      expect(await client.discoverModels(provider)).toMatchObject({ complete: true });
+    }
+    for (const { provider, id, selected } of sources) {
+      await client.saveModelSelection!(provider, [{ id: selected ? sharedId : 'other-model' }], id);
+    }
+
+    const readSelections = () => listPodConnectionModelSelections(newDatabase(), podUrl);
+    const expectedMembership = new Map(sources.map(({ provider, id, selected }) => [
+      credentialResource.buildIri(podUrl, { id }),
+      [aiModelResource.buildIri(podUrl, { id: `${provider}.ttl#${selected ? sharedId : 'other-model'}` })],
+    ]));
+    expect(await readSelections()).toEqual(expectedMembership);
+
+    refreshed = true;
+    const reopened = newClient();
+    const [partial, healthy] = await Promise.all([
+      reopened.discoverModels('openai'),
+      reopened.discoverModels('deepseek'),
+    ]);
+    expect(partial).toMatchObject({ complete: false, models: [{ id: 'other-model' }] });
+    expect(partial.models).toHaveLength(1);
+    expect(healthy).toMatchObject({ complete: true, models: [{ id: sharedId, displayName: 'deepseek refreshed' }] });
+    expect(modelRequests.filter(({ status }) => status === 503)).toEqual([
+      { provider: sources[0].provider, credentialId: sources[0].id, status: 503 },
+    ]);
+    expect(await readSelections()).toEqual(expectedMembership);
+
+    const reopenedStore = newStore();
+    const reopenedCatalog = await reopenedStore.listModels!() as AiGatewayModel[];
+    expect(reopenedCatalog.filter(model => model.id === sharedId)).toHaveLength(2);
+    expect(reopenedCatalog).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: sharedId, provider: 'openai', displayName: 'openai initial' }),
+      expect.objectContaining({ id: sharedId, provider: 'deepseek', displayName: 'deepseek refreshed' }),
+    ]));
+    const desktopProviders = await reopenedStore.listProviders() as AiProviderSummary[];
+    for (const { provider, id, selected } of sources) {
+      expect(desktopProviders.find(row => row.id === provider)?.selectedModels.filter(model => model.credentialId === id)).toEqual([
+        expect.objectContaining({ id: selected ? sharedId : 'other-model', provider, credentialId: id }),
+      ]);
+    }
+    const { podAccess, auth } = await createInterfaceKeyPodAccess({
+      webId, clientId: account.clientId, clientSecret: account.clientSecret,
+      tokenEndpoint: new URL('.oidc/token', account.issuer).href, publicBaseUrl: account.issuer,
+    });
+    const gatewayInput = { webId, deployment: 'local', auth } as const;
+    const router = new ModelRouter({
+      registry: createDefaultProviderRegistry(),
+      affinityStore: new InMemorySessionAffinityStore({ secret: randomUUID() }),
+      credentials: () => new PodConnectedCredentialRepository({
+        podAccess, podBaseUrlResolver: async () => podUrl, providerIds: ['openai', 'deepseek'],
+      }).listCredentials(gatewayInput),
+    });
+    await expect(router.route({ ...gatewayInput, model: `openai/${sharedId}`, explicitCredentialId: sources[1].id }))
+      .rejects.toMatchObject({ code: 'credential_unavailable' });
+    const listed = (await router.listVisibleModels(gatewayInput)).filter(row => row.id === sharedId);
+    expect(listed.map(({ owned_by }) => owned_by).sort()).toEqual(['deepseek', 'openai']);
+    for (const { provider, id } of sources.filter(source => source.selected)) {
+      await expect(router.route({ ...gatewayInput, model: `${provider}/${sharedId}` })).resolves.toMatchObject({
+        provider: { id: provider },
+        model: sharedId,
+        credential: { credentialIri: credentialResource.buildIri(podUrl, { id }) },
+      });
+    }
+  }, 60_000);
 
   runtimeTest('atomically replaces a scoped model selection and preserves the sibling', async () => {
     runtimeRoot = path.resolve('.test-data', 'local-qlever-credential-repository', randomUUID());
