@@ -136,18 +136,17 @@ function createPinnedAgent(
 function createPinnedProxyAgent(
   resolution: ProviderTargetResolution,
   resolver: ProviderAddressResolver,
-  target?: ProviderTargetResolution,
+  target: ProviderTargetResolution,
 ): UndiciDispatcher {
   const proxyConnector = createPinnedConnector(resolver, resolution.allowPrivateNetwork);
   const agent = new UndiciProxyAgent({
     uri: resolution.url.href,
-    requestTls: target ? { servername: stripIpv6Brackets(target.hostname) } : undefined,
+    requestTls: { servername: stripIpv6Brackets(target.hostname) },
     clientFactory: (origin, options) => new UndiciClient(origin, {
       ...options,
       connect: proxyConnector,
     }),
   });
-  if (!target) return agent;
   // fetch removes Host before dispatch. Restore the checked origin's identity
   // inside the tunnel while its request URL keeps the destination IP pinned.
   return agent.compose((dispatch) => (options, handler) => {
@@ -290,46 +289,22 @@ export class ProviderHttpTransport {
     signal?: AbortSignal;
     allowPrivateNetwork?: boolean;
   }): Promise<Response> {
-    const request = await this.prepareRequest(options.url, options.proxy, options.allowPrivateNetwork);
     const headers = new Headers(options.headers);
     headers.set('Content-Type', 'application/json');
     headers.set('Authorization', `Bearer ${options.apiKey}`);
 
-    const { signal, cleanup } = createProviderRequestSignal(options.signal, this.timeoutMs, 'transport');
-    let response: Response;
-    try {
-      response = await request.fetch(options.url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(options.body),
-        signal,
-        redirect: 'manual',
-      }, cleanup);
-    } catch (error) {
-      cleanup();
-      await closeProviderDispatcher(request.dispatcher);
-      throw error;
-    }
-    if (process.versions.bun && response.ok && response.body) {
-      return response;
-    }
-    if (!process.versions.bun) cleanup();
-
+    const response = await this.request({
+      url: options.url,
+      method: 'POST',
+      headers,
+      body: JSON.stringify(options.body),
+      proxy: options.proxy,
+      signal: options.signal,
+      allowPrivateNetwork: options.allowPrivateNetwork,
+    });
     if (!response.ok) {
-      try {
-        const errorText = await readResponseTextLimit(response, PROVIDER_ERROR_BODY_LIMIT_BYTES);
-        const error = new Error(`Provider error: ${response.statusText}`);
-        (error as any).status = response.status;
-        (error as any).headers = response.headers;
-        (error as any).body = errorText;
-        throw error;
-      } finally {
-        cleanup();
-        await closeProviderDispatcher(request.dispatcher);
-      }
+      throw await providerResponseError(response);
     }
-
-    cleanup();
     return response;
   }
 
@@ -438,18 +413,17 @@ export class ProviderHttpTransport {
     const normalizedProxy = normalizeProviderProxyUrl(proxy);
     const trustedLocalSystemProxy = normalizedProxy !== undefined
       && normalizedProxy === this.systemProxy;
-    const pinProxyTarget = Boolean(process.versions.bun || signal);
     const dispatcher = normalizedProxy
       ? createPinnedProxyAgent(
         await this.resolveTarget(normalizedProxy, trustedLocalSystemProxy, false, resolver),
         resolver,
-        pinProxyTarget ? targetResolution : undefined,
+        targetResolution,
       )
       : createPinnedAgent(targetResolution, resolver);
     return {
       dispatcher,
       fetch: async (input, init, onBodyFinish) => {
-        if (pinProxyTarget && normalizedProxy) {
+        if (normalizedProxy) {
           // A proxy must connect to the checked IP, not resolve the original name
           // again. Retain the origin identity for HTTP and TLS inside the tunnel.
           const target = await this.resolveTarget(url, allowPrivateNetwork, true, resolver);

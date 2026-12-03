@@ -81,6 +81,30 @@ describe('ProviderHttpTransport network policy', () => {
     expect(destroy).toHaveBeenCalled();
   });
 
+  it('cancels a pending postStream body after accepting response headers', async () => {
+    const cancel = vi.fn();
+    const fetchMock = vi.fn(async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('first'));
+      },
+      cancel,
+    }))) as unknown as typeof fetch;
+    const transport = new ProviderHttpTransport({ fetch: fetchMock, resolver: resolverFor(['203.0.113.10']) });
+    const abort = new AbortController();
+    const response = await transport.postStream({
+      url: 'https://models.example/v1/chat/completions', apiKey: 'fixture', body: {}, signal: abort.signal,
+    });
+    const reader = response.body!.getReader();
+    try {
+      expect(await reader.read()).toEqual({ done: false, value: new TextEncoder().encode('first') });
+      abort.abort(new Error('stream_cancelled_by_client'));
+      await expect(reader.read()).rejects.toThrow('stream_cancelled_by_client');
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally {
+      reader.releaseLock();
+    }
+  });
+
   it('times out raw target DNS before any fetch and preserves upstream cancellation', async () => {
     const fetchMock = okFetch();
     const resolver = vi.fn(async () => new Promise<never>(() => undefined));
@@ -102,7 +126,7 @@ describe('ProviderHttpTransport network policy', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('pins explicitly requested raw Node proxy targets while retaining their HTTP host', async () => {
+  it('pins explicit Node proxy targets for raw and JSON requests while retaining their HTTP host', async () => {
     const proxy = createServer();
     const destinations: string[] = [];
     const requests: string[] = [];
@@ -126,9 +150,12 @@ describe('ProviderHttpTransport network policy', () => {
         url: 'http://models.example/oauth/token', method: 'POST', body: 'fixture', proxy: proxyUrl,
       });
       expect(await response.json()).toEqual({});
-      expect(destinations).toEqual(['203.0.113.10:80']);
-      expect(requests).toHaveLength(1);
-      expect(requests[0]).toMatch(/host: models\.example\r\n/iu);
+      await expect(transport.getJson({
+        url: 'http://models.example/v1/models', proxy: proxyUrl,
+      })).resolves.toEqual({});
+      expect(destinations).toEqual(['203.0.113.10:80', '203.0.113.10:80']);
+      expect(requests).toHaveLength(2);
+      for (const request of requests) expect(request).toMatch(/host: models\.example\r\n/iu);
       expect(requests[0]).toContain('fixture');
     } finally {
       await close(proxy);
