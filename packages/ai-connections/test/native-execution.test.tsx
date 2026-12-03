@@ -153,6 +153,23 @@ describe('AI Connection 本机 CLI 连接', () => {
     expect(within(device).getByText(/官方登录未知/)).toBeTruthy()
   })
 
+  it('shows the negotiated single-turn restriction without claiming successful execution', async () => {
+    const list = vi.fn(async () => ({
+      state: 'ready' as const,
+      devices: [
+        { deviceId: 'single-turn', executors: [{ ...CLAUDE, sessionRestore: 'single-turn' as const }] },
+        { deviceId: 'recoverable', executors: [{ ...CLAUDE, sessionRestore: 'load' as const }] },
+      ],
+    }))
+    render(<AiNativeExecutionSection capability={{ list }} />)
+
+    const single = await screen.findByRole('region', { name: '执行设备 single-turn' })
+    const recoverable = screen.getByRole('region', { name: '执行设备 recoverable' })
+    expect(within(single).getByText('会话仅支持单次执行')).toBeTruthy()
+    expect(within(single).getByText(/真实运行未验证/)).toBeTruthy()
+    expect(within(recoverable).queryByText('会话仅支持单次执行')).toBeNull()
+  })
+
   it('hides a known-empty read instead of showing an empty section', async () => {
     const list = vi.fn(async () => ({ state: 'ready' as const, devices: [] }))
     const controller = createAiConnectionsController(hostWith({ list }))

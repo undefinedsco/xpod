@@ -177,6 +177,8 @@ function materializeSyntheticAgy(
   for (const directory of [ fixtureDir, workdir, sessionDir, binDir ]) {
     fs.mkdirSync(directory, { recursive: true });
   }
+  // Give Node its own package boundary without exposing the repository manifest.
+  fs.writeFileSync(path.join(fixtureDir, 'package.json'), '{"type":"commonjs"}');
   const script = path.join(fixtureDir, 'agy.js');
   fs.writeFileSync(script, AGENT_SOURCE({
     acp: options.acp ?? true,
@@ -968,4 +970,64 @@ describe('AGY ACP registration and capability declaration', () => {
     })) events.push(event);
     expect(events).toEqual([{ type: 'text', text: 'agy:hello' }]);
   }, 120_000);
+});
+
+describe.runIf(AgentProcessSupervisor.detectCapability().supported)('sandboxed ACP downgrade acceptance', () => {
+  const cases = [
+    { id: 'agy', scenario: 'no-subcommand', acp: false, protocolVersion: 1 },
+    { id: 'agy', scenario: 'protocol-mismatch', acp: true, protocolVersion: 2 },
+    { id: 'agy', scenario: 'no-session-restore', acp: true, protocolVersion: 1 },
+    { id: 'claude', scenario: 'protocol-mismatch', acp: true, protocolVersion: 2 },
+    { id: 'claude', scenario: 'no-session-restore', acp: true, protocolVersion: 1 },
+  ] as const;
+  for (const { id, scenario, acp, protocolVersion } of cases) {
+    it(`reports ${id} ${scenario} from an actual supervised subprocess`, async (ctx) => {
+      const synthetic = materializeSyntheticAgy(TEST_DATA_ROOT, `supervised-${id}-${scenario}`, {
+        acp, loadSession: false, protocolVersion, adapter: id === 'claude',
+      });
+      const supervisor = new AgentProcessSupervisor();
+      let capability: ExternalAgentRuntimeCapability;
+      if (id === 'claude') {
+        const adapter = path.join(path.dirname(synthetic.executable), 'claude-agent-acp');
+        const cli = path.join(path.dirname(adapter), 'claude');
+        fs.renameSync(synthetic.executable, adapter);
+        fs.writeFileSync(cli, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+        capability = await probeClaudeAcpCapability({
+          supervisor, policy: synthetic.policy, bundle: {
+            adapter: { executable: adapter, sha256: sha256(adapter) },
+            cli: { executable: cli, sha256: sha256(cli) },
+            version: synthetic.version,
+          },
+        });
+      } else {
+        capability = await probeAgyAcpCapability({
+          executable: createTrustedAgyExecutable({
+            executable: synthetic.executable, sha256: synthetic.sha256, version: synthetic.version,
+            writableRoots: [synthetic.policy.bindings.workspaceRoot],
+          }),
+          supervisor, policyFor: () => synthetic.policy,
+        });
+      }
+      const route = new AgentRuntimeRegistry(stubBackend('pi'), [{
+        id, capability, backend: stubBackend(id),
+      }]);
+      expect(route.hasRestorableRuntime(id)).toBe(false);
+      const [status] = route.taskExecutorStatuses();
+      expect(status).toMatchObject({ installed: true, verified: false, quota: null, authenticated: 'unknown' });
+      if (status.reason?.code === 'isolation-failed') {
+        expect(status).toMatchObject({ probed: false, availability: 'unavailable' });
+        ctx.skip();
+        return;
+      }
+      if (scenario === 'no-session-restore') {
+        expect(capability.missingCapabilities).toContain('acp.session_load');
+        expect(status).toMatchObject({ probed: true, availability: 'unverified', sessionRestore: 'single-turn' });
+      } else {
+        expect(route.hasProbedRuntime(id)).toBe(false);
+        expect(status.availability).toBe('update-required');
+        expect(status).not.toHaveProperty('sessionRestore');
+        expect(status.reason).toEqual({ code: scenario === 'no-subcommand' ? 'capability-missing' : 'upgrade-required' });
+      }
+    }, 25_000);
+  }
 });

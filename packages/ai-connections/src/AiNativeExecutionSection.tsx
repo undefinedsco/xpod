@@ -223,6 +223,9 @@ function ExecutionDevice({
                     {' · '}
                     官方额度未知
                   </p>
+                  {executor.sessionRestore === 'single-turn' ? (
+                    <p className="mt-1 text-xs leading-normal text-muted-foreground">会话仅支持单次执行</p>
+                  ) : null}
                   {reason ? (
                     <p className="mt-1 text-xs leading-normal text-muted-foreground">
                       {reason}
