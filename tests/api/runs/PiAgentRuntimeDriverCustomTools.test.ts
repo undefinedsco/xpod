@@ -11,8 +11,10 @@ import type { RunExecutionInput } from '../../../src/api/runs/RunExecutionBacken
 import { createRootCausalChain } from '../../../src/api/runs/CausalChain';
 import {
   createSuperAgentCustomToolsResolver,
+  SUPERAGENT_CANCEL_TASK_RUN_TOOL,
   SUPERAGENT_DISPATCH_WORKER_TASK_TOOL,
   SUPERAGENT_GET_TASK_RUN_RESULT_TOOL,
+  SUPERAGENT_LIST_TASKS_TOOL,
   SUPERAGENT_SUBMIT_REVIEW_REPORT_TOOL,
   type SuperAgentToolHost,
 } from '../../../src/api/runs/SuperAgentTools';
@@ -172,6 +174,17 @@ describe('PiAgentRuntimeDriver role-scoped customTools & SuperAgent plan-mode lo
         evidenceIds: input.evidenceIds,
         findings: input.findings,
       })),
+      listTasks: vi.fn(async () => ({ tasks: [], total: 0 })),
+      cancelTaskRun: vi.fn(async (input) => ({
+        taskId: input.taskId,
+        previousStatus: 'active',
+        taskStatus: 'cancelled',
+        cancelledRunIds: [],
+        alreadyTerminal: false,
+        reason: input.reason,
+        superseded: true as const,
+        supersededByTaskId: input.supersededByTaskId,
+      })),
     };
 
     let turn = 0;
@@ -244,6 +257,8 @@ describe('PiAgentRuntimeDriver role-scoped customTools & SuperAgent plan-mode lo
         SUPERAGENT_DISPATCH_WORKER_TASK_TOOL,
         SUPERAGENT_GET_TASK_RUN_RESULT_TOOL,
         SUPERAGENT_SUBMIT_REVIEW_REPORT_TOOL,
+        SUPERAGENT_LIST_TASKS_TOOL,
+        SUPERAGENT_CANCEL_TASK_RUN_TOOL,
       ]);
       // SuperAgent read-only plan run must NEVER commit stale snapshots over Worker writes.
       expect(app.commit).not.toHaveBeenCalled();
@@ -274,6 +289,20 @@ describe('PiAgentRuntimeDriver role-scoped customTools & SuperAgent plan-mode lo
         {
           name: SUPERAGENT_SUBMIT_REVIEW_REPORT_TOOL,
           label: 'Illegal worker review',
+          description: 'Should be stripped for worker',
+          parameters: { type: 'object', properties: {} } as any,
+          execute: async () => ({ content: [{ type: 'text', text: 'nope' }], details: {} }),
+        },
+        {
+          name: SUPERAGENT_LIST_TASKS_TOOL,
+          label: 'Illegal worker list_tasks',
+          description: 'Should be stripped for worker',
+          parameters: { type: 'object', properties: {} } as any,
+          execute: async () => ({ content: [{ type: 'text', text: 'nope' }], details: {} }),
+        },
+        {
+          name: SUPERAGENT_CANCEL_TASK_RUN_TOOL,
+          label: 'Illegal worker cancel_task_run',
           description: 'Should be stripped for worker',
           parameters: { type: 'object', properties: {} } as any,
           execute: async () => ({ content: [{ type: 'text', text: 'nope' }], details: {} }),
@@ -353,6 +382,16 @@ describe('PiAgentRuntimeDriver role-scoped customTools & SuperAgent plan-mode lo
         summary: input.summary,
         evidenceIds: [],
         findings: [],
+      })),
+      listTasks: vi.fn(async () => ({ tasks: [], total: 0 })),
+      cancelTaskRun: vi.fn(async (input) => ({
+        taskId: input.taskId,
+        previousStatus: 'active',
+        taskStatus: 'cancelled',
+        cancelledRunIds: [],
+        alreadyTerminal: false,
+        reason: input.reason,
+        superseded: true as const,
       })),
     };
 

@@ -13,7 +13,7 @@ import {
   TaskAuthBindingStatus,
   type TaskAuthBindingSnapshot,
 } from '../tasks/TaskAuthBinding';
-import { TaskTriggerKind } from '../tasks/schema';
+import { TaskStatus, TaskTriggerKind } from '../tasks/schema';
 import type { CreateTaskInput, CreateTaskResult } from '../tasks/TaskService';
 import type { TaskRecordData, TaskStore } from '../tasks/store';
 import type { AgentRole } from './AgentRuntimeTypes';
@@ -23,20 +23,33 @@ import {
   validateCausalChainIntegrity,
   type CausalChain,
 } from './CausalChain';
+import { cancelRun } from './RunCancellation';
 import type { CustomToolsResolver, RunFinishedEventData } from './RunExecutionBackend';
 import { prepareReverseWakeFromRunFinished, type ReverseWakeRequest } from './RunFinishedEvent';
-import { XpodRunStepType as RunStepType } from './schema';
+import { RunStatus, XpodRunStepType as RunStepType } from './schema';
 import type { RunRecordData, RunStore } from './store';
 import {
   clampInheritedBudget,
   createSuperAgentCustomToolsResolver,
+  DEFAULT_LIST_TASKS_LIMIT,
+  findOverlappingOwnedPaths,
+  MAX_LIST_TASKS_LIMIT,
+  normalizeOwnedPaths,
+  normalizeTaskRefId,
+  sameTaskRefId,
   SUPERAGENT_ORCHESTRATION_TOOL_NAMES,
+  SuperAgentOrchestrationError,
+  type CancelTaskRunHostInput,
+  type CancelTaskRunResult,
   type DispatchWorkerTaskHostInput,
   type DispatchWorkerTaskResult,
   type GetTaskRunResultHostInput,
+  type ListTasksHostInput,
+  type ListTasksResult,
   type SubmitReviewReportHostInput,
   type SubmitReviewReportResult,
   type SuperAgentBudgetLimits,
+  type SuperAgentTaskProgressItem,
   type SuperAgentToolHost,
   type TaskRunApprovalSummary,
   type TaskRunEvidenceSummary,
@@ -79,6 +92,8 @@ export interface SuperAgentHostOptions<TContext extends StoreContext = StoreCont
   dispatchInBackground?: boolean;
   /** Default execution mode for reverse-woken SuperAgent review tasks. Defaults to `true`. */
   wakeInBackground?: boolean;
+  /** Optional cancellation implementation override (defaults to `cancelRun`). */
+  cancelRun?: typeof cancelRun;
   /** Optional hook invoked after a reverse-wake SuperAgent review task is created. */
   onReverseWake?: (
     request: ReverseWakeRequest,
@@ -96,8 +111,8 @@ export interface SuperAgentHostOptions<TContext extends StoreContext = StoreCont
 
 /**
  * Host adapter bridging SuperAgent orchestration tools (`dispatch_worker_task`,
- * `get_task_run_result`, `submit_review_report`) and `xpod/run.finished` terminal
- * events into Xpod's Pod-backed Task/Run/Evidence/Report services.
+ * `get_task_run_result`, `submit_review_report`, `list_tasks`, `cancel_task_run`)
+ * and `xpod/run.finished` terminal events into Xpod's Pod-backed Task/Run/Evidence/Report services.
  */
 export class SuperAgentHost<TContext extends StoreContext = StoreContext> implements SuperAgentToolHost {
   private readonly logger = getLoggerFor(this);
@@ -137,11 +152,126 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       );
     }
 
+    const ownedPaths = normalizeOwnedPaths(input.ownedPaths);
+    const dependsOnTaskIds = normalizeOptionalStringList(input.dependsOnTaskIds);
+    const supersedesTaskId = nonEmptyString(input.supersedesTaskId);
+
     const baseContext = this.requireStoreContext(input.storeContext as TContext | undefined, 'dispatchWorkerTask');
     const parentTask = await this.tryLoadParentTask(input.parentTaskId, input.parentRunId, baseContext);
     const parentRun = !parentTask && input.parentRunId
       ? await this.tryLoadRun(input.parentRunId, baseContext)
       : undefined;
+    const effectiveParentTaskId = input.parentTaskId ?? parentTask?.id;
+
+    let allTasks: TaskRecordData[] | undefined;
+    const loadAllTasks = async (): Promise<TaskRecordData[]> => {
+      if (!allTasks) {
+        allTasks = await this.store.listTasks({}, baseContext);
+      }
+      return allTasks;
+    };
+
+    let supersededTarget: TaskRecordData | undefined;
+    if (supersedesTaskId) {
+      if (effectiveParentTaskId && sameTaskRefId(supersedesTaskId, effectiveParentTaskId)) {
+        throw new SuperAgentOrchestrationError(
+          'SELF_CANCELLATION_FORBIDDEN',
+          'Cannot supersede or cancel the currently executing SuperAgent task',
+        );
+      }
+      const tasks = await loadAllTasks();
+      supersededTarget = tasks.find((task) => sameTaskRefId(task.id, supersedesTaskId))
+        ?? await this.tryLoadTask(supersedesTaskId, baseContext);
+      if (!supersededTarget || !this.isTaskWithinOwnerScope(supersededTarget, baseContext)) {
+        throw new SuperAgentOrchestrationError(
+          'TASK_NOT_FOUND',
+          `Superseded task not found in current owner scope: ${supersedesTaskId}`,
+        );
+      }
+      if (input.parentRunId) {
+        const targetRuns = await this.store.listRuns({ task: supersededTarget.id }, baseContext);
+        if (targetRuns.some((run) => run.id === input.parentRunId)) {
+          throw new SuperAgentOrchestrationError(
+            'SELF_CANCELLATION_FORBIDDEN',
+            'Cannot supersede or cancel the currently executing SuperAgent run',
+          );
+        }
+      }
+    }
+
+    if (dependsOnTaskIds && dependsOnTaskIds.length > 0) {
+      const tasks = await loadAllTasks();
+      const pendingDependencies: string[] = [];
+      const failedDependencies: string[] = [];
+      for (const depId of dependsOnTaskIds) {
+        const depTask = tasks.find((task) => sameTaskRefId(task.id, depId))
+          ?? await this.tryLoadTask(depId, baseContext);
+        if (!depTask || !this.isTaskWithinOwnerScope(depTask, baseContext)) {
+          failedDependencies.push(depId);
+          continue;
+        }
+        if (
+          depTask.status === TaskStatus.FAILED
+          || depTask.status === TaskStatus.CANCELLED
+          || depTask.metadata?.superseded === true
+          || (supersededTarget && sameTaskRefId(depTask.id, supersededTarget.id))
+        ) {
+          failedDependencies.push(depId);
+          continue;
+        }
+        if (depTask.status !== TaskStatus.COMPLETED) {
+          pendingDependencies.push(depId);
+        }
+      }
+      if (pendingDependencies.length > 0 || failedDependencies.length > 0) {
+        throw new SuperAgentOrchestrationError(
+          'TASK_DEPENDENCIES_NOT_READY',
+          `Prerequisite tasks are not ready (pending: ${pendingDependencies.length}, failed/cancelled: ${failedDependencies.length})`,
+          {
+            pendingDependencies,
+            failedDependencies,
+          },
+        );
+      }
+    }
+
+    if (ownedPaths && ownedPaths.length > 0) {
+      const tasks = await loadAllTasks();
+      const targetWorkspace = normalizeWorkspaceRef(input.workspace);
+      for (const sibling of tasks) {
+        if (!this.isTaskWithinOwnerScope(sibling, baseContext)) {
+          continue;
+        }
+        if (normalizeWorkspaceRef(sibling.workspace) !== targetWorkspace) {
+          continue;
+        }
+        if (isTerminalTaskStatus(sibling.status) || sibling.metadata?.superseded === true) {
+          continue;
+        }
+        if (sibling.metadata?.agentRole === 'superagent') {
+          continue;
+        }
+        if (supersededTarget && sameTaskRefId(sibling.id, supersededTarget.id)) {
+          continue;
+        }
+        const siblingOwnedPaths = readNormalizedOwnedPaths(sibling.metadata?.ownedPaths);
+        if (!siblingOwnedPaths || siblingOwnedPaths.length === 0) {
+          continue;
+        }
+        const overlappingPaths = findOverlappingOwnedPaths(ownedPaths, siblingOwnedPaths);
+        if (overlappingPaths.length > 0) {
+          throw new SuperAgentOrchestrationError(
+            'WORKSPACE_PATH_CONFLICT',
+            `Workspace ownedPaths conflict with active sibling task ${sibling.id}: ${overlappingPaths.join(', ')}`,
+            {
+              conflictingTaskId: sibling.id,
+              overlappingPaths,
+              hint: 'Cancel/supersede the conflicting task first or assign disjoint ownedPaths.',
+            },
+          );
+        }
+      }
+    }
 
     const resolvedBinding = await this.resolveInheritedAuthBinding({
       parentTask,
@@ -154,6 +284,16 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     const executionContext = await this.resolveBoundExecutionContext(resolvedBinding, baseContext);
     this.options.contextRecorder?.(executionContext);
 
+    if (supersededTarget) {
+      await this.cancelTaskRun({
+        taskId: supersededTarget.id,
+        reason: `Superseded by replacement worker task (${input.title?.trim() || input.targetAgentId})`,
+        callerTaskId: effectiveParentTaskId,
+        callerRunId: input.parentRunId,
+        storeContext: baseContext,
+      });
+    }
+
     const parentBudget = readBudgetLimits(parentTask?.metadata?.budget);
     const inheritedBudget = clampInheritedBudget(parentBudget, input.budget);
     const disallowedTools = Array.from(new Set([
@@ -161,7 +301,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       ...SUPERAGENT_ORCHESTRATION_TOOL_NAMES,
     ]));
 
-    const prompt = this.buildWorkerPrompt(input.instruction, input.contextRefs);
+    const prompt = this.buildWorkerPrompt(input.instruction, input.contextRefs, ownedPaths);
     const background = input.waitForCompletion !== undefined
       ? !input.waitForCompletion
       : this.dispatchInBackground;
@@ -180,7 +320,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       agentId: input.targetAgentId,
       // Dispatched workers are always hard-locked to 'worker'.
       agentRole: 'worker',
-      parentTaskId: input.parentTaskId ?? parentTask?.id,
+      parentTaskId: effectiveParentTaskId,
       parentRunId: input.parentRunId,
       notifyAgentId,
       causalChain,
@@ -188,12 +328,28 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       metadata: {
         parentThreadId: input.parentThreadId,
         ...(input.contextRefs?.length ? { contextRefs: input.contextRefs } : {}),
+        ...(ownedPaths?.length ? { ownedPaths } : {}),
+        ...(dependsOnTaskIds?.length ? { dependsOnTaskIds } : {}),
+        ...(supersededTarget ? { supersedesTaskId: supersededTarget.id } : {}),
         ...(input.allowedTools?.length ? { allowedTools: input.allowedTools } : {}),
         disallowedTools,
         ...(input.model?.trim() ? { model: input.model.trim() } : {}),
         ...(inheritedBudget ? { budget: inheritedBudget } : {}),
       },
     }, executionContext);
+
+    if (supersededTarget) {
+      const latestOld = await this.tryLoadTask(supersededTarget.id, baseContext) ?? supersededTarget;
+      await this.store.saveTask({
+        ...latestOld,
+        metadata: {
+          ...(latestOld.metadata ?? {}),
+          superseded: true,
+          supersededByTaskId: created.task.id,
+        },
+        updatedAt: nowTimestamp(),
+      }, baseContext);
+    }
 
     return {
       taskId: created.task.id,
@@ -202,6 +358,9 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       status: created.run?.status ?? created.task.status,
       targetAgentId: input.targetAgentId,
       causalChain,
+      ...(ownedPaths?.length ? { ownedPaths } : {}),
+      ...(dependsOnTaskIds?.length ? { dependsOnTaskIds } : {}),
+      ...(supersededTarget ? { supersedesTaskId: supersededTarget.id } : {}),
     };
   }
 
@@ -300,12 +459,226 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     };
   }
 
+  public async listTasks(input: ListTasksHostInput): Promise<ListTasksResult> {
+    const context = this.requireStoreContext(input.storeContext as TContext | undefined, 'listTasks');
+    const statusFilter = input.status ?? 'all';
+    const limit = clampListTasksLimit(input.limit);
+    const parentTaskIdFilter = nonEmptyString(input.parentTaskId);
+
+    const [allTasks, allRuns, allEvidences, allReports] = await Promise.all([
+      this.store.listTasks({}, context),
+      this.store.listRuns({}, context),
+      typeof this.store.listEvidence === 'function' ? this.store.listEvidence(context) : Promise.resolve([]),
+      typeof this.store.listReports === 'function' ? this.store.listReports(context) : Promise.resolve([]),
+    ]);
+
+    const latestRunByTask = new Map<string, RunRecordData>();
+    for (const run of allRuns) {
+      if (!run.task) {
+        continue;
+      }
+      const key = normalizeTaskRefId(run.task);
+      const existing = latestRunByTask.get(key);
+      if (
+        !existing
+        || run.createdAt > existing.createdAt
+        || (run.createdAt === existing.createdAt && run.id.localeCompare(existing.id) > 0)
+      ) {
+        latestRunByTask.set(key, run);
+      }
+    }
+
+    const evidenceCountByTask = new Map<string, number>();
+    for (const evidence of allEvidences) {
+      if (!evidence.task) {
+        continue;
+      }
+      const key = normalizeTaskRefId(evidence.task);
+      evidenceCountByTask.set(key, (evidenceCountByTask.get(key) ?? 0) + 1);
+    }
+
+    const reportCountByTask = new Map<string, number>();
+    for (const report of allReports) {
+      if (!report.task) {
+        continue;
+      }
+      const key = normalizeTaskRefId(report.task);
+      reportCountByTask.set(key, (reportCountByTask.get(key) ?? 0) + 1);
+    }
+
+    const filtered = allTasks
+      .filter((task) => this.isTaskWithinOwnerScope(task, context))
+      .filter((task) => {
+        if (parentTaskIdFilter) {
+          const taskParent = nonEmptyString(task.metadata?.parentTaskId);
+          if (!taskParent || !sameTaskRefId(taskParent, parentTaskIdFilter)) {
+            return false;
+          }
+        }
+        if (statusFilter === 'all') {
+          return true;
+        }
+        if (statusFilter === 'active') {
+          return !isTerminalTaskStatus(task.status);
+        }
+        if (statusFilter === 'running') {
+          const latestRun = latestRunByTask.get(normalizeTaskRefId(task.id));
+          return !isTerminalTaskStatus(task.status) && latestRun?.status === RunStatus.RUNNING;
+        }
+        if (statusFilter === 'completed') {
+          return task.status === TaskStatus.COMPLETED;
+        }
+        if (statusFilter === 'failed') {
+          return task.status === TaskStatus.FAILED;
+        }
+        return task.status === TaskStatus.CANCELLED;
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || b.id.localeCompare(a.id));
+
+    const total = filtered.length;
+    const page = filtered.slice(0, limit);
+    const items: SuperAgentTaskProgressItem[] = [];
+
+    for (const task of page) {
+      const canonicalKey = normalizeTaskRefId(task.id);
+      const latestRun = latestRunByTask.get(canonicalKey);
+      const outputSummary = latestRun
+        ? await this.extractRunOutputSummary(task, latestRun, context)
+        : undefined;
+      const meta = task.metadata ?? {};
+      const agentId = nonEmptyString(meta.agentId);
+      const agentRole: AgentRole | undefined = meta.agentRole === 'superagent' || meta.agentRole === 'worker'
+        ? meta.agentRole
+        : undefined;
+      const parentTaskId = nonEmptyString(meta.parentTaskId);
+      const ownedPaths = readStringArray(meta.ownedPaths);
+      const dependsOnTaskIds = readStringArray(meta.dependsOnTaskIds);
+      const supersededByTaskId = nonEmptyString(meta.supersededByTaskId);
+      const supersedesTaskId = nonEmptyString(meta.supersedesTaskId);
+
+      items.push({
+        taskId: task.id,
+        ...(task.title ? { title: task.title } : {}),
+        status: task.status,
+        ...(agentId ? { agentId } : {}),
+        ...(agentRole ? { agentRole } : {}),
+        ...(parentTaskId ? { parentTaskId } : {}),
+        ...(ownedPaths?.length ? { ownedPaths } : {}),
+        ...(dependsOnTaskIds?.length ? { dependsOnTaskIds } : {}),
+        ...(supersededByTaskId ? { supersededByTaskId } : {}),
+        ...(supersedesTaskId ? { supersedesTaskId } : {}),
+        ...(latestRun
+          ? {
+            latestRun: {
+              runId: latestRun.id,
+              status: latestRun.status,
+              ...(outputSummary ? { outputSummary } : {}),
+            },
+          }
+          : {}),
+        evidenceCount: evidenceCountByTask.get(canonicalKey) ?? 0,
+        reportCount: reportCountByTask.get(canonicalKey) ?? 0,
+        createdAt: task.createdAt,
+        updatedAt: task.updatedAt,
+      });
+    }
+
+    return {
+      tasks: items,
+      total,
+    };
+  }
+
+  public async cancelTaskRun(input: CancelTaskRunHostInput): Promise<CancelTaskRunResult> {
+    const context = this.requireStoreContext(input.storeContext as TContext | undefined, 'cancelTaskRun');
+    const taskId = nonEmptyString(input.taskId);
+    const reason = nonEmptyString(input.reason);
+    if (!taskId) {
+      throw new SuperAgentOrchestrationError('INVALID_ARGUMENT', 'taskId must be a non-empty string');
+    }
+    if (!reason) {
+      throw new SuperAgentOrchestrationError('INVALID_ARGUMENT', 'reason must be a non-empty string');
+    }
+    if (input.callerTaskId && sameTaskRefId(taskId, input.callerTaskId)) {
+      throw new SuperAgentOrchestrationError(
+        'SELF_CANCELLATION_FORBIDDEN',
+        'Cannot cancel the currently executing SuperAgent task',
+      );
+    }
+
+    const task = await this.tryLoadTask(taskId, context)
+      ?? (await this.store.listTasks({}, context)).find((candidate) => sameTaskRefId(candidate.id, taskId));
+    if (!task || !this.isTaskWithinOwnerScope(task, context)) {
+      throw new SuperAgentOrchestrationError(
+        'TASK_NOT_FOUND',
+        `Task not found in current owner scope: ${taskId}`,
+      );
+    }
+
+    const runs = await this.store.listRuns({ task: task.id }, context);
+    if (input.callerRunId && runs.some((run) => run.id === input.callerRunId)) {
+      throw new SuperAgentOrchestrationError(
+        'SELF_CANCELLATION_FORBIDDEN',
+        'Cannot cancel the currently executing SuperAgent run',
+      );
+    }
+
+    const cancelRunFn = this.options.cancelRun ?? cancelRun;
+    const cancelledRunIds: string[] = [];
+    for (const run of runs) {
+      if (['queued', 'running', 'waiting_input', 'waiting_runner'].includes(run.status)) {
+        await cancelRunFn({
+          store: this.store,
+          runId: run.id,
+          context,
+          resourceIri: (record) => record.id,
+        });
+        cancelledRunIds.push(run.id);
+      }
+    }
+
+    const previousStatus = task.status;
+    const alreadyTerminal = isTerminalTaskStatus(previousStatus);
+    const existingMeta = task.metadata ?? {};
+    const existingReason = nonEmptyString(existingMeta.cancelledReason);
+    const nextReason = existingReason ?? reason;
+    const nextSupersededByTaskId = nonEmptyString(input.supersededByTaskId)
+      ?? nonEmptyString(existingMeta.supersededByTaskId);
+    const nextStatus = alreadyTerminal ? previousStatus : TaskStatus.CANCELLED;
+
+    const updatedTask: TaskRecordData = {
+      ...task,
+      status: nextStatus,
+      metadata: {
+        ...existingMeta,
+        cancelledReason: nextReason,
+        superseded: true,
+        ...(nextSupersededByTaskId ? { supersededByTaskId: nextSupersededByTaskId } : {}),
+      },
+      updatedAt: nowTimestamp(),
+    };
+    await this.store.saveTask(updatedTask, context);
+
+    return {
+      taskId: updatedTask.id,
+      previousStatus,
+      taskStatus: updatedTask.status,
+      cancelledRunIds,
+      alreadyTerminal,
+      reason: nextReason,
+      superseded: true,
+      ...(nextSupersededByTaskId ? { supersededByTaskId: nextSupersededByTaskId } : {}),
+    };
+  }
+
   /**
    * Handle terminal `xpod/run.finished` events:
-   * 1. Auto-persist a durable Pod `Evidence` record (idempotently per `runId`) for
+   * 1. Suppress stale callbacks for cancelled/superseded tasks so obsolete
+   *    worker outputs never pollute Pod Evidence or wake SuperAgent.
+   * 2. Auto-persist a durable Pod `Evidence` record (idempotently per `runId`) for
    *    finished child Worker runs (`agentRole !== 'superagent'` with `parentTaskId`).
-   * 2. Run `prepareReverseWakeFromRunFinished` (CausalChain cycle & `maxHops` breaker).
-   * 3. Wake the target SuperAgent review Run with Worker run/evidence context.
+   * 3. Run `prepareReverseWakeFromRunFinished` (CausalChain cycle & `maxHops` breaker).
+   * 4. Wake the target SuperAgent review Run with Worker run/evidence context.
    *
    * Ordinary tasks without `parentTaskId` or `notifyAgentId` exit immediately with zero I/O.
    */
@@ -318,6 +691,22 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     }
 
     const sourceTask = event.taskId ? await this.tryLoadTask(event.taskId, context) : undefined;
+    if (
+      sourceTask?.status === TaskStatus.CANCELLED
+      || sourceTask?.metadata?.superseded === true
+      || (event.status === 'cancelled' && Boolean(sourceTask?.metadata?.supersededByTaskId))
+    ) {
+      this.logger.info(
+        `Suppressed reverse wake for superseded/cancelled task ${event.taskId ?? event.runId} (run ${event.runId})`,
+      );
+      return {
+        evidenceIds: [],
+        woken: false,
+        blocked: true,
+        errorCode: 'SUPERSEDED_OR_CANCELLED_TASK',
+      };
+    }
+
     const sourceRun = await this.tryLoadRun(event.runId, context);
     const effectiveRole = this.resolveFinishedRunRole(event, sourceTask, sourceRun);
 
@@ -480,12 +869,27 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     return 'worker';
   }
 
-  private buildWorkerPrompt(instruction: string, contextRefs?: string[]): string {
-    const trimmed = instruction.trim();
-    if (!contextRefs || contextRefs.length === 0) {
-      return trimmed;
+  private buildWorkerPrompt(instruction: string, contextRefs?: string[], ownedPaths?: string[]): string {
+    const sections = [instruction.trim()];
+    if (ownedPaths && ownedPaths.length > 0) {
+      sections.push(`Owned workspace paths:\n${ownedPaths.map((entry) => `- ${entry}`).join('\n')}`);
     }
-    return `${trimmed}\n\nContext references:\n${contextRefs.map((ref) => `- ${ref}`).join('\n')}`;
+    if (contextRefs && contextRefs.length > 0) {
+      sections.push(`Context references:\n${contextRefs.map((ref) => `- ${ref}`).join('\n')}`);
+    }
+    return sections.join('\n\n');
+  }
+
+  private isTaskWithinOwnerScope(task: TaskRecordData, context: TContext): boolean {
+    const auth = context.auth as { type?: unknown; webId?: unknown } | undefined;
+    const callerWebId = auth?.type === 'solid' && typeof auth.webId === 'string' && auth.webId.trim().length > 0
+      ? auth.webId.trim()
+      : undefined;
+    const taskWebId = nonEmptyString(task.authBinding?.webId);
+    if (callerWebId && taskWebId && callerWebId !== taskWebId) {
+      return false;
+    }
+    return true;
   }
 
   private requireStoreContext(context: TContext | undefined, operation: string): TContext {
@@ -846,4 +1250,56 @@ function parseJsonRecord(value: string | undefined): Record<string, unknown> | u
   } catch {
     return undefined;
   }
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeOptionalStringList(values: unknown): string[] | undefined {
+  if (!Array.isArray(values)) {
+    return undefined;
+  }
+  const normalized = values
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  return normalized.length > 0 ? Array.from(new Set(normalized)) : undefined;
+}
+
+function readStringArray(value: unknown): string[] | undefined {
+  return normalizeOptionalStringList(value);
+}
+
+function readNormalizedOwnedPaths(value: unknown): string[] | undefined {
+  const raw = readStringArray(value);
+  if (!raw) {
+    return undefined;
+  }
+  try {
+    return normalizeOwnedPaths(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeWorkspaceRef(workspace: string): string {
+  return workspace.trim().replace(/\/+$/u, '');
+}
+
+function isTerminalTaskStatus(status: string): boolean {
+  return status === TaskStatus.COMPLETED
+    || status === TaskStatus.FAILED
+    || status === TaskStatus.CANCELLED;
+}
+
+function clampListTasksLimit(limit: number | undefined): number {
+  if (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 1) {
+    return DEFAULT_LIST_TASKS_LIMIT;
+  }
+  return Math.min(Math.floor(limit), MAX_LIST_TASKS_LIMIT);
 }

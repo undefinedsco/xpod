@@ -40,8 +40,10 @@ import type { RunExecutionInput } from '../../../src/api/runs/RunExecutionBacken
 import { RunStatus } from '../../../src/api/runs/schema';
 import { SuperAgentHost } from '../../../src/api/runs/SuperAgentHost';
 import {
+  SUPERAGENT_CANCEL_TASK_RUN_TOOL,
   SUPERAGENT_DISPATCH_WORKER_TASK_TOOL,
   SUPERAGENT_GET_TASK_RUN_RESULT_TOOL,
+  SUPERAGENT_LIST_TASKS_TOOL,
   SUPERAGENT_SUBMIT_REVIEW_REPORT_TOOL,
 } from '../../../src/api/runs/SuperAgentTools';
 import {
@@ -761,10 +763,12 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
           SUPERAGENT_DISPATCH_WORKER_TASK_TOOL,
           SUPERAGENT_GET_TASK_RUN_RESULT_TOOL,
           SUPERAGENT_SUBMIT_REVIEW_REPORT_TOOL,
+          SUPERAGENT_LIST_TASKS_TOOL,
+          SUPERAGENT_CANCEL_TASK_RUN_TOOL,
         ]));
       }
 
-      // Verify Worker received SEC-2 scoped xpod_inv_v1 key (NEVER sk-) and NO SuperAgent dispatch tools!
+      // Verify Worker received SEC-2 scoped xpod_inv_v1 key (NEVER sk-) and NO SuperAgent orchestration tools!
       for (const wReq of workerRequests) {
         expect(wReq.authorization).toMatch(/^Bearer xpod_inv_v1\./);
         expect(wReq.authorization).not.toContain('sk-');
@@ -781,6 +785,8 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
         expect(wReq.toolNames).not.toContain(SUPERAGENT_DISPATCH_WORKER_TASK_TOOL);
         expect(wReq.toolNames).not.toContain(SUPERAGENT_GET_TASK_RUN_RESULT_TOOL);
         expect(wReq.toolNames).not.toContain(SUPERAGENT_SUBMIT_REVIEW_REPORT_TOOL);
+        expect(wReq.toolNames).not.toContain(SUPERAGENT_LIST_TASKS_TOOL);
+        expect(wReq.toolNames).not.toContain(SUPERAGENT_CANCEL_TASK_RUN_TOOL);
       }
 
       // Verify Worker file write was committed to the canonical workspace directory!
@@ -1386,6 +1392,8 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
         SUPERAGENT_DISPATCH_WORKER_TASK_TOOL,
         SUPERAGENT_GET_TASK_RUN_RESULT_TOOL,
         SUPERAGENT_SUBMIT_REVIEW_REPORT_TOOL,
+        SUPERAGENT_LIST_TASKS_TOOL,
+        SUPERAGENT_CANCEL_TASK_RUN_TOOL,
       ]));
       expect(sentTools).not.toContain('write');
       expect(sentTools).not.toContain('edit');

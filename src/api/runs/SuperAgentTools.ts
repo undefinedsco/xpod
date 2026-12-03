@@ -16,12 +16,47 @@ export type { AgentRole } from './AgentRuntimeTypes';
 export const SUPERAGENT_DISPATCH_WORKER_TASK_TOOL = 'dispatch_worker_task';
 export const SUPERAGENT_GET_TASK_RUN_RESULT_TOOL = 'get_task_run_result';
 export const SUPERAGENT_SUBMIT_REVIEW_REPORT_TOOL = 'submit_review_report';
+export const SUPERAGENT_LIST_TASKS_TOOL = 'list_tasks';
+export const SUPERAGENT_CANCEL_TASK_RUN_TOOL = 'cancel_task_run';
 
 export const SUPERAGENT_ORCHESTRATION_TOOL_NAMES = new Set<string>([
   SUPERAGENT_DISPATCH_WORKER_TASK_TOOL,
   SUPERAGENT_GET_TASK_RUN_RESULT_TOOL,
   SUPERAGENT_SUBMIT_REVIEW_REPORT_TOOL,
+  SUPERAGENT_LIST_TASKS_TOOL,
+  SUPERAGENT_CANCEL_TASK_RUN_TOOL,
 ]);
+
+export type SuperAgentOrchestrationErrorCode =
+  | 'WORKSPACE_PATH_CONFLICT'
+  | 'TASK_DEPENDENCIES_NOT_READY'
+  | 'SELF_CANCELLATION_FORBIDDEN'
+  | 'TASK_NOT_FOUND'
+  | 'INVALID_ARGUMENT';
+
+export interface SuperAgentOrchestrationErrorDetails {
+  conflictingTaskId?: string;
+  overlappingPaths?: string[];
+  hint?: string;
+  pendingDependencies?: string[];
+  failedDependencies?: string[];
+}
+
+export class SuperAgentOrchestrationError extends Error {
+  public readonly code: SuperAgentOrchestrationErrorCode;
+  public readonly details: SuperAgentOrchestrationErrorDetails;
+
+  public constructor(
+    code: SuperAgentOrchestrationErrorCode,
+    message: string,
+    details: SuperAgentOrchestrationErrorDetails = {},
+  ) {
+    super(message);
+    this.name = 'SuperAgentOrchestrationError';
+    this.code = code;
+    this.details = details;
+  }
+}
 
 export interface SuperAgentBudgetLimits {
   maxRuns?: number;
@@ -48,6 +83,12 @@ export interface DispatchWorkerTaskHostInput {
   targetAgentId: string;
   workspace: WorkspaceRef;
   contextRefs?: string[];
+  /** Relative workspace path boundaries owned by this worker (normalized, no traversal). */
+  ownedPaths?: string[];
+  /** Prerequisite task IDs that must already be completed before this worker can start. */
+  dependsOnTaskIds?: string[];
+  /** Existing task ID that this worker replaces; host cancels and marks it superseded first. */
+  supersedesTaskId?: string;
   allowedTools?: string[];
   disallowedTools?: string[];
   model?: string;
@@ -72,6 +113,72 @@ export interface DispatchWorkerTaskResult {
   status: string;
   targetAgentId: string;
   causalChain: CausalChain;
+  ownedPaths?: string[];
+  dependsOnTaskIds?: string[];
+  supersedesTaskId?: string;
+}
+
+export type SuperAgentListTasksStatusFilter =
+  | 'all'
+  | 'active'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface ListTasksHostInput {
+  parentTaskId?: string;
+  status?: SuperAgentListTasksStatusFilter;
+  limit?: number;
+  storeContext?: StoreContext;
+}
+
+export interface SuperAgentTaskProgressItem {
+  taskId: string;
+  title?: string;
+  status: string;
+  agentId?: string;
+  agentRole?: AgentRole;
+  parentTaskId?: string;
+  ownedPaths?: string[];
+  dependsOnTaskIds?: string[];
+  supersededByTaskId?: string;
+  supersedesTaskId?: string;
+  latestRun?: {
+    runId: string;
+    status: string;
+    outputSummary?: string;
+  };
+  evidenceCount: number;
+  reportCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ListTasksResult {
+  tasks: SuperAgentTaskProgressItem[];
+  total: number;
+}
+
+export interface CancelTaskRunHostInput {
+  taskId: string;
+  reason: string;
+  supersededByTaskId?: string;
+  /** Current caller identifiers used to forbid self-cancellation deadlock. */
+  callerRunId?: string;
+  callerTaskId?: string;
+  storeContext?: StoreContext;
+}
+
+export interface CancelTaskRunResult {
+  taskId: string;
+  previousStatus: string;
+  taskStatus: string;
+  cancelledRunIds: string[];
+  alreadyTerminal: boolean;
+  reason: string;
+  superseded: true;
+  supersededByTaskId?: string;
 }
 
 export interface GetTaskRunResultHostInput {
@@ -152,16 +259,167 @@ export interface SuperAgentToolHost {
   dispatchWorkerTask(input: DispatchWorkerTaskHostInput): Promise<DispatchWorkerTaskResult>;
   getTaskRunResult(input: GetTaskRunResultHostInput): Promise<TaskRunResultSnapshot>;
   submitReviewReport(input: SubmitReviewReportHostInput): Promise<SubmitReviewReportResult>;
+  listTasks(input: ListTasksHostInput): Promise<ListTasksResult>;
+  cancelTaskRun(input: CancelTaskRunHostInput): Promise<CancelTaskRunResult>;
 }
 
 export interface SuperAgentToolErrorPayload {
   ok: false;
   error: {
-    code: CausalChainErrorCode | 'INVALID_ARGUMENT' | 'ABORTED';
+    code: CausalChainErrorCode | SuperAgentOrchestrationErrorCode | 'ABORTED';
     message: string;
     nextAgentId?: string;
     causalChain?: CausalChain;
+    conflictingTaskId?: string;
+    overlappingPaths?: string[];
+    hint?: string;
+    pendingDependencies?: string[];
+    failedDependencies?: string[];
   };
+}
+
+export function normalizeTaskRefId(value: string): string {
+  const trimmed = value.trim();
+  const dataMarker = '/.data/task/';
+  const markerIndex = trimmed.indexOf(dataMarker);
+  if (markerIndex >= 0) {
+    return trimmed.slice(markerIndex + dataMarker.length);
+  }
+  return trimmed.replace(/^task\//, '');
+}
+
+export function sameTaskRefId(left: string | undefined, right: string | undefined): boolean {
+  if (!left || !right) {
+    return false;
+  }
+  return left === right || normalizeTaskRefId(left) === normalizeTaskRefId(right);
+}
+
+export function normalizeOwnedPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `ownedPaths entry must be a non-empty relative workspace path: ${JSON.stringify(raw)}`,
+    );
+  }
+  if (trimmed.includes('\\')) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `ownedPaths entry must use POSIX forward slashes and not backslashes: ${raw}`,
+    );
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `ownedPaths entry must be a relative workspace path, not a URI or drive path: ${raw}`,
+    );
+  }
+  if (trimmed.startsWith('/')) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `ownedPaths entry must be a relative workspace path, not an absolute path: ${raw}`,
+    );
+  }
+  if (/%(?:2e|2f|5c|25(?:2e|2f|5c))/i.test(trimmed)) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `ownedPaths entry must not contain percent-encoded path traversal or separators: ${raw}`,
+    );
+  }
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(trimmed);
+  } catch {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `ownedPaths entry contains malformed percent-encoding: ${raw}`,
+    );
+  }
+  if (
+    decoded.includes('\0')
+    || decoded.includes('\\')
+    || decoded.startsWith('/')
+    || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded)
+  ) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `ownedPaths entry must be a safe relative workspace path: ${raw}`,
+    );
+  }
+  for (const seg of decoded.replace(/\/+$/u, '').split('/')) {
+    if (seg === '.' || seg === '..') {
+      throw new SuperAgentOrchestrationError(
+        'INVALID_ARGUMENT',
+        `ownedPaths entry must not contain dot segments ("." or ".."): ${raw}`,
+      );
+    }
+  }
+
+  const withoutTrailingSlash = trimmed.replace(/\/+$/u, '');
+  const cleanSegments: string[] = [];
+  for (const segment of withoutTrailingSlash.split('/')) {
+    if (!segment) {
+      continue;
+    }
+    if (segment === '.' || segment === '..') {
+      throw new SuperAgentOrchestrationError(
+        'INVALID_ARGUMENT',
+        `ownedPaths entry must not contain dot segments ("." or ".."): ${raw}`,
+      );
+    }
+    cleanSegments.push(segment);
+  }
+  if (cleanSegments.length === 0) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      `ownedPaths entry must identify a concrete relative workspace path: ${raw}`,
+    );
+  }
+  return cleanSegments.join('/');
+}
+
+export function normalizeOwnedPaths(values: unknown): string[] | undefined {
+  if (values === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(values)) {
+    throw new SuperAgentOrchestrationError(
+      'INVALID_ARGUMENT',
+      'ownedPaths must be an array of relative workspace path strings',
+    );
+  }
+  if (values.length === 0) {
+    return undefined;
+  }
+  const normalized: string[] = [];
+  for (const item of values) {
+    if (typeof item !== 'string') {
+      throw new SuperAgentOrchestrationError(
+        'INVALID_ARGUMENT',
+        'ownedPaths entries must be strings',
+      );
+    }
+    normalized.push(normalizeOwnedPath(item));
+  }
+  return Array.from(new Set(normalized));
+}
+
+export function doOwnedPathsOverlap(pathA: string, pathB: string): boolean {
+  const a = normalizeOwnedPath(pathA);
+  const b = normalizeOwnedPath(pathB);
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+export function findOverlappingOwnedPaths(requestedPaths: string[], existingPaths: string[]): string[] {
+  const overlapping: string[] = [];
+  for (const requested of requestedPaths) {
+    if (existingPaths.some((existing) => doOwnedPathsOverlap(requested, existing))) {
+      overlapping.push(requested);
+    }
+  }
+  return Array.from(new Set(overlapping));
 }
 
 export function mapReviewVerdictToReportOutcome(verdict: ReviewReportVerdict): ReportOutcomeValue {
@@ -222,7 +480,15 @@ function jsonToolResult<T>(payload: T): { content: Array<{ type: 'text'; text: s
 function structuredToolError(
   code: SuperAgentToolErrorPayload['error']['code'],
   message: string,
-  extra: { nextAgentId?: string; causalChain?: CausalChain } = {},
+  extra: {
+    nextAgentId?: string;
+    causalChain?: CausalChain;
+    conflictingTaskId?: string;
+    overlappingPaths?: string[];
+    hint?: string;
+    pendingDependencies?: string[];
+    failedDependencies?: string[];
+  } = {},
 ) {
   const payload: SuperAgentToolErrorPayload = {
     ok: false,
@@ -231,10 +497,26 @@ function structuredToolError(
       message,
       ...(extra.nextAgentId ? { nextAgentId: extra.nextAgentId } : {}),
       ...(extra.causalChain ? { causalChain: extra.causalChain } : {}),
+      ...(extra.conflictingTaskId ? { conflictingTaskId: extra.conflictingTaskId } : {}),
+      ...(extra.overlappingPaths ? { overlappingPaths: extra.overlappingPaths } : {}),
+      ...(extra.hint ? { hint: extra.hint } : {}),
+      ...(extra.pendingDependencies ? { pendingDependencies: extra.pendingDependencies } : {}),
+      ...(extra.failedDependencies ? { failedDependencies: extra.failedDependencies } : {}),
     },
   };
   return jsonToolResult(payload);
 }
+
+const VALID_LIST_TASKS_STATUSES = new Set<SuperAgentListTasksStatusFilter>([
+  'all',
+  'active',
+  'running',
+  'completed',
+  'failed',
+  'cancelled',
+]);
+export const DEFAULT_LIST_TASKS_LIMIT = 20;
+export const MAX_LIST_TASKS_LIMIT = 50;
 
 /**
  * Create Pi ToolDefinitions for SuperAgent orchestration.
@@ -243,8 +525,8 @@ function structuredToolError(
  * - Only `role === 'superagent'` receives orchestration tools.
  * - `role === 'worker'` (default) ALWAYS receives `[]`.
  * - `dispatch_worker_task` enforces fail-closed causal-chain hop & cycle checks
- *   at the tool boundary before calling the host, and strips dispatch tools
- *   from any dispatched worker.
+ *   at the tool boundary before calling the host, and strips all orchestration
+ *   tools from any dispatched worker.
  */
 export function createSuperAgentCustomTools(
   host: SuperAgentToolHost,
@@ -259,7 +541,8 @@ export function createSuperAgentCustomTools(
     label: 'Dispatch worker task',
     description:
       'Create and dispatch an isolated worker Task/Run for a single well-scoped unit of work. ' +
-      'Propagates the non-washable causal chain and inherited budget ceiling. Workers never receive task dispatch tools.',
+      'Supports disjoint ownedPaths concurrency guards, dependsOnTaskIds scheduling, and supersedesTaskId replacement. ' +
+      'Propagates the non-washable causal chain and inherited budget ceiling. Workers never receive orchestration tools.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -290,10 +573,25 @@ export function createSuperAgentCustomTools(
           items: { type: 'string', minLength: 1 },
           description: 'Minimal list of Pod/file URIs or Spec references needed by the worker.',
         },
+        ownedPaths: {
+          type: 'array',
+          items: { type: 'string', minLength: 1 },
+          description: 'Optional relative workspace paths owned by this worker (for example ["modules/a.md"] or ["src/auth/"]). Checked for overlap against active sibling workers in the same workspace.',
+        },
+        dependsOnTaskIds: {
+          type: 'array',
+          items: { type: 'string', minLength: 1 },
+          description: 'Optional prerequisite Task IDs that must already be completed before dispatching this worker.',
+        },
+        supersedesTaskId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Optional existing Task ID replaced by this worker. The host cancels and marks the superseded task first, then links supersededByTaskId.',
+        },
         allowedTools: {
           type: 'array',
           items: { type: 'string', minLength: 1 },
-          description: 'Optional minimal tool allowlist for the worker (dispatch tools are always excluded).',
+          description: 'Optional minimal tool allowlist for the worker (orchestration tools are always excluded).',
         },
         disallowedTools: {
           type: 'array',
@@ -337,6 +635,9 @@ export function createSuperAgentCustomTools(
         targetAgentId?: string;
         workspace?: string;
         contextRefs?: string[];
+        ownedPaths?: unknown;
+        dependsOnTaskIds?: string[];
+        supersedesTaskId?: string;
         allowedTools?: string[];
         disallowedTools?: string[];
         model?: string;
@@ -353,6 +654,27 @@ export function createSuperAgentCustomTools(
       const workspace = params.workspace?.trim() || ctx.workspace;
       if (!isWorkspaceRef(workspace)) {
         return structuredToolError('INVALID_ARGUMENT', `Invalid workspace reference: ${String(workspace)}`);
+      }
+
+      let ownedPaths: string[] | undefined;
+      try {
+        ownedPaths = normalizeOwnedPaths(params.ownedPaths);
+      } catch (error) {
+        if (error instanceof SuperAgentOrchestrationError) {
+          return structuredToolError(error.code, error.message, error.details);
+        }
+        throw error;
+      }
+
+      const dependsOnTaskIds = normalizeStringList(params.dependsOnTaskIds);
+      const supersedesTaskId = typeof params.supersedesTaskId === 'string' && params.supersedesTaskId.trim().length > 0
+        ? params.supersedesTaskId.trim()
+        : undefined;
+      if (supersedesTaskId && ctx.taskId && sameTaskRefId(supersedesTaskId, ctx.taskId)) {
+        return structuredToolError(
+          'SELF_CANCELLATION_FORBIDDEN',
+          'Cannot supersede or cancel the currently executing SuperAgent task',
+        );
       }
 
       const targetAgentId = params.targetAgentId?.trim() || 'worker';
@@ -378,7 +700,7 @@ export function createSuperAgentCustomTools(
       );
       const sanitizedDisallowed = Array.from(new Set([
         ...(normalizeStringList(params.disallowedTools) ?? []),
-        SUPERAGENT_DISPATCH_WORKER_TASK_TOOL,
+        ...SUPERAGENT_ORCHESTRATION_TOOL_NAMES,
       ]));
 
       const inheritedBudget = clampInheritedBudget(ctx.budget, params.budget);
@@ -390,6 +712,9 @@ export function createSuperAgentCustomTools(
           targetAgentId,
           workspace,
           contextRefs: normalizeStringList(params.contextRefs),
+          ...(ownedPaths ? { ownedPaths } : {}),
+          ...(dependsOnTaskIds ? { dependsOnTaskIds } : {}),
+          ...(supersedesTaskId ? { supersedesTaskId } : {}),
           allowedTools: sanitizedAllowed && sanitizedAllowed.length > 0 ? sanitizedAllowed : undefined,
           disallowedTools: sanitizedDisallowed,
           model: params.model?.trim() || undefined,
@@ -410,6 +735,9 @@ export function createSuperAgentCustomTools(
             nextAgentId: error.nextAgentId ?? targetAgentId,
             causalChain: nextCausalChain,
           });
+        }
+        if (error instanceof SuperAgentOrchestrationError) {
+          return structuredToolError(error.code, error.message, error.details);
         }
         throw error;
       }
@@ -559,7 +887,147 @@ export function createSuperAgentCustomTools(
     },
   };
 
-  return [dispatchWorkerTaskTool, getTaskRunResultTool, submitReviewReportTool];
+  const listTasksTool: PiCustomToolDefinition = {
+    name: SUPERAGENT_LIST_TASKS_TOOL,
+    label: 'List tasks',
+    description:
+      'Read-only progress ledger of tasks in the current owner scope, returning task status, ownedPaths, dependencies, supersession links, latest run summary, and evidence/report counts.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        parentTaskId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Optional parent Task resource identifier to filter child tasks.',
+        },
+        status: {
+          type: 'string',
+          enum: ['all', 'active', 'running', 'completed', 'failed', 'cancelled'],
+          description: 'Optional status filter. Defaults to "all".',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_LIST_TASKS_LIMIT,
+          description: `Maximum number of tasks to return (default ${DEFAULT_LIST_TASKS_LIMIT}, max ${MAX_LIST_TASKS_LIMIT}).`,
+        },
+      },
+    } as unknown as PiCustomToolDefinition['parameters'],
+    execute: async (_toolCallId, rawParams, signal) => {
+      if (signal?.aborted) {
+        return structuredToolError('ABORTED', 'Run aborted before listing tasks');
+      }
+      const params = (rawParams ?? {}) as {
+        parentTaskId?: string;
+        status?: SuperAgentListTasksStatusFilter;
+        limit?: number;
+      };
+      const status = params.status ?? 'all';
+      if (!VALID_LIST_TASKS_STATUSES.has(status)) {
+        return structuredToolError(
+          'INVALID_ARGUMENT',
+          'status must be one of "all", "active", "running", "completed", "failed", or "cancelled"',
+        );
+      }
+      let limit = DEFAULT_LIST_TASKS_LIMIT;
+      if (params.limit !== undefined) {
+        if (typeof params.limit !== 'number' || !Number.isFinite(params.limit) || params.limit < 1) {
+          return structuredToolError('INVALID_ARGUMENT', 'limit must be a positive integer');
+        }
+        limit = Math.min(Math.floor(params.limit), MAX_LIST_TASKS_LIMIT);
+      }
+      const result = await host.listTasks({
+        parentTaskId: typeof params.parentTaskId === 'string' && params.parentTaskId.trim().length > 0
+          ? params.parentTaskId.trim()
+          : undefined,
+        status,
+        limit,
+        storeContext: ctx.storeContext,
+      });
+      return jsonToolResult({ ok: true as const, ...result });
+    },
+  };
+
+  const cancelTaskRunTool: PiCustomToolDefinition = {
+    name: SUPERAGENT_CANCEL_TASK_RUN_TOOL,
+    label: 'Cancel task run',
+    description:
+      'Cancel an in-flight or waiting worker task/run and mark it superseded when requirements change or are corrected. ' +
+      'Idempotent on already terminal tasks. Never cancels the currently executing SuperAgent task/run.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['taskId', 'reason'],
+      properties: {
+        taskId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Target Task resource identifier to cancel and mark superseded.',
+        },
+        reason: {
+          type: 'string',
+          minLength: 1,
+          description: 'Concise factual reason why this task is being cancelled or superseded.',
+        },
+        supersededByTaskId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Optional replacement Task resource identifier that supersedes this task.',
+        },
+      },
+    } as unknown as PiCustomToolDefinition['parameters'],
+    execute: async (_toolCallId, rawParams, signal) => {
+      if (signal?.aborted) {
+        return structuredToolError('ABORTED', 'Run aborted before cancelling task run');
+      }
+      const params = (rawParams ?? {}) as {
+        taskId?: string;
+        reason?: string;
+        supersededByTaskId?: string;
+      };
+      const taskId = typeof params.taskId === 'string' ? params.taskId.trim() : '';
+      const reason = typeof params.reason === 'string' ? params.reason.trim() : '';
+      if (!taskId) {
+        return structuredToolError('INVALID_ARGUMENT', 'taskId must be a non-empty string');
+      }
+      if (!reason) {
+        return structuredToolError('INVALID_ARGUMENT', 'reason must be a non-empty string');
+      }
+      if (ctx.taskId && sameTaskRefId(taskId, ctx.taskId)) {
+        return structuredToolError(
+          'SELF_CANCELLATION_FORBIDDEN',
+          'Cannot cancel the currently executing SuperAgent task/run',
+        );
+      }
+      try {
+        const result = await host.cancelTaskRun({
+          taskId,
+          reason,
+          supersededByTaskId: typeof params.supersededByTaskId === 'string' && params.supersededByTaskId.trim().length > 0
+            ? params.supersededByTaskId.trim()
+            : undefined,
+          callerRunId: ctx.runId,
+          callerTaskId: ctx.taskId,
+          storeContext: ctx.storeContext,
+        });
+        return jsonToolResult({ ok: true as const, ...result });
+      } catch (error) {
+        if (error instanceof SuperAgentOrchestrationError) {
+          return structuredToolError(error.code, error.message, error.details);
+        }
+        throw error;
+      }
+    },
+  };
+
+  return [
+    dispatchWorkerTaskTool,
+    getTaskRunResultTool,
+    submitReviewReportTool,
+    listTasksTool,
+    cancelTaskRunTool,
+  ];
 }
 
 /**

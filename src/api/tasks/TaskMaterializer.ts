@@ -193,13 +193,7 @@ export class TaskMaterializer<TContext = StoreContext> {
           causalChain,
           context: executionContext,
         });
-        if (task.triggerKind === TaskTriggerKind.ONCE && !this.isWaitingStatus(run.status)) {
-          task.status = run.status === RunStatus.COMPLETED ? TaskStatus.COMPLETED : TaskStatus.FAILED;
-          task.updatedAt = nowTimestamp();
-          if (this.hasSaveTask(this.store)) {
-            await this.store.saveTask(task, context);
-          }
-        }
+        await this.syncTerminalOnceTask(task, run, context);
         await emitSafely({ outputSummary }, isolateFinishedErrors);
         return { task, run, assistant };
       };
@@ -210,6 +204,7 @@ export class TaskMaterializer<TContext = StoreContext> {
             if (!isTerminalRunStatus(run.status)) {
               await this.finishRun(run, RunStatus.FAILED, executionContext, String(error));
             }
+            await this.syncTerminalOnceTask(task, run, context);
           } catch (persistenceError) {
             getLoggerFor(this).error(`Unable to persist background Run failure: ${String(persistenceError)}`);
           }
@@ -290,13 +285,7 @@ export class TaskMaterializer<TContext = StoreContext> {
     if (latestRun.task && this.hasLoadTask(this.store)) {
       try {
         task = await this.store.loadTask(latestRun.task, context);
-        if (task.triggerKind === TaskTriggerKind.ONCE) {
-          task.status = latestRun.status === RunStatus.COMPLETED ? TaskStatus.COMPLETED : TaskStatus.FAILED;
-          task.updatedAt = nowTimestamp();
-          if (this.hasSaveTask(this.store)) {
-            await this.store.saveTask(task, context);
-          }
-        }
+        task = await this.syncTerminalOnceTask(task, latestRun, context);
       } catch {
         task = undefined;
       }
@@ -308,7 +297,9 @@ export class TaskMaterializer<TContext = StoreContext> {
         thread: latestRun.thread,
         workspace: latestRun.workspace,
         runner: latestRun.runner,
-        status: latestRun.status === RunStatus.COMPLETED ? TaskStatus.COMPLETED : TaskStatus.FAILED,
+        status: latestRun.status === RunStatus.COMPLETED
+          ? TaskStatus.COMPLETED
+          : (latestRun.status === RunStatus.CANCELLED ? TaskStatus.CANCELLED : TaskStatus.FAILED),
         triggerKind: TaskTriggerKind.ONCE,
         createdAt: latestRun.createdAt,
         updatedAt: latestRun.updatedAt,
@@ -318,6 +309,50 @@ export class TaskMaterializer<TContext = StoreContext> {
       error: latestRun.error,
       context,
     });
+  }
+
+  /**
+   * Persist terminal ONCE task status without clobbering concurrent cancellation
+   * or supersession metadata written by control-plane actions (`cancel_task_run`).
+   */
+  private async syncTerminalOnceTask(
+    task: TaskRecordData,
+    run: RunRecordData,
+    context: TContext,
+  ): Promise<TaskRecordData> {
+    if (task.triggerKind !== TaskTriggerKind.ONCE || this.isWaitingStatus(run.status)) {
+      return task;
+    }
+    let current = task;
+    if (this.hasLoadTask(this.store)) {
+      try {
+        current = await this.store.loadTask(task.id, context);
+      } catch {
+        current = task;
+      }
+    }
+    let nextStatus: TaskRecordData['status'];
+    if (
+      current.status === TaskStatus.COMPLETED
+      || current.status === TaskStatus.FAILED
+      || current.status === TaskStatus.CANCELLED
+    ) {
+      nextStatus = current.status;
+    } else if (current.metadata?.superseded === true || run.status === RunStatus.CANCELLED) {
+      nextStatus = TaskStatus.CANCELLED;
+    } else {
+      nextStatus = run.status === RunStatus.COMPLETED ? TaskStatus.COMPLETED : TaskStatus.FAILED;
+    }
+    const updated: TaskRecordData = {
+      ...current,
+      status: nextStatus,
+      updatedAt: nowTimestamp(),
+    };
+    if (this.hasSaveTask(this.store)) {
+      await this.store.saveTask(updated, context);
+    }
+    Object.assign(task, updated);
+    return updated;
   }
 
   private async executeRun(input: {

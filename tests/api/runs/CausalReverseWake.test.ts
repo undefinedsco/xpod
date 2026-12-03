@@ -542,6 +542,17 @@ describe('Causal reverse wake & xpod/run.finished anti-loop circuit breaker', ()
           nextAction: input.nextAction,
         };
       },
+      listTasks: async () => ({ tasks: [], total: 0 }),
+      cancelTaskRun: async (input) => ({
+        taskId: input.taskId,
+        previousStatus: 'active',
+        taskStatus: 'cancelled',
+        cancelledRunIds: [],
+        alreadyTerminal: false,
+        reason: input.reason,
+        superseded: true,
+        supersededByTaskId: input.supersededByTaskId,
+      }),
     };
 
     const reverseWake = createRunFinishedReverseWakeHandler<StoreContext>({
