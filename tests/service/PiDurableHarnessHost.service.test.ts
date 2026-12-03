@@ -375,10 +375,14 @@ describe('PiDurableHarnessHost', () => {
     let ownerErr = '';
     owner.stdout.on('data', (chunk) => { ownerOut += String(chunk); });
     owner.stderr.on('data', (chunk) => { ownerErr += String(chunk); });
-    const exited = new Promise<number | null>((resolve) => owner.on('exit', (code) => resolve(code)));
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      owner.once('close', (code, signal) => resolve({ code, signal }));
+    });
     try {
       await waitFor(async () => ownerOut.includes('GUARD-HELD'), 30_000);
       expect(ownerOut).toContain(`GUARD-HELD ${PI_DURABLE_GUARD_FILE}`);
+      expect(owner.exitCode).toBeNull();
+      expect(owner.signalCode).toBeNull();
 
       // The live owner blocks writer mode in this process: no timeout, no PID
       // probe. The viewer reports the owner's advertised PID for display only.
@@ -399,13 +403,14 @@ describe('PiDurableHarnessHost', () => {
       }
 
       // Kill the owner outright: the OS drops its lock, so a new writer takes over.
-      owner.kill('SIGKILL');
-      expect(await exited).toBeNull();
+      expect(owner.kill('SIGKILL')).toBe(true);
+      expect(await exited).toEqual({ code: null, signal: 'SIGKILL' });
       const takeover = await openHost(dir, models);
       expect(takeover.mode).toBe('writer');
       await takeover.host.close();
     } finally {
       owner.kill('SIGKILL');
+      await exited;
       if (ownerErr.trim()) {
         expect(ownerErr).not.toContain('GUARD-HELD');
       }
@@ -1045,10 +1050,15 @@ if (opened.mode !== 'writer') {
   console.error('child failed to become the writer');
   process.exit(11);
 }
-// Announce once the guard is actually held, then keep the process alive until
-// the parent kills it: no cleanup, no release, no close.
+// Keep the host reachable, like the installed device's close callback does.
+// Otherwise Bun can collect its SQLite guard while an empty interval keeps
+// the child process alive. Force collection before announcing ownership.
+const host = opened.host;
+setInterval(() => {
+  if (!host.isWriter) throw new Error('fixture lost its writer');
+}, 1000);
+Bun.gc(true);
 console.log('GUARD-HELD ' + PI_DURABLE_GUARD_FILE);
-setInterval(() => undefined, 1000);
 `;
 
 const CRASH_CHILD_SCRIPT = `
