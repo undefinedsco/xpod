@@ -12,7 +12,7 @@ import type {
   Usage as PiUsage,
 } from '@earendil-works/pi-ai';
 
-import { isQuotaExhaustedProviderCode } from '../../../util/provider-quota-codes';
+import { isQuotaExhaustedProviderCode, selectProviderErrorCode } from '../../../util/provider-quota-codes';
 import { GatewayProtocolError } from '../errors';
 import { streamWithLiveness } from '../StreamLiveness';
 import {
@@ -385,7 +385,7 @@ export class PiCompatibleChatRuntimeAdapter extends BaseProviderRuntimeAdapter {
     const error = isRecord(payload.error) ? payload.error : {};
     const errorCode = stringValue(error.code);
     const errorType = stringValue(error.type);
-    const code = errorCode ?? errorType;
+    const code = selectProviderErrorCode(errorCode, errorType);
     const explicitStatus = explicitProviderStatus(error) ?? explicitProviderStatus(payload);
     // A known stable limit code carries its verified classification even when
     // the frame also repeats a hint status. Otherwise only an explicit numeric

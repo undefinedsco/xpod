@@ -8,6 +8,7 @@ import type {
   TranscriptContext,
 } from '@earendil-works/pi-ai';
 
+import { selectProviderErrorCode } from '../../../util/provider-quota-codes';
 import { GatewayProtocolError } from '../errors';
 import { streamWithLiveness } from '../StreamLiveness';
 import type { GatewayEvent, GatewayMessage, GatewayRequest } from '../types';
@@ -341,11 +342,14 @@ export class PiOpenAiResponsesRuntimeAdapter extends BaseProviderRuntimeAdapter 
           }
           if (type === 'response.failed' || type === 'response.error') {
             const error = objectField(objectField(event, 'response'), 'error');
-            failedProviderCode = stringField(error, 'code') ?? stringField(error, 'type');
+            failedProviderCode = selectProviderErrorCode(stringField(error, 'code'), stringField(error, 'type'));
             return;
           }
           if (type === 'error') {
-            failedProviderCode = stringField(event, 'code') ?? stringField(event, 'type');
+            const error = objectField(event, 'error');
+            failedProviderCode = selectProviderErrorCode(
+              stringField(event, 'code'), stringField(error, 'code'), stringField(error, 'type'),
+            );
             return;
           }
           if (type === 'response.completed' || type === 'response.incomplete') {

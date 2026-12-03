@@ -12,6 +12,8 @@ import { gatewayInvocationHeaders, type GatewayInvocationMetadata } from '../Inv
 import { GatewayProtocolError } from '../errors';
 import type { GatewayEvent, GatewayUsage } from '../types';
 import { PACKAGE_ROOT } from '../../../runtime/package-root';
+import { selectProviderErrorCode } from '../../../util/provider-quota-codes';
+import { readProviderRetryAfterHeader } from '../../../util/retry-after';
 import {
   DEFAULT_PROVIDER_HTTP_TIMEOUT_MS,
   PROVIDER_ERROR_BODY_LIMIT_BYTES,
@@ -284,7 +286,7 @@ export function piStatusError(provider: string, error: unknown): GatewayProtocol
 }
 
 export function piResponseError(provider: string, status: number, headers?: Headers, body?: string): GatewayProtocolError {
-  const retryAfter = headers?.get('retry-after') ?? headers?.get('Retry-After') ?? undefined;
+  const retryAfter = readProviderRetryAfterHeader(headers);
   return new GatewayProtocolError(`Provider request failed with status ${status}`, {
     code: 'provider_error',
     status,
@@ -618,10 +620,9 @@ export function piProviderErrorCode(body: string | undefined): string | undefine
     const error = value.error && typeof value.error === 'object'
       ? value.error as Record<string, unknown>
       : undefined;
-    const code = error?.code ?? error?.type ?? value.code ?? value.type;
-    return typeof code === 'string' && code.length <= 64 && /^[a-zA-Z0-9_.-]+$/u.test(code)
-      ? code
-      : undefined;
+    const codes = [error?.code, error?.type, value.code, value.type].map(code =>
+      typeof code === 'string' && code.length <= 64 && /^[a-zA-Z0-9_.-]+$/u.test(code) ? code : undefined);
+    return selectProviderErrorCode(...codes);
   } catch {
     return undefined;
   }

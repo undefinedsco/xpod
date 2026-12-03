@@ -177,6 +177,8 @@ describe('PiCompatibleChatRuntimeAdapter', () => {
   it.each([
     { code: 'insufficient_quota' },
     { type: 'GoUsageLimitError' },
+    { code: 'rate_limit_exceeded', type: 'GoUsageLimitError' },
+    { code: 'rate_limit_exceeded', type: 'usage_limit_reached' },
   ])('maps an exhausted account before pi normalizes the 429: %j', async(providerError) => {
     const fixture = fetchFixture(() => new Response(
       JSON.stringify({ error: { ...providerError, message: 'key sk-live-secret is over quota' } }),
@@ -427,9 +429,13 @@ describe('PiCompatibleChatRuntimeAdapter', () => {
     expect(fixture.calls()).toBe(1);
   });
 
-  it('accepts an explicit event: error frame carrying the same envelope', async() => {
+  it.each([
+    [{ code: 'insufficient_quota' }, 'quota_exhausted'],
+    [{ code: 'rate_limit_exceeded', type: 'GoUsageLimitError' }, 'quota_exhausted'],
+    [{ code: 'rate_limit_exceeded', type: 'rate_limit_error' }, 'rate_limited'],
+  ])('classifies an explicit event: error frame %j as %s', async(providerError, classification) => {
     const fixture = fetchFixture(() => new Response(sseStream([
-      'event: error\ndata: {"error":{"code":"insufficient_quota"}}\n\n',
+      `event: error\ndata: ${JSON.stringify({ error: providerError })}\n\n`,
     ]), { status: 200, headers: { 'content-type': 'text/event-stream' } }));
     const error = await rejection(execute(adapterFor(fixture), {
       request: request(),
@@ -439,8 +445,8 @@ describe('PiCompatibleChatRuntimeAdapter', () => {
     expect(error.status).toBe(502);
     expect(error.details).toMatchObject({
       providerStatusCode: 200,
-      classification: 'quota_exhausted',
-      providerErrorCode: 'insufficient_quota',
+      classification,
+      providerErrorCode: providerError.code,
     });
   });
 

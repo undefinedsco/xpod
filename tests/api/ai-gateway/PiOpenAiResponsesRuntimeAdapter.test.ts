@@ -72,6 +72,25 @@ function adapterWith(response: Response | (() => Response)) {
 }
 
 describe('Pi OpenAI Responses runtime adapter', () => {
+  it.each([
+    ['17001', '2', '18'],
+    ['17ms', '9', '9'],
+    ['999999999999999999999', '4', '4'],
+    ['0', undefined, '0'],
+  ])('normalizes Retry-After-Ms %s with Retry-After %s to %s without retrying',
+    async (milliseconds, standard, expected) => {
+      const headers = new Headers({ 'retry-after-ms': milliseconds });
+      if (standard !== undefined) headers.set('retry-after', standard);
+      const { adapter, captured } = adapterWith(new Response(null, { status: 429, headers }));
+
+      await expect(collect(adapter.execute({ request: userRequest(), apiKey: 'fixture-openai-key' })))
+        .rejects.toMatchObject({
+          status: 429,
+          details: { classification: 'rate_limited', retryAfter: expected },
+        });
+      expect(captured).toHaveLength(1);
+    });
+
   it('streams text and usage through the locked pi-ai Responses transport', async () => {
     const { adapter, captured } = adapterWith(new Response(jsonSse([
       { type: 'response.created', response: { id: 'resp_pi_text' } },
@@ -326,7 +345,10 @@ describe('Pi OpenAI Responses runtime adapter', () => {
     expect(captured).toHaveLength(1);
   });
 
-  it('fails a response.failed frame opaquely after forwarding ordinary text', async () => {
+  it.each([
+    ['invalid_request_error', 'invalid_api_key', 'upstream_unavailable'],
+    ['usage_limit_reached', 'rate_limit_exceeded', 'quota_exhausted'],
+  ])('classifies response.failed type %s after forwarding ordinary text', async (type, code, classification) => {
     const secret = 'sk-pi-failed-SENTINEL';
     const { adapter } = adapterWith(new Response(jsonSse([
       { type: 'response.created', response: { id: 'resp_pi_failed' } },
@@ -340,7 +362,7 @@ describe('Pi OpenAI Responses runtime adapter', () => {
         type: 'response.failed',
         response: {
           status: 'failed',
-          error: { type: 'invalid_request_error', code: 'invalid_api_key', message: `Incorrect API key: ${secret}` },
+          error: { type, code, message: `Private provider detail: ${secret}` },
         },
       },
     ]), { status: 200 }));
@@ -365,7 +387,7 @@ describe('Pi OpenAI Responses runtime adapter', () => {
     expect(failure).toMatchObject({
       code: 'provider_error',
       status: 502,
-      details: { classification: 'upstream_unavailable', providerStatusCode: 502 },
+      details: { classification, providerStatusCode: 502 },
     });
     expect(`${failure?.message}${failure?.stack ?? ''}`).not.toContain(secret);
     expect(JSON.stringify((failure as GatewayProtocolError).details)).not.toContain(secret);
@@ -536,6 +558,26 @@ describe('Pi OpenAI Responses trusted ChatGPT-plan policy', () => {
     apiKey: 'fixture-plan-access-token',
     serverPolicy: 'chatgpt-plan-responses' as const,
     ...overrides,
+  });
+
+  it('keeps a plan usage refusal terminal without inferring a reset from an undeclared body field', async () => {
+    const { adapter, captured } = planFixture(new Response(JSON.stringify({
+      error: {
+        code: 'subscription_sharing_usage_limit_exceeded',
+        resets_at: Math.ceil(Date.now() / 1000) + 120,
+      },
+    }), { status: 429 }));
+
+    const error = await collect(adapter.execute(planInput())).catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(GatewayProtocolError);
+    expect(error).toMatchObject({
+      status: 429,
+      details: {
+        provider: 'openai', providerStatusCode: 429, classification: 'quota_exhausted',
+      },
+    });
+    expect(error).not.toHaveProperty('details.retryAfter');
+    expect(captured).toHaveLength(1);
   });
 
   it.each([

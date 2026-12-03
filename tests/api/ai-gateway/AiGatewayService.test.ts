@@ -6,6 +6,7 @@ import type { EncryptedCredentialSecret } from '../../../src/api/ai-gateway/cred
 import { GatewayProtocolError } from '../../../src/api/ai-gateway/errors';
 import { createDefaultProviderRegistry } from '../../../src/api/ai-gateway/providers/ProviderRegistry';
 import { ProviderRuntimeRegistry } from '../../../src/api/ai-gateway/providers/ProviderRuntimeRegistry';
+import { piResponseError } from '../../../src/api/ai-gateway/providers/PiRuntimeSupport';
 import type { ProviderRuntimeExecuteInput } from '../../../src/api/ai-gateway/providers/ProviderRuntimeAdapter';
 import type { GatewayEvent } from '../../../src/api/ai-gateway/types';
 import { InMemorySessionAffinityStore } from '../../../src/api/ai-gateway/routing/InMemorySessionAffinityStore';
@@ -1862,13 +1863,13 @@ describe('AiGatewayService transient-failure endpoint scope', () => {
     details: { classification: 'rate_limited', retryAfter: '17' },
   });
 
-  const fixture = (rows: StoredGatewayCredential[]) => {
+  const fixture = (rows: StoredGatewayCredential[], failure = rateLimited) => {
     const attempted: string[] = [];
     const built = serviceWith(rows, undefined, {
       vaultOpen: vi.fn(async(_principal, credentialIri) => ({ apiKey: credentialIri.split('#')[1] })),
       execute: async function* (input: ProviderRuntimeExecuteInput) {
         attempted.push(input.apiKey);
-        if (input.apiKey === 'anchor') throw rateLimited();
+        if (input.apiKey === 'anchor') throw failure();
         yield { type: 'response.started' as const, id: 'resp_1' };
         yield { type: 'response.completed' as const, finishReason: 'stop' };
       },
@@ -1876,16 +1877,42 @@ describe('AiGatewayService transient-failure endpoint scope', () => {
     return { ...built, attempted };
   };
 
-  it('retries a transient 429 on a same offering and same effective endpoint peer', async() => {
-    const { service, attempted } = fixture([
+  it('applies the upstream wait to the original connection and retries on a same-scope peer', async() => {
+    const { service, attempted, store } = fixture([
       custom('anchor', 1, 'https://included.example/v1'),
       custom('peer', 2, 'https://included.example/v1'),
-    ]);
+    ], () => piResponseError('custom', 429, new Headers({
+      'retry-after-ms': '17001',
+      'retry-after': '60',
+    })));
     await expect(service.complete({
       auth: AUTH, protocol: 'chatCompletions',
       body: { model: 'custom/fixture-chat', messages: [{ role: 'user', content: 'hi' }] },
     })).resolves.toBeDefined();
     expect(attempted).toEqual(['anchor', 'peer']);
+    expect(store.recordFailure).toHaveBeenCalledTimes(1);
+    const [failure] = vi.mocked(store.recordFailure!).mock.calls[0];
+    expect(failure).toMatchObject({ credentialId: 'anchor', failureCode: 'rate_limited' });
+    expect(failure.rateLimitResetAt).toEqual(new Date(failure.occurredAt!.getTime() + 18_000));
+  });
+
+  it('keeps a quota refusal on the original credential despite a generic throttle code', async() => {
+    const { service, attempted } = fixture([
+      custom('anchor', 1, 'https://included.example/v1'),
+      custom('peer', 2, 'https://included.example/v1'),
+    ], () => piResponseError('custom', 429, new Headers({ 'retry-after-ms': '17001' }), JSON.stringify({
+      error: { code: 'rate_limit_exceeded', type: 'GoUsageLimitError' },
+    })));
+
+    await expect(service.complete({
+      auth: AUTH, protocol: 'chatCompletions',
+      body: { model: 'custom/fixture-chat', messages: [{ role: 'user', content: 'hi' }] },
+    })).rejects.toMatchObject({
+      code: 'provider_error',
+      status: 429,
+      details: { classification: 'quota_exhausted', retryAfter: '18' },
+    });
+    expect(attempted).toEqual(['anchor']);
   });
 
   it('preserves the original 429 when the only peer is the same offering on a different endpoint', async() => {

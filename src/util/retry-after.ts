@@ -26,6 +26,17 @@ export function retryAfterHeaderValue(value: unknown, now = Date.now()): string 
   return hint.deadline <= now ? '0' : new Date(hint.deadline).toUTCString();
 }
 
+/** Normalize an upstream retry header, rounding millisecond hints up to whole seconds. */
+export function readProviderRetryAfterHeader(headers: Headers | undefined): string | undefined {
+  const milliseconds = headers?.get('retry-after-ms')?.trim();
+  if (milliseconds && /^\d+(?:\.\d+)?$/u.test(milliseconds)) {
+    const seconds = Math.ceil(Number(milliseconds) / 1000);
+    const retryAfter = retryAfterHeaderValue(String(seconds));
+    if (retryAfter !== undefined) return retryAfter;
+  }
+  return retryAfterHeaderValue(headers?.get('retry-after'));
+}
+
 function readRetryAfter(value: unknown, now: number): RetryAfter | undefined {
   if (typeof value !== 'string') return undefined;
   const text = value.trim();

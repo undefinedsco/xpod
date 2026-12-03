@@ -135,6 +135,8 @@ macOS arm64 的 `.31` 私有实包也在 Bun 和 Node 验证了 `conversation_id
 
 OpenCode Go 的推理 429 通过 `Retry-After` 给出等待时间，正文中的 `GoUsageLimitError` 和 `metadata.limitName` 标识套餐耗尽及对应周期。额度查询接口另行通过 `resetsAt` 返回各周期的重置时间。当前 Pi 推理路径从失败正文提取错误类型，从响应头读取等待时间。V10 中已声明的正文重试时间字段仍待协议注册及实测。 [OpenCode Go 429 契约](https://github.com/anomalyco/opencode/pull/60284) · [OpenCode Go 额度接口](https://opencode.ai/docs/console/go/#usage)
 
+网关从结构化错误的 `code` 与 `type` 识别明确的额度耗尽标记。即使另一字段是通用限流码，回归仍确认请求停在原连接。有效的 `Retry-After-Ms` 以向上取整的标准秒数返回给调用方，并用于临时限流的冷却。OpenAI Codex 客户端在自身的用量错误协议读取 `resets_at`。Xpod 的 ChatGPT 计划使用公开 Responses 接入，额度耗尽码保留终止语义，重置时间仍采用实际收到的协议提示。[Codex 用量错误格式](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/api_bridge.rs) · [ChatGPT 计划错误说明](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery)
+
 桌面预览 `0.0.0-pi17-desktop-preview.1`（源码 `2ef29fb3`）使用 ZIP 内装的 API 与 CSS，在 Bun 和 Node 各跑过轮询与会话亲和、HTTP 日期冷却、套餐耗尽三组回环用例。临时限流前没有输出时接替一次，秒数与日期冷却到期均恢复该连接的轮询资格，已接替的会话仍沿新绑定发送。模拟 Go 套餐耗尽时返回原 429 与 `Retry-After`，仅发出一次上游请求。流式正文中断后保留已收到的内容，未重发。当前源码 `e1806740` 的 Gateway、Pi adapter 与流式活性 110 项测试通过。真实套餐连接与正式制品矩阵仍待验收。
 
 ### 已安装 API 的回合与同步验收

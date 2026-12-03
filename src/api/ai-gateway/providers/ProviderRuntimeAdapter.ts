@@ -1,4 +1,5 @@
-import { isQuotaExhaustedProviderCode } from '../../../util/provider-quota-codes';
+import { isQuotaExhaustedProviderCode, selectProviderErrorCode } from '../../../util/provider-quota-codes';
+import { readProviderRetryAfterHeader } from '../../../util/retry-after';
 import type { GatewayInvocationMetadata } from '../InvocationMetadata';
 import { GatewayProtocolError } from '../errors';
 import {
@@ -121,7 +122,7 @@ export abstract class BaseProviderRuntimeAdapter implements ProviderRuntimeAdapt
       ? (error as { status: number }).status
       : 502;
     const headers = (error as { headers?: Headers })?.headers;
-    const retryAfter = headers?.get('Retry-After') ?? headers?.get('retry-after') ?? undefined;
+    const retryAfter = readProviderRetryAfterHeader(headers);
     const body = typeof (error as { body?: unknown })?.body === 'string'
       ? redactSecret((error as { body: string }).body, secret)
       : undefined;
@@ -792,7 +793,7 @@ export function providerStreamError(
     details: {
       ...(provider ? { provider } : {}),
       providerStatusCode: status,
-      classification: classifyProviderStatus(status, stringField(error, 'code') ?? stringField(error, 'type')),
+      classification: classifyProviderStatus(status, selectProviderErrorCode(stringField(error, 'code'), stringField(error, 'type'))),
       providerErrorType: stringField(error, 'type') ?? stringField(payload, 'type'),
     },
   });
@@ -858,8 +859,7 @@ function redactSecret(value: string, secret: string): string {
 function providerErrorCode(body: string | undefined): string | undefined {
   if (!body) return undefined;
   try {
-    const value = JSON.parse(body);
-    return typeof value?.error?.code === 'string' ? value.error.code
-      : typeof value?.error?.type === 'string' ? value.error.type : undefined;
+    const error = objectField(JSON.parse(body), 'error');
+    return selectProviderErrorCode(stringField(error, 'code'), stringField(error, 'type'));
   } catch { return undefined; }
 }
