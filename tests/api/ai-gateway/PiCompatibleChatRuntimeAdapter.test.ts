@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { ChatCompletionsFrontend } from '../../../src/api/ai-gateway/protocol/ChatCompletionsFrontend';
 import { GatewayProtocolError } from '../../../src/api/ai-gateway/errors';
 import { PiCompatibleChatRuntimeAdapter } from '../../../src/api/ai-gateway/providers/PiCompatibleChatRuntimeAdapter';
 import type { GatewayEvent, GatewayRequest } from '../../../src/api/ai-gateway/types';
@@ -129,6 +130,29 @@ async function throughFailure(
 }
 
 describe('PiCompatibleChatRuntimeAdapter', () => {
+  it('preserves a strict response schema and supported image on the Chat wire request', async () => {
+    const fixture = fetchFixture(() => sseResponse([
+      { id: 'chatcmpl-json', choices: [{ index: 0, delta: { content: '{"label":"image"}' }, finish_reason: 'stop' }] },
+      '[DONE]',
+    ]));
+    const adapter = adapterFor(fixture, { supportsImages: true, preserveCompatibleMessageFields: true });
+    const format = { type: 'json_schema', json_schema: {
+      name: 'classification', strict: true,
+      schema: { type: 'object', properties: { label: { type: 'string' } }, required: ['label'], additionalProperties: false },
+    } };
+    const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,YWJj', detail: 'low' } };
+    const parsed = new ChatCompletionsFrontend().parseRequest({
+      model: 'linx-lite', messages: [{ role: 'user', content: [image] }], response_format: format,
+    });
+
+    expect(await execute(adapter, { request: parsed, apiKey: 'fixture-key' }))
+      .toContainEqual({ type: 'text.delta', text: '{"label":"image"}' });
+    expect(fixture.calls()).toBe(1);
+    expect(fixture.captured[0].body).toMatchObject({
+      response_format: format, messages: [{ role: 'user', content: [image] }],
+    });
+  });
+
   it('streams a synthetic text completion through the policy transport', async() => {
     const fixture = fetchFixture(() => sseResponse([
       { id: 'chatcmpl-text', choices: [{ index: 0, delta: { role: 'assistant', content: 'hel' } }] },

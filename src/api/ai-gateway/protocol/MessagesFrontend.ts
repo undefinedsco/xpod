@@ -27,7 +27,6 @@ const MESSAGES_NORMALIZED_KEYS = [
   'system',
   'messages',
   'tools',
-  'thinking',
   'stream',
   'max_tokens',
 ] as const;
@@ -48,9 +47,13 @@ export class MessagesFrontend implements GatewayProtocolFrontend {
 
   public parseRequest(body: unknown): GatewayRequest {
     const record = requireObject(body, 'Messages request');
-    const thinking = record.thinking && typeof record.thinking === 'object'
-      ? record.thinking as Record<string, unknown>
-      : undefined;
+    const thinking = record.thinking === undefined ? undefined : requireObject(record.thinking, 'Messages thinking');
+    if (thinking && (typeof thinking.type !== 'string'
+      || !['enabled', 'disabled', 'adaptive', 'between_tools'].includes(thinking.type))) {
+      throw new GatewayProtocolError('Unsupported Messages thinking mode', {
+        code: 'invalid_request', status: 400, details: { capability: 'thinking' },
+      });
+    }
 
     return {
       model: stringOrUndefined(record.model) ?? '',
@@ -61,7 +64,7 @@ export class MessagesFrontend implements GatewayProtocolFrontend {
       tools: Array.isArray(record.tools)
         ? record.tools.map(normalizeToolFromAnthropic).filter((tool) => tool !== undefined)
         : [],
-      reasoning: thinking
+      reasoning: thinking?.type === 'enabled'
         ? {
             effort: thinking.budget_tokens === undefined ? undefined : String(thinking.budget_tokens),
           }
@@ -114,10 +117,14 @@ function normalizeAnthropicMessage(message: unknown): GatewayMessage[] {
         },
       }];
     });
+    const signedContent = readSignedAssistantContent(content);
     messages.push({
       role: 'assistant',
       content: normalizedContent,
-      ...(toolCalls.length > 0 ? { protocolExtensions: { tool_calls: toolCalls } } : {}),
+      ...(toolCalls.length > 0 || signedContent ? { protocolExtensions: {
+        ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+        ...(signedContent ? { anthropic_signed_content: signedContent } : {}),
+      } } : {}),
     });
     return messages;
   }
@@ -149,6 +156,7 @@ function normalizeAnthropicMessage(message: unknown): GatewayMessage[] {
         role: 'tool',
         toolCallId: callId,
         content: normalizeContentParts(toolResult.content, 'anthropic'),
+        ...(typeof toolResult.is_error === 'boolean' ? { protocolExtensions: { is_error: toolResult.is_error } } : {}),
       });
     }
     flushOrdinaryContent();
@@ -159,6 +167,27 @@ function normalizeAnthropicMessage(message: unknown): GatewayMessage[] {
     messages.push({ role: role as GatewayMessage['role'], content: normalizedContent });
   }
   return messages;
+}
+
+function readSignedAssistantContent(content: unknown[]): Record<string, unknown>[] | undefined {
+  const hasSignedThinking = content.some(part => part && typeof part === 'object'
+    && ['thinking', 'redacted_thinking'].includes((part as { type?: string }).type ?? ''));
+  if (!hasSignedThinking) return undefined;
+
+  // Native signed blocks must go back unchanged and in their original order.
+  return content.map(part => {
+    const block = requireObject(part, 'Messages signed assistant block');
+    if (
+      (block.type === 'thinking' && typeof block.thinking === 'string' && typeof block.signature === 'string')
+      || (block.type === 'redacted_thinking' && typeof block.data === 'string')
+      || (block.type === 'text' && typeof block.text === 'string')
+      || (block.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string'
+        && block.input && typeof block.input === 'object' && !Array.isArray(block.input))
+    ) return block;
+    throw new GatewayProtocolError('Unsupported block in Messages signed assistant content', {
+      code: 'invalid_request', status: 400, details: { capability: 'signedThinking' },
+    });
+  });
 }
 
 function numberOrUndefined(value: unknown): number | undefined {

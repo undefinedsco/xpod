@@ -91,6 +91,26 @@ describe('Pi OpenAI Responses runtime adapter', () => {
       expect(captured).toHaveLength(1);
     });
 
+  it('preserves a strict text format and image on the Responses wire request', async () => {
+    const { adapter, captured } = adapterWith(new Response(jsonSse([
+      { type: 'response.created', response: { id: 'resp_json' } },
+      { type: 'response.completed', response: { id: 'resp_json', status: 'completed' } },
+    ]), { status: 200 }));
+    const format = {
+      type: 'json_schema', name: 'classification', strict: true,
+      schema: { type: 'object', properties: { label: { type: 'string' } }, required: ['label'], additionalProperties: false },
+    };
+    const image = { type: 'input_image', image_url: 'data:image/png;base64,YWJj', detail: 'low' };
+    const parsed = new ResponsesFrontend().parseRequest({
+      model: 'gpt-5', input: [{ role: 'user', content: [image] }], text: { format },
+    });
+
+    await expect(collect(adapter.execute({ request: parsed, apiKey: 'fixture-key' })))
+      .resolves.toContainEqual({ type: 'response.completed', finishReason: 'completed' });
+    expect(captured).toHaveLength(1);
+    expect(captured[0].body).toMatchObject({ text: { format }, input: [{ role: 'user', content: [image] }] });
+  });
+
   it('streams text and usage through the locked pi-ai Responses transport', async () => {
     const { adapter, captured } = adapterWith(new Response(jsonSse([
       { type: 'response.created', response: { id: 'resp_pi_text' } },

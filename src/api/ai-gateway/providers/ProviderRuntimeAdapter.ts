@@ -208,14 +208,25 @@ export function toAnthropicBody(request: GatewayRequest, options: { maxOutputTok
     messages: request.messages.map((message) => ({
       role: message.role === 'tool' ? 'user' : message.role,
       content: message.role === 'tool'
-        ? [{ type: 'tool_result', tool_use_id: message.toolCallId, content: contentToText(message.content) }]
-        : [
-            ...message.content.map(toAnthropicContentPart),
-            ...anthropicToolUseParts(message),
-          ],
+        ? [{
+            type: 'tool_result',
+            tool_use_id: message.toolCallId,
+            content: message.content.some(part => part.type === 'image')
+              ? message.content.map(toAnthropicContentPart)
+              : contentToText(message.content),
+            ...(typeof message.protocolExtensions?.is_error === 'boolean'
+              ? { is_error: message.protocolExtensions.is_error }
+              : {}),
+          }]
+        : Array.isArray(message.protocolExtensions?.anthropic_signed_content)
+          ? message.protocolExtensions.anthropic_signed_content
+          : [
+              ...message.content.map(toAnthropicContentPart),
+              ...anthropicToolUseParts(message),
+            ],
     })),
     ...(request.tools.length > 0 ? { tools: request.tools.map(toAnthropicTool) } : {}),
-    ...(request.reasoning?.effort
+    ...(request.protocolExtensions.anthropic?.thinking === undefined && request.reasoning?.effort
       ? {
           thinking: {
             type: 'enabled',

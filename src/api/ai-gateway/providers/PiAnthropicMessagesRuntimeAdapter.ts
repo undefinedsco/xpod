@@ -18,6 +18,7 @@ import {
   BaseProviderRuntimeAdapter,
   anthropicStreamErrorStatus,
   classifyProviderStatus,
+  objectField,
   providerStreamError,
   toAnthropicBody,
   type ProviderRuntimeAdapterOptions,
@@ -287,13 +288,14 @@ export class PiAnthropicMessagesRuntimeAdapter extends BaseProviderRuntimeAdapte
     baseUrl: string,
     body: Record<string, unknown>,
   ): PiAnthropicModel {
+    const thinkingType = objectField(body, 'thinking').type;
     return {
       id: request.model,
       name: request.model,
       api: 'anthropic-messages',
       provider: this.provider,
       baseUrl,
-      reasoning: Boolean(request.reasoning?.effort),
+      reasoning: Boolean(thinkingType && thinkingType !== 'disabled'),
       contextWindow: ANTHROPIC_CONTEXT_WINDOW,
       maxTokens: typeof body.max_tokens === 'number' ? body.max_tokens : this.maxOutputTokensDefault,
       input: ['text', 'image'],
@@ -345,12 +347,13 @@ export class PiAnthropicMessagesRuntimeAdapter extends BaseProviderRuntimeAdapte
       return { role: 'system', content: contentToText(message.content), timestamp: 0 };
     }
     if (message.role === 'tool') {
+      const content = piUserContent(message.content);
       return {
         role: 'toolResult',
         toolCallId: message.toolCallId ?? '',
         toolName: message.name ?? toolNames.get(message.toolCallId ?? '') ?? '',
-        content: [{ type: 'text', text: contentToText(message.content) }],
-        isError: false,
+        content: typeof content === 'string' ? [{ type: 'text', text: content }] : content,
+        isError: message.protocolExtensions?.is_error === true,
         timestamp: 0,
       };
     }

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { MessagesFrontend } from '../../../src/api/ai-gateway/protocol/MessagesFrontend';
 import { GatewayProtocolError } from '../../../src/api/ai-gateway/errors';
 import { AnthropicRuntimeAdapter } from '../../../src/api/ai-gateway/providers/AnthropicRuntimeAdapter';
 import { BailianRuntimeAdapter } from '../../../src/api/ai-gateway/providers/BailianRuntimeAdapter';
@@ -118,6 +119,93 @@ async function rejection(iterable: AsyncIterable<GatewayEvent>): Promise<unknown
 describe('Pi Anthropic Messages runtime adapter', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it.each([
+    { type: 'adaptive', display: 'omitted' },
+    { type: 'enabled', budget_tokens: 1024, display: 'omitted' },
+    { type: 'disabled' },
+    { type: 'between_tools' },
+  ])('preserves native Messages thinking $type and the structured response schema', async thinking => {
+    const fixture = fetchFixture(() => sseResponse(textStream('{"label":"image"}')));
+    const adapter = new AnthropicRuntimeAdapter({ transport: transportFor(fixture) });
+    const outputConfig = {
+      format: { type: 'json_schema',
+        schema: { type: 'object', properties: { label: { type: 'string' } }, required: ['label'], additionalProperties: false } },
+    };
+    const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'YWJj' } };
+    const parsed = new MessagesFrontend().parseRequest({
+      model: 'claude-sonnet-4-5-20250929', max_tokens: 2048, thinking, output_config: outputConfig,
+      messages: [{ role: 'user', content: [image] }],
+    });
+
+    expect(await collect(adapter.execute({ request: parsed, apiKey: 'fixture-key' })))
+      .toContainEqual({ type: 'text.delta', text: '{"label":"image"}' });
+    expect(fixture.captured).toHaveLength(1);
+    expect(fixture.captured[0].body).toMatchObject({
+      thinking, output_config: outputConfig, messages: [{ role: 'user', content: [image] }],
+    });
+  });
+
+  it('rejects an unknown Messages thinking mode at the public frontend', () => {
+    expect(() => new MessagesFrontend().parseRequest({
+      model: 'claude-sonnet-4-5-20250929', thinking: { type: 'unknown' },
+    })).toThrow('Unsupported Messages thinking mode');
+  });
+
+  it('preserves a Messages tool result image and error flag on the wire', async () => {
+    const fixture = fetchFixture(() => sseResponse(textStream('received')));
+    const adapter = new AnthropicRuntimeAdapter({ transport: transportFor(fixture) });
+    const toolResult = {
+      type: 'tool_result', tool_use_id: 'toolu_fixture', is_error: true,
+      content: [
+        { type: 'text', text: 'partial tool output' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'YWJj' } },
+      ],
+    };
+    const parsed = new MessagesFrontend().parseRequest({
+      model: 'claude-sonnet-4-5-20250929', max_tokens: 2048,
+      tools: [{ name: 'inspect', input_schema: { type: 'object' } }],
+      tool_choice: { type: 'auto' },
+      messages: [
+        { role: 'user', content: 'analyze' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_fixture', name: 'inspect', input: {} }] },
+        { role: 'user', content: [toolResult] },
+      ],
+    });
+
+    await collect(adapter.execute({ request: parsed, apiKey: 'fixture-key' }));
+    expect(fixture.captured).toHaveLength(1);
+    expect(fixture.captured[0].body).toMatchObject({ tool_choice: { type: 'auto' } });
+    expect(fixture.captured[0].body.messages).toEqual(expect.arrayContaining([
+      { role: 'user', content: [toolResult] },
+    ]));
+  });
+
+  it('preserves signed and redacted thinking blocks when continuing Messages after a tool call', async () => {
+    const fixture = fetchFixture(() => sseResponse(textStream('continued')));
+    const adapter = new AnthropicRuntimeAdapter({ transport: transportFor(fixture) });
+    const originalAssistant = {
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'fixture reasoning', signature: 'fixture-signature' },
+        { type: 'redacted_thinking', data: 'fixture-redacted-data' },
+        { type: 'text', text: 'I will inspect the attachment.' },
+        { type: 'tool_use', id: 'toolu_fixture', name: 'inspect', input: {} },
+      ],
+    };
+    const parsed = new MessagesFrontend().parseRequest({
+      model: 'claude-sonnet-4-5-20250929', max_tokens: 2048,
+      messages: [
+        { role: 'user', content: 'inspect it' },
+        originalAssistant,
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_fixture', content: 'done' }] },
+      ],
+    });
+
+    await collect(adapter.execute({ request: parsed, apiKey: 'fixture-key' }));
+    expect(fixture.captured).toHaveLength(1);
+    expect(fixture.captured[0].body.messages).toEqual(expect.arrayContaining([originalAssistant]));
   });
 
   it('streams Messages through pi at the exact approved endpoint and preserves the public wire contract', async() => {

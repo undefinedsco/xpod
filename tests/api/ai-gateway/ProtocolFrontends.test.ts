@@ -211,7 +211,9 @@ describe('AI Gateway protocol frontends', () => {
       name: 'read_file',
       inputSchema: { type: 'object', required: ['path'] },
     });
-    expect(request.protocolExtensions.anthropic).toEqual({ top_k: 5 });
+    expect(request.protocolExtensions.anthropic).toEqual({
+      top_k: 5, thinking: { type: 'enabled', budget_tokens: 4096 },
+    });
   });
 
   it('preserves mixed Anthropic user text and tool_result ordering', () => {
