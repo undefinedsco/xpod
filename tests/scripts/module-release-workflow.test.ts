@@ -154,8 +154,13 @@ describe('module release workflow', () => {
     expect(jobs.publish.if).toContain("inputs.mode == 'publish'");
     expect(jobs.publish.if).toContain("needs.check.result == 'success'");
     expect(jobs.publish.if).toContain("needs.api-build.result == 'success'");
-    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build']);
-    expect(jobs.publish.steps.map(step => step.run ?? '').join('\n')).toContain('bun scripts/module-release/publish-next.ts dist/module-release/*.tgz');
+    expect(jobs.publish.if).toContain("needs.pi-durable-check.result == 'success'");
+    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build', 'pi-durable-check']);
+    const steps = jobs.publish.steps.map(step => step.run ?? '');
+    const publish = steps.indexOf('bun scripts/module-release/publish-next.ts dist/module-release/*.tgz');
+    const requireAll = steps.findIndex(step => step.includes('check-pi-durable-set.ts "$PRODUCT_VERSION"'));
+    expect(requireAll).toBeGreaterThanOrEqual(0);
+    expect(publish).toBeGreaterThan(requireAll);
     expect(jobs.promote.if).toContain('inputs.promote');
   });
 
@@ -210,4 +215,66 @@ describe('module release workflow', () => {
     const payload = commands.indexOf('payload-pack.ts "$tarball"');
     expect(payload > commands.indexOf('check-package.ts "$tarball"') && payload < commands.indexOf('install-check.ts --cli dist/cli/cli.tgz')).toBe(true);
   });
+  it('checks the Pi Durable archive on every native target in either mode', () => {
+    expect(workflow.on.workflow_dispatch.inputs.module.options).toContain('pi-durable');
+    const targets = workflow.jobs['pi-durable-targets'];
+    const check = workflow.jobs['pi-durable-check'];
+    // The matrix is staging-only and native; publish mode is admitted, not rejected here.
+    expect(targets.steps[0].run).toContain('refs/heads/staging');
+    expect(targets.steps[0].run).not.toContain('test "$RELEASE_MODE" = check');
+    expect(targets.steps.at(-1).run).toContain('scripts/pi-durable/product-targets.ts');
+    expect(targets.outputs.matrix).toBe('${{ steps.targets.outputs.matrix }}');
+    expect(check.needs).toBe('pi-durable-targets');
+    expect(check['runs-on']).toBe('${{ matrix.runner }}');
+    expect(check.strategy.matrix).toBe('${{ fromJSON(needs.pi-durable-targets.outputs.matrix) }}');
+    const run = check.steps.find((step: { name?: string }) => step.name?.startsWith('Build, check and install')).run;
+    expect(run).toContain('--source-commit "$GITHUB_SHA"');
+    expect(run).toContain('check-package.ts "$archive"');
+    expect(run).toContain('verify-preview.ts "$archive"');
+    expect(run).toContain('node "$root/verify-node.mjs" "$archive"');
+    // Publish merges every target's checked archive by the module-wide download pattern.
+    const archiveUpload = workflow.jobs['pi-durable-check'].steps.find(
+      (step: { uses?: string; with?: { name?: string } }) => step.uses?.startsWith('actions/upload-artifact')
+        && step.with?.name?.startsWith('module-release-pi-durable-packages-'),
+    );
+    expect(archiveUpload.with.name).toBe(
+      'module-release-pi-durable-packages-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}',
+    );
+  });
+
+  it('re-installs the exact registry copies of API and Pi Durable on their native runners before promotion', () => {
+    const verify = workflow.jobs.verify;
+    const registryCopies = verify.steps.find(
+      (step: { uses?: string; with?: { name?: string } }) => step.uses?.startsWith('actions/upload-artifact')
+        && step.with?.name?.startsWith('module-release-registry-copies-'),
+    );
+    expect(registryCopies.if).toContain("inputs.module == 'api'");
+    expect(registryCopies.if).toContain("inputs.module == 'pi-durable'");
+    expect(registryCopies.with.name).toBe('module-release-registry-copies-${{ github.sha }}-${{ github.run_id }}');
+    expect(registryCopies.with.path).toBe('dist/registry/');
+
+    const install = workflow.jobs['pi-durable-registry-install'];
+    expect(install.needs).toContain('pi-durable-targets');
+    expect(install.needs).toContain('verify');
+    expect(install.if).toContain("inputs.module == 'pi-durable'");
+    expect(install.if).toContain("needs.pi-durable-targets.result == 'success'");
+    expect(install.if).toContain("needs.verify.result == 'success'");
+    expect(install.name).toBe('pi-durable-registry-install (${{ matrix.target }})');
+    expect(install['runs-on']).toBe('${{ matrix.runner }}');
+    expect(install.strategy.matrix).toBe('${{ fromJSON(needs.pi-durable-targets.outputs.matrix) }}');
+    expect(install.env.PRODUCT_TARGET).toBe('${{ matrix.target }}');
+    const run = install.steps.find((step: { name?: string }) => step.name === 'Install the exact registry release under Bun and Node').run;
+    // Matching native runner: the host must equal the target before either consumer runs.
+    expect(run).toContain('scripts/pi-durable/product-targets.ts "$PRODUCT_TARGET" --require-host');
+    expect(run).toContain('dist/registry/pi-durable-$PRODUCT_TARGET.tgz');
+    expect(run).toContain('bun --no-env-file scripts/pi-durable/verify-preview.ts "$archive" --version "$PRODUCT_VERSION" --registry');
+    expect(run).toContain('node reports/pi-durable-registry/verify-node.mjs "$archive" --version "$PRODUCT_VERSION" --registry');
+    expect(run.match(/--registry/gu)).toHaveLength(2);
+
+    const promote = workflow.jobs.promote;
+    expect(promote.needs).toContain('verify');
+    expect(promote.needs).toContain('pi-durable-registry-install');
+    expect(promote.if).toContain("inputs.module == 'pi-durable' && needs.pi-durable-registry-install.result == 'success'");
+  });
+
 });
