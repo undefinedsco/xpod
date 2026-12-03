@@ -933,6 +933,15 @@ export class ModelRouter {
       if (existing) {
         return existing;
       }
+      const bound = affinity && candidates.find(candidate => candidate.id === affinity.credentialId);
+      if (bound?.enabled && bound.quota?.status === 'exhausted' && credentialSupportsModel(bound, target.model)) {
+        // A later request in the same conversation must preserve the hard
+        // quota decision, even though the exhausted row is no longer eligible.
+        throw new GatewayProtocolError('The connection bound to this conversation has exhausted its quota', {
+          code: 'provider_error', status: 429,
+          details: { provider: target.providerId, model: target.model, classification: 'quota_exhausted' },
+        });
+      }
     }
 
     // An index job or an explicit pin is bound to a credential and must not
@@ -1330,6 +1339,12 @@ function sameModel(left: string, right: string): boolean {
   return modelIdentity(left).toLowerCase() === modelIdentity(right).toLowerCase();
 }
 
+export function resolvePublishedModelDescriptor(provider: ProviderDescriptor, modelId: string): ProviderModelDescriptor | undefined {
+  return provider.models.find(model => sameModel(model.id, modelId)
+    || (model.aliases ?? []).some(alias => sameModel(alias, modelId)))
+    ?? lookupModelsDevModelDescriptor(normalizeProviderId(provider.id), modelIdentity(modelId));
+}
+
 /**
  * One visible model as the OpenAI-shaped `/v1/models` entry.
  *
@@ -1343,10 +1358,7 @@ function modelProjection(
   modelId: string,
   displayName?: string,
 ): GatewayModelProjection {
-  const descriptor = provider.models.find((model) =>
-    sameModel(model.id, modelId)
-    || (model.aliases ?? []).some((alias) => sameModel(alias, modelId)))
-    ?? lookupModelsDevModelDescriptor(normalizeProviderId(provider.id), modelIdentity(modelId));
+  const descriptor = resolvePublishedModelDescriptor(provider, modelId);
   const name = displayName ?? catalogDisplayName(descriptor);
   return {
     id: modelIdentity(modelId),

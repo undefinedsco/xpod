@@ -34,7 +34,7 @@ import {
   unionGatewayModelLists,
   type CloudGatewayModelsClient,
 } from './CloudGatewayModelsClient';
-import type { GatewayCredentialCandidate, GatewayModelProjection, ModelRouter, ModelRouteResult } from './routing/ModelRouter';
+import { resolvePublishedModelDescriptor, type GatewayCredentialCandidate, type GatewayModelProjection, type ModelRouter, type ModelRouteResult } from './routing/ModelRouter';
 import { WorkloadAdmissionUnavailable, type WorkloadAdmission } from './routing/WorkloadAdmission';
 import { GATEWAY_CREDENTIAL_SELECTION_FIELDS } from './types';
 import type {
@@ -425,6 +425,7 @@ export class AiGatewayService {
         }),
       };
     }
+    assertRoutedModelCapabilities(request, route);
     request.model = route.model;
     return {
       protocol: input.protocol,
@@ -482,6 +483,7 @@ export class AiGatewayService {
         invocationMetadata: input.invocationMetadata,
       });
     }
+    assertRoutedModelCapabilities(request, route);
     request.model = route.model;
     const events: GatewayEvent[] = [];
     for await (const event of this.executeWithCredentialFailover({
@@ -1327,6 +1329,22 @@ function validateGatewayRequest(request: GatewayRequest, protocol: GatewayProtoc
       code: 'invalid_request',
       status: 400,
       details: { protocol, field: protocol === 'responses' ? 'input' : 'messages' },
+    });
+  }
+}
+
+function assertRoutedModelCapabilities(request: GatewayRequest, route: ModelRouteResult): void {
+  const { provider, model } = route;
+  const modelCapability = resolvePublishedModelDescriptor(provider, model)?.capabilities?.toolCalls;
+  if ((modelCapability ?? provider.capabilities.toolCalls) !== false) return;
+
+  const usesTools = request.tools.length > 0 || request.messages.some(message =>
+    message.role === 'tool' || (Array.isArray(message.protocolExtensions?.tool_calls) && message.protocolExtensions.tool_calls.length > 0),
+  );
+  if (usesTools) {
+    throw new GatewayProtocolError('The selected model does not support tools', {
+      code: 'invalid_request', status: 400,
+      details: { provider: provider.id, model, capability: 'toolCalls' },
     });
   }
 }

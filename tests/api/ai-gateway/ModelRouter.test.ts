@@ -2004,6 +2004,35 @@ describe('ModelRouter equal-priority rotation scope', () => {
     })).rejects.toBe(failure);
   });
 
+  it('keeps a quota-exhausted conversation bound until its connection recovers', async () => {
+    let exhausted = true;
+    const affinityStore = new InMemorySessionAffinityStore({ secret: AFFINITY_SECRET });
+    const router = new ModelRouter({
+      registry: createDefaultProviderRegistry(),
+      affinityStore,
+      credentials: async () => [
+        credential({ id: 'first', provider: 'openai', models: ['gpt-5'], priority: 1,
+          quota: { status: exhausted ? 'exhausted' : 'available' } }),
+        credential({ id: 'second', provider: 'openai', models: ['gpt-5'], priority: 1 }),
+      ],
+    });
+    const conversation = { webId: WEB_ID, deployment: 'cloud', conversationId: 'bound-thread', provider: 'openai' };
+    await affinityStore.set({ ...conversation, credentialId: 'first' });
+    const request = { ...conversation, model: 'gpt-5' };
+
+    await expect(router.route(request)).rejects.toMatchObject({
+      code: 'provider_error', status: 429, details: { classification: 'quota_exhausted' },
+    });
+    await expect(affinityStore.get(conversation)).resolves.toMatchObject({ credentialId: 'first' });
+    await expect(router.route({ ...request, explicitCredentialId: 'second' })).resolves.toMatchObject({
+      credential: { id: 'second' },
+    });
+    await expect(affinityStore.get(conversation)).resolves.toMatchObject({ credentialId: 'first' });
+
+    exhausted = false;
+    await expect(router.route(request)).resolves.toMatchObject({ credential: { id: 'first' } });
+  });
+
   it('replaces a rate-limited connection and restores it after the scoped cooldown expires', async() => {
     let now = new Date('2026-07-23T00:00:00.000Z');
     const affinityStore = new InMemorySessionAffinityStore({ secret: AFFINITY_SECRET, now: () => now });
