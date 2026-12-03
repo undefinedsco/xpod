@@ -25,6 +25,7 @@ const repoRoot = path.resolve(import.meta.dir, '../../..');
 const archivePath = process.env.XPOD_PI_DURABLE_ARCHIVE;
 const target = `${process.platform}-${process.arch}`;
 const version = '0.0.0-preview.1';
+const expectedPiDurableSdkVersion = '1.7.0';
 const base = path.resolve('.test-data/cli-modules');
 // Run the desktop helper's REAL module and print the environment it returns.
 // A dynamic path keeps the Electron-only desktop program out of this package's
@@ -86,9 +87,9 @@ async function validatePhysicalArchive(filename: string): Promise<void> {
 if (archivePath) await validatePhysicalArchive(archivePath);
 
 /** Register the physical cases only when an actual archive was requested. */
-const physicalTest: typeof test = (name, body, timeout) => {
+function physicalTest(name: string, body: () => Promise<void>, timeout?: number): void {
   if (archivePath) test(name, body, timeout);
-};
+}
 const physicalArchive = (): string => {
   if (!archivePath) throw new Error('XPOD_PI_DURABLE_ARCHIVE was not provided');
   return archivePath;
@@ -117,7 +118,7 @@ physicalTest('desktop packaged context admits an explicit optional library witho
     try {
       const lease = await acquireModuleLibrary('pi-durable', value => value as { sdkVersion?: string; openPiDurableDevice?: unknown });
       try {
-        expect(lease.library.sdkVersion).toBe('1.6.0');
+        expect(lease.library.sdkVersion).toBe(expectedPiDurableSdkVersion);
         expect(typeof lease.library.openPiDurableDevice).toBe('function');
       } finally {
         await lease.close();
@@ -390,7 +391,7 @@ physicalTest('opt-in first use provisions the absent optional library once, then
       root: fixture.context.root!, version, fetch: transport.fetch,
     });
     try {
-      expect(lease.library.sdkVersion).toBe('1.6.0');
+      expect(lease.library.sdkVersion).toBe(expectedPiDurableSdkVersion);
       expect(typeof lease.library.openPiDurableDevice).toBe('function');
       // One metadata request plus one archive request, on the SAME owned root.
       expect(transport.calls.slice(before)).toHaveLength(2);
@@ -409,7 +410,7 @@ physicalTest('opt-in first use provisions the absent optional library once, then
       const reopened = await acquireModuleLibrary('pi-durable', value =>
         value as { sdkVersion?: string; openPiDurableDevice?: unknown });
       try {
-        expect(reopened.library.sdkVersion).toBe('1.6.0');
+        expect(reopened.library.sdkVersion).toBe(expectedPiDurableSdkVersion);
         expect(typeof reopened.library.openPiDurableDevice).toBe('function');
       } finally { await reopened.close(); }
     } finally { tripwire.restore(); }
@@ -421,7 +422,7 @@ physicalTest('opt-in first use provisions the absent optional library once, then
         root: fixture.context.root!, version,
         fetch: (async () => { throw new Error('First use fetched a second copy'); }) as typeof fetch,
       });
-      try { expect(repeated.library.sdkVersion).toBe('1.6.0'); } finally { await repeated.close(); }
+      try { expect(repeated.library.sdkVersion).toBe(expectedPiDurableSdkVersion); } finally { await repeated.close(); }
     } finally { tripwireAgain.restore(); }
     expect(tripwireAgain.calls).toBe(0);
     expect(transport.calls.length).toBe(requestsAfterProvision);
@@ -456,7 +457,7 @@ physicalTest('opt-in first use retries a failed install and rejects corrupt or i
     const retried = await acquireModuleLibraryFirstUse('pi-durable', value => value as { sdkVersion?: string }, {
       root: fixture.context.root!, version, fetch: transport.fetch,
     });
-    try { expect(retried.library.sdkVersion).toBe('1.6.0'); } finally { await retried.close(); }
+    try { expect(retried.library.sdkVersion).toBe(expectedPiDurableSdkVersion); } finally { await retried.close(); }
     const requestsAfterSuccess = transport.calls.length;
 
     const incompatible = await acquireModuleLibraryFirstUse('pi-durable', value => {
@@ -493,7 +494,7 @@ physicalTest('opt-in first use shares one physical admission across distinct con
     const before = transport.calls.length;
     const validate = (value: unknown) => {
       const exports = value as { sdkVersion?: string; openPiDurableDevice?: unknown };
-      if (exports.sdkVersion !== '1.6.0' || typeof exports.openPiDurableDevice !== 'function') {
+      if (exports.sdkVersion !== expectedPiDurableSdkVersion || typeof exports.openPiDurableDevice !== 'function') {
         throw new Error('Incompatible Pi durable device module');
       }
       return exports;
@@ -512,9 +513,9 @@ physicalTest('opt-in first use shares one physical admission across distinct con
     try {
       // Two consumers, one metadata + archive pair and two independent results.
       expect(transport.calls.slice(before)).toHaveLength(2);
-      expect(device.library.sdkVersion).toBe('1.6.0');
+      expect(device.library.sdkVersion).toBe(expectedPiDurableSdkVersion);
       expect(typeof device.library.openPiDurableDevice).toBe('function');
-      expect(versionOnly.library).toEqual({ sdkVersion: '1.6.0' });
+      expect(versionOnly.library).toEqual({ sdkVersion: expectedPiDurableSdkVersion });
     } finally {
       await device.close();
       await versionOnly.close();
