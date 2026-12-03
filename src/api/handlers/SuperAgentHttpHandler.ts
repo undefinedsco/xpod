@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { getLoggerFor } from 'global-logger-factory';
 import type { ApiServer } from '../ApiServer';
 import type { AuthenticatedRequest } from '../middleware/AuthMiddleware';
 import type { AgentActorTokenContext, SolidAuthContext } from '../auth/AuthContext';
@@ -38,6 +39,7 @@ import {
 
 const MAX_BODY_BYTES = 256 * 1024;
 const VALID_VERDICTS = new Set<ReviewReportVerdict>(['approved', 'rejected', 'change_requested']);
+const logger = getLoggerFor('SuperAgentHttpHandler');
 
 export interface AgentTaskControlOptions {
   superAgentHost: SuperAgentHost<StoreContext>;
@@ -69,6 +71,11 @@ export function registerPodSparqlAndReportRoutes(
       return;
     }
     const summary = buildPodSparqlSchemaSummary();
+    logger.info(`[SuperAgentControlPlane] ${JSON.stringify({
+      route: 'GET /v1/pod/sparql/schema',
+      actorRole: auth.actor?.agentRole,
+      actorId: auth.actor?.agentId,
+    })}`);
     const accept = typeof request.headers.accept === 'string' ? request.headers.accept : '';
     if (accept.includes('text/plain') && !accept.includes('application/json')) {
       response.statusCode = 200;
@@ -172,6 +179,14 @@ export function registerPodSparqlAndReportRoutes(
         scope: scope as string | undefined,
         timeoutMs,
       });
+      logger.info(`[SuperAgentControlPlane] ${JSON.stringify({
+        route: 'POST /v1/pod/sparql',
+        actorRole: auth.actor?.agentRole,
+        actorId: auth.actor?.agentId,
+        scope: result.scope,
+        query: String(query ?? '').slice(0, 2000),
+        ...('rowCount' in result ? { rowCount: result.rowCount, truncated: result.truncated } : { boolean: result.boolean }),
+      })}`);
       sendJson(response, 200, { ok: true, ...result });
     } catch (error) {
       handleControlPlaneError(response, error);
@@ -305,6 +320,15 @@ export async function handleOrchestratedTaskDispatch(
       storeContext,
     });
 
+    logger.info(`[SuperAgentControlPlane] ${JSON.stringify({
+      route: 'POST /api/tasks',
+      actorRole: actor.agentRole,
+      actorId: actor.agentId,
+      targetAgentId,
+      taskId: result.taskId,
+      ownedPaths: result.ownedPaths,
+      supersedesTaskId: result.supersedesTaskId,
+    })}`);
     sendJson(response, 200, { ok: true, ...result });
   } catch (error) {
     handleControlPlaneError(response, error);
@@ -382,6 +406,13 @@ export async function handleTaskCancel(
       callerRunId: actor?.runId,
       storeContext,
     });
+    logger.info(`[SuperAgentControlPlane] ${JSON.stringify({
+      route: 'POST /api/tasks/:taskId/cancel',
+      actorRole: actor?.agentRole,
+      actorId: actor?.agentId,
+      taskId: result.taskId,
+      supersededByTaskId: nonEmptyString(body.supersededByTaskId),
+    })}`);
     sendJson(response, 200, { ok: true, ...result });
   } catch (error) {
     handleControlPlaneError(response, error);
@@ -465,6 +496,15 @@ export async function handleReportSubmit(
       causalChain,
       storeContext,
     });
+    logger.info(`[SuperAgentControlPlane] ${JSON.stringify({
+      route: 'POST /api/reports',
+      actorRole: actor?.agentRole,
+      actorId: actor?.agentId,
+      taskId: result.taskId,
+      reportId: result.reportId,
+      verdict: result.verdict,
+      evidenceCount: result.evidenceIds.length,
+    })}`);
     sendJson(response, 200, { ok: true, ...result });
   } catch (error) {
     handleControlPlaneError(response, error);

@@ -10,10 +10,10 @@
  * 5. Writes real `/agents/superagent/AGENTS.md` + `/agents/superagent/.meta` into the test Pod and
  *    initializes `.test-data/live-superagent-e2e/workspace/README.md`.
  * 6. Launches a SuperAgent task via real Xpod HTTP API (`POST /api/tasks` + `POST /api/tasks/run`).
- * 7. Verifies the full real loop:
- *    SuperAgent (read-only plan mode) -> `dispatch_worker_task` -> Worker (edit README.md + create DELIVERABLE.txt)
+ * 7. Verifies the full real Option 2 loop:
+ *    SuperAgent (read-only OS sandbox + bash) -> `POST /api/tasks` -> Worker (edit README.md + create DELIVERABLE.txt)
  *    -> `xpod/run.finished` -> Pod `Evidence` persistence -> Reverse wake SuperAgent
- *    -> `get_task_run_result` + read-only verification -> `submit_review_report` -> Pod `Report` persistence.
+ *    -> `POST /v1/pod/sparql` + read-only verification -> `POST /api/reports` -> Pod `Report` persistence.
  *
  * Security rules:
  * - Silently reads `/Users/gbb/.config/opencode-go/a.key` (fallback `b.key`).
@@ -43,7 +43,7 @@ const USER_AGENT = 'Xpod-SuperAgent-E2E/0.1';
 const CREDENTIAL_KEY = 'custom-opencode-go';
 const PROVIDER_LABEL = 'OpenCode Go';
 const OFFERING_ID = 'openai-compatible';
-const PREFERRED_MODELS = ['kimi-k3', 'deepseek-v4.1-flash', 'kimi-k2.5', 'deepseek-v3.2'];
+const PREFERRED_MODELS = ['deepseek-v4.1-flash', 'kimi-k3', 'kimi-k2.5', 'deepseek-v3.2'];
 
 const ACCEPTANCE_ROOT = path.resolve('.test-data', 'live-superagent-e2e');
 const RUNTIME_ROOT = path.join(ACCEPTANCE_ROOT, 'runtime');
@@ -572,29 +572,37 @@ async function main(): Promise<void> {
     const superAgentInstructions = [
       '# SuperAgent',
       '',
-      'You are Xpod native SuperAgent operating in read-only plan mode.',
-      'You NEVER edit files directly and only have read-only workspace tools plus orchestration tools:',
-      '- `dispatch_worker_task`',
-      '- `get_task_run_result`',
-      '- `submit_review_report`',
+      'You are Xpod native SuperAgent operating inside a **read-only OS sandbox** (`plan` mode).',
+      'You NEVER edit workspace files directly. Your available tools are `read`, `grep`, `find`, `ls`, and `bash`.',
+      '',
+      '## Standard HTTP Control Plane (via `bash` + `curl`)',
+      'Your sandbox shell environment already has `$XPOD_GATEWAY_URL` and `$XPOD_INVOCATION_TOKEN` set.',
+      'Always call the gateway directly with `curl -sS` and `Authorization: Bearer $XPOD_INVOCATION_TOKEN`.',
+      'NEVER print, echo, or log the raw value of `$XPOD_INVOCATION_TOKEN`.',
+      '',
+      '- Inspect SPARQL schema: `GET $XPOD_GATEWAY_URL/v1/pod/sparql/schema`',
+      '- Query Pod state (read-only SPARQL `SELECT`): `POST $XPOD_GATEWAY_URL/v1/pod/sparql` with JSON `{"scope":".data/","query":"SELECT ..."}` (`udfs:Evidence` links via `udfs:task` / `udfs:run` and stores summary in `dcterms:abstract`)',
+      '- Dispatch a worker task: `POST $XPOD_GATEWAY_URL/api/tasks` with JSON `{"title":"...","instruction":"...","targetAgentId":"worker-editor","model":"' + targetModel + '","notifyOnFinish":true}`',
+      '- Cancel/supersede a task: `POST $XPOD_GATEWAY_URL/api/tasks/<urlEncodedTaskId>/cancel`',
+      '- Submit a review report: `POST $XPOD_GATEWAY_URL/api/reports` with JSON `{"taskId":"...","runId":"...","verdict":"approved","summary":"...","evidenceIds":["..."],"findings":["..."],"nextAction":"deliver_to_user"}`',
       '',
       '## Operating Procedure',
       '1. When given a new user objective:',
       '   - Read `README.md` first using `read` to verify the initial state.',
-      `   - Call \`dispatch_worker_task\` ONCE with \`targetAgentId: "worker-editor"\`, \`model: "${targetModel}"\`, \`notifyOnFinish: true\`, and a clear self-contained instruction for the worker to perform all requested file modifications.`,
-      '   - After `dispatch_worker_task` returns `{ ok: true, taskId, runId }`, summarize the dispatched task ID and stop immediately.',
+      `   - Use \`bash\` to call \`POST $XPOD_GATEWAY_URL/api/tasks\` ONCE with \`targetAgentId: "worker-editor"\`, \`model: "${targetModel}"\`, \`notifyOnFinish: true\`, and a clear self-contained instruction for the worker to perform all requested file modifications.`,
+      '   - After `POST /api/tasks` returns `{ ok: true, taskId, runId }`, summarize the dispatched task ID and stop immediately.',
       '2. When woken up by a worker completion review prompt (`Worker agent ... finished task ...`):',
-      '   - Call `get_task_run_result` with the worker `taskId` (and `runId` if present).',
+      '   - Use `bash` to run a SPARQL `SELECT` via `POST $XPOD_GATEWAY_URL/v1/pod/sparql` (`scope: ".data/"`) to find the worker\'s `udfs:Evidence` IRI(s).',
       '   - Use `read` to verify `README.md` and `DELIVERABLE.txt` in the workspace match the exact expected contents.',
-      '   - Call `submit_review_report` with:',
+      '   - Use `bash` to call `POST $XPOD_GATEWAY_URL/api/reports` with:',
       '     - `taskId`: the worker taskId',
       '     - `runId`: the worker runId',
       '     - `verdict`: `"approved"` (when verified)',
       '     - `summary`: concise factual verification summary',
-      '     - `evidenceIds`: array containing the exact evidence IDs returned by `get_task_run_result` (or recorded in the prompt)',
+      '     - `evidenceIds`: array containing the exact `udfs:Evidence` IRI(s) returned by SPARQL',
       '     - `findings`: concrete verified facts (contents of README.md and DELIVERABLE.txt)',
       '     - `nextAction`: `"deliver_to_user"`',
-      '   - Stop immediately after `submit_review_report` returns `{ ok: true, reportId }`.',
+      '   - Stop immediately after `POST /api/reports` returns `{ ok: true, reportId }`.',
     ].join('\n');
 
     const putAgentsMd = await session.fetch(agentsMdUrl, {
@@ -668,11 +676,11 @@ INSERT DATA {
     const superAgentPrompt = [
       'Execute this end-to-end orchestration workflow:',
       '1. Read `README.md` in the workspace using your read-only `read` tool.',
-      '2. Call `dispatch_worker_task` ONCE to dispatch a worker (`targetAgentId: "worker-editor"`) with explicit instructions to:',
+      '2. Use `bash` to call `POST $XPOD_GATEWAY_URL/api/tasks` ONCE (with `Authorization: Bearer $XPOD_INVOCATION_TOKEN`) to dispatch a worker (`targetAgentId: "worker-editor"`) with explicit instructions to:',
       '   - Update `README.md` so its exact content is `STATUS: VERIFIED_BY_XPOD_SUPERAGENT\\n`',
       '   - Create `DELIVERABLE.txt` with exact content `XPOD_NATIVE_SUPERAGENT_OK\\n`',
       `   - Use model "${targetModel}" and set \`notifyOnFinish: true\`.`,
-      '3. Once `dispatch_worker_task` succeeds, report the dispatched taskId and stop.',
+      '3. Once `POST /api/tasks` returns `ok: true`, report the dispatched taskId and stop.',
     ].join('\n');
 
     const createTaskRes = await fetch(`${baseUrl}/api/tasks`, {

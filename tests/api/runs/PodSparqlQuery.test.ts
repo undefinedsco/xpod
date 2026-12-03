@@ -56,17 +56,22 @@ describe('PodSparqlQuery', () => {
       const metadataPredicate = taskPredicates.find((p) => p.field === 'metadata');
       expect(metadataPredicate).toBeDefined();
       expect(metadataPredicate?.predicate).toBe('https://undefineds.co/ns#metadata');
-      expect(metadataPredicate?.notes).toMatch(/JSON/i);
+      expect(metadataPredicate?.notes).toMatch(/udfs:metadata \?m/i);
 
       expect(summary.examples.length).toBeGreaterThanOrEqual(2);
       for (const example of summary.examples) {
         expect(() => validateReadOnlyPodSparql(example.query, example.scope)).not.toThrow();
       }
+      const taskExample = summary.examples.find((ex) => ex.query.includes('udfs:Task'));
+      expect(taskExample?.query).toContain('?task udfs:metadata ?m');
+      const evidenceExample = summary.examples.find((ex) => ex.query.includes('udfs:Evidence'));
+      expect(evidenceExample?.query).toContain('dcterms:abstract');
+      expect(evidenceExample?.query).not.toContain('dcterms:description');
 
       const plainText = formatPodSparqlSchemaAsText(summary);
       expect(plainText).toContain('Xpod Read-Only Pod SPARQL Schema');
       expect(plainText).toContain('udfs:Task');
-      expect(plainText).toContain('JSON-encoded string literal');
+      expect(plainText).toContain('udfs:metadata ?m');
     });
   });
 

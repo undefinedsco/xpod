@@ -573,6 +573,11 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
 
     const rl = createInterface({ input: child.process.stdout! });
     rl.on('line', (line) => {
+      if (line.startsWith(PI_AGENT_WORKER_LOG_PREFIX)) {
+        const logPayload = line.slice(PI_AGENT_WORKER_LOG_PREFIX.length);
+        this.logger.info(`[SandboxedAgentTool] ${logPayload}`);
+        return;
+      }
       if (!line.startsWith(PI_AGENT_WORKER_EVENT_PREFIX)) {
         return;
       }
@@ -641,6 +646,19 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
 
     // pi emits tool_execution_start for its own read/bash/edit/write tools.
     // Those are internal runtime activity, not client-side tool requests.
+    if (event.type === 'tool_execution_start') {
+      const toolName = typeof (event as { toolName?: unknown }).toolName === 'string'
+        ? (event as { toolName: string }).toolName
+        : 'unknown';
+      const args = (event as { args?: Record<string, unknown> }).args;
+      const summary = summarizeRedactedToolArgs(toolName, args);
+      const record = JSON.stringify({ toolName, ...(summary ? { summary } : {}) });
+      if (process.env.XPOD_AGENT_LOOP_WORKER === '1') {
+        process.stdout.write(`${PI_AGENT_WORKER_LOG_PREFIX}${record}\n`);
+      } else {
+        this.logger.info(`[AgentTool] ${record}`);
+      }
+    }
   }
 
   private resolvePiConfig(config: AgentRuntimeConfig): {
@@ -1419,8 +1437,30 @@ function describeAssistantFailure(message: { api?: string; provider?: string; mo
 }
 
 export const PI_AGENT_WORKER_EVENT_PREFIX = 'XPOD_AGENT_EVENT ';
+export const PI_AGENT_WORKER_LOG_PREFIX = 'XPOD_AGENT_LOG ';
 const PLAN_MODE_FORBIDDEN_TOOLS = new Set(['write', 'edit', 'bash']);
 const SUPERAGENT_SANDBOX_FORBIDDEN_TOOLS = new Set(['write', 'edit']);
+
+function redactSensitiveToolText(raw: string): string {
+  return raw
+    .replace(/\bxpod_inv_v1\.[A-Za-z0-9._-]+\b/gu, '[REDACTED_INV_TOKEN]')
+    .replace(/\bsk-[A-Za-z0-9._+/=-]{8,}\b/gu, '[REDACTED_API_KEY]')
+    .replace(/(Bearer\s+)(?!\$)[A-Za-z0-9._+/=-]{8,}/giu, '$1[REDACTED_BEARER]')
+    .slice(0, 1500);
+}
+
+function summarizeRedactedToolArgs(toolName: string, args: Record<string, unknown> | undefined): string | undefined {
+  if (!args || typeof args !== 'object') {
+    return undefined;
+  }
+  if (toolName === 'bash' && typeof args.command === 'string') {
+    return redactSensitiveToolText(args.command);
+  }
+  if ((toolName === 'read' || toolName === 'ls' || toolName === 'find' || toolName === 'grep') && typeof args.path === 'string') {
+    return redactSensitiveToolText(args.path);
+  }
+  return undefined;
+}
 
 function deriveGatewayOriginBaseUrl(baseUrl: string | undefined): string | undefined {
   const trimmed = baseUrl?.trim();

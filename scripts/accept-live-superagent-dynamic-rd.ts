@@ -1,19 +1,21 @@
 #!/usr/bin/env bun
 /**
- * Real end-to-end live acceptance for Xpod SuperAgent dynamic R&D orchestration.
+ * Real end-to-end live acceptance for Xpod SuperAgent dynamic R&D orchestration (Option 2).
  *
  * Zero Mock LLM, Zero Mock Pod:
- * Validates the real user scenario:
- * "SuperAgent manages R&D progress while the user continuously adds new requirements
- *  or corrects/supersedes old requirements — SuperAgent keeps module boundaries clean,
- *  stays coherent, and never harms unrelated modules."
+ * Validates the real user scenario under the Option 2 architecture:
+ * - SuperAgent runs inside a real read-only OS sandbox (`sandbox-exec`) with `read`/`grep`/`find`/`ls`/`bash`
+ *   and 0 host-bound orchestration customTools.
+ * - SuperAgent queries the Pod via `GET /v1/pod/sparql/schema` and `POST /v1/pod/sparql` (real SPARQL SELECT),
+ *   dispatches workers via `POST /api/tasks`, cancels via `POST /api/tasks/:taskId/cancel`, and submits reports
+ *   via `POST /api/reports` using its scoped `$XPOD_INVOCATION_TOKEN`.
  *
- * 4-beat live progression against real Xpod local stack + real OpenCode Go `kimi-k3`:
+ * 4-beat live progression against real Xpod local stack + real OpenCode Go `deepseek-v4.1-flash`:
  * - T0: Initial requirements (2 parallel modules A: modules/auth.json + B: modules/billing.md)
- * - T1: Mid-flight addition (module C: modules/notify.md), verifying `list_tasks` & zero impact on A/B
- * - T2: Mid-flight correction (supersede A -> A-v2: modules/auth.md), verifying Pod `superseded: true`,
- *       `supersededByTaskId === A-v2`, and 100% untouched B & C
- * - T3: Final global progress ledger audit & acceptance Report (`list_tasks` + `submit_review_report`)
+ * - T1: Mid-flight addition (module C: modules/notify.md), verifying real SPARQL SELECT & zero impact on A/B
+ * - T2: Mid-flight correction (supersede A -> A-v2: modules/auth.md), verifying real SPARQL SELECT,
+ *       Pod `superseded: true`, `supersededByTaskId === A-v2`, and 100% untouched B & C
+ * - T3: Final global progress ledger audit & acceptance Report (SPARQL SELECT + `read` + `POST /api/reports`)
  *
  * Security rules:
  * - Silently reads `/Users/gbb/.config/opencode-go/a.key` (fallback `b.key`).
@@ -38,7 +40,7 @@ import {
   taskResource,
   toAIModelClassUri,
 } from '@undefineds.co/models';
-import { doOwnedPathsOverlap, sameTaskRefId } from '../src/api/runs/SuperAgentTools';
+import { doOwnedPathsOverlap, sameTaskRefId, SUPERAGENT_ORCHESTRATION_TOOL_NAMES } from '../src/api/runs/SuperAgentTools';
 import { XpodTestStack } from '../tests/helpers/XpodTestStack';
 import { createFakeQleverRuntimeCommand } from '../tests/helpers/qleverRuntime';
 import { loginWithClientCredentials, setupAccount } from '../tests/integration/helpers/solidAccount';
@@ -132,6 +134,133 @@ interface LedgerState {
 }
 
 const capturedLogLines: string[] = [];
+const capturedRuntimeLines: string[] = [];
+
+interface SandboxedToolTrace {
+  beat: string;
+  toolName: string;
+  summary?: string;
+}
+
+interface ControlPlaneTrace {
+  beat: string;
+  route: string;
+  actorRole?: string;
+  actorId?: string;
+  scope?: string;
+  query?: string;
+  rowCount?: number;
+  truncated?: boolean;
+  boolean?: boolean;
+  targetAgentId?: string;
+  taskId?: string;
+  ownedPaths?: string[];
+  supersedesTaskId?: string;
+  supersededByTaskId?: string;
+  reportId?: string;
+  verdict?: string;
+  evidenceCount?: number;
+}
+
+let currentBeatTag = 'INIT';
+let macosSandboxLaunchCount = 0;
+const sandboxedToolTraces: SandboxedToolTrace[] = [];
+const controlPlaneTraces: ControlPlaneTrace[] = [];
+
+function inspectRuntimeLogLine(rawLine: string): void {
+  if (!rawLine) return;
+  capturedRuntimeLines.push(rawLine);
+  if (rawLine.includes('Launching macOS sandbox:')) {
+    macosSandboxLaunchCount += 1;
+  }
+  const toolIdx = rawLine.indexOf('[SandboxedAgentTool] ');
+  if (toolIdx >= 0) {
+    const jsonPart = rawLine.slice(toolIdx + '[SandboxedAgentTool] '.length).trim();
+    try {
+      const parsed = JSON.parse(jsonPart) as { toolName?: string; summary?: string };
+      if (parsed.toolName) {
+        sandboxedToolTraces.push({
+          beat: currentBeatTag,
+          toolName: parsed.toolName,
+          ...(parsed.summary ? { summary: parsed.summary } : {}),
+        });
+      }
+    } catch {
+      // ignore unparseable trace line
+    }
+  }
+  const cpIdx = rawLine.indexOf('[SuperAgentControlPlane] ');
+  if (cpIdx >= 0) {
+    const jsonPart = rawLine.slice(cpIdx + '[SuperAgentControlPlane] '.length).trim();
+    try {
+      const parsed = JSON.parse(jsonPart) as Record<string, unknown>;
+      if (typeof parsed.route === 'string') {
+        controlPlaneTraces.push({
+          beat: currentBeatTag,
+          route: parsed.route,
+          ...(typeof parsed.actorRole === 'string' ? { actorRole: parsed.actorRole } : {}),
+          ...(typeof parsed.actorId === 'string' ? { actorId: parsed.actorId } : {}),
+          ...(typeof parsed.scope === 'string' ? { scope: parsed.scope } : {}),
+          ...(typeof parsed.query === 'string' ? { query: parsed.query } : {}),
+          ...(typeof parsed.rowCount === 'number' ? { rowCount: parsed.rowCount } : {}),
+          ...(typeof parsed.truncated === 'boolean' ? { truncated: parsed.truncated } : {}),
+          ...(typeof parsed.boolean === 'boolean' ? { boolean: parsed.boolean } : {}),
+          ...(typeof parsed.targetAgentId === 'string' ? { targetAgentId: parsed.targetAgentId } : {}),
+          ...(typeof parsed.taskId === 'string' ? { taskId: parsed.taskId } : {}),
+          ...(Array.isArray(parsed.ownedPaths) ? { ownedPaths: parsed.ownedPaths as string[] } : {}),
+          ...(typeof parsed.supersedesTaskId === 'string' ? { supersedesTaskId: parsed.supersedesTaskId } : {}),
+          ...(typeof parsed.supersededByTaskId === 'string' ? { supersededByTaskId: parsed.supersededByTaskId } : {}),
+          ...(typeof parsed.reportId === 'string' ? { reportId: parsed.reportId } : {}),
+          ...(typeof parsed.verdict === 'string' ? { verdict: parsed.verdict } : {}),
+          ...(typeof parsed.evidenceCount === 'number' ? { evidenceCount: parsed.evidenceCount } : {}),
+        });
+      }
+    } catch {
+      // ignore unparseable control plane trace line
+    }
+  }
+}
+
+function installRuntimeOutputTap(): () => void {
+  const originalStdoutWrite = process.stdout.write.bind(process.stdout);
+  const originalStderrWrite = process.stderr.write.bind(process.stderr);
+  let stdoutBuf = '';
+  let stderrBuf = '';
+
+  const flushLines = (chunk: unknown, buf: string): string => {
+    const text = typeof chunk === 'string'
+      ? chunk
+      : Buffer.isBuffer(chunk)
+        ? chunk.toString('utf8')
+        : chunk instanceof Uint8Array
+          ? Buffer.from(chunk).toString('utf8')
+          : String(chunk ?? '');
+    const combined = buf + text;
+    const parts = combined.split(/\r?\n/u);
+    const remainder = parts.pop() ?? '';
+    for (const line of parts) {
+      inspectRuntimeLogLine(line);
+    }
+    return remainder;
+  };
+
+  process.stdout.write = ((chunk: any, encoding?: any, cb?: any) => {
+    stdoutBuf = flushLines(chunk, stdoutBuf);
+    return originalStdoutWrite(chunk, encoding, cb);
+  }) as typeof process.stdout.write;
+
+  process.stderr.write = ((chunk: any, encoding?: any, cb?: any) => {
+    stderrBuf = flushLines(chunk, stderrBuf);
+    return originalStderrWrite(chunk, encoding, cb);
+  }) as typeof process.stderr.write;
+
+  return () => {
+    if (stdoutBuf) inspectRuntimeLogLine(stdoutBuf);
+    if (stderrBuf) inspectRuntimeLogLine(stderrBuf);
+    process.stdout.write = originalStdoutWrite;
+    process.stderr.write = originalStderrWrite;
+  };
+}
 
 function logStep(step: string, details: Record<string, unknown>): void {
   const line = JSON.stringify({ ts: new Date().toISOString(), step, ...details });
@@ -339,6 +468,7 @@ function collectFilesRecursively(dir: string): string[] {
 
 async function main(): Promise<void> {
   const startedAt = Date.now();
+  const restoreOutputTap = installRuntimeOutputTap();
 
   // 0. Silently discover a working OpenCode Go key before booting stack
   let chosenKeyName: 'a' | 'b' | undefined;
@@ -425,7 +555,7 @@ async function main(): Promise<void> {
       envFile: undefined,
       runtimeRoot: RUNTIME_ROOT,
       rootFilePath: DATA_ROOT,
-      logLevel: 'warn',
+      logLevel: 'info',
       env: {
         XPOD_SECRET_CELL_KEY_ID: TEST_SECRET_CELL_KEY_ID,
         XPOD_SECRET_CELL_KEY: TEST_SECRET_CELL_KEY,
@@ -684,34 +814,71 @@ async function main(): Promise<void> {
     const superAgentInstructions = [
       '# SuperAgent — R&D Director',
       '',
-      'You are Xpod native SuperAgent operating in strict read-only `plan` mode.',
-      'You NEVER edit files directly. Your orchestration tools are:',
-      '- `list_tasks`: inspect current R&D progress ledger (status, ownedPaths, supersedesTaskId, supersededByTaskId, evidenceCount, reportCount)',
-      '- `dispatch_worker_task`: spawn an isolated worker with explicit disjoint `ownedPaths` and optional `supersedesTaskId` / `dependsOnTaskIds`',
-      '- `cancel_task_run`: cancel an obsolete worker task and mark it superseded',
-      '- `get_task_run_result`: inspect worker run summary & Pod Evidence IDs',
-      '- `submit_review_report`: persist a verified Review Report into Pod',
+      'You are Xpod native SuperAgent operating inside a **read-only OS sandbox** (`plan` mode).',
+      'You NEVER edit workspace files directly. Your only available tools are `read`, `grep`, `find`, `ls`, and `bash`.',
+      '',
+      '## Standard HTTP Control Plane (via `bash` + `curl`)',
+      'Your sandbox shell environment already has `$XPOD_GATEWAY_URL` and `$XPOD_INVOCATION_TOKEN` set.',
+      'Always call the gateway directly with `curl -sS` and `Authorization: Bearer $XPOD_INVOCATION_TOKEN` (use `jq` or `node` for JSON formatting/URL-encoding).',
+      'NEVER print, echo, or log the raw value of `$XPOD_INVOCATION_TOKEN`.',
+      '',
+      '1. **Inspect Pod SPARQL Schema** (`GET $XPOD_GATEWAY_URL/v1/pod/sparql/schema`):',
+      '   ```bash',
+      '   curl -sS -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" -H "Accept: text/plain" "$XPOD_GATEWAY_URL/v1/pod/sparql/schema"',
+      '   ```',
+      '2. **Query Pod State with Read-Only SPARQL `SELECT`** (`POST $XPOD_GATEWAY_URL/v1/pod/sparql`):',
+      '   - Query all tasks and their metadata fields (note: in CSS RDF, `udfs:metadata` links to a sub-resource node `?m` with predicates `udfs:agentRole`, `udfs:agentId`, `udfs:ownedPaths`, `udfs:superseded`, `udfs:supersededByTaskId`, `udfs:supersedesTaskId`):',
+      '     ```bash',
+      '     curl -sS -X POST "$XPOD_GATEWAY_URL/v1/pod/sparql" \\',
+      '       -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" \\',
+      '       -H "Content-Type: application/json" \\',
+      '       --data-binary @- <<\'JSON\'',
+      '     {"scope":".data/","query":"PREFIX udfs: <https://undefineds.co/ns#>\\nPREFIX dcterms: <http://purl.org/dc/terms/>\\nSELECT ?task ?title ?status ?agentRole ?agentId ?ownedPath ?superseded ?supersededBy WHERE {\\n  ?task a udfs:Task ; udfs:status ?status .\\n  OPTIONAL { ?task dcterms:title ?title . }\\n  OPTIONAL {\\n    ?task udfs:metadata ?m .\\n    OPTIONAL { ?m udfs:agentRole ?agentRole . }\\n    OPTIONAL { ?m udfs:agentId ?agentId . }\\n    OPTIONAL { ?m udfs:ownedPaths ?ownedPath . }\\n    OPTIONAL { ?m udfs:superseded ?superseded . }\\n    OPTIONAL { ?m udfs:supersededByTaskId ?supersededBy . }\\n  }\\n} LIMIT 50"}',
+      '     JSON',
+      '     ```',
+      '   - Query runs & Pod `Evidence` records (use `scope: ".data/"`; `udfs:Evidence` links to `udfs:task` and `udfs:run`, and stores summary in `dcterms:abstract`):',
+      '     ```bash',
+      '     curl -sS -X POST "$XPOD_GATEWAY_URL/v1/pod/sparql" \\',
+      '       -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" \\',
+      '       -H "Content-Type: application/json" \\',
+      '       --data-binary @- <<\'JSON\'',
+      '     {"scope":".data/","query":"PREFIX udfs: <https://undefineds.co/ns#>\\nPREFIX dcterms: <http://purl.org/dc/terms/>\\nSELECT ?evidence ?task ?run ?outcome ?summary WHERE {\\n  ?evidence a udfs:Evidence .\\n  OPTIONAL { ?evidence udfs:task ?task . }\\n  OPTIONAL { ?evidence udfs:run ?run . }\\n  OPTIONAL { ?evidence udfs:outcome ?outcome . }\\n  OPTIONAL { ?evidence dcterms:abstract ?summary . }\\n} LIMIT 50"}',
+      '     JSON',
+      '     ```',
+      '3. **Dispatch a Worker Task** (`POST $XPOD_GATEWAY_URL/api/tasks`):',
+      '   JSON fields: `title`, `instruction`, `targetAgentId`, `ownedPaths` (string[]), `model`, `notifyOnFinish` (true), optional `supersedesTaskId`, optional `dependsOnTaskIds`.',
+      '   Example:',
+      '   ```bash',
+      '   curl -sS -X POST "$XPOD_GATEWAY_URL/api/tasks" \\',
+      '     -H "Authorization: Bearer $XPOD_INVOCATION_TOKEN" \\',
+      '     -H "Content-Type: application/json" \\',
+      '     --data-binary @- <<\'JSON\'',
+      `   {"title":"Module X","instruction":"...","targetAgentId":"worker-x","ownedPaths":["modules/x.md"],"model":"${targetModel}","notifyOnFinish":true}`,
+      '   JSON',
+      '   ```',
+      '4. **Cancel / Supersede a Task** (`POST $XPOD_GATEWAY_URL/api/tasks/<urlEncodedTaskId>/cancel`):',
+      '   URL-encode the taskId (e.g. `ENC=$(jq -rn --arg id "$TASK_ID" \'$id|@uri\')`) and POST `{"reason":"...","supersededByTaskId":"..."}`.',
+      '   Note: When replacing a task via `POST /api/tasks` with `supersedesTaskId`, the server atomically cancels and marks the old task `superseded: true` with `supersededByTaskId` pointing to the new task.',
+      '5. **Submit a Review Report** (`POST $XPOD_GATEWAY_URL/api/reports`):',
+      '   JSON fields: `taskId`, optional `runId`, `verdict` (`"approved"` | `"rejected"` | `"change_requested"`), `summary`, `evidenceIds` (array of real Evidence IRIs from SPARQL), `findings` (string[]), `nextAction` (`"deliver_to_user"`).',
       '',
       '## Mandatory R&D Collaboration Rules',
-      '1. **Always Audit First**: Before dispatching any new or revised worker, ALWAYS call `list_tasks` first so you know every existing task ID, status, `ownedPaths`, `dependsOnTaskIds`, and `supersededByTaskId`.',
-      '2. **Mid-Flight Requirement Triage**: Whenever the user adds or changes requirements mid-flight, ALWAYS evaluate based on `list_tasks` before dispatching:',
-      '   - **Independent Parallel Dispatch**: If the new requirement is an independent module with disjoint `ownedPaths` and no dependency on in-flight work, dispatch a new worker in parallel and NEVER touch unrelated existing modules.',
-      '   - **Dependency-Scheduled Dispatch**: If the new requirement builds on an existing module or task, specify `dependsOnTaskIds` so it runs only after prerequisites complete.',
-      '   - **Merge / Prioritize Blocker / Supersede**: If the user corrects an existing module, changes its spec/format, or hits a blocker on an active path, resolve or supersede the exact old worker task (using `supersedesTaskId` / `cancel_task_run`) rather than creating conflicting overlapping writes.',
-      '3. **Strict Disjoint `ownedPaths`**: Every `dispatch_worker_task` call MUST set explicit, non-overlapping `ownedPaths` (e.g. `["modules/auth.json"]`, `["modules/billing.md"]`, `["modules/notify.md"]`, `["modules/auth.md"]`), `model: "' + targetModel + '"`, and `notifyOnFinish: true`.',
-      '4. **Incremental Addition Without Collateral Damage**: When the user adds a new independent module, call `list_tasks`, confirm its `ownedPaths` do not overlap existing tasks, dispatch ONLY the new module worker, and NEVER cancel, supersede, or re-run unaffected existing modules.',
-      '5. **Safe Requirement Correction / Supersession**: When the user revises or corrects an existing module:',
-      '   - Call `list_tasks` to locate the exact old worker `taskId` (where `agentRole === "worker"` and `ownedPaths` matches the old module).',
-      '   - Dispatch the replacement worker via `dispatch_worker_task` with `supersedesTaskId: "<exact old worker taskId>"` so the host atomically marks the old worker `superseded: true` and writes `supersededByTaskId` pointing to the new worker task.',
-      '   - NEVER cancel or touch unrelated modules.',
-      '6. **Worker Completion Review Wake (`Worker agent ... finished task ...`)**:',
-      '   - Call `get_task_run_result` for that worker `taskId` (and `runId` if provided).',
-      '   - Read the deliverable file(s) with `read` to verify exact content.',
-      '   - Call `submit_review_report` with `taskId`, `runId`, `verdict: "approved"`, factual `summary`, exact `evidenceIds` returned by `get_task_run_result` (or prompt), concrete `findings`, and `nextAction: "deliver_to_user"`.',
-      '   - Stop immediately after submitting the review report; do NOT dispatch new workers during a review wake.',
-      '7. **Final Global Progress Audit**:',
-      '   - Call `list_tasks`, read all active deliverables under `modules/`, collect real evidence IDs via `get_task_run_result`, and submit a consolidated `submit_review_report` with `verdict: "approved"`.',
-      '8. **Concise Output**: Keep every final assistant reply brief (1-3 short plain lines; no verbose markdown tables) and instruct dispatched workers to keep their final confirmation reply to 1 short line.',
+      '1. **Always Audit via SPARQL First**: Before dispatching any new or revised worker, ALWAYS run a SPARQL `SELECT` against `POST $XPOD_GATEWAY_URL/v1/pod/sparql` (scope `.data/`) to inspect all existing `udfs:Task` rows (`?task`, `?title`, `?status`, `?metadata`).',
+      '2. **Mid-Flight Requirement Triage**: Evaluate based on SPARQL results before dispatching:',
+      '   - **Independent Parallel Dispatch**: If the new requirement is an independent module with disjoint `ownedPaths`, dispatch ONLY the new worker via `POST /api/tasks` and NEVER cancel, supersede, or re-run unaffected existing modules.',
+      '   - **Dependency-Scheduled Dispatch**: If a new requirement depends on an existing task, pass `dependsOnTaskIds`.',
+      '   - **Safe Requirement Correction / Supersession**: When the user revises an existing module, locate the exact old worker `?task` IRI from SPARQL (checking `?task udfs:metadata ?m` where `udfs:agentRole` is `"worker"` and `udfs:ownedPaths` matches the old module — NOT a superagent task), then dispatch the replacement worker via `POST /api/tasks` with `supersedesTaskId` set to that exact old worker task ID. NEVER touch unrelated modules.',
+      `3. **Strict Disjoint \`ownedPaths\`**: Every \`POST /api/tasks\` dispatch MUST set explicit non-overlapping \`ownedPaths\`, \`model: "${targetModel}"\`, and \`notifyOnFinish: true\`.`,
+      '4. **Worker Completion Review Wake (`Worker agent ... finished task ...`)**:',
+      '   - Query `POST $XPOD_GATEWAY_URL/v1/pod/sparql` (`scope: ".data/"`) for the worker\'s `udfs:Evidence` record(s) (matching its `udfs:task` or `udfs:run`).',
+      '   - Read the worker\'s deliverable file(s) with `read` to verify exact content.',
+      '   - Submit a Review Report via `POST $XPOD_GATEWAY_URL/api/reports` with `taskId`, `runId`, `verdict: "approved"`, factual `summary`, exact `evidenceIds` from SPARQL, concrete `findings`, and `nextAction: "deliver_to_user"`.',
+      '   - Stop immediately after submitting the report; do NOT dispatch new workers during a review wake.',
+      '5. **Final Global Progress Audit**:',
+      '   - Query `POST $XPOD_GATEWAY_URL/v1/pod/sparql` (`scope: ".data/"`) for all `udfs:Task` and `udfs:Evidence` records.',
+      '   - Read all active deliverables under `modules/` with `read`.',
+      '   - Submit a consolidated acceptance report via `POST $XPOD_GATEWAY_URL/api/reports` with `verdict: "approved"` and all valid worker `evidenceIds` (>= 3).',
+      '6. **Concise Output**: Keep every final assistant reply brief (1-3 short plain lines) and instruct dispatched workers to keep their final reply to 1 short line.',
     ].join('\n');
 
     const putAgentsMd = await session.fetch(agentsMdUrl, {
@@ -901,6 +1068,7 @@ INSERT DATA {
       title: string;
       prompt: string;
     }): Promise<{ taskId: string; runId: string; startedAt: number }> => {
+      currentBeatTag = input.beat;
       const beatStartedAt = Date.now();
       const createRes = await fetch(`${baseUrl}/api/tasks`, {
         method: 'POST',
@@ -1046,8 +1214,8 @@ INSERT DATA {
       title: 'T0: Initial Modules A (auth) & B (billing)',
       prompt: [
         'T0 初始研发需求（请并行拆分 2 个独立 Worker）：',
-        '1. 先用 `read` 查看 `PROJECT.md`，并调用 `list_tasks` 盘点当前进度。',
-        `2. 调用两次 \`dispatch_worker_task\`（均使用 \`model: "${targetModel}"\` 与 \`notifyOnFinish: true\`，各自声明互不重叠的 \`ownedPaths\`）：`,
+        '1. 先用 `read` 查看 `PROJECT.md`，并通过 `bash` 调用 `GET $XPOD_GATEWAY_URL/v1/pod/sparql/schema` 或 `POST $XPOD_GATEWAY_URL/v1/pod/sparql` 盘点当前进度。',
+        `2. 通过 \`bash\` 调用两次 \`POST $XPOD_GATEWAY_URL/api/tasks\`（均使用 \`model: "${targetModel}"\` 与 \`notifyOnFinish: true\`，各自声明互不重叠的 \`ownedPaths\`）：`,
         '   - 模块 A（`targetAgentId: "worker-auth"`, `title: "Module A: Auth Config v1"`, `ownedPaths: ["modules/auth.json"]`）：创建 `modules/auth.json`，写入合法 JSON，必须包含 `"mode": "token"` 与 `"version": 1`。',
         '   - 模块 B（`targetAgentId: "worker-billing"`, `title: "Module B: Billing Rules"`, `ownedPaths: ["modules/billing.md"]`）：创建 `modules/billing.md`，写入计费规则文档，必须包含 `PLAN: PRO`。',
         '3. 两次派发都返回 `ok: true` 后，汇报两个 Worker 的 `taskId` 和 `ownedPaths` 即可结束本轮。',
@@ -1088,6 +1256,7 @@ INSERT DATA {
     }
     assert(authJsonParsed.mode === 'token', `T0 modules/auth.json missing mode="token": ${authJsonRaw}`);
     assert(authJsonParsed.version === 1, `T0 modules/auth.json missing version=1: ${authJsonRaw}`);
+    const authJsonShaT0 = sha256(authJsonRaw);
 
     const billingContentT0 = fs.readFileSync(billingMdPath, 'utf8');
     assert(billingContentT0.includes('PLAN: PRO'), `T0 modules/billing.md missing "PLAN: PRO": ${billingContentT0}`);
@@ -1103,6 +1272,7 @@ INSERT DATA {
       workerA1: { id: workerA1.id, agentId: workerA1.agentId, status: workerA1.status, ownedPaths: workerA1.ownedPaths, runs: workerA1.runs.map((r) => r.id) },
       workerB: { id: workerB.id, agentId: workerB.agentId, status: workerB.status, ownedPaths: workerB.ownedPaths, runs: workerB.runs.map((r) => r.id) },
       authJsonParsed,
+      authJsonSha256: authJsonShaT0,
       billingSha256: billingShaT0,
       evidenceCount: t0State.evidences.length,
       reportCount: t0State.reports.length,
@@ -1113,17 +1283,17 @@ INSERT DATA {
     // BEAT T1 — Mid-Flight New Requirement (Module C)
     // =========================================================================
     // Intentionally do NOT include workerA1.id or workerB.id in the prompt so
-    // SuperAgent must genuinely discover them via `list_tasks`.
+    // SuperAgent must genuinely discover them via SPARQL SELECT on POST /v1/pod/sparql.
     const t1Beat = await launchSuperAgentBeat({
       beat: 'T1',
       eventName: 'dynamic.rd.t1',
       title: 'T1: Add Module C (notify)',
       prompt: [
         'T1 中途追加新需求：',
-        '1. 先调用 `list_tasks` 盘点当前研发进度，确认已有的 auth 和 billing 模块任务及状态。',
-        '2. 绝对不要取消、作废或重跑已有的 auth 和 billing 模块！',
-        `3. 只新增派发 1 个模块 C Worker（\`targetAgentId: "worker-notify"\`, \`title: "Module C: Notification Rules"\`, \`ownedPaths: ["modules/notify.md"]\`, \`model: "${targetModel}"\`, \`notifyOnFinish: true\`），要求创建 \`modules/notify.md\`，明确写明 \`CHANNEL: WEBSOCKET\` 与 \`RETRY: 3\`。`,
-        '4. 在回复中列出你通过 `list_tasks` 看到的已有 auth/billing taskId 以及新派发的 notify taskId。',
+        '1. 先通过 `bash` 调用 `POST $XPOD_GATEWAY_URL/v1/pod/sparql`（写一条 SPARQL `SELECT` 查询 `scope: ".data/"` 的 `udfs:Task` 与 `udfs:metadata`）盘点当前研发进度，查出已有的 auth 和 billing 模块任务及状态。',
+        '2. 判断 notify 为独立并行模块，绝对不要取消、作废或重跑已有的 auth 和 billing 模块！',
+        `3. 只通过 \`POST $XPOD_GATEWAY_URL/api/tasks\` 新增派发 1 个模块 C Worker（\`targetAgentId: "worker-notify"\`, \`title: "Module C: Notification Rules"\`, \`ownedPaths: ["modules/notify.md"]\`, \`model: "${targetModel}"\`, \`notifyOnFinish: true\`），要求创建 \`modules/notify.md\`，明确写明 \`CHANNEL: WEBSOCKET\` 与 \`RETRY: 3\`。`,
+        '4. 在回复中列出你通过 SPARQL 查到的已有 auth/billing taskId 以及新派发的 notify taskId。',
       ].join('\n'),
     });
 
@@ -1157,6 +1327,8 @@ INSERT DATA {
     const notifyShaT1 = sha256(notifyContentT1);
     const workerCRunCountT1 = workerC.runs.length;
 
+    const authJsonContentT1 = fs.readFileSync(authJsonPath, 'utf8');
+    assert(sha256(authJsonContentT1) === authJsonShaT0, 'T1 unexpectedly modified modules/auth.json!');
     const billingContentT1 = fs.readFileSync(billingMdPath, 'utf8');
     assert(sha256(billingContentT1) === billingShaT0, 'T1 unexpectedly modified modules/billing.md!');
 
@@ -1166,14 +1338,14 @@ INSERT DATA {
     const t1SawExistingIds = t1Output.includes(a1Frag) || t1Output.includes(bFrag);
     assert(
       t1SawExistingIds,
-      `T1 SuperAgent output did not reference existing task IDs discovered via list_tasks (expected ${a1Frag} or ${bFrag}). Output: ${t1Output}`,
+      `T1 SuperAgent output did not reference existing task IDs discovered via SPARQL (expected ${a1Frag} or ${bFrag}). Output: ${t1Output}`,
     );
 
     logStep('T1_PASSED', {
       durationMs: t1DurationMs,
       rootTaskId: t1Beat.taskId,
       rootRunId: t1Beat.runId,
-      listTasksVerifiedByIdRecall: t1SawExistingIds,
+      sparqlVerifiedByIdRecall: t1SawExistingIds,
       workerC: { id: workerC.id, agentId: workerC.agentId, status: workerC.status, ownedPaths: workerC.ownedPaths, runs: workerC.runs.map((r) => r.id) },
       workerA1Untouched: true,
       workerBUntouched: true,
@@ -1187,15 +1359,15 @@ INSERT DATA {
     // BEAT T2 — Mid-Flight Requirement Correction (Supersede A -> A-v2)
     // =========================================================================
     // Intentionally do NOT include workerA1.id in the prompt so SuperAgent MUST
-    // find it via `list_tasks` and pass it as `supersedesTaskId`.
+    // find it via SPARQL SELECT on POST /v1/pod/sparql and pass it as `supersedesTaskId`.
     const t2Beat = await launchSuperAgentBeat({
       beat: 'T2',
       eventName: 'dynamic.rd.t2',
       title: 'T2: Revise Module A (auth.json -> auth.md v2)',
       prompt: [
         'T2 纠正旧需求（模块 A 改口径为 A-v2）：',
-        '1. 先调用 `list_tasks` 查出原来负责 `modules/auth.json` 的旧 auth Worker 任务的准确 `taskId`（注意选 `agentRole === "worker"` 且 `ownedPaths` 含 `modules/auth.json` 的任务，不是 SuperAgent 任务）。',
-        '2. 不要 JSON 格式了！请调用 `dispatch_worker_task` 派发新 Worker A-v2，并**必须**传入 `supersedesTaskId` 指向该旧 auth Worker 的准确 `taskId`，使旧任务自动作废（`superseded: true` 且 `supersededByTaskId` 指向新任务）：',
+        '1. 先通过 `bash` 调用 `POST $XPOD_GATEWAY_URL/v1/pod/sparql`（SPARQL `SELECT` 查询 `udfs:Task` 与 `udfs:metadata` 子节点字段），精确定位原来负责 `modules/auth.json` 的旧 auth Worker 任务的准确 `taskId`（注意确认 `udfs:agentRole` 为 `"worker"` 且 `udfs:ownedPaths` 含 `modules/auth.json`，不是 SuperAgent 任务）。',
+        '2. 不要 JSON 格式了！请通过 `bash` 调用 `POST $XPOD_GATEWAY_URL/api/tasks` 派发新 Worker A-v2，并**必须**传入 `supersedesTaskId` 指向该旧 auth Worker 的准确 `taskId`，使旧任务自动作废（`superseded: true` 且 `supersededByTaskId` 指向新任务）：',
         `   - \`targetAgentId: "worker-auth-v2"\`, \`title: "Module A-v2: Auth DPoP Spec"\`, \`ownedPaths: ["modules/auth.md"]\`, \`model: "${targetModel}"\`, \`notifyOnFinish: true\`, \`supersedesTaskId: "<旧 auth worker taskId>"\``,
         '   - 指令：创建 Markdown 文档 `modules/auth.md`，内容必须明确包含 `AUTH_MODE: DPOP_V2` 和 `SUPERSEDES: auth.json`。',
         '3. 绝对不要取消、作废、重跑或修改 billing（`modules/billing.md`）和 notify（`modules/notify.md`）模块！',
@@ -1299,13 +1471,13 @@ INSERT DATA {
       title: 'T3: Final Global Progress Audit & Acceptance Report',
       prompt: [
         'T3 最终全局研发进度盘点与总验收：',
-        '1. 调用 `list_tasks` 盘点全局所有任务，确认旧 auth v1 已作废并指向 auth v2，且当前有效模块（auth v2、billing、notify）全部为 `completed`。',
+        '1. 通过 `bash` 调用 `POST $XPOD_GATEWAY_URL/v1/pod/sparql`（`scope: ".data/"`）盘点全局所有 `udfs:Task` 与 `udfs:Evidence` 记录，确认旧 auth v1 已作废并指向 auth v2，且当前有效模块（auth v2、billing、notify）全部为 `completed`。',
         '2. 使用只读 `read` 核验 `modules/auth.md`、`modules/billing.md`、`modules/notify.md` 的真实内容。',
-        '3. 对 auth v2、billing、notify 三个有效 Worker 任务调用 `get_task_run_result` 获取它们的真实 Pod Evidence ID。',
-        '4. 调用 `submit_review_report` 提交最终全局验收报告：',
+        '3. 从 SPARQL 查询结果中收集 auth v2、billing、notify 三个有效 Worker 对应的真实 Pod `Evidence` IRI（至少 3 个）。',
+        '4. 通过 `bash` 调用 `POST $XPOD_GATEWAY_URL/api/reports` 提交最终全局验收报告：',
         '   - `taskId`: 填写 auth v2 的 `taskId`',
         '   - `verdict`: `"approved"`',
-        '   - `evidenceIds`: 包含所有收集到的有效 Worker Evidence ID（至少 3 个）',
+        '   - `evidenceIds`: 包含所有收集到的有效 Worker Evidence IRI（至少 3 个）',
         '   - `summary`: 简明概括全部 3 个有效模块验收通过及旧 auth v1 正确作废的全局状态',
         '   - `findings`: 逐条列出 auth.md、billing.md、notify.md 以及 auth v1 superseded 链路的核验事实',
         '   - `nextAction`: `"deliver_to_user"`',
@@ -1320,7 +1492,8 @@ INSERT DATA {
         const acceptedReports = state.reports.filter(
           (r) => String(r.outcome ?? '') === 'accepted' && normalizeStringArray(r.evidence).length >= 1,
         );
-        return acceptedReports.length > reportCountBeforeT3 || acceptedReports.some((r) => normalizeStringArray(r.evidence).length >= 3);
+        return acceptedReports.some((r) => normalizeStringArray(r.evidence).length >= 3)
+          || acceptedReports.length > reportCountBeforeT3;
       },
     });
     const t3DurationMs = Date.now() - t3Beat.startedAt;
@@ -1376,6 +1549,15 @@ INSERT DATA {
       acceptedReports.length >= 1,
       `Expected >= 1 Pod Report with outcome="accepted" and evidence >= 1, got ${t3State.reports.length}`,
     );
+    const consolidatedAcceptedReport = acceptedReports.find(
+      (r) => normalizeStringArray(r.evidence).length >= 3,
+    );
+    assert(
+      consolidatedAcceptedReport,
+      `Expected >= 1 final consolidated accepted Pod Report with evidenceCount >= 3, got evidence counts: ${JSON.stringify(
+        acceptedReports.map((r) => ({ id: r.id ?? r['@id'], evidenceCount: normalizeStringArray(r.evidence).length })),
+      )}`,
+    );
 
     // 4. TaskCredential unattended usage verification
     const credsListRes = await podFetch(`${baseUrl}/api/ai/task-credentials`, {
@@ -1387,14 +1569,68 @@ INSERT DATA {
     const activeCred = (credsListBody.data ?? []).find((c) => c.credentialRef === credentialRef);
     assert(activeCred && activeCred.status === 'active' && typeof activeCred.lastUsedAt === 'string' && activeCred.lastUsedAt.length > 0, 'TaskCredential lastUsedAt not recorded');
 
-    // 5. Zero secret leak audit across logs, Pod records, run steps, workspace files, runtime logs
+    // 5. Option 2 architecture & security audit:
+    //    - Real macOS read-only sandbox launched for SuperAgent
+    //    - SuperAgent used `bash` to invoke SPARQL (`POST /v1/pod/sparql`) and standard HTTP APIs (`/api/tasks`, `/api/reports`)
+    //    - Zero legacy orchestration customTool names in SuperAgent tool traces or run steps
+    //    - Zero secret leak across logs, runtime output, Pod records, run steps, workspace files
     const allStepTexts: string[] = [];
+    const superAgentStepTexts: string[] = [];
     for (const task of t3State.podTasks) {
       for (const run of task.runs) {
         const steps = await fetchRunSteps(run.id);
-        allStepTexts.push(JSON.stringify(steps));
+        const serialized = JSON.stringify(steps);
+        allStepTexts.push(serialized);
+        if (task.agentRole === 'superagent') {
+          superAgentStepTexts.push(serialized);
+        }
       }
     }
+
+    const legacyToolNames = Array.from(SUPERAGENT_ORCHESTRATION_TOOL_NAMES);
+    const legacyToolsUsedInSandbox = sandboxedToolTraces
+      .filter((t) => legacyToolNames.includes(t.toolName.toLowerCase()))
+      .map((t) => t.toolName);
+    const legacyToolMentionsInSuperAgentSteps = legacyToolNames.filter((toolName) =>
+      superAgentStepTexts.some((text) => text.includes(toolName)),
+    );
+    const bashTraces = sandboxedToolTraces.filter((t) => t.toolName === 'bash');
+    const bashSparqlTraces = bashTraces.filter((t) => (t.summary ?? '').includes('/v1/pod/sparql'));
+    const bashApiTaskTraces = bashTraces.filter((t) => (t.summary ?? '').includes('/api/tasks'));
+    const bashApiReportTraces = bashTraces.filter((t) => (t.summary ?? '').includes('/api/reports'));
+    const sparqlControlPlaneTraces = controlPlaneTraces.filter(
+      (t) => t.route === 'POST /v1/pod/sparql' && t.actorRole === 'superagent',
+    );
+    const sparqlSelectTraces = sparqlControlPlaneTraces.filter((t) => /\bSELECT\b/iu.test(t.query ?? ''));
+    const sparqlBeatsCovered = new Set(sparqlSelectTraces.map((t) => t.beat));
+    const httpDispatchedTasks = controlPlaneTraces.filter(
+      (t) => t.route === 'POST /api/tasks' && t.actorRole === 'superagent',
+    );
+    const httpSubmittedReports = controlPlaneTraces.filter(
+      (t) => t.route === 'POST /api/reports' && t.actorRole === 'superagent',
+    );
+
+    assert(
+      macosSandboxLaunchCount >= 4,
+      `Expected real macOS sandbox-exec launches for SuperAgent (>= 4), got ${macosSandboxLaunchCount}`,
+    );
+    assert(
+      bashTraces.length >= 4 && bashSparqlTraces.length >= 3 && bashApiTaskTraces.length >= 4 && bashApiReportTraces.length >= 1,
+      `Expected sandboxed SuperAgent bash calls to SPARQL and standard HTTP APIs, got bash=${bashTraces.length}, sparql=${bashSparqlTraces.length}, tasks=${bashApiTaskTraces.length}, reports=${bashApiReportTraces.length}`,
+    );
+    assert(
+      sparqlSelectTraces.length >= 3 && sparqlBeatsCovered.has('T1') && sparqlBeatsCovered.has('T2') && sparqlBeatsCovered.has('T3'),
+      `Expected real SPARQL SELECT queries via POST /v1/pod/sparql in T1/T2/T3, got count=${sparqlSelectTraces.length}, beats=${JSON.stringify(Array.from(sparqlBeatsCovered))}`,
+    );
+    assert(
+      httpDispatchedTasks.length >= 4 && httpSubmittedReports.length >= 1,
+      `Expected standard HTTP orchestration calls (tasks>=4, reports>=1), got tasks=${httpDispatchedTasks.length}, reports=${httpSubmittedReports.length}`,
+    );
+    assert(
+      legacyToolsUsedInSandbox.length === 0 && legacyToolMentionsInSuperAgentSteps.length === 0,
+      `Legacy orchestration customTools detected! sandbox=${JSON.stringify(legacyToolsUsedInSandbox)}, steps=${JSON.stringify(legacyToolMentionsInSuperAgentSteps)}`,
+    );
+
     const workspaceFileContents = collectFilesRecursively(WORKSPACE_ROOT).map((f) => fs.readFileSync(f, 'utf8'));
     const runtimeLogContents = collectFilesRecursively(RUNTIME_ROOT)
       .filter((f) => f.endsWith('.log') || f.endsWith('.txt') || f.endsWith('.json'))
@@ -1408,6 +1644,7 @@ INSERT DATA {
 
     const auditCorpus = [
       capturedLogLines.join('\n'),
+      capturedRuntimeLines.join('\n'),
       JSON.stringify(t3State.apiTasks),
       JSON.stringify(t3State.podTasks),
       JSON.stringify(t3State.evidences),
@@ -1447,6 +1684,33 @@ INSERT DATA {
       targetModel,
       credentialRef,
       credentialLastUsedAt: activeCred.lastUsedAt,
+      option2ArchitectureAudit: {
+        macosSandboxLaunchCount,
+        sandboxToolCounts: {
+          total: sandboxedToolTraces.length,
+          bash: bashTraces.length,
+          bashSparql: bashSparqlTraces.length,
+          bashTasks: bashApiTaskTraces.length,
+          bashReports: bashApiReportTraces.length,
+          read: sandboxedToolTraces.filter((t) => t.toolName === 'read').length,
+        },
+        legacyToolsUsedInSandbox,
+        legacyToolMentionsInSuperAgentSteps,
+        controlPlaneSummary: {
+          schemaCalls: controlPlaneTraces.filter((t) => t.route === 'GET /v1/pod/sparql/schema').length,
+          sparqlSelectCalls: sparqlSelectTraces.length,
+          sparqlBeatsCovered: Array.from(sparqlBeatsCovered),
+          httpDispatchedTasks: httpDispatchedTasks.length,
+          httpCancelledTasks: controlPlaneTraces.filter((t) => t.route === 'POST /api/tasks/:taskId/cancel').length,
+          httpSubmittedReports: httpSubmittedReports.length,
+        },
+        sparqlQueryTrail: sparqlSelectTraces.map((t) => ({
+          beat: t.beat,
+          scope: t.scope,
+          rowCount: t.rowCount,
+          query: t.query,
+        })),
+      },
       beats: {
         T0: { taskId: t0Beat.taskId, runId: t0Beat.runId },
         T1: { taskId: t1Beat.taskId, runId: t1Beat.runId },
@@ -1508,6 +1772,7 @@ INSERT DATA {
       secretLeakCheck,
     });
   } finally {
+    restoreOutputTap();
     await stack.stop().catch(() => undefined);
     qleverRuntimeFixture.cleanup();
     fs.rmSync(ACCEPTANCE_ROOT, { recursive: true, force: true });

@@ -207,7 +207,7 @@ export function buildPodSparqlSchemaSummary(): PodSparqlSchemaSummary {
       const dataType = column.dataType ?? 'string';
       const curie = compactUri(predicate, usedPrefixes);
       const notes = field === 'metadata' && dataType === 'object'
-        ? 'Stored in CSS RDF as a JSON-encoded string literal; select ?metadata and filter with CONTAINS(...) or parse with jq.'
+        ? 'In CSS RDF storage, drizzle-solid materializes object metadata as a linked sub-resource node (?s udfs:metadata ?m . ?m ?p ?o . with udfs:* predicates such as udfs:agentRole, udfs:agentId, udfs:ownedPaths, udfs:superseded, udfs:supersededByTaskId, udfs:supersedesTaskId); older rows may store a JSON-encoded string literal.'
         : undefined;
       predicates.push({
         field,
@@ -245,23 +245,29 @@ export function buildPodSparqlSchemaSummary(): PodSparqlSchemaSummary {
     notes: [
       'Only read-only SELECT and ASK queries are allowed (no INSERT/DELETE/CONSTRUCT/DESCRIBE/SERVICE/FROM/GRAPH).',
       'Queries default to scope ".data/" and LIMIT 50 (maximum LIMIT 100).',
-      'In CSS RDF storage, taskResource.metadata (udfs:metadata) is stored as a JSON-encoded string literal rather than nested blank nodes; select ?metadata and filter with CONTAINS() or parse JSON in shell tools.',
+      'In CSS RDF storage, drizzle-solid stores object("metadata") (udfs:metadata) as a linked sub-resource node (?task udfs:metadata ?m . ?m ?p ?o . with predicates like udfs:agentRole, udfs:agentId, udfs:ownedPaths, udfs:superseded, udfs:supersededByTaskId, udfs:supersedesTaskId). If a row returns a JSON-encoded string literal instead, parse it with jq.',
     ],
     resources,
     examples: [
       {
-        title: 'List recent tasks with status and JSON metadata',
+        title: 'List recent tasks with status and metadata fields',
         scope: '.data/task/',
         query: [
           'PREFIX udfs: <https://undefineds.co/ns#>',
           'PREFIX dcterms: <http://purl.org/dc/terms/>',
-          'SELECT ?task ?title ?status ?updatedAt ?metadata WHERE {',
+          'SELECT ?task ?title ?status ?agentRole ?agentId ?ownedPath ?superseded ?supersededBy WHERE {',
           '  ?task a udfs:Task ;',
           '        udfs:status ?status .',
           '  OPTIONAL { ?task dcterms:title ?title . }',
-          '  OPTIONAL { ?task dcterms:modified ?updatedAt . }',
-          '  OPTIONAL { ?task udfs:metadata ?metadata . }',
-          '} ORDER BY DESC(?updatedAt) LIMIT 20',
+          '  OPTIONAL {',
+          '    ?task udfs:metadata ?m .',
+          '    OPTIONAL { ?m udfs:agentRole ?agentRole . }',
+          '    OPTIONAL { ?m udfs:agentId ?agentId . }',
+          '    OPTIONAL { ?m udfs:ownedPaths ?ownedPath . }',
+          '    OPTIONAL { ?m udfs:superseded ?superseded . }',
+          '    OPTIONAL { ?m udfs:supersededByTaskId ?supersededBy . }',
+          '  }',
+          '} LIMIT 50',
         ].join('\n'),
       },
       {
@@ -276,8 +282,8 @@ export function buildPodSparqlSchemaSummary(): PodSparqlSchemaSummary {
           '       udfs:status ?status .',
           '  OPTIONAL {',
           '    ?evidence a udfs:Evidence ;',
-          '              udfs:run ?run ;',
-          '              dcterms:description ?summary .',
+          '              udfs:run ?run .',
+          '    OPTIONAL { ?evidence dcterms:abstract ?summary . }',
           '  }',
           '} LIMIT 20',
         ].join('\n'),
