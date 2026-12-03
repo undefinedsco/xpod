@@ -16,6 +16,7 @@ import {
   type ConnectBeginResult,
   type ConnectCredentialRecord,
   type DeviceCodeProtocolDescriptor,
+  type OAuthRefreshClaimTarget,
   type PodCredentialRepository,
   type ProviderConnectServiceOptions,
 } from '../../../src/api/ai-gateway/connect';
@@ -1820,6 +1821,28 @@ describe('DeviceCodeConnectAdapter', () => {
     });
     expect(result.oauthCredential?.accountId).toBe(issuer === 'kimi-auth' ? 'kimi-auth:account-123' : undefined);
     expect(result.oauthCredential?.accountSubject).toBe(issuer === 'kimi-auth' ? 'kimi-auth:subject-123' : undefined);
+  });
+
+  it('propagates cancellation to the device OAuth token request', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller disconnected');
+    const fetchToken = vi.fn(async (_url: string, init?: RequestInit) => {
+      expect(init?.signal?.aborted).toBe(false);
+      controller.abort(reason);
+      init?.signal?.throwIfAborted();
+      return Response.json({});
+    });
+    const adapter = new DeviceCodeConnectAdapter({
+      fetch: fetchToken as typeof fetch,
+      attempts: new InMemoryConnectAttemptStore(), credentialRepository: new RecordingCredentialRepository(),
+      vault: vault(), deployment: 'cloud', integration: kimiOAuthIntegration(), signingSecret: 'connect-signing-secret',
+    });
+
+    await expect(adapter.refreshCallerOwned({
+      webId: WEB_ID, deployment: 'cloud', provider: 'kimi', credentialId: 'test',
+      refreshToken: 'fixture-refresh', expectedVersion: 1, signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(fetchToken).toHaveBeenCalledTimes(1);
   });
 
   it('refreshes a caller-owned OAuth secret without reading or writing the Pod repository', async () => {
@@ -5110,6 +5133,83 @@ describe('ProviderConnectService use-time session renewal', () => {
     expect(JSON.stringify(row)).not.toMatch(/renewed-access|renewed-refresh/u);
   });
 
+  it('releases its exact reservation if cancelled before sending the refresh', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller disconnected');
+    const claimOAuthRefresh = vi.fn(async (_claim: OAuthRefreshClaimTarget) => {
+      controller.abort(reason);
+      return true;
+    });
+    const releaseOAuthRefresh = vi.fn(async () => true);
+    const repository = Object.assign(new RecordingCredentialRepository(), { claimOAuthRefresh, releaseOAuthRefresh });
+    const row = await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'expired-access', refreshToken: 'stored-refresh', expiresAt: PAST,
+    });
+    const service = renewalService(repository);
+    const refresh = vi.spyOn(service, 'refreshCallerOwned');
+
+    await expect(service.renewCredential(renewInput({ signal: controller.signal }))).rejects.toBe(reason);
+
+    expect(claimOAuthRefresh).toHaveBeenCalledTimes(1);
+    const [claim] = claimOAuthRefresh.mock.calls[0];
+    expect(releaseOAuthRefresh).toHaveBeenCalledTimes(1);
+    expect(releaseOAuthRefresh).toHaveBeenCalledWith(expect.objectContaining({
+      credentialId: row.id, claimId: claim.claimId, expectedVersion: row.version,
+    }));
+    expect(refresh).not.toHaveBeenCalled();
+    expect(repository.rows[0]).toEqual(row);
+  });
+
+  it('requires reauthorization if cancellation leaves the refresh outcome unknown', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller disconnected');
+    const repository = Object.assign(new RecordingCredentialRepository(), {
+      claimOAuthRefresh: vi.fn(async () => true),
+      releaseOAuthRefresh: vi.fn(async () => true),
+    });
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'expired-access', refreshToken: 'stored-refresh', expiresAt: PAST,
+    });
+    const service = renewalService(repository);
+    const refresh = vi.spyOn(service, 'refreshCallerOwned').mockImplementation(async () => {
+      controller.abort(reason);
+      throw reason;
+    });
+
+    await expect(service.renewCredential(renewInput({ signal: controller.signal }))).rejects.toBe(reason);
+
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledWith(expect.objectContaining({ signal: controller.signal }));
+    expect(repository.releaseOAuthRefresh).not.toHaveBeenCalled();
+    expect(repository.rows[0]).toMatchObject({
+      version: 1, reauthRequired: true, metadata: { reauthReason: 'refresh_outcome_unknown' },
+    });
+    await expect(service.renewCredential(renewInput())).resolves.toBe(false);
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('persists fully received token rotation even if the inference caller disconnects', async () => {
+    const controller = new AbortController();
+    const repository = Object.assign(new RecordingCredentialRepository(), {
+      claimOAuthRefresh: vi.fn(async () => true),
+    });
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'expired-access', refreshToken: 'stored-refresh', expiresAt: PAST,
+    });
+    const service = renewalService(repository);
+    vi.spyOn(service, 'refreshCallerOwned').mockImplementation(async () => {
+      controller.abort();
+      return connectResult({ accessToken: 'next-access', refreshToken: 'next-refresh', expiresAt: FUTURE });
+    });
+
+    await expect(service.renewCredential(renewInput({ signal: controller.signal }))).resolves.toBe(true);
+
+    expect(repository.rows[0]).toMatchObject({ version: 2, reauthRequired: false });
+    await expect(storedSecret(repository)).resolves.toMatchObject({
+      accessToken: 'next-access', refreshToken: 'next-refresh',
+    });
+  });
+
   it('re-reads a rotated local session source on demand without calling the provider refresh', async () => {
     const repository = new RecordingCredentialRepository();
     await seedCredential(repository, {
@@ -5521,6 +5621,7 @@ describe('ProviderConnectService + AiGatewayService integrated session renewal',
       oauthCredential: { accessToken: NEW_ACCESS, refreshToken: 'kimi-refresh-2', expiresAt: FUTURE },
     } as unknown as ConnectBeginResult);
 
+    const renew = vi.spyOn(connect, 'renewCredential');
     const store: GatewayCredentialStore = {
       listCredentials: async ({ webId, deployment }) => repository.rows
         .filter((row) => row.webId === webId
@@ -5550,6 +5651,7 @@ describe('ProviderConnectService + AiGatewayService integrated session renewal',
         observedVersion: input.observedVersion,
         reason: input.reason,
         auth: input.auth,
+        signal: input.signal,
       }),
     };
 
@@ -5585,6 +5687,7 @@ describe('ProviderConnectService + AiGatewayService integrated session renewal',
       execute,
       forwarded,
       refresh,
+      renew,
       row: () => repository.rows[0],
     };
   }
@@ -5640,7 +5743,10 @@ describe('ProviderConnectService + AiGatewayService integrated session renewal',
     const fixture = await integratedFixture({ expiresAt: PAST });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const tokenExchangeStarted = new Promise<void>((resolve) => { entered = resolve; });
     fixture.refresh.mockImplementation(async () => {
+      entered();
       await gate;
       return {
         mode: 'deviceCodeOAuth',
@@ -5653,17 +5759,29 @@ describe('ProviderConnectService + AiGatewayService integrated session renewal',
     });
 
     const controller = new AbortController();
-    const cancelled = run(fixture.service, controller.signal).then(() => undefined, (error: unknown) => error);
     const survivor = run(fixture.service);
-    // Let both callers reach the shared renewal before cancelling one of them.
-    await Promise.resolve();
-    controller.abort();
-    release();
-
-    const error = await cancelled;
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toMatch(/aborted/iu);
-    await survivor;
+    try {
+      await tokenExchangeStarted;
+      const cancelled = run(fixture.service, controller.signal).catch((error: unknown) => error);
+      await vi.waitFor(() => expect(fixture.renew).toHaveBeenCalledTimes(2));
+      controller.abort();
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const result = await Promise.race([
+          cancelled,
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error('Cancelled waiter stayed behind the active refresh')), 1_000);
+          }),
+        ]);
+        expect(result).toMatchObject({ name: 'AbortError' });
+        expect(fixture.execute).not.toHaveBeenCalled();
+      } finally {
+        clearTimeout(timeout);
+      }
+    } finally {
+      release();
+      await survivor;
+    }
 
     // One refresh for two callers; the cancelled waiter emits no upstream request, the other does.
     expect(fixture.refresh).toHaveBeenCalledTimes(1);

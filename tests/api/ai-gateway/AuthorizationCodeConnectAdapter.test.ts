@@ -226,6 +226,24 @@ function makeAdapter(options: {
 }
 
 describe('AuthorizationCodeConnectAdapter', () => {
+  it('propagates cancellation to the browser OAuth token request', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller disconnected');
+    const fetchToken = vi.fn(async (_url: string, init?: RequestInit) => {
+      expect(init?.signal?.aborted).toBe(false);
+      controller.abort(reason);
+      init?.signal?.throwIfAborted();
+      return Response.json({});
+    });
+    const { adapter } = makeAdapter({ fetch: fetchToken as typeof fetch });
+
+    await expect(adapter.refreshCallerOwned({
+      webId: WEB_ID, deployment: 'local', provider: 'openai', credentialId: 'test',
+      refreshToken: 'fixture-refresh', expectedVersion: 1, signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(fetchToken).toHaveBeenCalledTimes(1);
+  });
+
   const localAuth = {
     type: 'solid' as const, webId: WEB_ID, authorizedPodUrl: 'https://id.example/alice/',
   };

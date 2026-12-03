@@ -87,6 +87,7 @@ export interface GatewayCredentialRenewalRequest {
   observedVersion?: number;
   reason: GatewayCredentialRenewalReason;
   auth?: AuthContext;
+  signal?: AbortSignal;
 }
 
 export interface GatewayCredentialStore {
@@ -632,7 +633,7 @@ export class AiGatewayService {
         // a login that only proved identity must not be refreshed into a paid session.
         const executionGrant = await this.assertCredentialAdmitted(route, credential, input.auth);
         if (!credential.executionHostConnection
-          && await this.renewCredentialIfExpired(input.principal, credential, input.auth, renewalAttempted)) {
+          && await this.renewCredentialIfExpired(input.principal, credential, input.auth, renewalAttempted, input.signal)) {
           // The stored secret was replaced; reload the same row so the provider call below opens the
           // renewed token instead of the stale route snapshot.
           route = await this.applyRenewedCredential(input.principal, input.auth, route, credential);
@@ -711,9 +712,11 @@ export class AiGatewayService {
             input.auth,
             'authentication_failed',
             renewalAttempted,
+            input.signal,
           );
         if (renewed) {
           const fresh = await this.reloadCredential(input.principal, input.auth, credential);
+          if (input.signal?.aborted) throw abortError();
           // Only retry once the renewed row is observable; retrying with the stale secret would
           // repeat the exact request the provider just rejected.
           if (fresh) {
@@ -805,12 +808,13 @@ export class AiGatewayService {
     credential: StoredGatewayCredential,
     auth: AuthContext,
     renewalAttempted: Set<string>,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     const expiresAt = credential.expiresAt?.getTime();
     if (expiresAt === undefined || expiresAt > this.now().getTime()) {
       return false;
     }
-    return this.tryRenewCredential(principal, credential, auth, 'expired', renewalAttempted);
+    return this.tryRenewCredential(principal, credential, auth, 'expired', renewalAttempted, signal);
   }
 
   /**
@@ -824,14 +828,16 @@ export class AiGatewayService {
     auth: AuthContext,
     reason: GatewayCredentialRenewalReason,
     renewalAttempted: Set<string>,
+    signal?: AbortSignal,
   ): Promise<boolean> {
+    if (signal?.aborted) throw abortError();
     const renew = this.credentials.renewCredential;
     if (!renew || credential.authMode !== 'deviceCodeOAuth' || renewalAttempted.has(credential.id)) {
       return false;
     }
     renewalAttempted.add(credential.id);
     try {
-      return await renew.call(this.credentials, {
+      const renewed = await renew.call(this.credentials, {
         webId: principal.webId,
         deployment: this.deployment,
         provider: credential.provider,
@@ -840,8 +846,12 @@ export class AiGatewayService {
         observedVersion: credential.version,
         reason,
         auth,
+        signal,
       });
+      if (signal?.aborted) throw abortError();
+      return renewed;
     } catch (error) {
+      if (signal?.aborted) throw abortError();
       if (isReauthRequiredError(error)) throw error;
       // Log a typed safe code only: a raw error message could carry upstream token/response text.
       this.logger.warn(

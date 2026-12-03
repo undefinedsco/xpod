@@ -22,6 +22,7 @@ import type { EncryptedCredentialSecret } from '../credentials/KeyWrapper';
 import type { CredentialVault, GatewayPrincipal, ProviderSecret } from '../credentials/CredentialVault';
 import type { ExecutionHostCredentialPool } from '../credentials/ExecutionHostConnection';
 import { createStoredOAuthRefreshClaim } from '../credentials/StoredOAuthRefresh';
+import { PiCredentialLockRegistry } from '../credentials/PiConnectionCredentialStore';
 import { GatewayProtocolError } from '../errors';
 import type { GatewayDeployment } from '../auth/InvocationTokenCodec';
 import {
@@ -87,7 +88,7 @@ const credentialUpdateLocks = new Map<string, Promise<void>>();
  * coalesce into a single provider refresh. Separate from `credentialUpdateLocks` because the
  * renewal body persists through the CAS update path, which takes that lock itself.
  */
-const credentialRenewalLocks = new Map<string, Promise<void>>();
+const credentialRenewalLocks = new PiCredentialLockRegistry();
 
 export type ConnectMode = 'browserAssistedApiKey' | OAuthConnectMode | 'connectUnsupported';
 export type ConnectAttemptStatus =
@@ -189,6 +190,7 @@ export interface RefreshInput {
 type ManagedRefreshInput = RefreshInput & { refreshClaimId?: string };
 
 export interface CallerOwnedOAuthRefreshInput extends RefreshInput {
+  signal?: AbortSignal;
   credentialId: string;
   refreshToken: string;
   expectedVersion: number;
@@ -1725,6 +1727,7 @@ export class DeviceCodeConnectAdapter extends SignedConnectAttemptAdapterBase {
       refresh,
       this.clientId,
       input.refreshToken,
+      input.signal,
     );
     const body = refreshResult.body;
     if (!refreshResult.ok) {
@@ -1851,7 +1854,7 @@ export class DeviceCodeConnectAdapter extends SignedConnectAttemptAdapterBase {
     return {
       ...init,
       redirect: 'error',
-      signal: requestTimeoutSignal(this.requestTimeoutMs),
+      signal: requestTimeoutSignal(this.requestTimeoutMs, init.signal),
     };
   }
 
@@ -2161,6 +2164,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
       refresh,
       this.clientId,
       input.refreshToken,
+      input.signal,
     );
     const body = refreshResult.body;
     if (!refreshResult.ok) {
@@ -2389,7 +2393,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
     return {
       ...init,
       redirect: 'error',
-      signal: requestTimeoutSignal(this.requestTimeoutMs),
+      signal: requestTimeoutSignal(this.requestTimeoutMs, init.signal),
     };
   }
 
@@ -3085,10 +3089,13 @@ export class ProviderConnectService {
     observedVersion?: number;
     reason: 'expired' | 'authentication_failed';
     auth?: AuthContext;
+    signal?: AbortSignal;
   }): Promise<boolean> {
+    input.signal?.throwIfAborted();
     if (!this.credentialRepository || !this.vault) return false;
     const provider = normalizeProvider(input.provider);
-    return withCredentialRenewalLock(JSON.stringify([input.webId, input.credentialId]), async () => {
+    return credentialRenewalLocks.run(JSON.stringify([input.webId, input.credentialId]), input.signal, async () => {
+      input.signal?.throwIfAborted();
       const current = await this.credentialRepository!.getCredentialById({
         webId: input.webId,
         provider,
@@ -3096,6 +3103,7 @@ export class ProviderConnectService {
         credentialId: input.credentialId,
         auth: input.auth,
       });
+      input.signal?.throwIfAborted();
       // A revoked or deliberately disabled credential must not be renewed back into service.
       if (!current || current.status !== 'active' || current.enabled === false || current.reauthRequired) return false;
       if (current.authMode !== 'deviceCodeOAuth') return false;
@@ -3115,6 +3123,7 @@ export class ProviderConnectService {
         provider,
         current.encryptedSecret,
       );
+      input.signal?.throwIfAborted();
       const valid = (dateFrom(secret.expiresAt)?.getTime() ?? Infinity) > Date.now();
       const versionChanged = input.observedVersion !== undefined && current.version !== input.observedVersion;
       if (valid) {
@@ -3139,11 +3148,21 @@ export class ProviderConnectService {
             rejectUnchangedAccessToken: input.reason === 'authentication_failed',
           })
         : undefined;
+      input.signal?.throwIfAborted();
       let refreshClaimId: string | undefined;
       if (!next) {
-        const reservation = await this.reserveOAuthRefresh(input, current, secret);
+        const query = {
+          webId: input.webId, provider, deployment: input.deployment, auth: input.auth,
+        };
+        const reservation = await this.reserveOAuthRefresh(query, current, secret);
+        if (input.signal?.aborted) {
+          if (reservation?.claim) {
+            await this.credentialRepository!.releaseOAuthRefresh?.(reservation.claim).catch(() => undefined);
+          }
+          input.signal.throwIfAborted();
+        }
         if (!reservation) return false;
-        refreshClaimId = reservation.claimId;
+        refreshClaimId = reservation.claim?.claimId;
         try {
           next = await this.refreshCallerOwnedSecret(secret, {
             webId: input.webId,
@@ -3153,10 +3172,12 @@ export class ProviderConnectService {
             credentialId: current.id,
             expectedVersion: current.version ?? 0,
             auth: input.auth,
+            ...(input.signal ? { signal: input.signal } : {}),
           });
         } catch (error) {
           if (!(error instanceof Error) || error.message !== 'local_session_reauth_required') {
-            if (refreshClaimId) await this.flagUnsettledRefresh(input, current);
+            if (refreshClaimId) await this.flagUnsettledRefresh(query, current);
+            input.signal?.throwIfAborted();
             return false;
           }
           await this.credentialRepository!.markReauthRequired({
@@ -3168,6 +3189,7 @@ export class ProviderConnectService {
             expectedVersion: current.version,
             auth: input.auth,
           });
+          input.signal?.throwIfAborted();
           throw new GatewayProtocolError('Provider session requires re-authorization', {
             code: 'credential_unavailable',
             status: 401,
@@ -3175,8 +3197,8 @@ export class ProviderConnectService {
           });
         }
       }
-      // Commit rotated refresh material even when the access token is still
-      // unusable. The inference caller must not retry with that access token.
+      // The provider may already have rotated the token. Persist the returned
+      // result even if the inference caller has since disconnected.
       const stillRejected = input.reason === 'authentication_failed' && next.accessToken === secret.accessToken;
       if (stillRejected && !refreshClaimId) return false;
       const health = stillRejected ? 'reauthRequired' : current.health === 'disabled' ? 'disabled' : 'healthy';
@@ -3553,12 +3575,13 @@ export class ProviderConnectService {
         code: 'credential_unavailable', status: 409,
       });
     }
+    const refreshClaimId = reservation.claim?.claimId;
     try {
-      const refreshed = await adapter.refresh({ ...input, refreshClaimId: reservation.claimId }, current, secret);
-      if (!refreshed && reservation.claimId) await this.flagUnsettledRefresh(input, current);
+      const refreshed = await adapter.refresh({ ...input, refreshClaimId }, current, secret);
+      if (!refreshed && refreshClaimId) await this.flagUnsettledRefresh(input, current);
       return refreshed;
     } catch (error) {
-      if (reservation.claimId) {
+      if (refreshClaimId) {
         await this.flagUnsettledRefresh(input, current);
       } else if (remainingAttempts > 0 && isVersionConflict(error)) {
         const latest = await this.getRefreshCredential(input);
@@ -3575,11 +3598,11 @@ export class ProviderConnectService {
     input: ProviderCredentialQuery,
     current: ConnectCredentialRecord,
     secret: ProviderSecret,
-  ): Promise<{ claimId?: string } | undefined> {
+  ): Promise<{ claim?: OAuthRefreshClaimTarget } | undefined> {
     const refreshToken = stringFrom(secret.refreshToken);
     if (!this.credentialRepository?.claimOAuthRefresh || !refreshToken) return {};
     const claim = createStoredOAuthRefreshClaim(input, current, refreshToken);
-    return await this.credentialRepository.claimOAuthRefresh(claim) ? { claimId: claim.claimId } : undefined;
+    return await this.credentialRepository.claimOAuthRefresh(claim) ? { claim } : undefined;
   }
 
   private async flagUnsettledRefresh(input: ProviderCredentialQuery, current: ConnectCredentialRecord): Promise<void> {
@@ -5258,9 +5281,11 @@ async function executeOAuthRefreshRequest(
   refresh: { endpoint: string; headers?: Record<string, string> },
   clientId: string,
   refreshToken: string,
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; body: Record<string, unknown> }> {
   const response = await fetchImpl(refresh.endpoint, request({
     method: 'POST',
+    signal,
     headers: withProtocolHeaders({ 'Content-Type': 'application/x-www-form-urlencoded' }, refresh.headers),
     body: new URLSearchParams(metadataWithoutUndefined({
       grant_type: 'refresh_token',
@@ -5333,9 +5358,10 @@ function requireProtocolStringField(body: Record<string, unknown>, field: string
   throw new Error(`Provider response missing required field: ${fields[0]}`);
 }
 
-function requestTimeoutSignal(timeoutMs: number): AbortSignal | undefined {
+function requestTimeoutSignal(timeoutMs: number, signal?: AbortSignal | null): AbortSignal | undefined {
   const timeoutFactory = (AbortSignal as unknown as { timeout?: (milliseconds: number) => AbortSignal }).timeout;
-  return typeof timeoutFactory === 'function' ? timeoutFactory(timeoutMs) : undefined;
+  const timeout = typeof timeoutFactory === 'function' ? timeoutFactory(timeoutMs) : undefined;
+  return signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
 }
 
 function requireStringField(body: Record<string, unknown>, field: string): void {
@@ -5439,20 +5465,6 @@ function offeringMatchesAuthMode(
   }
   if (authMode === 'local') return offeringAuthModes.includes('local');
   return offeringAuthModes.includes('oauth') || offeringAuthModes.includes('deviceCode');
-}
-
-async function withCredentialRenewalLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
-  const previous = credentialRenewalLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const pending = new Promise<void>((resolve) => { release = resolve; });
-  credentialRenewalLocks.set(key, pending);
-  await previous;
-  try {
-    return await operation();
-  } finally {
-    release();
-    if (credentialRenewalLocks.get(key) === pending) credentialRenewalLocks.delete(key);
-  }
 }
 
 async function updateByCredentialIdAndVersion(params: {

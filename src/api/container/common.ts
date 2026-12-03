@@ -503,6 +503,7 @@ export function registerCommonServices(
             observedVersion: input.observedVersion,
             reason: input.reason,
             auth: input.auth,
+            signal: input.signal,
           }),
       });
       return cradle.platformGatewayConfiguration ? new PlatformGatewayCredentialStore({

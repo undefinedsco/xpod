@@ -1499,6 +1499,41 @@ describe('AiGatewayService credential renewal', () => {
     expect(store.recordFailure).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { expiresAt: EXPIRED, reason: 'expired', providerAttempts: 0 },
+    { expiresAt: VALID, reason: 'authentication_failed', providerAttempts: 1 },
+  ])('stops a cancelled $reason renewal before retry or health recording', async ({
+    expiresAt, reason, providerAttempts,
+  }) => {
+    const controller = new AbortController();
+    const renewCredential = vi.fn(async () => {
+      controller.abort();
+      return true;
+    });
+    const { service, store, execute } = serviceWith([subscriptionCredential(expiresAt)], NOW, {
+      renewCredential,
+      vaultOpen: vi.fn(async () => OAUTH_SECRET),
+      execute: async function*() {
+        throw authenticationFailure();
+      },
+    });
+    const warn = vi.spyOn((service as unknown as { logger: { warn: (message: string) => void } }).logger, 'warn');
+
+    const execution = await service.execute({
+      auth: AUTH, protocol: 'chatCompletions', body: body(), signal: controller.signal,
+    });
+    await expect(drain(execution.events)).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(renewCredential).toHaveBeenCalledTimes(1);
+    expect(renewCredential).toHaveBeenCalledWith(expect.objectContaining({
+      reason, signal: controller.signal,
+    }));
+    expect(execute).toHaveBeenCalledTimes(providerAttempts);
+    expect(store.recordFailure).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
   it('does not retry with a credential disabled between renewal and reload', async () => {
     const row = subscriptionCredential(VALID);
     const credentials = [row];
