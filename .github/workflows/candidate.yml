@@ -1703,13 +1703,14 @@ jobs:
       # M1 (cold runner): the desktop native producer (scripts/build-bun-single.js)
       # hard-requires dist/index.js + dist/components/components.jsonld, which a
       # fresh checkout does not have. Compile the root outputs BEFORE the desktop
-      # build. This is the SAME step that previously ran after it - moved, not
-      # duplicated; the packed tarball still consumes the same outputs.
+      # build. Regenerate the root package's static surfaces from this checkout
+      # so its tarball uses current assets instead of the checked-in snapshots.
       - name: Compile root package outputs consumed by the packed tarball
         run: |
           set -euo pipefail
           bun run build:ts
           bun run build:components
+          bun run build:ui
           test -s dist/runtime/index.js
           test -s dist/components/components.jsonld
       - name: Build desktop with the accepted native runtime
