@@ -50,7 +50,7 @@ test('normal API bundle stage and archive callbacks require strict receipts, sta
     put('src/api/runs/PiAgentRuntimeWorker.ts',"import './PiAgentRuntimeDriver';import '../../runtime/package-root';async function main(){}if(require.main===module){main().catch(error=>{process.exitCode=1;});}");
     put('src/storage/ObservableResourceStore.ts',"import {PassthroughStore} from '@solid/community-server';export class ObservableResourceStore extends PassthroughStore{}");
     for(const file of ['packages/xpod-cli/src/module-catalog.ts','packages/xpod-cli/src/manifest.ts','packages/xpod-cli/src/source-materials.ts','scripts/lib/helper.ts','scripts/agentfs-native-ci/supervise.py','docs/testing/api-bundle-materials.md','docs/testing/physical-module-native-materials.md'])put(file,'fixture');
-    for(const target of ['dashboard','settings'])put('static/'+target+'/index.html',target);
+    put('static/settings/index.html','settings');
     const packTool = await writeApiPackFixture(root);
     for(const args of [['init','-q'],['add','.'],['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture']])assert.equal(spawnSync('git',args,{cwd:root}).status,0);
     fs.mkdirSync(build,{recursive:true});
@@ -73,13 +73,13 @@ test('normal API bundle stage and archive callbacks require strict receipts, sta
     fs.writeFileSync(staticRecord, staticBytes);
     assert.throws(()=>verifyApiStageMaterials(root,build,stage),/ENOENT/);
     attachApiSourcekit(root,stage,plan);verifyApiStageMaterials(root,build,stage);
-    const originalLog = build + '/static-dashboard.raw.log';
+    const originalLog = build + '/static-settings.raw.log';
     const originalLogBytes = fs.readFileSync(originalLog);
     fs.appendFileSync(originalLog, 'drift');
     assert.throws(() => retainStaticBuildLogs(build, apiSourceMaterialsRoot(stage), plan.staticProducts), /log changed/);
     fs.writeFileSync(originalLog, originalLogBytes);
     retainStaticBuildLogs(build, apiSourceMaterialsRoot(stage), plan.staticProducts);
-    assert.deepEqual(fs.readFileSync(apiSourceMaterialsRoot(stage)+'/static-builds/static-dashboard.raw.log'), originalLogBytes);
+    assert.deepEqual(fs.readFileSync(apiSourceMaterialsRoot(stage)+'/static-builds/static-settings.raw.log'), originalLogBytes);
     fs.writeFileSync(staticRecord, JSON.stringify({...plan.staticProducts, builds: []}, null, 2) + '\n');
     assert.throws(() => verifyApiStageMaterials(root,build,stage), /static build receipt drift/);
     fs.writeFileSync(staticRecord, staticBytes);
@@ -137,7 +137,7 @@ test('normal API bundle stage and archive callbacks require strict receipts, sta
     assert.throws(() => prepareApiBundleStage(root, build), /source map must bind exactly one call/);
     fs.writeFileSync(mapPath, originalMap);
     fs.writeFileSync(receiptFile, originalReceipt);
-    fs.appendFileSync(stage+'/static/dashboard/index.html','drift');
+    fs.appendFileSync(stage+'/static/settings/index.html','drift');
     assert.throws(()=>packPhysicalModule(stage,base+'/rejected.tgz',{moduleId:'api',entry:'entry.mjs',verifyArchiveMaterials:()=>verifyApiStageMaterials(root,build,stage)}),/static asset drift/);assert.equal(fs.existsSync(base+'/rejected.tgz'),false);
   }finally{fs.rmSync(base,{recursive:true,force:true});}
 }, API_BUILD_INTEGRATION_TIMEOUT_MS);
