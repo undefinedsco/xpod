@@ -81,7 +81,16 @@ export interface TaskMaterializerOptions<TContext = StoreContext> {
   agentProfileResolver?: PodAgentProfileResolver<TContext>;
   /** Optional controlled callback fired once when a materialized Run reaches a terminal status. */
   onRunFinished?: RunFinishedCallback<TContext>;
+  /** Stable identifier recorded in `run.leaseOwner` while this materializer executes a Run. */
+  leaseOwner?: string;
+  /** Lease duration in Unix seconds (matching `nowTimestamp()`). Defaults to 120s. */
+  leaseDurationSeconds?: number;
+  /** Periodic lease renewal interval in milliseconds. Defaults to 30_000ms. */
+  heartbeatIntervalMs?: number;
 }
+
+const DEFAULT_LEASE_DURATION_SECONDS = 120;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 
 export class TaskMaterializer<TContext = StoreContext> {
   private readonly store: ChatKitStore<TContext> & RunStore<TContext>;
@@ -93,6 +102,9 @@ export class TaskMaterializer<TContext = StoreContext> {
   private readonly requireAiConnectionsInvocationKeyIssuer: boolean;
   private readonly agentProfileResolver: PodAgentProfileResolver<TContext>;
   private readonly onRunFinished?: RunFinishedCallback<TContext>;
+  private readonly leaseOwner: string;
+  private readonly leaseDurationSeconds: number;
+  private readonly heartbeatIntervalMs: number;
 
   public constructor(options: TaskMaterializerOptions<TContext>) {
     this.store = options.store;
@@ -106,6 +118,9 @@ export class TaskMaterializer<TContext = StoreContext> {
     this.agentProfileResolver = options.agentProfileResolver
       ?? ((agentId, ctx) => resolvePodAgentProfileForRun(agentId, ctx as StoreContext | undefined));
     this.onRunFinished = options.onRunFinished;
+    this.leaseOwner = options.leaseOwner?.trim() || `task-materializer-${process.pid}-${generateId('lease')}`;
+    this.leaseDurationSeconds = options.leaseDurationSeconds ?? DEFAULT_LEASE_DURATION_SECONDS;
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   }
 
   public async materialize(input: {
@@ -445,6 +460,84 @@ export class TaskMaterializer<TContext = StoreContext> {
     let runtimeError: string | undefined;
     const prompt = run.prompt ?? task.prompt;
     let monitor: Awaited<ReturnType<typeof monitorRunCancellation<TContext>>> | undefined;
+    let stopped = false;
+    let renewing = false;
+    let activeHeartbeat: Promise<void> | undefined;
+    let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+
+    const stopHeartbeat = async (): Promise<void> => {
+      stopped = true;
+      if (heartbeatTimer !== undefined) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = undefined;
+      }
+      if (activeHeartbeat) {
+        await activeHeartbeat;
+      }
+    };
+
+    const renewHeartbeat = async (): Promise<void> => {
+      if (renewing || stopped || run.status !== RunStatus.RUNNING || monitor?.signal.aborted) {
+        return;
+      }
+      renewing = true;
+      try {
+        const now = nowTimestamp();
+        const leaseExpiresAt = now + this.leaseDurationSeconds;
+        if (this.store.renewRunLease) {
+          const renewed = await this.store.renewRunLease({
+            runId: run.id,
+            leaseOwner: this.leaseOwner,
+            leaseExpiresAt,
+            now,
+          }, context);
+          if (renewed && !stopped && run.status === RunStatus.RUNNING) {
+            run.heartbeatAt = renewed.heartbeatAt;
+            run.leaseExpiresAt = renewed.leaseExpiresAt;
+            run.updatedAt = renewed.updatedAt;
+          }
+        } else {
+          const fresh = await this.store.loadRun(run.id, context);
+          if (
+            !stopped
+            && !monitor?.signal.aborted
+            && fresh.status === RunStatus.RUNNING
+            && fresh.cancelRequestedAt === undefined
+            && fresh.leaseOwner === this.leaseOwner
+          ) {
+            fresh.heartbeatAt = now;
+            fresh.leaseExpiresAt = leaseExpiresAt;
+            fresh.updatedAt = now;
+            await this.store.saveRun(fresh, context);
+            if (!stopped && fresh.status === RunStatus.RUNNING) {
+              run.heartbeatAt = fresh.heartbeatAt;
+              run.leaseExpiresAt = fresh.leaseExpiresAt;
+              run.updatedAt = fresh.updatedAt;
+            }
+          }
+        }
+      } catch (heartbeatError) {
+        getLoggerFor(this).warn(`Failed to renew lease heartbeat for run ${run.id}: ${String(heartbeatError)}`);
+      } finally {
+        renewing = false;
+      }
+    };
+
+    if (this.heartbeatIntervalMs > 0) {
+      heartbeatTimer = setInterval(() => {
+        if (renewing || stopped) {
+          return;
+        }
+        const tick = renewHeartbeat();
+        activeHeartbeat = tick.finally(() => {
+          if (activeHeartbeat === tick) {
+            activeHeartbeat = undefined;
+          }
+        });
+      }, this.heartbeatIntervalMs);
+      (heartbeatTimer as { unref?: () => void }).unref?.();
+    }
+
     try {
       const conversation = await this.loadConversation(threadRef, userMessage.id, context);
       const retrievedContext = await this.retrieveRunContext({
@@ -518,6 +611,7 @@ export class TaskMaterializer<TContext = StoreContext> {
           const approvalIri = await persistRunApproval({ store: this.store, run, event, context });
           run.metadata = { ...run.metadata, assistantItemId: assistantItem.id,
             waitingTool: { itemId: toolItem.id, requestId: event.requestId, name: event.name, ...(approvalIri ? { approval: approvalIri } : {}) } };
+          await stopHeartbeat();
           await this.finishRun(run, RunStatus.WAITING_INPUT, context, `Tool call ${event.name} requires steering`);
           assistantItem.status = 'incomplete';
           assistantItem.content = [{ type: 'output_text', text: fullText }];
@@ -531,6 +625,7 @@ export class TaskMaterializer<TContext = StoreContext> {
             message: event.message,
             data: { workspace: event.workspace },
           });
+          await stopHeartbeat();
           await this.finishRun(run, RunStatus.WAITING_RUNNER, context, event.message);
           assistantItem.status = 'incomplete';
           assistantItem.content = [{ type: 'output_text', text: fullText }];
@@ -548,7 +643,15 @@ export class TaskMaterializer<TContext = StoreContext> {
     } catch (error) {
       if (!monitor?.signal.aborted) runtimeError = String(error);
     } finally {
+      stopped = true;
+      if (heartbeatTimer !== undefined) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = undefined;
+      }
       monitor?.dispose();
+      if (activeHeartbeat) {
+        await activeHeartbeat;
+      }
     }
 
     if (monitor?.error) runtimeError = `Unable to read execution state: ${String(monitor.error)}`;
@@ -691,6 +794,9 @@ export class TaskMaterializer<TContext = StoreContext> {
     const now = nowTimestamp();
     run.status = RunStatus.RUNNING;
     run.startedAt = now;
+    run.leaseOwner = this.leaseOwner;
+    run.heartbeatAt = now;
+    run.leaseExpiresAt = now + this.leaseDurationSeconds;
     run.updatedAt = now;
     await this.store.saveRun(run, context);
     if (run.cancelRequestedAt || (run as RunRecordData).status === RunStatus.CANCELLED) {
@@ -713,6 +819,9 @@ export class TaskMaterializer<TContext = StoreContext> {
     const now = nowTimestamp();
     run.status = status;
     run.completedAt = this.isWaitingStatus(status) ? undefined : now;
+    run.leaseOwner = undefined;
+    run.leaseExpiresAt = undefined;
+    run.heartbeatAt = now;
     run.updatedAt = now;
     run.error = error;
     await this.store.saveRun(run, context);

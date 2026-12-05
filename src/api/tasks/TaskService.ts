@@ -71,6 +71,9 @@ export interface TaskServiceOptions<TContext = StoreContext> {
   requireAiConnectionsInvocationKeyIssuer?: boolean;
   agentProfileResolver?: PodAgentProfileResolver<TContext>;
   onRunFinished?: RunFinishedCallback<TContext>;
+  leaseOwner?: string;
+  leaseDurationSeconds?: number;
+  heartbeatIntervalMs?: number;
 }
 
 export class TaskService<TContext = StoreContext> {
@@ -88,6 +91,9 @@ export class TaskService<TContext = StoreContext> {
       requireAiConnectionsInvocationKeyIssuer: options.requireAiConnectionsInvocationKeyIssuer,
       agentProfileResolver: options.agentProfileResolver,
       onRunFinished: options.onRunFinished,
+      leaseOwner: options.leaseOwner,
+      leaseDurationSeconds: options.leaseDurationSeconds,
+      heartbeatIntervalMs: options.heartbeatIntervalMs,
     });
   }
 

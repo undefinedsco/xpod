@@ -82,6 +82,12 @@ export interface RunStore<TContext> {
     leaseExpiresAt: number;
     now: number;
   }, context: TContext): Promise<RunRecordData | undefined>;
+  renewRunLease?(input: {
+    runId: string;
+    leaseOwner: string;
+    leaseExpiresAt: number;
+    now: number;
+  }, context: TContext): Promise<RunRecordData | undefined>;
 }
 
 export function isClaimableRunStatus(status: RunRecordData['status']): boolean {

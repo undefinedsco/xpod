@@ -2209,6 +2209,30 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     });
   }
 
+  async renewRunLease(input: {
+    runId: string;
+    leaseOwner: string;
+    leaseExpiresAt: number;
+    now: number;
+  }, context: StoreContext): Promise<RunRecordData | undefined> {
+    const run = await this.loadRun(input.runId, context);
+    if (
+      run.status !== RunStatus.RUNNING
+      || run.cancelRequestedAt !== undefined
+      || run.leaseOwner !== input.leaseOwner
+    ) {
+      return undefined;
+    }
+    run.heartbeatAt = input.now;
+    run.leaseExpiresAt = input.leaseExpiresAt;
+    run.updatedAt = input.now;
+    return this.updateRunDocument(run, context, current => (
+      current.status === RunStatus.RUNNING
+      && current.cancelRequestedAt === undefined
+      && current.leaseOwner === input.leaseOwner
+    ));
+  }
+
   async claimClientToolContinuation(
     input: {
       threadRef: ThreadRef;

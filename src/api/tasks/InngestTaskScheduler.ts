@@ -1,5 +1,7 @@
+import { getLoggerFor } from 'global-logger-factory';
 import type { EventPayload } from 'inngest/types';
 import type { InngestRunExecutionBackend, XpodRunFinishedEvent } from '../runs/InngestRunExecutionBackend';
+import type { StaleRunRecoveryResult } from '../runs/StaleRunWatchdog';
 import {
   XPOD_RUN_FINISHED_EVENT,
   type RunFinishedCallback,
@@ -65,6 +67,7 @@ export interface InngestTaskSchedulerOptions<TContext = StoreContext> {
   onRunFinished?: RunFinishedCallback<TContext>;
   onReverseWake?: (request: ReverseWakeRequest, event: RunFinishedEventData, context: TContext) => void | Promise<void>;
   onReverseWakeBlocked?: (error: CausalChainError, event: RunFinishedEventData, context: TContext) => void | Promise<void>;
+  sweepStaleRuns?: (context: TContext, options?: { now?: number; limit?: number }) => Promise<StaleRunRecoveryResult[]>;
   durableDelivery?: boolean;
   executeInline?: boolean;
 }
@@ -103,6 +106,7 @@ export class InngestTaskScheduler<TContext = StoreContext> {
   private readonly onRunFinished?: RunFinishedCallback<TContext>;
   private readonly onReverseWake?: InngestTaskSchedulerOptions<TContext>['onReverseWake'];
   private readonly onReverseWakeBlocked?: InngestTaskSchedulerOptions<TContext>['onReverseWakeBlocked'];
+  private readonly sweepStaleRunsFn?: InngestTaskSchedulerOptions<TContext>['sweepStaleRuns'];
   private readonly durableDelivery: boolean;
   private readonly executeInline: boolean;
   private readonly pendingDueTasks = new Map<string, { context: TContext; now?: number; limit?: number }>();
@@ -125,6 +129,7 @@ export class InngestTaskScheduler<TContext = StoreContext> {
     this.onRunFinished = options.onRunFinished;
     this.onReverseWake = options.onReverseWake;
     this.onReverseWakeBlocked = options.onReverseWakeBlocked;
+    this.sweepStaleRunsFn = options.sweepStaleRuns;
     this.durableDelivery = options.durableDelivery ?? true;
     this.executeInline = options.executeInline ?? true;
     this.client = options.backend.getClient();
@@ -245,6 +250,17 @@ export class InngestTaskScheduler<TContext = StoreContext> {
     }
   }
 
+  public async sweepStaleRuns(
+    context: TContext,
+    options: { now?: number; limit?: number } = {},
+  ): Promise<StaleRunRecoveryResult[]> {
+    this.recordContext?.(context);
+    if (!this.sweepStaleRunsFn) {
+      return [];
+    }
+    return this.sweepStaleRunsFn(context, options);
+  }
+
   private async handleDueTasks(ctx: InngestCronContext): Promise<MaterializedTaskRun[]> {
     const requestId = ctx.event?.data?.requestId;
     const pending = requestId ? this.pendingDueTasks.get(requestId) : undefined;
@@ -252,17 +268,33 @@ export class InngestTaskScheduler<TContext = StoreContext> {
     if (contexts.length === 0) {
       return [];
     }
+    const now = pending?.now ?? ctx.event?.data?.now;
+    const limit = pending?.limit ?? ctx.event?.data?.limit;
     try {
-      return await ctx.step.run('materialize-due-tasks', async () => {
-        const runs: MaterializedTaskRun[] = [];
+      const runs = await ctx.step.run('materialize-due-tasks', async () => {
+        const materialized: MaterializedTaskRun[] = [];
         for (const context of contexts) {
-          runs.push(...await this.taskService.materializeDueTasks(context, {
-            now: pending?.now ?? ctx.event?.data?.now,
-            limit: pending?.limit ?? ctx.event?.data?.limit,
+          materialized.push(...await this.taskService.materializeDueTasks(context, {
+            now,
+            limit,
           }));
         }
-        return runs;
+        return materialized;
       });
+      if (this.sweepStaleRunsFn) {
+        await ctx.step.run('sweep-stale-runs', async () => {
+          const recovered: StaleRunRecoveryResult[] = [];
+          for (const context of contexts) {
+            try {
+              recovered.push(...await this.sweepStaleRunsFn!(context, { now, limit }));
+            } catch (error) {
+              getLoggerFor(this).error(`Failed to sweep stale runs for scheduled context: ${String(error)}`);
+            }
+          }
+          return recovered;
+        });
+      }
+      return runs;
     } finally {
       if (requestId) {
         this.pendingDueTasks.delete(requestId);

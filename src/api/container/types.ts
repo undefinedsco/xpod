@@ -39,6 +39,7 @@ import type { RdfStorageStatsService } from '../service/RdfStorageStatsService';
 import type { InngestRunExecutionBackend } from '../runs/InngestRunExecutionBackend';
 import type { PodAgentProfileResolver } from '../runs/AgentProfileResolver';
 import type { SuperAgentHost } from '../runs/SuperAgentHost';
+import type { StaleRunWatchdog } from '../runs/StaleRunWatchdog';
 import type { RunContextRetriever } from '../runs/RunExecutionBackend';
 import type { EmbeddedInngestRuntimeConfig } from '../runs/EmbeddedInngestService';
 import type { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
@@ -319,6 +320,7 @@ export interface ApiContainerCradle {
   runExecutionBackend: InngestRunExecutionBackend;
   taskAuthBindingService: TaskAuthBindingService<StoreContext>;
   taskService: TaskService<StoreContext>;
+  staleRunWatchdog: StaleRunWatchdog<StoreContext>;
   inngestTaskScheduler: InngestTaskScheduler<StoreContext>;
   chatKitService: ChatKitService<StoreContext>;
   matrixStore: PodMatrixStore;

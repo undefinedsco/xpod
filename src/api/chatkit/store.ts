@@ -563,6 +563,32 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
     return { ...claimed };
   }
 
+  async renewRunLease(input: {
+    runId: string;
+    leaseOwner: string;
+    leaseExpiresAt: number;
+    now: number;
+  }, context: TContext): Promise<RunRecordData | undefined> {
+    const key = this.getRunKey(input.runId, context);
+    const run = this.runs.get(key);
+    if (
+      !run
+      || run.status !== 'running'
+      || run.cancelRequestedAt !== undefined
+      || run.leaseOwner !== input.leaseOwner
+    ) {
+      return undefined;
+    }
+    const renewed: RunRecordData = {
+      ...run,
+      heartbeatAt: input.now,
+      leaseExpiresAt: input.leaseExpiresAt,
+      updatedAt: input.now,
+    };
+    this.runs.set(key, renewed);
+    return { ...renewed };
+  }
+
   async saveTask(task: TaskRecordData, context: TContext): Promise<void> {
     task.id = buildTaskResourceId(task.id);
     this.tasks.set(this.getTaskKey(task.id, context), {

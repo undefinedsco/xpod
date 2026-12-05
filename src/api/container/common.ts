@@ -107,6 +107,7 @@ import { createPodAgentProfileResolver } from '../runs/AgentProfileResolver';
 import { PiAgentRuntimeDriver } from '../runs/PiAgentRuntimeDriver';
 import { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
 import { SuperAgentHost } from '../runs/SuperAgentHost';
+import { StaleRunWatchdog } from '../runs/StaleRunWatchdog';
 import {
   InngestTaskScheduler,
   TaskAuthBindingKind,
@@ -949,7 +950,19 @@ export function registerCommonServices(
       });
     }).singleton(),
 
-    inngestTaskScheduler: asFunction(({ runExecutionBackend, taskService, taskAuthBindingService, inngestRuntimeConfig, runAuthContextRegistry }: ApiContainerCradle) => {
+    staleRunWatchdog: asFunction(({ chatKitStore, runExecutionBackend }: ApiContainerCradle) => {
+      return new StaleRunWatchdog({
+        store: chatKitStore,
+        onRunFinished: async (event, context) => {
+          await runExecutionBackend.emitRunFinished(event, context);
+        },
+        onRunCancel: async (runId) => {
+          await runExecutionBackend.emitRunCancel(runId);
+        },
+      });
+    }).singleton(),
+
+    inngestTaskScheduler: asFunction(({ runExecutionBackend, taskService, taskAuthBindingService, inngestRuntimeConfig, runAuthContextRegistry, staleRunWatchdog }: ApiContainerCradle) => {
       return new InngestTaskScheduler({
         backend: runExecutionBackend,
         taskService,
@@ -959,6 +972,7 @@ export function registerCommonServices(
           runAuthContextRegistry,
           taskAuthBindingService,
         }),
+        sweepStaleRuns: (context, options) => staleRunWatchdog.sweep(context, options),
         durableDelivery: inngestRuntimeConfig?.durableDelivery ?? false,
         executeInline: true,
       });
