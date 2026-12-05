@@ -5,6 +5,7 @@ import type { RegistryLegalOriginalView } from './legal-registry-originals';
 import { installedLegalOriginalViews } from './legal-installed-originals';
 import type { DerivedSourceView } from './artifact-contract';
 import { registryLegalOriginalView } from './legal-registry-originals';
+import { isPackageNoticeDirectory } from '../../../packages/xpod-cli/src/javascript-notices';
 
 const canonical = (value: unknown): value is string => typeof value === 'string' && value.length > 0
   && !value.includes('\\') && !value.startsWith('/') && !value.split('/').some(part => !part || part === '.' || part === '..');
@@ -25,14 +26,32 @@ export function inspectPhysicalOriginalMemberGrant(input: {
   declarations?: (bytes: Buffer, declaredLicense: unknown) => string[];
 }): string[] {
   const { original, originalMembers, member, relative, placement, members, declaredLicense, mode, verifyGrant, declarations } = input;
+  return inspectOriginalPackageInputGrant({ original, originalMembers, member, relative, placement, declaredLicense,
+    verifyGrant, declarations, modeMatches: mode === undefined || mode === member.mode,
+    retainedNotice: notice => members.get(placement + '/' + notice.path) });
+}
+
+/** Applies the same original terms to a byte-identical package input. The
+ * caller supplies how the physical product retains notices for that placement. */
+export function inspectOriginalPackageInputGrant(input: {
+  original: Pick<RegistryLegalOriginalView, 'members' | 'readMember' | 'readMemberRange'>;
+  originalMembers: ReadonlyMap<string, CollectedArtifactMember>;
+  member: Pick<CollectedArtifactMember, 'path' | 'sha256' | 'bytes'>; relative: string; placement: string;
+  retainedNotice: (notice: CollectedArtifactMember) => Pick<CollectedArtifactMember, 'sha256' | 'bytes'> | undefined;
+  modeMatches?: boolean;
+  /** Authenticated source-backed terms from the bundle's original observer. */
+  hasSupplementalGrant?: boolean;
+  declaredLicense: unknown;
+  verifyGrant?: (bytes: Buffer, declaredLicense?: unknown) => boolean;
+  declarations?: (bytes: Buffer, declaredLicense: unknown) => string[];
+}): string[] {
+  const { original, originalMembers, member, relative, placement, retainedNotice, declaredLicense, verifyGrant, declarations } = input;
   const pending: string[] = [];
   const actual = originalMembers.get(relative);
   if (!actual || actual.sha256 !== member.sha256 || actual.bytes !== member.bytes) {
     pending.push('Modified dependency member requires source derivation: ' + member.path); return pending;
   }
-  if (mode !== undefined && mode !== member.mode) {
-    pending.push('Runtime member mode differs from official original: ' + member.path); return pending;
-  }
+  if (input.modeMatches === false) return ['Runtime member mode differs from official original: ' + member.path];
   const signature = original.readMemberRange(relative, 0, Math.min(actual.bytes, 4));
   if (isNativeLegalMaterial(signature)) {
     pending.push('Native original requires native grant scope: ' + member.path); return pending;
@@ -46,15 +65,22 @@ export function inspectPhysicalOriginalMemberGrant(input: {
     if (grants.length || directory === '.') break;
     directory = path.posix.dirname(directory);
   }
-  if (!grants.length || grants.some(grant => !verifyGrant?.(original.readMember(grant), declaredLicense))) pending.push('Unverified original scoped grant: ' + member.path);
+  if (grants.length ? grants.some(grant => !verifyGrant?.(original.readMember(grant), declaredLicense)) : !input.hasSupplementalGrant) {
+    pending.push('Unverified original scoped grant: ' + member.path);
+  }
+  const ancestors = new Set<string>();
   let ancestor = path.posix.dirname(relative);
   for (;;) {
-    for (const notice of original.members.filter(row => path.posix.dirname(row.path) === ancestor && isNotice(row.path))) {
-      const retained = members.get(placement + '/' + notice.path);
-      if (!retained || retained.sha256 !== notice.sha256 || retained.bytes !== notice.bytes) pending.push('Applicable original notice is not retained: ' + placement + '/' + notice.path);
-    }
+    ancestors.add(ancestor);
     if (ancestor === '.') break;
     ancestor = path.posix.dirname(ancestor);
+  }
+  for (const notice of original.members) {
+    const slash = notice.path.indexOf('/');
+    const explicitNotice = slash > 0 && isPackageNoticeDirectory(notice.path.slice(0, slash));
+    if (!explicitNotice && !(isNotice(notice.path) && ancestors.has(path.posix.dirname(notice.path)))) continue;
+    const retained = retainedNotice(notice);
+    if (!retained || retained.sha256 !== notice.sha256 || retained.bytes !== notice.bytes) pending.push('Applicable original notice is not retained: ' + placement + '/' + notice.path);
   }
   return pending;
 }

@@ -88,6 +88,11 @@ function packageOwner(file: string, dependencyRoot: string): { root: string; inf
   throw new Error(`No named package owner for bundler input: ${file}`);
 }
 
+/** Directory names used by published packages to ship license and notice text. */
+export function isPackageNoticeDirectory(name: string): boolean {
+  return /^(?:licen[cs]es|notices|third_party_notices)$/iu.test(name);
+}
+
 /** Root texts plus explicit license directories are candidates, not a complete per-file audit. */
 function noticeCandidates(root: string): string[] {
   const files: string[] = [];
@@ -96,7 +101,7 @@ function noticeCandidates(root: string): string[] {
       const filename = path.join(directory, entry.name);
       if (entry.isFile() && (insideNotices || /^(?:licen[cs]e|notice|copying|copyright)(?:[._-].*)?$/i.test(entry.name))) {
         files.push(filename);
-      } else if (entry.isDirectory() && (insideNotices || /^(?:licen[cs]es|notices)$/i.test(entry.name))) {
+      } else if (entry.isDirectory() && (insideNotices || isPackageNoticeDirectory(entry.name))) {
         visit(filename, true);
       }
     }
@@ -128,7 +133,7 @@ export function collectJavascriptNotices(options: {
   /** Optional shared content-addressed output, confined to the actual stage. */
   sharedObjectRoot?: string;
   generated?: string;
-  generatedProfile?: 'core' | 'client' | 'build-tools-esm' | 'build-tools-cjs' | 'output-esm' | 'preview' | 'afs-commands';
+  generatedProfile?: 'core' | 'client' | 'build-tools-esm' | 'build-tools-cjs' | 'output-esm' | 'preview' | 'afs-commands' | 'pi-durable';
 }): string[] {
   // Producer metadata for portable JavaScript, not native ABI admission.
   if (!/^[a-z][a-z0-9]*-[a-z][a-z0-9]*$/.test(options.target)) {
@@ -197,7 +202,7 @@ export function collectJavascriptNotices(options: {
   if (options.generated) {
     generated = JSON.parse(readFileSync(path.join(options.generated, 'index.json'), 'utf8')) as GeneratedNoticeIndex;
     if (options.generatedProfile) {
-      if (!['core', 'client', 'build-tools-esm', 'build-tools-cjs', 'output-esm', 'preview', 'afs-commands'].includes(options.generatedProfile)) {
+      if (!['core', 'client', 'build-tools-esm', 'build-tools-cjs', 'output-esm', 'preview', 'afs-commands', 'pi-durable'].includes(options.generatedProfile)) {
         throw new Error('Unsupported generated JavaScript profile');
       }
       const profile = JSON.parse(readFileSync(path.join(options.generated, `${options.generatedProfile}.json`), 'utf8'));

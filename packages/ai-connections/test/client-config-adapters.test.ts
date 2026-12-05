@@ -129,6 +129,40 @@ describe('publishable AI client config adapters', () => {
     } finally { fs.rmSync(home, { recursive: true, force: true }) }
   })
 
+  it('keeps distinct verbatim routed slugs for same-named models in the generated Codex catalog', async () => {
+    const home = tempHome()
+    try {
+      const dir = path.join(home, '.codex')
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, 'config.toml'), 'model = "native-model"\n')
+      const adapter = new CodexConfigAdapter({ homeDir: home })
+      // The UI forwards the Gateway-issued route ids as model ids, so both
+      // owners of the same raw name must survive verbatim in the catalog.
+      const connection = profile({
+        model: 'deepseek/team/shared',
+        activeModels: [
+          { id: 'openai/team/shared', provider: 'openai', displayName: 'Team OpenAI' },
+          { id: 'deepseek/team/shared', provider: 'deepseek', displayName: 'Team DeepSeek' },
+          { id: 'ordinary-model', provider: 'openai' },
+        ],
+      })
+      await adapter.apply(await adapter.plan(connection))
+      const config = parseToml(fs.readFileSync(path.join(dir, 'config.toml'), 'utf8'))
+      expect(config.model).toBe('deepseek/team/shared')
+      expect(config.model_catalog_json).toBe(path.join(dir, 'xpod-model-catalog.json'))
+      const catalog = JSON.parse(fs.readFileSync(config.model_catalog_json, 'utf8'))
+      expect(catalog.models.map((model: { slug: string }) => model.slug)).toEqual([
+        'openai/team/shared',
+        'deepseek/team/shared',
+        'ordinary-model',
+      ])
+      expect(catalog.models[0]).toMatchObject({ slug: 'openai/team/shared', display_name: 'Team OpenAI' })
+      expect(catalog.models[1]).toMatchObject({ slug: 'deepseek/team/shared', display_name: 'Team DeepSeek' })
+      expect(catalog.models[2]).toMatchObject({ slug: 'ordinary-model', display_name: 'ordinary-model' })
+      expect(await adapter.verify(connection)).toEqual({ ok: true })
+    } finally { fs.rmSync(home, { recursive: true, force: true }) }
+  })
+
   it('upgrades config-only ownership without drift and restores a pre-existing catalog backup', async () => {
     const home = tempHome()
     try {

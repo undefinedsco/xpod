@@ -70,6 +70,64 @@ test('actual retained Inrupt MIT original permits its unmodified framing and hol
   expect(verifyMitGrantText(Buffer.from(original.toString().replace('Permission is hereby granted', 'Permission may be granted')), template)).toBe(false);
 });
 
+// Exact reviewed original formats observed in the Pi bundle grant fixtures:
+// n3 (Markdown "# License" + "The MIT License (MIT)"), process
+// ("(The MIT License)" and only the two normative terms single-quoted), and the
+// identical Node.js/Joyent dual grant in readable-stream and string_decoder.
+const markdownHolder = 'Copyright ©2012–present Example Authors';
+const parentheticalHolder = 'Copyright (c) 2013 Example Authors';
+const n3Grant = () => '# License\nThe MIT License (MIT)\n' + markdownHolder + '\n\n' + normative;
+const processGrant = () => '(The MIT License)\n\n' + parentheticalHolder + '\n\n'
+  + normative.replace('(the "Software")', "(the 'Software')").replace('PROVIDED "AS IS"', "PROVIDED 'AS IS'");
+const dualGrant = (first = 'Copyright Node.js contributors. All rights reserved.',
+  second = 'Copyright Joyent, Inc. and other Node contributors. All rights reserved.', secondTerms = normative) =>
+  'Node.js is licensed for use as follows:\n\n"""\n' + first + '\n\n' + normative + '\n"""\n\n'
+  + 'This license applies to parts of Node.js originating from the\nhttps://github.com/joyent/node repository:\n\n'
+  + '"""\n' + second + '\n' + secondTerms + '\n"""';
+
+test('the four actual Pi original MIT wrappers parse through one normative matcher', () => {
+  expect(verifyMitGrantText(Buffer.from(n3Grant()), template)).toBe(true);
+  expect(verifyMitGrantText(Buffer.from(processGrant()), template)).toBe(true);
+  expect(verifyMitGrantText(Buffer.from(dualGrant()), template)).toBe(true);
+  expect(verifyMitGrantText(Buffer.from(dualGrant().replaceAll('\n', '\r\n')), template)).toBe(true);
+  // readable-stream and string_decoder differ only in trailing whitespace.
+  expect(verifyMitGrantText(Buffer.from(dualGrant() + '\n\n'), template)).toBe(true);
+});
+
+test('mutated normative words and un-reviewed punctuation do not establish a grant', () => {
+  expect(verifyMitGrantText(Buffer.from(n3Grant().replace('free of charge', 'for a fee')), template)).toBe(false);
+  expect(verifyMitGrantText(Buffer.from(n3Grant().replace('without restriction', 'with restriction')), template)).toBe(false);
+  expect(verifyMitGrantText(Buffer.from(processGrant().replace("PROVIDED 'AS IS'", "PROVIDED 'AS-IS'")), template)).toBe(false);
+  // Only the two named defined terms may be single-quoted; an extra apostrophe
+  // is outside the reviewed process format.
+  expect(verifyMitGrantText(Buffer.from(processGrant().replace('software', "software'")), template)).toBe(false);
+  // Half-converted punctuation is neither canonical nor the reviewed variant.
+  expect(verifyMitGrantText(Buffer.from(processGrant().replace("(the 'Software')", '(the "Software")')), template)).toBe(false);
+  expect(verifyMitGrantText(Buffer.from(dualGrant(undefined, undefined, normative.replace('copies', 'copy'))), template)).toBe(false);
+});
+
+test('missing or invented holders and unknown wrappers never qualify', () => {
+  expect(verifyMitGrantText(Buffer.from(n3Grant().replace(markdownHolder, '')), template)).toBe(false);
+  expect(verifyMitGrantText(Buffer.from(processGrant().replace(parentheticalHolder, 'Copyright <year> <copyright holders>')), template)).toBe(false);
+  expect(verifyMitGrantText(Buffer.from(processGrant().replace(parentheticalHolder, 'Copyright [fullname]')), template)).toBe(false);
+  expect(verifyMitGrantText(Buffer.from(dualGrant('Copyright All rights reserved.')), template)).toBe(false);
+  expect(verifyMitGrantText(Buffer.from(dualGrant('Copyright Node.js contributors. All rights reserved.', 'Copyright [fullname]')), template)).toBe(false);
+  expect(verifyMitGrantText(Buffer.from(n3Grant().replace('# License\n', '## License\n')), template)).toBe(false);
+  expect(verifyMitGrantText(Buffer.from(processGrant().replace('(The MIT License)', '(The Apache License)')), template)).toBe(false);
+  expect(verifyMitGrantText(Buffer.from(n3Grant().replace('The MIT License (MIT)', 'MIT License, with Commons Clause')), template)).toBe(false);
+});
+
+test('dual grant requires both complete grants under the exact Node.js/Joyent headings', () => {
+  const firstOnly = dualGrant().slice(0, dualGrant().indexOf('This license applies'));
+  expect(verifyMitGrantText(Buffer.from(firstOnly), template)).toBe(false);
+  expect(verifyMitGrantText(Buffer.from(dualGrant().replace('Node.js is licensed for use as follows:', 'Several licenses apply:')), template)).toBe(false);
+  expect(verifyMitGrantText(Buffer.from(dualGrant().replace('https://github.com/joyent/node repository:', 'https://example.org/ repository:')), template)).toBe(false);
+  // A truncated second grant is incomplete, never an implicit continuation.
+  expect(verifyMitGrantText(Buffer.from(dualGrant(undefined, undefined, normative.slice(0, normative.indexOf('The above copyright notice')))), template)).toBe(false);
+  expect(verifyMitGrantText(Buffer.from(dualGrant().replace('"""', '')), template)).toBe(false);
+  expect(verifyMitGrantText(Buffer.from(dualGrant() + '\n\nNo commercial distribution.'), template)).toBe(false);
+});
+
 test('existing original ISC grant is distinct from MIT and preserves complete normative terms', () => {
   const original = readFileSync(new URL('../../packages/xpod-cli/licenses/native/collection/objects/b29f8b01452350c20dd1af16ef83b598fea3053578ccc1c7a0ef40e57be2620f.txt', import.meta.url));
   expect(verifyIscGrantText(original, original, 'ISC')).toBe(true);

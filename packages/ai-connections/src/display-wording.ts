@@ -4,6 +4,17 @@ import type {
   AiProviderAuthorizationMethod,
 } from './contract/ai-connections-client'
 
+export const PROVIDER_DESCRIPTIONS: Partial<Record<AiConnectionsProvider, string>> = {
+  openai: 'OpenAI 官方 GPT 与推理模型，支持 API Key 与订阅导入。',
+  anthropic: 'Anthropic 官方 Claude 模型，API Key 接入；Pro/Max 订阅通过 Claude Code 使用。',
+  kimi: '月之暗面 Kimi 模型，支持账号订阅、编码套餐与开放平台。',
+  bailian: '阿里云百炼的通义千问等模型，提供按量与多种套餐。',
+  deepseek: 'DeepSeek 官方模型，API Key 接入，接口兼容 OpenAI。',
+  zhipu: '智谱 GLM 系列模型，支持 API Key 与 GLM 编码套餐。',
+  ollama: '运行在本机的 Ollama 模型，无需 API Key，仅本机可达。',
+  custom: '任意 OpenAI 或 Anthropic 兼容服务，自填地址与 API Key。',
+}
+
 /**
  * The wording this applet shows, in one place.
  *

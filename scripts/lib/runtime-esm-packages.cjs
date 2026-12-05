@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const esbuild = require('esbuild');
 const { resolveNativeTarget } = require('./embedded-native-cli.cjs');
+const { analyzeExecutableBoundary, assertNoExecutableInputs, assertNoExecutableMaterial } = require('./executable-boundary.cjs');
 
 // These SDKs are loaded with native import() at request time, outside the
 // Components.js closure. Preserve ESM and real native-asset package locations.
@@ -22,6 +23,55 @@ const RUNTIME_ESM_PACKAGES = [{
   },
 }];
 const RUNTIME_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.json', '.node', '.wasm', '.so', '.dylib', '.dll']);
+const RUNTIME_ESM_BUILD_OPTIONS = {
+  bundle: true, platform: 'node', format: 'esm', target: 'node24', logLevel: 'silent',
+  minify: true, keepNames: true,
+  banner: { js: "import { createRequire as __xpodCreateRequire } from 'node:module'; const require = __xpodCreateRequire(import.meta.url);" },
+};
+const PI_AI_PACKAGE = '@earendil-works/pi-ai';
+const GATEWAY_PI_AI_SUBPATHS = ['models', 'api/anthropic-messages', 'api/openai-completions', 'api/openai-responses', 'utils/transcript'];
+const GATEWAY_PI_AI_IMPORTS = GATEWAY_PI_AI_SUBPATHS.map(subpath => `${PI_AI_PACKAGE}/${subpath}`);
+
+function copyLicenseFiles(source, target) {
+  for (const name of fs.readdirSync(source)) {
+    const file = path.join(source, name);
+    if (/^(?:licen[cs]e|copying|copyright|notice)/iu.test(name) && fs.statSync(file).isFile()) {
+      fs.copyFileSync(file, path.join(target, name));
+    }
+  }
+}
+
+async function stageGatewayPiAi(nodeModulesRoot, stageRoot) {
+  const source = path.join(nodeModulesRoot, PI_AI_PACKAGE);
+  const target = path.join(stageRoot, 'node_modules', PI_AI_PACKAGE);
+  const manifest = JSON.parse(fs.readFileSync(path.join(source, 'package.json'), 'utf8'));
+  const entryPoints = GATEWAY_PI_AI_SUBPATHS.map(subpath => ({
+    in: path.join(source, 'dist', `${subpath}.js`),
+    out: subpath,
+  }));
+  // Request-time imports bypass the service bundle. Stage only the SDK entries
+  // used by the gateway, with the same paths for bare and absolute resolution.
+  const result = await esbuild.build({
+    ...RUNTIME_ESM_BUILD_OPTIONS,
+    entryPoints,
+    outdir: path.join(target, 'dist'),
+    splitting: true,
+    metafile: true,
+  });
+  // pi-ai's `pi-ai` command is not part of any gateway import; fail the build if a
+  // gateway subpath ever reaches it instead of shipping it silently.
+  assertNoExecutableInputs(analyzeExecutableBoundary(source), result.metafile, PI_AI_PACKAGE);
+  fs.writeFileSync(path.join(target, 'package.json'), JSON.stringify({
+    name: manifest.name,
+    version: manifest.version,
+    license: manifest.license,
+    type: 'module',
+    exports: Object.fromEntries(GATEWAY_PI_AI_SUBPATHS.map(subpath => [
+      `./${subpath}`, `./dist/${subpath}.js`,
+    ])),
+  }, null, 2));
+  copyLicenseFiles(source, target);
+}
 
 function copyExternalPackages(names, optionalNames, nodeModulesRoot, stageRoot) {
   const queue = names.map(name => ({ name, optional: optionalNames.has(name) }));
@@ -61,33 +111,36 @@ async function stageRuntimeEsmPackages({ nodeModulesRoot, stageRoot, compileTarg
     const target = path.join(stageRoot, 'node_modules', declaration.name);
     const main = 'dist/index.js';
     fs.mkdirSync(path.join(target, 'dist'), { recursive: true });
-    await esbuild.build({
+    // The declared library is the product. If the manifest's command entries were
+    // ever reachable from these exports, the metafile check below fails the build
+    // instead of silently shipping an interactive CLI inside the single file.
+    const boundary = analyzeExecutableBoundary(directory);
+    const result = await esbuild.build({
       stdin: {
         contents: Object.entries(declaration.entries).map(([file, names]) =>
           `export { ${names.join(', ')} } from ${JSON.stringify(path.join(directory, 'dist', file))};`).join('\n'),
         resolveDir: directory, sourcefile: 'xpod-runtime-sdk.js',
       },
       outfile: path.join(target, main),
-      bundle: true, platform: 'node', format: 'esm', target: 'node24', logLevel: 'silent',
-      minify: true, keepNames: true,
+      ...RUNTIME_ESM_BUILD_OPTIONS,
+      metafile: true,
       // 1.6's SDK core imports pi-tui for terminal capability/keybinding metadata; it is
       // bundled into the single staged entry instead of shipping the interactive UI.
       external: [...declaration.externals],
-      banner: { js: "import { createRequire as __xpodCreateRequire } from 'node:module'; const require = __xpodCreateRequire(import.meta.url);" },
     });
+    assertNoExecutableInputs(boundary, result.metafile, declaration.name);
     // Only the SDK entry is shipped. Do not advertise the upstream interactive CLI
     // or non-staged subpaths. piConfig is consumed by the SDK's package discovery.
     fs.writeFileSync(path.join(target, 'package.json'), JSON.stringify({
       name: metadata.name, version: metadata.version, license: metadata.license,
       type: 'module', main, exports: { '.': `./${main}` }, piConfig: metadata.piConfig,
     }, null, 2));
-    for (const name of fs.readdirSync(directory)) {
-      if (/^(?:licen[cs]e|copying|copyright|notice)/iu.test(name) && fs.statSync(path.join(directory, name)).isFile()) {
-        fs.copyFileSync(path.join(directory, name), path.join(target, name));
-      }
-    }
+    copyLicenseFiles(directory, target);
     copyExternalPackages(declaration.externals, new Set(Object.keys(metadata.optionalDependencies ?? {})), nodeModulesRoot, stageRoot);
+    assertNoExecutableMaterial(target, declaration.name);
   }
+  await stageGatewayPiAi(nodeModulesRoot, stageRoot);
+  assertNoExecutableMaterial(path.join(stageRoot, 'node_modules', PI_AI_PACKAGE), PI_AI_PACKAGE);
 }
 
-module.exports = { stageRuntimeEsmPackages };
+module.exports = { GATEWAY_PI_AI_IMPORTS, stageRuntimeEsmPackages };

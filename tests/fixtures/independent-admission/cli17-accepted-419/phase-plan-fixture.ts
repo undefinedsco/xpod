@@ -13,13 +13,12 @@
  * is overwritten, and no product/policy/catalogue source is modified.
  */
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { API_SERVICE_BUILD_SOURCE_BINDINGS } from '../../../../scripts/lib/independent-admission/github-origin'
 import type * as ModuleSourcePhases from '../../../../scripts/lib/independent-admission/module-source-phases'
-import { readTrackedSource } from './frozen-metadata'
 
 /** Repository root derived from THIS module's URL, never from the CWD.
  * <repo>/tests/fixtures/independent-admission/cli17-accepted-419 -> <repo>. */
@@ -74,11 +73,10 @@ export async function createPhasePlanFixture(repoRoot: string = REPO_ROOT): Prom
     cleaned = true
     rmSync(root, { recursive: true, force: true })
   }
-  const copy = (name: string, bytes?: Buffer): void => {
+  const copy = (name: string): void => {
     const target = path.join(root, name)
     mkdirSync(path.dirname(target), { recursive: true })
-    if (bytes) writeFileSync(target, bytes)
-    else copyFileSync(path.join(repoRoot, name), target)
+    copyFileSync(path.join(repoRoot, name), target)
   }
   try {
     // 1) tracked `scripts/` closure, copied BY BYTES so the planner's own module URL
@@ -88,9 +86,8 @@ export async function createPhasePlanFixture(repoRoot: string = REPO_ROOT): Prom
     for (const name of tracked) copy(name)
     // 2) the enumerated non-`scripts/` static dependencies.
     for (const name of STATIC_DEPENDENCIES) copy(name)
-    // 3) the declared API build inputs, read through the captured-metadata reader so
-    //    frozen rows see the accepted bytes rather than the moved live versions.
-    for (const row of API_SERVICE_BUILD_SOURCE_BINDINGS) copy(row.path, readTrackedSource(row.path))
+    // 3) the API build inputs from the same checkout as the copied planner.
+    for (const row of API_SERVICE_BUILD_SOURCE_BINDINGS) copy(row.path)
     const planner = await import(
       pathToFileURL(path.join(root, 'scripts/lib/independent-admission/module-source-phases.ts')).href
     ) as typeof ModuleSourcePhases

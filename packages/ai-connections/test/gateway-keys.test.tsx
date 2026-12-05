@@ -208,6 +208,51 @@ describe('Xpod Xpod 密钥', () => {
     expect(within(models).queryByText('DeepSeek', { exact: true })).toBeNull()
   })
 
+  it('names the owner of a colliding id and copies only a server route', async () => {
+    render(
+      <AiGatewayKeysSection
+        client={client()}
+        gatewayModels={[
+          { id: 'shared-model', provider: 'openai', routeId: 'openai/shared-model', displayName: 'Shared Model' },
+          { id: 'shared-model', provider: 'deepseek', displayName: 'Shared Model' },
+          { id: 'unique-model', provider: 'kimi', displayName: 'Unique Model' },
+        ]}
+        builtinDirectory={{
+          status: 'ready',
+          providers: [{
+            id: 'xpod-builtin',
+            name: 'Xpod Deployment',
+            status: 'available',
+            models: [{ id: 'shared-model', provider: 'xpod-builtin', displayName: 'Shared Model' }],
+          }],
+        }}
+      />,
+    )
+    await screen.findByText('Work laptop', { exact: true })
+    const models = screen.getByRole('region', { name: '可用模型' })
+
+    // Only the colliding id gets its owner named, from the provider catalog (or
+    // the deployment's own declared name); the unique row stays untouched.
+    expect(within(models).getAllByText('Shared Model', { selector: 'span' })).toHaveLength(3)
+    expect(within(models).getByText('OpenAI', { exact: true })).toBeTruthy()
+    expect(within(models).getByText('DeepSeek', { exact: true })).toBeTruthy()
+    expect(within(models).getByText('Xpod Deployment', { exact: true })).toBeTruthy()
+    expect(within(models).queryByText('Kimi', { exact: true })).toBeNull()
+
+    // The route is shown verbatim. The rows without one stay listed and
+    // searchable by their raw id, but offer no bare-id copy.
+    expect(within(models).getByText('openai/shared-model')).toBeTruthy()
+    expect(within(models).queryByText('shared-model', { exact: true })).toBeNull()
+    expect(within(models).getAllByRole('button', { name: /^复制 .* ID$/ }).map((button) => button.getAttribute('aria-label')))
+      .toEqual(['复制 Shared Model ID', '复制 Unique Model ID'])
+    fireEvent.click(within(models).getByRole('button', { name: '复制 Shared Model ID' }))
+    await waitFor(() => expect(navigator.clipboard.writeText).toHaveBeenCalledWith('openai/shared-model'))
+
+    // Discoverability is unchanged: searching the raw id still finds every row.
+    fireEvent.change(within(models).getByPlaceholderText('搜索模型'), { target: { value: 'shared-model' } })
+    expect(within(models).getAllByText('Shared Model', { selector: 'span' })).toHaveLength(3)
+  })
+
   it('filters the published models and falls back to the dashed panel', async () => {
     render(<AiGatewayKeysSection client={client()} gatewayModels={GATEWAY_MODELS} />)
     await screen.findByText('Work laptop', { exact: true })
@@ -667,8 +712,11 @@ describe('Xpod Xpod 密钥', () => {
 
   it('passes only the preloaded Gateway catalog to Codex without fetching during apply', async () => {
     const gatewayModels = [
-      { id: 'kimi-k2.5', provider: 'kimi' as const, displayName: 'Kimi K2.5' },
-      { id: 'deepseek-v4-pro', provider: 'deepseek' as const },
+      { id: 'team/shared', routeId: 'openai/team/shared', provider: 'openai' as const, displayName: 'Team OpenAI' },
+      { id: 'team/shared', routeId: 'deepseek/team/shared', provider: 'deepseek' as const, displayName: 'Team DeepSeek' },
+      { id: 'blocked-alias', provider: 'openai' as const },
+      { id: 'blocked-alias', provider: 'deepseek' as const },
+      { id: 'kimi-k2.5', provider: 'kimi' as const },
     ]
     const current = client({
       listModels: vi.fn(async () => [{ id: 'unselected-pod-model', provider: 'kimi' as const }]),
@@ -677,12 +725,15 @@ describe('Xpod Xpod 密钥', () => {
     const bridge = configurationBridge()
     renderUi(<AiConnectionsPanel client={current} selectedSection="keys" clientConfigurationBridge={bridge} />)
     await waitFor(() => expect(current.listGatewayModels).toHaveBeenCalledTimes(1))
+    expect(await screen.findByText('openai/team/shared')).toBeTruthy()
+    expect(screen.getByText('deepseek/team/shared')).toBeTruthy()
     await createKey()
     fireEvent.click(screen.getByRole('button', { name: '写入 Codex' }))
     await screen.findByText('Codex 配置已应用。')
     expect(bridge.plan).toHaveBeenLastCalledWith({ client: 'codex', endpoint: current.apiBase, activeModels: [
-      { id: 'kimi-k2.5', provider: 'kimi', displayName: 'Kimi K2.5' },
-      { id: 'deepseek-v4-pro', provider: 'deepseek' },
+      { id: 'openai/team/shared', provider: 'openai', displayName: 'Team OpenAI' },
+      { id: 'deepseek/team/shared', provider: 'deepseek', displayName: 'Team DeepSeek' },
+      { id: 'kimi-k2.5', provider: 'kimi' },
     ] })
     expect(current.listGatewayModels).toHaveBeenCalledTimes(1)
     expect(current.listModels).toHaveBeenCalledTimes(1)
@@ -798,6 +849,24 @@ describe('Xpod model list selection', () => {
       [{ id: 'gpt-5', resourceId: 'openai.ttl#gpt-5' }],
     ))
   })
+
+  it('retains the last published directory when the post-selection refresh fails', async () => {
+    const catalog = [{ id: 'projected', provider: 'openai' as const }]
+    const listGatewayModels = vi.fn(async () => catalog)
+      .mockResolvedValueOnce(catalog)
+      .mockRejectedValueOnce(new Error('fixture routing directory offline'))
+    const saveModelSelection = vi.fn(async () => undefined)
+    render(<AiConnectionsPanel
+      client={client({ listModels: vi.fn(async () => catalog), listGatewayModels, saveModelSelection })}
+      selectedSection="keys"
+    />)
+    fireEvent.click(await screen.findByRole('button', { name: '启用 projected' }))
+    expect(await screen.findByText(/Xpod 模型目录读取失败/)).toBeTruthy()
+    expect(screen.getByText('上次读取的 Xpod 模型')).toBeTruthy()
+    const retained = screen.getByRole<HTMLButtonElement>('button', { name: '停用 projected' })
+    expect(retained.disabled).toBe(true)
+    expect(saveModelSelection).toHaveBeenCalledTimes(1)
+  })
 })
 
 /**
@@ -806,10 +875,10 @@ describe('Xpod model list selection', () => {
  * personal provider read fails with the very error the production page showed.
  *
  * The personal failure must stay visible for personal operations, and the
- * declared directory must still render. Before the fix the page had zero
- * providers and showed only "AI Connection request failed".
+ * declared models must still render. They render in the SAME list, search and
+ * type filter as the personal models (spec §9.2), not in a second area.
  */
-describe('deployment built-in directory beside a failing personal catalogue', () => {
+describe('deployment built-in models in the unified catalogue', () => {
   const PRODUCTION_PROVIDERS = {
     data: [{
       id: 'xpod-builtin',
@@ -879,26 +948,32 @@ describe('deployment built-in directory beside a failing personal catalogue', ()
     return { client: client as AiConnectionsClient, fetches }
   }
 
-  it('renders the declared models while the personal catalogue fails', async () => {
+  it('renders the declared models in the unified list while the personal catalogue fails', async () => {
     const { client: current } = productionClient({ personalFails: true })
     render(<AiConnectionsPanel client={current} selectedSection="keys" />)
 
-    const builtin = await screen.findByRole('region', { name: '部署内置模型' })
-    expect(within(builtin).getByText('Xpod')).toBeTruthy()
-    expect(within(builtin).getByText('共 1 个提供商 · 2 个模型')).toBeTruthy()
-    expect(within(builtin).getByText('linx', { selector: 'span' })).toBeTruthy()
-    expect(within(builtin).getByText('linx-lite', { selector: 'span' })).toBeTruthy()
-    // Read-only: no switching, no edit, no delete, and no personal credential row.
-    expect(within(builtin).queryByRole('button', { name: /^(启用|停用|编辑|删除) / })).toBeNull()
-    expect(within(builtin).queryByText('只读')).toBeTruthy()
+    const models = await screen.findByRole('region', { name: '可用模型' })
+    expect(await within(models).findByText(/个人模型目录读取失败/)).toBeTruthy()
+    expect(within(models).getByText('linx', { selector: 'span' })).toBeTruthy()
+    expect(within(models).getByText('linx-lite', { selector: 'span' })).toBeTruthy()
+    // The declared provider is the secondary source, not a second area.
+    expect(within(models).getAllByText('Xpod').length).toBeGreaterThan(0)
+    // Read-only: the deployment owns them, so there is no switch, edit or delete.
+    expect(within(models).queryByRole('button', { name: /^(启用|停用|编辑|删除) / })).toBeNull()
+    // The same search box covers them.
+    fireEvent.change(within(models).getByPlaceholderText('搜索模型'), { target: { value: 'linx-lite' } })
+    expect(within(models).getByText('linx-lite', { selector: 'span' })).toBeTruthy()
+    expect(within(models).queryByText('linx', { selector: 'span' })).toBeNull()
+    // There is exactly one model list, not a separate built-in region.
+    expect(screen.queryByRole('region', { name: '部署内置模型' })).toBeNull()
   })
 
-  it('keeps the declared directory when the host has no key-management capability', async () => {
+  it('keeps the declared models when the host has no key-management capability', async () => {
     const { client: current } = productionClient()
     render(<AiConnectionsPanel client={current} selectedSection="keys" />)
 
-    const builtin = await screen.findByRole('region', { name: '部署内置模型' })
-    expect(within(builtin).getByText('linx-lite', { selector: 'span' })).toBeTruthy()
+    const models = await screen.findByRole('region', { name: '可用模型' })
+    expect(within(models).getByText('linx-lite', { selector: 'span' })).toBeTruthy()
     // The missing capability is a declared absence, not a request failure.
     const notices = screen.queryAllByText(/当前客户端没有 Account 客户端凭据能力/)
     expect(notices).toHaveLength(1)
@@ -957,6 +1032,88 @@ describe('deployment built-in directory beside a failing personal catalogue', ()
     expect(screen.queryByText('当前部署没有内置模型')).toBeNull()
   })
 
+  it('lists deployment models while the personal catalogue is still unknown', async () => {
+    render(
+      <AiGatewayKeysSection
+        client={client()}
+        builtinDirectory={{
+          status: 'ready',
+          providers: [{
+            id: 'xpod-builtin',
+            name: 'Xpod',
+            status: 'available',
+            models: [{ id: 'linx', provider: 'xpod-builtin', displayName: 'linx' }],
+          }],
+        }}
+      />,
+    )
+    const models = await screen.findByRole('region', { name: '可用模型' })
+    // The personal catalogue has not loaded (the prop is absent): its unknown
+    // state must not replace a directory the caller already read.
+    expect(within(models).getByText('linx', { selector: 'span' })).toBeTruthy()
+    expect(screen.queryByText('Xpod 模型目录尚未就绪')).toBeNull()
+  })
+
+  it('keeps a declared but not-ready deployment model listed as unavailable', async () => {
+    const current = {
+      ...client(),
+      listBuiltinProviders: vi.fn(async () => [{
+        id: 'xpod-builtin',
+        name: 'Xpod',
+        status: 'attention' as const,
+        models: [
+          { id: 'linx', provider: 'xpod-builtin', displayName: 'linx' },
+          { id: 'linx-lite', provider: 'xpod-builtin', displayName: 'linx-lite' },
+        ],
+      }]),
+      listModels: vi.fn(async () => [
+        { id: 'personal-model', provider: 'openai' as const, displayName: 'Personal' },
+      ]),
+      listGatewayModels: vi.fn(async () => [
+        { id: 'personal-model', provider: 'openai' as const, displayName: 'Personal' },
+      ]),
+    } as unknown as AiConnectionsClient
+    render(<AiConnectionsPanel client={current} selectedSection="keys" />)
+
+    const models = await screen.findByRole('region', { name: '可用模型' })
+    // The personal row and the declared rows are one list.
+    expect(within(models).getByText('Personal')).toBeTruthy()
+    expect(within(models).getByText('linx', { selector: 'span' })).toBeTruthy()
+    // Declared, but the deployment says it is not ready: listed honestly, never
+    // offered as available (`V06`).
+    expect(within(models).getAllByText('已失效')).toHaveLength(2)
+    expect(within(models).queryByRole('button', { name: '启用 linx' })).toBeNull()
+  })
+
+  it('folds the same deployed model from both endpoints into one read-only row', async () => {
+    const toggle = vi.fn()
+    render(
+      <AiGatewayKeysSection
+        client={client()}
+        gatewayModels={[
+          { id: 'linx-lite', provider: 'xpod-builtin' },
+          { id: 'private-chat', provider: 'openai' },
+        ]}
+        modelSelection={{ isSelected: () => true, toggle }}
+        builtinDirectory={{
+          status: 'ready',
+          providers: [{
+            id: 'xpod-builtin',
+            name: 'Xpod',
+            status: 'available',
+            models: [{ id: 'linx-lite', provider: 'xpod-builtin', displayName: 'linx-lite' }],
+          }],
+        }}
+      />,
+    )
+
+    const models = await screen.findByRole('region', { name: '可用模型' })
+    expect(within(models).getAllByText('linx-lite', { selector: 'span' })).toHaveLength(1)
+    expect(within(models).queryByRole('button', { name: '停用 linx-lite' })).toBeNull()
+    fireEvent.click(within(models).getByRole('button', { name: '停用 private-chat' }))
+    expect(toggle).toHaveBeenCalledWith(expect.objectContaining({ id: 'private-chat' }))
+  })
+
   it('still reports a genuine personal key failure when the capability exists', async () => {
     const { client: base } = productionClient({
       clientCredentials: { list: vi.fn(), create: vi.fn(), revoke: vi.fn() },
@@ -973,8 +1130,8 @@ describe('deployment built-in directory beside a failing personal catalogue', ()
 
     expect(await screen.findByText(/Xpod 尚未获准访问这个 Pod/)).toBeTruthy()
     expect(screen.queryByText(/当前客户端没有 Account 客户端凭据能力/)).toBeNull()
-    // The declared directory is unaffected by the personal key failure.
-    const builtin = await screen.findByRole('region', { name: '部署内置模型' })
-    expect(within(builtin).getByText('linx-lite', { selector: 'span' })).toBeTruthy()
+    // The declared models are unaffected by the personal key failure.
+    const models = await screen.findByRole('region', { name: '可用模型' })
+    expect(within(models).getByText('linx-lite', { selector: 'span' })).toBeTruthy()
   })
 })

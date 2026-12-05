@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { planIndependentRelease, type ReleaseInput } from '../../scripts/independent-release-plan';
+import { validatePublicationCohort, publicationGates, type PublicationProductDescriptor } from '../../scripts/lib/independent-admission/publication';
+import { MODULE_TARGETS, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
 
 // Synthetic tiny archives exercise the planning contract, never release qualification.
 const roots: string[] = [];
@@ -15,7 +17,7 @@ function fixture() {
   let sequence = 0;
   const ref = (file: string) => ({ path: file, sha256: createHash('sha256').update(readFileSync(path.join(root, file))).digest('hex') });
   const put = (value: unknown) => { const file = `${sequence++}.json`; writeFileSync(path.join(root, file), JSON.stringify(value)); return ref(file); };
-  function product(product: 'cli' | 'client' | 'api' | 'css' | 'afs', options: { version?: string; target?: string; manifest?: Record<string, unknown>; gates?: Record<string, unknown>; files?: Record<string, string>; corruptInventory?: boolean } = {}) {
+  function product(product: 'cli' | 'client' | 'api' | 'css' | 'afs' | 'pi-durable', options: { version?: string; target?: string; manifest?: Record<string, unknown>; gates?: Record<string, unknown>; files?: Record<string, string>; corruptInventory?: boolean } = {}) {
     const module = !['cli', 'client'].includes(product);
     const target = options.target ?? (module ? 'linux-x64' : undefined);
     const version = options.version ?? '0.1.0-preview.2';
@@ -178,4 +180,97 @@ describe('independent release planning (synthetic contract fixtures)', () => {
       expect(() => f.plan([f.product('cli', { manifest: { dependencies: { '@undefineds.co/xpod-client': version } } })])).toThrow('exact runtime client');
     });
   }
+  it('plans the registered Pi library on all four targets without granting native or publication permission', () => {
+    const f = fixture();
+    const items = MODULE_TARGETS.map(({ platform, arch }) => f.product('pi-durable', { target: `${platform}-${arch}` }));
+    expect(items.map(item => item.target).sort()).toEqual(
+      MODULE_TARGETS.map(({ platform, arch }) => `${platform}-${arch}`).sort());
+    for (const item of items) expect(item.product).toBe('pi-durable');
+    const result = f.plan(items);
+    // Registered family membership is never a gate result or publication permit.
+    expect(result.status).toBe('blocked');
+    expect(result.prepublish.eligible).toBe(false);
+    expect(result.published).toBe(false);
+    expect(result.releaseQualified).toBe(false);
+    expect(result.products).toHaveLength(4);
+    for (const row of result.products) {
+      expect(row.package).toBe(modulePackageName('pi-durable', row.target!.split('-')[0], row.target!.split('-')[1])!);
+      expect(row.blockers.map(blocker => blocker.gate)).toEqual(['runtime-closure', 'source', 'legal', 'consumer']);
+      expect(row.blockers.some(blocker => blocker.gate === 'native')).toBe(false);
+    }
+    // Executable modules retain the native gate.
+    expect(f.plan([f.product('api')]).products[0].blockers.map(row => row.gate))
+      .toEqual(['runtime-closure', 'source', 'native', 'legal', 'consumer']);
+  });
+  it('rejects a mixed Pi library/executable identity and an incomplete canonical target set', () => {
+    const f = fixture();
+    expect(() => f.plan([f.product('pi-durable', { manifest: { xpodModule: {
+      schemaVersion: 1, id: 'api', cliApiVersion: 1, platform: 'linux', arch: 'x64', entry: 'entry.mjs', files: [],
+    } } })])).toThrow('ABI');
+    expect(() => f.plan([f.product('pi-durable', { target: 'linux-x64', manifest: { name: '@undefineds.co/xpod-api-linux-x64' } })]))
+      .toThrow('identity');
+    const missing = MODULE_TARGETS.slice(0, -1).map(({ platform, arch }) => f.product('pi-durable', { target: `${platform}-${arch}` }));
+    expect(() => validatePublicationCohort(missing.map(item => cohortProduct(item.target!)))).toThrow('every canonical target');
+    const mixed = MODULE_TARGETS.map(({ platform, arch }) => cohortProduct(`${platform}-${arch}`));
+    mixed[0] = { ...mixed[0], manifest: { ...mixed[0].manifest, xpodModule: { ...mixed[0].manifest.xpodModule, id: 'api' } } };
+    expect(() => validatePublicationCohort(mixed)).toThrow('manifest/target mismatch');
+  });
+  it('keeps one version per registered family without linking unrelated families', () => {
+    const f = fixture();
+    expect(() => f.plan([f.product('pi-durable', { target: 'linux-x64' }), f.product('pi-durable', { target: 'linux-arm64', version: '1.0.1' })]))
+      .toThrow('share one exact version');
+    // A family shares the planner's one immutable source; a foreign family version
+    // is not a cohort violation, and the Pi library never joins the API family.
+    const shared = f.plan([f.product('pi-durable', { target: 'linux-x64', version: '1.0.0' }),
+      f.product('api', { version: '2.0.0', target: 'linux-x64' }), f.product('client', { version: '3.0.0' })]);
+    expect(shared.products.map(row => row.id).sort()).toEqual(['api:linux-x64', 'client', 'pi-durable:linux-x64']);
+    expect(new Set(shared.products.map(row => row.package)).size).toBe(3);
+    expect(shared.products.every(row => row.status === 'blocked')).toBe(true);
+  });
+  it('keeps the Pi library cohort metadata immutable and entirely unpublishable', () => {
+    const cohort = validatePublicationCohort(MODULE_TARGETS.map(({ platform, arch }) => cohortProduct(`${platform}-${arch}`)));
+    expect(cohort.mutationAllowed).toBe(false);
+    expect(cohort.groups).toEqual([{ family: 'pi-durable', version: '1.0.0', sourceSha: 'a'.repeat(40),
+      channel: 'latest', targets: MODULE_TARGETS.map(({ platform, arch }) => `${platform}-${arch}`).sort() }]);
+    expect(Object.isFrozen(cohort.groups[0])).toBe(true);
+    expect(Object.isFrozen(cohort.groups[0].targets)).toBe(true);
+    expect(() => validatePublicationCohort(MODULE_TARGETS.map(({ platform, arch }, index) =>
+      cohortProduct(`${platform}-${arch}`, index ? '1.0.0' : '1.0.1')))).toThrow('share exact version and source');
+    expect(() => validatePublicationCohort(MODULE_TARGETS.map(({ platform, arch }, index) =>
+      index ? cohortProduct(`${platform}-${arch}`) : { ...cohortProduct(`${platform}-${arch}`),
+        identity: { ...cohortProduct(`${platform}-${arch}`).identity, sourceSha: 'c'.repeat(40) } })))
+      .toThrow('share exact version and source');
+  });
+});
+
+function cohortProduct(target: string, version = '1.0.0'): PublicationProductDescriptor {
+  const [platform, arch] = target.split('-');
+  const name = modulePackageName('pi-durable', platform, arch)!;
+  return { identity: { package: name, version, sourceSha: 'a'.repeat(40), archiveBytes: 1,
+    archiveSha256: 'b'.repeat(64), integrity: 'sha512-fixture', target },
+  manifest: { name, version, xpodModule: { id: 'pi-durable', platform, arch } } };
+}
+
+describe('central publication cohort gates', () => {
+  it('assigns the native gate only to executable modules while registered libraries stay blocked', () => {
+    for (const { platform, arch } of MODULE_TARGETS) {
+      expect(publicationGates({ package: modulePackageName('pi-durable', platform, arch)!, version: '1.0.0',
+        sourceSha: 'a'.repeat(40), archiveSha256: 'b'.repeat(64), integrity: 'sha512-fixture', archiveBytes: 1,
+        target: `${platform}-${arch}` })).toEqual(['source', 'runtime-closure', 'legal', 'consumer']);
+      expect(publicationGates({ package: modulePackageName('api', platform, arch)!, version: '1.0.0',
+        sourceSha: 'a'.repeat(40), archiveSha256: 'b'.repeat(64), integrity: 'sha512-fixture', archiveBytes: 1,
+        target: `${platform}-${arch}` })).toEqual(['source', 'runtime-closure', 'native', 'legal', 'consumer']);
+    }
+    expect(publicationGates({ package: '@undefineds.co/xpod-client', version: '1.0.0', sourceSha: 'a'.repeat(40),
+      archiveSha256: 'b'.repeat(64), integrity: 'sha512-fixture', archiveBytes: 1 }))
+      .toEqual(['source', 'runtime-closure', 'legal', 'consumer']);
+  });
+  it('rejects a platform identity that no canonical catalog row owns', () => {
+    expect(() => publicationGates({ package: '@undefineds.co/xpod-unknown-linux-x64', version: '1.0.0',
+      sourceSha: 'a'.repeat(40), archiveSha256: 'b'.repeat(64), integrity: 'sha512-fixture', archiveBytes: 1,
+      target: 'linux-x64' })).toThrow('unregistered');
+    expect(() => publicationGates({ package: '@undefineds.co/xpod-pi-durable-linux-x64', version: '1.0.0',
+      sourceSha: 'a'.repeat(40), archiveSha256: 'b'.repeat(64), integrity: 'sha512-fixture', archiveBytes: 1,
+      target: 'linux-arm64' })).toThrow('manifest/target mismatch');
+  });
 });

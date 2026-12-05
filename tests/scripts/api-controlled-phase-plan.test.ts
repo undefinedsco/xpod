@@ -14,7 +14,7 @@ import recipeFixture from '../fixtures/independent-admission/controlled-linux-v1
 import {readFileSync} from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
-import {controlledApiSourceRecipe,moduleSourcePhasePolicy,reviewedModulePhasePlan} from '../../scripts/lib/independent-admission/module-source-phases';
+import {controlledApiSourceRecipe,moduleSourcePhasePolicy,reviewedModulePhasePlan,reviewedModuleSupervisorSource} from '../../scripts/lib/independent-admission/module-source-phases';
 import {createPhasePlanFixture} from '../fixtures/independent-admission/cli17-accepted-419/phase-plan-fixture';
 import {readFrozenTracked} from '../fixtures/independent-admission/cli17-accepted-419/frozen-metadata';
 // Historical/synthetic tuples pin the CLI17 generation, whose only mutable rows
@@ -45,4 +45,19 @@ describe('one reviewed API parent recipe',()=>{
   expect(()=>reviewedModulePhasePlan('api','/r','/o','1.2.3','windows-x64',{...scope,retainedByteCeiling:1},workspace)).toThrow();
   }finally{fixture.cleanup();}
  });
+});
+
+it('binds the parent-metadata preview to the exact credential-free verifier', () => {
+  const readCurrent = (name: string) => readFileSync(path.resolve(process.cwd(), name));
+  expect(reviewedModuleSupervisorSource('api', readCurrent)).toBe(true);
+  expect(reviewedModuleSupervisorSource('api', (name) =>
+    name === 'scripts/lib/acquire-notice-verifier.ts' ? Buffer.from('different verifier') : readCurrent(name),
+  )).toBe(false);
+  const plan = reviewedModulePhasePlan('api', '/reviewed/source', '/reviewed/output',
+    '1.2.3', 'linux-x64', undefined, workspace, ['packages/xpod-api/notice-supplements'], true);
+  expect(plan.filter(phase => phase.name === 'notice-verifier-acquire')).toHaveLength(1);
+  expect(plan.find(phase => phase.name === 'notice-verifier-acquire')?.command).toEqual([
+    'bun', '/reviewed/source/scripts/lib/acquire-notice-verifier.ts', '/reviewed/output/notice-tools',
+    '/reviewed/output/evidence/notice-verifier-request.original.json',
+  ]);
 });

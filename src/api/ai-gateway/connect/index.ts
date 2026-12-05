@@ -1,3 +1,6 @@
+import { canChangeCredentialOffering, credentialMigrationEndpoint, isCredentialMigrationEndpoint } from '@undefineds.co/ai-connections-runtime/provider-catalog';
+import type { AiConnectionsProvider } from '@undefineds.co/ai-connections-runtime/client';
+import { listPodConnectionModelSelections } from '../../../shared/pod-connection-model-selections';
 import type { GatewayCredentialHealthRecord } from '../AiGatewayService';
 import {
   createHash,
@@ -8,6 +11,7 @@ import {
 } from 'node:crypto';
 import { alias, drizzle, eq, resolvePodBaseUrl } from '@undefineds.co/drizzle-solid';
 import {
+  AI_MODEL_CLASS,
   aiModelSchema,
   aiModelResource,
   aiProviderResource,
@@ -16,6 +20,9 @@ import {
 } from '@undefineds.co/models';
 import type { EncryptedCredentialSecret } from '../credentials/KeyWrapper';
 import type { CredentialVault, GatewayPrincipal, ProviderSecret } from '../credentials/CredentialVault';
+import type { ExecutionHostCredentialPool } from '../credentials/ExecutionHostConnection';
+import { createStoredOAuthRefreshClaim } from '../credentials/StoredOAuthRefresh';
+import { PiCredentialLockRegistry } from '../credentials/PiConnectionCredentialStore';
 import { GatewayProtocolError } from '../errors';
 import type { GatewayDeployment } from '../auth/InvocationTokenCodec';
 import {
@@ -25,12 +32,20 @@ import {
   type ProviderCapabilities,
   type ProviderRegistry,
 } from '../providers/ProviderRegistry';
-import type { OfferingAuthorizationMethod } from '../providers/OfferingAuthorization';
+import {
+  subscriptionAdmissionFor,
+  subscriptionAuthorizationBinding,
+  subscriptionSessionImportAdmitted,
+  type OfferingAuthorizationMethod,
+} from '../providers/OfferingAuthorization';
 import type { AuthContext } from '../../auth/AuthContext';
+import { resourceLiteral, updateConditionalResource } from '../../runs/ConditionalResourceDocument';
 import { podAccessError, type PodAccessFetchProvider } from '../pod/OwnerPodAccess';
-import { resolveOwnerPodBaseUrl, type PodBaseUrlResolver } from '../pod/PodBaseUrlResolver';
+import { normalizeVerifiedPodRoot, resolveOwnerPodBaseUrl, type PodBaseUrlResolver } from '../pod/PodBaseUrlResolver';
+import { isCollectionQueryUnsupported } from '../pod/collection-query';
 import { OAuthConnectCredentialStore } from './OAuthConnectAdapter';
 import type { AuthorizationCodeCallbackReceiver } from './LoopbackAuthorizationCallbackReceiver';
+import type { ProviderHttpTransport } from '../../service/provider-http-transport';
 import type {
   AuthorizationCodeOAuthIntegration,
   DeviceCodeOAuthIntegration,
@@ -41,7 +56,7 @@ import type {
 import type {
   LocalSessionImportAdapter,
   LocalSessionImportResult,
-} from './OpenAiSubscriptionSessionImportAdapter';
+} from './FileSessionImportAdapter';
 import { normalizeProviderProxyUrl, redactProviderProxyUrl } from '../../service/provider-http-transport';
 import { Parser as N3Parser, type Quad as N3Quad } from 'n3';
 export { OAuthConnectCredentialStore } from './OAuthConnectAdapter';
@@ -55,10 +70,12 @@ export {
   type OAuthIntegration,
 } from './OAuthIntegrationRegistry';
 export {
-  OpenAiSubscriptionSessionImportAdapter,
+  FileSessionImportAdapter,
   type LocalSessionImportAdapter,
+  type LocalSessionImportInput,
   type LocalSessionImportResult,
-} from './OpenAiSubscriptionSessionImportAdapter';
+} from './FileSessionImportAdapter';
+export type { SessionImportProfile } from './SessionImportProfiles';
 export {
   LoopbackAuthorizationCallbackReceiver,
   type AuthorizationCodeCallbackReceiver,
@@ -71,7 +88,7 @@ const credentialUpdateLocks = new Map<string, Promise<void>>();
  * coalesce into a single provider refresh. Separate from `credentialUpdateLocks` because the
  * renewal body persists through the CAS update path, which takes that lock itself.
  */
-const credentialRenewalLocks = new Map<string, Promise<void>>();
+const credentialRenewalLocks = new PiCredentialLockRegistry();
 
 export type ConnectMode = 'browserAssistedApiKey' | OAuthConnectMode | 'connectUnsupported';
 export type ConnectAttemptStatus =
@@ -92,6 +109,8 @@ export interface ConnectBeginInput {
   authorizationMethodId?: string;
   requestedMode: ConnectMode;
   expectedCredentialVersion?: number;
+  /** A host-local registration selected explicitly for browser reauthorization. */
+  reauthorizeCredentialId?: string;
   auth?: AuthContext;
 }
 
@@ -168,7 +187,10 @@ export interface RefreshInput {
   auth?: AuthContext;
 }
 
+type ManagedRefreshInput = RefreshInput & { refreshClaimId?: string };
+
 export interface CallerOwnedOAuthRefreshInput extends RefreshInput {
+  signal?: AbortSignal;
   credentialId: string;
   refreshToken: string;
   expectedVersion: number;
@@ -210,6 +232,7 @@ export interface ConnectCredentialRecord {
   lastFailureAt?: Date;
   lastUsedAt?: Date;
   selectedModels?: AiGatewayModelSummary[];
+  scopedModelSelection?: true;
   metadata?: Record<string, unknown>;
 }
 
@@ -222,7 +245,27 @@ export interface ProviderCredentialQuery {
   auth?: AuthContext;
 }
 
+export type OAuthRefreshClaimTarget = ProviderCredentialQuery & {
+  credentialId: string;
+  credentialIri: string;
+  expectedVersion: number;
+  claimId: string;
+  tokenFingerprint: string;
+  expectedCiphertext: string;
+};
+
+type OAuthRefreshClaimRelease = Omit<OAuthRefreshClaimTarget, 'tokenFingerprint' | 'expectedCiphertext'>;
+type OAuthRefreshMutation =
+  | { kind: 'begin'; id: string; tokenFingerprint: string; expectedCiphertext: string }
+  | { kind: 'finish' | 'release'; id: string };
+
+const OAUTH_REFRESH_CLAIM = 'xpodOAuthRefreshClaim';
+
 export interface PodCredentialRepository {
+  /** Reserve the stored token before initiating a provider refresh. */
+  claimOAuthRefresh?(input: OAuthRefreshClaimTarget): Promise<boolean>;
+  /** Release a confirmed no-op or a reservation cancelled before provider execution. */
+  releaseOAuthRefresh?(input: OAuthRefreshClaimRelease): Promise<boolean>;
   listProviderCredentials(input: ProviderCredentialQuery): Promise<ConnectCredentialRecord[]>;
   getCredentialById(input: ProviderCredentialQuery & {
     credentialId: string;
@@ -236,6 +279,7 @@ export interface PodCredentialRepository {
     credentialId: string;
     keyVersion?: number;
     expectedVersion?: number;
+    refreshClaimId?: string;
     patch: Partial<ConnectCredentialRecord>;
   }): Promise<ConnectCredentialRecord | undefined>;
   revokeCredential(input: ProviderCredentialQuery & {
@@ -285,9 +329,11 @@ export interface PodCredentialRepository {
 }
 
 type ConnectedCredentialDb = {
+  listConnectionModelSelections?(): Promise<ReadonlyMap<string, readonly string[]>>;
   init?: (...resources: unknown[]) => Promise<void>;
+  resolveResourceIri?(resource: typeof credentialResource, target: string): string;
   insert(resource: typeof credentialResource): {
-    values(value: unknown): { execute(): Promise<unknown[]> };
+    values(value: unknown): { execute(): Promise<unknown[]>; toSPARQL?(): { query: string } };
   };
   select(): {
     from(resource: typeof credentialResource | typeof aiProviderResource | typeof aiModelResource): {
@@ -329,7 +375,10 @@ export interface PodConnectedCredentialRepositoryOptions {
 }
 
 export class PodConnectedCredentialRepository implements PodCredentialRepository {
+  public readonly claimOAuthRefresh?: PodCredentialRepository['claimOAuthRefresh'];
+  public readonly releaseOAuthRefresh?: PodCredentialRepository['releaseOAuthRefresh'];
   private readonly dbFactory: NonNullable<PodConnectedCredentialRepositoryOptions['dbFactory']>;
+  private readonly usesDefaultPodAdapter: boolean;
   private readonly podAccess?: PodAccessFetchProvider;
   private readonly podBaseUrlResolver?: PodBaseUrlResolver;
   private readonly providerIds: string[];
@@ -342,6 +391,14 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
     this.providerIds = options.providerIds
       ?? DEFAULT_PROVIDER_DESCRIPTORS.map((provider) => provider.id);
     this.dbFactory = options.dbFactory ?? createDefaultConnectedCredentialDb;
+    this.usesDefaultPodAdapter = options.dbFactory === undefined;
+    if (this.usesDefaultPodAdapter) {
+      this.claimOAuthRefresh = input => this.writeOAuthRefreshClaim(input, {
+        kind: 'begin', id: input.claimId, tokenFingerprint: input.tokenFingerprint,
+        expectedCiphertext: input.expectedCiphertext,
+      });
+      this.releaseOAuthRefresh = input => this.writeOAuthRefreshClaim(input, { kind: 'release', id: input.claimId });
+    }
     this.credentialTemplate = alias(credentialResource, 'credentialTemplate');
     this.aiProviderTemplate = alias(aiProviderResource, 'aiProviderTemplate');
   }
@@ -355,7 +412,8 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
   }
 
   private async recordHealth(input: GatewayCredentialHealthRecord, success: boolean): Promise<void> {
-    const { db, credential } = await this.dbForOwner(input.webId, input.auth);
+    const pod = await this.dbForOwner(input.webId, input.auth);
+    const { db, credential } = pod;
     const key = JSON.stringify([input.webId, input.credentialId]);
     const previous = credentialUpdateLocks.get(key) ?? Promise.resolve();
     let release!: () => void;
@@ -380,7 +438,7 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
       const health = success ? 'healthy' : authenticationFailed
         ? current.authMode === 'deviceCodeOAuth' ? 'reauthRequired' : 'invalid'
         : current.health ?? 'healthy';
-      await db.updateById(credential, input.credentialId, {
+      const patch = {
         failCount: success ? 0 : (current.failCount ?? 0) + 1,
         lastFailureCode: success ? null : failureCode,
         lastFailureAt: success ? null : occurredAt,
@@ -388,7 +446,22 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
         ...(success ? { lastUsedAt: occurredAt, reauthRequired: false } :
           failureCode === 'login_expired' ? { reauthRequired: true } : {}),
         metadata: { ...current.metadata, health },
-      });
+      };
+      if (this.usesDefaultPodAdapter) {
+        await updateByCredentialIdAndVersion({
+          owner: input.webId,
+          db,
+          credential,
+          verifiedPod: pod,
+          credentialId: input.credentialId,
+          credentialIri: current.credentialIri,
+          expectedVersion: String(current.version ?? 0),
+          healthObservedAt: occurredAt,
+          patch,
+        });
+      } else {
+        await db.updateById(credential, input.credentialId, patch);
+      }
     } finally {
       release();
       if (credentialUpdateLocks.get(key) === pending) credentialUpdateLocks.delete(key);
@@ -427,6 +500,7 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
     webId: string;
     deployment: GatewayDeployment;
     auth?: AuthContext;
+    taskPodUrl?: string;
   }): Promise<Array<{
     id: string;
     credentialIri: string;
@@ -438,6 +512,7 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
     models?: string[];
     /** Display names the Pod recorded for `models`, keyed by model id. */
     modelNames?: Record<string, string>;
+    embeddingModels?: string[];
     customModels?: CustomProviderModel[];
     defaultModel?: string;
     health?: 'healthy' | 'reauthRequired' | 'disabled' | 'error' | 'invalid' | 'unknown';
@@ -449,19 +524,21 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
     runtimeCredential?: Record<string, unknown>;
     metadata?: Record<string, unknown>;
   }>> {
-    const { db, credential, aiProvider, aiModel, fetch: podFetch } = await this.dbForOwner(input.webId, input.auth);
+    const { db, credential, aiProvider, aiModel, fetch: podFetch, podUrl } =
+      await this.dbForOwner(input.webId, input.auth, input.taskPodUrl);
     const rows = parseCredentialRows(await this.selectCredentialRows(db, credential));
     const enabledProviderIds = new Set(this.providerIds.map(normalizeProvider));
     const filtered = rows
       .filter((record) => record.status === 'active')
       .filter((record) => normalizeProvider(record.provider) !== '')
       .filter((record) => providerAllowedByConfiguredIds(record.provider, enabledProviderIds));
-    const podBaseUrl = await resolveOwnerPodBaseUrl(input.webId, this.podBaseUrlResolver, input.auth);
-    const hydrated = await this.withSelectedModels(db, aiProvider, aiModel, filtered, input.webId, podBaseUrl, podFetch);
+    const hydrated = await this.withSelectedModels(db, aiProvider, aiModel, filtered, input.webId, podUrl, podFetch);
     return hydrated
       .sort(compareCredentialRecords)
       .map((record) => {
         const selectedModelIds = record.selectedModels?.map((model) => model.id);
+        const customModels = customModelsFromMetadata(record.metadata);
+        const configuredDefault = defaultModelFromMetadata(record.metadata);
         const offeringId = record.offeringId ?? (metadataFromRowValue(record.metadata)?.offeringId ?? undefined);
         return {
           id: record.id,
@@ -475,8 +552,11 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
           // published model list renders the same name-over-id line as the
           // settings pages, so carry the names instead of dropping them here.
           modelNames: modelNamesFromSelectedModels(record.selectedModels),
-          customModels: customModelsFromMetadata(record.metadata),
-          defaultModel: defaultModelFromMetadata(record.metadata),
+          embeddingModels: record.selectedModels?.filter((model) => model.embedding).map((model) => model.id),
+          customModels: record.scopedModelSelection
+            ? customModels.filter(model => selectedModelIds?.includes(model.id)) : customModels,
+          defaultModel: !record.scopedModelSelection || (configuredDefault && selectedModelIds?.includes(configuredDefault))
+            ? configuredDefault : undefined,
           priority: record.priority ?? 100,
           health: record.health ?? (record.reauthRequired ? 'reauthRequired' : 'healthy'),
           quota: { status: record.lastFailureCode === 'quota_exhausted' ? 'exhausted' : 'available' },
@@ -495,6 +575,28 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
           },
         };
       });
+  }
+
+  /** A host-owned credential does not require a Pod credential row to read the owner's model choices. */
+  public async listSelectedOfferingModels(input: {
+    webId: string;
+    provider: string;
+    offeringId: string;
+    /** Only a verified execution-host connection can supply this reference. */
+    connectionRef?: string;
+    auth?: AuthContext;
+  }): Promise<AiGatewayModelSummary[]> {
+    const { db, aiProvider, aiModel, podUrl, fetch: podFetch } = await this.dbForOwner(input.webId, input.auth);
+    const scoped = input.connectionRef === undefined
+      ? undefined : (await db.listConnectionModelSelections?.())?.get(input.connectionRef);
+    const selected = scoped === undefined
+      ? (await this.readSelectedModelsByProduct(db, aiProvider, aiModel, [input.provider], podUrl, podFetch))
+        .byProduct.get(productProviderId(input.provider)) ?? []
+      : await readScopedModels({
+        db, aiModel, models: scoped, provider: input.provider, podBaseUrl: podUrl,
+        modelRows: scoped.length ? (await selectResourceRowsBestEffort(db, aiModel)).rows : [],
+      });
+    return selected.filter((model) => !model.offeringId || model.offeringId === input.offeringId);
   }
 
   public async listProviderCredentials(input: ProviderCredentialQuery): Promise<ConnectCredentialRecord[]> {
@@ -548,13 +650,14 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
     credentialId: string;
     keyVersion?: number;
     expectedVersion?: number;
+    refreshClaimId?: string;
     patch: Partial<ConnectCredentialRecord>;
   }): Promise<ConnectCredentialRecord | undefined> {
     const target = await this.getCredentialById(input);
     if (!target) {
       return undefined;
     }
-    const { db, credential } = await this.dbForOwner(input.webId, input.auth);
+    const context = await this.dbForOwner(input.webId, input.auth);
     const currentVersion = target.version ?? 0;
     const expectedVersion = input.expectedVersion ?? input.keyVersion;
     if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
@@ -592,10 +695,13 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
     const expectedVersionString = String(expectedVersion ?? currentVersion);
     const updated = await updateByCredentialIdAndVersion({
       owner: input.webId,
-      db,
-      credential,
+      db: context.db,
+      credential: context.credential,
+      verifiedPod: this.usesDefaultPodAdapter ? context : undefined,
       credentialId: input.credentialId,
+      credentialIri: target.credentialIri,
       expectedVersion: expectedVersionString,
+      refreshClaim: input.refreshClaimId ? { kind: 'finish', id: input.refreshClaimId } : undefined,
       patch: row,
     });
     return updated ? recordFromCredentialRow(updated) : undefined;
@@ -666,7 +772,8 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
     record: ConnectCredentialRecord,
     context?: { auth?: AuthContext },
   ): Promise<ConnectCredentialRecord> {
-    const { db, credential } = await this.dbForOwner(record.webId, context?.auth);
+    const pod = await this.dbForOwner(record.webId, context?.auth);
+    const { db, credential } = pod;
     const existing = await db.findById<Record<string, unknown>>(credential, record.id);
     const existingVersion = existing ? versionFromRow(existing) : 0;
     if (record.expectedVersion !== undefined && record.expectedVersion !== existingVersion) {
@@ -678,8 +785,18 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
       version: nextVersion,
     });
     if (existing) {
-      const updated = await db.updateById<Record<string, unknown>>(credential, record.id, row);
-      return recordFromCredentialRow(updated ?? row);
+      const updated = await updateByCredentialIdAndVersion({
+        owner: record.webId,
+        db,
+        credential,
+        verifiedPod: this.usesDefaultPodAdapter ? pod : undefined,
+        credentialId: record.id,
+        credentialIri: recordFromCredentialRow(existing).credentialIri,
+        expectedVersion: String(existingVersion),
+        patch: row,
+      });
+      if (!updated) throw new Error('credential_version_conflict');
+      return recordFromCredentialRow(updated);
     }
     await db.insert(credential).values(row).execute();
     return recordFromCredentialRow(row);
@@ -693,7 +810,8 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
     encryptedSecret: EncryptedCredentialSecret;
     auth?: AuthContext;
   }): Promise<boolean> {
-    const { db, credential } = await this.dbForOwner(input.webId, input.auth);
+    const pod = await this.dbForOwner(input.webId, input.auth);
+    const { db, credential } = pod;
     const existing = await db.findById<Record<string, unknown>>(credential, input.credentialId);
     if (!existing) {
       return false;
@@ -710,7 +828,9 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
       owner: input.webId,
       db,
       credential,
+      verifiedPod: this.usesDefaultPodAdapter ? pod : undefined,
       credentialId: input.credentialId,
+      credentialIri: current.credentialIri,
       expectedVersion: String(input.expectedVersion),
       patch: {
         encryptedSecret: JSON.stringify(input.encryptedSecret),
@@ -736,7 +856,7 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
     const current = input.credentialId
       ? await this.getCredentialById({ ...input, credentialId: input.credentialId })
       : await this.getActiveCredential(input);
-    if (!current) {
+    if (!current || current.status === 'revoked') {
       return undefined;
     }
     if (input.expectedVersion !== undefined && input.expectedVersion !== current.version) {
@@ -754,6 +874,24 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
       },
       auth: input.auth,
     });
+  }
+
+  private async writeOAuthRefreshClaim(input: OAuthRefreshClaimRelease, refreshClaim: OAuthRefreshMutation): Promise<boolean> {
+    if (refreshClaim.kind === 'begin' && !/^[a-f0-9]{64}$/u.test(refreshClaim.tokenFingerprint)) {
+      throw new Error('Invalid managed OAuth refresh fingerprint');
+    }
+    const pod = await this.dbForOwner(input.webId, input.auth);
+    return Boolean(await updateByCredentialIdAndVersion({
+      owner: input.webId,
+      db: pod.db,
+      credential: pod.credential,
+      verifiedPod: pod,
+      credentialId: input.credentialId,
+      credentialIri: input.credentialIri,
+      expectedVersion: String(input.expectedVersion),
+      refreshClaim,
+      patch: {},
+    }));
   }
 
   public async disconnect(input: DisconnectInput): Promise<ConnectCredentialRecord | undefined> {
@@ -783,8 +921,56 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
     if (records.length === 0) {
       return records;
     }
-    const selectedByProduct = new Map<string, AiGatewayModelSummary[] | undefined>();
-    const productIds = [...new Set(records.map((record) => productProviderId(record.provider)))];
+    const scopedSelections = await db.listConnectionModelSelections?.();
+    const providerDefaults = records.filter(record => !scopedSelections?.has(record.credentialIri));
+    const defaults = providerDefaults.length === 0 ? undefined : await this.readSelectedModelsByProduct(
+      db, aiProvider, aiModel, providerDefaults.map(({ provider }) => provider), podBaseUrl, podFetch,
+    );
+    const scopedModelRows = scopedSelections?.size ? (await selectResourceRowsBestEffort(db, aiModel)).rows : [];
+    const hydrated: ConnectCredentialRecord[] = [];
+    for (const record of records) {
+      const instanceId = customProviderInstanceCredentialId(record.provider);
+      const scope = scopedSelections?.get(record.credentialIri);
+      const legacySelection = instanceId
+        ? defaults?.byCustomInstance.get(instanceId)
+        : defaults?.byProduct.get(productProviderId(record.provider));
+      const selected = scope === undefined ? legacySelection : await readScopedModels({
+        db, aiModel, models: scope, provider: record.provider, podBaseUrl, modelRows: scopedModelRows,
+      });
+      if (selected === undefined) {
+        hydrated.push(record);
+        continue;
+      }
+      const offeringId = credentialOfferingId(record);
+      const offeringSelected = selected.filter((model) => !model.offeringId || model.offeringId === offeringId);
+      const instanceOfferingId = instanceId ? offeringId : undefined;
+      hydrated.push({
+        ...record,
+        ...(scope === undefined ? {} : { scopedModelSelection: true }),
+        selectedModels: offeringSelected.map((model) => (
+          !model.offeringId && instanceOfferingId
+            ? { ...model, offeringId: instanceOfferingId }
+            : model
+        )),
+      });
+    }
+    return hydrated;
+  }
+
+  private async readSelectedModelsByProduct(
+    db: ConnectedCredentialDb,
+    aiProvider: typeof aiProviderResource,
+    aiModel: typeof aiModelResource,
+    providers: readonly string[],
+    podBaseUrl: string,
+    podFetch: typeof fetch,
+  ): Promise<{
+    byProduct: Map<string, AiGatewayModelSummary[] | undefined>;
+    byCustomInstance: Map<string, AiGatewayModelSummary[]>;
+  }> {
+    const byProduct = new Map<string, AiGatewayModelSummary[] | undefined>();
+    const byCustomInstance = new Map<string, AiGatewayModelSummary[]>();
+    const productIds = [...new Set(providers.map(productProviderId))];
     const modelCollection = await selectResourceRowsBestEffort(db, aiModel);
     const providerCollection = await selectResourceRowsBestEffort(db, aiProvider);
     const queriedModelRows = modelCollection.rows;
@@ -793,13 +979,13 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
     // hydration sequential so exact offering reads cannot overlap collection
     // reads on the same Pod connection.
     for (const productId of productIds) {
-      const productRecords = records.filter((record) => productProviderId(record.provider) === productId);
+      const runtimeProviders = providers.filter((provider) => productProviderId(provider) === productId);
       const exactProviderRows = providerCollection.unsupported
         ? await findProviderRowsByReferences(
           db,
           aiProvider,
           podBaseUrl,
-          [productId, ...productRecords.map((record) => record.provider)],
+          [productId, ...runtimeProviders],
         )
         : [];
       const matchingProviderRows = queriedProviderRows.filter((row) => {
@@ -812,14 +998,20 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
       );
       const selected = new Map<string, AiGatewayModelSummary>();
       for (const row of providerRows) {
-        for (const model of await selectedModelReferencesFromProviderRow(
+        const rowModels = await selectedModelReferencesFromProviderRow(
           db,
           aiModel,
           row,
           productId,
           podBaseUrl,
           queriedModelRows,
-        )) {
+        );
+        const rowProvider = providerIdFromResourceReference(String(row.id ?? ''));
+        const instanceId = rowProvider && customProviderInstanceCredentialId(rowProvider);
+        // The product catalogue can show the union. Routing must keep the
+        // models selected for a custom Provider instance on that connection.
+        if (instanceId) byCustomInstance.set(instanceId, rowModels);
+        for (const model of rowModels) {
           selected.set(model.resourceId ?? `${model.offeringId ?? ''}:${model.id}`, model);
         }
       }
@@ -831,38 +1023,28 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
       // No rows means “no credential-level restriction”, not “this
       // credential supports zero models”. Pod-wide selection is enforced by
       // ModelRouter's selection repository.
-      selectedByProduct.set(productId, selected.size > 0 ? [...selected.values()] : undefined);
+      byProduct.set(productId, selected.size > 0 ? [...selected.values()] : undefined);
     }
-    return records.map((record) => {
-      const productId = productProviderId(record.provider);
-      const selected = selectedByProduct.get(productId);
-      if (selected === undefined) return record;
-      const offeringId = credentialOfferingId(record);
-      const offeringSelected = selected.filter((model) => !model.offeringId || model.offeringId === offeringId);
-      const instanceOfferingId = customProviderInstanceCredentialId(record.provider)
-        ? offeringId
-        : undefined;
-      return {
-        ...record,
-        selectedModels: offeringSelected.map((model) => (
-          !model.offeringId && instanceOfferingId
-            ? { ...model, offeringId: instanceOfferingId }
-            : model
-        )),
-      };
-    });
+    return { byProduct, byCustomInstance };
   }
 
-  private async dbForOwner(owner: string, auth?: AuthContext): Promise<{
+  private async dbForOwner(owner: string, auth?: AuthContext, taskPodUrl?: string): Promise<{
     db: ConnectedCredentialDb;
     credential: typeof credentialResource;
     aiProvider: typeof aiProviderResource;
     aiModel: typeof aiModelResource;
     fetch: typeof fetch;
+    podUrl: string;
   }> {
     const credential = alias(this.credentialTemplate, 'credential');
-    const podUrl = await resolveOwnerPodBaseUrl(owner, this.podBaseUrlResolver, auth);
-    const trustedFetch = await this.resolveTrustedFetch(owner, auth, podUrl);
+    if (taskPodUrl !== undefined && auth !== undefined) throw new Error('service_access_missing');
+    const podUrl = taskPodUrl === undefined
+      ? await resolveOwnerPodBaseUrl(owner, this.podBaseUrlResolver, auth)
+      : await this.podBaseUrlResolver?.(owner, taskPodUrl);
+    if (!podUrl || (taskPodUrl !== undefined && normalizeVerifiedPodRoot(podUrl) !== normalizeVerifiedPodRoot(taskPodUrl))) {
+      throw new Error('service_access_missing');
+    }
+    const trustedFetch = await this.resolveTrustedFetch(owner, auth, podUrl, taskPodUrl !== undefined);
     const podBaseUrl = podUrl.replace(/\/$/u, '');
     const settingsSparqlEndpoint = `${podBaseUrl}/settings/-/sparql`;
     credential.setSparqlEndpoint(settingsSparqlEndpoint);
@@ -874,17 +1056,19 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
     });
     const db = await this.dbFactory({ owner, auth, fetch: trustedFetch, podUrl, credential, aiProvider, aiModel });
     await db.init?.(credential, aiProvider, aiModel);
-    return { db, credential, aiProvider, aiModel, fetch: trustedFetch };
+    return { db, credential, aiProvider, aiModel, fetch: trustedFetch, podUrl };
   }
 
   private async resolveTrustedFetch(
     owner: string,
     auth: AuthContext | undefined,
     podBaseUrl: string,
+    taskGrant = false,
   ): Promise<typeof fetch> {
     const podFetch = await this.podAccess?.getPodFetch(owner, {
       ...(auth ? { auth } : {}),
       podBaseUrl,
+      ...(taskGrant ? { taskCredential: { ownerGrant: true } } : {}),
     });
     if (!podFetch) {
       throw new Error(podAccessError(owner, auth));
@@ -920,7 +1104,7 @@ export interface ProviderConnectAdapter {
   completeApiKey?(input: CompleteApiKeyInput): Promise<ConnectBeginResult>;
   pollDevice?(input: PollDeviceInput): Promise<ConnectBeginResult>;
   refresh?(
-    input: RefreshInput,
+    input: ManagedRefreshInput,
     current: ConnectCredentialRecord,
     secret: ProviderSecret,
   ): Promise<ConnectCredentialRecord | undefined>;
@@ -942,6 +1126,8 @@ interface ConnectAttempt {
   expiresAt: Date;
   consumedAt?: Date;
   expectedCredentialVersion?: number;
+  localAuthorizationScope?: string;
+  completedCredentialId?: string;
   codeVerifier?: string;
   deviceCode?: string;
   userCode?: string;
@@ -982,6 +1168,7 @@ export class InMemoryConnectAttemptStore {
     id: string,
     now: Date,
     terminalStatus?: Extract<ConnectAttemptStatus, 'denied' | 'cancelled' | 'expired'>,
+    completedCredentialId?: string,
   ): Promise<ConnectAttempt> {
     this.pruneExpired(now, id);
     const attempt = this.attempts.get(id);
@@ -997,6 +1184,7 @@ export class InMemoryConnectAttemptStore {
     }
     attempt.consumedAt = new Date(now);
     attempt.terminalStatus = terminalStatus;
+    attempt.completedCredentialId = completedCredentialId;
     return cloneAttempt(attempt);
   }
 
@@ -1488,7 +1676,7 @@ export class DeviceCodeConnectAdapter extends SignedConnectAttemptAdapterBase {
   }
 
   public async refresh(
-    input: RefreshInput,
+    input: ManagedRefreshInput,
     current: ConnectCredentialRecord,
     secret: ProviderSecret,
   ): Promise<ConnectCredentialRecord | undefined> {
@@ -1500,6 +1688,7 @@ export class DeviceCodeConnectAdapter extends SignedConnectAttemptAdapterBase {
         provider: this.provider,
         deployment: input.deployment,
         reason: 'missing_refresh_token',
+        credentialId: current.id,
         expectedVersion: current.version,
         auth: input.auth,
       });
@@ -1519,6 +1708,7 @@ export class DeviceCodeConnectAdapter extends SignedConnectAttemptAdapterBase {
         provider: this.provider,
         deployment: input.deployment,
         reason: safeProviderError(body),
+        credentialId: current.id,
         expectedVersion: current.version,
         auth: input.auth,
       });
@@ -1537,6 +1727,7 @@ export class DeviceCodeConnectAdapter extends SignedConnectAttemptAdapterBase {
       refresh,
       this.clientId,
       input.refreshToken,
+      input.signal,
     );
     const body = refreshResult.body;
     if (!refreshResult.ok) {
@@ -1574,7 +1765,7 @@ export class DeviceCodeConnectAdapter extends SignedConnectAttemptAdapterBase {
   }
 
   private async updateOAuthCredential(
-    input: { webId: string; deployment: GatewayDeployment; auth?: AuthContext },
+    input: ManagedRefreshInput,
     body: Record<string, unknown>,
     current: ConnectCredentialRecord,
     currentSecret: ProviderSecret,
@@ -1599,6 +1790,7 @@ export class DeviceCodeConnectAdapter extends SignedConnectAttemptAdapterBase {
       secret,
       expiresAt,
       auth: input.auth,
+      refreshClaimId: input.refreshClaimId,
       metadata: {
         authoritativeSubject: decodeJwtSubject(nextIdToken),
       },
@@ -1662,7 +1854,7 @@ export class DeviceCodeConnectAdapter extends SignedConnectAttemptAdapterBase {
     return {
       ...init,
       redirect: 'error',
-      signal: requestTimeoutSignal(this.requestTimeoutMs),
+      signal: requestTimeoutSignal(this.requestTimeoutMs, init.signal),
     };
   }
 
@@ -1709,6 +1901,33 @@ export interface AuthorizationCodeConnectAdapterOptions extends Omit<SignedConne
   integration: AuthorizationCodeOAuthIntegration;
   callbackReceiver: AuthorizationCodeCallbackReceiver;
   requestTimeoutMs?: number;
+  localSession?: LocalAuthorizationCodeSession;
+}
+
+/** An explicitly composed OAuth integration that keeps the completed session on this host. */
+type LocalAuthorizationCodeClient =
+  | { id: string; mode: 'registration' }
+  | { id: string; mode: 'reauthorization'; subject: string; expectedRevision: number };
+
+export interface LocalAuthorizationCodeSession {
+  transport: ProviderHttpTransport;
+  /** Resolve the same verified host, account and Pod binding for every attempt operation. */
+  authorize(input: ConnectBeginInput | PollDeviceInput): Promise<string>;
+  prepare(input: ConnectBeginInput, scope: string): Promise<{
+    client: LocalAuthorizationCodeClient;
+    authorizationParameters: Readonly<Record<string, string>>;
+    resource: string;
+  }>;
+  /** Validate the token response and atomically persist, returning only the opaque local id. */
+  complete(input: {
+    request: PollDeviceInput;
+    scope: string;
+    client: LocalAuthorizationCodeClient;
+    clientId: string;
+    nonce: string;
+    expiresAt: Date;
+    tokenResponse: Record<string, unknown>;
+  }): Promise<string>;
 }
 
 interface AuthorizationCodeCallbackContext {
@@ -1717,6 +1936,8 @@ interface AuthorizationCodeCallbackContext {
   expiresTimer: ReturnType<typeof setTimeout>;
   authorizationCode?: string;
   error?: string;
+  issuedClientId?: string;
+  local?: Awaited<ReturnType<LocalAuthorizationCodeSession['prepare']>> & { scope: string; nonce: string };
 }
 
 export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapterBase {
@@ -1729,6 +1950,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
   private readonly callbackReceiver: AuthorizationCodeCallbackReceiver;
   private readonly oauthCredentials: OAuthConnectCredentialStore;
   private readonly requestTimeoutMs: number;
+  private readonly localSession?: LocalAuthorizationCodeSession;
   private readonly callbacks = new Map<string, AuthorizationCodeCallbackContext>();
 
   public constructor(options: AuthorizationCodeConnectAdapterOptions) {
@@ -1742,6 +1964,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
     this.clientId = options.integration.clientId;
     this.callbackReceiver = options.callbackReceiver;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
+    this.localSession = options.localSession;
     this.oauthCredentials = new OAuthConnectCredentialStore({
       provider: this.provider,
       offeringId: this.offeringId,
@@ -1760,6 +1983,12 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
     this.assertInput(input, 'authorizationCodeOAuth');
     this.assertOfferingInput(input.offeringId);
     this.assertAuthorizationMethodInput(input.authorizationMethodId);
+    const scope = this.localSession ? await this.localScope(input) : undefined;
+    const local = this.localSession && scope ? {
+      scope,
+      ...await this.localSession.prepare(input, scope),
+      nonce: token(this.randomBytes),
+    } : undefined;
     const now = this.now();
     const expiresAt = new Date(now.getTime() + 15 * 60 * 1000);
     const verifier = token(this.randomBytes);
@@ -1769,6 +1998,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
       offeringId: this.offeringId,
       authorizationMethodId: this.authorizationMethodId,
       codeVerifier: verifier,
+      localAuthorizationScope: local?.scope,
     });
     let registration: Awaited<ReturnType<AuthorizationCodeCallbackReceiver['register']>> | undefined;
     try {
@@ -1781,6 +2011,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
           if (!context) return;
           context.authorizationCode = result.code;
           context.error = result.error;
+          context.issuedClientId = result.issuedClientId;
         },
       });
       if (!this.integration.protocol.authorization.redirectUris.includes(registration.redirectUri)) {
@@ -1794,6 +2025,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
         redirectUri: registration.redirectUri,
         close: registration.close,
         expiresTimer,
+        local,
       });
     } catch (error) {
       registration?.close();
@@ -1817,7 +2049,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
       signature: attempt.signature,
       expiresAt: attempt.expiresAt.toISOString(),
       pkceChallenge: challenge,
-      authorizationUrl: this.authorizationUrl(attempt, challenge, registration.redirectUri),
+      authorizationUrl: this.authorizationUrl(attempt, challenge, registration.redirectUri, local),
     };
   }
 
@@ -1828,6 +2060,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
     if (!context) {
       throw new Error('Authorization callback listener not found');
     }
+    await this.assertLocalAttempt(input, attempt);
     if (context.error) {
       this.closeCallback(input.attemptId);
       await this.attempts.consume(input.attemptId, this.now(), 'denied');
@@ -1842,16 +2075,32 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
       return oauthPendingResult(input, 'authorization_pending', this.provider, this.offeringId, 'authorizationCodeOAuth');
     }
     try {
-      const body = await this.exchangeAuthorizationCode(context.authorizationCode, attempt.codeVerifier, context.redirectUri);
-      const oauthCredential = oneTimeOAuthCredential(
-        body,
-        this.now(),
-        attempt.expectedCredentialVersion,
-        this.integration,
-        undefined,
-        this.authorizationMethodId,
-      );
-      await this.attempts.consume(input.attemptId, this.now());
+      const exchangeClientId = context.local
+        ? authorizationExchangeClientId(context.local.client, context.issuedClientId)
+        : this.clientId;
+      const body = await this.exchangeAuthorizationCode(context.authorizationCode, attempt.codeVerifier, context, exchangeClientId);
+      if (this.localSession && this.now().getTime() >= attempt.expiresAt.getTime()) {
+        throw new Error('Connect attempt expired');
+      }
+      const credential = this.localSession && context.local
+        ? { credentialId: await this.localSession.complete({
+            request: input,
+            scope: context.local.scope,
+            client: context.local.client,
+            clientId: exchangeClientId,
+            nonce: context.local.nonce,
+            expiresAt: attempt.expiresAt,
+            tokenResponse: body,
+          }) }
+        : { oauthCredential: oneTimeOAuthCredential(
+            body,
+            this.now(),
+            attempt.expectedCredentialVersion,
+            this.integration,
+            undefined,
+            this.authorizationMethodId,
+          ) };
+      await this.attempts.consume(input.attemptId, this.now(), undefined, credential.credentialId);
       this.closeCallback(input.attemptId);
       return {
         mode: 'authorizationCodeOAuth',
@@ -1860,7 +2109,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
         offeringId: this.offeringId,
         deployment: input.deployment,
         attemptId: input.attemptId,
-        oauthCredential,
+        ...credential,
       };
     } catch (error) {
       this.closeCallback(input.attemptId);
@@ -1876,6 +2125,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
   public async status(input: PollDeviceInput): Promise<ConnectBeginResult> {
     const attempt = await this.loadAuthorizationAttempt(input, false);
     this.assertAttemptOffering(attempt);
+    await this.assertLocalAttempt(input, attempt);
     return {
       mode: 'authorizationCodeOAuth',
       status: this.statusForAttempt(attempt),
@@ -1884,18 +2134,24 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
       deployment: input.deployment,
       attemptId: attempt.id,
       expiresAt: attempt.expiresAt.toISOString(),
+      ...(attempt.completedCredentialId ? { credentialId: attempt.completedCredentialId } : {}),
     };
   }
 
   public async cancel(input: PollDeviceInput): Promise<ConnectBeginResult> {
     const attempt = await this.loadAuthorizationAttempt(input, true);
     this.assertAttemptOffering(attempt);
+    await this.assertLocalAttempt(input, attempt);
+    if (this.localSession && !(await this.attempts.claimPoll(input.attemptId, this.now())).claimed) {
+      return oauthPendingResult(input, 'authorization_pending', this.provider, this.offeringId, 'authorizationCodeOAuth');
+    }
     this.closeCallback(input.attemptId);
     await this.attempts.consume(input.attemptId, this.now(), 'cancelled');
     return oauthPendingResult(input, 'cancelled', this.provider, this.offeringId, 'authorizationCodeOAuth');
   }
 
   public async refreshCallerOwned(input: CallerOwnedOAuthRefreshInput): Promise<ConnectBeginResult> {
+    if (this.localSession) throw new Error('Local authorization must be renewed on its host');
     this.assertOfferingInput(input.offeringId);
     if (input.authorizationMethodId) {
       this.assertAuthorizationMethodInput(input.authorizationMethodId);
@@ -1908,6 +2164,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
       refresh,
       this.clientId,
       input.refreshToken,
+      input.signal,
     );
     const body = refreshResult.body;
     if (!refreshResult.ok) {
@@ -1932,10 +2189,11 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
   }
 
   public async refresh(
-    input: RefreshInput,
+    input: ManagedRefreshInput,
     current: ConnectCredentialRecord,
     secret: ProviderSecret,
   ): Promise<ConnectCredentialRecord | undefined> {
+    if (this.localSession) throw new Error('Local authorization must be renewed on its host');
     this.assertStoredOffering(current);
     const refreshToken = stringFrom(secret.refreshToken);
     if (!refreshToken) {
@@ -1944,6 +2202,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
         provider: this.provider,
         deployment: input.deployment,
         reason: 'missing_refresh_token',
+        credentialId: current.id,
         expectedVersion: current.version,
         auth: input.auth,
       });
@@ -1963,6 +2222,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
         provider: this.provider,
         deployment: input.deployment,
         reason: safeProviderError(body),
+        credentialId: current.id,
         expectedVersion: current.version,
         auth: input.auth,
       });
@@ -1972,6 +2232,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
   }
 
   public async disconnect(input: DisconnectInput): Promise<ConnectCredentialRecord | undefined> {
+    if (this.localSession) throw new Error('Local authorization must be revoked on its host');
     this.assertOfferingInput(input.offeringId);
     const current = await this.findOAuthCredential(input);
     if (!current) {
@@ -1987,7 +2248,23 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
     });
   }
 
-  private authorizationUrl(attempt: ConnectAttempt, challenge: string, redirectUri: string): string {
+  private async localScope(input: ConnectBeginInput | PollDeviceInput): Promise<string> {
+    if (!this.localSession || input.deployment !== 'local') throw new Error('Local authorization scope required');
+    const scope = await this.localSession.authorize(input);
+    if (!scope) throw new Error('Local authorization scope required');
+    return scope;
+  }
+
+  private async assertLocalAttempt(input: PollDeviceInput, attempt: ConnectAttempt): Promise<void> {
+    if (!this.localSession) return;
+    if (await this.localScope(input) !== attempt.localAuthorizationScope) {
+      throw new GatewayProtocolError('Local authorization scope mismatch', { code: 'service_access_missing', status: 403 });
+    }
+  }
+
+  private authorizationUrl(
+    attempt: ConnectAttempt, challenge: string, redirectUri: string, local?: AuthorizationCodeCallbackContext['local'],
+  ): string {
     const url = new URL(this.integration.protocol.authorization.endpoint);
     url.searchParams.set('response_type', this.integration.protocol.authorization.responseType ?? 'code');
     url.searchParams.set('client_id', this.clientId);
@@ -2002,37 +2279,58 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
     for (const [key, value] of Object.entries(this.integration.protocol.authorization.extraParams ?? {})) {
       url.searchParams.set(key, value);
     }
+    if (local) {
+      for (const [key, value] of Object.entries(local.authorizationParameters)) {
+        if (!url.searchParams.has(key)) url.searchParams.set(key, value);
+      }
+      url.searchParams.set('client_id', local.client.id);
+      url.searchParams.set('nonce', local.nonce);
+      url.searchParams.set('resource', local.resource);
+    }
     return url.toString();
   }
 
   private async exchangeAuthorizationCode(
     code: string,
     codeVerifier: string | undefined,
-    redirectUri: string,
+    context: AuthorizationCodeCallbackContext,
+    clientId: string,
   ): Promise<Record<string, unknown>> {
     if (!codeVerifier) {
       throw new Error('Authorization code verifier is missing');
     }
-    const response = await this.fetchImpl(this.integration.protocol.token.endpoint, this.providerRequest({
-      method: 'POST',
+    const endpoint = this.integration.protocol.token.endpoint;
+    const init = {
+      method: 'POST' as const,
       headers: withProtocolHeaders({ 'Content-Type': 'application/x-www-form-urlencoded' }, this.integration.protocol.token.headers),
       body: new URLSearchParams({
         grant_type: 'authorization_code',
         code,
         code_verifier: codeVerifier,
-        client_id: this.clientId,
-        redirect_uri: redirectUri,
+        client_id: clientId,
+        redirect_uri: context.redirectUri,
+        ...(context.local ? { resource: context.local.resource } : {}),
       }),
-    }));
+    };
+    const response = this.localSession
+      ? await this.localSession.transport.request({
+          ...init, url: endpoint, timeoutMs: this.requestTimeoutMs, redirect: 'error',
+        })
+      : await this.fetchImpl(endpoint, this.providerRequest(init));
     const body = await safeJson(response);
     if (!response.ok) {
+      if (this.localSession) {
+        throw new Error(body.error === 'invalid_grant'
+          ? 'Authorization code expired or was rejected'
+          : 'Authorization code token exchange failed');
+      }
       throw new Error(`Authorization code token exchange failed: ${safeProviderError(body)}`);
     }
     return body;
   }
 
   private async updateOAuthCredential(
-    input: { webId: string; deployment: GatewayDeployment; auth?: AuthContext },
+    input: ManagedRefreshInput,
     body: Record<string, unknown>,
     current: ConnectCredentialRecord,
     currentSecret: ProviderSecret,
@@ -2057,6 +2355,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
       secret,
       expiresAt,
       auth: input.auth,
+      refreshClaimId: input.refreshClaimId,
       metadata: {
         authoritativeSubject: decodeJwtSubject(nextIdToken),
         authorizationMethodId: this.authorizationMethodId,
@@ -2094,7 +2393,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
     return {
       ...init,
       redirect: 'error',
-      signal: requestTimeoutSignal(this.requestTimeoutMs),
+      signal: requestTimeoutSignal(this.requestTimeoutMs, init.signal),
     };
   }
 
@@ -2181,6 +2480,7 @@ export interface ProviderConnectServiceOptions {
   adapters: ProviderConnectAdapter[];
   localSessionImporters?: LocalSessionImportAdapter[];
   credentialRepository?: PodCredentialRepository;
+  executionHostCredentialPools?: ExecutionHostCredentialPool[];
   vault?: CredentialVault;
 }
 
@@ -2221,10 +2521,15 @@ export interface AiProviderCredentialSummary {
   failCount?: number;
   version: number;
   quota?: unknown;
+  custody?: 'execution-host';
+  /** Nonsecret execution-host identity of the selected connection; absent when not resolved. */
+  modelSelectionRef?: string;
+  actions?: ReadonlyArray<'test' | 'revoke' | 'reauthorize'>;
 }
 
 export interface AiGatewayModelSummary {
   id: string;
+  embedding?: boolean;
   provider: string;
   offeringId?: string;
   resourceId?: string;
@@ -2277,7 +2582,9 @@ export interface ProviderCredentialTestModelsService {
     webId: string;
     deployment: GatewayDeployment;
     provider: string;
+    credentialId?: string;
     credentialIri?: string;
+    auth?: AuthContext;
   }): Promise<{
     models: Array<{
       id: string;
@@ -2336,6 +2643,7 @@ export class ProviderConnectService {
   private static readonly localImportLocks = new Map<string, Promise<void>>();
   private readonly registry: ProviderRegistry;
   private readonly credentialRepository?: PodCredentialRepository;
+  private readonly executionHostCredentialPools: readonly ExecutionHostCredentialPool[];
   private readonly vault?: CredentialVault;
   private readonly adapters = new Map<string, ProviderConnectAdapter>();
   private readonly localSessionImporters = new Map<string, LocalSessionImportAdapter>();
@@ -2343,6 +2651,7 @@ export class ProviderConnectService {
   public constructor(options: ProviderConnectServiceOptions) {
     this.registry = options.registry;
     this.credentialRepository = options.credentialRepository;
+    this.executionHostCredentialPools = options.executionHostCredentialPools ?? [];
     this.vault = options.vault;
     for (const adapter of options.adapters) {
       this.adapters.set(connectAdapterKey(adapter.provider, adapter.offeringId, adapter.mode), adapter);
@@ -2352,9 +2661,12 @@ export class ProviderConnectService {
     }
   }
 
-  public begin(input: ConnectBeginInput): Promise<ConnectBeginResult> {
+  public async begin(input: ConnectBeginInput): Promise<ConnectBeginResult> {
     const descriptor = this.registry.requireProvider(input.provider);
     const offeringId = this.requireConnectOffering(input.provider, input.offeringId, input.requestedMode);
+    // Refuse to start an authorization for an offering this build is not admitted
+    // to use. Nothing is created or sent when the declaration is unavailable.
+    this.assertOfferingAdmitted(input.deployment, input.provider, offeringId);
     if (descriptor.connect?.mode !== input.requestedMode && !this.offeringSupportsConnectMode(input.provider, offeringId, input.requestedMode)) {
       throw new Error('Requested Connect mode does not match provider capability');
     }
@@ -2362,7 +2674,7 @@ export class ProviderConnectService {
       const message = descriptor.connect.notes?.includes('auth_not_available')
         ? 'auth_not_available'
         : descriptor.connect.notes?.join(' ');
-      return Promise.resolve({
+      return {
         mode: descriptor.connect.mode,
         status: 'unsupported',
         provider: normalizeProvider(input.provider),
@@ -2370,10 +2682,10 @@ export class ProviderConnectService {
         deployment: input.deployment,
         apiKeyManagementSupported: descriptor.connect.apiKeyManagementSupported,
         message,
-      });
+      };
     }
     this.requireProvidedProvider(input.deployment, input.provider);
-    return this.requireAdapter(input.provider, offeringId, input.requestedMode).begin({
+    return await this.requireAdapter(input.provider, offeringId, input.requestedMode).begin({
       ...input,
       offeringId,
     });
@@ -2383,10 +2695,14 @@ export class ProviderConnectService {
     return this.registry.listProducts().flatMap((product) => product.offerings.map((offering) => {
       const authorizationMethods = (offering.authorizationMethods ?? []).map((method) => {
         const unavailableReason = this.authorizationMethodUnavailableReason(product.id, offering.id, method);
+        const hostOwned = !unavailableReason && method.connectMode === 'authorizationCodeOAuth'
+          && this.executionHostCredentialPools.some((pool) =>
+            pool.provider === product.id && pool.offeringId === offering.id);
         return metadataWithoutUndefined({
           ...method,
           lifecycle: unavailableReason ? 'unavailable' : method.lifecycle,
           reason: unavailableReason ?? method.reason,
+          ...(hostOwned ? { custody: 'execution-host' } : {}),
         }) as unknown as OfferingAuthorizationMethod;
       });
       return {
@@ -2453,27 +2769,22 @@ export class ProviderConnectService {
     webId: string;
     deployment: GatewayDeployment;
     auth?: AuthContext;
+    custody?: 'execution-host';
   }): Promise<AiProviderPoolSummary[]> {
     const providedProducts = this.registry.listProducts()
-      .filter((product) => this.registry.isProvidedInDeployment(product.id, input.deployment));
-    if (!this.credentialRepository) {
-      return providedProducts.map((product) => ({
-        id: product.id,
-        name: product.label,
-        status: 'unconfigured',
-        offerings: product.offerings.map(publicOfferingSummary),
-        credentials: [],
-        selectedModels: [],
-      }));
-    }
+      .filter((product) => this.registry.isProvidedInDeployment(product.id, input.deployment))
+      .filter((product) => !input.custody
+        || this.executionHostCredentialPools.some((pool) => pool.provider === product.id));
     return Promise.all(providedProducts.map(async (product) => {
       const runtimeProviders = new Set(product.offerings.flatMap((offering) => offering.runtimeProviderIds));
-      const credentials = (await Promise.all([...runtimeProviders].map((provider) =>
-        this.credentialRepository!.listProviderCredentials({
-          ...input,
-          provider,
-        })))).flat();
-      const publicCredentials = credentials.map(publicPoolCredentialSummary);
+      const [podRows, hostRows] = await Promise.all([
+        input.custody ? [] : Promise.all([...runtimeProviders].map((provider) =>
+          this.credentialRepository?.listProviderCredentials({ ...input, provider }) ?? [])),
+        Promise.all(this.executionHostCredentialPools.filter((pool) => pool.provider === product.id)
+          .map((pool) => pool.list(input))),
+      ]);
+      const credentials = podRows.flat().filter((row) => !this.executionHostCredentialPoolFor(row.id));
+      const publicCredentials = [...credentials.map(publicPoolCredentialSummary), ...hostRows.flat()];
       return {
         id: product.id,
         name: product.label,
@@ -2566,6 +2877,14 @@ export class ProviderConnectService {
       provider: input.provider,
       baseUrl: input.baseUrl,
     });
+    // The admission check precedes the local-compatibility check below so the
+    // caller learns which evidence is missing, not merely that the offering no
+    // longer publishes a local mode. Nothing is created and no host file is read.
+    this.assertOfferingAdmitted(input.deployment, input.provider, input.offeringId);
+    // Import custody is a separate boundary from inference admission: even a
+    // later-approved registration cannot adopt another product's session file
+    // when the declaration keeps tokens in Xpod's own credential store.
+    this.assertSessionImportRegistered(input.deployment, input.provider, input.offeringId);
     const key = JSON.stringify([input.webId, input.deployment, normalizeProvider(input.provider),
       this.requireLocalOffering(normalizeProvider(input.provider), input.offeringId)]);
     const previous = ProviderConnectService.localImportLocks.get(key) ?? Promise.resolve();
@@ -2588,6 +2907,9 @@ export class ProviderConnectService {
   ): Promise<AiProviderCredentialSummary> {
     if (!this.credentialRepository || !this.vault) throw new Error('credential_pool_not_configured');
     const provider = normalizeProvider(input.provider);
+    // Nothing is read from a host client and nothing is refreshed here either: the
+    // public entry already refused an unadmitted offering before taking the import
+    // lock, so a host session cannot be adopted into a session Xpod may not use.
     const offeringId = this.requireLocalOffering(provider, input.offeringId);
     const importer = this.localSessionImporters.get(localSessionImporterKey(provider, offeringId));
     const offering = this.registry.getOffering(provider, offeringId);
@@ -2767,10 +3089,13 @@ export class ProviderConnectService {
     observedVersion?: number;
     reason: 'expired' | 'authentication_failed';
     auth?: AuthContext;
+    signal?: AbortSignal;
   }): Promise<boolean> {
+    input.signal?.throwIfAborted();
     if (!this.credentialRepository || !this.vault) return false;
     const provider = normalizeProvider(input.provider);
-    return withCredentialRenewalLock(JSON.stringify([input.webId, input.credentialId]), async () => {
+    return credentialRenewalLocks.run(JSON.stringify([input.webId, input.credentialId]), input.signal, async () => {
+      input.signal?.throwIfAborted();
       const current = await this.credentialRepository!.getCredentialById({
         webId: input.webId,
         provider,
@@ -2778,15 +3103,27 @@ export class ProviderConnectService {
         credentialId: input.credentialId,
         auth: input.auth,
       });
+      input.signal?.throwIfAborted();
       // A revoked or deliberately disabled credential must not be renewed back into service.
-      if (!current || current.status !== 'active' || current.enabled === false) return false;
+      if (!current || current.status !== 'active' || current.enabled === false || current.reauthRequired) return false;
       if (current.authMode !== 'deviceCodeOAuth') return false;
+      // An offering this build is not admitted to use is never refreshed, so a
+      // stored CLI session cannot be kept alive into a paid inference call.
+      // A row written before offering metadata existed still resolves to the
+      // offering its auth mode belongs to, so the retirement check is not
+      // skipped for it.
+      this.assertOfferingAdmitted(
+        input.deployment,
+        provider,
+        credentialOfferingId(current) ?? defaultOfferingFor(provider, current.authMode),
+      );
       const secret = await this.vault!.open(
         { webId: input.webId },
         current.credentialIri,
         provider,
         current.encryptedSecret,
       );
+      input.signal?.throwIfAborted();
       const valid = (dateFrom(secret.expiresAt)?.getTime() ?? Infinity) > Date.now();
       const versionChanged = input.observedVersion !== undefined && current.version !== input.observedVersion;
       if (valid) {
@@ -2811,7 +3148,21 @@ export class ProviderConnectService {
             rejectUnchangedAccessToken: input.reason === 'authentication_failed',
           })
         : undefined;
+      input.signal?.throwIfAborted();
+      let refreshClaimId: string | undefined;
       if (!next) {
+        const query = {
+          webId: input.webId, provider, deployment: input.deployment, auth: input.auth,
+        };
+        const reservation = await this.reserveOAuthRefresh(query, current, secret);
+        if (input.signal?.aborted) {
+          if (reservation?.claim) {
+            await this.credentialRepository!.releaseOAuthRefresh?.(reservation.claim).catch(() => undefined);
+          }
+          input.signal.throwIfAborted();
+        }
+        if (!reservation) return false;
+        refreshClaimId = reservation.claim?.claimId;
         try {
           next = await this.refreshCallerOwnedSecret(secret, {
             webId: input.webId,
@@ -2821,9 +3172,12 @@ export class ProviderConnectService {
             credentialId: current.id,
             expectedVersion: current.version ?? 0,
             auth: input.auth,
+            ...(input.signal ? { signal: input.signal } : {}),
           });
         } catch (error) {
           if (!(error instanceof Error) || error.message !== 'local_session_reauth_required') {
+            if (refreshClaimId) await this.flagUnsettledRefresh(query, current);
+            input.signal?.throwIfAborted();
             return false;
           }
           await this.credentialRepository!.markReauthRequired({
@@ -2835,6 +3189,7 @@ export class ProviderConnectService {
             expectedVersion: current.version,
             auth: input.auth,
           });
+          input.signal?.throwIfAborted();
           throw new GatewayProtocolError('Provider session requires re-authorization', {
             code: 'credential_unavailable',
             status: 401,
@@ -2842,37 +3197,43 @@ export class ProviderConnectService {
           });
         }
       }
-      // A "renewal" that would re-store the very token the provider just rejected is not a renewal;
-      // leave the row alone so the caller does not retry with an unchanged rejected token.
-      if (input.reason === 'authentication_failed' && next.accessToken === secret.accessToken) {
-        return false;
-      }
-      const health = current.health === 'disabled' ? 'disabled' : 'healthy';
-      const updated = await this.credentialRepository!.updateCredential({
-        webId: input.webId,
-        provider,
-        deployment: input.deployment,
-        credentialId: current.id,
-        expectedVersion: current.version,
-        auth: input.auth,
-        patch: {
-          encryptedSecret: await this.vault!.seal(
-            { webId: input.webId }, current.credentialIri, provider, next,
-          ),
-          expiresAt: dateFrom(next.expiresAt),
-          scopes: scopeListFromSecret(next),
-          reauthRequired: false,
-          health,
-          metadata: metadataWithoutUndefined({
-            ...current.metadata,
-            accountId: next.accountId,
-            authoritativeSubject: next.accountSubject,
-            offeringId,
+      // The provider may already have rotated the token. Persist the returned
+      // result even if the inference caller has since disconnected.
+      const stillRejected = input.reason === 'authentication_failed' && next.accessToken === secret.accessToken;
+      if (stillRejected && !refreshClaimId) return false;
+      const health = stillRejected ? 'reauthRequired' : current.health === 'disabled' ? 'disabled' : 'healthy';
+      try {
+        const updated = await this.credentialRepository!.updateCredential({
+          webId: input.webId,
+          provider,
+          deployment: input.deployment,
+          credentialId: current.id,
+          expectedVersion: current.version,
+          refreshClaimId,
+          auth: input.auth,
+          patch: {
+            encryptedSecret: await this.vault!.seal(
+              { webId: input.webId }, current.credentialIri, provider, next,
+            ),
+            expiresAt: dateFrom(next.expiresAt),
+            scopes: scopeListFromSecret(next),
+            reauthRequired: stillRejected,
             health,
-          }),
-        },
-      });
-      return Boolean(updated);
+            metadata: metadataWithoutUndefined({
+              ...current.metadata,
+              accountId: next.accountId,
+              authoritativeSubject: next.accountSubject,
+              offeringId,
+              health,
+            }),
+          },
+        });
+        if (!updated && refreshClaimId) await this.flagUnsettledRefresh(input, current);
+        return Boolean(updated) && !stillRejected;
+      } catch (error) {
+        if (refreshClaimId) await this.flagUnsettledRefresh(input, current);
+        throw error;
+      }
     });
   }
 
@@ -2890,9 +3251,16 @@ export class ProviderConnectService {
     deployment: GatewayDeployment;
     rejectUnchangedAccessToken?: boolean;
   }): Promise<ProviderSecret | undefined> {
-    const importer = input.offeringId
-      ? this.localSessionImporters.get(localSessionImporterKey(input.provider, input.offeringId))
-      : undefined;
+    if (!input.offeringId) return undefined;
+    const binding = subscriptionAuthorizationBinding(input.provider, input.offeringId);
+    if (binding?.admission
+      && !subscriptionSessionImportAdmitted(binding, input.deployment === 'cloud' ? 'cloud' : 'local')) {
+      // A registered importer is not sufficient: the declaration's custody
+      // boundary decides, so an unregistered host file is never re-read even if
+      // an alternative composition installed an adapter for it.
+      return undefined;
+    }
+    const importer = this.localSessionImporters.get(localSessionImporterKey(input.provider, input.offeringId));
     if (!importer) return undefined;
     let imported: LocalSessionImportResult;
     try {
@@ -2921,6 +3289,7 @@ export class ProviderConnectService {
     credentialId: string;
     expectedVersion: number;
     patch: {
+      offeringId?: string;
       apiKey?: string;
       label?: string;
       enabled?: boolean;
@@ -2930,6 +3299,13 @@ export class ProviderConnectService {
     };
   }): Promise<AiProviderCredentialSummary | undefined> {
     this.requireProvidedProvider(input.deployment, input.provider);
+    const host = this.executionHostCredentialPoolFor(input.credentialId);
+    if (host) {
+      if (host.provider !== normalizeProvider(input.provider) || !await host.resolve(input)) return undefined;
+      throw new GatewayProtocolError('This connection does not support those settings', {
+        code: 'invalid_request', status: 400,
+      });
+    }
     this.assertEndpointIsProvided({
       deployment: input.deployment,
       provider: input.provider,
@@ -2942,6 +3318,31 @@ export class ProviderConnectService {
     const existing = await this.credentialRepository.getCredentialById(input);
     if (!existing) return undefined;
     if (input.expectedVersion !== (existing.version ?? 0)) throw new Error('credential_version_conflict');
+    if (input.patch.offeringId !== undefined && existing.authMode !== 'apiKey') {
+      throw new Error('credential_auth_mode_mismatch');
+    }
+    const offeringId = input.patch.offeringId === undefined ? undefined
+      : requireApiKeyOffering(input.provider, input.patch.offeringId);
+    const provider = normalizeProvider(input.provider) as AiConnectionsProvider;
+    const previousOfferingId = credentialOfferingId(existing) ?? '';
+    if (offeringId && !canChangeCredentialOffering(provider, previousOfferingId, offeringId)) {
+      throw new GatewayProtocolError('Credential offering transition is not declared', { code: 'invalid_request', status: 400 });
+    }
+    // A declared transition carries the stored secret to the target's authority. It is
+    // only allowed when the credential already addresses exactly that authority and
+    // path, and when the request does not move it somewhere else in the same edit.
+    const migrationEndpoint = offeringId && offeringId !== previousOfferingId
+      ? credentialMigrationEndpoint(provider, previousOfferingId, offeringId)
+      : undefined;
+    if (migrationEndpoint && !isCredentialMigrationEndpoint(
+      input.patch.baseUrl ?? stringMetadata(metadataFromRowValue(existing.metadata) ?? {}, 'baseUrl'),
+      migrationEndpoint,
+    )) {
+      throw new GatewayProtocolError('Credential endpoint does not match the declared offering endpoint', {
+        code: 'invalid_request',
+        status: 400,
+      });
+    }
     const replacingKey = Object.prototype.hasOwnProperty.call(input.patch, 'apiKey');
     let replacement: Partial<ConnectCredentialRecord> = {};
     if (replacingKey) {
@@ -2960,6 +3361,7 @@ export class ProviderConnectService {
     const updated = await this.credentialRepository.updateCredential({
       ...input,
       patch: { ...metadataWithoutUndefined({
+        offeringId,
         accountLabel: input.patch.label,
         enabled: input.patch.enabled,
         priority: input.patch.priority,
@@ -2969,6 +3371,7 @@ export class ProviderConnectService {
         health: input.patch.enabled === false ? 'disabled' : undefined,
         metadata: metadataWithoutUndefined({
           ...metadata,
+          ...(offeringId ? { offeringId } : {}),
           baseUrl: input.patch.baseUrl ?? metadata.baseUrl,
           proxyUrl: input.patch.proxyUrl === undefined
             ? metadata.proxyUrl
@@ -2986,6 +3389,10 @@ export class ProviderConnectService {
   public async revokeCredential(input: ProviderCredentialQuery & {
     credentialId: string;
   }): Promise<AiProviderCredentialSummary | undefined> {
+    const host = this.executionHostCredentialPoolFor(input.credentialId);
+    if (host) {
+      return host.provider === normalizeProvider(input.provider) ? host.revoke(input) : undefined;
+    }
     if (!this.credentialRepository) {
       throw new Error('credential_pool_not_configured');
     }
@@ -3008,11 +3415,22 @@ export class ProviderConnectService {
     if (!input.credentialId) {
       throw new Error('credential_not_found');
     }
-    if (!this.credentialRepository) {
-      throw new Error('credential_pool_not_configured');
-    }
     if (!input.modelsService) {
       throw new Error('models_probe_not_configured');
+    }
+    const host = this.executionHostCredentialPoolFor(input.credentialId);
+    if (host) {
+      if (host.provider !== normalizeProvider(input.provider)
+        || !(await host.resolve({ ...input, credentialId: input.credentialId }))?.enabled) {
+        throw new Error('credential_not_found');
+      }
+      return providerCredentialTestResult(await input.modelsService.list({
+        webId: input.webId, deployment: input.deployment, provider: input.provider,
+        auth: input.auth, credentialId: input.credentialId,
+      }));
+    }
+    if (!this.credentialRepository) {
+      throw new Error('credential_pool_not_configured');
     }
     const credential = await this.credentialRepository.getCredentialById({
       ...input,
@@ -3028,21 +3446,18 @@ export class ProviderConnectService {
         deployment: input.deployment,
         provider: input.provider,
         credentialIri: credential.credentialIri,
+        ...(input.auth ? { auth: input.auth } : {}),
       });
     } catch (error) {
       await this.markCredentialHealth({ ...input, credentialId: input.credentialId }, credential, 'invalid');
       throw error;
     }
     await this.markCredentialHealth({ ...input, credentialId: input.credentialId }, credential, 'healthy');
-    return {
-      status: 'ok',
-      checkedAt: result.observedAt,
-      models: result.models.map((model) => ({
-        id: model.id,
-        ...(model.displayName ? { displayName: model.displayName } : {}),
-        ...(model.capabilities ? { capabilities: model.capabilities } : {}),
-      })),
-    };
+    return providerCredentialTestResult(result);
+  }
+
+  private executionHostCredentialPoolFor(credentialId: string): ExecutionHostCredentialPool | undefined {
+    return this.executionHostCredentialPools.find((pool) => pool.recognizes(credentialId));
   }
 
   private async markCredentialHealth(
@@ -3117,7 +3532,8 @@ export class ProviderConnectService {
     return this.refreshWithRetry(input, 2);
   }
 
-  public refreshCallerOwned(input: CallerOwnedOAuthRefreshInput): Promise<ConnectBeginResult> {
+  public async refreshCallerOwned(input: CallerOwnedOAuthRefreshInput): Promise<ConnectBeginResult> {
+    this.assertOfferingAdmitted(input.deployment, input.provider, input.offeringId);
     const adapter = this.requireOAuthRefreshAdapter(input, 'refreshCallerOwned');
     if (!adapter.refreshCallerOwned) {
       throw new Error('Provider does not support caller-owned OAuth refresh');
@@ -3136,6 +3552,11 @@ export class ProviderConnectService {
     if (!current) {
       throw new Error('oauth_credential_not_found');
     }
+    this.assertOfferingAdmitted(
+      input.deployment,
+      normalizeProvider(input.provider),
+      credentialOfferingId(current) ?? defaultOfferingFor(normalizeProvider(input.provider), current.authMode),
+    );
     const adapter = this.requireOAuthRefreshAdapter(input, 'refresh', current);
     if (!adapter.refresh) {
       throw new Error('Provider does not support refresh');
@@ -3146,10 +3567,23 @@ export class ProviderConnectService {
       normalizeProvider(input.provider),
       current.encryptedSecret,
     );
+    const reservation = await this.reserveOAuthRefresh(input, current, secret);
+    if (!reservation) {
+      const latest = await this.getRefreshCredential(input);
+      if (latest && latest.version !== current.version && !latest.reauthRequired) return latest;
+      throw new GatewayProtocolError('Provider refresh is already claimed or requires re-authorization', {
+        code: 'credential_unavailable', status: 409,
+      });
+    }
+    const refreshClaimId = reservation.claim?.claimId;
     try {
-      return await adapter.refresh(input, current, secret);
+      const refreshed = await adapter.refresh({ ...input, refreshClaimId }, current, secret);
+      if (!refreshed && refreshClaimId) await this.flagUnsettledRefresh(input, current);
+      return refreshed;
     } catch (error) {
-      if (remainingAttempts > 0 && isVersionConflict(error)) {
+      if (refreshClaimId) {
+        await this.flagUnsettledRefresh(input, current);
+      } else if (remainingAttempts > 0 && isVersionConflict(error)) {
         const latest = await this.getRefreshCredential(input);
         if (latest && latest.version !== current.version && !latest.reauthRequired) {
           return latest;
@@ -3158,6 +3592,26 @@ export class ProviderConnectService {
       }
       throw error;
     }
+  }
+
+  private async reserveOAuthRefresh(
+    input: ProviderCredentialQuery,
+    current: ConnectCredentialRecord,
+    secret: ProviderSecret,
+  ): Promise<{ claim?: OAuthRefreshClaimTarget } | undefined> {
+    const refreshToken = stringFrom(secret.refreshToken);
+    if (!this.credentialRepository?.claimOAuthRefresh || !refreshToken) return {};
+    const claim = createStoredOAuthRefreshClaim(input, current, refreshToken);
+    return await this.credentialRepository.claimOAuthRefresh(claim) ? { claim } : undefined;
+  }
+
+  private async flagUnsettledRefresh(input: ProviderCredentialQuery, current: ConnectCredentialRecord): Promise<void> {
+    await this.credentialRepository?.markReauthRequired({
+      ...input,
+      credentialId: current.id,
+      expectedVersion: current.version,
+      reason: 'refresh_outcome_unknown',
+    }).catch(() => undefined);
   }
 
   public async disconnect(input: DisconnectInput): Promise<ConnectCredentialRecord | undefined> {
@@ -3325,6 +3779,70 @@ export class ProviderConnectService {
       method.connectMode === mode && method.lifecycle === 'active'));
   }
 
+  /**
+   * Program-side subscription admission, applied at every entry point that could
+   * create, refresh, or import a session. Offerings without a declaration are
+   * ordinary API-key/local paths and keep their existing behavior.
+   */
+  private assertOfferingAdmitted(
+    deployment: GatewayDeployment,
+    provider: string,
+    offeringId: string | undefined,
+    workload?: 'interactive' | 'index',
+  ): void {
+    if (!offeringId) return;
+    const decision = subscriptionAdmissionFor({
+      provider,
+      offeringId,
+      deployment: deployment === 'cloud' ? 'cloud' : 'local',
+      ...(workload ? { workload } : {}),
+    });
+    if (!decision || decision.status === 'admitted') return;
+    throw new GatewayProtocolError(
+      decision.reason ?? 'Subscription offering is not admitted',
+      {
+        code: 'invalid_request',
+        status: 403,
+        details: {
+          provider: normalizeProvider(provider),
+          offeringId,
+          reason: decision.code,
+        },
+      },
+    );
+  }
+
+  /**
+   * Whether an offering's declaration allows adopting a host client's session
+   * file. Offerings without a declaration are existing, independently supported
+   * import paths (Kimi's Token Plan) and keep their behavior; a declared offering
+   * must explicitly register `local-session-import` under host custody, so a
+   * future inference grant alone never turns host import on.
+   */
+  private assertSessionImportRegistered(
+    deployment: GatewayDeployment,
+    provider: string,
+    offeringId: string | undefined,
+  ): void {
+    const resolvedOfferingId = offeringId ?? defaultOfferingFor(provider, 'local');
+    if (!resolvedOfferingId) return;
+    const binding = subscriptionAuthorizationBinding(provider, resolvedOfferingId);
+    if (!binding?.admission) return;
+    if (subscriptionSessionImportAdmitted(binding, deployment === 'cloud' ? 'cloud' : 'local')) return;
+    throw new GatewayProtocolError(
+      'Local session import is not part of this offering\'s token custody',
+      {
+        code: 'invalid_request',
+        status: 403,
+        details: {
+          provider: normalizeProvider(provider),
+          offeringId: resolvedOfferingId,
+          reason: 'host_session_custody_unavailable',
+        },
+      },
+    );
+  }
+
   private authorizationMethodUnavailableReason(
     provider: string,
     offeringId: string,
@@ -3407,6 +3925,18 @@ function publicPoolCredentialSummary(record: ConnectCredentialRecord): AiProvide
     version: record.version ?? 0,
     quota: metadata.quota ?? metadata.quotaStatus,
   }) as unknown as AiProviderCredentialSummary;
+}
+
+function providerCredentialTestResult(result: Awaited<ReturnType<ProviderCredentialTestModelsService['list']>>) {
+  return {
+    status: 'ok' as const,
+    checkedAt: result.observedAt,
+    models: result.models.map((model) => ({
+      id: model.id,
+      ...(model.displayName ? { displayName: model.displayName } : {}),
+      ...(model.capabilities ? { capabilities: model.capabilities } : {}),
+    })),
+  };
 }
 
 function publicAuthMode(authMode: ConnectCredentialRecord['authMode']): AiProviderCredentialSummary['authMode'] {
@@ -3690,7 +4220,7 @@ function createDefaultConnectedCredentialDb(input: {
   const aiProvider = input.aiProvider ?? aiProviderResource;
   const aiModel = input.aiModel ?? aiModelResource;
   const podUrl = input.podUrl;
-  return Promise.resolve(drizzle(
+  const database = drizzle(
     {
       fetch: input.fetch,
       info: { webId: input.owner, podUrl, isLoggedIn: true },
@@ -3703,7 +4233,10 @@ function createDefaultConnectedCredentialDb(input: {
       },
       podUrl,
     },
-  ) as unknown as ConnectedCredentialDb);
+  );
+  return Promise.resolve(Object.assign(database, {
+    listConnectionModelSelections: () => listPodConnectionModelSelections(database, podUrl),
+  }) as unknown as ConnectedCredentialDb);
 }
 
 function credentialRowFromRecord(record: ConnectCredentialRecord): Record<string, unknown> {
@@ -3767,7 +4300,7 @@ function recordFromCredentialRow(row: Record<string, unknown>): ConnectCredentia
   const reauthRequired = row.reauthRequired === true || row.reauthRequired === 'true';
   const rowAuthMode = stringFrom(row.authMode);
   const authMode = rowAuthMode === 'deviceCodeOAuth' || rowAuthMode === 'local' ? rowAuthMode : 'apiKey';
-  const rowMetadata = metadataFromRow(row) ?? {};
+  const { [OAUTH_REFRESH_CLAIM]: _claim, ...rowMetadata } = metadataFromRow(row) ?? {};
   const metadata = {
     ...rowMetadata,
     ...(typeof rowMetadata.baseUrl === 'string' || typeof row.baseUrl !== 'string'
@@ -3883,12 +4416,6 @@ function isPodResourceNotFound(error: unknown): boolean {
     return false;
   }
   return /\b404\b|not found/i.test(error.message);
-}
-
-function isCollectionQueryUnsupported(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /Document-mode collection queries over plain LDP are not supported/i.test(message)
-    || /Invalid SPARQL endpoint response from .*HTTP status (?:404|405|501)\b/i.test(message);
 }
 
 async function selectResourceRowsBestEffort(
@@ -4035,6 +4562,33 @@ function modelsFromMetadata(metadata: Record<string, unknown> | undefined): stri
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : undefined;
 }
 
+async function readScopedModels(input: {
+  db: ConnectedCredentialDb;
+  aiModel: typeof aiModelResource;
+  models: readonly string[];
+  provider: string;
+  podBaseUrl: string;
+  modelRows: readonly Record<string, unknown>[];
+}): Promise<AiGatewayModelSummary[]> {
+  const { db, aiModel, models, provider, podBaseUrl, modelRows } = input;
+  const product = productProviderId(provider);
+  const instance = customProviderInstanceCredentialId(provider);
+  const selected: AiGatewayModelSummary[] = [];
+  for (const ref of models) {
+    const row = await findActiveModelRow(db, aiModel, ref, podBaseUrl, modelRows);
+    if (typeof row?.isProvidedBy !== 'string') continue;
+    const providerReference = row.isProvidedBy.includes('#') ? row.isProvidedBy : `${row.isProvidedBy}#this`;
+    const localProvider = localModelResourceId(providerReference, podBaseUrl);
+    if (!localProvider) continue;
+    const relation = providerIdFromResourceReference(localProvider);
+    if (!relation) continue;
+    if (productProviderId(relation) !== product) continue;
+    if (instance && customProviderInstanceCredentialId(relation) !== instance) continue;
+    selected.push(modelSummaryFromResourceReference(ref, product, row));
+  }
+  return selected;
+}
+
 async function selectedModelReferencesFromProviderRow(
   db: ConnectedCredentialDb,
   aiModel: typeof aiModelResource,
@@ -4172,6 +4726,7 @@ function modelSummaryFromResourceReference(
 ): AiGatewayModelSummary {
   return metadataWithoutUndefined({
     id: modelIdFromResourceReference(resourceId),
+    embedding: Array.isArray(row?.rdfType) && row.rdfType.includes(AI_MODEL_CLASS.embedding) ? true : undefined,
     provider,
     offeringId: offeringIdFromProviderReference(resourceId, provider),
     resourceId,
@@ -4338,8 +4893,24 @@ function dateFrom(value: unknown): Date | undefined {
   return undefined;
 }
 
+function authorizationExchangeClientId(
+  client: LocalAuthorizationCodeClient,
+  issuedClientId: string | undefined,
+): string {
+  if (client.mode === 'registration') {
+    if (!issuedClientId || issuedClientId === client.id || !/^[A-Za-z0-9._~-]{1,256}$/u.test(issuedClientId)) {
+      throw new Error('Authorization callback did not supply a valid issued client ID');
+    }
+    return issuedClientId;
+  }
+  if (issuedClientId !== undefined && issuedClientId !== client.id) {
+    throw new Error('Authorization callback client ID does not match the selected registration');
+  }
+  return client.id;
+}
+
 function signAttempt(
-  attempt: Pick<ConnectAttempt, 'id' | 'provider' | 'deployment' | 'webId' | 'mode' | 'state' | 'expiresAt' | 'offeringId' | 'authorizationMethodId'>,
+  attempt: Pick<ConnectAttempt, 'id' | 'provider' | 'deployment' | 'webId' | 'mode' | 'state' | 'expiresAt' | 'offeringId' | 'authorizationMethodId' | 'localAuthorizationScope'>,
   secret: string,
 ): string {
   return createHmac('sha256', secret)
@@ -4351,6 +4922,7 @@ function signAttempt(
       mode: attempt.mode,
       offeringId: attempt.offeringId,
       authorizationMethodId: attempt.authorizationMethodId,
+      localAuthorizationScope: attempt.localAuthorizationScope,
       state: attempt.state,
       expiresAt: attempt.expiresAt.toISOString(),
     }))
@@ -4709,9 +5281,11 @@ async function executeOAuthRefreshRequest(
   refresh: { endpoint: string; headers?: Record<string, string> },
   clientId: string,
   refreshToken: string,
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; body: Record<string, unknown> }> {
   const response = await fetchImpl(refresh.endpoint, request({
     method: 'POST',
+    signal,
     headers: withProtocolHeaders({ 'Content-Type': 'application/x-www-form-urlencoded' }, refresh.headers),
     body: new URLSearchParams(metadataWithoutUndefined({
       grant_type: 'refresh_token',
@@ -4784,9 +5358,10 @@ function requireProtocolStringField(body: Record<string, unknown>, field: string
   throw new Error(`Provider response missing required field: ${fields[0]}`);
 }
 
-function requestTimeoutSignal(timeoutMs: number): AbortSignal | undefined {
+function requestTimeoutSignal(timeoutMs: number, signal?: AbortSignal | null): AbortSignal | undefined {
   const timeoutFactory = (AbortSignal as unknown as { timeout?: (milliseconds: number) => AbortSignal }).timeout;
-  return typeof timeoutFactory === 'function' ? timeoutFactory(timeoutMs) : undefined;
+  const timeout = typeof timeoutFactory === 'function' ? timeoutFactory(timeoutMs) : undefined;
+  return signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
 }
 
 function requireStringField(body: Record<string, unknown>, field: string): void {
@@ -4892,29 +5467,99 @@ function offeringMatchesAuthMode(
   return offeringAuthModes.includes('oauth') || offeringAuthModes.includes('deviceCode');
 }
 
-async function withCredentialRenewalLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
-  const previous = credentialRenewalLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const pending = new Promise<void>((resolve) => { release = resolve; });
-  credentialRenewalLocks.set(key, pending);
-  await previous;
-  try {
-    return await operation();
-  } finally {
-    release();
-    if (credentialRenewalLocks.get(key) === pending) credentialRenewalLocks.delete(key);
-  }
-}
-
 async function updateByCredentialIdAndVersion(params: {
   owner: string;
   db: ConnectedCredentialDb;
   credential: typeof credentialResource;
+  verifiedPod?: { fetch: typeof fetch; podUrl: string };
   credentialId: string;
+  credentialIri: string;
   expectedVersion: string;
+  refreshClaim?: OAuthRefreshMutation;
+  healthObservedAt?: Date;
   patch: Record<string, unknown>;
 }): Promise<Record<string, unknown> | null> {
-  const { owner, db, credential, credentialId, expectedVersion, patch } = params;
+  const { owner, db, credential, verifiedPod, credentialId, credentialIri, expectedVersion, refreshClaim, healthObservedAt, patch } = params;
+  const { id: _id, '@id': _iri, ...values } = patch;
+  if (verifiedPod) {
+    const iri = db.resolveResourceIri?.(credential, credentialId);
+    if (!iri || !iri.startsWith(normalizeVerifiedPodRoot(verifiedPod.podUrl))) {
+      throw new Error('Credential exact write is outside the verified Pod');
+    }
+    return updateConditionalResource<Record<string, unknown> | null>({
+      iri, fetch: verifiedPod.fetch, columns: credential.columns,
+      explicitColumnsOnly: true, resourceName: 'Credential',
+      serialize: data => {
+        const statement = db.insert(credential).values({ ...data, id: credentialId }).toSPARQL?.();
+        if (!statement) throw new Error('Credential exact write requires ORM serialization');
+        return statement.query;
+      },
+      update: quads => {
+        const read = (column: 'encryptedSecret' | 'keyVersion' | 'metadata' | 'status' | 'authMode' |
+          'reauthRequired' | 'lastFailureAt' | 'lastUsedAt') =>
+          resourceLiteral(quads, iri, credential.columns[column].options.predicate!);
+        const storedVersion = read('keyVersion');
+        const version = storedVersion === undefined ? 0 : Number(storedVersion);
+        const stored = read('encryptedSecret');
+        if (stored === undefined || storedVersion?.trim() === '' || !Number.isSafeInteger(version)
+          || version < 0 || String(version) !== expectedVersion) {
+          return { result: null };
+        }
+        let current: EncryptedCredentialSecret;
+        try {
+          current = parseEncryptedSecret(stored);
+        } catch {
+          throw new Error('Credential exact write requires a valid stored envelope');
+        }
+        if (current.webId !== owner || current.credentialIri !== credentialIri) return { result: null };
+        const metadata = metadataFromRow({ metadata: read('metadata') }) ?? {};
+        const pending = metadataFromRowValue(metadata[OAUTH_REFRESH_CLAIM]) ?? {};
+        const status = read('status');
+        const active = status === 'active' || status === undefined;
+        if (refreshClaim?.kind === 'begin') {
+          if (current.ciphertext !== refreshClaim.expectedCiphertext ||
+            !active || read('authMode') !== 'deviceCodeOAuth' || metadata.enabled === false ||
+            ['true', '1'].includes(read('reauthRequired') ?? '') ||
+            Object.prototype.hasOwnProperty.call(pending, refreshClaim.tokenFingerprint)) return { result: null };
+          return { result: {}, values: {
+            metadata: {
+              ...metadata,
+              [OAUTH_REFRESH_CLAIM]: {
+                ...pending,
+                [refreshClaim.tokenFingerprint]: {
+                  id: refreshClaim.id,
+                  ciphertextDigest: createHash('sha256').update(current.ciphertext).digest('hex'),
+                },
+              },
+            },
+          } };
+        }
+        const completedToken = refreshClaim && Object.keys(pending).find(token =>
+          metadataFromRowValue(pending[token])?.id === refreshClaim.id);
+        if (refreshClaim) {
+          const completed = completedToken ? metadataFromRowValue(pending[completedToken]) : undefined;
+          if (!completed || !active || metadata.enabled === false ||
+            completed.ciphertextDigest !== createHash('sha256').update(current.ciphertext).digest('hex')) {
+            return { result: null };
+          }
+        }
+        if (healthObservedAt && (!active ||
+          Math.max(dateFrom(read('lastFailureAt'))?.getTime() ?? 0, dateFrom(read('lastUsedAt'))?.getTime() ?? 0) >
+            healthObservedAt.getTime())) return { result: null };
+        const { [OAUTH_REFRESH_CLAIM]: _supplied, ...nextMetadata } = metadataFromRowValue(values.metadata) ?? metadata;
+        const remaining = { ...pending };
+        if (completedToken) delete remaining[completedToken];
+        if (Object.keys(remaining).length > 0) nextMetadata[OAUTH_REFRESH_CLAIM] = remaining;
+        if (refreshClaim || values.metadata !== undefined) {
+          return { result: { ...patch, id: credentialId }, values: { ...values, metadata: nextMetadata } };
+        }
+        return { result: { ...patch, id: credentialId }, values };
+      },
+    });
+  }
+
+  // Injected lightweight databases own their write semantics. Production uses
+  // the verified HTTP document above and never takes this in-process route.
   const key = JSON.stringify([owner, credentialId]);
   const previous = credentialUpdateLocks.get(key) ?? Promise.resolve();
   let release!: () => void;
@@ -4922,11 +5567,8 @@ async function updateByCredentialIdAndVersion(params: {
   credentialUpdateLocks.set(key, pending);
   await previous;
   try {
-    // The exact API does not accept a version predicate. Serialize local writers
-    // and recheck the exact row immediately before updating it.
     const current = await db.findById<Record<string, unknown>>(credential, credentialId);
     if (!current || String(versionFromRow(current)) !== expectedVersion) return null;
-    const { id: _id, '@id': _iri, ...values } = patch;
     return await db.updateById<Record<string, unknown>>(credential, credentialId, values);
   } finally {
     release();

@@ -14,11 +14,14 @@ import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
-import { collectedArtifactView, assertCollectedPublicationCustody, collectedPublicationProjectionDirectory, preflightCollectedArchiveFiles } from './artifact-collector';
-import { collectedArtifactSourceCheckout, collectedArtifactDerivedSource, assertDerivedSourceCurrent } from './source-context';
+import { collectedArtifactView, assertCollectedPublicationCustody, collectedPublicationProjectionDirectory, preflightCollectedArchiveFiles, withCollectedArchiveFile } from './artifact-collector';
+import { collectedArtifactSourceCheckout, collectedArtifactDerivedSource, assertDerivedSourceCurrent, derivedSourceView } from './source-context';
 import { registryArtifactView, observeRegistryArtifact } from './registry-context';
 import { planClientConsumerProfiles } from './consumer-profiles';
 import { publicationPeerInputPlanView } from './peer-input-plan';
+import { inspectPiDurableConsumerOriginals, isPiDurableConsumerProduct, piDurableConsumerArguments,
+  piDurableConsumerBuildArguments, piDurableConsumerDriver, piDurableConsumerProfiles,
+  piDurableConsumerTimeoutMs, piDurableConsumerWriteBytes, type PiDurableConsumerStage } from './pi-durable-consumer';
 import type { CollectedArtifactIdentity, CollectedArtifactView } from './artifact-contract';
 const { runPublicationCommand } = createRequire(import.meta.url)('../afs-publication-command.cjs');
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -41,6 +44,8 @@ export interface ClientConsumerView {
     | 'actual registry installation and imports/exports smoke; no authentication, Pod or Chat verification'
     | 'actual collected archive public CLI module install, Node/Bun service/native probes and removal; no registry, remote Pod or Chat verification'
     | 'actual matching-host public CLI AFS install, full mounted/authenticated harness and cleanup; no actual Gateway or Chat acceptance'
+    | 'actual collected archive Pi Durable install and device reopen with a fixture model'
+    | 'actual registry Pi Durable install and device reopen with a fixture model'
     | 'actual registry public CLI module install, Node/Bun service/native probes and removal; no remote Pod or Chat verification';
 }
 const issued = new WeakMap<object, ClientConsumerView>();
@@ -717,6 +722,10 @@ function registryProductPlan(input: RegistryInstalledProductConsumerMaterials) {
  * owned cleanup allowance. This read-only plan grants no consumer authority. */
 export function preflightRegistryInstalledProductConsumer(input: RegistryInstalledProductConsumerMaterials): Readonly<{ maximumDurationMs: number }> {
   const artifact = collectedArtifactView(input.artifact);
+  if (artifact && isPiDurableConsumerProduct(artifact.identity)) {
+    piDurableConsumerPlan(input.artifact);
+    return Object.freeze({ maximumDurationMs: piDurableConsumerTimeoutMs });
+  }
   if (artifact?.identity.target !== undefined) { const plan=moduleRegistryExecutionPlan(input); return Object.freeze({ maximumDurationMs: plan.module==='afs'?afsConsumerBudget('postpublish').maximumDurationSeconds*1000:840_000+(plan.module==='api'?inngestRuntimeAdditionalDurationMs:0) }); }
   const { profiles } = registryProductPlan(input);
   preflightProfiles(profiles, input.dependencies, boundPeerPlan(input));
@@ -727,6 +736,7 @@ export async function observeRegistryInstalledProductConsumer(input: RegistryIns
 }): Promise<ClientConsumerObservation> {
   if (input.stage !== 'postpublish') return Promise.reject(new Error('Registry install requires postpublish stage'));
   const artifact = checkedArtifact(input);
+  if (isPiDurableConsumerProduct(artifact.identity)) return observePiDurableConsumer(input, artifact);
   if (artifact.identity.target !== undefined) return observeModuleRegistryConsumer(input);
   const { profiles } = registryProductPlan(input);
   preflightProfiles(profiles, input.dependencies, boundPeerPlan(input));
@@ -755,6 +765,10 @@ export function portableConsumerOriginalExpectations(input:RegistryInstalledProd
  * No registry observation can be inferred from archive transport. */
 export function preflightArchiveInstalledProductConsumer(input:RegistryInstalledProductConsumerMaterials):Readonly<{maximumDurationMs:number}>{
   const artifact=collectedArtifactView(input.artifact);
+  if (artifact && isPiDurableConsumerProduct(artifact.identity)) {
+    piDurableConsumerPlan(input.artifact);
+    return Object.freeze({ maximumDurationMs: piDurableConsumerTimeoutMs });
+  }
   if(artifact?.identity.target!==undefined){const plan=moduleRegistryExecutionPlan(input);return Object.freeze({maximumDurationMs:plan.module==='afs'?afsConsumerBudget('prepublish').maximumDurationSeconds*1000:630_000+(plan.module==='api'?inngestRuntimeAdditionalDurationMs:0)});}
   const {profiles}=registryProductPlan(input);preflightProfiles(profiles,input.dependencies,boundPeerPlan(input));
   return Object.freeze({maximumDurationMs:210_000});
@@ -762,6 +776,7 @@ export function preflightArchiveInstalledProductConsumer(input:RegistryInstalled
 export async function observeArchiveInstalledProductConsumer(input:RegistryInstalledProductConsumerMaterials & {stage:'prepublish';evidenceDirectory:string}):Promise<ClientConsumerObservation>{
   if(input.stage!=='prepublish') return fail('archive consumer requires prepublish stage');
   const artifact=checkedArtifact(input);
+  if (isPiDurableConsumerProduct(artifact.identity)) return observePiDurableConsumer(input, artifact);
   if(artifact.identity.target!==undefined)return observeModuleRegistryConsumer(input,'archive');
   const {profiles}=registryProductPlan(input);preflightProfiles(profiles,input.dependencies,boundPeerPlan(input));
   return executeConsumer(input,artifact,profiles,'archive');
@@ -775,6 +790,7 @@ export function publicationConsumerDependencyArtifacts(input: {
 }): readonly unknown[] {
   const artifact = collectedArtifactView(input.artifact);
   if (!artifact) return fail('real collected artifact capability required');
+  if (isPiDurableConsumerProduct(artifact.identity)) return Object.freeze([]);
   const candidates = [...new Set([input.client, ...(input.dependencies ?? [])].filter(value => value !== undefined))];
   const unique = (name: string): unknown => {
     const matches = candidates.filter(value => collectedArtifactView(value)?.identity.package === name);
@@ -797,6 +813,84 @@ export function publicationConsumerDependencyArtifacts(input: {
   return Object.freeze(cli === input.artifact ? [client] : [cli, client]);
 }
 
+
+function piDurableConsumerPlan(capability: unknown, local = true) {
+  const artifact = collectedArtifactView(capability);
+  if (!artifact || !isPiDurableConsumerProduct(artifact.identity)) return fail('real Pi Durable product required');
+  if (local && artifact.identity.target !== `${process.platform}-${process.arch}`) return fail('matching Pi Durable consumer host required');
+  const estimate = artifact.members.reduce((sum, member) => sum + member.bytes, 0) * 3 + piDurableConsumerWriteBytes;
+  if (!Number.isSafeInteger(estimate) || estimate > 2 * 1024 ** 3) return fail('Pi Durable consumer write estimate exceeded');
+  preflightCollectedArchiveFiles([capability]);
+  return estimate;
+}
+
+function piDurableConsumerView(identity: CollectedArtifactIdentity, stage: PiDurableConsumerStage, estimatedWriteBytes: number): ClientConsumerView {
+  return Object.freeze({ identity, stage, baseVerified: true, fullVerified: true, allProfilesVerified: true,
+    registryInstallVerified: stage === 'postpublish', estimatedWriteBytes, maxEstimatedWriteBytes: 2 * 1024 ** 3,
+    writeBudgetScope: 'estimate-not-filesystem-quota', profiles: piDurableConsumerProfiles(stage),
+    scope: stage === 'prepublish' ? 'actual collected archive Pi Durable install and device reopen with a fixture model'
+      : 'actual registry Pi Durable install and device reopen with a fixture model' });
+}
+
+async function observePiDurableConsumer(input: ConsumerInput & { evidenceDirectory: string },
+  artifact: CollectedArtifactView): Promise<ClientConsumerObservation> {
+  const estimate = piDurableConsumerPlan(input.artifact);
+  const checkout = collectedArtifactSourceCheckout(input.artifact);
+  const sourceHandle = collectedArtifactDerivedSource(input.artifact), source = derivedSourceView(sourceHandle);
+  if (!checkout || !source || source.sourceSha !== artifact.identity.sourceSha) return fail('controlled Pi Durable checkout required');
+  const driver = path.join(checkout, piDurableConsumerDriver), driverBytes = source.readTracked(piDurableConsumerDriver);
+  const assertSource = () => {
+    assertDerivedSourceCurrent(sourceHandle);
+    if (!readModuleConsumerOriginal(path.dirname(driver), path.basename(driver), 128 * 1024).equals(driverBytes)) fail('Pi Durable driver source changed');
+  };
+  assertSource();
+  const evidence = path.resolve(input.evidenceDirectory);
+  fs.mkdirSync(path.dirname(evidence), { recursive: true });
+  fs.mkdirSync(evidence, { mode: 0o700 });
+  const scratchRoot = path.join(checkout, '.test-data');
+  fs.mkdirSync(scratchRoot, { recursive: true, mode: 0o700 });
+  const scratchStat = fs.lstatSync(scratchRoot);
+  if (!scratchStat.isDirectory() || scratchStat.isSymbolicLink()) return fail('ordinary checkout-local consumer scratch required');
+  const disk = fs.statfsSync(scratchRoot, { bigint: true });
+  if (disk.bavail * disk.bsize < BigInt(estimate + 2 * 1024 ** 3)) return fail('Pi Durable consumer disk floor unavailable');
+  const scratch = fs.mkdtempSync(path.join(scratchRoot, 'pi-consumer-'));
+  fs.chmodSync(scratch, 0o700);
+  let retain = false;
+  try {
+    await withCollectedArchiveFile(input.artifact, async ({ path: archive }) => {
+      const compiled = path.join(scratch, 'verify-node.mjs');
+      const env = { PATH: process.env.PATH ?? '', HOME: scratch, TMPDIR: scratch, LANG: 'C.UTF-8' };
+      const run = async (runtime: 'node' | 'bun', label: string, args: string[], timeoutMs: number) => {
+        try {
+          const row = await runPublicationCommand(resolveExecutableIdentityPath(runtimePath(runtime)), args,
+            { cwd: checkout, env, evidence, label, timeoutMs, rawLimit: 1024 ** 2 });
+          if (!moduleCommandClosed(row)) throw Object.assign(new Error('Pi Durable consumer closure unavailable'), { outcome: row });
+        } catch (error) {
+          retain = !moduleCommandClosed((error as { outcome?: unknown }).outcome);
+          if (retain) throw Object.assign(new Error('Pi Durable consumer closure unknown', { cause: error }),
+            { retainArchiveSnapshot: true, retainedConsumerDirectory: scratch, evidenceDirectory: evidence });
+          throw error;
+        }
+      };
+      await run('bun', 'pi-build-node', piDurableConsumerBuildArguments(driver, compiled), 60_000);
+      const arguments_ = piDurableConsumerArguments(input.stage, archive, artifact.identity.version);
+      await run('node', 'pi-node', [compiled, ...arguments_], 180_000);
+      await run('bun', 'pi-bun', ['--no-env-file', driver, ...arguments_], 180_000);
+      inspectPiDurableConsumerOriginals({ product: artifact.identity, members: artifact.members, stage: input.stage,
+        closedCommand: label => JSON.parse(readModuleConsumerOriginal(evidence, label + '.receipt.json', 1024 ** 2).toString()),
+        readStdout: label => readModuleConsumerOriginal(evidence, label + '.stdout.raw.log', 1024 ** 2) });
+      assertSource();
+      assertCollectedPublicationCustody(input.artifact);
+    });
+  } finally {
+    if (!retain) fs.rmSync(scratch, { recursive: true, force: true });
+  }
+  const view = piDurableConsumerView(artifact.identity, input.stage, estimate);
+  fs.writeFileSync(path.join(evidence, 'result.json'), JSON.stringify(view, null, 2) + '\n', { flag: 'wx', mode: 0o400 });
+  const capability = Object.freeze({}) as ClientConsumerObservation;
+  issued.set(capability, view);
+  return capability;
+}
 
 function moduleRegistryExecutionPlan(input: RegistryInstalledProductConsumerMaterials,mode:'local-execution'|'remote-originals'='local-execution') {
   const artifact = collectedArtifactView(input.artifact);
@@ -990,7 +1084,12 @@ async function observeRemoteProductConsumer(input:import('./registry-consumer-or
   const candidates=[...new Set([input.artifact,input.client,...(input.peers??[]),...(input.dependencies??[])].filter(value=>value!==undefined))];
   let estimatedWriteBytes:number,portableExpectations:ReturnType<typeof portableConsumerOriginalExpectations>|undefined;
   let installed:readonly CollectedArtifactView[];
-  if(artifact.identity.target!==undefined){
+  const piDurable = isPiDurableConsumerProduct(artifact.identity);
+  if (piDurable) {
+    assertDerivedSourceCurrent(collectedArtifactDerivedSource(input.artifact));
+    estimatedWriteBytes = piDurableConsumerPlan(input.artifact, false);
+    installed = [artifact];
+  } else if(artifact.identity.target!==undefined){
     const plan=moduleRegistryExecutionPlan(materials,'remote-originals');estimatedWriteBytes=plan.estimatedWriteBytes;installed=[artifact,...plan.toolViews];
   }else{
     portableExpectations=portableConsumerOriginalExpectations(materials,stage);
@@ -1008,16 +1107,20 @@ async function observeRemoteProductConsumer(input:import('./registry-consumer-or
     }
     if(Date.now()>deadline)return fail('remote consumer current registry readback deadline exceeded');
   }
-  const {MODULE_TARGETS,modulePackageName}=await import('../../../packages/xpod-cli/src/module-catalog');
-  const module=artifact.identity.package==='@undefineds.co/xpod-client'?'client':artifact.identity.package==='@undefineds.co/xpod-cli'?'cli'
-    :(['api','css','afs'] as const).find(name=>MODULE_TARGETS.some(target=>modulePackageName(name,target.platform,target.arch)===artifact.identity.package));
-  if(!module)return fail('registered remote consumer product required');
+  const { consumerOriginalModule } = await import('./product-consumer-original-inventory');
+  const module = consumerOriginalModule(artifact.identity);
   const {inspectRemoteProductConsumerOriginals}=await import('./remote-consumer-originals');
   const runtimeOriginals=module==='afs'?await observeAfsConsumerRuntimeOriginals(artifact.identity.target!,stage):undefined;
   const report=await inspectRemoteProductConsumerOriginals({runtimeOriginals,source:collectedArtifactDerivedSource(input.artifact),product:artifact.identity,productMembers:artifact.members,module,
     tools:tools.map(value=>collectedArtifactView(value)!.identity),consumerRun:input.consumerRun,stage,evidenceDirectory:input.evidenceDirectory,
     token:input.token,portableExpectations});
   preflightCollectedArchiveFiles([input.artifact,...tools]);
+  if (piDurable) {
+    assertDerivedSourceCurrent(collectedArtifactDerivedSource(input.artifact));
+    const capability = Object.freeze({}) as ClientConsumerObservation;
+    issued.set(capability, piDurableConsumerView(artifact.identity, stage, estimatedWriteBytes));
+    return capability;
+  }
   const profiles=portableExpectations?report.result.profiles:['node','bun'].map(runtime=>({profile:runtime+'-'+(stage==='postpublish'?'registry':'archive')+'-public-cli-service-native',verified:true,pending:[]}));
   const view:ClientConsumerView=Object.freeze({identity:artifact.identity,stage,baseVerified:true,fullVerified:true,allProfilesVerified:true,
     registryInstallVerified:stage==='postpublish',estimatedWriteBytes,maxEstimatedWriteBytes:2*1024**3,writeBudgetScope:'estimate-not-filesystem-quota',

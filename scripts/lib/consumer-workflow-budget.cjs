@@ -4,7 +4,7 @@ const { afsConsumerBudget } = require('./afs-consumer-budget.cjs');
 /** Workflow composition only. The Source-owned declaration/getter is the sole
  * duration authority; non-AFS workflows retain their existing literal windows. */
 function consumerWorkflowBudget(module, stage = 'prepublish', flow = 'matching-host') {
-  if (!['client', 'cli', 'api', 'css', 'afs'].includes(module)
+  if (!['client', 'cli', 'api', 'css', 'afs', 'pi-durable'].includes(module)
     || !['prepublish', 'postpublish'].includes(stage)
     || !['matching-host', 'module-installed'].includes(flow)) throw Error('Fixed consumer workflow route required');
   if (module !== 'afs') return undefined;

@@ -34,6 +34,10 @@ export interface SolidAuthContext {
   gatewayKeyFingerprint?: string;
   /** Whether this principal came from a stateless internal runtime invocation token. */
   internalInvocation?: boolean;
+  /** Unverified execution proof from this Gateway request. */
+  localExecutionProof?: string;
+  /** Unverified session pseudonym covered by the execution proof. */
+  localExecutionSession?: string;
   /** Explicit API scopes bound to constrained principals such as invocation tokens. */
   scopes?: string[];
 }

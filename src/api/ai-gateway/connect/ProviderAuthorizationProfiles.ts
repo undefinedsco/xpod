@@ -1,42 +1,14 @@
 import type { DeviceCodeOAuthIntegration, AuthorizationCodeOAuthIntegration } from './DeviceCodeProtocol';
-import { SUBSCRIPTION_AUTHORIZATION_BINDINGS } from '../providers/OfferingAuthorization';
+import {
+  SUBSCRIPTION_AUTHORIZATION_BINDINGS,
+  admittedSubscriptionMethods,
+  subscriptionIntegrationAdmitted,
+} from '../providers/OfferingAuthorization';
 
 // Public first-party client profiles, not Xpod-owned registrations. These values
 // are trusted application configuration; management requests never supply them.
 // Wire formats and source revisions are recorded in docs/ai-authorization-mechanisms.md.
 const CLIENT_PROFILES: Record<string, Omit<DeviceCodeOAuthIntegration, 'provider' | 'offeringId' | 'integrationId' | 'mode'>> = {
-  'openai-codex-public': {
-    issuedBy: 'openai/codex',
-    clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
-    accountLabel: 'OpenAI Subscription',
-    protocol: {
-      id: 'device-code-json-authorization-code-pkce',
-      verificationUriOrigins: ['https://auth.openai.com'],
-      begin: {
-        endpoint: 'https://auth.openai.com/api/accounts/deviceauth/usercode',
-        codec: 'deviceCodeJson',
-        expiresAtField: 'expires_at',
-        defaultExpiresInSeconds: 900,
-        defaultIntervalSeconds: 5,
-      },
-      poll: {
-        endpoint: 'https://auth.openai.com/api/accounts/deviceauth/token',
-        codec: 'deviceCodeJson',
-        pendingHttpStatuses: [403, 404],
-      },
-      tokenExchange: {
-        endpoint: 'https://auth.openai.com/oauth/token',
-        codec: 'authorizationCodeForm',
-        redirectUri: 'https://auth.openai.com/deviceauth/callback',
-      },
-      refresh: {
-        endpoint: 'https://auth.openai.com/oauth/token',
-        codec: 'refreshTokenForm',
-      },
-      defaultVerificationUri: 'https://auth.openai.com/codex/device',
-      accountIdClaim: ['https://api.openai.com/auth', 'chatgpt_account_id'],
-    },
-  },
   'kimi-code-public': {
     issuedBy: 'MoonshotAI/kimi-cli',
     clientId: '17e5f671-d194-4dfb-9706-5516cb48c098',
@@ -64,49 +36,72 @@ const CLIENT_PROFILES: Record<string, Omit<DeviceCodeOAuthIntegration, 'provider
 };
 
 export function createProviderOAuthIntegrations(): DeviceCodeOAuthIntegration[] {
-  return SUBSCRIPTION_AUTHORIZATION_BINDINGS.map((binding) => {
-    const profile = CLIENT_PROFILES[binding.integrationId];
-    if (!profile) throw new Error(`OAuth client profile is not registered: ${binding.integrationId}`);
-    return {
-      ...binding,
-      ...structuredClone(profile),
-      mode: 'deviceCodeOAuth',
-    };
-  });
-}
-
-const BROWSER_PROTOCOLS: Record<string, AuthorizationCodeOAuthIntegration['protocol']> = {
-  'openai-codex-browser-public': {
-    id: 'authorization-code-pkce-loopback',
-    authorization: {
-      endpoint: 'https://auth.openai.com/oauth/authorize',
-      redirectUris: ['http://localhost:1455/auth/callback', 'http://localhost:1457/auth/callback'],
-      scopes: ['openid', 'profile', 'email', 'offline_access'],
-      extraParams: { id_token_add_organizations: 'true', codex_cli_simplified_flow: 'true', originator: 'xpod' },
-    },
-    token: { endpoint: 'https://auth.openai.com/oauth/token', codec: 'authorizationCodeForm' },
-  },
-};
-
-/** Browser authorization shares the public client identity and token lifecycle. */
-export function createBrowserOAuthIntegrations(): AuthorizationCodeOAuthIntegration[] {
   return SUBSCRIPTION_AUTHORIZATION_BINDINGS.flatMap((binding) => {
-    if (!('browserIntegrationId' in binding)) return [];
-    const profile = CLIENT_PROFILES[binding.integrationId];
-    const protocol = BROWSER_PROTOCOLS[binding.browserIntegrationId];
-    if (!profile || !protocol) throw new Error(`OAuth browser profile is not registered: ${binding.browserIntegrationId}`);
+    const integrationId = binding.integrationId;
+    if (!integrationId || !subscriptionIntegrationAdmitted(binding)) return [];
+    if (binding.admission && !(['local', 'cloud'] as const).some((deployment) =>
+      admittedSubscriptionMethods(binding, deployment).includes('device-code'))) return [];
+    const profile = CLIENT_PROFILES[integrationId];
+    if (!profile) throw new Error(`OAuth client profile is not registered: ${integrationId}`);
     return [{
       provider: binding.provider,
       offeringId: binding.offeringId,
-      integrationId: binding.browserIntegrationId,
+      integrationId,
+      ...structuredClone(profile),
+      mode: 'deviceCodeOAuth' as const,
+    }];
+  });
+}
+
+/**
+ * Browser authorization protocols, keyed by the binding's registration id.
+ *
+ * Empty on purpose: the build has no approved browser registration, so a future
+ * declaration that registers `browser-oauth` must add its protocol here together
+ * with verified program evidence. No third-party client identity is listed, and
+ * there is no second browser-only descriptor id to keep in sync.
+ */
+const BROWSER_PROTOCOLS: Record<string, AuthorizationCodeOAuthIntegration['protocol']> = {};
+
+/**
+ * Browser authorization shares the trusted client identity and token lifecycle.
+ *
+ * Only a binding whose declaration is admitted somewhere, and that explicitly
+ * registers `browser-oauth`, may be instantiated: an unapproved client identity
+ * is not registered at all, so no authorization URL, callback listener or token
+ * exchange can be reached for it.
+ */
+export function createBrowserOAuthIntegrations(
+  installed: readonly AuthorizationCodeOAuthIntegration[] = [],
+): AuthorizationCodeOAuthIntegration[] {
+  return SUBSCRIPTION_AUTHORIZATION_BINDINGS.flatMap((binding) => {
+    if (!binding.integrationId || !subscriptionIntegrationAdmitted(binding)) return [];
+    const registered = (['local', 'cloud'] as const).some((deployment) =>
+      admittedSubscriptionMethods(binding, deployment).includes('browser-oauth'));
+    if (!registered) return [];
+    if (binding.admission?.tokenBoundary === 'execution-host-store') {
+      return installed.filter((profile) => profile.integrationId === binding.integrationId
+        && profile.provider === binding.provider && profile.offeringId === binding.offeringId);
+    }
+    const profile = CLIENT_PROFILES[binding.integrationId];
+    const browserProfile = BROWSER_PROTOCOLS[binding.integrationId];
+    if (!profile || !browserProfile) {
+      throw new Error(`OAuth browser profile is not registered: ${binding.integrationId}`);
+    }
+    return [{
+      provider: binding.provider,
+      offeringId: binding.offeringId,
+      integrationId: binding.integrationId,
       issuedBy: profile.issuedBy,
       clientId: profile.clientId,
       accountLabel: profile.accountLabel,
       mode: 'authorizationCodeOAuth' as const,
       protocol: {
-        ...structuredClone(protocol),
+        ...structuredClone(browserProfile),
         refresh: structuredClone(profile.protocol.refresh),
-        accountIdClaim: structuredClone(profile.protocol.accountIdClaim),
+        ...(profile.protocol.accountIdClaim
+          ? { accountIdClaim: structuredClone(profile.protocol.accountIdClaim) }
+          : {}),
       },
     }];
   });

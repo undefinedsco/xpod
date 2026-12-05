@@ -73,11 +73,28 @@ describe('API declaration ownership proposal, not installer proof',()=>{
   historicalPatched['@undefineds.co/drizzle-solid@0.3.25']=before.patchedDependencies['@undefineds.co/drizzle-solid@0.3.25'];
   expect(historicalPatched).toEqual(before.patchedDependencies);
  });
- it('preserves original API externals and adds only the existing explicit external declaration table',()=>{
-  const before=old('packages/xpod-api/package.json'),after=current('packages/xpod-api/package.json');for(const [name,range] of Object.entries(before.dependencies))expect(after.dependencies[name]).toBe(range);
+ it('preserves API externals for the registered runtimes and keeps legacy ACP packages outside the capability',()=>{
+  const manifest = 'packages/xpod-api/package.json';
+  const before = old(manifest), after = JSON.parse(readFileSync(manifest, 'utf8'));
+  const {
+   '@mariozechner/pi-coding-agent': predecessor,
+   '@zed-industries/claude-code-acp': adapter,
+   '@zed-industries/codex-acp': codexAdapter,
+   'inngest-cli': embeddedInngest,
+   ...unchanged
+  } = before.dependencies;
+  expect(predecessor).toBe('^0.55.1');
+  expect(adapter).toBe('^0.16.1');
+  expect(codexAdapter).toBe('^0.9.2');
+  expect(embeddedInngest).toBe('1.40.0');
+  expect(after.dependencies['inngest-cli']).toBeUndefined();
+  for (const [name, range] of Object.entries(unchanged)) expect(after.dependencies[name]).toBe(range);
+  expect(after.dependencies['@mariozechner/pi-coding-agent']).toBeUndefined();
+  expect(after.dependencies['@zed-industries/claude-code-acp']).toBeUndefined();
+  expect(after.dependencies['@zed-industries/codex-acp']).toBeUndefined();
   const file=ts.createSourceFile('bundle-products.ts',readTrackedSource('packages/xpod-api/scripts/bundle-products.ts','utf8'),ts.ScriptTarget.Latest,true);let external:string[]=[];
   const visit=(node:ts.Node)=>{if(ts.isVariableDeclaration(node)&&node.name.getText(file)==='apiRuntimeImportDeclarations'&&node.initializer&&ts.isArrayLiteralExpression(node.initializer)){for(const item of node.initializer.elements){if(!ts.isObjectLiteralExpression(item))throw Error('Literal external policy required');let name:string|undefined,enabled=false;for(const property of item.properties){if(!ts.isPropertyAssignment(property))continue;if(property.name.getText(file)==='specifier'&&ts.isStringLiteral(property.initializer))name=property.initializer.text;if(property.name.getText(file)==='externalize')enabled=property.initializer.kind===ts.SyntaxKind.TrueKeyword;}if(name&&enabled)external.push(name);}}ts.forEachChild(node,visit);};visit(file);
-  expect(Object.keys(after.dependencies).filter(name=>!before.dependencies[name]).sort()).toEqual(external.sort());expect(after.devDependencies['@undefineds.co/xpod-cli']).toBe('workspace:*');expect(after.scripts).toEqual(before.scripts);
+  expect(Object.keys(after.dependencies).filter(name=>!before.dependencies[name]).sort()).toEqual([...external, '@earendil-works/pi-coding-agent'].sort());expect(after.devDependencies['@undefineds.co/xpod-cli']).toBe('workspace:*');expect(after.scripts).toEqual(before.scripts);
  });
  it('actual generated lock binds catalogs/workspaces without package resolution or peer drift',()=>{
   const lock=JSONC.parse(readTrackedSource('bun.lock','utf8')),root=current('package.json'),api=current('packages/xpod-api/package.json');expect(lock.catalogs).toEqual(root.catalogs);
@@ -151,7 +168,22 @@ it('locks the current Pi SDK at 1.7.0 in both application manifests and the API 
       delete unchanged['@zed-industries/claude-code-acp'];
       delete unchanged['@zed-industries/codex-acp'];
     }
-    expect(live.dependencies).toEqual({ ...unchanged, [sdk]: '1.7.0' });
+    // The Pi 1.7 candidate replaces the historical CLI with the programmatic SDK
+    // runtime. Root additionally carries the SDK's own runtime peers; the API
+    // manifest declares only what its capability bundles load.
+    const piRuntime = {
+      '@earendil-works/pi-ai': '1.7.0',
+      [sdk]: '1.7.0',
+      ...(file === 'package.json'
+        ? {
+          '@earendil-works/chord': '1.7.0',
+          '@earendil-works/pi-schema': '1.7.0',
+          tar: '^7.5.3',
+        }
+        : {}),
+    };
+    expect(live.dependencies).toEqual({ ...unchanged, ...piRuntime });
+    expect(live.dependencies['@mariozechner/pi-coding-agent']).toBeUndefined();
     const workspace = file === 'package.json' ? '' : 'packages/xpod-api';
     expect(liveLock.workspaces[workspace].dependencies).toEqual(live.dependencies);
   }

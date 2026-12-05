@@ -145,8 +145,7 @@ Runtime 进程本身不拥有长期状态。长期事实在 Pod:
 - `src/api/chatkit/pod-store.ts`: `PodChatKitStore` 初始化并读写 `Run` / `RunStep`，source of truth 在用户 Pod。
 - `src/api/tasks/*`: Task 已作为和 Chat 并列的任务式 command surface；once/interval/event Task 都会 materialize 成 `Run`，不是自己保存执行过程。
 - `src/api/tasks/InngestTaskScheduler.ts`: Task due/event 触发通过 Inngest event/function 边界进入 materializer；API 手动触发也走这条 bridge。
-- `InngestRunExecutionBackend` 支持 API 进程内 inline bridge，也支持 Inngest function 在没有 pending HTTP stream 时通过 `ManagedRunWorker` 从 Pod 恢复 `Run/Thread/Message` 后执行。
-- `ManagedRunWorker` 执行前会 claim `Run` lease，避免重复 Inngest callback/多 worker 重复执行；执行中会检查 `cancelRequestedAt` 并写入 `run.cancelled`。
+- `InlineRunExecutionBackend` 在原请求内执行 Chat 和显式续作。Inngest 投递定时和事件任务以及索引作业，设备的持久会话从本机检查点恢复。
 - `Run` API 暴露观察面和取消入口；steer 当前仍走 ChatKit client tool output/消息入口，后续可补专用 Run steer endpoint。
 
 ## pi Agent Runtime 边界

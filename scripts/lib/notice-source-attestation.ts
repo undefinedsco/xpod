@@ -8,15 +8,21 @@ const VERIFIERS=Object.freeze({
  x64:{bytes:42086560,sha256:'7469124f706944133d6a169691dd1c6c3511b12e85878d255e044e2948df4c9b',assetArch:'amd64',archiveBytes:15319960,archiveSHA256:'bb766f710eef8ede859c18578c72c327597cd4c8a85b06001b1f3843c6019386'},
  arm64:{bytes:39059616,sha256:'93308395c2d296a63a662742c6366e4db413d2a4870d07bd9b84e491c065d65d',assetArch:'arm64',archiveBytes:13917794,archiveSHA256:'7862c86c72f43df3a2d93ddde6f473285b4e2af61b494849846827e513ef6484'},
 });
+const DARWIN_VERIFIERS=Object.freeze({
+ x64:{bytes:43172576,sha256:'df615405bcf707c5855f22c8be477c62cd7f7af743de75c4805c2b375b3a479c',assetArch:'amd64',archiveBytes:15995994,archiveSHA256:'b245f24eb2bf5f75b426b4c26da3651a107f8d5b6f4fddfbfccc5679041378b3'},
+ arm64:{bytes:39834784,sha256:'8a4258433c81106343144857750316241759d06dcf16265cf3c4864a8f2f2ad6',assetArch:'arm64',archiveBytes:14359983,archiveSHA256:'da922c20d1792e5b2cbf375593d7a658acf034c12c84e007e71c76ef959c337e'},
+});
 const sha=(value:Buffer)=>createHash('sha256').update(value).digest('hex');
 const need=(value:unknown,message:string):void=>{if(!value)throw new Error(message);};
 /** One program descriptor for normal acquisition and execution. Pure selection
  * is not host or source authority; the consumer always selects its actual host. */
 export function reviewedNoticeVerifierPlan(platform:string=process.platform,architecture:string=process.arch){
- need(platform==='linux'&&(architecture==='x64'||architecture==='arm64'),'Matching Linux verifier host pending');
- const pin=VERIFIERS[architecture as keyof typeof VERIFIERS],version='2.102.0',prefix=`gh_${version}_linux_${pin.assetArch}`,asset=prefix+'.tar.gz';
+ if ((platform!=='linux'&&platform!=='darwin')||(architecture!=='x64'&&architecture!=='arm64'))
+  throw new Error('No reviewed notice verifier for this host');
+ const darwin=platform==='darwin',pin=(darwin?DARWIN_VERIFIERS:VERIFIERS)[architecture],version='2.102.0';
+ const prefix=`gh_${version}_${darwin?'macOS':'linux'}_${pin.assetArch}`,extension=darwin?'zip':'tar.gz',asset=prefix+'.'+extension;
  return Object.freeze({schemaVersion:1,kind:'reviewed-notice-verifier-plan',version,platform,architecture,
-  archive:Object.freeze({path:'gh.official.tar.gz',bytes:pin.archiveBytes,sha256:pin.archiveSHA256,url:`https://github.com/cli/cli/releases/download/v${version}/${asset}`,member:prefix+'/bin/gh'}),
+  archive:Object.freeze({path:'gh.official.'+extension,bytes:pin.archiveBytes,sha256:pin.archiveSHA256,url:`https://github.com/cli/cli/releases/download/v${version}/${asset}`,member:prefix+'/bin/gh'}),
   executable:Object.freeze({path:'gh',bytes:pin.bytes,sha256:pin.sha256}),
   trustedRoot:Object.freeze({path:'trusted-root.original.jsonl',bytes:34634,sha256:ROOT_SHA256}),
   checksums:Object.freeze({path:'http/checksums.original.txt',bytes:1971,sha256:'afe49e9affa232faa8212aed035417166f6ade9b9470acb53d4dbd28c0504e8d',url:`https://github.com/cli/cli/releases/download/v${version}/gh_${version}_checksums.txt`})});
@@ -47,16 +53,31 @@ export function verifyNoticeVerifierHttpOriginals(receipt:any,read:(name:string,
  const checksums=get(plan.checksums.path),asset=path.posix.basename(new URL(plan.archive.url).pathname),lines=checksums.toString('utf8').trim().split('\n').filter(line=>line.endsWith('  '+asset));need(lines.length===1&&lines[0]===plan.archive.sha256+'  '+asset,'Verifier official checksum entry');
  return originals;
 }
-export type NoticeSourceAttestationPolicy=Readonly<{repository:string;commit:string;workflow:string;ref:string;packageName:string;packageVersion:string}>;
+export type NoticeSourceAttestationPolicy = Readonly<{
+ repository: string;
+ commit: string;
+ /** The triggering workflow named in the signed SLSA statement. */
+ workflow: string;
+ /** A reusable signing workflow in the same repository and at the same ref. */
+ signingWorkflow?: string;
+ ref: string;
+ packageName: string;
+ packageVersion: string;
+}>;
 /** This declaration selects an ecosystem verifier policy, never an issued cap.
  * Caller verification reports are deliberately absent from this interface. */
 export function noticeAttestationPolicy(input:NoticeSourceAttestationPolicy):readonly string[]{
  need(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u.test(input.repository)&&input.repository.split('/').every(part=>part!=='.'&&part!=='..'),'Attestation repository');
  need(/^(?:@[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_.-]+$/u.test(input.packageName)&&/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?$/u.test(input.packageVersion),'Attestation package identity');
  need(/^[a-f0-9]{40}$/u.test(input.commit),'Attestation source commit');
- need(/^refs\/heads\/[A-Za-z0-9_.\/-]+$/u.test(input.ref)&&!input.ref.includes('..'),'Attestation source ref');
- need(/^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/u.test(input.workflow),'Attestation workflow');
- return ['--repo',input.repository,'--digest-alg','sha512','--predicate-type','https://slsa.dev/provenance/v1','--cert-identity',`https://github.com/${input.repository}/${input.workflow}@${input.ref}`,'--cert-oidc-issuer','https://token.actions.githubusercontent.com','--source-digest',input.commit,'--source-ref',input.ref,'--deny-self-hosted-runners','--format','json'];
+ const branch=/^refs\/heads\/[A-Za-z0-9_.\/-]+$/u.test(input.ref);
+ const releaseTag=input.ref==='refs/tags/v'+input.packageVersion;
+ need((branch||releaseTag)&&!input.ref.includes('..'),'Attestation source ref');
+ const workflowPath = /^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/u;
+ need(typeof input.workflow === 'string' && workflowPath.test(input.workflow), 'Attestation workflow');
+ const signingWorkflow = input.signingWorkflow === undefined ? input.workflow : input.signingWorkflow;
+ need(typeof signingWorkflow === 'string' && workflowPath.test(signingWorkflow), 'Attestation signing workflow');
+ return ['--repo',input.repository,'--digest-alg','sha512','--predicate-type','https://slsa.dev/provenance/v1','--cert-identity',`https://github.com/${input.repository}/${signingWorkflow}@${input.ref}`,'--cert-oidc-issuer','https://token.actions.githubusercontent.com','--source-digest',input.commit,'--source-ref',input.ref,'--deny-self-hosted-runners','--format','json'];
 }
 export function noticeAttestationBundle(response:Buffer):Buffer{
  need(response.length<=512*1024,'Attestation response budget');
@@ -72,8 +93,7 @@ export function noticeVerifiedStatementMatches(statement:any,policy:NoticeSource
  return statement?._type==='https://in-toto.io/Statement/v1'&&statement.predicateType==='https://slsa.dev/provenance/v1'&&build?.buildType==='https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1'&&workflow?.repository===repo&&workflow.path===policy.workflow&&workflow.ref===policy.ref&&Array.isArray(dependencies)&&dependencies.filter((row:any)=>row.uri==='git+'+repo+'@'+policy.ref).length===1&&dependencies.some((row:any)=>row.uri==='git+'+repo+'@'+policy.ref&&row.digest?.gitCommit===policy.commit)&&Array.isArray(statement.subject)&&statement.subject.length===1&&statement.subject[0]?.name===expectedName&&statement.subject[0]?.digest?.sha512===createHash('sha512').update(artifact).digest('hex');
 }
 function reviewedExecutable(filename:string,check:()=>void):Buffer{
- need(process.platform==='linux'&&(process.arch==='x64'||process.arch==='arm64'),'Matching Linux verifier host pending');
- const pin=VERIFIERS[process.arch as keyof typeof VERIFIERS];
+ const pin=reviewedNoticeVerifierPlan().executable;
  need(path.isAbsolute(filename)&&!lstatSync(filename).isSymbolicLink(),'Verifier canonical regular original required');
  const fd=openSync(filename,constants.O_RDONLY|constants.O_NOFOLLOW);
  const identity=(s:any)=>[s.dev,s.ino,s.mode,s.size,s.mtimeNs,s.ctimeNs,s.nlink].join(':');

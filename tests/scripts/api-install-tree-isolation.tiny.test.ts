@@ -1,11 +1,11 @@
 import {describe,it,expect} from 'bun:test';
 import {createRequire} from 'node:module';
 import {parse as parseYaml} from 'yaml';
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,writeFileSync,rmSync,symlinkSync} from 'node:fs';
 import path from 'node:path';
 const require=createRequire(import.meta.url);
 const {prepareIsolatedDependencyTree}=require('../../scripts/api-producer-dependencies.cjs') as {
-  prepareIsolatedDependencyTree(cwd:string):boolean;
+  prepareIsolatedDependencyTree(cwd:string,workspacePaths?:readonly string[]):boolean;
 };
 const base=path.resolve(import.meta.dir,'../../.test-data');
 function workspace(){
@@ -26,6 +26,34 @@ describe('frozen API install starts from a real empty dependency tree',()=>{
       expect(prepareIsolatedDependencyTree(root)).toBe(true);
       expect(existsSync(path.join(root,'node_modules'))).toBe(false);
     }finally{rmSync(root,{recursive:true,force:true});}
+  });
+  it('clears nested providers from selected workspace installs only',()=>{
+    const root=workspace();
+    try{
+      const selected=path.join(root,'packages/ai-connections-runtime/node_modules/typescript');
+      const excluded=path.join(root,'packages/unselected/node_modules/typescript');
+      mkdirSync(selected,{recursive:true});
+      mkdirSync(excluded,{recursive:true});
+      expect(prepareIsolatedDependencyTree(root,['packages/ai-connections-runtime'])).toBe(true);
+      expect(existsSync(selected)).toBe(false);
+      expect(existsSync(excluded)).toBe(true);
+    }finally{rmSync(root,{recursive:true,force:true});}
+  });
+  it('validates all selected workspace paths before removing any dependency tree',()=>{
+    const root=workspace();
+    const outside=workspace();
+    try{
+      mkdirSync(path.join(root,'node_modules'));
+      mkdirSync(path.join(outside,'node_modules'));
+      symlinkSync(outside,path.join(root,'linked'));
+      expect(()=>prepareIsolatedDependencyTree(root,['linked'])).toThrow('real directory');
+      expect(()=>prepareIsolatedDependencyTree(root,['../outside'])).toThrow('Invalid selected API workspace path');
+      expect(existsSync(path.join(root,'node_modules'))).toBe(true);
+      expect(existsSync(path.join(outside,'node_modules'))).toBe(true);
+    }finally{
+      rmSync(root,{recursive:true,force:true});
+      rmSync(outside,{recursive:true,force:true});
+    }
   });
   it('leaves tracked sources, caches and the lock untouched',()=>{
     const root=workspace();

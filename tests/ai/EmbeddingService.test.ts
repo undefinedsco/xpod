@@ -4,6 +4,7 @@ import type { ProviderRegistry, ProviderInfo } from '../../src/ai/service/Provid
 import type { AiCredential } from '../../src/ai/service/types';
 import { createEmbeddingModelPolicy } from '../../src/ai/service/EmbeddingModelPolicy';
 import { createDefaultProviderRegistry } from '../../src/api/ai-gateway/providers/ProviderRegistry';
+import { ProviderHttpTransport } from '../../src/api/service/provider-http-transport';
 import { createGatewayEmbeddingModelCatalog } from '../../src/api/ai-gateway/models/GatewayEmbeddingModelCatalog';
 
 // Mock the AI SDK
@@ -230,9 +231,12 @@ describe('EmbeddingServiceImpl endpoint authority', () => {
     } as unknown as ProviderRegistry;
   });
 
-  it('uses the provided catalog endpoint on cloud and drops the Pod endpoint and proxy', async () => {
+  it('uses the shared transport with the catalog endpoint and no Pod proxy on Cloud', async () => {
     const { createOpenAI } = await import('@ai-sdk/openai');
+    const transport = new ProviderHttpTransport();
+    const request = vi.spyOn(transport, 'request').mockResolvedValue(new Response());
     const service = new EmbeddingServiceImpl(mockRegistry, {
+      transport,
       policy: createEmbeddingModelPolicy({
         deployment: 'cloud',
         catalog: createGatewayEmbeddingModelCatalog(createDefaultProviderRegistry(), 'cloud'),
@@ -241,17 +245,26 @@ describe('EmbeddingServiceImpl endpoint authority', () => {
 
     await service.embed('hello', podCredential, 'text-embedding-3-small');
 
-    expect(createOpenAI).toHaveBeenCalledWith(expect.objectContaining({
-      baseURL: 'https://api.openai.com/v1',
-    }));
-    expect(createOpenAI).toHaveBeenCalledWith(expect.not.objectContaining({
-      fetch: expect.anything(),
-    }));
+    const settings = vi.mocked(createOpenAI).mock.calls[0]?.[0];
+    expect(settings?.baseURL).toBe('https://api.openai.com/v1');
+    const signal = new AbortController().signal;
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    await settings?.fetch?.('https://api.openai.com/v1/embeddings', {
+      method: 'POST', headers, body: '{}', signal, redirect: 'follow',
+    });
+    expect(request).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledWith({
+      url: 'https://api.openai.com/v1/embeddings', method: 'POST', headers,
+      body: '{}', signal, redirect: 'error', proxy: undefined, allowPrivateNetwork: false,
+    });
   });
 
-  it('keeps the Pod endpoint and proxy on a local deployment', async () => {
+  it('uses the same transport with the Pod endpoint and proxy on Local', async () => {
     const { createOpenAI } = await import('@ai-sdk/openai');
+    const transport = new ProviderHttpTransport();
+    const request = vi.spyOn(transport, 'request').mockResolvedValue(new Response());
     const service = new EmbeddingServiceImpl(mockRegistry, {
+      transport,
       policy: createEmbeddingModelPolicy({
         deployment: 'local',
         catalog: createGatewayEmbeddingModelCatalog(createDefaultProviderRegistry(), 'local'),
@@ -260,9 +273,13 @@ describe('EmbeddingServiceImpl endpoint authority', () => {
 
     await service.embed('hello', podCredential, 'whatever-embed');
 
-    expect(createOpenAI).toHaveBeenCalledWith(expect.objectContaining({
-      baseURL: 'https://my-own-endpoint.example/v1',
-      fetch: expect.any(Function),
+    const settings = vi.mocked(createOpenAI).mock.calls[0]?.[0];
+    expect(settings?.baseURL).toBe(podCredential.baseUrl);
+    await settings?.fetch?.(new URL('https://my-own-endpoint.example/v1/embeddings'), { method: 'POST' });
+    expect(request).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledWith(expect.objectContaining({
+      url: 'https://my-own-endpoint.example/v1/embeddings',
+      proxy: podCredential.proxyUrl, redirect: 'error', allowPrivateNetwork: true,
     }));
   });
 });

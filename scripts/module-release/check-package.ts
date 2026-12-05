@@ -16,10 +16,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { MODULE_TARGETS, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
 import { verifyNativeMaterialTarget } from '../lib/physical-module-native';
+import { readPiDurableReleaseComponents } from '../pi-durable/release-notices';
+import { licenseOf, serializeReleaseSbom } from './sbom';
 import budgets from './budgets.json';
 import licenseExceptions from './license-exceptions.json';
 
-export type ReleaseModule = 'client' | 'cli' | 'api' | 'css' | 'afs';
+export type ReleaseModule = 'client' | 'cli' | 'api' | 'css' | 'afs' | 'pi-durable';
 const PORTABLE: Record<'client' | 'cli', string> = { client: '@undefineds.co/xpod-client', cli: '@undefineds.co/xpod-cli' };
 
 /** Licences that only require the notice we already ship. */
@@ -86,14 +88,6 @@ function walk(root: string, relative = ''): string[] {
   return out;
 }
 
-function licenseOf(manifest: { license?: unknown; licenses?: unknown }): string {
-  const value = manifest.license ?? manifest.licenses;
-  if (typeof value === 'string') return value.trim();
-  if (value && typeof value === 'object' && !Array.isArray(value) && typeof (value as { type?: unknown }).type === 'string') return (value as { type: string }).type;
-  if (Array.isArray(value)) return value.map(row => (typeof row === 'string' ? row : (row as { type?: string })?.type ?? '')).filter(Boolean).join(' OR ');
-  return '';
-}
-
 /** Every SPDX alternative of `A OR B` must be checked; any allowed alternative suffices. */
 function licenseClass(expression: string): 'permissive' | 'source-offer' | 'blocked' {
   const alternatives = expression.replace(/[()]/g, '').split(/\s+OR\s+/i).map(term => term.trim());
@@ -106,7 +100,8 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
   const failures: string[] = [];
   const work = mkdtempSync(path.join(tmpdir(), 'xpod-module-check-'));
   try {
-    const extracted = spawnSync('tar', ['-xzf', tarball, '-C', work, '--no-same-owner'], { encoding: 'utf8' });
+    // The inventory binds archived permissions independently of the runner's umask.
+    const extracted = spawnSync('tar', ['-xpzf', tarball, '-C', work, '--no-same-owner'], { encoding: 'utf8' });
     if (extracted.status !== 0) throw new Error(`tarball extraction failed: ${extracted.stderr.trim()}`);
     const root = path.join(work, 'package');
     const manifest = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
@@ -158,11 +153,12 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
       }
     }
 
-    const components: object[] = [];
     const sourceOffer: CheckReport['sourceOffer'] = [];
-    for (const file of files.filter(file => /(^|\/)node_modules\/(?:@[^/]+\/)?[^/]+\/package\.json$/.test(file))) {
-      const dependency = JSON.parse(readFileSync(path.join(root, file), 'utf8'));
-      if (typeof dependency.name !== 'string' || typeof dependency.version !== 'string') continue;
+    const dependencies = files.filter(file => /(^|\/)node_modules\/(?:@[^/]+\/)?[^/]+\/package\.json$/.test(file))
+      .map(file => JSON.parse(readFileSync(path.join(root, file), 'utf8')))
+      .filter(dependency => typeof dependency.name === 'string' && typeof dependency.version === 'string');
+    if (module === 'pi-durable') dependencies.push(...readPiDurableReleaseComponents(root, target, failures));
+    for (const dependency of dependencies) {
       const license = licenseOf(dependency);
       // A package whose licence the checker cannot classify passes only through a
       // human-reviewed exception for that exact version (who reviewed it and why).
@@ -171,20 +167,22 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
       const kind = reviewed ? 'permissive' : license ? licenseClass(license) : 'blocked';
       if (kind === 'blocked') failures.push(`licence not allowed: ${dependency.name}@${dependency.version} (${license || 'none'})`);
       if (kind === 'source-offer') sourceOffer.push({ name: dependency.name, version: dependency.version, license });
-      components.push({ type: 'library', name: dependency.name, version: dependency.version,
-        purl: `pkg:npm/${dependency.name.replace('@', '%40')}@${dependency.version}`,
-        ...(license ? { licenses: [{ expression: license }] } : {}) });
     }
 
+    if (module === 'pi-durable' && sourceOffer.length) {
+      failures.push('Pi Durable release has dependencies that require a corresponding source offer');
+    }
     const unpackedBytes = files.reduce((total, file) => total + lstatSync(path.join(root, file)).size, 0);
     const budgetBytes = (budgets.unpackedMiB as Record<string, number>)[module] * 1024 * 1024;
     if (!budgetBytes) failures.push(`no size budget declared for ${module}`);
     else if (unpackedBytes > budgetBytes) failures.push(`unpacked size ${(unpackedBytes / 1048576).toFixed(1)} MiB exceeds budget ${budgetBytes / 1048576} MiB`);
 
     mkdirSync(out, { recursive: true });
-    const sbom = { bomFormat: 'CycloneDX', specVersion: '1.5', version: 1,
-      metadata: { component: { type: 'application', name: manifest.name, version: manifest.version } }, components };
-    writeFileSync(path.join(out, 'sbom.cdx.json'), JSON.stringify(sbom, null, 2) + '\n');
+    const sbom = serializeReleaseSbom(manifest, dependencies);
+    if (module === 'pi-durable' && (!files.includes('sbom.cdx.json') || readFileSync(path.join(root, 'sbom.cdx.json'), 'utf8') !== sbom)) {
+      failures.push('Pi Durable bundled SBOM does not match the dependency inventory');
+    }
+    writeFileSync(path.join(out, 'sbom.cdx.json'), sbom);
     const report: CheckReport = { package: manifest.name, version: manifest.version, module, ...(target ? { target } : {}),
       ok: failures.length === 0, failures, unpackedBytes, budgetBytes, natives, sourceOffer };
     writeFileSync(path.join(out, 'check-report.json'), JSON.stringify(report, null, 2) + '\n');
@@ -199,8 +197,8 @@ if (import.meta.main) {
   const option = (name: string) => { const at = rest.indexOf(name); return at === -1 ? undefined : rest[at + 1]; };
   const module = option('--module') as ReleaseModule | undefined;
   const out = option('--out');
-  if (!tarball || !module || !out || !['client', 'cli', 'api', 'css', 'afs'].includes(module)) {
-    console.error('usage: check-package.ts <package.tgz> --module <client|cli|api|css|afs> [--target <platform-arch>] --out <dir>');
+  if (!tarball || !module || !out || !['client', 'cli', 'api', 'css', 'afs', 'pi-durable'].includes(module)) {
+    console.error('usage: check-package.ts <package.tgz> --module <client|cli|api|css|afs|pi-durable> [--target <platform-arch>] --out <dir>');
     process.exit(64);
   }
   const report = checkPackage(path.resolve(tarball), module, option('--target'), path.resolve(out));

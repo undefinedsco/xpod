@@ -30,7 +30,7 @@ test('normal static builds use ignored module output from both cwd values and pr
     const out = path.join(root, 'packages/xpod-api/dist');
     for (const cwd of [root, path.join(root, 'ui')]) {
       process.chdir(cwd); buildStaticProducts(root, out);
-      const receipt = verifyStaticProducts(root, out); assert.equal(receipt.schemaVersion, 2);
+      const receipt = verifyStaticProducts(root, out); assert.equal(receipt.schemaVersion, 3);
       assert(receipt.assets.every((row: any) => row.sourcePath.startsWith('packages/xpod-api/dist/static/') && row.path.startsWith('static/')));
       assert.deepEqual(tracked.map(file => sha(fs.readFileSync(path.join(root, file)))), before);
       assert.equal(git(['status', '--porcelain']), '');
@@ -40,8 +40,21 @@ test('normal static builds use ignored module output from both cwd values and pr
     const stage = path.join(root, 'stage'); fs.mkdirSync(stage); materializeApiStaticProducts(root, out, stage);
     assert.equal(fs.readFileSync(path.join(stage, 'static/dashboard/index.html'), 'utf8'), 'built dashboard');
     const receiptPath = path.join(out, 'static-products.json'), bytes = fs.readFileSync(receiptPath);
+    const restored = fs.mkdtempSync(path.join(path.dirname(root), 'restore-'));
+    try {
+      fs.cpSync(root, restored, { recursive: true });
+      const restoredOut = path.join(restored, 'packages/xpod-api/dist');
+      const restoredReceipt = verifyStaticProducts(restored, restoredOut);
+      assert.equal(restoredReceipt.buildCwd, 'ui');
+      assert.deepEqual(restoredReceipt.builds.map((row: { command: string[] }) => row.command.at(-1)),
+        ['../packages/xpod-api/dist/static/dashboard', '../packages/xpod-api/dist/static/settings']);
+      assert.deepEqual(fs.readFileSync(path.join(restoredOut, 'static-products.json')), bytes);
+    } finally { fs.rmSync(restored, { recursive: true, force: true }); }
     for (const alter of [
       (row: any) => { row.schemaVersion = 1; },
+      (row: any) => { row.buildCwd = '.'; },
+      (row: any) => { row.builds[0].command[4] = '../static/dashboard'; },
+      (row: any) => { row.builds[0].command[4] = path.join(root, row.roots[0].sourceRoot); },
       (row: any) => { row.roots[0].sourceRoot = '../escaped'; },
       (row: any) => { row.roots[0].destinationRoot = 'static/foreign'; },
       (row: any) => { row.assets[0].sourcePath = '../escaped'; },

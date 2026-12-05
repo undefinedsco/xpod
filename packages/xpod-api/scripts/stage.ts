@@ -1,5 +1,5 @@
-import {materializeApiStaticProducts} from './static-material';
-import {attachApiSourcekit, prepareApiBundleStage} from './bundle-stage';
+import {materializeApiStaticProducts, retainStaticBuildLogs} from './static-material';
+import {apiSourceMaterialsRoot, attachApiSourcekit, prepareApiBundleStage} from './bundle-stage';
 import { classifyInputs } from './closure';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -27,3 +27,4 @@ materializePhysicalBins(path.resolve(output),plan.runtimePackages);
 writeFileSync(path.join(output,'provenance/static-products.json'),JSON.stringify(plan.staticProducts,null,2)+'\n',{flag:'wx'});
 
 attachApiSourcekit(root,path.resolve(output),plan);
+retainStaticBuildLogs(build, apiSourceMaterialsRoot(output), plan.staticProducts);

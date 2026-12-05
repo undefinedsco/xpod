@@ -1101,6 +1101,31 @@ esac
       cases: [{ kind: 'approved', ok: false, failureDetails: { substage: 'decision-resume-request', category: 'assertion', name: 'LiveTaskEvidenceError', taskResumeFailure } }], cleanup: { ok: true } } }));
     expect(JSON.parse(result.evidence!).cases[0].failureDetails.taskResumeFailure).toEqual(taskResumeFailure);
   });
+  it('keeps native Task approval proof without copying device identity or legacy resume evidence', async () => {
+    const privateValue = 'synthetic-native-private-value';
+    const result = await projectTaskEvidence(JSON.stringify({ taskApproval: { ok: true, cases: [
+      { kind: 'approved', ok: true, duplicateResume: true, duplicateNativeDelivery: true,
+        native: { mode: 'device', projectionVerified: true, approvalBound: true, approvalReceipt: 'duplicate',
+          duplicateManualDelivery: true, legacyResume: false, deviceId: privateValue,
+          attemptId: privateValue, workspace: privateValue, unexpected: privateValue } },
+      { kind: 'stopped', ok: true, duplicateNativeDelivery: true,
+        native: { mode: 'device', projectionVerified: true, duplicateStop: true, legacyResume: false } },
+      { kind: 'rejected', ok: false, duplicateNativeDelivery: privateValue,
+        native: { mode: 'device', approvalReceipt: privateValue, legacyResume: true, approvalBound: privateValue },
+        failureDetails: { substage: 'device-receipt-wait', category: 'timeout', name: 'TimeoutError', message: privateValue } },
+    ], cleanup: { ok: true } } }));
+    expect(result.evidence).not.toContain(privateValue);
+    expect(result.output).not.toContain(privateValue);
+    expect(JSON.parse(result.evidence!).cases).toEqual([
+      { kind: 'approved', ok: true, duplicateNativeDelivery: true,
+        native: { mode: 'device', projectionVerified: true, approvalBound: true,
+          duplicateManualDelivery: true, legacyResume: false, approvalReceipt: 'duplicate' } },
+      { kind: 'stopped', ok: true, duplicateNativeDelivery: true,
+        native: { mode: 'device', projectionVerified: true, duplicateStop: true, legacyResume: false } },
+      { kind: 'rejected', ok: false, native: { mode: 'device' },
+        failureDetails: { substage: 'device-receipt-wait', category: 'timeout', name: 'TimeoutError' } },
+    ]);
+  });
   it.each([null, 'private', { name: 'private' }, { name: 'Error', stack: 'private' },
     { name: 'Error', site: { module: '/Users/private/store.ts', line: 17, column: 4, coordinate: 'source_ts', kind: 'first_project_frame' } },
     { name: 'Error', site: { module: 'api/runs/store', line: 0, column: 4, coordinate: 'source_ts', kind: 'first_project_frame' } },

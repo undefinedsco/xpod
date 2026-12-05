@@ -20,13 +20,14 @@ import { observeRegistryArtifact } from './lib/independent-admission/registry-co
 import type { PublicationPeerInputPlanCapability } from './lib/independent-admission/peer-input-plan';
 import type { CollectedArtifactCapability, CollectedArtifactIdentity, CollectedArtifactMember } from './lib/independent-admission/artifact-contract';
 import * as centralCollector from './lib/independent-admission/artifact-collector';
-import { MODULE_CATALOG, MODULE_TARGETS, modulePackageName, type ModuleId, type ModuleTarget } from '../packages/xpod-cli/src/module-catalog';
+import { MODULE_TARGETS, modulePackageName, type PublicationModuleId, type ModuleTarget } from '../packages/xpod-cli/src/module-catalog';
+import { isPortableProductRole, isPublicationProductRole, isPublicationProductTarget, PUBLICATION_PRODUCT_MAX } from './lib/independent-admission/publication-product-roles';
 import { executeIndependentPublication, promoteIndependentPublication, buildPublicationConsumerMaterials, type FixedRegistryConsumers } from './lib/independent-admission/publication-executor';
 
 /** Data-only locators. Versions, tags, paths, status flags and capabilities are never JSON inputs. */
 export type PublicationProductSelector = Readonly<Omit<ArtifactAcquisitionInput, 'schemaVersion'>> & (
   { readonly module: 'client' | 'cli'; readonly target?: never }
-  | { readonly module: ModuleId; readonly target: `${ModuleTarget['platform']}-${ModuleTarget['arch']}` }
+  | { readonly module: PublicationModuleId; readonly target: `${ModuleTarget['platform']}-${ModuleTarget['arch']}` }
 );
 export interface PublicationGroupSelectorRequest {
   readonly schemaVersion: 2;
@@ -48,18 +49,17 @@ function exactKeys(value: unknown, keys: readonly string[]): value is Record<str
 }
 function parseGroupSelectors(value: unknown): PublicationGroupSelectorRequest {
   if (!exactKeys(value, ['schemaVersion', 'sourceSha', 'products']) || value.schemaVersion !== 2 || !hash40(value.sourceSha)
-    || !Array.isArray(value.products) || !value.products.length || value.products.length > 128) throw Error('Bounded exact publication group selectors required');
+    || !Array.isArray(value.products) || !value.products.length || value.products.length > PUBLICATION_PRODUCT_MAX) throw Error('Bounded exact publication group selectors required');
   const seen = new Set<string>(); const families = new Map<string, PublicationProductSelector[]>();
   const products = value.products.map((row: unknown) => {
     if (!row || typeof row !== 'object' || Array.isArray(row)) throw Error('Exact product selector required');
     const hint = row as Record<string, unknown>;
-    const portable = hint.module === 'client' || hint.module === 'cli';
-    const module = MODULE_CATALOG.find(item => item.id === hint.module);
+    const portable = isPortableProductRole(hint.module);
     const keys = ['module', 'sourceSha', 'runHeadSha', 'runId', 'runAttempt', 'artifactId', 'artifactSha256', ...(portable ? [] : ['target'])];
-    if ((!portable && !module) || !exactKeys(row, keys) || !hash40(row.sourceSha) || row.runHeadSha !== row.sourceSha
+    if (!exactKeys(row, keys) || !hash40(row.sourceSha) || row.runHeadSha !== row.sourceSha
       || typeof row.artifactSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(row.artifactSha256)
       || ![row.runId, row.runAttempt, row.artifactId].every(positive)
-      || (!portable && !MODULE_TARGETS.some(target => `${target.platform}-${target.arch}` === row.target))) throw Error('Exact registered product/target coordinates required');
+      || !isPublicationProductTarget(row.module, row.target)) throw Error('Exact registered product/target coordinates required');
     const key = `${row.module}:${portable ? 'portable' : row.target}`;
     if (seen.has(key)) throw Error('Duplicate publication product selector');
     seen.add(key);
@@ -263,7 +263,7 @@ async function runRegistryConsumerChild(): Promise<void> {
   if (view.identity.package !== expectedName) throw Error('Registry consumer family differs');
   const candidates = [...new Set([prepared.artifact, prepared.client, ...prepared.dependencies ?? []].filter(Boolean))]
     .map(artifact => { const candidate = collectedArtifactView(artifact); if (!candidate) throw Error('Real consumer tool capability required'); return { artifact, identity: candidate.identity }; });
-  const materials = buildPublicationConsumerMaterials({ artifact: prepared.artifact, package: view.identity.package, candidates,
+  const materials = buildPublicationConsumerMaterials({ artifact: prepared.artifact, package: view.identity.package, target: view.identity.target, candidates,
     peerPlan: prepared.peerPlan, peers: prepared.peers, dependencies: prepared.dependencies });
   check(materials);
   const observation = stage === 'prepublish'
@@ -316,8 +316,8 @@ export function copyRegistryConsumerProducerOriginals(directories: { output: str
   }
 }
 export function registryConsumerParentTimeout(module: PublicationProductSelector['module'], stage: 'prepublish' | 'postpublish'): number {
+  if (!isPublicationProductRole(module) || !['prepublish', 'postpublish'].includes(stage)) throw Error('Fixed consumer parent route required');
   if (module === 'afs') return afsConsumerBudget(stage).maximumDurationSeconds * 1000;
-  if (!['client', 'cli', 'api', 'css'].includes(module) || !['prepublish', 'postpublish'].includes(stage)) throw Error('Fixed consumer parent route required');
   return 25 * 60_000;
 }
 async function runRegistryConsumer(): Promise<void> {

@@ -7,7 +7,6 @@ import type { AuthenticatedRequest } from '../../src/api/middleware/AuthMiddlewa
 import { InMemoryStore, type StoreContext } from '../../src/api/chatkit/store';
 import { TaskService } from '../../src/api/tasks/TaskService';
 import { registerTaskRoutes, type TaskHandlerOptions } from '../../src/api/handlers/TaskHandler';
-import { createGrantedTaskAgentResolver } from '../../src/api/tasks/TaskAgentBinding';
 const owner = 'https://pod.test/alice/profile/card#me';
 function setup(extra: Partial<TaskHandlerOptions> = {}) {
   const store = new InMemoryStore<StoreContext>();
@@ -15,9 +14,9 @@ function setup(extra: Partial<TaskHandlerOptions> = {}) {
   const routes = new Map<string, RouteHandler>();
   const server = Object.fromEntries(['get', 'post', 'patch'].map(method => [method, (path: string, handler: RouteHandler) => routes.set(`${method} ${path}`, handler)])) as unknown as ApiServer;
   registerTaskRoutes(server, { taskService: service, runStore: store, ...extra });
-  return { store, service, async request(method: string, path: string, input?: unknown, authenticated = true, raw = false) {
+  return { store, service, async request(method: string, path: string, input?: unknown, authenticated = true, raw = false, requestedPodUrl?: string) {
     const request = Readable.from(input === undefined ? [] : [Buffer.from(raw ? String(input) : JSON.stringify(input))]) as AuthenticatedRequest;
-    request.url = path; if (authenticated) request.auth = { type: 'solid', webId: owner };
+    request.url = path; if (authenticated) request.auth = { type: 'solid', webId: owner, requestedPodUrl };
     let status = 0; let body: any;
     const response = { set statusCode(code: number) { status = code; }, setHeader: vi.fn(), writeHead: (code: number) => { status = code; }, end: (data: string) => { body = JSON.parse(data); } } as unknown as ServerResponse;
     await routes.get(`${method} ${path.split('?')[0]}`)!(request, response, {});
@@ -25,6 +24,25 @@ function setup(extra: Partial<TaskHandlerOptions> = {}) {
   } };
 }
 describe('public Pod task routes', () => {
+  it('requires an exact Pod and revision before forwarding adoption to the verified device', async () => {
+    const service = new TaskService({ store: new InMemoryStore<StoreContext>() });
+    const grant = { id: 'verified-device-grant', kind: 'solid-client-credentials' as const,
+      webId: owner, clientId: 'device-client', status: 'active' as const, createdAt: 1 };
+    const deviceContext: StoreContext = { userId: owner, auth: { type: 'solid', webId: owner } };
+    const attach = vi.spyOn(service, 'attachRecurringTaskExecution').mockRejectedValue(new Error('fixture adoption'));
+    const resolve = vi.fn(async () => ({ service, context: deviceContext, binding: { assignedTo: 'urn:xpod:agent:pi', authBinding: grant } }));
+    const app = setup({ resolveDeviceTaskCreation: resolve });
+    const uri = '/api/tasks/execution/attach?id=index.ttl%23legacy';
+    const body = { deviceId: 'mini', expectedUpdatedAt: 200, authBinding: { id: 'caller-supplied' } };
+    expect((await app.request('post', uri, body)).status).toBe(400);
+    expect((await app.request('post', uri, { ...body, expectedUpdatedAt: 1.5 }, true, false, 'https://pod.test/')).status).toBe(400);
+    expect(resolve).not.toHaveBeenCalled();
+    await app.request('post', uri, body, true, false, 'https://pod.test/');
+    expect(attach).toHaveBeenCalledWith({
+      taskId: 'index.ttl#legacy', deviceId: 'mini', expectedUpdatedAt: 200, authBinding: grant,
+    }, deviceContext);
+  });
+
   it('adds fixed stages only to resume400 without changing messages or mapped Pod failures', async () => {
     const app = setup();
     expect(await app.request('post', '/api/tasks/resume', {})).toEqual({ status: 400, body: { error: 'Approval is required', taskResumeStage: 'route_validation', taskResumeErrorType: 'error', taskResumeFailure: { name: 'Error' } } });
@@ -68,14 +86,18 @@ describe('public Pod task routes', () => {
     expect(JSON.stringify(response.body.taskResumeFailure)).not.toContain('/app');
     expect(getTaskResumeStage(error)).toBe('continuation_complete');
   });
-  it('keeps create, run, selection, list and Stop on opaque Pod resource ids with an independent card identity', async () => {
-    const source = { activeFor: async () => ({ credentialRef: 'taskcred_test', version: 1, clientId: 'agent-key', clientSecret: 'secret' }) };
-    const app = setup({ resolveAgentBinding: createGrantedTaskAgentResolver(source),
+  it('keeps run, selection, list and Stop on opaque Pod resource ids for a persisted legacy task', async () => {
+    const app = setup({
       resolveExecutionContext: async (_task, caller) => ({ ...caller }),
     });
-    const created = await app.request('post', '/api/tasks', { kind: 'interval', prompt: 'Summarize', workspace: 'https://pod.test/work/', intervalSeconds: 3600 });
-    expect(created.status).toBe(200);
-    const taskId = created.body.task.id as string;
+    // A Task admitted before device selection was mandatory stays readable,
+    // listable and manually runnable. Seed it through the service path that
+    // persisted it, exactly as the legacy lifecycle did.
+    const legacy = await app.service.createTask({
+      prompt: 'Summarize', workspace: 'https://pod.test/work/', triggerKind: 'interval', intervalSeconds: 3600,
+      authBinding: { id: 'task-auth-legacy', kind: 'solid-client-credentials', webId: owner, clientId: 'agent-key', status: 'active', createdAt: 1 },
+    }, { userId: owner, auth: { type: 'solid', webId: owner } });
+    const taskId = legacy.task.id;
     // The task and its thread are opaque base-relative Pod ids, not the caller's Cloud card IRI.
     const taskParent = taskId.replace(/^index\.ttl#/, '');
     expect(taskId).toMatch(/^index\.ttl#task_/);
@@ -116,16 +138,132 @@ describe('public Pod task routes', () => {
     expect(edited.body.task.completedAt).toBeTypeOf('number');
     expect((await app.request('patch', `/api/tasks?id=${encodeURIComponent(created.body.task.id)}`, { completed: 'yes' })).status).toBe(400);
   });
-  it('uses the prior explicit agent grant with the same Pod owner, never the caller bearer', async () => {
-    const source = { activeFor: vi.fn(async () => ({ credentialRef: 'taskcred_test', version: 1, clientId: 'agent-key', clientSecret: 'secret' })) };
-    const app = setup({ resolveAgentBinding: createGrantedTaskAgentResolver(source) });
-    const created = await app.request('post', '/api/tasks', { kind: 'interval', prompt: 'Summarize', workspace: 'https://pod.test/work/', intervalSeconds: 3600 });
-    expect(created.status).toBe(200); expect(created.body.task.assignedTo).toBe('urn:xpod:agent:pi');
-    expect(JSON.stringify(created.body)).not.toContain('secret'); expect(JSON.stringify(created.body)).not.toContain('agent-key');
-    expect((await app.request('post', `/api/tasks/run?id=${encodeURIComponent(created.body.task.id)}`, {})).status).toBe(400);
+  it.each([{}, { runner: 'pi:pi' }, { runner: 'acp:claude' }, { deviceId: 'local-device' }])(
+    'rejects an incomplete runner/device selection before resolving, issuing or writing: %j',
+    async selection => {
+      const resolveDeviceTaskCreation = vi.fn(async () => undefined);
+      const app = setup({ resolveDeviceTaskCreation });
+      const createTask = vi.spyOn(app.service, 'createTask');
+      const saveTask = vi.spyOn(app.store, 'saveTask');
+      const saveThread = vi.spyOn(app.store, 'saveThread');
+      expect(await app.request('post', '/api/tasks', {
+        ...selection, kind: 'cron', prompt: 'Summarize', workspace: 'https://pod.test/work/', cron: '0 9 * * *',
+      })).toEqual({ status: 400, body: { error: '请先为该任务绑定已验证的执行器' } });
+      expect(resolveDeviceTaskCreation).not.toHaveBeenCalled();
+      expect(createTask).not.toHaveBeenCalled();
+      expect(saveTask).not.toHaveBeenCalled();
+      expect(saveThread).not.toHaveBeenCalled();
+      expect(app.store.getStats().threads).toBe(0);
+      expect((await app.request('get', '/api/tasks')).body.tasks).toHaveLength(0);
+      expect(await app.store.listRuns({}, { userId: owner })).toEqual([]);
+    },
+  );
+  it('stops after an unbound selected device without falling back to the caller grant or writing', async () => {
+    const resolveDeviceTaskCreation = vi.fn(async () => undefined);
+    const app = setup({ resolveDeviceTaskCreation });
+    const createTask = vi.spyOn(app.service, 'createTask');
+    const saveTask = vi.spyOn(app.store, 'saveTask');
+    const saveThread = vi.spyOn(app.store, 'saveThread');
+    expect(await app.request('post', '/api/tasks', {
+      kind: 'interval', prompt: 'Summarize', workspace: 'https://pod.test/work/', intervalSeconds: 3600,
+      runner: 'pi:pi', deviceId: 'foreign-device',
+    })).toEqual({ status: 400, body: { error: '代理执行凭据尚未授权' } });
+    expect(resolveDeviceTaskCreation).toHaveBeenCalledWith(expect.anything(), 'foreign-device');
+    // The caller's own store is never a fallback executor for a refused device.
+    expect(createTask).not.toHaveBeenCalled();
+    expect(saveTask).not.toHaveBeenCalled();
+    expect(saveThread).not.toHaveBeenCalled();
+    expect(app.store.getStats().threads).toBe(0);
+    expect((await app.request('get', '/api/tasks')).body.tasks).toHaveLength(0);
+  });
+  it('admits bound Local Pi and native creation only through the selected device', async () => {
+    const store = new InMemoryStore<StoreContext>();
+    const service = new TaskService({ store, executeRuns: false, bindExecutionDevice: async () => true });
+    const binding = { assignedTo: 'urn:xpod:agent:pi', authBinding: {
+      id: 'task-auth-device', kind: 'solid-client-credentials' as const, webId: owner, clientId: 'agent-key', status: 'active' as const, createdAt: 1,
+    } };
+    const resolveDeviceTaskCreation = vi.fn(async (context: StoreContext) => ({ service, context, binding }));
+    const app = setup({ taskService: service, runStore: store, resolveDeviceTaskCreation });
+    const task = { workspace: 'https://pod.test/work/', prompt: 'Summarize', deviceId: 'local-device' };
+    const created = await app.request('post', '/api/tasks', { ...task, kind: 'interval', intervalSeconds: 3600, runner: 'pi:pi' });
+    expect(created).toMatchObject({ status: 200, body: { task: {
+      runner: 'pi:pi', deviceId: 'local-device', assignedTo: 'urn:xpod:agent:pi',
+    } } });
+    // The persisted grant is internal: neither its client id nor any secret is projected.
+    expect(JSON.stringify(created.body)).not.toContain('agent-key');
+    expect(JSON.stringify(created.body)).not.toContain('secret');
+    expect(await app.request('post', '/api/tasks', { ...task, kind: 'event', eventName: 'fixture.event', runner: 'acp:codex' }))
+      .toMatchObject({ status: 200, body: { task: { runner: 'acp:codex', deviceId: 'local-device' } } });
+    expect(resolveDeviceTaskCreation).toHaveBeenCalledTimes(2);
+    expect(await store.listTasks({}, { userId: owner })).toHaveLength(2);
+  });
+  it('writes managed Cloud creation through the device service and context, not the caller store', async () => {
+    const deviceStore = new InMemoryStore<StoreContext>();
+    const deviceContext: StoreContext = { userId: owner, auth: { type: 'solid', webId: owner, authorizedPodUrl: 'https://pod.test/' } };
+    const deviceService = new TaskService({ store: deviceStore, executeRuns: false, bindExecutionDevice: async () => true });
+    const app = setup({ resolveDeviceTaskCreation: async () => ({
+      service: deviceService, context: deviceContext,
+      binding: { assignedTo: 'urn:xpod:agent:pi', authBinding: {
+        id: 'task-auth-managed', kind: 'solid-client-credentials', webId: owner, clientId: 'agent-key', status: 'active', createdAt: 1,
+      } },
+    }) });
+    const response = await app.request('post', '/api/tasks', {
+      kind: 'interval', intervalSeconds: 3600, runner: 'pi:pi', deviceId: 'managed-device',
+      prompt: 'Summarize', workspace: 'https://pod.test/work/',
+    });
+    expect(response).toMatchObject({ status: 200, body: { task: { runner: 'pi:pi', deviceId: 'managed-device' } } });
+    expect(await deviceService.loadTask(response.body.task.id, deviceContext)).toMatchObject({ runner: 'pi:pi' });
+    expect(deviceStore.getStats().threads).toBe(1);
+    expect(app.store.getStats().threads).toBe(0);
+    expect((await app.request('get', '/api/tasks')).body.tasks).toHaveLength(0);
+  });
+  it('advertises scheduled creation from the scoped device catalogue without a separate caller grant', async () => {
+    const execution = { deviceId: 'approved-device', piWorkspace: 'https://pod.test/alice/',
+      continuesPi: true as const, acceptsManagedSchedules: true as const, executors: [] };
+    const app = setup({ listTaskExecutors: async () => execution, resolveDeviceTaskCreation: async () => undefined });
+    expect(await app.request('get', '/api/tasks')).toMatchObject({
+      status: 200, body: { execution, capabilities: { createAi: true } },
+    });
+  });
+  it('advertises ACP creation only with assignment support and a matching approved workspace', async () => {
+    const executor = { runner: 'acp:claude' as const, label: 'Claude Code', installed: true, probed: true,
+      availability: 'unverified' as const, authenticated: 'unknown' as const, verified: false as const, quota: null };
+    const execution = { deviceId: 'approved-device', acceptsTaskAssignments: true as const,
+      executors: [executor], workspaces: [{ runner: 'acp:claude' as const, workspace: 'https://pod.test/alice/work/' }] };
+    const app = setup({ listTaskExecutors: async () => execution, resolveDeviceTaskCreation: async () => undefined });
+    expect(await app.request('get', '/api/tasks')).toMatchObject({ status: 200, body: { capabilities: { createAi: true } } });
+    const unmatched = setup({ listTaskExecutors: async () => ({
+      ...execution, workspaces: [{ runner: 'acp:codex' as const, workspace: 'https://pod.test/alice/work/' }],
+    }), resolveDeviceTaskCreation: async () => undefined });
+    expect(await unmatched.request('get', '/api/tasks')).toMatchObject({ status: 200, body: { capabilities: { createAi: false } } });
+    const unassigned = setup({ listTaskExecutors: async () => ({
+      deviceId: execution.deviceId, executors: execution.executors,
+    }), resolveDeviceTaskCreation: async () => undefined });
+    expect(await unassigned.request('get', '/api/tasks')).toMatchObject({ status: 200, body: { capabilities: { createAi: false } } });
+  });
+  it('does not advertise scheduled creation without the device creation route', async () => {
+    const execution = { deviceId: 'approved-device', piWorkspace: 'https://pod.test/alice/',
+      continuesPi: true as const, acceptsManagedSchedules: true as const, executors: [] };
+    const app = setup({ listTaskExecutors: async () => execution });
+    expect(await app.request('get', '/api/tasks')).toMatchObject({ status: 200, body: { capabilities: { createAi: false } } });
+  });
+  it('does not treat an old caller grant as scheduled creation authority', async () => {
+    const app = setup({ listTaskExecutors: async () => undefined });
+    // A Task persisted by the prior grant-based lifecycle keeps its own binding,
+    // but that grant alone neither advertises nor admits a new scheduled Task.
+    await app.service.createTask({
+      prompt: 'Summarize', workspace: 'https://pod.test/work/', triggerKind: 'interval', intervalSeconds: 3600,
+      authBinding: { id: 'task-auth-legacy', kind: 'solid-client-credentials', webId: owner, clientId: 'agent-key', status: 'active', createdAt: 1 },
+    }, { userId: owner, auth: { type: 'solid', webId: owner } });
+    expect(await app.request('get', '/api/tasks')).toMatchObject({ status: 200, body: { capabilities: { createAi: false } } });
+    const createTask = vi.spyOn(app.service, 'createTask');
+    expect(await app.request('post', '/api/tasks', {
+      kind: 'interval', prompt: 'Summarize', workspace: 'https://pod.test/work/', intervalSeconds: 3600,
+    })).toMatchObject({ status: 400, body: { error: '请先为该任务绑定已验证的执行器' } });
+    expect(createTask).not.toHaveBeenCalled();
   });
   it('does not offer immediate one-shot creation or silently execute without a grant', async () => {
-    const app = setup({ resolveAgentBinding: async () => undefined });
+    const app = setup();
     expect((await app.request('get', '/api/tasks')).body.capabilities.createAi).toBe(false);
     expect((await app.request('post', '/api/tasks', { kind: 'once', prompt: 'Execute', workspace: 'https://pod.test/work/' })).status).toBe(400);
     expect((await app.request('post', '/api/tasks', { kind: 'cron', prompt: 'Execute', workspace: 'https://pod.test/work/', cron: '0 9 * * *' })).status).toBe(400);

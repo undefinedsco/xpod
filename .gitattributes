@@ -1,5 +1,7 @@
 # License materials are original bytes, including hash-addressed notices.
 packages/**/licenses/** -text
+/packages/xpod-api/notice-supplements/objects/** -text whitespace=-blank-at-eol
+/packages/xpod-api/notice-supplements/originals/** -text
 
 # Normal AFS producer tools must retain Git blob bytes across OS checkouts.
 /scripts/check-cli-publication.cjs text eol=lf

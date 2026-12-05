@@ -48,13 +48,29 @@ def write(root,entries):
         for name,data in entries.items():zip.writestr(name,data)
     return archive
 
-def linux_fixture(target='linux-x64'):
-    mac=fixture();entries={}
+def runtime_tar(files):
+    output=io.BytesIO()
+    with tarfile.open(fileobj=output,mode='w:gz') as archive:
+        for name,data in files.items():
+            member=tarfile.TarInfo(name);member.size=len(data)
+            archive.addfile(member,io.BytesIO(data))
+    return output.getvalue()
+
+def linux_fixture(target='linux-x64',archive_change=None):
+    entries={}
     archive='qlever-local-runtime-'+target+'.tar.gz'
-    entries[archive]=mac['qlever-local-runtime-darwin-arm64.tar.gz']
+    runtime={
+        'manifest.json':b'{}',
+        'bin/xpod_qlever_local_runtime':b'fixture helper bytes',
+        'lib/companion.so':b'fixture library bytes',
+    }
+    archived=runtime.copy()
+    if archive_change=='extra':archived['lib/extra.so']=b'unexpected library'
+    elif archive_change=='missing':del archived['lib/companion.so']
+    elif archive_change=='different':archived['lib/companion.so']=b'other library bytes'
+    entries[archive]=runtime_tar(archived)
     entries['original/manifest.json']=b'original runtime manifest fixture'
-    entries['physical/runtime/manifest.json']=b'{}'
-    entries['physical/runtime/bin/xpod_qlever_local_runtime']=b'fixture helper bytes'
+    entries.update({'physical/runtime/'+name:data for name,data in runtime.items()})
     physical_files=[dict(path=name.removeprefix('physical/runtime/'),bytes=len(data),sha256=hashlib.sha256(data).hexdigest())
                     for name,data in entries.items() if name.startswith('physical/runtime/')]
     physical=dict(target=target,ok=True,failure=None,releaseAccepted=False,
@@ -108,6 +124,16 @@ class CssNativeZipTest(unittest.TestCase):
                 self.assertEqual(result['format'],'linux-native-materials')
                 self.assertNotIn('acceptance',result)
                 self.assertEqual(result['producerReceipt']['path'],'native-build-materials.json')
+    def test_linux_producer_compares_all_archived_files_to_physical_receipt(self):
+        spec=importlib.util.spec_from_file_location('css_product',ROOT/'scripts/css-module-producer.py')
+        producer=importlib.util.module_from_spec(spec);spec.loader.exec_module(producer)
+        for change in ['extra','missing','different']:
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                root=Path(directory)
+                write(root,linux_fixture('linux-arm64',archive_change=change))
+                with self.assertRaisesRegex(ValueError,'observed physical runtime inventory'):
+                    producer.unpack_native(root,root/'runtime','linux-arm64')
+
     def test_linux_extra_target_source_and_missing_loader_rejected(self):
         for mutation in ['extra','target','source','loader','stage']:
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:

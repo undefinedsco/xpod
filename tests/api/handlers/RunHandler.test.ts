@@ -56,6 +56,191 @@ function createResponse(): {
   };
 }
 
+const LOCAL_RUN_ID = 'task/default/2026/11/26/runs.ttl#run_local';
+const REFERENCE = 'tool_recovery_0123456789abcdef0123456789abcdef';
+
+function localRun(overrides: Record<string, unknown> = {}) {
+  return {
+    id: LOCAL_RUN_ID,
+    thread: 'http://localhost/alice/.data/task/default/index.ttl#thread_1',
+    workspace: 'http://localhost/alice/work/',
+    status: RunStatus.WAITING_INPUT,
+    deliveryState: 'accepted',
+    executionDeviceId: 'device-1',
+    runner: 'pi:pi',
+    createdAt: 100,
+    updatedAt: 101,
+    ...overrides,
+  };
+}
+
+function toolRecoveryHandler(options: {
+  open?: (input: { runId: string; webId: string; podIri: string }) => Promise<unknown>;
+  list?: () => unknown;
+  decide?: () => unknown;
+}) {
+  const { server, routes } = createMockServer();
+  const list = vi.fn(options.list ?? (async () => [{ reference: REFERENCE, status: 'live' }]));
+  const decide = vi.fn(options.decide ?? (async () => 'delivered'));
+  const open = vi.fn(options.open ?? (async () => ({ run: localRun(), list, decide })));
+  // The route must never read the Pod with the browser DPoP context; a runStore that would fail
+  // loudly proves the tool-recovery path does not call it.
+  const runStore = {
+    loadRun: vi.fn(async () => { throw new Error('The browser DPoP context must not read the Pod'); }),
+    getPodBaseUrl: vi.fn(async () => { throw new Error('The browser DPoP context must not open the Pod'); }),
+  };
+  registerRunRoutes(server, {
+    runStore: runStore as never,
+    toolRecovery: { open } as never,
+  });
+  return { server, routes, open, list, decide, runStore };
+}
+
+function solidAuth(overrides: Record<string, unknown> = {}) {
+  return {
+    type: 'solid',
+    webId: 'http://localhost/alice/profile/card#me',
+    requestedPodUrl: 'http://localhost/alice/',
+    ...overrides,
+  } as any;
+}
+
+function podBoundRequest(url: string, auth: any = solidAuth()): AuthenticatedRequest {
+  const req = createRequest(url);
+  req.auth = auth;
+  return req;
+}
+
+function bodyRequest(url: string, body: unknown, auth: any = solidAuth()): AuthenticatedRequest {
+  const req = podBoundRequest(url, auth);
+  req.push(JSON.stringify(body));
+  req.push(null);
+  return req;
+}
+
+describe('RunHandler tool recovery', () => {
+  it('opens the exact owner/Pod selection and lists only opaque references of an accepted local pi Run', async () => {
+    const { routes, open, list, decide, runStore } = toolRecoveryHandler({});
+    const { response, body } = createResponse();
+    await routes['GET /v1/runs/:runId/tool-recovery'].handler(
+      podBoundRequest(`/v1/runs/${encodeURIComponent(LOCAL_RUN_ID)}/tool-recovery`),
+      response,
+      { runId: encodeURIComponent(LOCAL_RUN_ID) },
+    );
+    expect(response.statusCode).toBe(200);
+    expect(body()).toEqual({ recoveries: [{ reference: REFERENCE, status: 'live' }] });
+    // The browser DPoP credential only names the principal and the selected Pod. The device entry
+    // resolves the enrolled scope and reads the Run with its own authorized context.
+    expect(open).toHaveBeenCalledWith({
+      runId: LOCAL_RUN_ID,
+      webId: 'http://localhost/alice/profile/card#me',
+      podIri: 'http://localhost/alice/',
+    });
+    expect(runStore.getPodBaseUrl).not.toHaveBeenCalled();
+    expect(runStore.loadRun).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledWith();
+    expect(decide).not.toHaveBeenCalled();
+    expect(response.headers['Cache-Control']).toBe('no-store');
+  });
+
+  it('refuses gateway keys, internal invocations and an unselected Pod without opening the device', async () => {
+    const refused = [
+      solidAuth({ viaGatewayApiKey: true, gatewayKeyId: 'key' }),
+      solidAuth({ internalInvocation: true }),
+      solidAuth({ requestedPodUrl: undefined }),
+      { type: 'node', nodeId: 'node' },
+    ];
+    for (const auth of refused) {
+      const { routes, open, list, decide, runStore } = toolRecoveryHandler({});
+      const { response, body } = createResponse();
+      await routes['GET /v1/runs/:runId/tool-recovery'].handler(
+        podBoundRequest(`/v1/runs/${encodeURIComponent(LOCAL_RUN_ID)}/tool-recovery`, auth),
+        response,
+        { runId: encodeURIComponent(LOCAL_RUN_ID) },
+      );
+      expect(response.statusCode).toBe(403);
+      expect(body()).toEqual({ error: expect.any(String) });
+      expect(open).not.toHaveBeenCalled();
+      expect(list).not.toHaveBeenCalled();
+      expect(decide).not.toHaveBeenCalled();
+      expect(runStore.getPodBaseUrl).not.toHaveBeenCalled();
+      expect(runStore.loadRun).not.toHaveBeenCalled();
+    }
+  });
+
+  it('answers 404 when no enrolled device binding covers the owner, Pod and Run', async () => {
+    const { routes, open, list, decide } = toolRecoveryHandler({ open: async () => undefined });
+    const { response, body } = createResponse();
+    await routes['GET /v1/runs/:runId/tool-recovery'].handler(
+      podBoundRequest(`/v1/runs/${encodeURIComponent(LOCAL_RUN_ID)}/tool-recovery`),
+      response,
+      { runId: encodeURIComponent(LOCAL_RUN_ID) },
+    );
+    expect(response.statusCode).toBe(404);
+    expect(body()).toEqual({ error: 'No local tool recovery is available for this Run' });
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(list).not.toHaveBeenCalled();
+    expect(decide).not.toHaveBeenCalled();
+  });
+
+  it('decides only a bounded reference with confirm, retry or abandon and rejects native ids before opening', async () => {
+    const { routes, open, decide } = toolRecoveryHandler({});
+    const { response, body } = createResponse();
+    await routes['POST /v1/runs/:runId/tool-recovery'].handler(
+      bodyRequest(`/v1/runs/${encodeURIComponent(LOCAL_RUN_ID)}/tool-recovery`, {
+        reference: REFERENCE, action: 'retry', note: 'safe to run again',
+      }),
+      response,
+      { runId: encodeURIComponent(LOCAL_RUN_ID) },
+    );
+    expect(response.statusCode).toBe(200);
+    expect(body()).toEqual({ status: 'delivered' });
+    expect(open).toHaveBeenCalledWith({
+      runId: LOCAL_RUN_ID,
+      webId: 'http://localhost/alice/profile/card#me',
+      podIri: 'http://localhost/alice/',
+    });
+    expect(decide).toHaveBeenCalledWith(REFERENCE, { action: 'retry', note: 'safe to run again' });
+
+    for (const invalid of [
+      { reference: REFERENCE, action: 'retry', taskId: '42' },
+      { reference: REFERENCE, action: 'retry', runId: LOCAL_RUN_ID },
+      { reference: 'task/secret', action: 'retry' },
+      { reference: REFERENCE, action: 'execute' },
+      { reference: REFERENCE, action: 'retry', note: 'x'.repeat(1025) },
+    ]) {
+      open.mockClear();
+      decide.mockClear();
+      const rejected = createResponse();
+      await routes['POST /v1/runs/:runId/tool-recovery'].handler(
+        bodyRequest(`/v1/runs/${encodeURIComponent(LOCAL_RUN_ID)}/tool-recovery`, invalid),
+        rejected.response,
+        { runId: encodeURIComponent(LOCAL_RUN_ID) },
+      );
+      expect(rejected.response.statusCode).toBe(400);
+      // The first route write is validated before any device read or signal.
+      expect(open).not.toHaveBeenCalled();
+      expect(decide).not.toHaveBeenCalled();
+    }
+  });
+
+  it('reports closed and stale decisions as a conflict without claiming a new effect', async () => {
+    for (const status of ['closed', 'stale'] as const) {
+      const { routes } = toolRecoveryHandler({ decide: async () => status });
+      const { response, body } = createResponse();
+      await routes['POST /v1/runs/:runId/tool-recovery'].handler(
+        bodyRequest(`/v1/runs/${encodeURIComponent(LOCAL_RUN_ID)}/tool-recovery`, {
+          reference: REFERENCE, action: 'abandon',
+        }),
+        response,
+        { runId: encodeURIComponent(LOCAL_RUN_ID) },
+      );
+      expect(response.statusCode).toBe(409);
+      expect(body()).toEqual({ status });
+    }
+  });
+});
+
 describe('RunHandler', () => {
   it('lists Runs with URI filters from RunStore', async () => {
     const { server, routes } = createMockServer();

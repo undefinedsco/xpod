@@ -18,14 +18,6 @@ interface RecordedRequest {
   body: string;
 }
 
-function makeJwt(payload: Record<string, unknown>): string {
-  return [
-    Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url'),
-    Buffer.from(JSON.stringify(payload)).toString('base64url'),
-    'sig',
-  ].join('.');
-}
-
 function requiredAttempt(result: ConnectBeginResult) {
   expect(result.attemptId).toBeTruthy();
   expect(result.state).toBeTruthy();
@@ -77,42 +69,23 @@ function registryFromProductionProfiles(): OAuthIntegrationRegistry {
 }
 
 describe('production provider authorization profiles', () => {
-  it('registers browser authorization separately while sharing the trusted public client', () => {
-    const integrations = createBrowserOAuthIntegrations();
-    const registry = OAuthIntegrationRegistry.fromServerConfig({
-      integrations: [...createProviderOAuthIntegrations(), ...integrations],
-    });
-    const browser = registry.require('openai', 'official-subscription', 'authorizationCodeOAuth');
-    const device = registry.require('openai', 'official-subscription');
-    expect(browser.clientId).toBe(device.clientId);
-    expect(browser.protocol.authorization).toMatchObject({
-      endpoint: 'https://auth.openai.com/oauth/authorize',
-      redirectUris: ['http://localhost:1455/auth/callback', 'http://localhost:1457/auth/callback'],
-      scopes: ['openid', 'profile', 'email', 'offline_access'],
-    });
-    expect(browser.protocol.refresh).toEqual(device.protocol.refresh);
+  it('registers no OpenAI authorization for the public CLI identity this build may not present', () => {
+    // The only OpenAI entry the declaration names is another product's public
+    // client, and it carries no approved registration or granted inference
+    // scope. Registering it - even as a disabled button - would mean the build
+    // still knew how to borrow that identity.
+    const integrations = [...createProviderOAuthIntegrations(), ...createBrowserOAuthIntegrations()];
+    const registry = OAuthIntegrationRegistry.fromServerConfig({ integrations });
+    expect(integrations.some((integration) => integration.provider === 'openai')).toBe(false);
+    expect(() => registry.require('openai', 'official-subscription')).toThrow('auth_not_available');
+    expect(() => registry.require('openai', 'official-subscription', 'authorizationCodeOAuth')).toThrow('auth_not_available');
+    expect(registry.require('kimi', 'subscription-key')).toMatchObject({ mode: 'deviceCodeOAuth' });
     expect(() => registry.require('kimi', 'subscription-key', 'authorizationCodeOAuth')).toThrow('auth_not_available');
-    browser.protocol.authorization.redirectUris.push('http://localhost:9999/auth/callback');
-    expect(createBrowserOAuthIntegrations()[0].protocol.authorization.redirectUris).toHaveLength(2);
   });
 
   it('are accepted by the generic OAuth integration registry with provider/offering identity', () => {
     const registry = registryFromProductionProfiles();
 
-    expect(registry.require('openai', 'official-subscription')).toMatchObject({
-      provider: 'openai',
-      offeringId: 'official-subscription',
-      mode: 'deviceCodeOAuth',
-      integrationId: 'openai-codex-public',
-      issuedBy: 'openai/codex',
-      clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
-      accountLabel: 'OpenAI Subscription',
-      protocol: expect.objectContaining({
-        id: 'device-code-json-authorization-code-pkce',
-        poll: expect.objectContaining({ pendingHttpStatuses: [403, 404] }),
-        accountIdClaim: ['https://api.openai.com/auth', 'chatgpt_account_id'],
-      }),
-    });
     expect(registry.require('kimi', 'subscription-key')).toMatchObject({
       provider: 'kimi',
       offeringId: 'subscription-key',
@@ -123,96 +96,14 @@ describe('production provider authorization profiles', () => {
       accountLabel: 'Kimi Subscription',
       protocol: expect.objectContaining({ id: 'oauth-device-code-form' }),
     });
+    // The production profile set no longer contains an OpenAI device integration;
+    // the public Codex client id is not Xpod's registration.
+    expect(() => registry.require('openai', 'official-subscription')).toThrow('auth_not_available');
   });
 
-  it('drives the OpenAI Codex device-auth-code-PKCE flow through the generic engine fixture', async () => {
+  it('refuses to start the legacy OpenAI CLI device flow at the integration registry', () => {
     const registry = registryFromProductionProfiles();
-    const integration = registry.require('openai', 'official-subscription');
-    const requests: RecordedRequest[] = [];
-    const idToken = makeJwt({
-      sub: 'chatgpt-user-123',
-      'https://api.openai.com/auth': { chatgpt_account_id: 'acct-openai-123' },
-    });
-    let now = new Date('2026-09-08T00:00:00.000Z');
-    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
-      requests.push({ url, method: init?.method, headers: requestHeaders(init), body: requestBodyText(init) });
-      if (url.endsWith('/api/accounts/deviceauth/usercode')) {
-        return Response.json({
-          device_auth_id: 'device-auth-123',
-          user_code: 'CODE-12345',
-          interval: '0',
-        });
-      }
-      if (url.endsWith('/api/accounts/deviceauth/token')) {
-        expect(requests.at(-1)?.body).toBe(JSON.stringify({
-          device_auth_id: 'device-auth-123',
-          user_code: 'CODE-12345',
-        }));
-        return Response.json({
-          authorization_code: 'auth-code-123',
-          code_challenge: 'server-challenge',
-          code_verifier: 'server-verifier',
-        });
-      }
-      if (url.endsWith('/oauth/token')) {
-        const params = new URLSearchParams(requestBodyText(init));
-        expect(params.get('grant_type')).toBe('authorization_code');
-        expect(params.get('code')).toBe('auth-code-123');
-        expect(params.get('redirect_uri')).toBe('https://auth.openai.com/deviceauth/callback');
-        expect(params.get('client_id')).toBe('app_EMoamEEZ73f0CkXaXp7hrann');
-        expect(params.get('code_verifier')).toBe('server-verifier');
-        return Response.json({
-          access_token: 'openai-access',
-          refresh_token: 'openai-refresh',
-          id_token: idToken,
-          expires_in: 3600,
-        });
-      }
-      return Response.json({ error: 'unexpected_url' }, { status: 500 });
-    }) as unknown as typeof fetch;
-    const adapter = makeAdapter(integration, fetchMock);
-
-    const begun = await adapter.begin({
-      webId: WEB_ID,
-      deployment: 'local',
-      provider: 'openai',
-      offeringId: 'official-subscription',
-      authorizationMethodId: 'device-code',
-      requestedMode: 'deviceCodeOAuth',
-    });
-    expect(begun).toMatchObject({
-      mode: 'deviceCodeOAuth',
-      status: 'pending',
-      provider: 'openai',
-      offeringId: 'official-subscription',
-      userCode: 'CODE-12345',
-      verificationUri: 'https://auth.openai.com/codex/device',
-      verificationUriComplete: 'https://auth.openai.com/codex/device',
-      intervalSeconds: 0,
-    });
-    expect(requests[0]).toMatchObject({
-      url: 'https://auth.openai.com/api/accounts/deviceauth/usercode',
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ client_id: 'app_EMoamEEZ73f0CkXaXp7hrann' }),
-    });
-
-    const completed = await adapter.pollDevice({
-      webId: WEB_ID,
-      deployment: 'local',
-      provider: 'openai',
-      offeringId: 'official-subscription',
-      ...requiredAttempt(begun),
-    });
-    expect(completed.oauthCredential).toMatchObject({
-      accessToken: 'openai-access',
-      refreshToken: 'openai-refresh',
-      idToken,
-      accountSubject: 'chatgpt-user-123',
-      accountLabel: 'OpenAI Subscription',
-      accountId: 'acct-openai-123',
-      offeringId: 'official-subscription',
-    });
+    expect(() => registry.require('openai', 'official-subscription')).toThrow('auth_not_available');
   });
 
   it('drives the Kimi public device-code-token flow through the generic engine fixture', async () => {

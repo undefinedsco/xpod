@@ -1,3 +1,6 @@
+import { PI_DURABLE_PRODUCT_WORKFLOW } from '../../pi-durable/product-contract';
+import { collectPiDurableSourceInputs } from './pi-durable-source-inputs';
+import { piDurableRegistrySourceReadback } from './legal-registry-originals';
 import {assertLegalOriginalCustody} from './legal-original-custody';
 import {assertCollectedPublicationCustody} from './artifact-collector';
 import {assertDerivedSourceCurrent} from './source-context';
@@ -251,6 +254,16 @@ function inspectCollectedModuleSource(context: CollectedAdmissionContext): any {
   const material = publicationMaterialView(context.collectedArtifact);
   if (!artifact || !source || !material || typeof context.collectedArtifact !== 'object' || typeof context.derivedSource !== 'object') return {
     status: 'pending', reason: 'Controlled module producer and immutable Git source required' };
+  if (material.producer.workflowPath === PI_DURABLE_PRODUCT_WORKFLOW) {
+    const readback = piDurableRegistrySourceReadback({ artifact: context.collectedArtifact, source: context.derivedSource });
+    if (readback) return { status: 'verified', sourceQualified: true,
+      reason: 'Tracked Pi Durable sources and complete locked registry input bytes verified', inputs: readback };
+    assertDerivedSourceCurrent(context.derivedSource);
+    assertCollectedPublicationCustody(context.collectedArtifact);
+    const { registryOriginals, ...inputs } = collectPiDurableSourceInputs(artifact, source);
+    return { status: 'pending', reason: 'Complete Pi Durable registry source original observation required',
+      inputs, registryOriginalCount: registryOriginals.length };
+  }
   const artifactKey = context.collectedArtifact as object, sourceKey = context.derivedSource as object;
   const cache = collectedSourceReports.get(artifactKey), cached = cache?.get(sourceKey);
   if (cached) return cached;
@@ -358,7 +371,7 @@ export function verifyCollectedPublicationAdmission(gate: Gate, input: Collected
   };
   if (gate === 'legal' && identity.target !== undefined) {
     const sourceReport = inspectCollectedModuleSource(context);
-    if (sourceReport.status === 'verified') context.legalSourceMaterials = sourceReport.materials;
+    if (sourceReport.status === 'verified' && sourceReport.materials) context.legalSourceMaterials = sourceReport.materials;
   }
   const legalBinding=publicationLegalMaterials(input.artifact,input.derivedSource);
   context.legalOriginals=context.legalOriginals??legalBinding?.originals;

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { PlatformGatewayCredentialStore, platformGatewayConfiguration, registerPlatformGatewayProvider } from '../../../src/api/ai-gateway/credentials/PlatformGatewayCredentialStore';
 import { createDefaultProviderRegistry } from '../../../src/api/ai-gateway/providers/ProviderRegistry';
 import { ProviderRuntimeRegistry } from '../../../src/api/ai-gateway/providers/ProviderRuntimeRegistry';
+import { PiCompatibleChatRuntimeAdapter } from '../../../src/api/ai-gateway/providers/PiCompatibleChatRuntimeAdapter';
 import { ProviderHttpTransport } from '../../../src/api/service/provider-http-transport';
 import { ModelRouter } from '../../../src/api/ai-gateway/routing/ModelRouter';
 import { InMemorySessionAffinityStore } from '../../../src/api/ai-gateway/routing/InMemorySessionAffinityStore';
@@ -38,8 +39,9 @@ function setup(personal: GatewayCredentialStore = { listCredentials: async() => 
   registerPlatformGatewayProvider(registry, config);
   const store = new PlatformGatewayCredentialStore({ config, personal, transport, now: () => clock });
   const router = new ModelRouter({ registry, affinityStore: new InMemorySessionAffinityStore({ secret: '0123456789abcdef0123456789abcdef' }), credentials: store.listCredentials.bind(store) });
-  const service = new AiGatewayService({ deployment: 'cloud', registry, router, credentials: store, runtimes: new ProviderRuntimeRegistry({ registry, transport }), vault: { open: vi.fn(), seal: vi.fn(), rewrap: vi.fn() } });
-  return { store, service, registry, calls, advance: () => { clock += 61_000; }, fail: () => { failure = true; }, empty: () => { empty = true; } };
+  const runtimes = new ProviderRuntimeRegistry({ registry, transport });
+  const service = new AiGatewayService({ deployment: 'cloud', registry, router, credentials: store, runtimes, vault: { open: vi.fn(), seal: vi.fn(), rewrap: vi.fn() } });
+  return { store, service, registry, runtimes, calls, advance: () => { clock += 61_000; }, fail: () => { failure = true; }, empty: () => { empty = true; } };
 }
 
 describe('platform Gateway capacity', () => {
@@ -52,6 +54,7 @@ describe('platform Gateway capacity', () => {
 
   it('gives a new user discovered models and Chat through the same generic runtime without leaking service secrets', async() => {
     const fixture = setup();
+    expect(fixture.runtimes.get(config.provider)).toBeInstanceOf(PiCompatibleChatRuntimeAdapter);
     const models = await fixture.service.listModels(auth);
     expect(models.map((model) => model.id)).toEqual(['linx-lite', 'linx-pro']);
     expect(JSON.stringify(models)).not.toContain(config.apiKey);

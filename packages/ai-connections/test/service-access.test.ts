@@ -83,7 +83,7 @@ describe('parseAiConnectionsServiceAccess', () => {
       access: { read: true, append: true, write: true },
     }))
 
-    expect(resources).toHaveLength(24)
+    expect(resources).toHaveLength(25)
     expect(parseAiConnectionsServiceAccess(descriptor({ resources }), CURRENT_POD_URL)
       .resources.map((resource) => resource.id)).toEqual(resources.map((resource) => resource.id))
   })

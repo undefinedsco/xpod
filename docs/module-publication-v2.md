@@ -35,12 +35,12 @@
    - 许可：生成 SBOM（CycloneDX）与 NOTICE；许可证不在允许清单内时阻断。
    - 体积：包大小超过该模块的预算时阻断，预算写在模块目录声明里。
 3. **安装验收**（发布前，阻断）：在干净目录用随包 Bun 和 Node 分别安装该 tarball，经 `ModuleStore` 激活并真实启动模块，探测就绪；CLI 额外跑 `xpod --help` 与 `xpod module list`。
-4. **发布**：`npm publish --provenance --tag next`。provenance 由 GitHub Actions OIDC 签发，把包绑定到仓库、工作流文件、提交和运行编号，可用 `npm audit signatures` 校验。
-   - 发布形态：npm 对上万个文件的上传返回 503（2026-12-02 API darwin-arm64 两次实测，34,344 个文件）。包检查之后，`payload-pack.ts` 把除 `package.json` 外的全部文件放进一个不压缩的内层 `payload.tar`，`xpodModule.payload` 记录其路径、大小与 sha256；文件字节与权限不变。`ModuleStore` 安装时先核对并展开内层包（路径、成员类型与数量上限与外层相同，不得覆盖 `package.json`），再按原清单逐文件校验。安装验收与发布后验收都针对这个形态，因此模块首发前须先发布支持它的 CLI（`0.1.0-preview.3` 起）。
+4. **发布**：`npm publish --provenance --tag next`。provenance 由 GitHub Actions OIDC 签发，把包绑定到仓库、工作流文件、提交和运行编号，可用 `npm audit signatures` 校验。上传命令失败时，限时回读同一版本。只有注册表完整性摘要与本地包一致时才进入后续验签。版本缺失、摘要冲突或回读超时会停止本次发布。
+   - 发布形态：npm 对上万个文件的上传返回 503（2026-12-02 API darwin-arm64 两次实测，34,344 个文件）。大文件清单模块通过包检查后，`payload-pack.ts` 把除 `package.json` 外的全部文件放进一个不压缩的内层 `payload.tar`，`xpodModule.payload` 记录其路径、大小与 sha256；文件字节与权限不变。`ModuleStore` 安装时先核对并展开内层包（路径、成员类型与数量上限与外层相同，不得覆盖 `package.json`），再按原清单逐文件校验。安装验收与发布后验收都针对这个形态，因此使用内层包形态的模块首发前须先发布支持它的 CLI（`0.1.0-preview.3` 起）。Pi Durable 的小型归档直接保留逐文件清单。
 5. **发布后验收**（阻断提升）：从 registry 重新下载，核对 SRI 与 provenance 指向本次运行，再按第 3 步装一遍。
 6. **提升**：通过后把 dist-tag 改为 `latest`，打 `<模块>-v<版本>` Git tag。失败时停在 `next`，`latest` 不变。
 
-同一模块的四个平台包共用一个版本，全部通过才提升。
+同一模块的四个平台包共用一个版本，全部通过才提升。Pi Durable 发布前校验四个目标的包名及版本；注册表验签后，每个原生 runner 分别用 Bun、Node 经 ModuleStore 从注册表按精确版本安装并执行一次真实 Pi 回合。
 
 ## 4 源码与许可材料
 
@@ -61,7 +61,7 @@
 
 ## 6 版本与兼容
 
-- 模块独立版本，tag 为 `cli-v`、`api-v`、`css-v`、`afs-v`（沿用 `docs/module-distribution.md`）。
+- 模块独立版本，tag 为 `cli-v`、`api-v`、`css-v`、`afs-v`、`pi-durable-v`（沿用 `docs/module-distribution.md`）。
 - 兼容关系由 `cliApiVersion` 与模块目录声明表达；`ModuleStore` 拒绝不兼容版本，不静默降级。
 - 桌面按需下载时锁定确切版本，首次安装后复用，更新只通过显式安装。
 
@@ -71,10 +71,12 @@
 |---|---|---|
 | S1 | 包检查与安装验收脚本独立成可单独运行的命令（复用现有平台检查与 consumer 脚本） | 无 |
 | S2 | 新发布工作流（构建 → 检查 → 验收 → `--provenance` 发布到 `next` → 回读验收 → 提升），先用 CLI/client 跑通 | S1 |
-| S3 | API 瘦身：剔除其他平台原生文件并移出源码归档；[#254](https://github.com/undefinedsco/xpod/pull/254) 移除 API 包内的 Claude Code ACP 和 Codex ACP，未安装时给出明确提示，调用方可显式指定 `argv` | ACP 按需下载由独立主线交付 |
-| S4 | API、CSS、AFS 接入新工作流，四平台首发到 `next`，验收后提升。API 已接入；[基线检查](https://github.com/undefinedsco/xpod/actions/runs/46278016883) 解包为 darwin-arm64 398.8、darwin-x64 406.4、linux-arm64 413.7、linux-x64 422.7 MiB，均超过 360 MiB 且被 Claude Agent SDK 许可校验拒绝。移出 ACP 后在合入提交运行四平台 `api/check`，以该运行的报告为准 | S2、S3 |
+| S3 | API 瘦身：剔除其他平台原生文件并移出源码归档；[#254](https://github.com/undefinedsco/xpod/pull/254) 移除 API 包内的 Claude Code ACP 和 Codex ACP，未安装时给出明确提示，调用方可显式指定 `argv` | ACP 按需安装由独立执行器主线交付 |
+| S4 | API、CSS、AFS 接入新工作流，四平台首发到 `next`，验收后提升。API 已接入；[移出 ACP 前的基线](https://github.com/undefinedsco/xpod/actions/runs/46278016883) 为 darwin-arm64 398.8、darwin-x64 406.4、linux-arm64 413.7、linux-x64 422.7 MiB。PR #254 的合入提交 `0fde7c400` 在四个平台通过 `api/check`。解包大小依次为 darwin-arm64 260.20、darwin-x64 260.17、linux-arm64 260.05、linux-x64 260.00 MiB，均低于 360 MiB。 [原始报告](https://github.com/undefinedsco/xpod/actions/runs/46695743286)。Pi 私有预览已在四个目标检查 API 包并用同源 CLI 验证启动。[`staging` 的 API 发布运行](https://github.com/undefinedsco/xpod/actions/runs/46812562362) 中，四平台包检查和 Bun/Node 安装通过，解包为 darwin-arm64 259.90、darwin-x64 259.87、linux-arm64 259.75、linux-x64 259.70 MiB。npm 在首个 darwin-arm64 包返回 E503，注册表回读和提升待完成。补件纳入候选后的四平台 `api/check` 尚待实跑 | S2、S3 |
 | S5 | 桌面去掉 API 预置，改为首次使用时经 `ModuleStore` 下载；RC 与 stable 的桌面构建删去 API 构建步骤 | S4 |
 | S6 | 删除旧独立发布工作流与只服务模块发布的准入代码 | S4 稳定运行后 |
+
+Pi Durable 使用 `module=pi-durable` 和显式 `version`。四个目标各自构建同一 staging 提交，保留候选原始包；安装包附带 NOTICE、许可证全文和 CycloneDX SBOM，解包预算为 8 MiB。`mode=check` 在发布前双运行时验收后停止。`mode=publish` 在同一验收通过后发布到 `next`，只有注册表回读、签名和四平台双运行时复验通过，且显式选择 `promote`，才提升 `latest`。
 
 ## 8 验收
 

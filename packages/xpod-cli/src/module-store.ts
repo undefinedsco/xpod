@@ -6,8 +6,12 @@ import path from 'node:path';
 import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { t as listTar, x as extractTar } from 'tar';
 import { CliCommandError } from './lib/output';
-import { MODULE_API_VERSION, MODULE_PAYLOAD_PATH, moduleDefinition, modulePackageName, moduleTarget, type ModuleId } from './module-catalog';
-import { createModuleInstallDiagnostics, type ModuleInstallDiagnosticObserver } from './module-install-diagnostics';
+import {
+  MODULE_API_VERSION, MODULE_PAYLOAD_PATH, MODULE_VERSION_PATTERN as VERSION, moduleDefinition, modulePackageName, moduleTarget,
+  type ModuleId,
+} from './module-catalog';
+import { createModuleInstallDiagnostics, type ModuleInstallDiagnosticObserver,
+  type ModuleInstallDiagnostics } from './module-install-diagnostics';
 import { checkInventoryFiles } from './module-inventory-workers';
 import { withModuleOwnedLock } from './module-owned-lock';
 
@@ -16,7 +20,6 @@ const REGISTRY = 'https://registry.npmjs.org';
 const SEED_INTEGRITY_PREFIX = 'seed-package-sha256-';
 /** Fixed global file-copy fanout for seed staging. Not user-configurable. */
 const SEED_COPY_CONCURRENCY = 8;
-const VERSION = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?$/;
 const safePath = (name: unknown): name is string => typeof name === 'string' && name.length > 0 && !name.includes('\\') && !path.isAbsolute(name)
   && name.split('/').every(part => part && part !== '.' && part !== '..');
 const error = (code: string, message: string) => new CliCommandError(code, message);
@@ -193,79 +196,112 @@ export class ModuleStore {
     const lockFinished = diagnostics.start('lock-acquire');
     try { return await this.withLock(definition.id, async () => {
       lockFinished('completed');
-      const packageName = modulePackageName(definition.id, this.platform, this.arch)!;
-      const metadata = await diagnostics.run('metadata', async () => {
-        const response = await this.request(`${REGISTRY}/${encodeURIComponent(packageName)}/${version}`, { signal: AbortSignal.timeout(30_000), redirect: 'error' });
-        if (!response.ok) throw error('module_unavailable', `Module ${definition.id} is unavailable (${response.status}).`);
-        const metadata = await response.json() as { name: string; version: string; dist: { integrity: string; tarball: string } };
-        if (metadata.name !== packageName || !VERSION.test(metadata.version) || (version !== 'latest' && metadata.version !== version)
-          || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(metadata.dist?.integrity || '')) throw error('module_metadata_invalid', 'Module registry identity or integrity is invalid.');
-        const url = new URL(metadata.dist.tarball);
-        if (url.origin !== REGISTRY || url.username || url.password) throw error('module_origin_invalid', 'Module download must come from the npm registry.');
-        return metadata;
-      });
-      const url = new URL(metadata.dist.tarball);
-      const parent = path.join(this.root, definition.id, `${this.platform}-${this.arch}`); await mkdir(parent, { recursive: true, mode: 0o700 });
-      const stage = await mkdtemp(path.join(parent, '.install-'));
-      let primaryError: unknown;
-      let failed = false;
-      try {
-        const tarball = path.join(stage, 'module.tgz');
-        await diagnostics.run('archive-download-hash', async () => {
-          const archive = await this.request(url, { signal: AbortSignal.timeout(120_000), redirect: 'error' });
-          if (!archive.ok || !archive.body) throw error('module_download_failed', 'Module archive download failed.');
-          const handle = await open(tarball, 'wx', 0o600);
-          const hasher = createHash('sha512'); let size = 0;
-          try {
-            for await (const chunk of archive.body as unknown as AsyncIterable<Uint8Array>) {
-              size += chunk.length; if (size > 512 * 1024 * 1024) throw error('module_archive_too_large', 'Module archive exceeds the supported size.');
-              hasher.update(chunk); await handle.writeFile(chunk);
-            }
-          } finally { await handle.close(); }
-          const digest = hasher.digest(); const expected = Buffer.from(metadata.dist.integrity.slice(7), 'base64');
-          if (expected.length !== digest.length || !timingSafeEqual(digest, expected)) throw error('module_integrity_failed', 'Module archive integrity check failed.');
-        });
-        await diagnostics.run('archive-scan', async () => {
-          if (!await archiveMembersSafe(tarball, name => name.split('/')[0] === 'package')) throw error('module_archive_invalid', 'Module archive has unsafe or unsupported members.');
-        });
-        // Installation precedes service startup. The public synchronous extractor
-        // uses bounded reads and closes every write before returning or throwing.
-        await diagnostics.run('archive-extract', () => extractTar({ file: tarball, cwd: stage, strict: true, noChmod: false, noMtime: true, sync: true }));
-        await rm(tarball);
-        await diagnostics.run('payload-extract', () => expandPayload(path.join(stage, 'package')));
-        const row = await diagnostics.run('manifest-modes', async () => {
-          const source = await readFile(path.join(stage, 'package/package.json'));
-          const row: InstalledModule = { id: definition.id, package: packageName, version: metadata.version, integrity: metadata.dist.integrity,
-            platform: this.platform, arch: this.arch, manifestSha256: createHash('sha256').update(source).digest('hex') };
-          // Normalize only declared file modes; never execute an installation script.
-          const manifest: ModuleManifest = JSON.parse(source.toString()).xpodModule;
-          if (Array.isArray(manifest?.files)) for (const file of manifest.files) {
-            if (!file || !safePath(file.path) || ![0o644, 0o755].includes(file.mode)) throw error('module_inventory_invalid', 'Module file permissions are invalid.');
-            await chmod(path.join(stage, 'package', file.path), file.mode);
-          }
-          return row;
-        });
-        await this.verify(stage, row, diagnostics);
-        const destination = this.directory(row);
-        let destinationNeedsPublish = false;
-        try { await lstat(destination); await this.verify(destination, row, diagnostics); }
-        catch (cause) { if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause; destinationNeedsPublish = true; }
-        await diagnostics.run('publish', async () => {
-          if (destinationNeedsPublish) await rename(stage, destination);
-          const pending = `${this.pointer(definition.id)}.tmp`; await writeFile(pending, JSON.stringify(row), { mode: 0o600 }); await rename(pending, this.pointer(definition.id));
-        });
-        return row;
-      } catch (cause) {
-        failed = true; primaryError = cause; throw cause;
-      } finally {
-        try { await diagnostics.run('cleanup', () => rm(stage, { recursive: true, force: true })); }
-        catch (cleanupError) {
-          if (failed) throw new AggregateError([primaryError, cleanupError],
-            `Module installation failed (${primaryError instanceof Error ? primaryError.message : String(primaryError)}); staging cleanup failed (${String(cleanupError)})`);
-          throw cleanupError;
-        }
-      }
+      return this.installLocked(definition, version, diagnostics);
     }); } catch (cause) { lockFinished('failed'); throw cause; }
+  }
+  /**
+   * Install ONLY when the owned root has no verified current record, with the
+   * absence check and the installation under ONE already-held lifecycle lock.
+   *
+   * The explicit CLI `install` above remains an unconditional replacement. This
+   * entry exists for authorized first use: two callers that both observed absence
+   * cannot both download. The first commits inside the lock; the second either
+   * verifies the committed record (created=false, zero requests) or, if it
+   * overlaps the zero-wait lock, reports `module_busy` exactly like every other
+   * concurrent lifecycle operation. A corrupt current record still fails closed
+   * through the shared verifier and is never replaced.
+   */
+  public async installIfAbsent(id: string, version = 'latest', onDiagnostic?: ModuleInstallDiagnosticObserver): Promise<{ installed: InstalledModule; created: boolean }> {
+    const diagnostics = createModuleInstallDiagnostics(onDiagnostic);
+    const definition = this.definition(id);
+    if (version !== 'latest' && !VERSION.test(version)) throw error('module_version_invalid', 'Use an exact module version or latest.');
+    const lockFinished = diagnostics.start('lock-acquire');
+    try { return await this.withLock(definition.id, async () => {
+      lockFinished('completed');
+      const existing = await this.verifiedCurrent(definition.id);
+      if (existing) return { installed: existing.row, created: false };
+      return { installed: await this.installLocked(definition, version, diagnostics), created: true };
+    }); } catch (cause) { lockFinished('failed'); throw cause; }
+  }
+  /** The canonical install body; the caller already holds the module lock. */
+  private async installLocked(definition: NonNullable<ReturnType<typeof moduleDefinition>>, version: string,
+    diagnostics: ModuleInstallDiagnostics): Promise<InstalledModule> {
+    const packageName = modulePackageName(definition.id, this.platform, this.arch)!;
+    const metadata = await diagnostics.run('metadata', async () => {
+      const response = await this.request(`${REGISTRY}/${encodeURIComponent(packageName)}/${version}`, { signal: AbortSignal.timeout(30_000), redirect: 'error' });
+      if (!response.ok) throw error('module_unavailable', `Module ${definition.id} is unavailable (${response.status}).`);
+      const metadata = await response.json() as { name: string; version: string; dist: { integrity: string; tarball: string } };
+      if (metadata.name !== packageName || !VERSION.test(metadata.version) || (version !== 'latest' && metadata.version !== version)
+        || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(metadata.dist?.integrity || '')) throw error('module_metadata_invalid', 'Module registry identity or integrity is invalid.');
+      const url = new URL(metadata.dist.tarball);
+      if (url.origin !== REGISTRY || url.username || url.password) throw error('module_origin_invalid', 'Module download must come from the npm registry.');
+      return metadata;
+    });
+    const url = new URL(metadata.dist.tarball);
+    const parent = path.join(this.root, definition.id, `${this.platform}-${this.arch}`); await mkdir(parent, { recursive: true, mode: 0o700 });
+    const stage = await mkdtemp(path.join(parent, '.install-'));
+    let primaryError: unknown;
+    let failed = false;
+    try {
+      const tarball = path.join(stage, 'module.tgz');
+      await diagnostics.run('archive-download-hash', async () => {
+        const archive = await this.request(url, { signal: AbortSignal.timeout(120_000), redirect: 'error' });
+        if (!archive.ok || !archive.body) throw error('module_download_failed', 'Module archive download failed.');
+        const handle = await open(tarball, 'wx', 0o600);
+        const hasher = createHash('sha512'); let size = 0;
+        try {
+          for await (const chunk of archive.body as unknown as AsyncIterable<Uint8Array>) {
+            size += chunk.length; if (size > 512 * 1024 * 1024) throw error('module_archive_too_large', 'Module archive exceeds the supported size.');
+            hasher.update(chunk); await handle.writeFile(chunk);
+          }
+        } finally { await handle.close(); }
+        const digest = hasher.digest(); const expected = Buffer.from(metadata.dist.integrity.slice(7), 'base64');
+        if (expected.length !== digest.length || !timingSafeEqual(digest, expected)) throw error('module_integrity_failed', 'Module archive integrity check failed.');
+      });
+      await diagnostics.run('archive-scan', async () => {
+        if (!await archiveMembersSafe(tarball, name => name.split('/')[0] === 'package')) {
+          throw error('module_archive_invalid', 'Module archive has unsafe or unsupported members.');
+        }
+      });
+      // Installation precedes service startup. The public synchronous extractor
+      // uses bounded reads and closes every write before returning or throwing.
+      await diagnostics.run('archive-extract', () => extractTar({ file: tarball, cwd: stage, strict: true, noChmod: false, noMtime: true, sync: true }));
+      await rm(tarball);
+      // Registry copies may pack their files into one inner archive; restore the
+      // published layout before the unchanged inventory verification binds them.
+      await diagnostics.run('payload-extract', () => expandPayload(path.join(stage, 'package')));
+      const row = await diagnostics.run('manifest-modes', async () => {
+        const source = await readFile(path.join(stage, 'package/package.json'));
+        const row: InstalledModule = { id: definition.id, package: packageName, version: metadata.version, integrity: metadata.dist.integrity,
+          platform: this.platform, arch: this.arch, manifestSha256: createHash('sha256').update(source).digest('hex') };
+        // Normalize only declared file modes; never execute an installation script.
+        const manifest: ModuleManifest = JSON.parse(source.toString()).xpodModule;
+        if (Array.isArray(manifest?.files)) for (const file of manifest.files) {
+          if (!file || !safePath(file.path) || ![0o644, 0o755].includes(file.mode)) throw error('module_inventory_invalid', 'Module file permissions are invalid.');
+          await chmod(path.join(stage, 'package', file.path), file.mode);
+        }
+        return row;
+      });
+      await this.verify(stage, row, diagnostics);
+      const destination = this.directory(row);
+      let destinationNeedsPublish = false;
+      try { await lstat(destination); await this.verify(destination, row, diagnostics); }
+      catch (cause) { if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause; destinationNeedsPublish = true; }
+      await diagnostics.run('publish', async () => {
+        if (destinationNeedsPublish) await rename(stage, destination);
+        const pending = `${this.pointer(definition.id)}.tmp`; await writeFile(pending, JSON.stringify(row), { mode: 0o600 }); await rename(pending, this.pointer(definition.id));
+      });
+      return row;
+    } catch (cause) {
+      failed = true; primaryError = cause; throw cause;
+    } finally {
+      try { await diagnostics.run('cleanup', () => rm(stage, { recursive: true, force: true })); }
+      catch (cleanupError) {
+        if (failed) throw new AggregateError([primaryError, cleanupError],
+          `Module installation failed (${primaryError instanceof Error ? primaryError.message : String(primaryError)}); staging cleanup failed (${String(cleanupError)})`);
+        throw cleanupError;
+      }
+    }
   }
   public async remove(id: string): Promise<void> {
     const definition = this.definition(id);
@@ -319,7 +355,17 @@ export class ModuleStore {
    */
   private async seedAdmitLocked(id: ModuleId): Promise<{ row: InstalledModule; manifest: ModuleManifest } | undefined> {
     const source = await this.seedSource(id);
-    if (!source) return undefined;
+    if (!source) {
+      // The packaged seed intentionally carries only the REQUIRED services. An
+      // optional library explicitly provisioned into the OWNED root is still a
+      // trusted current record: reuse the same strict pointer verifier and the
+      // caller's lifecycle lock instead of treating absence from the bundle as
+      // absence from the runtime. Executable services remain bundle-pinned, so
+      // their current records never substitute for a missing seed. A present but
+      // ambiguous/corrupt seed still throws above and is never hidden here.
+      if (this.definition(id).kind !== 'library') return undefined;
+      return this.verifiedCurrent(id);
+    }
     const packageName = modulePackageName(id, this.platform, this.arch)!;
     const row: InstalledModule = {
       id, package: packageName, version: source.version, platform: this.platform, arch: this.arch,
@@ -481,6 +527,7 @@ export class ModuleStore {
     // Same admission entry as withAdmittedModules: offline binds to the packaged
     // seed, online to the current pointer or a registry install.
     const definition = this.definition(id);
+    if (definition.kind !== 'executable') throw error('module_selection_invalid', 'This module is a library and cannot be run as a command.');
     return this.withAdmission([definition], async modules => {
       const module = modules[0]!;
       return new Promise<number>((resolve, reject) => {

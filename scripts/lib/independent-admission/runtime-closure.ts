@@ -9,7 +9,9 @@ import type { RuntimeClosureFacts as CentralRuntimeClosureFacts, RuntimeClosureR
 import { moduleDefinition, modulePackageName, MODULE_TARGETS, MODULE_API_VERSION } from '../../../packages/xpod-cli/src/module-catalog';
 import { safeMaterialPath, sourceFileIndex } from '../../../packages/xpod-cli/src/source-materials';
 import { verifyNativeMaterialTarget } from '../physical-module-native';
+import { PI_DURABLE_DEVICE_ENTRY, PI_DURABLE_PRODUCT_WORKFLOW } from '../../pi-durable/product-contract';
 import { collectedArtifactView, publicationMaterialView } from './artifact-collector';
+import { piDurableRegistrySourceReadback } from './legal-registry-originals';
 import { derivedSourceView } from './source-context';
 import * as sourceExecution from './source-execution';
 import { moduleSourceMaterialView } from './module-source-admission';
@@ -714,7 +716,37 @@ export function verifyCollectedRuntimeClosure(_evidence: unknown, context: Colle
     pending: readonly string[];
   } | undefined }).portableSourceMaterialView;
   const graph = readPortable?.(context.collectedArtifact);
-  if (identity.target !== undefined) {
+  // The Pi Durable role has exactly one physical producer metafile and one
+  // packed entry. Only its authentic in-process registry readback can bind
+  // those bytes; a synthetic fixture or a divergent route stays pending.
+  const piTarget = identity.target ? MODULE_TARGETS.find(row => row.platform + '-' + row.arch === identity.target) : undefined;
+  const piDurable = material.producer.workflowPath === PI_DURABLE_PRODUCT_WORKFLOW;
+  const piExact = Boolean(piTarget && modulePackageName('pi-durable', piTarget.platform, piTarget.arch) === identity.package);
+  if (piDurable || piExact) {
+    if (!piDurable || !piExact) fail('Pi Durable routing identity mismatch');
+    if (!piDurableRegistrySourceReadback({ artifact: context.collectedArtifact, source: context.derivedSource })) {
+      pending.push('pi-durable-registry-source-readback-required');
+    } else {
+      const entries = view.members.filter(row => row.path === 'entry.mjs');
+      const originals = view.producerOriginals.filter(row => row.path === 'inputs.json');
+      if (entries.length !== 1 || originals.length !== 1) fail('one Pi Durable entry and compiler original required');
+      const entry = entries[0]!, ref = originals[0]!;
+      if (!safeMaterialPath(ref.path) || !Number.isSafeInteger(ref.bytes) || ref.bytes < 0 || ref.bytes > 8 * 1024 ** 2
+        || !/^[a-f0-9]{64}$/u.test(ref.sha256)) fail('Pi Durable compiler metafile bound');
+      const read = () => {
+        const bytes = view.readProducerOriginal(ref.path, 8 * 1024 ** 2);
+        if (!Buffer.isBuffer(bytes) || bytes.length !== ref.bytes || hash(bytes) !== ref.sha256)
+          fail('Pi Durable compiler metafile original mismatch');
+        const metadata = JSON.parse(bytes.toString('utf8'));
+        const outputs = object(metadata.outputs) ? Object.values(metadata.outputs) : [];
+        if (!object(metadata.inputs) || outputs.length !== 1 || !object(outputs[0])
+          || outputs[0].bytes !== entry.bytes || outputs[0].entryPoint !== PI_DURABLE_DEVICE_ENTRY)
+          fail('Pi Durable compiler metafile output binding mismatch');
+        return bytes;
+      };
+      metafiles.set(ref.path, { sha256: ref.sha256, read });
+    }
+  } else if (identity.target !== undefined) {
     const central = createRequire(import.meta.url)('./index.ts') as { collectedPublicationSourceMaterials?: (artifact: unknown, source: unknown) => unknown };
     const moduleSource = moduleSourceMaterialView(central.collectedPublicationSourceMaterials?.(context.collectedArtifact, context.derivedSource));
     if (!moduleSource) pending.push('private-module-runtime-source-materials-required');

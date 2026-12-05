@@ -30,11 +30,8 @@ function connectService(edition: 'local' | 'cloud', transport?: ProviderHttpTran
 describe('production authorization registration', () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
-  it.each([
-    ['local', 'deviceCodeOAuth'],
-    ['local', 'authorizationCodeOAuth'],
-    ['cloud', 'deviceCodeOAuth'],
-  ] as const)('routes %s %s refresh once through the provider transport', async (edition, mode) => {
+  it.each(['local', 'cloud'] as const)('routes %s deviceCodeOAuth refresh once through the provider transport', async (edition) => {
+    const mode = 'deviceCodeOAuth' as const;
     const bypass = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('provider_transport_bypassed'));
     const upstream = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       expect((init as RequestInit & { dispatcher?: unknown }).dispatcher).toBeInstanceOf(Agent);
@@ -55,7 +52,7 @@ describe('production authorization registration', () => {
     });
     const service = connectService(edition, transport);
     const result = await service.refreshCallerOwned({
-      deployment: edition, provider: 'openai', offeringId: 'official-subscription', mode,
+      deployment: edition, provider: 'kimi', offeringId: 'subscription-key', mode,
       webId: 'https://pod.example/alice/profile/card#me',
       credentialId: 'fixture-credential', expectedVersion: 2, refreshToken: 'fixture-refresh',
     });
@@ -64,12 +61,12 @@ describe('production authorization registration', () => {
     expect(bypass).not.toHaveBeenCalled();
   });
 
-  it.each(['deviceCodeOAuth', 'authorizationCodeOAuth'] as const)('preserves %s refresh refusal classification without retrying a rotating token', async (mode) => {
+  it('preserves deviceCodeOAuth refresh refusal classification without retrying a rotating token', async () => {
     const bypass = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('provider_transport_bypassed'));
     const upstream = vi.fn(async () => Response.json({ error: 'invalid_grant' }, { status: 400 }));
     const transport = new ProviderHttpTransport({ fetch: upstream, resolver: async () => [{ address: '203.0.113.10' }] });
     await expect(connectService('local', transport).refreshCallerOwned({
-      deployment: 'local', provider: 'openai', offeringId: 'official-subscription', mode,
+      deployment: 'local', provider: 'kimi', offeringId: 'subscription-key', mode: 'deviceCodeOAuth',
       webId: 'https://pod.example/alice/profile/card#me',
       credentialId: 'fixture-credential', expectedVersion: 2, refreshToken: 'fixture-refresh',
     })).rejects.toThrow('OAuth refresh failed: invalid_grant');
@@ -77,24 +74,45 @@ describe('production authorization registration', () => {
     expect(bypass).not.toHaveBeenCalled();
   });
 
+  it.each(['deviceCodeOAuth', 'authorizationCodeOAuth'] as const)('refuses the %s OpenAI subscription refresh before any network call', async (mode) => {
+    const bypass = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unconfigured_fetch_bypassed_host_proxy'));
+    const upstream = vi.fn(async () => Response.json({ access_token: 'must-not-be-used' }));
+    const transport = new ProviderHttpTransport({ fetch: upstream, resolver: async () => [{ address: '203.0.113.10' }] });
+    await expect(connectService('local', transport).refreshCallerOwned({
+      deployment: 'local', provider: 'openai', offeringId: 'official-subscription', mode,
+      webId: 'https://pod.example/alice/profile/card#me',
+      credentialId: 'fixture-credential', expectedVersion: 2, refreshToken: 'fixture-refresh',
+    })).rejects.toMatchObject({
+      status: 403,
+      details: { provider: 'openai', offeringId: 'official-subscription', reason: 'application_registration_unavailable' },
+    });
+    expect(upstream).not.toHaveBeenCalled();
+    expect(bypass).not.toHaveBeenCalled();
+  });
+
   it.each(['local', 'cloud'] as const)('exposes installed mechanisms in %s', (edition) => {
     const capabilities = connectService(edition).getAuthorizationMethods();
     expect(capabilities.find((item) => item.provider === 'openai' && item.offeringId === 'official-subscription')?.endpoints).toEqual([
-      { protocol: 'responses', baseUrl: 'https://chatgpt.com/backend-api/codex' },
+      { protocol: 'responses', baseUrl: 'https://api.openai.com/v1' },
     ]);
     for (const offering of capabilities.filter((item) => item.provider === 'custom')) {
       expect(offering.endpoints).toBeUndefined();
     }
-    expect(capabilities.find((item) => item.provider === 'openai' && item.offeringId === 'official-subscription')?.authorizationMethods).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: 'browser-oauth', connectMode: 'authorizationCodeOAuth', lifecycle: edition === 'local' ? 'active' : 'unavailable' }),
-    ]));
-    for (const [provider, offeringId] of [['openai', 'official-subscription'], ['kimi', 'subscription-key']]) {
-      const methods = capabilities.find((item) => item.provider === provider && item.offeringId === offeringId)?.authorizationMethods;
-      expect(methods).toEqual(expect.arrayContaining([
-        expect.objectContaining({ id: 'device-code', lifecycle: 'active' }),
-        expect.objectContaining({ id: 'local-session-import', lifecycle: edition === 'local' ? 'active' : 'unavailable' }),
-      ]));
+    // The legacy public CLI integration is no longer registered, so the browser
+    // entry has no protocol or client identity behind it; it exists only to carry
+    // the admission reason and is unavailable in both deployments. Device code
+    // and host-session import are not part of the published OAuth path at all.
+    const openai = capabilities.find((item) => item.provider === 'openai' && item.offeringId === 'official-subscription');
+    expect(openai?.authorizationMethods.map((method) => method.id)).toEqual(['browser-oauth']);
+    for (const method of openai?.authorizationMethods ?? []) {
+      expect(method).toMatchObject({ lifecycle: 'unavailable', connectMode: 'authorizationCodeOAuth' });
+      expect(method.reason).toContain('应用注册');
     }
+    const kimi = capabilities.find((item) => item.provider === 'kimi' && item.offeringId === 'subscription-key')?.authorizationMethods;
+    expect(kimi).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'device-code', lifecycle: 'active' }),
+      expect.objectContaining({ id: 'local-session-import', lifecycle: edition === 'local' ? 'active' : 'unavailable' }),
+    ]));
   });
 
   it.each(['openai', 'kimi'])('keeps %s API-key onboarding available alongside OAuth', async (provider) => {

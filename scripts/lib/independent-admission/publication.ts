@@ -19,6 +19,28 @@ const CLIENT = '@undefineds.co/xpod-client';
 const CLI = '@undefineds.co/xpod-cli';
 const fail = (message: string): never => { throw new Error('Independent publication: ' + message); };
 
+/** Canonical platform identity, including libraries such as pi-durable. The
+ * package prefix only locates a catalog row; the caller still verifies the
+ * exact target package name and immutable manifest claims. */
+function catalogModuleFor(identity: CollectedArtifactIdentity) {
+  return MODULE_CATALOG.find(row => identity.package.startsWith(row.packagePrefix + '-'));
+}
+
+/** Native gate evidence belongs only to executable modules. A library family
+ * keeps source, runtime-closure, legal/notice and consumer gates; registering
+ * it must never inherit an executable's native permission. */
+export function publicationGates(identity: CollectedArtifactIdentity): readonly Gate[] {
+  if (identity.target === undefined) return ['source', 'runtime-closure', 'legal', 'consumer'];
+  const module = catalogModuleFor(identity);
+  if (!module) return fail('unregistered platform module identity');
+  const target = MODULE_TARGETS.find(row => `${row.platform}-${row.arch}` === identity.target);
+  if (!target || modulePackageName(module.id, target.platform, target.arch) !== identity.package)
+    return fail('module manifest/target mismatch');
+  return module.kind === 'executable'
+    ? ['source', 'runtime-closure', 'native', 'legal', 'consumer']
+    : ['source', 'runtime-closure', 'legal', 'consumer'];
+}
+
 /** Report classification only, never a capability or publication permit. The
  * caller below first obtains this observation from the private central issuer. */
 export function describeRegistryConsumerStatus(observation: {
@@ -96,7 +118,7 @@ export function validatePublicationCohort(products: readonly PublicationProductD
     if (!identity || manifest?.name !== identity.package || manifest.version !== identity.version
       || exactVersion(identity.version) !== identity.version || !/^[a-f0-9]{40}$/u.test(identity.sourceSha)
       || nodes.has(identity.package)) fail('duplicate or mismatched manifest identity');
-    const module = MODULE_CATALOG.find(row => identity.package.startsWith(row.packagePrefix + '-'));
+    const module = catalogModuleFor(identity);
     if (module) {
       const target = MODULE_TARGETS.find(row => `${row.platform}-${row.arch}` === identity.target);
       if (!target || modulePackageName(module.id, target.platform, target.arch) !== identity.package
@@ -267,8 +289,7 @@ export function planIndependentPublication(request: IndependentPublicationReques
     const products = normalized.bindings.map(binding => {
       const view = collectedArtifactView(binding.artifact)!;
       const gateMaterials=publicationGateMaterials(binding.artifact,binding.source);
-      const gates = (view.identity.target ? ['source', 'runtime-closure', 'native', 'legal', 'consumer'] as const
-        : ['source', 'runtime-closure', 'legal', 'consumer'] as const).map(gate => ({ gate,
+      const gates = publicationGates(view.identity).map(gate => ({ gate,
         result: dispatch ? dispatch(gate, { artifact: binding.artifact, derivedSource: binding.source,
           consumerObservation: binding.prepublishConsumer, nativeMaterials: binding.nativeMaterials,
           legalOriginals:gateMaterials?.legalOriginals,legalSourceMaterials:gateMaterials?.legalSourceMaterials,

@@ -318,7 +318,7 @@ Xpod 保持多连接选择和请求级故障转移的唯一权威，并先执行
 
 - 同优先级、同能力范围的可用连接轮询；已有合法会话亲和按原合同保留。
 - 暂停、撤销、冷却或不支持目标模型的连接不进入候选集；不为均衡擅自换成其他模型或其他用户的连接。
-- 429 的 `Retry-After` 支持秒数和 HTTP 日期；响应体提示只按已注册协议中验证的字段解析。无效提示使用有界退避，不解析任意错误文案作为时间。
+- 429 的 `Retry-After` 支持秒数和 HTTP 日期。推理上游提供有效的 `Retry-After-Ms` 时优先使用，并向上取整为标准秒数。响应体提示只按已注册协议中验证的字段解析。无效提示使用有界退避，错误文案只用于诊断。[OpenAI SDK 的重试头处理](https://github.com/openai/openai-node/blob/v7.59.0/src/client.ts#L2054-L2078)
 - 冷却按上游声明的限制范围记录；只在合同允许的候选中保留其他可用连接，不把单个模型限流扩大成整个平台故障。
 - 临时并发/速率限制与订阅额度耗尽、组织级上限、权限拒绝分别分类。套餐耗尽不通过轮换账号绕过；可等待重置、使用已明确授权的官方额外用量或独立付费 API。新增计费不静默启用；无法判断限制类型时不当作可无限换账号的暂时故障。
 - 首个不可重放的响应事件前，仅对明确可安全重试的失败换连接。已向客户端发出内容、推理或工具增量后，禁止透明重放，返回可辨识的中断结果。
@@ -408,42 +408,33 @@ M、D 两条线可以并行推进，各自通过检查后各自发布。顺序�
 
 阶段可以拆成可独立审查的 PR，前置合同未通过不得切换依赖它的流量。每阶段记录替换了哪些旧实现、保留的每个插件缺口及其理由；“以后再删”的无期限双实现不算完成。
 
-### 12.1 P1 升级差异
+### 12.1 P1 升级差异与当前实现
 
 1.7 的 Durable 工具暂停结果使用 `kind: 'sleep'`，`checkpoint` 与 `signals` 位于同层。信号等待结果按 `kind: 'value'` 和 `kind: 'expired'` 处理。验收须覆盖旧 SQLite 会话在 1.7 重开、审批和工具等待恢复，以及以同一持久回合继续。分发验证须在 Bun 和 Node 中使用真实归档走首次安装、执行及重开路径。
 
-以下记录 0.55.4 → 1.6.0 的历史迁移差异。
+当前锁文件中的六个相关 SDK 包均为 `1.7.0`。Bun 与 Node 22.21.1 均实际加载了 AI 和 Coding Agent 的会话工厂；Node 最低要求仍为 `22.19.0`。
 
-2026-11-24 对照 `@earendil-works/pi-coding-agent@1.6.0` 的 SDK 文档与 `dist/index.d.ts` 导出，逐项核对 `PiAgentRuntimeDriver` 与 `PiAgentRuntimeWorker` 的用法。尚未编译验证，以实际升级为准。
+| 边界 | 1.7.0 实现 |
+| --- | --- |
+| 既有 Pod 会话 | `PiAgentRuntimeDriver` 先从历史构造 `SessionManager`，再调用 `createAgentSession`。旧版 `AuthStorage` 与 `ModelRegistry` 已由 `ModelRuntime` 和内存凭据存储接替。凭据随请求提供，模型网络发现关闭。 |
+| 事件和工具 | 驱动通过 `subscribe` 投影事件，会话仍活动时等待 `agent_settled`。Coding Agent 保留在需要其会话与工具工厂的既有驱动中，资源加载器显式禁用扩展、技能、提示模板和主题。 |
+| 本机持久会话 | `PiDurableHarnessHost` 按原生 SQLite 会话恢复。受控崩溃测试由实际 1.6.0 写入，1.7.0 在同一数据库各打开两次。幂等和可对账工具各保留一个结果，不可确认的工具继续等待同一条确认信号，重开期间未再次调用该工具或模型。 |
 
-| 当前用法（0.55.4） | 1.6.0 情况 | 处理 |
-| --- | --- | --- |
-| `createAgentSession`、`SessionManager.inMemory/create`、`SettingsManager.inMemory`、`DefaultResourceLoader` | 仍导出 | 平移；按新签名核对参数 |
-| `createCodingTools`、`createReadOnlyTools`、`createReadTool`、`createWriteTool`、`createEditTool`、`createBashTool` | 仍导出 | 平移 |
-| `AuthStorage.inMemory()` + `ModelRegistry` 拼装模型访问 | `AuthStorage` 已删除；模型访问改由 `ModelRuntime` 承担，凭据经 pi-ai 的 `CredentialStore` | 重写。P1 先用最小的内存凭据接通现有 Gateway 调用；按连接隔离的 `CredentialStore` 属 P2 |
-| 每次运行经 `session.agent` 替换历史消息（从 Pod 读回后注入） | 文档明确：直接改 `session.agent.state.messages` 不改变模型上下文；外部历史须先放进 `SessionManager` 再创建会话 | 重写为“由历史构造 SessionManager”。D1 接入 pi-durable 后此路径再替换 |
-| 轮询 `isStreaming`/`isRetrying` 并监听 `auto_retry_start/end` 判断运行真正结束 | 新增 `agent_settled` 事件，表示 pi 不会再自动继续；`agent_end` 只是一次底层运行结束 | 改为等 `agent_settled`，删除轮询 |
-| 运行中途再次 `prompt()` | 正在运行时必须指定插话（`steer`）或追问（`followUp`），否则直接拒绝 | 按调用意图显式选择 |
-| `subscribe` 的 `message_update`、`message_end`、`tool_call` 等事件 | `message_update`、`message_end` 仍在；`message_end` 是完整消息的权威来源 | 核对其余事件名，映射到现有 Run 事件 |
-| CLI 默认加载的 codemode、tool_search、MCP | SDK 会话默认不加载，需要时显式加入扩展 | 保持不加载，与当前一致 |
-
-依赖体积：`pi-coding-agent@1.6.0` 连带依赖 `pi-tui`、`photon-node`、`chalk`、`highlight.js` 等终端和图像库，服务端用不到。P1 评估服务端只依赖 `pi-agent-core` + `pi-ai`（D1 加 `pi-durable`），工具单独引入，以符合 §11“主程序保持轻量”；若工具工厂无法脱离 `pi-coding-agent` 使用，记录原因后保留。
-
-Node 要求 `>=22.19.0`；仓库当前测试的滚动 LTS 是 24，满足。
+这组 SQLite 跨版本测试使用 Bun 和合成 provider。Bun、Node 的实包安装与冷启动，以及正式分发验收分别见[迁移验收记录](pi-runtime-migration.md#pi-17-候选的验收状态)。
 
 ### 12.2 文件所有权与职责
 
-标注“拟建”的为实施任务创建；实际落地路径若与现有目录约定冲突，先在同一所有权内调整并记录，不由多个 worker 并发改写同一文件。
+文件职责按当前实现记录。同一文件由一个 worker 负责。
 
 | 路径 | 所有权职责 |
 | --- | --- |
 | `src/api/runs/RunExecutionBackend.ts`、`AgentRuntimeTypes.ts` | 复用现有执行接口和事件；只增加确有缺口的能力、权限和错误投影，保持向后兼容 |
-| `src/api/runs/PiAgentRuntimeDriver.ts` | 升级 SDK；改由 pi-durable harness 承担会话、检查点和审批等待 |
-| `src/api/runs/PiDurableHarnessHost.ts`（拟建） | 本机存储的文件锁与接管、`resume()`、按 `requestId` 接收与回执（§6.1）、审批补送、工具中断暂停和恢复、`watch()` 到任务投影 |
-| `src/api/runs/InngestRunExecutionBackend.ts`、`src/api/tasks/InngestTaskScheduler.ts` | 保留触发与投递；去掉整轮重跑，重投交给 harness 核对 |
-| `src/api/runs/store.ts`、`RunStateCenter.ts`、`RunApproval.ts`、`RunCancellation.ts`、`ManagedRunWorker.ts` | 通过既有仓储保存 Pod 任务和审批结论，保持旧会话读取；D2 衔接本机投影和 Cloud 同步（§6.2）。删除被 pi-durable 替代的续跑声明/释放、检查点和 CAS。共享字段缺口先按 schema 归属流程记录 |
+| [PiAgentRuntimeDriver](../src/api/runs/PiAgentRuntimeDriver.ts) | 保留既有 Pi SDK 驱动和旧 Pod 会话入口。设备持久会话的执行和恢复由本机 harness 承担 |
+| [PiDurableHarnessHost](../src/api/runs/PiDurableHarnessHost.ts)、[本机设备入口](../src/api/runs/openLocalPiDevice.ts)、[存储锁](../src/api/runs/PiDurableStorageLock.ts) | 本机锁与接管、`resume()`、原生会话及 `watch()`。接收与回执由 [LocalRunDispatchStore](../src/api/runs/LocalRunDispatchStore.ts) 持久化，审批补送和同步由设备与 Pod 仓储协调 |
+| [InngestTaskScheduler](../src/api/tasks/InngestTaskScheduler.ts)、[InlineRunExecutionBackend](../src/api/runs/InlineRunExecutionBackend.ts) | 调度器负责触发和投递，[TaskMaterializer](../src/api/tasks/TaskMaterializer.ts) 接入共享占用。生产默认后端在请求内执行已准入的旧 Pod 会话续作。Inngest 仅负责触发和投递 |
+| [RunStateCenter](../src/api/runs/RunStateCenter.ts)、[Pod 仓储](../src/api/chatkit/pod-store.ts)、[RunApprovalDelivery](../src/api/runs/RunApprovalDelivery.ts)、[RunProjectionOutbox](../src/api/runs/RunProjectionOutbox.ts) | 既有仓储读写任务与审批，校验审批尝试归属。设备使用持久队列同步 Cloud Pod 并确认游标（§6.2）。共享字段缺口按 schema 归属流程记录 |
 | `src/api/ai-gateway/`、`packages/ai-connections*` | 被 pi-ai 覆盖的协议、认证、发现实现按 §15 的覆盖与删除清单删除；保留项登记为插件 |
-| 索引作业（拟建，路径随索引模块） | §3.3 的分批、限流与用途准入 |
+| [InngestAiIndexRebuildService](../src/api/ai-config/InngestAiIndexRebuildService.ts)、[AiIndexRebuildJobStore](../src/api/ai-config/AiIndexRebuildJobStore.ts) | §3.3 的索引批次、限流与用途准入 |
 
 实现任务交给经 `/Users/gbb/.local/bin/dsh-worker --json -` 调用的 DeepSeek。每个任务明确文件所有权和边界；worker 经本机 Xpod Gateway，由 Xpod 选择连接，不读取上游 a.key/b.key，也不直接连接上游作为回退。
 
@@ -507,7 +498,7 @@ Node 要求 `>=22.19.0`；仓库当前测试的滚动 LTS 是 24，满足。
 2. **跨进程刷新**：确认当前共享仓储可提供的原子语义；能力不足先修共享层，不把本机单进程成功当作 Cloud 通过。
 3. **平台模型桥接**：明确本机 Pod 访问托管平台模型的受信任服务发现、身份和授权合同，验证不暴露部署密钥。
 4. **网络控制**：证明 pi 请求路径受现有部署网络策略约束；无法证明的路径禁止切换。
-5. **覆盖与删除清单**：完成“旧实现 → pi 原生/通用插件/明确缺口”的对应表，覆盖 Gateway 协议与认证、续跑/检查点和整轮重跑，并给保留项逐一列出验收用例；不把泛化审查当作最终交付。
+5. **覆盖与删除清单**：按 [Pi 迁移的实现与验收](pi-runtime-migration.md#旧实现处置) 核对 Gateway 协议与认证、续跑与检查点、整轮重跑的退役边界，以及每个保留项的验收用例。清单中仍可调用的兼容路径须按其退出条件处置。
 6. **订阅接入准入**：按 §5.4 核对 provider/offering、部署方式和用途的官方依据；未取得合法接入范围的路径保持不可用，技术测试成功不能替代该条件。
 7. **pi-durable 接口稳定性**：锁定版本，用契约测试固定 §3.3 用到的 Harness、Task、signal、`beforeTool` 和 `watch()` 接口；升级前重新通过。
 8. **单写者与 Cloud**：证明 Cloud 侧同一会话只由一个实例拥有之前，pi-durable 只在执行设备上启用。

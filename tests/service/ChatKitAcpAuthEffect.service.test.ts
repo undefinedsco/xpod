@@ -34,6 +34,7 @@ describe('ChatKitService + ACP runtime', () => {
       store,
       aiProvider,
       enableAgentRuntime: true,
+      acpExecutors: [ 'codex' ],
       runExecutionBackend: new AcpRunExecutionBackend(),
     });
 

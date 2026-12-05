@@ -2,15 +2,16 @@ import { serve } from 'inngest/node';
 import type { ServerResponse } from 'node:http';
 import type { ApiServer, RouteHandler } from '../ApiServer';
 import type { AuthenticatedRequest } from '../middleware/AuthMiddleware';
-import type { InngestRunExecutionBackend } from '../runs/InngestRunExecutionBackend';
+import type { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBackend';
 import type { EmbeddedInngestRuntimeConfig } from '../runs/EmbeddedInngestService';
 import type { InngestTaskScheduler } from '../tasks/InngestTaskScheduler';
 import type { StoreContext } from '../chatkit/store';
 import { isLoopbackRemoteAddress, verifyGatewayAdminProxyHeaders } from '../../runtime/GatewayAdminProxyAuth';
 
 export interface InngestHandlerOptions {
-  backend: InngestRunExecutionBackend;
+  backend: Pick<InlineRunExecutionBackend, 'getClient'>;
   taskScheduler?: InngestTaskScheduler<StoreContext>;
+  indexFunctions?: readonly unknown[];
   runtimeConfig?: EmbeddedInngestRuntimeConfig;
   /**
    * Shared secret the Gateway uses to sign its internal proxy marker. Required
@@ -19,6 +20,16 @@ export interface InngestHandlerOptions {
    * the Gateway reports came from a non-loopback (tunnelled/P2P) client.
    */
   gatewayAdminProxyAuthSecret?: string;
+}
+
+/** Inngest callbacks dispatch scheduled work and index jobs. Explicit Chat turns stream in the request. */
+export function collectInngestFunctions(
+  options: Pick<InngestHandlerOptions, 'taskScheduler' | 'indexFunctions'>,
+): unknown[] {
+  return [
+    ...(options.taskScheduler?.getFunctions() ?? []),
+    ...(options.indexFunctions ?? []),
+  ];
 }
 
 export function registerInngestRoutes(server: ApiServer, options: InngestHandlerOptions): void {
@@ -31,10 +42,7 @@ export function registerInngestRoutes(server: ApiServer, options: InngestHandler
     : undefined;
   const handler = serve({
     client: options.backend.getClient(),
-    functions: [
-      options.backend.agentRunFunction,
-      ...(options.taskScheduler?.getFunctions() ?? []),
-    ] as any[],
+    functions: collectInngestFunctions(options) as any[],
     serveOrigin: functionEndpoint?.origin,
     servePath: functionEndpoint?.pathname,
   });

@@ -12,23 +12,19 @@ import { GitWorktreeService } from '../chatkit/runtime/GitWorktreeService';
 import { SandboxFactory } from '../../terminal/sandbox';
 import { requireAiConnectionsRuntimeConfig, sanitizeRuntimeEnv } from '../../runtime/safe-env';
 import { PACKAGE_ROOT } from '../../runtime/package-root';
-import { CompositeSolidFsSyncer } from '../../solidfs/CompositeSolidFsSyncer';
 import { LocalSolidFS } from '../../solidfs/LocalSolidFS';
 import { PodSolidFsHydrator } from '../../solidfs/PodSolidFsHydrator';
 import { PodSolidFsSyncer } from '../../solidfs/PodSolidFsSyncer';
 import { WorkspaceJournaledSolidFsSyncer } from '../../solidfs/SolidFsSyncJournal';
-import { SolidFsNotFoundError, type MaterializedWorkspace, type SolidFS, type SolidFsProjection, type SolidFsSyncer } from '../../solidfs/types';
-import { RdfSearchIndexingSolidFsSyncer } from '../service/RdfSearchIndexingSolidFsSyncer';
-import type { RdfSearchIndexingService } from '../service/RdfSearchIndexingService';
-import type { RdfSearchReconciliationRepository } from '../../search/RdfSearchReconciliationRepository';
+import { SolidFsNotFoundError, type MaterializedWorkspace, type SolidFS, type SolidFsProjection } from '../../solidfs/types';
 import type {
   AgentRuntimeConfig,
   AgentRuntimeEvent,
 } from './AgentRuntimeTypes';
 import type { RunExecutionBackend, RunExecutionInput } from './RunExecutionBackend';
+import { XPOD_VERSION } from '../../runtime/version';
 
 type PiSdk = typeof import('@earendil-works/pi-coding-agent');
-const xpodVersion = (JSON.parse(fs.readFileSync(path.join(PACKAGE_ROOT, 'package.json'), 'utf8')) as { version: string }).version;
 type AgentSessionEvent = import('@earendil-works/pi-coding-agent').AgentSessionEvent;
 type CreateAgentSessionOptions = NonNullable<Parameters<PiSdk['createAgentSession']>[0]>;
 type PiTool = ReturnType<PiSdk['createCodingTools']>[number];
@@ -114,11 +110,6 @@ export interface PiAgentRuntimeDriverOptions {
   solidfs?: SolidFS;
   solidfsProjection?: SolidFsProjection;
   solidfsJournalRootDir?: string;
-  rdfSearchIndexingService?: RdfSearchIndexingService;
-  rdfSearchReconciliationRepository?: Pick<
-    RdfSearchReconciliationRepository,
-    'upsertRetryable' | 'upsertBlockedConfig' | 'waitForConfig' | 'upsertApplied' | 'deleteSource'
-  >;
 }
 
 type WarmRuntime = {
@@ -167,24 +158,14 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       : undefined;
     this.solidfs = options.solidfs ?? new LocalSolidFS({
       syncer: new WorkspaceJournaledSolidFsSyncer({
-        syncer: this.createDefaultSolidFsSyncer(),
+        syncer: new PodSolidFsSyncer({ podAccess: options.podAccess }),
         journalRoot: options.solidfsJournalRootDir,
+        // CSS already owns files at this exact mount. Bootstrap would PUT them
+        // back to the same authority before any tool made a change.
+        isMountedAuthority: workspace => this.mapPodUrlToLocalPath(workspace.workspace) === workspace.cwd,
       }),
       hydrator: new PodSolidFsHydrator({ podAccess: options.podAccess }),
     });
-  }
-
-  private createDefaultSolidFsSyncer(): SolidFsSyncer {
-    const syncers: SolidFsSyncer[] = [new PodSolidFsSyncer({ podAccess: this.options.podAccess })];
-    if (this.options.rdfSearchIndexingService) {
-      syncers.push(new RdfSearchIndexingSolidFsSyncer({
-        service: this.options.rdfSearchIndexingService,
-        reconciliationRepository: this.options.rdfSearchReconciliationRepository,
-      }));
-    }
-    return syncers.length === 1
-      ? syncers[0]
-      : new CompositeSolidFsSyncer({ syncers });
   }
 
   public async *start(input: RunExecutionInput): AsyncIterable<AgentRuntimeEvent> {
@@ -323,7 +304,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
         sessionManager,
         resourceLoader: runtime.resourceLoader,
         model: { ...runtime.piConfig.model, headers: {
-          'user-agent': `Xpod/${xpodVersion}`,
+          'user-agent': `Xpod/${XPOD_VERSION}`,
           'x-opencode-session': sessionHeader,
         } },
         thinkingLevel: runtime.thinkingLevel,

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { collectPhysicalDependencies, installedPackageRoot, packageRoot, resolvePhysicalRuntimeImport } from '../../../scripts/lib/physical-module-stage';
 import { apiRuntimeArtifacts } from './bundle-runtime';
@@ -8,6 +8,7 @@ import { classifyInputs } from './closure';
 import { canonicalSourcePaths, staticSourcePaths, verifyStaticProducts } from './static-material';
 import { deduplicateApiSourceRoots, writeApiSourcekit, verifyApiSourcekitRoots, type ApiSourceOwner, type ApiSourceRoot } from './sourcekit-producer';
 import { verifyApiSourcekits, type ApiSourcekit } from './sourcekit';
+import { completeEmbeddedNotice, EMBEDDED_NOTICE_TEMPLATES, noticeFileSetSHA256, verifyPhysicalNotices } from '../../../scripts/lib/physical-module-notices';
 
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 export function apiStageFiles(directory: string, excluded = new Set<string>()): string[] {
@@ -36,7 +37,10 @@ export function prepareApiBundleStage(root: string, build: string) {
   const runtimeImports = [...new Map(receipt.products.flatMap(product => product.runtimeImports).map(row => [JSON.stringify(row), row])).values()];
   const files = receipt.products.flatMap(product => {
     const artifact = apiRuntimeArtifacts[product.role];
-    return [[product.entry, artifact.entry], [product.implementation, artifact.implementation], [product.metadata, 'provenance/' + product.metadata.path], [product.rawMetadata, 'provenance/' + product.rawMetadata.path]].map(([row, destination]) => {
+    const bundleFiles = [[product.entry, artifact.entry], [product.implementation, artifact.implementation],
+      [product.metadata, 'provenance/' + product.metadata.path], [product.rawMetadata, 'provenance/' + product.rawMetadata.path]];
+    if (product.dynamicLoadMap) bundleFiles.push([product.dynamicLoadMap, 'provenance/' + product.dynamicLoadMap.path]);
+    return bundleFiles.map(([row, destination]) => {
       const file = row as typeof product.entry;
       return {source: path.relative(root, path.join(build, file.path)).replaceAll('\\', '/'), destination: destination as string, sha256: file.sha256};
     });
@@ -49,6 +53,7 @@ export function prepareApiBundleStage(root: string, build: string) {
 /** One canonical producer source authority for sourcekit and normal pack. */
 export function apiProducerSourcePaths(root: string): string[] {
   return canonicalSourcePaths(root, ['package.json', 'bun.lock', 'LICENSE', 'packages/xpod-api', 'scripts/lib',
+    ...Object.values(EMBEDDED_NOTICE_TEMPLATES),
     'packages/xpod-cli/src/module-catalog.ts', 'packages/xpod-cli/src/manifest.ts', 'packages/xpod-cli/src/source-materials.ts',
     'scripts/agentfs-native-ci/supervise.py', 'docs/testing/api-bundle-materials.md', 'docs/testing/physical-module-native-materials.md']);
 }
@@ -129,9 +134,32 @@ function sourcekitOriginalPackages(roots: ApiSourceRoot[], kit: ApiSourcekit) {
     const manifest = JSON.parse(manifestBytes.toString('utf8'));
     const files = grouped.get(root.prefix) ?? [];
     if (!files.some(row => row.path === root.prefix + '/package.json' && row.sha256 === hash(manifestBytes))) throw new Error('API original package manifest binding drift');
+    const materialRef = (row: typeof files[number]) => ({path: row.path, sha256: row.sha256, bytes: row.sizeBytes});
+    const namedTerms = files.filter(row => row.sizeBytes > 0 && /(?:^|\/)(?:licen[cs]e|copying|notice)(?:[._-]|$)/iu.test(row.path.slice(root.prefix.length + 1))).map(materialRef);
+    const embeddedTerms = namedTerms.length === 0 ? files.filter(row => {
+      const relative = row.path.slice(root.prefix.length + 1);
+      if (row.sizeBytes < 1 || row.sizeBytes > 4 * 1024 * 1024 || !/^readme(?:[._-][^/]+)?$/iu.test(relative)) return false;
+      const file = path.join(root.directory, relative);
+      const stat = lstatSync(file);
+      if (!stat.isFile() || stat.size !== row.sizeBytes) throw new Error('API sourcekit README identity drift');
+      const bytes = readFileSync(file);
+      if (bytes.length !== row.sizeBytes || hash(bytes) !== row.sha256) throw new Error('API sourcekit README byte drift');
+      return completeEmbeddedNotice(bytes, manifest.license);
+    }).map(materialRef) : [];
+    const fileSetSHA256 = noticeFileSetSHA256(files.map(row => ({
+      path: row.path.slice(root.prefix.length + 1), bytes: row.sizeBytes, sha256: row.sha256,
+    })));
     return {name: manifest.name, version: manifest.version, prefix: root.prefix, manifestSHA256: hash(manifestBytes),
-      namedTerms: files.filter(row => row.sizeBytes > 0 && /(?:^|\/)(?:licen[cs]e|copying|notice)(?:[._-]|$)/iu.test(row.path.slice(root.prefix.length + 1))).map(row => ({path: row.path, sha256: row.sha256, bytes: row.sizeBytes}))};
+      fileSetSHA256, namedTerms, embeddedTerms};
   });
+}
+
+function originalTermsInventory(packages: ReturnType<typeof sourcekitOriginalPackages>) {
+  const coordinate = ({name, version}: typeof packages[number]) => ({name, version});
+  return {
+    missingNamedOriginalTerms: packages.filter(row => !row.namedTerms.length).map(coordinate),
+    missingOriginalTerms: packages.filter(row => !row.namedTerms.length && !row.embeddedTerms.length).map(coordinate),
+  };
 }
 
 /**
@@ -147,15 +175,18 @@ export function attachApiSourcekit(root: string, stage: string, plan: ReturnType
   const roots = apiOriginalSourceRoots(root, plan);
   const {kit, budget} = writeApiSourcekit(path.join(materials, 'sourcekits'), roots, apiStageExpandedBytes(stage));
   const originalPackages = sourcekitOriginalPackages(roots, kit);
-  const missingNamedOriginalTerms = originalPackages.filter(row => !row.namedTerms.length).map(row => ({name: row.name, version: row.version}));
   const binding = {location: 'source-materials', archive: path.relative(materials, kit.archive).replaceAll('\\', '/'), index: path.relative(materials, kit.index).replaceAll('\\', '/'), sha256: kit.sha256};
-  writeFileSync(path.join(stage, 'provenance/api-source-materials.json'), JSON.stringify({schemaVersion: 1, role: 'source-only', kit: binding, budget, originalPackages, missingNamedOriginalTerms, roots: sourceRootBindings(root, roots), publishReady: false, noticeAudit: 'pending', nativeAudit: 'pending'}, null, 2) + '\n', {flag: 'wx'});
+  writeFileSync(path.join(stage, 'provenance/api-source-materials.json'), JSON.stringify({schemaVersion: 1, role: 'source-only', kit: binding, budget, originalPackages, ...originalTermsInventory(originalPackages), roots: sourceRootBindings(root, roots), publishReady: false, noticeAudit: 'pending', nativeAudit: 'pending'}, null, 2) + '\n', {flag: 'wx'});
 }
 
 export function verifyApiStageMaterials(root: string, build: string, stage: string, requireCompleteTerms = false, materials = apiSourceMaterialsRoot(stage)): void {
   const plan = prepareApiBundleStage(root, build);
   for (const file of plan.files) if (hash(readFileSync(path.join(stage, file.destination))) !== file.sha256) throw new Error('Staged API bundle material drift');
   for (const asset of plan.staticProducts.assets) if (hash(readFileSync(path.join(stage, asset.path))) !== asset.sha256) throw new Error('Staged API static asset drift');
+  const stagedStaticProducts = readFileSync(path.join(stage, 'provenance/static-products.json'));
+  if (hash(stagedStaticProducts) !== hash(Buffer.from(JSON.stringify(plan.staticProducts, null, 2) + '\n'))) {
+    throw new Error('Staged API static build receipt drift');
+  }
   const record = JSON.parse(readFileSync(path.join(stage, 'provenance/api-source-materials.json'), 'utf8'));
   if (record.schemaVersion !== 1 || record.role !== 'source-only' || record.publishReady !== false || record.noticeAudit !== 'pending' || record.nativeAudit !== 'pending') throw new Error('API source material role mismatch');
   const roots = apiOriginalSourceRoots(root, plan);
@@ -174,7 +205,22 @@ export function verifyApiStageMaterials(root: string, build: string, stage: stri
     if (!expected || hash(readFileSync(path.join(stage, 'source', file))) !== expected) throw new Error('Unapproved or drifted staged API source: ' + file);
   }
   const originalPackages = sourcekitOriginalPackages(roots, kit);
-  const missing = originalPackages.filter(row => !row.namedTerms.length).map(row => ({name: row.name, version: row.version}));
-  if (JSON.stringify(record.originalPackages) !== JSON.stringify(originalPackages) || JSON.stringify(record.missingNamedOriginalTerms) !== JSON.stringify(missing)) throw new Error('API original named terms inventory drift');
-  if (requireCompleteTerms && missing.length) throw new Error('API original named terms missing: ' + missing.map(row => row.name + '@' + row.version).join(','));
+  const {missingNamedOriginalTerms, missingOriginalTerms} = originalTermsInventory(originalPackages);
+  if (JSON.stringify(record.originalPackages) !== JSON.stringify(originalPackages) ||
+      JSON.stringify(record.missingNamedOriginalTerms) !== JSON.stringify(missingNamedOriginalTerms) ||
+      JSON.stringify(record.missingOriginalTerms) !== JSON.stringify(missingOriginalTerms)) {
+    throw new Error('API original terms inventory drift');
+  }
+  if (!requireCompleteTerms || !missingOriginalTerms.length) return;
+
+  // Only reuse original notices for a sourcekit package whose complete payload
+  // matches a publisher archive reverified against this producer's lock.
+  const verifiedFileSets = existsSync(path.join(stage, 'provenance/terms/index.json'))
+    ? verifyPhysicalNotices(stage, false, readFileSync(path.join(root, 'bun.lock')))
+    : undefined;
+  const unresolved = originalPackages.filter(row => !row.namedTerms.length && !row.embeddedTerms.length &&
+    !verifiedFileSets?.get(row.name+'@'+row.version)?.has(row.fileSetSHA256));
+  if (unresolved.length) {
+    throw new Error('API original terms missing: ' + unresolved.map(row => row.name + '@' + row.version).join(','));
+  }
 }

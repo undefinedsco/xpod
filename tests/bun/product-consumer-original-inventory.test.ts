@@ -18,6 +18,8 @@ function sparse(file: string, bytes: number) { const fd = openSync(file, 'wx'); 
 test('actual canonical product identity selects policy, never an AFS approval flag', () => {
   expect(consumerOriginalModule({ ...api, afs: true } as never)).toBe('api');
   expect(consumerOriginalModule({ package: '@undefineds.co/xpod-afs-darwin-arm64', target: 'darwin-arm64' })).toBe('afs');
+  expect(consumerOriginalModule({ package: '@undefineds.co/xpod-pi-durable-darwin-arm64', target: 'darwin-arm64' })).toBe('pi-durable');
+  expect(productConsumerOriginalLimits('pi-durable')).toEqual(productConsumerOriginalLimits('api'));
   expect(() => consumerOriginalModule({ package: api.package, target: 'darwin-arm64' })).toThrow('canonical actual product');
 });
 test('same-descriptor scan hashes complete multi-chunk bytes without a whole-file capture', () => fixture(root => {

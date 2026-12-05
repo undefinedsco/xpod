@@ -7,6 +7,7 @@ export interface ApiBunBuildOptions {
   format: 'esm' | 'cjs';
   external?: string[];
   metafile?: boolean;
+  sourcemap?: 'external';
   plugins?: Array<{ name: string; setup(build: {
     onLoad(options: { filter: RegExp }, callback: (args: { path: string }) => unknown): void;
   }): void }>;
@@ -14,7 +15,7 @@ export interface ApiBunBuildOptions {
 export interface ApiBunBuildResult {
   success: boolean;
   logs: unknown[];
-  outputs: Array<{ text(): Promise<string>; arrayBuffer(): Promise<ArrayBuffer> }>;
+  outputs: Array<{ path: string; text(): Promise<string>; arrayBuffer(): Promise<ArrayBuffer> }>;
   metafile?: ApiMetafile;
 }
 

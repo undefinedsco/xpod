@@ -1,7 +1,10 @@
+import { createHash } from 'node:crypto';
 import type { AuthContext, SolidAuthContext } from '../../auth/AuthContext';
 import type { StoreContext } from '../../chatkit/store';
 import type { AIConnectionInvocationConfig } from '../../../agents/types';
 import { requireCanonicalOrigin, requireCanonicalWebId, type GatewayDeployment, type InvocationTokenCodec } from './InvocationTokenCodec';
+import { normalizeVerifiedPodRoot } from '../pod/PodBaseUrlResolver';
+import { LOCAL_EXECUTION_PROOF_SCOPE, type LocalExecutionGrant, type LocalExecutionProofInput } from './LocalExecutionProof';
 
 // ACP can remain in an interactive authentication wait for five minutes.
 // Ten minutes covers that boundary plus the resumed turn while retaining a
@@ -72,6 +75,46 @@ export class AiConnectionsInvocationKeyIssuer {
       };
     }
     return this.issueScoped(auth, ['models:read', 'inference:write'], model);
+  }
+
+  /** The installed device has already re-leased its exact task grant and bound the Pod. */
+  public async issueForLocalExecution(context: StoreContext, grant: LocalExecutionGrant,
+    sessionId: string): Promise<AIConnectionInvocationConfig> {
+    const auth = requireTrustedSolidAuth(context.auth as AuthContext | undefined);
+    if (this.deployment !== 'local' || !auth.viaApiKey || !auth.authorizedPodUrl || !sessionId) {
+      throw new Error('Local execution proof requires the authorized Pod and session');
+    }
+    const invocation = await this.issue(context);
+    const issuedAt = this.now();
+    const localExecutionProof = this.codec.encode({
+      deployment: this.deployment,
+      issuer: this.issuer,
+      audience: this.audience,
+      webId: auth.webId,
+      podUrl: auth.authorizedPodUrl,
+      scopes: [LOCAL_EXECUTION_PROOF_SCOPE],
+      issuedAt,
+      expiresAt: new Date(issuedAt.getTime() + this.ttlMs),
+      jti: executionGrantBinding(grant, sessionId),
+    });
+    return { ...invocation, localExecutionProof };
+  }
+
+  public verifiesLocalExecution(input: LocalExecutionProofInput & LocalExecutionGrant): boolean {
+    if (this.deployment !== 'local') return false;
+    const claims = this.codec.decode(input.proof);
+    if (!claims) return false;
+    const now = this.now().getTime();
+    try {
+      return claims.deployment === this.deployment && claims.issuer === this.issuer &&
+        claims.audience === this.audience && claims.webId === input.webId &&
+        claims.podUrl === normalizeVerifiedPodRoot(input.podUrl) &&
+        claims.scopes.length === 1 && claims.scopes[0] === LOCAL_EXECUTION_PROOF_SCOPE &&
+        claims.issuedAt.getTime() <= now && claims.expiresAt.getTime() > now &&
+        claims.jti === executionGrantBinding(input, input.sessionId);
+    } catch {
+      return false;
+    }
   }
 
   public async issueClientConfiguration(context: StoreContext): Promise<AIConnectionInvocationConfig> {
@@ -165,6 +208,10 @@ export class AiConnectionsInvocationKeyIssuer {
 interface CachedInvocation {
   plaintext: string;
   expiresAt: Date;
+}
+
+function executionGrantBinding({ credentialRef, version }: LocalExecutionGrant, sessionId: string): string {
+  return createHash('sha256').update(JSON.stringify([LOCAL_EXECUTION_PROOF_SCOPE, credentialRef, version, sessionId])).digest('base64url');
 }
 
 function requireTrustedSolidAuth(auth: AuthContext | undefined): SolidAuthContext {

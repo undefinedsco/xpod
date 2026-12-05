@@ -5,6 +5,7 @@ import signal
 import threading
 import base64
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -22,6 +23,7 @@ FRESH_BYTES = 8 * 1024**3
 FLOOR_BYTES = 2 * 1024**3
 ARCHIVE_LIMIT = 512 * 1024**2
 REPOSITORY = 'undefinedsco/xpod'
+GITHUB_READ_TOKEN_KEYS = ('GH_TOKEN', 'GITHUB_TOKEN')
 # The preview product workflow, and the module release that builds what it publishes.
 WORKFLOWS = ('.github/workflows/api-module-product.yml', '.github/workflows/module-release.yml')
 
@@ -174,7 +176,51 @@ def waited_child_rss():
 
 
 def phase_environment(environment, name):
-    return {key: value for key, value in environment.items() if key not in ('GH_TOKEN', 'GITHUB_TOKEN')}
+    return {key: value for key, value in environment.items() if key not in GITHUB_READ_TOKEN_KEYS}
+
+
+def fetch_notice_verifier_release(repo, evidence, environment, deadline):
+    """Capture one public REST response in the producer parent. Never pass its token to a child."""
+    token = environment.get('GH_TOKEN') or environment.get('GITHUB_TOKEN')
+    if not token:
+        return None
+
+    # Read the coordinate from the existing reviewed verifier descriptor.
+    version = subprocess.check_output(
+        ['bun', '--no-env-file', '--no-install', '-e',
+         "import {reviewedNoticeVerifierPlan} from './scripts/lib/notice-source-attestation.ts';"
+         "console.log(reviewedNoticeVerifierPlan().version);"],
+        cwd=repo, env=phase_environment(environment, 'verifier-version'), text=True, timeout=15).strip()
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+        raise ValueError('Pinned notice verifier release version required')
+
+    endpoint = '/repos/cli/cli/releases/tags/v' + version
+    maximum = 512 * 1024
+    with parent_finalization_deadline(deadline):
+        connection = http.client.HTTPSConnection('api.github.com', timeout=15)
+        try:
+            # HTTPSConnection does not follow redirects. Keep the token on this exact GET.
+            connection.request('GET', endpoint, headers={
+                'Authorization': 'Bearer ' + token,
+                'Accept': 'application/vnd.github+json',
+                'Accept-Encoding': 'identity',
+                'User-Agent': 'xpod-reviewed-notice-verifier',
+            })
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    raise ValueError(f'Official notice verifier release metadata HTTP {response.status}')
+                body = response.read(maximum + 1)
+                if not body or len(body) > maximum:
+                    raise ValueError('Official notice verifier release metadata bound')
+                observation = dict(url='https://api.github.com' + endpoint, status=response.status,
+                                   contentType=response.getheader('Content-Type'),
+                                   contentLength=response.getheader('Content-Length'),
+                                   bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+            with (evidence / 'notice-verifier-release-metadata.original.json').open('xb') as original:
+                original.write(body)
+            return observation
+        finally:
+            connection.close()
 
 
 def closed_phase(receipt):
@@ -309,7 +355,8 @@ def produce(repo, output, target, environment=None, workspace_recipe='global-v1'
     target_info = target_identity(repo, target)
     before = source_state(repo)
     verifier_required=notice_verifier_requirement(repo,checked_supplements,before['sha'])
-    if identity is None:
+    workflow_invocation = identity is None
+    if workflow_invocation:
         # The public CLI has exactly one way to establish context. There is no
         # environment variable that can replace it.
         identity = context(environment, before)
@@ -374,7 +421,10 @@ def produce(repo, output, target, environment=None, workspace_recipe='global-v1'
                 raise ValueError('API product overall deadline')
             cwd, scoped = repo, phase_environment(environment, name)
             if name=='notice-verifier-acquire':
+                release = fetch_notice_verifier_release(repo, evidence, environment, started + 50 * 60) if workflow_invocation else None
+                remaining = 50 * 60 - (time.monotonic() - started)
                 request=dict(schemaVersion=1,deadlineUnixSeconds=time.time()+remaining,ceilingBytes=64*1024**2,supplements=list(map(str,checked_supplements)))
+                if release is not None:request['releaseMetadata']=release
                 with (evidence/'notice-verifier-request.original.json').open('x') as raw:json.dump(request,raw)
             stage, _ = supervise.run_stage(name, command, evidence, cwd, fresh_bytes=FLOOR_BYTES,
                                           stop_bytes=FLOOR_BYTES, timeout=min(timeout, remaining), environment=scoped)
@@ -432,7 +482,14 @@ def main(argv=None):
     parser.add_argument('--workspace-recipe',choices=['global-v1','api-ui-root-minimal-v2'],default='global-v1')
     parser.add_argument('--notice-supplement',action='append',default=[])
     args = parser.parse_args(argv)
-    result = produce(Path(__file__).resolve().parent.parent, Path(args.out), args.target, workspace_recipe=args.workspace_recipe,notice_supplements=args.notice_supplement)
+    # Keep the read token in parent-owned data. Git and Bun probes launched before
+    # the supervised phases must also inherit an environment without credentials.
+    environment = dict(os.environ)
+    for key in GITHUB_READ_TOKEN_KEYS:
+        os.environ.pop(key, None)
+    result = produce(Path(__file__).resolve().parent.parent, Path(args.out), args.target,
+                     environment=environment, workspace_recipe=args.workspace_recipe,
+                     notice_supplements=args.notice_supplement)
     print(json.dumps(result))
     return result
 

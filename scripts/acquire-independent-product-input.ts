@@ -11,6 +11,7 @@ import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
 import { MODULE_TARGETS } from '../packages/xpod-cli/src/module-catalog';
 import { productTargets } from './module-product-targets';
+import { PI_DURABLE_PRODUCT_WORKFLOW, PI_DURABLE_PRODUCT_MATERIAL_ROLE, piDurableProductArtifactName } from './pi-durable/product-contract';
 const { withOwnedTempRoot, assertOwnedTempParent } = createRequire(import.meta.url)('./lib/owned-temp-root.cjs');
 
 // Trust is program policy, not a caller-supplied workflow allowlist. Neither the
@@ -24,7 +25,7 @@ export function cliPublicationArtifactNames(input: { expectedSourceSha: string; 
 export const API_PRODUCT_WORKFLOW = '.github/workflows/api-module-product.yml';
 export const CSS_PRODUCT_WORKFLOW = '.github/workflows/css-module-product.yml';
 const CSS_ROUTED_PRODUCT_WORKFLOW='.github/workflows/css-native-products.yml';
-const PRODUCERS = new Set([CSS_ROUTED_PRODUCT_WORKFLOW,CLI_PRODUCT_WORKFLOW, '.github/workflows/agentfs-module-mounted-acceptance.yml', API_PRODUCT_WORKFLOW, CSS_PRODUCT_WORKFLOW]);
+const PRODUCERS = new Set([CSS_ROUTED_PRODUCT_WORKFLOW,CLI_PRODUCT_WORKFLOW, '.github/workflows/agentfs-module-mounted-acceptance.yml', API_PRODUCT_WORKFLOW, CSS_PRODUCT_WORKFLOW, PI_DURABLE_PRODUCT_WORKFLOW]);
 import moduleArtifactLimits from './lib/module-artifact-limits.json';
 const LIMITS = { packedBytes: PUBLICATION_DISK_LIMITS.outerPackedBytes, expandedBytes: PUBLICATION_DISK_LIMITS.outerExpandedBytes, members: moduleArtifactLimits.members };
 const METADATA_NAMES = ['run', 'workflow', 'artifact'] as const;
@@ -252,6 +253,10 @@ async function acquireProductInput(input: ArtifactAcquisitionInput, output: stri
     if (!registryConsumer && run.event !== 'pull_request' && input.sourceSha !== input.runHeadSha) fail('non-PR build source differs from run head');
     const workflow = await json('workflow', `actions/workflows/${run.workflow_id}`);
     if (workflow.id !== run.workflow_id || !(legacy ? ['.github/workflows/legacy-root-compat.yml', '.github/workflows/candidate.yml'].includes(workflow.path) : nativeOriginals ? [...(candidateRole?['.github/workflows/candidate.yml']:[]),'.github/workflows/agentfs-native-acceptance.yml','.github/workflows/build-qlever-macos-runtime.yml','.github/workflows/publish-qlever-runtime-sdk.yml',CSS_PRODUCT_WORKFLOW,CSS_ROUTED_PRODUCT_WORKFLOW].includes(workflow.path) : registryConsumer ? workflow.path === '.github/workflows/independent-publication.yml' : PRODUCERS.has(workflow.path)) || run.path?.split('@')[0] !== workflow.path) fail('untrusted producer workflow');
+    if (workflow.path === PI_DURABLE_PRODUCT_WORKFLOW
+      && (run.event !== 'workflow_dispatch' || input.sourceSha !== input.runHeadSha)) {
+      fail('Pi Durable product requires an exact dispatched workflow head');
+    }
     let producerJob: any, producerClosure: { source: string; completedAt: string } | undefined, legacyJobs: any;
     if (legacy) {
       // One metadata budget, including every response body; retries cannot reset it.
@@ -303,6 +308,8 @@ async function acquireProductInput(input: ArtifactAcquisitionInput, output: stri
       .concat((['api', 'css', 'afs'] as const).flatMap(module => MODULE_TARGETS.map(target => consumerName({ module, target: `${target.platform}-${target.arch}`, sourceSha: input.sourceSha, runId: input.runId, runAttempt: input.runAttempt }))));
     const allowedNames = candidateRole ? [candidateRole==='native-runtime'?candidateServiceNativeRuntimeArtifactName(input):candidateRole==='service'?`candidate-service-image-originals-${input.sourceSha}-${input.runId}-${input.runAttempt}`:`qlever-sdk-originals-service-trixie-linux-x64-${input.sourceSha}-${input.runId}-${input.runAttempt}`] : nativeOriginals && workflow.path === '.github/workflows/publish-qlever-runtime-sdk.yml' ? ['linux-x64','linux-arm64'].map(target=>`qlever-sdk-originals-${target}-${input.sourceSha}-${input.runId}-${input.runAttempt}`) : nativeOriginals ? workflow.path === '.github/workflows/agentfs-native-acceptance.yml' ? MODULE_TARGETS.map(target => `agentfs-native-${target.platform}-${target.arch}-${input.sourceSha}`) : (workflow.path === CSS_PRODUCT_WORKFLOW ? ['darwin-arm64'] : ['darwin-arm64','darwin-x64']).map(target => `qlever-local-runtime-${target}-${input.sourceSha}`).concat(workflow.path===CSS_ROUTED_PRODUCT_WORKFLOW?['linux-x64','linux-arm64'].map(target=>`qlever-local-runtime-${target}-${input.sourceSha}-${input.runId}-${input.runAttempt}`):[]).concat(workflow.path===CSS_ROUTED_PRODUCT_WORKFLOW?['linux-x64','linux-arm64'].map(target=>`qlever-sdk-originals-${target}-${input.sourceSha}-${input.runId}-${input.runAttempt}`):[]) : registryConsumer ? consumerNames.filter(name=>consumerModule!=='afs'||name.startsWith(archiveConsumer?'xpod-archive-consumer-afs-':'xpod-registry-consumer-afs-')) : legacy ? [`legacy-root-normal-afs-${input.sourceSha}-${input.runId}-${input.runAttempt}`] : workflow.path === CLI_PRODUCT_WORKFLOW
       ? [...['Linux', 'macOS'].map(os => `xpod-cli-${os}-${input.sourceSha}`), ...cliPublicationNames]
+      : workflow.path === PI_DURABLE_PRODUCT_WORKFLOW
+        ? MODULE_TARGETS.map(target => piDurableProductArtifactName(`${target.platform}-${target.arch}`, input))
       : [API_PRODUCT_WORKFLOW, CSS_PRODUCT_WORKFLOW,CSS_ROUTED_PRODUCT_WORKFLOW].includes(workflow.path)
         ? productTargets(workflow.path !== API_PRODUCT_WORKFLOW ? 'css' : 'api').filter(row => row.nativeSourceAvailable||workflow.path===CSS_ROUTED_PRODUCT_WORKFLOW)
           .map(row => `${workflow.path !== API_PRODUCT_WORKFLOW ? 'css' : 'api'}-module-products-${row.target}-${input.sourceSha}-${input.runId}-${input.runAttempt}`)
@@ -356,7 +363,7 @@ async function acquireProductInput(input: ArtifactAcquisitionInput, output: stri
           jobId: producerJob.id, jobName: producerJob.name, runId: producerJob.run_id,
           runAttempt: producerJob.run_attempt, headSha: producerJob.head_sha,
           headerStatus: producerJob.status, headerConclusion: producerJob.conclusion } } : {}),
-      materialRole: nativeOriginals ? 'native-admission-originals' : registryConsumer ? archiveConsumer?'archive-consumer-originals':'registry-consumer-originals' : legacy ? 'legacy-root-normal-js-originals' : cliPublication ? CLI_PUBLICATION_MATERIAL_ROLE : cliTestMaterial ? 'test-materials' : ([API_PRODUCT_WORKFLOW, CSS_PRODUCT_WORKFLOW,CSS_ROUTED_PRODUCT_WORKFLOW].includes(workflow.path) || (workflow.path === '.github/workflows/agentfs-module-mounted-acceptance.yml' && artifact.name.startsWith('afs-module-production-'))) ? 'controlled-preview-materials' : 'module-product-materials',
+      materialRole: nativeOriginals ? 'native-admission-originals' : registryConsumer ? archiveConsumer?'archive-consumer-originals':'registry-consumer-originals' : legacy ? 'legacy-root-normal-js-originals' : cliPublication ? CLI_PUBLICATION_MATERIAL_ROLE : cliTestMaterial ? 'test-materials' : workflow.path === PI_DURABLE_PRODUCT_WORKFLOW ? PI_DURABLE_PRODUCT_MATERIAL_ROLE : ([API_PRODUCT_WORKFLOW, CSS_PRODUCT_WORKFLOW,CSS_ROUTED_PRODUCT_WORKFLOW].includes(workflow.path) || (workflow.path === '.github/workflows/agentfs-module-mounted-acceptance.yml' && artifact.name.startsWith('afs-module-production-'))) ? 'controlled-preview-materials' : 'module-product-materials',
       repository: REPOSITORY, expectedSourceSha: input.sourceSha, runHeadSha: input.runHeadSha,
       runId: input.runId, runAttempt: input.runAttempt, artifactId: input.artifactId, workflowPath: workflow.path,
       archive: { path: 'artifact.zip', ...downloaded }, inventory,

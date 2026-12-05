@@ -87,7 +87,8 @@ class ModuleContextTests(unittest.TestCase):
 
     def test_package_build_driver_and_nonbuiltin_dependency_sources_are_available(self):
         manifest = json.loads((ROOT / 'package.json').read_text())
-        command = manifest['scripts']['build:packages']
+        self.assertIn('bun run build:runtime-packages', manifest['scripts']['build:packages'])
+        command = manifest['scripts']['build:runtime-packages']
         driver = 'scripts/build-afs-from-producer.ts'
         self.assertIn(driver, command); self.assertIn('!' + driver, self.rules)
         self.assertLess(command.index('--filter @undefineds.co/xpod-cli build &&'), command.index(driver))

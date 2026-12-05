@@ -317,6 +317,51 @@ describe('Task service Run materialization', () => {
     expect(backend.inputs).toHaveLength(1);
     expect(backend.inputs[0].prompt).toBe('summarize deploy\n\nEvent payload:\n{"version":"1.2.3"}');
   });
+
+  it('refuses a manual run of an assigned Task when no approved device resolves', async () => {
+    const store = new InMemoryStore<StoreContext>();
+    const backend = new RecordingRunBackend();
+    const service = new TaskService({
+      store,
+      executionBackend: backend,
+      bindExecutionDevice: async () => true,
+      resolveScheduledDevice: async () => undefined,
+    });
+    const context = {
+      userId: 'u1',
+      auth: {
+        type: 'solid',
+        webId: 'http://localhost/alice/profile/card#me',
+        clientId: 'task-client-id',
+        clientSecret: 'task-client-secret',
+      },
+    };
+    const authBinding = await createTaskAuthBinding(store, context);
+
+    const { task } = await service.createTask({
+      prompt: 'private assigned instruction',
+      workspace: workspaceRef,
+      runner: 'pi:codex',
+      triggerKind: TaskTriggerKind.INTERVAL,
+      intervalSeconds: 3600,
+      executionDeviceId: 'fixture-mini',
+      authBinding,
+    }, context);
+    const saveRun = vi.spyOn(store, 'saveRun');
+    const addItem = vi.spyOn(store, 'addThreadItem');
+
+    await expect(service.runNow(task.id, context)).rejects.toThrow('registered execution device');
+
+    expect(backend.inputs).toEqual([]);
+    expect(saveRun).not.toHaveBeenCalled();
+    expect(addItem).not.toHaveBeenCalled();
+    expect(await store.listRuns({ task: task.id }, context)).toEqual([]);
+    expect(await store.loadThreadItems({ thread_id: task.thread }, undefined, 100, 'asc', context))
+      .toMatchObject({ data: [] });
+    const persisted = await store.loadTask(task.id, context);
+    expect(persisted.lastRunAt).toBeUndefined();
+    expect(persisted.nextRunAt).toBe(task.nextRunAt);
+  });
 });
 
 

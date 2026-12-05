@@ -63,6 +63,60 @@ assert env['GH_TOKEN']=='test-secret'
 `);
 });
 
+test('the parent fetches fixed release metadata without handing its token to the version helper', () => {
+  python(`
+env={'GH_TOKEN':'fixture-read-token','PATH':'unchanged'}
+assert m.fetch_notice_verifier_release(repo,base,{},m.time.monotonic()+30) is None
+seen=[]
+def version(args,**kwargs):
+ assert kwargs['env']=={'PATH':'unchanged'}
+ assert 'reviewedNoticeVerifierPlan' in args[-1]
+ return '2.102.0\\n'
+m.subprocess.check_output=version
+class Response:
+ status=200
+ def __enter__(self):return self
+ def __exit__(self,*args):pass
+ def getheader(self,name):return {'Content-Type':'application/json','Content-Length':'2'}.get(name)
+ def read(self,limit):
+  assert limit==512*1024+1
+  return b'{}'
+class Connection:
+ def __init__(self,host,timeout):
+  assert host=='api.github.com' and timeout==15
+ def request(self,method,path,headers):
+  assert method=='GET' and path=='/repos/cli/cli/releases/tags/v2.102.0'
+  assert headers['Authorization']=='Bearer fixture-read-token'
+  seen.append('request')
+ def getresponse(self):return Response()
+ def close(self):seen.append('close')
+m.http.client.HTTPSConnection=Connection
+with tempfile.TemporaryDirectory(dir=base) as root:
+ d=pathlib.Path(root)
+ result=m.fetch_notice_verifier_release(repo,d,env,m.time.monotonic()+30)
+ assert result['sha256']==hashlib.sha256(b'{}').hexdigest()
+ assert result['bytes']==2 and result['contentLength']=='2' and result['status']==200
+ assert 'fixture-read-token' not in json.dumps(result)
+ assert (d/'notice-verifier-release-metadata.original.json').read_bytes()==b'{}'
+ assert seen==['request','close']
+`);
+});
+
+test('the CLI keeps its read token out of inherited preflight environments', () => {
+  python(`
+import os
+os.environ['GH_TOKEN']='fixture-read-token'
+os.environ['GITHUB_TOKEN']='fixture-secondary-token'
+def produce(*args,**kwargs):
+ assert kwargs['environment']['GH_TOKEN']=='fixture-read-token'
+ assert kwargs['environment']['GITHUB_TOKEN']=='fixture-secondary-token'
+ assert 'GH_TOKEN' not in os.environ and 'GITHUB_TOKEN' not in os.environ
+ return {'ok':True}
+m.produce=produce
+assert m.main(['--out',str(base/'unused'),'--target','linux-x64'])=={'ok':True}
+`);
+});
+
 test('exit zero alone never substitutes for actual closed process and raw evidence', () => {
   python(`good={'exit':0,'signal':None,'actualWait':True,'ownedGroupAbsentAfterWait':True,'rawClosedBeforeHash':True,'resourceStop':None,'supervisorError':None,'cleanupErrors':[]}
 assert m.closed_phase(good)
@@ -129,6 +183,11 @@ test('workflow keeps pilot preview permissions, triggers and separate failed dia
   expect(source).toContain('api-module-products-${{ matrix.target }}-');
   expect(source).toContain('api-module-diagnostics-${{ matrix.target }}-');
   expect(source).not.toContain('NPM_TOKEN');
+  const steps = workflow.jobs.products.steps;
+  const produce = steps.find((step: { name?: string }) => step.name === 'Produce the actual API preview once');
+  expect(produce.run).toContain('producer_args+=(--notice-supplement packages/xpod-api/notice-supplements)');
+  const evidence = steps.find((step: { name?: string }) => step.name === 'Upload preview product and its original evidence');
+  expect(evidence.with.path.split('\n')).toContain('${{ env.API_PRODUCT_ROOT }}/source-materials/');
   // Same-PR preview cancellation is the reviewed policy: it must cancel ONLY
   // pull_request runs, while push and manual dispatches stay in independent
   // groups (run_id fallback), so a staging push or a manual retry is never

@@ -24,7 +24,7 @@ const SLSA_PROVENANCE = 'https://slsa.dev/provenance/v1';
 export interface Expected { repository: string; sha: string; run: string }
 interface Attestation { predicateType: string; bundle: { dsseEnvelope: { payload: string } } }
 
-function packageIdentity(tarball: string): { name: string; version: string } {
+export function packageIdentity(tarball: string): { name: string; version: string } {
   const result = spawnSync('tar', ['-xzOf', tarball, 'package/package.json'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   if (result.status !== 0) throw new Error(`cannot read package.json from ${tarball}`);
   const manifest = JSON.parse(result.stdout);

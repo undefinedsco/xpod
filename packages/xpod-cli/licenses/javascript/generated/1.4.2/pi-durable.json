@@ -1,0 +1,164 @@
+{
+  "schemaVersion": 1,
+  "bunVersion": "1.4.2",
+  "prefixBytes": 2338,
+  "prefixSha256": "5e39dfda14e785386e34ad7514f0274fea79dc1565b952179f34f6827e71fa49",
+  "provenance": {
+    "artifact": "pi-durable",
+    "entry": "src/api/runs/PiDurableDeviceModule.ts",
+    "bunSourceCommit": "744846f844374847c902b5e7fd59b4342a51ef99",
+    "compilerRevision": "1.4.2+744846f84",
+    "observedCompilerSha256": "35d20dd0263e5c950194434b925454fdfa9ba6e4467da960410fa05b08a7a5b5",
+    "matchedHelpers": [
+      {
+        "name": "node:module:createRequire",
+        "sourcePath": "src/bundler/ParseTask.rs",
+        "sourceStart": 16317,
+        "sourceEnd": 16475,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "db1eb2fe86d7c7b6fe41643bf42ea97453ec740d5d62e7867d6e33b9a25aa2f0"
+      },
+      {
+        "name": "__create",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 282,
+        "sourceEnd": 311,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "9c4748e44b5082ab08476fb92c7c968682e5bf4018dd7d4ff99ff229734f5828"
+      },
+      {
+        "name": "__getProtoOf",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 360,
+        "sourceEnd": 401,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "dc991391d09956551499e0cacdd5152a819e5da694ad4d11664d07bdd57c18b0"
+      },
+      {
+        "name": "__defProp",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 402,
+        "sourceEnd": 440,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "cda030f109e7269529567b0f1d38d339f151936c0644db59d47e89620036e2ec"
+      },
+      {
+        "name": "__getOwnPropNames",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 441,
+        "sourceEnd": 492,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "ba2d9c76afed779a25537ec34cb22a9c7a17c67e43103dcdfe7f6ded4d1b93ad"
+      },
+      {
+        "name": "__getOwnPropDesc",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 493,
+        "sourceEnd": 548,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "a0c7cf5bd78aa2e42f4db888b89344a86f374a5c13ca696f9385846e579ee9bb"
+      },
+      {
+        "name": "__hasOwnProp",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 549,
+        "sourceEnd": 600,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "de496e31e2d06a14a1955d80567f4360e90b03214827583762cda8dac4bf6f7a"
+      },
+      {
+        "name": "__accessProp",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 821,
+        "sourceEnd": 871,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "75b81aa85d527907155a53cc2b44bb336485e8468981989521b6367a18f302b1"
+      },
+      {
+        "name": "__toESMCache_node",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 2013,
+        "sourceEnd": 2035,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "94db4102b69d3e8cab092747743d9bca903551913f1bb380d0e037e0e2bd5165"
+      },
+      {
+        "name": "__toESMCache_esm",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 2049,
+        "sourceEnd": 2070,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "874ded25df6db619501713b6c123c641955c9ba6f95c1a1e203adf5edf0256e1"
+      },
+      {
+        "name": "__toESM",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 2284,
+        "sourceEnd": 3292,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "1fe98ff6542499d46c49d01c6b6cc9023e53468c65fc9b92d358e27d3593681f"
+      },
+      {
+        "name": "__toCommonJS",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 3513,
+        "sourceEnd": 4081,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "8d4d7875b5c32bb769a90733bd341741c0d4660c231b5c14473fe05bc7679344"
+      },
+      {
+        "name": "__moduleCache",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 4095,
+        "sourceEnd": 4113,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "a0ef46b413effc19f722226bb8447d848041ee7d5165746a9aaf16881e3cbca4"
+      },
+      {
+        "name": "__commonJS",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 4153,
+        "sourceEnd": 4259,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "7dc70449807bdd61be27a366cfefcf649aa5c36f293ad366e6900f68f171f826"
+      },
+      {
+        "name": "__returnValue",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 4591,
+        "sourceEnd": 4618,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "cdb8c2ef30054519f66211cc041b4b98df78ffb198bef1d46bf54f9871954507"
+      },
+      {
+        "name": "__exportSetter",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 4619,
+        "sourceEnd": 4713,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "6f7dc012baf4537b1addbae1f0d68889bc78c4647f1d436d3d346c8ac16979bb"
+      },
+      {
+        "name": "__export",
+        "sourcePath": "src/runtime.js",
+        "sourceStart": 4715,
+        "sourceEnd": 4951,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "b87bc5a2a29786165ed500af754960eb57187e7ae9ffdcaac17693a394d6dc04"
+      },
+      {
+        "name": "__require",
+        "sourcePath": "src/bundler/ParseTask.rs",
+        "sourceStart": 16317,
+        "sourceEnd": 16475,
+        "sourceOffsetUnit": "utf16-code-units",
+        "emittedSha256": "af37a453775efe663844e4e3b6de373da75db0a5c8ab2bbace022bbb6f355f2d"
+      }
+    ]
+  },
+  "file": {
+    "sourcePath": "generated-prefix.js",
+    "object": "objects/5e39dfda14e785386e34ad7514f0274fea79dc1565b952179f34f6827e71fa49.txt",
+    "sha256": "5e39dfda14e785386e34ad7514f0274fea79dc1565b952179f34f6827e71fa49"
+  }
+}

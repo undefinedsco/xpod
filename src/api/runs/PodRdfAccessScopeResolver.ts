@@ -20,7 +20,7 @@ export class PodRdfAccessScopeResolver {
     if (workspace.protocol === 'file:') return undefined;
     const auth = input.context.auth as AuthContext | undefined;
     if (auth?.type !== 'solid') throw new Error('RDF Run context requires an authenticated Pod principal');
-    const pod = new URL(await resolveOwnerPodBaseUrl(auth.webId, this.options.podBaseUrlResolver));
+    const pod = new URL(await resolveOwnerPodBaseUrl(auth.webId, this.options.podBaseUrlResolver, auth));
     if (!isPodResource(workspace, pod) || workspace.hash || workspace.search) {
       throw new Error('RDF Run workspace must belong to the authenticated Pod');
     }

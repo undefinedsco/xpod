@@ -28,9 +28,34 @@ export const resolveLock=resolveLockShared;
 export function rootWorkspaceBuildRoles(root:Manifest,workspaces:ReadonlyMap<string,{path:string;manifest:Manifest}>,read:(name:string)=>Buffer){
  const recipe=root.scripts?.['build:packages'];
  if(typeof recipe!=='string'||!recipe.trim())return Object.freeze({roles:Object.freeze([]),pending:Object.freeze(['root-build-packages-recipe-unavailable'])});
+ const scripts = root.scripts!;
+ const commands: string[] = [];
+ const activeScripts = new Set<string>();
+ let commandCount = 0;
+ const expandScript = (name: string, script: string): void => {
+  if (activeScripts.has(name)) fail('cyclic root recipe script: ' + name);
+  if (activeScripts.size >= 16) fail('root recipe script nesting exceeds the limit');
+  activeScripts.add(name);
+  for (const command of script.split(' && ')) {
+   if (++commandCount > 512) fail('root recipe command count exceeds the limit');
+   const alias = /^bun run ([a-zA-Z0-9][a-zA-Z0-9:._-]*)$/u.exec(command)?.[1];
+   if (!alias) {
+    commands.push(command);
+    continue;
+   }
+   const nested = scripts[alias];
+   if (typeof nested !== 'string' || !nested.trim()) fail('root recipe script unavailable: ' + alias);
+   if (scripts['pre' + alias] !== undefined || scripts['post' + alias] !== undefined) {
+    fail('root recipe lifecycle hooks require review: ' + alias);
+   }
+   expandScript(alias, nested);
+  }
+  activeScripts.delete(name);
+ };
+ expandScript('build:packages', recipe);
  const roles:Array<{id:string;sequence:number;after:readonly string[];kind:string;workspace?:string;script?:string;cwd:string;argv:readonly string[];command:string;scriptCommand?:string;entryOriginals:readonly {path:string;sha256:string}[];declaredOutputCandidates:readonly string[]}> = [];
  const outputs=(value:unknown):string[]=>typeof value==='string'?[value]:value&&typeof value==='object'?Object.values(value).flatMap(outputs):[];
- for(const command of recipe.split(' && ')){
+ for(const command of commands){
   const sequence=roles.length+1,id='root-build-packages-'+String(sequence).padStart(2,'0');
   const filtered=/^bun run --filter (?:'([^']+)'|"([^"]+)"|([^\s]+)) ([a-zA-Z0-9:_-]+)$/u.exec(command);
   const originals:Array<{path:string;sha256:string}>=[];

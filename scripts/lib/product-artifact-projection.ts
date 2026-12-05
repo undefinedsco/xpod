@@ -28,9 +28,10 @@ export function productOriginal(file: string, expected?: string): Buffer {
 }
 
 /** Common producer claims only: transport comparison is not independent admission. */
-export function assertPreviewProductContext(producer: any, custody: any, run: any, workflowPath: string, kind: string, expectedTarget = 'darwin-arm64'): any {
+export function assertPreviewProductContext(producer: any, custody: any, run: any, workflowPath: string, kind: string,
+  expectedTarget = 'darwin-arm64', expectedStatus = 'controlled-preview-materials'): any {
   const context = producer?.context;
-  if (producer?.schemaVersion !== 1 || producer.kind !== kind || producer.status !== 'controlled-preview-materials'
+  if (producer?.schemaVersion !== 1 || producer.kind !== kind || producer.status !== expectedStatus
     || !context || context.repository !== custody.repository || context.workflowPath !== workflowPath
     || typeof context.workflowRef !== 'string' || !context.workflowRef.startsWith(`${custody.repository}/${workflowPath}@`)
     || !/^[a-f0-9]{40}$/u.test(context.workflowSha) || context.runId !== custody.runId || context.runAttempt !== custody.runAttempt
@@ -39,7 +40,8 @@ export function assertPreviewProductContext(producer: any, custody: any, run: an
     || producer.sourceBefore?.sha !== context.actualCheckoutSha || producer.sourceAfter?.sha !== context.actualCheckoutSha
     || producer.sourceBefore.status !== '' || producer.sourceAfter.status !== ''
     || producer.published !== false || producer.releaseQualified !== false || producer.consumerValidated !== false
-    || producer.legalClearance !== false || producer.nativeAdmission !== false) fail('producer context/source/preview binding mismatch');
+    || producer.legalClearance !== false || producer.nativeAdmission !== false) fail(expectedStatus === 'controlled-preview-materials'
+    ? 'producer context/source/preview binding mismatch' : 'producer context/source/candidate binding mismatch');
   return context;
 }
 

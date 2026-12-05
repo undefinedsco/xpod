@@ -103,7 +103,7 @@ staging 上连续几轮 RC 失败，原因都在外部，已逐个处理（只�
 - [x] S1 包检查与安装验收脚本独立成命令（#239）
 - [ ] S2 新发布工作流，先用 CLI/client 跑通到 `next` 并提升（工作流 #240；provenance 需要 `repository.url`，#243 在打包清单里写入；首次发布待重跑）
 - [ ] S3 API 瘦身：[#254](https://github.com/undefinedsco/xpod/pull/254) 移除 API 包内的 Claude Code ACP 与 Codex ACP。ACP 按需下载由独立主线交付。
-- [ ] S4 API/CSS/AFS 四平台首发。API 在 ACP 移出后从 `staging` 跑四平台 `api/check`，据报告记录解包大小和检查结果。[基线运行](https://github.com/undefinedsco/xpod/actions/runs/46278016883) 的 darwin-arm64、darwin-x64、linux-arm64、linux-x64 分别为 398.8、406.4、413.7、422.7 MiB。
+- [ ] S4 API/CSS/AFS 四平台首发。PR #254 的合入提交 `0fde7c400` 在四个平台通过 `api/check`。解包大小依次为 darwin-arm64 260.20、darwin-x64 260.17、linux-arm64 260.05、linux-x64 260.00 MiB，均低于 360 MiB。 [原始报告](https://github.com/undefinedsco/xpod/actions/runs/46695743286)。[基线运行](https://github.com/undefinedsco/xpod/actions/runs/46278016883) 的 darwin-arm64、darwin-x64、linux-arm64、linux-x64 分别为 398.8、406.4、413.7、422.7 MiB。 [`staging` 发布运行](https://github.com/undefinedsco/xpod/actions/runs/46812562362) 已通过同一工作流内的四平台包检查和 Bun/Node 安装，解包为 darwin-arm64 259.90、darwin-x64 259.87、linux-arm64 259.75、linux-x64 259.70 MiB。npm 上传首包返回 E503，待完成注册表回读、安装与提升。
 - [ ] S5 桌面去掉 API 预置，改按需下载；RC/stable 桌面构建删去 API 构建
 - [ ] S6 删除旧独立发布工作流与只服务模块发布的准入代码
   - **提前**：旧准入里 API 构建流水线的"完整源码配方"（`module-source-phases.ts` / `github-origin.ts`）逐字节绑定 CLI/client 的 `package.json`，RC 桌面构建也走同一检查。结果是 CLI 每升一次版本，API 配方和 RC 桌面构建就会失败，CLI 实际上无法独立发版。先解开这层依赖：API 配方不应绑定 CLI 的清单（2026-11-28 #243 发现，当时改用发布时写入打包清单绕开）

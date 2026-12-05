@@ -7,21 +7,32 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { c as packTar, x as extractTar, Header } from 'tar';
 import { gzipSync } from 'node:zlib';
-import { ModuleStore, type ModuleManifest } from '../src/module-store';
-import { MODULE_CATALOG } from '../src/module-catalog';
+import { ModuleStore, type AdmittedModule, type ModuleManifest } from '../src/module-store';
+import { acquireModuleLibrary, acquireModuleLibraryFirstUse } from '../src/module-library';
+import { MODULE_CATALOG, modulePackageName, moduleTarget } from '../src/module-catalog';
 import { withModuleOwnedLock } from '../src/module-owned-lock';
 
 const roots: string[] = [];
+// Explicit fixtures follow the real host target the offline default store resolves.
+const hostTarget = moduleTarget(process.platform, process.arch)!;
+const hostDir = `${hostTarget.platform}-${hostTarget.arch}`;
+const hostPackageName = (id: string) => modulePackageName(id, hostTarget.platform, hostTarget.arch)!;
+// A supported target that is genuinely NOT this host, for incompatibility cases.
+const foreignPlatform = hostTarget.platform === 'linux' ? 'darwin' : 'linux';
 const coreSource = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src');
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 async function fixture(options: { version?: string; api?: number; link?: boolean; drift?: boolean; wrongPlatform?: boolean; source?: string;
+  id?: 'afs' | 'pi-durable' | 'claude-acp'; platform?: string; arch?: string;
   inventoryCase?: 'many' | 'late-tamper' | 'duplicate' | 'extra'; archiveMtime?: Date; blockedParent?: boolean; beforeArchive?: (storeRoot: string) => Promise<void>;
   payload?: 'valid' | 'digest' | 'manifest' | 'traversal' | 'unbound' } = {}) {
   const base = path.resolve('.test-data/cli-modules'); await mkdir(base, { recursive: true });
   const root = await mkdtemp(path.join(base, 'case-')); roots.push(root);
   const packageRoot = path.join(root, 'input/package'); await mkdir(path.join(packageRoot, 'dist'), { recursive: true });
   const source = options.source ?? 'process.exit(Number(process.argv[2] ?? 0));\n'; const version = options.version ?? '0.1.0';
-  const manifest: ModuleManifest = { schemaVersion: 1, id: 'afs', cliApiVersion: options.api ?? 1, platform: options.wrongPlatform ? 'linux' : 'darwin', arch: 'arm64', entry: 'dist/entry.mjs',
+  const id = options.id ?? 'afs';
+  const platform = options.platform ?? hostTarget.platform; const arch = options.arch ?? hostTarget.arch;
+  const packageName = modulePackageName(id, platform, arch)!;
+  const manifest: ModuleManifest = { schemaVersion: 1, id, cliApiVersion: options.api ?? 1, platform: options.wrongPlatform ? foreignPlatform : platform, arch, entry: 'dist/entry.mjs',
     files: [{ path: 'dist/entry.mjs', sha256: createHash('sha256').update(options.drift ? 'different' : source).digest('hex'), size: Buffer.byteLength(source), mode: 0o644 }] };
   await writeFile(path.join(packageRoot, 'dist/entry.mjs'), source); await chmod(path.join(packageRoot, 'dist/entry.mjs'), 0o644);
   if (options.inventoryCase) {
@@ -36,7 +47,7 @@ async function fixture(options: { version?: string; api?: number; link?: boolean
     if (options.inventoryCase === 'extra') await writeFile(path.join(packageRoot, 'dist/undeclared.txt'), 'unbound');
   }
   if (options.payload) await toPayloadForm(packageRoot, manifest, options.payload);
-  await writeFile(path.join(packageRoot, 'package.json'), JSON.stringify({ name: '@undefineds.co/xpod-afs-darwin-arm64', version, xpodModule: manifest,
+  await writeFile(path.join(packageRoot, 'package.json'), JSON.stringify({ name: packageName, version, xpodModule: manifest,
     scripts: { postinstall: 'exit 99' } }));
   if (options.link) await symlink('/etc/passwd', path.join(packageRoot, 'escape'));
   const tarball = path.join(root, 'module.tgz'); await packTar({ gzip: true, file: tarball, cwd: path.dirname(packageRoot), mtime: options.archiveMtime }, ['package']);
@@ -50,14 +61,17 @@ async function fixture(options: { version?: string; api?: number; link?: boolean
     chunks.push(Buffer.alloc(1024)); await writeFile(tarball, gzipSync(Buffer.concat(chunks)));
   }
   const bytes = await readFile(tarball); const integrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
-  let downloads = 0; let corrupt = false; let denied = false;
+  let downloads = 0; let corrupt = false; let denied = false; let requests = 0;
   const request = (async (input: string | URL | Request) => {
+    requests++;
     if (denied) return new Response('', { status: 404 });
     if (String(input).endsWith('.tgz')) { await options.beforeArchive?.(path.join(root, 'store')); downloads++; return new Response(corrupt ? Buffer.from('changed') : bytes); }
-    return Response.json({ name: '@undefineds.co/xpod-afs-darwin-arm64', version, dist: { integrity, tarball: 'https://registry.npmjs.org/afs.tgz' } });
+    return Response.json({ name: packageName, version, dist: { integrity, tarball: `https://registry.npmjs.org/${id}.tgz` } });
   }) as typeof fetch;
-  const store = new ModuleStore({ root: path.join(root, 'store'), platform: 'darwin', arch: 'arm64', fetch: request });
-  return { root, store, tarball, integrity, get downloads() { return downloads; }, corrupt: () => { corrupt = true; }, deny: () => { denied = true; } };
+  const store = new ModuleStore({ root: path.join(root, 'store'), platform, arch, fetch: request });
+  return { root, store, tarball, integrity, request,
+    get downloads() { return downloads; }, get requests() { return requests; },
+    corrupt: () => { corrupt = true; }, deny: () => { denied = true; } };
 }
 
 /** Move every file into the registry payload archive, optionally hostile, the way module-release publishes it. */
@@ -89,9 +103,9 @@ import {createRequire} from 'node:module';globalThis.require=createRequire(impor
 const {readFile,readdir}=await import('node:fs/promises');
 const {ModuleStore}=await import(${JSON.stringify(path.join(coreSource, 'module-store.ts'))});
 const bytes=await readFile(${JSON.stringify(f.tarball)});
-const store=new ModuleStore({root:${JSON.stringify(path.join(f.root, 'probe-store'))},platform:'darwin',arch:'arm64',fetch:async input=>String(input).endsWith('.tgz')?new Response(bytes):Response.json({name:'@undefineds.co/xpod-afs-darwin-arm64',version:'0.1.0',dist:{integrity:${JSON.stringify(f.integrity)},tarball:'https://registry.npmjs.org/afs.tgz'}})});
+const store=new ModuleStore({root:${JSON.stringify(path.join(f.root, 'probe-store'))},platform:${JSON.stringify(hostTarget.platform)},arch:${JSON.stringify(hostTarget.arch)},fetch:async input=>String(input).endsWith('.tgz')?new Response(bytes):Response.json({name:${JSON.stringify(hostPackageName('afs'))},version:'0.1.0',dist:{integrity:${JSON.stringify(f.integrity)},tarball:'https://registry.npmjs.org/afs.tgz'}})});
 let code;try {await store.install('afs');}catch(error){code=error.code;}
-const directory=store.root+'/afs/darwin-arm64';const immediate=await readdir(directory);
+const directory=store.root+'/afs/${hostDir}';const immediate=await readdir(directory);
 await new Promise(resolve=>setTimeout(resolve,300));
 console.log(JSON.stringify({code,immediate,later:await readdir(directory),current:await store.current('afs')??null}));
 `);
@@ -106,7 +120,7 @@ test('a staging cleanup failure preserves the primary installation error', async
   if (process.getuid?.() === 0) return; // A privileged user bypasses the deterministic filesystem permission fault.
   let protectedDirectory = '';
   const f = await fixture({ drift: true, beforeArchive: async storeRoot => {
-    const parent = path.join(storeRoot, 'afs/darwin-arm64');
+    const parent = path.join(storeRoot, 'afs', hostDir);
     const stage = (await readdir(parent)).find(name => name.startsWith('.install-'))!;
     protectedDirectory = path.join(parent, stage, 'protected');
     await mkdir(protectedDirectory); await writeFile(path.join(protectedDirectory, 'file'), 'cleanup denied');
@@ -127,12 +141,12 @@ test('first use installs once, pins the version, relays exit status and never ex
   expect(await f.store.run('afs', ['7'])).toBe(7); expect(f.downloads).toBe(1);
   expect(await f.store.run('agent-fs', ['0'])).toBe(0); expect(f.downloads).toBe(1);
   expect((await f.store.current('afs'))?.version).toBe('0.1.0');
-  expect((await readdir(path.join(f.store.root, 'afs/darwin-arm64'))).some(name => name.startsWith('.install-'))).toBe(false);
+  expect((await readdir(path.join(f.store.root, 'afs', hostDir))).some(name => name.startsWith('.install-'))).toBe(false);
 });
 test('a registry payload copy installs the same files, runs and keeps no payload archive', async () => {
   const f = await fixture({ payload: 'valid', inventoryCase: 'many' });
   expect(await f.store.run('afs', ['5'])).toBe(5);
-  const installed = path.join(f.store.root, 'afs/darwin-arm64', (await f.store.current('afs'))!.version, 'package');
+  const installed = path.join(f.store.root, 'afs', hostDir, (await f.store.current('afs'))!.version, 'package');
   expect((await readdir(installed)).sort()).toEqual(['dist', 'package.json']);
   expect(await readFile(path.join(installed, 'dist/file-11.txt'), 'utf8')).toBe('inventory-11');
 });
@@ -141,13 +155,13 @@ for (const [kind, code] of [['digest', 'module_payload_invalid'], ['manifest', '
   const f = await fixture({ payload: kind });
   expect((await f.store.install('afs').then(() => undefined, error => error))?.code).toBe(code);
   expect(await f.store.current('afs')).toBeUndefined();
-  expect((await readdir(path.join(f.store.root, 'afs/darwin-arm64'))).some(name => name.startsWith('.install-'))).toBe(false);
+  expect((await readdir(path.join(f.store.root, 'afs', hostDir))).some(name => name.startsWith('.install-'))).toBe(false);
 });
 test('archive integrity failure leaves no selection or partial install', async () => {
   const f = await fixture(); f.corrupt();
   expect(await f.store.install('afs').then(() => null, cause => cause.code)).toBe('module_integrity_failed');
   expect(await f.store.current('afs')).toBeUndefined();
-  expect(await readdir(path.join(f.store.root, 'afs/darwin-arm64'))).toEqual([]);
+  expect(await readdir(path.join(f.store.root, 'afs', hostDir))).toEqual([]);
 });
 test('admitted entry remains locked until the consuming lifecycle completes', async () => {
   const f = await fixture();
@@ -165,7 +179,7 @@ test('admission rejects duplicate aliases before installation and checks install
   await expect(f.store.withAdmittedModules(['afs', 'agent-fs'], async () => {})).rejects.toThrow();
   expect(f.downloads).toBe(0);
   await f.store.install('afs');
-  await writeFile(path.join(f.store.root, 'afs/darwin-arm64/0.1.0/package/dist/entry.mjs'), 'changed');
+  await writeFile(path.join(f.store.root, `afs/${hostDir}/0.1.0/package/dist/entry.mjs`), 'changed');
   let consumed = false;
   await expect(f.store.withAdmittedModules(['afs'], async () => { consumed = true; })).rejects.toThrow();
   expect(consumed).toBe(false);
@@ -182,7 +196,7 @@ test('links cannot escape extraction even when the tarball SRI is valid', async 
 });
 test('installed bytes are checked before executing and no reinstall fallback hides corruption', async () => {
   const f = await fixture(); await f.store.install('afs');
-  await writeFile(path.join(f.store.root, 'afs/darwin-arm64/0.1.0/package/dist/entry.mjs'), 'process.exit(0);');
+  await writeFile(path.join(f.store.root, `afs/${hostDir}/0.1.0/package/dist/entry.mjs`), 'process.exit(0);');
   expect(await f.store.run('afs', []).then(() => null, cause => cause.code)).toBe('module_file_changed'); expect(f.downloads).toBe(1);
 });
 test('unavailable updates preserve the successful current version; removal only deletes modules', async () => {
@@ -195,7 +209,7 @@ test('unavailable updates preserve the successful current version; removal only 
 test('unknown modules, version paths, unsupported targets and active locks fail clearly', async () => {
   const f = await fixture(); expect(await f.store.install('../afs').then(() => null, cause => cause.code)).toBe('module_unknown');
   expect(await f.store.install('afs', '../version').then(() => null, cause => cause.code)).toBe('module_version_invalid');
-  await mkdir(f.store.root, { recursive: true, mode: 0o700 }); await mkdir(path.join(f.store.root, 'afs-darwin-arm64.lock'));
+  await mkdir(f.store.root, { recursive: true, mode: 0o700 }); await mkdir(path.join(f.store.root, `afs-${hostDir}.lock`));
   expect(await f.store.install('afs').then(() => null, cause => cause.code)).toBe('module_busy');
   expect(await new ModuleStore({ root: f.store.root, platform: 'win32' }).install('afs').then(() => null, cause => cause.code)).toBe('module_platform_unsupported');
   expect(new Set(MODULE_CATALOG.flatMap(row => [...row.commands])).size).toBe(4);
@@ -323,7 +337,7 @@ for (const runtime of ['bun', 'node']) {
       await writeFile(script, `import { ModuleStore } from ${JSON.stringify(bundled)};
 import { writeFile } from 'node:fs/promises';
 const before = ['SIGINT','SIGTERM'].map(s => process.listenerCount(s));
-const status = await new ModuleStore({root:process.argv[2],platform:'darwin',arch:'arm64'}).run('afs',[process.argv[3]]);
+const status = await new ModuleStore({root:process.argv[2],platform:${JSON.stringify(hostTarget.platform)},arch:${JSON.stringify(hostTarget.arch)}}).run('afs',[process.argv[3]]);
 await writeFile(process.argv[4], JSON.stringify({status,before,after:['SIGINT','SIGTERM'].map(s => process.listenerCount(s))}));
 process.exitCode=status;
 `);
@@ -428,7 +442,7 @@ test('diagnostics: observer failures never alter successful install or original 
 });
 test('diagnostics: lock acquisition completes before metadata work and failures mark only acquisition', async () => {
   const f = await fixture(); await mkdir(f.store.root, { recursive: true, mode: 0o700 });
-  await writeFile(path.join(f.store.root, 'afs-darwin-arm64.lock'), 'legacy busy lock');
+  await writeFile(path.join(f.store.root, `afs-${hostDir}.lock`), 'legacy busy lock');
   const events: import('../src/module-install-diagnostics').ModuleInstallDiagnostic[] = [];
   const failure = await f.store.install('afs', '0.1.0', event => events.push(event)).catch(error => error);
   expect(failure.code).toBe('module_busy');
@@ -440,7 +454,7 @@ test('bounded inventory verification covers files beyond the first worker batch 
   const valid = await fixture({ inventoryCase: 'many' });
   await valid.store.install('afs');
   expect((await valid.store.current('afs'))?.version).toBe('0.1.0');
-  const lastFile = path.join(valid.store.root, 'afs/darwin-arm64/0.1.0/package/dist/file-11.txt');
+  const lastFile = path.join(valid.store.root, `afs/${hostDir}/0.1.0/package/dist/file-11.txt`);
   await chmod(lastFile, 0o755);
   expect(await valid.store.current('afs').then(() => null, cause => cause.code)).toBe('module_file_changed');
   await chmod(lastFile, 0o644);
@@ -451,7 +465,7 @@ test('bounded inventory verification covers files beyond the first worker batch 
     const f = await fixture({ inventoryCase });
     expect(await f.store.install('afs').then(() => null, cause => cause.code)).toBe(code);
     expect(await f.store.current('afs')).toBeUndefined();
-    expect(await readdir(path.join(f.store.root, 'afs/darwin-arm64'))).toEqual([]);
+    expect(await readdir(path.join(f.store.root, 'afs', hostDir))).toEqual([]);
   }
 });
 
@@ -465,7 +479,7 @@ test('installation skips historical archive mtime restoration while retaining co
   expect((await lstat(path.join(control, relative))).mtimeMs).toBe(historical.getTime());
   const originalUmask = process.umask(0o077);
   try { await f.store.install('afs'); } finally { process.umask(originalUmask); }
-  const installed = path.join(f.store.root, 'afs/darwin-arm64/0.1.0');
+  const installed = path.join(f.store.root, `afs/${hostDir}/0.1.0`);
   const filename = path.join(installed, relative); const stat = await lstat(filename);
   expect(stat.mtimeMs).not.toBe(historical.getTime());
   expect(stat.mode & 0o7777).toBe(0o644);
@@ -488,14 +502,14 @@ async function seedFixture() {
   const root = await mkdtemp(path.join(base, 'seed-')); roots.push(root);
   const seed = path.join(root, 'bundle', 'modules'); const store = path.join(root, 'owned', 'modules');
   const version = '0.1.0'; const source = 'process.exit(0);\n';
-  const dir = path.join(seed, 'afs', 'darwin-arm64', version, 'package');
+  const dir = path.join(seed, 'afs', hostDir, version, 'package');
   await mkdir(dir, { recursive: true });
   await writeFile(path.join(dir, 'entry.mjs'), source);
   await chmod(path.join(dir, 'entry.mjs'), 0o644);
-  const manifest: ModuleManifest = { schemaVersion: 1, id: 'afs', cliApiVersion: 1, platform: 'darwin', arch: 'arm64',
+  const manifest: ModuleManifest = { schemaVersion: 1, id: 'afs', cliApiVersion: 1, platform: hostTarget.platform, arch: hostTarget.arch,
     entry: 'entry.mjs', files: [{ path: 'entry.mjs', sha256: createHash('sha256').update(source).digest('hex'),
       size: Buffer.byteLength(source), mode: 0o644 }] };
-  await writeFile(path.join(dir, 'package.json'), JSON.stringify({ name: '@undefineds.co/xpod-afs-darwin-arm64',
+  await writeFile(path.join(dir, 'package.json'), JSON.stringify({ name: hostPackageName('afs'),
     version, xpodModule: manifest }));
   return { root, seed, store, version };
 }
@@ -512,7 +526,7 @@ test('an owned store imports a packaged capability from a READ-ONLY seed', async
   };
   freeze(f.seed);
   try {
-    const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64' });
+    const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
     let admitted: readonly unknown[] = [];
     await store.withAdmittedModules(['afs'], async modules => { admitted = modules; });
     expect(admitted.length).toBe(1);
@@ -533,7 +547,7 @@ test('an owned store imports a packaged capability from a READ-ONLY seed', async
 test('an offline store fails closed when the seed lacks the capability', async () => {
   const f = await seedFixture();
   const empty = path.join(f.root, 'bundle-empty', 'modules'); await mkdir(empty, { recursive: true });
-  const store = new ModuleStore({ root: f.store, seed: empty, offline: true, platform: 'darwin', arch: 'arm64' });
+  const store = new ModuleStore({ root: f.store, seed: empty, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
   const failure = await store.withAdmittedModules(['afs'], async () => {})
     .then(() => undefined, error => error as { message?: string });
   expect(String(failure?.message)).toContain('not staged');
@@ -544,7 +558,7 @@ test('seed staging preserves every manifest mode exactly, including files that s
   // A second manifest file with the other allowed mode proves the staging pass is
   // driven by the manifest, not by a hardcoded 0600/0644.
   const executable = '#!/bin/sh\nexit 0\n';
-  const packageDir = path.join(f.seed, 'afs', 'darwin-arm64', f.version, 'package');
+  const packageDir = path.join(f.seed, 'afs', hostDir, f.version, 'package');
   await writeFile(path.join(packageDir, 'run.sh'), executable);
   await chmod(path.join(packageDir, 'run.sh'), 0o600);
   const manifestPath = path.join(packageDir, 'package.json');
@@ -554,7 +568,7 @@ test('seed staging preserves every manifest mode exactly, including files that s
     size: Buffer.byteLength(executable), mode: 0o755 });
   await writeFile(manifestPath, JSON.stringify(manifest));
 
-  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64' });
+  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
   // Use the admitted module's OWN cwd: a seed import is published under the
   // packaged tree, so the location comes from the store, never from a guess.
   const admitted = await store.withAdmittedModules(['afs'], async modules => modules[0]!);
@@ -570,7 +584,7 @@ test('seed staging preserves every manifest mode exactly, including files that s
 
 test('a second admission reuses the already imported module', async () => {
   const f = await seedFixture();
-  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64' });
+  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
   await store.withAdmittedModules(['afs'], async () => {});
   const first = await store.current('afs');
   await store.withAdmittedModules(['afs'], async () => {});
@@ -584,7 +598,7 @@ test('store options are per-instance and never read a process-wide snapshot', as
   try {
     // An explicit non-offline store must still be able to use its own root even
     // while the environment carries an unrelated flag.
-    const store = new ModuleStore({ root: f.store, platform: 'darwin', arch: 'arm64' });
+    const store = new ModuleStore({ root: f.store, platform: hostTarget.platform, arch: hostTarget.arch });
     expect(store.root).toBe(path.resolve(f.store));
   } finally {
     if (previous === undefined) delete process.env.XPOD_MODULES_OFFLINE;
@@ -594,13 +608,13 @@ test('store options are per-instance and never read a process-wide snapshot', as
 
 
 /** Write one seed version directory with a real xpodModule manifest. */
-async function writeSeedVersion(seed: string, version: string, source: string, id: 'afs' | 'api' = 'afs'): Promise<void> {
-  const dir = path.join(seed, id, 'darwin-arm64', version, 'package');
+async function writeSeedVersion(seed: string, version: string, source: string, id: 'afs' | 'api' | 'pi-durable' = 'afs'): Promise<void> {
+  const dir = path.join(seed, id, hostDir, version, 'package');
   await mkdir(dir, { recursive: true });
-  const name = id === 'afs' ? '@undefineds.co/xpod-afs-darwin-arm64' : '@undefineds.co/xpod-api-darwin-arm64';
+  const name = hostPackageName(id);
   await writeFile(path.join(dir, 'entry.mjs'), source);
   await chmod(path.join(dir, 'entry.mjs'), 0o644);
-  const manifest: ModuleManifest = { schemaVersion: 1, id, cliApiVersion: 1, platform: 'darwin', arch: 'arm64',
+  const manifest: ModuleManifest = { schemaVersion: 1, id, cliApiVersion: 1, platform: hostTarget.platform, arch: hostTarget.arch,
     entry: 'entry.mjs', files: [{ path: 'entry.mjs', sha256: createHash('sha256').update(source).digest('hex'),
       size: Buffer.byteLength(source), mode: 0o644 }] };
   await writeFile(path.join(dir, 'package.json'), JSON.stringify({ name, version, xpodModule: manifest }));
@@ -610,7 +624,7 @@ test('a seed with more than one version directory is rejected as ambiguous', asy
   const f = await seedFixture();
   await writeSeedVersion(f.seed, '0.1.0-preview.9', 'process.exit(0);\n');
   await writeSeedVersion(f.seed, '0.1.0-preview.10', 'process.exit(0);\n');
-  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64' });
+  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
   const failure = await store.withAdmittedModules(['afs'], async () => {})
     .then(() => null, cause => cause as { code?: string });
   expect(failure?.code).toBe('module_seed_ambiguous');
@@ -618,7 +632,7 @@ test('a seed with more than one version directory is rejected as ambiguous', asy
 
 test('an updated same-version seed re-imports instead of reusing stale bytes', async () => {
   const f = await seedFixture();
-  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64' });
+  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
   const oldEntry = await store.withAdmittedModules(['afs'], async modules => modules[0]!.entry);
   const first = await store.current('afs');
   // Same declared version, different packaged bytes: the seed is the authority.
@@ -635,7 +649,7 @@ test('an updated same-version seed re-imports instead of reusing stale bytes', a
 
 test('a failed seed publication preserves the prior selection and its executable', async () => {
   const f = await seedFixture();
-  const options = { root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64' };
+  const options = { root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch };
   const store = new ModuleStore(options);
   const oldEntry = await store.withAdmittedModules(['afs'], async modules => modules[0]!.entry);
   const previous = await store.current('afs');
@@ -662,9 +676,9 @@ console.log(JSON.stringify({ code, current: await store.current('afs') }));
 
 test('a copy failure in the bounded staging pool drains every started copy and never publishes', async () => {
   const f = await seedFixture();
-  const options = { root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64' };
+  const options = { root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch };
   // Several extra files so more than one pool worker is guaranteed to start.
-  const packageDir = path.join(f.seed, 'afs', 'darwin-arm64', f.version, 'package');
+  const packageDir = path.join(f.seed, 'afs', hostDir, f.version, 'package');
   const manifestPath = path.join(packageDir, 'package.json');
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as { xpodModule: ModuleManifest };
   for (let index = 0; index < 16; index += 1) {
@@ -701,7 +715,7 @@ const current = await store.current('afs');
 // The published root for a SEED import is packaged/<manifestSha>/<id>/<platform>/:
 // read the REAL location, never a guessed legacy one.
 const manifestSha = ${JSON.stringify(createHash('sha256').update(JSON.stringify(manifest)).digest('hex'))};
-const publishedRoot = ${JSON.stringify(path.join(f.store, 'packaged'))} + '/' + manifestSha + '/afs/darwin-arm64';
+const publishedRoot = ${JSON.stringify(path.join(f.store, 'packaged'))} + '/' + manifestSha + '/afs/${hostDir}';
 const entries = await original.readdir(publishedRoot);
 const leftovers = entries.filter(name => name.startsWith('.seed-'));
 const publishedVersionTree = entries.includes(${JSON.stringify(f.version)});
@@ -737,13 +751,13 @@ console.log(JSON.stringify({ code, current: current ?? null, entries, leftovers,
 
 test('an upgraded seed version replaces the older selection without partial reuse', async () => {
   const f = await seedFixture();
-  const first = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64' });
+  const first = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
   const oldEntry = await first.withAdmittedModules(['afs'], async modules => modules[0]!.entry);
   expect((await first.current('afs'))?.version).toBe(f.version);
   // A new bundle carries exactly one newer version.
-  await rm(path.join(f.seed, 'afs', 'darwin-arm64', f.version), { recursive: true, force: true });
+  await rm(path.join(f.seed, 'afs', hostDir, f.version), { recursive: true, force: true });
   await writeSeedVersion(f.seed, '0.2.0', 'process.exit(0);\n');
-  const upgraded = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64' });
+  const upgraded = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
   await upgraded.withAdmittedModules(['afs'], async () => {});
   const current = await upgraded.current('afs');
   expect(current?.version).toBe('0.2.0');
@@ -754,11 +768,11 @@ test('an upgraded seed version replaces the older selection without partial reus
 
 test('a seed whose manifest names another capability is rejected', async () => {
   const f = await seedFixture();
-  const dir = path.join(f.seed, 'afs', 'darwin-arm64', f.version, 'package');
+  const dir = path.join(f.seed, 'afs', hostDir, f.version, 'package');
   const pkg = JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8'));
-  pkg.name = '@undefineds.co/xpod-api-darwin-arm64';
+  pkg.name = hostPackageName('api');
   await writeFile(path.join(dir, 'package.json'), JSON.stringify(pkg));
-  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64' });
+  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
   const failure = await store.withAdmittedModules(['afs'], async () => {})
     .then(() => null, cause => cause as { code?: string });
   expect(failure?.code).toBe('module_seed_invalid');
@@ -767,7 +781,7 @@ test('a seed whose manifest names another capability is rejected', async () => {
 test('an offline store never reaches the registry even with a working fetch', async () => {
   const f = await seedFixture();
   let calls = 0;
-  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64',
+  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch,
     fetch: async () => { calls += 1; throw new Error('registry must not be contacted'); } });
   await store.withAdmittedModules(['afs'], async () => {});
   expect(calls).toBe(0);
@@ -793,9 +807,9 @@ test('the packaged store context is explicit, complete and per-call', async () =
 test('two stores built from different contexts never share state', async () => {
   const { moduleStoreContext } = await import('../src/core');
   const a = new ModuleStore({ ...moduleStoreContext({ XPOD_MODULES_ROOT: '/tmp/a', XPOD_MODULES_SEED: '/tmp/seed-a',
-    XPOD_MODULES_OFFLINE: '1' }), platform: 'darwin', arch: 'arm64' });
+    XPOD_MODULES_OFFLINE: '1' }), platform: hostTarget.platform, arch: hostTarget.arch });
   const b = new ModuleStore({ ...moduleStoreContext({ XPOD_MODULES_ROOT: '/tmp/b', XPOD_MODULES_SEED: '/tmp/seed-b',
-    XPOD_MODULES_OFFLINE: '1' }), platform: 'darwin', arch: 'arm64' });
+    XPOD_MODULES_OFFLINE: '1' }), platform: hostTarget.platform, arch: hostTarget.arch });
   expect(a.root).toBe(path.resolve('/tmp/a'));
   expect(b.root).toBe(path.resolve('/tmp/b'));
   expect(a.root).not.toBe(b.root);
@@ -804,27 +818,27 @@ test('two stores built from different contexts never share state', async () => {
 test('offline admission preserves the requested callback order', async () => {
   const f = await seedFixture();
   await writeSeedVersion(f.seed, f.version, 'process.exit(0);\n', 'api');
-  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64' });
+  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
   const seen = await store.withAdmittedModules(['api', 'afs'], async modules => modules.map(row => row.installed.id));
   expect(seen).toEqual(['api', 'afs']);
 });
 
 test('a corrupted warm tree is rejected instead of being silently re-imported', async () => {
   const f = await seedFixture();
-  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64' });
+  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
   await store.withAdmittedModules(['afs'], async () => {});
   const current = await store.current('afs');
-  const record = await readFile(path.join(store.root, 'afs/darwin-arm64/current.json'), 'utf8');
-  const entry = path.join(store.root, 'packaged', current!.manifestSha256, 'afs/darwin-arm64', f.version, 'package/entry.mjs');
+  const record = await readFile(path.join(store.root, `afs/${hostDir}/current.json`), 'utf8');
+  const entry = path.join(store.root, 'packaged', current!.manifestSha256, 'afs', hostDir, f.version, 'package/entry.mjs');
   await writeFile(entry, 'process.exit(9);\n');
   const failure = await store.withAdmittedModules(['afs'], async () => {}).then(() => null, cause => cause as { code?: string });
   expect(failure?.code).toBe('module_file_changed');
-  expect(await readFile(path.join(store.root, 'afs/darwin-arm64/current.json'), 'utf8')).toBe(record);
+  expect(await readFile(path.join(store.root, `afs/${hostDir}/current.json`), 'utf8')).toBe(record);
 });
 
 test('a second offline admission is refused while the first action runs, then succeeds', async () => {
   const f = await seedFixture();
-  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64' });
+  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   let entered!: () => void;
@@ -844,7 +858,7 @@ test('a second offline admission is refused while the first action runs, then su
 test('inverse two-module offline admissions fail fast without overlapping', async () => {
   const f = await seedFixture();
   await writeSeedVersion(f.seed, f.version, 'process.exit(0);\n', 'api');
-  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: 'darwin', arch: 'arm64' });
+  const store = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   let entered = false;
@@ -860,4 +874,470 @@ test('inverse two-module offline admissions fail fast without overlapping', asyn
   release(); await forward;
   const inverse = await store.withAdmittedModules(['afs', 'api'], async modules => modules.map(row => row.installed.id));
   expect(inverse).toEqual(['afs', 'api']);
+});
+
+/** Seed the Pi durable library in a read-only tree exactly as the desktop build stages it. */
+async function librarySeedFixture(source = "export const sdkVersion = '1.6.0';\n") {
+  const base = path.resolve('.test-data/cli-modules'); await mkdir(base, { recursive: true });
+  const root = await mkdtemp(path.join(base, 'library-seed-')); roots.push(root);
+  const seed = path.join(root, 'bundle', 'modules'); const store = path.join(root, 'owned', 'modules');
+  const version = '0.0.0-preview.1';
+  const dir = path.join(seed, 'pi-durable', hostDir, version, 'package');
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, 'entry.mjs'), source);
+  await chmod(path.join(dir, 'entry.mjs'), 0o644);
+  const manifest: ModuleManifest = { schemaVersion: 1, id: 'pi-durable', cliApiVersion: 1, platform: hostTarget.platform, arch: hostTarget.arch,
+    entry: 'entry.mjs', files: [{ path: 'entry.mjs', sha256: createHash('sha256').update(source).digest('hex'),
+      size: Buffer.byteLength(source), mode: 0o644 }] };
+  await writeFile(path.join(dir, 'package.json'), JSON.stringify({ name: hostPackageName('pi-durable'),
+    version, xpodModule: manifest }));
+  return { root, seed, store, version, dir };
+}
+
+function withModuleEnvironment(environment: { root: string; seed: string; offline: string },
+  action: () => Promise<void>): Promise<void> {
+  const keys = ['XPOD_MODULES_ROOT', 'XPOD_MODULES_SEED', 'XPOD_MODULES_OFFLINE'] as const;
+  const previous = keys.map(key => process.env[key]);
+  process.env.XPOD_MODULES_ROOT = environment.root;
+  process.env.XPOD_MODULES_SEED = environment.seed;
+  process.env.XPOD_MODULES_OFFLINE = environment.offline;
+  return action().finally(() => keys.forEach((key, index) => {
+    if (previous[index] === undefined) delete process.env[key]; else process.env[key] = previous[index];
+  }));
+}
+
+test('the default library store uses the complete canonical packaged context', async () => {
+  const f = await librarySeedFixture();
+  await withModuleEnvironment({ root: f.store, seed: f.seed, offline: '1' }, async () => {
+    const lease = await acquireModuleLibrary('pi-durable', value => (value as { sdkVersion?: string }).sdkVersion);
+    try { expect(lease.library).toBe('1.6.0'); }
+    finally { await lease.close(); }
+  });
+  // The packaged import landed in the OWNED root, proving the seed option reached
+  // ModuleStore; dropping it made this cold start fall back to the registry.
+  expect(await readFile(path.join(f.store, `pi-durable/${hostDir}/current.json`), 'utf8')).toContain('seed-package-sha256-');
+});
+
+test('the plain CLI looks up libraries offline and explicitly provisions into the same root', async () => {
+  const f = await fixture({ id: 'claude-acp', platform: process.platform, arch: process.arch, source: 'export const adapterVersion = "0.112.0";\n' });
+  const script = path.join(f.root, 'plain-library.ts');
+  await writeFile(script, `
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {homedir} from 'node:os';
+import {acquireModuleLibrary, acquireModuleLibraryFirstUse} from ${JSON.stringify(path.join(coreSource, 'module-library.ts'))};
+assert.equal(homedir(), ${JSON.stringify(f.root)});
+globalThis.fetch = async () => { throw new Error('Passive library lookup attempted a registry request'); };
+let requests = 0;
+const id = 'claude-acp', version = '0.1.0', tarball = 'https://registry.npmjs.org/claude-acp.tgz';
+const read = value => value.adapterVersion;
+await assert.rejects(() => acquireModuleLibrary(id, read), { code: 'module_not_staged' });
+const lease = await acquireModuleLibraryFirstUse(id, read, { version, fetch: async input => {
+  requests++;
+  if (String(input) === tarball) return new Response(await readFile(${JSON.stringify(f.tarball)}));
+  return Response.json({ name: ${JSON.stringify(modulePackageName('claude-acp', process.platform, process.arch))}, version,
+    dist: { integrity: ${JSON.stringify(f.integrity)}, tarball } });
+} });
+try { assert.equal(lease.library, '0.112.0'); } finally { await lease.close(); }
+const reopened = await acquireModuleLibrary(id, read);
+try { assert.equal(reopened.library, '0.112.0'); } finally { await reopened.close(); }
+assert.equal(requests, 2);
+`);
+  const env = { ...process.env, HOME: f.root };
+  for (const key of ['XPOD_MODULES_ROOT', 'XPOD_MODULES_SEED', 'XPOD_MODULES_OFFLINE']) Reflect.deleteProperty(env, key);
+  const result = spawnSync('bun', ['--no-env-file', script], { env, encoding: 'utf8', timeout: 10_000 });
+  expect(result.status, result.stderr).toBe(0);
+});
+
+test('cold offline library acquisition fails closed for missing and corrupted seeds', async () => {
+  for (const condition of ['missing', 'corrupted'] as const) {
+    const f = await librarySeedFixture();
+    if (condition === 'missing') await rm(f.seed, { recursive: true, force: true });
+    else await writeFile(path.join(f.dir, 'entry.mjs'), "export const sdkVersion = 'changed';\n");
+    await withModuleEnvironment({ root: f.store, seed: f.seed, offline: '1' }, async () => {
+      const failure = await acquireModuleLibrary('pi-durable', value => value)
+        .then(() => null, cause => cause as { code?: string });
+      expect(failure?.code).toBe(condition === 'missing' ? 'module_not_staged' : 'module_file_changed');
+    });
+  }
+});
+
+test('an injected library store keeps priority over the packaged environment', async () => {
+  const base = path.resolve('.test-data/cli-modules'); await mkdir(base, { recursive: true });
+  const root = await mkdtemp(path.join(base, 'library-injected-')); roots.push(root);
+  const entry = path.join(root, 'entry.mjs'); await writeFile(entry, 'export const value = 1;\n');
+  const calls: string[][] = [];
+  const injected = {
+    withAdmittedModules<T>(ids: readonly string[], action: (modules: readonly AdmittedModule[]) => Promise<T>): Promise<T> {
+      calls.push([...ids]);
+      return action([{ installed: { id: 'pi-durable', package: 'fixture', version: '0.0.0-preview.1',
+        integrity: 'seed-package-sha256-' + '0'.repeat(64), platform: hostTarget.platform, arch: hostTarget.arch,
+        manifestSha256: '0'.repeat(64) }, entry, cwd: root }]);
+    },
+  };
+  // A half-specified environment is invalid for the default context: if it were
+  // consulted for an explicit store, this acquisition would throw instead of using
+  // the caller-injected store.
+  await withModuleEnvironment({ root: path.join(root, 'unused'), seed: '', offline: '1' }, async () => {
+    const lease = await acquireModuleLibrary('pi-durable', () => 'injected', injected);
+    try { expect(lease.library).toBe('injected'); }
+    finally { await lease.close(); }
+  });
+  expect(calls).toEqual([['pi-durable']]);
+});
+
+test('first use refuses a read-only injected store instead of reaching another store', async () => {
+  const base = path.resolve('.test-data/cli-modules'); await mkdir(base, { recursive: true });
+  const root = await mkdtemp(path.join(base, 'library-readonly-')); roots.push(root);
+  const entry = path.join(root, 'entry.mjs'); await writeFile(entry, 'export const sdkVersion = "1.6.0";\n');
+  // A load-only consumer's store: the exact read contract, nothing to provision.
+  const readOnly = {
+    withAdmittedModules<T>(_ids: readonly string[], action: (modules: readonly AdmittedModule[]) => Promise<T>): Promise<T> {
+      return action([{ installed: { id: 'pi-durable', package: 'fixture', version: '0.0.0-preview.1',
+        integrity: 'seed-package-sha256-' + '0'.repeat(64), platform: hostTarget.platform, arch: hostTarget.arch,
+        manifestSha256: '0'.repeat(64) }, entry, cwd: root }]);
+    },
+  };
+  const lease = await acquireModuleLibrary('pi-durable', () => 'read-only', readOnly);
+  try { expect(lease.library).toBe('read-only'); } finally { await lease.close(); }
+  let fetched = 0;
+  const failure = await acquireModuleLibraryFirstUse('pi-durable', value => value, {
+    store: readOnly, fetch: (async () => { fetched += 1; throw new Error('must not fetch'); }) as typeof fetch,
+  }).then(() => null, cause => cause as Error);
+  expect(String(failure)).toContain('requires a provisioning store');
+  expect(fetched).toBe(0);
+});
+
+test('two distinct injected stores never share one cached first-use admission', async () => {
+  const f = await fixture({ id: 'pi-durable', source: "export const sdkVersion = '1.6.0';\n" });
+  const seed = path.join(f.root, 'bundle', 'modules'); await mkdir(seed, { recursive: true });
+  const firstStore = new ModuleStore({ root: f.store.root, seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch,
+    fetch: f.request });
+  const secondStore = new ModuleStore({ root: f.store.root, seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch,
+    fetch: f.request });
+  let calls = 0;
+  const one = await acquireModuleLibraryFirstUse('pi-durable', () => { calls += 1; return 'one'; }, {
+    root: f.store.root, version: '0.1.0', store: firstStore,
+  });
+  try { expect(one.library).toBe('one'); } finally { await one.close(); }
+  // The second store points at the same verified bytes but is a different
+  // authority; it must perform its own admission rather than receive "one".
+  const two = await acquireModuleLibraryFirstUse('pi-durable', () => { calls += 1; return 'two'; }, {
+    root: f.store.root, version: '0.1.0', store: secondStore,
+  });
+  try { expect(two.library).toBe('two'); } finally { await two.close(); }
+  expect(calls).toBe(2);
+});
+
+test('a default library lease keeps the module lifecycle lock until it closes', async () => {
+  const f = await librarySeedFixture();
+  const observer = new ModuleStore({ root: f.store, seed: f.seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
+  await withModuleEnvironment({ root: f.store, seed: f.seed, offline: '1' }, async () => {
+    const lease = await acquireModuleLibrary('pi-durable', value => value);
+    try {
+      expect(await observer.remove('pi-durable').then(() => null, cause => (cause as { code?: string }).code)).toBe('module_busy');
+    } finally { await lease.close(); }
+  });
+  await observer.remove('pi-durable');
+  expect(await observer.current('pi-durable')).toBeUndefined();
+});
+
+test('an explicitly provisioned optional library is admitted offline with an empty seed, no fetch and a live lease', async () => {
+  const f = await fixture({ id: 'pi-durable', source: "export const sdkVersion = '1.6.0';\n" });
+  const seed = path.join(f.root, 'bundle', 'modules'); await mkdir(seed, { recursive: true });
+  // The normal explicit CLI install verifies the archive and publishes the
+  // current record into the OWNED root through the existing fake transport.
+  expect((await f.store.install('pi-durable', '0.1.0')).version).toBe('0.1.0');
+  expect(f.requests).toBe(2);
+  const requestsAfterInstall = f.requests;
+  const observer = new ModuleStore({ root: f.store.root, seed, offline: true, platform: hostTarget.platform, arch: hostTarget.arch });
+  const originalFetch = globalThis.fetch;
+  let networkCalls = 0;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    networkCalls += 1;
+    throw new Error('Offline acquisition attempted network access: ' + String(input));
+  }) as typeof fetch;
+  try {
+    await withModuleEnvironment({ root: f.store.root, seed, offline: '1' }, async () => {
+      // No library seed exists, so this proves the normal offline acquire found
+      // the explicitly provisioned, fully verified current record instead.
+      const lease = await acquireModuleLibrary('pi-durable', value => (value as { sdkVersion?: string }).sdkVersion);
+      try {
+        expect(lease.library).toBe('1.6.0');
+        // The admission holds the real lifecycle lock for the lease lifetime.
+        expect(await observer.remove('pi-durable').then(() => null, cause => (cause as { code?: string }).code)).toBe('module_busy');
+        // An in-flight explicit install is the other mutation; it must fail on
+        // the held lock before issuing any registry request.
+        expect(await f.store.install('pi-durable', '0.1.0').then(() => null, cause => (cause as { code?: string }).code)).toBe('module_busy');
+        expect(f.requests).toBe(requestsAfterInstall);
+      } finally { await lease.close(); }
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  expect(networkCalls).toBe(0);
+  await observer.remove('pi-durable');
+  expect(await observer.current('pi-durable')).toBeUndefined();
+});
+
+
+test('first use stays strict offline: no provision, no fetch, unchanged absence and service seed protection', async () => {
+  const f = await fixture({ id: 'pi-durable', source: "export const sdkVersion = '1.6.0';\n" });
+  const seed = path.join(f.root, 'bundle', 'modules'); await mkdir(seed, { recursive: true });
+  let networkCalls = 0;
+  await withModuleEnvironment({ root: f.store.root, seed, offline: '1' }, async () => {
+    // A normal load of an absent optional library is still module_not_staged.
+    const normal = await acquireModuleLibrary('pi-durable', value => value)
+      .then(() => null, cause => cause as { code?: string });
+    expect(normal?.code).toBe('module_not_staged');
+    // The required service remains bundle-pinned even with a valid owned record.
+    expect(await f.store.install('pi-durable', '0.1.0')).toBeDefined();
+    // The first-use entry must not be used for an executable capability.
+    const notLibrary = await acquireModuleLibraryFirstUse('css', value => value, {
+      root: f.store.root, version: '0.1.0',
+      fetch: (async () => { networkCalls += 1; throw new Error('must not fetch'); }) as typeof fetch,
+    }).then(() => null, cause => cause as Error);
+    expect(String(notLibrary)).toContain('Expected a registered library module');
+  });
+  expect(networkCalls).toBe(0);
+});
+
+test.each([
+  ['pi-durable', '1.6.0'],
+  ['claude-acp', '0.112.0'],
+] as const)('first use provisions %s on the packaged owned root, then reopens with zero network', async (id, version) => {
+  const f = await fixture({ id, source: `export const runtimeVersion = ${JSON.stringify(version)};\n` });
+  const readVersion = (value: unknown) => (value as { runtimeVersion: string }).runtimeVersion;
+  const seed = path.join(f.root, 'bundle', 'modules'); await mkdir(seed, { recursive: true });
+  await withModuleEnvironment({ root: f.store.root, seed, offline: '1' }, async () => {
+    const before = f.requests;
+    const missing = await acquireModuleLibrary(id, readVersion).then(() => null, cause => cause.code);
+    expect(missing).toBe('module_not_staged');
+    expect(f.requests).toBe(before);
+    const lease = await acquireModuleLibraryFirstUse(id, readVersion, {
+      root: f.store.root, version: '0.1.0', fetch: f.request,
+    });
+    try {
+      expect(lease.library).toBe(version);
+      // Exactly one metadata + one archive request; the post-install admission is
+      // the same strict offline verifier and adds no request.
+      expect(f.requests - before).toBe(2);
+      // The lifecycle lock is held for the verified lease.
+      expect(await f.store.remove(id).then(() => null, cause => (cause as { code?: string }).code)).toBe('module_busy');
+    } finally { await lease.close(); }
+  });
+  const requestsAfterProvision = f.requests;
+  await withModuleEnvironment({ root: f.store.root, seed, offline: '1' }, async () => {
+    // Existing verified current record: strict offline load and first-use both use
+    // zero network, and first-use does not fetch a second copy.
+    const strict = await acquireModuleLibrary(id, readVersion);
+    await strict.close();
+    const tripwire = (async (input: string | URL | Request) => {
+      throw new Error('Unexpected network during verified reuse: ' + String(input));
+    }) as typeof fetch;
+    const reopened = await acquireModuleLibraryFirstUse(id, readVersion, {
+      root: f.store.root, version: '0.1.0', fetch: tripwire,
+    });
+    try { expect(reopened.library).toBe(version); } finally { await reopened.close(); }
+  });
+  expect(f.requests).toBe(requestsAfterProvision);
+});
+
+test('first use retries a failed install and never retries a verified success', async () => {
+  const f = await fixture({ id: 'pi-durable', source: "export const sdkVersion = '1.6.0';\n" });
+  const seed = path.join(f.root, 'bundle', 'modules'); await mkdir(seed, { recursive: true });
+  const transport = f.request;
+  await withModuleEnvironment({ root: f.store.root, seed, offline: '1' }, async () => {
+    let denials = 1;
+    const flaky = (async (input: string | URL | Request) => {
+      if (denials > 0 && !String(input).endsWith('.tgz')) {
+        denials -= 1;
+        return new Response(null, { status: 503 });
+      }
+      return transport(input);
+    }) as typeof fetch;
+    const failure = await acquireModuleLibraryFirstUse('pi-durable', value => value, {
+      root: f.store.root, version: '0.1.0', fetch: flaky,
+    }).then(() => null, cause => cause as { code?: string });
+    expect(failure?.code).toBe('module_unavailable');
+    // Nothing was published by the failed attempt, so the retry can install.
+    expect(await f.store.current('pi-durable')).toBeUndefined();
+    const retried = await acquireModuleLibraryFirstUse('pi-durable', value => (value as { sdkVersion?: string }).sdkVersion, {
+      root: f.store.root, version: '0.1.0', fetch: transport,
+    });
+    try { expect(retried.library).toBe('1.6.0'); } finally { await retried.close(); }
+  });
+});
+
+test('first use rejects a corrupt current record or ambiguous seed without provision or replacement', async () => {
+  const corrupt = await fixture({ id: 'pi-durable', source: "export const sdkVersion = '1.6.0';\n" });
+  const corruptSeed = path.join(corrupt.root, 'bundle', 'modules'); await mkdir(corruptSeed, { recursive: true });
+  const transport = corrupt.request;
+  await corrupt.store.install('pi-durable', '0.1.0');
+  await writeFile(path.join(corrupt.store.root, 'pi-durable', hostDir, '0.1.0', 'package/dist/entry.mjs'),
+    "export const sdkVersion = 'changed';\n");
+  const before = corrupt.requests;
+  await withModuleEnvironment({ root: corrupt.store.root, seed: corruptSeed, offline: '1' }, async () => {
+    const failure = await acquireModuleLibraryFirstUse('pi-durable', value => value, {
+      root: corrupt.store.root, version: '0.1.0', fetch: transport,
+    }).then(() => null, cause => cause as { code?: string });
+    expect(failure?.code).toBe('module_file_changed');
+  });
+  expect(corrupt.requests).toBe(before);
+  // The corrupt record was not replaced by a fresh copy.
+  expect(await corrupt.store.current('pi-durable').then(() => null, cause => (cause as { code?: string }).code)).toBe('module_file_changed');
+
+  const ambiguous = await librarySeedFixture();
+  // The fixture already owns one version; a second version directory is ambiguous.
+  await writeSeedVersion(ambiguous.seed, '0.1.0-preview.9', "export const sdkVersion = '1.6.0';\n", 'pi-durable');
+  let ambiguousFetches = 0;
+  await withModuleEnvironment({ root: ambiguous.store, seed: ambiguous.seed, offline: '1' }, async () => {
+    const failure = await acquireModuleLibraryFirstUse('pi-durable', value => value, {
+      root: ambiguous.store, version: '0.1.0',
+      fetch: (async () => { ambiguousFetches += 1; throw new Error('must not fetch'); }) as typeof fetch,
+    }).then(() => null, cause => cause as { code?: string });
+    expect(failure?.code).toBe('module_seed_ambiguous');
+  });
+  expect(ambiguousFetches).toBe(0);
+});
+
+test('first use rejects an incompatible Pi module without downgrade, fallback or repeat download', async () => {
+  const f = await fixture({ id: 'pi-durable', source: "export const sdkVersion = '0.0.1';\n" });
+  const seed = path.join(f.root, 'bundle', 'modules'); await mkdir(seed, { recursive: true });
+  const transport = f.request;
+  const validate = (value: unknown) => {
+    const version = (value as { sdkVersion?: string }).sdkVersion;
+    if (version !== '1.6.0') throw new Error('Incompatible Pi durable device module');
+    return version;
+  };
+  await withModuleEnvironment({ root: f.store.root, seed, offline: '1' }, async () => {
+    const failure = await acquireModuleLibraryFirstUse('pi-durable', validate, {
+      root: f.store.root, version: '0.1.0', fetch: transport,
+    }).then(() => null, cause => cause as Error);
+    expect(String(failure)).toContain('Incompatible Pi durable device module');
+    const requestsAfterFailure = f.requests;
+    expect(requestsAfterFailure).toBe(2);
+    // The verified-but-incompatible record remains selected; a retry re-verifies it
+    // and fails the same way without fetching a different version as a fallback.
+    const retry = await acquireModuleLibraryFirstUse('pi-durable', validate, {
+      root: f.store.root, version: '0.1.0', fetch: transport,
+    }).then(() => null, cause => cause as Error);
+    expect(String(retry)).toContain('Incompatible Pi durable device module');
+    expect(f.requests).toBe(requestsAfterFailure);
+    expect((await f.store.current('pi-durable'))?.version).toBe('0.1.0');
+  });
+});
+
+test('concurrent first-use admissions share one verified lease and close only after every caller', async () => {
+  const f = await fixture({ id: 'pi-durable', source: "export const sdkVersion = '1.6.0';\n" });
+  const seed = path.join(f.root, 'bundle', 'modules'); await mkdir(seed, { recursive: true });
+  const transport = f.request;
+  await withModuleEnvironment({ root: f.store.root, seed, offline: '1' }, async () => {
+    const before = f.requests;
+    // Two consumers select DIFFERENT result shapes from the same verified module.
+    // Sharing raw exports means neither receives the other's typed value.
+    const [a, b] = await Promise.all([
+      acquireModuleLibraryFirstUse('pi-durable', value => ({ shape: 'version' as const,
+        version: (value as { sdkVersion?: string }).sdkVersion }), { root: f.store.root, version: '0.1.0', fetch: transport }),
+      acquireModuleLibraryFirstUse('pi-durable', value => (value as { sdkVersion?: string }).sdkVersion, {
+        root: f.store.root, version: '0.1.0', fetch: transport }),
+    ]);
+    expect(f.requests - before).toBe(2);
+    expect(a.library).toEqual({ shape: 'version', version: '1.6.0' });
+    expect(b.library).toBe('1.6.0');
+    await a.close();
+    // One live handle still holds the module lifecycle lock.
+    expect(await f.store.remove('pi-durable').then(() => null, cause => (cause as { code?: string }).code)).toBe('module_busy');
+    await b.close();
+  });
+  await f.store.remove('pi-durable');
+  expect(await f.store.current('pi-durable')).toBeUndefined();
+});
+
+test('a rejecting concurrent first-use consumer releases only its own reference', async () => {
+  const f = await fixture({ id: 'pi-durable', source: "export const sdkVersion = '1.6.0';\n" });
+  const seed = path.join(f.root, 'bundle', 'modules'); await mkdir(seed, { recursive: true });
+  const transport = f.request;
+  await withModuleEnvironment({ root: f.store.root, seed, offline: '1' }, async () => {
+    const before = f.requests;
+    const valid = acquireModuleLibraryFirstUse('pi-durable', value => (value as { sdkVersion?: string }).sdkVersion, {
+      root: f.store.root, version: '0.1.0', fetch: transport,
+    });
+    // Observe an early failure of the sibling admission so it cannot surface as an
+    // unhandled rejection between tests; the assertion below still awaits it.
+    void valid.catch(() => {});
+    const rejecting = acquireModuleLibraryFirstUse('pi-durable', () => {
+      throw new Error('Incompatible Pi durable device module');
+    }, { root: f.store.root, version: '0.1.0', fetch: transport })
+      .then(() => null, cause => cause as Error);
+    expect(String(await rejecting)).toContain('Incompatible Pi durable device module');
+    // The valid consumer still owns a usable, verified lease.
+    const lease = await valid;
+    try {
+      expect(lease.library).toBe('1.6.0');
+      // Only one metadata + archive pair was issued for the shared admission.
+      expect(f.requests - before).toBe(2);
+      // The rejected handle released its reference, so this one holds the lock.
+      expect(await f.store.remove('pi-durable').then(() => null, cause => (cause as { code?: string }).code)).toBe('module_busy');
+    } finally { await lease.close(); }
+  });
+  await f.store.remove('pi-durable');
+  expect(await f.store.current('pi-durable')).toBeUndefined();
+});
+
+test('two processes that both observed absence never download a second copy', async () => {
+  const f = await fixture({ id: 'pi-durable', source: "export const sdkVersion = '1.6.0';\n" });
+  const seed = path.join(f.root, 'bundle', 'modules'); await mkdir(seed, { recursive: true });
+  const counter = path.join(f.root, 'requests.json');
+  await writeFile(counter, '0');
+  const script = `import {readFile,writeFile} from 'node:fs/promises';
+const count = async () => Number(await readFile(${JSON.stringify(counter)}, 'utf8'));
+const bump = async () => { const n = await count() + 1; await writeFile(${JSON.stringify(counter)}, String(n)); return n; };
+const { acquireModuleLibrary, acquireModuleLibraryFirstUse } = await import(${JSON.stringify(path.join(coreSource, 'module-library.ts'))});
+const { ModuleStore } = await import(${JSON.stringify(path.join(coreSource, 'module-store.ts'))});
+const { moduleStoreContext } = await import(${JSON.stringify(path.join(coreSource, 'module-store-context.ts'))});
+const bytes = await readFile(${JSON.stringify(f.tarball)});
+const store = new ModuleStore({ ...moduleStoreContext(), fetch: (async input => {
+  await bump();
+  return String(input).endsWith('.tgz') ? new Response(bytes) : Response.json({ name: ${JSON.stringify(hostPackageName('pi-durable'))},
+    version: '0.1.0', dist: { integrity: ${JSON.stringify(f.integrity)}, tarball: 'https://registry.npmjs.org/pi-durable.tgz' } });
+}) });
+// Both processes observe genuine absence through the untouched strict verifier,
+// without taking a lease: this is the pre-authorized "absent" decision.
+const passive = await store.current('pi-durable').then(row => row ? 'present' : 'absent', cause => 'error:' + cause.code);
+// Serialize the post-observe window: both are now past the absence check.
+const ready = ${JSON.stringify(path.join(f.root, 'ready'))} + '-' + process.pid;
+await writeFile(ready, '');
+const {readdir} = await import('node:fs/promises');
+while ((await readdir(${JSON.stringify(f.root)})).filter(name => name.startsWith('ready-')).length < 2) await new Promise(r => setTimeout(r, 10));
+// Both are authorized first-use callers on the SAME owned root and version. The
+// zero-wait lock makes the loser report module_busy; a retry after the winner
+// closes must reuse the committed record with no additional registry request.
+let outcome = '';
+for (let attempt = 0; attempt < 100; attempt++) {
+  const result = await acquireModuleLibraryFirstUse('pi-durable', value => value.sdkVersion, { root: store.root, version: '0.1.0', store })
+    .then(async lease => { await lease.close(); return 'ok:' + lease.library; }, cause => 'error:' + cause.code);
+  outcome = result;
+  if (!result.endsWith('module_busy')) break;
+  await new Promise(r => setTimeout(r, 20));
+}
+process.stdout.write(JSON.stringify({ passive, outcome, requests: await count() }));`;
+  await writeFile(path.join(f.root, 'probe.mjs'), script);
+  const run = () => new Promise<{ passive: string; outcome: string; requests: number }>((resolve, reject) => {
+    const child = spawn('bun', [path.join(f.root, 'probe.mjs')], { env: {
+      ...process.env, XPOD_MODULES_ROOT: f.store.root, XPOD_MODULES_SEED: seed, XPOD_MODULES_OFFLINE: '1',
+    } });
+    let out = ''; let err = '';
+    child.stdout.on('data', chunk => { out += chunk; });
+    child.stderr.on('data', chunk => { err += chunk; });
+    child.once('close', code => code === 0 ? resolve(JSON.parse(out)) : reject(new Error(err || out)));
+  });
+  const [a, b] = await Promise.all([run(), run()]);
+  // Both independently proved absence before either provisioned.
+  expect([a.passive, b.passive]).toEqual(['absent', 'absent']);
+  // Both eventually hold the SAME verified record, and the loser's retry adds no
+  // registry request: exactly one metadata + one archive download in total.
+  expect([a.outcome, b.outcome]).toEqual(['ok:1.6.0', 'ok:1.6.0']);
+  expect([a.requests, b.requests]).toEqual([2, 2]);
+  expect((await f.store.current('pi-durable'))?.version).toBe('0.1.0');
 });

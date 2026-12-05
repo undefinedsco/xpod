@@ -14,13 +14,17 @@ on:
         description: Module to release
         required: true
         type: choice
-        options: [cli, api]
+        options: [cli, api, pi-durable]
       mode:
         description: check builds and verifies only; publish also publishes to next
         required: true
         type: choice
         options: [check, publish]
         default: check
+      version:
+        description: Exact module version (required for Pi Durable)
+        required: false
+        type: string
       promote:
         description: After the registry read-back passes, move latest and push the module tag
         required: true
@@ -36,7 +40,7 @@ permissions:
 
 jobs:
   build:
-    if: ${{ inputs.module == 'cli' }}
+    if: ${{ inputs.module == 'cli' || (inputs.module == 'api' && inputs.mode == 'check') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -79,6 +83,7 @@ jobs:
 
   check:
     needs: build
+    if: ${{ inputs.module == 'cli' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -130,7 +135,8 @@ jobs:
 
   # Each platform package is built, checked and installed on its own native runner.
   api-build:
-    needs: api-targets
+    needs: [api-targets, build]
+    if: ${{ !cancelled() && needs.api-targets.result == 'success' && (inputs.mode == 'publish' || needs.build.result == 'success') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.api-targets.outputs.matrix) }}
@@ -149,31 +155,50 @@ jobs:
         with:
           node-version: 24
       - name: Produce the API platform package
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           umask 077
           mkdir -p "$GITHUB_WORKSPACE/.test-data"
           root="$GITHUB_WORKSPACE/.test-data/api-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ matrix.target }}"
           echo "API_PRODUCT_ROOT=$root" >> "$GITHUB_ENV"
-          python3 scripts/api-module-producer.py --target "${{ matrix.target }}" --out "$root" --workspace-recipe api-ui-root-minimal-v2
+          python3 scripts/api-module-producer.py --target "${{ matrix.target }}" --out "$root" \
+            --workspace-recipe api-ui-root-minimal-v2 \
+            --notice-supplement packages/xpod-api/notice-supplements
       # The producer installs only the API workspaces; the release scripts need the root ones.
       - run: bun install --frozen-lockfile
+      - name: Download the same-source CLI and client for check mode
+        if: ${{ inputs.mode == 'check' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: module-release-cli-packages-${{ github.sha }}-${{ github.run_id }}
+          path: dist/cli
       - name: Stamp, check and install with the CLI it ships for
+        env:
+          MODULE_RELEASE_MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           mkdir -p dist/module-release dist/cli
           tarball="dist/module-release/api-${{ matrix.target }}.tgz"
-          bun scripts/module-release/stamp-repository.ts "$API_PRODUCT_ROOT/product.tgz" "$tarball" --directory packages/xpod-api --publishable
+          stamp_args=(--directory packages/xpod-api)
+          # Check mode can verify a private preview. Publication still needs release admission.
+          if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
+            stamp_args+=(--publishable)
+          fi
+          bun scripts/module-release/stamp-repository.ts "$API_PRODUCT_ROOT/product.tgz" "$tarball" "${stamp_args[@]}"
           bun scripts/module-release/check-package.ts "$tarball" --module api --target "${{ matrix.target }}" --out reports/package
           # npm answers 503 to uploads of tens of thousands of files: publish the checked files in one
           # inner archive, which the CLI restores before verifying every file against the inventory.
           bun scripts/module-release/payload-pack.ts "$tarball" "$tarball.npm" && mv "$tarball.npm" "$tarball"
-          # The API installs through the CLI of the same source, which must already be on the registry.
-          for role in cli client; do
-            version="$(node -p "require('./packages/xpod-$role/package.json').version")"
-            npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null || { echo "::error::@undefineds.co/xpod-$role@$version is not on the registry; release the CLI first"; exit 1; }
-            mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
-          done
+          if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
+            # A release uses the CLI and client versions already on the registry.
+            for role in cli client; do
+              version="$(node -p "require('./packages/xpod-$role/package.json').version")"
+              npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null || { echo "::error::@undefineds.co/xpod-$role@$version is not on the registry; release the CLI first"; exit 1; }
+              mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
+            done
+          fi
           bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package "$tarball" --runtimes bun,node --out reports/install
       - uses: actions/upload-artifact@v4
         with:
@@ -187,9 +212,90 @@ jobs:
           name: module-release-api-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: reports/
 
+  pi-durable-targets:
+    if: ${{ inputs.module == 'pi-durable' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PRODUCT_VERSION: ${{ inputs.version }}
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - name: Require staging and a version
+        run: |
+          test "$GITHUB_REF" = refs/heads/staging
+          test -n "$PRODUCT_VERSION" || { echo "::error::Pi Durable requires an exact module version"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - id: targets
+        run: |
+          echo "matrix=$(bun --no-env-file scripts/pi-durable/product-targets.ts)" >> "$GITHUB_OUTPUT"
+
+  pi-durable-check:
+    needs: pi-durable-targets
+    name: pi-durable-check (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.pi-durable-targets.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      PRODUCT_TARGET: ${{ matrix.target }}
+      PRODUCT_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - run: bun run build:runtime-packages
+      - name: Build, check and install the Pi Durable archive under Bun and Node
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun --no-env-file scripts/pi-durable/product-targets.ts "$PRODUCT_TARGET" --require-host
+          mkdir -p .test-data
+          root="$(mktemp -d .test-data/pi-durable-release.XXXXXXXX)"
+          archive="$root/pi-durable-$PRODUCT_TARGET.tgz"
+          echo "PI_DURABLE_RELEASE_ROOT=$root" >> "$GITHUB_ENV"
+          bun --no-env-file scripts/pi-durable/pack-preview.ts "$root/candidate" \
+            --release-version "$PRODUCT_VERSION" --source-commit "$GITHUB_SHA"
+          bun --no-env-file scripts/module-release/prepare-pi-durable.ts "$root/candidate/pi-durable.tgz" "$archive"
+          bun --no-env-file scripts/module-release/check-package.ts "$archive" \
+            --module pi-durable --target "$PRODUCT_TARGET" --out "$root/reports"
+          bun --no-env-file scripts/pi-durable/verify-preview.ts "$archive" --version "$PRODUCT_VERSION" | tee "$root/reports/bun.log"
+          bun build scripts/pi-durable/verify-preview.ts --target=node --format=esm --packages=external \
+            --define __XPOD_PACKAGED_CAPABILITIES__=true --outfile "$root/verify-node.mjs"
+          node "$root/verify-node.mjs" "$archive" --version "$PRODUCT_VERSION" | tee "$root/reports/node.log"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && env.PI_DURABLE_RELEASE_ROOT != '' }}
+        with:
+          name: module-release-pi-durable-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.PI_DURABLE_RELEASE_ROOT }}/reports/
+            ${{ env.PI_DURABLE_RELEASE_ROOT }}/candidate/pi-durable.tgz
+            ${{ env.PI_DURABLE_RELEASE_ROOT }}/candidate/entry-source-map.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-release-pi-durable-packages-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ env.PI_DURABLE_RELEASE_ROOT }}/pi-durable-${{ matrix.target }}.tgz
+          if-no-files-found: error
+          overwrite: true
+
   publish:
-    needs: [check, api-build]
-    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || needs.api-build.result == 'success') }}
+    needs: [check, api-build, pi-durable-check]
+    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || needs.api-build.result == 'success' || needs.pi-durable-check.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # id-token signs the npm provenance statement; only this job holds it and the token.
@@ -199,6 +305,13 @@ jobs:
     env:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -208,23 +321,13 @@ jobs:
           pattern: module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}
           merge-multiple: true
           path: dist/module-release
-      # Client first: the CLI depends on the exact client version.
+      - name: Require all four Pi Durable archives before publishing
+        if: ${{ inputs.module == 'pi-durable' }}
+        env:
+          PRODUCT_VERSION: ${{ inputs.version }}
+        run: bun --no-env-file scripts/module-release/check-pi-durable-set.ts "$PRODUCT_VERSION" dist/module-release/*.tgz
       - name: Publish to next with provenance
-        run: |
-          set -euo pipefail
-          for tarball in $(ls dist/module-release/client.tgz 2>/dev/null; ls dist/module-release/*.tgz | grep -v '/client\.tgz$'); do
-            name="$(tar -xzOf "$tarball" package/package.json | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).name)')"
-            version="$(tar -xzOf "$tarball" package/package.json | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).version)')"
-            local_integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w0)"
-            published="$(npm view "$name@$version" dist.integrity 2>/dev/null || true)"
-            if [ -n "$published" ]; then
-              # A version is immutable: the same bytes are already there, or this is an error.
-              [ "$published" = "$local_integrity" ] || { echo "::error::$name@$version already published with different contents"; exit 1; }
-              echo "$name@$version already published with identical contents"
-              continue
-            fi
-            npm publish "$tarball" --provenance --access public --tag next
-          done
+        run: bun scripts/module-release/publish-next.ts dist/module-release/*.tgz
 
   verify:
     needs: publish
@@ -257,7 +360,7 @@ jobs:
         if: ${{ inputs.module == 'cli' }}
         run: bun scripts/module-release/install-check.ts --cli dist/registry/cli.tgz --client dist/registry/client.tgz --runtimes bun,node --out reports/registry-install
       - uses: actions/upload-artifact@v4
-        if: ${{ inputs.module == 'api' }}
+        if: ${{ inputs.module == 'api' || inputs.module == 'pi-durable' }}
         with:
           name: module-release-registry-copies-${{ github.sha }}-${{ github.run_id }}
           path: dist/registry/
@@ -300,9 +403,55 @@ jobs:
           done
           bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package "dist/registry/api-${{ matrix.target }}.tgz" --runtimes bun,node --out reports/registry-install
 
+  pi-durable-registry-install:
+    needs: [pi-durable-targets, verify]
+    if: ${{ !cancelled() && inputs.module == 'pi-durable' && needs.pi-durable-targets.result == 'success' && needs.verify.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.pi-durable-targets.outputs.matrix) }}
+    name: pi-durable-registry-install (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      PRODUCT_TARGET: ${{ matrix.target }}
+      PRODUCT_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - run: bun run build:runtime-packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-release-registry-copies-${{ github.sha }}-${{ github.run_id }}
+          path: dist/registry
+      - name: Install the exact registry release under Bun and Node
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun --no-env-file scripts/pi-durable/product-targets.ts "$PRODUCT_TARGET" --require-host
+          archive="dist/registry/pi-durable-$PRODUCT_TARGET.tgz"
+          mkdir -p reports/pi-durable-registry
+          bun --no-env-file scripts/pi-durable/verify-preview.ts "$archive" --version "$PRODUCT_VERSION" --registry | tee reports/pi-durable-registry/bun.log
+          bun build scripts/pi-durable/verify-preview.ts --target=node --format=esm --packages=external \
+            --define __XPOD_PACKAGED_CAPABILITIES__=true --outfile reports/pi-durable-registry/verify-node.mjs
+          node reports/pi-durable-registry/verify-node.mjs "$archive" --version "$PRODUCT_VERSION" --registry | tee reports/pi-durable-registry/node.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-pi-durable-registry-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/pi-durable-registry/*.log
+
   promote:
-    needs: [verify, api-registry-install]
-    if: ${{ !cancelled() && inputs.mode == 'publish' && inputs.promote && needs.verify.result == 'success' && (inputs.module == 'cli' || needs.api-registry-install.result == 'success') }}
+    needs: [verify, api-registry-install, pi-durable-registry-install]
+    if: ${{ !cancelled() && inputs.mode == 'publish' && inputs.promote && needs.verify.result == 'success' && (inputs.module == 'cli' || (inputs.module == 'api' && needs.api-registry-install.result == 'success') || (inputs.module == 'pi-durable' && needs.pi-durable-registry-install.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

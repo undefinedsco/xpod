@@ -16,7 +16,7 @@ import {
   isDefined,
   isRecord,
   parseAuthorizationMethodsSummary,
-  parseBuiltinProviderSummaries,
+  parseBuiltinProviderDirectory,
   parseConnectAttempt,
   parseCredential,
   parseCustomModelList,
@@ -144,12 +144,15 @@ export function createAiConnectionsClient({
     return parseConnectAttempt(payload, provider)
   }
 
-  const requestGatewayModels = () => request<{ data?: unknown[] }>('/v1/models', 'GET')
+  const requestGatewayModels = async (): Promise<unknown[]> => {
+    const payload = await request<unknown>('/v1/models', 'GET')
+    if (!isRecord(payload) || !Array.isArray(payload.data)) {
+      throw new Error('AI Connection returned an invalid Gateway model catalog response')
+    }
+    return payload.data
+  }
   const listGatewayModels = async (): Promise<AiGatewayModel[]> => {
-    const payload = await requestGatewayModels()
-    return Array.isArray(payload.data)
-      ? payload.data.map(parseGatewayModel).filter(isDefined)
-      : []
+    return (await requestGatewayModels()).map(parseGatewayModel).filter(isDefined)
   }
 
   const podBinding = normalizeAiConnectionsPodBase(podBaseUrl)
@@ -173,8 +176,9 @@ export function createAiConnectionsClient({
       return request<unknown>('/api/applets/service-access/ai-connections', 'GET')
     },
 
-    async listProviders() {
-      const payload = await request<{ data?: unknown[] }>('/api/ai/providers', 'GET')
+    async listProviders(options) {
+      const filter = options?.custody ? `?${new URLSearchParams({ custody: options.custody })}` : ''
+      const payload = await request<{ data?: unknown[] }>(`/api/ai/providers${filter}`, 'GET')
       return Array.isArray(payload.data) ? parseProviderSummaries(payload.data) : []
     },
 
@@ -188,7 +192,10 @@ export function createAiConnectionsClient({
      */
     async listBuiltinProviders() {
       const payload = await request<{ data?: unknown[] }>('/api/ai/providers', 'GET')
-      return Array.isArray(payload.data) ? parseBuiltinProviderSummaries(payload.data) : []
+      // One envelope rule for every caller. A response that is not a directory
+      // reads as "none here" on this route (unchanged client behaviour); the
+      // hosted adapter keeps the stricter `undefined` -> failure distinction.
+      return parseBuiltinProviderDirectory(payload) ?? []
     },
 
     async listAuthorizationMethods() {
@@ -212,11 +219,7 @@ export function createAiConnectionsClient({
     listGatewayModels,
 
     async listGatewayCatalogModels() {
-      const payload = await requestGatewayModels()
-      if (!isRecord(payload) || !Array.isArray(payload.data)) {
-        throw new Error('AI Connection returned an invalid Gateway model catalog response')
-      }
-      return payload.data.map(parseGatewayCatalogModel).filter(isDefined)
+      return (await requestGatewayModels()).map(parseGatewayCatalogModel).filter(isDefined)
     },
 
     async listGatewayKeys() {
@@ -266,6 +269,7 @@ export function createAiConnectionsClient({
           mode,
           offeringId: options?.offeringId,
           authorizationMethodId: options?.authorizationMethodId,
+          credentialId: options?.credentialId,
         }),
       )
     },

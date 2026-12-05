@@ -26,8 +26,6 @@ import { resolvePersistentSecretCellRootKey, secretPathForSecretCellDatabase } f
 
 export type { ApiContainerCradle, ApiContainerConfig } from './types';
 
-const OFFICIAL_CLOUD_API_ORIGIN = 'https://api.undefineds.co';
-
 function resolveCssTokenEndpoint(): string {
   if (process.env.CSS_TOKEN_ENDPOINT) {
     return process.env.CSS_TOKEN_ENDPOINT;
@@ -145,10 +143,12 @@ export function loadConfigFromEnv(): ApiContainerConfig {
     );
   const localIdentityProvider = edition === 'local' && oidcIssuer && solidBaseUrl
     && new URL(oidcIssuer).origin === new URL(solidBaseUrl).origin;
+  const rememberedApiEndpoint = localSetupState?.cloudApiUrl;
   const cloudApiEndpoint = localIdentityProvider
     ? undefined
-    : localSetupState?.cloudApiUrl
-      ?? (oidcIssuer ? cloudApiEndpointFromIssuer(oidcIssuer) : undefined);
+    : oidcIssuer
+      ? cloudApiEndpointFromIssuer(oidcIssuer, rememberedApiEndpoint)
+      : rememberedApiEndpoint;
   const tunnelProfileState = resolveTunnelProfileState(process.env);
   const managedCloudTunnelProfile = localSetupState?.tunnelProvider === 'cloudflare' && localSetupState.tunnelToken
     ? {

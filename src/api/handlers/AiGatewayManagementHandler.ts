@@ -34,6 +34,7 @@ import {
   isEmbeddingModelNotAllowedError,
 } from '../../ai/service/EmbeddingModelPolicy';
 import { normalizeProviderProxyUrl, redactProviderProxyUrl } from '../service/provider-http-transport';
+import { retryAfterHeaderValue } from '../../util/retry-after';
 
 const logger = getLoggerFor('AiGatewayManagementHandler');
 
@@ -147,7 +148,9 @@ export function registerAiGatewayManagementRoutes(
     if (!authorizeProviderConnect(request, response)) {
       return;
     }
-    const builtin = options.deploymentBuiltin ? [builtinProviderPool(options.deploymentBuiltin)] : [];
+    const url = new URL(request.url ?? '/', 'http://localhost');
+    const hostOnly = url.searchParams.get('custody') === 'execution-host';
+    const builtin = options.deploymentBuiltin && !hostOnly ? [builtinProviderPool(options.deploymentBuiltin)] : [];
     setBuiltinReadOnlyHeader(response, builtin.length > 0);
     if (builtin.length > 0 && !options.connectService) {
       sendJson(response, 200, { data: builtin });
@@ -162,6 +165,7 @@ export function registerAiGatewayManagementRoutes(
         webId: request.auth.webId,
         deployment: options.deployment,
         auth: request.auth,
+        ...(hostOnly ? { custody: 'execution-host' } : {}),
       });
       sendJson(response, 200, {
         data: [...builtin, ...pools.map(publicProviderPool)],
@@ -377,6 +381,7 @@ export function registerAiGatewayManagementRoutes(
       sendJson(response, 400, { error: 'mode must be a supported Connect mode' });
       return;
     }
+    const reauthorizeCredentialId = mode === 'authorizationCodeOAuth' ? normalizeOptionalString(body.credentialId) : undefined;
     const connectService = requireConnectService(options, response);
     if (!connectService) {
       return;
@@ -394,6 +399,7 @@ export function registerAiGatewayManagementRoutes(
         expectedCredentialVersion: typeof body.expectedCredentialVersion === 'number'
           ? body.expectedCredentialVersion
           : undefined,
+        ...(reauthorizeCredentialId ? { reauthorizeCredentialId } : {}),
         auth: request.auth,
       } satisfies ConnectBeginInput);
       sendJson(response, 200, publicConnectResult(result));
@@ -764,6 +770,7 @@ export function registerAiGatewayManagementRoutes(
     try {
       const apiKey = normalizeOptionalString(body.apiKey);
       const credentialId = normalizeOptionalString(body.credentialId);
+      const custody = body.custody === 'execution-host' ? body.custody : undefined;
       const authMode = body.authMode === 'apiKey' || body.authMode === 'deviceCodeOAuth' || body.authMode === 'local'
         ? body.authMode
         : undefined;
@@ -771,7 +778,7 @@ export function registerAiGatewayManagementRoutes(
         ? body.secret as Record<string, unknown>
         : undefined;
       logger.debug(`Model refresh credential input: apiKey=${Boolean(apiKey)} authMode=${authMode ?? 'none'} secret=${Boolean(secret)} credentialId=${Boolean(credentialId)} baseUrl=${Boolean(normalizeOptionalString(body.baseUrl))}`);
-      const result = credentialId && ((authMode && secret) || apiKey)
+      const result = !custody && credentialId && ((authMode && secret) || apiKey)
         ? await modelsService.listFromSecret({
           webId: request.auth.webId,
           provider: params.provider,
@@ -788,7 +795,10 @@ export function registerAiGatewayManagementRoutes(
           webId: request.auth.webId,
           deployment: options.deployment,
           provider: params.provider,
+          credentialId,
           credentialIri: normalizeOptionalString(body.credentialIri),
+          ...(custody ? { custody } : {}),
+          ...(body.offeringId ? { offeringId: normalizeOptionalString(body.offeringId) } : {}),
           auth: request.auth,
         });
       sendJson(response, 200, result);
@@ -1117,6 +1127,7 @@ function normalizeCustomModelInput(body: Record<string, unknown>): {
 }
 
 function normalizeCredentialPatch(body: Record<string, unknown>): {
+  offeringId?: string;
   apiKey?: string;
   label?: string;
   enabled?: boolean;
@@ -1125,6 +1136,7 @@ function normalizeCredentialPatch(body: Record<string, unknown>): {
   proxyUrl?: string;
 } | undefined {
   const patch: {
+    offeringId?: string;
     apiKey?: string;
     label?: string;
     enabled?: boolean;
@@ -1132,6 +1144,11 @@ function normalizeCredentialPatch(body: Record<string, unknown>): {
     baseUrl?: string;
     proxyUrl?: string;
   } = {};
+  if (body.offeringId !== undefined) {
+    const offeringId = normalizeOptionalString(body.offeringId);
+    if (!offeringId) return undefined;
+    patch.offeringId = offeringId;
+  }
   if (Object.prototype.hasOwnProperty.call(body, 'apiKey')) {
     if (typeof body.apiKey !== 'string' || !body.apiKey.trim()) return undefined;
     patch.apiKey = body.apiKey.trim();
@@ -1356,6 +1373,16 @@ function sendModelsError(response: ServerResponse, error: unknown): void {
   // (`service_access_missing`), not as an internal failure: the retry with the caller's own
   // credential depends on reading it.
   if (sendPodAccessFailure(response, error)) {
+    return;
+  }
+  if (error instanceof GatewayProtocolError) {
+    const retryAfter = retryAfterHeaderValue(error.details?.retryAfter);
+    if (retryAfter !== undefined) response.setHeader('Retry-After', retryAfter);
+    sendJson(response, error.status, {
+      error: error.code,
+      message: error.message,
+      ...(retryAfter !== undefined ? { retryAfter } : {}),
+    });
     return;
   }
   if (error instanceof ProviderModelsResponseError) {
@@ -1654,6 +1681,9 @@ function publicCredentialPoolCredential(value: unknown): Record<string, unknown>
     proxyUrl: redactProviderProxyUrl(record.proxyUrl ?? stringMetadata(metadata, 'proxyUrl')),
     version: record.version,
     quota: record.quota ?? metadata.quota ?? metadata.quotaStatus,
+    custody: record.custody === 'execution-host' ? record.custody : undefined,
+    actions: Array.isArray(record.actions)
+      ? record.actions.filter((action) => action === 'test' || action === 'revoke' || action === 'reauthorize') : undefined,
   });
 }
 

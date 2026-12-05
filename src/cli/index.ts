@@ -26,6 +26,7 @@ const commandLoaders: Array<{ names: string[]; load(): Promise<Array<CommandModu
   { names: ['account'], load: async () => { const module = await import('./commands/account'); return [module.accountCommand]; } },
   { names: ['backup', 'restore'], load: async () => { const module = await import('./commands/backup'); return [module.backupCommand, module.restoreCommand]; } },
   { names: ['doctor'], load: async () => { const module = await import('./commands/doctor'); return [module.doctorCommand]; } },
+  { names: ['run'], load: async () => { const module = await import('./commands/run-delivery'); return [module.runDeliveryCommand]; } },
   { names: ['agent-fs'], load: async () => { const module = await import('./commands/agent-fs'); return [module.agentFsCommand]; } },
  ];
 const KNOWN_COMMANDS = commandLoaders.flatMap((loader) => loader.names);

@@ -23,6 +23,9 @@ export function parseFullIntegrationInfra(text: string): FullIntegrationInfra {
     if (!['postgres:', 'postgresql:'].includes(pg.protocol) || !pg.hostname ||
       !['http:', 'https:'].includes(s3.protocol) || !s3.hostname || s3.username || s3.password ||
       s3.pathname !== '/' || s3.search || s3.hash || !['redis:', 'rediss:'].includes(redis.protocol) || !redis.hostname) throw invalid();
+    // Make the protocol default explicit so pg never falls back to PGPORT.
+    if (!pg.port) { pg.port = '5432'; config.XPOD_FULL_PG_URL = pg.toString(); }
+    fullIntegrationInfraPorts(config);
   } catch { throw invalid(); }
   return config;
 }
@@ -35,9 +38,59 @@ function redisUrl(config: FullIntegrationInfra): URL {
   return url;
 }
 
+function listenerPort(url: URL, fallback: number): number {
+  const port = url.port === '' ? fallback : Number(url.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) throw invalid();
+  return port;
+}
+
+export interface FullIntegrationInfraPorts {
+  postgres: number;
+  redis: number;
+  objectStore: number;
+}
+
+/**
+ * Listener ports the verified external endpoints actually bind.
+ *
+ * A URL may omit its port; the protocol then decides (PostgreSQL 5432, Redis
+ * 6379, HTTP 80, HTTPS 443). These are host publications the caller already
+ * owns, not ports the runner may allocate or require to be free.
+ */
+export function fullIntegrationInfraPorts(config: FullIntegrationInfra): FullIntegrationInfraPorts {
+  try {
+    const postgres = new URL(config.XPOD_FULL_PG_URL);
+    const redis = redisUrl(config);
+    const objectStore = new URL(config.CSS_MINIO_ENDPOINT);
+    const ports = {
+      postgres: listenerPort(postgres, 5432),
+      redis: listenerPort(redis, 6379),
+      objectStore: listenerPort(objectStore, objectStore.protocol === 'https:' ? 443 : 80),
+    };
+    // The test-side loopback contract requires one distinct host port per service.
+    if (new Set(Object.values(ports)).size !== 3) throw invalid();
+    return ports;
+  } catch { throw invalid(); }
+}
+
 export function fullIntegrationInfraEnv(config: FullIntegrationInfra): Record<string, string> {
   const canonicalRedisUrl = redisUrl(config).toString().replace(/\/$/u, '');
-  return { ...config, CSS_REDIS_CLIENT: canonicalRedisUrl, XPOD_AGENT_DIRECTORY_TEST_REDIS_URL: canonicalRedisUrl };
+  const ports = fullIntegrationInfraPorts(config);
+  return {
+    ...config,
+    CSS_REDIS_CLIENT: canonicalRedisUrl,
+    XPOD_AGENT_DIRECTORY_TEST_REDIS_URL: canonicalRedisUrl,
+    XPOD_FULL_POSTGRES_PORT: String(ports.postgres),
+    XPOD_FULL_REDIS_PORT: String(ports.redis),
+    XPOD_FULL_OBJECT_STORE_PORT: String(ports.objectStore),
+  };
+}
+
+export function fullIntegrationInfraConnections(config: FullIntegrationInfra): {
+  postgresUrl: string; redisUrl: string; minioUrl: string;
+} {
+  const env = fullIntegrationInfraEnv(config);
+  return { postgresUrl: config.XPOD_FULL_PG_URL, redisUrl: env.CSS_REDIS_CLIENT, minioUrl: config.CSS_MINIO_ENDPOINT };
 }
 
 export async function loadFullIntegrationInfra(file: string | undefined): Promise<FullIntegrationInfra | undefined> {

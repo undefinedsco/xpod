@@ -1,6 +1,7 @@
 import { withTaskResumeStage } from './TaskResumeDiagnostics';
 import { updateRunApprovalSession } from '../runs/RunApproval';
 import { cancelRun } from '../runs/RunCancellation';
+import { parseRunnerReference } from '../runs/AgentRuntimeTypes';
 import { nextCronOccurrence } from './cron';
 import { DEFAULT_TASK_AGENT } from './TaskAgentBinding';
 import type { ChatKitStore, StoreContext } from '../chatkit/store';
@@ -13,10 +14,10 @@ import {
 import type { RunContextRetriever, RunExecutionBackend } from '../runs/RunExecutionBackend';
 import { extractResourceLocalId, type RunStore } from '../runs/store';
 import { isWorkspaceRef, type WorkspaceRef } from '../workspace/types';
-import { TaskMaterializer, type MaterializedTaskRun } from './TaskMaterializer';
+import { TaskMaterializer, type ManualTaskRunInvocation, type MaterializedTaskRun, type TaskMaterializerOptions } from './TaskMaterializer';
 import { TaskStatus, TaskTriggerKind, type TaskTriggerKindType } from './schema';
 import type { TaskAuthBindingSnapshot } from './TaskAuthBinding';
-import { generateTaskResourceId, type TaskRecordData, type TaskStore } from './store';
+import { generateTaskResourceId, isRecurringTaskTrigger, sameTaskAuthBinding, taskExecutionDevice, TASK_EXECUTION_DEVICE_METADATA, type TaskListOptions, type TaskRecordData, type TaskStore } from './store';
 import type { AiConnectionsInvocationKeyIssuer } from '../ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
 
 export interface CreateTaskInput {
@@ -26,6 +27,7 @@ export interface CreateTaskInput {
   prompt: string;
   workspace: WorkspaceRef;
   runner?: string;
+  executionDeviceId?: string;
   triggerKind?: TaskTriggerKindType;
   cron?: string;
   intervalSeconds?: number;
@@ -44,16 +46,22 @@ export interface TaskServiceOptions<TContext = StoreContext> {
   store: ChatKitStore<TContext> & RunStore<TContext> & TaskStore<TContext>;
   executionBackend?: RunExecutionBackend;
   executeRuns?: boolean;
+  bindExecutionDevice?(input: Pick<TaskRecordData, 'id' | 'workspace' | 'runner' | 'authBinding'> & { deviceId: string },
+    context: TContext): Promise<boolean>;
+  verifyTaskExecutionBinding?: TaskServiceOptions<TContext>['bindExecutionDevice'];
   contextRetriever?: RunContextRetriever<TContext>;
   aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   requireAiConnectionsInvocationKeyIssuer?: boolean;
+  resolveScheduledDevice?: TaskMaterializerOptions<TContext>['resolveScheduledDevice'];
+  acceptsScheduledTask?(task: TaskRecordData, context: TContext): boolean;
+  listScheduledTasks?(options: TaskListOptions, context: TContext): Promise<TaskRecordData[]>;
 }
 
 export class TaskService<TContext = StoreContext> {
   private readonly store: ChatKitStore<TContext> & RunStore<TContext> & TaskStore<TContext>;
   private readonly materializer: TaskMaterializer<TContext>;
 
-  public constructor(options: TaskServiceOptions<TContext>) {
+  public constructor(private readonly options: TaskServiceOptions<TContext>) {
     this.store = options.store;
     this.materializer = new TaskMaterializer({
       store: options.store,
@@ -62,6 +70,7 @@ export class TaskService<TContext = StoreContext> {
       contextRetriever: options.contextRetriever,
       aiConnectionInvocationKeyIssuer: options.aiConnectionInvocationKeyIssuer,
       requireAiConnectionsInvocationKeyIssuer: options.requireAiConnectionsInvocationKeyIssuer,
+      resolveScheduledDevice: options.resolveScheduledDevice,
     });
   }
 
@@ -76,17 +85,26 @@ export class TaskService<TContext = StoreContext> {
     const triggerKind = input.triggerKind ?? TaskTriggerKind.ONCE;
     this.validateTrigger(input, triggerKind);
     const authBinding = this.normalizeAuthBinding(input.authBinding);
+    const runner = input.runner ?? DEFAULT_TASK_AGENT.runner;
+    if (input.metadata?.[TASK_EXECUTION_DEVICE_METADATA] !== undefined) {
+      throw new Error('Task execution must be assigned by a device');
+    }
 
     const now = nowTimestamp();
     const taskId = generateTaskResourceId({
       key: generateId('task'),
       createdAt: now,
     });
+    const deviceId = input.executionDeviceId;
+    if (deviceId !== undefined && (triggerKind === TaskTriggerKind.ONCE ||
+        !await this.options.bindExecutionDevice?.({ id: taskId, workspace: input.workspace, runner, authBinding, deviceId }, context))) {
+      throw new Error('所选设备未授权执行此任务或访问此工作区');
+    }
     const thread = await this.createTaskThread({
       taskId,
       title: input.title,
       workspace: input.workspace,
-      runner: input.runner ?? DEFAULT_TASK_AGENT.runner,
+      runner,
       metadata: input.metadata,
       context,
     });
@@ -99,7 +117,7 @@ export class TaskService<TContext = StoreContext> {
       prompt: input.prompt,
       thread: thread.id,
       workspace: input.workspace,
-      runner: input.runner ?? DEFAULT_TASK_AGENT.runner,
+      runner,
       status: TaskStatus.ACTIVE,
       triggerKind,
       cron: input.cron,
@@ -110,6 +128,7 @@ export class TaskService<TContext = StoreContext> {
       metadata: {
         ...(input.metadata ?? {}),
         authBinding,
+        ...(deviceId !== undefined && { [TASK_EXECUTION_DEVICE_METADATA]: deviceId }),
       },
       createdAt: now,
       updatedAt: now,
@@ -175,7 +194,51 @@ export class TaskService<TContext = StoreContext> {
     return task;
   }
 
+  public async attachRecurringTaskExecution(
+    input: { taskId: string; deviceId: string; expectedUpdatedAt: number; authBinding: TaskAuthBindingSnapshot },
+    context: TContext,
+  ): Promise<TaskRecordData> {
+    const { attachTaskExecutionBinding, loadCommittedTask } = this.store;
+    const { bindExecutionDevice, verifyTaskExecutionBinding } = this.options;
+    if (!attachTaskExecutionBinding || !loadCommittedTask || !bindExecutionDevice || !verifyTaskExecutionBinding) {
+      throw new Error('Task adoption requires verified device and conditional Pod storage');
+    }
+    const task = await loadCommittedTask.call(this.store, input.taskId, context);
+    const currentGrant = task.authBinding;
+    if (!currentGrant || currentGrant.status !== 'active' || input.authBinding.status !== 'active' ||
+        currentGrant.webId !== input.authBinding.webId || task.runner !== DEFAULT_TASK_AGENT.runner ||
+        !isRecurringTaskTrigger(task.triggerKind) ||
+        (task.status !== TaskStatus.ACTIVE && task.status !== TaskStatus.BLOCKED)) {
+      throw new Error('This Task cannot be adopted by Pi');
+    }
+    const existingDevice = taskExecutionDevice(task);
+    if (existingDevice && (existingDevice !== input.deviceId || currentGrant.id !== input.authBinding.id ||
+        currentGrant.clientId !== input.authBinding.clientId)) {
+      throw new Error('Task already has a different execution binding');
+    }
+    if (!existingDevice && task.updatedAt !== input.expectedUpdatedAt) throw new Error('Task revision changed');
+    const targetGrant = existingDevice ? currentGrant : input.authBinding;
+    const assignment = {
+      id: task.id, workspace: task.workspace, runner: task.runner, deviceId: input.deviceId, authBinding: targetGrant,
+    };
+    if (!await verifyTaskExecutionBinding(assignment, context)) throw new Error('Selected device cannot execute this Task');
+    const request = {
+      taskId: task.id, deviceId: input.deviceId, runner: task.runner, workspace: task.workspace,
+      expectedUpdatedAt: input.expectedUpdatedAt, expectedAuthBinding: currentGrant,
+      replacementAuthBinding: targetGrant,
+    };
+    const attached = await attachTaskExecutionBinding.call(this.store, request, context);
+    if (attached.outcome !== 'certified') throw new Error(`Task binding was not confirmed: ${attached.reason}`);
+    if (attached.certificate.taskId !== task.id || attached.certificate.deviceId !== input.deviceId ||
+        !sameTaskAuthBinding(attached.certificate.authBinding, targetGrant)) {
+      throw new Error('Task device grant was not committed');
+    }
+    if (!await bindExecutionDevice(assignment, context)) throw new Error('Task binding committed; retry to register it on the device');
+    return loadCommittedTask.call(this.store, task.id, context);
+  }
+
   public async setSchedulePaused(id: string, paused: boolean, context: TContext): Promise<TaskRecordData> {
+    if (this.store.setRecurringTaskPaused) return this.store.setRecurringTaskPaused(id, paused, context);
     const task = await this.store.loadTask(id, context);
     if (!task.authBinding || task.triggerKind === TaskTriggerKind.ONCE) throw new Error('Task has no recurring schedule');
     if (task.status !== TaskStatus.ACTIVE && task.status !== TaskStatus.BLOCKED) throw new Error('Task has ended');
@@ -190,10 +253,10 @@ export class TaskService<TContext = StoreContext> {
     return task;
   }
 
-  public async runNow(id: string, context: TContext): Promise<MaterializedTaskRun> {
+  public async runNow(id: string, context: TContext, invocation?: ManualTaskRunInvocation): Promise<MaterializedTaskRun> {
     const task = await this.store.loadTask(id, context);
     if (!task.authBinding || ![TaskStatus.ACTIVE, TaskStatus.BLOCKED].includes(task.status as 'active' | 'blocked')) throw new Error('Only scheduled AI tasks can run');
-    return this.materializer.materialize({ task, context, trigger: { kind: 'manual' }, background: true });
+    return this.materializer.materializeManual(task, context, invocation);
   }
 
   public async resumeApprovedRun(input: { runId: string; approval: string; owner: string }, context: TContext,
@@ -265,10 +328,10 @@ export class TaskService<TContext = StoreContext> {
     options: { now?: number; limit?: number } = {},
   ): Promise<MaterializedTaskRun[]> {
     const now = options.now ?? nowTimestamp();
-    const dueTasks = await this.store.listTasks({
+    const dueTasks = await this.listScheduledTasks({
       status: TaskStatus.ACTIVE,
       dueAt: now,
-      limit: options.limit,
+      limit: this.options.acceptsScheduledTask ? undefined : options.limit,
     }, context);
 
     const materialized: MaterializedTaskRun[] = [];
@@ -276,13 +339,13 @@ export class TaskService<TContext = StoreContext> {
       if (task.triggerKind !== TaskTriggerKind.INTERVAL && task.triggerKind !== TaskTriggerKind.CRON) {
         continue;
       }
-      materialized.push(await this.materializer.materialize({
+      if (this.options.acceptsScheduledTask && !this.options.acceptsScheduledTask(task, context)) continue;
+      if (options.limit !== undefined && materialized.length >= options.limit) break;
+      materialized.push(await this.materializer.materializeScheduled({
         task,
         context,
-        trigger: {
-          kind: task.triggerKind,
-          scheduledFor: task.nextRunAt ?? now,
-        },
+        schedule: task.triggerKind,
+        scheduledFor: task.nextRunAt ?? now,
       }));
     }
     return materialized;
@@ -291,27 +354,45 @@ export class TaskService<TContext = StoreContext> {
   public async materializeEventTasks(input: {
     eventName: string;
     payload?: Record<string, unknown>;
+    hasPayload?: boolean;
+    occurrence?: { id: string; at: number };
+    sourceDeviceId?: string;
+    selectTasks?(candidates: string[]): string[];
     context: TContext;
   }): Promise<MaterializedTaskRun[]> {
-    const tasks = await this.store.listTasks({
+    const tasks = await this.listScheduledTasks({
       status: TaskStatus.ACTIVE,
       triggerKind: TaskTriggerKind.EVENT,
       eventName: input.eventName,
     }, input.context);
 
+    const matchesSource = (task: TaskRecordData) => (
+      !this.options.acceptsScheduledTask || this.options.acceptsScheduledTask(task, input.context)
+    ) && (input.sourceDeviceId === undefined ||
+      (taskExecutionDevice(task) === input.sourceDeviceId && task.createdAt <= (input.occurrence?.at ?? 0)));
+    const candidates = new Map(tasks.filter(matchesSource).map(task => [task.id, task]));
+    const ids = [...candidates.keys()];
+    const selected = input.selectTasks?.(ids) ?? ids;
     const materialized: MaterializedTaskRun[] = [];
-    for (const task of tasks) {
-      materialized.push(await this.materializer.materialize({
+    for (const id of selected) {
+      const task = candidates.get(id) ?? await this.store.loadTask(id, input.context);
+      if (!matchesSource(task) || task.status !== TaskStatus.ACTIVE || task.triggerKind !== TaskTriggerKind.EVENT ||
+          task.eventName !== input.eventName) throw new Error('A staged event task no longer matches its source');
+      materialized.push(await this.materializer.materializeScheduled({
         task,
         context: input.context,
-        trigger: {
-          kind: 'event',
-          eventName: input.eventName,
-          payload: input.payload,
-        },
+        schedule: 'event',
+        eventName: input.eventName,
+        payload: input.payload,
+        hasPayload: input.hasPayload,
+        occurrence: input.occurrence,
       }));
     }
     return materialized;
+  }
+
+  private listScheduledTasks(options: TaskListOptions, context: TContext): Promise<TaskRecordData[]> {
+    return this.options.listScheduledTasks?.(options, context) ?? this.store.listTasks(options, context);
   }
 
   private async createTaskThread(input: {
@@ -385,10 +466,8 @@ export class TaskService<TContext = StoreContext> {
   }
 
   private parseRunnerMetadata(runner: string): { protocol: string; type: string } {
-    const [protocol, type] = runner.split(':');
-    return {
-      protocol: protocol === 'acp' ? 'acp' : 'pi',
-      type: type || 'pi',
-    };
+    const parsed = parseRunnerReference(runner);
+    if (!parsed) throw new Error('Unsupported task executor');
+    return parsed;
   }
 }

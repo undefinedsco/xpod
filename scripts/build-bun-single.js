@@ -8,7 +8,7 @@ const esbuild = require('esbuild');
 const { withOwnedTempRoot } = require('./lib/owned-temp-root.cjs');
 const { stageEmbeddedNativeCli } = require('./lib/embedded-native-cli.cjs');
 const { createSingleBinaryEntry } = require('./lib/bun-single-runtime-entry.cjs');
-const { stageRuntimeEsmPackages } = require('./lib/runtime-esm-packages.cjs');
+const { GATEWAY_PI_AI_IMPORTS, stageRuntimeEsmPackages } = require('./lib/runtime-esm-packages.cjs');
 const { shouldCopyBundledDependency } = require('./run-npm-pack.cjs');
 const { createRequire } = require('node:module');
 const { stageInstalledDependencyClosure } = require('./lib/installed-dependency-closure.cjs');
@@ -33,6 +33,8 @@ const STAGED_ENTRY_PACKAGES = ['@inrupt/solid-client-authn-node'];
 const COMMON_BUNDLE_EXTERNALS = [
   ...CANONICAL_RUNTIME_PACKAGES,
   '@inrupt/solid-client-authn-node',
+  // The single-file runtime stages these exact SDK entrypoints as ESM.
+  ...GATEWAY_PI_AI_IMPORTS,
   'bun:sqlite',
   'mysql',
   'mysql2',
@@ -338,6 +340,7 @@ async function bundlePackageMain(packageName, packageDir, packageJson, stageDir)
     entryPoints: [entryPoint],
     outfile: bundleOutputPath,
     bundle: true,
+    define: { __XPOD_PACKAGED_CAPABILITIES__: 'true' },
     minify: true,
     keepNames: true,
     platform: 'node',
@@ -516,6 +519,7 @@ async function main() {
     entryPoints: [path.join(repoRoot, 'src', 'runtime', 'service-entry.ts')],
     outfile: cliOutputPath,
     bundle: true,
+    define: { __XPOD_PACKAGED_CAPABILITIES__: 'true' },
     minify: true,
     keepNames: true,
     platform: 'node',

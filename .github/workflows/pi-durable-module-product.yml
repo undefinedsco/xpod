@@ -1,0 +1,91 @@
+name: Pi Durable module candidates
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact Pi Durable module package version
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - id: targets
+        run: echo "matrix=$(bun --no-env-file scripts/pi-durable/product-targets.ts)" >> "$GITHUB_OUTPUT"
+
+  products:
+    name: Pi Durable candidate (${{ matrix.target }})
+    needs: contract
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.contract.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      PRODUCT_TARGET: ${{ matrix.target }}
+      PRODUCT_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.21.1
+      - run: bun install --frozen-lockfile
+      - name: Build the JavaScript host packages used by the consumer
+        run: bun run build:runtime-packages
+      - name: Build the source-bound library and exercise its actual archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          bun --no-env-file scripts/pi-durable/product-targets.ts "$PRODUCT_TARGET" --require-host
+          mkdir -p .test-data
+          root="$(mktemp -d .test-data/pi-durable-product.XXXXXXXX)"
+          echo "PRODUCT_ROOT=$root" >> "$GITHUB_ENV"
+          bun --no-env-file -e '
+            const git = (...args) => {
+              const result = Bun.spawnSync(["git", ...args]);
+              if (result.exitCode !== 0) throw new Error("Git source readback failed");
+              return result.stdout.toString().trim();
+            };
+            const sha = git("rev-parse", "HEAD");
+            const status = git("status", "--porcelain", "--untracked-files=all");
+            if (sha !== process.env.GITHUB_SHA || status) throw new Error("Clean dispatched checkout required");
+            console.log(JSON.stringify({ sha, status }));
+          ' > "$root/source-before.json"
+          bun --no-env-file scripts/pi-durable/pack-preview.ts "$root/candidate" \
+            --release-version "$PRODUCT_VERSION" --source-commit "$GITHUB_SHA" | tee "$root/pack-result.json"
+          archive="$root/candidate/pi-durable.tgz"
+          bun --no-env-file scripts/pi-durable/verify-preview.ts "$archive" --version "$PRODUCT_VERSION" | tee "$root/bun-consumer.log"
+          bun build scripts/pi-durable/verify-preview.ts --target=node --format=esm --packages=external \
+            --define __XPOD_PACKAGED_CAPABILITIES__=true --outfile "$root/verify-node.mjs"
+          node "$root/verify-node.mjs" "$archive" --version "$PRODUCT_VERSION" | tee "$root/node-consumer.log"
+      - name: Retain candidate and original evidence
+        run: |
+          bun --no-env-file scripts/pi-durable/record-product.ts "$PRODUCT_ROOT" "$PRODUCT_ROOT/upload" "$PRODUCT_TARGET" "$PRODUCT_VERSION"
+      - name: Upload original candidate and evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: pi-durable-module-products-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.PRODUCT_ROOT }}/upload/
+          if-no-files-found: error

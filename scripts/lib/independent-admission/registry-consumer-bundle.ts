@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { ArchiveProductConsumerOriginalManifest } from './archive-consumer-originals';
 import type { RegistryConsumerOriginalManifest } from './registry-consumer-originals';
 import type { CollectedArtifactIdentity, CollectedArtifactMember } from './artifact-contract';
+import { inspectPiDurableConsumerOriginals, isPiDurableConsumerProduct, piDurableConsumerLabels, piDurableConsumerProfiles } from './pi-durable-consumer';
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const fail = (reason: string): never => { throw Error('Registry consumer originals: ' + reason); };
 const safe = (name: unknown): name is string => typeof name === 'string' && name.length > 0 && !name.includes('\\')
@@ -85,7 +86,17 @@ export function verifyRegistryConsumerOriginalBundle(input: {
   const binding = JSON.parse(read('consumer-product-binding.json', 1024 * 1024).toString());
   if (!isDeepStrictEqual(binding, { product: input.product, tools: input.tools })) fail('product/tool original binding mismatch');
   const result = JSON.parse(read('result.json', 2 * 1024 ** 2).toString());
-  if (input.product.target === undefined) {
+  if (isPiDurableConsumerProduct(input.product)) {
+    if (input.tools.length !== 0 || result.stage !== input.stage || !isDeepStrictEqual(result.identity, input.product)
+      || result.baseVerified !== true || result.fullVerified !== true || result.allProfilesVerified !== true
+      || result.registryInstallVerified !== (input.stage === 'postpublish')
+      || !isDeepStrictEqual(result.profiles, piDurableConsumerProfiles(input.stage))) fail('fixed Pi Durable consumer profiles incomplete');
+    const labels = [...originals.keys()].filter(name => !name.includes('/') && name.endsWith('.receipt.json'))
+      .map(name => name.slice(0, -'.receipt.json'.length)).sort();
+    if (!isDeepStrictEqual(labels, [...piDurableConsumerLabels].sort())) fail('exact Pi Durable command original set required');
+    inspectPiDurableConsumerOriginals({ product: input.product, members: input.productMembers, stage: input.stage,
+      closedCommand: label => closedCommand('', label), readStdout: label => read(label + '.stdout.raw.log', 1024 ** 2) });
+  } else if (input.product.target === undefined) {
     if (result.stage !== input.stage || result.baseVerified!==true || result.fullVerified!==true || result.allProfilesVerified !== true || result.registryInstallVerified !== (input.stage==='postpublish')
       || !isDeepStrictEqual(result.identity, input.product) || !Array.isArray(result.profiles) || result.profiles.length !== 2
       || result.profiles.some((row: any) => row.verified !== true || !Array.isArray(row.pending) || row.pending.length)

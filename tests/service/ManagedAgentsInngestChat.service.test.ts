@@ -8,22 +8,18 @@ import { beforeEach, describe, it, expect, vi } from 'vitest';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import { ChatKitService } from '../../src/api/chatkit/service';
 import { InMemoryStore, type StoreContext } from '../../src/api/chatkit/store';
-import {
-  InngestRunExecutionBackend,
-  XPOD_RUN_CONTINUE_REQUESTED_EVENT,
-  XPOD_RUN_REQUESTED_EVENT,
-} from '../../src/api/runs/InngestRunExecutionBackend';
+import { InlineRunExecutionBackend } from '../../src/api/runs/InlineRunExecutionBackend';
 import { PiAgentRuntimeDriver } from '../../src/api/runs/PiAgentRuntimeDriver';
 import { SandboxFactory } from '../../src/terminal/sandbox';
 import { RunAuthContextRegistry } from '../../src/api/runs/RunAuthContextRegistry';
 import { RunStepType, RunStatus, XpodRunStepType } from '../../src/api/runs/schema';
-import { extractResourceLocalId, generateRunResourceId, generateRunStepResourceId, resolveRunUrn } from '../../src/api/runs/store';
+import { extractResourceLocalId } from '../../src/api/runs/store';
 import type { RunExecutionBackend, RunExecutionInput } from '../../src/api/runs/RunExecutionBackend';
 import type { AgentRuntimeEvent } from '../../src/api/runs/AgentRuntimeTypes';
 import type { AiProvider } from '../../src/api/chatkit/service';
-import { generateId, nowTimestamp, toThreadRef } from '../../src/api/chatkit/types';
-import { TaskAuthBindingService } from '../../src/api/tasks';
+import { nowTimestamp } from '../../src/api/chatkit/types';
 import { LocalSolidFS, type MaterializedWorkspace, type SolidFS, type SolidFsPrepareInput } from '../../src/solidfs';
+import { establishedUserItem, seedEstablishedChatThread } from '../helpers/establishedChatThread';
 
 const workspaceRef = `file://localhost${process.cwd()}`;
 // These fixtures project SDK events through prompt; unexpected provider streaming must fail without HTTP.
@@ -204,10 +200,6 @@ class RecordingInngestClient {
     this.sent.push(payload);
     return { ids: ['evt-test'] };
   }
-
-  public createFunction(options: unknown, handler: unknown): { options: unknown; handler: unknown } {
-    return { options, handler };
-  }
 }
 
 class WorkspaceAgentDriver implements RunExecutionBackend {
@@ -334,7 +326,7 @@ function assistantText(events: any[]): string {
     .join('');
 }
 
-describe('Managed Agents Inngest Chat backend', () => {
+describe('Managed Agents inline Chat backend', () => {
   beforeEach(() => {
     createAgentSessionMock.mockClear();
     createCodingToolsMock.mockClear();
@@ -348,110 +340,23 @@ describe('Managed Agents Inngest Chat backend', () => {
     registerProviderMock.mockClear();
   });
 
-  it('isolates an RC backend from production Inngest identities and events', async () => {
-    const driver = new WorkspaceAgentDriver();
-    const inngestClient = new RecordingInngestClient();
-    const backend = new InngestRunExecutionBackend({
-      client: inngestClient as any,
-      source: 'rc',
-      runtimeDriver: driver,
-      durableDelivery: true,
-      executeInline: false,
-    });
-    const input: RunExecutionInput = {
-      runId: 'chat/default/2026/08/04/runs.ttl#run_rc',
-      threadId: 'thread_rc',
-      prompt: 'run in rc',
-      conversation: [],
-      config: {
-        workspace: workspaceRef,
-        runner: { type: 'codex', protocol: 'acp' },
-      },
-    };
-
-    for await (const _event of backend.start(input)) {
-      // Durable-only execution deliberately emits no streaming events.
-    }
-
-    expect((backend.agentRunFunction as any).options).toMatchObject({
-      id: 'xpod-agent-run-rc',
-      triggers: [
-        { event: 'xpod/rc/run.requested' },
-        { event: 'xpod/rc/run.continue_requested' },
-      ],
-    });
-    expect(inngestClient.sent).toEqual([
-      expect.objectContaining({
-        id: `rc:run:${input.runId}`,
-        name: 'xpod/rc/run.requested',
-        data: expect.objectContaining({
-          source: 'rc',
-          executionKey: `rc:run:${input.runId}`,
-        }),
-      }),
-    ]);
-  });
-
-  it('keeps production Inngest names stable while marking the payload source', async () => {
-    const driver = new WorkspaceAgentDriver();
-    const inngestClient = new RecordingInngestClient();
-    const backend = new InngestRunExecutionBackend({
-      client: inngestClient as any,
-      runtimeDriver: driver,
-      durableDelivery: true,
-      executeInline: false,
-    });
-    const input: RunExecutionInput = {
-      runId: 'chat/default/2026/08/04/runs.ttl#run_production',
-      threadId: 'thread_production',
-      prompt: 'run in production',
-      conversation: [],
-      config: {
-        workspace: workspaceRef,
-        runner: { type: 'codex', protocol: 'acp' },
-      },
-    };
-
-    for await (const _event of backend.start(input)) {
-      // Durable-only execution deliberately emits no streaming events.
-    }
-
-    expect((backend.agentRunFunction as any).options).toMatchObject({
-      id: 'xpod-agent-run',
-      triggers: [
-        { event: 'xpod/run.requested' },
-        { event: 'xpod/run.continue_requested' },
-      ],
-    });
-    expect(inngestClient.sent).toEqual([
-      expect.objectContaining({
-        id: `run:${input.runId}`,
-        name: 'xpod/run.requested',
-        data: expect.objectContaining({ source: 'production' }),
-      }),
-    ]);
-  });
-
-  it('uses a source-specific app id when constructing the RC Inngest client', () => {
-    const backend = new InngestRunExecutionBackend({
+  it('uses a source-specific app id for the RC Inngest client', () => {
+    const backend = new InlineRunExecutionBackend({
       source: 'rc',
       eventKey: 'event-key',
       signingKey: 'signing-key',
-      durableDelivery: true,
-      executeInline: false,
     });
 
     expect((backend.getClient() as any).id).toBe('xpod-managed-agents-rc');
   });
 
-  it('routes a workspace agent chat through Inngest before executing the runtime driver', async () => {
+  it('streams one original turn inline without publishing a redundant whole-run event', async () => {
     const store = new InMemoryStore<StoreContext>();
     const driver = new WorkspaceAgentDriver();
     const inngestClient = new RecordingInngestClient();
-    const backend = new InngestRunExecutionBackend({
+    const backend = new InlineRunExecutionBackend({
       client: inngestClient as any,
       runtimeDriver: driver,
-      executeInline: true,
     });
     const aiProvider: AiProvider = {
       async *streamResponse() {
@@ -462,6 +367,7 @@ describe('Managed Agents Inngest Chat backend', () => {
       store,
       aiProvider,
       enableAgentRuntime: true,
+      acpExecutors: [ 'codex' ],
       runExecutionBackend: backend,
     });
 
@@ -487,15 +393,19 @@ describe('Managed Agents Inngest Chat backend', () => {
     }
     const events = parseSseDataLines(chunks);
 
-    expect(inngestClient.sent).toHaveLength(1);
-    expect((inngestClient.sent[0] as any).name).toBe('xpod/run.requested');
-    expect((inngestClient.sent[0] as any).data.runId).toMatch(/^chat\/default\/\d{4}\/\d{2}\/\d{2}\/runs\.ttl#run_/);
+    // Inline execution is the turn's delivery: no whole-run event may be
+    // published for a Run this process already started.
+    expect(inngestClient.sent).toHaveLength(0);
     expect(driver.inputs).toHaveLength(1);
-    expect(driver.inputs[0].runId).toBe((inngestClient.sent[0] as any).data.runId);
+    expect(driver.inputs[0].runId).toMatch(/^chat\/default\/\d{4}\/\d{2}\/\d{2}\/runs\.ttl#run_/);
     expect(driver.inputs[0].prompt).toBe('hello managed agents');
     expect(driver.inputs[0].config.workspace).toBe(workspaceRef);
     expect(assistantText(events)).toBe(`workspace:${workspaceRef}:hello managed agents`);
     expect(events.some((event) => event.type === 'thread.item.done' && event.item?.type === 'assistant_message')).toBe(true);
+
+    const runs = await store.listRuns({}, { userId: 'u1' });
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({ id: driver.inputs[0].runId, status: RunStatus.COMPLETED });
   });
 
   it('fails closed before runtime execution when the invocation key producer is required but missing', async () => {
@@ -507,27 +417,30 @@ describe('Managed Agents Inngest Chat backend', () => {
       runExecutionBackend: driver,
       requireAiConnectionsInvocationKeyIssuer: true,
     });
+    const owner = {
+      userId: 'alice',
+      auth: {
+        type: 'solid' as const,
+        webId: 'https://pod.example/alice/profile/card#me',
+      },
+    };
+    // An established Thread keeps the Pi runtime its owner already persisted, so
+    // this exercises the continuation contract rather than a new declaration.
+    const thread = await seedEstablishedChatThread(store, owner, {
+      workspace: workspaceRef,
+      runtime: { runner: { type: 'pi', protocol: 'pi' } },
+      items: [ establishedUserItem('chat/default/index.ttl#thread_issuer', 0, 'earlier turn') ],
+    });
 
     const result = await service.process(JSON.stringify({
-      type: 'threads.create',
+      type: 'threads.add_user_message',
       params: {
-        workspace: workspaceRef,
+        thread_id: thread.id,
         input: {
           content: [{ type: 'input_text', text: 'must not execute' }],
         },
       },
-      metadata: {
-        runtime: {
-          runner: { type: 'pi', protocol: 'pi' },
-        },
-      },
-    }), {
-      userId: 'alice',
-      auth: {
-        type: 'solid',
-        webId: 'https://pod.example/alice/profile/card#me',
-      },
-    });
+    }), owner);
 
     const chunks: Uint8Array[] = [];
     for await (const chunk of result.type === 'streaming' ? result.stream() : []) {
@@ -545,10 +458,9 @@ describe('Managed Agents Inngest Chat backend', () => {
   it('retrieves product context before starting a Chat Agent Run', async () => {
     const store = new InMemoryStore<StoreContext>();
     const driver = new WorkspaceAgentDriver();
-    const backend = new InngestRunExecutionBackend({
+    const backend = new InlineRunExecutionBackend({
       client: new RecordingInngestClient() as any,
       runtimeDriver: driver,
-      executeInline: true,
     });
     const contextRetriever = {
       retrieve: vi.fn(async (input: any) => ({
@@ -567,6 +479,7 @@ describe('Managed Agents Inngest Chat backend', () => {
     const service = new ChatKitService<StoreContext>({
       store,
       enableAgentRuntime: true,
+      acpExecutors: [ 'codex' ],
       runExecutionBackend: backend,
       contextRetriever,
     });
@@ -612,60 +525,127 @@ describe('Managed Agents Inngest Chat backend', () => {
     });
   });
 
-  it('does not start the pending inline runtime twice for duplicate callbacks', async () => {
+  it('streams the runtime directly and never publishes a whole-run event', async () => {
     const driver = new WorkspaceAgentDriver();
-    const backend = new InngestRunExecutionBackend({
-      client: new RecordingInngestClient() as any,
+    const client = new RecordingInngestClient();
+    const send = vi.spyOn(client, 'send');
+    const backend = new InlineRunExecutionBackend({
+      client: client as any,
       runtimeDriver: driver,
-      executeInline: true,
     });
     const input: RunExecutionInput = {
-      runId: 'chat/default/2026/05/18/runs.ttl#run_pending_dup',
-      threadId: 'thread_pending_dup',
-      prompt: 'pending duplicate',
+      runId: 'chat/default/2026/05/18/runs.ttl#run_inline_retired',
+      threadId: 'thread_inline_retired',
+      prompt: 'inline only',
       conversation: [],
       config: {
         workspace: workspaceRef,
         runner: { type: 'codex', protocol: 'acp' },
       },
     };
+
     const events: AgentRuntimeEvent[] = [];
-    const stream = (async () => {
-      for await (const event of backend.start(input)) {
-        events.push(event);
-      }
-    })();
-    const ctx = {
-      event: {
-        id: input.runId,
-        name: 'xpod/run.requested',
-        data: { runId: input.runId, threadId: input.threadId },
-      },
-      runId: `test:${input.runId}`,
-      step: { run: async (_id: string, fn: Function) => fn() },
-    };
-
-    while ((backend as any).pendingRuns?.size !== 1) {
-      await new Promise((resolve) => setTimeout(resolve, 0));
+    for await (const event of backend.start(input)) {
+      events.push(event);
     }
-    const first = await (backend.agentRunFunction as any).handler(ctx);
-    const second = await (backend.agentRunFunction as any).handler(ctx);
-    await stream;
 
-    expect(first).toEqual({ runId: input.runId, status: 'completed' });
-    expect(second).toEqual({ runId: input.runId, status: 'skipped' });
+    // The inline turn is the only delivery: the runtime started once and no
+    // redundant whole-run event was published.
     expect(driver.inputs).toHaveLength(1);
     expect(events.map((event) => event.type)).toEqual(['text', 'text']);
+    expect(send).not.toHaveBeenCalled();
+    expect(client.sent).toEqual([]);
+  });
+
+  it('rejects a duplicate while streaming and forwards cancellation to the original turn', async () => {
+    const controller = new AbortController();
+    const client = new RecordingInngestClient();
+    const start = vi.fn(async function *(input: RunExecutionInput): AsyncIterable<AgentRuntimeEvent> {
+      expect(input.signal).toBe(controller.signal);
+      yield { type: 'text', text: 'first chunk' };
+      if (!input.signal?.aborted) {
+        await new Promise<void>(resolve => input.signal!.addEventListener('abort', () => resolve(), { once: true }));
+      }
+    });
+    const backend = new InlineRunExecutionBackend({ client: client as any, runtimeDriver: { start } });
+    const input: RunExecutionInput = {
+      runId: 'inline-run',
+      threadId: 'inline-thread',
+      prompt: 'stream',
+      conversation: [],
+      config: {
+        workspace: workspaceRef,
+        runner: { type: 'pi', protocol: 'pi' },
+      },
+      signal: controller.signal,
+    };
+    const original = backend.start(input)[Symbol.asyncIterator]();
+    const duplicate = backend.start(input)[Symbol.asyncIterator]();
+
+    try {
+      expect(await original.next()).toEqual({ value: { type: 'text', text: 'first chunk' }, done: false });
+      expect((await duplicate.next()).value).toEqual({ type: 'error', message: 'Run execution is already active' });
+      controller.abort();
+      expect((await original.next()).done).toBe(true);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(client.sent).toEqual([]);
+    } finally {
+      controller.abort();
+      await duplicate.return?.();
+      await original.return?.();
+      await backend.close();
+    }
+  });
+
+  it('keeps simultaneous inline Runs for the same relative id in their own verified Pods', async () => {
+    const mini = 'https://pod.example/mini/';
+    const cloud = 'https://pod.example/cloud/';
+    const webId = 'https://issuer.example/alice#me';
+    const registry = new RunAuthContextRegistry(async context => context.userId === 'mini' ? mini : cloud);
+    const driver = new WorkspaceAgentDriver();
+    const client = new RecordingInngestClient();
+    const backend = new InlineRunExecutionBackend({
+      client: client as any,
+      runtimeDriver: driver,
+      contextRecorder: context => registry.record(context),
+    });
+    const base: RunExecutionInput = {
+      runId: 'chat/default/runs.ttl#run_shared',
+      threadId: 'thread_shared',
+      prompt: '',
+      conversation: [],
+      config: { workspace: workspaceRef, runner: { type: 'codex', protocol: 'acp' } },
+    };
+    async function run(userId: string) {
+      const input = { ...base, prompt: userId, context: {
+        userId, auth: { type: 'solid', webId, requestedPodUrl: mini, accessToken: 'caller-secret' },
+      } };
+      const texts: string[] = [];
+      for await (const event of backend.start(input)) {
+        if (event.type === 'text') texts.push(event.text);
+      }
+      return texts[texts.length - 1];
+    }
+
+    expect(await Promise.all([run('mini'), run('cloud')])).toEqual(['mini', 'cloud']);
+    // Two verified Pod scopes with the same relative Run id are distinct inline
+    // turns: they both execute and neither is deduplicated against the other.
+    expect(driver.inputs).toHaveLength(2);
+    expect(client.sent).toHaveLength(0);
+    expect(new Set(driver.inputs.map(input => input.context?.userId))).toEqual(new Set(['mini', 'cloud']));
+    expect(registry.resolve({ webId, podIri: mini })?.auth).toMatchObject({ authorizedPodUrl: mini });
+    expect(registry.resolve({ webId, podIri: cloud })?.auth).toMatchObject({ authorizedPodUrl: cloud });
+    expect(registry.resolve({ webId })).toBeUndefined();
+    expect(registry.resolve({ webId, podIri: 'https://pod.example/foreign/' })).toBeUndefined();
   });
 
   it('persists Run and RunStep facts for a chat runtime execution', async () => {
     const store = new InMemoryStore<StoreContext>();
     const driver = new WorkspaceAgentDriver();
     const inngestClient = new RecordingInngestClient();
-    const backend = new InngestRunExecutionBackend({
+    const backend = new InlineRunExecutionBackend({
       client: inngestClient as any,
       runtimeDriver: driver,
-      executeInline: true,
     });
     const invocationKeyIssuer = {
       issue: vi.fn(async () => ({
@@ -689,27 +669,32 @@ describe('Managed Agents Inngest Chat backend', () => {
       },
     };
 
-    const result = await service.process(JSON.stringify({
-      type: 'threads.create',
-      params: {
-        workspace: workspaceRef,
-        input: {
-          content: [{ type: 'input_text', text: 'persist run facts' }],
+    // A Thread that already carries this runtime pair is a continuation; a new
+    // Agent Thread may not declare a non-Pi executor on the Pi protocol.
+    const thread = await seedEstablishedChatThread(store, context, {
+      workspace: workspaceRef,
+      runtime: {
+        runner: { type: 'codex', protocol: 'pi' },
+        aiConnection: {
+          baseUrl: 'http://127.0.0.1:3000/v1',
+          apiKey: 'metadata-fixture-secret',
+          model: 'linx',
+        },
+        diagnostics: {
+          nested: {
+            apiKey: 'nested-fixture-secret',
+          },
         },
       },
-      metadata: {
-        runtime: {
-          runner: { type: 'codex', protocol: 'pi' },
-          aiConnection: {
-            baseUrl: 'http://127.0.0.1:3000/v1',
-            apiKey: 'metadata-fixture-secret',
-            model: 'linx',
-          },
-          diagnostics: {
-            nested: {
-              apiKey: 'nested-fixture-secret',
-            },
-          },
+      items: [ establishedUserItem('chat/default/index.ttl#thread_run_facts', 0, 'earlier turn') ],
+    });
+
+    const result = await service.process(JSON.stringify({
+      type: 'threads.add_user_message',
+      params: {
+        thread_id: thread.id,
+        input: {
+          content: [{ type: 'input_text', text: 'persist run facts' }],
         },
       },
     }), context);
@@ -718,7 +703,9 @@ describe('Managed Agents Inngest Chat backend', () => {
       // drain
     }
 
-    const runId = (inngestClient.sent[0] as any).data.runId as string;
+    // The Run id comes from the one inline runtime start, not from a published
+    // event: no whole-run publication exists on this path.
+    const runId = driver.inputs[0].runId;
     const run = await store.loadRun(runId, context);
     const events = await store.loadRunSteps(runId, context);
 
@@ -751,15 +738,13 @@ describe('Managed Agents Inngest Chat backend', () => {
     expect(events[2].data).toEqual({ delta: `workspace:${workspaceRef}:` });
   });
 
-  it('continues inline execution when local durable Inngest delivery is unavailable', async () => {
+  it('continues inline execution for an established thread without a queued delivery', async () => {
     const store = new InMemoryStore<StoreContext>();
     const driver = new WorkspaceAgentDriver();
     const inngestClient = new RecordingInngestClient();
-    const backend = new InngestRunExecutionBackend({
+    const backend = new InlineRunExecutionBackend({
       client: inngestClient as any,
       runtimeDriver: driver,
-      durableDelivery: false,
-      executeInline: true,
     });
     const service = new ChatKitService<StoreContext>({
       store,
@@ -772,17 +757,20 @@ describe('Managed Agents Inngest Chat backend', () => {
       runExecutionBackend: backend,
     });
 
+    // Established Thread: the inline delivery contract is a continuation,
+    // not a newly declared Agent conversation.
+    const thread = await seedEstablishedChatThread(store, { userId: 'u1' }, {
+      workspace: workspaceRef,
+      runtime: { runner: { type: 'codex', protocol: 'pi' } },
+      items: [ establishedUserItem('chat/default/index.ttl#thread_inline', 0, 'earlier turn') ],
+    });
+
     const result = await service.process(JSON.stringify({
-      type: 'threads.create',
+      type: 'threads.add_user_message',
       params: {
-        workspace: workspaceRef,
+        thread_id: thread.id,
         input: {
           content: [{ type: 'input_text', text: 'local fallback' }],
-        },
-      },
-      metadata: {
-        runtime: {
-          runner: { type: 'codex', protocol: 'pi' },
         },
       },
     }), { userId: 'u1' });
@@ -797,834 +785,72 @@ describe('Managed Agents Inngest Chat backend', () => {
     expect(assistantText(parseSseDataLines(chunks))).toBe(`workspace:${workspaceRef}:local fallback`);
   });
 
-  it('sends a continuation event for a paused Run without allocating a new Run id', async () => {
-    const driver = new WorkspaceAgentDriver();
-    const inngestClient = new RecordingInngestClient();
-    const backend = new InngestRunExecutionBackend({
-      client: inngestClient as any,
-      runtimeDriver: driver,
-      durableDelivery: true,
-      executeInline: false,
-    });
-    const input: RunExecutionInput = {
-      runId: 'chat/default/2026/05/19/runs.ttl#run_continue',
-      threadId: 'chat/default/index.ttl#thread_continue',
-      prompt: 'Continue the previous run after client tool output.',
-      conversation: [],
-      config: {
-        workspace: workspaceRef,
-        runner: { type: 'codex', protocol: 'acp' },
-      },
-      continuation: {
-        kind: 'client_tool_output',
-        itemId: 'client_tool_call_1',
-      },
-    };
-
-    const events: AgentRuntimeEvent[] = [];
-    for await (const event of backend.start(input)) {
-      events.push(event);
-    }
-
-    expect(events).toEqual([]);
-    expect(driver.inputs).toHaveLength(0);
-    expect(inngestClient.sent).toHaveLength(1);
-    const payload = inngestClient.sent[0] as any;
-    expect(payload.name).toBe(XPOD_RUN_CONTINUE_REQUESTED_EVENT);
-    expect(payload.name).not.toBe(XPOD_RUN_REQUESTED_EVENT);
-    expect(payload.data).toMatchObject({
-      runId: input.runId,
-      threadId: input.threadId,
-      continuation: input.continuation,
-    });
-    expect(payload.id).toBe(`run:${input.runId}:continue:client_tool_output:client_tool_call_1`);
-    expect(payload.data.executionKey).toBe(payload.id);
-  });
-
-  it('does not serialize Pod access secrets into durable Inngest run events', async () => {
-    const driver = new WorkspaceAgentDriver();
-    const inngestClient = new RecordingInngestClient();
-    const backend = new InngestRunExecutionBackend({
-      client: inngestClient as any,
-      runtimeDriver: driver,
-      durableDelivery: true,
-      executeInline: false,
-    });
-
-    for await (const _event of backend.start({
-      runId: 'chat/default/2026/05/19/runs.ttl#run_no_secret',
-      threadId: 'chat/default/index.ttl#thread_no_secret',
-      prompt: 'no secret',
-      conversation: [],
-      config: {
-        workspace: workspaceRef,
-        runner: { type: 'codex', protocol: 'acp' },
-      },
-      context: {
-        userId: 'alice',
-        auth: {
-          type: 'solid',
-          webId: 'http://localhost/alice/profile/card#me',
-          clientId: 'client-id',
-          clientSecret: 'client-secret',
-          accessToken: 'access-token',
-        },
-      },
-    } as RunExecutionInput)) {
-      // no inline events
-    }
-
-    const payload = inngestClient.sent[0] as any;
-    expect(payload.data.webId).toBe('http://localhost/alice/profile/card#me');
-    expect(JSON.stringify(payload)).not.toContain('client-secret');
-    expect(JSON.stringify(payload)).not.toContain('access-token');
-    expect(payload.data.storeAuth).toBeUndefined();
-  });
-
-  it('serializes only auth binding ids for durable task Run events', async () => {
-    const driver = new WorkspaceAgentDriver();
-    const inngestClient = new RecordingInngestClient();
-    const backend = new InngestRunExecutionBackend({
-      client: inngestClient as any,
-      runtimeDriver: driver,
-      durableDelivery: true,
-      executeInline: false,
-    });
-
-    for await (const _event of backend.start({
-      runId: 'task/secretary/2026/05/19/runs.ttl#run_auth_binding',
-      threadId: 'task/secretary/index.ttl#thread_auth_binding',
-      prompt: 'use binding',
-      conversation: [],
-      config: {
-        workspace: workspaceRef,
-        runner: { type: 'codex', protocol: 'acp' },
-      },
-      authBindingId: 'task-auth-existing',
-      context: {
-        userId: 'alice',
-        auth: {
-          type: 'solid',
-          webId: 'http://localhost/alice/profile/card#me',
-          clientId: 'client-id',
-          clientSecret: 'client-secret',
-          accessToken: 'access-token',
-        },
-      },
-    } as RunExecutionInput)) {
-      // no inline events
-    }
-
-    const payload = inngestClient.sent[0] as any;
-    expect(payload.data).toMatchObject({
-      runId: 'task/secretary/2026/05/19/runs.ttl#run_auth_binding',
-      threadId: 'task/secretary/index.ttl#thread_auth_binding',
-      authBindingId: 'task-auth-existing',
-      webId: 'http://localhost/alice/profile/card#me',
-    });
-    expect(JSON.stringify(payload)).not.toContain('client-secret');
-    expect(JSON.stringify(payload)).not.toContain('access-token');
-  });
-
-  it('restores durable Run callbacks through the server auth context registry without queue secrets', async () => {
+  it('streams an explicit client tool continuation inline without publishing a whole-run event', async () => {
     const store = new InMemoryStore<StoreContext>();
-    const driver = new WorkspaceAgentDriver();
-    const registry = new RunAuthContextRegistry();
-    const context: StoreContext = {
-      userId: 'alice',
-      auth: {
-        type: 'solid',
-        webId: 'http://localhost/alice/profile/card#me',
-        clientId: 'client-id',
-        clientSecret: 'client-secret',
-        accessToken: 'access-token',
-      },
-    };
+    const driver = new ToolCallThenTextDriver();
     const inngestClient = new RecordingInngestClient();
-    const backend = new InngestRunExecutionBackend({
+    const backend = new InlineRunExecutionBackend({
       client: inngestClient as any,
       runtimeDriver: driver,
+    });
+    const service = new ChatKitService<StoreContext>({
       store,
-      contextRecorder: (ctx) => registry.remember(ctx),
-      contextResolver: (data) => registry.resolve({ webId: data.webId }),
-      durableDelivery: true,
-      executeInline: false,
+      enableAgentRuntime: true,
+      acpExecutors: [ 'codex' ],
+      runExecutionBackend: backend,
     });
-    const now = nowTimestamp();
-    const thread = {
-      id: 'chat/default/index.ttl#thread_registry_restore',
-      status: { type: 'active' as const },
-      workspace: workspaceRef,
-      created_at: now,
-      updated_at: now,
-      metadata: {
-        runtime: {
-          workspace: workspaceRef,
-          runner: { type: 'codex', protocol: 'acp' },
-        },
-      },
-    };
-    const threadRef = toThreadRef({ thread_id: thread.id });
-    await store.saveThread(thread, context);
-    await store.addThreadItem(threadRef, {
-      id: 'user_msg_registry_restore',
-      thread_id: thread.id,
-      type: 'user_message',
-      content: [{ type: 'input_text', text: 'registry restore' }],
-      created_at: now,
-    }, context);
-    const runId = generateRunResourceId({
-      key: generateId('run'),
-      parentKind: 'chat',
-      parentKey: 'default',
-      createdAt: now,
-    });
-    await store.saveRun({
-      id: runId,
-      thread: thread.id,
-      workspace: workspaceRef,
-      status: RunStatus.QUEUED,
-      runner: 'acp:codex',
-      prompt: 'registry restore',
-      metadata: {
-        userMessageId: 'user_msg_registry_restore',
-        runtimeConfig: {
-          workspace: workspaceRef,
-          runner: { type: 'codex', protocol: 'acp' },
-        },
-      },
-      createdAt: now,
-      updatedAt: now,
-    }, context);
-
-    for await (const _event of backend.start({
-      runId,
-      threadId: thread.id,
-      prompt: 'registry restore',
-      conversation: [],
-      config: {
-        workspace: workspaceRef,
-        runner: { type: 'codex', protocol: 'acp' },
-      },
-      context,
-    } as RunExecutionInput)) {
-      // durable-only send path
-    }
-
-    const payload = inngestClient.sent[0] as any;
-    expect(payload.data.webId).toBe((context.auth as any).webId);
-    expect(JSON.stringify(payload)).not.toContain('client-secret');
-    expect(JSON.stringify(payload)).not.toContain('access-token');
-
-    const result = await (backend.agentRunFunction as any).handler({
-      event: {
-        id: payload.id,
-        name: payload.name,
-        data: payload.data,
-      },
-      runId: `test:${payload.id}`,
-      step: { run: async (_id: string, fn: Function) => fn() },
-    });
-
-    expect(result).toEqual({ runId, status: RunStatus.COMPLETED });
-    expect(driver.inputs).toHaveLength(1);
-    expect((await store.loadRun(runId, context)).status).toBe(RunStatus.COMPLETED);
-  });
-
-  it('restores durable Run callbacks through Pod task auth credentials', async () => {
-    const store = new InMemoryStore<StoreContext>();
-    const driver = new WorkspaceAgentDriver();
-    const authService = new TaskAuthBindingService({ repository: store });
-    const context: StoreContext = {
-      userId: 'alice',
-      auth: {
-        type: 'solid',
-        webId: 'http://localhost/alice/profile/card#me',
-        clientId: 'client-id',
-        clientSecret: 'client-secret',
-        accessToken: 'access-token',
-      },
-    };
-    const authBinding = await authService.createBinding({
-      id: 'task-auth-durable',
-      displayName: 'Durable task key',
-    }, context);
-    const registry = new RunAuthContextRegistry();
-    registry.remember(context);
-    const inngestClient = new RecordingInngestClient();
-    const backend = new InngestRunExecutionBackend({
-      client: inngestClient as any,
-      runtimeDriver: driver,
-      store,
-      contextRecorder: (ctx) => registry.remember(ctx),
-      contextResolver: async (data) => {
-        const fallback = registry.resolve({ webId: data.webId });
-        if (data.authBindingId && fallback) {
-          return await authService.resolveRunContext(data.authBindingId, fallback) ?? fallback;
-        }
-        return fallback;
-      },
-      durableDelivery: true,
-      executeInline: false,
-    });
-    const now = nowTimestamp();
-    const thread = {
-      id: 'task/secretary/index.ttl#thread_auth_restore',
-      status: { type: 'active' as const },
-      workspace: workspaceRef,
-      created_at: now,
-      updated_at: now,
-      metadata: {
-        runtime: {
-          workspace: workspaceRef,
-          runner: { type: 'codex', protocol: 'acp' },
-        },
-      },
-    };
-    const threadRef = toThreadRef({ thread_id: thread.id });
-    await store.saveThread(thread, context);
-    await store.addThreadItem(threadRef, {
-      id: 'user_msg_auth_restore',
-      thread_id: thread.id,
-      type: 'user_message',
-      content: [{ type: 'input_text', text: 'auth restore' }],
-      created_at: now,
-    }, context);
-    const runId = generateRunResourceId({
-      key: generateId('run'),
-      parentKind: 'task',
-      parentKey: 'secretary',
-      createdAt: now,
-    });
-    await store.saveRun({
-      id: runId,
-      thread: thread.id,
-      workspace: workspaceRef,
-      status: RunStatus.QUEUED,
-      runner: 'acp:codex',
-      prompt: 'auth restore',
-      metadata: {
-        authBinding,
-        authBindingId: authBinding.id,
-        userMessageId: 'user_msg_auth_restore',
-        runtimeConfig: {
-          workspace: workspaceRef,
-          runner: { type: 'codex', protocol: 'acp' },
-        },
-      },
-      createdAt: now,
-      updatedAt: now,
-    }, context);
-
-    for await (const _event of backend.start({
-      runId,
-      threadId: thread.id,
-      prompt: 'auth restore',
-      conversation: [],
-      config: {
-        workspace: workspaceRef,
-        runner: { type: 'codex', protocol: 'acp' },
-      },
-      authBindingId: authBinding.id,
-      context,
-    } as RunExecutionInput)) {
-      // durable-only send path
-    }
-
-    const payload = inngestClient.sent[0] as any;
-    expect(payload.data.authBindingId).toBe(authBinding.id);
-    expect(JSON.stringify(payload)).not.toContain('client-secret');
-    expect(JSON.stringify(payload)).not.toContain('access-token');
-
-    const result = await (backend.agentRunFunction as any).handler({
-      event: {
-        id: payload.id,
-        name: payload.name,
-        data: payload.data,
-      },
-      runId: `test:${payload.id}`,
-      step: { run: async (_id: string, fn: Function) => fn() },
-    });
-
-    expect(result).toEqual({ runId, status: RunStatus.COMPLETED });
-    expect(driver.inputs).toHaveLength(1);
-    expect(driver.inputs[0].context?.auth).toMatchObject({
-      type: 'solid',
-      webId: 'http://localhost/alice/profile/card#me',
-      clientId: 'client-id',
-      clientSecret: 'client-secret',
-      viaApiKey: true,
-    });
-  });
-
-  it('restores and executes an Inngest run from store without a pending stream', async () => {
-    const store = new InMemoryStore<StoreContext>();
-    const driver = new WorkspaceAgentDriver();
     const context = {
       userId: 'u1',
-      auth: {
-        type: 'solid',
-        webId: 'https://pod.example/alice/profile/card#me',
-      },
+      auth: { type: 'solid' as const, webId: 'https://pod.example/alice/profile/card#me' },
     };
-    const backend = new InngestRunExecutionBackend({
-      client: new RecordingInngestClient() as any,
-      runtimeDriver: driver,
-      store,
-      contextResolver: () => context,
-      aiConnectionInvocationKeyIssuer: {
-        issue: vi.fn(async () => ({
-          baseUrl: 'http://127.0.0.1:3000/v1',
-          apiKey: 'durable-fixture-secret',
-          model: 'linx',
-        })),
-      },
-      durableDelivery: true,
-      executeInline: false,
-    });
 
-    const now = nowTimestamp();
-    const thread = {
-      id: 'chat/default/index.ttl#thread_store_restore',
-      status: { type: 'active' as const },
-      workspace: workspaceRef,
-      created_at: now,
-      updated_at: now,
-      metadata: {
-        runtime: {
-          workspace: workspaceRef,
-          runner: { type: 'codex', protocol: 'acp' },
-        },
-      },
-    };
-    const threadRef = toThreadRef({ thread_id: thread.id });
-    await store.saveThread(thread, context);
-    const userMessage = {
-      id: 'user_msg_store_restore',
-      thread_id: thread.id,
-      type: 'user_message' as const,
-      content: [{ type: 'input_text' as const, text: 'stored callback' }],
-      created_at: now,
-    };
-    await store.addThreadItem(threadRef, userMessage, context);
-    const runId = generateRunResourceId({
-      key: generateId('run'),
-      parentKind: 'chat',
-      parentKey: 'default',
-      createdAt: now,
-    });
-    await store.saveRun({
-      id: runId,
-      thread: thread.id,
-      workspace: workspaceRef,
-      status: RunStatus.QUEUED,
-      runner: 'acp:codex',
-      prompt: 'stored callback',
-      metadata: {
-        threadId: thread.id,
-        userMessageId: userMessage.id,
-        runtimeConfig: {
-          workspace: workspaceRef,
-          runner: { type: 'codex', protocol: 'acp' },
-          aiConnection: {
-            baseUrl: 'http://127.0.0.1:3000/v1',
-            model: 'linx',
-          },
-        },
-      },
-      createdAt: now,
-      updatedAt: now,
-    }, context);
-    await store.appendRunStep({
-      id: generateRunStepResourceId({
-        key: 'run-step_created',
-        runId,
-        parentKind: 'chat',
-        parentKey: 'default',
-        createdAt: now,
-      }),
-      runId,
-      run: resolveRunUrn(runId),
-      type: RunStepType.CREATED,
-      message: 'Run created',
-      createdAt: now,
-    }, context);
-    const run = await store.loadRun(runId, context);
-
-    expect(driver.inputs).toHaveLength(0);
-    expect(run.status).toBe(RunStatus.QUEUED);
-
-    const handlerResult = await (backend.agentRunFunction as any).handler({
-      event: {
-        id: run.id,
-        name: 'xpod/run.requested',
-        data: {
-          runId: run.id,
-          threadId: thread.id,
-        },
-      },
-      runId: `test:${run.id}`,
-      step: {
-        run: async (_id: string, fn: Function) => fn(),
-      },
-    });
-
-    expect(handlerResult).toEqual({ runId: run.id, status: RunStatus.COMPLETED });
-    expect(driver.inputs).toHaveLength(1);
-    expect(driver.inputs[0]).toMatchObject({
-      runId: run.id,
-      threadId: thread.id,
-      prompt: 'stored callback',
-      config: {
+    const first = await service.process(JSON.stringify({
+      type: 'threads.create',
+      params: {
         workspace: workspaceRef,
-        runner: { type: 'codex', protocol: 'acp' },
+        input: { content: [{ type: 'input_text', text: 'needs client tool' }] },
       },
-      conversation: [],
-    });
-    expect(driver.inputs[0].config.aiConnection?.apiKey).toBe('durable-fixture-secret');
-    expect(JSON.stringify((await store.loadRun(run.id, context)).metadata)).not.toContain('durable-fixture-secret');
-
-    const completedRun = await store.loadRun(run.id, context);
-    expect(completedRun.status).toBe(RunStatus.COMPLETED);
-    const steps = await store.loadRunSteps(run.id, context);
-    expect(steps.map((event) => event.type)).toEqual([
-      RunStepType.CREATED,
-      RunStepType.STARTED,
-      RunStepType.TEXT_DELTA,
-      RunStepType.TEXT_DELTA,
-      RunStepType.COMPLETED,
-    ]);
-    const items = await store.loadThreadItems(threadRef, undefined, 50, 'asc', context);
-    const assistant = items.data.find((item) => item.type === 'assistant_message') as any;
-    expect(assistant?.content?.[0]?.text).toBe(`workspace:${workspaceRef}:stored callback`);
-  });
-
-  it('claims a stored Run so duplicate Inngest callbacks do not execute twice', async () => {
-    const store = new InMemoryStore<StoreContext>();
-    const driver = new WorkspaceAgentDriver();
-    const context = { userId: 'u1' };
-    const backend = new InngestRunExecutionBackend({
-      client: new RecordingInngestClient() as any,
-      runtimeDriver: driver,
-      store,
-      contextResolver: () => context,
-      durableDelivery: true,
-      executeInline: false,
-    });
-    const now = nowTimestamp();
-    const thread = {
-      id: 'chat/default/index.ttl#thread_claim',
-      status: { type: 'active' as const },
-      workspace: workspaceRef,
-      created_at: now,
-      updated_at: now,
-      metadata: {
-        runtime: {
-          workspace: workspaceRef,
-          runner: { type: 'codex', protocol: 'acp' },
-        },
-      },
-    };
-    const threadRef = toThreadRef({ thread_id: thread.id });
-    await store.saveThread(thread, context);
-    await store.addThreadItem(threadRef, {
-      id: 'user_msg_claim',
-      thread_id: thread.id,
-      type: 'user_message',
-      content: [{ type: 'input_text', text: 'claim once' }],
-      created_at: now,
-    }, context);
-    const runId = generateRunResourceId({
-      key: generateId('run'),
-      parentKind: 'chat',
-      parentKey: 'default',
-      createdAt: now,
-    });
-    await store.saveRun({
-      id: runId,
-      thread: thread.id,
-      workspace: workspaceRef,
-      status: RunStatus.QUEUED,
-      runner: 'acp:codex',
-      prompt: 'claim once',
-      metadata: {
-        userMessageId: 'user_msg_claim',
-        runtimeConfig: {
-          workspace: workspaceRef,
-          runner: { type: 'codex', protocol: 'acp' },
-        },
-      },
-      createdAt: now,
-      updatedAt: now,
-    }, context);
-
-    const ctx = {
-      event: {
-        id: runId,
-        name: 'xpod/run.requested',
-        data: { runId, threadId: thread.id },
-      },
-      runId: `test:${runId}`,
-      step: { run: async (_id: string, fn: Function) => fn() },
-    };
-
-    const first = await (backend.agentRunFunction as any).handler(ctx);
-    const second = await (backend.agentRunFunction as any).handler(ctx);
-
-    expect(first).toEqual({ runId, status: RunStatus.COMPLETED });
-    expect(second).toEqual({ runId, status: 'skipped' });
-    expect(driver.inputs).toHaveLength(1);
-  });
-
-  it('recovers a stored running Run without an active lease from a durable Inngest callback', async () => {
-    const store = new InMemoryStore<StoreContext>();
-    const driver = new WorkspaceAgentDriver();
-    const context = { userId: 'u1' };
-    const backend = new InngestRunExecutionBackend({
-      client: new RecordingInngestClient() as any,
-      runtimeDriver: driver,
-      store,
-      contextResolver: () => context,
-      durableDelivery: true,
-      executeInline: false,
-    });
-    const now = nowTimestamp();
-    const thread = {
-      id: 'chat/default/index.ttl#thread_running_recover',
-      status: { type: 'active' as const },
-      workspace: workspaceRef,
-      created_at: now,
-      updated_at: now,
-      metadata: {
-        runtime: {
-          workspace: workspaceRef,
-          runner: { type: 'codex', protocol: 'acp' },
-        },
-      },
-    };
-    const threadRef = toThreadRef({ thread_id: thread.id });
-    await store.saveThread(thread, context);
-    await store.addThreadItem(threadRef, {
-      id: 'user_msg_running_recover',
-      thread_id: thread.id,
-      type: 'user_message',
-      content: [{ type: 'input_text', text: 'recover running' }],
-      created_at: now,
-    }, context);
-    const runId = generateRunResourceId({
-      key: generateId('run'),
-      parentKind: 'chat',
-      parentKey: 'default',
-      createdAt: now,
-    });
-    await store.saveRun({
-      id: runId,
-      thread: thread.id,
-      workspace: workspaceRef,
-      status: RunStatus.RUNNING,
-      runner: 'acp:codex',
-      prompt: 'recover running',
-      metadata: {
-        userMessageId: 'user_msg_running_recover',
-        runtimeConfig: {
-          workspace: workspaceRef,
-          runner: { type: 'codex', protocol: 'acp' },
-        },
-      },
-      createdAt: now,
-      startedAt: now,
-      heartbeatAt: now,
-      updatedAt: now,
-    }, context);
-
-    const result = await (backend.agentRunFunction as any).handler({
-      event: {
-        id: runId,
-        name: 'xpod/run.requested',
-        data: { runId, threadId: thread.id },
-      },
-      runId: `test:${runId}`,
-      step: { run: async (_id: string, fn: Function) => fn() },
-    });
-
-    expect(result).toEqual({ runId, status: RunStatus.COMPLETED });
-    expect(driver.inputs).toHaveLength(1);
-    const completed = await store.loadRun(runId, context);
-    expect(completed.status).toBe(RunStatus.COMPLETED);
-  });
-
-  it('does not steal a running Run that still has an active worker lease', async () => {
-    const store = new InMemoryStore<StoreContext>();
-    const driver = new WorkspaceAgentDriver();
-    const context = { userId: 'u1' };
-    const backend = new InngestRunExecutionBackend({
-      client: new RecordingInngestClient() as any,
-      runtimeDriver: driver,
-      store,
-      contextResolver: () => context,
-      durableDelivery: true,
-      executeInline: false,
-    });
-    const now = nowTimestamp();
-    const thread = {
-      id: 'chat/default/index.ttl#thread_running_leased',
-      status: { type: 'active' as const },
-      workspace: workspaceRef,
-      created_at: now,
-      updated_at: now,
-      metadata: {
-        runtime: {
-          workspace: workspaceRef,
-          runner: { type: 'codex', protocol: 'acp' },
-        },
-      },
-    };
-    const threadRef = toThreadRef({ thread_id: thread.id });
-    await store.saveThread(thread, context);
-    await store.addThreadItem(threadRef, {
-      id: 'user_msg_running_leased',
-      thread_id: thread.id,
-      type: 'user_message',
-      content: [{ type: 'input_text', text: 'do not steal' }],
-      created_at: now,
-    }, context);
-    const runId = generateRunResourceId({
-      key: generateId('run'),
-      parentKind: 'chat',
-      parentKey: 'default',
-      createdAt: now,
-    });
-    await store.saveRun({
-      id: runId,
-      thread: thread.id,
-      workspace: workspaceRef,
-      status: RunStatus.RUNNING,
-      runner: 'acp:codex',
-      prompt: 'do not steal',
-      leaseOwner: 'other-worker',
-      leaseExpiresAt: now + 300,
-      heartbeatAt: now,
-      metadata: {
-        userMessageId: 'user_msg_running_leased',
-        runtimeConfig: {
-          workspace: workspaceRef,
-          runner: { type: 'codex', protocol: 'acp' },
-        },
-      },
-      createdAt: now,
-      startedAt: now,
-      updatedAt: now,
-    }, context);
-
-    const result = await (backend.agentRunFunction as any).handler({
-      event: {
-        id: runId,
-        name: 'xpod/run.requested',
-        data: { runId, threadId: thread.id },
-      },
-      runId: `test:${runId}`,
-      step: { run: async (_id: string, fn: Function) => fn() },
-    });
-
-    expect(result).toEqual({ runId, status: 'skipped' });
-    expect(driver.inputs).toHaveLength(0);
-    expect((await store.loadRun(runId, context)).status).toBe(RunStatus.RUNNING);
-  });
-
-  it('stops a stored Run when cancellation is requested during execution', async () => {
-    const store = new InMemoryStore<StoreContext>();
-    const driver = new SlowTextDriver();
-    const context = { userId: 'u1' };
-    const backend = new InngestRunExecutionBackend({
-      client: new RecordingInngestClient() as any,
-      runtimeDriver: driver,
-      store,
-      contextResolver: () => context,
-      durableDelivery: true,
-      executeInline: false,
-    });
-    const now = nowTimestamp();
-    const thread = {
-      id: 'chat/default/index.ttl#thread_cancel',
-      status: { type: 'active' as const },
-      workspace: workspaceRef,
-      created_at: now,
-      updated_at: now,
-      metadata: {
-        runtime: {
-          workspace: workspaceRef,
-          runner: { type: 'codex', protocol: 'acp' },
-        },
-      },
-    };
-    const threadRef = toThreadRef({ thread_id: thread.id });
-    await store.saveThread(thread, context);
-    await store.addThreadItem(threadRef, {
-      id: 'user_msg_cancel',
-      thread_id: thread.id,
-      type: 'user_message',
-      content: [{ type: 'input_text', text: 'cancel me' }],
-      created_at: now,
-    }, context);
-    const runId = generateRunResourceId({
-      key: generateId('run'),
-      parentKind: 'chat',
-      parentKey: 'default',
-      createdAt: now,
-    });
-    await store.saveRun({
-      id: runId,
-      thread: thread.id,
-      workspace: workspaceRef,
-      status: RunStatus.QUEUED,
-      runner: 'acp:codex',
-      prompt: 'cancel me',
-      metadata: {
-        userMessageId: 'user_msg_cancel',
-        runtimeConfig: {
-          workspace: workspaceRef,
-          runner: { type: 'codex', protocol: 'acp' },
-        },
-      },
-      createdAt: now,
-      updatedAt: now,
-    }, context);
-
-    const execution = (backend.agentRunFunction as any).handler({
-      event: {
-        id: runId,
-        name: 'xpod/run.requested',
-        data: { runId, threadId: thread.id },
-      },
-      runId: `test:${runId}`,
-      step: { run: async (_id: string, fn: Function) => fn() },
-    });
-
-    while (driver.inputs.length === 0) {
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      metadata: { runtime: { runner: { type: 'codex', protocol: 'acp' } } },
+    }), context);
+    const firstChunks: Uint8Array[] = [];
+    for await (const chunk of first.type === 'streaming' ? first.stream() : []) {
+      firstChunks.push(chunk);
     }
-    const running = await store.loadRun(runId, context);
-    running.cancelRequestedAt = nowTimestamp();
-    await store.saveRun(running, context);
-    driver.release();
+    const firstEvents = parseSseDataLines(firstChunks);
+    const thread = firstEvents.find((event) => event.type === 'thread.created')?.thread;
+    const toolItem = firstEvents.find((event) => event.type === 'thread.item.added' && event.item?.type === 'client_tool_call')?.item;
+    expect(toolItem?.id).toBeTruthy();
+    const runId = toolItem.metadata.runId as string;
+    expect((await store.loadRun(runId, context)).status).toBe(RunStatus.WAITING_INPUT);
 
-    const result = await execution;
-    expect(result).toEqual({ runId, status: RunStatus.CANCELLED });
-    const cancelled = await store.loadRun(runId, context);
-    expect(cancelled.status).toBe(RunStatus.CANCELLED);
-    const steps = await store.loadRunSteps(runId, context);
-    expect(steps.map((step) => step.type)).toContain(RunStepType.CANCELLED);
-    expect(steps.some((step) => step.type === RunStepType.TEXT_DELTA && step.message === 'after-cancel')).toBe(false);
+    const continuation = await service.process(JSON.stringify({
+      type: 'threads.add_client_tool_output',
+      params: { thread_id: thread.id, item_id: toolItem.id, output: 'selected README.md' },
+    }), context);
+    const continuationChunks: Uint8Array[] = [];
+    for await (const chunk of continuation.type === 'streaming' ? continuation.stream() : []) {
+      continuationChunks.push(chunk);
+    }
+
+    // The explicit continuation runs one original turn through the existing
+    // runtime on the same Run. It must not publish a whole-run event, and the
+    // continuation reaches the driver with its exact identity intact.
+    expect(inngestClient.sent).toHaveLength(0);
+    expect(driver.inputs).toHaveLength(2);
+    expect(driver.inputs[1]).toMatchObject({
+      runId,
+      continuation: { kind: 'client_tool_output', itemId: toolItem.id },
+    });
+    expect(assistantText(parseSseDataLines(continuationChunks))).toBe(`resumed:${toolItem.id}`);
+    expect((await store.loadRun(runId, context)).status).toBe(RunStatus.COMPLETED);
   });
 
   it('honors cancellation during an inline ChatKit Run', async () => {
     const store = new InMemoryStore<StoreContext>();
     const driver = new SlowTextDriver();
-    const backend = new InngestRunExecutionBackend({
+    const backend = new InlineRunExecutionBackend({
       client: new RecordingInngestClient() as any,
       runtimeDriver: driver,
-      durableDelivery: false,
-      executeInline: true,
     });
     const contextRetriever = {
       retrieve: vi.fn(async (input: any) => ({
@@ -1641,6 +867,7 @@ describe('Managed Agents Inngest Chat backend', () => {
     const service = new ChatKitService<StoreContext>({
       store,
       enableAgentRuntime: true,
+      acpExecutors: [ 'codex' ],
       runExecutionBackend: backend,
       contextRetriever,
     });
@@ -1691,10 +918,9 @@ describe('Managed Agents Inngest Chat backend', () => {
   it('requires an explicit workspace on the thread', async () => {
     const store = new InMemoryStore<StoreContext>();
     const driver = new WorkspaceAgentDriver();
-    const backend = new InngestRunExecutionBackend({
+    const backend = new InlineRunExecutionBackend({
       client: new RecordingInngestClient() as any,
       runtimeDriver: driver,
-      executeInline: true,
     });
     const service = new ChatKitService<StoreContext>({
       store,
@@ -1735,11 +961,9 @@ describe('Managed Agents Inngest Chat backend', () => {
   it('projects resumed client tool output back into the assistant message and completes the same Run', async () => {
     const store = new InMemoryStore<StoreContext>();
     const driver = new ToolCallThenTextDriver(1);
-    const backend = new InngestRunExecutionBackend({
+    const backend = new InlineRunExecutionBackend({
       client: new RecordingInngestClient() as any,
       runtimeDriver: driver,
-      durableDelivery: false,
-      executeInline: true,
     });
     const contextRetriever = {
       retrieve: vi.fn(async (input: any) => ({
@@ -1779,6 +1003,7 @@ describe('Managed Agents Inngest Chat backend', () => {
     const service = new ChatKitService<StoreContext>({
       store,
       enableAgentRuntime: true,
+      acpExecutors: [ 'codex' ],
       runExecutionBackend: backend,
       contextRetriever,
       aiConnectionInvocationKeyIssuer: issuer,
@@ -1907,10 +1132,9 @@ describe('Managed Agents Inngest Chat backend', () => {
   it('restores runtime input from persisted thread history on each run', async () => {
     const store = new InMemoryStore<StoreContext>();
     const driver = new WorkspaceAgentDriver();
-    const backend = new InngestRunExecutionBackend({
+    const backend = new InlineRunExecutionBackend({
       client: new RecordingInngestClient() as any,
       runtimeDriver: driver,
-      executeInline: true,
     });
     const service = new ChatKitService<StoreContext>({
       store,
@@ -1920,6 +1144,7 @@ describe('Managed Agents Inngest Chat backend', () => {
         },
       },
       enableAgentRuntime: true,
+      acpExecutors: [ 'codex' ],
       runExecutionBackend: backend,
     });
     const context = { userId: 'u1' };
@@ -2936,14 +2161,36 @@ describe('Managed Agents Inngest Chat backend', () => {
       // The SDK restores process.env after API startup, before the first run.
       delete process.env.CSS_BASE_URL;
       delete process.env.CSS_ROOT_FILE_PATH;
-      const backend = new InngestRunExecutionBackend({
+      const backend = new InlineRunExecutionBackend({
         client: new RecordingInngestClient() as any,
         runtimeDriver: driver,
-        durableDelivery: false,
-        executeInline: true,
+      });
+      const store = new InMemoryStore<StoreContext>();
+      const owner = {
+        userId: 'u1',
+        aiConnection: piAiConnections({
+          baseUrl: 'https://api.openai.com/v1',
+          model: 'gpt-test',
+        }),
+      };
+      // Established Thread: this exercises the restart/continuation path that
+      // must still run the persisted Pi runtime, not a new declaration.
+      const thread = await seedEstablishedChatThread(store, owner, {
+        workspace: workspaceRef,
+        runtime: {
+          runner: { type: 'codex', protocol: 'pi' },
+          agentConfig: piAiConnectionsAgentConfig({
+            model: 'gpt-test',
+          }),
+          aiConnection: piAiConnections({
+            baseUrl: 'https://api.openai.com/v1',
+            model: 'gpt-test',
+          }),
+        },
+        items: [ establishedUserItem('chat/default/index.ttl#thread_pod_map', 0, 'earlier turn') ],
       });
       const service = new ChatKitService<StoreContext>({
-        store: new InMemoryStore<StoreContext>(),
+        store,
         aiProvider: {
           async *streamResponse() {
             throw new Error('aiProvider should not be used for managed agent runs');
@@ -2954,32 +2201,14 @@ describe('Managed Agents Inngest Chat backend', () => {
       });
 
       const result = await service.process(JSON.stringify({
-        type: 'threads.create',
+        type: 'threads.add_user_message',
         params: {
-          workspace: workspaceRef,
+          thread_id: thread.id,
           input: {
             content: [{ type: 'input_text', text: 'operate pod workspace' }],
           },
         },
-        metadata: {
-          runtime: {
-            runner: { type: 'codex', protocol: 'pi' },
-            agentConfig: piAiConnectionsAgentConfig({
-              model: 'gpt-test',
-            }),
-            aiConnection: piAiConnections({
-              baseUrl: 'https://api.openai.com/v1',
-              model: 'gpt-test',
-            }),
-          },
-        },
-      }), {
-        userId: 'u1',
-        aiConnection: piAiConnections({
-          baseUrl: 'https://api.openai.com/v1',
-          model: 'gpt-test',
-        }),
-      });
+      }), owner);
 
       const chunks: Uint8Array[] = [];
       for await (const chunk of result.type === 'streaming' ? result.stream() : []) {
@@ -3010,7 +2239,7 @@ describe('Managed Agents Inngest Chat backend', () => {
     }
   });
 
-  it('replays default journaled Pod sync work on the next runtime start', async () => {
+  it('replays a failed mounted Pod write once when a fresh runtime starts', async () => {
     const originalCssBaseUrl = process.env.CSS_BASE_URL;
     const originalCssRootFilePath = process.env.CSS_ROOT_FILE_PATH;
     const originalKey = process.env.DEFAULT_API_KEY;
@@ -3039,7 +2268,7 @@ describe('Managed Agents Inngest Chat backend', () => {
       fs.mkdirSync(mappedWorkspacePath, { recursive: true });
       fs.writeFileSync(path.join(mappedWorkspacePath, 'data.ttl'), '<#me> <https://schema.org/name> "Alice" .\n', 'utf8');
 
-      const driver = new PiAgentRuntimeDriver({
+      const newDriver = () => new PiAgentRuntimeDriver({
         piSdk: piSdkMock as any,
         solidfsJournalRootDir: journalRoot,
       });
@@ -3069,117 +2298,32 @@ describe('Managed Agents Inngest Chat backend', () => {
         },
       };
 
-      for await (const _event of driver.start(input)) {
-        // drain
-      }
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(fetchMock.mock.calls[0][0]).toBe('https://pod.example/alice/projects/demo/data.ttl');
-
-      for await (const _event of driver.start({ ...input, runId: 'run_journal_2' })) {
-        // drain
-      }
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(fetchMock.mock.calls[1][0]).toBe('https://pod.example/alice/projects/demo/data.ttl');
-      expect(fetchMock.mock.calls[1][1]?.method).toBe('PUT');
-
-      for await (const _event of driver.start({ ...input, runId: 'run_journal_3' })) {
-        // drain
-      }
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-    } finally {
-      globalThis.fetch = originalFetch;
-      if (originalCssBaseUrl === undefined) delete process.env.CSS_BASE_URL;
-      else process.env.CSS_BASE_URL = originalCssBaseUrl;
-      if (originalCssRootFilePath === undefined) delete process.env.CSS_ROOT_FILE_PATH;
-      else process.env.CSS_ROOT_FILE_PATH = originalCssRootFilePath;
-      if (originalKey === undefined) delete process.env.DEFAULT_API_KEY;
-      else process.env.DEFAULT_API_KEY = originalKey;
-      if (originalProvider === undefined) delete process.env.DEFAULT_PROVIDER;
-      else process.env.DEFAULT_PROVIDER = originalProvider;
-      if (originalBase === undefined) delete process.env.DEFAULT_API_BASE;
-      else process.env.DEFAULT_API_BASE = originalBase;
-      if (originalModel === undefined) delete process.env.DEFAULT_MODEL;
-      else process.env.DEFAULT_MODEL = originalModel;
-      fs.rmSync(podRoot, { recursive: true, force: true });
-    }
-  });
-
-  it('replays default journaled Pod sync work on the next managed runtime start', async () => {
-    const originalCssBaseUrl = process.env.CSS_BASE_URL;
-    const originalCssRootFilePath = process.env.CSS_ROOT_FILE_PATH;
-    const originalKey = process.env.DEFAULT_API_KEY;
-    const originalProvider = process.env.DEFAULT_PROVIDER;
-    const originalBase = process.env.DEFAULT_API_BASE;
-    const originalModel = process.env.DEFAULT_MODEL;
-    const originalFetch = globalThis.fetch;
-
-    const podRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xpod-managed-agent-journal-'));
-    const workspaceRef = 'https://pod.example/alice/projects/demo/';
-    const mappedWorkspacePath = path.join(podRoot, 'alice/projects/demo');
-    const journalRoot = path.join(podRoot, 'control');
-
-    try {
-      process.env.CSS_BASE_URL = 'https://pod.example/';
-      process.env.CSS_ROOT_FILE_PATH = podRoot;
-      process.env.DEFAULT_API_KEY = 'sk-test';
-      process.env.DEFAULT_PROVIDER = 'openai';
-      process.env.DEFAULT_API_BASE = 'https://api.openai.com/v1';
-      process.env.DEFAULT_MODEL = 'gpt-test';
-
-      fs.mkdirSync(mappedWorkspacePath, { recursive: true });
-      fs.writeFileSync(path.join(mappedWorkspacePath, 'data.ttl'), '<#me> <https://schema.org/name> "Alice" .\n', 'utf8');
-
-      const fetchMock = vi.fn()
-        .mockResolvedValueOnce(new Response('unavailable', { status: 503 }))
-        .mockResolvedValue(new Response('', { status: 200 }));
-      globalThis.fetch = fetchMock as any;
-
-      const driver = new PiAgentRuntimeDriver({
-        piSdk: piSdkMock as any,
-        solidfsJournalRootDir: journalRoot,
-      });
-      const input: RunExecutionInput = {
-        runId: 'run_journal_1',
-        threadId: 'thread_journal',
-        prompt: 'sync workspace',
-        conversation: [],
-        context: {
-          auth: {
-            type: 'solid',
-            webId: 'https://pod.example/alice/profile/card#me',
-            accessToken: 'test-token',
-            tokenType: 'Bearer',
-          },
-        },
-        config: {
-          workspace: workspaceRef,
-          runner: { type: 'pi', protocol: 'pi' },
-          agentConfig: piAiConnectionsAgentConfig({
-            model: 'gpt-test',
-          }),
-          aiConnection: piAiConnections({
-            baseUrl: 'https://api.openai.com/v1',
-            model: 'gpt-test',
-          }),
-        },
+      const run = async (driver: PiAgentRuntimeDriver, runId: string) => {
+        const events: AgentRuntimeEvent[] = [];
+        for await (const event of driver.start({ ...input, runId })) events.push(event);
+        return events;
       };
+      const driver = newDriver();
+      expect(await run(driver, 'run_journal_read_only')).not.toContainEqual(expect.objectContaining({ type: 'error' }));
+      expect(fetchMock).not.toHaveBeenCalled();
 
-      for await (const _event of driver.start(input)) {
-        // First run records a retryable journal entry because the Pod sync fails.
-      }
+      const updated = '<#me> <https://schema.org/name> "Alice updated" .\n';
+      promptMock.mockImplementationOnce(async () => {
+        fs.writeFileSync(path.join(mappedWorkspacePath, 'data.ttl'), updated, 'utf8');
+      });
+      await run(driver, 'run_journal_write');
+      const put = ['https://pod.example/alice/projects/demo/data.ttl', expect.objectContaining({
+        method: 'PUT', body: Buffer.from(updated),
+      })];
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(fetchMock.mock.calls[0][0]).toBe('https://pod.example/alice/projects/demo/data.ttl');
+      expect(fetchMock).toHaveBeenNthCalledWith(1, ...put);
 
-      for await (const _event of driver.start({ ...input, runId: 'run_journal_2' })) {
-        // Second run replays the persisted journal entry before the agent loop.
-      }
+      const restarted = newDriver();
+      expect(await run(restarted, 'run_journal_replay')).not.toContainEqual(expect.objectContaining({ type: 'error' }));
       expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(fetchMock.mock.calls[1][0]).toBe('https://pod.example/alice/projects/demo/data.ttl');
-      expect((fetchMock.mock.calls[1][1] as RequestInit).method).toBe('PUT');
+      expect(fetchMock).toHaveBeenNthCalledWith(2, ...put);
 
-      for await (const _event of driver.start({ ...input, runId: 'run_journal_3' })) {
-        // The checkpoint now covers the file, so prepare should not sync again.
-      }
+      expect(await run(restarted, 'run_journal_after_replay')).not.toContainEqual(expect.objectContaining({ type: 'error' }));
       expect(fetchMock).toHaveBeenCalledTimes(2);
     } finally {
       globalThis.fetch = originalFetch;

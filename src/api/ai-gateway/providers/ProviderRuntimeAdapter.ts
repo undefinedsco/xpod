@@ -1,4 +1,6 @@
-import { gatewayInvocationHeaders, type GatewayInvocationMetadata } from '../InvocationMetadata';
+import { isQuotaExhaustedProviderCode, selectProviderErrorCode } from '../../../util/provider-quota-codes';
+import { readProviderRetryAfterHeader } from '../../../util/retry-after';
+import type { GatewayInvocationMetadata } from '../InvocationMetadata';
 import { GatewayProtocolError } from '../errors';
 import {
   type GatewayContentPart,
@@ -25,12 +27,29 @@ export interface ProviderRuntimeCredential {
   metadata?: Record<string, unknown>;
 }
 
+/**
+ * Host-selected execution policies for a provider runtime.
+ *
+ * These are never public request fields. Only a trusted server task may set
+ * one, after it has verified the condition the policy requires for this host.
+ * A value is never derived from a request body, credential metadata or base
+ * URL, token shape, or proxy configuration; the absent case keeps the ordinary
+ * provider contract.
+ */
+export type ProviderRuntimeServerPolicy = 'chatgpt-plan-responses';
+
 export interface ProviderRuntimeExecuteInput {
   request: GatewayRequest;
   apiKey: string;
   credential?: ProviderRuntimeCredential;
   signal?: AbortSignal;
   invocationMetadata?: GatewayInvocationMetadata;
+  /**
+   * Trusted server-internal opt-in. The parent sets this only after verifying a
+   * host-local scoped stored grant; adapters must not infer it from any other
+   * field, and no product composition sets it implicitly.
+   */
+  serverPolicy?: ProviderRuntimeServerPolicy;
 }
 
 export interface ProviderRuntimeAdapter {
@@ -103,7 +122,7 @@ export abstract class BaseProviderRuntimeAdapter implements ProviderRuntimeAdapt
       ? (error as { status: number }).status
       : 502;
     const headers = (error as { headers?: Headers })?.headers;
-    const retryAfter = headers?.get('Retry-After') ?? headers?.get('retry-after') ?? undefined;
+    const retryAfter = readProviderRetryAfterHeader(headers);
     const body = typeof (error as { body?: unknown })?.body === 'string'
       ? redactSecret((error as { body: string }).body, secret)
       : undefined;
@@ -120,141 +139,6 @@ export abstract class BaseProviderRuntimeAdapter implements ProviderRuntimeAdapt
       },
       cause: error,
     });
-  }
-}
-
-export class OpenAiCompatibleRuntimeAdapter extends BaseProviderRuntimeAdapter {
-  public readonly provider: string;
-  private readonly defaultBaseUrl: string;
-  private readonly safeBaseUrls: string[];
-  private readonly allowCredentialBaseUrl: boolean;
-  private readonly allowPrivateNetwork: boolean;
-  private readonly supportsImages: boolean;
-  private readonly supportsDeveloperMessages: boolean;
-  private readonly allowToolChoiceRequired: boolean;
-  private readonly descriptor?: ProviderDescriptor;
-  private readonly resolveModel?: ProviderRuntimeAdapterOptions['resolveModel'];
-  private readonly reasoningEffortMapper?: CompatibleChatAdapterOptions['reasoningEffortMapper'];
-  private readonly fallbackReasoningBody?: CompatibleChatAdapterOptions['fallbackReasoningBody'];
-  private readonly preserveReasoningContent: boolean;
-  private readonly chatBodyTransform?: CompatibleChatAdapterOptions['chatBodyTransform'];
-
-  public constructor(options: CompatibleChatAdapterOptions) {
-    super(options);
-    this.provider = options.provider;
-    this.defaultBaseUrl = options.defaultBaseUrl;
-    this.safeBaseUrls = options.safeBaseUrls;
-    this.allowCredentialBaseUrl = options.allowCredentialBaseUrl ?? false;
-    this.allowPrivateNetwork = options.allowPrivateNetwork ?? false;
-    this.supportsImages = options.supportsImages ?? true;
-    this.supportsDeveloperMessages = options.supportsDeveloperMessages ?? true;
-    this.allowToolChoiceRequired = options.allowToolChoiceRequired ?? true;
-    this.descriptor = options.descriptor;
-    this.resolveModel = options.resolveModel;
-    this.reasoningEffortMapper = options.reasoningEffortMapper;
-    this.fallbackReasoningBody = options.fallbackReasoningBody;
-    this.preserveReasoningContent = options.preserveReasoningContent ?? false;
-    this.chatBodyTransform = options.chatBodyTransform;
-  }
-
-  public async *execute(input: ProviderRuntimeExecuteInput): AsyncIterable<GatewayEvent> {
-    const request = this.toProviderCompatibleRequest(input.request, input.credential);
-    this.validateRequest(request);
-    const baseUrl = this.resolveBaseUrl({
-      configuredBaseUrl: input.credential?.baseUrl,
-      defaultBaseUrl: this.defaultBaseUrl,
-      safeBaseUrls: this.safeBaseUrls,
-      allowCredentialBaseUrl: this.allowCredentialBaseUrl,
-    });
-    const model = this.findRegisteredModel(request.model);
-    const compatibleBody = toChatCompletionsBody(request, {
-      reasoningEffort: this.resolveReasoningEffort(request, model),
-      extraReasoningBody: this.resolveFallbackReasoningBody(request, model),
-      preserveReasoningContent: this.preserveReasoningContent,
-    });
-    const body = this.chatBodyTransform?.(compatibleBody, { ...input, request }) ?? compatibleBody;
-
-    try {
-      yield* parseCompatibleChatSse(this.transport.postSse({
-        url: `${baseUrl}/chat/completions`,
-        apiKey: input.apiKey,
-        headers: gatewayInvocationHeaders(input.invocationMetadata),
-        body,
-        proxy: input.credential?.proxy,
-        signal: input.signal,
-        allowPrivateNetwork: this.allowPrivateNetwork
-          || input.credential?.allowPrivateNetwork === true,
-      }), input.apiKey);
-    } catch (error) {
-      this.handleTransportError(error, input.apiKey);
-    }
-  }
-
-  private validateRequest(request: GatewayRequest): void {
-    if (!this.supportsImages && request.messages.some((message) => message.content.some((part) => part.type === 'image'))) {
-      throw new GatewayProtocolError(`${this.provider} does not support image input through this gateway`, {
-        code: 'invalid_request',
-        status: 400,
-        details: { provider: this.provider, capability: 'imageInput' },
-      });
-    }
-    const chatExtensions = request.protocolExtensions.chatCompletions ?? {};
-    if (!this.allowToolChoiceRequired && chatExtensions.tool_choice === 'required') {
-      throw new GatewayProtocolError(`${this.provider} does not support required tool_choice`, {
-        code: 'invalid_request',
-        status: 400,
-        details: { provider: this.provider, capability: 'tool_choice.required' },
-      });
-    }
-  }
-
-  private toProviderCompatibleRequest(
-    request: GatewayRequest,
-    credential?: ProviderRuntimeCredential,
-  ): GatewayRequest {
-    const supportsDeveloperMessages = credential?.supportsDeveloperMessages
-      ?? this.supportsDeveloperMessages;
-    if (supportsDeveloperMessages || !request.messages.some((message) => message.role === 'developer')) {
-      return request;
-    }
-    return {
-      ...request,
-      messages: request.messages.map((message) => message.role === 'developer'
-        ? { ...message, role: 'system' as const }
-        : message),
-    };
-  }
-
-  private findRegisteredModel(model: string): ProviderModelDescriptor | undefined {
-    if (this.resolveModel) {
-      return this.resolveModel(this.provider, model);
-    }
-    return this.descriptor?.models.find((candidate) => candidate.id === model);
-  }
-
-  private resolveReasoningEffort(
-    request: GatewayRequest,
-    model: ProviderModelDescriptor | undefined,
-  ): string | undefined {
-    const effort = request.reasoning?.effort;
-    if (!effort) {
-      return undefined;
-    }
-    if (this.reasoningEffortMapper) {
-      return this.reasoningEffortMapper(effort, request, model);
-    }
-    return undefined;
-  }
-
-  private resolveFallbackReasoningBody(
-    request: GatewayRequest,
-    model: ProviderModelDescriptor | undefined,
-  ): Record<string, unknown> {
-    const effort = request.reasoning?.effort;
-    if (!effort || !this.fallbackReasoningBody) {
-      return {};
-    }
-    return this.fallbackReasoningBody(effort, request, model);
   }
 }
 
@@ -324,14 +208,25 @@ export function toAnthropicBody(request: GatewayRequest, options: { maxOutputTok
     messages: request.messages.map((message) => ({
       role: message.role === 'tool' ? 'user' : message.role,
       content: message.role === 'tool'
-        ? [{ type: 'tool_result', tool_use_id: message.toolCallId, content: contentToText(message.content) }]
-        : [
-            ...message.content.map(toAnthropicContentPart),
-            ...anthropicToolUseParts(message),
-          ],
+        ? [{
+            type: 'tool_result',
+            tool_use_id: message.toolCallId,
+            content: message.content.some(part => part.type === 'image')
+              ? message.content.map(toAnthropicContentPart)
+              : contentToText(message.content),
+            ...(typeof message.protocolExtensions?.is_error === 'boolean'
+              ? { is_error: message.protocolExtensions.is_error }
+              : {}),
+          }]
+        : Array.isArray(message.protocolExtensions?.anthropic_signed_content)
+          ? message.protocolExtensions.anthropic_signed_content
+          : [
+              ...message.content.map(toAnthropicContentPart),
+              ...anthropicToolUseParts(message),
+            ],
     })),
     ...(request.tools.length > 0 ? { tools: request.tools.map(toAnthropicTool) } : {}),
-    ...(request.reasoning?.effort
+    ...(request.protocolExtensions.anthropic?.thinking === undefined && request.reasoning?.effort
       ? {
           thinking: {
             type: 'enabled',
@@ -516,6 +411,11 @@ export async function* parseOpenAiResponsesSse(events: AsyncIterable<ProviderSse
   }
 }
 
+/**
+ * Pure receiving decoder for already-open Anthropic Messages SSE streams. The
+ * Cloud Gateway forwarder hands the caller's raw Messages stream here; this
+ * path must never call an outbound provider again.
+ */
 export async function* parseAnthropicMessagesSse(events: AsyncIterable<ProviderSseEvent>, secret?: string): AsyncIterable<GatewayEvent> {
   const toolArguments = new ToolArgumentTracker();
   const toolBlocks = new Map<number, string>();
@@ -591,7 +491,7 @@ export async function* parseAnthropicMessagesSse(events: AsyncIterable<ProviderS
     } else if (type === 'message_stop') {
       yield { type: 'response.completed', finishReason: stringField(payload, 'stop_reason') ?? latestStopReason ?? 'stop' };
     } else if (type === 'error') {
-      throw providerStreamError(payload, anthopicErrorStatus(payload), secret);
+      throw providerStreamError(payload, anthropicStreamErrorStatus(payload), secret);
     }
   }
 }
@@ -736,7 +636,7 @@ export function numberField(record: Record<string, unknown>, key: string): numbe
 }
 
 export function classifyProviderStatus(status: number, code?: string): string {
-  if (code === 'insufficient_quota' || code === 'billing_hard_limit_reached') return 'quota_exhausted';
+  if (isQuotaExhaustedProviderCode(code)) return 'quota_exhausted';
   if (status === 401) {
     return 'authentication';
   }
@@ -791,7 +691,7 @@ function toAnthropicContentPart(part: GatewayContentPart): Record<string, unknow
 
 // Responses emits text and each tool call as separate items in one assistant turn.
 // Chat requires all calls in one message followed immediately by their tool results.
-function mergeAssistantToolMessages(messages: GatewayMessage[]): GatewayMessage[] {
+export function mergeAssistantToolMessages(messages: GatewayMessage[]): GatewayMessage[] {
   const merged: GatewayMessage[] = [];
   for (const message of messages) {
     const previous = merged[merged.length - 1];
@@ -889,7 +789,12 @@ function toChatTool(tool: GatewayTool): Record<string, unknown> {
   };
 }
 
-function providerStreamError(payload: Record<string, unknown>, status: number, secret?: string): GatewayProtocolError {
+export function providerStreamError(
+  payload: Record<string, unknown>,
+  status: number,
+  secret?: string,
+  provider?: string,
+): GatewayProtocolError {
   const error = objectField(payload, 'error');
   const rawMessage = stringField(error, 'message') ?? stringField(payload, 'message') ?? 'Provider stream error';
   const message = secret ? redactSecret(rawMessage, secret) : rawMessage;
@@ -897,14 +802,15 @@ function providerStreamError(payload: Record<string, unknown>, status: number, s
     code: 'provider_error',
     status,
     details: {
+      ...(provider ? { provider } : {}),
       providerStatusCode: status,
-      classification: classifyProviderStatus(status, stringField(error, 'code') ?? stringField(error, 'type')),
+      classification: classifyProviderStatus(status, selectProviderErrorCode(stringField(error, 'code'), stringField(error, 'type'))),
       providerErrorType: stringField(error, 'type') ?? stringField(payload, 'type'),
     },
   });
 }
 
-function anthopicErrorStatus(payload: Record<string, unknown>): number {
+export function anthropicStreamErrorStatus(payload: Record<string, unknown>): number {
   const error = objectField(payload, 'error');
   const type = stringField(error, 'type');
   return type === 'overloaded_error' ? 503 : 502;
@@ -921,7 +827,7 @@ function trimTrailingSlash(value: string): string {
   return value.replace(/\/+$/u, '');
 }
 
-function normalizeRuntimeBaseUrl(value: string): string {
+export function normalizeRuntimeBaseUrl(value: string): string {
   let url: URL;
   try {
     url = new URL(value);
@@ -964,8 +870,7 @@ function redactSecret(value: string, secret: string): string {
 function providerErrorCode(body: string | undefined): string | undefined {
   if (!body) return undefined;
   try {
-    const value = JSON.parse(body);
-    return typeof value?.error?.code === 'string' ? value.error.code
-      : typeof value?.error?.type === 'string' ? value.error.type : undefined;
+    const error = objectField(JSON.parse(body), 'error');
+    return selectProviderErrorCode(stringField(error, 'code'), stringField(error, 'type'));
   } catch { return undefined; }
 }

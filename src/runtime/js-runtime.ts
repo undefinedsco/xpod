@@ -1,5 +1,7 @@
 import { spawnSync } from 'node:child_process';
 
+declare const __XPOD_PACKAGED_CAPABILITIES__: boolean;
+
 /** Prefer Bun; Node is a compatibility fallback when Bun is not installed. */
 export function resolveJsRuntime(options: {
   isBun?: boolean;
@@ -23,9 +25,11 @@ function findBunExecutable(): string | undefined {
 
 export function jsEntrypointArgs(entrypoint: string, isBun: boolean): string[] {
   if (!isBun) {
-    return entrypoint.endsWith('.ts')
-      ? ['-r', require.resolve('ts-node/register/transpile-only'), entrypoint]
-      : [entrypoint];
+    if (!entrypoint.endsWith('.ts')) return [entrypoint];
+    if (typeof __XPOD_PACKAGED_CAPABILITIES__ === 'undefined' || !__XPOD_PACKAGED_CAPABILITIES__) {
+      return ['-r', require.resolve('ts-node/register/transpile-only'), entrypoint];
+    }
+    throw new Error('Packaged services require compiled JavaScript entrypoints');
   }
   // A child service runs on the environment its parent decided for it. Without this, Bun loads
   // whichever .env files happen to sit in the child's cwd, so a checkout's developer env files

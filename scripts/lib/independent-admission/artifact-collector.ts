@@ -8,6 +8,7 @@ import { readFileSync, lstatSync } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { verifyAcquiredMetadata } from '../../acquire-independent-product-input';
+import { PI_DURABLE_PRODUCT_WORKFLOW } from '../../pi-durable/product-contract';
 import { projectCliPublicationInput } from '../../project-cli-publication-input';
 import { githubOriginFacts, githubOriginOriginals, isRoutedCssProductGitHubOrigin, type GitHubOriginObservation } from './github-origin';
 import type { CollectedArtifactCapability, CollectedArtifactView, CollectedArtifactMember, PublicationMaterialView } from './artifact-contract';
@@ -250,8 +251,9 @@ const moduleProjectors = {
 } as const;
 
 export async function collectModuleAdmissionArtifact(input: {
-  module: 'api' | 'css' | 'afs'; githubOrigin: unknown; acquisitionRoot: string; projectionOutput: string;
+  module: 'api' | 'css' | 'afs' | 'pi-durable'; githubOrigin: unknown; acquisitionRoot: string; projectionOutput: string;
 }): Promise<CollectedArtifactCapability> {
+  if (input.module === 'pi-durable') return collectPiDurableAdmissionArtifact(input);
   const origin = githubOriginFacts(input.githubOrigin);
   if (!Object.prototype.hasOwnProperty.call(moduleProjectors, input.module) || !origin
     || ![input.module === 'afs' ? '.github/workflows/agentfs-module-mounted-acceptance.yml' : `.github/workflows/${input.module}-module-product.yml`,...(input.module==='css'?['.github/workflows/css-native-products.yml']:[])].includes(origin.workflowPath) || !origin.target) return fail('controlled module platform origin required');
@@ -331,6 +333,85 @@ export async function collectModuleAdmissionArtifact(input: {
     if (sourceOriginals) sourceCompactors.set(capability, sourceOriginals.compact);
     return capability;
   } catch (error) { sourceOriginals?.dispose(); disk.dispose(); throw error; }
+}
+
+/** Collect the small library through the same private origin/custody issuer.
+ * Executable-module native and material recipes are not evidence for this role. */
+async function collectPiDurableAdmissionArtifact(input: {
+  githubOrigin: unknown; acquisitionRoot: string; projectionOutput: string;
+}): Promise<CollectedArtifactCapability> {
+  const origin = githubOriginFacts(input.githubOrigin);
+  if (!origin || origin.workflowPath !== PI_DURABLE_PRODUCT_WORKFLOW || !origin.target) {
+    return fail('controlled Pi Durable platform origin required');
+  }
+  const root = path.resolve(input.acquisitionRoot), output = path.resolve(input.projectionOutput);
+  const receipt = readCustodyReceipt(root);
+  const custody = JSON.parse(receipt.toString());
+  verifyAcquiredMetadata(root, custody.metadata);
+  if (custody.expectedSourceSha !== origin.sourceSha || custody.runHeadSha !== origin.runHeadSha
+    || custody.runId !== origin.runId || custody.runAttempt !== origin.runAttempt || custody.artifactId !== origin.artifactId
+    || custody.workflowPath !== origin.workflowPath || custody.archive?.sha256 !== origin.artifactSha256) {
+    return fail('observed Pi Durable artifact/custody mismatch');
+  }
+  const zipPath = path.join(root, 'artifact.zip');
+  const ownedOriginal = (name: string) => {
+    const stat = lstatSync(name, { bigint: true });
+    if (!stat.isFile() || stat.nlink !== 1n) return fail('ordinary retained Pi Durable original required');
+    return stat;
+  };
+  const zipStat = ownedOriginal(zipPath);
+  const { projectPiDurableProductInput, PI_DURABLE_PRODUCT_ORIGINALS } = await import('../../project-pi-durable-product-input');
+  const projected = await projectPiDurableProductInput({ acquisitionRoot: root, custodyReceiptSha256: hash(receipt) }, output);
+  if (projected.identity.sourceSha !== origin.sourceSha || projected.identity.target !== origin.target) {
+    return fail('observed Pi Durable platform differs from candidate');
+  }
+  const originals = Object.freeze((custody.inventory.members as CollectedArtifactMember[]).filter(row =>
+    row.path === 'producer.receipt.json' || Object.values(PI_DURABLE_PRODUCT_ORIGINALS).some(original => original.path === row.path))
+    .map(row => Object.freeze({ path: row.path, bytes: row.bytes, sha256: row.sha256, mode: row.mode })));
+  const paths = new Map<string, string>([
+    ['producer.receipt.json', 'producer.receipt.json'],
+    ...Object.values(PI_DURABLE_PRODUCT_ORIGINALS).map(row => [row.path, row.output] as const),
+  ]);
+  const archivePath = path.join(output, 'product.tgz'), archiveStat = ownedOriginal(archivePath);
+  const sameOriginal = (name: string, before: ReturnType<typeof ownedOriginal>) => {
+    const current = ownedOriginal(name);
+    if (['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs', 'mode'].some(key =>
+      current[key as keyof typeof current] !== before[key as keyof typeof before])) {
+      return fail('retained Pi Durable original changed');
+    }
+  };
+  const assertCustody = () => { sameOriginal(zipPath, zipStat); sameOriginal(archivePath, archiveStat); };
+  const { indexProductArchiveOnDisk } = await import('./product-disk-inventory');
+  const disk = await indexProductArchiveOnDisk(archivePath);
+  try {
+    assertCustody();
+    const identity = Object.freeze(projected.identity);
+    if (identity.archiveSha256 !== disk.archive.sha256 || identity.integrity !== disk.archive.integrity
+      || identity.archiveBytes !== disk.archive.bytes) return fail('Pi Durable projection archive changed');
+    const capability = issueCollectedView(Object.freeze({
+      identity, members: disk.members, readMember: disk.readMember, readMemberRange: disk.readMemberRange,
+      readBoundMemberRange: disk.readBoundMemberRange, producerOriginals: originals,
+      readProducerOriginal(name: string, maximum: number): Buffer {
+        assertCustody();
+        const original = originals.find(row => row.path === name);
+        const local = paths.get(name);
+        if (!original || !local || !Number.isSafeInteger(maximum) || maximum < 0 || original.bytes > maximum
+          || original.bytes > 8 * 1024 ** 2) return fail('bounded Pi Durable original required');
+        const pathname = path.join(output, local);
+        if (ownedOriginal(pathname).size !== BigInt(original.bytes)) return fail('Pi Durable original changed');
+        const bytes = readFileSync(pathname);
+        if (bytes.length !== original.bytes || hash(bytes) !== original.sha256) return fail('Pi Durable original digest mismatch');
+        return bytes;
+      },
+    }), disk.dispose, { origin: input.githubOrigin as GitHubOriginObservation, projectionOutput: output,
+      producerReceiptPath: 'producer.receipt.json', source: { kind: 'file', path: archivePath } });
+    productCompactors.set(capability, disk.compactProjection);
+    custodyAssertions.set(capability, assertCustody);
+    return capability;
+  } catch (error) {
+    disk.dispose();
+    throw error;
+  }
 }
 
 /** Collect one exact dependency selected by the immutable publication lock.
