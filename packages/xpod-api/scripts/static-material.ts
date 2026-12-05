@@ -28,7 +28,8 @@ export function canonicalSourcePaths(root:string,roots:string[]):string[]{
  }).sort();
 }
 function inventory(root:string,paths:string[]){return paths.map(file=>{let current=root;for(const part of file.split('/')){current=path.join(current,part);if(lstatSync(current).isSymbolicLink())throw new Error('Static source/resource symlink');}if(!lstatSync(current).isFile())throw new Error('Static source/resource nonregular');const bytes=readFileSync(current);return {path:file,bytes:bytes.length,sha256:sha(bytes)};});}
-export const apiStaticTargets = ['dashboard', 'settings'] as const;
+// The dashboard and settings entries are one shell build (ui/build-targets.json).
+export const apiStaticTargets = ['settings'] as const;
 /** Validate every existing output ancestor and member before either UI process starts. */
 function validateExistingStaticOutput(root: string, relative: string): void {
   let current = root;
