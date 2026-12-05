@@ -11,7 +11,7 @@ describe('mounted private streaming original hashes', () => {
     try {
       const script = path.join(root, 'scripts/agentfs-native-ci/mounted/platform-admission.ts');
       fs.mkdirSync(path.dirname(script), { recursive: true }); fs.writeFileSync(script, 'test-owned source original');
-      const node = path.join(root, 'node'); fs.writeFileSync(node, '#!/bin/sh\necho v22.21.1\n', { mode: 0o700 });
+      const node = path.join(root, 'node'); fs.writeFileSync(node, '#!/bin/sh\necho v24.23.0\n', { mode: 0o700 });
       const archive = path.join(root, 'product.tgz'); fs.writeFileSync(archive, Buffer.alloc(2 * 1024 ** 2, 17));
       Object.assign(process.env, { XPOD_MOUNTED_ARCHIVE: archive, XPOD_MOUNTED_ARCHIVE_SHA: '0'.repeat(64),
         XPOD_MOUNTED_HELPER_SHA: '1'.repeat(64), XPOD_MOUNTED_WORKSPACE: root, XPOD_MOUNTED_NODE: node,

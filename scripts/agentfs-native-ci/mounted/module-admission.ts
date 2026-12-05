@@ -290,7 +290,7 @@ export async function installModuleProduct(input: ModuleAdmissionInputs, runtime
   }
   const executable = input.runtimes[runtime]; verifyBoundFile(executable); verifyBoundFile(input.core);
   const version = execFileSync(executable.path, ['--version'], { encoding: 'utf8' }).trim();
-  if (runtime === 'node' ? version !== 'v22.21.1' : version !== '1.4.2') throw new Error('consumer runtime version mismatch');
+  if (runtime === 'node' ? version !== 'v24.23.0' : version !== '1.4.2') throw new Error('consumer runtime version mismatch');
   const bareDirectory = createCliFixtureDirectory('xpod-afs-bare-core-');
   const bareCore = path.join(bareDirectory, 'core.mjs'); copyFileSync(input.core.path, bareCore); verifyBoundFile({ path: bareCore, sha256: input.core.sha256 });
   const bare = spawnSync(executable.path, [bareCore, '--help'], { cwd: bareDirectory, env: isolatedModuleEnvironment(input.home), timeout: 15000 });

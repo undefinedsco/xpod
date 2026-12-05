@@ -177,7 +177,7 @@ function readExternalNormalArtifact(input) {
     && rows.get('tracked-generated-diff').cwd === source, 'normal tooling/source observation command changed');
   need(raw.get('source-head')[0].toString().trim() === e.commit && !raw.get('source-before')[0].length
     && !raw.get('source-after')[0].length && !raw.get('tracked-generated-diff')[0].length, 'original source state not clean/exact');
-  need(raw.get('bun-version')[0].toString().trim() === '1.4.2' && raw.get('node-version')[0].toString().trim() === 'v22.21.1', 'producer toolchain changed');
+  need(raw.get('bun-version')[0].toString().trim() === '1.4.2' && raw.get('node-version')[0].toString().trim() === 'v24.23.0', 'producer toolchain changed');
   const packOutput = raw.get('normal-pack-with-prepare')[0].toString();
   need(packOutput.split(/\r?\n/).filter(line => line === custody.archive.path).length === 1,
     'original pack output execution path mismatch');

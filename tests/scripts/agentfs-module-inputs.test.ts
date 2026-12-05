@@ -128,7 +128,7 @@ describe('module mounted input preparation', () => {
     expect(child.status).toBe(1); expect(child.signal).toBeNull();
     let groupAbsent = false; try { process.kill(-child.pid, 0); } catch (error) { groupAbsent = (error as NodeJS.ErrnoException).code === 'ESRCH'; }
     expect(groupAbsent).toBe(true);
-    const gate = { state: 'closed', code: child.status, signal: child.signal, groupAbsent, nodeVersion: 'v22.21.1', bunVersion: '1.4.2', passed: 0, failed: 1, skipped: 0, sourceUnchanged: true };
+    const gate = { state: 'closed', code: child.status, signal: child.signal, groupAbsent, nodeVersion: 'v24.23.0', bunVersion: '1.4.2', passed: 0, failed: 1, skipped: 0, sourceUnchanged: true };
     expect(() => assertInstalledConsumerProducer(gate)).toThrow('producer incomplete');
     const raw = Buffer.concat([child.stdout, child.stderr]);
     writeFileSync(path.join(evidence, 'installed-consumer.raw.log'), raw);
@@ -471,7 +471,7 @@ describe('owned installed consumer diagnostics', () => {
       recordInstalledConsumerFailure(unknown, run, parent, raw);
       const unresolved = JSON.parse(readFileSync(path.join(unknown, 'installed-consumer-failure.safe.json'), 'utf8')).observedStages[0];
       expect(unresolved.summary).toBeNull(); expect(unresolved.stdoutSHA256).toBeNull(); expect(unresolved.stderrSHA256).toBeNull();
-      expect(() => assertInstalledConsumerProducer({ state: 'closed', code: 1, signal: null, groupAbsent: true, nodeVersion: 'v22.21.1', bunVersion: '1.4.2', passed: 0, failed: 1, skipped: 0, sourceUnchanged: true })).toThrow('producer incomplete');
+      expect(() => assertInstalledConsumerProducer({ state: 'closed', code: 1, signal: null, groupAbsent: true, nodeVersion: 'v24.23.0', bunVersion: '1.4.2', passed: 0, failed: 1, skipped: 0, sourceUnchanged: true })).toThrow('producer incomplete');
     }));
   }
   it('keeps phase budgets and helper source in the producer identity', () => {
