@@ -100,10 +100,17 @@ export class AiConnectionsInvocationKeyIssuer {
   public async issueForLocalExecution(context: StoreContext, grant: LocalExecutionGrant,
     sessionId: string): Promise<AIConnectionInvocationConfig> {
     const auth = requireTrustedSolidAuth(context.auth as AuthContext | undefined);
-    if (this.deployment !== 'local' || !auth.viaApiKey || !auth.authorizedPodUrl || !sessionId) {
+    if (
+      this.deployment !== 'local'
+      || !auth.viaApiKey
+      || !auth.clientId
+      || !auth.clientSecret
+      || !auth.authorizedPodUrl
+      || !sessionId
+    ) {
       throw new Error('Local execution proof requires the authorized Pod and session');
     }
-    const invocation = await this.issue(context);
+    const model = await this.resolveOwnerModel(auth);
     const issuedAt = this.now();
     const localExecutionProof = this.codec.encode({
       deployment: this.deployment,
@@ -116,7 +123,12 @@ export class AiConnectionsInvocationKeyIssuer {
       expiresAt: new Date(issuedAt.getTime() + this.ttlMs),
       jti: executionGrantBinding(grant, sessionId),
     });
-    return { ...invocation, localExecutionProof };
+    return {
+      baseUrl: this.baseUrl,
+      apiKey: encodeClientCredentialsApiKey(auth.clientId, auth.clientSecret),
+      ...(model ? { model } : {}),
+      localExecutionProof,
+    };
   }
 
   public verifiesLocalExecution(input: LocalExecutionProofInput & LocalExecutionGrant): boolean {

@@ -9,6 +9,7 @@ import type { AuthenticatedRequest } from '../middleware/AuthMiddleware';
 import type { AgentActorTokenContext, SolidAuthContext } from '../auth/AuthContext';
 import type { PodAccessFetchProvider } from '../ai-gateway/pod/OwnerPodAccess';
 import { isPodAccessFailure } from '../ai-gateway/pod/OwnerPodAccess';
+import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 import type { StoreContext } from '../chatkit/store';
 import { isTerminalRunStatus } from '../runs/RunExecutionBackend';
 import type { RunRecordData, RunStore } from '../runs/store';
@@ -181,7 +182,7 @@ async function handlePodInvocationRequest(
 
   try {
     // Guard 1: Authoritative Tenant & Path Containment.
-    const podBaseUrl = await resolveAuthoritativePodBaseUrl(auth.webId, options.podBaseUrlResolver);
+    const podBaseUrl = await resolveAuthoritativePodBaseUrl(auth, options.podBaseUrlResolver);
     const canonicalPathname = canonicalizePodRequestPathname(rawPathname);
     const podBasePath = new URL(podBaseUrl).pathname;
     const relativePath = extractContainedRelativePath(canonicalPathname, podBasePath);
@@ -255,12 +256,19 @@ async function handlePodInvocationRequest(
 }
 
 async function resolveAuthoritativePodBaseUrl(
-  webId: string,
+  auth: SolidAuthContext,
   resolver: (webId: string) => Promise<string | undefined>,
 ): Promise<string> {
+  if (typeof auth.authorizedPodUrl === 'string' && auth.authorizedPodUrl.trim().length > 0) {
+    try {
+      return normalizeVerifiedPodRoot(auth.authorizedPodUrl);
+    } catch {
+      throw new ProxyHttpError(403, 'INVALID_AUTHORIZED_POD_URL', 'Invocation token authorizedPodUrl is invalid');
+    }
+  }
   let resolved: string | undefined;
   try {
-    resolved = await resolver(webId);
+    resolved = await resolver(auth.webId);
   } catch (error) {
     throw new ProxyHttpError(
       502,
@@ -270,7 +278,7 @@ async function resolveAuthoritativePodBaseUrl(
   }
   const trimmed = resolved?.trim();
   if (!trimmed) {
-    throw new ProxyHttpError(404, 'POD_NOT_FOUND', `Unable to resolve Pod base URL for ${webId}`);
+    throw new ProxyHttpError(404, 'POD_NOT_FOUND', `Unable to resolve Pod base URL for ${auth.webId}`);
   }
   return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
 }

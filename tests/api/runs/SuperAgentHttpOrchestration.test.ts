@@ -22,7 +22,7 @@ import type { SolidSessionFactory } from '../../../src/api/auth/SolidSessionFact
 import { MultiAuthenticator } from '../../../src/api/auth/MultiAuthenticator';
 import type { Authenticator } from '../../../src/api/auth/Authenticator';
 import { PodChatKitStore } from '../../../src/api/chatkit/pod-store';
-import type { StoreContext } from '../../../src/api/chatkit/store';
+import { InMemoryStore, type StoreContext } from '../../../src/api/chatkit/store';
 import { registerPodInvocationProxyRoutes } from '../../../src/api/handlers/PodInvocationProxyHandler';
 import { registerTaskRoutes } from '../../../src/api/handlers/TaskHandler';
 import { createRootCausalChain } from '../../../src/api/runs/CausalChain';
@@ -2051,4 +2051,115 @@ INSERT DATA {
       await server.stop();
     }
   }, 45_000);
+
+  it('scopes PodInvocationProxyHandler strictly to auth.authorizedPodUrl when present on xpod_inv_v1 (multi-Pod hardening)', async () => {
+    const podAUrl = 'http://127.0.0.1:3000/alice-pod-a/';
+    const podBUrl = 'http://127.0.0.1:3000/alice-pod-b/';
+    const podA = createInMemorySolidPod({
+      [`${podAUrl}notes/item.ttl`]: `@prefix ex: <https://example.org/ns#>.
+<${podAUrl}notes/item.ttl#a1> ex:secret "POD_A_PRIVATE" .`,
+    });
+    const podB = createInMemorySolidPod({
+      [`${podBUrl}notes/item.ttl`]: `@prefix ex: <https://example.org/ns#>.
+<${podBUrl}notes/item.ttl#b1> ex:label "POD_B_ALLOWED" .`,
+    });
+
+    const codec = new AesInvocationTokenCodec({
+      active: { kid: 'mp-1', secret: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' },
+    });
+    const store = new InMemoryStore<StoreContext>();
+    const superAgentHost = new SuperAgentHost<StoreContext>({
+      store,
+      getTaskService: () => ({ createTask: vi.fn() }),
+    });
+
+    const server = new ApiServer({
+      port: 0,
+      host: '127.0.0.1',
+      authMiddleware: new AuthMiddleware({
+        authenticator: new GatewayApiKeyAuthenticator({
+          deployment: 'local',
+          invocationTokenCodec: codec,
+        }),
+      }),
+    });
+
+    const podAccessFetch = vi.fn(async (_webId: string, opts?: { podBaseUrl?: string }) => {
+      if (opts?.podBaseUrl === podBUrl) return podB.podFetch as unknown as typeof fetch;
+      if (opts?.podBaseUrl === podAUrl) return podA.podFetch as unknown as typeof fetch;
+      return undefined;
+    });
+
+    registerPodInvocationProxyRoutes(server, {
+      superAgentHost,
+      store,
+      podAccess: { getPodFetch: podAccessFetch },
+      // Deliberately returns Pod A to prove authorizedPodUrl (Pod B) takes strict precedence!
+      podBaseUrlResolver: async () => podAUrl,
+    });
+
+    await server.start();
+    try {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        throw new Error('Expected TCP address from ApiServer');
+      }
+      const origin = `http://127.0.0.1:${addr.port}`;
+      const now = new Date();
+      const podBToken = codec.encode({
+        deployment: 'local',
+        audience: origin,
+        issuer: origin,
+        webId: WEB_ID,
+        podUrl: podBUrl,
+        scopes: ['models:read', 'inference:write', 'sparql:read', 'orchestrate:tasks'],
+        issuedAt: new Date(now.getTime() - 1000),
+        expiresAt: new Date(now.getTime() + 60_000),
+        taskCredential: { credentialRef: 'taskcred_mp_b', version: 1 },
+        actor: {
+          agentRole: 'superagent',
+          agentId: 'superagent',
+          runId: 'task/t_mp/2026/12/05/runs.ttl#run_mp_1',
+          threadId: 'task/t_mp/index.ttl#thread_mp_1',
+          taskId: 'index.ttl#t_mp',
+        },
+      });
+
+      // Pod B (bound in token's podUrl / authorizedPodUrl) succeeds!
+      const okGet = await fetch(`${origin}/alice-pod-b/notes/item.ttl`, {
+        headers: { authorization: `Bearer ${podBToken}` },
+      });
+      expect(okGet.status).toBe(200);
+      expect(await okGet.text()).toContain('POD_B_ALLOWED');
+
+      const okSparql = await fetch(`${origin}/alice-pod-b/notes/-/sparql`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${podBToken}`,
+          'content-type': 'application/sparql-query',
+        },
+        body: 'SELECT ?s ?o WHERE { ?s <https://example.org/ns#label> ?o } LIMIT 5',
+      });
+      expect(okSparql.status).toBe(200);
+
+      // Pod A (even though podBaseUrlResolver returns Pod A!) MUST be rejected with 403!
+      const deniedGet = await fetch(`${origin}/alice-pod-a/notes/item.ttl`, {
+        headers: { authorization: `Bearer ${podBToken}` },
+      });
+      expect(deniedGet.status).toBe(403);
+      expect(await deniedGet.text()).not.toContain('POD_A_PRIVATE');
+
+      const deniedSparql = await fetch(`${origin}/alice-pod-a/notes/-/sparql`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${podBToken}`,
+          'content-type': 'application/sparql-query',
+        },
+        body: 'SELECT ?s ?o WHERE { ?s ?p ?o } LIMIT 5',
+      });
+      expect(deniedSparql.status).toBe(403);
+    } finally {
+      await server.stop();
+    }
+  });
 });

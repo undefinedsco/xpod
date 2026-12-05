@@ -2,6 +2,7 @@ import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { AiConnectionsInvocationKeyIssuer } from '../../../src/api/ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
 import { AesInvocationTokenCodec } from '../../../src/api/ai-gateway/auth/InvocationTokenCodec';
+import { localExecutionProofInput } from '../../../src/api/ai-gateway/auth/LocalExecutionProof';
 import { canManageGatewayKeys } from '../../../src/api/ai-gateway/auth/GatewayPrincipal';
 
 const WEB_ID = 'https://pod.example/alice/profile/card#me';
@@ -359,6 +360,71 @@ describe('AiConnectionsInvocationKeyIssuer', () => {
         causalChain: { hopCount: 0 },
       },
     })).rejects.toThrow(/actor/);
+  });
+
+  it('issueForLocalExecution emits sk- client credentials + localExecutionProof even when taskCredential is present (while issue() stays scoped xpod_inv_v1)', async () => {
+    const now = new Date('2026-07-24T00:00:00.000Z');
+    const codec = new AesInvocationTokenCodec({
+      active: { kid: 'active', secret: 'local-exec-secret' },
+    });
+    const issuer = new AiConnectionsInvocationKeyIssuer({
+      codec,
+      deployment: 'local',
+      baseUrl: 'http://127.0.0.1:3000/v1',
+      audience: 'http://127.0.0.1:3000',
+      now: () => now,
+      resolveModel: async () => 'kimi-k3',
+    });
+
+    // Exact shape returned by createLocalDevicePodContext(): carries BOTH viaApiKey/clientId/clientSecret AND taskCredential.
+    const grant = { credentialRef: 'taskcred_local_device_1', version: 3 };
+    const podUrl = 'https://storage.example/alice/';
+    const sessionId = 'pi-session-42';
+    const localDeviceContext = {
+      userId: WEB_ID,
+      auth: {
+        type: 'solid' as const,
+        webId: WEB_ID,
+        authorizedPodUrl: podUrl,
+        viaApiKey: true,
+        clientId: 'local-device-client',
+        clientSecret: 'local-device-secret',
+      },
+      taskCredential: grant,
+    };
+
+    const localInvocation = await issuer.issueForLocalExecution(localDeviceContext, grant, sessionId);
+    expect(localInvocation.baseUrl).toBe('http://127.0.0.1:3000/v1');
+    expect(localInvocation.model).toBe('kimi-k3');
+    expect(localInvocation.apiKey).toBe(
+      `sk-${Buffer.from('local-device-client:local-device-secret', 'utf8').toString('base64')}`,
+    );
+    expect(localInvocation.apiKey.startsWith('sk-')).toBe(true);
+    expect(localInvocation.localExecutionProof).toMatch(/^xpod_inv_v1\./);
+
+    const proofInput = localExecutionProofInput({
+      type: 'solid',
+      webId: WEB_ID,
+      viaApiKey: true,
+      clientId: 'local-device-client',
+      clientSecret: 'local-device-secret',
+      requestedPodUrl: podUrl,
+      localExecutionProof: localInvocation.localExecutionProof,
+      localExecutionSession: sessionId,
+    }, WEB_ID);
+    expect(proofInput).toBeDefined();
+    expect(issuer.verifiesLocalExecution({
+      ...grant,
+      webId: proofInput!.webId,
+      podUrl: proofInput!.podUrl,
+      sessionId: proofInput!.sessionId,
+      proof: proofInput!.proof,
+    })).toBe(true);
+
+    // Regular issue() on the same context MUST stay scoped xpod_inv_v1.* and never emit sk-.
+    const regularInvocation = await issuer.issue(localDeviceContext);
+    expect(regularInvocation.apiKey).toMatch(/^xpod_inv_v1\./);
+    expect(regularInvocation.apiKey.startsWith('sk-')).toBe(false);
   });
 });
 

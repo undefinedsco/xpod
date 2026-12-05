@@ -1312,4 +1312,137 @@ describe('StaleRunWatchdog & TaskMaterializer lease heartbeats', () => {
     await scheduler.materializeDueTasks(bobContext, { now });
     expect((await store.loadRun(bobStaleRun3.id, bobContext)).status).toBe(RunStatus.FAILED);
   });
+
+  it('renews lease using the claimed run.leaseOwner during materializeClaimedLegacyRun and prevents StaleRunWatchdog false kill', async () => {
+    const baseStore = new InMemoryStore<StoreContext>();
+    const renewCalls: Array<{ runId: string; leaseOwner: string; leaseExpiresAt: number; now: number }> = [];
+    const scheduledFor = nowTimestamp();
+    const authBinding = await new TaskAuthBindingService({ repository: baseStore }).createBinding(
+      { id: 'binding-claimed-legacy' },
+      aliceContext,
+    );
+    const { task } = await new TaskService({ store: baseStore, executeRuns: false }).createTask({
+      title: 'Claimed legacy scheduled task',
+      prompt: 'Run long scheduled job',
+      workspace: WORKSPACE_REF,
+      runner: 'pi:pi',
+      triggerKind: TaskTriggerKind.INTERVAL,
+      intervalSeconds: 3600,
+      startAt: scheduledFor,
+      authBinding,
+    }, aliceContext);
+    const claimedRunId = generateRunResourceId({
+      key: 'run_claimed_legacy_1',
+      parentKind: 'task',
+      parentKey: task.id.split('#')[1] ?? 'task_claimed_legacy_1',
+      createdAt: scheduledFor,
+    });
+
+    // Augment InMemoryStore with the atomic legacy-claim hooks used by materializeClaimedLegacyRun.
+    const originalLoadItem = baseStore.loadItem.bind(baseStore);
+    const store = Object.assign(baseStore, {
+      async loadItem(thread: Parameters<typeof originalLoadItem>[0], itemId: string, ctx: StoreContext) {
+        try {
+          return await originalLoadItem(thread, itemId, ctx);
+        } catch (error) {
+          if (error instanceof Error && error.message.startsWith('Thread not found:')) {
+            throw new Error(`Item not found: ${itemId}`);
+          }
+          throw error;
+        }
+      },
+      async claimScheduledTaskOccurrence() {
+        return { status: 'claimed' as const, runId: claimedRunId, owner: { kind: 'legacy' as const } };
+      },
+      async createQueuedRunIfAbsent(run: RunRecordData, ctx: StoreContext) {
+        await baseStore.saveRun(run, ctx);
+        return { outcome: 'created' as const, runId: run.id };
+      },
+      async claimRun(input: { runId: string; leaseOwner: string; leaseExpiresAt: number; now: number }, ctx: StoreContext) {
+        const existing = await baseStore.loadRun(input.runId, ctx);
+        existing.leaseOwner = input.leaseOwner;
+        existing.leaseExpiresAt = input.leaseExpiresAt;
+        existing.heartbeatAt = input.now;
+        existing.updatedAt = input.now;
+        await baseStore.saveRun(existing, ctx);
+        return { ...existing };
+      },
+      async startClaimedRun(input: { runId: string; leaseOwner: string; now: number }, ctx: StoreContext) {
+        const existing = await baseStore.loadRun(input.runId, ctx);
+        if (existing.leaseOwner !== input.leaseOwner) return undefined;
+        existing.status = RunStatus.RUNNING;
+        existing.startedAt = input.now;
+        existing.updatedAt = input.now;
+        await baseStore.saveRun(existing, ctx);
+        return { ...existing };
+      },
+      async renewRunLease(input: { runId: string; leaseOwner: string; leaseExpiresAt: number; now: number }, ctx: StoreContext) {
+        renewCalls.push(input);
+        const existing = await baseStore.loadRun(input.runId, ctx);
+        if (existing.status !== RunStatus.RUNNING || existing.leaseOwner !== input.leaseOwner) {
+          return undefined;
+        }
+        existing.heartbeatAt = input.now;
+        existing.leaseExpiresAt = input.leaseExpiresAt;
+        existing.updatedAt = input.now;
+        await baseStore.saveRun(existing, ctx);
+        return { ...existing };
+      },
+    });
+
+    let releaseRun!: () => void;
+    const holdRun = new Promise<void>((resolve) => { releaseRun = resolve; });
+    let runEntered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => { runEntered = resolve; });
+
+    const materializer = new TaskMaterializer<StoreContext>({
+      store,
+      leaseOwner: 'materializer-default-owner',
+      leaseDurationSeconds: 10,
+      heartbeatIntervalMs: 40,
+      executionBackend: {
+        async *start(): AsyncIterable<AgentRuntimeEvent> {
+          runEntered();
+          await holdRun;
+          yield { type: 'text', text: 'claimed legacy run finished cleanly' };
+        },
+      },
+    });
+
+    const watchdog = new StaleRunWatchdog({ store });
+
+    const runPromise = materializer.materializeScheduled({
+      task,
+      context: aliceContext,
+      schedule: 'interval',
+      scheduledFor,
+    });
+
+    await Promise.race([
+      enteredPromise,
+      runPromise.then((res) => {
+        throw new Error(`materializeScheduled returned before execution started: status=${res.run.status}`);
+      }),
+    ]);
+    await vi.waitFor(() => expect(renewCalls.length).toBeGreaterThanOrEqual(2), { timeout: 2_000 });
+
+    const inFlight = await store.loadRun(claimedRunId, aliceContext);
+    expect(inFlight.status).toBe(RunStatus.RUNNING);
+    // The claimed leaseOwner is a per-claim UUID (NOT materializer-default-owner),
+    // and renewRunLease MUST have used that exact claimed leaseOwner!
+    expect(inFlight.leaseOwner).toBeDefined();
+    expect(inFlight.leaseOwner).not.toBe('materializer-default-owner');
+    for (const call of renewCalls) {
+      expect(call.leaseOwner).toBe(inFlight.leaseOwner);
+    }
+    expect(hasActiveRunLease(inFlight, nowTimestamp())).toBe(true);
+
+    // Watchdog sweep while the run is actively renewing MUST NOT kill it!
+    const swept = await watchdog.sweep(aliceContext, { now: nowTimestamp() });
+    expect(swept).toEqual([]);
+
+    releaseRun();
+    const finished = await runPromise;
+    expect(finished.run.status).toBe(RunStatus.COMPLETED);
+  });
 });

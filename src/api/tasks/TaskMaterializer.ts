@@ -257,7 +257,11 @@ export class TaskMaterializer<TContext = StoreContext> {
     }
     const leaseOwner = randomUUID();
     const now = nowTimestamp();
-    const leased = await claimRun.call(this.store, { runId, leaseOwner, now, leaseExpiresAt: now + 60 }, context);
+    const leased = await claimRun.call(
+      this.store,
+      { runId, leaseOwner, now, leaseExpiresAt: now + this.leaseDurationSeconds },
+      context,
+    );
     if (!leased) return { task, run: await readRun() };
     const userId = leased.metadata?.userMessageId;
     if (typeof userId !== 'string' || typeof leased.prompt !== 'string') throw new Error('Scheduled Run is missing its prepared user message');
@@ -774,6 +778,8 @@ export class TaskMaterializer<TContext = StoreContext> {
       }
     };
 
+    const activeLeaseOwner = run.leaseOwner ?? this.leaseOwner;
+
     const renewHeartbeat = async (): Promise<void> => {
       if (renewing || stopped || run.status !== RunStatus.RUNNING || monitor?.signal.aborted) {
         return;
@@ -785,7 +791,7 @@ export class TaskMaterializer<TContext = StoreContext> {
         if (this.store.renewRunLease) {
           const renewed = await this.store.renewRunLease({
             runId: run.id,
-            leaseOwner: this.leaseOwner,
+            leaseOwner: activeLeaseOwner,
             leaseExpiresAt,
             now,
           }, context);
@@ -801,7 +807,7 @@ export class TaskMaterializer<TContext = StoreContext> {
             && !monitor?.signal.aborted
             && fresh.status === RunStatus.RUNNING
             && fresh.cancelRequestedAt === undefined
-            && fresh.leaseOwner === this.leaseOwner
+            && fresh.leaseOwner === activeLeaseOwner
           ) {
             fresh.heartbeatAt = now;
             fresh.leaseExpiresAt = leaseExpiresAt;
