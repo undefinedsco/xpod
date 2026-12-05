@@ -225,6 +225,28 @@ export class TaskAuthBindingService<TContext extends StoreContext = StoreContext
         continue;
       }
       try {
+        let podRoots: Array<string | undefined>;
+        if (this.podBaseUrlResolver) {
+          let bindings: string[];
+          try {
+            bindings = await resolveOwnerPodBindings(summary.ownerWebId, this.podBaseUrlResolver);
+          } catch (error) {
+            this.logger.warn(
+              `Skipping persisted task credential ${summary.credentialRef} for ${summary.ownerWebId}: failed to resolve owned Pods (${String(error)})`,
+            );
+            continue;
+          }
+          if (bindings.length === 0) {
+            this.logger.warn(
+              `Skipping persisted task credential ${summary.credentialRef} for ${summary.ownerWebId}: no verified owned Pods found`,
+            );
+            continue;
+          }
+          podRoots = bindings;
+        } else {
+          podRoots = [undefined];
+        }
+
         const lease = await this.taskCredentialStore.lease({
           credentialRef: summary.credentialRef,
           ownerWebId: summary.ownerWebId,
@@ -242,17 +264,6 @@ export class TaskAuthBindingService<TContext extends StoreContext = StoreContext
           createdAt: Math.floor(summary.createdAt.getTime() / 1000),
           ...(summary.expiresAt ? { expiresAt: Math.floor(summary.expiresAt.getTime() / 1000) } : {}),
         };
-        let podRoots: Array<string | undefined> = [undefined];
-        if (this.podBaseUrlResolver) {
-          try {
-            const bindings = await resolveOwnerPodBindings(summary.ownerWebId, this.podBaseUrlResolver);
-            if (bindings.length > 0) {
-              podRoots = bindings;
-            }
-          } catch {
-            podRoots = [undefined];
-          }
-        }
         const taskCredential = { credentialRef: lease.credentialRef, version: lease.version };
         for (const podRoot of podRoots) {
           const execution = this.buildScopedContext(

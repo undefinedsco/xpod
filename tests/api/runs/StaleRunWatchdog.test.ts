@@ -1679,6 +1679,157 @@ describe('StaleRunWatchdog & TaskMaterializer lease heartbeats', () => {
       },
     });
     expect(fallbackOnly).toEqual([hotPodANoGrant]);
+
+    // Unscoped (webId, '') in registry + Pod-scoped [podA, podB] in persisted -> drops unscoped, returns ONLY [podA, podB].
+    const hotUnscopedAlice: StoreContext = {
+      userId: ALICE_WEB_ID,
+      auth: { type: 'solid', webId: ALICE_WEB_ID, clientId: 'hot-unscoped' },
+    };
+    const persistedPodBWithGrant: StoreContext = {
+      userId: ALICE_WEB_ID,
+      taskCredential: { credentialRef: 'taskcred_alice', version: 1 },
+      auth: {
+        type: 'solid',
+        webId: ALICE_WEB_ID,
+        authorizedPodUrl: podB,
+        clientId: 'grant-b',
+        taskCredential: { credentialRef: 'taskcred_alice', version: 1 },
+      },
+    };
+    const droppedHotUnscoped = await mergeScheduledRunContexts({
+      runAuthContextRegistry: { list: () => [hotUnscopedAlice] },
+      taskAuthBindingService: {
+        listActiveContexts: async () => [persistedPodAWithGrant, persistedPodBWithGrant],
+      },
+    });
+    expect(droppedHotUnscoped).toEqual([persistedPodAWithGrant, persistedPodBWithGrant]);
+
+    // Reverse direction: Pod-scoped in registry + unscoped persisted -> drops unscoped, keeps scoped!
+    const persistedUnscopedAlice: StoreContext = {
+      userId: ALICE_WEB_ID,
+      taskCredential: { credentialRef: 'taskcred_alice', version: 1 },
+      auth: {
+        type: 'solid',
+        webId: ALICE_WEB_ID,
+        clientId: 'grant-unscoped',
+        taskCredential: { credentialRef: 'taskcred_alice', version: 1 },
+      },
+    };
+    const droppedPersistedUnscoped = await mergeScheduledRunContexts({
+      runAuthContextRegistry: { list: () => [hotPodANoGrant] },
+      taskAuthBindingService: {
+        listActiveContexts: async () => [persistedUnscopedAlice],
+      },
+    });
+    expect(droppedPersistedUnscoped).toEqual([hotPodANoGrant]);
+  });
+
+  it('InngestTaskScheduler isolates failing contexts in handleDueTasks and normalizes/suppresses unscoped duplicates in sweepAllStaleRuns', async () => {
+    const store = new InMemoryStore<StoreContext>();
+    const now = 1_765_030_000;
+    const { run: bobStaleRun } = await seedTaskAndRun({
+      store,
+      context: bobContext,
+      taskKey: 'bob_due_isolation_stale',
+      runKey: 'run_bob_due_isolation_stale',
+      now: now - 300,
+      runStatus: RunStatus.RUNNING,
+      leaseOwner: 'bob-crashed',
+      leaseExpiresAt: now - 10,
+    });
+
+    const inngestClient = new RecordingInngestClient();
+    const backend = new InlineRunExecutionBackend({
+      client: inngestClient as any,
+      durableDelivery: false,
+      executeInline: true,
+    });
+    const taskService = new TaskService({
+      store,
+      executionBackend: backend,
+      executeRuns: false,
+    });
+
+    const materializedFor: string[] = [];
+    vi.spyOn(taskService, 'materializeDueTasks').mockImplementation(async (ctx) => {
+      const userId = String(ctx.userId ?? 'unknown');
+      materializedFor.push(userId);
+      if (userId === ALICE_WEB_ID) {
+        throw new Error('simulated Alice due materialization failure');
+      }
+      return [];
+    });
+
+    const watchdog = new StaleRunWatchdog({ store });
+    const scheduler = new InngestTaskScheduler<StoreContext>({
+      backend,
+      taskService,
+      getContexts: () => [aliceContext, bobContext],
+      sweepStaleRuns: (ctx, options) => watchdog.sweep(ctx, options),
+      durableDelivery: false,
+      executeInline: true,
+    });
+
+    const cronHandler = (scheduler.materializeDueRunsFunction as unknown as {
+      handler: (ctx: {
+        event?: { data?: { now?: number } };
+        step: { run<T>(id: string, fn: () => Promise<T> | T): Promise<T> };
+      }) => Promise<unknown>;
+    }).handler;
+
+    const stepIds: string[] = [];
+    await cronHandler({
+      event: { data: { now } },
+      step: {
+        run: async <T>(id: string, fn: () => Promise<T> | T): Promise<T> => {
+          stepIds.push(id);
+          return fn();
+        },
+      },
+    });
+
+    // Alice failed in materializeDueTasks, yet Bob's due tasks AND sweep-stale-runs both ran!
+    expect(materializedFor).toEqual([ALICE_WEB_ID, BOB_WEB_ID]);
+    expect(stepIds).toEqual(['materialize-due-tasks', 'sweep-stale-runs']);
+    expect((await store.loadRun(bobStaleRun.id, bobContext)).status).toBe(RunStatus.FAILED);
+
+    // sweepAllStaleRuns normalizes trailing slashes and drops unscoped webId when Pod-scoped exists across resolveDueContexts + managedTasks.
+    const sweptPodUrls: Array<string | undefined> = [];
+    const aliceUnscoped: StoreContext = {
+      userId: ALICE_WEB_ID,
+      auth: { type: 'solid', webId: ALICE_WEB_ID },
+    };
+    const aliceScopedNoSlash: StoreContext = {
+      userId: ALICE_WEB_ID,
+      auth: { type: 'solid', webId: ALICE_WEB_ID, authorizedPodUrl: 'https://pod-a.test/alice' },
+    };
+    const aliceScopedWithSlash: StoreContext = {
+      userId: ALICE_WEB_ID,
+      auth: { type: 'solid', webId: ALICE_WEB_ID, authorizedPodUrl: 'https://pod-a.test/alice/' },
+    };
+    const dedupeScheduler = new InngestTaskScheduler<StoreContext>({
+      backend,
+      taskService,
+      getContexts: () => [aliceUnscoped, aliceScopedNoSlash],
+      managedTasks: {
+        service: taskService,
+        contexts: async function* () {
+          yield aliceScopedWithSlash;
+        },
+        identifyEvent: async () => undefined,
+        resolveEvent: async () => undefined,
+      },
+      sweepStaleRuns: async (ctx) => {
+        const auth = ctx.auth as { authorizedPodUrl?: string } | undefined;
+        sweptPodUrls.push(auth?.authorizedPodUrl);
+        return [];
+      },
+      durableDelivery: false,
+      executeInline: true,
+    });
+
+    await dedupeScheduler.sweepAllStaleRuns({ now });
+    expect(sweptPodUrls).toEqual(['https://pod-a.test/alice']);
   });
 
   it('in-process watchdog timer enforces single-flight guard, clean shutdown teardown, zero-I/O when empty, and does not start when durableDelivery is true', async () => {

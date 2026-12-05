@@ -389,7 +389,12 @@ export function startInProcessStaleRunWatchdog(
     }
     inFlight = true;
     Promise.resolve()
-      .then(() => options.sweep())
+      .then(() => {
+        if (stopped) {
+          return;
+        }
+        return options.sweep();
+      })
       .catch((error: unknown) => {
         if (!stopped) {
           logger.warn(`In-process stale run watchdog sweep failed: ${String(error)}`);

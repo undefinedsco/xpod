@@ -478,4 +478,126 @@ describe('TaskAuthBindingService.listActiveContexts', () => {
       recordUsage: false,
     }));
   });
+
+  it('scopes contexts via podBaseUrlResolver for single-Pod and multi-Pod owners and fails closed on empty bindings or resolver errors', async () => {
+    const now = new Date('2026-06-01T00:00:00Z');
+    const SINGLE_OWNER = 'https://pod.example/single/profile/card#me';
+    const MULTI_OWNER = 'https://pod.example/multi/profile/card#me';
+    const EMPTY_OWNER = 'https://pod.example/empty/profile/card#me';
+    const BROKEN_OWNER = 'https://pod.example/broken/profile/card#me';
+
+    const mockStore: TaskCredentialStoreLike = {
+      listActive: vi.fn(async () => [
+        {
+          credentialRef: 'taskcred_single',
+          ownerWebId: SINGLE_OWNER,
+          issuer: 'https://pod.example/',
+          clientId: 'single-client',
+          version: 1,
+          status: 'active' as const,
+          createdAt: now,
+        },
+        {
+          credentialRef: 'taskcred_multi',
+          ownerWebId: MULTI_OWNER,
+          issuer: 'https://pod.example/',
+          clientId: 'multi-client',
+          version: 2,
+          status: 'active' as const,
+          createdAt: now,
+        },
+        {
+          credentialRef: 'taskcred_empty',
+          ownerWebId: EMPTY_OWNER,
+          issuer: 'https://pod.example/',
+          clientId: 'empty-client',
+          version: 1,
+          status: 'active' as const,
+          createdAt: now,
+        },
+        {
+          credentialRef: 'taskcred_broken',
+          ownerWebId: BROKEN_OWNER,
+          issuer: 'https://pod.example/',
+          clientId: 'broken-client',
+          version: 1,
+          status: 'active' as const,
+          createdAt: now,
+        },
+      ]),
+      lease: vi.fn(async (input) => ({
+        credentialRef: input.credentialRef,
+        ownerWebId: input.ownerWebId,
+        issuer: 'https://pod.example/',
+        clientId: `${input.credentialRef}-client`,
+        clientSecret: `${input.credentialRef}-secret`,
+        version: input.version ?? 1,
+      })),
+    };
+
+    const podBaseUrlResolver = Object.assign(
+      vi.fn(async () => undefined),
+      {
+        ownedPodUrls: vi.fn(async (webId: string) => {
+          if (webId === SINGLE_OWNER) {
+            return ['https://pods.example/single/'];
+          }
+          if (webId === MULTI_OWNER) {
+            return ['https://pods.example/multi-a/', 'https://pods.example/multi-b/'];
+          }
+          if (webId === EMPTY_OWNER) {
+            return [];
+          }
+          if (webId === BROKEN_OWNER) {
+            throw new Error('pod lookup db unavailable');
+          }
+          return [];
+        }),
+      },
+    );
+
+    const service = new TaskAuthBindingService<Context>({
+      repository: repository(undefined),
+      podBaseUrlResolver,
+      taskCredentialStore: mockStore,
+    });
+
+    const contexts = await service.listActiveContexts();
+
+    // Single-Pod -> 1 scoped context; Multi-Pod -> 2 scoped contexts; Empty & Broken -> 0 contexts (fail-closed!).
+    expect(contexts).toHaveLength(3);
+    expect(contexts[0]).toMatchObject({
+      userId: SINGLE_OWNER,
+      taskCredential: { credentialRef: 'taskcred_single', version: 1 },
+      auth: {
+        type: 'solid',
+        webId: SINGLE_OWNER,
+        authorizedPodUrl: 'https://pods.example/single/',
+        taskCredential: { credentialRef: 'taskcred_single', version: 1 },
+      },
+    });
+    expect(contexts[1]).toMatchObject({
+      userId: MULTI_OWNER,
+      taskCredential: { credentialRef: 'taskcred_multi', version: 2 },
+      auth: {
+        type: 'solid',
+        webId: MULTI_OWNER,
+        authorizedPodUrl: 'https://pods.example/multi-a/',
+        taskCredential: { credentialRef: 'taskcred_multi', version: 2 },
+      },
+    });
+    expect(contexts[2]).toMatchObject({
+      userId: MULTI_OWNER,
+      taskCredential: { credentialRef: 'taskcred_multi', version: 2 },
+      auth: {
+        type: 'solid',
+        webId: MULTI_OWNER,
+        authorizedPodUrl: 'https://pods.example/multi-b/',
+        taskCredential: { credentialRef: 'taskcred_multi', version: 2 },
+      },
+    });
+    expect(contexts.some((c) => c.userId === EMPTY_OWNER || c.userId === BROKEN_OWNER)).toBe(false);
+    // Neither empty nor broken owners were even leased!
+    expect(mockStore.lease).toHaveBeenCalledTimes(2);
+  });
 });

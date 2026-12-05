@@ -1,6 +1,7 @@
 import { getLoggerFor } from 'global-logger-factory';
 import { createHash } from 'node:crypto';
 import type { EventPayload } from 'inngest/types';
+import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 import type { InlineRunExecutionBackend, XpodRunFinishedEvent } from '../runs/InlineRunExecutionBackend';
 import { scopedQueueId, type RunQueueScope } from '../runs/RunAuthContextRegistry';
 import type { StaleRunRecoveryResult } from '../runs/StaleRunWatchdog';
@@ -286,22 +287,30 @@ export class InngestTaskScheduler<TContext = StoreContext> {
       return [];
     }
 
-    const contexts: TContext[] = [];
-    const seenKeys = new Set<string>();
+    const byKey = new Map<string, { context: TContext; webId?: string; podScope?: string }>();
+    const scopedWebIds = new Set<string>();
+    const unkeyed: TContext[] = [];
     const seenRefs = new Set<TContext>();
     const addContext = (context: TContext): void => {
       if (seenRefs.has(context)) {
         return;
       }
-      const key = this.contextSweepKey(context);
-      if (key !== undefined) {
-        if (seenKeys.has(key)) {
-          return;
-        }
-        seenKeys.add(key);
-      }
       seenRefs.add(context);
-      contexts.push(context);
+      const identity = this.contextSweepIdentity(context);
+      if (!identity) {
+        unkeyed.push(context);
+        return;
+      }
+      if (identity.webId && identity.podScope) {
+        scopedWebIds.add(identity.webId);
+      }
+      if (!byKey.has(identity.key)) {
+        byKey.set(identity.key, {
+          context,
+          webId: identity.webId,
+          podScope: identity.podScope,
+        });
+      }
     };
 
     try {
@@ -322,6 +331,15 @@ export class InngestTaskScheduler<TContext = StoreContext> {
       }
     }
 
+    const contexts: TContext[] = [];
+    for (const entry of byKey.values()) {
+      if (entry.webId && entry.podScope === '' && scopedWebIds.has(entry.webId)) {
+        continue;
+      }
+      contexts.push(entry.context);
+    }
+    contexts.push(...unkeyed);
+
     const recovered: StaleRunRecoveryResult[] = [];
     for (const context of contexts) {
       try {
@@ -333,7 +351,11 @@ export class InngestTaskScheduler<TContext = StoreContext> {
     return recovered;
   }
 
-  private contextSweepKey(context: TContext): string | undefined {
+  private contextSweepIdentity(context: TContext): {
+    key: string;
+    webId?: string;
+    podScope?: string;
+  } | undefined {
     const record = context as {
       userId?: unknown;
       auth?: {
@@ -345,15 +367,27 @@ export class InngestTaskScheduler<TContext = StoreContext> {
     } | undefined;
     const auth = record?.auth;
     if (auth?.type === 'solid' && typeof auth.webId === 'string' && auth.webId.length > 0) {
-      const podUrl = typeof auth.authorizedPodUrl === 'string' && auth.authorizedPodUrl.length > 0
+      const rawPodUrl = typeof auth.authorizedPodUrl === 'string' && auth.authorizedPodUrl.length > 0
         ? auth.authorizedPodUrl
         : typeof auth.requestedPodUrl === 'string' && auth.requestedPodUrl.length > 0
           ? auth.requestedPodUrl
           : '';
-      return `solid:${auth.webId}\u0000${podUrl}`;
+      let podScope = '';
+      if (rawPodUrl) {
+        try {
+          podScope = normalizeVerifiedPodRoot(rawPodUrl);
+        } catch {
+          podScope = rawPodUrl;
+        }
+      }
+      return {
+        key: `solid:${auth.webId}\u0000${podScope}`,
+        webId: auth.webId,
+        podScope,
+      };
     }
     if (typeof record?.userId === 'string' && record.userId.length > 0) {
-      return `user:${record.userId}`;
+      return { key: `user:${record.userId}` };
     }
     return undefined;
   }
@@ -379,7 +413,14 @@ export class InngestTaskScheduler<TContext = StoreContext> {
         }
       }
       for (const context of contexts) {
-        runs.push(...await this.taskService.materializeDueTasks(context, options));
+        try {
+          runs.push(...await this.taskService.materializeDueTasks(context, options));
+        } catch (error) {
+          if (inlineContext) {
+            throw error;
+          }
+          getLoggerFor(this).warn(`Failed to materialize due tasks for scheduled context: ${String(error)}`);
+        }
       }
       // Inngest persists the step result. Project here, before it sees the
       // Pod's task definition, prompt or transcript.

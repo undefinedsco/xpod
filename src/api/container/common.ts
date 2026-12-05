@@ -248,9 +248,7 @@ function createTaskAuthBindingService(
         taskCredentialStore,
         taskCredentialIssuer: issuer,
       }
-      : taskCredentialStore
-        ? { taskCredentialStore }
-        : {}),
+      : {}),
   });
 }
 
@@ -1297,14 +1295,22 @@ function hasContextTaskCredential(context: StoreContext): boolean {
   return Boolean(auth && isSolidAuth(auth) && auth.taskCredential);
 }
 
-function scheduledContextKey(context: StoreContext): string | undefined {
+function scheduledContextIdentity(context: StoreContext): {
+  key: string;
+  webId?: string;
+  podScope?: string;
+} | undefined {
   const auth = context.auth as AuthContext | undefined;
   if (auth && isSolidAuth(auth) && auth.webId) {
     const podScope = normalizePodScopeKey(auth.authorizedPodUrl ?? auth.requestedPodUrl);
-    return `solid:${auth.webId}\u0000${podScope}`;
+    return {
+      key: `solid:${auth.webId}\u0000${podScope}`,
+      webId: auth.webId,
+      podScope,
+    };
   }
   if (typeof context.userId === 'string' && context.userId.length > 0) {
-    return `user:${context.userId}`;
+    return { key: `user:${context.userId}` };
   }
   return undefined;
 }
@@ -1314,7 +1320,8 @@ function scheduledContextKey(context: StoreContext): string | undefined {
  * so scheduled tasks and the stale-run watchdog keep working after cold API
  * restarts. Deduplicates by `(webId, authorizedPodUrl ?? requestedPodUrl ?? '')`,
  * preferring the persisted task-grant context when an in-memory entry lacks
- * `taskCredential` while keeping distinct Pods for multi-Pod owners.
+ * `taskCredential`, dropping unscoped entries for any `webId` that has at least
+ * one Pod-scoped context, and keeping distinct Pods for multi-Pod owners.
  */
 export async function mergeScheduledRunContexts<TContext extends StoreContext = StoreContext>(deps: {
   runAuthContextRegistry: { list(): TContext[] };
@@ -1330,37 +1337,55 @@ export async function mergeScheduledRunContexts<TContext extends StoreContext = 
     }
   }
 
-  const byKey = new Map<string, TContext>();
+  const byKey = new Map<string, { context: TContext; webId?: string; podScope?: string }>();
+  const scopedWebIds = new Set<string>();
   const unkeyed: TContext[] = [];
   const seenRefs = new Set<TContext>();
 
-  const insert = (context: TContext, preferOnTie: boolean): void => {
-    const key = scheduledContextKey(context);
-    if (key === undefined) {
+  const insert = (context: TContext): void => {
+    const identity = scheduledContextIdentity(context);
+    if (!identity) {
       if (!seenRefs.has(context)) {
         seenRefs.add(context);
         unkeyed.push(context);
       }
       return;
     }
-    const existing = byKey.get(key);
+    if (identity.webId && identity.podScope) {
+      scopedWebIds.add(identity.webId);
+    }
+    const existing = byKey.get(identity.key);
     if (!existing) {
-      byKey.set(key, context);
+      byKey.set(identity.key, {
+        context,
+        webId: identity.webId,
+        podScope: identity.podScope,
+      });
       return;
     }
-    const existingHasCred = hasContextTaskCredential(existing);
-    const incomingHasCred = hasContextTaskCredential(context);
-    if ((!existingHasCred && incomingHasCred) || (preferOnTie && !existingHasCred && !incomingHasCred)) {
-      byKey.set(key, context);
+    if (!hasContextTaskCredential(existing.context) && hasContextTaskCredential(context)) {
+      byKey.set(identity.key, {
+        context,
+        webId: identity.webId,
+        podScope: identity.podScope,
+      });
     }
   };
 
   for (const context of hotContexts) {
-    insert(context, false);
+    insert(context);
   }
   for (const context of persistedContexts) {
-    insert(context, false);
+    insert(context);
   }
 
-  return [...byKey.values(), ...unkeyed];
+  const merged: TContext[] = [];
+  for (const entry of byKey.values()) {
+    if (entry.webId && entry.podScope === '' && scopedWebIds.has(entry.webId)) {
+      continue;
+    }
+    merged.push(entry.context);
+  }
+  merged.push(...unkeyed);
+  return merged;
 }
