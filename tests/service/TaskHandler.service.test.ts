@@ -268,6 +268,67 @@ describe('public Pod task routes', () => {
     expect((await app.request('post', '/api/tasks', { kind: 'once', prompt: 'Execute', workspace: 'https://pod.test/work/' })).status).toBe(400);
     expect((await app.request('post', '/api/tasks', { kind: 'cron', prompt: 'Execute', workspace: 'https://pod.test/work/', cron: '0 9 * * *' })).status).toBe(400);
   });
+  it('forwards agentId, agentRole, title, and model for granted AI tasks and rejects invalid agentRole', async () => {
+    const deviceStore = new InMemoryStore<StoreContext>();
+    const deviceService = new TaskService({
+      store: deviceStore,
+      executeRuns: false,
+      bindExecutionDevice: async () => true,
+    });
+    const deviceContext: StoreContext = { userId: owner, auth: { type: 'solid', webId: owner } };
+    const app = setup({
+      resolveDeviceTaskCreation: async () => ({
+        service: deviceService,
+        context: deviceContext,
+        binding: {
+          assignedTo: 'urn:xpod:agent:pi',
+          runner: 'pi:pi',
+          authBinding: {
+            id: 'taskcred_super',
+            kind: 'solid-client-credentials',
+            webId: owner,
+            clientId: 'agent-key',
+            status: 'active',
+            createdAt: 1,
+          },
+        },
+      }),
+    });
+    const created = await app.request('post', '/api/tasks', {
+      kind: 'event',
+      eventName: 'superagent.manual',
+      title: 'SuperAgent Review',
+      prompt: 'Inspect workspace and dispatch worker',
+      workspace: 'https://pod.test/work/',
+      runner: 'pi:pi',
+      deviceId: 'device-1',
+      agentId: 'superagent',
+      agentRole: 'superagent',
+      model: 'kimi-k3',
+    });
+    expect(created.status).toBe(200);
+    expect(created.body.task).toMatchObject({
+      title: 'SuperAgent Review',
+      agentId: 'superagent',
+      agentRole: 'superagent',
+    });
+    const stored = await deviceStore.loadTask(created.body.task.id, deviceContext);
+    expect(stored.metadata).toMatchObject({
+      agentId: 'superagent',
+      agentRole: 'superagent',
+      model: 'kimi-k3',
+    });
+    const badRole = await app.request('post', '/api/tasks', {
+      kind: 'event',
+      eventName: 'superagent.manual',
+      prompt: 'Invalid role',
+      workspace: 'https://pod.test/work/',
+      runner: 'pi:pi',
+      deviceId: 'device-1',
+      agentRole: 'admin',
+    });
+    expect(badRole.status).toBe(400);
+  });
 });
 
 

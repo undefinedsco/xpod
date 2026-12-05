@@ -229,6 +229,9 @@ describe('registerRoutes mode wiring', () => {
       installedLocalRunExecution: edition === 'local' ? overrides.config?.localRunExecution : undefined,
       installedAcpDevices: undefined,
       managedDeviceTaskService: undefined,
+      // The Pod invocation proxy takes the SuperAgent host at registration time; wiring only
+      // needs the dependency, not a live host.
+      superAgentHost: {},
       ...overrides.services,
     };
 

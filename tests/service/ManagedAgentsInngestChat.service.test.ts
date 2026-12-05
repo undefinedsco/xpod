@@ -1856,7 +1856,7 @@ describe('Managed Agents inline Chat backend', () => {
       }
       expect(events).toEqual([{ type: 'tool_call', requestId: 'real-pi-tool-id', name: 'request_approval', arguments: JSON.stringify(details), approval: details }]);
       expect(abort).toHaveBeenCalled(); expect(toolSettled).toBe(true); expect(disposeMock).toHaveBeenCalled();
-      expect(solidfs.commits).toBe(1); expect(solidfs.rollbacks).toBe(0);
+      expect(solidfs.commits).toBe(0); expect(solidfs.rollbacks).toBe(1);
       expect(fs.existsSync(path.join(workdir, 'output.txt'))).toBe(false);
     } finally { fs.rmSync(workdir, { recursive: true, force: true }); }
   });

@@ -13,6 +13,7 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { getLoggerFor } from 'global-logger-factory';
 import type { ApiContainerCradle } from './types';
+import type { StoreContext } from '../chatkit/store';
 import { resolveLocalStorageProviderBaseUrl } from './storage-base-url';
 
 import { getIdentityDatabase } from '../../identity/drizzle/db';
@@ -117,9 +118,18 @@ import { createMatrixStorageVerifier, PodMatrixStore, SqlMatrixRoomDirectory } f
 import { ClientReconcilerCoordinator, ServerGroupReconcilerService } from '../reconciler';
 import { AgentRuntimeRegistry } from '../runs/AgentRuntimeRegistry';
 import { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBackend';
+import { createPodAgentProfileResolver } from '../runs/AgentProfileResolver';
 import { PiAgentRuntimeDriver } from '../runs/PiAgentRuntimeDriver';
 import { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
-import { InngestTaskScheduler, TaskAuthBindingService, TaskService } from '../tasks';
+import { SuperAgentHost } from '../runs/SuperAgentHost';
+import { StaleRunWatchdog } from '../runs/StaleRunWatchdog';
+import {
+  InngestTaskScheduler,
+  TaskAuthBindingKind,
+  TaskAuthBindingService,
+  TaskAuthBindingStatus,
+  TaskService,
+} from '../tasks';
 import { createEmbeddingModelPolicy, EmbeddingServiceImpl, ProviderRegistryImpl } from '../../ai/service';
 import { createApiRdfEngine, createApiRdfSearchIndexingService, createApiRunContextRetriever } from './rdf';
 import {
@@ -994,8 +1004,58 @@ export function registerCommonServices(
       });
     }).singleton(),
 
+    agentProfileResolver: asFunction((cradle: ApiContainerCradle) => {
+      return createPodAgentProfileResolver({
+        podAccess: cradle.ownerPodAccess,
+        podBaseUrlResolver: podBaseUrlResolver(cradle, 'unique'),
+      });
+    }).singleton(),
+
+    superAgentHost: asFunction((cradle: ApiContainerCradle) => {
+      const {
+        config,
+        chatKitStore,
+        taskAuthBindingService,
+        taskCredentialStore,
+        runAuthContextRegistry,
+      } = cradle;
+      const issuer = config.solidBaseUrl ?? config.publicUrl;
+      const taskCredentials = taskCredentialStore && issuer
+        ? createTaskCredentialSource({ store: taskCredentialStore, issuer })
+        : undefined;
+      return new SuperAgentHost({
+        store: chatKitStore,
+        getTaskService: () => cradle.taskService,
+        resolveRunContext: async (bindingId, context) => taskAuthBindingService.resolveRunContext(bindingId, context),
+        resolveAuthBinding: async ({ context }) => {
+          if (!taskCredentials) {
+            return undefined;
+          }
+          const auth = context.auth as { type?: unknown; webId?: unknown } | undefined;
+          const webId = auth?.type === 'solid' && typeof auth.webId === 'string' ? auth.webId : undefined;
+          if (!webId) {
+            return undefined;
+          }
+          const active = await taskCredentials.activeFor(webId);
+          if (!active) {
+            return undefined;
+          }
+          return {
+            id: active.credentialRef,
+            kind: TaskAuthBindingKind.SOLID_CLIENT_CREDENTIALS,
+            webId,
+            clientId: active.clientId,
+            status: TaskAuthBindingStatus.ACTIVE,
+            createdAt: Math.floor(Date.now() / 1000),
+          };
+        },
+        contextRecorder: (context) => runAuthContextRegistry.remember(context),
+        emitRunCancel: async (runId) => cradle.runExecutionBackend.emitRunCancel(runId),
+      });
+    }).singleton(),
+
     runExecutionBackend: asFunction((cradle: ApiContainerCradle) => {
-      const { config, inngestRuntimeConfig, runAuthContextRegistry, ownerPodAccess } = cradle;
+      const { config, inngestRuntimeConfig, taskAuthBindingService, runAuthContextRegistry, ownerPodAccess, superAgentHost } = cradle;
       return new InlineRunExecutionBackend({
         baseUrl: inngestRuntimeConfig?.baseUrl,
         eventKey: inngestRuntimeConfig?.eventKey,
@@ -1007,14 +1067,21 @@ export function registerCommonServices(
         // durableDelivery made a durable spawned executor reject every callback
         // with 401 and stall Task Runs in queued.
         isDev: inngestRuntimeConfig?.enabled ? inngestRuntimeConfig.mode === 'spawn' : true,
-        // Explicit turns stream here. Scheduled tasks and indexing share the
-        // Inngest client without registering a whole-turn replay handler.
+        durableDelivery: inngestRuntimeConfig?.durableDelivery ?? false,
+        executeInline: true,
+        onRunFinished: async (event, context) => {
+          await superAgentHost.handleRunFinished(event, context);
+        },
+        // Explicit turns stream here. Scheduled tasks, run-finished callbacks and
+        // indexing share the Inngest client without registering a whole-turn replay handler.
         contextRecorder: context => runAuthContextRegistry.record(context),
+        contextResolver: queuedRunContextResolver(runAuthContextRegistry, taskAuthBindingService, podBaseUrlResolver(cradle, 'unique')),
         runtimeDriver: new AgentRuntimeRegistry(new PiAgentRuntimeDriver({
           podWorkspaceMapping: config.solidBaseUrl && config.solidRootFilePath
             ? { baseUrl: config.solidBaseUrl, rootFilePath: config.solidRootFilePath }
             : undefined,
           podAccess: ownerPodAccess,
+          podBaseUrlResolver: podBaseUrlResolver(cradle),
           gatewayTransport: {
             canonicalBaseUrl: resolveAiConnectionsBaseUrl(config),
             baseUrl: resolveAiConnectionsRuntimeBaseUrl(config),
@@ -1022,11 +1089,12 @@ export function registerCommonServices(
           },
           agentLoopIsolation: config.edition === 'cloud' ? 'sandboxed-process' : 'in-process',
           requireSandbox: config.edition === 'cloud',
+          sandboxSuperAgent: true,
         })),
       });
     }).singleton(),
 
-    chatKitService: asFunction(({ installedLocalRunExecution: localExecution, chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer }: ApiContainerCradle) => {
+    chatKitService: asFunction(({ installedLocalRunExecution: localExecution, chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver }: ApiContainerCradle) => {
       return new ChatKitService({
         store: chatKitStore,
         localHistory: localExecution?.chatHistory,
@@ -1038,12 +1106,13 @@ export function registerCommonServices(
         contextRetriever: runContextRetriever,
         aiConnectionInvocationKeyIssuer,
         requireAiConnectionsInvocationKeyIssuer: true,
+        agentProfileResolver,
       });
     }).singleton(),
 
     taskService: asFunction(({
       config, chatKitStore, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer,
-      installedTaskDevices,
+      installedTaskDevices, agentProfileResolver,
     }: ApiContainerCradle) => {
       return new TaskService({
         store: chatKitStore,
@@ -1055,7 +1124,20 @@ export function registerCommonServices(
           : config.localRunExecution?.resolveScheduledDevice,
         aiConnectionInvocationKeyIssuer,
         requireAiConnectionsInvocationKeyIssuer: true,
+        agentProfileResolver,
         ...(config.edition === 'cloud' && { acceptsScheduledTask: task => taskExecutionDevice(task) === undefined }),
+      });
+    }).singleton(),
+
+    staleRunWatchdog: asFunction(({ chatKitStore, runExecutionBackend }: ApiContainerCradle) => {
+      return new StaleRunWatchdog({
+        store: chatKitStore,
+        onRunFinished: async (event, context) => {
+          await runExecutionBackend.emitRunFinished(event, context);
+        },
+        onRunCancel: async (runId) => {
+          await runExecutionBackend.emitRunCancel(runId);
+        },
       });
     }).singleton(),
 
@@ -1088,7 +1170,7 @@ export function registerCommonServices(
 
     inngestTaskScheduler: asFunction((cradle: ApiContainerCradle) => {
       const { runExecutionBackend, taskService, taskAuthBindingService, inngestRuntimeConfig, runAuthContextRegistry,
-        installedTaskDevices, managedDeviceTaskService, managedDeviceTaskStore } = cradle;
+        installedTaskDevices, managedDeviceTaskService, managedDeviceTaskStore, staleRunWatchdog } = cradle;
       return new InngestTaskScheduler({
         backend: runExecutionBackend,
         taskService,
@@ -1107,6 +1189,7 @@ export function registerCommonServices(
           resolveEvent: data => installedTaskDevices.managedTaskContextFor(data),
         } : undefined,
         resolveContext: queuedRunContextResolver(runAuthContextRegistry, taskAuthBindingService, podBaseUrlResolver(cradle, 'unique')),
+        sweepStaleRuns: (context, options) => staleRunWatchdog.sweep(context, options),
         durableDelivery: inngestRuntimeConfig?.durableDelivery ?? false,
         executeInline: true,
       });
@@ -1154,4 +1237,28 @@ export function registerCommonServices(
       });
     }).singleton(),
   });
+}
+
+/**
+ * Resolve execution context for background Runs and scheduled Tasks.
+ *
+ * When `authBindingId` is present, resolution fails closed: if the bound
+ * credential was revoked, expired, or cannot be opened, this returns
+ * `undefined` rather than falling back to a cached in-memory caller context.
+ */
+export async function resolveTaskBoundRunContext<TContext extends StoreContext = StoreContext>(
+  data: { webId?: string; authBindingId?: string },
+  deps: {
+    runAuthContextRegistry: { resolve(input: { webId?: string }): TContext | undefined };
+    taskAuthBindingService: { resolveRunContext(bindingId: string, context: TContext): Promise<TContext | undefined> };
+  },
+): Promise<TContext | undefined> {
+  const fallback = deps.runAuthContextRegistry.resolve({ webId: data.webId });
+  if (data.authBindingId) {
+    if (!fallback) {
+      return undefined;
+    }
+    return await deps.taskAuthBindingService.resolveRunContext(data.authBindingId, fallback);
+  }
+  return fallback;
 }

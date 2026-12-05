@@ -32,6 +32,26 @@ export interface GatewayApiKeyAuthenticatorOptions {
 
 const INVALID_GATEWAY_API_KEY = 'Invalid gateway API key';
 export const DEFAULT_GATEWAY_API_KEY_SCOPES = ['models:read', 'inference:write'] as const;
+const TASK_INVOCATION_ALLOWED_SCOPES = new Set<string>([
+  ...DEFAULT_GATEWAY_API_KEY_SCOPES,
+  'sparql:read',
+  'orchestrate:tasks',
+]);
+const RESERVED_NON_POD_PREFIXES = [
+  '/api',
+  '/v1',
+  '/provision',
+  '/_matrix',
+  '/service',
+  '/.well-known',
+] as const;
+const RESERVED_NON_POD_EXACT_OR_PREFIX_PATHS = [
+  '/health',
+  '/ready',
+  '/auth/callback',
+] as const;
+const TASK_CONTROL_POD_PATH_PATTERN = /(?:^|\/)\.data\/task\/index\.ttl$/u;
+const REPORT_CONTROL_POD_PATH_PATTERN = /(?:^|\/)\.data\/(?:[a-zA-Z0-9._-]+\/)*reports\.ttl$/u;
 
 const INVOCATION_TOKEN_PREFIX = 'xpod_inv_v1.';
 
@@ -70,12 +90,12 @@ export class GatewayApiKeyAuthenticator implements Authenticator {
     if (!bearer?.startsWith(INVOCATION_TOKEN_PREFIX)) {
       return invalidGatewayApiKey();
     }
-    return this.authenticateInvocationToken(bearer);
+    return this.authenticateInvocationToken(bearer, request);
   }
 
-  private authenticateInvocationToken(token: string): AuthResult {
+  private authenticateInvocationToken(token: string, request: IncomingMessage): AuthResult {
     const claims = this.invocationTokenCodec?.decode(token);
-    if (!claims || !this.validInvocationClaims(claims)) {
+    if (!claims || !this.validInvocationClaims(claims, request)) {
       return invalidGatewayApiKey();
     }
     const context = {
@@ -89,6 +109,8 @@ export class GatewayApiKeyAuthenticator implements Authenticator {
       gatewayKeyFingerprint: fingerprintGatewayBearer(token),
       scopes: claims.scopes,
       tokenType: 'Bearer',
+      ...(claims.taskCredential ? { taskCredential: claims.taskCredential } : {}),
+      ...(claims.actor ? { actor: claims.actor } : {}),
     } as SolidAuthContext & {
       viaGatewayApiKey: true;
       internalInvocation: true;
@@ -99,16 +121,22 @@ export class GatewayApiKeyAuthenticator implements Authenticator {
     return { success: true, context };
   }
 
-  private validInvocationClaims(claims: InvocationTokenClaims): boolean {
+  private validInvocationClaims(claims: InvocationTokenClaims, request: IncomingMessage): boolean {
     const now = this.now().getTime();
-    return (
-      claims.deployment === this.deployment
-      && (!this.invocationTokenAudience || claims.audience === this.invocationTokenAudience)
-      && (!this.invocationTokenIssuer || claims.issuer === this.invocationTokenIssuer)
-      && claims.issuedAt.getTime() <= now + this.maxClockSkewMs
-      && claims.expiresAt.getTime() > now
-      && hasRequiredScopes(claims.scopes, this.requiredScopes)
-    );
+    if (
+      claims.deployment !== this.deployment
+      || (this.invocationTokenAudience && claims.audience !== this.invocationTokenAudience)
+      || (this.invocationTokenIssuer && claims.issuer !== this.invocationTokenIssuer)
+      || claims.issuedAt.getTime() > now + this.maxClockSkewMs
+      || claims.expiresAt.getTime() <= now
+      || !hasRequiredScopes(claims.scopes, this.requiredScopes)
+    ) {
+      return false;
+    }
+    if (claims.taskCredential !== undefined || claims.actor !== undefined) {
+      return isAllowedTaskInvocationRequest(claims, request);
+    }
+    return true;
   }
 
   private readBearer(request: IncomingMessage): string | undefined {
@@ -135,4 +163,125 @@ function invalidGatewayApiKey(): AuthResult {
 
 function hasRequiredScopes(scopes: string[], requiredScopes: string[]): boolean {
   return requiredScopes.every((scope) => scopes.includes(scope));
+}
+
+type TaskInvocationScope = 'models:read' | 'inference:write' | 'sparql:read' | 'orchestrate:tasks';
+
+interface TaskInvocationPermission {
+  scope: TaskInvocationScope;
+  requireSuperAgent?: boolean;
+}
+
+function isAllowedTaskInvocationRequest(claims: InvocationTokenClaims, request: IncomingMessage): boolean {
+  const { scopes, actor } = claims;
+  if (scopes.length === 0 || !scopes.every((scope) => TASK_INVOCATION_ALLOWED_SCOPES.has(scope))) {
+    return false;
+  }
+  if (scopes.includes('orchestrate:tasks') && actor?.agentRole !== 'superagent') {
+    return false;
+  }
+  const required = requiredTaskInvocationPermission(request);
+  if (!required || !scopes.includes(required.scope)) {
+    return false;
+  }
+  if (required.requireSuperAgent && actor?.agentRole !== 'superagent') {
+    return false;
+  }
+  return true;
+}
+
+function requiredTaskInvocationPermission(request: IncomingMessage): TaskInvocationPermission | undefined {
+  if (typeof request.url !== 'string' || !request.url.startsWith('/') || request.url.startsWith('//')) {
+    return undefined;
+  }
+  if (typeof request.method !== 'string') {
+    return undefined;
+  }
+  const method = request.method.toUpperCase();
+  let pathname: string;
+  try {
+    const parsed = new URL(request.url, 'http://localhost');
+    const rawPath = request.url.split('?', 1)[0];
+    if (parsed.hash || parsed.pathname !== rawPath) {
+      return undefined;
+    }
+    pathname = parsed.pathname;
+  } catch {
+    return undefined;
+  }
+  if (method === 'GET' && pathname === '/v1/models') {
+    return { scope: 'models:read' };
+  }
+  if (
+    method === 'POST'
+    && (pathname === '/v1/chat/completions' || pathname === '/v1/responses' || pathname === '/v1/messages')
+  ) {
+    return { scope: 'inference:write' };
+  }
+
+  // Non-API Solid Pod paths only (no /api/*, /v1/*, /provision/*, /_matrix/*, /service/*, /.well-known/*).
+  if (!isCandidateSolidPodPathname(pathname)) {
+    return undefined;
+  }
+
+  if (method === 'POST' && pathname.endsWith('/-/sparql')) {
+    return { scope: 'sparql:read' };
+  }
+  if (method === 'GET' || method === 'HEAD') {
+    return { scope: 'sparql:read' };
+  }
+  if (
+    (method === 'PUT' || method === 'PATCH')
+    && (TASK_CONTROL_POD_PATH_PATTERN.test(pathname) || REPORT_CONTROL_POD_PATH_PATTERN.test(pathname))
+  ) {
+    return { scope: 'orchestrate:tasks', requireSuperAgent: true };
+  }
+  return undefined;
+}
+
+function isReservedNonPodPath(candidate: string): boolean {
+  const lower = candidate.toLowerCase();
+  for (const prefix of RESERVED_NON_POD_PREFIXES) {
+    if (lower === prefix || lower.startsWith(`${prefix}/`)) {
+      return true;
+    }
+  }
+  for (const reserved of RESERVED_NON_POD_EXACT_OR_PREFIX_PATHS) {
+    if (lower === reserved || lower.startsWith(`${reserved}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isCandidateSolidPodPathname(pathname: string): boolean {
+  if (!pathname || pathname === '/' || pathname.includes('//') || pathname.includes('\\')) {
+    return false;
+  }
+  if (/[\u0000-\u001f\u007f]/u.test(pathname)) {
+    return false;
+  }
+  if (/%(?:2e|2f|5c|25|00|[01][0-9a-f]|7f)/iu.test(pathname)) {
+    return false;
+  }
+  if (isReservedNonPodPath(pathname)) {
+    return false;
+  }
+  if (pathname.split('/').some((seg) => seg === '.' || seg === '..')) {
+    return false;
+  }
+  try {
+    const decoded = decodeURIComponent(pathname);
+    if (
+      /[\u0000-\u001f\u007f\\]/u.test(decoded)
+      || decoded.includes('//')
+      || isReservedNonPodPath(decoded)
+      || decoded.split('/').some((seg) => seg === '.' || seg === '..')
+    ) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
 }

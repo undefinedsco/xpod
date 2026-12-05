@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-import { LocalSolidFS, PodSolidFsSyncer, resolvePodResourceUrl } from '../../src/solidfs';
+import { LocalSolidFS, PodSolidFsSyncer, SolidFsConflictError, resolvePodResourceUrl } from '../../src/solidfs';
 import type { SolidFsChange, SolidFsManifest } from '../../src/solidfs';
 
 const TEST_DATA_ROOT = path.resolve('.test-data', 'pod-solidfs-syncer');
@@ -236,6 +236,57 @@ describe('PodSolidFsSyncer', () => {
       },
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends If-Match when sourceVersion is an HTTP ETag and raises SolidFsConflictError on 412/409', async () => {
+    const root = await tempWorkspace();
+    const filePath = path.join(root, 'doc.ttl');
+    await writeFile(filePath, '<#a> <https://schema.org/name> "v2" .\n', 'utf8');
+    const authContext = {
+      auth: {
+        type: 'solid',
+        webId: 'https://pod.example/alice/profile/card#me',
+        accessToken: 'token-123',
+        tokenType: 'Bearer',
+      },
+    };
+    const manifest = manifestFor('https://pod.example/alice/projects/demo/');
+
+    try {
+      const putConflictFetch = vi.fn().mockResolvedValue(
+        new Response('Precondition Failed', { status: 412, headers: { etag: '"etag-2"' } }),
+      );
+      const putSyncer = new PodSolidFsSyncer({ fetch: putConflictFetch as any });
+      await expect(putSyncer.sync(
+        { ...rdfChange('doc.ttl', filePath, 'updated'), sourceVersion: '"etag-1"' },
+        manifest,
+        authContext,
+      )).rejects.toBeInstanceOf(SolidFsConflictError);
+      expect(putConflictFetch.mock.calls[0][1].headers.get('If-Match')).toBe('"etag-1"');
+
+      const deleteConflictFetch = vi.fn().mockResolvedValue(
+        new Response('Conflict', { status: 409, headers: { etag: '"etag-3"' } }),
+      );
+      const deleteSyncer = new PodSolidFsSyncer({ fetch: deleteConflictFetch as any });
+      await expect(deleteSyncer.sync(
+        { ...rdfChange('doc.ttl', filePath, 'deleted'), sourceVersion: 'W/"etag-2"' },
+        manifest,
+        authContext,
+      )).rejects.toBeInstanceOf(SolidFsConflictError);
+      expect(deleteConflictFetch.mock.calls[0][1].headers.get('If-Match')).toBe('W/"etag-2"');
+
+      // Local filesystem hashes are not HTTP ETags and must not be forwarded as If-Match.
+      const okFetch = vi.fn().mockResolvedValue(new Response(null, { status: 205 }));
+      const okSyncer = new PodSolidFsSyncer({ fetch: okFetch as any });
+      await okSyncer.sync(
+        { ...rdfChange('doc.ttl', filePath, 'updated'), sourceVersion: '42:1700000000:deadbeef' },
+        manifest,
+        authContext,
+      );
+      expect(okFetch.mock.calls[0][1].headers.get('If-Match')).toBeNull();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
 

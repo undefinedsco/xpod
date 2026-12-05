@@ -37,6 +37,7 @@ import type { StoreContext } from '../chatkit/store';
 import type { TaskService } from '../tasks/TaskService';
 import type { InstalledTaskDevices } from '../runs/InstalledTaskDevices';
 import { registerRunRoutes } from '../handlers/RunHandler';
+import { registerPodInvocationProxyRoutes } from '../handlers/PodInvocationProxyHandler';
 import { registerLocalRunDeliveryRoute, type LocalRunDeliveryHandlerOptions } from '../handlers/LocalRunDeliveryHandler';
 import { registerMatrixRoutes } from '../handlers/MatrixHandler';
 import { registerCoordinationRoutes } from '../handlers/CoordinationHandler';
@@ -180,6 +181,20 @@ export function registerRoutes(container: AwilixContainer<ApiContainerCradle>): 
     server.addShutdownHandler(close);
   }
   if (acp) server.addShutdownHandler(() => acp.close());
+
+  // Scoped Solid Pod Proxy for agent invocation tokens (MUST be registered LAST)
+  const podLookupRepository = container.resolve('podLookupRepo');
+  if (podLookupRepository) {
+    registerPodInvocationProxyRoutes(server, {
+      superAgentHost: container.resolve('superAgentHost'),
+      store: container.resolve('chatKitStore'),
+      podAccess: container.resolve('ownerPodAccess'),
+      podBaseUrlResolver: async (webId) => {
+        const pod = await podLookupRepository.findByWebId(webId);
+        return pod?.storageUrl ?? pod?.baseUrl;
+      },
+    });
+  }
 }
 
 /**

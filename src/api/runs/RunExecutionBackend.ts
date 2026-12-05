@@ -1,10 +1,59 @@
+import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type {
+  AgentRole,
   AgentRuntimeConfig,
   AgentRuntimeEvent,
 } from './AgentRuntimeTypes';
+import type { CausalChain } from './CausalChain';
 import type { StoreContext } from '../chatkit/store';
+import type { WorkspaceRef } from '../workspace/types';
 import type { AcpPermissionBridge } from '../chatkit/runtime/AcpAgentRuntime';
 import type { RunProjectionScope } from './RunProjectionOutbox';
+
+export const XPOD_RUN_FINISHED_EVENT = 'xpod/run.finished';
+export const XPOD_RUN_CANCEL_REQUESTED_EVENT = 'xpod/run.cancel_requested';
+
+export type TerminalRunStatus = 'completed' | 'failed' | 'cancelled';
+
+export function isTerminalRunStatus(status: string): status is TerminalRunStatus {
+  return status === 'completed' || status === 'failed' || status === 'cancelled';
+}
+
+export interface RunFinishedEventData {
+  source?: string;
+  runId: string;
+  taskId?: string;
+  parentTaskId?: string;
+  parentRunId?: string;
+  threadId: string;
+  status: TerminalRunStatus;
+  agentId: string;
+  notifyAgentId?: string;
+  causalChain?: CausalChain;
+  outputSummary?: string;
+  error?: string;
+  workspace: WorkspaceRef;
+  authBindingId?: string;
+  webId?: string;
+  finishedAt: number;
+}
+
+export type RunFinishedCallback<TContext = StoreContext> = (
+  event: RunFinishedEventData,
+  context: TContext,
+) => void | Promise<void>;
+
+export type PiCustomToolDefinition = ToolDefinition<any, any>;
+
+export interface ResolveCustomToolsInput {
+  input: RunExecutionInput;
+  role: AgentRole;
+  permissionMode: string | undefined;
+}
+
+export type CustomToolsResolver = (
+  ctx: ResolveCustomToolsInput,
+) => PiCustomToolDefinition[] | Promise<PiCustomToolDefinition[]>;
 
 export type RunConversationMessage =
   | { role: 'user'; text: string; createdAt: number }
@@ -60,6 +109,15 @@ export interface RunExecutionInput {
   }>;
   runId: string;
   threadId: string;
+  /** Optional owning Task resource identifier when this Run belongs to a Task. */
+  taskId?: string;
+  /** Optional budget ceiling inherited by orchestration tools. */
+  budget?: {
+    maxRuns?: number;
+    maxTokens?: number;
+    maxDurationMs?: number;
+    maxCostUsd?: number;
+  };
   prompt: string;
   /**
    * Conversation context for drivers backed by the Run projection. A native
@@ -95,6 +153,15 @@ export interface RunExecutionInput {
    * access tokens must not be serialized into external queues.
    */
   context?: StoreContext;
+  /**
+   * Optional non-washable causal chain envelope propagated from parent tasks/runs.
+   */
+  causalChain?: CausalChain;
+  /**
+   * In-process custom Pi tool resolver override for this specific run.
+   * Never serialized into durable queue events or sandboxed child stdin.
+   */
+  resolveCustomTools?: CustomToolsResolver;
 }
 
 /**
@@ -106,6 +173,8 @@ export interface RunExecutionInput {
  */
 export interface RunExecutionBackend {
   start(input: RunExecutionInput): AsyncIterable<AgentRuntimeEvent>;
+  emitRunFinished?(event: RunFinishedEventData, context?: StoreContext): Promise<void>;
+  emitRunCancel?(runId: string): Promise<void>;
 }
 
 export interface RunEnqueueResult {

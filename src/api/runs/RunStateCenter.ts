@@ -33,6 +33,8 @@ import {
 } from './AgentRuntimeTypes';
 import type { AgentRuntimeEvent } from './AgentRuntimeTypes';
 import { InlineRunExecutionBackend } from './InlineRunExecutionBackend';
+import { readCausalChain } from './CausalChain';
+import type { SuperAgentBudgetLimits } from './SuperAgentTools';
 import type {
   RunContextRetriever,
   RunConversationMessage,
@@ -431,6 +433,8 @@ export class RunStateCenter<TContext = StoreContext> {
           signal: monitor?.signal,
           runId: run.id,
           threadId: this.extractThreadIdFromRef(threadRef),
+          ...(run.task ? { taskId: run.task } : {}),
+          ...(run.metadata?.budget ? { budget: run.metadata.budget as SuperAgentBudgetLimits } : {}),
           prompt: continuationPrompt,
           conversation,
           retrievedContext,
@@ -440,6 +444,7 @@ export class RunStateCenter<TContext = StoreContext> {
             itemId: updatedItem.id,
           },
           authBindingId: resolveRunAuthBindingId(run),
+          causalChain: readCausalChain(run.metadata?.causalChain),
           context: context as StoreContext,
         })
       ) {
@@ -526,6 +531,8 @@ export class RunStateCenter<TContext = StoreContext> {
         threadId: thread.id,
         userMessageId: userMessage.id,
         runtimeConfig: toPersistedAgentRuntimeConfig(runtimeConfig),
+        ...(runtimeConfig.agentConfig?.id ? { agentId: runtimeConfig.agentConfig.id } : {}),
+        ...(runtimeConfig.agentRole ? { agentRole: runtimeConfig.agentRole } : {}),
       },
       createdAt: now,
       updatedAt: now,
