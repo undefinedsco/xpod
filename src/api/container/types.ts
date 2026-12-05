@@ -47,6 +47,9 @@ import type { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBacken
 import type { InstalledAcpDevices, LocalAcpInstallation } from '../runs/InstalledAcpDevices';
 import type { ReplayTaskEvent } from '../runs/InstalledPiDevices';
 import type { InstalledTaskScheduleProvider, InstalledTaskDevices } from '../runs/InstalledTaskDevices';
+import type { PodAgentProfileResolver } from '../runs/AgentProfileResolver';
+import type { SuperAgentHost } from '../runs/SuperAgentHost';
+import type { StaleRunWatchdog } from '../runs/StaleRunWatchdog';
 import type { RunContextRetriever } from '../runs/RunExecutionBackend';
 import type { EmbeddedInngestRuntimeConfig } from '../runs/EmbeddedInngestService';
 import type { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
@@ -409,10 +412,13 @@ export interface ApiContainerCradle {
   runContextRetriever: RunContextRetriever<StoreContext> | undefined;
   rdfSearchIndexingService: RdfSearchIndexingService | undefined;
   rdfSearchReconciliationRepository: RdfSearchReconciliationRepository;
+  agentProfileResolver: PodAgentProfileResolver<StoreContext>;
+  superAgentHost: SuperAgentHost<StoreContext>;
   runExecutionBackend: InlineRunExecutionBackend;
   taskAuthBindingService: TaskAuthBindingService<StoreContext>;
   managedDeviceTaskStore?: PodChatKitStore;
   taskService: TaskService<StoreContext>;
+  staleRunWatchdog: StaleRunWatchdog<StoreContext>;
   managedDeviceTaskService?: TaskService<StoreContext>;
   inngestTaskScheduler: InngestTaskScheduler<StoreContext>;
   chatKitService: ChatKitService<StoreContext>;

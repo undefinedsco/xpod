@@ -9,7 +9,7 @@ import type { StoreContext } from '../chatkit/store';
 import { isLoopbackRemoteAddress, verifyGatewayAdminProxyHeaders } from '../../runtime/GatewayAdminProxyAuth';
 
 export interface InngestHandlerOptions {
-  backend: Pick<InlineRunExecutionBackend, 'getClient'>;
+  backend: Pick<InlineRunExecutionBackend, 'getClient'> & Partial<Pick<InlineRunExecutionBackend, 'runFinishedFunction'>>;
   taskScheduler?: InngestTaskScheduler<StoreContext>;
   indexFunctions?: readonly unknown[];
   runtimeConfig?: EmbeddedInngestRuntimeConfig;
@@ -22,11 +22,14 @@ export interface InngestHandlerOptions {
   gatewayAdminProxyAuthSecret?: string;
 }
 
-/** Inngest callbacks dispatch scheduled work and index jobs. Explicit Chat turns stream in the request. */
+/** Inngest callbacks dispatch scheduled work, run-finished callbacks and index jobs. Explicit Chat turns stream in the request. */
 export function collectInngestFunctions(
-  options: Pick<InngestHandlerOptions, 'taskScheduler' | 'indexFunctions'>,
+  options: Pick<InngestHandlerOptions, 'taskScheduler' | 'indexFunctions'> & {
+    backend?: Partial<Pick<InlineRunExecutionBackend, 'runFinishedFunction'>>;
+  },
 ): unknown[] {
   return [
+    ...(options.backend?.runFinishedFunction ? [options.backend.runFinishedFunction] : []),
     ...(options.taskScheduler?.getFunctions() ?? []),
     ...(options.indexFunctions ?? []),
   ];

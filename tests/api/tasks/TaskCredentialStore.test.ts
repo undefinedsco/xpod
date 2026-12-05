@@ -288,6 +288,62 @@ describe('TaskCredentialStore', () => {
     expect(await store.listForOwner(OWNER)).toMatchObject([{ status: 'revoked' }]);
   });
 
+  it('refuses to rotate revoked, expired, or pending grants so rotation cannot resurrect them', async () => {
+    const directory = await temporaryDirectory();
+    let now = new Date('2026-01-01T00:00:00Z');
+    const { store } = await storeAt(directory, { now: () => now });
+
+    const pending = await store.grant({
+      ownerWebId: OWNER,
+      issuer: ISSUER,
+      clientId: CLIENT_ID,
+      clientSecret: CLIENT_SECRET,
+      credentialRef: 'taskcred_pending_rot',
+    });
+    await expect(store.rotate(pending.credentialRef, {
+      clientId: 'new-client',
+      clientSecret: 'new-secret',
+      expectedVersion: 1,
+    })).rejects.toThrow(`${TASK_CREDENTIAL_NOT_ACTIVE}:pending`);
+
+    const active = await store.grant({
+      ownerWebId: OWNER,
+      issuer: ISSUER,
+      clientId: CLIENT_ID,
+      clientSecret: CLIENT_SECRET,
+      credentialRef: 'taskcred_revoked_rot',
+      status: 'active',
+    });
+    await store.revoke(active.credentialRef);
+    await expect(store.rotate(active.credentialRef, {
+      clientId: 'resurrected-client',
+      clientSecret: 'resurrected-secret',
+      expectedVersion: 1,
+    })).rejects.toThrow(`${TASK_CREDENTIAL_NOT_ACTIVE}:revoked`);
+    await expect(store.lease({ credentialRef: active.credentialRef, ownerWebId: OWNER }))
+      .rejects.toThrow(`${TASK_CREDENTIAL_NOT_ACTIVE}:revoked`);
+    expect((await store.listForOwner(OWNER)).find((g) => g.credentialRef === active.credentialRef))
+      .toMatchObject({ status: 'revoked', version: 1, clientId: CLIENT_ID });
+
+    const expiring = await store.grant({
+      ownerWebId: OWNER,
+      issuer: ISSUER,
+      clientId: CLIENT_ID,
+      clientSecret: CLIENT_SECRET,
+      credentialRef: 'taskcred_expired_rot',
+      status: 'active',
+      expiresAt: new Date('2026-01-02T00:00:00Z'),
+    });
+    now = new Date('2026-01-03T00:00:00Z');
+    await expect(store.rotate(expiring.credentialRef, {
+      clientId: 'resurrected-expired',
+      clientSecret: 'resurrected-secret',
+      expectedVersion: 1,
+    })).rejects.toThrow(`${TASK_CREDENTIAL_NOT_ACTIVE}:expired`);
+    expect((await store.listForOwner(OWNER)).find((g) => g.credentialRef === expiring.credentialRef))
+      .toMatchObject({ status: 'expired', version: 1 });
+  });
+
   it('expires a grant by itself once its deadline passed', async () => {
     const directory = await temporaryDirectory();
     let now = new Date('2026-01-01T00:00:00Z');

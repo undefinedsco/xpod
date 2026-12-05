@@ -21,7 +21,7 @@ console.log(`PACKAGE_ROOT = ${PACKAGE_ROOT}\n`);
 console.log('[只读资源 - PACKAGE_ROOT]');
 check('config/local.json', path.join(PACKAGE_ROOT, 'config/local.json'), true);
 check('static/app/', path.join(PACKAGE_ROOT, 'static/app'), true);
-check('static/dashboard/', path.join(PACKAGE_ROOT, 'static/dashboard'), true);
+check('static/settings/', path.join(PACKAGE_ROOT, 'static/settings'), true);
 check('package.json', path.join(PACKAGE_ROOT, 'package.json'), true);
 
 console.log('\n[dist 内部路径 - __dirname]');

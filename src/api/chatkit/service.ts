@@ -46,10 +46,16 @@ import {
   extractUserMessageText,
 } from './types';
 import { RunStateCenter, type RunStateEvent } from '../runs/RunStateCenter';
+import {
+  mergeAgentProfileIntoRuntimeConfig,
+  resolvePodAgentProfileForRun,
+  type PodAgentProfileResolver,
+} from '../runs/AgentProfileResolver';
 import type { RunContextRetriever, RunExecutionBackend } from '../runs/RunExecutionBackend';
 import {
   isRunnerType,
   type AcpRunnerType,
+  type AgentRole,
   type AgentRuntimeConfig,
   type RunnerProtocol,
   type RunnerType,
@@ -117,6 +123,8 @@ export interface ChatKitServiceOptions<TContext = StoreContext> {
   contextRetriever?: RunContextRetriever<TContext>;
   aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   requireAiConnectionsInvocationKeyIssuer?: boolean;
+  /** Optional Pod Agent Profile resolver (`/agents/<agentId>/AGENTS.md` + `.meta`). */
+  agentProfileResolver?: PodAgentProfileResolver<TContext>;
 }
 
 /**
@@ -154,6 +162,7 @@ export class ChatKitService<TContext = StoreContext> {
   private readonly runStateCenter: RunStateCenter<TContext>;
   private readonly aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   private readonly requireAiConnectionsInvocationKeyIssuer: boolean;
+  private readonly agentProfileResolver: PodAgentProfileResolver<TContext>;
 
   public constructor(options: ChatKitServiceOptions<TContext>) {
     this.store = options.store;
@@ -167,6 +176,8 @@ export class ChatKitService<TContext = StoreContext> {
     this.acpExecutors = options.acpExecutors ?? [];
     this.aiConnectionInvocationKeyIssuer = options.aiConnectionInvocationKeyIssuer;
     this.requireAiConnectionsInvocationKeyIssuer = options.requireAiConnectionsInvocationKeyIssuer ?? false;
+    this.agentProfileResolver = options.agentProfileResolver
+      ?? ((agentId, ctx) => resolvePodAgentProfileForRun(agentId, ctx as StoreContext | undefined));
     this.runStateCenter = new RunStateCenter({
       store: this.store,
       enableAgentRuntime: options.enableAgentRuntime ?? true,
@@ -701,8 +712,11 @@ export class ChatKitService<TContext = StoreContext> {
     const executionContext = configuredRuntime
       ? await this.withInvocationAiConnections(context)
       : context;
-    const runtimeConfig = configuredRuntime
+    const baseRuntimeConfig = configuredRuntime
       ? (this.runStateCenter.getAgentRuntimeConfig(thread, executionContext) ?? configuredRuntime)
+      : null;
+    const runtimeConfig = baseRuntimeConfig
+      ? await this.resolveRuntimeConfigWithAgentProfile(thread, baseRuntimeConfig, executionContext)
       : null;
     if (runtimeConfig) {
       for await (
@@ -824,6 +838,40 @@ export class ChatKitService<TContext = StoreContext> {
         // Don't throw - title generation failure shouldn't affect the response
       }
     }
+  }
+
+  private async resolveRuntimeConfigWithAgentProfile(
+    thread: ThreadMetadata,
+    runtimeConfig: AgentRuntimeConfig,
+    context: TContext,
+  ): Promise<AgentRuntimeConfig> {
+    const threadMeta = (thread.metadata ?? {}) as Record<string, unknown>;
+    const runtimeMeta = (threadMeta.runtime ?? {}) as Record<string, unknown>;
+    const agentId = [
+      threadMeta.agentId,
+      runtimeMeta.agentId,
+      runtimeConfig.agentConfig?.id,
+    ].find((candidate): candidate is string => typeof candidate === 'string' && candidate.trim().length > 0)?.trim();
+    const isCanonicalSuperAgent = agentId?.toLowerCase() === 'superagent';
+    const rawRole = runtimeConfig.agentRole ?? runtimeMeta.agentRole ?? threadMeta.agentRole;
+    const explicitRole: AgentRole | undefined = isCanonicalSuperAgent
+      ? 'superagent'
+      : (rawRole === 'superagent' || rawRole === 'worker' ? rawRole : undefined);
+
+    if (!agentId && !explicitRole) {
+      return runtimeConfig;
+    }
+
+    const profile = !runtimeConfig.agentConfig && agentId
+      ? await this.agentProfileResolver(agentId, context)
+      : null;
+
+    return mergeAgentProfileIntoRuntimeConfig({
+      runtimeConfig,
+      agentId,
+      profile,
+      explicitRole,
+    });
   }
 
   private async withInvocationAiConnections(context: TContext): Promise<TContext> {

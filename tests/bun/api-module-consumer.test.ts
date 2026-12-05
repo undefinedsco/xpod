@@ -19,8 +19,8 @@ test('health and static probes require exact installed bytes', () => {
   python(`
 base=pathlib.Path('.test-data/api-probe-tests');base.mkdir(parents=True,exist_ok=True)
 with tempfile.TemporaryDirectory(dir=base) as temp:
- root=pathlib.Path(temp);assets=root/'static';(assets/'dashboard').mkdir(parents=True);(assets/'settings').mkdir()
- (assets/'dashboard/dashboard.html').write_bytes(b'dashboard');(assets/'settings/settings.html').write_bytes(b'settings')
+ root=pathlib.Path(temp);assets=root/'static';(assets/'settings').mkdir(parents=True)
+ (assets/'settings/dashboard.html').write_bytes(b'dashboard');(assets/'settings/settings.html').write_bytes(b'settings')
  class Handler(http.server.BaseHTTPRequestHandler):
   def log_message(self,*args):pass
   def do_GET(self):

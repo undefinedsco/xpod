@@ -10,7 +10,7 @@ import { getLoggerFor } from 'global-logger-factory';
 import type { WorkspaceRef } from '../workspace/types';
 import { GitWorktreeService } from '../chatkit/runtime/GitWorktreeService';
 import { SandboxFactory } from '../../terminal/sandbox';
-import { requireAiConnectionsRuntimeConfig, sanitizeRuntimeEnv } from '../../runtime/safe-env';
+import { buildSandboxedWorkerEnv, requireAiConnectionsRuntimeConfig } from '../../runtime/safe-env';
 import { PACKAGE_ROOT } from '../../runtime/package-root';
 import { LocalSolidFS } from '../../solidfs/LocalSolidFS';
 import { PodSolidFsHydrator } from '../../solidfs/PodSolidFsHydrator';
@@ -18,10 +18,17 @@ import { PodSolidFsSyncer } from '../../solidfs/PodSolidFsSyncer';
 import { WorkspaceJournaledSolidFsSyncer } from '../../solidfs/SolidFsSyncJournal';
 import { SolidFsNotFoundError, type MaterializedWorkspace, type SolidFS, type SolidFsProjection } from '../../solidfs/types';
 import type {
+  AgentRole,
   AgentRuntimeConfig,
   AgentRuntimeEvent,
 } from './AgentRuntimeTypes';
-import type { RunExecutionBackend, RunExecutionInput } from './RunExecutionBackend';
+import type {
+  CustomToolsResolver,
+  PiCustomToolDefinition,
+  RunExecutionBackend,
+  RunExecutionInput,
+} from './RunExecutionBackend';
+import { SUPERAGENT_ORCHESTRATION_TOOL_NAMES } from './SuperAgentTools';
 import { XPOD_VERSION } from '../../runtime/version';
 
 type PiSdk = typeof import('@earendil-works/pi-coding-agent');
@@ -87,6 +94,8 @@ export interface PiAgentRuntimeDriverOptions {
   podWorkspaceMapping?: { baseUrl: string; rootFilePath: string };
   /** Shared authenticated Pod access; hydration and sync remain in the host process. */
   podAccess?: PodAccessFetchProvider;
+  /** Optional authoritative Pod base URL resolver for injecting XPOD_POD_URL into sandboxed agents. */
+  podBaseUrlResolver?: (webId: string) => Promise<string | undefined>;
   /**
    * local: run pi's full Agent Loop in the API process.
    * cloud: run the entire pi Agent Loop in a sandboxed worker process.
@@ -97,6 +106,16 @@ export interface PiAgentRuntimeDriverOptions {
    * process if sandbox-exec/bubblewrap is unavailable.
    */
   requireSandbox?: boolean;
+  /**
+   * When true, SuperAgent runs without host-bound customTools automatically execute
+   * inside a read-only OS sandbox (whenever the host provides one), even in local mode.
+   */
+  sandboxSuperAgent?: boolean;
+  /**
+   * Internal flag passed to sandboxed child workers running under `readOnlyWorkdir: true`:
+   * permits `bash` alongside read-only tools for SuperAgent while keeping `write`/`edit` stripped.
+   */
+  sandboxedReadOnlyBash?: boolean;
   workerPath?: string;
   sandboxedLoopRunner?: (input: RunExecutionInput, workdir: string) => AsyncIterable<AgentRuntimeEvent>;
   sessionRootDir?: string;
@@ -110,6 +129,18 @@ export interface PiAgentRuntimeDriverOptions {
   solidfs?: SolidFS;
   solidfsProjection?: SolidFsProjection;
   solidfsJournalRootDir?: string;
+  /**
+   * Optional role-aware resolver for host-bound Pi custom tools (for example
+   * SuperAgent orchestration tools). Defaults to returning `[]`.
+   *
+   * Execution boundary with `agentLoopIsolation: 'sandboxed-process'`:
+   * - Runs resolving `[]` (all normal Workers) stay inside the OS sandbox.
+   * - Runs resolving host-bound customTools may execute in-process on the
+   *   trusted host ONLY when effective `permissionMode === 'plan'` (strictly
+   *   read-only base tools, no write/edit/bash). Non-plan runs with host-bound
+   *   customTools fail closed under `sandboxed-process`.
+   */
+  resolveCustomTools?: CustomToolsResolver;
 }
 
 type WarmRuntime = {
@@ -129,6 +160,13 @@ type WarmRuntime = {
   tools: PiTool[];
 };
 
+export interface XpodCliShim {
+  binDir: string;
+  shimPath: string;
+  execPath: string;
+  cliEntry?: string;
+}
+
 /**
  * Request-scoped adapter around pi's AgentSession primitives.
  *
@@ -139,6 +177,7 @@ type WarmRuntime = {
  */
 export class PiAgentRuntimeDriver implements RunExecutionBackend {
   private static sdkPromise?: Promise<PiSdk>;
+  private static cachedCliShims = new Map<string, XpodCliShim>();
 
   private readonly logger = getLoggerFor(this);
 
@@ -177,27 +216,70 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
         aiConnection: { ...connection, baseUrl: binding.baseUrl },
       } };
     }
-    if (this.options.agentLoopIsolation === 'sandboxed-process') {
+    let customTools: PiCustomToolDefinition[];
+    try {
+      customTools = await this.resolveRunCustomTools(input);
+    } catch (error) {
+      yield { type: 'error', message: this.formatError(error) };
+      return;
+    }
+
+    const role = this.resolveAgentRole(input.config);
+    const runSuperAgentInSandbox = this.options.sandboxSuperAgent === true
+      && role === 'superagent'
+      && customTools.length === 0
+      && (Boolean(this.options.sandboxedLoopRunner) || SandboxFactory.isAvailable());
+
+    if (this.options.agentLoopIsolation === 'sandboxed-process' || runSuperAgentInSandbox) {
+      const isReadOnlyPlan = this.resolveEffectivePermissionMode(input.config) === 'plan';
+      if (customTools.length > 0) {
+        if (!isReadOnlyPlan) {
+          yield {
+            type: 'error',
+            message: 'Host-bound customTools require permissionMode="plan" when sandboxed-process isolation is enabled',
+          };
+          return;
+        }
+        // Strictly read-only plan runs with explicit host-bound customTools execute in-process
+        // on the trusted host while write/edit/bash remain physically absent.
+        yield* this.startInProcess(input, customTools);
+        return;
+      }
+
       let workspace: MaterializedWorkspace | undefined;
       let completed = false;
+      let pausedForApproval = false;
       try {
         workspace = await this.prepareWorkspace(input);
         if (input.signal?.aborted) return;
+        const resolvedPodUrl = await this.resolveAuthoritativePodUrl(input);
         const runner = this.options.sandboxedLoopRunner
-          ?? ((runInput, runWorkdir) => this.startSandboxedAgentLoop(runInput, runWorkdir));
+          ?? ((runInput, runWorkdir) => this.startSandboxedAgentLoop(runInput, runWorkdir, resolvedPodUrl));
         for await (const event of runner(input, workspace.cwd)) {
           if (event.type === 'tool_call' && event.approval) {
-            await workspace.commit();
-            completed = true;
+            // Never commit unapproved workspace changes before human approval completes.
+            pausedForApproval = true;
+            yield event;
+            return;
           }
           yield event;
           if (event.type === 'error') {
             return;
           }
         }
-        if (input.signal?.aborted) return;
-        if (!completed) await workspace.commit();
-        completed = true;
+        if (input.signal?.aborted || pausedForApproval) return;
+        if (!completed) {
+          if (isReadOnlyPlan) {
+            // Read-only plan runs (including SuperAgent) must never commit stale snapshots
+            // over concurrent Worker changes; dispose the temporary projection instead.
+            await workspace.rollback().catch((error) => {
+              this.logWorkspaceRollbackError(error);
+            });
+          } else {
+            await workspace.commit();
+          }
+          completed = true;
+        }
       } catch (error) {
         yield this.startupErrorToEvent(error);
       } finally {
@@ -210,10 +292,13 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       return;
     }
 
-    yield* this.startInProcess(input);
+    yield* this.startInProcess(input, customTools);
   }
 
-  private async *startInProcess(input: RunExecutionInput): AsyncIterable<AgentRuntimeEvent> {
+  private async *startInProcess(
+    input: RunExecutionInput,
+    customTools: PiCustomToolDefinition[] = [],
+  ): AsyncIterable<AgentRuntimeEvent> {
     const queue = new AsyncPushQueue<AgentRuntimeEvent>();
     let session: Awaited<ReturnType<PiSdk['createAgentSession']>>['session'] | undefined;
     let workspace: MaterializedWorkspace | undefined;
@@ -282,9 +367,8 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
             const parsed = new URL(uri);
             if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error('Approval requires absolute Pod and policy URIs');
           }
-          // Keep work already performed before asking; the requested action itself is untouched.
-          await workspace!.commit();
-          completed = true;
+          // Never commit workspace changes while pausing for owner approval; unapproved
+          // edits must be rolled back until the owner explicitly approves and resumes.
           pausedForApproval = true;
           settleLifecycle?.();
           const paused = new Promise<never>((_resolve, reject) => {
@@ -308,10 +392,18 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
           'x-opencode-session': sessionHeader,
         } },
         thinkingLevel: runtime.thinkingLevel,
-        // 1.6 takes a name allowlist that also filters custom tools; the executable tools
+        // 1.6+ takes a name allowlist that also filters custom tools; the executable tools
         // (including SolidFS-backed overrides of the built-ins) are registered as custom tools.
-        tools: [ ...runtime.tools.map((tool) => tool.name), 'request_approval' ],
-        customTools: [ ...runtime.tools.map((tool) => this.toPiToolDefinition(tool)), approvalTool ],
+        tools: [
+          ...runtime.tools.map((tool) => tool.name),
+          'request_approval',
+          ...customTools.map((tool) => tool.name),
+        ],
+        customTools: [
+          ...runtime.tools.map((tool) => this.toPiToolDefinition(tool)),
+          approvalTool,
+          ...customTools,
+        ],
       });
       session = result.session;
       const originalStreamFn = session.agent.streamFunction.bind(session.agent);
@@ -386,8 +478,15 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
         }
         yield event;
       }
-      if (!completed && !failed && !input.signal?.aborted) {
-        await workspace.commit();
+      if (!completed && !failed && !pausedForApproval && !input.signal?.aborted) {
+        const isReadOnlyPlan = this.resolveEffectivePermissionMode(input.config) === 'plan';
+        if (isReadOnlyPlan) {
+          await workspace.rollback().catch((error) => {
+            this.logWorkspaceRollbackError(error);
+          });
+        } else {
+          await workspace.commit();
+        }
         completed = true;
       }
     } catch (error) {
@@ -410,7 +509,11 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     }
   }
 
-  private startSandboxedAgentLoop(input: RunExecutionInput, workdir: string): AsyncIterable<AgentRuntimeEvent> {
+  private startSandboxedAgentLoop(
+    input: RunExecutionInput,
+    workdir: string,
+    resolvedPodUrl?: string,
+  ): AsyncIterable<AgentRuntimeEvent> {
     const queue = new AsyncPushQueue<AgentRuntimeEvent>();
     const requireSandbox = this.options.requireSandbox ?? true;
 
@@ -420,13 +523,20 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       return queue.iterate();
     }
 
+    const role = this.resolveAgentRole(input.config);
+    const isSuperAgent = role === 'superagent';
+    const isReadOnlyPlan = this.resolveEffectivePermissionMode(input.config) === 'plan';
+    const cliShim = this.ensureXpodCliShim();
+
     const child = SandboxFactory.launch({
       workdir,
       command: process.execPath,
       args: [this.resolveWorkerPath()],
-      env: this.workerEnv(),
+      env: this.workerEnv(input, role, cliShim?.binDir, resolvedPodUrl),
       isolateNetwork: false,
-      readonlyPaths: this.workerReadonlyPaths(),
+      readonlyPaths: this.workerReadonlyPaths(cliShim),
+      ...(isReadOnlyPlan ? { readOnlyWorkdir: true } : {}),
+      ...(isSuperAgent ? { denyReadPaths: this.superAgentDenyReadPaths(workdir) } : {}),
     });
 
     if (requireSandbox && !child.sandboxed) {
@@ -451,7 +561,11 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     const onAbort = () => { child.process.kill(); };
     input.signal?.addEventListener('abort', onAbort, { once: true });
     if (input.signal?.aborted) onAbort();
-    const { signal: _signal, ...serializableInput } = input;
+    const {
+      signal: _signal,
+      resolveCustomTools: _resolveCustomTools,
+      ...serializableInput
+    } = input;
     child.process.stdin?.end(JSON.stringify({
       // The host already prepared this workspace and owns all Pod writes. The worker
       // receives only its isolated file view, never the restored Pod credential context.
@@ -462,11 +576,17 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
         persistPiSessions: this.options.persistPiSessions === true,
         sessionRootDir: this.options.sessionRootDir,
         gatewayTransport: this.options.gatewayTransport,
+        ...(isSuperAgent && child.sandboxed ? { sandboxedReadOnlyBash: true } : {}),
       },
     }));
 
     const rl = createInterface({ input: child.process.stdout! });
     rl.on('line', (line) => {
+      if (line.startsWith(PI_AGENT_WORKER_LOG_PREFIX)) {
+        const logPayload = line.slice(PI_AGENT_WORKER_LOG_PREFIX.length);
+        this.logger.info(`[SandboxedAgentTool] ${logPayload}`);
+        return;
+      }
       if (!line.startsWith(PI_AGENT_WORKER_EVENT_PREFIX)) {
         return;
       }
@@ -535,6 +655,19 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
 
     // pi emits tool_execution_start for its own read/bash/edit/write tools.
     // Those are internal runtime activity, not client-side tool requests.
+    if (event.type === 'tool_execution_start') {
+      const toolName = typeof (event as { toolName?: unknown }).toolName === 'string'
+        ? (event as { toolName: string }).toolName
+        : 'unknown';
+      const args = (event as { args?: Record<string, unknown> }).args;
+      const summary = summarizeRedactedToolArgs(toolName, args);
+      const record = JSON.stringify({ toolName, ...(summary ? { summary } : {}) });
+      if (process.env.XPOD_AGENT_LOOP_WORKER === '1') {
+        process.stdout.write(`${PI_AGENT_WORKER_LOG_PREFIX}${record}\n`);
+      } else {
+        this.logger.info(`[AgentTool] ${record}`);
+      }
+    }
   }
 
   private resolvePiConfig(config: AgentRuntimeConfig): {
@@ -547,7 +680,9 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     const connection = requireAiConnectionsRuntimeConfig({
       baseUrl: config.aiConnection?.baseUrl,
       apiKey: config.aiConnection?.apiKey,
-      model: config.aiConnection?.model ?? config.agentConfig?.model ?? 'linx',
+      model: (config.agentConfig?.model?.trim() || undefined)
+        ?? (config.aiConnection?.model?.trim() || undefined)
+        ?? 'linx',
     }, 'pi Agent Runtime');
     const provider = 'xpod';
     const api = this.resolveApiForBaseUrl(connection.baseUrl);
@@ -600,17 +735,94 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       : 'off';
   }
 
+  private resolveAgentRole(config: AgentRuntimeConfig): AgentRole {
+    if (config.agentRole === 'superagent') {
+      return 'superagent';
+    }
+    if (config.agentRole === 'worker') {
+      return 'worker';
+    }
+    if (config.agentConfig?.id?.trim().toLowerCase() === 'superagent') {
+      return 'superagent';
+    }
+    return 'worker';
+  }
+
+  private resolveEffectivePermissionMode(config: AgentRuntimeConfig): string | undefined {
+    if (this.resolveAgentRole(config) === 'superagent') {
+      return 'plan';
+    }
+    return config.agentConfig?.permissionMode;
+  }
+
+  private async resolveRunCustomTools(input: RunExecutionInput): Promise<PiCustomToolDefinition[]> {
+    const resolver = input.resolveCustomTools ?? this.options.resolveCustomTools;
+    if (!resolver) {
+      return [];
+    }
+    const role = this.resolveAgentRole(input.config);
+    const permissionMode = this.resolveEffectivePermissionMode(input.config);
+    const resolved = await resolver({ input, role, permissionMode });
+    if (!Array.isArray(resolved) || resolved.length === 0) {
+      return [];
+    }
+
+    const seen = new Set<string>(['request_approval']);
+    const tools: PiCustomToolDefinition[] = [];
+    for (const tool of resolved) {
+      if (!tool || typeof tool.name !== 'string') {
+        continue;
+      }
+      const normalizedName = tool.name.trim().toLowerCase();
+      if (!normalizedName || seen.has(normalizedName)) {
+        continue;
+      }
+      if (role !== 'superagent' && SUPERAGENT_ORCHESTRATION_TOOL_NAMES.has(normalizedName)) {
+        continue;
+      }
+      seen.add(normalizedName);
+      tools.push(tool);
+    }
+    return tools;
+  }
+
   private resolveTools(pi: PiSdk, workspace: MaterializedWorkspace, config: AgentRuntimeConfig): PiTool[] {
-    const workdir = workspace.cwd;
-    const permissionMode = config.agentConfig?.permissionMode;
+    const role = this.resolveAgentRole(config);
+    const permissionMode = this.resolveEffectivePermissionMode(config);
+    const allowSandboxedSuperAgentBash = role === 'superagent' && this.options.sandboxedReadOnlyBash === true;
     const allowed = new Set(config.agentConfig?.allowedTools?.map((tool) => tool.toLowerCase()) ?? []);
     const disallowed = new Set(config.agentConfig?.disallowedTools?.map((tool) => tool.toLowerCase()) ?? []);
-    const baseTools = permissionMode === 'plan' || allowed.size > 0
-      ? this.createSolidFsReadOnlyTools(pi, workspace)
-      : this.createSolidFsCodingTools(pi, workspace);
+    let baseTools: PiTool[];
+    if (permissionMode === 'plan') {
+      baseTools = this.createSolidFsReadOnlyTools(pi, workspace);
+      if (allowSandboxedSuperAgentBash && !baseTools.some((tool) => tool.name.toLowerCase() === 'bash')) {
+        baseTools = [...baseTools, pi.createBashTool(workspace.cwd) as PiTool];
+      }
+    } else if (allowed.size > 0) {
+      const merged = new Map<string, PiTool>();
+      for (const tool of this.createSolidFsCodingTools(pi, workspace)) {
+        merged.set(tool.name.toLowerCase(), tool);
+      }
+      for (const tool of this.createSolidFsReadOnlyTools(pi, workspace)) {
+        const key = tool.name.toLowerCase();
+        if (!merged.has(key)) {
+          merged.set(key, tool);
+        }
+      }
+      baseTools = Array.from(merged.values());
+    } else {
+      baseTools = this.createSolidFsCodingTools(pi, workspace);
+    }
+
+    const forbiddenTools = allowSandboxedSuperAgentBash
+      ? SUPERAGENT_SANDBOX_FORBIDDEN_TOOLS
+      : PLAN_MODE_FORBIDDEN_TOOLS;
 
     return baseTools.filter((tool) => {
       const name = tool.name.toLowerCase();
+      if ((role === 'superagent' || permissionMode === 'plan') && forbiddenTools.has(name)) {
+        return false;
+      }
       if (disallowed.has(name)) {
         return false;
       }
@@ -668,7 +880,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       agentDir: this.resolveAgentDir(workdir),
       settingsManager,
       systemPrompt: config.agentConfig?.systemPrompt,
-      appendSystemPrompt: config.agentConfig?.skillsContent ? [ config.agentConfig.skillsContent ] : undefined,
+      appendSystemPrompt: this.buildAppendSystemPrompt(config),
       noExtensions: true,
       noSkills: true,
       noPromptTemplates: true,
@@ -735,32 +947,41 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
   private createSolidFsWriteOperations(workspace: MaterializedWorkspace): PiWriteOperations {
     return {
       writeFile: async (absolutePath, content) => fs.promises.writeFile(await this.ensureSolidFsWritablePath(workspace, absolutePath), content, 'utf8'),
-      mkdir: (dir) => fs.promises.mkdir(dir, { recursive: true }).then(() => undefined),
+      mkdir: async (dir) => {
+        const safeDir = this.assertWithinWorkspaceRoot(workspace, dir);
+        await fs.promises.mkdir(safeDir, { recursive: true });
+      },
     };
   }
 
+  private assertWithinWorkspaceRoot(workspace: MaterializedWorkspace, targetPath: string): string {
+    const root = path.resolve(workspace.cwd);
+    const resolved = path.resolve(root, targetPath);
+    if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) {
+      throw new Error(`SolidFS path escapes workspace root: ${targetPath}`);
+    }
+    return resolved;
+  }
+
   private async ensureSolidFsWritablePath(workspace: MaterializedWorkspace, absolutePath: string): Promise<string> {
+    const resolved = this.assertWithinWorkspaceRoot(workspace, absolutePath);
     try {
-      return await this.ensureSolidFsPath(workspace, absolutePath);
+      return await this.ensureSolidFsPath(workspace, resolved);
     } catch (error) {
       if (error instanceof SolidFsNotFoundError) {
-        return path.resolve(absolutePath);
+        return resolved;
       }
       throw error;
     }
   }
 
   private async ensureSolidFsPath(workspace: MaterializedWorkspace, absolutePath: string): Promise<string> {
+    const resolved = this.assertWithinWorkspaceRoot(workspace, absolutePath);
     if (!this.canHydrateWorkspace(workspace)) {
-      return absolutePath;
+      return resolved;
     }
 
-    const resolved = path.resolve(absolutePath);
     const root = path.resolve(workspace.cwd);
-    if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) {
-      return absolutePath;
-    }
-
     try {
       await fs.promises.access(resolved, fs.constants.F_OK);
       return resolved;
@@ -805,15 +1026,19 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     return JSON.stringify({
       workdir,
       baseUrl: connection?.baseUrl ?? '',
-      model: connection?.model ?? agent?.model ?? 'linx',
+      model: (agent?.model?.trim() || undefined)
+        ?? (connection?.model?.trim() || undefined)
+        ?? 'linx',
       apiKeyHash: this.hashSecret(connection?.apiKey),
       systemPrompt: agent?.systemPrompt ?? '',
       skillsContent: agent?.skillsContent ?? '',
-      permissionMode: agent?.permissionMode ?? '',
+      agentRole: this.resolveAgentRole(config),
+      permissionMode: this.resolveEffectivePermissionMode(config) ?? '',
       allowedTools: agent?.allowedTools ?? [],
       disallowedTools: agent?.disallowedTools ?? [],
       persistPiSessions: this.options.persistPiSessions === true,
       agentLoopIsolation: this.options.agentLoopIsolation ?? 'in-process',
+      sandboxedReadOnlyBash: this.options.sandboxedReadOnlyBash === true,
       thinkingLevel: this.resolveThinkingLevel(config),
     });
   }
@@ -925,9 +1150,19 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       },
       workspace: input.config.workspace,
       sourcePath: source.sourcePath,
-      projection: this.options.solidfsProjection ?? 'direct',
+      projection: this.defaultSolidFsProjection(input.config.workspace),
       context: input.context,
     });
+  }
+
+  private defaultSolidFsProjection(workspace: WorkspaceRef): SolidFsProjection {
+    if (this.options.solidfsProjection) {
+      return this.options.solidfsProjection;
+    }
+    if (this.options.agentLoopIsolation === 'sandboxed-process' && /^https?:\/\//u.test(workspace)) {
+      return 'copy';
+    }
+    return 'direct';
   }
 
   private async resolveWorkspaceSource(
@@ -1110,7 +1345,65 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     return path.join(__dirname, `PiAgentRuntimeWorker${path.extname(__filename)}`);
   }
 
-  private workerReadonlyPaths(): string[] {
+  private ensureXpodCliShim(): XpodCliShim | undefined {
+    const resolved = resolveXpodCliShimTarget(this.resolveWorkerPath());
+    if (!resolved) {
+      return undefined;
+    }
+    const script = [
+      '#!/bin/sh',
+      `exec ${[resolved.execPath, ...resolved.execArgs].map(quotePosixShellArg).join(' ')} "$@"`,
+      '',
+    ].join('\n');
+    const cacheKey = script;
+    const cached = PiAgentRuntimeDriver.cachedCliShims.get(cacheKey);
+    if (cached && isValidCliShimFile(cached.shimPath, script)) {
+      return cached;
+    }
+
+    const hash = crypto.createHash('sha256').update(script).digest('hex').slice(0, 16);
+    const binDir = path.join(os.tmpdir(), `xpod-cli-shim-${hash}`);
+    const shimPath = path.join(binDir, 'xpod');
+
+    fs.mkdirSync(binDir, { recursive: true, mode: 0o755 });
+    const dirStat = fs.lstatSync(binDir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+      throw new Error(`Refusing to write xpod CLI shim into non-directory path: ${binDir}`);
+    }
+    if (typeof process.getuid === 'function' && dirStat.uid !== process.getuid()) {
+      throw new Error(`Refusing to use xpod CLI shim directory not owned by current user: ${binDir}`);
+    }
+    if ((dirStat.mode & 0o022) !== 0) {
+      throw new Error(`Refusing to use group/world-writable xpod CLI shim directory: ${binDir}`);
+    }
+
+    if (!isValidCliShimFile(shimPath, script)) {
+      const tempPath = path.join(binDir, `.xpod.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+      try {
+        fs.writeFileSync(tempPath, script, { encoding: 'utf8', mode: 0o755, flag: 'wx' });
+        fs.chmodSync(tempPath, 0o755);
+        fs.renameSync(tempPath, shimPath);
+      } catch (error) {
+        try {
+          fs.rmSync(tempPath, { force: true });
+        } catch {
+          // Best-effort cleanup of temp shim file.
+        }
+        throw error;
+      }
+    }
+
+    const shim: XpodCliShim = {
+      binDir,
+      shimPath,
+      execPath: resolved.execPath,
+      ...(resolved.cliEntry ? { cliEntry: resolved.cliEntry } : {}),
+    };
+    PiAgentRuntimeDriver.cachedCliShims.set(cacheKey, shim);
+    return shim;
+  }
+
+  private workerReadonlyPaths(cliShim?: XpodCliShim): string[] {
     const paths = [
       path.join(PACKAGE_ROOT, path.extname(this.resolveWorkerPath()) === '.ts' ? 'src' : 'dist'),
       path.join(PACKAGE_ROOT, 'node_modules'),
@@ -1126,12 +1419,117 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       }
     }
     if (this.options.gatewayTransport?.socketPath) paths.push(this.options.gatewayTransport.socketPath);
+    if (cliShim) {
+      if (!paths.includes(cliShim.binDir)) {
+        paths.push(cliShim.binDir);
+      }
+      if (cliShim.cliEntry) {
+        const srcRoot = path.join(PACKAGE_ROOT, 'src');
+        const distRoot = path.join(PACKAGE_ROOT, 'dist');
+        const cliRoot = cliShim.cliEntry.startsWith(`${srcRoot}${path.sep}`)
+          ? srcRoot
+          : cliShim.cliEntry.startsWith(`${distRoot}${path.sep}`)
+            ? distRoot
+            : cliShim.cliEntry;
+        if (!paths.includes(cliRoot)) {
+          paths.push(cliRoot);
+        }
+      }
+      if (cliShim.execPath && !isStandardSystemBinaryPath(cliShim.execPath) && !paths.includes(cliShim.execPath)) {
+        paths.push(cliShim.execPath);
+      }
+    }
     return paths;
   }
 
-  private workerEnv(): Record<string, string> {
-    const env = sanitizeRuntimeEnv(process.env);
-    env.XPOD_AGENT_LOOP_WORKER = '1';
+  private superAgentDenyReadPaths(workdir: string): string[] {
+    const home = os.homedir();
+    if (!home) {
+      return [];
+    }
+    const candidates = [
+      path.join(home, '.ssh'),
+      path.join(home, '.config', 'opencode-go'),
+      path.join(home, '.config', 'xpod'),
+      path.join(home, '.solid'),
+      path.join(home, '.aws'),
+      path.join(home, 'Library', 'Application Support', 'Xpod'),
+    ];
+    const resolvedWorkdir = path.resolve(workdir);
+    return candidates.filter((candidate) => {
+      const resolvedCandidate = path.resolve(candidate);
+      return resolvedWorkdir !== resolvedCandidate
+        && !resolvedWorkdir.startsWith(`${resolvedCandidate}${path.sep}`)
+        && !resolvedCandidate.startsWith(`${resolvedWorkdir}${path.sep}`);
+    });
+  }
+
+  private buildAppendSystemPrompt(config: AgentRuntimeConfig): string[] | undefined {
+    const parts: string[] = [];
+    if (config.agentConfig?.skillsContent?.trim()) {
+      parts.push(config.agentConfig.skillsContent.trim());
+    }
+    if (this.resolveAgentRole(config) === 'superagent' && this.options.sandboxedReadOnlyBash === true) {
+      parts.push([
+        'Xpod SuperAgent CLI Tools (all operations target standard Solid Pod URLs using $XPOD_POD_URL and $XPOD_INVOCATION_TOKEN):',
+        '- Discover Pod schema & custom RDF tables: `xpod rdf sparql --schema [--scope <dir/>]`',
+        '- Run read-only SPARQL queries: `xpod rdf sparql --scope <dir/> \'<SELECT/ASK query>\'`',
+        '- Dispatch a worker task: `xpod task dispatch --instruction \'...\' --target-agent <id> [--title \'...\'] [--owned-path <path>] [--depends-on <taskId>] [--supersedes <taskId>]`',
+        '- Cancel a task run: `xpod task cancel <taskId> --reason \'...\' [--superseded-by <taskId>]`',
+        '- Submit a structured review report: `xpod report submit --task <taskId> --verdict <approved|rejected|change_requested> --summary \'...\' [--run <runId>] [--evidence <iri>] [--finding \'...\'] [--next-action <action>]`',
+      ].join('\n'));
+    }
+    return parts.length > 0 ? parts : undefined;
+  }
+
+  private async resolveAuthoritativePodUrl(input: RunExecutionInput): Promise<string | undefined> {
+    const fromContext = extractAuthoritativePodUrlFromContext(input.context);
+    if (fromContext) {
+      return fromContext;
+    }
+    if (this.options.podBaseUrlResolver) {
+      const webId = extractWebIdFromContext(input.context);
+      if (webId) {
+        try {
+          const resolved = normalizeHttpPodUrl(await this.options.podBaseUrlResolver(webId));
+          if (resolved) {
+            return resolved;
+          }
+        } catch {
+          // Best-effort lookup; never fabricate a Pod URL by string concatenation.
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private workerEnv(
+    input?: RunExecutionInput,
+    role?: AgentRole,
+    cliBinDir?: string,
+    resolvedPodUrl?: string,
+  ): Record<string, string> {
+    const authoritativePodUrl = normalizeHttpPodUrl(resolvedPodUrl)
+      ?? extractAuthoritativePodUrlFromContext(input?.context);
+    const envSource: Record<string, string | undefined> = {
+      ...process.env,
+      XPOD_POD_URL: role === 'superagent' ? authoritativePodUrl : undefined,
+    };
+    const env = buildSandboxedWorkerEnv(envSource);
+    if (cliBinDir) {
+      const currentParts = (env.PATH ?? '').split(path.delimiter).filter(Boolean);
+      env.PATH = [cliBinDir, ...currentParts.filter((entry) => entry !== cliBinDir)].join(path.delimiter);
+    }
+    if (role === 'superagent' && input) {
+      const gatewayUrl = deriveGatewayOriginBaseUrl(input.config.aiConnection?.baseUrl);
+      if (gatewayUrl) {
+        env.XPOD_GATEWAY_URL = gatewayUrl;
+      }
+      const apiKey = input.config.aiConnection?.apiKey?.trim();
+      if (apiKey && apiKey.startsWith('xpod_inv_v1.')) {
+        env.XPOD_INVOCATION_TOKEN = apiKey;
+      }
+    }
     return env;
   }
 
@@ -1305,6 +1703,200 @@ type PiCredential =
   | { type: 'oauth'; refresh: string; access: string; expires: number };
 
 export const PI_AGENT_WORKER_EVENT_PREFIX = 'XPOD_AGENT_EVENT ';
+export const PI_AGENT_WORKER_LOG_PREFIX = 'XPOD_AGENT_LOG ';
+const PLAN_MODE_FORBIDDEN_TOOLS = new Set(['write', 'edit', 'bash']);
+const SUPERAGENT_SANDBOX_FORBIDDEN_TOOLS = new Set(['write', 'edit']);
+
+function redactSensitiveToolText(raw: string): string {
+  return raw
+    .replace(/\bxpod_inv_v1\.[A-Za-z0-9._-]+\b/gu, '[REDACTED_INV_TOKEN]')
+    .replace(/\bsk-[A-Za-z0-9._+/=-]{8,}\b/gu, '[REDACTED_API_KEY]')
+    .replace(/(Bearer\s+)(?!\$)[A-Za-z0-9._+/=-]{8,}/giu, '$1[REDACTED_BEARER]')
+    .slice(0, 1500);
+}
+
+function summarizeRedactedToolArgs(toolName: string, args: Record<string, unknown> | undefined): string | undefined {
+  if (!args || typeof args !== 'object') {
+    return undefined;
+  }
+  if (toolName === 'bash' && typeof args.command === 'string') {
+    return redactSensitiveToolText(args.command);
+  }
+  if ((toolName === 'read' || toolName === 'ls' || toolName === 'find' || toolName === 'grep') && typeof args.path === 'string') {
+    return redactSensitiveToolText(args.path);
+  }
+  return undefined;
+}
+
+function quotePosixShellArg(value: string): string {
+  if (/[\0\r\n]/u.test(value)) {
+    throw new Error(`Unsafe shell path containing control characters: ${JSON.stringify(value)}`);
+  }
+  return `'${value.replace(/'/gu, "'\\''")}'`;
+}
+
+function isStandardSystemBinaryPath(targetPath: string): boolean {
+  const resolved = path.resolve(targetPath);
+  return ['/usr/', '/bin/', '/sbin/', '/lib/', '/lib64/'].some((prefix) => resolved.startsWith(prefix));
+}
+
+function findExecutableOnPath(binaryName: string): string | undefined {
+  const pathEnv = process.env.PATH ?? '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    const trimmed = dir.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const candidate = path.join(trimmed, binaryName);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // Try next PATH entry.
+    }
+  }
+  return undefined;
+}
+
+function resolveXpodCliShimTarget(
+  workerPath: string,
+): { execPath: string; execArgs: string[]; cliEntry?: string } | undefined {
+  const isSingleBinary = process.env.XPOD_BUN_SINGLE_RUNTIME === '1'
+    || /^xpod(?:\.exe)?$/iu.test(path.basename(process.execPath));
+  if (isSingleBinary) {
+    return { execPath: process.execPath, execArgs: [] };
+  }
+
+  const srcEntry = path.join(PACKAGE_ROOT, 'src', 'cli', 'index.ts');
+  const distEntry = path.join(PACKAGE_ROOT, 'dist', 'cli', 'index.js');
+  const workerIsTs = path.extname(workerPath) === '.ts';
+  const currentIsBun = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined'
+    || /^bun(?:\.exe)?$/iu.test(path.basename(process.execPath));
+
+  if (currentIsBun) {
+    const cliEntry = workerIsTs && fs.existsSync(srcEntry)
+      ? srcEntry
+      : fs.existsSync(distEntry)
+        ? distEntry
+        : fs.existsSync(srcEntry)
+          ? srcEntry
+          : undefined;
+    if (!cliEntry) {
+      return undefined;
+    }
+    return {
+      execPath: process.execPath,
+      execArgs: ['--no-env-file', cliEntry],
+      cliEntry,
+    };
+  }
+
+  if (fs.existsSync(distEntry)) {
+    return {
+      execPath: process.execPath,
+      execArgs: [distEntry],
+      cliEntry: distEntry,
+    };
+  }
+
+  if (fs.existsSync(srcEntry)) {
+    const bunPath = findExecutableOnPath('bun');
+    if (bunPath) {
+      return {
+        execPath: bunPath,
+        execArgs: ['--no-env-file', srcEntry],
+        cliEntry: srcEntry,
+      };
+    }
+  }
+
+  return undefined;
+}
+
+function isValidCliShimFile(shimPath: string, expectedContent: string): boolean {
+  try {
+    const stat = fs.lstatSync(shimPath);
+    if (
+      !stat.isFile()
+      || stat.isSymbolicLink()
+      || (stat.mode & 0o111) === 0
+      || (stat.mode & 0o022) !== 0
+      || (typeof process.getuid === 'function' && stat.uid !== process.getuid())
+    ) {
+      return false;
+    }
+    return fs.readFileSync(shimPath, 'utf8') === expectedContent;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeHttpPodUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+      return undefined;
+    }
+    parsed.search = '';
+    parsed.hash = '';
+    if (!parsed.pathname.endsWith('/')) {
+      parsed.pathname = `${parsed.pathname}/`;
+    }
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+function extractAuthoritativePodUrlFromContext(context: Record<string, unknown> | undefined): string | undefined {
+  if (!context || typeof context !== 'object') {
+    return undefined;
+  }
+  for (const candidate of [context.podUrl, context.podBaseUrl, context._cachedPodBaseUrl]) {
+    const normalized = normalizeHttpPodUrl(candidate);
+    if (normalized) {
+      return normalized;
+    }
+  }
+  return undefined;
+}
+
+function extractWebIdFromContext(context: Record<string, unknown> | undefined): string | undefined {
+  if (!context || typeof context !== 'object') {
+    return undefined;
+  }
+  const auth = context.auth as { type?: unknown; webId?: unknown } | undefined;
+  if (auth?.type === 'solid' && typeof auth.webId === 'string' && auth.webId.trim().length > 0) {
+    return auth.webId.trim();
+  }
+  for (const candidate of [context.webId, context._cachedWebId]) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return undefined;
+}
+
+function deriveGatewayOriginBaseUrl(baseUrl: string | undefined): string | undefined {
+  const trimmed = baseUrl?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const withoutTrailing = trimmed.replace(/\/+$/u, '');
+  if (withoutTrailing.endsWith('/v1')) {
+    return withoutTrailing.slice(0, -3) || undefined;
+  }
+  return withoutTrailing;
+}
 
 class WaitingRunnerError extends Error {
   public constructor(

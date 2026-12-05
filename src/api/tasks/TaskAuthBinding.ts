@@ -140,11 +140,14 @@ export class TaskAuthBindingService<TContext extends StoreContext = StoreContext
     }
     const granted = await this.resolveTaskGrant(bindingId, context);
     if (granted.outcome === 'resolved') {
+      const taskCredential = { credentialRef: granted.credentialRef, version: granted.version };
       const execution = this.buildScopedContext(granted.binding, granted.clientSecret, context, podRoot);
       if (!execution) return undefined;
+      const executionAuth = this.solidAuthFromContext(execution);
       return {
         ...execution,
-        taskCredential: { credentialRef: granted.credentialRef, version: granted.version },
+        ...(executionAuth ? { auth: { ...executionAuth, taskCredential } } : {}),
+        taskCredential,
       };
     }
     if (granted.outcome === 'unusable') {

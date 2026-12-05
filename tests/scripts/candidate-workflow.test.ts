@@ -667,11 +667,11 @@ esac
     expect(jobRunText(workflow, 'build_desktop_rc')).not.toContain('mock');
   });
 
-  it('emits root JS and components before packing and checking consumers', async () => {
+  it('emits root JS, components and static assets before packing and checking consumers', async () => {
     const workflow = await loadWorkflow();
     const steps: any[] = workflow.jobs.build_desktop_rc.steps;
     const emitIndex = steps.findIndex(step => step.run?.includes('bun run build:ts')
-      && step.run?.includes('bun run build:components'));
+      && step.run?.includes('bun run build:components') && step.run?.includes('bun run build:ui'));
     const packIndex = steps.findIndex(step => step.name === 'Verify root npm package boundary');
     const consumerIndex = steps.findIndex(step => step.name === 'Verify packed Node and Bun consumers before publication');
     expect(emitIndex).toBeGreaterThan(-1);

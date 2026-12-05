@@ -8,6 +8,7 @@ import type { TaskService } from '../tasks/TaskService';
 import type { TaskAgentBinding } from '../tasks/TaskAgentBinding';
 import { taskExecutionDevice, type TaskRecordData } from '../tasks/store';
 import type { ManualTaskRunInvocation, MaterializedTaskRun } from '../tasks/TaskMaterializer';
+import type { AgentRole } from '../runs/AgentRuntimeTypes';
 import type { RunRecordData, RunStore } from '../runs/store';
 import { cancelRun } from '../runs/RunCancellation';
 import { parseRunnerReference, type DeviceTaskExecutors } from '../runs/AgentRuntimeTypes';
@@ -105,12 +106,19 @@ export function registerTaskRoutes(server: ApiServer, options: TaskHandlerOption
     if (!device || !binding) throw new Error('代理执行凭据尚未授权');
     if (binding.assignedTo === owner) throw new Error('AI tasks must be assigned to the agent');
     if (binding.authBinding.webId !== owner) throw new Error('Task credential belongs to another Pod owner');
+    const title = optionalString(input.title)?.trim() || prompt;
+    const agentId = optionalString(input.agentId)?.trim() || undefined;
+    const agentRole = optionalAgentRole(input.agentRole);
+    const model = optionalString(input.model)?.trim() || undefined;
     const result = await device.service.createTask({
-      prompt, title: prompt, workspace, ...binding, triggerKind: input.kind, source: optionalUri(input.source),
+      prompt, title, workspace, ...binding, triggerKind: input.kind, source: optionalUri(input.source),
       runner: `${runner.protocol}:${runner.type}`,
       executionDeviceId: deviceId,
       cron: optionalString(input.cron), intervalSeconds: optionalTimestamp(input.intervalSeconds),
       eventName: optionalString(input.eventName),
+      ...(agentId ? { agentId } : {}),
+      ...(agentRole ? { agentRole } : {}),
+      ...(model ? { metadata: { model } } : {}),
     }, device.context);
     return { task: projectTask(result.task) };
   }));
@@ -249,8 +257,16 @@ function advertisesScheduledCreation(
 }
 
 export function projectTask(task: TaskRecordData) {
+  const agentId = typeof task.metadata?.agentId === 'string' && task.metadata.agentId.trim().length > 0
+    ? task.metadata.agentId.trim()
+    : undefined;
+  const agentRole = task.metadata?.agentRole === 'superagent' || task.metadata?.agentRole === 'worker'
+    ? task.metadata.agentRole
+    : undefined;
   return {
     id: task.id, title: task.title, instruction: task.prompt, assignedTo: task.assignedTo,
+    ...(agentId ? { agentId } : {}),
+    ...(agentRole ? { agentRole } : {}),
     source: task.source, status: task.status, dueAt: task.dueAt, completedAt: task.completedAt,
     notes: task.notes, priority: task.priority, createdAt: task.createdAt, updatedAt: task.updatedAt,
     ...(task.authBinding ? {
@@ -278,6 +294,12 @@ function optionalString(value: unknown): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== 'string') throw new Error('Expected text');
   return value;
+}
+function optionalAgentRole(value: unknown): AgentRole | undefined {
+  const text = optionalString(value)?.trim();
+  if (!text) return undefined;
+  if (text !== 'superagent' && text !== 'worker') throw new Error('agentRole must be superagent or worker');
+  return text;
 }
 function optionalUri(value: unknown): string | undefined {
   const text = optionalString(value);

@@ -335,8 +335,8 @@ describe('Pi assistant terminal status', () => {
         action: approval.action, toolName: 'request_approval', toolCallId: 'approval-fixture' })]);
       expect(store.approvalSessions).toEqual(expect.arrayContaining([expect.objectContaining({ status: 'paused' })]));
       await vi.waitFor(() => expect(app.sessions[0].isStreaming).toBe(false));
-      expect(app.commit).toHaveBeenCalledOnce();
-      expect(app.rollback).not.toHaveBeenCalled();
+      expect(app.commit).not.toHaveBeenCalled();
+      expect(app.rollback).toHaveBeenCalledOnce();
       expect(fs.existsSync(path.join(new URL(app.input.config.workspace).pathname, 'output.txt'))).toBe(false);
       expect(receipts()).toEqual([]);
     } finally { await app.cleanup(); }
@@ -442,8 +442,8 @@ describe('Pi assistant terminal status', () => {
       const { store, context, run } = await runTask(app);
       await vi.waitFor(async () => expect((await store.loadRun(run.id, context)).status).toBe('waiting_input'));
       expect(store.approvals).toEqual([expect.objectContaining({ toolCallId: 'approval-after-retry', status: 'pending' })]);
-      expect(app.commit).toHaveBeenCalledOnce();
-      expect(app.rollback).not.toHaveBeenCalled();
+      expect(app.commit).not.toHaveBeenCalled();
+      expect(app.rollback).toHaveBeenCalledOnce();
     } finally { await app.cleanup(); }
   });
 
@@ -641,10 +641,11 @@ describe('Pi Gateway transport binding', () => {
         expect(launch.mock.results[0].value).toMatchObject({ sandboxed: true, technology: 'sandbox-exec' });
         expect(transport.app.input.config.workspace).toBe(originalWorkspace);
         expect(transport.requests).toHaveLength(2);
-        expect(wire).toEqual(kind === 'approval' ? [{ method: 'GET' }, { method: 'PUT', body: 'sandbox bytes' }] : [{ method: 'GET' }]);
-        expect(podAccess.getPodFetch).toHaveBeenCalledTimes(kind === 'approval' ? 2 : 1);
-        expect(commits).toHaveBeenCalledTimes(kind === 'approval' ? 1 : 0);
-        expect(rollbacks).toHaveBeenCalledTimes(kind === 'approval' ? 0 : 1);
+        // Neither approval pause nor abort may commit unapproved workspace edits to the Pod.
+        expect(wire).toEqual([{ method: 'GET' }]);
+        expect(podAccess.getPodFetch).toHaveBeenCalledTimes(1);
+        expect(commits).not.toHaveBeenCalled();
+        expect(rollbacks).toHaveBeenCalledTimes(1);
         if (kind === 'approval') expect(events).toContainEqual(expect.objectContaining({ type: 'tool_call', name: 'request_approval' }));
       } finally {
         launch.mockRestore();
@@ -653,4 +654,189 @@ describe('Pi Gateway transport binding', () => {
       }
     });
 
+});
+
+describe('PiAgentRuntimeDriver security and tool-resolution hardening', () => {
+  it('does not commit workspace changes before approval in sandboxed-process mode and rolls back instead', async () => {
+    const app = await fixture(response('stop'), undefined, {
+      agentLoopIsolation: 'sandboxed-process',
+      sandboxedLoopRunner: async function* () {
+        yield {
+          type: 'tool_call',
+          requestId: 'sandbox-approval-1',
+          name: 'request_approval',
+          arguments: '{}',
+          approval: {
+            target: 'https://pod.test/alice/doc.ttl',
+            action: 'http://www.w3.org/ns/odrl/2/write',
+            risk: 'high',
+            description: 'Modify doc.ttl',
+          },
+        };
+      },
+    });
+    try {
+      const events = await drain(app);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ type: 'tool_call', name: 'request_approval' });
+      expect(app.commit).not.toHaveBeenCalled();
+      expect(app.rollback).toHaveBeenCalledOnce();
+    } finally {
+      await app.cleanup();
+    }
+  });
+
+  it('uses an explicit allowlist for sandboxed worker environment and drops host secrets', async () => {
+    const { buildSandboxedWorkerEnv } = await import('../../src/runtime/safe-env');
+    const env = buildSandboxedWorkerEnv({
+      PATH: '/usr/bin:/bin',
+      HOME: '/Users/alice',
+      TMPDIR: '/tmp',
+      LC_ALL: 'en_US.UTF-8',
+      PI_CODING_AGENT_DIR: '/tmp/pi-agent',
+      XPOD_SECRET_CELL_KEY: 'super-secret-root-key',
+      DATABASE_URL: 'postgres://user:pass@db.internal/xpod',
+      XPOD_SERVICE_TOKEN: 'svc-secret-token',
+      INNGEST_SIGNING_KEY: 'signkey-prod-secret',
+      AWS_SECRET_ACCESS_KEY: 'aws-secret',
+      OPENAI_API_KEY: 'sk-ambient-key',
+    });
+
+    expect(env).toEqual({
+      PATH: '/usr/bin:/bin',
+      HOME: '/Users/alice',
+      TMPDIR: '/tmp',
+      LC_ALL: 'en_US.UTF-8',
+      PI_CODING_AGENT_DIR: '/tmp/pi-agent',
+      XPOD_AGENT_LOOP_WORKER: '1',
+    });
+    expect(env).not.toHaveProperty('XPOD_SECRET_CELL_KEY');
+    expect(env).not.toHaveProperty('DATABASE_URL');
+    expect(env).not.toHaveProperty('XPOD_SERVICE_TOKEN');
+    expect(env).not.toHaveProperty('INNGEST_SIGNING_KEY');
+    expect(env).not.toHaveProperty('AWS_SECRET_ACCESS_KEY');
+    expect(env).not.toHaveProperty('OPENAI_API_KEY');
+  });
+
+  it('rejects SolidFS paths escaping the workspace root instead of returning them unchecked', async () => {
+    const root = path.join(process.cwd(), '.test-data', 'pi-solidfs-escape');
+    fs.mkdirSync(root, { recursive: true });
+    const workdir = fs.mkdtempSync(path.join(root, 'ws-'));
+    const outsideFile = path.join(root, 'outside-secret.txt');
+    fs.writeFileSync(outsideFile, 'host secret', 'utf8');
+    const hydrate = vi.fn(async () => ({
+      path: 'inside.txt',
+      source: 'object' as const,
+      sourcePath: path.join(workdir, 'inside.txt'),
+      projection: 'hydrated-object' as const,
+      state: 'clean' as const,
+    }));
+    const workspace = {
+      cwd: workdir,
+      manifest: { workspace: 'https://pod.test/alice/', cwd: workdir, projection: 'hydrated-object' as const, entries: [] },
+      hydrate,
+      commit: vi.fn(async () => ({ workspace: 'https://pod.test/alice/', cwd: workdir, projection: 'hydrated-object' as const, entries: [] })),
+      rollback: vi.fn(async () => undefined),
+    };
+    const driver = new PiAgentRuntimeDriver();
+    const readOps = (driver as any).createSolidFsReadOperations(workspace);
+    const editOps = (driver as any).createSolidFsEditOperations(workspace);
+    const writeOps = (driver as any).createSolidFsWriteOperations(workspace);
+
+    try {
+      await expect(readOps.readFile(outsideFile)).rejects.toThrow(/escapes workspace root/);
+      await expect(readOps.access(path.join(workdir, '..', 'outside-secret.txt'))).rejects.toThrow(/escapes workspace root/);
+      await expect(editOps.writeFile(outsideFile, 'pwned')).rejects.toThrow(/escapes workspace root/);
+      await expect(writeOps.writeFile(outsideFile, 'pwned')).rejects.toThrow(/escapes workspace root/);
+      await expect(writeOps.mkdir(path.join(root, 'escaped-dir'))).rejects.toThrow(/escapes workspace root/);
+      expect(hydrate).not.toHaveBeenCalled();
+      expect(fs.readFileSync(outsideFile, 'utf8')).toBe('host secret');
+    } finally {
+      fs.rmSync(workdir, { recursive: true, force: true });
+      fs.rmSync(outsideFile, { force: true });
+      fs.rmSync(path.join(root, 'escaped-dir'), { recursive: true, force: true });
+    }
+  });
+
+  it('defaults sandboxed Pod HTTP(S) workspaces to copy projection instead of direct', async () => {
+    const root = path.join(process.cwd(), '.test-data', 'pi-default-projection');
+    fs.mkdirSync(root, { recursive: true });
+    const podDir = fs.mkdtempSync(path.join(root, 'pod-'));
+    const prepare = vi.fn(async (input: Parameters<SolidFS['prepare']>[0]) => ({
+      cwd: podDir,
+      manifest: { workspace: input.workspace, cwd: podDir, projection: input.projection ?? 'direct', entries: [] },
+      commit: vi.fn(async () => ({ workspace: input.workspace, cwd: podDir, projection: input.projection ?? 'direct', entries: [] })),
+      rollback: vi.fn(async () => undefined),
+    }));
+    const driver = new PiAgentRuntimeDriver({
+      agentLoopIsolation: 'sandboxed-process',
+      podWorkspaceMapping: { baseUrl: 'https://pod.test/', rootFilePath: root },
+      solidfs: { prepare },
+      sandboxedLoopRunner: async function* () {
+        yield { type: 'text', text: 'ok' };
+      },
+    });
+    const relName = path.basename(podDir);
+    try {
+      const events: AgentRuntimeEvent[] = [];
+      for await (const event of driver.start({
+        runId: 'run-default-proj',
+        threadId: 'thread-default-proj',
+        prompt: 'check',
+        conversation: [],
+        config: {
+          workspace: `https://pod.test/${relName}/`,
+          runner: { type: 'pi', protocol: 'pi' },
+          aiConnection: { baseUrl: 'https://gateway.invalid/v1', apiKey: 'fixture-only', model: 'fixture-model' },
+        },
+      })) {
+        events.push(event);
+      }
+      expect(events).toEqual([{ type: 'text', text: 'ok' }]);
+      expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ projection: 'copy' }));
+    } finally {
+      fs.rmSync(podDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps write/edit/bash tools when allowedTools is set outside plan mode, while keeping plan mode strictly read-only', () => {
+    const driver = new PiAgentRuntimeDriver();
+    const workspace = {
+      cwd: process.cwd(),
+      manifest: { workspace: pathToFileURL(process.cwd()).href, cwd: process.cwd(), projection: 'direct' as const, entries: [] },
+      commit: vi.fn(),
+      rollback: vi.fn(),
+    };
+    const resolveNames = (agentConfig?: Partial<NonNullable<RunExecutionInput['config']['agentConfig']>>) =>
+      ((driver as any).resolveTools(pi, workspace, {
+        workspace: workspace.manifest.workspace,
+        runner: { type: 'pi', protocol: 'pi' },
+        agentConfig: agentConfig as RunExecutionInput['config']['agentConfig'],
+      }) as Array<{ name: string }>).map((tool) => tool.name);
+
+    expect(resolveNames({ allowedTools: ['read', 'edit', 'write'] })).toEqual(['read', 'edit', 'write']);
+    expect(resolveNames({ allowedTools: ['read', 'grep', 'bash'], disallowedTools: ['bash'] })).toEqual(['read', 'grep']);
+    expect(resolveNames({ permissionMode: 'plan', allowedTools: ['read', 'write', 'bash'] })).toEqual(['read']);
+    expect(resolveNames({ permissionMode: 'plan' })).toEqual(['read', 'grep', 'find', 'ls']);
+    expect(resolveNames(undefined)).toEqual(['read', 'bash', 'edit', 'write']);
+  });
+
+  it('prefers explicit agentConfig.model over fallback aiConnection.model and falls back when agentConfig.model is absent', () => {
+    const driver = new PiAgentRuntimeDriver();
+    const withAgentModel = (driver as any).resolvePiConfig({
+      workspace: pathToFileURL(process.cwd()).href,
+      runner: { type: 'pi', protocol: 'pi' },
+      aiConnection: { baseUrl: 'http://127.0.0.1:3000/v1', apiKey: 'xpod_inv_v1.test', model: 'default-first-model' },
+      agentConfig: { id: 'superagent', model: 'kimi-k3', permissionMode: 'plan' },
+    });
+    expect(withAgentModel.model.id).toBe('kimi-k3');
+
+    const withoutAgentModel = (driver as any).resolvePiConfig({
+      workspace: pathToFileURL(process.cwd()).href,
+      runner: { type: 'pi', protocol: 'pi' },
+      aiConnection: { baseUrl: 'http://127.0.0.1:3000/v1', apiKey: 'xpod_inv_v1.test', model: 'default-first-model' },
+      agentConfig: { id: 'worker' },
+    });
+    expect(withoutAgentModel.model.id).toBe('default-first-model');
+  });
 });

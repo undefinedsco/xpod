@@ -1,8 +1,23 @@
 import { getLoggerFor } from 'global-logger-factory';
 import { createHash } from 'node:crypto';
 import type { EventPayload } from 'inngest/types';
-import type { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBackend';
+import type { InlineRunExecutionBackend, XpodRunFinishedEvent } from '../runs/InlineRunExecutionBackend';
 import { scopedQueueId, type RunQueueScope } from '../runs/RunAuthContextRegistry';
+import type { StaleRunRecoveryResult } from '../runs/StaleRunWatchdog';
+import {
+  XPOD_RUN_FINISHED_EVENT,
+  type RunFinishedCallback,
+  type RunFinishedEventData,
+} from '../runs/RunExecutionBackend';
+import {
+  CausalChainError,
+  readCausalChain,
+  type CausalChain,
+} from '../runs/CausalChain';
+import {
+  prepareReverseWakeFromRunFinished,
+  type ReverseWakeRequest,
+} from '../runs/RunFinishedEvent';
 import type { StoreContext } from '../chatkit/store';
 import { generateId, nowTimestamp } from '../chatkit/types';
 import type { TaskService } from './TaskService';
@@ -13,6 +28,8 @@ export const XPOD_TASK_MATERIALIZE_DUE_EVENT = 'xpod/task.materialize_due';
 export const XPOD_TASK_EVENT = 'xpod/task.event';
 export const XPOD_TASK_MATERIALIZE_DUE_FUNCTION_ID = 'xpod-task-materialize-due-runs';
 export const XPOD_TASK_EVENT_FUNCTION_ID = 'xpod-task-event';
+export const XPOD_TASK_RUN_FINISHED_FUNCTION_ID = 'xpod-task-run-finished';
+export { XPOD_RUN_FINISHED_EVENT };
 
 export interface XpodTaskMaterializeDueEventData {
   source: string;
@@ -38,6 +55,7 @@ export interface XpodTaskEventData {
   eventName: string;
   hasPayload?: boolean;
   sourceDeviceId?: string;
+  causalChain?: CausalChain;
 }
 
 export type XpodTaskEvent = EventPayload<XpodTaskEventData> & {
@@ -53,6 +71,10 @@ export interface InngestTaskSchedulerOptions<TContext = StoreContext> {
     data: Partial<XpodTaskMaterializeDueEventData & XpodTaskEventData>,
   ) => TContext | Promise<TContext | undefined> | undefined;
   recordContext?: (context: TContext | undefined) => RunQueueScope | void | Promise<RunQueueScope | void>;
+  onRunFinished?: RunFinishedCallback<TContext>;
+  onReverseWake?: (request: ReverseWakeRequest, event: RunFinishedEventData, context: TContext) => void | Promise<void>;
+  onReverseWakeBlocked?: (error: CausalChainError, event: RunFinishedEventData, context: TContext) => void | Promise<void>;
+  sweepStaleRuns?: (context: TContext, options?: { now?: number; limit?: number }) => Promise<StaleRunRecoveryResult[]>;
   readStagedEvent?(eventName: string, reference: TaskEventReference, context: TContext): Promise<StagedTaskEvent>;
   managedTasks?: {
     service: TaskService<TContext>;
@@ -66,6 +88,13 @@ export interface InngestTaskSchedulerOptions<TContext = StoreContext> {
 
 type InngestTaskEventContext = {
   event: XpodTaskEvent;
+  step: {
+    run<T>(id: string, fn: () => Promise<T> | T): Promise<T>;
+  };
+};
+
+type InngestRunFinishedTaskContext = {
+  event: XpodRunFinishedEvent;
   step: {
     run<T>(id: string, fn: () => Promise<T> | T): Promise<T>;
   };
@@ -92,12 +121,17 @@ function hasScopedTaskContext(data: Partial<XpodTaskMaterializeDueEventData & Xp
 export class InngestTaskScheduler<TContext = StoreContext> {
   public readonly materializeDueRunsFunction;
   public readonly eventTaskFunction;
+  public readonly runFinishedFunction;
 
   private readonly taskService: TaskService<TContext>;
   private readonly getContext: () => TContext | undefined;
   private readonly getContexts?: () => Iterable<TContext> | Promise<Iterable<TContext>>;
   private readonly resolveContext?: InngestTaskSchedulerOptions<TContext>['resolveContext'];
   private readonly recordContext?: InngestTaskSchedulerOptions<TContext>['recordContext'];
+  private readonly onRunFinished?: RunFinishedCallback<TContext>;
+  private readonly onReverseWake?: InngestTaskSchedulerOptions<TContext>['onReverseWake'];
+  private readonly onReverseWakeBlocked?: InngestTaskSchedulerOptions<TContext>['onReverseWakeBlocked'];
+  private readonly sweepStaleRunsFn?: InngestTaskSchedulerOptions<TContext>['sweepStaleRuns'];
   private readonly readStagedEvent?: InngestTaskSchedulerOptions<TContext>['readStagedEvent'];
   private readonly managedTasks?: InngestTaskSchedulerOptions<TContext>['managedTasks'];
   private readonly durableDelivery: boolean;
@@ -106,6 +140,7 @@ export class InngestTaskScheduler<TContext = StoreContext> {
   private readonly source: string;
   private readonly materializeDueEventName: string;
   private readonly taskEventName: string;
+  private readonly runFinishedEventName: string;
 
   public constructor(options: InngestTaskSchedulerOptions<TContext>) {
     this.taskService = options.taskService;
@@ -113,6 +148,10 @@ export class InngestTaskScheduler<TContext = StoreContext> {
     this.getContexts = options.getContexts;
     this.resolveContext = options.resolveContext;
     this.recordContext = options.recordContext;
+    this.onRunFinished = options.onRunFinished;
+    this.onReverseWake = options.onReverseWake;
+    this.onReverseWakeBlocked = options.onReverseWakeBlocked;
+    this.sweepStaleRunsFn = options.sweepStaleRuns;
     this.readStagedEvent = options.readStagedEvent;
     this.managedTasks = options.managedTasks;
     this.durableDelivery = options.durableDelivery ?? true;
@@ -123,6 +162,7 @@ export class InngestTaskScheduler<TContext = StoreContext> {
     const eventPath = this.source === 'production' ? 'xpod' : `xpod/${this.source}`;
     this.materializeDueEventName = `${eventPath}/task.materialize_due`;
     this.taskEventName = `${eventPath}/task.event`;
+    this.runFinishedEventName = `${eventPath}/run.finished`;
 
     this.materializeDueRunsFunction = this.client.createFunction(
       {
@@ -144,10 +184,20 @@ export class InngestTaskScheduler<TContext = StoreContext> {
       },
       (ctx: any) => this.handleTaskEvent(ctx as InngestTaskEventContext, taskRunReferences),
     );
+
+    this.runFinishedFunction = this.client.createFunction(
+      {
+        id: `${XPOD_TASK_RUN_FINISHED_FUNCTION_ID}${identitySuffix}`,
+        name: this.source === 'production' ? 'Xpod Task Run Finished' : `Xpod Task Run Finished (${this.source})`,
+        triggers: [{ event: this.runFinishedEventName }],
+        idempotency: 'event.data.executionKey',
+      },
+      (ctx: any) => this.handleRunFinished(ctx as InngestRunFinishedTaskContext),
+    );
   }
 
   public getFunctions(): unknown[] {
-    return [this.materializeDueRunsFunction, this.eventTaskFunction];
+    return [this.materializeDueRunsFunction, this.eventTaskFunction, this.runFinishedFunction];
   }
 
   public async materializeDueTasks(
@@ -176,9 +226,18 @@ export class InngestTaskScheduler<TContext = StoreContext> {
 
   public async materializeEventTasks(input: {
     eventName: string;
+    causalChain?: CausalChain;
     context: TContext;
     reference?: TaskEventReference;
   }): Promise<MaterializedTaskRun[]> {
+    const causalChain = readCausalChain(input.causalChain);
+    if (causalChain && causalChain.hopCount >= causalChain.maxHops) {
+      throw new CausalChainError(
+        'CAUSAL_CHAIN_MAX_HOPS_EXCEEDED',
+        `CausalChain exceeded maxHops (${causalChain.hopCount}/${causalChain.maxHops}) for event ${input.eventName}`,
+        { chain: causalChain },
+      );
+    }
     if (Object.prototype.hasOwnProperty.call(input, 'payload')) throw new Error('Stage event bodies on the source device before delivery');
     const requestId = input.reference?.id ?? this.sourceRequestId(generateId('task-event'));
     const sourceDeviceId = input.reference?.sourceDeviceId;
@@ -197,6 +256,7 @@ export class InngestTaskScheduler<TContext = StoreContext> {
         ...this.contextEventData(input.context),
         ...(scope ? { webId: scope.webId, podIri: scope.podIri } : {}),
         eventName: input.eventName,
+        ...(causalChain ? { causalChain } : {}),
         ...(input.reference && { hasPayload: input.reference.hasPayload, sourceDeviceId: input.reference.sourceDeviceId }),
       },
     };
@@ -208,15 +268,26 @@ export class InngestTaskScheduler<TContext = StoreContext> {
     }, runs => runs, input.context);
   }
 
+  public async sweepStaleRuns(
+    context: TContext,
+    options: { now?: number; limit?: number } = {},
+  ): Promise<StaleRunRecoveryResult[]> {
+    await this.recordContext?.(context);
+    if (!this.sweepStaleRunsFn) {
+      return [];
+    }
+    return this.sweepStaleRunsFn(context, options);
+  }
+
   private async handleDueTasks<T>(
     ctx: InngestCronContext, project: (runs: MaterializedTaskRun[]) => T, inlineContext?: TContext,
   ): Promise<T> {
     const contexts = inlineContext ? [inlineContext] : await this.resolveDueContexts(ctx.event?.data);
     const managed = inlineContext || hasScopedTaskContext(ctx.event?.data) ? undefined : this.managedTasks;
     if (contexts.length === 0 && !managed) return project([]);
-    return ctx.step.run('materialize-due-tasks', async () => {
+    const options = { now: ctx.event?.data?.now, limit: ctx.event?.data?.limit };
+    const result = await ctx.step.run('materialize-due-tasks', async () => {
       const runs: MaterializedTaskRun[] = [];
-      const options = { now: ctx.event?.data?.now, limit: ctx.event?.data?.limit };
       if (managed) {
         for await (const context of managed.contexts()) {
           try {
@@ -235,6 +306,20 @@ export class InngestTaskScheduler<TContext = StoreContext> {
       // Pod's task definition, prompt or transcript.
       return project(runs);
     });
+    if (this.sweepStaleRunsFn && contexts.length > 0) {
+      await ctx.step.run('sweep-stale-runs', async () => {
+        const recovered: StaleRunRecoveryResult[] = [];
+        for (const context of contexts) {
+          try {
+            recovered.push(...await this.sweepStaleRunsFn!(context, options));
+          } catch (error) {
+            getLoggerFor(this).error(`Failed to sweep stale runs for scheduled context: ${String(error)}`);
+          }
+        }
+        return recovered;
+      });
+    }
+    return result;
   }
 
   private async handleTaskEvent<T>(
@@ -278,11 +363,63 @@ export class InngestTaskScheduler<TContext = StoreContext> {
       }
       const service = deviceContext && managed ? managed.service : this.taskService;
       const runs = await service.materializeEventTasks({
-        eventName, hasPayload, occurrence, context, sourceDeviceId,
+        eventName,
+        hasPayload,
+        occurrence,
+        context,
+        sourceDeviceId,
+        ...(data.causalChain ? { causalChain: data.causalChain } : {}),
         selectTasks: source?.selectTasks,
       });
       source?.confirm();
       return project(runs);
+    });
+  }
+
+  private async handleRunFinished(ctx: InngestRunFinishedTaskContext): Promise<{
+    runId: string;
+    woken: boolean;
+    blocked: boolean;
+    targetAgentId?: string;
+    errorCode?: string;
+  }> {
+    const data = ctx.event.data;
+    if (!data?.runId) {
+      return { runId: 'unknown', woken: false, blocked: false };
+    }
+    const context = await this.resolveSingleContext({
+      source: data.source,
+      authBindingId: data.authBindingId,
+      webId: data.webId,
+    });
+    if (!context) {
+      return { runId: data.runId, woken: false, blocked: false };
+    }
+
+    return ctx.step.run('handle-task-run-finished', async () => {
+      if (this.onRunFinished) {
+        await this.onRunFinished(data, context);
+      }
+      const decision = prepareReverseWakeFromRunFinished(data);
+      if (decision.shouldWake) {
+        await this.onReverseWake?.(decision.request, data, context);
+        return {
+          runId: data.runId,
+          woken: true,
+          blocked: false,
+          targetAgentId: decision.request.targetAgentId,
+        };
+      }
+      if (decision.blocked) {
+        await this.onReverseWakeBlocked?.(decision.error, data, context);
+        return {
+          runId: data.runId,
+          woken: false,
+          blocked: true,
+          errorCode: decision.error.code,
+        };
+      }
+      return { runId: data.runId, woken: false, blocked: false };
     });
   }
 

@@ -40,7 +40,11 @@ import {
 } from '../providers/OfferingAuthorization';
 import type { AuthContext } from '../../auth/AuthContext';
 import { resourceLiteral, updateConditionalResource } from '../../runs/ConditionalResourceDocument';
-import { podAccessError, type PodAccessFetchProvider } from '../pod/OwnerPodAccess';
+import {
+  podAccessError,
+  taskCredentialFromInvocationAuth,
+  type PodAccessFetchProvider,
+} from '../pod/OwnerPodAccess';
 import { normalizeVerifiedPodRoot, resolveOwnerPodBaseUrl, type PodBaseUrlResolver } from '../pod/PodBaseUrlResolver';
 import { isCollectionQueryUnsupported } from '../pod/collection-query';
 import { OAuthConnectCredentialStore } from './OAuthConnectAdapter';
@@ -1065,8 +1069,10 @@ export class PodConnectedCredentialRepository implements PodCredentialRepository
     podBaseUrl: string,
     taskGrant = false,
   ): Promise<typeof fetch> {
+    const taskCredential = taskCredentialFromInvocationAuth(owner, auth);
     const podFetch = await this.podAccess?.getPodFetch(owner, {
       ...(auth ? { auth } : {}),
+      ...(taskCredential ? { taskCredential } : {}),
       podBaseUrl,
       ...(taskGrant ? { taskCredential: { ownerGrant: true } } : {}),
     });
