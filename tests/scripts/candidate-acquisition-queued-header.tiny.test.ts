@@ -128,6 +128,52 @@ test('RC383: queued/null overall header with a closed successful producer acquir
  }finally{globalThis.fetch=previous;rmSync(output,{recursive:true,force:true});}
 });
 
+test.each([['transport'], ['redirect cancellation'], ['body']] as const)(
+ 'the artifact download deadline bounds a stalled %s', async (phase) => {
+  const zip = zipFixture();
+  const fixture = graph({ zip, status: 'queued', conclusion: null });
+  const { observation } = await observe(fixture);
+  expect(observation).toBeDefined();
+  const output = mkdtempSync(path.join(ROOT, '.test-data/artifact-deadline-'));
+  const previousFetch = globalThis.fetch;
+  const previousTimeout = AbortSignal.timeout;
+  const fixtureFetch = serve(fixture, zip);
+  const delayed = (action: () => void) => setTimeout(action, 150);
+  AbortSignal.timeout = (milliseconds) => previousTimeout(milliseconds >= 60_000 ? 15 : milliseconds);
+  globalThis.fetch = (async (input, init) => {
+   const url = new URL(String(input));
+   if (url.hostname === 'fixture.example') return new Response(zip);
+   if (!url.pathname.endsWith('/zip')) return fixtureFetch(input, init);
+   if (phase === 'transport') {
+    return new Promise<Response>(resolve => delayed(() => resolve(new Response(zip))));
+   }
+   if (phase === 'redirect cancellation') {
+    const body = new ReadableStream({ cancel: () => new Promise<void>(resolve => delayed(resolve)) });
+    return new Response(body, { status: 302, headers: { location: 'https://fixture.example/artifact' } });
+   }
+   let timer: ReturnType<typeof setTimeout>;
+   return new Response(new ReadableStream({
+    start: (controller) => {
+     timer = delayed(() => {
+      controller.enqueue(zip);
+      controller.close();
+     });
+    },
+    cancel: () => clearTimeout(timer),
+   }));
+  }) as typeof fetch;
+  try {
+   await expect(acquireCandidateServiceOriginals(fixture.tuple, path.join(output, 'acquired'), observation))
+    .rejects.toMatchObject({ name: 'TimeoutError' });
+   expect(fs.existsSync(path.join(output, 'acquired'))).toBe(false);
+  } finally {
+   globalThis.fetch = previousFetch;
+   AbortSignal.timeout = previousTimeout;
+   rmSync(output, { recursive: true, force: true });
+  }
+ },
+);
+
 test('queued header still requires a genuinely closed successful producer job',async()=>{
  const zip=zipFixture();
  for(const change of [{jobConclusion:'failure'},{step:'Upload candidate service image originals'},{ancestor:'sdk'},{ancestor:'local'}] as const){

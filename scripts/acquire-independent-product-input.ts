@@ -331,10 +331,13 @@ async function acquireProductInput(input: ArtifactAcquisitionInput, output: stri
     // multi-GiB module archive; allow a minute plus 4 MiB/s of the exact size.
     const downloadSignal = AbortSignal.timeout(60_000 + Math.ceil(artifact.size_in_bytes / (4 * 1024 * 1024)) * 1000);
     for (let redirects = 0; redirects <= 3; redirects++) {
-      response = await transport(url, { ...(new URL(url).hostname === 'api.github.com' ? { headers } : {}), redirect: 'manual', signal: downloadSignal });
+      downloadSignal.throwIfAborted();
+      response = await withinSignal(transport(url, { ...(new URL(url).hostname === 'api.github.com' ? { headers } : {}),
+        redirect: 'manual', signal: downloadSignal }), downloadSignal);
       if (![301, 302, 303, 307, 308].includes(response.status)) break;
       const location = response.headers.get('location');
-      await response.body?.cancel();
+      const cancelled = response.body?.cancel();
+      if (cancelled) await withinSignal(cancelled, downloadSignal);
       if (!location || redirects === 3) fail('artifact redirect invalid');
       const next = new URL(location, url);
       if (next.protocol !== 'https:' || next.username || next.password || (next.port && next.port !== '443')) fail('artifact redirect invalid');
@@ -342,7 +345,7 @@ async function acquireProductInput(input: ArtifactAcquisitionInput, output: stri
     }
     if (response?.status !== 200) fail('artifact download failed');
     const archive = path.join(temporary, 'artifact.zip');
-    const downloaded = await stream(response, archive, limits.packedBytes);
+    const downloaded = await stream(response, archive, limits.packedBytes, downloadSignal);
     if (downloaded.sha256 !== input.artifactSha256 || downloaded.bytes !== artifact.size_in_bytes) fail('downloaded artifact digest/size mismatch');
     const inspected = createRequire(import.meta.url)('./lib/product-artifact-command.cjs').inspectArtifact([path.join(import.meta.dir, 'lib/inspect-product-artifact.py'), archive, input.artifactSha256,
       String(limits.packedBytes), String(limits.expandedBytes), String(limits.members)], { evidence: dependencies.diagnostics, label: 'zip-inspection', timeout: moduleArtifactLimits.timeoutMs, maxBuffer: 16 * 1024 * 1024 });
