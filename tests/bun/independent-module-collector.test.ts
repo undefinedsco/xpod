@@ -1,7 +1,9 @@
 import { expect, test } from 'bun:test';
 import { collectApiModuleAdmissionArtifact } from '../../scripts/lib/independent-admission/artifact-collector';
 import { verifyModuleProductInventory } from '../../scripts/lib/independent-admission/module-product-inventory';
-import { MODULE_TARGETS, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
+import { MODULE_TARGETS } from '../../packages/xpod-cli/src/module-catalog';
+// Historical products, published one package per target, are what this admission verifies.
+import { historicalModulePackageName as modulePackageName } from '../../scripts/lib/independent-admission/historical-package-name';
 
 test('serialized platform origins cannot create module custody or disk snapshots', async () => {
   await expect(collectApiModuleAdmissionArtifact({ githubOrigin: { workflowPath: '.github/workflows/api-module-product.yml',
