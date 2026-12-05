@@ -36,7 +36,7 @@
    - 体积：包大小超过该模块的预算时阻断，预算写在模块目录声明里。
 3. **安装验收**（发布前，阻断）：在干净目录用随包 Bun 和 Node 分别安装该 tarball，经 `ModuleStore` 激活并真实启动模块，探测就绪；CLI 额外跑 `xpod --help` 与 `xpod module list`。
 4. **发布**：`npm publish --provenance --tag next`。provenance 由 GitHub Actions OIDC 签发，把包绑定到仓库、工作流文件、提交和运行编号，可用 `npm audit signatures` 校验。上传命令失败时，限时回读同一版本。只有注册表完整性摘要与本地包一致时才进入后续验签。版本缺失、摘要冲突或回读超时会停止本次发布。
-   - 发布形态：npm 对上万个文件的上传返回 503（2026-12-02 API darwin-arm64 两次实测，34,344 个文件）。大文件清单模块通过包检查后，`payload-pack.ts` 把除 `package.json` 外的全部文件放进一个不压缩的内层 `payload.tar`，`xpodModule.payload` 记录其路径、大小与 sha256；文件字节与权限不变。`ModuleStore` 安装时先核对并展开内层包（路径、成员类型与数量上限与外层相同，不得覆盖 `package.json`），再按原清单逐文件校验。安装验收与发布后验收都针对这个形态，因此使用内层包形态的模块首发前须先发布支持它的 CLI（`0.1.0-preview.3` 起）。Pi Durable 的小型归档直接保留逐文件清单。
+   - 发布形态：曾以内层 `payload.tar` 绕开 npm 对上万个文件的上传返回 503（#260）；API 改为依赖安装时解析（第 10 节）后，发布包只有模块自身文件，内层包已删除。
 5. **发布后验收**（阻断提升）：从 registry 重新下载，核对 SRI 与 provenance 指向本次运行，再按第 3 步装一遍。
 6. **提升**：通过后把 dist-tag 改为 `latest`，打 `<模块>-v<版本>` Git tag。失败时停在 `next`，`latest` 不变。
 
@@ -146,8 +146,8 @@ pi 的扩展包是普通 npm 包：只放自己的代码，依赖写在 `depende
 
 | 步骤 | 内容 |
 |---|---|
-| P1 | 把 `postinstall` 补丁转成 bun 补丁；生产者输出 `dependencies`、`bun.lock`、`patches/`，不再复制 `node_modules` |
-| P2 | `ModuleStore` 支持 10.3 的安装与本机清单；模块目录声明是否按平台拆包 |
-| P3 | 发布工作流：API 构建一次，四平台安装验收；包检查改为检查安装后的闭包 |
-| P4 | 首发 `@undefineds.co/xpod-api` 到 `next`，四平台回读安装验收后提升 |
-| P5 | 内层 `payload.tar`（#260）只在仍按平台拆包的模块需要时保留，否则删除 |
+| P1 | 生产者照旧组装完整产物；发布时 `scripts/module-release/dependency-form.ts` 把 `node_modules` 换成 `dependencies`（运行时根依赖与 peer 依赖的提供者，取产物中的确切版本）、仓库 `resolutions`、由仓库 `bun.lock` 裁剪的锁文件和补丁。补丁不再从 `postinstall` 脚本转换：先按锁文件装一棵不打补丁的树，与产物逐包比对，内容不同的文件生成 bun 补丁（只删 `bin` 字段的清单改写不算）。最后按发布描述实装一次，要求“名字@版本”集合、依赖边与产物文件逐字节一致，否则转换失败。2026-12-05 本地实测：623 个依赖包，13 个直接依赖，4 个补丁（两个 `@inrupt`、两个 `jose`），发布包 1,648 个文件、28 MB |
+| P2 | `ModuleStore`：声明 `xpodModule.install` 的包在暂存目录运行 `MODULE_DEPENDENCY_INSTALL_ARGS`（`--frozen-lockfile --ignore-scripts --production --backend=copyfile --linker=hoisted`），本机清单记录每个依赖文件与 `.bin` 链接（链接须指向包内文件），每次启动按清单校验。模块目录以 `crossPlatform` 声明单包模块，包名为 `packagePrefix`，清单平台为 `any`。本地实测安装 8 秒、启动校验 1.2 秒，Bun 与 Node 下 `/health` 均就绪 |
+| P3 | 发布工作流：`api-build` 在 linux-x64 构建一次、包检查读取完整产物后转换；`api-install` 在四个平台经 CLI 安装同一包并以 Bun、Node 启动；发布与回读只处理 `api.tgz` |
+| P4 | 先发布支持依赖安装的 CLI，再首发 `@undefineds.co/xpod-api` 到 `next`，四平台回读安装验收后提升 |
+| P5 | 删除内层 `payload.tar` 形态（`payload-pack.ts`、`ModuleStore` 展开逻辑）：已无模块使用 |

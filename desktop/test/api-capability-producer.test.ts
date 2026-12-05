@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import path from 'node:path';
 import { Header } from 'tar';
 import { gzipSync } from 'node:zlib';
+import { modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
 import {
   apiCapabilityPath,
   consumeApiCapability,
@@ -43,7 +44,7 @@ function writeArchive(outDir: string, options: { version?: string; name?: string
   const entry = 'export const api = true;\n';
   writeFileSync(path.join(pkg, 'entry.mjs'), entry);
   writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({
-    name: options.name ?? `@undefineds.co/xpod-api-${process.platform}-${process.arch}`,
+    name: options.name ?? modulePackageName('api', process.platform, process.arch),
     version: options.version ?? '0.0.0-preview.1',
     xpodModule: {
       schemaVersion: 1, id: 'api', cliApiVersion: 1,

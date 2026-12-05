@@ -29,6 +29,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { t as listTar, x as extractTar } from 'tar'
+import { modulePackageName } from '../../packages/xpod-cli/src/module-catalog'
 
 export interface PreparedApiCapability {
   id: 'api'
@@ -295,7 +296,7 @@ function readBack(repoRoot: string, outputDir: string, sourceSha: string): Prepa
   const manifest = JSON.parse(readFileSync(path.join(packageRoot, 'package.json'), 'utf8')) as {
     name?: unknown; version?: unknown; xpodModule?: { id?: unknown; entry?: unknown; files?: unknown };
   }
-  const expectedName = `@undefineds.co/xpod-api-${process.platform}-${process.arch}`
+  const expectedName = modulePackageName('api', process.platform, process.arch)
   if (manifest.name !== expectedName) throw new Error('API capability archive is not the api module for this target')
   if (typeof manifest.version !== 'string' || !VERSION.test(manifest.version)) {
     throw new Error('API capability archive declares no valid module version')

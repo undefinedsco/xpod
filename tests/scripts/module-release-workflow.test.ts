@@ -153,9 +153,9 @@ describe('module release workflow', () => {
   it('publishes with provenance to next only in publish mode and promotes only on request', () => {
     expect(jobs.publish.if).toContain("inputs.mode == 'publish'");
     expect(jobs.publish.if).toContain("needs.check.result == 'success'");
-    expect(jobs.publish.if).toContain("needs.api-build.result == 'success'");
+    expect(jobs.publish.if).toContain("needs.api-build.result == 'success' && needs.api-install.result == 'success'");
     expect(jobs.publish.if).toContain("needs.pi-durable-check.result == 'success'");
-    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build', 'pi-durable-check']);
+    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build', 'api-install', 'pi-durable-check']);
     const steps = jobs.publish.steps.map(step => step.run ?? '');
     const publish = steps.indexOf('bun scripts/module-release/publish-next.ts dist/module-release/*.tgz');
     const requireAll = steps.findIndex(step => step.includes('check-pi-durable-set.ts "$PRODUCT_VERSION"'));
@@ -182,38 +182,36 @@ describe('module release workflow', () => {
     }
   });
 
-  it('builds and installs each API package on its own native runner', () => {
-    const api = workflow.jobs['api-build'] as { 'runs-on': string; steps: { run?: string }[] };
-    expect(api['runs-on']).toBe('${{ matrix.runner }}');
+  it('builds one cross-platform API package and installs it on every native runner', () => {
+    const build = workflow.jobs['api-build'];
+    const install = workflow.jobs['api-install'];
+    expect(build['runs-on']).toBe('ubuntu-24.04');
+    expect(build.strategy).toBeUndefined();
     expect(workflow.jobs['api-targets'].steps[0].run).toContain('refs/heads/staging');
-    const commands = api.steps.map(step => step.run ?? '').join('\n');
-    expect(commands).toContain('scripts/api-module-producer.py');
+    const commands = build.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
+    expect(commands).toContain('scripts/api-module-producer.py --target linux-x64');
     expect(commands).toContain('--notice-supplement packages/xpod-api/notice-supplements');
-    expect(commands).toContain('--directory packages/xpod-api');
-    const stampStep = workflow.jobs['api-build'].steps.find(
-      (step: { name?: string }) => step.name === 'Stamp, check and install with the CLI it ships for',
-    );
-    const downloadStep = workflow.jobs['api-build'].steps.find(
-      (step: { name?: string }) => step.name === 'Download the same-source CLI and client for check mode',
-    );
     expect(jobs.build.if).toContain("inputs.module == 'api' && inputs.mode == 'check'");
     expect(jobs.check.if).toBe("${{ inputs.module == 'cli' }}");
-    expect(workflow.jobs['api-build'].needs).toEqual(['api-targets', 'build']);
+    expect(build.needs).toEqual(['api-targets', 'build']);
     expect(jobs['api-build'].if).toContain("inputs.mode == 'publish' || needs.build.result == 'success'");
-    expect(downloadStep.if).toBe("${{ inputs.mode == 'check' }}");
-    expect(downloadStep.with).toEqual({
-      name: 'module-release-cli-packages-${{ github.sha }}-${{ github.run_id }}',
-      path: 'dist/cli',
-    });
-    expect(stampStep.env.MODULE_RELEASE_MODE).toBe('${{ inputs.mode }}');
-    expect(stampStep.run).toContain('if [[ "$MODULE_RELEASE_MODE" == publish ]]; then\n  stamp_args+=(--publishable)\nfi');
-    expect(stampStep.run).toContain('stamp_args=(--directory packages/xpod-api)');
-    expect(stampStep.run).toContain('"$tarball" "${stamp_args[@]}"');
-    expect(commands).toContain('check-package.ts "$tarball" --module api --target');
-    expect(commands).toContain('install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api');
-    // The install check and the publish see the payload form npm accepts, after the package check read the files.
-    const payload = commands.indexOf('payload-pack.ts "$tarball"');
-    expect(payload > commands.indexOf('check-package.ts "$tarball"') && payload < commands.indexOf('install-check.ts --cli dist/cli/cli.tgz')).toBe(true);
+    const convert = build.steps.find((step: { name?: string }) => step.name === 'Stamp, check and convert to the install-time dependency form');
+    expect(convert.env.MODULE_RELEASE_MODE).toBe('${{ inputs.mode }}');
+    expect(convert.run).toContain('if [[ "$MODULE_RELEASE_MODE" == publish ]]; then\n  stamp_args+=(--publishable)\nfi');
+    expect(convert.run).toContain('stamp_args=(--directory packages/xpod-api)');
+    // The package check reads the complete staged closure before it is replaced by declarations.
+    const check = convert.run.indexOf('check-package.ts "$staged" --module api --target linux-x64');
+    const form = convert.run.indexOf('dependency-form.ts "$staged" dist/module-release/api.tgz --directory packages/xpod-api');
+    expect(check >= 0 && form > check).toBe(true);
+    expect(install.needs).toEqual(['api-targets', 'api-build', 'build']);
+    expect(install['runs-on']).toBe('${{ matrix.runner }}');
+    expect(install.strategy.matrix).toBe('${{ fromJSON(needs.api-targets.outputs.matrix) }}');
+    const download = install.steps.find((step: { name?: string }) => step.name === 'Download the same-source CLI and client for check mode');
+    expect(download.if).toBe("${{ inputs.mode == 'check' }}");
+    expect(download.with).toEqual({ name: 'module-release-cli-packages-${{ github.sha }}-${{ github.run_id }}', path: 'dist/cli' });
+    const installCommands = install.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
+    expect(installCommands).toContain('install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package dist/module-release/api.tgz');
+    expect(commands + installCommands).not.toContain('payload-pack.ts');
   });
   it('checks the Pi Durable archive on every native target in either mode', () => {
     expect(workflow.on.workflow_dispatch.inputs.module.options).toContain('pi-durable');

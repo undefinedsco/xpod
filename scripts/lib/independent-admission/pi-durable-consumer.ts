@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { modulePackageName } from '../../../packages/xpod-cli/src/module-catalog';
+import { historicalModulePackageName } from './historical-package-name';
 import type { CollectedArtifactIdentity, CollectedArtifactMember } from './artifact-contract';
 
 export type PiDurableConsumerStage = 'prepublish' | 'postpublish';
@@ -13,7 +13,7 @@ export const piDurableConsumerDriver = 'scripts/pi-durable/verify-preview.ts';
 export function isPiDurableConsumerProduct(identity: Pick<CollectedArtifactIdentity, 'package' | 'target'>): boolean {
   if (!identity.target) return false;
   const [platform, arch, extra] = identity.target.split('-');
-  const name = extra === undefined ? modulePackageName('pi-durable', platform, arch) : undefined;
+  const name = extra === undefined ? historicalModulePackageName('pi-durable', platform, arch) : undefined;
   return name !== undefined && name === identity.package;
 }
 

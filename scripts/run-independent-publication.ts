@@ -20,7 +20,8 @@ import { observeRegistryArtifact } from './lib/independent-admission/registry-co
 import type { PublicationPeerInputPlanCapability } from './lib/independent-admission/peer-input-plan';
 import type { CollectedArtifactCapability, CollectedArtifactIdentity, CollectedArtifactMember } from './lib/independent-admission/artifact-contract';
 import * as centralCollector from './lib/independent-admission/artifact-collector';
-import { MODULE_TARGETS, modulePackageName, type PublicationModuleId, type ModuleTarget } from '../packages/xpod-cli/src/module-catalog';
+import { MODULE_TARGETS, type PublicationModuleId, type ModuleTarget } from '../packages/xpod-cli/src/module-catalog';
+import { historicalModulePackageName } from './lib/independent-admission/historical-package-name';
 import { isPortableProductRole, isPublicationProductRole, isPublicationProductTarget, PUBLICATION_PRODUCT_MAX } from './lib/independent-admission/publication-product-roles';
 import { executeIndependentPublication, promoteIndependentPublication, buildPublicationConsumerMaterials, type FixedRegistryConsumers } from './lib/independent-admission/publication-executor';
 
@@ -196,7 +197,7 @@ export function verifyPublicationSelectorBindings(selectors: readonly Publicatio
   if (!materialView || normalized.bindings.length !== selectors.length) throw Error('Central selector/product binding incomplete');
   for (const selector of selectors) {
     const name = selector.module === 'cli' || selector.module === 'client' ? '@undefineds.co/xpod-' + selector.module
-    : modulePackageName(selector.module, selector.target!.split('-')[0], selector.target!.split('-')[1]);
+    : historicalModulePackageName(selector.module, selector.target!.split('-')[0], selector.target!.split('-')[1]);
     const binding = normalized.bindings.find(row => collectedArtifactView(row.artifact)!.identity.package === name);
     const material = binding && materialView(binding.artifact);
     if (!material || material.identity.sourceSha !== selector.sourceSha || material.identity.target !== selector.target
@@ -259,7 +260,7 @@ async function runRegistryConsumerChild(): Promise<void> {
   const view = collectedArtifactView(prepared.artifact);
   if (!view || view.identity.sourceSha !== sourceSha || view.identity.target !== route.selector.target) throw Error('Registry consumer product identity differs');
   const expectedName = route.selector.module === 'client' || route.selector.module === 'cli' ? '@undefineds.co/xpod-' + route.selector.module
-    : modulePackageName(route.selector.module, route.selector.target!.split('-')[0], route.selector.target!.split('-')[1]);
+    : historicalModulePackageName(route.selector.module, route.selector.target!.split('-')[0], route.selector.target!.split('-')[1]);
   if (view.identity.package !== expectedName) throw Error('Registry consumer family differs');
   const candidates = [...new Set([prepared.artifact, prepared.client, ...prepared.dependencies ?? []].filter(Boolean))]
     .map(artifact => { const candidate = collectedArtifactView(artifact); if (!candidate) throw Error('Real consumer tool capability required'); return { artifact, identity: candidate.identity }; });

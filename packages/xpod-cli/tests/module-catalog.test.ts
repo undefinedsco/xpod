@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import {
   DEFAULT_SERVICE_MODULES, EXECUTABLE_MODULE_CATALOG, MODULE_CATALOG, MODULE_TARGETS, PUBLICATION_MODULE_CATALOG, moduleDefinition,
-  modulePackageName, moduleTarget,
+  moduleIsCrossPlatform, modulePackageName, moduleTarget,
 } from '../src/module-catalog';
 
 test('every declared module and target resolves one canonical package', () => {
@@ -10,12 +10,15 @@ test('every declared module and target resolves one canonical package', () => {
     for (const target of MODULE_TARGETS) {
       expect(moduleTarget(target.platform, target.arch)).toBe(target);
       const name = modulePackageName(module.id, target.platform, target.arch);
-      expect(name).toBe(`${module.packagePrefix}-${target.platform}-${target.arch}`);
+      // A cross-platform module publishes one package; every other module one per target.
+      expect(name).toBe(moduleIsCrossPlatform(module.id) ? module.packagePrefix : `${module.packagePrefix}-${target.platform}-${target.arch}`);
       names.add(name!);
       for (const alias of module.commands) expect(modulePackageName(alias, target.platform, target.arch)).toBe(name);
     }
   }
-  expect(names.size).toBe(MODULE_CATALOG.length * MODULE_TARGETS.length);
+  const crossPlatform = MODULE_CATALOG.filter(module => moduleIsCrossPlatform(module.id)).length;
+  expect(crossPlatform).toBe(1);
+  expect(names.size).toBe((MODULE_CATALOG.length - crossPlatform) * MODULE_TARGETS.length + crossPlatform);
 });
 
 test('optional ACP adapters each resolve as a library capability and expose no command', () => {

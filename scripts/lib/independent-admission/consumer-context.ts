@@ -807,7 +807,8 @@ export function publicationConsumerDependencyArtifacts(input: {
     || manifest.dependencies?.[clientView.identity.package] !== clientView.identity.version) fail('consumer CLI requires exact collected client version');
   if (artifact.identity.target === undefined && cli !== input.artifact) fail('unregistered publication consumer product');
   if (artifact.identity.target !== undefined) {
-    const { MODULE_TARGETS, modulePackageName } = createRequire(import.meta.url)('../../../packages/xpod-cli/src/module-catalog.ts') as typeof import('../../../packages/xpod-cli/src/module-catalog');
+    const { MODULE_TARGETS } = createRequire(import.meta.url)('../../../packages/xpod-cli/src/module-catalog.ts') as typeof import('../../../packages/xpod-cli/src/module-catalog');
+    const { historicalModulePackageName: modulePackageName } = createRequire(import.meta.url)('./historical-package-name.ts') as typeof import('./historical-package-name');
     if (!(['api', 'css', 'afs'] as const).some(module => MODULE_TARGETS.some(row => modulePackageName(module, row.platform, row.arch) === artifact.identity.package && `${row.platform}-${row.arch}` === artifact.identity.target))) fail('unregistered platform consumer product');
   }
   return Object.freeze(cli === input.artifact ? [client] : [cli, client]);
@@ -895,7 +896,8 @@ async function observePiDurableConsumer(input: ConsumerInput & { evidenceDirecto
 function moduleRegistryExecutionPlan(input: RegistryInstalledProductConsumerMaterials,mode:'local-execution'|'remote-originals'='local-execution') {
   const artifact = collectedArtifactView(input.artifact);
   if (!artifact?.identity.target) return fail('real collected platform artifact required');
-  const {MODULE_TARGETS,modulePackageName}=createRequire(import.meta.url)('../../../packages/xpod-cli/src/module-catalog.ts') as typeof import('../../../packages/xpod-cli/src/module-catalog');
+  const { MODULE_TARGETS } = createRequire(import.meta.url)('../../../packages/xpod-cli/src/module-catalog.ts') as typeof import('../../../packages/xpod-cli/src/module-catalog');
+  const { historicalModulePackageName: modulePackageName } = createRequire(import.meta.url)('./historical-package-name.ts') as typeof import('./historical-package-name');
   const module = (['api','css','afs'] as const).find(module=>MODULE_TARGETS.some(row=>modulePackageName(module,row.platform,row.arch)===artifact.identity.package&&`${row.platform}-${row.arch}`===artifact.identity.target));
   if (!module) return fail('registered module registry lifecycle consumer required');
   if (mode==='local-execution' && artifact.identity.target !== `${process.platform}-${process.arch}`) fail('matching native consumer host required before publication');

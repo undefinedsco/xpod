@@ -5,7 +5,7 @@ import {moduleNativeBuildOriginals} from './module-source-admission';
 import policy from '../../../packages/xpod-api/scripts/inngest-controlled-build-policy.json';
 import contract from '../../../packages/xpod-api/scripts/inngest-controlled-materials-contract.json';
 import limits from '../module-artifact-limits.json';
-import {modulePackageName} from '../../../packages/xpod-cli/src/module-catalog';
+import { historicalModulePackageName } from './historical-package-name';
 import {controlledMaterialRecord as row,controlledMaterialReference as ref,selectControlledInngestCollection,controlledInngestTarget,controlledInngestTools,controlledTargetBinding,type ControlledMaterialReference as Ref} from '../inngest-controlled-materials';
 function need(v:unknown,reason:string):asserts v {if(!v)throw new Error('Controlled Inngest source: '+reason);}
 export function inspectControlledInngestSource(input:{materials:unknown;artifact:unknown;remainingMilliseconds:number}) {
@@ -13,7 +13,7 @@ export function inspectControlledInngestSource(input:{materials:unknown;artifact
  const check=()=>need(performance.now()<end,'shared source deadline');const budget={remainingMilliseconds:()=>end-performance.now()};check();
  const view=moduleNativeBuildOriginals(input.materials,input.artifact);need(view,'private native build originals required');view.assertCurrent();
  const descriptor=controlledInngestTarget(view.target),platform=descriptor.platform,arch=descriptor.arch;need((platform==='linux'||platform==='darwin')&&(arch==='arm64'||arch==='x64'),'reviewed product platform');
- need(view.sourceKind===policy.sourceKind&&view.productIdentity.package===modulePackageName('api',platform,arch)&&view.productIdentity.target===view.target&&view.productIdentity.sourceSha===view.sourceSha,'controlled route identity');
+ need(view.sourceKind===policy.sourceKind&&view.productIdentity.package===historicalModulePackageName('api',platform,arch)&&view.productIdentity.target===view.target&&view.productIdentity.sourceSha===view.sourceSha,'controlled route identity');
  need(view.collection.path===contract.sidecarPrefix+contract.collection,'canonical sidecar collection');
  const readJson=(reference:Ref)=>{check();need(reference.bytes<=limits.metadataBytes,'metadata bound');const bytes=view.readOriginal(reference.path,limits.metadataBytes,budget);need(bytes.length===reference.bytes&&createHash('sha256').update(bytes).digest('hex')===reference.sha256,'metadata full bytes');check();return row(JSON.parse(bytes.toString('utf8')));};
  const top=readJson({...view.collection,path:contract.collection});

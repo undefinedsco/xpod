@@ -32,7 +32,7 @@ function pack(files: Record<string, string | Buffer>, options: { name?: string; 
     if (file !== options.skipInventory) rows.push({ path: file, sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length, mode: 0o644 });
   }
   writeFileSync(path.join(root, 'package.json'), JSON.stringify({
-    name: options.name ?? '@undefineds.co/xpod-api-darwin-arm64', version: '1.2.3',
+    name: options.name ?? '@undefineds.co/xpod-api', version: '1.2.3',
     repository: 'repository' in options ? options.repository : { type: 'git', url: 'git+https://github.com/undefinedsco/xpod.git', directory: 'packages/xpod-api' },
     xpodModule: { schemaVersion: 1, id: options.module ?? 'api', cliApiVersion: 1, platform: 'darwin', arch: 'arm64', entry: options.module === 'pi-durable' ? 'entry.mjs' : 'dist/entry.mjs', files: rows },
   }));
@@ -153,8 +153,9 @@ describe('module release package check', () => {
     expect(checkPackage(other.tarball, 'api', 'darwin-arm64', other.out).failures).toContain('repository.url must name https://github.com/undefinedsco/xpod');
   });
 
-  it('rejects a package whose name does not match the module target', () => {
+  it('rejects a package whose name does not match the module', () => {
+    // The API is one cross-platform package; a per-target name is no longer its identity.
     const { tarball, out } = pack({ 'dist/entry.mjs': 'export {}' }, { name: '@undefineds.co/xpod-api-linux-x64' });
-    expect(checkPackage(tarball, 'api', 'darwin-arm64', out).failures).toContain('package name @undefineds.co/xpod-api-linux-x64 is not @undefineds.co/xpod-api-darwin-arm64');
+    expect(checkPackage(tarball, 'api', 'darwin-arm64', out).failures).toContain('package name @undefineds.co/xpod-api-linux-x64 is not @undefineds.co/xpod-api');
   });
 });

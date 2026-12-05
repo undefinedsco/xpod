@@ -9,7 +9,8 @@ import { publicationPeerInputPlanView, type PublicationPeerInputPlanCapability }
 import { isDeepStrictEqual } from 'node:util';
 import { verifyAdmission, type AdmissionContext, type Gate, type AdmissionResult } from './index';
 import * as centralAdmission from './index';
-import { MODULE_CATALOG, MODULE_TARGETS, modulePackageName } from '../../../packages/xpod-cli/src/module-catalog';
+import { MODULE_CATALOG, MODULE_TARGETS } from '../../../packages/xpod-cli/src/module-catalog';
+import { historicalModulePackageName } from './historical-package-name';
 import type { CollectedArtifactIdentity, CollectedArtifactCapability, DerivedSourceCapability, CollectedArtifactView, NativeMaterialCapability } from './artifact-contract';
 import { createRequire } from 'node:module';
 const { valid: exactVersion } = createRequire(import.meta.url)('semver');
@@ -34,7 +35,7 @@ export function publicationGates(identity: CollectedArtifactIdentity): readonly 
   const module = catalogModuleFor(identity);
   if (!module) return fail('unregistered platform module identity');
   const target = MODULE_TARGETS.find(row => `${row.platform}-${row.arch}` === identity.target);
-  if (!target || modulePackageName(module.id, target.platform, target.arch) !== identity.package)
+  if (!target || historicalModulePackageName(module.id, target.platform, target.arch) !== identity.package)
     return fail('module manifest/target mismatch');
   return module.kind === 'executable'
     ? ['source', 'runtime-closure', 'native', 'legal', 'consumer']
@@ -121,7 +122,7 @@ export function validatePublicationCohort(products: readonly PublicationProductD
     const module = catalogModuleFor(identity);
     if (module) {
       const target = MODULE_TARGETS.find(row => `${row.platform}-${row.arch}` === identity.target);
-      if (!target || modulePackageName(module.id, target.platform, target.arch) !== identity.package
+      if (!target || historicalModulePackageName(module.id, target.platform, target.arch) !== identity.package
         || manifest.xpodModule?.id !== module.id || manifest.xpodModule.platform !== target.platform
         || manifest.xpodModule.arch !== target.arch) fail('module manifest/target mismatch');
       const family = families.get(module.id) ?? []; family.push(product); families.set(module.id, family);

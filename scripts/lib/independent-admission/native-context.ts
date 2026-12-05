@@ -113,7 +113,7 @@ export async function collectMacNativeRuntimeContext(input: {
     || native.originFacts.target !== product.identity.target
     || !['.github/workflows/build-qlever-macos-runtime.yml', '.github/workflows/css-module-product.yml', '.github/workflows/css-native-products.yml'].includes(native.originFacts.workflowPath)
     || native.originFacts.workflowPath === '.github/workflows/css-native-products.yml' && !CSS_SOURCE_PARENT_VERSIONS.some(row => row.workflowSha256 === hash(source.readTracked('.github/workflows/css-native-products.yml')))) return fail('independent observed macOS originals and exact product/Git capabilities required');
-  const { modulePackageName } = await import('../../../packages/xpod-cli/src/module-catalog');
+  const { historicalModulePackageName: modulePackageName } = await import('./historical-package-name');
   const [productPlatform, productArch] = product.identity.target.split('-');
   if (modulePackageName('css', productPlatform, productArch) !== product.identity.package) return fail('fixed CSS native adapter required');
   const prefix = 'native/qlever/', originalPrefix = 'native-materials/';
@@ -271,7 +271,7 @@ export async function collectLinuxNativeRuntimeContext(input: {
   const { collectedProductOriginal, collectedProductOriginalBinding } = await import('./product-original');
   const { observeRegisteredNativeTar } = await import('./native-tar-observation');
   const { verifyLinuxQleverRuntimeOriginals, LINUX_QLEVER_REVIEWED_FILES } = await import('./native-linux-runtime');
-  const { modulePackageName } = await import('../../../packages/xpod-cli/src/module-catalog');
+  const { historicalModulePackageName: modulePackageName } = await import('./historical-package-name');
   const { qleverSdkOriginalsView } = await import('./qlever-sdk-originals');
   const { observeQleverSdkSourceAdmission } = await import('./qlever-sdk-source');
   const product = collectedArtifactView(input.artifact), native = nativeOriginalsView(input.nativeOriginals), source = derivedSourceView(input.source);
@@ -366,7 +366,7 @@ export async function collectNativeAdmissionContext(input: {
   artifact: CollectedArtifactCapability; source: unknown; nativeOriginals?: unknown; sdkOriginals?: unknown; controlledBuildMaterials?:unknown;
 }): Promise<NativeMaterialCapability> {
   const { derivedSourceView } = await import('./source-context');
-  const { modulePackageName } = await import('../../../packages/xpod-cli/src/module-catalog');
+  const { historicalModulePackageName: modulePackageName } = await import('./historical-package-name');
   const { inspectModuleNativeMaterials } = await import('./native-module-materials');
   const { collectedProductOriginal, collectedProductOriginalBinding } = await import('./product-original');
   const { nativeOriginalsView } = await import('./native-original-collector');
