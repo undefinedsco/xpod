@@ -1,10 +1,20 @@
-import { describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { IncomingMessage } from 'node:http';
 
 import {
   TaskAuthBindingService,
   TaskAuthBindingStatus,
+  type TaskCredentialStoreLike,
 } from '../../../src/api/tasks/TaskAuthBinding';
+import {
+  getTaskCredentialDatabase,
+  resetTaskCredentialDatabases,
+} from '../../../src/api/tasks/TaskCredentialDatabase';
+import { TaskCredentialStore } from '../../../src/api/tasks/TaskCredentialStore';
+import { DeploymentRootKeyProvider, SecretCellVault } from '../../../src/security/secret-cell';
 import type { StoreContext } from '../../../src/api/chatkit/store';
 import { OwnerPodAccess, POD_INTERFACE_KEY_REJECTED } from '../../../src/api/ai-gateway/pod/OwnerPodAccess';
 import { AiConnectionsInvocationKeyIssuer } from '../../../src/api/ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
@@ -327,5 +337,145 @@ describe('Task binding to retained Pod fetch', () => {
     // Revoke task credential: still denied.
     activeVersion = undefined;
     await expect(access.getPodFetch(OWNER, { auth: authResult.context })).resolves.toBeUndefined();
+  });
+});
+
+describe('TaskAuthBindingService.listActiveContexts', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    resetTaskCredentialDatabases();
+    await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  function makeVault(): SecretCellVault {
+    return new SecretCellVault({
+      rootKeys: new DeploymentRootKeyProvider({
+        activeKeyId: 'k1',
+        keys: { k1: Buffer.alloc(32, 7) },
+      }),
+    });
+  }
+
+  it('returns an empty array when taskCredentialStore is unavailable', async () => {
+    const service = new TaskAuthBindingService({ repository: repository(undefined) });
+    await expect(service.listActiveContexts()).resolves.toEqual([]);
+  });
+
+  it('leases persisted active grants with recordUsage: false without polluting lastUsedAt and attaches taskCredential to both context and auth', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'xpod-tab-active-'));
+    tempDirs.push(dir);
+    const db = getTaskCredentialDatabase(`sqlite:${path.join(dir, 'tasks.sqlite')}`);
+    const credStore = new TaskCredentialStore({ database: db, vault: makeVault() });
+
+    const granted = await credStore.grant({
+      ownerWebId: OWNER,
+      issuer: 'https://pod.example/',
+      clientId: 'alice-client',
+      clientSecret: 'alice-secret',
+      status: 'active',
+    });
+    // Grant for a different issuer should be ignored when taskCredentialIssuer is set.
+    await credStore.grant({
+      ownerWebId: OTHER_OWNER,
+      issuer: 'https://other-issuer.example/',
+      clientId: 'other-client',
+      clientSecret: 'other-secret',
+      status: 'active',
+    });
+
+    const leaseSpy = vi.spyOn(credStore, 'lease');
+    const service = new TaskAuthBindingService<Context>({
+      repository: repository(undefined),
+      taskCredentialStore: credStore,
+      taskCredentialIssuer: 'https://pod.example/',
+    });
+
+    const contexts = await service.listActiveContexts();
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]).toMatchObject({
+      userId: OWNER,
+      taskCredential: { credentialRef: granted.credentialRef, version: 1 },
+      auth: {
+        type: 'solid',
+        webId: OWNER,
+        clientId: 'alice-client',
+        clientSecret: 'alice-secret',
+        viaApiKey: true,
+        taskCredential: { credentialRef: granted.credentialRef, version: 1 },
+      },
+    });
+    expect(leaseSpy).toHaveBeenCalledWith({
+      credentialRef: granted.credentialRef,
+      ownerWebId: OWNER,
+      version: 1,
+      recordUsage: false,
+    });
+
+    // Verify lastUsedAt was NOT modified by background enumeration.
+    const [summaryAfter] = await credStore.listForOwner(OWNER);
+    expect(summaryAfter?.lastUsedAt).toBeUndefined();
+  });
+
+  it('isolates per-row lease errors so a corrupted or revoked grant never aborts listing other owners', async () => {
+    const now = new Date('2026-06-01T00:00:00Z');
+    const mockStore: TaskCredentialStoreLike = {
+      listActive: vi.fn(async () => [
+        {
+          credentialRef: 'taskcred_broken',
+          ownerWebId: OTHER_OWNER,
+          issuer: 'https://pod.example/',
+          clientId: 'broken-client',
+          version: 1,
+          status: 'active' as const,
+          createdAt: now,
+        },
+        {
+          credentialRef: 'taskcred_healthy',
+          ownerWebId: OWNER,
+          issuer: 'https://pod.example/',
+          clientId: 'healthy-client',
+          version: 2,
+          status: 'active' as const,
+          createdAt: now,
+        },
+      ]),
+      lease: vi.fn(async (input) => {
+        if (input.credentialRef === 'taskcred_broken') {
+          throw new Error('task_credential_encryption_failed');
+        }
+        return {
+          credentialRef: input.credentialRef,
+          ownerWebId: input.ownerWebId,
+          issuer: 'https://pod.example/',
+          clientId: 'healthy-client',
+          clientSecret: 'healthy-secret',
+          version: 2,
+        };
+      }),
+    };
+
+    const service = new TaskAuthBindingService<Context>({
+      repository: repository(undefined),
+      taskCredentialStore: mockStore,
+    });
+
+    const contexts = await service.listActiveContexts();
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]).toMatchObject({
+      userId: OWNER,
+      taskCredential: { credentialRef: 'taskcred_healthy', version: 2 },
+      auth: {
+        type: 'solid',
+        webId: OWNER,
+        clientId: 'healthy-client',
+        clientSecret: 'healthy-secret',
+        taskCredential: { credentialRef: 'taskcred_healthy', version: 2 },
+      },
+    });
+    expect(mockStore.lease).toHaveBeenCalledWith(expect.objectContaining({
+      credentialRef: 'taskcred_healthy',
+      recordUsage: false,
+    }));
   });
 });

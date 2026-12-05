@@ -279,6 +279,85 @@ export class InngestTaskScheduler<TContext = StoreContext> {
     return this.sweepStaleRunsFn(context, options);
   }
 
+  public async sweepAllStaleRuns(
+    options: { now?: number; limit?: number } = {},
+  ): Promise<StaleRunRecoveryResult[]> {
+    if (!this.sweepStaleRunsFn) {
+      return [];
+    }
+
+    const contexts: TContext[] = [];
+    const seenKeys = new Set<string>();
+    const seenRefs = new Set<TContext>();
+    const addContext = (context: TContext): void => {
+      if (seenRefs.has(context)) {
+        return;
+      }
+      const key = this.contextSweepKey(context);
+      if (key !== undefined) {
+        if (seenKeys.has(key)) {
+          return;
+        }
+        seenKeys.add(key);
+      }
+      seenRefs.add(context);
+      contexts.push(context);
+    };
+
+    try {
+      for (const context of await this.resolveDueContexts(undefined)) {
+        addContext(context);
+      }
+    } catch (error) {
+      getLoggerFor(this).error(`Failed to resolve due contexts for stale run sweep: ${String(error)}`);
+    }
+
+    if (this.managedTasks) {
+      try {
+        for await (const context of this.managedTasks.contexts()) {
+          addContext(context);
+        }
+      } catch (error) {
+        getLoggerFor(this).error(`Failed to enumerate managed task contexts for stale run sweep: ${String(error)}`);
+      }
+    }
+
+    const recovered: StaleRunRecoveryResult[] = [];
+    for (const context of contexts) {
+      try {
+        recovered.push(...await this.sweepStaleRunsFn(context, options));
+      } catch (error) {
+        getLoggerFor(this).error(`Failed to sweep stale runs for scheduled context: ${String(error)}`);
+      }
+    }
+    return recovered;
+  }
+
+  private contextSweepKey(context: TContext): string | undefined {
+    const record = context as {
+      userId?: unknown;
+      auth?: {
+        type?: unknown;
+        webId?: unknown;
+        authorizedPodUrl?: unknown;
+        requestedPodUrl?: unknown;
+      };
+    } | undefined;
+    const auth = record?.auth;
+    if (auth?.type === 'solid' && typeof auth.webId === 'string' && auth.webId.length > 0) {
+      const podUrl = typeof auth.authorizedPodUrl === 'string' && auth.authorizedPodUrl.length > 0
+        ? auth.authorizedPodUrl
+        : typeof auth.requestedPodUrl === 'string' && auth.requestedPodUrl.length > 0
+          ? auth.requestedPodUrl
+          : '';
+      return `solid:${auth.webId}\u0000${podUrl}`;
+    }
+    if (typeof record?.userId === 'string' && record.userId.length > 0) {
+      return `user:${record.userId}`;
+    }
+    return undefined;
+  }
+
   private async handleDueTasks<T>(
     ctx: InngestCronContext, project: (runs: MaterializedTaskRun[]) => T, inlineContext?: TContext,
   ): Promise<T> {
