@@ -26,15 +26,15 @@ function writePackJson(files: Array<{ path: string; size: number }>, unpackedSiz
 }
 
 describe('npm package boundary', () => {
-  it('permits the measured runtime payload but rejects a byte beyond the 48 MiB unpacked budget', () => {
+  it('permits the measured runtime payload but rejects a byte beyond the 56 MiB unpacked budget', () => {
     const env = { ...process.env };
     delete env.XPOD_MAX_UNPACKED_SIZE_MB;
     delete env.XPOD_MAX_PACKED_SIZE_MB;
     const files = [{ path: 'dist/index.js', size: 100 }];
-    expect(() => execFileSync(process.execPath, [checker, writePackJson(files, 48 * 1024 * 1024)], {
+    expect(() => execFileSync(process.execPath, [checker, writePackJson(files, 56 * 1024 * 1024)], {
       cwd: root, env, stdio: 'pipe',
     })).not.toThrow();
-    expect(() => execFileSync(process.execPath, [checker, writePackJson(files, 48 * 1024 * 1024 + 1)], {
+    expect(() => execFileSync(process.execPath, [checker, writePackJson(files, 56 * 1024 * 1024 + 1)], {
       cwd: root, env, stdio: 'pipe',
     })).toThrow(/Unpacked tarball too large/u);
   });

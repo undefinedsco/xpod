@@ -6,7 +6,9 @@ const packJsonPath = process.argv[2] || 'pack.json';
 const packedSizeLimitMb = Number(process.env.XPOD_MAX_PACKED_SIZE_MB || '20');
 // The controlled runtime bundle includes authentication patches that consumers
 // cannot reconstruct from the registry. See docs/testing/login-release-0.4.7.md.
-const unpackedSizeLimitMb = Number(process.env.XPOD_MAX_UNPACKED_SIZE_MB || '48');
+// 48 MiB left ~1.4 MiB above the 0.4.7 payload; ordinary service growth had used it up
+// by 2026-12 (50,679,965 bytes measured with #267), so the budget moves to 56 MiB.
+const unpackedSizeLimitMb = Number(process.env.XPOD_MAX_UNPACKED_SIZE_MB || '56');
 
 const resolvedPath = path.resolve(packJsonPath);
 const items = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));
