@@ -50,6 +50,15 @@ describe('module release repository stamp', () => {
     expect(spawnSync('tar', ['-tzf', output], { encoding: 'utf8' }).stdout.trim().split('\n')).toEqual(['package/package.json', 'package/bin/tool']);
   });
 
+  it('drops devDependencies so a sibling version bump does not change the published bytes', async () => {
+    const input = pack({ name: '@undefineds.co/xpod-client', version: '1.0.0', peerDependencies: { a: '^1' }, devDependencies: { '@undefineds.co/xpod-cli': '0.1.0-preview.5' } });
+    const output = path.join(path.dirname(input), 'out.tgz');
+    await stampRepository(input, output, 'packages/xpod-client');
+    const manifest = JSON.parse(read(output, 'package/package.json'));
+    expect(manifest.devDependencies).toBeUndefined();
+    expect(manifest.peerDependencies).toEqual({ a: '^1' });
+  });
+
   it('refuses a package that already names another repository', async () => {
     const input = pack({ name: '@undefineds.co/xpod-cli', version: '1.0.0', repository: 'https://github.com/someone/fork' });
     await expect(stampRepository(input, path.join(path.dirname(input), 'out.tgz'), 'packages/xpod-cli')).rejects.toThrow('already names a different repository');
