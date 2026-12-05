@@ -1,7 +1,8 @@
 import { openSync, closeSync, fstatSync, lstatSync, readSync, readdirSync, constants, type BigIntStats } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { PUBLICATION_MODULE_CATALOG, modulePackageName } from '../../../packages/xpod-cli/src/module-catalog';
+import { PUBLICATION_MODULE_CATALOG } from '../../../packages/xpod-cli/src/module-catalog';
+import { historicalModulePackageName } from './historical-package-name';
 import { productConsumerOriginalLimits } from './product-consumer-limits';
 import { afsConsumerOriginalSelection } from './afs-consumer-originals';
 import { afsConsumerRegisteredShards } from './afs-consumer-shard-registration';
@@ -21,7 +22,7 @@ export function consumerOriginalModule(product: Pick<CollectedArtifactIdentity, 
   } else if (/^(?:linux|darwin)-(?:x64|arm64)$/u.test(product.target)) {
     const [platform, arch] = product.target.split('-');
     for (const module of PUBLICATION_MODULE_CATALOG) {
-      if (modulePackageName(module.id, platform, arch) === product.package) return module.id;
+      if (historicalModulePackageName(module.id, platform, arch) === product.package) return module.id;
     }
   }
   return fail('canonical actual product module required');

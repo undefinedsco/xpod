@@ -11,7 +11,9 @@ describe('independent publication boundaries', () => {
 
 import { validatePublicationCohort, normalizePublicationInput, readPublicationManifest } from '../../scripts/lib/independent-admission/publication';
 import type { PublicationProductDescriptor } from '../../scripts/lib/independent-admission/publication';
-import { MODULE_TARGETS, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
+import { MODULE_TARGETS } from '../../packages/xpod-cli/src/module-catalog';
+// Historical products, published one package per target, are what this admission verifies.
+import { historicalModulePackageName as modulePackageName } from '../../scripts/lib/independent-admission/historical-package-name';
 
 function portable(name: string, version = '1.0.0', source = 'a'.repeat(40), dependencies = {}): PublicationProductDescriptor {
   return { identity: { package: name, version, sourceSha: source, archiveBytes: 1, archiveSha256: 'b'.repeat(64), integrity: 'sha512-fixture' },

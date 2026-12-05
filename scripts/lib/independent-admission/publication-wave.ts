@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { modulePackageName } from '../../../packages/xpod-cli/src/module-catalog';
+import { historicalModulePackageName } from './historical-package-name';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseIndependentPublicationRequest, verifyPublicationSelectorBindings,
@@ -125,7 +125,7 @@ export async function runPublicationWavePhase(phase: string): Promise<void> {
   for (const family of new Set(request.products.map(selector => selector.module))) {
     const selectors = request.products.filter(selector => selector.module === family);
     const ready = selectors.map(selector => ({ selector, identity: identities.find(identity => identity.target === selector.target
-      && identity.package === (selector.target ? modulePackageName(selector.module, selector.target.split('-')[0], selector.target.split('-')[1]) : '@undefineds.co/xpod-' + family))! }))
+      && identity.package === (selector.target ? historicalModulePackageName(selector.module, selector.target.split('-')[0], selector.target.split('-')[1]) : '@undefineds.co/xpod-' + family))! }))
       .filter(row => row.identity && frontier.frontier.includes(row.identity.package))
       .sort((left, right) => normalized.cohort.order.indexOf(left.identity.package) - normalized.cohort.order.indexOf(right.identity.package));
     if (!ready.length) continue;

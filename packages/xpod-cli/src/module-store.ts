@@ -3,11 +3,12 @@ import { constants as fsConstants, createReadStream } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { constants, homedir } from 'node:os';
 import path from 'node:path';
-import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { t as listTar, x as extractTar } from 'tar';
 import { CliCommandError } from './lib/output';
 import {
-  MODULE_API_VERSION, MODULE_PAYLOAD_PATH, MODULE_VERSION_PATTERN as VERSION, moduleDefinition, modulePackageName, moduleTarget,
+  MODULE_ANY_PLATFORM, MODULE_API_VERSION, MODULE_DEPENDENCY_INSTALL_ARGS, MODULE_VERSION_PATTERN as VERSION,
+  moduleDefinition, moduleIsCrossPlatform, modulePackageName, moduleTarget,
   type ModuleId,
 } from './module-catalog';
 import { createModuleInstallDiagnostics, type ModuleInstallDiagnosticObserver,
@@ -23,7 +24,7 @@ const SEED_COPY_CONCURRENCY = 8;
 const safePath = (name: unknown): name is string => typeof name === 'string' && name.length > 0 && !name.includes('\\') && !path.isAbsolute(name)
   && name.split('/').every(part => part && part !== '.' && part !== '..');
 const error = (code: string, message: string) => new CliCommandError(code, message);
-/** Bounds shared by the registry archive and its inner payload. */
+/** Bounds of a registry archive. */
 const ARCHIVE_ENTRY_LIMIT = 50_000;
 const ARCHIVE_EXPANDED_LIMIT = 2 * 1024 * 1024 * 1024;
 async function archiveMembersSafe(file: string, accept: (name: string) => boolean): Promise<boolean> {
@@ -35,22 +36,62 @@ async function archiveMembersSafe(file: string, accept: (name: string) => boolea
   } });
   return safe;
 }
-/**
- * npm refuses uploads of tens of thousands of files, so a registry copy may hold
- * its files in one inner archive. Restore the published layout before any check;
- * the unchanged inventory verification then binds every restored file.
- */
-async function expandPayload(packageDirectory: string): Promise<void> {
-  const payload = (JSON.parse(await readFile(path.join(packageDirectory, 'package.json'), 'utf8')).xpodModule as ModuleManifest | undefined)?.payload;
-  if (payload === undefined) return;
-  if (!payload || payload.path !== MODULE_PAYLOAD_PATH || !/^[a-f0-9]{64}$/.test(payload.sha256) || !Number.isSafeInteger(payload.size) || payload.size <= 0) {
-    throw error('module_payload_invalid', 'Module payload declaration is invalid.');
+/** A host-built package matches its host; a cross-platform module may declare `any`. */
+function platformMatches(manifest: ModuleManifest, row: InstalledModule): boolean {
+  if (manifest.platform === row.platform && manifest.arch === row.arch) return true;
+  return moduleIsCrossPlatform(row.id) && manifest.platform === MODULE_ANY_PLATFORM && manifest.arch === MODULE_ANY_PLATFORM;
+}
+/** The dependency installer: this process when it is Bun, otherwise Bun on PATH. */
+async function bunExecutable(): Promise<string> {
+  if (process.versions.bun) return process.execPath;
+  for (const directory of (process.env.PATH ?? '').split(path.delimiter)) {
+    if (!directory || !path.isAbsolute(directory)) continue;
+    const candidate = path.join(directory, 'bun');
+    try { await access(candidate, fsConstants.X_OK); return await realpath(candidate); } catch { /* next */ }
   }
-  const archive = path.join(packageDirectory, payload.path); const stat = await lstat(archive);
-  if (!stat.isFile() || stat.size !== payload.size || await fileDigest(archive) !== payload.sha256) throw error('module_payload_invalid', 'Module payload does not match its manifest.');
-  if (!await archiveMembersSafe(archive, name => name !== 'package.json' && name !== payload.path)) throw error('module_archive_invalid', 'Module archive has unsafe or unsupported members.');
-  extractTar({ file: archive, cwd: packageDirectory, strict: true, keep: true, noChmod: false, noMtime: true, sync: true });
-  await rm(archive);
+  throw error('module_installer_missing', 'Installing this module needs Bun (https://bun.sh).');
+}
+async function installDependencies(packageDirectory: string): Promise<void> {
+  const executable = await bunExecutable();
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(executable, [...MODULE_DEPENDENCY_INSTALL_ARGS], { cwd: packageDirectory, env: process.env, stdio: ['ignore', 'ignore', 'pipe'] });
+    let tail = '';
+    child.stderr.on('data', (chunk: Buffer) => { tail = (tail + chunk.toString()).slice(-4096); });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 15 * 60_000);
+    child.once('error', cause => { clearTimeout(timer); reject(cause); });
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(error('module_dependencies_failed', `Module dependency installation failed (${signal ?? code}): ${tail.trim().split('\n').slice(-3).join(' ')}`));
+    });
+  });
+}
+/** Record every installed dependency file and the installer's bin links; links must stay inside the package. */
+async function dependencyInventory(directory: string): Promise<DependencyInventory> {
+  const packageDirectory = path.join(directory, 'package');
+  const inventory: DependencyInventory = { schemaVersion: 1, files: [], links: [] };
+  const visit = async (relative: string): Promise<void> => {
+    for (const entry of await readdir(path.join(packageDirectory, relative), { withFileTypes: true })) {
+      const name = `${relative}/${entry.name}`; const absolute = path.join(packageDirectory, name);
+      if (entry.isSymbolicLink()) {
+        inventory.links.push({ path: name, target: await readlink(absolute) });
+      } else if (entry.isDirectory()) await visit(name);
+      else if (entry.isFile()) {
+        const stat = await lstat(absolute);
+        inventory.files.push({ path: name, sha256: await fileDigest(absolute), size: stat.size, mode: stat.mode & 0o777 });
+      } else throw error('module_dependencies_invalid', 'Installed dependencies contain an unsupported entry.');
+    }
+  };
+  await visit(DEPENDENCY_ROOT);
+  for (const link of inventory.links) await assertContainedLink(packageDirectory, link);
+  inventory.files.sort((a, b) => a.path.localeCompare(b.path)); inventory.links.sort((a, b) => a.path.localeCompare(b.path));
+  return inventory;
+}
+async function assertContainedLink(packageDirectory: string, link: { path: string; target: string }): Promise<void> {
+  if (!BIN_LINK.test(link.path) || path.isAbsolute(link.target)) throw error('module_link_rejected', 'Module artifacts cannot contain links.');
+  const resolved = await realpath(path.join(packageDirectory, link.path)).catch(() => '');
+  const base = await realpath(packageDirectory);
+  if (!resolved.startsWith(base + path.sep) || !(await lstat(resolved)).isFile()) throw error('module_link_rejected', 'Module artifacts cannot contain links.');
 }
 async function fileDigest(filename: string): Promise<string> {
   const hash = createHash('sha256');
@@ -60,9 +101,19 @@ async function fileDigest(filename: string): Promise<string> {
 export interface ModuleManifest {
   schemaVersion: 1; id: ModuleId; cliApiVersion: number; platform: string; arch: string; entry: string;
   files: { path: string; sha256: string; size: number; mode: number }[];
-  /** Present only on registry copies whose files travel in one inner archive. */
-  payload?: { path: string; sha256: string; size: number };
+  /** Present when dependencies are installed from the shipped lockfile (docs/module-publication-v2.md §10). */
+  install?: { lockfile: string };
 }
+/** Local record of an installed dependency tree: every file, plus the bin links the installer creates. */
+interface DependencyInventory {
+  schemaVersion: 1;
+  files: { path: string; sha256: string; size: number; mode: number }[];
+  links: { path: string; target: string }[];
+}
+/** Lives beside `package/`, so it is never part of the published inventory. */
+const DEPENDENCY_INVENTORY = '.xpod-dependencies.json';
+const DEPENDENCY_ROOT = 'node_modules';
+const BIN_LINK = /^(?:node_modules\/(?:@[^/]+\/)?[^/]+\/)*node_modules\/\.bin\/[^/]+$/u;
 export interface InstalledModule {
   id: ModuleId; package: string; version: string;
   /**
@@ -76,6 +127,8 @@ export interface InstalledModule {
   platform: string; arch: string;
   /** sha256 of the installed `package.json`; always the authority for verify(). */
   manifestSha256: string;
+  /** sha256 of the local dependency inventory, for modules that install dependencies. */
+  dependencyInventorySha256?: string;
 }
 export interface StoreOptions {
   root?: string; platform?: string; arch?: string; fetch?: typeof fetch;
@@ -133,13 +186,15 @@ export class ModuleStore {
     return path.join(root, row.id, `${this.platform}-${this.arch}`, row.version);
   }
   private pointer(id: ModuleId) { return path.join(this.root, id, `${this.platform}-${this.arch}`, 'current.json'); }
-  private async verify(directory: string, row: InstalledModule, diagnostics = createModuleInstallDiagnostics()): Promise<ModuleManifest> {
+  /** `pending` checks a staged package whose declared dependencies are not installed yet. */
+  private async verify(directory: string, row: InstalledModule, diagnostics = createModuleInstallDiagnostics(),
+    dependencies: 'installed' | 'pending' = 'installed'): Promise<ModuleManifest> {
     const manifest = await diagnostics.run('verify-manifest', async () => {
       const source = await readFile(path.join(directory, 'package', 'package.json'));
       if (createHash('sha256').update(source).digest('hex') !== row.manifestSha256) throw error('module_manifest_changed', 'Installed module manifest changed.');
       const pkg = JSON.parse(source.toString()); const manifest: ModuleManifest = pkg.xpodModule;
       if (pkg.name !== row.package || pkg.version !== row.version || manifest?.schemaVersion !== 1
-        || manifest.id !== row.id || manifest.cliApiVersion !== MODULE_API_VERSION || manifest.platform !== row.platform || manifest.arch !== row.arch
+        || manifest.id !== row.id || manifest.cliApiVersion !== MODULE_API_VERSION || !platformMatches(manifest, row)
         || !safePath(manifest.entry) || !manifest.entry.endsWith('.mjs') || !Array.isArray(manifest.files) || !manifest.files.length) throw error('module_contract_invalid', 'Module is incompatible with this CLI or platform.');
       return manifest;
     });
@@ -151,16 +206,47 @@ export class ModuleStore {
         names.add(file.path);
       }
       if (!names.has(manifest.entry)) throw error('module_entry_unbound', 'Module entry is missing from its inventory.');
+      if (manifest.install !== undefined && (!manifest.install || manifest.install.lockfile !== 'bun.lock' || !names.has(manifest.install.lockfile))) {
+        throw error('module_inventory_invalid', 'Module dependency declaration is invalid.');
+      }
       await checkInventoryFiles(manifest.files, async file => {
         const absolute = path.join(directory, 'package', file.path); const stat = await lstat(absolute);
         if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== file.size || (stat.mode & 0o777) !== file.mode
           || await fileDigest(absolute) !== file.sha256) throw error('module_file_changed', 'Installed module contents changed.');
       });
     });
+    const links = new Map<string, string>();
+    if (manifest.install && dependencies === 'installed') await diagnostics.run('verify-dependencies', async () => {
+      const bytes = await readFile(path.join(directory, DEPENDENCY_INVENTORY)).catch(() => undefined);
+      if (!bytes || !row.dependencyInventorySha256 || createHash('sha256').update(bytes).digest('hex') !== row.dependencyInventorySha256) {
+        throw error('module_dependencies_changed', 'Installed module dependencies changed.');
+      }
+      const inventory: DependencyInventory = JSON.parse(bytes.toString());
+      if (inventory.schemaVersion !== 1 || !Array.isArray(inventory.files) || !Array.isArray(inventory.links)) throw error('module_dependencies_changed', 'Installed module dependencies changed.');
+      for (const file of inventory.files) {
+        if (!safePath(file.path) || !file.path.startsWith(`${DEPENDENCY_ROOT}/`) || names.has(file.path) || !/^[a-f0-9]{64}$/.test(file.sha256)) {
+          throw error('module_dependencies_changed', 'Installed module dependencies changed.');
+        }
+        names.add(file.path);
+      }
+      await checkInventoryFiles(inventory.files, async file => {
+        const absolute = path.join(directory, 'package', file.path); const stat = await lstat(absolute);
+        if (!stat.isFile() || stat.size !== file.size || (stat.mode & 0o777) !== file.mode || await fileDigest(absolute) !== file.sha256) {
+          throw error('module_dependencies_changed', 'Installed module dependencies changed.');
+        }
+      });
+      for (const link of inventory.links) {
+        if (!safePath(link.path) || await readlink(path.join(directory, 'package', link.path)).catch(() => undefined) !== link.target) {
+          throw error('module_dependencies_changed', 'Installed module dependencies changed.');
+        }
+        await assertContainedLink(path.join(directory, 'package'), link);
+        links.set(link.path, link.target);
+      }
+    });
     const visit = async (relative = ''): Promise<void> => {
       for (const entry of await readdir(path.join(directory, 'package', relative), { withFileTypes: true })) {
         const name = relative ? `${relative}/${entry.name}` : entry.name;
-        if (entry.isSymbolicLink()) throw error('module_link_rejected', 'Module artifacts cannot contain links.');
+        if (entry.isSymbolicLink()) { if (links.has(name)) continue; throw error('module_link_rejected', 'Module artifacts cannot contain links.'); }
         if (entry.isDirectory()) await visit(name);
         else if (!entry.isFile() || (name !== 'package.json' && !names.has(name))) throw error('module_inventory_invalid', 'Module contains an unbound file.');
       }
@@ -269,7 +355,6 @@ export class ModuleStore {
       await rm(tarball);
       // Registry copies may pack their files into one inner archive; restore the
       // published layout before the unchanged inventory verification binds them.
-      await diagnostics.run('payload-extract', () => expandPayload(path.join(stage, 'package')));
       const row = await diagnostics.run('manifest-modes', async () => {
         const source = await readFile(path.join(stage, 'package/package.json'));
         const row: InstalledModule = { id: definition.id, package: packageName, version: metadata.version, integrity: metadata.dist.integrity,
@@ -282,7 +367,16 @@ export class ModuleStore {
         }
         return row;
       });
-      await this.verify(stage, row, diagnostics);
+      const staged = await this.verify(stage, row, diagnostics, 'pending');
+      if (staged.install) {
+        await diagnostics.run('dependency-install', () => installDependencies(path.join(stage, 'package')));
+        row.dependencyInventorySha256 = await diagnostics.run('dependency-inventory', async () => {
+          const bytes = Buffer.from(JSON.stringify(await dependencyInventory(stage)));
+          await writeFile(path.join(stage, DEPENDENCY_INVENTORY), bytes, { mode: 0o600 });
+          return createHash('sha256').update(bytes).digest('hex');
+        });
+        await this.verify(stage, row, diagnostics);
+      }
       const destination = this.directory(row);
       let destinationNeedsPublish = false;
       try { await lstat(destination); await this.verify(destination, row, diagnostics); }

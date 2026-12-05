@@ -133,15 +133,13 @@ jobs:
       - id: targets
         run: bun -e 'const {productTargets}=await import("./scripts/module-product-targets.ts");console.log("matrix="+JSON.stringify({include:productTargets("api").filter(row=>row.nativeSourceAvailable).map(({target,runner})=>({target,runner}))}));' >> "$GITHUB_OUTPUT"
 
-  # Each platform package is built, checked and installed on its own native runner.
+  # The API is one cross-platform package (docs/module-publication-v2.md §10): built and
+  # checked once, published with its dependencies declared, and installed on every platform.
   api-build:
     needs: [api-targets, build]
     if: ${{ !cancelled() && needs.api-targets.result == 'success' && (inputs.mode == 'publish' || needs.build.result == 'success') }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.api-targets.outputs.matrix) }}
-    name: api-build (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    name: api-build
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -154,43 +152,88 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Produce the API platform package
+      - name: Produce the API package
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           umask 077
           mkdir -p "$GITHUB_WORKSPACE/.test-data"
-          root="$GITHUB_WORKSPACE/.test-data/api-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ matrix.target }}"
+          root="$GITHUB_WORKSPACE/.test-data/api-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "API_PRODUCT_ROOT=$root" >> "$GITHUB_ENV"
-          python3 scripts/api-module-producer.py --target "${{ matrix.target }}" --out "$root" \
+          python3 scripts/api-module-producer.py --target linux-x64 --out "$root" \
             --workspace-recipe api-ui-root-minimal-v2 \
             --notice-supplement packages/xpod-api/notice-supplements
       # The producer installs only the API workspaces; the release scripts need the root ones.
       - run: bun install --frozen-lockfile
+      - name: Stamp, check and convert to the install-time dependency form
+        env:
+          MODULE_RELEASE_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/module-release .test-data/api-release
+          staged=".test-data/api-release/api-staged.tgz"
+          stamp_args=(--directory packages/xpod-api)
+          # Check mode can verify a private preview. Publication still needs release admission.
+          if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
+            stamp_args+=(--publishable)
+          fi
+          bun scripts/module-release/stamp-repository.ts "$API_PRODUCT_ROOT/product.tgz" "$staged" "${stamp_args[@]}"
+          # Licence, native and size checks read the complete staged closure.
+          bun scripts/module-release/check-package.ts "$staged" --module api --target linux-x64 --out reports/package
+          # Replace the closure with exact dependencies, the pruned repository lock and its patches;
+          # the conversion fails unless a frozen install reproduces the checked closure.
+          bun scripts/module-release/dependency-form.ts "$staged" dist/module-release/api.tgz --directory packages/xpod-api
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-release-api-package-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-api-reports-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+
+  # The same package is installed through the CLI on each supported platform's own runner.
+  api-install:
+    needs: [api-targets, api-build, build]
+    if: ${{ !cancelled() && needs.api-build.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.api-targets.outputs.matrix) }}
+    name: api-install (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-release-api-package-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release
       - name: Download the same-source CLI and client for check mode
         if: ${{ inputs.mode == 'check' }}
         uses: actions/download-artifact@v4
         with:
           name: module-release-cli-packages-${{ github.sha }}-${{ github.run_id }}
           path: dist/cli
-      - name: Stamp, check and install with the CLI it ships for
+      - name: Install with the CLI it ships for and start under Bun and Node
         env:
           MODULE_RELEASE_MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
-          mkdir -p dist/module-release dist/cli
-          tarball="dist/module-release/api-${{ matrix.target }}.tgz"
-          stamp_args=(--directory packages/xpod-api)
-          # Check mode can verify a private preview. Publication still needs release admission.
-          if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
-            stamp_args+=(--publishable)
-          fi
-          bun scripts/module-release/stamp-repository.ts "$API_PRODUCT_ROOT/product.tgz" "$tarball" "${stamp_args[@]}"
-          bun scripts/module-release/check-package.ts "$tarball" --module api --target "${{ matrix.target }}" --out reports/package
-          # npm answers 503 to uploads of tens of thousands of files: publish the checked files in one
-          # inner archive, which the CLI restores before verifying every file against the inventory.
-          bun scripts/module-release/payload-pack.ts "$tarball" "$tarball.npm" && mv "$tarball.npm" "$tarball"
+          mkdir -p dist/cli
           if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
             # A release uses the CLI and client versions already on the registry.
             for role in cli client; do
@@ -199,13 +242,7 @@ jobs:
               mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
             done
           fi
-          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package "$tarball" --runtimes bun,node --out reports/install
-      - uses: actions/upload-artifact@v4
-        with:
-          name: module-release-api-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}
-          path: dist/module-release/
-          if-no-files-found: error
-          overwrite: true
+          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package dist/module-release/api.tgz --runtimes bun,node --out reports/install
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -294,8 +331,8 @@ jobs:
           overwrite: true
 
   publish:
-    needs: [check, api-build, pi-durable-check]
-    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || needs.api-build.result == 'success' || needs.pi-durable-check.result == 'success') }}
+    needs: [check, api-build, api-install, pi-durable-check]
+    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || (needs.api-build.result == 'success' && needs.api-install.result == 'success') || needs.pi-durable-check.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # id-token signs the npm provenance statement; only this job holds it and the token.
@@ -401,7 +438,7 @@ jobs:
             npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null
             mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
           done
-          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package "dist/registry/api-${{ matrix.target }}.tgz" --runtimes bun,node --out reports/registry-install
+          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package dist/registry/api.tgz --runtimes bun,node --out reports/registry-install
 
   pi-durable-registry-install:
     needs: [pi-durable-targets, verify]

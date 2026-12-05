@@ -22,9 +22,8 @@ const foreignPlatform = hostTarget.platform === 'linux' ? 'darwin' : 'linux';
 const coreSource = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src');
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 async function fixture(options: { version?: string; api?: number; link?: boolean; drift?: boolean; wrongPlatform?: boolean; source?: string;
-  id?: 'afs' | 'pi-durable' | 'claude-acp'; platform?: string; arch?: string;
-  inventoryCase?: 'many' | 'late-tamper' | 'duplicate' | 'extra'; archiveMtime?: Date; blockedParent?: boolean; beforeArchive?: (storeRoot: string) => Promise<void>;
-  payload?: 'valid' | 'digest' | 'manifest' | 'traversal' | 'unbound' } = {}) {
+  id?: 'afs' | 'api' | 'pi-durable' | 'claude-acp'; platform?: string; arch?: string; manifestPlatform?: string; dependencies?: boolean;
+  inventoryCase?: 'many' | 'late-tamper' | 'duplicate' | 'extra'; archiveMtime?: Date; blockedParent?: boolean; beforeArchive?: (storeRoot: string) => Promise<void> } = {}) {
   const base = path.resolve('.test-data/cli-modules'); await mkdir(base, { recursive: true });
   const root = await mkdtemp(path.join(base, 'case-')); roots.push(root);
   const packageRoot = path.join(root, 'input/package'); await mkdir(path.join(packageRoot, 'dist'), { recursive: true });
@@ -32,7 +31,8 @@ async function fixture(options: { version?: string; api?: number; link?: boolean
   const id = options.id ?? 'afs';
   const platform = options.platform ?? hostTarget.platform; const arch = options.arch ?? hostTarget.arch;
   const packageName = modulePackageName(id, platform, arch)!;
-  const manifest: ModuleManifest = { schemaVersion: 1, id, cliApiVersion: options.api ?? 1, platform: options.wrongPlatform ? foreignPlatform : platform, arch, entry: 'dist/entry.mjs',
+  const manifest: ModuleManifest = { schemaVersion: 1, id, cliApiVersion: options.api ?? 1,
+    platform: options.manifestPlatform ?? (options.wrongPlatform ? foreignPlatform : platform), arch: options.manifestPlatform ?? arch, entry: 'dist/entry.mjs',
     files: [{ path: 'dist/entry.mjs', sha256: createHash('sha256').update(options.drift ? 'different' : source).digest('hex'), size: Buffer.byteLength(source), mode: 0o644 }] };
   await writeFile(path.join(packageRoot, 'dist/entry.mjs'), source); await chmod(path.join(packageRoot, 'dist/entry.mjs'), 0o644);
   if (options.inventoryCase) {
@@ -46,9 +46,9 @@ async function fixture(options: { version?: string; api?: number; link?: boolean
     if (options.inventoryCase === 'duplicate') manifest.files.push({ ...manifest.files[12] });
     if (options.inventoryCase === 'extra') await writeFile(path.join(packageRoot, 'dist/undeclared.txt'), 'unbound');
   }
-  if (options.payload) await toPayloadForm(packageRoot, manifest, options.payload);
-  await writeFile(path.join(packageRoot, 'package.json'), JSON.stringify({ name: packageName, version, xpodModule: manifest,
-    scripts: { postinstall: 'exit 99' } }));
+  const dependencies = options.dependencies ? await withLocalDependency(packageRoot, manifest, packageName, version) : undefined;
+  await writeFile(path.join(packageRoot, 'package.json'), JSON.stringify({ name: packageName, version, ...(dependencies ? { dependencies } : {}),
+    xpodModule: manifest, scripts: { postinstall: 'exit 99' } }));
   if (options.link) await symlink('/etc/passwd', path.join(packageRoot, 'escape'));
   const tarball = path.join(root, 'module.tgz'); await packTar({ gzip: true, file: tarball, cwd: path.dirname(packageRoot), mtime: options.archiveMtime }, ['package']);
   if (options.blockedParent) {
@@ -74,25 +74,27 @@ async function fixture(options: { version?: string; api?: number; link?: boolean
     corrupt: () => { corrupt = true; }, deny: () => { denied = true; } };
 }
 
-/** Move every file into the registry payload archive, optionally hostile, the way module-release publishes it. */
-async function toPayloadForm(packageRoot: string, manifest: ModuleManifest, kind: 'valid' | 'digest' | 'manifest' | 'traversal' | 'unbound') {
-  const archive = path.join(packageRoot, 'payload.tar');
-  if (kind === 'valid' || kind === 'digest') await packTar({ file: archive, cwd: packageRoot, portable: true }, manifest.files.map(file => file.path));
-  else {
-    const extra: [string, string] = kind === 'manifest' ? ['package.json', '{}'] : kind === 'traversal' ? ['../escape.txt', 'escaped'] : ['dist/unbound.txt', 'unbound'];
-    const members: [string, Buffer][] = [...await Promise.all(manifest.files.map(async file => [file.path, await readFile(path.join(packageRoot, file.path))] as [string, Buffer])),
-      [extra[0], Buffer.from(extra[1])]];
-    const chunks: Buffer[] = [];
-    for (const [name, body] of members) {
-      const header = new Header({ path: name, type: 'File', mode: 0o644, size: body.length }); header.encode();
-      chunks.push(header.block!, body, Buffer.alloc((512 - body.length % 512) % 512));
-    }
-    chunks.push(Buffer.alloc(1024)); await writeFile(archive, Buffer.concat(chunks));
+/**
+ * Declare one dependency shipped inside the package (no registry needed) and the
+ * lockfile bun writes for it, the way module-release publishes install-time dependencies.
+ */
+async function withLocalDependency(packageRoot: string, manifest: ModuleManifest, name: string, version: string) {
+  const files: Record<string, string> = {
+    'vendor/local-dep/package.json': JSON.stringify({ name: 'local-dep', version: '1.0.0', main: 'index.js', bin: { 'local-dep': 'index.js' } }),
+    'vendor/local-dep/index.js': 'module.exports = 41;\n',
+  };
+  for (const [relative, contents] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(packageRoot, relative)), { recursive: true });
+    await writeFile(path.join(packageRoot, relative), contents); await chmod(path.join(packageRoot, relative), 0o644);
+    manifest.files.push({ path: relative, sha256: createHash('sha256').update(contents).digest('hex'), size: Buffer.byteLength(contents), mode: 0o644 });
   }
-  const bytes = await readFile(archive);
-  manifest.payload = { path: 'payload.tar', sha256: createHash('sha256').update(kind === 'digest' ? 'other' : bytes).digest('hex'), size: bytes.length };
-  for (const file of manifest.files) await rm(path.join(packageRoot, file.path));
-  await rm(path.join(packageRoot, 'dist'), { recursive: true, force: true });
+  const dependencies = { 'local-dep': 'file:./vendor/local-dep' };
+  await writeFile(path.join(packageRoot, 'package.json'), JSON.stringify({ name, version, dependencies }));
+  expect(spawnSync('bun', ['install', '--lockfile-only', '--ignore-scripts'], { cwd: packageRoot, encoding: 'utf8' }).status).toBe(0);
+  const lock = await readFile(path.join(packageRoot, 'bun.lock')); await chmod(path.join(packageRoot, 'bun.lock'), 0o644);
+  manifest.files.push({ path: 'bun.lock', sha256: createHash('sha256').update(lock).digest('hex'), size: lock.length, mode: 0o644 });
+  manifest.install = { lockfile: 'bun.lock' };
+  return dependencies;
 }
 
 for (const runtime of ['bun', 'node']) test(`${runtime}: extraction failure closes writes before staging cleanup and preserves the original error`, async () => {
@@ -143,19 +145,35 @@ test('first use installs once, pins the version, relays exit status and never ex
   expect((await f.store.current('afs'))?.version).toBe('0.1.0');
   expect((await readdir(path.join(f.store.root, 'afs', hostDir))).some(name => name.startsWith('.install-'))).toBe(false);
 });
-test('a registry payload copy installs the same files, runs and keeps no payload archive', async () => {
-  const f = await fixture({ payload: 'valid', inventoryCase: 'many' });
-  expect(await f.store.run('afs', ['5'])).toBe(5);
-  const installed = path.join(f.store.root, 'afs', hostDir, (await f.store.current('afs'))!.version, 'package');
-  expect((await readdir(installed)).sort()).toEqual(['dist', 'package.json']);
-  expect(await readFile(path.join(installed, 'dist/file-11.txt'), 'utf8')).toBe('inventory-11');
+const dependencySource = "import value from 'local-dep';\nprocess.exit(value + Number(process.argv[2] ?? 0));\n";
+test('declared dependencies install from the shipped lockfile without scripts and run', async () => {
+  const f = await fixture({ dependencies: true, source: dependencySource });
+  expect(await f.store.run('afs', ['1'])).toBe(42);
+  const row = (await f.store.current('afs'))!;
+  expect(row.dependencyInventorySha256).toMatch(/^[a-f0-9]{64}$/);
+  const installed = path.join(f.store.root, 'afs', hostDir, row.version);
+  expect(JSON.parse(await readFile(path.join(installed, '.xpod-dependencies.json'), 'utf8')).files.map((file: { path: string }) => file.path))
+    .toContain('node_modules/local-dep/index.js');
 });
-for (const [kind, code] of [['digest', 'module_payload_invalid'], ['manifest', 'module_archive_invalid'], ['traversal', 'module_archive_invalid'],
-  ['unbound', 'module_inventory_invalid']] as const) test(`a ${kind} payload is refused before any selection`, async () => {
-  const f = await fixture({ payload: kind });
-  expect((await f.store.install('afs').then(() => undefined, error => error))?.code).toBe(code);
-  expect(await f.store.current('afs')).toBeUndefined();
-  expect((await readdir(path.join(f.store.root, 'afs', hostDir))).some(name => name.startsWith('.install-'))).toBe(false);
+test('a changed installed dependency is refused at the next start', async () => {
+  const f = await fixture({ dependencies: true, source: dependencySource });
+  const row = await f.store.install('afs');
+  await writeFile(path.join(f.store.root, 'afs', hostDir, row.version, 'package/node_modules/local-dep/index.js'), 'module.exports = 0;\n');
+  expect((await f.store.current('afs').then(() => undefined, error => error))?.code).toBe('module_dependencies_changed');
+});
+test('only the installer\'s recorded bin links are accepted among dependencies', async () => {
+  const f = await fixture({ dependencies: true, source: dependencySource });
+  const row = await f.store.install('afs');
+  const packageDirectory = path.join(f.store.root, 'afs', hostDir, row.version, 'package');
+  expect((await lstat(path.join(packageDirectory, 'node_modules/.bin/local-dep'))).isSymbolicLink()).toBe(true);
+  await symlink('../dist/entry.mjs', path.join(packageDirectory, 'node_modules/sneaky'));
+  expect((await f.store.current('afs').then(() => undefined, error => error))?.code).toBe('module_link_rejected');
+});
+test('only a cross-platform module may declare the any platform', async () => {
+  const shared = await fixture({ id: 'api', manifestPlatform: 'any' });
+  expect((await shared.store.install('api')).package).toBe('@undefineds.co/xpod-api');
+  const hostOnly = await fixture({ manifestPlatform: 'any' });
+  expect((await hostOnly.store.install('afs').then(() => undefined, error => error))?.code).toBe('module_contract_invalid');
 });
 test('archive integrity failure leaves no selection or partial install', async () => {
   const f = await fixture(); f.corrupt();
@@ -415,11 +433,11 @@ test('diagnostics: successful phases are ordered, bounded and do not disclose pa
   } });
   const installed = await f.store.install('afs', '0.1.0', event => events.push(event));
   expect(installed.version).toBe('0.1.0');
-  const phases = ['lock-acquire', 'metadata', 'archive-download-hash', 'archive-scan', 'archive-extract', 'payload-extract', 'manifest-modes',
+  const phases = ['lock-acquire', 'metadata', 'archive-download-hash', 'archive-scan', 'archive-extract', 'manifest-modes',
     'verify-manifest', 'verify-files', 'verify-walk', 'publish', 'cleanup'];
   expect(events.filter(event => event.state === 'started').map(event => event.phase)).toEqual(phases);
   expect(events.map(event => event.state)).toEqual(phases.flatMap(() => ['started', 'completed']));
-  expect(events.length).toBe(24);
+  expect(events.length).toBe(22);
   for (let index = 0; index < events.length; index++) {
     const event = events[index];
     expect(event.kind).toBe('module-install-phase');

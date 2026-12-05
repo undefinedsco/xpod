@@ -5,7 +5,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { planIndependentRelease, type ReleaseInput } from '../../scripts/independent-release-plan';
 import { validatePublicationCohort, publicationGates, type PublicationProductDescriptor } from '../../scripts/lib/independent-admission/publication';
-import { MODULE_TARGETS, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
+import { MODULE_TARGETS } from '../../packages/xpod-cli/src/module-catalog';
+// Historical products, published one package per target, are what this admission verifies.
+import { historicalModulePackageName as modulePackageName } from '../../scripts/lib/independent-admission/historical-package-name';
 
 // Synthetic tiny archives exercise the planning contract, never release qualification.
 const roots: string[] = [];

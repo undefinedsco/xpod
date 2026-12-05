@@ -6,7 +6,8 @@ import ts from 'typescript';
 import { externalRuntimeLauncher } from '../../../packages/xpod-cli/src/launcher';
 import type { AdmissionContext, CollectedAdmissionContext, OriginalReference } from './index';
 import type { RuntimeClosureFacts as CentralRuntimeClosureFacts, RuntimeClosureResult as CentralRuntimeClosureResult, CollectedArtifactView, DerivedSourceView } from './artifact-contract';
-import { moduleDefinition, modulePackageName, MODULE_TARGETS, MODULE_API_VERSION } from '../../../packages/xpod-cli/src/module-catalog';
+import { moduleDefinition, MODULE_TARGETS, MODULE_API_VERSION } from '../../../packages/xpod-cli/src/module-catalog';
+import { historicalModulePackageName } from './historical-package-name';
 import { safeMaterialPath, sourceFileIndex } from '../../../packages/xpod-cli/src/source-materials';
 import { verifyNativeMaterialTarget } from '../physical-module-native';
 import { PI_DURABLE_DEVICE_ENTRY, PI_DURABLE_PRODUCT_WORKFLOW } from '../../pi-durable/product-contract';
@@ -163,7 +164,7 @@ function inspectRuntimeClosure(evidence: unknown, context: Omit<AdmissionContext
     const module = pkg.xpodModule;
     if (!target || !object(module) || module.schemaVersion !== 1 || module.cliApiVersion !== MODULE_API_VERSION || moduleDefinition(module.id)?.id !== module.id
       || module.platform !== target.platform || module.arch !== target.arch
-      || modulePackageName(module.id, target.platform, target.arch) !== context.package || !Array.isArray(module.files) || !module.files.length || !safeMaterialPath(module.entry) || !module.entry.endsWith('.mjs')) fail('catalog/target binding mismatch');
+      || historicalModulePackageName(module.id, target.platform, target.arch) !== context.package || !Array.isArray(module.files) || !module.files.length || !safeMaterialPath(module.entry) || !module.entry.endsWith('.mjs')) fail('catalog/target binding mismatch');
     if (module.files.some((file: any) => !object(file))) fail('invalid packed inventory');
     sourceFileIndex(module.files.map((file: any) => ({ path: file.path, sha256: file.sha256, sizeBytes: file.size })));
     const declared = new Set<string>();
@@ -721,7 +722,7 @@ export function verifyCollectedRuntimeClosure(_evidence: unknown, context: Colle
   // those bytes; a synthetic fixture or a divergent route stays pending.
   const piTarget = identity.target ? MODULE_TARGETS.find(row => row.platform + '-' + row.arch === identity.target) : undefined;
   const piDurable = material.producer.workflowPath === PI_DURABLE_PRODUCT_WORKFLOW;
-  const piExact = Boolean(piTarget && modulePackageName('pi-durable', piTarget.platform, piTarget.arch) === identity.package);
+  const piExact = Boolean(piTarget && historicalModulePackageName('pi-durable', piTarget.platform, piTarget.arch) === identity.package);
   if (piDurable || piExact) {
     if (!piDurable || !piExact) fail('Pi Durable routing identity mismatch');
     if (!piDurableRegistrySourceReadback({ artifact: context.collectedArtifact, source: context.derivedSource })) {

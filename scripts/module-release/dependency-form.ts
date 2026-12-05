@@ -1,0 +1,257 @@
+#!/usr/bin/env bun
+/**
+ * Turn a checked module tarball into the install-time dependency form published to npm
+ * (docs/module-publication-v2.md §10).
+ *
+ * The producer stages the complete runtime closure under `node_modules`. Here that closure
+ * is replaced by what reproduces it: exact `dependencies` (runtime roots plus the packages
+ * that satisfy peers), the repository `resolutions`, a `bun.lock` pruned from the
+ * repository lock (so every version and integrity is the tested one) and bun patches for
+ * every dependency file the repository patched. Nothing is trusted from the derivation:
+ * a frozen, script-free install of the result must reproduce every staged dependency file
+ * at the same path, byte for byte, or the conversion fails.
+ *
+ * Usage: bun scripts/module-release/dependency-form.ts <in.tgz> <out.tgz> --directory <packages/xpod-…>
+ */
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { c as createTar, x as extractTar } from 'tar';
+import { collectPhysicalDependencies, installedPackageRoot } from '../lib/physical-module-stage';
+import { MODULE_ANY_PLATFORM, MODULE_DEPENDENCY_INSTALL_ARGS, moduleIsCrossPlatform } from '../../packages/xpod-cli/src/module-catalog';
+
+const repoRoot = path.resolve(import.meta.dir, '../..');
+const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const LOCKFILE = 'bun.lock';
+const PATCHES = 'patches';
+
+function run(command: string, args: string[], cwd: string): void {
+  const result = spawnSync(command, args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  if (result.status !== 0) throw new Error(`${command} ${args.join(' ')} failed in ${cwd}:\n${result.stdout}${result.stderr}`);
+}
+
+function regularFiles(root: string, relative = ''): string[] {
+  const found: string[] = [];
+  if (!existsSync(path.join(root, relative))) return found;
+  for (const entry of readdirSync(path.join(root, relative), { withFileTypes: true })) {
+    const name = relative ? `${relative}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) found.push(...regularFiles(root, name));
+    else if (entry.isFile()) found.push(name);
+  }
+  return found;
+}
+
+/** ELF, Mach-O (thin and universal) and PE headers: native code that only fits one platform. */
+const NATIVE_MAGIC = [[0x7f, 0x45, 0x4c, 0x46], [0xcf, 0xfa, 0xed, 0xfe], [0xce, 0xfa, 0xed, 0xfe], [0xca, 0xfe, 0xba, 0xbe], [0x4d, 0x5a]];
+const isNative = (bytes: Buffer) => NATIVE_MAGIC.some(magic => magic.every((byte, index) => bytes[index] === byte));
+
+/** bun names patch files `<name with / escaped>@<version>.patch`. */
+const patchFileName = (name: string, version: string) => `${name.replace('/', '%2F')}@${version}.patch`;
+
+/** The dependency closure as the staged entry resolves it: runtime roots plus every peer provider. */
+function deriveDependencies(packageRoot: string, rootNames: string[]): Record<string, string> {
+  const owner = path.join(packageRoot, 'package.json');
+  const seeds = rootNames.map(name => installedPackageRoot(owner, name));
+  const graph = collectPhysicalDependencies(seeds);
+  const dependencies: Record<string, string> = {};
+  const add = (name: string, version: string) => {
+    if (dependencies[name] && dependencies[name] !== version) throw new Error(`Conflicting direct versions for ${name}: ${dependencies[name]} and ${version}`);
+    dependencies[name] = version;
+  };
+  for (const seed of seeds) {
+    const { manifest } = graph.get(seed)!;
+    add(manifest.name, manifest.version);
+  }
+  // A fresh install picks its own peer versions; pin the ones the staged closure used.
+  for (const { manifest, dependencies: edges } of graph.values()) {
+    for (const name of Object.keys(manifest.peerDependencies ?? {})) {
+      const target = edges.get(name);
+      if (target) add(name, graph.get(target)!.manifest.version);
+    }
+  }
+  return Object.fromEntries(Object.entries(dependencies).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+function install(files: Record<string, Buffer>, patches: Map<string, Buffer>, cleanup: string[]): string {
+  const target = mkdtempSync(path.join(tmpdir(), 'xpod-dependency-form-install-'));
+  cleanup.push(target);
+  for (const [name, bytes] of Object.entries(files)) writeFileSync(path.join(target, name), bytes);
+  if (patches.size) mkdirSync(path.join(target, PATCHES));
+  for (const [name, bytes] of patches) writeFileSync(path.join(target, PATCHES, name), bytes);
+  run('bun', [...MODULE_DEPENDENCY_INSTALL_ARGS], target);
+  return target;
+}
+
+interface PackageInstance { id: string; root: string; edges: string }
+/** Every package instance the roots reach, keyed by name@version, with the name@version each edge resolves to. */
+function closureOf(treeRoot: string, rootNames: string[]): Map<string, PackageInstance[]> {
+  const graph = collectPhysicalDependencies(rootNames.map(name => installedPackageRoot(path.join(treeRoot, 'package.json'), name)));
+  const id = (root: string) => { const { name, version } = graph.get(root)!.manifest; return `${name}@${version}`; };
+  const closure = new Map<string, PackageInstance[]>();
+  for (const [root, { dependencies }] of graph) {
+    const edges = JSON.stringify([...dependencies].map(([name, target]) => [name, id(target)]).sort(([a], [b]) => a.localeCompare(b)));
+    const instance = { id: id(root), root, edges };
+    closure.set(instance.id, [...(closure.get(instance.id) ?? []), instance]);
+  }
+  return closure;
+}
+
+/**
+ * The producer drops dependency command entrypoints (`bin`) it does not ship; an install
+ * creates them as bin links instead, which ModuleStore records and verifies. That manifest
+ * normalisation is not a patch to reproduce.
+ */
+function sameFile(file: string, installed: Buffer, staged: Buffer): boolean {
+  if (installed.equals(staged)) return true;
+  if (file !== 'package.json') return false;
+  const withoutBin = (bytes: Buffer) => { const manifest = JSON.parse(bytes.toString('utf8')); delete manifest.bin; return JSON.stringify(manifest); };
+  return withoutBin(installed) === withoutBin(staged);
+}
+
+/** A package's own files, without the packages nested under it. */
+function ownFiles(packageRoot: string): string[] {
+  return regularFiles(packageRoot).filter(file => !file.split('/').includes('node_modules'));
+}
+
+/**
+ * Compare a staged closure with an installed one. Placement may differ (the producer hoists
+ * its own way); identity may not: the same name@version set, the same resolved edges, and
+ * every staged file present with the same bytes. Returns the files that differ per name@version.
+ */
+function compareClosures(staged: Map<string, PackageInstance[]>, installed: Map<string, PackageInstance[]>): Map<string, { staged: string; installed: string; files: string[] }> {
+  const ids = (closure: Map<string, PackageInstance[]>) => [...closure.keys()].sort().join('\n');
+  if (ids(staged) !== ids(installed)) {
+    const missing = [...staged.keys()].filter(id => !installed.has(id)), extra = [...installed.keys()].filter(id => !staged.has(id));
+    throw new Error(`installed closure differs: missing ${missing.join(', ') || '-'}; extra ${extra.join(', ') || '-'}`);
+  }
+  const changed = new Map<string, { staged: string; installed: string; files: string[] }>();
+  for (const [id, instances] of staged) {
+    const targets = installed.get(id)!;
+    const edges = (rows: PackageInstance[]) => [...new Set(rows.map(row => row.edges))].sort().join('\n');
+    if (edges(instances) !== edges(targets)) throw new Error(`${id} resolves its dependencies differently once installed`);
+    const target = targets[0]!;
+    for (const instance of instances) {
+      const files = ownFiles(instance.root).filter(file => {
+        const installedFile = path.join(target.root, file);
+        if (!existsSync(installedFile)) throw new Error(`install does not provide ${id}/${file}`);
+        return !sameFile(file, readFileSync(installedFile), readFileSync(path.join(instance.root, file)));
+      });
+      if (!files.length) continue;
+      const previous = changed.get(id);
+      if (previous && previous.files.join('\n') !== files.join('\n')) throw new Error(`${id} is patched differently at different placements`);
+      changed.set(id, { staged: instance.root, installed: target.root, files });
+    }
+  }
+  return changed;
+}
+
+export async function toDependencyForm(input: string, output: string, directory: string): Promise<{ dependencies: number; patched: string[]; files: number }> {
+  if (!/^packages\/[a-z0-9-]+$/.test(directory)) throw new Error(`invalid package directory: ${directory}`);
+  const work = mkdtempSync(path.join(tmpdir(), 'xpod-dependency-form-'));
+  const cleanup: string[] = [work];
+  try {
+    await extractTar({ file: input, cwd: work, strict: true });
+    const root = path.join(work, 'package');
+    const manifestPath = path.join(root, 'package.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    const module = manifest.xpodModule;
+    if (!module || !Array.isArray(module.files)) throw new Error('package has no xpodModule inventory');
+    if (module.install !== undefined) throw new Error('package is already in the dependency form');
+    if (!existsSync(path.join(root, 'node_modules'))) throw new Error('package carries no dependency closure');
+
+    // Runtime roots: what the module manifest declares and what its bundles leave external.
+    const declared = Object.keys(JSON.parse(readFileSync(path.join(repoRoot, directory, 'package.json'), 'utf8')).dependencies ?? {});
+    const receipt = path.join(root, 'provenance/bundle-products.json');
+    const imports = existsSync(receipt)
+      ? (JSON.parse(readFileSync(receipt, 'utf8')).products as { runtimeImports?: { specifier: string }[] }[]).flatMap(product => (product.runtimeImports ?? []).map(row => row.specifier))
+      : [];
+    const dependencies = deriveDependencies(root, [...new Set([...declared, ...imports])].sort());
+
+    const repoManifest = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+    const project = { name: manifest.name, version: manifest.version, private: true, dependencies, resolutions: repoManifest.resolutions ?? {} } as Record<string, unknown>;
+    const lockOf = (description: Record<string, unknown>, patches: Map<string, Buffer>) => {
+      const directory = mkdtempSync(path.join(tmpdir(), 'xpod-dependency-form-lock-'));
+      cleanup.push(directory);
+      writeFileSync(path.join(directory, 'package.json'), JSON.stringify(description, null, 2));
+      copyFileSync(path.join(repoRoot, LOCKFILE), path.join(directory, LOCKFILE));
+      if (patches.size) mkdirSync(path.join(directory, PATCHES));
+      for (const [name, bytes] of patches) writeFileSync(path.join(directory, PATCHES, name), bytes);
+      // Prune the repository lock to this closure; versions and integrity are inherited.
+      run('bun', ['install', '--lockfile-only', '--ignore-scripts'], directory);
+      return readFileSync(path.join(directory, LOCKFILE));
+    };
+
+    const rootNames = [...new Set([...declared, ...imports])].sort();
+    const staged = closureOf(root, rootNames);
+    const pristine = install({ 'package.json': Buffer.from(JSON.stringify(project, null, 2)), [LOCKFILE]: lockOf(project, new Map()) }, new Map(), cleanup);
+    const changed = compareClosures(staged, closureOf(pristine, rootNames));
+
+    // Every changed file is a repository patch: express it as a bun patch per name@version.
+    const patches = new Map<string, Buffer>();
+    const patchedDependencies: Record<string, string> = {};
+    for (const [id, { staged: patchedRoot, installed: originalRoot, files }] of [...changed].sort(([a], [b]) => a.localeCompare(b))) {
+      const at = id.lastIndexOf('@'), name = id.slice(0, at), version = id.slice(at + 1);
+      const diffRoot = mkdtempSync(path.join(tmpdir(), 'xpod-dependency-form-diff-'));
+      cleanup.push(diffRoot);
+      for (const file of files.sort()) {
+        for (const [side, source] of [['a', originalRoot], ['b', patchedRoot]] as const) {
+          mkdirSync(path.dirname(path.join(diffRoot, side, file)), { recursive: true });
+          copyFileSync(path.join(source, file), path.join(diffRoot, side, file));
+        }
+      }
+      const diff = spawnSync('git', ['diff', '--no-index', '--no-prefix', '--binary', '--no-color', 'a', 'b'], { cwd: diffRoot, encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 });
+      if (diff.status !== 1 || !diff.stdout.length) throw new Error(`could not express the patch of ${id}`);
+      const fileName = patchFileName(name, version);
+      patches.set(fileName, diff.stdout);
+      if (process.env.DEPENDENCY_FORM_DEBUG) console.error(`[dependency-form] ${id}: ${files.join(', ')}`);
+      patchedDependencies[id] = `${PATCHES}/${fileName}`;
+    }
+    if (patches.size) project.patchedDependencies = patchedDependencies;
+
+    // The published description must reproduce the staged closure exactly.
+    const lock = lockOf(project, patches);
+    const description = Buffer.from(JSON.stringify(project, null, 2));
+    const verified = install({ 'package.json': description, [LOCKFILE]: lock }, patches, cleanup);
+    const remaining = compareClosures(staged, closureOf(verified, rootNames));
+    if (remaining.size) throw new Error(`install does not reproduce ${[...remaining.keys()].join(', ')}`);
+
+    // Publish the module's own files plus the description that installs the rest.
+    rmSync(path.join(root, 'node_modules'), { recursive: true });
+    writeFileSync(path.join(root, LOCKFILE), lock);
+    if (patches.size) mkdirSync(path.join(root, PATCHES));
+    for (const [name, bytes] of patches) writeFileSync(path.join(root, PATCHES, name), bytes);
+    const added = [LOCKFILE, ...[...patches.keys()].map(name => `${PATCHES}/${name}`)];
+    module.files = [
+      ...module.files.filter((file: { path: string }) => !file.path.startsWith('node_modules/')),
+      ...added.map(file => { const bytes = readFileSync(path.join(root, file)); return { path: file, sha256: sha256(bytes), size: bytes.length, mode: 0o644 }; }),
+    ].sort((a: { path: string }, b: { path: string }) => a.path.localeCompare(b.path));
+    module.install = { lockfile: LOCKFILE };
+    // Native code now arrives only through dependencies the installer selects per host.
+    if (moduleIsCrossPlatform(module.id)) {
+      const native = module.files.find((file: { path: string }) => isNative(readFileSync(path.join(root, file.path))));
+      if (native) throw new Error(`cross-platform module carries native code in its own files: ${native.path}`);
+      module.platform = MODULE_ANY_PLATFORM;
+      module.arch = MODULE_ANY_PLATFORM;
+    }
+    Object.assign(manifest, { dependencies, resolutions: project.resolutions, ...(patches.size ? { patchedDependencies } : {}) });
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    const members = ['package.json', ...module.files.map((file: { path: string }) => file.path)].map(file => `package/${file}`);
+    for (const file of regularFiles(root)) if (!members.includes(`package/${file}`)) throw new Error(`unbound package file: ${file}`);
+    await createTar({ gzip: true, file: output, cwd: work, portable: true, noDirRecurse: true }, members);
+    for (const file of module.files) if (lstatSync(path.join(root, file.path)).size !== file.size) throw new Error(`inventory drift: ${file.path}`);
+    return { dependencies: Object.keys(dependencies).length, patched: Object.keys(patchedDependencies), files: module.files.length };
+  } finally {
+    for (const directory of cleanup) rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+if (import.meta.main) {
+  const [input, output, flag, directory, ...rest] = process.argv.slice(2);
+  if (!input || !output || flag !== '--directory' || !directory || rest.length) {
+    console.error('usage: dependency-form.ts <in.tgz> <out.tgz> --directory <packages/xpod-…>');
+    process.exit(64);
+  }
+  console.log(JSON.stringify(await toDependencyForm(path.resolve(input), path.resolve(output), directory)));
+}
