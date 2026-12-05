@@ -10,7 +10,7 @@ describe('registerDashboardRoutes canonical products and legacy redirects', () =
       get: vi.fn((route: string, handler: RouteHandler) => routes.set(`GET ${route}`, handler)),
       route: vi.fn(),
     } as unknown as ApiServer;
-    registerDashboardRoutes(server, { staticDir: path.resolve('static/dashboard') });
+    registerDashboardRoutes(server, { staticDir: path.resolve('static/settings') });
     const handler = routes.get('GET /dashboard/models');
     expect(handler).toBeTypeOf('function');
 
@@ -42,7 +42,7 @@ describe('registerDashboardRoutes canonical products and legacy redirects', () =
       get: vi.fn((route: string, handler: RouteHandler) => captureRoute('GET', route, handler)),
       route: vi.fn((method: string, route: string, handler: RouteHandler) => captureRoute(method, route, handler)),
     } as unknown as ApiServer;
-    registerDashboardRoutes(server, { staticDir: path.resolve('static/dashboard') });
+    registerDashboardRoutes(server, { staticDir: path.resolve('static/settings') });
 
     const getResponse = createResponse();
     await routes.get('GET /status')?.({ url: '/status?tab=runtime' } as never, getResponse as never, {});
@@ -67,7 +67,7 @@ describe('registerDashboardRoutes canonical products and legacy redirects', () =
       get: vi.fn((route: string, handler: RouteHandler) => captureRoute('GET', route, handler)),
       route: vi.fn((method: string, route: string, handler: RouteHandler) => captureRoute(method, route, handler)),
     } as unknown as ApiServer;
-    registerDashboardRoutes(server, { staticDir: path.resolve('static/dashboard') });
+    registerDashboardRoutes(server, { staticDir: path.resolve('static/settings') });
 
     const getResponse = createResponse();
     await routes.get('GET /network')?.({ url: '/network?scope=lan' } as never, getResponse as never, {});

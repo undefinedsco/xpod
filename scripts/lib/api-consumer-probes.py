@@ -42,7 +42,7 @@ def healthy(runner, process, base, package_root, runtime):
                 raise ValueError('API health startup deadline')
             time.sleep(.2)
     assets = []
-    for route, relative in [('dashboard/', 'static/dashboard/dashboard.html'),
+    for route, relative in [('dashboard/', 'static/settings/dashboard.html'),
                             ('settings/', 'static/settings/settings.html')]:
         path = package_root / relative
         if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(package_root.resolve()):

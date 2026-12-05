@@ -213,10 +213,10 @@ function registerHealthRoutes(server: ApiServer): void {
     res.end(JSON.stringify({ status: 'ready' }));
   }, { public: true });
 
-  // Dashboard 静态资源
-  const staticDir = path.resolve(PACKAGE_ROOT, 'static/dashboard');
-  registerDashboardRoutes(server, { staticDir });
+  // One shell build serves the dashboard, status, network and settings entries: both HTML
+  // entries render the same product shell, so they share one asset set under /settings/.
   const settingsStaticDir = path.resolve(PACKAGE_ROOT, 'static/settings');
+  registerDashboardRoutes(server, { staticDir: settingsStaticDir });
   registerSettingsRoutes(server, { staticDir: settingsStaticDir });
   // The callback entry is part of the settings build (one browser engine, one asset set), so its
   // HTML and theme bootstrap are served from the settings directory.
