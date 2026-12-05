@@ -90,7 +90,7 @@ def consumer_command(archive, evidence, cidfile, workspace, image, module_direct
     values = dict(XPOD_MOUNTED_OS='linux', XPOD_MOUNTED_BACKEND='fuse', XPOD_MOUNTED_ARCHIVE='/product/archive.tar.gz',
                   XPOD_MOUNTED_ARCHIVE_SHA=os.environ['LINUX_ARCHIVE_SHA'], XPOD_MOUNTED_HELPER_SHA=os.environ['LINUX_HELPER_SHA'],
                   XPOD_MOUNTED_EVIDENCE='/evidence', XPOD_MOUNTED_WORKSPACE='/workspace', XPOD_MOUNTED_PREP='/opt',
-                  XPOD_MOUNTED_NODE='/opt/node22/bin/node', XPOD_MOUNTED_REQUIRE_NOBUN='1', XPOD_MOUNTED_MIN_PASSED='6')
+                  XPOD_MOUNTED_NODE='/opt/node24/bin/node', XPOD_MOUNTED_REQUIRE_NOBUN='1', XPOD_MOUNTED_MIN_PASSED='6')
     for key, value in values.items():
         command += ['--env', f'{key}={value}']
     gate = GATE
@@ -102,7 +102,7 @@ def consumer_command(archive, evidence, cidfile, workspace, image, module_direct
         # Host release still precedes execution; all product inputs are on the
         # observed read-only mount. Node runs the source-bound bundled harness;
         # the installed product launcher selects its separately bound runtime.
-        entry = ('exec /opt/node22/bin/node /module-product/module-admission.mjs '
+        entry = ('exec /opt/node24/bin/node /module-product/module-admission.mjs '
                  '--inputs /module-product/inputs.json --inputs-sha256 ' + authority + ' --runtime ' + runtime)
         gate = GATE.replace('exec bash /mounted/bookworm-fuse-entry.sh', entry)
     return command + [image, 'sh', '-c', gate]

@@ -41,7 +41,7 @@ test('separate source roots, private output and validate-only are explicit', () 
   assert.match(workflow, /nativeSourceAvailable/);
   assert.match(workflow, /sudo apt-get install -y bubblewrap/);
   assert.doesNotMatch(workflow, /sysctl|--privileged/);
-  assert.match(workflow, /node-version: '22\.21\.1'/);
+  assert.match(workflow, /node-version: '24\.23\.0'/);
   assert.match(workflow, /bun-version: '1\.4\.2'/);
   assert.match(workflow, /chmod 700 "\$root"/);
   assert.match(workflow, /statfsSync\(root\)/);
