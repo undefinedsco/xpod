@@ -24,6 +24,7 @@
   - 本机状态（下载的字节、发现到的本机 CLI）：本机，不进 Pod。
 - [ ] **权限走 Solid**：扩展访问 Pod 需声明资源、用户授权、记入 ACL；接 `packages/extension-sdk/src/solid-permissions.ts`。不采用 pi「信任项目即可运行任意代码」的模型。
 - [ ] **CSS 插件**：扩展包由安装器装到外部模块目录，作为 Components.js 的扫描根；单文件 CSS 需支持该外部根。
+- [ ] **宿主不在构建期依赖 applet**：目标是宿主（xpod 壳、LinX）在运行时从安装目录加载 applet，applet 与模块同为 npm 包、由同一安装器安装。过渡期（2026-12-02 决定）：`@undefineds.co/ai-connections` 等 applet 包仍作为宿主的构建期 npm 依赖，先完成模块拆分；运行时加载、版本隔离与权限声明随插件中心设计一起做。
 - [ ] **与现有 extensions 体系的关系**：`extension-sdk`、`extension-host-contracts`、`@undefineds.co/extensions` 管能力扩展（provider 适配器、applet）。设计时明确两者是同一包格式的不同段，还是分层，不要出现两套注册。
 
 ## 不在本文范围
