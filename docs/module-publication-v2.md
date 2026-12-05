@@ -101,7 +101,16 @@ pi 的扩展包是普通 npm 包：只放自己的代码，依赖写在 `depende
 
 ### 10.2 包形态
 
-- 每个模块一个跨平台包，包名即 `packagePrefix`（`@undefineds.co/xpod-api`）；模块目录声明是否仍按平台拆包，不按模块名写分支。CSS、AFS 在原生部分改为依赖自带的按平台选择之前，仍按平台拆包。
+- 是否按平台拆包由 `module-catalog.ts` 声明，与 `kind`（`executable` / `library`）并列，不按模块名写分支。不拆的模块只有一个包，包名即 `packagePrefix`（`@undefineds.co/xpod-api`）。
+- 按模块归类（2026-12-05，#266 合入后）：
+
+  | 模块 | 平台相关内容 | 形态 |
+  |---|---|---|
+  | API | 约 0.3 MB，均由依赖自行按平台选择 | 跨平台单包，依赖安装时解析 |
+  | `pi-durable` | esbuild 打出的 JS 包，约 8 MiB；构建脚本中未见原生文件，待核实 | 核实无原生文件后改为跨平台单包 |
+  | `claude-acp`、`codex-acp` | 适配器原生二进制、按平台的 ripgrep | 按平台拆包 |
+  | CSS | QLever 原生运行时 | 按平台拆包 |
+  | AFS | AgentFS 原生 helper | 按平台拆包 |
 - 包内只有本模块构建出的文件（`dist`、`entry.mjs`、`static`）、`LICENSE`、`NOTICE`、SBOM，以及：
   - `package.json` 的 `dependencies`：生产者实际安装闭包里每个外部包的确切版本；
   - `bun.lock`：锁定整棵依赖树的版本与 integrity；
