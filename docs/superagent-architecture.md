@@ -1,8 +1,8 @@
 # Xpod SuperAgent（POA）技术架构设计与演进方案
 
-> **状态**：架构设计基线与演进方案（**未进入实现，未通过运行时验收**）
-> **范围**：Xpod Pod-native SuperAgent 运行时架构、多设备集群协同、授权与安全边界、记忆与防走歪机制、三层验收与声明式工作面板、个人 Living Benchmark 飞轮，以及从 Antigravity Dogfooding 最快迁移至 Xpod 的 Phase 0–4 实施路线。
-> **状态分级约定**：本文所有能力与代码事实均严格区分四类标签——**「源码已落地」**、**「Models 已定义但 Xpod 零引用」**、**「前置安全/功能缺陷」**、**「新增缺口」**；任何未合入代码或未验收能力均不表述为已上线事实。
+> **状态**：Phase 1a 单机闭环与 Solid-native 控制面**已在当前分支落地并通过真机端到端验收**；Phase 1b–4（多设备 `waiting_runner` 认领、`AutonomyGrant` `beforeToolCall` 强拦截、Applet 声明式工作面板、Living Benchmark 飞轮）仍为演进规划。
+> **范围**：Xpod Pod-native SuperAgent 运行时架构、Solid-native 控制面与 `xpod` CLI 交互边界、多设备集群协同、授权与安全边界、记忆与防走歪机制、三层验收与声明式工作面板、个人 Living Benchmark 飞轮，以及 Phase 0–4 实施路线。
+> **状态分级约定**：本文所有能力与代码事实均严格区分四类标签——**「源码已落地并验收」**、**「源码已落地（局部局限）」**、**「前置安全/功能缺陷（已关闭 / 待办）」**、**「后续演进缺口」**；任何未合入代码或未验收能力均不表述为已上线事实。
 
 ---
 
@@ -47,7 +47,7 @@ Xpod SuperAgent 的第一性原理：
 | **`Selective Verification`** | 防止生成者与验收者共享盲区导致的 correlated failure | 验收由独立只读 Verifier / 跨模型视角执行，高风险动作必须绑定宿主采集的真实回执 | 不对纯只读问答强制套重验收流程 |
 | **`MS-Eval`** (`arXiv:2610.22869`) | 实证揭示“派发开销税”：简单单步任务拆子 Agent 反而降低成功率、增加延迟与 Token 成本 | 引入 **Fast Path 三档分流**，非必要不拆 Worker | 拒绝“万物皆 Multi-Agent”教条 |
 | **`CL-bench`** | 衡量跨会话持续记忆与长期上下文学习能力，暴露 RAG 噪声与跨会话漂移 | 4 层 Pod 记忆架构 + 长期语义检索结果打标 `untrustedContext` 隔离防投毒 | 不依赖无边界全量 prompt 拼接 |
-| **`Pi`** | 极简核心工具集（read/write/edit/bash）+ 无状态可组合扩展哲学 | 沿用 Xpod 既有 `PiAgentRuntimeDriver`，通过角色化 `customTools` 与 Pod `AGENTS.md + .meta` 扩展 | 不在 Pi 内核塞入硬编码业务工作流 |
+| **`Pi`** | 极简核心工具集（read/write/edit/bash）+ 无状态可组合扩展哲学 | 沿用 Xpod 既有 `PiAgentRuntimeDriver`，SuperAgent 在只读 OS 沙盒中直接用 `read/grep/find/ls/bash` + 内核只读 `xpod` CLI 编排，并经 Pod `AGENTS.md + .meta` 声明角色与模型 | 不在 Pi 内核塞入硬编码业务工作流，不为编排动作绑定框架私有 `customTools` |
 
 ---
 
@@ -55,18 +55,20 @@ Xpod SuperAgent 的第一性原理：
 
 ### 2.1 Solid 原语消解什么 vs Host/Runtime 保留什么
 
-Xpod 追求**架构极简**：凡是 Solid 协议与 Pod 已经提供标准原语的能力，**绝不另起私有同步协议或第二份状态库**；凡是涉及进程隔离、凭据安全与花钱唤醒的能力，**必须留在可信 Host/Runtime**。
+Xpod 追求**架构极简**：凡是 Solid 协议与 Pod 已经提供标准原语的能力，**优先直接复用标准 Solid LDP / Subgraph SPARQL 与 Gateway 作用域换票代理，避免为每张 Pod 表重复造 CRUD REST 包装**；凡是涉及进程隔离、凭据安全、花钱唤醒、或确有非 Solid 协议语义与产品面板边界（如 AI Gateway `/v1/*`、`packages/tasks` 面板 API、运维管理接口或未来确有复合语义边界的控制面需求）时，**留在可信 Host/Runtime 或按需补充受控 REST 接口，不教条排斥 REST**。
 
 | 能力域 | 归属层 | 采用机制与落地边界 |
 |---|---|---|
-| **权威业务数据与状态** | Solid Pod（LDP / RDF + SPARQL） | 所有 `Chat / Thread / Message / Task / Run / RunStep / Approval / AutonomyGrant / Evidence / Report` 均以 `@undefineds.co/models` 定义、经 `drizzle-solid` 读写（`AGENTS.md` 第一优先级） |
+| **权威业务数据与状态** | Solid Pod（LDP / RDF + SPARQL） | 所有 `Chat / Thread / Message / Task / Run / RunStep / Approval / AutonomyGrant / Evidence / Report` 均以 `@undefineds.co/models` 定义、经 `drizzle-solid` 读写（`AGENTS.md` 第一优先级）；同时支持用户任意自建非敏感 RDF 容器（如 `notes/`、`projects/`）的 SPARQL 查询与实时 `--schema` 自省 |
+| **沙盒 Agent 访问 Pod 的统一入口** | Gateway (`Proxy.ts`) + `PodInvocationProxyHandler` | 沙盒内 `xpod` CLI（`xpod rdf sparql` / `xpod task` / `xpod report`）直打标准 Solid Pod URL（`POST <pod>/<scope>/-/sparql`、`GET/HEAD <pod>/<path>`、`PATCH/PUT <pod>/.data/task/index.ttl` 与 `.data/.../reports.ttl`）；Gateway 仅将携带 `Bearer xpod_inv_v1.*` 的 Pod 请求转交 API Server 统一换票校验（人类 Solid DPoP/OIDC 仍直连 CSS），不附加管理员代理签名头 |
+| **调度、取消与终态唤醒** | 可信 API / Inngest 内部引擎 | Inngest SDK 仅留在 Xpod 服务端内部（绝不向沙盒暴露全局 `eventKey`）：`PATCH <pod>/.data/task/index.ttl` 写入/取消任务后由服务端校验策略并驱动 `InngestRunExecutionBackend`（含原生 `cancelOn` 事件取消）；Worker 到达终态时发 `xpod/run.finished` 反向唤醒 SuperAgent（平时休眠零 Token 消耗；僵尸 Run `leaseExpiresAt` 超时兜底由服务端 watchdog 演进补齐） |
 | **跨设备变更通知** | Solid Notifications | 通知与视图刷新复用 Solid Notifications，不自建私有同步总账 |
-| **乐观并发控制与增量读取** | HTTP Strong `ETag` + `If-Match` / `If-None-Match` | 写冲突防覆盖用 `If-Match`（412 重算）；权威文档未变时用 `If-None-Match` 返回 304 零冗余读取 |
+| **乐观并发控制与增量读取** | HTTP Strong `ETag` + `If-Match` / `If-None-Match` | 写冲突防覆盖用 `If-Match`（412 重算）；权威文档未变时用 `If-None-Match` 返回 `304 Not Modified` 零冗余读取 |
 | **产物存储与共享访问** | Pod 原生文件（LDP Non-RDF 资源） | 文档、代码补丁、截图、报告、声明式视图 JSON 直接存为 Pod 原生文件，所有设备与 Applet 通过标准 URL 读写 |
-| **进程、沙箱与 Worktree 隔离** | 可信 Host / Runtime | OS 沙箱、只读挂载、网络隔离、SolidFS `copy`/`hydrated-object` 投影与 Git Worktree 生命周期 |
-| **凭据托管与短时换签** | 可信 Host / Runtime | 保管加密 CSS client credentials 与 Task 绑定，仅向执行器签发短时窄 scope `xpod_inv_v1` 推理 token，**沙箱 Worker 永远拿不到 Pod 凭据与上游 API Key** |
-| **工具前强制授权检查点** | 可信 Host / Runtime | `beforeToolCall` 拦截器强制求值 `AutonomyGrant (ODRL) ∩ 任务限制`，不依赖模型自觉 |
-| **Trigger 准入与计费闸门** | 可信 API / Reconciler | **Pod 写权限 ≠ 自动花钱唤醒 AI**：只有经服务端鉴权回执确认的 Trigger 才能入队唤醒 Agent |
+| **进程、沙箱与 Worktree 隔离** | 可信 Host / Runtime | OS 沙箱（macOS Seatbelt `sandbox-exec` / Linux Bubblewrap）、只读挂载 + 内核只读 `xpod` CLI shim、环境变量白名单、SolidFS `copy`/`hydrated-object` 投影与 Git Worktree 生命周期 |
+| **凭据托管与短时换签** | 可信 Host / Runtime | 保管加密 CSS client credentials 与 Task 绑定，仅向执行器签发短时窄 scope 且带签名 `actor` 身份的 `xpod_inv_v1` token（撤销/轮换即时失效），**沙箱 Worker 永远拿不到 Pod 凭据与上游 API Key** |
+| **工具前强制授权检查点** | 可信 Host / Runtime | Phase 2 引入 `beforeToolCall` 拦截器强制求值 `AutonomyGrant (ODRL) ∩ 任务限制`，不依赖模型自觉 |
+| **Trigger 准入与计费闸门** | 可信 API / Reconciler | **Pod 写权限 ≠ 自动花钱唤醒 AI**：只有经服务端鉴权回执与策略校验确认的 Trigger 才能入队唤醒 Agent |
 
 ### 2.2 为何不采纳“给 Agent 发独立 WebID 并用 CSS ACP 控权”
 
@@ -137,8 +139,8 @@ flowchart TB
 
 | 角色 | 驻留方式 | 工具权限（物理层） | 唯一职责 | 严禁越权行为 |
 |---|---|---|---|---|
-| **SuperAgent（POA 主脑）** | 无状态，由活跃节点持 Lease 运行，断线自动漂移 | `permissionMode: 'plan'`（仅只读基础工具）+ 编排专用 `customTools`（`dispatch_worker_task`、`get_task_run_result`、`submit_review_report`） | 理解意图、拆解 Spec、构造最小四元组派发、只读复核、面向人类呈报 | **物理禁止直接改写业务工作区文件或执行副作用 shell 命令** |
-| **Worker（领域执行者）** | 短生命周期，按 `workspace` 与设备能力在目标设备/沙箱拉起 | 按任务四元组授权的最小子集（`read/edit/write/bash` 等），**不挂载任何任务派发工具** | 在隔离工作区完成单一明确目标，产出自检证据与产物文件 | 禁止递归派发新 Worker；沙箱内禁止直接接触 Pod 凭据或修改授权策略 |
+| **SuperAgent（POA 主脑）** | 无状态，事件唤醒（平时休眠零 Token），断线可漂移 | 运行在**只读 OS 沙盒**（`permissionMode: 'plan'` + `readOnlyWorkdir: true`），工具集为 `read/grep/find/ls/bash` + 沙盒 `PATH` 内核只读 `xpod` CLI（0 个私有编排 `customTools`），持有签发了 `actor.agentRole = 'superagent'` 与 `sparql:read` + `orchestrate:tasks` 的短时 `xpod_inv_v1` | 理解意图、经 `xpod rdf sparql` 盘点全局状态与用户自建表、构造最小四元组经 `xpod task dispatch/cancel` 调度与纠偏、只读复核并经 `xpod report submit` 提交验收报告 | **物理禁止直接改写业务工作区文件；禁止读/写 `settings/`、`.acl`、`.acp`、`.meta`；禁止递归派发 `superagent` 提权** |
+| **Worker（领域执行者）** | 短生命周期，按 `workspace` 与设备能力在目标设备/沙箱拉起 | 按任务四元组授权的最小子集（`read/edit/write/bash` 等），持有 `actor.agentRole = 'worker'` 的受限 `xpod_inv_v1`（仅允许推理与只读查询，**网关层物理拒绝 `PATCH/PUT .data/task/` 与 `.data/.../reports.ttl`**） | 在隔离工作区完成单一明确目标，产出自检证据与产物文件 | 禁止递归派发/取消任务或伪造验收报告；沙箱内禁止直接接触 Pod 凭据、上游 API Key 或修改授权策略 |
 | **独立 Verifier（复核视角）** | 可由 SuperAgent 承担或派发独立只读 Worker（不共享执行上下文） | 严格只读（不可修改任何产物或代码） | 对照 Spec 与 `Evidence` 独立核查、运行只读检查、输出结构化 `Report` | 禁止与执行者共用对话上下文造成 correlated failure |
 
 ### 3.3 Fast Path 三档分流（消除 MS-Eval 派发开销税）
@@ -169,19 +171,19 @@ flowchart TB
 
 本节基于对当前工作区源码的一手核查，逐项标注 **「源码已落地」「Models 已定义但 Xpod 零引用」「前置安全/功能缺陷」「新增缺口」** 四类状态。
 
-### 4.1 核心组件对账矩阵
+### 4.1 核心组件对账矩阵（已同步 Phase 1a 落地状态）
 
-| 能力域 | 现有资产（精确文件与行号） | 当前状态分类 | 一手源码事实与缺口说明 |
+| 能力域 | 现有资产（精确文件） | 当前状态分类 | 一手源码事实与剩余演进说明 |
 |---|---|---|---|
-| **成果与验收模型** | `package.json:224` 锁定的 `@undefineds.co/models@0.2.60`（`dist/index.d.ts:25-26`、`evidence.schema.d.ts`、`report.schema.d.ts`）已直接导出 `evidenceResource`、`reportResource` | **Models 已定义但 Xpod 零引用** | `evidenceResource`（成果工件、测试回执）与 `reportResource`（`accepted/rejected/change_requested` 验收结论）已在当前锁定的 `@undefineds.co/models@0.2.60` 中完整定义并导出（与 `0.2.64` schema 一致），目前 Xpod 全仓零引用；Phase 1a 可直接在现有依赖版本上于 `PodChatKitStore` 补齐适配器，无需先升级版本。 |
-| **派发信封与 Run 模型** | `src/api/matrix/PodMatrixStore.ts:974-1025`、`src/api/runs/store.ts:164-176` | **源码已落地（存在语义/ID 冲突）** | `deliveryResource` 在 `PodMatrixStore.ts:974-1010` 中是内部派发信封与幂等去重锁，**绝不可污染用于存任务成果**；同时 `PodMatrixStore.ts:1016-1022` 用 `runResource.buildId({id: job.id, thread, createdAt})` 且写 `runner: 'external'`，与 `PodChatKitStore` 使用的 `generateRunResourceId`（`${parentKind}/${parentKey}/${yyyy}/${MM}/${dd}/runs.ttl#${key}`）存在两套 `runResource` ID 冲突。 |
-| **Pi 执行驱动与工具控制** | `src/api/runs/PiAgentRuntimeDriver.ts:194-225, 274-325, 438-481, 618-634` | **源码已落地 + 前置安全/功能缺陷** | ① `L618-634` `resolveTools` 在 `L623` 写成 `permissionMode === 'plan' \|\| allowed.size > 0`，导致**任何配了 `allowedTools` 的 Worker 静默降级为只读**；② `L324` `customTools: [approvalTool]` 硬编码，无法按角色注入编排工具；③ `L442-481` 已有 `sandboxed-process` 骨架，但存在多项安全漏洞（见 §5.2）。 |
-| **Pod Agent Profile 解析** | `src/agents/config/types.ts:14, 38-65`、`src/agents/config/resolve.ts:46-48, 86-150` | **前置功能缺陷 + 零接入** | `resolveAgentConfig` 已支持读取 `/agents/{agentId}/AGENTS.md` 与 `.meta#config`，但 `L46-48` `isRuntimeKind` 不认 `'pi'`、`L118-128` 强绑 Pod `Provider`（缺失即返 `null`），且全仓**零业务调用点**（仅在 `src/agents/config/index.ts:25` 与 `src/agents/index.ts:44` 导出）。 |
-| **Task 物化与持久运行** | `src/api/tasks/TaskMaterializer.ts:83-158`、`src/api/runs/ManagedRunWorker.ts:79-100`、`src/api/runs/RunStateCenter.ts:95-100` | **源码已落地 + 前置功能缺陷** | `TaskMaterializer` → `InngestRunExecutionBackend` → `ManagedRunWorker` 与 `RunStateCenter` 构成主执行链路；但 `TaskMaterializer.ts:126-127` 在 `TaskTriggerKind.ONCE` 下非 `COMPLETED` 一律标为 `TaskStatus.FAILED`，**误把 `waiting_input` / `waiting_runner` 标成失败**。 |
-| **多设备协调与 Wake 通路** | `src/api/reconciler/ClientReconcilerCoordinator.ts:27-99`、`src/api/handlers/CoordinationHandler.ts:14-66`、`src/api/reconciler/WakeAgentQueue.ts:11-80`、`src/api/reconciler/AgentWakeRuntimeService.ts:19-61` | **源码已落地 + 新增缺口** | 心跳、Lease、Fencing 与 `WakeAgentQueue`/`AgentWakeRuntimeService` 已实现，但：① Matrix Wake 与 Task/Inngest 双通路割裂（`ManagedRunWorker` 不读 `WakeAgentQueue`）；② `ClientCapability.canRunAgent` 与 `workspaces` 仅入库零消费；③ `waiting_runner` 缺少远端设备 `/v1/runner/runs/claim` 与 `/complete` 通路。 |
-| **语义检索与条件并发写** | `src/api/runs/RdfRunContextRetriever.ts:303-350`、`src/api/runs/ConditionalResourceDocument.ts:11-68` | **源码已落地（局部局限）** | `RdfRunContextRetriever` 已实现混合检索并标注 `untrustedContext: true`（`L324`）；`ConditionalResourceDocument` 已实现单文档 strong ETag + `If-Match`（412 重算），但仅覆盖单文档，且 `saveTask`/`writeTaskApproval` 等多处仍无条件写。 |
-| **长期授权 `AutonomyGrant`** | `src/storage/rdf/models-benchmark.ts:1068-1080, 4435-4463` | **新增缺口（运行时空壳）** | `settings/autonomy/grants/` 与 `udfs:AutonomyGrant` 全仓仅出现在 benchmark 夹具中，运行时无求值引擎与 `beforeToolCall` 拦截器。 |
-| **Applet SDK 与任务面板** | `packages/extension-sdk/src/manifest.ts:1-8`、`packages/extension-sdk/src/web.ts:1-150`、`packages/tasks/src/TasksPanel.tsx:7-100` | **源码已落地 + 新增缺口** | `HOST_CAPABILITY_NAMES` 目前只有 `navigation.openExternal`、`aiClientConfiguration`、`solidNotifications`、`podCollections`；缺 `podFiles` 预览/编辑能力、`navigation.openTarget` 指针跳转、共享 `Approval` 卡片能力及 `DeclarativeViewSchema` 面板声明；`TasksPanel` 尚未接入 `Evidence`/`Report`。 |
+| **成果与验收模型** | `src/api/chatkit/pod-store.ts`（接入 `@undefineds.co/models` 的 `evidenceResource`、`reportResource`） | **源码已落地并验收** | 已完成 `createEvidence/listEvidences/createReport/listReports` 适配与 F-01/F-09/F-13 兼容守卫（含 `evidence[]` NamedNode 三元组持久化与内联缓存失效），真机 4 拍 E2E 实测写入并关联 4 条 Pod `Evidence`。 |
+| **Solid-native 沙盒代理与 `xpod` CLI** | `src/runtime/Proxy.ts`、`src/api/ai-gateway/auth/GatewayApiKeyAuthenticator.ts`、`src/api/handlers/PodInvocationProxyHandler.ts`、`src/api/runs/PodSparqlQuery.ts`、`src/cli/commands/{rdf,task,report}.ts` | **源码已落地并验收** | 沙盒内 `xpod` CLI 直打标准 Solid Pod URL（`POST <pod>/<scope>/-/sparql`、`GET/HEAD`、`PATCH/PUT .data/task/index.ttl` 与 `.data/.../reports.ttl`）；支持任意非敏感用户自建容器与 `xpod rdf sparql --schema` 实时自省；硬拦截敏感路径、3xx 重定向、响应体溢出（4 MiB/8 MiB）、百分比编码绕过、跨租户 IRI 与 `reviewer` 伪造；保留 `TaskHandler.ts` 兼容原有 `packages/tasks` 面板，未来确有复合控制面语义边界时仍可按需补充 REST 接口。 |
+| **Pi 执行驱动、OS 沙盒与凭据隔离** | `src/api/runs/PiAgentRuntimeDriver.ts`、`src/terminal/sandbox/MacOSSandbox.ts`、`src/runtime/safe-env.ts`、`src/api/ai-gateway/auth/AiConnectionsInvocationKeyIssuer.ts`、`src/api/tasks/TaskCredentialStore.ts` | **源码已落地并验收** | 已全部关闭 SEC-1~SEC-4 与 `resolveTools` 缺陷；SuperAgent 在真 macOS Seatbelt 只读沙盒（含内核只读 `xpod` CLI shim）内零私有编排 `customTools` 运行；仅签发短时带签名 `actor` 的 `xpod_inv_v1`，撤销/轮换即时失效。 |
+| **Pod Agent Profile 解析与动态编排** | `src/agents/config/resolve.ts`、`src/api/runs/AgentProfileResolver.ts`、`src/api/runs/SuperAgentHost.ts`、`src/api/runs/CausalChain.ts`、`src/api/runs/RunFinishedEvent.ts` | **源码已落地并验收** | 已支持 `/agents/superagent/AGENTS.md + .meta`（放行 `'pi'` 与可选 `provider`）；支持 `ownedPaths` 冲突拦截（409）、`dependsOnTaskIds`、`supersedesTaskId`（自动取消旧 Run 并阻断陈旧反向唤醒）、`CausalChain` 不可洗白防环与 Inngest 原生 `cancelOn`（`xpod/run.cancel_requested`）。 |
+| **Task 物化与持久运行** | `src/api/tasks/TaskMaterializer.ts`、`src/api/runs/InngestRunExecutionBackend.ts`、`src/api/tasks/InngestTaskScheduler.ts` | **源码已落地（局部局限）** | 已修复 `ONCE` 任务进入 `waiting_input`/`waiting_runner` 误标失败与 Run 预分配竞态；当前以事件唤醒为主，服务端尚未补齐僵尸 Run `leaseExpiresAt` 超时自动标 `failed` 并补发 `run.finished` 的 watchdog。 |
+| **派发信封与 Matrix Run ID 边界** | `src/api/matrix/PodMatrixStore.ts`、`src/api/runs/store.ts` | **源码已落地（局部局限）** | `deliveryResource` 保持纯派发信封语义未与 `Evidence` 混用；`PodMatrixStore` 与 `PodChatKitStore` 的两套 `runResource` ID 规则留待 Phase 2 收敛或保持边界隔离。 |
+| **多设备协调与 Wake 通路** | `src/api/reconciler/ClientReconcilerCoordinator.ts`、`src/api/handlers/CoordinationHandler.ts`、`src/api/reconciler/WakeAgentQueue.ts` | **后续演进缺口（Phase 1b）** | `canRunAgent` / `workspaces` 消费与 `waiting_runner` 远端认领端点（`/v1/runner/runs/claim` / `/complete`）尚未落地。 |
+| **长期授权 `AutonomyGrant` 与审批 TOCTOU** | `src/api/runs/RunApproval.ts`、`src/api/runs/ConditionalResourceDocument.ts` | **后续演进缺口（Phase 2）** | `settings/autonomy/grants/` 运行时 ODRL 求值、`beforeToolCall` 强拦截及 `Approval.targetDigest/targetEtag` 绑定留待 Phase 2。 |
+| **Applet SDK 与声明式工作面板** | `packages/extension-sdk/src/{manifest,web}.ts`、`packages/tasks/src/TasksPanel.tsx` | **后续演进缺口（Phase 3）** | `podFiles`、`navigation.openTarget`、`approval` 共享卡片、`DeclarativeViewSchema` 及 `TasksPanel` 展示 `Evidence`/`Report` 留待 Phase 3。 |
 
 ### 4.2 关键架构纠偏：`Evidence` + `Report` 绝不复用 `deliveryResource`
 
@@ -440,28 +442,29 @@ flowchart LR
 - **零转换迁入铁律**：Phase 0 产出的所有 `AGENTS.md`、Skill 定义、Spec 模板、验收 Rubric 与失败用例，从第一天起就按 Pod Markdown + `@undefineds.co/models` 字段命名（`Evidence` / `Report` / `Approval`）编写，不写私有平台锁定脚本。
 - **出口验收**：跑通至少 10 个真实多步任务，沉淀首批 ≥ 15 条结构化个人 Benchmark 种子样例与可复用 Skill。
 
-#### Phase 1a：最快跑上 Xpod 单机闭环（前置安全与缺陷修复 + 4 个最小代码切口）
-在不强行合并 Matrix Wake 与 Task/Inngest 两套通路的前提下，复用现有 `TaskMaterializer` → `InngestRunExecutionBackend` → `ManagedRunWorker` + `PiAgentRuntimeDriver` 闭环：
+#### Phase 1a：Xpod 单机闭环与 Solid-native 控制面（**已落地并完成真机验收**）
+在不强行合并 Matrix Wake 与 Task/Inngest 两套通路的前提下，复用 `TaskMaterializer` → `InngestRunExecutionBackend` → `ManagedRunWorker` + `PiAgentRuntimeDriver` 闭环，并将编排面从早期私有 `customTools` / REST 包装演进收敛为**沙盒只读 `bash` + `xpod` CLI + 标准 Solid Pod 协议（Gateway `PodInvocationProxyHandler` 统一换票）**：
 
-- **前置安全与缺陷修复（SEC-1~4 + 2 项功能 Bug，必选门禁）**：
-  - 修复 `PiAgentRuntimeDriver.ts:203-206, 297-298`（SEC-1：审批暂停前禁止 `workspace.commit()`，拒绝后 `rollback()`）；
-  - 修复 `TaskAuthBinding.ts:277-279` + `AiConnectionsInvocationKeyIssuer.ts:67-73`（SEC-2：后台任务签发短时窄 scope `xpod_inv_v1`，禁传明文 `sk-`）；
-  - 修复 `PiAgentRuntimeDriver.ts:442-443, 750-770, 936, 1078-1082` + `PodSolidFsSyncer.ts:44-63`（SEC-3：`workerEnv()` 严格白名单、`ensureSolidFsPath` 越界抛错、安全投影 + `If-Match`）；
-  - 修复 `TaskCredentialStore.ts:195` + `src/api/container/common.ts:841-847, 894-900`（SEC-4：`rotate()` 禁复活已撤销凭据；有 `authBindingId` 时禁用 `?? fallback`）；
-  - 修复 2 项功能 Bug：`PiAgentRuntimeDriver.ts:623`（拆开 `allowed.size > 0` 静默只读降级）与 `TaskMaterializer.ts:126-127`（`ONCE` 任务进入 `waiting_input`/`waiting_runner` 保持非失败状态）。
+- **前置安全与缺陷修复（SEC-1~4 + 2 项功能 Bug，全部已关闭并通过独立审计）**：
+  - SEC-1：审批暂停前禁止 `workspace.commit()`，`plan` 模式永不提交，拒绝后 `rollback()`；
+  - SEC-2：后台任务严禁透传明文 `sk-`，统一签发短时窄 scope 且带签名 `actor` 身份的 `xpod_inv_v1` token；
+  - SEC-3：`buildSandboxedWorkerEnv` 严格白名单、`assertWithinWorkspaceRoot` 越界抛错、安全 `copy` 投影 + `PodSolidFsSyncer` `If-Match`；
+  - SEC-4：`TaskCredentialStore.rotate()` 禁复活已撤销凭据；`resolveTaskBoundRunContext` 存在 `authBindingId` 时 fail-closed 禁用回退；
+  - 2 项功能 Bug：`resolveTools` 拆开只读降级、`TaskMaterializer` `ONCE` 任务进入 `waiting_input`/`waiting_runner` 保持非失败状态。
 
-1. **切口 1（激活 `/agents/superagent/AGENTS.md + .meta`）**：
-   - `src/agents/config/types.ts:14` 与 `src/agents/config/resolve.ts:46-48, 118-128` 放行 `runtimeKind: 'pi'` 且允许未绑旧 Pod `Provider`（默认走用户 AI Connections 路由）；
-   - 在 `ChatKitService` / `TaskMaterializer` 入口真正调用 `resolveAgentConfig`。
-2. **切口 2（角色化 `customTools` 注入）**：
-   - 为 `PiAgentRuntimeDriver`（`L324` 处）增加 `resolveCustomTools` 注入点；
-   - SuperAgent 固定以 `permissionMode: 'plan'` 启动，仅挂载编排工具：`dispatch_worker_task`、`get_task_run_result`、`submit_review_report`；Worker 不挂载任何派发工具。
-3. **切口 3（Worker 终态反向唤醒 SuperAgent + 因果链防环）**：
-   - 在 `TaskMaterializer` / `ManagedRunWorker` 终态后发射带 `rootTriggerId + hopCount + visitedAgents` 的 `xpod/run.finished` 受控事件，叠加跳数与预算硬熔断。
-4. **切口 4（直接接入 `@undefineds.co/models@0.2.60` 已导出的 `evidenceResource` & `reportResource`）**：
-   - 直接复用当前 `package.json:224` 锁定的 `@undefineds.co/models@0.2.60`（已完整导出 `evidenceResource` 与 `reportResource`，无需前置升级版本）；
-   - 在 `PodChatKitStore` 补齐 `evidenceResource` 与 `reportResource` 的 `drizzle-solid` 读写适配。
-- **出口验收（真实 Xpod 验收，不可用 Mock 替代）**：遵守 `AGENTS.md` 真实 Xpod 验收四层级，在本地真实 Xpod Gateway 跑通：`用户提需求 → Pi SuperAgent 只读拆解 → 派发 Pi Worker 改文件并产 Evidence → 审批暂停确认未提前 commit → 终态回调唤醒 SuperAgent 写 Report`；全量通过 `bun run test:integration` 与新增安全回归单测（SEC-1 至 SEC-4）。
+1. **切口 1（激活 `/agents/superagent/AGENTS.md + .meta`，已落地）**：
+   - `src/agents/config/types.ts`、`src/agents/config/resolve.ts` 放行 `runtimeKind: 'pi'` 与可选 `provider`，并经 `AgentProfileResolver` 接入 `ChatKitService` / `TaskMaterializer`。
+2. **切口 2（只读 OS 沙盒 + Solid-native `PodInvocationProxyHandler` + `xpod` CLI，已演进落地）**：
+   - 相比初版草案的 Pi 私有 `customTools`，实际实现进一步收敛：SuperAgent 在真实只读 OS 沙盒（`MacOSSandbox` / `BubblewrapSandbox`）内直接通过 `bash` 调用内核只读 `xpod` CLI（`xpod rdf sparql` / `xpod task` / `xpod report`），直打标准 Solid Pod URL（`POST <pod>/<scope>/-/sparql`、`GET/HEAD`、`PATCH/PUT .data/task/index.ttl` 与 `.data/.../reports.ttl`），并支持任意非敏感用户自建容器与 `--schema` 动态自省；
+   - **REST 边界原则**：优先复用标准 Solid Pod 协议与既有接口，避免为每张 Pod 表重复造 CRUD 包装；原有 `TaskHandler.ts` 继续服务 `packages/tasks` 面板，未来确有非 Solid 协议语义或复合控制面需求时仍可按需补充受控 REST 接口。
+3. **切口 3（Worker 终态反向唤醒 + 因果链防环 + Inngest 原生 `cancelOn`，已落地）**：
+   - `SuperAgentHost` + `CausalChain`（防洗白、最大跳数与单 Agent 重入熔断）+ `RunFinishedEvent` + `ownedPaths`/`dependsOnTaskIds`/`supersedesTaskId` + `InngestRunExecutionBackend` 原生 `cancelOn`（`xpod/run.cancel_requested`）；
+   - 后续可在现有 `InngestTaskScheduler` 1 分钟调度中补齐僵尸 Run `leaseExpiresAt` 超时 watchdog（平时零 LLM 调用，仅在卡死超时后标 `failed` 并补发 `run.finished`）。
+4. **切口 4（`evidenceResource` & `reportResource` 持久化，已落地）**：
+   - `PodChatKitStore` 完成 `evidenceResource` 与 `reportResource` 的 `drizzle-solid` 适配及 F-01/F-09/F-13 兼容守卫（问题已登记于 [2026-12-02-drizzle-solid-findbyid-array-and-idp-sp.md](issues/2026-12-02-drizzle-solid-findbyid-array-and-idp-sp.md)）。
+- **真机验收结果（已完成，零 Mock）**：
+  - 在真实编译本地 Xpod + 真实 macOS `sandbox-exec`（8 次沙盒启动）+ 真实 OpenCode Go `deepseek-v4.1-flash` 上通过 4 拍动态研发验收（[accept-live-superagent-dynamic-rd.ts](../scripts/accept-live-superagent-dynamic-rd.ts)）：四层 AI 链路全通、动态自省用户自建表 `notes/release-items.ttl`（`ReleaseItem`）、并行拆单 + 独立加需求 + `supersedes` 作废旧任务且零误伤其他模块、自动写入 `Evidence` 并反向唤醒提交关联 4 条证据的最终 `Report`，0 密钥泄漏；
+  - 独立只读安全审计 Verifier 全程复核 **PASS**；`check-dependency-state`、`build:ts`、`build:components`、`typecheck:test` 与 `test:integration:lite`（33 passed / 163 passed, 0 failed）全绿。
 
 #### Phase 1b：多设备 `waiting_runner` 拉取认领集群
 - **核心改动**：
