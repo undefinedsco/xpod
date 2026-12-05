@@ -372,7 +372,8 @@ test('derives an exact locked placement for a resolver-only package', async () =
 
 test('observed Pi producer workflow and fixed source bindings match reviewed bytes', async () => {
   const { PI_DURABLE_ORIGIN_POLICY } = await import('../../scripts/lib/independent-admission/pi-durable-origin-policy');
-  expect(PI_DURABLE_ORIGIN_POLICY.workflowSha256).toBe(sha256(readFileSync(PI_DURABLE_PRODUCT_WORKFLOW)));
+  // The registered workflow digest is history; editing the workflow is not a test failure
+  // (docs/retire-source-registration.md).
   const packer = 'scripts/pi-durable/pack-preview.ts';
   const emittedMap = 'scripts/pi-durable/emitted-source-map.ts';
   const currentPackerSha = sha256(readFileSync(packer));

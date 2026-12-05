@@ -1,6 +1,6 @@
 # 手动候选消费者准备
 
-`module-installed-consumer.yml` 在 macOS 15 上使用 Node 22.21.1、Bun 1.4.2，支持明确选择 CSS 或 API。手动选择工具 workflow 的版本，再填写 `request_json`。默认生成消费者计划并调用对应 driver 的验证模式；显式勾选 `execute_consumer` 后，验证通过才执行该 driver 的 Node、Bun 顺序消费者。此流程不发布产物，也不产生 release qualification。
+`module-installed-consumer.yml` 在 macOS 15 上使用 Node 24.23.0、Bun 1.4.2，支持明确选择 CSS 或 API。手动选择工具 workflow 的版本，再填写 `request_json`。默认生成消费者计划并调用对应 driver 的验证模式；显式勾选 `execute_consumer` 后，验证通过才执行该 driver 的 Node、Bun 顺序消费者。此流程不发布产物，也不产生 release qualification。
 
 新 workflow 先随 PR 自然运行仅含 Node 契约检查的 job；PR 不获取候选、不安装项目依赖、不执行消费者。产物准备 job 严格限定 `workflow_dispatch`。按 [GitHub 官方触发规则](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch)，workflow 至少运行一次后，可用 API/CLI 对指定分支或 tag 手动 dispatch；默认分支上的文件决定网页 Run workflow 按钮。首次接入须核对实际 PR run 和 workflow 注册状态，不能预先宣称手动触发已成功。
 

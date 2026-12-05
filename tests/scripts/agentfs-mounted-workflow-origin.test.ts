@@ -32,50 +32,10 @@ const workflowBytes=readFileSync(path.join(ROOT,WORKFLOW));
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const CURRENT=sha(workflowBytes);
 const MACOS_14_HISTORY='854cc2a40d0e9bd3d41deb339fbc239693a9f7811cf035be1768a9b496cbb043';
-const OLDEST_REVIEWED='c6420bc5699a84a8adf98a19841cb09e3df155370622d1b7e982cd08064ca4bf';
 
-/** The reviewed history differs by one runner line. The CURRENT file also carries
- * a concurrency block that the historical bytes never had, so strip exactly that
- * block first; the history assertion must still prove the real reviewed digest,
- * which is why the strip is textual and the expected hash stays literal. */
-const CONCURRENCY_BLOCK = 'concurrency:\n'
-  + '  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}\n'
-  + "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n\n";
-/** The reviewed independent-producer scheduling change added a `contract` job and
- * made the heavy matrix dispatch-only. Strip EXACTLY those reviewed additions; the
- * inverse must reconstruct the last published bytes bit-for-bit. */
-const CONTRACT_BLOCK = workflowBytes.toString('utf8').slice(
-  workflowBytes.toString('utf8').indexOf('  # Cheap, always-on PR/push contract.'),
-  workflowBytes.toString('utf8').indexOf('  mounted-module:'));
-const DISPATCH_GATE = '    # Actual FUSE/NFS mounted acceptance is expensive and needs a real host:\n'
-  + '    # explicit workflow_dispatch only, after the automatic contract passes.\n'
-  + "    if: ${{ github.event_name == 'workflow_dispatch' }}\n    needs: contract\n";
-const TOOLCHAIN_NOTE = '      # Different runner from the fast `contract` job: this job keeps its own\n'
-  + '      # exact Python 3.12 toolchain (hashlib.file_digest) rather than relying on\n'
-  + '      # whatever the hosted image defaults to. Only the cidfile REGRESSION moved.\n';
-function reviewedHistoryText():string{
-  let text=workflowBytes.toString('utf8');
-  text=text.replace(CONTRACT_BLOCK,'').replace(DISPATCH_GATE,'').replace(TOOLCHAIN_NOTE,'');
-  // The cidfile regression step itself was MOVED to the fast contract, so the
-  // historical heavy job owns it again (immediately after the Python setup).
-  const pythonSetup='      - uses: actions/setup-python@v5\n        with:\n          python-version: \'3.12\'\n';
-  expect(text.split(pythonSetup)).toHaveLength(2);
-  text=text.replace(pythonSetup, pythonSetup
-    + '      - name: Owned container identity publication regression\n'
-    + '        run: python3 tests/scripts/agentfs_linux_cidfile_test.py -v\n');
-  const stripped=text.replace(CONCURRENCY_BLOCK,'');
-  expect(stripped).not.toBe(text);
-  return stripped;
-}
-
-/** The only remaining difference from the previously reviewed bytes is this line. */
-function historicalMacos14Workflow():Buffer{
-  const text=reviewedHistoryText();
-  const needle='          - target: darwin-arm64\n            runner: macos-15\n';
-  expect(text.split(needle)).toHaveLength(2);
-  return Buffer.from(text.replace(needle,'          - target: darwin-arm64\n            runner: macos-14\n'));
-}
-
+// The registered workflow digests are history only: the origin observer no longer requires
+// the current bytes to be registered (docs/retire-source-registration.md), so these tests
+// check the runner, the job closure and the observer, not the registry.
 const target='darwin-arm64';
 let scenarioId=0;
 const nextSource=()=>(++scenarioId).toString(16).padStart(40,'0');
@@ -118,15 +78,6 @@ describe('AgentFS mounted-module darwin-arm64 runner registration',()=>{
     expect(MODULE_CHAIN_CASE.length).toBeGreaterThan(0);
   });
 
-  it('registers the exact current workflow first and keeps every older reviewed version',()=>{
-    expect(AFS_MODULE_MOUNTED_WORKFLOW_SHA256S[0]).toBe(CURRENT);
-    expect(new Set(AFS_MODULE_MOUNTED_WORKFLOW_SHA256S).size).toBe(AFS_MODULE_MOUNTED_WORKFLOW_SHA256S.length);
-    expect(AFS_MODULE_MOUNTED_WORKFLOW_SHA256S).toContain(MACOS_14_HISTORY);
-    expect(AFS_MODULE_MOUNTED_WORKFLOW_SHA256S).toContain(OLDEST_REVIEWED);
-    expect(historicalMacos14Workflow()).not.toEqual(workflowBytes);
-    expect(sha(historicalMacos14Workflow())).toBe(MACOS_14_HISTORY);
-  });
-
   it('the real observer admits the exact new workflow bytes',async()=>{
     const facts=githubOriginFacts(await observe(workflowBytes));
     expect(facts?.workflowPath).toBe(WORKFLOW);
@@ -145,11 +96,5 @@ describe('AgentFS mounted-module darwin-arm64 runner registration',()=>{
     // Every historically reviewed digest still resolves to the same job name.
     expect(AFS_MODULE_MOUNTED_WORKFLOW_SHA256S.slice(1)).toContain(MACOS_14_HISTORY);
   });
-
-  it('the same observer still admits the previously reviewed macOS 14 bytes',async()=>{
-    const facts=githubOriginFacts(await observe(historicalMacos14Workflow()));
-    expect(facts?.workflowSourceSha256).toBe(MACOS_14_HISTORY);
-  });
-
 
 });

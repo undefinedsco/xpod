@@ -62,13 +62,13 @@ function linuxAbiFixture(failure?: string) {
   const binary=Buffer.alloc(64);binary.write('\x7fELF',0,'binary');binary[4]=2;binary[5]=1;binary[6]=1;binary.writeUInt16LE(2,16);binary.writeUInt16LE(62,18);binary.writeUInt32LE(1,20);binary.writeUInt16LE(64,52);
   const needed=['libc.so.6'];const loaded='libc.so.6 => /usr/lib/libc.so.6 (0x123)';
   const status={platform:'linux',helperPresent:true,helperPath:'/opt/install/helper/agentfs-pod',pendingOperations:0};
-  const record={nodeVersion:'v22.21.1',bunAbsentFromPath:true,runtime:'node',status,neededSonames:needed,ldd:loaded,highestGlibcRequirement:'2.36',helperVersion:'agentfs-pod 1',launcherVersion:'xpod 1'};
+  const record={nodeVersion:'v24.23.0',bunAbsentFromPath:true,runtime:'node',status,neededSonames:needed,ldd:loaded,highestGlibcRequirement:'2.36',helperVersion:'agentfs-pod 1',launcherVersion:'xpod 1'};
   const originals=new Map<string,Buffer>();const stages:Record<string,unknown>={};
   const raw:Record<string,string>={
     'runtime-readelf':' 0000: Name: GLIBC_'+(failure==='glibc'?'2.37':'2.36')+' Flags: none Version: 1',
     'runtime-dynamic':'Dynamic section at offset 0x123 contains 1 entries:\n 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]',
     'runtime-ldd':failure==='soname'?'libother.so => /usr/lib/libother.so (0x123)':loaded,
-    'runtime-status':JSON.stringify({ok:true,data:status}),'runtime-node-version':'v22.21.1',
+    'runtime-status':JSON.stringify({ok:true,data:status}),'runtime-node-version':'v24.23.0',
     'runtime-helper-version':'agentfs-pod 1','runtime-launcher-version':'xpod 1'};
   for(const [name,text] of Object.entries(raw)) {
     const bytes=Buffer.from(text);const receipt=Buffer.from(JSON.stringify({actualWait:failure!=='closure',exit:0,signal:null,rawClosedBeforeHash:true,ownedGroupAbsentAfterWait:true,

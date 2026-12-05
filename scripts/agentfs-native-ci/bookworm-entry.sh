@@ -20,10 +20,10 @@ libc=$(getconf GNU_LIBC_VERSION)
 case "${NATIVE_TARGET:?NATIVE_TARGET required}" in
   linux-arm64)
     machine=aarch64; node_arch=arm64
-    node_sha256=e660365729b434af422bcd2e8e14228637ecf24a1de2cd7c916ad48f2a0521e1 ;;
+    node_sha256=2887a787e600588c0bac69748f8544b5627aff1e6957634225e6f59940297d7b ;;
   linux-x64)
     machine=x86_64; node_arch=x64
-    node_sha256=680d3f30b24a7ff24b98db5e96f294c0070f8f9078df658da1bce1b9c9873c88 ;;
+    node_sha256=2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369 ;;
   *) echo 'Unsupported Bookworm native target' >&2; exit 1 ;;
 esac
 [ "$(uname -m)" = "$machine" ] || { echo 'Bookworm target architecture mismatch' >&2; exit 1; }
@@ -35,8 +35,8 @@ apt-get -o Acquire::Retries=3 update -qq
 DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends \
   pkg-config liblzma-dev libssl-dev build-essential ca-certificates git unzip xz-utils python3 curl
 
-# Pinned official Node 22.21.1 for the noBun loader admission.
-node_version=22.21.1
+# Pinned official Node 24.23.0 for the noBun loader admission.
+node_version=24.23.0
 node_dir=/opt/node-v${node_version}-linux-${node_arch}
 if [ ! -x "$node_dir/bin/node" ]; then
   curl -fsSL -o /tmp/node.tar.xz "https://nodejs.org/dist/v${node_version}/node-v${node_version}-linux-${node_arch}.tar.xz"

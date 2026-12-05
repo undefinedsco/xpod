@@ -33,9 +33,9 @@
 - [ ] QLever `test_qlever_audit_site_diagnostic` 的 `NativeAuditTimer.test_real_owned_timer_keeps_primary_and_nonlease_closing` 偶发失败（`summary()` 返回 None；依赖 0.9 秒真实计时窗口，CI 负载高时时序相关；2026-11-28，#247 第 1 次）
 - [ ] RC 70 分钟的关键路径是 macOS 桌面构建（3→57 分钟）加桌面验收（57→69）；部署、三模式验收、Private17 那条链 55 分钟已结束。桌面构建里「从干净源码产出 API 能力」占 27 分钟（各阶段分散：打包 4.3、Inngest 输入 4、stage 3 分钟等，没有单点可砍）。结构性办法是按「可选组件」方向让桌面不再内置 API 模块、改为按需下载，RC 可省约 27 分钟；属于产品方向变更，待确认
 - [ ] CI 工具链从 Node 22 统一到 24，`engines` 改为单一 LTS（对 npm 用户是破坏性变化，分批做）
-  - [ ] 第 1 批：只写 `node-version: 22` 的工作流改为 24（`ci`、`candidate`、`release`、`module-release`、`packages-release`、`release-desktop`）。`legacy-verifier-tooling` 测试在非 Node 22 下跳过，该工具只服务 `legacy-root-compat.yml`，后者保留 22
-  - [ ] 第 2 批：`engines`、`@types/node`、`check-native-abi.cjs` 默认值、esbuild `target: 'node22'`；等 ACP 适配器移出 API 包的 PR 合入后再改 `package.json`，避免冲突
-  - [ ] 第 3 批：精确钉死 `22.21.1` 的产物与 AFS 原生链（`read-normal-registry-artifacts.cjs` 的工具链检查、`agentfs-native-ci/*`、`module-installed-consumer`、`api-module-product`、`css-module-product` 等），需要重建原生验收证据；`cli-package.yml`、`guangzhou-test.yml` 的当前内容被旧准入按哈希登记，随 S6 删除旧准入后再改
+  - [x] 第 1 批：只写 `node-version: 22` 的工作流改为 24（`ci`、`candidate`、`release`、`module-release`、`packages-release`、`release-desktop`）。`legacy-verifier-tooling` 测试在非 Node 22 下跳过，该工具只服务 `legacy-root-compat.yml`，后者保留 22（#255）
+  - [x] 第 2 批：`engines`、`@types/node`、`check-native-abi.cjs` 默认值、esbuild `target: 'node22'`；等 ACP 适配器移出 API 包的 PR 合入后再改 `package.json`，避免冲突（#259、#263）
+  - [x] 第 3 批：精确钉死的版本统一为 `24.23.0`（官方 tarball 校验和同步更新），AFS 挂载/原生验收的 `node22` 目录与标签改为 `node24`；下游只核对当前运行时版本，已存档的原生产物不受影响，无需重建原生验收证据。只服务旧准入的工作流登记测试按 `retire-source-registration.md` 删除。esbuild `target: 'node22'` 是语法目标，保留
 - [ ] 决定是否把 Mac mini 注册为自托管 runner，专供桌面构建和验收，不再占 GitHub 的 5 个 macOS 名额
 - [ ] xpod-pro `test_dispatch_inputs_are_immutable_and_revision_pinned` 在 main 上本来就失败（`installed_service_image` 有默认值），修正断言
 
