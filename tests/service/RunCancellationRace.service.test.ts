@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { InMemoryStore, type StoreContext } from '../../src/api/chatkit/store';
 import { cancelRun } from '../../src/api/runs/RunCancellation';
-import { ManagedRunWorker } from '../../src/api/runs/ManagedRunWorker';
 import { RunStateCenter } from '../../src/api/runs/RunStateCenter';
 import { TaskMaterializer } from '../../src/api/tasks/TaskMaterializer';
 import type { RunRecordData } from '../../src/api/runs/store';
@@ -39,11 +38,11 @@ describe('Run cancellation versus stale Task transitions', () => {
       sessions.push(session.status); return 'https://pod.test/alice/.data/sessions/one.ttl#session';
     } });
     const materializer = new TaskMaterializer({ store, executeRuns: false }) as unknown as {
-      markRunStarted(run: RunRecordData, context: StoreContext): Promise<boolean>;
+      markRunStarted(run: RunRecordData, context: StoreContext, diagnostic: { stage: 'mark_run_started' }): Promise<boolean>;
       finishRun(run: RunRecordData, status: RunRecordData['status'], context: StoreContext, error?: string): Promise<void>;
     };
     const transition = phase === 'start'
-      ? materializer.markRunStarted(stale, context)
+      ? materializer.markRunStarted(stale, context, { stage: 'mark_run_started' })
       : materializer.finishRun(stale, 'failed', context, 'obsolete failure');
     await reached.promise;
     const stopped = await cancelRun({ store, runId: run.id, context, resourceIri: () => `https://pod.test/alice/.data/${run.id}` });
@@ -62,7 +61,7 @@ describe('Run cancellation versus stale Task transitions', () => {
 
 
 describe('Run start audit after concurrent Stop', () => {
-  it.each(['managed', 'state-center'] as const)('does not publish a started event from %s after cancellation wins', async owner => {
+  it('does not publish a started event from RunStateCenter after cancellation wins', async () => {
     const store = new InMemoryStore<StoreContext>();
     const run = { ...seed('queued'), metadata: undefined };
     await store.saveRun(run, context);
@@ -72,9 +71,7 @@ describe('Run start audit after concurrent Stop', () => {
       if (value.status === 'running') { reached.resolve(); await release.promise; }
       await save(value, ctx);
     });
-    const subject = (owner === 'managed'
-      ? new ManagedRunWorker({ store, runtimeDriver: { async *start() {} } })
-      : new RunStateCenter({ store })) as unknown as {
+    const subject = new RunStateCenter({ store }) as unknown as {
         markRunStarted(run: RunRecordData, context: StoreContext): Promise<void>;
       };
     const starting = subject.markRunStarted({ ...run }, context);

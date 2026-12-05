@@ -7,7 +7,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import { DataFactory, Parser, Store, Writer, type Quad } from 'n3';
 import { QueryEngine } from '@comunica/query-sparql-solid';
 import { createContainer, asValue, InjectionMode } from 'awilix';
-import * as pi from '@mariozechner/pi-coding-agent';
+import * as pi from '@earendil-works/pi-coding-agent';
 import {
   EvidenceKind,
   ReportKind,
@@ -34,7 +34,7 @@ import {
   CausalChainError,
   createRootCausalChain,
 } from '../../../src/api/runs/CausalChain';
-import { InngestRunExecutionBackend } from '../../../src/api/runs/InngestRunExecutionBackend';
+import { InlineRunExecutionBackend } from '../../../src/api/runs/InlineRunExecutionBackend';
 import { PiAgentRuntimeDriver } from '../../../src/api/runs/PiAgentRuntimeDriver';
 import type { RunExecutionInput } from '../../../src/api/runs/RunExecutionBackend';
 import { RunStatus } from '../../../src/api/runs/schema';
@@ -675,10 +675,8 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
         resolveCustomTools: superAgentHost.createCustomToolsResolver(),
       });
 
-      const runBackend = new InngestRunExecutionBackend({
-        store: podStore,
+      const runBackend = new InlineRunExecutionBackend({
         runtimeDriver,
-        aiConnectionInvocationKeyIssuer: invocationKeyIssuer,
         durableDelivery: false,
         executeInline: true,
         onRunFinished: async (event, ctx) => {
@@ -968,8 +966,7 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
       },
     });
 
-    const backend = new InngestRunExecutionBackend({
-      store,
+    const backend = new InlineRunExecutionBackend({
       runtimeDriver,
       durableDelivery: false,
       executeInline: true,
@@ -1025,6 +1022,7 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
         publicUrl: 'http://127.0.0.1:3000/',
       }),
       inngestRuntimeConfig: asValue(undefined),
+      podLookupRepo: asValue(undefined),
     });
 
     registerCommonServices(container as any);
@@ -1037,7 +1035,7 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
 
     expect(typeof agentProfileResolver).toBe('function');
     expect(superAgentHost).toBeInstanceOf(SuperAgentHost);
-    expect(runExecutionBackend).toBeInstanceOf(InngestRunExecutionBackend);
+    expect(runExecutionBackend).toBeInstanceOf(InlineRunExecutionBackend);
     expect(taskService).toBeInstanceOf(TaskService);
     expect(chatKitService).toBeDefined();
   });
@@ -1090,15 +1088,23 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
     };
 
     const runChat = async (agentId: string) => {
+      const threadId = store.generateThreadId(ctx);
+      await store.saveThread({
+        id: threadId,
+        status: { type: 'active' },
+        workspace: workspaceRef,
+        created_at: Math.floor(Date.now() / 1000),
+        updated_at: Math.floor(Date.now() / 1000),
+        metadata: {
+          agentId,
+          runtime: { runner: { protocol: 'pi', type: 'pi' } },
+        },
+      }, ctx);
       const result = await chatKitService.process(
         JSON.stringify({
-          type: 'threads.create',
-          metadata: {
-            agentId,
-            runtime: { runner: { protocol: 'pi', type: 'pi' } },
-          },
+          type: 'threads.add_user_message',
           params: {
-            workspace: workspaceRef,
+            thread_id: threadId,
             input: { content: [{ type: 'input_text', text: `Hello ${agentId}` }] },
           },
         }),
@@ -1326,8 +1332,7 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
         solidfsProjection: 'copy',
         resolveCustomTools: dummyHost.createCustomToolsResolver(),
       });
-      const backend = new InngestRunExecutionBackend({
-        store,
+      const backend = new InlineRunExecutionBackend({
         runtimeDriver: driver,
         durableDelivery: false,
         executeInline: true,
@@ -1358,27 +1363,36 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
         }),
       });
 
+      const chatCtx: StoreContext = {
+        userId: WEB_ID,
+        podUrl: POD_URL,
+        auth: { type: 'solid', webId: WEB_ID },
+      };
+      const threadId = store.generateThreadId(chatCtx);
+      await store.saveThread({
+        id: threadId,
+        status: { type: 'active' },
+        workspace: workspaceRef,
+        created_at: Math.floor(Date.now() / 1000),
+        updated_at: Math.floor(Date.now() / 1000),
+        metadata: {
+          agentId: 'superagent',
+          agentRole: 'worker',
+          runtime: {
+            agentRole: 'worker',
+            runner: { protocol: 'pi', type: 'pi' },
+          },
+        },
+      }, chatCtx);
       const result = await chatKitService.process(
         JSON.stringify({
-          type: 'threads.create',
-          metadata: {
-            agentId: 'superagent',
-            agentRole: 'worker',
-            runtime: {
-              agentRole: 'worker',
-              runner: { protocol: 'pi', type: 'pi' },
-            },
-          },
+          type: 'threads.add_user_message',
           params: {
-            workspace: workspaceRef,
+            thread_id: threadId,
             input: { content: [{ type: 'input_text', text: 'Try to edit files directly' }] },
           },
         }),
-        {
-          userId: WEB_ID,
-          podUrl: POD_URL,
-          auth: { type: 'solid', webId: WEB_ID },
-        },
+        chatCtx,
       );
       expect(result.type).toBe('streaming');
       if (result.type === 'streaming') {

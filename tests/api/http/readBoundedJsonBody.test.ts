@@ -4,6 +4,17 @@ import { describe, expect, it } from 'vitest';
 import { readBoundedJsonBody } from '../../../src/api/http/readBoundedJsonBody';
 
 describe('readBoundedJsonBody', () => {
+  it('preserves UTF-8 characters split across incoming chunks', async () => {
+    const request = new PassThrough();
+    const value = { input: '跨设备任务' };
+    const data = Buffer.from(JSON.stringify(value));
+    const split = data.indexOf(Buffer.from('跨')) + 1;
+    const parsed = readBoundedJsonBody(request as any, { limitBytes: data.byteLength });
+    request.write(data.subarray(0, split));
+    request.end(data.subarray(split));
+    await expect(parsed).resolves.toEqual({ ok: true, value });
+  });
+
   it('resolves 413 as soon as a later chunk exceeds the limit without buffering the oversized chunk or following chunks', async () => {
     const request = new PassThrough();
     const bufferedSizes: number[] = [];

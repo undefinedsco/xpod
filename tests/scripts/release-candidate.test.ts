@@ -123,15 +123,15 @@ describe('release candidate metadata', () => {
     });
   });
 
-  it('derives rc candidates from the committed package version', () => {
-    expect(deriveCandidate({ branch: 'rc', version: '0.4.27', runNumber: 42,
+  it('derives staging candidates from the committed package version', () => {
+    expect(deriveCandidate({ branch: 'staging', version: '0.4.27', runNumber: 42,
       runAttempt: 1, sha: fullSha }).candidateVersion).toBe('0.4.27-rc.42');
   });
 
-  it('reads the rc CLI target from its checkout before applying the candidate version', async () => {
+  it('reads the staging CLI target from its checkout before applying the candidate version', async () => {
     const root = await makeManifestRepo('0.4.27');
     const { stdout } = await runCli([
-      '--branch', 'rc', '--repo-root', root, '--run-number', '42',
+      '--branch', 'staging', '--repo-root', root, '--run-number', '42',
       '--run-attempt', '1', '--sha', fullSha, '--apply-root-version', '--json',
     ]);
     expect(JSON.parse(stdout).targetVersion).toBe('0.4.27');

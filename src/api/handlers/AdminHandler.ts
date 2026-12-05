@@ -11,17 +11,14 @@ import fs from 'fs';
 import path from 'path';
 import { createReadStream, statSync } from 'fs';
 import { createInterface } from 'readline';
-import { PACKAGE_ROOT } from '../../runtime';
+import { PACKAGE_ROOT } from '../../runtime/package-root';
 import { resolveCurrentLogFile } from '../../logging/log-file';
 import { normalizeLog, type LogLevel } from '../../logging/normalize-log';
 import { isSecretEnvKey as isAdminSecretEnvKey, redactConfiguredLogSecrets as sanitizeLogMessage } from '../../logging/log-secrets';
 import type { DdnsManager } from '../../edge/DdnsManager';
 import { TUNNEL_PROVIDERS, isTunnelProfileCredentialEnvKey } from '../../tunnel/TunnelProviderCatalog';
 import { resolveTunnelProfileState } from '../../tunnel/TunnelProfiles';
-import {
-  isLoopbackRemoteAddress,
-  verifyGatewayAdminProxyHeaders,
-} from '../../runtime/GatewayAdminProxyAuth';
+import { isExecutionHostRequest } from '../../runtime/GatewayAdminProxyAuth';
 
 const CONFIG_DIR = path.resolve(PACKAGE_ROOT, 'config');
 
@@ -170,21 +167,7 @@ export function isAdminMutationAllowed(req: AuthenticatedRequest, options: Admin
 
   if (options.allowLoopback === false) { return false; }
 
-  const peerLoopback = isLoopbackRemoteAddress(req.socket?.remoteAddress);
-  const proxyMarker = verifyGatewayAdminProxyHeaders({
-    headers: req.headers,
-    secret: options.internalAdminAuthSecret,
-    method: req.method,
-    url: req.url,
-  });
-  if (proxyMarker.present) {
-    // Unix peers have no IP address. Only the Gateway's authenticated provenance
-    // can authorize that transport; an unsigned Unix request stays untrusted.
-    const unixPeer = Boolean(req.socket && req.socket.remoteAddress === undefined);
-    return (peerLoopback || unixPeer) && proxyMarker.valid && proxyMarker.originalClientLoopback;
-  }
-
-  return peerLoopback;
+  return isExecutionHostRequest(req, options.internalAdminAuthSecret);
 }
 
 function assertAdminMutationAllowed(req: AuthenticatedRequest, res: ServerResponse, options: AdminAuthorizerOptions): boolean {

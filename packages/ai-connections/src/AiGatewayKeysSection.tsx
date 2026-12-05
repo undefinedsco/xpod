@@ -39,9 +39,25 @@ import { xpodProtocolEndpoints } from './gateway-endpoints'
 import { XPOD_AVATAR } from './provider-visuals'
 import { AiGatewayKeyRow } from './AiGatewayKeyRow'
 import { AiGatewayModelsSection, type GatewayModelSelection } from './AiGatewayModelsSection'
+import { builtinModelProjections, type BuiltinDirectoryState } from './AiBuiltinProvidersSection'
+import type { ModelCatalogReadState } from './useModelCatalog'
 
 const DEFAULT_KEY_NAME = '我的 Xpod 密钥'
 const CREATED_NOTIFICATION = 'Xpod 密钥 已创建，请复制或应用到客户端。'
+
+function codexGatewayModels(models: AiGatewayModel[]) {
+  const ownersById = new Map<string, Set<string>>()
+  for (const { id, provider } of models) {
+    const owners = ownersById.get(id) ?? new Set<string>()
+    owners.add(provider)
+    ownersById.set(id, owners)
+  }
+  return models.flatMap(({ id, routeId, provider, displayName, availability, contextWindow, inputModalities, capabilities }) => {
+    // A legacy bare id cannot tell Codex which owner to invoke.
+    if (!routeId && ownersById.get(id)!.size > 1) return []
+    return [{ id: routeId ?? id, provider, displayName, availability, contextWindow, inputModalities, capabilities }]
+  })
+}
 const UNPERSISTED_COPY_MESSAGE = '这个 Xpod 密钥 只在创建时可见：请销毁它，然后重新创建并立即复制或应用。'
 const UNPERSISTED_APPLY_MESSAGE = '这个 Xpod 密钥 只在创建时可见：请销毁它，然后重新创建并直接应用到客户端。'
 /** Header tooltip: what Xpod is, then how the Key itself is protected. */
@@ -60,13 +76,18 @@ export function AiGatewayKeysSection({
   onAuthorizeService,
   clientConfigurationBridge,
   gatewayModels,
+  gatewayCatalogState,
+  personalCatalogState,
   modelSelection,
   liveRevision = 0,
+  builtinDirectory,
 }: {
   client: AiConnectionsClient
   onAuthorizeService?: () => Promise<void>
   clientConfigurationBridge?: AiClientConfigurationBridge
   gatewayModels?: AiGatewayModel[]
+  gatewayCatalogState?: ModelCatalogReadState
+  personalCatalogState?: ModelCatalogReadState
   /** Publishes or withdraws models on the models list endpoint, from this page. */
   modelSelection?: GatewayModelSelection
   /**
@@ -74,11 +95,46 @@ export function AiGatewayKeysSection({
    * client, a script); the Key list lives in that table and re-reads with it.
    */
   liveRevision?: number
+  /**
+   * The deployment's declared read-only directory, read by the caller on its own
+   * request. It is rendered next to the key surface precisely because it does
+   * not depend on the personal catalogue that the keys need.
+   */
+  /** The declared directory's explicit read state, owned by the caller. */
+  builtinDirectory?: BuiltinDirectoryState
 }) {
   const bridge = clientConfigurationBridge?.available === false ? undefined : clientConfigurationBridge
+  const currentGatewayModels = !gatewayCatalogState || gatewayCatalogState.status === 'ready' ? gatewayModels : undefined
+  // The deployment's declared directory is a source of the same model list, so
+  // its four read states are resolved once here and handed to that list.
+  const directoryState: BuiltinDirectoryState = builtinDirectory
+    ?? (typeof client.listBuiltinProviders === 'function'
+      ? { status: 'loading' }
+      : { status: 'unsupported' })
+  /**
+   * Whether this client can manage keys at all.
+   *
+   * A client built without the Account client-credentials capability declares
+   * `gatewayKeyManagement: false`; every key call it exposes throws
+   * `account_client_credentials_unavailable`. That is a declared absence of the
+   * surface, so the page says so instead of issuing a request it knows fails.
+   * `undefined` is a client that predates the declaration and is still probed,
+   * so an older host keeps its real behaviour.
+   */
+  const keyManagementUnsupported = client.gatewayKeyManagement === false
   const [busyKeyId, setBusyKeyId] = useState<string>()
   const operation = useRef(false)
   const verificationGeneration = useRef(0)
+  /**
+   * Where a key this session actually applied is in effect, and the digest it was applied with.
+   * The Account owns the credential but no application state, so a list refresh hands back a row
+   * without `appliedTo`; without this the plan that is still live would look like it was never
+   * written and lose its one test. Honoured only for the exact key id whose row still carries the
+   * matching digest, and dropped as soon as the Account stops listing the key, so a changed,
+   * reissued or deleted credential never inherits another key's application. Session-local: it is
+   * only ever a ref, never persisted and never sent anywhere.
+   */
+  const appliedObservations = useRef(new Map<string, { appliedTo: AiConnectionsClientId; fingerprint: string }>())
   const [sessionPlans, setSessionPlans] = useState<Partial<Record<AiConnectionsClientId, { planId: string; fingerprint: string }>>>({})
   const [testingKeyId, setTestingKeyId] = useState<string>()
   const [clientStatuses, setClientStatuses] = useState<Partial<Record<AiConnectionsClientId, AiClientConfigurationStatus>>>({})
@@ -90,6 +146,8 @@ export function AiGatewayKeysSection({
     setTestingKeyId(undefined)
     setClientStatuses({})
     setSessionPlans({})
+    // A new client or bridge is a new session: no application observed under the old one carries.
+    appliedObservations.current.clear()
     if (bridge) {
       for (const id of AI_CONNECTIONS_CLIENTS) {
         void bridge.inspect(id).then((status) => {
@@ -128,6 +186,29 @@ export function AiGatewayKeysSection({
     notify({ variant: 'destructive', description: errorMessage(cause), duration: 8000 })
   }, [notify])
 
+  /**
+   * Rows as this session should show them: a revoked key is gone, and a key
+   * whose wrapper this session still holds is not advertised as unrecoverable.
+   * The Account remains the only store; this is a view decision.
+   */
+  const adoptRecords = useCallback((records: GatewayKeyRecord[]): GatewayKeyRecord[] => {
+    // A key the Account no longer lists is gone: the session observation for it is not kept to be
+    // handed back if the same id ever reappears, because that would be inventing application state.
+    const listed = new Set(records.map((record) => record.id))
+    for (const id of [...appliedObservations.current.keys()]) {
+      if (!listed.has(id)) appliedObservations.current.delete(id)
+    }
+    return records
+      .filter((record) => !record.revokedAt)
+      .map((record) => {
+        const observed = record.appliedTo ? undefined : appliedObservations.current.get(record.id)
+        const restored = observed && record.fingerprint !== undefined && observed.fingerprint === record.fingerprint
+          ? { ...record, appliedTo: observed.appliedTo }
+          : record
+        return plaintexts.current.has(record.id) ? { ...restored, plaintextAvailable: undefined } : restored
+      })
+  }, [])
+
   useEffect(() => {
     let active = true
     setLoading(true)
@@ -137,16 +218,23 @@ export function AiGatewayKeysSection({
     // The wrapper cache belongs to the session that created the keys; a new
     // client means a new session and no copy may survive it.
     plaintexts.current.clear()
+    // A declared-absent capability is not a failure to report: the page renders
+    // its own statement and there is no list to read.
+    if (keyManagementUnsupported) {
+      setKeys([])
+      setLoadError(undefined)
+      setLoading(false)
+      return () => {
+        active = false
+        if (notification.current) dismissToast(notification.current)
+      }
+    }
     void client.listGatewayKeys()
       .then((records) => {
-        if (active) setKeys(records.filter((record) => !record.revokedAt))
+        if (active) setKeys(adoptRecords(records))
       })
       .catch((cause) => {
-        if (active) {
-          const missing = Boolean(cause && typeof cause === 'object' && 'code' in cause && cause.code === 'service_access_missing')
-          setLoadError(missing ? 'Xpod 尚未获准访问这个 Pod' : aiConnectionsErrorMessage(cause))
-          setServiceAccessMissing(missing)
-        }
+        if (active) setLoadError(aiConnectionsErrorMessage(cause))
       })
       .finally(() => {
         if (active) setLoading(false)
@@ -155,22 +243,36 @@ export function AiGatewayKeysSection({
       active = false
       if (notification.current) dismissToast(notification.current)
     }
-  }, [client, notifyError])
+  }, [client, notifyError, adoptRecords, keyManagementUnsupported])
+
+  // The keys themselves are Account-owned and load without any Pod permission,
+  // but a key is only usable while Xpod may read the Pod, so the page still
+  // says so instead of letting an unusable list look healthy.
+  useEffect(() => {
+    if (!onAuthorizeService) return
+    let active = true
+    void client.getServiceAccess()
+      .then(() => { if (active) setServiceAccessMissing(false) })
+      .catch((cause) => {
+        if (active && errorCode(cause) === 'service_access_missing') setServiceAccessMissing(true)
+      })
+    return () => { active = false }
+  }, [client, onAuthorizeService, liveRevision])
 
   // A change made elsewhere only needs new rows: it must not drop the wrapper
   // copies this session is still showing, nor flash the loading state.
   useEffect(() => {
-    if (liveRevision === 0) return
+    if (liveRevision === 0 || keyManagementUnsupported) return
     let active = true
     void client.listGatewayKeys()
       .then((records) => {
-        if (active) setKeys(records.filter((record) => !record.revokedAt))
+        if (active) setKeys(adoptRecords(records))
       })
       .catch(() => undefined)
     return () => {
       active = false
     }
-  }, [client, liveRevision])
+  }, [client, liveRevision, adoptRecords, keyManagementUnsupported])
 
   const authorize = async () => {
     if (!onAuthorizeService || authorizing) return
@@ -178,7 +280,7 @@ export function AiGatewayKeysSection({
     try {
       await onAuthorizeService()
       const records = await client.listGatewayKeys()
-      setKeys(records.filter((record) => !record.revokedAt))
+      setKeys(adoptRecords(records))
       setLoadError(undefined)
       setServiceAccessMissing(false)
     } catch (cause) {
@@ -255,10 +357,8 @@ export function AiGatewayKeysSection({
       const plan = await bridge.plan({
         client: issuedClient,
         endpoint: client.apiBase,
-        ...(issuedClient === 'codex' && gatewayModels !== undefined ? {
-          activeModels: gatewayModels.map(({ id, provider, displayName, availability, contextWindow, inputModalities, capabilities }) => ({
-            id, provider, displayName, availability, contextWindow, inputModalities, capabilities,
-          })),
+        ...(issuedClient === 'codex' && currentGatewayModels !== undefined ? {
+          activeModels: codexGatewayModels(currentGatewayModels),
         } : {}),
       })
       await bridge.apply({
@@ -272,12 +372,17 @@ export function AiGatewayKeysSection({
       })
       setSessionPlans(current => ({ ...current, [plan.client]: issued.fingerprint ? { planId: plan.planId, fingerprint: issued.fingerprint } : undefined }))
       setAppliedClient(plan.client)
+      // Only a successful apply records where the key is in effect; a list refresh afterwards
+      // restores this row's binding from here instead of losing it with the Account rows.
+      if (issued.fingerprint) {
+        appliedObservations.current.set(issued.id, { appliedTo: plan.client, fingerprint: issued.fingerprint })
+      }
       setClientStatuses((current) => ({ ...current, [plan.client]: { status: 'unverifiable', appliedKeyFingerprint: issued.fingerprint } }))
       // The record now points at the client the wrapper was written into.
       setKeys((current) => current.map((record) => record.id === issued.id
         ? { ...record, appliedTo: plan.client }
         : record))
-      notify({ variant: 'success', description: plan.client === 'codex' && gatewayModels === undefined
+      notify({ variant: 'success', description: plan.client === 'codex' && currentGatewayModels === undefined
         ? 'Codex 连接配置已应用，模型目录尚未加载，请稍后刷新配置。'
         : `${AI_CLIENT_LABELS[plan.client]} 配置已应用。` })
     } catch (cause) {
@@ -311,9 +416,16 @@ export function AiGatewayKeysSection({
         if (generation !== verificationGeneration.current) return
         status = { ...status, ...inspected }
       }
-      const fingerprint = status.appliedKeyFingerprint ?? (status.status !== 'configured' ? plan.fingerprint : undefined)
-      if (fingerprint !== plan.fingerprint) throw new Error('Configuration key changed')
-      setClientStatuses(current => ({ ...current, [plan.clientId]: { ...status, appliedKeyFingerprint: fingerprint } }))
+      const reported = status.appliedKeyFingerprint
+      // Only a digest the host actually reports as *different* proves the
+      // applied key changed. A host that reports nothing leaves the key
+      // unproven; it must never read as "changed" or as verified.
+      if (reported !== undefined && reported !== plan.fingerprint) throw new Error('Configuration key changed')
+      setClientStatuses(current => ({ ...current, [plan.clientId]: {
+        ...status,
+        ...(reported ? {} : { status: 'unverifiable' as const }),
+        appliedKeyFingerprint: reported ?? plan.fingerprint,
+      } }))
     } catch {
       if (generation === verificationGeneration.current) notify({ variant: 'destructive', description: '客户端配置测试失败，请重试。', duration: 8000 })
     } finally {
@@ -333,6 +445,7 @@ export function AiGatewayKeysSection({
     try {
       await client.deleteGatewayKey(record.id)
       plaintexts.current.delete(record.id)
+      appliedObservations.current.delete(record.id)
       setKeys((current) => current.filter((item) => item.id !== record.id))
       if (issued?.id === record.id) {
         setIssued(undefined)
@@ -370,7 +483,7 @@ export function AiGatewayKeysSection({
             level={3}
             title={<><Settings2 aria-hidden="true" className="h-4 w-4 text-primary" />当前连接</>}
             titleClassName="flex items-center gap-2 font-medium text-foreground/90"
-            actions={(
+            actions={keyManagementUnsupported ? undefined : (
               <DialogTrigger asChild>
                 <Button variant="outline" size="sm" className="h-8 gap-1.5 text-xs" aria-label="新建 Xpod 密钥"
                   disabled={creating || loading} onClick={openCreate}>
@@ -379,16 +492,21 @@ export function AiGatewayKeysSection({
               </DialogTrigger>
             )}
           />
-          {loadError ? <InlineNotice
+          {keyManagementUnsupported ? (
+            <InlineNotice tone="info">
+              当前客户端没有 Account 客户端凭据能力，因此这里不提供 Xpod 密钥管理。已发布的模型仍然可用。
+            </InlineNotice>
+          ) : null}
+          {loadError || serviceAccessMissing ? <InlineNotice
             tone="destructive"
             role="alert"
             action={serviceAccessMissing && onAuthorizeService ? <Button size="sm" disabled={authorizing} onClick={() => void authorize()}>
               {authorizing ? '正在授权…' : '允许 Xpod 访问'}
             </Button> : undefined}
           >
-            {loadError}
+            {loadError ?? 'Xpod 尚未获准访问这个 Pod'}
           </InlineNotice> : null}
-          {loading ? (
+          {keyManagementUnsupported ? null : loading ? (
             <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
               <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />正在读取 Xpod 密钥
             </div>
@@ -407,14 +525,6 @@ export function AiGatewayKeysSection({
                     ? clientStatuses[record.appliedTo as AiConnectionsClientId] : undefined}
                   onTest={verificationPlan(record) ? () => void testConfiguration(record) : undefined}
                   testing={testingKeyId === record.id}
-                  onEnable={() => {
-                    if (operation.current) return
-                    operation.current = true
-                    setBusyKeyId(record.id)
-                    void client.updateGatewayKey(record.id, { enabled: true }).then((updated) => {
-                      setKeys((current) => current.map((item) => item.id === record.id ? updated : item))
-                    }).catch(notifyError).finally(() => { operation.current = false; setBusyKeyId(undefined) })
-                  }}
                   onReissue={() => {
                     beginAnother()
                     setName(record.name ?? DEFAULT_KEY_NAME)
@@ -435,7 +545,14 @@ export function AiGatewayKeysSection({
 
         </section>
 
-        <AiGatewayModelsSection models={gatewayModels} selection={modelSelection} />
+        <AiGatewayModelsSection
+          models={gatewayModels}
+          routingState={gatewayCatalogState}
+          personalState={personalCatalogState}
+          selection={modelSelection}
+          deploymentModels={builtinModelProjections(directoryState)}
+          deploymentState={directoryState}
+        />
 
         <DialogContent className="sm:max-w-md" aria-describedby={undefined}>
             <DialogHeader>
@@ -541,6 +658,12 @@ export function AiGatewayKeysSection({
       </Dialog>
     </TooltipProvider>
   )
+}
+
+function errorCode(error: unknown): string | undefined {
+  return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+    ? error.code
+    : undefined
 }
 
 function errorMessage(error: unknown): string {

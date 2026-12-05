@@ -3,7 +3,8 @@ import * as http from 'node:http';
 import * as path from 'node:path';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { getLoggerFor } from 'global-logger-factory';
-import { getFreePort, PACKAGE_ROOT } from '../../runtime';
+import { getFreePort } from '../../runtime/port-finder';
+import { PACKAGE_ROOT } from '../../runtime/package-root';
 import { getEphemeralLoopbackPort } from '../../runtime/port-finder';
 import { requestViaSocket } from '../../runtime/socket-transport';
 import {
@@ -14,6 +15,7 @@ import { nodeRuntimeHost } from '../../runtime/host/node/NodeRuntimeHost';
 import type { RuntimeHost, RuntimeListenEndpoint } from '../../runtime/host/types';
 import { readBoundedRequestBody } from '../handlers/readBoundedRequestBody';
 import { MatrixError } from '../matrix/MatrixError';
+import { inngestComponentBinaryPath, installInngestComponent } from './InngestComponent';
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -58,6 +60,10 @@ export interface EmbeddedInngestServiceOptions {
   gatewayAdminProxyAuthSecret?: string;
   /** Runtime host used to bind/close the derived loopback listener. */
   runtimeHost?: RuntimeHost;
+  /** Installed optional components; defaults to `<data root>/.components`. */
+  componentsDir?: string;
+  /** Downloads the Inngest component when no binary is found; replaceable in tests. */
+  installComponent?: (componentsDir: string) => Promise<string>;
 }
 
 export interface EmbeddedInngestRuntimeConfig {
@@ -150,11 +156,10 @@ export class EmbeddedInngestService {
       return config;
     }
 
-    const binary = this.resolveUsableBinaryPath();
+    const binary = await this.resolveBinary();
     if (!binary) {
       config.functionEndpoint = new URL(apiPath, this.options.apiBaseUrl).toString();
       this.config = config;
-      this.logger.warn('Embedded Inngest binary not found; Xpod will still expose the function endpoint, but durable delivery is unavailable.');
       return config;
     }
 
@@ -473,19 +478,45 @@ export class EmbeddedInngestService {
     return headers;
   }
 
-  private resolveUsableBinaryPath(): string | undefined {
+  /**
+   * An explicit binary wins and is never replaced. Otherwise the installed
+   * component, a development install and PATH are tried, and the upstream
+   * release is downloaded when none of them is usable.
+   */
+  private async resolveBinary(): Promise<string | undefined> {
     const configured = this.options.binaryPath;
     if (configured) {
-      return this.isUsableBinary(configured) ? configured : undefined;
+      if (this.isUsableBinary(configured)) {
+        return configured;
+      }
+      this.logger.warn(`Configured Inngest binary ${configured} is not usable; durable delivery is unavailable.`);
+      return undefined;
     }
 
+    const componentsDir = this.options.componentsDir
+      ?? path.join(process.env.CSS_ROOT_FILE_PATH || './data', '.components');
     const candidates = [
+      inngestComponentBinaryPath({ componentsDir }),
       path.join(PACKAGE_ROOT, 'node_modules', '.bin', process.platform === 'win32' ? 'inngest.cmd' : 'inngest'),
       path.join(PACKAGE_ROOT, 'node_modules', 'inngest-cli', 'bin', process.platform === 'win32' ? 'inngest.exe' : 'inngest'),
       'inngest',
     ];
+    const found = candidates.find((candidate) => this.isUsableBinary(candidate));
+    if (found) {
+      return found;
+    }
 
-    return candidates.find((candidate) => this.isUsableBinary(candidate));
+    this.logger.info('Inngest is not installed; downloading the optional component for durable delivery.');
+    try {
+      const installed = await (this.options.installComponent ?? ((dir) => installInngestComponent({ componentsDir: dir })))(componentsDir);
+      if (this.isUsableBinary(installed)) {
+        return installed;
+      }
+      this.logger.warn(`Downloaded Inngest binary ${installed} is not usable; durable delivery is unavailable.`);
+    } catch (error) {
+      this.logger.warn(`Inngest component install failed; durable delivery is unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return undefined;
   }
 
   private isUsableBinary(candidate: string): boolean {

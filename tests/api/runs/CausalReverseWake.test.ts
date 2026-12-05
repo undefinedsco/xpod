@@ -8,10 +8,9 @@ import {
   type CausalChain,
 } from '../../../src/api/runs/CausalChain';
 import {
-  InngestRunExecutionBackend,
+  InlineRunExecutionBackend,
   XPOD_RUN_FINISHED_EVENT,
-} from '../../../src/api/runs/InngestRunExecutionBackend';
-import { ManagedRunWorker } from '../../../src/api/runs/ManagedRunWorker';
+} from '../../../src/api/runs/InlineRunExecutionBackend';
 import type {
   RunExecutionBackend,
   RunExecutionInput,
@@ -63,10 +62,9 @@ async function createBinding(store: InMemoryStore<StoreContext>, id = 'binding-1
 }
 
 describe('Causal reverse wake & xpod/run.finished anti-loop circuit breaker', () => {
-  it('emits xpod/run.finished from ManagedRunWorker for terminal runs and wakes SuperAgent with advanced causalChain', async () => {
+  it('emits xpod/run.finished from TaskMaterializer for terminal runs and wakes SuperAgent with advanced causalChain', async () => {
     const store = new InMemoryStore<StoreContext>();
     const authBinding = await createBinding(store);
-    const taskService = new TaskService({ store, executeRuns: false });
 
     const rootChain = createRootCausalChain({
       rootTriggerId: 'trig-mrw-1',
@@ -77,23 +75,6 @@ describe('Causal reverse wake & xpod/run.finished anti-loop circuit breaker', ()
       parentTaskId: 'index.ttl#task_parent',
       parentRunId: 'task/task_parent/2026/12/03/runs.ttl#run_parent',
     });
-
-    const { task } = await taskService.createTask({
-      title: 'Worker task',
-      prompt: 'Fix parser bug',
-      workspace: workspaceRef,
-      runner: 'pi:pi',
-      triggerKind: TaskTriggerKind.INTERVAL,
-      intervalSeconds: 3600,
-      authBinding,
-      agentId: 'worker-coder',
-      agentRole: 'worker',
-      parentTaskId: 'index.ttl#task_parent',
-      parentRunId: 'task/task_parent/2026/12/03/runs.ttl#run_parent',
-      notifyAgentId: 'superagent',
-      causalChain: workerChain,
-    }, baseContext);
-    const { run } = await taskService.runNow(task.id, baseContext);
 
     const finishedEvents: RunFinishedEventData[] = [];
     const wokenRequests: ReverseWakeRequest[] = [];
@@ -109,20 +90,34 @@ describe('Causal reverse wake & xpod/run.finished anti-loop circuit breaker', ()
         yield { type: 'text', text: 'Parser bug fixed and tested.' };
       },
     };
-    const worker = new ManagedRunWorker({
+    const taskService = new TaskService({
       store,
-      runtimeDriver,
+      executionBackend: runtimeDriver,
       onRunFinished: async (event, ctx) => {
         finishedEvents.push(event);
         await wakeHandler(event, ctx);
       },
     });
 
-    const result = await worker.executeRun(run.id, baseContext);
-    expect(result.status).toBe(RunStatus.COMPLETED);
+    const { task, run } = await taskService.createTask({
+      title: 'Worker task',
+      prompt: 'Fix parser bug',
+      workspace: workspaceRef,
+      runner: 'pi:pi',
+      triggerKind: TaskTriggerKind.ONCE,
+      authBinding,
+      agentId: 'worker-coder',
+      agentRole: 'worker',
+      parentTaskId: 'index.ttl#task_parent',
+      parentRunId: 'task/task_parent/2026/12/03/runs.ttl#run_parent',
+      notifyAgentId: 'superagent',
+      causalChain: workerChain,
+    }, baseContext);
+
+    expect(run?.status).toBe(RunStatus.COMPLETED);
     expect(finishedEvents).toHaveLength(1);
     expect(finishedEvents[0]).toMatchObject({
-      runId: run.id,
+      runId: run!.id,
       taskId: task.id,
       parentTaskId: 'index.ttl#task_parent',
       status: 'completed',
@@ -136,7 +131,7 @@ describe('Causal reverse wake & xpod/run.finished anti-loop circuit breaker', ()
     expect(wokenRequests).toHaveLength(1);
     expect(wokenRequests[0]).toMatchObject({
       targetAgentId: 'superagent',
-      sourceRunId: run.id,
+      sourceRunId: run!.id,
       sourceTaskId: task.id,
       sourceAgentId: 'worker-coder',
       sourceStatus: 'completed',
@@ -145,7 +140,7 @@ describe('Causal reverse wake & xpod/run.finished anti-loop circuit breaker', ()
         hopCount: 2,
         maxHops: 6,
         visitedAgents: ['superagent', 'worker-coder', 'superagent'],
-        parentRunId: run.id,
+        parentRunId: run!.id,
         parentTaskId: task.id,
       },
     });
@@ -158,31 +153,26 @@ describe('Causal reverse wake & xpod/run.finished anti-loop circuit breaker', ()
   it('does not emit xpod/run.finished when a Run pauses in waiting_input or waiting_runner', async () => {
     const store = new InMemoryStore<StoreContext>();
     const authBinding = await createBinding(store);
-    const taskService = new TaskService({ store, executeRuns: false });
-    const { task } = await taskService.createTask({
-      prompt: 'Wait for runner',
-      workspace: workspaceRef,
-      runner: 'pi:pi',
-      triggerKind: TaskTriggerKind.INTERVAL,
-      intervalSeconds: 3600,
-      authBinding,
-      notifyAgentId: 'superagent',
-    }, baseContext);
-    const { run } = await taskService.runNow(task.id, baseContext);
-
     const onRunFinished = vi.fn();
-    const worker = new ManagedRunWorker({
+    const taskService = new TaskService({
       store,
-      runtimeDriver: {
+      executionBackend: {
         async *start() {
           yield { type: 'waiting_runner', workspace: workspaceRef, message: 'No remote runner online' };
         },
       },
       onRunFinished,
     });
+    const { run } = await taskService.createTask({
+      prompt: 'Wait for runner',
+      workspace: workspaceRef,
+      runner: 'pi:pi',
+      triggerKind: TaskTriggerKind.ONCE,
+      authBinding,
+      notifyAgentId: 'superagent',
+    }, baseContext);
 
-    const result = await worker.executeRun(run.id, baseContext);
-    expect(result.status).toBe(RunStatus.WAITING_RUNNER);
+    expect(run?.status).toBe(RunStatus.WAITING_RUNNER);
     expect(onRunFinished).not.toHaveBeenCalled();
   });
 
@@ -285,7 +275,7 @@ describe('Causal reverse wake & xpod/run.finished anti-loop circuit breaker', ()
     const store = new InMemoryStore<StoreContext>();
     const authBinding = await createBinding(store);
     const inngestClient = new RecordingInngestClient();
-    const runBackend = new InngestRunExecutionBackend({
+    const runBackend = new InlineRunExecutionBackend({
       client: inngestClient as any,
       runtimeDriver: {
         async *start() {
@@ -341,18 +331,17 @@ describe('Causal reverse wake & xpod/run.finished anti-loop circuit breaker', ()
     // 3. InngestTaskScheduler.materializeEventTasks refuses even to enqueue an exhausted chain.
     await expect(scheduler.materializeEventTasks({
       eventName: 'worker.done',
-      payload: { runId: 'run-6' },
       causalChain: exhaustedChain,
       context: baseContext,
     })).rejects.toMatchObject({ code: 'CAUSAL_CHAIN_MAX_HOPS_EXCEEDED' });
     expect(inngestClient.sent).toHaveLength(0);
   });
 
-  it('emits xpod/run.finished through InngestRunExecutionBackend and consumes it in InngestTaskScheduler.runFinishedFunction without leaking secrets', async () => {
+  it('emits xpod/run.finished through InlineRunExecutionBackend and consumes it in InngestTaskScheduler.runFinishedFunction without leaking secrets', async () => {
     const store = new InMemoryStore<StoreContext>();
     const authBinding = await createBinding(store);
     const inngestClient = new RecordingInngestClient();
-    const runBackend = new InngestRunExecutionBackend({
+    const runBackend = new InlineRunExecutionBackend({
       client: inngestClient as any,
       runtimeDriver: {
         async *start() {
@@ -456,7 +445,7 @@ describe('Causal reverse wake & xpod/run.finished anti-loop circuit breaker', ()
   it('deduplicates runFinished callbacks when durableDelivery and executeInline are both enabled and Inngest replays runFinishedFunction', async () => {
     const inngestClient = new RecordingInngestClient();
     const onRunFinished = vi.fn(async () => undefined);
-    const backend = new InngestRunExecutionBackend({
+    const backend = new InlineRunExecutionBackend({
       client: inngestClient as any,
       durableDelivery: true,
       executeInline: true,

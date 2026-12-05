@@ -7,7 +7,7 @@ import type { SolidAuthContext } from './AuthContext';
 import {
   configuredHttpLoopbackOrigin,
   createConfiguredLoopbackSolidTokenVerifier,
-} from './ConfiguredLoopbackSolidTokenVerifier';
+} from '../../authentication/ConfiguredLoopbackSolidTokenVerifier';
 
 const SOLID_LOCAL_ROUTE_CANONICAL_URL_HEADER = 'x-xpod-canonical-url';
 const SOLID_LOCAL_ROUTE_LOCAL_URL_HEADER = 'x-xpod-local-route-url';
@@ -18,7 +18,49 @@ export interface SolidTokenAuthenticatorOptions {
    */
   resolveAccountId?: (webId: string) => Promise<string | undefined>;
   publicBaseUrl?: string;
+  /** Published API endpoint for this Cloud deployment, independent of its identity origin. */
+  apiBaseUrl?: string;
   internalBaseUrl?: string;
+}
+
+function configuredApiOrigin(value: string | undefined): string | undefined {
+  if (!value?.trim()) return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+      return undefined;
+    }
+    return url.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Parse one Solid Authorization header value into its canonical scheme and token.
+ *
+ * The full header is parsed before anything is rewritten: exactly one scheme and one token,
+ * separated by horizontal whitespace (`SP`/`HTAB`, with optional surrounding whitespace).
+ * Trailing content is rejected rather than discarded, so canonicalizing the header for the
+ * verifier cannot widen the grammar the verifier itself enforces.
+ */
+function parseSolidAuthorizationHeader(
+  value: string,
+): { scheme: 'Bearer' | 'DPoP'; token: string } | undefined {
+  const header = value.replace(/^[\t ]+|[\t ]+$/gu, '');
+  const parts = header.split(/[\t ]+/u);
+  if (parts.length !== 2) {
+    return undefined;
+  }
+  const [rawScheme, token] = parts;
+  if (!rawScheme || !token) {
+    return undefined;
+  }
+  const scheme = rawScheme.toLowerCase();
+  if (scheme !== 'bearer' && scheme !== 'dpop') {
+    return undefined;
+  }
+  return { scheme: scheme === 'dpop' ? 'DPoP' : 'Bearer', token };
 }
 
 /**
@@ -29,11 +71,18 @@ export class SolidTokenAuthenticator implements Authenticator {
   private readonly verify: ReturnType<typeof createSolidTokenVerifier>;
   private readonly resolveAccountId?: (webId: string) => Promise<string | undefined>;
   private readonly publicOrigin?: string;
+  private readonly canonicalOrigins: string[];
 
   public constructor(options: SolidTokenAuthenticatorOptions = {}) {
     this.resolveAccountId = options.resolveAccountId;
     const { issuerKeySetCache, webIdIssuersCache, publicOrigin } = createRoutedSolidTokenCaches(options);
     this.publicOrigin = publicOrigin;
+    // Discovery and trusted local-route hints still use the identity authority.
+    // Only the no-hint retry also accepts this deployment's configured API origin.
+    this.canonicalOrigins = [...new Set([
+      publicOrigin,
+      configuredApiOrigin(options.apiBaseUrl),
+    ].filter((origin): origin is string => origin !== undefined))];
     const loopbackOrigin = configuredHttpLoopbackOrigin(publicOrigin);
     this.verify = loopbackOrigin
       ? createConfiguredLoopbackSolidTokenVerifier({
@@ -49,14 +98,11 @@ export class SolidTokenAuthenticator implements Authenticator {
     if (!auth) {
       return false;
     }
-    const [scheme, token] = auth.split(' ');
-    if (!scheme || !token) {
+    const parsed = parseSolidAuthorizationHeader(auth);
+    if (!parsed) {
       return false;
     }
-    if (scheme !== 'Bearer' && scheme !== 'DPoP') {
-      return false;
-    }
-    return this.isJwt(token.trim());
+    return this.isJwt(parsed.token);
   }
 
   public async authenticate(request: IncomingMessage): Promise<AuthResult> {
@@ -65,10 +111,15 @@ export class SolidTokenAuthenticator implements Authenticator {
       return { success: false, error: 'Missing Authorization header' };
     }
 
-    const [scheme, rawToken] = authorization.split(' ');
+    const parsed = parseSolidAuthorizationHeader(authorization);
+    if (!parsed) {
+      return { success: false, error: 'Invalid Authorization header' };
+    }
+    const { scheme: normalizedScheme, token: rawToken } = parsed;
+    const canonicalAuthorization = `${normalizedScheme} ${rawToken}`;
     const dpopRaw = request.headers.dpop;
     const dpopHeader = Array.isArray(dpopRaw) ? dpopRaw[0] : dpopRaw;
-    if (scheme === 'DPoP' && !dpopHeader) {
+    if (normalizedScheme === 'DPoP' && !dpopHeader?.trim()) {
       return { success: false, error: 'Missing DPoP header' };
     }
 
@@ -76,7 +127,12 @@ export class SolidTokenAuthenticator implements Authenticator {
       // Build the request URL for verification
       const method = (request.method ?? 'GET') as 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS';
       const url = this.buildRequestUrl(request);
-      const payload = await this.verifyRequest(authorization, dpopHeader, method, url, request);
+      const payload = await this.verifyRequest(canonicalAuthorization, dpopHeader, method, url, request);
+      // A confirmation-bound token cannot become replayable by changing its scheme.
+      const tokenType = normalizedScheme === 'DPoP' || payload.cnf !== undefined ? 'DPoP' : 'Bearer';
+      if (tokenType === 'DPoP' && !dpopHeader?.trim()) {
+        return { success: false, error: 'Missing DPoP header' };
+      }
 
       const webId = this.extractWebId(payload);
       if (!webId) {
@@ -101,7 +157,7 @@ export class SolidTokenAuthenticator implements Authenticator {
         accountId,
         clientId,
         accessToken: rawToken?.trim(),
-        tokenType: scheme === 'DPoP' ? 'DPoP' : 'Bearer',
+        tokenType,
         dpopProof: dpopHeader?.trim(),
       };
 
@@ -145,15 +201,19 @@ export class SolidTokenAuthenticator implements Authenticator {
       if (!dpopHeader) {
         throw error;
       }
-      const configuredCanonicalUrl = this.configuredCanonicalRequestUrl(request, url);
-      if (!configuredCanonicalUrl) {
-        throw error;
+      for (const configuredCanonicalUrl of this.configuredCanonicalRequestUrls(request, url)) {
+        try {
+          return await this.verify(authorization, {
+            header: dpopHeader,
+            method,
+            url: configuredCanonicalUrl,
+          }) as unknown as Record<string, unknown>;
+        } catch {
+          // Every retry performs full verification. Preserve the primary error
+          // if none of the deployment's configured authorities verifies it.
+        }
       }
-      return await this.verify(authorization, {
-        header: dpopHeader,
-        method,
-        url: configuredCanonicalUrl,
-      }) as unknown as Record<string, unknown>;
+      throw error;
     }
   }
 
@@ -192,20 +252,19 @@ export class SolidTokenAuthenticator implements Authenticator {
     return canonicalUrl.href;
   }
 
-  private configuredCanonicalRequestUrl(request: IncomingMessage, primaryUrl: string): string | undefined {
-    if (!this.publicOrigin || this.hasLocalRouteHeader(request)) {
-      return undefined;
-    }
-    const publicUrl = new URL(this.publicOrigin);
-    if (publicUrl.protocol !== 'https:') {
-      return undefined;
+  private configuredCanonicalRequestUrls(request: IncomingMessage, primaryUrl: string): string[] {
+    if (this.hasLocalRouteHeader(request)) {
+      return [];
     }
     const requestPath = this.pathAndSearch(request.url ?? '/');
     if (!requestPath) {
-      return undefined;
+      return [];
     }
-    const configuredUrl = new URL(requestPath, this.publicOrigin).href;
-    return configuredUrl === primaryUrl ? undefined : configuredUrl;
+    return this.canonicalOrigins.flatMap((origin) => {
+      if (new URL(origin).protocol !== 'https:') return [];
+      const configuredUrl = new URL(requestPath, origin).href;
+      return configuredUrl === primaryUrl ? [] : [configuredUrl];
+    });
   }
 
   private hasLocalRouteHeader(request: IncomingMessage): boolean {

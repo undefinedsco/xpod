@@ -4,10 +4,11 @@ import { GripVertical } from 'lucide-react'
 import type { AiProviderCredentialSummary } from './contract/ai-connections-client'
 import { credentialDisplayLabel } from './credential-labels'
 
-export function AiSortableCredentialList({ credentials, disabled, onMove, children }: {
+export function AiSortableCredentialList({ credentials, disabled, onMove, canMove, children }: {
   credentials: AiProviderCredentialSummary[]
   disabled: boolean
   onMove?: (fromIndex: number, toIndex: number) => void
+  canMove?: (credential: AiProviderCredentialSummary) => boolean
   children: (credential: AiProviderCredentialSummary, handle: ReactNode) => ReactNode
 }) {
   const listRef = useRef<HTMLDivElement>(null)
@@ -22,7 +23,9 @@ export function AiSortableCredentialList({ credentials, disabled, onMove, childr
   const dropOrderRef = useRef<string | undefined>(undefined)
   const busyRef = useRef(disabled)
   const [announcement, setAnnouncement] = useState('')
-  const unavailable = disabled || !onMove || credentials.length < 2
+  const movable = credentials.flatMap((credential, index) => !canMove || canMove(credential) ? [index] : [])
+  const unavailable = disabled || !onMove || movable.length < 2
+  const movableKey = movable.join(',')
   const order = credentials.map((credential) => credential.id).join('\0')
   const rows = () => Array.from(listRef.current?.querySelectorAll<HTMLElement>('[data-sortable-credential]') ?? [])
   const clearMotion = () => {
@@ -95,7 +98,7 @@ export function AiSortableCredentialList({ credentials, disabled, onMove, childr
     timerRef.current = setTimeout(settle, 10_000)
   }
   const move = (from: number, to: number) => {
-    if (unavailable || from === to || to < 0 || to >= credentials.length) return
+    if (unavailable || from === to || !movable.includes(from) || !movable.includes(to)) return
     onMove?.(from, to)
     setAnnouncement(`已请求将${credentialDisplayLabel(credentials[from])}移至第 ${to + 1} 位`)
   }
@@ -107,7 +110,7 @@ export function AiSortableCredentialList({ credentials, disabled, onMove, childr
   useLayoutEffect(() => {
     if (dragRef.current) lifecycleRef.current.finish(false)
     if (dropRef.current && (dropOrderRef.current !== order || !disabled)) lifecycleRef.current.settle()
-  }, [order, unavailable, disabled])
+  }, [order, unavailable, disabled, movableKey])
   useEffect(() => () => {
     const drag = dragRef.current
     dragRef.current = null
@@ -143,15 +146,16 @@ export function AiSortableCredentialList({ credentials, disabled, onMove, childr
         // container's first child, the rows after it are its only divs.
         <div key={credential.id} data-sortable-credential={credential.id}
           className="border-b border-border/60 first-of-type:rounded-t-xl last-of-type:rounded-b-xl last:border-b-0">
-          {children(credential, onMove ? (
+          {children(credential, onMove && movable.includes(index) ? (
             <button type="button" disabled={unavailable}
               aria-label={`拖动排序 ${credentialDisplayLabel(credential)}`}
-              title={credentials.length < 2 ? '至少添加两条连接后可拖动排序' : '拖动调整优先级，或使用方向键、Home / End 排序'}
+              title={movable.length < 2 ? '至少添加两条连接后可拖动排序' : '拖动调整优先级，或使用方向键、Home / End 排序'}
               className={cn('flex h-8 w-6 shrink-0 touch-none select-none items-center justify-center rounded text-muted-foreground hover:text-foreground disabled:opacity-40 enabled:cursor-grab active:cursor-grabbing', interactiveFocusClass)}
               onKeyDown={(event) => {
                 if (event.key === 'Escape') { finish(false); return }
-                const next = event.key === 'ArrowUp' ? index - 1 : event.key === 'ArrowDown' ? index + 1
-                  : event.key === 'Home' ? 0 : event.key === 'End' ? credentials.length - 1 : undefined
+                const position = movable.indexOf(index)
+                const next = event.key === 'ArrowUp' ? movable[position - 1] : event.key === 'ArrowDown' ? movable[position + 1]
+                  : event.key === 'Home' ? movable[0] : event.key === 'End' ? movable.at(-1) : undefined
                 if (next === undefined) return
                 event.preventDefault()
                 move(index, next)
@@ -186,6 +190,7 @@ export function AiSortableCredentialList({ credentials, disabled, onMove, childr
                 drag.y = event.clientY
                 let distance = Infinity
                 drag.rects.forEach((rect, rowIndex) => {
+                  if (!movable.includes(rowIndex)) return
                   const delta = Math.abs(event.clientY - (rect.top + rect.bottom) / 2)
                   if (delta < distance) { distance = delta; drag.to = rowIndex }
                 })

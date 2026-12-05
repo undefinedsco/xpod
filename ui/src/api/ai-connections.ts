@@ -10,6 +10,10 @@ import type {
   AiClientConfigurationStatus,
   AiClientId,
 } from '@undefineds.co/extension-sdk/web';
+import {
+  lookupHostedPlatformBinding,
+  withHostedPlatformCatalog,
+} from '../solid/hosted-platform-models';
 
 interface CreateXpodAiConnectionsClientInput {
   webId: string;
@@ -30,11 +34,23 @@ export function createXpodAiConnectionsClient({
   podUrl,
   authenticatedFetch,
 }: CreateXpodAiConnectionsClientInput): AiConnectionsClient {
-  return withDisplayableErrors(createAiConnectionsClient({
+  const client = createAiConnectionsClient({
     webId,
     podBaseUrl: podUrl,
     authenticatedFetch: createInteractiveAiConnectionsFetch(authenticatedFetch),
-  }));
+  });
+  // The deployment's platform directory is read where it is authoritative:
+  // Cloud, signed for Cloud by this session. A host without that route (or a
+  // binding that fails locally) keeps the Gateway's own answer for the personal
+  // catalogue, so one listing can never stand in for the other.
+  //
+  // The overlay is applied before the displayable wrapper, which re-pins
+  // `podBaseUrl` as a non-writable accessor over the object it is handed: a
+  // spread copy after that point would quietly make the binding writable again.
+  return withDisplayableErrors(withHostedPlatformCatalog(
+    client,
+    () => lookupHostedPlatformBinding(authenticatedFetch),
+  ));
 }
 
 function createInteractiveAiConnectionsFetch(authenticatedFetch: typeof fetch): typeof fetch {
@@ -61,7 +77,9 @@ export function createServiceAccessGatewayFetch({
   let pendingInvocation: Promise<AiConnectionsInvocation> | undefined;
 
   const fetchServiceAccess = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const response = await authenticatedFetch(input, init);
+    const headers = new Headers(init?.headers);
+    headers.set('X-Xpod-Pod-Url', podUrl);
+    const response = await authenticatedFetch(input, { ...init, headers });
     invocation = await invocationFromResponse(response.clone(), invocationSelector);
     return response;
   };
@@ -103,6 +121,7 @@ export function createServiceAccessGatewayFetch({
     if (!token) throw new Error('AI Connection request failed. Please try again.');
     const headers = new Headers(init?.headers);
     headers.set('Authorization', `Bearer ${token}`);
+    headers.set('X-Xpod-Pod-Url', podUrl);
     return invocationFetch(input, {
       ...init,
       credentials: 'omit',
@@ -386,14 +405,6 @@ async function normalizeStructuredGatewayError(response: Response): Promise<Resp
   } catch {
     return response;
   }
-  const legacyCode = legacyGatewayErrorCode(payload);
-  if (legacyCode) {
-    return new Response(JSON.stringify({ code: legacyCode }), {
-      status: response.status,
-      statusText: response.statusText,
-      headers: { 'content-type': 'application/json' },
-    });
-  }
   if (!isStructuredGatewayError(payload)) {
     return response;
   }
@@ -422,18 +433,6 @@ function isStructuredGatewayError(value: unknown): value is {
     && typeof (error as { message?: unknown }).message === 'string'
     && typeof (error as { status?: unknown }).status === 'number',
   );
-}
-
-function legacyGatewayErrorCode(value: unknown): string | undefined {
-  if (!isRecord(value) || typeof value.error !== 'string') {
-    return undefined;
-  }
-  switch (value.error) {
-    case 'Gateway API Key plaintext is not available':
-      return 'gateway_api_key_plaintext_unavailable';
-    default:
-      return undefined;
-  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

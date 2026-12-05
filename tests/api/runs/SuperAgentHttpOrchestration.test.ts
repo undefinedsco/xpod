@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { DataFactory, Parser, Store, Writer, type Quad } from 'n3';
 import { QueryEngine } from '@comunica/query-sparql-solid';
-import * as pi from '@mariozechner/pi-coding-agent';
+import * as pi from '@earendil-works/pi-coding-agent';
 import {
   ReportKind,
   ReportOutcome,
@@ -27,9 +27,9 @@ import { registerPodInvocationProxyRoutes } from '../../../src/api/handlers/PodI
 import { registerTaskRoutes } from '../../../src/api/handlers/TaskHandler';
 import { createRootCausalChain } from '../../../src/api/runs/CausalChain';
 import {
-  InngestRunExecutionBackend,
+  InlineRunExecutionBackend,
   XPOD_RUN_CANCEL_REQUESTED_EVENT,
-} from '../../../src/api/runs/InngestRunExecutionBackend';
+} from '../../../src/api/runs/InlineRunExecutionBackend';
 import { GatewayProxy } from '../../../src/runtime/Proxy';
 import type { Supervisor } from '../../../src/supervisor/Supervisor';
 import { PiAgentRuntimeDriver } from '../../../src/api/runs/PiAgentRuntimeDriver';
@@ -626,7 +626,7 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
     }
   });
 
-  it('configures native Inngest cancelOn and emits xpod/run.cancel_requested via emitRunCancel', async () => {
+  it('configures runFinishedFunction idempotency and emits xpod/run.cancel_requested via emitRunCancel', async () => {
     const sentEvents: Array<Record<string, unknown>> = [];
     const fakeClient = {
       id: 'xpod-managed-agents',
@@ -637,17 +637,15 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       }),
     };
 
-    const backend = new InngestRunExecutionBackend({
+    const backend = new InlineRunExecutionBackend({
       client: fakeClient as any,
       durableDelivery: true,
       executeInline: false,
     });
 
     expect(backend.getCancelRequestedEventName()).toBe(XPOD_RUN_CANCEL_REQUESTED_EVENT);
-    const agentFnOpts = (backend.agentRunFunction as unknown as { opts: Record<string, unknown> }).opts;
-    expect(agentFnOpts.cancelOn).toEqual([
-      { event: XPOD_RUN_CANCEL_REQUESTED_EVENT, match: 'data.runId' },
-    ]);
+    const finishedFnOpts = (backend.runFinishedFunction as unknown as { opts: Record<string, unknown> }).opts;
+    expect(finishedFnOpts.idempotency).toBe('event.data.executionKey');
 
     await backend.emitRunCancel('task/t1/2026/12/03/runs.ttl#run-99');
     expect(sentEvents).toEqual([
@@ -1842,12 +1840,8 @@ INSERT DATA {
       workerPath: DIST_WORKER_PATH,
       podBaseUrlResolver: async (owner) => (owner === WEB_ID ? POD_URL : undefined),
     });
-    const runBackend = new InngestRunExecutionBackend({
-      store: podStore,
+    const runBackend = new InlineRunExecutionBackend({
       runtimeDriver,
-      aiConnectionInvocationKeyIssuer: {
-        issue: (ctx) => issuerHolder.issuer!.issue(ctx),
-      },
       durableDelivery: false,
       executeInline: true,
       onRunFinished: async (event, ctx) => {

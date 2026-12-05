@@ -11,20 +11,30 @@ import {
   InMemoryConnectAttemptStore,
   DeviceCodeConnectAdapter,
   OAuthIntegrationRegistry,
-  OpenAiSubscriptionSessionImportAdapter,
   PodConnectedCredentialRepository,
   ProviderConnectService,
   type ConnectBeginResult,
   type ConnectCredentialRecord,
   type DeviceCodeProtocolDescriptor,
+  type OAuthRefreshClaimTarget,
   type PodCredentialRepository,
+  type ProviderConnectServiceOptions,
 } from '../../../src/api/ai-gateway/connect';
 import {
   createDefaultProviderRegistry,
   providerProductsForDeployment,
 } from '../../../src/api/ai-gateway/providers/ProviderRegistry';
-import { CodexSubscriptionQuotaAdapter } from '../../../src/api/ai-gateway/quota';
+import { GatewayProtocolError } from '../../../src/api/ai-gateway/errors';
 import { OwnerPodAccess } from '../../../src/api/ai-gateway/pod/OwnerPodAccess';
+import {
+  AiGatewayService,
+  type GatewayCredentialStore,
+  type StoredGatewayCredential,
+} from '../../../src/api/ai-gateway/AiGatewayService';
+import { ModelRouter } from '../../../src/api/ai-gateway/routing/ModelRouter';
+import { InMemorySessionAffinityStore } from '../../../src/api/ai-gateway/routing/InMemorySessionAffinityStore';
+import { ProviderRuntimeRegistry } from '../../../src/api/ai-gateway/providers/ProviderRuntimeRegistry';
+import type { AuthContext } from '../../../src/api/auth/AuthContext';
 import { createTestSolidSessions } from '../../helpers/solidSessions';
 
 const WEB_ID = 'https://id.example/alice/profile/card#me';
@@ -90,11 +100,13 @@ class RecordingCredentialRepository implements PodCredentialRepository {
     provider: string;
     deployment: 'local' | 'cloud';
     reason: string;
+    credentialId?: string;
   }): Promise<ConnectCredentialRecord | undefined> {
     const latest = latestMatchingRow(this.rows, (row) =>
       row.webId === input.webId
       && row.provider === input.provider
-      && row.deployment === input.deployment);
+      && row.deployment === input.deployment
+      && (input.credentialId === undefined || row.id === input.credentialId));
     if (!latest) return undefined;
     latest.reauthRequired = true;
     latest.metadata = { ...latest.metadata, reauthReason: input.reason };
@@ -289,9 +301,9 @@ function openAiOAuthIntegration() {
       provider: 'openai',
       offeringId: 'official-subscription',
       mode: 'deviceCodeOAuth',
-      integrationId: 'openai-codex-public',
+      integrationId: 'test-openai-device-code',
       issuedBy: 'openai',
-      clientId: 'openai-public-client',
+      clientId: 'test-openai-client',
       protocol: openAiDeviceCodeProtocol(),
     }],
   }).require('openai', 'official-subscription');
@@ -655,8 +667,12 @@ describe('Provider credential pool management', () => {
     expect(JSON.stringify(repository.rows[0])).not.toContain('apiKey');
   });
 
-  it('imports local OpenAI Subscription tokens from host auth.json without exposing secrets', async () => {
+  it('refuses to import the OpenAI CLI session for the unapproved public client identity', async () => {
     const repository = new RecordingCredentialRepository();
+    const reads: string[] = [];
+    const importSession = vi.fn(async () => {
+      throw new Error('import_must_not_run');
+    });
     const service = new ProviderConnectService({
       registry: createDefaultProviderRegistry({
         products: providerProductsForDeployment('local'),
@@ -664,91 +680,96 @@ describe('Provider credential pool management', () => {
       credentialRepository: repository,
       vault: vault(),
       adapters: [],
-      localSessionImporters: [
-        new OpenAiSubscriptionSessionImportAdapter({
-          readFile: async () => JSON.stringify({
-            auth_mode: 'chatgpt',
-            tokens: {
-              access_token: 'openai-access-token',
-              refresh_token: 'openai-refresh-token',
-              id_token: 'openai-id-token',
-              account_id: 'acct_123',
-            },
-          }),
-        }),
-      ],
+      localSessionImporters: [{
+        provider: 'openai',
+        offeringId: 'official-subscription',
+        importSession,
+      }],
     });
 
-    const created = await service.createLocalCredential({
+    await expect(service.createLocalCredential({
       webId: WEB_ID,
       deployment: 'local',
       provider: 'openai',
       offeringId: 'official-subscription',
       priority: 10,
+    })).rejects.toMatchObject({
+      code: 'invalid_request',
+      status: 403,
+      details: {
+        provider: 'openai',
+        offeringId: 'official-subscription',
+        reason: 'application_registration_unavailable',
+      },
     });
-    const opened = await vault().open(
-      { webId: WEB_ID },
-      repository.rows[0].credentialIri,
-      'openai',
-      repository.rows[0].encryptedSecret,
-    );
+    // The host session is never read and no credential row is created: an old
+    // CLI login cannot be turned into an Xpod subscription connection.
+    expect(importSession).not.toHaveBeenCalled();
+    expect(reads).toEqual([]);
+    expect(repository.rows).toHaveLength(0);
+  });
 
-    expect(created).toMatchObject({
+  it('keeps the OpenAI API-key offering creatable while the subscription import is refused', async () => {
+    const repository = new RecordingCredentialRepository();
+    const service = new ProviderConnectService({
+      registry: createDefaultProviderRegistry({ products: providerProductsForDeployment('local') }),
+      credentialRepository: repository,
+      vault: vault(),
+      adapters: [],
+    });
+
+    const created = await service.createApiKeyCredential({
+      webId: WEB_ID,
+      deployment: 'local',
       provider: 'openai',
-      offeringId: 'official-subscription',
-      authMode: 'deviceCode',
-      label: 'OpenAI Subscription acct_123',
-      enabled: true,
-      priority: 10,
-      health: 'healthy',
+      offeringId: 'api-platform',
+      apiKey: 'sk-openai-api-key',
+      label: 'OpenAI API key',
     });
-    expect(opened).toMatchObject({
-      type: 'deviceCodeOAuth',
-      authMode: 'chatgpt',
-      accessToken: 'openai-access-token',
-      refreshToken: 'openai-refresh-token',
-      idToken: 'openai-id-token',
-      accountId: 'acct_123',
-    });
-    expect(JSON.stringify(created)).not.toMatch(/openai-access-token|openai-refresh-token|openai-id-token/u);
-    const storedSubscriptionCredential = repository.rows[0];
-    expect(storedSubscriptionCredential.id).toMatch(/^credentials\.ttl#local-openai-/u);
-    expect(storedSubscriptionCredential.credentialIri).toBe(
-      `https://id.example/alice/settings/${storedSubscriptionCredential.id}`,
-    );
-    expect(storedSubscriptionCredential).toMatchObject({
-      authMode: 'deviceCodeOAuth',
-      offeringId: 'official-subscription',
-      credentialIri: expect.stringMatching(
-        /^https:\/\/id\.example\/alice\/settings\/credentials\.ttl#local-openai-/u,
-      ),
+    expect(created).toMatchObject({ provider: 'openai', offeringId: 'api-platform', authMode: 'apiKey' });
+    expect(repository.rows).toHaveLength(1);
+    expect(repository.rows[0]).toMatchObject({ offeringId: 'api-platform', authMode: 'apiKey' });
+  });
+
+  it('refuses to start an OpenAI subscription authorization even when an adapter is registered', async () => {
+    const upstream = vi.fn(async () => Response.json({
+      device_code: 'unused',
+      user_code: 'UNUSED',
+      verification_uri: 'https://auth.openai.com/device',
+    }));
+    const service = new ProviderConnectService({
+      registry: createDefaultProviderRegistry({ products: providerProductsForDeployment('local') }),
+      adapters: [new DeviceCodeConnectAdapter({
+        fetch: upstream as typeof fetch,
+        attempts: new InMemoryConnectAttemptStore(),
+        credentialRepository: new RecordingCredentialRepository(),
+        vault: vault(),
+        deployment: 'local',
+        integration: openAiOAuthIntegration(),
+        signingSecret: 'connect-signing-secret',
+      })],
     });
 
-    const quotaFetch = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
-      expect(input.toString()).toBe('https://chatgpt.com/backend-api/wham/usage');
-      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer openai-access-token');
-      expect(new Headers(init?.headers).get('chatgpt-account-id')).toBe('acct_123');
-      return new Response(JSON.stringify({
-        rate_limit: {
-          primary_window: {
-            used_percent: 20,
-            reset_at: 1_786_320_000,
-            limit_window_seconds: 18_000,
-          },
+    for (const requestedMode of ['deviceCodeOAuth', 'authorizationCodeOAuth'] as const) {
+      await expect(service.begin({
+        webId: WEB_ID,
+        deployment: 'local',
+        provider: 'openai',
+        offeringId: 'official-subscription',
+        requestedMode,
+        authorizationMethodId: requestedMode === 'deviceCodeOAuth' ? 'device-code' : 'browser-oauth',
+      })).rejects.toMatchObject({
+        code: 'invalid_request',
+        status: 403,
+        details: {
+          provider: 'openai',
+          offeringId: 'official-subscription',
+          reason: 'application_registration_unavailable',
         },
-      }));
-    }) as typeof fetch;
-    const quotaAdapter = new CodexSubscriptionQuotaAdapter({ fetch: quotaFetch });
-    expect(quotaAdapter.supports(repository.rows[0])).toBe(true);
-    await expect(quotaAdapter.fetch({
-      credential: repository.rows[0],
-      secret: opened,
-      now: new Date('2026-08-09T00:00:00.000Z'),
-    })).resolves.toMatchObject({
-      status: 'available',
-      source: 'openai:chatgpt-wham',
-      windows: [{ name: 'five-hour', used: 20, remaining: 80 }],
-    });
+      });
+    }
+    // Nothing reached the authorization endpoint.
+    expect(upstream).not.toHaveBeenCalled();
   });
 
   it.each(['accountId', 'accountSubject', 'accessToken', 'refreshToken'])(
@@ -930,7 +951,6 @@ describe('Provider credential pool management', () => {
     ['kimi', 'different-issuer', 'same-user', 'same-subject', 2],
     ['kimi', 'kimi-auth', 'different-user', 'same-subject', 2],
     ['kimi', 'kimi-auth', 'same-user', 'different-subject', 2],
-    ['openai', 'kimi-auth', 'same-user', 'same-subject', 2],
   ] as const)('compares legacy JWT hints only within Kimi issuer and account (%s, %s, %s, %s)', async (provider, issuer, userId, subject, count) => {
     const repository = new RecordingCredentialRepository();
     const offeringId = provider === 'kimi' ? 'subscription-key' : 'official-subscription';
@@ -1005,15 +1025,18 @@ describe('Provider credential pool management', () => {
   });
 
   it('does not create a fake OpenAI Subscription credential without a session importer', async () => {
+    const repository = new RecordingCredentialRepository();
     const service = new ProviderConnectService({
       registry: createDefaultProviderRegistry({
         products: providerProductsForDeployment('local'),
       }),
-      credentialRepository: new RecordingCredentialRepository(),
+      credentialRepository: repository,
       vault: vault(),
       adapters: [],
     });
 
+    // Admission is denied first, so the caller learns why rather than getting the
+    // local-compatibility error; no row is created either way.
     await expect(service.createLocalCredential({
       webId: WEB_ID,
       deployment: 'local',
@@ -1021,8 +1044,10 @@ describe('Provider credential pool management', () => {
       offeringId: 'official-subscription',
     })).rejects.toMatchObject({
       code: 'invalid_request',
-      status: 400,
+      status: 403,
+      details: { reason: 'application_registration_unavailable' },
     });
+    expect(repository.rows).toHaveLength(0);
   });
 
   it('persists imported local session expiry and scopes on the credential record', async () => {
@@ -1068,7 +1093,10 @@ describe('Provider credential pool management', () => {
     });
   });
 
-  it('keeps OpenAI Subscription unavailable in cloud catalogs and never reads host auth.json', async () => {
+  it('keeps OpenAI Subscription unavailable in cloud catalogs and installs no host auth.json importer', async () => {
+    // A local-session importer registered under the OpenAI identity must never be
+    // reached: the offering declares Xpod-owned token custody, so host-session
+    // import is outside this boundary even before deployment is considered.
     const readFile = vi.fn(async () => {
       throw new Error('should_not_read');
     });
@@ -1079,9 +1107,14 @@ describe('Provider credential pool management', () => {
       credentialRepository: new RecordingCredentialRepository(),
       vault: vault(),
       adapters: [],
-      localSessionImporters: [
-        new OpenAiSubscriptionSessionImportAdapter({ readFile }),
-      ],
+      localSessionImporters: [{
+        provider: 'openai',
+        offeringId: 'official-subscription',
+        importSession: async () => {
+          await readFile();
+          return { secret: { type: 'deviceCodeOAuth', accessToken: 'host-token' } };
+        },
+      }],
     });
 
     await expect(service.createLocalCredential({
@@ -1091,7 +1124,8 @@ describe('Provider credential pool management', () => {
       offeringId: 'official-subscription',
     })).rejects.toMatchObject({
       code: 'invalid_request',
-      status: 400,
+      status: 403,
+      details: { reason: 'application_registration_unavailable' },
     });
     expect(readFile).not.toHaveBeenCalled();
   });
@@ -1789,6 +1823,28 @@ describe('DeviceCodeConnectAdapter', () => {
     expect(result.oauthCredential?.accountSubject).toBe(issuer === 'kimi-auth' ? 'kimi-auth:subject-123' : undefined);
   });
 
+  it('propagates cancellation to the device OAuth token request', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller disconnected');
+    const fetchToken = vi.fn(async (_url: string, init?: RequestInit) => {
+      expect(init?.signal?.aborted).toBe(false);
+      controller.abort(reason);
+      init?.signal?.throwIfAborted();
+      return Response.json({});
+    });
+    const adapter = new DeviceCodeConnectAdapter({
+      fetch: fetchToken as typeof fetch,
+      attempts: new InMemoryConnectAttemptStore(), credentialRepository: new RecordingCredentialRepository(),
+      vault: vault(), deployment: 'cloud', integration: kimiOAuthIntegration(), signingSecret: 'connect-signing-secret',
+    });
+
+    await expect(adapter.refreshCallerOwned({
+      webId: WEB_ID, deployment: 'cloud', provider: 'kimi', credentialId: 'test',
+      refreshToken: 'fixture-refresh', expectedVersion: 1, signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(fetchToken).toHaveBeenCalledTimes(1);
+  });
+
   it('refreshes a caller-owned OAuth secret without reading or writing the Pod repository', async () => {
     const repository = new RecordingCredentialRepository();
     const listCredentials = vi.spyOn(repository, 'listProviderCredentials');
@@ -2263,7 +2319,7 @@ describe('DeviceCodeConnectAdapter', () => {
         expect(init?.signal).toBeInstanceOf(AbortSignal);
         if (url.endsWith('/device/code')) {
           expect(new Headers(init?.headers).get('content-type')).toBe('application/json');
-          expect(JSON.parse(String(init?.body))).toEqual({ client_id: 'openai-public-client' });
+          expect(JSON.parse(String(init?.body))).toEqual({ client_id: 'test-openai-client' });
           return Response.json({
             device_auth_id: 'openai-device-code',
             user_code: 'OPENAI-123',
@@ -2386,12 +2442,17 @@ describe('ProviderConnectService', () => {
       {
         provider: 'openai',
         offeringId: 'official-subscription',
-        endpoints: [{ protocol: 'responses', baseUrl: 'https://chatgpt.com/backend-api/codex' }],
+        endpoints: [{ protocol: 'responses', baseUrl: 'https://api.openai.com/v1' }],
+        // The declaration, not a missing adapter, is what keeps this unavailable:
+        // the reason names the missing program evidence even though no adapter is
+        // registered either. The published OAuth path is browser-only, so no
+        // device-code entry is published beside it.
         authorizationMethods: expect.arrayContaining([
           expect.objectContaining({
-            id: 'device-code',
+            id: 'browser-oauth',
+            connectMode: 'authorizationCodeOAuth',
             lifecycle: 'unavailable',
-            reason: 'authorization_adapter_unavailable',
+            reason: expect.stringContaining('应用注册'),
           }),
         ]),
       },
@@ -3190,7 +3251,6 @@ describe('ProviderConnectService', () => {
     ['missing auth', undefined, 'caller_pod_access_unavailable'],
     ['browser Bearer token', { accessToken: 'browser-bearer-token', tokenType: 'Bearer' as const }, 'pod_interface_key_missing'],
     ['Gateway API key principal', { viaGatewayApiKey: true, gatewayKeyId: 'gateway-key-id', scopes: ['models:read'], tokenType: 'Bearer' as const }, 'pod_interface_key_missing'],
-    ['owner-mismatched caller Bearer token', { webId: OTHER_WEB_ID, viaApiKey: true, accessToken: 'caller-bearer-token', tokenType: 'Bearer' as const }, 'caller_owner_mismatch'],
   ])('reports %s when the Pod access provider has no usable credential', async (_label, authPatch, expectedError) => {
     const browserFetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 404 }));
     const getPodFetch = vi.fn(async () => undefined);
@@ -3237,6 +3297,40 @@ describe('ProviderConnectService', () => {
           },
     );
 
+    expect(browserFetch).not.toHaveBeenCalled();
+    browserFetch.mockRestore();
+  });
+
+  it('rejects an owner-mismatched caller before consulting the Pod access provider', async () => {
+    // Authoritative policy (docs/pod-interface-key.md §5, docs/testing/2026-10-05-release-026-local-verification.md):
+    // the shared owner-Pod resolver refuses a credential WebID that differs from the requested owner
+    // before any Pod fetch, DB factory or operation runs. The caller never borrows the owner's access,
+    // and the refusal keeps the same `caller_owner_mismatch` reason.
+    const browserFetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 404 }));
+    const getPodFetch = vi.fn(async () => undefined);
+    const dbFactory = vi.fn(async () => {
+      throw new Error('db factory must not run for an owner-mismatched caller');
+    });
+    const repository = new PodConnectedCredentialRepository({
+      podAccess: { getPodFetch },
+      dbFactory,
+    });
+
+    await expect(repository.getActiveCredential({
+      webId: WEB_ID,
+      provider: 'openai',
+      deployment: 'cloud',
+      auth: {
+        type: 'solid' as const,
+        webId: OTHER_WEB_ID,
+        viaApiKey: true,
+        accessToken: 'caller-bearer-token',
+        tokenType: 'Bearer' as const,
+      },
+    })).rejects.toThrow('caller_owner_mismatch');
+
+    expect(getPodFetch).not.toHaveBeenCalled();
+    expect(dbFactory).not.toHaveBeenCalled();
     expect(browserFetch).not.toHaveBeenCalled();
     browserFetch.mockRestore();
   });
@@ -4509,6 +4603,10 @@ describe('ProviderConnectService', () => {
       } as any),
     });
 
+    await expect(repository.listSelectedOfferingModels(withInternalAuth({
+      webId: WEB_ID, provider: 'kimi', offeringId: 'subscription-key',
+    }))).resolves.toEqual([expect.objectContaining({ id: 'shared-model', resourceId: subscriptionModel })]);
+
     await expect(repository.listProviderCredentials({
       webId: WEB_ID,
       provider: 'kimi',
@@ -4582,7 +4680,7 @@ describe('ProviderConnectService', () => {
     expect(kimi?.selectedModels.map((model) => model.id)).toEqual(['shared-model', 'shared-model']);
   });
 
-  it('hydrates a custom compatible Offering selection from its per-credential Provider resource', async () => {
+  it('keeps model selections bound to each custom compatible connection', async () => {
     const credentialId = 'credentials.ttl#custom-timicc';
     const credentialIri = `https://id.example/alice/settings/${credentialId}`;
     const localPodBaseUrl = 'https://pod.example/alice/';
@@ -4607,6 +4705,27 @@ describe('ProviderConnectService', () => {
       id: `${providerInstance}.ttl#this`,
       hasModel: [selectedModel],
     };
+    const messagesId = 'credentials.ttl#custom-messages';
+    const messagesIri = `https://id.example/alice/settings/${messagesId}`;
+    const messagesProvider = `custom-instance-${encodeURIComponent(messagesId)}`;
+    const messagesRow = {
+      ...row,
+      id: messagesId,
+      provider: `${messagesProvider}.ttl`,
+      encryptedSecret: JSON.stringify(await encryptedSecret('custom', messagesIri, {
+        type: 'apiKey',
+        apiKey: 'fixture-messages-key',
+      })),
+      metadata: { ...row.metadata, offeringId: 'anthropic-compatible' },
+    };
+    const messagesModel = {
+      id: decodeURIComponent(`${messagesProvider}.ttl#claude-custom`),
+      status: 'active',
+    };
+    const messagesProviderRow = {
+      id: `${messagesProvider}.ttl#this`,
+      hasModel: [`${localPodBaseUrl}settings/providers/${messagesProvider}.ttl#claude-custom`],
+    };
     const exactProviderReads: string[] = [];
     const repository = new PodConnectedCredentialRepository({
       providerIds: ['custom'],
@@ -4620,11 +4739,11 @@ describe('ProviderConnectService', () => {
         select: () => ({
           from: (resource: unknown) => ({
             execute: async () => {
-              if (resource === aiProvider) return [jsonClone(providerRow)];
-              if (resource === aiModel) return [{ id: persistedModelId, status: 'active' }];
+              if (resource === aiProvider) return [jsonClone(providerRow), jsonClone(messagesProviderRow)];
+              if (resource === aiModel) return [{ id: persistedModelId, status: 'active' }, messagesModel];
               return [];
             },
-            where: () => ({ execute: async () => [jsonClone(row)] }),
+            where: () => ({ execute: async () => [jsonClone(row), jsonClone(messagesRow)] }),
           }),
         }),
         findById: async (resource: unknown, id: string) => {
@@ -4641,19 +4760,22 @@ describe('ProviderConnectService', () => {
       provider: 'custom',
       deployment: 'cloud',
       auth: INTERNAL_INVOCATION_AUTH,
-    })).resolves.toEqual([expect.objectContaining({
+    })).resolves.toEqual(expect.arrayContaining([expect.objectContaining({
       provider: providerInstance,
       selectedModels: [expect.objectContaining({
         id: 'gpt-custom',
         provider: 'custom',
         offeringId: 'openai-compatible',
       })],
-    })]);
+    })]));
     await expect(repository.listCredentials({
       webId: WEB_ID,
       deployment: 'cloud',
       auth: INTERNAL_INVOCATION_AUTH,
-    })).resolves.toEqual([expect.objectContaining({ provider: 'custom' })]);
+    })).resolves.toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: credentialId, provider: 'custom', models: ['gpt-custom'] }),
+      expect.objectContaining({ id: messagesId, provider: 'custom', models: ['claude-custom'] }),
+    ]));
     expect(exactProviderReads).toEqual([]);
   });
 
@@ -4790,6 +4912,25 @@ describe('ProviderConnectService', () => {
     })]);
   });
 
+  it('requires a current grant and an exact owned Pod for unattended credential lookup', async () => {
+    const root = 'https://pod.example/alice/';
+    const other = 'https://pod.example/bob/';
+    const getPodFetch = vi.fn(async () => undefined);
+    const repository = new PodConnectedCredentialRepository({
+      podBaseUrlResolver: async () => root,
+      podAccess: { getPodFetch },
+    });
+    await expect(repository.listCredentials({ webId: WEB_ID, deployment: 'cloud', taskPodUrl: other }))
+      .rejects.toThrow('service_access_missing');
+    expect(getPodFetch).not.toHaveBeenCalled();
+    await expect(repository.listCredentials({ webId: WEB_ID, deployment: 'cloud', taskPodUrl: root }))
+      .rejects.toThrow();
+    expect(getPodFetch).toHaveBeenCalledTimes(1);
+    expect(getPodFetch).toHaveBeenCalledWith(WEB_ID, {
+      podBaseUrl: root, taskCredential: { ownerGrant: true },
+    });
+  });
+
   it('reports a capability error when the Pod has no collection query sidecar', async () => {
     const repository = new PodConnectedCredentialRepository({
       podAccess: {
@@ -4870,5 +5011,861 @@ describe('owned API key credential replacement', () => {
     expect(await f.replace('next-private-key', { webId: 'https://other.example/profile#me' })).toBeUndefined();
     expect(await f.replace('next-private-key', { provider: 'openai' })).toBeUndefined();
     expect(f.repository.rows).toEqual(before);
+  });
+});
+
+describe('ProviderConnectService use-time session renewal', () => {
+  const FUTURE = '2099-01-01T00:00:00.000Z';
+  const PAST = '2020-01-01T00:00:00.000Z';
+  const KIMI_IRI = 'https://id.example/alice/settings/credentials.ttl#kimi-session';
+  // Marks a credential as proven imported by the existing import contract, which is the only
+  // case allowed to adopt a rotated live CLI session.
+  const IMPORTED_FINGERPRINT = 'imported-session-fingerprint';
+
+  function renewalService(
+    repository: RecordingCredentialRepository,
+    options: { localSessionImporters?: ProviderConnectServiceOptions['localSessionImporters'] } = {},
+  ): ProviderConnectService {
+    return new ProviderConnectService({
+      registry: createDefaultProviderRegistry({ products: providerProductsForDeployment('local') }),
+      credentialRepository: repository,
+      vault: vault(),
+      adapters: [],
+      localSessionImporters: options.localSessionImporters ?? [],
+    });
+  }
+
+  function connectResult(oauthCredential: Record<string, unknown>): ConnectBeginResult {
+    return {
+      mode: 'deviceCodeOAuth',
+      status: 'completed',
+      provider: 'kimi',
+      offeringId: 'subscription-key',
+      deployment: 'local',
+      oauthCredential,
+    } as unknown as ConnectBeginResult;
+  }
+
+  async function seedCredential(
+    repository: RecordingCredentialRepository,
+    secret: ProviderSecret,
+    overrides: Partial<ConnectCredentialRecord> = {},
+  ): Promise<ConnectCredentialRecord> {
+    return repository.createCredential({
+      id: 'kimi-session',
+      credentialIri: KIMI_IRI,
+      webId: WEB_ID,
+      provider: 'kimi',
+      deployment: 'local',
+      authMode: 'deviceCodeOAuth',
+      encryptedSecret: await encryptedSecret('kimi', KIMI_IRI, secret),
+      status: 'active',
+      accountLabel: 'Kimi Subscription',
+      offeringId: 'subscription-key',
+      priority: 7,
+      enabled: true,
+      health: 'healthy',
+      scopes: ['openid', 'profile'],
+      metadata: { source: 'local-kimi-code-credentials-json', offeringId: 'subscription-key', userSetting: 'keep-me' },
+      ...overrides,
+    });
+  }
+
+  function renewInput(overrides: Record<string, unknown> = {}) {
+    return {
+      webId: WEB_ID,
+      deployment: 'local' as const,
+      provider: 'kimi',
+      credentialId: 'kimi-session',
+      reason: 'expired' as const,
+      ...overrides,
+    };
+  }
+
+  async function storedSecret(repository: RecordingCredentialRepository): Promise<ProviderSecret> {
+    const row = repository.rows[0];
+    return vault().open({ webId: WEB_ID }, row.credentialIri, 'kimi', row.encryptedSecret);
+  }
+
+  it('leaves a session that is still valid untouched', async () => {
+    const repository = new RecordingCredentialRepository();
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'valid-access', refreshToken: 'valid-refresh', expiresAt: FUTURE,
+    });
+    const service = renewalService(repository);
+    const refresh = vi.spyOn(service, 'refreshCallerOwned');
+
+    await expect(service.renewCredential(renewInput())).resolves.toBe(false);
+
+    expect(refresh).not.toHaveBeenCalled();
+    expect(repository.rows[0].version).toBe(1);
+  });
+
+  it('refreshes an expired session once on the same row and preserves user settings', async () => {
+    const repository = new RecordingCredentialRepository();
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'expired-access', refreshToken: 'stored-refresh', expiresAt: PAST,
+    });
+    const service = renewalService(repository);
+    const refresh = vi.spyOn(service, 'refreshCallerOwned').mockResolvedValue(connectResult({
+      accessToken: 'renewed-access', refreshToken: 'renewed-refresh', expiresAt: FUTURE,
+    }));
+
+    await expect(service.renewCredential(renewInput({ observedVersion: 1 }))).resolves.toBe(true);
+
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(repository.rows).toHaveLength(1);
+    const row = repository.rows[0];
+    expect(row).toMatchObject({
+      id: 'kimi-session',
+      credentialIri: KIMI_IRI,
+      accountLabel: 'Kimi Subscription',
+      priority: 7,
+      enabled: true,
+      reauthRequired: false,
+      health: 'healthy',
+      metadata: expect.objectContaining({ userSetting: 'keep-me', source: 'local-kimi-code-credentials-json' }),
+    });
+    expect(row.version).toBeGreaterThan(1);
+    await expect(storedSecret(repository)).resolves.toMatchObject({
+      accessToken: 'renewed-access', refreshToken: 'renewed-refresh',
+    });
+    expect(JSON.stringify(row)).not.toMatch(/renewed-access|renewed-refresh/u);
+  });
+
+  it('releases its exact reservation if cancelled before sending the refresh', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller disconnected');
+    const claimOAuthRefresh = vi.fn(async (_claim: OAuthRefreshClaimTarget) => {
+      controller.abort(reason);
+      return true;
+    });
+    const releaseOAuthRefresh = vi.fn(async () => true);
+    const repository = Object.assign(new RecordingCredentialRepository(), { claimOAuthRefresh, releaseOAuthRefresh });
+    const row = await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'expired-access', refreshToken: 'stored-refresh', expiresAt: PAST,
+    });
+    const service = renewalService(repository);
+    const refresh = vi.spyOn(service, 'refreshCallerOwned');
+
+    await expect(service.renewCredential(renewInput({ signal: controller.signal }))).rejects.toBe(reason);
+
+    expect(claimOAuthRefresh).toHaveBeenCalledTimes(1);
+    const [claim] = claimOAuthRefresh.mock.calls[0];
+    expect(releaseOAuthRefresh).toHaveBeenCalledTimes(1);
+    expect(releaseOAuthRefresh).toHaveBeenCalledWith(expect.objectContaining({
+      credentialId: row.id, claimId: claim.claimId, expectedVersion: row.version,
+    }));
+    expect(refresh).not.toHaveBeenCalled();
+    expect(repository.rows[0]).toEqual(row);
+  });
+
+  it('requires reauthorization if cancellation leaves the refresh outcome unknown', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller disconnected');
+    const repository = Object.assign(new RecordingCredentialRepository(), {
+      claimOAuthRefresh: vi.fn(async () => true),
+      releaseOAuthRefresh: vi.fn(async () => true),
+    });
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'expired-access', refreshToken: 'stored-refresh', expiresAt: PAST,
+    });
+    const service = renewalService(repository);
+    const refresh = vi.spyOn(service, 'refreshCallerOwned').mockImplementation(async () => {
+      controller.abort(reason);
+      throw reason;
+    });
+
+    await expect(service.renewCredential(renewInput({ signal: controller.signal }))).rejects.toBe(reason);
+
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledWith(expect.objectContaining({ signal: controller.signal }));
+    expect(repository.releaseOAuthRefresh).not.toHaveBeenCalled();
+    expect(repository.rows[0]).toMatchObject({
+      version: 1, reauthRequired: true, metadata: { reauthReason: 'refresh_outcome_unknown' },
+    });
+    await expect(service.renewCredential(renewInput())).resolves.toBe(false);
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('persists fully received token rotation even if the inference caller disconnects', async () => {
+    const controller = new AbortController();
+    const repository = Object.assign(new RecordingCredentialRepository(), {
+      claimOAuthRefresh: vi.fn(async () => true),
+    });
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'expired-access', refreshToken: 'stored-refresh', expiresAt: PAST,
+    });
+    const service = renewalService(repository);
+    vi.spyOn(service, 'refreshCallerOwned').mockImplementation(async () => {
+      controller.abort();
+      return connectResult({ accessToken: 'next-access', refreshToken: 'next-refresh', expiresAt: FUTURE });
+    });
+
+    await expect(service.renewCredential(renewInput({ signal: controller.signal }))).resolves.toBe(true);
+
+    expect(repository.rows[0]).toMatchObject({ version: 2, reauthRequired: false });
+    await expect(storedSecret(repository)).resolves.toMatchObject({
+      accessToken: 'next-access', refreshToken: 'next-refresh',
+    });
+  });
+
+  it('re-reads a rotated local session source on demand without calling the provider refresh', async () => {
+    const repository = new RecordingCredentialRepository();
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'stale-access', refreshToken: 'stale-refresh',
+      accountId: 'kimi-account', importedSessionFingerprint: IMPORTED_FINGERPRINT, expiresAt: PAST,
+    });
+    const importSession = vi.fn(async () => ({
+      secret: {
+        type: 'deviceCodeOAuth', accessToken: 'rotated-access', refreshToken: 'rotated-refresh',
+        accountId: 'kimi-account', scope: 'openid profile', expiresAt: FUTURE,
+      },
+      credentialAuthMode: 'deviceCodeOAuth' as const,
+    }));
+    const service = renewalService(repository, {
+      localSessionImporters: [{ provider: 'kimi', offeringId: 'subscription-key', importSession }],
+    });
+    const refresh = vi.spyOn(service, 'refreshCallerOwned');
+
+    await expect(service.renewCredential(renewInput())).resolves.toBe(true);
+
+    expect(importSession).toHaveBeenCalledTimes(1);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(repository.rows).toHaveLength(1);
+    await expect(storedSecret(repository)).resolves.toMatchObject({
+      accessToken: 'rotated-access', refreshToken: 'rotated-refresh',
+    });
+  });
+
+  it('never adopts a live session that belongs to a different subscriber', async () => {
+    const repository = new RecordingCredentialRepository();
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'stale-access', refreshToken: 'stale-refresh',
+      accountId: 'kimi-account', importedSessionFingerprint: IMPORTED_FINGERPRINT, expiresAt: PAST,
+    });
+    const importSession = vi.fn(async () => ({
+      secret: {
+        type: 'deviceCodeOAuth', accessToken: 'other-subscriber-access', refreshToken: 'other-subscriber-refresh',
+        accountId: 'other-account', expiresAt: FUTURE,
+      },
+      credentialAuthMode: 'deviceCodeOAuth' as const,
+    }));
+    const service = renewalService(repository, {
+      localSessionImporters: [{ provider: 'kimi', offeringId: 'subscription-key', importSession }],
+    });
+    const refresh = vi.spyOn(service, 'refreshCallerOwned').mockResolvedValue(connectResult({
+      accessToken: 'refreshed-access', refreshToken: 'refreshed-refresh', expiresAt: FUTURE,
+    }));
+
+    await expect(service.renewCredential(renewInput())).resolves.toBe(true);
+
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(repository.rows)).not.toMatch(/other-subscriber-access|other-subscriber-refresh/u);
+    await expect(storedSecret(repository)).resolves.toMatchObject({ accessToken: 'refreshed-access' });
+  });
+
+  it('does not adopt a live session that narrows the granted scopes', async () => {
+    const repository = new RecordingCredentialRepository();
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'stale-access', refreshToken: 'stale-refresh',
+      accountId: 'kimi-account', scope: 'openid profile',
+      importedSessionFingerprint: IMPORTED_FINGERPRINT, expiresAt: PAST,
+    });
+    const importSession = vi.fn(async () => ({
+      secret: {
+        type: 'deviceCodeOAuth', accessToken: 'narrowed-access', refreshToken: 'narrowed-refresh',
+        accountId: 'kimi-account', scope: 'openid', expiresAt: FUTURE,
+      },
+      credentialAuthMode: 'deviceCodeOAuth' as const,
+    }));
+    const service = renewalService(repository, {
+      localSessionImporters: [{ provider: 'kimi', offeringId: 'subscription-key', importSession }],
+    });
+    const refresh = vi.spyOn(service, 'refreshCallerOwned').mockResolvedValue(connectResult({
+      accessToken: 'refreshed-access', refreshToken: 'refreshed-refresh', expiresAt: FUTURE,
+    }));
+
+    await expect(service.renewCredential(renewInput())).resolves.toBe(true);
+
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await expect(storedSecret(repository)).resolves.toMatchObject({ accessToken: 'refreshed-access' });
+  });
+
+  it('coalesces concurrent renewals into a single provider refresh', async () => {
+    const repository = new RecordingCredentialRepository();
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'expired-access', refreshToken: 'stored-refresh', expiresAt: PAST,
+    });
+    const service = renewalService(repository);
+    const refresh = vi.spyOn(service, 'refreshCallerOwned').mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return connectResult({ accessToken: 'renewed-access', refreshToken: 'renewed-refresh', expiresAt: FUTURE });
+    });
+
+    const results = await Promise.all([
+      service.renewCredential(renewInput({ observedVersion: 1 })),
+      service.renewCredential(renewInput({ observedVersion: 1 })),
+    ]);
+
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(repository.rows).toHaveLength(1);
+    // Both callers must be told to reload: the first performed the refresh, the second observes
+    // the version change and must also retry with the freshly stored credential.
+    expect(results).toEqual([true, true]);
+    await expect(storedSecret(repository)).resolves.toMatchObject({ accessToken: 'renewed-access' });
+  });
+
+  it('requires a durable reservation before forwarding a stored refresh token', async () => {
+    const reserve = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const repository = Object.assign(new RecordingCredentialRepository(), { claimOAuthRefresh: reserve });
+    const row = await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'expired-access', refreshToken: 'stored-refresh', expiresAt: PAST,
+    });
+    const expectedVersion = row.version;
+    const service = renewalService(repository);
+    const refresh = vi.spyOn(service, 'refreshCallerOwned').mockResolvedValue(connectResult({
+      accessToken: 'renewed-access', refreshToken: 'renewed-refresh', expiresAt: FUTURE,
+    }));
+    await expect(service.renewCredential(renewInput())).resolves.toBe(false);
+    expect(refresh).not.toHaveBeenCalled();
+    await expect(service.renewCredential(renewInput())).resolves.toBe(true);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(reserve.mock.calls[1]?.[0]).toMatchObject({
+      credentialId: row.id, credentialIri: row.credentialIri, expectedVersion,
+      tokenFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/u),
+    });
+  });
+
+  it('refuses to renew a stored OpenAI CLI subscription and leaves the row untouched', async () => {
+    const repository = new RecordingCredentialRepository();
+    const openAiIri = 'https://id.example/alice/settings/credentials.ttl#openai-cli-session';
+    await repository.createCredential({
+      id: 'openai-cli-session',
+      credentialIri: openAiIri,
+      webId: WEB_ID,
+      provider: 'openai',
+      deployment: 'local',
+      authMode: 'deviceCodeOAuth',
+      encryptedSecret: await encryptedSecret('openai', openAiIri, {
+        type: 'deviceCodeOAuth',
+        accessToken: 'expired-access',
+        refreshToken: 'stored-refresh',
+        expiresAt: PAST,
+      }),
+      status: 'active',
+      offeringId: 'official-subscription',
+      enabled: true,
+      health: 'healthy',
+      metadata: { source: 'local-codex-auth-json', offeringId: 'official-subscription' },
+    });
+    const service = renewalService(repository);
+    const refresh = vi.spyOn(service, 'refreshCallerOwned');
+    const before = structuredClone(repository.rows);
+
+    await expect(service.renewCredential({
+      webId: WEB_ID,
+      deployment: 'local',
+      provider: 'openai',
+      credentialId: 'openai-cli-session',
+      reason: 'expired',
+    })).rejects.toMatchObject({
+      status: 403,
+      details: {
+        provider: 'openai',
+        offeringId: 'official-subscription',
+        reason: 'application_registration_unavailable',
+      },
+    });
+
+    // The stored row survives unchanged; only the refresh was refused.
+    expect(refresh).not.toHaveBeenCalled();
+    expect(repository.rows).toEqual(before);
+  });
+
+  it('surfaces a typed reauth requirement when the refresh token is rejected', async () => {
+    const repository = new RecordingCredentialRepository();
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'expired-access', refreshToken: 'revoked-refresh', expiresAt: PAST,
+    });
+    const service = renewalService(repository);
+    vi.spyOn(service, 'refreshCallerOwned').mockRejectedValue(new Error('OAuth refresh failed: invalid_grant'));
+
+    await expect(service.renewCredential(renewInput())).rejects.toMatchObject({
+      code: 'credential_unavailable',
+      status: 401,
+    });
+
+    expect(repository.rows).toHaveLength(1);
+    expect(repository.rows[0].reauthRequired).toBe(true);
+  });
+
+  it('does not renew API-key credentials', async () => {
+    const repository = new RecordingCredentialRepository();
+    const apiKeyIri = 'https://id.example/alice/settings/credentials.ttl#deepseek-key';
+    await repository.createCredential({
+      id: 'deepseek-key',
+      credentialIri: apiKeyIri,
+      webId: WEB_ID,
+      provider: 'deepseek',
+      deployment: 'local',
+      authMode: 'apiKey',
+      encryptedSecret: await encryptedSecret('deepseek', apiKeyIri, { type: 'apiKey', apiKey: 'sk-deepseek' }),
+      status: 'active',
+      enabled: true,
+      health: 'healthy',
+    });
+    const service = renewalService(repository);
+    const refresh = vi.spyOn(service, 'refreshCallerOwned');
+
+    await expect(service.renewCredential({
+      webId: WEB_ID,
+      deployment: 'local',
+      provider: 'deepseek',
+      credentialId: 'deepseek-key',
+      reason: 'authentication_failed',
+    })).resolves.toBe(false);
+
+    expect(refresh).not.toHaveBeenCalled();
+    expect(repository.rows[0].version).toBe(1);
+  });
+
+  it('does not renew a deliberately disabled credential', async () => {
+    const repository = new RecordingCredentialRepository();
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'expired-access', refreshToken: 'stored-refresh', expiresAt: PAST,
+    }, { enabled: false, health: 'disabled' });
+    const service = renewalService(repository);
+    const refresh = vi.spyOn(service, 'refreshCallerOwned');
+
+    await expect(service.renewCredential(renewInput())).resolves.toBe(false);
+
+    expect(refresh).not.toHaveBeenCalled();
+    expect(repository.rows[0].version).toBe(1);
+  });
+
+  it('never adopts the host CLI session for a separately device-authorized credential', async () => {
+    const repository = new RecordingCredentialRepository();
+    // No importedSessionFingerprint: this grant was authorized by the device flow, not imported
+    // from the host CLI, so it must not silently inherit whatever session the CLI now holds.
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'device-access', refreshToken: 'device-refresh',
+      accountId: 'kimi-account', expiresAt: PAST,
+    });
+    const importSession = vi.fn(async () => ({
+      secret: {
+        type: 'deviceCodeOAuth', accessToken: 'host-file-access', refreshToken: 'host-file-refresh',
+        accountId: 'kimi-account', scope: 'openid profile', expiresAt: FUTURE,
+      },
+      credentialAuthMode: 'deviceCodeOAuth' as const,
+    }));
+    const service = renewalService(repository, {
+      localSessionImporters: [{ provider: 'kimi', offeringId: 'subscription-key', importSession }],
+    });
+    const refresh = vi.spyOn(service, 'refreshCallerOwned').mockResolvedValue(connectResult({
+      accessToken: 'refreshed-access', refreshToken: 'refreshed-refresh', expiresAt: FUTURE,
+    }));
+
+    await expect(service.renewCredential(renewInput())).resolves.toBe(true);
+
+    expect(importSession).not.toHaveBeenCalled();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await expect(storedSecret(repository)).resolves.toMatchObject({ accessToken: 'refreshed-access' });
+  });
+
+  it('does not treat an unchanged rejected file token as a renewal and refreshes instead', async () => {
+    const repository = new RecordingCredentialRepository();
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'rejected-access', refreshToken: 'stored-refresh',
+      accountId: 'kimi-account', importedSessionFingerprint: IMPORTED_FINGERPRINT, expiresAt: PAST,
+    });
+    const importSession = vi.fn(async () => ({
+      secret: {
+        type: 'deviceCodeOAuth', accessToken: 'rejected-access', refreshToken: 'stored-refresh',
+        accountId: 'kimi-account', scope: 'openid profile', expiresAt: FUTURE,
+      },
+      credentialAuthMode: 'deviceCodeOAuth' as const,
+    }));
+    const service = renewalService(repository, {
+      localSessionImporters: [{ provider: 'kimi', offeringId: 'subscription-key', importSession }],
+    });
+    const refresh = vi.spyOn(service, 'refreshCallerOwned').mockResolvedValue(connectResult({
+      accessToken: 'refreshed-access', refreshToken: 'refreshed-refresh', expiresAt: FUTURE,
+    }));
+
+    await expect(service.renewCredential(renewInput({ reason: 'authentication_failed' }))).resolves.toBe(true);
+
+    expect(importSession).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await expect(storedSecret(repository)).resolves.toMatchObject({ accessToken: 'refreshed-access' });
+  });
+
+  it('refuses to persist an unchanged token when the refresh returns the rejected session', async () => {
+    const repository = new RecordingCredentialRepository();
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'rejected-access', refreshToken: 'stored-refresh', expiresAt: PAST,
+    });
+    const service = renewalService(repository);
+    vi.spyOn(service, 'refreshCallerOwned').mockResolvedValue(connectResult({
+      accessToken: 'rejected-access', refreshToken: 'stored-refresh', expiresAt: FUTURE,
+    }));
+
+    await expect(service.renewCredential(renewInput({ reason: 'authentication_failed' }))).resolves.toBe(false);
+
+    expect(repository.rows[0].version).toBe(1);
+    await expect(storedSecret(repository)).resolves.toMatchObject({ accessToken: 'rejected-access' });
+  });
+
+  it('marks only the selected credential when its refresh token is rejected', async () => {
+    const repository = new RecordingCredentialRepository();
+    await seedCredential(repository, {
+      type: 'deviceCodeOAuth', accessToken: 'expired-access', refreshToken: 'revoked-refresh', expiresAt: PAST,
+    });
+    const otherIri = 'https://id.example/alice/settings/credentials.ttl#kimi-other';
+    await repository.createCredential({
+      id: 'kimi-other',
+      credentialIri: otherIri,
+      webId: WEB_ID,
+      provider: 'kimi',
+      deployment: 'local',
+      authMode: 'deviceCodeOAuth',
+      encryptedSecret: await encryptedSecret('kimi', otherIri, {
+        type: 'deviceCodeOAuth', accessToken: 'other-access', refreshToken: 'other-refresh', expiresAt: FUTURE,
+      }),
+      status: 'active',
+      enabled: true,
+      health: 'healthy',
+      offeringId: 'subscription-key',
+      metadata: { userSetting: 'keep-other' },
+    });
+    const service = renewalService(repository);
+    vi.spyOn(service, 'refreshCallerOwned').mockRejectedValue(new Error('OAuth refresh failed: invalid_grant'));
+
+    await expect(service.renewCredential(renewInput())).rejects.toMatchObject({
+      code: 'credential_unavailable',
+      status: 401,
+    });
+
+    const selected = repository.rows.find((row) => row.id === 'kimi-session');
+    const sibling = repository.rows.find((row) => row.id === 'kimi-other');
+    expect(selected?.reauthRequired).toBe(true);
+    expect(sibling?.reauthRequired).toBeFalsy();
+    expect(sibling?.version).toBe(2);
+  });
+});
+
+describe('ProviderConnectService + AiGatewayService integrated session renewal', () => {
+  const FUTURE = '2099-01-01T00:00:00.000Z';
+  const PAST = '2020-01-01T00:00:00.000Z';
+  const KIMI_IRI = 'https://id.example/alice/settings/credentials.ttl#kimi-session';
+  const OLD_ACCESS = 'kimi-old-access';
+  const NEW_ACCESS = 'kimi-new-access';
+  const GATEWAY_AUTH: AuthContext = {
+    type: 'solid',
+    webId: WEB_ID,
+    viaGatewayApiKey: true,
+    scopes: ['models:read', 'inference:write'],
+  };
+
+  function localRegistry() {
+    return createDefaultProviderRegistry({ products: providerProductsForDeployment('local') });
+  }
+
+  function gatewayBody() {
+    return { model: 'kimi-k2', messages: [{ role: 'user', content: 'hello' }], stream: true };
+  }
+
+  /**
+   * Real vault + real Pod repository + real ProviderConnectService + real AiGatewayService. Only
+   * the upstream OAuth token exchange is stubbed (no billing); `vault.open` genuinely decrypts the
+   * stored secret so the token the runtime receives reflects the stored row, not a constant mock.
+   */
+  async function integratedFixture(options: { expiresAt: string }) {
+    const repository = new RecordingCredentialRepository();
+    const credentialVault = vault();
+    await repository.createCredential({
+      id: 'kimi-session',
+      credentialIri: KIMI_IRI,
+      webId: WEB_ID,
+      provider: 'kimi',
+      deployment: 'local',
+      authMode: 'deviceCodeOAuth',
+      encryptedSecret: await credentialVault.seal({ webId: WEB_ID }, KIMI_IRI, 'kimi', {
+        type: 'deviceCodeOAuth',
+        accessToken: OLD_ACCESS,
+        refreshToken: 'kimi-refresh',
+        expiresAt: options.expiresAt,
+      }),
+      status: 'active',
+      enabled: true,
+      health: 'healthy',
+      offeringId: 'subscription-key',
+      scopes: ['openid'],
+      priority: 7,
+      metadata: { userSetting: 'keep-me' },
+      expiresAt: new Date(options.expiresAt),
+    });
+
+    const connect = new ProviderConnectService({
+      registry: localRegistry(),
+      credentialRepository: repository,
+      vault: credentialVault,
+      adapters: [],
+    });
+    const refresh = vi.spyOn(connect, 'refreshCallerOwned').mockResolvedValue({
+      mode: 'deviceCodeOAuth',
+      status: 'completed',
+      provider: 'kimi',
+      offeringId: 'subscription-key',
+      deployment: 'local',
+      oauthCredential: { accessToken: NEW_ACCESS, refreshToken: 'kimi-refresh-2', expiresAt: FUTURE },
+    } as unknown as ConnectBeginResult);
+
+    const renew = vi.spyOn(connect, 'renewCredential');
+    const store: GatewayCredentialStore = {
+      listCredentials: async ({ webId, deployment }) => repository.rows
+        .filter((row) => row.webId === webId
+          && row.deployment === deployment
+          && row.status === 'active'
+          && row.enabled !== false
+          && row.reauthRequired !== true)
+        .map((row) => ({
+          id: row.id,
+          credentialIri: row.credentialIri,
+          provider: row.provider,
+          authMode: row.authMode,
+          enabled: row.enabled ?? true,
+          priority: row.priority ?? 100,
+          models: ['kimi-k2'],
+          health: 'healthy' as const,
+          quota: { status: 'available' as const },
+          encryptedSecret: row.encryptedSecret,
+          version: row.version,
+          expiresAt: row.expiresAt,
+        } as StoredGatewayCredential)),
+      renewCredential: (input) => connect.renewCredential({
+        webId: input.webId,
+        deployment: input.deployment as 'local' | 'cloud',
+        provider: input.provider,
+        credentialId: input.credentialId,
+        observedVersion: input.observedVersion,
+        reason: input.reason,
+        auth: input.auth,
+        signal: input.signal,
+      }),
+    };
+
+    const forwarded: string[] = [];
+    const execute = vi.fn((input: { apiKey: string }) => (async function* () {
+      forwarded.push(input.apiKey);
+      if (input.apiKey !== NEW_ACCESS) {
+        throw Object.assign(new Error('upstream rejected the credential'), { status: 401 });
+      }
+      yield { type: 'response.started', id: 'resp_1' };
+      yield { type: 'text.delta', text: 'ok' };
+      yield { type: 'response.completed', finishReason: 'stop' };
+    })());
+
+    const service = new AiGatewayService({
+      deployment: 'local',
+      registry: localRegistry(),
+      router: new ModelRouter({
+        registry: localRegistry(),
+        affinityStore: new InMemorySessionAffinityStore({ secret: '0123456789abcdef0123456789abcdef' }),
+        credentials: store.listCredentials,
+        now: () => new Date('2026-07-23T00:00:00.000Z'),
+      }),
+      credentials: store,
+      vault: credentialVault,
+      runtimes: { get: () => ({ execute }) } as unknown as ProviderRuntimeRegistry,
+      now: () => new Date('2026-07-23T00:00:00.000Z'),
+    });
+
+    return {
+      repository,
+      service,
+      execute,
+      forwarded,
+      refresh,
+      renew,
+      row: () => repository.rows[0],
+    };
+  }
+
+  async function run(service: AiGatewayService, signal?: AbortSignal): Promise<void> {
+    const execution = await service.execute({
+      auth: GATEWAY_AUTH,
+      protocol: 'chatCompletions',
+      body: gatewayBody(),
+      signal,
+    });
+    for await (const _event of execution.events) {
+      // Drain so the failover loop, renewal and usage accounting actually run.
+    }
+  }
+
+  it('forwards the renewed token, not the stale one, after the upstream rejects the old session', async () => {
+    const fixture = await integratedFixture({ expiresAt: FUTURE });
+
+    await run(fixture.service);
+
+    // The first attempt used the stored token; the retry must carry the token the vault now opens,
+    // which is only true when the route credential was replaced by the renewed row.
+    expect(fixture.forwarded).toEqual([OLD_ACCESS, NEW_ACCESS]);
+    expect(fixture.refresh).toHaveBeenCalledTimes(1);
+    expect(fixture.row().version).toBeGreaterThan(1);
+    const stored = await vault().open({ webId: WEB_ID }, KIMI_IRI, 'kimi', fixture.row().encryptedSecret);
+    expect(stored.accessToken).toBe(NEW_ACCESS);
+  });
+
+  it('serves two concurrent requests from a single shared renewal', async () => {
+    const fixture = await integratedFixture({ expiresAt: PAST });
+
+    await Promise.all([run(fixture.service), run(fixture.service)]);
+
+    expect(fixture.refresh).toHaveBeenCalledTimes(1);
+    expect(fixture.forwarded.filter((token) => token === NEW_ACCESS)).toHaveLength(2);
+    expect(fixture.row().version).toBeGreaterThan(1);
+  });
+
+  it('does not renew or call upstream for a request that is already aborted', async () => {
+    const fixture = await integratedFixture({ expiresAt: PAST });
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(run(fixture.service, controller.signal)).rejects.toThrow(/aborted/iu);
+
+    expect(fixture.refresh).not.toHaveBeenCalled();
+    expect(fixture.execute).not.toHaveBeenCalled();
+  });
+
+  it('detaches only the cancelled waiter while another caller keeps the shared renewal', async () => {
+    const fixture = await integratedFixture({ expiresAt: PAST });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const tokenExchangeStarted = new Promise<void>((resolve) => { entered = resolve; });
+    fixture.refresh.mockImplementation(async () => {
+      entered();
+      await gate;
+      return {
+        mode: 'deviceCodeOAuth',
+        status: 'completed',
+        provider: 'kimi',
+        offeringId: 'subscription-key',
+        deployment: 'local',
+        oauthCredential: { accessToken: NEW_ACCESS, refreshToken: 'kimi-refresh-2', expiresAt: FUTURE },
+      } as unknown as ConnectBeginResult;
+    });
+
+    const controller = new AbortController();
+    const survivor = run(fixture.service);
+    try {
+      await tokenExchangeStarted;
+      const cancelled = run(fixture.service, controller.signal).catch((error: unknown) => error);
+      await vi.waitFor(() => expect(fixture.renew).toHaveBeenCalledTimes(2));
+      controller.abort();
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const result = await Promise.race([
+          cancelled,
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error('Cancelled waiter stayed behind the active refresh')), 1_000);
+          }),
+        ]);
+        expect(result).toMatchObject({ name: 'AbortError' });
+        expect(fixture.execute).not.toHaveBeenCalled();
+      } finally {
+        clearTimeout(timeout);
+      }
+    } finally {
+      release();
+      await survivor;
+    }
+
+    // One refresh for two callers; the cancelled waiter emits no upstream request, the other does.
+    expect(fixture.refresh).toHaveBeenCalledTimes(1);
+    expect(fixture.forwarded).toEqual([NEW_ACCESS]);
+  });
+});
+
+describe('declared API-key offering migration', () => {
+  it('opts a custom connection into Go without replacing its identity, secret or endpoint', async () => {
+    const repository = new RecordingCredentialRepository();
+    const credentialVault = vault();
+    const service = new ProviderConnectService({ registry: createDefaultProviderRegistry(), credentialRepository: repository, vault: credentialVault, adapters: [] });
+    const before = await service.createApiKeyCredential({ webId: WEB_ID, deployment: 'local', provider: 'custom', offeringId: 'openai-compatible', apiKey: 'private-go-key', label: 'My connection', baseUrl: 'https://opencode.ai/inference/go/openai/v1', priority: 3 });
+    const row = structuredClone(repository.rows[0]);
+    const query = { webId: WEB_ID, deployment: 'local' as const, provider: 'custom', credentialId: before.id, expectedVersion: before.version!, patch: { offeringId: 'opencode-go' } };
+    const updated = await service.updateCredential(query);
+    expect(updated).toMatchObject({ id: before.id, offeringId: 'opencode-go', label: 'My connection', priority: 3, baseUrl: before.baseUrl });
+    expect(repository.rows[0]).toMatchObject({ encryptedSecret: row.encryptedSecret, credentialIri: row.credentialIri, health: row.health, metadata: { offeringId: 'opencode-go', baseUrl: before.baseUrl } });
+    await expect(service.updateCredential({ ...query, expectedVersion: updated!.version!, patch: { offeringId: 'anthropic-compatible' } })).rejects.toThrow('Credential offering transition is not declared');
+    expect(repository.rows[0].offeringId).toBe('opencode-go');
+  });
+
+  it('refuses to relabel a row whose endpoint is not the declared Go authority', async () => {
+    const repository = new RecordingCredentialRepository();
+    const service = new ProviderConnectService({
+      registry: createDefaultProviderRegistry(), credentialRepository: repository, vault: vault(), adapters: [],
+    });
+    const before = await service.createApiKeyCredential({
+      webId: WEB_ID, deployment: 'local', provider: 'custom', offeringId: 'openai-compatible',
+      apiKey: 'private-elsewhere-key', label: 'Other gateway', baseUrl: 'https://gateway.example/v1',
+    });
+    await expect(service.updateCredential({
+      webId: WEB_ID, deployment: 'local', provider: 'custom', credentialId: before.id,
+      expectedVersion: before.version!, patch: { offeringId: 'opencode-go' },
+    })).rejects.toMatchObject({ code: 'invalid_request', message: expect.stringContaining('endpoint') });
+    // The stored row is untouched: no offering change and no automatic migration.
+    expect(repository.rows[0]).toMatchObject({
+      offeringId: 'openai-compatible',
+      metadata: { offeringId: 'openai-compatible', baseUrl: 'https://gateway.example/v1' },
+    });
+  });
+
+  it('refuses to move the endpoint in the same edit that claims the migration', async () => {
+    const repository = new RecordingCredentialRepository();
+    const service = new ProviderConnectService({
+      registry: createDefaultProviderRegistry(), credentialRepository: repository, vault: vault(), adapters: [],
+    });
+    const before = await service.createApiKeyCredential({
+      webId: WEB_ID, deployment: 'local', provider: 'custom', offeringId: 'openai-compatible',
+      apiKey: 'private-go-key', label: 'Go', baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+    });
+    for (const baseUrl of [
+      'https://elsewhere.example/v1',
+      'https://opencode.ai/inference/go/v1',
+      'https://opencode.ai/inference/go/openai',
+    ]) {
+      await expect(service.updateCredential({
+        webId: WEB_ID, deployment: 'local', provider: 'custom', credentialId: before.id,
+        expectedVersion: before.version!, patch: { offeringId: 'opencode-go', baseUrl },
+      })).rejects.toMatchObject({ code: 'invalid_request' });
+    }
+    expect(repository.rows[0].offeringId).toBe('openai-compatible');
+  });
+
+  it('accepts the canonical Go endpoint with or without a trailing slash', async () => {
+    const repository = new RecordingCredentialRepository();
+    const service = new ProviderConnectService({
+      registry: createDefaultProviderRegistry(), credentialRepository: repository, vault: vault(), adapters: [],
+    });
+    const before = await service.createApiKeyCredential({
+      webId: WEB_ID, deployment: 'local', provider: 'custom', offeringId: 'openai-compatible',
+      apiKey: 'private-go-key', label: 'Go', baseUrl: 'https://opencode.ai/inference/go/openai/v1/',
+    });
+    const updated = await service.updateCredential({
+      webId: WEB_ID, deployment: 'local', provider: 'custom', credentialId: before.id,
+      expectedVersion: before.version!, patch: { offeringId: 'opencode-go' },
+    });
+    expect(updated).toMatchObject({
+      id: before.id, offeringId: 'opencode-go', label: 'Go', baseUrl: before.baseUrl,
+    });
+    expect(repository.rows[0].encryptedSecret).toEqual(
+      (await repository.getCredentialById({
+        webId: WEB_ID, deployment: 'local', provider: 'custom', credentialId: before.id,
+      }))!.encryptedSecret,
+    );
   });
 });

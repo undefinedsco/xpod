@@ -1,3 +1,4 @@
+import { normalizeVerifiedPodRoot } from '../pod/PodBaseUrlResolver';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import type { AgentActorTokenContext, TaskCredentialBinding } from '../../auth/AuthContext';
 
@@ -11,16 +12,9 @@ const MAX_TTL_MS = 15 * 60_000;
 const MAX_SCOPES = 8;
 const MAX_TASK_CREDENTIAL_REF_LENGTH = 256;
 const MAX_ACTOR_ID_LENGTH = 512;
-const BASE_PAYLOAD_KEYS = 'aud,deployment,exp,iat,iss,jti,kid,scopes,v,webId';
-const TASK_CREDENTIAL_PAYLOAD_KEYS = 'aud,deployment,exp,iat,iss,jti,kid,scopes,taskCredential,v,webId';
-const ACTOR_PAYLOAD_KEYS = 'actor,aud,deployment,exp,iat,iss,jti,kid,scopes,v,webId';
-const TASK_CREDENTIAL_ACTOR_PAYLOAD_KEYS = 'actor,aud,deployment,exp,iat,iss,jti,kid,scopes,taskCredential,v,webId';
-const ALLOWED_PAYLOAD_KEY_SETS = new Set([
-  BASE_PAYLOAD_KEYS,
-  TASK_CREDENTIAL_PAYLOAD_KEYS,
-  ACTOR_PAYLOAD_KEYS,
-  TASK_CREDENTIAL_ACTOR_PAYLOAD_KEYS,
-]);
+const REQUIRED_PAYLOAD_KEYS = ['aud', 'deployment', 'exp', 'iat', 'iss', 'jti', 'kid', 'scopes', 'v', 'webId'] as const;
+const OPTIONAL_PAYLOAD_KEYS = new Set(['actor', 'podUrl', 'taskCredential']);
+const REQUIRED_PAYLOAD_KEY_SET = new Set<string>(REQUIRED_PAYLOAD_KEYS);
 
 export interface InvocationTokenClaims {
   version: 1;
@@ -29,6 +23,8 @@ export interface InvocationTokenClaims {
   audience: string;
   issuer: string;
   webId: string;
+  /** Signed canonical storage binding; absent only on legacy unbound invocations. */
+  podUrl?: string;
   scopes: string[];
   issuedAt: Date;
   expiresAt: Date;
@@ -49,6 +45,8 @@ export interface InvocationTokenInput {
   audience: string;
   issuer: string;
   webId: string;
+  /** Signed canonical storage binding; absent only on legacy unbound invocations. */
+  podUrl?: string;
   scopes: string[];
   issuedAt: Date;
   expiresAt: Date;
@@ -106,6 +104,7 @@ export class AesInvocationTokenCodec implements InvocationTokenCodec {
       aud: audience,
       iss: issuer,
       webId,
+      ...(input.podUrl !== undefined ? { podUrl: normalizeVerifiedPodRoot(input.podUrl) } : {}),
       scopes,
       iat: issuedAt,
       exp: expiresAt,
@@ -167,19 +166,21 @@ export class AesInvocationTokenCodec implements InvocationTokenCodec {
       decipher.setAuthTag(tag);
       const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
       const parsed = JSON.parse(plaintext.toString('utf8')) as Record<string, unknown>;
-      const keyList = Object.keys(parsed).sort().join(',');
-      const hasTaskCredential = keyList === TASK_CREDENTIAL_PAYLOAD_KEYS
-        || keyList === TASK_CREDENTIAL_ACTOR_PAYLOAD_KEYS;
-      const hasActor = keyList === ACTOR_PAYLOAD_KEYS
-        || keyList === TASK_CREDENTIAL_ACTOR_PAYLOAD_KEYS;
+      const keys = Object.keys(parsed);
+      const hasAllRequiredKeys = REQUIRED_PAYLOAD_KEYS.every((k) => Object.prototype.hasOwnProperty.call(parsed, k));
+      const hasOnlyAllowedKeys = keys.every((k) => REQUIRED_PAYLOAD_KEY_SET.has(k) || OPTIONAL_PAYLOAD_KEYS.has(k));
+      const hasTaskCredential = Object.prototype.hasOwnProperty.call(parsed, 'taskCredential');
+      const hasActor = Object.prototype.hasOwnProperty.call(parsed, 'actor');
       if (
-        !ALLOWED_PAYLOAD_KEY_SETS.has(keyList)
+        !hasAllRequiredKeys
+        || !hasOnlyAllowedKeys
         || parsed.v !== 1
         || parsed.kid !== kid
         || (parsed.deployment !== 'local' && parsed.deployment !== 'cloud')
         || typeof parsed.aud !== 'string'
         || typeof parsed.iss !== 'string'
         || typeof parsed.webId !== 'string'
+        || (parsed.podUrl !== undefined && typeof parsed.podUrl !== 'string')
         || !Array.isArray(parsed.scopes)
         || typeof parsed.iat !== 'number'
         || typeof parsed.exp !== 'number'
@@ -191,6 +192,7 @@ export class AesInvocationTokenCodec implements InvocationTokenCodec {
       const audience = requireCanonicalOrigin(parsed.aud, 'audience');
       const issuer = requireCanonicalOrigin(parsed.iss, 'issuer');
       const webId = requireCanonicalWebId(parsed.webId);
+      const podUrl = parsed.podUrl === undefined ? undefined : normalizeVerifiedPodRoot(parsed.podUrl as string);
       const scopes = requireScopes(parsed.scopes);
       const issuedAt = requireEpoch(parsed.iat);
       const expiresAt = requireEpoch(parsed.exp);
@@ -210,6 +212,7 @@ export class AesInvocationTokenCodec implements InvocationTokenCodec {
         audience,
         issuer,
         webId,
+        ...(podUrl ? { podUrl } : {}),
         scopes,
         issuedAt: new Date(issuedAt),
         expiresAt: new Date(expiresAt),

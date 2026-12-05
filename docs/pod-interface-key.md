@@ -3,6 +3,13 @@
 > 状态：2026-09-24 审查修订。本文区分当前实现与已确认的目标设计；迁移清单尚未实施，不表示运行验收通过。
 > 范围：API sidecar、普通浏览器交互、Inngest/任务执行层访问 Pod 的凭证边界。
 > 相关：[`multi-channel-access.md`](multi-channel-access.md)、[`ai-connections-storage-model.md`](ai-connections-storage-model.md)、[`caller-owned access`](superpowers/specs/2026-08-09-caller-owned-ai-connections-access-design.md)。
+>
+> 2026-10-07 更新：本文第 2、4 节描述的 `POST /api/ai/gateway/keys` 登记路径**已删除**。
+> Xpod 密钥现在就是 Account 的 client credential，Account 控制端点的
+> client-credentials 集合是唯一清单，Xpod 不再保存 wrapper、companion 记录或
+> RDF `GatewayAccessKey`。目标与边界以
+> [`client-credentials-convergence`](superpowers/plans/2026-08-04-client-credentials-convergence.md)
+> 和 [`ai-connections-product-spec.md`](ai-connections-product-spec.md) 为准；下文涉及该路由的行只作历史记录。
 
 ## 1. 已确认的设计
 
@@ -225,6 +232,8 @@ CSS credential 撤销后不得再次成功交换；已签发 token 的失效时�
 | Agent policy / 任务 binding 缺失、撤销、过期或操作越界 | 返回具体授权层和原因；不回退 owner key 或旧 registry，不改用其他 Agent |
 | CSS 拒绝资源访问 | 保留权限拒绝含义；不能冒充空模型列表。现状补充：`AGENTS.md` 已记录"`/v1/models` 返回空数组不代表 Chat 可用"，即空列表可能掩盖 Pod 不可达；迁移时一并改为显式错误 |
 | issuer/Pod 暂时不可达 | 返回可重试的上游故障，不提示用户重新创建密钥 |
+
+补充：Cloud 部署内置模型 `linx` / `linx-lite`（见 `docs/ai-connections-product-spec.md` “Deployment Built-in Connection”）仅凭已验证的 Solid 身份即可列出与调用，不依赖 Pod 接口密钥或 Pod 访问；DPoP 浏览器会话因 Pod 访问失败时，`/v1/models` 与 `/api/ai/providers` 仍返回内置项，Pod 侧模型为叠加项。
 
 实施时补齐错误到 HTTP/wire/reason 的兼容映射及测试，区分已有 reason 与新增任务状态；本文不宣称新错误码已实现。
 

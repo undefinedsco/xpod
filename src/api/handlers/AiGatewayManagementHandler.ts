@@ -1,22 +1,15 @@
+import { resolveOwnerPodBaseUrl, type PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
 import type { ServerResponse } from 'node:http';
-import { createHash } from 'node:crypto';
 import { getLoggerFor } from 'global-logger-factory';
 import type { ApiServer } from '../ApiServer';
 import type { AuthenticatedRequest } from '../middleware/AuthMiddleware';
 import { readBoundedJsonBody } from '../http/readBoundedJsonBody';
 import {
-  canManageGatewayKeys,
   isInternalGatewayInvocationPrincipal,
   isGatewayApiKeyPrincipal,
-  ownerWebIdForGatewayKeyManagement,
 } from '../ai-gateway/auth/GatewayPrincipal';
 import type { SolidAuthContext } from '../auth/AuthContext';
-import type { AuthResult } from '../auth/Authenticator';
-import type { GatewayDeployment } from '../ai-gateway/auth/GatewayApiKey';
-import {
-  type GatewayAccessKeyRecord,
-  type GatewayAccessKeyRepository,
-} from '../ai-gateway/auth/GatewayApiKeyAuthenticator';
+import type { GatewayDeployment } from '../ai-gateway/auth/InvocationTokenCodec';
 import type {
   CompleteApiKeyInput,
   ConnectBeginInput,
@@ -26,13 +19,14 @@ import type { ProviderModelSelectionService } from '../ai-gateway/models/Provide
 import type { ProviderQuotaService } from '../ai-gateway/quota';
 import { ProviderModelsFetchError, ProviderModelsResponseError, type ProviderCustomModelsService, type ProviderModelsService } from '../ai-gateway/models';
 import { createAiConnectionsServiceAccess } from '../ai-gateway/service-access/AiConnectionsServiceAccess';
+import type { DeploymentBuiltinConnection } from '../ai-gateway/builtin/DeploymentBuiltinConnection';
+import { DEPLOYMENT_BUILTIN_CONNECTION_ID } from '../ai-gateway/builtin/DeploymentBuiltinConnection';
 import { isPodAccessFailure } from '../ai-gateway/pod/OwnerPodAccess';
 import { sendPodAccessFailure } from './PodAccessFailureResponse';
 import type { AiConnectionsInvocationKeyIssuer } from '../ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
 import {
   type AiClientConfigurationCapabilityDescriptor,
   unavailableAiClientConfigurationCapability,
-  redactSecretText,
 } from '../service/AiClientConfigurationService';
 import { GatewayProtocolError, normalizeGatewayError } from '../ai-gateway/errors';
 import {
@@ -40,11 +34,14 @@ import {
   isEmbeddingModelNotAllowedError,
 } from '../../ai/service/EmbeddingModelPolicy';
 import { normalizeProviderProxyUrl, redactProviderProxyUrl } from '../service/provider-http-transport';
+import { retryAfterHeaderValue } from '../../util/retry-after';
 
 const logger = getLoggerFor('AiGatewayManagementHandler');
 
 export interface AiGatewayManagementHandlerOptions {
   deployment: GatewayDeployment;
+  /** The storage adapter verifies ownership and an optional current-Pod selection. */
+  podBaseUrlResolver?: PodBaseUrlResolver;
   connectService?: ProviderConnectService;
   quotaService?: ProviderQuotaService;
   modelsService?: ProviderModelsService;
@@ -55,18 +52,11 @@ export interface AiGatewayManagementHandlerOptions {
   servicePrincipal?: {
     getServicePrincipal(): Promise<{ webId: string }>;
   };
-  gatewayAccessKeyRepository?: GatewayAccessKeyRepository;
-  /** Reuses the configured CSS authenticator; never trusts the claimed registration owner. */
-  validateClientCredential?: (apiKey: string) => Promise<AuthResult>;
-  /**
-   * Forget sessions cached for a client whose registration is gone. Revocation happens at the
-   * issuer, so deleting the record is the moment this process learns the credential must stop
-   * being accepted - without it a revoked API Key keeps working until its token expires.
-   */
-  invalidateClientCredential?: (clientId: string) => void;
   aiClientConfiguration?: AiClientConfigurationCapabilityDescriptor;
   aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue' | 'issueClientConfiguration'>;
   jsonBodyLimitBytes?: number;
+  /** Cloud only: the deployment-owned built-in connection, listed read-only at the top of providers. */
+  deploymentBuiltin?: Pick<DeploymentBuiltinConnection, 'id' | 'label' | 'modelIds'>;
 }
 
 export function registerAiGatewayManagementRoutes(
@@ -92,17 +82,31 @@ export function registerAiGatewayManagementRoutes(
           logger.warn('Local AI Connection service identity is unavailable; using the authenticated WebID for this interactive request');
         }
       }
+      const selectedPod = request.headers['x-xpod-pod-url'];
+      if (Array.isArray(selectedPod)) {
+        throw new GatewayProtocolError('Provide exactly one X-Xpod-Pod-Url', { status: 400 });
+      }
+      if (!options.podBaseUrlResolver) throw new Error('Pod storage binding resolver is unavailable');
+      const podBaseUrl = await resolveOwnerPodBaseUrl(request.auth.webId, options.podBaseUrlResolver, {
+        ...request.auth,
+        ...(selectedPod ? { requestedPodUrl: selectedPod } : {}),
+      });
+      if (!podBaseUrl) {
+        throw new GatewayProtocolError('No owned Pod storage binding is available', { status: 404, code: 'service_access_missing' });
+      }
       const descriptor = createAiConnectionsServiceAccess({
         ownerWebId: request.auth.webId,
         serviceWebId: service.webId,
+        podBaseUrl,
       });
+      const boundAuth = { ...request.auth, authorizedPodUrl: podBaseUrl };
       const invocation = options.aiConnectionInvocationKeyIssuer
-        ? await options.aiConnectionInvocationKeyIssuer.issue({ auth: request.auth })
+        ? await options.aiConnectionInvocationKeyIssuer.issue({ auth: boundAuth })
         : undefined;
       const aiClientConfiguration = await withAiClientConfigurationInvocation(
         options.aiClientConfiguration ?? unavailableAiClientConfigurationCapability(),
         options.aiConnectionInvocationKeyIssuer,
-        request.auth,
+        boundAuth,
       );
       logger.debug(`Issuing AI Connection service access for ${request.auth.webId}; invocation=${Boolean(invocation)}`);
       sendJson(response, 200, {
@@ -112,172 +116,6 @@ export function registerAiGatewayManagementRoutes(
       });
     } catch (error) {
       sendAiConnectionsServiceAccessError(response, error);
-    }
-  });
-
-  server.get('/api/ai/gateway/keys', async (request, response) => {
-    if (!authorizeGatewayKeyManagement(request, response)) {
-      return;
-    }
-    const repository = requireGatewayAccessKeyRepository(options, response);
-    if (!repository) {
-      return;
-    }
-    try {
-      const auth = request.auth!;
-      const owner = ownerWebIdForGatewayKeyManagement(auth, undefined);
-      if (!owner) {
-        sendJson(response, 403, { error: 'Gateway API key management requires an owner WebID' });
-        return;
-      }
-      const records = await repository.listByOwner(owner, { auth });
-      // Issued credentials keep no copy of the wrapper, so the list can only
-      // report where each one is in effect.
-      sendJson(response, 200, {
-        data: records.map((record) => publicGatewayAccessKeyRecord(record, false)),
-      });
-    } catch (error) {
-      sendGatewayAccessKeyError(response, error);
-    }
-  });
-
-  server.post('/api/ai/gateway/keys', async (request, response) => {
-    if (!authorizeGatewayKeyManagement(request, response)) {
-      return;
-    }
-    const repository = requireGatewayAccessKeyRepository(options, response);
-    if (!repository) {
-      return;
-    }
-    const body = await readJsonObject(request, response, jsonBodyLimitBytes);
-    if (!body) {
-      return;
-    }
-    try {
-      const auth = request.auth!;
-      const owner = auth.type === 'solid' ? ownerWebIdForGatewayKeyManagement(auth, undefined) : undefined;
-      if (!owner) {
-        sendJson(response, 403, { error: 'Gateway API key management requires an owner WebID' });
-        return;
-      }
-      const apiKey = typeof body.apiKey === 'string' ? body.apiKey : '';
-      if (!validClientCredentialWrapper(apiKey)) {
-        sendJson(response, 400, { error: 'A CSS client credential wrapper is required' });
-        return;
-      }
-      if (!options.validateClientCredential || !repository.createKeyId) {
-        sendJson(response, 503, { error: 'CSS credential registration is unavailable' });
-        return;
-      }
-      const verified = await options.validateClientCredential(apiKey);
-      if (!verified.success || verified.context?.type !== 'solid') {
-        sendJson(response, verified.category === 'service_unavailable' ? 503 : 401, {
-          error: 'CSS client credential verification failed',
-        });
-        return;
-      }
-      if (verified.context.webId !== owner) {
-        sendJson(response, 403, { error: 'CSS client credential belongs to another WebID' });
-        return;
-      }
-      // Registering an application is about that application's own credential - where it is in
-      // effect, and how to revoke it. Background Pod access is a separate, explicit grant the user
-      // makes where they manage index/embedding work (`POST /api/ai/task-credentials`), so nothing
-      // about it is written here.
-      const name = normalizeOptionalString(body.name) ?? 'Xpod API Key';
-      const keyId = repository.createKeyId(owner, options.deployment);
-      const createdAt = new Date();
-      const record = await repository.create({
-        id: keyId,
-        kind: 'client-credentials',
-        owner,
-        secretHash: '',
-        deployment: options.deployment,
-        scopes: [],
-        createdAt,
-        name,
-        // The CSS label is the OIDC client id inside the wrapper; keeping it is
-        // what lets a later destroy find the credential at CSS.
-        clientCredentialId: verified.context.clientId,
-        appliedTo: normalizeOptionalString(body.appliedTo),
-        appliedOn: normalizeOptionalString(body.appliedOn),
-      }, { auth });
-      sendJson(response, 201, {
-        // The only time the wrapper leaves Xpod: the caller applies it now.
-        key: apiKey,
-        record: publicGatewayAccessKeyRecord(record, false, apiKey),
-      });
-    } catch (error) {
-      sendGatewayAccessKeyError(response, error);
-    }
-  });
-
-  server.patch('/api/ai/gateway/keys/:keyId', async (request, response, params) => {
-    if (!authorizeGatewayKeyManagement(request, response)) {
-      return;
-    }
-    const repository = requireGatewayAccessKeyRepository(options, response);
-    if (!repository) {
-      return;
-    }
-    const body = await readJsonObject(request, response, jsonBodyLimitBytes);
-    if (!body) {
-      return;
-    }
-    if (typeof body.enabled !== 'boolean') {
-      sendJson(response, 400, { error: 'enabled must be a boolean' });
-      return;
-    }
-    try {
-      const record = await ownedGatewayAccessKey(repository, params.keyId, request.auth!);
-      if (!record) {
-        sendJson(response, 404, { error: 'Gateway API Key not found' });
-        return;
-      }
-      if (record.kind === 'client-credentials') {
-        sendJson(response, 409, { error: 'CSS client credentials cannot be suspended through Pod metadata' });
-        return;
-      }
-      const updated = await repository.setEnabled(record.id, body.enabled, new Date(), { auth: request.auth });
-      if (!updated) {
-        sendJson(response, 404, { error: 'Gateway API Key not found' });
-        return;
-      }
-      const plaintext = await repository.revealPlaintext(updated.id, { auth: request.auth });
-      sendJson(response, 200, {
-        record: publicGatewayAccessKeyRecord(updated, Boolean(plaintext)),
-      });
-    } catch (error) {
-      sendGatewayAccessKeyError(response, error);
-    }
-  });
-
-  server.delete('/api/ai/gateway/keys/:keyId', async (request, response, params) => {
-    if (!authorizeGatewayKeyManagement(request, response)) {
-      return;
-    }
-    const repository = requireGatewayAccessKeyRepository(options, response);
-    if (!repository) {
-      return;
-    }
-    try {
-      const record = await ownedGatewayAccessKey(repository, params.keyId, request.auth!);
-      if (!record) {
-        sendJson(response, 404, { error: 'Gateway API Key not found' });
-        return;
-      }
-      // This removes the saved client configuration only. The Account host
-      // revokes CSS credentials before requesting this companion cleanup.
-      await repository.delete(record.id, { auth: request.auth });
-      if (record.clientCredentialId) {
-        options.invalidateClientCredential?.(record.clientCredentialId);
-      }
-      sendJson(response, 200, {
-        deleted: true,
-        record: publicGatewayAccessKeyRecord(record, false),
-      });
-    } catch (error) {
-      sendGatewayAccessKeyError(response, error);
     }
   });
 
@@ -310,6 +148,14 @@ export function registerAiGatewayManagementRoutes(
     if (!authorizeProviderConnect(request, response)) {
       return;
     }
+    const url = new URL(request.url ?? '/', 'http://localhost');
+    const hostOnly = url.searchParams.get('custody') === 'execution-host';
+    const builtin = options.deploymentBuiltin && !hostOnly ? [builtinProviderPool(options.deploymentBuiltin)] : [];
+    setBuiltinReadOnlyHeader(response, builtin.length > 0);
+    if (builtin.length > 0 && !options.connectService) {
+      sendJson(response, 200, { data: builtin });
+      return;
+    }
     const poolService = requireCredentialPoolManagementService(options, response);
     if (!poolService) {
       return;
@@ -319,11 +165,20 @@ export function registerAiGatewayManagementRoutes(
         webId: request.auth.webId,
         deployment: options.deployment,
         auth: request.auth,
+        ...(hostOnly ? { custody: 'execution-host' } : {}),
       });
       sendJson(response, 200, {
-        data: pools.map(publicProviderPool),
+        data: [...builtin, ...pools.map(publicProviderPool)],
       });
     } catch (error) {
+      // Pod-backed connections are additive: without usable Pod access (browser DPoP session) or
+      // with an unreachable Pod, the deployment built-in is still the answer. Only this optional
+      // read falls back; mutations and every Pod-backed operation keep their normal failures.
+      if (builtin.length > 0) {
+        logger.warn(`Pod-backed provider list unavailable; serving deployment built-in only: ${safePodListFailureCode(error)}`);
+        sendJson(response, 200, { data: builtin });
+        return;
+      }
       sendCredentialPoolError(response, error);
     }
   });
@@ -526,6 +381,7 @@ export function registerAiGatewayManagementRoutes(
       sendJson(response, 400, { error: 'mode must be a supported Connect mode' });
       return;
     }
+    const reauthorizeCredentialId = mode === 'authorizationCodeOAuth' ? normalizeOptionalString(body.credentialId) : undefined;
     const connectService = requireConnectService(options, response);
     if (!connectService) {
       return;
@@ -543,6 +399,7 @@ export function registerAiGatewayManagementRoutes(
         expectedCredentialVersion: typeof body.expectedCredentialVersion === 'number'
           ? body.expectedCredentialVersion
           : undefined,
+        ...(reauthorizeCredentialId ? { reauthorizeCredentialId } : {}),
         auth: request.auth,
       } satisfies ConnectBeginInput);
       sendJson(response, 200, publicConnectResult(result));
@@ -913,6 +770,7 @@ export function registerAiGatewayManagementRoutes(
     try {
       const apiKey = normalizeOptionalString(body.apiKey);
       const credentialId = normalizeOptionalString(body.credentialId);
+      const custody = body.custody === 'execution-host' ? body.custody : undefined;
       const authMode = body.authMode === 'apiKey' || body.authMode === 'deviceCodeOAuth' || body.authMode === 'local'
         ? body.authMode
         : undefined;
@@ -920,7 +778,7 @@ export function registerAiGatewayManagementRoutes(
         ? body.secret as Record<string, unknown>
         : undefined;
       logger.debug(`Model refresh credential input: apiKey=${Boolean(apiKey)} authMode=${authMode ?? 'none'} secret=${Boolean(secret)} credentialId=${Boolean(credentialId)} baseUrl=${Boolean(normalizeOptionalString(body.baseUrl))}`);
-      const result = credentialId && ((authMode && secret) || apiKey)
+      const result = !custody && credentialId && ((authMode && secret) || apiKey)
         ? await modelsService.listFromSecret({
           webId: request.auth.webId,
           provider: params.provider,
@@ -937,7 +795,10 @@ export function registerAiGatewayManagementRoutes(
           webId: request.auth.webId,
           deployment: options.deployment,
           provider: params.provider,
+          credentialId,
           credentialIri: normalizeOptionalString(body.credentialIri),
+          ...(custody ? { custody } : {}),
+          ...(body.offeringId ? { offeringId: normalizeOptionalString(body.offeringId) } : {}),
           auth: request.auth,
         });
       sendJson(response, 200, result);
@@ -1034,7 +895,6 @@ function authorizeManagementCaller(
   options: {
     gatewayKeyPrincipalError: string;
     nonSolidPrincipalError: string;
-    allowServiceGatewayKeyManagement?: boolean;
   },
 ): boolean {
   const auth = request.auth;
@@ -1047,9 +907,6 @@ function authorizeManagementCaller(
       sendJson(response, 403, { error: options.gatewayKeyPrincipalError });
       return false;
     }
-    return true;
-  }
-  if (options.allowServiceGatewayKeyManagement && canManageGatewayKeys(auth)) {
     return true;
   }
   sendJson(response, 403, { error: options.nonSolidPrincipalError });
@@ -1103,28 +960,6 @@ function authorizeProviderModels(
     gatewayKeyPrincipalError: 'Gateway API keys cannot manage provider model selections',
     nonSolidPrincipalError: 'Provider model management requires the current Solid identity',
   });
-}
-
-function authorizeGatewayKeyManagement(
-  request: AuthenticatedRequest,
-  response: ServerResponse,
-): boolean {
-  return authorizeManagementCaller(request, response, {
-    gatewayKeyPrincipalError: 'Gateway API keys cannot manage Gateway API keys',
-    nonSolidPrincipalError: 'Gateway API key management requires the current Solid identity',
-    allowServiceGatewayKeyManagement: true,
-  });
-}
-
-function requireGatewayAccessKeyRepository(
-  options: AiGatewayManagementHandlerOptions,
-  response: ServerResponse,
-): GatewayAccessKeyRepository | undefined {
-  if (!options.gatewayAccessKeyRepository) {
-    sendJson(response, 503, { error: 'Gateway API Key repository is not configured' });
-    return undefined;
-  }
-  return options.gatewayAccessKeyRepository;
 }
 
 function requireConnectService(
@@ -1291,68 +1126,8 @@ function normalizeCustomModelInput(body: Record<string, unknown>): {
   };
 }
 
-function validClientCredentialWrapper(value: string): boolean {
-  if (!value.startsWith('sk-')) return false;
-  const encoded = value.slice(3);
-  const decoded = Buffer.from(encoded, 'base64').toString('utf8');
-  return Buffer.from(decoded, 'utf8').toString('base64') === encoded
-    && /^[^\s\x00-\x1f\x7f:]+:[^\s\x00-\x1f\x7f]+$/u.test(decoded);
-}
-
-
-async function ownedGatewayAccessKey(
-  repository: GatewayAccessKeyRepository,
-  keyId: string | undefined,
-  auth: NonNullable<AuthenticatedRequest['auth']>,
-): Promise<GatewayAccessKeyRecord | undefined> {
-  if (!keyId) {
-    return undefined;
-  }
-  const record = await repository.findById(keyId, { auth });
-  if (!record) {
-    return undefined;
-  }
-  const owner = ownerWebIdForGatewayKeyManagement(auth, record.owner);
-  return owner && owner === record.owner ? record : undefined;
-}
-
-
-function publicGatewayAccessKeyRecord(
-  record: GatewayAccessKeyRecord,
-  plaintextAvailable: boolean,
-  plaintext?: string,
-): Record<string, unknown> {
-  const suffix = plaintext?.slice(-8) ?? record.plaintext?.slice(-8) ?? record.id.slice(-8);
-  const enabled = !record.disabledAt && !record.revokedAt;
-  return {
-    id: record.id,
-    ...(record.kind ? { kind: record.kind } : {}),
-    ...(record.credentialResource ? { credentialResource: record.credentialResource } : {}),
-    ...(plaintext ? { fingerprint: createHash('sha256').update(plaintext).digest('hex') } : {}),
-    owner: record.owner,
-    deployment: record.deployment,
-    scopes: record.scopes,
-    createdAt: record.createdAt.toISOString(),
-    ...(record.expiresAt ? { expiresAt: record.expiresAt.toISOString() } : {}),
-    ...(record.lastUsedAt ? { lastUsedAt: record.lastUsedAt.toISOString() } : {}),
-    ...(record.disabledAt ? { disabledAt: record.disabledAt.toISOString() } : {}),
-    ...(record.revokedAt ? { revokedAt: record.revokedAt.toISOString() } : {}),
-    ...(record.name ? { name: record.name } : {}),
-    // The CSS client id is what a later destroy needs; the applied state says
-    // where the wrapper was written.
-    ...(record.clientCredentialId ? { clientCredentialId: record.clientCredentialId } : {}),
-    ...(record.status ? { status: record.status } : {}),
-    ...(record.appliedTo ? { appliedTo: record.appliedTo } : {}),
-    ...(record.appliedOn ? { appliedOn: record.appliedOn } : {}),
-    ...(record.appliedAt ? { appliedAt: record.appliedAt.toISOString() } : {}),
-    enabled,
-    plaintextAvailable,
-    suffix,
-    maskedHint: `••••••••${suffix}`,
-  };
-}
-
 function normalizeCredentialPatch(body: Record<string, unknown>): {
+  offeringId?: string;
   apiKey?: string;
   label?: string;
   enabled?: boolean;
@@ -1361,6 +1136,7 @@ function normalizeCredentialPatch(body: Record<string, unknown>): {
   proxyUrl?: string;
 } | undefined {
   const patch: {
+    offeringId?: string;
     apiKey?: string;
     label?: string;
     enabled?: boolean;
@@ -1368,6 +1144,11 @@ function normalizeCredentialPatch(body: Record<string, unknown>): {
     baseUrl?: string;
     proxyUrl?: string;
   } = {};
+  if (body.offeringId !== undefined) {
+    const offeringId = normalizeOptionalString(body.offeringId);
+    if (!offeringId) return undefined;
+    patch.offeringId = offeringId;
+  }
   if (Object.prototype.hasOwnProperty.call(body, 'apiKey')) {
     if (typeof body.apiKey !== 'string' || !body.apiKey.trim()) return undefined;
     patch.apiKey = body.apiKey.trim();
@@ -1527,29 +1308,6 @@ function sendCredentialPoolError(response: ServerResponse, error: unknown): void
   sendJson(response, 500, { error: 'Provider credential pool operation failed' });
 }
 
-function sendGatewayAccessKeyError(response: ServerResponse, error: unknown): void {
-  const message = error instanceof Error ? error.message : String(error);
-  if (isPodAccessFailure(message)) {
-    logger.warn(`Gateway API Key operation refused: ${redactSecretText(message)}`);
-    sendJson(response, 403, { error: 'service_access_missing' });
-    return;
-  }
-  if (message === 'caller_owner_mismatch') {
-    sendJson(response, 403, { error: 'Gateway API Key owner mismatch' });
-    return;
-  }
-  if (message === 'caller_pod_access_unavailable') {
-    sendJson(response, 401, { error: 'Authentication required' });
-    return;
-  }
-  if (message === 'gateway_key_secret_write_failed') {
-    sendJson(response, 500, { error: 'Gateway API Key secret could not be saved' });
-    return;
-  }
-  logger.error(`Gateway API Key operation failed: ${redactSecretText(message)}`);
-  sendJson(response, 500, { error: 'Gateway API Key operation failed' });
-}
-
 function sendLegacyProviderConnectError(response: ServerResponse, error: unknown): void {
   // A Pod this caller cannot open has to answer with the code callers already act on
   // (`service_access_missing`), not as an internal failure: the retry with the caller's own
@@ -1615,6 +1373,16 @@ function sendModelsError(response: ServerResponse, error: unknown): void {
   // (`service_access_missing`), not as an internal failure: the retry with the caller's own
   // credential depends on reading it.
   if (sendPodAccessFailure(response, error)) {
+    return;
+  }
+  if (error instanceof GatewayProtocolError) {
+    const retryAfter = retryAfterHeaderValue(error.details?.retryAfter);
+    if (retryAfter !== undefined) response.setHeader('Retry-After', retryAfter);
+    sendJson(response, error.status, {
+      error: error.code,
+      message: error.message,
+      ...(retryAfter !== undefined ? { retryAfter } : {}),
+    });
     return;
   }
   if (error instanceof ProviderModelsResponseError) {
@@ -1813,6 +1581,52 @@ function publicCredentialRecord(record: {
   };
 }
 
+function builtinProviderPool(builtin: Pick<DeploymentBuiltinConnection, 'id' | 'label' | 'modelIds'>): Record<string, unknown> {
+  return {
+    id: builtin.id,
+    name: builtin.label,
+    status: 'available',
+    builtin: true,
+    readOnly: true,
+    offerings: [],
+    credentials: [],
+    selectedModels: builtin.modelIds.map((id) => ({
+      id,
+      provider: builtin.id,
+      displayName: id,
+      protocols: ['chatCompletions', 'responses'],
+    })),
+  };
+}
+
+/**
+ * Machine marker on the list response: clients that only understand the Pod provider vocabulary
+ * still see every Pod-backed row, while the deployment-owned row is announced separately instead
+ * of being dropped by provider-id validation in a client.
+ */
+/** Log-safe Pod list failure classification: never a free-form message that can carry a URL/key. */
+function safePodListFailureCode(error: unknown): string {
+  if (error instanceof Error && isPodAccessFailure(error.message)) {
+    return 'pod_access_unavailable';
+  }
+  const code = (error as { code?: unknown } | undefined)?.code;
+  return typeof code === 'string' && /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/u.test(code)
+    ? `pod_read_failed:${code}`
+    : 'pod_read_failed';
+}
+
+function setBuiltinReadOnlyHeader(response: ServerResponse, present: boolean): void {
+  if (present) {
+    response.setHeader('X-Xpod-Builtin-Providers', DEPLOYMENT_BUILTIN_CONNECTION_ID);
+    const exposed = String(response.getHeader('Access-Control-Expose-Headers') ?? '')
+      .split(',').map((name) => name.trim()).filter(Boolean);
+    if (!exposed.some((name) => name.toLowerCase() === 'x-xpod-builtin-providers')) {
+      exposed.push('X-Xpod-Builtin-Providers');
+    }
+    response.setHeader('Access-Control-Expose-Headers', exposed.join(', '));
+  }
+}
+
 function publicProviderPool(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object') {
     return {};
@@ -1867,6 +1681,9 @@ function publicCredentialPoolCredential(value: unknown): Record<string, unknown>
     proxyUrl: redactProviderProxyUrl(record.proxyUrl ?? stringMetadata(metadata, 'proxyUrl')),
     version: record.version,
     quota: record.quota ?? metadata.quota ?? metadata.quotaStatus,
+    custody: record.custody === 'execution-host' ? record.custody : undefined,
+    actions: Array.isArray(record.actions)
+      ? record.actions.filter((action) => action === 'test' || action === 'revoke' || action === 'reauthorize') : undefined,
   });
 }
 

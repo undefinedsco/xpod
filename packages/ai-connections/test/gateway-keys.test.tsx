@@ -6,11 +6,21 @@ import { Toaster } from '@undefineds.co/shared-ui'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AiGatewayKeysSection } from '../src/AiGatewayKeysSection'
 import { AiConnectionsPanel } from '../src/AiConnectionsPanel'
+import { AiConnectionsRequestError, createAiConnectionsClient } from '../src/contract/ai-connections-client'
 import type { AiConnectionsClient, AiGatewayModel, GatewayKeyRecord } from '../src/contract/ai-connections-client'
 import type {
   AiClientConfigurationBridge,
   AiConnectionsClientId,
 } from '../src/AiClientConfigurationSection'
+
+// Every block in this file renders a panel; a single file-level teardown is what
+// keeps an accessible name from matching the previous test's tree too.
+afterEach(() => {
+  for (const close of screen.queryAllByRole('button', { name: '关闭通知', hidden: true })) fireEvent.click(close)
+  cleanup()
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+})
 
 const WEB_ID = 'https://pod.example/alice/profile/card#me'
 const APPLIED: GatewayKeyRecord = {
@@ -48,24 +58,28 @@ describe('Xpod Xpod 密钥', () => {
     })
   })
 
-  afterEach(() => {
-    for (const close of screen.queryAllByRole('button', { name: '关闭通知', hidden: true })) fireEvent.click(close)
-    cleanup()
-    vi.useRealTimers()
-    vi.restoreAllMocks()
-  })
-
-  it('repairs missing service access once for the key group and reloads real keys', async () => {
-    const listGatewayKeys = vi.fn().mockRejectedValueOnce(Object.assign(new Error('missing'), { code: 'service_access_missing' })).mockResolvedValue([APPLIED])
+  it('reports missing Pod service access next to the keys and repairs it once', async () => {
+    // The keys are Account-owned, so they list without Pod permission; the
+    // notice is about whether the issued key can actually reach the Pod.
+    const listGatewayKeys = vi.fn(async () => [APPLIED])
+    const getServiceAccess = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('missing'), { code: 'service_access_missing' }))
+      .mockResolvedValue({ status: 'granted' })
     const authorize = vi.fn(async () => undefined)
-    render(<AiGatewayKeysSection client={client({ listGatewayKeys })} onAuthorizeService={authorize} />)
+    render(<AiGatewayKeysSection client={client({ listGatewayKeys, getServiceAccess })} onAuthorizeService={authorize} />)
     const allow = await screen.findByRole('button', { name: '允许 Xpod 访问' })
-    expect(screen.queryByText('尚未签发 Xpod 密钥')).toBeNull()
-    fireEvent.click(allow)
     await screen.findByText('Work laptop', { exact: true })
+    expect(getServiceAccess).toHaveBeenCalledTimes(1)
+    fireEvent.click(allow)
+    await waitFor(() => expect(screen.queryByRole('button', { name: '允许 Xpod 访问' })).toBeNull())
     expect(authorize).toHaveBeenCalledTimes(1)
     expect(listGatewayKeys).toHaveBeenCalledTimes(2)
-    expect(screen.queryByRole('button', { name: '允许 Xpod 访问' })).toBeNull()
+  })
+
+  it('does not claim a Pod-permission problem when service access is fine', async () => {
+    render(<AiGatewayKeysSection client={client()} onAuthorizeService={async () => undefined} />)
+    await screen.findByText('Work laptop', { exact: true })
+    expect(screen.queryByText('Xpod 尚未获准访问这个 Pod')).toBeNull()
   })
 
   it('creates a copy-only key without a client and copies its endpoint', async () => {
@@ -192,6 +206,51 @@ describe('Xpod Xpod 密钥', () => {
     // the provider page, which lists one provider and carries no such badge.
     expect(within(models).queryByText('Kimi', { exact: true })).toBeNull()
     expect(within(models).queryByText('DeepSeek', { exact: true })).toBeNull()
+  })
+
+  it('names the owner of a colliding id and copies only a server route', async () => {
+    render(
+      <AiGatewayKeysSection
+        client={client()}
+        gatewayModels={[
+          { id: 'shared-model', provider: 'openai', routeId: 'openai/shared-model', displayName: 'Shared Model' },
+          { id: 'shared-model', provider: 'deepseek', displayName: 'Shared Model' },
+          { id: 'unique-model', provider: 'kimi', displayName: 'Unique Model' },
+        ]}
+        builtinDirectory={{
+          status: 'ready',
+          providers: [{
+            id: 'xpod-builtin',
+            name: 'Xpod Deployment',
+            status: 'available',
+            models: [{ id: 'shared-model', provider: 'xpod-builtin', displayName: 'Shared Model' }],
+          }],
+        }}
+      />,
+    )
+    await screen.findByText('Work laptop', { exact: true })
+    const models = screen.getByRole('region', { name: '可用模型' })
+
+    // Only the colliding id gets its owner named, from the provider catalog (or
+    // the deployment's own declared name); the unique row stays untouched.
+    expect(within(models).getAllByText('Shared Model', { selector: 'span' })).toHaveLength(3)
+    expect(within(models).getByText('OpenAI', { exact: true })).toBeTruthy()
+    expect(within(models).getByText('DeepSeek', { exact: true })).toBeTruthy()
+    expect(within(models).getByText('Xpod Deployment', { exact: true })).toBeTruthy()
+    expect(within(models).queryByText('Kimi', { exact: true })).toBeNull()
+
+    // The route is shown verbatim. The rows without one stay listed and
+    // searchable by their raw id, but offer no bare-id copy.
+    expect(within(models).getByText('openai/shared-model')).toBeTruthy()
+    expect(within(models).queryByText('shared-model', { exact: true })).toBeNull()
+    expect(within(models).getAllByRole('button', { name: /^复制 .* ID$/ }).map((button) => button.getAttribute('aria-label')))
+      .toEqual(['复制 Shared Model ID', '复制 Unique Model ID'])
+    fireEvent.click(within(models).getByRole('button', { name: '复制 Shared Model ID' }))
+    await waitFor(() => expect(navigator.clipboard.writeText).toHaveBeenCalledWith('openai/shared-model'))
+
+    // Discoverability is unchanged: searching the raw id still finds every row.
+    fireEvent.change(within(models).getByPlaceholderText('搜索模型'), { target: { value: 'shared-model' } })
+    expect(within(models).getAllByText('Shared Model', { selector: 'span' })).toHaveLength(3)
   })
 
   it('filters the published models and falls back to the dashed panel', async () => {
@@ -472,6 +531,67 @@ describe('Xpod Xpod 密钥', () => {
     expect(bridge.verify).not.toHaveBeenCalled()
   })
 
+  it('keeps a session-applied key testable after an Account refresh that carries no binding', async () => {
+    const resource = 'https://id.example/.account/credentials/one/'
+    let entries = [{ clientId: 'client-id-1', label: 'Work laptop', resource, webId: WEB_ID }]
+    const credentials = {
+      create: vi.fn(async () => ({ apiKey: 'sk-first-wrapper', clientId: 'client-id-1', resource })),
+      list: vi.fn(async () => entries),
+      revoke: vi.fn(async () => undefined),
+    }
+    const current = realClient(credentials)
+    const bridge = configurationBridge()
+    const view = render(<AiGatewayKeysSection client={current} clientConfigurationBridge={bridge} />)
+    await createKey()
+    fireEvent.click(screen.getByRole('button', { name: '写入 Codex' }))
+    await screen.findByText(appliedMessage('Codex'))
+    fireEvent.click(screen.getByRole('button', { name: '完成' }))
+
+    // The Account list owns no application state, so the refreshed row comes back without
+    // `appliedTo`; the session still knows the plan it wrote and must keep offering its test.
+    view.rerender(<><AiGatewayKeysSection client={current} clientConfigurationBridge={bridge} liveRevision={1} /><Toaster /></>)
+    await waitFor(() => expect(credentials.list).toHaveBeenCalledTimes(2))
+    expect(rowByKey('client-id-1')?.getAttribute('data-key-binding')).toBe('bound')
+    fireEvent.click(await screen.findByRole('button', { name: '测试一次' }))
+    await waitFor(() => expect(bridge.verify).toHaveBeenCalledWith({ client: 'codex', planId: 'plan' }))
+
+    // Once the Account stops listing the key, the observation goes with it: a row that reappears
+    // later is not handed back a binding it no longer has evidence for.
+    entries = []
+    view.rerender(<><AiGatewayKeysSection client={current} clientConfigurationBridge={bridge} liveRevision={2} /><Toaster /></>)
+    await waitFor(() => expect(rowByKey('client-id-1')).toBeNull())
+    entries = [{ clientId: 'client-id-1', label: 'Work laptop', resource, webId: WEB_ID }]
+    view.rerender(<><AiGatewayKeysSection client={current} clientConfigurationBridge={bridge} liveRevision={3} /><Toaster /></>)
+    await waitFor(() => expect(rowByKey('client-id-1')?.getAttribute('data-key-binding')).toBe('unbound'))
+    expect(screen.queryByRole('button', { name: '测试一次' })).toBeNull()
+  })
+
+  it('does not hand a refreshed row a binding when the session digest changed', async () => {
+    const resource = 'https://id.example/.account/credentials/one/'
+    const credentials = {
+      create: vi.fn(async () => ({ apiKey: 'sk-first-wrapper', clientId: 'client-id-1', resource })),
+      list: vi.fn(async () => [{ clientId: 'client-id-1', label: 'Work laptop', resource, webId: WEB_ID }]),
+      revoke: vi.fn(async () => undefined),
+    }
+    const current = realClient(credentials)
+    const bridge = configurationBridge()
+    const view = render(<AiGatewayKeysSection client={current} clientConfigurationBridge={bridge} />)
+    await createKey()
+    fireEvent.click(screen.getByRole('button', { name: '写入 Codex' }))
+    await screen.findByText(appliedMessage('Codex'))
+    fireEvent.click(screen.getByRole('button', { name: '完成' }))
+    expect(rowByKey('client-id-1')?.getAttribute('data-key-binding')).toBe('bound')
+
+    // A different wrapper is issued for the same credential id, so this session's digest for the
+    // key changes: the old application must not be attributed to the row that now carries it.
+    credentials.create.mockResolvedValueOnce({ apiKey: 'sk-second-wrapper', clientId: 'client-id-1', resource })
+    await current.createGatewayKey({ name: 'Work laptop' })
+
+    view.rerender(<><AiGatewayKeysSection client={current} clientConfigurationBridge={bridge} liveRevision={1} /><Toaster /></>)
+    await waitFor(() => expect(credentials.list).toHaveBeenCalledTimes(2))
+    expect(rowByKey('client-id-1')?.getAttribute('data-key-binding')).toBe('unbound')
+    expect(screen.queryByRole('button', { name: '测试一次' })).toBeNull()
+  })
   it('offers the client configuration copy for the declared purpose', async () => {
     const current = client()
     render(<AiGatewayKeysSection client={current} />)
@@ -592,8 +712,11 @@ describe('Xpod Xpod 密钥', () => {
 
   it('passes only the preloaded Gateway catalog to Codex without fetching during apply', async () => {
     const gatewayModels = [
-      { id: 'kimi-k2.5', provider: 'kimi' as const, displayName: 'Kimi K2.5' },
-      { id: 'deepseek-v4-pro', provider: 'deepseek' as const },
+      { id: 'team/shared', routeId: 'openai/team/shared', provider: 'openai' as const, displayName: 'Team OpenAI' },
+      { id: 'team/shared', routeId: 'deepseek/team/shared', provider: 'deepseek' as const, displayName: 'Team DeepSeek' },
+      { id: 'blocked-alias', provider: 'openai' as const },
+      { id: 'blocked-alias', provider: 'deepseek' as const },
+      { id: 'kimi-k2.5', provider: 'kimi' as const },
     ]
     const current = client({
       listModels: vi.fn(async () => [{ id: 'unselected-pod-model', provider: 'kimi' as const }]),
@@ -602,12 +725,15 @@ describe('Xpod Xpod 密钥', () => {
     const bridge = configurationBridge()
     renderUi(<AiConnectionsPanel client={current} selectedSection="keys" clientConfigurationBridge={bridge} />)
     await waitFor(() => expect(current.listGatewayModels).toHaveBeenCalledTimes(1))
+    expect(await screen.findByText('openai/team/shared')).toBeTruthy()
+    expect(screen.getByText('deepseek/team/shared')).toBeTruthy()
     await createKey()
     fireEvent.click(screen.getByRole('button', { name: '写入 Codex' }))
     await screen.findByText('Codex 配置已应用。')
     expect(bridge.plan).toHaveBeenLastCalledWith({ client: 'codex', endpoint: current.apiBase, activeModels: [
-      { id: 'kimi-k2.5', provider: 'kimi', displayName: 'Kimi K2.5' },
-      { id: 'deepseek-v4-pro', provider: 'deepseek' },
+      { id: 'openai/team/shared', provider: 'openai', displayName: 'Team OpenAI' },
+      { id: 'deepseek/team/shared', provider: 'deepseek', displayName: 'Team DeepSeek' },
+      { id: 'kimi-k2.5', provider: 'kimi' },
     ] })
     expect(current.listGatewayModels).toHaveBeenCalledTimes(1)
     expect(current.listModels).toHaveBeenCalledTimes(1)
@@ -636,7 +762,8 @@ function client(overrides: Partial<AiConnectionsClient> = {}): AiConnectionsClie
     webId: WEB_ID,
     apiBase: 'https://pod.example',
     listGatewayKeys: vi.fn(async () => [APPLIED, UNBOUND]),
-    // The server records the declared purpose with the credential and echoes it.
+    getServiceAccess: vi.fn(async () => ({ status: 'granted' })),
+    // The declared purpose stays a session-local annotation on the new row.
     createGatewayKey: vi.fn(async (input: { name: string; appliedTo?: string }) => ({
       plaintext: 'plain-key',
       record: {
@@ -648,7 +775,6 @@ function client(overrides: Partial<AiConnectionsClient> = {}): AiConnectionsClie
         lastUsedAt: undefined,
       },
     })),
-    updateGatewayKey: vi.fn(),
     deleteGatewayKey: vi.fn(async () => undefined),
     ...overrides,
   } as unknown as AiConnectionsClient
@@ -662,6 +788,26 @@ function configurationBridge(): AiClientConfigurationBridge {
     verify: vi.fn(async () => ({ status: 'configured' as const })),
     restore: vi.fn(async () => ({ status: 'notConfigured' as const })),
   }
+}
+
+/**
+ * The real request client over a fake Account capability. Using it (rather than a fixture that
+ * already carries `appliedTo`) is what makes a refresh genuinely drop the binding, because the
+ * Account list is the only key source and it owns no application state.
+ */
+function realClient(credentials: unknown): AiConnectionsClient {
+  return createAiConnectionsClient({
+    webId: WEB_ID,
+    podBaseUrl: 'https://pod.example',
+    authenticatedFetch: (() => {
+      throw new Error('no Pod request is expected for Account credential management')
+    }) as unknown as typeof fetch,
+    clientCredentials: credentials as never,
+  })
+}
+
+function rowByKey(id: string): HTMLElement | null {
+  return document.querySelector(`li[data-key-id="${id}"]`)
 }
 
 describe('Xpod model list selection', () => {
@@ -702,5 +848,290 @@ describe('Xpod model list selection', () => {
       'openai',
       [{ id: 'gpt-5', resourceId: 'openai.ttl#gpt-5' }],
     ))
+  })
+
+  it('retains the last published directory when the post-selection refresh fails', async () => {
+    const catalog = [{ id: 'projected', provider: 'openai' as const }]
+    const listGatewayModels = vi.fn(async () => catalog)
+      .mockResolvedValueOnce(catalog)
+      .mockRejectedValueOnce(new Error('fixture routing directory offline'))
+    const saveModelSelection = vi.fn(async () => undefined)
+    render(<AiConnectionsPanel
+      client={client({ listModels: vi.fn(async () => catalog), listGatewayModels, saveModelSelection })}
+      selectedSection="keys"
+    />)
+    fireEvent.click(await screen.findByRole('button', { name: '启用 projected' }))
+    expect(await screen.findByText(/Xpod 模型目录读取失败/)).toBeTruthy()
+    expect(screen.getByText('上次读取的 Xpod 模型')).toBeTruthy()
+    const retained = screen.getByRole<HTMLButtonElement>('button', { name: '停用 projected' })
+    expect(retained.disabled).toBe(true)
+    expect(saveModelSelection).toHaveBeenCalledTimes(1)
+  })
+})
+
+/**
+ * Root's 0.4.33 observation, reproduced through the real client: a deployment
+ * that advertises `xpod-builtin` (read-only) plus `linx`/`linx-lite`, while the
+ * personal provider read fails with the very error the production page showed.
+ *
+ * The personal failure must stay visible for personal operations, and the
+ * declared models must still render. They render in the SAME list, search and
+ * type filter as the personal models (spec §9.2), not in a second area.
+ */
+describe('deployment built-in models in the unified catalogue', () => {
+  const PRODUCTION_PROVIDERS = {
+    data: [{
+      id: 'xpod-builtin',
+      name: 'Xpod',
+      status: 'available',
+      builtin: true,
+      readOnly: true,
+      offerings: [],
+      credentials: [],
+      selectedModels: [
+        { id: 'linx', provider: 'xpod-builtin', displayName: 'linx', protocols: ['chatCompletions', 'responses'] },
+        { id: 'linx-lite', provider: 'xpod-builtin', displayName: 'linx-lite', protocols: ['chatCompletions', 'responses'] },
+      ],
+    }],
+  }
+  const PRODUCTION_MODELS = {
+    object: 'list',
+    data: [
+      { id: 'linx', object: 'model', owned_by: 'xpod-builtin', display_name: 'linx', protocols: ['chatCompletions', 'responses'] },
+      { id: 'linx-lite', object: 'model', owned_by: 'xpod-builtin', display_name: 'linx-lite', protocols: ['chatCompletions', 'responses'] },
+    ],
+  }
+
+  function productionClient(options: {
+    personalFails?: boolean
+    clientCredentials?: unknown
+  } = {}): { client: AiConnectionsClient; fetches: string[] } {
+    const fetches: string[] = []
+    const authenticatedFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      fetches.push(new URL(url).pathname)
+      if (url.endsWith('/v1/models')) {
+        return new Response(JSON.stringify(PRODUCTION_MODELS), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        })
+      }
+      // The deployment's own row and the personal failure are independent facts:
+      // the same request carries both, exactly as the production route answers.
+      return new Response(JSON.stringify(PRODUCTION_PROVIDERS), {
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          'X-Xpod-Builtin-Providers': 'xpod-builtin',
+          'Access-Control-Expose-Headers': 'X-Xpod-Builtin-Providers',
+        },
+      })
+    }) as unknown as typeof fetch
+    const real = createAiConnectionsClient({
+      webId: WEB_ID,
+      podBaseUrl: 'https://pod.example',
+      authenticatedFetch,
+      ...(options.clientCredentials ? { clientCredentials: options.clientCredentials as never } : {}),
+    })
+    const client = options.personalFails
+      ? {
+          ...real,
+          // The published 0.1.0 parser's failure: a personal read rejects while
+          // the declared directory is a separate read that still succeeds.
+          listProviders: vi.fn(async () => {
+            throw new Error('AI Connection request failed (HTTP 404)')
+          }),
+          listModels: vi.fn(async () => {
+            throw new Error('AI Connection request failed (HTTP 404)')
+          }),
+        }
+      : real
+    return { client: client as AiConnectionsClient, fetches }
+  }
+
+  it('renders the declared models in the unified list while the personal catalogue fails', async () => {
+    const { client: current } = productionClient({ personalFails: true })
+    render(<AiConnectionsPanel client={current} selectedSection="keys" />)
+
+    const models = await screen.findByRole('region', { name: '可用模型' })
+    expect(await within(models).findByText(/个人模型目录读取失败/)).toBeTruthy()
+    expect(within(models).getByText('linx', { selector: 'span' })).toBeTruthy()
+    expect(within(models).getByText('linx-lite', { selector: 'span' })).toBeTruthy()
+    // The declared provider is the secondary source, not a second area.
+    expect(within(models).getAllByText('Xpod').length).toBeGreaterThan(0)
+    // Read-only: the deployment owns them, so there is no switch, edit or delete.
+    expect(within(models).queryByRole('button', { name: /^(启用|停用|编辑|删除) / })).toBeNull()
+    // The same search box covers them.
+    fireEvent.change(within(models).getByPlaceholderText('搜索模型'), { target: { value: 'linx-lite' } })
+    expect(within(models).getByText('linx-lite', { selector: 'span' })).toBeTruthy()
+    expect(within(models).queryByText('linx', { selector: 'span' })).toBeNull()
+    // There is exactly one model list, not a separate built-in region.
+    expect(screen.queryByRole('region', { name: '部署内置模型' })).toBeNull()
+  })
+
+  it('keeps the declared models when the host has no key-management capability', async () => {
+    const { client: current } = productionClient()
+    render(<AiConnectionsPanel client={current} selectedSection="keys" />)
+
+    const models = await screen.findByRole('region', { name: '可用模型' })
+    expect(within(models).getByText('linx-lite', { selector: 'span' })).toBeTruthy()
+    // The missing capability is a declared absence, not a request failure.
+    const notices = screen.queryAllByText(/当前客户端没有 Account 客户端凭据能力/)
+    expect(notices).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: '新建 Xpod 密钥' })).toBeNull()
+    expect(screen.queryByText(/AI Connection request failed/)).toBeNull()
+  })
+
+  it('renders a failed directory read as a failure, not as an empty deployment', async () => {
+    const { client: base } = productionClient()
+    const failing = {
+      ...base,
+      listBuiltinProviders: vi.fn(async () => {
+        throw new AiConnectionsRequestError({ error: 'pod_read_failed' }, 500)
+      }),
+      // The personal catalogue is fine: the two reads stay independent.
+      listModels: vi.fn(async () => [{ id: 'gpt-5', provider: 'openai' as const }]),
+    } as unknown as AiConnectionsClient
+    render(<AiConnectionsPanel client={failing} selectedSection="keys" />)
+
+    const notice = await screen.findByText(/部署内置模型目录读取失败/)
+    expect(notice.closest('[role="alert"]')).not.toBeNull()
+    // "We could not read it" must never be shown as "there are none".
+    expect(screen.queryByText('当前部署没有内置模型')).toBeNull()
+    expect(screen.queryByText('这个客户端无法读取部署内置模型目录')).toBeNull()
+    // The personal read still ran on its own and is not reported as broken by
+    // this failure; only the directory's own state is an error.
+    expect(vi.mocked(failing.listModels!).mock.calls).toHaveLength(1)
+    // The directory's error is scoped to its own section: the key surface above
+    // it reports no failure, because nothing personal failed.
+    const keysSection = screen.getByRole('region', { name: '当前连接' })
+    expect(keysSection.querySelector('[role="alert"]')).toBeNull()
+    // Once per client: the failing read is not retried by the failure itself.
+    expect(vi.mocked(failing.listBuiltinProviders!).mock.calls).toHaveLength(1)
+  })
+
+  it('separates a successful empty directory from a failed one', async () => {
+    const { client: base } = productionClient()
+    const empty = {
+      ...base,
+      listBuiltinProviders: vi.fn(async () => []),
+    } as unknown as AiConnectionsClient
+    render(<AiConnectionsPanel client={empty} selectedSection="keys" />)
+
+    expect(await screen.findByText('当前部署没有内置模型')).toBeTruthy()
+    expect(screen.queryByText(/部署内置模型目录读取失败/)).toBeNull()
+    expect(screen.queryByText('这个客户端无法读取部署内置模型目录')).toBeNull()
+  })
+
+  it('does not present a client without the directory surface as an empty directory', async () => {
+    const { client: base } = productionClient()
+    const legacy = { ...base, listBuiltinProviders: undefined } as unknown as AiConnectionsClient
+    render(<AiConnectionsPanel client={legacy} selectedSection="keys" />)
+
+    expect(await screen.findByText('这个客户端无法读取部署内置模型目录')).toBeTruthy()
+    // Silence from a client that cannot ask is not an answer that nothing exists.
+    expect(screen.queryByText('当前部署没有内置模型')).toBeNull()
+  })
+
+  it('lists deployment models while the personal catalogue is still unknown', async () => {
+    render(
+      <AiGatewayKeysSection
+        client={client()}
+        builtinDirectory={{
+          status: 'ready',
+          providers: [{
+            id: 'xpod-builtin',
+            name: 'Xpod',
+            status: 'available',
+            models: [{ id: 'linx', provider: 'xpod-builtin', displayName: 'linx' }],
+          }],
+        }}
+      />,
+    )
+    const models = await screen.findByRole('region', { name: '可用模型' })
+    // The personal catalogue has not loaded (the prop is absent): its unknown
+    // state must not replace a directory the caller already read.
+    expect(within(models).getByText('linx', { selector: 'span' })).toBeTruthy()
+    expect(screen.queryByText('Xpod 模型目录尚未就绪')).toBeNull()
+  })
+
+  it('keeps a declared but not-ready deployment model listed as unavailable', async () => {
+    const current = {
+      ...client(),
+      listBuiltinProviders: vi.fn(async () => [{
+        id: 'xpod-builtin',
+        name: 'Xpod',
+        status: 'attention' as const,
+        models: [
+          { id: 'linx', provider: 'xpod-builtin', displayName: 'linx' },
+          { id: 'linx-lite', provider: 'xpod-builtin', displayName: 'linx-lite' },
+        ],
+      }]),
+      listModels: vi.fn(async () => [
+        { id: 'personal-model', provider: 'openai' as const, displayName: 'Personal' },
+      ]),
+      listGatewayModels: vi.fn(async () => [
+        { id: 'personal-model', provider: 'openai' as const, displayName: 'Personal' },
+      ]),
+    } as unknown as AiConnectionsClient
+    render(<AiConnectionsPanel client={current} selectedSection="keys" />)
+
+    const models = await screen.findByRole('region', { name: '可用模型' })
+    // The personal row and the declared rows are one list.
+    expect(within(models).getByText('Personal')).toBeTruthy()
+    expect(within(models).getByText('linx', { selector: 'span' })).toBeTruthy()
+    // Declared, but the deployment says it is not ready: listed honestly, never
+    // offered as available (`V06`).
+    expect(within(models).getAllByText('已失效')).toHaveLength(2)
+    expect(within(models).queryByRole('button', { name: '启用 linx' })).toBeNull()
+  })
+
+  it('folds the same deployed model from both endpoints into one read-only row', async () => {
+    const toggle = vi.fn()
+    render(
+      <AiGatewayKeysSection
+        client={client()}
+        gatewayModels={[
+          { id: 'linx-lite', provider: 'xpod-builtin' },
+          { id: 'private-chat', provider: 'openai' },
+        ]}
+        modelSelection={{ isSelected: () => true, toggle }}
+        builtinDirectory={{
+          status: 'ready',
+          providers: [{
+            id: 'xpod-builtin',
+            name: 'Xpod',
+            status: 'available',
+            models: [{ id: 'linx-lite', provider: 'xpod-builtin', displayName: 'linx-lite' }],
+          }],
+        }}
+      />,
+    )
+
+    const models = await screen.findByRole('region', { name: '可用模型' })
+    expect(within(models).getAllByText('linx-lite', { selector: 'span' })).toHaveLength(1)
+    expect(within(models).queryByRole('button', { name: '停用 linx-lite' })).toBeNull()
+    fireEvent.click(within(models).getByRole('button', { name: '停用 private-chat' }))
+    expect(toggle).toHaveBeenCalledWith(expect.objectContaining({ id: 'private-chat' }))
+  })
+
+  it('still reports a genuine personal key failure when the capability exists', async () => {
+    const { client: base } = productionClient({
+      clientCredentials: { list: vi.fn(), create: vi.fn(), revoke: vi.fn() },
+    })
+    const current = {
+      ...base,
+      listGatewayKeys: vi.fn(async () => {
+        // The real client throws the classified request error; the page must
+        // render its sentence and must not call it an unsupported surface.
+        throw new AiConnectionsRequestError({ error: 'service_access_missing' }, 403)
+      }),
+    } as unknown as AiConnectionsClient
+    render(<AiConnectionsPanel client={current} selectedSection="keys" />)
+
+    expect(await screen.findByText(/Xpod 尚未获准访问这个 Pod/)).toBeTruthy()
+    expect(screen.queryByText(/当前客户端没有 Account 客户端凭据能力/)).toBeNull()
+    // The declared models are unaffected by the personal key failure.
+    const models = await screen.findByRole('region', { name: '可用模型' })
+    expect(within(models).getByText('linx-lite', { selector: 'span' })).toBeTruthy()
   })
 })

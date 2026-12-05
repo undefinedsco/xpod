@@ -1,7 +1,9 @@
+import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getLoggerFor } from 'global-logger-factory';
 import type { Authenticator, AuthResult } from '../auth/Authenticator';
 import type { AuthContext } from '../auth/AuthContext';
+import { withExecutionHostAuthority } from '../auth/ExecutionHostAuthority';
 
 /**
  * Extended request with auth context
@@ -12,6 +14,8 @@ export interface AuthenticatedRequest extends IncomingMessage {
 
 export interface AuthMiddlewareOptions {
   authenticator: Authenticator;
+  /** Only set by the local deployment composition. */
+  executionHost?: { proxySecret?: string };
   /**
    * Paths that do not require authentication
    */
@@ -25,10 +29,12 @@ export class AuthMiddleware {
   private readonly logger = getLoggerFor(this);
   private readonly authenticator: Authenticator;
   private readonly publicPaths: Set<string>;
+  private readonly executionHost?: AuthMiddlewareOptions['executionHost'];
 
   public constructor(options: AuthMiddlewareOptions) {
     this.authenticator = options.authenticator;
     this.publicPaths = new Set(options.publicPaths ?? []);
+    this.executionHost = options.executionHost;
   }
 
   /**
@@ -66,7 +72,36 @@ export class AuthMiddleware {
     }
 
     // Attach auth context to request
-    request.auth = result.context;
+    const requestedPodUrl = request.headers['x-xpod-pod-url'];
+    if (Array.isArray(requestedPodUrl)) {
+      response.statusCode = 400;
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({ error: 'invalid_request', message: 'Provide exactly one X-Xpod-Pod-Url' }));
+      return false;
+    }
+    if (requestedPodUrl !== undefined) {
+      try {
+        normalizeVerifiedPodRoot(requestedPodUrl);
+      } catch {
+        response.statusCode = 400;
+        response.setHeader('Content-Type', 'application/json');
+        response.end(JSON.stringify({ error: 'invalid_request', message: 'Invalid X-Xpod-Pod-Url' }));
+        return false;
+      }
+    }
+    if (requestedPodUrl !== undefined && result.context?.type === 'solid'
+      && (result.context.viaGatewayApiKey || result.context.internalInvocation)
+      && !result.context.authorizedPodUrl) {
+      // The existing browser fetch reacquires an invocation on 401 using its Solid session.
+      this.sendUnauthorized(response, 'A Pod-bound invocation is required');
+      return false;
+    }
+    const auth = result.context?.type === 'solid' && requestedPodUrl !== undefined
+      ? { ...result.context, requestedPodUrl }
+      : result.context;
+    request.auth = this.executionHost
+      ? withExecutionHostAuthority(auth, request, this.executionHost.proxySecret)
+      : auth;
     return true;
   }
 

@@ -11,8 +11,17 @@ import { OpenAuthMiddleware } from './middleware/OpenAuthMiddleware';
 import type { AccountRoleRepository } from '../identity/drizzle/AccountRoleRepository';
 import type { RuntimeHost } from '../runtime/host/types';
 import { EmbeddedInngestService, type EmbeddedInngestRuntimeConfig } from './runs/EmbeddedInngestService';
-import { resolveLocalSetupPath, resolveLocalSetupProviderId, upsertLocalProvisionState } from '../provision/LocalProvisionState';
-import { cloudApiEndpointFromIssuer, DEFAULT_LOCAL_OIDC_ISSUER } from '../runtime/oidc-issuer';
+import { autoProvisionFirstRunLocal } from '../provision/first-run-registration';
+import path from 'node:path';
+import { createReviewedAcpInstallation, nativeAcpRuntimeRoot, type ReviewedAcpInstallationOptions } from './runs/createReviewedAcpInstallation';
+import { openManagedRunPodAuthority } from './runs/ManagedRunPodBindings';
+import { createRunDevicePairingReconciler, registeredRunDeviceOrigin } from './runs/RunDevicePairing';
+import { localPiStorageRoot } from './runs/createInstalledLocalPiExecution';
+import { loadApprovedNativeAcpReview } from './runs/ApprovedNativeAcpReview';
+import { createTaskCredentialSource } from './tasks/TaskCredentialStore';
+import type { TaskEventReference } from './tasks/LocalTaskEventStore';
+import type { StoreContext } from './chatkit/store';
+import type { RunProjectionScope } from './runs/RunProjectionOutbox';
 
 export interface StartApiServiceOptions {
   config?: ApiContainerConfig;
@@ -20,6 +29,8 @@ export interface StartApiServiceOptions {
   authContext?: AuthContext;
   initializeLogger?: boolean;
   runtimeHost?: RuntimeHost;
+  /** The reviewed local host package supplies executables and the workspace authority. */
+  reviewedAcpInstallation?: Omit<ReviewedAcpInstallationOptions, 'storageRoot'>;
 }
 
 export interface ApiServiceHandle {
@@ -29,25 +40,9 @@ export interface ApiServiceHandle {
   stop: () => Promise<void>;
 }
 
-interface ProvisionNodeResponse {
-  nodeId?: unknown;
-  nodeToken?: unknown;
-  serviceToken?: unknown;
-  provisionCode?: unknown;
-  publicUrl?: unknown;
-  spDomain?: unknown;
-  tunnelToken?: unknown;
-  tunnelProvider?: unknown;
-  tunnelEndpoint?: unknown;
-}
-
-const OFFICIAL_CLOUD_API_ORIGIN = 'https://api.undefineds.co';
 /** One source of truth for the Cloud identity: the local edition's default issuer. */
-export const OFFICIAL_CLOUD_IDENTITY_ORIGIN = new URL(DEFAULT_LOCAL_OIDC_ISSUER).origin;
-
-function ensureTrailingSlash(url: string): string {
-  return url.endsWith('/') ? url : `${url}/`;
-}
+export { autoProvisionFirstRunLocal } from '../provision/first-run-registration';
+export { OFFICIAL_CLOUD_IDENTITY_ORIGIN } from '../runtime/oidc-issuer';
 
 function initApiLogger(): void {
   const loggerFactory = new ConfigurableLoggerFactory(process.env.CSS_LOGGING_LEVEL || 'info', {
@@ -55,294 +50,6 @@ function initApiLogger(): void {
     showLocation: true,
   });
   setGlobalLoggerFactory(loggerFactory);
-}
-
-export async function autoProvisionFirstRunLocal(
-  config: ApiContainerConfig,
-  logger: ReturnType<typeof getLoggerFor>,
-): Promise<ApiContainerConfig> {
-  const runtimeBaseUrl = normalizeUrl(process.env.CSS_BASE_URL ?? resolveApiBaseUrl(config));
-  if (
-    config.edition !== 'local'
-    || !config.oidcIssuer
-    || isSameRuntimeOrigin(config.oidcIssuer, runtimeBaseUrl)
-    || (
-      config.nodeToken
-      && config.serviceToken
-      && !needsProvisionCodeRefresh(config)
-      && !needsManagedTunnelRefresh(config)
-    )
-  ) {
-    return config;
-  }
-
-  const cloudApiEndpoint = config.cloudApiEndpoint ?? cloudApiEndpointFromIssuer(config.oidcIssuer);
-  const nodeId = config.nodeId;
-  const explicitPublicUrl = normalizeUrl(process.env.XPOD_PUBLIC_URL ?? config.publicUrl);
-  const fallbackLocalUrl = normalizeUrl(process.env.CSS_BASE_URL ?? resolveApiBaseUrl(config));
-  if (!nodeId) {
-    return config;
-  }
-
-  const requestBody: Record<string, unknown> = {
-    nodeId,
-    nodeToken: config.nodeToken,
-    serviceToken: config.serviceToken,
-    domainMode: config.spDomain || !explicitPublicUrl ? 'managed' : 'self-managed',
-    spDomain: config.spDomain,
-  };
-  if (explicitPublicUrl) {
-    requestBody.publicUrl = explicitPublicUrl;
-  }
-  const localPort = readPositiveInteger(
-    process.env.XPOD_MAIN_PORT ?? process.env.CSS_PORT ?? process.env.XPOD_PORT ?? process.env.PORT,
-  );
-  if (localPort) {
-    requestBody.localPort = localPort;
-  }
-  const tunnelToken = process.env.CLOUDFLARE_TUNNEL_TOKEN ?? process.env.SAKURA_TUNNEL_TOKEN ?? process.env.SAKURA_TOKEN;
-  if (tunnelToken) {
-    requestBody.tunnelToken = tunnelToken;
-    requestBody.tunnelMode = 'client';
-  }
-
-  try {
-    const endpoint = new URL('/provision/nodes', ensureTrailingSlash(cloudApiEndpoint)).toString();
-    const timeoutMs = readPositiveInteger(process.env.XPOD_LOCAL_AUTO_PROVISION_TIMEOUT_MS) ?? 5_000;
-    const abortController = new AbortController();
-    const timeout = setTimeout(() => abortController.abort(), timeoutMs);
-    const postProvision = (): Promise<Response> => fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(requestBody),
-      signal: abortController.signal,
-    });
-    let response: Response;
-    try {
-      response = await postProvision();
-      if (
-        !response.ok
-        && ('localPort' in requestBody || 'tunnelToken' in requestBody)
-      ) {
-        await response.text().catch(() => '');
-        delete requestBody.localPort;
-        delete requestBody.tunnelToken;
-        delete requestBody.tunnelMode;
-        response = await postProvision();
-      }
-    } finally {
-      clearTimeout(timeout);
-    }
-    if (!response.ok) {
-      const detail = await response.text().catch(() => '');
-      logger.warn(`First-run Local Cloud registration failed: ${detail || `HTTP ${response.status}`}`);
-      return config;
-    }
-
-    const payload = await response.json().catch(() => undefined) as ProvisionNodeResponse | undefined;
-    if (
-      !payload
-      || typeof payload.nodeId !== 'string'
-      || typeof payload.nodeToken !== 'string'
-      || typeof payload.serviceToken !== 'string'
-      || typeof payload.provisionCode !== 'string'
-    ) {
-      logger.warn('First-run Local Cloud registration returned an incomplete response.');
-      return config;
-    }
-
-    const nodeIdIssued = payload.nodeId;
-    const nodeTokenIssued = payload.nodeToken;
-    const serviceTokenIssued = payload.serviceToken;
-    const provisionCodeIssued = payload.provisionCode;
-    const requiresManagedRoute = requestBody.domainMode === 'managed' || typeof payload.spDomain === 'string';
-    if (requiresManagedRoute && !hasManagedRouteProvisionCode(provisionCodeIssued)) {
-      logger.warn('First-run Local Cloud registration returned a provision code without usable managed-route credentials.');
-      return config;
-    }
-    const cloudIdentityUrl = resolveCloudIdentityUrl(config);
-    const tunnelProvider = typeof payload.tunnelProvider === 'string' ? payload.tunnelProvider : undefined;
-    const tunnelToken = typeof payload.tunnelToken === 'string' ? payload.tunnelToken : undefined;
-    const tunnelEndpoint = typeof payload.tunnelEndpoint === 'string' ? payload.tunnelEndpoint : undefined;
-    const cloudflareTunnelToken = tunnelProvider === 'cloudflare' && tunnelToken
-      ? tunnelToken
-      : config.cloudflareTunnelToken;
-    const managedTunnelProfile = tunnelProvider === 'cloudflare' && tunnelToken
-      ? {
-        id: 'cloud-managed',
-        provider: 'cloudflare' as const,
-        label: 'Xpod Cloud Tunnel',
-        publicUrl: tunnelEndpoint,
-        credentialConfigured: true,
-      }
-      : config.activeTunnelProfile;
-    const nextConfig: ApiContainerConfig = {
-      ...config,
-      cloudApiEndpoint,
-      nodeId: nodeIdIssued,
-      nodeToken: nodeTokenIssued,
-      serviceToken: serviceTokenIssued,
-      provisionCode: provisionCodeIssued,
-      publicUrl: typeof payload.publicUrl === 'string' ? payload.publicUrl : explicitPublicUrl ?? fallbackLocalUrl,
-      spDomain: typeof payload.spDomain === 'string' ? payload.spDomain : config.spDomain,
-      cloudflareTunnelToken,
-      activeTunnelProfile: managedTunnelProfile,
-      tunnelProvider: managedTunnelProfile?.provider ?? config.tunnelProvider,
-      oidcIssuer: config.oidcIssuer ?? cloudIdentityUrl,
-      localSetupPath: config.localSetupPath ?? resolveLocalSetupPath(process.env.XPOD_LOCAL_SETUP_PATH),
-      localSetupProviderId: config.localSetupProviderId ?? resolveLocalSetupProviderId(process.env.XPOD_PROVIDER_ID),
-    };
-
-    process.env.XPOD_NODE_ID = nodeIdIssued;
-    process.env.XPOD_NODE_TOKEN = nodeTokenIssued;
-    process.env.XPOD_SERVICE_TOKEN = serviceTokenIssued;
-    process.env.XPOD_PROVISION_CODE = provisionCodeIssued;
-    if (nextConfig.spDomain) {
-      process.env.XPOD_SP_DOMAIN = nextConfig.spDomain;
-    }
-    if (nextConfig.oidcIssuer) {
-      process.env.XPOD_PROVISION_URL = `${nextConfig.oidcIssuer.replace(/\/+$/u, '')}/.account/create-pod/?provisionCode=${encodeURIComponent(provisionCodeIssued)}`;
-    }
-
-    upsertLocalProvisionState(nextConfig.localSetupPath!, nextConfig.localSetupProviderId!, {
-      nodeId: nodeIdIssued,
-      nodeToken: nodeTokenIssued,
-      serviceToken: serviceTokenIssued,
-      provisionCode: provisionCodeIssued,
-      publicUrl: nextConfig.publicUrl,
-      spDomain: nextConfig.spDomain,
-      tunnelToken,
-      tunnelProvider,
-      tunnelEndpoint,
-      cloudUrl: nextConfig.cloudApiEndpoint,
-      cloudBaseUrl: nextConfig.oidcIssuer,
-    });
-
-    logger.info(`First-run Local Cloud registration completed for ${nodeIdIssued}`);
-    return nextConfig;
-  } catch (error) {
-    logger.warn(`First-run Local Cloud registration failed: ${error}`);
-    return config;
-  }
-}
-
-function isSameRuntimeOrigin(issuer: string, runtimeBaseUrl: string | undefined): boolean {
-  if (!runtimeBaseUrl) {
-    return false;
-  }
-
-  try {
-    const issuerUrl = new URL(issuer);
-    const runtimeUrl = new URL(runtimeBaseUrl);
-    const sameHost = issuerUrl.hostname === runtimeUrl.hostname
-      || (isLoopbackHost(issuerUrl.hostname) && isLoopbackHost(runtimeUrl.hostname));
-    return issuerUrl.protocol === runtimeUrl.protocol
-      && issuerUrl.port === runtimeUrl.port
-      && sameHost;
-  } catch {
-    return false;
-  }
-}
-
-function isLoopbackHost(hostname: string): boolean {
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
-}
-
-function hasManagedRouteProvisionCode(code: string): boolean {
-  const dotIndex = code.indexOf('.');
-  if (dotIndex <= 0) {
-    return false;
-  }
-
-  try {
-    const payload = JSON.parse(Buffer.from(code.slice(0, dotIndex), 'base64url').toString('utf8')) as {
-      nodeId?: unknown;
-      routeAccessToken?: unknown;
-      routeAccessTokenExp?: unknown;
-      signalApiUrl?: unknown;
-    };
-    return typeof payload.nodeId === 'string'
-      && typeof payload.signalApiUrl === 'string'
-      && typeof payload.routeAccessToken === 'string'
-      && typeof payload.routeAccessTokenExp === 'number'
-      && payload.routeAccessTokenExp > Math.floor(Date.now() / 1000);
-  } catch {
-    return false;
-  }
-}
-
-function needsProvisionCodeRefresh(config: ApiContainerConfig): boolean {
-  if (!config.provisionCode) {
-    return true;
-  }
-  if (config.spDomain) {
-    return !hasManagedRouteProvisionCode(config.provisionCode);
-  }
-  return !hasFreshProvisionCode(config.provisionCode);
-}
-
-function hasFreshProvisionCode(code: string): boolean {
-  const dotIndex = code.indexOf('.');
-  if (dotIndex <= 0) {
-    return true;
-  }
-
-  try {
-    const payload = JSON.parse(Buffer.from(code.slice(0, dotIndex), 'base64url').toString('utf8')) as {
-      exp?: unknown;
-    };
-    return typeof payload.exp === 'number'
-      && payload.exp > Math.floor(Date.now() / 1000);
-  } catch {
-    return false;
-  }
-}
-
-function needsManagedTunnelRefresh(config: ApiContainerConfig): boolean {
-  return Boolean(
-    config.spDomain
-    && config.publicUrl
-    && !config.cloudflareTunnelToken
-    && process.env.XPOD_TUNNEL_PROVIDER !== 'none',
-  );
-}
-
-function resolveCloudIdentityUrl(config: ApiContainerConfig): string | undefined {
-  if (config.oidcIssuer) {
-    return config.oidcIssuer;
-  }
-
-  try {
-    const endpoint = new URL(config.cloudApiEndpoint ?? OFFICIAL_CLOUD_API_ORIGIN);
-    const official = new URL(OFFICIAL_CLOUD_API_ORIGIN);
-    return endpoint.hostname === official.hostname ? OFFICIAL_CLOUD_IDENTITY_ORIGIN : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function readPositiveInteger(value: string | undefined): number | undefined {
-  if (!value) {
-    return undefined;
-  }
-
-  const parsed = Number.parseInt(value, 10);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
-}
-
-function normalizeUrl(value: string | undefined): string | undefined {
-  if (!value?.trim()) {
-    return undefined;
-  }
-
-  try {
-    return new URL(value.trim()).toString().replace(/\/+$/u, '') + '/';
-  } catch {
-    return value.trim();
-  }
 }
 
 /**
@@ -632,8 +339,50 @@ export async function startApiService(options: StartApiServiceOptions = {}): Pro
   }
 
   let server: ApiContainerCradle['apiServer'];
+  let localAcpInstallation: ApiContainerConfig['localAcpInstallation'];
+  // A caller-provided authority is already verified by that caller and stays theirs,
+  // so this process only closes what it opened itself.
+  let managedRunPodAuthority: ApiContainerConfig['managedRunPodAuthority'];
+  let ownsAuthority = false;
+  const closeAuthority = async () => {
+    const authority = ownsAuthority ? managedRunPodAuthority : undefined;
+    managedRunPodAuthority = undefined;
+    ownsAuthority = false;
+    await authority?.close();
+  };
   let backgroundServicesStarted = false;
   try {
+    // A Pi-only mini needs the confirmed Cloud ownership authority and its single
+    // writer lease for the whole service lifetime, with or without a reviewed ACP
+    // installation. Releasing it before serving let a second process take the same
+    // device's authority while this API was still running.
+    managedRunPodAuthority = container.resolve('config', { allowUnregistered: true })?.managedRunPodAuthority;
+    if (!managedRunPodAuthority) {
+      managedRunPodAuthority = await createManagedRunPodAuthority(container).catch(() => {
+        logger.warn('Managed native Run authority could not be opened');
+        return undefined;
+      });
+      ownsAuthority = managedRunPodAuthority !== undefined;
+    }
+    try {
+      localAcpInstallation = await createConfiguredNativeAcp(container, options.reviewedAcpInstallation,
+        managedRunPodAuthority?.resolveKnown);
+    } catch {
+      logger.warn('The reviewed native ACP installation could not be opened');
+    }
+    // A mini that runs Pi without a reviewed ACP installation still needs the
+    // confirmed Cloud binding authority and its writer lease for the whole
+    // service lifetime. Releasing it here let a second process take the same
+    // device's authority while this API was still serving. An ACP failure must
+    // not take Pi's already verified managed ownership away either.
+    if (localAcpInstallation || managedRunPodAuthority) {
+      config = {
+        ...container.resolve('config'),
+        ...(localAcpInstallation ? { localAcpInstallation } : {}),
+        managedRunPodAuthority,
+      };
+      container.register({ config: asValue(config) });
+    }
     registerRoutes(container);
     server = container.resolve('apiServer');
     await container.resolve('rdfEngine', { allowUnregistered: true })?.open?.();
@@ -643,12 +392,43 @@ export async function startApiService(options: StartApiServiceOptions = {}): Pro
     await startBackgroundServices(container, logger);
     backgroundServicesStarted = true;
     await server.start();
+    const pi = container.resolve('installedLocalRunExecution');
+    const acp = container.resolve('installedAcpDevices');
+    const { nodeId, nodeToken, cloudApiEndpoint, publicUrl } = config;
+    // The already configured managed node reconciles its own authenticated Cloud
+    // pairings even when Pi is its only executor. The receiving installation must
+    // approve each pending owner/Pod/device scope itself; Cloud only records it.
+    const approvers = [
+      ...(acp ? [(scope: RunProjectionScope, signal: AbortSignal) => acp.approvesRemotePairing(scope, signal)] : []),
+      ...(pi?.approvesRemotePairing ? [pi.approvesRemotePairing] : []),
+    ];
+    const verifyPairing = approvers.length
+      ? async (scope: RunProjectionScope, signal: AbortSignal) => {
+        for (const approve of approvers) if (await approve(scope, signal)) return true;
+        return false;
+      }
+      : undefined;
+    const reconcilePairings = verifyPairing && nodeId && nodeToken && cloudApiEndpoint && publicUrl
+      ? createRunDevicePairingReconciler({ deviceId: nodeId, nodeToken, cloudApiEndpoint, publicUrl },
+        verifyPairing, fetch, managedRunPodAuthority?.update)
+      : undefined;
+    // One pairing poll per installation: ACP owns it when it is installed,
+    // otherwise the Pi executor does. Both read the same confirmed authority.
+    const replayEvent = (eventName: string, reference: TaskEventReference, context: StoreContext) =>
+      container.resolve('inngestTaskScheduler').materializeEventTasks({ eventName, reference, context });
+    pi?.start?.(acp ? undefined : reconcilePairings, replayEvent);
+    acp?.start(replayEvent, reconcilePairings);
   } catch (error) {
     if (backgroundServicesStarted) {
       await stopBackgroundServices(container);
     }
     await stopApiRuntimeServices(container);
-    await embeddedInngest.service.stop().catch(() => undefined);
+    try {
+      await localAcpInstallation?.close?.();
+    } catch {
+      logger.warn('The native ACP installation could not be closed after startup failed');
+    }
+    try { await closeAuthority(); } finally { await embeddedInngest.service.stop().catch(() => undefined); }
     throw error;
   }
   logger.info(`API Service active on ${config.socketPath ? `unix://${config.socketPath}` : `${config.host}:${config.port}`}`);
@@ -660,9 +440,50 @@ export async function startApiService(options: StartApiServiceOptions = {}): Pro
     stop: async(): Promise<void> => {
       logger.info('Stopping API Service...');
       await stopBackgroundServices(container);
-      await server.stop();
-      await stopApiRuntimeServices(container);
-      await embeddedInngest.service.stop();
+      try {
+        await server.stop();
+        await stopApiRuntimeServices(container);
+      } finally {
+        try { await closeAuthority(); } finally { await embeddedInngest.service.stop(); }
+      }
     },
   };
+}
+
+async function createManagedRunPodAuthority(container: AwilixContainer<ApiContainerCradle>) {
+  const config = container.resolve('config');
+  const { nodeId, nodeToken, publicUrl, cloudApiEndpoint, solidRootFilePath } = config;
+  if (config.edition !== 'local' || !nodeId || !nodeToken || !publicUrl || !cloudApiEndpoint ||
+      !solidRootFilePath) return undefined;
+  const origin = registeredRunDeviceOrigin(publicUrl);
+  const root = localPiStorageRoot(config.databaseUrl, solidRootFilePath);
+  if (!origin || !root) return undefined;
+  return openManagedRunPodAuthority({
+    storageRoot: root, deviceId: nodeId, cloudApiEndpoint, origin,
+    local: container.resolve('aiConnectionsPodBaseUrlResolver'),
+  });
+}
+
+async function createConfiguredNativeAcp(
+  container: AwilixContainer<ApiContainerCradle>,
+  reviewed: StartApiServiceOptions['reviewedAcpInstallation'],
+  managedPodResolver?: NonNullable<ApiContainerConfig['managedRunPodAuthority']>['resolveKnown'],
+): Promise<ApiContainerConfig['localAcpInstallation']> {
+  const config = container.resolve('config');
+  if (config.edition !== 'local' || config.localAcpInstallation || !config.nodeId || !config.solidRootFilePath) return undefined;
+  const root = localPiStorageRoot(config.databaseUrl, config.solidRootFilePath);
+  if (!root) return undefined;
+  let review = reviewed;
+  if (!review) {
+    const issuer = config.solidBaseUrl ?? config.publicUrl;
+    const store = container.resolve('taskCredentialStore');
+    if (!store || !issuer) return undefined;
+    review = await loadApprovedNativeAcpReview({
+      storageRoot: root,
+      deviceId: config.nodeId,
+      resolvePod: managedPodResolver ?? container.resolve('aiConnectionsPodBaseUrlResolver'),
+      taskCredentials: createTaskCredentialSource({ store, issuer }),
+    });
+  }
+  return review && createReviewedAcpInstallation({ ...review, storageRoot: nativeAcpRuntimeRoot(root) });
 }

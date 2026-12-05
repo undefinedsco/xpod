@@ -107,39 +107,39 @@ describe('provider page connect entries come from authorizationMethods', () => {
     const subscription = product.offerings.find((offering) => offering.id === 'official-subscription')!
     const declared = authorizationMethodsForOffering(subscription)
     expect(connectActionLabels()).toEqual([...declared.map((method) => method.label), '添加 API Key'])
-    // Only the subscription's true browser OAuth remains a connect action.
+    // The subscription publishes its single browser OAuth entry so the user can
+    // see what is missing, but without an approved registration it cannot start.
+    // Device code and host-session import are not part of the published path.
+    expect(declared.map((method) => method.id)).toEqual(['browser-oauth'])
     expect(screen.getAllByRole('button', { name: '浏览器登录' })).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: '设备码登录' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '已有登录态' })).toBeNull()
 
-    const browser = screen.getByRole('button', { name: '浏览器登录' })
-    expect(browser).toHaveProperty('disabled', true)
-    const browserUnavailable = methodOf(subscription, 'browser-oauth')
-    expect(browser.getAttribute('title')).toBe(browserUnavailable.reason)
-    // The reason lives in the tooltip only: a second line under the row would
-    // push the neighbouring buttons out of line.
-    expect(screen.queryByText(browserUnavailable.reason!)).toBeNull()
+    for (const [name, id] of [['浏览器登录', 'browser-oauth']] as const) {
+      const button = screen.getByRole('button', { name })
+      expect(button).toHaveProperty('disabled', true)
+      const unavailable = methodOf(subscription, id)
+      expect(unavailable.lifecycle).toBe('unavailable')
+      expect(button.getAttribute('title')).toBe(unavailable.reason)
+      expect(unavailable.reason).toContain('应用注册')
+      // The reason lives in the tooltip only: a second line under the row would
+      // push the neighbouring buttons out of line.
+      expect(screen.queryByText(unavailable.reason!)).toBeNull()
+    }
     expect(screen.getByTestId('provider-connect-actions').querySelectorAll('ul')).toHaveLength(0)
 
-    // A method this deployment can run stays actionable beside the disabled one.
+    // Only the ordinary API-key path stays actionable beside the disabled ones.
     expect(screen.getByRole('link', { name: '打开工作台' })).toBeTruthy()
-    expect(screen.getByRole('button', { name: '设备码登录' })).toHaveProperty('disabled', false)
-
-    const local = screen.getByRole('button', { name: '已有登录态' })
-    expect(local).toHaveProperty('disabled', true)
-    const localUnavailable = methodOf(subscription, 'local-session-import')
-    expect(local.getAttribute('title')).toBe(localUnavailable.reason)
-    expect(screen.queryByText(localUnavailable.reason!)).toBeNull()
   })
 
-  it('starts the declared OpenAI OAuth action instead of opening its API console', () => {
+  it('does not start an OpenAI OAuth action the build cannot admit', () => {
     const product = serverProduct('openai', 'local')
     const onBeginOffering = vi.fn()
     renderProviderPage(product, onBeginOffering)
-    fireEvent.click(screen.getByRole('button', { name: '浏览器登录' }))
-    expect(onBeginOffering).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'official-subscription' }),
-      'authorizationCodeOAuth',
-      expect.objectContaining({ id: 'browser-oauth' }),
-    )
+    const browser = screen.getByRole('button', { name: '浏览器登录' })
+    expect(browser).toHaveProperty('disabled', true)
+    fireEvent.click(browser)
+    expect(onBeginOffering).not.toHaveBeenCalled()
     expect(screen.queryByText('请在控制台创建 API Key，再返回此处填写；无需等待网页授权。')).toBeNull()
   })
 
@@ -171,14 +171,16 @@ describe('provider page connect entries come from authorizationMethods', () => {
   it('shows subscription authorization with separate workbench navigation on a local deployment', () => {
     renderProviderPage(serverProduct('openai', 'local'))
 
+    // Only the browser authorization-code entry ships for this offering.
     expect(connectActionLabels()).toEqual([
       '浏览器登录',
-      '设备码登录',
-      '已有登录态',
       '添加 API Key',
     ])
-    expect(screen.getByRole('button', { name: '设备码登录' })).toHaveProperty('disabled', false)
-    expect(screen.getByRole('button', { name: '已有登录态' })).toHaveProperty('disabled', false)
+    // Local deployment alone does not admit the OpenAI plan: the declaration
+    // also requires an approved registration and a granted inference scope.
+    expect(screen.getByRole('button', { name: '浏览器登录' })).toHaveProperty('disabled', true)
+    expect(screen.queryByRole('button', { name: '设备码登录' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '已有登录态' })).toBeNull()
   })
 
   it('keeps console navigation in the header beside a real subscription authorization split', () => {
@@ -244,6 +246,7 @@ describe('provider page connect entries come from authorizationMethods', () => {
     const client = {
       webId: WEB_ID,
       apiBase: 'https://pod.example',
+    podBaseUrl: 'https://pod.example/',
       getServiceAccess: vi.fn(async () => ({ status: 'granted' })),
       listProviders: vi.fn(async () => []),
       listModels: vi.fn(async () => []),

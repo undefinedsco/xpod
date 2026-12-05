@@ -78,6 +78,144 @@ function hostFromSolid(solid: WebExtensionSolidCapability): WebExtensionHost {
   } as WebExtensionHost
 }
 
+it('reads host connections and directs exact actions to the Gateway while the Pod store is active', async () => {
+  const stored = makeCredential({ provider: 'openai', id: 'credentials.ttl#pod-key', offeringId: 'api-platform' })
+  const hosted = makeCredential({
+    provider: 'openai',
+    id: 'selected-host-connection',
+    offeringId: 'official-subscription',
+    authMode: 'oauth',
+    custody: 'execution-host',
+    modelSelectionRef: `urn:xpod:execution-host-connection:${'a'.repeat(64)}`,
+    actions: ['test', 'revoke', 'reauthorize'],
+  })
+  const second = { ...hosted, id: 'second-host-connection', modelSelectionRef: `urn:xpod:execution-host-connection:${'b'.repeat(64)}` }
+  let failSecond = false
+  let failPod = false
+  let failHost = false
+  const upstream = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const target = new URL(String(input))
+    const path = target.pathname
+    if (path === '/api/ai/connections/authorization-methods') {
+      return Response.json({ data: [{
+        provider: 'openai', offeringId: hosted.offeringId,
+        authorizationMethods: [{
+          id: 'browser-oauth', authMode: 'oauth', connectMode: 'authorizationCodeOAuth',
+          lifecycle: 'active', custody: 'execution-host',
+        }],
+      }] })
+    }
+    if (path === '/api/ai/providers' && target.searchParams.get('custody') === 'execution-host') {
+      if (failHost) return Response.json({ error: 'service_access_missing' }, { status: 403 })
+      return Response.json({ data: [catalogProvider('openai', { credentials: [hosted, second] })] })
+    }
+    if (path.endsWith('/credentials/test')) {
+      expect(JSON.parse(String(init?.body))).toEqual({ credentialId: hosted.id })
+      return Response.json({ result: { status: 'ok', checkedAt: '2026-11-28T01:00:00Z', models: [{ id: 'plan-model' }] } })
+    }
+    if (path.endsWith('/models/refresh')) {
+      const body = JSON.parse(String(init?.body))
+      const source = 'openai:/models'
+      if (body.custody === 'execution-host') {
+        expect(body).toEqual({ custody: 'execution-host' })
+        return Response.json({
+          provider: 'openai', credential: hosted.id, source,
+          models: [{
+            id: 'plan-model',
+            modelType: 'chat', capabilities: ['tool_call'],
+            metadata: { sources: (failSecond ? [hosted] : [hosted, second]).map((connection) => ({
+              credential: connection.id, offeringId: connection.offeringId,
+              custody: 'execution-host', source, status: 'available',
+              evidence: {
+                modelType: 'chat', capabilities: connection.id === hosted.id ? ['image', 'tool_call'] : ['tool_call'],
+              },
+            })) },
+          }],
+          ...(failSecond ? { complete: false } : {}),
+        })
+      }
+      if (body.credentialId === stored.id) {
+        expect(body).toMatchObject({ offeringId: stored.offeringId, secret: { apiKey: 'fixture-pod-key' } })
+        return Response.json({ provider: 'openai', credential: stored.id, source, models: [{ id: 'plan-model' }] })
+      }
+      expect(body).toEqual({ credentialId: hosted.id, offeringId: hosted.offeringId })
+      return Response.json({
+        provider: 'openai', credential: hosted.id, models: [{ id: 'plan-model' }],
+        source: 'openai:/models', observedAt: '2026-11-28T01:00:00Z',
+      })
+    }
+    if (path.endsWith(`/credentials/${hosted.id}`) && init?.method === 'DELETE') {
+      return Response.json({ credential: { ...hosted, enabled: false, version: hosted.version + 1 } })
+    }
+    throw new Error(`Unexpected Gateway operation: ${path}`)
+  }) as unknown as typeof fetch
+  const solid = solidCapability({
+    session: { ...solidCapability().session, fetch: upstream },
+  })
+  const host = hostFromSolid(solid)
+  const readCredentialSecret = vi.fn(async () => ({ apiKey: 'fixture-pod-key' }))
+  const deleteProviderCredential = vi.fn(async () => undefined)
+  const listProviders = vi.fn(async () => {
+    if (failPod) throw new Error('fixture storage unavailable')
+    return [catalogProvider('openai', { credentials: [stored], selectedModels: [
+      { id: 'pod-choice', provider: 'openai', credentialId: stored.id, resourceId: 'openai.ttl#pod-choice' },
+    ] })]
+  })
+  const saveModelSelection = vi.fn(async () => undefined)
+  const upsertDiscoveredModels = vi.fn(async () => undefined)
+  host.capabilities.aiConnectionsPodStore = {
+    listProviders, readCredentialSecret, deleteProviderCredential, saveModelSelection, upsertDiscoveredModels,
+  }
+  const operations = createAiConnectionsController(host).client!
+  const filtered = await operations.listProviders()
+  expect(filtered.find((provider) => provider.id === 'openai')?.credentials.map((row) => row.id))
+    .toEqual([stored.id, hosted.id, second.id])
+  failHost = true
+  const withoutHost = (await operations.listProviders()).find(provider => provider.id === 'openai')
+  expect(withoutHost?.credentials.map(row => row.id)).toEqual([stored.id])
+  expect(withoutHost?.selectedModels).toEqual([expect.objectContaining({ id: 'pod-choice', credentialId: stored.id })])
+  failHost = false
+  await operations.listProviders()
+  const binding = {
+    id: hosted.id, provider: 'openai', offeringId: hosted.offeringId, modelSelectionRef: hosted.modelSelectionRef,
+  }
+  expect(listProviders).toHaveBeenCalledWith(expect.arrayContaining([binding]))
+  await operations.saveModelSelection!('openai', [{ id: 'plan-model' }], hosted.id)
+  expect(saveModelSelection).toHaveBeenCalledWith('openai', [{ id: 'plan-model' }], hosted.id, binding)
+  expect(await operations.testProviderCredential('openai', { credentialId: hosted.id }))
+    .toMatchObject({ models: [{ id: 'plan-model' }] })
+  expect(await operations.discoverModels('openai', { credentialId: hosted.id, secret: { apiKey: 'wrong-source' } }))
+    .toMatchObject({ credential: hosted.id, models: [{ id: 'plan-model', credentialId: hosted.id }] })
+  expect(upsertDiscoveredModels).toHaveBeenCalledWith('openai', hosted.id, [
+    expect.objectContaining({ id: 'plan-model', credentialId: hosted.id }),
+  ])
+  expect(await operations.deleteProviderCredential('openai', hosted.id)).toMatchObject({ id: hosted.id, enabled: false })
+  expect(readCredentialSecret).not.toHaveBeenCalled()
+  expect(deleteProviderCredential).not.toHaveBeenCalled()
+
+  expect(await operations.discoverModels('openai')).toMatchObject({
+    complete: true,
+    models: [
+      { id: 'plan-model', offeringId: stored.offeringId },
+      { id: 'plan-model', credentialId: hosted.id, offeringId: hosted.offeringId, capabilities: ['image', 'tool_call'] },
+      { id: 'plan-model', credentialId: second.id, offeringId: second.offeringId, capabilities: ['tool_call'] },
+    ],
+  })
+  failSecond = true
+  expect(await operations.discoverModels('openai')).toMatchObject({
+    complete: false,
+    models: [{ id: 'plan-model', offeringId: stored.offeringId }, { id: 'plan-model', credentialId: hosted.id }],
+  })
+  failSecond = false
+  failPod = true
+  expect((await operations.listProviders()).find((provider) => provider.id === 'openai')
+    ?.credentials.map((row) => row.id)).toEqual([hosted.id, second.id])
+  expect(await operations.discoverModels('openai')).toMatchObject({
+    complete: false,
+    models: [{ id: 'plan-model', credentialId: hosted.id }, { id: 'plan-model', credentialId: second.id }],
+  })
+})
+
 function deferred<T>() {
   let resolve!: (value: T) => void
   let reject!: (reason?: unknown) => void
@@ -238,127 +376,121 @@ describe('AI Connection controller host.solid integration', () => {
     expect(mockCalls(solid.session.fetch).some(([url]) => String(url).endsWith('/connect/begin'))).toBe(false)
   })
 
-  it('creates CSS credentials before registering the exact wrapper at the current Pod gateway', async () => {
+  it('issues Xpod keys only through the Account capability, with no Pod write', async () => {
     const solid = solidCapability()
     const host = hostFromSolid(solid)
-    const issued = { apiKey: 'sk-Y2xpZW50OnNlY3JldA==', resource: 'https://id.example/.account/credentials/one/' }
+    const issued = {
+      apiKey: 'sk-Y2xpZW50OnNlY3JldA==',
+      clientId: 'client',
+      resource: 'https://id.example/.account/credentials/one/',
+    }
     host.capabilities.aiClientCredentials = {
       create: vi.fn(async () => issued), list: vi.fn(async () => []), revoke: vi.fn(async () => undefined),
     }
-    const record = { id: 'key-1', owner: WEB_ID, scopes: [], createdAt: '2026-09-10T00:00:00Z', kind: 'client-credentials', credentialResource: issued.resource }
-    solid.session.fetch = vi.fn(async () => Response.json({ key: issued.apiKey, record }))
     const controller = createAiConnectionsController(host)
+
     const created = await controller.client!.createGatewayKey({ name: 'Work' })
+
     expect(host.capabilities.aiClientCredentials.create).toHaveBeenCalledWith({ name: 'Work', webId: WEB_ID })
-    expect(solid.session.fetch).toHaveBeenCalledWith('https://pod.example/api/ai/gateway/keys', expect.objectContaining({
-      body: JSON.stringify({ name: 'Work', apiKey: issued.apiKey, credentialResource: issued.resource }),
-    }))
-    expect(created.record.kind).toBe('client-credentials')
     expect(created.plaintext).toBe(issued.apiKey)
+    expect(created.record).toMatchObject({
+      id: 'client',
+      kind: 'client-credentials',
+      clientCredentialId: 'client',
+      credentialResource: issued.resource,
+      owner: WEB_ID,
+    })
+    // Account credentials are the only key store: the product has no Pod route
+    // to register the wrapper against, so nothing is written to the Pod.
+    expect(solid.session.fetch).not.toHaveBeenCalled()
   })
 
-  it('revokes newly issued CSS credentials when registration fails', async () => {
+  it('surfaces an Account issuance failure without trying a Pod registration', async () => {
     const solid = solidCapability()
-    solid.session.fetch = vi.fn(async () => Response.json({ error: 'save_failed' }, { status: 500 }))
     const host = hostFromSolid(solid)
-    const issued = { apiKey: 'sk-Y2xpZW50OnNlY3JldA==', resource: 'https://id.example/.account/credentials/one/' }
+    const revoke = vi.fn(async () => undefined)
     host.capabilities.aiClientCredentials = {
-      create: vi.fn(async () => issued), list: vi.fn(async () => []), revoke: vi.fn(async () => undefined),
+      create: vi.fn(async () => { throw new Error('CSS unavailable') }),
+      list: vi.fn(async () => []),
+      revoke,
     }
     const controller = createAiConnectionsController(host)
-    await expect(controller.client!.createGatewayKey({ name: 'Work' })).rejects.toThrow()
-    // The wrapper is the only place the CSS client id exists; the failed create
-    // must decode it and destroy the orphaned credential by client id.
-    expect(host.capabilities.aiClientCredentials.revoke).toHaveBeenCalledWith({
-      clientId: 'client', resource: issued.resource, webId: WEB_ID,
-    })
+
+    await expect(controller.client!.createGatewayKey({ name: 'Work' })).rejects.toThrow('CSS unavailable')
+    expect(revoke).not.toHaveBeenCalled()
+    expect(solid.session.fetch).not.toHaveBeenCalled()
   })
 
-  it('keeps the Pod record when CSS credential revocation fails', async () => {
+  it('revokes the exact Account credential and surfaces a revocation failure', async () => {
     const solid = solidCapability()
-    const record = {
-      id: 'key-1', owner: WEB_ID, scopes: [], createdAt: '2026-09-10T00:00:00Z',
-      kind: 'client-credentials', credentialResource: 'https://id.example/.account/credentials/one/',
-      clientCredentialId: 'client',
-    }
-    solid.session.fetch = vi.fn(async () => Response.json({ data: [record] }))
     const host = hostFromSolid(solid)
     const revoke = vi.fn(async () => { throw new Error('CSS unavailable') })
     host.capabilities.aiClientCredentials = {
-      create: vi.fn(), list: vi.fn(async () => [{
-        clientId: 'client', label: 'client', resource: 'https://id.example/.account/credentials/one/',
-      }]), revoke,
+      create: vi.fn(),
+      list: vi.fn(async () => [{
+        clientId: 'client', label: 'client', resource: 'https://id.example/.account/credentials/one/', webId: WEB_ID,
+      }]),
+      revoke,
     }
     const controller = createAiConnectionsController(host)
-    await expect(controller.client!.deleteGatewayKey('key-1')).rejects.toThrow('CSS unavailable')
+
+    await expect(controller.client!.deleteGatewayKey('client')).rejects.toThrow('CSS unavailable')
     expect(host.capabilities.aiClientCredentials.list).toHaveBeenCalledTimes(1)
     expect(revoke).toHaveBeenCalledWith({
       clientId: 'client', resource: 'https://id.example/.account/credentials/one/', webId: WEB_ID,
     })
-    expect(mockCalls(solid.session.fetch).some(([, init]) => init?.method === 'DELETE')).toBe(false)
+    expect(solid.session.fetch).not.toHaveBeenCalled()
   })
 
-  it('retries Pod cleanup after account revocation succeeds but Pod deletion fails', async () => {
+  it('retries revocation until the Account confirms it, without touching the Pod', async () => {
     const solid = solidCapability()
-    const record = {
-      id: 'key-1', owner: WEB_ID, scopes: [], createdAt: '2026-09-10T00:00:00Z',
-      kind: 'client-credentials', credentialResource: 'https://id.example/.account/credentials/one/',
-      clientCredentialId: 'client',
-    }
-    let deletions = 0
-    solid.session.fetch = vi.fn(async (url, init) => {
-      if (init?.method === 'DELETE') {
-        deletions += 1
-        return deletions === 1 ? Response.json({ error: 'Pod unavailable' }, { status: 500 }) : new Response(null, { status: 204 })
-      }
-      return Response.json({ data: [record] })
-    })
     const host = hostFromSolid(solid)
+    const revoke = vi.fn()
+      .mockRejectedValueOnce(new Error('temporary Account failure'))
+      .mockResolvedValue(undefined)
     host.capabilities.aiClientCredentials = {
       create: vi.fn(),
       list: vi.fn(async () => [{
-        clientId: 'client', label: 'client', resource: 'https://id.example/.account/credentials/one/',
+        clientId: 'client', label: 'client', resource: 'https://id.example/.account/credentials/one/', webId: WEB_ID,
       }]),
-      revoke: vi.fn(async () => undefined),
+      revoke,
     }
     const controller = createAiConnectionsController(host)
-    await expect(controller.client!.deleteGatewayKey('key-1')).rejects.toThrow()
-    await expect(controller.client!.deleteGatewayKey('key-1')).resolves.toBeUndefined()
-    expect(deletions).toBe(2)
-    expect(host.capabilities.aiClientCredentials.revoke).toHaveBeenCalledTimes(2)
+
+    await expect(controller.client!.deleteGatewayKey('client')).rejects.toThrow('temporary Account failure')
+    await expect(controller.client!.deleteGatewayKey('client')).resolves.toBeUndefined()
+    expect(revoke).toHaveBeenCalledTimes(2)
     expect(host.capabilities.aiClientCredentials.revoke).toHaveBeenLastCalledWith({
       clientId: 'client', resource: 'https://id.example/.account/credentials/one/', webId: WEB_ID,
     })
+    expect(solid.session.fetch).not.toHaveBeenCalled()
   })
 
-  it('keeps the Pod record when the account no longer lists the credential', async () => {
+  it('refuses to revoke a credential the Account no longer lists', async () => {
     const solid = solidCapability()
-    const record = {
-      id: 'key-1', owner: WEB_ID, scopes: [], createdAt: '2026-09-10T00:00:00Z',
-      kind: 'client-credentials', credentialResource: 'https://id.example/.account/credentials/one/',
-      clientCredentialId: 'client',
-    }
-    solid.session.fetch = vi.fn(async () => Response.json({ data: [record] }))
     const host = hostFromSolid(solid)
     const revoke = vi.fn(async () => undefined)
     host.capabilities.aiClientCredentials = {
       create: vi.fn(), list: vi.fn(async () => []), revoke,
     }
     const controller = createAiConnectionsController(host)
-    await expect(controller.client!.deleteGatewayKey('key-1'))
-      .rejects.toThrow('账号服务中已找不到该客户端凭据，请刷新后重试。')
+
+    // The contract carries the fact as a code; the applet renders the sentence.
+    const failure = await controller.client!.deleteGatewayKey('client').catch((cause) => cause)
+    expect(failure).toMatchObject({ code: 'account_client_credential_not_found' })
+    expect(normalizeAiConnectionsThrownError(failure)).toBe('账号服务中已找不到该客户端凭据，请刷新后重试。')
     expect(revoke).not.toHaveBeenCalled()
-    expect(mockCalls(solid.session.fetch).some(([, init]) => init?.method === 'DELETE')).toBe(false)
+    expect(solid.session.fetch).not.toHaveBeenCalled()
   })
 
   it('keeps the real catalog and reloads the saved OAuth account after browser login', async () => {
     const product: AiProviderSummary = catalogProvider('openai', {
       status: 'available',
       offerings: [catalogOffering('openai', 'official-subscription', { patch: {
+        // The published OSS path is browser authorization-code OAuth. A test that
+        // wants it active says so itself; the catalog ships it unavailable.
         authorizationMethods: [
           { id: 'browser-oauth', authMode: 'oauth', connectMode: 'authorizationCodeOAuth', label: '浏览器登录', lifecycle: 'active' },
-          { id: 'device-code', authMode: 'deviceCode', connectMode: 'deviceCodeOAuth', label: '设备码登录', lifecycle: 'active' },
-          { id: 'local-session-import', authMode: 'local', label: '已有登录态', lifecycle: 'active' },
         ],
       } })],
       credentials: [makeCredential({ id: 'existing', offeringId: 'official-subscription', authMode: 'oauth', health: 'healthy' })],
@@ -401,16 +533,19 @@ describe('AI Connection controller host.solid integration', () => {
     }
     controller.selectProvider('openai')
     render(<AiConnectionsMain controller={controller} />)
-    expect(screen.getByRole('button', { name: '设备码登录' })).toBeTruthy()
-    expect(screen.getByRole('button', { name: '已有登录态' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '浏览器登录' })).toBeTruthy()
+    // Device code and host-session import are not entries the OpenAI subscription
+    // publishes, so the page cannot render them at all.
+    expect(screen.queryByRole('button', { name: '设备码登录' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '已有登录态' })).toBeNull()
     expect(screen.queryByRole('dialog')).toBeNull()
     fireEvent.click(await screen.findByRole('button', { name: '浏览器登录' }))
     expect(await screen.findByRole('dialog', { name: '连接账号' })).toBeTruthy()
     await waitFor(() => expect(saved).toBe(true), { timeout: 3000 })
     await waitFor(() => expect(screen.getByRole('button', { name: '测试连接 Browser account' })).toBeTruthy())
     expect(screen.getByRole('button', { name: '浏览器登录' })).toBeTruthy()
-    expect(screen.getByRole('button', { name: '设备码登录' })).toBeTruthy()
-    expect(screen.getByRole('button', { name: '已有登录态' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '设备码登录' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '已有登录态' })).toBeNull()
     expect(controller.providerSummaries.openai?.selectedModels).toEqual(product.selectedModels)
     expect(controller.providerSummaries.openai?.credentials[0]?.id).toBe('existing')
     expect(listProviders.mock.calls.length).toBeGreaterThanOrEqual(3)
@@ -1027,6 +1162,7 @@ describe('AI Connection controller host.solid integration', () => {
     }) as unknown as typeof fetch
     const readCredentialSecret = vi.fn(async () => ({ type: 'apiKey', apiKey: 'transient-secret' }))
     const saveDiscoveredModels = vi.fn(async () => undefined)
+    const upsertDiscoveredModels = vi.fn(async () => undefined)
     const host = hostFromSolid(solidCapability({
       session: {
         fetch: sessionFetch,
@@ -1044,6 +1180,7 @@ describe('AI Connection controller host.solid integration', () => {
       }]),
       readCredentialSecret,
       saveDiscoveredModels,
+      upsertDiscoveredModels,
     }
     const controller = createAiConnectionsController(host)
 
@@ -1062,11 +1199,11 @@ describe('AI Connection controller host.solid integration', () => {
         apiKey: 'transient-secret',
       },
     })])
-    expect(saveDiscoveredModels).toHaveBeenCalledWith(
-      'bailian',
-      'credentials.ttl#token',
-      [expect.objectContaining({ id: 'qwen-token-only', displayName: 'Qwen Token Only', offeringId: 'token-plan' })],
-    )
+    // Refreshing one offering cannot replace the shared provider document.
+    expect(saveDiscoveredModels).not.toHaveBeenCalled()
+    expect(upsertDiscoveredModels).toHaveBeenCalledWith('bailian', 'credentials.ttl#token', [
+      expect.objectContaining({ id: 'qwen-token-only', offeringId: 'token-plan' }),
+    ])
   })
 
   it.each([
@@ -1115,7 +1252,7 @@ describe('AI Connection controller host.solid integration', () => {
       markCredentialHealth: vi.fn(async () => { throw new Error('Pod health write failed') }),
     }
     await expect(createAiConnectionsController(host).client!.discoverModels('openai')).rejects.toBeInstanceOf(Error)
-    expect(sessionFetch).toHaveBeenCalledTimes(1)
+    expect(sessionFetch).toHaveBeenCalledTimes(2)
   })
 
   it('writes the shared Pod model catalog once for multiple endpoint credentials', async () => {
@@ -1155,22 +1292,28 @@ describe('AI Connection controller host.solid integration', () => {
   })
 
   it.each([
-    { requested: undefined, failed: [], expected: ['first'] },
-    { requested: undefined, failed: ['first'], expected: ['first', 'second'] },
-    { requested: 'second', failed: [], expected: ['second'] },
-  ])('tries model credentials in priority order and stops after success: $expected', async ({ requested, failed, expected }) => {
+    { requested: undefined, failed: [], expected: ['first', 'second'], successful: ['first', 'second'], persist: true },
+    { requested: undefined, failed: ['first'], expected: ['first', 'second'], successful: ['second'], persist: false },
+    { requested: 'second', failed: [], expected: ['second'], successful: ['second'], persist: false },
+  ])('checks each requested account sharing an endpoint: $expected', async ({ requested, failed, expected, successful, persist }) => {
     const attempted: string[] = []
     const host = hostFromSolid(solidCapability({ session: {
       fetch: vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
         const { credentialId } = JSON.parse(String(init?.body))
         attempted.push(credentialId)
         if (failed.includes(credentialId)) return Response.json({ error: 'invalid_credential' }, { status: 401 })
-        return Response.json({ provider: 'openai', credential: credentialId, models: [{ id: 'shared' }] })
+        return Response.json({
+          provider: 'openai', credential: credentialId,
+          models: [{
+            id: 'shared', modelType: 'chat', capabilities: credentialId === 'first' ? ['image', 'tool_call'] : ['tool_call'],
+          }, { id: `model-${credentialId}` }],
+        })
       }) as typeof fetch,
       getSnapshot: () => ({ status: 'authenticated' as const, webId: WEB_ID }),
       subscribe: () => () => undefined,
     } }))
     const saveDiscoveredModels = vi.fn(async () => undefined)
+    const upsertDiscoveredModels = vi.fn(async () => undefined)
     host.capabilities.aiConnectionsPodStore = {
       listProviders: vi.fn(async () => [{ id: 'openai', credentials: [
         { id: 'disabled', enabled: false, priority: 0 },
@@ -1179,12 +1322,20 @@ describe('AI Connection controller host.solid integration', () => {
       ].map((credential) => ({ ...credential, offeringId: 'api-platform', authMode: 'apiKey', baseUrl: credential.id === 'first' ? 'https://api.example/v1/' : 'https://api.example/v1' })) }]),
       readCredentialSecret: vi.fn(async () => ({ type: 'apiKey', apiKey: 'transient' })),
       saveDiscoveredModels,
+      upsertDiscoveredModels,
     }
     const result = await createAiConnectionsController(host).client!.discoverModels('openai', { credentialId: requested })
     expect(attempted).toEqual(expected)
-    expect(result.models).toHaveLength(1)
-    expect(saveDiscoveredModels).toHaveBeenCalledTimes(1)
-    expect(saveDiscoveredModels).toHaveBeenCalledWith('openai', expected.at(-1), expect.any(Array))
+    expect(result.complete).toBe(failed.length === 0)
+    expect(result.models.map((model) => model.id)).toEqual(['shared', ...successful.map((id) => `model-${id}`)])
+    expect(result.models[0]?.metadata?.sources.map((source) => source.credential)).toEqual(successful)
+    expect(result.models[0]?.capabilities).toEqual(['tool_call'])
+    expect(result.models[0]?.metadata?.sources.map((source) => source.evidence?.capabilities))
+      .toEqual(successful.map((id) => id === 'first' ? ['image', 'tool_call'] : ['tool_call']))
+    expect(saveDiscoveredModels).toHaveBeenCalledTimes(persist ? 1 : 0)
+    expect(upsertDiscoveredModels).toHaveBeenCalledTimes(persist ? 0 : 1)
+    if (persist) expect(saveDiscoveredModels).toHaveBeenCalledWith('openai', 'first', result.models)
+    else expect(upsertDiscoveredModels).toHaveBeenCalledWith('openai', successful[0], result.models)
   })
 
   it('retains identical model IDs for each custom endpoint and protocol scope', async () => {
@@ -1212,29 +1363,39 @@ describe('AI Connection controller host.solid integration', () => {
     expect(saveDiscoveredModels).toHaveBeenCalledTimes(4)
   })
 
-  it.each([false, true])('saves the offering endpoint union only when discovery is complete (failed: %s)', async (failed) => {
+  it.each([false, true])('saves a single provider-wide union across offerings only after complete discovery (failed: %s)', async (failed) => {
     const host = hostFromSolid(solidCapability({ session: {
       fetch: vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
         const { credentialId } = JSON.parse(String(init?.body))
         if (failed && credentialId === 'two') return Response.json({ error: 'unavailable' }, { status: 503 })
-        return Response.json({ provider: 'openai', credential: credentialId, models: [{ id: credentialId }] })
+        return Response.json({
+          provider: 'openai', credential: credentialId, models: [{ id: 'shared' }, { id: credentialId }],
+        })
       }) as typeof fetch,
       getSnapshot: () => ({ status: 'authenticated' as const, webId: WEB_ID }),
       subscribe: () => () => undefined,
     } }))
     const saveDiscoveredModels = vi.fn(async () => undefined)
     host.capabilities.aiConnectionsPodStore = {
-      listProviders: vi.fn(async () => [{ id: 'openai', credentials: ['one', 'two'].map((id) => ({
-        id, baseUrl: `https://${id}.example/v1`, offeringId: 'api-platform', authMode: 'apiKey', enabled: true, priority: 1,
+      listProviders: vi.fn(async () => [{ id: 'openai', credentials: [
+        { id: 'one', offeringId: 'api-platform' }, { id: 'two', offeringId: 'official-subscription' },
+      ].map((account) => ({
+        ...account, baseUrl: `https://${account.id}.example/v1`, authMode: 'apiKey', enabled: true, priority: 1,
       })) }]),
       readCredentialSecret: vi.fn(async () => ({ type: 'apiKey', apiKey: 'transient' })),
       saveDiscoveredModels,
     }
     const result = await createAiConnectionsController(host).client!.discoverModels('openai')
     expect(result).toMatchObject({ complete: !failed })
-    expect(result.models.map((model) => model.id)).toEqual(failed ? ['one'] : ['one', 'two'])
+    expect(result.models.map((model) => [model.id, model.offeringId])).toEqual(failed ? [
+      ['shared', 'api-platform'], ['one', 'api-platform'],
+    ] : [
+      ['shared', 'api-platform'], ['one', 'api-platform'],
+      ['shared', 'official-subscription'], ['two', 'official-subscription'],
+    ])
     expect(saveDiscoveredModels).toHaveBeenCalledTimes(failed ? 0 : 1)
     if (!failed) expect(saveDiscoveredModels).toHaveBeenCalledWith('openai', 'one', [
+      expect.objectContaining({ id: 'shared', offeringId: 'api-platform' }),
       expect.objectContaining({ id: 'one' }), expect.objectContaining({ id: 'two' }),
     ])
   })
@@ -1312,21 +1473,13 @@ describe('AI Connection controller host.solid integration', () => {
       expect.objectContaining({ id: 'token-plan-only', offeringId: 'token-plan' }),
     ])
     expect(result.models.filter((model) => model.id === 'qwen-plus')).toHaveLength(2)
-    expect(saveDiscoveredModels).toHaveBeenNthCalledWith(
-      1,
+    expect(saveDiscoveredModels).toHaveBeenCalledTimes(1)
+    expect(saveDiscoveredModels).toHaveBeenCalledWith(
       'bailian',
       'credentials.ttl#api',
       [
         expect.objectContaining({ id: 'qwen-plus', offeringId: 'api-platform' }),
         expect.objectContaining({ id: 'api-platform-only', offeringId: 'api-platform' }),
-      ],
-    )
-    expect(saveDiscoveredModels).toHaveBeenNthCalledWith(
-      2,
-      'bailian',
-      'credentials.ttl#token',
-      [
-        expect.objectContaining({ id: 'qwen-plus', offeringId: 'token-plan' }),
         expect.objectContaining({ id: 'token-plan-only', offeringId: 'token-plan' }),
       ],
     )
@@ -1559,12 +1712,6 @@ describe('AI Connection controller host.solid integration', () => {
         const load = providerLoadQueue.shift()
         if (!load) throw new Error('Unexpected provider load')
         return await load.promise
-      }
-      if (url.endsWith('/api/ai/gateway/keys')) {
-        return new Response(JSON.stringify({ data: [] }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        })
       }
       if (url.endsWith('/v1/models')) {
         return new Response(JSON.stringify({ data: [] }), {

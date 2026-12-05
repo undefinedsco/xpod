@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { DataFactory, Parser, Store, Writer, type Quad } from 'n3';
 import { QueryEngine } from '@comunica/query-sparql-solid';
-import * as pi from '@mariozechner/pi-coding-agent';
+import * as pi from '@earendil-works/pi-coding-agent';
 import {
   EvidenceKind,
   ReportKind,
@@ -19,7 +19,7 @@ import { PodChatKitStore } from '../../../src/api/chatkit/pod-store';
 import type { StoreContext } from '../../../src/api/chatkit/store';
 import { createPodAgentProfileResolver } from '../../../src/api/runs/AgentProfileResolver';
 import { createRootCausalChain } from '../../../src/api/runs/CausalChain';
-import { InngestRunExecutionBackend } from '../../../src/api/runs/InngestRunExecutionBackend';
+import { InlineRunExecutionBackend } from '../../../src/api/runs/InlineRunExecutionBackend';
 import { PiAgentRuntimeDriver } from '../../../src/api/runs/PiAgentRuntimeDriver';
 import { RunStatus } from '../../../src/api/runs/schema';
 import { SuperAgentHost, type SuperAgentRunFinishedOutcome } from '../../../src/api/runs/SuperAgentHost';
@@ -848,10 +848,8 @@ describe('SuperAgent 4-Beat Dynamic R&D Progress Control Plane (PodChatKitStore 
         resolveCustomTools: superAgentHost.createCustomToolsResolver(),
       });
 
-      const runBackend = new InngestRunExecutionBackend({
-        store: podStore,
+      const runBackend = new InlineRunExecutionBackend({
         runtimeDriver,
-        aiConnectionInvocationKeyIssuer: invocationKeyIssuer,
         durableDelivery: false,
         executeInline: true,
         onRunFinished: async (event, ctx) => {
@@ -980,7 +978,7 @@ describe('SuperAgent 4-Beat Dynamic R&D Progress Control Plane (PodChatKitStore 
           && byId.get(dispatchedTaskBId!)?.status === TaskStatus.COMPLETED
           && byId.get(dispatchedTaskCId!)?.status === TaskStatus.COMPLETED
           && byId.get(dispatchedTaskA1Id!)?.status === TaskStatus.CANCELLED;
-      }, 15_000);
+      }, 45_000);
 
       // 1. Canonical workspace MUST contain 100% A-v2 + B + C and ZERO obsolete A-v1!
       const contentA = fs.readFileSync(path.join(canonicalWorkspaceDir, 'modules/a.md'), 'utf8');

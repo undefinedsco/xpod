@@ -148,6 +148,44 @@ describe('TaskAuthBindingService.resolveRunContext', () => {
 
 
 describe('TaskAuthBindingService credential-bound context', () => {
+  const selected = 'https://pods.example/mini/';
+  const selectedAlias = 'https://pods.example/mini-alias/';
+  const other = 'https://pods.example/hosted/';
+
+  it.each([GRANT_ID, LEGACY_BINDING_ID])('keeps the verified Pod selected by the caller when restoring %s', async bindingId => {
+    const podBaseUrlResolver = vi.fn(async (owner: string, requested?: string) =>
+      owner === OWNER && requested === selectedAlias ? selected : other);
+    const service = new TaskAuthBindingService({
+      repository: repository(legacyCredential), taskCredentials: source(), podBaseUrlResolver,
+    });
+    const previous = { userId: OWNER, auth: {
+      type: 'solid', webId: OWNER, requestedPodUrl: selectedAlias, authorizedPodUrl: selected,
+      accessToken: 'old-token', dpopProof: 'old-proof',
+    } };
+
+    const resolved = await service.resolveRunContext(bindingId, previous);
+
+    expect(podBaseUrlResolver).toHaveBeenCalledWith(OWNER, selectedAlias);
+    expect(resolved?.auth).toMatchObject({ webId: OWNER, authorizedPodUrl: selected });
+    expect(resolved?.auth).not.toHaveProperty('requestedPodUrl');
+    expect(resolved?.auth).not.toHaveProperty('accessToken');
+    expect(resolved?.auth).not.toHaveProperty('dpopProof');
+  });
+
+  it('rejects a selection that exceeds the original gateway credential before reading a grant', async () => {
+    const taskCredentials = source();
+    const podBaseUrlResolver = vi.fn(async () => selected);
+    const service = new TaskAuthBindingService({
+      repository: repository(legacyCredential), taskCredentials, podBaseUrlResolver,
+    });
+
+    await expect(service.resolveRunContext(GRANT_ID, {
+      userId: OWNER, auth: { type: 'solid', webId: OWNER, requestedPodUrl: selected, viaGatewayApiKey: true },
+    })).resolves.toBeUndefined();
+    expect(podBaseUrlResolver).not.toHaveBeenCalled();
+    expect(taskCredentials.forRef).not.toHaveBeenCalled();
+  });
+
   it('preserves the exact grant and drops the previous caller transport and database caches', async () => {
     const service = new TaskAuthBindingService({ repository: repository(undefined), taskCredentials: source() });
     const previous = { ...restoredContext(), _cachedDb: {}, _cachedDbPromise: Promise.resolve({}),

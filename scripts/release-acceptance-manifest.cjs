@@ -166,8 +166,8 @@ function validateManifest(manifest, expected) {
     addError(errors, 'sourceSha', 'sourceSha must be exactly 40 lowercase hex characters');
   }
 
-  if (manifest.sourceBranch !== 'rc') {
-    addError(errors, 'sourceBranch', 'sourceBranch must be rc');
+  if (manifest.sourceBranch !== 'staging') {
+    addError(errors, 'sourceBranch', 'sourceBranch must be staging');
   }
 
   if (targetVersion && !new RegExp(`^${escapeRegExp(targetVersion)}-rc\\.[1-9]\\d*(?:\\.[1-9]\\d*)?$`).test(manifest.candidateVersion)) {

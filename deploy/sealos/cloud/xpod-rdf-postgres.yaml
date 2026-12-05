@@ -64,7 +64,7 @@
                 "value": "/var/lib/postgresql/data/pgdata"
               }
             ],
-            "image": "ccr.ccs.tencentyun.com/undefineds/xpod-rdf-postgres@sha256:635a5eee0ea1461c8cde8425fdf0ca7d0965bc083d8860bb7aa04498c9688986",
+            "image": "ccr.ccs.tencentyun.com/undefineds/xpod-rdf-postgres@sha256:ba4a58e3533d0bb1ceae0db9ac6f9a946ebb7f0c774c286e7a57b81052737bd5",
             "imagePullPolicy": "IfNotPresent",
             "livenessProbe": {
               "exec": {
@@ -105,11 +105,11 @@
             "resources": {
               "limits": {
                 "cpu": "300m",
-                "memory": "384Mi"
+                "memory": "1Gi"
               },
               "requests": {
                 "cpu": "300m",
-                "memory": "384Mi"
+                "memory": "1Gi"
               }
             },
             "securityContext": {

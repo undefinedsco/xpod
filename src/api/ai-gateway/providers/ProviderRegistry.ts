@@ -3,20 +3,37 @@ import { DEFAULT_EMBEDDING_MODEL_ID } from '../../../ai/service/defaultEmbedding
 import {
   API_KEY_METHOD,
   CUSTOM_DEFAULT_OFFERINGS,
+  OPENCODE_GO_USAGE_URL,
   DEFAULT_PROVIDER_OFFERINGS,
   PROVIDER_OFFERINGS,
   PROVIDER_LABELS,
-} from '@undefineds.co/ai-connections/provider-catalog';
-import type { AiConnectionsProvider, AiProviderAuthorizationMethod, AiProviderOffering } from '@undefineds.co/ai-connections/client';
+} from '@undefineds.co/ai-connections-runtime/provider-catalog';
+import type { AiConnectionsProvider, AiProviderAuthorizationMethod, AiProviderOffering } from '@undefineds.co/ai-connections-runtime/client';
 import {
   SUBSCRIPTION_AUTHORIZATION_BINDINGS,
+  admittedSubscriptionMethods,
+  evaluateSubscriptionAdmission,
+  offeringDispatchFor,
+  subscriptionAdmissionDeclaration,
+  subscriptionAdmissionFor,
   subscriptionAuthorizationMethods,
+  type OfferingAdmissionDecision,
   type OfferingAuthorizationMethod,
+  type OfferingAuthorizationMethodId,
+  type OfferingDispatchDecision,
+  type OfferingDispatchEvidence,
+  type SubscriptionDeployment,
+  type SubscriptionWorkload,
 } from './OfferingAuthorization';
 
-export const OPENAI_SUBSCRIPTION_BASE_URL = PROVIDER_OFFERINGS.openai!
-  .find((offering) => offering.id === 'official-subscription')!.endpoints!
-  .find((endpoint) => endpoint.protocol === 'responses')!.baseUrl;
+// The declared subscription entries, in product order. Kept next to the
+// projection so an undeclared binding (an existing, independent path) can only
+// ever re-publish entries the declaration vocabulary already defines.
+const SUBSCRIPTION_DISPLAY_METHODS: readonly OfferingAuthorizationMethodId[] = [
+  'browser-oauth',
+  'device-code',
+  'local-session-import',
+];
 
 export type ProviderId = 'openai' | 'anthropic' | 'kimi' | 'bailian' | 'deepseek' | string;
 export type ProviderProductId = 'openai' | 'anthropic' | 'kimi' | 'bailian' | 'deepseek' | string;
@@ -62,6 +79,7 @@ export type ProviderQuotaStrategy = 'providerApi' | 'subscription' | 'console' |
 export interface ProviderOfferingModelDiscoveryDescriptor {
   strategy: ProviderModelDiscoveryStrategy;
   path: string;
+  baseUrl?: string;
   endpointProtocol: GatewayProtocol;
 }
 
@@ -72,6 +90,7 @@ export interface ProviderOfferingQuotaDescriptor {
 
 export interface ProviderOfferingDescriptor {
   id: string;
+  credentialMigrationFrom?: string[];
   runtimeProviderIds: string[];
   label: string;
   productLabel: string;
@@ -86,10 +105,18 @@ export interface ProviderOfferingDescriptor {
   modelDiscovery: ProviderOfferingModelDiscoveryDescriptor;
   quota: ProviderOfferingQuotaDescriptor;
   usagePolicyUrl: string;
+  workloads?: AiProviderOffering['workloads'];
   region: string;
   lifecycle: ProviderOfferingLifecycle;
   oauthIntegrationId?: string;
   authorizationMethods?: OfferingAuthorizationMethod[];
+  /**
+   * Program-side subscription admission for this offering in this deployment.
+   * Present only where the build ships a declaration; absent means the offering
+   * is not a subscription admission path at all (ordinary API keys, local
+   * services, custom endpoints). Consumers gate on `status`, never re-derive it.
+   */
+  admission?: OfferingAdmissionDecision;
 }
 
 export interface ProviderProductDescriptor {
@@ -217,6 +244,9 @@ export interface ProviderModelDescriptor {
 }
 
 export interface ProviderDescriptor {
+  /** Trusted operator declaration; never read from a user's Pod. */
+  deploymentManaged?: boolean;
+  runtimeProtocol?: 'openai-compatible';
   id: ProviderId;
   label: string;
   authModes: ProviderAuthMode[];
@@ -237,6 +267,7 @@ export interface ProviderRegistryOptions {
   aliases?: Record<string, ModelAliasTarget>;
   connect?: Partial<Record<string, Partial<ProviderConnectCapability>>>;
   products?: ProviderProductDescriptor[];
+  deploymentBaseUrls?: Readonly<Partial<Record<string, string>>>;
 }
 
 const RESERVED_DISCOVERY_METADATA_KEYS = new Set([
@@ -251,12 +282,19 @@ const RESERVED_DISCOVERY_METADATA_KEYS = new Set([
 export class ProviderRegistry {
   private readonly providers = new Map<string, ProviderDescriptor>();
   private readonly aliases = new Map<string, ModelAliasTarget>();
+  private readonly deploymentEndpoints = new Map<string, { defaultBaseUrl: string; baseUrl: string }>();
   private readonly products = new Map<string, ProviderProductDescriptor>();
   private readonly productByRuntimeProvider = new Map<string, ProviderProductDescriptor>();
 
   public constructor(providers: ProviderDescriptor[], options: ProviderRegistryOptions = {}) {
-    for (const provider of providers) {
-      const connectOverride = options.connect?.[normalizeProviderId(provider.id)];
+    for (const descriptor of providers) {
+      const id = normalizeProviderId(descriptor.id);
+      const baseUrl = options.deploymentBaseUrls?.[id];
+      if (baseUrl) {
+        this.deploymentEndpoints.set(id, { defaultBaseUrl: descriptor.defaultBaseUrl, baseUrl });
+      }
+      const provider = baseUrl ? { ...descriptor, defaultBaseUrl: baseUrl, safeBaseUrls: [baseUrl] } : descriptor;
+      const connectOverride = options.connect?.[id];
       this.register(connectOverride && provider.connect ? {
         ...provider,
         connect: {
@@ -348,6 +386,7 @@ export class ProviderRegistry {
     if (!this.providers.has(providerId)) {
       return false;
     }
+    if (this.providers.get(providerId)?.deploymentManaged) return true;
     return this.products.get(providerId)?.offerings.some((offering) => offering.kind !== 'local') === true;
   }
 
@@ -378,6 +417,18 @@ export class ProviderRegistry {
       || (candidate.aliases ?? []).some((alias) => normalizeKey(alias) === model));
   }
 
+  /** A deployment can replace the catalog default for its standard API offering. */
+  public resolveOfferingBaseUrl(
+    provider: string,
+    offering: ProviderOfferingDescriptor,
+    endpoint: ProviderOfferingEndpointDescriptor,
+  ): string {
+    const override = this.deploymentEndpoints.get(normalizeProviderId(provider));
+    return offering.kind === 'api-platform' && endpoint.baseUrl === override?.defaultBaseUrl
+      ? override.baseUrl
+      : endpoint.baseUrl;
+  }
+
   public getProduct(product: string): ProviderProductDescriptor | undefined {
     const normalized = normalizeProviderId(product);
     return this.products.get(normalized) ?? this.productByRuntimeProvider.get(normalized);
@@ -403,6 +454,84 @@ export class ProviderRegistry {
     const offering = this.getOffering(product, offeringId);
     if (!offering) throw new Error(`Unknown AI provider offering "${product}/${offeringId}"`);
     return offering;
+  }
+
+  /**
+   * Subscription admission that applies to a stored credential.
+   *
+   * The credential names its offering when it was created through Connect;
+   * older rows may not, so the auth mode picks the offering kind the same way
+   * the runtime credential resolution does. Only offerings that ship an
+   * admission declaration are returned - ordinary API keys and local services
+   * have no subscription admission to consult.
+   */
+  public admissionForCredential(input: {
+    provider: string;
+    authMode: ProviderAuthMode;
+    offeringId?: string;
+    deployment: SubscriptionDeployment;
+    workload?: SubscriptionWorkload;
+  }): { offering: ProviderOfferingDescriptor; decision: OfferingAdmissionDecision } | undefined {
+    const product = this.getProduct(input.provider);
+    if (!product) return undefined;
+    const declaredOfferingId = input.offeringId?.trim();
+    const declared = declaredOfferingId
+      ? product.offerings.find((offering) => normalizeKey(offering.id) === normalizeKey(declaredOfferingId))
+      : undefined;
+    const matchesAuthMode = (offering: ProviderOfferingDescriptor): boolean => {
+      if (input.authMode === 'apiKey') return offering.authModes.includes('apiKey');
+      if (input.authMode === 'local' || input.authMode === 'connectUnsupported') {
+        return offering.authModes.includes('local');
+      }
+      // A stored session may predate the offering rename, so an OAuth credential
+      // also matches an offering that publishes a device/OAuth entry.
+      return offering.kind === 'oauth-subscription'
+        || offering.authModes.includes('oauth')
+        || offering.authModes.includes('deviceCode');
+    };
+    // A stored subscription record names its offering. Judge that offering's
+    // declaration directly: an admission decision belongs to the offering, so a
+    // legacy or inconsistent auth mode must not redirect the check to some other
+    // offering that happens to accept the mode.
+    const declaredAdmission = declared
+      && subscriptionAdmissionDeclaration(product.id, declared.id) !== undefined
+      ? declared
+      : undefined;
+    const offering = declaredAdmission
+      ?? (declared && matchesAuthMode(declared)
+        ? declared
+        : product.offerings.find((candidate) =>
+          matchesAuthMode(candidate)
+          && subscriptionAdmissionDeclaration(product.id, candidate.id) !== undefined));
+    if (!offering) return undefined;
+    const decision = subscriptionAdmissionFor({
+      provider: product.id,
+      offeringId: offering.id,
+      deployment: input.deployment,
+      ...(input.workload ? { workload: input.workload } : {}),
+    });
+    return decision ? { offering, decision } : undefined;
+  }
+
+  /**
+   * Program-side dispatch requirement for a stored credential's offering.
+   *
+   * This is a narrower question than subscription admission: the offering is an
+   * ordinary API key path, and the declaration only says where that key may be
+   * spent. `undefined` means the build ships no requirement for the offering.
+   */
+  public dispatchForCredential(input: {
+    provider: string;
+    offeringId?: string;
+    deployment: SubscriptionDeployment;
+    evidence?: OfferingDispatchEvidence;
+  }): OfferingDispatchDecision | undefined {
+    return offeringDispatchFor({
+      provider: input.provider,
+      offeringId: input.offeringId,
+      deployment: input.deployment,
+      ...(input.evidence ? { evidence: input.evidence } : {}),
+    });
   }
 
   public resolveAlias(model: string): ModelAliasTarget | undefined {
@@ -494,12 +623,15 @@ export function providerProductsForDeployment(deployment: 'local' | 'cloud'): Pr
     offerings: product.offerings.map((offering) => {
       const binding = SUBSCRIPTION_AUTHORIZATION_BINDINGS.find((candidate) =>
         candidate.provider === product.id && candidate.offeringId === offering.id);
+      const admission: OfferingAdmissionDecision | undefined = binding?.admission
+        ? evaluateSubscriptionAdmission(binding.admission, { deployment })
+        : undefined;
       const authorizationMethods: OfferingAuthorizationMethod[] = [];
       if (offering.authModes.includes('apiKey')) {
         authorizationMethods.push(catalogAuthorizationMethod(API_KEY_METHOD, offering.lifecycle));
       }
       if (binding) {
-        authorizationMethods.push(...subscriptionAuthorizationMethods(deployment, binding));
+        authorizationMethods.push(...subscriptionAuthorizationMethods(deployment, binding, admission));
       } else if (offering.kind === 'local') {
         authorizationMethods.push({
           id: 'local-service', authMode: 'local',
@@ -520,20 +652,52 @@ export function providerProductsForDeployment(deployment: 'local' | 'cloud'): Pr
         if (authorizationMethods.some((method) => method.id === declared.id)) continue;
         authorizationMethods.push(catalogAuthorizationMethod(declared, offering.lifecycle));
       }
+      // A declaration decides usability; a binding without one is an existing
+      // path this build does not re-adjudicate, so it keeps its catalog behavior.
+      const blocked = admission?.status === 'unavailable';
+      const admitted = !blocked;
+      // Entries an admitted registration may start. While the declaration is
+      // unavailable this is empty: the display entries stay, but the offering
+      // publishes no authorization surface that could be mistaken for a usable
+      // method.
+      const admittedMethods = !binding
+        ? new Set<OfferingAuthorizationMethodId>()
+        : binding.admission
+          ? (admitted ? new Set(admittedSubscriptionMethods(binding, deployment)) : new Set<OfferingAuthorizationMethodId>())
+          // No declaration is an existing path this build does not re-adjudicate
+          // (Kimi's Token Plan): the entries it already publishes stay usable.
+          : new Set(SUBSCRIPTION_DISPLAY_METHODS.filter((id) =>
+            authorizationMethods.some((method) => method.id === id && method.lifecycle === 'active')));
+      const exposesConnect = authorizationMethods.some((method) =>
+        method.connectMode !== undefined
+        && method.lifecycle === 'active'
+        && admittedMethods.has(method.id as OfferingAuthorizationMethodId));
       return {
         ...offering,
+        // An unavailable declaration keeps the entries (each carries the reason)
+        // so the product can say what is missing, but publishes no active auth
+        // mode, no integration to start, and no lifecycle that reads as ready.
         ...(binding ? {
-          lifecycle: 'active' as const,
-          oauthIntegrationId: binding.integrationId,
-          authModes: [...new Set<OfferingAuthMode>([
-            ...offering.authModes.filter((mode) => mode !== 'local'),
-            ...authorizationMethods.filter((method) => method.lifecycle === 'active').map((method) => method.authMode),
-            ...(deployment === 'local' ? ['local' as const] : []),
-          ])],
-          auth: [...offering.auth.filter((capability) => capability.protocol !== 'local-none' && capability.protocol !== 'oauth-device-code'),
-            { protocol: 'oauth-device-code' as const },
-            ...(authorizationMethods.some((method) => method.connectMode === 'authorizationCodeOAuth' && method.lifecycle === 'active')
-              ? [{ protocol: 'oauth-authorization-code' as const }] : [])],
+          lifecycle: blocked ? 'unavailable' as const : 'active' as const,
+          ...(admitted && binding.integrationId && exposesConnect ? { oauthIntegrationId: binding.integrationId } : {}),
+          ...(admission ? { admission } : {}),
+          authModes: blocked
+            ? [...new Set<OfferingAuthMode>(offering.authModes.filter((mode) => mode !== 'local'))]
+            : [...new Set<OfferingAuthMode>([
+              ...offering.authModes.filter((mode) => mode !== 'local'),
+              ...authorizationMethods.filter((method) => method.lifecycle === 'active').map((method) => method.authMode),
+              // Local custody is a registered method, not a deployment default: an
+              // admitted offering publishes it only when its declaration actually
+              // registers `local-session-import`.
+              ...(deployment === 'local' && admittedMethods.has('local-session-import') ? ['local' as const] : []),
+            ])],
+          auth: blocked
+            ? offering.auth.filter((capability) => capability.protocol !== 'local-none')
+            : [...offering.auth.filter((capability) => capability.protocol !== 'local-none' && capability.protocol !== 'oauth-device-code'),
+              ...(authorizationMethods.some((method) => method.id === 'device-code' && method.lifecycle === 'active' && admittedMethods.has('device-code'))
+                ? [{ protocol: 'oauth-device-code' as const }] : []),
+              ...(authorizationMethods.some((method) => method.connectMode === 'authorizationCodeOAuth' && method.lifecycle === 'active' && admittedMethods.has('browser-oauth'))
+                ? [{ protocol: 'oauth-authorization-code' as const }] : [])],
         } : {}),
         authorizationMethods,
       };
@@ -619,24 +783,21 @@ function defaultUpstreamCapabilities(
 // authorization actions that a property-definition package must not own. Only
 // the runtime capability descriptors below stay server-side - they describe how
 // Xpod talks to an upstream, which is behaviour rather than shared content.
+//
+// An offering whose declaration is unavailable publishes no runtime capability
+// override at all: the catalog's generic route (which resolves the offering's
+// own declared protocol and endpoint) is used instead, so no bespoke client
+// endpoint or protocol handler is attached to a registration this build lacks.
 const PROVIDER_UPSTREAM_OVERRIDES: Partial<Record<string, Record<string, ProviderUpstreamCapabilityDescriptor[]>>> = {
-  openai: {
-    'official-subscription': [
-      { capability: 'models', protocol: 'codex-models' },
-      {
-        capability: 'quota',
-        protocol: 'rolling-quota-windows',
-        options: { profile: 'codex', credentialAuthModes: [ 'deviceCodeOAuth' ] },
-      },
-    ],
-  },
-  anthropic: {
-    'official-subscription': [
-      {
-        capability: 'quota',
-        protocol: 'rolling-quota-windows',
-        options: { profile: 'claude-code', credentialAuthModes: [ 'deviceCodeOAuth' ] },
-      },
+  custom: {
+    'opencode-go': [
+      { capability: 'models', protocol: 'openai-models' },
+      { capability: 'inference', protocol: 'chatCompletions' },
+      { capability: 'quota', protocol: 'usage-percent-windows', options: {
+        url: OPENCODE_GO_USAGE_URL,
+        windows: { rolling: 'five-hour', weekly: 'weekly', monthly: 'monthly' },
+        credentialAuthModes: ['apiKey'],
+      } },
     ],
   },
   kimi: {
@@ -676,6 +837,123 @@ const PROVIDER_UPSTREAM_OVERRIDES: Partial<Record<string, Record<string, Provide
     ],
   },
 };
+
+/**
+ * What the program catalog can prove about a credential's billing scope.
+ *
+ * - `unmodeled`: this deployment registers a provider the catalog does not
+ *   model, so there is no offering axis to split on (deployment-specific and
+ *   test providers keep their existing routes).
+ * - `unresolved`: the catalog models the product, but the row's declared
+ *   offering id is unknown/incompatible or the id-less row matches more than
+ *   one offering. Guessing would merge two billings, so callers must fail closed.
+ * - `offering`: the single declared offering, with a canonical
+ *   `<product>/<offering>:<kind>` scope shared by every connection that bills
+ *   through it.
+ */
+export type CredentialOfferingBoundary =
+  | { kind: 'unmodeled' }
+  | { kind: 'unresolved' }
+  | { kind: 'offering'; scope: string };
+
+/** Canonical `<product>/<offering>:<kind>` billing scope of one catalog offering. */
+export function providerOfferingScope(
+  product: ProviderProductDescriptor | ProviderProductId,
+  offering: ProviderOfferingDescriptor,
+): string {
+  const productId = typeof product === 'string' ? product : product.id;
+  return `${normalizeProviderId(productId)}/${normalizeProviderId(offering.id)}:${offering.kind}`;
+}
+
+/**
+ * Resolves a credential's offering from the program catalog only.
+ *
+ * A stored `offeringId` is a pointer into the catalog, never a user-asserted
+ * billing string: it is accepted only when that product declares it and the
+ * offering accepts the credential's auth mode. An id-less row (older rows)
+ * resolves through the same program defaults the runtime dispatch uses - the
+ * product's standard offering for the auth mode - or, for a runtime provider id
+ * belonging to exactly one offering, that offering. Anything else is ambiguous
+ * and yields `undefined` so callers fail closed instead of guessing.
+ */
+export function resolveCredentialOffering(
+  product: ProviderProductDescriptor | undefined,
+  credential: {
+    provider: string;
+    authMode: ProviderAuthMode;
+    offeringId?: string | undefined;
+  },
+): ProviderOfferingDescriptor | undefined {
+  if (!product) return undefined;
+  const runtimeProviderId = normalizeProviderId(credential.provider);
+  const accepted = product.offerings.filter((offering) =>
+    offeringAcceptsAuthMode(offering, credential.authMode));
+  if (credential.offeringId) {
+    return accepted.find((offering) =>
+      normalizeProviderId(offering.id) === normalizeProviderId(credential.offeringId!));
+  }
+  // A row stored under the product id itself has no runtime-id ambiguity to
+  // resolve; the program's standard offering for its auth mode is the same one
+  // runtime dispatch resolves, including the ordinary API-key case.
+  const standardKind: ProviderOfferingKind | undefined = credential.authMode === 'apiKey'
+    || credential.authMode === 'browserAssistedApiKey'
+    ? 'api-platform'
+    : credential.authMode === 'local' || credential.authMode === 'connectUnsupported'
+      ? 'local'
+      : 'oauth-subscription';
+  const standard = runtimeProviderId === normalizeProviderId(product.id)
+    ? accepted.find((offering) => offering.kind === standardKind)
+    : undefined;
+  if (standard) return standard;
+  const runtimeMatched = accepted.filter((offering) =>
+    offering.runtimeProviderIds.some((id) => normalizeProviderId(id) === runtimeProviderId));
+  return runtimeMatched.length === 1 ? runtimeMatched[0] : undefined;
+}
+
+/**
+ * What the catalog proves about a credential's billing scope, keeping the
+ * "no catalog axis" case distinct from the "catalog axis, but ambiguous" case.
+ */
+export function credentialOfferingBoundary(
+  product: ProviderProductDescriptor | undefined,
+  credential: {
+    provider: string;
+    authMode: ProviderAuthMode;
+    offeringId?: string | undefined;
+  },
+): CredentialOfferingBoundary {
+  if (!product) return { kind: 'unmodeled' };
+  const offering = resolveCredentialOffering(product, credential);
+  return offering
+    ? { kind: 'offering', scope: providerOfferingScope(product, offering) }
+    : { kind: 'unresolved' };
+}
+
+/**
+ * Whether an offering serves a credential auth mode. Kept beside the catalog
+ * resolver so the vendor mapping (an OAuth subscription also publishes `local`
+ * for session import) has one implementation instead of one per caller.
+ */
+export function offeringAcceptsAuthMode(
+  offering: ProviderOfferingDescriptor,
+  authMode: ProviderAuthMode,
+): boolean {
+  if (authMode === 'apiKey' || authMode === 'browserAssistedApiKey') {
+    return offering.authModes.includes('apiKey');
+  }
+  if (authMode === 'authorizationCodeOAuth') {
+    return offering.authModes.includes('oauth') || offering.authModes.includes('deviceCode');
+  }
+  if (authMode === 'local' || authMode === 'connectUnsupported') {
+    return offering.authModes.includes('local');
+  }
+  if (authMode === 'deviceCodeOAuth') {
+    return offering.authModes.includes('oauth')
+      || offering.authModes.includes('deviceCode')
+      || (offering.kind === 'oauth-subscription' && offering.authModes.includes('local'));
+  }
+  return offering.authModes.includes('oauth') || offering.authModes.includes('deviceCode');
+}
 
 /**
  * Whether one declared upstream capability assigns a protocol+profile to a
@@ -1065,6 +1343,7 @@ function freezeProviderProductDescriptor(product: ProviderProductDescriptor): Pr
       credentialPrefixHints: [ ...offering.credentialPrefixHints ],
       modelDiscovery: { ...offering.modelDiscovery },
       quota: { ...offering.quota },
+      ...(offering.workloads ? { workloads: [...offering.workloads] } : {}),
     })),
   };
 }

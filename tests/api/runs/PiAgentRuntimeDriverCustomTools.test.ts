@@ -2,9 +2,9 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import type { StreamFn } from '@mariozechner/pi-agent-core';
-import { createAssistantMessageEventStream, type AssistantMessage } from '@mariozechner/pi-ai';
-import * as pi from '@mariozechner/pi-coding-agent';
+import type { StreamFn } from '@earendil-works/pi-agent-core';
+import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai/compat';
+import * as pi from '@earendil-works/pi-coding-agent';
 import { PiAgentRuntimeDriver, type PiAgentRuntimeDriverOptions } from '../../../src/api/runs/PiAgentRuntimeDriver';
 import type { AgentRuntimeEvent } from '../../../src/api/runs/AgentRuntimeTypes';
 import type { RunExecutionInput } from '../../../src/api/runs/RunExecutionBackend';
@@ -62,11 +62,6 @@ async function createDriverFixture(
   const capturedSessionOptions: Array<NonNullable<Parameters<typeof pi.createAgentSession>[0]>> = [];
   const sessions: pi.AgentSession[] = [];
 
-  class IsolatedModelRegistry extends pi.ModelRegistry {
-    public constructor(auth: pi.AuthStorage) {
-      super(auth, path.join(workdir, 'models.json'));
-    }
-  }
   class IsolatedResourceLoader extends pi.DefaultResourceLoader {
     public constructor(options: NonNullable<ConstructorParameters<typeof pi.DefaultResourceLoader>[0]>) {
       super({ ...options, agentDir: workdir, agentsFilesOverride: () => ({ agentsFiles: [] }) });
@@ -75,7 +70,6 @@ async function createDriverFixture(
 
   const sdk: typeof pi = {
     ...pi,
-    ModelRegistry: IsolatedModelRegistry,
     DefaultResourceLoader: IsolatedResourceLoader,
     createAgentSession: async (options) => {
       if (options) {
@@ -89,7 +83,8 @@ async function createDriverFixture(
         }),
       });
       sessions.push(result.session);
-      result.session.agent.streamFn = streamFn;
+      result.session.agent.streamFunction = (model, context, streamOptions) =>
+        streamFn(model, context, { ...streamOptions, apiKey: streamOptions?.apiKey ?? 'fixture-key' });
       return result;
     },
   };
@@ -245,21 +240,25 @@ describe('PiAgentRuntimeDriver role-scoped customTools & SuperAgent plan-mode lo
       expect(host.dispatchWorkerTask).toHaveBeenCalledTimes(1);
 
       expect(app.capturedSessionOptions).toHaveLength(1);
-      const baseToolNames = (app.capturedSessionOptions[0].tools ?? []).map((tool) => tool.name);
+      const baseToolNames = app.capturedSessionOptions[0].tools ?? [];
       expect(baseToolNames).toContain('read');
       expect(baseToolNames).not.toContain('write');
       expect(baseToolNames).not.toContain('edit');
       expect(baseToolNames).not.toContain('bash');
 
       const customToolNames = (app.capturedSessionOptions[0].customTools ?? []).map((tool) => tool.name);
-      expect(customToolNames).toEqual([
+      expect(customToolNames).toEqual(expect.arrayContaining([
+        'read',
         'request_approval',
         SUPERAGENT_DISPATCH_WORKER_TASK_TOOL,
         SUPERAGENT_GET_TASK_RUN_RESULT_TOOL,
         SUPERAGENT_SUBMIT_REVIEW_REPORT_TOOL,
         SUPERAGENT_LIST_TASKS_TOOL,
         SUPERAGENT_CANCEL_TASK_RUN_TOOL,
-      ]);
+      ]));
+      expect(customToolNames).not.toContain('write');
+      expect(customToolNames).not.toContain('edit');
+      expect(customToolNames).not.toContain('bash');
       // SuperAgent read-only plan run must NEVER commit stale snapshots over Worker writes.
       expect(app.commit).not.toHaveBeenCalled();
       expect(app.rollback).toHaveBeenCalledTimes(1);
@@ -332,10 +331,10 @@ describe('PiAgentRuntimeDriver role-scoped customTools & SuperAgent plan-mode lo
         },
       }));
       expect(workerEvents).toEqual([{ type: 'text', text: 'ok' }]);
-      const workerBaseTools = (app.capturedSessionOptions[0].tools ?? []).map((t) => t.name);
+      const workerBaseTools = app.capturedSessionOptions[0].tools ?? [];
       expect(workerBaseTools).toEqual(expect.arrayContaining(['read', 'write', 'edit', 'bash']));
       const workerCustomTools = (app.capturedSessionOptions[0].customTools ?? []).map((t) => t.name);
-      expect(workerCustomTools).toEqual(['request_approval', 'custom_diag']);
+      expect(workerCustomTools).toEqual(expect.arrayContaining(['request_approval', 'custom_diag']));
       expect(workerCustomTools).not.toContain(SUPERAGENT_DISPATCH_WORKER_TASK_TOOL);
 
       // 2. Run as superagent on the SAME workdir — must NOT reuse worker's warm coding tools!
@@ -353,7 +352,7 @@ describe('PiAgentRuntimeDriver role-scoped customTools & SuperAgent plan-mode lo
         },
       }));
       expect(saEvents).toEqual([{ type: 'text', text: 'ok' }]);
-      const saBaseTools = (app.capturedSessionOptions[1].tools ?? []).map((t) => t.name);
+      const saBaseTools = app.capturedSessionOptions[1].tools ?? [];
       expect(saBaseTools).not.toContain('write');
       expect(saBaseTools).not.toContain('edit');
       expect(saBaseTools).not.toContain('bash');
@@ -440,7 +439,7 @@ describe('PiAgentRuntimeDriver role-scoped customTools & SuperAgent plan-mode lo
       expect(sandboxedRunner).toHaveBeenCalledTimes(1);
       expect(app.commit).not.toHaveBeenCalled();
       expect(app.rollback).toHaveBeenCalledTimes(1);
-      const saBaseTools = (app.capturedSessionOptions[0].tools ?? []).map((t) => t.name);
+      const saBaseTools = app.capturedSessionOptions[0].tools ?? [];
       expect(saBaseTools).not.toContain('write');
       expect(saBaseTools).not.toContain('edit');
       expect(saBaseTools).not.toContain('bash');

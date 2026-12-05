@@ -247,7 +247,7 @@ export function mergeAgentProfileIntoRuntimeConfig(input: MergeAgentProfileInput
       id,
       displayName: id,
       systemPrompt: '',
-      executorType: runtimeConfig.runner.type,
+      executorType: runtimeConfig.runner.type === 'agy' ? 'pi' : runtimeConfig.runner.type,
       ...(effectiveRole ? { agentRole: effectiveRole } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),

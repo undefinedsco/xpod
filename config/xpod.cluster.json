@@ -2,7 +2,11 @@
   "@context": [
     "https://linkedsoftwaredependencies.org/bundles/npm/@solid/community-server/^8.0.0/components/context.jsonld",
     "https://linkedsoftwaredependencies.org/bundles/npm/@undefineds.co/xpod/^0.0.0/components/context.jsonld",
-    "https://linkedsoftwaredependencies.org/bundles/npm/asynchronous-handlers/^1.0.0/components/context.jsonld"
+    "https://linkedsoftwaredependencies.org/bundles/npm/asynchronous-handlers/^1.0.0/components/context.jsonld",
+    {
+      "clusterIdentifierBase": "ClusterIdentifierStrategy:_options_baseUrl",
+      "clusterIdentifierHosts": "ClusterIdentifierStrategy:_options_allowedHosts"
+    }
   ],
   "@graph": [
     {
@@ -13,12 +17,12 @@
     {
       "comment": "Identifier strategy that allows cluster root host and node subdomains.",
       "@id": "urn:undefineds:xpod:ClusterIdentifierStrategy",
-      "@type": "npmd:@undefineds.co/xpod/^0.0.0/dist/util/identifiers/ClusterIdentifierStrategy.jsonld#ClusterIdentifierStrategy",
-      "npmd:@undefineds.co/xpod/^0.0.0/dist/util/identifiers/ClusterIdentifierStrategy.jsonld#ClusterIdentifierStrategy_options_baseUrl": {
+      "@type": "ClusterIdentifierStrategy",
+      "clusterIdentifierBase": {
         "@id": "urn:solid-server:default:variable:baseUrl",
         "@type": "Variable"
       },
-      "npmd:@undefineds.co/xpod/^0.0.0/dist/util/identifiers/ClusterIdentifierStrategy.jsonld#ClusterIdentifierStrategy_options_allowedHosts": {
+      "clusterIdentifierHosts": {
         "@id": "urn:solid-server:default:variable:allowedHosts",
         "@type": "Variable"
       }

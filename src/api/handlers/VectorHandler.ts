@@ -1,9 +1,13 @@
 import type { ServerResponse } from 'node:http';
+import { readEmbeddingProviderHttpError } from '../../ai/service/EmbeddingProviderError';
 import { getLoggerFor } from 'global-logger-factory';
 import type { AuthenticatedRequest } from '../middleware/AuthMiddleware';
 import type { ApiServer } from '../ApiServer';
 import { getWebId, getAccountId, getDisplayName } from '../auth/AuthContext';
 import type { VectorService, VectorUpsertRequest, VectorSearchRequest, VectorDeleteRequest } from '../service/VectorService';
+import { GatewayProtocolError } from '../ai-gateway/errors';
+import { WorkloadAdmissionUnavailable } from '../ai-gateway/routing/WorkloadAdmission';
+import { readBoundedJsonBody } from '../http/readBoundedJsonBody';
 
 export interface VectorHandlerOptions {
   vectorService: VectorService;
@@ -135,6 +139,7 @@ export function registerVectorRoutes(server: ApiServer, options: VectorHandlerOp
       const result = await vectorService.search(searchRequest, auth, accessToken);
       sendJson(response, 200, result);
     } catch (error: any) {
+      if (sendWorkloadUnavailable(response, error)) return;
       logger.error(`Vector search error: ${error}`);
       sendJson(response, 500, {
         error: { message: error.message || 'Internal server error', code: 'internal_error' },
@@ -220,78 +225,78 @@ export function registerVectorRoutes(server: ApiServer, options: VectorHandlerOp
     }
   });
 
-  // POST /v1/embeddings - Generate embeddings (OpenAI-compatible)
-  server.post('/v1/embeddings', async (request, response, _params) => {
-    const auth = request.auth!;
-    const body = await readJsonBody(request);
+  registerEmbeddingRoute(server, vectorService);
+}
 
-    if (!body || typeof body !== 'object') {
-      sendJson(response, 400, {
-        error: { message: 'Request body must be a JSON object', code: 'invalid_body' },
-      });
+/** The public inference route is installed independently of vector index management. */
+export function registerEmbeddingRoute(server: ApiServer, vectorService: Pick<VectorService, 'embed' | 'embedBatch'>): void {
+  const logger = getLoggerFor('VectorHandler');
+  server.post('/v1/embeddings', async (request, response) => {
+    const auth = request.auth;
+    if (auth?.type !== 'solid' || !auth.webId) {
+      sendJson(response, 401, { error: { message: 'Embedding requests require a Solid WebID', code: 'invalid_request' } });
+      return;
+    }
+    // Invocation keys have separate protocol and model restrictions.
+    if (auth.internalInvocation || auth.viaGatewayApiKey || (auth.scopes && !auth.scopes.includes('inference:write'))) {
+      sendJson(response, 403, { error: { message: 'Embedding requests require direct Pod authority', code: 'invalid_request' } });
       return;
     }
 
-    const payload = body as Record<string, unknown>;
-
-    if (!payload.model || typeof payload.model !== 'string') {
-      sendJson(response, 400, {
-        error: { message: 'model is required', code: 'missing_model' },
-      });
+    const body = await readBoundedJsonBody(request, { limitBytes: 2 * 1024 * 1024 });
+    if (!body.ok) {
+      sendJson(response, body.status, { error: { message: body.error, code: 'invalid_body' } });
       return;
     }
 
-    if (!payload.input) {
-      sendJson(response, 400, {
-        error: { message: 'input is required', code: 'missing_input' },
-      });
+    if (!body.value || typeof body.value !== 'object' || Array.isArray(body.value)) {
+      sendJson(response, 400, { error: { message: 'Request body must be a JSON object', code: 'invalid_body' } });
       return;
     }
-
-    const userId = getWebId(auth) ?? getAccountId(auth) ?? 'anonymous';
-    const displayName = getDisplayName(auth) || userId;
+    const { model, input } = body.value as Record<string, unknown>;
+    if (typeof model !== 'string' || !model.trim()) {
+      sendJson(response, 400, { error: { message: 'model is required', code: 'missing_model' } });
+      return;
+    }
+    if (typeof input !== 'string' && !(Array.isArray(input) && input.every(value => typeof value === 'string'))) {
+      sendJson(response, 400, { error: { message: 'input must be a string or array of strings', code: 'invalid_input' } });
+      return;
+    }
 
     try {
-      const model = payload.model as string;
-      const input = payload.input;
-
-      logger.info(`Embedding request from ${displayName}, model: ${model}`);
-
-      let embeddings: number[][];
-
-      if (typeof input === 'string') {
-        const embedding = await vectorService.embed(input, model, auth);
-        embeddings = [embedding];
-      } else if (Array.isArray(input)) {
-        embeddings = await vectorService.embedBatch(input as string[], model, auth);
-      } else {
-        sendJson(response, 400, {
-          error: { message: 'input must be a string or array of strings', code: 'invalid_input' },
+      const embeddings = typeof input === 'string'
+        ? [ await vectorService.embed(input, model, auth) ]
+        : await vectorService.embedBatch(input, model, auth);
+      sendJson(response, 200, {
+        object: 'list',
+        data: embeddings.map((embedding, index) => ({ object: 'embedding', index, embedding })),
+        model,
+        usage: { prompt_tokens: 0, total_tokens: 0 },
+      });
+    } catch (error) {
+      if (sendWorkloadUnavailable(response, error)) return;
+      if (error instanceof GatewayProtocolError && error.status < 500) {
+        sendJson(response, error.status, { error: { message: error.message, code: error.code } });
+        return;
+      }
+      const providerFailure = readEmbeddingProviderHttpError(error);
+      if (providerFailure) {
+        if (providerFailure.retryAfter !== undefined) response.setHeader('Retry-After', providerFailure.retryAfter);
+        sendJson(response, providerFailure.status, {
+          error: { message: 'Embedding provider rejected the request', code: 'provider_error' },
         });
         return;
       }
-
-      // OpenAI-compatible response format
-      sendJson(response, 200, {
-        object: 'list',
-        data: embeddings.map((embedding, index) => ({
-          object: 'embedding',
-          index,
-          embedding,
-        })),
-        model,
-        usage: {
-          prompt_tokens: 0, // Not tracked
-          total_tokens: 0,
-        },
-      });
-    } catch (error: any) {
-      logger.error(`Embedding error: ${error}`);
-      sendJson(response, 500, {
-        error: { message: error.message || 'Internal server error', code: 'internal_error' },
-      });
+      logger.warn('Embedding request failed');
+      sendJson(response, 500, { error: { message: 'Embedding request failed', code: 'internal_error' } });
     }
   });
+}
+
+function sendWorkloadUnavailable(response: ServerResponse, error: unknown): boolean {
+  if (!(error instanceof WorkloadAdmissionUnavailable)) return false;
+  sendJson(response, 503, { error: { message: error.message, code: 'provider_error' } });
+  return true;
 }
 
 function getAccessToken(request: AuthenticatedRequest): string | undefined {

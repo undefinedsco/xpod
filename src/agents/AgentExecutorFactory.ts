@@ -1,11 +1,14 @@
 /**
  * Agent Executor Factory
  *
- * 从 Pod 读取凭证和 Provider 配置，创建对应的 Agent 执行器。
+ * 从 Pod 读取凭证和 Provider 配置，创建对应的进程内 Agent 执行器。
  *
  * 支持的执行器类型：
  * - codebuddy: CodeBuddy Agent SDK
- * - claude: Claude Agent SDK
+ *
+ * Claude 没有进程内 SDK 执行器：它只能由经过审核的官方 Claude ACP 适配器执行
+ * （src/api/runs/createReviewedAcpInstallation.ts）。`claude` 仍是 Pod .meta 与
+ * Run runner 引用的已接受标识，但本工厂对它 fail closed，不会启动任何进程。
  *
  * 使用流程：
  * 1. 从 Pod 读取 Provider 配置
@@ -22,15 +25,13 @@ import type {
   AiCredential,
   ProviderConfig,
   BaseExecutorOptions,
-  AIConnectionInvocationConfig,
 } from './types';
 import { Provider } from '../ai/schema/provider';
 import { Model } from '../ai/schema/model';
 import { Credential } from '../credential/schema/tables';
 import { ServiceType, CredentialStatus } from '../credential/schema/types';
 
-// 执行器实现（仅支持有完整 Agent SDK 的供应商）
-import { ClaudeExecutor } from './ClaudeExecutor';
+// 执行器实现（仅 CodeBuddy 提供完整的进程内 Agent SDK）
 import { CodeBuddyExecutor } from './CodeBuddyExecutor';
 
 const schema = {
@@ -40,9 +41,17 @@ const schema = {
 };
 
 /**
+ * 本工厂能够实例化的执行器类型。
+ *
+ * 这不是产品接受的全部执行器标识：`claude` 仍被 Pod .meta 与 Run runner
+ * 接受，但它只由经过审核的 ACP 适配器执行。
+ */
+export type SdkExecutorType = Extract<ExecutorType, 'codebuddy'>;
+
+/**
  * 支持的执行器类型
  */
-export const SUPPORTED_EXECUTOR_TYPES: ExecutorType[] = ['codebuddy', 'claude'];
+export const SUPPORTED_EXECUTOR_TYPES: readonly SdkExecutorType[] = ['codebuddy'];
 
 /**
  * Agent Executor Factory
@@ -62,10 +71,10 @@ export class AgentExecutorFactory {
   }
 
   /**
-   * 检查执行器类型是否支持
+   * 检查执行器类型是否能由本工厂实例化
    */
-  public isSupported(executorType: string): executorType is ExecutorType {
-    return SUPPORTED_EXECUTOR_TYPES.includes(executorType as ExecutorType);
+  public isSupported(executorType: string): executorType is SdkExecutorType {
+    return SUPPORTED_EXECUTOR_TYPES.includes(executorType as SdkExecutorType);
   }
 
   /**
@@ -73,6 +82,7 @@ export class AgentExecutorFactory {
    *
    * @param podBaseUrl Pod 根 URL
    * @param providerId 供应商 ID
+   * @param runtimeKind 运行时类型；无进程内 SDK 实现的类型返回 null
    * @param authenticatedFetch 带认证的 fetch 函数
    * @param webId 用户 WebID（可选）
    * @returns 执行器实例，如果未找到配置则返回 null
@@ -83,7 +93,6 @@ export class AgentExecutorFactory {
     runtimeKind: ExecutorType,
     authenticatedFetch: typeof fetch,
     webId?: string,
-    aiConnection?: AIConnectionInvocationConfig,
   ): Promise<IAgentExecutor | null> {
     try {
       const session = {
@@ -105,8 +114,9 @@ export class AgentExecutorFactory {
         return null;
       }
 
+      // Claude 等类型没有进程内 SDK 执行器，保持 fail closed，不回退到直接启动。
       if (!this.isSupported(runtimeKind)) {
-        this.logger.warn(`Unsupported runtime kind: ${runtimeKind}. Only 'codebuddy' and 'claude' are supported.`);
+        this.logger.debug(`No in-process SDK executor for runtime kind: ${runtimeKind}`);
         return null;
       }
 
@@ -124,43 +134,32 @@ export class AgentExecutorFactory {
         return null;
       }
 
-      if (runtimeKind === 'claude' && !aiConnection) {
-        this.logger.debug(`AI Connection invocation config is required for runtime kind: ${runtimeKind}`);
-        return null;
-      }
-
       // 3. 构建凭证对象
       const aiCredential: AiCredential = {
-        providerId: runtimeKind === 'claude' ? 'xpod' : selection.providerId,
-        apiKey: runtimeKind === 'claude' ? '' : selection.apiKey,
-        baseUrl: runtimeKind === 'claude' ? aiConnection?.baseUrl : selection.baseUrl,
-        proxyUrl: runtimeKind === 'claude' ? undefined : selection.proxyUrl,
-        projectId: runtimeKind === 'claude' ? undefined : (selection.credential as any).projectId ?? undefined,
-        organizationId: runtimeKind === 'claude' ? undefined : (selection.credential as any).organizationId ?? undefined,
+        providerId: selection.providerId,
+        apiKey: selection.apiKey,
+        baseUrl: selection.baseUrl,
+        proxyUrl: selection.proxyUrl,
+        projectId: (selection.credential as any).projectId ?? undefined,
+        organizationId: (selection.credential as any).organizationId ?? undefined,
       };
 
       // 4. 构建供应商配置
       const defaultModel = await this.resolveModelId(db, provider.defaultModel ?? provider.hasModel);
       const providerConfig: ProviderConfig = {
-        id: runtimeKind === 'claude' ? 'xpod' : provider.id,
-        displayName: runtimeKind === 'claude' ? 'Xpod AI Connection' : provider.displayName ?? provider.id,
+        id: provider.id,
+        displayName: provider.displayName ?? provider.id,
         executorType: runtimeKind,
-        baseUrl: runtimeKind === 'claude' ? aiConnection?.baseUrl : provider.baseUrl ?? undefined,
-        defaultModel: aiConnection?.model ?? defaultModel,
+        baseUrl: provider.baseUrl ?? undefined,
+        defaultModel,
         enabled: provider.enabled === 'true',
       };
 
       // 5. 创建执行器
       return this.createExecutor(runtimeKind, {
-        providerId: runtimeKind === 'claude' ? 'xpod' : providerId,
+        providerId,
         credential: aiCredential,
         providerConfig,
-        ...(aiConnection ? {
-          aiConnection: {
-            ...aiConnection,
-            model: aiConnection.model ?? defaultModel,
-          },
-        } : {}),
       });
     } catch (error) {
       this.logger.error(`Failed to create executor for provider ${providerId}:`, error);
@@ -232,40 +231,17 @@ export class AgentExecutorFactory {
   /**
    * 根据 executorType 创建执行器
    */
-  public createExecutor(executorType: ExecutorType, options: BaseExecutorOptions): IAgentExecutor {
+  public createExecutor(executorType: SdkExecutorType, options: BaseExecutorOptions): IAgentExecutor {
     switch (executorType) {
-      case 'claude':
-        return new ClaudeExecutor(options);
-
       case 'codebuddy':
         return new CodeBuddyExecutor(options);
 
       default:
         throw new Error(
-          `Unsupported executor type: ${executorType}. ` +
-          `Only 'codebuddy' and 'claude' are supported because they have complete Agent SDKs.`
+          `Unsupported executor type: ${String(executorType)}. ` +
+          `Only 'codebuddy' has an in-process Agent SDK executor; Claude runs only through the reviewed ACP adapter.`
         );
     }
-  }
-
-  /**
-   * 创建指定类型的执行器（直接使用凭证，不从 Pod 读取）
-   *
-   * 用于测试或已知凭证的场景。
-   */
-  public createDirect(
-    executorType: ExecutorType,
-    providerId: string,
-    credential: AiCredential,
-    aiConnection?: AIConnectionInvocationConfig,
-  ): IAgentExecutor {
-    return this.createExecutor(executorType, {
-      providerId: executorType === 'claude' && aiConnection ? 'xpod' : providerId,
-      credential: executorType === 'claude' && aiConnection
-        ? { providerId: 'xpod', apiKey: '', baseUrl: aiConnection.baseUrl }
-        : credential,
-      ...(aiConnection ? { aiConnection } : {}),
-    });
   }
 }
 

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-import { PodSolidFsSyncer, SolidFsConflictError, resolvePodResourceUrl } from '../../src/solidfs';
+import { LocalSolidFS, PodSolidFsSyncer, SolidFsConflictError, resolvePodResourceUrl } from '../../src/solidfs';
 import type { SolidFsChange, SolidFsManifest } from '../../src/solidfs';
 
 const TEST_DATA_ROOT = path.resolve('.test-data', 'pod-solidfs-syncer');
@@ -27,6 +27,33 @@ describe('PodSolidFsSyncer', () => {
     const manifest = manifestFor('https://pod.example/alice/projects/demo/');
 
     expect(resolvePodResourceUrl(change, manifest)).toBe('https://pod.example/alice/.data/chat/default/index.ttl');
+  });
+
+  it('commits direct Markdown and text changes through the Pod HTTP authority', async () => {
+    const root = await tempWorkspace();
+    const workspace = 'https://pod.example/alice/project/';
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(null, { status: 201 }));
+    const fs = new LocalSolidFS({ syncer: new PodSolidFsSyncer({ fetch: fetchMock as unknown as typeof fetch }) });
+    try {
+      const materialized = await fs.prepare({
+        workspace, sourcePath: root, projection: 'direct',
+        context: {
+          auth: { type: 'solid', webId: 'https://pod.example/alice#me', accessToken: 'fixture-token', tokenType: 'Bearer' },
+        },
+      });
+      await writeFile(path.join(root, 'notes.md'), '# Pod note');
+      await writeFile(path.join(root, 'run.log'), 'Task output');
+      await writeFile(path.join(root, 'untracked.bin'), new Uint8Array([0, 1]));
+      await materialized.commit();
+      expect(fetchMock.mock.calls.map(([url, init]) => ({
+        url, method: init.method, contentType: new Headers(init.headers).get('Content-Type'),
+      }))).toEqual([
+        { url: workspace + 'notes.md', method: 'PUT', contentType: 'text/markdown' },
+        { url: workspace + 'run.log', method: 'PUT', contentType: 'text/plain' },
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it('PUTs changed RDF files through the authenticated Pod HTTP surface', async () => {

@@ -1,26 +1,23 @@
 import type { StoreContext } from '../chatkit/store';
 import { RdfRunContextRetriever, type RdfRunContextRetrieverOptions } from '../runs/RdfRunContextRetriever';
 import type { RunContextRetriever } from '../runs/RunExecutionBackend';
-import {
-  LocalQleverNativeSparqlClient,
-  PostgresRdfEngine,
-  SolidRdfEngine,
-  type RdfAccessScope,
-  type RdfEngineLike,
-} from '../../storage/rdf';
+import { PostgresRdfEngine } from '../../storage/rdf/PostgresRdfEngine';
+import { SolidRdfEngine } from '../../storage/rdf/SolidRdfEngine';
+import type { RdfAccessScope } from '../../storage/rdf/RdfAccessScope';
+import type { RdfEngineLike } from '../../storage/rdf/types';
 import type { ApiContainerConfig } from './types';
 import type { PodChatKitStore } from '../chatkit';
 import type { EmbeddingService } from '../../ai/service';
 import type { AuthContext } from '../auth/AuthContext';
 import { hasSolidClientCredentialsAuthority } from '../auth/AuthContext';
 import { PodRdfAccessScopeResolver } from '../runs/PodRdfAccessScopeResolver';
+import type { AiGatewayService } from '../ai-gateway/AiGatewayService';
 import type { PodAccessFetchProvider } from '../ai-gateway/pod/OwnerPodAccess';
 import type { PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
 import {
   DEFAULT_RDF_VECTOR_PROJECTION_POLICY_VERSION,
   normalizeRdfVectorModelVersion,
   RdfSearchIndexingService,
-  type RdfSearchAiConfig,
 } from '../service/RdfSearchIndexingService';
 
 export interface ApiRunContextRetrieverDependencies {
@@ -28,6 +25,7 @@ export interface ApiRunContextRetrieverDependencies {
   podBaseUrlResolver?: PodBaseUrlResolver;
   chatKitStore?: Pick<PodChatKitStore, 'getAiConfig'>;
   embeddingService?: Partial<Pick<EmbeddingService, 'embed' | 'embedBatch'>>;
+  gateway?: Pick<AiGatewayService, 'runInteractiveEmbedding'>;
 }
 
 export function createApiRdfEngine(config: ApiContainerConfig): RdfEngineLike | undefined {
@@ -42,12 +40,6 @@ export function createApiRdfEngine(config: ApiContainerConfig): RdfEngineLike | 
       index: { path },
       textIndex: { path },
       vectorIndex: { path },
-      nativeSparqlClient: new LocalQleverNativeSparqlClient({
-        args: [
-          '--sqlite-path',
-          path,
-        ],
-      }),
     });
   }
 
@@ -95,15 +87,14 @@ export function createApiRdfSearchIndexingService(
   rdfEngine: RdfEngineLike | undefined,
   dependencies: ApiRunContextRetrieverDependencies = {},
 ): RdfSearchIndexingService | undefined {
-  const { chatKitStore, embeddingService } = dependencies;
-  const embedBatch = embeddingService?.embedBatch;
-  if (!rdfEngine || !chatKitStore || !embedBatch) {
+  const { embeddingService } = dependencies;
+  const embedBatch = embeddingService?.embedBatch?.bind(embeddingService);
+  if (!rdfEngine || !embedBatch) {
     return undefined;
   }
 
   return new RdfSearchIndexingService({
     rdfEngine,
-    store: chatKitStore,
     embeddingService: { embedBatch },
   });
 }
@@ -111,8 +102,8 @@ export function createApiRdfSearchIndexingService(
 function createRunContextEmbeddingProvider(
   dependencies: ApiRunContextRetrieverDependencies,
 ): RdfRunContextRetrieverOptions<StoreContext>['embedding'] | undefined {
-  const { chatKitStore, embeddingService } = dependencies;
-  const embed = embeddingService?.embed;
+  const { chatKitStore, embeddingService, gateway } = dependencies;
+  const embed = embeddingService?.embed?.bind(embeddingService);
   if (!chatKitStore || !embed) {
     return undefined;
   }
@@ -127,18 +118,24 @@ function createRunContextEmbeddingProvider(
       ...input.context,
       userId: auth.webId,
       auth,
-    }) as RdfSearchAiConfig | undefined;
+    });
     if (!config?.embeddingModel || !config.apiKey) {
       return undefined;
     }
 
+    const credential = {
+      provider: config.providerId,
+      apiKey: config.apiKey,
+      baseUrl: config.baseUrl,
+      proxyUrl: config.proxyUrl,
+    };
+    const model = config.embeddingModel;
+    const embedding = gateway ? await gateway.runInteractiveEmbedding({
+      webId: auth.webId, provider: config.providerId, credentialIri: config.credentialIri,
+    }, (signal) => embed(input.prompt, credential, model, signal))
+      : await embed(input.prompt, credential, model);
     return {
-      embedding: await embed(input.prompt, {
-        provider: config.providerId,
-        apiKey: config.apiKey,
-        baseUrl: config.baseUrl,
-        proxyUrl: config.proxyUrl,
-      }, config.embeddingModel),
+      embedding,
       provider: config.providerId,
       model: config.embeddingModel,
       modelVersion: normalizeRdfVectorModelVersion(config.embeddingModelVersion),

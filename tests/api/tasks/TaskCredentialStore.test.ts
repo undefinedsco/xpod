@@ -10,6 +10,7 @@ import {
 } from '../../../src/api/tasks/TaskCredentialDatabase';
 import {
   createTaskCredentialSource,
+  createTaskExecutionGrantVerifier,
   TASK_CREDENTIAL_ENCRYPTION_FAILED,
   TASK_CREDENTIAL_NOT_ACTIVE,
   TASK_CREDENTIAL_NOT_FOUND,
@@ -18,12 +19,34 @@ import {
   TaskCredentialStore,
 } from '../../../src/api/tasks/TaskCredentialStore';
 import { DeploymentRootKeyProvider, SecretCellVault } from '../../../src/security/secret-cell';
+import { AiConnectionsInvocationKeyIssuer } from '../../../src/api/ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
+import { AesInvocationTokenCodec } from '../../../src/api/ai-gateway/auth/InvocationTokenCodec';
 
 const OWNER = 'https://pod.example/alice/profile/card#me';
 const OTHER_OWNER = 'https://pod.example/bob/profile/card#me';
 const ISSUER = 'https://pod.example/';
 const CLIENT_ID = 'alice-client';
 const CLIENT_SECRET = 'super-secret-value';
+const POD = 'https://pod.example/alice/';
+const SESSION = 'fixture-local-session';
+
+function localProofFixture(store: TaskCredentialStore, issuer = ISSUER) {
+  let now = new Date();
+  const signer = new AiConnectionsInvocationKeyIssuer({
+    codec: new AesInvocationTokenCodec({ active: { kid: 'fixture', secret: Buffer.alloc(32, 9).toString('base64url') } }),
+    deployment: 'local', baseUrl: 'https://pod.example/v1', ttlMs: 60_000, now: () => now,
+  });
+  return {
+    verifier: createTaskExecutionGrantVerifier({ store, issuer, verifiesLocalExecution: input => signer.verifiesLocalExecution(input) }),
+    async signed(credentialRef: string, version: number, clientSecret = CLIENT_SECRET) {
+      const { localExecutionProof } = await signer.issueForLocalExecution({
+        auth: { type: 'solid', webId: OWNER, viaApiKey: true, authorizedPodUrl: POD, clientId: CLIENT_ID, clientSecret },
+      }, { credentialRef, version }, SESSION);
+      return { webId: OWNER, podUrl: POD, clientId: CLIENT_ID, clientSecret, sessionId: SESSION, proof: localExecutionProof! };
+    },
+    expire() { now = new Date(now.getTime() + 61_000); },
+  };
+}
 
 function vaultFor(keyId = 'k1'): SecretCellVault {
   return new SecretCellVault({
@@ -97,6 +120,27 @@ describe('TaskCredentialStore', () => {
     expect(String(rows[0].sealedSecret)).not.toContain(CLIENT_SECRET);
     expect(rows[0].sealedSecretKeyId).toBe('k1');
     expect(JSON.parse(String(rows[0].sealedSecret))).toMatchObject({ algorithm: 'AES-256-GCM' });
+  });
+
+  it('preserves rows across a fresh factory handle and Store', async () => {
+    const directory = await temporaryDirectory();
+    const url = `sqlite:${path.join(directory, 'tasks.sqlite')}`;
+    const first = new TaskCredentialStore({ database: getTaskCredentialDatabase(url), vault: vaultFor() });
+    const granted = await first.grant({
+      ownerWebId: OWNER,
+      issuer: ISSUER,
+      clientId: CLIENT_ID,
+      clientSecret: CLIENT_SECRET,
+      status: 'active',
+    });
+
+    // A fresh handle at the same URL is the in-process analogue of a restarted deployment: the
+    // awaited Store initializer must leave the existing table and its rows untouched.
+    resetTaskCredentialDatabases();
+    const second = new TaskCredentialStore({ database: getTaskCredentialDatabase(url), vault: vaultFor() });
+    await expect(second.lease({ credentialRef: granted.credentialRef, ownerWebId: OWNER }))
+      .resolves.toMatchObject({ clientId: CLIENT_ID, clientSecret: CLIENT_SECRET });
+    expect(await second.listForOwner(OWNER)).toHaveLength(1);
   });
 
   it('does not let a pending grant run, and activates it on request', async () => {
@@ -474,5 +518,79 @@ describe('createTaskCredentialSource', () => {
     const source = createTaskCredentialSource({ store, issuer: ISSUER });
 
     await expect(source.activeFor(OWNER)).resolves.toMatchObject({ version: 2, clientId: 'alice-client-2' });
+  });
+
+  it('requires a device proof for the exact owner, Pod and active grant', async () => {
+    const directory = await temporaryDirectory();
+    const { store } = await storeAt(directory);
+    const granted = await store.grant({
+      ownerWebId: OWNER,
+      issuer: ISSUER,
+      clientId: CLIENT_ID,
+      clientSecret: CLIENT_SECRET,
+      status: 'active',
+    });
+    const { verifier, signed, expire } = localProofFixture(store);
+    const input = await signed(granted.credentialRef, 1);
+
+    await expect(verifier.verify(input))
+      .resolves.toEqual({ credentialRef: granted.credentialRef, version: 1 });
+    for (const candidate of [
+      { ...input, proof: '' },
+      { ...input, clientSecret: 'not-the-secret' },
+      { ...input, clientId: 'other-client' },
+      { ...input, webId: OTHER_OWNER },
+      { ...input, podUrl: 'https://pod.example/bob/' },
+      { ...input, sessionId: 'other-session' },
+    ]) {
+      await expect(verifier.verify(candidate)).resolves.toBeUndefined();
+    }
+    await expect(localProofFixture(store, 'https://elsewhere.example/').verifier.verify(input)).resolves.toBeUndefined();
+    expire();
+    await expect(verifier.verify(input)).resolves.toBeUndefined();
+  });
+
+  it('stops recognizing a grant once it is revoked or rotated', async () => {
+    const directory = await temporaryDirectory();
+    const { store } = await storeAt(directory);
+    const granted = await store.grant({
+      ownerWebId: OWNER,
+      issuer: ISSUER,
+      clientId: CLIENT_ID,
+      clientSecret: CLIENT_SECRET,
+      status: 'active',
+    });
+    const { verifier, signed } = localProofFixture(store);
+    const old = await signed(granted.credentialRef, 1);
+
+    await store.rotate(granted.credentialRef, {
+      clientId: CLIENT_ID, clientSecret: 'rotated-secret', expectedVersion: 1,
+    });
+    await expect(verifier.verify(old))
+      .resolves.toBeUndefined();
+    await expect(verifier.verify({ ...old, clientSecret: 'rotated-secret' })).resolves.toBeUndefined();
+    const current = await signed(granted.credentialRef, 2, 'rotated-secret');
+    await expect(verifier.verify(current))
+      .resolves.toEqual({ credentialRef: granted.credentialRef, version: 2 });
+
+    await store.revoke(granted.credentialRef);
+    await expect(verifier.verify(current)).resolves.toBeUndefined();
+  });
+
+  it('does not treat verification as a use of the credential', async () => {
+    const directory = await temporaryDirectory();
+    const { store } = await storeAt(directory);
+    const granted = await store.grant({
+      ownerWebId: OWNER,
+      issuer: ISSUER,
+      clientId: CLIENT_ID,
+      clientSecret: CLIENT_SECRET,
+      status: 'active',
+    });
+    const { verifier, signed } = localProofFixture(store);
+    await verifier.verify(await signed(granted.credentialRef, 1));
+    const [summary] = await store.listForOwner(OWNER);
+    expect(summary).toMatchObject({ credentialRef: granted.credentialRef, status: 'active' });
+    expect(summary?.lastUsedAt).toBeUndefined();
   });
 });

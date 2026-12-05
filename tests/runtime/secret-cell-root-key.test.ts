@@ -1,9 +1,9 @@
+import { assertCompleteDigest, collectChildStdout } from '../helpers/collectChildStdout';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { resolvePersistentGatewayLocatorSecret, secretPathForGatewayLocatorDatabase } from '../../src/runtime/gateway-locator-secret';
 import { resolvePersistentSecretCellRootKey, secretPathForSecretCellDatabase } from '../../src/runtime/secret-cell-root-key';
 import { SecretCellVault } from '../../src/security/secret-cell';
 
@@ -20,20 +20,14 @@ function fixture() {
 const context = { ownerWebId: 'https://pod.example/#me', resourceIri: 'https://pod.example/task/one', predicate: 'https://undefineds.co/ns#secret', field: 'clientSecret', schemaVersion: 'v1' };
 
 describe('Persistent local SecretCell root key', () => {
-  it('decrypts after restart and keeps its key independent of locator rotation', async () => {
-    const { options, databaseUrl, file, root } = fixture();
+  it('decrypts after restart with the same persistent root key', async () => {
+    const { options, file, root } = fixture();
     const firstRootKeys = resolvePersistentSecretCellRootKey(options);
     const first = new SecretCellVault({ rootKeys: firstRootKeys });
     const plaintext = new TextEncoder().encode('test-task-grant');
     const envelope = await first.seal(plaintext, context);
     expect(envelope.wrappedDek.keyId).toBe('local-v1');
-    const locator = resolvePersistentGatewayLocatorSecret(options);
-    expect(Buffer.from(firstRootKeys.getActiveKey().key).equals(Buffer.from(locator, 'base64url'))).toBe(false);
-    const locatorPath = secretPathForGatewayLocatorDatabase(databaseUrl)!;
     expect(file).toBe(path.join(root, '.xpod', 'secrets', 'secret-cell-root-key'));
-    expect(file).not.toBe(locatorPath);
-    fs.unlinkSync(locatorPath);
-    resolvePersistentGatewayLocatorSecret(options);
     const restarted = new SecretCellVault({ rootKeys: resolvePersistentSecretCellRootKey(options) });
     await expect(restarted.open(envelope, context)).resolves.toEqual(plaintext);
     if (process.platform !== 'win32') {
@@ -46,8 +40,8 @@ describe('Persistent local SecretCell root key', () => {
   it('gives simultaneous first-start processes the same complete key', async () => {
     const { databaseUrl, file } = fixture();
     const digests = await Promise.all([childDigest(databaseUrl), childDigest(databaseUrl)]);
+    digests.forEach(assertCompleteDigest);
     expect(new Set(digests).size).toBe(1);
-    expect(digests[0]).toMatch(/^[0-9a-f]{64}$/u);
     expect(fs.readdirSync(path.dirname(file))).toEqual(['secret-cell-root-key']);
   });
 
@@ -95,16 +89,11 @@ describe('Persistent local SecretCell root key', () => {
 });
 
 function childDigest(databaseUrl: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let digest = '';
-    const child = spawn('bun', ['--no-env-file', '-e', `
-      import { createHash } from 'node:crypto';
-      import { resolvePersistentSecretCellRootKey } from './src/runtime/secret-cell-root-key.ts';
-      const provider = resolvePersistentSecretCellRootKey({ databaseUrl: process.env.XPOD_TEST_DATABASE_URL, edition: 'local' });
-      process.stdout.write(createHash('sha256').update(provider.getActiveKey().key).digest('hex'));
-    `], { cwd: process.cwd(), env: { ...process.env, XPOD_TEST_DATABASE_URL: databaseUrl }, stdio: ['ignore', 'pipe', 'ignore'] });
-    child.stdout.on('data', chunk => { digest += chunk.toString(); });
-    child.once('error', reject);
-    child.once('exit', code => code === 0 ? resolve(digest) : reject(new Error(`SecretCell child exited with ${code}`)));
-  });
+  const child = spawn('bun', ['--no-env-file', '-e', `
+    import { createHash } from 'node:crypto';
+    import { resolvePersistentSecretCellRootKey } from './src/runtime/secret-cell-root-key.ts';
+    const provider = resolvePersistentSecretCellRootKey({ databaseUrl: process.env.XPOD_TEST_DATABASE_URL, edition: 'local' });
+    process.stdout.write(createHash('sha256').update(provider.getActiveKey().key).digest('hex'));
+  `], { cwd: process.cwd(), env: { ...process.env, XPOD_TEST_DATABASE_URL: databaseUrl }, stdio: ['ignore', 'pipe', 'ignore'] });
+  return collectChildStdout(child);
 }

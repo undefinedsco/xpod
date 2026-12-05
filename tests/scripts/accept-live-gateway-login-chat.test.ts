@@ -2,12 +2,74 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
-import { createOwnerCredentialFetch, prepareManagedLocalAcceptancePod } from '../../scripts/accept-live-gateway-login-chat';
+import { createOwnerCredentialFetch, prepareManagedLocalAcceptancePod, prepareManagedLocalAcceptancePods, parseKeyFile,
+  requirePlatformBuiltinMode, requireReadOnlyPlatformBuiltin, selectDiscoveredModels } from '../../scripts/accept-live-gateway-login-chat';
 import { ProvisionCodeCodec } from '../../src/provision/ProvisionCodeCodec';
 import { createProvisionReceipt } from '../../src/provision/ProvisionReceiptCodec';
 import ts from 'typescript';
 
 describe('real running Xpod login-to-chat acceptance runner', () => {
+  it('shares the existing secret-file parser with the packaged desktop producer', () => {
+    const spec = parseKeyFile('provider=deepseek\napiKey=fixture-only\nexpectedModels=actual-model,other\nbaseUrl=https://api.example/v1\n');
+    expect(spec).toMatchObject({ id: 'deepseek', apiKey: 'fixture-only', expected: ['actual-model', 'other'], baseUrl: 'https://api.example/v1' });
+    expect(parseKeyFile('provider=unknown\napiKey=fixture-only')).toBeUndefined();
+    expect(parseKeyFile('provider=deepseek\napiKey=')).toBeUndefined();
+  });
+  it('treats explicit expectedModels as a requirement instead of falling back to unrelated models', () => {
+    const declared = parseKeyFile('provider=custom\napiKey=fixture-only\nbaseUrl=https://id-rc.example/v1\nexpectedModels=linx-lite\n');
+    expect(declared).toMatchObject({ id: 'custom', offeringId: 'openai-compatible', expected: ['linx-lite'], expectedSource: 'declared' });
+    expect(selectDiscoveredModels(declared!, [{ id: 'linx' }, { id: 'linx-lite' }]).map(model => model.id)).toEqual(['linx-lite']);
+    expect(() => selectDiscoveredModels(declared!, [{ id: 'unrelated' }, { id: 'also-unrelated' }]))
+      .toThrow('missing declared model(s): linx-lite');
+    // Named legacy keys keep the existing default-filter behaviour so unrelated diagnostics do not
+    // start failing on a provider whose default model list legitimately changed.
+    const legacy = parseKeyFile('OPENAI_API_KEY=fixture-only\n');
+    expect(legacy?.expectedSource).toBe('default');
+    expect(selectDiscoveredModels(legacy!, [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }]).map(model => model.id))
+      .toEqual(['a', 'b', 'c']);
+  });
+
+  it('fails the builtin flag closed outside cloud mode and on a non-1 value', () => {
+    expect(requirePlatformBuiltinMode(undefined, 'local')).toBe(false);
+    expect(requirePlatformBuiltinMode('', 'standalone')).toBe(false);
+    expect(requirePlatformBuiltinMode('1', 'cloud')).toBe(true);
+    expect(() => requirePlatformBuiltinMode('1', 'local')).toThrow('only supported for cloud mode');
+    expect(() => requirePlatformBuiltinMode('1', 'standalone')).toThrow('only supported for cloud mode');
+    expect(() => requirePlatformBuiltinMode('true', 'cloud')).toThrow('exactly 1');
+  });
+
+  it('requires the actual read-only builtin projection with both static models', () => {
+    const builtinProviderPool = {
+      id: 'xpod-builtin',
+      name: 'Xpod',
+      status: 'available',
+      builtin: true,
+      readOnly: true,
+      offerings: [],
+      credentials: [],
+      selectedModels: [
+        { id: 'linx', provider: 'xpod-builtin', displayName: 'linx', protocols: ['chatCompletions', 'responses'] },
+        { id: 'linx-lite', provider: 'xpod-builtin', displayName: 'linx-lite', protocols: ['chatCompletions', 'responses'] },
+      ],
+    };
+    // The real route answers `{ data: [...] }`; the bare array is accepted only as the same list.
+    expect(requireReadOnlyPlatformBuiltin({ data: [builtinProviderPool] }))
+      .toEqual({ id: 'xpod-builtin', models: ['linx', 'linx-lite'] });
+    expect(requireReadOnlyPlatformBuiltin([builtinProviderPool])).toEqual({ id: 'xpod-builtin', models: ['linx', 'linx-lite'] });
+    expect(() => requireReadOnlyPlatformBuiltin({ data: [] })).toThrow('exactly one');
+    expect(() => requireReadOnlyPlatformBuiltin({ data: [{
+      ...builtinProviderPool, selectedModels: [builtinProviderPool.selectedModels[0]],
+    }] })).toThrow('exactly the static model list');
+    expect(() => requireReadOnlyPlatformBuiltin({ data: [{
+      ...builtinProviderPool, selectedModels: [builtinProviderPool.selectedModels[0], { ...builtinProviderPool.selectedModels[1], provider: 'openai' }],
+    }] })).toThrow('different provider');
+    expect(() => requireReadOnlyPlatformBuiltin({ data: [{ ...builtinProviderPool, readOnly: false }] }))
+      .toThrow('read-only');
+    expect(() => requireReadOnlyPlatformBuiltin({ data: [
+      builtinProviderPool, { ...builtinProviderPool, id: 'other-builtin' },
+    ] })).toThrow('exactly one');
+  });
+
   it('type-checks the real canary against the current client and Pod store contracts', () => {
     const entry = path.resolve('scripts/accept-live-gateway-login-chat.ts');
     const program = ts.createProgram([entry], {
@@ -35,15 +97,22 @@ describe('real running Xpod login-to-chat acceptance runner', () => {
     expect(script).not.toContain('normalizeAcceptanceName(`accept-${ACCEPT_ID}`)');
   });
 
-  it('registers and verifies a CSS client credential as an Xpod Gateway API Key', async () => {
+  it('verifies an Account-issued client credential wrapper without a Gateway key route', async () => {
     const script = await readFile(path.resolve('scripts/accept-live-gateway-login-chat.ts'), 'utf8');
 
-    expect(script).toContain('await client.createGatewayKey');
-    expect(script).toContain('await client.listGatewayKeys');
-    expect(script).not.toContain('revealGatewayKey');
-    expect(script).toContain('await client.deleteGatewayKey');
+    // Xpod keys are Account client credentials: the canary issues through the
+    // Account control, wraps once, and authenticates /v1/models with the wrapper.
+    // It must not touch the removed Gateway key routes or the retired Pod-side
+    // registration the client no longer offers.
+    expect(script).toContain('await createCloudClientCredentials');
+    expect(script).toContain('Account client-credentials collection');
     expect(script).toContain('revocation is verified during cleanup');
-    expect(script).not.toContain('await client.updateGatewayKey');
+    expect(script).not.toContain('/api/ai/gateway/keys');
+    expect(script).not.toContain('createGatewayKey');
+    expect(script).not.toContain('listGatewayKeys');
+    expect(script).not.toContain('deleteGatewayKey');
+    expect(script).not.toContain('revealGatewayKey');
+    expect(script).not.toContain('updateGatewayKey');
     expect(script).not.toContain('function codingClientKey');
     expect(script).not.toContain('Bearer sk- wrapper accepted');
     expect(script).not.toContain('Buffer.from(`${clientId}:${clientSecret}`)');
@@ -78,11 +147,12 @@ describe('real running Xpod login-to-chat acceptance runner', () => {
     );
   });
 
-  it('pins live acceptance to the selected Local Gateway and RC Pod authority', async () => {
+  it('pins live acceptance to the selected Xpod root and RC Pod authority', async () => {
     const script = await readFile(path.resolve('scripts/accept-live-gateway-login-chat.ts'), 'utf8');
 
-    expect(script).toContain('process.env.XPOD_LIVE_GATEWAY_URL');
-    expect(script).not.toContain('XPOD_LIVE_EXPECTED_POD_HOST_SUFFIX');
+    expect(script).toContain('process.env.XPOD_BASE_URL');
+    expect(script).not.toContain('XPOD_LIVE_GATEWAY_URL');
+    expect(script).not.toContain('XPOD_LIVE_BASE_URL');
     expect(script).toContain('Local route points at');
     expect(script).toContain('Canonical Pod route must use HTTPS');
     expect(script).toContain('Canonical Pod route is not a Cloud-assigned protocol address');
@@ -267,6 +337,38 @@ describe('managed Local live acceptance provisioning protocol', () => {
       expect(calls[index].init?.credentials).toBe('include');
     }
     expect(new Headers(calls[1].init?.headers).get('authorization')).toBe('Bearer fixture-local-callback');
+  });
+
+  it('prepares one authoritative Cloud identity and verifies two independent Local bindings to it', async () => {
+    const secondPodUrl = `${canonicalBaseUrl}bob/`;
+    const secondReceipt = createProvisionReceipt({ secret: 'fixture-private-receipt-key',
+      podName: 'bob', webId, podUrl: secondPodUrl });
+    const { calls, fetchImpl } = protocol([
+      { webId, webIdLink: 'link-1' }, { webId, podUrl, provisionReceipt: receipt },
+      { webId, pod: podUrl, podResource: `${controls.account.pod}pod-1/`,
+        webIdResource: `${baseUrl}.account/account/account-1/webid/link-1/` },
+      { bindings: [{ webId, storageUrl: podUrl }] },
+      { webId, podUrl: secondPodUrl, provisionReceipt: secondReceipt },
+      { webId, pod: secondPodUrl, podResource: `${controls.account.pod}pod-2/`,
+        webIdResource: `${baseUrl}.account/account/account-1/webid/link-1/` },
+      { bindings: [{ webId, storageUrl: podUrl }, { webId, storageUrl: secondPodUrl }] },
+    ]);
+    await expect(prepareManagedLocalAcceptancePods({ ...options, usernames: ['alice', 'bob'], fetchImpl }))
+      .resolves.toEqual([{ webId, storageUrl: podUrl }, { webId, storageUrl: secondPodUrl }]);
+    expect(calls.filter(call => call.url === controls.account.profile)).toHaveLength(1);
+    expect(calls.filter(call => call.url === `${localBaseUrl}provision/pods`)
+      .map(call => JSON.parse(call.init?.body as string))).toEqual([
+      { podName: 'alice', webId }, { podName: 'bob', webId },
+    ]);
+    expect(JSON.parse(calls[5].init?.body as string).settings.provisionReceipt).toBe(secondReceipt);
+  });
+
+  it('refuses an empty or repeated Pod selection before creating an account identity', async () => {
+    for (const usernames of [[], ['alice', 'alice']]) {
+      const fetchImpl = vi.fn();
+      await expect(prepareManagedLocalAcceptancePods({ ...options, usernames, fetchImpl })).rejects.toThrow();
+      expect(fetchImpl).not.toHaveBeenCalled();
+    }
   });
 
   const finalized = { webId, pod: podUrl, podResource: `${controls.account.pod}pod-1/`,

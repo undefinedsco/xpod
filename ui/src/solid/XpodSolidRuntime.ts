@@ -1,6 +1,6 @@
 import { initializeBrowserSparql } from './initializeBrowserSparql';
 import { InMemoryStorage, Session } from '@inrupt/solid-client-authn-browser';
-import type { IStorage } from '@inrupt/solid-client-authn-core';
+import { SOLID_CLIENT_AUTHN_KEY_PREFIX, type IStorage } from '@inrupt/solid-client-authn-core';
 import { createSolidAccessRouteFetch, type AccessRoute } from '@undefineds.co/solid-sdk/access-route';
 import {
   createPodRuntime,
@@ -352,8 +352,7 @@ function inruptStorageKey(namespace: XpodInruptStorageNamespace, key: string): s
 function readActiveRestoreIssuer(storage?: Storage): string | undefined {
   try {
     // Inrupt owns this global pointer even when its record storage is namespaced.
-    // KEY_CURRENT_SESSION is `solidClientAuthn:currentSession` (SOLID_CLIENT_AUTHN_KEY_PREFIX).
-    const id = getOptionalPersistentStorage()?.getItem('solidClientAuthn:currentSession');
+    const id = getOptionalPersistentStorage()?.getItem(`${SOLID_CLIENT_AUTHN_KEY_PREFIX}currentSession`);
     if (!id) return undefined;
     const record = storage?.getItem(inruptStorageKey('insecure', `solidClientAuthenticationUser:${id}`));
     if (!record) return undefined;
@@ -414,15 +413,23 @@ export async function resolveXpodLoginContext(
     if (response?.status === 404) return { oidcIssuer: normalizeXpodOidcIssuer(fallbackIssuer) };
     const status = response?.ok
       ? await Promise.race([response.json().catch(() => undefined), deadline]) as {
-        managed?: unknown; oidcIssuer?: unknown; provisionCode?: unknown; publicUrl?: unknown; routes?: unknown;
+        managed?: unknown; oidcIssuer?: unknown; cloudUrl?: unknown; provisionCode?: unknown; publicUrl?: unknown; routes?: unknown;
       } | undefined
       : undefined;
     const provisionedIssuer = normalizeXpodOidcIssuer(status?.oidcIssuer);
     const storageRoot = normalizeXpodOidcIssuer(status?.publicUrl);
-    const routeContext = storageRoot ? { provisionRouteStatus: {
-      managed: status?.managed === true,
-      storageRoot,
+    // `cloudUrl` is what the node itself reports as its paired Cloud API origin.
+    // It is not trusted here: the hosted adapter re-derives the tenant from the
+    // verified issuer before any request is made.
+    const cloudUrl = normalizeXpodOidcIssuer(status?.cloudUrl);
+    // `managed` is carried as the node stated it, including "absent": the
+    // hosted adapter must not read a missing field as "unmanaged" and fall back
+    // to a Gateway that cannot sign for the platform.
+    const routeContext = storageRoot || cloudUrl ? { provisionRouteStatus: {
+      ...(typeof status?.managed === 'boolean' ? { managed: status.managed } : {}),
+      ...(storageRoot ? { storageRoot } : {}),
       oidcIssuer: provisionedIssuer,
+      ...(cloudUrl ? { cloudUrl } : {}),
       routes: normalizeAdvertisedAccessRoutes(status?.routes),
     } } : {};
     if (status?.managed === false) {

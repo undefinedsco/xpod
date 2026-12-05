@@ -4,9 +4,23 @@ import type { AuthContext } from '../auth/AuthContext';
 import { GatewayProtocolError } from './errors';
 import type { GatewayEvent, GatewayProtocol } from './types';
 import type { GatewayModelProjection } from './routing/ModelRouter';
+import { gatewayModelIdentity, parseGatewayModelList } from './models/GatewayModelProjection';
+import { parseSseStream, type ProviderSseEvent } from '../service/provider-http-transport';
+import {
+  parseAnthropicMessagesSse,
+  parseCompatibleChatSse,
+  parseOpenAiResponsesSse,
+} from './providers/ProviderRuntimeAdapter';
+import { retryAfterDelayMs } from '../../util/retry-after';
+import {
+  DEFAULT_INFERENCE_IDLE_MS,
+  StreamLiveness,
+  callerAbortReason,
+  streamWithLiveness,
+} from './StreamLiveness';
 
 const DEFAULT_TIMEOUT_MS = 3_000;
-const INFERENCE_TIMEOUT_MS = 60_000;
+const INFERENCE_TIMEOUT_MS = DEFAULT_INFERENCE_IDLE_MS;
 
 const PROTOCOL_PATH: Record<GatewayProtocol, string> = {
   chatCompletions: '/v1/chat/completions',
@@ -14,8 +28,46 @@ const PROTOCOL_PATH: Record<GatewayProtocol, string> = {
   anthropic: '/v1/messages',
 };
 
+/** Keep the pre-extraction Cloud timeout contract: 502 before headers, 504 during the stream. */
+function livenessTimeoutError(liveness: StreamLiveness): GatewayProtocolError {
+  if (liveness.timedOutPhase === 'response') {
+    return new GatewayProtocolError('Cloud inference is unreachable', {
+      code: 'provider_error',
+      status: 502,
+    });
+  }
+  return new GatewayProtocolError('Cloud stream timed out waiting for upstream activity', {
+    code: 'provider_error',
+    status: 504,
+  });
+}
+
+async function cancelResponseBody(response: Response | undefined): Promise<void> {
+  try {
+    await response?.body?.cancel();
+  } catch {
+    // Already errored, locked or closed by the parser (or by the transport after an abort).
+  }
+}
+
 export interface CloudGatewayModelsClientOptions {
   cloudGatewayOrigin: string;
+  /**
+   * Upstream API base that already carries its version prefix (for example `http://ai-gateway/v1`).
+   * When set, `/v1/...` paths are resolved beneath it instead of the origin root.
+   */
+  apiBaseUrl?: string;
+  /** Overrides how the upstream is authenticated; defaults to forwarding the caller's Solid Bearer token. */
+  authorize?: (auth: AuthContext) => string | undefined;
+  /** Last-moment request body rewrite (model mapping, end-user attribution). */
+  rewriteBody?: (body: unknown, auth: AuthContext) => unknown;
+  /**
+   * This client authenticates with a deployment-held secret instead of the caller's forwarded
+   * identity. Such a client must never surface upstream text (it can echo the key) and must not
+   * follow redirects with the Authorization header: `redirect: 'error'` keeps the secret on the
+   * configured origin.
+   */
+  deploymentOwned?: boolean;
   fetch?: typeof fetch;
   timeoutMs?: number;
   inferenceTimeoutMs?: number;
@@ -32,20 +84,34 @@ export class CloudGatewayModelsClient {
   private readonly logger = getLoggerFor(this);
   public readonly modelsUrl: string;
   private readonly origin: string;
+  private readonly apiBase?: string;
+  private readonly authorize: (auth: AuthContext) => string | undefined;
+  private readonly rewriteBody?: (body: unknown, auth: AuthContext) => unknown;
+  private readonly deploymentOwned: boolean;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly inferenceTimeoutMs: number;
 
   public constructor(options: CloudGatewayModelsClientOptions) {
     this.origin = `${options.cloudGatewayOrigin.replace(/\/+$/u, '')}/`;
-    this.modelsUrl = new URL('/v1/models', this.origin).href;
+    this.apiBase = options.apiBaseUrl ? `${options.apiBaseUrl.replace(/\/+$/u, '')}/` : undefined;
+    this.authorize = options.authorize ?? callerIdentityAuthorization;
+    this.rewriteBody = options.rewriteBody;
+    this.deploymentOwned = options.deploymentOwned === true;
+    this.modelsUrl = this.upstreamUrl('/v1/models');
     this.fetchImpl = options.fetch ?? fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.inferenceTimeoutMs = options.inferenceTimeoutMs ?? INFERENCE_TIMEOUT_MS;
   }
 
+  private upstreamUrl(path: string): string {
+    return this.apiBase
+      ? new URL(path.replace(/^\/v1\//u, ''), this.apiBase).href
+      : new URL(path, this.origin).href;
+  }
+
   public async listModels(auth: AuthContext): Promise<GatewayModelProjection[]> {
-    const authorization = callerIdentityAuthorization(auth);
+    const authorization = this.authorize(auth);
     if (!authorization) {
       return [];
     }
@@ -58,15 +124,16 @@ export class CloudGatewayModelsClient {
           authorization,
         },
         signal: AbortSignal.timeout(this.timeoutMs),
+        ...(this.deploymentOwned ? { redirect: 'error' as const } : {}),
       });
       if (!response.ok) {
         this.logger.warn(`Cloud /v1/models returned ${response.status}; keeping local models only`);
         await response.arrayBuffer().catch(() => undefined);
         return [];
       }
-      return parseCloudModelList(await response.json());
+      return parseGatewayModelList(await response.json(), { fallbackOwner: 'cloud' });
     } catch (error) {
-      this.logger.warn(`Cloud /v1/models unreachable; keeping local models only: ${errorMessage(error)}`);
+      this.logger.warn(`Cloud /v1/models unreachable; keeping local models only: ${safeFailureCode(error)}`);
       return [];
     }
   }
@@ -83,9 +150,22 @@ export class CloudGatewayModelsClient {
       stream: false,
       accept: 'application/json',
     });
-    const payload = await readJsonObject(response);
+    const payload = await readJsonObject(response, this.deploymentOwned);
     if (!response.ok) {
-      throw cloudInferenceError(response.status, payload);
+      throw cloudInferenceError(
+        response.status,
+        payload,
+        this.deploymentOwned,
+        trustedRetryAfter(response),
+      );
+    }
+    if (!payload) {
+      // Only a deployment-owned upstream gets here: a 2xx body that is not a JSON object is a
+      // protocol failure, never a successful empty answer. The raw text is never surfaced.
+      throw new GatewayProtocolError('Deployment model inference failed', {
+        code: 'provider_error',
+        status: 502,
+      });
     }
     return payload;
   }
@@ -97,15 +177,124 @@ export class CloudGatewayModelsClient {
     signal?: AbortSignal;
     invocationMetadata?: GatewayInvocationMetadata;
   }): AsyncIterable<GatewayEvent> {
-    const response = await this.inferenceResponse({
-      ...input,
-      stream: true,
-      accept: 'text/event-stream',
-    });
-    if (!response.ok) {
-      throw cloudInferenceError(response.status, await readJsonObject(response).catch(() => undefined));
+    const liveness = new StreamLiveness(this.inferenceTimeoutMs, input.signal);
+    let response: Response | undefined;
+    let completed = false;
+    let upstreamError = false;
+    try {
+      response = await this.inferenceResponse({
+        ...input,
+        stream: true,
+        accept: 'text/event-stream',
+        liveness,
+      });
+      liveness.responseReceived();
+      if (!response.ok) {
+        // The upstream status and (for the forwarded-identity client) its error text are the
+        // meaningful failure; a slow or truncated error body must not replace them with a timeout.
+        upstreamError = true;
+        const payload = await readJsonObject(response, this.deploymentOwned).catch(() => undefined);
+        throw cloudInferenceError(
+          response.status,
+          payload,
+          this.deploymentOwned,
+          trustedRetryAfter(response),
+        );
+      }
+      const events = this.protocolStream(response, input.protocol, input.auth);
+      yield* streamWithLiveness(events, liveness);
+      completed = true;
+    } catch (error) {
+      if (input.signal?.aborted) {
+        throw callerAbortReason(input.signal);
+      }
+      if (upstreamError) {
+        throw error;
+      }
+      if (liveness.expired) {
+        const timeout = livenessTimeoutError(liveness);
+        // A deployment-owned failure stays opaque and key-free; only its status is tightened.
+        if (this.deploymentOwned) {
+          throw new GatewayProtocolError('Deployment model stream failed', {
+            code: 'provider_error',
+            status: timeout.status,
+          });
+        }
+        throw timeout;
+      }
+      throw error;
+    } finally {
+      liveness.dispose();
+      if (!completed) {
+        await cancelResponseBody(response);
+      }
     }
-    yield* parseCloudSse(response);
+  }
+
+  /**
+   * Both handoff paths decode the canonical upstream protocols with the same strict parsers used
+   * by Provider runtimes. A real Responses/Messages transcript (`response.output_text.delta`,
+   * tools, usage, `response.completed`/`message_stop`) and a full compatible Chat transcript
+   * (reasoning, tools, finish chunk, usage-only chunk, `[DONE]`) therefore mean the same thing
+   * whether the request is forwarded with the caller identity or authenticated by the deployment.
+   *
+   * Every deployment-owned reader/protocol failure is replaced with an opaque Gateway error: a
+   * malformed frame or upstream error can quote the deployment key, and neither its message,
+   * stack, cause nor details may leave this method. The forwarded-identity client keeps the
+   * upstream message, which the Cloud gateway wrote for this caller.
+   */
+  private async *protocolStream(
+    response: Response,
+    protocol: GatewayProtocol,
+    auth: AuthContext,
+  ): AsyncIterable<GatewayEvent> {
+    if (!response.body) {
+      throw streamEndedError(this.deploymentOwned, 'before emitting any gateway event');
+    }
+    const secret = this.deploymentOwned
+      ? this.authorize(auth)?.replace(/^Bearer\s+/iu, '')
+      : undefined;
+    let decoder: AsyncIterable<GatewayEvent>;
+    try {
+      const events = parseSseStream(response.body);
+      decoder = protocol === 'responses'
+        ? parseOpenAiResponsesSse(events, secret)
+        : protocol === 'chatCompletions'
+          ? chatProtocolEvents(events, secret, {
+            fallbackId: this.deploymentOwned ? 'deployment' : 'cloud',
+            deriveId: !this.deploymentOwned,
+          })
+          : parseAnthropicMessagesSse(events, secret);
+    } catch (error) {
+      throw this.deploymentOwned ? opaqueDeploymentStreamError(error) : error;
+    }
+    let started = false;
+    let completed = false;
+    try {
+      for await (const event of decoder) {
+        if (event.type === 'response.started') {
+          started = true;
+        } else if (!started) {
+          // Compatible transcripts may omit the assistant role (Chat) or the opening frame
+          // (Messages) that the shared decoders use to announce a response. Keep the existing
+          // envelope without inventing text.
+          started = true;
+          yield { type: 'response.started', id: this.deploymentOwned ? 'deployment' : 'cloud' };
+        }
+        if (event.type === 'response.completed') {
+          completed = true;
+        }
+        yield event;
+      }
+    } catch (error) {
+      throw this.deploymentOwned ? opaqueDeploymentStreamError(error) : error;
+    }
+    if (!completed) {
+      throw streamEndedError(
+        this.deploymentOwned,
+        started ? 'before completion' : 'before emitting any gateway event',
+      );
+    }
   }
 
   private async inferenceResponse(input: {
@@ -116,18 +305,25 @@ export class CloudGatewayModelsClient {
     accept: string;
     signal?: AbortSignal;
     invocationMetadata?: GatewayInvocationMetadata;
+    /** Streaming liveness guard; absent for the non-streaming JSON contract. */
+    liveness?: StreamLiveness;
   }): Promise<Response> {
-    const authorization = callerIdentityAuthorization(input.auth);
+    const authorization = this.authorize(input.auth);
     if (!authorization) {
       throw new GatewayProtocolError('Cloud inference requires a forwardable Solid Bearer identity', {
         code: 'credential_unavailable',
         status: 403,
       });
     }
-    const timeout = AbortSignal.timeout(this.inferenceTimeoutMs);
-    const linked = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
-    const url = new URL(PROTOCOL_PATH[input.protocol], this.origin).href;
-    const body = withStreamFlag(input.body, input.stream);
+    const timeout = input.liveness ? undefined : AbortSignal.timeout(this.inferenceTimeoutMs);
+    const linked = input.liveness
+      ? input.liveness.signal
+      : input.signal && timeout
+        ? AbortSignal.any([input.signal, timeout])
+        : input.signal ?? timeout;
+    const url = this.upstreamUrl(PROTOCOL_PATH[input.protocol]);
+    const rewritten = this.rewriteBody ? this.rewriteBody(input.body, input.auth) : input.body;
+    const body = withStreamFlag(rewritten, input.stream);
     try {
       return await this.fetchImpl(url, {
         method: 'POST',
@@ -139,13 +335,22 @@ export class CloudGatewayModelsClient {
         },
         body: JSON.stringify(body),
         signal: linked,
+        ...(this.deploymentOwned ? { redirect: 'error' as const } : {}),
       });
     } catch (error) {
-      this.logger.warn(`Cloud ${PROTOCOL_PATH[input.protocol]} unreachable: ${errorMessage(error)}`);
+      if (input.signal?.aborted) {
+        throw callerAbortReason(input.signal);
+      }
+      if (input.liveness?.expired) {
+        throw livenessTimeoutError(input.liveness);
+      }
+      this.logger.warn(`Cloud ${PROTOCOL_PATH[input.protocol]} unreachable: ${safeFailureCode(error)}`);
       throw new GatewayProtocolError('Cloud inference is unreachable', {
         code: 'provider_error',
         status: 502,
-        cause: error,
+        // A raw fetch error can carry the request URL, headers or response text. A
+        // deployment-owned client never retains it; the forwarded-identity contract keeps it.
+        ...(this.deploymentOwned ? {} : { cause: error }),
       });
     }
   }
@@ -183,10 +388,10 @@ export function unionGatewayModelLists(
   local: readonly GatewayModelProjection[],
   cloud: readonly GatewayModelProjection[],
 ): GatewayModelProjection[] {
-  const seen = new Set(local.map((model) => model.id.toLowerCase()));
-  const merged = [...local];
-  for (const model of cloud) {
-    const key = model.id.toLowerCase();
+  const seen = new Set<string>();
+  const merged: GatewayModelProjection[] = [];
+  for (const model of [...local, ...cloud]) {
+    const key = gatewayModelIdentity(model);
     if (seen.has(key)) {
       continue;
     }
@@ -210,73 +415,6 @@ export function callerIdentityAuthorization(auth: AuthContext): string | undefin
   return `Bearer ${accessToken}`;
 }
 
-function parseCloudModelList(payload: unknown): GatewayModelProjection[] {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return [];
-  }
-  const data = (payload as { data?: unknown }).data;
-  if (!Array.isArray(data)) {
-    return [];
-  }
-  const models: GatewayModelProjection[] = [];
-  const seen = new Set<string>();
-  for (const item of data) {
-    const model = projectCloudModel(item);
-    if (!model) {
-      continue;
-    }
-    const key = model.id.toLowerCase();
-    if (seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    models.push(model);
-  }
-  return models;
-}
-
-function projectCloudModel(item: unknown): GatewayModelProjection | undefined {
-  if (!item || typeof item !== 'object' || Array.isArray(item)) {
-    return undefined;
-  }
-  const record = item as Record<string, unknown>;
-  const id = typeof record.id === 'string' ? record.id.trim() : '';
-  if (!id) {
-    return undefined;
-  }
-  const ownedBy = typeof record.owned_by === 'string' && record.owned_by.trim()
-    ? record.owned_by.trim()
-    : 'cloud';
-  const projection: GatewayModelProjection = {
-    id,
-    object: 'model',
-    owned_by: ownedBy,
-  };
-  if (typeof record.context_window === 'number' && Number.isFinite(record.context_window)) {
-    projection.context_window = record.context_window;
-  }
-  if (record.capabilities && typeof record.capabilities === 'object' && !Array.isArray(record.capabilities)) {
-    projection.capabilities = record.capabilities as GatewayModelProjection['capabilities'];
-  }
-  if (Array.isArray(record.protocols)) {
-    projection.protocols = record.protocols.filter((value): value is NonNullable<GatewayModelProjection['protocols']>[number] =>
-      typeof value === 'string');
-  }
-  if (record.custom === true) {
-    projection.custom = true;
-  }
-  if (typeof record.display_name === 'string' && record.display_name.trim()) {
-    projection.display_name = record.display_name.trim();
-  }
-  if (record.modalities && typeof record.modalities === 'object' && !Array.isArray(record.modalities)) {
-    projection.modalities = record.modalities as GatewayModelProjection['modalities'];
-  }
-  if (Array.isArray(record.custom_capabilities)) {
-    projection.custom_capabilities = record.custom_capabilities.filter((value): value is string => typeof value === 'string');
-  }
-  return projection;
-}
-
 function withStreamFlag(body: unknown, stream: boolean): unknown {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return body;
@@ -284,139 +422,157 @@ function withStreamFlag(body: unknown, stream: boolean): unknown {
   return { ...(body as Record<string, unknown>), stream };
 }
 
-async function readJsonObject(response: Response): Promise<Record<string, unknown>> {
+async function readJsonObject(
+  response: Response,
+  strict = false,
+): Promise<Record<string, unknown> | undefined> {
   const payload = await response.json().catch(() => undefined);
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return {};
+    return strict ? undefined : {};
   }
   return payload as Record<string, unknown>;
 }
 
-function cloudInferenceError(status: number, payload: Record<string, unknown> | undefined): GatewayProtocolError {
+/**
+ * Upstream failure as the gateway reports it.
+ *
+ * The forwarded-identity client keeps the upstream message (the Cloud gateway wrote it for this
+ * caller). A deployment-owned client must not: an ai-gateway/LiteLLM error routinely quotes the
+ * submitted key or request, and that text would reach logs and the browser. For that client only a
+ * status-derived message and a whitelisted machine code survive.
+ */
+function cloudInferenceError(
+  status: number,
+  payload: Record<string, unknown> | undefined,
+  deploymentOwned = false,
+  retryAfter?: string,
+): GatewayProtocolError {
   const error = payload?.error;
   const record = error && typeof error === 'object' && !Array.isArray(error)
     ? error as Record<string, unknown>
     : undefined;
+  const details = retryAfter ? { retryAfter } : undefined;
+  if (deploymentOwned) {
+    const code = record?.code === 'model_not_available' || record?.code === 'credential_unavailable' || record?.code === 'invalid_request'
+      ? record.code
+      : 'provider_error';
+    const upstreamStatus = typeof record?.status === 'number'
+      && Number.isInteger(record.status) && record.status >= 400 && record.status <= 599
+      ? record.status
+      : status;
+    return new GatewayProtocolError('Deployment model inference failed', {
+      code,
+      status: upstreamStatus,
+      ...(details ? { details } : {}),
+    });
+  }
   const message = typeof record?.message === 'string' && record.message.trim()
     ? record.message.trim()
     : `Cloud inference failed with HTTP ${status}`;
   const code = record?.code === 'model_not_available' || record?.code === 'credential_unavailable' || record?.code === 'invalid_request'
     ? record.code
-    : status >= 500 ? 'provider_error' : 'provider_error';
+    : 'provider_error';
   return new GatewayProtocolError(message, {
     code,
     status: typeof record?.status === 'number' ? record.status : status,
+    ...(details ? { details } : {}),
   });
 }
 
-async function* parseCloudSse(response: Response): AsyncIterable<GatewayEvent> {
-  if (!response.body) {
-    throw new GatewayProtocolError('Cloud stream ended before emitting any gateway event', {
-      code: 'provider_error',
-      status: 502,
-    });
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let started = false;
-  let completed = false;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
+/** The upstream's `Retry-After` is trusted only when it parses as delay-seconds or an HTTP date. */
+function trustedRetryAfter(response: Response): string | undefined {
+  const value = response.headers.get('retry-after')?.trim();
+  return value && retryAfterDelayMs(value) !== undefined ? value : undefined;
+}
+
+/** Truncation/empty-stream failure, opaque for the deployment-owned client. */
+function streamEndedError(deploymentOwned: boolean, detail: string): GatewayProtocolError {
+  return new GatewayProtocolError(
+    deploymentOwned ? 'Deployment model stream failed' : `Cloud stream ended ${detail}`,
+    { code: 'provider_error', status: 502 },
+  );
+}
+
+/**
+ * Canonical Chat completion ordering and trace identity.
+ *
+ * A standard Chat transcript sends the `finish_reason` chunk first, then an optional usage-only
+ * chunk, then `[DONE]`. The shared decoder announces completion at the finish chunk, so consuming
+ * it eagerly would drop the trailing usage. Hold completion until the decoder is exhausted, and
+ * yield every later metadata event first. The shared decoder also announces the response only on
+ * an assistant-role delta; compatible providers may omit it, so supply the upstream `id` as the
+ * envelope instead of inventing text.
+ */
+async function* chatProtocolEvents(
+  events: AsyncIterable<ProviderSseEvent>,
+  secret: string | undefined,
+  envelope: { fallbackId: string; deriveId: boolean },
+): AsyncIterable<GatewayEvent> {
+  let upstreamId: string | undefined;
+  let sawDone = false;
+  const tapped = async function*(): AsyncIterable<ProviderSseEvent> {
+    for await (const event of events) {
+      if (event.data === '[DONE]') {
+        // `[DONE]` is the canonical Chat terminator, not a payload. End the decoder here so a
+        // provider that keeps the socket open cannot hang the completion, and so the SSE reader
+        // closes/cancels its body as soon as the answer is finished.
+        sawDone = true;
+        return;
       }
-      buffer += decoder.decode(value, { stream: true });
-      const frames = buffer.split('\n\n');
-      buffer = frames.pop() ?? '';
-      for (const frame of frames) {
-        const data = sseData(frame);
-        if (data === undefined) {
-          continue;
-        }
-        if (data === '[DONE]') {
-          if (started && !completed) {
-            completed = true;
-            yield { type: 'response.completed', finishReason: 'stop' };
-          }
-          return;
-        }
-        let payload: unknown;
+      if (envelope.deriveId && !upstreamId) {
         try {
-          payload = JSON.parse(data);
+          const parsed = JSON.parse(event.data) as { id?: unknown };
+          if (typeof parsed?.id === 'string' && parsed.id.trim()) {
+            upstreamId = parsed.id.trim();
+          }
         } catch {
-          continue;
+          // The canonical decoder ignores malformed frames and so does the id tap.
         }
-        for (const event of eventsFromCloudChunk(payload, started)) {
-          if (event.type === 'response.started') {
-            started = true;
-          }
-          if (event.type === 'response.completed') {
-            if (completed) {
-              continue;
-            }
-            completed = true;
-          }
-          yield event;
-        }
+      }
+      yield event;
+    }
+  };
+  let started = false;
+  let completion: GatewayEvent | undefined;
+  for await (const event of parseCompatibleChatSse(tapped(), secret)) {
+    if (event.type === 'response.started') {
+      // A new response identity closes the previous one; its trailing usage has already been
+      // emitted by the canonical decoder above.
+      if (completion) {
+        yield completion;
+        completion = undefined;
+        started = false;
+      }
+      started = true;
+      yield event;
+    } else if (event.type === 'response.completed') {
+      completion = event;
+      started = true;
+    } else {
+      if (!started) {
+        started = true;
+        yield { type: 'response.started', id: upstreamId ?? envelope.fallbackId };
+      }
+      yield event;
+      if (completion) {
+        // The trailing metadata (normally a usage-only chunk) is now captured. Emit it before the
+        // terminal event and finish here instead of waiting for `[DONE]` or for the socket to
+        // close, either of which a provider may delay.
+        yield completion;
+        return;
       }
     }
-  } finally {
-    reader.releaseLock();
   }
-  if (!started) {
-    throw new GatewayProtocolError('Cloud stream ended before emitting any gateway event', {
-      code: 'provider_error',
-      status: 502,
-    });
-  }
-  if (!completed) {
+  if (completion) {
+    if (!started) {
+      yield { type: 'response.started', id: upstreamId ?? envelope.fallbackId };
+    }
+    yield completion;
+  } else if (sawDone && started) {
+    // `[DONE]` is an explicit terminal marker: a provider may omit the finish chunk. Its absence
+    // is not truncation, so complete with the canonical default instead of failing the stream.
     yield { type: 'response.completed', finishReason: 'stop' };
   }
-}
-
-function sseData(frame: string): string | undefined {
-  const lines = frame.split(/\r?\n/u)
-    .map((line) => line.startsWith('data:') ? line.slice(5).trim() : undefined)
-    .filter((line): line is string => line !== undefined);
-  if (lines.length === 0) {
-    return undefined;
-  }
-  return lines.join('\n');
-}
-
-function eventsFromCloudChunk(payload: unknown, started: boolean): GatewayEvent[] {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return [];
-  }
-  const record = payload as Record<string, unknown>;
-  const events: GatewayEvent[] = [];
-  if (!started) {
-    const id = typeof record.id === 'string' && record.id.trim() ? record.id.trim() : 'cloud';
-    events.push({ type: 'response.started', id });
-  }
-  const choice = Array.isArray(record.choices) ? record.choices[0] : undefined;
-  const delta = choice && typeof choice === 'object' && !Array.isArray(choice)
-    ? (choice as Record<string, unknown>).delta
-    : undefined;
-  const deltaRecord = delta && typeof delta === 'object' && !Array.isArray(delta)
-    ? delta as Record<string, unknown>
-    : undefined;
-  const content = typeof deltaRecord?.content === 'string' ? deltaRecord.content
-    : typeof (choice as { message?: { content?: unknown } } | undefined)?.message?.content === 'string'
-      ? String((choice as { message: { content: string } }).message.content)
-      : undefined;
-  if (content) {
-    events.push({ type: 'text.delta', text: content });
-  }
-  const finish = choice && typeof choice === 'object' && !Array.isArray(choice)
-    ? (choice as Record<string, unknown>).finish_reason
-    : undefined;
-  if (typeof finish === 'string' && finish && finish !== 'null') {
-    events.push({ type: 'response.completed', finishReason: finish });
-  }
-  return events;
 }
 
 function originOf(value: string | undefined): string | undefined {
@@ -430,6 +586,50 @@ function originOf(value: string | undefined): string | undefined {
   }
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+/**
+ * Error diagnostics safe for a log line: a machine code, never the free-form message. Fetch
+ * failures carry request URLs and sometimes request text in `message`, and the deployment-owned
+ * upstream also sees the Authorization header.
+ */
+const SAFE_FETCH_FAILURE_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ETIMEDOUT',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CLOSED',
+  'UND_ERR_ABORTED',
+  'ERR_INVALID_URL',
+  'CERT_HAS_EXPIRED',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+]);
+
+/** Deployment-owned failure diagnostics: a known transport code, never arbitrary error text. */
+function safeFailureCode(error: unknown): string {
+  if (error instanceof Error && error.name === 'AbortError') {
+    return 'aborted';
+  }
+  const code = (error as { code?: unknown } | undefined)?.code;
+  if (typeof code === 'string' && SAFE_FETCH_FAILURE_CODES.has(code)) {
+    return code;
+  }
+  if (error instanceof Error && error.name === 'TypeError') {
+    return 'network_error';
+  }
+  return 'request_failed';
+}
+
+function opaqueDeploymentStreamError(error: unknown): never {
+  const status = error instanceof GatewayProtocolError && error.status >= 400 && error.status <= 599
+    ? error.status
+    : 502;
+  throw new GatewayProtocolError('Deployment model stream failed', {
+    code: 'provider_error',
+    status,
+  });
 }

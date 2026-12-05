@@ -6,6 +6,13 @@ export const OIDC_ISSUER_ENV_KEYS = [
 
 export const DEFAULT_LOCAL_OIDC_ISSUER = 'https://id.undefineds.co/';
 
+export const OFFICIAL_CLOUD_IDENTITY_ORIGIN = new URL(DEFAULT_LOCAL_OIDC_ISSUER).origin;
+
+const officialApiByIdentityOrigin = new Map([
+  [OFFICIAL_CLOUD_IDENTITY_ORIGIN, 'https://api.undefineds.co'],
+  ['https://id.undefineds.cn', 'https://api.undefineds.cn'],
+]);
+
 function cleanEnvValue(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
   return trimmed ? trimmed : undefined;
@@ -55,9 +62,37 @@ export function isLoopbackIssuer(issuer: string | undefined): boolean {
   }
 }
 
-export function cloudApiEndpointFromIssuer(issuer: string): string {
-  const identity = new URL(issuer);
-  return identity.origin === 'https://id.undefineds.co'
-    ? 'https://api.undefineds.co'
-    : identity.origin;
+export function cloudApiEndpointFromIssuer(issuer: string, rememberedApiEndpoint?: string): string {
+  const { origin } = new URL(issuer);
+  const officialApi = officialApiByIdentityOrigin.get(origin);
+  // Older Local registrations could store the issuer itself as the API URL.
+  // Canonicalize only that exact origin for a declared official tenant.
+  if (officialApi && (!rememberedApiEndpoint || rememberedApiEndpoint.replace(/\/$/u, '') === origin)) {
+    return officialApi;
+  }
+  return rememberedApiEndpoint ?? origin;
+}
+
+/**
+ * Resolve the CLI-visible issuer for a Local/Cloud runtime.
+ *
+ * Explicit environment configuration wins (loopback included). A remembered
+ * issuer is residue from an earlier run, so it only counts when the network can
+ * still serve it -- a loopback one points every login at a port with no listener.
+ * An unconfigured Local runtime falls back to the official Cloud identity.
+ */
+export function resolveCliOidcIssuer(
+  env: RuntimeEnv,
+  provisionedIssuer?: string,
+  edition?: string,
+): string | undefined {
+  const explicit = resolveExternalOidcIssuer(env);
+  if (explicit) {
+    return explicit;
+  }
+  const remembered = resolveExternalOidcIssuer({ SOLID_OIDC_ISSUER: provisionedIssuer });
+  if (remembered && !isLoopbackIssuer(remembered)) {
+    return remembered;
+  }
+  return edition === 'local' ? DEFAULT_LOCAL_OIDC_ISSUER : undefined;
 }

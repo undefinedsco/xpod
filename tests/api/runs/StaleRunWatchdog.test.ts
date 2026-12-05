@@ -10,7 +10,7 @@ import {
   advanceCausalChain,
   createRootCausalChain,
 } from '../../../src/api/runs/CausalChain';
-import { InngestRunExecutionBackend } from '../../../src/api/runs/InngestRunExecutionBackend';
+import { InlineRunExecutionBackend } from '../../../src/api/runs/InlineRunExecutionBackend';
 import type {
   RunExecutionBackend,
   RunExecutionInput,
@@ -1226,7 +1226,7 @@ describe('StaleRunWatchdog & TaskMaterializer lease heartbeats', () => {
     });
 
     const inngestClient = new RecordingInngestClient();
-    const backend = new InngestRunExecutionBackend({
+    const backend = new InlineRunExecutionBackend({
       client: inngestClient as any,
       durableDelivery: false,
       executeInline: true,

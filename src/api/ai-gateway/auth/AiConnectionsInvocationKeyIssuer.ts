@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { AgentActorTokenContext, AuthContext, SolidAuthContext, TaskCredentialBinding } from '../../auth/AuthContext';
 import type { StoreContext } from '../../chatkit/store';
 import type { AIConnectionInvocationConfig } from '../../../agents/types';
@@ -9,6 +10,8 @@ import {
   type GatewayDeployment,
   type InvocationTokenCodec,
 } from './InvocationTokenCodec';
+import { normalizeVerifiedPodRoot } from '../pod/PodBaseUrlResolver';
+import { LOCAL_EXECUTION_PROOF_SCOPE, type LocalExecutionGrant, type LocalExecutionProofInput } from './LocalExecutionProof';
 
 const WORKER_INVOCATION_SCOPES = ['models:read', 'inference:write'];
 const SUPERAGENT_INVOCATION_SCOPES = ['models:read', 'inference:write', 'sparql:read', 'orchestrate:tasks'];
@@ -93,6 +96,46 @@ export class AiConnectionsInvocationKeyIssuer {
     return this.issueScoped(auth, WORKER_INVOCATION_SCOPES, model);
   }
 
+  /** The installed device has already re-leased its exact task grant and bound the Pod. */
+  public async issueForLocalExecution(context: StoreContext, grant: LocalExecutionGrant,
+    sessionId: string): Promise<AIConnectionInvocationConfig> {
+    const auth = requireTrustedSolidAuth(context.auth as AuthContext | undefined);
+    if (this.deployment !== 'local' || !auth.viaApiKey || !auth.authorizedPodUrl || !sessionId) {
+      throw new Error('Local execution proof requires the authorized Pod and session');
+    }
+    const invocation = await this.issue(context);
+    const issuedAt = this.now();
+    const localExecutionProof = this.codec.encode({
+      deployment: this.deployment,
+      issuer: this.issuer,
+      audience: this.audience,
+      webId: auth.webId,
+      podUrl: auth.authorizedPodUrl,
+      scopes: [LOCAL_EXECUTION_PROOF_SCOPE],
+      issuedAt,
+      expiresAt: new Date(issuedAt.getTime() + this.ttlMs),
+      jti: executionGrantBinding(grant, sessionId),
+    });
+    return { ...invocation, localExecutionProof };
+  }
+
+  public verifiesLocalExecution(input: LocalExecutionProofInput & LocalExecutionGrant): boolean {
+    if (this.deployment !== 'local') return false;
+    const claims = this.codec.decode(input.proof);
+    if (!claims) return false;
+    const now = this.now().getTime();
+    try {
+      return claims.deployment === this.deployment && claims.issuer === this.issuer &&
+        claims.audience === this.audience && claims.webId === input.webId &&
+        claims.podUrl === normalizeVerifiedPodRoot(input.podUrl) &&
+        claims.scopes.length === 1 && claims.scopes[0] === LOCAL_EXECUTION_PROOF_SCOPE &&
+        claims.issuedAt.getTime() <= now && claims.expiresAt.getTime() > now &&
+        claims.jti === executionGrantBinding(input, input.sessionId);
+    } catch {
+      return false;
+    }
+  }
+
   public async issueClientConfiguration(context: StoreContext): Promise<AIConnectionInvocationConfig> {
     const auth = requireInteractiveSolidAuth(context.auth as AuthContext | undefined, context);
     return this.issueScoped(auth, ['client-config:read', 'client-config:write']);
@@ -121,7 +164,8 @@ export class AiConnectionsInvocationKeyIssuer {
     actor?: AgentActorTokenContext,
   ): Promise<AIConnectionInvocationConfig> {
     const webId = requireCanonicalWebId(auth.webId);
-    const cacheKey = buildInvocationCacheKey(webId, scopes, taskCredential, actor);
+    const podUrl = auth.authorizedPodUrl;
+    const cacheKey = buildInvocationCacheKey(webId, scopes, podUrl, taskCredential, actor);
     const now = this.now();
     const cached = this.cache.get(cacheKey);
     if (cached && cached.expiresAt.getTime() - now.getTime() >= this.reuseSafetyMarginMs) {
@@ -129,7 +173,7 @@ export class AiConnectionsInvocationKeyIssuer {
     }
     let pending = this.pending.get(cacheKey);
     if (!pending) {
-      pending = Promise.resolve().then(() => this.createInvocation(cacheKey, webId, scopes, now, taskCredential, actor));
+      pending = Promise.resolve().then(() => this.createInvocation(cacheKey, webId, scopes, now, podUrl, taskCredential, actor));
       this.pending.set(cacheKey, pending);
       const clearPending = (): void => {
         if (this.pending.get(cacheKey) === pending) {
@@ -148,6 +192,7 @@ export class AiConnectionsInvocationKeyIssuer {
     webId: string,
     scopes: string[],
     createdAt: Date,
+    podUrl?: string,
     taskCredential?: TaskCredentialBinding,
     actor?: AgentActorTokenContext,
   ): CachedInvocation {
@@ -158,6 +203,7 @@ export class AiConnectionsInvocationKeyIssuer {
       audience: this.audience,
       issuer: this.issuer,
       webId,
+      ...(podUrl ? { podUrl } : {}),
       scopes,
       issuedAt: createdAt,
       expiresAt,
@@ -197,6 +243,10 @@ export class AiConnectionsInvocationKeyIssuer {
 interface CachedInvocation {
   plaintext: string;
   expiresAt: Date;
+}
+
+function executionGrantBinding({ credentialRef, version }: LocalExecutionGrant, sessionId: string): string {
+  return createHash('sha256').update(JSON.stringify([LOCAL_EXECUTION_PROOF_SCOPE, credentialRef, version, sessionId])).digest('base64url');
 }
 
 function requireTrustedSolidAuth(
@@ -264,11 +314,12 @@ function sameTaskCredentialBinding(a: TaskCredentialBinding, b: TaskCredentialBi
 function buildInvocationCacheKey(
   webId: string,
   scopes: string[],
+  podUrl?: string,
   taskCredential?: TaskCredentialBinding,
   actor?: AgentActorTokenContext,
 ): string {
   const scopeKey = scopes.join(' ');
-  const parts = [webId, scopeKey];
+  const parts = [webId, podUrl ?? '', scopeKey];
   if (taskCredential) {
     const credentialKey = taskCredential.credentialRef
       ? `ref:${taskCredential.credentialRef}\nv:${taskCredential.version ?? ''}`

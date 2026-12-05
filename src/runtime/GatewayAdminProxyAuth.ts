@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { IncomingHttpHeaders } from 'node:http';
+import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
 import { isIP } from 'node:net';
 
 export const GATEWAY_ADMIN_PROXY_LOOPBACK_HEADER = 'x-xpod-admin-proxy-loopback';
@@ -71,6 +71,28 @@ export function isLoopbackRemoteAddress(remoteAddress: string | undefined): bool
     return normalized.startsWith('127.');
   }
   return normalized === '::1';
+}
+
+/** Original transport belongs to this host, including a verified Gateway Unix hop. */
+export function isExecutionHostRequest(
+  req: Pick<IncomingMessage, 'socket' | 'headers' | 'method' | 'url'>,
+  secret?: string,
+): boolean {
+  const peerLoopback = isLoopbackRemoteAddress(req.socket?.remoteAddress);
+  const proxyMarker = verifyGatewayAdminProxyHeaders({
+    headers: req.headers,
+    secret,
+    method: req.method,
+    url: req.url,
+  });
+  if (proxyMarker.present) {
+    // Unix peers have no IP address. Only the Gateway's authenticated provenance
+    // can authorize that transport; an unsigned Unix request stays untrusted.
+    const unixPeer = Boolean(req.socket && req.socket.remoteAddress === undefined);
+    return (peerLoopback || unixPeer) && proxyMarker.valid && proxyMarker.originalClientLoopback;
+  }
+
+  return peerLoopback;
 }
 
 export function verifyGatewayAdminProxyHeaders(input: {

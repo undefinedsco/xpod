@@ -17,7 +17,10 @@ import {
 } from '@undefineds.co/models';
 import {
   CUSTOM_DEFAULT_OFFERINGS,
+  canChangeCredentialOffering,
+  credentialMigrationEndpoint,
   credentialOfferingMetadata,
+  isCredentialMigrationEndpoint,
   customCompatibilityValue,
   defaultOfferingFor,
   offeringBaseUrl,
@@ -43,9 +46,11 @@ import {
   providerResourceReference,
 } from '@undefineds.co/ai-connections/client';
 import type {
+  AiConnectionsHostModelConnection,
   AiConnectionsModelSelection,
   AiConnectionsPodStore,
 } from '@undefineds.co/extension-sdk/web';
+import { listPodConnectionModelSelections, savePodConnectionModelSelection } from '../../../src/shared/pod-connection-model-selections';
 
 // Keep the Pod adapter tolerant while consumers roll from an older compiled
 // client package; the source catalog includes newer providers before every
@@ -68,13 +73,156 @@ function documentIdOfRow(rowId: string): string {
   return hash < 0 ? rowId : rowId.slice(0, hash);
 }
 
+/**
+ * The exact RDF subject the database read for a row, when it reported one.
+ *
+ * `id` is the ORM's base-relative projection and is not always lossless: a
+ * custom provider instance document encodes the credential key into its file
+ * name (`custom-instance-credentials.ttl%23<credential>.ttl`), and the generic
+ * id-template parser decodes that `%23` into a second fragment separator. The
+ * exact subject (`@id`/`subject`) is the physical identity and keeps the
+ * delimiter, so it is the authority for reads and updates of existing rows.
+ */
+function exactRowIri(row: Record<string, unknown>): string | undefined {
+  for (const key of ['@id', 'subject', 'uri']) {
+    const value = stringValue(row[key]);
+    if (value && /^https?:\/\//iu.test(value)) return value;
+  }
+  return undefined;
+}
+
+/** Convert an exact subject IRI into the base-relative id its table declares. */
+function resourceIdFromExactIri(
+  resource: typeof aiProviderResource | typeof aiModelResource | typeof credentialResource,
+  podUrl: string,
+  iri: string,
+): string | undefined {
+  const podRoot = podUrl.endsWith('/') ? podUrl : `${podUrl}/`;
+  if (!iri.startsWith(podRoot)) return undefined;
+  const relative = iri.slice(podRoot.length);
+  const tableBase = (resource.getResourcePath?.() ?? '').replace(/^\/+/u, '');
+  if (!tableBase || !relative.startsWith(tableBase)) return undefined;
+  const id = relative.slice(tableBase.length);
+  // Bind the id back through the table's own mapping: only a subject this
+  // declared storage layout produces may become a resource id.
+  return resource.buildIri(podUrl, { id } as never) === iri ? id : undefined;
+}
+
+/**
+ * The exact physical resource id of a model row, or `undefined` when the read
+ * reported a subject this table does not own.
+ *
+ * `id` is the ORM's decoded projection and is only used for rows that reported
+ * no exact subject at all. A foreign subject must never degrade to that
+ * projection: the projection names a different local document, so using it
+ * would turn a read outside this Pod's provider table into a write to an
+ * unrelated resource.
+ */
+function modelRowResourceId(row: Record<string, unknown>, podUrl: string): string | undefined {
+  const exact = exactRowIri(row);
+  return exact ? resourceIdFromExactIri(aiModelResource, podUrl, exact) : stringValue(row.id);
+}
+
+/** Resolve an exact model key emitted by this Pod adapter back to its own table. */
+export function podModelReference(podUrl: string, resourceId: string): string | undefined {
+  if (!aiModelResource.parseRef(resourceId)) return undefined;
+  const iri = aiModelResource.buildIri(podUrl, { id: resourceId });
+  return resourceIdFromExactIri(aiModelResource, podUrl, iri) === resourceId ? iri : undefined;
+}
+
+/** The model key a row names, read from its exact resource id when available. */
+function modelRowKey(row: Record<string, unknown>, podUrl: string): string | undefined {
+  const reference = modelRowResourceId(row, podUrl);
+  if (!reference) return undefined;
+  return modelKeyFromResourceId(reference)
+    ?? modelKeyFromRowId(reference, stringValue(row.isProvidedBy) ?? '');
+}
+
+/**
+ * Collapse the ORM's per-class rows for one subject into one physical model
+ * row. A model with an RDF class and a capability shares a single subject; the
+ * adapter-facing catalog is one entry per resource.
+ *
+ * Rows whose subject is outside this Pod's provider table are not this
+ * adapter's models, so they are never projected into the catalog.
+ */
+function mergeModelRows(rows: Record<string, unknown>[], podUrl: string): Record<string, unknown>[] {
+  const merged = new Map<string, Record<string, unknown>>();
+  for (const row of rows) {
+    const exact = exactRowIri(row);
+    const resourceId = modelRowResourceId(row, podUrl);
+    if (exact && !resourceId) continue;
+    const key = exact ?? resourceId ?? JSON.stringify(row);
+    const existing = merged.get(key);
+    if (!existing) {
+      merged.set(key, { ...row });
+      continue;
+    }
+    for (const [column, value] of Object.entries(row)) {
+      if (value === undefined) continue;
+      if (column === 'rdfType' || column === 'capabilities') {
+        existing[column] = [...new Set([...stringListValue(existing[column]), ...stringListValue(value)])];
+        continue;
+      }
+      if (column === 'status' && (existing[column] === 'unavailable' || existing[column] === undefined)) {
+        existing[column] = value;
+        continue;
+      }
+      if (existing[column] === undefined) existing[column] = value;
+    }
+  }
+  return [...merged.values()];
+}
+
+async function updateModelRow(
+  database: SolidDatabase,
+  row: Record<string, unknown>,
+  podUrl: string,
+  patch: Record<string, unknown>,
+): Promise<void> {
+  const exact = exactRowIri(row);
+  if (exact) {
+    // Only a subject bound to this Pod and this table may become a mutation
+    // target. The row's decoded projection is not a substitute.
+    const exactId = resourceIdFromExactIri(aiModelResource, podUrl, exact);
+    if (!exactId) throw new Error('model_row_subject_outside_pod');
+    if (typeof database.updateByIri === 'function') {
+      await database.updateByIri(aiModelResource, exact, patch as never);
+      return;
+    }
+    await database.updateById(aiModelResource, exactId, patch as never);
+    return;
+  }
+  const id = stringValue(row.id);
+  if (!id) throw new Error('model_row_id_missing');
+  await database.updateById(aiModelResource, id, patch as never);
+}
+
+/**
+ * Whether a provider row is the exact provider resource a relation names.
+ *
+ * Custom provider documents encode the credential key into the file name
+ * (`custom-instance-credentials.ttl%23<credential>.ttl`), so two members share
+ * the same decoded document prefix. When the read reported the exact subject,
+ * that subject - not the decoded projection - decides identity.
+ */
+function providerRowMatches(
+  row: Record<string, unknown>,
+  expectedProviderId: string,
+  podUrl: string,
+): boolean {
+  const exact = exactRowIri(row);
+  if (exact) {
+    return exact === absoluteResourceIri(aiProviderResource, podUrl, expectedProviderId);
+  }
+  return providerRelationMatches(stringValue(row.id), expectedProviderId);
+}
+
 export interface CreateXpodAiConnectionsPodStoreInput {
   database: SolidDatabase;
   authenticatedFetch?: typeof fetch;
   webId: string;
   podUrl: string;
-  /** @deprecated Authorization methods are supplied by the Gateway capability route. */
-  openAiSubscriptionImportAvailable?: boolean;
 }
 
 export function createXpodAiConnectionsPodStore(
@@ -110,13 +258,13 @@ export function createXpodAiConnectionsPodStore(
     },
     async listModels() {
       await input.database.init?.(aiModelResource);
-      const rows = await input.database
+      const rows = mergeModelRows(await input.database
         .select()
         .from(aiModelResource)
-        .execute() as Record<string, unknown>[];
-      return rows.map(modelSummaryFromRow).filter(isDefined);
+        .execute() as Record<string, unknown>[], input.podUrl);
+      return rows.map((row) => modelSummaryFromRow(row, input.podUrl)).filter(isDefined);
     },
-    async listProviders() {
+    async listProviders(hostConnections = []) {
       await input.database.init?.(credentialResource, aiProviderResource, aiModelResource);
       const credentialRows = await input.database
         .select()
@@ -126,11 +274,12 @@ export function createXpodAiConnectionsPodStore(
         .select()
         .from(aiProviderResource)
         .execute() as Record<string, unknown>[];
-      const modelRows = await input.database
+      const modelRows = mergeModelRows(await input.database
         .select()
         .from(aiModelResource)
-        .execute() as Record<string, unknown>[];
-      return providerSummariesFromPodRows(input, credentialRows, providerRows, modelRows);
+        .execute() as Record<string, unknown>[], input.podUrl);
+      const selections = await listPodConnectionModelSelections(input.database, input.podUrl);
+      return providerSummariesFromPodRows(input, credentialRows, providerRows, modelRows, selections, hostConnections);
     },
     async createApiKeyCredential(provider, values) {
       const normalizedProvider = providerValue(provider);
@@ -347,10 +496,32 @@ export function createXpodAiConnectionsPodStore(
         || typeof values.apiKey !== 'string' || !values.apiKey.trim())) {
         throw new Error('invalid_api_key_replacement');
       }
+      const nextOffering = values.offeringId === undefined ? undefined
+        : providerOfferings(normalizedProvider).find((offering) => offering.id === values.offeringId && offering.authModes?.includes('apiKey'));
+      if (values.offeringId !== undefined && (summary.authMode !== 'apiKey' || !nextOffering
+        || !canChangeCredentialOffering(normalizedProvider, summary.offeringId!, nextOffering.id))) {
+        throw new Error('invalid_credential_offering');
+      }
+      // A declared transition keeps the stored secret, so it may only happen when the
+      // credential already addresses the target offering's own endpoint. Comparing the
+      // effective endpoint (the one this edit keeps) rejects a relabel that would send
+      // the key to a different authority or a narrower path.
+      const migrationEndpoint = values.offeringId !== undefined && summary.offeringId !== values.offeringId
+        ? credentialMigrationEndpoint(normalizedProvider, summary.offeringId!, values.offeringId)
+        : undefined;
+      if (migrationEndpoint && !isCredentialMigrationEndpoint(
+        values.baseUrl
+          ?? stringValue(current.baseUrl)
+          ?? stringValue(objectValue(current.metadata)?.baseUrl),
+        migrationEndpoint,
+      )) {
+        throw new Error('invalid_credential_offering_endpoint');
+      }
       const replaceKey = values.apiKey !== undefined
         && parsePlaintextSecret(input, normalizedProvider, credentialId, current.encryptedSecret)?.apiKey !== values.apiKey;
       const metadata = {
         ...objectValue(current.metadata),
+        ...(nextOffering ? { offeringId: nextOffering.id } : {}),
         ...(values.priority === undefined ? {} : { priority: values.priority }),
         ...(values.enabled === undefined ? {} : { enabled: values.enabled }),
         ...(values.baseUrl === undefined ? {} : { baseUrl: values.baseUrl }),
@@ -358,6 +529,7 @@ export function createXpodAiConnectionsPodStore(
         ...(replaceKey ? { health: 'unknown' } : {}),
       };
       const patch = {
+        ...(nextOffering ? { offeringId: nextOffering.id } : {}),
         ...(values.label === undefined ? {} : { accountLabel: values.label, label: values.label }),
         ...(values.baseUrl === undefined ? {} : { baseUrl: values.baseUrl }),
         ...(values.proxyUrl === undefined ? {} : { proxyUrl: normalizeProxyUrl(values.proxyUrl) }),
@@ -416,36 +588,68 @@ export function createXpodAiConnectionsPodStore(
       if (!secret) throw new Error('credential_secret_unavailable');
       return secret;
     },
-    async saveDiscoveredModels(provider, credentialId, models) {
+    saveDiscoveredModels: (provider, credentialId, models) =>
+      persistDiscoveredModels(input, provider, credentialId, models, 'replace'),
+    upsertDiscoveredModels: (provider, credentialId, models) =>
+      persistDiscoveredModels(input, provider, credentialId, models, 'upsert'),
+    async saveModelSelection(provider, selections, credentialId, hostConnection) {
       const normalizedProvider = providerValue(provider);
       if (!normalizedProvider) throw new Error('unsupported_provider');
-      await input.database.init?.(credentialResource, aiProviderResource, aiModelResource);
-      const credentialRow = await findCredentialRow(input, credentialId);
-      const providerId = providerResourceIdForCredential(normalizedProvider, credentialRow);
-      await ensureProviderResourceRow(input.database, providerId, providerDisplayName(normalizedProvider));
-      const existing = await input.database
-        .select()
-        .from(aiModelResource)
-        .execute() as Record<string, unknown>[];
-      const existingIds = new Set(existing.map((row) => stringValue(row.id)).filter(isDefined));
-      const discovered = models
-        .map(discoveredModelValue)
-        .filter(isDefined);
-      const discoveredIds = new Set(discovered.map((model) => model.id));
-      for (const row of existing.filter((item) => modelRowBelongsToProvider(item, providerId, normalizedProvider))) {
-        const modelId = modelKeyFromRowId(stringValue(row.id), providerId)
-          ?? modelKeyFromResourceId(stringValue(row.id));
-        if (modelId && !discoveredIds.has(modelId) && stringValue(row.status) !== 'unavailable') {
-          await input.database.updateById(aiModelResource, String(row.id), { status: 'unavailable' } as never);
+      // A scoped pick is the credential's own selection, stored as its own
+      // relation document. The provider-level links are the unscoped selection
+      // and are left alone: one credential changing its picks must not rewrite
+      // what another credential (or the provider default) selected.
+      if (credentialId && normalizedProvider !== 'custom') {
+        await input.database.init?.(credentialResource, aiModelResource);
+        let connectionRef: string | undefined;
+        let scopedProviderId = providerResourceId(normalizedProvider);
+        if (hostConnection) {
+          if (hostConnection.provider !== normalizedProvider || hostConnection.id !== credentialId
+            || !/^urn:xpod:execution-host-connection:[a-f0-9]{64}$/u.test(hostConnection.modelSelectionRef)) {
+            throw new Error('credential_not_found');
+          }
+          connectionRef = hostConnection.modelSelectionRef;
+        } else {
+          const credential = await findCredentialRow(input, credentialId);
+          const summary = credential && credentialSummaryFromRow(input, normalizedProvider, credential);
+          if (!credential || !summary
+            || stringValue(credential.service) !== 'ai'
+            || stringValue(credential.status) === 'revoked') {
+            throw new Error('credential_not_found');
+          }
+          connectionRef = credentialSelectionRef(input.podUrl, credential);
+          if (!connectionRef || (credentialId !== summary.id && credentialId !== connectionRef)) {
+            throw new Error('credential_not_found');
+          }
+          scopedProviderId = stringValue(credential.provider) ?? scopedProviderId;
         }
+        const modelRows = mergeModelRows(await input.database
+          .select()
+          .from(aiModelResource)
+          .execute() as Record<string, unknown>[], input.podUrl);
+        const modelRefs = [...new Set(selections.map((selection) =>
+          modelSelectionResourceId(
+            normalizedProvider,
+            selection,
+            modelRows,
+            scopedProviderId,
+            input.podUrl,
+          )))].map((modelResourceId) => {
+            if (!modelRows.some((row) => modelRowResourceId(row, input.podUrl) === modelResourceId)) {
+              throw new Error('invalid_model_selection_resource');
+            }
+            return aiModelResource.buildIri(input.podUrl, { id: modelResourceId });
+          });
+        if (!input.authenticatedFetch) throw new Error('model_selection_authenticated_fetch_required');
+        await savePodConnectionModelSelection({
+          database: input.database,
+          fetch: input.authenticatedFetch,
+          podUrl: input.podUrl,
+          connectionRef,
+          modelRefs,
+        });
+        return;
       }
-      for (const model of discovered) {
-        await upsertModelRow(input, providerId, model, existingIds);
-      }
-    },
-    async saveModelSelection(provider, selections, credentialId) {
-      const normalizedProvider = providerValue(provider);
-      if (!normalizedProvider) throw new Error('unsupported_provider');
       await input.database.init?.(aiProviderResource, aiModelResource);
       const scopedCredential = normalizedProvider === 'custom' && credentialId
         ? await findCredentialRow(input, credentialId)
@@ -456,21 +660,31 @@ export function createXpodAiConnectionsPodStore(
       const providerId = scopedCredential
         ? providerResourceIdForCredential(normalizedProvider, scopedCredential)
         : providerResourceId(normalizedProvider);
-      await ensureProviderResourceRow(input.database, providerId, providerDisplayName(normalizedProvider));
+      await ensureProviderResourceRow(input.database, providerId, providerDisplayName(normalizedProvider), input.podUrl);
       const providerRows = await input.database
         .select()
         .from(aiProviderResource)
         .execute() as Record<string, unknown>[];
       const persistedProviderRow = providerRows.find(
-        (row) => providerRelationMatches(stringValue(row.id), providerId),
+        (row) => providerRowMatches(row, providerId, input.podUrl),
       );
-      const persistedProviderId = stringValue(persistedProviderRow?.id) ?? providerId;
-      const modelRows = await input.database
+      // The exact subject the read reported is the physical provider resource.
+      // `row.id` for a custom instance decodes the encoded `#` in the document
+      // name, so it must not become the subject of a selection write.
+      const persistedProviderId = (persistedProviderRow && exactRowIri(persistedProviderRow))
+        ?? providerId;
+      const modelRows = mergeModelRows(await input.database
         .select()
         .from(aiModelResource)
-        .execute() as Record<string, unknown>[];
+        .execute() as Record<string, unknown>[], input.podUrl);
       const hasModel = [...new Set(selections.map((selection) =>
-        modelSelectionResourceId(normalizedProvider, selection, modelRows, scopedCredential ? providerId : undefined)))];
+        modelSelectionResourceId(
+          normalizedProvider,
+          selection,
+          modelRows,
+          scopedCredential ? providerId : undefined,
+          input.podUrl,
+        )))];
       // URI arrays use the authenticated writer as their entire write. Sending
       // the ORM array update first leaves a literal, even if its row looks right.
       await persistModelSelectionLinks(input, persistedProviderId, hasModel);
@@ -529,11 +743,21 @@ function absoluteResourceIri(
   return resource.buildIri(podUrl, { id } as never);
 }
 
+function credentialSelectionRef(podUrl: string, row: Record<string, unknown>): string | undefined {
+  const id = stringValue(row.id);
+  if (!id) return undefined;
+  const ref = credentialResource.buildIri(podUrl, { id });
+  const exact = exactRowIri(row);
+  return exact && exact !== ref ? undefined : ref;
+}
+
 async function findCredentialRow(
   input: CreateXpodAiConnectionsPodStoreInput,
   credentialIdOrIri: string,
 ): Promise<Record<string, unknown> | null> {
-  const direct = await input.database.findById(credentialResource, credentialIdOrIri) as Record<string, unknown> | null;
+  const absolute = /^https?:\/\//u.test(credentialIdOrIri);
+  const direct = absolute ? null
+    : await input.database.findById(credentialResource, credentialIdOrIri) as Record<string, unknown> | null;
   if (direct) return direct;
   const rows = await input.database
     .select()
@@ -541,8 +765,8 @@ async function findCredentialRow(
     .execute() as Record<string, unknown>[];
   return rows.find((row) => {
     const id = stringValue(row.id);
-    return id === credentialIdOrIri
-      || (id ? credentialResource.buildIri(input.podUrl, { id }) === credentialIdOrIri : false);
+    return absolute ? credentialSelectionRef(input.podUrl, row) === credentialIdOrIri
+      : id === credentialIdOrIri;
   }) ?? null;
 }
 
@@ -551,6 +775,8 @@ function providerSummariesFromPodRows(
   credentialRows: Record<string, unknown>[],
   providerRows: Record<string, unknown>[],
   modelRows: Record<string, unknown>[],
+  selections: ReadonlyMap<string, readonly string[]>,
+  hostConnections: readonly AiConnectionsHostModelConnection[],
 ): AiProviderSummary[] {
   const activeRows = credentialRows
     .filter((row) => stringValue(row.service) === 'ai')
@@ -561,9 +787,45 @@ function providerSummariesFromPodRows(
       .map((row) => credentialSummaryFromRow(input, provider, row))
       .filter(isDefined)
       .sort((left, right) => left.priority - right.priority || left.id.localeCompare(right.id));
-    const providerRow = providerRows.find((row) => providerResourceKey(stringValue(row.id)) === provider);
-    const selectedIds = stringListValue(providerRow?.hasModel);
-    const selectedModels = selectedIds.map((selectedId) => modelSummaryFromRows(provider, selectedId, modelRows));
+    const selectionResources = [
+      providerResourceId(provider),
+      ...(provider === 'custom' ? activeRows
+        .filter((row) => credentialSummaryFromRow(input, provider, row))
+        .map((row) => stringValue(row.provider)).filter(isDefined) : []),
+    ];
+    // Custom credentials select models in their own provider resource. Read the
+    // same declared relations the writer uses, so a refresh retains the picks.
+    const legacyModels = providerRows
+      .filter((row) => selectionResources.some((id) => providerRowMatches(row, id, input.podUrl)))
+      .flatMap((row) => stringListValue(row.hasModel)
+        .map((selectedId) => modelSummaryFromRows(provider, selectedId, modelRows, input.podUrl)));
+    const selectedModelConnectionIds: string[] = [];
+    const hosted = hostConnections.filter(connection => connection.provider === provider);
+    const connections = activeRows.flatMap((row) => {
+      const credential = credentialSummaryFromRow(input, provider, row);
+      const modelSelectionRef = credential && credentialSelectionRef(input.podUrl, row);
+      return credential && modelSelectionRef ? [{ ...credential, modelSelectionRef }] : [];
+    });
+    const scopedModels = provider === 'custom' ? [] : [...connections, ...hosted].flatMap((connection) => {
+      const modelRefs = selections.get(connection.modelSelectionRef);
+      if (!modelRefs) return [];
+      selectedModelConnectionIds.push(connection.id);
+      return modelRefs.flatMap((modelRef) => {
+        const resourceId = resourceIdFromExactIri(aiModelResource, input.podUrl, modelRef);
+        if (!resourceId) return [];
+        const modelRow = modelRows.find(candidate => modelRowResourceId(candidate, input.podUrl) === resourceId);
+        if (!modelRow || !modelRowBelongsToProvider(modelRow, providerResourceId(provider), provider)) return [];
+        const relation = stringValue(modelRow.isProvidedBy);
+        if (relation && /^https?:\/\//u.test(relation)
+          && !resourceIdFromExactIri(aiProviderResource, input.podUrl, relation)) return [];
+        const model = modelSummaryFromRow(modelRow, input.podUrl);
+        if (!model || (model.offeringId && model.offeringId !== connection.offeringId)) return [];
+        return [{ ...model, credentialId: connection.id }];
+      });
+    });
+    const memberCount = credentials.length + hosted.length;
+    const selectedModels = memberCount > 0 && selectedModelConnectionIds.length === memberCount
+      ? scopedModels : [...legacyModels, ...scopedModels];
     return {
       id: provider,
       name: provider === 'custom'
@@ -571,9 +833,10 @@ function providerSummariesFromPodRows(
         : providerDisplayName(provider),
       offerings: provider === 'custom'
         ? customProviderOfferings(activeRows.filter((row) => credentialSummaryFromRow(input, provider, row)))
-        : providerOfferings(provider, input.openAiSubscriptionImportAvailable === true),
+        : providerOfferings(provider),
       credentials,
       selectedModels,
+      ...(provider === 'custom' ? {} : { selectedModelConnectionIds }),
       status: providerStatus(credentials),
     };
   });
@@ -718,10 +981,15 @@ function modelSummaryFromRows(
   provider: AiConnectionsProvider,
   selectedId: string,
   rows: Record<string, unknown>[],
+  podUrl: string,
 ): AiGatewayModel {
-  const exactRow = rows.find((candidate) => (
-    providerResourceReference(stringValue(candidate.id)) === providerResourceReference(selectedId)
-  ));
+  // A stored `hasModel` names the exact subject, so an exact-subject row is the
+  // match; the reference comparison stays for rows read without subject
+  // metadata and for selections written before the storage layout changed.
+  const exactRow = rows.find((candidate) => exactRowIri(candidate) === selectedId)
+    ?? rows.find((candidate) => (
+      providerResourceReference(stringValue(candidate.id)) === providerResourceReference(selectedId)
+    ));
   const exactProviderResource = stringValue(exactRow?.isProvidedBy);
   const selectedKey = exactRow
     ? modelKeyFromRowId(selectedId, exactProviderResource ?? provider) ?? selectedId
@@ -740,23 +1008,24 @@ function modelSummaryFromRows(
     // this is only set for rows that still live in a legacy offering document.
     offeringId: legacyOfferingFromProviderRelation(stringValue(row?.isProvidedBy)),
     credentialId: customCredentialIdFromProviderRelation(exactProviderResource),
-    resourceId: stringValue(row?.id) ?? selectedId,
+    resourceId: (row && modelRowResourceId(row, podUrl)) ?? stringValue(row?.id) ?? selectedId,
     displayName: stringValue(row?.displayName),
     availability: stringValue(row?.status) === 'unavailable' || !row ? 'unavailable' : 'available',
   };
 }
 
-function modelSummaryFromRow(row: Record<string, unknown>): AiGatewayModel | undefined {
+function modelSummaryFromRow(row: Record<string, unknown>, podUrl: string): AiGatewayModel | undefined {
   const providerResource = stringValue(row.isProvidedBy);
   const provider = providerFromRelation(providerResource);
-  const id = provider && modelKeyFromRowId(stringValue(row.id), providerResource ?? provider);
+  const resourceId = modelRowResourceId(row, podUrl);
+  const id = provider && modelKeyFromRowId(resourceId, providerResource ?? provider);
   if (!provider || !id) return undefined;
   return {
     id,
     provider,
     offeringId: legacyOfferingFromProviderRelation(providerResource),
     credentialId: customCredentialIdFromProviderRelation(providerResource),
-    resourceId: stringValue(row.id),
+    resourceId,
     displayName: stringValue(row.displayName),
     availability: stringValue(row.status) === 'unavailable' ? 'unavailable' : 'available',
     ...modelTypeEvidence(row),
@@ -884,27 +1153,86 @@ async function ensureProviderResourceRow(
   database: SolidDatabase,
   providerId: string,
   displayName: string,
+  podUrl: string,
 ): Promise<void> {
   const rows = await database.select().from(aiProviderResource).execute() as Record<string, unknown>[];
-  if (rows.some((row) => providerRelationMatches(stringValue(row.id), providerId))) return;
+  if (rows.some((row) => providerRowMatches(row, providerId, podUrl))) return;
   await database.insert(aiProviderResource).values({
     id: providerId,
     displayName,
   } as never).execute();
 }
 
+async function persistDiscoveredModels(
+  input: CreateXpodAiConnectionsPodStoreInput,
+  provider: string,
+  credentialId: string,
+  models: unknown[],
+  mode: 'replace' | 'upsert',
+): Promise<void> {
+  const normalizedProvider = providerValue(provider);
+  if (!normalizedProvider) throw new Error('unsupported_provider');
+  await input.database.init?.(credentialResource, aiProviderResource, aiModelResource);
+  const credentialRow = await findCredentialRow(input, credentialId);
+  const providerId = providerResourceIdForCredential(normalizedProvider, credentialRow);
+  await ensureProviderResourceRow(input.database, providerId, providerDisplayName(normalizedProvider), input.podUrl);
+  const existing = mergeModelRows(await input.database
+    .select()
+    .from(aiModelResource)
+    .execute() as Record<string, unknown>[], input.podUrl);
+  const existingById = new Map<string, Record<string, unknown>>();
+  for (const row of existing) {
+    const id = modelRowResourceId(row, input.podUrl);
+    if (id) existingById.set(id, row);
+  }
+  const discovered = models
+    .map(discoveredModelValue)
+    .filter(isDefined);
+  for (const model of discovered) {
+    const previous = existingById.get(modelResourceId(providerId, model.id));
+    if (mode === 'upsert' && previous) {
+      if (stringValue(previous.status) === 'unavailable') {
+        await updateModelRow(input.database, previous, input.podUrl, { status: 'active' });
+      }
+      continue;
+    }
+    await upsertModelRow(input, providerId, model, existingById);
+  }
+  // Apply absence only after all positive evidence has been written.
+  if (mode === 'replace') {
+    const discoveredIds = new Set(discovered.map((model) => model.id));
+    for (const row of existing.filter((item) => modelRowBelongsToProvider(item, providerId, normalizedProvider))) {
+      // `row.id` for a model document whose name contains an encoded `#`
+      // (`custom-instance-…%23<credential>.ttl`) is decoded by the generic
+      // template parser and no longer names the subject. The exact RDF subject
+      // is intact on the same row, so identity and updates use it.
+      const modelId = modelRowKey(row, input.podUrl)
+        ?? modelKeyFromRowId(stringValue(row.id), providerId)
+        ?? modelKeyFromResourceId(stringValue(row.id));
+      if (modelId && !discoveredIds.has(modelId) && stringValue(row.status) !== 'unavailable') {
+        await updateModelRow(input.database, row, input.podUrl, { status: 'unavailable' });
+      }
+    }
+  }
+}
+
 async function upsertModelRow(
   input: CreateXpodAiConnectionsPodStoreInput,
   providerId: string,
   model: DiscoveredModelValues,
-  existingIds: Set<string>,
+  existingById: Map<string, Record<string, unknown>>,
 ): Promise<void> {
   const id = modelResourceId(providerId, model.id);
-  const exists = existingIds.has(id);
-  const previous = exists ? await input.database.findById(aiModelResource, id) : undefined;
+  const previousRow = existingById.get(id);
+  const exists = previousRow !== undefined;
+  const previous = exists ? previousRow : undefined;
   const scalarPatch = { displayName: model.displayName ?? model.id, isProvidedBy: providerId, status: 'active' } satisfies Partial<InferInsertData<typeof aiModelResource>>;
   if (exists) {
-    await input.database.updateById(aiModelResource, id, scalarPatch);
+    // Update the exact subject the read reported. A custom instance document
+    // encodes the credential key into its file name, so its base-relative id
+    // (`custom-instance-…%23…ttl#model`) decodes to a different, truncated
+    // document when handed back to the generic id parser.
+    await updateModelRow(input.database, previousRow, input.podUrl, scalarPatch);
   } else {
     // Only this hook-free resource and non-returning insert use the public plan
     // adapter. Keep the ORM's defaults/layout, omit URI arrays after defaults,
@@ -921,7 +1249,12 @@ async function upsertModelRow(
   }
   if (model.capabilities !== undefined) fields.push({ column: aiModelResource.columns.capabilities, values: model.capabilities });
   await persistResourceUriArrays(input, aiModelResource, id, fields);
-  existingIds.add(id);
+  existingById.set(id, {
+    ...(previousRow ?? {}),
+    id,
+    ...scalarPatch,
+    ...(previousRow?.rdfType ? { rdfType: previousRow.rdfType } : {}),
+  });
 }
 
 /** Project actual RDF class/capability evidence to the adapter-facing vocabulary. */
@@ -948,7 +1281,8 @@ function modelSelectionResourceId(
   provider: AiConnectionsProvider,
   selection: AiConnectionsModelSelection,
   rows: Record<string, unknown>[],
-  scopedProviderId?: string,
+  scopedProviderId: string | undefined,
+  podUrl: string,
 ): string {
   const resourceId = stringValue(selection.resourceId);
   // One provider document holds every offering's models, so a selection is
@@ -957,6 +1291,9 @@ function modelSelectionResourceId(
   // references to `openai-official-subscription.ttl#…`.
   const providerId = scopedProviderId ?? providerResourceId(provider);
   const selectionId = stringValue(selection.id);
+  // A row's `id` is not always lossless (custom instance documents encode a
+  // `#` in their file name); use the exact subject-derived resource id.
+  const rowResourceId = (row: Record<string, unknown>) => modelRowResourceId(row, podUrl);
   const matchingRows = selectionId ? rows.filter((row) => {
     const rowProvider = stringValue(row.isProvidedBy);
     const rowProviderKey = providerResourceKey(rowProvider);
@@ -967,14 +1304,15 @@ function modelSelectionResourceId(
       : rowProviderKey === provider
       || rowProviderKey?.startsWith(`${provider}-`) === true;
     return belongsToProduct
-      && modelKeyFromRowId(stringValue(row.id), rowProvider ?? providerId) === selectionId;
+      && modelKeyFromRowId(rowResourceId(row), rowProvider ?? providerId) === selectionId;
   }) : [];
   const exactRow = scopedProviderId
     ? matchingRows[0]
     : matchingRows.length === 1 ? matchingRows[0] : undefined;
   if (resourceId) {
-    const row = rows.find((candidate) => stringValue(candidate.id) === resourceId);
-    if (!row && exactRow) return String(exactRow.id);
+    const row = rows.find((candidate) => rowResourceId(candidate) === resourceId
+      || stringValue(candidate.id) === resourceId);
+    if (!row && exactRow) return rowResourceId(exactRow)!;
     const rowProvider = stringValue(row?.isProvidedBy);
     const rowProviderKey = providerResourceKey(rowProvider);
     const matchesProduct = scopedProviderId
@@ -1002,11 +1340,11 @@ function modelSelectionResourceId(
       }
       return modelResourceId(providerId, carriedId);
     }
-    return resourceId;
+    return rowResourceId(row)!;
   }
 
   if (!selectionId) throw new Error('invalid_model_selection_resource');
-  return stringValue(exactRow?.id) ?? modelResourceId(providerId, selectionId);
+  return (exactRow && rowResourceId(exactRow)) ?? modelResourceId(providerId, selectionId);
 }
 
 function modelKeyFromRowId(id: string | undefined, provider: string): string | undefined {
@@ -1050,6 +1388,18 @@ function customProviderOfferings(credentialRows: Record<string, unknown>[]): AiP
         ? { strategy: 'anthropic', path: '/models', endpointProtocol: 'anthropic' }
         : { strategy: 'openaiCompatible', path: '/models', endpointProtocol: 'chatCompletions' },
     });
+  }
+  // An offering a configured connection may explicitly migrate into stays
+  // listed even before the user chooses it. Without it the edit dialog could
+  // only show the offering the credential already has, so the declared
+  // transition would exist in the catalog but be unreachable in the product.
+  // The declared transitions are catalog content: no endpoint matching and no
+  // automatic switch happens here.
+  for (const offeringId of [...configured.keys()]) {
+    for (const target of CUSTOM_DEFAULT_OFFERINGS) {
+      if (configured.has(target.id) || !canChangeCredentialOffering('custom', offeringId, target.id)) continue;
+      configured.set(target.id, { ...target });
+    }
   }
   return configured.size > 0 ? [...configured.values()] : CUSTOM_DEFAULT_OFFERINGS;
 }

@@ -9,8 +9,7 @@ import type { CredentialVault, ProviderSecret } from '../../../src/api/ai-gatewa
 import {
   AnthropicQuotaAdapter,
   BailianQuotaAdapter,
-  ClaudeSubscriptionQuotaAdapter,
-  CodexSubscriptionQuotaAdapter,
+  DeclaredUsageQuotaAdapter,
   DeepSeekQuotaAdapter,
   InMemoryQuotaSnapshotRepository,
   KimiQuotaAdapter,
@@ -27,7 +26,10 @@ import { OwnerPodAccess } from '../../../src/api/ai-gateway/pod/OwnerPodAccess';
 import { quotaSnapshotId, quotaSnapshotResource } from '@undefineds.co/models';
 import type { AuthenticatedRequest } from '../../../src/api/middleware/AuthMiddleware';
 import type { ApiServer } from '../../../src/api/ApiServer';
-import { createDefaultProviderRegistry } from '../../../src/api/ai-gateway/providers/ProviderRegistry';
+import {
+  createDefaultProviderRegistry,
+  providerProductsForDeployment,
+} from '../../../src/api/ai-gateway/providers/ProviderRegistry';
 import { createTestSolidSessions } from '../../helpers/solidSessions';
 
 const WEB_ID = 'https://id.example/alice/profile/card#me';
@@ -288,64 +290,47 @@ describe('ProviderQuotaAdapters', () => {
     });
   });
 
-  it('normalizes Codex subscription windows by their actual durations', async () => {
-    const fetch = jsonFetch((url, init) => {
-      expect(url).toBe('https://chatgpt.com/backend-api/wham/usage');
-      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer codex-oauth-token');
-      return {
-        body: {
-          rate_limit: {
-            primary_window: { used_percent: 25, reset_at: 1_786_320_000, limit_window_seconds: 18_000 },
-            secondary_window: { used_percent: 60, reset_at: 1_786_838_400, limit_window_seconds: 604_800 },
-          },
-        },
-      };
-    });
-    const current = {
-      ...withOffering(await credential('openai'), 'official-subscription'),
-      authMode: 'deviceCodeOAuth' as const,
-    };
-
-    const snapshot = await new CodexSubscriptionQuotaAdapter({ fetch }).fetch({
-      credential: current,
-      secret: { type: 'deviceCodeOAuth', accessToken: 'codex-oauth-token' },
-      now: new Date('2026-08-09T00:00:00.000Z'),
-    });
-
-    expect(snapshot.windows).toEqual([
-      { name: 'five-hour', used: 25, limit: 100, remaining: 75, resetsAt: '2026-08-10T00:00:00.000Z' },
-      { name: 'weekly', used: 60, limit: 100, remaining: 40, resetsAt: '2026-08-16T00:00:00.000Z' },
-    ]);
-  });
-
-  it('normalizes Claude Code OAuth five-hour, weekly, and model windows', async () => {
-    const fetch = jsonFetch((url, init) => {
-      expect(url).toBe('https://api.anthropic.com/api/oauth/usage');
-      expect(new Headers(init?.headers).get('anthropic-beta')).toContain('oauth-2025-04-20');
-      return {
-        body: {
-          five_hour: { utilization: 41.5, resets_at: '2026-08-09T05:00:00.000Z' },
-          seven_day: { utilization: 20, resets_at: '2026-08-16T00:00:00.000Z' },
-          seven_day_sonnet: { utilization: 12, resets_at: '2026-08-16T00:00:00.000Z' },
-        },
-      };
+  it('retires the Claude subscription quota handler instead of calling its usage endpoint', async () => {
+    const fetch = jsonFetch(() => {
+      throw new Error('a retired subscription quota handler must not reach the network');
     });
     const current = {
       ...withOffering(await credential('anthropic'), 'official-subscription'),
       authMode: 'deviceCodeOAuth' as const,
     };
+    const adapters: ProviderQuotaAdapter[] = [
+      new AnthropicQuotaAdapter(),
+      new KimiCodeSubscriptionQuotaAdapter({ fetch }),
+      new KimiQuotaAdapter({ fetch }),
+    ];
+    // No credential-scoped handler claims the retired offering: the direct Claude
+    // subscription has no runtime of its own in this build, so it cannot own a
+    // quota endpoint.
+    expect(adapters.filter((adapter) => adapter.supports?.(current) ?? false)).toEqual([]);
 
-    const snapshot = await new ClaudeSubscriptionQuotaAdapter({ fetch }).fetch({
-      credential: current,
+    const service = new ProviderQuotaService({
+      repository: new InMemoryQuotaSnapshotRepository(),
+      vault: createVault(),
+      providerRegistry: createDefaultProviderRegistry({ products: providerProductsForDeployment('cloud') }),
+      adapters: [ new UnsupportedQuotaAdapter(), ...adapters ],
+    });
+    const snapshot = await service.statusCallerOwned({
+      webId: WEB_ID,
+      deployment: 'cloud',
+      provider: 'anthropic',
+      offeringId: 'official-subscription',
+      credentialId: current.id,
+      credentialIri: current.credentialIri,
+      authMode: 'deviceCodeOAuth',
       secret: { type: 'deviceCodeOAuth', accessToken: 'claude-oauth-token' },
       now: new Date('2026-08-09T00:00:00.000Z'),
     });
-
-    expect(snapshot.windows).toEqual([
-      { name: 'five-hour', used: 41.5, limit: 100, remaining: 58.5, resetsAt: '2026-08-09T05:00:00.000Z' },
-      { name: 'weekly', used: 20, limit: 100, remaining: 80, resetsAt: '2026-08-16T00:00:00.000Z' },
-      { name: 'weekly-sonnet', used: 12, limit: 100, remaining: 88, resetsAt: '2026-08-16T00:00:00.000Z' },
-    ]);
+    expect(snapshot).toMatchObject({
+      status: 'unsupported',
+      source: 'anthropic:official-subscription:quota-unsupported',
+      windows: [],
+    });
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('normalizes Kimi Token Plan five-hour and weekly usage with the subscription key', async () => {
@@ -448,22 +433,19 @@ describe('ProviderQuotaAdapters', () => {
       status: 'active',
       offeringId,
     });
-    const codex = new CodexSubscriptionQuotaAdapter();
-    const claude = new ClaudeSubscriptionQuotaAdapter();
     const kimiCode = new KimiCodeSubscriptionQuotaAdapter();
 
-    // The declaration assigns rolling-quota-windows/codex to
-    // openai/official-subscription and narrows it to the device-code credential.
-    expect(codex.supports(quotaCredential('openai', 'official-subscription', 'deviceCodeOAuth'))).toBe(true);
-    expect(codex.supports(quotaCredential('openai', 'official-subscription', 'apiKey'))).toBe(false);
-    expect(codex.supports(quotaCredential('openai', 'api-platform', 'deviceCodeOAuth'))).toBe(false);
-    expect(codex.supports(quotaCredential('openai', undefined, 'deviceCodeOAuth'))).toBe(false);
-    // A handler never claims an Offering of another product.
-    expect(codex.supports(quotaCredential('kimi', 'official-subscription', 'deviceCodeOAuth'))).toBe(false);
-
-    expect(claude.supports(quotaCredential('anthropic', 'official-subscription', 'deviceCodeOAuth'))).toBe(true);
-    expect(claude.supports(quotaCredential('anthropic', 'api-platform', 'apiKey'))).toBe(false);
-    expect(claude.supports(quotaCredential('openai', 'official-subscription', 'deviceCodeOAuth'))).toBe(false);
+    // The retired Claude subscription declares no quota capability at all, so no
+    // subscription handler can claim its stored device-code row.
+    const retained: ProviderQuotaAdapter[] = [
+      new AnthropicQuotaAdapter(),
+      new KimiCodeSubscriptionQuotaAdapter(),
+      new KimiQuotaAdapter(),
+    ];
+    const claims = (credentialRecord: QuotaCredentialRecord): boolean =>
+      retained.some((adapter) => adapter.supports?.(credentialRecord) ?? false);
+    expect(claims(quotaCredential('anthropic', 'official-subscription', 'deviceCodeOAuth'))).toBe(false);
+    expect(claims(quotaCredential('anthropic', 'official-subscription', 'apiKey'))).toBe(false);
 
     // kimi/subscription-key and the pre-rename kimi/official-subscription id share
     // the coding-plan profile; only the legacy id is device-code only.
@@ -735,6 +717,9 @@ describe('ProviderQuotaAdapters', () => {
     const networkCalls: string[] = [];
     const fetch = jsonFetch((url) => {
       networkCalls.push(url);
+      if (url === 'https://opencode.ai/inference/go/v1/usage') {
+        return { body: { usage: { rolling: { status: 'ok', percent: 10, resetsAt: '2026-08-10T05:00:00Z' }, weekly: { status: 'ok', percent: 20, resetsAt: '2026-08-17T00:00:00Z' }, monthly: { status: 'ok', percent: 30, resetsAt: '2026-09-01T00:00:00Z' } } } };
+      }
       if (url === 'https://chatgpt.com/backend-api/wham/usage') {
         return {
           body: {
@@ -742,14 +727,6 @@ describe('ProviderQuotaAdapters', () => {
               primary_window: { used_percent: 10, reset_at: 1_786_320_000, limit_window_seconds: 18_000 },
               secondary_window: { used_percent: 20, reset_at: 1_786_838_400, limit_window_seconds: 604_800 },
             },
-          },
-        };
-      }
-      if (url === 'https://api.anthropic.com/api/oauth/usage') {
-        return {
-          body: {
-            five_hour: { utilization: 30, resets_at: '2026-08-10T05:00:00.000Z' },
-            seven_day: { utilization: 40, resets_at: '2026-08-17T00:00:00.000Z' },
           },
         };
       }
@@ -777,11 +754,15 @@ describe('ProviderQuotaAdapters', () => {
       }
       throw new Error(`Unexpected quota fixture URL: ${url}`);
     });
+    const goTransport = new (await import('../../../src/api/service/provider-http-transport')).ProviderHttpTransport();
+    vi.spyOn(goTransport, 'getJson').mockImplementation(async (request) => {
+      const response = await fetch(request.url);
+      return response.json();
+    });
     const adapters = [
       new UnsupportedQuotaAdapter(),
-      new CodexSubscriptionQuotaAdapter({ fetch }),
+      new DeclaredUsageQuotaAdapter({ providerRegistry: registry, transport: goTransport }),
       new OpenAiQuotaAdapter(),
-      new ClaudeSubscriptionQuotaAdapter({ fetch }),
       new AnthropicQuotaAdapter(),
       new KimiCodeSubscriptionQuotaAdapter({ fetch }),
       new KimiQuotaAdapter({ fetch }),
@@ -816,6 +797,7 @@ describe('ProviderQuotaAdapters', () => {
       'ollama/local',
       'custom/openai-compatible',
       'custom/anthropic-compatible',
+      'custom/opencode-go',
     ];
     const supported = new Map<string, {
       authMode: 'apiKey' | 'deviceCodeOAuth';
@@ -823,17 +805,11 @@ describe('ProviderQuotaAdapters', () => {
       source: string;
       expectedAdapter: string;
     }>([
-      ['openai/official-subscription', {
-        authMode: 'deviceCodeOAuth',
-        secret: { type: 'deviceCodeOAuth', accessToken: 'openai-oauth-token' },
-        source: 'openai:chatgpt-wham',
-        expectedAdapter: 'CodexSubscriptionQuotaAdapter',
-      }],
-      ['anthropic/official-subscription', {
-        authMode: 'deviceCodeOAuth',
-        secret: { type: 'deviceCodeOAuth', accessToken: 'anthropic-oauth-token' },
-        source: 'anthropic:oauth-usage',
-        expectedAdapter: 'ClaudeSubscriptionQuotaAdapter',
+      ['custom/opencode-go', {
+        authMode: 'apiKey',
+        secret: { type: 'apiKey', apiKey: 'go-key' },
+        source: 'https://opencode.ai/inference/go/v1/usage',
+        expectedAdapter: 'DeclaredUsageQuotaAdapter',
       }],
       ['kimi/subscription-key', {
         authMode: 'apiKey',
@@ -895,13 +871,171 @@ describe('ProviderQuotaAdapters', () => {
     expect(spies.get('OpenAiQuotaAdapter')).not.toHaveBeenCalled();
     expect(spies.get('AnthropicQuotaAdapter')).not.toHaveBeenCalled();
     expect(spies.get('BailianQuotaAdapter')).not.toHaveBeenCalled();
+    // The unadmitted OpenAI subscription keeps its catalog entry and stored row,
+    // but reports unsupported instead of spending its token on a usage call.
+    expect(supported.has('openai/official-subscription')).toBe(false);
+    expect(snapshots['openai/official-subscription']).toMatchObject({
+      status: 'unsupported',
+      source: 'openai:official-subscription:quota-unsupported',
+      windows: [],
+    });
+    // No bespoke Codex usage client is installed: the unadmitted subscription
+    // cannot reach chatgpt.com even if a stored token row still exists.
+    expect(adapters.map((adapter) => adapter.constructor.name)).not.toContain('CodexSubscriptionQuotaAdapter');
+    // The retired Claude subscription is unsupported like OpenAI's: no usage
+    // request is made even though a stored device-code row still exists.
+    expect(supported.has('anthropic/official-subscription')).toBe(false);
+    expect(snapshots['anthropic/official-subscription']).toMatchObject({
+      status: 'unsupported',
+      source: 'anthropic:official-subscription:quota-unsupported',
+      windows: [],
+    });
     expect(networkCalls).toEqual([
-      'https://chatgpt.com/backend-api/wham/usage',
-      'https://api.anthropic.com/api/oauth/usage',
       'https://api.kimi.com/coding/v1/usages',
       'https://api.moonshot.ai/v1/users/me/balance',
       'https://api.deepseek.com/user/balance',
+      'https://opencode.ai/inference/go/v1/usage',
     ]);
+  });
+
+  it('reads only each connected credential\'s own windows through the one registered transport', async () => {
+    const now = new Date('2026-11-23T00:00:00.000Z');
+    const registry = createDefaultProviderRegistry();
+    const transport = new (await import('../../../src/api/service/provider-http-transport')).ProviderHttpTransport();
+    const getJson = vi.spyOn(transport, 'getJson').mockImplementation(async (request) => {
+      const authorization = new Headers(request.headers).get('authorization');
+      if (authorization === 'Bearer go-key-a') {
+        return { usage: {
+          rolling: { status: 'ok', percent: 10, resetsAt: '2026-11-23T05:00:00Z' },
+          weekly: { status: 'ok', percent: 20, resetsAt: '2026-11-30T00:00:00Z' },
+          monthly: { status: 'ok', percent: 30, resetsAt: '2026-12-01T00:00:00Z' },
+        } };
+      }
+      if (authorization === 'Bearer go-key-b') {
+        return { usage: {
+          rolling: { status: 'ok', percent: 40, resetsAt: '2026-11-23T06:00:00Z' },
+          weekly: { status: 'rate-limited', percent: 100, resetsAt: '2026-12-01T00:00:00Z' },
+          monthly: { status: 'ok', percent: 60, resetsAt: '2027-01-01T00:00:00Z' },
+        } };
+      }
+      throw new Error('unexpected credential');
+    });
+    const service = new ProviderQuotaService({
+      repository: new InMemoryQuotaSnapshotRepository(),
+      vault: createVault(),
+      providerRegistry: registry,
+      adapters: [
+        new UnsupportedQuotaAdapter(),
+        new DeclaredUsageQuotaAdapter({ providerRegistry: registry, transport }),
+      ],
+      now: () => now,
+    });
+    const owned = (suffix: string, apiKey: string) => ({
+      webId: WEB_ID,
+      deployment: 'cloud' as const,
+      provider: 'custom',
+      offeringId: 'opencode-go',
+      credentialId: `credentials.ttl#go-${suffix}`,
+      credentialIri: `https://id.example/alice/.data/settings/credentials.ttl#go-${suffix}`,
+      authMode: 'apiKey' as const,
+      secret: { type: 'apiKey' as const, apiKey },
+      now,
+    });
+    const a = owned('a', 'go-key-a');
+    const b = owned('b', 'go-key-b');
+    const first = await service.statusCallerOwned(a);
+    const second = await service.statusCallerOwned(b);
+    expect(first).toMatchObject({ status: 'available', windows: [
+      { name: 'five-hour', used: 10, remaining: 90 },
+      { name: 'weekly', used: 20, remaining: 80 },
+      { name: 'monthly', used: 30, remaining: 70 },
+    ] });
+    expect(second).toMatchObject({ status: 'available', windows: [
+      { name: 'five-hour', used: 40, remaining: 60 },
+      { name: 'weekly', used: 100, remaining: 0 },
+      { name: 'monthly', used: 60, remaining: 40 },
+    ] });
+    expect(getJson).toHaveBeenCalledTimes(2);
+    expect(getJson.mock.calls.map(([request]) => request.url))
+      .toEqual(['https://opencode.ai/inference/go/v1/usage', 'https://opencode.ai/inference/go/v1/usage']);
+    expect(getJson.mock.calls.map(([request]) => new Headers(request.headers).get('authorization')))
+      .toEqual(['Bearer go-key-a', 'Bearer go-key-b']);
+    expect(JSON.stringify(first)).not.toContain('go-key-b');
+    expect(JSON.stringify(second)).not.toContain('go-key-a');
+    expect(JSON.stringify([first, second])).not.toContain('go-key-');
+  });
+
+  it('refreshes each connected Go credential through the registry declaration without reusing another row', async () => {
+    const now = new Date('2026-11-23T00:00:00.000Z');
+    const registry = createDefaultProviderRegistry();
+    const transport = new (await import('../../../src/api/service/provider-http-transport')).ProviderHttpTransport();
+    const getJson = vi.spyOn(transport, 'getJson').mockImplementation(async (request) => {
+      const authorization = new Headers(request.headers).get('authorization');
+      const percent = authorization === 'Bearer alpha-key' ? 35 : 70;
+      return { usage: {
+        rolling: { status: 'ok', percent, resetsAt: '2026-11-23T04:00:00Z' },
+        weekly: { status: 'ok', percent, resetsAt: '2026-11-30T00:00:00Z' },
+        monthly: { status: 'ok', percent, resetsAt: '2026-12-01T00:00:00Z' },
+      } };
+    });
+    const vault = createVault();
+    const stored = async (suffix: string, apiKey: string) => {
+      const credentialIri = `https://id.example/alice/.data/settings/credentials.ttl#go-${suffix}`;
+      return {
+        id: `go-${suffix}`,
+        credentialIri,
+        webId: WEB_ID,
+        provider: 'custom',
+        deployment: 'cloud' as const,
+        authMode: 'apiKey' as const,
+        encryptedSecret: await vault.seal({ webId: WEB_ID }, credentialIri, 'custom', { type: 'apiKey', apiKey }),
+        status: 'active' as const,
+        offeringId: 'opencode-go',
+        priority: suffix === 'alpha' ? 10 : 20,
+        enabled: true,
+        health: 'healthy' as const,
+      };
+    };
+    const repository = new InMemoryQuotaSnapshotRepository();
+    const service = new ProviderQuotaService({
+      repository,
+      vault,
+      providerRegistry: registry,
+      adapters: [
+        new UnsupportedQuotaAdapter(),
+        new DeclaredUsageQuotaAdapter({ providerRegistry: registry, transport }),
+      ],
+      credentials: [await stored('alpha', 'alpha-key'), await stored('beta', 'beta-key')],
+      now: () => now,
+    });
+    const status = (suffix: string) => service.status({
+      webId: WEB_ID,
+      deployment: 'cloud',
+      provider: 'custom',
+      offeringId: 'opencode-go',
+      credentialIri: `https://id.example/alice/.data/settings/credentials.ttl#go-${suffix}`,
+      refresh: true,
+      now,
+    });
+    const alpha = await status('alpha');
+    const beta = await status('beta');
+    expect(alpha.windows.every((window) => window.used === 35)).toBe(true);
+    expect(beta.windows.every((window) => window.used === 70)).toBe(true);
+    expect(alpha.credential).toBe('https://id.example/alice/.data/settings/credentials.ttl#go-alpha');
+    expect(beta.credential).toBe('https://id.example/alice/.data/settings/credentials.ttl#go-beta');
+    expect(getJson.mock.calls.map(([request]) => new Headers(request.headers).get('authorization')))
+      .toEqual(['Bearer alpha-key', 'Bearer beta-key']);
+    // Cached snapshots stay credential-scoped: replaying without refresh reads the same row back.
+    const replay = await service.status({
+      webId: WEB_ID,
+      deployment: 'cloud',
+      provider: 'custom',
+      offeringId: 'opencode-go',
+      credentialIri: 'https://id.example/alice/.data/settings/credentials.ttl#go-alpha',
+      now,
+    });
+    expect(replay.windows.every((window) => window.used === 35)).toBe(true);
+    expect(getJson).toHaveBeenCalledTimes(2);
   });
 
   it('selects quota adapters by provider offering and credential auth mode', async () => {

@@ -95,22 +95,23 @@ test:integration`、Vitest 临时端口、mock server 和临时数据目录只�
    SDK 最终交给网络层的目标 URL；只有目标被改写为当前 Local Gateway 且返回真实 Pod
    内容，才能证明命中本地最优路径。仅用 localhost Pod、只测 URL helper，或仅证明
    canonical URL 可访问，都不能作为最优路径验收。
-4. **客户端认证**：通过已登录的 CSS Account 控制端点创建绑定当前 WebID 的 client
-   credentials，取得 `{id, secret, resource}`，构造 `sk-` + Base64(`id:secret`)。
-   再用当前 Solid Session 调用 `POST /api/ai/gateway/keys`，提交
-   `{name, apiKey, credentialResource: resource}`，登记已有凭据；服务端必须验证凭据
-   所属 WebID 与当前调用者一致，不能另行生成随机 Key。创建响应只返回一次明文，验收时
-   在内存中确认它与原 wrapper 完全相同；随后通过 list 证明登记元数据已保存到当前 Pod，
-   并确认列表不含 wrapper、client secret 或可恢复明文。当前接口没有 reveal，不能为验收
-   恢复已移除的明文持久化。使用该 `sk-` wrapper 调用 `/v1/models` 与
-   `/v1/chat/completions`。结束时先撤销 CSS credential，
-   再删除 Pod 登记，并验证 wrapper 已无法认证；仅删除 Pod 配置不等于撤销凭据。
-5. **AI Connections**：先确认当前测试 Pod 中存在可用的 Provider credential 与模型。
-   新账号的空 Pod 默认没有 AI Connection。
-6. **Models**：实际调用 `/v1/models`。`200` 但 `data: []` 只说明认证和路由已通，
-   不代表模型或 Chat 可用。
+4. **客户端认证**：Xpod 密钥就是 CSS Account 的 client credential，Xpod 不再有独立
+   Key 后端。通过已登录的 CSS Account 控制端点（`controls.account.clientCredentials`）
+   创建绑定当前 WebID 的凭据，取得 `{id, secret, resource}`，构造
+   `sk-` + Base64(`id:secret`)；服务端必须验证凭据所属 WebID 与当前调用者一致。
+   wrapper 只存在于创建它的会话里：验收在内存中确认它就是刚创建的凭据，列表只回
+   标签与 resource 元数据，不含 wrapper、client secret 或可恢复明文，也没有 reveal
+   端点。使用该 `sk-` wrapper 调用 `/v1/models` 与 `/v1/chat/completions`。结束时
+   先按 resource 重读并同时匹配 `id` 与 `webId`，再 `DELETE` 撤销该凭据，并验证
+   wrapper 已无法认证；仅从列表里移掉一项不等于撤销凭据。
+5. **模型能力来源**：确认当前运行时提供可用的平台模型，或当前测试 Pod 中存在可用的
+   Provider credential 与模型。新账号的空 Pod 默认没有个人 AI Connection，但已配置的
+   平台模型必须可见、可路由；平台凭据由部署者管理，不写入用户 Pod。
+6. **Models**：实际调用 `/v1/models`，验证平台模型与个人模型的合并列表，同名模型优先
+   使用个人配置。新账号没有个人配置时也应显示可用的平台模型。`200` 但 `data: []`
+   只说明认证和路由已通，不代表模型或 Chat 可用；已提供平台模型时，空列表验收失败。
 7. **Chat**：实际调用 `/v1/chat/completions`，并校验 HTTP 2xx、响应结构和预期内容。
-   `credential_unavailable` 表示该 Pod 没有目标模型的可用凭证，必须报告为 Chat 未通过。
+   `credential_unavailable` 表示目标模型没有可用的平台或个人凭据，必须报告为 Chat 未通过。
 
 OpenAI API Platform 与 ChatGPT Codex Subscription 是两种 offering，模型目录不可混用：
 API Key 连接使用 OpenAI `/v1/models`；本机导入的 ChatGPT 订阅必须使用
@@ -203,6 +204,61 @@ bun run settings:dev
 - 如果桌面壳自行启动 runtime，它把该进程视为 owned runtime，退出时负责清理。
 - 实包 smoke 已验证默认进入 `/network/overview`，canonical rail、Account/WebID/local auth 边界、原生 3/3 tray、诊断 API 和 quit cleanup 均正常。
 
+### 从另一台设备提交 Run
+
+已安装开发工作树的发起端可用现有 Solid 登录，将 Run 送到受信任的执行设备地址。目标写入前，正文保存在发起端 `$SOLID_HOME/run-outbox/` 的私有 SQLite 中。同一个 WebID、Pod、目标设备和地址下，重送使用同一 `requestId`，确认回执后清除待发正文。
+
+```bash
+bun src/cli/index.ts run dispatch --endpoint "$DEVICE_ORIGIN" --device "$DEVICE_ID" --pod "$POD_URL" --json < dispatch.json
+bun src/cli/index.ts run resume --endpoint "$DEVICE_ORIGIN" --device "$DEVICE_ID" --pod "$POD_URL" --json
+```
+
+`dispatch.json` 使用 `/v1/runs/dispatch` 的普通 Run 格式，包含 `requestId`、`runId`、`targetDeviceId`、`body` 和 `projection`。工作区、会话和其他投影关系使用所选 Pod 的现有资源标识。若第一次返回 `pending`，设备可达后运行 `resume`。核对相同 Run 的回执，以及发起端正文已清除。
+
+已连接的 Pod 可通过 `POST /v1/runs/pending` 接收待送达状态。发起端使用当前 Solid Pod 授权和 `X-Xpod-Pod-Url`，只提交 Run、目标设备和关系标识等投影字段。执行设备离线时，Pod 上的 Run 显示「待送达」。Pod 暂不可用时直接送达仍可继续，执行设备接收后可补建同一 Run。测试时分别读回待送达与已接收状态，验证晚到的待送达写入不会覆盖已接收状态。
+
+### Cloud 与已注册设备的配对验收
+
+Cloud 的 `POST /v1/runs/device-pairings` 使用当前 Solid 会话和 `X-Xpod-Pod-Url`，提交 `{ "deviceId": "…" }`。测试使用该 WebID 已拥有托管 Pod 的已注册设备。待确认记录仅返回设备标识、名称和到期时间。设备使用现有节点认证读取待办，核对同一 WebID、Pod、设备、已批准的工作区和本机授权后确认。随后同一 Pod 的 `GET /v1/runs/device-pairings` 才会返回设备的注册 HTTPS 入口。
+
+核对另一个 Pod 看不到该配对、错误的节点不能确认、注册地址发生变化后配对标为「需重新配对」并停止返回设备入口、本机批准失效时未决配对不能确认。用 `DELETE /v1/runs/device-pairings/:id` 撤销后，再用旧 ID 确认应返回 404。这些 API 只记录配对，设备仍须独立校验会话、Pod 和工作区授权。
+
+当所选 Pod 由 Cloud 存储时，用同一节点凭据读取已确认配对。测试要求 mini 的本地身份库里没有这个 Pod，且设备已单独批准该 Cloud Pod 的工作区和任务凭据。mini 通过这份已确认的 Pod 绑定接收 ACP 单次 Run，并使用原任务凭据向 Cloud Pod 投影状态。中断确认列表读取后，已接收的 Run 仍可用本机记录恢复。让已确认列表恢复且删掉原配对后，设备应拒绝新请求。
+
+同一配对可以创建固定间隔、每日定时和事件触发任务。mini 保存本机工作区与任务凭据的授权关系，Cloud Pod 保存任务定义。定时触发时，mini 从 Pod 读取任务定义并提交本机 Run。验收时让任务到期，在执行设备接收后中断一次任务进度写入。下一次触发应复用原回执，推进同一个任务的时间，并且只执行一次。复制 Pod 上的设备标记也应无法触发一个未经设备批准的任务。
+
+### 浏览器送达验收
+
+在执行设备提供的任务页面登录并选定 Pod 后，使用「发送到执行设备」。页面只显示该设备已审批的 Pod 工作区，并保留浏览器本机的待发记录。刷新页面、网络重连或返回任务页面时，浏览器会按原 Run 标识续送。设备标识或工作区不再匹配时，正文继续保留在浏览器中。
+
+在设备自己的 Pod 上，已授权的任务凭据会让同一列表显示 Pi。首次执行会核对模型配置。创建一个单次运行，确认原回执重送后只发起一次模型推理，Pod 只收到运行状态。撤销设备任务凭据后，刷新应移除 Pi 入口。
+
+对浏览器已收到回执的 Pi 运行，可用「继续此会话」向原设备提交下一轮。验收时暂时断开原设备，确认新输入留在浏览器。设备标识变化或续作能力消失时，浏览器继续保留输入。恢复原设备后核对新 Run 指向同一个对话，设备用已有本机会话作为模型上下文，Pod 只收到新 Run 的投影。原设备找不到前一轮记录时拒绝续作。
+
+用另一个没有待发记录的浏览器打开「续作链接」，登录并选择原 Pod。浏览器从已接收的 Pod 运行记录读取同一执行设备和对话标识，再把新输入发给原设备。选择其他 Pod 时链接无法加载。测试中保留原设备离线或先显示另一台设备，确认正文留在第二个浏览器，直到原设备持久接收。
+
+外部 ACP 执行器通过初始化协商公布会话恢复能力。对于已接收且支持恢复的 ACP 运行，从原浏览器操作「继续此会话」，核对设备重新校验原 Run、工作区与原生会话绑定，再启动新进程并恢复原会话。缺少恢复能力的执行器显示「仅单次执行」。
+
+在另一个浏览器打开 ACP 续作链接时，Pod 只返回原 Run 的投影。浏览器从已确认的设备入口先发送只含标识的会话核对请求。设备确认本机仍有原 Run 和会话后，浏览器固定本次派发的设备入口，再发送正文。验收时先让会话核对失败，确认设备没有收到正文。核对通过后丢弃一次接收回执并替换设备配对，确认浏览器仍保留待发正文，只向原入口重送同一个 Run。
+
+需要换设备或执行器时，从续作表单选择「选择新设备或执行器」，填写交接摘要，并附上选定的当前 Pod 交付物链接。验收时核对新 Run 使用新对话，只携带用户填写的摘要和选定链接，旧 Run 与原生会话保持原归属。交付物链接使用原有 Pod 访问权限。
+
+如果执行设备仍可验证用户身份和本机批准，但 Pod 数据暂不可用，浏览器可以独立收到设备回执并清除本机待发正文。此时界面显示「设备已接收 · Pod 待同步」。设备使用本机游标在 Pod 恢复后补写原 Run。若任务中出现需要远端决定的审批，执行仍会等到对应决定。
+
+在 Cloud 任务页，使用「发送到执行设备」从当前账号已有的注册设备中请求配对。确认后选择设备上的已批准工作区。浏览器将正文直接发到确认的设备入口，向打开任务页的服务单独发送 Pod 状态。离线时可选择以前已读取的工作区，浏览器只在重新核对配对与设备工作区后重送。同一设备重新配对后，旧待发记录继续保存在发起端，避免把旧正文送到新绑定。
+
+可通过浏览器测试验证本机和跨来源送达的待发正文保留、回执丢失后的重投、设备或配对替换时的保护，以及确认后清除正文。浏览器测试使用受控 Cloud 和设备入口，部署验收还需要真实设备、Pod 和 Solid 登录。
+
+```bash
+XPOD_PLAYWRIGHT_SYSTEM_CHROME=1 bun x playwright test tests/e2e/device-run-outbox.spec.ts --workers=1
+```
+
+### 本机事件任务验收
+
+在已审批的 Local 执行设备上，用选定 Pod 的认证会话向 `POST /api/tasks/events` 提交 `requestId`、`eventName`、Unix 秒 `occurredAt` 和可选 JSON 对象 `payload`。重送保留相同标识和输入。
+
+设备先提交本机事件记录。返回 `delivery: pending` 时，原请求由本机恢复循环继续投递。收到所有同设备匹配任务的持久接收回执后返回 `delivery: accepted`，并清除事件源表中的待发正文。回执只包含事件标识和投递状态。测试时核对 Inngest 事件与 Pod 投影中没有正文，再查同一事件的 Run 标识和设备回执。
+
 ### 常见启动问题
 
 | 错误 | 原因 | 解决 |
@@ -250,22 +306,19 @@ CLI 使用 Solid Session 读写 Pod，并将同一类 CSS client credentials 包
 
 | 通道 | 用途 | 方式 |
 |------|------|------|
-| Solid Session | Pod 数据读写（drizzle-solid）与 API Key 登记管理 | `@inrupt/solid-client-authn-node` Session.login() |
+| Solid Session | Pod 数据读写（drizzle-solid） | `@inrupt/solid-client-authn-node` Session.login() |
 | Xpod API Key | `/v1/models`、`/v1/chat/completions` 等客户端兼容入口 | `Authorization: Bearer sk-<Base64(client_id:client_secret)>` |
 
-CSS 是凭据创建、验证与撤销的权威。Base64 使用 UTF-8 编码的 `id:secret`，其中 `id`
-是 CSS 创建响应中的客户端标识，不是 credential resource URL 的最后一个路径段。
-`POST /api/ai/gateway/keys` 只登记现有 wrapper，不再发行 `xpod_gw_v1_*`。旧格式记录
-仍可读取和删除，但不作为新 Key 的生成方式。
+CSS 是凭据创建、验证与撤销的唯一权威，Xpod 不再注册、也不再保存一份 Key：
+Account 控制端点的 client credentials 集合就是密钥清单。Base64 使用 UTF-8 编码的
+`id:secret`，其中 `id` 是 CSS 创建响应中的客户端标识，不是 credential resource URL
+的最后一个路径段。wrapper 只在创建它的会话里可见，列表只返回标签与 resource 元数据
+且没有 reveal 端点，因此日志和验收证据里不得出现 wrapper 或 client secret。
 
-登记使用已有 Pod 私有 `.data/ai/gateway/access-key-secrets.json` companion 保存
-wrapper、名称和 CSS credential resource，供列表、复制、重新应用与 reveal 使用；
-不建立额外的 RDF 认证记录。列表只返回非敏感元数据及配置指纹，明文由显式 reveal
-返回。日志和验收证据不得保存 wrapper 或 client secret。Pod companion 写入依赖
-强 ETag 条件请求，冲突时重读重试，避免并发登记互相覆盖。
-
-API Keys 页面“新建”只创建和登记；列表的客户端下拉菜单勾选即应用，取消勾选即撤回，
-Key 列表采用单行布局：名称、掩码、复制完整 Key、已应用客户端图标、最后使用时间、固定“应用”下拉及管理操作；窄窗口优先隐藏最后使用时间。
+页面“新建”只调用 Account 控制端点签发一次凭据并显示/复制/应用该 wrapper；列表的
+销毁即对 resource 执行 `DELETE`（先重读并匹配 `id` 与 `webId`）。Account 没有停用/
+启用的概念，所以界面不再提供该动作。Key 列表采用单行布局：名称、掩码、复制完整 Key、
+已应用客户端图标、最后使用时间、固定“应用”下拉及管理操作；窄窗口优先隐藏最后使用时间。
 每个客户端独立提供复制配置操作。勾选直接应用，不再要求输入确认码；前端仍提交计划返回的 token 和目标哈希，以保留冲突检查。应用只执行本地配置备份、冲突检查、文件写入和本地校验；
 写入成功即完成勾选，不查询模型目录，不触发 Gateway 网络验证，也不因网络异常回滚。
 Codex 的模型选择器还需要本地 `model_catalog_json`。页面在后台单独加载真实 Gateway
@@ -309,7 +362,7 @@ credential，再清理 Pod 登记；任一步失败都必须明确报告。验�
 credential，避免撤销它后影响用于清理 Pod 的 Solid 管理 Session。
 
 `scripts/accept-live-gateway-login-chat.ts` 按上述流程执行真实验收。它会创建测试账号、
-Pod 和 Provider 配置，仅在任务已授权这些操作时运行；通过 `XPOD_LIVE_GATEWAY_URL`
+Pod 和 Provider 配置，仅在任务已授权这些操作时运行；通过 `XPOD_BASE_URL`
 指定当前实际入口，Cloud 分配的二级域名不能由默认 localhost 结果替代。
 
 ## 运行 CLI 测试脚本

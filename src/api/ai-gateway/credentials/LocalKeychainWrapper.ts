@@ -115,7 +115,7 @@ export class LocalKeychainWrapper implements KeyWrapper {
   }
 }
 
-async function importMasterKey(keyMaterial: Uint8Array, usages: KeyUsage[]): Promise<CryptoKey> {
+async function importMasterKey(keyMaterial: Uint8Array, usages: KeyUsage[]): Promise<webcrypto.CryptoKey> {
   return await webcrypto.subtle.importKey(
     'raw',
     toArrayBuffer(keyMaterial),

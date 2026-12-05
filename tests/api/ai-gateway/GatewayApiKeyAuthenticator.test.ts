@@ -1,159 +1,181 @@
 import { IncomingMessage } from 'node:http';
-import { describe, expect, it, vi } from 'vitest';
-import {
-  createGatewayApiKey,
-  type GatewayDeployment,
-} from '../../../src/api/ai-gateway/auth/GatewayApiKey';
-import {
-  GatewayApiKeyAuthenticator,
-  type GatewayAccessKeyRecord,
-  type GatewayAccessKeyRepository,
-} from '../../../src/api/ai-gateway/auth/GatewayApiKeyAuthenticator';
+import { describe, expect, it } from 'vitest';
 import { AesInvocationTokenCodec } from '../../../src/api/ai-gateway/auth/InvocationTokenCodec';
-import { canManageGatewayKeys } from '../../../src/api/ai-gateway/auth/GatewayPrincipal';
+import { resolveOwnerPodBaseUrl } from '../../../src/api/ai-gateway/pod/PodBaseUrlResolver';
+import { GatewayApiKeyAuthenticator } from '../../../src/api/ai-gateway/auth/GatewayApiKeyAuthenticator';
+import {
+  canManageGatewayKeys,
+  isInternalGatewayInvocationPrincipal,
+} from '../../../src/api/ai-gateway/auth/GatewayPrincipal';
+
+const WEB_ID = 'https://pod.example/alice/profile/card#me';
+const AUDIENCE = 'https://xpod.example';
+const NOW = new Date('2026-08-25T01:00:00.000Z');
+
+const codec = new AesInvocationTokenCodec({
+  active: { kid: 'active', secret: 'invocation-token-secret' },
+});
+
+function invocationToken(patch: Partial<Parameters<AesInvocationTokenCodec['encode']>[0]> = {}): string {
+  return codec.encode({
+    deployment: 'local',
+    audience: AUDIENCE,
+    issuer: AUDIENCE,
+    webId: WEB_ID,
+    scopes: ['models:read', 'inference:write'],
+    issuedAt: new Date('2026-08-25T00:59:00.000Z'),
+    expiresAt: new Date('2026-08-25T01:04:00.000Z'),
+    jti: 'invocation-jti-0001',
+    ...patch,
+  });
+}
+
+function authenticator(): GatewayApiKeyAuthenticator {
+  return new GatewayApiKeyAuthenticator({
+    deployment: 'local',
+    invocationTokenCodec: codec,
+    invocationTokenAudience: AUDIENCE,
+    now: () => NOW,
+  });
+}
 
 describe('GatewayApiKeyAuthenticator', () => {
-  it('authenticates active Gateway API keys and touches usage', async () => {
-    const issued = await createGatewayApiKey({
-      deployment: 'local',
-      keyId: 'gak_test',
-      secret: 'secret',
-    });
-    const record: GatewayAccessKeyRecord = {
-      id: issued.record.id,
-      owner: 'https://pod.example/alice/profile/card#me',
-      secretHash: issued.record.secretHash,
-      deployment: 'local',
-      scopes: ['models:read', 'inference:write'],
-      createdAt: new Date('2026-08-25T00:00:00.000Z'),
-    };
-    const repository = memoryGatewayRepository(record);
-    const authenticator = new GatewayApiKeyAuthenticator({
-      repository,
-      deployment: 'local',
-      now: () => new Date('2026-08-25T01:00:00.000Z'),
-    });
-
-    const result = await authenticator.authenticate(bearerRequest(issued.plaintext));
+  it('authenticates AI-Connections invocation tokens and marks them internal', async () => {
+    const token = invocationToken();
+    const result = await authenticator().authenticate(bearerRequest(token));
 
     expect(result.success).toBe(true);
     if (!result.context || result.context.type !== 'solid') {
-      throw new Error('Expected Gateway API key authentication to return a Solid auth context.');
+      throw new Error('Expected invocation authentication to return a Solid auth context.');
     }
-    expect(result.context.webId).toBe(record.owner);
+    expect(result.context.webId).toBe(WEB_ID);
     expect(result.context).toMatchObject({
       viaGatewayApiKey: true,
-      gatewayRuntimeAccess: true,
-      gatewayKeyId: record.id,
+      internalInvocation: true,
+      gatewayKeyId: 'invocation-jti-0001',
       scopes: ['models:read', 'inference:write'],
+      tokenType: 'Bearer',
     });
+    expect(result.context.gatewayRuntimeAccess).toBeUndefined();
+    expect(isInternalGatewayInvocationPrincipal(result.context)).toBe(true);
     expect(canManageGatewayKeys(result.context)).toBe(false);
-    expect(repository.touchLastUsed).toHaveBeenCalledWith(
-      record.id,
-      new Date('2026-08-25T01:00:00.000Z'),
-      expect.objectContaining({ gatewayKeyVerification: { reason: 'gateway-key-verifier' } }),
-    );
   });
 
-  it('rejects disabled keys', async () => {
-    const issued = await createGatewayApiKey({
-      deployment: 'local',
-      keyId: 'gak_disabled',
-      secret: 'secret',
-    });
-    const authenticator = new GatewayApiKeyAuthenticator({
-      repository: memoryGatewayRepository({
-        id: issued.record.id,
-        owner: 'https://pod.example/alice/profile/card#me',
-        secretHash: issued.record.secretHash,
-        deployment: 'local',
-        scopes: ['models:read', 'inference:write'],
-        createdAt: new Date('2026-08-25T00:00:00.000Z'),
-        disabledAt: new Date('2026-08-25T00:10:00.000Z'),
-      }),
-      deployment: 'local',
-    });
+  it('carries the signed Pod binding onto the invocation context', async () => {
+    const bound = await authenticator().authenticate(
+      bearerRequest(invocationToken({ podUrl: 'https://storage.example/alice/' })),
+    );
+    expect(bound.success).toBe(true);
+    expect(bound.context).toMatchObject({ authorizedPodUrl: 'https://storage.example/alice/' });
 
-    const result = await authenticator.authenticate(bearerRequest(issued.plaintext));
+    const unbound = await authenticator().authenticate(bearerRequest(invocationToken()));
+    expect(unbound.success).toBe(true);
+    expect(unbound.context).not.toHaveProperty('authorizedPodUrl');
+  });
 
-    expect(result).toMatchObject({
-      success: false,
-      statusCode: 401,
-      category: 'invalid_credentials',
+  it('refuses a requested Pod URL that the invocation binding does not authorize', async () => {
+    const resolver = async () => 'https://storage.example/alice/';
+    const base = {
+      type: 'solid' as const,
+      webId: WEB_ID,
+      viaGatewayApiKey: true as const,
+      gatewayRuntimeAccess: true as const,
+    };
+
+    await expect(resolveOwnerPodBaseUrl(WEB_ID, resolver, {
+      ...base,
+      requestedPodUrl: 'https://foreign.example/alice/',
+    })).rejects.toThrow('service_access_missing');
+
+    await expect(resolveOwnerPodBaseUrl(WEB_ID, resolver, {
+      ...base,
+      requestedPodUrl: 'https://storage.example/alice/',
+      authorizedPodUrl: 'https://storage.example/alice/',
+    })).resolves.toBe('https://storage.example/alice/');
+  });
+
+  it('fingerprints the bearer it accepted', async () => {
+    const token = invocationToken();
+    const result = await authenticator().authenticate(bearerRequest(token));
+
+    expect(result.context).toMatchObject({
+      gatewayKeyFingerprint: expect.stringMatching(/^sha256:[0-9a-f]{64}$/u),
     });
-    expect(result).not.toHaveProperty('context');
+    expect((result.context as { gatewayKeyFingerprint: string }).gatewayKeyFingerprint)
+      .not.toContain(token);
   });
 
   it.each([
-    ['expired', 'gak_expired', { expiresAt: new Date('2026-08-24T23:59:59.000Z') }],
-    ['wrong scope', 'gak_wrong_scope', { scopes: ['models:read'] }],
-    ['revoked', 'gak_revoked', { revokedAt: new Date('2026-08-25T00:10:00.000Z') }],
-    ['wrong deployment', 'gak_wrong_deployment', { deployment: 'cloud' as const }],
-  ])('does not grant gateway runtime access to %s keys', async (_label, keyId, patch) => {
-    const issued = await createGatewayApiKey({
-      deployment: 'local',
-      keyId,
-      secret: 'secret',
-    });
-    const authenticator = new GatewayApiKeyAuthenticator({
-      repository: memoryGatewayRepository({
-        id: issued.record.id,
-        owner: 'https://pod.example/alice/profile/card#me',
-        secretHash: issued.record.secretHash,
-        deployment: 'local',
-        scopes: ['models:read', 'inference:write'],
-        createdAt: new Date('2026-08-25T00:00:00.000Z'),
-        ...patch,
-      }),
-      deployment: 'local',
-      now: () => new Date('2026-08-25T01:00:00.000Z'),
-    });
-
-    const result = await authenticator.authenticate(bearerRequest(issued.plaintext));
+    ['expired', { issuedAt: new Date('2026-08-25T00:40:00.000Z'), expiresAt: new Date('2026-08-25T00:45:00.000Z') }],
+    ['wrong scope', { scopes: ['models:read'] }],
+    ['wrong deployment', { deployment: 'cloud' as const }],
+    ['wrong audience', { audience: 'https://other.example' }],
+  ])('rejects a %s invocation token with the invocation error code', async (_label, patch) => {
+    const result = await authenticator().authenticate(bearerRequest(invocationToken(patch)));
 
     expect(result).toMatchObject({
       success: false,
+      error: 'Invalid gateway API key',
       statusCode: 401,
       category: 'invalid_credentials',
     });
     expect(result).not.toHaveProperty('context');
   });
 
-  it.each(['wrong secret', 'missing key'] as const)(
-    'does not grant runtime access or update usage for a %s',
-    async (failure) => {
-      const issued = await createGatewayApiKey({
-        deployment: 'local',
-        keyId: 'gak_invalid',
-        secret: 'secret',
-      });
-      const repository = memoryGatewayRepository({
-        id: failure === 'missing key' ? 'gak_other' : issued.record.id,
-        owner: 'https://pod.example/alice/profile/card#me',
-        secretHash: issued.record.secretHash,
-        deployment: 'local',
-        scopes: ['models:read', 'inference:write'],
-        createdAt: new Date('2026-08-25T00:00:00.000Z'),
-      });
-      const authenticator = new GatewayApiKeyAuthenticator({ repository, deployment: 'local' });
-      const bearer = failure === 'wrong secret' ? `${issued.plaintext}tampered` : issued.plaintext;
+  it('rejects an invocation token signed with another secret', async () => {
+    const other = new AesInvocationTokenCodec({
+      active: { kid: 'active', secret: 'another-invocation-secret' },
+    });
+    const foreign = other.encode({
+      deployment: 'local',
+      audience: AUDIENCE,
+      issuer: AUDIENCE,
+      webId: WEB_ID,
+      scopes: ['models:read', 'inference:write'],
+      issuedAt: new Date('2026-08-25T00:59:00.000Z'),
+      expiresAt: new Date('2026-08-25T01:04:00.000Z'),
+    });
 
-      const result = await authenticator.authenticate(bearerRequest(bearer));
+    const result = await authenticator().authenticate(bearerRequest(foreign));
 
-      expect(result).toMatchObject({ success: false, statusCode: 401, category: 'invalid_credentials' });
-      expect(result).not.toHaveProperty('context');
-      expect(repository.touchLastUsed).not.toHaveBeenCalled();
-    },
-  );
+    expect(result).toMatchObject({
+      success: false,
+      error: 'Invalid gateway API key',
+      statusCode: 401,
+      category: 'invalid_credentials',
+    });
+  });
+
+  it('no longer claims or accepts retired gateway API keys', async () => {
+    // Nothing issues `xpod_gw_v1_*` any more; the bearer must not be claimed here so that it
+    // falls through to the client-credentials authenticator and fails closed.
+    const gatewayKey = 'xpod_gw_v1_local_gak_locator_secret';
+    const subject = authenticator();
+
+    expect(subject.canAuthenticate(bearerRequest(gatewayKey))).toBe(false);
+    await expect(subject.authenticate(bearerRequest(gatewayKey))).resolves.toMatchObject({
+      success: false,
+      statusCode: 401,
+      category: 'invalid_credentials',
+    });
+  });
+
+  it('only claims the invocation token prefix', () => {
+    const subject = authenticator();
+
+    expect(subject.canAuthenticate(bearerRequest(invocationToken()))).toBe(true);
+    expect(subject.canAuthenticate({ headers: {} } as IncomingMessage)).toBe(false);
+    expect(subject.canAuthenticate(bearerRequest('sk-Y2xpZW50OnNlY3JldA=='))).toBe(false);
+  });
 
   it('authenticates taskCredential xpod_inv_v1 tokens only on allowlisted inference routes and methods', async () => {
     const owner = 'https://pod.example/alice/profile/card#me';
-    const codec = new AesInvocationTokenCodec({
+    const localCodec = new AesInvocationTokenCodec({
       active: { kid: 'active', secret: 'gateway-invocation-secret' },
     });
     const issuedAt = new Date('2026-08-25T00:00:00.000Z');
     const expiresAt = new Date('2026-08-25T00:10:00.000Z');
-    const boundToken = codec.encode({
+    const boundToken = localCodec.encode({
       deployment: 'local',
       audience: 'http://127.0.0.1:3000',
       issuer: 'http://127.0.0.1:3000',
@@ -163,7 +185,7 @@ describe('GatewayApiKeyAuthenticator', () => {
       expiresAt,
       taskCredential: { credentialRef: 'taskcred_bg_9', version: 5 },
     });
-    const overScopedBoundToken = codec.encode({
+    const overScopedBoundToken = localCodec.encode({
       deployment: 'local',
       audience: 'http://127.0.0.1:3000',
       issuer: 'http://127.0.0.1:3000',
@@ -173,7 +195,7 @@ describe('GatewayApiKeyAuthenticator', () => {
       expiresAt,
       taskCredential: { credentialRef: 'taskcred_bg_9', version: 5 },
     });
-    const legacyToken = codec.encode({
+    const legacyToken = localCodec.encode({
       deployment: 'local',
       audience: 'http://127.0.0.1:3000',
       issuer: 'http://127.0.0.1:3000',
@@ -182,9 +204,9 @@ describe('GatewayApiKeyAuthenticator', () => {
       issuedAt,
       expiresAt,
     });
-    const authenticator = new GatewayApiKeyAuthenticator({
+    const taskAuthenticator = new GatewayApiKeyAuthenticator({
       deployment: 'local',
-      invocationTokenCodec: codec,
+      invocationTokenCodec: localCodec,
       invocationTokenAudience: 'http://127.0.0.1:3000',
       now: () => new Date('2026-08-25T00:02:00.000Z'),
     });
@@ -197,8 +219,8 @@ describe('GatewayApiKeyAuthenticator', () => {
       ['POST', '/v1/messages'],
     ] as const) {
       const req = bearerRequest(boundToken, { method, url });
-      expect(authenticator.canAuthenticate(req)).toBe(true);
-      const boundResult = await authenticator.authenticate(req);
+      expect(taskAuthenticator.canAuthenticate(req)).toBe(true);
+      const boundResult = await taskAuthenticator.authenticate(req);
       expect(boundResult).toMatchObject({
         success: true,
         context: {
@@ -236,8 +258,8 @@ describe('GatewayApiKeyAuthenticator', () => {
     ] as Array<[string, { method?: string; url?: string }]>) {
       const req = bearerRequest(boundToken, opts);
       // Must claim authentication so MultiAuthenticator terminates with 401 instead of falling through.
-      expect(authenticator.canAuthenticate(req), label).toBe(true);
-      await expect(authenticator.authenticate(req), label).resolves.toMatchObject({
+      expect(taskAuthenticator.canAuthenticate(req), label).toBe(true);
+      await expect(taskAuthenticator.authenticate(req), label).resolves.toMatchObject({
         success: false,
         statusCode: 401,
         category: 'invalid_credentials',
@@ -245,7 +267,7 @@ describe('GatewayApiKeyAuthenticator', () => {
     }
 
     // Extra non-inference scopes on a taskCredential token are rejected even on allowlisted routes.
-    await expect(authenticator.authenticate(bearerRequest(overScopedBoundToken, { method: 'GET', url: '/v1/models' })))
+    await expect(taskAuthenticator.authenticate(bearerRequest(overScopedBoundToken, { method: 'GET', url: '/v1/models' })))
       .resolves.toMatchObject({
         success: false,
         statusCode: 401,
@@ -256,11 +278,11 @@ describe('GatewayApiKeyAuthenticator', () => {
     const modelsOnlyAuthenticator = new GatewayApiKeyAuthenticator({
       deployment: 'local',
       requiredScopes: ['models:read'],
-      invocationTokenCodec: codec,
+      invocationTokenCodec: localCodec,
       invocationTokenAudience: 'http://127.0.0.1:3000',
       now: () => new Date('2026-08-25T00:02:00.000Z'),
     });
-    const modelsOnlyToken = codec.encode({
+    const modelsOnlyToken = localCodec.encode({
       deployment: 'local',
       audience: 'http://127.0.0.1:3000',
       issuer: 'http://127.0.0.1:3000',
@@ -276,7 +298,7 @@ describe('GatewayApiKeyAuthenticator', () => {
       .resolves.toMatchObject({ success: false, statusCode: 401 });
 
     // Legacy tokens without taskCredential keep existing behavior unchanged.
-    const legacyResult = await authenticator.authenticate(bearerRequest(legacyToken));
+    const legacyResult = await taskAuthenticator.authenticate(bearerRequest(legacyToken));
     expect(legacyResult.success).toBe(true);
     if (!legacyResult.success || legacyResult.context?.type !== 'solid') {
       throw new Error('Expected legacy invocation token authentication to succeed');
@@ -284,7 +306,7 @@ describe('GatewayApiKeyAuthenticator', () => {
     expect(legacyResult.context.taskCredential).toBeUndefined();
 
     // Worker taskCredential token (even with signed worker actor) MUST get 401 on SPARQL and standard task/report control routes.
-    const workerActorToken = codec.encode({
+    const workerActorToken = localCodec.encode({
       deployment: 'local',
       audience: 'http://127.0.0.1:3000',
       issuer: 'http://127.0.0.1:3000',
@@ -301,7 +323,7 @@ describe('GatewayApiKeyAuthenticator', () => {
         taskId: 'index.ttl#t2',
       },
     });
-    const workerInferenceRes = await authenticator.authenticate(bearerRequest(workerActorToken, { method: 'POST', url: '/v1/chat/completions' }));
+    const workerInferenceRes = await taskAuthenticator.authenticate(bearerRequest(workerActorToken, { method: 'POST', url: '/v1/chat/completions' }));
     expect(workerInferenceRes).toMatchObject({
       success: true,
       context: {
@@ -327,14 +349,14 @@ describe('GatewayApiKeyAuthenticator', () => {
         ['PATCH', '/alice/.data/reports/2026/12/03/reports.ttl'],
         ['DELETE', '/alice/notes/item.ttl'],
       ] as const) {
-        await expect(authenticator.authenticate(bearerRequest(token, { method, url })), `worker ${method} ${url}`)
+        await expect(taskAuthenticator.authenticate(bearerRequest(token, { method, url })), `worker ${method} ${url}`)
           .resolves.toMatchObject({ success: false, statusCode: 401 });
       }
     }
 
     // Worker with sparql:read scope is allowed read-only Solid Pod SPARQL/GET/HEAD,
     // while STILL rejected on task/report mutations and DELETE!
-    const workerReadOnlyToken = codec.encode({
+    const workerReadOnlyToken = localCodec.encode({
       deployment: 'local',
       audience: 'http://127.0.0.1:3000',
       issuer: 'http://127.0.0.1:3000',
@@ -357,7 +379,7 @@ describe('GatewayApiKeyAuthenticator', () => {
       ['GET', '/alice/notes/item.ttl'],
       ['HEAD', '/alice/notes/item.ttl'],
     ] as const) {
-      await expect(authenticator.authenticate(bearerRequest(workerReadOnlyToken, { method, url })), `worker-ro ${method} ${url}`)
+      await expect(taskAuthenticator.authenticate(bearerRequest(workerReadOnlyToken, { method, url })), `worker-ro ${method} ${url}`)
         .resolves.toMatchObject({ success: true });
     }
     for (const [method, url] of [
@@ -369,12 +391,12 @@ describe('GatewayApiKeyAuthenticator', () => {
       ['POST', '/api/tasks'],
       ['POST', '/v1/pod/sparql'],
     ] as const) {
-      await expect(authenticator.authenticate(bearerRequest(workerReadOnlyToken, { method, url })), `worker-ro denied ${method} ${url}`)
+      await expect(taskAuthenticator.authenticate(bearerRequest(workerReadOnlyToken, { method, url })), `worker-ro denied ${method} ${url}`)
         .resolves.toMatchObject({ success: false, statusCode: 401 });
     }
 
     // SuperAgent actor token allows pure Solid Pod URLs + inference, while rejecting legacy REST wrappers & non-allowlisted paths!
-    const superAgentToken = codec.encode({
+    const superAgentToken = localCodec.encode({
       deployment: 'local',
       audience: 'http://127.0.0.1:3000',
       issuer: 'http://127.0.0.1:3000',
@@ -403,7 +425,7 @@ describe('GatewayApiKeyAuthenticator', () => {
       ['PATCH', '/alice/.data/reports/2026/12/03/reports.ttl'],
       ['PUT', '/alice/.data/reports/2026/12/03/reports.ttl'],
     ] as const) {
-      const res = await authenticator.authenticate(bearerRequest(superAgentToken, { method, url }));
+      const res = await taskAuthenticator.authenticate(bearerRequest(superAgentToken, { method, url }));
       expect(res, `superagent ${method} ${url}`).toMatchObject({
         success: true,
         context: {
@@ -441,25 +463,11 @@ describe('GatewayApiKeyAuthenticator', () => {
       ['GET', '/alice/%2e%2e/bob/notes/item.ttl'],
       ['POST', '/v1/superagent/tasks/dispatch'],
     ] as const) {
-      await expect(authenticator.authenticate(bearerRequest(superAgentToken, { method, url })), `superagent denied ${method} ${url}`)
+      await expect(taskAuthenticator.authenticate(bearerRequest(superAgentToken, { method, url })), `superagent denied ${method} ${url}`)
         .resolves.toMatchObject({ success: false, statusCode: 401 });
     }
   });
 });
-
-function memoryGatewayRepository(record: GatewayAccessKeyRecord): GatewayAccessKeyRepository {
-  return {
-    createKeyId: vi.fn((_owner: string, _deployment: GatewayDeployment) => record.id),
-    create: vi.fn(async () => record),
-    findById: vi.fn(async (id: string) => id === record.id ? record : undefined),
-    listByOwner: vi.fn(async () => [record]),
-    setEnabled: vi.fn(async () => record),
-    revoke: vi.fn(async () => record),
-    delete: vi.fn(async () => true),
-    revealPlaintext: vi.fn(async () => undefined),
-    touchLastUsed: vi.fn(async () => {}),
-  };
-}
 
 function bearerRequest(token: string, options: { method?: string; url?: string } = {}): IncomingMessage {
   return {

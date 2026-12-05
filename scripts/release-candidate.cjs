@@ -28,12 +28,12 @@ function validateSha(sha) {
 function deriveCandidate({ branch, version, runNumber, runAttempt, sha }) {
   const branchName = String(branch ?? '').trim();
   const match = /^release\/(.+)$/.exec(branchName);
-  if (!match && branchName !== 'rc') {
-    throw new Error('branch must be rc (legacy metadata: release/<version>)');
+  if (!match && branchName !== 'staging') {
+    throw new Error('branch must be staging (legacy metadata: release/<version>)');
   }
 
   // Legacy branch parsing is retained for historical metadata, not RC admission.
-  const targetVersion = branchName === 'rc' ? version : match[1];
+  const targetVersion = branchName === 'staging' ? version : match[1];
   if (!/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(targetVersion)) {
     throw new Error('release branch version must be stable SemVer');
   }
@@ -146,7 +146,7 @@ function applyRootVersion(repoRoot, candidateVersion) {
 
 function main(argv = process.argv.slice(2)) {
   const args = parseArgs(argv);
-  if (args.branch === 'rc') {
+  if (args.branch === 'staging') {
     args.version = readPackageJson(path.join(args.repoRoot, 'package.json')).version;
   }
   const metadata = deriveCandidate(args);

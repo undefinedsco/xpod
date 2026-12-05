@@ -7,6 +7,10 @@ const mocked = vi.hoisted(() => ({
   createApiContainerMock: vi.fn(),
   registerRoutesMock: vi.fn(),
   getLoggerForMock: vi.fn(() => ({
+    log: vi.fn(),
+    verbose: vi.fn(),
+    debug: vi.fn(),
+    silly: vi.fn(),
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
@@ -31,7 +35,7 @@ vi.mock('../../src/logging/ConfigurableLoggerFactory', () => ({
   ConfigurableLoggerFactory: vi.fn(),
 }));
 
-import { resolveTunnelIngressPort, startApiService } from '../../src/api/runtime';
+import { autoProvisionFirstRunLocal, resolveTunnelIngressPort, startApiService } from '../../src/api/runtime';
 
 describe('startApiService background services', () => {
   const savedEnv: Record<string, string | undefined> = {};
@@ -46,6 +50,7 @@ describe('startApiService background services', () => {
     'XPOD_NODE_TOKEN',
     'XPOD_SERVICE_TOKEN',
     'XPOD_PROVISION_CODE',
+    'XPOD_PUBLIC_URL',
     'XPOD_PROVISION_URL',
     'XPOD_SP_DOMAIN',
     'XPOD_LOCAL_AUTO_PROVISION_TIMEOUT_MS',
@@ -122,6 +127,9 @@ describe('startApiService background services', () => {
     const services: Record<string, unknown> = {
       apiServer,
       serviceTokenRepo: { registerToken: vi.fn() },
+      // This test owns provisioning, not the installed local execution lifecycle.
+      installedLocalRunExecution: undefined,
+      installedAcpDevices: undefined,
     };
     const container = {
       register: vi.fn(),
@@ -218,6 +226,9 @@ describe('startApiService background services', () => {
     const services: Record<string, unknown> = {
       apiServer,
       serviceTokenRepo: { registerToken: vi.fn() },
+      // This test owns tunnel credential refresh, not the local execution lifecycle.
+      installedLocalRunExecution: undefined,
+      installedAcpDevices: undefined,
     };
     const container = {
       register: vi.fn(),
@@ -295,6 +306,9 @@ describe('startApiService background services', () => {
     const services: Record<string, unknown> = {
       apiServer,
       serviceTokenRepo: { registerToken: vi.fn() },
+      // This test owns provision-code refresh, not the local execution lifecycle.
+      installedLocalRunExecution: undefined,
+      installedAcpDevices: undefined,
     };
     const container = {
       register: vi.fn(),
@@ -361,6 +375,35 @@ describe('startApiService background services', () => {
   });
 
 
+  it('refreshes the same authenticated node at the retry plan public URL when its code is cleared', async() => {
+    const publicUrl = 'http://localhost:38611/';
+    process.env.XPOD_PUBLIC_URL = publicUrl;
+    const freshCode = makeManagedProvisionCode();
+    const fetchMock = vi.fn(async() => new Response(JSON.stringify({
+      nodeId: 'local-device-id', nodeToken: 'node-token-existing', serviceToken: 'svc-existing',
+      provisionCode: freshCode, publicUrl,
+    }), { status: 200 }));
+    globalThis.fetch = fetchMock;
+    const refreshed = await autoProvisionFirstRunLocal({
+      ...config, nodeId: 'local-device-id', nodeToken: 'node-token-existing',
+      serviceToken: 'svc-existing', provisionCode: '',
+      oidcIssuer: 'https://id.undefineds.co/', cloudApiEndpoint: 'https://api.undefineds.co',
+      publicUrl: 'http://localhost:38601/',
+    }, mocked.getLoggerForMock());
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith('https://api.undefineds.co/provision/nodes', expect.objectContaining({
+      body: expect.any(String),
+    }));
+    const init = (fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1];
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      nodeId: 'local-device-id', nodeToken: 'node-token-existing', serviceToken: 'svc-existing',
+      domainMode: 'self-managed', publicUrl,
+    });
+    expect(refreshed.publicUrl).toBe(publicUrl);
+    expect(refreshed.provisionCode).toBe(freshCode);
+    expect(JSON.parse(fs.readFileSync(setupPath, 'utf8')).local).toMatchObject({ publicUrl });
+  });
+
   it('continues startup when first-run Local Cloud registration times out', async() => {
     process.env.XPOD_LOCAL_AUTO_PROVISION_TIMEOUT_MS = '1';
 
@@ -373,6 +416,10 @@ describe('startApiService background services', () => {
       resolve: vi.fn((name: string, options?: { allowUnregistered?: boolean }) => {
         if (name === 'apiServer') {
           return apiServer;
+        }
+        if (name === 'installedLocalRunExecution' || name === 'installedAcpDevices') {
+          // Timeout recovery does not own the installed local execution lifecycle.
+          return undefined;
         }
         if (options?.allowUnregistered) {
           return undefined;
@@ -446,6 +493,8 @@ describe('startApiService background services', () => {
     const serviceTokenRepo = {
       registerToken: vi.fn(),
     };
+    // This test owns tunnel/background-service lifecycle; installed device bindings are a
+    // separate protocol registration and are exercised by the following lifecycle test.
     const services: Record<string, unknown> = {
       apiServer,
       runExecutionBackend,
@@ -454,6 +503,8 @@ describe('startApiService background services', () => {
       localNetworkManager,
       ddnsManager,
       localTunnelProvider,
+      installedLocalRunExecution: undefined,
+      installedAcpDevices: undefined,
     };
     const container = {
       register: vi.fn(),
@@ -502,6 +553,76 @@ describe('startApiService background services', () => {
     expect(rdfEngine.close).toHaveBeenCalledTimes(1);
   });
 
+  it('starts installed local execution after the API accepts traffic and closes it once through shutdown', async() => {
+    const shutdownHandlers: Array<() => void | Promise<void>> = [];
+    // Mirror the real ApiServer contract: stop drains the handlers routes registered.
+    const apiServer = {
+      start: vi.fn().mockResolvedValue(undefined),
+      addShutdownHandler: vi.fn((handler: () => void | Promise<void>) => { shutdownHandlers.push(handler); }),
+      stop: vi.fn(async() => { await Promise.all(shutdownHandlers.map(async handler => handler())); }),
+    };
+    const installedLocalRunExecution = {
+      start: vi.fn(),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    const installedAcpDevices = {
+      start: vi.fn(),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    const services: Record<string, unknown> = {
+      apiServer,
+      serviceTokenRepo: { registerToken: vi.fn() },
+      installedLocalRunExecution,
+      installedAcpDevices,
+    };
+    const container = {
+      register: vi.fn(),
+      resolve: vi.fn((name: string, options?: { allowUnregistered?: boolean }) => {
+        if (name in services) {
+          return services[name];
+        }
+        if (options?.allowUnregistered) {
+          return undefined;
+        }
+        throw new Error(`Unexpected resolve: ${name}`);
+      }),
+    };
+    mocked.createApiContainerMock.mockReturnValue(container);
+    // Production routes register both device closes on the API server; keep that known
+    // contract in this fixture so the runtime's stop path really drains them once.
+    const previousRegisterRoutes = mocked.registerRoutesMock.getMockImplementation();
+    mocked.registerRoutesMock.mockImplementation(() => {
+      if (installedLocalRunExecution.close) apiServer.addShutdownHandler(installedLocalRunExecution.close);
+      apiServer.addShutdownHandler(() => installedAcpDevices.close());
+    });
+    try {
+      const handle = await startApiService({ config, initializeLogger: false });
+
+      expect(mocked.registerRoutesMock).toHaveBeenCalledWith(container);
+      expect(installedLocalRunExecution.start).toHaveBeenCalledTimes(1);
+      expect(installedAcpDevices.start).toHaveBeenCalledTimes(1);
+      expect(installedLocalRunExecution.start.mock.invocationCallOrder[0])
+        .toBeGreaterThan(apiServer.start.mock.invocationCallOrder[0]);
+      expect(installedAcpDevices.start.mock.invocationCallOrder[0])
+        .toBeGreaterThan(apiServer.start.mock.invocationCallOrder[0]);
+      // The runtime always hands ACP its task-event materializer; pairing reconciliation is
+      // conditional on a managed Cloud registration this config does not carry.
+      expect(installedAcpDevices.start).toHaveBeenCalledWith(expect.any(Function), undefined);
+      expect(installedLocalRunExecution.close).not.toHaveBeenCalled();
+      expect(installedAcpDevices.close).not.toHaveBeenCalled();
+
+      await handle.stop();
+
+      expect(apiServer.stop).toHaveBeenCalledTimes(1);
+      // The close edge belongs to the API shutdown handlers, not the runtime's service stop.
+      expect(installedLocalRunExecution.close).toHaveBeenCalledTimes(1);
+      expect(installedAcpDevices.close).toHaveBeenCalledTimes(1);
+    } finally {
+      if (previousRegisterRoutes) mocked.registerRoutesMock.mockImplementation(previousRegisterRoutes);
+      else mocked.registerRoutesMock.mockReset();
+    }
+  });
+
   it('registers the cloud primary deployment token with explicit network control scopes', async () => {
     const apiServer = {
       start: vi.fn().mockResolvedValue(undefined),
@@ -513,6 +634,9 @@ describe('startApiService background services', () => {
     const services: Record<string, unknown> = {
       apiServer,
       serviceTokenRepo,
+      // Cloud token registration does not mount Local run execution devices.
+      installedLocalRunExecution: undefined,
+      installedAcpDevices: undefined,
     };
     const container = {
       register: vi.fn(),

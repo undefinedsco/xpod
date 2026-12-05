@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { StoreContext } from '../chatkit/store';
 import type { TaskCredentialSource } from '../ai-gateway/pod/OwnerPodAccess';
+import { resolveOwnerPodBaseUrl, type PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
 import { TASK_CREDENTIAL_REF_PREFIX } from './TaskCredentialStore';
 import type { SolidAuthContext } from '../auth/AuthContext';
 import { isSolidAuth } from '../auth/AuthContext';
@@ -63,6 +64,7 @@ export interface TaskAuthBindingRepository<TContext extends StoreContext = Store
 export interface TaskAuthBindingServiceOptions<TContext extends StoreContext = StoreContext> {
   repository: TaskAuthBindingRepository<TContext>;
   buildContext?: (binding: TaskAuthBindingSnapshot, clientSecret: string, context: TContext) => TContext;
+  podBaseUrlResolver?: PodBaseUrlResolver;
   /**
    * The task layer's own credentials. A binding that names one of these grants resolves without
    * reading a secret out of the Pod at all, which is what unattended work should use.
@@ -73,11 +75,13 @@ export interface TaskAuthBindingServiceOptions<TContext extends StoreContext = S
 export class TaskAuthBindingService<TContext extends StoreContext = StoreContext> {
   private readonly repository: TaskAuthBindingRepository<TContext>;
   private readonly buildContext: (binding: TaskAuthBindingSnapshot, clientSecret: string, context: TContext) => TContext;
+  private readonly podBaseUrlResolver?: PodBaseUrlResolver;
   private readonly taskCredentials?: Pick<TaskCredentialSource, 'forRef'>;
 
   public constructor(options: TaskAuthBindingServiceOptions<TContext>) {
     this.repository = options.repository;
     this.buildContext = options.buildContext ?? this.defaultBuildContext;
+    this.podBaseUrlResolver = options.podBaseUrlResolver;
     this.taskCredentials = options.taskCredentials;
   }
 
@@ -123,14 +127,26 @@ export class TaskAuthBindingService<TContext extends StoreContext = StoreContext
    * Either way the run keeps the owner the binding names, not whoever happened to trigger it.
    */
   public async resolveRunContext(bindingId: string, context: TContext): Promise<TContext | undefined> {
+    const caller = this.solidAuthFromContext(context);
+    let podRoot: string | undefined;
+    if (caller?.requestedPodUrl || caller?.authorizedPodUrl) {
+      // Resolve the selection before replacing the caller so the original credential's
+      // restrictions still apply. An invalid selection cannot fall through to another Pod.
+      try {
+        podRoot = await resolveOwnerPodBaseUrl(caller.webId, this.podBaseUrlResolver, caller);
+      } catch {
+        return undefined;
+      }
+    }
     const granted = await this.resolveTaskGrant(bindingId, context);
     if (granted.outcome === 'resolved') {
       const taskCredential = { credentialRef: granted.credentialRef, version: granted.version };
-      const built = this.buildContext(granted.binding, granted.clientSecret, context);
-      const builtAuth = this.solidAuthFromContext(built);
+      const execution = this.buildScopedContext(granted.binding, granted.clientSecret, context, podRoot);
+      if (!execution) return undefined;
+      const executionAuth = this.solidAuthFromContext(execution);
       return {
-        ...built,
-        ...(builtAuth ? { auth: { ...builtAuth, taskCredential } } : {}),
+        ...execution,
+        ...(executionAuth ? { auth: { ...executionAuth, taskCredential } } : {}),
         taskCredential,
       };
     }
@@ -155,7 +171,20 @@ export class TaskAuthBindingService<TContext extends StoreContext = StoreContext
     if (!parsed) {
       return undefined;
     }
-    return this.buildContext(snapshot, parsed.clientSecret, context);
+    return this.buildScopedContext(snapshot, parsed.clientSecret, context, podRoot);
+  }
+
+  private buildScopedContext(
+    binding: TaskAuthBindingSnapshot,
+    clientSecret: string,
+    context: TContext,
+    podRoot: string | undefined,
+  ): TContext | undefined {
+    const execution = this.buildContext(binding, clientSecret, context);
+    if (!podRoot) return execution;
+    const auth = this.solidAuthFromContext(execution);
+    if (!auth || auth.webId !== binding.webId) return undefined;
+    return { ...execution, auth: { ...auth, authorizedPodUrl: podRoot } };
   }
 
   /**

@@ -1,4 +1,22 @@
-import type { Page } from '@playwright/test';
+import type { JSHandle, Page } from '@playwright/test';
+import type { AiConnectionsController } from '@undefineds.co/ai-connections';
+import type { WebExtensionHost } from '@undefineds.co/extension-sdk/web';
+
+export interface MountedBrowserAiConnections {
+  host: WebExtensionHost;
+  controller: AiConnectionsController;
+}
+
+/** Retain the exact mounted capability so attribution can be restored before navigation.
+ * This is a read-only handle to React's existing objects, not a second host/session.
+ */
+export async function captureBrowserAiConnections(page: Page, binding: { webId: string; podUrl: string; requireAccountActor?: boolean }): Promise<JSHandle<MountedBrowserAiConnections>> {
+  // Session authentication and the lazy applet commit are separate transitions.
+  // Poll the committed tree, retaining only the exact current binding; a stale
+  // host, another Pod or an anonymous session can never satisfy this wait.
+  return await page.waitForFunction(inspectCommittedHost,
+    { kind: 'ai-host' as const, ...binding }, { timeout: 30_000 }) as JSHandle<MountedBrowserAiConnections>;
+}
 
 export interface BrowserXpodRuntimeSnapshot {
   status: string;
@@ -62,13 +80,33 @@ export function readBrowserSessionAccountControls(page: Page): Promise<{ status:
   return inspectBrowserHost(page, { kind: 'account-discovery' });
 }
 
-type HostOperation = { kind: 'account-discovery' } | { kind: 'runtime' } | { kind: 'account'; expectedWebId?: string } | { kind: 'refetch-account' }
+type HostOperation = { kind: 'ai-host'; webId: string; podUrl: string; requireAccountActor?: boolean }
+  | { kind: 'account-discovery' } | { kind: 'runtime' } | { kind: 'account'; expectedWebId?: string } | { kind: 'refetch-account' }
   | { kind: 'api-fetch'; expectedWebId: string; gatewayOrigin: string; resourcePath: string; init?: BrowserPodRequest }
   | { kind: 'pod-fetch'; resourcePath: string; init?: BrowserPodRequest };
 
 /** Test access to the already-mounted host; never constructs a Session or injects credentials. */
 async function inspectBrowserHost<T>(page: Page, operation: HostOperation): Promise<T> {
-  return await page.evaluate(async (operation) => {
+  return await page.evaluate(inspectCommittedHost, operation) as T;
+}
+
+/** Serialized into the page; all discoveries use the same committed root traversal. */
+function inspectCommittedHost(operation: HostOperation): unknown {
+    /**
+     * Pod-root identity: trailing-slash insensitive, but the FULL path is compared.
+     * Origin alone is not identity — two Pods of one owner share it.
+     *
+     * Declared INSIDE the callback on purpose: Playwright serializes this
+     * function with fn.toString() and runs it in the page, where Node module
+     * bindings do not exist. A nested declaration is part of the serialized
+     * source, so the comparison survives that boundary.
+     */
+    function samePodRoot(left: string | undefined, right: string | undefined): boolean {
+      if (typeof left !== 'string' || typeof right !== 'string') return false;
+      const root = (value: string): string => value.endsWith('/') ? value : `${value}/`;
+      return root(left) === root(right);
+    }
+
     type HostValue = {
       state?: { status: string };
       session?: { getSnapshot(): { status: string; webId?: string; issuer?: string } };
@@ -91,6 +129,7 @@ async function inspectBrowserHost<T>(page: Page, operation: HostOperation): Prom
       sibling?: Fiber;
       stateNode?: { current?: Fiber };
       memoizedProps?: { value?: HostValue };
+      memoizedState?: { memoizedState?: unknown; next?: Fiber['memoizedState'] };
     };
     const root = document.getElementById('root');
     if (!root) throw new Error('Missing React host');
@@ -105,11 +144,35 @@ async function inspectBrowserHost<T>(page: Page, operation: HostOperation): Prom
       const fiber = queue.shift();
       if (!fiber) continue;
       const value = fiber.memoizedProps?.value;
+      if (operation.kind === 'ai-host') {
+        // ModelsPage keeps the actual host and mounted applet in adjacent useMemo
+        // hooks. Following current hooks avoids stale alternate/provider values.
+        let host: WebExtensionHost | undefined;
+        let controller: AiConnectionsController | undefined;
+        for (let hook = fiber.memoizedState; hook; hook = hook.next) {
+          const entry = Array.isArray(hook.memoizedState) ? hook.memoizedState[0] : undefined;
+          if (entry?.solid?.session?.getSnapshot && entry?.solid?.permissions && entry?.capabilities) host = entry;
+          if (entry?.layout === 'two-pane' && entry.controller?.client && entry.controller?.authorizeService) controller = entry.controller;
+        }
+        if (host && controller) {
+          const snapshot = host.solid.session.getSnapshot();
+          const pod = host.solid.pod;
+          // A client built for another Pod of the SAME owner on the SAME Gateway
+          // has the same webId and the same apiBase (origin only), so identity
+          // must be proved by the client's own immutable Pod binding. A client
+          // without that binding can never satisfy this check.
+          if (snapshot.status === 'authenticated' && snapshot.webId === operation.webId
+            && pod?.status === 'ready' && pod.current.webId === operation.webId
+            && samePodRoot(pod.current.podUrl, operation.podUrl)
+            && controller.client?.webId === operation.webId
+            && samePodRoot(controller.client?.podBaseUrl, pod.current.podUrl)
+            && (!operation.requireAccountActor || host.capabilities.aiClientCredentials)) return { host, controller };
+        }
+      } else
       if (operation.kind === 'account' || operation.kind === 'refetch-account') {
         if (typeof value?.refetchControls === 'function') {
           if (operation.kind === 'refetch-account') {
-            await value.refetchControls();
-            return;
+            return Promise.resolve(value.refetchControls()).then(() => undefined);
           }
           return {
             status: value.accountState?.status ?? 'unknown',
@@ -128,9 +191,10 @@ async function inspectBrowserHost<T>(page: Page, operation: HostOperation): Prom
         const snapshot = value.session.getSnapshot();
         const podUrl = value.selectedStorage?.storageUrl ?? value.currentPod?.podUrl ?? value.podUrl;
         if (operation.kind === 'account-discovery') {
-          const response = await value.fetch(new URL('/.account/', window.location.origin).href, { headers: { Accept: 'application/json' }, redirect: 'error' });
-          const body = await response.json() as { controls?: { account?: { clientCredentials?: string } } };
-          return { status: response.status, keys: Object.keys(body.controls?.account ?? {}), hasClientCredentialsControl: typeof body.controls?.account?.clientCredentials === 'string' };
+          return value.fetch(new URL('/.account/', window.location.origin).href, { headers: { Accept: 'application/json' }, redirect: 'error' }).then(async response => {
+            const body = await response.json() as { controls?: { account?: { clientCredentials?: string } } };
+            return { status: response.status, keys: Object.keys(body.controls?.account ?? {}), hasClientCredentialsControl: typeof body.controls?.account?.clientCredentials === 'string' };
+          });
         }
         if (operation.kind === 'runtime') {
           return {
@@ -147,9 +211,9 @@ async function inspectBrowserHost<T>(page: Page, operation: HostOperation): Prom
           const origin = new URL(operation.gatewayOrigin).origin;
           const url = new URL(operation.resourcePath, origin);
           const method = operation.init?.method ?? 'GET';
-          const permitted = method === 'GET' && ['/api/ai/providers', '/api/ai/gateway/keys'].includes(url.pathname)
-            || method === 'POST' && url.pathname === '/api/ai/gateway/keys'
-            || method === 'DELETE' && /^\/api\/ai\/gateway\/keys\/[^/]+$/u.test(url.pathname);
+          // Only routes this build still serves: Xpod keys are Account client
+          // credentials now, so the retired Gateway key paths are not permitted.
+          const permitted = method === 'GET' && url.pathname === '/api/ai/providers';
           const taskPath = url.pathname === '/api/tasks';
           const taskRequest = taskPath && (method === 'GET' || method === 'POST') && !url.search
             || taskPath && method === 'PATCH' && url.searchParams.has('id')
@@ -158,17 +222,17 @@ async function inspectBrowserHost<T>(page: Page, operation: HostOperation): Prom
             && url.searchParams.getAll('id').length === 1 && Boolean(url.searchParams.get('id'));
           if (origin !== window.location.origin || url.origin !== origin || url.username || url.password || url.hash
             || !(permitted && !url.search || taskRequest && taskQueryAllowed)) throw new Error('Gateway acceptance request outside boundary');
-          const response = await value.fetch(url.href, { ...operation.init, redirect: 'error', signal: AbortSignal.timeout(30_000) });
-          return { status: response.status, body: await response.text() };
+          return value.fetch(url.href, { ...operation.init, redirect: 'error', signal: AbortSignal.timeout(30_000) })
+            .then(async response => ({ status: response.status, body: await response.text() }));
         }
         if (!podUrl) throw new Error('Missing current Pod');
         const url = new URL(operation.resourcePath, podUrl);
         if (!url.href.startsWith(podUrl)) throw new Error('Test resource must stay inside the current Pod');
-        const response = await value.fetch(url.href, operation.init);
-        return { status: response.status, body: await response.text() };
+        return value.fetch(url.href, operation.init)
+          .then(async response => ({ status: response.status, body: await response.text() }));
       }
       queue.push(fiber.child, fiber.sibling);
     }
+    if (operation.kind === 'ai-host') return false;
     throw new Error(`Missing mounted host capability for ${operation.kind}`);
-  }, operation) as T;
 }

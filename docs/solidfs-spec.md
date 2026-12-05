@@ -4,6 +4,8 @@ Xpod 是总产品，CLI 和 App 是使用入口；CSS、API、AFS 是可选功�
 
 ## 产品入口与可选模块（2026-10-01，最新设计方向）
 
+CLI 独立发布与其他模块按需下载的执行规范见 [CLI 与可选模块分发](module-distribution.md)。该规范明确本轮已拆 CLI 与尚未交付的平台模块，不将设计表述为可选服务已运行。
+
 最新用户决定以 Xpod 指总产品，包含 CLI 和 App，CSS/API/AFS 均为可选功能模块。这取代早先“XpodCli 与 Xpod 数据服务是两个产品”的划分；客户端仍可独立安装和连接远端服务。下文“独立目录入口”表示这种运行与交付边界。服务端 workspace、权威存储、projection/journal 章节描述内部设计，不能当作客户端必须复制文件、修改服务端存储或托管 Agent Loop 的要求。
 
 | 层级 | 设计职责 | 当前实现与下一步 |
@@ -469,7 +471,7 @@ Manifest 至少记录：
 - `LocalSolidFS.commit()` 会把同一次多文件提交里的 journal entry 绑定到同一个 `tx_id`，便于 replay、reconcile 和运维视图把批量文件 commit 识别为同一恢复单元；单文件提交仍不额外生成 tx。
 - `MixDataAccessor` 的本地 RDF SPARQL PATCH 路径可选接入同一个 journal 形态：传入 `rdfFileMapper` 与 `localRdfAuthorityJournal` 后，多文件 PATCH 会在本地 authority file 落盘后、structured/text index 刷新前登记 `local_committed`，同一次 PATCH 共享一个 `solidfs_tx_*`；刷新全部成功后统一 `done`，刷新失败并执行 rollback 时统一标记 `reconcile_required`。未配置 journal 时保持原有同步写入语义。
 - journal compaction 已按第一版生命周期执行：`done` op 默认 7 天且必须被 checkpoint 覆盖后删除，delete/tombstone 默认 30 天，`failed_retryable` 和未完成 op 不会被普通 compaction 删除。
-- `LocalSolidFS.prepare()` 已调用 syncer 的 workspace 初始化钩子；默认 `PiAgentRuntimeDriver` 使用 `WorkspaceJournaledSolidFsSyncer(PodSolidFsSyncer)`，所以每次 Agent Loop 启动前都会对当前 workspace 执行 bootstrap、pending replay 和 compaction。带用户/任务 auth context 的下一次 Run 会继续上次崩溃或网络失败后留下的 pending sync。
+- `LocalSolidFS.prepare()` 已调用 syncer 的 workspace 初始化钩子；默认 `PiAgentRuntimeDriver` 使用 `WorkspaceJournaledSolidFsSyncer(PodSolidFsSyncer)`，Agent Loop 启动前会重放待同步记录并整理日志。直接挂载到已映射的本机 CSS 权威目录时，已有文件由 CSS 管理，不再通过 Pod HTTP 重新上传。其他工作副本继续执行 bootstrap。直接投影在重放后获取本回合的文件基线。带用户/任务 auth context 的下一次 Run 会继续上次崩溃或网络失败后留下的 pending sync。
 - `PiAgentRuntimeDriver` 启动 pi AgentSession 前统一调用 `SolidFS.prepare()`，runtime 只拿 `workspace.cwd`，完成后 `commit()`，失败或 runtime error 后 `rollback()`；默认 SolidFS 同时配置 journaled Pod HTTP RDF syncer 和对象 hydrator。pi 的 read/edit/write 工具路径已包装 `workspace.hydrate(relativePath)`，对象文件缺失时会先显式 hydrate 再交给工具读取或修改。
 - 当前测试已覆盖 pi runtime 在真实 `LocalSolidFS` `copy` workspace 中写文件、成功后 commit 回源目录、再次 `prepare()` 能读到上一轮结果；也覆盖 hydrated-object read 前显式 hydrate 和 runtime error rollback。
 - `MixDataAccessor` 对 `internal/quads` 写入采用 local-first mirror：先按资源扩展序列化成真实 `.ttl`/`.jsonld` 文件，再写 structured store；SPARQL PATCH 更新 structured graph 后会刷新本地 RDF 文件；删除 RDF 资源时同时清理本地文件副本和 structured 索引，本地副本已缺失时仍会清理 structured 索引。

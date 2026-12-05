@@ -1,4 +1,4 @@
-import type { ToolDefinition } from '@mariozechner/pi-coding-agent';
+import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type {
   AgentRole,
   AgentRuntimeConfig,
@@ -7,8 +7,11 @@ import type {
 import type { CausalChain } from './CausalChain';
 import type { StoreContext } from '../chatkit/store';
 import type { WorkspaceRef } from '../workspace/types';
+import type { AcpPermissionBridge } from '../chatkit/runtime/AcpAgentRuntime';
+import type { RunProjectionScope } from './RunProjectionOutbox';
 
 export const XPOD_RUN_FINISHED_EVENT = 'xpod/run.finished';
+export const XPOD_RUN_CANCEL_REQUESTED_EVENT = 'xpod/run.cancel_requested';
 
 export type TerminalRunStatus = 'completed' | 'failed' | 'cancelled';
 
@@ -94,6 +97,16 @@ export interface RunContextRetriever<TContext = StoreContext> {
 export interface RunExecutionInput {
   /** In-process cancellation only; never serialized into durable queue events. */
   signal?: AbortSignal;
+  /** Exact device admission, provided in-process by the local writer. */
+  localExecution?: Readonly<{
+    scope: RunProjectionScope;
+    requestId: string;
+    attemptId: string;
+    requiresExistingSession?: true;
+    permissionBridge?: AcpPermissionBridge;
+    /** Confirms the native agent returned a successful terminal prompt result for this attempt. */
+    confirmTurnCompleted?: () => void;
+  }>;
   runId: string;
   threadId: string;
   /** Optional owning Task resource identifier when this Run belongs to a Task. */
@@ -107,9 +120,9 @@ export interface RunExecutionInput {
   };
   prompt: string;
   /**
-   * Durable conversation projection loaded by Xpod from Pod state before this
-   * execution starts. Runtime drivers must treat their own sessions as
-   * request-scoped caches and restore from this input on every run.
+   * Conversation context for drivers backed by the Run projection. A native
+   * external runtime resumes its own session through the device's authorized
+   * binding and does not recreate it from these messages.
    */
   conversation: RunConversationMessage[];
   /**

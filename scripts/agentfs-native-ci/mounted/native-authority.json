@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "source": "d3eedd0d00870e71f6029994f14e53a1f5d6960b",
+  "run": "45440938245",
+  "artifacts": {
+    "darwin-arm64": {
+      "id": "14950268638",
+      "zip": "105ce0e3e7c339b847a435144df8639b05e1c5140d98ad8196ff6be931a52acf",
+      "archive": "7f5593122ba141c548ef71a9f5000347a4c41bd929547340e39393e1706d0803",
+      "helper": "b2c513f8dfff69433a3352a75611425dc49eb3e49c3cde219e4d94e960fe189d",
+      "sourceKit": "d259e01ec043bdfd13f8e704c348bf952ed4404b9acb3b9b6a8f8e29d14f11e0"
+    },
+    "darwin-x64": {
+      "id": "14946024147",
+      "zip": "90d29190d31a9d7d3982b2418499ff5d05ae6381a799fd8e44385df13d378288",
+      "archive": "a27e97cb78b5a1ecacfcbea9c66470a46ed7ac7d8c2ef878bf6c14c4c8afd13d",
+      "helper": "c5bed1811aead61d9d45f11f7a2e9d2b9a1649f7f2b312618e66ba3684508a9b",
+      "sourceKit": "d259e01ec043bdfd13f8e704c348bf952ed4404b9acb3b9b6a8f8e29d14f11e0"
+    },
+    "linux-arm64": {
+      "id": "14953191159",
+      "zip": "a8aec404948036838872b6fc9f82dc13c3a9135bfcf211292bc51882a68d18f0",
+      "archive": "f535947cb038884c2a533bbe9cc207694be5ef47adcbeb96c4e2970f572cb48c",
+      "helper": "e1c247d9b072aba88ca10466f826e874dd234fa8fe4506eeead8618124d4acc6",
+      "sourceKit": "d259e01ec043bdfd13f8e704c348bf952ed4404b9acb3b9b6a8f8e29d14f11e0"
+    },
+    "linux-x64": {
+      "id": "14953500189",
+      "zip": "29642599b9b9225a03b7f7111ee227d844bb2c559ed0b40938e4bf1dd7b894d5",
+      "archive": "3b9ec93d2f0bdb88661ecaf6e69f51739bcf1c787e73814186b7afc09edd391e",
+      "helper": "7d635193c51a72de87d3111c6c8ea3cde1de3c940d2f8c31cf244b2dcd01de11",
+      "sourceKit": "d259e01ec043bdfd13f8e704c348bf952ed4404b9acb3b9b6a8f8e29d14f11e0"
+    }
+  }
+}

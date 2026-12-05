@@ -1,14 +1,15 @@
-import { PROVIDER_LABELS } from './contract/provider-catalog'
+import { AI_CONNECTIONS_PROVIDER_DIRECTORY, PROVIDER_LABELS } from './contract/provider-catalog'
 import { useSyncExternalStore } from 'react'
 import type {
-  AiClientCredentialsCapability,
+  AiClientConfigurationCapability,
   AiConnectionsPodStore,
+  AiNativeExecutionCapability,
   SolidLiveUpdateState,
   WebExtensionHost,
 } from '@undefineds.co/extension-sdk/web'
 import {
-  AI_CONNECTIONS_PROVIDERS,
   AiConnectionsRequestError,
+  commonDiscoveredModelEvidence,
   createAiConnectionsClient,
   type AiConnectionsClient,
   type AiConnectionsMode,
@@ -18,10 +19,11 @@ import {
   type AiProviderConnectionSummary,
   type AiProviderCredentialSummary,
   type AiProviderSummary,
+  type DiscoveredProviderModel,
 } from './contract/ai-connections-client'
+import { PROVIDER_DESCRIPTIONS } from './display-wording'
 import { parseAiConnectionsServiceAccess } from './service-access'
 import { aiConnectionsErrorMessage } from './error-wording'
-import type { AiClientConfigurationBridge } from './AiClientConfigurationSection'
 import {
   credentialCollectionRuntime,
   type CredentialCollection,
@@ -49,33 +51,18 @@ interface LiveCredentialsAccess {
 export interface AiProviderDefinition {
   id: AiConnectionsProvider
   name: string
-  description: string
+  description?: string
   homeUrl: string
   apiKeyUrl?: string
   apiKeyPlaceholder?: string
   defaultBaseUrl?: string
 }
 
-/**
- * Provider pages explain themselves through the header's ⓘ tooltip, so each
- * description is one line of the same shape — where the models come from and how
- * this deployment can be authorized — instead of a restatement of the name.
- *
- * Connect actions are deliberately absent here: which ways in exist is offering
- * data (`authorizationMethods`), derived by the server per offering, and a
- * provider-level label is exactly how a page could offer a 「登录」 no offering
- * declares.
- */
-export const PROVIDERS: AiProviderDefinition[] = [
-  { id: 'openai', name: PROVIDER_LABELS.openai, description: 'OpenAI 官方 GPT 与推理模型，支持 API Key 与订阅导入。', homeUrl: 'https://openai.com', apiKeyUrl: 'https://platform.openai.com/api-keys', apiKeyPlaceholder: 'sk-...', defaultBaseUrl: 'https://api.openai.com/v1' },
-  { id: 'anthropic', name: PROVIDER_LABELS.anthropic, description: 'Anthropic 官方 Claude 模型，API Key 接入；Pro/Max 订阅通过 Claude Code 使用。', homeUrl: 'https://www.anthropic.com', apiKeyUrl: 'https://console.anthropic.com/settings/keys', apiKeyPlaceholder: 'sk-ant-...', defaultBaseUrl: 'https://api.anthropic.com' },
-  { id: 'kimi', name: PROVIDER_LABELS.kimi, description: '月之暗面 Kimi 模型，支持账号订阅、编码套餐与开放平台。', homeUrl: 'https://www.moonshot.cn', apiKeyUrl: 'https://platform.moonshot.cn/console/api-keys', apiKeyPlaceholder: 'sk-...', defaultBaseUrl: 'https://api.moonshot.cn/v1' },
-  { id: 'bailian', name: PROVIDER_LABELS.bailian, description: '阿里云百炼的通义千问等模型，提供按量与多种套餐。', homeUrl: 'https://www.aliyun.com/product/bailian', apiKeyUrl: 'https://bailian.console.aliyun.com/#/api-key', apiKeyPlaceholder: 'sk-...', defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
-  { id: 'deepseek', name: PROVIDER_LABELS.deepseek, description: 'DeepSeek 官方模型，API Key 接入，接口兼容 OpenAI。', homeUrl: 'https://www.deepseek.com', apiKeyUrl: 'https://platform.deepseek.com/api_keys', apiKeyPlaceholder: 'sk-...', defaultBaseUrl: 'https://api.deepseek.com/v1' },
-  { id: 'zhipu', name: PROVIDER_LABELS.zhipu, description: '智谱 GLM 系列模型，支持 API Key 与 GLM 编码套餐。', homeUrl: 'https://open.bigmodel.cn', apiKeyUrl: 'https://open.bigmodel.cn/usercenter/apikeys', apiKeyPlaceholder: 'id.secret-...', defaultBaseUrl: 'https://open.bigmodel.cn/api/paas/v4' },
-  { id: 'ollama', name: PROVIDER_LABELS.ollama, description: '运行在本机的 Ollama 模型，无需 API Key，仅本机可达。', homeUrl: 'https://ollama.com', defaultBaseUrl: 'http://localhost:11434/v1' },
-  { id: 'custom', name: PROVIDER_LABELS.custom, description: '任意 OpenAI 或 Anthropic 兼容服务，自填地址与 API Key。', homeUrl: 'https://undefineds.co', apiKeyPlaceholder: 'sk-...', defaultBaseUrl: 'https://example.com/v1' },
-]
+export const PROVIDERS: AiProviderDefinition[] = AI_CONNECTIONS_PROVIDER_DIRECTORY.map((provider) => ({
+  ...provider,
+  name: PROVIDER_LABELS[provider.id],
+  description: PROVIDER_DESCRIPTIONS[provider.id],
+}))
 
 export type ProviderProductState =
   | 'loading'
@@ -100,14 +87,11 @@ export const TABLE_CHANGE_COALESCE_MS = 75
 export type AiConnectionsPinnedSection = typeof AI_CONNECTIONS_PINNED_SECTIONS[number]['id']
 export type AiConnectionsWorkspaceSection = AiConnectionsPinnedSection | 'provider'
 
-if (PROVIDERS.map((provider) => provider.id).join(',') !== AI_CONNECTIONS_PROVIDERS.join(',')) {
-  throw new Error('AI Connection provider UI is out of sync with the client catalog')
-}
-
 export interface AiConnectionsController {
   readonly client: AiConnectionsClient | null
   readonly openExternal: (url: string) => Promise<void>
-  readonly clientConfigurationBridge?: AiClientConfigurationBridge
+  readonly clientConfigurationBridge?: AiClientConfigurationCapability
+  readonly aiNativeExecution?: AiNativeExecutionCapability
   readonly authorizeService?: () => Promise<void>
   readonly selectedSection: AiConnectionsWorkspaceSection
   readonly selectedProvider: AiConnectionsProvider
@@ -246,11 +230,14 @@ export function createAiConnectionsController(host: WebExtensionHost): AiConnect
   }
   const client = authenticated
     ? createInteractiveAiConnectionsClient(
-      withAccountClientCredentials(createAiConnectionsClient({
+      createAiConnectionsClient({
         webId: sessionSnapshot.webId,
         podBaseUrl: readyPod.current.podUrl,
         authenticatedFetch: host.solid.session.fetch,
-      }), host.capabilities.aiClientCredentials),
+        // Account client credentials are the only Xpod key store there is; the
+        // key calls are backed by this capability and never by a Pod route.
+        clientCredentials: host.capabilities.aiClientCredentials,
+      }),
       host.capabilities.aiConnectionsPodStore,
       liveCredentials,
       beginProviderLoad,
@@ -416,6 +403,7 @@ export function createAiConnectionsController(host: WebExtensionHost): AiConnect
     client,
     openExternal: host.navigation.openExternal,
     clientConfigurationBridge: host.capabilities.aiClientConfiguration,
+    aiNativeExecution: readyPod && client ? host.capabilities.aiNativeExecution : undefined,
     authorizeService: client && readyPod && host.solid.permissions ? async () => {
       if (!isCurrentSession()) throw new Error('登录状态已变化，请重新打开 AI 连接。')
       const descriptor = parseAiConnectionsServiceAccess(await client.getServiceAccess(), readyPod.current.podUrl)
@@ -565,75 +553,70 @@ export function createAiConnectionsController(host: WebExtensionHost): AiConnect
   return controller
 }
 
-function withAccountClientCredentials(
-  client: AiConnectionsClient,
-  credentials?: AiClientCredentialsCapability,
-): AiConnectionsClient {
-  return {
-    ...client,
-    async createGatewayKey(input) {
-      if (!credentials) throw new Error('当前账号登录状态不支持创建客户端凭据。')
-      const issued = await credentials.create({ name: input.name, webId: client.webId })
-      try {
-        // The wrapper is issued here; the declared purpose and the rest of the
-        // caller's input travel with it so the record keeps where it applies.
-        return await client.createGatewayKey({
-          ...input,
-          apiKey: issued.apiKey,
-          credentialResource: issued.resource,
-        })
-      } catch (cause) {
-        try {
-          await credentials.revoke({
-            clientId: clientIdFromApiKey(issued.apiKey), resource: issued.resource, webId: client.webId,
-          })
-        } catch {
-          throw new Error('API Key 未能保存到 Pod，且账号凭据撤销失败。该凭据尚未应用到客户端。')
-        }
-        throw cause
-      }
-    },
-    async deleteGatewayKey(keyId) {
-      const record = (await client.listGatewayKeys()).find((key) => key.id === keyId)
-      if (record?.kind === 'client-credentials') {
-        if (!credentials || !record.clientCredentialId) {
-          throw new Error('当前账号登录状态无法撤销此客户端凭据，Key 记录已保留。')
-        }
-        const issued = await credentials.list()
-        const target = issued.find((entry) => entry.clientId === record.clientCredentialId)
-        if (!target) throw new Error('账号服务中已找不到该客户端凭据，请刷新后重试。')
-        await credentials.revoke({ clientId: target.clientId, resource: target.resource, webId: client.webId })
-      }
-      await client.deleteGatewayKey(keyId)
-    },
-  }
-}
-
 function createInteractiveAiConnectionsClient(
   operationsClient: AiConnectionsClient,
   podStore: AiConnectionsPodStore | undefined,
   live: LiveCredentialsAccess,
   beginProviderLoad: () => ProviderLoadGuard,
 ): AiConnectionsClient {
-  const listProviders = async () => {
+  let hostCredentials: AiProviderSummary[] = []
+  const hostCredentialFor = (provider: AiConnectionsProvider, credentialId?: string) =>
+    hostCredentials.find((item) => item.id === provider)?.credentials.find((item) => item.id === credentialId)
+  const listProviders: AiConnectionsClient['listProviders'] = async (options) => {
     const guard = beginProviderLoad()
     try {
       guard.assertCurrent()
-      const providers = podStore
-        ? await podStore.listProviders() as AiProviderSummary[]
-        : await operationsClient.listProviders()
+      if (options?.custody) {
+        const providers = await operationsClient.listProviders(options)
+        guard.assertCurrent()
+        return providers
+      }
+      if (!podStore) {
+        const providers = await operationsClient.listProviders()
+        guard.assertCurrent()
+        return providers
+      }
+      const [stored] = await Promise.allSettled([podStore.listProviders()])
       guard.assertCurrent()
-      if (!podStore) return providers
       const methods = operationsClient.listAuthorizationMethods
         ? await operationsClient.listAuthorizationMethods()
         : []
       guard.assertCurrent()
-      return mergeAuthorizationMethodsIntoProviders(providers, methods)
+      const hasHostCustody = methods.some((offering) => offering.authorizationMethods.some((method) =>
+        method.lifecycle === 'active' && method.custody === 'execution-host'))
+      const [hostInventory] = await Promise.allSettled([
+        hasHostCustody
+          ? operationsClient.listProviders({ custody: 'execution-host' })
+          : Promise.resolve([] as AiProviderSummary[]),
+      ])
+      guard.assertCurrent()
+      const hosted = hostInventory.status === 'fulfilled' ? hostInventory.value : []
+      const nextHostCredentials = hosted.map((provider) => ({
+        ...provider, credentials: provider.credentials.filter((credential) => credential.custody === 'execution-host'),
+      })).filter((provider) => provider.credentials.length > 0)
+      const hostConnections = nextHostCredentials.flatMap(product => product.credentials.flatMap(credential =>
+        credential.modelSelectionRef ? [{
+          id: credential.id, provider: product.id, offeringId: credential.offeringId,
+          modelSelectionRef: credential.modelSelectionRef,
+        }] : [],
+      ))
+      if (stored.status === 'rejected' && nextHostCredentials.length === 0) throw stored.reason
+      const providers = stored.status === 'fulfilled'
+        ? (hostConnections.length ? await podStore.listProviders(hostConnections) : stored.value) as AiProviderSummary[]
+        : []
+      guard.assertCurrent()
+      hostCredentials = nextHostCredentials
+      return mergeAuthorizationMethodsIntoProviders(mergeExecutionHostCredentials(providers, hostCredentials), methods)
     } finally {
       guard.dispose()
     }
   }
-  if (!podStore) return { ...operationsClient, listProviders }
+  if (!podStore) return {
+    ...operationsClient,
+    listProviders,
+    discoverModels: async (provider, input) =>
+      projectDiscoveryConnections(await operationsClient.discoverModels(provider, input)),
+  }
   const refreshTasks = new Map<string, ReturnType<AiConnectionsClient['refreshOAuthCredential']>>()
   const refreshOAuthCredential: AiConnectionsClient['refreshOAuthCredential'] =
     podStore.readCredentialSecret && podStore.updateOAuthCredential
@@ -763,6 +746,10 @@ function createInteractiveAiConnectionsClient(
         }
       : operationsClient.quota,
     disconnect: async (provider, credentialId) => {
+      if (credentialId && hostCredentialFor(provider, credentialId)) {
+        await operationsClient.deleteProviderCredential(provider, credentialId)
+        return undefined
+      }
       if (!credentialId || !podStore.deleteProviderCredential) {
         return operationsClient.disconnect(provider, credentialId)
       }
@@ -771,6 +758,9 @@ function createInteractiveAiConnectionsClient(
     },
     testProviderCredential: podStore.readCredentialSecret
       ? async (provider, input) => {
+          if (hostCredentialFor(provider, input.credentialId)) {
+            return operationsClient.testProviderCredential(provider, input)
+          }
           const summaries = await podStore.listProviders() as AiProviderSummary[]
           let credential = summaries
             .find((item) => item.id === provider)
@@ -822,118 +812,121 @@ function createInteractiveAiConnectionsClient(
       ? async (provider, input) => {
           const summaries = await podStore.listProviders() as AiProviderSummary[]
           const product = summaries.find((item) => item.id === provider)
-          const credentials = product?.credentials.filter((item) => (
-            item.enabled
-            && (!input?.offeringId || item.offeringId === input.offeringId)
-            && (!input?.credentialId || item.id === input.credentialId)
-          )) ?? []
+          const enabled = product?.credentials.filter((credential) =>
+            credential.enabled && credential.custody !== 'execution-host') ?? []
+          const credentials = enabled.filter((credential) => (
+            (!input?.offeringId || credential.offeringId === input.offeringId)
+            && (!input?.credentialId || credential.id === input.credentialId)
+          )).sort((left, right) => left.priority - right.priority)
           if (credentials.length === 0) throw new Error('models_credential_not_found')
-          const scopeFor = (credential: AiProviderCredentialSummary) => JSON.stringify([
-            provider,
-            credential.offeringId,
-            (credential.baseUrl ?? '').trim().replace(/\/+$/u, ''),
-            input?.compatibility ?? credential.compatibility ?? 'auto',
-            // Custom model catalogs are persisted per connection instance.
-            provider === 'custom' ? credential.id : undefined,
-          ])
-          const scopes = new Map<string, AiProviderCredentialSummary[]>()
-          for (const credential of [...credentials].sort((left, right) => left.priority - right.priority)) {
-            const scope = scopeFor(credential)
-            const candidates = scopes.get(scope) ?? []
-            candidates.push(credential)
-            scopes.set(scope, candidates)
-          }
-          const settled = await Promise.allSettled([...scopes.values()].map(async (candidates) => {
-            let lastError: unknown
-            for (const credential of candidates) {
-              try {
-                let usable = await readUsableCredential(provider, credential)
-                const discover = () => {
-                  const discoverySecret = discoverySecretFromProviderSecret(usable.secret, credential.authMode)
-                  if (!discoverySecret) throw new Error('models_secret_missing')
-                  return operationsClient.discoverModels(provider, {
-                    credentialId: credential.id,
-                    offeringId: credential.offeringId,
-                    authMode: credential.authMode === 'deviceCode' || credential.authMode === 'oauth'
-                      ? 'deviceCodeOAuth'
-                      : credential.authMode === 'local' ? 'local' : 'apiKey',
-                    secret: discoverySecret,
-                    baseUrl: credential.baseUrl,
-                    proxyUrl: credential.proxyUrl,
-                    compatibility: input?.compatibility ?? credential.compatibility,
-                  })
-                }
-                let result
-                try {
-                  result = await discover()
-                } catch (error) {
-                  if (usable.didRefresh || !(error instanceof AiConnectionsRequestError)
-                    || error.code !== 'provider_models_fetch_failed' || error.providerStatus !== 401
-                    || (credential.authMode !== 'oauth' && credential.authMode !== 'deviceCode')) throw error
-                  usable = await readUsableCredential(provider, usable.credential, true)
-                  result = await discover()
-                }
-                return {
-                  ...result,
-                  credential: credential.id,
-                  credentialVersion: usable.credential.version,
-                  models: result.models.map((model) => ({
-                    ...model,
-                    offeringId: credential.offeringId,
-                    ...(provider === 'custom' ? { credentialId: credential.id } : {}),
-                  })),
-                }
-              } catch (error) {
-                lastError = error
-              }
+
+          // The account determines its catalog, even when several accounts share an endpoint.
+          const settled = await Promise.allSettled(credentials.map(async (credential) => {
+            let usable = await readUsableCredential(provider, credential)
+            const discover = () => {
+              const discoverySecret = discoverySecretFromProviderSecret(usable.secret, credential.authMode)
+              if (!discoverySecret) throw new Error('models_secret_missing')
+              return operationsClient.discoverModels(provider, {
+                credentialId: credential.id,
+                offeringId: credential.offeringId,
+                authMode: credential.authMode === 'deviceCode' || credential.authMode === 'oauth'
+                  ? 'deviceCodeOAuth'
+                  : credential.authMode === 'local' ? 'local' : 'apiKey',
+                secret: discoverySecret,
+                baseUrl: credential.baseUrl,
+                proxyUrl: credential.proxyUrl,
+                compatibility: input?.compatibility ?? credential.compatibility,
+              })
             }
-            throw lastError
+            let result
+            try {
+              result = await discover()
+            } catch (error) {
+              if (usable.didRefresh || !(error instanceof AiConnectionsRequestError)
+                || error.code !== 'provider_models_fetch_failed' || error.providerStatus !== 401
+                || (credential.authMode !== 'oauth' && credential.authMode !== 'deviceCode')) throw error
+              usable = await readUsableCredential(provider, usable.credential, true)
+              result = await discover()
+            }
+            return {
+              ...result,
+              credential: credential.id,
+              credentialVersion: usable.credential.version,
+              models: result.models.map((model) => ({
+                ...model,
+                modelType: model.modelType,
+                capabilities: model.capabilities,
+                offeringId: credential.offeringId,
+                ...(provider === 'custom' ? { credentialId: credential.id } : {}),
+                metadata: { sources: [{
+                  credential: credential.id,
+                  offeringId: credential.offeringId,
+                  source: result.source,
+                  status: model.availability ?? ('available' as const),
+                  evidence: { modelType: model.modelType, capabilities: model.capabilities },
+                }] },
+              })),
+            }
           }))
           const successful = settled.flatMap((result) => result.status === 'fulfilled' ? [result.value] : [])
-          if (successful.length === 0) {
+          const first = successful[0]
+          if (!first) {
             throw (settled[0] as PromiseRejectedResult).reason
           }
           for (const result of successful) {
-            await podStore.markCredentialHealth?.(
-              provider,
-              result.credential,
-              'healthy',
-              result.credentialVersion,
-            )
+            await podStore.markCredentialHealth?.(provider, result.credential, 'healthy', result.credentialVersion)
           }
-          const modelKey = (model: (typeof successful)[number]['models'][number]) =>
-            `${model.offeringId}\0${model.credentialId ?? ''}\0${('resourceId' in model ? model.resourceId : undefined) ?? model.id}`
-          if (podStore.saveDiscoveredModels) {
-            try {
-              const failedOfferings = new Set([...scopes.values()].flatMap((candidates, index) =>
-                settled[index]?.status === 'rejected' ? [candidates[0]!.offeringId] : []))
-              const catalogs = new Map<string, { credential: string; models: typeof successful[number]['models'] }>()
-              for (const result of successful) {
-                const credential = credentials.find((item) => item.id === result.credential)!
-                // A partial catalog must not mark models from a failed endpoint missing.
-                if (provider !== 'custom' && failedOfferings.has(credential.offeringId)) continue
-                const key = provider === 'custom' ? credential.id : credential.offeringId
-                const catalog = catalogs.get(key) ?? { credential: credential.id, models: [] }
-                catalog.models.push(...result.models)
-                catalogs.set(key, catalog)
-              }
-              // Each offering shares a Pod model document; persist its union once, serially.
-              for (const catalog of catalogs.values()) {
-                await podStore.saveDiscoveredModels(provider, catalog.credential,
-                  [...new Map(catalog.models.map((model) => [modelKey(model), model])).values()])
-              }
-            } catch {
-              throw new Error('models_persistence_failed')
+          const complete = successful.length === credentials.length && successful.every((result) => result.complete !== false)
+          const catalog = new Map<string, DiscoveredMemberModel>()
+          for (const model of successful.flatMap((result) => result.models)) {
+            const key = JSON.stringify([model.offeringId, model.credentialId, model.id])
+            const previous = catalog.get(key)
+            if (previous) {
+              catalog.set(key, mergeDiscoveredMemberModels(previous, model))
+            } else {
+              catalog.set(key, { ...model, metadata: { sources: [...model.metadata.sources] } })
             }
           }
-          const models = [...new Map(successful.flatMap((result) => result.models).map((model) => [
-            modelKey(model), model,
-          ])).values()]
-          return { ...successful[0]!, models, complete: successful.length === scopes.size }
+          const models = [...catalog.values()]
+          try {
+            if (provider === 'custom') {
+              for (const result of successful) {
+                if (result.complete !== false) {
+                  await podStore.saveDiscoveredModels?.(provider, result.credential, result.models)
+                }
+              }
+            } else {
+              // All offerings share one Pod document. Replace it only after
+              // every enabled member was checked. A partial read can only add evidence.
+              const providerRows = new Map<string, DiscoveredMemberModel>()
+              for (const model of models) {
+                const previous = providerRows.get(model.id)
+                providerRows.set(model.id, previous ? mergeDiscoveredMemberModels(previous, model) : model)
+              }
+              const rows = [...providerRows.values()]
+              if (complete && credentials.length === enabled.length) {
+                await podStore.saveDiscoveredModels?.(provider, first.credential, rows)
+              } else if (podStore.upsertDiscoveredModels) {
+                const available = rows.filter((model) => model.availability !== 'unavailable')
+                if (available.length > 0) {
+                  await podStore.upsertDiscoveredModels(provider, first.credential, available)
+                }
+              }
+            }
+          } catch {
+            throw new Error('models_persistence_failed')
+          }
+          return { ...first, models, complete }
         }
       : operationsClient.discoverModels,
     saveModelSelection: podStore.saveModelSelection
-      ? async (provider, modelIds, credentialId) => podStore.saveModelSelection!(provider, modelIds, credentialId)
+      ? async (provider, modelIds, credentialId) => {
+          const hosted = hostCredentialFor(provider, credentialId)
+          if (!hosted?.modelSelectionRef) return podStore.saveModelSelection!(provider, modelIds, credentialId)
+          return podStore.saveModelSelection!(provider, modelIds, credentialId, {
+            id: hosted.id, provider, offeringId: hosted.offeringId, modelSelectionRef: hosted.modelSelectionRef,
+          })
+        }
       : operationsClient.saveModelSelection,
   }
 
@@ -967,13 +960,123 @@ function createInteractiveAiConnectionsClient(
           ?? storeClient.createLocalCredential(provider, input)
     ),
     updateProviderCredential: (provider, credentialId, input) =>
-      live.mutations()?.updateProviderCredential(provider, credentialId, input)
-      ?? storeClient.updateProviderCredential(provider, credentialId, input),
+      hostCredentialFor(provider, credentialId)
+        ? operationsClient.updateProviderCredential(provider, credentialId, input)
+        : live.mutations()?.updateProviderCredential(provider, credentialId, input)
+          ?? storeClient.updateProviderCredential(provider, credentialId, input),
     deleteProviderCredential: (provider, credentialId) =>
-      live.mutations()?.deleteProviderCredential(provider, credentialId)
-      ?? storeClient.deleteProviderCredential(provider, credentialId),
+      hostCredentialFor(provider, credentialId)
+        ? operationsClient.deleteProviderCredential(provider, credentialId)
+        : live.mutations()?.deleteProviderCredential(provider, credentialId)
+          ?? storeClient.deleteProviderCredential(provider, credentialId),
   }
-  return { ...storeClient, ...credentialStore }
+  const discoverModels: AiConnectionsClient['discoverModels'] = async (provider, input) => {
+    const persistHostCatalog = async (discovery: Awaited<ReturnType<AiConnectionsClient['discoverModels']>>) => {
+      const observed = discovery.models.filter(model => model.availability !== 'unavailable'
+        && hostCredentialFor(provider, model.credentialId)?.modelSelectionRef)
+      const first = observed[0]
+      if (first?.credentialId && podStore.upsertDiscoveredModels) {
+        try {
+          await podStore.upsertDiscoveredModels(provider, first.credentialId, observed)
+        } catch {
+          throw new Error('models_persistence_failed')
+        }
+      }
+      return discovery
+    }
+    const hosted = hostCredentialFor(provider, input?.credentialId)
+    if (hosted) {
+      const discovery = await operationsClient.discoverModels(provider, {
+        credentialId: hosted.id, offeringId: hosted.offeringId,
+      })
+      return persistHostCatalog(projectDiscoveryConnections(discovery, hosted))
+    }
+    if (!podStore.readCredentialSecret) {
+      return projectDiscoveryConnections(await storeClient.discoverModels(provider, input))
+    }
+    const hasHostConnections = !input?.credentialId
+      && hostCredentials.find((item) => item.id === provider)?.credentials.some((credential) =>
+        credential.enabled && (!input?.offeringId || credential.offeringId === input.offeringId))
+    if (!hasHostConnections) return storeClient.discoverModels(provider, input)
+    const [pod, executionHost] = await Promise.allSettled([
+      storeClient.discoverModels(provider, input),
+      operationsClient.discoverModels(provider, { custody: 'execution-host', offeringId: input?.offeringId }),
+    ])
+    if (executionHost.status === 'rejected') {
+      if (pod.status === 'rejected') {
+        throw pod.reason instanceof Error && pod.reason.message === 'models_credential_not_found'
+          ? executionHost.reason : pod.reason
+      }
+      return { ...pod.value, complete: false }
+    }
+    const [hostCatalog] = await Promise.allSettled([
+      persistHostCatalog(projectDiscoveryConnections(executionHost.value)),
+    ])
+    if (hostCatalog.status === 'rejected') {
+      if (pod.status === 'rejected') throw hostCatalog.reason
+      return { ...pod.value, complete: false }
+    }
+    const hostDiscovery = hostCatalog.value
+    if (pod.status === 'rejected') {
+      return {
+        ...hostDiscovery,
+        ...(pod.reason instanceof Error && pod.reason.message === 'models_credential_not_found'
+          ? {} : { complete: false }),
+      }
+    }
+    return {
+      ...pod.value,
+      models: [...pod.value.models, ...hostDiscovery.models],
+      ...(hostDiscovery.complete === false ? { complete: false } : {}),
+    }
+  }
+  return { ...storeClient, ...credentialStore, discoverModels }
+}
+
+type DiscoveredMemberModel = DiscoveredProviderModel & { metadata: NonNullable<DiscoveredProviderModel['metadata']> }
+
+function mergeDiscoveredMemberModels(previous: DiscoveredMemberModel, model: DiscoveredMemberModel): DiscoveredMemberModel {
+  const preferred = previous.availability === 'unavailable' && model.availability !== 'unavailable' ? model : previous
+  const bothAvailable = previous.availability !== 'unavailable' && model.availability !== 'unavailable'
+  return {
+    ...preferred,
+    ...(bothAvailable ? commonDiscoveredModelEvidence(previous, model) : {}),
+    metadata: { sources: [...previous.metadata.sources, ...model.metadata.sources] },
+  }
+}
+
+function projectDiscoveryConnections(
+  discovery: Awaited<ReturnType<AiConnectionsClient['discoverModels']>>,
+  exact?: Pick<AiProviderCredentialSummary, 'id' | 'offeringId'>,
+): typeof discovery {
+  return {
+    ...discovery,
+    models: discovery.models.flatMap((model) => {
+      const sources = model.metadata?.sources ?? []
+      const hostModels = sources.flatMap((source) => {
+        if (source.custody !== 'execution-host' || !source.offeringId || source.status === 'error') return []
+        const evidence = source.evidence ?? (sources.length === 1 && source.status === 'available' ? model : undefined)
+        return [{
+          ...model,
+          modelType: evidence?.modelType,
+          capabilities: evidence?.capabilities,
+          offeringId: source.offeringId,
+          credentialId: source.credential,
+          availability: source.status,
+          metadata: { sources: [source] },
+        }]
+      })
+      if (exact && sources.length === 0 && discovery.credential === exact.id) {
+        return [{ ...model, offeringId: exact.offeringId, credentialId: exact.id }]
+      }
+      const podSources = sources.filter((source) => source.custody !== 'execution-host')
+      if (podSources.length === 0 && sources.length > 0) return hostModels
+      return [
+        ...(podSources.length === sources.length ? [model] : [{ ...model, metadata: { sources: podSources } }]),
+        ...hostModels,
+      ]
+    }),
+  }
 }
 
 export function useSelectedSection(controller: AiConnectionsController): AiConnectionsWorkspaceSection {
@@ -1187,6 +1290,28 @@ function mergeAuthorizationMethodsIntoProviders(
   }))
 }
 
+function mergeExecutionHostCredentials(
+  podProviders: AiProviderSummary[],
+  hostProviders: AiProviderSummary[],
+): AiProviderSummary[] {
+  const byId = new Map(podProviders.map((provider) => [provider.id, provider]))
+  for (const host of hostProviders) {
+    const current = byId.get(host.id)
+    if (!current) {
+      byId.set(host.id, host)
+      continue
+    }
+    const credentials = new Map(current.credentials.map((credential) => [credential.id, credential]))
+    for (const credential of host.credentials) credentials.set(credential.id, credential)
+    byId.set(host.id, {
+      ...current,
+      status: current.status === 'unconfigured' ? host.status : current.status,
+      credentials: [...credentials.values()],
+    })
+  }
+  return [...byId.values()]
+}
+
 function mergeAuthModes(
   current: AiProviderSummary['offerings'][number]['authModes'],
   next: NonNullable<AiProviderSummary['offerings'][number]['authModes']>,
@@ -1284,10 +1409,3 @@ function errorMessage(error: unknown): string {
   return aiConnectionsErrorMessage(error)
 }
 
-/** The wrapper carries the OIDC client id; parsing it needs no stored secret. */
-function clientIdFromApiKey(apiKey: string): string {
-  const decoded = atob(apiKey.replace(/^sk-/u, ''))
-  const separator = decoded.indexOf(':')
-  if (separator <= 0) throw new Error('客户端凭据格式无效。')
-  return decoded.slice(0, separator)
-}
