@@ -20,6 +20,8 @@
 !scripts/fix-dist-js-imports.mjs
 !scripts/workspace-runtime-materials.cjs
 !scripts/build-afs-from-producer.ts
+# `build:ts` compiles the CLI module admission library with this script.
+!scripts/pi-durable/build-host-loader.ts
 !scripts/run-npm-pack.cjs
 !scripts/service-pack-parent.py
 !scripts/service-pack-phase.cjs
