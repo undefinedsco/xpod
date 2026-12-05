@@ -1049,14 +1049,16 @@ describe('SuperAgent 4-Beat Dynamic R&D Progress Control Plane (PodChatKitStore 
       });
 
       // 5. Security invariants across ALL gateway requests (SEC-2 zero sk- + strict role tool boundaries)
+      // The token's nonce, ciphertext and tag are random base64url, so a substring check for
+      // `sk-` fails at random; matching the whole invocation shape already rules out a raw key.
+      const INVOCATION_BEARER = /^Bearer xpod_inv_v1\.[^.]+\.[\w-]+\.[\w-]+\.[\w-]+$/;
       const saRequests = gateway.requests.filter((r) => r.toolNames.includes(SUPERAGENT_DISPATCH_WORKER_TASK_TOOL));
       const workerRequests = gateway.requests.filter((r) => !r.toolNames.includes(SUPERAGENT_DISPATCH_WORKER_TASK_TOOL));
       expect(saRequests.length).toBeGreaterThanOrEqual(6);
       expect(workerRequests.length).toBeGreaterThanOrEqual(7);
 
       for (const saReq of saRequests) {
-        expect(saReq.authorization).toMatch(/^Bearer xpod_inv_v1\./);
-        expect(saReq.authorization).not.toContain('sk-');
+        expect(saReq.authorization).toMatch(INVOCATION_BEARER);
         expect(saReq.authorization).not.toContain('super-secret-never-leak');
         expect(saReq.toolNames).toEqual(expect.arrayContaining([
           SUPERAGENT_DISPATCH_WORKER_TASK_TOOL,
@@ -1071,8 +1073,7 @@ describe('SuperAgent 4-Beat Dynamic R&D Progress Control Plane (PodChatKitStore 
       }
 
       for (const wReq of workerRequests) {
-        expect(wReq.authorization).toMatch(/^Bearer xpod_inv_v1\./);
-        expect(wReq.authorization).not.toContain('sk-');
+        expect(wReq.authorization).toMatch(INVOCATION_BEARER);
         expect(wReq.authorization).not.toContain('super-secret-never-leak');
         expect(wReq.toolNames).not.toContain(SUPERAGENT_DISPATCH_WORKER_TASK_TOOL);
         expect(wReq.toolNames).not.toContain(SUPERAGENT_GET_TASK_RUN_RESULT_TOOL);
