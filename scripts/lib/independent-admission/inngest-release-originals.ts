@@ -4,7 +4,7 @@ import {performance} from 'node:perf_hooks';
 import {mkdirSync,mkdtempSync,writeFileSync,statfsSync} from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {modulePackageName} from '../../../packages/xpod-cli/src/module-catalog';
+import { historicalModulePackageName } from './historical-package-name';
 import pins from '../../../packages/xpod-api/scripts/inngest-input-pins.json';
 import {collectedArtifactView} from './artifact-collector';
 import {derivedSourceView,assertDerivedSourceCurrent} from './source-context';
@@ -36,7 +36,7 @@ export function isInngestApiProductIdentity(identity:Pick<CollectedArtifactIdent
  const target=identity.target;
  if(!target||!Object.prototype.hasOwnProperty.call(pins.assets,target))return false;
  const [platform,arch]=target.split('-');
- return identity.package===modulePackageName('api',platform,arch);
+ return identity.package===historicalModulePackageName('api',platform,arch);
 }
 /** Pure metadata mechanics only; never registers a capability. */
 export function verifyInngestOfficialMetadata(release:Record<string,unknown>,tag:Record<string,unknown>,target:string):void {

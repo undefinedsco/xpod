@@ -1,4 +1,5 @@
-import { MODULE_API_VERSION, MODULE_TARGETS, modulePackageName, type ModuleId } from '../../../packages/xpod-cli/src/module-catalog';
+import { MODULE_API_VERSION, MODULE_TARGETS, type ModuleId } from '../../../packages/xpod-cli/src/module-catalog';
+import { historicalModulePackageName } from './historical-package-name';
 import { exactVersion } from '../../independent-release-plan';
 import type { CollectedArtifactMember } from './artifact-contract';
 
@@ -10,7 +11,7 @@ export function verifyModuleProductInventory(input: {
   const fail = (): never => { throw new Error('Module product inventory: platform/ABI/member binding mismatch'); };
   const target = MODULE_TARGETS.find(row => `${row.platform}-${row.arch}` === input.target);
   const { manifest, members } = input, module = manifest?.xpodModule;
-  if (!target || !exactVersion(input.version) || manifest?.name !== modulePackageName(input.module, target.platform, target.arch)
+  if (!target || !exactVersion(input.version) || manifest?.name !== historicalModulePackageName(input.module, target.platform, target.arch)
     || manifest.version !== input.version || module?.id !== input.module || module.schemaVersion !== 1
     || module.cliApiVersion !== MODULE_API_VERSION || module.platform !== target.platform || module.arch !== target.arch
     || !Array.isArray(module.files) || module.files.length !== members.length - 1) return fail();

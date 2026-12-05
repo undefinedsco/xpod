@@ -1,7 +1,8 @@
 /** Program capabilities, never user Pod data. One registration per capability. */
 export const MODULE_CATALOG = [
   { id: 'css', kind: 'executable', commands: ['css'], packagePrefix: '@undefineds.co/xpod-css' },
-  { id: 'api', kind: 'executable', commands: ['api'], packagePrefix: '@undefineds.co/xpod-api' },
+  // Cross-platform: one package whose dependencies the installer resolves per host.
+  { id: 'api', kind: 'executable', commands: ['api'], packagePrefix: '@undefineds.co/xpod-api', crossPlatform: true },
   { id: 'pi-durable', kind: 'library', commands: [], packagePrefix: '@undefineds.co/xpod-pi-durable' },
   { id: 'afs', kind: 'executable', commands: ['afs', 'agent-fs'], packagePrefix: '@undefineds.co/xpod-afs' },
   // Optional ACP adapter artifact: library only, no command or default service,
@@ -29,8 +30,15 @@ export const DEFAULT_SERVICE_MODULES = ['css', 'api'] as const satisfies readonl
 export const MODULE_API_VERSION = 1;
 /** Exact version syntax accepted in module registry requests and install paths. */
 export const MODULE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?$/u;
-/** A registry copy may carry every file except package.json in this one uncompressed inner archive. */
-export const MODULE_PAYLOAD_PATH = 'payload.tar';
+/** Platform marker of a cross-platform package whose own files carry no native code. */
+export const MODULE_ANY_PLATFORM = 'any';
+/**
+ * The one dependency install for a package that declares `xpodModule.install`: the
+ * shipped lockfile is authoritative, no lifecycle script runs, files are copied (never
+ * linked to a shared cache) and the hoisted layout is fixed. Release tooling proves
+ * this exact command reproduces the tested closure before publishing.
+ */
+export const MODULE_DEPENDENCY_INSTALL_ARGS = ['install', '--frozen-lockfile', '--ignore-scripts', '--production', '--backend=copyfile', '--linker=hoisted'] as const;
 
 /** Supported artifact targets, shared by installation and release tooling. */
 export const MODULE_TARGETS = [
@@ -45,10 +53,16 @@ export function moduleTarget(platform: string, arch: string): ModuleTarget | und
   return MODULE_TARGETS.find(target => target.platform === platform && target.arch === arch);
 }
 
+export function moduleIsCrossPlatform(input: string): boolean {
+  const definition = moduleDefinition(input);
+  return Boolean(definition && 'crossPlatform' in definition && definition.crossPlatform);
+}
+
 export function modulePackageName(input: string, platform: string, arch: string): string | undefined {
   const definition = moduleDefinition(input);
   const target = moduleTarget(platform, arch);
-  return definition && target ? `${definition.packagePrefix}-${target.platform}-${target.arch}` : undefined;
+  if (!definition || !target) return undefined;
+  return moduleIsCrossPlatform(definition.id) ? definition.packagePrefix : `${definition.packagePrefix}-${target.platform}-${target.arch}`;
 }
 
 export function moduleDefinition(input: string) {

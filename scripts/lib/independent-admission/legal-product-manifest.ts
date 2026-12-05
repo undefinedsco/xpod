@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { modulePackageName } from '../../../packages/xpod-cli/src/module-catalog';
+import { historicalModulePackageName } from './historical-package-name';
 import moduleArtifactLimits from '../module-artifact-limits.json';
 import type { CollectedArtifactIdentity, CollectedArtifactView } from './artifact-contract';
 const require = createRequire(import.meta.url);
@@ -20,7 +20,7 @@ export function legalNoticeIndexLimit(identity: CollectedArtifactIdentity, path:
   if (path === 'licenses/index.json' && identity.target) {
     const [platform, arch] = identity.target.split('-');
     const name = platform && arch && identity.target === platform + '-' + arch
-      ? modulePackageName('pi-durable', platform, arch)
+      ? historicalModulePackageName('pi-durable', platform, arch)
       : undefined;
     if (name && identity.package === name) return moduleArtifactLimits.metadataBytes;
   }

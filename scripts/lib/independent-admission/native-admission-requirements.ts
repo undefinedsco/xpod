@@ -1,4 +1,4 @@
-import {modulePackageName} from '../../../packages/xpod-cli/src/module-catalog';
+import { historicalModulePackageName } from './historical-package-name';
 /** Mechanical conjunction only. This helper accepts facts for testing and
  * cannot issue material/origin/admission capabilities or qualify JSON claims. */
 export interface NativeAdmissionRequirementFacts {
@@ -35,7 +35,7 @@ export function inspectNativeAdmissionRequirements(product:{package:string;targe
  if(!Array.isArray(runtime.uncoveredNativeImages)||runtime.uncoveredNativeImages.length!==0)pending.add('uncovered-native-product-images');
  const [platform,arch,...extra]=(product.target??'').split('-');
  const profile=profiles.find(row=>row.scope===runtime.runtimeAbiScope);
- if(!profile||extra.length||!platform||!arch||modulePackageName(profile.module,platform,arch)!==product.package)pending.add('native-runtime-ABI-scope-product-mismatch');
+ if(!profile||extra.length||!platform||!arch||historicalModulePackageName(profile.module,platform,arch)!==product.package)pending.add('native-runtime-ABI-scope-product-mismatch');
  else if(runtime[profile.leaf]!==true)pending.add('native-runtime-ABI-profile-unverified');
  const reasons=Object.freeze([...pending].sort());
  return Object.freeze({nativeQualified:reasons.length===0,pending:reasons});

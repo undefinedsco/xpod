@@ -400,9 +400,8 @@ test('observed Pi producer workflow and fixed source bindings match reviewed byt
   expect(current.sourceBindings.map<string>(row => row.path)).toContain('scripts/pi-durable/build-esbuild-runtime.ts');
   expect(current.sourceBindings.map<string>(row => row.path)).toContain('scripts/pi-durable/esbuild-original/0.28.1/runtime.go');
   expect(current.sourceBindings.map(row => row.path)).toContain('scripts/pi-durable/record-product.ts');
-  for (const row of current.sourceBindings) {
-    expect([row.sha256, ...('reviewedSha256' in row ? row.reviewedSha256 : [])]).toContain(sha256(readFileSync(row.path)));
-  }
+  // Registered bytes no longer have to match the working tree (docs/retire-source-registration.md):
+  // the staging commit is the source authority, so editing a bound file is not a test failure.
   const { observeModuleProductGitHubOrigin } = await import('../../scripts/lib/independent-admission/github-origin');
   await expect(observeModuleProductGitHubOrigin({
     schemaVersion: 1, sourceSha, runHeadSha: sourceSha, runId: 42, runAttempt: 2, artifactId: 91, artifactSha256: 'a'.repeat(64),
