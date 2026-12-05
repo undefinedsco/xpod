@@ -150,7 +150,7 @@ test('declared dependencies install from the shipped lockfile without scripts an
   const f = await fixture({ dependencies: true, source: dependencySource });
   expect(await f.store.run('afs', ['1'])).toBe(42);
   const row = (await f.store.current('afs'))!;
-  expect(row.dependencyInventorySha256).toMatch(/^[a-f0-9]{64}$/);
+  expect(/^[a-f0-9]{64}$/.test(row.dependencyInventorySha256 ?? "")).toBe(true);
   const installed = path.join(f.store.root, 'afs', hostDir, row.version);
   expect(JSON.parse(await readFile(path.join(installed, '.xpod-dependencies.json'), 'utf8')).files.map((file: { path: string }) => file.path))
     .toContain('node_modules/local-dep/index.js');
