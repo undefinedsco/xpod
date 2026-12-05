@@ -90,3 +90,64 @@ Pi Durable 使用 `module=pi-durable` 和显式 `version`。四个目标各自�
 - 服务 RC/stable 是否也改用同样的方式：本文不处理，S6 时按核对结果再议。
 - 国内用户的下载速度：`ModuleStore` 是否支持配置镜像 registry，或在镜像同步之后再提升 `latest`。
 - npm 发布凭据：provenance 需要工作流有 `id-token: write`；`NPM_TOKEN` 的存放位置与发布环境保护在 S2 落实。
+
+## 10 依赖在安装时解析（2026-12-02 决定）
+
+### 10.1 为什么改
+
+模块包目前把运行时依赖整体放进包里：API 的 `node_modules` 有 236 个顶层包、302 MB，`package.json` 不声明任何依赖。体积带来了三个问题：每个平台一个约 300 MB 的包；npm 对首发的 `xpod-api-*` 上传连续返回 503；为了压低文件数又加了内层 `payload.tar`（#260）。而平台相关的原生文件只有约 0.3 MB，且都由依赖自己按平台挑选。
+
+pi 的扩展包是普通 npm 包：只放自己的代码，依赖写在 `dependencies`，安装时由包管理器解析，平台相关的可选依赖由包管理器按本机选择。Xpod 模块改用同样的形态，与 `docs/xpod-extension-todo.md`“一个 Xpod 扩展就是普通 npm 包、统一安装器”一致，之后 applet 也走这条路。
+
+### 10.2 包形态
+
+- 是否按平台拆包由 `module-catalog.ts` 声明，与 `kind`（`executable` / `library`）并列，不按模块名写分支。不拆的模块只有一个包，包名即 `packagePrefix`（`@undefineds.co/xpod-api`）。
+- 按模块归类（2026-12-05，#266 合入后）：
+
+  | 模块 | 平台相关内容 | 形态 |
+  |---|---|---|
+  | API | 约 0.3 MB，均由依赖自行按平台选择 | 跨平台单包，依赖安装时解析 |
+  | `pi-durable` | esbuild 打出的 JS 包，约 8 MiB；构建脚本中未见原生文件，待核实 | 核实无原生文件后改为跨平台单包 |
+  | `claude-acp`、`codex-acp` | 适配器原生二进制、按平台的 ripgrep | 按平台拆包 |
+  | CSS | QLever 原生运行时 | 按平台拆包 |
+  | AFS | AgentFS 原生 helper | 按平台拆包 |
+- 包内只有本模块构建出的文件（`dist`、`entry.mjs`、`static`）、`LICENSE`、`NOTICE`、SBOM，以及：
+  - `package.json` 的 `dependencies`：生产者实际安装闭包里每个外部包的确切版本；
+  - `bun.lock`：锁定整棵依赖树的版本与 integrity；
+  - `patches/` 与 `patchedDependencies`：需要补丁的依赖（`jose`、`@inrupt/*`、comunica 的 undici 入口等）。现在以 `postinstall` 脚本打的补丁先转成 bun 补丁文件，因为安装时不运行任何脚本。
+- `xpodModule.files` 只覆盖包内文件；新增 `xpodModule.install = { lockfile: 'bun.lock' }` 表示需要安装依赖。
+
+### 10.3 安装（`ModuleStore`）
+
+1. 下载、核对 integrity、扫描、解包、按 `xpodModule.files` 逐文件校验（与现在相同）。
+2. 在暂存目录运行 `bun install --frozen-lockfile --ignore-scripts --production`。bun 按锁文件核对每个依赖的 integrity，平台可选依赖按本机选择；锁文件与 `package.json` 不一致即失败。
+3. 安装完成后对 `node_modules` 生成本机清单（路径、大小、sha256），写入本机安装记录；之后每次启动按它校验，与包内文件同一套校验。
+4. 原子落盘到版本目录，再切换当前指针（与现在相同）。失败时暂存目录整体清理，不留半装状态。
+
+需要 Bun：桌面内置 Bun；CLI 在 Bun 下运行时用 `process.execPath`，否则找 PATH 上的 `bun`，都没有时报“安装该模块需要 Bun”并给出安装入口，不改用其他包管理器。registry 沿用 bun 自己的配置（`bunfig.toml`、`NPM_CONFIG_REGISTRY`），国内可指向镜像；Xpod 不新增配置项。
+
+### 10.4 发布前检查
+
+- 包检查：在干净目录按 10.3 安装一次，再对安装出的完整闭包做许可证与原生文件检查，并分别检查包本身和安装后闭包的体积预算。
+- 安装验收：在 linux-x64、linux-arm64、darwin-arm64、darwin-x64 四个 runner 上，各自经 `ModuleStore` 安装同一个包并真实启动。构建只做一次。
+- 无脚本可用：安装验收本身就在 `--ignore-scripts` 下进行，依赖若必须靠安装脚本才能工作，会在这里失败。
+
+### 10.5 桌面与离线
+
+桌面内置种子保存“已安装依赖”的目录与本机清单，种子导入照旧复制并校验。S5 去掉 API 预置后，首次使用时按 10.3 在线安装；断网时给出明确原因。
+
+### 10.6 待验证
+
+- 已验证（2026-12-02，Bun 1.4.2）：包目录作为项目根时，全新目录、空缓存下 `bun install --frozen-lockfile --ignore-scripts --production` 会应用 `patchedDependencies`。剩下要确认的是现有 `postinstall` 补丁脚本能否逐个转成补丁文件；转不了的依赖随包携带（`bundleDependencies`）。
+- 首次安装时间与失败率：国内经 npmmirror 拉取约 600 个包的实测。
+- `@undefineds.co/xpod-api` 需要在 npm 上建好包名并加进发布 token 的授权。
+
+### 10.7 步骤
+
+| 步骤 | 内容 |
+|---|---|
+| P1 | 把 `postinstall` 补丁转成 bun 补丁；生产者输出 `dependencies`、`bun.lock`、`patches/`，不再复制 `node_modules` |
+| P2 | `ModuleStore` 支持 10.3 的安装与本机清单；模块目录声明是否按平台拆包 |
+| P3 | 发布工作流：API 构建一次，四平台安装验收；包检查改为检查安装后的闭包 |
+| P4 | 首发 `@undefineds.co/xpod-api` 到 `next`，四平台回读安装验收后提升 |
+| P5 | 内层 `payload.tar`（#260）只在仍按平台拆包的模块需要时保留，否则删除 |
