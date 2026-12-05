@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import { Parser } from 'n3';
+import { drizzle } from '@undefineds.co/drizzle-solid';
+import { sessionResource } from '@undefineds.co/models';
+import { PodChatKitStore } from '../../../src/api/chatkit/pod-store';
 import { InMemoryStore, type StoreContext } from '../../../src/api/chatkit/store';
 import { nowTimestamp } from '../../../src/api/chatkit/types';
 import type { AgentRuntimeEvent } from '../../../src/api/runs/AgentRuntimeTypes';
@@ -17,7 +21,7 @@ import {
   WATCHDOG_LEASE_EXPIRED_ERROR,
 } from '../../../src/api/runs/StaleRunWatchdog';
 import { SuperAgentHost } from '../../../src/api/runs/SuperAgentHost';
-import { RunStatus, XpodRunStepType as RunStepType } from '../../../src/api/runs/schema';
+import { Run, RunStatus, XpodRunStepType as RunStepType } from '../../../src/api/runs/schema';
 import {
   generateRunResourceId,
   hasActiveRunLease,
@@ -541,93 +545,451 @@ describe('StaleRunWatchdog & TaskMaterializer lease heartbeats', () => {
     expect((await store.loadRun(recentLegacyRun.id, aliceContext)).status).toBe(RunStatus.RUNNING);
   });
 
-  it('protects against concurrent TOCTOU races (lease renewed, run completed, or concurrent cancellation during save)', async () => {
+  it('protects against concurrent TOCTOU races between loadTask and atomic recoverStaleRun CAS (completed, waiting_input, renewRunLease, cancelRequestedAt)', async () => {
     const store = new InMemoryStore<StoreContext>();
     const now = 1_765_003_000;
 
-    const { run: renewedRun } = await seedTaskAndRun({
+    const { task: completedTask, run: completedRun } = await seedTaskAndRun({
       store,
-      taskKey: 'race_renewed',
-      runKey: 'run_race_renewed',
+      taskKey: 'race_completed',
+      runKey: 'run_race_completed',
       now: now - 200,
       runStatus: RunStatus.RUNNING,
       leaseOwner: 'worker-1',
       leaseExpiresAt: now - 5,
     });
 
-    const { run: completedRun } = await seedTaskAndRun({
+    const { task: waitingTask, run: waitingRun } = await seedTaskAndRun({
       store,
-      taskKey: 'race_completed',
-      runKey: 'run_race_completed',
+      taskKey: 'race_waiting',
+      runKey: 'run_race_waiting',
       now: now - 200,
       runStatus: RunStatus.RUNNING,
       leaseOwner: 'worker-2',
       leaseExpiresAt: now - 5,
     });
 
-    const { run: cancelMergeRun } = await seedTaskAndRun({
+    const { task: renewedTask, run: renewedRun } = await seedTaskAndRun({
       store,
-      taskKey: 'race_cancel_merge',
-      runKey: 'run_race_cancel_merge',
+      taskKey: 'race_renewed',
+      runKey: 'run_race_renewed',
       now: now - 200,
       runStatus: RunStatus.RUNNING,
       leaseOwner: 'worker-3',
       leaseExpiresAt: now - 5,
     });
 
-    const originalLoadRun = store.loadRun.bind(store);
-    const originalSaveRun = store.saveRun.bind(store);
-    let injectedCancelDuringSave = false;
+    const { task: cancelledTask, run: cancelledRun } = await seedTaskAndRun({
+      store,
+      taskKey: 'race_cancel_requested',
+      runKey: 'run_race_cancel_requested',
+      now: now - 200,
+      runStatus: RunStatus.RUNNING,
+      leaseOwner: 'worker-4',
+      leaseExpiresAt: now - 5,
+      runMetadata: {
+        approvalSessionKey: 'run_race_cancel_session',
+      },
+    });
 
-    vi.spyOn(store, 'loadRun').mockImplementation(async (id, ctx) => {
-      if (id === renewedRun.id) {
-        // Simulate worker renewing lease right between listRuns and loadRun.
-        await store.renewRunLease({
-          runId: renewedRun.id,
-          leaseOwner: 'worker-1',
-          leaseExpiresAt: now + 120,
-          now,
-        }, ctx);
-      } else if (id === completedRun.id) {
-        // Simulate worker completing run right between listRuns and loadRun.
-        const current = await originalLoadRun(id, ctx);
+    const savedApprovalSessions: Array<{ status: string }> = [];
+    (store as { saveRunApprovalSession?: (session: { status: string }) => Promise<string> }).saveRunApprovalSession =
+      async (session) => {
+        savedApprovalSessions.push({ status: session.status });
+        return 'https://pod.test/alice/.data/sessions.ttl#run_race_cancel_session';
+      };
+
+    const originalLoadTask = store.loadTask.bind(store);
+    const injected = new Set<string>();
+    vi.spyOn(store, 'loadTask').mockImplementation(async (taskId, ctx) => {
+      const loaded = await originalLoadTask(taskId, ctx);
+      if (injected.has(taskId)) {
+        return loaded;
+      }
+      injected.add(taskId);
+      if (taskId === completedTask.id) {
+        // Worker completes concurrently right after watchdog reads the task, before recoverStaleRun CAS.
+        const current = await store.loadRun(completedRun.id, ctx);
         current.status = RunStatus.COMPLETED;
         current.completedAt = now;
         current.leaseOwner = undefined;
         current.leaseExpiresAt = undefined;
-        await originalSaveRun(current, ctx);
+        await store.saveRun(current, ctx);
+      } else if (taskId === waitingTask.id) {
+        // Worker pauses for client tool approval right before recoverStaleRun CAS.
+        const current = await store.loadRun(waitingRun.id, ctx);
+        current.status = RunStatus.WAITING_INPUT;
+        current.leaseOwner = undefined;
+        current.leaseExpiresAt = undefined;
+        await store.saveRun(current, ctx);
+      } else if (taskId === renewedTask.id) {
+        // Worker renews lease right before recoverStaleRun CAS.
+        await store.renewRunLease({
+          runId: renewedRun.id,
+          leaseOwner: 'worker-3',
+          leaseExpiresAt: now + 120,
+          now,
+        }, ctx);
+      } else if (taskId === cancelledTask.id) {
+        // Concurrent cancelRun() sets cancelRequestedAt on the running Run right before recoverStaleRun CAS.
+        const current = await store.loadRun(cancelledRun.id, ctx);
+        current.cancelRequestedAt = now - 2;
+        await store.saveRun(current, ctx);
       }
-      return originalLoadRun(id, ctx);
+      return loaded;
     });
 
-    vi.spyOn(store, 'saveRun').mockImplementation(async (run, ctx) => {
-      if (run.id === cancelMergeRun.id && !injectedCancelDuringSave) {
-        injectedCancelDuringSave = true;
-        // Simulate concurrent cancellation committed right before watchdog's saveRun;
-        // RunStateMerge will force committed status to 'cancelled' instead of 'failed'.
-        const current = await originalLoadRun(cancelMergeRun.id, ctx);
-        current.cancelRequestedAt = now - 1;
-        current.status = RunStatus.CANCELLED;
-        current.completedAt = now - 1;
-        await originalSaveRun(current, ctx);
-      }
-      return originalSaveRun(run, ctx);
-    });
-
-    const onRunFinished = vi.fn();
+    const finishedEvents: RunFinishedEventData[] = [];
+    const cancelledRunIds: string[] = [];
     const watchdog = new StaleRunWatchdog({
       store,
-      onRunFinished,
+      onRunCancel: async (runId) => {
+        cancelledRunIds.push(runId);
+      },
+      onRunFinished: async (event) => {
+        finishedEvents.push(event);
+      },
     });
 
     const recovered = await watchdog.sweep(aliceContext, { now });
-    expect(recovered).toEqual([]);
-    expect(onRunFinished).not.toHaveBeenCalled();
 
-    expect((await originalLoadRun(renewedRun.id, aliceContext)).status).toBe(RunStatus.RUNNING);
-    expect((await originalLoadRun(renewedRun.id, aliceContext)).leaseExpiresAt).toBe(now + 120);
-    expect((await originalLoadRun(completedRun.id, aliceContext)).status).toBe(RunStatus.COMPLETED);
-    expect((await originalLoadRun(cancelMergeRun.id, aliceContext)).status).toBe(RunStatus.CANCELLED);
+    // Only the still-expired running run with concurrent cancelRequestedAt was recovered — atomically as CANCELLED!
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]).toMatchObject({
+      runId: cancelledRun.id,
+      taskId: cancelledTask.id,
+      status: RunStatus.CANCELLED,
+      reason: 'lease_expired',
+    });
+
+    // Completed, waiting_input, and renewed runs were NOT overwritten and emitted zero bogus events.
+    expect((await store.loadRun(completedRun.id, aliceContext)).status).toBe(RunStatus.COMPLETED);
+    expect((await originalLoadTask(completedTask.id, aliceContext)).status).toBe(TaskStatus.ACTIVE);
+
+    expect((await store.loadRun(waitingRun.id, aliceContext)).status).toBe(RunStatus.WAITING_INPUT);
+    expect((await originalLoadTask(waitingTask.id, aliceContext)).status).toBe(TaskStatus.ACTIVE);
+
+    const freshRenewed = await store.loadRun(renewedRun.id, aliceContext);
+    expect(freshRenewed.status).toBe(RunStatus.RUNNING);
+    expect(freshRenewed.leaseExpiresAt).toBe(now + 120);
+    expect((await originalLoadTask(renewedTask.id, aliceContext)).status).toBe(TaskStatus.ACTIVE);
+
+    // The concurrently-cancelled stale run completed ALL post-recovery actions cleanly.
+    const finalCancelledRun = await store.loadRun(cancelledRun.id, aliceContext);
+    expect(finalCancelledRun.status).toBe(RunStatus.CANCELLED);
+    expect(finalCancelledRun.leaseOwner).toBeUndefined();
+    expect(finalCancelledRun.leaseExpiresAt).toBeUndefined();
+    expect(finalCancelledRun.metadata?.watchdogRecovered).toBe(true);
+
+    const steps = await store.loadRunSteps(cancelledRun.id, aliceContext);
+    expect(steps.some((step) => step.type === RunStepType.CANCELLED && step.data?.watchdogRecovered === true)).toBe(true);
+    expect(savedApprovalSessions).toEqual([{ status: 'completed' }]);
+    expect((await originalLoadTask(cancelledTask.id, aliceContext)).status).toBe(TaskStatus.CANCELLED);
+    expect(cancelledRunIds).toEqual([cancelledRun.id]);
+    expect(finishedEvents).toHaveLength(1);
+    expect(finishedEvents[0]).toMatchObject({
+      runId: cancelledRun.id,
+      status: RunStatus.CANCELLED,
+    });
+  });
+
+  it('PodChatKitStore.recoverStaleRun enforces strong ETag If-Match CAS across concurrent completed, renewRunLease, and cancelRequestedAt races', async () => {
+    const pod = 'https://pod.test/alice/';
+    const runId = 'task/watchdog_pod/2026/12/05/runs.ttl#run_pod_1';
+    const iri = `${pod}.data/${runId}`;
+    const documentUrl = iri.split('#')[0];
+    const statusPredicate = Run.columns.status.options.predicate!;
+    const leaseOwnerPredicate = Run.columns.leaseOwner.options.predicate!;
+    const leaseExpiresAtPredicate = Run.columns.leaseExpiresAt.options.predicate!;
+    const cancelPredicate = Run.columns.cancelRequestedAt.options.predicate!;
+    const updatedPredicate = Run.columns.updatedAt.options.predicate!;
+    const createdPredicate = Run.columns.createdAt.options.predicate!;
+    const errorPredicate = Run.columns.error.options.predicate!;
+
+    const now = 1_765_010_000;
+    const expiredIso = new Date((now - 15) * 1000).toISOString();
+    const createdIso = new Date((now - 200) * 1000).toISOString();
+
+    const makeBaseRun = (): RunRecordData => ({
+      id: runId,
+      thread: `${pod}.data/task/watchdog_pod/index.ttl#thread`,
+      workspace: `${pod}work/`,
+      runner: 'pi:pi',
+      status: RunStatus.RUNNING,
+      leaseOwner: 'worker-pod',
+      leaseExpiresAt: now - 15,
+      heartbeatAt: now - 135,
+      createdAt: now - 200,
+      startedAt: now - 200,
+      updatedAt: now - 135,
+      metadata: { label: 'pod-test' },
+    });
+
+    const seedDoc = () => `
+<${iri}> a <${Run.config.type}>;
+  <${statusPredicate}> "running";
+  <${leaseOwnerPredicate}> "worker-pod";
+  <${leaseExpiresAtPredicate}> "${expiredIso}"^^<http://www.w3.org/2001/XMLSchema#dateTime>;
+  <${createdPredicate}> "${createdIso}"^^<http://www.w3.org/2001/XMLSchema#dateTime>;
+  <${updatedPredicate}> "${createdIso}"^^<http://www.w3.org/2001/XMLSchema#dateTime>;
+  <urn:untouched> "preserve-pod-field".
+<${documentUrl}#sibling> a <${Run.config.type}>; <${statusPredicate}> "queued".
+`;
+
+    const createDeferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    };
+
+    const createDocServer = (initial: string) => {
+      let body = initial;
+      let version = 1;
+      let conflicts = 0;
+      const reached = createDeferred();
+      const release = createDeferred();
+      const makeFetch = (pauseFirstRead = false): typeof fetch => {
+        let first = true;
+        return vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+          if (init?.method === 'PUT') {
+            if (new Headers(init.headers).get('if-match') !== `"${version}"`) {
+              conflicts += 1;
+              return new Response('', { status: 412 });
+            }
+            body = String(init.body);
+            version += 1;
+            return new Response(null, { status: 204 });
+          }
+          const snapshot = body;
+          const etag = `"${version}"`;
+          if (first && pauseFirstRead) {
+            first = false;
+            reached.resolve();
+            await release.promise;
+          }
+          return new Response(snapshot, { headers: { 'content-type': 'text/turtle', etag } });
+        }) as typeof fetch;
+      };
+      return {
+        makeFetch,
+        reached,
+        release,
+        values(subject: string, predicate: string) {
+          return new Parser({ baseIRI: documentUrl })
+            .parse(body)
+            .filter((quad) => quad.subject.value === subject && quad.predicate.value === predicate)
+            .map((quad) => quad.object.value);
+        },
+        get conflicts() {
+          return conflicts;
+        },
+      };
+    };
+
+    const makeClient = (authenticatedFetch: typeof fetch, existing: RunRecordData = makeBaseRun()) => {
+      const db = drizzle(
+        { fetch: authenticatedFetch, info: { webId: ALICE_WEB_ID, isLoggedIn: true } } as never,
+        { schema: { run: Run, session: sessionResource } },
+      );
+      vi.spyOn(db, 'findById').mockResolvedValue({
+        ...existing,
+        createdAt: new Date(existing.createdAt * 1000).toISOString(),
+        startedAt: existing.startedAt ? new Date(existing.startedAt * 1000).toISOString() : null,
+        updatedAt: new Date(existing.updatedAt * 1000).toISOString(),
+        leaseExpiresAt: existing.leaseExpiresAt ? new Date(existing.leaseExpiresAt * 1000).toISOString() : null,
+        heartbeatAt: existing.heartbeatAt ? new Date(existing.heartbeatAt * 1000).toISOString() : null,
+      } as never);
+      const context: StoreContext = {
+        userId: ALICE_WEB_ID,
+        auth: { type: 'solid', webId: ALICE_WEB_ID },
+        _cachedDb: db,
+        _cachedFetch: authenticatedFetch,
+        _cachedPodBaseUrl: pod,
+      };
+      return { store: new PodChatKitStore({}), context };
+    };
+
+    // 1. Concurrent completion wins before watchdog PUT -> 412 retry returns undefined and preserves 'completed'.
+    {
+      const server = createDocServer(seedDoc());
+      const watchdogClient = makeClient(server.makeFetch(true));
+      const workerClient = makeClient(server.makeFetch());
+      const pending = watchdogClient.store.recoverStaleRun({
+        runId,
+        now,
+        fallbackStaleTimeoutSeconds: 600,
+        errorMessage: WATCHDOG_LEASE_EXPIRED_ERROR,
+      }, watchdogClient.context);
+      await server.reached.promise;
+      await workerClient.store.saveRun({
+        ...makeBaseRun(),
+        status: RunStatus.COMPLETED,
+        completedAt: now,
+        leaseOwner: undefined,
+        leaseExpiresAt: undefined,
+      }, workerClient.context);
+      server.release.resolve();
+      expect(await pending).toBeUndefined();
+      expect(server.conflicts).toBe(1);
+      expect(server.values(iri, statusPredicate)).toEqual(['completed']);
+    }
+
+    // 2. Concurrent renewRunLease wins before watchdog PUT -> 412 retry returns undefined and preserves renewed lease.
+    {
+      const server = createDocServer(seedDoc());
+      const watchdogClient = makeClient(server.makeFetch(true));
+      const workerClient = makeClient(server.makeFetch());
+      const pending = watchdogClient.store.recoverStaleRun({
+        runId,
+        now,
+        fallbackStaleTimeoutSeconds: 600,
+        errorMessage: WATCHDOG_LEASE_EXPIRED_ERROR,
+      }, watchdogClient.context);
+      await server.reached.promise;
+      const renewed = await workerClient.store.renewRunLease({
+        runId,
+        leaseOwner: 'worker-pod',
+        leaseExpiresAt: now + 120,
+        now,
+      }, workerClient.context);
+      expect(renewed?.leaseExpiresAt).toBe(now + 120);
+      server.release.resolve();
+      expect(await pending).toBeUndefined();
+      expect(server.conflicts).toBe(1);
+      expect(server.values(iri, statusPredicate)).toEqual(['running']);
+      expect(server.values(iri, leaseExpiresAtPredicate)).toEqual([new Date((now + 120) * 1000).toISOString()]);
+    }
+
+    // 3. Concurrent cancelRequestedAt on running Run wins ETag before watchdog PUT -> 412 retry transitions atomically to CANCELLED.
+    {
+      const server = createDocServer(seedDoc());
+      const watchdogClient = makeClient(server.makeFetch(true));
+      const cancellerClient = makeClient(server.makeFetch());
+      const pending = watchdogClient.store.recoverStaleRun({
+        runId,
+        now,
+        fallbackStaleTimeoutSeconds: 600,
+        errorMessage: WATCHDOG_LEASE_EXPIRED_ERROR,
+      }, watchdogClient.context);
+      await server.reached.promise;
+      await cancellerClient.store.saveRun({
+        ...makeBaseRun(),
+        status: RunStatus.RUNNING,
+        cancelRequestedAt: now - 1,
+      }, cancellerClient.context);
+      expect(server.values(iri, statusPredicate)).toEqual(['running']);
+      server.release.resolve();
+      const recovered = await pending;
+      expect(recovered).toMatchObject({
+        id: runId,
+        status: RunStatus.CANCELLED,
+        cancelRequestedAt: now - 1,
+      });
+      expect(recovered?.leaseOwner).toBeUndefined();
+      expect(recovered?.leaseExpiresAt).toBeUndefined();
+      expect(recovered?.metadata?.watchdogRecovered).toBe(true);
+      expect(server.conflicts).toBe(1);
+      expect(server.values(iri, statusPredicate)).toEqual(['cancelled']);
+      expect(server.values(iri, cancelPredicate)).toEqual([new Date((now - 1) * 1000).toISOString()]);
+      expect(server.values(iri, errorPredicate)).toEqual([]);
+      expect(server.values(iri, leaseOwnerPredicate)).toEqual([]);
+      expect(server.values(iri, 'urn:untouched')).toEqual(['preserve-pod-field']);
+      expect(server.values(`${documentUrl}#sibling`, statusPredicate)).toEqual(['queued']);
+    }
+
+    // 4. Clean stale recovery on PodChatKitStore transitions to FAILED and clears lease.
+    {
+      const server = createDocServer(seedDoc());
+      const watchdogClient = makeClient(server.makeFetch());
+      const recovered = await watchdogClient.store.recoverStaleRun({
+        runId,
+        now,
+        fallbackStaleTimeoutSeconds: 600,
+        errorMessage: WATCHDOG_LEASE_EXPIRED_ERROR,
+      }, watchdogClient.context);
+      expect(recovered).toMatchObject({
+        id: runId,
+        status: RunStatus.FAILED,
+        error: WATCHDOG_LEASE_EXPIRED_ERROR,
+      });
+      expect(recovered?.metadata?.watchdogRecovered).toBe(true);
+      expect(server.values(iri, statusPredicate)).toEqual(['failed']);
+      expect(server.values(iri, errorPredicate)).toEqual([WATCHDOG_LEASE_EXPIRED_ERROR]);
+      expect(server.values(iri, leaseOwnerPredicate)).toEqual([]);
+      expect(server.values(iri, leaseExpiresAtPredicate)).toEqual([]);
+    }
+  });
+
+  it('does not loop when a SuperAgent self-run expires and recovers legitimate tasks whose assignedTo differs from owner WebID', async () => {
+    const store = new InMemoryStore<StoreContext>();
+    const now = 1_765_003_500;
+    const parentTaskId = generateTaskResourceId({ key: 'parent_sa_self', createdAt: now - 400 });
+
+    const { task: superAgentTask, run: superAgentRun } = await seedTaskAndRun({
+      store,
+      taskKey: 'sa_self_review',
+      runKey: 'run_sa_self_review',
+      now: now - 200,
+      runStatus: RunStatus.RUNNING,
+      leaseOwner: 'crashed-superagent',
+      leaseExpiresAt: now - 10,
+      taskMetadata: {
+        agentId: 'superagent',
+        agentRole: 'superagent',
+        parentTaskId,
+      },
+      runMetadata: {
+        agentId: 'superagent',
+        agentRole: 'superagent',
+        parentTaskId,
+      },
+    });
+
+    const { task: assignedWorkerTask, run: assignedWorkerRun } = await seedTaskAndRun({
+      store,
+      taskKey: 'assigned_worker',
+      runKey: 'run_assigned_worker',
+      now: now - 200,
+      runStatus: RunStatus.RUNNING,
+      leaseOwner: 'crashed-worker',
+      leaseExpiresAt: now - 10,
+    });
+    // Legitimate agent URI in assignedTo differs from owner WebID; authBinding.webId matches owner.
+    assignedWorkerTask.assignedTo = 'http://pod.example/alice/agents/worker#me';
+    await store.saveTask(assignedWorkerTask, aliceContext);
+
+    const wakeTaskService = new TaskService({ store, executeRuns: false });
+    const superAgentHost = new SuperAgentHost({
+      store,
+      taskService: wakeTaskService,
+      wakeInBackground: false,
+    });
+
+    const outcomes: Array<Awaited<ReturnType<SuperAgentHost['handleRunFinished']>>> = [];
+    const watchdog = new StaleRunWatchdog({
+      store,
+      onRunFinished: async (event, ctx) => {
+        outcomes.push(await superAgentHost.handleRunFinished(event, ctx));
+      },
+    });
+
+    const recovered = await watchdog.sweep(aliceContext, { now });
+    expect(recovered.map((item) => item.runId).sort()).toEqual([superAgentRun.id, assignedWorkerRun.id].sort());
+
+    // SuperAgent self-run failure did NOT loop (no review task spawned, no worker Evidence written).
+    expect((await store.loadRun(superAgentRun.id, aliceContext)).status).toBe(RunStatus.FAILED);
+    expect((await store.loadTask(superAgentTask.id, aliceContext)).status).toBe(TaskStatus.FAILED);
+    expect(outcomes.every((outcome) => outcome.woken === false)).toBe(true);
+    expect(await store.listEvidence(aliceContext)).toEqual([]);
+    expect((await store.listTasks({}, aliceContext)).map((t) => t.id).sort()).toEqual(
+      [superAgentTask.id, assignedWorkerTask.id].sort(),
+    );
+
+    // Legitimate worker task with agent assignedTo URI was NOT skipped.
+    expect((await store.loadRun(assignedWorkerRun.id, aliceContext)).status).toBe(RunStatus.FAILED);
+    expect((await store.loadTask(assignedWorkerTask.id, aliceContext)).status).toBe(TaskStatus.FAILED);
   });
 
   it('enforces owner/tenant isolation and skips Runs whose task/run binding belongs to another WebID', async () => {

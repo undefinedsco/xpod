@@ -88,6 +88,47 @@ export interface RunStore<TContext> {
     leaseExpiresAt: number;
     now: number;
   }, context: TContext): Promise<RunRecordData | undefined>;
+  recoverStaleRun?(input: {
+    runId: string;
+    now: number;
+    fallbackStaleTimeoutSeconds: number;
+    errorMessage: string;
+  }, context: TContext): Promise<RunRecordData | undefined>;
+}
+
+export type StaleRunReason = 'lease_expired' | 'unleased_timeout';
+
+export type RunStalenessCandidate = Pick<
+  RunRecordData,
+  'status' | 'leaseExpiresAt' | 'heartbeatAt' | 'updatedAt' | 'startedAt' | 'createdAt'
+>;
+
+export function getRunStaleReason(
+  run: RunStalenessCandidate,
+  now: number,
+  fallbackStaleTimeoutSeconds: number,
+): StaleRunReason | undefined {
+  if (run.status !== 'running') {
+    return undefined;
+  }
+  if (typeof run.leaseExpiresAt === 'number' && Number.isFinite(run.leaseExpiresAt)) {
+    return run.leaseExpiresAt <= now ? 'lease_expired' : undefined;
+  }
+  const lastActivity = Math.max(
+    run.heartbeatAt ?? 0,
+    run.updatedAt ?? 0,
+    run.startedAt ?? 0,
+    run.createdAt ?? 0,
+  );
+  return lastActivity + fallbackStaleTimeoutSeconds <= now ? 'unleased_timeout' : undefined;
+}
+
+export function isRunStaleAt(
+  run: RunStalenessCandidate,
+  now: number,
+  fallbackStaleTimeoutSeconds: number,
+): boolean {
+  return getRunStaleReason(run, now, fallbackStaleTimeoutSeconds) !== undefined;
 }
 
 export function isClaimableRunStatus(status: RunRecordData['status']): boolean {

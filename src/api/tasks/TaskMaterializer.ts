@@ -119,7 +119,10 @@ export class TaskMaterializer<TContext = StoreContext> {
       ?? ((agentId, ctx) => resolvePodAgentProfileForRun(agentId, ctx as StoreContext | undefined));
     this.onRunFinished = options.onRunFinished;
     this.leaseOwner = options.leaseOwner?.trim() || `task-materializer-${process.pid}-${generateId('lease')}`;
-    this.leaseDurationSeconds = options.leaseDurationSeconds ?? DEFAULT_LEASE_DURATION_SECONDS;
+    this.leaseDurationSeconds = Math.max(
+      1,
+      Math.floor(options.leaseDurationSeconds ?? DEFAULT_LEASE_DURATION_SECONDS),
+    );
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   }
 

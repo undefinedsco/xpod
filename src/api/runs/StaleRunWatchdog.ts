@@ -9,15 +9,17 @@ import { buildRunFinishedEvent } from './RunFinishedEvent';
 import { RunStatus, XpodRunStepType as RunStepType } from './schema';
 import {
   generateRunStepResourceId,
+  getRunStaleReason,
   type RunRecordData,
   type RunStore,
+  type StaleRunReason,
 } from './store';
 
 export const DEFAULT_FALLBACK_STALE_TIMEOUT_SECONDS = 600;
 export const DEFAULT_MAX_RECOVERIES_PER_SWEEP = 50;
 export const WATCHDOG_LEASE_EXPIRED_ERROR = 'Run lease expired (stale run recovered by watchdog)';
 
-export type StaleRunReason = 'lease_expired' | 'unleased_timeout';
+export type { StaleRunReason };
 
 export interface StaleRunRecoveryResult {
   runId: string;
@@ -50,8 +52,9 @@ export interface StaleRunWatchdogOptions<TContext = StoreContext> {
 
 /**
  * Zero-LLM watchdog that detects crashed/hung Runs stuck in `running`,
- * transitions them safely to a terminal state (`failed` or `cancelled`),
- * syncs `ONCE` tasks, and emits `xpod/run.finished` so SuperAgent can recover.
+ * transitions them atomically via `recoverStaleRun` CAS to a terminal state
+ * (`failed` or `cancelled`), syncs `ONCE` tasks, and emits `xpod/run.finished`
+ * so SuperAgent can recover.
  *
  * All Run timestamps (`leaseExpiresAt`, `heartbeatAt`, `updatedAt`, `startedAt`,
  * `createdAt`, `completedAt`) and `now` are Unix seconds (`nowTimestamp()`).
@@ -100,99 +103,142 @@ export class StaleRunWatchdog<TContext = StoreContext> {
         break;
       }
 
-      if (!this.checkStaleness(candidate, now)) {
+      const candidateStaleReason = getRunStaleReason(candidate, now, this.fallbackStaleTimeoutSeconds);
+      if (!candidateStaleReason) {
         continue;
       }
 
-      let fresh: RunRecordData;
-      try {
-        fresh = await this.store.loadRun(candidate.id, context);
-      } catch (loadError) {
-        this.logger.warn(`Skipping stale run ${candidate.id} because fresh reload failed: ${String(loadError)}`);
-        continue;
-      }
-
-      const staleReason = this.checkStaleness(fresh, now);
-      if (!staleReason) {
-        continue;
-      }
-
+      // Check owner scope BEFORE attempting any CAS write so out-of-scope runs are never modified.
       let task: TaskRecordData | undefined;
-      if (fresh.task && this.store.loadTask) {
+      if (candidate.task && this.store.loadTask) {
         try {
-          task = await this.store.loadTask(fresh.task, context);
+          task = await this.store.loadTask(candidate.task, context);
         } catch {
           task = undefined;
         }
       }
 
-      if (!this.isWithinOwnerScope(fresh, task, context)) {
-        this.logger.warn(`Skipping stale run ${fresh.id}: run/task owner does not match sweep context`);
+      if (!this.isWithinOwnerScope(candidate, task, context)) {
+        this.logger.warn(`Skipping stale run ${candidate.id}: run/task owner does not match sweep context`);
         continue;
       }
 
-      const terminalStatus: typeof RunStatus.FAILED | typeof RunStatus.CANCELLED =
-        fresh.cancelRequestedAt !== undefined ? RunStatus.CANCELLED : RunStatus.FAILED;
-      const errorMessage = WATCHDOG_LEASE_EXPIRED_ERROR;
+      let recovered: RunRecordData | undefined;
+      let staleReason: StaleRunReason = candidateStaleReason;
 
-      fresh.status = terminalStatus;
-      fresh.completedAt = now;
-      fresh.updatedAt = now;
-      fresh.leaseOwner = undefined;
-      fresh.leaseExpiresAt = undefined;
-      fresh.error = terminalStatus === RunStatus.FAILED ? errorMessage : fresh.error;
-      fresh.metadata = {
-        ...(fresh.metadata ?? {}),
-        watchdogRecovered: true,
-        watchdogRecoveredAt: now,
-      };
+      if (this.store.recoverStaleRun) {
+        try {
+          recovered = await this.store.recoverStaleRun({
+            runId: candidate.id,
+            now,
+            fallbackStaleTimeoutSeconds: this.fallbackStaleTimeoutSeconds,
+            errorMessage: WATCHDOG_LEASE_EXPIRED_ERROR,
+          }, context);
+        } catch (recoverError) {
+          this.logger.error(`Failed to recover stale run ${candidate.id}: ${String(recoverError)}`);
+          continue;
+        }
+        if (!recovered) {
+          continue;
+        }
+      } else {
+        // Fallback for minimal custom RunStore implementations that do not expose recoverStaleRun.
+        let fresh: RunRecordData;
+        try {
+          fresh = await this.store.loadRun(candidate.id, context);
+        } catch (loadError) {
+          this.logger.warn(`Skipping stale run ${candidate.id} because fresh reload failed: ${String(loadError)}`);
+          continue;
+        }
 
-      try {
-        await this.store.saveRun(fresh, context);
-      } catch (saveError) {
-        this.logger.error(`Failed to persist watchdog recovery for run ${fresh.id}: ${String(saveError)}`);
-        continue;
+        const freshReason = getRunStaleReason(fresh, now, this.fallbackStaleTimeoutSeconds);
+        if (!freshReason) {
+          continue;
+        }
+        staleReason = freshReason;
+
+        if (!task && fresh.task && this.store.loadTask) {
+          try {
+            task = await this.store.loadTask(fresh.task, context);
+          } catch {
+            task = undefined;
+          }
+        }
+        if (!this.isWithinOwnerScope(fresh, task, context)) {
+          this.logger.warn(`Skipping stale run ${fresh.id}: run/task owner does not match sweep context`);
+          continue;
+        }
+
+        const proposedStatus: typeof RunStatus.FAILED | typeof RunStatus.CANCELLED =
+          fresh.cancelRequestedAt !== undefined ? RunStatus.CANCELLED : RunStatus.FAILED;
+        fresh.status = proposedStatus;
+        fresh.completedAt = now;
+        fresh.updatedAt = now;
+        fresh.leaseOwner = undefined;
+        fresh.leaseExpiresAt = undefined;
+        fresh.error = proposedStatus === RunStatus.FAILED ? WATCHDOG_LEASE_EXPIRED_ERROR : fresh.error;
+        fresh.metadata = {
+          ...(fresh.metadata ?? {}),
+          watchdogRecovered: true,
+          watchdogRecoveredAt: now,
+        };
+
+        try {
+          await this.store.saveRun(fresh, context);
+        } catch (saveError) {
+          this.logger.error(`Failed to persist watchdog recovery for run ${fresh.id}: ${String(saveError)}`);
+          continue;
+        }
+
+        if (fresh.status !== RunStatus.FAILED && fresh.status !== RunStatus.CANCELLED) {
+          continue;
+        }
+        recovered = fresh;
       }
 
-      // Post-save RunStateMerge protection: if a concurrent writer settled the Run
-      // into a different status, skip side-effects and do not emit a conflicting event.
-      if (fresh.status !== terminalStatus) {
-        this.logger.info(
-          `Skipping watchdog side-effects for run ${fresh.id}: committed status is ${fresh.status} (expected ${terminalStatus})`,
-        );
+      if (recovered.status !== RunStatus.FAILED && recovered.status !== RunStatus.CANCELLED) {
         continue;
       }
+      const terminalStatus: typeof RunStatus.FAILED | typeof RunStatus.CANCELLED = recovered.status;
 
       try {
         await this.store.appendRunStep({
           id: generateRunStepResourceId({
             key: generateId('run-step'),
-            runId: fresh.id,
+            runId: recovered.id,
             createdAt: now,
           }),
-          runId: fresh.id,
-          run: fresh.id,
+          runId: recovered.id,
+          run: recovered.id,
           type: terminalStatus === RunStatus.CANCELLED ? RunStepType.CANCELLED : RunStepType.FAILED,
-          message: fresh.error ?? `Run ${fresh.status} (recovered by watchdog)`,
+          message: recovered.error ?? `Run ${terminalStatus} (recovered by watchdog)`,
           data: {
-            status: fresh.status,
+            status: terminalStatus,
             watchdogRecovered: true,
           },
           createdAt: now,
         }, context);
       } catch (stepError) {
-        this.logger.warn(`Failed to append watchdog audit RunStep for run ${fresh.id}: ${String(stepError)}`);
+        this.logger.warn(`Failed to append watchdog audit RunStep for run ${recovered.id}: ${String(stepError)}`);
       }
 
       try {
         await updateRunApprovalSession(
           this.store,
-          fresh,
+          recovered,
           terminalStatus === RunStatus.FAILED ? 'error' : 'completed',
           context,
         );
       } catch (approvalError) {
-        this.logger.warn(`Failed to update approval session for recovered run ${fresh.id}: ${String(approvalError)}`);
+        this.logger.warn(`Failed to update approval session for recovered run ${recovered.id}: ${String(approvalError)}`);
+      }
+
+      if (recovered.task && this.store.loadTask) {
+        try {
+          task = await this.store.loadTask(recovered.task, context);
+        } catch {
+          // Keep previously loaded task snapshot if refresh fails.
+        }
       }
 
       if (
@@ -213,61 +259,45 @@ export class StaleRunWatchdog<TContext = StoreContext> {
           await this.store.saveTask(updatedTask, context);
           task = updatedTask;
         } catch (taskError) {
-          this.logger.warn(`Failed to sync ONCE task ${task.id} for recovered run ${fresh.id}: ${String(taskError)}`);
+          this.logger.warn(`Failed to sync ONCE task ${task.id} for recovered run ${recovered.id}: ${String(taskError)}`);
         }
       }
 
       if (this.onRunCancel) {
         try {
-          await this.onRunCancel(fresh.id);
+          await this.onRunCancel(recovered.id);
         } catch (cancelError) {
-          this.logger.warn(`Failed to emit cancel signal for recovered run ${fresh.id}: ${String(cancelError)}`);
+          this.logger.warn(`Failed to emit cancel signal for recovered run ${recovered.id}: ${String(cancelError)}`);
         }
       }
 
       if (this.onRunFinished) {
         const finishedEvent = buildRunFinishedEvent({
-          run: fresh,
+          run: recovered,
           status: terminalStatus,
-          error: fresh.error,
+          error: recovered.error,
           taskMetadata: task?.metadata,
           context: context as StoreContext,
         });
         try {
           await this.onRunFinished(finishedEvent, context);
         } catch (notifyError) {
-          this.logger.error(`Failed to emit run.finished for recovered run ${fresh.id}: ${String(notifyError)}`);
+          this.logger.error(`Failed to emit run.finished for recovered run ${recovered.id}: ${String(notifyError)}`);
         }
       }
 
       recoveries.push({
-        runId: fresh.id,
-        ...(fresh.task ? { taskId: fresh.task } : {}),
+        runId: recovered.id,
+        ...(recovered.task ? { taskId: recovered.task } : {}),
         previousStatus: RunStatus.RUNNING,
         status: terminalStatus,
         reason: staleReason,
         recoveredAt: now,
-        ...(fresh.error ? { error: fresh.error } : {}),
+        ...(recovered.error ? { error: recovered.error } : {}),
       });
     }
 
     return recoveries;
-  }
-
-  private checkStaleness(run: RunRecordData, now: number): StaleRunReason | undefined {
-    if (run.status !== RunStatus.RUNNING) {
-      return undefined;
-    }
-    if (typeof run.leaseExpiresAt === 'number' && Number.isFinite(run.leaseExpiresAt)) {
-      return run.leaseExpiresAt <= now ? 'lease_expired' : undefined;
-    }
-    const lastActivity = Math.max(
-      run.heartbeatAt ?? 0,
-      run.updatedAt ?? 0,
-      run.startedAt ?? 0,
-      run.createdAt ?? 0,
-    );
-    return lastActivity + this.fallbackStaleTimeoutSeconds <= now ? 'unleased_timeout' : undefined;
   }
 
   private isWithinOwnerScope(

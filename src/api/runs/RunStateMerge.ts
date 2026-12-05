@@ -1,6 +1,9 @@
 import type { RunRecordData } from './store';
 
-export type PersistedRunState = Pick<RunRecordData, 'status' | 'cancelRequestedAt' | 'completedAt' | 'updatedAt' | 'leaseOwner' | 'leaseExpiresAt'>;
+export type PersistedRunState = Pick<
+  RunRecordData,
+  'status' | 'cancelRequestedAt' | 'completedAt' | 'updatedAt' | 'leaseOwner' | 'leaseExpiresAt'
+> & Partial<Pick<RunRecordData, 'heartbeatAt' | 'startedAt' | 'createdAt' | 'error'>>;
 
 /** Cancellation is monotonic across independent, stale API/runner writers. */
 export function mergeRunCancellation(proposed: RunRecordData, current?: PersistedRunState): RunRecordData {

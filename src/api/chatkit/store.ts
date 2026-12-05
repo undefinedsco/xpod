@@ -28,6 +28,7 @@ import {
   buildRunStepResourceId,
   canClaimRun,
   isRunResourceId,
+  isRunStaleAt,
   type RunListOptions,
   type RunRecordData,
   type RunStepRecordData,
@@ -587,6 +588,41 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
     };
     this.runs.set(key, renewed);
     return { ...renewed };
+  }
+
+  async recoverStaleRun(input: {
+    runId: string;
+    now: number;
+    fallbackStaleTimeoutSeconds: number;
+    errorMessage: string;
+  }, context: TContext): Promise<RunRecordData | undefined> {
+    const key = this.getRunKey(input.runId, context);
+    const current = this.runs.get(key);
+    if (!current || current.status !== RunStatus.RUNNING) {
+      return undefined;
+    }
+    if (!isRunStaleAt(current, input.now, input.fallbackStaleTimeoutSeconds)) {
+      return undefined;
+    }
+    const terminalStatus = current.cancelRequestedAt !== undefined
+      ? RunStatus.CANCELLED
+      : RunStatus.FAILED;
+    const recovered: RunRecordData = {
+      ...current,
+      status: terminalStatus,
+      completedAt: input.now,
+      updatedAt: input.now,
+      leaseOwner: undefined,
+      leaseExpiresAt: undefined,
+      error: terminalStatus === RunStatus.FAILED ? input.errorMessage : current.error,
+      metadata: {
+        ...(current.metadata ?? {}),
+        watchdogRecovered: true,
+        watchdogRecoveredAt: input.now,
+      },
+    };
+    this.runs.set(key, recovered);
+    return { ...recovered };
   }
 
   async saveTask(task: TaskRecordData, context: TContext): Promise<void> {

@@ -74,6 +74,7 @@ import {
   extractResourceLocalId,
   isBaseRelativeResourceId,
   isRunResourceId,
+  isRunStaleAt,
   resolveDataResource as expandDataResource,
   type RunListOptions,
   type RunRecordData,
@@ -2039,30 +2040,64 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     Object.assign(run, merged);
   }
 
-  private async updateRunDocument(run: RunRecordData, context: StoreContext,
-    guard?: (current: PersistedRunState) => boolean): Promise<RunRecordData | undefined> {
+  private async updateRunDocument(
+    run: RunRecordData,
+    context: StoreContext,
+    guard?: (current: PersistedRunState) => boolean,
+    prepare?: (base: RunRecordData, current: PersistedRunState) => RunRecordData,
+  ): Promise<RunRecordData | undefined> {
     const db = await this.getDb(context);
     const iri = this.resolveDataResource(run.id, context);
     return updateConditionalResource<RunRecordData | undefined>({
       iri, fetch: this.runDocumentFetch(context), columns: Run.columns,
       serialize: values => db.insert(Run).values({ id: run.id, ...values }).toSPARQL().query,
       update: quads => {
-        const scalar = (field: 'status' | 'cancelRequestedAt' | 'completedAt' | 'updatedAt' | 'leaseOwner' | 'leaseExpiresAt') =>
-          resourceLiteral(quads, iri, Run.columns[field].options.predicate!);
+        const scalar = (
+          field:
+            | 'status'
+            | 'cancelRequestedAt'
+            | 'completedAt'
+            | 'updatedAt'
+            | 'leaseOwner'
+            | 'leaseExpiresAt'
+            | 'heartbeatAt'
+            | 'startedAt'
+            | 'createdAt'
+            | 'error',
+        ) => resourceLiteral(quads, iri, Run.columns[field].options.predicate!);
         const status = scalar('status');
         if (!status || !Object.values(RunStatus).includes(status as RunRecordData['status'])) throw new Error('Run has invalid persisted status');
-        const timestamp = (field: 'cancelRequestedAt' | 'completedAt' | 'updatedAt' | 'leaseExpiresAt') => {
+        const timestamp = (
+          field:
+            | 'cancelRequestedAt'
+            | 'completedAt'
+            | 'updatedAt'
+            | 'leaseExpiresAt'
+            | 'heartbeatAt'
+            | 'startedAt'
+            | 'createdAt',
+        ) => {
           const value = scalar(field);
           if (value === undefined) return undefined;
           const parsed = Date.parse(value) / 1000;
           if (!Number.isFinite(parsed)) throw new Error('Run has invalid persisted timestamp');
           return parsed;
         };
-        const current: PersistedRunState = { status: status as RunRecordData['status'],
-          cancelRequestedAt: timestamp('cancelRequestedAt'), completedAt: timestamp('completedAt'),
-          updatedAt: timestamp('updatedAt') ?? run.updatedAt, leaseOwner: scalar('leaseOwner'), leaseExpiresAt: timestamp('leaseExpiresAt') };
+        const current: PersistedRunState = {
+          status: status as RunRecordData['status'],
+          cancelRequestedAt: timestamp('cancelRequestedAt'),
+          completedAt: timestamp('completedAt'),
+          updatedAt: timestamp('updatedAt') ?? run.updatedAt,
+          leaseOwner: scalar('leaseOwner'),
+          leaseExpiresAt: timestamp('leaseExpiresAt'),
+          heartbeatAt: timestamp('heartbeatAt'),
+          startedAt: timestamp('startedAt'),
+          createdAt: timestamp('createdAt') ?? run.createdAt,
+          error: scalar('error'),
+        };
         if (guard && !guard(current)) return { result: undefined };
-        const result = mergeRunCancellation(run, current);
+        const proposed = prepare ? prepare(run, current) : run;
+        const result = mergeRunCancellation(proposed, current);
         return { result, values: this.runValues(result) };
       },
     });
@@ -2215,6 +2250,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     leaseExpiresAt: number;
     now: number;
   }, context: StoreContext): Promise<RunRecordData | undefined> {
+    const db = await this.getDb(context);
     const run = await this.loadRun(input.runId, context);
     if (
       run.status !== RunStatus.RUNNING
@@ -2226,11 +2262,68 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     run.heartbeatAt = input.now;
     run.leaseExpiresAt = input.leaseExpiresAt;
     run.updatedAt = input.now;
-    return this.updateRunDocument(run, context, current => (
+    const updated = await this.updateRunDocument(run, context, current => (
       current.status === RunStatus.RUNNING
       && current.cancelRequestedAt === undefined
       && current.leaseOwner === input.leaseOwner
     ));
+    if (updated) {
+      await this.invalidateInlineCache(db);
+    }
+    return updated;
+  }
+
+  async recoverStaleRun(input: {
+    runId: string;
+    now: number;
+    fallbackStaleTimeoutSeconds: number;
+    errorMessage: string;
+  }, context: StoreContext): Promise<RunRecordData | undefined> {
+    const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
+    const run = await this.loadRun(input.runId, context);
+    const updated = await this.updateRunDocument(
+      run,
+      context,
+      (current) => (
+        current.status === RunStatus.RUNNING
+        && isRunStaleAt({
+          status: current.status,
+          leaseExpiresAt: current.leaseExpiresAt,
+          heartbeatAt: current.heartbeatAt,
+          updatedAt: current.updatedAt,
+          startedAt: current.startedAt,
+          createdAt: current.createdAt ?? run.createdAt,
+        }, input.now, input.fallbackStaleTimeoutSeconds)
+      ),
+      (base, current) => {
+        const terminalStatus = current.cancelRequestedAt !== undefined
+          ? RunStatus.CANCELLED
+          : RunStatus.FAILED;
+        return {
+          ...base,
+          status: terminalStatus,
+          cancelRequestedAt: current.cancelRequestedAt,
+          completedAt: input.now,
+          updatedAt: input.now,
+          heartbeatAt: current.heartbeatAt ?? base.heartbeatAt,
+          startedAt: current.startedAt ?? base.startedAt,
+          createdAt: current.createdAt ?? base.createdAt,
+          leaseOwner: undefined,
+          leaseExpiresAt: undefined,
+          error: terminalStatus === RunStatus.FAILED ? input.errorMessage : current.error,
+          metadata: {
+            ...(base.metadata ?? {}),
+            watchdogRecovered: true,
+            watchdogRecoveredAt: input.now,
+          },
+        };
+      },
+    );
+    if (updated) {
+      await this.invalidateInlineCache(db);
+    }
+    return updated;
   }
 
   async claimClientToolContinuation(
