@@ -188,7 +188,9 @@ describe('PodChatKitStore Task/Run inline metadata cache invalidation (F-13)', (
     expect(harness.invalidateHttpCache).toHaveBeenCalled();
   });
 
-  it('invalidates Comunica HTTP cache before listRuns without adding per-token overhead to loadRun', async () => {
+  // loadRun is the proxy's authoritative actor-state read: a stale inline status would let a
+  // cancelled or finished Run's token keep acting, so it pays the invalidation like listRuns.
+  it('invalidates Comunica HTTP cache before loadRun and listRuns', async () => {
     const store = new PodChatKitStore({});
     const harness = createFakeTaskDb();
     const ctx = contextWithDb(harness.db);
@@ -207,10 +209,10 @@ describe('PodChatKitStore Task/Run inline metadata cache invalidation (F-13)', (
 
     const loaded = await store.loadRun('task/t1/2026/12/03/runs.ttl#run_1', ctx);
     expect(loaded.status).toBe(RunStatus.COMPLETED);
-    expect(harness.invalidateHttpCache).toHaveBeenCalledTimes(0);
+    expect(harness.invalidateHttpCache).toHaveBeenCalledTimes(1);
 
     const listed = await store.listRuns({ task: 'index.ttl#task_1' }, ctx);
     expect(listed).toHaveLength(1);
-    expect(harness.invalidateHttpCache).toHaveBeenCalledTimes(1);
+    expect(harness.invalidateHttpCache).toHaveBeenCalledTimes(2);
   });
 });

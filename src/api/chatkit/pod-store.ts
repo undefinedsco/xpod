@@ -2815,6 +2815,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
 
   async loadRun(id: string, context: StoreContext): Promise<RunRecordData> {
     const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
     const record = await db.findById(Run, id) as RunRecord | null;
     if (!record) {
       throw new Error(`Run not found: ${id}`);
