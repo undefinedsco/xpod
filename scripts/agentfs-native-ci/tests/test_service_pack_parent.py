@@ -95,4 +95,22 @@ class ParentContract(unittest.TestCase):
   for value in (None,False,''):
    self.assertFalse(parent.closed_receipt(dict(receipt,cleanupErrors=value)))
 
+ def test_build_failure_reports_only_safe_status_and_closed_compiler_codes(self):
+  receipt=dict(exit=2,signal=None,resourceStop='secret from resource stop',
+               supervisorError='secret from supervisor',cleanupErrors=['secret from cleanup'],
+               actualWait=True,ownedGroupAbsentAfterWait=True,rawClosedBeforeHash=True)
+  raw='src/private-path.ts(1,1): error TS2307: secret compiler message\nerror TS2307: duplicate\nerror TS2322: secret value'
+  summary=parent.build_failure('build-ts',receipt,raw)
+  self.assertIn('exit=2',summary)
+  self.assertIn('resourceStop=other',summary)
+  self.assertIn('supervisorError=true',summary)
+  self.assertIn('typescript=TS2307,TS2322',summary)
+  self.assertNotIn('secret',summary)
+  self.assertNotIn('private-path',summary)
+  summary=parent.build_failure('build-ts',dict(receipt,rawClosedBeforeHash=False,exit=None,
+                                               signal=15,resourceStop='free-space floor'),raw)
+  self.assertIn('signal=15; resourceStop=free-space floor',summary)
+  self.assertIn('rawClosedBeforeHash=false',summary)
+  self.assertNotIn('TS2307',summary)
+
 if __name__=='__main__':unittest.main()
