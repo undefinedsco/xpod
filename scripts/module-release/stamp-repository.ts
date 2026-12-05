@@ -4,9 +4,13 @@
  *
  * npm refuses a provenance publish whose `repository.url` does not name the signing
  * repository. The repository is written into the packed `package.json` here instead of
- * the source manifests, which the existing producer recipes bind byte for byte. Only
- * that field changes; every other file keeps its bytes and mode. The stamped tarball
- * is what the package check, install check and publish then use.
+ * the source manifests, which the existing producer recipes bind byte for byte.
+ *
+ * `devDependencies` are dropped from the packed manifest: npm never installs them for a
+ * consumer, and a `workspace:*` entry there pins a sibling's exact version, so bumping
+ * the CLI would otherwise change the published client bytes. Only these two fields
+ * change; every other file keeps its bytes and mode. The stamped tarball is what the
+ * package check, install check and publish then use.
  *
  * `--publishable` can clear `private` for other module archives. API previews stay
  * private because repository metadata does not verify release materials.
@@ -55,6 +59,7 @@ export async function stampRepository(input: string, output: string, directory: 
       throw new Error(`package already names a different repository: ${JSON.stringify(existing)}`);
     }
     manifest.repository = { type: 'git', url: RELEASE_REPOSITORY_URL, directory };
+    delete manifest.devDependencies;
     if (publishable) manifest.private = false;
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     // `portable` drops host uid/gid/uname so the archive does not depend on the runner.
