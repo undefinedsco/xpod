@@ -265,6 +265,15 @@ jobs:
       # Every other failure, such as a digest or index mismatch, still fails closed.
       # The acquisition trace names the stage reached; no trace line means the
       # producer origin observation is where it stopped.
+      # Root cause of the hangs: this job had no dependency install, so Bun
+      # auto-installed the selector's imports at run time and stalled there before
+      # any output (reproduced on a GitHub runner: no install -> killed at 10 min,
+      # install -> 7 s). Install the locked dependencies, and run the selector with
+      # --no-install so a missing package fails at once instead of stalling.
+      - name: Install the locked dependencies for the proof selection
+        if: ${{ steps.normal_proof.outputs.found == 'true' }}
+        run: bun install --frozen-lockfile
+
       - name: Select and authenticate the retained normal SDK proof
         id: normal_select
         if: ${{ steps.normal_proof.outputs.found == 'true' }}
@@ -279,7 +288,7 @@ jobs:
           stderr="${RUNNER_TEMP}/sdk-normal-selection.stderr"
           echo "normal SDK selection started $(date -u +%FT%TZ)"
           status=0
-          timeout --signal=TERM 15m bun scripts/select-normal-sdk-proof.ts \
+          timeout --signal=TERM 15m bun --no-install scripts/select-normal-sdk-proof.ts \
             --candidate "${CANDIDATE_PATH}" \
             --out "${RUNNER_TEMP}/sdk-normal-selection.json" \
             --acquisition "${RUNNER_TEMP}/sdk-normal-selection-acquisition" 2> >(tee "$stderr" >&2) || status=$?
