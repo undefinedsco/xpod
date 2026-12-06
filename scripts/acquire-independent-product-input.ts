@@ -342,7 +342,7 @@ async function acquireProductInput(input: ArtifactAcquisitionInput, output: stri
     }
     if (response?.status !== 200) fail('artifact download failed');
     const archive = path.join(temporary, 'artifact.zip');
-    const downloaded = await stream(response, archive, limits.packedBytes);
+    const downloaded = await stream(response, archive, limits.packedBytes, downloadSignal);
     if (downloaded.sha256 !== input.artifactSha256 || downloaded.bytes !== artifact.size_in_bytes) fail('downloaded artifact digest/size mismatch');
     const inspected = createRequire(import.meta.url)('./lib/product-artifact-command.cjs').inspectArtifact([path.join(import.meta.dir, 'lib/inspect-product-artifact.py'), archive, input.artifactSha256,
       String(limits.packedBytes), String(limits.expandedBytes), String(limits.members)], { evidence: dependencies.diagnostics, label: 'zip-inspection', timeout: moduleArtifactLimits.timeoutMs, maxBuffer: 16 * 1024 * 1024 });
