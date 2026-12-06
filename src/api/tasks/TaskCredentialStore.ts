@@ -290,6 +290,32 @@ export class TaskCredentialStore {
     return (rows as any[]).map((row) => this.toSummary(row));
   }
 
+  /** Metadata for active, unexpired grants across all owners; never a secret. */
+  public async listActive(options?: { limit?: number }): Promise<TaskCredentialSummary[]> {
+    await this.ensureReady();
+    const rawLimit = options?.limit;
+    const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+      ? Math.max(1, Math.floor(rawLimit))
+      : 500;
+    const rows = await this.db
+      .select()
+      .from(this.table)
+      .where(eq(this.table.status, 'active')) as any[];
+    const nowMs = this.now().getTime();
+    const summaries: TaskCredentialSummary[] = [];
+    for (const row of rows) {
+      if (summaries.length >= limit) {
+        break;
+      }
+      const expiresAt = fromDbTimestamp(row.expiresAt);
+      if (expiresAt && expiresAt.getTime() <= nowMs) {
+        continue;
+      }
+      summaries.push(this.toSummary(row));
+    }
+    return summaries;
+  }
+
   /** The rows whose secret was sealed with a key that is no longer active. */
   public async listNeedingRewrap(activeKeyId: string): Promise<TaskCredentialRef[]> {
     await this.ensureReady();
