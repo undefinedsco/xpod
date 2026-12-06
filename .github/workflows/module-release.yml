@@ -273,8 +273,56 @@ jobs:
         run: |
           echo "matrix=$(bun --no-env-file scripts/pi-durable/product-targets.ts)" >> "$GITHUB_OUTPUT"
 
-  pi-durable-check:
+  # Pi Durable is one bundled JS entry without native code: build it once, then
+  # install that same archive on every supported host before publishing.
+  pi-durable-build:
     needs: pi-durable-targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PRODUCT_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - run: bun run build:runtime-packages
+      - name: Build and check the Pi Durable archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .test-data dist/module-release
+          root="$(mktemp -d .test-data/pi-durable-release.XXXXXXXX)"
+          echo "PI_DURABLE_RELEASE_ROOT=$root" >> "$GITHUB_ENV"
+          bun --no-env-file scripts/pi-durable/pack-preview.ts "$root/candidate" \
+            --release-version "$PRODUCT_VERSION" --source-commit "$GITHUB_SHA"
+          bun --no-env-file scripts/module-release/prepare-pi-durable.ts "$root/candidate/pi-durable.tgz" dist/module-release/pi-durable.tgz
+          bun --no-env-file scripts/module-release/check-package.ts dist/module-release/pi-durable.tgz \
+            --module pi-durable --target linux-x64 --out "$root/reports"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && env.PI_DURABLE_RELEASE_ROOT != '' }}
+        with:
+          name: module-release-pi-durable-build-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.PI_DURABLE_RELEASE_ROOT }}/reports/
+            ${{ env.PI_DURABLE_RELEASE_ROOT }}/candidate/pi-durable.tgz
+            ${{ env.PI_DURABLE_RELEASE_ROOT }}/candidate/entry-source-map.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-release-pi-durable-packages-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release/pi-durable.tgz
+          if-no-files-found: error
+          overwrite: true
+
+  pi-durable-check:
+    needs: [pi-durable-targets, pi-durable-build]
     name: pi-durable-check (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -297,38 +345,26 @@ jobs:
           node-version: 24
       - run: bun install --frozen-lockfile
       - run: bun run build:runtime-packages
-      - name: Build, check and install the Pi Durable archive under Bun and Node
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-release-pi-durable-packages-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release
+      - name: Install the Pi Durable archive under Bun and Node
         shell: bash
         run: |
           set -euo pipefail
           bun --no-env-file scripts/pi-durable/product-targets.ts "$PRODUCT_TARGET" --require-host
-          mkdir -p .test-data
-          root="$(mktemp -d .test-data/pi-durable-release.XXXXXXXX)"
-          archive="$root/pi-durable-$PRODUCT_TARGET.tgz"
-          echo "PI_DURABLE_RELEASE_ROOT=$root" >> "$GITHUB_ENV"
-          bun --no-env-file scripts/pi-durable/pack-preview.ts "$root/candidate" \
-            --release-version "$PRODUCT_VERSION" --source-commit "$GITHUB_SHA"
-          bun --no-env-file scripts/module-release/prepare-pi-durable.ts "$root/candidate/pi-durable.tgz" "$archive"
-          bun --no-env-file scripts/module-release/check-package.ts "$archive" \
-            --module pi-durable --target "$PRODUCT_TARGET" --out "$root/reports"
-          bun --no-env-file scripts/pi-durable/verify-preview.ts "$archive" --version "$PRODUCT_VERSION" | tee "$root/reports/bun.log"
+          mkdir -p reports/pi-durable
+          archive=dist/module-release/pi-durable.tgz
+          bun --no-env-file scripts/pi-durable/verify-preview.ts "$archive" --version "$PRODUCT_VERSION" | tee reports/pi-durable/bun.log
           bun build scripts/pi-durable/verify-preview.ts --target=node --format=esm --packages=external \
-            --define __XPOD_PACKAGED_CAPABILITIES__=true --outfile "$root/verify-node.mjs"
-          node "$root/verify-node.mjs" "$archive" --version "$PRODUCT_VERSION" | tee "$root/reports/node.log"
+            --define __XPOD_PACKAGED_CAPABILITIES__=true --outfile reports/pi-durable/verify-node.mjs
+          node reports/pi-durable/verify-node.mjs "$archive" --version "$PRODUCT_VERSION" | tee reports/pi-durable/node.log
       - uses: actions/upload-artifact@v4
-        if: ${{ always() && env.PI_DURABLE_RELEASE_ROOT != '' }}
+        if: always()
         with:
           name: module-release-pi-durable-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.PI_DURABLE_RELEASE_ROOT }}/reports/
-            ${{ env.PI_DURABLE_RELEASE_ROOT }}/candidate/pi-durable.tgz
-            ${{ env.PI_DURABLE_RELEASE_ROOT }}/candidate/entry-source-map.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: module-release-pi-durable-packages-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}
-          path: ${{ env.PI_DURABLE_RELEASE_ROOT }}/pi-durable-${{ matrix.target }}.tgz
-          if-no-files-found: error
-          overwrite: true
+          path: reports/pi-durable/*.log
 
   publish:
     needs: [check, api-build, api-install, pi-durable-check]
@@ -358,11 +394,6 @@ jobs:
           pattern: module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}
           merge-multiple: true
           path: dist/module-release
-      - name: Require all four Pi Durable archives before publishing
-        if: ${{ inputs.module == 'pi-durable' }}
-        env:
-          PRODUCT_VERSION: ${{ inputs.version }}
-        run: bun --no-env-file scripts/module-release/check-pi-durable-set.ts "$PRODUCT_VERSION" dist/module-release/*.tgz
       - name: Publish to next with provenance
         run: bun scripts/module-release/publish-next.ts dist/module-release/*.tgz
 
@@ -474,7 +505,7 @@ jobs:
         run: |
           set -euo pipefail
           bun --no-env-file scripts/pi-durable/product-targets.ts "$PRODUCT_TARGET" --require-host
-          archive="dist/registry/pi-durable-$PRODUCT_TARGET.tgz"
+          archive=dist/registry/pi-durable.tgz
           mkdir -p reports/pi-durable-registry
           bun --no-env-file scripts/pi-durable/verify-preview.ts "$archive" --version "$PRODUCT_VERSION" --registry | tee reports/pi-durable-registry/bun.log
           bun build scripts/pi-durable/verify-preview.ts --target=node --format=esm --packages=external \

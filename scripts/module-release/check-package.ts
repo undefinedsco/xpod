@@ -14,7 +14,7 @@ import { spawnSync } from 'node:child_process';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { MODULE_TARGETS, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
+import { MODULE_ANY_PLATFORM, MODULE_TARGETS, moduleIsCrossPlatform, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
 import { verifyNativeMaterialTarget } from '../lib/physical-module-native';
 import { readPiDurableReleaseComponents } from '../pi-durable/release-notices';
 import { licenseOf, serializeReleaseSbom } from './sbom';
@@ -122,7 +122,9 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
 
     if (!portable) {
       const declared = manifest.xpodModule;
-      if (!declared || declared.schemaVersion !== 1 || declared.id !== module || declared.platform !== platform || declared.arch !== arch) {
+      // A cross-platform module declares `any`; its target only selects the native check below.
+      const [declaredPlatform, declaredArch] = moduleIsCrossPlatform(module) ? [MODULE_ANY_PLATFORM, MODULE_ANY_PLATFORM] : [platform, arch];
+      if (!declared || declared.schemaVersion !== 1 || declared.id !== module || declared.platform !== declaredPlatform || declared.arch !== declaredArch) {
         failures.push('xpodModule identity does not match module/target');
       } else {
         const inventory = new Map<string, { sha256: string; size: number; mode: number }>(
@@ -157,7 +159,7 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
     const dependencies = files.filter(file => /(^|\/)node_modules\/(?:@[^/]+\/)?[^/]+\/package\.json$/.test(file))
       .map(file => JSON.parse(readFileSync(path.join(root, file), 'utf8')))
       .filter(dependency => typeof dependency.name === 'string' && typeof dependency.version === 'string');
-    if (module === 'pi-durable') dependencies.push(...readPiDurableReleaseComponents(root, target, failures));
+    if (module === 'pi-durable') dependencies.push(...readPiDurableReleaseComponents(root, `${manifest.xpodModule?.platform}-${manifest.xpodModule?.arch}`, failures));
     for (const dependency of dependencies) {
       const license = licenseOf(dependency);
       // A package whose licence the checker cannot classify passes only through a

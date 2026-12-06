@@ -37,9 +37,9 @@ async function archiveMembersSafe(file: string, accept: (name: string) => boolea
   return safe;
 }
 /** A host-built package matches its host; a cross-platform module may declare `any`. */
-function platformMatches(manifest: ModuleManifest, row: InstalledModule): boolean {
-  if (manifest.platform === row.platform && manifest.arch === row.arch) return true;
-  return moduleIsCrossPlatform(row.id) && manifest.platform === MODULE_ANY_PLATFORM && manifest.arch === MODULE_ANY_PLATFORM;
+function platformMatches(manifest: ModuleManifest, host: { id: string; platform: string; arch: string }): boolean {
+  if (manifest.platform === host.platform && manifest.arch === host.arch) return true;
+  return moduleIsCrossPlatform(host.id) && manifest.platform === MODULE_ANY_PLATFORM && manifest.arch === MODULE_ANY_PLATFORM;
 }
 /** The dependency installer: this process when it is Bun, otherwise Bun on PATH. */
 async function bunExecutable(): Promise<string> {
@@ -432,7 +432,7 @@ export class ModuleStore {
     const pkg = JSON.parse(manifestSource.toString()) as { name?: unknown; version?: unknown; xpodModule?: ModuleManifest };
     const manifest = pkg.xpodModule;
     if (pkg.name !== packageName || pkg.version !== version || !manifest || manifest.id !== id
-      || manifest.platform !== this.platform || manifest.arch !== this.arch) {
+      || !platformMatches(manifest, { id, platform: this.platform, arch: this.arch })) {
       throw error('module_seed_invalid', 'Packaged seed manifest does not describe this capability.');
     }
     // Identity derived from bytes we read, not from a guess about provenance.
