@@ -21,6 +21,7 @@ import path from 'node:path';
 import { c as createTar, x as extractTar } from 'tar';
 import { collectPhysicalDependencies, installedPackageRoot } from '../lib/physical-module-stage';
 import { MODULE_ANY_PLATFORM, MODULE_DEPENDENCY_INSTALL_ARGS, moduleIsCrossPlatform } from '../../packages/xpod-cli/src/module-catalog';
+import { RELEASE_TAR_MTIME } from './stamp-repository';
 
 const repoRoot = path.resolve(import.meta.dir, '../..');
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -239,7 +240,7 @@ export async function toDependencyForm(input: string, output: string, directory:
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     const members = ['package.json', ...module.files.map((file: { path: string }) => file.path)].map(file => `package/${file}`);
     for (const file of regularFiles(root)) if (!members.includes(`package/${file}`)) throw new Error(`unbound package file: ${file}`);
-    await createTar({ gzip: true, file: output, cwd: work, portable: true, noDirRecurse: true }, members);
+    await createTar({ gzip: true, file: output, cwd: work, portable: true, noDirRecurse: true, mtime: RELEASE_TAR_MTIME }, members);
     for (const file of module.files) if (lstatSync(path.join(root, file.path)).size !== file.size) throw new Error(`inventory drift: ${file.path}`);
     return { dependencies: Object.keys(dependencies).length, patched: Object.keys(patchedDependencies), files: module.files.length };
   } finally {
