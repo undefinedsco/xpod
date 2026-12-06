@@ -40,7 +40,8 @@ import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { LocalStorageLock } from './PiDurableStorageLock';
 import { LocalPiRunDevice, type LocalPiRunDeviceOptions } from './LocalPiRunDevice';
-import type { LocalRunApprovalBinding, LocalRunConversationBinding, LocalRunProjectionBinding } from './LocalRunDispatchStore';
+import type { LocalRunApprovalBinding, LocalRunConversationBinding, LocalRunProjectionBinding, LocalWorkerMessageReceipt } from './LocalRunDispatchStore';
+export type { LocalWorkerMessageReceipt };
 import { LOCAL_HISTORY_ENTRY_KIND, validateLocalThreadHistory, type LocalThreadHistoryItem } from './LocalThreadHistoryImport';
 
 type LocalThreadBinding = {
@@ -574,6 +575,14 @@ export class PiDurableHarnessHost {
       throw new Error('Placed Pi submission is missing its generation task');
     }
     return { run, generation };
+  }
+
+  /** Report whether the admitted native submission currently has an active generation. */
+  async isRunSubmissionActive(binding: Omit<LocalRunProjectionBinding, 'runId'>): Promise<boolean> {
+    return this.harness.commit(async tx => {
+      const submission = await this.requireRunSubmission(tx, binding);
+      return submission.status === 'placed' && Boolean(await this.tryActiveGeneration(tx, submission));
+    }, this.context);
   }
 
   async waitForSubmission(submission: Submission) {

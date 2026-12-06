@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { asValue } from 'awilix';
 import { createApiContainer, type ApiContainerConfig } from '../../src/api/container';
 import type { AiConnectionsInvocationKeyIssuer } from '../../src/api/ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
@@ -11,6 +11,9 @@ import { TaskService } from '../../src/api/tasks/TaskService';
 import { scheduledLocalRunIdentity } from '../../src/api/runs/ScheduledLocalRun';
 import { localPiStorageRoot } from '../../src/api/runs/createInstalledLocalPiExecution';
 import { resolveTaskResource } from '../../src/api/tasks/store';
+import { extractResourceLocalId, generateRunResourceId } from '../../src/api/runs/store';
+import { executeSuperAgentControlCommand } from '../../src/cli/commands/superagent-control';
+import { executeTaskDispatchCommand } from '../../src/cli/commands/task';
 import { DeploymentRootKeyProvider, SecretCellVault } from '../../src/security/secret-cell';
 import { XpodTestStack } from '../helpers/XpodTestStack';
 import { setupAccount } from './helpers/solidAccount';
@@ -231,6 +234,91 @@ it('schedules and delivers Pi-only assigned tasks on a paired Cloud Pod', async 
     expect(recovered.metadata?.xpodExecutionDevice).toBe(deviceId);
     expect(recovered.runner).toBe('pi:pi');
     expect(resolveTaskResource(owner.podUrl, interval.id)).toContain('/.data/task/index.ttl#');
+
+    // An explicitly placed one-shot Worker must use this same installed writer,
+    // and recovery may only re-deliver its original accepted attempt.
+    const nativeTasks = api.resolve('managedDeviceTaskService');
+    if (!nativeTasks || !adopted.authBinding) throw new Error('Missing device Task authority');
+    const actorRunId = generateRunResourceId({
+      parentKind: 'task', parentKey: extractResourceLocalId(advanced.id),
+      key: 'run_fixture_superagent', createdAt: advanced.createdAt,
+    });
+    await store.saveRun({
+      id: actorRunId, task: advanced.id, thread: advanced.thread, workspace: owner.podUrl,
+      runner: 'pi:pi', status: 'running', createdAt: advanced.createdAt, updatedAt: advanced.updatedAt,
+      metadata: { agentRole: 'superagent', agentId: 'superagent' },
+    }, refreshed);
+    const codec = api.resolve('invocationTokenCodec');
+    if (!codec) throw new Error('Missing fixture invocation codec');
+    const issuedAt = new Date();
+    const audience = new URL(issuer).origin;
+    const issueFor = (runId: string) => codec.encode({
+      deployment: 'local', issuer: audience, audience, webId: owner.webId, podUrl: owner.podUrl,
+      issuedAt, expiresAt: new Date(issuedAt.getTime() + 120_000),
+      scopes: ['models:read', 'inference:write', 'sparql:read', 'orchestrate:tasks'],
+      taskCredential: { credentialRef: grant.credentialRef, version: grant.version },
+      actor: { agentRole: 'superagent', agentId: 'superagent', runId, threadId: advanced.thread, taskId: advanced.id },
+    });
+    const control = { podUrl: owner.podUrl, url: `http://127.0.0.1:${address.port}`, token: issueFor(actorRunId) };
+    expect(await executeSuperAgentControlCommand({ operation: 'claim' }, control))
+      .toMatchObject({ status: 'current', current: { generation: 1 } });
+    const child = await executeTaskDispatchCommand({
+      instruction: 'Fixture one-shot child Worker', targetAgentId: 'worker-mini',
+      workspace: owner.podUrl, runner: 'pi:pi', executionDeviceId: deviceId, notifyOnFinish: false,
+    }, control) as { taskId: string; runId: string };
+    expect(child).toMatchObject({ taskId: expect.any(String), runId: expect.any(String) });
+    const placed = await store.loadCommittedTask(child.taskId, refreshed);
+    const originalRunId = child.runId;
+    const projected = await vi.waitFor(async () => {
+      const run = await store.loadCommittedRun(originalRunId, refreshed);
+      expect(run.deliveryState).toBe('accepted');
+      expect(run.executionAttemptId).toBeTruthy();
+      return run;
+    }, { timeout: 10_000 });
+    expect(projected.executionDeviceId).toBe(deviceId);
+    const successorRunId = actorRunId.replace('#run_fixture_superagent', '#run_fixture_successor');
+    await store.saveRun({
+      id: successorRunId, task: advanced.id, thread: advanced.thread, workspace: owner.podUrl,
+      runner: 'pi:pi', status: 'running', createdAt: advanced.createdAt, updatedAt: advanced.updatedAt,
+      metadata: { agentRole: 'superagent', agentId: 'superagent' },
+    }, refreshed);
+    expect(await executeSuperAgentControlCommand({
+      operation: 'handoff', targetRunId: successorRunId, operationId: 'fixture-handoff',
+    }, control)).toMatchObject({ status: 'handed-off', current: { generation: 2 } });
+    const successor = { ...control, token: issueFor(successorRunId) };
+    const sameWorker = await nativeTasks.runNow(placed.id, refreshed);
+    expect(sameWorker.run.id).toBe(originalRunId);
+    const rejected = await send(LOCAL_RUN_DELIVERY_PATH, 'POST', {
+      kind: 'scheduled-task', taskId: placed.id, targetDeviceId: deviceId,
+      schedule: 'manual', scheduledFor: placed.createdAt, invocationId: 'different-occurrence',
+    });
+    expect(rejected.status).toBe(409);
+    await rejected.arrayBuffer();
+    const terminal = await vi.waitFor(async () => {
+      const run = await store.loadCommittedRun(originalRunId, refreshed);
+      const task = await store.loadCommittedTask(placed.id, refreshed);
+      // The fixture's model is unavailable. The device closes the original Run and Task.
+      expect(run.status).toBe('failed');
+      expect(task.status).toBe('failed');
+      const evidence = await store.listEvidence(refreshed, { runId: originalRunId });
+      expect(evidence).toHaveLength(1);
+      expect(evidence[0]).toMatchObject({ run: originalRunId, task: placed.id, outcome: 'failed' });
+      return run;
+    }, { timeout: 15_000 });
+    expect(terminal.executionAttemptId).toBe(projected.executionAttemptId);
+    const terminalRetry = await nativeTasks.runNow(placed.id, refreshed);
+    expect(terminalRetry.run).toMatchObject({
+      id: originalRunId, status: 'failed', executionAttemptId: projected.executionAttemptId,
+    });
+    expect((await store.listRuns({ task: placed.id }, refreshed)).map(run => run.id)).toEqual([originalRunId]);
+    expect(await store.listEvidence(refreshed, { runId: originalRunId })).toHaveLength(1);
+    await expect(executeSuperAgentControlCommand({ operation: 'worker-result', runId: originalRunId }, control))
+      .rejects.toMatchObject({ data: { status: 409 } });
+    await expect(executeSuperAgentControlCommand({ operation: 'worker-result', runId: originalRunId }, successor))
+      .resolves.toMatchObject({
+        taskStatus: 'failed', latestRun: { runId: originalRunId }, deviceId,
+        attemptId: projected.executionAttemptId, evidences: [{ evidenceKind: 'runtime_log', outcome: 'failed' }],
+      });
   } finally {
     await api?.resolve('apiServer').stop?.();
     await closeDevice?.();

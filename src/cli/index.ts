@@ -26,6 +26,7 @@ const commandLoaders: Array<{ names: string[]; load(): Promise<Array<CommandModu
   { names: ['account'], load: async () => { const module = await import('./commands/account'); return [module.accountCommand]; } },
   { names: ['backup', 'restore'], load: async () => { const module = await import('./commands/backup'); return [module.backupCommand, module.restoreCommand]; } },
   { names: ['doctor'], load: async () => { const module = await import('./commands/doctor'); return [module.doctorCommand]; } },
+  { names: ['superagent'], load: async () => { const module = await import('./commands/superagent-control'); return [module.superAgentControlCommand]; } },
   { names: ['run'], load: async () => { const module = await import('./commands/run-delivery'); return [module.runDeliveryCommand]; } },
   { names: ['agent-fs'], load: async () => { const module = await import('./commands/agent-fs'); return [module.agentFsCommand]; } },
   { names: ['task'], load: async () => { const module = await import('./commands/task'); return [module.taskCommand]; } },

@@ -53,9 +53,11 @@ export async function createLocalPiGatewayModels(options: {
       'content-type': 'application/json',
       accept: 'text/event-stream',
     });
-    if (invocation.localExecutionProof && sessionId) {
-      headers.set(LOCAL_EXECUTION_PROOF_HEADER, invocation.localExecutionProof);
+    if (sessionId) {
       headers.set('x-opencode-session', sessionId);
+      if (invocation.localExecutionProof) {
+        headers.set(LOCAL_EXECUTION_PROOF_HEADER, invocation.localExecutionProof);
+      }
     }
     return transport(request, { headers, redirect: 'error' });
   };

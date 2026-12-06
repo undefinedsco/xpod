@@ -25,6 +25,8 @@ import { PodChatKitStore } from '../../../src/api/chatkit/pod-store';
 import { InMemoryStore, type StoreContext } from '../../../src/api/chatkit/store';
 import { registerPodInvocationProxyRoutes } from '../../../src/api/handlers/PodInvocationProxyHandler';
 import { registerTaskRoutes } from '../../../src/api/handlers/TaskHandler';
+import { registerLocalRunDeliveryRoute } from '../../../src/api/handlers/LocalRunDeliveryHandler';
+
 import { createRootCausalChain } from '../../../src/api/runs/CausalChain';
 import {
   InlineRunExecutionBackend,
@@ -48,6 +50,7 @@ import {
   executeRdfSparqlCommand,
   type PodSparqlLiveSchemaSummary,
 } from '../../../src/cli/commands/rdf';
+import { askWorker, executeSuperAgentControlCommand } from '../../../src/cli/commands/superagent-control';
 import { executeTaskCancelCommand, executeTaskDispatchCommand } from '../../../src/cli/commands/task';
 import { executeReportSubmitCommand } from '../../../src/cli/commands/report';
 import type { SolidFS } from '../../../src/solidfs';
@@ -202,6 +205,13 @@ function createInMemorySolidPod(seedDocuments: Record<string, string> = {}) {
       return new Response(null, { status: 204, headers: { etag: strongEtag(serializeDocument(url)) } });
     }
     if (method === 'PUT') {
+      const headers = new Headers(init?.headers);
+      const existing = serializeDocument(url);
+      const ifMatch = headers.get('if-match');
+      if ((ifMatch && (!existing.trim() || ifMatch !== strongEtag(existing))) ||
+          (headers.get('if-none-match') === '*' && existing.trim())) {
+        return new Response(null, { status: 412 });
+      }
       const graphNode = DataFactory.namedNode(url);
       store.removeQuads(store.getQuads(null, null, null, graphNode));
       const body = String(init?.body ?? '');
@@ -799,12 +809,36 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       });
     }
 
-    // Unified Solid Pod Proxy registered LAST!
+    const workerDeviceId = 'mini-fixture';
+    const workerAttemptId = 'accepted-attempt';
+    let workerOrigin: string;
+    const delivered = new Set<string>();
+    registerLocalRunDeliveryRoute(server, {
+      podBaseUrlResolver: async (owner) => (owner === WEB_ID ? POD_URL : undefined),
+      resolveDevice: vi.fn(async () => undefined),
+      async receiveWorkerMessage(message, scope, capabilityDigest) {
+        if (!capabilityDigest || scope.webId !== WEB_ID || scope.podIri !== POD_URL ||
+            scope.deviceId !== workerDeviceId || message.attemptId !== workerAttemptId) return undefined;
+        const authorization = await podStore.applySuperAgentControl({
+          taskId: message.parentTaskId, threadId: message.parentThreadId,
+          operation: { type: 'verify', action: 'message', actionId: message.actionId, digest: message.digest, capabilityDigest },
+        }, { userId: WEB_ID, podUrl: POD_URL, auth: { type: 'solid', webId: WEB_ID },
+          taskCredential: { credentialRef: TASK_CREDENTIAL_REF, version: 2 } });
+        if (authorization.status !== 'verified') return undefined;
+        if (message.operation === 'send') {
+          delivered.add(message.actionId);
+          return { status: 'queued' };
+        }
+        return delivered.has(message.actionId) ? { status: 'replied', reply: 'Output is verification.txt' } : { status: 'missing' };
+      },
+    });
     registerPodInvocationProxyRoutes(server, {
       superAgentHost,
       store: podStore,
       podAccess: ownerPodAccess,
       podBaseUrlResolver: async (owner) => (owner === WEB_ID ? POD_URL : undefined),
+      workerMessageOrigin: async (scope) => scope.webId === WEB_ID && scope.podIri === POD_URL &&
+        scope.deviceId === workerDeviceId ? workerOrigin : undefined,
     });
 
     await server.start();
@@ -813,6 +847,8 @@ describe('SuperAgent Read-Only OS Sandbox & Standard HTTP Control Plane', () => 
       throw new Error('Failed to start ApiServer');
     }
     const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    workerOrigin = baseUrl;
 
     try {
       const boundContext = await taskAuthBindingService.resolveRunContext(TASK_CREDENTIAL_REF, {
@@ -1508,6 +1544,183 @@ INSERT DATA {
         body: 'PREFIX udfs: <https://undefineds.co/ns#> INSERT DATA { <#t-miss> a udfs:Task ; udfs:instruction "fail" . }',
       });
       expect(missingRunRes.status).toBe(403);
+
+      const replacementRunId = completedParentRun.id.replace(/#[^#]+$/u, '#run_replacement');
+      await podStore.saveRun({
+        ...completedParentRun,
+        id: replacementRunId,
+        status: RunStatus.RUNNING,
+        metadata: { agentRole: 'superagent', agentId: 'superagent' },
+      }, boundContext!);
+      const replacementToken = (await issuer.issue({
+        ...boundContext!,
+        actor: {
+          agentRole: 'superagent',
+          agentId: 'superagent',
+          runId: replacementRunId,
+          threadId: parentCreated.task.thread,
+          taskId: parentCreated.task.id,
+        },
+      })).apiKey;
+      const control = (token: string, payload: Parameters<typeof executeSuperAgentControlCommand>[0]) =>
+        executeSuperAgentControlCommand(payload, { podUrl: POD_URL, url: baseUrl, token });
+      await expect(control(workerToken, { operation: 'claim' })).rejects.toMatchObject({ data: { status: 401 } });
+      await expect(control(superAgentToken, { operation: 'claim' })).resolves.toMatchObject({
+        status: 'current', current: { generation: 1 },
+      });
+      await expect(control(replacementToken, { operation: 'claim' })).rejects.toMatchObject({ data: { status: 409 } });
+      const anotherAgentRunId = replacementRunId.replace('#run_replacement', '#run_other_superagent');
+      await podStore.saveRun({
+        ...completedParentRun,
+        id: anotherAgentRunId,
+        status: RunStatus.RUNNING,
+        metadata: { agentRole: 'superagent', agentId: 'other-superagent' },
+      }, boundContext!);
+      await expect(control(superAgentToken, {
+        operation: 'handoff', targetRunId: anotherAgentRunId, operationId: 'transfer-to-wrong-agent',
+      })).rejects.toMatchObject({ data: { status: 403 } });
+      expect((await podStore.loadCommittedRun(replacementRunId, boundContext!)).metadata).toMatchObject({
+        agentRole: 'superagent', agentId: 'superagent',
+      });
+      const handoff = await control(superAgentToken, {
+        operation: 'handoff', targetRunId: replacementRunId, operationId: 'transfer-http',
+      });
+      expect(handoff).toMatchObject({ status: 'handed-off', current: { generation: 2 } });
+      await expect(control(replacementToken, { operation: 'status' })).resolves.toMatchObject({
+        status: 'current', current: { generation: 2 },
+      });
+      const staleDispatch = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
+        method: 'PATCH',
+        headers: {
+          authorization: `Bearer ${superAgentToken}`,
+          'content-type': 'application/sparql-update',
+        },
+        body: 'PREFIX udfs: <https://undefineds.co/ns#> INSERT DATA { <#t-old-controller> a udfs:Task ; udfs:instruction "fail" . }',
+      });
+      expect(staleDispatch.status).toBe(409);
+
+      const addChild = async (agentId: string) => {
+        const child = await executeTaskDispatchCommand({
+          instruction: `Fixture work for ${agentId}`, targetAgentId: agentId,
+          ownedPaths: [`fixtures/${agentId}.txt`], notifyOnFinish: false,
+        }, { url: baseUrl, podUrl: POD_URL, token: replacementToken }) as { taskId: string; runId: string };
+        const task = await podStore.loadCommittedTask(child.taskId, boundContext!);
+        const run = await podStore.loadCommittedRun(child.runId, boundContext!);
+        return { task, run };
+      };
+      const reviewer = await addChild('fixture-reviewer');
+      await podStore.saveRun({ ...reviewer.run, status: RunStatus.RUNNING }, boundContext!);
+      const child = await addChild('fixture-target');
+      const targetRunId = child.run.id.replace(/#[^#]+$/u, '#run_accepted_target');
+      const device = { webId: WEB_ID, podIri: POD_URL, deviceId: workerDeviceId };
+      const attemptId = workerAttemptId;
+      await podStore.initializeAcceptedRun({
+        requireProjection: () => ({
+          receipt: { runId: targetRunId, requestId: 'fixture-placement', targetDeviceId: device.deviceId, attemptId },
+          seed: { ...child.run, runner: 'pi:pi', workspace: POD_URL },
+        }),
+        confirmProjectionInitialized: vi.fn(),
+      }, targetRunId, device, boundContext!);
+      await podStore.projectRunStatus({
+        runId: targetRunId, status: RunStatus.RUNNING, version: 1,
+        updatedAt: child.run.createdAt, startedAt: child.run.createdAt,
+      }, { ...device, attemptId }, boundContext!);
+
+      // Negative 1 (spec L52): old controller A is rejected after handoff on cancel, message admission, and final review.
+      await expect(executeTaskCancelCommand({
+        taskId: child.task.id,
+        reason: 'stale controller cancel',
+      }, { url: baseUrl, podUrl: POD_URL, token: superAgentToken })).rejects.toMatchObject({ data: { status: 409 } });
+
+      await expect(control(superAgentToken, {
+        operation: 'admit-message', runId: targetRunId, messageId: 'stale-msg', text: 'Should be rejected',
+      })).rejects.toMatchObject({ data: { status: 409 } });
+
+      await expect(executeReportSubmitCommand({
+        taskId: parentCreated.task.id,
+        runId: completedParentRun.id,
+        verdict: 'approved',
+        summary: 'stale review must be rejected',
+        evidenceIds: [],
+      }, { url: baseUrl, podUrl: POD_URL, token: superAgentToken })).rejects.toMatchObject({ data: { status: 409 } });
+
+      const reviewerToken = (await issuer.issue({
+        ...boundContext!,
+        actor: {
+          agentRole: 'worker', agentId: 'fixture-reviewer', runId: reviewer.run.id,
+          threadId: reviewer.task.thread, taskId: reviewer.task.id,
+        },
+      })).apiKey;
+
+      await expect(control(reviewerToken, {
+        operation: 'reviewer-discover', runId: targetRunId,
+      })).rejects.toMatchObject({ data: { status: 403 } });
+      await expect(control(replacementToken, {
+        operation: 'grant-reviewer', reviewerRunId: reviewer.run.id, runId: targetRunId,
+      })).resolves.toMatchObject({ status: 'current', current: { generation: 2 } });
+      await expect(control(reviewerToken, {
+        operation: 'reviewer-discover', runId: targetRunId,
+      })).resolves.toMatchObject({ runId: targetRunId, deviceId: device.deviceId, attemptId });
+      await expect(control(reviewerToken, {
+        operation: 'reviewer-discover', runId: reviewer.run.id,
+      })).rejects.toMatchObject({ data: { status: 403 } });
+
+      // Negative 2 (spec L52): reviewer subagent (scoped without orchestrate:tasks) is rejected on dispatch, cancel, and final review.
+      await expect(executeTaskDispatchCommand({
+        instruction: 'forbidden reviewer dispatch',
+        targetAgentId: 'forbidden-worker',
+        ownedPaths: ['fixtures/forbidden.txt'],
+        notifyOnFinish: false,
+      }, { url: baseUrl, podUrl: POD_URL, token: reviewerToken })).rejects.toMatchObject({ data: { status: 401 } });
+
+      await expect(executeTaskCancelCommand({
+        taskId: child.task.id,
+        reason: 'forbidden reviewer cancel',
+      }, { url: baseUrl, podUrl: POD_URL, token: reviewerToken })).rejects.toMatchObject({ data: { status: 401 } });
+
+      await expect(executeReportSubmitCommand({
+        taskId: parentCreated.task.id,
+        runId: reviewer.run.id,
+        verdict: 'approved',
+        summary: 'forbidden reviewer final review',
+        evidenceIds: [],
+      }, { url: baseUrl, podUrl: POD_URL, token: reviewerToken })).rejects.toMatchObject({ data: { status: 401 } });
+
+      await expect(control(reviewerToken, {
+        operation: 'reviewer-admit-message', runId: targetRunId, messageId: 'question', text: 'Which output path?',
+      })).resolves.toMatchObject({
+        delivery: { runId: targetRunId, targetDeviceId: device.deviceId, attemptId, messageId: 'question' },
+      });
+
+      await expect(askWorker({
+        operation: 'reviewer-admit-message', runId: targetRunId, messageId: 'relay-question', text: 'Which output path?',
+      }, { podUrl: POD_URL, url: baseUrl, token: reviewerToken, waitMs: 5_000 })).resolves.toEqual({
+        runId: targetRunId, targetDeviceId: workerDeviceId, attemptId,
+        messageId: 'relay-question', receipt: { status: 'replied', reply: 'Output is verification.txt' },
+      });
+
+      // Negative 3 (spec L52): a second handoff (B -> C, generation 3) immediately invalidates reviewer's grant!
+      const thirdRunId = completedParentRun.id.replace(/#[^#]+$/u, '#run_third_controller');
+      await podStore.saveRun({
+        ...completedParentRun,
+        id: thirdRunId,
+        runner: 'acp:claude',
+        status: RunStatus.RUNNING,
+        metadata: { agentRole: 'superagent', agentId: 'superagent' },
+      }, boundContext!);
+      await expect(control(replacementToken, {
+        operation: 'handoff', targetRunId: thirdRunId, operationId: 'transfer-http-2',
+      })).resolves.toMatchObject({
+        status: 'handed-off',
+        current: { generation: 3 },
+        route: { runner: 'acp:claude' },
+      });
+      await expect(control(reviewerToken, {
+        operation: 'reviewer-discover', runId: targetRunId,
+      })).rejects.toMatchObject({ data: { status: 403 } });
+      await expect(control(reviewerToken, {
+        operation: 'reviewer-admit-message', runId: targetRunId, messageId: 'after-second-handoff', text: 'Should fail',
+      })).rejects.toMatchObject({ data: { status: 403 } });
 
       // 7. After TaskCredential version rotation or revocation, the existing xpod_inv_v1 immediately fails with 401 on BOTH SPARQL and Task PATCH!
       activeCredential = { ...activeCredential, version: 3 };

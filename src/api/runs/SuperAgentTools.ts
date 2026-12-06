@@ -93,6 +93,8 @@ export interface DispatchWorkerTaskHostInput {
   disallowedTools?: string[];
   model?: string;
   runner?: string;
+  /** A verified placement supplied by the controller, never by the model tool. */
+  executionDeviceId?: string;
   /** Dispatched workers are always locked to the 'worker' role with no dispatch tools. */
   agentRole: 'worker';
   parentTaskId?: string;
@@ -748,7 +750,7 @@ export function createSuperAgentCustomTools(
     name: SUPERAGENT_GET_TASK_RUN_RESULT_TOOL,
     label: 'Get task run result',
     description:
-      'Read-only query of a child task status, its latest Run output summary, associated Evidence records, and Approval status.',
+      'Read a child task and its Run output, Evidence, and Approval status. Specify runId to read that exact Run, or omit it to read the latest Run.',
     parameters: {
       type: 'object',
       additionalProperties: false,

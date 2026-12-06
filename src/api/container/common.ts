@@ -242,6 +242,48 @@ function createTaskAuthBindingService(
   });
 }
 
+function createSuperAgentHost(
+  cradle: ApiContainerCradle,
+  store = cradle.chatKitStore,
+  getTaskService: () => TaskService<StoreContext> = () => cradle.taskService,
+  taskAuthBindingService = cradle.taskAuthBindingService,
+): SuperAgentHost<StoreContext> {
+  const { config, taskCredentialStore, runAuthContextRegistry } = cradle;
+  const issuer = config.solidBaseUrl ?? config.publicUrl;
+  const taskCredentials = taskCredentialStore && issuer
+    ? createTaskCredentialSource({ store: taskCredentialStore, issuer })
+    : undefined;
+  return new SuperAgentHost({
+    store,
+    getTaskService,
+    resolveRunContext: async (bindingId, context) => taskAuthBindingService.resolveRunContext(bindingId, context),
+    resolveAuthBinding: async ({ context }) => {
+      if (!taskCredentials) {
+        return undefined;
+      }
+      const auth = context.auth as { type?: unknown; webId?: unknown } | undefined;
+      const webId = auth?.type === 'solid' && typeof auth.webId === 'string' ? auth.webId : undefined;
+      if (!webId) {
+        return undefined;
+      }
+      const active = await taskCredentials.activeFor(webId);
+      if (!active) {
+        return undefined;
+      }
+      return {
+        id: active.credentialRef,
+        kind: TaskAuthBindingKind.SOLID_CLIENT_CREDENTIALS,
+        webId,
+        clientId: active.clientId,
+        status: TaskAuthBindingStatus.ACTIVE,
+        createdAt: Math.floor(Date.now() / 1000),
+      };
+    },
+    contextRecorder: (context) => runAuthContextRegistry.remember(context),
+    emitRunCancel: async (runId) => cradle.runExecutionBackend.emitRunCancel(runId),
+  });
+}
+
 /**
  * 注册共享服务到容器
  */
@@ -1011,47 +1053,14 @@ export function registerCommonServices(
       });
     }).singleton(),
 
-    superAgentHost: asFunction((cradle: ApiContainerCradle) => {
-      const {
-        config,
-        chatKitStore,
-        taskAuthBindingService,
-        taskCredentialStore,
-        runAuthContextRegistry,
-      } = cradle;
-      const issuer = config.solidBaseUrl ?? config.publicUrl;
-      const taskCredentials = taskCredentialStore && issuer
-        ? createTaskCredentialSource({ store: taskCredentialStore, issuer })
-        : undefined;
-      return new SuperAgentHost({
-        store: chatKitStore,
-        getTaskService: () => cradle.taskService,
-        resolveRunContext: async (bindingId, context) => taskAuthBindingService.resolveRunContext(bindingId, context),
-        resolveAuthBinding: async ({ context }) => {
-          if (!taskCredentials) {
-            return undefined;
-          }
-          const auth = context.auth as { type?: unknown; webId?: unknown } | undefined;
-          const webId = auth?.type === 'solid' && typeof auth.webId === 'string' ? auth.webId : undefined;
-          if (!webId) {
-            return undefined;
-          }
-          const active = await taskCredentials.activeFor(webId);
-          if (!active) {
-            return undefined;
-          }
-          return {
-            id: active.credentialRef,
-            kind: TaskAuthBindingKind.SOLID_CLIENT_CREDENTIALS,
-            webId,
-            clientId: active.clientId,
-            status: TaskAuthBindingStatus.ACTIVE,
-            createdAt: Math.floor(Date.now() / 1000),
-          };
-        },
-        contextRecorder: (context) => runAuthContextRegistry.remember(context),
-        emitRunCancel: async (runId) => cradle.runExecutionBackend.emitRunCancel(runId),
-      });
+    superAgentHost: asFunction((cradle: ApiContainerCradle) => createSuperAgentHost(cradle)).singleton(),
+
+    managedDeviceSuperAgentHost: asFunction((cradle: ApiContainerCradle) => {
+      const authority = cradle.config.managedRunPodAuthority;
+      const store = cradle.managedDeviceTaskStore;
+      if (!authority || !store || !cradle.managedDeviceTaskService) return undefined;
+      return createSuperAgentHost(cradle, store, () => cradle.managedDeviceTaskService!,
+        createTaskAuthBindingService(cradle, store, authority.resolveKnown));
     }).singleton(),
 
     runExecutionBackend: asFunction((cradle: ApiContainerCradle) => {

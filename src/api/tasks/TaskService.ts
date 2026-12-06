@@ -1,3 +1,4 @@
+import { placedOnceWorkerInvocation } from '../runs/ScheduledLocalRun';
 import { withTaskResumeStage } from './TaskResumeDiagnostics';
 import { updateRunApprovalSession } from '../runs/RunApproval';
 import { cancelRun } from '../runs/RunCancellation';
@@ -153,7 +154,8 @@ export class TaskService<TContext = StoreContext> {
       createdAt: now,
     });
     const deviceId = input.executionDeviceId;
-    if (deviceId !== undefined && (triggerKind === TaskTriggerKind.ONCE ||
+    const placedWorker = triggerKind === TaskTriggerKind.ONCE && agentRole === 'worker' && Boolean(parentTaskId) && runner === 'pi:pi';
+    if (deviceId !== undefined && ((triggerKind === TaskTriggerKind.ONCE && !placedWorker) ||
         !await this.options.bindExecutionDevice?.({ id: taskId, workspace: input.workspace, runner, authBinding, deviceId }, context))) {
       throw new Error('所选设备未授权执行此任务或访问此工作区');
     }
@@ -200,6 +202,7 @@ export class TaskService<TContext = StoreContext> {
     await this.store.saveTask(task, context);
 
     if (triggerKind === TaskTriggerKind.ONCE) {
+      if (deviceId !== undefined) return this.materializer.materializeManual(task, context);
       const materialized = await this.materializer.materialize({
         task,
         context,
@@ -319,7 +322,8 @@ export class TaskService<TContext = StoreContext> {
 
   public async runNow(id: string, context: TContext, invocation?: ManualTaskRunInvocation): Promise<MaterializedTaskRun> {
     const task = await this.store.loadTask(id, context);
-    if (!task.authBinding || ![TaskStatus.ACTIVE, TaskStatus.BLOCKED].includes(task.status as 'active' | 'blocked')) throw new Error('Only scheduled AI tasks can run');
+    if (!task.authBinding || (task.status !== TaskStatus.ACTIVE && task.status !== TaskStatus.BLOCKED &&
+        !placedOnceWorkerInvocation(task))) throw new Error('Only scheduled AI tasks can run');
     return this.materializer.materializeManual(task, context, invocation);
   }
 

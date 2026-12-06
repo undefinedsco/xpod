@@ -9,8 +9,7 @@ import type {
 import type {
   ApprovalFeed, ApprovalReceiptSink, LocalPendingApproval, ToolRecoveryDecision,
 } from './PiDurableToolRecovery';
-import type { LocalPendingToolRecovery } from './PiDurableHarnessHost';
-import type { PiDurableHarnessHost } from './PiDurableHarnessHost';
+import type { LocalPendingToolRecovery, LocalWorkerMessageReceipt, PiDurableHarnessHost } from './PiDurableHarnessHost';
 import { watchLocalPiRuns } from './reconcileLocalPiRuns';
 import { runExecutionScopeKey, type RunProjectionScope } from './RunProjectionIdentity';
 import type { RunProjectionOutbox } from './RunProjectionOutbox';
@@ -165,6 +164,56 @@ export class LocalPiRunDevice {
     // not determine whether that transaction has already been acknowledged.
     this.requestLocalRecovery();
     return receipt;
+  }
+
+  /** The calling control plane must already have authorized this Run; inbox identity is (runId, deviceId, messageId). */
+  public async acceptWorkerMessage(
+    input: { runId: string; attemptId?: string; messageId: string; text: string },
+    authority: RunProjectionScope,
+  ): Promise<LocalWorkerMessageReceipt> {
+    const binding = this.workerMessageBinding(input.runId, authority);
+    if (!binding) return { status: 'closed' };
+    const active = await this.host.isRunSubmissionActive(binding);
+    return this.options.dispatch.acceptWorkerMessage({
+      runId: input.runId,
+      messageId: input.messageId,
+      text: input.text,
+      active,
+    });
+  }
+
+  public async readWorkerMessageReceipt(
+    input: { runId: string; attemptId?: string; messageId: string },
+    authority: RunProjectionScope,
+  ): Promise<LocalWorkerMessageReceipt> {
+    if (this.closed) return { status: 'missing' };
+    const admitted = this.options.dispatch.findProjection(input.runId, authority);
+    if (!admitted?.seed.task) return { status: 'missing' };
+    const native = this.options.dispatch.confirmedSubmission(admitted.receipt);
+    const active = native
+      ? await this.host.isRunSubmissionActive({ requestId: admitted.receipt.requestId, ...native })
+      : false;
+    return this.options.dispatch.readWorkerMessageReceipt({
+      runId: input.runId,
+      messageId: input.messageId,
+      active,
+    });
+  }
+
+  private workerMessageBinding(
+    runId: string,
+    authority: RunProjectionScope,
+  ): LocalRunApprovalBinding | undefined {
+    if (this.closed) return undefined;
+    const admitted = this.options.dispatch.findProjection(runId, authority);
+    if (!admitted?.seed.task) return undefined;
+    const native = this.options.dispatch.confirmedSubmission(admitted.receipt);
+    return native && {
+      runId,
+      attemptId: admitted.receipt.attemptId,
+      requestId: admitted.receipt.requestId,
+      ...native,
+    };
   }
 
   public scheduledReceiptForScope(requestId: string, scope: RunProjectionScope): ScheduledLocalRunReceipt | undefined {
