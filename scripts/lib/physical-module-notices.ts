@@ -5,11 +5,11 @@ import type {BigIntStats} from 'node:fs';
 import {openSync,closeSync,readSync,fstatSync,constants,existsSync,lstatSync,mkdirSync,readFileSync,readdirSync,writeFileSync,realpathSync} from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {verifyMitGrantText,verifyIscGrantText,explicitLicenseConflicts} from './independent-admission/legal-admission';
+import {verifyMitGrantText,verifyIscGrantText,explicitLicenseConflicts} from './legal-grant-text';
 import {createHash} from 'node:crypto';
 import {gunzipSync} from 'node:zlib';
 import {inspectNoticeSourceArchive,inspectNoticeGitObjectPaths,inspectPiDurableNoticeSourceArchive,NOTICE_SOURCE_ARCHIVE_PACKED_BYTES,PI_DURABLE_NOTICE_SOURCE_ARCHIVE_PACKED_BYTES} from './notice-source-archive';
-import {inspectRegistryLegalArchive,registryLegalLockEntries,REGISTRY_LEGAL_ORIGINAL_LIMITS} from './independent-admission/legal-registry-originals';
+import {inspectRegistryLegalArchive,registryLegalLockEntries,REGISTRY_LEGAL_ORIGINAL_LIMITS} from './registry-legal-archive';
 import { isNativeBinary } from './physical-module-native';
 const hash=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
 

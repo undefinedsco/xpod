@@ -11,6 +11,8 @@ import { PI_DURABLE_PRODUCT_WORKFLOW } from '../../pi-durable/product-contract';
 import { piDurableRegistryPlacementDifferences } from './pi-durable-registry-comparison';
 import type { CollectedArtifactMember, DerivedSourceView } from './artifact-contract';
 const { inspectTarballBuffer } = createRequire(import.meta.url)('../../workspace-package-payload.cjs');
+import { REGISTRY_LEGAL_ORIGINAL_LIMITS, ORIGINAL_REPRESENTATIONS, type OriginalRepresentation, parseImmutableBunLock, registryLegalLockEntries, inspectRegistryLegalArchive, inspectOriginalArchive, REGISTRY_INTEGRITY } from '../registry-legal-archive';
+export { REGISTRY_LEGAL_ORIGINAL_LIMITS, registryLegalLockEntries, inspectRegistryLegalArchive };
 function fail(message: string): never { throw Error('Legal registry originals: ' + message); }
 const digest = (bytes: Buffer, algorithm = 'sha256') => createHash(algorithm).update(bytes).digest();
 export interface RegistryLegalOriginalView {
@@ -23,7 +25,6 @@ export interface RegistryLegalOriginalView {
   readMember(name: string): Buffer;
   readMemberRange(name: string, offset: number, length: number): Buffer;
 }
-export const REGISTRY_LEGAL_ORIGINAL_LIMITS = Object.freeze(registryOriginalLimits);
 export const VERIFIER_REGISTRY_ORIGINAL_PACKAGES = Object.freeze(['jose', '@inrupt/solid-client-authn-core',
   '@inrupt/solid-client-authn-browser', 'oidc-provider', '@undefineds.co/drizzle-solid', '@solid/community-server'] as const);
 const scope = new Set<string>(VERIFIER_REGISTRY_ORIGINAL_PACKAGES);
@@ -39,11 +40,6 @@ export const VERIFIER_REGISTRY_ORIGINAL_SRI: Readonly<Record<string, string>> = 
 /** Program-side representation roles share one validator and one issuer.
  * Held build originals use existing module bounds; online legal acquisition
  * retains its original smaller package/group policy without a caller override. */
-const ORIGINAL_REPRESENTATIONS=Object.freeze({
-  online:Object.freeze({packed:registryOriginalLimits.packagePackedBytes,expanded:registryOriginalLimits.packageExpandedBytes,members:20000}),
-  'retained-build':Object.freeze({packed:moduleArtifactLimits.shardBytes,expanded:moduleArtifactLimits.shardBytes,members:moduleArtifactLimits.members}),
-});
-type OriginalRepresentation=keyof typeof ORIGINAL_REPRESENTATIONS;
 /** Bounded gzip byte accounting, not a tar/parser or an original issuer.
  * Concatenated gzip members are counted fully; an ISIZE footer is insufficient. */
 export async function measureRegistryArchiveExpansion(archive: Buffer, maximum: number, signal: AbortSignal, check?:()=>void): Promise<number> {
@@ -87,38 +83,8 @@ export function assertRegistryLegalOriginalCustody(value: unknown): void {
   // Metadata, tar and member originals are private retained Buffers. Every
   // reader returns copies; no caller or mutable disk path owns these bytes.
 }
-type ImmutableBunLock = { lockfileVersion?: unknown; packages?: unknown; workspaces?: unknown };
-/** Sole immutable lock parse (Bun JSONC trailing commas, never evaluation). */
-function parseImmutableBunLock(bytes: Buffer): { lockfileVersion: 1; packages: Record<string, unknown>; workspaces?: Record<string, unknown> } {
-  const text = bytes.toString('utf8');
-  // Bun lock files contain trailing commas. Remove them only outside strings.
-  let clean = '', quoted = false, escaped = false;
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i]!;
-    if (quoted) { clean += char; if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; continue; }
-    if (char === '"') quoted = true;
-    if (char === ',' && /^\s*[}\]]/u.test(text.slice(i + 1))) continue;
-    clean += char;
-  }
-  const lock = JSON.parse(clean) as ImmutableBunLock;
-  if (lock.lockfileVersion !== 1 || !lock.packages || typeof lock.packages !== 'object') fail('unsupported immutable Bun lock');
-  return lock as { lockfileVersion: 1; packages: Record<string, unknown>; workspaces?: Record<string, unknown> };
-}
 const REGISTRY_PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u;
 const REGISTRY_PACKAGE_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u;
-const REGISTRY_INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/u;
-/** Parse Bun's JSONC data, never evaluate the immutable candidate lock. */
-export function registryLegalLockEntries(bytes: Buffer): Map<string, string> {
-  const lock = parseImmutableBunLock(bytes), entries = new Map<string, string>();
-  for (const row of Object.values(lock.packages)) {
-    if (!Array.isArray(row) || typeof row[0] !== 'string') continue;
-    const integrity = row[row.length - 1];
-    if (typeof integrity !== 'string' || !REGISTRY_INTEGRITY.test(integrity)) continue;
-    if (entries.has(row[0]) && entries.get(row[0]) !== integrity) fail('conflicting lock identities');
-    entries.set(row[0], integrity);
-  }
-  return entries;
-}
 export interface RegistryLegalLockLayoutEntry {
   readonly logicalPath: string; readonly name: string; readonly version: string; readonly integrity: string;
 }
@@ -213,22 +179,6 @@ export function registryLegalLockLayoutEntries(bytes: Buffer): readonly Registry
     rows.push(Object.freeze({ logicalPath, name: coordinate.name, version: coordinate.version, integrity }));
   }
   return Object.freeze(rows);
-}
-/** Pure original-format validation. Returning these bytes never issues the
- * operational registry capability; only the fixed transport below can do so. */
-export function inspectRegistryLegalArchive(identity: { name: string; version: string; integrity: string }, metadataBytes: Buffer, archive: Buffer, maximumExpanded = 32 * 1024 ** 2): { entries: any[]; manifest: any } {
-  return inspectOriginalArchive(identity,metadataBytes,archive,maximumExpanded,'online');
-}
-function inspectOriginalArchive(identity:{name:string;version:string;integrity:string},metadataBytes:Buffer,archive:Buffer,maximumExpanded:number,role:OriginalRepresentation):{entries:any[];manifest:any}{
-  const bounds=ORIGINAL_REPRESENTATIONS[role];
-  if(archive.length>bounds.packed||metadataBytes.length>registryOriginalLimits.metadataBytes||!Number.isSafeInteger(maximumExpanded)||maximumExpanded<1||maximumExpanded>bounds.expanded)fail('original parser byte budget exceeded');
-  const metadata = JSON.parse(metadataBytes.toString());
-  if (metadata.name !== identity.name || metadata.version !== identity.version || metadata.dist?.integrity !== identity.integrity) fail('original metadata identity differs');
-  if ('sha512-' + digest(archive, 'sha512').toString('base64') !== identity.integrity) fail('original archive SRI differs');
-  const inspected = inspectTarballBuffer(archive, { expandedBytes: maximumExpanded, members: bounds.members, gnuLongNames: true });
-  if (inspected.manifest.name !== identity.name || inspected.manifest.version !== identity.version) fail('original archive identity differs');
-  for (const row of inspected.entries) if (!row.path.startsWith('package/')) fail('registry original outside package');
-  return inspected;
 }
 /** Fixed official-registry GET only. Coordinates must be present in both the
  * actual collected package and its immutable Git lock. No callback can issue
