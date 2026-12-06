@@ -5,6 +5,8 @@ import type { DeviceTaskExecutors } from '../../src/api/runs/AgentRuntimeTypes';
 import { resolveDataResource } from '../../src/api/runs/store';
 import { readRunApprovalDeliveryMarker, RUN_APPROVAL_DELIVERY_METADATA, type RunApprovalDeliveryMarker } from '../../src/shared/run-approval-delivery-marker';
 import { randomUUID } from 'node:crypto';
+import { appendFileSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
 import { drizzle, type SolidAuthSession } from '@undefineds.co/drizzle-solid';
 import { approvalResource, runResource, sessionResource, threadResource, decideApprovalRequest, RunStepType, type ApprovalRow } from '@undefineds.co/models';
 
@@ -282,6 +284,20 @@ class LiveTaskEvidenceError extends Error {
 }
 
 /** Read only a small error envelope; never retain or report its contents. */
+/**
+ * The public evidence keeps closed error tokens only. When the workflow names a
+ * private directory, the server's own error body is kept there too; the workflow
+ * seals that directory to the maintainers' key (docs/RELEASE.md, 失败排查).
+ */
+const privateDiagnosticsDir = process.env.XPOD_LIVE_PRIVATE_DIAGNOSTICS_DIR?.trim();
+const recordPrivateTaskHttpError = privateDiagnosticsDir
+  ? (method: string, route: string, status: number, body: string | undefined): void => {
+    mkdirSync(privateDiagnosticsDir, { recursive: true });
+    appendFileSync(path.join(privateDiagnosticsDir, 'task-http-errors.jsonl'),
+      `${JSON.stringify({ method, route, status, body: body?.slice(0, 4096) })}\n`);
+  }
+  : undefined;
+
 async function taskHttpErrorToken(response: Response): Promise<Pick<LiveTaskFailureDetails, 'taskResumeStage' | 'taskResumeErrorType' | 'taskResumeFailure' | 'runDocumentHttpStatus'> & { taskError: TaskHttpErrorToken; errorEnvelope: TaskErrorEnvelope }> {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
@@ -654,7 +670,9 @@ export async function acceptLiveTaskApproval(options: {
       const validStatus = Number.isInteger(response.status) && response.status >= 100 && response.status <= 599;
       const error = new LiveTaskEvidenceError(`Task ${method} ${route.split('?')[0]} HTTP ${validStatus ? response.status : 'unknown'}`);
       if (validStatus) error.httpStatus = response.status;
+      const privateBody = recordPrivateTaskHttpError && response.clone().text().catch(() => undefined);
       Object.assign(error, await taskHttpErrorToken(response));
+      if (privateBody) recordPrivateTaskHttpError!(method, route.split('?')[0], response.status, await privateBody);
       throw error;
     }
     return response.json() as Promise<T>;
