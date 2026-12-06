@@ -138,16 +138,14 @@ test('receipt facts reject missing materials, source substitution and terms drif
   python(`with tempfile.TemporaryDirectory(dir=base) as directory:
  out=pathlib.Path(directory);stage=out/'stage';stage.mkdir();archive=out/'product.tgz';archive.write_bytes(b'tiny contract bytes, not a product archive')
  packed={'archive':str(archive),'sha256':m.sha_file(archive),'integrity':'sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode(),'members':1}
- declaration={'name':'@undefineds.co/xpod-api-darwin-arm64','cliApiVersion':1};version='0.0.0-preview.1';source='a'*40
- records={'package.json':{'name':declaration['name'],'version':version,'private':True,'xpodModule':{'id':'api','platform':'darwin','arch':'arm64','cliApiVersion':1}},'provenance/source-inventory.json':{'sourceAuthority':{'sourceCommit':source,'dirty':False}},'provenance/release-status.json':{'sourceAuthority':{'sourceCommit':source,'dirty':False}},'provenance/publication.json':{'mode':'preview','version':version,'sourceCommit':None},'provenance/terms/index.json':{'status':'original-material-collection','legalClearance':False,'missingNamedOriginalTerms':[{'name':'missing-original','version':'1.0.0'}]}}
+ declaration={'name':'@undefineds.co/xpod-api','cliApiVersion':1};version='0.0.0-preview.1';source='a'*40
+ records={'package.json':{'name':declaration['name'],'version':version,'private':True,'xpodModule':{'id':'api','platform':'any','arch':'any','cliApiVersion':1}},'provenance/source-inventory.json':{'sourceAuthority':{'sourceCommit':source,'dirty':False}},'provenance/release-status.json':{'sourceAuthority':{'sourceCommit':source,'dirty':False}},'provenance/publication.json':{'mode':'preview','version':version,'sourceCommit':None},'provenance/terms/index.json':{'status':'original-material-collection','legalClearance':False,'missingNamedOriginalTerms':[{'name':'missing-original','version':'1.0.0'}]}}
  for name,value in records.items():
   p=stage/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps(value))
  value=m.collect_facts(out,packed,source,version,declaration,'darwin-arm64');assert value['missingNamedOriginalTerms']==[{'name':'missing-original','version':'1.0.0'}]
  for target in ['darwin-arm64','darwin-x64','linux-arm64','linux-x64']:
-  platform,arch=target.split('-');decl=dict(declaration,name='@undefineds.co/xpod-api-'+target)
-  product=dict(records['package.json'],name=decl['name'],xpodModule=dict(records['package.json']['xpodModule'],platform=platform,arch=arch))
-  (stage/'package.json').write_text(json.dumps(product))
-  m.collect_facts(out,packed,source,version,decl,target)
+  # One cross-platform package: every target accepts the same any manifest.
+  m.collect_facts(out,packed,source,version,declaration,target)
  (stage/'package.json').write_text(json.dumps(records['package.json']))
  for name,delta in [('provenance/release-status.json',{'sourceAuthority':{'sourceCommit':'b'*40,'dirty':False}}),('provenance/terms/index.json',{'legalClearance':True})]:
   p=stage/name;original=p.read_bytes();p.write_text(json.dumps(dict(records[name],**delta)))
