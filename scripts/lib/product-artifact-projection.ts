@@ -1,4 +1,4 @@
-import { PUBLICATION_DISK_LIMITS } from './independent-admission/publication-disk-budget';
+import { PUBLICATION_DISK_LIMITS } from './publication-disk-budget';
 import moduleArtifactLimits from './module-artifact-limits.json';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';

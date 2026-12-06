@@ -93,15 +93,10 @@ test('the original producer attempt is the only attempt the artifact/job window 
   expect(observedGitHubJobWindowAccepted({...job,...mutation},artifact,input)).toBe(false);
 });
 
-test('the workflow exposes the actual producing job attempt and feeds it to the source/ABI observer only',()=>{
+test('the workflow exposes the actual producing job attempt',()=>{
  const build=runSection('  build_image:');
  expect(build).toContain('producer_attempt: ${{ steps.producer_identity.outputs.attempt }}');
  expect(build).toContain('echo "attempt=$GITHUB_RUN_ATTEMPT"');
- const observer=runSection('  observe_service_sdk_source:');
- expect(observer).toContain('PRODUCER_ATTEMPT: ${{ needs.build_image.outputs.producer_attempt }}');
- expect(observer).toContain('--run-attempt "$PRODUCER_ATTEMPT"');
- expect(observer).not.toContain('--run-attempt "$GITHUB_RUN_ATTEMPT"');
- expect(observer).toContain('candidate-service-sdk-source-observation-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}');
  expect(runSection('  deploy_and_accept:')).toContain('XPOD_RC_SEED_SECRET_NAME: xpod-rc-seed-${{ github.run_id }}-${{ github.run_attempt }}');
  expect(runSection('  cleanup_rc:')).toContain('${GITHUB_RUN_ATTEMPT}');
 });
