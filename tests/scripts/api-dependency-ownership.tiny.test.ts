@@ -169,14 +169,16 @@ it('locks the current Pi SDK at 1.7.0 in both application manifests and the API 
       delete unchanged['@zed-industries/codex-acp'];
     }
     // The Pi 1.7 candidate replaces the historical CLI with the programmatic SDK
-    // runtime. Root additionally carries the SDK's own runtime peers; the API
-    // manifest declares only what its capability bundles load.
+    // runtime. Root additionally carries the SDK's own runtime peers and the
+    // durable SDK its tsc-built Pi device library loads; the API manifest
+    // declares only what its capability bundles load (the bundle inlines it).
     const piRuntime = {
       '@earendil-works/pi-ai': '1.7.0',
       [sdk]: '1.7.0',
       ...(file === 'package.json'
         ? {
           '@earendil-works/chord': '1.7.0',
+          '@earendil-works/pi-durable': '1.7.0',
           '@earendil-works/pi-schema': '1.7.0',
           tar: '^7.5.3',
         }

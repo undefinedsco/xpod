@@ -104,7 +104,7 @@ function bundledSdkVersions(inputs: readonly string[]): { name: string; version:
   const durable = rows.find(row => row.name === '@earendil-works/pi-durable');
   if (!durable) throw new Error('The actual durable SDK is missing from the artifact');
   if (rows.some(row => row.version !== durable.version)) throw new Error('Bundled Pi SDK versions are not one approved set');
-  const declared = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).devDependencies?.['@earendil-works/pi-durable'];
+  const declared = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).dependencies?.['@earendil-works/pi-durable'];
   if (declared !== durable.version) throw new Error('The root Pi SDK contract differs from the checked-in lock');
   return rows;
 }
