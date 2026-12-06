@@ -258,9 +258,13 @@ jobs:
             --repository "${REPOSITORY}" --profile "${SDK_PROFILE}" --target "${SDK_TARGET}" \
             --input-hash "${INPUT_HASH}" --out "${RUNNER_TEMP}/sdk-normal-proof-candidate"
 
+      # This selection has hung without output until the 6-hour job limit
+      # (2026-12-05, 2026-12-06), holding the RC queue. It still fails closed; the
+      # bound only makes a hang fail in minutes instead of hours.
       - name: Select and authenticate the retained normal SDK proof
         id: normal_select
         if: ${{ steps.normal_proof.outputs.found == 'true' }}
+        timeout-minutes: 20
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
