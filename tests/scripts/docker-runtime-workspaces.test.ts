@@ -43,7 +43,7 @@ describe('Docker runtime workspace packaging', () => {
 
   it('installs the service workspace closure before copying it into the runtime image', async () => {
     const dockerfile = await readFile(new URL('../../Dockerfile', import.meta.url), 'utf8');
-    expect(dockerfile).toContain('FROM node:22-bookworm AS build');
+    expect(dockerfile).toContain('FROM node:24.23.0-bookworm AS build');
     expect(dockerfile).toContain('FROM qlever-local-runtime AS runtime');
     expect(dockerfile).toContain('COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun');
     expect(dockerfile).toContain('bun --no-env-file dist/runtime/service-entry.js start');
