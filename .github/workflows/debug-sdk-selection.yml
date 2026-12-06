@@ -1,0 +1,40 @@
+# Temporary read-only probe for the RC stall at the retained SDK proof selection.
+# It builds and pushes nothing; the PR that carries it is closed after the run.
+name: Debug SDK proof selection
+on:
+  pull_request:
+    paths: ['.github/workflows/debug-sdk-selection.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        attempt: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      - name: Candidate and selection with stage trace
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          XPOD_ACQUISITION_TRACE: '1'
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/cand"
+          python3 qlever/scripts/sdk-normal-build-proof.py candidate --repository "$GITHUB_REPOSITORY" \
+            --profile service-trixie --target linux-x64 \
+            --input-hash 561606c9f6410f9c34fb62cd0aaac313fcf7e79f14c89465a9cd1b30ab58f66f --out "$out"
+          echo "selector start $(date -u +%T)"
+          status=0
+          timeout --signal=TERM 20m bun scripts/select-normal-sdk-proof.ts --candidate "$out/candidate.json" \
+            --out "${RUNNER_TEMP}/sel.json" --acquisition "${RUNNER_TEMP}/acq" || status=$?
+          echo "selector exit $status at $(date -u +%T)"
