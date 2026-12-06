@@ -9,7 +9,7 @@
 import {test,expect} from 'bun:test';
 import {createHash} from 'node:crypto';
 import {inspectNormalBuildSdkMasterBinding,NORMAL_BUILD_MODEL} from '../../scripts/lib/independent-admission/qlever-sdk-normal-build';
-import gates from '../../scripts/lib/independent-admission/normal-sdk-gates.json';
+import gates from '../../qlever/normal-sdk-gates.json';
 
 const sha=(value:Buffer|string)=>createHash('sha256').update(value).digest('hex');
 const ref=(path:string,body:Buffer|string)=>{const bytes=Buffer.from(body);return {path,bytes:bytes.length,sha256:sha(bytes)};};

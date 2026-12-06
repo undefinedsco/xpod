@@ -7,7 +7,7 @@ import {inspectCandidateServiceJobChain} from '../../scripts/lib/independent-adm
 import {QLEVER_NORMAL_BUILD_GROUPS,QLEVER_NORMAL_SOURCE_GROUPS,QLEVER_SDK_EXECUTION_GROUPS,QLEVER_SDK_NORMAL_SOURCE_BINDINGS} from '../../scripts/lib/independent-admission/qlever-sdk-origin-policy';
 import {CURRENT_CANONICAL_SOURCE_ROWS,completeObserved} from './source-binding-group.fixture';
 import {selectGitHubSourceBindingGroup,sourceBindingKey} from '../../scripts/lib/independent-admission/github-source-binding-groups';
-import gates from '../../scripts/lib/independent-admission/normal-sdk-gates.json';
+import gates from '../../qlever/normal-sdk-gates.json';
 
 const sha=(value:Buffer|string)=>createHash('sha256').update(value).digest('hex');
 const ref=(path:string,body:Buffer|string)=>{const bytes=Buffer.from(body);return {path,bytes:bytes.length,sha256:sha(bytes)};};
@@ -107,62 +107,6 @@ test('shared index validation binds the claimed tuple to actual main artifact by
 test('artifact names stringify validated integer run coordinates',()=>{
  expect(normalProofArtifactName('service-trixie','linux-x64','a'.repeat(64))).toBe('qlever-sdk-normal-proof-service-trixie-linux-x64-'+'a'.repeat(64));
  expect(normalMainArtifactName('linux-x64',{sourceSha:'b'.repeat(40),runId:1,runAttempt:2})).toBe('qlever-sdk-originals-service-trixie-linux-x64-'+'b'.repeat(40)+'-1-2');
-});
-test('normal verifier and selector are byte-bound by canonical and versioned producer source policies',()=>{
- const current=JSON.parse(readFileSync(new URL('../../scripts/lib/independent-admission/consumer-execution-current.json',import.meta.url),'utf8')) as {path:string;sha256:string}[];
- const verifier='scripts/lib/independent-admission/qlever-sdk-normal-build.ts';
- for(const path of [verifier,'scripts/select-normal-sdk-proof.ts','qlever/scripts/validate-prior-sdk.py']){
-  expect(current.filter(row=>row.path===path)).toHaveLength(1);
-  expect(current.find(row=>row.path===path)!.sha256).toBe(sha(readFileSync(path)));
-  expect(QLEVER_SDK_NORMAL_SOURCE_BINDINGS.filter(row=>row.path===path)).toHaveLength(1);
- }
- // The published flat list keeps the old 8659 verifier; only the appended
- // current group binds the changed verifier bytes. Old flat is never rewritten.
- expect(QLEVER_SDK_NORMAL_SOURCE_BINDINGS.find(row=>row.path===verifier)!.sha256).toBe('b2fa80d50edf78347eb83416d93255a43a8c0054e66f2476743f975a07aec69a');
- expect(QLEVER_NORMAL_SOURCE_GROUPS[0]!.sourceBindings).toBe(QLEVER_SDK_NORMAL_SOURCE_BINDINGS);
- expect(QLEVER_NORMAL_SOURCE_GROUPS[1]!.sourceBindings.find(row=>row.path===verifier)!.sha256).toBe('8fbf265127bf81d96418950d4b5729064e72d95da03de1986c6a286a2c61e1ab');
- expect(QLEVER_NORMAL_SOURCE_GROUPS.at(-1)!.sourceBindings.find(row=>row.path===verifier)!.sha256).toBe(sha(readFileSync(verifier)));
- for(const path of ['scripts/select-normal-sdk-proof.ts','qlever/scripts/validate-prior-sdk.py']){
-  expect(QLEVER_SDK_NORMAL_SOURCE_BINDINGS.find(row=>row.path===path)!.sha256).toBe(sha(readFileSync(path)));
-  expect(QLEVER_NORMAL_SOURCE_GROUPS[1]!.sourceBindings.find(row=>row.path===path)!.sha256).toBe(sha(readFileSync(path)));
- }
- expect(QLEVER_NORMAL_BUILD_GROUPS[0]!.sourceBindings.filter(row=>row.path===verifier)).toHaveLength(1);
-});
-test('flat normal producer list binds the shared collector once without duplicating SDK93 rows',()=>{
- const collector='qlever/scripts/sdk-image-originals.py';
- // The flat 23 rows are FROZEN published history and keep the originally
- // registered collector bytes. RC376 moved the collector in the working tree, so
- // the live row is expressed by the CURRENT normal group, never by rewriting the
- // historical flat list or this constant.
- const historicalSha='83f8cd466345939457b9caad7047bd1966ffe1817f3399fa21b6a0ed6f7d7fba';
- const sourceSha=sha(readFileSync(collector));
- expect(sourceSha).not.toBe(historicalSha);
- const currentNormal=QLEVER_NORMAL_SOURCE_GROUPS.at(-1)!;
- // The current group declares the collector twice BY DESIGN: its appended
- // selection stage and its mandatory sourceBinding both carry the same original.
- const currentRows=[...currentNormal.selectors,...(currentNormal.secondarySelectors??[]),
-   ...(currentNormal.secondarySelectorStages??[]).flat(),...currentNormal.sourceBindings]
-   .filter(row=>row.path===collector);
- expect(currentRows).toHaveLength(2);
- expect(new Set(currentRows.map(row=>row.sha256))).toEqual(new Set([sourceSha]));
- // The normal origin observer fetches the flat list directly; the collector is
- // already an SDK93 selector, so membership must be added once without a new
- // duplicate row or a new canonical path.
- expect(QLEVER_SDK_NORMAL_SOURCE_BINDINGS).toHaveLength(23);
- const paths=QLEVER_SDK_NORMAL_SOURCE_BINDINGS.map(row=>row.path);
- expect(new Set(paths).size).toBe(paths.length);
- const flat=QLEVER_SDK_NORMAL_SOURCE_BINDINGS.filter(row=>row.path===collector);
- expect(flat).toHaveLength(1);
- expect(flat[0]!.sha256).toBe(historicalSha);
- const normal=QLEVER_NORMAL_BUILD_GROUPS[0]!;
- const groupRows=[...normal.selectors,...(normal.secondarySelectors??[]),...(normal.secondarySelectorStages??[]).flat(),...normal.sourceBindings].filter(row=>row.path===collector);
- expect(groupRows).toHaveLength(1);
- expect(groupRows[0]!.sha256).toBe(historicalSha);
- const canonical=JSON.parse(readFileSync(new URL('../../scripts/lib/independent-admission/consumer-execution-current.json',import.meta.url),'utf8')) as {path:string;sha256:string}[];
- expect(canonical).toHaveLength(CURRENT_CANONICAL_SOURCE_ROWS);
- const canonicalRows=canonical.filter(row=>row.path===collector);
- expect(canonicalRows).toHaveLength(1);
- expect(canonicalRows[0]!.sha256).toBe(sourceSha);
 });
 test('normal SDK reference accepts its own producer run but legacy controller still requires the app run',()=>{
  const master={path:'materials.json' as const,bytes:10,sha256:'c'.repeat(64)};

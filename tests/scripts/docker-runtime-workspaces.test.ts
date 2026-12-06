@@ -67,7 +67,6 @@ describe('Docker runtime workspace packaging', () => {
     for (const file of [
       '.dockerignore',
       'scripts/lib/module-artifact-limits.json',
-      'scripts/lib/independent-admission/normal-sdk-gates.json',
       'scripts/agentfs-native-ci/supervise.py',
       'docker/qlever-runtime-sdk/Dockerfile.normal',
       'docker/qlever-runtime-sdk/Dockerfile.normal.incremental',
@@ -77,10 +76,12 @@ describe('Docker runtime workspace packaging', () => {
       expect(lines.filter(line => line === `!${file}`), file).toHaveLength(1);
     }
     expect(lines).toContain('!qlever/');
+    // The SDK gates sit under qlever/, which the line above already admits.
+    expect(existsSync(path.join(new URL('../../', import.meta.url).pathname, 'qlever/normal-sdk-gates.json'))).toBe(true);
     const dockerfiles = await Promise.all(['Dockerfile.normal', 'Dockerfile.normal.incremental'].map(file =>
       readFile(new URL(`../../docker/qlever-runtime-sdk/${file}`, import.meta.url), 'utf8')));
     for (const dockerfile of dockerfiles) {
-      expect(dockerfile).toContain('COPY scripts/lib/independent-admission/normal-sdk-gates.json');
+      expect(dockerfile).toContain('COPY qlever/normal-sdk-gates.json');
       expect(dockerfile).toContain('COPY scripts/lib/module-artifact-limits.json');
       expect(dockerfile).toContain('COPY scripts/agentfs-native-ci/supervise.py');
     }

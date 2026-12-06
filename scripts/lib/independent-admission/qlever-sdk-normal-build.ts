@@ -4,7 +4,7 @@ import {posix} from 'node:path';
 import {derivedSourceView,assertDerivedSourceCurrent} from './source-context';
 import {assertCollectedNativeOriginalMembersCurrent} from './native-original-collector';
 import limits from '../module-artifact-limits.json';
-import gates from './normal-sdk-gates.json';
+import gates from '../../../qlever/normal-sdk-gates.json';
 const SMALL_MEMBER_BYTES=8*1024**2;
 
 export const NORMAL_BUILD_MODEL='normal-build-v1' as const;
