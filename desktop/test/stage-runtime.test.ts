@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { stageDesktopRuntime, promoteDesktopRuntime, materializeCapabilitySeed, requiredServiceCapabilities, cssNativeMaterials } from '../scripts/stage-runtime';
-import { DEFAULT_SERVICE_MODULES, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
+import { DEFAULT_SERVICE_MODULES, MODULE_ANY_PLATFORM, moduleIsCrossPlatform, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
 const { EMBEDDED_SOURCE_RELATIVE_PATH, EMBEDDED_SOURCE_MANIFEST_RELATIVE_PATH } = createRequire(import.meta.url)('../../scripts/platform-binaries.cjs');
 
 function materialFixture(prefix: string): string {
@@ -31,7 +31,8 @@ function injectedCapabilities(version: string) {
         size: Buffer.byteLength(body), mode: 0o644 }];
       writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({
         name: modulePackageName(id, process.platform, process.arch), version,
-        xpodModule: { schemaVersion: 1, id, cliApiVersion: 1, platform: process.platform, arch: process.arch,
+        xpodModule: { schemaVersion: 1, id, cliApiVersion: 1,
+          ...(moduleIsCrossPlatform(id) ? { platform: MODULE_ANY_PLATFORM, arch: MODULE_ANY_PLATFORM } : { platform: process.platform, arch: process.arch }),
           entry, files } }));
       produced.push({ id, packageRoot, version });
     }

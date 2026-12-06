@@ -12,8 +12,10 @@
  * change; every other file keeps its bytes and mode. The stamped tarball is what the
  * package check, install check and publish then use.
  *
- * `--publishable` can clear `private` for other module archives. API previews stay
- * private because repository metadata does not verify release materials.
+ * `--publishable` clears `private` for any module archive; only the module-release
+ * publish mode passes it. A public module rests on the release checks themselves
+ * (licence gate, NOTICE, install checks, npm provenance), not on per-module approval
+ * (docs/module-publication-v2.md §10, 2026-12-06 decision for the API).
  *
  * Usage: bun scripts/module-release/stamp-repository.ts <in.tgz> <out.tgz> --directory <packages/xpod-…> [--publishable]
  */
@@ -55,11 +57,6 @@ export async function stampRepository(input: string, output: string, directory: 
     const manifestPath = path.join(work, 'package', 'package.json');
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
 
-    if (publishable && (directory === 'packages/xpod-api' ||
-        manifest.xpodModule?.id === 'api' ||
-        (typeof manifest.name === 'string' && manifest.name.startsWith('@undefineds.co/xpod-api-')))) {
-      throw new Error('API publication requires verified release materials; repository stamping cannot make an API archive public');
-    }
     const existing = manifest.repository;
     if (existing !== undefined && JSON.stringify(existing) !== JSON.stringify({ type: 'git', url: RELEASE_REPOSITORY_URL, directory })) {
       throw new Error(`package already names a different repository: ${JSON.stringify(existing)}`);

@@ -152,3 +152,5 @@ pi 的扩展包是普通 npm 包：只放自己的代码，依赖写在 `depende
 | P4 | 先发布支持依赖安装的 CLI，再首发 `@undefineds.co/xpod-api` 到 `next`，四平台回读安装验收后提升 |
 | P5 | 删除内层 `payload.tar` 形态（`payload-pack.ts`、`ModuleStore` 展开逻辑）：已无模块使用 |
 | P6 | Pi Durable 不再单独发布（2026-12-06）：RC 线上任务验收揭示 `@undefineds.co/xpod-pi-durable-*` 从未发布，Local 运行任务时 `Module pi-durable is unavailable (404)`。设备库随 API 发布，`InstalledPiDurableModule` 直接加载内置库；`module-release` 删除 Pi Durable 的构建、安装、回读与提升任务及 `prepare-pi-durable.ts`。保留的 `physical-module-archive.ts` 改动：跨平台模块（API）打包时清单平台即写 `any`，`check-package.ts` 对其要求 `any`，桌面预置种子与安装共用同一平台匹配 |
+| P7 | API 公开发布（2026-12-06 用户决定）：`stamp-repository.ts` 不再拒绝把 API 包标为可公开，公开发布只依据发布检查本身：许可证检查（拦下不允许的许可与需要提供源码的依赖）、NOTICE、四平台安装验收和 npm provenance。生产脚本记录的第三方许可原文补集仍在 `provenance/terms`，补齐属于后续工作，不再阻断发布 |
+| P8 | API 首发完成（2026-12-06）：`@undefineds.co/xpod-api@0.0.0-preview.1`，`latest` 与 `next` 均指向它，注册表回读与四平台安装验收通过。**新包首次发布**会走 npm 分阶段发布：npm 先建 `0.0.0-stage` 占位版本，真实版本在维护者于 npmjs.com 包页面批准（或 `npm stage list/approve`，需 2FA）前对外 404，发布后的回读会超时失败。批准后重跑失败的 `verify` 即可。已存在的包不受影响。以后首发 CSS、AFS 等新包同样需要维护者批准一次 |

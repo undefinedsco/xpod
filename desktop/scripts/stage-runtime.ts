@@ -5,7 +5,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, re
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_SERVICE_MODULES, MODULE_API_VERSION, MODULE_CATALOG, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
+import { DEFAULT_SERVICE_MODULES, MODULE_ANY_PLATFORM, MODULE_API_VERSION, MODULE_CATALOG, moduleIsCrossPlatform, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
 
 const require = createRequire(import.meta.url);
 const { EMBEDDED_SOURCE_RELATIVE_PATH, EMBEDDED_SOURCE_MANIFEST_RELATIVE_PATH } = require('../../scripts/platform-binaries.cjs') as {
@@ -273,10 +273,13 @@ export function materializeCapabilitySeed(runtimeRoot: string, capabilities: rea
         platform?: string; arch?: string; entry?: string; files?: { path: string; sha256: string; size: number; mode: number }[] };
     };
     const moduleManifest = manifest.xpodModule;
+    // A cross-platform module (the API) declares `any`; every other one this host.
+    const [platform, arch] = moduleIsCrossPlatform(capability.id)
+      ? [MODULE_ANY_PLATFORM, MODULE_ANY_PLATFORM] : [process.platform, process.arch];
     if (manifest.name !== expectedName || manifest.version !== capability.version || !moduleManifest
       || moduleManifest.schemaVersion !== 1 || moduleManifest.id !== capability.id
       || moduleManifest.cliApiVersion !== MODULE_API_VERSION
-      || moduleManifest.platform !== process.platform || moduleManifest.arch !== process.arch
+      || moduleManifest.platform !== platform || moduleManifest.arch !== arch
       || !moduleManifest.entry || !Array.isArray(moduleManifest.files) || !moduleManifest.files.length) {
       throw new Error(`Packaged capability ${capability.id} does not satisfy the shared module contract`);
     }

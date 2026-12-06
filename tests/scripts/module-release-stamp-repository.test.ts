@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { t as listTar } from 'tar';
 import { RELEASE_REPOSITORY_URL, stampRepository } from '../../scripts/module-release/stamp-repository';
@@ -75,21 +75,15 @@ describe('module release repository stamp', () => {
     await expect(stampRepository(input, path.join(path.dirname(input), 'out.tgz'), 'packages/xpod-cli')).rejects.toThrow('already names a different repository');
   });
 
-  it('keeps API archives private and refuses promotion even with a different repository directory', async () => {
-    const input = pack({ name: '@undefineds.co/xpod-api-linux-x64', version: '1.0.0', private: true });
+  it('keeps a package private unless the publish mode asks, for every module', async () => {
+    const input = pack({ name: '@undefineds.co/xpod-api', version: '1.0.0', private: true });
     const kept = path.join(path.dirname(input), 'kept.tgz');
-    const output = path.join(path.dirname(input), 'publishable.tgz');
     await stampRepository(input, kept, 'packages/xpod-api');
     expect(JSON.parse(read(kept, 'package/package.json')).private).toBe(true);
-    for (const directory of ['packages/xpod-api', 'packages/xpod-cli']) {
-      await expect(stampRepository(input, output, directory, { publishable: true })).rejects
-        .toThrow('API publication requires verified release materials');
-      expect(existsSync(output)).toBe(false);
-    }
   });
 
-  it('preserves the CLI and client publication option', async () => {
-    for (const role of ['cli', 'client']) {
+  it('clears private for the CLI, client and API publication', async () => {
+    for (const role of ['cli', 'client', 'api']) {
       const input = pack({ name: `@undefineds.co/xpod-${role}`, version: '1.0.0', private: true });
       const output = path.join(path.dirname(input), 'publishable.tgz');
       await stampRepository(input, output, `packages/xpod-${role}`, { publishable: true });
