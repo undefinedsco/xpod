@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { CSS_SOURCE_PARENT_VERSIONS, reviewedModuleSupervisorSource, reviewedModuleSourceWorkflow, reviewedModuleProducerSource } from '../../scripts/lib/independent-admission/module-source-phases';
+import { CSS_SOURCE_PARENT_VERSIONS, reviewedModuleSupervisorSource, reviewedModuleSourceWorkflow } from '../../scripts/lib/independent-admission/module-source-phases';
 describe('same private origin module source workflow route policy', () => {
   it('preserves exact reviewed parent/producer versions and rejects unknown or mixed source tuples', () => {
     const input = { workflowPath: '.github/workflows/css-native-products.yml', producerWorkflowPath: '.github/workflows/css-native-products.yml',
@@ -13,9 +13,6 @@ describe('same private origin module source workflow route policy', () => {
     expect(reviewedModuleSourceWorkflow('css', {...next, producerSourceSha256: input.producerSourceSha256})).toBe(false);
     expect(reviewedModuleSourceWorkflow('css', {...input, producerSourceSha256: next.producerSourceSha256})).toBe(false);
     expect(reviewedModuleSourceWorkflow('css', {...next, producerSourceSha256: undefined})).toBe(false);
-    expect(reviewedModuleProducerSource('css', input.producerSourceSha256)).toBe(true);
-    expect(reviewedModuleProducerSource('css', next.producerSourceSha256)).toBe(true);
-    expect(reviewedModuleProducerSource('css', '0'.repeat(64))).toBe(false);
     for (const change of [{ workflowSourceSha256: '0'.repeat(64) }, { target: 'darwin-x64' }, { target: 'linux-arm64' },
       { jobName: 'targets (darwin-arm64) / native/macos/build' }, { producerWorkflowPath: '.github/workflows/css-module-product.yml' },
       { workflowPath: '.github/workflows/other-css-native-products.yml' }]) expect(reviewedModuleSourceWorkflow('css', { ...input, ...change })).toBe(false);

@@ -27,7 +27,7 @@
 |---|---|
 | `github-origin.ts` `observeGitHubOrigin` | 去掉三处登记比对：工作流哈希须在 `reviewedWorkflowVersions`；`stagingPushWorkflowSha256(s)`；`sourceBindings` / `sourceBindingGroups` 的逐文件哈希。保留全部身份事实检查。源码组还携带作业契约（作业名、前置作业、SDK 外层执行器授权），所以不删组：已登记的历史树仍按哈希选中自己的组，其余一律用最新（当前）组的契约；登记文件在新提交上不存在时跳过 |
 | 来源策略表（`github-origin.ts`、`qlever-sdk-origin-policy.ts`） | 暂保留：数据仍用于给历史运行选组与提供作业契约，不再阻断新改动。整体删除放到旧模块发布路径移除之后 |
-| `module-source-phases.ts` | 去掉“完整源码配方须与登记一致”（`controlledApiSourceRecipe`）与 producer 哈希白名单（`reviewedModuleProducerSource`）；保留阶段计划与回执的机械校验 |
+| `module-source-phases.ts` | 去掉“完整源码配方须与登记一致”（`controlledApiSourceRecipe`）与 producer 哈希白名单（`reviewedModuleProducerSource`）；保留阶段计划与回执的机械校验。白名单已删除（2026-12-06）：API 生产脚本的哈希只用于选中已登记的历史代际，其余一律按当前的父元数据预览代际处理（`parentMetadataProducer`） |
 | `source-rules.ts`、`consumer-observer-policy.ts` | 去掉对登记源码组与 `consumer-execution-current.json` 的比对。#245 漏掉的 `verifyCliInputSet` 已补上（2026-12-02）：不再要求 CLI 生产者、`afs-publication-command.cjs`、`cli-package.yml` 等的哈希在已审查组里，只保留输入集完整性与生成清单一致性；`cli-source-version-groups.tiny.test.ts` 与三个“未审查即拒绝”用例随之删除 |
 
 ## 5 删除
