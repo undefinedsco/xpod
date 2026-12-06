@@ -50,3 +50,16 @@
 - 给模块构建文件或 CLI/client 清单做无害修改后，`tests/scripts` 不再因登记变红。
 - 一次 staging RC 端到端通过；下一次 stable 发布不需要任何登记。
 - 改依赖（`package.json`/`bun.lock`）或升版本不再需要登记提交。
+
+## 8 S6：整体删除旧准入（2026-12-06 起）
+
+RC 恢复绿色（47672037270）后执行。2026-12-06 盘点时，CI 与发布流程里仍在运行时使用 `scripts/lib/independent-admission` 的只有下列几处；其余代码只服务已删除的旧发布路径和登记测试。
+
+| 步骤 | 内容 | 状态 |
+|---|---|---|
+| 1 | 删除 RC 中只在手动勾选时运行、允许失败、无下游读取的整镜像来源审计（`observe_service_sdk_source` 作业、两个 ABI 诊断步骤），去掉 RC 对 `check-candidate-service-sdk-source.ts` 的最后一处引用 | #297 |
+| 2a | 把仍被活跃打包使用的纯函数迁出：许可文本判定（`verifyMitGrantText`、`verifyIscGrantText`、`explicitLicenseConflicts`）、注册表原件解析（`inspectRegistryLegalArchive`、`registryLegalLockEntries`、`REGISTRY_LEGAL_ORIGINAL_LIMITS`）与 `PUBLICATION_DISK_LIMITS`。旧文件改为从新位置导入，不留第二份。新位置：`scripts/lib/legal-grant-text.ts`、`scripts/lib/registry-legal-archive.ts`、`scripts/lib/publication-disk-budget.ts` | 本 PR |
+| 2b | 把 `normal-sdk-gates.json` 移出旧目录（它是 SDK 输入，移动会触发一次 SDK 重建） | 待做 |
+| 2c | SDK 证明复用换成独立的小校验：证明与主产物须来自本仓库 `staging` 上 SDK 发布工作流的成功运行，产物摘要与索引一致；不再依赖旧目录 | 待做 |
+| 3 | 删除 `scripts/lib/independent-admission`、只服务它的入口脚本与工作流（`independent-release-prepare.yml`、`pi-durable-module-product.yml`、`check-candidate-service-sdk-source.ts`、`acquire-independent-product-input.ts`、`run-independent-publication.ts`、`scripts/pi-durable` 旧打包链路等）、模块目录中仅为历史记录保留的 `pi-durable` 条目，以及登记测试与夹具 | 待做 |
+| 4 | 一次 staging RC 端到端通过，再更新 `docs/RELEASE.md`、`docs/module-distribution.md` | 待做 |
