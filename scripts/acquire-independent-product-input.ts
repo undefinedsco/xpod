@@ -203,6 +203,11 @@ export async function acquireLegacyRootSupply(input: ArtifactAcquisitionInput, o
   requireLegacyRuntimeContext(input);
   return acquireProductInput(input, output, { ...dependencies, limits: { packedBytes: 16 * 1024 ** 2, expandedBytes: 40 * 1024 ** 2, members: 4096 } }, true);
 }
+/** Opt-in stage trace (XPOD_ACQUISITION_TRACE=1): a silent stall then names its stage. */
+function traceAcquisition(stage: string): void {
+  if (process.env.XPOD_ACQUISITION_TRACE === '1') console.error(`product input acquisition: ${stage} ${new Date().toISOString()}`);
+}
+
 async function acquireProductInput(input: ArtifactAcquisitionInput, output: string, dependencies: Dependencies, legacy: boolean, registryConsumer = false, nativeOriginals = false, archiveConsumer = false,consumerModule?:'afs',candidateRole?:'service'|'sdk'|'native-runtime') {
   if (input?.schemaVersion !== 1 || !/^[a-f0-9]{40}$/u.test(input.sourceSha) || !/^[a-f0-9]{40}$/u.test(input.runHeadSha)
     || !/^[a-f0-9]{64}$/u.test(input.artifactSha256) || ![input.runId, input.runAttempt, input.artifactId].every(positive)) fail('exact source/run/attempt/artifact binding required');
@@ -233,6 +238,7 @@ async function acquireProductInput(input: ArtifactAcquisitionInput, output: stri
       originals[name] = { path: `metadata/${name}.original.json`, ...downloaded, endpoint: endpoint(relative) };
       return value;
     }
+    traceAcquisition('reading producer run metadata');
     const run = await json('run', `actions/runs/${input.runId}/attempts/${input.runAttempt}`);
     // candidateRole is set ONLY by the private-issued candidate wrapper above.
     // Its completed-failure case remains exact: same run/attempt/head/workflow,
@@ -301,6 +307,7 @@ async function acquireProductInput(input: ArtifactAcquisitionInput, output: stri
       // Retained separately: the original three-member custody projection stays unchanged.
       delete metadata.jobs;
     }
+    traceAcquisition('reading artifact metadata');
     const artifact = await json('artifact', `actions/artifacts/${input.artifactId}`);
     const cliPublicationNames = cliPublicationArtifactNames({ expectedSourceSha: input.sourceSha, runId: input.runId, runAttempt: input.runAttempt });
     const consumerName=archiveConsumer?archiveConsumerArtifactName:registryConsumerArtifactName;
@@ -330,6 +337,7 @@ async function acquireProductInput(input: ArtifactAcquisitionInput, output: stri
     // The signal also bounds the body stream, so a fixed minute cannot carry a
     // multi-GiB module archive; allow a minute plus 4 MiB/s of the exact size.
     const downloadSignal = AbortSignal.timeout(60_000 + Math.ceil(artifact.size_in_bytes / (4 * 1024 * 1024)) * 1000);
+    traceAcquisition(`downloading ${artifact.size_in_bytes} bytes`);
     for (let redirects = 0; redirects <= 3; redirects++) {
       response = await transport(url, { ...(new URL(url).hostname === 'api.github.com' ? { headers } : {}), redirect: 'manual', signal: downloadSignal });
       if (![301, 302, 303, 307, 308].includes(response.status)) break;
@@ -342,7 +350,9 @@ async function acquireProductInput(input: ArtifactAcquisitionInput, output: stri
     }
     if (response?.status !== 200) fail('artifact download failed');
     const archive = path.join(temporary, 'artifact.zip');
-    const downloaded = await stream(response, archive, limits.packedBytes);
+    traceAcquisition('reading the artifact body');
+    const downloaded = await stream(response, archive, limits.packedBytes, downloadSignal);
+    traceAcquisition('artifact downloaded');
     if (downloaded.sha256 !== input.artifactSha256 || downloaded.bytes !== artifact.size_in_bytes) fail('downloaded artifact digest/size mismatch');
     const inspected = createRequire(import.meta.url)('./lib/product-artifact-command.cjs').inspectArtifact([path.join(import.meta.dir, 'lib/inspect-product-artifact.py'), archive, input.artifactSha256,
       String(limits.packedBytes), String(limits.expandedBytes), String(limits.members)], { evidence: dependencies.diagnostics, label: 'zip-inspection', timeout: moduleArtifactLimits.timeoutMs, maxBuffer: 16 * 1024 * 1024 });
