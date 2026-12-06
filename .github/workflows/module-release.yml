@@ -191,6 +191,15 @@ jobs:
         with:
           name: module-release-api-reports-build-${{ github.run_id }}-${{ github.run_attempt }}
           path: reports/
+      # The producer keeps each phase's own output in its evidence directory, and the
+      # job log only names the phase that failed; keep those build logs on failure.
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() && env.API_PRODUCT_ROOT != '' }}
+        with:
+          name: module-release-api-reports-producer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.API_PRODUCT_ROOT }}/evidence/*.raw.log
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The same package is installed through the CLI on each supported platform's own runner.
   api-install:
