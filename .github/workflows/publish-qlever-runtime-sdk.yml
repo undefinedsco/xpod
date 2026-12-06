@@ -263,8 +263,7 @@ jobs:
       # reached (time limit, network or request failure) is treated like no proof:
       # no selection output, so the SDK is rebuilt exactly as when none exists.
       # Every other failure, such as a digest or index mismatch, still fails closed.
-      # The acquisition trace names the stage reached; no trace line means the
-      # producer origin observation is where it stopped.
+      # The selector logs each stage (origin, download, validation) as it starts.
       # Root cause of the hangs: this job had no dependency install, so Bun
       # auto-installed the selector's imports at run time and stalled there before
       # any output (reproduced on a GitHub runner: no install -> killed at 10 min,
@@ -282,7 +281,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CANDIDATE_PATH: ${{ steps.normal_proof.outputs.candidate_path }}
-          XPOD_ACQUISITION_TRACE: '1'
         run: |
           set -euo pipefail
           stderr="${RUNNER_TEMP}/sdk-normal-selection.stderr"
@@ -294,7 +292,7 @@ jobs:
             --acquisition "${RUNNER_TEMP}/sdk-normal-selection-acquisition" 2> >(tee "$stderr" >&2) || status=$?
           wait
           [[ $status -eq 0 ]] && exit 0
-          if [[ $status -eq 124 ]] || grep -qE 'TimeoutError|AbortError|timed out|fetch failed|ECONNRESET|ETIMEDOUT|artifact download failed|metadata request failed' "$stderr"; then
+          if [[ $status -eq 124 ]] || grep -qE 'TimeoutError|AbortError|timed out|fetch failed|ECONNRESET|ETIMEDOUT|artifact download failed|metadata request failed|retained artifact expired' "$stderr"; then
             echo "::warning::Retained normal SDK proof was unreachable (exit $status); rebuilding the SDK instead"
             exit 0
           fi
