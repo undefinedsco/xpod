@@ -65,7 +65,7 @@ describe('local runtime delivery contract', () => {
     expect(dockerfile).toContain('ARG XPOD_QLEVER_LOCAL_RUNTIME_IMAGE');
     expect(dockerfile).toContain('FROM ${XPOD_QLEVER_LOCAL_RUNTIME_IMAGE} AS qlever-local-runtime');
     expect(dockerfile).toContain('XPOD_QLEVER_LOCAL_RUNTIME_IMAGE must be an immutable @sha256 image reference');
-    expect(dockerfile).toContain('FROM node:22-bookworm-slim AS node-runtime');
+    expect(dockerfile).toContain('FROM node:24.23.0-bookworm-slim AS node-runtime');
     expect(dockerfile).toContain('FROM qlever-local-runtime AS runtime');
     expect(dockerfile).toContain('COPY --from=node-runtime /usr/local /usr/local');
     expect(dockerfile).toContain('ENTRYPOINT []');

@@ -18,7 +18,7 @@ RUN printf '%s' "${XPOD_QLEVER_LOCAL_RUNTIME_IMAGE}" \
 
 FROM oven/bun:1.4.2 AS bun
 
-FROM node:22-bookworm AS build
+FROM node:24.23.0-bookworm AS build
 
 # The Xpod application image is TypeScript/Bun. PostgreSQL-native search
 # acceleration, including pgvector or xpod_rdf/QLever-style extensions, is
@@ -68,7 +68,7 @@ RUN if [ -n "${XPOD_SOURCE_SHA}" ]; then \
     fi \
  && rm -rf /service/runtime-packages
 
-FROM node:22-bookworm-slim AS node-runtime
+FROM node:24.23.0-bookworm-slim AS node-runtime
 
 # Runtime. Use the immutable QLever runtime image as the native ABI authority;
 # Node and Bun are copied in without replacing its native dependency set.
