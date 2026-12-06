@@ -1293,6 +1293,7 @@ jobs:
 
           XPOD_LIVE_PROVIDER_KEY_FILE="$provider_file" \
           XPOD_LIVE_TASK_APPROVAL=1 \
+          XPOD_LIVE_PRIVATE_DIAGNOSTICS_DIR="${RUNNER_TEMP}/live-task-private" \
           XPOD_BASE_URL="$gateway" \
           XPOD_LIVE_CLOUD_IDP="https://id-rc.undefineds.cn/" \
           bun run ai-connections:accept:live
@@ -1321,6 +1322,26 @@ jobs:
           fs.writeFileSync(path.join(process.env.RUNNER_TEMP, 'live-gateway-checks.json'), `${JSON.stringify(checks, null, 2)}\n`);
           NODE
 
+      # The public evidence only carries closed failure codes; seal the server's
+      # own Task error bodies to the maintainers' key (docs/RELEASE.md, 失败排查).
+      - name: Seal private live Task diagnostics
+        if: failure()
+        env:
+          XPOD_DIAGNOSTICS_PUBLIC_KEY: ${{ vars.XPOD_DIAGNOSTICS_PUBLIC_KEY }}
+        run: |
+          if [ -d "${RUNNER_TEMP}/live-task-private" ]; then
+            node scripts/sealed-diagnostics.cjs seal \
+              --in "${RUNNER_TEMP}/live-task-private" \
+              --out "${RUNNER_TEMP}/live-task-sealed/diagnostics.sealed"
+          fi
+      - name: Upload sealed live Task diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-task-sealed-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/live-task-sealed/diagnostics.sealed
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Revoke temporary platform inference credential
         if: ${{ always() && steps.platform_provider.outcome != '' && steps.platform_provider.outcome != 'skipped' }}
         run: |
