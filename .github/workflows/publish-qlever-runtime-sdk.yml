@@ -258,19 +258,47 @@ jobs:
             --repository "${REPOSITORY}" --profile "${SDK_PROFILE}" --target "${SDK_TARGET}" \
             --input-hash "${INPUT_HASH}" --out "${RUNNER_TEMP}/sdk-normal-proof-candidate"
 
+      # This selection has hung without output until the 6-hour job limit
+      # (2026-12-05, 2026-12-06), holding the RC queue. A proof that cannot be
+      # reached (time limit, network or request failure) is treated like no proof:
+      # no selection output, so the SDK is rebuilt exactly as when none exists.
+      # Every other failure, such as a digest or index mismatch, still fails closed.
+      # The acquisition trace names the stage reached; no trace line means the
+      # producer origin observation is where it stopped.
+      # Root cause of the hangs: this job had no dependency install, so Bun
+      # auto-installed the selector's imports at run time and stalled there before
+      # any output (reproduced on a GitHub runner: no install -> killed at 10 min,
+      # install -> 7 s). Install the locked dependencies, and run the selector with
+      # --no-install so a missing package fails at once instead of stalling.
+      - name: Install the locked dependencies for the proof selection
+        if: ${{ steps.normal_proof.outputs.found == 'true' }}
+        run: bun install --frozen-lockfile
+
       - name: Select and authenticate the retained normal SDK proof
         id: normal_select
         if: ${{ steps.normal_proof.outputs.found == 'true' }}
+        timeout-minutes: 20
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CANDIDATE_PATH: ${{ steps.normal_proof.outputs.candidate_path }}
+          XPOD_ACQUISITION_TRACE: '1'
         run: |
           set -euo pipefail
-          bun scripts/select-normal-sdk-proof.ts \
+          stderr="${RUNNER_TEMP}/sdk-normal-selection.stderr"
+          echo "normal SDK selection started $(date -u +%FT%TZ)"
+          status=0
+          timeout --signal=TERM 15m bun --no-install scripts/select-normal-sdk-proof.ts \
             --candidate "${CANDIDATE_PATH}" \
             --out "${RUNNER_TEMP}/sdk-normal-selection.json" \
-            --acquisition "${RUNNER_TEMP}/sdk-normal-selection-acquisition"
+            --acquisition "${RUNNER_TEMP}/sdk-normal-selection-acquisition" 2> >(tee "$stderr" >&2) || status=$?
+          wait
+          [[ $status -eq 0 ]] && exit 0
+          if [[ $status -eq 124 ]] || grep -qE 'TimeoutError|AbortError|timed out|fetch failed|ECONNRESET|ETIMEDOUT|artifact download failed|metadata request failed' "$stderr"; then
+            echo "::warning::Retained normal SDK proof was unreachable (exit $status); rebuilding the SDK instead"
+            exit 0
+          fi
+          exit "$status"
 
       - name: Verify runtime SDK source and fixture contracts
         run: |
