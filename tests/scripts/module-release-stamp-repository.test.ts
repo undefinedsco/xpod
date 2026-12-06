@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { t as listTar } from 'tar';
 import { RELEASE_REPOSITORY_URL, stampRepository } from '../../scripts/module-release/stamp-repository';
@@ -57,6 +57,17 @@ describe('module release repository stamp', () => {
     const manifest = JSON.parse(read(output, 'package/package.json'));
     expect(manifest.devDependencies).toBeUndefined();
     expect(manifest.peerDependencies).toEqual({ a: '^1' });
+  });
+
+  it('gives the same bytes for the same package however late it is re-packed', async () => {
+    const input = pack({ name: '@undefineds.co/xpod-client', version: '1.0.0' });
+    const first = path.join(path.dirname(input), 'first.tgz');
+    const second = path.join(path.dirname(input), 'second.tgz');
+    await stampRepository(input, first, 'packages/xpod-client');
+    // Extraction stamps the current time; a later run must still produce identical bytes.
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    await stampRepository(input, second, 'packages/xpod-client');
+    expect(readFileSync(second).equals(readFileSync(first))).toBe(true);
   });
 
   it('refuses a package that already names another repository', async () => {

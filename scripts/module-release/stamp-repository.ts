@@ -23,6 +23,12 @@ import path from 'node:path';
 import { c as createTar, t as listTar, x as extractTar } from 'tar';
 
 export const RELEASE_REPOSITORY_URL = 'git+https://github.com/undefinedsco/xpod.git';
+/**
+ * Every re-packed release archive uses npm's fixed entry time, so the same files always
+ * give the same bytes. The publish step compares an existing registry version by its
+ * integrity; extraction-time mtimes would otherwise make an unchanged package differ.
+ */
+export const RELEASE_TAR_MTIME = new Date('1985-10-26T08:15:00.000Z');
 
 export async function stampRepository(input: string, output: string, directory: string, { publishable = false } = {}): Promise<void> {
   if (!/^packages\/[a-z0-9-]+$/.test(directory)) throw new Error(`invalid package directory: ${directory}`);
@@ -63,7 +69,7 @@ export async function stampRepository(input: string, output: string, directory: 
     if (publishable) manifest.private = false;
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     // `portable` drops host uid/gid/uname so the archive does not depend on the runner.
-    await createTar({ gzip: true, file: output, cwd: work, portable: true, noDirRecurse: true }, [...members.keys()]);
+    await createTar({ gzip: true, file: output, cwd: work, portable: true, noDirRecurse: true, mtime: RELEASE_TAR_MTIME }, [...members.keys()]);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
