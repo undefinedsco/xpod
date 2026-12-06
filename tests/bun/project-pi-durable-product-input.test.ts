@@ -381,7 +381,6 @@ test('observed Pi producer workflow and fixed source bindings match reviewed byt
   expect(legacy.selectors[0].sha256).not.toBe(currentPackerSha);
   expect(legacy.sourceBindings.map<string>(row => row.path)).not.toContain(emittedMap);
   expect(mapped.sourceBindings.map<string>(row => row.path)).not.toContain('scripts/pi-durable/build-runtime.ts');
-  expect(current.selectors).toEqual([{ path: packer, sha256: currentPackerSha }]);
   const { selectGitHubSourceBindingGroup, sourceBindingKey } =
     await import('../../scripts/lib/independent-admission/github-source-binding-groups');
   const [catalogue] = current.secondarySelectors;

@@ -1,9 +1,9 @@
 /** Program capabilities, never user Pod data. One registration per capability. */
 export const MODULE_CATALOG = [
   { id: 'css', kind: 'executable', commands: ['css'], packagePrefix: '@undefineds.co/xpod-css' },
-  // Cross-platform: one package whose dependencies the installer resolves per host.
+  // Cross-platform: one package without native code; any dependencies the installer resolves per host.
   { id: 'api', kind: 'executable', commands: ['api'], packagePrefix: '@undefineds.co/xpod-api', crossPlatform: true },
-  { id: 'pi-durable', kind: 'library', commands: [], packagePrefix: '@undefineds.co/xpod-pi-durable' },
+  { id: 'pi-durable', kind: 'library', commands: [], packagePrefix: '@undefineds.co/xpod-pi-durable', crossPlatform: true },
   { id: 'afs', kind: 'executable', commands: ['afs', 'agent-fs'], packagePrefix: '@undefineds.co/xpod-afs' },
   // Optional ACP adapter artifact: library only, no command or default service,
   // and never auto-provisioned. A generic verified library first-use path loads

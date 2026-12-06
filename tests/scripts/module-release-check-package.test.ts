@@ -4,7 +4,6 @@ import { spawnSync } from 'node:child_process';
 import { copyFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { checkPackage, nativeServesTarget } from '../../scripts/module-release/check-package';
-import { checkPiDurableReleaseSet } from '../../scripts/module-release/check-pi-durable-set';
 import { piDurableProductTargets } from '../../scripts/pi-durable/product-targets';
 import { writePhysicalModuleArchive } from '../../scripts/lib/physical-module-archive';
 import { preparePiDurableRelease } from '../../scripts/module-release/prepare-pi-durable';
@@ -34,7 +33,7 @@ function pack(files: Record<string, string | Buffer>, options: { name?: string; 
   writeFileSync(path.join(root, 'package.json'), JSON.stringify({
     name: options.name ?? '@undefineds.co/xpod-api', version: '1.2.3',
     repository: 'repository' in options ? options.repository : { type: 'git', url: 'git+https://github.com/undefinedsco/xpod.git', directory: 'packages/xpod-api' },
-    xpodModule: { schemaVersion: 1, id: options.module ?? 'api', cliApiVersion: 1, platform: 'darwin', arch: 'arm64', entry: options.module === 'pi-durable' ? 'entry.mjs' : 'dist/entry.mjs', files: rows },
+    xpodModule: { schemaVersion: 1, id: options.module ?? 'api', cliApiVersion: 1, platform: 'any', arch: 'any', entry: options.module === 'pi-durable' ? 'entry.mjs' : 'dist/entry.mjs', files: rows },
   }));
   const tarball = path.join(dir, 'module.tgz');
   if (options.module === 'pi-durable') writePhysicalModuleArchive(root, tarball);
@@ -100,7 +99,7 @@ describe('module release package check', () => {
       ['licenses/objects/' + compilerLicense.sha256 + '.txt']: readFileSync(compilerLicense.path),
       'licenses/index.json': JSON.stringify({
         schemaVersion: 1,
-        target: 'darwin-arm64',
+        target: 'any-any',
         cliSha256: createHash('sha256').update(entry).digest('hex'),
         inputs: [{ packageRoot: dependencyRoot, bytesInOutput: 1 }],
         packages: covered ? [{ root: dependencyRoot, name: 'dep', version: '1.0.0', declaredLicense: license,
@@ -108,7 +107,7 @@ describe('module release package check', () => {
         generated: { kind: 'esbuild', version: PI_DURABLE_ESBUILD_VERSION, sourceCommit: PI_DURABLE_ESBUILD_SOURCE,
           files: [{ sourcePath: 'esbuild-LICENSE.md', object: 'objects/' + compilerLicense.sha256 + '.txt', sha256: compilerLicense.sha256 }] },
       }),
-    }, { name: '@undefineds.co/xpod-pi-durable-darwin-arm64', module: 'pi-durable', repository: undefined });
+    }, { name: '@undefineds.co/xpod-pi-durable', module: 'pi-durable', repository: undefined });
 
     for (const [license, covered, failure] of [
       ['MIT', true, undefined],
@@ -130,20 +129,6 @@ describe('module release package check', () => {
         expect(sbom.components.map((row: { name: string }) => row.name)).toEqual(['dep', 'esbuild']);
       }
     }
-  });
-
-  it('requires one Pi Durable archive per native target at one exact version', () => {
-    const tarballs = piDurableProductTargets().map(({ target, name }) => {
-      const { tarball } = pack({ 'entry.mjs': 'export {}' }, { name, module: 'pi-durable' });
-      const release = path.join(path.dirname(tarball), `pi-durable-${target}.tgz`);
-      copyFileSync(tarball, release);
-      return release;
-    });
-
-    expect(() => checkPiDurableReleaseSet(tarballs, '1.2.3')).not.toThrow();
-    expect(() => checkPiDurableReleaseSet(tarballs.slice(1), '1.2.3')).toThrow('Missing Pi Durable archives');
-    expect(() => checkPiDurableReleaseSet([...tarballs, tarballs[0]!], '1.2.3')).toThrow('duplicate Pi Durable archive');
-    expect(() => checkPiDurableReleaseSet(tarballs, '1.2.4')).toThrow('does not match');
   });
 
   it('rejects a package whose repository would fail the npm provenance check', () => {

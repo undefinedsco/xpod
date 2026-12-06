@@ -16,9 +16,10 @@ test('every declared module and target resolves one canonical package', () => {
       for (const alias of module.commands) expect(modulePackageName(alias, target.platform, target.arch)).toBe(name);
     }
   }
-  const crossPlatform = MODULE_CATALOG.filter(module => moduleIsCrossPlatform(module.id)).length;
-  expect(crossPlatform).toBe(1);
-  expect(names.size).toBe((MODULE_CATALOG.length - crossPlatform) * MODULE_TARGETS.length + crossPlatform);
+  // The API and Pi Durable carry no native code in their own files.
+  const crossPlatform = MODULE_CATALOG.filter(module => moduleIsCrossPlatform(module.id)).map(module => module.id);
+  expect(crossPlatform).toEqual(['api', 'pi-durable']);
+  expect(names.size).toBe((MODULE_CATALOG.length - crossPlatform.length) * MODULE_TARGETS.length + crossPlatform.length);
 });
 
 test('optional ACP adapters each resolve as a library capability and expose no command', () => {
