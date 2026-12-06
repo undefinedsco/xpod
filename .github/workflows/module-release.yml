@@ -155,7 +155,7 @@ jobs:
           set -euo pipefail
           umask 077
           mkdir -p "$GITHUB_WORKSPACE/.test-data"
-          root="$GITHUB_WORKSPACE/.test-data/api-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          root="$GITHUB_WORKSPACE/.test-data/api-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-linux-x64"
           echo "API_PRODUCT_ROOT=$root" >> "$GITHUB_ENV"
           python3 scripts/api-module-producer.py --target linux-x64 --out "$root" \
             --workspace-recipe api-ui-root-minimal-v2 \

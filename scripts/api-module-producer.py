@@ -230,7 +230,8 @@ def closed_phase(receipt):
 
 
 def collect_facts(output, packed, source_sha, version, declaration, target):
-    target_platform, target_arch = target.split('-')
+    # The API is one cross-platform package: its manifest declares `any`, whichever host built it.
+    target_platform, target_arch = 'any', 'any'
     output = Path(output)
     archive = output / 'product.tgz'
     ref = reference(archive, output)
