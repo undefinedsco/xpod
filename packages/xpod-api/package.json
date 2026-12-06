@@ -20,6 +20,9 @@
   "devDependencies": {
     "@ai-sdk/openai": "catalog:api-producer",
     "@comunica/types": "catalog:api-producer",
+    "@earendil-works/chord": "1.7.0",
+    "@earendil-works/pi-durable": "1.7.0",
+    "@earendil-works/pi-schema": "1.7.0",
     "@inrupt/solid-client-authn-core": "catalog:api-producer",
     "@rdfjs/types": "catalog:api-producer",
     "@solid/access-token-verifier": "catalog:api-producer",
