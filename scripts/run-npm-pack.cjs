@@ -17,13 +17,17 @@ const WORKSPACE_PACKAGES = [
   '@undefineds.co/pod-collections',
   '@undefineds.co/shared-ui',
   '@undefineds.co/solid-sdk',
-  // Transitional server CLI adapters import the independent client's public API.
-  '@undefineds.co/xpod-cli',
+  // The AFS client library and the registry CLI both depend on this exact version.
   '@undefineds.co/xpod-client',
   // Server workcopy/storage adapters consume the AFS public client boundary.
   // Bundle its JS library; the optional platform helper remains a separate module.
   '@undefineds.co/xpod-afs',
 ];
+// Workspace packages the compat package takes from the registry at their exact
+// workspace version instead of bundling: the transitional server CLI adapters
+// import the independently published CLI. An unpublished version fails the
+// registry-consumer install instead of resolving to another one.
+const REGISTRY_WORKSPACE_PACKAGES = [ '@undefineds.co/xpod-cli' ];
 // These runtime patches must survive installation without repository postinstall hooks.
 const PATCHED_RUNTIME_PACKAGES = [
   '@solid/community-server', 'oidc-provider', '@undefineds.co/models',
@@ -640,6 +644,14 @@ function bundleLocalDependenciesIntoTarball(tarballPath, dependencies, profile =
       }
     }
     const projectedManifest = projectPackedManifest(manifest, manifestInputs, profile);
+    if (profile === 'compat') {
+      for (const name of REGISTRY_WORKSPACE_PACKAGES) {
+        const manifestFile = path.join(dependencies[0].repoRoot, 'packages', name.slice('@undefineds.co/'.length), 'package.json');
+        if (!fs.existsSync(manifestFile)) continue;
+        projectedManifest.dependencies ??= {};
+        projectedManifest.dependencies[name] = readPackManifest(manifestFile, 'registry-workspace-manifest', originals).version;
+      }
+    }
     if (originals) { originals.event({ role: 'actual-final-selected-inputs', dependencies: manifestInputs }); originals.retainBuffer(Buffer.from(JSON.stringify(projectedManifest, null, 2) + '\n'), 'actual-final-projected-manifest'); }
     if (profile === 'service') fs.writeFileSync(path.join(packageDir, 'runtime-packages', 'inventory.json'), JSON.stringify(runtimeArchives, null, 2) + '\n');
     else fs.rmSync(path.join(packageDir, 'runtime-packages'), { recursive: true, force: true });
