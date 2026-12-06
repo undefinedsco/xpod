@@ -86,7 +86,7 @@ Linux arm64 隔离测试使用 Google 发布清单验证 AGY 1.5.18，并用 Git
 
 新建 AI 定时任务须在当前 Pod 中选择已验证的执行设备和运行器。`POST /api/tasks` 缺少 `deviceId` 或 `runner` 时，在保存任务之前拒绝请求。已有任务沿自身的绑定和兼容路径运行。 [任务入口](../src/api/handlers/TaskHandler.ts) · [本机 Pod 调度验收](../tests/integration/InstalledPiScheduling.integration.test.ts)
 
-定时任务审批验收会实际启动 Pi。候选容器和桌面使用各自平台的可选 `pi-durable` 包。发布前须确认验收环境使用的模块仓库提供已审核的包，并核对安装和运行的版本与摘要。常规启动继续按需加载，直至首次授权运行才安装模块。 [可选模块分发](module-distribution.md#本机-pi-持久会话模块)
+定时任务审批验收会实际启动 Pi。Pi 持久会话的设备库随 API 发布，候选容器和桌面都直接带有这份库，首次授权运行时加载一次，不再从模块仓库下载。 [本机 Pi 持久会话](module-distribution.md#本机-pi-持久会话)
 
 1. 按发布流程保存候选源码提交、服务镜像 digest、桌面版和各平台可选模块的校验值。服务配置按 Cloud、Local、Standalone 的实际运行模式验证。桌面和服务启动后先核对已加载的 Pi SDK 版本。首次获授权的 Pi 回合按目标平台加载可选模块。用空安装目录验证缺失和校验失败时的提示，再安装候选并确认已校验的模块能离线重用。复用已验收的原生组件。[发布流程](RELEASE.md) · [模块分发](module-distribution.md)
 2. 在待切换的 Gateway 上，分别取得目标 Pod 读写、客户端认证、模型列举和有效 Chat 回应的证据。Cloud 和 CN 身份加本机 Pod 场景分别核对 linx、linx-lite 的可见性、授权和实际路由。用持续输出超过等待窗口的受控流核对正常完成，再验证空闲、断连和取消，记录每次的出站请求数。套餐与外部执行器只在本次实际核实的账号、部署和用途范围内启用。[Gateway 验收](cli-dev-testing.md)

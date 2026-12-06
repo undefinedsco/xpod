@@ -14,17 +14,13 @@ on:
         description: Module to release
         required: true
         type: choice
-        options: [cli, api, pi-durable]
+        options: [cli, api]
       mode:
         description: check builds and verifies only; publish also publishes to next
         required: true
         type: choice
         options: [check, publish]
         default: check
-      version:
-        description: Exact module version (required for Pi Durable)
-        required: false
-        type: string
       promote:
         description: After the registry read-back passes, move latest and push the module tag
         required: true
@@ -249,126 +245,9 @@ jobs:
           name: module-release-api-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: reports/
 
-  pi-durable-targets:
-    if: ${{ inputs.module == 'pi-durable' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    env:
-      PRODUCT_VERSION: ${{ inputs.version }}
-    outputs:
-      matrix: ${{ steps.targets.outputs.matrix }}
-    steps:
-      - name: Require staging and a version
-        run: |
-          test "$GITHUB_REF" = refs/heads/staging
-          test -n "$PRODUCT_VERSION" || { echo "::error::Pi Durable requires an exact module version"; exit 1; }
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.2
-      - id: targets
-        run: |
-          echo "matrix=$(bun --no-env-file scripts/pi-durable/product-targets.ts)" >> "$GITHUB_OUTPUT"
-
-  # Pi Durable is one bundled JS entry without native code: build it once, then
-  # install that same archive on every supported host before publishing.
-  pi-durable-build:
-    needs: pi-durable-targets
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      PRODUCT_VERSION: ${{ inputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.2
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: bun install --frozen-lockfile
-      - run: bun run build:runtime-packages
-      - name: Build and check the Pi Durable archive
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p .test-data dist/module-release
-          root="$(mktemp -d .test-data/pi-durable-release.XXXXXXXX)"
-          echo "PI_DURABLE_RELEASE_ROOT=$root" >> "$GITHUB_ENV"
-          bun --no-env-file scripts/pi-durable/pack-preview.ts "$root/candidate" \
-            --release-version "$PRODUCT_VERSION" --source-commit "$GITHUB_SHA"
-          bun --no-env-file scripts/module-release/prepare-pi-durable.ts "$root/candidate/pi-durable.tgz" dist/module-release/pi-durable.tgz
-          bun --no-env-file scripts/module-release/check-package.ts dist/module-release/pi-durable.tgz \
-            --module pi-durable --target linux-x64 --out "$root/reports"
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() && env.PI_DURABLE_RELEASE_ROOT != '' }}
-        with:
-          name: module-release-pi-durable-build-reports-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.PI_DURABLE_RELEASE_ROOT }}/reports/
-            ${{ env.PI_DURABLE_RELEASE_ROOT }}/candidate/pi-durable.tgz
-            ${{ env.PI_DURABLE_RELEASE_ROOT }}/candidate/entry-source-map.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: module-release-pi-durable-packages-${{ github.sha }}-${{ github.run_id }}
-          path: dist/module-release/pi-durable.tgz
-          if-no-files-found: error
-          overwrite: true
-
-  pi-durable-check:
-    needs: [pi-durable-targets, pi-durable-build]
-    name: pi-durable-check (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.pi-durable-targets.outputs.matrix) }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    env:
-      PRODUCT_TARGET: ${{ matrix.target }}
-      PRODUCT_VERSION: ${{ inputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.2
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: bun install --frozen-lockfile
-      - run: bun run build:runtime-packages
-      - uses: actions/download-artifact@v4
-        with:
-          name: module-release-pi-durable-packages-${{ github.sha }}-${{ github.run_id }}
-          path: dist/module-release
-      - name: Install the Pi Durable archive under Bun and Node
-        shell: bash
-        run: |
-          set -euo pipefail
-          bun --no-env-file scripts/pi-durable/product-targets.ts "$PRODUCT_TARGET" --require-host
-          mkdir -p reports/pi-durable
-          archive=dist/module-release/pi-durable.tgz
-          bun --no-env-file scripts/pi-durable/verify-preview.ts "$archive" --version "$PRODUCT_VERSION" | tee reports/pi-durable/bun.log
-          bun build scripts/pi-durable/verify-preview.ts --target=node --format=esm --packages=external \
-            --define __XPOD_PACKAGED_CAPABILITIES__=true --outfile reports/pi-durable/verify-node.mjs
-          node reports/pi-durable/verify-node.mjs "$archive" --version "$PRODUCT_VERSION" | tee reports/pi-durable/node.log
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: module-release-pi-durable-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: reports/pi-durable/*.log
-
   publish:
-    needs: [check, api-build, api-install, pi-durable-check]
-    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || (needs.api-build.result == 'success' && needs.api-install.result == 'success') || needs.pi-durable-check.result == 'success') }}
+    needs: [check, api-build, api-install]
+    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || (needs.api-build.result == 'success' && needs.api-install.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # id-token signs the npm provenance statement; only this job holds it and the token.
@@ -428,7 +307,7 @@ jobs:
         if: ${{ inputs.module == 'cli' }}
         run: bun scripts/module-release/install-check.ts --cli dist/registry/cli.tgz --client dist/registry/client.tgz --runtimes bun,node --out reports/registry-install
       - uses: actions/upload-artifact@v4
-        if: ${{ inputs.module == 'api' || inputs.module == 'pi-durable' }}
+        if: ${{ inputs.module == 'api' }}
         with:
           name: module-release-registry-copies-${{ github.sha }}-${{ github.run_id }}
           path: dist/registry/
@@ -471,55 +350,9 @@ jobs:
           done
           bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package dist/registry/api.tgz --runtimes bun,node --out reports/registry-install
 
-  pi-durable-registry-install:
-    needs: [pi-durable-targets, verify]
-    if: ${{ !cancelled() && inputs.module == 'pi-durable' && needs.pi-durable-targets.result == 'success' && needs.verify.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.pi-durable-targets.outputs.matrix) }}
-    name: pi-durable-registry-install (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    env:
-      PRODUCT_TARGET: ${{ matrix.target }}
-      PRODUCT_VERSION: ${{ inputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.2
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: bun install --frozen-lockfile
-      - run: bun run build:runtime-packages
-      - uses: actions/download-artifact@v4
-        with:
-          name: module-release-registry-copies-${{ github.sha }}-${{ github.run_id }}
-          path: dist/registry
-      - name: Install the exact registry release under Bun and Node
-        shell: bash
-        run: |
-          set -euo pipefail
-          bun --no-env-file scripts/pi-durable/product-targets.ts "$PRODUCT_TARGET" --require-host
-          archive=dist/registry/pi-durable.tgz
-          mkdir -p reports/pi-durable-registry
-          bun --no-env-file scripts/pi-durable/verify-preview.ts "$archive" --version "$PRODUCT_VERSION" --registry | tee reports/pi-durable-registry/bun.log
-          bun build scripts/pi-durable/verify-preview.ts --target=node --format=esm --packages=external \
-            --define __XPOD_PACKAGED_CAPABILITIES__=true --outfile reports/pi-durable-registry/verify-node.mjs
-          node reports/pi-durable-registry/verify-node.mjs "$archive" --version "$PRODUCT_VERSION" --registry | tee reports/pi-durable-registry/node.log
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: module-release-pi-durable-registry-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: reports/pi-durable-registry/*.log
-
   promote:
-    needs: [verify, api-registry-install, pi-durable-registry-install]
-    if: ${{ !cancelled() && inputs.mode == 'publish' && inputs.promote && needs.verify.result == 'success' && (inputs.module == 'cli' || (inputs.module == 'api' && needs.api-registry-install.result == 'success') || (inputs.module == 'pi-durable' && needs.pi-durable-registry-install.result == 'success')) }}
+    needs: [verify, api-registry-install]
+    if: ${{ !cancelled() && inputs.mode == 'publish' && inputs.promote && needs.verify.result == 'success' && (inputs.module == 'cli' || (inputs.module == 'api' && needs.api-registry-install.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

@@ -8,7 +8,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeF
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { collectJavascriptNotices } from '../../packages/xpod-cli/src/javascript-notices';
-import { MODULE_ANY_PLATFORM, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
+import { modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
 import { packPhysicalModule } from '../lib/physical-module-archive';
 import { registryLegalLockEntries } from '../lib/independent-admission/legal-registry-originals';
 import { buildPiDurableEsbuildRuntime } from './build-esbuild-runtime';
@@ -137,8 +137,7 @@ const entry = path.join(stage, 'entry.mjs');
 writeFileSync(entry, result.entry);
 const metadata = path.join(output, 'inputs.json');
 writeFileSync(metadata, JSON.stringify(result.metafile));
-// One bundled JS entry with no native code: the package serves every host.
-const target = `${MODULE_ANY_PLATFORM}-${MODULE_ANY_PLATFORM}`;
+const target = process.platform + '-' + process.arch;
 const inputs = Object.keys(result.metafile.inputs);
 const emittedInputs = Object.values(result.metafile.outputs)[0]?.inputs;
 const harness = 'node_modules/@earendil-works/pi-durable/dist/harness/agent.js';

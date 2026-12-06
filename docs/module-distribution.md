@@ -2,30 +2,11 @@
 
 本规范落实用户决定：Xpod 是总产品，`xpod` 是独立发布的 CLI；CSS、API、AFS 按需下载。包边界、依赖和发布以本文为准。内部职责仍按 AGENTS.md：CSS 处理 Solid 协议，API 处理管理接口，共享服务处理业务逻辑。
 
-## 本机 Pi 持久会话模块
+## 本机 Pi 持久会话
 
-已打包的 API 在首次打开经授权的本机 Pi 会话时，通过模块仓库取得当前平台的 `pi-durable`。CLI 和桌面启动默认只需要 CSS 与 API。运行中，服务持有模块的使用锁，直到本机所有 Pi 会话存储都已关闭。首次下载失败可以重试，已安装且通过校验的模块可离线重用。
+Pi 持久会话的设备库（`src/api/runs/PiDurableDeviceModule.ts` 与 `@earendil-works/pi-durable` SDK）随 API 一起发布，不再是单独下载的模块（2026-12-06 决定）。它是 Local 执行任务的必需部分，单独发布只会多一个 npm 包、一套发布流程和首次运行时的联网依赖。`InstalledPiDurableModule` 在首次使用时加载这份内置库一次，并核对它与当前运行的 Pi SDK 版本一致。API 模块包、桌面单文件和 `tsc` 编译的服务包（根包与服务镜像，`@earendil-works/pi-durable` 为运行时依赖）都带有这份库。
 
-开发者可在仓库根目录生成私有预览包。打包命令需要一个尚未创建的输出目录。验证器使用本地 registry 响应检查首次安装、失败重试、会话写入和离线重开。
-
-```sh
-bun scripts/pi-durable/pack-preview.ts .test-data/pi-durable-preview
-bun scripts/pi-durable/verify-preview.ts .test-data/pi-durable-preview/pi-durable.tgz
-```
-
-验证实际安装的 JS 服务时，将其 `dist/api/runs/InstalledPiDurableModule.js` 的绝对路径作为验证器的第二个参数。兼容包从下游项目安装，内部服务包在解包目录安装生产依赖。两种方式都从服务所在位置解析 Pi 和模块仓库，首次使用时才取得持久会话 SDK。
-
-预览包版本为 `0.0.0-preview.1`。本地 macOS arm64 安装验收使用 DMG 安装实际应用，并与同版 ZIP 逐项核对。首次授权运行遇到测试仓库返回 503 后，可用同一请求重新安装并完成会话。重启应用后无需再次下载，原审批仍可继续。
-
-`pi-durable-module-product.yml` 在指定提交上使用模块目录的四个目标平台构建候选。提交和包版本均须精确指定，本地也可用相同命令构建当前平台的候选。
-
-```sh
-bun scripts/pi-durable/pack-preview.ts .test-data/pi-durable-candidate \
-  --release-version 0.1.0 --source-commit "$(git rev-parse HEAD)"
-bun scripts/pi-durable/verify-preview.ts .test-data/pi-durable-candidate/pi-durable.tgz --version 0.1.0
-```
-
-候选工作流在 Bun 和 Node 上安装并运行各自平台的实际归档。它保留原始归档、编译输入、打包结果、消费者日志和前后两次 Git 状态。产物收集器按工作流、提交、运行尝试与平台收集这批证据，并核对实际库归档和 Git 中的构建输入。发布还需要独立校验锁定依赖、许可、运行时闭包和包消费者。公开 registry 发布与读回仍待验收。
+`scripts/pi-durable/` 下的独立打包与验证脚本、`pi-durable-module-product.yml` 和模块目录中的 `pi-durable` 条目只为历史准入记录保留，随 S6 删除（`docs/module-publication-v2.md` §7）。
 
 ## 本机 ACP 安装审批
 
