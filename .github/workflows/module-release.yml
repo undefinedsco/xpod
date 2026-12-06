@@ -170,7 +170,7 @@ jobs:
           mkdir -p dist/module-release .test-data/api-release
           staged=".test-data/api-release/api-staged.tgz"
           stamp_args=(--directory packages/xpod-api)
-          # Check mode can verify a private preview. Publication still needs release admission.
+          # Check mode verifies a private package; publish mode makes the same package public.
           if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
             stamp_args+=(--publishable)
           fi
