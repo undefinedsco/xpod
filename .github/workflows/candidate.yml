@@ -1255,15 +1255,19 @@ jobs:
           local_name_file="${RUNNER_TEMP}/live-gateway-local-container-name"
           printf '%s\n' "$local_name" > "$local_name_file"
 
+          # Installation state stays outside the served Solid root, as in a real
+          # Local layout: the Pi task executor derives its private storage beside
+          # the identity database and is not installed when that path is served.
           docker run --detach --name "$local_name" \
             --publish 127.0.0.1::5737 \
+            --tmpfs /app/state \
             --env XPOD_EDITION=local \
             --env SOLID_OIDC_ISSUER=https://id-rc.undefineds.cn/ \
             --env CSS_ROOT_FILE_PATH=/app/data \
-            --env CSS_IDENTITY_DB_URL=/app/data/identity.sqlite \
-            --env DATABASE_URL=/app/data/identity.sqlite \
-            --env CSS_SPARQL_ENDPOINT=/app/data/quadstore.sqlite \
-            --env CSS_RDF_INDEX_PATH=/app/data/rdf-index.sqlite \
+            --env CSS_IDENTITY_DB_URL=/app/state/identity.sqlite \
+            --env DATABASE_URL=/app/state/identity.sqlite \
+            --env CSS_SPARQL_ENDPOINT=/app/state/quadstore.sqlite \
+            --env CSS_RDF_INDEX_PATH=/app/state/rdf-index.sqlite \
             "ghcr.io/undefinedsco/xpod@${{ needs.build_image.outputs.digest }}"
 
           host_port="$(docker port "$local_name" 5737/tcp | sed -E 's/.*:([0-9]+)$/\1/' | tail -1)"
@@ -2487,15 +2491,19 @@ jobs:
           chmod 600 "$provider_file"
           local_name="xpod-task-diagnostic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           printf '%s\n' "$local_name" > "${RUNNER_TEMP}/task-diagnostic-container-name"
+          # Installation state stays outside the served Solid root, as in a real
+          # Local layout: the Pi task executor derives its private storage beside
+          # the identity database and is not installed when that path is served.
           docker run --detach --name "$local_name" \
             --publish 127.0.0.1::5737 \
+            --tmpfs /app/state \
             --env XPOD_EDITION=local \
             --env SOLID_OIDC_ISSUER=https://id-rc.undefineds.cn/ \
             --env CSS_ROOT_FILE_PATH=/app/data \
-            --env CSS_IDENTITY_DB_URL=/app/data/identity.sqlite \
-            --env DATABASE_URL=/app/data/identity.sqlite \
-            --env CSS_SPARQL_ENDPOINT=/app/data/quadstore.sqlite \
-            --env CSS_RDF_INDEX_PATH=/app/data/rdf-index.sqlite \
+            --env CSS_IDENTITY_DB_URL=/app/state/identity.sqlite \
+            --env DATABASE_URL=/app/state/identity.sqlite \
+            --env CSS_SPARQL_ENDPOINT=/app/state/quadstore.sqlite \
+            --env CSS_RDF_INDEX_PATH=/app/state/rdf-index.sqlite \
             "$DIAGNOSTIC_IMAGE"
           host_port="$(docker port "$local_name" 5737/tcp | sed -E 's/.*:([0-9]+)$/\1/' | tail -1)"
           if [[ ! "$host_port" =~ ^[0-9]+$ ]]; then
