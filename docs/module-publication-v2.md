@@ -40,7 +40,7 @@
 5. **发布后验收**（阻断提升）：从 registry 重新下载，核对 SRI 与 provenance 指向本次运行，再按第 3 步装一遍。
 6. **提升**：通过后把 dist-tag 改为 `latest`，打 `<模块>-v<版本>` Git tag。失败时停在 `next`，`latest` 不变。
 
-同一模块的四个平台包共用一个版本，全部通过才提升。跨平台单包（API、Pi Durable）只构建一次，四个原生 runner 安装同一个包；注册表验签后，每个原生 runner 分别用 Bun、Node 经 ModuleStore 从注册表按精确版本安装，Pi Durable 还要执行一次真实 Pi 回合。
+同一模块的四个平台包共用一个版本，全部通过才提升。跨平台单包（API）只构建一次，四个原生 runner 安装同一个包；注册表验签后，每个原生 runner 分别用 Bun、Node 经 ModuleStore 从注册表按精确版本安装。
 
 ## 4 源码与许可材料
 
@@ -61,7 +61,7 @@
 
 ## 6 版本与兼容
 
-- 模块独立版本，tag 为 `cli-v`、`api-v`、`css-v`、`afs-v`、`pi-durable-v`（沿用 `docs/module-distribution.md`）。
+- 模块独立版本，tag 为 `cli-v`、`api-v`、`css-v`、`afs-v`（沿用 `docs/module-distribution.md`）。
 - 兼容关系由 `cliApiVersion` 与模块目录声明表达；`ModuleStore` 拒绝不兼容版本，不静默降级。
 - 桌面按需下载时锁定确切版本，首次安装后复用，更新只通过显式安装。
 
@@ -76,7 +76,7 @@
 | S5 | 桌面去掉 API 预置，改为首次使用时经 `ModuleStore` 下载；RC 与 stable 的桌面构建删去 API 构建步骤 | S4 |
 | S6 | 删除旧独立发布工作流与只服务模块发布的准入代码 | S4 稳定运行后 |
 
-Pi Durable 使用 `module=pi-durable` 和显式 `version`。`pi-durable-build` 在 linux-x64 构建一次同一 staging 提交，保留候选原始包，四个目标的 `pi-durable-check` 安装这同一个包；安装包附带 NOTICE、许可证全文和 CycloneDX SBOM，解包预算为 8 MiB。`mode=check` 在发布前双运行时验收后停止。`mode=publish` 在同一验收通过后发布到 `next`，只有注册表回读、签名和四平台双运行时复验通过，且显式选择 `promote`，才提升 `latest`。
+Pi Durable 不再单独发布：设备库随 API 发布（`docs/module-distribution.md`），`module-release` 只接受 `cli` 与 `api`。
 
 ## 8 验收
 
@@ -107,7 +107,7 @@ pi 的扩展包是普通 npm 包：只放自己的代码，依赖写在 `depende
   | 模块 | 平台相关内容 | 形态 |
   |---|---|---|
   | API | 约 0.3 MB，均由依赖自行按平台选择 | 跨平台单包，依赖安装时解析 |
-  | `pi-durable` | esbuild 打出的单个 `entry.mjs`，约 8 MiB，无原生文件（esbuild 只在构建时运行） | 跨平台单包（2026-12-06），包名 `@undefineds.co/xpod-pi-durable` |
+  | `pi-durable` | 设备库与 Pi SDK，约 8 MiB，无原生文件 | 不单独发布，随 API 一起发布（2026-12-06） |
   | `claude-acp`、`codex-acp` | 适配器原生二进制、按平台的 ripgrep | 按平台拆包 |
   | CSS | QLever 原生运行时 | 按平台拆包 |
   | AFS | AgentFS 原生 helper | 按平台拆包 |
@@ -151,4 +151,4 @@ pi 的扩展包是普通 npm 包：只放自己的代码，依赖写在 `depende
 | P3 | 发布工作流：`api-build` 在 linux-x64 构建一次、包检查读取完整产物后转换；`api-install` 在四个平台经 CLI 安装同一包并以 Bun、Node 启动；发布与回读只处理 `api.tgz` |
 | P4 | 先发布支持依赖安装的 CLI，再首发 `@undefineds.co/xpod-api` 到 `next`，四平台回读安装验收后提升 |
 | P5 | 删除内层 `payload.tar` 形态（`payload-pack.ts`、`ModuleStore` 展开逻辑）：已无模块使用 |
-| P6 | Pi Durable 改为跨平台单包：打包时清单平台即写 `any`（`physical-module-archive.ts` 对所有 `crossPlatform` 模块生效，API 亦然），`check-package.ts` 对跨平台模块要求 `any`、原生文件仍按 `--target` 检查；桌面预置种子与安装共用同一平台匹配；CLI 升至 `0.1.0-preview.6`。2026-12-06 RC 线上任务验收揭示 `@undefineds.co/xpod-pi-durable-*` 从未发布，Local 运行任务时 `Module pi-durable is unavailable (404)` |
+| P6 | Pi Durable 不再单独发布（2026-12-06）：RC 线上任务验收揭示 `@undefineds.co/xpod-pi-durable-*` 从未发布，Local 运行任务时 `Module pi-durable is unavailable (404)`。设备库随 API 发布，`InstalledPiDurableModule` 直接加载内置库；`module-release` 删除 Pi Durable 的构建、安装、回读与提升任务及 `prepare-pi-durable.ts`。保留的 `physical-module-archive.ts` 改动：跨平台模块（API）打包时清单平台即写 `any`，`check-package.ts` 对其要求 `any`，桌面预置种子与安装共用同一平台匹配 |

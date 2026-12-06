@@ -306,11 +306,6 @@ export function verifyApiBundleProducts(repoRoot: string, buildRoot: string, rec
     if (JSON.stringify(normalizeApiMetafile(repoRoot, path.resolve(repoRoot, product.buildCwdRelativeToRepo), rawMetadata)) !== JSON.stringify(metadata)) throw new Error('API metafile normalization binding drift');
     const inputs = new Map(product.inputs.map(row => [row.path, row]));
     if (!metadata.inputs || inputs.size !== product.inputs.length || JSON.stringify(Object.keys(metadata.inputs).sort()) !== JSON.stringify([...inputs.keys()].sort()) || !inputs.has(artifact.source)) throw new Error('API metadata/source inventory mismatch');
-    for (const input of inputs.keys()) {
-      if (input === 'src/api/runs/PiDurableDeviceModule.ts' || input.startsWith('node_modules/@earendil-works/pi-durable/')) {
-        throw new Error('Optional Pi durable module entered the base API bundle: ' + input);
-      }
-    }
     for (const row of product.inputs) verify(repoRoot, row);
     const emitted = readFileSync(path.join(buildRoot, product.implementation.path), 'utf8');
     const externals = apiBundleExternals(metadata, emitted);

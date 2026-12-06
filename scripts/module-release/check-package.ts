@@ -16,12 +16,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { MODULE_ANY_PLATFORM, MODULE_TARGETS, moduleIsCrossPlatform, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
 import { verifyNativeMaterialTarget } from '../lib/physical-module-native';
-import { readPiDurableReleaseComponents } from '../pi-durable/release-notices';
 import { licenseOf, serializeReleaseSbom } from './sbom';
 import budgets from './budgets.json';
 import licenseExceptions from './license-exceptions.json';
 
-export type ReleaseModule = 'client' | 'cli' | 'api' | 'css' | 'afs' | 'pi-durable';
+export type ReleaseModule = 'client' | 'cli' | 'api' | 'css' | 'afs';
 const PORTABLE: Record<'client' | 'cli', string> = { client: '@undefineds.co/xpod-client', cli: '@undefineds.co/xpod-cli' };
 
 /** Licences that only require the notice we already ship. */
@@ -159,7 +158,6 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
     const dependencies = files.filter(file => /(^|\/)node_modules\/(?:@[^/]+\/)?[^/]+\/package\.json$/.test(file))
       .map(file => JSON.parse(readFileSync(path.join(root, file), 'utf8')))
       .filter(dependency => typeof dependency.name === 'string' && typeof dependency.version === 'string');
-    if (module === 'pi-durable') dependencies.push(...readPiDurableReleaseComponents(root, `${manifest.xpodModule?.platform}-${manifest.xpodModule?.arch}`, failures));
     for (const dependency of dependencies) {
       const license = licenseOf(dependency);
       // A package whose licence the checker cannot classify passes only through a
@@ -171,9 +169,6 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
       if (kind === 'source-offer') sourceOffer.push({ name: dependency.name, version: dependency.version, license });
     }
 
-    if (module === 'pi-durable' && sourceOffer.length) {
-      failures.push('Pi Durable release has dependencies that require a corresponding source offer');
-    }
     const unpackedBytes = files.reduce((total, file) => total + lstatSync(path.join(root, file)).size, 0);
     const budgetBytes = (budgets.unpackedMiB as Record<string, number>)[module] * 1024 * 1024;
     if (!budgetBytes) failures.push(`no size budget declared for ${module}`);
@@ -181,9 +176,6 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
 
     mkdirSync(out, { recursive: true });
     const sbom = serializeReleaseSbom(manifest, dependencies);
-    if (module === 'pi-durable' && (!files.includes('sbom.cdx.json') || readFileSync(path.join(root, 'sbom.cdx.json'), 'utf8') !== sbom)) {
-      failures.push('Pi Durable bundled SBOM does not match the dependency inventory');
-    }
     writeFileSync(path.join(out, 'sbom.cdx.json'), sbom);
     const report: CheckReport = { package: manifest.name, version: manifest.version, module, ...(target ? { target } : {}),
       ok: failures.length === 0, failures, unpackedBytes, budgetBytes, natives, sourceOffer };
@@ -199,8 +191,8 @@ if (import.meta.main) {
   const option = (name: string) => { const at = rest.indexOf(name); return at === -1 ? undefined : rest[at + 1]; };
   const module = option('--module') as ReleaseModule | undefined;
   const out = option('--out');
-  if (!tarball || !module || !out || !['client', 'cli', 'api', 'css', 'afs', 'pi-durable'].includes(module)) {
-    console.error('usage: check-package.ts <package.tgz> --module <client|cli|api|css|afs|pi-durable> [--target <platform-arch>] --out <dir>');
+  if (!tarball || !module || !out || !['client', 'cli', 'api', 'css', 'afs'].includes(module)) {
+    console.error('usage: check-package.ts <package.tgz> --module <client|cli|api|css|afs> [--target <platform-arch>] --out <dir>');
     process.exit(64);
   }
   const report = checkPackage(path.resolve(tarball), module, option('--target'), path.resolve(out));
