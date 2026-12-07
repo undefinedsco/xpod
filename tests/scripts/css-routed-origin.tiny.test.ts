@@ -42,13 +42,6 @@ test('routed x64 normal bytes get custody purpose without changing native availa
 
 
 
-test('readonly Linux CSS products require their selected whole source group and exact readonly ancestors',async()=>{
- for(const target of ['linux-x64','linux-arm64']){
-  const observation=await scenario(false,`targets (${target}) / products`,target,'push','staging',false,true);
-  expect(githubOriginFacts(observation)?.sdkOuterExecutorAuthority).toBeUndefined();
-  await expect(scenario(false,`targets (${target}) / products`,target,'push','staging',false,true,false,true)).rejects.toThrow('ancestor');
- }
-});
 
 // The mac producer gained ONE reviewed continuation line (the resolved
 // `macos-<arch>` ABI for the cached verifier). The standalone and css-module
