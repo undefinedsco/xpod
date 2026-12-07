@@ -2,6 +2,7 @@ import { readFileSync, readdirSync, lstatSync, mkdirSync, copyFileSync, writeFil
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import ts from 'typescript';
+import { moduleDefinition } from '../../xpod-cli/src/module-catalog';
 
 interface Component { '@id': string; '@type'?: string; requireElement?: string; [key: string]: unknown }
 export interface CssResourcePlan {
@@ -101,7 +102,7 @@ export function planCssResources(root: string, metadataRoot = root): CssResource
 /** Copy only the selected resource/metadata authority; compiled code is staged
  * by the shared physical dependency producer, never by copying root index. */
 export function materializeCssResources(root: string, destination: string, packageName: string, plan: CssResourcePlan, metadataRoot = root): string[] {
-  if (!/^@undefineds\.co\/xpod-css-(darwin|linux)-(arm64|x64)$/.test(packageName)) throw new Error('Invalid CSS distribution identity');
+  if (packageName !== moduleDefinition('css')?.packagePrefix) throw new Error('Invalid CSS distribution identity');
   const copied = plan.files.map(file => file.path);
   for (const relative of copied) {
     const output = path.join(destination, relative); mkdirSync(path.dirname(output), { recursive: true });

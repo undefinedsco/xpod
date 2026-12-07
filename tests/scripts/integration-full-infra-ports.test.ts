@@ -69,7 +69,7 @@ describe('Full infrastructure host-port authority', () => {
   it('keeps default runtime endpoints', async () => {
     for (const key of ['XPOD_FULL_POSTGRES_PORT', 'XPOD_FULL_REDIS_PORT', 'XPOD_FULL_OBJECT_STORE_PORT', 'XPOD_FULL_PG_URL']) clearEnv(key);
     startRuntime.mockResolvedValue({ stop: vi.fn() });
-    await startFullRuntimes(ports, 'fixture-command');
+    await startFullRuntimes(ports);
     expect(startRuntime.mock.calls[0][0]).toMatchObject({
       identityDbUrl: 'postgres://xpod:xpod@localhost:5432/xpod',
       env: { CSS_REDIS_CLIENT: 'localhost:6379', CSS_MINIO_ENDPOINT: 'http://localhost:9000' },
@@ -82,7 +82,7 @@ describe('Full infrastructure host-port authority', () => {
     vi.stubEnv('XPOD_FULL_OBJECT_STORE_PORT', '19000');
     clearEnv('XPOD_FULL_PG_URL');
     startRuntime.mockResolvedValue({ stop: vi.fn() });
-    await startFullRuntimes(ports, 'fixture-command');
+    await startFullRuntimes(ports);
     for (const [options] of startRuntime.mock.calls.slice(0, 2)) {
       expect(options).toMatchObject({
         identityDbUrl: 'postgres://xpod:xpod@localhost:15432/xpod',
@@ -104,7 +104,7 @@ describe('Full infrastructure host-port authority', () => {
 
   it.each(['', '0', '65536', '-1', '01', '1.5', ' 5432', '5432x'])('rejects invalid host port %j before startup or probes', async raw => {
     vi.stubEnv('XPOD_FULL_POSTGRES_PORT', raw);
-    await expect(startFullRuntimes(ports, 'fixture-command')).rejects.toThrow('Invalid XPOD_FULL_POSTGRES_PORT');
+    await expect(startFullRuntimes(ports)).rejects.toThrow('Invalid XPOD_FULL_POSTGRES_PORT');
     expect(startRuntime).not.toHaveBeenCalled();
     expect(spawn).not.toHaveBeenCalled();
     expect(socket).not.toHaveBeenCalled();
@@ -145,7 +145,7 @@ describe('Full infrastructure host-port authority', () => {
     }
     vi.stubEnv('XPOD_FULL_POSTGRES_PORT', '15432'); vi.stubEnv('XPOD_FULL_PG_URL', url);
     startRuntime.mockResolvedValue({ stop: vi.fn() });
-    await startFullRuntimes(ports, 'fixture-command');
+    await startFullRuntimes(ports);
     expect(startRuntime.mock.calls[0][0].identityDbUrl).toBe(infra.postgresUrl);
   });
 
@@ -189,7 +189,7 @@ describe('Full infrastructure host-port authority', () => {
       if (options.gatewayPort === base) expect(options.env.XPOD_RESERVED_PORTS).toContain('4599,4600');
       return { stop: vi.fn() };
     });
-    await startFullRuntimes(planned, 'fixture-command');
+    await startFullRuntimes(planned);
     expect(ingress).toBeDefined();
     expect(process.env.XPOD_RESERVED_PORTS).toBe('4599,4600');
   });
@@ -199,7 +199,7 @@ describe('Full infrastructure host-port authority', () => {
     const primary = new Error('startup primary');
     const stop = vi.fn(async () => { throw new Error('cleanup secondary'); });
     startRuntime.mockResolvedValueOnce({ stop }).mockRejectedValueOnce(primary);
-    await expect(startFullRuntimes(ports, 'fixture-command')).rejects.toBe(primary);
+    await expect(startFullRuntimes(ports)).rejects.toBe(primary);
     expect(stop).toHaveBeenCalledOnce();
     expect(process.env.XPOD_RESERVED_PORTS).toBe(old);
   });
@@ -217,7 +217,7 @@ describe('Full infrastructure host-port authority', () => {
         expect(reservedPorts().has(4666)).toBe(true);
         throw primary;
       });
-      await expect(startFullRuntimes(ports, 'fixture-command')).rejects.toBe(primary);
+      await expect(startFullRuntimes(ports)).rejects.toBe(primary);
       expect(await readFile(file, 'utf8')).toBe(bytes);
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
@@ -289,7 +289,7 @@ describe('Full infrastructure host-port authority', () => {
         expect(reservedPorts().has(objectStore)).toBe(true);
         return { stop: vi.fn() };
       });
-      await startFullRuntimes(ports, 'fixture-command', undefined, external);
+      await startFullRuntimes(ports, undefined, external);
       expect(startRuntime).toHaveBeenCalledTimes(4);
       // The test side sees the same binding the runner publishes: the verified
       // DSN plus the listener ports the endpoints actually use.

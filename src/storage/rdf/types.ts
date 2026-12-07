@@ -1,5 +1,6 @@
 import type { Quad, Term } from '@rdfjs/types';
 import type { QueryOptions, QuintPattern, TermMatch, TermName } from '../quint/types';
+import type { RdfAccessScope } from './RdfAccessScope';
 
 export type RdfTermKind = 'iri' | 'literal' | 'blank' | 'default_graph';
 
@@ -786,11 +787,22 @@ export interface RdfQueryVariable {
 
 export type RdfQueryTermPattern = TermMatch | RdfQueryVariable;
 
+export type RdfPropertyPath =
+  | { type: 'edge'; predicate: string; reverse?: boolean }
+  | { type: 'negated'; forward?: string[]; reverse?: string[] }
+  | { type: 'sequence' | 'alternative'; items: RdfPropertyPath[] }
+  | { type: 'repeat'; minimum: 0 | 1; maximum?: 1; item: RdfPropertyPath };
+
 export interface RdfQueryPattern {
   graph?: RdfQueryTermPattern;
+  /** A graph-group catalog selected this exact graph, even if its IRI ends in a slash. */
+  exactGraph?: boolean;
   subject?: RdfQueryTermPattern;
   predicate?: RdfQueryTermPattern;
   object?: RdfQueryTermPattern;
+  path?: RdfPropertyPath;
+  pathNamedGraph?: boolean;
+  pathGraphScope?: RdfAccessScope;
   sourceScope?: RdfSourceScope;
 }
 
@@ -805,7 +817,7 @@ export interface RdfQueryOrder {
   direction?: 'asc' | 'desc';
 }
 
-export type RdfQueryAggregateType = 'count' | 'sum' | 'avg' | 'min' | 'max';
+export type RdfQueryAggregateType = 'count' | 'sum' | 'avg' | 'min' | 'max' | 'sample' | 'group_concat';
 
 export interface RdfQueryAggregate {
   type: RdfQueryAggregateType;
@@ -813,7 +825,24 @@ export interface RdfQueryAggregate {
   variable?: string;
   distinct?: boolean;
   distinctVariables?: string[];
+  separator?: string;
+  /** Preserve SPARQL term types and aggregate errors rather than applying numeric index aggregation. */
+  sparqlSemantics?: boolean;
 }
+
+export type RdfDateTimeFunction = 'year' | 'month' | 'day' | 'hours' | 'minutes' | 'seconds' | 'timezone' | 'tz';
+export type RdfCastDatatype = 'string' | 'boolean' | 'integer' | 'decimal' | 'float' | 'double' | 'dateTime';
+export type RdfNumericBinaryOperator = '+' | '-' | '*' | '/';
+export type RdfNumericUnaryFunction = 'abs' | 'ceil' | 'floor' | 'round' | 'uplus' | 'uminus';
+
+export type RdfScalarFunction =
+  | RdfNumericBinaryOperator | RdfNumericUnaryFunction
+  | 'in' | 'notin' | '=' | '!=' | '<' | '<=' | '>' | '>=' | '!' | '&&' | '||'
+  | 'bound' | 'isiri' | 'isuri' | 'isblank' | 'isliteral' | 'isnumeric' | 'sameterm' | 'regex' | 'langmatches'
+  | 'datatype' | 'lang' | 'str' | 'strlen' | 'strbefore' | 'strafter' | 'strstarts' | 'strends' | 'contains' | 'encode_for_uri'
+  | 'now' | 'rand' | 'uuid' | 'struuid' | 'bnode'
+  | 'replace' | 'md5' | 'sha1' | 'sha256' | 'sha384' | 'sha512' | RdfDateTimeFunction
+  | `xsd:${Lowercase<RdfCastDatatype>}`;
 
 export type RdfBindExpression =
   | { type: 'term'; term: Term }
@@ -823,7 +852,7 @@ export type RdfBindExpression =
   | { type: 'lowerCase'; expression: RdfBindExpression }
   | { type: 'upperCase'; expression: RdfBindExpression }
   | { type: 'coalesce'; expressions: RdfBindExpression[] }
-  | { type: 'if'; condition: RdfQueryFilter[]; then: RdfBindExpression; else: RdfBindExpression }
+  | { type: 'if'; condition: RdfBindExpression | RdfQueryFilter[]; then: RdfBindExpression; else: RdfBindExpression }
   | { type: 'numericValue'; expression: RdfBindExpression }
   | { type: 'add'; expressions: RdfBindExpression[] }
   | { type: 'multiply'; expressions: RdfBindExpression[] }
@@ -834,6 +863,7 @@ export type RdfBindExpression =
     length?: RdfBindExpression;
   }
   | { type: 'concat'; expressions: RdfBindExpression[] }
+  | { type: 'scalar'; functionName: RdfScalarFunction; expressions: RdfBindExpression[] }
   | { type: 'iri'; expression: RdfBindExpression; base: string }
   | { type: 'strdt'; lexical: RdfBindExpression; datatype: RdfBindExpression }
   | { type: 'strlang'; lexical: RdfBindExpression; language: RdfBindExpression };
@@ -844,6 +874,7 @@ export interface RdfQueryBind {
 }
 
 export type RdfQueryFilterOperator =
+  | '$expression'
   | '$eq'
   | '$ne'
   | '$gt'
@@ -879,8 +910,10 @@ export type RdfQueryFilterOperator =
 export type RdfQueryFilterValue = Term | string | number | boolean;
 
 export interface RdfQueryFilter {
+  // Expression filters use an empty variable so scans never apply them to a partial row.
   variable: string;
   operator: RdfQueryFilterOperator;
+  expression?: RdfBindExpression;
   operand?: 'stringLength' | 'stringValue' | 'lowerStringValue' | 'upperStringValue';
   value?: RdfQueryFilterValue;
   values?: RdfQueryFilterValue[];
@@ -1080,6 +1113,8 @@ export interface RdfQueryCacheOptions {
 export interface RdfQuery {
   patterns: RdfQueryPattern[];
   values?: RdfValuesBindingSource[];
+  /** Query-level VALUES joins after grouping and before solution modifiers. */
+  trailingValues?: RdfValuesBindingSource[];
   materializedViews?: RdfMaterializedViewBindingSource[];
   textSearch?: RdfTextSearchPattern[];
   vectorSearch?: RdfVectorSearchPattern[];
@@ -1089,6 +1124,8 @@ export interface RdfQuery {
   optional?: Array<RdfQueryPattern[] | RdfOptionalQueryGroup>;
   binds?: RdfQueryBind[];
   postOptionalBinds?: RdfQueryBind[];
+  /** SELECT and ORDER BY expressions over grouped results or trailing VALUES. */
+  resultBinds?: RdfQueryBind[];
   filters?: RdfQueryFilter[];
   having?: RdfQueryFilter[];
   select?: string[];
@@ -1102,33 +1139,43 @@ export interface RdfQuery {
   cache?: RdfQueryCacheOptions;
 }
 
-export interface RdfUnionQueryBranch {
-  patterns: RdfQueryPattern[];
-  values?: RdfValuesBindingSource[];
-  unions?: RdfUnionQueryGroup[];
-  optional?: Array<RdfQueryPattern[] | RdfOptionalQueryGroup>;
-  binds?: RdfQueryBind[];
-  filters?: RdfQueryFilter[];
+export interface RdfUnionQueryBranch extends RdfDependentQueryGroup {
+  subquery?: RdfQuery;
+  graphGroup?: RdfGraphGroup;
+}
+
+/** Evaluate a graph pattern separately against each admitted named graph. */
+export interface RdfGraphGroup {
+  catalog: RdfQuery;
+  body: RdfQuery;
+  graphVariable?: string;
+  scope?: RdfAccessScope;
 }
 
 export interface RdfUnionQueryGroup {
+  /** Evaluate branches in their own group scope, then join their solutions. */
+  independent?: boolean;
+  /** FILTER disjunction keeps each input mapping once when any branch matches. */
+  filterOnly?: boolean;
   branches: RdfUnionQueryBranch[];
 }
 
-export interface RdfMinusQueryGroup {
-  patterns: RdfQueryPattern[];
-  values?: RdfValuesBindingSource[];
-  unions?: RdfUnionQueryGroup[];
-  optional?: Array<RdfQueryPattern[] | RdfOptionalQueryGroup>;
-  binds?: RdfQueryBind[];
-  filters?: RdfQueryFilter[];
+export interface RdfMinusQueryGroup extends RdfDependentQueryGroup {
+  /** SPARQL MINUS compares independently evaluated solution mappings. */
+  independent?: boolean;
+  /** An enclosing GRAPH variable partitions evaluation and does not count as a shared variable. */
+  graphPartitionVariable?: string;
 }
 
-export interface RdfExistsQueryGroup {
+export type RdfExistsQueryGroup = RdfDependentQueryGroup;
+
+export interface RdfDependentQueryGroup {
   patterns: RdfQueryPattern[];
   values?: RdfValuesBindingSource[];
   unions?: RdfUnionQueryGroup[];
   optional?: Array<RdfQueryPattern[] | RdfOptionalQueryGroup>;
+  minus?: RdfMinusQueryGroup[];
+  exists?: RdfExistsQueryGroup[];
   binds?: RdfQueryBind[];
   filters?: RdfQueryFilter[];
 }

@@ -157,7 +157,7 @@ describe('module release workflow', () => {
     expect(jobs.publish.if).not.toContain('pi-durable');
     expect(jobs.publish.if).toContain("needs.css-build.result == 'success'");
     expect(jobs.publish.if).toContain("needs.afs-build.result == 'success'");
-    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build', 'api-install', 'css-build', 'afs-build']);
+    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build', 'api-install', 'css-build', 'css-install', 'afs-build']);
     const steps = jobs.publish.steps.map(step => step.run ?? '');
     const publish = steps.indexOf('bun scripts/module-release/publish-next.ts dist/module-release/*.tgz');
     expect(publish).toBeGreaterThanOrEqual(0);
@@ -261,26 +261,23 @@ describe('module release workflow', () => {
     expect(commands).toContain('--module afs --package "dist/module-release/afs-$TARGET.tgz"');
   });
 
-  it('builds the darwin-arm64 CSS package from a QLever runtime built in the same run', () => {
-    const native = workflow.jobs['css-native'];
-    expect(native.uses).toBe('./.github/workflows/build-qlever-macos-runtime.yml');
-    expect(native.with).toEqual({ target: 'darwin-arm64' });
+  it('builds one CSS package and gates release and readback on every installation target', () => {
+    expect(workflow.jobs['css-native']).toBeUndefined();
     const build = workflow.jobs['css-build'];
-    expect(build.needs).toEqual(['css-native', 'build']);
-    expect(build['runs-on']).toBe('macos-15');
-    expect(build.steps[0].run).toContain('refs/heads/staging');
+    expect(build.needs).toEqual(['css-targets', 'build']);
+    expect(build['runs-on']).toBe('ubuntu-24.04');
     const produce = build.steps.find((step: { name?: string }) => step.name === 'Produce the CSS package');
-    expect(produce.env.CSS_NATIVE_ARTIFACT_ID).toBe('${{ needs.css-native.outputs.artifact_id }}');
-    expect(produce.run).toContain('scripts/css-module-producer.py --target darwin-arm64');
+    expect(produce.run).toContain('scripts/css-module-producer.py --target linux-x64');
     const convert = build.steps.find((step: { name?: string }) => step.name === 'Stamp, check and convert to the install-time dependency form');
-    const check = convert.run.indexOf('check-package.ts "$staged" --module css --target darwin-arm64');
-    const form = convert.run.indexOf('dependency-form.ts "$staged" dist/module-release/css-darwin-arm64.tgz --directory packages/xpod-css');
+    const check = convert.run.indexOf('check-package.ts "$staged" --module css --target linux-x64');
+    const form = convert.run.indexOf('dependency-form.ts "$staged" dist/module-release/css.tgz --directory packages/xpod-css');
     expect(check >= 0 && form > check).toBe(true);
-    const commands = build.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
-    expect(commands).toContain('--module css --package dist/module-release/css-darwin-arm64.tgz');
-    const registry = workflow.jobs['css-registry-install'];
-    expect(registry['runs-on']).toBe('macos-15');
-    expect(registry.steps.map((step: { run?: string }) => step.run ?? '').join('\n')).toContain('--module css --package dist/registry/css-darwin-arm64.tgz');
+    for (const job of ['css-install', 'css-registry-install']) {
+      expect(workflow.jobs[job].strategy.matrix).toBe('${{ fromJSON(needs.css-targets.outputs.matrix) }}');
+      expect(workflow.jobs[job]['runs-on']).toBe('${{ matrix.runner }}');
+    }
+    expect(workflow.jobs.publish.if).toContain("needs.css-install.result == 'success'");
+    expect(workflow.jobs.promote.if).toContain("needs.css-registry-install.result == 'success'");
   });
 
 });

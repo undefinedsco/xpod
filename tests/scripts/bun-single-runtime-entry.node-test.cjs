@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const { spawnSync } = require('node:child_process');
@@ -222,9 +223,16 @@ test('compiled bootstrap resolves a dependency nested only under its requester',
     fs.writeFileSync(source, createSingleBinaryEntry(sha(archive), archive, { lru: 'node_modules/lru/index.js' }));
     const build = spawnSync('bun', ['build', '--compile', source, '--outfile', binary], { encoding: 'utf8', timeout: 60000 });
     assert.equal(build.status, 0, build.stderr);
-    const run = spawnSync(binary, [], { cwd: '/tmp', encoding: 'utf8', timeout: 20000, env: { ...process.env, XPOD_BUN_SINGLE_CACHE_DIR: path.join(dir, 'cache') } });
-    assert.equal(run.status, 0, run.stderr);
-    assert.deepEqual(JSON.parse(run.stdout.trim()), { v: 'nested-ok' });
+    const cache = path.join(dir, 'cache');
+    fs.mkdirSync(cache);
+    const alias = path.join(dir, 'cache-alias');
+    fs.symlinkSync(cache, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    for (const cacheRoot of [cache, alias]) {
+      const run = spawnSync(binary, [], { cwd: os.tmpdir(), encoding: 'utf8', timeout: 20000,
+        env: { ...process.env, XPOD_BUN_SINGLE_CACHE_DIR: cacheRoot } });
+      assert.equal(run.status, 0, run.stderr);
+      assert.deepEqual(JSON.parse(run.stdout.trim()), { v: 'nested-ok' });
+    }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

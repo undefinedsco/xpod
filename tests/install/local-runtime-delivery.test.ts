@@ -1,34 +1,19 @@
-import { afterAll, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { chmod, mkdir } from 'node:fs/promises';
+import { existsSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 
 const repoRoot = process.cwd();
 const requireFromRepo = createRequire(`${repoRoot}/package.json`);
 const platformBinaries = requireFromRepo('./scripts/platform-binaries.cjs') as {
-  QLEVER_LOCAL_RUNTIME_ENV: string;
-  QLEVER_LOCAL_RUNTIME_RELATIVE_PATH: string;
   resolvePlatformTarget(target: string): {
     packageName: string;
   };
 };
 const buildPlatformPackage = requireFromRepo('./scripts/build-platform-package.cjs') as {
-  extractQleverRuntimeArtifact(stageDir: string, artifactPath: string): string;
   createStagePackageJson(rootPackage: Record<string, unknown>, target: { packageName: string; os: string[]; cpu: string[]; binaryName: string }): Record<string, unknown>;
-  resolveQleverRuntimeArtifactPath(options?: { qleverRuntimeArtifactPath?: string }): string;
 };
-const xpodLauncher = requireFromRepo('./bin/xpod.js') as {
-  createPlatformEnvForPackage(platformPackage: { qleverLocalRuntimePath?: string } | undefined, baseEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
-};
-
-const testRoot = path.join(repoRoot, '.test-data', 'local-runtime-delivery');
-
-afterAll(() => {
-  rmSync(testRoot, { recursive: true, force: true });
-});
-
 describe('local runtime delivery contract', () => {
   it('keeps every remote QLever build script visible to Git', () => {
     const scripts = [
@@ -48,35 +33,24 @@ describe('local runtime delivery contract', () => {
     }
   });
 
-  it('runs semantic plus FTS/VEC conformance against the installed optional runtime', () => {
+  it('executes SQLite RDF, FTS and vector conformance in the installed npm package', () => {
     const smoke = readFileSync(path.join(repoRoot, 'scripts/package-consumer-smoke.cjs'), 'utf8');
-
-    expect(smoke).toContain('resolveInstalledQleverRuntime');
-    expect(smoke).toContain("dist', 'acceptance', 'run-installed-qlever-conformance.js");
+    expect(smoke).toContain('run-installed-qlever-conformance.js');
     expect(smoke).toContain("XPOD_QLEVER_CONFORMANCE_BACKEND: 'sqlite'");
-    expect(smoke).toContain('XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: qleverRuntimePath');
-    expect(smoke).toContain('report.semantic?.failed?.length !== 0');
+    expect(smoke).toContain("report.semantic?.engine !== 'local-embedded-rdf3x-authority'");
+    expect(smoke).toContain('report.semantic.results?.length !== 16');
+    expect(smoke).toContain('Object.keys(report.search ?? {}).length !== 9');
+    expect(smoke).not.toContain('XPOD_QLEVER_LOCAL_RUNTIME_COMMAND');
   });
 
-  it('makes the product Docker image consume an immutable QLever runtime image on Debian glibc', () => {
+  it('builds the service image independently of the SQLite QLever runtime', () => {
     const dockerfile = readFileSync(path.join(repoRoot, 'Dockerfile'), 'utf8');
     const candidate = readFileSync(path.join(repoRoot, '.github/workflows/candidate.yml'), 'utf8');
-
-    expect(dockerfile).toContain('ARG XPOD_QLEVER_LOCAL_RUNTIME_IMAGE');
-    expect(dockerfile).toContain('FROM ${XPOD_QLEVER_LOCAL_RUNTIME_IMAGE} AS qlever-local-runtime');
-    expect(dockerfile).toContain('XPOD_QLEVER_LOCAL_RUNTIME_IMAGE must be an immutable @sha256 image reference');
-    expect(dockerfile).toContain('FROM node:24.23.0-bookworm-slim AS node-runtime');
-    expect(dockerfile).toContain('FROM qlever-local-runtime AS runtime');
-    expect(dockerfile).toContain('COPY --from=node-runtime /usr/local /usr/local');
+    expect(dockerfile).toContain('FROM node:24.23.0-bookworm-slim AS runtime');
+    expect(dockerfile).toContain('COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun');
     expect(dockerfile).toContain('ENTRYPOINT []');
-    expect(dockerfile).toContain('XPOD_QLEVER_LOCAL_RUNTIME_COMMAND=/opt/xpod/qlever/bin/xpod_qlever_local_runtime');
-    expect(dockerfile).not.toContain('node:22-alpine');
-    expect(dockerfile).not.toContain('oven/bun:1.3.8-alpine');
-
-    expect(candidate).toContain('uses: ./.github/workflows/publish-qlever-runtime-sdk.yml');
-    expect(candidate).toContain('uses: ./.github/workflows/publish-qlever-local-runtime.yml');
-    expect(candidate).toContain('prior_sdk_image: ${{ needs.publish_qlever_runtime_sdk.outputs.image }}');
-    expect(candidate).toContain('XPOD_QLEVER_LOCAL_RUNTIME_IMAGE=${{ needs.publish_qlever_local_runtime.outputs.image }}');
+    expect(dockerfile).not.toMatch(/XPOD_QLEVER_LOCAL_RUNTIME|qlever-local-runtime/);
+    expect(candidate).not.toMatch(/XPOD_QLEVER_LOCAL_RUNTIME_IMAGE|publish_qlever_local_runtime|publish_qlever_runtime_sdk/);
   });
 
   it('patches clean dependencies and builds the product before the native image gate', () => {
@@ -101,25 +75,7 @@ describe('local runtime delivery contract', () => {
     expect(workflow.slice(exerciseCredentialPath)).not.toContain('bun run build');
   });
 
-  it('requires an explicit QLever runtime artifact before staging a platform package', () => {
-    expect(() => buildPlatformPackage.resolveQleverRuntimeArtifactPath({
-      qleverRuntimeArtifactPath: path.join(testRoot, 'missing-runtime'),
-    })).toThrow(/QLever local runtime artifact does not exist/);
-    expect(() => buildPlatformPackage.resolveQleverRuntimeArtifactPath()).toThrow(
-      /Missing QLever local runtime artifact/,
-    );
-  });
-
-  it('declares and copies the QLever runtime next to the platform package binary', async () => {
-    const stageDir = path.join(testRoot, 'stage');
-    const artifactRoot = path.join(testRoot, 'artifact');
-    const artifactRuntime = path.join(artifactRoot, 'bin', 'xpod_qlever_local_runtime');
-    const artifactPath = path.join(testRoot, 'qlever-runtime.tar.gz');
-    await mkdir(path.dirname(artifactRuntime), { recursive: true });
-    writeFileSync(artifactRuntime, '#!/bin/sh\n');
-    await chmod(artifactRuntime, 0o755);
-    expect(spawnSync('tar', [ '-czf', artifactPath, '-C', artifactRoot, '.' ]).status).toBe(0);
-
+  it('ships the platform binary and source sidecar without a QLever runtime', () => {
     const target = platformBinaries.resolvePlatformTarget('darwin-arm64');
     const packageJson = buildPlatformPackage.createStagePackageJson({
       name: '@undefineds.co/xpod',
@@ -131,28 +87,12 @@ describe('local runtime delivery contract', () => {
       cpu: ['arm64'],
       binaryName: 'xpod',
     });
-    const copiedPath = buildPlatformPackage.extractQleverRuntimeArtifact(stageDir, artifactPath);
-
-    expect(packageJson.files).toContain('qlever');
-    expect(packageJson.xpodQleverLocalRuntime).toBe(`./${platformBinaries.QLEVER_LOCAL_RUNTIME_RELATIVE_PATH}`);
-    expect(packageJson.files).toContain('SOURCE');
+    expect(packageJson.files).toEqual(['xpod', 'SOURCE', 'README.md', 'LICENSE']);
     expect(packageJson.xpodEmbeddedSource).toBe('./SOURCE/SOURCE-MANIFEST.json');
-    expect(copiedPath).toBe(path.join(stageDir, platformBinaries.QLEVER_LOCAL_RUNTIME_RELATIVE_PATH));
-    expect(existsSync(copiedPath)).toBe(true);
-  });
+    expect(packageJson).not.toHaveProperty('xpodQleverLocalRuntime');
 
-  it('passes the package-local runtime path through the launcher env without overriding explicit env', () => {
-    const runtimePath = '/platform-package/qlever/bin/xpod_qlever_local_runtime';
-    const env = xpodLauncher.createPlatformEnvForPackage({
-      qleverLocalRuntimePath: runtimePath,
-    }, {});
-
-    expect(env[platformBinaries.QLEVER_LOCAL_RUNTIME_ENV]).toBe(runtimePath);
-    expect(xpodLauncher.createPlatformEnvForPackage({
-      qleverLocalRuntimePath: runtimePath,
-    }, {
-      [platformBinaries.QLEVER_LOCAL_RUNTIME_ENV]: '/explicit/runtime',
-    })[platformBinaries.QLEVER_LOCAL_RUNTIME_ENV]).toBe('/explicit/runtime');
+    const launcher = readFileSync(path.join(repoRoot, 'bin/xpod.js'), 'utf8');
+    expect(launcher).not.toMatch(/xpodQleverLocalRuntime|XPOD_QLEVER_LOCAL_RUNTIME_COMMAND/);
   });
 
   it('keeps the consumer smoke embedded-source verifier lazy so the isolated child copy cannot miss a repo helper', () => {

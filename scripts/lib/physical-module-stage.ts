@@ -261,7 +261,7 @@ export function stagePhysicalService(repoRoot: string, output: string, inputs: s
   const nativePlacements=preparePhysicalNativePlacements(output,options.nativePlacements);
   const facts: Array<{name:string;version:string;files:number;path:string}>=[];
   const boundaryRecords: Array<{path:string;name:string;version:string;commandBearing:boolean;commandOnly:boolean;libraryEntries:string[];executableEntries:string[];excluded:unknown[];retained:unknown[];ignoredReferences:unknown[];retainedBins:Record<string,string>;removedBins:Record<string,string>;manifest?:unknown}>=[];
-  const copyPackage = (root: string, destination: string, ancestors: Map<string,string>) => {
+  const copyPackage = (root: string, destination: string, visible: Map<string,string>) => {
     const {manifest,dependencies}=packages.get(root)!;
     // The declared library is the service payload; command entrypoints and their
     // exclusive closure are not. The analysis is program-derived (manifest
@@ -295,10 +295,13 @@ export function stagePhysicalService(repoRoot: string, output: string, inputs: s
       retainedBins:boundary.retainedBins,removedBins:boundary.removedBins,manifest:boundary.manifest,
     });
     const provenance=path.join(output,'provenance','packages',hash(Buffer.from(location))+'.json');mkdirSync(path.dirname(provenance),{recursive:true});writeFileSync(provenance,JSON.stringify({name:manifest.name,version:manifest.version,path:location,files:inventory,...(foreign.length?{excludedForeignNatives:foreign}:{})},null,2)+'\n');
-    const next=new Map(ancestors);next.set(manifest.name,root);
-    for(const [name,dependency] of dependencies) {
-      if(next.get(name)===dependency) continue;
-      copyPackage(dependency,path.join(destination,'node_modules',name),next);
+    // Every package in this node_modules directory can resolve its siblings.
+    // Plan all placements before visiting any children so a nearer sibling
+    // cannot shadow a dependency the child would otherwise reuse from above.
+    const nested = [...dependencies].filter(([name, dependency]) => visible.get(name) !== dependency);
+    const childScope = new Map([...visible, ...nested]);
+    for (const [name, dependency] of nested) {
+      copyPackage(dependency, path.join(destination, 'node_modules', name), childScope);
     }
   };
   // Choose the most-referenced exact identity for shared top-level lookup;
@@ -362,7 +365,19 @@ export function stagePhysicalService(repoRoot: string, output: string, inputs: s
   if (!options.bundle) {
   const compilerRoot=packageRoot(createRequire(import.meta.url).resolve('typescript'));
   const compilerFiles=files(compilerRoot).map(f=>{const relative=path.relative(compilerRoot,f).replaceAll('\\','/');const destination=path.join(output,'provenance','compiler-originals','typescript',relative);mkdirSync(path.dirname(destination),{recursive:true});copyFileSync(f,destination);return {path:relative,sha256:hash(readFileSync(f)),bytes:lstatSync(f).size};});
-  writeFileSync(path.join(output,'provenance','compiler.json'),JSON.stringify({package:'typescript',version:ts.version,format:'commonjs',target:'ES2021',esModuleInterop:true,originalCompilerFiles:compilerFiles,compiledSources:source.filter(f=>emittedSource.has(f)).map(f=>({source:f,sourceSHA256:hash(readFileSync(path.join(repoRoot,f))),output:f.replace(/\.[cm]?tsx?$/u,'.js'),outputSHA256:hash(readFileSync(path.join(output,f.replace(/\.[cm]?tsx?$/u,'.js'))))}))},null,2)+'\n');
+  const runtimePackages = [...directSeeds].map(root => {
+    const { name, version } = packages.get(root)!.manifest;
+    return { name, version };
+  }).sort((a, b) => a.name.localeCompare(b.name));
+  const compiledSources = source.filter(file => emittedSource.has(file)).map(file => {
+    const emitted = file.replace(/\.[cm]?tsx?$/u, '.js');
+    return { source: file, sourceSHA256: hash(readFileSync(path.join(repoRoot, file))), output: emitted,
+      outputSHA256: hash(readFileSync(path.join(output, emitted))) };
+  });
+  writeFileSync(path.join(output, 'provenance', 'compiler.json'), JSON.stringify({
+    package: 'typescript', version: ts.version, format: 'commonjs', target: 'ES2021', esModuleInterop: true,
+    originalCompilerFiles: compilerFiles, compiledSources, runtimePackages,
+  }, null, 2) + '\n');
   }
   return {packages:facts,sourceFiles:source.length};
 }

@@ -1,7 +1,5 @@
-"""Candidate-side service image/SDK relationship originals; no capability issuer.
+"""Capture service image originals, with optional historical native derivation.
 
-The existing GitHub issuer must independently authenticate this exact closed
-job, its whole source recipe and the SDK -> local-runtime -> service job chain.
 Registry bytes and snapshots do not prove whole application/source/ABI closure.
 """
 import io
@@ -32,13 +30,20 @@ IMAGE_MANIFEST_MEDIA_TYPES=('application/vnd.oci.image.manifest.v1+json','applic
 def exact_image(value,repository):
     need(isinstance(value,str) and re.fullmatch(re.escape('ghcr.io/undefinedsco/'+repository)+r'@sha256:[a-f0-9]{64}',value),'fixed actual service image repository/digest');return value
 
-def inspect_relationship(service,local,source_sha):
-    need(service.get('os')==local.get('os')=='linux' and service.get('architecture')==local.get('architecture')=='amd64','actual service/local native target')
-    first=local.get('rootfs',{}).get('diff_ids');last=service.get('rootfs',{}).get('diff_ids')
-    need(isinstance(first,list) and first and isinstance(last,list) and len(last)>=len(first) and first==last[:len(first)] and all(outer.binding.digest(value) for value in last),'actual service rootfs must derive from exact local-runtime rootfs')
+def inspect_service_config(service, source_sha):
+    need(service.get('os') == 'linux' and service.get('architecture') == 'amd64', 'actual service target')
+    layers=service.get('rootfs',{}).get('diff_ids')
+    need(isinstance(layers,list) and layers and all(outer.binding.digest(value) for value in layers),'actual service rootfs digests')
     labels=service.get('config',{}).get('Labels',{})
     need(labels.get('org.opencontainers.image.source')=='https://github.com/undefinedsco/xpod' and labels.get('org.opencontainers.image.revision')==source_sha,'actual service registry checkout labels')
-    return dict(serviceRootfsFromLocalRuntimeVerified=True,wholeApplicationSourceVerified=False,runtimeAbiVerified=False,wholeSdkSourceVerified=False)
+    return dict(serviceRootfsFromLocalRuntimeVerified=False,wholeApplicationSourceVerified=False,runtimeAbiVerified=False,wholeSdkSourceVerified=False)
+
+def inspect_relationship(service,local,source_sha):
+    facts=inspect_service_config(service,source_sha)
+    need(local.get('os')=='linux' and local.get('architecture')=='amd64','actual service/local native target')
+    first=local.get('rootfs',{}).get('diff_ids');last=service['rootfs']['diff_ids']
+    need(isinstance(first,list) and first and first==last[:len(first)],'actual service rootfs must derive from exact local-runtime rootfs')
+    return {**facts,'serviceRootfsFromLocalRuntimeVerified':True}
 
 class Retained:
     """Bounded set of retained originals for ONE capture run.
@@ -175,7 +180,8 @@ OUTPUT_TAR_LIMIT=256*1024
 OUTPUT_MANIFEST_LIMIT=128*1024
 OUTPUT_ROLES=('pull','create','inspect','copy','remove','confirm-absent')
 LIMITS=json.loads((HERE.parents[1]/'scripts/lib/module-artifact-limits.json').read_text())
-RUNTIME_ROOTS=(('/app','app','copy-runtime-app'),('/opt/xpod/qlever','qlever','copy-runtime-sdk'))
+APP_RUNTIME_ROOT=('/app','app','copy-runtime-app')
+RUNTIME_ROOTS=(APP_RUNTIME_ROOT,('/opt/xpod/qlever','qlever','copy-runtime-sdk'))
 RUNTIME_ROLES=tuple(role for _,_,role in RUNTIME_ROOTS)
 # Runtime roots are whole installed trees, so their member ceiling is the reviewed
 # `sourceMembers` bound rather than the 50k package-archive `members` default.
@@ -548,7 +554,7 @@ def service_pack_sidecar_tar(path,check,*,phase=False):
     return dict(collection=collection,collectionOriginal=index_original,originals=originals,metadataCaptureOnly=True,packManifestTransformationVerified=False,pending=['same-call-pack-writer-and-export-not-integrated','pack-tar-originals-and-resolution-input-closure-unverified'])
 
 
-def observe_output_image(image,config,retained,source,source_sha,*,capture_pack_inputs=False,capture_runtime_members=False):
+def observe_output_image(image,config,retained,source,source_sha,*,capture_pack_inputs=False,capture_runtime_members=False,include_native_runtime=True):
     budget=retained.budget;nonce=secrets.token_hex(16);name='xpod-service-output-'+nonce;cid=None;owned=False;removed=False;stages=[];failures=[];cleanup_errors=[]
     def stage(role,*,cleanup=False,cap=15,image_stage=True,body_ref=None,copy_bound=None):
         label='service-output-'+role+('-'+Path(body_ref['path']).name[:4] if body_ref else '')
@@ -584,8 +590,9 @@ def observe_output_image(image,config,retained,source,source_sha,*,capture_pack_
         runtime_observation=None
         if capture_runtime_members:
             runtime_roots=[]
-            for index,(root,archive_root,role) in enumerate(RUNTIME_ROOTS):
-                runtime_stage,_=stage(role,image_stage=False,cap=RUNTIME_COPY_TIMEOUT,copy_bound=shared_runtime_cp_bound(retained,len(RUNTIME_ROOTS)-index))
+            roots=RUNTIME_ROOTS if include_native_runtime else (APP_RUNTIME_ROOT,)
+            for index,(root,archive_root,role) in enumerate(roots):
+                runtime_stage,_=stage(role,image_stage=False,cap=RUNTIME_COPY_TIMEOUT,copy_bound=shared_runtime_cp_bound(retained,len(roots)-index))
                 runtime_roots.append(capture_runtime_root(retained,role,runtime_stage,root,archive_root,image,config,cid,lambda:budget.check(10)))
             runtime_observation=dict(schemaVersion=1,kind='actual-stopped-service-image-runtime-roots',imageReferenceByDigest=image,configDigest=config,containerId=cid,roots=runtime_roots,wholeServiceSourceVerified=False,producerImageAcquisitionVerified=True)
         pack_observation=None
@@ -748,9 +755,21 @@ def sdk_build_locator(args,run,attempt,sdk):
 def capture(args):
     need(re.fullmatch('[a-f0-9]{40}',args.source_sha) and args.source_sha==os.environ['GITHUB_SHA'],'same actual service checkout SHA')
     run=int(os.environ['GITHUB_RUN_ID']);attempt=int(os.environ['GITHUB_RUN_ATTEMPT']);need(run>0 and attempt>0,'actual positive service workflow tuple')
-    need(type(args.sdk_artifact_id) is int and args.sdk_artifact_id>0 and 0<args.sdk_master_bytes<=META and all(re.fullmatch('[a-f0-9]{64}',value) for value in [args.sdk_artifact_digest,args.sdk_master_sha256]),'exact actual upstream SDK locator')
-    service=exact_image(args.service_image,'xpod');local=exact_image(args.local_runtime_image,'xpod-qlever-local-runtime');sdk=exact_image(args.sdk_image,'xpod-qlever-sdk')
-    native_ref=native_runtime_locator(args,run,attempt,sdk,local)
+    service=exact_image(args.service_image,'xpod')
+    has_native_inputs=any(getattr(args,key,None) is not None for key in (
+        'local_runtime_image','sdk_image','sdk_artifact_id','sdk_artifact_digest','sdk_master_bytes',
+        'sdk_master_sha256','sdk_source_sha','sdk_run_head_sha','sdk_run_id','sdk_run_attempt','sdk_build_model',
+        'native_runtime_artifact_id','native_runtime_artifact_digest','native_runtime_master_bytes','native_runtime_master_sha256',
+    ))
+    if has_native_inputs:
+        need(type(args.sdk_artifact_id) is int and args.sdk_artifact_id>0 and type(args.sdk_master_bytes) is int and 0<args.sdk_master_bytes<=META and all(isinstance(value,str) and re.fullmatch('[a-f0-9]{64}',value) for value in [args.sdk_artifact_digest,args.sdk_master_sha256]),'exact actual upstream SDK locator')
+        local=exact_image(args.local_runtime_image,'xpod-qlever-local-runtime')
+        sdk=exact_image(args.sdk_image,'xpod-qlever-sdk')
+        native_ref=native_runtime_locator(args,run,attempt,sdk,local)
+        sdk_ref=sdk_build_locator(args,run,attempt,sdk)
+    else:
+        need(not getattr(args,'capture_service_abi_originals',False),'historical ABI capture requires native inputs')
+        local=sdk=native_ref=sdk_ref=None
     source=Path(args.source);need(source.is_absolute() and source.resolve(strict=True)==source,'actual canonical checkout')
     out=Path(args.out);need(out.is_absolute() and out.parent.resolve(strict=True)==Path(os.environ['RUNNER_TEMP']).resolve(strict=True) and out.name=='service-image-originals','fixed owned original output');out.mkdir(mode=0o700,exist_ok=False)
     budget=outer.budgets.ExecutionBudget(args.deadline)
@@ -799,11 +818,19 @@ def capture(args):
             metadata=json.loads(outer.bounded_original(out/references['buildMetadata']['path'],META,lambda:budget.check(0)));metadata_config=inspect_build_metadata(metadata,service)
             observed={}
             for role,image in [('service',service),('localRuntime',local),('sdk',sdk)]:
+                if image is None: continue
                 held=retained.reserve(3*META);value=images.registry_originals(image,'linux-x64',out/role,budget=budget,reserve_seconds=0);refs=[value['manifestOriginal'],value['configOriginal'],*([value['platformManifestOriginal']] if 'platformManifestOriginal' in value else [])];retained.settle(held,refs);observed[role]=value
             if metadata_config is not None:need(observed['service']['configDigest']==metadata_config,'actual build action and independently fetched registry config differ')
             else:need(observed['service'].get('platformManifestOriginal') is not None,'index build metadata requires the platform manifest original')
-            service_config=json.loads(outer.bounded_original(out/observed['service']['configOriginal']['path'],META,lambda:budget.check(0)));local_config=json.loads(outer.bounded_original(out/observed['localRuntime']['configOriginal']['path'],META,lambda:budget.check(0)));facts=inspect_relationship(service_config,local_config,args.source_sha)
-            references['serviceRootManifest'],output_observation=observe_output_image(service,observed['service']['configDigest'],retained,source,args.source_sha,capture_pack_inputs=getattr(args,'capture_service_pack_originals',False),capture_runtime_members=getattr(args,'capture_service_runtime_members',False))
+            service_config=json.loads(outer.bounded_original(out/observed['service']['configOriginal']['path'],META,lambda:budget.check(0)))
+            if local:
+                local_config=json.loads(outer.bounded_original(out/observed['localRuntime']['configOriginal']['path'],META,lambda:budget.check(0)))
+                facts=inspect_relationship(service_config,local_config,args.source_sha)
+            else:
+                facts=inspect_service_config(service_config,args.source_sha)
+                env=service_config.get('config',{}).get('Env',[])
+                need(isinstance(env,list) and not any(str(value).startswith('XPOD_QLEVER_LOCAL_RUNTIME_COMMAND=') for value in env),'application image must not configure a SQLite QLever runtime')
+            references['serviceRootManifest'],output_observation=observe_output_image(service,observed['service']['configDigest'],retained,source,args.source_sha,capture_pack_inputs=getattr(args,'capture_service_pack_originals',False),capture_runtime_members=getattr(args,'capture_service_runtime_members',False),include_native_runtime=bool(local))
             abi_runtime_observation=None
             if abi_custody is not None:
                 abi_custody.assert_current()
@@ -831,8 +858,10 @@ def capture(args):
             if pack_observation:
                 references['servicePackMetadata']=pack_observation['metadata']
                 for role,key in [('servicePackParentMetadata','metadata'),('servicePackParentReceipt','receipt'),('servicePackParentRaw','raw')]:references[role]=pack_observation['phase'][key]
-            sdk_ref=sdk_build_locator(args,run,attempt,sdk)
-            master=dict(schemaVersion=1,kind='xpod-candidate-service-image-originals',sourcePath=str(source),controllerPath=str(Path(__file__).resolve()),sourceSha=args.source_sha,runHeadSha=args.source_sha,runId=run,runAttempt=attempt,target='linux-x64',sdkProfile='service-trixie',sdkBuildExecutionModel=sdk_ref['sdkBuildExecutionModel'],serviceImageReferenceByDigest=service,localRuntimeImageReferenceByDigest=local,sdkArtifact=sdk_ref,**(dict(nativeRuntimeArtifact=native_ref) if native_ref else {}),images=observed,sourceOriginals=references,outputImageObservation=output_observation,**(dict(serviceAbiDeclarations=abi_observation) if abi_observation else {}),**(dict(serviceAbiRuntimeObservation=abi_runtime_observation) if abi_runtime_observation else {}),**(dict(packInputObservation=pack_observation) if pack_observation else {}),**(dict(runtimeMemberObservation=output_observation.pop('runtimeMemberObservation')) if 'runtimeMemberObservation' in output_observation else {}),stages=stages,originals=[retained.refs[name] for name in sorted(retained.refs)],facts=facts,releaseAccepted=False,pending=['service-whole-application-source-closure-unverified','service-runtime-abi-unverified','service-sdk-source-and-compiler-closure-unverified'],scope='Actual registry/config/checkout originals; SDK relationship requires independent same-run GitHub issuer and SDK private custody')
+            native_context=(dict(sdkProfile='service-trixie',sdkBuildExecutionModel=sdk_ref['sdkBuildExecutionModel'],localRuntimeImageReferenceByDigest=local,sdkArtifact=sdk_ref) if sdk_ref else {})
+            pending=['service-whole-application-source-closure-unverified','service-runtime-abi-unverified']
+            if sdk_ref: pending.append('service-sdk-source-and-compiler-closure-unverified')
+            master=dict(schemaVersion=1,kind='xpod-candidate-service-image-originals',sourcePath=str(source),controllerPath=str(Path(__file__).resolve()),sourceSha=args.source_sha,runHeadSha=args.source_sha,runId=run,runAttempt=attempt,target='linux-x64',serviceImageReferenceByDigest=service,**native_context,**(dict(nativeRuntimeArtifact=native_ref) if native_ref else {}),images=observed,sourceOriginals=references,outputImageObservation=output_observation,**(dict(serviceAbiDeclarations=abi_observation) if abi_observation else {}),**(dict(serviceAbiRuntimeObservation=abi_runtime_observation) if abi_runtime_observation else {}),**(dict(packInputObservation=pack_observation) if pack_observation else {}),**(dict(runtimeMemberObservation=output_observation.pop('runtimeMemberObservation')) if 'runtimeMemberObservation' in output_observation else {}),stages=stages,originals=[retained.refs[name] for name in sorted(retained.refs)],facts=facts,releaseAccepted=False,pending=pending,scope='Actual registry/config/checkout originals; release acceptance requires independent conformance')
             raw=(json.dumps(master,sort_keys=True,indent=2)+'\n').encode();ref=retained.save('service-image-materials.json',raw)
             with open(os.environ['GITHUB_OUTPUT'],'a') as output:output.write('master_sha256='+ref['sha256']+'\nmaster_bytes='+str(ref['bytes'])+'\n')
             return master

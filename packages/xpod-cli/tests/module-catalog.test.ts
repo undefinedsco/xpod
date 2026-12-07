@@ -17,7 +17,7 @@ test('every declared module and target resolves one canonical package', () => {
     }
   }
   const crossPlatform = MODULE_CATALOG.filter(module => moduleIsCrossPlatform(module.id)).map(module => module.id);
-  expect(crossPlatform).toEqual(['api']);
+  expect(crossPlatform).toEqual(['css', 'api']);
   expect(names.size).toBe((MODULE_CATALOG.length - crossPlatform.length) * MODULE_TARGETS.length + crossPlatform.length);
 });
 

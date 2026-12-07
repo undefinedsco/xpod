@@ -128,6 +128,7 @@
     "check:qlever-installed-image-conformance": "bun scripts/check-qlever-installed-image-conformance.ts",
     "check:rdf-installed-image-conformance": "bun scripts/check-rdf-installed-image-conformance.ts",
     "test:storage": "vitest --run tests/storage/",
+    "benchmark:rdf-models": "bun scripts/rdf-sqlite-models-benchmark.ts",
     "benchmark:rdf-models:pg": "bun scripts/rdf-postgres-models-benchmark.ts",
     "w3c:sparql:rdf3x": "bun scripts/w3c-sparql/run-query-suite.ts --engine scripts/w3c-sparql/rdf3x-sqlite-engine.ts --out .test-data/w3c-sparql/rdf3x-sqlite.json",
     "benchmark:rdf-models:pg:gate": "bun scripts/assert-rdf-benchmark-report-gate.ts",

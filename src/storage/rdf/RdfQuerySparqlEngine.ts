@@ -18,7 +18,7 @@ import {
 } from './RdfAccessScope';
 import { RdfEngineRdfJsSource } from './RdfEngineRdfJsSource';
 import {
-  assertServerOwnedNativeSparqlQuery,
+  analyzeServerOwnedSparql,
   DisabledSparqlFeatureError,
   NativeSparqlTimeoutError,
   UnsupportedSparqlQueryError,
@@ -57,7 +57,7 @@ export class RdfQuerySparqlEngine implements SparqlEngine {
     accessScope?: RdfAccessScope,
     options?: SparqlQueryOptions,
   ): Promise<RdfBindingsStream> {
-    this.assertCloudQuery(query, basePath);
+    this.assertCloudQuery(query, basePath, options);
     const abort = createQueryAbort(options);
     try {
       assertQueryNotAborted(abort.signal);
@@ -81,7 +81,7 @@ export class RdfQuerySparqlEngine implements SparqlEngine {
     accessScope?: RdfAccessScope,
     options?: SparqlQueryOptions,
   ): Promise<boolean> {
-    this.assertCloudQuery(query, basePath);
+    this.assertCloudQuery(query, basePath, options);
     const abort = createQueryAbort(options);
     try {
       assertQueryNotAborted(abort.signal);
@@ -103,7 +103,7 @@ export class RdfQuerySparqlEngine implements SparqlEngine {
     accessScope?: RdfAccessScope,
     options?: SparqlQueryOptions,
   ): Promise<AsyncIterator<Quad>> {
-    this.assertCloudQuery(query, basePath);
+    this.assertCloudQuery(query, basePath, options);
     const abort = createQueryAbort(options);
     try {
       assertQueryNotAborted(abort.signal);
@@ -238,9 +238,20 @@ export class RdfQuerySparqlEngine implements SparqlEngine {
     };
   }
 
-  private assertCloudQuery(query: string, basePath: string): void {
-    if (assertServerOwnedNativeSparqlQuery(query, basePath)) {
+  private assertCloudQuery(query: string, basePath: string, options?: SparqlQueryOptions): void {
+    const analysis = analyzeServerOwnedSparql(query, basePath);
+    if (options?.vectorQuery) {
+      throw new UnsupportedSparqlQueryError('SPARQL vector search is unavailable on this executor', {
+        capability: 'sparql.query.vector_search',
+      });
+    }
+    if (analysis.usesQleverExtensionService) {
       throw new DisabledSparqlFeatureError('QLever extension SERVICE clauses are disabled in public Cloud queries');
+    }
+    if (analysis.usesQleverTextSearch) {
+      throw new UnsupportedSparqlQueryError('SPARQL text search is unavailable on this executor', {
+        capability: 'sparql.query.text_search',
+      });
     }
   }
 }

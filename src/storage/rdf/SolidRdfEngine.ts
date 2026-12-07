@@ -1,6 +1,7 @@
 import type { Quad } from '@rdfjs/types';
 import type { QuintPattern } from '../quint/types';
 import type {
+  RdfDerivedIndexProfile,
   RdfDerivedIndexRefreshOptions,
   RdfDerivedIndexRefreshResult,
   RdfEngineStorageStats,
@@ -31,10 +32,10 @@ import type {
   RdfStorageStatsOptions,
 } from './types';
 import { RdfQuadIndex } from './RdfQuadIndex';
+import { Rdf3xIndex } from './Rdf3xIndex';
 import { RdfTextIndex } from './RdfTextIndex';
 import { RdfVectorIndex } from './RdfVectorIndex';
 import { RdfQueryExecutor } from './RdfQueryExecutor';
-import { LocalQleverRuntimeError } from './NativeSparqlRuntimeError';
 import type { RdfQuery, RdfQueryResult } from './types';
 
 type RdfTextIndexInput = RdfTextIndexSyncLike | RdfTextIndexOptions;
@@ -51,6 +52,7 @@ export interface SolidRdfEngineOptions {
   textIndex?: RdfTextIndexInput;
   vectorIndex?: RdfVectorIndexInput;
   nativeSparqlClient?: LocalNativeSparqlClientLike;
+  derivedIndexProfile?: RdfDerivedIndexProfile;
   autoOpen?: boolean;
 }
 
@@ -58,6 +60,8 @@ export class SolidRdfEngine implements RdfEngineLike {
   public readonly index: RdfQuadIndex;
   public readonly textIndex?: RdfTextIndexSyncLike;
   public readonly vectorIndex?: RdfVectorIndexSyncLike;
+  public readonly sparqlQuery?: RdfEngineLike['sparqlQuery'];
+  private readonly rdf3x?: Rdf3xIndex;
   private readonly ownsIndex: boolean;
   private readonly ownsTextIndex: boolean;
   private readonly ownsVectorIndex: boolean;
@@ -74,6 +78,12 @@ export class SolidRdfEngine implements RdfEngineLike {
     } else {
       this.index = new RdfQuadIndex(options.index);
       this.ownsIndex = true;
+    }
+    if (options.derivedIndexProfile === 'rdf3x') {
+      if (this.index.databasePath === ':memory:') {
+        throw new TypeError('The RDF-3X profile needs a file-backed SQLite database shared by facts and derived indexes');
+      }
+      this.rdf3x = new Rdf3xIndex({ path: this.index.databasePath });
     }
     if (isRdfTextIndexOptions(options.textIndex)) {
       this.textIndex = new RdfTextIndex(options.textIndex);
@@ -94,6 +104,8 @@ export class SolidRdfEngine implements RdfEngineLike {
       this.ownsVectorIndex = false;
     }
     this.nativeSparqlClient = options.nativeSparqlClient;
+    const native = this.nativeSparqlClient;
+    if (native) this.sparqlQuery = (query, input) => native.query(query, input);
     if (options.autoOpen) {
       // Preserve the failure for explicit open callers without an unhandled
       // rejection from the constructor's eager initialization.
@@ -106,6 +118,8 @@ export class SolidRdfEngine implements RdfEngineLike {
     if (this.cleanupFailed) throw this.closeFailure;
     this.opening ??= (async(): Promise<void> => {
       this.index.open();
+      this.rdf3x?.open();
+      if (this.rdf3x) this.refreshDerivedIndexes();
       this.textIndex?.open();
       this.vectorIndex?.open();
       await this.nativeSparqlClient?.start();
@@ -122,6 +136,7 @@ export class SolidRdfEngine implements RdfEngineLike {
       for (const [owned, resource] of [
         [this.ownsVectorIndex, this.vectorIndex],
         [this.ownsTextIndex, this.textIndex],
+        [Boolean(this.rdf3x), this.rdf3x],
         [this.ownsIndex, this.index],
       ] as const) {
         if (owned && resource) {
@@ -179,27 +194,28 @@ export class SolidRdfEngine implements RdfEngineLike {
       this.index,
       this.textIndex,
       this.vectorIndex,
+      this.rdf3x?.isSyncedWithCurrentQuads() ? this.rdf3x : undefined,
     ).query(query);
   }
 
-  public async sparqlQuery(
-    query: string,
-    options: RdfNativeSparqlQueryOptions,
-  ): Promise<RdfNativeSparqlResult> {
-    if (!this.nativeSparqlClient) {
-      throw new LocalQleverRuntimeError(
-        'qlever_runtime_unavailable',
-        'Local QLever runtime is not configured',
-      );
-    }
-    return this.nativeSparqlClient.query(query, options);
-  }
-
-  public refreshDerivedIndexes(_options?: RdfDerivedIndexRefreshOptions): RdfDerivedIndexRefreshResult {
+  public refreshDerivedIndexes(options?: RdfDerivedIndexRefreshOptions): RdfDerivedIndexRefreshResult {
     const factsDataVersion = this.index.dataVersion();
+    if (!this.rdf3x) return { derivedIndexProfile: 'baseline', factsDataVersion };
+
+    const previousFactsDataVersion = this.rdf3x.factsDataVersion();
+    const rebuild = options?.mode === 'full' || previousFactsDataVersion !== factsDataVersion
+      ? this.rdf3x.rebuildFromCurrentQuads({ mode: options?.mode ?? 'auto' })
+      : undefined;
     return {
-      derivedIndexProfile: 'baseline',
+      derivedIndexProfile: 'rdf3x',
       factsDataVersion,
+      rdf3x: {
+        refreshed: rebuild !== undefined,
+        previousFactsDataVersion,
+        factsDataVersion: this.rdf3x.factsDataVersion(),
+        syncedWithFacts: this.rdf3x.isSyncedWithCurrentQuads(),
+        ...(rebuild ? { rebuild } : {}),
+      },
     };
   }
 
@@ -255,10 +271,22 @@ export class SolidRdfEngine implements RdfEngineLike {
   public storageStats(_options?: RdfStorageStatsOptions): RdfEngineStorageStats {
     const facts = this.index.stats();
     const factsBytes = facts.databaseBytes;
-    const derivedBytes = 0;
+    const rdf3xStats = this.rdf3x?.stats();
+    const factsDataVersion = this.index.dataVersion();
+    const derivedBytes = rdf3xStats?.spaceObjects.reduce((sum, object) => sum + object.bytes, 0) ?? 0;
     const totalBytes = factsBytes + derivedBytes;
     return {
-      derivedIndexProfile: 'baseline',
+      derivedIndexProfile: this.rdf3x ? 'rdf3x' : 'baseline',
+      ...(rdf3xStats ? {
+        rdf3x: {
+          stats: rdf3xStats,
+          factsDataVersion,
+          rdf3xFactsDataVersion: rdf3xStats.factsDataVersion,
+          refreshLag: Math.max(0, factsDataVersion - rdf3xStats.factsDataVersion),
+          syncedWithFacts: factsDataVersion === rdf3xStats.factsDataVersion,
+          pendingSources: 0,
+        },
+      } : {}),
       facts,
       factsBytes,
       derivedBytes,

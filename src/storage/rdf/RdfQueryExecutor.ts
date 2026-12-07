@@ -4,8 +4,28 @@ import type { QuintPattern, TermMatch } from '../quint/types';
 import { isTerm } from '../quint/types';
 import { RdfQuadIndex } from './RdfQuadIndex';
 import { Rdf3xIndex } from './Rdf3xIndex';
+import { joinPropertyPath, queryHasPropertyPath } from './RdfPropertyPath';
+import { compileGraphGroupBody, graphGroupCandidates } from './RdfGraphGroup';
 import { describeFusionRankPlan } from './RdfFusionRankPlan';
-import { isFiniteNumericLexical, isRdfNumericTerm, rdfNumericValue } from './RdfTermSemantics';
+import { extendRdfExpressionBinding, withRdfExpressionContext } from './RdfExpressionContext';
+import {
+  compareSparqlOrderTerms,
+  effectiveRdfBoolean,
+  evaluateRdfScalarFunction,
+  hasCompatibleSharedBinding,
+  isFiniteNumericLexical,
+  isRdfNumericTerm,
+  joinSolutionMappings,
+  rdfNumericValue,
+  requiresSparqlAggregation,
+  sparqlConcat,
+  sparqlAggregateLiteral,
+  sparqlStrdt,
+  sparqlStringCase,
+  sparqlStringLength,
+  sparqlStrlang,
+  sparqlSubstring,
+} from './RdfTermSemantics';
 import type {
   RdfBindExpression,
   RdfBindingRow,
@@ -25,7 +45,7 @@ import type {
   RdfTextSearchPattern,
   RdfTextSearchOptions,
   RdfTextSearchResult,
-  RdfUnionQueryBranch,
+  RdfUnionQueryGroup,
   RdfVectorSearchPattern,
   RdfVectorSearchOptions,
   RdfVectorSearchResult,
@@ -160,6 +180,10 @@ export class RdfQueryExecutor {
   ) {}
 
   public query(query: RdfQuery): RdfQueryResult {
+    return withRdfExpressionContext(() => this.evaluateQuery(query));
+  }
+
+  private evaluateQuery(query: RdfQuery): RdfQueryResult {
     const start = Date.now();
     const metrics: RdfQueryMetrics = {
       engine: 'solid-rdf',
@@ -187,11 +211,13 @@ export class RdfQueryExecutor {
     let bindings: RdfBindingRow[] = [{}];
     const requiredFilters = query.filters ?? [];
     const aggregates = queryAggregates(query);
-    const singleScanPushdown = this.singleScanPushdown(query, requiredPatterns, requiredFilters);
-    const countPushdown = this.countPushdown(query, requiredPatterns, requiredFilters);
-    const groupAggregatePushdown = this.groupAggregatePushdown(query, requiredPatterns, requiredFilters, aggregates);
-    const joinCountPushdown = this.joinCountPushdown(query, requiredPatterns, requiredFilters, aggregates);
-    const joinBasicAggregatePushdown = this.joinBasicAggregatePushdown(query, requiredPatterns, requiredFilters, aggregates);
+    const hasDeferredBindings = Boolean(query.trailingValues?.length || query.postOptionalBinds?.length || query.resultBinds?.length);
+    const singleScanPushdown = hasDeferredBindings ? undefined : this.singleScanPushdown(query, requiredPatterns, requiredFilters);
+    const countPushdown = hasDeferredBindings ? undefined : this.countPushdown(query, requiredPatterns, requiredFilters);
+    const groupAggregatePushdown = hasDeferredBindings ? undefined : this.groupAggregatePushdown(query, requiredPatterns, requiredFilters, aggregates);
+    const joinCountPushdown = hasDeferredBindings ? undefined : this.joinCountPushdown(query, requiredPatterns, requiredFilters, aggregates);
+    const joinBasicAggregatePushdown = hasDeferredBindings ? undefined : this.joinBasicAggregatePushdown(query, requiredPatterns, requiredFilters, aggregates);
+    let aggregateCount: number | undefined;
     let groupedAggregatePushed = false;
 
     if (countPushdown) {
@@ -308,7 +334,7 @@ export class RdfQueryExecutor {
     }
 
     const remainingSources = buildRequiredSources(requiredPatterns, query);
-    const requiredBgpPushdown = this.requiredBgpPushdown(query, requiredPatterns, requiredFilters);
+    const requiredBgpPushdown = hasDeferredBindings ? undefined : this.requiredBgpPushdown(query, requiredPatterns, requiredFilters);
     if (groupAggregatePushdown) {
       const rdf3xGroupAggregatePatterns = groupAggregatePushdown.countOnly
         ? groupAggregatePushdown.patterns
@@ -424,7 +450,7 @@ export class RdfQueryExecutor {
     }
 
     for (const unionGroup of query.unions ?? []) {
-      bindings = this.joinUnionGroup(bindings, unionGroup.branches, requiredFilters, metrics);
+      bindings = this.joinUnionGroup(bindings, unionGroup, requiredFilters, metrics);
       metrics.plan.push(`Union(${unionGroup.branches.map((branch) => branch.patterns.map(describePattern).join(',')).join('|')})`);
       if (bindings.length === 0) {
         break;
@@ -470,11 +496,11 @@ export class RdfQueryExecutor {
         metrics.filtersApplied += query.having?.length ?? 0;
         metrics.plan.push(`Having(${(query.having ?? []).map(describeFilter).join(',')})`);
       }
-    } else if (aggregates.length > 0 && (query.groupBy?.length ?? 0) > 0) {
+    } else if (query.groupBy?.length) {
       const joinedRows = bindings.length;
-      bindings = this.groupAggregateBindings(bindings, query.groupBy ?? [], aggregates);
+      bindings = this.groupAggregateBindings(bindings, query.groupBy, aggregates);
       metrics.joinedRows = joinedRows;
-      metrics.plan.push(aggregatePlan(aggregates, true));
+      metrics.plan.push(aggregates.length ? aggregatePlan(aggregates, true) : 'Group');
       if ((query.having?.length ?? 0) > 0) {
         bindings = bindings.filter((binding) => this.matchesFilters(binding, query.having ?? []));
         metrics.filtersApplied += query.having?.length ?? 0;
@@ -504,13 +530,15 @@ export class RdfQueryExecutor {
         metrics.filtersApplied += having.length;
         metrics.plan.push(`Having(${having.map(describeFilter).join(',')})`);
       }
-      return {
-        bindings: [aggregateBinding],
-        count: firstCount,
-        metrics,
-      };
+      bindings = [aggregateBinding];
+      aggregateCount = firstCount;
     }
 
+    bindings = this.applyDependentValues(bindings, query.trailingValues, metrics, 'Trailing');
+    if (query.resultBinds?.length) {
+      bindings = this.applyBinds(bindings, query.resultBinds);
+      metrics.plan.push(`ResultBind(${query.resultBinds.map(describeBind).join(',')})`);
+    }
     const joinedRows = metrics.joinedRows > 0
       ? metrics.joinedRows
       : singleScanPushdown?.paginationPushed
@@ -525,11 +553,12 @@ export class RdfQueryExecutor {
       && !requiredBgpPushdown?.orderPushed
       && !groupAggregatePushdown?.orderPushed
     ) {
-      bindings = [...bindings].sort((left, right) => compareBindings(left, right, query.orderBy ?? []));
+      const rdfTermOrder = queryHasPropertyPath(query);
+      bindings = [...bindings].sort((left, right) => compareBindings(left, right, query.orderBy ?? [], rdfTermOrder));
       metrics.plan.push('Sort');
     }
 
-    let projected = query.select && query.select.length > 0
+    let projected = query.select !== undefined
       ? bindings.map((binding) => projectBinding(binding, query.select ?? []))
       : bindings;
 
@@ -557,6 +586,7 @@ export class RdfQueryExecutor {
     metrics.durationMs = Date.now() - start;
     return {
       bindings: projected,
+      ...(aggregateCount === undefined ? {} : { count: aggregateCount }),
       metrics,
     };
   }
@@ -998,7 +1028,7 @@ export class RdfQueryExecutor {
         }
       }
       for (const unionGroup of optionalGroup.unions ?? []) {
-        matches = this.joinUnionGroup(matches, unionGroup.branches, optionalFilters, metrics);
+        matches = this.joinUnionGroup(matches, unionGroup, optionalFilters, metrics);
         metrics.plan.push(`OptionalUnion(${unionGroup.branches.map((branch) => branch.patterns.map(describePattern).join(',')).join('|')})`);
         if (matches.length === 0) {
           return [binding];
@@ -1043,13 +1073,43 @@ export class RdfQueryExecutor {
 
   private joinUnionGroup(
     input: RdfBindingRow[],
-    branches: RdfUnionQueryBranch[],
+    group: RdfUnionQueryGroup,
     outerFilters: RdfQueryFilter[],
     metrics: RdfQueryMetrics,
   ): RdfBindingRow[] {
+    if (group.filterOnly) {
+      return input.filter((binding) => group.branches.some((branch) =>
+        this.evaluateDependentGroup([binding], branch, metrics, 'FilterAlternative').length > 0));
+    }
+    if (group.independent) {
+      if (input.length === 0) return input;
+      const right = this.joinUnionGroup([{}], { branches: group.branches }, [], metrics);
+      return joinSolutionMappings(input, right);
+    }
+    const { branches } = group;
     const output: RdfBindingRow[] = [];
     for (const binding of input) {
       for (const branch of branches) {
+        if (branch.graphGroup) {
+          const { graphGroup } = branch;
+          const catalog = this.query(graphGroup.catalog);
+          metrics.scannedRows += catalog.metrics.scannedRows;
+          metrics.plan.push('NamedGraphGroup');
+          for (const graph of graphGroupCandidates(graphGroup, catalog.bindings)) {
+            const graphBinding = graphGroup.graphVariable ? { [graphGroup.graphVariable]: graph } : {};
+            const result = this.query(compileGraphGroupBody(graphGroup, graph));
+            metrics.scannedRows += result.metrics.scannedRows;
+            output.push(...joinSolutionMappings([binding], joinSolutionMappings([graphBinding], result.bindings)));
+          }
+          continue;
+        }
+        if (branch.subquery) {
+          const result = this.query(branch.subquery);
+          output.push(...joinSolutionMappings([binding], result.bindings));
+          metrics.scannedRows += result.metrics.scannedRows;
+          metrics.plan.push('Subquery');
+          continue;
+        }
         let matches: RdfBindingRow[] = [binding];
         const branchFilters = [...outerFilters, ...(branch.filters ?? [])];
         for (const source of branch.values ?? []) {
@@ -1080,7 +1140,7 @@ export class RdfQueryExecutor {
           continue;
         }
         for (const unionGroup of branch.unions ?? []) {
-          matches = this.joinUnionGroup(matches, unionGroup.branches, branchFilters, metrics);
+          matches = this.joinUnionGroup(matches, unionGroup, branchFilters, metrics);
           metrics.plan.push(`UnionNested(${unionGroup.branches.map((nestedBranch) => nestedBranch.patterns.map(describePattern).join(',')).join('|')})`);
           if (matches.length === 0) {
             break;
@@ -1107,6 +1167,12 @@ export class RdfQueryExecutor {
         if (matches.length === 0) {
           continue;
         }
+        for (const minus of branch.minus ?? []) {
+          matches = this.applyMinusGroup(matches, minus, metrics);
+        }
+        for (const exists of branch.exists ?? []) {
+          matches = this.applyExistsGroup(matches, exists, metrics);
+        }
         if (branch.filters?.length) {
           matches = matches.filter((match) => this.matchesFilters(match, branch.filters ?? []));
           metrics.filtersApplied += branch.filters.length;
@@ -1122,7 +1188,7 @@ export class RdfQueryExecutor {
     input: RdfBindingRow[],
     sources: RdfValuesBindingSource[] | undefined,
     metrics: RdfQueryMetrics,
-    label: 'Minus' | 'Exists',
+    label: 'Minus' | 'Exists' | 'Trailing' | 'FilterAlternative',
   ): RdfBindingRow[] {
     let matches = input;
     for (const source of sources ?? []) {
@@ -1141,52 +1207,66 @@ export class RdfQueryExecutor {
     minusGroup: RdfMinusQueryGroup,
     metrics: RdfQueryMetrics,
   ): RdfBindingRow[] {
-    const filters = minusGroup.filters ?? [];
-    const output: RdfBindingRow[] = [];
-    for (const binding of input) {
-      let matches: RdfBindingRow[] = [binding];
-      matches = this.applyDependentValues(matches, minusGroup.values, metrics, 'Minus');
-      const grouped = (minusGroup.values?.length ?? 0) === 0
-        ? this.joinPatternGroupRdf3x(matches, minusGroup.patterns, filters, metrics, false)
-        : undefined;
-      if (grouped) {
-        matches = grouped.bindings;
-      } else {
-        for (const pattern of minusGroup.patterns) {
-          matches = this.joinPattern(matches, { kind: 'pattern', pattern, originalIndex: -1 }, filters, metrics, false).bindings;
-          if (matches.length === 0) {
-            break;
-          }
+    if (input.length === 0) return input;
+    if (minusGroup.independent) {
+      const right = this.evaluateDependentGroup([{}], minusGroup, metrics, 'Minus');
+      return input.filter((left) => !right.some((match) =>
+        hasCompatibleSharedBinding(left, match, minusGroup.graphPartitionVariable)));
+    }
+    return input.filter((binding) => this.evaluateDependentGroup([binding], minusGroup, metrics, 'Minus').length === 0);
+  }
+
+  private evaluateDependentGroup(
+    matches: RdfBindingRow[],
+    group: RdfExistsQueryGroup,
+    metrics: RdfQueryMetrics,
+    label: 'Minus' | 'Exists' | 'FilterAlternative',
+  ): RdfBindingRow[] {
+    const filters = group.filters ?? [];
+    matches = this.applyDependentValues(matches, group.values, metrics, label);
+    const grouped = (group.values?.length ?? 0) === 0
+      ? this.joinPatternGroupRdf3x(matches, group.patterns, filters, metrics, false)
+      : undefined;
+    if (grouped) {
+      matches = grouped.bindings;
+    } else {
+      for (const pattern of group.patterns) {
+        matches = this.joinPattern(matches, { kind: 'pattern', pattern, originalIndex: -1 }, filters, metrics, false).bindings;
+        if (matches.length === 0) {
+          break;
         }
-      }
-      if (matches.length > 0) {
-        for (const unionGroup of minusGroup.unions ?? []) {
-          matches = this.joinUnionGroup(matches, unionGroup.branches, filters, metrics);
-          metrics.plan.push(`MinusUnion(${unionGroup.branches.map((branch) => branch.patterns.map(describePattern).join(',')).join('|')})`);
-          if (matches.length === 0) {
-            break;
-          }
-        }
-      }
-      for (const rawOptionalGroup of minusGroup.optional ?? []) {
-        const optionalGroup = normalizeOptionalGroup(rawOptionalGroup);
-        matches = this.joinOptionalGroup(matches, optionalGroup, metrics);
-        metrics.plan.push(`MinusOptionalJoin(${optionalGroup.patterns.map(describePattern).join(',')})`);
-      }
-      if ((minusGroup.binds?.length ?? 0) > 0) {
-        matches = this.applyBinds(matches, minusGroup.binds ?? []);
-        metrics.plan.push(`MinusBind(${(minusGroup.binds ?? []).map(describeBind).join(',')})`);
-      }
-      if (filters.length > 0) {
-        matches = matches.filter((match) => this.matchesFilters(match, filters));
-        metrics.filtersApplied += filters.length;
-        metrics.plan.push(`MinusFilter(${filters.map(describeFilter).join(',')})`);
-      }
-      if (matches.length === 0) {
-        output.push(binding);
       }
     }
-    return output;
+    if (matches.length > 0) {
+      for (const unionGroup of group.unions ?? []) {
+        matches = this.joinUnionGroup(matches, unionGroup, filters, metrics);
+        metrics.plan.push(`${label}Union(${unionGroup.branches.map((branch) => branch.patterns.map(describePattern).join(',')).join('|')})`);
+        if (matches.length === 0) {
+          break;
+        }
+      }
+    }
+    for (const rawOptionalGroup of group.optional ?? []) {
+      const optionalGroup = normalizeOptionalGroup(rawOptionalGroup);
+      matches = this.joinOptionalGroup(matches, optionalGroup, metrics);
+      metrics.plan.push(`${label}OptionalJoin(${optionalGroup.patterns.map(describePattern).join(',')})`);
+    }
+    if ((group.binds?.length ?? 0) > 0) {
+      matches = this.applyBinds(matches, group.binds ?? []);
+      metrics.plan.push(`${label}Bind(${(group.binds ?? []).map(describeBind).join(',')})`);
+    }
+    for (const minus of group.minus ?? []) {
+      matches = this.applyMinusGroup(matches, minus, metrics);
+    }
+    for (const exists of group.exists ?? []) {
+      matches = this.applyExistsGroup(matches, exists, metrics);
+    }
+    if (filters.length > 0) {
+      matches = matches.filter((match) => this.matchesFilters(match, filters));
+      metrics.filtersApplied += filters.length;
+      metrics.plan.push(`${label}Filter(${filters.map(describeFilter).join(',')})`);
+    }
+    return matches;
   }
 
   private applyExistsGroup(
@@ -1194,52 +1274,7 @@ export class RdfQueryExecutor {
     existsGroup: RdfExistsQueryGroup,
     metrics: RdfQueryMetrics,
   ): RdfBindingRow[] {
-    const filters = existsGroup.filters ?? [];
-    const output: RdfBindingRow[] = [];
-    for (const binding of input) {
-      let matches: RdfBindingRow[] = [binding];
-      matches = this.applyDependentValues(matches, existsGroup.values, metrics, 'Exists');
-      const grouped = (existsGroup.values?.length ?? 0) === 0
-        ? this.joinPatternGroupRdf3x(matches, existsGroup.patterns, filters, metrics, false)
-        : undefined;
-      if (grouped) {
-        matches = grouped.bindings;
-      } else {
-        for (const pattern of existsGroup.patterns) {
-          matches = this.joinPattern(matches, { kind: 'pattern', pattern, originalIndex: -1 }, filters, metrics, false).bindings;
-          if (matches.length === 0) {
-            break;
-          }
-        }
-      }
-      if (matches.length > 0) {
-        for (const unionGroup of existsGroup.unions ?? []) {
-          matches = this.joinUnionGroup(matches, unionGroup.branches, filters, metrics);
-          metrics.plan.push(`ExistsUnion(${unionGroup.branches.map((branch) => branch.patterns.map(describePattern).join(',')).join('|')})`);
-          if (matches.length === 0) {
-            break;
-          }
-        }
-      }
-      for (const rawOptionalGroup of existsGroup.optional ?? []) {
-        const optionalGroup = normalizeOptionalGroup(rawOptionalGroup);
-        matches = this.joinOptionalGroup(matches, optionalGroup, metrics);
-        metrics.plan.push(`ExistsOptionalJoin(${optionalGroup.patterns.map(describePattern).join(',')})`);
-      }
-      if ((existsGroup.binds?.length ?? 0) > 0) {
-        matches = this.applyBinds(matches, existsGroup.binds ?? []);
-        metrics.plan.push(`ExistsBind(${(existsGroup.binds ?? []).map(describeBind).join(',')})`);
-      }
-      if (filters.length > 0) {
-        matches = matches.filter((match) => this.matchesFilters(match, filters));
-        metrics.filtersApplied += filters.length;
-        metrics.plan.push(`ExistsFilter(${filters.map(describeFilter).join(',')})`);
-      }
-      if (matches.length > 0) {
-        output.push(binding);
-      }
-    }
-    return output;
+    return input.filter((binding) => this.evaluateDependentGroup([binding], existsGroup, metrics, 'Exists').length > 0);
   }
 
   private joinPatternGroupRdf3x(
@@ -1302,6 +1337,7 @@ export class RdfQueryExecutor {
     binding: RdfBindingRow,
     filters: RdfQueryFilter[],
   ): CompiledJoinPattern | undefined {
+    if (pattern.path) return undefined;
     const variables: Partial<Record<RdfQueryPatternKey, string>> = {};
     for (const key of TERM_KEYS) {
       const value = pattern[key];
@@ -1325,6 +1361,22 @@ export class RdfQueryExecutor {
     const output: RdfBindingRow[] = [];
     const backends = new Set<Exclude<PatternScanBackend, 'mixed' | 'none'>>();
     const { pattern } = source;
+    if (pattern.path) {
+      const compiled = this.compilePattern({ graph: pattern.graph, sourceScope: pattern.sourceScope }, {}, filters);
+      if (!compiled) return { bindings: [], scanBackend: 'none' };
+      const scan = this.scanCompiledPattern(compiled, undefined);
+      const graphVariable = isVariable(pattern.graph) ? pattern.graph.variable : undefined;
+      const graphFilters = filters.filter((filter) => filter.variable === graphVariable && !filter.variable2);
+      metrics.scannedRows += scan.metrics.matchedRows;
+      metrics.indexChoices.push(scan.metrics.indexChoice);
+      metrics.plan.push('PropertyPath');
+      return {
+        bindings: joinPropertyPath(input, pattern, scan.quads,
+          (row) => this.matchesFilters(row, graphFilters),
+          (row, previous) => this.matchesNewlyBoundFilters(row, previous, filters)),
+        scanBackend: scan.metrics.engine === 'solid-rdf3x' ? 'rdf3x' : 'index',
+      };
+    }
 
     for (const binding of input) {
       const compiled = this.compilePattern(pattern, binding, filters);
@@ -1400,6 +1452,7 @@ export class RdfQueryExecutor {
       || (query.exists?.length ?? 0) > 0
       || (query.optional?.length ?? 0) > 0
       || (query.binds?.length ?? 0) > 0
+      || query.groupBy?.length
       || queryAggregates(query).length > 0
     ) {
       return undefined;
@@ -1479,6 +1532,7 @@ export class RdfQueryExecutor {
     requiredPatterns: RdfQueryPattern[],
     filters: RdfQueryFilter[],
   ): string[] | undefined {
+    if (query.select?.length === 0) return undefined;
     const visibleVariables = new Set(requiredPatterns.flatMap((pattern) => variablesInPattern(pattern)));
     const projectedVariables = uniqueStrings(
       query.select && query.select.length > 0
@@ -1575,6 +1629,7 @@ export class RdfQueryExecutor {
     pattern: RdfQueryPattern,
     filters: RdfQueryFilter[],
   ): CompiledJoinPattern | undefined {
+    if (pattern.path) return undefined;
     const variables: Partial<Record<RdfQueryPatternKey, string>> = {};
     for (const key of TERM_KEYS) {
       const value = pattern[key];
@@ -1865,7 +1920,7 @@ export class RdfQueryExecutor {
           return [];
         }
         const value = this.evaluateBindExpression(bind.expression, binding);
-        return value ? [{ ...binding, [bind.variable]: value }] : [binding];
+        return value ? [extendRdfExpressionBinding(binding, bind.variable, value)] : [binding];
       });
     }
     return output;
@@ -1883,15 +1938,16 @@ export class RdfQueryExecutor {
       }
       case 'stringLength': {
         const value = binding[expression.variable];
-        return value ? countLiteral(value.value.length) : undefined;
+        const length = sparqlStringLength(value);
+        return length === undefined ? undefined : countLiteral(length);
       }
       case 'lowerCase': {
         const value = this.evaluateBindExpression(expression.expression, binding);
-        return value ? DataFactory.literal(value.value.toLocaleLowerCase('en-US')) as Term : undefined;
+        return sparqlStringCase(value, false);
       }
       case 'upperCase': {
         const value = this.evaluateBindExpression(expression.expression, binding);
-        return value ? DataFactory.literal(value.value.toLocaleUpperCase('en-US')) as Term : undefined;
+        return sparqlStringCase(value, true);
       }
       case 'coalesce': {
         for (const item of expression.expressions) {
@@ -1902,10 +1958,13 @@ export class RdfQueryExecutor {
         }
         return undefined;
       }
-      case 'if':
-        return this.matchesFilters(binding, expression.condition)
-          ? this.evaluateBindExpression(expression.then, binding)
-          : this.evaluateBindExpression(expression.else, binding);
+      case 'if': {
+        const condition = Array.isArray(expression.condition)
+          ? this.matchesFilters(binding, expression.condition)
+          : effectiveRdfBoolean(this.evaluateBindExpression(expression.condition, binding));
+        if (condition === undefined) return undefined;
+        return this.evaluateBindExpression(condition ? expression.then : expression.else, binding);
+      }
       case 'numericValue': {
         const value = this.evaluateBindExpression(expression.expression, binding);
         const numeric = value ? finiteBindNumber(value) : undefined;
@@ -1935,16 +1994,15 @@ export class RdfQueryExecutor {
         if (!value || startValue === undefined || (expression.length && lengthValue === undefined)) {
           return undefined;
         }
-        const start = Math.max(0, Math.round(startValue) - 1);
-        const length = lengthValue === undefined ? undefined : Math.max(0, Math.round(lengthValue));
-        return DataFactory.literal(value.value.slice(start, length === undefined ? undefined : start + length)) as Term;
+        return sparqlSubstring(value, startValue, lengthValue);
       }
       case 'concat': {
         const values = expression.expressions.map((item) => this.evaluateBindExpression(item, binding));
-        return values.every((value): value is Term => Boolean(value))
-          ? DataFactory.literal(values.map((value) => value.value).join('')) as Term
-          : undefined;
+        return sparqlConcat(values);
       }
+      case 'scalar':
+        return evaluateRdfScalarFunction(expression.functionName, expression.expressions.map((item) =>
+          this.evaluateBindExpression(item, binding)), binding);
       case 'iri': {
         const value = this.evaluateBindExpression(expression.expression, binding);
         if (!value) {
@@ -1959,18 +2017,12 @@ export class RdfQueryExecutor {
       case 'strdt': {
         const lexical = this.evaluateBindExpression(expression.lexical, binding);
         const datatype = this.evaluateBindExpression(expression.datatype, binding);
-        if (!lexical || !datatype || datatype.termType !== 'NamedNode') {
-          return undefined;
-        }
-        return DataFactory.literal(lexical.value, DataFactory.namedNode(datatype.value)) as Term;
+        return sparqlStrdt(lexical, datatype);
       }
       case 'strlang': {
         const lexical = this.evaluateBindExpression(expression.lexical, binding);
         const language = this.evaluateBindExpression(expression.language, binding);
-        if (!lexical || !language) {
-          return undefined;
-        }
-        return DataFactory.literal(lexical.value, language.value) as Term;
+        return sparqlStrlang(lexical, language);
       }
       default: {
         const exhaustive: never = expression;
@@ -1991,6 +2043,7 @@ export class RdfQueryExecutor {
   ): SingleScanPushdown | undefined {
     if (
       requiredPatterns.length !== 1
+      || requiredPatterns[0].path
       || (query.values?.length ?? 0) > 0
       || (query.textSearch?.length ?? 0) > 0
       || (query.vectorSearch?.length ?? 0) > 0
@@ -1998,6 +2051,7 @@ export class RdfQueryExecutor {
       || (query.minus?.length ?? 0) > 0
       || (query.exists?.length ?? 0) > 0
       || (query.optional?.length ?? 0) > 0
+      || query.groupBy?.length
       || queryAggregates(query).length > 0
     ) {
       return undefined;
@@ -2040,6 +2094,7 @@ export class RdfQueryExecutor {
       || aggregates[0].type !== 'count'
       || (query.having?.length ?? 0) > 0
       || requiredPatterns.length !== 1
+      || requiredPatterns[0].path
       || (query.values?.length ?? 0) > 0
       || (query.textSearch?.length ?? 0) > 0
       || (query.vectorSearch?.length ?? 0) > 0
@@ -2146,6 +2201,7 @@ export class RdfQueryExecutor {
   ): JoinBasicAggregatePushdown | undefined {
     if (
       aggregates.length === 0
+      || aggregates.some(requiresSparqlAggregation)
       || !aggregates.some((aggregate) => aggregate.type !== 'count')
       || requiredPatterns.length === 0
       || (query.having?.length ?? 0) > 0
@@ -2231,6 +2287,7 @@ export class RdfQueryExecutor {
   ): GroupAggregatePushdown | undefined {
     if (
       aggregates.length === 0
+      || aggregates.some(requiresSparqlAggregation)
       || (query.groupBy?.length ?? 0) === 0
       || (query.values?.length ?? 0) > 0
       || (query.textSearch?.length ?? 0) > 0
@@ -2422,6 +2479,7 @@ export class RdfQueryExecutor {
     requiredPatterns: RdfQueryPattern[],
   ): boolean {
     return requiredPatterns.length > 0
+      && requiredPatterns.every((pattern) => !pattern.path)
       && (query.values?.length ?? 0) === 0
       && (query.textSearch?.length ?? 0) === 0
       && (query.vectorSearch?.length ?? 0) === 0
@@ -2570,6 +2628,9 @@ export class RdfQueryExecutor {
         aggregate.distinctVariables,
       ));
     }
+    if (requiresSparqlAggregation(aggregate)) {
+      return sparqlAggregateLiteral(bindings, aggregate);
+    }
     const values = this.numericAggregateValues(bindings, aggregate.variable, aggregate.distinct);
     if (values.length === 0) {
       return aggregate.type === 'sum' ? decimalLiteral(0) : undefined;
@@ -2583,10 +2644,9 @@ export class RdfQueryExecutor {
         return decimalLiteral(Math.min(...values));
       case 'max':
         return decimalLiteral(Math.max(...values));
-      default: {
-        const exhaustive: never = aggregate.type;
-        throw new Error(`Unsupported RDF local aggregate type: ${exhaustive}`);
-      }
+      case 'sample':
+      case 'group_concat':
+        throw new Error(`Unsupported aggregate in numeric execution path: ${aggregate.type}`);
     }
   }
 
@@ -2739,6 +2799,9 @@ export class RdfQueryExecutor {
   }
 
   private matchesFilter(binding: RdfBindingRow, filter: RdfQueryFilter): boolean {
+    if (filter.operator === '$expression') {
+      return filter.expression !== undefined && effectiveRdfBoolean(this.evaluateBindExpression(filter.expression, binding)) === true;
+    }
     const value = binding[filter.variable];
     if (filter.operator === '$bound') {
       return Boolean(filter.value) ? Boolean(value) : !value;
@@ -3235,7 +3298,7 @@ function sameTerm(left: Term, right: Term): boolean {
 function filterOperandValue(value: Term, operand: RdfQueryFilter['operand']): Term | number | string {
   switch (operand) {
     case 'stringLength':
-      return value.value.length;
+      return Array.from(value.value).length;
     case 'stringValue':
       return value.value;
     case 'lowerStringValue':
@@ -3411,31 +3474,15 @@ function compareBindings(
   left: RdfBindingRow,
   right: RdfBindingRow,
   orderBy: NonNullable<RdfQuery['orderBy']>,
+  rdfTermOrder: boolean,
 ): number {
   for (const order of orderBy) {
-    const comparison = compareBindingTerms(left[order.variable], right[order.variable]);
+    const comparison = compareSparqlOrderTerms(left[order.variable], right[order.variable], rdfTermOrder);
     if (comparison !== 0) {
       return order.direction === 'desc' ? -comparison : comparison;
     }
   }
   return 0;
-}
-
-function compareBindingTerms(left: Term | undefined, right: Term | undefined): number {
-  if (!left && !right) {
-    return 0;
-  }
-  if (!left) {
-    return -1;
-  }
-  if (!right) {
-    return 1;
-  }
-  if (isNumericTerm(left) && isNumericTerm(right)) {
-    const difference = rdfNumericValue(left.value) - rdfNumericValue(right.value);
-    return difference < 0 ? -1 : difference > 0 ? 1 : 0;
-  }
-  return termToId(left as any).localeCompare(termToId(right as any));
 }
 
 function bindingKey(binding: RdfBindingRow, variables?: string[]): string {
@@ -3684,7 +3731,7 @@ function describeBindExpression(expression: RdfBindExpression): string {
     case 'coalesce':
       return `COALESCE(${expression.expressions.map(describeBindExpression).join(',')})`;
     case 'if':
-      return `IF(${expression.condition.map(describeFilter).join('&')},${describeBindExpression(expression.then)},${describeBindExpression(expression.else)})`;
+      return `IF(${Array.isArray(expression.condition) ? expression.condition.map(describeFilter).join('&') : describeBindExpression(expression.condition)},${describeBindExpression(expression.then)},${describeBindExpression(expression.else)})`;
     case 'numericValue':
       return `NUM(${describeBindExpression(expression.expression)})`;
     case 'add':
@@ -3699,6 +3746,8 @@ function describeBindExpression(expression: RdfBindExpression): string {
       ].filter(Boolean).join(',')})`;
     case 'concat':
       return `CONCAT(${expression.expressions.map(describeBindExpression).join(',')})`;
+    case 'scalar':
+      return `${expression.functionName.toUpperCase()}(${expression.expressions.map(describeBindExpression).join(',')})`;
     case 'iri':
       return `IRI(${describeBindExpression(expression.expression)})`;
     case 'strdt':

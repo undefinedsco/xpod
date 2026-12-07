@@ -54,7 +54,7 @@ Xpod 不接受只靠 `VALUES` 或客户端改名去猜图的形状；缺归属�
 
 - `src/http/SubgraphSparqlHttpHandler.ts`：`classifyMetadataRead` / `executeMetadataSelect` 做形状校验、逐 subject 授权、graph↔subject 绑定过滤。
 - `src/storage/rdf/RdfAccessScope.ts`：`rdfReadGraphAllowed` 是**读**谓词（字面前缀或精确 facet）；`rdfAccessGraphAllowed` 保持字面匹配，继续作为写守卫。facet IRI 不再按容器前缀处理。
-- `RdfQuerySparqlEngine`（Cloud/JS）与 `QleverSparqlEngine`（Local/native）各自提供 `queryMetadataBindings` / `listMetadataGraphs`。
+- `EmbeddedRdfSparqlEngine`（SQLite）与 `QleverSparqlEngine`（Cloud PostgreSQL）都提供 `queryMetadataBindings` 和 `listMetadataGraphs`。参考测试中的 `RdfQuerySparqlEngine` 也实现同一接口。
 - native：元数据 quad 不带 source 归属，若用 `meta:` 作为 `basePath` 会触发 source join 而丢行；因此元数据专用读使用空 `basePath`（graph scope ALL）+ **必填有限 ACL scope**（`basePath = meta:{base}`），由既有 `allowedGraphPrefixes` 收窄扫描。缺少该 scope 直接报错，不存在无约束回退。没有新增 ABI 或 wire 选项。
 
 ## 不改变的部分
