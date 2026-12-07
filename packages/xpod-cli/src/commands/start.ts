@@ -165,15 +165,15 @@ export async function bootstrapStartRuntime(
 
 export function startCommand(store: ModuleStore): CommandModule {
   return {
-    command: 'start', describe: 'Start installed CSS/API capabilities through the Xpod Gateway',
+    command: 'start', describe: 'Start local Xpod runtime (downloads css/api modules on first use)',
     builder: parser => parser
-      .option('modules', { type: 'string', array: true, choices: ['css', 'api'], default: [...DEFAULT_SERVICE_MODULES] })
-      .option('port', { type: 'number', default: 3000 })
-      .option('baseUrl', { type: 'string' })
-      .option('host', { type: 'string', default: '127.0.0.1' })
-      .option('mode', { type: 'string', choices: ['local', 'cloud'], default: 'local' })
-      .option('data', { type: 'string', default: path.join(homedir(), '.xpod', 'data') })
-      .option('oidcIssuer', { type: 'string' }),
+      .option('modules', { type: 'string', array: true, choices: ['css', 'api'], default: [...DEFAULT_SERVICE_MODULES], description: 'Runtime modules to start' })
+      .option('port', { type: 'number', default: 3000, description: 'Gateway listening port' })
+      .option('baseUrl', { type: 'string', description: 'Public base URL override' })
+      .option('host', { type: 'string', default: '127.0.0.1', description: 'Bind host interface' })
+      .option('mode', { type: 'string', choices: ['local', 'cloud'], default: 'local', description: 'Deployment edition profile' })
+      .option('data', { type: 'string', default: path.join(homedir(), '.xpod', 'data'), description: 'Local data directory' })
+      .option('oidcIssuer', { type: 'string', description: 'External Solid OIDC issuer URL' }),
     handler: async argv => {
       const mode = argv.mode as 'local' | 'cloud';
       const ids = argv.modules as string[];

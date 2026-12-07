@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import {
   clearOidcSessionStorage,
   createOidcSessionStorage,
+  discoverPodRootFromWebId,
   getSolidCredentialsPath,
   loadSolidAuthnSdk,
   saveCredentials,
@@ -14,6 +15,7 @@ import { CliCommandError } from './output';
 export interface BrowserLoginResult {
   baseUrl: string;
   webId: string;
+  podRoot: string;
   authType: 'oidc_oauth';
   credentialsPath?: string;
 }
@@ -28,6 +30,7 @@ export interface BrowserLoginOptions {
   createStorageImpl?: typeof createOidcSessionStorage;
   clearStorageImpl?: typeof clearOidcSessionStorage;
   saveCredentialsImpl?: typeof saveCredentials;
+  discoverPodRootImpl?: typeof discoverPodRootFromWebId;
 }
 
 const DEFAULT_BROWSER_LOGIN_TIMEOUT_MS = 180_000;
@@ -233,10 +236,14 @@ export async function loginWithBrowserOidc(options: BrowserLoginOptions): Promis
       ...(tokenSet.clientId ? { oidcClientId: tokenSet.clientId } : {}),
     };
 
+    const discoverPodRoot = options.discoverPodRootImpl ?? discoverPodRootFromWebId;
+    const podRoot = await discoverPodRoot(webId, { accessToken: tokenSet.accessToken });
+
     if (shouldSave) {
       persistCredentials({
         url: options.baseUrl,
         webId,
+        podUrl: podRoot,
         authType: 'oidc_oauth',
         secrets,
       });
@@ -245,6 +252,7 @@ export async function loginWithBrowserOidc(options: BrowserLoginOptions): Promis
     return {
       baseUrl: options.baseUrl,
       webId,
+      podRoot,
       authType: 'oidc_oauth',
       ...(shouldSave ? { credentialsPath: getSolidCredentialsPath() } : {}),
     };

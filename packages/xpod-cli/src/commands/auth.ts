@@ -332,7 +332,7 @@ const statusCommand: CommandModule<AuthArgs, AuthArgs> = {
       return;
     }
     if (!status.authenticated) {
-      console.log('Not authenticated. Run `xpod auth login`.');
+      console.log('Not signed in. Run `xpod login`.');
       return;
     }
     console.log('Authenticated.');
@@ -350,9 +350,9 @@ const whoamiCommand: CommandModule<AuthArgs, AuthArgs> = {
     const status = getStoredAuthStatus(argv.url);
     if (!status.authenticated) {
       if (argv.json) {
-        handleCliError(new CliCommandError('auth_required', 'No credentials found. Run `xpod auth login` first.', 2), true);
+        handleCliError(new CliCommandError('auth_required', 'Not signed in. Run `xpod login` first.', 2), true);
       }
-      console.log('Not authenticated. Run `xpod auth login`.');
+      console.log('Not signed in. Run `xpod login`.');
       return;
     }
     if (argv.json) {

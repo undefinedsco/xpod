@@ -3,7 +3,11 @@ import { EventEmitter } from 'node:events';
 import { loginWithBrowserOidc } from '../src/lib/browser-login';
 import { normalizeUserEnteredServerUrl, runLoginFlow } from '../src/lib/login-flow';
 import { OFFICIAL_CN_LOGIN_URL, OFFICIAL_GLOBAL_LOGIN_URL } from '../src/lib/login-server';
-import type { StoredCredentials } from '@undefineds.co/xpod-client';
+import {
+  discoverPodRootFromWebId,
+  parsePimStorageFromProfile,
+  type StoredCredentials,
+} from '@undefineds.co/xpod-client';
 
 function scriptedPrompts(answers: readonly string[]) {
   const queue = [...answers];
@@ -88,6 +92,7 @@ describe('loginWithBrowserOidc', () => {
       }),
       clearStorageImpl: () => { cleared = true; },
       saveCredentialsImpl: (creds) => { saved = creds; },
+      discoverPodRootImpl: async () => 'https://pods.undefineds.cn/alice/',
     });
 
     await callbackFetchPromise;
@@ -97,7 +102,9 @@ describe('loginWithBrowserOidc', () => {
     expect(callbackHtml).toContain('Signed in to Xpod');
     expect(result.authType).toBe('oidc_oauth');
     expect(result.webId).toBe('https://id.undefineds.cn/alice/profile/card#me');
+    expect(result.podRoot).toBe('https://pods.undefineds.cn/alice/');
     expect(saved?.authType).toBe('oidc_oauth');
+    expect(saved?.podUrl).toBe('https://pods.undefineds.cn/alice/');
     expect(saved?.secrets).toMatchObject({
       oidcAccessToken: 'oidc-access-token',
       oidcRefreshToken: 'oidc-refresh-token',
@@ -210,12 +217,36 @@ describe('runLoginFlow interactive experience', () => {
         webId,
       }),
       saveCredentialsImpl: (creds) => { saved = creds; },
+      discoverPodRootImpl: async () => 'https://pods.undefineds.cn/alice-work/',
     });
 
     expect(loginAttempts).toBe(2);
     expect(errors.join('\n')).toContain(`xpod login --url ${OFFICIAL_GLOBAL_LOGIN_URL}`);
     expect(result.webId).toBe('https://id.undefineds.cn/alice-work/profile/card#me');
+    expect(result.podRoot).toBe('https://pods.undefineds.cn/alice-work/');
     expect(saved?.authType).toBe('client_credentials');
+    expect(saved?.podUrl).toBe('https://pods.undefineds.cn/alice-work/');
     expect(lines.join('\n')).toContain('Select account identity (WebID):');
+  });
+});
+
+describe('pim:storage Pod root discovery', () => {
+  it('parses dual-domain pim:storage from WebID Turtle profile and falls back cleanly on error', async () => {
+    const turtle = `
+      @prefix pim: <http://www.w3.org/ns/pim/space#>.
+      <#me> pim:storage <https://pods.undefineds.cn/alice/>.
+    `;
+    expect(parsePimStorageFromProfile(turtle, 'https://id.undefineds.cn/alice/profile/card#me'))
+      .toBe('https://pods.undefineds.cn/alice/');
+
+    const discovered = await discoverPodRootFromWebId('https://id.undefineds.cn/alice/profile/card#me', {
+      fetchImpl: (async () => new Response(turtle, { status: 200, headers: { 'content-type': 'text/turtle' } })) as unknown as typeof fetch,
+    });
+    expect(discovered).toBe('https://pods.undefineds.cn/alice/');
+
+    const fallback = await discoverPodRootFromWebId('https://id.undefineds.cn/alice/profile/card#me', {
+      fetchImpl: (async () => new Response('', { status: 404 })) as unknown as typeof fetch,
+    });
+    expect(fallback).toBe('https://id.undefineds.cn/alice/');
   });
 });

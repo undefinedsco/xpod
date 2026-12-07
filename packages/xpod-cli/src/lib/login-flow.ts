@@ -1,9 +1,11 @@
 import {
   createClientCredentials,
+  discoverPodRootFromWebId,
   getAccountControls,
   getAccountData,
   getSolidCredentialsPath,
   login,
+  normalizeBaseUrl,
   resolvePodRootFromWebId,
   saveCredentials,
 } from '@undefineds.co/xpod-client';
@@ -42,9 +44,11 @@ export interface RunLoginFlowInput {
   browserLoginImpl?: (options: BrowserLoginOptions) => Promise<{
     baseUrl: string;
     webId: string;
+    podRoot?: string;
     authType: 'oidc_oauth';
     credentialsPath?: string;
   }>;
+  discoverPodRootImpl?: typeof discoverPodRootFromWebId;
   passwordLoginImpl?: typeof login;
   getAccountControlsImpl?: typeof getAccountControls;
   getAccountDataImpl?: typeof getAccountData;
@@ -120,7 +124,7 @@ async function selectInteractiveServer(input: {
   return normalizeUserEnteredServerUrl(custom);
 }
 
-async function resolvePasswordWebId(input: {
+async function resolvePasswordIdentity(input: {
   baseUrl: string;
   token: string;
   explicitWebId?: string;
@@ -128,19 +132,20 @@ async function resolvePasswordWebId(input: {
   getAccountDataImpl: typeof getAccountData;
   promptTextImpl: (prompt: string) => Promise<string>;
   writeLine: (line: string) => void;
-}): Promise<string> {
+}): Promise<{ webId: string; accountPods: string[] }> {
+  const accountData = await input.getAccountDataImpl(input.token, input.baseUrl);
+  const accountPods = accountData ? Object.keys(accountData.pods) : [];
   if (input.explicitWebId) {
-    return input.explicitWebId;
+    return { webId: input.explicitWebId, accountPods };
   }
 
-  const accountData = await input.getAccountDataImpl(input.token, input.baseUrl);
   const webIds = accountData ? Object.keys(accountData.webIds) : [];
   if (webIds.length === 1 && webIds[0]) {
-    return webIds[0];
+    return { webId: webIds[0], accountPods };
   }
   if (webIds.length > 1) {
     if (input.interactive) {
-      return promptChoice(
+      const selected = await promptChoice(
         '\nSelect account identity (WebID):',
         webIds.map(id => ({ label: id, value: id })),
         0,
@@ -148,6 +153,7 @@ async function resolvePasswordWebId(input: {
         input.promptTextImpl,
         input.writeLine,
       );
+      return { webId: selected, accountPods };
     }
     throw new CliCommandError(
       'webid_ambiguous',
@@ -178,9 +184,10 @@ function printFriendlySummary(result: RunLoginFlowResult, writeLine: (line: stri
   writeLine('');
   writeLine('Next steps:');
   writeLine('  xpod auth whoami          Check current signed-in identity');
-  writeLine('  xpod pod list             List your Pods');
+  writeLine('  xpod pod list             Show your Pod details');
+  writeLine('  xpod list                 Browse files in your Pod root');
   writeLine('  xpod superagent --help    Manage SuperAgent control & Workers');
-  writeLine('  xpod start                Start optional local runtime on demand');
+  writeLine('  xpod start                Start local Xpod runtime on demand');
 }
 
 export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFlowResult> {
@@ -291,7 +298,7 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
     const result: RunLoginFlowResult = {
       baseUrl: browserResult.baseUrl,
       webId: browserResult.webId,
-      podRoot: resolvePodRootFromWebId(browserResult.webId),
+      podRoot: browserResult.podRoot ?? resolvePodRootFromWebId(browserResult.webId),
       authType: 'oidc_oauth',
       ...(browserResult.credentialsPath ? { credentialsPath: browserResult.credentialsPath } : {}),
     };
@@ -362,7 +369,7 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
     );
   }
 
-  const webId = await resolvePasswordWebId({
+  const { webId, accountPods } = await resolvePasswordIdentity({
     baseUrl,
     token,
     explicitWebId: input.webId,
@@ -382,11 +389,17 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
     throw new CliCommandError('credentials_create_failed', 'Failed to create CLI client credentials.', 1);
   }
 
+  const discoverPodRoot = input.discoverPodRootImpl ?? discoverPodRootFromWebId;
+  const podRoot = accountPods.length === 1 && accountPods[0]
+    ? normalizeBaseUrl(accountPods[0])
+    : await discoverPodRoot(webId);
+
   let credentialsPath: string | undefined;
   if (!input.outputOnly) {
     saveCredentialsImpl({
       url: baseUrl,
       webId,
+      podUrl: podRoot,
       authType: 'client_credentials',
       secrets: {
         clientId: credential.id,
@@ -399,7 +412,7 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
   const result: RunLoginFlowResult = {
     baseUrl,
     webId,
-    podRoot: resolvePodRootFromWebId(webId),
+    podRoot,
     authType: 'client_credentials',
     clientId: credential.id,
     ...(credentialsPath ? { credentialsPath } : {}),

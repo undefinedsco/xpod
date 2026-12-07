@@ -72,6 +72,7 @@ async function refreshStoredOidcSession(
     url: credentials.url,
     webId: session.info.webId ?? credentials.webId,
     authType: 'oidc_oauth',
+    ...(credentials.podUrl ? { podUrl: credentials.podUrl } : {}),
     secrets,
   });
 

@@ -129,16 +129,24 @@ main() {
   case ":${PATH:-}:" in
     *":${INSTALL_DIR}:"*) ;;
     *)
+      shell_name="$(basename "${SHELL:-sh}" 2>/dev/null || printf 'sh')"
+      case "$shell_name" in
+        zsh)  rc_file="\$HOME/.zshrc" ;;
+        bash) rc_file="\$HOME/.bashrc" ;;
+        *)    rc_file="\$HOME/.profile" ;;
+      esac
       say ""
-      say "Add ${INSTALL_DIR} to your PATH:"
-      say "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+      say "Add ${INSTALL_DIR} to your PATH (run once to persist):"
+      say "  echo 'export PATH=\"${INSTALL_DIR}:\$PATH\"' >> ${rc_file} && export PATH=\"${INSTALL_DIR}:\$PATH\""
       ;;
   esac
   say ""
   say "Next steps:"
-  say "  xpod login                 # Sign in to your Solid Pod"
+  say "  xpod login                 # Sign in to your Solid Pod (browser or password)"
+  say "  xpod pod list              # Show your signed-in Pod"
+  say "  xpod list                  # Browse files in your Pod root"
   say "  xpod superagent --help     # SuperAgent control plane commands"
-  say "  xpod start                 # Start optional local runtime modules on demand"
+  say "  xpod start                 # Start local Xpod runtime on demand"
 }
 
 main "$@"
