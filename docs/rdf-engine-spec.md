@@ -237,6 +237,8 @@ Workspace C: file://macbook.local/Users/alice/project/
 
 ## Hexastore / RDF-3X / 可选原生执行层的分层关系
 
+各部署形态如何分配执行器（本地 RDF-3X + SQLite，服务 QLever + PG）见 [`rdf-engine-deployment-split.md`](rdf-engine-deployment-split.md)。
+
 这些来源处于不同抽象层级，不是多套并列 engine。公开运行时只有一个
 `SolidRdfEngine` 行为契约：Hexastore 仅作历史索引参照，RDF-3X 提供 local/cloud
 共同查询内核，可选原生执行层只能通过 vendor-neutral native SPARQL ABI 等位替换内部
