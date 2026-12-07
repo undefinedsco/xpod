@@ -53,7 +53,7 @@
     "test": "vitest run --config ../../vitest.packages.config.mts"
   },
   "dependencies": {
-    "@undefineds.co/models": "0.2.64",
+    "@undefineds.co/models": "0.2.65",
     "@undefineds.co/extension-host-contracts": "workspace:*"
   },
   "devDependencies": {
