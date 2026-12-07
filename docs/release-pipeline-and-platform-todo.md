@@ -51,7 +51,7 @@
   - [ ] CSS：linux-x64、linux-arm64、darwin-x64 还没有原生构建来源，CSS 模块目前只支持 Apple Silicon Mac
   - [x] **AFS 挂载验收四个平台全部失败**（run `45313598062`）：`scripts/agentfs-native-ci/mounted/native-authority.json` 写死了 11-09 run `42630283454` 的原生产物，而这类产物只保留 14 天，已过期删除（下载 404）。短期：重跑 `agentfs-native-acceptance.yml` 并重新写入（该文件被 2 处记录写死哈希，先确认是否冻结）；长期：验收依赖的原生产物改存 GitHub Release 附件，写死附件摘要，不依赖临时产物
   - [x] AFS：`codex/afs-native-runner-refresh`（#233）已用 run `45440938245`（四平台，含 `supervisor-units` 阶段）重新写入 `native-authority.json`；挂载验收 run `45494179613` 四平台通过，#233 已合入
-- [ ] 第二层：用实际产物做安装验收（`module-installed-consumer`）
+- [x] 第二层：用实际产物做安装验收——现由 `module-release.yml` 的安装检查承担（每个平台经 CLI 安装并以 Bun、Node 运行）；`module-installed-consumer` 已随 S6 删除
   - [x] 下载超时：产物下载固定 60 秒上限（含响应体），CSS 1.3 GiB、API 1.9 GiB 必然超时；改为按产物大小放宽（#235）
   - [ ] **CSS、API 产物不合格**：darwin-arm64 包里带了其他平台的原生文件（`@anthropic-ai/claude-agent-sdk/vendor/ripgrep` 10 个、`koffi` 16 个），安装验收与准入都会拒绝；另有 universal Mach-O（`fsevents`、`clipboard-darwin-universal`）被规则误拒。修复在 `codex/module-foreign-natives`：打包时丢弃不能在目标平台加载的原生文件并记入 provenance，universal 含目标切片即通过。还差：为改动的 `physical-module-stage.ts` / `physical-module-native.ts` 追加源绑定登记（目前 56 个登记测试失败），然后重建 API（四平台）与 CSS 产物再跑安装验收。登记同样钉住 `package.json` / `bun.lock`，建议在 pi 升级合入后一次做完
 - [ ] 第三层：功能验收——CLI 登录后读写 Pod；AFS 挂载；CSS、API 作为服务模块启动后登录、读写 Pod、真实 Chat

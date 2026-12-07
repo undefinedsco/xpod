@@ -6,7 +6,7 @@
 
 Pi 持久会话的设备库（`src/api/runs/PiDurableDeviceModule.ts` 与 `@earendil-works/pi-durable` SDK）随 API 一起发布，不再是单独下载的模块（2026-12-06 决定）。它是 Local 执行任务的必需部分，单独发布只会多一个 npm 包、一套发布流程和首次运行时的联网依赖。`InstalledPiDurableModule` 在首次使用时加载这份内置库一次，并核对它与当前运行的 Pi SDK 版本一致。API 模块包、桌面单文件和 `tsc` 编译的服务包（根包与服务镜像，`@earendil-works/pi-durable` 为运行时依赖）都带有这份库。
 
-`scripts/pi-durable/` 下的独立打包与验证脚本、`pi-durable-module-product.yml` 和模块目录中的 `pi-durable` 条目只为历史准入记录保留，随 S6 删除（`docs/module-publication-v2.md` §7）。
+`scripts/pi-durable/` 下的独立打包与验证脚本和 `pi-durable-module-product.yml` 已随 S6 删除（`docs/retire-source-registration.md` §8），只留 `build-host-loader.ts`（API 构建时生成设备库的 ESM 入口）。模块目录中的 `pi-durable` 条目仍在：它是唯一的 `library` 种类条目，库模块的准入测试以它为例，改用其他示例后再删。
 
 ## 本机 ACP 安装审批
 
@@ -143,7 +143,7 @@ Bookworm profile 从明确的 backports 索引精确安装同版本 `cmake` 与 
 
 发布组从实际 manifest 与共享平台目录校验完整目标集合、组内版本/源码一致性及精确依赖顺序。结构检查不签发发布权限；中央构建阶段观察只核对真实原件的顺序、命令、日志摘要和关闭状态，也不单独授予完整源码资格。共享包注册、完整源码/原生/许可准入和真实 registry 安装消费者仍须分别接通并通过。
 
-`acquire-independent-product-input.ts` 保存 GitHub 元数据原字节与 ZIP 摘要链；`project-api-product-input.ts` 仅复制约定的 producer receipt、原 tgz 和 pack raw 成员，再生成 `collect-api-release-input.ts` 的输入。投影不展开内部 tgz，也不替代 collector 的库存和源码材料检查。`project-cli-publication-input.ts` 复用同一 custody/ZIP 校验，核对正常 CLI 的 result、inventory、source-inputs、preparation、producer index 与两份原 tgz，并再次运行发布准备校验。未知的 producer source 字段保持原值；registry 消费仍单独验收。producer 的 checkout/attempt/阶段关闭声明尚未被独立准入验证时仍为 blocked，旧 CLI 测试归档不能改名充当发布候选。
+旧的产物取件与投影链路（`acquire-independent-product-input.ts`、`project-*-product-input.ts`、`module-installed-consumer.yml`）已随 S6 删除；模块产物的检查、安装与发布统一走 `module-release.yml`（`docs/module-publication-v2.md` §10）。
 
 已执行的第一步是 CLI 核心源码归属、独立 npm 构建与通用按需模块下载/校验入口。默认 test/verify 同样只覆盖 CLI 核心；test:preview/verify:preview 显式保留旧预览兼容门禁。既有 `build:preview`/`build:cli-only` 保存旧客户端+helper 预览的证据链，不是新的默认发行路径；其 `src/main.ts`/`src/entry.ts` 为显式迁移期入口，公共 npm 包只运行 `npm-entry.ts`，切换点是 package.json 的 build/bin。
 

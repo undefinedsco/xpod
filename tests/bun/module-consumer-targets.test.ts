@@ -99,31 +99,3 @@ with patch.object(m.subprocess,'check_output',lambda *args,**kwargs:rows),patch.
  else:raise AssertionError('ambiguous outer runtime accepted')`);
 });
 
-test('pending native targets cannot be selected for acquisition', async () => {
-  const { validateModuleConsumerRequest } = await import('../../scripts/prepare-module-consumer-plan');
-  for (const row of productTargets('css').filter(row => !row.nativeSourceAvailable)) {
-    expect(() => validateModuleConsumerRequest({ schemaVersion: 1, module: 'css', target: row.target,
-      sourceSha: 'a'.repeat(40), product: {}, cli: {}, budget: {} })).toThrow('pending');
-  }
-});
-
-test('API installed natives are verified generically and inngest-cli is refused', () => {
-  const declaration = productTargets('api')[0];
-  const bytes = header(declaration.platform, declaration.arch);
-  const adapter = path.resolve(import.meta.dir, '../../scripts/api-module-consumer.py');
-  python(`import tempfile,hashlib
-spec=importlib.util.spec_from_file_location('api_adapter',${JSON.stringify(adapter)})
-a=importlib.util.module_from_spec(spec);spec.loader.exec_module(a)
-row=json.loads(${JSON.stringify(JSON.stringify(declaration))})
-with tempfile.TemporaryDirectory(dir=${JSON.stringify(root)}) as temp:
- package=pathlib.Path(temp);native=package/'node_modules/example/lib/example.node';native.parent.mkdir(parents=True)
- data=bytes.fromhex('${bytes.toString('hex')}');native.write_bytes(data)
- manifest=dict(name=row['name'],xpodModule=dict(id='api',platform=row['platform'],arch=row['arch'],files=[dict(path='node_modules/example/lib/example.node',mode=420,size=len(data),sha256=hashlib.sha256(data).hexdigest())]))
- runner=types.SimpleNamespace(checked={'target':row},plan={'bun':${JSON.stringify(process.execPath)}},module_id='api')
- result=a.Runner.verify_installed(runner,'bun',package,manifest)
- assert result['nativeTargetVerification']['nativeAdmission'] is False
- (package/'node_modules/inngest-cli/bin').mkdir(parents=True)
- try:a.Runner.verify_installed(runner,'bun',package,manifest)
- except ValueError:pass
- else:raise AssertionError('product carrying inngest-cli accepted')`);
-});
