@@ -8,14 +8,14 @@
 #   curl -fsSL https://raw.githubusercontent.com/undefinedsco/xpod/main/scripts/install-xpod.sh | sh
 #
 # Optional environment overrides:
-#   XPOD_RELEASE_TAG       GitHub release tag to install (default: xpod-cli-preview-0.1.0-preview.6)
+#   XPOD_RELEASE_TAG       GitHub release tag to install (default: xpod-cli-0.1.0-preview.6)
 #   XPOD_INSTALL_DIR       Target bin directory (default: $HOME/.local/bin)
 #   XPOD_INSTALL_BASE_URL  Override download base URL (e.g. local mirror or CI server)
 
 set -eu
 
 REPO="undefinedsco/xpod"
-DEFAULT_RELEASE_TAG="xpod-cli-preview-0.1.0-preview.6"
+DEFAULT_RELEASE_TAG="xpod-cli-0.1.0-preview.6"
 RELEASE_TAG="${XPOD_RELEASE_TAG:-$DEFAULT_RELEASE_TAG}"
 INSTALL_DIR="${XPOD_INSTALL_DIR:-$HOME/.local/bin}"
 
