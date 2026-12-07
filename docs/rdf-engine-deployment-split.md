@@ -49,6 +49,11 @@ SPARQL 文本（+ vectorQuery 等请求参数）
 
 - 允许什么、拒绝什么、报什么错，两端只有一份规则；检索扩展的语义也只在前端定义一次。
 - 不在 TS 中替 QLever 规划，也不把 AST 翻译成 QLever 的内部计划：QLever 只接收文本，沿用自己的解析器与规划器。QLever 路径因此解析两次（前端一次、QLever 一次），解析成本相对执行可忽略。
+- QLever 是自成一套的解析器、规划器与执行器，不接收前端的中间结果（AST 或 `RdfQuery`）。前端在 QLever 路径上只做三件事：
+  - 准入：不允许的写法（外部 SERVICE、越界的 FROM / GRAPH 等）在进入 QLever 前拒绝，错误码与 RDF-3X 路径一致；
+  - 检索扩展：识别出的检索写法（如 `ql:contains-word`）在 QLever 路径原样放行，只有 RDF-3X 路径需要改写；
+  - 参数传递：`vectorQuery`、访问范围等以请求参数交给 QLever，不改写 SPARQL 文本。
+- QLever 的"端到端"止于执行器：存储不是它自己的。Xpod 的补丁让它经物理后端接口（`xpod_rdf_physical_backend.h`）读取 Xpod 的事实与全文、向量索引。两个后端读同一份数据与索引，差别只在谁解析、规划和执行。
 - 现状是这个结构的雏形：`assertServerOwnedNativeSparqlQuery`（`RdfSparqlBoundary.ts`）在 QLever 与 Comunica 引擎执行前做解析、外部 SERVICE 与数据集范围检查；`RdfSparqlAdapter` 另做一份解析与能力判断并编译为 `RdfQuery`。规则分散两处，需要收拢成一个前端模块。
 
 ### 3.2 SPARQL 里的全文与向量检索
