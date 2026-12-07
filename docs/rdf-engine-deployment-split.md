@@ -281,7 +281,7 @@ CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览�
 
 正式模块命名统一为 `@undefineds.co/xpod-css`。发布流程在 Linux 构建一次归档，四个平台用 CLI 安装同一归档并在 Node 和 Bun 上启动，发布后再安装注册表中的同一版本才提升标签。CLI 将单包安装记录放在 `css-universal`，避免与旧的按平台 CSS 记录或同版本文件冲突。新 CLI 在本机安装先前的暂存归档后，Bun 和 Node 均通过 OIDC discovery。
 
-物理暂存保留各级 `node_modules` 的解析关系，覆盖近层兄弟包遮蔽高层版本的情况。冻结安装锁将 CSS 所用的同源 AFS 和 Xpod Client 文件绑定为两份随包归档，并按编译记录固定直接运行时依赖的版本。重新生成的暂存归档解包为 315,819,270 字节，通过大小、许可证与文件清单检查。跨平台冻结归档为 9,379,260 字节，在 macOS arm64 通过 CLI 冻结安装，Bun 和 Node 均从该安装目录启动，返回有效 OIDC discovery。四平台远程安装仍待完成。
+物理暂存保留各级 `node_modules` 的解析关系，覆盖近层兄弟包遮蔽高层版本的情况。冻结安装锁将 CSS 所用的同源 AFS 和 Xpod Client 文件绑定为两份随包归档，并按编译记录固定直接运行时依赖的版本。重新生成的暂存归档解包为 315,819,270 字节，通过大小、许可证与文件清单检查。跨平台冻结归档为 9,379,260 字节，在 macOS arm64 通过 CLI 冻结安装，Bun 和 Node 均从该安装目录启动，返回有效 OIDC discovery。同一产品代码的 [Linux 托管预览](https://github.com/undefinedsco/xpod/actions/runs/47937836896) 归档解包为 315,444,093 字节，原件哈希、大小、许可证和文件清单均已复核。四平台远程冻结安装仍待完成。
 
 桌面 staging、RC、stable 和启动诊断已移除 QLever 原件输入。桌面打包门禁核对随包 Bun 和 CLI，并拒绝外层 `runtime/qlever`。独立 npm 平台包与桌面复用同一个不带 QLever 的生产器，保留二进制、Source 和许可证。旧单文件入口曾在 macOS 加载嵌套 `yallist` 时失败。将缓存根解析为真实路径后，编译后的符号链接回归和实际平台包启动均通过。
 
@@ -293,11 +293,11 @@ CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览�
 
 服务 `Dockerfile` 以 Debian slim 为运行基础。构建、公共镜像验收和候选流程无需下载 Linux SQLite QLever 镜像。候选原件继续绑定 Git 源、OCI digest、打包与 `/app` 的运行文件，已安装镜像验收核对应用镜像中没有 SQLite QLever 安装目录或命令配置，并用确切的 PG 镜像验收数据库扩展。Linux SDK 和原生运行时的独立工作流保留。
 
-本机执行 public16 的两条编译后入口，SQLite 分支均通过 16 条语义用例与 9 条检索场景。`bun run test:integration` 的本地集成阶段通过 209 项、跳过 18 项。完整阶段在启动 PostgreSQL、Redis 和 MinIO 时收到 `Docker Desktop is unable to start`，应用镜像实构和 PG 一致性验收仍待完成。
+本机执行 public16 的两条编译后入口，SQLite 分支均通过 16 条语义用例与 9 条检索场景。`bun run test:integration` 的本地集成阶段通过 209 项、跳过 18 项。完整阶段在启动 PostgreSQL、Redis 和 MinIO 时收到 `Docker Desktop is unable to start`，本机的镜像和 PG 完整验收需在 Docker 可用的环境运行。
 
 默认 `config/cloud.json` 开启 PostgreSQL 原生 SPARQL，要求数据库报告 ABI 1 和 ready。共享 RC 使用相同入口并绑定独立的原生 PG 镜像。旧 `cloud.qlever.json` 仅导入同一入口，供仍使用旧文件名的部署读取。公共 CI 的普通 PostgreSQL 由测试 runner 显式装配参考执行器，候选验收选用带扩展的 PG 镜像时直接走产品配置。
 
-公开 PostgreSQL 参考验收的查询和 SPARQL 检索已改用与 SQLite 相同的内嵌 RDF-3X 入口。本机用 PGlite 对照通过同一组 16 条语义用例和 9 条检索场景。修正了 PostgreSQL 对 `ORDER BY LANG(...)` 使用带引号 RDF 序列化值进行排序的问题，现与 SQLite 共用字符串值的字典序比较。该结果验证的是内嵌执行器与 PG SQL 适配层，远程普通 PG17 镜像及带 QLever 扩展的 PG17 镜像尚待实跑。
+公开 PostgreSQL 参考验收的查询和 SPARQL 检索已改用与 SQLite 相同的内嵌 RDF-3X 入口。本机用 PGlite 对照通过同一组 16 条语义用例和 9 条检索场景。修正了 PostgreSQL 对 `ORDER BY LANG(...)` 使用带引号 RDF 序列化值进行排序的问题，现与 SQLite 共用字符串值的字典序比较。该结果验证的是内嵌执行器与 PG SQL 适配层，[托管镜像验收](https://github.com/undefinedsco/xpod/actions/runs/47937836285) 已从提交 `622d85b0` 构建应用镜像，在 SQLite 和普通 PostgreSQL 的内嵌执行器上各通过 16 条语义用例和 9 条检索场景，结果一致。带 QLever 扩展的 PG17 镜像仍需单独验收。
 
 正式上线还需核对两地 RDF 数据库是否提供 QLever 扩展，以及 CO 的挂载 enterprise 配置、CN 的挂载 Cloud 配置是否采用这两个默认组件。镜像提升只切换镜像，挂载配置由各环境单独管理。用服务自身连接的 RDF 数据库执行只读 `SELECT xpod_rdf.native_sparql_capabilities();` 核对 `abiVersion=1` 与 `ready=true`，再按同一应用 digest 复验授权 Pod 的 SPARQL 与检索。
 
