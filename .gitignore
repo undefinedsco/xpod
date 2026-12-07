@@ -76,6 +76,7 @@ package-lock.json
 !qlever/scripts/build-macos-local-runtime.sh
 !qlever/scripts/resolve-runtime-sdk-build.sh
 !qlever/scripts/run-focused-native-build.sh
+!scripts/install-xpod.sh
 
 # Debug and analysis files
 debug-*.ts
