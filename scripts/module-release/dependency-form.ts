@@ -163,7 +163,10 @@ export async function toDependencyForm(input: string, output: string, directory:
     if (!existsSync(path.join(root, 'node_modules'))) throw new Error('package carries no dependency closure');
 
     // Runtime roots: what the module manifest declares and what its bundles leave external.
-    const declared = Object.keys(JSON.parse(readFileSync(path.join(repoRoot, directory, 'package.json'), 'utf8')).dependencies ?? {});
+    // A declared dependency the package does not carry was bundled into the module's own
+    // code (AFS bundles @undefineds.co/models and yargs); the install check runs the result.
+    const declared = Object.keys(JSON.parse(readFileSync(path.join(repoRoot, directory, 'package.json'), 'utf8')).dependencies ?? {})
+      .filter(name => existsSync(path.join(root, 'node_modules', name, 'package.json')));
     const receipt = path.join(root, 'provenance/bundle-products.json');
     const imports = existsSync(receipt)
       ? (JSON.parse(readFileSync(receipt, 'utf8')).products as { runtimeImports?: { specifier: string }[] }[]).flatMap(product => (product.runtimeImports ?? []).map(row => row.specifier))
