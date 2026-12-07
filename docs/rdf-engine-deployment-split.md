@@ -1,6 +1,6 @@
 # RDF 查询引擎的部署分工：本地 RDF-3X + SQLite，服务 QLever + PG
 
-状态：本地默认已切到内嵌 RDF-3X，并通过默认 Local 服务的 HTTP 验收。CSS 已改成单包，桌面与应用镜像已解除对 SQLite QLever 产物的依赖。Cloud 默认配置已切到 QLever + PG。旧 npm 平台包已取消 QLever 原生归档。原生 QLever + PG 已完成隔离实库对照，共享语义与检索场景通过，W3C 差异见 §11.2。四平台 CSS、桌面 RC 与 CO/CN 的正式部署验收仍待完成。实测记录见 §6，已定范围见 §10。内核契约见 [`rdf-engine-spec.md`](rdf-engine-spec.md)。
+状态：本地默认已切到内嵌 RDF-3X，并通过默认 Local 服务的 HTTP 验收。CSS 已改成单包，桌面与应用镜像已解除对 SQLite QLever 产物的依赖。Cloud 默认配置已切到 QLever + PG。旧 npm 平台包已取消 QLever 原生归档。原生 QLever + PG 已完成隔离实库对照，共享语义与检索场景通过，W3C 差异见 §11.2。四平台 CSS 冻结安装和桌面启动已通过托管预检。正式 CSS 发布流程、桌面 RC 与 CO/CN 部署验收仍待完成。实测记录见 §6，已定范围见 §10。内核契约见 [`rdf-engine-spec.md`](rdf-engine-spec.md)。
 
 ## 1 目标
 
@@ -281,11 +281,11 @@ CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览�
 
 正式模块命名统一为 `@undefineds.co/xpod-css`。发布流程在 Linux 构建一次归档，四个平台用 CLI 安装同一归档并在 Node 和 Bun 上启动，发布后再安装注册表中的同一版本才提升标签。CLI 将单包安装记录放在 `css-universal`，避免与旧的按平台 CSS 记录或同版本文件冲突。新 CLI 在本机安装先前的暂存归档后，Bun 和 Node 均通过 OIDC discovery。
 
-物理暂存保留各级 `node_modules` 的解析关系，覆盖近层兄弟包遮蔽高层版本的情况。冻结安装锁将 CSS 所用的同源 AFS 和 Xpod Client 文件绑定为两份随包归档，并按编译记录固定直接运行时依赖的版本。重新生成的暂存归档解包为 315,819,270 字节，通过大小、许可证与文件清单检查。跨平台冻结归档为 9,379,260 字节，在 macOS arm64 通过 CLI 冻结安装，Bun 和 Node 均从该安装目录启动，返回有效 OIDC discovery。同一产品代码的 [Linux 托管预览](https://github.com/undefinedsco/xpod/actions/runs/47937836896) 归档解包为 315,444,093 字节，原件哈希、大小、许可证和文件清单均已复核。四平台远程冻结安装仍待完成。
+物理暂存保留各级 `node_modules` 的解析关系，覆盖近层兄弟包遮蔽高层版本的情况。冻结安装锁将 CSS 所用的同源 AFS 和 Xpod Client 文件绑定为两份随包归档，并按编译记录固定直接运行时依赖的版本。重新生成的暂存归档解包为 315,819,270 字节，通过大小、许可证与文件清单检查。跨平台冻结归档为 9,379,260 字节，在 macOS arm64 通过 CLI 冻结安装，Bun 和 Node 均从该安装目录启动，返回有效 OIDC discovery。同一产品代码的 [Linux 托管预览](https://github.com/undefinedsco/xpod/actions/runs/47937836896) 归档解包为 315,444,093 字节，原件哈希、大小、许可证和文件清单均已复核。在 [四平台隔离预检](https://github.com/undefinedsco/xpod-pro/actions/runs/47944047180) 中，同一份 **9,359,003 字节**冻结归档（SHA-256 `094012be1e5a14304ef45ccfb8999f301767dae7f46155aae88f6bad5c9e5407`）使用提交 `d709f804d` 的 CLI 和 Client，在 Linux x64、Linux arm64、macOS x64、macOS arm64 冻结安装，四个平台的 Bun 和 Node 都通过 OIDC discovery。冻结前解包大小为 315,444,093 字节，大小、许可证和文件清单通过检查。正式 `module-release` 仍从 staging 执行。
 
 桌面 staging、RC、stable 和启动诊断已移除 QLever 原件输入。桌面打包门禁核对随包 Bun 和 CLI，并拒绝外层 `runtime/qlever`。独立 npm 平台包与桌面复用同一个不带 QLever 的生产器，保留二进制、Source 和许可证。旧单文件入口曾在 macOS 加载嵌套 `yallist` 时失败。将缓存根解析为真实路径后，编译后的符号链接回归和实际平台包启动均通过。
 
-本机 macOS arm64 以临时 RAM 宗卷实编并执行 `npm pack`，归档 **156,820,727 字节**，解包 **211,329,331 字节**，无 QLever 成员。解包后的二进制从符号链接缓存启动，`start --help` 成功，真实 Local 服务的 OIDC discovery 返回 200，issuer 与测试地址一致。签名桌面媒体、真实权限、自更新和正式注册表消费者仍需远程验收。
+本机 macOS arm64 以临时 RAM 宗卷实编并执行 `npm pack`，归档 **156,820,727 字节**，解包 **211,329,331 字节**，无 QLever 成员。解包后的二进制从符号链接缓存启动，`start --help` 成功，真实 Local 服务的 OIDC discovery 返回 200，issuer 与测试地址一致。[托管桌面启动诊断](https://github.com/undefinedsco/xpod/actions/runs/47943403469) 从 `d709f804d` 编译 macOS arm64 安装包，验证包哈希和版本后实际启动 Electron、Gateway 和 Local 服务，并完成退出清理。签名桌面媒体、真实权限、自更新和正式注册表消费者仍需远程验收。
 
 候选与 stable 已移除 macOS QLever 作业和归档依赖。`local-embedded-rdf3x` 门禁要求本轮应用镜像通过 16 条 SQLite RDF 用例和 9 条检索场景。正式 Node 与 Bun npm 消费者从安装后的包重跑同一套 SQLite 验收，并核对平台包的 Source。
 
@@ -410,4 +410,4 @@ W3C SPARQL 1.1 查询测试集共 356 项：通过 160（45%），明确拒绝 1
 
 统一前端的 106 条语法测试全部通过。93 条结果差异包括 `COUNT` 的 `xsd:int` 与 W3C 预期 `xsd:integer`、`EXISTS` 泄露内部投影变量以及不同的查询绑定。5 条形态拒绝包括 3 条 QLever 分组解析拒绝和 2 条原生执行树不支持。逐条结果保存在该运行的 `qlever-pg-w3c-47942527013` 原件，W3C 命令按这些差异返回失败。
 
-同一隔离 PG 镜像的共享语义门禁 16 条全部通过，无失败和跳过；9 个检索场景全部通过。此轮从已检出的源执行原生验收入口。Cloud 的正式应用镜像与 PG 镜像精确配对、四平台冻结 CSS 安装与桌面 RC 仍按发布流程单独验收。
+同一隔离 PG 镜像的共享语义门禁 16 条全部通过，无失败和跳过；9 个检索场景全部通过。上述 W3C 和共享用例从已检出的源执行。另一次 [托管镜像配对预检](https://github.com/undefinedsco/xpod-pro/actions/runs/47943697404) 从 `d709f804d` 构建应用镜像 `sha256:a432e311228f06f6c9c0388040ca99d5587983ce2f4498d9118071c943eb337d`，以相同 PG 镜像验收容器内的 Local SQLite 与 Cloud 原生 PG 路径。编译执行器哈希、ABI 1、16 条语义和 9 条检索结果一致均通过，测试资源已验证清除。此证据覆盖 public16。正式候选的镜像配对、Private17、桌面 RC 与 CO/CN 仍按发布流程验收。
