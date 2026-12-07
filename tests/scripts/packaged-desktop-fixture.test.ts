@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
-import { assertBundledRuntimeProcess, createPackagedFixtureEnvironment,
+import { assertBundledRuntimeProcess, createPackagedFixtureEnvironment, gotoOrJoinSameNavigation,
   assertOwnedRuntimeProfile, isMissingProcessReport, readProcessInventory,
   rememberProcessTree, remainingOwnedProcessIds, closeOwnedPackagedApp,
   isLaunchSubphase, expectedOwnedRuntimeArgv, waitForOwnedRuntime,
@@ -543,5 +543,25 @@ describe('acceptance-only startup observation', () => {
     Object.defineProperty(forgedRow, 'gatewayTelemetry', { value: { probes: 1,
       modulePresence: [{ id: 'afs', pointerPresent: true, anyPackagedTree: true }] } });
     expect(readGatewayTelemetry(forgedRow)).toBeUndefined();
+  });
+});
+
+describe('product window navigation', () => {
+  const url = 'http://127.0.0.1:49441/device/services';
+  it('joins the product reload of the same page instead of failing', async () => {
+    const waited: string[] = [];
+    await gotoOrJoinSameNavigation({
+      goto: async () => { throw new Error(`goto: Navigation to "${url}" is interrupted by another navigation to "${url}"`); },
+      waitForURL: async target => { waited.push(target); },
+    }, url);
+    expect(waited).toEqual([url]);
+  });
+  it('still fails on any other navigation error', async () => {
+    const page = {
+      goto: async () => { throw new Error(`goto: Navigation to "${url}" is interrupted by another navigation to "http://127.0.0.1:49441/other"`); },
+      waitForURL: async () => {},
+    };
+    await expect(gotoOrJoinSameNavigation(page, url)).rejects.toThrow('/other');
+    await expect(gotoOrJoinSameNavigation({ ...page, goto: async () => { throw new Error('net::ERR_CONNECTION_REFUSED'); } }, url)).rejects.toThrow('REFUSED');
   });
 });
