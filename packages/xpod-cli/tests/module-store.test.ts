@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { c as packTar, x as extractTar, Header } from 'tar';
 import { gzipSync } from 'node:zlib';
-import { ModuleStore, type AdmittedModule, type ModuleManifest } from '../src/module-store';
+import { ModuleStore, moduleRegistry, type AdmittedModule, type ModuleManifest } from '../src/module-store';
 import { acquireModuleLibrary, acquireModuleLibraryFirstUse } from '../src/module-library';
 import { MODULE_CATALOG, modulePackageName, moduleTarget } from '../src/module-catalog';
 import { withModuleOwnedLock } from '../src/module-owned-lock';
@@ -154,6 +154,30 @@ test('declared dependencies install from the shipped lockfile without scripts an
   const installed = path.join(f.store.root, 'afs', hostDir, row.version);
   expect(JSON.parse(await readFile(path.join(installed, '.xpod-dependencies.json'), 'utf8')).files.map((file: { path: string }) => file.path))
     .toContain('node_modules/local-dep/index.js');
+});
+test('the npm registry setting chooses where modules come from, and only that origin serves the archive', async () => {
+  expect(moduleRegistry({})).toBe('https://registry.npmjs.org');
+  expect(moduleRegistry({ NPM_CONFIG_REGISTRY: 'https://registry.npmmirror.com/' })).toBe('https://registry.npmmirror.com');
+  expect(moduleRegistry({ npm_config_registry: 'http://127.0.0.1:4873/' })).toBe('http://127.0.0.1:4873');
+  for (const value of ['http://registry.example.com', 'https://user:secret@registry.example.com', 'not a url', 'https://registry.example.com/?x=1']) {
+    expect(() => moduleRegistry({ NPM_CONFIG_REGISTRY: value })).toThrow();
+  }
+  const f = await fixture();
+  const bytes = await readFile(f.tarball);
+  const requested: string[] = [];
+  const serve = (tarball: string) => (async (input: string | URL | Request) => {
+    const url = String(input); requested.push(url);
+    if (url.endsWith('.tgz')) return new Response(bytes);
+    return Response.json({ name: modulePackageName('afs', hostTarget.platform, hostTarget.arch), version: '0.1.0', dist: { integrity: f.integrity, tarball } });
+  }) as typeof fetch;
+  const registry = 'http://127.0.0.1:4873';
+  const local = new ModuleStore({ root: path.join(f.root, 'local-store'), platform: hostTarget.platform, arch: hostTarget.arch, registry,
+    fetch: serve(`${registry}/afs/-/afs-0.1.0.tgz`) });
+  expect((await local.install('afs')).version).toBe('0.1.0');
+  expect(requested.every(url => url.startsWith(registry + '/'))).toBe(true);
+  const elsewhere = new ModuleStore({ root: path.join(f.root, 'elsewhere-store'), platform: hostTarget.platform, arch: hostTarget.arch, registry,
+    fetch: serve('https://registry.npmjs.org/afs.tgz') });
+  expect((await elsewhere.install('afs').then(() => undefined, error => error))?.code).toBe('module_origin_invalid');
 });
 test('a changed installed dependency is refused at the next start', async () => {
   const f = await fixture({ dependencies: true, source: dependencySource });
