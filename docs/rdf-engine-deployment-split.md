@@ -143,3 +143,47 @@ E2 的工作量由 E1 的通过率决定。
 | Cloud 切到 QLever + PG 的时机 | 与本地改造一起做 |
 | 本地是否保留可选的 QLever 模块 | 不提供 |
 | 评估样本 | 正确性用 W3C SPARQL 1.1 查询测试集，性能用 `benchmark:rdf-models` 扩展到 SQLite |
+
+## 11 E1 测量结果
+
+### 11.1 RDF-3X + SQLite（2026-12-07，本地）
+
+W3C SPARQL 1.1 查询测试集共 356 项：通过 160（45%），明确拒绝 167，失败 29。执行器：`scripts/w3c-sparql/run-query-suite.ts` + `scripts/w3c-sparql/rdf3x-sqlite-engine.ts`。
+
+| 目录 | 通过 / 总数 | 明确拒绝 | 失败 |
+|---|---|---|---|
+| subquery | 0 / 16 | 16 | 0 |
+| property-path | 8 / 33 | 24 | 1 |
+| aggregates | 16 / 47 | 30 | 1 |
+| functions | 16 / 76 | 48 | 12 |
+| project-expression | 0 / 7 | 7 | 0 |
+| cast | 0 / 6 | 6 | 0 |
+| bind | 1 / 10 | 8 | 1 |
+| bindings | 11 / 30 | 15 | 4 |
+| grouping | 2 / 6 | 4 | 0 |
+| negation | 5 / 12 | 5 | 2 |
+| exists | 2 / 6 | 3 | 1 |
+| construct | 5 / 7 | 1 | 1 |
+| syntax-query | 94 / 97 | 0 | 3 |
+
+拒绝最多的原因（E2 的主要工作）：
+
+| 原因 | 测试数 |
+|---|---|
+| UnsupportedSparqlQueryError: Subqueries | 28 |
+| UnsupportedSparqlQueryError: Property paths | 24 |
+| UnsupportedSparqlQueryError: Numeric aggregate requires FILTER(isNumeric(?var)) locally | 15 |
+| UnsupportedSparqlQueryError: VALUES must constrain a variable from every required embedded query branch | 9 |
+| UnsupportedSparqlQueryError: BIND + | 7 |
+| UnsupportedSparqlQueryError: Only variable expressions are supported in this query position | 5 |
+| UnsupportedSparqlQueryError: SELECT projection + | 5 |
+| UnsupportedSparqlQueryError: SELECT projection replace | 4 |
+
+说明：
+- 语法测试只测解析器（统一前端的 sparqljs），94/97；剩余 3 项是 sparqljs 对新增用例的解析缺口。
+- 3 项 `FROM NAMED outside the server-owned Pod` 拒绝来自执行器的数据集映射（这些图 IRI 不在测试目录下），不是内核能力缺口。
+- 失败项主要是 `Invalid query evaluation`（结果与期望不符），需逐项排查是内核语义差异还是执行器映射问题。
+
+### 11.2 QLever + PG
+
+待补：需要 PostgreSQL 与 QLever 原生运行时，在 CI 中执行。
