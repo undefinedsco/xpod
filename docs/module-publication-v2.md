@@ -73,7 +73,7 @@
 | S2 | 新发布工作流（构建 → 检查 → 验收 → `--provenance` 发布到 `next` → 回读验收 → 提升），先用 CLI/client 跑通 | S1 |
 | S3 | API 瘦身：剔除其他平台原生文件并移出源码归档；[#254](https://github.com/undefinedsco/xpod/pull/254) 移除 API 包内的 Claude Code ACP 和 Codex ACP，未安装时给出明确提示，调用方可显式指定 `argv` | ACP 按需安装由独立执行器主线交付 |
 | S4 | API、CSS、AFS 接入新工作流，四平台首发到 `next`，验收后提升。API 已接入；[移出 ACP 前的基线](https://github.com/undefinedsco/xpod/actions/runs/46278016883) 为 darwin-arm64 398.8、darwin-x64 406.4、linux-arm64 413.7、linux-x64 422.7 MiB。PR #254 的合入提交 `0fde7c400` 在四个平台通过 `api/check`。解包大小依次为 darwin-arm64 260.20、darwin-x64 260.17、linux-arm64 260.05、linux-x64 260.00 MiB，均低于 360 MiB。 [原始报告](https://github.com/undefinedsco/xpod/actions/runs/46695743286)。Pi 私有预览已在四个目标检查 API 包并用同源 CLI 验证启动。[`staging` 的 API 发布运行](https://github.com/undefinedsco/xpod/actions/runs/46812562362) 中，四平台包检查和 Bun/Node 安装通过，解包为 darwin-arm64 259.90、darwin-x64 259.87、linux-arm64 259.75、linux-x64 259.70 MiB。npm 在首个 darwin-arm64 包返回 E503，注册表回读和提升待完成。补件纳入候选后的四平台 `api/check` 尚待实跑 | S2、S3 |
-| S5 | 桌面去掉 API 预置，改为首次使用时经 `ModuleStore` 下载；RC 与 stable 的桌面构建删去 API 构建步骤。RC 验收方式（2026-12-07 用户决定，方案 A）：RC 按 `module-release` 的步骤构建本次源码的 API 包，用本机 registry 提供给桌面，其余依赖转发到上游，桌面验收测到的是候选的 API，不是已发布版本。前提：`ModuleStore` 遵从 npm 的 `registry` 设置（`NPM_CONFIG_REGISTRY` / `npm_config_registry`，Bun 安装依赖时也读它），不新增 Xpod 配置项；只接受 https，http 仅限本机回环地址，模块归档必须来自同一来源。国内用户指向镜像也因此可用 | S4 |
+| S5 | 桌面去掉 API 预置，改为首次使用时经 `ModuleStore` 下载；RC 与 stable 的桌面构建删去 API 构建步骤。RC 验收方式（2026-12-07 用户决定，方案 A）：RC 按 `module-release` 的步骤构建本次源码的 API 包，用本机 registry 提供给桌面，其余依赖转发到上游，桌面验收测到的是候选的 API，不是已发布版本。前提：`ModuleStore` 遵从 npm 的 `registry` 设置（`NPM_CONFIG_REGISTRY` / `npm_config_registry`，Bun 安装依赖时也读它），不新增 Xpod 配置项；只接受 https，http 仅限本机回环地址，模块归档必须来自同一来源。国内用户指向镜像也因此可用。实现：`ModuleStore` 读取 registry 设置（#308）；桌面种子只放按平台拆包的服务（CSS），跨平台服务（API）写进 `modules/pins.json` 的确切版本，打包运行时只安装种子钉住的版本、从不解析 `latest`；RC 的 `build_api_rc` 按 `module-release` 的步骤构建 API 包，`.github/actions/rc-module-registry` 用 `scripts/module-release/local-registry.ts` 在本机提供它并设置 `NPM_CONFIG_REGISTRY`，自更新与权限两次桌面验收都经它安装；stable 桌面构建前确认钉住的 API 版本已在 npm 上 | S4 |
 | S6 | 删除旧独立发布工作流与只服务模块发布的准入代码 | S4 稳定运行后 |
 
 Pi Durable 不再单独发布：设备库随 API 发布（`docs/module-distribution.md`）。`module-release` 接受 `cli`、`api`、`css`、`afs`（见 §10.7 P9、P10）。
@@ -134,7 +134,7 @@ pi 的扩展包是普通 npm 包：只放自己的代码，依赖写在 `depende
 
 ### 10.5 桌面与离线
 
-桌面内置种子保存“已安装依赖”的目录与本机清单，种子导入照旧复制并校验。S5 去掉 API 预置后，首次使用时按 10.3 在线安装；断网时给出明确原因。
+桌面内置种子保存“已安装依赖”的目录与本机清单，种子导入照旧复制并校验。S5 后 API 不再预置：种子的 `pins.json` 记下 API 的确切版本，首次使用时按 10.3 在线安装该版本，之后复用；断网时安装失败并给出 `module_unavailable` / `module_download_failed`。
 
 ### 10.6 待验证
 

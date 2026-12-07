@@ -15,7 +15,6 @@
   },
   "include": [
     "scripts/stage-runtime.ts",
-    "scripts/api-capability-producer.ts",
     "../scripts/lib/desktop-archive-runtime.ts"
   ]
 }

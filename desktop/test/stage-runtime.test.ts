@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSy
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { stageDesktopRuntime, promoteDesktopRuntime, materializeCapabilitySeed, requiredServiceCapabilities, cssNativeMaterials } from '../scripts/stage-runtime';
+import { stageDesktopRuntime, promoteDesktopRuntime, materializeCapabilitySeed, requiredServiceCapabilities, seededServiceCapabilities, cssNativeMaterials } from '../scripts/stage-runtime';
 import { DEFAULT_SERVICE_MODULES, MODULE_ANY_PLATFORM, moduleIsCrossPlatform, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
 const { EMBEDDED_SOURCE_RELATIVE_PATH, EMBEDDED_SOURCE_MANIFEST_RELATIVE_PATH } = createRequire(import.meta.url)('../../scripts/platform-binaries.cjs');
 
@@ -40,10 +40,17 @@ function injectedCapabilities(version: string) {
   };
 }
 
+/** The API is pinned rather than seeded, so a fixture repository declares its version. */
+function declareApi(root: string, version = '0.0.9') {
+  mkdirSync(path.join(root, 'packages', 'xpod-api'), { recursive: true });
+  writeFileSync(path.join(root, 'packages', 'xpod-api', 'package.json'), JSON.stringify({ name: '@undefineds.co/xpod-api', version }));
+}
+
 test('normal packed CLI resolves its installed client after temporary archives are removed', async () => {
   const base = path.resolve(import.meta.dir, '../../.test-data/desktop-runtime-test');
   mkdirSync(base, { recursive: true });
   const root = mkdtempSync(path.join(base, 'case-'));
+  declareApi(root);
   try {
     for (const name of ['xpod-client', 'xpod-cli']) {
       const directory = path.join(root, 'packages', name);
@@ -176,6 +183,7 @@ function stageCase() {
     writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({ name: `@undefineds.co/${name}`, version: '0.0.1' }));
   }
   mkdirSync(path.join(root, 'desktop'));
+  declareApi(root);
   return { root, runtimeInput: makeRuntimeFixture(root), run: simulatedWorkspaceRun(root) };
 }
 
@@ -194,6 +202,11 @@ test('stage folds the accepted native platform package into the promoted runtime
     // The producer's actual measured bytes are published beside the desktop build.
     expect(JSON.parse(readFileSync(path.join(root, 'desktop/runtime-pack.json'), 'utf8'))[0].size).toBe(123);
     expect(JSON.parse(readFileSync(path.join(root, 'desktop/runtime-pack-budget.json'), 'utf8')).packedBytes).toBe(123);
+    // CSS is seeded; the cross-platform API is pinned to its declared version, not seeded.
+    const target = `${process.platform}-${process.arch}`;
+    expect(existsSync(path.join(runtime, 'modules/css', target, '0.0.1/package/package.json'))).toBe(true);
+    expect(existsSync(path.join(runtime, 'modules/api'))).toBe(false);
+    expect(JSON.parse(readFileSync(path.join(runtime, 'modules/pins.json'), 'utf8'))).toEqual({ modules: { api: '0.0.9' } });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -233,6 +246,7 @@ for (const [name, producer] of Object.entries(rejections)) {
 test('a normal build must ship the SAME capabilities the CLI start binds by default', () => {
   expect(requiredServiceCapabilities()).toEqual([...DEFAULT_SERVICE_MODULES]);
   expect(requiredServiceCapabilities()).toEqual(['css', 'api']);
+  expect(seededServiceCapabilities()).toEqual(['css']);
 });
 
 test('CSS native materials must be REAL originals with RELATIVE SourceFile refs', () => {

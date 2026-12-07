@@ -1520,12 +1520,72 @@ jobs:
             fi
           fi
 
+  # The API the RC desktop installs on first use (docs/module-publication-v2.md §7 S5):
+  # built from this source with the same steps as module-release's api-build, then
+  # served to the desktop jobs by .github/actions/rc-module-registry.
+  build_api_rc:
+    name: Build the RC API package
+    needs: metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Produce the API package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$GITHUB_WORKSPACE/.test-data"
+          root="$GITHUB_WORKSPACE/.test-data/api-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-linux-x64"
+          echo "API_PRODUCT_ROOT=$root" >> "$GITHUB_ENV"
+          python3 scripts/api-module-producer.py --target linux-x64 --out "$root" \
+            --workspace-recipe api-ui-root-minimal-v2 \
+            --notice-supplement packages/xpod-api/notice-supplements
+      - run: bun install --frozen-lockfile
+      - name: Stamp, check and convert to the install-time dependency form
+        run: |
+          set -euo pipefail
+          mkdir -p dist/rc-modules .test-data/api-release
+          staged=".test-data/api-release/api-staged.tgz"
+          bun scripts/module-release/stamp-repository.ts "$API_PRODUCT_ROOT/product.tgz" "$staged" --directory packages/xpod-api
+          bun scripts/module-release/check-package.ts "$staged" --module api --target linux-x64 --out reports/package
+          bun scripts/module-release/dependency-form.ts "$staged" dist/rc-modules/api.tgz --directory packages/xpod-api
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rc-modules-${{ github.sha }}-${{ github.run_id }}
+          path: dist/rc-modules/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() && env.API_PRODUCT_ROOT != '' }}
+        with:
+          name: rc-api-producer-diagnostics-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.API_PRODUCT_ROOT }}/producer.receipt.json
+            ${{ env.API_PRODUCT_ROOT }}/evidence/*.raw.log
+            reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
   build_desktop_rc:
     name: Build macOS RC desktop
     # Building, unit-testing and self-update-testing the desktop never touches
     # the deployed RC, so it runs in parallel with the deployment. Only the
     # permission acceptance in accept_desktop_rc needs the live RC.
-    needs: [metadata, build_qlever_macos_runtime]
+    needs: [metadata, build_qlever_macos_runtime, build_api_rc]
     runs-on: macos-15
     environment: rc
     permissions:
@@ -1576,26 +1636,8 @@ jobs:
             --source-sha "$SOURCE_SHA" \
             --archive-dir "${RUNNER_TEMP}/package-consumer-archive/workspace" \
             --evidence "${RUNNER_TEMP}/workspace-consumer-evidence.json"
-      # Produce the API capability EXACTLY ONCE, on CLEAN source, BEFORE any
-      # version stamp. The canonical pipeline runs all native originals, notices,
-      # stage and pack; stage-runtime later CONSUMES the verified tree at
-      # .test-data/api-capability-<actual source SHA> instead of rebuilding dirty
-      # source. GH_TOKEN is read-only and grants the official native input; it is
-      # never printed. This is not a second pipeline and adds no job or lane.
-      - name: Produce the API capability from clean source (before any version stamp)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # Publish the canonical owned path so a failure can retain the producer's
-          # own receipt/evidence without guessing the directory later.
-          XPOD_API_CAPABILITY_ROOT="$PWD/.test-data/api-capability-$(git rev-parse HEAD)"
-          echo "XPOD_API_CAPABILITY_ROOT=$XPOD_API_CAPABILITY_ROOT" >> "$GITHUB_ENV"
-          bun -e 'import { prepareApiCapability } from "./desktop/scripts/api-capability-producer.ts"; prepareApiCapability({ repoRoot: process.cwd() });'
-          test -d "$XPOD_API_CAPABILITY_ROOT"
-
-      # Restore root declarations after filtered API production, before stamping
-      # or compiling the root package. The finalized API receipt/archive is retained.
+      # Restore the normal full-frozen root tree before stamping or compiling the
+      # root package.
       - name: Restore the normal full-frozen root dependency tree
         run: bun scripts/restore-root-dependencies.ts "$PWD"
       # Bun skips Electron's postinstall during the canonical root install, and the
@@ -1604,21 +1646,6 @@ jobs:
       - name: Bootstrap the Electron vendor binary
         run: node node_modules/electron/install.js
 
-
-      # Failure evidence only: the producer already writes its own receipt and
-      # evidence/ before exiting, so retain those narrow members (never a
-      # workspace/source/env dump). Diagnostic artifact, not qualification.
-      - name: Upload failed API preparation diagnostics separately
-        if: failure() && env.XPOD_API_CAPABILITY_ROOT != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: api-capability-diagnostics-candidate-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.XPOD_API_CAPABILITY_ROOT }}/producer.receipt.json
-            ${{ env.XPOD_API_CAPABILITY_ROOT }}/evidence/
-            ${{ env.XPOD_API_CAPABILITY_ROOT }}/originals/prepare-inputs.receipt.safe.json
-          if-no-files-found: warn
-          retention-days: 30
 
       - name: Apply and verify the candidate version
         run: |
@@ -1774,6 +1801,10 @@ jobs:
           echo "XPOD_OLD_DESKTOP_TAG=$old_tag" >> "$GITHUB_ENV"
           printf 'baseline tag: %s\nbaseline app: %s\n' "$old_tag" "$old_app"
 
+      # The candidate desktop installs the API on first use; serve it this run's own.
+      - uses: ./.github/actions/rc-module-registry
+        with:
+          artifact: rc-modules-${{ github.sha }}-${{ github.run_id }}
       # The doc-mandated desktop gate: launch the released build, let it detect,
       # download, checksum-verify, swap the bundle and relaunch as this exact
       # candidate, then bind the run to the source SHA and both archives.
@@ -1827,7 +1858,7 @@ jobs:
 
   accept_desktop_rc:
     name: Accept macOS RC desktop against the deployed RC
-    needs: [metadata, build_desktop_rc, deploy_and_accept]
+    needs: [metadata, build_desktop_rc, deploy_and_accept, build_api_rc]
     runs-on: macos-15
     environment: rc
     permissions:
@@ -1863,6 +1894,9 @@ jobs:
         with:
           name: xpod-desktop-macos-${{ needs.metadata.outputs.candidate }}
           path: desktop/release
+      - uses: ./.github/actions/rc-module-registry
+        with:
+          artifact: rc-modules-${{ github.sha }}-${{ github.run_id }}
       - name: Accept actual packaged desktop permissions and operations
         run: |
           set -euo pipefail

@@ -461,6 +461,24 @@ export class ModuleStore {
   }
 
   /**
+   * The exact registry version a packaged seed pins for a capability it does not carry
+   * (`<seed>/pins.json`, `{ "modules": { "<id>": "<version>" } }`). A packaged runtime
+   * never resolves `latest`: a module is either in the seed or pinned to one version.
+   */
+  private async seedPin(id: ModuleId): Promise<string | undefined> {
+    if (!this.seed) return undefined;
+    let source: string;
+    try { source = await readFile(path.join(this.seed, 'pins.json'), 'utf8'); }
+    catch (cause) { if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw cause; }
+    const pins = (JSON.parse(source) as { modules?: Record<string, unknown> }).modules;
+    const version = pins?.[id];
+    if (version === undefined) return undefined;
+    if (typeof version !== 'string' || !VERSION.test(version)) throw error('module_seed_invalid', 'Packaged seed pins an invalid module version.');
+    if (await this.seedSource(id)) throw error('module_seed_ambiguous', 'Packaged seed both carries and pins a capability.');
+    return version;
+  }
+
+  /**
    * Import ONE packaged capability while its real lifecycle lock is ALREADY held.
    *
    * Returns the verified manifest together with the row. That manifest is valid
@@ -614,13 +632,22 @@ export class ModuleStore {
       for (const definition of requested) {
         rows.set(definition.id, await this.current(definition.id) ?? await this.install(definition.id));
       }
+    } else {
+      // A packaged runtime installs only what its seed pins, at that exact version,
+      // through the same registry flow (docs/module-publication-v2.md §7 S5).
+      for (const definition of requested) {
+        const version = await this.seedPin(definition.id);
+        if (!version) continue;
+        const current = await this.current(definition.id);
+        rows.set(definition.id, current?.version === version ? current : await this.install(definition.id, version));
+      }
     }
     const admitted = new Map<ModuleId, AdmittedModule>();
     const acquire = async (index: number): Promise<T> => {
       if (index === ordered.length) return action(requested.map(row => admitted.get(row.id)!));
       const id = ordered[index]!.id;
       return this.withLock(id, async () => {
-        if (this.offline) {
+        if (this.offline && !rows.has(id)) {
           const result = await this.seedAdmitLocked(id);
           if (!result) throw error('module_not_staged', `Module ${id} is not staged for this offline runtime.`);
           admitted.set(id, this.admittedView(result.row, result.manifest));

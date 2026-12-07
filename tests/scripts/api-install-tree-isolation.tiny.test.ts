@@ -124,11 +124,8 @@ describe('exact-identity enforcement is unchanged by the isolation',()=>{
 describe('cold-build diagnostic restores root deps then bootstraps Electron',()=>{
   const doc=parseYaml(readFileSync(path.join(import.meta.dir,'../../.github/workflows/ci.yml'),'utf8')) as any;
   const steps=doc.jobs['desktop-launch-diagnostic'].steps as any[];
-  it('runs the canonical API producer exactly once before the version stamp',()=>{
-    const api=steps.filter(step=>String(step.run??'').includes('prepareApiCapability'));
-    expect(api).toHaveLength(1);
-    const stampAt=steps.findIndex(step=>String(step.run??'').includes('applyRootVersion'));
-    expect(stampAt).toBeGreaterThan(steps.indexOf(api[0]!));
+  it('no longer builds an API seed: the desktop installs its pinned API on first use',()=>{
+    expect(steps.filter(step=>String(step.run??'').includes('prepareApiCapability'))).toHaveLength(0);
   });
   it('initializes Electron exactly once, after the root dependency restore',()=>{
     const bootstraps=steps.filter(step=>String(step.run??'').includes('node node_modules/electron/install.js'));
