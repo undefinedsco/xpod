@@ -5,11 +5,6 @@ on:
     branches: ['staging']
   workflow_dispatch:
     inputs:
-      service_source_diagnostics:
-        description: 'Run full service-image source/legal diagnostics; not release qualification'
-        type: boolean
-        required: false
-        default: false
       task_diagnostic_only:
         description: 'Diagnose Task against the fixed rc230 runtime; never produces release acceptance'
         type: boolean
@@ -368,97 +363,6 @@ jobs:
           path: ${{ runner.temp }}/service-image-originals
           include-hidden-files: true
           if-no-files-found: error
-
-      # APPROVED SCOPE SPLIT. The whole-image file-by-file SOURCE/LEGAL/ABI
-      # inference is an INDEPENDENT OPTIONAL DIAGNOSTIC: it has its own step id,
-      # its own fixed-basename output directory (the producer requires the
-      # basename `service-image-originals`), its own artifact name, and
-      # continue-on-error. It reuses the immutable binding arguments with its
-      # own output root and operation deadline. Its evidence is comparable;
-      # failure is recorded and can never alter the canonical master, the
-      # mandatory artifact, or deploy_and_accept.
-      - name: Capture whole-image ABI inference (diagnostic)
-        id: service_abi_diagnostic
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.service_source_diagnostics == true }}
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          diagnostic_root="${{ runner.temp }}/service-abi-diagnostic"
-          mkdir -m 700 -p "$diagnostic_root"
-          capture_args=()
-          while IFS= read -r -d '' arg; do capture_args+=("$arg"); done < "${{ runner.temp }}/service-image-originals.mandatory.argv"
-          # Output ownership and the 120s budget belong to this invocation.
-          RUNNER_TEMP="$diagnostic_root" python3 -I -S -B qlever/scripts/sdk-service-image-originals.py \
-            --out "$diagnostic_root/service-image-originals" \
-            "${capture_args[@]}" --capture-service-abi-originals \
-            --deadline "$(( $(date +%s) + 120 ))"
-
-      - name: Upload whole-image ABI diagnostic originals
-        id: service_abi_diagnostic_upload
-        if: ${{ always() && steps.service_abi_diagnostic.outcome != 'skipped' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: candidate-service-abi-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/service-abi-diagnostic/service-image-originals
-          include-hidden-files: true
-          if-no-files-found: warn
-
-
-  observe_service_sdk_source:
-    name: Full service-image audit (diagnostic)
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.service_source_diagnostics == true }}
-    continue-on-error: true
-    needs: [metadata, build_image, publish_qlever_local_runtime, publish_qlever_runtime_sdk]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: read
-      packages: read
-    steps:
-      - name: Check out the exact candidate source
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.metadata.outputs.sourceSha }}
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.2
-      - name: Verify pristine candidate checkout before installation
-        env:
-          SOURCE_SHA: ${{ needs.metadata.outputs.sourceSha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
-          [[ -z "$(git status --porcelain --untracked-files=all)" ]]
-      - name: Install source observer dependencies
-        run: bun install --frozen-lockfile
-      - name: Observe service SDK source originals
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SOURCE_SHA: ${{ needs.metadata.outputs.sourceSha }}
-          PRODUCER_ATTEMPT: ${{ needs.build_image.outputs.producer_attempt }}
-          SERVICE_ARTIFACT_ID: ${{ needs.build_image.outputs.service_artifact_id }}
-          SERVICE_ARTIFACT_DIGEST: ${{ needs.build_image.outputs.service_artifact_digest }}
-          SERVICE_MASTER_BYTES: ${{ needs.build_image.outputs.service_master_bytes }}
-          SERVICE_MASTER_SHA256: ${{ needs.build_image.outputs.service_master_sha256 }}
-        run: |
-          set -euo pipefail
-          bun scripts/check-candidate-service-sdk-source.ts \
-            --source-sha "$SOURCE_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$PRODUCER_ATTEMPT" \
-            --service-artifact-id "$SERVICE_ARTIFACT_ID" --service-artifact-digest "$SERVICE_ARTIFACT_DIGEST" \
-            --service-master-bytes "$SERVICE_MASTER_BYTES" --service-master-sha256 "$SERVICE_MASTER_SHA256" \
-            --checkout "$GITHUB_WORKSPACE" --output "$RUNNER_TEMP/service-sdk-source-observation"
-      - name: Upload service SDK source observation
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: candidate-service-sdk-source-observation-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/service-sdk-source-observation/service-source-observation.json
-          if-no-files-found: warn
 
   private17_admission:
     # Dispatch the private exact-pair joint admission for this candidate's own

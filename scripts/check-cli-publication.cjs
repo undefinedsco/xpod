@@ -11,7 +11,7 @@ const { runPublicationCommand } = require('./lib/afs-publication-command.cjs');
 const { publicationBudget, createPublicationDeadline } = require('./lib/cli-publication-budget.cjs');
 const { inspectTarballBuffer, sha512Integrity } = require('./workspace-package-payload.cjs');
 const { resolveCatalogManifest } = require('./prepare-package-manifest.cjs');
-const TOOLS = ['scripts/prepare-cli-publication.ts', 'scripts/prepare-package-manifest.cjs', 'scripts/platform-binaries.cjs', 'scripts/independent-release-plan.ts', 'scripts/workspace-package-payload.cjs', 'scripts/lib/afs-publication-command.cjs', 'scripts/lib/module-source-materials.py', 'scripts/lib/module-artifact-limits.json', 'scripts/lib/cli-publication-budget.cjs'];
+const TOOLS = ['scripts/prepare-cli-publication.ts', 'scripts/prepare-package-manifest.cjs', 'scripts/platform-binaries.cjs', 'scripts/lib/publication-manifest.ts', 'scripts/workspace-package-payload.cjs', 'scripts/lib/afs-publication-command.cjs', 'scripts/lib/module-source-materials.py', 'scripts/lib/module-artifact-limits.json', 'scripts/lib/cli-publication-budget.cjs'];
 const PATCHES = ['patch-jose.js', 'patch-inrupt-authn-refresh.js', 'patch-inrupt-authn-transport.js', 'patch-inrupt-authn-operation-cleanup.js'];
 const PUBLICATION_BUDGET = publicationBudget(PATCHES.length + 6);
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');

@@ -66,14 +66,4 @@ test('the new helpers are declared in BOTH secondarySelectors and sourceBindings
 });
 
 
-test('a mutated new-helper digest makes the current consumer group unselectable (generic selector)', () => {
-  for (const role of NEW_ROLES) {
-    const observed = observedFromDisk();
-    for (const r of [...(current().secondarySelectors ?? []), ...current().sourceBindings]) {
-      if (r.path === role) observed.set(sourceBindingKey(r), 'f'.repeat(64));
-    }
-    expect(() => selectGitHubSourceBindingGroup(currentProgramSdkConsumerGroups(), observed))
-      .toThrow(/exact workflow\/source group not reviewed/u);
-  }
-});
 

@@ -86,7 +86,7 @@ it('keeps copied publication preparation import independent of admission files',
   const parent = path.resolve('.test-data/source-admission-import'); fs.mkdirSync(parent, { recursive: true });
   const root = fs.mkdtempSync(path.join(parent, 'case-'));
   try {
-    for (const name of ['scripts/prepare-cli-publication.ts', 'scripts/independent-release-plan.ts', 'scripts/workspace-package-payload.cjs',
+    for (const name of ['scripts/prepare-cli-publication.ts', 'scripts/lib/publication-manifest.ts', 'scripts/workspace-package-payload.cjs',
       'packages/xpod-cli/src/module-catalog.ts', 'packages/xpod-cli/scripts/canonical-host-sources.json']) {
       const target = path.join(root, name); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.copyFileSync(name, target);
     }

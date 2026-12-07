@@ -5,7 +5,7 @@ import type { BigIntStats } from 'node:fs';
 import path from 'node:path';
 import {isDeepStrictEqual as equal} from 'node:util';
 import limits from './module-artifact-limits.json';
-import {exactVersion} from '../independent-release-plan';
+import {exactVersion} from './publication-manifest';
 import {satisfies} from 'semver';
 import {createHash} from 'node:crypto';
 const identityFailurePrefix='API scoped dependencies: actual installed package differs from exact lock identity: ';

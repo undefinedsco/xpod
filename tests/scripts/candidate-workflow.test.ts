@@ -313,9 +313,7 @@ esac
       'publish_qlever_local_runtime',
     ]);
     for (const [ jobName, job ] of Object.entries(workflow.jobs)) {
-      if (jobName === 'observe_service_sdk_source') {
-        expect((job as any).permissions, jobName).toEqual({ contents: 'read', actions: 'read', packages: 'read' });
-      } else if (jobName === 'task_runtime_diagnostic' || jobName === 'runtime_mode_matrix') {
+      if (jobName === 'task_runtime_diagnostic' || jobName === 'runtime_mode_matrix') {
         expect((job as { permissions?: Record<string, string> }).permissions, jobName).toEqual({
           contents: 'read',
           packages: 'read',
@@ -529,7 +527,7 @@ esac
     expect([...ancestors('rc_prerequisites')]).not.toContain('legacy_root_compat');
     // SDK lookup/build and the image/observer chain cannot depend on the current
     // compatibility result; they may run while it is still in progress.
-    for (const name of ['publish_qlever_runtime_sdk', 'publish_qlever_local_runtime', 'build_image', 'observe_service_sdk_source']) {
+    for (const name of ['publish_qlever_runtime_sdk', 'publish_qlever_local_runtime', 'build_image']) {
       expect([...ancestors(name)], name).not.toContain('legacy_root_compat');
     }
     // Deployment no longer waits for the lanes (they qualify the npm package
@@ -726,7 +724,6 @@ esac
 
   it('builds exactly one GHCR image with immutable sha and candidate tags and exposes the canonical digest', async () => {
     const workflow = await loadWorkflow();
-    expect(workflow.jobs.observe_service_sdk_source.needs).toEqual(['metadata', 'build_image', 'publish_qlever_local_runtime', 'publish_qlever_runtime_sdk']);
     const build = workflow.jobs.build_image;
     const runText = jobRunText(workflow, 'build_image');
     const actionStep = build.steps.find((step: any) => step.uses === 'docker/build-push-action@v6');
@@ -748,13 +745,6 @@ esac
     expect(deploy.environment).toBe('rc');
     expect(deploy.needs).toEqual([ 'metadata', 'build_image', 'private17_admission' ]);
     expect(deploy.if).toBeUndefined();
-    const diagnosticObserver = workflow.jobs.observe_service_sdk_source;
-    expect(diagnosticObserver.name).toContain('diagnostic');
-    expect(diagnosticObserver.if).toContain('inputs.service_source_diagnostics == true');
-    expect(diagnosticObserver['continue-on-error']).toBe(true);
-    // The optional observer reports real pending state instead of asserting a
-    // whole-service qualification the split intentionally no longer produces.
-    expect(jobRunText(workflow, 'observe_service_sdk_source')).not.toContain('--require-qualification');
     expect(deploy.env.KUBE_CONFIG_DATA).toBe('${{ secrets.KUBE_CONFIG_DATA }}');
     expect(deploy.env.APP_ENV_FILE).toBe('${{ secrets.APP_ENV_FILE }}');
     expect(deploy.env.SEALOS_NAMESPACE).toBe('${{ vars.SEALOS_NAMESPACE }}');
@@ -1384,11 +1374,10 @@ esac
         if (step?.['continue-on-error'] === true) toleratedSteps.push(name + ':' + String(step.id));
       }
     }
-    expect(toleratedJobs).toEqual(['observe_service_sdk_source']);
-    expect(toleratedSteps.sort()).toEqual([
-      'build_image:service_abi_diagnostic',
-      'build_image:service_abi_diagnostic_upload',
-    ]);
+    // No RC job or step may fail silently (the optional service-image audit was
+    // retired with the source-registration admission, docs/retire-source-registration.md).
+    expect(toleratedJobs).toEqual([]);
+    expect(toleratedSteps).toEqual([]);
     expect(text).not.toMatch(/:latest\b|value=latest/);
     expect(text).not.toContain('deploy/sealos/cloud');
     expect(text).not.toContain('environment: production');
@@ -1697,113 +1686,6 @@ describe('source-bound private17 Release mutation guard', () => {
 describe('service-image audit scope change', () => {
   const require = createRequire(import.meta.url);
 
-  it('keeps the opt-in full-image audit out of both RC joins and validates its safe disclosure', async () => {
-    const workflow = await loadWorkflow();
-    const observer = workflow.jobs.observe_service_sdk_source;
-    const input = workflow.on.workflow_dispatch.inputs.service_source_diagnostics;
-
-    expect(input).toEqual({
-      description: 'Run full service-image source/legal diagnostics; not release qualification',
-      type: 'boolean',
-      required: false,
-      default: false,
-    });
-    // B2: the optional observer consumes the mandatory canonical master, which
-    // by design has no whole-image ABI inference. It must therefore report the
-    // real pending/unverified state (the CLI's diagnostic branch) instead of
-    // demanding a qualification the split no longer produces.
-    expect(jobRunText(workflow, 'observe_service_sdk_source')).not.toContain('--require-qualification');
-    expect(observer.name).toBe('Full service-image audit (diagnostic)');
-    expect(observer.if).toBe("${{ github.event_name == 'workflow_dispatch' && inputs.service_source_diagnostics == true }}");
-    expect(observer['continue-on-error']).toBe(true);
-    expect(jobRunText(workflow, 'observe_service_sdk_source')).not.toContain('--require-qualification');
-    const observerUpload = observer.steps.find((step: any) => step.uses === 'actions/upload-artifact@v4');
-    expect(observerUpload.with['if-no-files-found']).toBe('warn');
-
-    // Exactly these two source-dependency edges are removed: no job may need
-    // the diagnostic observer, while the actual RC deployment and finalization
-    // keep their existing compatibility/product joins.
-    for (const [ name, job ] of Object.entries(workflow.jobs)) {
-      expect([(job as any).needs ?? []].flat(), name).not.toContain('observe_service_sdk_source');
-    }
-    expect(workflow.jobs.deploy_and_accept.needs).toEqual(['metadata', 'build_image', 'private17_admission']);
-    expect(workflow.jobs.finalize_acceptance.needs).toEqual([
-      'metadata',
-      'build_image',
-      'deploy_and_accept',
-      'build_qlever_macos_runtime',
-      'build_desktop_rc',
-      'legacy_root_compat',
-      'runtime_mode_matrix',
-    ]);
-
-    const { rootCompatLanes } = require('../../scripts/release-gate-evidence.cjs');
-    expect(rootCompatLanes()).toHaveLength(6);
-    expect(workflow.jobs.legacy_root_compat.uses).toBe('./.github/workflows/legacy-root-compat.yml');
-    expect(workflow.jobs.deploy_and_accept.needs).not.toContain('legacy_root_compat');
-    expect(workflow.jobs.finalize_acceptance.needs).toContain('legacy_root_compat');
-    const releaseText = readFileSync(path.join(repoRoot, '.github/workflows/release.yml'), 'utf8');
-    const requiredChecks = [...releaseText.matchAll(/--required-check\s+(\S+)/g)].map((match) => match[1]);
-    // The desktop is promoted from its own desktop-acceptance evidence, not this list.
-    expect(requiredChecks).toHaveLength(28);
-    expect(requiredChecks).not.toContain('desktop');
-    expect(requiredChecks).toEqual(expect.arrayContaining([
-      'legacy-root-compat', 'runtime-mode-matrix', 'chat', 'rc-builtin-models-chat', 'native-private17',
-    ]));
-
-    const steps = workflow.jobs.finalize_acceptance.steps;
-    const disclose = steps.find((step: any) => step.name === 'Disclose service-image audit scope');
-    expect(disclose.env).toEqual({
-      SCOPE_SOURCE_SHA: '${{ needs.metadata.outputs.sourceSha }}',
-      SCOPE_IMAGE: 'ghcr.io/undefinedsco/xpod@${{ needs.build_image.outputs.digest }}',
-    });
-    expect(disclose.run).toContain('wholeServiceSourceQualificationClaimed');
-    expect(disclose.run).toContain('wholeServiceAbiQualificationClaimed');
-    expect(disclose.run).toContain('wholeServiceLegalQualificationClaimed');
-    expect(disclose.run).not.toMatch(/wholeServiceSourceVerified"\s*:\s*true/);
-    const scopeUpload = steps.find((step: any) => step.with?.name === 'service-image-audit-scope-${{ github.sha }}');
-    expect(scopeUpload.with.path).toBe('${{ runner.temp }}/service-image-audit-scope.json');
-    expect(scopeUpload.with['if-no-files-found']).toBe('error');
-    expect(JSON.stringify(workflow.jobs.finalize_acceptance)).not.toContain("'service-image-audit-scope': 'passed'");
-
-    // Execute the exact disclosure step locally with fixed safe inputs. This
-    // proves the step syntax and the false full-audit-claim fields without any
-    // real deployment or product-pass fabrication.
-    const base = path.join(repoRoot, '.test-data');
-    mkdirSync(base, { recursive: true });
-    const directory = mkdtempSync(path.join(base, 'service-audit-scope-'));
-    try {
-      const summary = path.join(directory, 'summary.md');
-      writeFileSync(summary, '');
-      const sourceSha = 'a'.repeat(40);
-      const image = `ghcr.io/undefinedsco/xpod@sha256:${'b'.repeat(64)}`;
-      execFileSync('bash', [ '-euo', 'pipefail', '-c', disclose.run ], {
-        encoding: 'utf8',
-        env: { ...process.env, RUNNER_TEMP: directory, GITHUB_STEP_SUMMARY: summary,
-          GITHUB_RUN_ID: '424242', GITHUB_RUN_ATTEMPT: '2', SCOPE_SOURCE_SHA: sourceSha, SCOPE_IMAGE: image },
-      });
-      const scope = JSON.parse(readFileSync(path.join(directory, 'service-image-audit-scope.json'), 'utf8'));
-      expect(scope).toEqual({
-        schemaVersion: 1,
-        kind: 'service-image-audit-scope',
-        sourceSha,
-        image,
-        runId: '424242',
-        runAttempt: '2',
-        fullServiceAuditRole: 'opt-in-diagnostic',
-        wholeServiceSourceQualificationClaimed: false,
-        wholeServiceAbiQualificationClaimed: false,
-        wholeServiceLegalQualificationClaimed: false,
-      });
-      expect(JSON.stringify(scope)).not.toMatch(/token|secret|password|api[-_]?key/i);
-      expect(readFileSync(summary, 'utf8')).toContain('not claimed as release qualification');
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-});
-
-describe('public Release transport contract', () => {
   it('keeps build and qualification needs, read-only identity and no private fixture acquisition', async () => {
     const workflow = await loadWorkflow(); const job = workflow.jobs.deploy_and_accept;
     const gate = job.steps.find((entry: any) => entry.name === 'Require independent exact-pair Private17 admission before RC mutation');
