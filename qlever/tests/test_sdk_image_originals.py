@@ -81,7 +81,6 @@ class ImageOriginalsTest(unittest.TestCase):
             (repo/'scripts/lib').mkdir(parents=True);limits=b'{"sourceMaterialBytes":4294967296}\n'
             (repo/'scripts/lib/module-artifact-limits.json').write_bytes(limits)
             (repo/'scripts/lib').mkdir(parents=True,exist_ok=True)
-            (repo/'scripts/lib/independent-admission').mkdir(parents=True,exist_ok=True)
             gates=b'{"gates":1}\n'
             (repo/'qlever/normal-sdk-gates.json').write_bytes(gates)
             (repo/'scripts/unrelated-secret.txt').write_text('excluded')
