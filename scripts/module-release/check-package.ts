@@ -156,9 +156,12 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
       for (const file of files) {
         const bytes = readFileSync(path.join(root, file));
         if (!isNative(bytes)) continue;
-        const ok = nativeServesTarget(bytes, target);
+        // A cross-platform package keeps each platform's own natives under platforms/<platform>-<arch>/.
+        const platformDirectory = file.match(/^platforms\/((?:darwin|linux)-(?:arm64|x64))\//u)?.[1];
+        const servedTarget = platformDirectory ?? target;
+        const ok = nativeServesTarget(bytes, servedTarget);
         natives.push({ path: file, ok });
-        if (!ok) failures.push(`native file cannot load on ${target}: ${file}`);
+        if (!ok) failures.push(`native file cannot load on ${servedTarget}: ${file}`);
       }
     }
 

@@ -209,8 +209,8 @@ test('only the installer\'s recorded bin links are accepted among dependencies',
 test('only a cross-platform module may declare the any platform', async () => {
   const shared = await fixture({ id: 'api', manifestPlatform: 'any' });
   expect((await shared.store.install('api')).package).toBe('@undefineds.co/xpod-api');
-  const hostOnly = await fixture({ manifestPlatform: 'any' });
-  expect((await hostOnly.store.install('afs').then(() => undefined, error => error))?.code).toBe('module_contract_invalid');
+  const hostOnly = await fixture({ id: 'claude-acp', manifestPlatform: 'any' });
+  expect((await hostOnly.store.install('claude-acp').then(() => undefined, error => error))?.code).toBe('module_contract_invalid');
 });
 test('archive integrity failure leaves no selection or partial install', async () => {
   const f = await fixture(); f.corrupt();
