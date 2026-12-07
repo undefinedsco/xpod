@@ -16,7 +16,24 @@ import { createModuleInstallDiagnostics, type ModuleInstallDiagnosticObserver,
 import { checkInventoryFiles } from './module-inventory-workers';
 import { withModuleOwnedLock } from './module-owned-lock';
 
-const REGISTRY = 'https://registry.npmjs.org';
+const DEFAULT_REGISTRY = 'https://registry.npmjs.org';
+
+/**
+ * The registry modules come from: npm's own `registry` setting (which Bun also reads
+ * for the dependency install), else npmjs. A mirror or a release-candidate registry
+ * therefore needs no Xpod setting. Plain http is accepted only on loopback.
+ */
+export function moduleRegistry(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.NPM_CONFIG_REGISTRY || env.npm_config_registry;
+  if (!configured) return DEFAULT_REGISTRY;
+  let url: URL;
+  try { url = new URL(configured); } catch { throw error('module_registry_invalid', 'The npm registry setting is not a URL.'); }
+  const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  if (!(url.protocol === 'https:' || (url.protocol === 'http:' && loopback)) || url.username || url.password || url.search || url.hash) {
+    throw error('module_registry_invalid', 'The npm registry must be https (http only on loopback) without credentials.');
+  }
+  return url.href.replace(/\/+$/, '');
+}
 /** Prefix for a seed import identity: the packaged package.json digest. */
 const SEED_INTEGRITY_PREFIX = 'seed-package-sha256-';
 /** Fixed global file-copy fanout for seed staging. Not user-configurable. */
@@ -132,6 +149,8 @@ export interface InstalledModule {
 }
 export interface StoreOptions {
   root?: string; platform?: string; arch?: string; fetch?: typeof fetch;
+  /** Registry base URL; defaults to `moduleRegistry()`. */
+  registry?: string;
   /** Read-only seed of packaged module artifacts shipped beside the runtime. */
   seed?: string;
   /** Packaged runtime: capabilities must already be present in `root`. */
@@ -149,6 +168,7 @@ export class ModuleStore {
   private readonly platform: string;
   private readonly arch: string;
   private readonly request: typeof fetch;
+  private readonly registry: string;
   /** Read-only packaged seed; import source only, never written to. */
   private readonly seed?: string;
   /** Offline runtime: never fall back to a registry download. */
@@ -162,6 +182,7 @@ export class ModuleStore {
     this.platform = options.platform ?? process.platform;
     this.arch = options.arch ?? process.arch;
     this.request = options.fetch ?? fetch;
+    this.registry = options.registry ?? moduleRegistry();
   }
   private definition(id: string) {
     const row = moduleDefinition(id);
@@ -314,13 +335,13 @@ export class ModuleStore {
     diagnostics: ModuleInstallDiagnostics): Promise<InstalledModule> {
     const packageName = modulePackageName(definition.id, this.platform, this.arch)!;
     const metadata = await diagnostics.run('metadata', async () => {
-      const response = await this.request(`${REGISTRY}/${encodeURIComponent(packageName)}/${version}`, { signal: AbortSignal.timeout(30_000), redirect: 'error' });
+      const response = await this.request(`${this.registry}/${encodeURIComponent(packageName)}/${version}`, { signal: AbortSignal.timeout(30_000), redirect: 'error' });
       if (!response.ok) throw error('module_unavailable', `Module ${definition.id} is unavailable (${response.status}).`);
       const metadata = await response.json() as { name: string; version: string; dist: { integrity: string; tarball: string } };
       if (metadata.name !== packageName || !VERSION.test(metadata.version) || (version !== 'latest' && metadata.version !== version)
         || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(metadata.dist?.integrity || '')) throw error('module_metadata_invalid', 'Module registry identity or integrity is invalid.');
       const url = new URL(metadata.dist.tarball);
-      if (url.origin !== REGISTRY || url.username || url.password) throw error('module_origin_invalid', 'Module download must come from the npm registry.');
+      if (url.origin !== new URL(this.registry).origin || url.username || url.password) throw error('module_origin_invalid', 'Module download must come from the configured npm registry.');
       return metadata;
     });
     const url = new URL(metadata.dist.tarball);

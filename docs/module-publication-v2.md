@@ -73,7 +73,7 @@
 | S2 | 新发布工作流（构建 → 检查 → 验收 → `--provenance` 发布到 `next` → 回读验收 → 提升），先用 CLI/client 跑通 | S1 |
 | S3 | API 瘦身：剔除其他平台原生文件并移出源码归档；[#254](https://github.com/undefinedsco/xpod/pull/254) 移除 API 包内的 Claude Code ACP 和 Codex ACP，未安装时给出明确提示，调用方可显式指定 `argv` | ACP 按需安装由独立执行器主线交付 |
 | S4 | API、CSS、AFS 接入新工作流，四平台首发到 `next`，验收后提升。API 已接入；[移出 ACP 前的基线](https://github.com/undefinedsco/xpod/actions/runs/46278016883) 为 darwin-arm64 398.8、darwin-x64 406.4、linux-arm64 413.7、linux-x64 422.7 MiB。PR #254 的合入提交 `0fde7c400` 在四个平台通过 `api/check`。解包大小依次为 darwin-arm64 260.20、darwin-x64 260.17、linux-arm64 260.05、linux-x64 260.00 MiB，均低于 360 MiB。 [原始报告](https://github.com/undefinedsco/xpod/actions/runs/46695743286)。Pi 私有预览已在四个目标检查 API 包并用同源 CLI 验证启动。[`staging` 的 API 发布运行](https://github.com/undefinedsco/xpod/actions/runs/46812562362) 中，四平台包检查和 Bun/Node 安装通过，解包为 darwin-arm64 259.90、darwin-x64 259.87、linux-arm64 259.75、linux-x64 259.70 MiB。npm 在首个 darwin-arm64 包返回 E503，注册表回读和提升待完成。补件纳入候选后的四平台 `api/check` 尚待实跑 | S2、S3 |
-| S5 | 桌面去掉 API 预置，改为首次使用时经 `ModuleStore` 下载；RC 与 stable 的桌面构建删去 API 构建步骤 | S4 |
+| S5 | 桌面去掉 API 预置，改为首次使用时经 `ModuleStore` 下载；RC 与 stable 的桌面构建删去 API 构建步骤。RC 验收方式（2026-12-07 用户决定，方案 A）：RC 按 `module-release` 的步骤构建本次源码的 API 包，用本机 registry 提供给桌面，其余依赖转发到上游，桌面验收测到的是候选的 API，不是已发布版本。前提：`ModuleStore` 遵从 npm 的 `registry` 设置（`NPM_CONFIG_REGISTRY` / `npm_config_registry`，Bun 安装依赖时也读它），不新增 Xpod 配置项；只接受 https，http 仅限本机回环地址，模块归档必须来自同一来源。国内用户指向镜像也因此可用 | S4 |
 | S6 | 删除旧独立发布工作流与只服务模块发布的准入代码 | S4 稳定运行后 |
 
 Pi Durable 不再单独发布：设备库随 API 发布（`docs/module-distribution.md`）。`module-release` 接受 `cli`、`api`、`css`、`afs`（见 §10.7 P9、P10）。
@@ -124,7 +124,7 @@ pi 的扩展包是普通 npm 包：只放自己的代码，依赖写在 `depende
 3. 安装完成后对 `node_modules` 生成本机清单（路径、大小、sha256），写入本机安装记录；之后每次启动按它校验，与包内文件同一套校验。
 4. 原子落盘到版本目录，再切换当前指针（与现在相同）。失败时暂存目录整体清理，不留半装状态。
 
-需要 Bun：桌面内置 Bun；CLI 在 Bun 下运行时用 `process.execPath`，否则找 PATH 上的 `bun`，都没有时报“安装该模块需要 Bun”并给出安装入口，不改用其他包管理器。registry 沿用 bun 自己的配置（`bunfig.toml`、`NPM_CONFIG_REGISTRY`），国内可指向镜像；Xpod 不新增配置项。
+需要 Bun：桌面内置 Bun；CLI 在 Bun 下运行时用 `process.execPath`，否则找 PATH 上的 `bun`，都没有时报“安装该模块需要 Bun”并给出安装入口，不改用其他包管理器。registry 沿用 npm/bun 的配置（`NPM_CONFIG_REGISTRY`），模块包本身与依赖都从这里取，国内可指向镜像；Xpod 不新增配置项。
 
 ### 10.4 发布前检查
 
