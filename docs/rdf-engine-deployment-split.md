@@ -31,6 +31,20 @@
 
 两端的 SPARQL 执行器不同，所以对外语义一致只能靠同一套语义一致性用例在两端都通过来保证。
 
+### 3.1 SPARQL 里的全文与向量检索
+
+FTS / VEC 索引是 Xpod 自己的（SQLite FTS5、sqlite-vec，或 PG 全文与向量），两种执行器都调用同一份索引：
+
+- QLever：Xpod 的补丁把 QLever 的文本检索接到 Xpod 索引（`XpodBackedTextSearch`），SPARQL 里写 `?x ql:contains-word "…"`；向量检索不走 SPARQL 语法，而是请求参数 `vectorQuery`（向量、度量、模型与返回变量）。两者经物理后端接口（`xpod_rdf_physical_backend.h` 的 `text_search`、`vector_search` 请求）调用宿主索引。
+- RDF-3X 内核：融合规划器已支持图模式、全文、向量的同一逻辑计划，但目前只能经结构化查询 `RdfQuery`（`textSearch`、`vectorSearch`）使用，SPARQL 入口 `RdfSparqlAdapter` 不认识检索写法。
+
+两端必须提供相同的 SPARQL 检索能力。RDF-3X 内核补齐方式是编译层改写，不另写规划器：
+
+- 全文：`RdfSparqlAdapter` 识别 Xpod 的 QLever 改造实际支持、且验收用例覆盖的检索谓词（`ql:contains-word` 及其相关项），改写为 `RdfQuery.textSearch`，绑定到对应变量，其余图模式照常编译。
+- 向量：接受同一个 `vectorQuery` 请求参数，映射到 `RdfQuery.vectorSearch`。
+- 范围由现有验收用例决定，不追求复刻 QLever 全部文本检索语法。
+- 产品代码目前不依赖 SPARQL 层的检索（任务取上下文、向量接口都走 `RdfQuery`），只有验收用例在用；这一项是为了两端对外能力一致，不阻塞产品功能。
+
 ## 4 现状与差距
 
 | # | 现状 | 差距 |
@@ -42,6 +56,7 @@
 | G5 | CSS 包带 QLever 原生运行时，按平台拆包，只有 darwin-arm64 有生产者 | CSS 改为跨平台单包；QLever 只进服务镜像 |
 | G6 | 桌面打包保留并核对 QLever 原件（`stage-runtime.ts`、`cssNativeMaterials`） | 删除 |
 | G7 | 服务镜像的 Local / Standalone 模式用 QLever + SQLite | 改用 RDF-3X 内核；镜像里的 QLever 只服务 Cloud（PG） |
+| G9 | `RdfSparqlAdapter` 不认识 QLever 的检索写法与 `vectorQuery` 参数，本地 SPARQL 做不了全文和向量检索 | 按 §3.1 补齐 |
 | G8 | W3C SPARQL 1.1 查询测试集只有下载脚本（`scripts/fetch-w3c-sparql-query-suite.sh`），没有执行器；性能基准 `benchmark:rdf-models:pg` 只覆盖 PG | 补执行器；基准扩展到 SQLite 并与 QLever 对比 |
 
 ## 5 改造步骤
@@ -50,7 +65,8 @@
 |---|---|---|
 | E1 | 测量（不改产品代码）：补 W3C SPARQL 1.1 查询测试集执行器，分别跑 RDF-3X + SQLite 与 QLever + PG，按用例记录通过 / 失败 / 明确拒绝；把 `benchmark:rdf-models` 扩展到 SQLite，与 QLever 对比同规模耗时 | 无 |
 | E2 | 按 E1 的失败与拒绝清单补齐 RDF-3X 内核，目标是完整 SPARQL 1.1 查询 | E1 |
-| E3 | 实现 G1 的 `SparqlEngine`，并纳入 CI 的语义一致性与检索一致性用例（SQLite） | E2 |
+| E2s | 按 §3.1 补齐 SPARQL 检索：`ql:contains-word` 等检索谓词改写为 `RdfQuery.textSearch`，`vectorQuery` 映射为 `RdfQuery.vectorSearch`。验收：`QleverSearchConformance` 中 SPARQL 层的全文与向量用例在 RDF-3X 内核上同样通过 | 无，可与 E1、E2 并行 |
+| E3 | 实现 G1 的 `SparqlEngine`，并纳入 CI 的语义一致性与检索一致性用例（SQLite） | E2、E2s |
 | E4 | 本地配置默认切到 E3；能力不足时明确报错（上位规范的 `rewrite_query`），不悄悄回退到别的执行器 | E3 |
 | E5 | CSS 改为跨平台单包：去掉 `css-native` / `css-build` 的原生件、`build-qlever-macos-runtime.yml`、桌面里的 QLever；模块目录给 CSS 标 `crossPlatform` | E4 |
 | E6 | Cloud 配置切到 QLever + PG；服务镜像的 Local / Standalone 切到 E3；RC 的服务验收与已安装镜像一致性相应调整 | 与 E3–E5 一起做 |
@@ -61,7 +77,7 @@ E2 的工作量由 E1 的通过率决定。
 
 - 正确性：W3C SPARQL 1.1 查询测试集。RDF-3X + SQLite 与 QLever + PG 的通过率都记录在本文；本地切换（E4）的前提是 RDF-3X 内核的失败与拒绝都已在 E2 处理或逐条说明理由。
 - 语义一致：现有语义一致性用例在 RDF-3X + SQLite、RDF-3X + PG、QLever + PG 三处都通过。
-- 检索：`runLocalSearchFusionAcceptance`、`runPublicSearchFusionAcceptance` 不变并继续通过。
+- 检索：`runLocalSearchFusionAcceptance`、`runPublicSearchFusionAcceptance` 不变并继续通过；`QleverSearchConformance` 的 SPARQL 层全文、向量用例在 QLever 与 RDF-3X 内核上都通过。两端相关度分数的算法可能不同：用例须写明哪些结果要求集合与顺序都相同、哪些只要求集合相同。
 - 性能：`benchmark:rdf-models` 在同一规模下，RDF-3X + SQLite 与 QLever 的耗时在同一数量级（2026-12-07 用户决定）；规模至少覆盖数万到数十万三元组，结果写入本文。第三方查询形态需要时再加 BSBM。
 - 发布：CSS 在四个平台经 `module-release` 安装并启动；桌面 RC 验收通过。
 
@@ -81,6 +97,7 @@ E2 的工作量由 E1 的通过率决定。
 - R1：RDF-3X 内核补齐完整 SPARQL 1.1 的工作量。由 E1 的 W3C 通过率量化；E4 之前仍未支持的形态明确报错，不静默回退。
 - R2：大 Pod 上本地查询变慢。由 §6 的性能对比量化。
 - R3：两端执行器在排序、数值类型等细节上不一致。靠共用一致性用例约束。
+- R5：两端检索打分方式不同，导致排序有差异。按 §6 在用例里分别约定"集合与顺序都相同"和"只要求集合相同"。
 - R4：服务切换到 QLever + PG 涉及镜像与 RC 验收调整，与本地改造分开推进。
 
 ## 9 待定
@@ -93,6 +110,7 @@ E2 的工作量由 E1 的通过率决定。
 |---|---|
 | 服务镜像的 Local / Standalone 用哪个执行器 | 按存储划分：SQLite 一律 RDF-3X 内核，PG 一律 QLever |
 | 本地遇到不支持的查询 | 目标是完整 SPARQL 1.1 查询；缺口由 E2 补齐，未补齐前明确报错 |
+| SPARQL 里的全文与向量检索 | 两端都提供；RDF-3X 内核以编译层改写补齐（§3.1、E2s），不另写规划器 |
 | 性能门槛 | RDF-3X + SQLite 与 QLever 同一数量级 |
 | Cloud 切到 QLever + PG 的时机 | 与本地改造一起做 |
 | 本地是否保留可选的 QLever 模块 | 不提供 |
