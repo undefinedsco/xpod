@@ -91,11 +91,9 @@ test('real verifyCustody binds the producer coordinate, not the caller context',
 
     const SOURCE = 'a'.repeat(40), HEAD = 'b'.repeat(40), SHA = 'c'.repeat(64);
     const make = (dir, producerAttempt, consumerAttempt) => {
-      fs.mkdirSync(path.join(dir, 'custody'), { recursive: true });
-      const input = { sourceSha: SOURCE, runId: 40637818669, runAttempt: producerAttempt,
-        runHeadSha: HEAD, artifactId: 47, artifactSha256: SHA };
-      const request = { input, producerAttempt, consumerAttempt,
-        custodyReceipt: { path: 'receipt.json', bytes: 1, sha256: SHA },
+      fs.mkdirSync(dir, { recursive: true });
+      const input = { sourceSha: SOURCE, runHeadSha: HEAD, runId: 40637818669, runAttempt: producerAttempt, indexSha256: SHA };
+      const request = { kind: 'legacy-root-same-run-supply', input, producerAttempt, consumerAttempt,
         index: { path: 'supply-index.original.json', bytes: 1, sha256: SHA } };
       fs.writeFileSync(path.join(dir, 'request.original.json'), JSON.stringify(request));
       return request;
@@ -107,11 +105,11 @@ test('real verifyCustody binds the producer coordinate, not the caller context',
     const dir = path.join(root, 'split');
     const request = make(dir, 1, 2);
     const context = { sourceSha: SOURCE, runId: 40637818669, runAttempt: 2 };
-    // It still fails later (no real custody receipt bytes on disk), but never with
-    // the old coordinate mismatch message.
+    // It still fails later (no originals on disk), but never with the old
+    // coordinate mismatch message.
     let error;
     try { normal.verifyCustody(dir, context, root); } catch (caught) { error = caught; }
-    assert.ok(error, 'verifyCustody must fail without real custody originals');
+    assert.ok(error, 'verifyCustody must fail without real originals');
     assert.doesNotMatch(String(error.message), /1 !== 2|expected 1 to equal 2/,
       'R2 defect: consumer context must not be compared to the producer coordinate');
 
@@ -270,13 +268,11 @@ function fixture(operation) {
 }
 test('portable original verifier preserves native receipt coordinates and rejects wrong-source/missing/hash/unclosed inputs', () => fixture(root => {
   // The complete original fixture (root files, three real tgz members, index,
-  // commands, source and tool refs, real ZIP, custody metadata/receipt/request) is
-  // built by the shared helper. Defaults keep producer attempt 3 and a split-less
-  // request, so every existing assertion below observes the same shapes as before.
+  // commands, source and tool refs, and the consumer request) is built by the
+  // shared helper. Defaults keep producer attempt 3 with the consumer on the same attempt.
   const built = buildNormalSupplyFixture(root);
   const originals = built.originals, context = built.context, index = built.index, indexFile = built.indexFile;
-  const request = built.request, custody = built.custody, archive = built.archive, archiveRef = built.archiveRef;
-  const f = { input: built.input, metadata: built.metadata, jobs: built.jobs };
+  const request = built.request;
   // The cross-OS source manifest hash the builder bound into the afs publication.
   const sourceHash = helper.reference(path.join(root, 'packages/xpod-afs/package.json')).sha256;
   assert.equal(built.artifacts.length, 3);
@@ -294,8 +290,8 @@ test('portable original verifier preserves native receipt coordinates and reject
   assert.throws(() => normal.verify(originals, context, root), /strictly equal/);
   fs.writeFileSync(toolFile, toolBytes);
   assert.equal(normal.verify(originals, context, root).artifacts.length, 3);
-  // Custody, archive, metadata and the pre-existing same-run request all come from
-  // the builder; the assertions below still exercise the real verifier paths.
+  // The same-run request comes from the builder; the assertions below still
+  // exercise the real verifier paths.
   const environmentKeys = ['GITHUB_ACTIONS', 'GITHUB_REPOSITORY', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT'];
   const saved = Object.fromEntries(environmentKeys.map(key => [key, process.env[key]]));
   try {
@@ -305,7 +301,7 @@ test('portable original verifier preserves native receipt coordinates and reject
     process.env.GITHUB_RUN_ID = '21'; process.env.GITHUB_RUN_ATTEMPT = '4'; assert.throws(() => normal.verifyCustody(root, context, root));
     assert.equal(normal.verifyCustody(root, context, root, { retained: true }).artifacts.length, 3);
 
-    // R3 full-chain positive: the SAME real custody/originals are read by a caller
+    // R3 full-chain positive: the SAME real originals are read by a caller
     // whose own context is consumer attempt 2, while the producer coordinate stays
     // 3 (this fixture's producer). This is exactly readRootSupply's situation and it
     // must still return the real three artifacts, not fail 3 !== 2.
@@ -315,13 +311,17 @@ test('portable original verifier preserves native receipt coordinates and reject
     const splitResult = normal.verifyCustody(root, { ...context, runAttempt: 4 }, root);
     assert.equal(splitResult.artifacts.length, 3);
     assert.equal(splitResult.index.runAttempt, 3, 'retained originals stay bound to the producer');
-    // One-sided producer replacement against the real receipt is still refused.
+    // One-sided producer replacement against the real request is still refused.
     write(path.join(root, 'request.original.json'), { ...splitRequest, producerAttempt: 4 });
     assert.throws(() => normal.verifyCustody(root, { ...context, runAttempt: 4 }, root),
       /producer coordinate\/selector mismatch/);
     // A live lane whose attempt is not the recorded consumer is refused.
     write(path.join(root, 'request.original.json'), splitRequest);
     process.env.GITHUB_RUN_ATTEMPT = '5';
+    assert.throws(() => normal.verifyCustody(root, { ...context, runAttempt: 4 }, root));
+    // A request whose index digest is not the producer's is refused.
+    write(path.join(root, 'request.original.json'), { ...splitRequest, input: { ...splitRequest.input, indexSha256: '0'.repeat(64) } });
+    process.env.GITHUB_RUN_ATTEMPT = '4';
     assert.throws(() => normal.verifyCustody(root, { ...context, runAttempt: 4 }, root));
     // Restore for the following assertions.
     write(path.join(root, 'request.original.json'), request);
@@ -343,9 +343,6 @@ test('builder produces an internally consistent producer1/consumer2 fixture that
   assert.equal(built.index.runAttempt, 1);
   assert.equal(built.index.runId, String(built.context.runId));
   assert.equal(built.index.sourceSha, built.context.sourceSha);
-  assert.equal(built.metadata.artifact.name,
-    `legacy-root-normal-afs-${built.context.sourceSha}-${built.context.runId}-1`);
-  assert.equal(built.jobs.jobs[0].run_attempt, 1);
   assert.equal(built.request.producerAttempt, 1);
   assert.equal(built.request.consumerAttempt, 2);
   assert.equal(built.request.input.runAttempt, 1, 'producer originals are untouched by the split');
@@ -380,7 +377,7 @@ test('the produce step shell freezes attempt only after a successful producer', 
       // must not `exit` on success, or the following step lines would be skipped.
       const body = produce.run
         .replace('bun scripts/legacy-root-afs-supply.ts produce "$RUNNER_TEMP/legacy-root-normal-afs" "$SOURCE_SHA"',
-          `echo ran > ${JSON.stringify(marker)}; ${producerExit === 0 ? 'true' : `exit ${producerExit}`}`);
+          `echo ran > ${JSON.stringify(marker)}; ${producerExit === 0 ? 'mkdir -p "$RUNNER_TEMP/legacy-root-normal-afs"; printf "{}" > "$RUNNER_TEMP/legacy-root-normal-afs/supply-index.original.json"' : `exit ${producerExit}`}`);
       const result = spawnSync('bash', ['-euo', 'pipefail', '-c', body],
         {env: {...process.env, GITHUB_RUN_ATTEMPT: attempt, GITHUB_OUTPUT: out, RUNNER_TEMP: root, SOURCE_SHA: 'a'.repeat(40)},
           encoding: 'utf8'});
@@ -391,7 +388,7 @@ test('the produce step shell freezes attempt only after a successful producer', 
     const ok = runBody('1', 0);
     assert.equal(ok.status, 0, 'valid attempt must succeed');
     assert.equal(ok.ran, true, 'the real producer command must still run');
-    assert.equal(ok.output.trim(), 'attempt=1');
+    assert.equal(ok.output.trim(), 'attempt=1\nindex-sha256=' + hash(Buffer.from('{}')));
 
     // a non-canonical attempt is refused before the producer runs at all.
     for (const bad of ['0', '01', '2e0', 'abc', '']) {
@@ -423,7 +420,7 @@ test('shared ZIP projection copies only original canonical members and rejects u
   assert.notEqual(make([{ name: 'afs/a' }, { name: 'afs/b' }], [], [10000, 10000, 1]).result.status, 0);
   assert.notEqual(make([{ name: 'other/a' }], [{ path: 'other/a', destination: 'other/a', bytes: 1, sha256: hash(Buffer.from('x')) }]).result.status, 0);
 }));
-test('workflow blocks every lane on the same-run successful producer and uses artifact ID/digest outputs', () => {
+test('workflow blocks every lane on the same-run successful producer and binds the download to the index digest', () => {
   const workflow = require('yaml').parse(fs.readFileSync(path.resolve('.github/workflows/legacy-root-compat.yml'), 'utf8'));
   assert.deepEqual(workflow.jobs.lanes.needs, ['plan', 'normal_afs']); assert.equal(workflow.jobs.normal_afs.name, 'legacy-root-normal-afs');
   assert.equal(workflow.jobs.normal_afs.if, undefined); assert.equal(workflow.jobs.normal_afs['continue-on-error'], undefined);
@@ -454,8 +451,12 @@ test('workflow blocks every lane on the same-run successful producer and uses ar
     'attempt is written only after the producer command');
   // attempt expression must never fall back to a re-evaluated github.run_attempt.
   assert.doesNotMatch(JSON.stringify(workflow.jobs.normal_afs.outputs), /github\.run_attempt/);
+  assert.equal(workflow.jobs.normal_afs.outputs['index-sha256'], '${{ steps.produce.outputs.index-sha256 }}');
+  const download = workflow.jobs.lanes.steps.find(row => row.uses === 'actions/download-artifact@v4');
+  assert.equal(download.if, "matrix.runtime == 'bun'"); assert.equal(download.with['artifact-ids'], '${{ needs.normal_afs.outputs.artifact-id }}');
   const acquire = workflow.jobs.lanes.steps.find(row => row.run?.includes('legacy-root-afs-supply.ts acquire'));
-  assert.equal(acquire.if, "matrix.runtime == 'bun'"); assert.equal(acquire.env.SUPPLY_ARTIFACT_ID, '${{ needs.normal_afs.outputs.artifact-id }}'); assert.equal(acquire.env.SUPPLY_ARTIFACT_SHA256, '${{ needs.normal_afs.outputs.artifact-digest }}');
+  assert.equal(acquire.if, "matrix.runtime == 'bun'"); assert.equal(acquire.env.SUPPLY_INDEX_SHA256, '${{ needs.normal_afs.outputs.index-sha256 }}');
+  assert.ok(acquire.run.includes(download.with.path));
 });
 
 test('actual Bun entry qualifies Node 24 but refuses an extended parent budget outside the canonical recipe', () => fixture(root => {

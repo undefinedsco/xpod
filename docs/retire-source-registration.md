@@ -58,8 +58,11 @@ RC 恢复绿色（47672037270）后执行。2026-12-06 盘点时，CI 与发布�
 | 步骤 | 内容 | 状态 |
 |---|---|---|
 | 1 | 删除 RC 中只在手动勾选时运行、允许失败、无下游读取的整镜像来源审计（`observe_service_sdk_source` 作业、两个 ABI 诊断步骤），去掉 RC 对 `check-candidate-service-sdk-source.ts` 的最后一处引用 | #297 |
-| 2a | 把仍被活跃打包使用的纯函数迁出：许可文本判定（`verifyMitGrantText`、`verifyIscGrantText`、`explicitLicenseConflicts`）、注册表原件解析（`inspectRegistryLegalArchive`、`registryLegalLockEntries`、`REGISTRY_LEGAL_ORIGINAL_LIMITS`）与 `PUBLICATION_DISK_LIMITS`。旧文件改为从新位置导入，不留第二份。新位置：`scripts/lib/legal-grant-text.ts`、`scripts/lib/registry-legal-archive.ts`、`scripts/lib/publication-disk-budget.ts` | 本 PR |
-| 2b | 把 `normal-sdk-gates.json` 移出旧目录（它是 SDK 输入，移动会触发一次 SDK 重建） | 待做 |
-| 2c | SDK 证明复用换成独立的小校验：证明与主产物须来自本仓库 `staging` 上 SDK 发布工作流的成功运行，产物摘要与索引一致；不再依赖旧目录 | 待做 |
-| 3 | 删除 `scripts/lib/independent-admission`、只服务它的入口脚本与工作流（`independent-release-prepare.yml`、`pi-durable-module-product.yml`、`check-candidate-service-sdk-source.ts`、`acquire-independent-product-input.ts`、`run-independent-publication.ts`、`scripts/pi-durable` 旧打包链路等）、模块目录中仅为历史记录保留的 `pi-durable` 条目，以及登记测试与夹具 | 待做 |
+| 2a | 把仍被活跃打包使用的纯函数迁出：许可文本判定（`verifyMitGrantText`、`verifyIscGrantText`、`explicitLicenseConflicts`）、注册表原件解析（`inspectRegistryLegalArchive`、`registryLegalLockEntries`、`REGISTRY_LEGAL_ORIGINAL_LIMITS`）与 `PUBLICATION_DISK_LIMITS`。旧文件改为从新位置导入，不留第二份。新位置：`scripts/lib/legal-grant-text.ts`、`scripts/lib/registry-legal-archive.ts`、`scripts/lib/publication-disk-budget.ts` | #299 |
+| 2b | 把 `normal-sdk-gates.json` 移出旧目录（它是 SDK 输入，移动会触发一次 SDK 重建）；新位置 `qlever/normal-sdk-gates.json` | #300 |
+| 2c | SDK 证明复用换成独立的小校验：证明与主产物须来自本仓库 `staging` 上 SDK 发布工作流的成功运行，产物摘要与索引一致；不再依赖旧目录（`scripts/lib/qlever-sdk-normal-selection.ts`） | #301 |
+| 2d | `exactVersion` 迁到 `scripts/lib/publication-manifest.ts`，API 模块生产脚本不再导入旧目录 | #302 |
+| 2e | 旧根包兼容检查（`legacy-root-compat.yml`）的 AFS 供应改为同次运行内取件：Bun 作业用 `actions/download-artifact` 按产物 ID 下载，生产作业输出供应索引的 sha256，`scripts/legacy-root-afs-supply.ts` 核对索引摘要和运行坐标后交给原有的 `verify()`（封闭清单、逐文件摘要）。不再调用 `acquire-independent-product-input.ts` 与 `legacy-root-artifact-context.cjs`；它们的旧入口在第 3 步整体删除 | 本 PR |
+| 2f | CSS、AFS 迁到 `module-release`，取代 `module-installed-consumer.yml` → `prepare-module-consumer-plan.ts` → `project-*-product-input.ts` 这条旧消费链路。它是旧 CSS/AFS 模块产物唯一的验证，删除前必须先有替代 | 待做 |
+| 3 | 2f 完成后，删除 `scripts/lib/independent-admission`、只服务它的入口脚本与工作流（`module-installed-consumer.yml` 及其消费链路、`legacy-root-artifact-context.cjs`、`independent-release-prepare.yml`、`pi-durable-module-product.yml`、`check-candidate-service-sdk-source.ts`、`acquire-independent-product-input.ts`、`run-independent-publication.ts`、`scripts/pi-durable` 旧打包链路等）、模块目录中仅为历史记录保留的 `pi-durable` 条目，以及登记测试与夹具；同时去掉 QLever 只读路由里内联的文件哈希钉（或退役该路由），以及 `afs-publication-command.cjs` 中指向 `run-independent-publication.ts` 的放行分支 | 待做 |
 | 4 | 一次 staging RC 端到端通过，再更新 `docs/RELEASE.md`、`docs/module-distribution.md` | 待做 |
