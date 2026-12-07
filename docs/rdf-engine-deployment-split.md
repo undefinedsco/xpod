@@ -1,6 +1,6 @@
 # RDF 查询引擎的部署分工：本地 RDF-3X + SQLite，服务 QLever + PG
 
-状态：本地默认已切到内嵌 RDF-3X，并通过默认 Local 服务的 HTTP 验收。CSS 已改成单包，桌面与应用镜像已解除对 SQLite QLever 产物的依赖。Cloud 默认配置已切到 QLever + PG。旧 npm 平台包已取消 QLever 原生归档。QLever + PG 实库对照、CO/CN 生效验证和远程发布验收仍待完成。实测记录见 §6，已定范围见 §10。内核契约见 [`rdf-engine-spec.md`](rdf-engine-spec.md)。
+状态：本地默认已切到内嵌 RDF-3X，并通过默认 Local 服务的 HTTP 验收。CSS 已改成单包，桌面与应用镜像已解除对 SQLite QLever 产物的依赖。Cloud 默认配置已切到 QLever + PG。旧 npm 平台包已取消 QLever 原生归档。原生 QLever + PG 已完成隔离实库对照，共享语义与检索场景通过，W3C 差异见 §11.2。四平台 CSS、桌面 RC 与 CO/CN 的正式部署验收仍待完成。实测记录见 §6，已定范围见 §10。内核契约见 [`rdf-engine-spec.md`](rdf-engine-spec.md)。
 
 ## 1 目标
 
