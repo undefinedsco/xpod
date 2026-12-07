@@ -11,14 +11,22 @@
  */
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { MODULE_ANY_PLATFORM, MODULE_TARGETS, moduleIsCrossPlatform, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
 import { verifyNativeMaterialTarget } from '../lib/physical-module-native';
 import { licenseOf, serializeReleaseSbom } from './sbom';
+import { LEGAL_GRANT_TEMPLATE_PATHS, verifyMitGrantText } from '../lib/legal-grant-text';
 import budgets from './budgets.json';
 import licenseExceptions from './license-exceptions.json';
+
+const repoRoot = path.resolve(import.meta.dir, '../..');
+function mitLicenseFile(packageDirectory: string): boolean {
+  const name = ['LICENSE', 'LICENSE.md', 'LICENSE.txt'].find(candidate => existsSync(path.join(packageDirectory, candidate)));
+  return !!name && verifyMitGrantText(readFileSync(path.join(packageDirectory, name)),
+    readFileSync(path.join(repoRoot, LEGAL_GRANT_TEMPLATE_PATHS.mit)));
+}
 
 export type ReleaseModule = 'client' | 'cli' | 'api' | 'css' | 'afs';
 const PORTABLE: Record<'client' | 'cli', string> = { client: '@undefineds.co/xpod-client', cli: '@undefineds.co/xpod-cli' };
@@ -155,11 +163,13 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
     }
 
     const sourceOffer: CheckReport['sourceOffer'] = [];
-    const dependencies = files.filter(file => /(^|\/)node_modules\/(?:@[^/]+\/)?[^/]+\/package\.json$/.test(file))
-      .map(file => JSON.parse(readFileSync(path.join(root, file), 'utf8')))
-      .filter(dependency => typeof dependency.name === 'string' && typeof dependency.version === 'string');
-    for (const dependency of dependencies) {
-      const license = licenseOf(dependency);
+    const manifests = files.filter(file => /(^|\/)node_modules\/(?:@[^/]+\/)?[^/]+\/package\.json$/.test(file))
+      .map(file => ({ file, dependency: JSON.parse(readFileSync(path.join(root, file), 'utf8')) }))
+      .filter(({ dependency }) => typeof dependency.name === 'string' && typeof dependency.version === 'string');
+    const dependencies = manifests.map(({ dependency }) => dependency);
+    for (const { file, dependency } of manifests) {
+      // A package that declares no licence but ships an exact MIT grant is MIT.
+      const license = licenseOf(dependency) || (mitLicenseFile(path.join(root, path.dirname(file))) ? 'MIT' : '');
       // A package whose licence the checker cannot classify passes only through a
       // human-reviewed exception for that exact version (who reviewed it and why).
       const reviewed = (licenseExceptions.exceptions as { package: string; version: string; reason: string; reviewer: string }[])
