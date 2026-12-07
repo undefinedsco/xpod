@@ -156,7 +156,8 @@ describe('module release workflow', () => {
     expect(jobs.publish.if).toContain("needs.api-build.result == 'success' && needs.api-install.result == 'success'");
     expect(jobs.publish.if).not.toContain('pi-durable');
     expect(jobs.publish.if).toContain("needs.css-build.result == 'success'");
-    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build', 'api-install', 'css-build']);
+    expect(jobs.publish.if).toContain("needs.afs-build.result == 'success'");
+    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build', 'api-install', 'css-build', 'afs-build']);
     const steps = jobs.publish.steps.map(step => step.run ?? '');
     const publish = steps.indexOf('bun scripts/module-release/publish-next.ts dist/module-release/*.tgz');
     expect(publish).toBeGreaterThanOrEqual(0);
@@ -214,8 +215,8 @@ describe('module release workflow', () => {
     expect(installCommands).toContain('install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package dist/module-release/api.tgz');
     expect(commands + installCommands).not.toContain('payload-pack.ts');
   });
-  it('releases the CLI, the API and CSS; the Pi durable library ships inside the API', () => {
-    expect(workflow.on.workflow_dispatch.inputs.module.options).toEqual(['cli', 'api', 'css']);
+  it('releases the CLI, the API, CSS and AFS; the Pi durable library ships inside the API', () => {
+    expect(workflow.on.workflow_dispatch.inputs.module.options).toEqual(['cli', 'api', 'css', 'afs']);
     expect(workflow.on.workflow_dispatch.inputs.version).toBeUndefined();
     expect(Object.keys(workflow.jobs).filter(name => name.includes('pi-durable'))).toEqual([]);
   });
@@ -231,9 +232,33 @@ describe('module release workflow', () => {
     expect(registryCopies.with.path).toBe('dist/registry/');
 
     const promote = workflow.jobs.promote;
-    expect(promote.needs).toEqual(['verify', 'api-registry-install', 'css-registry-install']);
+    expect(promote.needs).toEqual(['verify', 'api-registry-install', 'css-registry-install', 'afs-registry-install']);
+    expect(promote.if).toContain("inputs.module == 'afs' && needs.afs-registry-install.result == 'success'");
     expect(promote.if).toContain("inputs.module == 'api' && needs.api-registry-install.result == 'success'");
     expect(promote.if).toContain("inputs.module == 'css' && needs.css-registry-install.result == 'success'");
+  });
+
+  it('builds each AFS package from a native helper built in the same run', () => {
+    expect(workflow.jobs['afs-native'].uses).toBe('./.github/workflows/agentfs-native-acceptance.yml');
+    const build = workflow.jobs['afs-build'];
+    expect(build.needs).toEqual(['afs-native', 'build']);
+    const targets = build.strategy.matrix.include.map((row: { target: string }) => row.target);
+    expect(targets).toEqual(['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']);
+    expect(workflow.jobs['afs-registry-install'].strategy.matrix).toEqual(build.strategy.matrix);
+    expect(build.steps[0].run).toContain('refs/heads/staging');
+    const native = build.steps.find((step: { name?: string }) => step.name === 'Take the native helper built in this run');
+    // The artifact must come from this run; its pins are derived from the downloaded ZIP itself.
+    expect(native.run).toContain('actions/runs/$GITHUB_RUN_ID/artifacts?name=$name');
+    expect(native.run).toContain("row['workflow_run']['id'] == run");
+    expect(native.run).toContain("hashlib.sha256(open(path, 'rb').read()).hexdigest() == digest");
+    const commands = build.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
+    expect(commands).toContain('scripts/afs-module-producer.py --target "$TARGET"');
+    expect(commands).not.toContain('native-authority.json');
+    const convert = build.steps.find((step: { name?: string }) => step.name === 'Stamp, check and convert to the install-time dependency form');
+    const check = convert.run.indexOf('check-package.ts "$staged" --module afs --target "$TARGET"');
+    const form = convert.run.indexOf('dependency-form.ts "$staged" "dist/module-release/afs-$TARGET.tgz" --directory packages/xpod-afs');
+    expect(check >= 0 && form > check).toBe(true);
+    expect(commands).toContain('--module afs --package "dist/module-release/afs-$TARGET.tgz"');
   });
 
   it('builds the darwin-arm64 CSS package from a QLever runtime built in the same run', () => {

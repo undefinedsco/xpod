@@ -5,6 +5,28 @@ import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'nod
 import { reviewedModulePhasePlan, verifyClosedModulePhaseReceipts } from '../../scripts/lib/independent-admission/module-source-phases';
 
 describe('AFS normal recipe source production', () => {
+  it('accepts the mounted acceptance and module-release workflows only', () => {
+    const parent = path.resolve('.test-data/afs-module-producer'); mkdirSync(parent, { recursive: true });
+    const root = mkdtempSync(path.join(parent, 'context-'));
+    try {
+      const event = path.join(root, 'event.json'); writeFileSync(event, '{}');
+      const sha = 'a'.repeat(40);
+      const run = (workflow: string) => spawnSync('python3', ['-c', [
+        'import importlib.util,json,sys',
+        "spec=importlib.util.spec_from_file_location('p',sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)",
+        "env={'GITHUB_REPOSITORY':m.REPOSITORY,'GITHUB_SHA':sys.argv[2],'GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_EVENT_PATH':sys.argv[3],'GITHUB_RUN_ID':'7','GITHUB_RUN_ATTEMPT':'1','GITHUB_WORKFLOW_SHA':sys.argv[2],'GITHUB_WORKFLOW_REF':m.REPOSITORY+'/'+sys.argv[4]+'@refs/heads/staging'}",
+        "print(m.context(None,env,{'sha':sys.argv[2],'status':''})['workflowPath'])",
+      ].join('\n'), path.resolve('scripts/afs-module-producer.py'), sha, event, workflow], { encoding: 'utf8' });
+      for (const workflow of ['.github/workflows/agentfs-module-mounted-acceptance.yml', '.github/workflows/module-release.yml']) {
+        const result = run(workflow);
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout.trim()).toBe(workflow);
+      }
+      const other = run('.github/workflows/ci.yml');
+      expect(other.status).not.toBe(0);
+      expect(other.stderr).toContain('Immutable AFS workflow run identity missing');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
   it('projects only the existing normal build and pack entrypoints', () => {
     const plan = reviewedModulePhasePlan('afs', '/immutable', '/owned', '1.2.3', 'darwin-arm64');
     expect(plan.map(row => row.name)).toEqual(['install', 'tools', 'client', 'cli', 'afs-build', 'driver', 'cli-pack', 'client-pack']);

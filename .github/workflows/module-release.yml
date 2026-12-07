@@ -14,7 +14,7 @@ on:
         description: Module to release
         required: true
         type: choice
-        options: [cli, api, css]
+        options: [cli, api, css, afs]
       mode:
         description: check builds and verifies only; publish also publishes to next
         required: true
@@ -358,9 +358,154 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # AFS is one package per platform (docs/module-publication-v2.md §10.2). Its native
+  # helpers are built in this run, so no package depends on a retained artifact.
+  afs-native:
+    if: ${{ inputs.module == 'afs' }}
+    uses: ./.github/workflows/agentfs-native-acceptance.yml
+
+  afs-build:
+    needs: [afs-native, build]
+    if: ${{ !cancelled() && needs.afs-native.result == 'success' && (inputs.mode == 'publish' || needs.build.result == 'success') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15-intel
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: linux-x64
+            runner: ubuntu-24.04
+    name: afs-build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require staging
+        run: test "$GITHUB_REF" = refs/heads/staging || { echo "::error::module releases build only from staging"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.23.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Take the native helper built in this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          native="$RUNNER_TEMP/afs-native"
+          mkdir -p "$native"
+          name="agentfs-native-$TARGET-$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$name" --jq '.artifacts' > "$native/artifacts.json"
+          read -r id digest < <(python3 - "$native/artifacts.json" "$name" "$GITHUB_RUN_ID" <<'PY'
+          import json, sys
+          rows, name, run = json.load(open(sys.argv[1])), sys.argv[2], int(sys.argv[3])
+          rows = [row for row in rows if row['name'] == name and not row['expired'] and row['workflow_run']['id'] == run]
+          assert len(rows) == 1, 'one native artifact from this run required'
+          print(rows[0]['id'], rows[0]['digest'].removeprefix('sha256:'))
+          PY
+          )
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$native/native.zip"
+          # Pins come from this run's own archive; the producer's native check verifies
+          # the archive, helper, receipts and source against them.
+          python3 - "$native/native.zip" "$digest" "$TARGET" "$GITHUB_SHA" > "$native/native-pins.json" <<'PY'
+          import hashlib, json, sys, zipfile
+          path, digest, target, sha = sys.argv[1:]
+          assert hashlib.sha256(open(path, 'rb').read()).hexdigest() == digest, 'native ZIP digest mismatch'
+          with zipfile.ZipFile(path) as archive:
+              final = json.loads(archive.read('final.json'))
+              receipt = json.loads(archive.read('native-receipt.json'))
+          prefix = target.split('-')[0].upper()
+          print(json.dumps({'PRODUCT_SHA': sha, 'PRODUCT_TARGET': target, prefix + '_ZIP_SHA': digest,
+                            prefix + '_ARCHIVE_SHA': final['archiveSHA256'], prefix + '_HELPER_SHA': receipt['helperSha256']}))
+          PY
+          echo "AFS_NATIVE=$native" >> "$GITHUB_ENV"
+      - name: Produce the AFS package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$GITHUB_WORKSPACE/.test-data"
+          root="$GITHUB_WORKSPACE/.test-data/afs-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$TARGET"
+          echo "AFS_PRODUCT_ROOT=$root" >> "$GITHUB_ENV"
+          python3 scripts/afs-module-producer.py --target "$TARGET" --out "$root" --native-evidence "$AFS_NATIVE/native.zip" --native-pins "$AFS_NATIVE/native-pins.json"
+      - name: Stamp, check and convert to the install-time dependency form
+        env:
+          MODULE_RELEASE_MODE: ${{ inputs.mode }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/module-release .test-data/afs-release
+          staged=".test-data/afs-release/afs-staged.tgz"
+          stamp_args=(--directory packages/xpod-afs)
+          if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
+            stamp_args+=(--publishable)
+          fi
+          bun scripts/module-release/stamp-repository.ts "$AFS_PRODUCT_ROOT/product.tgz" "$staged" "${stamp_args[@]}"
+          bun scripts/module-release/check-package.ts "$staged" --module afs --target "$TARGET" --out reports/package
+          bun scripts/module-release/dependency-form.ts "$staged" "dist/module-release/afs-$TARGET.tgz" --directory packages/xpod-afs
+      - name: Download the same-source CLI and client for check mode
+        if: ${{ inputs.mode == 'check' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: module-release-cli-packages-${{ github.sha }}-${{ github.run_id }}
+          path: dist/cli
+      - name: Install with the CLI it ships for and run under Bun and Node
+        env:
+          MODULE_RELEASE_MODE: ${{ inputs.mode }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cli
+          if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
+            for role in cli client; do
+              version="$(node -p "require('./packages/xpod-$role/package.json').version")"
+              npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null || { echo "::error::@undefineds.co/xpod-$role@$version is not on the registry; release the CLI first"; exit 1; }
+              mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
+            done
+          fi
+          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module afs --package "dist/module-release/afs-$TARGET.tgz" --runtimes bun,node --out reports/install
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-release-afs-package-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-afs-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() && env.AFS_PRODUCT_ROOT != '' }}
+        with:
+          name: module-release-afs-reports-producer-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.AFS_PRODUCT_ROOT }}/producer.receipt.json
+            ${{ env.AFS_PRODUCT_ROOT }}/evidence/
+          if-no-files-found: ignore
+          retention-days: 14
+
+
   publish:
-    needs: [check, api-build, api-install, css-build]
-    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || (needs.api-build.result == 'success' && needs.api-install.result == 'success') || needs.css-build.result == 'success') }}
+    needs: [check, api-build, api-install, css-build, afs-build]
+    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || (needs.api-build.result == 'success' && needs.api-install.result == 'success') || needs.css-build.result == 'success' || needs.afs-build.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # id-token signs the npm provenance statement; only this job holds it and the token.
@@ -496,9 +641,57 @@ jobs:
           done
           bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module css --package dist/registry/css-darwin-arm64.tgz --runtimes bun,node --out reports/registry-install
 
+  afs-registry-install:
+    needs: verify
+    if: ${{ !cancelled() && inputs.module == 'afs' && needs.verify.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15-intel
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: linux-x64
+            runner: ubuntu-24.04
+    name: afs-registry-install (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-release-registry-copies-${{ github.sha }}-${{ github.run_id }}
+          path: dist/registry
+      - name: Install the registry copy and run under Bun and Node
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cli
+          for role in cli client; do
+            version="$(node -p "require('./packages/xpod-$role/package.json').version")"
+            npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null
+            mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
+          done
+          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module afs --package "dist/registry/afs-$TARGET.tgz" --runtimes bun,node --out reports/registry-install
+
+
   promote:
-    needs: [verify, api-registry-install, css-registry-install]
-    if: ${{ !cancelled() && inputs.mode == 'publish' && inputs.promote && needs.verify.result == 'success' && (inputs.module == 'cli' || (inputs.module == 'api' && needs.api-registry-install.result == 'success') || (inputs.module == 'css' && needs.css-registry-install.result == 'success')) }}
+    needs: [verify, api-registry-install, css-registry-install, afs-registry-install]
+    if: ${{ !cancelled() && inputs.mode == 'publish' && inputs.promote && needs.verify.result == 'success' && (inputs.module == 'cli' || (inputs.module == 'api' && needs.api-registry-install.result == 'success') || (inputs.module == 'css' && needs.css-registry-install.result == 'success') || (inputs.module == 'afs' && needs.afs-registry-install.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
