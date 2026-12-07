@@ -76,7 +76,7 @@
 | S5 | 桌面去掉 API 预置，改为首次使用时经 `ModuleStore` 下载；RC 与 stable 的桌面构建删去 API 构建步骤 | S4 |
 | S6 | 删除旧独立发布工作流与只服务模块发布的准入代码 | S4 稳定运行后 |
 
-Pi Durable 不再单独发布：设备库随 API 发布（`docs/module-distribution.md`），`module-release` 只接受 `cli` 与 `api`。
+Pi Durable 不再单独发布：设备库随 API 发布（`docs/module-distribution.md`）。`module-release` 接受 `cli`、`api`、`css`、`afs`（见 §10.7 P9、P10）。
 
 ## 8 验收
 
