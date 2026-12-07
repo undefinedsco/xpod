@@ -25,6 +25,7 @@ ARCHIVE_LIMIT = 512 * 1024**2
 REPOSITORY = 'undefinedsco/xpod'
 WORKFLOW = '.github/workflows/css-module-product.yml'
 TARGETS_WORKFLOW = '.github/workflows/css-native-products.yml'
+RELEASE_WORKFLOW = '.github/workflows/module-release.yml'
 
 
 def sha_file(file):
@@ -64,8 +65,8 @@ def context(environment, source):
     if run_id < 1 or attempt < 1:
         raise ValueError('Exact run and attempt required')
     workflow_ref = environment.get('GITHUB_WORKFLOW_REF', '')
-    workflow_path=next((value for value in [WORKFLOW,TARGETS_WORKFLOW] if workflow_ref.startswith(REPOSITORY+'/'+value+'@')),None)
-    if workflow_path is None or (workflow_path==TARGETS_WORKFLOW and event_name not in ('workflow_dispatch', 'push')) or (event_name=='push' and (workflow_path!=TARGETS_WORKFLOW or environment.get('GITHUB_REF')!='refs/heads/staging')):
+    workflow_path=next((value for value in [WORKFLOW,TARGETS_WORKFLOW,RELEASE_WORKFLOW] if workflow_ref.startswith(REPOSITORY+'/'+value+'@')),None)
+    if workflow_path is None or (workflow_path==TARGETS_WORKFLOW and event_name not in ('workflow_dispatch', 'push')) or (workflow_path==RELEASE_WORKFLOW and event_name!='workflow_dispatch') or (event_name=='push' and (workflow_path!=TARGETS_WORKFLOW or environment.get('GITHUB_REF')!='refs/heads/staging')):
         raise ValueError('Unexpected producer workflow')
     workflow_sha = environment.get('GITHUB_WORKFLOW_SHA', '')
     if len(workflow_sha) != 40 or any(c not in '0123456789abcdef' for c in workflow_sha):
@@ -211,7 +212,8 @@ def validate_native_metadata(identity, env, artifact, jobs):
     if artifact.get('id')!=aid or artifact.get('expired') is not False or artifact.get('name')!=artifact_name or run.get('id')!=identity['runId'] or run.get('head_sha')!=identity['runHeadSha'] or artifact.get('digest')!='sha256:'+digest: raise ValueError('Original artifact metadata mismatch')
     if not isinstance(artifact.get('size_in_bytes'),int) or not 0<artifact['size_in_bytes']<=ARCHIVE_LIMIT: raise ValueError('Artifact size limit')
     if jobs.get('total_count',101)>100: raise ValueError('Job pagination not admissible')
-    expected_job='native / build'
+    # module-release.yml names its native call `css-native`; the preview workflow names it `native`.
+    expected_job=('css-native' if identity.get('workflowPath')==RELEASE_WORKFLOW else 'native')+' / build'
     if controlled:
         expected_job='targets ('+identity['target']+') / native / '+('macos / build' if identity['target'].startswith('darwin-') else 'linux / module_runtime_materials / archive')
     elif identity['target']!='darwin-arm64':raise ValueError('Target requires the controlled native workflow')

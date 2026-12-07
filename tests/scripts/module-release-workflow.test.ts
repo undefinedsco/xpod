@@ -155,7 +155,8 @@ describe('module release workflow', () => {
     expect(jobs.publish.if).toContain("needs.check.result == 'success'");
     expect(jobs.publish.if).toContain("needs.api-build.result == 'success' && needs.api-install.result == 'success'");
     expect(jobs.publish.if).not.toContain('pi-durable');
-    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build', 'api-install']);
+    expect(jobs.publish.if).toContain("needs.css-build.result == 'success'");
+    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build', 'api-install', 'css-build']);
     const steps = jobs.publish.steps.map(step => step.run ?? '');
     const publish = steps.indexOf('bun scripts/module-release/publish-next.ts dist/module-release/*.tgz');
     expect(publish).toBeGreaterThanOrEqual(0);
@@ -164,7 +165,8 @@ describe('module release workflow', () => {
 
   it('names package artifacts once per run so a rerun job finds what the build produced', () => {
     type Step = { uses?: string; with?: { name?: string; pattern?: string } };
-    const steps = Object.values(workflow.jobs as Record<string, { steps: Step[] }>).flatMap(job => job.steps)
+    // A reusable-workflow call (css-native) has no steps of its own.
+    const steps = Object.values(workflow.jobs as Record<string, { steps?: Step[] }>).flatMap(job => job.steps ?? [])
       .filter(step => /actions\/(upload|download)-artifact/u.test(step.uses ?? ''))
       .map(step => step.with?.name ?? step.with?.pattern ?? '')
       .filter(name => !name.includes('-reports-'));
@@ -189,7 +191,8 @@ describe('module release workflow', () => {
     const commands = build.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
     expect(commands).toContain('scripts/api-module-producer.py --target linux-x64');
     expect(commands).toContain('--notice-supplement packages/xpod-api/notice-supplements');
-    expect(jobs.build.if).toContain("inputs.module == 'api' && inputs.mode == 'check'");
+    // Every module's check mode installs with the CLI and client built from the same source.
+    expect(jobs.build.if).toBe("${{ inputs.module == 'cli' || inputs.mode == 'check' }}");
     expect(jobs.check.if).toBe("${{ inputs.module == 'cli' }}");
     expect(build.needs).toEqual(['api-targets', 'build']);
     expect(jobs['api-build'].if).toContain("inputs.mode == 'publish' || needs.build.result == 'success'");
@@ -211,8 +214,8 @@ describe('module release workflow', () => {
     expect(installCommands).toContain('install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package dist/module-release/api.tgz');
     expect(commands + installCommands).not.toContain('payload-pack.ts');
   });
-  it('releases only the CLI and the API; the Pi durable library ships inside the API', () => {
-    expect(workflow.on.workflow_dispatch.inputs.module.options).toEqual(['cli', 'api']);
+  it('releases the CLI, the API and CSS; the Pi durable library ships inside the API', () => {
+    expect(workflow.on.workflow_dispatch.inputs.module.options).toEqual(['cli', 'api', 'css']);
     expect(workflow.on.workflow_dispatch.inputs.version).toBeUndefined();
     expect(Object.keys(workflow.jobs).filter(name => name.includes('pi-durable'))).toEqual([]);
   });
@@ -223,13 +226,36 @@ describe('module release workflow', () => {
       (step: { uses?: string; with?: { name?: string } }) => step.uses?.startsWith('actions/upload-artifact')
         && step.with?.name?.startsWith('module-release-registry-copies-'),
     );
-    expect(registryCopies.if).toBe("${{ inputs.module == 'api' }}");
+    expect(registryCopies.if).toBe("${{ inputs.module != 'cli' }}");
     expect(registryCopies.with.name).toBe('module-release-registry-copies-${{ github.sha }}-${{ github.run_id }}');
     expect(registryCopies.with.path).toBe('dist/registry/');
 
     const promote = workflow.jobs.promote;
-    expect(promote.needs).toEqual(['verify', 'api-registry-install']);
+    expect(promote.needs).toEqual(['verify', 'api-registry-install', 'css-registry-install']);
     expect(promote.if).toContain("inputs.module == 'api' && needs.api-registry-install.result == 'success'");
+    expect(promote.if).toContain("inputs.module == 'css' && needs.css-registry-install.result == 'success'");
+  });
+
+  it('builds the darwin-arm64 CSS package from a QLever runtime built in the same run', () => {
+    const native = workflow.jobs['css-native'];
+    expect(native.uses).toBe('./.github/workflows/build-qlever-macos-runtime.yml');
+    expect(native.with).toEqual({ target: 'darwin-arm64' });
+    const build = workflow.jobs['css-build'];
+    expect(build.needs).toEqual(['css-native', 'build']);
+    expect(build['runs-on']).toBe('macos-15');
+    expect(build.steps[0].run).toContain('refs/heads/staging');
+    const produce = build.steps.find((step: { name?: string }) => step.name === 'Produce the CSS package');
+    expect(produce.env.CSS_NATIVE_ARTIFACT_ID).toBe('${{ needs.css-native.outputs.artifact_id }}');
+    expect(produce.run).toContain('scripts/css-module-producer.py --target darwin-arm64');
+    const convert = build.steps.find((step: { name?: string }) => step.name === 'Stamp, check and convert to the install-time dependency form');
+    const check = convert.run.indexOf('check-package.ts "$staged" --module css --target darwin-arm64');
+    const form = convert.run.indexOf('dependency-form.ts "$staged" dist/module-release/css-darwin-arm64.tgz --directory packages/xpod-css');
+    expect(check >= 0 && form > check).toBe(true);
+    const commands = build.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
+    expect(commands).toContain('--module css --package dist/module-release/css-darwin-arm64.tgz');
+    const registry = workflow.jobs['css-registry-install'];
+    expect(registry['runs-on']).toBe('macos-15');
+    expect(registry.steps.map((step: { run?: string }) => step.run ?? '').join('\n')).toContain('--module css --package dist/registry/css-darwin-arm64.tgz');
   });
 
 });
