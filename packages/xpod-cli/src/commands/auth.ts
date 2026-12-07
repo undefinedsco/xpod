@@ -8,6 +8,7 @@ import {
   revokeClientCredential,
 } from '../lib/css-account';
 import { formatUnreachableServerMessage, resolveLoginServerUrl } from '../lib/login-server';
+import { runLoginFlow } from '../lib/login-flow';
 import { saveCredentials, clearCredentials, getSolidCredentialsPath } from '../lib/credentials-store';
 import { promptPassword, promptText } from '../lib/prompt';
 import { getStoredAuthStatus } from '../lib/auth-context';
@@ -24,6 +25,8 @@ interface LoginArgs extends AuthArgs {
   password?: string;
   issuer?: string;
   'web-id'?: string;
+  browser?: boolean;
+  'password-login'?: boolean;
 }
 
 interface CreateCredentialsArgs extends AuthArgs {
@@ -72,84 +75,30 @@ async function resolveExplicitWebId(input: {
 
 const loginCommand: CommandModule<AuthArgs, LoginArgs> = {
   command: 'login',
-  describe: 'Login and store CLI client credentials',
+  describe: 'Sign in and store CLI credentials (browser OAuth or email/password)',
   builder: (yargs) =>
     yargs
       .option('issuer', { type: 'string', description: 'Issuer/base URL alias for --url' })
-      .option('email', { type: 'string', description: 'Account email (will prompt if not provided)' })
-      .option('password', { type: 'string', description: 'Account password (will prompt securely if not provided)' })
+      .option('browser', { type: 'boolean', default: false, description: 'Sign in via browser (OIDC OAuth)' })
+      .option('password-login', { type: 'boolean', default: false, description: 'Sign in with email & password in terminal' })
+      .option('email', { type: 'string', description: 'Account email (implies password sign-in)' })
+      .option('password', { type: 'string', description: 'Account password (implies password sign-in)' })
       .option('web-id', { type: 'string', description: 'WebID to bind credentials to when multiple identities exist' })
       .option('json', { type: 'boolean', default: false, description: 'Output JSON envelope' }),
   handler: async (argv) => {
-    const resolved = await resolveLoginServerUrl({ explicitUrl: argv.issuer ?? argv.url });
-    if (!resolved.reachable) {
-      const error = new Error(formatUnreachableServerMessage(resolved));
-      handleCliError(error, argv.json === true, 'server_unreachable');
+    try {
+      await runLoginFlow({
+        explicitUrl: argv.issuer ?? argv.url,
+        email: argv.email,
+        password: argv.password,
+        webId: argv['web-id'],
+        browser: argv.browser,
+        passwordLogin: argv['password-login'],
+        json: argv.json,
+      });
+    } catch (error) {
+      handleCliError(error, argv.json === true, 'auth_failed');
     }
-    const baseUrl = resolved.url;
-    if (!argv.json && resolved.source === 'auto' && resolved.alternateUrl) {
-      console.log(`Server: ${baseUrl} (use --url ${resolved.alternateUrl} to switch)`);
-    }
-
-    // Prompt for email if not provided
-    let email = argv.email;
-    if (!email) {
-      email = await promptText('Email: ');
-      if (!email) {
-        console.error('Email is required');
-        process.exit(1);
-      }
-    }
-
-    // Prompt for password if not provided (secure input)
-    let password = argv.password;
-    if (!password) {
-      password = await promptPassword('Password: ');
-      if (!password) {
-        console.error('Password is required');
-        process.exit(1);
-      }
-    }
-
-    const token = await login(email, password, baseUrl);
-    if (!token) {
-      handleCliError(new Error('Login failed. Check email/password.'), argv.json === true, 'auth_failed');
-    }
-
-    const controls = await getAccountControls(token, baseUrl);
-    if (!controls?.clientCredentials) {
-      handleCliError(new Error('Cannot find client credentials endpoint.'), argv.json === true, 'credentials_endpoint_missing');
-    }
-
-    const webId = await resolveExplicitWebId({
-      token,
-      baseUrl,
-      explicitWebId: argv['web-id'],
-    }).catch((error) => handleCliError(error, argv.json === true));
-
-    const cred = await createClientCredentials(token, controls.clientCredentials, webId, 'xpod-cli');
-    if (!cred) {
-      handleCliError(new Error('Failed to create credentials.'), argv.json === true, 'credentials_create_failed');
-    }
-
-    saveCredentials({
-      url: baseUrl,
-      webId,
-      authType: 'client_credentials',
-      secrets: {
-        clientId: cred.id,
-        clientSecret: cred.secret ?? '',
-      },
-    });
-
-    const data = { baseUrl, webId, credentialsPath: getSolidCredentialsPath() };
-    if (argv.json) {
-      writeJsonResult(data);
-      return;
-    }
-    console.log('Login successful. Credentials saved.');
-    console.log(`  webId: ${webId}`);
-    console.log(`  credentials: ${getSolidCredentialsPath()}`);
   },
 };
 
