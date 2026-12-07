@@ -31,14 +31,34 @@
 
 两端的 SPARQL 执行器不同，所以对外语义一致只能靠同一套语义一致性用例在两端都通过来保证。
 
-### 3.1 SPARQL 里的全文与向量检索
+### 3.1 统一前端，两个后端
+
+SPARQL 进入引擎前先经过同一个前端；前端之后才分到执行器：
+
+```text
+SPARQL 文本（+ vectorQuery 等请求参数）
+  -> 统一前端
+       - sparqljs 解析为 AST
+       - 数据集范围、ACL 范围检查
+       - 扩展识别：检索谓词（ql:contains-word 等）、vectorQuery 参数
+       - 能力检查：允许 / 明确拒绝，统一错误码与提示（rewrite_query 等）
+  -> 后端
+       - RDF-3X 内核：AST -> RdfQuery -> 规划器 -> SQLite / PostgreSQL
+       - QLever：已校验的 SPARQL 文本 -> QLever 原生解析、规划、执行
+```
+
+- 允许什么、拒绝什么、报什么错，两端只有一份规则；检索扩展的语义也只在前端定义一次。
+- 不在 TS 中替 QLever 规划，也不把 AST 翻译成 QLever 的内部计划：QLever 只接收文本，沿用自己的解析器与规划器。QLever 路径因此解析两次（前端一次、QLever 一次），解析成本相对执行可忽略。
+- 现状是这个结构的雏形：`assertServerOwnedNativeSparqlQuery`（`RdfSparqlBoundary.ts`）在 QLever 与 Comunica 引擎执行前做解析、外部 SERVICE 与数据集范围检查；`RdfSparqlAdapter` 另做一份解析与能力判断并编译为 `RdfQuery`。规则分散两处，需要收拢成一个前端模块。
+
+### 3.2 SPARQL 里的全文与向量检索
 
 FTS / VEC 索引是 Xpod 自己的（SQLite FTS5、sqlite-vec，或 PG 全文与向量），两种执行器都调用同一份索引：
 
 - QLever：Xpod 的补丁把 QLever 的文本检索接到 Xpod 索引（`XpodBackedTextSearch`），SPARQL 里写 `?x ql:contains-word "…"`；向量检索不走 SPARQL 语法，而是请求参数 `vectorQuery`（向量、度量、模型与返回变量）。两者经物理后端接口（`xpod_rdf_physical_backend.h` 的 `text_search`、`vector_search` 请求）调用宿主索引。
 - RDF-3X 内核：融合规划器已支持图模式、全文、向量的同一逻辑计划，但目前只能经结构化查询 `RdfQuery`（`textSearch`、`vectorSearch`）使用，SPARQL 入口 `RdfSparqlAdapter` 不认识检索写法。
 
-两端必须提供相同的 SPARQL 检索能力。RDF-3X 内核补齐方式是编译层改写，不另写规划器：
+两端必须提供相同的 SPARQL 检索能力。检索写法由统一前端（§3.1）识别；RDF-3X 内核在编译层改写补齐，不另写规划器：
 
 - 全文：`RdfSparqlAdapter` 识别 Xpod 的 QLever 改造实际支持、且验收用例覆盖的检索谓词（`ql:contains-word` 及其相关项），改写为 `RdfQuery.textSearch`，绑定到对应变量，其余图模式照常编译。
 - 向量：接受同一个 `vectorQuery` 请求参数，映射到 `RdfQuery.vectorSearch`。
@@ -56,7 +76,8 @@ FTS / VEC 索引是 Xpod 自己的（SQLite FTS5、sqlite-vec，或 PG 全文与
 | G5 | CSS 包带 QLever 原生运行时，按平台拆包，只有 darwin-arm64 有生产者 | CSS 改为跨平台单包；QLever 只进服务镜像 |
 | G6 | 桌面打包保留并核对 QLever 原件（`stage-runtime.ts`、`cssNativeMaterials`） | 删除 |
 | G7 | 服务镜像的 Local / Standalone 模式用 QLever + SQLite | 改用 RDF-3X 内核；镜像里的 QLever 只服务 Cloud（PG） |
-| G9 | `RdfSparqlAdapter` 不认识 QLever 的检索写法与 `vectorQuery` 参数，本地 SPARQL 做不了全文和向量检索 | 按 §3.1 补齐 |
+| G9 | `RdfSparqlAdapter` 不认识 QLever 的检索写法与 `vectorQuery` 参数，本地 SPARQL 做不了全文和向量检索 | 按 §3.2 补齐 |
+| G10 | 解析、范围检查与能力判断分散在 `RdfSparqlBoundary` 与 `RdfSparqlAdapter` 两处 | 收拢为统一前端（§3.1） |
 | G8 | W3C SPARQL 1.1 查询测试集只有下载脚本（`scripts/fetch-w3c-sparql-query-suite.sh`），没有执行器；性能基准 `benchmark:rdf-models:pg` 只覆盖 PG | 补执行器；基准扩展到 SQLite 并与 QLever 对比 |
 
 ## 5 改造步骤
@@ -65,8 +86,9 @@ FTS / VEC 索引是 Xpod 自己的（SQLite FTS5、sqlite-vec，或 PG 全文与
 |---|---|---|
 | E1 | 测量（不改产品代码）：补 W3C SPARQL 1.1 查询测试集执行器，分别跑 RDF-3X + SQLite 与 QLever + PG，按用例记录通过 / 失败 / 明确拒绝；把 `benchmark:rdf-models` 扩展到 SQLite，与 QLever 对比同规模耗时 | 无 |
 | E2 | 按 E1 的失败与拒绝清单补齐 RDF-3X 内核，目标是完整 SPARQL 1.1 查询 | E1 |
-| E2s | 按 §3.1 补齐 SPARQL 检索：`ql:contains-word` 等检索谓词改写为 `RdfQuery.textSearch`，`vectorQuery` 映射为 `RdfQuery.vectorSearch`。验收：`QleverSearchConformance` 中 SPARQL 层的全文与向量用例在 RDF-3X 内核上同样通过 | 无，可与 E1、E2 并行 |
-| E3 | 实现 G1 的 `SparqlEngine`，并纳入 CI 的语义一致性与检索一致性用例（SQLite） | E2、E2s |
+| E2f | 统一前端（§3.1）：把 `RdfSparqlBoundary` 的检查与 `RdfSparqlAdapter` 的解析、能力判断收拢为一个前端模块，输出 AST 与统一的拒绝结果；QLever 与 RDF-3X 两个后端都从它进入。现有边界与语义一致性用例不变并继续通过 | 无 |
+| E2s | 按 §3.2 补齐 SPARQL 检索：`ql:contains-word` 等检索谓词改写为 `RdfQuery.textSearch`，`vectorQuery` 映射为 `RdfQuery.vectorSearch`。验收：`QleverSearchConformance` 中 SPARQL 层的全文与向量用例在 RDF-3X 内核上同样通过 | E2f；可与 E1、E2 并行 |
+| E3 | 实现 G1 的 `SparqlEngine`（统一前端 + RDF-3X 后端），并纳入 CI 的语义一致性与检索一致性用例（SQLite） | E2、E2f、E2s |
 | E4 | 本地配置默认切到 E3；能力不足时明确报错（上位规范的 `rewrite_query`），不悄悄回退到别的执行器 | E3 |
 | E5 | CSS 改为跨平台单包：去掉 `css-native` / `css-build` 的原生件、`build-qlever-macos-runtime.yml`、桌面里的 QLever；模块目录给 CSS 标 `crossPlatform` | E4 |
 | E6 | Cloud 配置切到 QLever + PG；服务镜像的 Local / Standalone 切到 E3；RC 的服务验收与已安装镜像一致性相应调整 | 与 E3–E5 一起做 |
@@ -110,7 +132,8 @@ E2 的工作量由 E1 的通过率决定。
 |---|---|
 | 服务镜像的 Local / Standalone 用哪个执行器 | 按存储划分：SQLite 一律 RDF-3X 内核，PG 一律 QLever |
 | 本地遇到不支持的查询 | 目标是完整 SPARQL 1.1 查询；缺口由 E2 补齐，未补齐前明确报错 |
-| SPARQL 里的全文与向量检索 | 两端都提供；RDF-3X 内核以编译层改写补齐（§3.1、E2s），不另写规划器 |
+| SPARQL 里的全文与向量检索 | 两端都提供；RDF-3X 内核以编译层改写补齐（§3.2、E2s），不另写规划器 |
+| 前后端划分 | 统一前端（解析、范围、扩展识别、能力检查）+ 两个后端；QLever 只接收文本，不在 TS 中替它规划（§3.1、E2f） |
 | 性能门槛 | RDF-3X + SQLite 与 QLever 同一数量级 |
 | Cloud 切到 QLever + PG 的时机 | 与本地改造一起做 |
 | 本地是否保留可选的 QLever 模块 | 不提供 |
