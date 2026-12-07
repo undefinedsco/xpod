@@ -556,6 +556,27 @@ async function seedFixture() {
   return { root, seed, store, version };
 }
 
+test('a packaged store installs only what its seed pins, at that exact version, from the registry', async () => {
+  const f = await fixture({ id: 'api' });
+  const seed = path.join(f.root, 'bundle', 'modules'); await mkdir(seed, { recursive: true });
+  const packaged = (name: string) => new ModuleStore({ root: path.join(f.root, name), seed, offline: true,
+    platform: hostTarget.platform, arch: hostTarget.arch, fetch: f.request });
+  // Without a pin the packaged store never reaches the registry.
+  expect((await packaged('unpinned').withAdmittedModules(['api'], async () => 0).then(() => undefined, error => error))?.code).toBe('module_not_staged');
+  expect(f.requests).toBe(0);
+  await writeFile(path.join(seed, 'pins.json'), JSON.stringify({ modules: { api: '0.1.0' } }));
+  const store = packaged('pinned');
+  expect(await store.withAdmittedModules(['api'], async modules => modules[0]!.installed.version)).toBe('0.1.0');
+  expect(f.downloads).toBe(1);
+  // The pinned version stays installed; a later start does not download again.
+  expect(await store.withAdmittedModules(['api'], async modules => modules[0]!.installed.version)).toBe('0.1.0');
+  expect(f.downloads).toBe(1);
+  // Other modules remain seed-only.
+  expect((await store.withAdmittedModules(['afs'], async () => 0).then(() => undefined, error => error))?.code).toBe('module_not_staged');
+  await writeFile(path.join(seed, 'pins.json'), JSON.stringify({ modules: { api: 'latest' } }));
+  expect((await packaged('invalid').withAdmittedModules(['api'], async () => 0).then(() => undefined, error => error))?.code).toBe('module_seed_invalid');
+});
+
 test('an owned store imports a packaged capability from a READ-ONLY seed', async () => {
   const f = await seedFixture();
   // Prove the bundle stays read-only: make the seed tree unwritable.

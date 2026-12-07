@@ -133,6 +133,7 @@ policy 为空。上线前必须补齐分支与环境策略；创建/推送 stagi
   stable tag 上手动触发：`gh workflow run release-desktop.yml --ref vX.Y.Z -f tag=vX.Y.Z -f candidate_run_id=<run-id>`。
   `scripts/desktop-release-guard.cjs` 要求 tag、候选 run、服务验收、桌面验收一致，且该 tag 的生产
   部署已成功，桌面永远不会先于它依赖的服务到达用户。
+- 桌面不预置 API（`docs/module-publication-v2.md` §7 S5），首次使用时安装种子钉住的 `@undefineds.co/xpod-api` 版本。RC 用本次源码构建的 API 验收桌面；stable 桌面构建前 `release-desktop.yml` 确认该版本已在 npm 上，所以改了 API 的版本须先经 `module-release` 发布 API，再发布桌面。
 - **产物源码恒为 stable tag。** workflow 的 runner ref 只是 CI 入口，可以指向包含工作流修复的
   reviewed ref（例如临时 repair 分支），但 packaged 源码只取输入 `tag` 解析出的
   `refs/tags/<tag>^{commit}`：guard job 用 workflow ref 的 checkout 运行修正后的脚本，自行解析该

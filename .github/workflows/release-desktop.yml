@@ -221,17 +221,16 @@ jobs:
       - name: Build workspace packages required by the desktop contracts
         run: bun run build:packages
 
-      - name: Produce the API capability from clean source
-        if: env.REUSE_MEDIA != 'true'
+      # The desktop installs the API it pins on first use (docs/module-publication-v2.md
+      # §7 S5), so a stable desktop may only ship once that exact version is on npm.
+      - name: Require the pinned API version on npm
         run: |
           set -euo pipefail
-          XPOD_API_CAPABILITY_ROOT="$PWD/.test-data/api-capability-$(git rev-parse HEAD)"
-          echo "XPOD_API_CAPABILITY_ROOT=$XPOD_API_CAPABILITY_ROOT" >> "$GITHUB_ENV"
-          bun -e 'import { prepareApiCapability } from "./desktop/scripts/api-capability-producer.ts"; prepareApiCapability({ repoRoot: process.cwd() });'
-          test -d "$XPOD_API_CAPABILITY_ROOT"
+          version="$(node -p "require('./packages/xpod-api/package.json').version")"
+          npm view "@undefineds.co/xpod-api@$version" version >/dev/null || { echo "::error::@undefineds.co/xpod-api@$version is not on npm; release the API first"; exit 1; }
 
-      # Restore root declarations after filtered API production, before stamping
-      # or compiling the root package. The finalized API receipt/archive is retained.
+      # Restore the normal full-frozen root tree before stamping or compiling the
+      # root package.
       - name: Restore the normal full-frozen root dependency tree
         if: env.REUSE_MEDIA != 'true'
         run: bun scripts/restore-root-dependencies.ts "$PWD"
@@ -243,24 +242,7 @@ jobs:
         run: node node_modules/electron/install.js
 
 
-      # Failure evidence only: the producer already writes its own receipt and
-      # evidence/ before exiting, so retain those narrow members (never a
-      # workspace/source/env dump). Diagnostic artifact, not qualification.
-      - name: Upload failed API preparation diagnostics separately
-        if: failure() && env.XPOD_API_CAPABILITY_ROOT != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: api-capability-diagnostics-release-${{ needs.desktop_guard.outputs.source_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.XPOD_API_CAPABILITY_ROOT }}/producer.receipt.json
-            ${{ env.XPOD_API_CAPABILITY_ROOT }}/evidence/
-            ${{ env.XPOD_API_CAPABILITY_ROOT }}/originals/prepare-inputs.receipt.safe.json
-          if-no-files-found: warn
-          retention-days: 30
-
-
-      # API production above requires the exact clean tag checkout. Only after
-      # it closes, apply the same allowed manifest transform used by RC builds.
+      # Apply the same allowed manifest transform used by RC builds.
       # The root manifest is authoritative; desktop/package.json is derived.
       - name: Apply and validate stable desktop version
         if: env.REUSE_MEDIA != 'true'

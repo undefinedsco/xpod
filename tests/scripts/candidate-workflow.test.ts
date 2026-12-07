@@ -626,8 +626,8 @@ esac
     const desktopManifest = JSON.parse(await readFile(path.join(repoRoot, 'desktop/package.json'), 'utf8'));
 
     expect(desktop.name).toBe('Build macOS RC desktop');
-    expect(desktop.needs).toEqual([ 'metadata', 'build_qlever_macos_runtime' ]);
-    expect(workflow.jobs.accept_desktop_rc.needs).toEqual([ 'metadata', 'build_desktop_rc', 'deploy_and_accept' ]);
+    expect(desktop.needs).toEqual([ 'metadata', 'build_qlever_macos_runtime', 'build_api_rc' ]);
+    expect(workflow.jobs.accept_desktop_rc.needs).toEqual([ 'metadata', 'build_desktop_rc', 'deploy_and_accept', 'build_api_rc' ]);
     expect(desktop.env.CSC_IDENTITY_AUTO_DISCOVERY).toBe('false');
     for (const key of [ 'CSC_LINK', 'CSC_KEY_PASSWORD', 'APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID' ]) {
       expect(desktop.env[key]).toBeUndefined();

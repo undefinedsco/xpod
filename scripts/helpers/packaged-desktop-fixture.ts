@@ -55,7 +55,9 @@ export function createPackagedFixtureEnvironment(options: {
     throw new Error('Invalid packaged fixture authority or port');
   }
   const env: Record<string, string> = {};
-  for (const key of ['PATH', 'HOME', 'USER', 'TMPDIR', 'SHELL', 'LANG', 'TZ', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {
+  // NPM_CONFIG_REGISTRY: where the desktop installs the modules it pins (a release
+  // candidate serves its own API from a loopback registry).
+  for (const key of ['PATH', 'HOME', 'USER', 'TMPDIR', 'SHELL', 'LANG', 'TZ', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'NPM_CONFIG_REGISTRY']) {
     const value = options.inherited[key];
     if (value !== undefined) env[key] = value;
   }

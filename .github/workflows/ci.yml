@@ -999,24 +999,8 @@ jobs:
       # cold root compile/components that the native producer hard-requires.
       - name: Build workspace packages required by the desktop contracts
         run: bun run build:packages
-      # Produce the API capability EXACTLY ONCE, on CLEAN source, BEFORE the
-      # diagnostic version stamp. Same canonical pipeline as the release path;
-      # stage-runtime consumes the verified tree rather than rebuilding dirty
-      # source. No second pipeline, no extra job.
-      - name: Produce the API capability from clean source (before any version stamp)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # Publish the canonical owned path so a failure can retain the producer's
-          # own receipt/evidence without guessing the directory later.
-          XPOD_API_CAPABILITY_ROOT="$PWD/.test-data/api-capability-$(git rev-parse HEAD)"
-          echo "XPOD_API_CAPABILITY_ROOT=$XPOD_API_CAPABILITY_ROOT" >> "$GITHUB_ENV"
-          bun -e 'import { prepareApiCapability } from "./desktop/scripts/api-capability-producer.ts"; prepareApiCapability({ repoRoot: process.cwd() });'
-          test -d "$XPOD_API_CAPABILITY_ROOT"
-
-      # Restore root declarations after filtered API production, before stamping
-      # or compiling the root package. The finalized API receipt/archive is retained.
+      # Restore the normal full-frozen root tree before stamping or compiling the
+      # root package.
       - name: Restore the normal full-frozen root dependency tree
         run: bun scripts/restore-root-dependencies.ts "$PWD"
       # Bun skips Electron's postinstall during the canonical root install, and the
@@ -1024,21 +1008,6 @@ jobs:
       # exactly once AFTER the final tree exists.
       - name: Bootstrap the Electron vendor binary
         run: node node_modules/electron/install.js
-
-      # Failure evidence only: the producer already writes its own receipt and
-      # evidence/ before exiting, so retain those narrow members (never a
-      # workspace/source/env dump). Diagnostic artifact, not qualification.
-      - name: Upload failed API preparation diagnostics separately
-        if: failure() && env.XPOD_API_CAPABILITY_ROOT != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: api-capability-diagnostics-ci-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.XPOD_API_CAPABILITY_ROOT }}/producer.receipt.json
-            ${{ env.XPOD_API_CAPABILITY_ROOT }}/evidence/
-            ${{ env.XPOD_API_CAPABILITY_ROOT }}/originals/prepare-inputs.receipt.safe.json
-          if-no-files-found: warn
-          retention-days: 30
 
       - name: Apply and verify the diagnostic version label with the existing helper
         run: |

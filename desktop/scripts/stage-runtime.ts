@@ -83,7 +83,7 @@ function capabilityProducer(repoRoot: string, nativeStage: NativePlatformStage):
       return result.stdout ?? '';
     };
 
-    for (const id of requiredServiceCapabilities()) {
+    for (const id of seededServiceCapabilities()) {
       const scratch = path.join(stageDir, id);
       mkdirSync(scratch, { recursive: true, mode: 0o700 });
       const packageRoot = path.join(scratch, 'package');
@@ -104,15 +104,7 @@ function capabilityProducer(repoRoot: string, nativeStage: NativePlatformStage):
         await cssCapability({ repoRoot, packageRoot, archive, version, materials,
           run: (label, argv, cwd) => { runStep(label, argv, cwd); } });
       } else {
-        // API capability production is C's helper; it owns that pipeline and the
-        // canonical producer invocation. We only consume its produced archive.
-        const api = await import('./api-capability-producer');
-        // Prepared from the clean checkout before candidate version stamping.
-        // Consumption rechecks its source/receipt/bytes without rebuilding.
-        const producedApi = api.consumeApiCapability({ repoRoot });
-        copyTree(producedApi.packageRoot, packageRoot);
-        produced.push({ id: 'api', packageRoot, version: producedApi.version });
-        continue;
+        throw new Error(`No packaged producer for seeded capability ${id}`);
       }
       const manifestBytes = readFileSync(path.join(packageRoot, 'package.json'));
       const manifest = JSON.parse(manifestBytes.toString()) as { version?: string; xpodModule?: unknown };
@@ -216,21 +208,9 @@ export async function cssCapability(input: {
   path.join(input.repoRoot, 'packages', 'xpod-css'));
 }
 
-/** Copy a produced capability tree without following links. */
-function copyTree(from: string, to: string): void {
-  mkdirSync(to, { recursive: true, mode: 0o700 });
-  for (const entry of readdirSync(from, { withFileTypes: true })) {
-    const source = path.join(from, entry.name); const target = path.join(to, entry.name);
-    if (entry.isSymbolicLink()) throw new Error('Capability tree cannot contain links');
-    if (entry.isDirectory()) copyTree(source, target);
-    else if (entry.isFile()) writeFileSync(target, readFileSync(source), { mode: 0o600 });
-    else throw new Error('Capability tree contains an unsupported member');
-  }
-}
-
 /**
- * Capabilities this build MUST ship: the SAME declaration `xpod start` binds by
- * default. A normal packaged desktop therefore always carries them; there is no
+ * Capabilities this build MUST provide: the SAME declaration `xpod start` binds by
+ * default. A normal packaged desktop seeds or pins every one of them; there is no
  * opt-in descriptor flag and no way to build a desktop missing its own defaults.
  */
 export function requiredServiceCapabilities(): ('css' | 'api')[] {
@@ -245,6 +225,27 @@ export function requiredServiceCapabilities(): ('css' | 'api')[] {
   }
   if (!ids.length) throw new Error('A packaged desktop must declare its default service capabilities');
   return ids;
+}
+
+/** Default services the seed carries: the per-platform ones (CSS with its QLever runtime). */
+export function seededServiceCapabilities(): ('css' | 'api')[] {
+  return requiredServiceCapabilities().filter(id => !moduleIsCrossPlatform(id));
+}
+
+/**
+ * Default services the desktop installs on first use instead of carrying them: the
+ * cross-platform ones (the API), pinned to the version this source declares
+ * (docs/module-publication-v2.md §7 S5). The runtime takes them from npm's registry
+ * setting; a release candidate points it at a registry serving its own build.
+ */
+export function pinnedServiceCapabilities(repoRoot: string): Record<string, string> {
+  const pins: Record<string, string> = {};
+  for (const id of requiredServiceCapabilities().filter(id => moduleIsCrossPlatform(id))) {
+    const version = JSON.parse(readFileSync(path.join(repoRoot, 'packages', `xpod-${id}`, 'package.json'), 'utf8')).version;
+    if (typeof version !== 'string' || !version) throw new Error(`Pinned capability ${id} has no declared version`);
+    pins[id] = version;
+  }
+  return pins;
 }
 
 /**
@@ -382,7 +383,7 @@ export async function stageDesktopRuntime(
     // A normal desktop build ALWAYS ships the capabilities `xpod start` binds by
     // default; failing to produce one fails the build instead of shipping a
     // desktop that cannot start.
-    const required = requiredServiceCapabilities();
+    const required = seededServiceCapabilities();
     const produceCapabilities = capabilityProducerOverride
       ?? capabilityProducer(repoRoot, nativeStage);
     const capabilities = (await produceCapabilities(path.join(temporary, 'capabilities')))
@@ -390,6 +391,8 @@ export async function stageDesktopRuntime(
     const staged = materializeCapabilitySeed(install, capabilities);
     const missing = required.filter(id => !staged.includes(id));
     if (missing.length) throw new Error(`Default service capability was not packaged: ${missing.join(', ')}`);
+    // The seed's pins.json is what ModuleStore reads for capabilities it does not carry.
+    writeFileSync(path.join(install, 'modules', 'pins.json'), JSON.stringify({ modules: pinnedServiceCapabilities(repoRoot) }, null, 2) + '\n', { mode: 0o644, flag: 'wx' });
 
     // Retain the producer's own measured documents verbatim, staging them out of
     // sight until the runtime is actually promoted.
