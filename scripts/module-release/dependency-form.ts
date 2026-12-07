@@ -51,6 +51,33 @@ const isNative = (bytes: Buffer) => NATIVE_MAGIC.some(magic => magic.every((byte
 /** bun names patch files `<name with / escaped>@<version>.patch`. */
 const patchFileName = (name: string, version: string) => `${name.replace('/', '%2F')}@${version}.patch`;
 
+/**
+ * Runtime roots: the declared and imported ones, plus every top-level package the staged
+ * closure carries that those do not reach. A module whose source manifest declares nothing
+ * (CSS resolves its runtime from the root workspace) is thereby described by what it ships.
+ */
+function carriedRoots(packageRoot: string, known: string[]): string[] {
+  const modules = path.join(packageRoot, 'node_modules');
+  const topLevel: string[] = [];
+  for (const entry of readdirSync(modules, { withFileTypes: true })) {
+    if (entry.name.startsWith('.') || !entry.isDirectory()) continue;
+    const names = entry.name.startsWith('@')
+      ? readdirSync(path.join(modules, entry.name), { withFileTypes: true }).filter(child => child.isDirectory()).map(child => `${entry.name}/${child.name}`)
+      : [entry.name];
+    topLevel.push(...names.filter(name => existsSync(path.join(modules, name, 'package.json'))));
+  }
+  const owner = path.join(packageRoot, 'package.json');
+  const reachedFrom = (names: string[]) => new Set([...collectPhysicalDependencies(names.map(name => installedPackageRoot(owner, name))).values()]
+    .map(({ manifest }) => manifest.name as string));
+  // A carried package that another carried package depends on is not a root of its own.
+  const graph = collectPhysicalDependencies(topLevel.map(name => installedPackageRoot(owner, name)));
+  const depended = new Set([...graph.values()].flatMap(({ dependencies }) => [...dependencies.keys()]));
+  const roots = [...new Set([...known, ...topLevel.filter(name => !depended.has(name))])];
+  // Packages only reachable through a dependency cycle still need one root each.
+  for (const name of topLevel) if (!reachedFrom(roots).has(name)) roots.push(name);
+  return roots.sort();
+}
+
 /** The dependency closure as the staged entry resolves it: runtime roots plus every peer provider. */
 function deriveDependencies(packageRoot: string, rootNames: string[]): Record<string, string> {
   const owner = path.join(packageRoot, 'package.json');
@@ -171,7 +198,8 @@ export async function toDependencyForm(input: string, output: string, directory:
     const imports = existsSync(receipt)
       ? (JSON.parse(readFileSync(receipt, 'utf8')).products as { runtimeImports?: { specifier: string }[] }[]).flatMap(product => (product.runtimeImports ?? []).map(row => row.specifier))
       : [];
-    const dependencies = deriveDependencies(root, [...new Set([...declared, ...imports])].sort());
+    const rootNames = carriedRoots(root, [...new Set([...declared, ...imports])].sort());
+    const dependencies = deriveDependencies(root, rootNames);
 
     const repoManifest = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
     const project = { name: manifest.name, version: manifest.version, private: true, dependencies, resolutions: repoManifest.resolutions ?? {} } as Record<string, unknown>;
@@ -187,7 +215,6 @@ export async function toDependencyForm(input: string, output: string, directory:
       return readFileSync(path.join(directory, LOCKFILE));
     };
 
-    const rootNames = [...new Set([...declared, ...imports])].sort();
     const staged = closureOf(root, rootNames);
     const pristine = install({ 'package.json': Buffer.from(JSON.stringify(project, null, 2)), [LOCKFILE]: lockOf(project, new Map()) }, new Map(), cleanup);
     const changed = compareClosures(staged, closureOf(pristine, rootNames));
