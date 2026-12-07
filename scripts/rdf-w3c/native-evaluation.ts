@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import type { Quad } from '@rdfjs/types';
 import { connectionStringWithSearchPath, quoteIdentifier } from '../../src/acceptance/RdfSemanticConformance';
+import { closeSharedPostgresPools } from '../../src/storage/database/PostgresPoolManager';
 import { LocalQleverNativeSparqlClient } from '../../src/storage/rdf/LocalQleverNativeSparqlClient';
 import { PostgresRdfEngine } from '../../src/storage/rdf/PostgresRdfEngine';
 import { SolidRdfEngine } from '../../src/storage/rdf/SolidRdfEngine';
@@ -63,7 +64,13 @@ export async function openPostgresEvaluation(connectionString: string): Promise<
         try {
           await engine.close();
         } finally {
-          await admin.query(`DROP SCHEMA ${identifier} CASCADE`);
+          try {
+            // Each case has its own pool key. Drain this evaluator's pools
+            // before the next case starts instead of retaining idle sessions.
+            await closeSharedPostgresPools();
+          } finally {
+            await admin.query(`DROP SCHEMA ${identifier} CASCADE`);
+          }
         }
       }
     },
