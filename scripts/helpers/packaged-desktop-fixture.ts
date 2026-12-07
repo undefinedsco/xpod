@@ -45,6 +45,26 @@ const { describeArchive } = createRequire(import.meta.url)('../desktop-permissio
   describeArchive(file: string): Promise<{ size: number; sha256: string; sha512: string }>;
 };
 
+/**
+ * Navigate the product window to `url`. The product reloads that same page itself when
+ * its first load raced the runtime start; Playwright then reports our navigation as
+ * interrupted. That is the same destination, so wait for it to load instead of failing.
+ * Any other navigation error still fails.
+ */
+export async function gotoOrJoinSameNavigation(
+  page: { goto(url: string): Promise<unknown>; waitForURL(url: string, options: { waitUntil: 'load'; timeout: number }): Promise<void> },
+  url: string,
+  timeoutMs = 30_000,
+): Promise<void> {
+  try {
+    await page.goto(url);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!message.includes(`is interrupted by another navigation to "${url}"`)) throw error;
+    await page.waitForURL(url, { waitUntil: 'load', timeout: timeoutMs });
+  }
+}
+
 /** Avoid importing the caller's server profile or reusable authentication material. */
 export function createPackagedFixtureEnvironment(options: {
   inherited: NodeJS.ProcessEnv; profile: string; port: number; issuer: string;
@@ -780,7 +800,7 @@ export async function launchOwnedPackagedDesktop(options: {
     if (!serviceInfo.ok || (await serviceInfo.json() as { edition?: string }).edition !== 'local') {
       throw new Error('Owned packaged runtime does not report the Local edition');
     }
-    await page.goto(new URL('device/services', gateway).href);
+    await gotoOrJoinSameNavigation(page, new URL('device/services', gateway).href);
     emitSubphase(options, 'bridge');
     // Gateway 200 proves the runtime answers, not that the manager has finished
     // its own transition to running. Poll the product's real snapshot inside the
