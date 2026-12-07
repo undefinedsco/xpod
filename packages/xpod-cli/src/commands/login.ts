@@ -1,11 +1,11 @@
 import type { CommandModule } from 'yargs';
 import {
-  checkServer,
   login,
   getAccountControls,
   createClientCredentials,
   getAccountData,
 } from '../lib/css-account';
+import { formatUnreachableServerMessage, resolveLoginServerUrl } from '../lib/login-server';
 import { saveCredentials, getSolidCredentialsPath } from '../lib/credentials-store';
 import { promptPassword, promptText } from '../lib/prompt';
 import { CliCommandError, handleCliError } from '../lib/output';
@@ -17,11 +17,6 @@ interface LoginArgs {
   'web-id'?: string;
   name?: string;
   output?: boolean;
-}
-
-function resolveUrl(url?: string): string {
-  const raw = url || process.env.CSS_BASE_URL || 'http://localhost:3000';
-  return raw.endsWith('/') ? raw : `${raw}/`;
 }
 
 async function resolveWebId(baseUrl: string, token: string, explicitWebId?: string): Promise<string> {
@@ -53,8 +48,7 @@ export const loginCommandModule: CommandModule<object, LoginArgs> = {
       .option('url', {
         alias: 'u',
         type: 'string',
-        description: 'Server base URL',
-        default: process.env.CSS_BASE_URL || 'http://localhost:3000',
+        description: 'Identity server URL (auto-detects official .co/.cn by default)',
       })
       .option('email', { type: 'string', description: 'Account email (will prompt if not provided)' })
       .option('password', { type: 'string', description: 'Account password (will prompt securely if not provided)' })
@@ -62,11 +56,14 @@ export const loginCommandModule: CommandModule<object, LoginArgs> = {
       .option('name', { type: 'string', description: 'Credential label' })
       .option('output', { type: 'boolean', default: false, description: 'Do not save credentials; print non-secret metadata only' }),
   handler: async (argv) => {
-    const baseUrl = resolveUrl(argv.url);
-
-    if (!(await checkServer(baseUrl))) {
-      console.error(`Cannot reach server at ${baseUrl}`);
+    const resolved = await resolveLoginServerUrl({ explicitUrl: argv.url });
+    if (!resolved.reachable) {
+      console.error(formatUnreachableServerMessage(resolved));
       process.exit(1);
+    }
+    const baseUrl = resolved.url;
+    if (resolved.source === 'auto' && resolved.alternateUrl) {
+      console.log(`Server: ${baseUrl} (use --url ${resolved.alternateUrl} to switch)`);
     }
 
     let email = argv.email;

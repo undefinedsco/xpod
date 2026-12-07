@@ -1,6 +1,5 @@
 import type { CommandModule } from 'yargs';
 import {
-  checkServer,
   login,
   getAccountControls,
   getAccountData,
@@ -8,6 +7,7 @@ import {
   listClientCredentials,
   revokeClientCredential,
 } from '../lib/css-account';
+import { formatUnreachableServerMessage, resolveLoginServerUrl } from '../lib/login-server';
 import { saveCredentials, clearCredentials, getSolidCredentialsPath } from '../lib/credentials-store';
 import { promptPassword, promptText } from '../lib/prompt';
 import { getStoredAuthStatus } from '../lib/auth-context';
@@ -43,11 +43,6 @@ interface RevokeArgs extends AuthArgs {
   email?: string;
   password?: string;
   'client-id': string;
-}
-
-function resolveUrl(url?: string): string {
-  const raw = url || process.env.CSS_BASE_URL || 'http://localhost:3000';
-  return raw.endsWith('/') ? raw : `${raw}/`;
 }
 
 async function resolveExplicitWebId(input: {
@@ -86,11 +81,14 @@ const loginCommand: CommandModule<AuthArgs, LoginArgs> = {
       .option('web-id', { type: 'string', description: 'WebID to bind credentials to when multiple identities exist' })
       .option('json', { type: 'boolean', default: false, description: 'Output JSON envelope' }),
   handler: async (argv) => {
-    const baseUrl = resolveUrl(argv.issuer ?? argv.url);
-
-    if (!(await checkServer(baseUrl))) {
-      const error = new Error(`Cannot reach server at ${baseUrl}`);
+    const resolved = await resolveLoginServerUrl({ explicitUrl: argv.issuer ?? argv.url });
+    if (!resolved.reachable) {
+      const error = new Error(formatUnreachableServerMessage(resolved));
       handleCliError(error, argv.json === true, 'server_unreachable');
+    }
+    const baseUrl = resolved.url;
+    if (!argv.json && resolved.source === 'auto' && resolved.alternateUrl) {
+      console.log(`Server: ${baseUrl} (use --url ${resolved.alternateUrl} to switch)`);
     }
 
     // Prompt for email if not provided
@@ -166,11 +164,14 @@ const createCredentialsCommand: CommandModule<AuthArgs, CreateCredentialsArgs> =
       .option('name', { type: 'string', description: 'Credential label' })
       .option('output', { type: 'boolean', default: false, description: 'Do not save credentials; print non-secret metadata only' }),
   handler: async (argv) => {
-    const baseUrl = resolveUrl(argv.url);
-
-    if (!(await checkServer(baseUrl))) {
-      console.error(`Cannot reach server at ${baseUrl}`);
+    const resolved = await resolveLoginServerUrl({ explicitUrl: argv.url });
+    if (!resolved.reachable) {
+      console.error(formatUnreachableServerMessage(resolved));
       process.exit(1);
+    }
+    const baseUrl = resolved.url;
+    if (resolved.source === 'auto' && resolved.alternateUrl) {
+      console.log(`Server: ${baseUrl} (use --url ${resolved.alternateUrl} to switch)`);
     }
 
     // Prompt for email if not provided
@@ -251,11 +252,14 @@ const listCommand: CommandModule<AuthArgs, ListArgs> = {
       .option('email', { type: 'string', description: 'Account email (will prompt if not provided)' })
       .option('password', { type: 'string', description: 'Account password (will prompt securely if not provided)' }),
   handler: async (argv) => {
-    const baseUrl = resolveUrl(argv.url);
-
-    if (!(await checkServer(baseUrl))) {
-      console.error(`Cannot reach server at ${baseUrl}`);
+    const resolved = await resolveLoginServerUrl({ explicitUrl: argv.url });
+    if (!resolved.reachable) {
+      console.error(formatUnreachableServerMessage(resolved));
       process.exit(1);
+    }
+    const baseUrl = resolved.url;
+    if (resolved.source === 'auto' && resolved.alternateUrl) {
+      console.log(`Server: ${baseUrl} (use --url ${resolved.alternateUrl} to switch)`);
     }
 
     // Prompt for email if not provided
@@ -307,11 +311,14 @@ const revokeCommand: CommandModule<AuthArgs, RevokeArgs> = {
       .option('password', { type: 'string', description: 'Account password (will prompt securely if not provided)' })
       .option('client-id', { type: 'string', demandOption: true, description: 'Client ID to revoke' }),
   handler: async (argv) => {
-    const baseUrl = resolveUrl(argv.url);
-
-    if (!(await checkServer(baseUrl))) {
-      console.error(`Cannot reach server at ${baseUrl}`);
+    const resolved = await resolveLoginServerUrl({ explicitUrl: argv.url });
+    if (!resolved.reachable) {
+      console.error(formatUnreachableServerMessage(resolved));
       process.exit(1);
+    }
+    const baseUrl = resolved.url;
+    if (resolved.source === 'auto' && resolved.alternateUrl) {
+      console.log(`Server: ${baseUrl} (use --url ${resolved.alternateUrl} to switch)`);
     }
 
     // Prompt for email if not provided

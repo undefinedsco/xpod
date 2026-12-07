@@ -12,7 +12,7 @@
     "build:binary": "bun scripts/build-standalone-binary.ts",
     "build:cli-only": "bun scripts/build.ts --cli-only",
     "verify": "bun run typecheck && bun run test && bun run build",
-    "test": "bun test ./tests/module-catalog.test.ts ./tests/module-store.test.ts ./tests/start.test.ts ./tests/runtime-owner.test.ts ./tests/launcher.test.ts ./tests/javascript-notices.test.ts ./tests/producer-materials.test.ts ./tests/superagent-control.test.ts",
+    "test": "bun test ./tests/module-catalog.test.ts ./tests/module-store.test.ts ./tests/start.test.ts ./tests/runtime-owner.test.ts ./tests/launcher.test.ts ./tests/javascript-notices.test.ts ./tests/producer-materials.test.ts ./tests/superagent-control.test.ts ./tests/login-server.test.ts",
     "build:preview": "bun scripts/build.ts",
     "typecheck": "tsc --noEmit -p tsconfig.core.json",
     "test:preview": "bun test ./tests",
