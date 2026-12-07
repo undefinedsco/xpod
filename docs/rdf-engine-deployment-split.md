@@ -257,7 +257,7 @@ SQLite 和 PGlite 都通过了空 `OPTIONAL`、未知图、拒绝前缀以及以
 
 `FILTER` 可直接对算术表达式应用比较和有效布尔值，已有可下推的索引条件继续保留。`IF` 只求值选中的分支，条件求值错误时结果保持未绑定。SQLite 和 PGlite 回归覆盖空字符串、数值、IRI、未绑定变量、除零、未选分支和逻辑运算中的错误优先级。W3C 的 `abs01` 与 `if02` 均通过，SQLite 对照累计 **242 通过、0 结果不符、0 执行形态拒绝、3 数据集策略拒绝、2 解析器拒绝**。3 条数据集拒绝仍由 Pod 范围策略约束，2 条解析器拒绝发生在分组查询用查询级 `VALUES` 引入投影变量时。[SPARQL 1.1 有效布尔值](https://www.w3.org/TR/sparql11-query/#ebv) · [IF](https://www.w3.org/TR/sparql11-query/#func-if)
 
-统一前端在解析完整 AST 后校验分组投影，因此查询末尾 `VALUES` 的变量可直接投影，也可参与投影表达式。校验覆盖子查询，其他未分组变量及越界数据集仍被拒绝。W3C 执行器和编译清单共用此解析入口。SQLite 与 PGlite 均通过嵌套查询回归，W3C SQLite 累计 **244 通过、0 结果不符、0 形态拒绝、0 解析器拒绝、3 数据集策略拒绝**。三条拒绝分别为 `graph-from-named-1`、`graph-from-named-2`、`graph-from-named-3`，其 `FROM NAMED` 图在 Pod 范围之外。macOS QLever 原生解析器仍拒绝这两条分组投影，服务侧 QLever + PG 仍待运行同一套用例。
+统一前端在解析完整 AST 后校验分组投影，因此查询末尾 `VALUES` 的变量可直接投影，也可参与投影表达式。校验覆盖子查询，其他未分组变量及越界数据集仍被拒绝。W3C 执行器和编译清单共用此解析入口。SQLite 与 PGlite 均通过嵌套查询回归，W3C SQLite 累计 **244 通过、0 结果不符、0 形态拒绝、0 解析器拒绝、3 数据集策略拒绝**。三条拒绝分别为 `graph-from-named-1`、`graph-from-named-2`、`graph-from-named-3`，其 `FROM NAMED` 图在 Pod 范围之外。macOS QLever 原生解析器仍拒绝这两条分组投影，服务侧原生 QLever + PG 的同套语料结果见 §11.2。
 
 ### E3 内嵌执行器接线
 
@@ -267,9 +267,9 @@ SQLite 和 PGlite 都通过了空 `OPTIONAL`、未知图、拒绝前缀以及以
 
 用 `config/local.json` 的临时副本验证了组件接线。副本将原默认引擎组件 ID 接到 `EmbeddedRdfSparqlEngine`，启用 `rdf3x` 派生索引，并移除本地原生客户端。Components.js 成功实例化，临时 SQLite 写入后 ASK 返回真。此探针验证组件构造和读路径，HTTP 写入由独立集成测试覆盖。
 
-本地 native QLever 与内嵌 SQLite 已通过同一份 SPARQL 搜索融合场景。最近一次完整集成命令的本地套件通过 209 项、跳过 18 项，前置环境检查通过 30 项。Docker Desktop 未能启动服务侧测试环境，QLever + PG 与发布门禁仍待验证。
+本地 native QLever 与内嵌 SQLite 已通过同一份 SPARQL 搜索融合场景。最近一次完整集成命令的本地套件通过 209 项、跳过 18 项，前置环境检查通过 30 项。Docker Desktop 未能启动服务侧测试环境，隔离的原生 PG 验收见 §11.2。四平台 CSS 安装与桌面发布门禁仍待验证。
 
-服务镜像一致性入口的 SQLite 分支已改用 RDF-3X，PG 分支仍用 QLever。以不存在的本地 QLever 路径运行编译后的入口，SQLite 通过共享 public16 的 16 条语义用例和 9 条检索场景。本次补齐了 `xsd:date` 的日历提取、字符串排序、出现在 `UNION` 后的 `OPTIONAL` 和显式授权图集合的默认图合并。W3C SQLite 重跑仍为 **244 通过、3 条按 Pod 数据集策略拒绝、0 结果不符**。实际镜像内的 SQLite / PG 两侧对照和 Cloud 默认配置仍待验收。
+服务镜像一致性入口的 SQLite 分支已改用 RDF-3X，PG 分支仍用 QLever。以不存在的本地 QLever 路径运行编译后的入口，SQLite 通过共享 public16 的 16 条语义用例和 9 条检索场景。本次补齐了 `xsd:date` 的日历提取、字符串排序、出现在 `UNION` 后的 `OPTIONAL` 和显式授权图集合的默认图合并。W3C SQLite 重跑仍为 **244 通过、3 条按 Pod 数据集策略拒绝、0 结果不符**。实际镜像内的 SQLite 与普通 PostgreSQL 对照见下文 E6，Cloud 默认部署仍需候选验收。
 
 ### E4 SQLite 默认执行器
 
@@ -297,7 +297,7 @@ CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览�
 
 默认 `config/cloud.json` 开启 PostgreSQL 原生 SPARQL，要求数据库报告 ABI 1 和 ready。共享 RC 使用相同入口并绑定独立的原生 PG 镜像。旧 `cloud.qlever.json` 仅导入同一入口，供仍使用旧文件名的部署读取。公共 CI 的普通 PostgreSQL 由测试 runner 显式装配参考执行器，候选验收选用带扩展的 PG 镜像时直接走产品配置。
 
-公开 PostgreSQL 参考验收的查询和 SPARQL 检索已改用与 SQLite 相同的内嵌 RDF-3X 入口。本机用 PGlite 对照通过同一组 16 条语义用例和 9 条检索场景。修正了 PostgreSQL 对 `ORDER BY LANG(...)` 使用带引号 RDF 序列化值进行排序的问题，现与 SQLite 共用字符串值的字典序比较。该结果验证的是内嵌执行器与 PG SQL 适配层，[托管镜像验收](https://github.com/undefinedsco/xpod/actions/runs/47937836285) 已从提交 `622d85b0` 构建应用镜像，在 SQLite 和普通 PostgreSQL 的内嵌执行器上各通过 16 条语义用例和 9 条检索场景，结果一致。带 QLever 扩展的 PG17 镜像仍需单独验收。
+公开 PostgreSQL 参考验收的查询和 SPARQL 检索已改用与 SQLite 相同的内嵌 RDF-3X 入口。本机用 PGlite 对照通过同一组 16 条语义用例和 9 条检索场景。修正了 PostgreSQL 对 `ORDER BY LANG(...)` 使用带引号 RDF 序列化值进行排序的问题，现与 SQLite 共用字符串值的字典序比较。该结果验证的是内嵌执行器与 PG SQL 适配层，[托管镜像验收](https://github.com/undefinedsco/xpod/actions/runs/47937836285) 已从提交 `622d85b0` 构建应用镜像，在 SQLite 和普通 PostgreSQL 的内嵌执行器上各通过 16 条语义用例和 9 条检索场景，结果一致。同一产品代码的 [第二次托管镜像验收](https://github.com/undefinedsco/xpod/actions/runs/47940139391) 在提交 `1e8aabefc` 重复通过。带 QLever 扩展的 PG17 独立验收见 §11.2。
 
 正式上线还需核对两地 RDF 数据库是否提供 QLever 扩展，以及 CO 的挂载 enterprise 配置、CN 的挂载 Cloud 配置是否采用这两个默认组件。镜像提升只切换镜像，挂载配置由各环境单独管理。用服务自身连接的 RDF 数据库执行只读 `SELECT xpod_rdf.native_sparql_capabilities();` 核对 `abiVersion=1` 与 `ready=true`，再按同一应用 digest 复验授权 Pod 的 SPARQL 与检索。
 
@@ -398,4 +398,16 @@ W3C SPARQL 1.1 查询测试集共 356 项：通过 160（45%），明确拒绝 1
 
 ### 11.2 QLever + PG
 
-使用 §6 的固定语料运行服务侧对照。本机当前 Docker 服务不可用，因此尚无 QLever + PostgreSQL 的 W3C 结果。
+[隔离托管运行](https://github.com/undefinedsco/xpod-pro/actions/runs/47942527013) 从 `834dc028859d7aa6bbe786bde93e4b12ac10a638` 检出测试代码，拉取与候选配置相同 digest 的 PG17 镜像 `sha256:ba4a58e3533d0bb1ceae0db9ac6f9a946ebb7f0c774c286e7a57b81052737bd5`，使用 §6 固定的 W3C 语料。数据库读回 PostgreSQL 17.12，`vector`、`xpod_rdf` 和 `xpod_qlever` 均已加载，原生 SPARQL ABI 1 就绪。每条 W3C 用例使用独立 schema 并在结束后关闭连接池。测试结束后删除了临时容器及其数据卷。
+
+| RDF 查询结果 | 数量 |
+|---|---:|
+| W3C 对照通过 | 146 |
+| 对照结果不同 | 93 |
+| QLever 明确拒绝查询形态 | 5 |
+| Pod 数据集策略拒绝 | 3 |
+| 执行异常 | 0 |
+
+统一前端的 106 条语法测试全部通过。93 条结果差异包括 `COUNT` 的 `xsd:int` 与 W3C 预期 `xsd:integer`、`EXISTS` 泄露内部投影变量以及不同的查询绑定。5 条形态拒绝包括 3 条 QLever 分组解析拒绝和 2 条原生执行树不支持。逐条结果保存在该运行的 `qlever-pg-w3c-47942527013` 原件，W3C 命令按这些差异返回失败。
+
+同一隔离 PG 镜像的共享语义门禁 16 条全部通过，无失败和跳过；9 个检索场景全部通过。此轮从已检出的源执行原生验收入口。Cloud 的正式应用镜像与 PG 镜像精确配对、四平台冻结 CSS 安装与桌面 RC 仍按发布流程单独验收。
