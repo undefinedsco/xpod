@@ -23,7 +23,7 @@ preview packages auth and AFS client capabilities; AgentFS is the internal AFS
 engine. Unified optional server-module startup is still a design, not an
 implemented feature. Command display name **Xpod CLI**, binary
 `xpodcli`, candidate package `@undefineds.co/xpod-cli`, candidate version
-`0.1.0-preview.6`.
+`0.1.0-preview.7`.
 
 Current delivery uses an external runtime: installed **Bun >=1.3.8**, or
 **Node.js 24** when Bun is absent. It bundles Node-compatible ESM and the
