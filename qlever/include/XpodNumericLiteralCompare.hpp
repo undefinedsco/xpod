@@ -2,6 +2,8 @@
 #define XPOD_NUMERIC_LITERAL_COMPARE_HPP
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cerrno>
 #include <cctype>
 #include <cmath>
@@ -455,6 +457,21 @@ inline std::optional<T> castFloatingLexical(std::string_view value) {
     return std::nullopt;
   }
   return parsed;
+}
+
+template <typename T>
+inline std::string formatFloatingLexical(T number) {
+  if (std::isnan(number)) {
+    return "NaN";
+  }
+  if (std::isinf(number)) {
+    return std::signbit(number) ? "-INF" : "INF";
+  }
+  // Shortest round-tripping spelling for the actual precision of the result.
+  std::array<char, 64> buffer{};
+  const auto [end, error] =
+      std::to_chars(buffer.data(), buffer.data() + buffer.size(), number);
+  return error == std::errc{} ? std::string(buffer.data(), end) : std::string{};
 }
 
 inline bool isNaN(std::string_view value, std::string_view datatype) {
