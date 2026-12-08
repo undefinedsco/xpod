@@ -1,0 +1,201 @@
+diff --git a/src/engine/QueryPlanner.cpp b/src/engine/QueryPlanner.cpp
+--- a/src/engine/QueryPlanner.cpp
++++ b/src/engine/QueryPlanner.cpp
+@@ -198,6 +198,18 @@
+     checkCancellation();
+   }
+ 
++  if (!pq.postValuesBindings_.empty()) {
++    auto bindings = plans.back();
++    for (const auto& alias : pq.postValuesBindings_) {
++      for (auto& plan : bindings) {
++        plan._qet = makeExecutionTree<Bind>(
++            _qec, plan._qet, parsedQuery::Bind{alias._expression, alias._target});
++      }
++      checkCancellation();
++    }
++    plans.emplace_back(std::move(bindings));
++  }
++
+   // DISTINCT
+   if (pq.hasSelectClause()) {
+     const auto& selectClause = pq.selectClause();
+@@ -422,7 +434,11 @@
+     assignNodesFilterAndTextLimitIds(groupByPlan, parent);
+     std::vector<Alias> aliases;
+     if (pq.hasSelectClause()) {
+-      aliases = pq.selectClause().getAliases();
++      for (const auto& alias : pq.selectClause().getAliases()) {
++        if (!pq.hasPostValuesBinding(alias._target)) {
++          aliases.push_back(alias);
++        }
++      }
+     }
+ 
+     // Inside a `GRAPH ?var {....}` clause,  a `GROUP BY` must implicitly (also)
+diff --git a/src/parser/ParsedQuery.cpp b/src/parser/ParsedQuery.cpp
+--- a/src/parser/ParsedQuery.cpp
++++ b/src/parser/ParsedQuery.cpp
+@@ -111,13 +111,17 @@
+       "clause." +
+       noteForImplicitGroupBy;
+ 
++  const auto selectAliasCount = getAliases().size();
+   // Process HAVING clause
+   addHavingClause(std::move(modifiers.havingClauses_), isGroupBy,
+                   internalVariableGenerator);
+ 
+-  // Process ORDER BY clause
+-  addOrderByClause(std::move(modifiers.orderBy_), isGroupBy,
+-                   noteForImplicitGroupBy, internalVariableGenerator);
++  // ORDER BY can depend on post-VALUES SELECT expressions.
++  const bool orderAfterSelect = hasSelectClause() && postQueryValuesClause_;
++  if (!orderAfterSelect) {
++    addOrderByClause(std::move(modifiers.orderBy_), isGroupBy,
++                     noteForImplicitGroupBy, internalVariableGenerator);
++  }
+ 
+   // Process limitOffsetClause
+   _limitOffset = modifiers.limitOffset_;
+@@ -131,7 +135,10 @@
+ 
+     for (const auto& alias : selectClause().getAliases()) {
+       if (ad_utility::contains(selectClause().getVisibleVariables(),
+-                               alias._target)) {
++                               alias._target) ||
++          (postQueryValuesClause_ &&
++           ad_utility::contains(postQueryValuesClause_->_inlineValues._variables,
++                                alias._target))) {
+         throw InvalidSparqlQueryException(absl::StrCat(
+             "The target ", alias._target.name(),
+             " of an AS clause was already used in the query body."));
+@@ -158,10 +165,23 @@
+     // Check that all the variables that are used in aliases are either visible
+     // in the query body or are bound by a previous alias from the same SELECT
+     // clause.
+-    ad_utility::HashSet<Variable> variablesBoundInAliases;
++    const auto trailingVariables = postValuesVisibleVariables();
++    auto lateVariables = trailingVariables;
++    auto variablesBoundInAliases = trailingVariables;
++    size_t aliasIndex = 0;
+     for (const auto& alias : selectClause().getAliases()) {
++      const bool isSelectAlias = aliasIndex++ < selectAliasCount;
+       checkUsedVariablesAreVisible(alias._expression, "SELECT",
+                                    variablesBoundInAliases);
++      if (isSelectAlias && !lateVariables.empty() &&
++          !alias._expression.containsAggregate() &&
++          ql::ranges::any_of(alias._expression.getUnaggregatedVariables(),
++                             [&](const Variable& variable) {
++                               return lateVariables.contains(variable);
++                             })) {
++        postValuesBindings_.push_back(alias);
++        lateVariables.insert(alias._target);
++      }
+       variablesBoundInAliases.insert(alias._target);
+     }
+ 
+@@ -185,6 +205,10 @@
+             it != aliases.end()) {
+           const auto& alias = *it;
+           auto relevantVariables = groupVariables;
++          if (hasPostValuesBinding(var)) {
++            relevantVariables.insert(trailingVariables.begin(),
++                                     trailingVariables.end());
++          }
+           for (auto i = aliases.begin(); i < it; ++i) {
+             relevantVariables.insert(i->_target);
+           }
+@@ -219,7 +243,9 @@
+         // As the clause is NOT `SELECT *` it is not required to register the
+         // target variable as visible, but it helps with several sanity
+         // checks.
+-        addBind(alias._expression, alias._target, true);
++        if (!hasPostValuesBinding(alias._target)) {
++          addBind(alias._expression, alias._target, true);
++        }
+       }
+ 
+       // We do not need the aliases anymore as we have converted them to BIND
+@@ -243,6 +269,27 @@
+     // TODO<joka921> refactor this to use `std::visit`. It is much safer.
+     AD_CORRECTNESS_CHECK(hasAskClause());
+   }
++  if (orderAfterSelect) {
++    addOrderByClause(std::move(modifiers.orderBy_), isGroupBy,
++                     noteForImplicitGroupBy, internalVariableGenerator);
++  }
++}
++
++bool ParsedQuery::hasPostValuesBinding(const Variable& variable) const {
++  return ql::ranges::find(postValuesBindings_, variable, &Alias::_target) !=
++         postValuesBindings_.end();
++}
++
++ad_utility::HashSet<Variable> ParsedQuery::postValuesVisibleVariables() const {
++  ad_utility::HashSet<Variable> variables;
++  if (postQueryValuesClause_) {
++    const auto& valuesVariables = postQueryValuesClause_->_inlineValues._variables;
++    variables.insert(valuesVariables.begin(), valuesVariables.end());
++  }
++  for (const auto& alias : postValuesBindings_) {
++    variables.insert(alias._target);
++  }
++  return variables;
+ }
+ 
+ // _____________________________________________________________________________
+@@ -504,7 +551,8 @@
+     InternalVariableGenerator internalVariableGenerator) {
+   // The variables that are used in the ORDER BY can also come from aliases in
+   // the SELECT clause
+-  ad_utility::HashSet<Variable> variablesFromAliases;
++  const auto lateVariables = postValuesVisibleVariables();
++  auto variablesFromAliases = lateVariables;
+   if (hasSelectClause()) {
+     for (const auto& alias : selectClause().getAliases()) {
+       variablesFromAliases.insert(alias._target);
+@@ -540,10 +588,20 @@
+   // internal variable. Ordering is then done by this variable.
+   auto processExpressionOrderKey =
+       [this, isGroupBy, &variablesFromAliases, additionalError,
+-       &internalVariableGenerator](ExpressionOrderKey orderKey) {
++       &internalVariableGenerator, &lateVariables](ExpressionOrderKey orderKey) {
+         checkUsedVariablesAreVisible(orderKey.expression_, "ORDER BY",
+                                      variablesFromAliases, additionalError);
+-        if (isGroupBy) {
++        const bool dependsOnTrailingValues =
++            !lateVariables.empty() && !orderKey.expression_.containsAggregate() &&
++            ql::ranges::any_of(orderKey.expression_.getUnaggregatedVariables(),
++                               [&](const Variable& variable) {
++                                 return lateVariables.contains(variable);
++                               });
++        if (dependsOnTrailingValues) {
++          auto target = internalVariableGenerator();
++          postValuesBindings_.push_back({std::move(orderKey.expression_), target});
++          _orderBy.emplace_back(std::move(target), orderKey.isDescending_);
++        } else if (isGroupBy) {
+           auto newVariable = addInternalAlias(std::move(orderKey.expression_),
+                                               internalVariableGenerator);
+           _orderBy.emplace_back(std::move(newVariable), orderKey.isDescending_);
+diff --git a/src/parser/ParsedQuery.h b/src/parser/ParsedQuery.h
+--- a/src/parser/ParsedQuery.h
++++ b/src/parser/ParsedQuery.h
+@@ -79,6 +79,9 @@
+   LimitOffsetClause _limitOffset{};
+   std::string _originalString;
+   std::optional<parsedQuery::Values> postQueryValuesClause_ = std::nullopt;
++  // Expressions whose inputs become available only after the trailing table.
++  std::vector<Alias> postValuesBindings_;
++  bool hasPostValuesBinding(const Variable& variable) const;
+ 
+   // Contains warnings about queries that are valid according to the SPARQL
+   // standard, but are probably semantically wrong.
+@@ -233,6 +236,8 @@
+   // or (in case of a GROUP BY) not grouped or aggregated. Uses
+   // `internalVariableGenerator` to generate distinct internal variables as
+   // required.
++  ad_utility::HashSet<Variable> postValuesVisibleVariables() const;
++
+   void addOrderByClause(OrderClause orderClause, bool isGroupBy,
+                         std::string_view noteForImplicitGroupBy,
+                         InternalVariableGenerator internalVariableGenerator);

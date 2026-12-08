@@ -78,3 +78,4 @@ qlever-trailing-values-solution-modifiers.patch
 qlever-date-getter-preserve-timezone.patch
 qlever-number-cast-input-rdf-types.patch
 qlever-grouped-values-direct-projection.patch
+qlever-grouped-values-defer-expressions.patch
