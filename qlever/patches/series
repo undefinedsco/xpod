@@ -71,3 +71,4 @@ qlever-antlr-scoped-pch-and-server-pch-reuse.patch
 qlever-exists-inherit-active-graph.patch
 qlever-distinguish-integer-datatypes.patch
 qlever-zero-length-default-path-constant.patch
+qlever-isnumeric-rdf-literals.patch

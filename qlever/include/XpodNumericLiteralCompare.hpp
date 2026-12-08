@@ -418,6 +418,12 @@ inline ParsedNumericLiteral parseNumericLiteral(
 
 }  // namespace detail
 
+inline bool isValid(std::string_view value, std::string_view datatype) {
+  const auto kind = detail::xsdNumericKind(datatype);
+  return detail::parseNumericLiteral(value, datatype, kind).category !=
+         detail::NumericCategory::kInvalid;
+}
+
 inline bool isNaN(std::string_view value, std::string_view datatype) {
   const detail::XsdNumericKind kind = detail::xsdNumericKind(datatype);
   if (kind != detail::XsdNumericKind::kFloating) {

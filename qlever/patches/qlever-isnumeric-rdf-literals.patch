@@ -1,0 +1,31 @@
+diff --git a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
+index 9fa0f7a..f487c2d 100644
+--- a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
++++ b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
+@@ -347,6 +347,11 @@ auto EffectiveBooleanValueGetter::operator()(
+
+ Id IsNumericValueGetter::operator()(ValueId id,
+                                     const EvaluationContext* context) const {
++  if (auto term = xpodPhysicalTermForId(id, context); term.has_value()) {
++    return Id::makeFromBool(
++        term->kind == XPOD_RDF_TERM_LITERAL && term->language.empty() &&
++        xpod::qlever::numeric_literal::isValid(term->value, term->datatype));
++  }
+   if (id.getDatatype() == Datatype::LocalVocabIndex) {
+     return (*this)(context->_localVocab.getWord(id.getLocalVocabIndex())
+                        .asLiteralOrIri(),
+@@ -357,9 +362,12 @@ Id IsNumericValueGetter::operator()(ValueId id,
+ }
+
+ Id IsNumericValueGetter::operator()(const LiteralOrIri& literal,
+-                                    const EvaluationContext* context) const {
++                                    const EvaluationContext*) const {
+   return Id::makeFromBool(
+-      std::holds_alternative<int64_t>(NumericValueGetter{}(literal, context)));
++      literal.isLiteral() && literal.hasDatatype() &&
++      xpod::qlever::numeric_literal::isValid(
++          asStringViewUnsafe(literal.getLiteralContent()),
++          asStringViewUnsafe(literal.getDatatype())));
+ }
+
+ // _____________________________________________________________________________
