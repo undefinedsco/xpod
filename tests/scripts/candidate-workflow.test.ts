@@ -884,6 +884,21 @@ esac
     expect(preflight).toContain('scripts/verify-protected-rc-database.sh');
   });
 
+  it('waits for the new RC PostgreSQL revision before starting the bootstrap Job', async () => {
+    const workflow = await loadWorkflow();
+    const step = workflow.jobs.deploy_and_accept.steps.find((entry: any) =>
+      entry.name === 'Verify RC-only PostgreSQL and bootstrap without touching production');
+    const commands = step.run.split('\n').filter((line: string) =>
+      line.includes('apply -f "$pg_output"') || line.includes('rollout status statefulset/xpod-rc-rdf-postgres'));
+
+    expect(step.run).toContain("bootstrap_label='app.kubernetes.io/component'");
+    expect(commands).toEqual([
+      'kubectl -n "$SEALOS_NAMESPACE" apply -f "$pg_output" -l "$bootstrap_label!=postgres-bootstrap"',
+      'kubectl -n "$SEALOS_NAMESPACE" rollout status statefulset/xpod-rc-rdf-postgres --timeout=900s',
+      'kubectl -n "$SEALOS_NAMESPACE" apply -f "$pg_output" -l "$bootstrap_label=postgres-bootstrap"',
+    ]);
+  });
+
   it('derives authenticated smoke configuration from the fixed RC seed instead of manual secrets', async () => {
     const workflow = await loadWorkflow();
     const deploy = workflow.jobs.deploy_and_accept;
