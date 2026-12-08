@@ -618,6 +618,8 @@ jobs:
     if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || (needs.api-build.result == 'success' && needs.api-install.result == 'success') || (needs.css-build.result == 'success' && needs.css-install.result == 'success') || needs.afs-install.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      existing: ${{ steps.publish.outputs.existing }}
     # id-token signs the npm provenance statement; only this job holds it and the token.
     permissions:
       contents: read
@@ -642,12 +644,15 @@ jobs:
           merge-multiple: true
           path: dist/module-release
       - name: Publish to next with provenance
+        id: publish
         run: bun scripts/module-release/publish-next.ts dist/module-release/*.tgz
 
   verify:
     needs: publish
     if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
+    outputs:
+      tag-sha: ${{ steps.readback.outputs.tag-sha }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -666,10 +671,13 @@ jobs:
           merge-multiple: true
           path: dist/module-release
       - name: Read back from the registry
+        id: readback
         env:
           EXPECTED_REPOSITORY: ${{ github.repository }}
           EXPECTED_SHA: ${{ github.sha }}
           EXPECTED_RUN: ${{ github.run_id }}
+          # Versions already on npm with the same bytes keep the provenance of the run that published them.
+          EXISTING_PACKAGES: ${{ needs.publish.outputs.existing }}
         run: bun scripts/module-release/verify-published.ts dist/module-release/*.tgz --out dist/registry
       - name: Install the registry copies and start under Bun and Node
         if: ${{ inputs.module == 'cli' }}
@@ -813,6 +821,8 @@ jobs:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       GH_TOKEN: ${{ github.token }}
       MODULE: ${{ inputs.module }}
+      # The commit that built the published package, which is this run's unless it was already on npm.
+      TAG_SHA: ${{ needs.verify.outputs.tag-sha }}
     steps:
       - uses: actions/setup-node@v4
         with:
@@ -835,4 +845,4 @@ jobs:
             # The module tag carries the version of the module's own package.
             case "$(basename "$tarball")" in client.tgz) ;; *) tag_version="$version" ;; esac
           done
-          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$MODULE-v$tag_version" -f sha="$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$MODULE-v$tag_version" -f sha="$TAG_SHA"
