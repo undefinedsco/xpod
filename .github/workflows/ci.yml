@@ -73,9 +73,19 @@ jobs:
           # Use the runner-configured signed Ubuntu sources so apt can fail over
           # across its mirrors; no custom mirror or source/key rewrite.
           if [ "$missing" -eq 1 ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends \
-              g++-12 gcc-12 clang-19 cmake ninja-build
+            # A stalled mirror otherwise eats the whole bound on one package (30 s per
+            # "Ign:"); short timeouts and retries let apt move to its next mirror.
+            apt_opts=(-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=3)
+            for attempt in 1 2 3; do
+              if sudo apt-get "${apt_opts[@]}" update \
+                && sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends \
+                  g++-12 gcc-12 clang-19 cmake ninja-build; then
+                break
+              fi
+              [ "$attempt" -lt 3 ] || exit 1
+              echo "::warning::compiler install attempt $attempt failed; retrying"
+              sleep 10
+            done
           fi
           g++-12 --version | head -1
           clang++-19 --version | head -1
@@ -623,9 +633,19 @@ jobs:
           # Use the runner-configured signed Ubuntu sources so apt can fail over
           # across its mirrors; no custom mirror or source/key rewrite.
           if [ "$missing" -eq 1 ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends \
-              g++-12 gcc-12 clang-19 cmake ninja-build
+            # A stalled mirror otherwise eats the whole bound on one package (30 s per
+            # "Ign:"); short timeouts and retries let apt move to its next mirror.
+            apt_opts=(-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=3)
+            for attempt in 1 2 3; do
+              if sudo apt-get "${apt_opts[@]}" update \
+                && sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends \
+                  g++-12 gcc-12 clang-19 cmake ninja-build; then
+                break
+              fi
+              [ "$attempt" -lt 3 ] || exit 1
+              echo "::warning::compiler install attempt $attempt failed; retrying"
+              sleep 10
+            done
           fi
           g++-12 --version | head -1
           clang++-19 --version | head -1
