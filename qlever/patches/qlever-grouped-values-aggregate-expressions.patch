@@ -1,0 +1,184 @@
+diff --git a/src/engine/sparqlExpressions/SparqlExpressionPimpl.cpp b/src/engine/sparqlExpressions/SparqlExpressionPimpl.cpp
+--- a/src/engine/sparqlExpressions/SparqlExpressionPimpl.cpp
++++ b/src/engine/sparqlExpressions/SparqlExpressionPimpl.cpp
+@@ -112,6 +112,37 @@
+   return _pimpl->containsAggregate();
+ }
+ 
++void SparqlExpressionPimpl::extractAggregatesForPostValues(
++    const std::function<Variable(SparqlExpressionPimpl)>& addAggregate) {
++  if (!containsAggregate()) {
++    return;
++  }
++  // This rewrite takes place during parsing, before the expression is shared
++  // by the planner or execution trees.
++  AD_CONTRACT_CHECK(_pimpl.use_count() == 1);
++
++  constexpr auto notAggregate = SparqlExpression::AggregateStatus::NoAggregate;
++  if (_pimpl->isAggregate() != notAggregate) {
++    auto variable = addAggregate(std::move(*this));
++    *this = makeVariableExpression(variable);
++    return;
++  }
++  auto extract = [&](auto&& self, SparqlExpression& expression) -> void {
++    for (auto& child : expression.children()) {
++      if (child->isAggregate() != notAggregate) {
++        auto descriptor = child->descriptor();
++        auto variable = addAggregate(
++            {std::shared_ptr<SparqlExpression>{std::move(child)},
++             std::move(descriptor)});
++        child = std::make_unique<VariableExpression>(std::move(variable));
++      } else if (child->containsAggregate()) {
++        self(self, *child);
++      }
++    }
++  };
++  extract(extract, *_pimpl);
++}
++
+ // ______________________________________________________________________________
+ SparqlExpressionPimpl SparqlExpressionPimpl::makeVariableExpression(
+     const Variable& variable) {
+diff --git a/src/engine/sparqlExpressions/SparqlExpressionPimpl.h b/src/engine/sparqlExpressions/SparqlExpressionPimpl.h
+--- a/src/engine/sparqlExpressions/SparqlExpressionPimpl.h
++++ b/src/engine/sparqlExpressions/SparqlExpressionPimpl.h
+@@ -4,6 +4,7 @@
+ #ifndef QLEVER_SPARQLEXPRESSIONPIMPL_H
+ #define QLEVER_SPARQLEXPRESSIONPIMPL_H
+ 
++#include <functional>
+ #include <memory>
+ #include <optional>
+ #include <vector>
+@@ -57,6 +58,11 @@
+   // Returns true iff this expression contain one of the aggregate expressions
+   // SUM, AVG, COUNT, etc. in any form.
+   bool containsAggregate() const;
++
++  // Move each complete aggregate subtree to a pre-VALUES alias, replacing
++  // that subtree with a reference to the alias in this expression.
++  void extractAggregatesForPostValues(
++      const std::function<Variable(SparqlExpressionPimpl)>& addAggregate);
+ 
+   struct VariableAndDistinctness {
+     ::Variable variable_;
+diff --git a/src/parser/ParsedQuery.cpp b/src/parser/ParsedQuery.cpp
+--- a/src/parser/ParsedQuery.cpp
++++ b/src/parser/ParsedQuery.cpp
+@@ -94,12 +94,22 @@
+                    internalVariableGenerator);
+ 
+   const bool isExplicitGroupBy = !_groupByVariables.empty();
++  const bool trailingValuesNeedGrouping =
++      hasSelectClause() && postQueryValuesClause_ &&
++      (ql::ranges::any_of(modifiers.havingClauses_, [](const auto& filter) {
++         return filter.expression_.containsAggregate();
++       }) ||
++       ql::ranges::any_of(modifiers.orderBy_.orderKeys, [](const auto& order) {
++         const auto* expression = std::get_if<ExpressionOrderKey>(&order);
++         return expression != nullptr &&
++                expression->expression_.containsAggregate();
++       }));
+   const bool isImplicitGroupBy =
+-      ql::ranges::any_of(getAliases(),
+-                         [](const Alias& alias) {
+-                           return alias._expression.containsAggregate();
+-                         }) &&
+-      !isExplicitGroupBy;
++      !isExplicitGroupBy &&
++      (trailingValuesNeedGrouping ||
++       ql::ranges::any_of(getAliases(), [](const Alias& alias) {
++         return alias._expression.containsAggregate();
++       }));
+   const bool isGroupBy = isExplicitGroupBy || isImplicitGroupBy;
+   using namespace std::string_literals;
+   std::string noteForImplicitGroupBy =
+@@ -169,20 +179,27 @@
+     auto lateVariables = trailingVariables;
+     auto variablesBoundInAliases = trailingVariables;
+     size_t aliasIndex = 0;
+-    for (const auto& alias : selectClause().getAliases()) {
++    auto aliasesToStage = selectClause().takeAliases();
++    for (auto& alias : aliasesToStage) {
+       const bool isSelectAlias = aliasIndex++ < selectAliasCount;
+       checkUsedVariablesAreVisible(alias._expression, "SELECT",
+                                    variablesBoundInAliases);
+       if (isSelectAlias && !lateVariables.empty() &&
+-          !alias._expression.containsAggregate() &&
+           ql::ranges::any_of(alias._expression.getUnaggregatedVariables(),
+                              [&](const Variable& variable) {
+                                return lateVariables.contains(variable);
+                              })) {
++        alias._expression.extractAggregatesForPostValues(
++            [this, &internalVariableGenerator](auto aggregate) {
++              return addInternalAlias(std::move(aggregate),
++                                      internalVariableGenerator);
++            });
+         postValuesBindings_.push_back(alias);
+         lateVariables.insert(alias._target);
+       }
+       variablesBoundInAliases.insert(alias._target);
++      // The selected-variable order is stored separately and already complete.
++      selectClause().addAlias(std::move(alias), true);
+     }
+ 
+     if (isGroupBy) {
+@@ -592,12 +609,17 @@
+         checkUsedVariablesAreVisible(orderKey.expression_, "ORDER BY",
+                                      variablesFromAliases, additionalError);
+         const bool dependsOnTrailingValues =
+-            !lateVariables.empty() && !orderKey.expression_.containsAggregate() &&
++            !lateVariables.empty() &&
+             ql::ranges::any_of(orderKey.expression_.getUnaggregatedVariables(),
+                                [&](const Variable& variable) {
+                                  return lateVariables.contains(variable);
+                                });
+         if (dependsOnTrailingValues) {
++          orderKey.expression_.extractAggregatesForPostValues(
++              [this, &internalVariableGenerator](auto aggregate) {
++                return addInternalAlias(std::move(aggregate),
++                                      internalVariableGenerator);
++              });
+           auto target = internalVariableGenerator();
+           postValuesBindings_.push_back({std::move(orderKey.expression_), target});
+           _orderBy.emplace_back(std::move(target), orderKey.isDescending_);
+diff --git a/src/parser/SelectClause.cpp b/src/parser/SelectClause.cpp
+--- a/src/parser/SelectClause.cpp
++++ b/src/parser/SelectClause.cpp
+@@ -4,6 +4,8 @@
+ //   2022-     Johannes Kalmbach (kalmbach@informatik.uni-freiburg.de)
+ 
+ #include "parser/SelectClause.h"
++
++#include <utility>
+ 
+ #include "util/Algorithm.h"
+ #include "util/OverloadCallOperator.h"
+@@ -97,6 +99,14 @@
+   }
+ }
+ 
++std::vector<Alias> SelectClause::takeAliases() {
++  if (isAsterisk()) {
++    return {};
++  }
++  return std::exchange(
++      std::get<VarsAndAliases>(varsAndAliasesOrAsterisk_).aliases_, {});
++}
++
+ void SelectClause::deleteAliasesButKeepVariables() {
+   if (isAsterisk()) {
+     return;
+diff --git a/src/parser/SelectClause.h b/src/parser/SelectClause.h
+--- a/src/parser/SelectClause.h
++++ b/src/parser/SelectClause.h
+@@ -87,6 +87,9 @@
+   /// GROUP BY clause. There these aliases become ordinary BIND clauses and are
+   /// then deleted from the SELECT clause
+   void deleteAliasesButKeepVariables();
++
++  // Move out the aliases while retaining selected-variable order.
++  [[nodiscard]] std::vector<Alias> takeAliases();
+ };
+ }  // namespace parsedQuery
+ 

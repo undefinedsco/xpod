@@ -815,6 +815,8 @@ export interface RdfConstructTemplate {
 export interface RdfQueryOrder {
   variable: string;
   direction?: 'asc' | 'desc';
+  /** Use SPARQL RDF term and value ordering in the binding sorter. */
+  rdfTermOrder?: true;
 }
 
 export type RdfQueryAggregateType = 'count' | 'sum' | 'avg' | 'min' | 'max' | 'sample' | 'group_concat';

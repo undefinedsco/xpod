@@ -1478,8 +1478,11 @@ export class RdfQueryExecutor {
       return undefined;
     }
 
-    const orderPushed = (query.orderBy?.length ?? 0) > 0;
-    if (orderPushed && !this.canPushRequiredBgpOrder(requiredPatterns, query.orderBy ?? [])) {
+    const orderBy = query.orderBy ?? [];
+    // The dictionary's SQL order is lexical. Keep the BGP pushdown, but sort
+    // RDF values before applying LIMIT or OFFSET in the binding executor.
+    const orderPushed = orderBy.length > 0 && !orderBy.some((entry) => entry.rdfTermOrder);
+    if (orderPushed && !this.canPushRequiredBgpOrder(requiredPatterns, orderBy)) {
       return undefined;
     }
 
@@ -1501,7 +1504,8 @@ export class RdfQueryExecutor {
       ...(values ? { values } : {}),
       ...(reordered.reorderPlan ? { reorderPlan: reordered.reorderPlan } : {}),
       orderPushed,
-      paginationPushed: query.limit !== undefined || query.offset !== undefined,
+      paginationPushed: (query.limit !== undefined || query.offset !== undefined)
+        && (orderBy.length === 0 || orderPushed),
       distinctPushed: Boolean(distinctProject),
       ...(distinctProject ? { project: distinctProject } : {}),
       pushedDownFilters: filters.length,
@@ -2327,15 +2331,19 @@ export class RdfQueryExecutor {
     }
     const countOnly = numericAggregateVariables.size === 0;
     const aggregateVariables = new Set(aggregates.map((aggregate) => aggregate.as));
-    if ((query.orderBy ?? []).some((entry) => (
+    const orderBy = query.orderBy ?? [];
+    if (orderBy.some((entry) => (
       !(query.groupBy ?? []).includes(entry.variable) && !aggregateVariables.has(entry.variable)
     ))) {
       return undefined;
     }
-    const orderPushed = (query.orderBy?.length ?? 0) > 0;
+    const orderPushed = orderBy.length > 0 && orderBy.every((entry) => (
+      !entry.rdfTermOrder || aggregateVariables.has(entry.variable)
+    ));
     const havingPushdown = this.groupAggregateHavingPushdown(query.having ?? [], aggregateVariables);
     const havingPushed = (query.having?.length ?? 0) === 0 || havingPushdown !== undefined;
-    const paginationPushed = (query.limit !== undefined || query.offset !== undefined) && havingPushed;
+    const paginationPushed = (query.limit !== undefined || query.offset !== undefined)
+      && havingPushed && (orderBy.length === 0 || orderPushed);
 
     const sharedVariables = variablesSharedAcrossPatterns(requiredPatterns);
     if (requiredPatterns.length > 1 && sharedVariables.size === 0) {
@@ -2421,7 +2429,7 @@ export class RdfQueryExecutor {
     pattern: RdfQueryPattern,
     orderBy: NonNullable<RdfQuery['orderBy']>,
   ): Pick<RdfQuadScanOptions, 'order' | 'orderDirections' | 'reverse'> | undefined {
-    if (orderBy.length === 0) {
+    if (orderBy.length === 0 || orderBy.some((entry) => entry.rdfTermOrder)) {
       return undefined;
     }
 
@@ -3477,7 +3485,9 @@ function compareBindings(
   rdfTermOrder: boolean,
 ): number {
   for (const order of orderBy) {
-    const comparison = compareSparqlOrderTerms(left[order.variable], right[order.variable], rdfTermOrder);
+    const comparison = compareSparqlOrderTerms(
+      left[order.variable], right[order.variable], rdfTermOrder || order.rdfTermOrder === true,
+    );
     if (comparison !== 0) {
       return order.direction === 'desc' ? -comparison : comparison;
     }

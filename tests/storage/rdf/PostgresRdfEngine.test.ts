@@ -64,6 +64,40 @@ function stringList(value: unknown): string[] {
 
 describe('PostgresRdfEngine', () => {
 
+  it('sorts SPARQL RDF terms before PostgreSQL pagination with RDF-3X joins and groups', async () => {
+    const engine = new PostgresRdfEngine({ driver: 'pglite', rdfAccelerationProfile: 'pg-hot-operators' });
+    const subject = namedNode('urn:subject');
+    const otherSubject = namedNode('urn:other');
+    const predicate = namedNode('urn:p');
+    const iri = namedNode('urn:value');
+    try {
+      await engine.open();
+      await engine.put([
+        quad(subject, predicate, iri),
+        quad(subject, predicate, literal('3', namedNode(XSD_INTEGER))),
+        quad(otherSubject, predicate, literal('2', namedNode(XSD_INTEGER))),
+      ]);
+      const adapter = new RdfSparqlAdapter();
+      const cases = [
+        ['SELECT ?v WHERE { <urn:subject> <urn:p> ?v } ORDER BY ?v LIMIT 1', 'v', iri],
+        ['SELECT ?v WHERE { ?s <urn:p> ?v . ?s <urn:p> <urn:value> } ORDER BY ?v LIMIT 1', 'v', iri],
+        ['SELECT ?v (COUNT(*) AS ?n) WHERE { ?s <urn:p> ?v } GROUP BY ?v ORDER BY ?v LIMIT 1', 'v', iri],
+        ['SELECT DISTINCT ?s WHERE { ?s <urn:p> ?v } ORDER BY ?v OFFSET 1 LIMIT 1', 's', otherSubject],
+      ] as const;
+      for (const [query, variable, expected] of cases) {
+        const compiled = adapter.compile(query, 'https://pod.example/alice/', { defaultDataset: 'physical' });
+        const result = await engine.query(compiled.query);
+        expect(result.bindings.map((binding) => binding[variable])).toEqual([expected]);
+        expect(Object.keys(result.bindings[0])).toEqual(compiled.variables);
+        expect(result.metrics.plan.some((marker) => /^PostgresRdf3x(?:Join|GroupCount)/u.test(marker))).toBe(true);
+        expect(result.metrics.plan).toContain('Sort');
+        expect(result.metrics.plan).toContain('Limit');
+      }
+    } finally {
+      await engine.close();
+    }
+  });
+
   it('preserves SPARQL aggregate term types and numeric errors in PGlite', async () => {
     const engine = new PostgresRdfEngine({ driver: 'pglite' });
     const basePath = 'https://pod.example/totals/';
