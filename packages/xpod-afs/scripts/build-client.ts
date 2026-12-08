@@ -245,7 +245,7 @@ export async function buildAfsClient(producerInput: ReturnType<typeof resolvePro
   if (components.status !== 0) { throw new Error('AFS contract metadata build failed'); }
   const producer = await buildObserver.phase('client-materials-after-components', () => resolveProducerMaterials(producerInput.indexPath, clientRoot, producerInput.tools));
   await buildObserver.phase('client-notices', () => collectAfsJavascriptMaterials({ buildTools: producerInput.tools, packageRoot: root, repoRoot: path.resolve(root, '../..'),
-    destination: path.join(root, 'dist/licenses'), target: `${process.platform}-${process.arch}`,
+    destination: path.join(root, 'dist/licenses'),
     library: path.join(root, 'dist/library.cjs'), libraryMetafile: path.join(root, 'dist/library-inputs.json'),
     commands: path.join(root, 'dist/command-host.mjs'), commandsMetafile: physicalCommandMetafile, commandInputPaths,
     producer, vendoredRoots: [clientRoot] }));

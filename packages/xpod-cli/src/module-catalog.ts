@@ -6,7 +6,8 @@ export const MODULE_CATALOG = [
   // The Pi durable device library now ships inside the API and is never installed on its
   // own. This row remains only for the historical admission records until S6 removes them.
   { id: 'pi-durable', kind: 'library', commands: [], packagePrefix: '@undefineds.co/xpod-pi-durable' },
-  { id: 'afs', kind: 'executable', commands: ['afs', 'agent-fs'], packagePrefix: '@undefineds.co/xpod-afs' },
+  // One package for every platform: its native helper ships per platform under platforms/<platform>-<arch>/.
+  { id: 'afs', kind: 'executable', commands: ['afs', 'agent-fs'], packagePrefix: '@undefineds.co/xpod-afs', crossPlatform: true },
   // Optional ACP adapter artifact: library only, no command or default service,
   // and never auto-provisioned. A generic verified library first-use path loads
   // its adapter descriptor when a consumer explicitly asks for it.

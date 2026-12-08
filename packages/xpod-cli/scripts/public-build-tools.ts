@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { cliBuildDependencyLayout } from '../src/build-dependency-layout';
-import { collectJavascriptNotices } from '../src/javascript-notices';
+import { PORTABLE_JAVASCRIPT_TARGET, collectJavascriptNotices } from '../src/javascript-notices';
 import { bunBundleEnvironment } from '../src/native-target';
 
 /** One producer implementation for bootstrap tooling and the full CLI artifact. */
@@ -20,7 +20,7 @@ for (const [format, extension] of [['esm', 'mjs'], ['cjs', 'cjs']] as const) {
     { cwd: packageRoot, stdio: 'inherit', env: bunBundleEnvironment(process.env) });
   if (result.status !== 0) throw new Error('Public build tooling bundle failed');
   collectJavascriptNotices({ dependencyRoots: layout.dependencyRoots, metafile: toolingMetadata, stageRoot: packageRoot, repoRoot,
-    destination: path.join(output, 'licenses/build-tools', format), sharedObjectRoot, target: `${process.platform}-${process.arch}`,
+    destination: path.join(output, 'licenses/build-tools', format), sharedObjectRoot, target: PORTABLE_JAVASCRIPT_TARGET,
     cli: path.join(output, `build-tools.${extension}`), bunVersion: process.versions.bun ?? 'unknown',
     supplements: path.join(packageRoot, 'licenses/javascript'),
     generated: path.join(packageRoot, 'licenses/javascript/generated', process.versions.bun ?? 'unknown'),

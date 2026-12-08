@@ -1932,6 +1932,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - run: bun install --frozen-lockfile
+      - name: Pull the native PostgreSQL image the Cloud mode runs on
+        uses: ./.github/actions/native-pg-pull
+        with:
+          image: ${{ env.NATIVE_PG_IMAGE }}
+          authority-image: ${{ env.PG_REGISTRY_AUTHORITY_IMAGE }}
+          namespace: ${{ vars.SEALOS_NAMESPACE }}
+          kube-config-data: ${{ secrets.KUBE_CONFIG_DATA }}
       - run: bun run build:packages && bun run --cwd desktop bundle
       - run: bun x --no-install playwright install --with-deps chromium
       - name: Prepare owned Linux Electron display and installed runtime
@@ -1986,6 +1993,9 @@ jobs:
             --key-file "${RUNNER_TEMP}/mode-matrix-provider" \
             --receipt "${RUNNER_TEMP}/mode-matrix-provider-receipt.json"
       - name: Verify all modes against the same immutable image
+        env:
+          # Cloud on PostgreSQL runs native SPARQL, so its database is the native image.
+          XPOD_MATRIX_PG_IMAGE: ${{ env.NATIVE_PG_IMAGE }}
         run: |
           set -euo pipefail
           export XPOD_LIVE_PROVIDER_KEY_FILE="${RUNNER_TEMP}/mode-matrix-provider"
@@ -2006,6 +2016,26 @@ jobs:
             --receipt "${RUNNER_TEMP}/mode-matrix-provider-receipt.json" || status=$?
           rm -f "${RUNNER_TEMP}/mode-matrix-seeds.json" "${RUNNER_TEMP}/mode-matrix-raw-seeds.json"
           exit "$status"
+      # The matrix keeps raw server/client logs only in its private directory under the OS temp
+      # directory. Seal them to the maintainers' key on failure, as the desktop job does.
+      - name: Seal private mode matrix diagnostics
+        if: failure()
+        env:
+          XPOD_DIAGNOSTICS_PUBLIC_KEY: ${{ vars.XPOD_DIAGNOSTICS_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          inputs=()
+          for directory in "${TMPDIR:-/tmp}"/xpod-image-modes-*; do [ -d "$directory" ] && inputs+=(--in "$directory"); done
+          [ "${#inputs[@]}" -gt 0 ] || { echo "no private mode matrix directory to seal"; exit 0; }
+          node scripts/sealed-diagnostics.cjs seal "${inputs[@]}" --out "${RUNNER_TEMP}/mode-matrix-sealed/diagnostics.sealed"
+      - name: Upload sealed mode matrix diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mode-matrix-sealed-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mode-matrix-sealed/diagnostics.sealed
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Preserve safe per-mode originals and matrix receipt
         id: mode_artifact
         if: always()
