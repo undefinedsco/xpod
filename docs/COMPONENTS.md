@@ -19,6 +19,7 @@ Xpod 遵循**等位替换原则**：用自定义组件替换 CSS 同层级的默
 | RDF `DataAccessor` (Local/Standalone) | `SolidRdfDataAccessor` | 从主 RDF 引擎读写；首次启用空索引时先完成旧 quints 数据迁移，再允许 CSS 读取资源及 ACR 元数据 |
 | `SparqlDataAccessor` | `QuadstoreSparqlDataAccessor` | 基于 Quadstore + SQLUp 的 SPARQL 存储，支持 SQLite/PostgreSQL/MySQL |
 | `BaseLoginAccountStorage` | `LoginMethodGuardStorage` + `DrizzleIndexedStorage` | 数据库存储账户信息，支持集群部署，替代 CSS 的文件存储；保留"最后一个登录方法不可删除"的防锁定保护，但允许 SP 托管账户无密码存在（不要求登录方法、不做孤儿账户过期） |
+| `BaseEmailSender` | `ConfigurableEmailSender` | 保留 CSS `nodemailer` 邮件发送路径；优先使用 `CSS_EMAIL_CONFIG_FROM`，未配置时若 `CSS_EMAIL_CONFIG_AUTH_USER` 为邮箱地址则自动推导发件人 `Undefineds Support Team <authUser>`，避免多区域/腾讯系 SMTP 因硬编码 `.co` 发件人触发 `553` 拒信 |
 | `DPoPWebIdExtractor` | `ConfiguredLoopbackDPoPWebIdExtractor` | 保留 issuer、签名、audience/expiry 与完整 DPoP 校验；仅为与 CSS `baseUrl` 完全同源的 HTTP `127/8` 或 `::1` 桌面回环地址放开 upstream 的 localhost-only URI 限制 |
 | Account `AuthorizingHttpHandler.credentialsExtractor`（暂缓方案） | `CachedHandler` + `AccountHostDPoPCredentialsExtractor` | 未接线的审计原型；基于错误 Local-profile 前提的方案已撤回，Draft PR #29 暂缓，不进入发布产物 |
 | `PassthroughStore` | `UsageTrackingStore` | 包装 Store，添加带宽/存储用量追踪和限速功能 |
