@@ -1284,17 +1284,31 @@ inline bool appendTripleTermBindings(
   return true;
 }
 
-inline std::optional<std::vector<std::string>> selectedVariablesFromParsedQuery(
+inline std::vector<std::string> publicSelectedVariables(
     const ParsedQuery& parsed) {
-  const auto& select = parsed.selectClause();
-  if (select.isAsterisk()) {
-    return std::nullopt;
-  }
   std::vector<std::string> variables;
+  const auto& select = parsed.selectClause();
   for (const Variable& variable : select.getSelectedVariables()) {
     variables.push_back(bridgeVariableName(variable));
   }
+  if (select.isAsterisk() && parsed.postQueryValuesClause_.has_value()) {
+    for (const Variable& variable :
+         parsed.postQueryValuesClause_->_inlineValues._variables) {
+      auto name = bridgeVariableName(variable);
+      if (!containsOutputVariable(variables, name)) {
+        variables.push_back(std::move(name));
+      }
+    }
+  }
   return variables;
+}
+
+inline std::optional<std::vector<std::string>> selectedVariablesFromParsedQuery(
+    const ParsedQuery& parsed) {
+  if (parsed.selectClause().isAsterisk()) {
+    return std::nullopt;
+  }
+  return publicSelectedVariables(parsed);
 }
 
 inline bool applySelectedProjection(

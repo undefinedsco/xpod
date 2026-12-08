@@ -3097,6 +3097,12 @@ std::optional<NativeQleverExecution> executeQleverPlannerTree(
   if (trace_native) {
     std::fprintf(stderr, "xpod native planner: create tree\n");
   }
+  // Capture the public SELECT scope before the planner adds internal columns.
+  // The parser resolves SELECT * to the variables visible to the query.
+  std::optional<std::vector<std::string>> selected;
+  if (parsed.hasSelectClause()) {
+    selected = publicSelectedVariables(parsed);
+  }
   using Tree = decltype(planner.createExecutionTree(parsed));
   Tree tree = [&]() {
     ScopedQleverDiagnosticsStage parse_plan_stage("parse-plan");
@@ -3150,10 +3156,6 @@ std::optional<NativeQleverExecution> executeQleverPlannerTree(
   size_t qlever_result_width = plan->result_width;
   clearBridgeResultModifiers(plan->root);
   std::optional<BridgeResultModifier> selected_projection;
-  std::optional<std::vector<std::string>> selected;
-  if (parsed.hasSelectClause()) {
-    selected = selectedVariablesFromParsedQuery(parsed);
-  }
   if (selected.has_value()) {
     BridgeResultModifier projection;
     projection.kind = BridgeResultModifierKind::Project;
