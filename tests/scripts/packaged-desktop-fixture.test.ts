@@ -548,18 +548,58 @@ describe('acceptance-only startup observation', () => {
 
 describe('product window navigation', () => {
   const url = 'http://127.0.0.1:49441/device/services';
-  it('joins the product reload of the same page instead of failing', async () => {
-    const waited: string[] = [];
-    await gotoOrJoinSameNavigation({
-      goto: async () => { throw new Error(`goto: Navigation to "${url}" is interrupted by another navigation to "${url}"`); },
-      waitForURL: async target => { waited.push(target); },
-    }, url);
-    expect(waited).toEqual([url]);
+
+  it.each([
+    `goto: Navigation to "${url}" is interrupted by another navigation to "${url}"`,
+    `page.goto: net::ERR_ABORTED at ${url}`,
+  ])('joins a successful product reload after %s', async (message) => {
+    const dispose = vi.fn(async () => {});
+    const waitForFunction = vi.fn(async (ready: (target: string) => boolean, target: string) => {
+      vi.stubGlobal('window', { location: { href: url } });
+      vi.stubGlobal('document', { readyState: 'complete' });
+      const navigation = { name: url, responseStatus: 500 };
+      vi.stubGlobal('performance', { getEntriesByType: () => [ navigation ] });
+      try {
+        expect(target).toBe(url);
+        expect(ready(target)).toBe(false);
+        navigation.responseStatus = 200;
+        navigation.name = `${url}/other`;
+        expect(ready(target)).toBe(false);
+        navigation.name = url;
+        expect(ready(target)).toBe(true);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+      return { dispose };
+    });
+    const goto = vi.fn(async () => { throw new Error(message); });
+    await gotoOrJoinSameNavigation({ goto, waitForFunction }, url);
+    expect(goto).toHaveBeenCalledOnce();
+    expect(waitForFunction).toHaveBeenCalledOnce();
+    expect(dispose).toHaveBeenCalledOnce();
   });
+
+  it('fails when an aborted navigation has no successful replacement', async () => {
+    const page = {
+      goto: async () => { throw new Error('page.goto: net::ERR_ABORTED'); },
+      waitForFunction: async () => { throw new Error('navigation timed out'); },
+    };
+    await expect(gotoOrJoinSameNavigation(page, url)).rejects.toThrow('navigation timed out');
+  });
+
+  it('fails direct HTTP errors and redirects', async () => {
+    const waitForFunction = vi.fn(async () => ({ dispose: async () => {} }));
+    for (const [ ok, destination ] of [[ true, `${url}/other` ], [ false, url ]] as const) {
+      const goto = async () => ({ ok: () => ok, url: () => destination });
+      await expect(gotoOrJoinSameNavigation({ goto, waitForFunction }, url)).rejects.toThrow('requested product page');
+    }
+    expect(waitForFunction).not.toHaveBeenCalled();
+  });
+
   it('still fails on any other navigation error', async () => {
     const page = {
       goto: async () => { throw new Error(`goto: Navigation to "${url}" is interrupted by another navigation to "http://127.0.0.1:49441/other"`); },
-      waitForURL: async () => {},
+      waitForFunction: async () => ({ dispose: async () => {} }),
     };
     await expect(gotoOrJoinSameNavigation(page, url)).rejects.toThrow('/other');
     await expect(gotoOrJoinSameNavigation({ ...page, goto: async () => { throw new Error('net::ERR_CONNECTION_REFUSED'); } }, url)).rejects.toThrow('REFUSED');
