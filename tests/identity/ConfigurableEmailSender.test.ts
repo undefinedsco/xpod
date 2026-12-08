@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { HttpError } from '@solid/community-server';
 import { ConfigurableEmailSender, resolveEmailSenderFrom } from '../../src/identity/ConfigurableEmailSender';
+import { CheckedForgotPasswordHandler } from '../../src/identity/CheckedForgotPasswordHandler';
+import { safeXpodRecoveryMessage } from '../../ui/src/auth/xpod-account-copy';
 
 describe('ConfigurableEmailSender', () => {
   const originalFrom = process.env.CSS_EMAIL_CONFIG_FROM;
@@ -79,5 +82,96 @@ describe('ConfigurableEmailSender', () => {
     expect(sendMailOverride).toHaveBeenCalledWith(expect.objectContaining({
       from: 'Custom Brand <mail@undefineds.cn>',
     }));
+  });
+
+  it('verifyDelivery returns false when host is empty or SMTP verify fails (535) and caches healthy checks', async () => {
+    const unconfigured = new ConfigurableEmailSender({
+      emailConfig: { host: '', port: 587, auth: { user: '', pass: '' } },
+    });
+    expect(await unconfigured.verifyDelivery()).toBe(false);
+
+    const broken = new ConfigurableEmailSender({
+      emailConfig: { host: 'smtp.qq.com', port: 465, auth: { user: 'a@b.cn', pass: 'bad' } },
+    });
+    const verifyFail = vi.fn().mockRejectedValue(new Error('Invalid login: 535 Error: authentication failed'));
+    (broken as unknown as { mailTransporter: { verify: typeof verifyFail } }).mailTransporter = { verify: verifyFail };
+    expect(await broken.verifyDelivery()).toBe(false);
+    expect(await broken.verifyDelivery()).toBe(false);
+    expect(verifyFail).toHaveBeenCalledTimes(1);
+
+    const healthy = new ConfigurableEmailSender({
+      emailConfig: { host: 'smtp.qq.com', port: 465, auth: { user: 'a@b.cn', pass: 'good' } },
+    });
+    const verifyOk = vi.fn().mockResolvedValue(true);
+    (healthy as unknown as { mailTransporter: { verify: typeof verifyOk } }).mailTransporter = { verify: verifyOk };
+    expect(await healthy.verifyDelivery()).toBe(true);
+    expect(await healthy.verifyDelivery()).toBe(true);
+    expect(verifyOk).toHaveBeenCalledTimes(1);
+    healthy.markDeliveryFailure();
+    expect(await healthy.verifyDelivery()).toBe(false);
+  });
+});
+
+describe('CheckedForgotPasswordHandler', () => {
+  function makeDeps(emailSender: ConfigurableEmailSender) {
+    const findByEmail = vi.fn();
+    const generate = vi.fn().mockResolvedValue('record-123');
+    const render = vi.fn().mockResolvedValue('<p>reset</p>');
+    const handler = new CheckedForgotPasswordHandler({
+      passwordStore: { findByEmail } as never,
+      forgotPasswordStore: { generate } as never,
+      templateEngine: { handleSafe: render },
+      emailSender,
+      resetRoute: { getPath: () => 'https://id.undefineds.cn/.account/login/password/reset/' } as never,
+    });
+    return { handler, findByEmail, generate, render };
+  }
+
+  it('returns 503 BEFORE looking up account when SMTP is down (no false 200 and no email enumeration)', async () => {
+    const sender = new ConfigurableEmailSender({
+      emailConfig: { host: 'smtp.qq.com', port: 465, auth: { user: 'a@b.cn', pass: 'bad' } },
+    });
+    (sender as unknown as { mailTransporter: { verify: () => Promise<never> } }).mailTransporter = {
+      verify: async () => { throw new Error('Invalid login: 535'); },
+    };
+    const { handler, findByEmail } = makeDeps(sender);
+
+    await expect(
+      handler.handle({ json: { email: 'known@example.test' } } as never),
+    ).rejects.toSatisfy((error: unknown) => HttpError.isInstance(error) && error.statusCode === 503);
+    await expect(
+      handler.handle({ json: { email: 'unknown@example.test' } } as never),
+    ).rejects.toSatisfy((error: unknown) => HttpError.isInstance(error) && error.statusCode === 503);
+    expect(findByEmail).not.toHaveBeenCalled();
+    expect(safeXpodRecoveryMessage(503)).toContain('邮件服务暂不可用');
+  });
+
+  it('returns 200 silently for unknown email when SMTP is healthy, sends mail for known email, and returns 503 if sendMail throws', async () => {
+    const sender = new ConfigurableEmailSender({
+      emailConfig: { host: 'smtp.qq.com', port: 465, auth: { user: 'support@undefineds.cn', pass: 'ok' } },
+    });
+    const sendMail = vi.fn().mockResolvedValue(undefined);
+    (sender as unknown as { mailTransporter: { verify: () => Promise<boolean>; sendMail: typeof sendMail } }).mailTransporter = {
+      verify: async () => true,
+      sendMail,
+    };
+    const { handler, findByEmail } = makeDeps(sender);
+
+    findByEmail.mockResolvedValueOnce(undefined);
+    const unknownRes = await handler.handle({ json: { email: 'nobody@example.test' } } as never);
+    expect(unknownRes.json).toEqual({ email: 'nobody@example.test' });
+    expect(sendMail).not.toHaveBeenCalled();
+
+    findByEmail.mockResolvedValueOnce({ id: 'pwd-1' });
+    const knownRes = await handler.handle({ json: { email: 'alice@example.test' } } as never);
+    expect(knownRes.json).toEqual({ email: 'alice@example.test' });
+    expect(sendMail).toHaveBeenCalledTimes(1);
+
+    // Sudden SMTP failure during sendMail propagates 503 instead of fake 200.
+    findByEmail.mockResolvedValueOnce({ id: 'pwd-1' });
+    sendMail.mockRejectedValueOnce(new Error('553 Mail from must equal authorized user'));
+    await expect(
+      handler.handle({ json: { email: 'alice@example.test' } } as never),
+    ).rejects.toSatisfy((error: unknown) => HttpError.isInstance(error) && error.statusCode === 503);
   });
 });

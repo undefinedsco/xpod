@@ -161,6 +161,35 @@
       }
     },
     {
+      "comment": "Fail password recovery with 503 before account lookup when SMTP is unconfigured or broken.",
+      "@type": "Override",
+      "overrideInstance": {
+        "@id": "urn:solid-server:default:ForgotPasswordHandler"
+      },
+      "overrideParameters": {
+        "@type": "CheckedForgotPasswordHandler",
+        "passwordStore": {
+          "@id": "urn:solid-server:default:PasswordStore"
+        },
+        "forgotPasswordStore": {
+          "@id": "urn:solid-server:default:ForgotPasswordStore"
+        },
+        "templateEngine": {
+          "@type": "StaticTemplateEngine",
+          "templateEngine": {
+            "@id": "urn:solid-server:default:TemplateEngine"
+          },
+          "template": "@css:templates/identity/password/reset-email.html.ejs"
+        },
+        "emailSender": {
+          "@id": "urn:solid-server:default:EmailSender"
+        },
+        "resetRoute": {
+          "@id": "urn:solid-server:default:ResetPasswordRoute"
+        }
+      }
+    },
+    {
       "@id": "urn:undefineds:xpod:MixDataAccessor",
       "@type": "MixDataAccessor",
       "structuredDataAccessor": {
