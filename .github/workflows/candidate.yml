@@ -1962,6 +1962,30 @@ jobs:
           }
           execFileSync('which', ['xvfb-run'], { stdio: 'ignore' });
           NODE
+      - name: Pull the exact native PostgreSQL image for the owned matrix
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+          SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          registry_dir="$(mktemp -d "${RUNNER_TEMP}/mode-pg-registry.XXXXXX")"
+          trap 'rm -f "$registry_dir/config.json" "$registry_dir/kubeconfig" "$registry_dir/pg-workload.json"; rmdir "$registry_dir"' EXIT
+          export KUBECONFIG="$registry_dir/kubeconfig"
+          printf '%s' "$KUBE_CONFIG_DATA" | base64 --decode > "$KUBECONFIG"
+          node scripts/verify-rc-cluster-target.cjs
+          kubectl -n "$SEALOS_NAMESPACE" get statefulset xpod-rdf-postgres -o json > "$registry_dir/pg-workload.json"
+          pg_authority="$(bun scripts/select-pg-registry-authority.ts \
+            --pg-workload "$registry_dir/pg-workload.json" \
+            --current-image "$PG_REGISTRY_AUTHORITY_IMAGE" \
+            --target-image "$NATIVE_PG_IMAGE")"
+          kubectl -n "$SEALOS_NAMESPACE" get secret "$pg_authority" -o jsonpath='{.data.\.dockerconfigjson}' 2>/dev/null \
+            | base64 --decode 2>/dev/null \
+            | bun scripts/check-qlever-installed-image-conformance.ts --install-registry-config "$registry_dir/config.json"
+          if ! DOCKER_CONFIG="$registry_dir" docker pull --platform "$XPOD_MATRIX_PLATFORM" "$NATIVE_PG_IMAGE" >/dev/null 2>&1; then
+            printf '%s\n' '{"stage":"matrix-postgres-image-pull","errorClass":"authorized-pull-failed"}' >&2
+            exit 1
+          fi
       - name: Prepare mode matrix platform inference credential
         id: platform_provider
         env:
@@ -1989,7 +2013,7 @@ jobs:
         run: |
           set -euo pipefail
           export XPOD_LIVE_PROVIDER_KEY_FILE="${RUNNER_TEMP}/mode-matrix-provider"
-          export XPOD_MATRIX_POSTGRES_IMAGE="ghcr.io/undefinedsco/xpod-rdf-postgres@${NATIVE_PG_IMAGE##*@}"
+          export XPOD_MATRIX_POSTGRES_IMAGE="$NATIVE_PG_IMAGE"
           bun scripts/accept-service-image-modes.ts run "${RUNNER_TEMP}/service-image-modes"
           node scripts/verify-service-image-modes.cjs \
             --directory "${RUNNER_TEMP}/service-image-modes" \
@@ -2132,7 +2156,7 @@ jobs:
           node scripts/verify-service-image-modes.cjs \
             --directory "${RUNNER_TEMP}/service-image-modes" \
             --source-sha "$GITHUB_SHA" --image "$XPOD_MATRIX_IMAGE" --platform "$XPOD_MATRIX_PLATFORM" \
-            --postgres-image "ghcr.io/undefinedsco/xpod-rdf-postgres@${NATIVE_PG_IMAGE##*@}" \
+            --postgres-image "$NATIVE_PG_IMAGE" \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$MATRIX_ATTEMPT" \
             --selection-file "${RUNNER_TEMP}/service-image-mode-authority/selection.safe.json" \
             --artifact-file "${RUNNER_TEMP}/service-image-mode-authority/artifact.original.json" \

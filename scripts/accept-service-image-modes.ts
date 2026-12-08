@@ -564,9 +564,15 @@ export async function runMatrix(options: { image: string; platform: string; sour
   // qualification and its receipt kind is rejected by the release verifier.
   const diagnosticSessionMatrix = options.diagnosticSessionMatrix === true;
   const postgresImage = options.postgresImage;
-  need(diagnosticSessionMatrix && !postgresImage ||
-    typeof postgresImage === 'string' && /^ghcr\.io\/undefinedsco\/xpod-rdf-postgres@sha256:[a-f0-9]{64}$/.test(postgresImage),
-  'Immutable native PostgreSQL matrix image required');
+  const nativePostgresImage = /^ccr\.ccs\.tencentyun\.com\/undefineds\/xpod-rdf-postgres@sha256:[a-f0-9]{64}$/;
+  const diagnosticPostgresImage = /^ghcr\.io\/undefinedsco\/xpod-rdf-postgres@sha256:[a-f0-9]{64}$/;
+  need(
+    (diagnosticSessionMatrix && !postgresImage) ||
+      (typeof postgresImage === 'string' &&
+        (nativePostgresImage.test(postgresImage) ||
+          (diagnosticSessionMatrix && diagnosticPostgresImage.test(postgresImage)))),
+    'Immutable native PostgreSQL matrix image required',
+  );
   need(process.platform === 'linux', 'Owned host-network matrix requires Linux CI');
   need(/^.+@sha256:[a-f0-9]{64}$/.test(options.image) && /^[a-f0-9]{40}$/.test(options.sourceSha), 'Immutable inputs required');
   need(/^[1-9][0-9]*$/.test(options.runId) && /^[1-9][0-9]*$/.test(options.runAttempt), 'Exact run/attempt required');
@@ -683,8 +689,14 @@ export async function runMatrix(options: { image: string; platform: string; sour
     const canonical = YAML.parse(await readFile(path.join(repo, 'docker-compose.acceptance.yml'), 'utf8'));
     delete canonical.services.acceptance;
     if (postgresImage) {
-      await docker('pull-exact-matrix-postgres', ['pull', '--platform', options.platform, postgresImage]);
+      if (diagnosticSessionMatrix) {
+        await docker('pull-exact-matrix-postgres', ['pull', '--platform', options.platform, postgresImage]);
+      }
+      const pgImage = JSON.parse((await docker('inspect-exact-matrix-postgres', ['image', 'inspect', postgresImage])).toString())[0];
+      need(pgImage.RepoDigests?.includes(postgresImage)
+        && `${pgImage.Os}/${pgImage.Architecture}` === options.platform, 'Resolved PostgreSQL image/digest mismatch');
       canonical.services.postgres.image = postgresImage;
+      canonical.services.postgres.pull_policy = 'never';
       canonical.services.postgres.platform = options.platform;
       canonical.services.postgres.healthcheck.test = ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'xpod', '-d', 'xpod'];
     }

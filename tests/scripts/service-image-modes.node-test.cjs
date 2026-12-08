@@ -157,8 +157,20 @@ test('light verifier re-reads every declared safe original and exact source byte
   for(const key of ['sourceSha','image','runId','runAttempt']) await assert.rejects(verifyModeEvidence(artifact,{...expected,[key]:'different'},repo));
   await fsp.unlink(path.join(artifact,'session-cloud-renew/protocol.json')); await assert.rejects(verifyModeEvidence(artifact,expected,repo));
 }));
+test('candidate uses existing CCR authority before running the owned matrix', () => {
+  const root = path.resolve(__dirname, '../..');
+  const workflow = yaml.parse(fs.readFileSync(path.join(root, '.github/workflows/candidate.yml'), 'utf8'));
+  const steps = workflow.jobs.runtime_mode_matrix.steps;
+  const pull = steps.findIndex(step => step.name === 'Pull the exact native PostgreSQL image for the owned matrix');
+  const run = steps.findIndex(step => step.name === 'Verify all modes against the same immutable image');
+  assert.ok(pull >= 0 && pull < run);
+  assert.match(steps[pull].run, /select-pg-registry-authority/);
+  assert.ok(steps[pull].run.includes('docker pull --platform "$XPOD_MATRIX_PLATFORM" "$NATIVE_PG_IMAGE"'));
+  assert.ok(steps[pull].run.includes('trap '));
+  assert.ok(steps[run].run.includes('XPOD_MATRIX_POSTGRES_IMAGE="$NATIVE_PG_IMAGE"'));
+});
 test('candidate matrix evidence binds native PostgreSQL 17 and ABI readiness', () => artifactFixture(async ({repo,artifact,report}) => {
-  const postgresImage = `ghcr.io/undefinedsco/xpod-rdf-postgres@sha256:${'a'.repeat(64)}`;
+  const postgresImage = `ccr.ccs.tencentyun.com/undefineds/xpod-rdf-postgres@sha256:${'a'.repeat(64)}`;
   const input = { ...expected, postgresImage };
   const evidence = path.join(artifact, 'matrix.safe.json');
   await assert.rejects(verifyModeEvidence(artifact,input,repo), /Native matrix PostgreSQL evidence mismatch/);
