@@ -866,8 +866,12 @@ jobs:
             kubectl -n "$SEALOS_NAMESPACE" wait --for=delete "job/$pg_job_name" --timeout=120s
           fi
           rm -rf "$existing_dir"
-          kubectl -n "$SEALOS_NAMESPACE" apply -f "$pg_output"
+          # Apply the Service and StatefulSet first so the bootstrap Job cannot
+          # connect to a previous PostgreSQL revision while it is shutting down.
+          bootstrap_label='app.kubernetes.io/component'
+          kubectl -n "$SEALOS_NAMESPACE" apply -f "$pg_output" -l "$bootstrap_label!=postgres-bootstrap"
           kubectl -n "$SEALOS_NAMESPACE" rollout status statefulset/xpod-rc-rdf-postgres --timeout=900s
+          kubectl -n "$SEALOS_NAMESPACE" apply -f "$pg_output" -l "$bootstrap_label=postgres-bootstrap"
           kubectl -n "$SEALOS_NAMESPACE" wait --for=condition=complete "job/$pg_job_name" --timeout=900s
           kubectl -n "$SEALOS_NAMESPACE" exec -i statefulset/xpod-rc-rdf-postgres -- sh -s < scripts/verify-protected-rc-database.sh
 

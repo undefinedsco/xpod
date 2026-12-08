@@ -293,6 +293,8 @@ CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览�
 
 候选与 stable 已移除 macOS QLever 作业和归档依赖。`local-embedded-rdf3x` 门禁要求本轮应用镜像通过 16 条 SQLite RDF 用例和 9 条检索场景。正式 Node 与 Bun npm 消费者从安装后的包重跑同一套 SQLite 验收，并核对平台包的 Source。
 
+[CSS preview.2 发布作业](https://github.com/undefinedsco/xpod/actions/runs/48127820173/attempts/2) 的四个平台均通过归档安装及 Bun、Node 启动，构建报告记录解包为 315,438,722 字节。npm `@undefineds.co/xpod-css@0.1.0-preview.2` 已可下载，核对的 SHA-256 为 `d67d3b74a5aef587d140c00dfc91fddd701fbddc2f53ab4f5402a96acba917bd`，与候选安装归档一致。注册表复装见同一发布作业。
+
 ### E6 应用镜像与数据库边界
 
 服务 `Dockerfile` 以 Debian slim 为运行基础。构建、公共镜像验收和候选流程无需下载 Linux SQLite QLever 镜像。候选原件继续绑定 Git 源、OCI digest、打包与 `/app` 的运行文件，已安装镜像验收核对应用镜像中没有 SQLite QLever 安装目录或命令配置，并用确切的 PG 镜像验收数据库扩展。Linux SDK 和原生运行时的独立工作流保留。
@@ -314,6 +316,8 @@ CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览�
 本轮通过的 PG 镜像仍是 `ba4a58e…`。§11.2 后续的兼容修复经过原生诊断后，须从合入的源码构建公开 QLever SDK，再用该 SDK 的 digest 构建并核验私有 PG17 镜像。运送到 CCR 后读回目标 digest，将候选的 `NATIVE_PG_IMAGE` 与拟部署的 PG 镜像清单一并核对。新的 staging 候选必须使用这组应用与 PG 镜像重新完成语义、Private17 和三模式验收。生产数据库按独立的[镜像维护流程](operations/postgresql-image-maintenance.md)执行。候选先更新 RC 的 PG digest。生产部署清单应在实际完成 image-only 升级并核对 live 镜像后同步，保留既有 PG/PVC。
 
 [聚合夹具修正 #337](https://github.com/undefinedsco/xpod/pull/337)统一了 SDK 实机检查和夹具契约的 RDF 类型与词法预期。修正后的[原生实机检查](https://github.com/undefinedsco/xpod-pro/actions/runs/48060970765)通过，PR 四项必需 CI 全部通过并合入 staging `a2de91dc`。[正式 SDK 构建](https://github.com/undefinedsco/xpod/actions/runs/48105171110)从该不可变提交完成，原生 adapter 与 runtime 检查均通过。原件 16188822148 与索引 16187599048 已核对源码和脚本哈希，GHCR 回读 digest 为 `sha256:c4277bfbbf43138989daa817cd37c0c6d86db075ba29c46fa130bf3875f1b87e`。[PG17 构建](https://github.com/undefinedsco/xpod-pro/actions/runs/48108821987)绑定该 SDK 和同一个 staging 提交。发布前的私有静态验证发现两项夹具漂移，分别是 RDF 关系比较用的 C++ 测试替身缺少 SDK 接口，以及数值成员检查仍引用旧函数名。该作业在镜像编译前结束，未发布 PG17 镜像。修正只涉及私有测试夹具，两份定向测试共 174 项通过，8 项需要真实依赖的用例按条件跳过。[新 PG17 构建](https://github.com/undefinedsco/xpod-pro/actions/runs/48110379774)使用同一公开源码和 SDK，已通过静态验证及压缩关系崩溃恢复，镜像构建时在 BuildKit 解包 SDK 的阶段耗尽 runner 磁盘。发布流程现于提取静态契约后释放 Docker daemon 中的 SDK 副本，[复验](https://github.com/undefinedsco/xpod-pro/actions/runs/48111624160)使用同一 SDK digest，已通过 PG17 镜像构建、镜像启动检查与 QLever 一致性检查。完整产品集成和 HTTP ACL/ACR 均通过，作业已将验证过的镜像发布到 GHCR。CCR 运送成功，回执 16194655025 验证 GHCR 和 CCR 的 digest 均为 `sha256:08c6d0bd08e97541d7f8459288d01716685b67e490105ffdba024805c103c2f4`。候选的 PG17 镜像输入使用该 CCR digest。[只读检查](https://github.com/undefinedsco/xpod-pro/actions/runs/48120291946) 确认公开 RC 与私有运送使用同一命名空间，现有共享 StatefulSet 运行 `ba4a58e…` 且有 1 个就绪副本。候选从该工作负载选取 CCR 拉取凭据，生产部署清单与数据库保持原状。发布镜像的独立 [W3C 复验](https://github.com/undefinedsco/xpod-pro/actions/runs/48119657212) 从 GHCR 拉取相同 digest，以 `a2de91dc` 的执行器验证 PostgreSQL 17.12 和原生 ABI 1。原件 16195705585 记录 244 项查询通过、3 项按 Pod 数据集策略拒绝、106 项语法通过。夹具维护另见 [xpod-pro #24](https://github.com/undefinedsco/xpod-pro/pull/24)。
+
+[最新 PG17 候选](https://github.com/undefinedsco/xpod/actions/runs/48127717863) 已通过同镜像的完整集成、Private17 和命名空间镜像拉取。[只读诊断](https://github.com/undefinedsco/xpod-pro/actions/runs/48136260336) 确认专用 PostgreSQL StatefulSet 已就绪，先前创建的初始化 Job 因连接被拒绝退出。候选改为先应用 RC PostgreSQL Service 和 StatefulSet，等新副本通过 TCP 探针及 rollout，再创建本轮初始化 Job。修复后的共享 RC 仍需复验。
 
 ### E1 同库性能样本
 
