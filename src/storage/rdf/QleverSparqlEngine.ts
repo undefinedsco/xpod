@@ -17,12 +17,13 @@ import {
   UnsupportedSparqlQueryError,
 } from './RdfSparqlBoundary';
 import { serializeSparqlIri } from './RdfSparqlSerialization';
+import { RdfSparqlBindings } from './RdfSparqlBindings';
 import type {
   RdfEngineLike,
   RdfNativeSparqlResult,
 } from './types';
 
-type QleverBindingsStream = AsyncIterator<QleverBindings> & {
+type QleverBindingsStream = AsyncIterator<RdfSparqlBindings> & {
   metadata(): Promise<{ variables: Variable[] }>;
 };
 
@@ -277,7 +278,7 @@ function parseGraph(result: RdfNativeSparqlResult): Quad[] {
   }
 }
 
-function toBindings(row: Record<string, unknown>, variables: string[]): QleverBindings {
+function toBindings(row: Record<string, unknown>, variables: string[]): RdfSparqlBindings {
   const entries: [Variable, Term][] = [];
   for (const variable of variables) {
     const term = sparqlJsonTerm(row[variable]);
@@ -285,7 +286,7 @@ function toBindings(row: Record<string, unknown>, variables: string[]): QleverBi
       entries.push([ rdfDataFactory.variable(variable) as Variable, term ]);
     }
   }
-  return new QleverBindings(entries);
+  return new RdfSparqlBindings(entries);
 }
 
 function inferVariableNames(rows: Array<Record<string, unknown>>): string[] {
@@ -327,27 +328,4 @@ function sparqlJsonTerm(value: unknown): Term | undefined {
     return rdfDataFactory.literal(term.value);
   }
   return undefined;
-}
-
-class QleverBindings extends Map<Variable, Term> {
-  private readonly byName = new Map<string, Term>();
-
-  public constructor(entries: [Variable, Term][]) {
-    super(entries);
-    for (const [ variable, term ] of entries) {
-      this.byName.set(variable.value, term);
-    }
-  }
-
-  public override get(key: string | Variable): Term | undefined {
-    return typeof key === 'string'
-      ? this.byName.get(key)
-      : this.byName.get(key.value) ?? super.get(key);
-  }
-
-  public override has(key: string | Variable): boolean {
-    return typeof key === 'string'
-      ? this.byName.has(key)
-      : this.byName.has(key.value) || super.has(key);
-  }
 }

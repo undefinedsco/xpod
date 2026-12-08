@@ -109,18 +109,19 @@ pi 的扩展包是普通 npm 包：只放自己的代码，依赖写在 `depende
   | API | 约 0.3 MB，均由依赖自行按平台选择 | 跨平台单包，依赖安装时解析 |
   | `pi-durable` | 设备库与 Pi SDK，约 8 MiB，无原生文件 | 不单独发布，随 API 一起发布（2026-12-06） |
   | `claude-acp`、`codex-acp` | 适配器原生二进制、按平台的 ripgrep | 按平台拆包 |
-  | CSS | QLever 原生运行时 | 按平台拆包 |
+  | CSS | SQLite 的平台依赖由安装器选择 | 跨平台单包，依赖安装时解析 |
   | AFS | AgentFS 原生 helper | 按平台拆包 |
 - 包内只有本模块构建出的文件（`dist`、`entry.mjs`、`static`）、`LICENSE`、`NOTICE`、SBOM，以及：
   - `package.json` 的 `dependencies`：生产者实际安装闭包里每个外部包的确切版本；
   - `bun.lock`：锁定整棵依赖树的版本与 integrity；
+  - CSS 依赖的同源 AFS 和 Xpod Client workspace：各自作为随包归档由 `xpodModule.files` 绑定，冻结安装从同一份归档解析直接及传递引用；
   - `patches/` 与 `patchedDependencies`：需要补丁的依赖（`jose`、`@inrupt/*`、comunica 的 undici 入口等）。现在以 `postinstall` 脚本打的补丁先转成 bun 补丁文件，因为安装时不运行任何脚本。
 - `xpodModule.files` 只覆盖包内文件；新增 `xpodModule.install = { lockfile: 'bun.lock' }` 表示需要安装依赖。
 
 ### 10.3 安装（`ModuleStore`）
 
 1. 下载、核对 integrity、扫描、解包、按 `xpodModule.files` 逐文件校验（与现在相同）。
-2. 在暂存目录运行 `bun install --frozen-lockfile --ignore-scripts --production`。bun 按锁文件核对每个依赖的 integrity，平台可选依赖按本机选择；锁文件与 `package.json` 不一致即失败。
+2. 在暂存目录运行 `bun install --frozen-lockfile --ignore-scripts --production`。bun 按锁文件核对每个依赖的 integrity，平台可选依赖按本机选择；锁文件与 `package.json` 不一致即失败。macOS 使用写时复制，Linux 使用普通复制，两者的安装文件均独立于共享缓存。
 3. 安装完成后对 `node_modules` 生成本机清单（路径、大小、sha256），写入本机安装记录；之后每次启动按它校验，与包内文件同一套校验。
 4. 原子落盘到版本目录，再切换当前指针（与现在相同）。失败时暂存目录整体清理，不留半装状态。
 
@@ -154,5 +155,5 @@ pi 的扩展包是普通 npm 包：只放自己的代码，依赖写在 `depende
 | P6 | Pi Durable 不再单独发布（2026-12-06）：RC 线上任务验收揭示 `@undefineds.co/xpod-pi-durable-*` 从未发布，Local 运行任务时 `Module pi-durable is unavailable (404)`。设备库随 API 发布，`InstalledPiDurableModule` 直接加载内置库；`module-release` 删除 Pi Durable 的构建、安装、回读与提升任务及 `prepare-pi-durable.ts`。保留的 `physical-module-archive.ts` 改动：跨平台模块（API）打包时清单平台即写 `any`，`check-package.ts` 对其要求 `any`，桌面预置种子与安装共用同一平台匹配 |
 | P7 | API 公开发布（2026-12-06 用户决定）：`stamp-repository.ts` 不再拒绝把 API 包标为可公开，公开发布只依据发布检查本身：许可证检查（拦下不允许的许可与需要提供源码的依赖）、NOTICE、四平台安装验收和 npm provenance。生产脚本记录的第三方许可原文补集仍在 `provenance/terms`，补齐属于后续工作，不再阻断发布 |
 | P8 | API 首发完成（2026-12-06）：`@undefineds.co/xpod-api@0.0.0-preview.1`，`latest` 与 `next` 均指向它，注册表回读与四平台安装验收通过。**新包首次发布**会走 npm 分阶段发布：npm 先建 `0.0.0-stage` 占位版本，真实版本在维护者于 npmjs.com 包页面批准（或 `npm stage list/approve`，需 2FA）前对外 404，发布后的回读会超时失败。批准后重跑失败的 `verify` 即可。已存在的包不受影响。以后首发 CSS、AFS 等新包同样需要维护者批准一次 |
-| P9 | CSS 进入 `module-release`（2026-12-06）：`css-native` 在同一次运行里调用 `build-qlever-macos-runtime.yml` 构建 QLever 原生运行时，`css-build` 在 macos-15 上运行 `css-module-producer.py`，随后与 API 相同地盖章、包检查（读完整产物）、转为安装时依赖形态，并在同一 runner 上经 CLI 安装、以 Bun 和 Node 启动；发布后 `css-registry-install` 对注册表副本再做一次。目前只有 darwin-arm64 有原生生产者（`scripts/module-product-targets.ts`），其余平台待原生生产者补齐后加入。CSS 生产者接受 `module-release.yml` 的 `workflow_dispatch`，原生作业名为 `css-native / build` |
+| P9 | CSS 使用单个 `@undefineds.co/xpod-css` 包。 `css-build` 在 Linux x64 生成并检查完整闭包，再转换为安装时依赖归档 `css.tgz`。 `css-install` 在四个平台用 CLI 安装同一归档并用 Bun 和 Node 启动，通过后才发送发布。 `css-registry-install` 在四个平台检查注册表副本，通过后才提升。CSS 生产中无需构建 QLever。四平台工作流实跑待完成 |
 | P10 | AFS 进入 `module-release`（2026-12-06）：`afs-native` 在同一次运行里调用 `agentfs-native-acceptance.yml` 构建四个平台的原生 helper；`afs-build` 按平台在对应 runner 上取本次运行的原生 ZIP（产物须属于本次运行，ZIP 摘要须等于产物摘要），从 ZIP 内的 `final.json` 与 `native-receipt.json` 推出钉值，交给 `afs-module-producer.py`，原有的原生核对据此核验归档、helper、回执与源码；随后与 API 相同地盖章、包检查、转为安装时依赖形态，并经 CLI 安装、以 Bun 和 Node 运行；发布后 `afs-registry-install` 在四个平台对注册表副本再做一次。不再依赖 `scripts/agentfs-native-ci/mounted/native-authority.json` 里钉住的旧产物（保留 14 天，2026-12-08 过期） |

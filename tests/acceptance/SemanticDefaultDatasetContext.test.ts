@@ -6,7 +6,7 @@ import {
   type SemanticFixtureCase,
 } from '../../src/acceptance/RdfSemanticConformance';
 import { queryNativeSemanticCase } from '../../src/acceptance/QleverSemanticConformance';
-import { runPublicRdfQuerySemanticCase } from '../../src/acceptance/PublicCloudSemanticConformance';
+import { runEmbeddedRdfQuerySemanticCase } from '../../src/acceptance/PublicCloudSemanticConformance';
 
 /** Boundary unit coverage for the reviewed top-level `defaultDataset`.
  *
@@ -121,18 +121,20 @@ describe('resolver and validator contract', () => {
   });
 });
 
-describe('public RDF query authority cannot represent a dataset declaration', () => {
-  it('rejects a declared physical dataset with explicit evidence', async () => {
-    // `RdfQuerySparqlEngine` accepts `timeoutMs` only, so the public path fails
-    // closed before any query. Minimal stub: the guard throws first.
+describe('embedded semantic conformance dataset boundary', () => {
+  it('rejects invalid dataset declarations before forwarding a query', async () => {
+    const query = vi.fn();
     const engine = {
       open: async () => {},
       close: async () => {},
       refreshDerivedIndexes: async () => {},
+      query,
     } as unknown as RdfEngineLike;
 
     await expect(
-      runPublicRdfQuerySemanticCase(engine, baseCase({ defaultDataset: 'physical' }), 1_000, 'pg-public'),
-    ).rejects.toThrow(/public RDF query authority cannot represent defaultDataset='physical'/u);
+      runEmbeddedRdfQuerySemanticCase(engine, baseCase({ defaultDataset: 'graph' as never }), 1_000, 'pg-public'),
+    ).rejects.toThrow(/unsupported defaultDataset/u);
+
+    expect(query).not.toHaveBeenCalled();
   });
 });

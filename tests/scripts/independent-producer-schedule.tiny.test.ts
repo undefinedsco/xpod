@@ -1,5 +1,4 @@
 import { readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -25,25 +24,11 @@ describe('independent module producer scheduling', () => {
     const workflow = load('css-module-product.yml');
     expect(workflow.on.pull_request.branches).toEqual(['staging', 'main']);
     expect(workflow.jobs.contract.if).toBeUndefined();
-    for (const name of ['native', 'products', 'pending-native-sources']) {
-      expect(workflow.jobs[name].if).toBe("${{ github.event_name == 'workflow_dispatch' }}");
-    }
-    expect(workflow.jobs.products.needs).toEqual(['contract', 'native']);
-    expect(workflow.jobs.products.strategy['max-parallel']).toBe(1);
-    expect(workflow.jobs.native.uses).toBe('./.github/workflows/build-qlever-macos-runtime.yml');
-  });
-
-  it('preserves exact controlled CSS native workflow bytes for its existing SDK route', () => {
-    const workflow = load('css-native-products.yml');
+    expect(workflow.jobs.products.if).toBe("${{ github.event_name != 'pull_request' }}");
+    expect(workflow.jobs.products.needs).toBe('contract');
+    expect(workflow.jobs.products['runs-on']).toBe('ubuntu-24.04');
+    expect(workflow.jobs.native).toBeUndefined();
     expect(workflow.on.push.branches).toEqual(['staging']);
-    expect(workflow.on.workflow_dispatch.inputs.target.default).toBe('all');
-    expect(workflow.jobs.contract.if).toBeUndefined();
-    expect(workflow.jobs.targets.if).toBeUndefined();
-    const bytes = readFileSync(path.join(root, '.github/workflows/css-native-products.yml'));
-    expect(createHash('sha256').update(bytes).digest('hex'))
-      .toBe('601aa8fe01ee1367be4e97dc6e868d7bc3e79ed1fea5e8f9531aa759e78d7d51');
-    expect(workflow.jobs.targets.needs).toBe('contract');
-    expect(workflow.jobs.targets.strategy['max-parallel']).toBe(1);
   });
 
   it('gives AFS a cheap automatic contract and manual mounted acceptance', () => {

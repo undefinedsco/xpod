@@ -20,7 +20,7 @@ producer job 的终态判定以**保留的原始 job 记录**为准，而不是�
 
 Windows 保留平台默认 shell/PATH。完整 build 产生的 UI 变化由 Vite 与验收器共用 `ui/build-targets.json` 声明输出边界：旧的 tracked 输出删除记录与本次 Rollup/publicDir 产物清单分别验证，保留完整 Git 状态；源码、锁文件和未知静态文件漂移继续阻断。不能通过忽略整个 `static/` 绕过源码检查。
 
-`candidate.yml` 通过 reusable workflow 让完整矩阵与只读 RC 前置检查并行运行；SDK 解析/构建和共享 RC 的 `deploy_and_accept` 都不等待矩阵结果（部署不读取矩阵的任何输出；macOS 托管 runner 排队曾让部署多等一个多小时），矩阵成功由 `finalize_acceptance` 强制要求。finalize 再校验 exact SHA、同次 RC run 的全部通道及原始日志/pack 摘要，并将 `compat.receipt.json` 和原件一并放入 `release-acceptance-${GITHUB_SHA}` 的 `compat/`。`release.yml` 从同一个 accepted artifact 重验 `legacy-root-compat`，不接受另一轮矩阵或手填通过标记。部分重跑按每条通道的最新实际 attempt 判定，不能退回旧的成功 attempt。
+`candidate.yml` 通过 reusable workflow 让完整矩阵与只读 RC 前置检查并行运行；服务镜像构建和共享 RC 的 `deploy_and_accept` 都不等待矩阵结果（部署不读取矩阵的任何输出；macOS 托管 runner 排队曾让部署多等一个多小时），矩阵成功由 `finalize_acceptance` 强制要求。finalize 再校验 exact SHA、同次 RC run 的全部通道及原始日志/pack 摘要，并将 `compat.receipt.json` 和原件一并放入 `release-acceptance-${GITHUB_SHA}` 的 `compat/`。`release.yml` 从同一个 accepted artifact 重验 `legacy-root-compat`，不接受另一轮矩阵或手填通过标记。部分重跑按每条通道的最新实际 attempt 判定，不能退回旧的成功 attempt。
 
 2026-10-15 的 [run 38750639516](https://github.com/undefinedsco/xpod/actions/runs/38750639516) 实际 checkout 为 `0b5aad17fdc2bd17b017d3d2a3119c062689ed90`，事件 head 为 `1ac0526d676e59a240a1bd3f665ea54b275d2fa3`。Node 9/9 成功（包含 Windows 22/24/25），Bun 9/9 失败，verify 阻断。Windows tar listing 和正常 UI 输出误判未再现；原 Bun registry 安装兼容阻塞仍未解决，不能将 wrapper 修复或矩阵拆分视为整体兼容/发布资格通过。具体 GNU tar/PATH 根因仍未由旧失败日志证明。
 
@@ -100,10 +100,9 @@ policy 为空。上线前必须补齐分支与环境策略；创建/推送 stagi
    `ghcr.io/undefinedsco/xpod@sha256:<64-hex>`。
 5. RC workflow 将该 digest 部署到 `https://id-rc.undefineds.cn` 并运行公开
    和认证验收。
-6. 同一个 workflow 在 macOS ARM64 构建并实测原生 QLever runtime，运行真实
-   RDF、FTS、VEC Local conformance，但 RC 不向 npm 发布任何包。
+6. 同一个 workflow 从本轮应用镜像实际执行 SQLite RDF、FTS、VEC 验收，并与独立 PostgreSQL 镜像中的 QLever 对照。RC 不向 npm 发布任何包。
 7. 同一个 workflow 构建带 ad-hoc 签名、未 notarize 的 macOS ARM64 桌面产物，并验证版本、
-   QLever runtime、manifest、真实自更新及同包真实权限操作。**各端独立验收**：服务（容器 + npm）
+   随包 Bun 和 CLI、真实自更新及同包真实权限操作。**各端独立验收**：服务（容器 + npm）
    与桌面各自产出凭证，桌面失败不阻塞服务提升。
 8. 服务验收成功后上传 acceptance artifact：artifact name 是 `release-acceptance-${GITHUB_SHA}`，artifact 内文件是 `release-acceptance.json`，它是服务
    stable promotion 的唯一凭证；桌面验收成功后另行上传 `desktop-acceptance-${GITHUB_SHA}`
@@ -137,8 +136,7 @@ policy 为空。上线前必须补齐分支与环境策略；创建/推送 stagi
 - **产物源码恒为 stable tag。** workflow 的 runner ref 只是 CI 入口，可以指向包含工作流修复的
   reviewed ref（例如临时 repair 分支），但 packaged 源码只取输入 `tag` 解析出的
   `refs/tags/<tag>^{commit}`：guard job 用 workflow ref 的 checkout 运行修正后的脚本，自行解析该
-  tag commit，并在 tag 严格为 `vX.Y.Z` 时把它作为 `source_sha` 输出。构建、QLever 原件重取
-  （`QLEVER_SOURCE_SHA`）、验收证据、artifact 名称与 `XPOD_ACCEPTED_SHA` 全部绑定这个已核验的
+  tag commit，并在 tag 严格为 `vX.Y.Z` 时把它作为 `source_sha` 输出。桌面构建、验收证据、artifact 名称与 `XPOD_ACCEPTED_SHA` 全部绑定这个已核验的
   `source_sha`，不是 `github.sha`。因此 CI 修复可以直接对已打 tag 运行，不需要移动/重建 tag，
   也不会把 runner ref 的代码打包进桌面产物。不要为此新增第二套发布 workflow；若临时 repair ref
   需要进入 `rc` Environment，用完成后即删除的精确 ref policy，并在发布结束后核对清理。
@@ -149,7 +147,7 @@ policy 为空。上线前必须补齐分支与环境策略；创建/推送 stagi
 服务与桌面共用**一条版本线**：根 `package.json` 的 `version` 是唯一来源，桌面构建时写入同一版本。
 版本号表示一次源码快照，不表示某一端；各端只发布自己验收通过的版本，允许跳号。
 
-- 桌面内置同版本的服务端代码（本地 CSS/API 与 QLever runtime），也只与同版本服务一起验收过，所以
+- 桌面内置同版本的服务端代码（本地 CSS），也只与同版本服务一起验收过，所以
   "桌面 X.Y.Z" 只在生产服务已是 X.Y.Z 后发布（`desktop-release-guard.cjs` 强制）。
 - 两端都通过：同一版本一起发布。只有服务通过：只发服务，桌面停在上一版（如 0.4.31）。
 - 只需修桌面时同样升版本，让服务与桌面在同一候选中验收后一起发布；服务端源码未变时只是复用已验收
@@ -386,7 +384,7 @@ Apache-2.0 future 许可，生效日 2029-07-30）。发行必须随包附上**�
   `xpodEmbeddedSource` 路径（必须留在包根内）与存在性，重算 manifest 摘要，并把 archive、
   license、embed docs、docs sha 清单与 NOTICE 逐项对 pin/manifest 契约复核；不信任自报摘要。
 - 桌面 `desktop/package.json` 的 `extraResources: runtime` 直接携带平台包的 `SOURCE/`。
-- 桌面使用随包的 Bun + CLI 启动默认 CSS/API 能力，构建时必须封入两者的完整模块清单；首次启动不依赖 npm 下载。安装包中的模块只作只读 seed，导入 `userData` 下按 manifest 内容标识隔离的目录后，继续走同一套 ModuleStore 校验和生命周期锁。API 能力在候选版本改写前从干净源码生产，之后仅校验并消费其绑定产物；CSS 复用已验收的 QLever 原始 ZIP、tar、验收记录及真实 source SHA。两种模块的独立版本均以各自产物为准。
+- 桌面使用随包的 Bun 和 CLI 启动本地 CSS 与 API。随包的 CSS 是只读 seed，导入 `userData` 后使用同一套 ModuleStore 校验和生命周期锁。CSS 在 SQLite 上使用内嵌 RDF-3X。API 由 ModuleStore 按 seed 固定的版本安装，RC 使用本次源码生成的 API 归档。
 - pin 是程序侧构建声明，不引入用户配置；升级 `inngest-cli` 时必须同步 pin 并重新验证。
 
 **§13 网络服务注意**：`EmbeddedInngestService` 默认以 `127.0.0.1` spawn Inngest dev/server，
@@ -401,7 +399,7 @@ Apache-2.0 future 许可，生效日 2029-07-30）。发行必须随包附上**�
 `desktop/scripts/packaged-update-acceptance.mjs` 跑通“旧包 → 新包自动安装并重启”。
 链路、配置与验收证据见 [`docs/desktop-self-update.md`](desktop-self-update.md)。
 
-Linux QLever SDK/runtime 镜像先加载到 CI runner 执行真实冒烟，再由同一个
+应用镜像独立构建。Linux QLever SDK/runtime 的独立工作流先将镜像加载到 CI runner 执行真实冒烟，再由同一个
 BuildKit builder 复用热缓存直接推 registry；不要再用 `docker push` 转发 daemon
 本地镜像。上传后必须从 immutable registry digest 解析实际 `linux/amd64` manifest，
 核对其 config digest 与已测镜像 ID 一致（不能拿 attestation index digest 比较），
@@ -498,7 +496,7 @@ stable promotion 校验以下内容：
   `gateway-key`、`ai-connections`、`models`、`chat`、`rc-pod-sparql`、
   `rc-builtin-models-chat`、`rc-matrix-collaboration`、`rc-browser-consent`、`task-approval`、
   `native-sparql`、`native-public16`、`native-private17`、
-  `native-namespace-pull`、`qlever-local`、`package-consumers`、
+  `native-namespace-pull`、`local-embedded-rdf3x`、`package-consumers`、
   `legacy-root-compat` 和 `runtime-mode-matrix`。`desktop` 不在服务凭证中，见"各端独立验收与发布"。
 
 `deployed-digest` 证明 RC Deployment 运行的是 accepted digest，
@@ -664,20 +662,7 @@ tarball 损坏、integrity 不匹配、出现重复成员、路径穿越、链�
 
 ## 构建耗时与缓存
 
-RC 里最重的一环是 `build_qlever_macos_runtime`（macOS ARM64 原生运行时）。
-它现在优先精确复用完整 runtime，命中时不进入编译；原生输入和工具链身份变化或缓存失效
-才回到构建路径。每次复用都重新校验摘要并运行原生 smoke，不能复用旧候选的整体验收结论。
-此前仅用 ccache 做增量时，构建步曾实测 **23.1 分钟（冷）→ 1.5 分钟（暖）**，暖启动
-631 次编译命中 630 次（99.8%，只有 1 次新增未命中），签名的 smoke 验收照常通过。
-缓存体积只有约 0.1 GiB，恢复代价可忽略。
-
-**GitHub 的缓存在分支间是隔离的**：一个 run 只能恢复自己分支的缓存和默认分支
-（main）的缓存，永远读不到别的分支的。以下为迁移到单一 staging 分支前的历史缓存分析：只在 `release/*` 上跑这个 workflow
-时，每条新的 release 分支第一次都是全量冷编译。workflow 已经在 main 上按
-`qlever/**` 路径触发来"预热"默认分支缓存，新 release 分支才会一上来就是暖的。
-改 QLever 版本或构建脚本会让缓存键轮换，这是有意的：键只决定恢复哪个压缩包，
-能不能用由 ccache 自己重新哈希编译器和源码决定，恢复错了最多是一次 miss，
-不会产出错误二进制。
+RC 的 macOS 作业负责桌面产物与验收。SQLite 查询随应用交付，旧的 macOS QLever 作业已移除。
 
 `publish_qlever_runtime_sdk` 与 `publish_qlever_local_runtime` 另有 BuildKit
 GHA 缓存（scope `qlever-runtime-sdk`）和"复用已有 SDK 镜像"两条增量路径。缓存
@@ -712,10 +697,9 @@ GHA 缓存（scope `qlever-runtime-sdk`）和"复用已有 SDK 镜像"两条增�
   selection/main artifact tuple；缺失或不匹配会在构建前 fail closed（module
   既有 profile 契约不变）；
 - SDK 的 build source SHA 与当前 app consumer SHA 分开绑定：复用旧 SDK 不要求
-  旧 SDK revision 等于仅 app 变化的新提交，app master 记录 SDK 自己的
-  source/run/head 与当前 app 关系；当前候选的兼容通道与 28 项检查与 SDK 解析
-  **并行**，其中兼容通道由 `finalize_acceptance` 强制要求（不再挡共享 RC 部署）、28 项检查在部署验收阶段运行，
-  不能反过来作为 SDK 解析/构建前置。
+  旧 SDK revision 等于仅 app 变化的新提交。使用 SDK 的独立诊断记录 SDK 自己的
+  source/run/head 与 app 的关系。应用候选的兼容矩阵由 `finalize_acceptance` 强制要求，
+  28 项服务检查在部署验收阶段运行。
 
 **`normal-build-v1` 明确保留与移除的证明**：保留精确 source SHA、profile/target、
 完整 64-hex 输入身份、patch/dependency/toolchain recipe 字节、不可变 OCI
@@ -744,11 +728,7 @@ master，诊断附件不能作为发布通过的证据。
 
 | 作业 | runner | 实测 | 并行度 |
 |---|---|---|---|
-| `build_qlever_macos_runtime` | `macos-15-arm64` | `cpus=3`、内存 7 GiB | 推导为 3（= 每 2 GiB 一个作业的上限，也是核数）；值由 `Resolve build parallelism` 步骤算出并打进日志 |
 | `publish_qlever_runtime_sdk` | `ubuntu-24.04` | BuildKit 日志 `CPUs: 4` | 4（与 Dockerfile 默认值一致；此前 workflow 把它覆盖成 2，只用了一半机器） |
-
-macOS 那条原先硬编码 3——实测证明这台机器**本来就没有欠并行**，改成推导是为了
-让更大的 runner 不被静默浪费，并把依据写进日志。SDK 那条则是真的只用了一半。
 
 SDK 冷编译（BuildKit 无缓存）的实测对比——同一镜像、同一 runner，只差并行度：
 
@@ -784,7 +764,7 @@ bun run test -- \
   tests/scripts/production-diagnostics-workflow.test.ts \
   tests/scripts/release-docs.test.ts \
   tests/scripts/prepare-rc-authenticated-smoke.test.ts
-bunx github-actionlint .github/workflows/build-qlever-macos-runtime.yml .github/workflows/candidate.yml .github/workflows/release.yml .github/workflows/deploy.yml
+bunx github-actionlint .github/workflows/candidate.yml .github/workflows/release.yml .github/workflows/deploy.yml
 bun run build:ts
 bun run test:integration
 ```

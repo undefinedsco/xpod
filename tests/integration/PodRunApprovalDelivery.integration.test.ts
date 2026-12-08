@@ -252,14 +252,16 @@ async function verifyDecision(
       const runs = await pod.listRuns({ thread }, context);
       expect(runs).toHaveLength(1);
       expect(runs[0]).toMatchObject({ status: 'waiting_input' });
-      return { approval: approvals[0], runId: runs[0].id };
+      // The waiting projection and the approval delivery marker settle in separate writes.
+      const before = await runMetadata(runs[0].id);
+      const oldAttempt = before.projection.attemptId;
+      expect(before.delivery).toMatchObject({ deviceId: scope.deviceId, attemptId: oldAttempt, receipts: {} });
+      expect(Object.values(before.delivery!.bindings)).toHaveLength(1);
+      return { approval: approvals[0], runId: runs[0].id, before, oldAttempt };
     }, { timeout: 10_000 });
+    const { before, oldAttempt } = pending;
     expect(modelInputs).toHaveLength(1);
     expect(receipts).toEqual([]);
-    const before = await runMetadata(pending.runId);
-    const oldAttempt = before.projection.attemptId;
-    expect(before.delivery).toMatchObject({ deviceId: scope.deviceId, attemptId: oldAttempt, receipts: {} });
-    expect(Object.values(before.delivery!.bindings)).toHaveLength(1);
     // The pending state must stay paused while a decision really is outstanding.
     const pendingSession = await readApprovalSession(pending.approval);
     expect(pendingSession.row).toMatchObject({ owner: scope.webId, status: 'paused' });

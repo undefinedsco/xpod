@@ -33,6 +33,7 @@ import {
 } from '../../../src/storage/rdf';
 import type { RdfQueryCacheScopeDescriptor } from '../../../src/storage/rdf/types';
 import { rdfTermValueHead } from '../../../src/storage/rdf/RdfTermDictionary';
+import { RdfSparqlAdapter } from '../../../src/storage/rdf/RdfSparqlAdapter';
 
 const { literal, namedNode, quad } = DataFactory;
 
@@ -62,6 +63,93 @@ function stringList(value: unknown): string[] {
 }
 
 describe('PostgresRdfEngine', () => {
+
+  it('preserves SPARQL aggregate term types and numeric errors in PGlite', async () => {
+    const engine = new PostgresRdfEngine({ driver: 'pglite' });
+    const basePath = 'https://pod.example/totals/';
+    const graph = namedNode(basePath + 'values.ttl');
+    const p = namedNode('urn:amount');
+    const decimal = namedNode('http://www.w3.org/2001/XMLSchema#decimal');
+    const valid = namedNode('urn:valid');
+    const invalid = namedNode('urn:invalid');
+    try {
+      await engine.open();
+      await engine.put([
+        quad(valid, p, literal('9007199254740992.1', decimal), graph),
+        quad(valid, p, literal('0.2', decimal), graph),
+        quad(invalid, p, literal('1', decimal), graph),
+        quad(invalid, p, namedNode('urn:not-a-number'), graph),
+      ]);
+      const compiled = new RdfSparqlAdapter().compile(
+        'SELECT ?g (SUM(?n) AS ?sum) (AVG(?n) AS ?avg) WHERE { ?g <urn:amount> ?n } GROUP BY ?g ORDER BY ?g',
+        basePath,
+      );
+      expect((await engine.query(compiled.query)).bindings).toEqual([
+        { g: invalid },
+        { g: valid, sum: literal('9007199254740992.3', decimal), avg: literal('4503599627370496.15', decimal) },
+      ]);
+    } finally {
+      await engine.close();
+    }
+  });
+
+  it('evaluates independent SPARQL MINUS and preserves Unicode language-tagged results', async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), 'xpod-pg-rdf-minus-'));
+    const engine = new PostgresRdfEngine({ driver: 'pglite', dataDir });
+    const basePath = 'https://pod.example/alice/';
+    const graph = namedNode(`${basePath}messages.ttl`);
+    const blocked = namedNode('urn:blocked');
+    const allowed = namedNode('urn:allowed');
+    const rule = namedNode('urn:rule');
+    const type = namedNode('http://www.w3.org/1999/02/22-rdf-syntax-ns#type');
+
+    try {
+      await engine.open();
+      await engine.put([
+        quad(blocked, type, namedNode('urn:Message'), graph),
+        quad(allowed, type, namedNode('urn:Message'), graph),
+        quad(rule, type, namedNode('urn:Rule'), graph),
+        quad(rule, namedNode('urn:applies'), blocked, graph),
+        quad(namedNode('urn:unbound-rule'), type, namedNode('urn:Rule'), graph),
+      ]);
+      const query = new RdfSparqlAdapter().compile(
+        `SELECT ?message (SUBSTR("👪a"@en, 1, 1) AS ?prefix) WHERE {
+          ?message a <urn:Message> .
+          MINUS { ?rule a <urn:Rule> OPTIONAL { ?rule <urn:applies> ?message } }
+        }`,
+        basePath,
+      );
+      const result = await engine.query(query.query);
+      expect(result.bindings).toEqual([{ message: allowed, prefix: literal('👪', 'en') }]);
+      const otherGraph = namedNode(`${basePath}other.ttl`);
+      await engine.put(quad(blocked, type, namedNode('urn:Message'), otherGraph));
+      const graphMinus = (subject: string) => new RdfSparqlAdapter().compile(
+        `SELECT ?message ?g WHERE {
+          GRAPH ?g { ?message a <urn:Message> MINUS { ?rule <urn:applies> ${subject} } }
+        } ORDER BY ?message ?g`,
+        basePath,
+      ).query;
+      expect((await engine.query(graphMinus('?other'))).bindings).toEqual([
+        { message: allowed, g: graph }, { message: blocked, g: graph }, { message: blocked, g: otherGraph },
+      ]);
+      expect((await engine.query(graphMinus('?message'))).bindings).toEqual([
+        { message: allowed, g: graph }, { message: blocked, g: otherGraph },
+      ]);
+      const scopedFilter = new RdfSparqlAdapter().compile(
+        `SELECT ?rule WHERE {
+          BIND(<urn:blocked> AS ?target)
+          { ?rule <urn:applies> ?message . FILTER(?message = ?target) }
+        }`,
+        basePath,
+      );
+      expect((await engine.query(scopedFilter.query)).bindings).toEqual([]);
+
+    } finally {
+      await engine.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it('treats an access-scoped default graph as the union of persisted Pod documents', async () => {
     const dataDir = await mkdtemp(path.join(tmpdir(), 'xpod-postgres-rdf-default-union-'));
     const engine = new PostgresRdfEngine({ driver: 'pglite', dataDir });
@@ -6411,7 +6499,7 @@ it('keeps PostgreSQL RDF planning statistics exact without an asynchronous proje
       options_rdfAccelerationProfile: 'pg-hot-operators',
       options_autoOpen: true,
     });
-    expect(engine).not.toHaveProperty('options_nativeSparqlEnabled');
+    expect(engine.options_nativeSparqlEnabled).toBe(true);
     expect(engine).not.toHaveProperty('options_nativeSparqlRequired');
     expect(textIndex).toMatchObject({
       '@type': 'PostgresRdfTextIndex',

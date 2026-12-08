@@ -237,7 +237,12 @@ it('starts explicit and omitted-device Pi Agents through the installed API and p
 
     // The verified device belongs to this owner/Pod. A declared default request
     // naming another Pod must refuse without enrolling or writing either Pod.
-    const beforeForeign = (await threads()).data.map(entry => entry.id).sort();
+    // Wait for both already-accepted threads to reach the Pod so their
+    // asynchronous projections cannot be mistaken for writes by the refusal.
+    const beforeForeign = [ordinaryThread!.id, threadId, omittedThread].sort();
+    await vi.waitFor(async () => {
+      expect((await threads()).data.map(entry => entry.id).sort()).toEqual(beforeForeign);
+    }, { timeout: 12_000 });
     const foreignWorkspace = await post('/v1/chatkit', {
       type: 'threads.create',
       metadata: { runtime: { runner: { type: 'pi', protocol: 'pi' } } },

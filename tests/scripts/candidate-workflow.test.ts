@@ -205,26 +205,25 @@ esac
     expect(uploadIndex).toBeGreaterThan(cleanupIndex);
   });
 
-  it('builds the current diagnostic runtime locally while preserving independent native provenance', async () => {
+  it('builds the current diagnostic runtime locally and binds it to the checkout', async () => {
     const workflow = await loadWorkflow();
     const job = workflow.jobs.task_runtime_diagnostic;
     expect(job.permissions).toEqual({ contents: 'read', packages: 'read' });
     expect(job.env.DIAGNOSTIC_RUNTIME_SOURCE_SHA).toBe('${{ github.sha }}');
-    expect(job.env.DIAGNOSTIC_NATIVE_SOURCE_SHA).toBe('35dce6f1fc5f69b189b695d5321d68e9c0df9331');
+    expect(job.env.DIAGNOSTIC_NATIVE_SOURCE_SHA).toBeUndefined();
     const build = job.steps.find((step: { name?: string }) => step.name === 'Build current source only for local Task diagnostics');
     expect(build.with).toMatchObject({ context: '.', file: './Dockerfile', target: 'runtime',
       platforms: 'linux/amd64', load: true, push: false });
     expect(build.with['cache-to']).toBeUndefined();
-    expect(build.with['build-args']).toContain('XPOD_QLEVER_LOCAL_RUNTIME_IMAGE=${{ steps.native.outputs.image }}');
+    expect(build.with['build-args']).toContain('XPOD_SOURCE_SHA=${{ github.sha }}');
     const text = jobRunText(workflow, 'task_runtime_diagnostic');
-    expect(text).toContain('git diff --quiet "$DIAGNOSTIC_NATIVE_SOURCE_SHA" HEAD --');
+    expect(text).not.toContain('xpod-qlever-local-runtime');
     expect(text).toContain('org.opencontainers.image.revision');
-    expect(text).toContain('nativeImageId');
     expect(text).toContain('runtimeImageId');
     expect(text).not.toContain('publish-qlever');
     expect(text).not.toContain('docker push');
     expect(text).not.toContain('--apply-root-version');
-    const verifyIndex = job.steps.findIndex((step: { name?: string }) => step.name === 'Bind the locally built diagnostic runtime and native input');
+    const verifyIndex = job.steps.findIndex((step: { name?: string }) => step.name === 'Bind the locally built diagnostic runtime');
     const liveIndex = job.steps.findIndex((step: { name?: string }) => step.name === 'Run unchanged real live Task acceptance against current source');
     expect(verifyIndex).toBeGreaterThan(-1);
     expect(liveIndex).toBeGreaterThan(verifyIndex);
@@ -309,8 +308,6 @@ esac
     const packageJobs = new Set([
       'build_image',
       'deploy_and_accept',
-      'publish_qlever_runtime_sdk',
-      'publish_qlever_local_runtime',
     ]);
     for (const [ jobName, job ] of Object.entries(workflow.jobs)) {
       if (jobName === 'task_runtime_diagnostic' || jobName === 'runtime_mode_matrix') {
@@ -525,11 +522,7 @@ esac
     // The read-only RC preflight does not wait for compatibility.
     expect(jobs.rc_prerequisites.needs).toEqual(['metadata']);
     expect([...ancestors('rc_prerequisites')]).not.toContain('legacy_root_compat');
-    // SDK lookup/build and the image/observer chain cannot depend on the current
-    // compatibility result; they may run while it is still in progress.
-    for (const name of ['publish_qlever_runtime_sdk', 'publish_qlever_local_runtime', 'build_image']) {
-      expect([...ancestors(name)], name).not.toContain('legacy_root_compat');
-    }
+    expect([...ancestors('build_image')]).not.toContain('legacy_root_compat');
     // Deployment no longer waits for the lanes (they qualify the npm package
     // only); finalize_acceptance below remains their mandatory join.
     expect(jobs.deploy_and_accept.needs).toEqual(['metadata', 'build_image', 'private17_admission']);
@@ -560,10 +553,8 @@ esac
     expect(preflight.run).not.toContain('npm publish');
     expect(preflight.run).not.toContain('dist-tag');
     expect(preflight.run).not.toContain(':latest');
-    for (const jobName of ['publish_qlever_runtime_sdk', 'build_qlever_macos_runtime', 'build_image']) {
-      const needs = workflow.jobs[jobName].needs;
-      expect(Array.isArray(needs) ? needs.includes('rc_prerequisites') : needs === 'rc_prerequisites', jobName).toBe(true);
-    }
+    expect(workflow.jobs.build_image.needs).toContain('rc_prerequisites');
+    expect(workflow.jobs).not.toHaveProperty('build_qlever_macos_runtime');
   });
 
   it('checks out the repository and validates the Guangzhou cluster target before any namespace access', async () => {
@@ -626,7 +617,7 @@ esac
     const desktopManifest = JSON.parse(await readFile(path.join(repoRoot, 'desktop/package.json'), 'utf8'));
 
     expect(desktop.name).toBe('Build macOS RC desktop');
-    expect(desktop.needs).toEqual([ 'metadata', 'build_qlever_macos_runtime', 'build_api_rc' ]);
+    expect(desktop.needs).toEqual([ 'metadata', 'build_api_rc' ]);
     expect(workflow.jobs.accept_desktop_rc.needs).toEqual([ 'metadata', 'build_desktop_rc', 'deploy_and_accept', 'build_api_rc' ]);
     expect(desktop.env.CSC_IDENTITY_AUTO_DISCOVERY).toBe('false');
     for (const key of [ 'CSC_LINK', 'CSC_KEY_PASSWORD', 'APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID' ]) {
@@ -635,8 +626,9 @@ esac
     expect(runText).toContain('bun run dist');
     expect(desktopManifest.scripts.dist).toContain('electron-builder --mac --publish never');
     expect(runText).toContain('CFBundleShortVersionString');
-    expect(runText).toContain('Contents/Resources/runtime/qlever/bin/xpod_qlever_local_runtime');
-    expect(runText).toContain('Contents/Resources/runtime/qlever/manifest.json');
+    expect(runText).toContain('test -x "$runtime/bin/bun"');
+    expect(runText).toContain('test -s "$runtime/node_modules/@undefineds.co/xpod-cli/dist/xpod.mjs"');
+    expect(runText).toContain('test ! -e "$runtime/qlever"');
     expect(runText).not.toContain('Require signed release credentials');
     expect(runText).not.toContain('codesign --verify');
   });
@@ -728,7 +720,8 @@ esac
     const runText = jobRunText(workflow, 'build_image');
     const actionStep = build.steps.find((step: any) => step.uses === 'docker/build-push-action@v6');
 
-    expect(build.needs).toEqual([ 'metadata', 'rc_prerequisites', 'publish_qlever_local_runtime', 'publish_qlever_runtime_sdk' ]);
+    expect(build.needs).toEqual([ 'metadata', 'rc_prerequisites' ]);
+    expect(actionStep.with['build-args']).toBe('XPOD_SOURCE_SHA=${{ needs.metadata.outputs.sourceSha }}\n');
     expect(build.outputs.digest).toContain('digest');
     expect(actionStep.with.push).toBe(true);
     expect(actionStep.with.tags).toContain('sha-${{ needs.metadata.outputs.sourceSha }}');
@@ -1273,7 +1266,6 @@ esac
       'metadata',
       'build_image',
       'deploy_and_accept',
-      'build_qlever_macos_runtime',
       'build_desktop_rc',
       'legacy_root_compat',
       'runtime_mode_matrix',
@@ -1310,24 +1302,22 @@ esac
       'rc-builtin-models-chat',
       'rc-matrix-collaboration',
       'rc-browser-consent',
-      'qlever-local',
+      'local-embedded-rdf3x',
       'desktop',
     ]) {
       expect(`${serviceText}\n${finalizeText}`).toContain(check);
     }
-    // qlever-local and package-consumers must be verified from downloaded,
-    // source-bound evidence, never echoed as literals.
-    expect(finalizeText).toContain('scripts/release-gate-evidence.cjs verify-qlever-local');
+    expect(serviceText).toContain("nativePair.sqlite?.engine !== 'local-embedded-rdf3x-authority'");
+    expect(serviceText).toContain('nativePair.sqlite?.semanticCases !== 16');
+    expect(serviceText).toContain('nativePair.sqlite?.searchCases !== 9');
     expect(finalizeText).toContain('scripts/release-gate-evidence.cjs verify-package-consumers');
-    expect(finalizeText).toContain('qlever-local-check.json');
     expect(finalizeText).toContain('package-consumer-check.json');
-    expect(finalizeText).not.toMatch(/['"]qlever-local['"]\s*:\s*['"]passed['"]/);
+    expect(finalizeText).not.toContain('qlever-local');
     expect(finalizeText).not.toMatch(/['"]package-consumers['"]\s*:\s*['"]passed['"]/);
     const finalizeArtifacts = finalize.steps
       .filter((step: any) => step.uses === 'actions/download-artifact@v4')
       .map((step: any) => step.with.name);
     expect(finalizeArtifacts).toEqual(expect.arrayContaining([
-      'qlever-local-runtime-darwin-arm64-${{ github.sha }}',
       'package-consumer-acceptance-${{ github.sha }}',
     ]));
     const desktopRunText = jobRunText(workflow, 'build_desktop_rc');
@@ -1744,7 +1734,7 @@ describe('desktop candidate-version ordering', () => {
     expect(consumer).toBeLessThan(apply);
     // The transform still precedes everything that needs the candidate version.
     expect(apply).toBeLessThan(index('Run the desktop unit test suite'));
-    expect(apply).toBeLessThan(index('Build desktop with the accepted native runtime'));
+    expect(apply).toBeLessThan(index('Build desktop with bundled Bun and CLI'));
     expect(apply).toBeLessThan(index('Verify root npm package boundary'));
   });
 

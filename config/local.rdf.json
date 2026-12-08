@@ -1,0 +1,51 @@
+{
+  "@context": [
+    "https://linkedsoftwaredependencies.org/bundles/npm/@solid/community-server/^8.0.0/components/context.jsonld",
+    "https://linkedsoftwaredependencies.org/bundles/npm/@undefineds.co/xpod/^0.0.0/components/context.jsonld"
+  ],
+  "@graph": [
+    {
+      "comment": "Local FTS index sharing the canonical RDF SQLite file.",
+      "@id": "urn:undefineds:xpod:RdfTextIndex",
+      "@type": "RdfTextIndex",
+      "options_path": {
+        "@id": "urn:solid-server:default:variable:rdfIndexPath",
+        "@type": "Variable"
+      }
+    },
+    {
+      "comment": "Local vector index sharing the canonical RDF SQLite file.",
+      "@id": "urn:undefineds:xpod:RdfVectorIndex",
+      "@type": "RdfVectorIndex",
+      "options_path": {
+        "@id": "urn:solid-server:default:variable:rdfIndexPath",
+        "@type": "Variable"
+      },
+      "options_defaultMetric": "cosine"
+    },
+    {
+      "comment": "RDF facts, FTS and VEC share the canonical Local SQLite file.",
+      "@id": "urn:undefineds:xpod:SolidRdfEngine",
+      "@type": "SolidRdfEngine",
+      "index_path": {
+        "@id": "urn:solid-server:default:variable:rdfIndexPath",
+        "@type": "Variable"
+      },
+      "textIndex": {
+        "@id": "urn:undefineds:xpod:RdfTextIndex"
+      },
+      "vectorIndex": {
+        "@id": "urn:undefineds:xpod:RdfVectorIndex"
+      },
+      "autoOpen": true
+    },
+    {
+      "comment": "Execute server-owned SPARQL directly against the Local RDF-3X index.",
+      "@id": "urn:undefineds:xpod:DefaultSparqlEngine",
+      "@type": "EmbeddedRdfSparqlEngine",
+      "rdfEngine": {
+        "@id": "urn:undefineds:xpod:SolidRdfEngine"
+      }
+    }
+  ]
+}

@@ -26,7 +26,7 @@ import type {
 } from '@solid/community-server';
 import type { Term, Literal, Variable, Quad as RdfQuad } from '@rdfjs/types';
 import { Writer, DataFactory } from 'n3';
-import { Parser, Generator } from 'sparqljs';
+import { Generator } from 'sparqljs';
 import type {
   Update as SparqlUpdate,
   InsertDeleteOperation as SparqlInsertDeleteOperation,
@@ -44,6 +44,7 @@ import {
   DisabledSparqlFeatureError,
   NativeSparqlExecutionError,
   UnsupportedSparqlQueryError,
+  parseServerOwnedSparql,
   sparqlCorrectionForCapability,
 } from '../storage/rdf/RdfSparqlBoundary';
 import {
@@ -292,8 +293,7 @@ export class SubgraphSparqlHttpHandler extends HttpHandler {
       const queryRequest = await this.extractQuery(request, method);
       const context = await this.resolveUsageContext(queryRequest.basePath);
       await this.recordBandwidth(context, queryRequest.ingressBytes, 0);
-      const parser = new Parser({ baseIRI: queryRequest.baseUrl });
-      const parsed = parser.parse(queryRequest.query);
+      const parsed = parseServerOwnedSparql(queryRequest.query, queryRequest.baseUrl);
 
       if (parsed.type === 'update') {
         await this.executeUpdate(queryRequest, parsed, request, response, context);

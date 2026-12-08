@@ -102,7 +102,7 @@ describe('stable release promotion workflow', () => {
     const candidate = parseDocument(await readFile(path.join(repoRoot, '.github/workflows/candidate.yml'), 'utf8')).toJSON() as Workflow;
     const job = candidate.jobs.build_desktop_rc;
     const index = stepIndex(job, 'Verify root npm package boundary');
-    expect(index).toBeGreaterThan(stepIndex(job, 'Build desktop with the accepted native runtime'));
+    expect(index).toBeGreaterThan(stepIndex(job, 'Build desktop with bundled Bun and CLI'));
     expect(job.steps[index].env.XPOD_INCLUDE_PLATFORM_PACKAGES).toBe('true');
     expect(job.steps[index].run).toContain('scripts/run-npm-pack.cjs');
     expect(job.steps[index].run).toContain('scripts/check-pack-json.cjs');
@@ -219,7 +219,7 @@ describe('stable release promotion workflow', () => {
       'native-public16',
       'native-private17',
       'native-namespace-pull',
-      'qlever-local',
+      'local-embedded-rdf3x',
     ]) {
       expect(runText).toContain(`--required-check ${check}`);
     }
@@ -248,11 +248,10 @@ describe('stable release promotion workflow', () => {
       XPOD_PUBLISH_PLATFORM_PACKAGES: 'false',
       XPOD_PUBLISH_TAG: 'stable-staging',
       XPOD_ACCEPTED_SHA: '${{ github.sha }}',
-      CANDIDATE_RUN_ID: '${{ needs.promotion_guard.outputs.candidate_run_id }}',
     });
     expect(publishRunText).toContain('git checkout --detach "$XPOD_ACCEPTED_SHA"');
-    expect(publishRunText).toContain('gh run download "$CANDIDATE_RUN_ID"');
-    expect(publishRunText).toContain('qlever-local-runtime-darwin-arm64-${XPOD_ACCEPTED_SHA}');
+    expect(publishRunText).not.toContain('gh run download');
+    expect(publishRunText).not.toContain('qlever-local-runtime');
     expect(publishRunText).toContain('node -e');
     expect(publishRunText).toContain('packageJson.version !== process.env.RELEASE_VERSION');
     expect(publishRunText).toContain('build-platform-package.cjs --target=darwin-arm64');
@@ -347,8 +346,9 @@ describe('stable release promotion workflow', () => {
     }
     expect(runText).toContain('bun run dist');
     expect(runText).toContain('CFBundleShortVersionString');
-    expect(runText).toContain('Contents/Resources/runtime/qlever/bin/xpod_qlever_local_runtime');
-    expect(runText).toContain('Contents/Resources/runtime/qlever/manifest.json');
+    expect(runText).toContain('test -x "$runtime/bin/bun"');
+    expect(runText).toContain('test -s "$runtime/node_modules/@undefineds.co/xpod-cli/dist/xpod.mjs"');
+    expect(runText).toContain('test ! -e "$runtime/qlever"');
     expect(runText).not.toContain('Require signed release credentials');
     expect(runText).not.toContain('codesign --verify');
   });

@@ -7,7 +7,6 @@ const {
   EMBEDDED_SOURCE_MANIFEST_RELATIVE_PATH,
   EMBEDDED_SOURCE_RELATIVE_PATH,
   getCurrentPlatformTarget,
-  QLEVER_LOCAL_RUNTIME_RELATIVE_PATH,
   resolvePlatformTarget,
 } = require('./platform-binaries.cjs');
 const { stageEmbeddedNativeSource } = require('./lib/embedded-native-source.cjs');
@@ -42,15 +41,6 @@ function writeJson(filePath, value) {
   fs.writeFileSync(filePath, JSON.stringify(value, null, 2) + '\n');
 }
 
-function readNonEmptyEnv(key) {
-  const value = process.env[key];
-  if (typeof value !== 'string') {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
 function createReadme(rootPackage, target) {
   return [
     `# ${target.packageName}`,
@@ -76,13 +66,11 @@ function createStagePackageJson(rootPackage, target) {
     cpu: target.cpu,
     files: [
       target.binaryName,
-      'qlever',
       EMBEDDED_SOURCE_RELATIVE_PATH,
       'README.md',
       'LICENSE',
     ],
     xpodBinary: `./${target.binaryName}`,
-    xpodQleverLocalRuntime: `./${QLEVER_LOCAL_RUNTIME_RELATIVE_PATH}`,
     xpodEmbeddedSource: `./${EMBEDDED_SOURCE_MANIFEST_RELATIVE_PATH}`,
   };
 
@@ -91,39 +79,6 @@ function createStagePackageJson(rootPackage, target) {
   }
 
   return packageJson;
-}
-
-function resolveQleverRuntimeArtifactPath(options = {}) {
-  const artifactPath = options.qleverRuntimeArtifactPath
-    ?? readNonEmptyEnv('XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT');
-  if (!artifactPath) {
-    throw new Error('Missing QLever local runtime artifact: pass --qlever-runtime-artifact=<path> or set XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT');
-  }
-
-  const resolvedPath = path.resolve(repoRoot, artifactPath);
-  if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile() || !resolvedPath.endsWith('.tar.gz')) {
-    throw new Error(`QLever local runtime artifact does not exist: ${resolvedPath}`);
-  }
-
-  return resolvedPath;
-}
-
-function extractQleverRuntimeArtifact(stageDir, artifactPath) {
-  const runtimeOutputPath = path.join(stageDir, QLEVER_LOCAL_RUNTIME_RELATIVE_PATH);
-  const runtimeRoot = path.join(stageDir, 'qlever');
-  fs.mkdirSync(runtimeRoot, { recursive: true });
-  const result = spawnSync('tar', [ '-xzf', artifactPath, '-C', runtimeRoot ], {
-    cwd: repoRoot,
-    stdio: 'inherit',
-  });
-  if (result.status !== 0) {
-    throw new Error(`Failed to extract QLever local runtime artifact: ${artifactPath}`);
-  }
-  if (!fs.existsSync(runtimeOutputPath) || !fs.statSync(runtimeOutputPath).isFile()) {
-    throw new Error(`QLever local runtime archive is missing ${QLEVER_LOCAL_RUNTIME_RELATIVE_PATH}`);
-  }
-  fs.chmodSync(runtimeOutputPath, 0o755);
-  return runtimeOutputPath;
 }
 
 async function buildPlatformPackage(targetRef, options = {}) {
@@ -137,7 +92,6 @@ async function buildPlatformPackage(targetRef, options = {}) {
 
   const rootPackage = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
   const stageDir = options.stageDir ?? path.join(repoRoot, 'dist', 'npm', target.id);
-  const qleverRuntimeArtifactPath = resolveQleverRuntimeArtifactPath(options);
   const binaryOutputPath = path.join(stageDir, target.binaryName);
   const relativeBinaryOutputPath = path.relative(repoRoot, binaryOutputPath);
 
@@ -149,7 +103,6 @@ async function buildPlatformPackage(targetRef, options = {}) {
     `--target=${target.bunTarget}`,
     `--output=${relativeBinaryOutputPath}`,
   ]);
-  const qleverRuntimeOutputPath = extractQleverRuntimeArtifact(stageDir, qleverRuntimeArtifactPath);
 
   // Corresponding Source for the embedded native CLI. Ships as a sidecar, never
   // inside the Bun binary. Drift in the installed package, binary, license,
@@ -178,6 +131,9 @@ async function buildPlatformPackage(targetRef, options = {}) {
     cwd: stageDir,
     encoding: 'utf8',
   });
+  if (packed.error) {
+    throw new Error(`Platform package preflight could not run npm: ${packed.error.message}`, { cause: packed.error });
+  }
   if (packed.status !== 0) {
     throw new Error(`Platform package preflight failed: ${packed.stderr}`);
   }
@@ -193,7 +149,6 @@ async function buildPlatformPackage(targetRef, options = {}) {
     target,
     stageDir,
     binaryOutputPath,
-    qleverRuntimeOutputPath,
     sourceManifestSha256: source.manifestSha256,
     sourceFiles: source.files,
   };
@@ -225,11 +180,6 @@ function parseArgs(argv) {
       continue;
     }
 
-    if (arg.startsWith('--qlever-runtime-artifact=')) {
-      args.qleverRuntimeArtifactPath = arg.slice('--qlever-runtime-artifact='.length);
-      continue;
-    }
-
     if (arg.startsWith('--source-artifact=')) {
       args.sourceArtifactPath = path.resolve(repoRoot, arg.slice('--source-artifact='.length));
       continue;
@@ -256,7 +206,6 @@ function parseArgs(argv) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const result = await buildPlatformPackage(args.target ?? 'current', {
-    qleverRuntimeArtifactPath: args.qleverRuntimeArtifactPath,
     sourceArtifactPath: args.sourceArtifactPath,
     sourceDocsRoot: args.sourceDocsRoot,
     sourceCacheDir: args.sourceCacheDir,
@@ -277,7 +226,5 @@ if (require.main === module) {
 
 module.exports = {
   buildPlatformPackage,
-  extractQleverRuntimeArtifact,
   createStagePackageJson,
-  resolveQleverRuntimeArtifactPath,
 };

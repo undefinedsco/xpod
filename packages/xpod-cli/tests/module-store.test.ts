@@ -22,7 +22,7 @@ const foreignPlatform = hostTarget.platform === 'linux' ? 'darwin' : 'linux';
 const coreSource = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src');
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 async function fixture(options: { version?: string; api?: number; link?: boolean; drift?: boolean; wrongPlatform?: boolean; source?: string;
-  id?: 'afs' | 'api' | 'pi-durable' | 'claude-acp'; platform?: string; arch?: string; manifestPlatform?: string; dependencies?: boolean;
+  id?: 'afs' | 'api' | 'css' | 'pi-durable' | 'claude-acp'; platform?: string; arch?: string; manifestPlatform?: string; dependencies?: boolean;
   inventoryCase?: 'many' | 'late-tamper' | 'duplicate' | 'extra'; archiveMtime?: Date; blockedParent?: boolean; beforeArchive?: (storeRoot: string) => Promise<void> } = {}) {
   const base = path.resolve('.test-data/cli-modules'); await mkdir(base, { recursive: true });
   const root = await mkdtemp(path.join(base, 'case-')); roots.push(root);
@@ -73,6 +73,19 @@ async function fixture(options: { version?: string; api?: number; link?: boolean
     get downloads() { return downloads; }, get requests() { return requests; },
     corrupt: () => { corrupt = true; }, deny: () => { denied = true; } };
 }
+
+test('installs universal CSS without replacing the platform CSS selection of an older CLI', async () => {
+  const f = await fixture({ id: 'css', manifestPlatform: 'any' });
+  const legacyRoot = path.join(f.root, 'store', 'css', hostDir);
+  await mkdir(legacyRoot, { recursive: true, mode: 0o700 });
+  const legacyPointer = path.join(legacyRoot, 'current.json');
+  const legacySelection = JSON.stringify({ id: 'css', package: `${hostPackageName('css')}-${hostDir}`, version: '0.1.0' });
+  await writeFile(legacyPointer, legacySelection);
+  expect(await f.store.current('css')).toBeUndefined();
+  expect(await f.store.install('css')).toMatchObject({ package: hostPackageName('css'), version: '0.1.0' });
+  expect(await f.store.current('css')).toMatchObject({ package: hostPackageName('css') });
+  expect(await readFile(legacyPointer, 'utf8')).toBe(legacySelection);
+});
 
 /**
  * Declare one dependency shipped inside the package (no registry needed) and the

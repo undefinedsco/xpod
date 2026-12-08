@@ -246,7 +246,7 @@ test('stable desktop ships only once its pinned API version is on npm', () => {
   assert.ok(steps.indexOf(guard) < stepIndex(steps, s => s.run?.includes('accept-packaged-desktop-permissions.ts')));
 });
 
-test('diagnostic cold-builds a FRESH app on the exact RC415-era native pin', () => {
+test('diagnostic cold-builds a fresh app using the current runtime', () => {
   const { jobs } = read('ci.yml');
   const job = jobs['desktop-launch-diagnostic'];
   const steps = job.steps;
@@ -259,17 +259,8 @@ test('diagnostic cold-builds a FRESH app on the exact RC415-era native pin', () 
   assert.equal(job.permissions.actions, 'read');
   // Fresh diagnostic bits are built from the diagnostic branch source.
   assert.equal(job.env.DIAGNOSTIC_CANDIDATE, '0.4.31-rc.415');
-  // EXACT retained RC415-era QLever native input, never the obsolete 021c one.
-  assert.equal(job.env.DIAGNOSTIC_ARTIFACT_ID, '14036640427');
-  assert.equal(job.env.DIAGNOSTIC_ARTIFACT_NAME,
-    'qlever-local-runtime-darwin-arm64-a6e35a647048e448d6b6c9fe48351add52eb3a5f');
-  assert.equal(job.env.DIAGNOSTIC_ARTIFACT_SHA256,
-    'ee68601e33d0a6f10c128ae8a90a80a122bb4bc288c2e4036aa8099598476a76');
-  assert.equal(job.env.DIAGNOSTIC_ARTIFACT_SIZE, '358609641');
-  assert.equal(job.env.DIAGNOSTIC_RUN_ID, '43423375885');
-  assert.equal(job.env.DIAGNOSTIC_RUN_SOURCE_SHA, 'a6e35a647048e448d6b6c9fe48351add52eb3a5f');
-  assert.equal(job.env.DIAGNOSTIC_REPOSITORY_ID, '880257842');
-  assert.equal(job.env.DIAGNOSTIC_ARTIFACT_ID === '13912079864', false);
+  assert.equal(job.env.XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT, undefined);
+  assert.ok(!steps.some(step => step.run?.includes('extract-qlever-artifact.py')));
   // The rejected original App identity is PROVENANCE ONLY, never accepted.
   assert.match(String(job.env.ORIGINAL_RC415_APP_SHA_PROVENANCE), /^sha256:af38dab0/);
   // Same canonical cold-build order as the release path.
@@ -277,7 +268,7 @@ test('diagnostic cold-builds a FRESH app on the exact RC415-era native pin', () 
   const restore = stepIndex(steps, s => s.run?.includes('restore-root-dependencies.ts'));
   const stamp = stepIndex(steps, s => s.run?.includes('applyRootVersion'));
   const compile = stepIndex(steps, s => s.name === 'Compile root package outputs consumed by the packed tarball');
-  const desktop = stepIndex(steps, s => s.name === 'Build desktop with the accepted native runtime');
+  const desktop = stepIndex(steps, s => s.name === 'Build desktop with the current runtime');
   const launch = stepIndex(steps, s => s.run?.includes('desktop-launch-diagnostic.ts'));
   for (const [name, at] of [['packages', packages], ['restore', restore],
     ['stamp', stamp], ['compile', compile], ['desktop', desktop], ['launch', launch]]) {
@@ -285,18 +276,6 @@ test('diagnostic cold-builds a FRESH app on the exact RC415-era native pin', () 
   }
   assert.ok(packages < restore && restore < stamp && stamp < compile && compile < desktop && desktop < launch,
     'cold build order must be packages -> restore -> stamp -> compile -> desktop -> launch');
-  // Fingerprinted native input is verified BEFORE extraction/consumption.
-  const verifyNative = stepIndex(steps, s => s.run?.includes('verify-retained-desktop-artifact.py metadata'));
-  const extractNative = stepIndex(steps, s => s.run?.includes('extract-qlever-artifact.py'));
-  assert.ok(verifyNative >= 0 && extractNative > verifyNative);
-  // The generic metadata mode is pinned to every explicit coordinate.
-  const verifyRun = String(steps[verifyNative].run);
-  for (const flag of ['--id', '--name', '--sha256', '--size', '--run', '--run-source', '--repository-id']) {
-    assert.ok(verifyRun.includes(flag), `metadata verification must pin ${flag}`);
-  }
-  assert.ok(!verifyRun.includes('verify-qlever-artifact.py'));
-  // The extractor receives the exact expected artifact id as its 5th argument.
-  assert.ok(/\$\{DIAGNOSTIC_ARTIFACT_ID\}/.test(String(steps[extractNative].run)));
   // Launch is bounded by the helper's unchanged 60s deadline, not this budget.
   assert.ok(!String(steps[launch].run).includes('60000') && !String(steps[launch].run).includes('--timeout'));
   // Fresh archives AND the safe enum record are retained; still unqualified.
@@ -310,38 +289,25 @@ test('diagnostic cold-builds a FRESH app on the exact RC415-era native pin', () 
   assert.ok(!steps.some(s => /upload-release-asset|gh release|npm publish|candidate-service.*publish/i.test(String(s.run ?? ''))));
 });
 
-test('RC desktop job has artifact-read permission and calls the shared retainer', () => {
-  const job = read('candidate.yml').jobs.build_desktop_rc;
-  // contents-only yields HTTP 403 from the artifact API.
-  assert.equal(job.permissions.actions, 'read');
-  assert.equal(job.permissions.contents, 'read');
-  assert.equal(job.environment, 'rc', 'rc environment must be preserved');
-  const retain = job.steps.find(s => s.run?.includes('retain-qlever-materials.py'));
-  assert.ok(retain, 'shared retainer must be used');
-  assert.equal(retain.env.QLEVER_ARTIFACT_ID, '${{ needs.build_qlever_macos_runtime.outputs.artifact_id }}');
-  assert.equal(retain.env.QLEVER_ARTIFACT_DIGEST, '${{ needs.build_qlever_macos_runtime.outputs.artifact_digest }}');
-  assert.equal(retain.env.QLEVER_SOURCE_SHA, '${{ needs.build_qlever_macos_runtime.outputs.source_sha }}');
-  // No ad-hoc re-download/re-tar path beside the shared contract.
-  assert.ok(!job.steps.some(s => s.run?.includes('gh run download')));
+test('desktop builds require bundled Bun and CLI and reject a QLever payload', () => {
+  const rc = read('candidate.yml').jobs.build_desktop_rc;
+  const stable = read('release-desktop.yml').jobs.build_desktop_macos;
+  assert.equal(rc.environment, 'rc');
+  assert.ok(!rc.needs.includes('build_qlever_macos_runtime'));
+  for (const job of [rc, stable]) {
+    assert.equal(job.permissions.actions, 'read');
+    assert.equal(job.permissions.contents, 'read');
+    assert.equal(job.env.XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT, undefined);
+    assert.ok(!job.steps.some(step => step.run?.includes('retain-qlever-materials.py')));
+    const verification = job.steps.find(step => /Verify .*version and native runtime payload/.test(step.name ?? ''));
+    assert.match(verification.run, /test -x "\$runtime\/bin\/bun"/);
+    assert.match(verification.run, /test -s "\$runtime\/node_modules\/@undefineds\.co\/xpod-cli\/dist\/xpod\.mjs"/);
+    assert.match(verification.run, /test ! -e "\$runtime\/qlever"/);
+  }
 });
 
-test('stable job consumes the ACCEPTED candidate run through the shared retainer', () => {
+test('stable builds workspace dependencies before packaging', () => {
   const job = read('release-desktop.yml').jobs.build_desktop_macos;
-  assert.equal(job.permissions.actions, 'read');
-  const retain = job.steps.find(s => s.run?.includes('retain-qlever-materials.py'));
-  assert.ok(retain, 'stable must use the shared retainer, not an ad-hoc download');
-  assert.equal(retain.env.QLEVER_ARTIFACT_SOURCE_RUN_ID, '${{ needs.desktop_guard.outputs.candidate_run_id }}');
-  assert.equal(retain.env.QLEVER_SOURCE_SHA, '${{ needs.desktop_guard.outputs.source_sha }}');
-  // No artifact-id/digest inputs for the stable path: the accepted run + accepted
-  // source define the identity breadth, and the helper selects the single match.
-  assert.equal(retain.env.QLEVER_ARTIFACT_ID, undefined);
-  assert.equal(retain.env.QLEVER_ARTIFACT_DIGEST, undefined);
-  // No ad-hoc QLever download, no latest-run discovery, no native rebuild.
-  // (Other artifacts — e.g. the self-update acceptance evidence — legitimately
-  // keep their own `gh run download` and are out of this scope.)
-  assert.ok(!job.steps.some(s => (s.run ?? '').includes('qlever-local-runtime-darwin-arm64')),
-    'stable must not hand-roll the QLever artifact name');
-  assert.ok(!job.steps.some(s => /gh run list|--latest/i.test(s.run ?? '')));
   // Same workspace-package prerequisite as the RC desktop job, before the build.
   const packages = stepIndex(job.steps, s => s.run?.includes('bun run build:packages'));
   const build = stepIndex(job.steps, s => s.run?.includes('bun run dist'));

@@ -5,6 +5,11 @@ ModuleStore capabilities. A packaged app runs its CLI with `runtime/bin/bun`;
 missing bundled Bun is an incomplete app, even when system Bun exists.
 Unpackaged use retains the normal CLI launcher and its Node/Bun contract.
 
+Desktop CSS evaluates SPARQL with the embedded RDF-3X engine and SQLite.
+Desktop staging uses the shared platform pack measurement for the verified
+embedded Source, with QLever omitted. The desktop RC and stable builders verify
+the bundled Bun and CLI and reject a QLever runtime directory.
+
 Run `bun run --cwd desktop dist`, or `build:runtime` then `pack`. `build:runtime`
 composes `init:runtime`, the ONE initializer that derives every identity from the
 reviewed Bun 1.4.2 pin and writes the descriptor under
