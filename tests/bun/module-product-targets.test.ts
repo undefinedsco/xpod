@@ -36,12 +36,11 @@ test('CSS and API each declare a single package across the four install targets'
   }
 });
 
-test('CSS preview builds once on Linux without a QLever producer', () => {
-  const workflow = parseWorkflow(readFileSync(new URL('../../.github/workflows/css-module-product.yml', import.meta.url), 'utf8'));
-  expect(workflow.jobs.products['runs-on']).toBe('ubuntu-24.04');
-  expect(workflow.jobs.products.strategy).toBeUndefined();
-  expect(workflow.jobs.products.needs).toBe('contract');
-  expect(JSON.stringify(workflow)).not.toContain('build-qlever');
+test('CSS builds once on Linux in module-release without a QLever producer', () => {
+  const workflow = parseWorkflow(readFileSync(new URL('../../.github/workflows/module-release.yml', import.meta.url), 'utf8'));
+  expect(workflow.jobs['css-build']['runs-on']).toBe('ubuntu-24.04');
+  expect(workflow.jobs['css-build'].strategy).toBeUndefined();
+  expect(JSON.stringify(workflow.jobs['css-build'])).not.toContain('build-qlever');
 });
 
 test('CLI helper refuses a forged local host before any producer side effects', () => {

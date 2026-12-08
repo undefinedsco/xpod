@@ -26,7 +26,7 @@ REPOSITORY = 'undefinedsco/xpod'
 GITHUB_READ_TOKEN_KEYS = ('GH_TOKEN', 'GITHUB_TOKEN')
 # The preview product workflow, and the module release that builds what it publishes.
 # candidate.yml builds the API a release-candidate desktop installs (docs/module-publication-v2.md §7 S5).
-WORKFLOWS = ('.github/workflows/api-module-product.yml', '.github/workflows/module-release.yml', '.github/workflows/candidate.yml')
+WORKFLOWS = ('.github/workflows/module-release.yml', '.github/workflows/candidate.yml')
 
 
 _original_deadline = None

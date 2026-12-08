@@ -3,9 +3,6 @@ export const MODULE_CATALOG = [
   { id: 'css', kind: 'executable', commands: ['css'], packagePrefix: '@undefineds.co/xpod-css', crossPlatform: true, storeDirectory: 'css-universal' },
   // Cross-platform: one package whose dependencies the installer resolves per host.
   { id: 'api', kind: 'executable', commands: ['api'], packagePrefix: '@undefineds.co/xpod-api', crossPlatform: true },
-  // The Pi durable device library now ships inside the API and is never installed on its
-  // own. This row remains only for the historical admission records until S6 removes them.
-  { id: 'pi-durable', kind: 'library', commands: [], packagePrefix: '@undefineds.co/xpod-pi-durable' },
   // One package for every platform: its native helper ships per platform under platforms/<platform>-<arch>/.
   { id: 'afs', kind: 'executable', commands: ['afs', 'agent-fs'], packagePrefix: '@undefineds.co/xpod-afs', crossPlatform: true },
   // Optional ACP adapter artifact: library only, no command or default service,
