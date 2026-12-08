@@ -1932,6 +1932,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - run: bun install --frozen-lockfile
+      - name: Pull the native PostgreSQL image the Cloud mode runs on
+        uses: ./.github/actions/native-pg-pull
+        with:
+          image: ${{ env.NATIVE_PG_IMAGE }}
+          authority-image: ${{ env.PG_REGISTRY_AUTHORITY_IMAGE }}
+          namespace: ${{ vars.SEALOS_NAMESPACE }}
+          kube-config-data: ${{ secrets.KUBE_CONFIG_DATA }}
       - run: bun run build:packages && bun run --cwd desktop bundle
       - run: bun x --no-install playwright install --with-deps chromium
       - name: Prepare owned Linux Electron display and installed runtime
@@ -1986,6 +1993,9 @@ jobs:
             --key-file "${RUNNER_TEMP}/mode-matrix-provider" \
             --receipt "${RUNNER_TEMP}/mode-matrix-provider-receipt.json"
       - name: Verify all modes against the same immutable image
+        env:
+          # Cloud on PostgreSQL runs native SPARQL, so its database is the native image.
+          XPOD_MATRIX_PG_IMAGE: ${{ env.NATIVE_PG_IMAGE }}
         run: |
           set -euo pipefail
           export XPOD_LIVE_PROVIDER_KEY_FILE="${RUNNER_TEMP}/mode-matrix-provider"
