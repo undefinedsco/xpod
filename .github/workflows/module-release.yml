@@ -725,6 +725,12 @@ jobs:
             mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
           done
           bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package dist/registry/api.tgz --runtimes bun,node --out reports/registry-install
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-api-reports-registry-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: ignore
 
   css-registry-install:
     needs: [css-targets, verify]
@@ -761,6 +767,12 @@ jobs:
             mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
           done
           bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module css --package dist/registry/css.tgz --runtimes bun,node --out reports/registry-install
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-css-reports-registry-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: ignore
 
   afs-registry-install:
     needs: verify
@@ -808,7 +820,12 @@ jobs:
             mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
           done
           bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module afs --package dist/registry/afs.tgz --runtimes bun,node --out reports/registry-install
-
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-afs-reports-registry-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: ignore
 
   promote:
     needs: [verify, api-registry-install, css-registry-install, afs-registry-install]
