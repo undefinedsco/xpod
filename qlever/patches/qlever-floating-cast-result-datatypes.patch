@@ -1,0 +1,198 @@
+diff --git a/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp b/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
+index 682ddad..fb5d17b 100644
+--- a/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
++++ b/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
+@@ -7,11 +7,13 @@
+ #include <absl/strings/ascii.h>
+ #include <absl/strings/charconv.h>
+
++#include <array>
+ #include <charconv>
+ #include <cmath>
+ #include <limits>
+ #include <type_traits>
+
++#include "XpodQleverNumericLiteralCompare.hpp"
+ #include "backports/StartsWithAndEndsWith.h"
+ #include "engine/sparqlExpressions/NaryExpressionImpl.h"
+
+@@ -149,7 +151,54 @@ struct ToInt32Impl {
+ using ToInt32 = NARY<1, FV<ToInt32Impl, ToNumericValueGetter>>;
+
+ using ToInteger = NARY<1, FV<ToNumericImpl<int64_t>, ToNumericValueGetter>>;
+-using ToDouble = NARY<1, FV<ToNumericImpl<double>, ToNumericValueGetter>>;
++template <typename T>
++struct ToFloatingImpl {
++  IdOrLiteralOrIri operator()(const IntDoubleStr& value,
++                             const EvaluationContext* context) const {
++    if (context->_qec.xpodPhysicalIndex() == nullptr) {
++      return ToNumericImpl<double>{}(value);
++    }
++    auto converted = std::visit([](const auto& input) -> std::optional<T> {
++      using Input = std::decay_t<decltype(input)>;
++      if constexpr (std::is_same_v<Input, std::string>) {
++        const auto text = absl::StripAsciiWhitespace(input);
++        return xpod::qlever::numeric_literal::castFloatingLexical<T>(
++            {text.data(), text.size()});
++      } else if constexpr (std::is_same_v<Input, std::monostate>) {
++        return std::nullopt;
++      } else {
++        return static_cast<T>(input);
++      }
++    }, value);
++    if (!converted.has_value()) {
++      return Id::makeUndefined();
++    }
++
++    const T number = *converted;
++    std::string lexical;
++    if (std::isnan(number)) {
++      lexical = "NaN";
++    } else if (std::isinf(number)) {
++      lexical = std::signbit(number) ? "-INF" : "INF";
++    } else {
++      std::array<char, 64> buffer{};
++      const auto [end, error] = std::to_chars(
++          buffer.data(), buffer.data() + buffer.size(), number);
++      if (error != std::errc{}) {
++        return Id::makeUndefined();
++      }
++      lexical.assign(buffer.data(), end);
++    }
++    const auto datatype = std::is_same_v<T, float>
++        ? XSD_FLOAT_TYPE
++        : XSD_DOUBLE_TYPE;
++    return LiteralOrIri::literalWithoutQuotes(
++        lexical, Iri::fromIrirefWithoutBrackets(datatype));
++  }
++};
++
++using ToFloat = NARY<1, FV<ToFloatingImpl<float>, ToNumericValueGetter>>;
++using ToDouble = NARY<1, FV<ToFloatingImpl<double>, ToNumericValueGetter>>;
+ using ToDecimal =
+     NARY<1, FV<ToNumericImpl<double, false>, ToNumericValueGetter>>;
+ }  // namespace detail::to_numeric
+@@ -231,6 +280,10 @@ Expr makeConvertToInt32Expression(Expr child) {
+   return std::make_unique<ToInt32>(std::move(child));
+ }
+
++Expr makeConvertToFloatExpression(Expr child) {
++  return std::make_unique<ToFloat>(std::move(child));
++}
++
+ Expr makeConvertToDoubleExpression(Expr child) {
+   return std::make_unique<ToDouble>(std::move(child));
+ }
+diff --git a/src/engine/sparqlExpressions/NaryExpression.h b/src/engine/sparqlExpressions/NaryExpression.h
+index 9b9676f..6f8dc46 100644
+--- a/src/engine/sparqlExpressions/NaryExpression.h
++++ b/src/engine/sparqlExpressions/NaryExpression.h
+@@ -152,6 +152,7 @@ SparqlExpression::Ptr makeIfExpression(SparqlExpression::Ptr child1,
+ // Implemented in ConvertToDtypeConstructor.cpp
+ SparqlExpression::Ptr makeConvertToIntExpression(SparqlExpression::Ptr child);
+ SparqlExpression::Ptr makeConvertToInt32Expression(SparqlExpression::Ptr child);
++SparqlExpression::Ptr makeConvertToFloatExpression(SparqlExpression::Ptr child);
+ SparqlExpression::Ptr makeConvertToDoubleExpression(
+     SparqlExpression::Ptr child);
+ SparqlExpression::Ptr makeConvertToDecimalExpression(
+diff --git a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
+index 9d7682b..4f76b7a 100644
+--- a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
++++ b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
+@@ -135,6 +135,19 @@ std::optional<Id> xpodPhysicalValueIdForExpression(
+   return xpod::qlever::inlineTypedLiteralIdFromEntry(*physicalEntry);
+ }
+
++std::optional<double> xpodFloatingValueFromLexical(
++    std::string_view lexical, std::string_view datatype) {
++  if (datatype == XSD_FLOAT_TYPE) {
++    if (auto value =
++            xpod::qlever::numeric_literal::castFloatingLexical<float>(lexical)) {
++      return static_cast<double>(*value);
++    }
++  } else if (datatype == XSD_DOUBLE_TYPE) {
++    return xpod::qlever::numeric_literal::castFloatingLexical<double>(lexical);
++  }
++  return std::nullopt;
++}
++
+ // Keep the RDF value category until a datatype constructor consumes it.
+ IntDoubleStr xpodNumericConstructorInput(std::string_view lexical,
+                                         std::string_view datatype) {
+@@ -150,10 +163,15 @@ IntDoubleStr xpodNumericConstructorInput(std::string_view lexical,
+     }
+     return std::monostate{};
+   }
++  if (datatype == XSD_FLOAT_TYPE || datatype == XSD_DOUBLE_TYPE) {
++    if (auto value = xpodFloatingValueFromLexical(lexical, datatype)) {
++      return *value;
++    }
++    return std::monostate{};
++  }
+   if (xpod::qlever::numeric_literal::isValid(lexical, datatype)) {
+     int64_t integer = 0;
+-    if (datatype != XSD_FLOAT_TYPE && datatype != XSD_DOUBLE_TYPE &&
+-        datatype != XSD_DECIMAL_TYPE &&
++    if (datatype != XSD_DECIMAL_TYPE &&
+         xpod::qlever::parseInt64Literal(lexical, integer)) {
+       return integer;
+     }
+@@ -193,11 +211,17 @@ std::optional<xpod_rdf_term_kind> xpodPhysicalTermKindForId(
+ // _____________________________________________________________________________
+ NumericValue NumericValueGetter::operator()(
+     const LiteralOrIri& literal, const EvaluationContext*) const {
+-  if (!literal.isLiteral() || !literal.hasDatatype() ||
+-      asStringViewUnsafe(literal.getDatatype()) != XSD_INT_TYPE) {
++  if (!literal.isLiteral() || !literal.hasDatatype()) {
+     return NotNumeric{};
+   }
+   auto lexical = asStringViewUnsafe(literal.getLiteralContent());
++  const auto datatype = asStringViewUnsafe(literal.getDatatype());
++  if (auto value = xpodFloatingValueFromLexical(lexical, datatype)) {
++    return *value;
++  }
++  if (datatype != XSD_INT_TYPE) {
++    return NotNumeric{};
++  }
+   if (ql::starts_with(lexical, '+')) {
+     lexical.remove_prefix(1);
+     if (ql::starts_with(lexical, '-')) {
+@@ -250,11 +274,9 @@ NumericValue NumericValueGetter::operator()(
+ // _____________________________________________________________________________
+ NumericOrDateValue NumericOrDateValueGetter::operator()(
+     const LiteralOrIri& literal, const EvaluationContext* context) const {
+-  if (auto number = NumericValueGetter{}(literal, context);
+-      const auto* integer = std::get_if<int64_t>(&number)) {
+-    return *integer;
+-  }
+-  return NotNumeric{};
++  return std::visit([](const auto& numeric) -> NumericOrDateValue {
++    return numeric;
++  }, NumericValueGetter{}(literal, context));
+ }
+
+ // _____________________________________________________________________________
+@@ -385,6 +407,9 @@ auto EffectiveBooleanValueGetter::operator()(
+   if (const auto* integer = std::get_if<int64_t>(&value)) {
+     return *integer == 0 ? Result::False : Result::True;
+   }
++  if (const auto* number = std::get_if<double>(&value)) {
++    return *number == 0 || std::isnan(*number) ? Result::False : Result::True;
++  }
+   return literal.getContent().empty() ? Result::False : Result::True;
+ }
+
+diff --git a/src/parser/sparqlParser/SparqlQleverVisitor.cpp b/src/parser/sparqlParser/SparqlQleverVisitor.cpp
+index 13fb325..e6edc17 100644
+--- a/src/parser/sparqlParser/SparqlQleverVisitor.cpp
++++ b/src/parser/sparqlParser/SparqlQleverVisitor.cpp
+@@ -279,8 +279,7 @@ ExpressionPtr Visitor::processIriFunctionCall(
+       {"int", &makeConvertToInt32Expression},
+       {"decimal", &makeConvertToDecimalExpression},
+       {"double", &makeConvertToDoubleExpression},
+-      // We currently don't have a float type, so we just convert to double.
+-      {"float", &makeConvertToDoubleExpression},
++      {"float", &makeConvertToFloatExpression},
+       {"boolean", &makeConvertToBooleanExpression},
+       {"string", &makeConvertToStringExpression},
+       {"dateTime", &makeConvertToDateTimeExpression},

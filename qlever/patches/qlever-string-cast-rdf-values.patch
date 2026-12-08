@@ -1,0 +1,225 @@
+diff --git a/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp b/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
+index eb51d31..c652df2 100644
+--- a/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
++++ b/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
+@@ -152,10 +152,9 @@ using ToInt32 = NARY<1, FV<ToInt32Impl, ToNumericValueGetter>>;
+ using ToInteger = NARY<1, FV<ToNumericImpl<int64_t>, ToNumericValueGetter>>;
+ template <typename T>
+ struct ToFloatingImpl {
+-  IdOrLiteralOrIri operator()(const IntDoubleStr& value,
+-                             const EvaluationContext* context) const {
+-    if (context->_qec.xpodPhysicalIndex() == nullptr) {
+-      return ToNumericImpl<double>{}(value);
++  IdOrLiteralOrIri operator()(const FloatingCastInput& input) const {
++    if (!input.physical) {
++      return ToNumericImpl<double>{}(input.value);
+     }
+     auto converted = std::visit([](const auto& input) -> std::optional<T> {
+       using Input = std::decay_t<decltype(input)>;
+@@ -168,7 +167,7 @@ struct ToFloatingImpl {
+       } else {
+         return static_cast<T>(input);
+       }
+-    }, value);
++    }, input.value);
+     if (!converted.has_value()) {
+       return Id::makeUndefined();
+     }
+@@ -185,8 +184,8 @@ struct ToFloatingImpl {
+   }
+ };
+
+-using ToFloat = NARY<1, FV<ToFloatingImpl<float>, ToNumericValueGetter>>;
+-using ToDouble = NARY<1, FV<ToFloatingImpl<double>, ToNumericValueGetter>>;
++using ToFloat = NARY<1, FV<ToFloatingImpl<float>, FloatingCastValueGetter>>;
++using ToDouble = NARY<1, FV<ToFloatingImpl<double>, FloatingCastValueGetter>>;
+ using ToDecimal =
+     NARY<1, FV<ToNumericImpl<double, false>, ToNumericValueGetter>>;
+ }  // namespace detail::to_numeric
+diff --git a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
+index 2e209bd..e7dea19 100644
+--- a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
++++ b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
+@@ -99,7 +99,7 @@ std::optional<LiteralOrIri> xpodPhysicalLiteralOrIriForId(
+     Id id,
+     const sparqlExpression::EvaluationContext* context) {
+   if (auto text = xpodPhysicalTextForId(id, context); text.has_value()) {
+-    return LiteralOrIri::literalWithoutQuotes(*text);
++    return xpod::qlever::physicalLiteralFromLexical(*text);
+   }
+   auto term = xpodPhysicalTermForId(id, context);
+   if (!term.has_value()) {
+@@ -117,7 +117,7 @@ std::optional<LiteralOrIri> xpodPhysicalLiteralOrIriForId(
+   } else if (!term->datatype.empty()) {
+     descriptor = Iri::fromIrirefWithoutBrackets(term->datatype);
+   }
+-  return LiteralOrIri::literalWithoutQuotes(term->value, std::move(descriptor));
++  return xpod::qlever::physicalLiteralFromLexical(term->value, std::move(descriptor));
+ }
+
+ std::optional<Id> xpodPhysicalValueIdForExpression(
+@@ -479,6 +479,73 @@ std::optional<std::string> StringValueGetter::operator()(
+   }
+ }
+
++// _____________________________________________________________________________
++StringCastValueGetter::Value StringCastValueGetter::operator()(
++    const LiteralOrIri& term, const EvaluationContext* context) const {
++  if (context == nullptr || context->_qec.xpodPhysicalIndex() == nullptr) {
++    return StringValueGetter{}(term, context);
++  }
++  if (term.isIri()) {
++    return std::string(asStringViewUnsafe(term.getIriContent()));
++  }
++  if (term.hasLanguageTag()) {
++    return std::nullopt;
++  }
++  auto lexical = asStringViewUnsafe(term.getLiteralContent());
++  if (!term.hasDatatype() || asStringViewUnsafe(term.getDatatype()) == XSD_STRING) {
++    return std::string(lexical);
++  }
++
++  const auto datatype = asStringViewUnsafe(term.getDatatype());
++  constexpr std::string_view whitespace = " \t\r\n";
++  const auto first = lexical.find_first_not_of(whitespace);
++  if (first == std::string_view::npos) {
++    return std::nullopt;
++  }
++  lexical = lexical.substr(first, lexical.find_last_not_of(whitespace) - first + 1);
++  if (datatype == XSD_BOOLEAN_TYPE) {
++    if (lexical == "true" || lexical == "1") {
++      return "true";
++    }
++    if (lexical == "false" || lexical == "0") {
++      return "false";
++    }
++    return std::nullopt;
++  }
++  if (datatype == "http://www.w3.org/2001/XMLSchema#dateTime" ||
++      datatype == "http://www.w3.org/2001/XMLSchema#dateTimeStamp") {
++    return std::string(lexical);
++  }
++  return xpod::qlever::numeric_literal::castNumericToString(lexical, datatype);
++}
++
++StringCastValueGetter::Value StringCastValueGetter::operator()(
++    Id id, const EvaluationContext* context) const {
++  const auto* index =
++      context == nullptr ? nullptr : context->_qec.xpodPhysicalIndex();
++  if (index == nullptr) {
++    return StringValueGetter{}(id, context);
++  }
++  if (auto physical = xpod::qlever::physicalValueIdEntry(
++          id, index, context->getLocalVocabContext())) {
++    return (*this)(physical->asLiteralOrIri(), context);
++  }
++  switch (id.getDatatype()) {
++    case Datatype::Bool:
++      return std::string{id.getBoolLiteral()};
++    case Datatype::Int:
++      return std::to_string(id.getInt());
++    case Datatype::Double:
++      return xpod::qlever::numeric_literal::castFloatingToString(id.getDouble());
++    case Datatype::LocalVocabIndex:
++      return (*this)(context->_localVocab.getWord(id.getLocalVocabIndex()), context);
++    case Datatype::Date:
++      return StringValueGetter{}(id, context);
++    default:
++      return std::nullopt;
++  }
++}
++
+ // ____________________________________________________________________________
+ std::optional<ad_utility::triple_component::Literal>
+ LiteralValueGetterWithStrFunction::operator()(
+@@ -701,6 +768,19 @@ IntDoubleStr ToNumericValueGetter::operator()(
+       s.hasDatatype() ? asStringViewUnsafe(s.getDatatype()) : std::string_view{});
+ }
+
++// _____________________________________________________________________________
++FloatingCastInput FloatingCastValueGetter::operator()(
++    ValueId value, const EvaluationContext* context) const {
++  return {ToNumericValueGetter{}(value, context),
++          context != nullptr && context->_qec.xpodPhysicalIndex() != nullptr};
++}
++
++FloatingCastInput FloatingCastValueGetter::operator()(
++    const LiteralOrIri& value, const EvaluationContext* context) const {
++  return {ToNumericValueGetter{}(value, context),
++          context != nullptr && context->_qec.xpodPhysicalIndex() != nullptr};
++}
++
+ // _____________________________________________________________________________
+ OptIri DatatypeValueGetter::operator()(ValueId id,
+                                        const EvaluationContext* context) const {
+@@ -1081,6 +1161,8 @@ template struct TypeErasedValueGetter<NumericValueGetter>;
+ template struct TypeErasedValueGetter<IsValidValueGetter>;
+ template struct TypeErasedValueGetter<EffectiveBooleanValueGetter>;
+ template struct TypeErasedValueGetter<StringValueGetter>;
++template struct TypeErasedValueGetter<StringCastValueGetter>;
++template struct TypeErasedValueGetter<FloatingCastValueGetter>;
+ template struct TypeErasedValueGetter<LiteralValueGetterWithStrFunction>;
+ template struct TypeErasedValueGetter<LiteralValueGetterWithoutStrFunction>;
+ template struct TypeErasedValueGetter<
+diff --git a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.h b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.h
+index 69e1cdc..9408af9 100644
+--- a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.h
++++ b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.h
+@@ -170,6 +170,14 @@ struct StringValueGetter : Mixin<StringValueGetter> {
+   }
+ };
+
++struct StringCastValueGetter : Mixin<StringCastValueGetter> {
++  using Value = std::optional<std::string>;
++  using Mixin<StringCastValueGetter>::operator();
++
++  Value operator()(const LiteralOrIri&, const EvaluationContext*) const;
++  Value operator()(ValueId, const EvaluationContext*) const;
++};
++
+ // This class can be used as the `ValueGetter` argument of Expression
+ // templates. It implicitly applies the STR() function. In particular,
+ // all datatypes are removed, language tags are preserved,
+@@ -349,6 +357,19 @@ struct ToNumericValueGetter : Mixin<ToNumericValueGetter> {
+ // ValueGetter for implementation of datatype() in RdfTermExpressions.cpp.
+ // Returns an object of type std::variant<std::monostate,
+ // ad_utility::triple_component::Literal, std::string> object.
++struct FloatingCastInput {
++  IntDoubleStr value;
++  bool physical;
++};
++
++struct FloatingCastValueGetter : Mixin<FloatingCastValueGetter> {
++  using Value = FloatingCastInput;
++  using Mixin<FloatingCastValueGetter>::operator();
++
++  Value operator()(ValueId, const EvaluationContext*) const;
++  Value operator()(const LiteralOrIri&, const EvaluationContext*) const;
++};
++
+ struct DatatypeValueGetter : Mixin<DatatypeValueGetter> {
+   using Value = OptIri;
+   using Mixin<DatatypeValueGetter>::operator();
+diff --git a/src/engine/sparqlExpressions/StringExpressions.cpp b/src/engine/sparqlExpressions/StringExpressions.cpp
+index c83f549..9949cf5 100644
+--- a/src/engine/sparqlExpressions/StringExpressions.cpp
++++ b/src/engine/sparqlExpressions/StringExpressions.cpp
+@@ -68,6 +68,9 @@ struct StrImpl {
+ };
+ NARY_EXPRESSION(StrExpressionImpl, 1, FV<StrImpl, StringValueGetter>);
+
++NARY_EXPRESSION(StringCastExpression, 1, FV<StrImpl, StringCastValueGetter>);
++
++
+ class StrExpression : public StrExpressionImpl {
+   using StrExpressionImpl::StrExpressionImpl;
+   bool isStrExpression() const override { return true; }
+@@ -724,7 +727,7 @@ Expr makeSHA384Expression(Expr child) { return make<SHA384Expression>(child); }
+ Expr makeSHA512Expression(Expr child) { return make<SHA512Expression>(child); }
+
+ Expr makeConvertToStringExpression(Expr child) {
+-  return std::make_unique<StrExpressionImpl>(std::move(child));
++  return std::make_unique<StringCastExpression>(std::move(child));
+ }
+
+ }  // namespace sparqlExpression

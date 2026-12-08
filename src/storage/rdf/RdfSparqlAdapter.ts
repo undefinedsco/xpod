@@ -2199,6 +2199,7 @@ export class RdfSparqlAdapter {
         return {
           variable: entry.expression.value,
           direction: entry.descending ? 'desc' : 'asc',
+          rdfTermOrder: true,
         };
       }
       const orderVariable = state.nextOrderVariable(index);
@@ -2212,6 +2213,7 @@ export class RdfSparqlAdapter {
       return {
         variable: orderVariable,
         direction: entry.descending ? 'desc' : 'asc',
+        rdfTermOrder: true,
       };
     });
   }
