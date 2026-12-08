@@ -17,6 +17,8 @@ import {
 
 export const DEFAULT_FALLBACK_STALE_TIMEOUT_SECONDS = 600;
 export const DEFAULT_MAX_RECOVERIES_PER_SWEEP = 50;
+export const DEFAULT_WATCHDOG_INTERVAL_MS = 60_000;
+export const DEFAULT_WATCHDOG_BOOT_SWEEP_DELAY_MS = 5_000;
 export const WATCHDOG_LEASE_EXPIRED_ERROR = 'Run lease expired (stale run recovered by watchdog)';
 
 export type { StaleRunReason };
@@ -348,4 +350,89 @@ function isTerminalTaskStatus(status: string): boolean {
   return status === TaskStatus.COMPLETED
     || status === TaskStatus.FAILED
     || status === TaskStatus.CANCELLED;
+}
+
+export interface InProcessWatchdogOptions {
+  sweep: () => Promise<unknown>;
+  intervalMs?: number;
+  bootDelayMs?: number;
+  logger?: Pick<ReturnType<typeof getLoggerFor>, 'warn' | 'error'>;
+}
+
+export interface InProcessWatchdogHandle {
+  stop: () => void;
+  isStopped: () => boolean;
+}
+
+/**
+ * Lightweight single-flight in-process periodic timer driving `StaleRunWatchdog`
+ * when durable Inngest cron delivery is disabled (e.g. local/desktop default).
+ *
+ * Timers are `.unref?.()`'d and cleared immediately on `stop()`, ensuring clean
+ * process and test shutdowns with zero open handles.
+ */
+export function startInProcessStaleRunWatchdog(
+  options: InProcessWatchdogOptions,
+): InProcessWatchdogHandle {
+  const intervalMs = Math.max(1, Math.floor(options.intervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS));
+  const bootDelayMs = Math.max(0, Math.floor(options.bootDelayMs ?? DEFAULT_WATCHDOG_BOOT_SWEEP_DELAY_MS));
+  const logger = options.logger ?? getLoggerFor('StaleRunWatchdog');
+
+  let stopped = false;
+  let inFlight = false;
+  let bootTimer: ReturnType<typeof setTimeout> | undefined;
+  let intervalTimer: ReturnType<typeof setInterval> | undefined;
+
+  const runSweep = (): void => {
+    if (stopped || inFlight) {
+      return;
+    }
+    inFlight = true;
+    Promise.resolve()
+      .then(() => {
+        if (stopped) {
+          return;
+        }
+        return options.sweep();
+      })
+      .catch((error: unknown) => {
+        if (!stopped) {
+          logger.warn(`In-process stale run watchdog sweep failed: ${String(error)}`);
+        }
+      })
+      .finally(() => {
+        inFlight = false;
+      });
+  };
+
+  bootTimer = setTimeout(() => {
+    bootTimer = undefined;
+    runSweep();
+  }, bootDelayMs);
+  bootTimer.unref?.();
+
+  intervalTimer = setInterval(() => {
+    runSweep();
+  }, intervalMs);
+  intervalTimer.unref?.();
+
+  const stop = (): void => {
+    if (stopped) {
+      return;
+    }
+    stopped = true;
+    if (bootTimer !== undefined) {
+      clearTimeout(bootTimer);
+      bootTimer = undefined;
+    }
+    if (intervalTimer !== undefined) {
+      clearInterval(intervalTimer);
+      intervalTimer = undefined;
+    }
+  };
+
+  return {
+    stop,
+    isStopped: () => stopped,
+  };
 }

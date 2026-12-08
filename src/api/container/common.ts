@@ -1,4 +1,4 @@
-import type { AuthContext } from '../auth/AuthContext';
+import { isSolidAuth, type AuthContext } from '../auth/AuthContext';
 import { taskExecutionDevice } from '../tasks/store';
 import { getSocketPathForOrigin } from '../../runtime/socket-origin-registry';
 import { SqlMatrixEventJournal } from '../matrix/MatrixEventJournal';
@@ -33,7 +33,12 @@ import { AiConnectionsInvocationKeyIssuer } from '../ai-gateway/auth/AiConnectio
 import { localExecutionProofInput } from '../ai-gateway/auth/LocalExecutionProof';
 import { AesInvocationTokenCodec } from '../ai-gateway/auth/InvocationTokenCodec';
 import { GatewayApiKeyAuthenticator } from '../ai-gateway/auth/GatewayApiKeyAuthenticator';
-import { createOwnerPodBaseUrlResolver, resolveOwnerPodBaseUrl, type PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
+import {
+  createOwnerPodBaseUrlResolver,
+  normalizeVerifiedPodRoot,
+  resolveOwnerPodBaseUrl,
+  type PodBaseUrlResolver,
+} from '../ai-gateway/pod/PodBaseUrlResolver';
 import { OwnerPodAccess } from '../ai-gateway/pod/OwnerPodAccess';
 import { resolveHostedPodRoute } from '../ai-gateway/pod/HostedPodRoute';
 import { getTaskCredentialDatabase, resolveTaskCredentialDatabaseUrl } from '../tasks/TaskCredentialDatabase';
@@ -235,9 +240,14 @@ function createTaskAuthBindingService(
   const { config, taskCredentialStore } = cradle;
   const issuer = config.solidBaseUrl ?? config.publicUrl;
   return new TaskAuthBindingService({
-    repository, podBaseUrlResolver: resolver,
+    repository,
+    podBaseUrlResolver: resolver,
     ...(taskCredentialStore && issuer
-      ? { taskCredentials: createTaskCredentialSource({ store: taskCredentialStore, issuer }) }
+      ? {
+        taskCredentials: createTaskCredentialSource({ store: taskCredentialStore, issuer }),
+        taskCredentialStore,
+        taskCredentialIssuer: issuer,
+      }
       : {}),
   });
 }
@@ -1174,7 +1184,10 @@ export function registerCommonServices(
       return new InngestTaskScheduler({
         backend: runExecutionBackend,
         taskService,
-        getContexts: () => runAuthContextRegistry.list(),
+        getContexts: () => mergeScheduledRunContexts({
+          runAuthContextRegistry,
+          taskAuthBindingService,
+        }),
         recordContext: context => runAuthContextRegistry.record(context),
         readStagedEvent: installedTaskDevices?.readStagedEvent.bind(installedTaskDevices),
         managedTasks: installedTaskDevices && managedDeviceTaskStore && managedDeviceTaskService ? {
@@ -1261,4 +1274,118 @@ export async function resolveTaskBoundRunContext<TContext extends StoreContext =
     return await deps.taskAuthBindingService.resolveRunContext(data.authBindingId, fallback);
   }
   return fallback;
+}
+
+function normalizePodScopeKey(podUrl: string | undefined): string {
+  if (!podUrl) {
+    return '';
+  }
+  try {
+    return normalizeVerifiedPodRoot(podUrl);
+  } catch {
+    return podUrl;
+  }
+}
+
+function hasContextTaskCredential(context: StoreContext): boolean {
+  if (context.taskCredential) {
+    return true;
+  }
+  const auth = context.auth as AuthContext | undefined;
+  return Boolean(auth && isSolidAuth(auth) && auth.taskCredential);
+}
+
+function scheduledContextIdentity(context: StoreContext): {
+  key: string;
+  webId?: string;
+  podScope?: string;
+} | undefined {
+  const auth = context.auth as AuthContext | undefined;
+  if (auth && isSolidAuth(auth) && auth.webId) {
+    const podScope = normalizePodScopeKey(auth.authorizedPodUrl ?? auth.requestedPodUrl);
+    return {
+      key: `solid:${auth.webId}\u0000${podScope}`,
+      webId: auth.webId,
+      podScope,
+    };
+  }
+  if (typeof context.userId === 'string' && context.userId.length > 0) {
+    return { key: `user:${context.userId}` };
+  }
+  return undefined;
+}
+
+/**
+ * Combine in-memory hot run contexts with persisted active task-grant contexts
+ * so scheduled tasks and the stale-run watchdog keep working after cold API
+ * restarts. Deduplicates by `(webId, authorizedPodUrl ?? requestedPodUrl ?? '')`,
+ * preferring the persisted task-grant context when an in-memory entry lacks
+ * `taskCredential`, dropping unscoped entries for any `webId` that has at least
+ * one Pod-scoped context, and keeping distinct Pods for multi-Pod owners.
+ */
+export async function mergeScheduledRunContexts<TContext extends StoreContext = StoreContext>(deps: {
+  runAuthContextRegistry: { list(): TContext[] };
+  taskAuthBindingService?: { listActiveContexts?(options?: { limit?: number }): Promise<TContext[]> };
+}): Promise<TContext[]> {
+  const hotContexts = deps.runAuthContextRegistry.list();
+  let persistedContexts: TContext[] = [];
+  if (deps.taskAuthBindingService?.listActiveContexts) {
+    try {
+      persistedContexts = await deps.taskAuthBindingService.listActiveContexts();
+    } catch (error) {
+      logger.warn(`Failed to list persisted task auth contexts: ${String(error)}`);
+    }
+  }
+
+  const byKey = new Map<string, { context: TContext; webId?: string; podScope?: string }>();
+  const scopedWebIds = new Set<string>();
+  const unkeyed: TContext[] = [];
+  const seenRefs = new Set<TContext>();
+
+  const insert = (context: TContext): void => {
+    const identity = scheduledContextIdentity(context);
+    if (!identity) {
+      if (!seenRefs.has(context)) {
+        seenRefs.add(context);
+        unkeyed.push(context);
+      }
+      return;
+    }
+    if (identity.webId && identity.podScope) {
+      scopedWebIds.add(identity.webId);
+    }
+    const existing = byKey.get(identity.key);
+    if (!existing) {
+      byKey.set(identity.key, {
+        context,
+        webId: identity.webId,
+        podScope: identity.podScope,
+      });
+      return;
+    }
+    if (!hasContextTaskCredential(existing.context) && hasContextTaskCredential(context)) {
+      byKey.set(identity.key, {
+        context,
+        webId: identity.webId,
+        podScope: identity.podScope,
+      });
+    }
+  };
+
+  for (const context of hotContexts) {
+    insert(context);
+  }
+  for (const context of persistedContexts) {
+    insert(context);
+  }
+
+  const merged: TContext[] = [];
+  for (const entry of byKey.values()) {
+    if (entry.webId && entry.podScope === '' && scopedWebIds.has(entry.webId)) {
+      continue;
+    }
+    merged.push(entry.context);
+  }
+  merged.push(...unkeyed);
+  return merged;
 }
