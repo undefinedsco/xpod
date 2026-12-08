@@ -76,3 +76,4 @@ qlever-bind-physical-integer.patch
 qlever-strlang-normalize-language-tag.patch
 qlever-trailing-values-solution-modifiers.patch
 qlever-date-getter-preserve-timezone.patch
+qlever-number-cast-input-rdf-types.patch
