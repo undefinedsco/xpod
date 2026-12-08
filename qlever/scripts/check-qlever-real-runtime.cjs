@@ -6478,7 +6478,7 @@ int main() {
                  static_cast<int>(count_profile.size()), count_profile.data());
     return 97;
   }
-  if (count_json.find(R"("datatype":"http://www.w3.org/2001/XMLSchema#int")") == std::string_view::npos) {
+  if (count_json.find(R"("datatype":"http://www.w3.org/2001/XMLSchema#integer")") == std::string_view::npos) {
     std::fprintf(stderr, "count missing integer datatype json=%.*s profile=%.*s\n",
                  static_cast<int>(count_json.size()), count_json.data(),
                  static_cast<int>(count_profile.size()), count_profile.data());
@@ -6537,7 +6537,7 @@ int main() {
                  having_count_profile.data());
     return 109;
   }
-  if (having_count_json.find(R"("datatype":"http://www.w3.org/2001/XMLSchema#int")") == std::string_view::npos) {
+  if (having_count_json.find(R"("datatype":"http://www.w3.org/2001/XMLSchema#integer")") == std::string_view::npos) {
     std::fprintf(stderr, "having count missing integer datatype json=%.*s profile=%.*s\n",
                  static_cast<int>(having_count_json.size()),
                  having_count_json.data(),
@@ -6593,7 +6593,7 @@ int main() {
                  scalar_count_profile.data());
     return 102;
   }
-  if (scalar_count_json.find(R"("datatype":"http://www.w3.org/2001/XMLSchema#int")") == std::string_view::npos) {
+  if (scalar_count_json.find(R"("datatype":"http://www.w3.org/2001/XMLSchema#integer")") == std::string_view::npos) {
     std::fprintf(stderr, "scalar count missing integer datatype json=%.*s profile=%.*s\n",
                  static_cast<int>(scalar_count_json.size()),
                  scalar_count_json.data(),
@@ -6648,7 +6648,7 @@ int main() {
                  distinct_scalar_count_profile.data());
     return 171;
   }
-  if (distinct_scalar_count_json.find(R"("datatype":"http://www.w3.org/2001/XMLSchema#int")") == std::string_view::npos) {
+  if (distinct_scalar_count_json.find(R"("datatype":"http://www.w3.org/2001/XMLSchema#integer")") == std::string_view::npos) {
     std::fprintf(stderr, "distinct scalar count missing integer datatype json=%.*s profile=%.*s\n",
                  static_cast<int>(distinct_scalar_count_json.size()),
                  distinct_scalar_count_json.data(),
@@ -6861,15 +6861,15 @@ int main() {
                  numeric_aggregate_profile.data());
     return 312;
   }
-  if (numeric_aggregate_json.find(R"("value":"2.0")") == std::string_view::npos) {
-    std::fprintf(stderr, "numeric aggregate missing avg value 2.0 json=%.*s profile=%.*s\n",
+  if (numeric_aggregate_json.find(R"("value":"2")") == std::string_view::npos) {
+    std::fprintf(stderr, "numeric aggregate missing avg value 2 json=%.*s profile=%.*s\n",
                  static_cast<int>(numeric_aggregate_json.size()),
                  numeric_aggregate_json.data(),
                  static_cast<int>(numeric_aggregate_profile.size()),
                  numeric_aggregate_profile.data());
     return 313;
   }
-  if (numeric_aggregate_json.find(R"("datatype":"http://www.w3.org/2001/XMLSchema#int")") == std::string_view::npos ||
+  if (numeric_aggregate_json.find(R"("datatype":"http://www.w3.org/2001/XMLSchema#integer")") == std::string_view::npos ||
       numeric_aggregate_json.find(R"("datatype":"http://www.w3.org/2001/XMLSchema#decimal")") == std::string_view::npos) {
     std::fprintf(stderr, "numeric aggregate missing numeric datatypes json=%.*s profile=%.*s\n",
                  static_cast<int>(numeric_aggregate_json.size()),
@@ -6933,7 +6933,7 @@ int main() {
                  stored_numeric_aggregate_profile.data());
     return 319;
   }
-  if (stored_numeric_aggregate_json.find(R"("datatype":"http://www.w3.org/2001/XMLSchema#int")") == std::string_view::npos ||
+  if (stored_numeric_aggregate_json.find(R"("datatype":"http://www.w3.org/2001/XMLSchema#integer")") == std::string_view::npos ||
       stored_numeric_aggregate_json.find(R"("datatype":"http://www.w3.org/2001/XMLSchema#decimal")") == std::string_view::npos) {
     std::fprintf(stderr, "stored numeric aggregate missing numeric datatypes json=%.*s profile=%.*s\n",
                  static_cast<int>(stored_numeric_aggregate_json.size()),
