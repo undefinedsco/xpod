@@ -157,7 +157,7 @@ bun scripts/rdf-w3c/evaluation.ts \
 
 当前固定快照复跑 SQLite，247 条查询求值用例中 **244 通过、3 条因数据集授权策略被拒绝、0 结果不符**。同一份清单的 **106 条正负语法用例全部通过**。其中 `GROUP BY` 后的 `VALUES` 变量不能再被 SELECT 别名赋值，统一前端已明确拒绝。§11 的旧样本由另一套报告器在改造前采集，其统计口径包含其他 manifest 类型。
 
-本次用 `--backend=qlever-sqlite` 实跑现有 macOS QLever 二进制，得到 **146 通过、93 结果不符、3 原生形态拒绝、3 数据集策略拒绝、2 解析器拒绝**。其中 20 条的首个差异是投影变量集合，返回了内部变量。其余差异包括计算结果的 RDF 数据类型和连接行数。该组是同机诊断，服务侧 QLever + PostgreSQL 结果仍待实跑。
+本次用 `--backend=qlever-sqlite` 实跑现有 macOS QLever 二进制，得到 **146 通过、93 结果不符、3 原生形态拒绝、3 数据集策略拒绝、2 解析器拒绝**。其中 20 条的首个差异是投影变量集合，返回了内部变量。其余差异包括计算结果的 RDF 数据类型和连接行数。该组是同机诊断，服务侧 QLever + PostgreSQL 的独立实跑结果见 §11.2。
 
 ### E2 首批查询语义修复
 
@@ -421,4 +421,4 @@ W3C SPARQL 1.1 查询测试集共 356 项：通过 160（45%），明确拒绝 1
 | [保留用户可见的 SELECT * 投影](https://github.com/undefinedsco/xpod-pro/actions/runs/47951556190) | 165 | 74 |
 | [EXISTS 继承当前图](https://github.com/undefinedsco/xpod-pro/actions/runs/47966830346) | 166 | 73 |
 
-后续的 [命名图隔离验证](https://github.com/undefinedsco/xpod-pro/actions/runs/47995308182) 覆盖 `GRAPH` 与 `FROM NAMED` 的组合。[整数类型隔离验证](https://github.com/undefinedsco/xpod-pro/actions/runs/47996687017) 检查聚合、显式转换、算术、数值边界及对已存 RDF 字面量的精确匹配。两条运行均为原生 PG17 诊断，候选部署与生产验收仍按发布流程完成。
+[命名图隔离验证](https://github.com/undefinedsco/xpod-pro/actions/runs/47995308182) 的六条定向用例全部通过，覆盖固定图、图变量、`NOT EXISTS`、显式内层 `GRAPH` 及两种 `FROM NAMED` 排除。共享测试的 16 条语义、9 条检索也通过。完整 W3C 仍是 166 项通过、73 项结果不同，逐项状态与上一轮一致。[整数类型隔离验证](https://github.com/undefinedsco/xpod-pro/actions/runs/47996687017) 检查聚合、显式转换、算术、数值边界及对已存 RDF 字面量的精确匹配。[零长度路径隔离验证](https://github.com/undefinedsco/xpod-pro/actions/runs/47998406683) 覆盖空默认图中的常量端点、非零长度路径和显式具名数据集边界。这些运行使用隔离的原生 PG17，候选部署与生产验收仍按发布流程完成。
