@@ -587,12 +587,21 @@ describe('product window navigation', () => {
     await expect(gotoOrJoinSameNavigation(page, url)).rejects.toThrow('navigation timed out');
   });
 
-  it('fails direct HTTP errors and redirects', async () => {
-    const waitForFunction = vi.fn(async () => ({ dispose: async () => {} }));
-    for (const [ ok, destination ] of [[ true, `${url}/other` ], [ false, url ]] as const) {
-      const goto = async () => ({ ok: () => ok, url: () => destination });
-      await expect(gotoOrJoinSameNavigation({ goto, waitForFunction }, url)).rejects.toThrow('requested product page');
+  it('joins the desktop reload after a direct HTTP error or redirect, and still fails without one', async () => {
+    for (const [ ok, destination, status ] of [[ true, `${url}/other`, 200 ], [ false, url, 503 ]] as const) {
+      const goto = async () => ({ ok: () => ok, url: () => destination, status: () => status });
+      const recovered = vi.fn(async () => ({ dispose: async () => {} }));
+      await gotoOrJoinSameNavigation({ goto, waitForFunction: recovered }, url);
+      expect(recovered).toHaveBeenCalledOnce();
+      const never = async () => { throw new Error('navigation timed out'); };
+      await expect(gotoOrJoinSameNavigation({ goto, waitForFunction: never }, url))
+        .rejects.toThrow(`requested product page successfully (status ${status} at ${destination})`);
     }
+  });
+
+  it('accepts the direct response only when it is the target with a 2xx status', async () => {
+    const waitForFunction = vi.fn(async () => ({ dispose: async () => {} }));
+    await gotoOrJoinSameNavigation({ goto: async () => ({ ok: () => true, url: () => url, status: () => 200 }), waitForFunction }, url);
     expect(waitForFunction).not.toHaveBeenCalled();
   });
 
