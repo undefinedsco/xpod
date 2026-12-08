@@ -480,6 +480,8 @@ class ParsedQuery {
         TripleComponent{TripleComponent::Iri{"<urn:type>"}},
         TripleComponent{TripleComponent::Iri{"<urn:Thing>"}});
     query._rootGraphPattern._graphPatterns.emplace_back(std::move(basic));
+    query.select_clause_.setSelected(
+        {Variable{"?s"}, Variable{"?p"}, Variable{"?o"}});
     return query;
   }
   static ParsedQuery objectSubjectJoinSelect() {
