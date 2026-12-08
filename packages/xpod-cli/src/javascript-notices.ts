@@ -111,6 +111,12 @@ function noticeCandidates(root: string): string[] {
 }
 
 /** Inventory the exact portable JS bundle inputs; explicit vendored roots are shipped even when imports are external. */
+/**
+ * Target recorded for bundles that run on every platform. Recording the build host instead
+ * made byte-identical JavaScript produce different notices on each runner.
+ */
+export const PORTABLE_JAVASCRIPT_TARGET = 'any';
+
 export function collectJavascriptNotices(options: {
   metafile: string;
   stageRoot: string;
@@ -136,7 +142,7 @@ export function collectJavascriptNotices(options: {
   generatedProfile?: 'core' | 'client' | 'build-tools-esm' | 'build-tools-cjs' | 'output-esm' | 'preview' | 'afs-commands' | 'pi-durable';
 }): string[] {
   // Producer metadata for portable JavaScript, not native ABI admission.
-  if (!/^[a-z][a-z0-9]*-[a-z][a-z0-9]*$/.test(options.target)) {
+  if (options.target !== PORTABLE_JAVASCRIPT_TARGET && !/^[a-z][a-z0-9]*-[a-z][a-z0-9]*$/.test(options.target)) {
     throw new Error('Invalid JavaScript build target metadata');
   }
   const stageRoot = realpathSync(options.stageRoot);
