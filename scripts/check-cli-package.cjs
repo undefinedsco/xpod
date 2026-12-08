@@ -104,7 +104,7 @@ for (const runtime of ['bun', 'node']) {
   if (sdk.status !== 0 || sdk.signal) throw new Error('cli_official_sdk_peer_contract_failed:' + sdk.stderr);
 }
 // Public inventory expected from a clean standalone installation.
-const pristineModuleIds = new Set(['css', 'api', 'pi-durable', 'afs', 'claude-acp', 'codex-acp']);
+const pristineModuleIds = new Set(['css', 'api', 'afs', 'claude-acp', 'codex-acp']);
 for (const runtime of ['bun', 'node']) {
   const bridge = spawnSync(runtime, ['--input-type=module', '-e', "import * as esm from '@undefineds.co/xpod-cli/client'; import { createRequire } from 'node:module'; const cjs = createRequire(import.meta.url)('@undefineds.co/xpod-cli/client'); const canonical=createRequire(import.meta.url)('@undefineds.co/xpod-client'); if (esm.CliCommandError !== cjs.CliCommandError || esm.authFetch !== canonical.authFetch || esm.CliCommandError !== canonical.CliCommandError || typeof esm.authFetch !== 'function') throw new Error('client bridge invalid');"], { cwd: consumer, env: environment, encoding: 'utf8' });
   if (bridge.status !== 0 || bridge.signal) throw new Error('cli_consumer_client_bridge_failed:' + bridge.stderr);

@@ -6,7 +6,7 @@
 
 Pi 持久会话的设备库（`src/api/runs/PiDurableDeviceModule.ts` 与 `@earendil-works/pi-durable` SDK）随 API 一起发布，不再是单独下载的模块（2026-12-06 决定）。它是 Local 执行任务的必需部分，单独发布只会多一个 npm 包、一套发布流程和首次运行时的联网依赖。`InstalledPiDurableModule` 在首次使用时加载这份内置库一次，并核对它与当前运行的 Pi SDK 版本一致。API 模块包、桌面单文件和 `tsc` 编译的服务包（根包与服务镜像，`@earendil-works/pi-durable` 为运行时依赖）都带有这份库。
 
-`scripts/pi-durable/` 下的独立打包与验证脚本和 `pi-durable-module-product.yml` 已随 S6 删除（`docs/retire-source-registration.md` §8），只留 `build-host-loader.ts`（API 构建时生成设备库的 ESM 入口）。模块目录中的 `pi-durable` 条目仍在：它是唯一的 `library` 种类条目，库模块的准入测试以它为例，改用其他示例后再删。
+`scripts/pi-durable/` 下的独立打包与验证脚本和 `pi-durable-module-product.yml` 已随 S6 删除（`docs/retire-source-registration.md` §8），只留 `build-host-loader.ts`（API 构建时生成设备库的 ESM 入口）。模块目录中的 `pi-durable` 条目与其 `pi-durable` 生成 notice profile 已删除；库模块机制的测试改以 `claude-acp`（同为 `library` 种类）为例。
 
 ## 本机 ACP 安装审批
 
@@ -131,7 +131,7 @@ CLI、AFS、API、CSS 独立版本与独立发布，分别使用 `cli-v<version>
 
 完整旧服务包的 Node/Bun 兼容矩阵已移至 `legacy-root-compat.yml`，继续作为服务 RC/stable 的必需门禁；独立 CLI/模块检查不能覆盖其失败，证据职责见 [服务发布流程](RELEASE.md#完整旧包兼容门禁)。
 
-`api-module-product.yml` 从 `module-product-targets.ts` 投影共享目录中的四个平台，在匹配的原生 runner 上串行执行正常 build/stage/material/pack。声明具备输入来源不代表已通过该平台构建与验收。`css-module-product.yml` 使用同一投影入口，目前只为已有原生生产来源的平台生成产品；其余平台保留 `pending-native-source` 诊断，诊断 job 成功不代表产品存在。成功产品和失败诊断使用不同 artifact 名称，源码实际 checkout、事件 head、run/attempt、原 pack 日志及归档摘要分别绑定；native、legal、consumer 和 release 状态保持各自边界。
+模块产物只经 `module-release.yml` 生产：`api-module-product.yml` 与 `css-module-product.yml` 已删除，其 PR `contract` 只是重跑 `tests/bun/*` 生产者测试（CI 的 Bun-only tests 已覆盖），`products` 预览由 `module-release` 的 check 模式取代。`scripts/api-module-producer.py` 只接受 `module-release.yml` 与 `candidate.yml`，`scripts/css-module-producer.py` 只接受手动触发的 `module-release.yml`。
 
 Linux 模块原生构建使用隔离的 Bookworm/GCC12 SDK profile，保留默认 Trixie/Clang19 服务 profile。既有 SDK workflow 在模块 profile 下依次交付 exact SDK digest、runtime 与原生归档材料；模块源码必须与 workflow checkout 一致。归档复制、压缩与中央产品快照均有字节预算和实际文件系统余量检查。新的 profile、工作流或格式检查不能替代实际冷构建、完整 ABI/源码材料和最终 staging SHA 的消费验收。
 
@@ -205,8 +205,7 @@ Gateway 的 API host、API path、web product 和 API WebSocket 路径属于 API
 PR 与 `staging` 上默认只自动运行**便宜的 contract 检查**（target 投影、producer 单测、
 owned container identity 回归）。各预览 producer 的调度如下。
 
-- `api-module-product.yml`：`contract` 自动；`products` 手动（该工作流没有 pending-native-sources job）。
-- `css-module-product.yml`：PR 跑 `contract`。推送到 `staging` 或手动触发时，在 Linux x64 生成一份 CSS 预览归档。正式 `module-release.yml` 对同一份 CSS 归档执行四平台安装验收。
+- API、CSS：不再有单独的预览工作流，生产者测试随 CI 的 Bun-only tests 运行，产物由 `module-release.yml` 的 check/publish 生产。
 - `agentfs-module-mounted-acceptance.yml`：PR/push 自动跑快速 `contract`（含 owned container
   identity 回归）；实际 FUSE/NFS `mounted-module` 手动。
 

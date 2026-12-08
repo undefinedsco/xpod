@@ -17,7 +17,6 @@ FRESH_BYTES = 8 * 1024**3
 FLOOR_BYTES = 2 * 1024**3
 ARCHIVE_LIMIT = 512 * 1024**2
 REPOSITORY = 'undefinedsco/xpod'
-WORKFLOW = '.github/workflows/css-module-product.yml'
 RELEASE_WORKFLOW = '.github/workflows/module-release.yml'
 
 
@@ -58,8 +57,8 @@ def context(environment, source):
     if run_id < 1 or attempt < 1:
         raise ValueError('Exact run and attempt required')
     workflow_ref = environment.get('GITHUB_WORKFLOW_REF', '')
-    workflow_path=next((value for value in [WORKFLOW,RELEASE_WORKFLOW] if workflow_ref.startswith(REPOSITORY+'/'+value+'@')),None)
-    if workflow_path is None or (workflow_path == RELEASE_WORKFLOW and event_name != 'workflow_dispatch') or (event_name == 'push' and environment.get('GITHUB_REF') != 'refs/heads/staging'):
+    workflow_path = RELEASE_WORKFLOW if workflow_ref.startswith(REPOSITORY+'/'+RELEASE_WORKFLOW+'@') else None
+    if workflow_path is None or event_name != 'workflow_dispatch':
         raise ValueError('Unexpected producer workflow')
     workflow_sha = environment.get('GITHUB_WORKFLOW_SHA', '')
     if len(workflow_sha) != 40 or any(c not in '0123456789abcdef' for c in workflow_sha):

@@ -30,7 +30,7 @@ test('normal phase plan includes real shared build prerequisites, API-owned UI b
 test('PR event head and actual merge checkout remain distinct immutable fields', () => {
   python(`with tempfile.TemporaryDirectory(dir=base) as directory:
  p=pathlib.Path(directory)/'event.json';p.write_text(json.dumps({'pull_request':{'head':{'sha':'b'*40}}}))
- env={'GITHUB_REPOSITORY':'undefinedsco/xpod','GITHUB_SHA':'a'*40,'GITHUB_EVENT_NAME':'pull_request','GITHUB_EVENT_PATH':str(p),'GITHUB_RUN_ID':'42','GITHUB_RUN_ATTEMPT':'2','GITHUB_WORKFLOW_REF':'undefinedsco/xpod/.github/workflows/api-module-product.yml@refs/pull/1/merge','GITHUB_WORKFLOW_SHA':'c'*40}
+ env={'GITHUB_REPOSITORY':'undefinedsco/xpod','GITHUB_SHA':'a'*40,'GITHUB_EVENT_NAME':'pull_request','GITHUB_EVENT_PATH':str(p),'GITHUB_RUN_ID':'42','GITHUB_RUN_ATTEMPT':'2','GITHUB_WORKFLOW_REF':'undefinedsco/xpod/.github/workflows/candidate.yml@refs/pull/1/merge','GITHUB_WORKFLOW_SHA':'c'*40}
  value=m.context(env,{'sha':'a'*40,'status':''});assert value['runHeadSha']=='b'*40 and value['actualCheckoutSha']=='a'*40 and value['runAttempt']==2
  for changed in [{'sha':'d'*40,'status':''},{'sha':'a'*40,'status':' M src/api/main.ts'}]:
   try:m.context(env,changed)
@@ -47,11 +47,12 @@ test('the module release workflow may produce the API, other workflows may not',
   python(`with tempfile.TemporaryDirectory(dir=base) as directory:
  p=pathlib.Path(directory)/'event.json';p.write_text(json.dumps({}))
  env={'GITHUB_REPOSITORY':'undefinedsco/xpod','GITHUB_SHA':'a'*40,'GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_EVENT_PATH':str(p),'GITHUB_RUN_ID':'42','GITHUB_RUN_ATTEMPT':'1','GITHUB_WORKFLOW_SHA':'c'*40}
- for workflow in ['.github/workflows/api-module-product.yml','.github/workflows/module-release.yml']:
+ for workflow in ['.github/workflows/module-release.yml','.github/workflows/candidate.yml']:
   value=m.context(dict(env,GITHUB_WORKFLOW_REF='undefinedsco/xpod/'+workflow+'@refs/heads/staging'),{'sha':'a'*40,'status':''});assert value['workflowPath']==workflow
- try:m.context(dict(env,GITHUB_WORKFLOW_REF='undefinedsco/xpod/.github/workflows/ci.yml@refs/heads/staging'),{'sha':'a'*40,'status':''})
- except ValueError:pass
- else:raise AssertionError('other workflow accepted')
+ for other in ['ci.yml','api-module-product.yml']:
+  try:m.context(dict(env,GITHUB_WORKFLOW_REF='undefinedsco/xpod/.github/workflows/'+other+'@refs/heads/staging'),{'sha':'a'*40,'status':''})
+  except ValueError:pass
+  else:raise AssertionError('other workflow accepted')
 `);
 });
 
@@ -158,44 +159,6 @@ test('receipt facts reject missing materials, source substitution and terms drif
  except (FileNotFoundError,ValueError):pass
  else:raise AssertionError('missing original terms silently replaced')
 `);
-});
-
-test('workflow keeps pilot preview permissions, triggers and separate failed diagnostics', () => {
-  const source = readFileSync(path.join(repo, '.github/workflows/api-module-product.yml'), 'utf8');
-  // Bun 1.4.2 supplies the YAML parser; the cold contract job needs no install.
-  const parsed = spawnSync('bun', ['-e', "import {readFileSync} from 'node:fs';console.log(JSON.stringify(Bun.YAML.parse(readFileSync(process.argv[1],'utf8'))));", path.join(repo, '.github/workflows/api-module-product.yml')], { encoding: 'utf8' });
-  expect(parsed.status).toBe(0);
-  const workflow = JSON.parse(parsed.stdout);
-  expect(workflow.on.pull_request.branches).toEqual(['staging', 'main']);
-  // With neither filter, shared runtime/SDK/AI/UI/config/source changes all
-  // reach this job; the YAML does not mirror a partial producer input closure.
-  expect(workflow.on.pull_request.paths).toBeUndefined();
-  expect(workflow.on.pull_request['paths-ignore']).toBeUndefined();
-  expect(workflow.permissions).toEqual({ contents: 'read' });
-  expect(source).toContain('branches: [staging, main]');
-  const pullRequest = source.slice(source.indexOf('  pull_request:'), source.indexOf('  workflow_dispatch:'));
-  expect(pullRequest).not.toContain('paths:');
-  expect(pullRequest).not.toContain('paths-ignore:');
-  expect(source).toContain('contents: read');
-  expect(source).toContain('runs-on: ${{ matrix.runner }}');
-  expect(source).toContain('api-module-products-${{ matrix.target }}-');
-  expect(source).toContain('api-module-diagnostics-${{ matrix.target }}-');
-  expect(source).not.toContain('NPM_TOKEN');
-  const steps = workflow.jobs.products.steps;
-  const produce = steps.find((step: { name?: string }) => step.name === 'Produce the actual API preview once');
-  expect(produce.run).toContain('producer_args+=(--notice-supplement packages/xpod-api/notice-supplements)');
-  const evidence = steps.find((step: { name?: string }) => step.name === 'Upload preview product and its original evidence');
-  expect(evidence.with.path.split('\n')).toContain('${{ env.API_PRODUCT_ROOT }}/source-materials/');
-  // Same-PR preview cancellation is the reviewed policy: it must cancel ONLY
-  // pull_request runs, while push and manual dispatches stay in independent
-  // groups (run_id fallback), so a staging push or a manual retry is never
-  // cancelled by an unrelated PR update.
-  expect(workflow.concurrency).toEqual({
-    group: '${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}',
-    'cancel-in-progress': "${{ github.event_name == 'pull_request' }}",
-  });
-  expect(source).not.toContain('id-token: write');
-  expect(source).not.toContain('workflow_call');
 });
 
 test('every declared target runs the same phase names with no Inngest phase', () => {

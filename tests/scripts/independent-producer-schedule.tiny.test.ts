@@ -9,26 +9,10 @@ const load = (name: string) => parse(readFileSync(path.join(root, '.github/workf
 
 /** Expensive independent producers are manual; cheap contracts stay automatic. */
 describe('independent module producer scheduling', () => {
-  it('keeps API contract automatic and makes expensive producers dispatch-only', () => {
-    const workflow = load('api-module-product.yml');
-    expect(workflow.on.push.branches).toEqual(['staging']);
-    expect(workflow.on.pull_request.branches).toEqual(['staging', 'main']);
-    expect(workflow.on).toHaveProperty('workflow_dispatch');
-    expect(workflow.jobs.contract.if).toBeUndefined();
-    expect(workflow.jobs.products.if).toBe("${{ github.event_name == 'workflow_dispatch' }}");
-    expect(workflow.jobs.products.needs).toBe('contract');
-    expect(workflow.jobs.products.strategy['max-parallel']).toBe(4);
-  });
-
-  it('keeps CSS contract automatic and makes native/products/pending dispatch-only', () => {
-    const workflow = load('css-module-product.yml');
-    expect(workflow.on.pull_request.branches).toEqual(['staging', 'main']);
-    expect(workflow.jobs.contract.if).toBeUndefined();
-    expect(workflow.jobs.products.if).toBe("${{ github.event_name != 'pull_request' }}");
-    expect(workflow.jobs.products.needs).toBe('contract');
-    expect(workflow.jobs.products['runs-on']).toBe('ubuntu-24.04');
-    expect(workflow.jobs.native).toBeUndefined();
-    expect(workflow.on.push.branches).toEqual(['staging']);
+  it('produces API and CSS packages only through module-release', () => {
+    for (const name of ['api-module-product.yml', 'css-module-product.yml']) {
+      expect(() => readFileSync(path.join(root, '.github/workflows', name))).toThrow();
+    }
   });
 
   it('gives AFS a cheap automatic contract and manual mounted acceptance', () => {
