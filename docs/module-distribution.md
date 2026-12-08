@@ -77,7 +77,7 @@ xpod module remove afs
 
 ## 模块产物契约 v1
 
-唯一能力声明在 CLI 的 `module-catalog.ts`，不写进用户 Pod。标准包名为 `@undefineds.co/xpod-<id>-<platform>-<arch>`，目前 id 为 css/api/afs，平台为 darwin/linux，架构为 arm64/x64。后续扩展在同一声明与同一安装接口内完成，不按 id 另开下载路径。
+唯一能力声明在 CLI 的 `module-catalog.ts`，不写进用户 Pod。目录以 `crossPlatform` 声明单包模块：包名即 `packagePrefix`（`@undefineds.co/xpod-<id>`），清单平台为 `any`，按平台不同的原生文件放在包内 `platforms/<platform>-<arch>/`。目前 css/api/afs 都是单包；未声明 `crossPlatform` 的模块仍按 `@undefineds.co/xpod-<id>-<platform>-<arch>` 拆包，平台为 darwin/linux，架构为 arm64/x64。后续扩展在同一声明与同一安装接口内完成，不按 id 另开下载路径。
 
 模块是自包含 npm tarball，运行依赖和原生 helper 随模块产物交付；安装不执行 lifecycle 脚本，也不在用户设备上编译。`package.json` 的 name/version 与 registry 元数据一致，并声明：
 
@@ -147,7 +147,7 @@ Bookworm profile 从明确的 backports 索引精确安装同版本 `cmake` 与 
 
 已执行的第一步是 CLI 核心源码归属、独立 npm 构建与通用按需模块下载/校验入口。默认 test/verify 同样只覆盖 CLI 核心；test:preview/verify:preview 显式保留旧预览兼容门禁。既有 `build:preview`/`build:cli-only` 保存旧客户端+helper 预览的证据链，不是新的默认发行路径；其 `src/main.ts`/`src/entry.ts` 为显式迁移期入口，公共 npm 包只运行 `npm-entry.ts`，切换点是 package.json 的 build/bin。
 
-截至本轮验收，CLI 的安装/执行锁已与服务宿主生命周期接通，CLI/AFS/CSS/API 的独立 producer 已产生实际包并完成对应消费者验收；桌面也已完成独立端口上的真实组合启动。CSS/API/AFS 平台包仍未正式发布到 registry。各产物来源分别如下，不能将后续测试提交视为这些产物的重新构建：
+截至本轮验收，CLI 的安装/执行锁已与服务宿主生命周期接通，CLI/AFS/CSS/API 的独立 producer 已产生实际包并完成对应消费者验收；桌面也已完成独立端口上的真实组合启动。之后各模块改为单包并经 `module-release.yml` 发布：API 已在 npm（`latest`/`next`），AFS `0.1.0-preview.1` 已发到 `next`、首发待维护者批准，CSS 尚未发布（状态以 [`module-publication-v2.md`](module-publication-v2.md) §7、§10.7 为准）。各产物来源分别如下，不能将后续测试提交视为这些产物的重新构建：
 
 | 产物 | 已验产物来源 | 已确认范围与入口 |
 | --- | --- | --- |
