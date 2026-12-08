@@ -155,23 +155,10 @@ inline std::optional<XpodQleverBoundedFilterTerm> physicalLiteralTermFromToken(
     return std::nullopt;
   }
 
-  size_t end = 1;
-  bool escaped = false;
-  for (; end < token.size(); ++end) {
-    char c = token[end];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (c == '\\') {
-      escaped = true;
-      continue;
-    }
-    if (c == '"') {
-      break;
-    }
-  }
-  if (end >= token.size()) {
+  // The descriptor keeps the source spelling of SPARQL escapes. Only the
+  // parsed expression can provide the decoded lexical value.
+  const size_t end = token.find_first_of("\"\\", 1);
+  if (end == std::string_view::npos || token[end] == '\\') {
     return std::nullopt;
   }
 
@@ -268,11 +255,6 @@ inline std::optional<XpodQleverBoundedFilterTerm> physicalTermFromToken(
     return iri;
   }
   if (auto literal = physicalLiteralTermFromToken(token); literal.has_value()) {
-    // The descriptor retains escape sequences. Use the parsed expression to
-    // evaluate these literals instead of comparing the serialized text.
-    if (literal->value.find('\\') != std::string::npos) {
-      return std::nullopt;
-    }
     return literal;
   }
   return physicalInlineTypedLiteralTermFromToken(token);

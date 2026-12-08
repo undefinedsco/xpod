@@ -3492,6 +3492,19 @@ int main() {
     }
   }
 
+  for (const char* descriptor : {
+           R"(?s = "first\\nsecond")", R"(?s != "first\\nsecond")",
+           R"(?s IN ("first\\nsecond"))",
+           R"(STR(?s) = "first\\nsecond")",
+           R"(CONTAINS(STR(?s), "first\\nsecond"))"}) {
+    if (xpod::qlever::physicalFilterFromExpression(filter_columns, descriptor)
+            .has_value()) {
+      std::fprintf(stderr, "escape was compared as descriptor text: %s\\n",
+                   descriptor);
+      return 339;
+    }
+  }
+
   LocalVocab iri_vocab;
   const Id local_iri = Id::makeFromLocalVocabIndex(iri_vocab.addIri("urn:only-local"));
   const Id other_iri = Id::makeFromLocalVocabIndex(iri_vocab.addIri("urn:other-local"));
