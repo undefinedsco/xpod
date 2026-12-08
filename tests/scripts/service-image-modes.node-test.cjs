@@ -157,6 +157,20 @@ test('light verifier re-reads every declared safe original and exact source byte
   for(const key of ['sourceSha','image','runId','runAttempt']) await assert.rejects(verifyModeEvidence(artifact,{...expected,[key]:'different'},repo));
   await fsp.unlink(path.join(artifact,'session-cloud-renew/protocol.json')); await assert.rejects(verifyModeEvidence(artifact,expected,repo));
 }));
+test('candidate matrix evidence binds native PostgreSQL 17 and ABI readiness', () => artifactFixture(async ({repo,artifact,report}) => {
+  const postgresImage = `ghcr.io/undefinedsco/xpod-rdf-postgres@sha256:${'a'.repeat(64)}`;
+  const input = { ...expected, postgresImage };
+  const evidence = path.join(artifact, 'matrix.safe.json');
+  await assert.rejects(verifyModeEvidence(artifact,input,repo), /Native matrix PostgreSQL evidence mismatch/);
+  report.postgresImage = postgresImage;
+  report.nativePostgres = { image: postgresImage, version: 170012, abiVersion: 1, ready: true };
+  await fsp.writeFile(evidence, JSON.stringify(report));
+  assert.deepEqual(await verifyModeEvidence(artifact,input,repo), {[CHECK_NAME]:'passed'});
+  for (const change of [{ version: 160012 }, { abiVersion: 2 }, { ready: false }, { image: 'pgvector/pgvector:pg16' }]) {
+    await fsp.writeFile(evidence, JSON.stringify({ ...report, nativePostgres: { ...report.nativePostgres, ...change } }));
+    await assert.rejects(verifyModeEvidence(artifact,input,repo), /Native matrix PostgreSQL evidence mismatch/);
+  }
+}));
 test('light verifier rejects undeclared artifacts or changed safe original', () => artifactFixture(async ({repo,artifact}) => {
   await fsp.writeFile(path.join(artifact,'extra.json'),'{}'); await assert.rejects(verifyModeEvidence(artifact,expected,repo));await fsp.unlink(path.join(artifact,'extra.json'));
   await fsp.writeFile(path.join(artifact,'session-local-idle/protocol.json'),'{}');await assert.rejects(verifyModeEvidence(artifact,expected,repo));
@@ -282,11 +296,15 @@ test('both initial and policy-recreation startup use the ordered responsibility'
   assert.ok(runner.includes("await startOrderedTopology('start-base-topology', false)"));
   assert.ok(runner.includes('await startOrderedTopology(`start-${kind}`, true)'));
   // The infrastructure/cloud invocation must never include local.
-  const infraStart = runner.indexOf('startInfrastructureAndCloud: () => forceRecreate');
+  const infraStart = runner.indexOf('startInfrastructureAndCloud: async () => {');
   assert.notEqual(infraStart, -1, 'infrastructure/cloud compose invocation missing');
   const infraBlock = runner.slice(infraStart, runner.indexOf('awaitCloudApiReady:', infraStart));
   assert.ok(!infraBlock.includes("'local'"), 'local must not start with infrastructure/cloud');
   assert.ok(infraBlock.includes("'postgres', 'redis', 'minio', 'cloud'"));
+  const nativeProbe = infraBlock.indexOf("'probe-matrix-native-postgres'");
+  assert.ok(nativeProbe > infraBlock.indexOf("'install-matrix-native-extensions'"));
+  assert.ok(infraBlock.indexOf("['up', '-d', '--no-deps', '--wait', '--wait-timeout', '180', 'cloud']", nativeProbe) > nativeProbe);
+
   // Derived policy must actually recreate Cloud but not the databases.
   assert.ok(infraBlock.includes("'--force-recreate', '--no-deps'"));
   // Readiness must be the real Cloud API, not CSS OIDC discovery or process status.

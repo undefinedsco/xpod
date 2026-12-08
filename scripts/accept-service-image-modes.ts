@@ -557,12 +557,16 @@ export function projectStartupFailure(input: {
   });
 }
 
-export async function runMatrix(options: { image: string; platform: string; sourceSha: string; runId: string; runAttempt: string; output: string; providerFile: string; diagnosticSessionMatrix?: boolean }): Promise<void> {
+export async function runMatrix(options: { image: string; platform: string; sourceSha: string; runId: string; runAttempt: string; output: string; providerFile: string; postgresImage?: string; diagnosticSessionMatrix?: boolean }): Promise<void> {
   // DIAGNOSTIC session-matrix: same canonical CASES×MODES order and topology as the
   // release matrix, but it runs NO live/Chat/credential-read case and therefore
   // needs no platform credential or provider fixture. It can never claim release
   // qualification and its receipt kind is rejected by the release verifier.
   const diagnosticSessionMatrix = options.diagnosticSessionMatrix === true;
+  const postgresImage = options.postgresImage;
+  need(diagnosticSessionMatrix && !postgresImage ||
+    typeof postgresImage === 'string' && /^ghcr\.io\/undefinedsco\/xpod-rdf-postgres@sha256:[a-f0-9]{64}$/.test(postgresImage),
+  'Immutable native PostgreSQL matrix image required');
   need(process.platform === 'linux', 'Owned host-network matrix requires Linux CI');
   need(/^.+@sha256:[a-f0-9]{64}$/.test(options.image) && /^[a-f0-9]{40}$/.test(options.sourceSha), 'Immutable inputs required');
   need(/^[1-9][0-9]*$/.test(options.runId) && /^[1-9][0-9]*$/.test(options.runAttempt), 'Exact run/attempt required');
@@ -678,6 +682,12 @@ export async function runMatrix(options: { image: string; platform: string; sour
     report.baseConfigSHA256 = await digest(path.join(root, 'main.original.json'));
     const canonical = YAML.parse(await readFile(path.join(repo, 'docker-compose.acceptance.yml'), 'utf8'));
     delete canonical.services.acceptance;
+    if (postgresImage) {
+      await docker('pull-exact-matrix-postgres', ['pull', '--platform', options.platform, postgresImage]);
+      canonical.services.postgres.image = postgresImage;
+      canonical.services.postgres.platform = options.platform;
+      canonical.services.postgres.healthcheck.test = ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'xpod', '-d', 'xpod'];
+    }
     const ports: Record<string, number> = {}; for (const name of ['postgres', 'redis', 'minio', ...MODES]) ports[name] = await freePort();
     need(new Set(Object.values(ports)).size === 6, 'Port reservation collision');
     const urls = { cloud: `http://localhost:${ports.cloud}/`, local: `http://127.0.0.1:${ports.local}/`, standalone: `http://localhost:${ports.standalone}/` };
@@ -697,7 +707,8 @@ export async function runMatrix(options: { image: string; platform: string; sour
       service.network_mode = 'host'; delete service.networks; delete service.ports;
       service.command = ['bun', '--no-env-file', 'dist/runtime/service-entry.js', 'start', '--mode', mode === 'cloud' ? 'cloud' : 'local', '--port', String(ports[mode]), '--host', '127.0.0.1'];
       service.environment = ownedModeSecretCellEnvironment(mode, service.environment);
-      service.environment.XPOD_RDF_NATIVE_SPARQL_ENABLED = 'false'; service.environment.XPOD_PORT = String(ports[mode]);
+      service.environment.XPOD_RDF_NATIVE_SPARQL_ENABLED = mode === 'cloud' && postgresImage ? 'true' : 'false';
+      service.environment.XPOD_PORT = String(ports[mode]);
       if (mode !== 'local') service.environment.CSS_BASE_URL = urls[mode as 'cloud' | 'standalone'];
       service.environment.SOLID_OIDC_ISSUER = mode === 'local' ? urls.cloud : urls[mode as 'cloud' | 'standalone'];
       if (mode === 'cloud') Object.assign(service.environment, { CSS_IDENTITY_DB_URL: `postgres://xpod:acceptance-only@127.0.0.1:${ports.postgres}/xpod`, CSS_SPARQL_ENDPOINT: `postgres://xpod:acceptance-only@127.0.0.1:${ports.postgres}/xpod`, CSS_REDIS_CLIENT: `127.0.0.1:${ports.redis}`, CSS_MINIO_ENDPOINT: `http://127.0.0.1:${ports.minio}`,
@@ -836,9 +847,24 @@ export async function runMatrix(options: { image: string; platform: string; sour
      * the failing phase and captures bounded owned-container facts. */
     async function startOrderedTopology(label: string, forceRecreate: boolean): Promise<void> {
       await runOrderedManagedLocalBootstrap({
-        startInfrastructureAndCloud: () => forceRecreate
-          ? compose(`${label}-infra-cloud`, ['up', '-d', '--force-recreate', '--no-deps', '--wait', '--wait-timeout', '180', 'cloud'])
-          : compose(`${label}-infra-cloud`, ['up', '-d', '--wait', '--wait-timeout', '180', 'postgres', 'redis', 'minio', 'cloud']),
+        startInfrastructureAndCloud: async () => {
+          if (forceRecreate || !postgresImage) {
+            return forceRecreate
+              ? compose(`${label}-infra-cloud`, ['up', '-d', '--force-recreate', '--no-deps', '--wait', '--wait-timeout', '180', 'cloud'])
+              : compose(`${label}-infra-cloud`, ['up', '-d', '--wait', '--wait-timeout', '180', 'postgres', 'redis', 'minio', 'cloud']);
+          }
+          await compose(`${label}-infra`, ['up', '-d', '--wait', '--wait-timeout', '180', 'postgres', 'redis', 'minio']);
+          const psql = ['exec', '-T', 'postgres', 'psql', '-U', 'xpod', '-d', 'xpod', '-v', 'ON_ERROR_STOP=1'];
+          await compose('install-matrix-native-extensions', [...psql, '-c',
+            'CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS xpod_rdf; CREATE EXTENSION IF NOT EXISTS xpod_qlever;']);
+          const raw = await compose('probe-matrix-native-postgres', [...psql, '-Atc',
+            "SELECT json_build_object('version', current_setting('server_version_num')::int, 'native', xpod_rdf.native_sparql_capabilities())"]);
+          const capability = JSON.parse(raw.toString());
+          need(Number.isInteger(capability.version) && capability.version >= 170000 && capability.version < 180000
+            && capability.native?.abiVersion === 1 && capability.native?.ready === true, 'Matrix native PostgreSQL capability mismatch');
+          report.nativePostgres = { image: postgresImage, version: capability.version, abiVersion: 1, ready: true };
+          return compose(`${label}-infra-cloud`, ['up', '-d', '--no-deps', '--wait', '--wait-timeout', '180', 'cloud']);
+        },
         awaitCloudApiReady: () => waitCloudApiReady(),
         startLocal: () => compose(`${label}-local`, ['up', '-d', ...(forceRecreate ? ['--force-recreate', '--no-deps'] : []), '--wait', '--wait-timeout', '180', 'local']),
         awaitLocalRegistration: () => waitManagedLocalRegistration(),
@@ -1051,11 +1077,11 @@ async function main(): Promise<void> {
     await runMatrix({
       image: diagnosticImage, platform: 'linux/amd64',
       sourceSha: diagnosticSource, runId: process.env.GITHUB_RUN_ID!, runAttempt: process.env.GITHUB_RUN_ATTEMPT!,
-      providerFile: '', output, diagnosticSessionMatrix: true,
+      providerFile: '', output, diagnosticSessionMatrix: true, postgresImage: process.env.XPOD_DIAGNOSTIC_POSTGRES_IMAGE,
     });
     return;
   }
   need(action === 'run', 'Expected run, verify or session-matrix-diagnostic');
-  await runMatrix({ image: process.env.XPOD_MATRIX_IMAGE!, platform: process.env.XPOD_MATRIX_PLATFORM!, sourceSha: process.env.GITHUB_SHA!, runId: process.env.GITHUB_RUN_ID!, runAttempt: process.env.GITHUB_RUN_ATTEMPT!, providerFile: process.env.XPOD_LIVE_PROVIDER_KEY_FILE!, output: file });
+  await runMatrix({ image: process.env.XPOD_MATRIX_IMAGE!, platform: process.env.XPOD_MATRIX_PLATFORM!, sourceSha: process.env.GITHUB_SHA!, runId: process.env.GITHUB_RUN_ID!, runAttempt: process.env.GITHUB_RUN_ATTEMPT!, providerFile: process.env.XPOD_LIVE_PROVIDER_KEY_FILE!, postgresImage: process.env.XPOD_MATRIX_POSTGRES_IMAGE, output: file });
 }
 if (import.meta.main) main().catch(() => { console.error('Service image mode acceptance failed (private details withheld)'); process.exitCode = 1; });

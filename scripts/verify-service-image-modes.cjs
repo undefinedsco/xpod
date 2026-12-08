@@ -12,6 +12,12 @@ async function verifyModeEvidence(directory, expected, repoRoot) {
   const declared = new Set(['matrix.safe.json']);
   const report = JSON.parse((await evidence.read('matrix.safe.json')).toString()); assertSafeJson(report);
   const checks = validateMatrix(report, expected);
+  if (expected.postgresImage) {
+    const pg = report.nativePostgres;
+    if (pg?.image !== expected.postgresImage || report.postgresImage !== expected.postgresImage
+      || !Number.isInteger(pg.version) || pg.version < 170000 || pg.version >= 180000
+      || pg.abiVersion !== 1 || pg.ready !== true) throw new Error('Native matrix PostgreSQL evidence mismatch');
+  }
   const verifySources = async sources => {
     if (!validSources(sources)) throw new Error('Invalid canonical source bindings');
     for (const [file, sha] of Object.entries(sources)) if (hash(await readCanonicalFile(repoRoot, file)) !== sha) throw new Error('Verifier source binding mismatch');
@@ -42,7 +48,7 @@ async function verifyModeEvidence(directory, expected, repoRoot) {
   return checks;
 }
 async function main(argv) {
-  const allowed = ['directory', 'source-sha', 'image', 'platform', 'run-id', 'run-attempt', 'checks-out', 'selection-file', 'artifact-file', 'jobs-file', 'producer-check']; const args = {};
+  const allowed = ['directory', 'source-sha', 'image', 'platform', 'run-id', 'run-attempt', 'checks-out', 'selection-file', 'artifact-file', 'jobs-file', 'producer-check', 'postgres-image']; const args = {};
   for (let n = 0; n < argv.length; n += 2) {
     const key = argv[n]?.replace(/^--/, ''); if (!argv[n]?.startsWith('--') || !allowed.includes(key) || Object.hasOwn(args, key) || !argv[n + 1]) throw new Error('Invalid verifier arguments'); args[key] = argv[n + 1];
   }
@@ -50,7 +56,7 @@ async function main(argv) {
   const repoRoot = path.resolve(__dirname, '..');
   const actual = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 4096 }).trim();
   if (actual !== args['source-sha']) throw new Error('Verifier checkout source mismatch');
-  const expected = { sourceSha: args['source-sha'], image: args.image, platform: args.platform, runId: args['run-id'], runAttempt: args['run-attempt'] };
+  const expected = { sourceSha: args['source-sha'], image: args.image, platform: args.platform, runId: args['run-id'], runAttempt: args['run-attempt'], postgresImage: args['postgres-image'] };
   const modeChecks = await verifyModeEvidence(args.directory, expected, repoRoot);
   let checks;
   if (args['producer-check'] === 'true') {

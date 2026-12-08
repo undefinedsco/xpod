@@ -1989,10 +1989,12 @@ jobs:
         run: |
           set -euo pipefail
           export XPOD_LIVE_PROVIDER_KEY_FILE="${RUNNER_TEMP}/mode-matrix-provider"
+          export XPOD_MATRIX_POSTGRES_IMAGE="ghcr.io/undefinedsco/xpod-rdf-postgres@${NATIVE_PG_IMAGE##*@}"
           bun scripts/accept-service-image-modes.ts run "${RUNNER_TEMP}/service-image-modes"
           node scripts/verify-service-image-modes.cjs \
             --directory "${RUNNER_TEMP}/service-image-modes" \
             --source-sha "$GITHUB_SHA" --image "$XPOD_MATRIX_IMAGE" --platform "$XPOD_MATRIX_PLATFORM" \
+            --postgres-image "$XPOD_MATRIX_POSTGRES_IMAGE" \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --producer-check true
       - name: Revoke mode matrix platform inference credential
         if: ${{ always() && steps.platform_provider.outcome != '' && steps.platform_provider.outcome != 'skipped' }}
@@ -2130,6 +2132,7 @@ jobs:
           node scripts/verify-service-image-modes.cjs \
             --directory "${RUNNER_TEMP}/service-image-modes" \
             --source-sha "$GITHUB_SHA" --image "$XPOD_MATRIX_IMAGE" --platform "$XPOD_MATRIX_PLATFORM" \
+            --postgres-image "ghcr.io/undefinedsco/xpod-rdf-postgres@${NATIVE_PG_IMAGE##*@}" \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$MATRIX_ATTEMPT" \
             --selection-file "${RUNNER_TEMP}/service-image-mode-authority/selection.safe.json" \
             --artifact-file "${RUNNER_TEMP}/service-image-mode-authority/artifact.original.json" \
