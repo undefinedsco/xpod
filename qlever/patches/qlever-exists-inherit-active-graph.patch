@@ -1,0 +1,109 @@
+diff --git a/src/parser/sparqlParser/SparqlQleverVisitor.cpp b/src/parser/sparqlParser/SparqlQleverVisitor.cpp
+index e4f0834..257638b 100644
+--- a/src/parser/sparqlParser/SparqlQleverVisitor.cpp
++++ b/src/parser/sparqlParser/SparqlQleverVisitor.cpp
+@@ -1084,11 +1084,24 @@ Quads::GraphBlock Visitor::visit(Parser::QuadsNotTriplesContext* ctx) {
+
+ // _____________________________________________________________________________
+ void Visitor::selectExistsVariables(SparqlFilter& filter) const {
+-  for (SparqlExpression* sparqlExpression :
+-       filter.expression_.getExistsExpressions()) {
++  const auto* graph =
++      std::get_if<parsedQuery::GroupGraphPattern::GraphVar>(&activeGraph_);
++  const auto existsExpressions = filter.expression_.getExistsExpressions();
++  if (existsExpressions.empty()) {
++    return;
++  }
++  std::vector<Variable> variablesWithGraph;
++  const auto* visibleVariables = &visibleVariables_;
++  if (graph != nullptr &&
++      !ad_utility::contains(visibleVariables_, graph->first)) {
++    variablesWithGraph = visibleVariables_;
++    variablesWithGraph.push_back(graph->first);
++    visibleVariables = &variablesWithGraph;
++  }
++  for (SparqlExpression* sparqlExpression : existsExpressions) {
+     auto* existsExpression = dynamic_cast<ExistsExpression*>(sparqlExpression);
+     AD_CORRECTNESS_CHECK(existsExpression);
+-    existsExpression->selectVariables(visibleVariables_);
++    existsExpression->selectVariables(*visibleVariables);
+   }
+ }
+
+@@ -1360,22 +1373,30 @@ GraphPatternOperation Visitor::visit(Parser::ServiceGraphPatternContext* ctx) {
+ parsedQuery::GraphPatternOperation Visitor::visit(
+     Parser::GraphGraphPatternContext* ctx) {
+   auto varOrIri = visit(ctx->varOrIri());
+-  auto group = visit(ctx->groupGraphPattern());
+-  return std::visit(
++  using Group = parsedQuery::GroupGraphPattern;
++  auto graph = std::visit(
+       ad_utility::OverloadCallOperator{
+-          [this, &group](const Variable& graphVar) {
+-            addVisibleVariable(graphVar);
++          [](const Variable& graphVar) -> Group::GraphSpec {
+             bool includeDefaultGraph = getRuntimeParameter<
+                 &RuntimeParameters::treatDefaultGraphAsNamedGraph_>();
+-            using GVB = parsedQuery::GroupGraphPattern::GraphVariableBehaviour;
+-            return parsedQuery::GroupGraphPattern{
+-                std::move(group), graphVar,
+-                includeDefaultGraph ? GVB::ALL : GVB::NAMED};
++            using Behaviour = Group::GraphVariableBehaviour;
++            return Group::GraphVar{
++                graphVar, includeDefaultGraph ? Behaviour::ALL : Behaviour::NAMED};
+           },
+-          [&group](const TripleComponent::Iri& graphIri) {
+-            return parsedQuery::GroupGraphPattern{std::move(group), graphIri};
++          [](const TripleComponent::Iri& graphIri) -> Group::GraphSpec {
++            return graphIri;
+           }},
+       varOrIri);
++  auto outerGraph = std::exchange(activeGraph_, graph);
++  auto restoreGraph =
++      ad_utility::makeOnDestructionDontThrowDuringStackUnwinding(
++          [&]() { activeGraph_ = std::move(outerGraph); });
++  Group group{visit(ctx->groupGraphPattern())};
++  group.graphSpec_ = std::move(graph);
++  if (const auto* graphVar = std::get_if<Variable>(&varOrIri)) {
++    addVisibleVariable(*graphVar);
++  }
++  return group;
+ }
+
+ // Parsing for the `expression` rule.
+@@ -2924,7 +2945,21 @@ ExpressionPtr Visitor::visitExists(Parser::GroupGraphPatternContext* pattern,
+   for (const Variable& variable : visibleVariables_) {
+     selectClause.addVisibleVariable(variable);
+   }
+-  argumentOfExists._rootGraphPattern = std::move(group);
++  if (!std::holds_alternative<std::monostate>(activeGraph_)) {
++    // EXISTS evaluates its graph pattern in the same active graph as the
++    // enclosing solution. Explicit GRAPH clauses inside the pattern still
++    // choose their own active graph.
++    parsedQuery::GroupGraphPattern scoped{std::move(group)};
++    scoped.graphSpec_ = activeGraph_;
++    argumentOfExists._rootGraphPattern._graphPatterns.emplace_back(
++        std::move(scoped));
++    if (const auto* graph =
++            std::get_if<parsedQuery::GroupGraphPattern::GraphVar>(&activeGraph_)) {
++      selectClause.addVisibleVariable(graph->first);
++    }
++  } else {
++    argumentOfExists._rootGraphPattern = std::move(group);
++  }
+
+   // The argument of `EXISTS` inherits the `FROM` and `FROM NAMED` clauses from
+   // the outer query.
+diff --git a/src/parser/sparqlParser/SparqlQleverVisitor.h b/src/parser/sparqlParser/SparqlQleverVisitor.h
+index 76888aa..0f08e12 100644
+--- a/src/parser/sparqlParser/SparqlQleverVisitor.h
++++ b/src/parser/sparqlParser/SparqlQleverVisitor.h
+@@ -92,6 +92,8 @@ class SparqlQleverVisitor {
+   // query. This may contain duplicates. A variable is added via
+   // `addVisibleVariable`.
+   std::vector<Variable> visibleVariables_{};
++  // Innermost GRAPH clause, inherited by the argument of EXISTS.
++  parsedQuery::GroupGraphPattern::GraphSpec activeGraph_;
+
+   // The `FROM` and `FROM NAMED` clauses of the query that is currently
+   // being parsed. Those are inherited by certain constructs, which are
