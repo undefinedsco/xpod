@@ -46,22 +46,41 @@ const { describeArchive } = createRequire(import.meta.url)('../desktop-permissio
 };
 
 /**
- * Navigate the product window to `url`. The product reloads that same page itself when
- * its first load raced the runtime start; Playwright then reports our navigation as
- * interrupted. That is the same destination, so wait for it to load instead of failing.
- * Any other navigation error still fails.
+ * Electron's startup recovery can replace Playwright's navigation to the same
+ * product page. Chromium can report either an explicit interruption or ERR_ABORTED.
  */
 export async function gotoOrJoinSameNavigation(
-  page: { goto(url: string): Promise<unknown>; waitForURL(url: string, options: { waitUntil: 'load'; timeout: number }): Promise<void> },
+  page: {
+    goto(url: string, options: { timeout: number }): Promise<{ ok(): boolean; url(): string } | null>;
+    waitForFunction(predicate: (target: string) => boolean, target: string, options: { timeout: number }):
+      Promise<{ dispose(): Promise<void> }>;
+  },
   url: string,
   timeoutMs = 30_000,
 ): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let response: Awaited<ReturnType<typeof page.goto>>;
   try {
-    await page.goto(url);
+    response = await page.goto(url, { timeout: timeoutMs });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (!message.includes(`is interrupted by another navigation to "${url}"`)) throw error;
-    await page.waitForURL(url, { waitUntil: 'load', timeout: timeoutMs });
+    if (!message.includes(`is interrupted by another navigation to "${url}"`)
+      && !/\bnet::ERR_ABORTED\b/u.test(message)) throw error;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw error;
+    // waitForURL alone can succeed on Chromium's failed document or a rendered HTTP
+    // error. Inspect the committed document, including its HTTP response status.
+    const documentReady = await page.waitForFunction(target => {
+      const navigation = performance.getEntriesByType('navigation')[0];
+      const status = navigation && 'responseStatus' in navigation ? navigation.responseStatus : undefined;
+      return window.location.href === target && document.readyState === 'complete'
+        && navigation?.name === target && typeof status === 'number' && status >= 200 && status < 300;
+    }, url, { timeout: remaining });
+    await documentReady.dispose();
+    return;
+  }
+  if (!response?.ok() || response.url() !== url) {
+    throw new Error('Packaged desktop did not load the requested product page successfully');
   }
 }
 
