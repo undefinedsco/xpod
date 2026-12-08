@@ -1,0 +1,71 @@
+name: Module promote
+
+# Move `latest` to a version module-release already published to `next` and checked from
+# the registry, and tag the commit that built it. Nothing is rebuilt: a module whose
+# package carries its producing run (CSS) can never be rebuilt byte for byte, and the
+# four-platform registry installs already ran at publish time (docs/module-publication-v2.md P12).
+on:
+  workflow_dispatch:
+    inputs:
+      module:
+        description: Module to promote
+        required: true
+        type: choice
+        options: [cli, api, css, afs]
+      version:
+        description: Exact version already on next
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: module-promote-${{ inputs.module }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+      MODULE: ${{ inputs.module }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Require staging
+        run: test "$GITHUB_REF" = refs/heads/staging || { echo "::error::module promotion runs only from staging"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Check the published provenance
+        id: provenance
+        run: bun scripts/module-release/promote-existing.ts --module "$MODULE" --version "$VERSION"
+      - name: Move latest and tag the commit that built it
+        env:
+          PACKAGES: ${{ steps.provenance.outputs.packages }}
+          TAG_SHA: ${{ steps.provenance.outputs.tag-sha }}
+        run: |
+          set -euo pipefail
+          for coordinate in $(node -e 'for (const p of JSON.parse(process.env.PACKAGES)) console.log(p.name + "@" + p.version)'); do
+            npm dist-tag add "$coordinate" latest
+          done
+          ref="refs/tags/$MODULE-v$VERSION"
+          existing="$(gh api "repos/$GITHUB_REPOSITORY/git/$ref" --jq .object.sha 2>/dev/null || true)"
+          if [ -z "$existing" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$ref" -f sha="$TAG_SHA" >/dev/null
+          elif [ "$existing" != "$TAG_SHA" ]; then
+            echo "::error::$ref already points at $existing, not $TAG_SHA"; exit 1
+          fi
+          echo "latest -> $PACKAGES; $ref -> $TAG_SHA"
