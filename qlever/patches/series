@@ -74,3 +74,4 @@ qlever-zero-length-default-path-constant.patch
 qlever-isnumeric-rdf-literals.patch
 qlever-bind-physical-integer.patch
 qlever-strlang-normalize-language-tag.patch
+qlever-trailing-values-solution-modifiers.patch
