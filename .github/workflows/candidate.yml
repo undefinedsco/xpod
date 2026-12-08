@@ -165,44 +165,15 @@ jobs:
           XPOD_ACCEPTED_SHA: ${{ github.sha }}
         run: node scripts/publish-workspace-packages.cjs --verify-only
 
-  publish_qlever_runtime_sdk:
-    needs: [metadata, rc_prerequisites]
-    uses: ./.github/workflows/publish-qlever-runtime-sdk.yml
-    permissions:
-      contents: read
-      packages: write
-      actions: read
-    with:
-      source_commit: ${{ needs.metadata.outputs.sourceSha }}
-      sdk_profile: service-trixie
-      # SDK393 was built from the same qlever/ tree as this candidate; the existing
-      # prior input still validates the full normal identity, recipe and digest.
-      prior_runtime_sdk_digest: sha256:393e47bc1633409152a59691ac240345d6b70f3906215787b4a23dff005874e2
-
-  publish_qlever_local_runtime:
-    needs: publish_qlever_runtime_sdk
-    uses: ./.github/workflows/publish-qlever-local-runtime.yml
-    permissions:
-      contents: read
-      packages: write
-    with:
-      prior_sdk_image: ${{ needs.publish_qlever_runtime_sdk.outputs.image }}
-
-  build_qlever_macos_runtime:
-    needs: [metadata, rc_prerequisites]
-    uses: ./.github/workflows/build-qlever-macos-runtime.yml
-    permissions:
-      contents: read
-
   build_image:
-    needs: [metadata, rc_prerequisites, publish_qlever_local_runtime, publish_qlever_runtime_sdk]
+    needs: [metadata, rc_prerequisites]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
-      # The attempt that actually produced the retained service/SDK originals.
+      # The attempt that actually produced the retained service image originals.
       # A failed downstream consumer rerun must keep consuming these original
       # coordinates; the consumer's own run attempt is never substituted.
       producer_attempt: ${{ steps.producer_identity.outputs.attempt }}
@@ -210,10 +181,6 @@ jobs:
       service_artifact_digest: ${{ steps.service_originals_upload.outputs.artifact-digest }}
       service_master_sha256: ${{ steps.service_originals.outputs.master_sha256 }}
       service_master_bytes: ${{ steps.service_originals.outputs.master_bytes }}
-      # Pass-through of the immutable runtime image this same build consumed, so
-      # consumers of build_image can bind the exact accepted runtime without a
-      # second dependency edge (this job already needs the publish job).
-      local_runtime_image: ${{ needs.publish_qlever_local_runtime.outputs.image }}
     env:
       REF_NAME: ${{ github.ref_name }}
     steps:
@@ -297,59 +264,29 @@ jobs:
           cache-from: type=gha,scope=xpod-server
           cache-to: type=gha,mode=max,scope=xpod-server
           build-args: |
-            XPOD_QLEVER_LOCAL_RUNTIME_IMAGE=${{ needs.publish_qlever_local_runtime.outputs.image }}
             XPOD_SOURCE_SHA=${{ needs.metadata.outputs.sourceSha }}
 
 
-      - name: Retain candidate service image/SDK originals
+      - name: Retain candidate service image originals
         id: service_originals
         env:
           BUILD_DIGEST: ${{ steps.build.outputs.digest }}
           BUILD_METADATA: ${{ steps.build.outputs.metadata }}
-          LOCAL_RUNTIME_IMAGE: ${{ needs.publish_qlever_local_runtime.outputs.image }}
-          SDK_IMAGE: ${{ needs.publish_qlever_runtime_sdk.outputs.image }}
-          SDK_ARTIFACT_ID: ${{ needs.publish_qlever_runtime_sdk.outputs.sdk_artifact_id }}
-          SDK_ARTIFACT_DIGEST: ${{ needs.publish_qlever_runtime_sdk.outputs.sdk_artifact_digest }}
-          SDK_MASTER_BYTES: ${{ needs.publish_qlever_runtime_sdk.outputs.sdk_master_bytes }}
-          SDK_MASTER_SHA256: ${{ needs.publish_qlever_runtime_sdk.outputs.sdk_master_sha256 }}
-          SDK_SOURCE_SHA: ${{ needs.publish_qlever_runtime_sdk.outputs.sdk_source_sha }}
-          SDK_RUN_HEAD_SHA: ${{ needs.publish_qlever_runtime_sdk.outputs.sdk_run_head_sha }}
-          SDK_RUN_ID: ${{ needs.publish_qlever_runtime_sdk.outputs.sdk_run_id }}
-          SDK_RUN_ATTEMPT: ${{ needs.publish_qlever_runtime_sdk.outputs.sdk_run_attempt }}
-          SDK_BUILD_MODEL: ${{ needs.publish_qlever_runtime_sdk.outputs.sdk_build_model }}
-          NATIVE_RUNTIME_ARTIFACT_ID: ${{ needs.publish_qlever_local_runtime.outputs.native_runtime_artifact_id }}
-          NATIVE_RUNTIME_ARTIFACT_DIGEST: ${{ needs.publish_qlever_local_runtime.outputs.native_runtime_artifact_digest }}
-          NATIVE_RUNTIME_MASTER_BYTES: ${{ needs.publish_qlever_local_runtime.outputs.native_runtime_master_bytes }}
-          NATIVE_RUNTIME_MASTER_SHA256: ${{ needs.publish_qlever_local_runtime.outputs.native_runtime_master_sha256 }}
         run: |
           set -euo pipefail
-          # TWO INVOCATIONS, ONE CANONICAL ARGV. This mandatory step always
-          # captures the source/manifest/registry/pack/runtime bindings and
-          # always writes the canonical master consumed by deploy_and_accept.
-          # It NEVER receives the whole-image inferred SOURCE/LEGAL/ABI switch:
-          # that inference is a diagnostic with its own step, directory and
-          # artifact below, so its failure cannot reach these outputs. The argv
-          # is persisted so the diagnostic step reuses it verbatim instead of
-          # duplicating (and silently diverging from) the binding list.
+          # Retain the checkout, pushed image, pack and installed runtime originals.
+          # The PostgreSQL image and extension are verified in conformance.
           metadata="$RUNNER_TEMP/service-build-metadata.original.json"
           python3 -I -S -B -c 'import os,pathlib; b=os.environ["BUILD_METADATA"].encode(); assert 0<len(b)<=4*1024**2; pathlib.Path(os.environ["RUNNER_TEMP"],"service-build-metadata.original.json").write_bytes(b)'
           capture_args=(
             --source "$GITHUB_WORKSPACE" --source-sha "$GITHUB_SHA"
             --service-image "ghcr.io/undefinedsco/xpod@${BUILD_DIGEST}"
-            --local-runtime-image "$LOCAL_RUNTIME_IMAGE" --sdk-image "$SDK_IMAGE"
-            --sdk-artifact-id "$SDK_ARTIFACT_ID" --sdk-artifact-digest "$SDK_ARTIFACT_DIGEST"
-            --sdk-master-bytes "$SDK_MASTER_BYTES" --sdk-master-sha256 "$SDK_MASTER_SHA256"
-            --sdk-source-sha "$SDK_SOURCE_SHA" --sdk-run-head-sha "$SDK_RUN_HEAD_SHA"
-            --sdk-run-id "$SDK_RUN_ID" --sdk-run-attempt "$SDK_RUN_ATTEMPT" --sdk-build-model "$SDK_BUILD_MODEL"
-            --native-runtime-artifact-id "$NATIVE_RUNTIME_ARTIFACT_ID" --native-runtime-artifact-digest "$NATIVE_RUNTIME_ARTIFACT_DIGEST"
-            --native-runtime-master-bytes "$NATIVE_RUNTIME_MASTER_BYTES" --native-runtime-master-sha256 "$NATIVE_RUNTIME_MASTER_SHA256"
             --root-manifest-before "$RUNNER_TEMP/service-source-manifests/before/package.json"
             --root-manifest-after "$RUNNER_TEMP/service-source-manifests/after/package.json"
             --capture-service-pack-originals
             --capture-service-runtime-members
             --build-metadata "$metadata"
           )
-          printf '%s\0' "${capture_args[@]}" > "$RUNNER_TEMP/service-image-originals.mandatory.argv"
           python3 -I -S -B qlever/scripts/sdk-service-image-originals.py \
             --out "$RUNNER_TEMP/service-image-originals" "${capture_args[@]}" \
             --deadline "$(( $(date +%s) + 120 ))"
@@ -660,26 +597,11 @@ jobs:
             --fixture qlever/tests/fixtures/qlever-semantic-conformance.cjs \
             --artifact-dir "${RUNNER_TEMP}/immutable-native-conformance"
 
-      - name: Bind the candidate's immutable Linux QLever runtime
-        id: native_runtime_binding
-        env:
-          # Exact accepted runtime image this candidate's build consumed; the
-          # full integration suite must never use a mutable tag or a stale pin.
-          LOCAL_RUNTIME_IMAGE: ${{ needs.build_image.outputs.local_runtime_image }}
-        run: |
-          set -euo pipefail
-          [[ "$LOCAL_RUNTIME_IMAGE" =~ ^[A-Za-z0-9._:/-]+@sha256:[a-f0-9]{64}$ ]]
-          docker pull --platform linux/amd64 "$LOCAL_RUNTIME_IMAGE"
-          echo "image=$LOCAL_RUNTIME_IMAGE" >> "$GITHUB_OUTPUT"
-
       - name: Run full integration against the same PG17 candidate before RC mutation
         env:
           XPOD_FULL_POSTGRES_IMAGE: ${{ env.NATIVE_PG_IMAGE }}
           XPOD_FULL_PROJECT: xpod-native-full-${{ github.run_id }}-${{ github.run_attempt }}
           XPOD_FULL_RUN_ID: native-${{ github.run_id }}-${{ github.run_attempt }}
-          # Native freshness is required in this gate; it is the runtime the RC
-          # itself was built against (same-run immutable digest).
-          XPOD_QLEVER_LOCAL_RUNTIME_IMAGE: ${{ steps.native_runtime_binding.outputs.image }}
         run: bun run test:integration
 
       # private17_admission transports the sanitized proof and hands over its digest.
@@ -1267,14 +1189,15 @@ jobs:
           const private17 = JSON.parse(fs.readFileSync(path.join(temp, 'private17-admission-check.json'), 'utf8'));
           const namespacePull = JSON.parse(fs.readFileSync(path.join(temp, 'namespace-native-pull-check.json'), 'utf8'));
           if (nativePair.status !== 'ok' || nativePair.nativeAbiVersion !== 1 || nativePair.ownedCleanup !== 'verified-absent' ||
-            private17.status !== 'ok' || private17.installedImage !== nativePair.installedImage || private17.pgImage !== nativePair.pgImage ||
+            nativePair.sqlite?.engine !== 'local-embedded-rdf3x-authority' || nativePair.sqlite?.semanticCases !== 16 ||
+            nativePair.sqlite?.searchCases !== 9 || private17.status !== 'ok' || private17.installedImage !== nativePair.installedImage || private17.pgImage !== nativePair.pgImage ||
             private17.sourceSha !== nativePair.sourceSha || private17.runnerSha256 !== nativePair.runnerSha256 ||
             private17.evidenceBoundary !== 'immutable-installed-joint' || private17.publicCases !== 16 || private17.proCases !== 17 ||
             !private17.serverIdentifier || !private17.pgContainerId || !private17.baseTableOID ||
             namespacePull.status !== 'ok' || !namespacePull.jobUID || !namespacePull.podUID) {
             throw new Error('independent source-bound native admission did not complete');
           }
-          const nativeChecks = { 'native-sparql': 'passed', 'native-public16': 'passed', 'native-private17': 'passed', 'native-namespace-pull': 'passed' };
+          const nativeChecks = { 'native-sparql': 'passed', 'native-public16': 'passed', 'local-embedded-rdf3x': 'passed', 'native-private17': 'passed', 'native-namespace-pull': 'passed' };
           const checks = {
             ...nativeChecks,
             ...JSON.parse(fs.readFileSync(path.join(temp, 'deployment-checks.json'), 'utf8')),
@@ -1585,18 +1508,15 @@ jobs:
     # Building, unit-testing and self-update-testing the desktop never touches
     # the deployed RC, so it runs in parallel with the deployment. Only the
     # permission acceptance in accept_desktop_rc needs the live RC.
-    needs: [metadata, build_qlever_macos_runtime, build_api_rc]
+    needs: [metadata, build_api_rc]
     runs-on: macos-15
     environment: rc
     permissions:
-      # The QLever retainer reads artifact metadata and the artifact ZIP through
-      # the GitHub artifact API; contents-only yields HTTP 403.
       actions: read
       contents: read
     env:
       REF_NAME: ${{ github.ref_name }}
       CANDIDATE_VERSION: ${{ needs.metadata.outputs.candidate }}
-      XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT: ${{ github.workspace }}/.test-data/qlever-runtime/qlever-local-runtime-darwin-arm64.tar.gz
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     steps:
       - uses: actions/checkout@v4
@@ -1609,17 +1529,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      # Retain the ORIGINAL QLever artifact ZIP and its true source identity. The
-      # verified API metadata (artifact id + digest + source) is the only identity
-      # authority; the untouched original bytes are preserved for the CSS
-      # capability producer. Reuses the SAME diagnostic extractor, no recompile.
-      - name: Retain the original QLever artifact and its verified identity
-        env:
-          QLEVER_ARTIFACT_ID: ${{ needs.build_qlever_macos_runtime.outputs.artifact_id }}
-          QLEVER_ARTIFACT_DIGEST: ${{ needs.build_qlever_macos_runtime.outputs.artifact_digest }}
-          QLEVER_SOURCE_SHA: ${{ needs.build_qlever_macos_runtime.outputs.source_sha }}
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/diagnostics/retain-qlever-materials.py
       - run: bun install --frozen-lockfile
       # desktop/test imports packages/xpod-cli SOURCE, and that source resolves
       # @undefineds.co/xpod-client through its package `exports` -> dist/*. A cold
@@ -1669,7 +1578,7 @@ jobs:
           bun run build:ui
           test -s dist/runtime/index.js
           test -s dist/components/components.jsonld
-      - name: Build desktop with the accepted native runtime
+      - name: Build desktop with bundled Bun and CLI
         working-directory: desktop
         env:
           # Authenticate the pinned GitHub API docs tree with the existing workflow token.
@@ -1703,8 +1612,7 @@ jobs:
           node scripts/check-package-registry-consumer.cjs .test-data/npm-preflight/pack.json "${RUNNER_TEMP}/xpod-packed-bun" .test-data/bun-consumer-cache bun
       # Binds the gate to the exact packed root tarball the Node/Bun consumers
       # installed and to the workspace applet tarballs for this source SHA. This
-      # is a package/consumer check only; the bundled native runtime is proven by
-      # the separate qlever-local gate.
+      # validates the package consumer and does not substitute for the installed RDF conformance.
       - name: Bind the package-consumers acceptance evidence
         env:
           SOURCE_SHA: ${{ github.sha }}
@@ -1758,10 +1666,11 @@ jobs:
         run: |
           set -euo pipefail
           app="desktop/release/mac-arm64/Xpod.app"
-          runtime="$app/Contents/Resources/runtime/qlever/bin/xpod_qlever_local_runtime"
+          runtime="$app/Contents/Resources/runtime"
           [[ "$(defaults read "$PWD/$app/Contents/Info" CFBundleShortVersionString)" == "$CANDIDATE_VERSION" ]]
-          test -x "$runtime"
-          test -s "$app/Contents/Resources/runtime/qlever/manifest.json"
+          test -x "$runtime/bin/bun"
+          test -s "$runtime/node_modules/@undefineds.co/xpod-cli/dist/xpod.mjs"
+          test ! -e "$runtime/qlever"
       # The desktop updates itself by verifying the downloaded bundle, so the
       # archive must ship a valid ad-hoc signature (after-pack hook) rather than
       # the linker's unsealed one.
@@ -2118,7 +2027,6 @@ jobs:
       - metadata
       - build_image
       - deploy_and_accept
-      - build_qlever_macos_runtime
       - build_desktop_rc
       - legacy_root_compat
       - runtime_mode_matrix
@@ -2127,7 +2035,6 @@ jobs:
       && needs.metadata.result == 'success'
       && needs.build_image.result == 'success'
       && needs.deploy_and_accept.result == 'success'
-      && needs.build_qlever_macos_runtime.result == 'success'
       && needs.legacy_root_compat.result == 'success'
       && needs.runtime_mode_matrix.result == 'success' }}
     runs-on: ubuntu-latest
@@ -2224,28 +2131,11 @@ jobs:
         with:
           name: release-service-acceptance-${{ github.sha }}
           path: ${{ runner.temp }}/service-acceptance
-      # `qlever-local` and `package-consumers` are only accepted from the
-      # source/artifact-bound evidence the producing jobs uploaded AND must
-      # byte-match the artifacts downloaded here; a missing or mismatched
-      # artifact fails the job before any check is written.
-      - name: Download the accepted qlever-local runtime artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: qlever-local-runtime-darwin-arm64-${{ github.sha }}
-          path: ${{ runner.temp }}/qlever-local-runtime
       - name: Download the package-consumers acceptance artifact
         uses: actions/download-artifact@v4
         with:
           name: package-consumer-acceptance-${{ github.sha }}
           path: ${{ runner.temp }}/package-consumer
-      - name: Verify the qlever-local acceptance evidence
-        run: |
-          set -euo pipefail
-          node scripts/release-gate-evidence.cjs verify-qlever-local \
-            --evidence "${{ runner.temp }}/qlever-local-runtime/qlever-local-acceptance.json" \
-            --source-sha "${{ github.sha }}" \
-            --expected-archive "${{ runner.temp }}/qlever-local-runtime/qlever-local-runtime-darwin-arm64.tar.gz" \
-            --checks-out "${{ runner.temp }}/qlever-local-check.json"
       - name: Verify the package-consumers acceptance evidence
         run: |
           set -euo pipefail
@@ -2261,10 +2151,6 @@ jobs:
           const fs = require('node:fs');
           const path = require('node:path');
           const checksPath = path.join(process.env.RUNNER_TEMP, 'service-acceptance', 'checks.json');
-          const qleverChecks = JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'qlever-local-check.json'), 'utf8'));
-          if (qleverChecks['qlever-local'] !== 'passed') {
-            throw new Error('qlever-local acceptance did not verify');
-          }
           const packageConsumerChecks = JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'package-consumer-check.json'), 'utf8'));
           if (packageConsumerChecks['package-consumers'] !== 'passed') {
             throw new Error('package-consumers acceptance did not verify');
@@ -2273,7 +2159,6 @@ jobs:
             ...JSON.parse(fs.readFileSync(checksPath, 'utf8')),
             ...JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'legacy-root-compat-check.json'), 'utf8')),
             ...JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'service-image-modes-check.json'), 'utf8')),
-            'qlever-local': qleverChecks['qlever-local'],
             'package-consumers': packageConsumerChecks['package-consumers'],
           };
           fs.writeFileSync(path.join(process.env.RUNNER_TEMP, 'checks.json'), `${JSON.stringify(checks, null, 2)}\n`);
@@ -2312,7 +2197,6 @@ jobs:
     env:
       # Build the checked-out server locally; reuse unchanged, independently published native input.
       DIAGNOSTIC_RUNTIME_SOURCE_SHA: ${{ github.sha }}
-      DIAGNOSTIC_NATIVE_SOURCE_SHA: 35dce6f1fc5f69b189b695d5321d68e9c0df9331
       DIAGNOSTIC_IMAGE: xpod-task-diagnostic:${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Restrict diagnostic branch
@@ -2343,31 +2227,6 @@ jobs:
       - name: Set up Docker Buildx for local diagnostics
         uses: docker/setup-buildx-action@v3
 
-      - name: Login to GHCR to read the existing native runtime
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Resolve the unchanged published native input
-        id: native
-        run: |
-          set -euo pipefail
-          git fetch --no-tags --depth=1 origin "$DIAGNOSTIC_NATIVE_SOURCE_SHA"
-          git diff --quiet "$DIAGNOSTIC_NATIVE_SOURCE_SHA" HEAD -- \
-            qlever docker/qlever-local-runtime docker/qlever-runtime-sdk Dockerfile
-          native_tag="ghcr.io/undefinedsco/xpod-qlever-local-runtime:sha-${DIAGNOSTIC_NATIVE_SOURCE_SHA}"
-          native_digest="$(docker buildx imagetools inspect "$native_tag" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          if ! printf '%s' "$native_digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
-            echo '::error::Invalid immutable native input digest'; exit 1
-          fi
-          native_image="ghcr.io/undefinedsco/xpod-qlever-local-runtime@${native_digest}"
-          docker pull "$native_image"
-          docker image inspect --format '{"imageId":"{{.Id}}","sourceSha":"{{index .Config.Labels "org.opencontainers.image.revision"}}"}' \
-            "$native_image" > "${RUNNER_TEMP}/task-diagnostic-native-input.json"
-          printf 'image=%s\n' "$native_image" >> "$GITHUB_OUTPUT"
-
       - name: Build current source only for local Task diagnostics
         uses: docker/build-push-action@v6
         with:
@@ -2381,12 +2240,9 @@ jobs:
           labels: org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=xpod-server
           build-args: |
-            XPOD_QLEVER_LOCAL_RUNTIME_IMAGE=${{ steps.native.outputs.image }}
             XPOD_SOURCE_SHA=${{ github.sha }}
 
-      - name: Bind the locally built diagnostic runtime and native input
-        env:
-          DIAGNOSTIC_NATIVE_IMAGE: ${{ steps.native.outputs.image }}
+      - name: Bind the locally built diagnostic runtime
         run: |
           set -euo pipefail
           docker image inspect --format '{"imageId":"{{.Id}}","sourceSha":"{{index .Config.Labels "org.opencontainers.image.revision"}}"}' \
@@ -2394,21 +2250,15 @@ jobs:
           node - <<'NODE'
           const fs = require('node:fs');
           const path = require('node:path');
-          const load = name => JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, name), 'utf8'));
-          const runtime = load('task-diagnostic-runtime-input.json');
-          const native = load('task-diagnostic-native-input.json');
-          if (runtime.sourceSha !== process.env.GITHUB_SHA || native.sourceSha !== process.env.DIAGNOSTIC_NATIVE_SOURCE_SHA
-            || !/^sha256:[a-f0-9]{64}$/.test(runtime.imageId) || !/^sha256:[a-f0-9]{64}$/.test(native.imageId)
-            || !/^ghcr\.io\/undefinedsco\/xpod-qlever-local-runtime@sha256:[a-f0-9]{64}$/.test(process.env.DIAGNOSTIC_NATIVE_IMAGE)) {
-            throw new Error('Task diagnostic source/native binding mismatch');
+          const runtime = JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'task-diagnostic-runtime-input.json'), 'utf8'));
+          if (runtime.sourceSha !== process.env.GITHUB_SHA || !/^sha256:[a-f0-9]{64}$/.test(runtime.imageId)) {
+            throw new Error('Task diagnostic source binding mismatch');
           }
           fs.writeFileSync(path.join(process.env.RUNNER_TEMP, 'task-diagnostic-safe', 'runtime-binding.json'), JSON.stringify({
             schemaVersion: 1, purpose: 'task-runtime-diagnostic', accepted: false,
             diagnosticSourceSha: process.env.GITHUB_SHA, runtimeSourceSha: runtime.sourceSha,
             image: process.env.DIAGNOSTIC_IMAGE, runtimeImageId: runtime.imageId,
-            nativeSourceSha: native.sourceSha, nativeImage: process.env.DIAGNOSTIC_NATIVE_IMAGE, nativeImageId: native.imageId,
-            nativeSdkRebuilt: false, nativeInputUnchanged: true, identityOrigin: 'https://id-rc.undefineds.cn',
-            runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT,
+            identityOrigin: 'https://id-rc.undefineds.cn', runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT,
           }, null, 2) + '\n');
           NODE
 

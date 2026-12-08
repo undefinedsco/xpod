@@ -45,10 +45,6 @@ const DECLARED_TARGET_REF = DECLARED_TARGET.id;
  */
 function runIsolated(body, { stubStatus = 2, stubError } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'm2-producer-'));
-  // A real file with a .tar.gz name satisfies the artifact PRECONDITION without
-  // ever being extracted: the stubbed spawn fails first, which is the point.
-  const artifact = path.join(dir, 'stub-runtime.tar.gz');
-  fs.writeFileSync(artifact, 'stub');
   const harness = path.join(dir, 'harness.cjs');
   fs.writeFileSync(harness, `
 'use strict';
@@ -63,8 +59,7 @@ childProcess.spawnSync = (...args) => {
 void realSpawnSync;
 ${body}
 `);
-  const result = spawnSync(process.execPath, [harness], { encoding: 'utf8', timeout: 60_000,
-    env: { ...process.env, __ARTIFACT__: artifact } });
+  const result = spawnSync(process.execPath, [harness], { encoding: 'utf8', timeout: 60_000 });
   fs.rmSync(dir, { recursive: true, force: true });
   return result;
 }
@@ -78,7 +73,6 @@ let finallyRan = false;
   try {
     await buildPlatformPackage(${JSON.stringify(DECLARED_TARGET_REF)}, {
       stageDir: require('node:path').join(process.cwd(), '.test-data', 'm2-stage'),
-      qleverRuntimeArtifactPath: process.env.__ARTIFACT__,
     });
   } catch (error) {
     caught = error;
@@ -112,7 +106,6 @@ const { buildPlatformPackage } = require(${JSON.stringify(MODULE)});
 process.stdout.write('BEFORE\\n');
 buildPlatformPackage(${JSON.stringify(DECLARED_TARGET_REF)}, {
   stageDir: require('node:path').join(process.cwd(), '.test-data', 'm2-stage2'),
-  qleverRuntimeArtifactPath: process.env.__ARTIFACT__,
 })
   .then(() => { process.stdout.write('RESOLVED\\n'); })
   .catch(() => { process.stdout.write('REJECTED\\n'); });
@@ -127,8 +120,6 @@ test('the CLI entry point still fails the process on a producer child failure', 
   // require-hook that stubs child_process.spawnSync to fail. The CLI branch must
   // turn the thrown producer failure into a non-zero exit.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'm2-cli-'));
-  const artifact = path.join(dir, 'stub-runtime.tar.gz');
-  fs.writeFileSync(artifact, 'stub');
   const preload = path.join(dir, 'preload.cjs');
   fs.writeFileSync(preload, `
 'use strict';
@@ -136,9 +127,8 @@ const childProcess = require('node:child_process');
 childProcess.spawnSync = () => ({ status: 3, signal: null, stdout: '', stderr: '' });
 `);
   const result = spawnSync(process.execPath, ['-r', preload, MODULE,
-    '--target', DECLARED_TARGET_REF,
-    '--stage-dir', path.join(dir, 'stage'),
-    '--qlever-runtime-artifact', artifact], { encoding: 'utf8', timeout: 60_000 });
+    `--target=${DECLARED_TARGET_REF}`,
+    `--stage-dir=${path.join(dir, 'stage')}`], { encoding: 'utf8', timeout: 60_000 });
   fs.rmSync(dir, { recursive: true, force: true });
   assert.notEqual(result.status, 0, 'CLI must exit non-zero when the producer child fails');
 });

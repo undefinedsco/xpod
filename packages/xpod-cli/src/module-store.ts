@@ -204,9 +204,13 @@ export class ModuleStore {
     // Two bundles can carry different bytes with the same package version. Keep
     // both immutable trees; only their current pointer changes after admission.
     const root = seeded ? path.join(this.root, 'packaged', row.manifestSha256) : this.root;
-    return path.join(root, row.id, `${this.platform}-${this.arch}`, row.version);
+    return path.join(this.moduleDirectory(root, definition), row.version);
   }
-  private pointer(id: ModuleId) { return path.join(this.root, id, `${this.platform}-${this.arch}`, 'current.json'); }
+  private moduleDirectory(root: string, definition: NonNullable<ReturnType<typeof moduleDefinition>>): string {
+    const name = 'storeDirectory' in definition ? definition.storeDirectory : definition.id;
+    return path.join(root, name, `${this.platform}-${this.arch}`);
+  }
+  private pointer(id: ModuleId) { return path.join(this.moduleDirectory(this.root, this.definition(id)), 'current.json'); }
   /** `pending` checks a staged package whose declared dependencies are not installed yet. */
   private async verify(directory: string, row: InstalledModule, diagnostics = createModuleInstallDiagnostics(),
     dependencies: 'installed' | 'pending' = 'installed'): Promise<ModuleManifest> {
@@ -345,7 +349,7 @@ export class ModuleStore {
       return metadata;
     });
     const url = new URL(metadata.dist.tarball);
-    const parent = path.join(this.root, definition.id, `${this.platform}-${this.arch}`); await mkdir(parent, { recursive: true, mode: 0o700 });
+    const parent = this.moduleDirectory(this.root, definition); await mkdir(parent, { recursive: true, mode: 0o700 });
     const stage = await mkdtemp(path.join(parent, '.install-'));
     let primaryError: unknown;
     let failed = false;

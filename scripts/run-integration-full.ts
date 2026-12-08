@@ -11,11 +11,11 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 
 import net from 'node:net';
 import { spawn } from 'node:child_process';
+import { cloudReferencePgCssRunner } from '../tests/helpers/cloudReferencePgCssRunner';
 import { resolveFullIntegrationInfra } from '../tests/helpers/fullIntegrationInfra';
 import { RESERVED_PORTS_ENV, reservedPorts } from '../src/runtime/port-reservations';
 import { getEphemeralLoopbackPort, isFreePortForWildcard, getFreePortForWildcard, requireFreePortForWildcard } from '../src/runtime/port-finder';
 import { startXpodRuntime, type XpodRuntimeHandle } from '../src/runtime/XpodRuntime';
-import { createFakeQleverRuntimeCommand, nativeQleverRuntimeEnv } from '../tests/helpers/qleverRuntime';
 import {
   OBJECT_STORE_ACCESS_KEY,
   OBJECT_STORE_BUCKET,
@@ -433,7 +433,7 @@ async function withPlannedPortReservations<T>(ports: RuntimeStartPorts, infrastr
   }
 }
 
-export async function startFullRuntimes(ports: RuntimeStartPorts, qleverRuntimeCommand: string, infrastructure?: InfrastructurePorts, externalInfra?: FullIntegrationInfra): Promise<XpodRuntimeHandle[]> {
+export async function startFullRuntimes(ports: RuntimeStartPorts, infrastructure?: InfrastructurePorts, externalInfra?: FullIntegrationInfra): Promise<XpodRuntimeHandle[]> {
   // In external mode the verified file endpoints are authoritative, so do not
   // derive (or validate) Compose-owned ports from ambient XPOD_FULL_* values.
   let resolved = infrastructure;
@@ -446,10 +446,10 @@ export async function startFullRuntimes(ports: RuntimeStartPorts, qleverRuntimeC
       resolved = { postgres: selected.ports.postgres, redis: selected.ports.redis, minio: selected.ports.objectStore };
     }
   }
-  return withPlannedPortReservations(ports, resolved, () => startFullRuntimesReserved(ports, qleverRuntimeCommand, resolved, externalInfra));
+  return withPlannedPortReservations(ports, resolved, () => startFullRuntimesReserved(ports, resolved, externalInfra));
 }
 
-async function startFullRuntimesReserved(ports: RuntimeStartPorts, qleverRuntimeCommand: string, infrastructure: InfrastructurePorts, externalInfra?: FullIntegrationInfra): Promise<XpodRuntimeHandle[]> {
+async function startFullRuntimesReserved(ports: RuntimeStartPorts, infrastructure: InfrastructurePorts, externalInfra?: FullIntegrationInfra): Promise<XpodRuntimeHandle[]> {
   // External file endpoints are authoritative for child runtimes: use their
   // exact DSNs instead of deriving Compose-owned defaults from listener ports.
   const connections = externalInfra
@@ -482,10 +482,14 @@ async function startFullRuntimesReserved(ports: RuntimeStartPorts, qleverRuntime
 
   if (externalInfra) Object.assign(commonCloudEnv, fullIntegrationInfraEnv(externalInfra));
   const runtimeCloudDb = externalInfra?.XPOD_FULL_PG_URL ?? cloudDb;
+  // Candidate sets the qualified native database image. The default Compose
+  // fixture is stock PostgreSQL and tests the reference Cloud service.
+  const cssRunner = process.env.XPOD_FULL_POSTGRES_IMAGE ? undefined : cloudReferencePgCssRunner;
 
   try {
     runtimes.push(await startXpodRuntime({
       mode: 'cloud',
+      cssRunner,
       transport: 'port',
       open: false,
       apiOpen: false,
@@ -504,6 +508,7 @@ async function startFullRuntimesReserved(ports: RuntimeStartPorts, qleverRuntime
 
     runtimes.push(await startXpodRuntime({
       mode: 'cloud',
+      cssRunner,
       transport: 'port',
       open: false,
       apiOpen: false,
@@ -541,7 +546,6 @@ async function startFullRuntimesReserved(ports: RuntimeStartPorts, qleverRuntime
         SOLID_OIDC_ISSUER: `http://localhost:${ports.cloud.gateway}`,
         XPOD_NODE_ID: 'local-managed-node',
         XPOD_SERVICE_TOKEN: 'svc-testservicetokenforintegration',
-        XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: qleverRuntimeCommand,
         CSS_ALLOWED_HOSTS: 'localhost,host.docker.internal',
         CSS_SEED_CONFIG: path.resolve('config/seed.dev.json'),
       },
@@ -569,7 +573,6 @@ async function startFullRuntimesReserved(ports: RuntimeStartPorts, qleverRuntime
         // 退出 XpodRuntime 对 local 模式的默认官方云接管（DEFAULT_LOCAL_OIDC_ISSUER），
         // 否则测试运行会向真实 id.undefineds.co 注册节点并把 Pod 建到不可解析的 nodes.undefineds.co 域。
         SOLID_OIDC_ISSUER: `http://localhost:${ports.standalone.gateway}/`,
-        XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: qleverRuntimeCommand,
         CSS_ALLOWED_HOSTS: 'localhost,host.docker.internal',
         CSS_SEED_CONFIG: path.resolve('config/seed.dev.json'),
       },
@@ -636,7 +639,6 @@ async function main(): Promise<void> {
   const runtimes: XpodRuntimeHandle[] = [];
 
   let testExitCode = 1;
-  const qleverRuntimeFixture = createFakeQleverRuntimeCommand();
   try {
     if (startedInfra) {
       if (reuseRequested) {
@@ -669,12 +671,9 @@ async function main(): Promise<void> {
       STANDALONE_PORT: String(ports.standalone.gateway),
       STANDALONE_API_PORT: String(ports.standalone.api),
       SOLID_ENV_FILE: path.resolve('.test-data', 'integration', 'full.env'),
-      // Required native-fresh binding: explicit (candidate same-run image) wins,
-      // otherwise Linux pins the current published immutable runtime.
-      ...nativeQleverRuntimeEnv(),
       ...(externalInfra ? fullIntegrationInfraEnv(externalInfra) : {}),
     };
-    runtimes.push(...await startFullRuntimes(ports, qleverRuntimeFixture.command, infrastructurePorts, externalInfra));
+    runtimes.push(...await startFullRuntimes(ports, infrastructurePorts, externalInfra));
     await waitForFullPorts(ports);
 
     await runCommand('bun', ['run', 'test:setup'], { env: sharedEnv });
@@ -704,7 +703,6 @@ async function main(): Promise<void> {
         await runCommand('docker', [...composeArgs, 'down', '-v', '--remove-orphans'], { allowFailure: true });
       }
     } finally {
-      qleverRuntimeFixture.cleanup();
       await overlay?.cleanup();
     }
   }

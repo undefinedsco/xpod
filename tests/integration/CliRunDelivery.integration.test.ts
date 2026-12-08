@@ -37,9 +37,7 @@ function runCli(solidHome: string, args: string[], input?: object): Promise<Reco
   });
 }
 
-const nativeCommand = process.env.XPOD_QLEVER_LOCAL_RUNTIME_COMMAND;
-
-it.skipIf(!nativeCommand)('retains an offline Run across CLI processes until the actual receiver returns its exact receipt', async () => {
+it.skipIf(process.env.XPOD_RUN_INTEGRATION_TESTS !== 'true')('retains an offline Run across CLI processes until the actual receiver returns its exact receipt', async () => {
   await mkdir('.test-data', { recursive: true });
   const root = await mkdtemp(path.resolve('.test-data/cli-run-delivery-'));
   const solidHome = path.join(root, 'origin');
@@ -54,7 +52,6 @@ it.skipIf(!nativeCommand)('retains an offline Run across CLI processes until the
   try {
     await stack.start('local', {
       runtimeRoot: path.join(root, 'pod'), transport: 'port', apiOpen: false, logLevel: 'error',
-      env: { XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: nativeCommand },
     });
     const account = await setupAccount(stack.baseUrl, 'cli-run-origin');
     if (!account) throw new Error('A fixture account is required');

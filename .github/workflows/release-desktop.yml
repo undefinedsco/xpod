@@ -104,7 +104,6 @@ jobs:
       CANDIDATE_RUN_ID: ${{ needs.desktop_guard.outputs.candidate_run_id }}
       XPOD_ACCEPTED_SHA: ${{ needs.desktop_guard.outputs.source_sha }}
       GH_TOKEN: ${{ github.token }}
-      XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT: ${{ github.workspace }}/.test-data/qlever-runtime/qlever-local-runtime-darwin-arm64.tar.gz
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       REUSE_MEDIA: ${{ inputs.source_desktop_run_id != '' }}
     steps:
@@ -191,25 +190,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # Retain the ORIGINAL accepted QLever artifact through the SAME shared
-      # acquisition contract the RC and diagnostic paths use. The accepted
-      # candidate RUN and the accepted SHA are the identity breadth: the helper
-      # selects exactly ONE nonexpired artifact named
-      # qlever-local-runtime-darwin-arm64-<accepted sha> inside that run, then
-      # validates metadata source/id/digest and the ZIP SHA before retaining the
-      # untouched original. No latest-run lookup and no native recompile.
-      - name: Retain the accepted original QLever artifact without rebuilding
-        if: env.REUSE_MEDIA != 'true'
-        env:
-          QLEVER_ARTIFACT_SOURCE_RUN_ID: ${{ needs.desktop_guard.outputs.candidate_run_id }}
-          QLEVER_SOURCE_SHA: ${{ needs.desktop_guard.outputs.source_sha }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          RUNNER_TEMP: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          python3 scripts/diagnostics/retain-qlever-materials.py
-          test -s "$XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT"
-
       - run: bun install --frozen-lockfile
 
 
@@ -289,11 +269,12 @@ jobs:
         run: |
           set -euo pipefail
           app="desktop/release/mac-arm64/Xpod.app"
-          runtime="$app/Contents/Resources/runtime/qlever/bin/xpod_qlever_local_runtime"
+          runtime="$app/Contents/Resources/runtime"
           actual="$(defaults read "$PWD/$app/Contents/Info" CFBundleShortVersionString)"
           [[ "$actual" == "$RELEASE_VERSION" ]]
-          test -x "$runtime"
-          test -s "$app/Contents/Resources/runtime/qlever/manifest.json"
+          test -x "$runtime/bin/bun"
+          test -s "$runtime/node_modules/@undefineds.co/xpod-cli/dist/xpod.mjs"
+          test ! -e "$runtime/qlever"
 
       # Retain the verified build before acceptance so a later failure preserves
       # its original bytes. Publication still requires this whole job to succeed.

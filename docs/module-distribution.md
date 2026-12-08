@@ -203,14 +203,10 @@ Gateway 的 API host、API path、web product 和 API WebSocket 路径属于 API
 ## 独立模块 producer 的 CI 调度边界
 
 PR 与 `staging` 上默认只自动运行**便宜的 contract 检查**（target 投影、producer 单测、
-owned container identity 回归）。API/CSS 预览与 AFS 挂载 producer 改为显式 `workflow_dispatch`：
+owned container identity 回归）。各预览 producer 的调度如下。
 
 - `api-module-product.yml`：`contract` 自动；`products` 手动（该工作流没有 pending-native-sources job）。
-- `css-module-product.yml`：`contract` 自动；`native`、`products`、`pending-native-sources` 手动。
-- `css-native-products.yml`：保留已有工作流字节与 SDK 来源契约；仓库暂时停用整个独立原生构建
-  工作流，日常契约仍由必需 CI 的 Bun 检查覆盖。独立 CSS 发布需要时，先显式启用并在已评审的
-  `staging` 上手动运行，核对实际 run SHA；运行及发布结束且无其他调用方后再停用。
-  工作流停用期间也不能直接手动触发，须先启用。
+- `css-module-product.yml`：PR 跑 `contract`。推送到 `staging` 或手动触发时，在 Linux x64 生成一份 CSS 预览归档。正式 `module-release.yml` 对同一份 CSS 归档执行四平台安装验收。
 - `agentfs-module-mounted-acceptance.yml`：PR/push 自动跑快速 `contract`（含 owned container
   identity 回归）；实际 FUSE/NFS `mounted-module` 手动。
 

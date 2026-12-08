@@ -1,6 +1,6 @@
 # RDF 查询引擎的部署分工：本地 RDF-3X + SQLite，服务 QLever + PG
 
-状态：方向已定（2026-12-07 用户决定，见 §10），E1 评估结果出来后补充数据。上位规范是 [`rdf-engine-spec.md`](rdf-engine-spec.md)；本文只定部署分工与改造顺序，不改内核契约。
+状态：本地默认已切到内嵌 RDF-3X，并通过默认 Local 服务的 HTTP 验收。CSS 已改成单包，桌面与应用镜像已解除对 SQLite QLever 产物的依赖。Cloud 默认配置已切到 QLever + PG。旧 npm 平台包已取消 QLever 原生归档。原生 QLever + PG 已完成隔离实库对照，共享语义与检索场景通过，W3C 差异见 §11.2。四平台 CSS 冻结安装和桌面启动已通过托管预检。正式 CSS 发布流程、桌面 RC 与 CO/CN 部署验收仍待完成。实测记录见 §6，已定范围见 §10。内核契约见 [`rdf-engine-spec.md`](rdf-engine-spec.md)。
 
 ## 1 目标
 
@@ -16,7 +16,7 @@
 | | SQLite（本地） | PostgreSQL（服务） |
 |---|---|---|
 | RDF-3X 内核：JS 规划、SQL 下推执行 | `SolidRdfEngine` + `Rdf3xIndex` | `PostgresRdfEngine`（RDF-3X stats、`pg-hot-operators`） |
-| QLever 原生执行 | 本地配置当前用法（`LocalQleverNativeSparqlClient`） | `PostgresRdfEngine` 的 `nativeSparqlEnabled`（`runPostgresQleverSemanticConformance` 验收） |
+| QLever 原生执行 | 本地仅用于同库性能和语义对照 | `PostgresRdfEngine` 的 `nativeSparqlEnabled`（`runPostgresQleverSemanticConformance` 验收） |
 
 - 存储决定事实、FTS、VEC 放在哪里：本地是 SQLite + FTS5 + sqlite-vec，服务是 PostgreSQL 原生全文 + 向量。
 - 执行器只决定 SPARQL 文本由谁求值。QLever 读同一份事实，不替代存储。
@@ -54,14 +54,14 @@ SPARQL 文本（+ vectorQuery 等请求参数）
   - 检索扩展：识别出的检索写法（如 `ql:contains-word`）在 QLever 路径原样放行，只有 RDF-3X 路径需要改写；
   - 参数传递：`vectorQuery`、访问范围等以请求参数交给 QLever，不改写 SPARQL 文本。
 - QLever 的"端到端"止于执行器：存储不是它自己的。Xpod 的补丁让它经物理后端接口（`xpod_rdf_physical_backend.h`）读取 Xpod 的事实与全文、向量索引。两个后端读同一份数据与索引，差别只在谁解析、规划和执行。
-- 现状是这个结构的雏形：`assertServerOwnedNativeSparqlQuery`（`RdfSparqlBoundary.ts`）在 QLever 与 Comunica 引擎执行前做解析、外部 SERVICE 与数据集范围检查；`RdfSparqlAdapter` 另做一份解析与能力判断并编译为 `RdfQuery`。规则分散两处，需要收拢成一个前端模块。
+- 已接通的共用入口是 `analyzeServerOwnedSparql`（`RdfSparqlBoundary.ts`）。QLever、Comunica 和 embedded 编译器复用其 AST、外部 SERVICE 与 FROM 数据集准入；QLever 扩展 SERVICE 被识别并交给后端能力判断。全文、向量扩展与其余能力判断还需按下节接入。
 
 ### 3.2 SPARQL 里的全文与向量检索
 
 FTS / VEC 索引是 Xpod 自己的（SQLite FTS5、sqlite-vec，或 PG 全文与向量），两种执行器都调用同一份索引：
 
 - QLever：Xpod 的补丁把 QLever 的文本检索接到 Xpod 索引（`XpodBackedTextSearch`），SPARQL 里写 `?x ql:contains-word "…"`；向量检索不走 SPARQL 语法，而是请求参数 `vectorQuery`（向量、度量、模型与返回变量）。两者经物理后端接口（`xpod_rdf_physical_backend.h` 的 `text_search`、`vector_search` 请求）调用宿主索引。
-- RDF-3X 内核：融合规划器已支持图模式、全文、向量的同一逻辑计划，但目前只能经结构化查询 `RdfQuery`（`textSearch`、`vectorSearch`）使用，SPARQL 入口 `RdfSparqlAdapter` 不认识检索写法。
+- RDF-3X 内核：融合规划器支持图模式、全文、向量的同一逻辑计划。SPARQL 前端已识别 `ql:contains-word`，将默认 BGP 中的字符串全文模式编译为带 Pod 范围约束的 `RdfQuery.textSearch`。`vectorQuery` 已映射为 `RdfQuery.vectorSearch`，以 source key 和 retrieval point key 连接两套索引。SQLite 内嵌执行器与桌面原生 QLever 的九个检索一致性场景结果相同，涵盖向量迟到、来源移动、精确来源范围和拒绝来源。
 
 两端必须提供相同的 SPARQL 检索能力。检索写法由统一前端（§3.1）识别；RDF-3X 内核在编译层改写补齐，不另写规划器：
 
@@ -76,7 +76,7 @@ FTS / VEC 索引是 Xpod 自己的（SQLite FTS5、sqlite-vec，或 PG 全文与
 |---|---|---|
 | G1 | 可选的 `SparqlEngine` 只有 `QleverSparqlEngine` 和 `RdfQuerySparqlEngine`（Comunica） | 缺一个"SPARQL → `RdfSparqlAdapter` 编译 → `SolidRdfEngine.query()`"的 `SparqlEngine` 实现；`RdfSparqlAdapter` 目前只用于 UPDATE 变更编译 |
 | G2 | `config/local.json`、`config/bun.json` 默认 `QleverSparqlEngine` | 本地默认改为 G1 的实现 |
-| G3 | `config/cloud.json` 默认 `RdfQuerySparqlEngine`，即 Comunica 在 PG 上求值 | 服务默认改为 QLever + PG；`config/cloud.qlever.json` 目前无人引用，且引用的是 SQLite 引擎，需按 PG 重写 |
+| G3 | 改造前正式 Cloud 入口由 Comunica 在 PG 上求值，RC 单独覆写到 QLever | 现由 `config/cloud.json` 统一 QLever + PG，仍须核对 CO/CN 的现场装配与镜像验收 |
 | G4 | RDF-3X 内核只支持 SPARQL 子集（上位规范「Query Engine Scope」）：可变长属性路径、复杂布尔 FILTER、复杂聚合等会明确拒绝。原始 RDF-3X 本身也只面向基本图模式加过滤，不是完整 SPARQL 1.1 | 目标是完整 SPARQL 1.1 查询：第三方应用经 SPARQL 端点发来的查询在本地也要能执行；以 W3C 测试集通过率衡量（§6） |
 | G5 | CSS 包带 QLever 原生运行时，按平台拆包，只有 darwin-arm64 有生产者 | CSS 改为跨平台单包；QLever 只进服务镜像 |
 | G6 | 桌面打包保留并核对 QLever 原件（`stage-runtime.ts`、`cssNativeMaterials`） | 删除 |
@@ -107,6 +107,218 @@ E2 的工作量由 E1 的通过率决定。
 - 检索：`runLocalSearchFusionAcceptance`、`runPublicSearchFusionAcceptance` 不变并继续通过；`QleverSearchConformance` 的 SPARQL 层全文、向量用例在 QLever 与 RDF-3X 内核上都通过。两端相关度分数的算法可能不同：用例须写明哪些结果要求集合与顺序都相同、哪些只要求集合相同。
 - 性能：`benchmark:rdf-models` 在同一规模下，RDF-3X + SQLite 与 QLever 的耗时在同一数量级（2026-12-07 用户决定）；规模至少覆盖数万到数十万三元组，结果写入本文。第三方查询形态需要时再加 BSBM。
 - 发布：CSS 在四个平台经 `module-release` 安装并启动；桌面 RC 验收通过。
+
+### E1 编译基线
+
+使用 [W3C SPARQL 1.1 Query Language](https://w3c.github.io/rdf-tests/sparql/sparql11/index-sparql11-query.html) 的 `manifest-sparql11-query.ttl`，测试集提交为 `5d724d7c47aa213e62d396e914093b80c734fb34`。基于 `bb509f595` 的现有适配器，247 个 QueryEvaluationTest 的结果如下。
+
+| 结果 | 数量 |
+|---|---:|
+| 可编译 | 77 |
+| 适配器明确拒绝形态 | 164 |
+| Pod 数据集策略拒绝外部 FROM / FROM NAMED | 4 |
+| SPARQL.js 拒绝未分组的投影变量 | 2 |
+| 其他编译异常 | 0 |
+
+这组数字衡量编译覆盖，不是 SPARQL 执行通过率。SQL 结果、数据集语义、QLever + PG 对照和性能仍需单独量测。脚本输出每个用例的状态和原因。
+
+```sh
+TARGET_DIR=.test-data/rdf-w3c/suite bash scripts/fetch-w3c-sparql-query-suite.sh
+bun scripts/rdf-w3c/compile-inventory.ts \
+  .test-data/rdf-w3c/suite/sparql/sparql11/manifest-sparql11-query.ttl \
+  .test-data/rdf-w3c/compile-inventory.json
+```
+
+### E1 SQLite 执行基线
+
+对上述 77 条可编译查询，使用 `RdfQuadIndex` 写入 W3C 数据，构建 `Rdf3xIndex`，再经 `RdfQueryExecutor` 执行并与 W3C 预期结果比较。初版比较器支持 SPARQL XML / JSON 的 SELECT、ASK，以及无空白节点的 Turtle CONSTRUCT 结果。SELECT 比较变量与绑定，保留重复行，无 ORDER BY 时比较多重集合。
+
+| 结果 | 数量 |
+|---|---:|
+| 对照符合 W3C 预期 | 50 |
+| 对照结果不同 | 20 |
+| 本轮测试器尚不能正确对照 | 7 |
+
+50 条通过用例中 49 条报告 RDF-3X 计划。7 条未测包含 6 条需要 W3C named-graph 数据集映射的查询，以及 1 条需要比较空白节点图同构的 CONSTRUCT。20 条差异包含空 VALUES 多重集、字符串相关函数和 MINUS，待逐条定位到编译、执行或比较规则。报告按用例输出状态。脚本测的是隔离的查询执行，不是 Pod HTTP 语义门禁。
+
+```sh
+bun scripts/rdf-w3c/evaluation.ts \
+  .test-data/rdf-w3c/suite/sparql/sparql11/manifest-sparql11-query.ttl \
+  .test-data/rdf-w3c/sqlite-evaluation.json
+```
+
+同一执行器支持 `--backend=qlever-pg`。先通过环境变量 `XPOD_W3C_POSTGRES_URL` 指向已安装 Xpod 原生 SPARQL 扩展的隔离测试库。每条用例在独立 schema 写入同一批 W3C 夹具，调用原生 QLever 查询入口，并在用例结束时删除该 schema。三个后端共用 SELECT 绑定、ASK 布尔值和 CONSTRUCT 图的比较器，保留 RDF 数据类型和解的重复次数。
+
+```sh
+bun scripts/rdf-w3c/evaluation.ts \
+  .test-data/rdf-w3c/suite/sparql/sparql11/manifest-sparql11-query.ttl \
+  .test-data/rdf-w3c/qlever-pg-evaluation.json --backend=qlever-pg
+```
+
+当前固定快照复跑 SQLite，247 条查询求值用例中 **244 通过、3 条因数据集授权策略被拒绝、0 结果不符**。同一份清单的 **106 条正负语法用例全部通过**。其中 `GROUP BY` 后的 `VALUES` 变量不能再被 SELECT 别名赋值，统一前端已明确拒绝。§11 的旧样本由另一套报告器在改造前采集，其统计口径包含其他 manifest 类型。
+
+本次用 `--backend=qlever-sqlite` 实跑现有 macOS QLever 二进制，得到 **146 通过、93 结果不符、3 原生形态拒绝、3 数据集策略拒绝、2 解析器拒绝**。其中 20 条的首个差异是投影变量集合，返回了内部变量。其余差异包括计算结果的 RDF 数据类型和连接行数。该组是同机诊断，服务侧 QLever + PostgreSQL 结果仍待实跑。
+
+### E2 首批查询语义修复
+
+在同一 W3C 快照上复跑，SQLite 执行对照从 50 条通过提升到 70 条通过。20 条新增通过包含零列 VALUES 的空表与重复空元组、独立求值的 MINUS、空组的单个空解、保留语言标签与 Unicode 码点的字符串操作，以及按 SPARQL BASE 解析 IRI 表达式。BASE 仅影响表达式的 IRI 解析，授权范围仍取请求的 Pod 路径。
+
+| 结果 | 数量 |
+|---|---:|
+| 对照符合 W3C 预期 | 70 |
+| 对照结果不同 | 1 |
+| 查询形态拒绝 | 163 |
+| Pod 数据集策略拒绝 | 4 |
+| SPARQL.js 拒绝 | 2 |
+| 测试器尚不能对照 | 7 |
+
+仍会产生不同结果的是 `bind/bind10`，外层 BIND 的变量被错误地带入内层组的 FILTER。其余拒绝项、测试器缺口、服务端 QLever + PG 对照和检索扩展仍待处理。
+
+### E2 嵌套查询组和子查询
+
+将带 FILTER 的嵌套 BGP 作为独立关系执行，再与外层绑定连接。`bind/bind10` 已通过。基础 SELECT 子查询独立求值，先按 Pod 访问范围过滤数据，再执行子查询的排序和 LIMIT，仅将投影变量交给外层。查询模式的空白节点作为存在变量处理，SELECT * 不返回其内部绑定。
+
+同一 W3C SQLite 快照复跑为 **77 通过、0 结果不符、153 形态拒绝、4 数据集策略拒绝、2 解析器拒绝、11 未测**。新增未测项来自可编译但需要 named-graph 数据集映射的子查询。这个阶段仍拒绝继承显式 GRAPH 或 FROM 数据集限制的子查询。SQLite 与 PGlite 均有作用域回归，真实 PostgreSQL + QLever 验收待 Docker 恢复后运行。
+
+随后，测试执行器按 manifest 加载物理默认图和具名图，支持本地 N-Triples 与 RDF/XML 输入，并以测试目录作为 Pod 范围。复跑结果为 **86 通过、1 结果不符、154 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、1 未测**。结果不符的是 `graph-minus`，在 `GRAPH ?g` 内执行 `MINUS` 时预期保留一行，实测为零行。剩余未测项是需要空白节点同构比较的 `constructlist`。
+
+形态拒绝中，25 条涉及属性路径，17 条涉及数字聚合缺少 `isNumeric` 约束，9 条涉及 `VALUES` 无法约束每个必需分支，8 条涉及子查询继承显式图或数据集。逐用例原因由执行器写入 JSON。3 条数据集策略拒绝都指向 Pod 范围外的 `http://example.org/g1`。
+
+继续修复后，同一快照 **88 通过、0 结果不符、154 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。对可按外层图划分的 `MINUS`，执行器在每个具名图内比较解映射，`GRAPH ?g` 的隐式图绑定只约束比较范围。右侧显式引用外层图变量或没有绑定外层图的必需模式时，编译器明确拒绝。`CONSTRUCT` 每个解生成各自的模板空白节点，同一个解内复用同名节点。测试执行器使用 RDF 图同构比较验证 `constructlist`。
+
+同库对照中，内嵌执行器与 macOS QLever runtime 在具名图 `MINUS` 的有共同变量及无共同变量样例上返回相同绑定，在模板空白节点样例上返回同构结果。两条解析器拒绝都涉及 `GROUP BY` 后加入的尾部 `VALUES` 变量，SPARQL.js 在允许该变量参与投影前就拒绝了查询。
+
+补齐 SPARQL `MIN` / `MAX` 后，SQLite 对照为 **97 通过、0 结果不符、145 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。新增 9 条通过用例覆盖分组、空输入、`DISTINCT` 和子查询。极值聚合返回原 RDF 项。SQLite 和 PGlite 验证了超出 JavaScript 安全整数范围的整型和十进制型仍能精确排序并保留数据类型。SPARQL 极值从索引读取绑定后比较 RDF 项。原生 RDF 查询接口仍保留已有数值聚合计划。`SUM` / `AVG` 的数值提升和错误处理仍待补齐。
+
+同库 macOS QLever 对照中，普通整数、十进制数及含 `-INF` / `INF` / `NaN` 的样例结果一致。高精度样例存在差异：比较 `9007199254740992.5`（decimal）和 `9007199254740993`（integer）时，内嵌执行器返回后者作为最大值，QLever runtime 返回前者。服务侧 QLever + PG 需独立复验该样例。
+
+变量参数的 `SUM` / `AVG` 按 SPARQL 类型执行后，SQLite 对照为 **104 通过、0 结果不符、138 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。新增用例验证空输入、混合数值类型、`DISTINCT` 和 `HAVING`。整数求和与有限小数求和保留精确值，非终止十进制除法在输入小数位以外保留 24 位精度。非法值使对应聚合项未绑定，组仍保留。形态拒绝清单仍包括在同一个投影表达式中组合多个聚合的 `agg-err-01`。[SPARQL 1.1 聚合代数](https://www.w3.org/TR/sparql11-query/#aggregateAlgebra)
+
+SELECT 对照器规范化同一数值数据类型的等价字面形式，例如 `3.21E4` 和 `32100`，同时检查数据类型、变量、重复行和规定的顺序。SQLite 与 PGlite 验证了高精度小数及错误组。同库 macOS QLever 样例中，非终止 AVG 的输出精度、`float` 与 `decimal` 混算的输出类型、空输入零的类型都存在差异。高精度样例的 SUM 在内嵌执行器为 `18014398509481985.5`，在 macOS QLever 为 `18014398509481984.0`。服务侧精度与类型另行复验。
+
+另外，两个 `OPTIONAL` 结果中若只有一个聚合参数未绑定，两端对 `SUM` 与 `AVG` 都省略结果。若两个参数都未绑定，内嵌执行器按 `COUNT = 0` 的规则返回整数零作为 `AVG`，macOS QLever 省略该结果。
+
+高精度用例可在空测试 Pod 中复验。将下列 Turtle 存入一个具名文档，并在该 Pod 的默认查询数据集中执行同一条 SELECT。
+
+```turtle
+<urn:s> <urn:amount> 9007199254740992.5, 9007199254740993 .
+```
+
+```sparql
+SELECT (MIN(?n) AS ?min) (MAX(?n) AS ?max) (SUM(?n) AS ?sum) (AVG(?n) AS ?avg)
+WHERE { <urn:s> <urn:amount> ?n }
+```
+
+四个聚合放在同一个查询时，内嵌执行器的 AVG 为 `9007199254740992.75`。macOS QLever 的 MIN 与 MAX 均为 `9007199254740993`，SUM 与 AVG 分别为 `18014398509481984.0` 和 `9007199254740992.0`。这是服务侧需复验的独立查询形态。
+
+补齐 `GROUP_CONCAT`、`SAMPLE` 和 `VALUES` 的执行顺序后，SQLite 对照为 **121 通过、0 结果不符、121 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。新增 17 条通过用例覆盖聚合、自定义分隔符、语言标签、`DISTINCT`、独立 `VALUES`、`OPTIONAL` 分组以及 `CONSTRUCT` 的排序与截取。查询末尾的 `VALUES` 在分组与 `HAVING` 之后进行连接，再应用排序、投影、去重和截取。具名图只有 `VALUES` 的查询仍需具名图枚举，编译器明确拒绝。[SPARQL 1.1 聚合与查询转换](https://www.w3.org/TR/sparql11-query/#sparqlAlgebra)
+
+SQLite、PGlite 和 macOS QLever 都在同一个样例中将去重后的语言标签字符串拼接成 `one:one:two`，并返回合法的原始 RDF 项作为 `SAMPLE`。分组后出现两条匹配的尾部 `VALUES` 记录并用 `LIMIT 1` 时，三端仍得到原分组的计数 2。macOS QLever 将该计数编码为 `xsd:int`，内嵌执行器编码为 `xsd:integer`。
+
+补齐 SELECT / BIND 的二元加法、`DATATYPE`、字符串截取及匹配、`ENCODE_FOR_URI`、MD5 和 SHA 系列后，SQLite 对照为 **150 通过、0 结果不符、92 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。其中两条加法用例用空白节点同构比较解映射，保留行重复、RDF 项类型和规定的行序。BGP 读取前序 BIND 新绑定的查询仍需要有序连接，编译器将其明确拒绝。[SPARQL 1.1 表达式与函数](https://www.w3.org/TR/sparql11-query/#SparqlOps)
+
+SQLite、PGlite 和 macOS QLever 在同一个样例中都保留了匹配字符串的法语标签，拒绝不兼容语言标签，并返回相同的补充平面字符 URI 编码和 UTF-8 SHA-256。对 `9007199254740993 + 0.5`，SQLite 和 PGlite 返回 decimal `9007199254740993.5`。macOS QLever 返回 decimal `9007199254740992.0`，同一结果行的 `DATATYPE` 为 `xsd:double`。服务侧 QLever + PG 待复验。
+
+补齐属性路径后，SQLite 对照为 **175 通过、0 结果不符、67 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。新增 25 条通过用例覆盖 `*`、`+`、`?`、否定谓词集合、逆向路径和组合路径。传递闭包对端点去重并处理环，固定序列和备选路径按解的多重集求值。SQLite、PGlite 通过了拒绝图边、具名图隔离和 `OPTIONAL` 内的路径不匹配回归。复合路径在读取授权范围内的事实后构建邻接索引。[SPARQL 1.1 属性路径求值](https://www.w3.org/TR/sparql11-query/#propertypaths)
+
+同库 macOS QLever 对照中，`<urn:d> ^<urn:p>/<urn:p>? ?end` 的返回一致。查询 `GRAPH ?g { <urn:a> <urn:p>+ ?end }` 时，SQLite 和 PGlite 都返回同一具名图中的三个端点，macOS QLever runtime 返回 `native-qlever-tree-unavailable`。这两条查询均待服务侧 QLever + PG 复验。
+
+固定起点的 `<urn:n0> <urn:p>+ ?end` 在两端均返回 100 个结果。两端读取同一个 SQLite 文件，其中目标谓词为 100 条链式边，余下为无关谓词。每个规模跑四轮并去掉首轮：30,000 quads 时内嵌执行器为 11.52–14.64 ms，macOS QLever 为 25.68–26.18 ms。150,000 quads 时分别为 69.21–69.81 ms 和 138.60–140.77 ms。该样本覆盖固定起点和稀疏路径，稠密图及双端未绑定的遍历仍待测量。
+
+补齐具名图组的枚举与逐图求值后，SQLite 对照为 **185 通过、0 结果不符、57 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。新增 10 条用例包含图内 `VALUES`、对单个具名图返回零计数，以及在每张图内分别应用 `ORDER BY`、`OFFSET` 和 `LIMIT`。其中三条预期结果使用 Turtle 编码的 W3C 结果集，执行器按变量、绑定和索引比较。图目录基于授权范围内持久化的 RDF 事实，当前没有独立空图注册表。[SPARQL 1.1 图组求值](https://www.w3.org/TR/sparql11-query/#sparqlAlgebra)
+
+SQLite 和 PGlite 都通过了空 `OPTIONAL`、未知图、拒绝前缀以及以斜杠结尾的图与其子文档保持隔离的回归。同库 macOS QLever 对图内纯 `VALUES` 和每图 `SELECT ... LIMIT` 样例返回 `native-qlever-tree-unavailable`。图内 `OPTIONAL` 无匹配时，内嵌执行器分别返回两张获准图，macOS QLever 返回一条空解。服务侧 QLever + PG 需独立复验。
+
+在由基本三元组、`VALUES`、`BIND` 和普通 `FILTER` 组成的外层查询组里，`BIND` 与图模式按顺序求值，`FILTER` 作用于整个组。SQLite 和 PGlite 的回归覆盖了后续三元组使用已计算值、连续计算、保留重复解，以及表达式引用之后才出现的变量时保留未绑定结果。W3C SQLite 对照新增 `bind03`，累计 **186 通过、0 结果不符、56 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。
+
+同一份 SQLite 数据上，内嵌执行器和 macOS QLever 对前向引用均保留未绑定结果。两端计算整数加法的词法值一致，内嵌执行器返回 `xsd:integer`，macOS QLever 返回 `xsd:int`。将计算值连接到显式 `xsd:integer` 的三元组时，内嵌执行器返回一条匹配，macOS QLever 返回空结果。该差异待服务侧 QLever + PG 复验。
+
+`GROUP BY` 无聚合投影时每组返回一个解，排序与分页在分组后执行。`HAVING` 可以引用只用于筛选的聚合，结果中仅返回显式投影的变量。SQLite 和 PGlite 均通过分页、未绑定分组键及多个 `HAVING` 条件的回归。同库 macOS QLever 与内嵌执行器在这三个场景的绑定一致。W3C SQLite 对照累计 **189 通过、0 结果不符、53 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。
+
+新增 `REPLACE` 后，四条 W3C 替换用例在内嵌 SQLite 与 macOS QLever 上均通过，覆盖不重叠匹配、捕获组和大小写忽略。SQLite 与 PGlite 还验证了语言标签保留、替换文本转义以及无效表达式保留原解。匹配使用 Unicode ECMAScript 正则，XPath 特有字符类与正则语法仍待补齐。W3C SQLite 对照累计 **193 通过、0 结果不符、49 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。[SPARQL 1.1 REPLACE](https://www.w3.org/TR/sparql11-query/#func-replace)
+
+补齐 `YEAR`、`MONTH`、`DAY`、`HOURS`、`MINUTES`、`SECONDS`、`TIMEZONE` 和 `TZ` 后，W3C SQLite 对照累计 **201 通过、0 结果不符、41 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。SQLite 和 PGlite 均通过年末午夜进位、精确小数秒、半小时时区偏移、无时区和无效闰日的回归。macOS QLever 对照里仅 `SECONDS` 与预期完全一致，五条整数分量的首个差异是 `xsd:int`，`TIMEZONE` 和 `TZ` 样例把 `-08:00` 读成零偏移。服务侧 QLever + PG 仍需复验。[SPARQL 1.1 日期与时间函数](https://www.w3.org/TR/sparql11-query/#func-year)
+
+内嵌执行器接入七种 XSD 构造函数，包含字符串、布尔值、四种数值和日期时间。六条 W3C 转换用例及分组键内的 `xsd:integer` 用例均通过，SQLite 对照累计 **208 通过、0 结果不符、34 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。SQLite 与 PGlite 还验证了大整数向零截断、浮点转十进制、非法输入保留原解及日期偏移。macOS QLever 在这七条用例中均有差异，例如布尔值转数字缺少绑定。服务侧 QLever + PG 仍待复验。[SPARQL 1.1 类型构造函数](https://www.w3.org/TR/sparql11-query/#FunctionMapping)
+
+数值表达式支持加减乘除、一元正负号、`ABS`、`ROUND`、`CEIL` 和 `FLOOR`。整数和十进制运算采用精确整数系数，除法的非终止小数按半偶规则舍入。浮点运算按输入类型提升，保留无穷和负零。SQLite 与 PGlite 验证了大整数乘减、小量除法、负数舍入和除零行为。新增 4 条 W3C 用例通过，SQLite 对照累计 **212 通过、0 结果不符、30 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。macOS QLever 在这四条仍有结果类型差异。[SPARQL 1.1 数值函数](https://www.w3.org/TR/sparql11-query/#func-round)
+
+`IN` 和 `NOT IN` 按 SPARQL 值相等规则比较表达式列表。匹配值优先于列表中的求值错误，且列表为空时返回相应布尔值。投影中的 `=` 和 `!=` 共用同一比较逻辑。SQLite 和 PGlite 覆盖数字类型提升、大整数精确比较、`NaN`、布尔词法及跨时区的同一时刻。W3C SQLite 新增 6 条通过，累计 **218 通过、0 结果不符、24 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。四条 `IN` 和 `NOT IN` 用例在 macOS QLever 对照中也通过。[SPARQL 1.1 IN 与 NOT IN](https://www.w3.org/TR/sparql11-query/#func-in)
+
+`MINUS` 的右侧独立求值，嵌套 `EXISTS` 和 `NOT EXISTS` 分别使用当前组的解。查询组的访问范围递归传递，`FILTER` 的多个备选条件同时成立时，每份输入解仅保留一次。W3C SQLite 新增 6 条通过，累计 **224 通过、0 结果不符、18 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。SQLite 与 PGlite 的回归覆盖已解析图白名单内排除被拒图、嵌套减集和同一解满足两个过滤分支。macOS QLever 对照的四条集合减集用例通过，两条嵌套存在性用例仍有差异。[SPARQL 1.1 否定](https://www.w3.org/TR/sparql11-query/#negation)
+
+默认图的前缀范围扫描现已在存储层执行拒绝前缀，即使图白名单缺省也会排除被拒图。SQLite 和 PGlite 回归覆盖拒绝范围早于分页与聚合、图与来源不同时依然按图过滤，以及嵌套否定继续使用相同访问范围。
+
+聚合输入表达式在分组前求值，聚合结果的投影表达式在分组及查询级 `VALUES` 后求值，排序表达式随后读取投影与 `VALUES` 的绑定。SQLite 与 PGlite 回归覆盖 `AVG(IF(...))`、多个聚合后的算术、错误只影响对应绑定、按投影排序和按尾部 `VALUES` 排序。W3C 新增 4 条通过，含分组 `CONSTRUCT`，SQLite 对照累计 **228 通过、0 结果不符、14 形态拒绝、3 数据集策略拒绝、2 解析器拒绝、0 未测**。[SPARQL 1.1 聚合](https://www.w3.org/TR/sparql11-query/#aggregates)
+
+`NOW()` 在一次查询及其子查询内共享同一个时间值。`BNODE(标签)` 只在同一个解内复用节点，无参数时每次生成新节点。`RAND()`、`UUID()` 和 `STRUUID()` 每次求值重新生成，含这些函数或 `NOW()`、`BNODE()` 的查询跳过 PostgreSQL 结果缓存。SQLite 与 PGlite 的回归覆盖重复输入解、子查询时间和重复执行的 UUID。W3C 新增 7 条通过，SQLite 对照累计 **235 通过、0 结果不符、7 形态拒绝、3 数据集策略拒绝、2 解析器拒绝**。[SPARQL 1.1 内置函数](https://www.w3.org/TR/sparql11-query/#SparqlOps)
+
+`BIND` 和投影表达式在求值时处理未绑定变量。表达式错误只让目标变量保持未绑定，`COALESCE` 可继续尝试后续参数。含绑定的 `UNION` 分支先独立求值，再与外层解连接。`SELECT *` 只包含作用域内的变量，`EXISTS` 和 `NOT EXISTS` 可检查没有共享变量的模式。SQLite 与 PGlite 均通过组合回归。W3C 新增 5 条通过，SQLite 对照累计 **240 通过、0 结果不符、2 形态拒绝、3 数据集策略拒绝、2 解析器拒绝**。[SPARQL 1.1 变量作用域](https://www.w3.org/TR/sparql11-query/#variableScope) · [EXISTS 与 NOT EXISTS](https://www.w3.org/TR/sparql11-query/#func-filter-exists)
+
+`FILTER` 可直接对算术表达式应用比较和有效布尔值，已有可下推的索引条件继续保留。`IF` 只求值选中的分支，条件求值错误时结果保持未绑定。SQLite 和 PGlite 回归覆盖空字符串、数值、IRI、未绑定变量、除零、未选分支和逻辑运算中的错误优先级。W3C 的 `abs01` 与 `if02` 均通过，SQLite 对照累计 **242 通过、0 结果不符、0 执行形态拒绝、3 数据集策略拒绝、2 解析器拒绝**。3 条数据集拒绝仍由 Pod 范围策略约束，2 条解析器拒绝发生在分组查询用查询级 `VALUES` 引入投影变量时。[SPARQL 1.1 有效布尔值](https://www.w3.org/TR/sparql11-query/#ebv) · [IF](https://www.w3.org/TR/sparql11-query/#func-if)
+
+统一前端在解析完整 AST 后校验分组投影，因此查询末尾 `VALUES` 的变量可直接投影，也可参与投影表达式。校验覆盖子查询，其他未分组变量及越界数据集仍被拒绝。W3C 执行器和编译清单共用此解析入口。SQLite 与 PGlite 均通过嵌套查询回归，W3C SQLite 累计 **244 通过、0 结果不符、0 形态拒绝、0 解析器拒绝、3 数据集策略拒绝**。三条拒绝分别为 `graph-from-named-1`、`graph-from-named-2`、`graph-from-named-3`，其 `FROM NAMED` 图在 Pod 范围之外。macOS QLever 原生解析器仍拒绝这两条分组投影，服务侧原生 QLever + PG 的同套语料结果见 §11.2。
+
+### E3 内嵌执行器接线
+
+`EmbeddedRdfSparqlEngine` 已通过 `SparqlEngine` 接口调用统一前端和 RDF-3X 查询执行器。文件型 SQLite 测试验证了 SELECT、ASK、CONSTRUCT、DESCRIBE、图目录、来源过滤和拒绝直接 UPDATE，也验证了派生索引刷新后的 RDF-3X 计划。独立启动的 Pod HTTP 测试通过 6 项，覆盖图授权、精确来源读取、ASK / CONSTRUCT、过滤 UPDATE WHERE 的不可读数据，以及 Turtle 文件写入和新文档创建。UPDATE 仍通过 Pod prepared-delta 写入。
+
+同一份 SQLite 数据在内嵌执行器和 macOS QLever runtime 上对照通过三个默认图模式的样例。`physical` 按来源和 Pod 授权读取物理默认图，仅授权指定具名图时不读取物理默认图。`exactSource` 只读取指定来源。`scopedUnion` 合并授权范围内的物理默认图和具名图，样例验证同一三元组跨两个图出现时保留两份绑定。默认配置切换的 HTTP 验收见 E4。
+
+用 `config/local.json` 的临时副本验证了组件接线。副本将原默认引擎组件 ID 接到 `EmbeddedRdfSparqlEngine`，启用 `rdf3x` 派生索引，并移除本地原生客户端。Components.js 成功实例化，临时 SQLite 写入后 ASK 返回真。此探针验证组件构造和读路径，HTTP 写入由独立集成测试覆盖。
+
+本地 native QLever 与内嵌 SQLite 已通过同一份 SPARQL 搜索融合场景。最近一次完整集成命令的本地套件通过 209 项、跳过 18 项，前置环境检查通过 30 项。Docker Desktop 未能启动服务侧测试环境，隔离的原生 PG 验收见 §11.2。四平台 CSS 安装与桌面发布门禁仍待验证。
+
+服务镜像一致性入口的 SQLite 分支已改用 RDF-3X，PG 分支仍用 QLever。以不存在的本地 QLever 路径运行编译后的入口，SQLite 通过共享 public16 的 16 条语义用例和 9 条检索场景。本次补齐了 `xsd:date` 的日历提取、字符串排序、出现在 `UNION` 后的 `OPTIONAL` 和显式授权图集合的默认图合并。W3C SQLite 重跑仍为 **244 通过、3 条按 Pod 数据集策略拒绝、0 结果不符**。实际镜像内的 SQLite 与普通 PostgreSQL 对照见下文 E6，Cloud 默认部署仍需候选验收。
+
+### E4 SQLite 默认执行器
+
+`local.json`、`bun.json` 和 `xpod.json` 共用 `local.rdf.json`。SQLite 事实、全文与向量索引继续使用同一文件，默认 SPARQL 执行器为 `EmbeddedRdfSparqlEngine`。配置不再创建 QLever 子进程。默认 Local 服务在 QLever 路径不存在时通过真实 Pod HTTP 验收，覆盖元数据写后立即读取、替换、删除、分组 `VALUES` 投影和不支持查询的 400 `rewrite_query` 响应。
+
+### E5 CSS 单包及验收进度
+
+CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览归档为 63.31 MiB，解包文件共 298.96 MiB，无 `native/qlever` 文件。同一归档通过独立 CLI 的 ModuleStore 安装校验，Bun 启动后的真实 OIDC discovery 返回 200，issuer 与测试地址一致。
+
+正式模块命名统一为 `@undefineds.co/xpod-css`。发布流程在 Linux 构建一次归档，四个平台用 CLI 安装同一归档并在 Node 和 Bun 上启动，发布后再安装注册表中的同一版本才提升标签。CLI 将单包安装记录放在 `css-universal`，避免与旧的按平台 CSS 记录或同版本文件冲突。新 CLI 在本机安装先前的暂存归档后，Bun 和 Node 均通过 OIDC discovery。
+
+物理暂存保留各级 `node_modules` 的解析关系，覆盖近层兄弟包遮蔽高层版本的情况。冻结安装锁将 CSS 所用的同源 AFS 和 Xpod Client 文件绑定为两份随包归档，并按编译记录固定直接运行时依赖的版本。重新生成的暂存归档解包为 315,819,270 字节，通过大小、许可证与文件清单检查。跨平台冻结归档为 9,379,260 字节，在 macOS arm64 通过 CLI 冻结安装，Bun 和 Node 均从该安装目录启动，返回有效 OIDC discovery。同一产品代码的 [Linux 托管预览](https://github.com/undefinedsco/xpod/actions/runs/47937836896) 归档解包为 315,444,093 字节，原件哈希、大小、许可证和文件清单均已复核。在 [四平台隔离预检](https://github.com/undefinedsco/xpod-pro/actions/runs/47944047180) 中，同一份 **9,359,003 字节**冻结归档（SHA-256 `094012be1e5a14304ef45ccfb8999f301767dae7f46155aae88f6bad5c9e5407`）使用提交 `d709f804d` 的 CLI 和 Client，在 Linux x64、Linux arm64、macOS x64、macOS arm64 冻结安装，四个平台的 Bun 和 Node 都通过 OIDC discovery。冻结前解包大小为 315,444,093 字节，大小、许可证和文件清单通过检查。正式 `module-release` 仍从 staging 执行。
+
+桌面 staging、RC、stable 和启动诊断已移除 QLever 原件输入。桌面打包门禁核对随包 Bun 和 CLI，并拒绝外层 `runtime/qlever`。独立 npm 平台包与桌面复用同一个不带 QLever 的生产器，保留二进制、Source 和许可证。旧单文件入口曾在 macOS 加载嵌套 `yallist` 时失败。将缓存根解析为真实路径后，编译后的符号链接回归和实际平台包启动均通过。
+
+本机 macOS arm64 以临时 RAM 宗卷实编并执行 `npm pack`，归档 **156,820,727 字节**，解包 **211,329,331 字节**，无 QLever 成员。解包后的二进制从符号链接缓存启动，`start --help` 成功，真实 Local 服务的 OIDC discovery 返回 200，issuer 与测试地址一致。[托管桌面启动诊断](https://github.com/undefinedsco/xpod/actions/runs/47943403469) 从 `d709f804d` 编译 macOS arm64 安装包，验证包哈希和版本后实际启动 Electron、Gateway 和 Local 服务，并完成退出清理。签名桌面媒体、真实权限、自更新和正式注册表消费者仍需远程验收。
+
+候选与 stable 已移除 macOS QLever 作业和归档依赖。`local-embedded-rdf3x` 门禁要求本轮应用镜像通过 16 条 SQLite RDF 用例和 9 条检索场景。正式 Node 与 Bun npm 消费者从安装后的包重跑同一套 SQLite 验收，并核对平台包的 Source。
+
+### E6 应用镜像与数据库边界
+
+服务 `Dockerfile` 以 Debian slim 为运行基础。构建、公共镜像验收和候选流程无需下载 Linux SQLite QLever 镜像。候选原件继续绑定 Git 源、OCI digest、打包与 `/app` 的运行文件，已安装镜像验收核对应用镜像中没有 SQLite QLever 安装目录或命令配置，并用确切的 PG 镜像验收数据库扩展。Linux SDK 和原生运行时的独立工作流保留。
+
+本机执行 public16 的两条编译后入口，SQLite 分支均通过 16 条语义用例与 9 条检索场景。`bun run test:integration` 的本地集成阶段通过 209 项、跳过 18 项。完整阶段在启动 PostgreSQL、Redis 和 MinIO 时收到 `Docker Desktop is unable to start`，本机的镜像和 PG 完整验收需在 Docker 可用的环境运行。
+
+默认 `config/cloud.json` 开启 PostgreSQL 原生 SPARQL，要求数据库报告 ABI 1 和 ready。共享 RC 使用相同入口并绑定独立的原生 PG 镜像。旧 `cloud.qlever.json` 仅导入同一入口，供仍使用旧文件名的部署读取。公共 CI 的普通 PostgreSQL 由测试 runner 显式装配参考执行器，候选验收选用带扩展的 PG 镜像时直接走产品配置。
+
+公开 PostgreSQL 参考验收的查询和 SPARQL 检索已改用与 SQLite 相同的内嵌 RDF-3X 入口。本机用 PGlite 对照通过同一组 16 条语义用例和 9 条检索场景。修正了 PostgreSQL 对 `ORDER BY LANG(...)` 使用带引号 RDF 序列化值进行排序的问题，现与 SQLite 共用字符串值的字典序比较。该结果验证的是内嵌执行器与 PG SQL 适配层，[托管镜像验收](https://github.com/undefinedsco/xpod/actions/runs/47937836285) 已从提交 `622d85b0` 构建应用镜像，在 SQLite 和普通 PostgreSQL 的内嵌执行器上各通过 16 条语义用例和 9 条检索场景，结果一致。同一产品代码的 [第二次托管镜像验收](https://github.com/undefinedsco/xpod/actions/runs/47940139391) 在提交 `1e8aabefc` 重复通过。带 QLever 扩展的 PG17 独立验收见 §11.2。
+
+正式上线还需核对两地 RDF 数据库是否提供 QLever 扩展，以及 CO 的挂载 enterprise 配置、CN 的挂载 Cloud 配置是否采用这两个默认组件。镜像提升只切换镜像，挂载配置由各环境单独管理。用服务自身连接的 RDF 数据库执行只读 `SELECT xpod_rdf.native_sparql_capabilities();` 核对 `abiVersion=1` 与 `ready=true`，再按同一应用 digest 复验授权 Pod 的 SPARQL 与检索。
+
+### E1 同库性能样本
+
+`benchmark:rdf-models` 复用 models benchmark 数据生成器。每个规模使用同一个临时 SQLite 文件，写入带来源的文档，再分别用 RDF-3X 与已安装桌面版的 SQLite QLever runtime 执行同一 SPARQL。记录首次耗时、交替顺序的七轮稳态耗时、RDF-3X 计划和结果对照。QLever 时间含本地进程通信。实测平台为 darwin-arm64，QLever 上游固定为 `c1708167f6e08c16a639f165df580adc464d9b84`，本次二进制 SHA-256 为 `4dd39efaeebfa6b60e7bcf9bce719b303f859f49ad1eccb8301567b932ca89c4`。
+
+| 查询 | 30,444 quads RDF-3X / QLever p95 | 150,441 quads RDF-3X / QLever p95 |
+|---|---:|---:|
+| 精确图消息分页 | 0.66 / 28.74 ms | 0.89 / 161.77 ms |
+| 线程的最新消息 | 17.37 / 65.96 ms | 127.92 / 402.75 ms |
+| 消息数及去重线程数 | 88.53 / 80.87 ms | 622.90 / 443.20 ms |
+
+分页和最新消息的 RDF 绑定一致。计数数值相等，但 RDF-3X 返回 `xsd:integer`，QLever 返回 `xsd:int`；性能报告标记为数值一致、RDF term 有差异。这组性能样本仅覆盖表内三种查询。PG 执行和镜像验收另行测量。
+
+```sh
+bun run benchmark:rdf-models /path/to/xpod_qlever_local_runtime \
+  .test-data/rdf-w3c/benchmark-30000.json 30000
+bun run benchmark:rdf-models /path/to/xpod_qlever_local_runtime \
+  .test-data/rdf-w3c/benchmark-150000.json 150000
+```
 
 ## 7 维护成本变化
 
@@ -146,7 +358,7 @@ E2 的工作量由 E1 的通过率决定。
 
 ## 11 E1 测量结果
 
-### 11.1 RDF-3X + SQLite（2026-12-07，本地）
+### 11.1 改造前的 RDF-3X + SQLite（2026-12-07，本地）
 
 W3C SPARQL 1.1 查询测试集共 356 项：通过 160（45%），明确拒绝 167，失败 29。执行器：`scripts/w3c-sparql/run-query-suite.ts` + `scripts/w3c-sparql/rdf3x-sqlite-engine.ts`。
 
@@ -186,4 +398,16 @@ W3C SPARQL 1.1 查询测试集共 356 项：通过 160（45%），明确拒绝 1
 
 ### 11.2 QLever + PG
 
-待补：需要 PostgreSQL 与 QLever 原生运行时，在 CI 中执行。
+[隔离托管运行](https://github.com/undefinedsco/xpod-pro/actions/runs/47942527013) 从 `834dc028859d7aa6bbe786bde93e4b12ac10a638` 检出测试代码，拉取与候选配置相同 digest 的 PG17 镜像 `sha256:ba4a58e3533d0bb1ceae0db9ac6f9a946ebb7f0c774c286e7a57b81052737bd5`，使用 §6 固定的 W3C 语料。数据库读回 PostgreSQL 17.12，`vector`、`xpod_rdf` 和 `xpod_qlever` 均已加载，原生 SPARQL ABI 1 就绪。每条 W3C 用例使用独立 schema 并在结束后关闭连接池。测试结束后删除了临时容器及其数据卷。
+
+| RDF 查询结果 | 数量 |
+|---|---:|
+| W3C 对照通过 | 146 |
+| 对照结果不同 | 93 |
+| QLever 明确拒绝查询形态 | 5 |
+| Pod 数据集策略拒绝 | 3 |
+| 执行异常 | 0 |
+
+统一前端的 106 条语法测试全部通过。93 条结果差异包括 `COUNT` 的 `xsd:int` 与 W3C 预期 `xsd:integer`、`EXISTS` 泄露内部投影变量以及不同的查询绑定。5 条形态拒绝包括 3 条 QLever 分组解析拒绝和 2 条原生执行树不支持。逐条结果保存在该运行的 `qlever-pg-w3c-47942527013` 原件，W3C 命令按这些差异返回失败。
+
+同一隔离 PG 镜像的共享语义门禁 16 条全部通过，无失败和跳过；9 个检索场景全部通过。上述 W3C 和共享用例从已检出的源执行。另一次 [托管镜像配对预检](https://github.com/undefinedsco/xpod-pro/actions/runs/47943697404) 从 `d709f804d` 构建应用镜像 `sha256:a432e311228f06f6c9c0388040ca99d5587983ce2f4498d9118071c943eb337d`，以相同 PG 镜像验收容器内的 Local SQLite 与 Cloud 原生 PG 路径。编译执行器哈希、ABI 1、16 条语义和 9 条检索结果一致均通过，测试资源已验证清除。此证据覆盖 public16。正式候选的镜像配对、Private17、桌面 RC 与 CO/CN 仍按发布流程验收。

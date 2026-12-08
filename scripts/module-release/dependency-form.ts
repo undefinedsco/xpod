@@ -8,8 +8,8 @@
  * that satisfy peers), the repository `resolutions`, a `bun.lock` pruned from the
  * repository lock (so every version and integrity is the tested one) and bun patches for
  * every dependency file the repository patched. Nothing is trusted from the derivation:
- * a frozen, script-free install of the result must reproduce every staged dependency file
- * at the same path, byte for byte, or the conversion fails.
+ * a frozen, script-free install must reproduce the resolved dependencies and
+ * staged dependency files, byte for byte, or the conversion fails.
  *
  * Usage: bun scripts/module-release/dependency-form.ts <in.tgz> <out.tgz> --directory <packages/xpod-…>
  */
@@ -27,6 +27,20 @@ const repoRoot = path.resolve(import.meta.dir, '../..');
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const LOCKFILE = 'bun.lock';
 const PATCHES = 'patches';
+const CSS_WORKSPACE_DEPENDENCIES = ['@undefineds.co/xpod-afs', '@undefineds.co/xpod-client'];
+
+function publishableWorkspaceManifest(bytes: Buffer, packageRoot: string): Buffer {
+  const manifest = JSON.parse(bytes.toString('utf8'));
+  for (const [name, range] of Object.entries(manifest.dependencies ?? {})) {
+    if (typeof range === 'string' && range.startsWith('workspace:')) {
+      const dependency = installedPackageRoot(path.join(packageRoot, 'package.json'), name);
+      const version = JSON.parse(readFileSync(path.join(dependency, 'package.json'), 'utf8')).version;
+      manifest.dependencies[name] = version;
+    }
+  }
+  delete manifest.devDependencies;
+  return Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
+}
 
 function run(command: string, args: string[], cwd: string): void {
   const result = spawnSync(command, args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
@@ -67,14 +81,27 @@ function carriedRoots(packageRoot: string, known: string[]): string[] {
     topLevel.push(...names.filter(name => existsSync(path.join(modules, name, 'package.json'))));
   }
   const owner = path.join(packageRoot, 'package.json');
-  const reachedFrom = (names: string[]) => new Set([...collectPhysicalDependencies(names.map(name => installedPackageRoot(owner, name))).values()]
-    .map(({ manifest }) => manifest.name as string));
+  const locations = new Map([...new Set([...known, ...topLevel])].map(name => [name, installedPackageRoot(owner, name)]));
   // A carried package that another carried package depends on is not a root of its own.
-  const graph = collectPhysicalDependencies(topLevel.map(name => installedPackageRoot(owner, name)));
+  const graph = collectPhysicalDependencies(locations.values());
   const depended = new Set([...graph.values()].flatMap(({ dependencies }) => [...dependencies.keys()]));
   const roots = [...new Set([...known, ...topLevel.filter(name => !depended.has(name))])];
+  const reachedNames = new Set<string>();
+  const reachedPaths = new Set<string>();
+  const addReachable = (location: string): void => {
+    if (reachedPaths.has(location)) return;
+    reachedPaths.add(location);
+    const { manifest, dependencies } = graph.get(location)!;
+    reachedNames.add(manifest.name);
+    for (const child of dependencies.values()) addReachable(child);
+  };
+  for (const name of roots) addReachable(locations.get(name)!);
   // Packages only reachable through a dependency cycle still need one root each.
-  for (const name of topLevel) if (!reachedFrom(roots).has(name)) roots.push(name);
+  for (const name of topLevel) {
+    if (reachedNames.has(name)) continue;
+    roots.push(name);
+    addReachable(locations.get(name)!);
+  }
   return roots.sort();
 }
 
@@ -105,7 +132,11 @@ function deriveDependencies(packageRoot: string, rootNames: string[]): Record<st
 function install(files: Record<string, Buffer>, patches: Map<string, Buffer>, cleanup: string[]): string {
   const target = mkdtempSync(path.join(tmpdir(), 'xpod-dependency-form-install-'));
   cleanup.push(target);
-  for (const [name, bytes] of Object.entries(files)) writeFileSync(path.join(target, name), bytes);
+  for (const [name, bytes] of Object.entries(files)) {
+    const destination = path.join(target, name);
+    mkdirSync(path.dirname(destination), { recursive: true });
+    writeFileSync(destination, bytes);
+  }
   if (patches.size) mkdirSync(path.join(target, PATCHES));
   for (const [name, bytes] of patches) writeFileSync(path.join(target, PATCHES, name), bytes);
   run('bun', [...MODULE_DEPENDENCY_INSTALL_ARGS], target);
@@ -113,6 +144,17 @@ function install(files: Record<string, Buffer>, patches: Map<string, Buffer>, cl
 }
 
 interface PackageInstance { id: string; root: string; edges: string }
+interface RuntimePackage { name: string; version: string }
+
+function assertRuntimePackages(treeRoot: string, packages: RuntimePackage[]): void {
+  for (const { name, version } of packages) {
+    const root = installedPackageRoot(path.join(treeRoot, 'package.json'), name);
+    const manifest = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+    if (manifest.name !== name || manifest.version !== version) {
+      throw new Error(`direct runtime import ${name} requires the staged ${version}; got ${manifest.version}`);
+    }
+  }
+}
 /** Every package instance the roots reach, keyed by name@version, with the name@version each edge resolves to. */
 function closureOf(treeRoot: string, rootNames: string[]): Map<string, PackageInstance[]> {
   const graph = collectPhysicalDependencies(rootNames.map(name => installedPackageRoot(path.join(treeRoot, 'package.json'), name)));
@@ -140,7 +182,12 @@ function sameFile(file: string, installed: Buffer, staged: Buffer): boolean {
 
 /** A package's own files, without the packages nested under it. */
 function ownFiles(packageRoot: string): string[] {
-  return regularFiles(packageRoot).filter(file => !file.split('/').includes('node_modules'));
+  return regularFiles(packageRoot).filter(file => {
+    if (file.split('/').includes('node_modules')) return false;
+    // Bun may create a zero-byte marker when it applies a patch. The patched
+    // content is still compared. The install backend can omit the marker.
+    return !/^\.bun-tag-[0-9a-f]+$/.test(file) || lstatSync(path.join(packageRoot, file)).size !== 0;
+  });
 }
 
 /**
@@ -158,7 +205,11 @@ function compareClosures(staged: Map<string, PackageInstance[]>, installed: Map<
   for (const [id, instances] of staged) {
     const targets = installed.get(id)!;
     const edges = (rows: PackageInstance[]) => [...new Set(rows.map(row => row.edges))].sort().join('\n');
-    if (edges(instances) !== edges(targets)) throw new Error(`${id} resolves its dependencies differently once installed`);
+    const stagedEdges = edges(instances);
+    const installedEdges = edges(targets);
+    if (stagedEdges !== installedEdges) {
+      throw new Error(`${id} resolves its dependencies differently once installed\nstaged: ${stagedEdges}\ninstalled: ${installedEdges}`);
+    }
     const target = targets[0]!;
     for (const instance of instances) {
       const files = ownFiles(instance.root).filter(file => {
@@ -198,16 +249,57 @@ export async function toDependencyForm(input: string, output: string, directory:
     const imports = existsSync(receipt)
       ? (JSON.parse(readFileSync(receipt, 'utf8')).products as { runtimeImports?: { specifier: string }[] }[]).flatMap(product => (product.runtimeImports ?? []).map(row => row.specifier))
       : [];
-    const rootNames = carriedRoots(root, [...new Set([...declared, ...imports])].sort());
+    const compilerReceipt = path.join(root, 'provenance/compiler.json');
+    const runtimePackages: RuntimePackage[] = existsSync(compilerReceipt)
+      ? JSON.parse(readFileSync(compilerReceipt, 'utf8')).runtimePackages : [];
+    if (!Array.isArray(runtimePackages)) throw new Error('compiled module is missing its direct runtime package bindings');
+    assertRuntimePackages(root, runtimePackages);
+    const rootNames = carriedRoots(root, [...new Set([...declared, ...imports, ...runtimePackages.map(({ name }) => name)])].sort());
     const dependencies = deriveDependencies(root, rootNames);
+    const embedded: Record<string, Buffer> = {};
+    const workspaceResolutions: Record<string, string> = {};
+    const cssWorkspaces = module.id === 'css' ? CSS_WORKSPACE_DEPENDENCIES.filter(name =>
+      existsSync(path.join(root, 'node_modules', name, 'package.json'))) : [];
+    for (const name of cssWorkspaces) {
+      // CSS was built against the same-source workspace output. Retain its
+      // portable files, including the exact generated client notices.
+      const packageRoot = installedPackageRoot(manifestPath, name);
+      const files = ownFiles(packageRoot);
+      if (files.some(file => isNative(readFileSync(path.join(packageRoot, file))))) {
+        throw new Error(`CSS workspace dependency must contain only portable files: ${name}`);
+      }
+      const relative = `vendor/${name.split('/')[1]}.tgz`;
+      const archive = path.join(root, relative);
+      // Normalise only the extracted scratch copy. The comparison below reads
+      // that same manifest and still checks every resolved dependency edge.
+      const workspaceManifest = path.join(packageRoot, 'package.json');
+      writeFileSync(workspaceManifest, publishableWorkspaceManifest(readFileSync(workspaceManifest), packageRoot));
+      mkdirSync(path.dirname(archive), { recursive: true });
+      await createTar({ file: archive, gzip: true, cwd: packageRoot, prefix: 'package', noDirRecurse: true,
+        portable: true, mtime: RELEASE_TAR_MTIME }, files);
+      embedded[relative] = readFileSync(archive);
+      const specifier = `file:./${relative}`;
+      dependencies[name] = specifier;
+      // A dependency of AFS can name the same client version by semver. Resolve
+      // that edge to the checked workspace bytes too, rather than a second copy.
+      workspaceResolutions[name] = specifier;
+    }
 
     const repoManifest = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-    const project = { name: manifest.name, version: manifest.version, private: true, dependencies, resolutions: repoManifest.resolutions ?? {} } as Record<string, unknown>;
+    const project = {
+      name: manifest.name, version: manifest.version, private: true, dependencies,
+      resolutions: { ...repoManifest.resolutions, ...workspaceResolutions },
+    } as Record<string, unknown>;
     const lockOf = (description: Record<string, unknown>, patches: Map<string, Buffer>) => {
       const directory = mkdtempSync(path.join(tmpdir(), 'xpod-dependency-form-lock-'));
       cleanup.push(directory);
       writeFileSync(path.join(directory, 'package.json'), JSON.stringify(description, null, 2));
       copyFileSync(path.join(repoRoot, LOCKFILE), path.join(directory, LOCKFILE));
+      for (const [relative, bytes] of Object.entries(embedded)) {
+        const destination = path.join(directory, relative);
+        mkdirSync(path.dirname(destination), { recursive: true });
+        writeFileSync(destination, bytes);
+      }
       if (patches.size) mkdirSync(path.join(directory, PATCHES));
       for (const [name, bytes] of patches) writeFileSync(path.join(directory, PATCHES, name), bytes);
       // Prune the repository lock to this closure; versions and integrity are inherited.
@@ -216,7 +308,9 @@ export async function toDependencyForm(input: string, output: string, directory:
     };
 
     const staged = closureOf(root, rootNames);
-    const pristine = install({ 'package.json': Buffer.from(JSON.stringify(project, null, 2)), [LOCKFILE]: lockOf(project, new Map()) }, new Map(), cleanup);
+    const pristine = install({ ...embedded, 'package.json': Buffer.from(JSON.stringify(project, null, 2)),
+      [LOCKFILE]: lockOf(project, new Map()) }, new Map(), cleanup);
+    assertRuntimePackages(pristine, runtimePackages);
     const changed = compareClosures(staged, closureOf(pristine, rootNames));
 
     // Every changed file is a repository patch: express it as a bun patch per name@version.
@@ -240,11 +334,13 @@ export async function toDependencyForm(input: string, output: string, directory:
       patchedDependencies[id] = `${PATCHES}/${fileName}`;
     }
     if (patches.size) project.patchedDependencies = patchedDependencies;
+    rmSync(pristine, { recursive: true, force: true });
 
     // The published description must reproduce the staged closure exactly.
     const lock = lockOf(project, patches);
     const description = Buffer.from(JSON.stringify(project, null, 2));
-    const verified = install({ 'package.json': description, [LOCKFILE]: lock }, patches, cleanup);
+    const verified = install({ ...embedded, 'package.json': description, [LOCKFILE]: lock }, patches, cleanup);
+    assertRuntimePackages(verified, runtimePackages);
     const remaining = compareClosures(staged, closureOf(verified, rootNames));
     if (remaining.size) throw new Error(`install does not reproduce ${[...remaining.keys()].join(', ')}`);
 
@@ -253,7 +349,7 @@ export async function toDependencyForm(input: string, output: string, directory:
     writeFileSync(path.join(root, LOCKFILE), lock);
     if (patches.size) mkdirSync(path.join(root, PATCHES));
     for (const [name, bytes] of patches) writeFileSync(path.join(root, PATCHES, name), bytes);
-    const added = [LOCKFILE, ...[...patches.keys()].map(name => `${PATCHES}/${name}`)];
+    const added = [LOCKFILE, ...Object.keys(embedded), ...[...patches.keys()].map(name => `${PATCHES}/${name}`)];
     module.files = [
       ...module.files.filter((file: { path: string }) => !file.path.startsWith('node_modules/')),
       ...added.map(file => { const bytes = readFileSync(path.join(root, file)); return { path: file, sha256: sha256(bytes), size: bytes.length, mode: 0o644 }; }),

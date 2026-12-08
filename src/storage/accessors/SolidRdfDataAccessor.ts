@@ -29,6 +29,7 @@ import {
 } from '../rdf/RdfAccessScope';
 import {
   NativeSparqlExecutionError,
+  NativeSparqlTimeoutError,
   UnsupportedSparqlQueryError,
 } from '../rdf/RdfSparqlBoundary';
 import {
@@ -472,7 +473,7 @@ export class SolidRdfDataAccessor implements DataAccessor {
   ): Promise<RdfPreparedUpdateDelta | undefined> {
     await this.initialize();
     if (!this.rdfEngine.sparqlQuery) {
-      return this.prepareEmbeddedSparqlUpdate(query, baseIri, accessScope);
+      return this.prepareEmbeddedSparqlUpdate(query, baseIri, accessScope, options);
     }
     // basePath is the writable boundary. Keep sourceUri unset so each explicit
     // child graph resolves to its own RDF document source.
@@ -502,7 +503,10 @@ export class SolidRdfDataAccessor implements DataAccessor {
     query: string,
     baseIri: string,
     accessScope?: RdfNativeSparqlAccessScope,
+    options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<RdfPreparedUpdateDelta> {
+    options?.signal?.throwIfAborted();
+    const startedAt = Date.now();
     let delta: ReturnType<RdfSparqlAdapter['compileUpdateDelta']>;
     try {
       delta = this.sparqlAdapter.compileUpdateDelta(query, baseIri, {
@@ -542,6 +546,10 @@ export class SolidRdfDataAccessor implements DataAccessor {
       }
     }
 
+    options?.signal?.throwIfAborted();
+    if (options?.timeoutMs && options.timeoutMs > 0 && Date.now() - startedAt >= options.timeoutMs) {
+      throw new NativeSparqlTimeoutError(options.timeoutMs);
+    }
     return {
       version: 1,
       graphs: [ ...graphDeltas.values() ],

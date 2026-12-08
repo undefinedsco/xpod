@@ -2,6 +2,7 @@ import type { Quad } from '@rdfjs/types';
 import type { AsyncIterator } from 'asynciterator';
 import { getLoggerFor } from 'global-logger-factory';
 import type { RdfAccessScope } from '../rdf/RdfAccessScope';
+import type { RdfNativeSparqlVectorQueryOptions } from '../rdf/types';
 
 export interface SparqlLoadDocumentOptions {
   sourceUri: string;
@@ -11,6 +12,7 @@ export interface SparqlLoadDocumentOptions {
 
 export interface SparqlQueryOptions {
   sourceUri?: string;
+  vectorQuery?: RdfNativeSparqlVectorQueryOptions;
   defaultDataset?: 'physical' | 'exactSource' | 'scopedUnion';
   timeoutMs?: number;
   signal?: AbortSignal;

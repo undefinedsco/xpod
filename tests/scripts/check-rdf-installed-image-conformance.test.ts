@@ -39,12 +39,14 @@ describe('check-rdf-installed-image-conformance', () => {
     expect(script).toContain('Local/public Cloud search mismatch');
     expect(existsSync(installedRunnerPath)).toBe(true);
     const runner = readFileSync(installedRunnerPath, 'utf8');
-    expect(runner).toContain('runLocalQleverSemanticConformance');
+    expect(runner).toContain('runLocalEmbeddedSemanticConformance');
     expect(runner).toContain('runPostgresPublicSemanticConformance');
     expect(runner).toContain("from './PublicCloudSemanticConformance'");
-    expect(runner).toContain('runNativeSearchFusionAcceptance');
-    expect(runner).toContain('createLocalNativeSearchEngine');
-    expect(runner).toContain('runPostgresPublicSearchFusionAcceptance');
+    expect(runner).toContain('runEmbeddedSparqlSearchFusionAcceptance');
+    expect(runner).not.toContain('resolveLocalQleverRuntimeCommand');
+    expect(script).toContain("local.semantic.engine !== 'local-embedded-rdf3x-authority'");
+    expect(script).toContain("cloud.semantic.engine !== 'pg-embedded-rdf3x-authority'");
+    expect(runner).toContain('runPostgresEmbeddedSearchFusionAcceptance');
     expect(runner).not.toContain('runPostgresQleverSemanticConformance');
     expect(runner).not.toContain('runPostgresNativeSearchFusionAcceptance');
   });

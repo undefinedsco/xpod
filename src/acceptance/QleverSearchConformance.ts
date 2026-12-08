@@ -7,6 +7,7 @@ import { LocalQleverNativeSparqlClient } from '../storage/rdf/LocalQleverNativeS
 import { PostgresRdfEngine } from '../storage/rdf/PostgresRdfEngine';
 import { SolidRdfEngine } from '../storage/rdf/SolidRdfEngine';
 import { variable as rdfVar } from '../storage/rdf/RdfQueryExecutor';
+import { EmbeddedRdfSparqlEngine } from '../storage/rdf/EmbeddedRdfSparqlEngine';
 import type {
   RdfBindingRow,
   RdfEngineLike,
@@ -303,14 +304,14 @@ export async function runPostgresNativeSearchFusionAcceptance(
   }
 }
 
-export async function runPostgresPublicSearchFusionAcceptance(
+export async function runPostgresEmbeddedSearchFusionAcceptance(
   connectionString: string,
 ): Promise<NativeSearchConformanceReport> {
   const schema = `xpod_search_${process.pid}_${randomUUID().replaceAll('-', '')}`;
   const admin = new Pool({ connectionString, max: 1 });
   try {
     await admin.query(`CREATE SCHEMA ${quoteIdentifier(schema)}`);
-    return await runPublicSearchFusionAcceptance(
+    return await runEmbeddedSparqlSearchFusionAcceptance(
       createPostgresSearchEngine(connectionStringWithSearchPath(connectionString, schema), false),
     );
   } finally {
@@ -319,9 +320,17 @@ export async function runPostgresPublicSearchFusionAcceptance(
   }
 }
 
-export async function runNativeSearchFusionAcceptance(
+export function runNativeSearchFusionAcceptance(
   engine: RdfEngineLike,
   options: NativeSearchConformanceOptions = {},
+): Promise<NativeSearchConformanceReport> {
+  return runSearchFusionAcceptance(engine, options, nativeBindings);
+}
+
+async function runSearchFusionAcceptance(
+  engine: RdfEngineLike,
+  options: NativeSearchConformanceOptions,
+  search: typeof nativeBindings,
 ): Promise<NativeSearchConformanceReport> {
   const fixture = searchConformanceFixture(options);
   const {
@@ -338,13 +347,13 @@ export async function runNativeSearchFusionAcceptance(
   try {
     await seedSearchConformanceBase(engine, fixture);
 
-    const textOnlyBeforeVector = await nativeBindings(engine, nativeTextOnlyQuery(), {
+    const textOnlyBeforeVector = await search(engine, nativeTextOnlyQuery(), {
       basePath: workspace,
       operation: 'queryBindings',
       acceptMediaType: 'application/sparql-results+json',
       accessScope: resolvedReadScope(workspace),
     });
-    const fusedBeforeVector = await nativeBindings(engine, nativeFusedQuery(), {
+    const fusedBeforeVector = await search(engine, nativeFusedQuery(), {
       basePath: workspace,
       operation: 'queryBindings',
       acceptMediaType: 'application/sparql-results+json',
@@ -356,14 +365,14 @@ export async function runNativeSearchFusionAcceptance(
       ...sourceInput(oldSource, workspace, 'old-card.md'),
       sourceKey: stableSourceKey,
     }, content, stablePointKey);
-    const fusedAfterVector = await nativeBindings(engine, nativeFusedQuery(), {
+    const fusedAfterVector = await search(engine, nativeFusedQuery(), {
       basePath: workspace,
       operation: 'queryBindings',
       acceptMediaType: 'application/sparql-results+json',
       accessScope: resolvedReadScope(workspace, [deniedSource]),
       vectorQuery: vectorQuery(),
     });
-    const fusedAfterVectorExact = await nativeBindings(engine, nativeFusedQuery(), {
+    const fusedAfterVectorExact = await search(engine, nativeFusedQuery(), {
       basePath: workspace,
       sourceUri: oldSource,
       operation: 'queryBindings',
@@ -377,14 +386,14 @@ export async function runNativeSearchFusionAcceptance(
     }
     await engine.moveSource(oldSource, sourceInput(movedSource, workspace, 'moved-card.md'));
     await engine.moveTextSource(oldSource, sourceInput(movedSource, workspace, 'moved-card.md'));
-    const fusedDuringMove = await nativeBindings(engine, nativeFusedQuery(), {
+    const fusedDuringMove = await search(engine, nativeFusedQuery(), {
       basePath: workspace,
       operation: 'queryBindings',
       acceptMediaType: 'application/sparql-results+json',
       accessScope: resolvedReadScope(workspace, [deniedSource]),
       vectorQuery: vectorQuery(),
     });
-    const fusedDuringMoveExact = await nativeBindings(engine, nativeFusedQuery(), {
+    const fusedDuringMoveExact = await search(engine, nativeFusedQuery(), {
       basePath: workspace,
       sourceUri: movedSource,
       operation: 'queryBindings',
@@ -394,7 +403,7 @@ export async function runNativeSearchFusionAcceptance(
     });
     await engine.moveVectorSource(oldSource, sourceInput(movedSource, workspace, 'moved-card.md'));
 
-    const oldSourceAfterMove = await nativeBindings(engine, nativeFusedQuery(), {
+    const oldSourceAfterMove = await search(engine, nativeFusedQuery(), {
       basePath: workspace,
       sourceUri: oldSource,
       operation: 'queryBindings',
@@ -402,7 +411,7 @@ export async function runNativeSearchFusionAcceptance(
       accessScope: resolvedReadScope(workspace),
       vectorQuery: vectorQuery(),
     });
-    const fusedAfterMove = await nativeBindings(engine, nativeFusedQuery(), {
+    const fusedAfterMove = await search(engine, nativeFusedQuery(), {
       basePath: workspace,
       sourceUri: movedSource,
       operation: 'queryBindings',
@@ -412,7 +421,7 @@ export async function runNativeSearchFusionAcceptance(
     });
     await seedDeniedSearchConformanceSource(engine, fixture);
     const denied = resolvedReadScope(workspace, [deniedSource]);
-    const deniedSourceResult = await nativeBindings(engine, nativeFusedQuery(), {
+    const deniedSourceResult = await search(engine, nativeFusedQuery(), {
       basePath: workspace,
       sourceUri: deniedSource,
       operation: 'queryBindings',
@@ -437,6 +446,39 @@ export async function runNativeSearchFusionAcceptance(
   } finally {
     await engine.close();
   }
+}
+
+export async function runEmbeddedSparqlSearchFusionAcceptance(
+  engine: RdfEngineLike = new SolidRdfEngine({
+    index: { path: ':memory:' },
+    textIndex: { path: ':memory:' },
+    vectorIndex: { path: ':memory:' },
+  }),
+  options: NativeSearchConformanceOptions = {},
+): Promise<NativeSearchConformanceReport> {
+  const embedded = new EmbeddedRdfSparqlEngine(engine);
+  return runSearchFusionAcceptance(engine, options, async (_target, sparql, input) => {
+    const { basePath, accessScope } = input;
+    const rows = await embedded.queryBindings(sparql, basePath, {
+      basePath,
+      mode: 'read',
+      principal: accessScope?.principal,
+      allowedGraphUrls: accessScope?.allowedGraphUrls,
+      deniedGraphUrls: accessScope?.deniedGraphUrls,
+      deniedGraphPrefixes: accessScope?.deniedGraphPrefixes,
+      allowedSourceUrls: accessScope?.allowedSourceUrls,
+      deniedSourceUrls: accessScope?.deniedSourceUrls,
+      deniedSourcePrefixes: accessScope?.deniedSourcePrefixes,
+    }, input);
+    const bindings: NativeSearchRow[] = [];
+    for await (const row of rows) {
+      const retrieval = row.get('retrieval');
+      if (!retrieval) throw new Error('Expected a SPARQL search retrieval binding');
+      const source = row.get('source');
+      bindings.push({ retrieval: retrieval.value, ...(source ? { source: source.value } : {}) });
+    }
+    return bindings;
+  });
 }
 
 export async function runPublicSearchFusionAcceptance(

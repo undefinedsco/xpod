@@ -26,12 +26,10 @@ describe('RDF SPARQL component imports', () => {
     expect(index).not.toContain('Comunica');
   });
 
-  it('uses QLever for local profiles and the public Postgres authority for Cloud', () => {
+  it('binds the SQLite and Cloud SPARQL profiles directly to their RDF authorities', () => {
     const profileExpectations = new Map([
-      [ 'config/local.json', 'QleverSparqlEngine' ],
-      [ 'config/cloud.json', 'RdfQuerySparqlEngine' ],
-      [ 'config/bun.json', 'QleverSparqlEngine' ],
-      [ 'config/xpod.json', 'QleverSparqlEngine' ],
+      [ 'config/local.rdf.json', 'EmbeddedRdfSparqlEngine' ],
+      [ 'config/cloud.json', 'QleverSparqlEngine' ],
     ]);
 
     for (const [ profilePath, expectedType ] of profileExpectations) {
