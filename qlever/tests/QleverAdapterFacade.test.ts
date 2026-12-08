@@ -346,6 +346,9 @@ inline std::string_view asStringViewUnsafe(std::string_view value) {
   return value;
 }
 
+// QLever also has a distinct parser Literal in the global namespace.
+class Literal {};
+
 class LocalVocabContext {};
 class LocalVocab {
  public:

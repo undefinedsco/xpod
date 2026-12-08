@@ -1737,6 +1737,26 @@ inline std::optional<BridgeQueryPlan> planNativeQleverResultTree(
   return plan;
 }
 
+inline std::optional<BridgeResultModifier> makePublicSelectProjection(
+    const std::vector<std::string>& available,
+    const std::vector<std::string>& selected) {
+  BridgeResultModifier modifier;
+  modifier.kind = BridgeResultModifierKind::Project;
+  modifier.columns.reserve(selected.size());
+  bool identity = selected.size() == available.size();
+  for (const std::string& variable : selected) {
+    const ColumnIndex column =
+        outputColumnForVariable(available, variable)
+            .value_or(static_cast<ColumnIndex>(BRIDGE_NO_COLUMN));
+    identity = identity && column == modifier.columns.size();
+    modifier.columns.push_back(column);
+  }
+  if (identity) {
+    return std::nullopt;
+  }
+  return modifier;
+}
+
 inline bool applySelectedProjectionModifier(
     BridgeQueryPlan& plan,
     const ParsedQuery& parsed) {

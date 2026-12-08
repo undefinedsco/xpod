@@ -4,9 +4,18 @@ export const fakeExportIdsHeader = `
 #pragma once
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace ql::exportIds {
+inline std::optional<std::string> blankNodeIriToString(std::string_view iri) {
+  constexpr std::string_view prefix = "urn:xpod:test-blank/";
+  if (iri.substr(0, prefix.size()) != prefix) {
+    return std::nullopt;
+  }
+  return std::string(iri.substr(prefix.size()));
+}
+
 template <typename IdT>
 inline std::optional<std::pair<std::string, const char*>>
 idToStringAndTypeForEncodedValue(const IdT&) {

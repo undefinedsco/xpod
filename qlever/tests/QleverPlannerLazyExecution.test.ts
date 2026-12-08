@@ -192,6 +192,7 @@ class LocalVocabEntry {
   bool isIri() const { return kind_ == Kind::Iri; }
   bool isLiteral() const { return kind_ == Kind::Literal; }
   std::string_view getIriContent() const { return value_; }
+  std::string_view getIri() const { return value_; }
   std::string_view getLiteralContent() const { return value_; }
   bool hasLanguageTag() const { return !language_.empty(); }
   std::string_view getLanguageTag() const { return language_; }
@@ -616,6 +617,13 @@ class LazyLocalVocabOperation final : public Operation {
         Id::fromBits(20),
         Id::makeFromLocalVocabIndex(second_index),
         Id::makeFromBlankNodeIndex(blank_index)});
+    const auto generated_blank = second_vocab.getIndexAndAddIfNotContained(
+        LocalVocabEntry::iri("urn:xpod:test-blank/_:generated-label"));
+    const auto ordinary_iri = second_vocab.getIndexAndAddIfNotContained(
+        LocalVocabEntry::iri("urn:ordinary"));
+    second_table.push_back({
+        Id::fromBits(20), Id::makeFromLocalVocabIndex(generated_blank),
+        Id::makeFromLocalVocabIndex(ordinary_iri)});
     std::vector<Result::IdTableVocabPair> chunks;
     chunks.push_back({std::move(first_table), std::move(first_vocab)});
     chunks.push_back({std::move(second_table), std::move(second_vocab)});
@@ -842,6 +850,8 @@ int main() {
   if (vocab_json.find("urn:s") != std::string_view::npos) return 14;
   if (vocab_json.find(R"("type":"bnode")") == std::string_view::npos) return 15;
   if (vocab_json.find("qlever-local-77") == std::string_view::npos) return 16;
+  if (vocab_json.find(R"("type":"bnode","value":"generated-label")") == std::string_view::npos) return 23;
+  if (vocab_json.find(R"("type":"uri","value":"urn:ordinary")") == std::string_view::npos) return 24;
   xpod_qlever_adapter_destroy(adapter);
   return 0;
 }

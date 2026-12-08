@@ -15,7 +15,8 @@ class NativeNumericAggregate {
 
   Id result(bool average, const LocalVocabContext& context,
             LocalVocab& vocab) const {
-    using namespace ad_utility::triple_component;
+    using ad_utility::triple_component::Iri;
+    using ad_utility::triple_component::LiteralOrIri;
     const auto aggregate = numeric_.result(average);
     if (!aggregate) {
       return Id::makeUndefined();

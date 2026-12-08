@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'bun:test';
-import { fakeCancellationHandleHeader, fakeEncodedIriManagerHeader, fakeJoinHeader, fakeParsedQueryHeader, fakeRdfParserHeader, fakeThrowingSparqlParserHeader, fakeSparqlTripleHeader, fakeTokenizerCtreHeader } from './qleverFakeHeaders';
+import { fakeCancellationHandleHeader, fakeEncodedIriManagerHeader, fakeExportIdsHeader, fakeJoinHeader, fakeParsedQueryHeader, fakeRdfParserHeader, fakeThrowingSparqlParserHeader, fakeSparqlTripleHeader, fakeTokenizerCtreHeader } from './qleverFakeHeaders';
 
 const repoRoot = path.resolve(__dirname, '../..');
 const adapterSource = path.join(repoRoot, 'qlever/qlever_adapter/src/xpod_qlever_adapter.cpp');
@@ -935,20 +935,7 @@ describe('QLever executor factory', () => {
       await mkdir(path.join(qleverSource, 'src/index'), { recursive: true });
       await mkdir(path.join(qleverSource, 'src/util'), { recursive: true });
       await writeFile(path.join(qleverSource, 'src/index/EncodedIriManager.h'), fakeEncodedIriManagerHeader, 'utf8');
-      await writeFile(path.join(qleverSource, 'src/index/ExportIds.h'), `
-#pragma once
-#include <optional>
-#include <string>
-#include <utility>
-
-namespace ql::exportIds {
-template <typename IdT>
-inline std::optional<std::pair<std::string, const char*>>
-idToStringAndTypeForEncodedValue(const IdT&) {
-  return std::nullopt;
-}
-}
-`, 'utf8');
+      await writeFile(path.join(qleverSource, 'src/index/ExportIds.h'), fakeExportIdsHeader, 'utf8');
       await writeFile(path.join(qleverSource, 'src/libqlever/Qlever.h'), '#pragma once\n', 'utf8');
       await writeFile(path.join(qleverSource, 'src/parser/ParsedQuery.h'), executorParsedQueryHeader, 'utf8');
       await writeFile(path.join(qleverSource, 'src/parser/ExternalValuesQuery.h'), '#pragma once\n#include "parser/ParsedQuery.h"\n', 'utf8');
@@ -1159,6 +1146,7 @@ class XpodTestLocalVocabWord {
   bool isIri() const { return !value_.empty() && !is_literal_; }
   bool isLiteral() const { return !value_.empty() && is_literal_; }
   std::string_view getIriContent() const { return value_; }
+  std::string_view getIri() const { return value_; }
   std::string_view getLiteralContent() const { return value_; }
   bool hasLanguageTag() const { return false; }
   bool hasDatatype() const { return !datatype_.empty(); }

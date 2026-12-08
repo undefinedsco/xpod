@@ -1339,8 +1339,13 @@ std::optional<ResolvedQleverBinding> localVocabBindingFromId(
   const auto& word = local_vocab->getWord(id.getLocalVocabIndex());
   ResolvedQleverBinding binding;
   if (word.isIri()) {
-    binding.term.kind = XPOD_RDF_TERM_IRI;
-    binding.value = std::string(word.getIriContent());
+    if (auto blank = ql::exportIds::blankNodeIriToString(word.getIri())) {
+      binding.term.kind = XPOD_RDF_TERM_BLANK;
+      binding.value = blank->substr(2);
+    } else {
+      binding.term.kind = XPOD_RDF_TERM_IRI;
+      binding.value = std::string(word.getIriContent());
+    }
   } else if (word.isLiteral()) {
     binding.term.kind = XPOD_RDF_TERM_LITERAL;
     binding.value = std::string(word.getLiteralContent());
@@ -3155,45 +3160,11 @@ std::optional<NativeQleverExecution> executeQleverPlannerTree(
   }
   size_t qlever_result_width = plan->result_width;
   clearBridgeResultModifiers(plan->root);
-  std::optional<BridgeResultModifier> selected_projection;
   if (selected.has_value()) {
-    BridgeResultModifier projection;
-    projection.kind = BridgeResultModifierKind::Project;
-    projection.columns.reserve(selected->size());
-    for (const std::string& variable : *selected) {
-      std::optional<ColumnIndex> column =
-          outputColumnForVariable(plan->output_variables, variable);
-      if (!column.has_value()) {
-        if (trace_native) {
-          std::fprintf(
-              stderr,
-              "xpod native planner: selected variable missing=%s available=",
-              variable.c_str());
-          for (const std::string& available : plan->output_variables) {
-            std::fprintf(stderr, "%s ", available.c_str());
-          }
-          std::fprintf(stderr, "\n");
-        }
-        return std::nullopt;
-      }
-      projection.columns.push_back(*column);
+    if (auto projection =
+            makePublicSelectProjection(plan->output_variables, *selected)) {
+      plan->root.result_modifiers.push_back(std::move(*projection));
     }
-    bool identity_projection =
-        projection.columns.size() == plan->output_variables.size();
-    if (identity_projection) {
-      for (size_t column = 0; column < projection.columns.size(); ++column) {
-        if (projection.columns[column] != column) {
-          identity_projection = false;
-          break;
-        }
-      }
-    }
-    if (!identity_projection) {
-      selected_projection = std::move(projection);
-    }
-  }
-  if (selected_projection.has_value()) {
-    plan->root.result_modifiers.push_back(std::move(*selected_projection));
   }
   if (treeHandlesNoLimitOffset(tree, 0)) {
     appendParsedLimitOffsetModifier(*plan, parsed);

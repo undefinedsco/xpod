@@ -504,6 +504,14 @@ int main() {
   if (!planner_plan.has_value()) return 20;
   if (planner_plan->descriptor != plan->descriptor) return 21;
   if (planner_plan->term_bindings.size() != 1) return 22;
+  const auto projection = xpod::qlever::makePublicSelectProjection(
+      {"s", "o"}, {"missing", "o"});
+  if (!projection || projection->columns != std::vector<ColumnIndex>{
+          xpod::qlever::BRIDGE_NO_COLUMN, 1}) return 414;
+  if (xpod::qlever::makePublicSelectProjection({"s", "o"}, {"s", "o"})) return 415;
+  auto all_unbound = xpod::qlever::makePublicSelectProjection({}, {"missing"});
+  if (!all_unbound || all_unbound->columns != std::vector<ColumnIndex>{
+          xpod::qlever::BRIDGE_NO_COLUMN}) return 416;
   planner.setReturnEmpty(true);
   if (xpod::qlever::planQleverParsedQueryWithPlanner(planner, parsed).has_value()) return 23;
   auto left = std::make_shared<QueryExecutionTree>(std::make_shared<IndexScan>());
