@@ -979,6 +979,11 @@ export async function runMatrix(options: { image: string; platform: string; sour
   finally {
     try {
       if (copiedContainer) await docker('cleanup-config-reader', ['rm', '-f', '--volumes', copyName], true);
+      // A failed run keeps every service's own log in the private raw logs (sealed by CI, never
+      // uploaded in the clear) so the real server error survives the topology removal.
+      if (composeCreated && report.status !== 'passed') {
+        try { await compose('failure-service-logs', ['logs', '--no-color', '--timestamps'], true); } catch { /* never mask the original failure */ }
+      }
       if (composeCreated) await compose('cleanup-owned-topology', ['down', '--volumes', '--remove-orphans', '--timeout', '20'], true);
       for (const [resource, key] of [['container', 'containersAbsent'], ['volume', 'volumesAbsent'], ['network', 'networkAbsent']]) {
         const ids = (await docker(`absence-${resource}`, [resource === 'container' ? 'ps' : resource, ...(resource === 'container' ? ['-aq'] : ['ls', '-q']), '--filter', `label=com.docker.compose.project=${project}`], true)).toString().trim(); need(!ids, 'Owned Docker resource remains'); report.cleanup[key] = true;

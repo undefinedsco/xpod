@@ -2006,6 +2006,26 @@ jobs:
             --receipt "${RUNNER_TEMP}/mode-matrix-provider-receipt.json" || status=$?
           rm -f "${RUNNER_TEMP}/mode-matrix-seeds.json" "${RUNNER_TEMP}/mode-matrix-raw-seeds.json"
           exit "$status"
+      # The matrix keeps raw server/client logs only in its private directory under the OS temp
+      # directory. Seal them to the maintainers' key on failure, as the desktop job does.
+      - name: Seal private mode matrix diagnostics
+        if: failure()
+        env:
+          XPOD_DIAGNOSTICS_PUBLIC_KEY: ${{ vars.XPOD_DIAGNOSTICS_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          inputs=()
+          for directory in "${TMPDIR:-/tmp}"/xpod-image-modes-*; do [ -d "$directory" ] && inputs+=(--in "$directory"); done
+          [ "${#inputs[@]}" -gt 0 ] || { echo "no private mode matrix directory to seal"; exit 0; }
+          node scripts/sealed-diagnostics.cjs seal "${inputs[@]}" --out "${RUNNER_TEMP}/mode-matrix-sealed/diagnostics.sealed"
+      - name: Upload sealed mode matrix diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mode-matrix-sealed-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mode-matrix-sealed/diagnostics.sealed
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Preserve safe per-mode originals and matrix receipt
         id: mode_artifact
         if: always()
