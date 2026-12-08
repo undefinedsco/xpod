@@ -12,6 +12,10 @@ on:
         description: 'Session diagnostic only: immutable repo@sha256 app image'
         required: false
         type: string
+      diagnostic_postgres_image:
+        description: 'Owned session matrix only: immutable native PostgreSQL image'
+        required: false
+        type: string
   push:
     branches: [main, staging]
   pull_request:
@@ -818,6 +822,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Validate the immutable diagnostic image input
         env:
           DIAGNOSTIC_IMAGE: ${{ inputs.diagnostic_image }}
@@ -860,6 +869,7 @@ jobs:
         env:
           DIAGNOSTIC_OPERATION: ${{ inputs.operation }}
           XPOD_DIAGNOSTIC_IMAGE: ${{ inputs.diagnostic_image }}
+          XPOD_DIAGNOSTIC_POSTGRES_IMAGE: ${{ inputs.diagnostic_postgres_image }}
           XPOD_DIAGNOSTIC_SOURCE_SHA: ${{ github.sha }}
           XPOD_DIAGNOSTIC_OUTPUT: ${{ github.workspace }}/.test-data/${{ inputs.operation == 'session-matrix-diagnostic' && 'session-matrix-diagnostic' || 'standalone-expire-diagnostic' }}
         # Bun is the declared toolchain and the script asserts it: running it with
