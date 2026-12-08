@@ -1,0 +1,68 @@
+diff --git a/src/engine/TransitivePathBase.cpp b/src/engine/TransitivePathBase.cpp
+index 14be017..f7e4789 100644
+--- a/src/engine/TransitivePathBase.cpp
++++ b/src/engine/TransitivePathBase.cpp
+@@ -20,15 +20,23 @@
+ #include "engine/IndexScan.h"
+ #include "engine/Join.h"
+ #include "engine/MultiColumnJoin.h"
++#include "engine/QueryExecutionContext.h"
+ #include "engine/TransitivePathBinSearch.h"
+ #include "engine/TransitivePathHashMap.h"
+ #include "engine/Union.h"
+ #include "engine/Values.h"
+ #include "engine/sparqlExpressions/LiteralExpression.h"
+ #include "engine/sparqlExpressions/NaryExpression.h"
++#include "global/Constants.h"
+ #include "global/RuntimeParameters.h"
+ #include "util/Exception.h"
+
++namespace {
++auto makeInternalVariable(std::string_view string) {
++  return Variable{absl::StrCat("?internal_property_path_variable_", string)};
++}
++}  // namespace
++
+ // _____________________________________________________________________________
+ TransitivePathBase::TransitivePathBase(
+     QueryExecutionContext* qec, std::shared_ptr<QueryExecutionTree> child,
+@@ -66,10 +74,24 @@ TransitivePathBase::TransitivePathBase(
+       lhs_.treeAndCol_.emplace(
+           makeEmptyPathSide(qec, activeGraphs_, graphVariable_), 0);
+     } else if (!startingSide.isVariable()) {
+-      startingSide.treeAndCol_.emplace(
+-          joinWithIndexScan(qec, activeGraphs_, graphVariable_,
+-                            startingSide.value_),
+-          0);
++      const TripleComponent defaultGraph{
++          ad_utility::triple_component::Iri::fromIriref(DEFAULT_GRAPH_IRI)};
++      if (qec->xpodPhysicalIndex() != nullptr && !graphVariable_.has_value() &&
++          activeGraphs_.isGraphAllowed(defaultGraph)) {
++        // A constant endpoint supplies the zero-length start in the default
++        // graph. A graph scan would remove it whenever the graph is empty or
++        // the term is absent. Named graphs still use the graph-scoped lookup.
++        auto start = makeInternalVariable("x");
++        startingSide.treeAndCol_.emplace(
++            ad_utility::makeExecutionTree<Values>(
++                qec, parsedQuery::SparqlValues{{start}, {{startingSide.value_}}}),
++            0);
++      } else {
++        startingSide.treeAndCol_.emplace(
++            joinWithIndexScan(qec, activeGraphs_, graphVariable_,
++                              startingSide.value_),
++            0);
++      }
+     }
+   }
+
+@@ -89,10 +111,6 @@ TransitivePathBase::TransitivePathBase(
+ }
+
+ namespace {
+-auto makeInternalVariable(std::string_view string) {
+-  return Variable{absl::StrCat("?internal_property_path_variable_", string)};
+-}
+-
+ // Helper function to make a sorted tree distinct on all columns.
+ auto makeDistinct(std::shared_ptr<QueryExecutionTree> executionTree) {
+   auto* qec = executionTree->getRootOperation()->getExecutionContext();
