@@ -72,6 +72,7 @@ print(json.dumps(dict(result=result,rejected=bad,projection=projected,zipObserve
   } finally { rmSync(root, {recursive: true, force: true}); }
 });
 it('parses every actual registered patch and replays real ordinary/timestamp header samples', () => {
+  execFileSync('/usr/bin/python3', ['-I', '-B', path.resolve('qlever/scripts/verify-lock.py')], {encoding: 'utf8', timeout: 30000});
   const program = String.raw`
 import hashlib,importlib.util,json,pathlib,re,shutil,sys,time
 spec=importlib.util.spec_from_file_location('projection',sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
