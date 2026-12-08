@@ -55,6 +55,15 @@ export async function waitForRegistry<T>(read: () => Promise<Response>, parse: (
   }
 }
 
+/**
+ * The tarball of a just-approved first publish can 404 on the CDN after the metadata
+ * already names it; wait it out like the metadata instead of comparing an error body.
+ */
+export function registryTarball(url: string, options: Parameters<typeof waitForRegistry>[2] = {},
+  read = () => fetch(url, { signal: AbortSignal.timeout(120_000) })): Promise<Buffer> {
+  return waitForRegistry(read, async response => Buffer.from(await response.arrayBuffer()), options);
+}
+
 function json(url: string): Promise<any> {
   return waitForRegistry(() => fetch(url, { signal: AbortSignal.timeout(30_000) }), response => response.json());
 }
@@ -88,7 +97,7 @@ export async function verifyPublished(tarballs: string[], out: string, expected:
     await waitForRegistry(() => fetch(`${REGISTRY}/${name.replace('/', '%2f')}`, { headers: { accept: 'application/vnd.npm.install-v1+json' }, signal: AbortSignal.timeout(30_000) }),
       async response => { if (!(await response.json()).versions?.[version]) throw new Error(`packument lacks ${version}`); });
     if (metadata.dist?.integrity !== integrity) { failures.push(`${name}@${version}: registry integrity differs from the built tarball`); continue; }
-    const remote = Buffer.from(await (await fetch(metadata.dist.tarball, { signal: AbortSignal.timeout(120_000) })).arrayBuffer());
+    const remote = await registryTarball(metadata.dist.tarball);
     if (!remote.equals(local)) { failures.push(`${name}@${version}: registry tarball bytes differ`); continue; }
     writeFileSync(path.join(out, path.basename(tarball)), remote);
     const attestations = await json(`${REGISTRY}/-/npm/v1/attestations/${name.replace('/', '%2f')}@${version}`)

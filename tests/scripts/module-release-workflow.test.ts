@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parse } from 'yaml';
-import { provenanceProblems, waitForRegistry } from '../../scripts/module-release/verify-published';
+import { provenanceProblems, registryTarball, waitForRegistry } from '../../scripts/module-release/verify-published';
 import { publishNextPackage } from '../../scripts/module-release/publish-next';
 
 const root = path.resolve(import.meta.dir, '../..');
@@ -60,6 +60,16 @@ describe('module release registry wait', () => {
     error = undefined;
     await waitForRegistry(async () => new Response('', { status: 404 }), response => response.json(), { ...fast, waitMs: 0 }).catch(caught => { error = caught; });
     expect(String(error)).toContain('registry not ready');
+  });
+
+  it('waits out a tarball the CDN still 404s instead of comparing the error body', async () => {
+    let reads = 0;
+    const tarball = await registryTarball('https://registry.example/pkg.tgz', fast, async () => {
+      reads += 1;
+      return reads < 3 ? new Response('{"error":"Not found"}', { status: 404 }) : new Response(new Uint8Array([1, 2, 3]));
+    });
+    expect([...tarball]).toEqual([1, 2, 3]);
+    expect(reads).toBe(3);
   });
 
   it('retries while the parsed answer is not ready yet', async () => {
