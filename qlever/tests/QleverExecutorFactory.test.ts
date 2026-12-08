@@ -1407,6 +1407,9 @@ static xpod_rdf_status lookup_terms(
       out_keys[0] = 10;
     } else if (value == "urn:o") {
       out_keys[0] = 30;
+    } else if (value == "urn:only-local") {
+      out_statuses[0] = XPOD_RDF_STATUS_NOT_FOUND;
+      return XPOD_RDF_STATUS_OK;
     } else if (value == "urn:numeric") {
       out_keys[0] = 90;
     } else if (value ==
@@ -3475,6 +3478,44 @@ int main() {
   if (!merged_second.isIri() ||
       merged_second.getIriContent() != "keep-two") {
     return 334;
+  }
+
+  for (const char* descriptor : {
+           "?s = <graphs/allowed>", "?s != <../objects/target>",
+           "?s IN (<file/with:colon>)", "DATATYPE(?s) = <#type>",
+           R"(?s = "value"^^<types/example>)"}) {
+    if (xpod::qlever::physicalFilterFromExpression(filter_columns, descriptor)
+            .has_value()) {
+      std::fprintf(stderr, "relative IRI was interpreted without BASE: %s\\n",
+                   descriptor);
+      return 338;
+    }
+  }
+
+  LocalVocab iri_vocab;
+  const Id local_iri = Id::makeFromLocalVocabIndex(iri_vocab.addIri("urn:only-local"));
+  const Id other_iri = Id::makeFromLocalVocabIndex(iri_vocab.addIri("urn:other-local"));
+  IdTable iri_input(1);
+  iri_input.push_back({local_iri});
+  iri_input.push_back({other_iri});
+  iri_input.push_back({Id::makeUndefined()});
+  Result iri_values{std::move(iri_input), {}, std::move(iri_vocab)};
+  for (const auto& [descriptor, expected] : std::vector<std::pair<const char*, Id>>{
+           {"?s = <urn:only-local>", local_iri},
+           {"?s IN (<urn:only-local>)", local_iri},
+           {"?s != <urn:only-local>", other_iri},
+           {"?s NOT IN (<urn:only-local>)", other_iri}}) {
+    const sparqlExpression::SparqlExpressionPimpl iri_filter{descriptor};
+    auto iri_output = xpod::qlever::physicalFilterResultFromContext(
+        filter_qec, filter_columns, iri_filter, iri_values, {});
+    if (iri_output.status != XPOD_RDF_STATUS_OK ||
+        iri_output.result.idTable().numRows() != 1 ||
+        iri_output.result.idTable()(0, 0).getBits() != expected.getBits()) {
+      std::fprintf(stderr, "local IRI filter %s: status=%d rows=%zu\\n",
+                   descriptor, static_cast<int>(iri_output.status),
+                   iri_output.result.idTable().numRows());
+      return 338;
+    }
   }
 
   const std::string xsd_int = "http://www.w3.org/2001/XMLSchema#int";

@@ -3125,7 +3125,7 @@ std::optional<NativeQleverExecution> executeQleverPlannerTree(
     ScopedQleverDiagnosticsStage parse_plan_stage("parse-plan");
     plan = planQleverExecutionTree(tree);
     if (!plan.has_value()) {
-      plan = planNativeQleverResultTree(tree);
+      plan = planNativeQleverResultTree(tree, selected.has_value());
       if (!plan.has_value()) {
         if (trace_native) {
           auto operation = tree.getRootOperation();
@@ -3161,8 +3161,12 @@ std::optional<NativeQleverExecution> executeQleverPlannerTree(
   size_t qlever_result_width = plan->result_width;
   clearBridgeResultModifiers(plan->root);
   if (selected.has_value()) {
-    if (auto projection =
-            makePublicSelectProjection(plan->output_variables, *selected)) {
+    if (plan->root.kind == BridgeOperationKind::NativeQleverTree) {
+      plan->root.result_modifiers.push_back(
+          makeNativePublicSelectProjection(
+              *tree.getRootOperation(), *selected));
+    } else if (auto projection =
+                   makePublicSelectProjection(plan->output_variables, *selected)) {
       plan->root.result_modifiers.push_back(std::move(*projection));
     }
   }

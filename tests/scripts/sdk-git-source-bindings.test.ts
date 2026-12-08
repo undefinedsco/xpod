@@ -128,7 +128,9 @@ assert m.patch_targets((root/names[71]).read_bytes())==[
 assert sum(len(m.patch_targets((root/name).read_bytes())) for name in names[:73])==98
 assert names[72]=='qlever-zero-length-default-path-constant.patch'
 assert m.patch_targets((root/names[72]).read_bytes())==['src/engine/TransitivePathBase.cpp']
-assert len(names)==87 and ordinary==34 and files==133
+assert len(names)==88 and ordinary==34 and files==134
+assert names[87]=='qlever-physical-graph-catalog.patch'
+assert m.patch_targets((root/names[87]).read_bytes())==['src/engine/QueryPlanner.cpp']
 assert names[84]=='qlever-floating-cast-result-datatypes.patch'
 assert m.patch_targets((root/names[84]).read_bytes())==[
  'src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp',
@@ -194,5 +196,5 @@ assert m.patch_targets(b'--- a/file\n+++ b/file\n@@ -1,2 +1,2 @@\n--- a/evil\n++
 print(json.dumps(dict(patches=len(names),ordinary=ordinary,fileHeaders=files,replayed=replayed,rejected=len(invalid))))
 `;
   const value = JSON.parse(execFileSync('/usr/bin/python3', ['-I', '-S', '-B', '-c', program, path.resolve('qlever/scripts/sdk-git-patch-projection.py'), path.resolve('qlever/patches')], {encoding: 'utf8', timeout: 30000}));
-  expect(value).toMatchObject({patches: 87, ordinary: 34, fileHeaders: 133, rejected: 8}); expect(value.replayed).toHaveLength(2);
+  expect(value).toMatchObject({patches: 88, ordinary: 34, fileHeaders: 134, rejected: 8}); expect(value.replayed).toHaveLength(2);
 });

@@ -1,6 +1,6 @@
 # RDF 查询引擎的部署分工：本地 RDF-3X + SQLite，服务 QLever + PG
 
-状态：本地默认已切到内嵌 RDF-3X，并通过默认 Local 服务的 HTTP 验收。CSS 已改成单包，桌面与应用镜像已解除对 SQLite QLever 产物的依赖。Cloud 默认配置已切到 QLever + PG。旧 npm 平台包已取消 QLever 原生归档。原生 QLever + PG 已完成隔离实库对照，共享语义与检索场景通过，W3C 差异见 §11.2。staging 的 CSS 四平台安装检查已通过，桌面启动已通过托管预检。正式注册表发布、桌面 RC 与 CO/CN 部署验收仍待完成。实测记录见 §6，已定范围见 §10。内核契约见 [`rdf-engine-spec.md`](rdf-engine-spec.md)。
+状态：本地默认已切到内嵌 RDF-3X，并通过默认 Local 服务的 HTTP 验收。CSS 已改成单包，桌面与应用镜像已解除对 SQLite QLever 产物的依赖。Cloud 默认配置已切到 QLever + PG。旧 npm 平台包已取消 QLever 原生归档。原生 QLever + PG 已完成隔离实库对照，共享语义与检索场景通过，W3C 差异见 §11.2。staging 的 CSS 四平台安装检查已通过，同一 staging 候选的桌面实包权限、自更新和服务三模式已通过。正式注册表发布、最新原生查询复验及 CO/CN 部署验收仍待完成。实测记录见 §6，已定范围见 §10。内核契约见 [`rdf-engine-spec.md`](rdf-engine-spec.md)。
 
 ## 1 目标
 
@@ -54,7 +54,7 @@ SPARQL 文本（+ vectorQuery 等请求参数）
   - 检索扩展：识别出的检索写法（如 `ql:contains-word`）在 QLever 路径原样放行，只有 RDF-3X 路径需要改写；
   - 参数传递：`vectorQuery`、访问范围等以请求参数交给 QLever，不改写 SPARQL 文本。
 - QLever 的"端到端"止于执行器：存储不是它自己的。Xpod 的补丁让它经物理后端接口（`xpod_rdf_physical_backend.h`）读取 Xpod 的事实与全文、向量索引。两个后端读同一份数据与索引，差别只在谁解析、规划和执行。
-- 已接通的共用入口是 `analyzeServerOwnedSparql`（`RdfSparqlBoundary.ts`）。QLever、Comunica 和 embedded 编译器复用其 AST、外部 SERVICE 与 FROM 数据集准入；QLever 扩展 SERVICE 被识别并交给后端能力判断。全文、向量扩展与其余能力判断还需按下节接入。
+- 已接通的共用入口是 `analyzeServerOwnedSparql`（`RdfSparqlBoundary.ts`）。QLever、Comunica 和 embedded 编译器复用其 AST、外部 SERVICE 与 FROM 数据集准入；QLever 扩展 SERVICE 被识别并交给后端能力判断。共用入口识别全文谓词。内嵌执行器将全文与向量选项编译成 `RdfQuery`，QLever 服务适配器保留查询文本并把 `vectorQuery` 和访问范围传给原生执行器。
 
 ### 3.2 SPARQL 里的全文与向量检索
 
@@ -287,6 +287,8 @@ CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览�
 
 本机 macOS arm64 以临时 RAM 宗卷实编并执行 `npm pack`，归档 **156,820,727 字节**，解包 **211,329,331 字节**，无 QLever 成员。解包后的二进制从符号链接缓存启动，`start --help` 成功，真实 Local 服务的 OIDC discovery 返回 200，issuer 与测试地址一致。[托管桌面启动诊断](https://github.com/undefinedsco/xpod/actions/runs/47943403469) 从 `d709f804d` 编译 macOS arm64 安装包，验证包哈希和版本后实际启动 Electron、Gateway 和 Local 服务，并完成退出清理。签名桌面媒体、真实权限、自更新和正式注册表消费者仍需远程验收。
 
+[正式 CSS 四平台检查](https://github.com/undefinedsco/xpod/actions/runs/47949832509) 在 `fa8c4f1a` 的 Linux x64、Linux arm64、macOS x64 和 macOS arm64 作业全部通过。[当前候选 `395a0b73` 的正式 CSS 检查](https://github.com/undefinedsco/xpod/actions/runs/48040633947) 在同样四个平台均通过 CLI 安装及 Bun、Node 启动。复核了四份安装报告和构建报告，冻结之前解包为 **315,444,533 字节**。本轮采用 `mode=check`。以该候选的包版本核对 npm 注册表，CLI `0.1.0-preview.7` 和 Client `0.1.0-preview.6` 可下载，CSS 与 AFS 的 `0.1.0-preview.1` 在核对时均返回 HTTP 404。[AFS 发布作业](https://github.com/undefinedsco/xpod/actions/runs/48022755585) 已通过安装检查并报告上传 `0.1.0-preview.1`。核验作业等待注册表 10 分钟后仍收到 404，停止在标签提升之前。再次读取版本、安装元数据、tarball 和 attestation，版本仍不可见。AFS 与 CSS 的注册表复装仍待完成。
+
 候选与 stable 已移除 macOS QLever 作业和归档依赖。`local-embedded-rdf3x` 门禁要求本轮应用镜像通过 16 条 SQLite RDF 用例和 9 条检索场景。正式 Node 与 Bun npm 消费者从安装后的包重跑同一套 SQLite 验收，并核对平台包的 Source。
 
 ### E6 应用镜像与数据库边界
@@ -303,7 +305,11 @@ CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览�
 
 [同提交第二次验收](https://github.com/undefinedsco/xpod/actions/runs/47996927417/job/147264253202) 已通过镜像配对、PG17 完整集成、Private17 准入、认证 Pod、RC 用户流程与真实 Gateway 验收，重复 Stop 失败未再出现。该次作业使用原候选镜像。[Stop 并发修复](https://github.com/undefinedsco/xpod/pull/324) 已通过四项必需 CI，仍待合入。[桌面连接 RC](https://github.com/undefinedsco/xpod/actions/runs/47996927417/job/147274547810) 已通过真实权限、操作和自更新，产出 artifact 16144430664。[同镜像三模式](https://github.com/undefinedsco/xpod/actions/runs/47996927417/job/147274547360) 在 Cloud 首次健康检查失败，容器仍运行，所有本轮测试容器、卷和网络均已清理。验收仍装配普通 PG16，但 Cloud CSS 启动要求原生 SPARQL ABI。[PR #326](https://github.com/undefinedsco/xpod/pull/326) 将测试改为同候选 PG17 digest，先安装并确认原生扩展再启动 Cloud。[隔离诊断](https://github.com/undefinedsco/xpod/actions/runs/48008756581) 在拉取 GHCR 的 PG 镜像时结束，未进入 Cloud 启动。正式候选改用已验证的 CCR 镜像授权路径，凭据在 runner 的临时目录内仅用于拉取，后续验收读回已拉取的镜像 digest。候选整体失败，尚无服务发布凭证。[私有 runner 隔离诊断](https://github.com/undefinedsco/xpod-pro/actions/runs/48010045119) 随后验证了同一应用、PG 镜像 digest。Cloud 实际启动，PG 17.12 原生 ABI 1 就绪，Cloud、Local、Standalone 各通过续期、空闲和到期三项会话检查。九份会话原件的哈希及清理凭证已读回核对。该诊断走 GHCR 镜像并跳过实时 Chat 和平台推理，正式候选仍需通过 CCR 拉取和完整三模式门禁。
 
-正式上线还需核对两地 RDF 数据库是否提供 QLever 扩展，以及 CO 的挂载 enterprise 配置、CN 的挂载 Cloud 配置是否采用这两个默认组件。镜像提升只切换镜像，挂载配置由各环境单独管理。用服务自身连接的 RDF 数据库执行只读 `SELECT xpod_rdf.native_sparql_capabilities();` 核对 `abiVersion=1` 与 `ready=true`，再按同一应用 digest 复验授权 Pod 的 SPARQL 与检索。
+正式上线还需核对两地 RDF 数据库是否提供 QLever 扩展，以及 CO 的挂载 Enterprise 配置、CN 的挂载 Cloud 配置是否采用这两个默认组件。源码侧，[Enterprise 配置模板](https://github.com/undefinedsco/xpod-pro/blob/1c55ec65888599951a416d379293922d3a9b49b5/deploy/sealos/enterprise/cloud.enterprise.json) 导入 Cloud 并显式启用原生 QLever。镜像提升只切换镜像，两地正在运行的挂载配置仍需读回核对。用服务自身连接的 RDF 数据库执行只读 `SELECT xpod_rdf.native_sparql_capabilities();` 核对 `abiVersion=1` 与 `ready=true`，再按同一应用 digest 复验授权 Pod 的 SPARQL 与检索。
+
+[PR #327](https://github.com/undefinedsco/xpod/pull/327) 已合入 staging `395a0b732436323589f67d48004408f8feeacc1a`。候选三模式矩阵从共享 RC PostgreSQL 工作负载解析 CCR 拉取权限，使用固定镜像 `xpod-rdf-postgres@sha256:ba4a58e3533d0bb1ceae0db9ac6f9a946ebb7f0c774c286e7a57b81052737bd5`，并在 PG17 首次启动时安装 `vector`、`xpod_rdf` 和 `xpod_qlever`。这条路径已进入正式候选。服务验收原件 16154887496 的 28 项检查全部通过，包含原生私有准入、Local RDF-3X、登录、Chat 和任务审批。桌面自更新原件 16154579102 验证同一源码的 `0.4.38-rc.526`。[同镜像三模式验收](https://github.com/undefinedsco/xpod/actions/runs/48026134531/job/147366585705) 已通过，绑定应用镜像 `sha256:06efb9edbc997a67e6d57372589314b56c8cab1de0099082b6dd5ac4c45d13d4` 和上述原生 PG 镜像。原件 16156662931 已用候选提交的校验器重验，Cloud、Local、Standalone 的实时用例和各自的续期、空闲、到期会话用例均通过，容器、卷、网络和命令清理检查通过。[桌面实包权限作业](https://github.com/undefinedsco/xpod/actions/runs/48026134531/job/147366585778) 在进入权限测试前失败。加密诊断确认 Electron 自动重载同一个设备服务页面时，Playwright 的导航报告 `ERR_ABORTED`。[同一候选的第二次桌面验收](https://github.com/undefinedsco/xpod/actions/runs/48026134531/attempts/2) 保留原应用镜像和桌面归档，真实权限与操作通过。作业检查首次和重复授权、密钥创建与撤销、同 Pod 复用、跨 Pod 拒绝、真实 Chat 及清理。组合原件 16158136452 绑定同一源码和 `0.4.38-rc.526`，权限与自更新共用同一个桌面归档，`desktop: passed`。候选最终通过，共享 RC 按该轮所有权清理。[桌面验收脚本修复 #330](https://github.com/undefinedsco/xpod/pull/330) 单独处理该重载竞态。隔离 runner 的构建、类型检查与完整集成通过。
+
+本轮通过的 PG 镜像仍是 `ba4a58e…`。§11.2 后续的兼容修复经过原生诊断后，须从合入的源码构建公开 QLever SDK，再用该 SDK 的 digest 构建并核验私有 PG17 镜像。运送到 CCR 后读回目标 digest，将候选的 `NATIVE_PG_IMAGE` 与拟部署的 PG 镜像清单一并核对。新的 staging 候选必须使用这组应用与 PG 镜像重新完成语义、Private17 和三模式验收。生产数据库配置与迁移另外按既有发布流程执行，保留 PG/PVC。
 
 ### E1 同库性能样本
 
@@ -323,6 +329,16 @@ bun run benchmark:rdf-models /path/to/xpod_qlever_local_runtime \
 bun run benchmark:rdf-models /path/to/xpod_qlever_local_runtime \
   .test-data/rdf-w3c/benchmark-150000.json 150000
 ```
+
+排序修复后在同一台 darwin-arm64 机器、同一旧版 QLever SQLite 二进制上复跑。两端读取同一份 RAM 卷上的 SQLite 文件，每项交替执行七轮。下表用于比较本轮两端耗时。上表使用磁盘文件，两个环境的绝对时延需分别解读。
+
+| 查询 | 30,444 quads RDF-3X / QLever p95 | 150,441 quads RDF-3X / QLever p95 |
+|---|---:|---:|
+| 精确图消息分页 | 0.85 / 30.27 ms | 1.45 / 167.19 ms |
+| 线程的最新消息 | 43.24 / 69.45 ms | 350.51 / 384.82 ms |
+| 消息数及去重线程数 | 80.75 / 87.70 ms | 673.18 / 438.16 ms |
+
+两个排序查询的 RDF 绑定均一致。计数的数值仍一致，并保留上文记录的 RDF 类型差异。三种查询中，RDF-3X 最慢为 QLever 的 1.54 倍。统计范围为本地 SQLite 样本。
 
 ## 7 维护成本变化
 
@@ -450,3 +466,35 @@ W3C SPARQL 1.1 查询测试集共 356 项：通过 160（45%），明确拒绝 1
 QLever 用内部 IRI 表示带标签的 `BNODE`。Xpod 在序列化本地词表时接入 QLever 自带的空白节点识别，使这些值按 RDF 空白节点输出。仍需在 PG17 验证同一解内复用、解之间隔离与 W3C `bnode01`。
 
 [后续 PG17 构建](https://github.com/undefinedsco/xpod-pro/actions/runs/48023996870) 在编译物理词表适配器时遇到 QLever 两个 `Literal` 类型的名称冲突，未进入查询阶段。已明确使用 RDF 字面量类型，并在本地 C++ 夹具中加入同名解析器类型，防止再次引入歧义。
+
+
+W3C `pp16` 的真实 PG17 结果已返回预期的 15 行，但 `ORDER BY` 将字符串排在 IRI 前。原生排序现先按 RDF 项类别排序，当前列等值时继续比较下一列。定向测试已通过，真实 PG17 上的 `pp16` 仍待复验。[原生结果报告](https://github.com/undefinedsco/xpod-pro/actions/runs/48016103306)
+
+原生 SELECT 的结果树可以保留未公开的中间列，也允许多个公开变量映射到同一物理列。通用原生结果路径现在按执行器的变量列映射做最终投影，公开变量没有绑定时保留在表头。定向测试覆盖稀疏列、共享列、用户指定顺序与未绑定变量。此修复尚未验证 `FROM NAMED` 排除图时的零长度路径。
+
+
+新增的命名图路径夹具已在 RDF-3X + SQLite 返回预期结果，覆盖固定图、图变量、图变量的等值及 `sameTerm` 过滤，以及 `FROM NAMED` 限定。PG17 诊断将记录同一组查询的绑定和原生计划。
+
+混合 RDF 项排序的 SQLite 对照还发现两条路径有差异。SPARQL `VALUES` 的绑定排序现把未绑定值和 IRI 排在数字字面量前，并通过 126 项查询执行器测试。完整 W3C 快照复跑仍为 244 项通过、3 项按 Pod 策略拒绝、106 项语法通过。SQLite 单扫描、BGP 连接和分组仍由 RDF-3X 执行，SPARQL 绑定由精确的 RDF 值比较器排序后再应用 `LIMIT` 或 `OFFSET`。实库三条混合 IRI 和数字字面量用例均先取出 IRI，执行计划保留原生扫描、连接或分组，分页位于排序之后。查询执行器回归 129 项全通过。SPARQL 排序与分页性能复测见 §6。
+
+
+内嵌 RDF-3X + PostgreSQL 也已按同样的 SPARQL 排序语义修复。PGlite 对照中，SQL 仍执行扫描、连接和分组，绑定层完成 RDF 项排序和分页。带隐藏排序变量的 `SELECT DISTINCT` 先排序，再投影、去重并应用 `OFFSET`。四种查询形态均已验证。PGlite 的结果缓存分别命中 SPARQL 项排序与直接 `RdfQuery` 排序的结果。给两种查询配置同一个物化结果键交替执行时，也各自返回正确结果。服务端原生 QLever + PG17 另由原生候选验收。
+
+
+[隔离 PG17 原生复验 #48026262191](https://github.com/undefinedsco/xpod-pro/actions/runs/48026262191) 对源 `ebeffce1614125568a45df8ff73d41e549cafcda` 完成编译和查询。W3C 为 **237 项通过、7 项结果差异、3 项策略拒绝、106 项语法通过**。对照上一轮，5 项 `SUM`／`AVG`、3 项类型转换和 `bnode01` 由失败转为通过。两项原本拒绝的具名图用例现在返回结果，行数或绑定仍有差异。此前通过项无回归，共享语义和检索门禁通过。定向复验通过 6 项数值聚合、13 项类型转换、6 项字符串转换以及空白节点作用域。
+
+剩余七项为具名图内的空聚合、两项具名图 `VALUES`、两项属性路径和两项逐图子查询分页。额外用例中，被 `FROM NAMED` 排除的零长度路径仍返回不支持。原生计划跟踪显示，拒绝发生在 `TransitivePath` 的输出列检查阶段。工作树已有通用原生 SELECT 列映射修复，这轮运行使用的源早于该修复。
+
+
+只含 `VALUES` 的 `GRAPH ?g` 当前在工作树中增加具名图目录连接。图名通过物理后端的去重扫描取得，沿用请求图范围、数据集过滤、访问范围和快照。原生连接负责展开未绑定的 `?g`，并筛掉与当前图不匹配的绑定。本地 C++ 夹具验证了过滤条件传入后端、显式空图集合以及返回的图名。需用 PG17 复验 `graph` 与 `graph-no-var`。
+
+
+含直接子查询的 `GRAPH ?g` 在工作树中改为针对每个授权图分别计划子查询。组内先完成聚合、排序和分页，再绑定图名并合并结果。空聚合在各图内计算，合并树按层配对以避免线性增长的树深。新增三条 PG17 定向夹具，分别覆盖 `VALUES` 分页、三元组分页和某个图内计数为零。该组预期绑定已在 RDF-3X + SQLite 实际验证，QLever 原生编译与复验待下一轮执行。
+
+
+原生过滤器夹具复现了本地词表 IRI 与物理词表常量比较的缺口。等值和成员检查现在可以按 IRI 内容匹配本地词表值，未绑定值在正向和负向过滤中均被排除。14 项定向测试通过。PG17 增加了普通图边、非零长度路径和零长度路径的同一图变量等值过滤对照，`pp35` 仍以原生运行结果为准。
+
+
+[排序与投影的原生复验 #48031610794](https://github.com/undefinedsco/xpod-pro/actions/runs/48031610794) 使用源码树 `3d0d80e2f84ad46d80e9bb63099599b44c3ab48b`，完整集成通过。原生查询为 **238 项通过、6 项结果差异、3 项策略拒绝、106 项语法通过**。`pp16` 已通过，两条排序定向用例也通过。显式 `FROM NAMED` 排除的零长度路径现正确返回空结果。属性路径按图枚举和 `sameTerm` 过滤均通过，图变量使用 `=` 时仍返回零行。
+
+[具名图目录与逐图子查询复验 #48034729666](https://github.com/undefinedsco/xpod-pro/actions/runs/48034729666) 使用源码树 `965302e06164347a2b79c23b7d74908333f92c1e`。完整集成通过。W3C 为 **243 项通过、1 项结果差异、3 项策略拒绝、106 项语法通过**。空分组、两条具名图绑定与两条逐图子查询分页均转为通过。原生共享语义与检索检查通过。唯一的 W3C 差异 `pp35` 期望 3 行，实际为 0 行。附加实库用例中，直接边、非零路径与零长度路径在图变量等值过滤下都返回空结果，具名图内逐图聚合的空图计数也仍出现 1，预期为 0。过滤快路径取的是 QLever 保存的原始表达式文本，直接查词表会跳过 `BASE` 解析。相对 IRI 和相对数据类型 IRI 已交回 QLever 已解析的表达式求值。C++ 定向夹具确认相对 IRI 退出快路径，绝对 IRI、成员和数字比较用例继续通过。原生 PG17 的端到端复验待完成。

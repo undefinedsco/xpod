@@ -58,6 +58,38 @@ describe('RdfQueryExecutor', () => {
     await engine.close();
   });
 
+  it('orders unbound values and IRIs before numeric literals in SPARQL VALUES', () => {
+    const compiled = new RdfSparqlAdapter().compile(
+      'SELECT ?value WHERE { VALUES ?value { 2 <urn:example> UNDEF } } ORDER BY ?value',
+      'https://pod.example/alice/',
+    );
+    expect(engine.query(compiled.query).bindings.map(({ value }) => value?.termType))
+      .toEqual([undefined, 'NamedNode', 'Literal']);
+  });
+
+  it.each([
+    ['single scan', '?subject <urn:p> ?value'],
+    ['required join', '?subject <urn:p> ?value . ?subject <urn:match> <urn:yes>'],
+    ['grouped join', '?subject <urn:p> ?value . ?subject <urn:match> <urn:yes>'],
+  ])('applies SPARQL term ordering before pagination in a %s', (shape, pattern) => {
+    const subject = namedNode('urn:subject');
+    const iri = namedNode('urn:value');
+    engine.put([
+      quad(subject, namedNode('urn:p'), literal('2', namedNode(XSD_INTEGER))),
+      quad(subject, namedNode('urn:p'), iri),
+      quad(subject, namedNode('urn:match'), namedNode('urn:yes')),
+    ]);
+    const query = shape === 'grouped join'
+      ? `SELECT ?value (COUNT(*) AS ?count) WHERE { ${pattern} } GROUP BY ?value ORDER BY ?value LIMIT 1`
+      : `SELECT ?value WHERE { ${pattern} } ORDER BY ?value LIMIT 1`;
+    const compiled = new RdfSparqlAdapter().compile(
+      query, 'https://pod.example/alice/', { defaultDataset: 'physical' },
+    );
+    const result = engine.query(compiled.query);
+    expect(result.bindings.map(({ value }) => value)).toEqual([iri]);
+    expect(result.metrics.plan).toContain('Sort');
+  });
+
   it.each([
     ['VALUES () { }', 0],
     ['VALUES () { () () }', 4],

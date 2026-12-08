@@ -116,6 +116,19 @@ inline std::string_view stripPhysicalFilterParens(
   return expression;
 }
 
+inline bool physicalIriRefIsAbsolute(std::string_view value) noexcept {
+  const auto colon = value.find(':');
+  if (colon == std::string_view::npos || colon == 0 ||
+      !physicalAsciiAlpha(value.front())) {
+    return false;
+  }
+  const auto scheme = value.substr(1, colon - 1);
+  return std::all_of(scheme.begin(), scheme.end(), [](char character) {
+    return physicalAsciiAlpha(character) || physicalAsciiDigit(character) ||
+           character == '+' || character == '-' || character == '.';
+  });
+}
+
 inline std::optional<XpodQleverBoundedFilterTerm> physicalIriTermFromToken(
     std::string_view token) {
   token = trimPhysicalFilterToken(token);
@@ -123,7 +136,9 @@ inline std::optional<XpodQleverBoundedFilterTerm> physicalIriTermFromToken(
     return std::nullopt;
   }
   const std::string_view value = token.substr(1, token.size() - 2);
-  if (!physicalIriRefValueIsValid(value)) {
+  // The descriptor is the original SPARQL source. For relative IRIs, use the
+  // parsed expression, which already resolved the prologue's BASE.
+  if (!physicalIriRefValueIsValid(value) || !physicalIriRefIsAbsolute(value)) {
     return std::nullopt;
   }
   XpodQleverBoundedFilterTerm term;
@@ -169,6 +184,9 @@ inline std::optional<XpodQleverBoundedFilterTerm> physicalLiteralTermFromToken(
     term.language = std::string(*language);
   } else if (auto datatype_iri = physicalDatatypeIriFromSuffix(suffix);
              datatype_iri.has_value()) {
+    if (!physicalIriRefIsAbsolute(*datatype_iri)) {
+      return std::nullopt;
+    }
     term.datatype_iri = std::string(*datatype_iri);
   } else if (!suffix.empty()) {
     return std::nullopt;
@@ -765,6 +783,9 @@ inline IdTable physicalMembershipFilterIdTable(
   for (size_t input_row = 0; input_row < input.numRows(); ++input_row) {
     const Id actual = input(input_row, filter.column);
     const uint64_t actual_bits = actual.getBits();
+    if (actual_bits == Id::makeUndefined().getBits()) {
+      continue;
+    }
     bool matches = false;
     std::optional<bool> has_untagged_literal;
     for (size_t term_index = 0; term_index < term_id_bits.size(); ++term_index) {
@@ -779,6 +800,16 @@ inline IdTable physicalMembershipFilterIdTable(
         matches = true;
         break;
       }
+#if XPOD_QLEVER_PHYSICAL_FILTER_HAS_VALUE_ID_DATATYPE
+      if (expected.kind == XPOD_RDF_TERM_IRI && local_vocab != nullptr &&
+          actual.getDatatype() == Datatype::LocalVocabIndex) {
+        const auto& word = local_vocab->getWord(actual.getLocalVocabIndex());
+        if (word.isIri() && std::string(word.getIriContent()) == expected_value) {
+          matches = true;
+          break;
+        }
+      }
+#endif
       if (expected.kind != XPOD_RDF_TERM_LITERAL || expected.language.size != 0) {
         continue;
       }

@@ -228,7 +228,7 @@ describe('native QLever adapter facade', () => {
 
 #include "xpod_rdf_physical_backend.h"
 
-enum class Datatype { VocabIndex, BlankNodeIndex, LocalVocabIndex, EncodedVal, Int };
+enum class Datatype { Undefined, VocabIndex, BlankNodeIndex, LocalVocabIndex, EncodedVal, Int };
 
 class Id {
  public:
@@ -258,18 +258,15 @@ inline bool operator<(const Id& left, const Id& right) {
 
 inline bool toBoolNotUndef(bool value) { return value; }
 
+class LocalVocabEntry;
+
 namespace valueIdComparators {
 enum class ComparisonForIncompatibleTypes { CompareByType };
 enum class Comparison { LT, GT };
 using ComparisonResult = bool;
 
 template <ComparisonForIncompatibleTypes>
-bool compareIds(const Id& left, const Id& right, Comparison comparison) {
-  if (comparison == Comparison::LT) {
-    return left.getBits() < right.getBits();
-  }
-  return left.getBits() > right.getBits();
-}
+bool compareIds(const Id& left, const Id& right, Comparison comparison);
 }
 
 struct NormalizedStringView {
@@ -330,6 +327,7 @@ class LiteralOrIri {
         asNormalizedStringViewUnsafe(value), std::move(descriptor))};
   }
   bool isLiteral() const { return !is_iri_; }
+  std::string_view getIri() const { return value_; }
   std::string_view getLiteralContent() const { return value_; }
   bool hasDatatype() const { return !datatype_.empty(); }
   std::string_view getDatatype() const { return datatype_; }
@@ -397,7 +395,30 @@ class LocalVocabEntry {
   ad_utility::triple_component::LiteralOrIri value_;
 };
 
+namespace valueIdComparators {
+template <ComparisonForIncompatibleTypes>
+bool compareIds(const Id& left, const Id& right, Comparison comparison) {
+  if (left.getDatatype() == Datatype::LocalVocabIndex &&
+      right.getDatatype() == Datatype::LocalVocabIndex) {
+    const auto& leftTerm = reinterpret_cast<const LocalVocabEntry*>(
+        left.getBits())->asLiteralOrIri();
+    const auto& rightTerm = reinterpret_cast<const LocalVocabEntry*>(
+        right.getBits())->asLiteralOrIri();
+    if (leftTerm.isLiteral() != rightTerm.isLiteral()) {
+      return comparison == Comparison::LT ? leftTerm.isLiteral()
+                                         : rightTerm.isLiteral();
+    }
+  }
+  return comparison == Comparison::LT ? left.getBits() < right.getBits()
+                                     : left.getBits() > right.getBits();
+}
+}
+
 namespace ql::exportIds {
+inline std::optional<std::string> blankNodeIriToString(std::string_view) {
+  return std::nullopt;
+}
+
 inline ad_utility::triple_component::LiteralOrIri getLiteralOrIriFromVocabIndex(
     int, const Id&, const LocalVocab&) {
   return ad_utility::triple_component::LiteralOrIri::literalWithoutQuotes("unused");
@@ -439,7 +460,9 @@ class XpodQleverPhysicalIndex {
       size_t count) const {
     XpodQleverResolveTermsResult result{XPOD_RDF_STATUS_OK, {}, {}};
     for (size_t index = 0; index < count; ++index) {
-      if (keys[index] == 42) {
+      if (keys[index] == 43) {
+        result.terms.push_back({XPOD_RDF_TERM_IRI, {"urn:z", 5}, {}, {}});
+      } else if (keys[index] == 42) {
         static const std::string lexical = std::string("line") +
             static_cast<char>(92) + "nend";
         result.terms.push_back({
@@ -469,6 +492,10 @@ class XpodQleverPhysicalIndex {
     }
     if (bits == 1042) {
       out = 42;
+      return XPOD_RDF_STATUS_OK;
+    }
+    if (bits == 1043) {
+      out = 43;
       return XPOD_RDF_STATUS_OK;
     }
     return XPOD_RDF_STATUS_UNSUPPORTED;
@@ -539,6 +566,15 @@ int main() {
   const auto literal = xpod::qlever::physicalValueIdEntry(
       Id::fromBits(1042), &physical, context);
   if (!literal || literal->asLiteralOrIri().getLiteralContent() != lexical) return 5;
+
+  compare = *xpod::qlever::comparePhysicalValueIds(
+      Id::fromBits(1043), Id::fromBits(1042), &physical, qleverIndex,
+      localVocab, context);
+  if (compare >= 0) return 6;
+  compare = *xpod::qlever::comparePhysicalValueIds(
+      Id::fromBits(1042), Id::fromBits(1043), &physical, qleverIndex,
+      localVocab, context);
+  if (compare <= 0) return 7;
 
   return 0;
 }

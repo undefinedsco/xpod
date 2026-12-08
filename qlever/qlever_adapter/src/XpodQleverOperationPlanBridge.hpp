@@ -1715,7 +1715,7 @@ inline std::optional<BridgeQueryPlan> planQleverExecutionTree(
 }
 
 inline std::optional<BridgeQueryPlan> planNativeQleverResultTree(
-    const QueryExecutionTree& tree) {
+    const QueryExecutionTree& tree, bool has_public_select_projection) {
   if (tree.isEmpty()) {
     return std::nullopt;
   }
@@ -1724,17 +1724,42 @@ inline std::optional<BridgeQueryPlan> planNativeQleverResultTree(
     return std::nullopt;
   }
   auto output_variables = visibleOutputVariablesFromOperation(*operation);
-  if (!output_variables.has_value()) {
+  if (!output_variables.has_value() && !has_public_select_projection) {
     return std::nullopt;
   }
   BridgeQueryPlan plan;
   plan.descriptor = operation->getDescriptor();
   plan.result_width = operation->getResultWidth();
-  plan.output_variables = std::move(*output_variables);
+  if (output_variables.has_value()) {
+    plan.output_variables = std::move(*output_variables);
+  }
   plan.sorted_by = operation->getResultSortedOn();
   plan.root.kind = BridgeOperationKind::NativeQleverTree;
   plan.root.native_result_only = true;
   return plan;
+}
+
+// A native operation may retain internal columns or bind more than one
+// visible variable to a single column. Use its actual variable-to-column map
+// when projecting a SELECT from the native result.
+inline BridgeResultModifier makeNativePublicSelectProjection(
+    const Operation& operation,
+    const std::vector<std::string>& selected) {
+  BridgeResultModifier modifier;
+  modifier.kind = BridgeResultModifierKind::Project;
+  modifier.columns.reserve(selected.size());
+  const auto& variables = operation.getExternallyVisibleVariableColumns();
+  for (const std::string& name : selected) {
+    const auto variable = std::find_if(
+        variables.begin(), variables.end(), [&name](const auto& entry) {
+          return bridgeVariableName(entry.first) == name;
+        });
+    modifier.columns.push_back(
+        variable == variables.end()
+            ? static_cast<ColumnIndex>(BRIDGE_NO_COLUMN)
+            : variable->second.columnIndex_);
+  }
+  return modifier;
 }
 
 inline std::optional<BridgeResultModifier> makePublicSelectProjection(

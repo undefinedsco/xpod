@@ -3867,14 +3867,19 @@ export class PostgresRdfEngine implements RdfEngineLike {
     if ((query.orderBy ?? []).some((entry) => !visibleVariables.includes(entry.variable))) {
       return undefined;
     }
+    const orderBy = query.orderBy ?? [];
+    const orderInBindings = orderBy.some((entry) => entry.rdfTermOrder);
+    const paginate = query.limit !== undefined || query.offset !== undefined;
     const joinOptions = {
       template,
-      project,
-      distinct: query.distinct,
-      orderBy: query.orderBy,
-      limit: query.limit,
-      offset: query.offset,
-      countMatchedRows: query.limit !== undefined || query.offset !== undefined,
+      project: orderInBindings
+        ? uniqueStrings([...project, ...orderBy.map((entry) => entry.variable)])
+        : project,
+      distinct: !orderInBindings && query.distinct,
+      orderBy: orderInBindings ? undefined : query.orderBy,
+      limit: orderInBindings ? undefined : query.limit,
+      offset: orderInBindings ? undefined : query.offset,
+      countMatchedRows: !orderInBindings && paginate,
       values: compiledValues ?? [],
     };
     const compiled = await this.compileJoinSql(compiledPatterns, joinOptions);
@@ -3891,14 +3896,20 @@ export class PostgresRdfEngine implements RdfEngineLike {
     const matchedRows = compiled.countSql
       ? await this.scalarCount(compiled.countSql, compiled.countParams)
       : rows.length;
-    const bindings = await this.joinRowsToBindings(rows, compiled.variableAliases);
+    let bindings = await this.joinRowsToBindings(rows, compiled.variableAliases);
+    if (orderInBindings) {
+      bindings = orderBindingsForQuery(bindings, orderBy).map((binding) => projectBinding(binding, project));
+      if (query.distinct) bindings = distinctBindings(bindings);
+      if (paginate) bindings = paginateBindings(bindings, query);
+    }
     const plan = [
       ...storagePlanMarkers(compiled.queryPlan),
       ...this.pgAccelerationActiveMarkersForQuery(query),
       ...rdfSubjectStarJoinPlanMarker('PostgresRdf3xSubjectStarJoin', compiledPatterns),
       `PostgresRdf3xJoin(${compiledPatterns.map((entry) => describePatternSource(entry)).join('|')})`,
-      ...(query.distinct ? [`PostgresRdf3xJoinDistinct(${project.map((variableName) => `?${variableName}`).join(',')})`] : []),
-      ...(query.limit !== undefined || query.offset !== undefined ? ['PostgresRdf3xJoinLimit'] : []),
+      ...(orderInBindings ? ['Sort'] : []),
+      ...(query.distinct ? [orderInBindings ? 'Distinct' : `PostgresRdf3xJoinDistinct(${project.map((variableName) => `?${variableName}`).join(',')})`] : []),
+      ...(paginate ? [orderInBindings ? 'Limit' : 'PostgresRdf3xJoinLimit'] : []),
     ];
     return {
       bindings,
@@ -4319,11 +4330,7 @@ export class PostgresRdfEngine implements RdfEngineLike {
     }
 
     if (query.offset !== undefined || query.limit !== undefined) {
-      const startOffset = Math.max(0, query.offset ?? 0);
-      const endOffset = query.limit === undefined
-        ? undefined
-        : startOffset + Math.max(0, query.limit);
-      projected = projected.slice(startOffset, endOffset);
+      projected = paginateBindings(projected, query);
       metrics.plan.push('PostgresFactsLimit');
     }
 
@@ -6593,8 +6600,12 @@ export class PostgresRdfEngine implements RdfEngineLike {
     const builder = new PgSqlBuilder(compiled.params);
     const havingClause = this.buildAggregateHavingClause(query.having ?? [], aggregateColumns, builder);
     sql += havingClause.sql;
-    sql += this.buildAggregateOrderClause(query.orderBy ?? [], compiled.variableAliases, aggregateColumns);
-    const pagination = this.buildPagination(query, builder);
+    const orderBy = query.orderBy ?? [];
+    const orderInBindings = orderBy.some((entry) => entry.rdfTermOrder && !aggregateAliases.has(entry.variable));
+    if (!orderInBindings) {
+      sql += this.buildAggregateOrderClause(orderBy, compiled.variableAliases, aggregateColumns);
+    }
+    const pagination = this.buildPagination(orderInBindings ? undefined : query, builder);
     sql += pagination.sql;
     const params = builder.snapshot();
     const rows = await this.requireExecutor().query<Record<string, number>>(sql, params);
@@ -6609,7 +6620,13 @@ export class PostgresRdfEngine implements RdfEngineLike {
           builder.snapshot().slice(0, builder.snapshot().length - pagination.paramCount),
         )
       : rows.length;
-    const bindings = await this.joinRowsToBindings(rows, new Map(groupColumns.map((group) => [group.variableName, group.alias])), aggregateAliases, aggregateTypes);
+    let bindings = await this.joinRowsToBindings(rows, new Map(groupColumns.map((group) => [group.variableName, group.alias])), aggregateAliases, aggregateTypes);
+    if (orderInBindings) {
+      bindings = orderBindingsForQuery(bindings, orderBy);
+      if (query.offset !== undefined || query.limit !== undefined) {
+        bindings = paginateBindings(bindings, query);
+      }
+    }
     const firstCount = !groupColumns.length && aggregates[0] ? Number(bindings[0]?.[aggregates[0].as]?.value ?? 0) : undefined;
     const aggregateMarker = this.postgresRdf3xAggregateMarker(aggregates, groupColumns.length > 0);
     const plan = [
@@ -6618,8 +6635,9 @@ export class PostgresRdfEngine implements RdfEngineLike {
       aggregateMarker,
       aggregatePlan(aggregates, groupColumns.length > 0),
       ...(havingClause.sql ? [`PostgresRdf3xAggregateHaving(${(query.having ?? []).map(describeFilter).join(',')})`] : []),
-      ...((query.orderBy ?? []).length > 0 ? [`PostgresRdf3xAggregateOrder(${describeQueryOrder(query.orderBy ?? [])})`] : []),
+      ...(orderBy.length > 0 ? [orderInBindings ? 'Sort' : `PostgresRdf3xAggregateOrder(${describeQueryOrder(orderBy)})`] : []),
       ...(pagination.sql ? ['PostgresRdf3xAggregateLimit'] : []),
+      ...(orderInBindings && (query.offset !== undefined || query.limit !== undefined) ? ['Limit'] : []),
     ];
     return {
       bindings,
@@ -10662,7 +10680,9 @@ function projectBinding(binding: RdfBindingRow, select: string[]): RdfBindingRow
 
 function compareBindings(left: RdfBindingRow, right: RdfBindingRow, orderBy: NonNullable<RdfQuery['orderBy']>, rdfTermOrder: boolean): number {
   for (const order of orderBy) {
-    const comparison = compareSparqlOrderTerms(left[order.variable], right[order.variable], rdfTermOrder);
+    const comparison = compareSparqlOrderTerms(
+      left[order.variable], right[order.variable], rdfTermOrder || order.rdfTermOrder === true,
+    );
     if (comparison !== 0) {
       return order.direction === 'desc' ? -comparison : comparison;
     }
@@ -10671,17 +10691,14 @@ function compareBindings(left: RdfBindingRow, right: RdfBindingRow, orderBy: Non
 }
 
 function orderBindingsForQuery(bindings: RdfBindingRow[], orderBy: NonNullable<RdfQuery['orderBy']>): RdfBindingRow[] {
-  return [...bindings].sort((left, right) => {
-    for (const order of orderBy) {
-      const comparison = compareSparqlOrderTerms(left[order.variable], right[order.variable]);
-      if (comparison !== 0) {
-        return order.direction === 'desc' ? -comparison : comparison;
-      }
-    }
-    return 0;
-  });
+  return [...bindings].sort((left, right) => compareBindings(left, right, orderBy, false));
 }
 
+function paginateBindings(bindings: RdfBindingRow[], query: Pick<RdfQuery, 'offset' | 'limit'>): RdfBindingRow[] {
+  const offset = Math.max(0, query.offset ?? 0);
+  const end = query.limit === undefined ? undefined : offset + Math.max(0, query.limit);
+  return bindings.slice(offset, end);
+}
 function bindingKey(binding: RdfBindingRow, variables?: string[]): string {
   return [...(variables ?? Object.keys(binding))]
     .sort()

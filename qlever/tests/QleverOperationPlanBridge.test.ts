@@ -512,6 +512,28 @@ int main() {
   auto all_unbound = xpod::qlever::makePublicSelectProjection({}, {"missing"});
   if (!all_unbound || all_unbound->columns != std::vector<ColumnIndex>{
           xpod::qlever::BRIDGE_NO_COLUMN}) return 416;
+  class SparseOperation final : public Operation {
+   public:
+    std::string getDescriptor() const override { return "sparse native result"; }
+    size_t getResultWidth() const override { return 4; }
+    const VariableToColumnMap& getExternallyVisibleVariableColumns() const override {
+      return columns_;
+    }
+   protected:
+    std::vector<ColumnIndex> resultSortedOn() const override { return {}; }
+   private:
+    VariableToColumnMap columns_{
+        {Variable{"?g"}, {3}}, {Variable{"?o"}, {1}}, {Variable{"?alias"}, {1}}};
+  };
+  auto sparse = std::make_shared<SparseOperation>();
+  QueryExecutionTree sparse_tree(sparse);
+  auto native_plan = xpod::qlever::planNativeQleverResultTree(sparse_tree, true);
+  if (!native_plan || native_plan->result_width != 4) return 417;
+  if (xpod::qlever::planNativeQleverResultTree(sparse_tree, false)) return 418;
+  auto native_projection = xpod::qlever::makeNativePublicSelectProjection(
+      *sparse, {"g", "missing", "alias", "o"});
+  if (native_projection.columns != std::vector<ColumnIndex>{
+          3, xpod::qlever::BRIDGE_NO_COLUMN, 1, 1}) return 419;
   planner.setReturnEmpty(true);
   if (xpod::qlever::planQleverParsedQueryWithPlanner(planner, parsed).has_value()) return 23;
   auto left = std::make_shared<QueryExecutionTree>(std::make_shared<IndexScan>());

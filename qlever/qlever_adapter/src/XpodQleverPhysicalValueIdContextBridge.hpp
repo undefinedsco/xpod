@@ -272,6 +272,24 @@ inline valueIdComparators::ComparisonResult compareRelationalValues(
 inline int32_t compareRelationalValueOrder(
     const RelationalValue& left,
     const RelationalValue& right) {
+  // SPARQL orders unbound values, blank nodes, IRIs, then literals.
+  // Resolved IRIs and literals are both stored as LocalVocabEntry.
+  const auto term_order = [](const RelationalValue& value) {
+    if (const auto* id = std::get_if<Id>(&value)) {
+      if (id->getDatatype() == Datatype::Undefined) {
+        return 0;
+      }
+      return id->getDatatype() == Datatype::BlankNodeIndex ? 1 : 3;
+    }
+    const auto& term = std::get<LocalVocabEntry>(value).asLiteralOrIri();
+    if (term.isLiteral()) {
+      return 3;
+    }
+    return ql::exportIds::blankNodeIriToString(term.getIri()) ? 1 : 2;
+  };
+  if (const int order = term_order(left) - term_order(right); order != 0) {
+    return order;
+  }
   if (toBoolNotUndef(compareRelationalValues<
                     valueIdComparators::ComparisonForIncompatibleTypes::
                         CompareByType>(
@@ -294,11 +312,11 @@ inline std::optional<int32_t> comparePhysicalValueIds(
     const Index& qlever_index,
     const LocalVocab& local_vocab,
     const LocalVocabContext& context) {
-  auto left_physical = relationalValueFromPhysicalId(left, index, context);
-  auto right_physical = relationalValueFromPhysicalId(right, index, context);
-  if (!left_physical.has_value() && !right_physical.has_value()) {
+  if (index == nullptr) {
     return std::nullopt;
   }
+  auto left_physical = relationalValueFromPhysicalId(left, index, context);
+  auto right_physical = relationalValueFromPhysicalId(right, index, context);
   auto left_value = left_physical.has_value()
       ? std::move(left_physical)
       : relationalValueFromQleverId(left, qlever_index, local_vocab, context);

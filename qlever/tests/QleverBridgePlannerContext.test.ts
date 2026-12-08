@@ -65,6 +65,7 @@ describe('QLever bridge planner context', () => {
 class QueryExecutionContext {
  public:
   bool ready = true;
+  bool sparseResult = false;
 };
 `, 'utf8');
       await writeFile(path.join(qleverSource, 'src/engine/QueryExecutionTree.h'), `
@@ -192,6 +193,18 @@ class IndexScan final : public Operation {
 #include "engine/QueryExecutionTree.h"
 #include "parser/ParsedQuery.h"
 #include "util/CancellationHandle.h"
+class SparseResultOperation final : public Operation {
+ public:
+  std::string getDescriptor() const override { return "sparse native result"; }
+  size_t getResultWidth() const override { return 2; }
+  const VariableToColumnMap& getExternallyVisibleVariableColumns() const override {
+    return columns_;
+  }
+ protected:
+  std::vector<ColumnIndex> resultSortedOn() const override { return {}; }
+ private:
+  VariableToColumnMap columns_{{Variable{"?o"}, {1}}, {Variable{"?s"}, {1}}};
+};
 class QueryPlanner {
  public:
   QueryPlanner(QueryExecutionContext* qec, ad_utility::SharedCancellationHandle)
@@ -199,6 +212,9 @@ class QueryPlanner {
   QueryExecutionTree createExecutionTree(ParsedQuery&, bool = false) {
     if (qec_ == nullptr || !qec_->ready) {
       return QueryExecutionTree();
+    }
+    if (qec_->sparseResult) {
+      return QueryExecutionTree(std::make_shared<SparseResultOperation>());
     }
     return QueryExecutionTree(std::make_shared<IndexScan>());
   }
@@ -426,6 +442,17 @@ int main() {
   if (body.find("\\"s\\":{\\"type\\":\\"uri\\",\\"value\\":\\"urn:s2\\"}") == std::string_view::npos) return 9;
   if (body.find("\\"o\\":{\\"type\\":\\"uri\\",\\"value\\":\\"urn:s2\\"}") != std::string_view::npos) return 10;
   if (body.find("\\"p\\":") != std::string_view::npos) return 8;
+
+  qec.sparseResult = true;
+  status = xpod::qlever::executeNativeQleverQueryWithPlannerContext(
+      backend, {&qec}, request, result, result_storage, profile_storage, error_storage);
+  if (status != XPOD_RDF_STATUS_OK) return 12;
+  body = {result.result_json.data, result.result_json.size};
+  if (body.find("\\"head\\":{\\"vars\\":[\\"o\\",\\"s\\",\\"missing\\"]}") == std::string_view::npos) return 13;
+  if (body.find("\\"o\\":{\\"type\\":\\"uri\\",\\"value\\":\\"urn:s\\"}") == std::string_view::npos) return 14;
+  if (body.find("\\"s\\":{\\"type\\":\\"uri\\",\\"value\\":\\"urn:s2\\"}") == std::string_view::npos) return 15;
+  if (body.find("urn:o") != std::string_view::npos ||
+      body.find("\\"missing\\":") != std::string_view::npos) return 16;
 
   const std::string_view compatibility_query = "SELECT * WHERE { ?s ?p ?o }";
   request.sparql = {compatibility_query.data(), compatibility_query.size()};
