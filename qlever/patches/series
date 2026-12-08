@@ -72,3 +72,4 @@ qlever-exists-inherit-active-graph.patch
 qlever-distinguish-integer-datatypes.patch
 qlever-zero-length-default-path-constant.patch
 qlever-isnumeric-rdf-literals.patch
+qlever-bind-physical-integer.patch
