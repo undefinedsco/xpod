@@ -4,6 +4,7 @@ metadata:
   name: xpod-rc-postgres-bootstrap
   labels:
     app: xpod-rc-rdf-postgres
+    app.kubernetes.io/component: postgres-bootstrap
 spec:
   backoffLimit: 0
   ttlSecondsAfterFinished: 3600
