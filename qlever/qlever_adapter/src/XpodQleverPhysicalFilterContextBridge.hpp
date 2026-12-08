@@ -250,6 +250,11 @@ inline std::optional<XpodQleverBoundedFilterTerm> physicalTermFromToken(
     return iri;
   }
   if (auto literal = physicalLiteralTermFromToken(token); literal.has_value()) {
+    // The descriptor retains escape sequences. Use the parsed expression to
+    // evaluate these literals instead of comparing the serialized text.
+    if (literal->value.find('\\') != std::string::npos) {
+      return std::nullopt;
+    }
     return literal;
   }
   return physicalInlineTypedLiteralTermFromToken(token);
@@ -673,7 +678,12 @@ inline std::string_view physicalFilterBytesView(
                                : std::string_view{bytes.data, bytes.size};
 }
 
-inline bool physicalNumericFilterValueFromId(
+inline bool physicalFilterIsStringDatatype(std::string_view datatype) noexcept {
+  return datatype.empty() ||
+         datatype == "http://www.w3.org/2001/XMLSchema#string";
+}
+
+inline bool physicalUntaggedLiteralFromId(
     const XpodQleverPhysicalIndex& physical_index,
     const LocalVocab* local_vocab,
     const Id& id,
@@ -708,11 +718,11 @@ inline bool physicalNumericFilterValueFromId(
       return false;
     }
     const auto& word = local_vocab->getWord(id.getLocalVocabIndex());
-    if (!word.isLiteral() || !word.hasDatatype()) {
+    if (!word.isLiteral() || word.hasLanguageTag()) {
       return false;
     }
     out_value = std::string(word.getLiteralContent());
-    out_datatype = std::string(word.getDatatype());
+    out_datatype = word.hasDatatype() ? std::string(word.getDatatype()) : "";
   } else {
     xpod_rdf_term_key key = 0;
     if (physical_index.decodeQleverId(id.getBits(), key) !=
@@ -726,15 +736,13 @@ inline bool physicalNumericFilterValueFromId(
       return false;
     }
     const xpod_rdf_term& term = resolved.terms[0];
-    if (term.kind != XPOD_RDF_TERM_LITERAL) {
+    if (term.kind != XPOD_RDF_TERM_LITERAL || term.language.size != 0) {
       return false;
     }
     out_value = std::string(physicalFilterBytesView(term.value));
     out_datatype = std::string(physicalFilterBytesView(term.datatype_iri));
   }
-  return numeric_literal::compare(
-             out_value, out_datatype, out_value, out_datatype)
-      .applicable;
+  return true;
 }
 
 template <typename TableT>
@@ -758,6 +766,7 @@ inline IdTable physicalMembershipFilterIdTable(
     const Id actual = input(input_row, filter.column);
     const uint64_t actual_bits = actual.getBits();
     bool matches = false;
+    std::optional<bool> has_untagged_literal;
     for (size_t term_index = 0; term_index < term_id_bits.size(); ++term_index) {
       const auto& expected = filter.terms[term_index].term;
       const std::string_view expected_value =
@@ -770,9 +779,21 @@ inline IdTable physicalMembershipFilterIdTable(
         matches = true;
         break;
       }
-      if (!physicalNumericFilterValueFromId(
-              physical_index, local_vocab, actual, actual_value, actual_datatype)) {
+      if (expected.kind != XPOD_RDF_TERM_LITERAL || expected.language.size != 0) {
         continue;
+      }
+      if (!has_untagged_literal.has_value()) {
+        has_untagged_literal = physicalUntaggedLiteralFromId(
+            physical_index, local_vocab, actual, actual_value, actual_datatype);
+      }
+      if (!*has_untagged_literal) {
+        continue;
+      }
+      if (physicalFilterIsStringDatatype(actual_datatype) &&
+          physicalFilterIsStringDatatype(expected_datatype) &&
+          actual_value == expected_value) {
+        matches = true;
+        break;
       }
       const numeric_literal::CompareResult numeric_compare =
           numeric_literal::compare(
