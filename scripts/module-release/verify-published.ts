@@ -98,11 +98,17 @@ export function provenanceCommit(statement: any): string | undefined {
   return (statement?.predicate?.buildDefinition?.resolvedDependencies ?? []).find((row: any) => row?.digest?.gitCommit)?.digest?.gitCommit;
 }
 
+/** True when the published manifest depends on a tarball it carries itself. */
+export function embedsWorkspacePackages(manifest: { dependencies?: Record<string, unknown> }): boolean {
+  return Object.values(manifest.dependencies ?? {}).some(value => typeof value === 'string' && value.startsWith('file:'));
+}
+
 export async function verifyPublished(tarballs: string[], out: string, expected: Expected,
   commits: Record<string, string> = {}): Promise<string[]> {
   const failures: string[] = [];
   mkdirSync(out, { recursive: true });
   const installs: string[] = [];
+  let verified = 0;
   for (const tarball of tarballs) {
     const { name, version } = packageIdentity(tarball);
     const local = readFileSync(tarball);
@@ -122,9 +128,13 @@ export async function verifyPublished(tarballs: string[], out: string, expected:
     const statement = JSON.parse(Buffer.from(provenance.bundle.dsseEnvelope.payload, 'base64').toString('utf8'));
     for (const problem of provenanceProblems(statement, name, createHash('sha512').update(local).digest('hex'), expected)) failures.push(`${name}@${version}: ${problem}`);
     commits[path.basename(tarball)] = provenanceCommit(statement) ?? '';
-    installs.push(`${name}@${version}`);
+    verified += 1;
+    // A module that embeds same-source workspace packages (CSS: file:./vendor/*.tgz) is installed
+    // by the CLI inside its own directory; npm cannot resolve those specifiers from a consumer
+    // project. Its install from the registry is the *-registry-install job's to prove.
+    if (!embedsWorkspacePackages(metadata)) installs.push(`${name}@${version}`);
   }
-  if (installs.length === tarballs.length) {
+  if (verified === tarballs.length && installs.length) {
     // Cryptographic check of registry signatures and attestations, on a clean install of exactly these versions.
     const project = mkdtempSync(path.join(tmpdir(), 'xpod-audit-signatures-'));
     try {

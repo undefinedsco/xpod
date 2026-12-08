@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parse } from 'yaml';
-import { provenanceCommit, provenanceProblems, registryTarball, waitForRegistry } from '../../scripts/module-release/verify-published';
+import { embedsWorkspacePackages, provenanceCommit, provenanceProblems, registryTarball, waitForRegistry } from '../../scripts/module-release/verify-published';
 import { publishNextPackage } from '../../scripts/module-release/publish-next';
 
 const root = path.resolve(import.meta.dir, '../..');
@@ -39,6 +39,13 @@ describe('module release provenance read-back', () => {
     expect(problems({ commit: 'c'.repeat(40) })).toEqual([`provenance commit is ${'c'.repeat(40)}`]);
     expect(problems({ run: '999' })).toEqual(['provenance run is https://github.com/undefinedsco/xpod/actions/runs/999/attempts/1']);
     expect(problems({ digest: 'd'.repeat(128) })).toEqual(['provenance subject does not match the package digest']);
+  });
+
+  it('leaves a module carrying its own workspace tarballs to the CLI registry install', () => {
+    expect(embedsWorkspacePackages({ dependencies: { '@undefineds.co/xpod-afs': 'file:./vendor/xpod-afs.tgz', '@undefineds.co/drizzle-solid': '0.3.26' } })).toBe(true);
+    expect(embedsWorkspacePackages({ dependencies: { '@undefineds.co/xpod-client': '0.1.0-preview.6' } })).toBe(false);
+    expect(embedsWorkspacePackages({})).toBe(false);
+    expect(workflow.jobs['css-registry-install'].needs).toContain('verify');
   });
 
   it('keeps the original commit and run of a version this run found already published', () => {
