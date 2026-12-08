@@ -1,5 +1,4 @@
 import { XpodTestStack } from '../tests/helpers/XpodTestStack';
-import { createFakeQleverRuntimeCommand, nativeQleverRuntimeEnv } from '../tests/helpers/qleverRuntime';
 import { spawn } from 'child_process';
 import path from 'node:path';
 
@@ -45,29 +44,21 @@ async function main() {
   }
 
   const stack = new XpodTestStack();
-  const qleverRuntimeFixture = createFakeQleverRuntimeCommand();
   let exitCode = 1;
 
   try {
     console.log('Starting xpod stack...');
-    const liteRuntimeEnv = {
-      ...TEST_GATEWAY_ENV,
-      XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: qleverRuntimeFixture.command,
-    };
     // Suites that verify authentication create their own strict stack. Keep
     // the shared fixture's established open-mode contract for other suites.
-    await stack.start('local', { env: liteRuntimeEnv, transport: 'port' });
+    await stack.start('local', { env: TEST_GATEWAY_ENV, transport: 'port' });
     console.log(`Stack ready on ${stack.baseUrl}${stack.socketPath ? ` via ${stack.socketPath}` : ''}`);
 
     const sharedEnv = {
       ...process.env,
-      ...liteRuntimeEnv,
+      ...TEST_GATEWAY_ENV,
       CSS_BASE_URL: stack.baseUrl,
       XPOD_GATEWAY_SOCKET_PATH: stack.socketPath ?? '',
       XPOD_RUN_INTEGRATION_TESTS: 'true',
-      // The native-fresh suite must run on a real runtime in this gate: an
-      // explicit binding wins, otherwise Linux uses the current immutable image.
-      ...nativeQleverRuntimeEnv(),
       SOLID_ENV_FILE: path.resolve('.test-data', 'integration', 'lite.env'),
     };
 
@@ -85,7 +76,6 @@ async function main() {
     }
   } finally {
     await stack.stop();
-    qleverRuntimeFixture.cleanup();
   }
 
   process.exit(exitCode);

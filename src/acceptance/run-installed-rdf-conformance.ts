@@ -1,20 +1,15 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  runLocalQleverSemanticConformance,
-} from './QleverSemanticConformance';
-import { runPostgresPublicSemanticConformance } from './PublicCloudSemanticConformance';
+import { runLocalEmbeddedSemanticConformance, runPostgresPublicSemanticConformance } from './PublicCloudSemanticConformance';
 import type { SemanticConformanceReport } from './RdfSemanticConformance';
 import {
-  createLocalNativeSearchEngine,
-  runNativeSearchFusionAcceptance,
-  runPostgresPublicSearchFusionAcceptance,
+  runEmbeddedSparqlSearchFusionAcceptance,
+  runPostgresEmbeddedSearchFusionAcceptance,
   type NativeSearchConformanceReport,
 } from './QleverSearchConformance';
-import { resolveLocalQleverRuntimeCommand } from '../storage/rdf/LocalQleverNativeSparqlClient';
 
 interface InstalledConformanceReport {
   schemaVersion: 1;
@@ -48,19 +43,13 @@ export async function runInstalledRdfConformance(): Promise<InstalledConformance
   let semantic: SemanticConformanceReport;
   let search: NativeSearchConformanceReport;
   if (backend === 'sqlite') {
-    const runtimeCommand = resolveLocalQleverRuntimeCommand();
-    semantic = await runLocalQleverSemanticConformance({
+    semantic = await runLocalEmbeddedSemanticConformance({
       fixturePath,
-      runtimeCommand,
       artifactPath: path.join(tempRoot, 'sqlite-semantic.json'),
       tempRoot: path.join(tempRoot, 'semantic'),
       timeoutMs,
     });
-    const searchDatabase = path.join(tempRoot, 'search.sqlite');
-    rmSync(searchDatabase, { force: true });
-    search = await runNativeSearchFusionAcceptance(
-      createLocalNativeSearchEngine(runtimeCommand, searchDatabase),
-    );
+    search = await runEmbeddedSparqlSearchFusionAcceptance();
   } else {
     const connectionString = requiredEnv('XPOD_RDF_PG_DSN');
     semantic = await runPostgresPublicSemanticConformance({
@@ -69,7 +58,7 @@ export async function runInstalledRdfConformance(): Promise<InstalledConformance
       artifactPath: path.join(tempRoot, 'pg-public-semantic.json'),
       timeoutMs,
     });
-    search = await runPostgresPublicSearchFusionAcceptance(connectionString);
+    search = await runPostgresEmbeddedSearchFusionAcceptance(connectionString);
   }
 
   if (semantic.status !== 'ok' || semantic.skipped.length !== 0 || semantic.failed.length !== 0) {

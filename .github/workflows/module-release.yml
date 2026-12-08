@@ -255,25 +255,13 @@ jobs:
           name: module-release-api-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: reports/
 
-  # CSS is one package per platform (docs/module-publication-v2.md §10.2). Only
-  # darwin-arm64 has a native QLever producer today (scripts/module-product-targets.ts);
-  # the native runtime is built in this run and the package is built, checked and
-  # installed on the same runner.
-  css-native:
+  # Build the CSS package once, then install that archive on all supported hosts.
+  css-targets:
     if: ${{ inputs.module == 'css' }}
-    uses: ./.github/workflows/build-qlever-macos-runtime.yml
-    with:
-      target: darwin-arm64
-
-  css-build:
-    needs: [css-native, build]
-    if: ${{ !cancelled() && needs.css-native.result == 'success' && (inputs.mode == 'publish' || needs.build.result == 'success') }}
-    name: css-build (darwin-arm64)
-    runs-on: macos-15
-    timeout-minutes: 90
-    permissions:
-      contents: read
-      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
     steps:
       - name: Require staging
         run: test "$GITHUB_REF" = refs/heads/staging || { echo "::error::module releases build only from staging"; exit 1; }
@@ -284,24 +272,34 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
+      - id: targets
+        run: bun -e 'const {productTargets}=await import("./scripts/module-product-targets.ts");console.log("matrix="+JSON.stringify({include:productTargets("css").map(({target,runner})=>({target,runner}))}));' >> "$GITHUB_OUTPUT"
+
+  css-build:
+    needs: [css-targets, build]
+    if: ${{ !cancelled() && needs.css-targets.result == 'success' && (inputs.mode == 'publish' || needs.build.result == 'success') }}
+    name: css-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
-          node-version: 24.23.0
+          node-version: 24
       - name: Produce the CSS package
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CSS_NATIVE_ARTIFACT_ID: ${{ needs.css-native.outputs.artifact_id }}
-          CSS_NATIVE_ARTIFACT_DIGEST: ${{ needs.css-native.outputs.artifact_digest }}
-          CSS_NATIVE_SOURCE_SHA: ${{ needs.css-native.outputs.source_sha }}
-          CSS_NATIVE_RUN_ID: ${{ needs.css-native.outputs.run_id }}
-          CSS_NATIVE_RUN_ATTEMPT: ${{ needs.css-native.outputs.run_attempt }}
         run: |
           set -euo pipefail
           umask 077
           mkdir -p "$GITHUB_WORKSPACE/.test-data"
-          root="$GITHUB_WORKSPACE/.test-data/css-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-darwin-arm64"
+          root="$GITHUB_WORKSPACE/.test-data/css-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-linux-x64"
           echo "CSS_PRODUCT_ROOT=$root" >> "$GITHUB_ENV"
-          python3 scripts/css-module-producer.py --target darwin-arm64 --out "$root"
+          python3 scripts/css-module-producer.py --target linux-x64 --out "$root"
       - name: Stamp, check and convert to the install-time dependency form
         env:
           MODULE_RELEASE_MODE: ${{ inputs.mode }}
@@ -310,12 +308,62 @@ jobs:
           mkdir -p dist/module-release .test-data/css-release
           staged=".test-data/css-release/css-staged.tgz"
           stamp_args=(--directory packages/xpod-css)
+          # Check mode verifies a private package; publish mode makes the same package public.
           if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
             stamp_args+=(--publishable)
           fi
           bun scripts/module-release/stamp-repository.ts "$CSS_PRODUCT_ROOT/product.tgz" "$staged" "${stamp_args[@]}"
-          bun scripts/module-release/check-package.ts "$staged" --module css --target darwin-arm64 --out reports/package
-          bun scripts/module-release/dependency-form.ts "$staged" dist/module-release/css-darwin-arm64.tgz --directory packages/xpod-css
+          # Licence, native and size checks read the complete staged closure.
+          bun scripts/module-release/check-package.ts "$staged" --module css --target linux-x64 --out reports/package
+          # Replace the closure with exact dependencies, the pruned repository lock and its patches;
+          # the conversion fails unless a frozen install reproduces the checked closure.
+          bun scripts/module-release/dependency-form.ts "$staged" dist/module-release/css.tgz --directory packages/xpod-css
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-release-css-package-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-css-reports-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+      # The producer keeps each phase's own output in its evidence directory, and the
+      # job log only names the phase that failed; keep those build logs on failure.
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() && env.CSS_PRODUCT_ROOT != '' }}
+        with:
+          name: module-release-css-reports-producer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.CSS_PRODUCT_ROOT }}/evidence/*.raw.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  css-install:
+    needs: [css-targets, css-build, build]
+    if: ${{ !cancelled() && needs.css-build.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.css-targets.outputs.matrix) }}
+    name: css-install (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-release-css-package-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release
       - name: Download the same-source CLI and client for check mode
         if: ${{ inputs.mode == 'check' }}
         uses: actions/download-artifact@v4
@@ -329,37 +377,21 @@ jobs:
           set -euo pipefail
           mkdir -p dist/cli
           if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
+            # A release uses the CLI and client versions already on the registry.
             for role in cli client; do
               version="$(node -p "require('./packages/xpod-$role/package.json').version")"
               npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null || { echo "::error::@undefineds.co/xpod-$role@$version is not on the registry; release the CLI first"; exit 1; }
               mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
             done
           fi
-          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module css --package dist/module-release/css-darwin-arm64.tgz --runtimes bun,node --out reports/install
-      - uses: actions/upload-artifact@v4
-        with:
-          name: module-release-css-package-darwin-arm64-${{ github.sha }}-${{ github.run_id }}
-          path: dist/module-release/
-          if-no-files-found: error
-          overwrite: true
+          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module css --package dist/module-release/css.tgz --runtimes bun,node --out reports/install
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: module-release-css-reports-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: module-release-css-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: reports/
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
-        if: ${{ failure() && env.CSS_PRODUCT_ROOT != '' }}
-        with:
-          name: module-release-css-reports-producer-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.CSS_PRODUCT_ROOT }}/producer.receipt.json
-            ${{ env.CSS_PRODUCT_ROOT }}/evidence/
-          if-no-files-found: ignore
-          retention-days: 14
 
-  # AFS is one package per platform (docs/module-publication-v2.md §10.2). Its native
-  # helpers are built in this run, so no package depends on a retained artifact.
+
   afs-native:
     if: ${{ inputs.module == 'afs' }}
     uses: ./.github/workflows/agentfs-native-acceptance.yml
@@ -504,8 +536,8 @@ jobs:
 
 
   publish:
-    needs: [check, api-build, api-install, css-build, afs-build]
-    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || (needs.api-build.result == 'success' && needs.api-install.result == 'success') || needs.css-build.result == 'success' || needs.afs-build.result == 'success') }}
+    needs: [check, api-build, api-install, css-build, css-install, afs-build]
+    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || (needs.api-build.result == 'success' && needs.api-install.result == 'success') || (needs.css-build.result == 'success' && needs.css-install.result == 'success') || needs.afs-build.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # id-token signs the npm provenance statement; only this job holds it and the token.
@@ -609,10 +641,13 @@ jobs:
           bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package dist/registry/api.tgz --runtimes bun,node --out reports/registry-install
 
   css-registry-install:
-    needs: verify
+    needs: [css-targets, verify]
     if: ${{ !cancelled() && inputs.module == 'css' && needs.verify.result == 'success' }}
-    name: css-registry-install (darwin-arm64)
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.css-targets.outputs.matrix) }}
+    name: css-registry-install (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -639,7 +674,7 @@ jobs:
             npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null
             mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
           done
-          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module css --package dist/registry/css-darwin-arm64.tgz --runtimes bun,node --out reports/registry-install
+          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module css --package dist/registry/css.tgz --runtimes bun,node --out reports/registry-install
 
   afs-registry-install:
     needs: verify

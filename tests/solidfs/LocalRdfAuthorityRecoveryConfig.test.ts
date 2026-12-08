@@ -4,6 +4,27 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 describe('Local RDF authority recovery Components configuration', () => {
+  it('uses the same embedded RDF-3X engine in every SQLite profile', async () => {
+    for (const configPath of ['config/local.json', 'config/bun.json', 'config/xpod.json']) {
+      const config = await readConfig(configPath);
+      expect(config.import, configPath).toContain('./local.rdf.json');
+      expect(findById(config, 'urn:undefineds:xpod:DefaultSparqlEngine')).toBeUndefined();
+    }
+
+    const sqlite = await readConfig('config/local.rdf.json');
+    expect(byId(sqlite, 'urn:undefineds:xpod:DefaultSparqlEngine')).toMatchObject({
+      '@type': 'EmbeddedRdfSparqlEngine',
+      rdfEngine: { '@id': 'urn:undefineds:xpod:SolidRdfEngine' },
+    });
+    const engine = byId(sqlite, 'urn:undefineds:xpod:SolidRdfEngine');
+    expect(engine).toMatchObject({
+      '@type': 'SolidRdfEngine',
+      textIndex: { '@id': 'urn:undefineds:xpod:RdfTextIndex' },
+      vectorIndex: { '@id': 'urn:undefineds:xpod:RdfVectorIndex' },
+    });
+    expect(engine).not.toHaveProperty('nativeSparqlClient');
+  });
+
   it('keeps recovery and its journal on Local only', async () => {
     const [ local, cloud, base ] = await Promise.all([
       readConfig('config/local.json'),

@@ -8,6 +8,7 @@ import {
   rdfVar,
 } from '../../../src/storage/rdf';
 import { isTerm } from '../../../src/storage/quint/types';
+import { RdfSparqlAdapter } from '../../../src/storage/rdf/RdfSparqlAdapter';
 
 const { namedNode, literal, quad } = DataFactory;
 
@@ -55,6 +56,199 @@ describe('RdfQueryExecutor', () => {
 
   afterEach(async () => {
     await engine.close();
+  });
+
+  it.each([
+    ['VALUES () { }', 0],
+    ['VALUES () { () () }', 4],
+    ['VALUES ?thread { <https://pod.example/alice/.data/chat/default/index.ttl#thread_1> <https://pod.example/alice/.data/chat/default/index.ttl#thread_1> }', 4],
+  ])('preserves VALUES solution multiplicity for %s', (values, expected) => {
+    const base = 'https://pod.example/alice/.data/chat/default/';
+    const compiled = new RdfSparqlAdapter().compile(
+      `SELECT ?message WHERE { ?message <${SIOC_HAS_MEMBER}> ?thread } ${values}`,
+      base,
+    );
+    expect(engine.query(compiled.query).bindings).toHaveLength(expected);
+  });
+
+  it('preserves the required side when OPTIONAL contains an empty VALUES table', () => {
+    const base = 'https://pod.example/alice/.data/chat/default/';
+    const compiled = new RdfSparqlAdapter().compile(
+      `SELECT ?message ?content WHERE {
+        ?message <${SIOC_HAS_MEMBER}> ?thread .
+        OPTIONAL { ?message <${SIOC_CONTENT}> ?content . VALUES () { } }
+      }`,
+      base,
+    );
+    const { bindings } = engine.query(compiled.query);
+    expect(bindings).toHaveLength(2);
+    expect(bindings.every((binding) => binding.content === undefined)).toBe(true);
+  });
+
+  it('subtracts only compatible MINUS solutions with at least one shared binding', () => {
+    const base = 'https://pod.example/alice/.data/chat/default/';
+    const graph = namedNode(`${base}2026/05/18/messages.ttl`);
+    const first = namedNode(`${graph.value}#msg_1`);
+    const second = namedNode(`${graph.value}#msg_2`);
+    const matchedRule = namedNode('urn:matched-rule');
+    engine.put([
+      quad(matchedRule, namedNode(RDF_TYPE), namedNode('urn:Rule'), graph),
+      quad(matchedRule, namedNode('urn:applies'), first, graph),
+      quad(namedNode('urn:unbound-rule'), namedNode(RDF_TYPE), namedNode('urn:Rule'), graph),
+    ]);
+    const adapter = new RdfSparqlAdapter();
+    const withOptional = adapter.compile(
+      `SELECT ?message WHERE {
+        ?message <${RDF_TYPE}> <${MEETING_MESSAGE}> .
+        MINUS { ?rule a <urn:Rule> OPTIONAL { ?rule <urn:applies> ?message } }
+      }`,
+      base,
+    );
+    expect(engine.query(withOptional.query).bindings).toEqual([{ message: second }]);
+
+    const disjoint = adapter.compile(
+      `SELECT ?message WHERE {
+        ?message <${RDF_TYPE}> <${MEETING_MESSAGE}> .
+        MINUS { ?rule a <urn:Rule> }
+      } ORDER BY ?message`,
+      base,
+    );
+    expect(engine.query(disjoint.query).bindings).toEqual([{ message: first }, { message: second }]);
+  });
+
+  it('partitions GRAPH MINUS by graph without treating the enclosing graph as a shared variable', () => {
+    const base = 'https://pod.example/minus/';
+    const leftGraph = namedNode(base + 'left.ttl');
+    const rightGraph = namedNode(base + 'right.ttl');
+    const item = namedNode('urn:item');
+    const p = namedNode('urn:present');
+    const blocked = namedNode('urn:blocked');
+    const value = literal('value');
+    engine.put([quad(item, p, value, leftGraph), quad(item, p, value, rightGraph), quad(item, blocked, value, rightGraph)]);
+    const adapter = new RdfSparqlAdapter();
+    const query = (rightSubject: string) => adapter.compile(
+      `SELECT ?g WHERE { GRAPH ?g { ?item <urn:present> ?left MINUS { ${rightSubject} <urn:blocked> ?right } } } ORDER BY ?g`,
+      base,
+    ).query;
+    expect(engine.query(query('?other')).bindings).toEqual([{ g: leftGraph }, { g: rightGraph }]);
+    expect(engine.query(query('?item')).bindings).toEqual([{ g: leftGraph }]);
+  });
+
+  it('evaluates an empty SPARQL group once even when the facts store is populated', () => {
+    const compiled = new RdfSparqlAdapter().compile(
+      'SELECT (COUNT(*) AS ?count) WHERE {}',
+      'https://pod.example/alice/.data/chat/default/',
+    );
+    const { bindings } = engine.query(compiled.query);
+    expect(bindings).toEqual([{ count: literal('1', namedNode(XSD_INTEGER)) }]);
+  });
+
+  it('keeps Unicode code points and literal language in SPARQL string functions', () => {
+    const compiled = new RdfSparqlAdapter().compile(
+      `SELECT (SUBSTR("👪ab"@en, 1, 1) AS ?slice) (UCASE("a"@en) AS ?upper)
+        (CONCAT("a"@en, "b"@en) AS ?joined) (STRLANG("a"@en, "en") AS ?invalid)
+        WHERE {}`,
+      'https://pod.example/alice/.data/chat/default/',
+    );
+    expect(engine.query(compiled.query).bindings).toEqual([{
+      slice: literal('👪', 'en'),
+      upper: literal('A', 'en'),
+      joined: literal('ab', 'en'),
+    }]);
+  });
+
+  it('resolves the SPARQL BASE in expressions independently of the Pod graph scope', () => {
+    const adapter = new RdfSparqlAdapter();
+    const basePath = 'https://pod.example/alice/.data/chat/default/';
+    const compiled = adapter.compile(
+      'BASE <https://example.test/expression/> SELECT (IRI("child") AS ?target) WHERE {}',
+      basePath,
+    );
+    const forbidden = 'BASE <https://example.test/expression/> SELECT ?s FROM <outside> WHERE { ?s ?p ?o }';
+    expect(engine.query(compiled.query).bindings).toEqual([{ target: namedNode('https://example.test/expression/child') }]);
+    expect(() => adapter.compile(forbidden, basePath)).toThrow(/outside the server-owned Pod scope/);
+  });
+
+  it('keeps a braced FILTER independent of bindings from outside its group', () => {
+    const base = 'https://pod.example/alice/.data/chat/default/';
+    const adapter = new RdfSparqlAdapter();
+    const outerOnly = adapter.compile(
+      `SELECT ?message WHERE {
+        BIND("hello" AS ?expected)
+        { ?message <${SIOC_CONTENT}> ?content . FILTER(?content = ?expected) }
+      }`,
+      base,
+    );
+    expect(engine.query(outerOnly.query).bindings).toEqual([]);
+
+    const innerBound = adapter.compile(
+      `SELECT ?label ?message WHERE {
+        BIND("outer" AS ?label)
+        { ?message <${SIOC_CONTENT}> ?content . FILTER(?content = "hello") }
+      }`,
+      base,
+    );
+    const accessScope = { basePath: base, mode: 'read' as const, principal: 'https://pod.example/alice/profile/card#me' };
+    expect(engine.query(applyRdfAccessScope(innerBound.query, accessScope)).bindings).toMatchObject([{
+      label: { termType: 'Literal', value: 'outer', datatype: { value: 'http://www.w3.org/2001/XMLSchema#string' } },
+      message: { termType: 'NamedNode', value: `${base}2026/05/18/messages.ttl#msg_1` },
+    }]);
+    expect(engine.query(applyRdfAccessScope(outerOnly.query, accessScope)).bindings).toEqual([]);
+  });
+
+  it('projects SELECT subqueries independently and scopes data before their LIMIT', () => {
+    const base = 'https://pod.example/alice/.data/chat/default/';
+    const denied = namedNode(`${base}000-private.ttl`);
+    const allowed = `${base}2026/05/18/messages.ttl`;
+    engine.put(quad(namedNode(`${denied.value}#message`), namedNode(SIOC_HAS_MEMBER), namedNode('urn:private-thread'), denied));
+    const compiled = new RdfSparqlAdapter().compile(
+      `SELECT * WHERE {
+        { SELECT ?message WHERE { ?message <${SIOC_HAS_MEMBER}> ?internalThread } ORDER BY ?message LIMIT 1 }
+      }`,
+      base,
+    );
+    expect(compiled.variables).toEqual(['message']);
+    const result = engine.query(applyRdfAccessScope(compiled.query, {
+      basePath: base,
+      mode: 'read',
+      principal: 'https://pod.example/alice/profile/card#me',
+      allowedGraphUrls: [allowed],
+    }));
+    expect(result.bindings.map((row) => Object.keys(row))).toEqual([['message']]);
+    expect(result.bindings[0].message.value).toBe(`${allowed}#msg_1`);
+  });
+
+  it('treats query blank nodes as existential and omits them from SELECT *', () => {
+    const compiled = new RdfSparqlAdapter().compile(
+      `SELECT DISTINCT * WHERE { [] <${SIOC_CONTENT}> "hello" }`,
+      'https://pod.example/alice/.data/chat/default/',
+    );
+    expect(compiled.variables).toEqual([]);
+    expect(engine.query(compiled.query).bindings).toEqual([{}]);
+  });
+
+  it('compiles QLever text syntax to SQLite FTS and keeps Pod source filters', async () => {
+    const base = 'https://pod.example/alice/search/';
+    const sources = [`${base}allowed.md`, `${base}denied.md`, 'https://pod.example/other/search/other.md'];
+    const searchEngine = new SolidRdfEngine({ index: { path: ':memory:' }, textIndex: { path: ':memory:' } });
+    try {
+      await searchEngine.open();
+      for (const [index, source] of sources.entries()) {
+        searchEngine.indexTextSource({
+          source, workspace: base, localPath: `source-${index}.md`, contentType: 'text/markdown',
+        }, ['alpha visible', 'alpha denied', 'alpha other'][index]);
+      }
+      const compiled = new RdfSparqlAdapter().compile(
+        'SELECT ?retrieval WHERE { ?retrieval ql:contains-word "alpha" }',
+        base,
+      );
+      const result = searchEngine.query(applyRdfAccessScope(compiled.query, {
+        basePath: base, mode: 'read', principal: 'urn:reader', deniedSourceUrls: [sources[1]],
+      }));
+      expect(result.bindings.map(({ retrieval }) => retrieval.value)).toEqual(['alpha visible']);
+    } finally {
+      await searchEngine.close();
+    }
   });
 
   it('executes a BGP join and projects bindings', () => {

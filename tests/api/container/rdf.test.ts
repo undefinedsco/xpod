@@ -124,7 +124,7 @@ describe('API RDF container services', () => {
     })));
 
     expect(engine).toBeInstanceOf(SolidRdfEngine);
-    expect(engine?.sparqlQuery).toBeInstanceOf(Function);
+    expect(engine?.sparqlQuery).toBeUndefined();
     expect((engine as SolidRdfEngine).index).toBeDefined();
     expect((engine as SolidRdfEngine).textIndex).toBeDefined();
     expect((engine as SolidRdfEngine).vectorIndex).toBeDefined();

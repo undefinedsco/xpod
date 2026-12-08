@@ -275,7 +275,7 @@ class ServiceOriginals(unittest.TestCase):
   # Opener.open rather than the opener object.
   return Opener().open
 
- def _run_real_capture(self,deadline,image_identity='config'):
+ def _run_real_capture(self,deadline,image_identity='config',application_only=False):
   import json,subprocess,types
   from unittest.mock import patch
   harness_spec=importlib.util.spec_from_file_location('collector_harness',HERE.parent/'tests/test_service_pack_collector_full.py')
@@ -311,6 +311,9 @@ class ServiceOriginals(unittest.TestCase):
    source=str(source),out=str(out),deadline=deadline,root_manifest_before=str(before),
    root_manifest_after=str(after),build_metadata=str(metadata),capture_service_pack_originals=False,
    capture_service_runtime_members=False,capture_service_abi_originals=False)
+  if application_only:
+   for name in ('sdk_artifact_id','sdk_master_bytes','sdk_artifact_digest','sdk_master_sha256','local_runtime_image','sdk_image'):
+    delattr(args,name)
   def capture(label,argv,*a,**kw):
    if label.startswith('service-source-'):
     mode=label.rsplit('-',1)[-1];directory=out/'stages'/label;directory.mkdir(parents=True)
@@ -374,6 +377,16 @@ class ServiceOriginals(unittest.TestCase):
     self.assertTrue(master['facts']['serviceRootfsFromLocalRuntimeVerified'])
     # The config digest and the reference digest are genuinely distinct here.
     self.assertNotEqual(self._service_config_digest,self._service_reference.split('@')[1])
+
+ def test_application_only_capture_preserves_image_and_checkout_originals(self):
+  master=self._run_real_capture(deadline=__import__('time').time()+120,application_only=True)
+  self.assertEqual(set(master['images']),{'service'})
+  self.assertEqual(master['serviceImageReferenceByDigest'],self._service_reference)
+  self.assertEqual(master['images']['service']['configDigest'],self._service_config_digest)
+  self.assertFalse(master['facts']['serviceRootfsFromLocalRuntimeVerified'])
+  self.assertNotIn('sdkArtifact',master)
+  self.assertNotIn('localRuntimeImageReferenceByDigest',master)
+  self.assertIn('serviceRootManifest',master['sourceOriginals'])
 
 class _OpenerAdapter:
  '''urllib.callers expect an opener object with .open; registry callers take the

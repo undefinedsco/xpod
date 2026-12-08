@@ -7,6 +7,7 @@ import {
   createPostgresSearchEngine,
   qleverAcceptanceGateEnabled,
   requireAcceptanceEnv,
+  runEmbeddedSparqlSearchFusionAcceptance,
   runLocalSearchFusionAcceptance,
   runNativeSearchFusionAcceptance,
   runPostgresNativeSearchFusionAcceptance,
@@ -31,6 +32,27 @@ describe('QLever local/cloud search parity acceptance', () => {
 
   it('keeps Local FTS-only sources empty until late VEC arrives, then fuses by stable key through moves and scope denial', async () => {
     await expect(runLocalSearchFusionAcceptance()).resolves.toEqual(expectedCanonical);
+  });
+
+  it('runs the native SPARQL search corpus through the embedded SQLite compiler', async () => {
+    const report = await runEmbeddedSparqlSearchFusionAcceptance();
+    expect(report.fusedBeforeVector).toEqual([]);
+    expect(report.fusedDuringMoveExact).toEqual(report.fusedAfterMove);
+    expect(report.fusedDuringMoveExact[0].source).toMatch(/moved-card\.md$/);
+    expect(report.deniedSource).toEqual([]);
+
+    const runtime = process.env.XPOD_QLEVER_SQLITE_RUNTIME_COMMAND;
+    if (runtime) {
+      const tempRoot = createAcceptanceTempDir('embedded-sparql-search-parity');
+      try {
+        const native = await runNativeSearchFusionAcceptance(
+          createLocalNativeSearchEngine(runtime, join(tempRoot, 'search.sqlite')),
+        );
+        expect(native).toEqual(report);
+      } finally {
+        rmSync(tempRoot, { recursive: true, force: true });
+      }
+    }
   });
 
   it('runs the same native QLever search corpus through Local SQLite and Cloud PG', async () => {

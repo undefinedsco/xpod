@@ -2,8 +2,6 @@
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const QLEVER_LOCAL_RUNTIME_ENV = 'XPOD_QLEVER_LOCAL_RUNTIME_COMMAND';
-
 function detectLinuxLibc() {
   if (process.platform !== 'linux') {
     return undefined;
@@ -42,12 +40,8 @@ function resolvePlatformPackage() {
       const packageRoot = path.dirname(packageJsonPath);
       const packageJson = require(packageJsonPath);
       const binaryRelativePath = packageJson.xpodBinary || './xpod';
-      const runtimeRelativePath = packageJson.xpodQleverLocalRuntime;
       return {
         binaryPath: path.join(packageRoot, binaryRelativePath),
-        qleverLocalRuntimePath: typeof runtimeRelativePath === 'string'
-          ? path.join(packageRoot, runtimeRelativePath)
-          : undefined,
       };
     } catch {
       // Try next candidate.
@@ -59,21 +53,6 @@ function resolvePlatformPackage() {
 
 function resolveBinary() {
   return resolvePlatformPackage()?.binaryPath;
-}
-
-function createPlatformEnvForPackage(platformPackage, baseEnv = process.env) {
-  if (!platformPackage?.qleverLocalRuntimePath || baseEnv[QLEVER_LOCAL_RUNTIME_ENV]) {
-    return baseEnv;
-  }
-
-  return {
-    ...baseEnv,
-    [QLEVER_LOCAL_RUNTIME_ENV]: platformPackage.qleverLocalRuntimePath,
-  };
-}
-
-function createPlatformEnv(baseEnv = process.env) {
-  return createPlatformEnvForPackage(resolvePlatformPackage(), baseEnv);
 }
 
 function isCurrentRuntimeBun() {
@@ -124,9 +103,8 @@ async function resolveJsCliLaunch(options = {}) {
 }
 
 async function runJsCli() {
-  const env = createPlatformEnv();
   const launch = await resolveJsCliLaunch();
-  return runChild(launch.command, launch.args.concat(process.argv.slice(2)), env);
+  return runChild(launch.command, launch.args.concat(process.argv.slice(2)));
 }
 
 function runChild(command, args, env = process.env) {
@@ -163,7 +141,6 @@ async function main() {
     process.exit(await runChild(
       platformPackage.binaryPath,
       process.argv.slice(2),
-      createPlatformEnvForPackage(platformPackage),
     ));
   } catch {
     process.exit(await runJsCli());
@@ -185,8 +162,6 @@ if (require.main === module) {
 
 module.exports = {
   isServiceInvocation,
-  createPlatformEnv,
-  createPlatformEnvForPackage,
   detectLinuxLibc,
   findBunExecutable,
   getBinaryPackageCandidates,

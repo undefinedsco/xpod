@@ -110,6 +110,7 @@ import { SolidRdfEngine } from './storage/rdf/SolidRdfEngine';
 import { LocalQleverNativeSparqlClient } from './storage/rdf/LocalQleverNativeSparqlClient';
 import { QleverSparqlEngine } from './storage/rdf/QleverSparqlEngine';
 import { RdfQuerySparqlEngine } from './storage/rdf/RdfQuerySparqlEngine';
+import { EmbeddedRdfSparqlEngine } from './storage/rdf/EmbeddedRdfSparqlEngine';
 import { PostgresRdfEngine } from './storage/rdf/PostgresRdfEngine';
 import type { EdgeNodeCertificateProvisioner } from './edge/EdgeNodeCertificateProvisioner';
 // Vector components
@@ -278,6 +279,7 @@ export {
   LocalQleverNativeSparqlClient,
   QleverSparqlEngine,
   RdfQuerySparqlEngine,
+  EmbeddedRdfSparqlEngine,
   PostgresRdfEngine,
   // Vector exports
   VectorStore,

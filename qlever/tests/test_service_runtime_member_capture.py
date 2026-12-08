@@ -150,11 +150,11 @@ class RuntimeCaptureTests(unittest.TestCase):
             row[key] = ref(path.relative_to(self.out).as_posix(), data)
         return row
 
-    def observe(self):
+    def observe(self, *, include_native_runtime=True):
         with patch.object(M.secrets, 'token_hex', return_value=self.nonce), \
                 patch.object(M.outer.commands, 'capture', side_effect=self.capture):
             return M.observe_output_image(self.image, self.config, M.Retained(self.out, Budget(), M.RUNTIME_ENCODED_LIMIT),
-                                          self.out, self.sha, capture_runtime_members=True)
+                                          self.out, self.sha, capture_runtime_members=True, include_native_runtime=include_native_runtime)
 
     def test_native_locator_optional_exact_same_capture_identity(self):
         sdk='ghcr.io/undefinedsco/xpod-qlever-sdk@sha256:'+'a'*64
@@ -191,6 +191,12 @@ class RuntimeCaptureTests(unittest.TestCase):
                 self.codec_mutation = mutation
                 with self.assertRaises(ValueError):
                     self.observe()
+
+    def test_application_image_captures_only_its_app_runtime(self):
+        _, result = self.observe(include_native_runtime=False)
+        self.assertEqual(self.calls, ['pull', 'create', 'inspect', 'copy',
+                                      'copy-runtime-app', 'remove', 'confirm-absent'])
+        self.assertEqual([row['targetRoot'] for row in result['runtimeMemberObservation']['roots']], ['/app'])
 
     def test_one_owned_container_extra_app_and_native_stages_precede_remove(self):
         _, result = self.observe()
