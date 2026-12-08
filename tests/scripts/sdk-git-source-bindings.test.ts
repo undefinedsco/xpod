@@ -128,7 +128,7 @@ assert m.patch_targets((root/names[71]).read_bytes())==[
 assert sum(len(m.patch_targets((root/name).read_bytes())) for name in names[:73])==98
 assert names[72]=='qlever-zero-length-default-path-constant.patch'
 assert m.patch_targets((root/names[72]).read_bytes())==['src/engine/TransitivePathBase.cpp']
-assert len(names)==77 and ordinary==34 and files==104
+assert len(names)==78 and ordinary==34 and files==105
 assert names[73]=='qlever-isnumeric-rdf-literals.patch'
 assert m.patch_targets((root/names[73]).read_bytes())==[
  'src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp',
@@ -139,6 +139,8 @@ assert names[75]=='qlever-strlang-normalize-language-tag.patch'
 assert m.patch_targets((root/names[75]).read_bytes())==['src/engine/sparqlExpressions/StringExpressions.cpp']
 assert names[76]=='qlever-trailing-values-solution-modifiers.patch'
 assert m.patch_targets((root/names[76]).read_bytes())==['src/engine/QueryPlanner.cpp', 'src/parser/sparqlParser/SparqlQleverVisitor.cpp', 'src/parser/sparqlParser/SparqlQleverVisitor.h']
+assert names[77]=='qlever-date-getter-preserve-timezone.patch'
+assert m.patch_targets((root/names[77]).read_bytes())==['src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp']
 replayed=[]
 for name in ['qlever-exists-join-test-accessor.patch','qlever-operation-physical-cancellation.patch']:
  raw=(root/name).read_bytes();lines=raw.splitlines(keepends=True);first=next(i for i,line in enumerate(lines) if line.startswith(b'@@ '));end=next((i for i in range(first+1,len(lines)) if lines[i].startswith((b'@@ ',b'diff --git ',b'--- '))),len(lines))
@@ -158,5 +160,5 @@ assert m.patch_targets(b'--- a/file\n+++ b/file\n@@ -1,2 +1,2 @@\n--- a/evil\n++
 print(json.dumps(dict(patches=len(names),ordinary=ordinary,fileHeaders=files,replayed=replayed,rejected=len(invalid))))
 `;
   const value = JSON.parse(execFileSync('/usr/bin/python3', ['-I', '-S', '-B', '-c', program, path.resolve('qlever/scripts/sdk-git-patch-projection.py'), path.resolve('qlever/patches')], {encoding: 'utf8', timeout: 30000}));
-  expect(value).toMatchObject({patches: 77, ordinary: 34, fileHeaders: 104, rejected: 8}); expect(value.replayed).toHaveLength(2);
+  expect(value).toMatchObject({patches: 78, ordinary: 34, fileHeaders: 105, rejected: 8}); expect(value.replayed).toHaveLength(2);
 });
