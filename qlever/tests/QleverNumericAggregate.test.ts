@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { it } from 'bun:test';
 
-it('keeps numeric aggregate precision, RDF type promotion, and errors', async () => {
+it('keeps numeric aggregate precision, RDF type promotion, and string casts', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'xpod-numeric-aggregate-'));
   try {
     const source = path.join(root, 'aggregate.cpp');
@@ -61,6 +61,23 @@ int main() {
   NumericAggregate invalid;
   add(invalid, "128", "byte");
   assert(!invalid.result(false));
+
+  using xpod::qlever::numeric_literal::castNumericToString;
+  auto cast = [](std::string_view lexical, std::string_view type) {
+    return castNumericToString(lexical, std::string(xsd) + std::string(type));
+  };
+  assert(cast("-0002.50000", "decimal") == "-2.5");
+  assert(cast("1E0", "double") == "1");
+  assert(cast("0E1", "float") == "0");
+  assert(cast("1.25", "float") == "1.25");
+  assert(cast("1E6", "double") == "1.0E6");
+  assert(cast("1E-6", "double") == "0.000001");
+  assert(cast("1E-7", "double") == "1.0E-7");
+  assert(cast("-0", "double") == "-0");
+  assert(cast("INF", "float") == "INF");
+  assert(cast("NaN", "double") == "NaN");
+  assert(!cast("256", "unsignedByte"));
+  assert(!cast("1E0", "decimal"));
 
   NumericAggregate missing;
   missing.addUnbound();

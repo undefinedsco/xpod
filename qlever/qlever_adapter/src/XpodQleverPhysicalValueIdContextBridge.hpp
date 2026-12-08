@@ -78,6 +78,16 @@ inline std::optional<Id> physicalLiteralOrIriIdFromContext(
 }
 #endif
 
+inline ad_utility::triple_component::LiteralOrIri physicalLiteralFromLexical(
+    std::string_view lexical,
+    std::optional<std::variant<ad_utility::triple_component::Iri, std::string>>
+        descriptor = std::nullopt) {
+  using namespace ad_utility::triple_component;
+  // Physical RDF terms already contain the decoded lexical form.
+  return LiteralOrIri{Literal::literalWithNormalizedContent(
+      asNormalizedStringViewUnsafe(lexical), std::move(descriptor))};
+}
+
 inline std::optional<LocalVocabEntry> physicalValueIdEntry(
     const Id& id,
     const XpodQleverPhysicalIndex* index,
@@ -125,7 +135,7 @@ inline std::optional<LocalVocabEntry> physicalValueIdEntry(
     descriptor = Iri::fromIrirefWithoutBrackets(datatype);
   }
   return LocalVocabEntry{
-      LiteralOrIri::literalWithoutQuotes(value, std::move(descriptor)),
+      physicalLiteralFromLexical(value, std::move(descriptor)),
       context};
 }
 

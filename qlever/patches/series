@@ -84,3 +84,4 @@ qlever-grouped-values-aggregate-expressions.patch
 qlever-groupby-count-distinct-star-input.patch
 qlever-floating-cast-result-datatypes.patch
 qlever-native-numeric-aggregate-datatypes.patch
+qlever-string-cast-rdf-values.patch
