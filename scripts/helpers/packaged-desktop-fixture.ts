@@ -51,7 +51,7 @@ const { describeArchive } = createRequire(import.meta.url)('../desktop-permissio
  */
 export async function gotoOrJoinSameNavigation(
   page: {
-    goto(url: string, options: { timeout: number }): Promise<{ ok(): boolean; url(): string } | null>;
+    goto(url: string, options: { timeout: number }): Promise<{ ok(): boolean; url(): string; status(): number } | null>;
     waitForFunction(predicate: (target: string) => boolean, target: string, options: { timeout: number }):
       Promise<{ dispose(): Promise<void> }>;
   },
@@ -59,6 +59,17 @@ export async function gotoOrJoinSameNavigation(
   timeoutMs = 30_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
+  // waitForURL alone can succeed on Chromium's failed document or a rendered HTTP
+  // error. Inspect the committed document, including its HTTP response status.
+  const joinCommittedDocument = async (remaining: number) => {
+    const documentReady = await page.waitForFunction(target => {
+      const navigation = performance.getEntriesByType('navigation')[0];
+      const status = navigation && 'responseStatus' in navigation ? navigation.responseStatus : undefined;
+      return window.location.href === target && document.readyState === 'complete'
+        && navigation?.name === target && typeof status === 'number' && status >= 200 && status < 300;
+    }, url, { timeout: remaining });
+    await documentReady.dispose();
+  };
   let response: Awaited<ReturnType<typeof page.goto>>;
   try {
     response = await page.goto(url, { timeout: timeoutMs });
@@ -68,19 +79,20 @@ export async function gotoOrJoinSameNavigation(
       && !/\bnet::ERR_ABORTED\b/u.test(message)) throw error;
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw error;
-    // waitForURL alone can succeed on Chromium's failed document or a rendered HTTP
-    // error. Inspect the committed document, including its HTTP response status.
-    const documentReady = await page.waitForFunction(target => {
-      const navigation = performance.getEntriesByType('navigation')[0];
-      const status = navigation && 'responseStatus' in navigation ? navigation.responseStatus : undefined;
-      return window.location.href === target && document.readyState === 'complete'
-        && navigation?.name === target && typeof status === 'number' && status >= 200 && status < 300;
-    }, url, { timeout: remaining });
-    await documentReady.dispose();
+    await joinCommittedDocument(remaining);
     return;
   }
-  if (!response?.ok() || response.url() !== url) {
-    throw new Error('Packaged desktop did not load the requested product page successfully');
+  if (response?.ok() && response.url() === url) return;
+  // The desktop reloads its product page after a failed load (desktop/src/main.ts), so a
+  // response from before that reload is not the final page. Only the committed target
+  // document with a 2xx status passes; anything else still fails within the deadline.
+  const observed = `status ${response?.status() ?? 'none'} at ${response?.url() ?? 'no response'}`;
+  const remaining = deadline - Date.now();
+  try {
+    if (remaining <= 0) throw new Error('deadline exhausted');
+    await joinCommittedDocument(remaining);
+  } catch (cause) {
+    throw new Error(`Packaged desktop did not load the requested product page successfully (${observed})`, { cause });
   }
 }
 
