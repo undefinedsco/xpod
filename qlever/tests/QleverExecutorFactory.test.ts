@@ -1145,8 +1145,10 @@ class XpodTestLocalVocabWord {
   XpodTestLocalVocabWord() = default;
   explicit XpodTestLocalVocabWord(std::string value)
       : value_(std::move(value)) {}
-  static XpodTestLocalVocabWord literal(std::string value) {
+  static XpodTestLocalVocabWord literal(
+      std::string value, std::string datatype = {}) {
     XpodTestLocalVocabWord word(std::move(value));
+    word.datatype_ = std::move(datatype);
     word.is_literal_ = true;
     return word;
   }
@@ -1159,11 +1161,12 @@ class XpodTestLocalVocabWord {
   std::string_view getIriContent() const { return value_; }
   std::string_view getLiteralContent() const { return value_; }
   bool hasLanguageTag() const { return false; }
-  bool hasDatatype() const { return false; }
+  bool hasDatatype() const { return !datatype_.empty(); }
   std::string_view getLanguageTag() const { return {}; }
-  std::string_view getDatatype() const { return {}; }
+  std::string_view getDatatype() const { return datatype_; }
  private:
   std::string value_;
+  std::string datatype_;
   bool is_literal_ = false;
 };
 using LocalVocabEntry = XpodTestLocalVocabWord;
@@ -1184,8 +1187,9 @@ class LocalVocab {
     words_.emplace_back(std::move(value));
     return LocalVocabIndex::make(words_.size());
   }
-  LocalVocabIndex addLiteral(std::string value, std::string) {
-    words_.push_back(XpodTestLocalVocabWord::literal(std::move(value)));
+  LocalVocabIndex addLiteral(std::string value, std::string datatype) {
+    words_.push_back(XpodTestLocalVocabWord::literal(
+        std::move(value), std::move(datatype)));
     return LocalVocabIndex::make(words_.size());
   }
   LocalVocabIndex getIndexAndAddIfNotContained(
@@ -1389,6 +1393,15 @@ static xpod_rdf_status lookup_terms(
           terms[index].value.data);
     }
     std::fprintf(stderr, "\\n");
+  }
+  if (term_count > 0 && std::all_of(terms, terms + term_count,
+      [](const xpod_rdf_term& term) {
+        const std::string_view value(term.value.data, term.value.size);
+        return term.kind == XPOD_RDF_TERM_LITERAL &&
+               (value == "7" || value == "9");
+      })) {
+    std::fill_n(out_statuses, term_count, XPOD_RDF_STATUS_NOT_FOUND);
+    return XPOD_RDF_STATUS_OK;
   }
   if (term_count == 1) {
     const std::string_view value(terms[0].value.data, terms[0].value.size);
@@ -3474,6 +3487,32 @@ int main() {
   if (!merged_second.isIri() ||
       merged_second.getIriContent() != "keep-two") {
     return 334;
+  }
+
+  const std::string xsd_int = "http://www.w3.org/2001/XMLSchema#int";
+  LocalVocab numeric_vocab;
+  IdTable numeric_input(1);
+  const Id equal = Id::makeFromLocalVocabIndex(
+      numeric_vocab.addLiteral("007", xsd_int));
+  numeric_input.push_back({equal});
+  numeric_input.push_back(
+      {Id::makeFromLocalVocabIndex(numeric_vocab.addLiteral("8", xsd_int))});
+  numeric_input.push_back(
+      {Id::makeFromLocalVocabIndex(numeric_vocab.addLiteral("7", ""))});
+
+  Result numeric_values{std::move(numeric_input), {}, std::move(numeric_vocab)};
+  for (const char* expression : {"?s = 7", "?s IN (7, 9)"}) {
+    const sparqlExpression::SparqlExpressionPimpl numeric_filter{expression};
+    auto numeric_output = xpod::qlever::physicalFilterResultFromContext(
+        filter_qec, filter_columns, numeric_filter, numeric_values, {});
+    if (numeric_output.status != XPOD_RDF_STATUS_OK) return 335;
+    const IdTable& numeric_table = numeric_output.result.idTable();
+    if (numeric_table.numRows() != 1 ||
+        numeric_table(0, 0).getBits() != equal.getBits()) return 336;
+    const auto& literal =
+        numeric_output.result.localVocab().getWord(equal.getLocalVocabIndex());
+    if (literal.getLiteralContent() != "007" ||
+        literal.getDatatype() != xsd_int) return 337;
   }
 
   if (std::fwrite(native_prepare_profile.data(), 1, native_prepare_profile.size(), stdout) != native_prepare_profile.size()) return 288;

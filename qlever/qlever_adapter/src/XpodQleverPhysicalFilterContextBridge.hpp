@@ -675,6 +675,7 @@ inline std::string_view physicalFilterBytesView(
 
 inline bool physicalNumericFilterValueFromId(
     const XpodQleverPhysicalIndex& physical_index,
+    const LocalVocab* local_vocab,
     const Id& id,
     std::string& out_value,
     std::string& out_datatype) {
@@ -702,23 +703,35 @@ inline bool physicalNumericFilterValueFromId(
     }
   }
 
-  xpod_rdf_term_key key = 0;
-  if (physical_index.decodeQleverId(id.getBits(), key) !=
-      XPOD_RDF_STATUS_OK) {
-    return false;
+  if (id.getDatatype() == Datatype::LocalVocabIndex) {
+    if (local_vocab == nullptr) {
+      return false;
+    }
+    const auto& word = local_vocab->getWord(id.getLocalVocabIndex());
+    if (!word.isLiteral() || !word.hasDatatype()) {
+      return false;
+    }
+    out_value = std::string(word.getLiteralContent());
+    out_datatype = std::string(word.getDatatype());
+  } else {
+    xpod_rdf_term_key key = 0;
+    if (physical_index.decodeQleverId(id.getBits(), key) !=
+        XPOD_RDF_STATUS_OK) {
+      return false;
+    }
+    auto resolved = physical_index.resolveTerms(&key, 1);
+    if (resolved.status != XPOD_RDF_STATUS_OK ||
+        resolved.statuses.size() != 1 || resolved.terms.size() != 1 ||
+        resolved.statuses[0] != XPOD_RDF_STATUS_OK) {
+      return false;
+    }
+    const xpod_rdf_term& term = resolved.terms[0];
+    if (term.kind != XPOD_RDF_TERM_LITERAL) {
+      return false;
+    }
+    out_value = std::string(physicalFilterBytesView(term.value));
+    out_datatype = std::string(physicalFilterBytesView(term.datatype_iri));
   }
-  auto resolved = physical_index.resolveTerms(&key, 1);
-  if (resolved.status != XPOD_RDF_STATUS_OK ||
-      resolved.statuses.size() != 1 || resolved.terms.size() != 1 ||
-      resolved.statuses[0] != XPOD_RDF_STATUS_OK) {
-    return false;
-  }
-  const xpod_rdf_term& term = resolved.terms[0];
-  if (term.kind != XPOD_RDF_TERM_LITERAL) {
-    return false;
-  }
-  out_value = std::string(physicalFilterBytesView(term.value));
-  out_datatype = std::string(physicalFilterBytesView(term.datatype_iri));
   return numeric_literal::compare(
              out_value, out_datatype, out_value, out_datatype)
       .applicable;
@@ -729,6 +742,7 @@ inline IdTable physicalMembershipFilterIdTable(
     QueryExecutionContext& context,
     const XpodQleverPhysicalIndex& physical_index,
     const TableT& input,
+    const LocalVocab* local_vocab,
     const XpodQleverBoundedFilterExpression& filter,
     const std::vector<std::optional<uint64_t>>& term_id_bits) {
   IdTable output{input.numColumns(), context.getAllocator()};
@@ -757,7 +771,7 @@ inline IdTable physicalMembershipFilterIdTable(
         break;
       }
       if (!physicalNumericFilterValueFromId(
-              physical_index, actual, actual_value, actual_datatype)) {
+              physical_index, local_vocab, actual, actual_value, actual_datatype)) {
         continue;
       }
       const numeric_literal::CompareResult numeric_compare =
@@ -1088,7 +1102,7 @@ inline std::optional<IdTable> physicalFilterIdTable(
         context, physical_index, input, filter);
   }
   return physicalMembershipFilterIdTable(
-      context, physical_index, input, filter, term_id_bits);
+      context, physical_index, input, local_vocab, filter, term_id_bits);
 }
 
 inline size_t physicalFilterResultWidth(
