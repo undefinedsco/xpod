@@ -2425,13 +2425,7 @@ inline bool applyTermMetadataFilterDescriptor(
       filter.negated = negated ? 1 : 0;
       const size_t filter_index = plan.scan.filters.size();
       plan.scan.filters.push_back(filter);
-      std::string physical_value = expected->value;
-      if (modifier_kind == BridgeResultModifierKind::DatatypeEqual &&
-          physical_value ==
-              "http://www.w3.org/2001/XMLSchema#integer") {
-        physical_value = "http://www.w3.org/2001/XMLSchema#int";
-      }
-      setScanFilterValue(plan.scan, filter_index, std::move(physical_value));
+      setScanFilterValue(plan.scan, filter_index, expected->value);
     }
 
     BridgeResultModifier modifier;

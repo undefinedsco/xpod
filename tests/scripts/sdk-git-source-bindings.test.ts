@@ -105,14 +105,24 @@ assert sum(len(m.patch_targets((root/name).read_bytes())) for name in frozen70)=
 assert frozen70[-1]=='qlever-antlr-scoped-pch-and-server-pch-reuse.patch'
 assert m.patch_targets((root/frozen70[-1]).read_bytes())==['CMakeLists.txt']
 assert m.patch_targets((root/frozen70[-2]).read_bytes())==['CMakeLists.txt']
-# The active corpus adds the EXISTS active-graph parser patch.
-assert len(names)==71 and ordinary==34 and files==91
-assert names[-1]=='qlever-exists-inherit-active-graph.patch'
-assert m.patch_targets((root/names[-1]).read_bytes())==[
+# Freeze the EXISTS active-graph parser patch.
+assert sum(len(m.patch_targets((root/name).read_bytes())) for name in names[:71])==91
+assert names[70]=='qlever-exists-inherit-active-graph.patch'
+assert m.patch_targets((root/names[70]).read_bytes())==[
  'src/parser/DatasetClauses.cpp',
  'src/parser/DatasetClauses.h',
  'src/parser/sparqlParser/SparqlQleverVisitor.cpp',
  'src/parser/sparqlParser/SparqlQleverVisitor.h',
+]
+assert len(names)==72 and ordinary==34 and files==97
+assert names[-1]=='qlever-distinguish-integer-datatypes.patch'
+assert m.patch_targets((root/names[-1]).read_bytes())==[
+ 'src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp',
+ 'src/engine/sparqlExpressions/NaryExpression.h',
+ 'src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp',
+ 'src/engine/sparqlExpressions/SparqlExpressionValueGetters.h',
+ 'src/index/ExportIds.cpp',
+ 'src/parser/sparqlParser/SparqlQleverVisitor.cpp',
 ]
 replayed=[]
 for name in ['qlever-exists-join-test-accessor.patch','qlever-operation-physical-cancellation.patch']:
@@ -133,5 +143,5 @@ assert m.patch_targets(b'--- a/file\n+++ b/file\n@@ -1,2 +1,2 @@\n--- a/evil\n++
 print(json.dumps(dict(patches=len(names),ordinary=ordinary,fileHeaders=files,replayed=replayed,rejected=len(invalid))))
 `;
   const value = JSON.parse(execFileSync('/usr/bin/python3', ['-I', '-S', '-B', '-c', program, path.resolve('qlever/scripts/sdk-git-patch-projection.py'), path.resolve('qlever/patches')], {encoding: 'utf8', timeout: 30000}));
-  expect(value).toMatchObject({patches: 71, ordinary: 34, fileHeaders: 91, rejected: 8}); expect(value.replayed).toHaveLength(2);
+  expect(value).toMatchObject({patches: 72, ordinary: 34, fileHeaders: 97, rejected: 8}); expect(value.replayed).toHaveLength(2);
 });
