@@ -13,7 +13,7 @@ on:
       - AgentFS cache development gate
       - AFS JS normal archive consumer
       - CLI package
-      - CSS module preview products
+      - Module release
     types: [completed]
 
 permissions:
