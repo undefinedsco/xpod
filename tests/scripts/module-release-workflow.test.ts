@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parse } from 'yaml';
-import { provenanceProblems, registryTarball, waitForRegistry } from '../../scripts/module-release/verify-published';
+import { provenanceCommit, provenanceProblems, registryTarball, waitForRegistry } from '../../scripts/module-release/verify-published';
 import { publishNextPackage } from '../../scripts/module-release/publish-next';
 
 const root = path.resolve(import.meta.dir, '../..');
@@ -39,6 +39,28 @@ describe('module release provenance read-back', () => {
     expect(problems({ commit: 'c'.repeat(40) })).toEqual([`provenance commit is ${'c'.repeat(40)}`]);
     expect(problems({ run: '999' })).toEqual(['provenance run is https://github.com/undefinedsco/xpod/actions/runs/999/attempts/1']);
     expect(problems({ digest: 'd'.repeat(128) })).toEqual(['provenance subject does not match the package digest']);
+  });
+
+  it('keeps the original commit and run of a version this run found already published', () => {
+    const existing = { ...expected, existing: ['@undefineds.co/xpod-cli'] };
+    const earlier = statement({ commit: 'c'.repeat(40), run: '999' });
+    expect(provenanceProblems(earlier, '@undefineds.co/xpod-cli', digest, existing)).toEqual([]);
+    expect(provenanceCommit(earlier)).toBe('c'.repeat(40));
+    // Repository, branch, workflow and digest stay strict; another package is not exempt.
+    expect(provenanceProblems(statement({ commit: 'c'.repeat(40), ref: 'refs/heads/feature' }), '@undefineds.co/xpod-cli', digest, existing))
+      .toEqual(['provenance ref is refs/heads/feature']);
+    expect(provenanceProblems(earlier, '@undefineds.co/xpod-client', digest, existing)).toContain(`provenance commit is ${'c'.repeat(40)}`);
+  });
+
+  it('tags the commit verify read from the provenance, not the promoting run', () => {
+    expect(workflow.jobs.publish.outputs.existing).toBe('${{ steps.publish.outputs.existing }}');
+    const readback = workflow.jobs.verify.steps.find((step: { id?: string }) => step.id === 'readback');
+    expect(readback.env.EXISTING_PACKAGES).toBe('${{ needs.publish.outputs.existing }}');
+    expect(workflow.jobs.verify.outputs['tag-sha']).toBe('${{ steps.readback.outputs.tag-sha }}');
+    expect(workflow.jobs.promote.env.TAG_SHA).toBe('${{ needs.verify.outputs.tag-sha }}');
+    const promote = workflow.jobs.promote.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
+    expect(promote).toContain('-f sha="$TAG_SHA"');
+    expect(promote).not.toContain('$GITHUB_SHA');
   });
 });
 
