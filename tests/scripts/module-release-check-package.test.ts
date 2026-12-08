@@ -55,6 +55,13 @@ describe('module release package check', () => {
     expect(report.natives).toEqual([{ path: 'bin/helper', ok: true }]);
   });
 
+  it('checks natives under platforms/<target>/ against that target, not the runner', () => {
+    const { tarball, out } = pack({ 'dist/entry.mjs': 'export {}', 'platforms/darwin-arm64/helper/pod': mach(true), 'platforms/linux-x64/helper/pod': elf() });
+    expect(checkPackage(tarball, 'api', 'linux-x64', out).failures).toEqual([]);
+    const wrong = pack({ 'dist/entry.mjs': 'export {}', 'platforms/darwin-arm64/helper/pod': elf() });
+    expect(checkPackage(wrong.tarball, 'api', 'linux-x64', wrong.out).failures).toContain('native file cannot load on darwin-arm64: platforms/darwin-arm64/helper/pod');
+  });
+
   it('rejects a native file built for another platform', () => {
     const { tarball, out } = pack({ 'dist/entry.mjs': 'export {}', 'vendor/linux/rg': elf() });
     expect(checkPackage(tarball, 'api', 'darwin-arm64', out).failures).toContain('native file cannot load on darwin-arm64: vendor/linux/rg');

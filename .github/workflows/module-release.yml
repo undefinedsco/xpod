@@ -476,54 +476,13 @@ jobs:
           root="$GITHUB_WORKSPACE/.test-data/afs-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$TARGET"
           echo "AFS_PRODUCT_ROOT=$root" >> "$GITHUB_ENV"
           python3 scripts/afs-module-producer.py --target "$TARGET" --out "$root" --native-evidence "$AFS_NATIVE/native.zip" --native-pins "$AFS_NATIVE/native-pins.json"
-      - name: Stamp, check and convert to the install-time dependency form
-        env:
-          MODULE_RELEASE_MODE: ${{ inputs.mode }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist/module-release .test-data/afs-release
-          staged=".test-data/afs-release/afs-staged.tgz"
-          stamp_args=(--directory packages/xpod-afs)
-          if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
-            stamp_args+=(--publishable)
-          fi
-          bun scripts/module-release/stamp-repository.ts "$AFS_PRODUCT_ROOT/product.tgz" "$staged" "${stamp_args[@]}"
-          bun scripts/module-release/check-package.ts "$staged" --module afs --target "$TARGET" --out reports/package
-          bun scripts/module-release/dependency-form.ts "$staged" "dist/module-release/afs-$TARGET.tgz" --directory packages/xpod-afs
-      - name: Download the same-source CLI and client for check mode
-        if: ${{ inputs.mode == 'check' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: module-release-cli-packages-${{ github.sha }}-${{ github.run_id }}
-          path: dist/cli
-      - name: Install with the CLI it ships for and run under Bun and Node
-        env:
-          MODULE_RELEASE_MODE: ${{ inputs.mode }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist/cli
-          if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
-            for role in cli client; do
-              version="$(node -p "require('./packages/xpod-$role/package.json').version")"
-              npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null || { echo "::error::@undefineds.co/xpod-$role@$version is not on the registry; release the CLI first"; exit 1; }
-              mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
-            done
-          fi
-          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module afs --package "dist/module-release/afs-$TARGET.tgz" --runtimes bun,node --out reports/install
+      # One package serves every platform: each platform's product only feeds afs-merge.
       - uses: actions/upload-artifact@v4
         with:
-          name: module-release-afs-package-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}
-          path: dist/module-release/
+          name: afs-platform-product-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ env.AFS_PRODUCT_ROOT }}/product.tgz
           if-no-files-found: error
           overwrite: true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: module-release-afs-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: reports/
-          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: ${{ failure() && env.AFS_PRODUCT_ROOT != '' }}
         with:
@@ -535,9 +494,128 @@ jobs:
           retention-days: 14
 
 
+  # Merge the four platform products into the single cross-platform AFS package
+  # (scripts/module-release/merge-platform-packages.ts), then check and convert it once.
+  afs-merge:
+    needs: [afs-build]
+    if: ${{ !cancelled() && needs.afs-build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: afs-platform-product-*-${{ github.sha }}-${{ github.run_id }}
+          path: .test-data/afs-platforms
+      - name: Merge, stamp, check and convert to the install-time dependency form
+        env:
+          MODULE_RELEASE_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/module-release .test-data/afs-release
+          packages=()
+          for directory in .test-data/afs-platforms/afs-platform-product-*; do
+            target="$(basename "$directory" | sed -E 's/^afs-platform-product-((darwin|linux)-(arm64|x64))-.*/\1/')"
+            packages+=(--package "$target=$directory/product.tgz")
+          done
+          test "${#packages[@]}" -eq 8
+          bun scripts/module-release/merge-platform-packages.ts --module afs --out .test-data/afs-release/afs-merged.tgz "${packages[@]}"
+          staged=".test-data/afs-release/afs-staged.tgz"
+          stamp_args=(--directory packages/xpod-afs)
+          if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
+            stamp_args+=(--publishable)
+          fi
+          bun scripts/module-release/stamp-repository.ts .test-data/afs-release/afs-merged.tgz "$staged" "${stamp_args[@]}"
+          bun scripts/module-release/check-package.ts "$staged" --module afs --target linux-x64 --out reports/package
+          bun scripts/module-release/dependency-form.ts "$staged" dist/module-release/afs.tgz --directory packages/xpod-afs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-release-afs-package-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-afs-reports-merge-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: ignore
+
+  # The same package is installed through the CLI on each platform's own runner.
+  afs-install:
+    needs: [afs-merge, build]
+    if: ${{ !cancelled() && needs.afs-merge.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15-intel
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: linux-x64
+            runner: ubuntu-24.04
+    name: afs-install (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-release-afs-package-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release
+      - name: Download the same-source CLI and client for check mode
+        if: ${{ inputs.mode == 'check' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: module-release-cli-packages-${{ github.sha }}-${{ github.run_id }}
+          path: dist/cli
+      - name: Install with the CLI it ships for and run under Bun and Node
+        env:
+          MODULE_RELEASE_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cli
+          if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
+            for role in cli client; do
+              version="$(node -p "require('./packages/xpod-$role/package.json').version")"
+              npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null || { echo "::error::@undefineds.co/xpod-$role@$version is not on the registry; release the CLI first"; exit 1; }
+              mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
+            done
+          fi
+          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module afs --package dist/module-release/afs.tgz --runtimes bun,node --out reports/install
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-afs-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: ignore
+
   publish:
-    needs: [check, api-build, api-install, css-build, css-install, afs-build]
-    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || (needs.api-build.result == 'success' && needs.api-install.result == 'success') || (needs.css-build.result == 'success' && needs.css-install.result == 'success') || needs.afs-build.result == 'success') }}
+    needs: [check, api-build, api-install, css-build, css-install, afs-install]
+    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || (needs.api-build.result == 'success' && needs.api-install.result == 'success') || (needs.css-build.result == 'success' && needs.css-install.result == 'success') || needs.afs-install.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # id-token signs the npm provenance statement; only this job holds it and the token.
@@ -721,7 +799,7 @@ jobs:
             npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null
             mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
           done
-          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module afs --package "dist/registry/afs-$TARGET.tgz" --runtimes bun,node --out reports/registry-install
+          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module afs --package dist/registry/afs.tgz --runtimes bun,node --out reports/registry-install
 
 
   promote:

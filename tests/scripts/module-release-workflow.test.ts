@@ -156,8 +156,8 @@ describe('module release workflow', () => {
     expect(jobs.publish.if).toContain("needs.api-build.result == 'success' && needs.api-install.result == 'success'");
     expect(jobs.publish.if).not.toContain('pi-durable');
     expect(jobs.publish.if).toContain("needs.css-build.result == 'success'");
-    expect(jobs.publish.if).toContain("needs.afs-build.result == 'success'");
-    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build', 'api-install', 'css-build', 'css-install', 'afs-build']);
+    expect(jobs.publish.if).toContain("needs.afs-install.result == 'success'");
+    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build', 'api-install', 'css-build', 'css-install', 'afs-install']);
     const steps = jobs.publish.steps.map(step => step.run ?? '');
     const publish = steps.indexOf('bun scripts/module-release/publish-next.ts dist/module-release/*.tgz');
     expect(publish).toBeGreaterThanOrEqual(0);
@@ -238,7 +238,7 @@ describe('module release workflow', () => {
     expect(promote.if).toContain("inputs.module == 'css' && needs.css-registry-install.result == 'success'");
   });
 
-  it('builds each AFS package from a native helper built in the same run', () => {
+  it('builds one AFS package from four platform products, each with a native helper built in the same run', () => {
     expect(workflow.jobs['afs-native'].uses).toBe('./.github/workflows/agentfs-native-acceptance.yml');
     const build = workflow.jobs['afs-build'];
     expect(build.needs).toEqual(['afs-native', 'build']);
@@ -254,11 +254,23 @@ describe('module release workflow', () => {
     const commands = build.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
     expect(commands).toContain('scripts/afs-module-producer.py --target "$TARGET"');
     expect(commands).not.toContain('native-authority.json');
-    const convert = build.steps.find((step: { name?: string }) => step.name === 'Stamp, check and convert to the install-time dependency form');
-    const check = convert.run.indexOf('check-package.ts "$staged" --module afs --target "$TARGET"');
-    const form = convert.run.indexOf('dependency-form.ts "$staged" "dist/module-release/afs-$TARGET.tgz" --directory packages/xpod-afs');
-    expect(check >= 0 && form > check).toBe(true);
-    expect(commands).toContain('--module afs --package "dist/module-release/afs-$TARGET.tgz"');
+    // A platform product only feeds the merge; it is never published on its own.
+    const product = build.steps.find((step: { with?: { name?: string } }) => step.with?.name?.startsWith('afs-platform-product-'));
+    expect(product.with.name).toBe('afs-platform-product-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}');
+    expect(commands).not.toContain('dependency-form.ts');
+    const merge = workflow.jobs['afs-merge'];
+    expect(merge.needs).toEqual(['afs-build']);
+    const mergeRun = merge.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
+    const steps = ['merge-platform-packages.ts --module afs', 'stamp-repository.ts', 'check-package.ts "$staged" --module afs --target linux-x64',
+      'dependency-form.ts "$staged" dist/module-release/afs.tgz --directory packages/xpod-afs'].map(text => mergeRun.indexOf(text));
+    expect(steps.every((at, index) => at >= 0 && (index === 0 || at > steps[index - 1]!))).toBe(true);
+    const upload = merge.steps.find((step: { with?: { name?: string } }) => step.with?.name === 'module-release-afs-package-${{ github.sha }}-${{ github.run_id }}');
+    expect(upload.with.path).toBe('dist/module-release/');
+    const install = workflow.jobs['afs-install'];
+    expect(install.needs).toEqual(['afs-merge', 'build']);
+    expect(install.strategy.matrix).toEqual(build.strategy.matrix);
+    expect(install.steps.map((step: { run?: string }) => step.run ?? '').join('\n')).toContain('--module afs --package dist/module-release/afs.tgz');
+    expect(workflow.jobs['afs-registry-install'].steps.map((step: { run?: string }) => step.run ?? '').join('\n')).toContain('--module afs --package dist/registry/afs.tgz');
   });
 
   it('builds one CSS package and gates release and readback on every installation target', () => {

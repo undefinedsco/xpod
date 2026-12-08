@@ -355,9 +355,11 @@ export async function toDependencyForm(input: string, output: string, directory:
       ...added.map(file => { const bytes = readFileSync(path.join(root, file)); return { path: file, sha256: sha256(bytes), size: bytes.length, mode: 0o644 }; }),
     ].sort((a: { path: string }, b: { path: string }) => a.path.localeCompare(b.path));
     module.install = { lockfile: LOCKFILE };
-    // Native code now arrives only through dependencies the installer selects per host.
+    // Native code arrives through dependencies the installer selects per host, or as a
+    // per-platform copy under platforms/<platform>-<arch>/ (merge-platform-packages.ts).
     if (moduleIsCrossPlatform(module.id)) {
-      const native = module.files.find((file: { path: string }) => isNative(readFileSync(path.join(root, file.path))));
+      const native = module.files.find((file: { path: string }) => !/^platforms\/(?:darwin|linux)-(?:arm64|x64)\//u.test(file.path)
+        && isNative(readFileSync(path.join(root, file.path))));
       if (native) throw new Error(`cross-platform module carries native code in its own files: ${native.path}`);
       module.platform = MODULE_ANY_PLATFORM;
       module.arch = MODULE_ANY_PLATFORM;
