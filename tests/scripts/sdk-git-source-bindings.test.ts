@@ -96,14 +96,24 @@ assert sum(1 for name in frozen69 if not (root/name).read_bytes().startswith(b'd
 assert sum(len(m.patch_targets((root/name).read_bytes())) for name in frozen69)==86
 assert frozen69[-1]=='qlever-s2-scoped-precompiled-headers.patch'
 assert m.patch_targets((root/frozen69[-1]).read_bytes())==['CMakeLists.txt']
-# The current corpus appends the ANTLR scoped-PCH / qlever-server reuse repair as
-# the 70th patch. It is an ordinary unified diff targeting the parent CMakeLists
-# only, so the corpus becomes 34 ordinary patches and 87 file headers.
-assert len(names)==70 and ordinary==34 and files==87
-assert names[-1]=='qlever-antlr-scoped-pch-and-server-pch-reuse.patch'
-assert m.patch_targets((root/names[-1]).read_bytes())==['CMakeLists.txt']
-# Both current tail patches target the single parent CMakeLists.
-assert m.patch_targets((root/names[-2]).read_bytes())==['CMakeLists.txt']
+# Preserve the completed ANTLR/PCH corpus as frozen history. Both tail
+# patches of that corpus target only the parent CMakeLists.
+frozen70=names[:70]
+assert len(frozen70)==70
+assert sum(1 for name in frozen70 if not (root/name).read_bytes().startswith(b'diff --git '))==34
+assert sum(len(m.patch_targets((root/name).read_bytes())) for name in frozen70)==87
+assert frozen70[-1]=='qlever-antlr-scoped-pch-and-server-pch-reuse.patch'
+assert m.patch_targets((root/frozen70[-1]).read_bytes())==['CMakeLists.txt']
+assert m.patch_targets((root/frozen70[-2]).read_bytes())==['CMakeLists.txt']
+# The active corpus adds the EXISTS active-graph parser patch.
+assert len(names)==71 and ordinary==34 and files==91
+assert names[-1]=='qlever-exists-inherit-active-graph.patch'
+assert m.patch_targets((root/names[-1]).read_bytes())==[
+ 'src/parser/DatasetClauses.cpp',
+ 'src/parser/DatasetClauses.h',
+ 'src/parser/sparqlParser/SparqlQleverVisitor.cpp',
+ 'src/parser/sparqlParser/SparqlQleverVisitor.h',
+]
 replayed=[]
 for name in ['qlever-exists-join-test-accessor.patch','qlever-operation-physical-cancellation.patch']:
  raw=(root/name).read_bytes();lines=raw.splitlines(keepends=True);first=next(i for i,line in enumerate(lines) if line.startswith(b'@@ '));end=next((i for i in range(first+1,len(lines)) if lines[i].startswith((b'@@ ',b'diff --git ',b'--- '))),len(lines))
@@ -123,5 +133,5 @@ assert m.patch_targets(b'--- a/file\n+++ b/file\n@@ -1,2 +1,2 @@\n--- a/evil\n++
 print(json.dumps(dict(patches=len(names),ordinary=ordinary,fileHeaders=files,replayed=replayed,rejected=len(invalid))))
 `;
   const value = JSON.parse(execFileSync('/usr/bin/python3', ['-I', '-S', '-B', '-c', program, path.resolve('qlever/scripts/sdk-git-patch-projection.py'), path.resolve('qlever/patches')], {encoding: 'utf8', timeout: 30000}));
-  expect(value).toMatchObject({patches: 70, ordinary: 34, fileHeaders: 87, rejected: 8}); expect(value.replayed).toHaveLength(2);
+  expect(value).toMatchObject({patches: 71, ordinary: 34, fileHeaders: 91, rejected: 8}); expect(value.replayed).toHaveLength(2);
 });

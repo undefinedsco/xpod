@@ -1,3 +1,62 @@
+diff --git a/src/parser/DatasetClauses.cpp b/src/parser/DatasetClauses.cpp
+index b92690c..8ada006 100644
+--- a/src/parser/DatasetClauses.cpp
++++ b/src/parser/DatasetClauses.cpp
+@@ -49,15 +49,18 @@ auto DatasetClauses::activeDefaultGraphs() const -> const Graphs& {
+
+ // _____________________________________________________________________________
+ auto DatasetClauses::namedGraphs() const -> const Graphs& {
+-  return isUnconstrainedOrWithClause() || namedGraphs_.has_value()
+-             ? namedGraphs_
+-             : emptyDummy_;
++  if (activeGraphOverridesDefault_ || isUnconstrainedOrWithClause() ||
++      namedGraphs_.has_value()) {
++    return namedGraphs_;
++  }
++  return emptyDummy_;
+ }
+
+ // _____________________________________________________________________________
+ bool DatasetClauses::isCompatibleNamedGraph(
+     const TripleComponent::Iri& graph) const {
+-  return isUnconstrainedOrWithClause() || namedGraphs().value().contains(graph);
++  const auto& named = namedGraphs();
++  return !named.has_value() || named->contains(graph);
+ }
+
+ // _____________________________________________________________________________
+@@ -67,6 +70,8 @@ DatasetClauses DatasetClauses::getDatasetClauseForGraphClause(
+   result.defaultGraphs_.emplace();
+   if (isCompatibleNamedGraph(graphIri)) {
+     result.defaultGraphs_.value().insert({graphIri});
++    result.namedGraphs_ = namedGraphs();
++    result.activeGraphOverridesDefault_ = true;
+   }
+   return result;
+ }
+diff --git a/src/parser/DatasetClauses.h b/src/parser/DatasetClauses.h
+index cfff46c..7635e14 100644
+--- a/src/parser/DatasetClauses.h
++++ b/src/parser/DatasetClauses.h
+@@ -29,6 +29,8 @@ struct DatasetClauses {
+   // True iff the `defaultGraph` is a single graph that originates from a `WITH`
+   // clause, which slightly changes the semantics.
+   bool defaultGraphSpecifiedUsingWith_ = false;
++  // GRAPH changes the active default graph without narrowing the named dataset.
++  bool activeGraphOverridesDefault_ = false;
+
+  public:
+   // Divide the dataset clause from `clauses` into default and named graphs,
+@@ -86,7 +88,8 @@ struct DatasetClauses {
+
+   QL_DEFINE_DEFAULTED_EQUALITY_OPERATOR_LOCAL(DatasetClauses, defaultGraphs_,
+                                               namedGraphs_, emptyDummy_,
+-                                              defaultGraphSpecifiedUsingWith_)
++                                              defaultGraphSpecifiedUsingWith_,
++                                              activeGraphOverridesDefault_)
+ };
+ }  // namespace parsedQuery
+
 diff --git a/src/parser/sparqlParser/SparqlQleverVisitor.cpp b/src/parser/sparqlParser/SparqlQleverVisitor.cpp
 index e4f0834..257638b 100644
 --- a/src/parser/sparqlParser/SparqlQleverVisitor.cpp
