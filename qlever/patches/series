@@ -80,3 +80,4 @@ qlever-number-cast-input-rdf-types.patch
 qlever-grouped-values-direct-projection.patch
 qlever-grouped-values-defer-expressions.patch
 qlever-values-zero-column-multiplicity.patch
+qlever-grouped-values-aggregate-expressions.patch
