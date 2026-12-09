@@ -17,7 +17,14 @@ on:
         options:
           - inspect
           - backup-pg17
+          - restore-pg17
         default: inspect
+      backup_pvc:
+        description: Verified backup PVC for restore-pg17
+        type: string
+      manifest_sha256:
+        description: Verified backup manifest SHA-256 for restore-pg17
+        type: string
 
 permissions:
   contents: read
@@ -37,7 +44,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Read production inventory
-        if: inputs.action != 'backup-pg17'
+        if: inputs.action == 'inspect'
         env:
           KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
           SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
@@ -49,3 +56,11 @@ jobs:
           KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
           SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
         run: bash scripts/pg17-production-backup.sh
+      - name: Restore and boot the backup on an independent volume
+        if: inputs.action == 'restore-pg17' && inputs.environment == 'co'
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+          SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
+          BACKUP_PVC: ${{ inputs.backup_pvc }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: bash scripts/pg17-production-restore.sh
