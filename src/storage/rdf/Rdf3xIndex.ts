@@ -2,7 +2,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DataFactory } from 'n3';
 import type { Quad, Term } from '@rdfjs/types';
-import { createSqliteRuntime, type SqliteDatabase } from '../SqliteRuntime';
+import { createSqliteRuntime, type SqliteDatabase } from '@undefineds.co/xpod-afs/sqlite/standalone';
 import { RdfTermDictionary, rdfTermValueHead } from './RdfTermDictionary';
 import { assertRdfFactsSchemaCompatible } from './RdfQuadIndex';
 import { openRdfSqliteDatabase } from './RdfSqliteConnection';

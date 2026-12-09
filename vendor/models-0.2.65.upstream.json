@@ -1,0 +1,9 @@
+{
+  "name": "@undefineds.co/models",
+  "version": "0.2.65",
+  "dist": {
+    "tarball": "https://registry.npmjs.org/@undefineds.co/models/-/models-0.2.65.tgz",
+    "integrity": "sha512-cL+Jz1k+lswvAY8TJrK0a2lH3Kr0dRkrxee/l2knep5yj3xlNmL9G1OHD3G/ljS0X99xllawuwWNu25nBf5FfQ==",
+    "shasum": "bc599e456ea85ebfbc5c43781319d424478661cd"
+  }
+}

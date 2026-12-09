@@ -54,7 +54,7 @@ describe('Cloud RDF profile', () => {
         {
           '@type': 'Override',
           overrideInstance: { '@id': SPARQL_ENGINE },
-          overrideParameters: { '@type': 'RdfQuerySparqlEngine', rdfEngine: { '@id': RDF_ENGINE } },
+          overrideParameters: { '@type': 'EmbeddedRdfSparqlEngine', rdfEngine: { '@id': RDF_ENGINE } },
         },
       ]);
       throw new Error('checked reference config');

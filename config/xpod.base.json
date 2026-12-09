@@ -4,6 +4,7 @@
     "https://linkedsoftwaredependencies.org/bundles/npm/@undefineds.co/xpod/^0.0.0/components/context.jsonld",
     "https://linkedsoftwaredependencies.org/bundles/npm/asynchronous-handlers/^1.0.0/components/context.jsonld",
     {
+      "rdfPatchHandlers": { "@id": "StatusWaterfallHandler:_handlers", "@container": "@list" },
       "rememberedGrantStorage": "RememberedClientGrantStore:_storage",
       "rdfTemplateBaseUrl": "RdfHandlebarsTemplateEngine:_baseUrl",
       "rememberedPromptSource": "RememberedClientPromptFactory:_source",
@@ -62,6 +63,18 @@
     "./notifications.json"
   ],
   "@graph": [
+    {
+      "comment": "等位替换 CSS SPARQL UPDATE fallback；N3 Patch 保持原处理器。",
+      "@type": "Override",
+      "overrideInstance": { "@id": "urn:solid-server:default:PatchHandler_RDF" },
+      "overrideParameters": {
+        "@type": "StatusWaterfallHandler",
+        "rdfPatchHandlers": [
+          { "@type": "N3Patcher" },
+          { "@type": "XpodSparqlUpdatePatcher" }
+        ]
+      }
+    },
     {
       "comment": "Finalize CSS-owned upgraded connections alongside the HTTP listener before storage cleanup.",
       "@type": "Override",

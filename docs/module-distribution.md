@@ -49,6 +49,8 @@ AI 连接中的 CLI 状态按执行设备显示。页面通过当前 Pod 的会�
 | `@undefineds.co/xpod-client` | 认证上下文、凭据存储、CSS 账户与 OIDC 会话、原始 Pod HTTP；无命令与展示行为 | 运行时不依赖 CLI、服务或 AFS；认证 SDK 通过既有 peer 契约提供 |
 | CSS 模块 | Solid 协议处理、Components.js 配置及需要的存储引擎 | 可依赖共享业务/存储 adapter，不依赖 CLI 实现 |
 | API 模块 | 管理/业务 HTTP 入口及运行依赖 | 可依赖共享服务，不直接穿透 CSS 实现 |
+| API 模块（查询引擎替换） | 生产 `dependencies`、`apiRuntimeImportDeclarations` 与客户端 bundle 无 Comunica 查询引擎 | 旧引擎仅作为根包 dev 测试参照；构建输入独立审计 |
+| CSS 模块（查询引擎替换） | 默认 PATCH 走 `XpodSparqlUpdatePatcher`；随包 `file:./vendor/*.tgz` 替换完整 query-sparql | 格式转换 actor 按 spec §9.4 保留；禁止把保留 stub 的包名误报为完整引擎 |
 | AFS 模块 | 目录客户端、挂载/搜索/工作副本能力和平台 helper | 连接远端 Pod 时不要求本机 CSS/API；服务端目录扩展依赖 CSS 的授权/存储契约 |
 | 共享模块 | schema、协议或业务服务，按既有所有权规则归属 | 使用包的公开接口，禁止跨包引用源码；schema 继续归 models |
 
@@ -212,3 +214,9 @@ owned container identity 回归）。各预览 producer 的调度如下。
 人工运行必须指定**已评审的 staging SHA（及 target）**，并在独立模块发布前完成；
 自动 contract 不能替代 producer，服务 RC 的 28 项服务门禁也不覆盖每一次独立模块发布。
 候选服务 Trixie SDK 仍随 candidate 自动运行，不受本调度影响。
+
+### 查询引擎替换的本地 archive
+
+`dependency-form` 仅保留实际 staging 依赖需要的本地 resolution，并把原始 archive 字节复制到产物 `vendor/`；不依赖源码工作树中的绝对路径。CSS 携带 query-sparql stub 及 models 0.2.65 的同源依赖修订归档。后者只删除废弃引擎补丁和运行依赖，200 个模型/schema 等文件与固定 npm 原始包逐字节相同；来源、重建与证明见 [models packaging](../vendor/MODELS-PACKAGING.md)。上游能力缺口分别记录为 issue，不在 Xpod 复制共享模型定义。
+
+本轮体积、差分与产物检查的实际结果见 [验收记录](testing/comunica-replacement.md)。预览包检查不授予注册表发布、RC 或桌面验收资格。

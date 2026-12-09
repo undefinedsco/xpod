@@ -40,11 +40,9 @@ interface ComunicaBindingsResult {
 }
 
 /**
- * Public Cloud SPARQL authority.
- *
- * Comunica is the sole SPARQL algebra evaluator. Every RDF/JS source match is
- * translated into an access-scoped query against the PostgreSQL RDF facts
- * authority; there is no second evaluator or alternate per-query route.
+ * Test-only retired evaluator for differential and access-scope regressions.
+ * Not exported by runtime barrels or selected by production configurations.
+ * RDF/JS source matches translate to access-scoped RDF fact queries.
  */
 export class RdfQuerySparqlEngine implements SparqlEngine {
   private readonly comunica = createXpodComunicaQueryEngine();

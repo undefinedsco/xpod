@@ -1,6 +1,6 @@
 import { DataFactory } from 'n3';
 import type { Quad, Term } from '@rdfjs/types';
-import { createSqliteRuntime, type SqliteDatabase } from '../SqliteRuntime';
+import { createSqliteRuntime, type SqliteDatabase } from '@undefineds.co/xpod-afs/sqlite/standalone';
 import type { QueryOptions, QuintPattern, TermOperators } from '../quint/types';
 import { isTerm } from '../quint/types';
 import { RdfTermDictionary, rdfTermValueHead } from './RdfTermDictionary';
