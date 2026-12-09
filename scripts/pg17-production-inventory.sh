@@ -49,3 +49,7 @@ done
 decision=$(kubectl -n "$ns" auth can-i create pods/xpod-rdf-postgres-0 --subresource=portforward || true)
 case "$decision" in yes|no) ;; *) decision=unknown;; esac
 jq -cn --arg decision "$decision" '{productionPortForwardPermission:$decision}'
+
+cat <<'JSON' | kubectl -n "$ns" create --dry-run=server --request-timeout=12s -f - -o json | jq -c '{namedBackupRoleDryRun:([.rules[] | {resources,resourceNames,verbs}] == [{"resources":["pods"],"resourceNames":["xpod-rdf-postgres-0"],"verbs":["get"]},{"resources":["pods/portforward"],"resourceNames":["xpod-rdf-postgres-0"],"verbs":["create","get"]}])}'
+{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"generateName":"pg17-recovery-portforward-probe-"},"rules":[{"apiGroups":[""],"resources":["pods"],"resourceNames":["xpod-rdf-postgres-0"],"verbs":["get"]},{"apiGroups":[""],"resources":["pods/portforward"],"resourceNames":["xpod-rdf-postgres-0"],"verbs":["create","get"]}]}
+JSON
