@@ -344,6 +344,8 @@ CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览�
 
 生产 PG 镜像 pin 合入后的 staging `110a26b84e7098f9c29f62cdeb35f151a484e5a5` 使用同一 PG digest。它的共享 RC [服务验收](https://github.com/undefinedsco/xpod/actions/runs/48348431277/job/148472258638) 原件 16308993089 记录 28 项通过。 [三模式报告](https://github.com/undefinedsco/xpod/actions/runs/48348431277/job/148490558520) 原件 16311932511 记录 Cloud、Local、Standalone 的续期、空闲和过期共 9 项通过。首轮共享 RC 已清理。macOS Bun 兼容性和桌面构建因 GitHub 未分配 runner 而取消，[第二轮](https://github.com/undefinedsco/xpod/actions/runs/48348431277/attempts/2) 由工作流自动补跑，整个候选仍待验收。
 
+更新的 `0.4.38-rc.554` 已完成验收并清理共享 RC。正式发布校验器复核汇总原件 16316931566，31 项全部通过，覆盖 28 项必需检查。源码为 `0f815213c1ebbd855f273b77f1b5bda41e841ec2`，应用镜像为 `sha256:bf57d7c01b19bdb02cd1f69b8baf66cb39ed67a0c13c73b16de611e3a462c211`，PG 镜像 digest 与生产相同。桌面权限和自更新报告绑定同一份安装包，三模式的 9 项会话实测全部通过。[RC554 报告](https://github.com/undefinedsco/xpod/actions/runs/48355022783)
+
 应用仍在旧稳定版本。下一步是用现有生产测试 Pod 完成登录、写入、读回和删除，再同步已验收的应用代码树并发布稳定版。应用提升后还要复验生产 SPARQL、全文与向量检索、带认证的模型与 Chat，以及稳定版桌面的 Cloud 登录和 Local 配对。
 
 ### E1 同库性能样本
