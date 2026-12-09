@@ -23,6 +23,7 @@ on:
           - pg17-live-metadata
           - cutover-pg17
           - observe-pg17
+          - resume-pg17-writers
         default: inspect
       backup_pvc:
         description: Verified backup PVC to restore or the recorded empty backup PVC to reuse
@@ -126,3 +127,10 @@ jobs:
             jq -c '{pgPod:.metadata.name,phase:.status.phase,deleting:(.metadata.deletionTimestamp!=null),containers:[.status.containerStatuses[]?|{name,ready,imageID,waiting:.state.waiting.reason,terminated:.state.terminated.reason}]}'
           kubectl -n "$SEALOS_NAMESPACE" --request-timeout=12s get deployment xpod-co xpod-cn ai-gateway xpod-inngest -o json |
             jq -c '{writers:[.items[]|{name:.metadata.name,wanted:.spec.replicas,ready:(.status.readyReplicas//0)}]}'
+      - name: Resume writers after the verified production PostgreSQL cutover
+        if: inputs.action == 'resume-pg17-writers' && inputs.environment == 'co'
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+          SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/pg17-production-resume.sh
