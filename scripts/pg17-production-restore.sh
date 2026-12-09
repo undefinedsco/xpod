@@ -35,6 +35,9 @@ unset KUBE_CONFIG_DATA
 
 kubectl -n "$ns" get pvc "$BACKUP_PVC" -o json |
   jq -e --arg owner "$backup_owner" '.metadata.labels["xpod-recovery-run"]==$owner and .status.phase=="Bound" and .spec.storageClassName=="openebs-lvmpv"' >/dev/null
+pull_refs=$(kubectl -n "$ns" get pod xpod-rdf-postgres-0 -o json |
+  jq -ce 'select(any(.metadata.ownerReferences[]?; .kind=="StatefulSet" and .uid=="916f5e78-579a-4d46-a41c-bc5fefe7f4a1")) |
+    .spec.imagePullSecrets | select(type=="array" and length>0 and all(.[]; .name|test("^[a-z0-9.-]+$")))')
 metadata=$(jq -cn --arg name "$name" --arg owner "$owner" '{name:$name,labels:{"xpod-recovery-run":$owner}}')
 jq -cn --argjson metadata "$metadata" '
   {apiVersion:"v1",kind:"PersistentVolumeClaim",metadata:$metadata,
@@ -68,9 +71,9 @@ for db in xpod_co xpod_cn; do
 done
 printf 'XPOD_RESTORE_VERIFIED %s %s\n' "$id" "$expected"
 RESTORE
-jq -cn --argjson metadata "$metadata" --arg source "$BACKUP_PVC" --arg name "$name"  --arg sha "$MANIFEST_SHA256" --rawfile restore "$work/restore" '
+jq -cn --argjson metadata "$metadata" --arg source "$BACKUP_PVC" --arg name "$name"  --arg sha "$MANIFEST_SHA256" --argjson pull "$pull_refs" --rawfile restore "$work/restore" '
  {apiVersion:"v1",kind:"Pod",metadata:$metadata,spec:{
-  automountServiceAccountToken:false,enableServiceLinks:false,restartPolicy:"Never",activeDeadlineSeconds:2400,
+  automountServiceAccountToken:false,enableServiceLinks:false,imagePullSecrets:$pull,restartPolicy:"Never",activeDeadlineSeconds:2400,
   securityContext:{fsGroup:999,seccompProfile:{type:"RuntimeDefault"}},
   volumes:[{name:"backup",persistentVolumeClaim:{claimName:$source,readOnly:true}},{name:"restore",persistentVolumeClaim:{claimName:$name}}],
   containers:[{name:"restore",image:"ccr.ccs.tencentyun.com/undefineds/xpod-rdf-postgres@sha256:08c6d0bd08e97541d7f8459288d01716685b67e490105ffdba024805c103c2f4",

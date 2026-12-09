@@ -6,6 +6,7 @@ work=$(mktemp -d)
 ns=$SEALOS_NAMESPACE
 name=pg17-recovery-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}
 owner="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+backup_claim=${REUSE_BACKUP_PVC:-$name}
 source=xpod-rdf-postgres-0
 expected_uid=916f5e78-579a-4d46-a41c-bc5fefe7f4a1
 expected_image=ccr.ccs.tencentyun.com/undefineds/xpod-rdf-postgres@sha256:ba4a58e3533d0bb1ceae0db9ac6f9a946ebb7f0c774c286e7a57b81052737bd5
@@ -51,6 +52,7 @@ jq -e --arg uid "$expected_uid" --arg image "$expected_image" --arg claim "$sour
 kubectl -n "$ns" get pvc "$source_claim" -o json |
   jq -e --arg uid "$expected_claim_uid" '.metadata.uid==$uid and .status.phase=="Bound" and .spec.storageClassName=="openebs-lvmpv"' >/dev/null
 username_ref=$(jq -ce '[.spec.containers[] | select(.name=="postgres") | .env[] | select(.name=="POSTGRES_USER") | .valueFrom.secretKeyRef] | select(length==1) | .[0] | select(.name=="rdf-parity-pg" and .key=="username")' "$work/source")
+pull_refs=$(jq -ce '.spec.imagePullSecrets | select(type=="array" and length>0 and all(.[]; .name|test("^[a-z0-9.-]+$")))' "$work/source")
 actual_system=$(kubectl -n "$ns" exec "$source" -c postgres -- sh -c 'pg_controldata "$PGDATA"' |
   awk -F ': *' '/^Database system identifier:/ {print $2}')
 [[ "$actual_system" == "$expected_system" ]]
@@ -79,11 +81,20 @@ jq -cn --argjson metadata "$metadata" --arg name "$name" --arg ns "$ns" '
    roleRef:{apiGroup:"rbac.authorization.k8s.io",kind:"Role",name:$name}}' > "$work/binding"
 create_owned rolebinding < "$work/binding"
 
-jq -cn --argjson metadata "$metadata" '
-  {apiVersion:"v1",kind:"PersistentVolumeClaim",metadata:$metadata,
-   spec:{storageClassName:"openebs-lvmpv",accessModes:["ReadWriteOnce"],resources:{requests:{storage:"30Gi"}}}}' > "$work/pvc"
-kubectl -n "$ns" create -f "$work/pvc" -o json |
-  jq -c '{backupPvc:.metadata.name,uid:.metadata.uid,capacity:.spec.resources.requests.storage}'
+if [[ "$backup_claim" == "$name" ]]; then
+  jq -cn --argjson metadata "$metadata" '
+    {apiVersion:"v1",kind:"PersistentVolumeClaim",metadata:$metadata,
+     spec:{storageClassName:"openebs-lvmpv",accessModes:["ReadWriteOnce"],resources:{requests:{storage:"30Gi"}}}}' |
+    kubectl -n "$ns" create -f - -o json |
+    jq -c '{backupPvc:.metadata.name,uid:.metadata.uid,capacity:.spec.resources.requests.storage}'
+else
+  [[ "$backup_claim" == pg17-recovery-48334852400-1 ]]
+  kubectl -n "$ns" get pvc "$backup_claim" -o json |
+    jq -e -c 'select(.metadata.uid=="8f1e82d7-f670-40bb-a7fc-8c4a3574630a" and .metadata.labels["xpod-recovery-run"]=="48334852400-1" and .spec.storageClassName=="openebs-lvmpv") |
+      {backupPvc:.metadata.name,uid:.metadata.uid,capacity:.spec.resources.requests.storage}'
+  kubectl -n "$ns" get pods -o json |
+    jq -e --arg backup "$backup_claim" 'all(.items[]; all(.spec.volumes[]?; .persistentVolumeClaim.claimName!=$backup))' >/dev/null
+fi
 
 cat > "$work/backup" <<'BACKUP'
 set -eu
@@ -104,13 +115,13 @@ checksum=$(sha256sum /recovery/backup/backup_manifest | cut -d' ' -f1)
 completed=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 printf 'XPOD_BACKUP_VERIFIED %s %s %s %s\n' "$started" "$completed" "$id" "$checksum" | tee /recovery/verified.txt
 BACKUP
-jq -cn --argjson metadata "$metadata" --arg name "$name" --arg ns "$ns" --arg source "$source"   --arg image "$expected_image" --arg system "$expected_system" --argjson user "$username_ref"   --rawfile script "$work/backup" '
+jq -cn --argjson metadata "$metadata" --arg name "$name" --arg ns "$ns" --arg source "$source"   --arg image "$expected_image" --arg system "$expected_system" --argjson user "$username_ref" --argjson pull "$pull_refs" --arg backup "$backup_claim"   --rawfile script "$work/backup" '
   {apiVersion:"v1",kind:"Pod",metadata:$metadata,spec:{
-   serviceAccountName:$name,automountServiceAccountToken:false,enableServiceLinks:false,
+   serviceAccountName:$name,automountServiceAccountToken:false,enableServiceLinks:false,imagePullSecrets:$pull,
    restartPolicy:"Never",activeDeadlineSeconds:3450,terminationGracePeriodSeconds:15,
    securityContext:{fsGroup:999,seccompProfile:{type:"RuntimeDefault"}},
    volumes:[
-     {name:"backup",persistentVolumeClaim:{claimName:$name}},
+     {name:"backup",persistentVolumeClaim:{claimName:$backup}},
      {name:"api",projected:{sources:[
        {serviceAccountToken:{path:"token",expirationSeconds:7200}},
        {configMap:{name:"kube-root-ca.crt",items:[{key:"ca.crt",path:"ca.crt"}]}},
