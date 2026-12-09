@@ -91,3 +91,14 @@ kubectl -n "$ns" exec -i "$pod" -c "$container" -- node - <<'NODE'
   }
 })().catch(() => { process.stderr.write('Production inventory: database client unavailable\n'); process.exitCode = 1; });
 NODE
+
+if [[ "$XPOD_DEPLOYMENT" == xpod-co ]]; then
+  receiver=$(jq -r '[.items[] | select(.metadata.name == "pg17-backup-receiver-rc398aib57f9827" and .metadata.uid == "1dff6631-386f-4218-be26-6b8a4912e569" and .status.phase == "Running" and any(.spec.volumes[]?; .persistentVolumeClaim.claimName == "pg17-backup-rc398aib57f9827"))] | first | .metadata.name // empty' "$work/pods")
+  if [[ -n "$receiver" ]]; then
+    kubectl -n "$ns" exec "$receiver" -c receiver -- sh -c '
+      find /backup -maxdepth 4 -type f \( -name "backup_manifest" -o -name "*.tar" -o -name "*.tar.gz" -o -name "*.tar.zst" -o -name "*.backup" -o -name "*.dump" -o -name "*.sha256" \) -exec stat -c "%Y %s" {} +
+    ' | jq -Rsc 'split("\n") | map(select(test("^[0-9]+ [0-9]+$")) | split(" ") | {modifiedUtc:(.[0]|tonumber|todateiso8601),bytes:(.[1]|tonumber)}) | {backupArchiveMetadata:.}'
+  else
+    printf '%s\n' '{"backupReceiverIdentity":"unconfirmed"}'
+  fi
+fi
