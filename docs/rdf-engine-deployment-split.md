@@ -293,7 +293,7 @@ CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览�
 
 候选与 stable 已移除 macOS QLever 作业和归档依赖。`local-embedded-rdf3x` 门禁要求本轮应用镜像通过 16 条 SQLite RDF 用例和 9 条检索场景。正式 Node 与 Bun npm 消费者从安装后的包重跑同一套 SQLite 验收，并核对平台包的 Source。
 
-[CSS preview.2 发布作业](https://github.com/undefinedsco/xpod/actions/runs/48127820173/attempts/2) 的四个平台均通过归档安装及 Bun、Node 启动，构建报告记录解包为 315,438,722 字节。npm `@undefineds.co/xpod-css@0.1.0-preview.2` 已可下载，核对的 SHA-256 为 `d67d3b74a5aef587d140c00dfc91fddd701fbddc2f53ab4f5402a96acba917bd`，与候选安装归档一致。[发布验证第四次尝试](https://github.com/undefinedsco/xpod/actions/runs/48127820173/attempts/4) 已结束，Linux x64、Linux arm64、macOS x64 和 macOS arm64 从 npm 复装后，各通过 8 项检查，包含 Bun、Node 的 OIDC discovery。注册表归档原件为 16200014346。npm `next` 指向 `0.1.0-preview.2`，`latest` 仍指向 `0.1.0-preview.1`。
+[CSS preview.2 发布作业](https://github.com/undefinedsco/xpod/actions/runs/48127820173/attempts/2) 的四个平台均通过归档安装及 Bun、Node 启动，构建报告记录解包为 315,438,722 字节。npm `@undefineds.co/xpod-css@0.1.0-preview.2` 已可下载，核对的 SHA-256 为 `d67d3b74a5aef587d140c00dfc91fddd701fbddc2f53ab4f5402a96acba917bd`，与候选安装归档一致。[发布验证第四次尝试](https://github.com/undefinedsco/xpod/actions/runs/48127820173/attempts/4) 已结束，Linux x64、Linux arm64、macOS x64 和 macOS arm64 从 npm 复装后，各通过 8 项检查，包含 Bun、Node 的 OIDC discovery。注册表归档原件为 16200014346。该轮验证后，npm `next` 已指向 `0.1.0-preview.2`，`latest` 当时仍为 `0.1.0-preview.1`。2026-12-10 复核注册表时，两个标签均已指向 `0.1.0-preview.2`，并重新下载归档校验了上述 SHA-256。
 
 ### E6 应用镜像与数据库边界
 
