@@ -11,22 +11,41 @@ on:
           - co
           - cn
         default: co
+      action:
+        description: Read-only inspection or isolated PG17 physical backup
+        type: choice
+        options:
+          - inspect
+          - backup-pg17
+        default: inspect
 
 permissions:
   contents: read
+
+concurrency:
+  group: pg17-production-recovery-protected
+  cancel-in-progress: false
 
 jobs:
   diagnose:
     name: Diagnose .${{ inputs.environment }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Read production inventory
+        if: inputs.action != 'backup-pg17'
         env:
           KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
           SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
           XPOD_DEPLOYMENT: xpod-${{ inputs.environment }}
         run: bash scripts/pg17-production-inventory.sh
+      - name: Create and verify isolated physical backup
+        if: inputs.action == 'backup-pg17' && inputs.environment == 'co'
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+          SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
+        run: bash scripts/pg17-production-backup.sh
