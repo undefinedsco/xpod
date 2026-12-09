@@ -71,6 +71,9 @@ describe('promoting a version module-release already published', () => {
     expect(runs).toContain('refs/heads/staging');
     expect(runs).toContain('promote-existing.ts');
     expect(runs).toContain('already points at');
+    // A missing tag answers 404 with a body on stdout; only the exit status says it is absent.
+    expect(runs).toContain('if existing="$(gh api');
+    expect(runs).not.toContain('|| true)"');
     expect(/bun install|module-producer|build-package|npm publish/u.test(runs)).toBe(false);
     // No build or publish job starts in promote mode.
     for (const name of ['build', 'api-targets', 'css-targets', 'afs-native']) expect(workflow.jobs[name].if).toContain("inputs.mode != 'promote'");
