@@ -183,8 +183,8 @@ describe('module release workflow', () => {
   it('gives the signing permission and the npm token only to the jobs that publish or promote', () => {
     for (const [name, job] of Object.entries(jobs)) {
       expect(job.permissions?.['id-token'] === 'write').toBe(name === 'publish');
-      expect(Boolean(job.env?.NODE_AUTH_TOKEN)).toBe(name === 'publish' || name === 'promote');
-      expect(job.permissions?.contents === 'write').toBe(name === 'promote');
+      expect(Boolean(job.env?.NODE_AUTH_TOKEN)).toBe(['publish', 'promote', 'promote-existing'].includes(name));
+      expect(job.permissions?.contents === 'write').toBe(name === 'promote' || name === 'promote-existing');
     }
     expect(workflow.permissions).toEqual({ contents: 'read' });
   });
@@ -232,7 +232,7 @@ describe('module release workflow', () => {
     expect(commands).toContain('scripts/api-module-producer.py --target linux-x64');
     expect(commands).toContain('--notice-supplement packages/xpod-api/notice-supplements');
     // Every module's check mode installs with the CLI and client built from the same source.
-    expect(jobs.build.if).toBe("${{ inputs.module == 'cli' || inputs.mode == 'check' }}");
+    expect(jobs.build.if).toBe("${{ inputs.mode != 'promote' && (inputs.module == 'cli' || inputs.mode == 'check') }}");
     expect(jobs.check.if).toBe("${{ inputs.module == 'cli' }}");
     expect(build.needs).toEqual(['api-targets', 'build']);
     expect(jobs['api-build'].if).toContain("inputs.mode == 'publish' || needs.build.result == 'success'");
@@ -256,7 +256,9 @@ describe('module release workflow', () => {
   });
   it('releases the CLI, the API, CSS and AFS; the Pi durable library ships inside the API', () => {
     expect(workflow.on.workflow_dispatch.inputs.module.options).toEqual(['cli', 'api', 'css', 'afs']);
-    expect(workflow.on.workflow_dispatch.inputs.version).toBeUndefined();
+    // Publish versions come from package.json; only promote mode reads an input version.
+    expect(workflow.on.workflow_dispatch.inputs.version.description).toContain('promote mode only');
+    expect(JSON.stringify(Object.entries(workflow.jobs).filter(([name]) => name !== 'promote-existing'))).not.toContain('inputs.version');
     expect(Object.keys(workflow.jobs).filter(name => name.includes('pi-durable'))).toEqual([]);
   });
 

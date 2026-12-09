@@ -61,15 +61,18 @@ describe('promoting a version module-release already published', () => {
   });
 
   it('promotes from staging only, without building, and never moves an existing tag', () => {
-    const workflow = parse(readFileSync(path.resolve(import.meta.dir, '../../.github/workflows/module-promote.yml'), 'utf8'));
-    expect(Object.keys(workflow.on)).toEqual(['workflow_dispatch']);
-    expect(workflow.permissions).toEqual({ contents: 'read' });
-    const job = workflow.jobs.promote;
+    const workflow = parse(readFileSync(path.resolve(import.meta.dir, '../../.github/workflows/module-release.yml'), 'utf8'));
+    expect(workflow.on.workflow_dispatch.inputs.mode.options).toContain('promote');
+    expect(workflow.on.workflow_dispatch.inputs.version.type).toBe('string');
+    const job = workflow.jobs['promote-existing'];
+    expect(job.if).toBe("${{ inputs.mode == 'promote' }}");
     expect(job.permissions).toEqual({ contents: 'write' });
     const runs = job.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
     expect(runs).toContain('refs/heads/staging');
     expect(runs).toContain('promote-existing.ts');
     expect(runs).toContain('already points at');
     expect(/bun install|module-producer|build-package|npm publish/u.test(runs)).toBe(false);
+    // No build or publish job starts in promote mode.
+    for (const name of ['build', 'api-targets', 'css-targets', 'afs-native']) expect(workflow.jobs[name].if).toContain("inputs.mode != 'promote'");
   });
 });
