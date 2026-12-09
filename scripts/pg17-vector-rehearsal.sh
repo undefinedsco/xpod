@@ -47,10 +47,17 @@ test ! -e /restore/pgdata/recovery.signal
 mkdir -m 700 /tmp/xpod-vector
 export PGHOST=/tmp/xpod-vector PGPORT=15433
 printf 'XPOD_PGVECTOR_PHASE boot\n'
+mode=$(stat -c '%a' /restore/pgdata)
+case "$mode" in 700|750) ;; *) chmod 0700 /restore/pgdata;; esac
+printf 'XPOD_PGVECTOR_MODE %s\n' "$mode"
 trap 'pg_ctl -D /restore/pgdata -m fast -w stop >/tmp/xpod-vector/stop.log 2>&1 || true' EXIT
 if ! pg_ctl -D /restore/pgdata -l /tmp/xpod-vector/postgres.log -w -t 180 start   -o "-c data_directory=/restore/pgdata -c listen_addresses= -c unix_socket_directories=/tmp/xpod-vector -c port=15433 -c archive_mode=off -c ssl=off -c default_transaction_read_only=on"; then
   if grep -qi 'lock file.*already exists' /tmp/xpod-vector/postgres.log; then
     printf 'XPOD_PGVECTOR_FAILURE boot-existing-lock\n'
+  elif grep -qi 'has invalid permissions' /tmp/xpod-vector/postgres.log; then
+    printf 'XPOD_PGVECTOR_FAILURE boot-data-directory-mode\n'
+  elif grep -qi 'could not open\|could not access' /tmp/xpod-vector/postgres.log; then
+    printf 'XPOD_PGVECTOR_FAILURE boot-file-access\n'
   else
     printf 'XPOD_PGVECTOR_FAILURE boot-postgres\n'
   fi
@@ -101,7 +108,7 @@ REHEARSE
 jq -cn --arg name "$name" --arg claim "$claim" --argjson pull "$pull" --rawfile script "$work/rehearse" '
  {apiVersion:"v1",kind:"Pod",metadata:{name:$name},spec:{
   automountServiceAccountToken:false,enableServiceLinks:false,restartPolicy:"Never",activeDeadlineSeconds:450,
-  imagePullSecrets:$pull,securityContext:{fsGroup:999,seccompProfile:{type:"RuntimeDefault"}},
+  imagePullSecrets:$pull,securityContext:{fsGroup:999,fsGroupChangePolicy:"OnRootMismatch",seccompProfile:{type:"RuntimeDefault"}},
   volumes:[{name:"restore",persistentVolumeClaim:{claimName:$claim}}],
   containers:[{name:"rehearse",image:"ccr.ccs.tencentyun.com/undefineds/xpod-rdf-postgres@sha256:08c6d0bd08e97541d7f8459288d01716685b67e490105ffdba024805c103c2f4",
    command:["/bin/sh","-c",$script],env:[{name:"PGUSER",valueFrom:{secretKeyRef:{name:"rdf-parity-pg",key:"username"}}}],
@@ -115,7 +122,7 @@ for ((i=0; i<50; i++)); do
   phase=$(k get pod "$name" -o jsonpath='{.status.phase}') || exit 1
   case "$phase" in
     Succeeded) k logs "$name" -c rehearse | awk '/^XPOD_PGVECTOR_REHEARSAL / { print; n++ } END { exit n!=2 }'; exit ;;
-    Failed) k logs "$name" -c rehearse | awk '/^XPOD_PGVECTOR_(PHASE|FAILURE) [a-z0-9_-]+$/ {print}'
+    Failed) k logs "$name" -c rehearse | awk '/^XPOD_PGVECTOR_(PHASE|FAILURE|MODE) [a-z0-9_-]+$/ {print}'
       k get pod "$name" -o json | jq -c '[.status.containerStatuses[]? | {exit:.state.terminated.exitCode,reason:.state.terminated.reason}]'; exit 1 ;;
   esac
   sleep 8
