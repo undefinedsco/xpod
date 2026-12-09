@@ -134,3 +134,20 @@ jobs:
           SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/pg17-production-resume.sh
+      - name: Read writer container readiness details
+        if: inputs.action == 'observe-pg17' && inputs.environment == 'co'
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+          SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          kube=$(mktemp)
+          trap 'rm "$kube"' EXIT
+          printf '%s' "$KUBE_CONFIG_DATA" | base64 -d > "$kube"
+          unset KUBE_CONFIG_DATA
+          export KUBECONFIG="$kube"
+          kubectl -n "$SEALOS_NAMESPACE" --request-timeout=12s get pods -o json |
+            jq -c '{writerPods:[.items[] | select(.metadata.name|test("^(xpod-(co|cn|inngest)|ai-gateway)-")) |
+              {pod:.metadata.name,phase:.status.phase,conditions:[.status.conditions[]?|{type,status,reason}],
+               containers:[.status.containerStatuses[]?|{name,ready,restartCount,waiting:.state.waiting.reason,exit:.lastState.terminated.exitCode}]}]}'
