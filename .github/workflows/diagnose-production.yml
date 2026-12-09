@@ -155,7 +155,7 @@ jobs:
             jq -c '{writerPods:[.items[] | select(.metadata.name|test("^(xpod-(co|cn|inngest)|ai-gateway)-")) |
               {pod:.metadata.name,phase:.status.phase,conditions:[.status.conditions[]?|{type,status,reason}],
                containers:[.status.containerStatuses[]?|{name,ready,restartCount,waiting:.state.waiting.reason,exit:.lastState.terminated.exitCode}]}]}'
-      - name: Rehearse the exact pgvector update on the isolated restore
+      - name: Rehearse pgvector and product native SQL on the isolated restore
         if: inputs.action == 'rehearse-pgvector' && inputs.environment == 'co'
         env:
           KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}

@@ -85,6 +85,26 @@ SELECT extversion = '0.8.7' AND '[1,0]'::vector <-> '[0,0]'::vector = 1
   AND (xpod_rdf.native_sparql_capabilities()->>'ready')::boolean
   AND (xpod_rdf.native_sparql_capabilities()->>'abiVersion')::integer=1
 FROM pg_extension WHERE extname='vector';
+-- Exercise the application-facing SQL entry point on the restored clone.
+-- The native implementation may initialize planner statistics. The entire
+-- probe, including its extension update, stays inside the rollback.
+WITH sparql AS MATERIALIZED (
+  SELECT xpod_rdf.native_sparql_query(
+    'BASE <https://example.invalid/> SELECT (CONCAT("xpod-runtime-", "read") AS ?value) WHERE {}',
+    jsonb_build_object(
+      'basePath', 'https://example.invalid/',
+      'defaultDataset', 'physical',
+      'operation', 'queryBindings',
+      'acceptMediaType', 'application/sparql-results+json',
+      'timeoutMs', 5000,
+      'accessScope', jsonb_build_object('basePath', 'https://example.invalid/', 'mode', 'read', 'resolved', true)
+    )
+  )::jsonb AS result
+)
+SELECT result->>'status' = 'ok'
+  AND (result->>'body')::jsonb #>> '{results,bindings,0,value,value}' = 'xpod-runtime-read'
+  AND to_tsvector('simple', 'native query smoke') @@ plainto_tsquery('simple', 'query')
+FROM sparql;
 ROLLBACK;
 SELECT extversion = '0.8.6' FROM pg_extension WHERE extname='vector';
 SQL
@@ -98,11 +118,11 @@ SQL
     fi
     exit 1
   fi
-  if [ "$result" != "$(printf 't\nt')" ]; then
+  if [ "$result" != "$(printf 't\nt\nt')" ]; then
     printf 'XPOD_PGVECTOR_FAILURE result-mismatch\n'
     exit 1
   fi
-  printf 'XPOD_PGVECTOR_REHEARSAL %s target=0.8.7 vector=true abi=1 rollback=0.8.6\n' "$db"
+  printf 'XPOD_PGVECTOR_REHEARSAL %s target=0.8.7 vector=true abi=1 product-sparql=true postgres-text=true rollback=0.8.6\n' "$db"
 done
 REHEARSE
 jq -cn --arg name "$name" --arg claim "$claim" --argjson pull "$pull" --rawfile script "$work/rehearse" '
