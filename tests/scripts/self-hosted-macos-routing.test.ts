@@ -1,0 +1,34 @@
+import { describe, expect, it } from 'bun:test';
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { parse } from 'yaml';
+
+const dir = path.resolve(import.meta.dir, '../../.github/workflows');
+const workflows = readdirSync(dir).filter(file => file.endsWith('.yml'))
+  .map(file => ({ file, text: readFileSync(path.join(dir, file), 'utf8') }))
+  .map(row => ({ ...row, yaml: parse(row.text) }));
+const FORK_GUARD = 'github.event.pull_request.head.repo.full_name == github.repository';
+
+describe('optional self-hosted arm64 Mac', () => {
+  const routed = workflows.flatMap(({ file, yaml }) => Object.entries(yaml.jobs ?? {})
+    .filter(([, job]: [string, any]) => String(job['runs-on'] ?? '').includes('vars.MACOS_ARM64_RUNNER'))
+    .map(([name, job]: [string, any]) => ({ file, name, runsOn: String(job['runs-on']), triggers: Object.keys(yaml.on ?? {}) })));
+
+  it('is used by the release and package jobs that wait on hosted macOS capacity', () => {
+    expect(new Set(routed.map(row => row.file))).toEqual(new Set(['cli-package.yml', 'afs-js-archive-consumer.yml', 'module-release.yml']));
+  });
+
+  it('never runs a fork pull request on the self-hosted Mac', () => {
+    for (const row of routed) {
+      if (row.triggers.includes('pull_request') || row.triggers.includes('pull_request_target')) {
+        expect(`${row.file}:${row.name} ${row.runsOn.includes(FORK_GUARD)}`).toBe(`${row.file}:${row.name} true`);
+      } else {
+        expect(row.triggers).toEqual(['workflow_dispatch']);
+      }
+    }
+  });
+
+  it('falls back to the hosted runner when the variable is unset', () => {
+    for (const row of routed) expect(/\|\| matrix\.(os|runner) \}\}$/u.test(row.runsOn)).toBe(true);
+  });
+});
