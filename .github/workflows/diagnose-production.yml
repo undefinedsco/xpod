@@ -22,6 +22,7 @@ on:
           - plan-pg17-rollout
           - pg17-live-metadata
           - cutover-pg17
+          - observe-pg17
         default: inspect
       backup_pvc:
         description: Verified backup PVC to restore or the recorded empty backup PVC to reuse
@@ -41,7 +42,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ contains(fromJSON('["inspect","observe-backup","plan-pg17-rollout","pg17-live-metadata"]'), inputs.action) && format('pg17-observe-{0}', github.run_id) || 'pg17-production-recovery-protected' }}
+  group: ${{ contains(fromJSON('["inspect","observe-backup","plan-pg17-rollout","pg17-live-metadata","observe-pg17"]'), inputs.action) && format('pg17-observe-{0}', github.run_id) || 'pg17-production-recovery-protected' }}
   cancel-in-progress: false
 
 jobs:
@@ -105,3 +106,23 @@ jobs:
           MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/pg17-production-cutover.sh
+      - name: Observe PG and writer rollout
+        if: inputs.action == 'observe-pg17' && inputs.environment == 'co'
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+          SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          kube=$(mktemp)
+          trap 'rm "$kube"' EXIT
+          printf '%s' "$KUBE_CONFIG_DATA" | base64 -d > "$kube"
+          unset KUBE_CONFIG_DATA
+          export KUBECONFIG="$kube"
+          kubectl -n "$SEALOS_NAMESPACE" --request-timeout=12s get statefulset xpod-rdf-postgres -o json |
+            jq -c '{pgWorkload:.metadata.name,ready:(.status.readyReplicas//0),image:(.spec.template.spec.containers[]|select(.name=="postgres")|.image)}'
+          kubectl -n "$SEALOS_NAMESPACE" --request-timeout=12s get pod xpod-rdf-postgres-0 --ignore-not-found -o json |
+            jq -c '{pgPod:.metadata.name,phase:.status.phase,deleting:(.metadata.deletionTimestamp!=null),containers:[.status.containerStatuses[]?|{name,ready,imageID,waiting:.state.waiting.reason,terminated:.state.terminated.reason}]}'
+          kubectl -n "$SEALOS_NAMESPACE" --request-timeout=12s get deployment xpod-co xpod-cn ai-gateway xpod-inngest -o json |
+            jq -c '{writers:[.items[]|{name:.metadata.name,wanted:.spec.replicas,ready:(.status.readyReplicas//0)}]}'
