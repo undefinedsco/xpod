@@ -27,6 +27,7 @@ on:
           - rehearse-pgvector
           - inspect-pgvector-sql
           - apply-pgvector
+          - smoke-native-pg17
         default: inspect
       backup_pvc:
         description: Verified backup PVC to restore or the recorded empty backup PVC to reuse
@@ -46,7 +47,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ contains(fromJSON('["inspect","observe-backup","plan-pg17-rollout","pg17-live-metadata","observe-pg17","inspect-pgvector-sql"]'), inputs.action) && format('pg17-observe-{0}', github.run_id) || 'pg17-production-recovery-protected' }}
+  group: ${{ contains(fromJSON('["inspect","observe-backup","plan-pg17-rollout","pg17-live-metadata","observe-pg17","inspect-pgvector-sql","smoke-native-pg17"]'), inputs.action) && format('pg17-observe-{0}', github.run_id) || 'pg17-production-recovery-protected' }}
   cancel-in-progress: false
 
 jobs:
@@ -173,3 +174,9 @@ jobs:
           SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/pg17-vector-production-update.sh
+      - name: Execute a bounded read-only native query in both production databases
+        if: inputs.action == 'smoke-native-pg17' && inputs.environment == 'co'
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+          SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
+        run: bash scripts/pg17-native-query-smoke.sh
