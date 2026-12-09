@@ -21,18 +21,12 @@ jobs:
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
     steps:
-      - name: Set up kubeconfig
-        run: |
-          mkdir -p ~/.kube
-          echo "${{ secrets.KUBE_CONFIG_DATA }}" | base64 -d > ~/.kube/config
-
-      - name: Capture Xpod state
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read production inventory
         env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
           SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
           XPOD_DEPLOYMENT: xpod-${{ inputs.environment }}
-        run: |
-          kubectl -n "$SEALOS_NAMESPACE" get deploy,rs,pods -o wide
-          kubectl -n "$SEALOS_NAMESPACE" describe deployment "$XPOD_DEPLOYMENT"
-          kubectl -n "$SEALOS_NAMESPACE" describe pods -l app=$XPOD_DEPLOYMENT
-          kubectl -n "$SEALOS_NAMESPACE" logs -l app=$XPOD_DEPLOYMENT --all-containers=true --tail=300 --prefix=true --max-log-requests=10 || true
-          kubectl -n "$SEALOS_NAMESPACE" logs -l app=$XPOD_DEPLOYMENT --all-containers=true --previous --tail=300 --prefix=true --max-log-requests=10 || true
+        run: bash scripts/pg17-production-inventory.sh
