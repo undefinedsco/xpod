@@ -20,7 +20,7 @@ printf 'XPOD_VECTOR_UPDATE_SQL '
 sha256sum "$file" | cut -d' ' -f1
 awk 'NF && $1 !~ /^--/ && $1 !~ /^\\echo/ { count++ } END { print "XPOD_VECTOR_UPDATE_STATEMENT_LINES", count+0 }' "$file"
 awk '
-  /^[[:space:]]*(ALTER|CREATE|DROP|UPDATE|DELETE|INSERT|TRUNCATE|GRANT|REVOKE)[[:space:]]/ {
+  toupper($1) ~ /^(ALTER|CREATE|DROP|UPDATE|DELETE|INSERT|TRUNCATE|GRANT|REVOKE)$/ {
     first=toupper($1)
     second=toupper($2)
     if (second ~ /^[A-Z_]+$/) print "XPOD_VECTOR_UPDATE_OPERATION", first, second
