@@ -51,8 +51,8 @@ export interface AiConfigCapabilities {
 }
 
 export type AiConfigRebuildTarget = 'fts' | 'vector' | 'all';
-export interface AiConfigRebuildJob { id: string; target: AiConfigRebuildTarget; status: 'queued' | 'running' | 'succeeded' | 'failed'; createdAt: string; startedAt?: string; completedAt?: string; progress?: number; error?: string }
-export interface AiConfigLifecycleSnapshot { configurationVersion?: string; pending: number; recent: AiConfigRebuildJob[] }
+export interface AiConfigRebuildJob { id: string; target: AiConfigRebuildTarget; status: 'queued' | 'running' | 'succeeded' | 'failed'; createdAt: string; startedAt?: string; completedAt?: string; progress?: number; error?: string; retryAt?: string }
+export interface AiConfigLifecycleSnapshot { configurationVersion?: string; pending: number; recent: AiConfigRebuildJob[]; automaticPending?: Array<{ reason: string; count: number }> }
 
 export interface AiConfigResponse {
   config: AiConfigPolicy;
@@ -105,7 +105,21 @@ export async function testAiConfigModel(
     const message = typeof payload?.error === 'string' ? payload.error : payload?.error?.message;
     throw new Error(message ?? 'Model readiness probe failed');
   }
-  await response.arrayBuffer();
+  const result = await response.json().catch(() => undefined) as {
+    error?: unknown;
+    choices?: Array<{ message?: { content?: unknown } } | null>;
+    data?: Array<{ embedding?: unknown } | null>;
+  } | null | undefined;
+  const valid = embedding
+    ? Array.isArray(result?.data) && result.data.some(item =>
+      Array.isArray(item?.embedding) && item.embedding.length > 0 && item.embedding.every(Number.isFinite))
+    : Array.isArray(result?.choices) && result.choices.some(item => {
+      const content = item?.message?.content;
+      return typeof content === 'string' && content.trim().length > 0;
+    });
+  if (!valid || result?.error) {
+    throw new Error(embedding ? 'Model probe returned no valid embedding' : 'Model probe returned no chat content');
+  }
 }
 
 function currentOriginApiUrl(path: string): string {

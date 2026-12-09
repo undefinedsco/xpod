@@ -43,11 +43,11 @@ describe('Docker runtime workspace packaging', () => {
 
   it('installs the service workspace closure before copying it into the runtime image', async () => {
     const dockerfile = await readFile(new URL('../../Dockerfile', import.meta.url), 'utf8');
-    expect(dockerfile).toContain('FROM node:22-bookworm AS build');
-    expect(dockerfile).toContain('FROM qlever-local-runtime AS runtime');
+    expect(dockerfile).toContain('FROM node:24.23.0-bookworm AS build');
+    expect(dockerfile).toContain('FROM node:24.23.0-bookworm-slim AS runtime');
     expect(dockerfile).toContain('COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun');
     expect(dockerfile).toContain('bun --no-env-file dist/runtime/service-entry.js start');
-    const runtimeStage = dockerfile.slice(dockerfile.indexOf('FROM qlever-local-runtime AS runtime'));
+    const runtimeStage = dockerfile.slice(dockerfile.indexOf('FROM node:24.23.0-bookworm-slim AS runtime'));
 
     expect(dockerfile).toContain('service-pack-cache service');
     expect(dockerfile).toContain('cd /service && bun install --production');
@@ -56,7 +56,7 @@ describe('Docker runtime workspace packaging', () => {
     expect(runtimeStage).not.toContain('COPY --from=build /app/packages');
     expect(runtimeStage).not.toContain('COPY --from=build /app/desktop');
     expect(runtimeStage).not.toContain('COPY --from=build /app/ui');
-    expect(runtimeStage).toContain('XPOD_QLEVER_LOCAL_RUNTIME_COMMAND=/opt/xpod/qlever/bin/xpod_qlever_local_runtime');
+    expect(dockerfile).not.toMatch(/XPOD_QLEVER_LOCAL_RUNTIME|qlever-local-runtime/);
   });
 
   it('includes every exact normal SDK cold/incremental COPY source in the build context', async () => {
@@ -67,7 +67,6 @@ describe('Docker runtime workspace packaging', () => {
     for (const file of [
       '.dockerignore',
       'scripts/lib/module-artifact-limits.json',
-      'scripts/lib/independent-admission/normal-sdk-gates.json',
       'scripts/agentfs-native-ci/supervise.py',
       'docker/qlever-runtime-sdk/Dockerfile.normal',
       'docker/qlever-runtime-sdk/Dockerfile.normal.incremental',
@@ -77,10 +76,12 @@ describe('Docker runtime workspace packaging', () => {
       expect(lines.filter(line => line === `!${file}`), file).toHaveLength(1);
     }
     expect(lines).toContain('!qlever/');
+    // The SDK gates sit under qlever/, which the line above already admits.
+    expect(existsSync(path.join(new URL('../../', import.meta.url).pathname, 'qlever/normal-sdk-gates.json'))).toBe(true);
     const dockerfiles = await Promise.all(['Dockerfile.normal', 'Dockerfile.normal.incremental'].map(file =>
       readFile(new URL(`../../docker/qlever-runtime-sdk/${file}`, import.meta.url), 'utf8')));
     for (const dockerfile of dockerfiles) {
-      expect(dockerfile).toContain('COPY scripts/lib/independent-admission/normal-sdk-gates.json');
+      expect(dockerfile).toContain('COPY qlever/normal-sdk-gates.json');
       expect(dockerfile).toContain('COPY scripts/lib/module-artifact-limits.json');
       expect(dockerfile).toContain('COPY scripts/agentfs-native-ci/supervise.py');
     }

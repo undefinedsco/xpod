@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { collectJavascriptNotices } from '../src/javascript-notices';
+import { PORTABLE_JAVASCRIPT_TARGET, collectJavascriptNotices } from '../src/javascript-notices';
 import { bunBundleEnvironment } from '../src/native-target';
 import { externalRuntimeLauncher } from '../src/launcher';
 
@@ -45,7 +45,7 @@ for (const [entryName, filename, format, profile] of [['npm-entry', 'xpod.mjs', 
   }
   collectJavascriptNotices({ dependencyRoots, metafile: canonicalMetadata, stageRoot: packageRoot, repoRoot,
     canonicalSources: hostBindings,
-    destination: path.join(output, 'licenses', profile), target: `${process.platform}-${process.arch}`, cli: payload,
+    destination: path.join(output, 'licenses', profile), target: PORTABLE_JAVASCRIPT_TARGET, cli: payload,
     bunVersion: process.versions.bun ?? 'unknown', supplements: path.join(packageRoot, 'licenses/javascript'),
     generated: path.join(packageRoot, 'licenses/javascript/generated', process.versions.bun ?? 'unknown'), generatedProfile: profile });
   console.log(`CLI ${version} ${profile}: ${inputs.length} inputs, no CSS/API/AFS runtime payload`);
@@ -60,7 +60,7 @@ const canonicalOutputMetadata = outputMetadata.replace(/\.json$/u, '.canonical.j
 writeFileSync(canonicalOutputMetadata, canonicalBuildMetafile(readFileSync(outputMetadata)));
 collectJavascriptNotices({ dependencyRoots, metafile: canonicalOutputMetadata, stageRoot: packageRoot, repoRoot,
   destination: path.join(output, 'licenses/output'), sharedObjectRoot: path.join(output, 'licenses/core/objects'),
-  target: `${process.platform}-${process.arch}`, cli: path.join(output, 'output.mjs'), bunVersion: process.versions.bun ?? 'unknown',
+  target: PORTABLE_JAVASCRIPT_TARGET, cli: path.join(output, 'output.mjs'), bunVersion: process.versions.bun ?? 'unknown',
   generated: path.join(packageRoot, 'licenses/javascript/generated', process.versions.bun ?? 'unknown'), generatedProfile: 'output-esm' });
 const declarations = spawnSync('bun', ['x', '--no-install', 'tsc', '-p', 'tsconfig.client.json'], { cwd: packageRoot, stdio: 'inherit' });
 if (declarations.status !== 0) throw new Error('Client declarations failed');

@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { Parser } from 'n3';
+import { createSqliteRuntime } from '../../../packages/xpod-afs/src/sqlite/SqliteRuntime';
+import { RunProjectionOutbox } from '../../../src/api/runs/RunProjectionOutbox';
 import { drizzle } from '@undefineds.co/drizzle-solid';
 import { sessionResource } from '@undefineds.co/models';
 import { PodChatKitStore } from '../../../src/api/chatkit/pod-store';
@@ -35,6 +39,7 @@ function deferred() {
 function documentServer(initial: string) {
   let body = initial; let version = 1; let puts = 0; let conflicts = 0;
   let validator: string | undefined;
+  let loseAcknowledgement = false;
   const reached = deferred(); const release = deferred();
   const makeFetch = (pauseFirstRead = false): typeof fetch => {
     let first = true;
@@ -45,6 +50,10 @@ function documentServer(initial: string) {
           conflicts += 1; return new Response('', { status: 412 });
         }
         body = String(init.body); version += 1;
+        if (loseAcknowledgement) {
+          loseAcknowledgement = false;
+          throw new Error('Fixture lost the response after committing the Run');
+        }
         return new Response(null, { status: 204 });
       }
       const snapshot = body; const etag = validator ?? `"${version}"`;
@@ -53,6 +62,8 @@ function documentServer(initial: string) {
     }) as typeof fetch;
   };
   return { makeFetch, reached, release,
+    loseNextAcknowledgement() { loseAcknowledgement = true; },
+    get body() { return body; },
     values(subject: string, predicate: string) {
       return new Parser({ baseIRI: documentUrl }).parse(body)
         .filter(quad => quad.subject.value === subject && quad.predicate.value === predicate).map(quad => quad.object.value);
@@ -180,5 +191,141 @@ describe('Pod Run document cancellation compare-and-swap', () => {
     server.release.resolve(); await pending;
     expect(server.conflicts).toBe(1);
     expect(server.values(sessionIri, predicate)).toEqual(['completed']);
+  });
+});
+
+describe('local Run status projection', () => {
+  const scope = { webId: owner, podIri: pod, deviceId: 'mini', attemptId: 'attempt-1' };
+  const running = { runId, status: 'running' as const, startedAt: 2, updatedAt: 2, version: 1 };
+  const completed = { ...running, status: 'completed' as const, completedAt: 3, updatedAt: 3, version: 2 };
+  const dispatchFor = (seed = run('queued')) => ({
+    requireProjection: (requestedRunId: string) => ({
+      receipt: { requestId: 'accepted-request', runId: requestedRunId, targetDeviceId: scope.deviceId, attemptId: scope.attemptId },
+      seed,
+    }),
+    confirmProjectionInitialized: vi.fn(),
+  });
+
+  async function boundServer() {
+    const server = documentServer(seed('queued'));
+    const writer = client(server.makeFetch());
+    await writer.store.saveRun({ ...run('queued'), metadata: { label: 'keep-existing-metadata' } }, writer.context);
+    await writer.store.initializeAcceptedRun(dispatchFor(), runId, scope, writer.context);
+    return { server, writer, initialPuts: server.puts };
+  }
+
+  it('preserves an active legacy Run and requires a receipt before applying a projection', async () => {
+    const server = documentServer(seed());
+    const writer = client(server.makeFetch());
+    await expect(writer.store.projectRunStatus(running, scope, writer.context)).rejects.toThrow('accepted local execution');
+    await expect(writer.store.initializeAcceptedRun(dispatchFor(), runId, scope, writer.context))
+      .rejects.toThrow('cannot be attached');
+    expect(server.puts).toBe(0);
+  });
+
+  it('refuses to attach to a queued Run with different links', async () => {
+    const server = documentServer(seed('queued'));
+    const writer = client(server.makeFetch());
+    await writer.store.saveRun(run('queued'), writer.context);
+    await expect(writer.store.initializeAcceptedRun(dispatchFor({
+      ...run('queued'), thread: `${pod}.data/task/other/index.ttl#thread`,
+    }), runId, scope, writer.context)).rejects.toThrow('cannot be attached');
+    expect(server.puts).toBe(1);
+  });
+
+  it('uses the committed version after a lost acknowledgement without rewriting content', async () => {
+    const { server, writer, initialPuts } = await boundServer();
+    server.loseNextAcknowledgement();
+    const attempted = { ...completed, prompt: 'private new text', externalRunId: 'local-native-session' };
+    await expect(writer.store.projectRunStatus(attempted, scope, writer.context)).rejects.toThrow('lost the response');
+    const replacement = client(server.makeFetch());
+    await expect(replacement.store.projectRunStatus(completed, scope, replacement.context)).resolves.toEqual({ runId, version: 2 });
+    expect(server.puts).toBe(initialPuts + 1);
+    expect(server.values(iri, statusPredicate)).toEqual(['completed']);
+    expect(server.body).toContain('keep-existing-metadata');
+    expect(server.body).not.toContain('private new text');
+    expect(server.body).not.toContain('local-native-session');
+    expect(server.body).toContain('preserve this step');
+    await expect(replacement.store.projectRunStatus({ ...completed, completedAt: 4 }, scope, replacement.context))
+      .rejects.toThrow('another state');
+  });
+
+  it('advances the actual SQLite cursor after a Pod write was confirmed on restart', async () => {
+    const { server, initialPuts } = await boundServer();
+    let available = false;
+    const authenticated = server.makeFetch();
+    const network: typeof fetch = (input, init) => available
+      ? authenticated(input, init)
+      : Promise.reject(new Error('Fixture Pod is unreachable'));
+    const directory = '.test-data/pi-d2';
+    mkdirSync(directory, { recursive: true });
+    const scratch = mkdtempSync(join(directory, 'pod-projection-'));
+    const file = join(scratch, 'outbox.sqlite');
+    const runtime = createSqliteRuntime();
+    let database = runtime.openDatabase(file);
+    try {
+      let outbox = new RunProjectionOutbox(database, scope);
+      const writer = client(network);
+      const apply = (projection: typeof running | typeof completed) => writer.store.projectRunStatus(projection, scope, writer.context);
+      outbox.enqueue(running);
+      await expect(outbox.syncNext(projection => writer.store.projectRunStatus(projection, scope, writer.context)))
+        .rejects.toThrow('unreachable');
+      expect(outbox.cursor()).toBe(0);
+      available = true;
+      server.loseNextAcknowledgement();
+      await expect(outbox.syncNext(projection => writer.store.projectRunStatus(projection, scope, writer.context)))
+        .rejects.toThrow('lost the response');
+      expect(outbox.cursor()).toBe(0);
+      expect(server.puts).toBe(initialPuts + 1);
+      database.close();
+      database = runtime.openDatabase(file);
+      outbox = new RunProjectionOutbox(database, scope);
+      const replacement = client(network);
+      await expect(outbox.syncNext(projection => replacement.store.projectRunStatus(projection, scope, replacement.context)))
+        .resolves.toBe(true);
+      expect(outbox.cursor()).toBe(1);
+      expect(server.puts).toBe(initialPuts + 1);
+      outbox.enqueue(completed);
+      await apply(completed);
+      await expect(outbox.syncNext(projection => replacement.store.projectRunStatus(projection, scope, replacement.context)))
+        .resolves.toBe(true);
+      expect(outbox.cursor()).toBe(2);
+      expect(server.values(iri, statusPredicate)).toEqual(['completed']);
+      expect(server.puts).toBe(initialPuts + 2);
+    } finally {
+      database.close();
+      rmSync(scratch, { recursive: true });
+    }
+  });
+
+  it('keeps the later state when a delayed update loses the ETag race', async () => {
+    const { server } = await boundServer();
+    const early = client(server.makeFetch(true));
+    const late = client(server.makeFetch());
+    const delayed = early.store.projectRunStatus(running, scope, early.context);
+    await Promise.race([server.reached.promise, delayed.then(() => { throw new Error('expected pending read'); })]);
+    try {
+      await expect(late.store.projectRunStatus(completed, scope, late.context)).resolves.toEqual({ runId, version: 2 });
+    } finally {
+      server.release.resolve();
+    }
+    await expect(delayed).resolves.toEqual({ runId, version: 2 });
+    expect(server.conflicts).toBe(1);
+    expect(server.values(iri, statusPredicate)).toEqual(['completed']);
+    await expect(early.store.projectRunStatus({ ...completed, version: 3 }, { ...scope, attemptId: 'another' }, early.context))
+      .rejects.toThrow('another execution attempt');
+    await expect(early.store.projectRunStatus(completed, { ...scope, podIri: 'https://pod.test/wrong/' }, early.context))
+      .rejects.toThrow('authority does not match');
+  });
+
+  it('does not allow old saves or projection retries to clear cancellation', async () => {
+    const { server, writer } = await boundServer();
+    await writer.store.projectRunStatus(running, scope, writer.context);
+    await writer.store.saveRun({ ...run(), status: 'cancelled', cancelRequestedAt: 4, updatedAt: 4 }, writer.context);
+    await writer.store.saveRun({ ...run(), externalRunId: 'late-legacy-native-id' }, writer.context);
+    await expect(writer.store.projectRunStatus(completed, scope, writer.context)).resolves.toEqual({ runId, version: 2 });
+    expect(server.values(iri, statusPredicate)).toEqual(['cancelled']);
+    expect(server.values(iri, cancelPredicate)).toEqual(['1970-01-01T00:00:04.000Z']);
+    expect(server.body).not.toContain('late-legacy-native-id');
   });
 });

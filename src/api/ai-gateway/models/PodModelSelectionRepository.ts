@@ -7,8 +7,13 @@ import {
 } from '@undefineds.co/models';
 
 import type { AuthContext } from '../../auth/AuthContext';
-import { podAccessError, type PodAccessFetchProvider } from '../pod/OwnerPodAccess';
+import {
+  podAccessError,
+  taskCredentialFromInvocationAuth,
+  type PodAccessFetchProvider,
+} from '../pod/OwnerPodAccess';
 import { resolveOwnerPodBaseUrl, type PodBaseUrlResolver } from '../pod/PodBaseUrlResolver';
+import { isCollectionQueryUnsupported } from '../pod/collection-query';
 
 export type PodSelectedModelStatus = 'active' | 'inactive';
 
@@ -443,16 +448,25 @@ export class PodModelSelectionRepository {
     }
     const collection = db.select().from(aiProviderResource);
     if (typeof collection.execute !== 'function') return null;
-    const rows = await collection.execute();
-    return rows.find((row) => providerRowMatchesResourceId(row, id, webId)) ?? null;
+    try {
+      const rows = await collection.execute();
+      return rows.find((row) => providerRowMatchesResourceId(row, id, webId)) ?? null;
+    } catch (error) {
+      // The canonical document was absent. Plain LDP has no collection query
+      // for legacy aliases, but that does not prevent valid empty selection.
+      if (isCollectionQueryUnsupported(error)) return null;
+      throw error;
+    }
   }
 
   private async dbForOwner(owner: string, auth?: AuthContext): Promise<PodModelSelectionDb> {
     assertOwnerWebId(owner);
     assertAuthOwner(owner, auth);
     const podUrl = await resolveOwnerPodBaseUrl(owner, this.podBaseUrlResolver, auth);
+    const taskCredential = taskCredentialFromInvocationAuth(owner, auth);
     const trustedFetch = await this.podAccess?.getPodFetch(owner, {
       ...(auth ? { auth } : {}),
+      ...(taskCredential ? { taskCredential } : {}),
       podBaseUrl: podUrl,
     });
     if (!trustedFetch) {

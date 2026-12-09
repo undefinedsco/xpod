@@ -1,0 +1,20 @@
+diff --git a/src/engine/sparqlExpressions/StringExpressions.cpp b/src/engine/sparqlExpressions/StringExpressions.cpp
+--- a/src/engine/sparqlExpressions/StringExpressions.cpp
++++ b/src/engine/sparqlExpressions/StringExpressions.cpp
+@@ -7,6 +7,8 @@
+ #ifndef QLEVER_REDUCED_FEATURE_SET_FOR_CPP17
+ #include <boost/url.hpp>
+ #endif
++
++#include <absl/strings/ascii.h>
+ 
+ #include "backports/StartsWithAndEndsWith.h"
+ #include "engine/sparqlExpressions/LiteralExpression.h"
+@@ -570,6 +572,7 @@
+     } else if (!ad_utility::strIsLangTag(langTag.value())) {
+       return Id::makeUndefined();
+     } else {
++      absl::AsciiStrToLower(&langTag.value());
+       literal.value().addLanguageTag(std::move(langTag.value()));
+       return LiteralOrIri{std::move(literal.value())};
+     }

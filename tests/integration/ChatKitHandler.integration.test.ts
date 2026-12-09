@@ -6,6 +6,7 @@ import { ChatKitService } from '../../src/api/chatkit/service';
 import { InMemoryStore, type StoreContext } from '../../src/api/chatkit/store';
 import type { RunExecutionBackend, RunExecutionInput } from '../../src/api/runs/RunExecutionBackend';
 import type { AgentRuntimeEvent } from '../../src/api/runs/AgentRuntimeTypes';
+import { establishedUserItem, seedEstablishedChatThread } from '../helpers/establishedChatThread';
 
 class RecordingRuntimeBackend implements RunExecutionBackend {
   public readonly inputs: RunExecutionInput[] = [];
@@ -121,6 +122,28 @@ describe('ChatKitHandler Integration', () => {
       aiConnectionInvocationKeyIssuer: issuer,
       requireAiConnectionsInvocationKeyIssuer: true,
     });
+    // Established Thread owned by the authenticated handler identity. The
+    // transient-key contract is a continuation of that Thread, so its stored
+    // runtime pair is never re-declared as a new Agent conversation.
+    const thread = await seedEstablishedChatThread(store, {
+      userId: 'https://example.com/user#me',
+      auth: {
+        type: 'solid',
+        webId: 'https://example.com/user#me',
+        accountId: 'user-1',
+      },
+    }, {
+      workspace: `file://localhost${process.cwd()}`,
+      runtime: {
+        runner: { type: 'codex', protocol: 'pi' },
+        aiConnection: {
+          baseUrl: 'http://127.0.0.1:3000/v1',
+          model: 'linx',
+        },
+      },
+      threadId: 'chat/default/index.ttl#thread_handler_issuer',
+      items: [ establishedUserItem('chat/default/index.ttl#thread_handler_issuer', 0, 'earlier turn') ],
+    });
     registerChatKitRoutes(runtimeServer, { chatKitService: service });
     await runtimeServer.start();
     const runtimeBaseUrl = listeningBaseUrl(runtimeServer);
@@ -133,20 +156,11 @@ describe('ChatKitHandler Integration', () => {
           'Authorization': 'Bearer test-token',
         },
         body: JSON.stringify({
-          type: 'threads.create',
+          type: 'threads.add_user_message',
           params: {
-            workspace: `file://localhost${process.cwd()}`,
+            thread_id: thread.id,
             input: {
               content: [{ type: 'input_text', text: 'run securely' }],
-            },
-          },
-          metadata: {
-            runtime: {
-              runner: { type: 'pi', protocol: 'pi' },
-              aiConnection: {
-                baseUrl: 'http://127.0.0.1:3000/v1',
-                model: 'linx',
-              },
             },
           },
         }),
@@ -203,6 +217,7 @@ describe('ChatKitHandler Integration', () => {
     const service = new ChatKitService<StoreContext>({
       store,
       enableAgentRuntime: true,
+      acpExecutors: [ 'codex' ],
       runExecutionBackend: backend,
       aiConnectionInvocationKeyIssuer: issuer,
       requireAiConnectionsInvocationKeyIssuer: true,

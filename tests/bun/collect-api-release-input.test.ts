@@ -27,7 +27,7 @@ function fixture() {
     if (options.omit) { delete actual[options.omit]; rmSync(path.join(stage, options.omit), { force: true }); }
     const files = Object.entries(staleInventory ? bodies : actual).map(([file, body]) => ({ path: file, size: Buffer.byteLength(body), sha256: digest(Buffer.from(body)), mode: 0o644 }));
     for (const [file, body] of Object.entries(actual)) { mkdirSync(path.dirname(path.join(stage, file)), { recursive: true }); writeFileSync(path.join(stage, file), body, { mode: 0o644 }); }
-    writeFileSync(path.join(stage, 'package.json'), JSON.stringify({ name: '@undefineds.co/xpod-api-linux-x64', version: '0.1.0-preview.1', private: true,
+    writeFileSync(path.join(stage, 'package.json'), JSON.stringify({ name: '@undefineds.co/xpod-api', version: '0.1.0-preview.1', private: true,
       xpodModule: { schemaVersion: 1, id: 'api', cliApiVersion: MODULE_API_VERSION, platform: 'linux', arch: 'x64', entry: 'entry.mjs', files }, ...options.manifest }), { mode: 0o644 });
     const packed = spawnSync('tar', ['-czf', path.join(root, 'api.tgz'), '-C', root, 'package']); if (packed.status !== 0) throw new Error('Fixture pack failed');
     const bytes = readFileSync(path.join(root, 'api.tgz')); const sha256 = digest(bytes);

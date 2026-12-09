@@ -2,7 +2,7 @@
  * Registry pull-authority selection for the immutable PG17 images.
  *
  * The REAL scripts/select-pg-registry-authority.ts is imported as an ES module
- * (Node 22 strips types) and driven with synthetic workload objects. The
+ * (Node 24 strips types) and driven with synthetic workload objects. The
  * workload is a credential source only; it must match one of the two digests
  * the workflow declares, never a live or arbitrary image.
  */

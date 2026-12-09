@@ -1,14 +1,21 @@
 import path from 'node:path';
-import { loadFullIntegrationInfra, checkFullIntegrationInfra, fullIntegrationInfraEnv, type FullIntegrationInfra } from './helpers/full-integration-infra';
+import {
+  loadFullIntegrationInfra,
+  checkFullIntegrationInfra,
+  fullIntegrationInfraConnections,
+  fullIntegrationInfraEnv,
+  fullIntegrationInfraPorts,
+  type FullIntegrationInfra,
+} from './helpers/full-integration-infra';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 
 import net from 'node:net';
 import { spawn } from 'node:child_process';
+import { cloudReferencePgCssRunner } from '../tests/helpers/cloudReferencePgCssRunner';
 import { resolveFullIntegrationInfra } from '../tests/helpers/fullIntegrationInfra';
 import { RESERVED_PORTS_ENV, reservedPorts } from '../src/runtime/port-reservations';
 import { getEphemeralLoopbackPort, isFreePortForWildcard, getFreePortForWildcard, requireFreePortForWildcard } from '../src/runtime/port-finder';
 import { startXpodRuntime, type XpodRuntimeHandle } from '../src/runtime/XpodRuntime';
-import { createFakeQleverRuntimeCommand, nativeQleverRuntimeEnv } from '../tests/helpers/qleverRuntime';
 import {
   OBJECT_STORE_ACCESS_KEY,
   OBJECT_STORE_BUCKET,
@@ -46,6 +53,8 @@ const defaultTargets = [
   'tests/integration/DockerClusterProvisionFlow.integration.test.ts',
   'tests/integration/CloudQuotaBusinessToken.integration.test.ts',
   'tests/integration/CloudManagedPodDeletion.integration.test.ts',
+  'tests/integration/PodRunProjection.integration.test.ts',
+  'tests/integration/PodRunApprovalDelivery.integration.test.ts',
 ];
 
 interface RuntimePorts {
@@ -356,7 +365,19 @@ export async function resolveReadyFullRuntimePorts(
   return resolveFullRuntimePorts(reserved, preferences, dependencies);
 }
 
-export async function selectFullInfrastructurePorts(reuseRequested: boolean, reserved: Set<number>): Promise<InfrastructurePorts> {
+export async function selectFullInfrastructurePorts(
+  reuseRequested: boolean,
+  reserved: Set<number>,
+  externalInfra?: FullIntegrationInfra,
+): Promise<InfrastructurePorts> {
+  // External mode: the verified file endpoints own the host listeners. Reserve
+  // their ports so nothing else plans them, but never allocate them or require
+  // them to be free: the caller already owns and uses these listeners.
+  if (externalInfra) {
+    const ports = fullIntegrationInfraPorts(externalInfra);
+    for (const port of Object.values(ports)) reserved.add(port);
+    return { postgres: ports.postgres, redis: ports.redis, minio: ports.objectStore };
+  }
   const requested = resolveFullIntegrationInfra();
   const owned = reuseRequested ? await readOwnedInfrastructurePorts() : undefined;
   if (owned) {
@@ -412,14 +433,28 @@ async function withPlannedPortReservations<T>(ports: RuntimeStartPorts, infrastr
   }
 }
 
-export async function startFullRuntimes(ports: RuntimeStartPorts, qleverRuntimeCommand: string, infrastructure?: InfrastructurePorts, externalInfra?: FullIntegrationInfra): Promise<XpodRuntimeHandle[]> {
-  const selected = resolveFullIntegrationInfra();
-  const resolved = infrastructure ?? { postgres: selected.ports.postgres, redis: selected.ports.redis, minio: selected.ports.objectStore };
-  return withPlannedPortReservations(ports, resolved, () => startFullRuntimesReserved(ports, qleverRuntimeCommand, resolved, externalInfra));
+export async function startFullRuntimes(ports: RuntimeStartPorts, infrastructure?: InfrastructurePorts, externalInfra?: FullIntegrationInfra): Promise<XpodRuntimeHandle[]> {
+  // In external mode the verified file endpoints are authoritative, so do not
+  // derive (or validate) Compose-owned ports from ambient XPOD_FULL_* values.
+  let resolved = infrastructure;
+  if (!resolved) {
+    if (externalInfra) {
+      const external = fullIntegrationInfraPorts(externalInfra);
+      resolved = { postgres: external.postgres, redis: external.redis, minio: external.objectStore };
+    } else {
+      const selected = resolveFullIntegrationInfra();
+      resolved = { postgres: selected.ports.postgres, redis: selected.ports.redis, minio: selected.ports.objectStore };
+    }
+  }
+  return withPlannedPortReservations(ports, resolved, () => startFullRuntimesReserved(ports, resolved, externalInfra));
 }
 
-async function startFullRuntimesReserved(ports: RuntimeStartPorts, qleverRuntimeCommand: string, infrastructure: InfrastructurePorts, externalInfra?: FullIntegrationInfra): Promise<XpodRuntimeHandle[]> {
-  const connections = fullInfrastructureConnections(infrastructure, process.env.XPOD_FULL_PG_URL);
+async function startFullRuntimesReserved(ports: RuntimeStartPorts, infrastructure: InfrastructurePorts, externalInfra?: FullIntegrationInfra): Promise<XpodRuntimeHandle[]> {
+  // External file endpoints are authoritative for child runtimes: use their
+  // exact DSNs instead of deriving Compose-owned defaults from listener ports.
+  const connections = externalInfra
+    ? fullIntegrationInfraConnections(externalInfra)
+    : fullInfrastructureConnections(infrastructure, process.env.XPOD_FULL_PG_URL);
   const cloudDb = connections.postgresUrl;
   const runtimes: XpodRuntimeHandle[] = [];
   const commonCloudEnv = {
@@ -447,10 +482,14 @@ async function startFullRuntimesReserved(ports: RuntimeStartPorts, qleverRuntime
 
   if (externalInfra) Object.assign(commonCloudEnv, fullIntegrationInfraEnv(externalInfra));
   const runtimeCloudDb = externalInfra?.XPOD_FULL_PG_URL ?? cloudDb;
+  // Candidate sets the qualified native database image. The default Compose
+  // fixture is stock PostgreSQL and tests the reference Cloud service.
+  const cssRunner = process.env.XPOD_FULL_POSTGRES_IMAGE ? undefined : cloudReferencePgCssRunner;
 
   try {
     runtimes.push(await startXpodRuntime({
       mode: 'cloud',
+      cssRunner,
       transport: 'port',
       open: false,
       apiOpen: false,
@@ -469,6 +508,7 @@ async function startFullRuntimesReserved(ports: RuntimeStartPorts, qleverRuntime
 
     runtimes.push(await startXpodRuntime({
       mode: 'cloud',
+      cssRunner,
       transport: 'port',
       open: false,
       apiOpen: false,
@@ -506,7 +546,6 @@ async function startFullRuntimesReserved(ports: RuntimeStartPorts, qleverRuntime
         SOLID_OIDC_ISSUER: `http://localhost:${ports.cloud.gateway}`,
         XPOD_NODE_ID: 'local-managed-node',
         XPOD_SERVICE_TOKEN: 'svc-testservicetokenforintegration',
-        XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: qleverRuntimeCommand,
         CSS_ALLOWED_HOSTS: 'localhost,host.docker.internal',
         CSS_SEED_CONFIG: path.resolve('config/seed.dev.json'),
       },
@@ -534,7 +573,6 @@ async function startFullRuntimesReserved(ports: RuntimeStartPorts, qleverRuntime
         // 退出 XpodRuntime 对 local 模式的默认官方云接管（DEFAULT_LOCAL_OIDC_ISSUER），
         // 否则测试运行会向真实 id.undefineds.co 注册节点并把 Pod 建到不可解析的 nodes.undefineds.co 域。
         SOLID_OIDC_ISSUER: `http://localhost:${ports.standalone.gateway}/`,
-        XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: qleverRuntimeCommand,
         CSS_ALLOWED_HOSTS: 'localhost,host.docker.internal',
         CSS_SEED_CONFIG: path.resolve('config/seed.dev.json'),
       },
@@ -561,25 +599,46 @@ async function waitForFullPorts(ports: FullRuntimePorts): Promise<void> {
 async function main(): Promise<void> {
   // Validate and probe before any Compose action: external failures never recreate infrastructure.
   const externalInfra = await loadFullIntegrationInfra(process.env.XPOD_FULL_INFRA_ENV_FILE);
+  const externalEnv = externalInfra ? fullIntegrationInfraEnv(externalInfra) : undefined;
+  // Validate the file against the documented loopback endpoint contract before
+  // any probe: a query host/port override must fail closed, not reach upstream.
+  let externalTestInfra: ReturnType<typeof resolveFullIntegrationInfra> | undefined;
+  try {
+    externalTestInfra = externalEnv ? resolveFullIntegrationInfra(externalEnv) : undefined;
+  } catch { throw new Error('Full integration external configuration invalid'); }
   if (externalInfra) await checkFullIntegrationInfra(externalInfra);
-  resolveFullIntegrationInfra();
+  else resolveFullIntegrationInfra();
   const targets = process.argv.slice(2);
   const testTargets = targets.length > 0 ? targets : defaultTargets;
   const reuseRequested = process.env.XPOD_FULL_USE_EXISTING_INFRA === 'true';
   const reserved = new Set<number>();
-  infrastructurePorts = await selectFullInfrastructurePorts(reuseRequested, reserved);
-  const connections = fullInfrastructureConnections(infrastructurePorts, process.env.XPOD_FULL_PG_URL);
+  infrastructurePorts = await selectFullInfrastructurePorts(reuseRequested, reserved, externalInfra);
+  const connections = externalInfra
+    ? fullIntegrationInfraConnections(externalInfra)
+    : fullInfrastructureConnections(infrastructurePorts, process.env.XPOD_FULL_PG_URL);
   const oldEnv = Object.fromEntries(['XPOD_FULL_POSTGRES_PORT', 'XPOD_FULL_REDIS_PORT', 'XPOD_FULL_OBJECT_STORE_PORT'].map(key => [key, process.env[key]]));
-  Object.assign(process.env, { XPOD_FULL_POSTGRES_PORT: String(infrastructurePorts.postgres), XPOD_FULL_REDIS_PORT: String(infrastructurePorts.redis), XPOD_FULL_OBJECT_STORE_PORT: String(infrastructurePorts.minio) });
+  // Publish only listener ports in-process; endpoint URLs and credentials stay in
+  // the child test environment and are never logged.
+  Object.assign(process.env, externalEnv ? {
+    XPOD_FULL_POSTGRES_PORT: externalEnv.XPOD_FULL_POSTGRES_PORT,
+    XPOD_FULL_REDIS_PORT: externalEnv.XPOD_FULL_REDIS_PORT,
+    XPOD_FULL_OBJECT_STORE_PORT: externalEnv.XPOD_FULL_OBJECT_STORE_PORT,
+  } : {
+    XPOD_FULL_POSTGRES_PORT: String(infrastructurePorts.postgres),
+    XPOD_FULL_REDIS_PORT: String(infrastructurePorts.redis),
+    XPOD_FULL_OBJECT_STORE_PORT: String(infrastructurePorts.minio),
+  });
+  let overlay: { path: string; cleanup(): Promise<void> } | undefined;
   try {
-  const overlay = await createFullInfrastructureOverlay(infrastructurePorts);
-  composeArgs.push('-f', overlay.path);
+  if (!externalInfra) {
+    overlay = await createFullInfrastructureOverlay(infrastructurePorts);
+    composeArgs.push('-f', overlay.path);
+  }
   const reuseExistingInfra = !externalInfra && reuseRequested && await hasHealthyComposeInfra();
   const startedInfra = !externalInfra && !reuseExistingInfra;
   const runtimes: XpodRuntimeHandle[] = [];
 
   let testExitCode = 1;
-  const qleverRuntimeFixture = createFakeQleverRuntimeCommand();
   try {
     if (startedInfra) {
       if (reuseRequested) {
@@ -597,7 +656,7 @@ async function main(): Promise<void> {
       if (startedInfra) await waitForInfraServices();
     });
     const sharedEnv = {
-      ...resolveFullIntegrationInfra().hostEnv,
+      ...(externalTestInfra ?? resolveFullIntegrationInfra()).hostEnv,
       [RESERVED_PORTS_ENV]: [...(process.env[RESERVED_PORTS_ENV] ? [process.env[RESERVED_PORTS_ENV]] : []), ...Object.values(infrastructurePorts), ...Object.values(ports).flatMap(runtime => Object.values(runtime))].join(','),
       XPOD_FULL_PG_URL: connections.postgresUrl,
       XPOD_AGENT_DIRECTORY_TEST_CLOUD_URL: `http://localhost:${ports.cloud.gateway}/`,
@@ -612,12 +671,9 @@ async function main(): Promise<void> {
       STANDALONE_PORT: String(ports.standalone.gateway),
       STANDALONE_API_PORT: String(ports.standalone.api),
       SOLID_ENV_FILE: path.resolve('.test-data', 'integration', 'full.env'),
-      // Required native-fresh binding: explicit (candidate same-run image) wins,
-      // otherwise Linux pins the current published immutable runtime.
-      ...nativeQleverRuntimeEnv(),
       ...(externalInfra ? fullIntegrationInfraEnv(externalInfra) : {}),
     };
-    runtimes.push(...await startFullRuntimes(ports, qleverRuntimeFixture.command, infrastructurePorts, externalInfra));
+    runtimes.push(...await startFullRuntimes(ports, infrastructurePorts, externalInfra));
     await waitForFullPorts(ports);
 
     await runCommand('bun', ['run', 'test:setup'], { env: sharedEnv });
@@ -647,8 +703,7 @@ async function main(): Promise<void> {
         await runCommand('docker', [...composeArgs, 'down', '-v', '--remove-orphans'], { allowFailure: true });
       }
     } finally {
-      qleverRuntimeFixture.cleanup();
-      await overlay.cleanup();
+      await overlay?.cleanup();
     }
   }
 

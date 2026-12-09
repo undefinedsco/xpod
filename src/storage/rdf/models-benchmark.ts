@@ -42,7 +42,7 @@ import type {
 import { canonicalQuadKey, diffQuads } from './RdfShadowComparator';
 import type { SolidRdfEngine } from './SolidRdfEngine';
 import type { Rdf3xIndex } from './Rdf3xIndex';
-import { isRdfNumericDatatype, rdfNumericValue } from './RdfTermSemantics';
+import { isRdfNumericDatatype, rdfNumericValue, requiresSparqlAggregation } from './RdfTermSemantics';
 
 const { namedNode, literal, quad } = DataFactory;
 
@@ -6292,6 +6292,8 @@ function baseRdf3xShadowJoinBenchmarkResult(testCase: RdfModelQueryBenchmarkCase
 }
 
 function unsupportedRdf3xJoinQueryReason(query: RdfQuery): string | undefined {
+  if (query.patterns.some((pattern) => pattern.path)) return 'RDF-3X join shadow cannot traverse property paths';
+  if (query.trailingValues?.length) return 'RDF-3X join shadow cannot apply trailing VALUES';
   if (query.patterns.length === 0) {
     return 'RDF-3X join shadow requires at least one required BGP pattern';
   }
@@ -6380,6 +6382,7 @@ function unsupportedRdf3xAggregateReason(
   aggregates: RdfQueryAggregate[],
   visibleVariables: Set<string>,
 ): string | undefined {
+  if (aggregates.some(requiresSparqlAggregation)) return 'RDF-3X join shadow cannot execute SPARQL-specific aggregation';
   if ((query.groupBy?.length ?? 0) > 0) {
     if ((query.groupBy ?? []).some((variableName) => !visibleVariables.has(variableName))) {
       return 'RDF-3X join shadow cannot group by variables outside required BGP';

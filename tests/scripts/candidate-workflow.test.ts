@@ -205,26 +205,25 @@ esac
     expect(uploadIndex).toBeGreaterThan(cleanupIndex);
   });
 
-  it('builds the current diagnostic runtime locally while preserving independent native provenance', async () => {
+  it('builds the current diagnostic runtime locally and binds it to the checkout', async () => {
     const workflow = await loadWorkflow();
     const job = workflow.jobs.task_runtime_diagnostic;
     expect(job.permissions).toEqual({ contents: 'read', packages: 'read' });
     expect(job.env.DIAGNOSTIC_RUNTIME_SOURCE_SHA).toBe('${{ github.sha }}');
-    expect(job.env.DIAGNOSTIC_NATIVE_SOURCE_SHA).toBe('35dce6f1fc5f69b189b695d5321d68e9c0df9331');
+    expect(job.env.DIAGNOSTIC_NATIVE_SOURCE_SHA).toBeUndefined();
     const build = job.steps.find((step: { name?: string }) => step.name === 'Build current source only for local Task diagnostics');
     expect(build.with).toMatchObject({ context: '.', file: './Dockerfile', target: 'runtime',
       platforms: 'linux/amd64', load: true, push: false });
     expect(build.with['cache-to']).toBeUndefined();
-    expect(build.with['build-args']).toContain('XPOD_QLEVER_LOCAL_RUNTIME_IMAGE=${{ steps.native.outputs.image }}');
+    expect(build.with['build-args']).toContain('XPOD_SOURCE_SHA=${{ github.sha }}');
     const text = jobRunText(workflow, 'task_runtime_diagnostic');
-    expect(text).toContain('git diff --quiet "$DIAGNOSTIC_NATIVE_SOURCE_SHA" HEAD --');
+    expect(text).not.toContain('xpod-qlever-local-runtime');
     expect(text).toContain('org.opencontainers.image.revision');
-    expect(text).toContain('nativeImageId');
     expect(text).toContain('runtimeImageId');
     expect(text).not.toContain('publish-qlever');
     expect(text).not.toContain('docker push');
     expect(text).not.toContain('--apply-root-version');
-    const verifyIndex = job.steps.findIndex((step: { name?: string }) => step.name === 'Bind the locally built diagnostic runtime and native input');
+    const verifyIndex = job.steps.findIndex((step: { name?: string }) => step.name === 'Bind the locally built diagnostic runtime');
     const liveIndex = job.steps.findIndex((step: { name?: string }) => step.name === 'Run unchanged real live Task acceptance against current source');
     expect(verifyIndex).toBeGreaterThan(-1);
     expect(liveIndex).toBeGreaterThan(verifyIndex);
@@ -309,13 +308,9 @@ esac
     const packageJobs = new Set([
       'build_image',
       'deploy_and_accept',
-      'publish_qlever_runtime_sdk',
-      'publish_qlever_local_runtime',
     ]);
     for (const [ jobName, job ] of Object.entries(workflow.jobs)) {
-      if (jobName === 'observe_service_sdk_source') {
-        expect((job as any).permissions, jobName).toEqual({ contents: 'read', actions: 'read', packages: 'read' });
-      } else if (jobName === 'task_runtime_diagnostic' || jobName === 'runtime_mode_matrix') {
+      if (jobName === 'task_runtime_diagnostic' || jobName === 'runtime_mode_matrix') {
         expect((job as { permissions?: Record<string, string> }).permissions, jobName).toEqual({
           contents: 'read',
           packages: 'read',
@@ -527,11 +522,7 @@ esac
     // The read-only RC preflight does not wait for compatibility.
     expect(jobs.rc_prerequisites.needs).toEqual(['metadata']);
     expect([...ancestors('rc_prerequisites')]).not.toContain('legacy_root_compat');
-    // SDK lookup/build and the image/observer chain cannot depend on the current
-    // compatibility result; they may run while it is still in progress.
-    for (const name of ['publish_qlever_runtime_sdk', 'publish_qlever_local_runtime', 'build_image', 'observe_service_sdk_source']) {
-      expect([...ancestors(name)], name).not.toContain('legacy_root_compat');
-    }
+    expect([...ancestors('build_image')]).not.toContain('legacy_root_compat');
     // Deployment no longer waits for the lanes (they qualify the npm package
     // only); finalize_acceptance below remains their mandatory join.
     expect(jobs.deploy_and_accept.needs).toEqual(['metadata', 'build_image', 'private17_admission']);
@@ -562,10 +553,8 @@ esac
     expect(preflight.run).not.toContain('npm publish');
     expect(preflight.run).not.toContain('dist-tag');
     expect(preflight.run).not.toContain(':latest');
-    for (const jobName of ['publish_qlever_runtime_sdk', 'build_qlever_macos_runtime', 'build_image']) {
-      const needs = workflow.jobs[jobName].needs;
-      expect(Array.isArray(needs) ? needs.includes('rc_prerequisites') : needs === 'rc_prerequisites', jobName).toBe(true);
-    }
+    expect(workflow.jobs.build_image.needs).toContain('rc_prerequisites');
+    expect(workflow.jobs).not.toHaveProperty('build_qlever_macos_runtime');
   });
 
   it('checks out the repository and validates the Guangzhou cluster target before any namespace access', async () => {
@@ -628,8 +617,8 @@ esac
     const desktopManifest = JSON.parse(await readFile(path.join(repoRoot, 'desktop/package.json'), 'utf8'));
 
     expect(desktop.name).toBe('Build macOS RC desktop');
-    expect(desktop.needs).toEqual([ 'metadata', 'build_qlever_macos_runtime' ]);
-    expect(workflow.jobs.accept_desktop_rc.needs).toEqual([ 'metadata', 'build_desktop_rc', 'deploy_and_accept' ]);
+    expect(desktop.needs).toEqual([ 'metadata', 'build_api_rc' ]);
+    expect(workflow.jobs.accept_desktop_rc.needs).toEqual([ 'metadata', 'build_desktop_rc', 'deploy_and_accept', 'build_api_rc' ]);
     expect(desktop.env.CSC_IDENTITY_AUTO_DISCOVERY).toBe('false');
     for (const key of [ 'CSC_LINK', 'CSC_KEY_PASSWORD', 'APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID' ]) {
       expect(desktop.env[key]).toBeUndefined();
@@ -637,8 +626,9 @@ esac
     expect(runText).toContain('bun run dist');
     expect(desktopManifest.scripts.dist).toContain('electron-builder --mac --publish never');
     expect(runText).toContain('CFBundleShortVersionString');
-    expect(runText).toContain('Contents/Resources/runtime/qlever/bin/xpod_qlever_local_runtime');
-    expect(runText).toContain('Contents/Resources/runtime/qlever/manifest.json');
+    expect(runText).toContain('test -x "$runtime/bin/bun"');
+    expect(runText).toContain('test -s "$runtime/node_modules/@undefineds.co/xpod-cli/dist/xpod.mjs"');
+    expect(runText).toContain('test ! -e "$runtime/qlever"');
     expect(runText).not.toContain('Require signed release credentials');
     expect(runText).not.toContain('codesign --verify');
   });
@@ -667,11 +657,11 @@ esac
     expect(jobRunText(workflow, 'build_desktop_rc')).not.toContain('mock');
   });
 
-  it('emits root JS and components before packing and checking consumers', async () => {
+  it('emits root JS, components and static assets before packing and checking consumers', async () => {
     const workflow = await loadWorkflow();
     const steps: any[] = workflow.jobs.build_desktop_rc.steps;
     const emitIndex = steps.findIndex(step => step.run?.includes('bun run build:ts')
-      && step.run?.includes('bun run build:components'));
+      && step.run?.includes('bun run build:components') && step.run?.includes('bun run build:ui'));
     const packIndex = steps.findIndex(step => step.name === 'Verify root npm package boundary');
     const consumerIndex = steps.findIndex(step => step.name === 'Verify packed Node and Bun consumers before publication');
     expect(emitIndex).toBeGreaterThan(-1);
@@ -726,12 +716,12 @@ esac
 
   it('builds exactly one GHCR image with immutable sha and candidate tags and exposes the canonical digest', async () => {
     const workflow = await loadWorkflow();
-    expect(workflow.jobs.observe_service_sdk_source.needs).toEqual(['metadata', 'build_image', 'publish_qlever_local_runtime', 'publish_qlever_runtime_sdk']);
     const build = workflow.jobs.build_image;
     const runText = jobRunText(workflow, 'build_image');
     const actionStep = build.steps.find((step: any) => step.uses === 'docker/build-push-action@v6');
 
-    expect(build.needs).toEqual([ 'metadata', 'rc_prerequisites', 'publish_qlever_local_runtime', 'publish_qlever_runtime_sdk' ]);
+    expect(build.needs).toEqual([ 'metadata', 'rc_prerequisites' ]);
+    expect(actionStep.with['build-args']).toBe('XPOD_SOURCE_SHA=${{ needs.metadata.outputs.sourceSha }}\n');
     expect(build.outputs.digest).toContain('digest');
     expect(actionStep.with.push).toBe(true);
     expect(actionStep.with.tags).toContain('sha-${{ needs.metadata.outputs.sourceSha }}');
@@ -748,13 +738,6 @@ esac
     expect(deploy.environment).toBe('rc');
     expect(deploy.needs).toEqual([ 'metadata', 'build_image', 'private17_admission' ]);
     expect(deploy.if).toBeUndefined();
-    const diagnosticObserver = workflow.jobs.observe_service_sdk_source;
-    expect(diagnosticObserver.name).toContain('diagnostic');
-    expect(diagnosticObserver.if).toContain('inputs.service_source_diagnostics == true');
-    expect(diagnosticObserver['continue-on-error']).toBe(true);
-    // The optional observer reports real pending state instead of asserting a
-    // whole-service qualification the split intentionally no longer produces.
-    expect(jobRunText(workflow, 'observe_service_sdk_source')).not.toContain('--require-qualification');
     expect(deploy.env.KUBE_CONFIG_DATA).toBe('${{ secrets.KUBE_CONFIG_DATA }}');
     expect(deploy.env.APP_ENV_FILE).toBe('${{ secrets.APP_ENV_FILE }}');
     expect(deploy.env.SEALOS_NAMESPACE).toBe('${{ vars.SEALOS_NAMESPACE }}');
@@ -901,6 +884,21 @@ esac
     expect(preflight).toContain('scripts/verify-protected-rc-database.sh');
   });
 
+  it('waits for the new RC PostgreSQL revision before starting the bootstrap Job', async () => {
+    const workflow = await loadWorkflow();
+    const step = workflow.jobs.deploy_and_accept.steps.find((entry: any) =>
+      entry.name === 'Verify RC-only PostgreSQL and bootstrap without touching production');
+    const commands = step.run.split('\n').filter((line: string) =>
+      line.includes('apply -f "$pg_output"') || line.includes('rollout status statefulset/xpod-rc-rdf-postgres'));
+
+    expect(step.run).toContain("bootstrap_label='app.kubernetes.io/component'");
+    expect(commands).toEqual([
+      'kubectl -n "$SEALOS_NAMESPACE" apply -f "$pg_output" -l "$bootstrap_label!=postgres-bootstrap"',
+      'kubectl -n "$SEALOS_NAMESPACE" rollout status statefulset/xpod-rc-rdf-postgres --timeout=900s',
+      'kubectl -n "$SEALOS_NAMESPACE" apply -f "$pg_output" -l "$bootstrap_label=postgres-bootstrap"',
+    ]);
+  });
+
   it('derives authenticated smoke configuration from the fixed RC seed instead of manual secrets', async () => {
     const workflow = await loadWorkflow();
     const deploy = workflow.jobs.deploy_and_accept;
@@ -1007,7 +1005,8 @@ esac
     expect(rc.run).not.toContain('127.0.0.1');
     expect(rc.run).toContain('env -u XPOD_LIVE_PROVIDER_API_KEY_CONFIG -u XPOD_AI_PROXY_URL');
     expect(rc.run).not.toContain('XPOD_LIVE_PROVIDER_KEY_FILE');
-    const upload = steps.find((step: any) => step.uses === 'actions/upload-artifact@v4');
+    const upload = steps.find((step: any) => step.uses === 'actions/upload-artifact@v4' &&
+      String(step.with?.path).includes('${{ runner.temp }}/checks.json'));
     expect(upload.with.path).toContain('${{ runner.temp }}/checks.json');
     expect(upload.with.path).toContain('${{ runner.temp }}/rc-user-flows.json');
     expect(JSON.stringify(workflow.jobs.finalize_acceptance)).toContain('rc-user-flows.json');
@@ -1100,6 +1099,31 @@ esac
     const result = await projectTaskEvidence(JSON.stringify({ taskApproval: { ok: false,
       cases: [{ kind: 'approved', ok: false, failureDetails: { substage: 'decision-resume-request', category: 'assertion', name: 'LiveTaskEvidenceError', taskResumeFailure } }], cleanup: { ok: true } } }));
     expect(JSON.parse(result.evidence!).cases[0].failureDetails.taskResumeFailure).toEqual(taskResumeFailure);
+  });
+  it('keeps native Task approval proof without copying device identity or legacy resume evidence', async () => {
+    const privateValue = 'synthetic-native-private-value';
+    const result = await projectTaskEvidence(JSON.stringify({ taskApproval: { ok: true, cases: [
+      { kind: 'approved', ok: true, duplicateResume: true, duplicateNativeDelivery: true,
+        native: { mode: 'device', projectionVerified: true, approvalBound: true, approvalReceipt: 'duplicate',
+          duplicateManualDelivery: true, legacyResume: false, deviceId: privateValue,
+          attemptId: privateValue, workspace: privateValue, unexpected: privateValue } },
+      { kind: 'stopped', ok: true, duplicateNativeDelivery: true,
+        native: { mode: 'device', projectionVerified: true, duplicateStop: true, legacyResume: false } },
+      { kind: 'rejected', ok: false, duplicateNativeDelivery: privateValue,
+        native: { mode: 'device', approvalReceipt: privateValue, legacyResume: true, approvalBound: privateValue },
+        failureDetails: { substage: 'device-receipt-wait', category: 'timeout', name: 'TimeoutError', message: privateValue } },
+    ], cleanup: { ok: true } } }));
+    expect(result.evidence).not.toContain(privateValue);
+    expect(result.output).not.toContain(privateValue);
+    expect(JSON.parse(result.evidence!).cases).toEqual([
+      { kind: 'approved', ok: true, duplicateNativeDelivery: true,
+        native: { mode: 'device', projectionVerified: true, approvalBound: true,
+          duplicateManualDelivery: true, legacyResume: false, approvalReceipt: 'duplicate' } },
+      { kind: 'stopped', ok: true, duplicateNativeDelivery: true,
+        native: { mode: 'device', projectionVerified: true, duplicateStop: true, legacyResume: false } },
+      { kind: 'rejected', ok: false, native: { mode: 'device' },
+        failureDetails: { substage: 'device-receipt-wait', category: 'timeout', name: 'TimeoutError' } },
+    ]);
   });
   it.each([null, 'private', { name: 'private' }, { name: 'Error', stack: 'private' },
     { name: 'Error', site: { module: '/Users/private/store.ts', line: 17, column: 4, coordinate: 'source_ts', kind: 'first_project_frame' } },
@@ -1231,7 +1255,7 @@ esac
     const workflow = await loadWorkflow();
     const serviceText = jobRunText(workflow, 'deploy_and_accept');
     const serviceUpload = workflow.jobs.deploy_and_accept.steps.find((step: any) =>
-      step.uses === 'actions/upload-artifact@v4');
+      step.uses === 'actions/upload-artifact@v4' && step.with?.name === 'release-service-acceptance-${{ github.sha }}');
     const finalize = workflow.jobs.finalize_acceptance;
     const finalizeText = jobRunText(workflow, 'finalize_acceptance');
     const finalUpload = finalize.steps.find((step: any) =>
@@ -1257,7 +1281,6 @@ esac
       'metadata',
       'build_image',
       'deploy_and_accept',
-      'build_qlever_macos_runtime',
       'build_desktop_rc',
       'legacy_root_compat',
       'runtime_mode_matrix',
@@ -1294,24 +1317,22 @@ esac
       'rc-builtin-models-chat',
       'rc-matrix-collaboration',
       'rc-browser-consent',
-      'qlever-local',
+      'local-embedded-rdf3x',
       'desktop',
     ]) {
       expect(`${serviceText}\n${finalizeText}`).toContain(check);
     }
-    // qlever-local and package-consumers must be verified from downloaded,
-    // source-bound evidence, never echoed as literals.
-    expect(finalizeText).toContain('scripts/release-gate-evidence.cjs verify-qlever-local');
+    expect(serviceText).toContain("nativePair.sqlite?.engine !== 'local-embedded-rdf3x-authority'");
+    expect(serviceText).toContain('nativePair.sqlite?.semanticCases !== 16');
+    expect(serviceText).toContain('nativePair.sqlite?.searchCases !== 9');
     expect(finalizeText).toContain('scripts/release-gate-evidence.cjs verify-package-consumers');
-    expect(finalizeText).toContain('qlever-local-check.json');
     expect(finalizeText).toContain('package-consumer-check.json');
-    expect(finalizeText).not.toMatch(/['"]qlever-local['"]\s*:\s*['"]passed['"]/);
+    expect(finalizeText).not.toContain('qlever-local');
     expect(finalizeText).not.toMatch(/['"]package-consumers['"]\s*:\s*['"]passed['"]/);
     const finalizeArtifacts = finalize.steps
       .filter((step: any) => step.uses === 'actions/download-artifact@v4')
       .map((step: any) => step.with.name);
     expect(finalizeArtifacts).toEqual(expect.arrayContaining([
-      'qlever-local-runtime-darwin-arm64-${{ github.sha }}',
       'package-consumer-acceptance-${{ github.sha }}',
     ]));
     const desktopRunText = jobRunText(workflow, 'build_desktop_rc');
@@ -1358,11 +1379,10 @@ esac
         if (step?.['continue-on-error'] === true) toleratedSteps.push(name + ':' + String(step.id));
       }
     }
-    expect(toleratedJobs).toEqual(['observe_service_sdk_source']);
-    expect(toleratedSteps.sort()).toEqual([
-      'build_image:service_abi_diagnostic',
-      'build_image:service_abi_diagnostic_upload',
-    ]);
+    // No RC job or step may fail silently (the optional service-image audit was
+    // retired with the source-registration admission, docs/retire-source-registration.md).
+    expect(toleratedJobs).toEqual([]);
+    expect(toleratedSteps).toEqual([]);
     expect(text).not.toMatch(/:latest\b|value=latest/);
     expect(text).not.toContain('deploy/sealos/cloud');
     expect(text).not.toContain('environment: production');
@@ -1671,113 +1691,6 @@ describe('source-bound private17 Release mutation guard', () => {
 describe('service-image audit scope change', () => {
   const require = createRequire(import.meta.url);
 
-  it('keeps the opt-in full-image audit out of both RC joins and validates its safe disclosure', async () => {
-    const workflow = await loadWorkflow();
-    const observer = workflow.jobs.observe_service_sdk_source;
-    const input = workflow.on.workflow_dispatch.inputs.service_source_diagnostics;
-
-    expect(input).toEqual({
-      description: 'Run full service-image source/legal diagnostics; not release qualification',
-      type: 'boolean',
-      required: false,
-      default: false,
-    });
-    // B2: the optional observer consumes the mandatory canonical master, which
-    // by design has no whole-image ABI inference. It must therefore report the
-    // real pending/unverified state (the CLI's diagnostic branch) instead of
-    // demanding a qualification the split no longer produces.
-    expect(jobRunText(workflow, 'observe_service_sdk_source')).not.toContain('--require-qualification');
-    expect(observer.name).toBe('Full service-image audit (diagnostic)');
-    expect(observer.if).toBe("${{ github.event_name == 'workflow_dispatch' && inputs.service_source_diagnostics == true }}");
-    expect(observer['continue-on-error']).toBe(true);
-    expect(jobRunText(workflow, 'observe_service_sdk_source')).not.toContain('--require-qualification');
-    const observerUpload = observer.steps.find((step: any) => step.uses === 'actions/upload-artifact@v4');
-    expect(observerUpload.with['if-no-files-found']).toBe('warn');
-
-    // Exactly these two source-dependency edges are removed: no job may need
-    // the diagnostic observer, while the actual RC deployment and finalization
-    // keep their existing compatibility/product joins.
-    for (const [ name, job ] of Object.entries(workflow.jobs)) {
-      expect([(job as any).needs ?? []].flat(), name).not.toContain('observe_service_sdk_source');
-    }
-    expect(workflow.jobs.deploy_and_accept.needs).toEqual(['metadata', 'build_image', 'private17_admission']);
-    expect(workflow.jobs.finalize_acceptance.needs).toEqual([
-      'metadata',
-      'build_image',
-      'deploy_and_accept',
-      'build_qlever_macos_runtime',
-      'build_desktop_rc',
-      'legacy_root_compat',
-      'runtime_mode_matrix',
-    ]);
-
-    const { rootCompatLanes } = require('../../scripts/release-gate-evidence.cjs');
-    expect(rootCompatLanes()).toHaveLength(6);
-    expect(workflow.jobs.legacy_root_compat.uses).toBe('./.github/workflows/legacy-root-compat.yml');
-    expect(workflow.jobs.deploy_and_accept.needs).not.toContain('legacy_root_compat');
-    expect(workflow.jobs.finalize_acceptance.needs).toContain('legacy_root_compat');
-    const releaseText = readFileSync(path.join(repoRoot, '.github/workflows/release.yml'), 'utf8');
-    const requiredChecks = [...releaseText.matchAll(/--required-check\s+(\S+)/g)].map((match) => match[1]);
-    // The desktop is promoted from its own desktop-acceptance evidence, not this list.
-    expect(requiredChecks).toHaveLength(28);
-    expect(requiredChecks).not.toContain('desktop');
-    expect(requiredChecks).toEqual(expect.arrayContaining([
-      'legacy-root-compat', 'runtime-mode-matrix', 'chat', 'rc-builtin-models-chat', 'native-private17',
-    ]));
-
-    const steps = workflow.jobs.finalize_acceptance.steps;
-    const disclose = steps.find((step: any) => step.name === 'Disclose service-image audit scope');
-    expect(disclose.env).toEqual({
-      SCOPE_SOURCE_SHA: '${{ needs.metadata.outputs.sourceSha }}',
-      SCOPE_IMAGE: 'ghcr.io/undefinedsco/xpod@${{ needs.build_image.outputs.digest }}',
-    });
-    expect(disclose.run).toContain('wholeServiceSourceQualificationClaimed');
-    expect(disclose.run).toContain('wholeServiceAbiQualificationClaimed');
-    expect(disclose.run).toContain('wholeServiceLegalQualificationClaimed');
-    expect(disclose.run).not.toMatch(/wholeServiceSourceVerified"\s*:\s*true/);
-    const scopeUpload = steps.find((step: any) => step.with?.name === 'service-image-audit-scope-${{ github.sha }}');
-    expect(scopeUpload.with.path).toBe('${{ runner.temp }}/service-image-audit-scope.json');
-    expect(scopeUpload.with['if-no-files-found']).toBe('error');
-    expect(JSON.stringify(workflow.jobs.finalize_acceptance)).not.toContain("'service-image-audit-scope': 'passed'");
-
-    // Execute the exact disclosure step locally with fixed safe inputs. This
-    // proves the step syntax and the false full-audit-claim fields without any
-    // real deployment or product-pass fabrication.
-    const base = path.join(repoRoot, '.test-data');
-    mkdirSync(base, { recursive: true });
-    const directory = mkdtempSync(path.join(base, 'service-audit-scope-'));
-    try {
-      const summary = path.join(directory, 'summary.md');
-      writeFileSync(summary, '');
-      const sourceSha = 'a'.repeat(40);
-      const image = `ghcr.io/undefinedsco/xpod@sha256:${'b'.repeat(64)}`;
-      execFileSync('bash', [ '-euo', 'pipefail', '-c', disclose.run ], {
-        encoding: 'utf8',
-        env: { ...process.env, RUNNER_TEMP: directory, GITHUB_STEP_SUMMARY: summary,
-          GITHUB_RUN_ID: '424242', GITHUB_RUN_ATTEMPT: '2', SCOPE_SOURCE_SHA: sourceSha, SCOPE_IMAGE: image },
-      });
-      const scope = JSON.parse(readFileSync(path.join(directory, 'service-image-audit-scope.json'), 'utf8'));
-      expect(scope).toEqual({
-        schemaVersion: 1,
-        kind: 'service-image-audit-scope',
-        sourceSha,
-        image,
-        runId: '424242',
-        runAttempt: '2',
-        fullServiceAuditRole: 'opt-in-diagnostic',
-        wholeServiceSourceQualificationClaimed: false,
-        wholeServiceAbiQualificationClaimed: false,
-        wholeServiceLegalQualificationClaimed: false,
-      });
-      expect(JSON.stringify(scope)).not.toMatch(/token|secret|password|api[-_]?key/i);
-      expect(readFileSync(summary, 'utf8')).toContain('not claimed as release qualification');
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-});
-
-describe('public Release transport contract', () => {
   it('keeps build and qualification needs, read-only identity and no private fixture acquisition', async () => {
     const workflow = await loadWorkflow(); const job = workflow.jobs.deploy_and_accept;
     const gate = job.steps.find((entry: any) => entry.name === 'Require independent exact-pair Private17 admission before RC mutation');
@@ -1836,7 +1749,7 @@ describe('desktop candidate-version ordering', () => {
     expect(consumer).toBeLessThan(apply);
     // The transform still precedes everything that needs the candidate version.
     expect(apply).toBeLessThan(index('Run the desktop unit test suite'));
-    expect(apply).toBeLessThan(index('Build desktop with the accepted native runtime'));
+    expect(apply).toBeLessThan(index('Build desktop with bundled Bun and CLI'));
     expect(apply).toBeLessThan(index('Verify root npm package boundary'));
   });
 

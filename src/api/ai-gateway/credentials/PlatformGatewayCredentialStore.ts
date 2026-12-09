@@ -72,6 +72,7 @@ export class PlatformGatewayCredentialStore implements GatewayCredentialStore {
   }
 
   public async listCredentials(input: Parameters<GatewayCredentialStore['listCredentials']>[0]): Promise<StoredGatewayCredential[]> {
+    if (input.taskPodUrl !== undefined) return this.options.personal.listCredentials(input);
     const [personal] = await Promise.all([this.options.personal.listCredentials(input), this.refreshModels()]);
     return [...personal, {
       id: this.credentialId,

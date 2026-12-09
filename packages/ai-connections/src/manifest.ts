@@ -15,5 +15,5 @@ export const aiConnectionManifest = validateExtensionManifest({
     }],
   },
   dataModels: [],
-  hostCapabilities: ['navigation.openExternal', 'aiClientConfiguration', 'solidNotifications', 'podCollections'],
+  hostCapabilities: ['navigation.openExternal', 'aiClientConfiguration', 'aiNativeExecution', 'solidNotifications', 'podCollections'],
 })

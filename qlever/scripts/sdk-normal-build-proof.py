@@ -30,7 +30,7 @@ PROOF_NAME = 'normal-build-proof.json'
 INDEX_NAME = 'normal-build-index.json'
 MASTER_NAME = 'materials.json'
 PENDING = 'qlever-sdk-normal-build-syscall-source-causality-not-proven'
-GATES = json.loads((ROOT / 'scripts/lib/independent-admission/normal-sdk-gates.json').read_text())
+GATES = json.loads((ROOT / 'qlever/normal-sdk-gates.json').read_text())
 GUARANTEES = {
     'syscallSourceReadInventory': False,
     'generatedInputCausality': False,
@@ -42,7 +42,7 @@ RECIPE_FILES = (
     '.github/workflows/publish-qlever-runtime-sdk.yml',
     '.dockerignore',
     'scripts/lib/module-artifact-limits.json',
-    'scripts/lib/independent-admission/normal-sdk-gates.json',
+    'qlever/normal-sdk-gates.json',
     'scripts/agentfs-native-ci/supervise.py',
     'docker/qlever-runtime-sdk/Dockerfile.normal',
     'docker/qlever-runtime-sdk/Dockerfile.normal.incremental',

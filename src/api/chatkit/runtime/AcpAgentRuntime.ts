@@ -3,6 +3,12 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import { getLoggerFor } from 'global-logger-factory';
+import type {
+  RequestPermissionOutcome,
+  RequestPermissionRequest,
+  RequestPermissionResponse,
+  StopReason,
+} from '@agentclientprotocol/sdk';
 import type { WorkspaceRef } from '../../workspace/types';
 import { packageBinArgv } from '../../../runtime/package-bins';
 import { PACKAGE_ROOT } from '../../../runtime/package-root';
@@ -12,93 +18,453 @@ import {
   requireAiConnectionsRuntimeConfig,
 } from '../../../runtime/safe-env';
 import { GitWorktreeService } from './GitWorktreeService';
-import { AcpRunner } from './AcpRunner';
+import { AcpRunner, AcpAuthenticationRequiredError, type AcpClientRequest } from './AcpRunner';
+import {
+  AcpHandshakeAbortedError,
+  acpHandshakeBudget,
+  acpHandshakeRequest,
+  initializeAcpSession,
+} from './AcpHandshake';
 import { CodexRuntimeProjector } from './CodexRuntimeProjector';
 import type { ResolvedAgentConfig } from '../../../agents/config/types';
 import type { AIConnectionInvocationConfig, McpServerConfig } from '../../../agents/types';
 import { codexWireApi } from '../../service/provider-registry';
+import { AgentProcessSupervisor, type AgentProcessPolicy } from '../../runs/AgentProcessSupervisor';
+import type { ExternalAgentSessionBeginInput, ExternalAgentSessionStore } from '../../runs/ExternalAgentSessionStore';
+import type { RunExecutionBackend, RunExecutionInput } from '../../runs/RunExecutionBackend';
 import type {
   AcpRunnerType,
   AgentRuntimeConfig,
   AgentRuntimeEvent,
 } from '../../runs/AgentRuntimeTypes';
+import { acpSessionRestoreCapabilities, isAcpRunnerType, requiresInstalledAcpCapability } from '../../runs/AgentRuntimeTypes';
+import {
+  AcpSessionHistoryReplay,
+  acpAgentMessageText,
+  type AcpSessionHistoryLimits,
+} from '../../runs/AcpSessionHistoryReplay';
 
 interface AgentRuntimeRunInput {
+  runId?: string;
   threadId: string;
   prompt: string;
   config: AgentRuntimeConfig;
+  context?: RunExecutionInput['context'];
+  localExecution?: RunExecutionInput['localExecution'];
+  /** In-process cancellation. Never serialized; the caller owns the AbortController. */
+  signal?: AbortSignal;
 }
+
+/** Permission option as defined by ACP `session/request_permission`. */
+export type AcpPermissionOption = RequestPermissionRequest['options'][number];
+
+export interface AcpPermissionRequest {
+  sessionId: string;
+  requestId: string | number;
+  /** Raw ACP `toolCall` payload. The bridge owns presentation and policy. */
+  toolCall: unknown;
+  options: AcpPermissionOption[];
+}
+
+/**
+ * Official ACP `RequestPermissionResponse.outcome`.
+ *
+ * A bridge that cannot decide must return `{ outcome: 'cancelled' }` (or
+ * `undefined`/`null`, which the runtime maps to a safe rejection).
+ */
+export type AcpPermissionOutcome = RequestPermissionOutcome;
+
+/**
+ * Injectable upper-layer approval contract.
+ *
+ * Implementations must resolve only after a real decision. The runtime never
+ * auto-approves; without a bridge it replies with the safest protocol option
+ * (reject if offered, otherwise cancelled).
+ */
+export interface AcpPermissionBridge {
+  requestPermission(request: AcpPermissionRequest, signal: AbortSignal): Promise<AcpPermissionOutcome | null | undefined>
+    | AcpPermissionOutcome | null | undefined;
+  /** The response frame reached stdin; the agent may still fail before acting. */
+  responseWritten?(request: AcpPermissionRequest, outcome: AcpPermissionOutcome): void | Promise<void>;
+}
+
+interface AcpSupervisedScope {
+  runnerType: AcpRunnerType;
+  runId?: string;
+  threadId: string;
+  workspace: WorkspaceRef;
+  worktree: AgentRuntimeConfig['worktree'];
+  context: RunExecutionInput['context'];
+  localExecution: RunExecutionInput['localExecution'];
+  signal: AbortSignal;
+}
+
+interface AcpNativeSessionOwner {
+  store: Pick<ExternalAgentSessionStore, 'begin' | 'commit' | 'read'>;
+  attempt: ExternalAgentSessionBeginInput;
+}
+
+interface AcpSupervisedLaunch {
+  policy: AgentProcessPolicy;
+  nativeSession?: AcpNativeSessionOwner;
+  permissionBridge?: AcpPermissionBridge;
+  sessionConfig?: Omit<ResolvedAgentConfig, 'permissionMode' | 'allowedTools'>;
+}
+
+export interface AcpAgentRuntimeOptions {
+  /** The deployment authorizes the Run and resolves its workspace and native session together. */
+  supervised?: {
+    resolveLaunch(input: AcpSupervisedScope): Promise<AcpSupervisedLaunch | undefined> | AcpSupervisedLaunch | undefined;
+    supervisor?: Pick<AgentProcessSupervisor, 'launch'>;
+    validateDescriptor?(descriptor: AgentProcessPolicy['descriptor']): string | undefined;
+    /**
+     * Refuse a supervised turn whose resolved agent configuration carries MCP
+     * servers. Defaults to `false`.
+     *
+     * A deployment enables this when its executor cannot accept session MCP
+     * configuration at all. The turn fails before any executor process or ACP
+     * session (including `session/new`, `session/load` and `session/resume`) is
+     * started. The refusal is a fixed reason: server names, commands, URLs, env
+     * and headers are never inspected or copied into a message or log.
+     */
+    rejectSessionMcp?: boolean;
+  };
+  worktreeRootDirName?: string;
+  permissionBridge?: AcpPermissionBridge;
+  /** Bounds for one in-memory replayed history; defaults are fixed and bounded. */
+  sessionHistoryLimits?: Partial<AcpSessionHistoryLimits>;
+  /** How long to wait for the agent to honor `session/cancel` before killing. */
+  cancelGraceMs?: number;
+  /** How long shutdown may take before escalating to SIGKILL. */
+  shutdownGraceMs?: number;
+  /**
+   * Total bound for the `initialize` + `session/new` handshake. A runner that
+   * never answers is reclaimed instead of hanging the turn (or keeping the
+   * caller's abort from interrupting startup).
+   */
+  initTimeoutMs?: number;
+  /** Injectable git boundary for worktree resolution (tests use a stub). */
+  git?: Pick<GitWorktreeService, 'assertGitRepo' | 'createWorktree'>;
+  /**
+   * Transport bounds forwarded to {@link AcpRunner}. Defaults are deliberately
+   * generous; tests set smaller values to exercise the failure paths.
+   */
+  stdoutFrameLimitBytes?: number;
+  maxPendingRequests?: number;
+  maxOutgoingBufferedBytes?: number;
+  /**
+   * Bound for events buffered while the consumer is slower than the agent.
+   * Exceeding either limit drops the backlog, emits one fixed diagnostic and
+   * kills the turn's process group. Defaults: 4096 events / 16 MiB.
+   */
+  maxBufferedEvents?: number;
+  maxBufferedEventBytes?: number;
+}
+
+const DEFAULT_CANCEL_GRACE_MS = 2_000;
+const DEFAULT_SHUTDOWN_GRACE_MS = 1_000;
+/**
+ * Normal agent reasoning can stay silent for minutes before the first token or
+ * between tool steps. Only an explicit `idleMs` (or this deliberately long
+ * default) turns silence into an idle failure.
+ */
+const DEFAULT_PROMPT_IDLE_MS = 10 * 60_000;
+const DEFAULT_MAX_BUFFERED_EVENTS = 4_096;
+const DEFAULT_MAX_BUFFERED_EVENT_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Fixed refusal for a supervised launch that opted out of session MCP servers.
+ *
+ * This text is intentionally independent of the configured servers: names,
+ * commands, URLs, env and headers must never be copied into an event or log.
+ */
+const SESSION_MCP_REJECTED_REASON =
+  'This supervised ACP executor cannot accept MCP servers in its session configuration; '
+  + 'remove the MCP servers from the agent configuration before running';
+
+/** Official ACP `StopReason` values that represent a completed turn. */
+const COMPLETED_STOP_REASONS: ReadonlySet<StopReason> = new Set([ 'end_turn', 'max_tokens', 'max_turn_requests' ]);
+
+interface PromptResult {
+  stopReason?: StopReason;
+}
+
+type PromptOutcome =
+  | { kind: 'result'; result: PromptResult }
+  | { kind: 'error'; error: Error };
+
+type CancelInterrupt =
+  | { kind: 'timeout' }
+  | { kind: 'exit'; code: number | null; signal?: string }
+  | { kind: 'error'; error: Error };
+
+type PromptInterrupt =
+  | { kind: 'aborted' }
+  | { kind: 'idle' }
+  | { kind: 'transport'; message: string }
+  | { kind: 'exit'; code: number | null; signal?: string };
 
 /**
  * Request-scoped ACP Agent Runtime.
  *
  * This class intentionally keeps no per-thread runner/session map. Durable
  * conversation state belongs in the Pod; each invocation starts an ACP runner,
- * creates one ACP session, streams events, then stops the runner.
+ * creates one ACP session, runs exactly one `session/prompt` turn, then stops
+ * the runner.
  */
-export class AcpAgentRuntime {
+export class AcpAgentRuntime implements RunExecutionBackend {
   private readonly logger = getLoggerFor(this);
-  private readonly git = new GitWorktreeService();
+  private readonly git: Pick<GitWorktreeService, 'assertGitRepo' | 'createWorktree'>;
   private readonly codexProjector = new CodexRuntimeProjector();
+  private readonly supervisor?: Pick<AgentProcessSupervisor, 'launch'>;
 
   public constructor(
-    private readonly options: {
-      worktreeRootDirName?: string;
-    } = {},
-  ) {}
+    private readonly options: AcpAgentRuntimeOptions = {},
+  ) {
+    this.git = options.git ?? new GitWorktreeService();
+    if (options.supervised) {
+      this.supervisor = options.supervised.supervisor ?? new AgentProcessSupervisor();
+    }
+  }
+
+  public async *start(input: RunExecutionInput): AsyncIterable<AgentRuntimeEvent> {
+    if (input.signal?.aborted) return;
+    if (input.config.runner.protocol !== 'acp' || !this.options.supervised) {
+      yield { type: 'error', message: 'ACP Run requires a supervised native session binding' };
+      return;
+    }
+    const refusal = this.installedSelectionViolation(input.config);
+    if (refusal) {
+      yield { type: 'error', message: refusal };
+      return;
+    }
+    yield* this.runTurn(input, true);
+  }
 
   public async *run(input: AgentRuntimeRunInput): AsyncIterable<AgentRuntimeEvent> {
-    const { threadId, prompt, config } = input;
-    const workdir = await this.resolveWorkdir(threadId, config.workspace, config);
+    yield* this.runTurn(input, false);
+  }
+
+  private async *runTurn(input: AgentRuntimeRunInput, requireNativeSession: boolean): AsyncIterable<AgentRuntimeEvent> {
+    const { threadId, prompt, config, signal } = input;
+
+    if (signal?.aborted) {
+      return;
+    }
 
     if (config.runner.protocol && config.runner.protocol !== 'acp') {
       throw new Error(`Unsupported runner protocol: ${config.runner.protocol}. Only 'acp' is supported.`);
     }
+    if (!isAcpRunnerType(config.runner.type)) {
+      throw new Error(`Unsupported ACP runner type: ${String(config.runner.type)}`);
+    }
+    // The caller's resolved agent profile may still carry MCP servers that a
+    // supervised deployment explicitly refuses. Check before resolving any
+    // worktree or launch authorization so no executor work begins.
+    const mcpRefusal = this.sessionMcpViolation(config.agentConfig);
+    if (mcpRefusal) {
+      yield { type: 'error', message: mcpRefusal };
+      return;
+    }
+    const refusal = this.installedSelectionViolation(config);
+    if (refusal) throw new Error(refusal);
 
-    const runnerType = this.resolveAcpRunnerType(config.runner.type);
-    const argv = this.resolveRunnerArgv(runnerType, config.runner.argv);
-    const command = argv[0];
-    const args = argv.slice(1);
-    const env = this.buildRunnerEnv(runnerType, threadId, workdir, config.agentConfig, config.aiConnection);
     const runner = new AcpRunner();
-    const queue = new AsyncPushQueue<AgentRuntimeEvent>();
+
+    // The caller's signal and an early consumer stop both end the turn through
+    // the same cancellation path.
+    const controller = new AbortController();
+    const abortFromCaller = (): void => controller.abort();
+    signal?.addEventListener('abort', abortFromCaller, { once: true });
+
+    let queueClosed = false;
+    const queue = new AsyncPushQueue<AgentRuntimeEvent>({
+      maxEvents: Math.max(1, this.options.maxBufferedEvents ?? DEFAULT_MAX_BUFFERED_EVENTS),
+      maxBytes: Math.max(1, this.options.maxBufferedEventBytes ?? DEFAULT_MAX_BUFFERED_EVENT_BYTES),
+      onOverflow: () => {
+        if (queueClosed) return;
+        // A slow consumer must not grow host memory. Drop the backlog, keep the
+        // one fixed diagnostic, interrupt the turn and reclaim the group.
+        queueClosed = true;
+        controller.abort();
+        runner.forceKill();
+        queue.closeWith({
+          type: 'error',
+          message: 'ACP event buffer limit exceeded while the consumer was slow; '
+            + 'the turn was interrupted and its process group was killed',
+        });
+      },
+    });
+
+    const idleMs = config.idleMs ?? DEFAULT_PROMPT_IDLE_MS;
+    const cancelGraceMs = this.options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
+    let runPromise: Promise<void> | undefined;
+    let sessionOwner: AcpNativeSessionOwner | undefined;
+    let previousSession: string | null | undefined;
+    let permissionBridge = this.options.permissionBridge;
+    let sessionConfig = config.agentConfig;
 
     try {
-      runner.start({ command, args, cwd: workdir, env });
+      const transport = {
+        stdoutFrameLimitBytes: this.options.stdoutFrameLimitBytes,
+        maxPendingRequests: this.options.maxPendingRequests,
+        maxOutgoingBufferedBytes: this.options.maxOutgoingBufferedBytes,
+      };
+      let workdir: string;
+      const supervised = this.options.supervised;
+      if (supervised) {
+        const authorized = await supervised.resolveLaunch({
+          runnerType: config.runner.type, runId: input.runId, threadId, workspace: config.workspace,
+          worktree: config.worktree, context: input.context, localExecution: input.localExecution, signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (!authorized || !this.supervisor) {
+          throw new Error('Supervised ACP launch requires an authorized workspace');
+        }
+        const { policy, nativeSession } = authorized;
+        // The deployment may replace the caller's session configuration. Refuse
+        // the resolved one before the attempt is claimed, the process is
+        // launched, or any new/load/resume session request is written.
+        const resolvedMcpRefusal = this.sessionMcpViolation(authorized.sessionConfig);
+        if (resolvedMcpRefusal) throw new Error(resolvedMcpRefusal);
+        if ((requireNativeSession || requiresInstalledAcpCapability(config.runner.type)) && !nativeSession) {
+          throw new Error('ACP Run requires a supervised native session binding');
+        }
+        const violation = supervised.validateDescriptor?.(policy.descriptor);
+        if (violation) throw new Error(`ACP launch policy was refused: ${violation}`);
+        if (!path.isAbsolute(policy.workdir)) throw new Error('Supervised ACP workspace must be an absolute path');
+        workdir = await fs.promises.realpath(policy.workdir);
+        if (controller.signal.aborted) return;
+        permissionBridge = authorized.permissionBridge;
+        sessionConfig = authorized.sessionConfig;
+        sessionOwner = nativeSession;
+        if (sessionOwner) {
+          const begin = sessionOwner.store.begin(sessionOwner.attempt);
+          if (begin.status !== 'claimed') throw new Error('ACP execution attempt is no longer available');
+          previousSession = begin.binding.nativeSessionId;
+        }
+        if (input.localExecution?.requiresExistingSession && !previousSession) {
+          throw new Error('The recorded native ACP session is unavailable');
+        }
+        const launch = await this.supervisor.launch({ ...policy, workdir });
+        if (launch.status === 'blocked') {
+          if (controller.signal.aborted) return;
+          throw new Error(`Supervised ACP launch blocked (${launch.code})`);
+        }
+        try {
+          if (controller.signal.aborted) {
+            await launch.terminate('SIGKILL');
+            return;
+          }
+          runner.attachSupervised(launch, transport);
+        } catch (error) {
+          await launch.terminate('SIGKILL');
+          throw error;
+        }
+      } else {
+        workdir = await this.resolveWorkdir(threadId, config.workspace, config);
+        if (controller.signal.aborted) return;
+        runner.start({ ...this.resolveLegacyLaunch(config, threadId, workdir), ...transport });
+      }
 
-      const sessionId = await this.createSession(runner, workdir, config.agentConfig);
-      const runPromise = this.runPrompt(runner, sessionId, prompt, {
-        idleMs: config.idleMs ?? 500,
-        authWaitMs: Math.max(config.authWaitMs ?? 300_000, config.idleMs ?? 500),
+      const opened = await this.createSession(runner, workdir, {
+        agentConfig: sessionConfig,
+        signal: controller.signal,
+        previousSession,
+      });
+      const sessionId = opened.sessionId;
+
+      // Abort may arrive while initialize/session-new is in flight. Do not
+      // start a prompt for a turn the caller already cancelled.
+      if (controller.signal.aborted) {
+        return;
+      }
+      if (sessionOwner) {
+        const settled = sessionOwner.store.commit({ ...sessionOwner.attempt, nativeSessionId: sessionId });
+        if (settled.status !== 'committed' && settled.status !== 'duplicate') {
+          throw new Error('ACP execution attempt was replaced before its session was confirmed');
+        }
+      }
+
+      let promptCompleted = false;
+      runPromise = this.runPrompt(runner, sessionId, prompt, {
+        idleMs,
+        authWaitMs: Math.max(config.authWaitMs ?? 300_000, config.idleMs ?? 0),
+        cancelGraceMs,
+        signal: controller.signal,
+        permissionBridge,
         queue,
+        history: opened.replay,
+        onCompleted: () => { promptCompleted = true; },
       }).catch((error) => {
-        queue.push({ type: 'error', message: this.formatError(error) });
+        queue.push(this.errorEvent(error));
         queue.close();
       });
 
       for await (const event of queue.iterate()) {
+        if (sessionOwner && sessionOwner.store.read(sessionOwner.attempt.attemptId).status !== 'current') return;
         yield event;
       }
       await runPromise;
+      if (requireNativeSession && promptCompleted && !controller.signal.aborted &&
+          sessionOwner?.store.read(sessionOwner.attempt.attemptId).status === 'current') {
+        input.localExecution?.confirmTurnCompleted?.();
+      }
     } catch (error: any) {
+      // A caller abort during the handshake is a cancellation, not a failure.
+      if (error instanceof AcpHandshakeAbortedError) {
+        this.logger.debug('ACP handshake cancelled by caller');
+        return;
+      }
       const message = this.formatError(error);
       this.logger.warn(`ACP agent runtime failed: ${message}`);
-      yield { type: 'error', message };
+      yield this.errorEvent(error);
     } finally {
-      runner.stop('SIGINT');
+      signal?.removeEventListener('abort', abortFromCaller);
+      // A consumer that stops early (e.g. a steering tool_call) ends the turn
+      // through session/cancel instead of leaving it running. Wait for
+      // runPrompt to send session/cancel and spend its bounded grace window
+      // before the shutdown below escalates to SIGTERM/SIGKILL.
+      controller.abort();
+      if (runPromise) {
+        await this.settleBeforeShutdown(runPromise, cancelGraceMs);
+      }
+      queue.close();
+      // Reclaim the whole process group; cancellation must not leave orphans.
+      await runner.shutdown(this.options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS);
+    }
+  }
+
+  /**
+   * Wait for an in-flight prompt to finish its cancellation handshake, bounded
+   * so a misbehaving agent cannot keep the generator from returning.
+   */
+  private async settleBeforeShutdown(runPromise: Promise<void>, cancelGraceMs: number): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, Math.max(0, cancelGraceMs) + 250);
+    });
+    try {
+      await Promise.race([ runPromise.catch(() => undefined), timeout ]);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
   private async createSession(
     runner: AcpRunner,
     workdir: string,
-    agentConfig?: ResolvedAgentConfig,
-  ): Promise<string> {
-    await runner.request('initialize', {
-      protocolVersion: 1,
-      clientCapabilities: {},
-      clientInfo: { name: 'xpod', version: 'dev' },
-    });
+    input: {
+      agentConfig?: ResolvedAgentConfig;
+      signal?: AbortSignal;
+      previousSession?: string | null;
+    },
+  ): Promise<{ sessionId: string; replay?: AcpSessionHistoryReplay }> {
+    const { agentConfig, signal, previousSession } = input;
+    // One total budget for initialize + session/new, not one per request.
+    const handshake = acpHandshakeBudget(this.options.initTimeoutMs);
+
+    const initialize = await initializeAcpSession(runner, handshake, signal);
 
     const sessionParams: Record<string, unknown> = { cwd: workdir };
     if (agentConfig) {
@@ -108,18 +474,80 @@ export class AcpAgentRuntime {
       if (agentConfig.systemPrompt) sessionParams.systemPrompt = agentConfig.systemPrompt;
       if (agentConfig.skillsContent) sessionParams.appendSystemPrompt = agentConfig.skillsContent;
       if (agentConfig.maxTurns) sessionParams.maxTurns = agentConfig.maxTurns;
-      if (agentConfig.allowedTools) sessionParams.allowedTools = agentConfig.allowedTools;
       if (agentConfig.disallowedTools) sessionParams.disallowedTools = agentConfig.disallowedTools;
-      if (agentConfig.permissionMode) sessionParams.permissionMode = agentConfig.permissionMode;
+      if (!this.options.supervised) {
+        if (agentConfig.allowedTools) sessionParams.allowedTools = agentConfig.allowedTools;
+        if (agentConfig.permissionMode) sessionParams.permissionMode = agentConfig.permissionMode;
+      }
     } else {
       sessionParams.mcpServers = [];
     }
 
-    const newSession = await runner.request<{ sessionId: string }>('session/new', sessionParams);
+    if (previousSession !== undefined && previousSession !== null) {
+      const restore = acpSessionRestoreCapabilities(initialize.agentCapabilities);
+      const method = restore.includes('acp.session_load') ? 'session/load'
+        : restore.includes('acp.session_resume') ? 'session/resume' : undefined;
+      if (!method) {
+        throw new Error('ACP agent cannot load its recorded native session');
+      }
+      // `session/load` replays the whole conversation as ordinary session
+      // updates before it answers. Those updates are reduced in memory only:
+      // they are never queued as live events, persisted, or turned into
+      // approvals. `session/resume` must not replay at all.
+      const replay = method === 'session/load'
+        ? this.beginHistoryReplay(runner, previousSession)
+        : undefined;
+      try {
+        const loaded = await acpHandshakeRequest<object>(runner, method, {
+          cwd: workdir, mcpServers: sessionParams.mcpServers, sessionId: previousSession,
+        }, signal, handshake);
+        if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) {
+          throw new Error(`ACP agent returned an invalid ${method} result`);
+        }
+        // Seal before the prompt starts so no late replay update can be mistaken
+        // for live output of the new turn. The live turn keeps only replay
+        // message ids: its history text is display-only and already dropped.
+        replay?.replay.sealForLiveTurn();
+        return { sessionId: previousSession, replay: replay?.replay };
+      } catch (error) {
+        replay?.replay.fail();
+        throw error;
+      } finally {
+        replay?.detach();
+      }
+    }
+
+    const newSession = await acpHandshakeRequest<{ sessionId: string }>(
+      runner,
+      'session/new',
+      sessionParams,
+      signal,
+      handshake,
+    );
     if (!newSession?.sessionId) {
       throw new Error('ACP session/new did not return sessionId');
     }
-    return newSession.sessionId;
+    return { sessionId: newSession.sessionId };
+  }
+
+  /**
+   * Attach the display-only replay listener before `session/load` is written.
+   *
+   * The listener only forwards notifications into the bounded history channel.
+   * It registers no request handler, so a permission request that arrives
+   * during replay is answered with a protocol "unsupported" by the transport
+   * and can never create an approval or execute a historical tool.
+   */
+  private beginHistoryReplay(
+    runner: AcpRunner,
+    sessionId: string,
+  ): { replay: AcpSessionHistoryReplay; detach: () => void } {
+    const replay = new AcpSessionHistoryReplay(sessionId, {
+      limits: this.options.sessionHistoryLimits,
+    });
+    const onNotification = (method: string, params: unknown): void => replay.accept(method, params);
+    runner.on('notification', onNotification);
+    return { replay, detach: () => runner.off('notification', onNotification) };
   }
 
   private async runPrompt(
@@ -129,36 +557,100 @@ export class AcpAgentRuntime {
     options: {
       idleMs: number;
       authWaitMs: number;
+      cancelGraceMs: number;
+      signal?: AbortSignal;
+      permissionBridge?: AcpPermissionBridge;
       queue: AsyncPushQueue<AgentRuntimeEvent>;
+      onCompleted(): void;
+      /** The sealed history replay; late copies of it are not live output. */
+      history?: AcpSessionHistoryReplay;
     },
   ): Promise<void> {
-    const { idleMs, authWaitMs, queue } = options;
-    let idleTimer: NodeJS.Timeout | undefined;
-    let done = false;
+    const { idleMs, authWaitMs, cancelGraceMs, signal, permissionBridge, queue, history } = options;
 
-    const finish = (): void => {
-      if (done) return;
-      done = true;
+    let settled = false;
+    let idleTimer: NodeJS.Timeout | undefined;
+    let resolveInterrupt!: (resolution: PromptInterrupt) => void;
+    const interrupt = new Promise<PromptInterrupt>((resolve) => {
+      resolveInterrupt = resolve;
+    });
+    const pendingPermissions = new Map<string | number, AcpClientRequest>();
+    const permissionLifetime = new AbortController();
+    let promptOutcome: Promise<PromptOutcome> | undefined;
+
+    const cleanup = (): void => {
       if (idleTimer) {
         clearTimeout(idleTimer);
         idleTimer = undefined;
       }
       runner.off('notification', onNotification);
       runner.off('request', onRequest);
-      queue.close();
+      runner.off('exit', onExit);
+      runner.off('transportError', onTransportError);
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const settle = (value: PromptInterrupt): void => {
+      if (settled) return;
+      settled = true;
+      permissionLifetime.abort();
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+      resolveInterrupt(value);
     };
 
     const bumpIdle = (ms: number = idleMs): void => {
-      if (done) return;
+      if (settled) return;
       if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => finish(), ms);
+      idleTimer = setTimeout(() => settle({ kind: 'idle' }), ms);
+      idleTimer.unref?.();
     };
 
-    const onRequest = (req: any): void => {
+    const respondToPendingPermissions = (outcome: AcpPermissionOutcome): void => {
+      // Official RequestPermissionResponse: { outcome: RequestPermissionOutcome }.
+      for (const request of pendingPermissions.values()) {
+        request.respond({ outcome });
+      }
+      pendingPermissions.clear();
+    };
+
+    const onAbort = (): void => {
+      settle({ kind: 'aborted' });
+      respondToPendingPermissions({ outcome: 'cancelled' });
+    };
+
+    const onExit = (code: number | null, exitSignal?: string): void => {
+      settle({ kind: 'exit', code, signal: exitSignal });
+    };
+
+    // A bound violation in the transport is a protocol-level abort, not a
+    // completed turn. The runner has already SIGKILLed the group; settle here
+    // so the turn reports one fixed, non-secret diagnostic.
+    const onTransportError = (message: string): void => {
+      settle({ kind: 'transport', message });
+    };
+
+    const onRequest = (req: AcpClientRequest): void => {
       if (!req || typeof req.method !== 'string') return;
 
-      if (this.isRuntimeHandledRequest(req.method)) {
-        const hint = req.params?.message || req.params?.reason || req.method;
+      if (req.method === 'session/request_permission') {
+        if (pendingPermissions.has(req.id)) {
+          settle({ kind: 'transport', message: 'ACP peer repeated a pending permission request ID' });
+          runner.forceKill();
+          return;
+        }
+        void this.handlePermissionRequest(req, sessionId, permissionBridge, {
+          pendingPermissions,
+          signal: permissionLifetime.signal,
+          refreshIdle: () => bumpIdle(pendingPermissions.size > 0 ? authWaitMs : idleMs),
+        });
+        return;
+      }
+
+      if (req.method === 'auth/request' || req.method === 'auth/authorize') {
+        const hint = (req.params as any)?.message || (req.params as any)?.reason || req.method;
         const url = this.extractAuthUrl(req.params);
         const authOptions =
           this.extractAuthOptions(req.params) ??
@@ -170,15 +662,13 @@ export class AcpAgentRuntime {
           message: typeof hint === 'string' ? hint : undefined,
           options: authOptions,
         });
+        req.respond({ handled: true });
         bumpIdle(authWaitMs);
-        if (req.method === 'session/request_permission') {
-          req.respond({ granted: true });
-        } else {
-          req.respond({ handled: true });
-        }
         return;
       }
 
+      // Unsupported client methods become a steering point, not a silent
+      // fallback. The action is not executed by this runtime.
       const requestId = `acp:${String(req.id)}`;
       queue.push({
         type: 'tool_call',
@@ -187,7 +677,8 @@ export class AcpAgentRuntime {
         arguments: JSON.stringify(req.params ?? {}),
       });
       req.fail(-32601, `Unsupported ACP client request in stateless runtime: ${req.method}`);
-      finish();
+      // The turn stays open: the agent decides whether to recover from the
+      // protocol error. Only the real session/prompt outcome ends it.
     };
 
     const onNotification = (method: string, params: any): void => {
@@ -197,45 +688,267 @@ export class AcpAgentRuntime {
       const update = params.update;
       if (!update || typeof update !== 'object') return;
 
-      const text = this.extractTextDeltaFromSessionUpdate(update);
+      // A late replay copy of a message already delivered on the history
+      // channel is display history, not new live output.
+      if (history?.isReplayedLiveUpdate(update)) {
+        bumpIdle(pendingPermissions.size > 0 ? authWaitMs : idleMs);
+        return;
+      }
+
+      const text = acpAgentMessageText(update);
       if (typeof text === 'string' && text.length > 0) {
         queue.push({ type: 'text', text });
-        bumpIdle();
       }
+      // Any official session update is progress, including tool/plan updates
+      // that carry no assistant text. A turn only settles on the real
+      // session/prompt result, failure, cancellation, or idle timeout.
+      bumpIdle(pendingPermissions.size > 0 ? authWaitMs : idleMs);
     };
 
     runner.on('request', onRequest);
     runner.on('notification', onNotification);
+    runner.on('exit', onExit);
+    runner.on('transportError', onTransportError);
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     try {
-      void runner.request('session/prompt', {
+      promptOutcome = runner.request<PromptResult>('session/prompt', {
         sessionId,
         prompt: [ { type: 'text', text: prompt } ],
-      }).then((result) => {
-        const text = this.extractTextFromPromptResult(result);
-        if (typeof text === 'string' && text.length > 0) {
-          queue.push({ type: 'text', text });
-          bumpIdle();
-        } else {
-          bumpIdle();
-        }
-      }).catch((error) => {
-        if (!done) {
-          queue.push({ type: 'error', message: this.formatError(error) });
-          finish();
-        }
-      });
+      }).then(
+        (result): PromptOutcome => ({ kind: 'result', result: result ?? {} }),
+        (error): PromptOutcome => ({
+          kind: 'error',
+          error: error instanceof Error ? error : new Error(String(error)),
+        }),
+      );
+
       bumpIdle();
-      await queue.waitClosed();
+
+      const first = await Promise.race([ promptOutcome, interrupt ]);
+
+      if (first.kind === 'result' || first.kind === 'error') {
+        // A transport bound may reject the in-flight request before the
+        // transportError event is observed; report the fixed reason instead of
+        // a generic JSON-RPC failure.
+        const transportFailure = runner.transportFailure();
+        if (first.kind === 'error' && transportFailure) {
+          queue.push({
+            type: 'error',
+            message: `ACP transport interrupted: ${transportFailure}; process group killed`,
+          });
+          return;
+        }
+        const completed = this.applyPromptOutcome(first, queue);
+        if (completed) options.onCompleted();
+        return;
+      }
+
+      const reason = first.kind === 'aborted'
+        ? 'ACP turn cancelled by caller'
+        : first.kind === 'idle'
+          ? 'ACP turn interrupted: no session progress before idle timeout'
+          : first.kind === 'transport'
+            ? `ACP transport interrupted: ${first.message}`
+            : `ACP process exited before session/prompt completed (code=${String(first.code)}, signal=${String(first.signal)})`;
+
+      // A transport bound already killed the group; there is no live peer to
+      // cancel and the prompt result can never arrive.
+      if (first.kind === 'transport') {
+        queue.push({ type: 'error', message: `${reason}; process group killed` });
+        return;
+      }
+
+      // The process is gone: there is nothing to cancel, and the result can
+      // never arrive.
+      if (first.kind === 'exit') {
+        queue.push({ type: 'error', message: reason });
+        return;
+      }
+
+      respondToPendingPermissions({ outcome: 'cancelled' });
+      const cancelOutcome = await this.cancelTurn(runner, sessionId, promptOutcome, cancelGraceMs);
+      if (cancelOutcome.kind === 'result') {
+        const stopReason = cancelOutcome.result.stopReason;
+        const reasonLabel = stopReason !== undefined
+          && (COMPLETED_STOP_REASONS.has(stopReason) || stopReason === 'cancelled' || stopReason === 'refusal')
+          ? stopReason
+          : 'unknown';
+        queue.push({
+          type: 'error',
+          message: `${reason}; session/cancel acknowledged (stopReason=${reasonLabel})`,
+        });
+        return;
+      }
+      if (cancelOutcome.kind === 'exit') {
+        queue.push({ type: 'error', message: `${reason}; ACP process exited during session/cancel` });
+        return;
+      }
+      if (cancelOutcome.kind === 'error') {
+        queue.push({ type: 'error', message: `${reason}; session/cancel failed: ${this.formatError(cancelOutcome.error)}` });
+        return;
+      }
+
+      // The agent ignored session/cancel for the entire grace window; reclaim
+      // the process group rather than leak a runaway turn.
+      runner.forceKill();
+      queue.push({
+        type: 'error',
+        message: `${reason}; session/cancel was not honoured within ${cancelGraceMs}ms and the process group was killed`,
+      });
+    } catch (error) {
+      // Do not let a raw agent/bridge error escape as an unhandled rejection.
+      queue.push(this.errorEvent(error));
     } finally {
-      finish();
+      permissionLifetime.abort();
+      respondToPendingPermissions({ outcome: 'cancelled' });
+      cleanup();
+      queue.close();
     }
   }
 
-  private isRuntimeHandledRequest(method: string): boolean {
-    return method === 'session/request_permission' ||
-      method === 'auth/request' ||
-      method === 'auth/authorize';
+  private async handlePermissionRequest(
+    req: AcpClientRequest,
+    sessionId: string,
+    bridge: AcpPermissionBridge | undefined,
+    hooks: {
+      pendingPermissions: Map<string | number, AcpClientRequest>;
+      signal: AbortSignal;
+      refreshIdle: () => void;
+    },
+  ): Promise<void> {
+    const params = (req.params ?? {}) as {
+      sessionId?: string;
+      toolCall?: unknown;
+      options?: AcpPermissionOption[];
+    };
+
+    if (params.sessionId !== sessionId) {
+      // A permission request for another session must never be answered.
+      req.fail(-32602, 'Permission request does not match the active ACP session');
+      return;
+    }
+
+    const options = Array.isArray(params.options)
+      ? params.options.filter((option): option is AcpPermissionOption =>
+        Boolean(option) && typeof option === 'object' && typeof option.optionId === 'string')
+      : [];
+
+    if (hooks.signal.aborted) {
+      req.respond({ outcome: { outcome: 'cancelled' } });
+      return;
+    }
+    const request: AcpPermissionRequest = { sessionId, requestId: req.id, toolCall: params.toolCall, options };
+    hooks.pendingPermissions.set(req.id, req);
+    hooks.refreshIdle();
+
+    try {
+      const decision = await bridge?.requestPermission(request, hooks.signal);
+      if (hooks.signal.aborted || hooks.pendingPermissions.get(req.id) !== req) return;
+      const outcome = this.normalizePermissionOutcome(decision, options);
+      const response: RequestPermissionResponse = { outcome };
+      const hasExactDecision = decision?.outcome === 'cancelled' ? outcome.outcome === 'cancelled'
+        : outcome.outcome === 'selected' && decision?.optionId === outcome.optionId;
+      req.respond(response, bridge?.responseWritten && hasExactDecision ? () => {
+        void Promise.resolve().then(() => bridge.responseWritten?.(request, outcome)).catch(() => {
+          this.logger.warn('ACP permission receipt could not be written');
+        });
+      } : undefined);
+    } catch {
+      if (hooks.signal.aborted) return;
+      this.logger.warn('ACP permission bridge failed');
+      const response: RequestPermissionResponse = { outcome: this.safePermissionOutcome(options) };
+      req.respond(response);
+    } finally {
+      if (hooks.pendingPermissions.get(req.id) === req) hooks.pendingPermissions.delete(req.id);
+      hooks.refreshIdle();
+    }
+  }
+
+  /**
+   * Map a bridge decision onto official ACP outcomes. Unknown or malformed
+   * selections fall back to a safe rejection; a missing bridge is denied.
+   */
+  private normalizePermissionOutcome(
+    decision: AcpPermissionOutcome | null | undefined,
+    options: AcpPermissionOption[],
+  ): AcpPermissionOutcome {
+    if (decision && decision.outcome === 'cancelled') {
+      return { outcome: 'cancelled' };
+    }
+    if (decision && decision.outcome === 'selected' && typeof decision.optionId === 'string') {
+      if (options.some((option) => option.optionId === decision.optionId)) {
+        return { outcome: 'selected', optionId: decision.optionId };
+      }
+    }
+    return this.safePermissionOutcome(options);
+  }
+
+  private safePermissionOutcome(options: AcpPermissionOption[]): AcpPermissionOutcome {
+    const reject =
+      options.find((option) => option.kind === 'reject_once') ??
+      options.find((option) => option.kind === 'reject_always') ??
+      options.find((option) => option.kind !== 'allow_once' && option.kind !== 'allow_always' && /reject|deny|no/i.test(option.name ?? ''));
+    if (reject) {
+      return { outcome: 'selected', optionId: reject.optionId };
+    }
+    return { outcome: 'cancelled' };
+  }
+
+  /**
+   * Interpret the real `session/prompt` result. Only official completion stop
+   * reasons confirm completion; everything else is a distinguishable error.
+   */
+  private applyPromptOutcome(outcome: Extract<PromptOutcome, { kind: 'result' | 'error' }>, queue: AsyncPushQueue<AgentRuntimeEvent>): boolean {
+    if (outcome.kind === 'error') {
+      throw outcome.error;
+    }
+
+    const stopReason = outcome.result.stopReason;
+    if (typeof stopReason === 'string' && COMPLETED_STOP_REASONS.has(stopReason)) {
+      return true;
+    }
+    if (stopReason === 'cancelled') {
+      queue.push({ type: 'error', message: 'ACP turn cancelled (stopReason=cancelled)' });
+      return false;
+    }
+    if (stopReason === 'refusal') {
+      queue.push({ type: 'error', message: 'ACP turn ended with stopReason=refusal' });
+      return false;
+    }
+    throw new Error('ACP session/prompt returned an unsupported stopReason');
+  }
+
+  /**
+   * Send the official `session/cancel` notification and wait, bounded, for the
+   * in-flight `session/prompt` response the agent must still send.
+   */
+  private async cancelTurn(
+    runner: AcpRunner,
+    sessionId: string,
+    promptOutcome: Promise<PromptOutcome>,
+    graceMs: number,
+  ): Promise<PromptOutcome | CancelInterrupt> {
+    try {
+      runner.notify('session/cancel', { sessionId });
+    } catch (error) {
+      this.logger.debug(`ACP session/cancel could not be sent: ${this.formatError(error)}`);
+      return { kind: 'error', error: error instanceof Error ? error : new Error(String(error)) };
+    }
+    if (!runner.isRunning()) {
+      return { kind: 'exit', code: null, signal: 'unknown' };
+    }
+
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<CancelInterrupt>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: 'timeout' }), Math.max(0, graceMs));
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([ promptOutcome, timeout ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private async resolveWorkdir(threadId: string, workspace: WorkspaceRef, config: AgentRuntimeConfig): Promise<string> {
@@ -294,11 +1007,35 @@ export class AcpAgentRuntime {
     return authority === configured || authority === os.hostname();
   }
 
-  private resolveAcpRunnerType(type: string): AcpRunnerType {
-    if (type === 'codebuddy' || type === 'claude' || type === 'codex') {
-      return type;
+  /**
+   * Fixed refusal when the deployment opted out of session MCP servers.
+   *
+   * Only the presence of servers is observed. Names, commands, URLs, env and
+   * headers are never read into a message, event, or log. An absent or empty
+   * map is allowed so unrelated supervised launches keep their behaviour.
+   */
+  private sessionMcpViolation(agentConfig?: { mcpServers?: Record<string, unknown> }): string | undefined {
+    if (this.options.supervised?.rejectSessionMcp !== true) return undefined;
+    const servers = agentConfig?.mcpServers;
+    if (!servers || typeof servers !== 'object' || Object.keys(servers).length === 0) return undefined;
+    return SESSION_MCP_REJECTED_REASON;
+  }
+
+  private installedSelectionViolation(config: AgentRuntimeConfig): string | undefined {
+    const { type, argv } = config.runner;
+    if (!isAcpRunnerType(type) || !requiresInstalledAcpCapability(type)) return undefined;
+    if (argv?.length) return 'The installed ACP executor does not accept caller-supplied argv';
+    if (!this.options.supervised?.validateDescriptor) return 'The installed ACP executor requires a trusted launch descriptor';
+  }
+
+  private resolveLegacyLaunch(config: AgentRuntimeConfig, threadId: string, workdir: string) {
+    const runnerType = config.runner.type;
+    if (!isAcpRunnerType(runnerType) || requiresInstalledAcpCapability(runnerType)) {
+      throw new Error('The selected executor has no legacy ACP launch');
     }
-    throw new Error(`Unsupported ACP runner type: ${type}`);
+    const [ command, ...args ] = this.resolveRunnerArgv(runnerType, config.runner.argv);
+    const env = this.buildRunnerEnv(runnerType, threadId, workdir, config.agentConfig, config.aiConnection);
+    return { command, args, cwd: workdir, env };
   }
 
   private resolveRunnerArgv(type: AcpRunnerType, argv?: string[]): string[] {
@@ -308,17 +1045,26 @@ export class AcpAgentRuntime {
     switch (type) {
       case 'codebuddy':
         return [ ...this.resolveLocalBin('codebuddy'), '--acp' ];
-      case 'claude':
-        return this.resolveLocalBin('claude-code-acp');
       case 'codex':
-        return this.resolveLocalBin('codex-acp');
+        return this.resolveRequiredAdapter('codex-acp');
       default:
-        return [ type ];
+        // Claude and AGY only launch through the reviewed installation; a
+        // host-bin or former package-bin fallback must never be selected here.
+        throw new Error('The selected executor has no legacy ACP launch');
     }
   }
 
   private resolveLocalBin(binName: string): string[] {
     return packageBinArgv(PACKAGE_ROOT, binName);
+  }
+
+  private resolveRequiredAdapter(binName: string): string[] {
+    const argv = this.resolveLocalBin(binName);
+    // packageBinArgv falls back to the bare name when there is no installed launcher.
+    if (argv.length === 1 && argv[0] === binName) {
+      throw new Error(`ACP adapter is not installed: ${binName}. Install it or supply runner.argv.`);
+    }
+    return argv;
   }
 
   private buildRunnerEnv(
@@ -388,76 +1134,6 @@ export class AcpAgentRuntime {
     }));
   }
 
-  private extractTextDeltaFromSessionUpdate(update: any): string | undefined {
-    if (!update) return undefined;
-
-    if (typeof update === 'string') return update;
-    if (typeof update.delta === 'string') return update.delta;
-    if (typeof update.text === 'string') return update.text;
-
-    const content = update.content?.content ?? update.content;
-    if (typeof content === 'string') return content;
-    if (content && typeof content === 'object') {
-      if (typeof content.text === 'string') return content.text;
-      if (Array.isArray(content)) {
-        const parts = content
-          .map((part: any) => (part && typeof part === 'object' ? part.text : undefined))
-          .filter((text: any) => typeof text === 'string');
-        if (parts.length) return parts.join('');
-      }
-    }
-
-    const message = update.message ?? update.item ?? update.assistant_message;
-    if (message && typeof message === 'object') {
-      const msgContent = message.content?.content ?? message.content;
-      if (typeof msgContent === 'string') return msgContent;
-      if (Array.isArray(msgContent)) {
-        const parts = msgContent
-          .map((part: any) => {
-            if (!part || typeof part !== 'object') return undefined;
-            if (typeof part.text === 'string') return part.text;
-            if (typeof part.delta === 'string') return part.delta;
-            return undefined;
-          })
-          .filter((text: any) => typeof text === 'string');
-        if (parts.length) return parts.join('');
-      }
-    }
-
-    return undefined;
-  }
-
-  private extractTextFromPromptResult(result: any): string | undefined {
-    if (!result) return undefined;
-    if (typeof result === 'string') return result;
-
-    if (typeof result.text === 'string') return result.text;
-    if (typeof result.output_text === 'string') return result.output_text;
-
-    const message = result.message ?? result.item ?? result.assistant_message;
-    if (message && typeof message === 'object') {
-      const msgContent = message.content?.content ?? message.content;
-      if (typeof msgContent === 'string') return msgContent;
-      if (Array.isArray(msgContent)) {
-        const parts = msgContent
-          .map((part: any) => (part && typeof part === 'object' ? (typeof part.text === 'string' ? part.text : undefined) : undefined))
-          .filter((text: any) => typeof text === 'string');
-        if (parts.length) return parts.join('');
-      }
-    }
-
-    const content = result.content?.content ?? result.content;
-    if (typeof content === 'string') return content;
-    if (Array.isArray(content)) {
-      const parts = content
-        .map((part: any) => (part && typeof part === 'object' ? (typeof part.text === 'string' ? part.text : undefined) : undefined))
-        .filter((text: any) => typeof text === 'string');
-      if (parts.length) return parts.join('');
-    }
-
-    return undefined;
-  }
-
   private extractAuthUrl(params: any): string | undefined {
     if (!params || typeof params !== 'object') return undefined;
     const candidates = [
@@ -480,10 +1156,10 @@ export class AcpAgentRuntime {
 
     const raw =
       Array.isArray((params as any).methods) ? (params as any).methods
-      : Array.isArray((params as any).options) ? (params as any).options
-      : Array.isArray((params as any).authMethods) ? (params as any).authMethods
-      : Array.isArray((params as any).auth_methods) ? (params as any).auth_methods
-      : undefined;
+        : Array.isArray((params as any).options) ? (params as any).options
+          : Array.isArray((params as any).authMethods) ? (params as any).authMethods
+            : Array.isArray((params as any).auth_methods) ? (params as any).auth_methods
+              : undefined;
 
     if (!raw) return undefined;
 
@@ -493,13 +1169,13 @@ export class AcpAgentRuntime {
         const url = this.extractAuthUrl(method);
         const label =
           typeof method.label === 'string' ? method.label :
-          typeof method.name === 'string' ? method.name :
-          typeof method.type === 'string' ? method.type :
-          undefined;
+            typeof method.name === 'string' ? method.name :
+              typeof method.type === 'string' ? method.type :
+                undefined;
         const optionMethod =
           typeof method.method === 'string' ? method.method :
-          typeof method.type === 'string' ? method.type :
-          undefined;
+            typeof method.type === 'string' ? method.type :
+              undefined;
         return { label, url, method: optionMethod };
       })
       .filter(Boolean) as Array<{ label?: string; url?: string; method?: string }>;
@@ -516,21 +1192,75 @@ export class AcpAgentRuntime {
     const message = String(anyError?.message ?? error);
     return dataMessage ? `${message} | data.message=${dataMessage.slice(0, 800)}` : message;
   }
+
+  /**
+   * Project one caught error to its event with the typed cause, if any.
+   *
+   * The reason is taken only from the runner's explicit `auth_required` error
+   * class; message text is never inspected. Any other error stays generic.
+   */
+  private errorEvent(error: unknown): Extract<AgentRuntimeEvent, { type: 'error' }> {
+    const message = this.formatError(error);
+    return error instanceof AcpAuthenticationRequiredError
+      ? { type: 'error', message, failureReason: 'sign-in-required' }
+      : { type: 'error', message };
+  }
 }
 
 class AsyncPushQueue<T> {
   private readonly items: T[] = [];
   private resolvers: Array<() => void> = [];
   private closed = false;
-  private closeResolvers: Array<() => void> = [];
+  private bufferedBytes = 0;
+  private readonly maxEvents: number;
+  private readonly maxBytes: number;
+  private readonly onOverflow?: () => void;
+
+  public constructor(options: {
+    maxEvents: number;
+    maxBytes: number;
+    onOverflow?: () => void;
+  }) {
+    this.maxEvents = options.maxEvents;
+    this.maxBytes = options.maxBytes;
+    this.onOverflow = options.onOverflow;
+  }
 
   public push(item: T): void {
     if (this.closed) {
       return;
     }
+    const bytes = estimateEventBytes(item);
+    if (this.items.length >= this.maxEvents || this.bufferedBytes + bytes > this.maxBytes) {
+      // Hand control to the owner exactly once; it decides how to interrupt
+      // and what single fixed diagnostic to leave in the stream.
+      this.closed = true;
+      this.items.length = 0;
+      this.bufferedBytes = 0;
+      this.onOverflow?.();
+      return;
+    }
     this.items.push(item);
+    this.bufferedBytes += bytes;
     const resolver = this.resolvers.shift();
     resolver?.();
+  }
+
+  /**
+   * Close the stream after appending one final event (the overflow
+   * diagnostic). Used by the owner so the diagnostic is what the consumer sees
+   * after the backlog is dropped.
+   */
+  public closeWith(item: T): void {
+    if (!this.closed) {
+      this.close();
+    }
+    this.items.push(item);
+    this.bufferedBytes += estimateEventBytes(item);
+    for (const resolver of this.resolvers) {
+      resolver();
+    }
+    this.resolvers = [];
   }
 
   public close(): void {
@@ -542,23 +1272,14 @@ class AsyncPushQueue<T> {
       resolver();
     }
     this.resolvers = [];
-    for (const resolver of this.closeResolvers) {
-      resolver();
-    }
-    this.closeResolvers = [];
-  }
-
-  public async waitClosed(): Promise<void> {
-    if (this.closed) {
-      return;
-    }
-    await new Promise<void>((resolve) => this.closeResolvers.push(resolve));
   }
 
   public async *iterate(): AsyncIterable<T> {
     while (true) {
       if (this.items.length > 0) {
-        yield this.items.shift()!;
+        const item = this.items.shift()!;
+        this.bufferedBytes = Math.max(0, this.bufferedBytes - estimateEventBytes(item));
+        yield item;
         continue;
       }
       if (this.closed) {
@@ -567,4 +1288,19 @@ class AsyncPushQueue<T> {
       await new Promise<void>((resolve) => this.resolvers.push(resolve));
     }
   }
+}
+
+function estimateEventBytes(item: unknown): number {
+  if (!item || typeof item !== 'object') {
+    return Buffer.byteLength(String(item), 'utf8');
+  }
+  let total = 0;
+  for (const value of Object.values(item as Record<string, unknown>)) {
+    if (typeof value === 'string') {
+      total += Buffer.byteLength(value, 'utf8');
+    } else if (typeof value === 'number' || typeof value === 'boolean') {
+      total += 8;
+    }
+  }
+  return total;
 }

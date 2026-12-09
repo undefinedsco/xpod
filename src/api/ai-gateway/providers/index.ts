@@ -2,7 +2,6 @@ export * from './AnthropicRuntimeAdapter';
 export * from './BailianRuntimeAdapter';
 export * from './DeepSeekRuntimeAdapter';
 export * from './KimiRuntimeAdapter';
-export * from './OpenAiCompatibleRuntimeAdapter';
 export * from './OpenAiRuntimeAdapter';
 export * from './ProviderRegistry';
 export * from './ProviderRuntimeAdapter';

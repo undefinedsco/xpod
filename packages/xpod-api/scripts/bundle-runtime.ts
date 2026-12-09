@@ -67,6 +67,38 @@ export function piWorkerBundlePlugin(repoRoot: string, record: (receipt: { sourc
   } };
 }
 
+export const capabilityLibrarySource = 'src/runtime/capability-library.ts';
+export const moduleLibrarySource = 'packages/xpod-cli/src/module-library.ts';
+export const capabilityLibraryAdapterVersion = 'api-capability-library-v1';
+
+/** Bundle the same admission library as the unbundled host, without the CLI's full client entry. */
+export function capabilityLibraryBundlePlugin(repoRoot: string, record: (receipt: {
+  source: string; sourceSHA256: string; adapterVersion: string;
+}) => void) {
+  const canonical = path.join(repoRoot, capabilityLibrarySource);
+  return {
+    name: capabilityLibraryAdapterVersion,
+    setup(build: { onLoad(options: { filter: RegExp }, callback: (args: { path: string }) => unknown): void }) {
+      build.onLoad({ filter: /[/\\]capability-library\.ts$/u }, args => {
+        if (realpathSync(args.path) !== canonical) return undefined;
+        const source = readFileSync(canonical, 'utf8');
+        const syntax = ts.createSourceFile(canonical, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+        const [declaration] = syntax.statements;
+        if (syntax.statements.length !== 1 || !ts.isExportDeclaration(declaration) ||
+          !declaration.moduleSpecifier || !ts.isStringLiteral(declaration.moduleSpecifier) ||
+          declaration.moduleSpecifier.text !== '@undefineds.co/xpod-cli/client' ||
+          !declaration.exportClause || !ts.isNamedExports(declaration.exportClause)) {
+          throw new Error('API capability-library export contract changed');
+        }
+        record({ source: capabilityLibrarySource, sourceSHA256: createHash('sha256').update(source).digest('hex'), adapterVersion: capabilityLibraryAdapterVersion });
+        const specifier = declaration.moduleSpecifier;
+        const relative = path.posix.relative(path.posix.dirname(capabilityLibrarySource), moduleLibrarySource);
+        return { contents: source.slice(0, specifier.getStart(syntax)) + JSON.stringify(relative) + source.slice(specifier.end), loader: 'ts' as const };
+      });
+    },
+  };
+}
+
 export function esmRuntimeEntry(implementation: string, entry = implementation): string {
   return "import { createRequire } from 'node:module';\nglobalThis.require = createRequire(import.meta.url);\nawait import(" + JSON.stringify('./' + path.posix.relative(path.posix.dirname(entry), implementation)) + ');\n';
 }

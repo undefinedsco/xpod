@@ -155,7 +155,7 @@ acceptance stage (network is allowed only for the apt/Node prep stage):
 
 1. Probe `/dev/fuse` and `/proc/filesystems fuse`; a missing device is an
    actual failure, never a pass.
-2. Install exact Node `v22.21.1`; assert no `bun` is on `PATH` for acceptance.
+2. Install exact Node `v24.23.0`; assert no `bun` is on `PATH` for acceptance.
 3. Run `scripts/agentfs-native-ci/mounted/platform-admission.ts`, which verifies
    the product archive/helper digests, extracts the frozen archive, then runs the
    tracked harness `tests/agentfs-pod/nativeMountedPlatformMatrix.test.ts` under

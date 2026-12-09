@@ -43,8 +43,101 @@ interface AgentProfileResources {
   skillsContent?: string;
 }
 
-function isRuntimeKind(value: string | undefined): value is AgentRuntimeKind {
-  return value === 'codebuddy' || value === 'claude' || value === 'codex';
+export function isRuntimeKind(value: string | undefined): value is AgentRuntimeKind {
+  return value === 'codebuddy' || value === 'claude' || value === 'codex' || value === 'pi';
+}
+
+function isHttpUri(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+const URI_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*:/i;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+const ENCODED_TRAVERSAL_PATTERN = /%(?:2e|2f|5c)/i;
+
+function isSafeAgentId(agentId: string): boolean {
+  if (!agentId || agentId !== agentId.trim()) {
+    return false;
+  }
+  if (
+    agentId === '.'
+    || agentId === '..'
+    || agentId.includes('/')
+    || agentId.includes('\\')
+    || agentId.includes('?')
+    || agentId.includes('#')
+    || CONTROL_CHAR_PATTERN.test(agentId)
+    || ENCODED_TRAVERSAL_PATTERN.test(agentId)
+    || URI_SCHEME_PATTERN.test(agentId)
+  ) {
+    return false;
+  }
+  try {
+    const decoded = decodeURIComponent(agentId);
+    if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function assertSafeRelativeSegments(rawPath: string): string[] {
+  const trimmed = rawPath.trim();
+  if (!trimmed || CONTROL_CHAR_PATTERN.test(trimmed) || trimmed.includes('\\') || trimmed.includes('?') || trimmed.includes('#')) {
+    throw new Error(`Invalid Pod relative path: ${rawPath}`);
+  }
+  if (URI_SCHEME_PATTERN.test(trimmed)) {
+    throw new Error(`Absolute URI scheme is not allowed in Pod relative path: ${rawPath}`);
+  }
+
+  const withoutLeadingSlash = trimmed.replace(/^\/+/, '');
+  if (!withoutLeadingSlash || URI_SCHEME_PATTERN.test(withoutLeadingSlash)) {
+    throw new Error(`Invalid Pod relative path: ${rawPath}`);
+  }
+
+  const withoutTrailingSlash = withoutLeadingSlash.replace(/\/+$/, '');
+  if (!withoutTrailingSlash) {
+    throw new Error(`Empty Pod relative path: ${rawPath}`);
+  }
+
+  const segments = withoutTrailingSlash.split('/').filter((segment) => segment.length > 0);
+  if (segments.length === 0) {
+    throw new Error(`Empty Pod relative path: ${rawPath}`);
+  }
+
+  for (const segment of segments) {
+    if (segment === '.' || segment === '..' || ENCODED_TRAVERSAL_PATTERN.test(segment)) {
+      throw new Error(`Path traversal segment is not allowed: ${rawPath}`);
+    }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      throw new Error(`Invalid percent-encoding in Pod relative path: ${rawPath}`);
+    }
+    if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
+      throw new Error(`Encoded path traversal is not allowed: ${rawPath}`);
+    }
+  }
+
+  return segments;
+}
+
+function resolvePodRelativeUrl(podBaseUrl: string, relativePath: string): string {
+  const baseUrl = new URL(`${podBaseUrl.replace(/\/+$/, '')}/`);
+  const segments = assertSafeRelativeSegments(relativePath);
+  const resolved = new URL(`./${segments.join('/')}`, baseUrl);
+  if (resolved.origin !== baseUrl.origin || !resolved.pathname.startsWith(baseUrl.pathname)) {
+    throw new Error(`Resolved URL escapes Pod base boundary: ${relativePath}`);
+  }
+  return resolved.href;
 }
 
 function createPodDb(ctx: ResolveContext, agentId: string): any {
@@ -56,6 +149,7 @@ function createPodDb(ctx: ResolveContext, agentId: string): any {
     },
     fetch: ctx.authenticatedFetch,
   } as any, {
+    podUrl: ctx.podBaseUrl,
     schema: {
       agentConfig: agentMeta,
       provider: Provider,
@@ -68,12 +162,22 @@ async function resolveModelId(
   db: any,
   modelRef: string | null | undefined,
 ): Promise<string | undefined> {
-  if (!modelRef) {
+  const trimmed = typeof modelRef === 'string' ? modelRef.trim() : '';
+  if (!trimmed) {
     return undefined;
   }
 
-  const modelRecord = await db.findByIri(Model, modelRef);
-  return modelRecord?.id ?? undefined;
+  if (isHttpUri(trimmed)) {
+    try {
+      const modelRecord = await db.findByIri(Model, trimmed);
+      return modelRecord?.id ?? undefined;
+    } catch (error) {
+      logger.warn(`Failed to resolve model URI ${trimmed}:`, error);
+      return undefined;
+    }
+  }
+
+  return trimmed;
 }
 
 /**
@@ -87,6 +191,11 @@ export async function resolveAgentConfig(
   agentId: string,
   ctx: ResolveContext,
 ): Promise<ResolvedAgentConfig | null> {
+  if (!isSafeAgentId(agentId)) {
+    logger.error(`Invalid agentId: ${agentId}`);
+    return null;
+  }
+
   const db = createPodDb(ctx, agentId);
   return new AgentConfigResolver(
     agentId,
@@ -105,6 +214,10 @@ class AgentConfigResolver {
   ) {}
 
   public async resolve(): Promise<ResolvedAgentConfig | null> {
+    if (typeof this.db.connect === 'function') {
+      await this.db.connect();
+    }
+
     const metaRecord = await this.db.findById(this.metaTable, AGENT_META_RESOURCE_ID) as AgentMetaRecord | null;
     if (!metaRecord) {
       logger.warn(`Agent config not found for ${this.agentId}: ${AGENT_META_RESOURCE_ID}`);
@@ -115,22 +228,20 @@ class AgentConfigResolver {
       return null;
     }
 
-    const providerResource = metaRecord.provider;
-    if (!providerResource) {
-      logger.error(`Agent ${this.agentId} has no provider in .meta`);
-      return null;
-    }
-
-    const provider = await this.db.findByIri(Provider, providerResource);
-    if (!provider) {
-      logger.error(`Provider not found: ${providerResource}`);
-      return null;
-    }
-
     const runtimeKind = metaRecord.runtimeKind;
     if (!isRuntimeKind(runtimeKind)) {
       logger.error(`Agent ${this.agentId} has invalid runtimeKind: ${runtimeKind ?? '(missing)'}`);
       return null;
+    }
+
+    let provider: any = null;
+    const providerResource = metaRecord.provider;
+    if (providerResource) {
+      provider = await this.db.findByIri(Provider, providerResource);
+      if (!provider) {
+        logger.error(`Provider not found: ${providerResource}`);
+        return null;
+      }
     }
 
     const profileResources = await this.resources.load(toStringArray(metaRecord.skills));
@@ -138,17 +249,31 @@ class AgentConfigResolver {
     const mcpServers = AgentMcpConfig.fromMeta(metaRecord.mcpServers).toRuntimeConfig();
     const systemPrompt = profileResources.instructions || metaRecord.instructions || '';
 
+    const isCanonicalSuperAgent = this.agentId.trim().toLowerCase() === 'superagent';
+    const explicitMetaRole = metaRecord.agentRole === 'superagent' || metaRecord.agentRole === 'worker'
+      ? metaRecord.agentRole
+      : undefined;
+    // Canonical 'superagent' can never be downgraded to 'worker' or granted non-plan
+    // permissionMode via a malicious .meta; omit agentRole only when .meta itself omitted it.
+    const agentRole = isCanonicalSuperAgent
+      ? (explicitMetaRole !== undefined ? 'superagent' : undefined)
+      : explicitMetaRole;
+    const permissionMode = isCanonicalSuperAgent || agentRole === 'superagent'
+      ? 'plan'
+      : metaRecord.permissionMode;
+
     return {
       id: this.agentId,
       displayName: metaRecord.name ?? this.agentId,
       description: metaRecord.description,
       systemPrompt,
       executorType: runtimeKind,
+      ...(agentRole ? { agentRole } : {}),
       model: modelName,
       maxTurns: metaRecord.maxTurns,
       allowedTools: toStringArray(metaRecord.allowedTools),
       disallowedTools: toStringArray(metaRecord.disallowedTools),
-      permissionMode: metaRecord.permissionMode,
+      permissionMode,
       mcpServers,
       skillsContent: profileResources.skillsContent,
       skills: profileResources.skills,
@@ -160,6 +285,9 @@ class AgentConfigResolver {
     const explicit = await resolveModelId(this.db, modelResource);
     if (explicit) {
       return explicit;
+    }
+    if (!provider) {
+      return undefined;
     }
     return resolveModelId(this.db, provider.defaultModel ?? provider.hasModel);
   }
@@ -197,7 +325,7 @@ class PodAgentResourceLoader {
   }
 
   private async fetchAgentInstructions(): Promise<string> {
-    const agentsMdUrl = new URL(`/agents/${this.agentId}/AGENTS.md`, this.podBaseUrl).href;
+    const agentsMdUrl = resolvePodRelativeUrl(this.podBaseUrl, `/agents/${this.agentId}/AGENTS.md`);
     const response = await this.authenticatedFetch(agentsMdUrl);
     if (!response.ok) {
       logger.warn(`AGENTS.md not found for ${this.agentId}: ${response.status}, fallback to Pod metadata`);
@@ -221,10 +349,9 @@ class PodAgentResourceLoader {
   }
 
   private async resolveSkillRef(ref: string): Promise<ResolvedAgentSkill | undefined> {
-    const resolvedPath = this.skillRefs.resolvePath(ref);
-    const url = new URL(resolvedPath, this.podBaseUrl).href;
-
     try {
+      const resolvedPath = this.skillRefs.resolvePath(ref);
+      const url = resolvePodRelativeUrl(this.podBaseUrl, resolvedPath);
       const response = await this.authenticatedFetch(url);
       if (!response.ok) {
         logger.warn(`Agent skill ref not found: ${ref} (${response.status})`);
@@ -332,16 +459,20 @@ class AgentSkillRefResolver {
 
   public resolvePath(ref: string): string {
     const normalized = this.normalizePackageRef(ref);
-    if (normalized.startsWith('/')) {
-      if (this.hasKnownMarkdownExtension(normalized)) {
-        return normalized;
+    const isRootRelative = normalized.startsWith('/');
+    const safeSegments = assertSafeRelativeSegments(normalized);
+    const cleanPath = safeSegments.join('/');
+
+    if (isRootRelative) {
+      if (this.hasKnownMarkdownExtension(cleanPath)) {
+        return `/${cleanPath}`;
       }
-      return `${normalized}/SKILL.md`;
+      return `/${cleanPath}/SKILL.md`;
     }
 
-    const relative = normalized.startsWith('.codex/skills/') || normalized.startsWith('skills/')
-      ? normalized
-      : `skills/${normalized}`;
+    const relative = cleanPath.startsWith('.codex/skills/') || cleanPath.startsWith('skills/')
+      ? cleanPath
+      : `skills/${cleanPath}`;
     if (this.hasKnownMarkdownExtension(relative)) {
       return `/agents/${this.agentId}/${relative}`;
     }
@@ -349,7 +480,7 @@ class AgentSkillRefResolver {
   }
 
   public resolveName(ref: string, resolvedPath: string): string {
-    const raw = this.normalizePackageRef(ref).replace(/\/$/, '');
+    const raw = this.normalizePackageRef(ref).replace(/\/+$/, '');
     if (raw.endsWith('/SKILL.md')) {
       return this.sanitizeSkillName(raw.split('/').slice(-2, -1)[0] ?? 'skill');
     }
@@ -368,7 +499,24 @@ class AgentSkillRefResolver {
   }
 
   private normalizePackageRef(ref: string): string {
-    return ref.replace(/^\.\/+/, '').replace(/^\/+agents\/[^/]+\//, '/');
+    const trimmed = ref.trim();
+    if (
+      !trimmed
+      || CONTROL_CHAR_PATTERN.test(trimmed)
+      || trimmed.includes('\\')
+      || ENCODED_TRAVERSAL_PATTERN.test(trimmed)
+      || /(?:^|\/)\.\.(?:\/|$)/.test(trimmed)
+    ) {
+      throw new Error(`Invalid agent skill ref: ${ref}`);
+    }
+    if (URI_SCHEME_PATTERN.test(trimmed) || URI_SCHEME_PATTERN.test(trimmed.replace(/^\/+/, ''))) {
+      throw new Error(`Absolute URI scheme is not allowed in agent skill ref: ${ref}`);
+    }
+    return trimmed
+      .replace(/^\.\/+/, '')
+      .replace(/^\/+agents\/[^/]+\//, '/')
+      .replace(/\/{2,}/g, '/')
+      .replace(/\/+$/, '');
   }
 
   private sanitizeSkillName(name: string): string {

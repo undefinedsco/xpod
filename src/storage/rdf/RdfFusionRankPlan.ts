@@ -189,6 +189,7 @@ function bindExpressionVariables(expression: RdfBindExpression, variables = new 
     case 'add':
     case 'multiply':
     case 'concat':
+    case 'scalar':
       for (const item of expression.expressions) {
         bindExpressionVariables(item, variables);
       }

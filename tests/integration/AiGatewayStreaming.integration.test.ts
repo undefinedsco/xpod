@@ -8,12 +8,13 @@ import { ChatCompletionsFrontend } from '../../src/api/ai-gateway/protocol';
 import type { CredentialVault } from '../../src/api/ai-gateway/credentials/CredentialVault';
 import type { EncryptedCredentialSecret } from '../../src/api/ai-gateway/credentials/KeyWrapper';
 import { createDefaultProviderRegistry } from '../../src/api/ai-gateway/providers/ProviderRegistry';
-import type { ProviderRuntimeRegistry } from '../../src/api/ai-gateway/providers/ProviderRuntimeRegistry';
+import { ProviderRuntimeRegistry } from '../../src/api/ai-gateway/providers/ProviderRuntimeRegistry';
 import { InMemorySessionAffinityStore } from '../../src/api/ai-gateway/routing/InMemorySessionAffinityStore';
 import { ModelRouter } from '../../src/api/ai-gateway/routing/ModelRouter';
 import type { GatewayEvent } from '../../src/api/ai-gateway/types';
 import type { AuthenticatedRequest } from '../../src/api/middleware/AuthMiddleware';
 import type { ApiServer } from '../../src/api/ApiServer';
+import { ProviderHttpTransport } from '../../src/api/service/provider-http-transport';
 
 const WEB_ID = 'https://id.example/alice/profile/card#me';
 
@@ -107,8 +108,19 @@ function createServer(): { server: ApiServer; routes: Record<string, Function> }
 function parseSse(body: string | undefined, chunks: string[] = []): Array<Record<string, any> | '[DONE]'> {
   const text = body ?? chunks.join('');
   return text.trim().split('\n\n').map((block) => {
-    const data = block.trim().slice('data:'.length).trim();
+    const lines = block.split('\n').map((line) => line.trim()).filter(Boolean);
+    const data = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice('data:'.length).trim()).join('\n');
     return data === '[DONE]' ? '[DONE]' : JSON.parse(data);
+  });
+}
+
+/** Protocol-owned SSE `event:` names paired with their JSON payloads. */
+function parseNamedSse(body: string): Array<{ event?: string; data: Record<string, any> }> {
+  return body.trim().split('\n\n').map((block) => {
+    const lines = block.split('\n').map((line) => line.trim()).filter(Boolean);
+    const event = lines.find((line) => line.startsWith('event:'))?.slice('event:'.length).trim();
+    const data = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice('data:'.length).trim()).join('\n');
+    return { ...(event ? { event } : {}), data: JSON.parse(data) };
   });
 }
 
@@ -189,6 +201,68 @@ async function call(routes: Record<string, Function>, methodAndPath: string, req
 }
 
 describe('AI Connection streaming integration', () => {
+  it.each(['rate_limited', 'quota_exhausted', 'upstream_unavailable'])('applies Gateway policy to a Pi Chat failure classified %s', async classification => {
+    const registry = createDefaultProviderRegistry();
+    const observed: string[] = [];
+    const transport = new ProviderHttpTransport({
+      resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+      fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+        observed.push(new Headers(init?.headers).get('authorization') ?? '');
+        if (observed.length === 1) {
+          if (classification === 'upstream_unavailable') throw new TypeError('provider transport closed');
+          return Response.json({ error: {
+            code: classification === 'quota_exhausted' ? 'insufficient_quota' : 'rate_limit_exceeded',
+            message: 'private provider detail',
+          } }, { status: 429, headers: { 'Retry-After': '95' } });
+        }
+        const data = [
+          { id: 'resp_pi_fixture', choices: [{ index: 0, delta: { reasoning_content: 'think', content: 'answer' } }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } },
+        ].map(payload => `data: ${JSON.stringify(payload)}\n\n`).join('');
+        return new Response(`${data}data: [DONE]\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+      }) as typeof fetch,
+    });
+    const store: GatewayCredentialStore = {
+      listCredentials: async () => ['primary', 'backup'].map((id, index) => ({
+        id, credentialIri: `https://pod.example/settings/ai-connections.ttl#${id}`,
+        provider: 'custom', authMode: 'apiKey', enabled: true, health: 'healthy', priority: index + 1,
+        models: ['fixture-chat'], quota: { status: 'available' }, encryptedSecret: encrypted('custom'),
+        runtimeCredential: { baseUrl: 'https://provider.example/v1', compatibility: 'auto' },
+      })),
+      recordFailure: vi.fn(async () => {}),
+    };
+    const service = new AiGatewayService({
+      deployment: 'local', registry, credentials: store, runtimes: new ProviderRuntimeRegistry({ registry, transport }),
+      router: new ModelRouter({
+        registry, credentials: store.listCredentials,
+        affinityStore: new InMemorySessionAffinityStore({ secret: '0123456789abcdef0123456789abcdef' }),
+      }),
+      vault: { seal: vi.fn(), rewrap: vi.fn(), open: vi.fn(async (_principal, iri) => ({ apiKey: iri.split('#')[1] })) },
+      now: () => new Date('2026-11-25T00:00:00Z'),
+    });
+    const { server, routes } = createServer();
+    registerAiGatewayRoutes(server, { service });
+    const path = '/v1/chat/completions';
+    const result = await call(routes, `POST ${path}`, request(path, {
+      model: 'fixture-chat', messages: [{ role: 'user', content: 'hello' }], stream: true,
+      stream_options: { include_usage: true },
+    }));
+    const failure = vi.mocked(store.recordFailure!).mock.calls[0][0];
+    expect(failure.failureCode).toBe(classification);
+    expect(result.body).not.toContain('private provider detail');
+    if (classification !== 'rate_limited') {
+      expect(observed).toEqual(['Bearer primary']);
+      expect(result.statusCode).toBe(classification === 'quota_exhausted' ? 429 : 502);
+      expect(failure.rateLimitResetAt).toBeUndefined();
+    } else {
+      expect(observed).toEqual(['Bearer primary', 'Bearer backup']);
+      expect(result.statusCode).toBe(200);
+      expect(result.body).toContain('answer');
+      expect(result.body).toContain('resp_pi_fixture');
+      expect(result.body).toContain('"total_tokens":5');
+      expect(failure.rateLimitResetAt?.getTime()).toBe(Date.parse('2026-11-25T00:01:35Z'));
+    }
+  });
   it('streams native Responses events in stable gateway order including reasoning, tool calls and usage', async() => {
     const { routes } = createFixture();
 
@@ -202,32 +276,65 @@ describe('AI Connection streaming integration', () => {
     const events = parseSse(res.body);
     expect(events.map((event) => event === '[DONE]' ? '[DONE]' : event.type)).toEqual([
       'response.created',
+      'response.output_item.added',
+      'response.reasoning_summary_part.added',
       'response.reasoning_summary_text.delta',
-      'response.reasoning_signature.delta',
+      'response.reasoning_summary_part.done',
+      'response.output_item.done',
       'response.output_item.added',
       'response.content_part.added',
       'response.output_text.delta',
+      'response.content_part.done',
+      'response.output_item.done',
       'response.output_item.added',
       'response.function_call_arguments.delta',
       'response.function_call_arguments.done',
       'response.output_item.done',
-      'response.usage',
-      'response.content_part.done',
-      'response.output_item.done',
       'response.completed',
       '[DONE]',
     ]);
-    expect(events[7]).toMatchObject({
-      item_id: 'fc_call_1',
+    // Stable identity and indexes are announced before their deltas.
+    expect(events[1]).toMatchObject({ output_index: 0, item: { id: 'rs_0', type: 'reasoning', summary: [] } });
+    expect(events[3]).toMatchObject({
+      type: 'response.reasoning_summary_text.delta',
+      item_id: 'rs_0',
+      output_index: 0,
+      summary_index: 0,
+      delta: 'think',
+    });
+    expect(events[6]).toMatchObject({
       output_index: 1,
-      delta: '{"q":"xpod"}',
+      item: { id: 'msg_1', type: 'message', role: 'assistant', content: [] },
     });
     expect(events[8]).toMatchObject({
-      item_id: 'fc_call_1',
+      type: 'response.output_text.delta',
+      item_id: 'msg_1',
       output_index: 1,
+      content_index: 0,
+      delta: 'hello',
+    });
+    expect(events[12]).toMatchObject({
+      type: 'response.function_call_arguments.delta',
+      item_id: 'fc_call_1',
+      output_index: 2,
+      delta: '{"q":"xpod"}',
+    });
+    expect(events[13]).toMatchObject({
+      type: 'response.function_call_arguments.done',
+      item_id: 'fc_call_1',
+      output_index: 2,
       arguments: '{"q":"xpod"}',
     });
-    expect(events[10]).toMatchObject({ usage: { input_tokens: 3, output_tokens: 5, total_tokens: 8 } });
+    // Usage travels in the terminal object, not an unsupported top-level frame.
+    expect(events[15]).toMatchObject({
+      type: 'response.completed',
+      response: {
+        status: 'completed',
+        usage: { input_tokens: 3, output_tokens: 5, total_tokens: 8 },
+      },
+    });
+    expect(events.some((event) => event !== '[DONE]' && event.type === 'response.completed')).toBe(true);
+    expect(events.some((event) => event !== '[DONE]' && event.type === 'response.usage')).toBe(false);
   });
 
   it('streams converted Messages and Chat Completions protocol shapes without reordering tool events', async() => {
@@ -247,18 +354,46 @@ describe('AI Connection streaming integration', () => {
       tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }],
     }));
 
-    expect(parseSse(messages.body, messages.chunks).map((event) => event === '[DONE]' ? '[DONE]' : event.type)).toEqual([
+    const messagesFrames = parseNamedSse(messages.body);
+    expect(messagesFrames.map((frame) => frame.event)).toEqual([
       'message_start',
+      'content_block_start',
       'content_block_delta',
       'content_block_delta',
+      'content_block_stop',
+      'content_block_start',
       'content_block_delta',
+      'content_block_stop',
       'content_block_start',
       'content_block_delta',
       'content_block_stop',
       'message_delta',
       'message_stop',
-      '[DONE]',
     ]);
+    expect(messagesFrames.map((frame) => frame.data.type)).toEqual(messagesFrames.map((frame) => frame.event));
+    expect(messagesFrames[0].data.message).toMatchObject({
+      id: 'resp_stream',
+      type: 'message',
+      role: 'assistant',
+      model: 'gpt-5',
+      content: [],
+      stop_reason: null,
+    });
+    // Text, signed thinking and the tool call occupy ordered, noncolliding blocks.
+    expect(messagesFrames[1].data).toMatchObject({ index: 0, content_block: { type: 'thinking', thinking: '' } });
+    expect(messagesFrames[5].data).toMatchObject({ index: 1, content_block: { type: 'text', text: '' } });
+    expect(messagesFrames[8].data).toMatchObject({
+      index: 2,
+      content_block: { type: 'tool_use', id: 'call_1', name: 'lookup', input: {} },
+    });
+    expect(messagesFrames[11].data).toEqual({
+      type: 'message_delta',
+      delta: { stop_reason: 'tool_use', stop_sequence: null },
+      usage: { input_tokens: 3, output_tokens: 5 },
+    });
+    expect(messagesFrames[12].data).toEqual({ type: 'message_stop' });
+    // No OpenAI sentinel follows a complete Messages conversation.
+    expect(messages.body).not.toContain('[DONE]');
     expect(parseSse(chat.body, chat.chunks)[4]).toMatchObject({
       choices: [{ delta: { tool_calls: [{ id: 'call_1', function: { name: 'lookup' } }] } }],
     });

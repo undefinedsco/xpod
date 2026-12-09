@@ -10,4 +10,6 @@ Cloud 列表与平台发现共用公开模型投影解析器，保留经过验�
 
 平台密钥在服务内使用现有 `plaintext-v1` secret 解码契约，并不持久化为用户 credential。平台 success/failure 状态在进程内维护，401 标记无效，429 与服务错误记录短期 cooldown；OAuth renewal、rewrap 不委托用户 Pod。个人凭据的这些操作仍完整委托原仓储。每个用户会话的 Gateway cooldown 仍由既有 session affinity store 管理。
 
+托管 Local 从当前验证过的签发方和配对状态推导平台 API。CO 与 CN 分别使用本区的身份域和 API 域。旧版 Local 记录若把同区身份域保存成 API 地址，运行时会使用该区的规范 API 域。桌面只向与当前签发方匹配的 API 地址签发 DPoP 请求。
+
 验收分开记录认证、Pod 读写、模型列表及真实 Chat 响应。隔离上游测试通过不能替代当前运行域名上的验收。

@@ -104,6 +104,29 @@ describe('loadConfigFromEnv', () => {
     });
   });
 
+  it('uses the CN API origin for a previously paired Local node saved with the issuer URL', () => {
+    fs.mkdirSync('.test-data', { recursive: true });
+    const root = fs.mkdtempSync(path.resolve('.test-data/api-config-cn-pairing-'));
+    cleanupRoots.push(root);
+    const setupPath = path.join(root, 'setup.json');
+    fs.writeFileSync(setupPath, JSON.stringify({ local: {
+      nodeId: 'cn-fixture-node',
+      cloudIdentityUrl: 'https://id.undefineds.cn/',
+      cloudApiUrl: 'https://id.undefineds.cn/',
+    } }));
+    process.env = {
+      XPOD_EDITION: 'local',
+      CSS_ROOT_FILE_PATH: root,
+      CSS_BASE_URL: 'http://localhost:3000/',
+      XPOD_LOCAL_SETUP_PATH: setupPath,
+    };
+
+    expect(loadConfigFromEnv()).toMatchObject({
+      oidcIssuer: 'https://id.undefineds.cn/',
+      cloudApiEndpoint: 'https://api.undefineds.cn',
+    });
+  });
+
   it('ignores a remembered loopback identity issuer nothing serves', () => {
     fs.mkdirSync('.test-data', { recursive: true });
     const root = fs.mkdtempSync(path.resolve('.test-data/api-config-loopback-issuer-'));
@@ -265,8 +288,12 @@ describe('loadConfigFromEnv', () => {
     expect((service as any).adapters.size).toBeGreaterThan(0);
     expect((service as any).registry).toBeTruthy();
     expect(quotaService).toBeTruthy();
-    expect(quotaService.adapters.get('openai')).toHaveLength(2);
-    expect(quotaService.adapters.get('anthropic')).toHaveLength(2);
+    // OpenAI installs only its ordinary API-platform quota adapter: the bespoke
+    // ChatGPT subscription usage client is not part of this build.
+    expect(quotaService.adapters.get('openai')).toHaveLength(1);
+    // Anthropic installs only its ordinary API-platform quota adapter: the
+    // bespoke Claude subscription usage client is not part of this build.
+    expect(quotaService.adapters.get('anthropic')).toHaveLength(1);
     expect(quotaService.adapters.get('kimi')).toHaveLength(2);
   });
 

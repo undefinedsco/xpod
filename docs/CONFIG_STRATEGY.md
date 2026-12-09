@@ -67,7 +67,7 @@ Cloud 模式以及非文件型 SQLite 部署仍需显式配置稳定根密钥，
 本机秘密文件现在只有 `secret-cell-root-key` 一个用途：Gateway locator 及其密钥已随该功能整体移除
 （见 [`docs/issues/2026-10-06-gateway-locator-key-removal.md`](issues/2026-10-06-gateway-locator-key-removal.md)），
 遗留的 `.xpod/secrets/gateway-locator-secret` 文件不再被任何代码读取或写入。这些是部署加密材料，
-用户级 AI key、endpoint 和 proxy 仍属于用户 Pod 配置。
+用户级 AI key、endpoint 和 proxy 仍属于用户 Pod 配置。 Xpod 的供应商 HTTP 请求默认直连，只有连接明确配置了代理才使用代理。桌面启动的外部 CLI 仍继承宿主环境。
 
 ### 3.1 CSS原生参数（完全不动）
 

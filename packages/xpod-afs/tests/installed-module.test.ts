@@ -12,7 +12,7 @@ const owned: string[] = [];
 afterEach(async () => { await Promise.all(owned.splice(0).map(p => rm(p, { recursive: true, force: true }))); });
 const archive = process.env.XPOD_AFS_TEST_ARCHIVE;
 const artifactTest = test as typeof test & { skipIf(condition: boolean): typeof test };
-artifactTest.skipIf(!archive)('real AFS payload installs through public CLI and runs without workspace dependencies under Node22 and Bun', async () => {
+artifactTest.skipIf(!archive)('real AFS payload installs through public CLI and runs without workspace dependencies under Node24 and Bun', async () => {
   const parentDeadlineMonotonicMs = performance.now() + INSTALLED_CONSUMER_PARENT_MS;
   // Outside every workspace ancestor: NODE_PATH alone does not isolate Node.
   const root = await mkdtemp(path.join(tmpdir(), 'xpod-afs-installed-')); owned.push(root);
@@ -60,7 +60,7 @@ artifactTest.skipIf(!archive)('real AFS payload installs through public CLI and 
   expect(located.status).toBe(0); expect(located.error).toBeUndefined();
   const node = located.stdout.trim(); expect(path.isAbsolute(node)).toBe(true);
   const versionCheck = spawnSync(node, ['--version'], { encoding: 'utf8' });
-  expect(versionCheck.status).toBe(0); expect(versionCheck.stdout.trim()).toBe('v22.21.1');
+  expect(versionCheck.status).toBe(0); expect(versionCheck.stdout.trim()).toBe('v24.23.0');
   const receipts = path.resolve('.test-data/afs-installed-receipts', path.basename(root));
   await mkdir(receipts, { recursive: true, mode: 0o700 });
   async function receipt(stage: string, result: SpawnSyncReturns<string | Buffer>): Promise<void> {

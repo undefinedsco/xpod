@@ -4,6 +4,9 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import '../src/runtime/configure-drizzle-solid';
 import { registerSocketOriginShims } from '../src/runtime/socket-shim';
+import { useNativeAbortSignals } from './helpers/jsdom-native-signals';
+
+useNativeAbortSignals();
 
 const isIntegrationRun = process.env.XPOD_RUN_INTEGRATION_TESTS === 'true';
 // Integration launchers generate credentials for the ephemeral stack in an

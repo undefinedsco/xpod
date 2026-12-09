@@ -512,6 +512,58 @@ XpodQleverScanSpecAndBlocks physicalScanSpecAndBlocks(
   return result;
 }
 
+struct QleverGraphCatalogResult {
+  xpod_rdf_status status = XPOD_RDF_STATUS_OK;
+  std::vector<std::string> graph_iris;
+};
+
+template <typename GraphFilter>
+QleverGraphCatalogResult physicalNamedGraphCatalog(
+    const XpodQleverPhysicalIndex& index, const GraphFilter& graph_filter) {
+  struct GraphScanSpecification {
+    const GraphFilter& filter;
+    const GraphFilter& graphFilter() const { return filter; }
+    std::optional<Id> col0Id() const { return std::nullopt; }
+    std::optional<Id> col1Id() const { return std::nullopt; }
+    std::optional<Id> col2Id() const { return std::nullopt; }
+  };
+  const auto permutation = Permutation::Enum::SPO;
+  const auto scan = physicalScanSpecAndBlocks(
+      index, permutation, GraphScanSpecification{graph_filter}, XPOD_RDF_SLOT_GRAPH);
+  const auto graphs = index.permutation(permutation).distinct(
+      scan, XPOD_RDF_SLOT_GRAPH, XPOD_RDF_SLOT_GRAPH);
+  if (graphs.status != XPOD_RDF_STATUS_OK || graphs.row_count == 0) {
+    return {graphs.status, {}};
+  }
+  if (graphs.tuple_width != 1 || graphs.terms.size() != graphs.row_count) {
+    return {XPOD_RDF_STATUS_BACKEND_ERROR, {}};
+  }
+
+  const auto resolved = index.resolveTerms(graphs.terms.data(), graphs.terms.size());
+  if (resolved.status != XPOD_RDF_STATUS_OK) {
+    return {resolved.status, {}};
+  }
+  QleverGraphCatalogResult result;
+  result.graph_iris.reserve(graphs.row_count);
+  for (size_t i = 0; i < graphs.row_count; ++i) {
+    if (resolved.statuses[i] != XPOD_RDF_STATUS_OK) {
+      return {resolved.statuses[i], {}};
+    }
+    const auto& term = resolved.terms[i];
+    if (term.kind != XPOD_RDF_TERM_IRI) {
+      continue;
+    }
+    if (term.value.data == nullptr || term.value.size == 0) {
+      return {XPOD_RDF_STATUS_BACKEND_ERROR, {}};
+    }
+    const std::string_view iri(term.value.data, term.value.size);
+    if (iri != detail::QleverDefaultGraphIri) {
+      result.graph_iris.emplace_back(iri);
+    }
+  }
+  return result;
+}
+
 template <typename Context, typename QleverScanSpecification>
 bool canUsePhysicalScanSpecAndBlocks(
     const Context& context,

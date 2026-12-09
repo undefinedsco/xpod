@@ -43,11 +43,20 @@ describe('QLever bridge planner context', () => {
       await mkdir(path.join(qleverSource, 'src/index'), { recursive: true });
       await mkdir(path.join(qleverSource, 'src/util'), { recursive: true });
       await writeFile(path.join(qleverSource, 'src/libqlever/Qlever.h'), '#pragma once\n', 'utf8');
-      await writeFile(path.join(qleverSource, 'src/parser/ParsedQuery.h'), fakeExternalValuesParsedQueryHeader, 'utf8');
+      const plannerContextParsedQuery = fakeExternalValuesParsedQueryHeader.replace(
+        '  static ParsedQuery minimalSelect() {',
+        `  static ParsedQuery plannerContextSelect() {
+    auto query = predicateIriSelect();
+    query.select_clause_.setSelected({Variable{"?o"}, Variable{"?s"}, Variable{"?missing"}});
+    return query;
+  }
+  static ParsedQuery minimalSelect() {`,
+      );
+      await writeFile(path.join(qleverSource, 'src/parser/ParsedQuery.h'), plannerContextParsedQuery, 'utf8');
       await writeFile(path.join(qleverSource, 'src/parser/ExternalValuesQuery.h'), '#pragma once\n#include "parser/ParsedQuery.h"\n', 'utf8');
       await writeFile(path.join(qleverSource, 'src/parser/RdfParser.h'), fakeRdfParserHeader, 'utf8');
       await writeFile(path.join(qleverSource, 'src/parser/SparqlTriple.h'), fakeSparqlTripleHeader, 'utf8');
-      await writeFile(path.join(qleverSource, 'src/parser/SparqlParser.h'), '#pragma once\n#include <string>\n#include <vector>\n#include "parser/ParsedQuery.h"\nclass EncodedIriManager;\nnamespace ad_utility { class BlankNodeManager; }\nclass SparqlParser { public: static ParsedQuery parseQuery(const void*, std::string) { return ParsedQuery::minimalSelect(); } static std::vector<ParsedQuery> parseUpdate(ad_utility::BlankNodeManager*, EncodedIriManager*, std::string) { return {}; } };\n', 'utf8');
+      await writeFile(path.join(qleverSource, 'src/parser/SparqlParser.h'), '#pragma once\n#include <string>\n#include <vector>\n#include "parser/ParsedQuery.h"\nclass EncodedIriManager;\nnamespace ad_utility { class BlankNodeManager; }\nclass SparqlParser { public: static ParsedQuery parseQuery(const void*, const std::string& query) { return query.find("?missing") == std::string::npos ? ParsedQuery::minimalSelect() : ParsedQuery::plannerContextSelect(); } static std::vector<ParsedQuery> parseUpdate(ad_utility::BlankNodeManager*, EncodedIriManager*, std::string) { return {}; } };\n', 'utf8');
       await writeFile(path.join(qleverSource, 'src/parser/TokenizerCtre.h'), fakeTokenizerCtreHeader, 'utf8');
       await writeFile(path.join(qleverSource, 'src/util/CancellationHandle.h'), fakeCancellationHandleHeader, 'utf8');
       await writeFile(path.join(qleverSource, 'src/engine/ExternalValues.h'), fakeExternalValuesHeader, 'utf8');
@@ -56,6 +65,7 @@ describe('QLever bridge planner context', () => {
 class QueryExecutionContext {
  public:
   bool ready = true;
+  bool sparseResult = false;
 };
 `, 'utf8');
       await writeFile(path.join(qleverSource, 'src/engine/QueryExecutionTree.h'), `
@@ -183,6 +193,18 @@ class IndexScan final : public Operation {
 #include "engine/QueryExecutionTree.h"
 #include "parser/ParsedQuery.h"
 #include "util/CancellationHandle.h"
+class SparseResultOperation final : public Operation {
+ public:
+  std::string getDescriptor() const override { return "sparse native result"; }
+  size_t getResultWidth() const override { return 2; }
+  const VariableToColumnMap& getExternallyVisibleVariableColumns() const override {
+    return columns_;
+  }
+ protected:
+  std::vector<ColumnIndex> resultSortedOn() const override { return {}; }
+ private:
+  VariableToColumnMap columns_{{Variable{"?o"}, {1}}, {Variable{"?s"}, {1}}};
+};
 class QueryPlanner {
  public:
   QueryPlanner(QueryExecutionContext* qec, ad_utility::SharedCancellationHandle)
@@ -190,6 +212,9 @@ class QueryPlanner {
   QueryExecutionTree createExecutionTree(ParsedQuery&, bool = false) {
     if (qec_ == nullptr || !qec_->ready) {
       return QueryExecutionTree();
+    }
+    if (qec_->sparseResult) {
+      return QueryExecutionTree(std::make_shared<SparseResultOperation>());
     }
     return QueryExecutionTree(std::make_shared<IndexScan>());
   }
@@ -396,26 +421,41 @@ int main() {
   xpod::rdf::PhysicalBackend backend(&raw_backend);
 
   xpod_qlever_query_request request = {};
-  request.sparql = {"SELECT * WHERE { ?s ?p ?o }", 27};
+  const std::string_view native_query = "SELECT ?o ?s ?missing WHERE { ?s <urn:p> ?o }";
+  request.sparql = {native_query.data(), native_query.size()};
   xpod_qlever_query_result result = {};
   std::string result_storage;
   std::string profile_storage;
   std::string error_storage;
   QueryExecutionContext qec;
 
-  xpod_rdf_status status = xpod::qlever::executeBridgeQueryWithPlannerContext(
-      backend, &qec, request, result, result_storage, profile_storage, error_storage);
+  xpod_rdf_status status = xpod::qlever::executeNativeQleverQueryWithPlannerContext(
+      backend, {&qec}, request, result, result_storage, profile_storage, error_storage);
   std::string_view profile(result.profile_json.data, result.profile_json.size);
   if (status != XPOD_RDF_STATUS_OK) return 1;
   if (profile.find("\\"descriptor\\":\\"QEC planner POS ?s <urn:p> ?o\\"") == std::string_view::npos) return 2;
   std::string_view body(result.result_json.data, result.result_json.size);
-  if (body.find("\\"head\\":{\\"vars\\":[\\"o\\",\\"s\\"]}") == std::string_view::npos) return 3;
+  if (body.find("\\"head\\":{\\"vars\\":[\\"o\\",\\"s\\",\\"missing\\"]}") == std::string_view::npos) return 3;
+  if (body.find("\\"missing\\":") != std::string_view::npos) return 11;
   if (body.find("\\"o\\":{\\"type\\":\\"uri\\",\\"value\\":\\"urn:o\\"}") == std::string_view::npos) return 6;
   if (body.find("\\"s\\":{\\"type\\":\\"uri\\",\\"value\\":\\"urn:s\\"}") == std::string_view::npos) return 7;
   if (body.find("\\"s\\":{\\"type\\":\\"uri\\",\\"value\\":\\"urn:s2\\"}") == std::string_view::npos) return 9;
   if (body.find("\\"o\\":{\\"type\\":\\"uri\\",\\"value\\":\\"urn:s2\\"}") != std::string_view::npos) return 10;
   if (body.find("\\"p\\":") != std::string_view::npos) return 8;
 
+  qec.sparseResult = true;
+  status = xpod::qlever::executeNativeQleverQueryWithPlannerContext(
+      backend, {&qec}, request, result, result_storage, profile_storage, error_storage);
+  if (status != XPOD_RDF_STATUS_OK) return 12;
+  body = {result.result_json.data, result.result_json.size};
+  if (body.find("\\"head\\":{\\"vars\\":[\\"o\\",\\"s\\",\\"missing\\"]}") == std::string_view::npos) return 13;
+  if (body.find("\\"o\\":{\\"type\\":\\"uri\\",\\"value\\":\\"urn:s\\"}") == std::string_view::npos) return 14;
+  if (body.find("\\"s\\":{\\"type\\":\\"uri\\",\\"value\\":\\"urn:s2\\"}") == std::string_view::npos) return 15;
+  if (body.find("urn:o") != std::string_view::npos ||
+      body.find("\\"missing\\":") != std::string_view::npos) return 16;
+
+  const std::string_view compatibility_query = "SELECT * WHERE { ?s ?p ?o }";
+  request.sparql = {compatibility_query.data(), compatibility_query.size()};
   qec.ready = false;
   status = xpod::qlever::executeBridgeQueryWithPlannerContext(
       backend, &qec, request, result, result_storage, profile_storage, error_storage);

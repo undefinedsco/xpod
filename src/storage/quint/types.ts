@@ -45,6 +45,8 @@ export interface TermOperators {
   $in?: OperatorValue[];
   $notIn?: OperatorValue[];
   $startsWith?: string;
+  /** Literal prefix exclusions in a scoped RDF graph scan. */
+  $notStartsWith?: string[];
   $endsWith?: string;
   $contains?: string;
   $regex?: string;

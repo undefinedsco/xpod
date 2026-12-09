@@ -28,7 +28,8 @@ export function canonicalSourcePaths(root:string,roots:string[]):string[]{
  }).sort();
 }
 function inventory(root:string,paths:string[]){return paths.map(file=>{let current=root;for(const part of file.split('/')){current=path.join(current,part);if(lstatSync(current).isSymbolicLink())throw new Error('Static source/resource symlink');}if(!lstatSync(current).isFile())throw new Error('Static source/resource nonregular');const bytes=readFileSync(current);return {path:file,bytes:bytes.length,sha256:sha(bytes)};});}
-export const apiStaticTargets = ['dashboard', 'settings'] as const;
+// The dashboard and settings entries are one shell build (ui/build-targets.json).
+export const apiStaticTargets = ['settings'] as const;
 /** Validate every existing output ancestor and member before either UI process starts. */
 function validateExistingStaticOutput(root: string, relative: string): void {
   let current = root;
@@ -62,8 +63,11 @@ export function apiStaticProductRoots(root: string, out: string) {
   for (const binding of roots) validateExistingStaticOutput(canonical, binding.sourceRoot);
   return roots;
 }
-function staticBuildCommand(root: string, binding: ReturnType<typeof apiStaticProductRoots>[number]) {
-  return ['bun', 'run', 'build:' + binding.target, '--outDir', path.join(root, binding.sourceRoot)];
+const staticBuildCwd = 'ui';
+function staticBuildCommand(root: string, binding: ReturnType<typeof apiStaticProductRoots>[number], absoluteOutput = false) {
+  const output = path.join(root, binding.sourceRoot);
+  const argument = absoluteOutput ? output : path.relative(path.join(root, staticBuildCwd), output);
+  return ['bun', 'run', 'build:' + binding.target, '--outDir', argument];
 }
 function staticProductAssets(root: string, out: string) {
   const result: Array<{path: string; sourcePath: string; bytes: number; sha256: string}> = [];
@@ -98,7 +102,7 @@ export function buildStaticProducts(root: string, out: string) {
   const before = inventory(root, staticSourcePaths(root)), builds = [];
   for (const binding of roots) {
     const command = staticBuildCommand(root, binding);
-    const result = spawnSync(process.execPath, command.slice(1), { cwd: path.join(root, 'ui'), encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+    const result = spawnSync(process.execPath, command.slice(1), { cwd: path.join(root, staticBuildCwd), encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
     const raw = Buffer.from((result.stdout ?? '') + (result.stderr ?? ''));
     writeFileSync(path.join(out, 'static-' + binding.target + '.raw.log'), raw);
     builds.push({ command, exitCode: result.status, rawSHA256: sha(raw) });
@@ -108,17 +112,37 @@ export function buildStaticProducts(root: string, out: string) {
   if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error('Static source changed during builds');
   const commit = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' });
   if (commit.status !== 0) throw new Error('Static Git authority unavailable');
-  writeFileSync(path.join(out, 'static-products.json'), JSON.stringify({ schemaVersion: 2, sourceCommit: commit.stdout.trim(), roots, builds, sources: after, assets: staticProductAssets(root, out) }, null, 2) + '\n');
+  writeFileSync(path.join(out, 'static-products.json'), JSON.stringify({ schemaVersion: 3, buildCwd: staticBuildCwd, sourceCommit: commit.stdout.trim(), roots, builds, sources: after, assets: staticProductAssets(root, out) }, null, 2) + '\n');
 }
 export function verifyStaticProducts(root: string, out: string) {
   const record = JSON.parse(readFileSync(path.join(out, 'static-products.json'), 'utf8'));
   const commit = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' });
   if (commit.status !== 0 || record.sourceCommit !== commit.stdout.trim()) throw new Error('Static product Git source mismatch');
   const roots = apiStaticProductRoots(root, out);
-  if (record.schemaVersion !== 2 || JSON.stringify(record.roots) !== JSON.stringify(roots)) throw new Error('Static product root/schema mismatch');
-  if (record.builds?.length !== roots.length || record.builds.some((b: any, i: number) => b.exitCode !== 0 || JSON.stringify(b.command) !== JSON.stringify(staticBuildCommand(root, roots[i])) || sha(readFileSync(path.join(out, 'static-' + roots[i].target + '.raw.log'))) !== b.rawSHA256)) throw new Error('Static build receipt mismatch');
+  const absoluteOutput = record.schemaVersion === 2;
+  const portable = record.schemaVersion === 3 && record.buildCwd === staticBuildCwd;
+  if ((!absoluteOutput && !portable) || JSON.stringify(record.roots) !== JSON.stringify(roots)) throw new Error('Static product root/schema mismatch');
+  if (record.builds?.length !== roots.length || record.builds.some((b: any, i: number) => b.exitCode !== 0 || JSON.stringify(b.command) !== JSON.stringify(staticBuildCommand(root, roots[i], absoluteOutput)) || sha(readFileSync(path.join(out, 'static-' + roots[i].target + '.raw.log'))) !== b.rawSHA256)) throw new Error('Static build receipt mismatch');
   if (JSON.stringify(record.sources) !== JSON.stringify(inventory(root, staticSourcePaths(root))) || JSON.stringify(record.assets) !== JSON.stringify(staticProductAssets(root, out))) throw new Error('Static product/source drift');
   return record;
+}
+/** Retain the original logs beside the sourcekit for historical verification. */
+export function retainStaticBuildLogs(build: string, materials: string, record: ReturnType<typeof verifyStaticProducts>): void {
+  if (realpathSync(materials) !== path.resolve(materials)) throw new Error('Static build material root symlink');
+  const directory = path.join(materials, 'static-builds');
+  const logs = apiStaticTargets.map((target, index) => {
+    const name = 'static-' + target + '.raw.log';
+    const input = path.join(build, name);
+    const stat = lstatSync(input);
+    if (!stat.isFile() || stat.size > 32 * 1024 * 1024) throw new Error('Static build log must be a bounded regular file');
+    const bytes = readFileSync(input);
+    if (sha(bytes) !== record.builds[index].rawSHA256) throw new Error('Static build log changed before retention');
+    return { name, bytes };
+  });
+  mkdirSync(directory, { mode: 0o700 });
+  for (const { name, bytes } of logs) {
+    writeFileSync(path.join(directory, name), bytes, { flag: 'wx', mode: 0o600 });
+  }
 }
 /** Preserve runtime URLs while copying only the verified API-owned build products. */
 export function materializeApiStaticProducts(root: string, out: string, stage: string): void {

@@ -1,4 +1,18 @@
-import { approvalResource, sessionResource, deliveryResource, type ApprovalRow, type ApprovalInsert, type SessionInsert } from '@undefineds.co/models';
+import { createHash } from 'node:crypto';
+import type { Quad } from '@rdfjs/types';
+import {
+  approvalResource,
+  sessionResource,
+  deliveryResource,
+  evidenceResource,
+  issueResource,
+  reportResource,
+  ReportStatus,
+  type ApprovalRow,
+  type ApprovalInsert,
+  type SessionInsert,
+  type SessionStatus,
+} from '@undefineds.co/models';
 import { DEFAULT_TASK_AGENT } from '../tasks/TaskAgentBinding';
 /**
  * Pod-based ChatKit Store
@@ -12,11 +26,19 @@ import { DEFAULT_TASK_AGENT } from '../tasks/TaskAgentBinding';
  *     #{threadId}                     # Thread (sioc:Thread, sioc:has_parent)
  *   {yyyy}/{MM}/{dd}/messages.ttl     # Messages (meeting:Message)
  */
-import { drizzle, eq, and, asc, parsePodResourceRef } from '@undefineds.co/drizzle-solid';
+import { drizzle, eq, and, asc, parsePodResourceRef, renderDefaultIdTemplate, resolvePodResourceIriForDatabase } from '@undefineds.co/drizzle-solid';
 import { getLoggerFor } from 'global-logger-factory';
 import type {
   ChatKitStore,
   ClientToolContinuationClaim,
+  EvidenceInput,
+  EvidenceListFilter,
+  EvidenceRecordData,
+  ReportInput,
+  ReportListFilter,
+  ReportPatch,
+  ReportRecordData,
+  LegacyTurnClaim,
   StoreContext,
 } from './store';
 import type {
@@ -31,7 +53,7 @@ import type {
   ClientToolCallItem,
   ThreadStatus,
 } from './types';
-import { generateId, getThreadIdFromRef, getThreadParent, nowTimestamp } from './types';
+import { generateId, getThreadIdFromRef, getThreadParent, isBaseRelativeThreadResourceId, nowTimestamp } from './types';
 import {
   Chat,
   Thread,
@@ -47,31 +69,67 @@ import {
   type RunRecord,
   type RunStepRecord,
 } from '../runs/schema';
+import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 import { updateConditionalResource, resourceLiteral } from '../runs/ConditionalResourceDocument';
+import {
+  createRunApprovalDeliveryMarker, isRunApprovalLabel, readRunApprovalDecision, readRunApprovalDeliveryMarker,
+  runApprovalAuthorityProblem, withRunApprovalBinding, withRunApprovalReceipt, RUN_APPROVAL_DELIVERY_METADATA,
+  type RunApprovalDeliveryMarker, type RunApprovalReceipt, type RunApprovalReceiptRecord,
+  type RunApprovalSource, type RunApprovedApproval,
+} from '../runs/RunApprovalDelivery';
+import type { LocalRunDispatchReceipt, LocalRunDispatchStore, LocalRunProjectionSeed, PendingLocalRunDispatch } from '../runs/LocalRunDispatchStore';
+import type { LocalPendingApproval } from '../runs/PiDurableToolRecovery';
 import { mergeRunCancellation, type PersistedRunState } from '../runs/RunStateMerge';
+import {
+  assertCanonicalRunId, isTerminalProjection, validateRunProjection,
+  type RunProjection, type RunProjectionConfirmation, type RunProjectionOutbox, type RunProjectionScope,
+} from '../runs/RunProjectionOutbox';
 import {
   buildRunResourceId,
   buildRunStepResourceId,
   canClaimRun,
+  canStartClaimedRun,
   extractResourceLocalId,
   isBaseRelativeResourceId,
   isRunResourceId,
+  isRunStaleAt,
   resolveDataResource as expandDataResource,
+  type CreateQueuedRunResult,
   type RunListOptions,
   type RunRecordData,
   type RunStepRecordData,
   type RunStore,
 } from '../runs/store';
+import { decideTaskOccurrenceClaim, type TaskOccurrenceClaim, type TaskOccurrenceClaimTaskState } from '../tasks/TaskOccurrenceClaimDecision';
+import { nextCronOccurrence } from '../tasks/cron';
+import { parseRunnerReference } from '../runs/AgentRuntimeTypes';
+import { scheduledTaskOccurrenceIdentity, scheduledTaskOccurrenceMetadataKey } from '../runs/ScheduledLocalRun';
 import {
   Task,
   type TaskRecord,
 } from '../tasks/schema';
 import {
+  assertTaskExecutionDeviceId,
   buildTaskResourceId,
+  decideTaskExecutionBindingAttach,
+  hasEndedTaskStatus,
+  isRecurringTaskTrigger,
+  parseTaskAuthBindingSnapshot,
   resolveTaskResource as expandTaskResource,
+  sameTaskAuthBinding,
+  TASK_EXECUTION_DEVICE_METADATA,
+  type AttachTaskExecutionBindingInput,
+  type AttachTaskExecutionBindingResult,
+  type TaskExecutionBindingCertificate,
+  type TaskExecutionBindingRefusal,
+  type TaskExecutionBindingState,
   type TaskListOptions,
   type TaskRecordData,
   type TaskStore,
+  type ScheduledTaskAdvanceInput,
+  type ScheduledTaskClaimInput,
+  type ScheduledTaskClaimOwner,
+  type ScheduledTaskClaimResult,
 } from '../tasks/store';
 import {
   TASK_AUTH_CREDENTIAL_SERVICE,
@@ -114,6 +172,8 @@ import { selectReaderAiConfig, type ReaderAiConfig } from '../../document/Reader
 const schema = {
   approvalResource,
   sessionResource,
+  evidenceResource,
+  reportResource,
   chat: Chat,
   thread: Thread,
   message: Message,
@@ -157,6 +217,67 @@ type QueriedMessageRecord = {
   resource?: string | null;
 };
 
+const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
+const LEGACY_TURN_CLAIMS = 'xpodLegacyTurnClaims';
+
+const RUN_PROJECTION_METADATA = 'xpodRunProjection';
+const RUN_PENDING_DELIVERY_METADATA = 'xpodRunPendingDelivery';
+
+interface RunProjectionMarker {
+  version: number;
+  digest: string;
+  deviceId: string;
+  attemptId: string;
+}
+
+function validProjectionLabel(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256 && value.trim() === value;
+}
+
+function readRunProjectionMarker(value: string | undefined): RunProjectionMarker | undefined {
+  if (value === undefined) return undefined;
+  return validateRunProjectionMarker(JSON.parse(value));
+}
+
+function readPendingRunDelivery(value: string | undefined): Pick<PendingLocalRunDispatch, 'requestId' | 'targetDeviceId'> | undefined {
+  if (value === undefined) return undefined;
+  const marker = JSON.parse(value);
+  if (!marker || !validProjectionLabel(marker.requestId) || !validProjectionLabel(marker.targetDeviceId)) {
+    throw new Error('Invalid pending Run delivery marker');
+  }
+  return { requestId: marker.requestId, targetDeviceId: marker.targetDeviceId };
+}
+
+function localRunShell(runId: string, seed: LocalRunProjectionSeed): RunRecordData {
+  return {
+    id: runId, status: 'queued', thread: seed.thread, workspace: seed.workspace, runner: seed.runner,
+    task: seed.task, delivery: seed.delivery, trigger: seed.trigger, createdAt: seed.createdAt, updatedAt: seed.createdAt,
+  };
+}
+
+function validateRunProjectionMarker(marker: unknown): RunProjectionMarker {
+  if (!marker || typeof marker !== 'object') throw new Error('Invalid Run projection marker');
+  const entry = marker as Partial<RunProjectionMarker>;
+  if (typeof entry.version !== 'number' || !Number.isSafeInteger(entry.version) || entry.version < 0 ||
+      typeof entry.digest !== 'string' || !/^[a-f0-9]{64}$/u.test(entry.digest) ||
+      !validProjectionLabel(entry.deviceId) || !validProjectionLabel(entry.attemptId)) {
+    throw new Error('Invalid Run projection marker');
+  }
+  return { version: entry.version, digest: entry.digest, deviceId: entry.deviceId, attemptId: entry.attemptId };
+}
+
+/** The verified owner/Pod/device and exact accepted Run attempt for approval delivery. */
+export interface RunApprovalAttemptScope extends RunProjectionScope {
+  attemptId: string;
+}
+
+interface RunApprovalDeliveryState {
+  delivery: RunApprovalDeliveryMarker | undefined;
+  /** Absolute Thread IRI of the Run document being patched. */
+  runThread: string;
+  runCreatedAt: string | undefined;
+}
+
 type AiCredentialCandidate = {
   id?: string | null;
   provider?: string | null;
@@ -174,6 +295,9 @@ type AiConfigSelection = {
   defaultModel?: string;
   apiKey: string;
   credentialId: string;
+  credentialIri?: string;
+  embeddingModel?: string;
+  embeddingModelVersion?: string;
 };
 
 type AiCredentialSparqlCandidate = AiCredentialCandidate & {
@@ -312,9 +436,22 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   public async createTrustedContext(input: { webId: string; podUrl: string; fetch: typeof fetch }): Promise<StoreContext> {
     const db: any = drizzle(
       { fetch: input.fetch, info: { webId: input.webId, isLoggedIn: true } } as any,
-      { schema },
+      { schema, podUrl: input.podUrl },
     );
-    await db.init(Chat, Thread, Message, Run, RunStep, Task, AIConfig, Credential, approvalResource, sessionResource);
+    await db.init(
+      Chat,
+      Thread,
+      Message,
+      Run,
+      RunStep,
+      Task,
+      AIConfig,
+      Credential,
+      approvalResource,
+      sessionResource,
+      evidenceResource,
+      reportResource,
+    );
     const context: StoreContext = {
       webId: input.webId,
       podUrl: input.podUrl,
@@ -439,7 +576,20 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
 
     this.logger.info(`Initializing tables for Pod: ${auth.webId}`);
     try {
-      await db.init(Chat, Thread, Message, Run, RunStep, Task, AIConfig, Credential, approvalResource, sessionResource);
+      await db.init(
+        Chat,
+        Thread,
+        Message,
+        Run,
+        RunStep,
+        Task,
+        AIConfig,
+        Credential,
+        approvalResource,
+        sessionResource,
+        evidenceResource,
+        reportResource,
+      );
       this.logger.info('Tables initialized successfully');
     } catch (initError) {
       this.logger.error(`Failed to init tables: ${initError}`);
@@ -594,6 +744,20 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     }
 
     return this.readPodUrlFromRuntimeSource(record.session);
+  }
+
+  /** The owner this validated database was opened for. */
+  private readWebIdFromDatabase(db: unknown): string | undefined {
+    const getDialect = (db as { getDialect?: () => { getWebId?: () => unknown } } | undefined)?.getDialect;
+    if (typeof getDialect !== 'function') {
+      return undefined;
+    }
+    try {
+      const webId = getDialect.call(db)?.getWebId?.();
+      return typeof webId === 'string' && webId.length > 0 ? webId : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private readExplicitPodBaseUrl(context: StoreContext): string | undefined {
@@ -851,6 +1015,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     delete stored.commandKind;
     delete stored.surface_id;
     delete stored.conversationKind;
+    delete stored[LEGACY_TURN_CLAIMS];
     return Object.keys(stored).length > 0 ? stored : undefined;
   }
 
@@ -993,33 +1158,6 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     return {
       ...(metadata ?? {}),
       authBinding,
-    };
-  }
-
-  private parseTaskAuthBinding(value: unknown): TaskAuthBindingSnapshot | undefined {
-    if (!value || typeof value !== 'object') {
-      return undefined;
-    }
-    const candidate = value as Partial<TaskAuthBindingSnapshot>;
-    if (
-      typeof candidate.id !== 'string'
-      || typeof candidate.kind !== 'string'
-      || typeof candidate.webId !== 'string'
-      || typeof candidate.clientId !== 'string'
-      || typeof candidate.status !== 'string'
-      || typeof candidate.createdAt !== 'number'
-    ) {
-      return undefined;
-    }
-    return {
-      id: candidate.id,
-      kind: candidate.kind as TaskAuthBindingSnapshot['kind'],
-      webId: candidate.webId,
-      clientId: candidate.clientId,
-      displayName: typeof candidate.displayName === 'string' ? candidate.displayName : undefined,
-      status: candidate.status as TaskAuthBindingSnapshot['status'],
-      createdAt: candidate.createdAt,
-      expiresAt: typeof candidate.expiresAt === 'number' ? candidate.expiresAt : undefined,
     };
   }
 
@@ -1173,6 +1311,11 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
 
   private runRecordToData(record: RunRecordSource, context: StoreContext): RunRecordData {
     const metadata = this.parseJsonObject(record.metadata);
+    const acceptedMarker = metadata?.[RUN_PROJECTION_METADATA];
+    const accepted = acceptedMarker === undefined ? undefined : validateRunProjectionMarker(acceptedMarker);
+    const pending = metadata?.[RUN_PENDING_DELIVERY_METADATA];
+    const deliveryState = accepted ? 'accepted'
+      : pending !== undefined && readPendingRunDelivery(JSON.stringify(pending)) ? 'pending' : undefined;
     return {
       id: record.id || '',
       task: this.toResourceRelation(Task, record.task, context),
@@ -1182,6 +1325,9 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       thread: this.toResourceRelation(Thread, record.thread, context) ?? '',
       workspace: record.workspace || '',
       status: (record.status || 'queued') as RunRecordData['status'],
+      deliveryState,
+      executionDeviceId: accepted?.deviceId,
+      executionAttemptId: accepted?.attemptId,
       runner: record.runner || '',
       prompt: record.prompt || undefined,
       externalRunId: record.externalRunId || undefined,
@@ -1220,7 +1366,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       title: record.title || undefined,
       prompt: record.instruction || record.prompt || '',
       // Legacy scheduled tasks predate assignedTo; their binding identifies the default agent.
-      assignedTo: record.assignedTo || (this.parseTaskAuthBinding(metadata?.authBinding) ? DEFAULT_TASK_AGENT.iri : undefined),
+      assignedTo: record.assignedTo || (parseTaskAuthBindingSnapshot(metadata?.authBinding) ? DEFAULT_TASK_AGENT.iri : undefined),
       source: record.source || undefined,
       dueAt: this.isoToTimestamp(record.dueAt),
       completedAt: this.isoToTimestamp(record.completedAt),
@@ -1238,7 +1384,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       eventName: record.eventName || (typeof xpod?.eventName === 'string' ? xpod.eventName : undefined),
       nextRunAt: this.isoToTimestamp(record.nextRunAt) ?? (typeof xpod?.nextRunAt === 'number' ? xpod.nextRunAt : undefined),
       lastRunAt: this.isoToTimestamp(record.lastRunAt) ?? (typeof xpod?.lastRunAt === 'number' ? xpod.lastRunAt : undefined),
-      authBinding: this.parseTaskAuthBinding(metadata?.authBinding),
+      authBinding: parseTaskAuthBindingSnapshot(metadata?.authBinding),
       metadata,
       createdAt: this.isoToTimestamp(record.createdAt) ?? nowTimestamp(),
       updatedAt: this.isoToTimestamp(record.updatedAt) ?? nowTimestamp(),
@@ -1468,9 +1614,9 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   // ID Generation
   // =========================================================================
 
-  generateThreadId(_context: StoreContext): string {
+  generateThreadId(_context: StoreContext, key = generateId('thread')): string {
     return this.generateThreadResourceId({
-      key: generateId('thread'),
+      key,
       commandKind: 'chat',
       surfaceId: PodChatKitStore.DEFAULT_CHAT_ID,
     });
@@ -1517,6 +1663,48 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     return metadata;
   }
 
+  async claimLegacyTurn(
+    thread: ThreadRef, requestId: string, fingerprint: string, context: StoreContext,
+  ): Promise<LegacyTurnClaim> {
+    const db = await this.getDb(context);
+    const { thread: iri, threadId } = await this.resolveThreadRef(thread, context);
+    const actor = this.getWebId(context) ?? this.readWebIdFromDatabase(db);
+    if (!actor || this.resolveDataResource(threadId, context) !== iri) {
+      throw new Error('Thread request claim requires an authenticated actor and canonical Pod Thread');
+    }
+    const key = createHash('sha256').update(JSON.stringify([actor, requestId])).digest('hex');
+    const result = await updateConditionalResource<LegacyTurnClaim>({
+      iri, fetch: this.runDocumentFetch(context), columns: Thread.columns, resourceName: 'Thread',
+      serialize: values => db.insert(Thread).values({ id: threadId, ...values }).toSPARQL().query,
+      update: (quads, readInline) => {
+        if (!quads.some(quad => quad.subject.termType === 'NamedNode' && quad.subject.value === iri &&
+            quad.predicate.value === RDF_TYPE && quad.object.value === Thread.config.type)) {
+          throw new Error('Thread request claim requires an existing Thread');
+        }
+        const stored = readInline('metadata', LEGACY_TURN_CLAIMS);
+        const claims: unknown = stored === undefined ? {} : JSON.parse(stored);
+        if (!claims || typeof claims !== 'object' || Array.isArray(claims)) {
+          throw new Error('Invalid Thread request claims');
+        }
+        const previous = Object.getOwnPropertyDescriptor(claims, key);
+        if (previous) return { result: previous.value === fingerprint ? 'duplicate' : 'conflict' };
+        return {
+          result: 'claimed',
+          inline: { column: 'metadata', key: LEGACY_TURN_CLAIMS, value: JSON.stringify({ ...claims, [key]: fingerprint }) },
+        };
+      },
+    });
+    if (result === 'claimed') await this.invalidateThreadDocumentCache(db, iri);
+    return result;
+  }
+
+  private async invalidateThreadDocumentCache(db: ReturnType<typeof drizzle>, iri: string): Promise<void> {
+    // Conditional HTTP writes bypass the ORM's query executor.
+    const document = new URL(iri);
+    document.hash = '';
+    await db.getDialect().getSPARQLExecutor().invalidateHttpCache(document.href);
+  }
+
   async saveThread(thread: ThreadMetadata, context: StoreContext): Promise<void> {
     const db = await this.getDb(context);
     const now = new Date().toISOString();
@@ -1555,15 +1743,26 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     const existing = await db.findByIri(Thread, threadResource) as ThreadRecord | null;
 
     if (existing) {
-      // Update
-      await db.updateByIri(Thread, threadResource, {
-        parent: parent.parent,
-        title: thread.title || null,
-        status: this.statusToString(thread.status),
-        workspace: thread.workspace || null,
-        metadata: metadataObject,
-        updatedAt: now,
+      await updateConditionalResource<void>({
+        iri: threadResource, fetch: this.runDocumentFetch(context), columns: Thread.columns, resourceName: 'Thread',
+        explicitColumnsOnly: true,
+        serialize: values => db.insert(Thread).values({ id: threadResourceId, ...values }).toSPARQL().query,
+        update: (_quads, readInline) => {
+          const claims = readInline('metadata', LEGACY_TURN_CLAIMS);
+          return {
+            result: undefined,
+            values: {
+              parent: parent.parent,
+              title: thread.title || null,
+              status: this.statusToString(thread.status),
+              workspace: thread.workspace || null,
+              metadata: claims === undefined ? metadataObject : { ...metadataObject, [LEGACY_TURN_CLAIMS]: claims },
+              updatedAt: now,
+            },
+          };
+        },
       });
+      await this.invalidateThreadDocumentCache(db, threadResource);
     } else {
       // Insert
       await db.insert(Thread).values({
@@ -1639,8 +1838,8 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   }
 
   async deleteThread(thread: ThreadRef, context: StoreContext): Promise<void> {
-    const resolvedThread = await this.resolveThreadRef(thread, context);
     const db = await this.getDb(context);
+    const resolvedThread = await this.resolveThreadRef(thread, context);
     // 删除关联到此 Thread 的消息
     try {
       await db.delete(Message).where(eq(Message.thread, resolvedThread.thread));
@@ -1680,8 +1879,11 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     context: StoreContext,
   ): Promise<Page<ThreadItem>> {
     try {
-      const resolvedThread = await this.resolveThreadRef(thread, context);
+      // The scoped select opens the authoritative Pod and resolves the relative
+      // Thread id against it. Resolving the Thread before that binding exists
+      // silently produced an empty page for the relative id the API returns.
       const messages = await this.selectMessagesForThread(thread, context);
+      const resolvedThread = await this.resolveThreadRef(thread, context);
 
       // 排序
       messages.sort((a: QueriedMessageRecord, b: QueriedMessageRecord) => {
@@ -1997,17 +2199,21 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     }
   }
 
-  async loadItem(thread: ThreadRef, itemId: string, context: StoreContext): Promise<ThreadItem> {
+  async loadItem(thread: ThreadRef, itemId: string, context: StoreContext, purpose?: 'history-import'): Promise<ThreadItem> {
     const db = await this.getDb(context);
     const resolvedThread = await this.resolveThreadRef(thread, context);
-    const messages = (await this.selectMessagesForThread(thread, context))
-      .filter((message) => message.id === itemId);
-
-    if (messages.length === 0) {
+    const id = this.toResourceRelation(Message, itemId, context);
+    if (!this.isBaseRelativeDataResourceId(id)) throw new Error('Invalid message reference in the selected Pod');
+    const item = await db.findById(Message, id) as QueriedMessageRecord | null;
+    if (!item || item.id !== id || item.thread !== resolvedThread.thread) {
       throw new Error(`Item not found: ${itemId}`);
     }
-
-    return this.messageRecordToItem(messages[0], resolvedThread.threadId);
+    // Legacy display also renders system records. Never import their serialized
+    // payload or tool output as an assistant reply.
+    if (purpose === 'history-import' && item.role !== MessageRole.USER && item.role !== MessageRole.ASSISTANT) {
+      throw new Error('Select user or assistant text from the original Thread');
+    }
+    return this.messageRecordToItem(item, resolvedThread.threadId);
   }
 
   async deleteThreadItem(thread: ThreadRef, itemId: string, context: StoreContext): Promise<void> {
@@ -2043,51 +2249,546 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   async saveRun(run: RunRecordData, context: StoreContext): Promise<void> {
     const db = await this.getDb(context);
     run.id = buildRunResourceId(run);
+    await this.invalidateInlineCache(db);
     const existing = await db.findById(Run, run.id) as RunRecord | null;
     if (!existing) {
       await db.insert(Run).values({ id: run.id, ...this.runValues(run) });
+      await this.invalidateInlineCache(db);
       return;
     }
     const merged = await this.updateRunDocument(run, context);
+    await this.invalidateInlineCache(db);
     Object.assign(run, merged);
   }
 
-  private async updateRunDocument(run: RunRecordData, context: StoreContext,
-    guard?: (current: PersistedRunState) => boolean): Promise<RunRecordData | undefined> {
+  public async createQueuedRunIfAbsent(
+    run: RunRecordData,
+    context: StoreContext,
+  ): Promise<CreateQueuedRunResult> {
+    const runId = buildRunResourceId(run);
+    if (run.status !== RunStatus.QUEUED) throw new Error('Run create-if-absent only creates a queued Run');
+    if (!run.task) throw new Error('Scheduled Run create-if-absent requires a Task Run');
+    if (!run.thread || !run.workspace || !run.runner) {
+      throw new Error('Queued Run requires a Thread, workspace and runner');
+    }
+    if (!Number.isSafeInteger(run.createdAt) || run.createdAt < 0 ||
+        !Number.isSafeInteger(run.updatedAt) || run.updatedAt < 0) {
+      throw new Error('Queued Run requires finite creation and update timestamps');
+    }
+    const db = await this.getDb(context);
+    const iri = this.resolveDataResource(runId, context);
+    return updateConditionalResource<CreateQueuedRunResult>({
+      iri, fetch: this.runDocumentFetch(context), columns: Run.columns, allowCreate: true,
+      serialize: values => db.insert(Run).values({ id: runId, ...values }).toSPARQL().query,
+      update: quads => {
+        // Presence of the exact NamedNode subject is the whole decision. It is
+        // deliberately not parsed as lifecycle state: a subject another writer
+        // already advanced (or one whose leftovers are unreadable) must never be
+        // rewritten by a recovery retry.
+        const existing = quads.some(quad => quad.subject.termType === 'NamedNode' && quad.subject.value === iri);
+        if (existing) return { result: { outcome: 'existing', runId } };
+        return { result: { outcome: 'created', runId }, values: this.runValues(run) };
+      },
+    });
+  }
+
+  /** Publish the origin's staged identity, independently of the device receipt or its body. */
+  public async publishPendingLocalRun(
+    pending: PendingLocalRunDispatch,
+    origin: Pick<RunProjectionScope, 'webId' | 'podIri'>,
+    context: StoreContext,
+  ): Promise<void> {
+    const { runId, requestId, targetDeviceId, projection } = pending;
+    assertCanonicalRunId(runId);
+    if (!validProjectionLabel(requestId) || !validProjectionLabel(targetDeviceId)) {
+      throw new Error('Invalid pending Run delivery');
+    }
+    await this.assertProjectionPodOwner(origin, context);
+    const db = await this.getDb(context);
+    const iri = this.resolveDataResource(runId, context);
+    const values = this.runValues(localRunShell(runId, projection));
+    delete values.metadata;
+    await updateConditionalResource<void>({
+      iri, fetch: this.runDocumentFetch(context), columns: Run.columns, allowCreate: true,
+      serialize: row => db.insert(Run).values({ id: runId, ...row }).toSPARQL().query,
+      update: (quads, readInline, matches) => {
+        const accepted = readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA));
+        if (accepted) {
+          if (accepted.deviceId !== targetDeviceId) throw new Error('Run was accepted by another execution device');
+          return { result: undefined };
+        }
+        if (quads.some(quad => quad.subject.termType === 'NamedNode' && quad.subject.value === iri)) {
+          const existing = readPendingRunDelivery(readInline('metadata', RUN_PENDING_DELIVERY_METADATA));
+          if (existing?.requestId !== requestId || existing.targetDeviceId !== targetDeviceId || !matches({
+            thread: values.thread, workspace: values.workspace, runner: values.runner, task: values.task,
+            delivery: values.delivery, trigger: values.trigger, createdAt: values.createdAt,
+          })) {
+            throw new Error('Existing Run belongs to another delivery');
+          }
+          return { result: undefined };
+        }
+        return {
+          result: undefined, values,
+          inline: { column: 'metadata', key: RUN_PENDING_DELIVERY_METADATA, value: { requestId, targetDeviceId } },
+        };
+      },
+    });
+    // The Run authority marker must be visible before the Thread: a Thread
+    // without it would be continuable as legacy ChatKit on another device.
+    if (projection.createThread) await this.initializeAcceptedThread(projection, context);
+  }
+
+  /** Initialize or attach a queued Pod Run using a committed device receipt. */
+  public async initializeAcceptedRun(
+    dispatch: Pick<LocalRunDispatchStore, 'requireProjection' | 'confirmProjectionInitialized'>,
+    runId: string,
+    scope: RunProjectionScope,
+    context: StoreContext,
+  ): Promise<LocalRunDispatchReceipt> {
+    const { receipt, seed } = dispatch.requireProjection(runId, scope);
+    const db = await this.getDb(context);
+    await this.assertProjectionScope(scope, context);
+    const iri = this.resolveDataResource(runId, context);
+    const shell = localRunShell(runId, seed);
+    await updateConditionalResource<void>({
+      iri, fetch: this.runDocumentFetch(context), columns: Run.columns, allowCreate: true,
+      serialize: values => db.insert(Run).values({ id: runId, ...values }).toSPARQL().query,
+      update: (quads, readInline, matches) => {
+        const current = readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA));
+        if (current) {
+          if (current.deviceId !== receipt.targetDeviceId || current.attemptId !== receipt.attemptId) {
+            throw new Error('Run projection is bound to another execution attempt');
+          }
+          return { result: undefined };
+        }
+        const exists = quads.some(quad => quad.subject.termType === 'NamedNode' && quad.subject.value === iri);
+        if (exists) {
+          const pending = readPendingRunDelivery(readInline('metadata', RUN_PENDING_DELIVERY_METADATA));
+          if (pending && (pending.requestId !== receipt.requestId || pending.targetDeviceId !== receipt.targetDeviceId ||
+              !matches({ createdAt: this.timestampToIso(seed.createdAt) }))) {
+            throw new Error('Run receipt does not match the pending delivery');
+          }
+          const column = (key: 'status' | 'prompt' | 'externalRunId' | 'leaseOwner' | 'cancelRequestedAt') =>
+            resourceLiteral(quads, iri, Run.columns[key].options.predicate!);
+          if (column('status') !== 'queued' || column('prompt') !== undefined || column('externalRunId') !== undefined ||
+              column('leaseOwner') !== undefined || column('cancelRequestedAt') !== undefined || !matches({
+                runner: shell.runner, thread: shell.thread, workspace: shell.workspace,
+                task: shell.task ?? null, delivery: shell.delivery ?? null, trigger: shell.trigger ?? null,
+              })) {
+            throw new Error('Existing Run cannot be attached to a local execution');
+          }
+        }
+        const values = exists ? undefined : this.runValues(shell);
+        if (values) delete values.metadata;
+        return {
+          result: undefined,
+          values,
+          inline: {
+            column: 'metadata', key: RUN_PROJECTION_METADATA,
+            value: { version: 0, digest: '0'.repeat(64), deviceId: receipt.targetDeviceId, attemptId: receipt.attemptId },
+          },
+        };
+      },
+    });
+    // The Run authority marker must be visible before the Thread, for the same
+    // reason as publishPendingLocalRun. The receipt is confirmed only after both.
+    if (seed.createThread) await this.initializeAcceptedThread(seed, context);
+    dispatch.confirmProjectionInitialized(receipt);
+    return receipt;
+  }
+
+  private async initializeAcceptedThread(
+    seed: { thread: string; workspace: string; createdAt: number },
+    context: StoreContext,
+  ): Promise<void> {
+    const resourceId = getThreadIdFromRef({ thread_id: seed.thread });
+    const parent = getThreadParent({ id: resourceId });
+    if (!isBaseRelativeThreadResourceId(resourceId) || parent?.kind !== 'chat' ||
+        this.resolveDataResource(resourceId, context) !== seed.thread) {
+      throw new Error('New local Thread is outside the execution Pod');
+    }
+    await this.ensureChat(parent.key, context);
+    const db = await this.getDb(context);
+    const createdAt = new Date(seed.createdAt * 1000).toISOString();
+    await updateConditionalResource<void>({
+      iri: seed.thread, fetch: this.runDocumentFetch(context), columns: Thread.columns,
+      resourceName: 'Thread', allowCreate: true,
+      serialize: values => db.insert(Thread).values({ id: resourceId, ...values }).toSPARQL().query,
+      update: quads => {
+        if (quads.some(quad => quad.subject.termType === 'NamedNode' && quad.subject.value === seed.thread)) {
+          return { result: undefined };
+        }
+        return {
+          result: undefined,
+          values: {
+            parent: parent.parent, workspace: seed.workspace, status: 'active',
+            metadata: reconcilerCoordinationMetadata('client'), createdAt, updatedAt: createdAt,
+          },
+        };
+      },
+    });
+  }
+
+  /** Restore the Pod Run from local acceptance if it was never written, then send the status. */
+  public async syncNextLocalRunProjection(
+    projections: Pick<RunProjectionOutbox, 'syncNext'>,
+    dispatch: Pick<LocalRunDispatchStore, 'requireProjection' | 'confirmProjectionInitialized' | 'nextUnprojectedRun'>,
+    scope: RunProjectionScope,
+    context: StoreContext,
+  ): Promise<boolean> {
+    const synced = await projections.syncNext(async projection => {
+      const { attemptId } = await this.initializeAcceptedRun(dispatch, projection.runId, scope, context);
+      return this.projectRunStatus(projection, { ...scope, attemptId }, context);
+    });
+    if (synced) return true;
+    const runId = dispatch.nextUnprojectedRun();
+    if (!runId) return false;
+    await this.initializeAcceptedRun(dispatch, runId, scope, context);
+    return true;
+  }
+
+  /**
+   * Apply only the local execution's status. The Run is opened through the
+   * authenticated owner store, and the confirmation shares its document ETag.
+   */
+  public async projectRunStatus(
+    projection: RunProjection,
+    binding: RunProjectionScope & { attemptId: string },
+    context: StoreContext,
+  ): Promise<RunProjectionConfirmation> {
+    const snapshot = validateRunProjection(projection);
+    const db = await this.getDb(context);
+    await this.assertProjectionScope(binding, context);
+    if (!validProjectionLabel(binding.attemptId)) throw new Error('Invalid Run projection execution attempt');
+    const iri = this.resolveDataResource(snapshot.runId, context);
+    const digest = createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+    // The exact accepted state this call proved (or replayed) on the Run
+    // document. A terminal status is only reconciled against the approval
+    // Session after this same document read/write established it.
+    let admitted: {
+      status: RunRecordData['status'];
+      runThread: string | undefined;
+      runCreatedAt: string | undefined;
+      delivery: RunApprovalDeliveryMarker | undefined;
+    } | undefined;
+    const confirmation = await updateConditionalResource<RunProjectionConfirmation>({
+      iri, fetch: this.runDocumentFetch(context), columns: Run.columns, explicitColumnsOnly: true,
+      serialize: values => db.insert(Run).values({ id: snapshot.runId, ...values }).toSPARQL().query,
+      update: (quads, readInline) => {
+        const current = this.readRunDocumentState(quads, iri, snapshot.updatedAt);
+        const committed = readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA));
+        if (!committed) throw new Error('Run is not bound to an accepted local execution');
+        if (committed.deviceId !== binding.deviceId || committed.attemptId !== binding.attemptId) {
+          throw new Error('Run projection is bound to another execution attempt');
+        }
+        const readAdmitted = (status: RunRecordData['status']) => {
+          admitted = { status, runThread: undefined, runCreatedAt: undefined, delivery: undefined };
+          if (!isTerminalProjection(status)) return;
+          try {
+            admitted = {
+              status,
+              runThread: runThreadIri(quads, iri, Run.columns.thread.options.predicate!),
+              runCreatedAt: resourceLiteral(quads, iri, Run.columns.createdAt.options.predicate!),
+              delivery: this.readStoredRunApprovalDelivery(readInline('metadata', RUN_APPROVAL_DELIVERY_METADATA)),
+            };
+          } catch {
+            // An unreadable Thread/createdAt cannot authorize a Session patch,
+            // and must not fail the Run projection that is already confirmed.
+          }
+        };
+        if (committed.version >= snapshot.version) {
+          if (committed.version === snapshot.version && committed.digest !== digest) {
+            throw new Error('Run projection version is already committed with another state');
+          }
+          // A replay of the same version/digest (or an already later state)
+          // still confirms the exact attempt, so a terminal Session left
+          // paused by an interrupted Run -> Session write is repaired below.
+          readAdmitted(current.status);
+          return { result: { runId: snapshot.runId, version: committed.version } };
+        }
+        const merged = mergeRunCancellation({
+          status: snapshot.status, completedAt: snapshot.completedAt, updatedAt: snapshot.updatedAt,
+        }, current);
+        readAdmitted(merged.status);
+        return {
+          result: { runId: snapshot.runId, version: snapshot.version },
+          values: {
+            status: merged.status, startedAt: this.timestampToIso(snapshot.startedAt ?? current.startedAt),
+            completedAt: this.timestampToIso(merged.completedAt),
+            updatedAt: this.timestampToIso(Math.max(current.updatedAt, snapshot.updatedAt)),
+          },
+          inline: {
+            column: 'metadata', key: RUN_PROJECTION_METADATA,
+            value: { version: snapshot.version, digest, deviceId: binding.deviceId, attemptId: binding.attemptId },
+          },
+        };
+      },
+    });
+    const terminal = admitted;
+    if (terminal && isTerminalProjection(terminal.status)) {
+      await this.finalizeRunApprovalSession({
+        runId: snapshot.runId, scope: binding, context, status: terminal.status,
+        runThread: terminal.runThread, runCreatedAt: terminal.runCreatedAt, delivery: terminal.delivery,
+      });
+    }
+    return confirmation;
+  }
+
+  /** Read the attempt-bound delivery marker without failing the Run projection on unrelated malformed data. */
+  private readStoredRunApprovalDelivery(value: string | undefined): RunApprovalDeliveryMarker | undefined {
+    if (value === undefined) return undefined;
+    try {
+      return readRunApprovalDeliveryMarker(value);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Finalize the one synthetic approval Session that `publishPendingRunApproval`
+   * already created for this accepted attempt, once its native Run is terminal.
+   *
+   * The deterministic Session id is derived from the same Run and attempt. It is
+   * eligible only when this Run's persisted approval marker names the same
+   * device/attempt and every bound Approval references that exact Session for
+   * this owner and Thread. A missing, replaced or unrelated attempt therefore
+   * never reaches another Session. Only an existing Session is patched; this
+   * never creates a second one and never reopens a terminal Session. A failure
+   * here leaves the Run projection unconfirmed so the same version replay
+   * repairs the Session.
+   */
+  private async finalizeRunApprovalSession(input: {
+    runId: string;
+    scope: RunProjectionScope & { attemptId: string };
+    context: StoreContext;
+    status: RunRecordData['status'];
+    runThread: string | undefined;
+    runCreatedAt: string | undefined;
+    delivery: RunApprovalDeliveryMarker | undefined;
+  }): Promise<void> {
+    const { delivery, runThread, scope } = input;
+    if (!runThread || !delivery || delivery.deviceId !== scope.deviceId || delivery.attemptId !== scope.attemptId) return;
+    const approvals = Object.values(delivery.bindings);
+    if (approvals.length === 0) return;
+    const runCreatedAt = new Date(input.runCreatedAt ?? NaN);
+    if (!Number.isFinite(runCreatedAt.getTime())) return;
+    const status: SessionStatus = input.status === RunStatus.FAILED ? 'error' : 'completed';
+    const sessionKey = createHash('sha256').update(JSON.stringify([input.runId, scope.attemptId])).digest('hex');
+    const session = { id: sessionResource.buildId({ id: `run_${sessionKey.slice(0, 32)}`, createdAt: runCreatedAt }) };
+    const db = await this.getDb(input.context);
+    const sessionIri = db.resolveRowIri(sessionResource, session);
+    for (const approvalIri of approvals) {
+      if (!this.belongsToTaskApprovalPod(approvalIri, input.context)) return;
+      // Propagate a failed read so the outbox retries this terminal projection.
+      const row = await this.readTaskApproval(approvalIri, input.context);
+      if (!row || row.session !== sessionIri || row.assignedTo !== scope.webId ||
+          !row.thread || !this.sameApprovalThread(db, row.thread, runThread)) return;
+    }
+    try {
+      await updateConditionalResource<void>({
+        iri: sessionIri, fetch: this.runDocumentFetch(input.context), columns: sessionResource.columns,
+        explicitColumnsOnly: true,
+        serialize: values => db.insert(sessionResource).values({ id: session.id, ...values }).toSPARQL().query,
+        update: quads => {
+          // The patch is still conditional on the same exact identity the
+          // Approval referenced. An unreadable document writes nothing.
+          const scalar = (key: 'owner' | 'thread' | 'status') => {
+            const predicate = sessionResource.columns[key].options.predicate!;
+            const values = quads.filter(quad => quad.subject.termType === 'NamedNode'
+              && quad.subject.value === sessionIri && quad.predicate.value === predicate);
+            const termType = key === 'status' ? 'Literal' : 'NamedNode';
+            return values.length === 1 && values[0].object.termType === termType ? values[0].object.value : undefined;
+          };
+          const owner = scalar('owner');
+          const thread = scalar('thread');
+          const current = scalar('status');
+          if (owner !== scope.webId || !this.sameApprovalThread(db, thread, runThread) ||
+              this.isTerminalSessionStatus(current) || current === undefined) return { result: undefined };
+          return { result: undefined, values: { status, updatedAt: new Date() } };
+        },
+      });
+    } catch (error) {
+      // A Session that no longer exists is not created here and must not block
+      // the already-confirmed Run. Any other failure keeps the projection
+      // unconfirmed so its same version is retried and the Session repaired.
+      if (error instanceof Error && /document read failed: HTTP 404$/u.test(error.message)) return;
+      throw error;
+    }
+  }
+
+  private isTerminalSessionStatus(status: string | undefined): boolean {
+    return status === 'completed' || status === 'error' || status === 'archived';
+  }
+
+  /** A Stop applies only to the accepted attempt recorded in the same Pod Run document. */
+  public async isProjectedRunCancellationRequested(
+    runId: string,
+    scope: RunProjectionScope & { attemptId: string },
+    context: StoreContext,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    signal?.throwIfAborted();
+    if (!isRunResourceId(runId) || !validProjectionLabel(scope.attemptId)) {
+      throw new Error('Invalid Run cancellation binding');
+    }
+    await this.assertProjectionScope(scope, context);
+    const db = await this.getDb(context);
+    signal?.throwIfAborted();
+    const iri = this.resolveDataResource(runId, context);
+    return updateConditionalResource({
+      iri, fetch: this.runDocumentFetch(context, signal), columns: Run.columns,
+      serialize: values => db.insert(Run).values({ id: runId, ...values }).toSPARQL().query,
+      update: (quads, readInline) => {
+        const marker = readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA));
+        if (marker?.deviceId !== scope.deviceId || marker.attemptId !== scope.attemptId) return { result: false };
+        const state = this.readRunDocumentState(quads, iri, 0);
+        return {
+          result: state.cancelRequestedAt !== undefined && state.status !== 'completed' && state.status !== 'failed',
+        };
+      },
+    });
+  }
+
+  private async assertProjectionScope(scope: RunProjectionScope, context: StoreContext): Promise<void> {
+    if (!validProjectionLabel(scope.deviceId)) throw new Error('Invalid Run projection device');
+    await this.assertProjectionPodOwner(scope, context);
+  }
+
+  private async assertProjectionPodOwner(scope: Pick<RunProjectionScope, 'webId' | 'podIri'>, context: StoreContext): Promise<void> {
+    const auth = context.auth as AuthContext | undefined;
+    const owner = auth?.type === 'solid' ? auth.webId : context._cachedWebId;
+    const root = normalizeVerifiedPodRoot(await this.getPodBaseUrl(context));
+    if (owner !== scope.webId || root !== normalizeVerifiedPodRoot(scope.podIri)) {
+      throw new Error('Run projection authority does not match the Pod context');
+    }
+  }
+
+  /**
+   * Require the exact canonical Approval resource IRI under this Pod's
+   * `/.data/approvals/` root. Rejecting non-canonical fragments prevents a
+   * registered binding from smuggling another resource's identity into the Run.
+   */
+  private assertCanonicalApprovalIri(iri: string, context: StoreContext): void {
+    const podBase = this.ensurePodBaseUrlCache(context);
+    if (!podBase) throw new Error('Authoritative Pod storage binding unavailable');
+    const prefix = `${podBase.replace(/\/$/, '')}/.data/approvals/`;
+    if (!iri.startsWith(prefix)) throw new Error('Approval must belong to the current Pod');
+    let parsed: URL;
+    try {
+      parsed = new URL(iri);
+    } catch {
+      throw new Error('Approval must be a canonical Pod resource IRI');
+    }
+    const fragment = parsed.hash.slice(1);
+    if (parsed.hash !== `#${fragment}` || !fragment || fragment.includes('/') || fragment.includes('#') ||
+        parsed.pathname.includes('/../') || parsed.pathname.includes('/./') || /%2f|%5c/iu.test(parsed.pathname)) {
+      throw new Error('Approval must be a canonical Pod resource IRI');
+    }
+    if (parsed.href !== iri) throw new Error('Approval must be a canonical Pod resource IRI');
+  }
+
+  private async updateRunDocument(
+    run: RunRecordData,
+    context: StoreContext,
+    guard?: (current: PersistedRunState) => boolean,
+    prepare?: (base: RunRecordData, current: PersistedRunState) => RunRecordData,
+  ): Promise<RunRecordData | undefined> {
     const db = await this.getDb(context);
     const iri = this.resolveDataResource(run.id, context);
     return updateConditionalResource<RunRecordData | undefined>({
       iri, fetch: this.runDocumentFetch(context), columns: Run.columns,
       serialize: values => db.insert(Run).values({ id: run.id, ...values }).toSPARQL().query,
-      update: quads => {
-        const scalar = (field: 'status' | 'cancelRequestedAt' | 'completedAt' | 'updatedAt' | 'leaseOwner' | 'leaseExpiresAt') =>
-          resourceLiteral(quads, iri, Run.columns[field].options.predicate!);
-        const status = scalar('status');
-        if (!status || !Object.values(RunStatus).includes(status as RunRecordData['status'])) throw new Error('Run has invalid persisted status');
-        const timestamp = (field: 'cancelRequestedAt' | 'completedAt' | 'updatedAt' | 'leaseExpiresAt') => {
-          const value = scalar(field);
-          if (value === undefined) return undefined;
-          const parsed = Date.parse(value) / 1000;
-          if (!Number.isFinite(parsed)) throw new Error('Run has invalid persisted timestamp');
-          return parsed;
-        };
-        const current: PersistedRunState = { status: status as RunRecordData['status'],
-          cancelRequestedAt: timestamp('cancelRequestedAt'), completedAt: timestamp('completedAt'),
-          updatedAt: timestamp('updatedAt') ?? run.updatedAt, leaseOwner: scalar('leaseOwner'), leaseExpiresAt: timestamp('leaseExpiresAt') };
+      update: (quads, readInline) => {
+        const current = this.readRunDocumentState(quads, iri, run.updatedAt, run.createdAt);
+        const projected = readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA));
+        if (projected) {
+          if (guard) return { result: undefined };
+          const isCancellation = run.status === 'cancelled' || run.cancelRequestedAt !== undefined;
+          const result = mergeRunCancellation({
+            ...run, ...current, cancelRequestedAt: current.cancelRequestedAt ?? run.cancelRequestedAt,
+            status: isCancellation ? run.status : current.status,
+          }, current);
+          if (!isCancellation) return { result };
+          result.updatedAt = Math.max(current.updatedAt, run.updatedAt);
+          return { result, explicitColumnsOnly: true, values: {
+            status: result.status,
+            cancelRequestedAt: this.timestampToIso(result.cancelRequestedAt),
+            completedAt: this.timestampToIso(result.completedAt),
+            leaseOwner: result.leaseOwner ?? null,
+            leaseExpiresAt: this.timestampToIso(result.leaseExpiresAt),
+            updatedAt: this.timestampToIso(result.updatedAt),
+          } };
+        }
+        if (readPendingRunDelivery(readInline('metadata', RUN_PENDING_DELIVERY_METADATA))) {
+          return { result: guard ? undefined : { ...run, ...current, prompt: undefined } };
+        }
         if (guard && !guard(current)) return { result: undefined };
-        const result = mergeRunCancellation(run, current);
+        const proposed = prepare ? prepare(run, current) : run;
+        const result = mergeRunCancellation(proposed, current);
         return { result, values: this.runValues(result) };
       },
     });
   }
 
-  private runDocumentFetch(context: StoreContext): typeof fetch {
+  private readRunDocumentState(
+    quads: Parameters<typeof resourceLiteral>[0],
+    iri: string,
+    fallbackUpdatedAt: number,
+    fallbackCreatedAt?: number,
+  ): PersistedRunState & Pick<RunRecordData, 'startedAt'> {
+    const scalar = (
+      field:
+        | 'status'
+        | 'cancelRequestedAt'
+        | 'startedAt'
+        | 'completedAt'
+        | 'updatedAt'
+        | 'leaseOwner'
+        | 'leaseExpiresAt'
+        | 'heartbeatAt'
+        | 'createdAt'
+        | 'error',
+    ) => resourceLiteral(quads, iri, Run.columns[field].options.predicate!);
+    const status = scalar('status') as RunRecordData['status'] | undefined;
+    if (!status || !Object.values(RunStatus).includes(status)) throw new Error('Run has invalid persisted status');
+    const timestamp = (
+      field: 'cancelRequestedAt' | 'startedAt' | 'completedAt' | 'updatedAt' | 'leaseExpiresAt' | 'heartbeatAt' | 'createdAt',
+    ) => {
+      const value = scalar(field);
+      if (value === undefined) return undefined;
+      const parsed = Date.parse(value) / 1000;
+      if (!Number.isFinite(parsed)) throw new Error('Run has invalid persisted timestamp');
+      return parsed;
+    };
+    return {
+      status,
+      cancelRequestedAt: timestamp('cancelRequestedAt'),
+      startedAt: timestamp('startedAt'),
+      completedAt: timestamp('completedAt'),
+      updatedAt: timestamp('updatedAt') ?? fallbackUpdatedAt,
+      leaseOwner: scalar('leaseOwner'),
+      leaseExpiresAt: timestamp('leaseExpiresAt'),
+      heartbeatAt: timestamp('heartbeatAt'),
+      createdAt: timestamp('createdAt') ?? fallbackCreatedAt,
+      error: scalar('error'),
+    };
+  }
+
+  private runDocumentFetch(context: StoreContext, signal?: AbortSignal): typeof fetch {
     const authenticatedFetch = context._cachedFetch as typeof fetch | undefined;
     if (!authenticatedFetch) throw new Error('Run conditional writes require authenticated Pod access');
-    return authenticatedFetch;
+    return signal ? (resource, init) => authenticatedFetch(resource, {
+      ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+    }) : authenticatedFetch;
   }
 
   private runValues(run: RunRecordData): Record<string, unknown> {
+    const metadata = run.metadata ? { ...run.metadata } : undefined;
+    if (metadata) {
+      delete metadata[RUN_PROJECTION_METADATA];
+      delete metadata[RUN_PENDING_DELIVERY_METADATA];
+      delete metadata[RUN_APPROVAL_DELIVERY_METADATA];
+    }
     return {
       task: run.task || null,
       delivery: run.delivery || null,
@@ -2104,7 +2805,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       heartbeatAt: this.timestampToIso(run.heartbeatAt),
       cancelRequestedAt: this.timestampToIso(run.cancelRequestedAt),
       error: run.error || null,
-      metadata: this.jsonObjectOrNull(run.metadata),
+      metadata: this.jsonObjectOrNull(metadata),
       createdAt: this.timestampToIso(run.createdAt) ?? new Date().toISOString(),
       startedAt: this.timestampToIso(run.startedAt),
       completedAt: this.timestampToIso(run.completedAt),
@@ -2114,6 +2815,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
 
   async loadRun(id: string, context: StoreContext): Promise<RunRecordData> {
     const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
     const record = await db.findById(Run, id) as RunRecord | null;
     if (!record) {
       throw new Error(`Run not found: ${id}`);
@@ -2121,8 +2823,44 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     return this.runRecordToData(record, context);
   }
 
+  /**
+   * Read the Run as currently committed on the Pod, for an admission decision.
+   *
+   * The cached database can answer an exact read from a resource body it saw
+   * before a later write, which would let a Run admit itself on a stale
+   * projection. One fresh drizzle-solid binding over the same already validated
+   * owner, root and authenticated fetch performs the exact read against the Pod.
+   * It never opens a database, exchanges credentials or writes, and is used only
+   * for admission; general Run history keeps using {@link loadRun}.
+   */
+  async loadCommittedRun(id: string, context: StoreContext): Promise<RunRecordData> {
+    const exactDb = await this.openCommittedReadDb(context);
+    const record = await exactDb.findById(Run, id) as RunRecord | null;
+    if (!record) {
+      throw new Error(`Run not found: ${id}`);
+    }
+    return this.runRecordToData(record, context);
+  }
+
+  private async openCommittedReadDb(context: StoreContext): Promise<ReturnType<typeof drizzle>> {
+    // Validate the cached binding first: it proves the context still names the
+    // Pod, owner and credential this store is allowed to read.
+    const db = await this.getDb(context);
+    const owner = this.getWebId(context) ?? this.readWebIdFromDatabase(db);
+    const root = this.ensurePodBaseUrlCache(context, db);
+    const fetch = this.getCachedFetch(context);
+    if (!owner || !root || !fetch) {
+      throw new Error('Authoritative Pod storage binding unavailable');
+    }
+    return drizzle(
+      { fetch, info: { webId: owner, isLoggedIn: true } } as any,
+      { podUrl: root, schema },
+    );
+  }
+
   async listRuns(options: RunListOptions, context: StoreContext): Promise<RunRecordData[]> {
     const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
     const conditions = [];
     if (options.task) {
       conditions.push(eq(Run.task, options.task));
@@ -2147,6 +2885,17 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     return runs
       .sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
       .slice(0, options.limit ?? runs.length);
+  }
+
+  /** Read the existing exact Run ownership marker before allowing a legacy continuation. */
+  public async hasLocalRunForThread(thread: ThreadRef, context: StoreContext): Promise<boolean> {
+    const relative = getThreadIdFromRef(thread);
+    if (!isBaseRelativeThreadResourceId(relative)) return false;
+    await this.getDb(context);
+    const absolute = this.resolveDataResource(relative, context);
+    if (thread.thread_id !== relative && thread.thread_id !== absolute) return false;
+    const runs = await this.listRuns({ thread: absolute }, context);
+    return runs.some(run => run.deliveryState !== undefined);
   }
 
   async getPodBaseUrl(context: StoreContext): Promise<string> {
@@ -2218,6 +2967,120 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       if (!canClaimRun(current, input)) return false;
       run.status = current.status;
       return true;
+    });
+  }
+
+  async renewRunLease(input: {
+    runId: string;
+    leaseOwner: string;
+    leaseExpiresAt: number;
+    now: number;
+  }, context: StoreContext): Promise<RunRecordData | undefined> {
+    const db = await this.getDb(context);
+    const run = await this.loadRun(input.runId, context);
+    if (
+      run.status !== RunStatus.RUNNING
+      || run.cancelRequestedAt !== undefined
+      || run.leaseOwner !== input.leaseOwner
+    ) {
+      return undefined;
+    }
+    run.heartbeatAt = input.now;
+    run.leaseExpiresAt = input.leaseExpiresAt;
+    run.updatedAt = input.now;
+    const updated = await this.updateRunDocument(run, context, current => (
+      current.status === RunStatus.RUNNING
+      && current.cancelRequestedAt === undefined
+      && current.leaseOwner === input.leaseOwner
+    ));
+    if (updated) {
+      await this.invalidateInlineCache(db);
+    }
+    return updated;
+  }
+
+  async recoverStaleRun(input: {
+    runId: string;
+    now: number;
+    fallbackStaleTimeoutSeconds: number;
+    errorMessage: string;
+  }, context: StoreContext): Promise<RunRecordData | undefined> {
+    const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
+    const run = await this.loadRun(input.runId, context);
+    const updated = await this.updateRunDocument(
+      run,
+      context,
+      (current) => (
+        current.status === RunStatus.RUNNING
+        && isRunStaleAt({
+          status: current.status,
+          leaseExpiresAt: current.leaseExpiresAt,
+          heartbeatAt: current.heartbeatAt,
+          updatedAt: current.updatedAt,
+          startedAt: current.startedAt,
+          createdAt: current.createdAt ?? run.createdAt,
+        }, input.now, input.fallbackStaleTimeoutSeconds)
+      ),
+      (base, current) => {
+        const terminalStatus = current.cancelRequestedAt !== undefined
+          ? RunStatus.CANCELLED
+          : RunStatus.FAILED;
+        return {
+          ...base,
+          status: terminalStatus,
+          cancelRequestedAt: current.cancelRequestedAt,
+          completedAt: input.now,
+          updatedAt: input.now,
+          heartbeatAt: current.heartbeatAt ?? base.heartbeatAt,
+          startedAt: current.startedAt ?? base.startedAt,
+          createdAt: current.createdAt ?? base.createdAt,
+          leaseOwner: undefined,
+          leaseExpiresAt: undefined,
+          error: terminalStatus === RunStatus.FAILED ? input.errorMessage : current.error,
+          metadata: {
+            ...(base.metadata ?? {}),
+            watchdogRecovered: true,
+            watchdogRecoveredAt: input.now,
+          },
+        };
+      },
+    );
+    if (updated) {
+      await this.invalidateInlineCache(db);
+    }
+    return updated;
+  }
+
+  async startClaimedRun(
+    input: { runId: string; leaseOwner: string; now: number },
+    context: StoreContext,
+  ): Promise<RunRecordData | undefined> {
+    const run = await this.loadCommittedRun(input.runId, context);
+    const db = await this.getDb(context);
+    const iri = this.resolveDataResource(run.id, context);
+    return updateConditionalResource<RunRecordData | undefined>({
+      iri,
+      columns: Run.columns,
+      fetch: this.runDocumentFetch(context),
+      explicitColumnsOnly: true,
+      serialize: values => db.insert(Run).values({ id: run.id, ...values }).toSPARQL().query,
+      update: (quads, readInline) => {
+        const now = Math.max(input.now, nowTimestamp());
+        const current = this.readRunDocumentState(quads, iri, now);
+        if (readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA)) ||
+            readPendingRunDelivery(readInline('metadata', RUN_PENDING_DELIVERY_METADATA)) ||
+            !canStartClaimedRun(current, { leaseOwner: input.leaseOwner, now })) return { result: undefined };
+        const updatedAt = Math.max(now, current.updatedAt);
+        return {
+          result: { ...run, ...current, status: RunStatus.RUNNING, startedAt: now, updatedAt },
+          values: {
+            status: RunStatus.RUNNING,
+            startedAt: new Date(now * 1000),
+            updatedAt: new Date(updatedAt * 1000),
+          },
+        };
+      },
     });
   }
 
@@ -2331,19 +3194,246 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     return db.resolveRowIri(sessionResource, session);
   }
 
+  private belongsToTaskApprovalPod(iri: string, context: StoreContext): boolean {
+    const podBase = this.ensurePodBaseUrlCache(context);
+    return Boolean(podBase && iri.startsWith(`${podBase.replace(/\/$/, '')}/.data/approvals/`));
+  }
+
   async readTaskApproval(iri: string, context: StoreContext): Promise<ApprovalRow | null> {
     const db = await this.getDb(context);
-    const podBase = this.ensurePodBaseUrlCache(context);
-    if (!podBase || !iri.startsWith(`${podBase.replace(/\/$/, '')}/.data/approvals/`)) {
+    if (!this.belongsToTaskApprovalPod(iri, context)) {
       throw new Error('Approval must belong to the current Pod');
     }
     const approval = await db.findByIri(approvalResource, iri) as ApprovalRow | null;
     return approval ? { ...approval, thread: this.toResourceRelation(Thread, approval.thread, context) ?? approval.thread } : null;
   }
 
+  // =========================================================================
+  // Run Approval Delivery Operations
+  // =========================================================================
+
+  private async publishPendingRunApproval(
+    runId: string, scope: RunApprovalAttemptScope, approval: LocalPendingApproval,
+    context: StoreContext, signal: AbortSignal, executor: 'pi' | 'acp',
+  ): Promise<void> {
+    if (!isRunResourceId(runId) || !isRunApprovalLabel(approval.approvalId)) {
+      throw new Error('Invalid Run approval binding');
+    }
+    const state = await this.updateRunApprovalDelivery({
+      runId, scope, context, signal, readOnly: true, mutate: state => ({ result: state }),
+    });
+    if (state.delivery && Object.prototype.hasOwnProperty.call(state.delivery.bindings, approval.approvalId)) return;
+
+    const runCreatedAt = new Date(state.runCreatedAt ?? NaN);
+    const createdAt = new Date(approval.createdAt);
+    const expiresAt = new Date(approval.expiresAt);
+    if (!Number.isFinite(runCreatedAt.getTime()) || !(expiresAt > createdAt)) {
+      throw new Error('Invalid Run approval timestamps');
+    }
+    // Create the same resources after a lost response, even across a UTC date boundary.
+    const sessionKey = createHash('sha256').update(JSON.stringify([runId, scope.attemptId])).digest('hex');
+    const approvalKey = createHash('sha256').update(JSON.stringify([sessionKey, approval.approvalId])).digest('hex');
+    signal.throwIfAborted();
+    const session = await this.saveRunApprovalSession({
+      id: sessionResource.buildId({ id: `run_${sessionKey.slice(0, 32)}`, createdAt: runCreatedAt }),
+      owner: scope.webId, thread: state.runThread, tool: executor, status: 'paused',
+      createdAt: runCreatedAt, updatedAt: createdAt,
+    }, context);
+    signal.throwIfAborted();
+    const iri = await this.writeTaskApproval({
+      id: approvalResource.buildId({ id: `approval_${approvalKey.slice(0, 32)}`, createdAt }),
+      session, thread: state.runThread, toolCallId: approval.approvalId, toolName: 'request_approval',
+      target: approval.target, action: approval.action, risk: approval.risk, context: approval.description,
+      assignedTo: scope.webId, status: 'pending', createdAt, expiresAt,
+    }, context);
+    await this.registerRunApprovalBinding({ runId, scope, approval: iri, approvalId: approval.approvalId }, context, signal);
+  }
+
+  /**
+   * Bind one native approval id to its exact, already persisted Approval IRI
+   * for this accepted Run attempt.
+   *
+   * Authorization is the same verified owner/Pod/device assertion as the Run
+   * projection, plus the accepted projection marker read from the same Run
+   * document. The Approval itself must be in this Pod, on the Run's Thread and
+   * assigned to this verified owner. Only the scoped reference is published in
+   * Run metadata; the Approval model stays authoritative for the decision.
+   */
+  public async registerRunApprovalBinding(input: {
+    runId: string;
+    approval: string;
+    approvalId: string;
+    scope: RunApprovalAttemptScope;
+  }, context: StoreContext, signal?: AbortSignal): Promise<{ approval: string; approvalId: string }> {
+    signal?.throwIfAborted();
+    if (!isRunResourceId(input.runId) || !isRunApprovalLabel(input.approvalId)) {
+      throw new Error('Invalid Run approval binding');
+    }
+    // Authority first: never read Pod data on behalf of a scope that does not
+    // match the verified context.
+    await this.assertProjectionScope(input.scope, context);
+    signal?.throwIfAborted();
+    this.assertCanonicalApprovalIri(input.approval, context);
+    const row = await this.readTaskApproval(input.approval, context);
+    if (!row) throw new Error('Approval was not found in the current Pod');
+    const authority = runApprovalAuthorityProblem(row, input.scope.webId);
+    if (authority) throw new Error(authority);
+    const db = await this.getDb(context);
+    const thread = row.thread;
+    if (!thread) throw new Error('Approval has no Thread');
+    return this.updateRunApprovalDelivery({
+      runId: input.runId, scope: input.scope, context, signal,
+      mutate: state => {
+        if (!this.sameApprovalThread(db, thread, state.runThread)) {
+          throw new Error('Approval does not belong to the Run Thread');
+        }
+        const current = state.delivery ?? createRunApprovalDeliveryMarker(input.scope.deviceId, input.scope.attemptId);
+        const bound = withRunApprovalBinding(current, input.approvalId, input.approval);
+        return {
+          result: { approval: input.approval, approvalId: input.approvalId },
+          marker: bound.changed ? bound.marker : undefined,
+        };
+      },
+    });
+  }
+
+  /** Decided, not-yet-receipted approvals bound to one accepted Run attempt. */
+  public async listRunApprovalDecisions(
+    runId: string,
+    scope: RunApprovalAttemptScope,
+    context: StoreContext,
+    signal?: AbortSignal,
+  ): Promise<RunApprovedApproval[]> {
+    if (!isRunResourceId(runId)) throw new Error('Invalid Run approval binding');
+    const { delivery, runThread } = await this.updateRunApprovalDelivery({
+      runId, scope, context, signal,
+      mutate: state => ({ result: state }),
+      readOnly: true,
+    });
+    if (!delivery) return [];
+    const db = await this.getDb(context);
+    const now = Date.now();
+    const decided: RunApprovedApproval[] = [];
+    for (const [approvalId, approval] of Object.entries(delivery.bindings)) {
+      signal?.throwIfAborted();
+      // Any stable receipt (delivered, duplicate or closed) ends re-delivery.
+      if (delivery.receipts[approvalId]) continue;
+      const row = await this.readTaskApproval(approval, context);
+      signal?.throwIfAborted();
+      if (!row) continue;
+      if (!row.thread || !this.sameApprovalThread(db, row.thread, runThread)) continue;
+      if (runApprovalAuthorityProblem(row, scope.webId)) continue;
+      const decision = readRunApprovalDecision(row, now);
+      if (decision) decided.push({ approvalId, attemptId: scope.attemptId, decision });
+    }
+    return decided;
+  }
+
+  /**
+   * Persist the first delivery receipt for this exact attempt. A replayed
+   * acknowledgement never replaces the stable winner; `duplicate` is a
+   * successful delivery and therefore also ends feed re-delivery.
+   */
+  public async writeRunApprovalReceipt(
+    runId: string,
+    scope: RunApprovalAttemptScope,
+    receipt: RunApprovalReceipt,
+    context: StoreContext,
+    signal?: AbortSignal,
+  ): Promise<RunApprovalReceiptRecord> {
+    if (!isRunResourceId(runId) || receipt.attemptId !== scope.attemptId) {
+      throw new Error('Approval receipt is bound to another execution attempt');
+    }
+    return this.updateRunApprovalDelivery({
+      runId, scope, context, signal,
+      mutate: state => {
+        if (!state.delivery) throw new Error('Run has no Approval delivery binding for this attempt');
+        const recorded = withRunApprovalReceipt(state.delivery, receipt);
+        if (!recorded.changed) return { result: state.delivery.receipts[receipt.approvalId]! };
+        return { result: recorded.marker.receipts[receipt.approvalId]!, marker: recorded.marker };
+      },
+    });
+  }
+
+  /**
+   * Publish and reconcile approvals scoped to the Run's accepted attempt.
+   */
+  public createRunApprovalSource(input: {
+    runId: string;
+    scope: RunApprovalAttemptScope;
+    executor?: 'pi' | 'acp';
+  }, context: StoreContext): RunApprovalSource {
+    const { runId, scope, executor = 'pi' } = input;
+    return {
+      publishPending: (approval, signal) => this.publishPendingRunApproval(runId, scope, approval, context, signal, executor),
+      feed: {
+        listDecided: async (attemptId, signal) => {
+          if (attemptId !== scope.attemptId) throw new Error('Approval feed is bound to another execution attempt');
+          return this.listRunApprovalDecisions(runId, scope, context, signal);
+        },
+      },
+      receipts: {
+        writeDeliveryReceipt: async (receipt, signal) => {
+          await this.writeRunApprovalReceipt(runId, scope, receipt, context, signal);
+        },
+      },
+    };
+  }
+
+  /**
+   * Run a read or one same-document conditional patch of the attempt-bound
+   * approval delivery marker. The accepted Run projection marker and this
+   * marker must name the same device and attempt; a replacement attempt never
+   * inherits the previous attempt's bindings or receipts.
+   */
+  private async updateRunApprovalDelivery<T>(input: {
+    runId: string;
+    scope: RunApprovalAttemptScope;
+    context: StoreContext;
+    mutate: (state: RunApprovalDeliveryState) => { result: T; marker?: RunApprovalDeliveryMarker };
+    readOnly?: boolean;
+    signal?: AbortSignal;
+  }): Promise<T> {
+    const { signal } = input;
+    signal?.throwIfAborted();
+    await this.assertProjectionScope(input.scope, input.context);
+    if (!isRunApprovalLabel(input.scope.attemptId)) throw new Error('Invalid Run approval delivery attempt');
+    const db = await this.getDb(input.context);
+    signal?.throwIfAborted();
+    const iri = this.resolveDataResource(input.runId, input.context);
+    return updateConditionalResource<T>({
+      iri, columns: Run.columns, fetch: this.runDocumentFetch(input.context, signal),
+      serialize: values => db.insert(Run).values({ id: input.runId, ...values }).toSPARQL().query,
+      update: (quads, readInline) => {
+        const projection = readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA));
+        if (!projection) throw new Error('Run is not bound to an accepted local execution');
+        if (projection.deviceId !== input.scope.deviceId || projection.attemptId !== input.scope.attemptId) {
+          throw new Error('Run approval delivery is bound to another execution attempt');
+        }
+        const stored = readRunApprovalDeliveryMarker(readInline('metadata', RUN_APPROVAL_DELIVERY_METADATA));
+        // A replacement attempt starts from an empty binding/receipt set. The
+        // accepted projection marker is the authority on which attempt is
+        // current, so an older marker is ignored instead of inherited.
+        const delivery = stored && stored.deviceId === projection.deviceId && stored.attemptId === projection.attemptId
+          ? stored
+          : undefined;
+        const runThread = runThreadIri(quads, iri, Run.columns.thread.options.predicate!);
+        if (!runThread) throw new Error('Run has no Thread');
+        const runCreatedAt = resourceLiteral(quads, iri, Run.columns.createdAt.options.predicate!);
+        const mutated = input.mutate({ delivery, runThread, runCreatedAt });
+        if (input.readOnly || !mutated.marker) return { result: mutated.result };
+        return {
+          result: mutated.result,
+          inline: { column: 'metadata', key: RUN_APPROVAL_DELIVERY_METADATA, value: mutated.marker },
+        };
+      },
+    });
+  }
+
   async saveTask(task: TaskRecordData, context: StoreContext): Promise<void> {
     const db = await this.getDb(context);
     task.id = buildTaskResourceId(task.id);
+    await this.invalidateInlineCache(db);
     const existing = await db.findById(Task, task.id) as TaskRecord | null;
     // Migration boundary: legacy runtime configuration remains in one Pod metadata adapter.
     const metadata = this.withXpodMetadata(
@@ -2377,6 +3467,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
 
     if (existing) {
       await db.updateById(Task, task.id, values);
+      await this.invalidateInlineCache(db);
       return;
     }
 
@@ -2384,20 +3475,586 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       id: task.id,
       ...values,
     });
+    await this.invalidateInlineCache(db);
   }
 
   async loadTask(taskId: string, context: StoreContext): Promise<TaskRecordData> {
     const db = await this.getDb(context);
-    const record = await db.findById(Task, taskId) as TaskRecord | null;
+    await this.invalidateInlineCache(db);
+    return this.loadTaskFromDb(taskId, context, db);
+  }
+
+  /** Re-read scheduling authority using the same verified Pod binding and a fresh resource cache. */
+  async loadCommittedTask(taskId: string, context: StoreContext): Promise<TaskRecordData> {
+    return this.loadTaskFromDb(taskId, context, await this.openCommittedReadDb(context));
+  }
+
+  private async loadTaskFromDb(taskId: string, context: StoreContext, db: ReturnType<typeof drizzle>): Promise<TaskRecordData> {
+    const exactId = this.exactTaskId(taskId, context);
+    const record = await db.findById(Task, exactId) as TaskRecord | null;
     if (!record) {
       throw new Error(`Task not found: ${taskId}`);
     }
-    return this.hydrateTaskThread(this.taskRecordToData(record, context), context);
+    return this.hydrateTaskThread(this.taskRecordToData(record, context), context, db);
   }
 
-  async listTasks(options: TaskListOptions, context: StoreContext): Promise<TaskRecordData[]> {
+  /**
+   * Attach one verified Pi execution binding to an existing unbound recurring
+   * Task, in the same Pod document and subject.
+   *
+   * `saveTask` cannot be used here: it replaces every column from a caller's
+   * snapshot, so a concurrent schedule advance or pause would be reverted and a
+   * second device could take over a binding it never verified. This reads the
+   * exact Task document with its strong ETag, proves the caller's grant against
+   * the inline `metadata.authBinding` and `xpodExecutionDevice` the document
+   * actually holds, and patches only that one metadata key plus `updatedAt`.
+   * Everything else in the document — other subjects, unknown properties and
+   * the schedule fields the Task keeps in metadata — is preserved.
+   *
+   * The readback is a second strong-ETag document read: it proves the committed
+   * facts rather than echoing the request, and a document whose metadata became
+   * duplicated or unreadable is reported as `uncertain` instead of certified.
+   */
+  async attachTaskExecutionBinding(
+    input: AttachTaskExecutionBindingInput,
+    context: StoreContext,
+  ): Promise<AttachTaskExecutionBindingResult> {
     const db = await this.getDb(context);
-    const records = await db.select().from(Task) as TaskRecord[];
+    const podBase = this.ensurePodBaseUrlCache(context)?.replace(/\/$/, '');
+    if (!podBase) throw new Error('Authoritative Pod storage binding unavailable');
+    const deviceId = assertTaskExecutionDeviceId(input.deviceId);
+    const expectedAuthBinding = parseTaskAuthBindingSnapshot(input.expectedAuthBinding);
+    if (!expectedAuthBinding || expectedAuthBinding.status !== 'active') {
+      throw new Error('Task execution binding requires an active typed credential snapshot');
+    }
+    const replacement = input.replacementAuthBinding === undefined
+      ? expectedAuthBinding : parseTaskAuthBindingSnapshot(input.replacementAuthBinding);
+    if (!replacement || replacement.status !== 'active' || replacement.webId !== expectedAuthBinding.webId) {
+      throw new Error('Replacement Task grant must be active and belong to the same owner');
+    }
+    if (input.runner !== DEFAULT_TASK_AGENT.runner) {
+      throw new Error('Only the installed Pi runner can be attached to a Task');
+    }
+    if (typeof input.workspace !== 'string' || !input.workspace) {
+      throw new Error('Task execution binding requires a verified workspace');
+    }
+    if (!Number.isSafeInteger(input.expectedUpdatedAt) || input.expectedUpdatedAt <= 0) {
+      throw new Error('Task execution binding requires the exact Task revision');
+    }
+    const { taskId, iri } = this.resolveOwnedTaskDocument(input.taskId, podBase, context);
+    const owner = this.getWebId(context) ?? this.readWebIdFromDatabase(db);
+    if (!owner || owner !== expectedAuthBinding.webId) {
+      return { outcome: 'refused', reason: 'grant-mismatch', taskId };
+    }
+
+    // A missing Task document is a refusal the caller can act on, not an
+    // adapter read error. The conditional write re-reads the same URL with its
+    // ETag, so this probe only distinguishes "absent" from "unreadable".
+    const documentUrl = new URL(iri);
+    documentUrl.hash = '';
+    const probe = await this.runDocumentFetch(context)(documentUrl.href, {
+      headers: { accept: 'text/turtle' }, cache: 'no-store', redirect: 'error',
+    });
+    await probe.arrayBuffer();
+    if (probe.status === 404) {
+      return { outcome: 'refused', reason: 'not-found', taskId };
+    }
+    const serialize = (values: Record<string, unknown>): string =>
+      db.insert(Task).values({ id: taskId, ...values }).toSPARQL().query;
+
+    let writeUpdatedAt: number | undefined;
+    const step = await updateConditionalResource<
+      | { step: 'refused'; reason: TaskExecutionBindingRefusal }
+      | { step: 'duplicate' }
+      | { step: 'written' }
+    >({
+      iri, fetch: this.runDocumentFetch(context), columns: Task.columns,
+      // Only the inline metadata key and `updatedAt` are replaced; the whole
+      // column set is never re-serialized over the document.
+      explicitColumnsOnly: true,
+      serialize,
+      update: (quads, readInline) => {
+        const state = this.readTaskExecutionBindingState(quads, iri);
+        const decision = decideTaskExecutionBindingAttach({
+          deviceId, runner: input.runner, workspace: input.workspace,
+          expectedAuthBinding: state.deviceId === deviceId ? replacement : expectedAuthBinding,
+          expectedUpdatedAt: input.expectedUpdatedAt,
+        }, state, nowTimestamp());
+        if (decision.decision === 'duplicate') {
+          // This device already holds the binding. Keep it instead of patching
+          // the same value again; the readback still proves the committed facts.
+          return { result: { step: 'duplicate' } };
+        }
+        if (decision.decision === 'refused') {
+          return { result: { step: 'refused', reason: decision.reason } };
+        }
+        // A pre-existing owner can still need to recover its current due Run.
+        // Check the occurrence under the same ETag as the binding, so a claim
+        // committed between a read and this PUT also prevents adoption.
+        if (input.replacementAuthBinding !== undefined && state.nextRunAt !== undefined &&
+            (state.triggerKind === 'interval' || state.triggerKind === 'cron')) {
+          const { requestId } = scheduledTaskOccurrenceIdentity({
+            taskId, schedule: state.triggerKind, scheduledFor: state.nextRunAt,
+          });
+          if (readInline('metadata', scheduledTaskOccurrenceMetadataKey(requestId)) !== undefined) {
+            return { result: { step: 'refused', reason: 'occurrence-in-progress' } };
+          }
+        }
+        writeUpdatedAt = decision.updatedAt;
+        return {
+          result: { step: 'written' },
+          // A Date serializes as xsd:dateTime, matching the stored relation.
+          values: { updatedAt: new Date(decision.updatedAt * 1000) },
+          inline: [
+            { column: 'metadata', key: TASK_EXECUTION_DEVICE_METADATA, value: deviceId },
+            ...(sameTaskAuthBinding(expectedAuthBinding, replacement) ? [] :
+              [{ column: 'metadata', key: 'authBinding', value: replacement }]),
+          ],
+        };
+      },
+    });
+    if (step.step === 'refused') {
+      return { outcome: 'refused', reason: step.reason, taskId };
+    }
+    // A duplicate attaches nothing, so the revision the caller read is the
+    // baseline it must still be compared against.
+    const baselineUpdatedAt = step.step === 'written' ? writeUpdatedAt : input.expectedUpdatedAt;
+    if (baselineUpdatedAt === undefined) {
+      throw new Error('Task execution binding wrote without a revision');
+    }
+    return this.certifyTaskExecutionBinding({
+      taskId, iri, deviceId, expectedAuthBinding: replacement, serialize,
+      workspace: input.workspace, runner: input.runner,
+      changed: step.step === 'written',
+      baselineUpdatedAt,
+    }, context);
+  }
+
+  /**
+   * Prove the committed binding from a fresh strong-ETag read of the document.
+   *
+   * This reuses the same conditional-document boundary in read-only form (an
+   * update that returns no values never PUTs), so duplicates are surfaced by the
+   * same rules that guard the write instead of being lost by a lenient read.
+   */
+  private async certifyTaskExecutionBinding(
+    input: {
+      taskId: string;
+      iri: string;
+      deviceId: string;
+      expectedAuthBinding: TaskAuthBindingSnapshot;
+      workspace: string;
+      runner: string;
+      /** Revision this call wrote, or the caller's revision when it only proved a duplicate. */
+      baselineUpdatedAt: number;
+      changed: boolean;
+      serialize(values: Record<string, unknown>): string;
+    },
+    context: StoreContext,
+  ): Promise<AttachTaskExecutionBindingResult> {
+    let state: TaskExecutionBindingState;
+    try {
+      state = await updateConditionalResource<TaskExecutionBindingState>({
+        iri: input.iri, fetch: this.runDocumentFetch(context), columns: Task.columns,
+        serialize: input.serialize,
+        update: quads => ({ result: this.readTaskExecutionBindingState(quads, input.iri) }),
+      });
+    } catch {
+      // The write is already committed; a read that cannot happen under the
+      // same strong-ETag boundary proves nothing, so never claim certification.
+      return { outcome: 'uncertain', reason: 'readback-unavailable', taskId: input.taskId, iri: input.iri };
+    }
+    if (!state.exists) {
+      return { outcome: 'uncertain', reason: 'readback-mismatch', taskId: input.taskId, iri: input.iri };
+    }
+    if (state.metadataObjects !== 1 || !state.metadataOwned || state.ambiguous || state.ambiguousDocument) {
+      return { outcome: 'uncertain', reason: 'readback-ambiguous', taskId: input.taskId, iri: input.iri };
+    }
+    const { createdAt, updatedAt, workspace, runner, status, triggerKind } = state;
+    if (state.deviceId !== input.deviceId
+      || !state.authBinding || !sameTaskAuthBinding(state.authBinding, input.expectedAuthBinding)
+      || !workspace || workspace !== input.workspace
+      || !runner || runner !== input.runner
+      || !isRecurringTaskTrigger(triggerKind)
+      || !status || hasEndedTaskStatus(status)
+      || createdAt === undefined || updatedAt === undefined) {
+      return { outcome: 'uncertain', reason: 'readback-mismatch', taskId: input.taskId, iri: input.iri };
+    }
+    return {
+      outcome: 'certified',
+      certificate: {
+        taskId: input.taskId,
+        iri: input.iri,
+        deviceId: state.deviceId,
+        authBinding: state.authBinding,
+        workspace,
+        runner,
+        triggerKind: triggerKind as TaskExecutionBindingCertificate['triggerKind'],
+        status: status as TaskExecutionBindingCertificate['status'],
+        createdAt,
+        updatedAt,
+        changed: input.changed,
+        // A stale legacy `saveTask` may still land after this write; this read
+        // proves the binding existed at certification time. A later revision is
+        // reported by the next exact read, and the service/scheduler must check
+        // the device marker again after it advances the schedule.
+        superseded: updatedAt !== input.baselineUpdatedAt,
+      },
+    };
+  }
+
+  async claimScheduledTaskOccurrence(
+    input: ScheduledTaskClaimInput,
+    context: StoreContext,
+  ): Promise<ScheduledTaskClaimResult> {
+    const db = await this.getDb(context);
+    const podBase = this.ensurePodBaseUrlCache(context)?.replace(/\/$/, '');
+    if (!podBase) throw new Error('Authoritative Pod storage binding unavailable');
+    const { taskId, iri } = this.resolveOwnedTaskDocument(input.taskId, podBase, context);
+    if (input.schedule !== 'cron' && input.schedule !== 'interval') throw new Error('Invalid recurring Task schedule');
+    const { requestId, runId } = scheduledTaskOccurrenceIdentity({ ...input, taskId });
+    const key = scheduledTaskOccurrenceMetadataKey(requestId);
+    if (input.owner.kind !== 'legacy' && input.owner.kind !== 'device') throw new Error('Invalid Task occurrence owner');
+    const owner: ScheduledTaskClaimOwner = input.owner.kind === 'device'
+      ? { kind: 'device', deviceId: assertTaskExecutionDeviceId(input.owner.deviceId) }
+      : { kind: 'legacy' };
+    return updateConditionalResource<ScheduledTaskClaimResult>({
+      iri,
+      resourceName: 'Task',
+      fetch: this.runDocumentFetch(context),
+      columns: Task.columns,
+      serialize: values => db.insert(Task).values({ id: taskId, ...values }).toSPARQL().query,
+      update: (quads, readInline) => {
+        const state = this.readTaskExecutionBindingState(quads, iri);
+        if (!state.exists || state.ambiguous || state.ambiguousDocument ||
+            state.metadataObjects > 1 || (state.metadataObjects === 1 && !state.metadataOwned)) {
+          return { result: { status: 'refused' } };
+        }
+        const raw = readInline('metadata', key);
+        const stored = raw === undefined ? null : JSON.parse(raw) as TaskOccurrenceClaim;
+        if (raw !== undefined && stored === null) return { result: { status: 'refused' } };
+        const isAcp = parseRunnerReference(state.runner)?.protocol === 'acp';
+        // An older native ACP task may still have an independently verified local enrollment.
+        // The committed Task must remain unbound and use the runner that the resolver verified.
+        const admittedDevice = state.deviceId ?? (
+          owner.kind === 'device' && isAcp && input.legacyAcpRunner === state.runner ? owner.deviceId : undefined
+        );
+        const activeSchedule: TaskOccurrenceClaimTaskState['activeSchedule'] = state.status === 'active' &&
+          (state.triggerKind === 'cron' || state.triggerKind === 'interval') &&
+          state.nextRunAt !== undefined && state.nextRunAt <= nowTimestamp() && (owner.kind !== 'legacy' || !isAcp) &&
+          (!state.authBinding || state.authBinding.status === 'active')
+          ? { kind: state.triggerKind, dueAt: state.nextRunAt }
+          : null;
+        const decision = decideTaskOccurrenceClaim({
+          occurrence: { taskId, scheduleKind: input.schedule, dueAt: input.scheduledFor },
+          task: { id: taskId, assignedDeviceId: admittedDevice, activeSchedule },
+          claimant: owner,
+          persistedClaim: stored,
+          expectedRunId: runId,
+        });
+        if (decision.decision === 'refused') return { result: { status: 'refused' } };
+        const result = { runId: decision.claim.runId, owner: decision.claim.owner };
+        if (decision.decision === 'existing-claim') return { result: { ...result, status: 'existing' } };
+        return {
+          result: { ...result, status: 'claimed' },
+          inline: { column: 'metadata', key, value: decision.claim },
+        };
+      },
+    });
+  }
+
+  async recordRecurringTaskRunTime(
+    taskRef: string, kind: 'manual' | 'event', at: number, context: StoreContext,
+  ): Promise<void> {
+    if (!Number.isSafeInteger(at) || at < 0) throw new Error('Invalid recurring Task Run timestamp');
+    const db = await this.getDb(context);
+    const podBase = this.ensurePodBaseUrlCache(context)?.replace(/\/$/, '');
+    if (!podBase) throw new Error('Authoritative Pod storage binding unavailable');
+    const { taskId, iri } = this.resolveOwnedTaskDocument(taskRef, podBase, context);
+    await updateConditionalResource<void>({
+      iri,
+      resourceName: 'Task',
+      fetch: this.runDocumentFetch(context),
+      columns: Task.columns,
+      explicitColumnsOnly: true,
+      serialize: values => db.insert(Task).values({ id: taskId, ...values }).toSPARQL().query,
+      update: (quads, readInline) => {
+        const state = this.readTaskExecutionBindingState(quads, iri);
+        if (!state.exists || state.ambiguous || state.ambiguousDocument ||
+            state.metadataObjects !== 1 || !state.metadataOwned || state.updatedAt === undefined) {
+          throw new Error('Cannot determine the current Task schedule');
+        }
+        if (!isRecurringTaskTrigger(state.triggerKind) || (kind === 'event' && state.triggerKind !== 'event') ||
+            (state.status !== 'active' && !(kind === 'manual' && state.status === 'blocked'))) return { result: undefined };
+        const raw = readInline('metadata', 'xpod');
+        const current = raw ? this.getXpodMetadata({ xpod: JSON.parse(raw) as unknown }) : undefined;
+        if (!current) throw new Error('Cannot determine the current Task schedule');
+        if (typeof current.lastRunAt === 'number' && current.lastRunAt >= at) return { result: undefined };
+        return {
+          result: undefined,
+          values: { updatedAt: new Date(Math.max(nowTimestamp(), state.updatedAt + 1) * 1000) },
+          inline: { column: 'metadata', key: 'xpod', value: { ...current, lastRunAt: at } },
+        };
+      },
+    });
+  }
+
+  async setRecurringTaskPaused(taskRef: string, paused: boolean, context: StoreContext): Promise<TaskRecordData> {
+    const db = await this.getDb(context);
+    const podBase = this.ensurePodBaseUrlCache(context)?.replace(/\/$/, '');
+    if (!podBase) throw new Error('Authoritative Pod storage binding unavailable');
+    const { taskId, iri } = this.resolveOwnedTaskDocument(taskRef, podBase, context);
+    await updateConditionalResource<void>({
+      iri,
+      resourceName: 'Task',
+      fetch: this.runDocumentFetch(context),
+      columns: Task.columns,
+      explicitColumnsOnly: true,
+      serialize: values => db.insert(Task).values({ id: taskId, ...values }).toSPARQL().query,
+      update: (quads, readInline) => {
+        const state = this.readTaskExecutionBindingState(quads, iri);
+        if (!state.exists || state.ambiguous || state.ambiguousDocument ||
+            state.metadataObjects !== 1 || !state.metadataOwned || state.updatedAt === undefined) {
+          throw new Error('Cannot determine the current Task schedule');
+        }
+        if (!state.authBinding || !isRecurringTaskTrigger(state.triggerKind)) throw new Error('Task has no recurring schedule');
+        if (state.status !== 'active' && state.status !== 'blocked') throw new Error('Task has ended');
+
+        const now = nowTimestamp();
+        const values = {
+          status: paused ? 'blocked' : 'active',
+          updatedAt: new Date(Math.max(now, state.updatedAt + 1) * 1000),
+        };
+        if (paused || state.triggerKind === 'event') return { result: undefined, values };
+
+        const raw = readInline('metadata', 'xpod');
+        const current = raw ? this.getXpodMetadata({ xpod: JSON.parse(raw) as unknown }) : undefined;
+        if (!current) throw new Error('Cannot determine the current Task schedule');
+        const { cron, intervalSeconds } = current;
+        let nextRunAt: number;
+        if (state.triggerKind === 'cron' && typeof cron === 'string') {
+          nextRunAt = nextCronOccurrence(cron, now);
+        } else if (state.triggerKind === 'interval' && typeof intervalSeconds === 'number' &&
+            Number.isSafeInteger(intervalSeconds) && intervalSeconds > 0) {
+          nextRunAt = now + intervalSeconds;
+        } else {
+          throw new Error('Cannot resume an invalid Task schedule');
+        }
+        return {
+          result: undefined, values,
+          inline: { column: 'metadata', key: 'xpod', value: { ...current, nextRunAt } },
+        };
+      },
+    });
+    return this.loadCommittedTask(taskId, context);
+  }
+
+  async advanceScheduledTaskOccurrence(
+    input: ScheduledTaskAdvanceInput,
+    context: StoreContext,
+  ): Promise<boolean> {
+    if (!Number.isSafeInteger(input.scheduledFor) || !Number.isSafeInteger(input.nextRunAt) ||
+        input.scheduledFor < 0 || input.nextRunAt <= input.scheduledFor) {
+      throw new Error('Invalid recurring Task schedule advance');
+    }
+    const db = await this.getDb(context);
+    const podBase = this.ensurePodBaseUrlCache(context)?.replace(/\/$/, '');
+    if (!podBase) throw new Error('Authoritative Pod storage binding unavailable');
+    const { taskId, iri } = this.resolveOwnedTaskDocument(input.taskId, podBase, context);
+    return updateConditionalResource<boolean>({
+      iri,
+      resourceName: 'Task',
+      fetch: this.runDocumentFetch(context),
+      columns: Task.columns,
+      explicitColumnsOnly: true,
+      serialize: values => db.insert(Task).values({ id: taskId, ...values }).toSPARQL().query,
+      update: (quads, readInline) => {
+        const state = this.readTaskExecutionBindingState(quads, iri);
+        if (!state.exists || state.ambiguous || state.ambiguousDocument ||
+            state.metadataObjects !== 1 || !state.metadataOwned || state.updatedAt === undefined ||
+            state.status !== 'active' || state.triggerKind !== input.schedule ||
+            state.nextRunAt !== input.scheduledFor) return { result: false };
+        const raw = readInline('metadata', 'xpod');
+        if (!raw) return { result: false };
+        const current: unknown = JSON.parse(raw);
+        if (!current || typeof current !== 'object' || Array.isArray(current)) return { result: false };
+        const schedule = current as Record<string, unknown>;
+        if (input.schedule === 'interval' ? schedule.intervalSeconds !== input.intervalSeconds : schedule.cron !== input.cron) {
+          return { result: false };
+        }
+        return {
+          result: true,
+          values: { updatedAt: new Date(Math.max(nowTimestamp(), state.updatedAt + 1) * 1000) },
+          inline: {
+            column: 'metadata', key: 'xpod',
+            value: { ...schedule, lastRunAt: input.scheduledFor, nextRunAt: input.nextRunAt },
+          },
+        };
+      },
+    });
+  }
+
+  /** Use the same Task subject for binding, claiming and schedule updates. */
+  private resolveOwnedTaskDocument(taskRef: string, podBase: string, context: StoreContext): {
+    taskId: string;
+    iri: string;
+  } {
+    const relation = this.toResourceRelation(Task, taskRef, context) ?? taskRef;
+    const taskBase = `${podBase}/.data/task/`;
+    if (/^https?:\/\//.test(relation) && !relation.startsWith(taskBase)) {
+      throw new Error('Target Task must live under this Pod Task document base');
+    }
+    const taskId = buildTaskResourceId(/^https?:\/\//.test(relation) ? relation.slice(taskBase.length) : relation);
+    const iri = expandTaskResource(podBase, taskId);
+    if (!iri.startsWith(taskBase) || !iri.includes('#')) {
+      throw new Error('Task execution binding must target this Pod Task document');
+    }
+    return { taskId, iri };
+  }
+
+  /** Extract the committed facts from the exact document being mutated or proved. */
+  private readTaskExecutionBindingState(quads: Quad[], iri: string): TaskExecutionBindingState {
+    const columns = Task.columns as unknown as Record<string, { options: { predicate?: string } }>;
+    const predicate = (field: string): string => {
+      const value = columns[field]?.options.predicate;
+      if (!value) throw new Error(`Task column has no predicate: ${field}`);
+      return value;
+    };
+    let ambiguousDocument = false;
+    const single = (field: string, termType: 'Literal' | 'NamedNode'): string | undefined => {
+      const values = quads.filter(quad => quad.subject.termType === 'NamedNode'
+        && quad.subject.value === iri && quad.predicate.value === predicate(field));
+      if (values.length > 1 || values.some(quad => quad.object.termType !== termType)) {
+        // A repeated or mistyped row property is a document the decision cannot
+        // prove. Report it as a refusal instead of throwing out of the write.
+        ambiguousDocument = true;
+        return undefined;
+      }
+      return values[0]?.object.value;
+    };
+    const literal = (field: string) => single(field, 'Literal');
+    // `workspace` is an IRI reference in the shared Task model, never a literal.
+    const iriValue = (field: string) => single(field, 'NamedNode');
+    const exists = quads.some(quad => quad.subject.termType === 'NamedNode' && quad.subject.value === iri);
+    if (!exists) {
+      return {
+        exists: false, metadataObjects: 0, metadataOwned: false, ambiguous: false, ambiguousDocument: false,
+      };
+    }
+    const metadataLinks = quads.filter(quad => quad.subject.termType === 'NamedNode'
+      && quad.subject.value === iri && quad.predicate.value === predicate('metadata'));
+    const metadataChild = metadataLinks.length === 1 ? metadataLinks[0].object : undefined;
+    // drizzle-solid before 0.3.25 derived the child from the document only, so
+    // every Task in one file linked the same `#metadata-1` node. A node this
+    // Task does not own cannot be patched: it is shared state, not this row's.
+    const metadataOwned = metadataChild !== undefined && (metadataChild.termType === 'BlankNode'
+      || (metadataChild.termType === 'NamedNode' && metadataChild.value.startsWith(`${iri}/`)));
+    const decoded = metadataChild === undefined
+      ? { metadata: undefined, ambiguous: false }
+      : this.readInlineMetadataChild(quads, metadataChild);
+    const metadata = decoded.metadata;
+    const xpod = this.getXpodMetadata(metadata);
+    const authBinding = metadata?.authBinding === undefined
+      ? undefined
+      : parseTaskAuthBindingSnapshot(metadata.authBinding);
+    const device = metadata?.[TASK_EXECUTION_DEVICE_METADATA];
+    const timestamp = (value: string | undefined): number | undefined => {
+      if (value === undefined) return undefined;
+      const parsed = Date.parse(value) / 1000;
+      return Number.isFinite(parsed) ? Math.floor(parsed) : undefined;
+    };
+    const workspace = iriValue('workspace');
+    const status = literal('status');
+    const createdAt = timestamp(literal('createdAt'));
+    const updatedAt = timestamp(literal('updatedAt'));
+    return {
+      exists,
+      metadataObjects: metadataLinks.length,
+      metadataOwned,
+      ambiguousDocument,
+      ambiguous: decoded.ambiguous
+        || (metadataLinks.length === 1 && metadata === undefined)
+        || (metadata?.xpod !== undefined && xpod === undefined)
+        || (metadata?.authBinding !== undefined && authBinding === undefined)
+        || (device !== undefined && (typeof device !== 'string' || device.length === 0 || device !== device.trim()))
+        || Array.isArray(xpod?.runner) || Array.isArray(xpod?.triggerKind),
+      deviceId: typeof device === 'string' && device ? device : undefined,
+      authBinding,
+      workspace,
+      status,
+      runner: typeof xpod?.runner === 'string' ? xpod.runner : undefined,
+      triggerKind: typeof xpod?.triggerKind === 'string' ? xpod.triggerKind : undefined,
+      nextRunAt: typeof xpod?.nextRunAt === 'number' ? xpod.nextRunAt : undefined,
+      createdAt,
+      updatedAt,
+    };
+  }
+
+  /**
+   * Read the inline metadata child named by the Task's `metadata` relation.
+   *
+   * Only child properties are decoded; a child shared with another subject or a
+   * repeated property is refused by the caller because the decision would be
+   * ambiguous. Unknown properties are kept in the returned object but this path
+   * never writes them back.
+   */
+  private readInlineMetadataChild(
+    quads: Quad[],
+    child: Quad['object'],
+  ): { metadata: Record<string, unknown> | undefined; ambiguous: boolean } {
+    if (child.termType !== 'NamedNode' && child.termType !== 'BlankNode') {
+      return { metadata: undefined, ambiguous: true };
+    }
+    const entry = (quad: Quad): string => {
+      const value = quad.predicate.value;
+      const hash = value.lastIndexOf('#');
+      const slash = value.lastIndexOf('/');
+      return value.slice(Math.max(hash, slash) + 1);
+    };
+    const metadata: Record<string, unknown> = {};
+    let ambiguous = false;
+    for (const quad of quads) {
+      if (!quad.subject.equals(child)) continue;
+      if (quad.object.termType !== 'Literal') {
+        // A non-literal child property cannot be one of the JSON metadata
+        // values the Task schema writes; do not attribute it to this Task.
+        ambiguous = true;
+        continue;
+      }
+      const key = entry(quad);
+      let value: unknown = quad.object.value;
+      if (quad.object.datatype?.value.includes('#json')) {
+        try {
+          value = JSON.parse(quad.object.value) as unknown;
+        } catch {
+          ambiguous = true;
+          continue;
+        }
+      }
+      const existing = metadata[key];
+      if (existing === undefined) {
+        metadata[key] = value;
+      } else if (Array.isArray(existing)) {
+        existing.push(value);
+      } else {
+        metadata[key] = [existing, value];
+      }
+    }
+    return { metadata, ambiguous };
+  }
+
+  async listTasks(options: TaskListOptions, context: StoreContext, assignedIds?: readonly string[]): Promise<TaskRecordData[]> {
+    const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
+    const records: TaskRecord[] = assignedIds ? [] : await db.select().from(Task) as TaskRecord[];
+    if (assignedIds) {
+      // Collection reads can omit inline metadata. The local assignment index
+      // gives the managed scheduler exact subjects with complete trigger state.
+      for (const id of assignedIds) {
+        const record = await db.findById(Task, this.exactTaskId(id, context)) as TaskRecord | null;
+        if (record) records.push(record);
+      }
+    }
     const dueAt = options.dueAt ?? nowTimestamp();
     let tasks = records.map((record) => this.taskRecordToData(record, context));
 
@@ -2418,10 +4075,14 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     return Promise.all(tasks.slice(0, options.limit ?? tasks.length).map(task => this.hydrateTaskThread(task, context)));
   }
 
+  private exactTaskId(taskId: string, context: StoreContext): string {
+    return buildTaskResourceId(this.toResourceRelation(Task, taskId, context) ?? taskId);
+  }
+
   /** Thread owns its Task parent relation; do not put the shared link in adapter metadata. */
-  private async hydrateTaskThread(task: TaskRecordData, context: StoreContext): Promise<TaskRecordData> {
+  private async hydrateTaskThread(task: TaskRecordData, context: StoreContext, exactDb?: ReturnType<typeof drizzle>): Promise<TaskRecordData> {
     if (task.thread || !task.authBinding) return task;
-    const db = await this.getDb(context);
+    const db = exactDb ?? await this.getDb(context);
     const parent = this.resolveTaskParentResource(task.id, context);
     const threads = await db.select().from(Thread).where(eq(Thread.parent, parent)) as ThreadRecord[];
     const latest = threads.sort((left, right) =>
@@ -2487,6 +4148,604 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       return undefined;
     }
     return credential;
+  }
+
+  // =========================================================================
+  // Evidence & Report Operations (@undefineds.co/models)
+  // =========================================================================
+
+  /**
+   * Invalidate Comunica's in-process HTTP cache before reading resources with
+   * inline `object()` columns (`metadata`, `metricFacts`) to work around F-13
+   * (docs/issues/2026-12-02-drizzle-solid-findbyid-array-and-idp-sp.md).
+   */
+  private async invalidateInlineCache(db: any, url?: string): Promise<void> {
+    try {
+      const executor = db?.getDialect?.()?.getSPARQLExecutor?.();
+      if (typeof executor?.invalidateHttpCache === 'function') {
+        await executor.invalidateHttpCache(url);
+      }
+    } catch (error) {
+      this.logger.debug(`Failed to invalidate drizzle HTTP cache: ${error}`);
+    }
+  }
+
+  private resolvePodFetchForDatabase(context: StoreContext, db: any): typeof fetch | undefined {
+    const cachedFetch = this.getCachedFetch(context);
+    if (cachedFetch) {
+      return cachedFetch;
+    }
+    const dialectFetch = db?.getDialect?.()?.getFetch?.();
+    if (typeof dialectFetch === 'function') {
+      return dialectFetch;
+    }
+    const sessionFetch = db?.getSession?.()?.fetch ?? db?.session?.fetch;
+    if (typeof sessionFetch === 'function') {
+      return sessionFetch;
+    }
+    return undefined;
+  }
+
+  private toDateValue(value: Date | string | null | undefined): Date | undefined {
+    if (!value) {
+      return undefined;
+    }
+    const parsed = value instanceof Date ? value : new Date(value);
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+  }
+
+  private normalizeTaskRelationInput(value: string | null | undefined): string | undefined {
+    const trimmed = typeof value === 'string' ? value.trim() : '';
+    if (!trimmed) {
+      return undefined;
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+      return trimmed;
+    }
+    const stripped = trimmed.replace(/^\/+/, '').replace(/^\.data\//, '');
+    return stripped.startsWith('task/') ? stripped.slice('task/'.length) : stripped;
+  }
+
+  private normalizeDataRelationInput(value: string | null | undefined): string | undefined {
+    const trimmed = typeof value === 'string' ? value.trim() : '';
+    if (!trimmed) {
+      return undefined;
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+      return trimmed;
+    }
+    return trimmed.replace(/^\/+/, '').replace(/^\.data\//, '');
+  }
+
+  private resolveAboutUriInput(value: string, context: StoreContext): string {
+    const trimmed = value.trim();
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+      return trimmed;
+    }
+    if (trimmed.startsWith('index.ttl#')) {
+      return this.resolveTaskParentResource(trimmed, context);
+    }
+    return this.resolveDataResource(trimmed, context);
+  }
+
+  private resolveLinkedResourceIri(
+    db: any,
+    resource: { buildIriForDatabase(database: any, idOrRow: any): string },
+    value: string | undefined,
+    context: StoreContext,
+    isTask = false,
+  ): string | undefined {
+    if (!value) {
+      return undefined;
+    }
+    const normalized = isTask
+      ? this.normalizeTaskRelationInput(value)
+      : this.normalizeDataRelationInput(value);
+    if (!normalized) {
+      return undefined;
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(normalized)) {
+      return normalized;
+    }
+    if (typeof resource.buildIriForDatabase === 'function' && this.readPodUrlFromDatabase(db)) {
+      try {
+        return resource.buildIriForDatabase(db, normalized);
+      } catch {
+        // Fall through to context-derived Pod base URL.
+      }
+    }
+    return isTask
+      ? this.resolveTaskParentResource(normalized, context)
+      : this.resolveDataResource(normalized, context);
+  }
+
+  private sameLinkedResourceRef(
+    db: any,
+    resource: { buildIriForDatabase(database: any, idOrRow: any): string },
+    left: string | null | undefined,
+    right: string | null | undefined,
+    context: StoreContext,
+    isTask = false,
+  ): boolean {
+    if (!left || !right) {
+      return false;
+    }
+    const leftNorm = isTask ? this.normalizeTaskRelationInput(left) : this.normalizeDataRelationInput(left);
+    const rightNorm = isTask ? this.normalizeTaskRelationInput(right) : this.normalizeDataRelationInput(right);
+    if (!leftNorm || !rightNorm) {
+      return false;
+    }
+    if (leftNorm === rightNorm) {
+      return true;
+    }
+    const leftIri = this.resolveLinkedResourceIri(db, resource, leftNorm, context, isTask);
+    const rightIri = this.resolveLinkedResourceIri(db, resource, rightNorm, context, isTask);
+    return Boolean(leftIri && rightIri && leftIri === rightIri);
+  }
+
+  private resolveInsertResourceId(
+    resource: typeof evidenceResource | typeof reportResource,
+    inputId: string | undefined,
+    templateRow: Record<string, unknown>,
+    fallbackPrefix: string,
+  ): string {
+    const trimmed = inputId?.trim();
+    if (trimmed) {
+      if (/^https?:\/\//i.test(trimmed)) {
+        const parsed = parsePodResourceRef(resource as never, trimmed)?.resourceId;
+        if (parsed) {
+          return parsed;
+        }
+      }
+      if (isBaseRelativeResourceId(trimmed)) {
+        return trimmed;
+      }
+    }
+
+    const localKey = trimmed || generateId(fallbackPrefix);
+    const defaultValue = (resource.columns?.id?.options as { defaultValue?: unknown } | undefined)?.defaultValue;
+    if (typeof defaultValue === 'function') {
+      return String(defaultValue(localKey, templateRow));
+    }
+    if (typeof defaultValue === 'string') {
+      return renderDefaultIdTemplate(defaultValue, {
+        key: localKey,
+        row: templateRow,
+        resource: resource as never,
+      });
+    }
+    return localKey;
+  }
+
+  private async selectAllResourceRows<T>(db: any, resource: any): Promise<T[]> {
+    const query = db.select().from(resource);
+    const rows = typeof query?.execute === 'function' ? await query.execute() : await query;
+    return Array.isArray(rows) ? rows as T[] : [];
+  }
+
+  private formatSparqlIri(value: string): string {
+    if (!/^[a-z][a-z0-9+.-]*:/iu.test(value) || /[\u0000-\u0020\u007f<>"{}|^`\\]/u.test(value)) {
+      throw new Error(`Invalid IRI for report evidence link: ${value}`);
+    }
+    return `<${value}>`;
+  }
+
+  /**
+   * Resolve and validate `reportResource.evidence[]` IRIs before any Pod write
+   * so invalid IRIs fail fast without leaving partial records behind.
+   */
+  private resolveAndValidateEvidenceIris(
+    db: any,
+    context: StoreContext,
+    evidenceRefs: string[],
+  ): string[] {
+    const unique = new Set<string>();
+    for (const ref of evidenceRefs) {
+      if (typeof ref !== 'string' || ref.length === 0 || /[\u0000-\u0020\u007f<>"{}|^`\\]/u.test(ref)) {
+        throw new Error(`Invalid IRI for report evidence link: ${String(ref)}`);
+      }
+      const iri = this.resolveLinkedResourceIri(db, evidenceResource, ref, context) ?? ref;
+      this.formatSparqlIri(iri);
+      unique.add(iri);
+    }
+    return [...unique];
+  }
+
+  /**
+   * Persist `reportResource.evidence[]` as RDF NamedNode triples via a minimal
+   * `application/sparql-update` PATCH.
+   *
+   * Workaround for F-09 (`@undefineds.co/drizzle-solid@0.3.25` collapses URI
+   * `.array()` columns into a single escaped string literal in `insert()` and
+   * `updateById()`, see docs/issues/2026-12-02-drizzle-solid-findbyid-array-and-idp-sp.md).
+   */
+  private async persistReportEvidenceLinks(
+    db: any,
+    podFetch: typeof fetch,
+    context: StoreContext,
+    reportId: string,
+    validatedEvidenceIris: string[],
+  ): Promise<void> {
+    const predicate = reportResource.columns.evidence.options.predicate;
+    if (!predicate) {
+      throw new Error('reportResource.evidence predicate is missing');
+    }
+    const subject = this.resolveLinkedResourceIri(db, reportResource, reportId, context);
+    if (!subject) {
+      throw new Error(`Cannot resolve report subject IRI for id: ${reportId}`);
+    }
+
+    const relation = `${this.formatSparqlIri(subject)} ${this.formatSparqlIri(predicate)}`;
+    const insertTriples = validatedEvidenceIris.map((iri) => `${relation} ${this.formatSparqlIri(iri)} .`).join('\n');
+    const operations = [
+      `DELETE WHERE { ${relation} ?previous . }`,
+      ...(insertTriples ? [`INSERT DATA { ${insertTriples} }`] : []),
+    ];
+
+    const documentUrl = subject.split('#', 1)[0]!;
+    const response = await podFetch(documentUrl, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/sparql-update' },
+      body: operations.join(';\n'),
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      throw new Error(`Failed to persist report evidence links: ${response.status} ${response.statusText} - ${text}`);
+    }
+
+    await this.invalidateInlineCache(db, documentUrl);
+  }
+
+  private parseInlineObject(value: JsonObjectSource): Record<string, unknown> | undefined {
+    const parsed = this.parseJsonObject(value);
+    if (!parsed) {
+      return undefined;
+    }
+    const stripSyntheticNodeKeys = (input: Record<string, unknown>): Record<string, unknown> => {
+      const nodeIri = typeof input['@id'] === 'string' ? input['@id'] : undefined;
+      const result: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(input)) {
+        if (key === '@id') {
+          continue;
+        }
+        if (key === 'id' && nodeIri && typeof entry === 'string' && nodeIri.endsWith(entry)) {
+          continue;
+        }
+        if (entry && typeof entry === 'object' && !Array.isArray(entry) && !(entry instanceof Date)) {
+          result[key] = stripSyntheticNodeKeys(entry as Record<string, unknown>);
+        } else {
+          result[key] = entry;
+        }
+      }
+      return result;
+    };
+    const cleaned = stripSyntheticNodeKeys(parsed);
+    return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+  }
+
+  private evidenceRecordToData(record: Record<string, any>, context: StoreContext): EvidenceRecordData {
+    const rawId = typeof record.id === 'string' && record.id
+      ? record.id
+      : (typeof record['@id'] === 'string' ? record['@id'] : '');
+    const id = this.toResourceRelation(evidenceResource, rawId, context) ?? rawId;
+    return {
+      id,
+      evidenceKind: String(record.evidenceKind ?? ''),
+      about: String(record.about ?? ''),
+      issue: this.toResourceRelation(issueResource, record.issue, context),
+      task: this.toResourceRelation(Task, record.task, context),
+      delivery: this.toResourceRelation(deliveryResource, record.delivery, context),
+      run: this.toResourceRelation(Run, record.run, context),
+      thread: this.toResourceRelation(Thread, record.thread, context),
+      summary: typeof record.summary === 'string' ? record.summary : undefined,
+      source: typeof record.source === 'string' ? record.source : undefined,
+      actor: typeof record.actor === 'string' ? record.actor : undefined,
+      outcome: typeof record.outcome === 'string' ? record.outcome : undefined,
+      metadata: this.parseInlineObject(record.metadata),
+      createdAt: this.toDateValue(record.createdAt) ?? new Date(),
+    };
+  }
+
+  private reportRecordToData(record: Record<string, any>, context: StoreContext): ReportRecordData {
+    const rawId = typeof record.id === 'string' && record.id
+      ? record.id
+      : (typeof record['@id'] === 'string' ? record['@id'] : '');
+    const id = this.toResourceRelation(reportResource, rawId, context) ?? rawId;
+    const rawEvidence = Array.isArray(record.evidence)
+      ? record.evidence
+      : (typeof record.evidence === 'string' && record.evidence.trim() ? [record.evidence] : []);
+    const evidence = [...new Set(
+      rawEvidence
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => this.toResourceRelation(evidenceResource, item, context) ?? item),
+    )];
+
+    return {
+      id,
+      reportKind: String(record.reportKind ?? ''),
+      status: String(record.status ?? ReportStatus.DRAFT),
+      outcome: typeof record.outcome === 'string' ? record.outcome : undefined,
+      about: String(record.about ?? ''),
+      issue: this.toResourceRelation(issueResource, record.issue, context),
+      task: this.toResourceRelation(Task, record.task, context),
+      delivery: this.toResourceRelation(deliveryResource, record.delivery, context),
+      run: this.toResourceRelation(Run, record.run, context),
+      thread: this.toResourceRelation(Thread, record.thread, context),
+      evidence,
+      summary: String(record.summary ?? ''),
+      reviewer: typeof record.reviewer === 'string' ? record.reviewer : undefined,
+      actor: typeof record.actor === 'string' ? record.actor : undefined,
+      source: typeof record.source === 'string' ? record.source : undefined,
+      metricFacts: this.parseInlineObject(record.metricFacts),
+      metadata: this.parseInlineObject(record.metadata),
+      createdAt: this.toDateValue(record.createdAt) ?? new Date(),
+      publishedAt: this.toDateValue(record.publishedAt),
+      updatedAt: this.toDateValue(record.updatedAt) ?? this.toDateValue(record.createdAt) ?? new Date(),
+    };
+  }
+
+  async saveEvidence(context: StoreContext, input: EvidenceInput): Promise<EvidenceRecordData> {
+    const db = await this.getDb(context);
+    const createdAt = this.toDateValue(input.createdAt) ?? new Date();
+    const task = this.normalizeTaskRelationInput(input.task);
+    const run = this.normalizeDataRelationInput(input.run);
+    const thread = this.normalizeDataRelationInput(input.thread);
+    const delivery = this.normalizeDataRelationInput(input.delivery);
+    const issue = this.normalizeDataRelationInput(input.issue);
+    const about = this.resolveAboutUriInput(input.about, context);
+
+    const templateRow = {
+      about,
+      task: this.resolveLinkedResourceIri(db, Task, task, context, true),
+      run: this.resolveLinkedResourceIri(db, Run, run, context),
+      thread: this.resolveLinkedResourceIri(db, Thread, thread, context),
+      delivery: this.resolveLinkedResourceIri(db, deliveryResource, delivery, context),
+      issue: this.resolveLinkedResourceIri(db, issueResource, issue, context),
+      createdAt,
+    };
+    const id = this.resolveInsertResourceId(evidenceResource, input.id, templateRow, 'ev');
+
+    const values: Record<string, unknown> = {
+      id,
+      evidenceKind: input.evidenceKind,
+      about,
+      ...(issue !== undefined ? { issue } : {}),
+      ...(task !== undefined ? { task } : {}),
+      ...(delivery !== undefined ? { delivery } : {}),
+      ...(run !== undefined ? { run } : {}),
+      ...(thread !== undefined ? { thread } : {}),
+      ...(input.summary !== undefined ? { summary: input.summary } : {}),
+      ...(input.source !== undefined ? { source: input.source } : {}),
+      ...(input.actor !== undefined ? { actor: input.actor } : {}),
+      ...(input.outcome !== undefined ? { outcome: input.outcome } : {}),
+      ...(input.metadata !== undefined ? { metadata: this.jsonObjectOrNull(input.metadata ?? undefined) } : {}),
+      createdAt,
+    };
+
+    const insertQuery = db.insert(evidenceResource).values(values);
+    if (typeof insertQuery?.execute === 'function') {
+      await insertQuery.execute();
+    } else {
+      await insertQuery;
+    }
+
+    await this.invalidateInlineCache(db);
+    return this.evidenceRecordToData(values, context);
+  }
+
+  async listEvidence(context: StoreContext, filter?: EvidenceListFilter): Promise<EvidenceRecordData[]> {
+    const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
+    const records = await this.selectAllResourceRows<Record<string, any>>(db, evidenceResource);
+
+    const matched = records.filter((record) => {
+      if (filter?.taskId && !this.sameLinkedResourceRef(db, Task, record.task, filter.taskId, context, true)) {
+        return false;
+      }
+      if (filter?.runId && !this.sameLinkedResourceRef(db, Run, record.run, filter.runId, context)) {
+        return false;
+      }
+      if (filter?.threadId && !this.sameLinkedResourceRef(db, Thread, record.thread, filter.threadId, context)) {
+        return false;
+      }
+      return true;
+    });
+
+    return matched
+      .map((record) => this.evidenceRecordToData(record, context))
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));
+  }
+
+  async getEvidence(context: StoreContext, id: string): Promise<EvidenceRecordData | null> {
+    const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
+    const records = await this.selectAllResourceRows<Record<string, any>>(db, evidenceResource);
+    const found = records.find((record) => {
+      const recordId = typeof record.id === 'string' && record.id
+        ? record.id
+        : (typeof record['@id'] === 'string' ? record['@id'] : undefined);
+      return this.sameLinkedResourceRef(db, evidenceResource, recordId, id, context);
+    });
+    return found ? this.evidenceRecordToData(found, context) : null;
+  }
+
+  async saveReport(context: StoreContext, input: ReportInput): Promise<ReportRecordData> {
+    const db = await this.getDb(context);
+    const createdAt = this.toDateValue(input.createdAt) ?? new Date();
+    const updatedAt = this.toDateValue(input.updatedAt) ?? createdAt;
+    const publishedAt = this.toDateValue(input.publishedAt);
+    const task = this.normalizeTaskRelationInput(input.task);
+    const run = this.normalizeDataRelationInput(input.run);
+    const thread = this.normalizeDataRelationInput(input.thread);
+    const delivery = this.normalizeDataRelationInput(input.delivery);
+    const issue = this.normalizeDataRelationInput(input.issue);
+    const about = this.resolveAboutUriInput(input.about, context);
+    const evidenceRefs = Array.isArray(input.evidence) ? input.evidence : [];
+    const validatedEvidenceIris = this.resolveAndValidateEvidenceIris(db, context, evidenceRefs);
+
+    const templateRow = {
+      about,
+      task: this.resolveLinkedResourceIri(db, Task, task, context, true),
+      run: this.resolveLinkedResourceIri(db, Run, run, context),
+      thread: this.resolveLinkedResourceIri(db, Thread, thread, context),
+      delivery: this.resolveLinkedResourceIri(db, deliveryResource, delivery, context),
+      issue: this.resolveLinkedResourceIri(db, issueResource, issue, context),
+      createdAt,
+    };
+    const id = this.resolveInsertResourceId(reportResource, input.id, templateRow, 'report');
+
+    const podFetch = this.resolvePodFetchForDatabase(context, db);
+    const values: Record<string, unknown> = {
+      id,
+      reportKind: input.reportKind,
+      status: input.status ?? ReportStatus.DRAFT,
+      ...(input.outcome !== undefined ? { outcome: input.outcome } : {}),
+      about,
+      ...(issue !== undefined ? { issue } : {}),
+      ...(task !== undefined ? { task } : {}),
+      ...(delivery !== undefined ? { delivery } : {}),
+      ...(run !== undefined ? { run } : {}),
+      ...(thread !== undefined ? { thread } : {}),
+      summary: input.summary,
+      ...(input.reviewer !== undefined ? { reviewer: input.reviewer } : {}),
+      ...(input.actor !== undefined ? { actor: input.actor } : {}),
+      ...(input.source !== undefined ? { source: input.source } : {}),
+      ...(input.metricFacts !== undefined ? { metricFacts: this.jsonObjectOrNull(input.metricFacts ?? undefined) } : {}),
+      ...(input.metadata !== undefined ? { metadata: this.jsonObjectOrNull(input.metadata ?? undefined) } : {}),
+      createdAt,
+      ...(publishedAt !== undefined ? { publishedAt } : {}),
+      updatedAt,
+    };
+
+    if (!podFetch && validatedEvidenceIris.length > 0) {
+      values.evidence = validatedEvidenceIris;
+    }
+
+    const insertQuery = db.insert(reportResource).values(values);
+    if (typeof insertQuery?.execute === 'function') {
+      await insertQuery.execute();
+    } else {
+      await insertQuery;
+    }
+
+    if (podFetch && validatedEvidenceIris.length > 0) {
+      await this.persistReportEvidenceLinks(db, podFetch, context, id, validatedEvidenceIris);
+    } else {
+      await this.invalidateInlineCache(db);
+    }
+
+    return this.reportRecordToData({
+      ...values,
+      evidence: validatedEvidenceIris,
+    }, context);
+  }
+
+  async listReports(context: StoreContext, filter?: ReportListFilter): Promise<ReportRecordData[]> {
+    const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
+    // Use `select().from(reportResource)` without `.limit()` to avoid F-01
+    // truncation of `reportResource.evidence[]`.
+    const records = await this.selectAllResourceRows<Record<string, any>>(db, reportResource);
+
+    const matched = records.filter((record) => {
+      if (filter?.taskId && !this.sameLinkedResourceRef(db, Task, record.task, filter.taskId, context, true)) {
+        return false;
+      }
+      if (filter?.runId && !this.sameLinkedResourceRef(db, Run, record.run, filter.runId, context)) {
+        return false;
+      }
+      if (filter?.threadId && !this.sameLinkedResourceRef(db, Thread, record.thread, filter.threadId, context)) {
+        return false;
+      }
+      return true;
+    });
+
+    return matched
+      .map((record) => this.reportRecordToData(record, context))
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));
+  }
+
+  async getReport(context: StoreContext, id: string): Promise<ReportRecordData | null> {
+    const db = await this.getDb(context);
+    await this.invalidateInlineCache(db);
+    // Avoid `db.findById(reportResource, id)` / `.limit(1)` which silently
+    // truncates `reportResource.evidence[]` to 1 element under F-01.
+    const records = await this.selectAllResourceRows<Record<string, any>>(db, reportResource);
+    const found = records.find((record) => {
+      const recordId = typeof record.id === 'string' && record.id
+        ? record.id
+        : (typeof record['@id'] === 'string' ? record['@id'] : undefined);
+      return this.sameLinkedResourceRef(db, reportResource, recordId, id, context);
+    });
+    return found ? this.reportRecordToData(found, context) : null;
+  }
+
+  async updateReport(context: StoreContext, id: string, patch: ReportPatch): Promise<ReportRecordData | null> {
+    const existing = await this.getReport(context, id);
+    if (!existing) {
+      return null;
+    }
+
+    const db = await this.getDb(context);
+    const podFetch = this.resolvePodFetchForDatabase(context, db);
+    const updatedAt = this.toDateValue(patch.updatedAt) ?? new Date();
+
+    const updateValues: Record<string, unknown> = { updatedAt };
+    if (patch.reportKind !== undefined) updateValues.reportKind = patch.reportKind;
+    if (patch.status !== undefined) updateValues.status = patch.status;
+    if (patch.outcome !== undefined) updateValues.outcome = patch.outcome;
+    if (patch.about !== undefined) updateValues.about = this.resolveAboutUriInput(patch.about, context);
+    if (patch.issue !== undefined) updateValues.issue = patch.issue === null ? null : this.normalizeDataRelationInput(patch.issue);
+    if (patch.task !== undefined) updateValues.task = patch.task === null ? null : this.normalizeTaskRelationInput(patch.task);
+    if (patch.delivery !== undefined) updateValues.delivery = patch.delivery === null ? null : this.normalizeDataRelationInput(patch.delivery);
+    if (patch.run !== undefined) updateValues.run = patch.run === null ? null : this.normalizeDataRelationInput(patch.run);
+    if (patch.thread !== undefined) updateValues.thread = patch.thread === null ? null : this.normalizeDataRelationInput(patch.thread);
+    if (patch.summary !== undefined) updateValues.summary = patch.summary;
+    if (patch.reviewer !== undefined) updateValues.reviewer = patch.reviewer;
+    if (patch.actor !== undefined) updateValues.actor = patch.actor;
+    if (patch.source !== undefined) updateValues.source = patch.source;
+    if (patch.metricFacts !== undefined) updateValues.metricFacts = this.jsonObjectOrNull(patch.metricFacts ?? undefined);
+    if (patch.metadata !== undefined) updateValues.metadata = this.jsonObjectOrNull(patch.metadata ?? undefined);
+    if (patch.publishedAt !== undefined) updateValues.publishedAt = patch.publishedAt === null ? null : this.toDateValue(patch.publishedAt);
+
+    const hasEvidenceUpdate = patch.evidence !== undefined;
+    const validatedEvidenceIris = hasEvidenceUpdate
+      ? this.resolveAndValidateEvidenceIris(db, context, patch.evidence ?? [])
+      : undefined;
+    if (!podFetch && hasEvidenceUpdate) {
+      updateValues.evidence = validatedEvidenceIris;
+    }
+
+    await db.updateById(reportResource, existing.id, updateValues);
+
+    if (podFetch && hasEvidenceUpdate) {
+      await this.persistReportEvidenceLinks(db, podFetch, context, existing.id, validatedEvidenceIris ?? []);
+    } else {
+      await this.invalidateInlineCache(db);
+    }
+
+    const refreshed = await this.getReport(context, existing.id);
+    return refreshed ?? {
+      ...existing,
+      ...(patch.reportKind !== undefined ? { reportKind: patch.reportKind } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.outcome !== undefined ? { outcome: patch.outcome ?? undefined } : {}),
+      ...(patch.about !== undefined ? { about: this.resolveAboutUriInput(patch.about, context) } : {}),
+      ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
+      ...(patch.reviewer !== undefined ? { reviewer: patch.reviewer ?? undefined } : {}),
+      ...(patch.actor !== undefined ? { actor: patch.actor ?? undefined } : {}),
+      ...(patch.source !== undefined ? { source: patch.source ?? undefined } : {}),
+      ...(patch.metricFacts !== undefined ? { metricFacts: patch.metricFacts ?? undefined } : {}),
+      ...(patch.metadata !== undefined ? { metadata: patch.metadata ?? undefined } : {}),
+      ...(patch.publishedAt !== undefined ? { publishedAt: this.toDateValue(patch.publishedAt) } : {}),
+      ...(hasEvidenceUpdate
+        ? {
+          evidence: (validatedEvidenceIris ?? [])
+            .map((iri) => this.toResourceRelation(evidenceResource, iri, context) ?? iri),
+        }
+        : {}),
+      updatedAt,
+    };
   }
 
   // =========================================================================
@@ -2862,6 +5121,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         defaultModel: this.extractModelId(cred.defaultModel),
         apiKey,
         credentialId: cred.id!,
+        credentialIri: cred.credentialIri || undefined,
       };
     }
 
@@ -2917,15 +5177,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     }
   }
 
-  async getAiConfig(context: StoreContext): Promise<{
-    providerId: string;
-    baseUrl: string;
-    proxyUrl?: string;
-    defaultModel?: string;
-    embeddingModel?: string;
-    apiKey: string;
-    credentialId: string;
-  } | undefined> {
+  async getAiConfig(context: StoreContext): Promise<AiConfigSelection | undefined> {
     const db = await this.getDb(context);
     this.ensurePodBaseUrlCache(context, db);
 
@@ -2963,7 +5215,8 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         const baseUrl = provider.baseUrl || defaultBaseUrlForProvider(providerId);
         if (!baseUrl) continue;
 
-        const secret = await this.resolveCredentialSecret({ ...cred, credentialIri: cred.id }, context, providerId);
+        const credentialIri = resolvePodResourceIriForDatabase(db, Credential, cred.id);
+        const secret = await this.resolveCredentialSecret({ ...cred, credentialIri }, context, providerId);
         const apiKey = providerTokenFromSecret(secret);
         if (!apiKey) continue;
 
@@ -2983,6 +5236,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
           embeddingModel,
           apiKey,
           credentialId: cred.id!,
+          credentialIri: credentialIri ?? undefined,
         };
       }
 
@@ -3141,4 +5395,19 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     }
   }
 
+}
+
+/**
+ * Read the Run's linked Thread relation without assuming the stored term is a
+ * literal (drizzle-solid serializes linked Thread relations as IRIs).
+ */
+function runThreadIri(
+  quads: Parameters<typeof resourceLiteral>[0], iri: string, predicate: string,
+): string | undefined {
+  const values = quads.filter(quad => quad.subject.termType === 'NamedNode' && quad.subject.value === iri
+    && quad.predicate.value === predicate);
+  if (values.length > 1 || values.some(quad => quad.object.termType !== 'NamedNode')) {
+    throw new Error('Ambiguous Run Thread relation');
+  }
+  return values[0]?.object.value;
 }

@@ -37,7 +37,17 @@ export class DrizzlePodAiConfigStore implements AiConfigPolicyStore {
   }
 
   public async read(input: { webId: string; podUrl: string; auth?: SolidAuthContext }): Promise<AiConfigPolicy> {
-    const { db } = await this.open(input);
+    return this.readPolicy(input, false);
+  }
+
+  public async readForTask(input: { webId: string; podUrl: string }): Promise<AiConfigPolicy> {
+    return this.readPolicy(input, true);
+  }
+
+  private async readPolicy(
+    input: { webId: string; podUrl: string; auth?: SolidAuthContext }, taskGrant: boolean,
+  ): Promise<AiConfigPolicy> {
+    const { db } = await this.open(input, taskGrant);
     const id = aiConfigResourceId();
     const [sharedRow, productRow] = await Promise.all([
       db.findById<AiConfigRow>(aiConfigResource, id),
@@ -67,10 +77,13 @@ export class DrizzlePodAiConfigStore implements AiConfigPolicyStore {
     return mergedPolicy;
   }
 
-  private async open(input: { webId: string; podUrl: string; auth?: SolidAuthContext }): Promise<{ db: AiConfigDb }> {
+  private async open(
+    input: { webId: string; podUrl: string; auth?: SolidAuthContext }, taskGrant = false,
+  ): Promise<{ db: AiConfigDb }> {
     const trustedFetch = await this.options.podAccess?.getPodFetch(input.webId, {
       ...(input.auth ? { auth: input.auth } : {}),
       podBaseUrl: input.podUrl,
+      ...(taskGrant ? { taskCredential: { ownerGrant: true } } : {}),
     });
     if (!trustedFetch) throw new Error('service_access_missing');
     const db = await this.dbFactory({ ...input, fetch: trustedFetch });

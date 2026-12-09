@@ -11,7 +11,9 @@ import {
   type AiConnectionsController,
 } from './controller'
 import { useCredentialRows, type CredentialRow } from './collections'
+import { customConnectionGroupFor, groupCustomConnections } from './custom-provider-groups'
 import { AiConnectionsPanel } from './AiConnectionsPanel'
+import { AiNativeExecutionSection } from './AiNativeExecutionSection'
 import { useEffect } from 'react'
 
 /**
@@ -57,11 +59,21 @@ function AiConnectionsMainBody({
   const providerLoadError = useProviderLoadError(controller)
   const liveRevision = useLiveRevision(controller)
   const provider = PROVIDERS.find((item) => item.id === selectedProvider)
+  const customCredentials = providerProducts.custom?.credentials ?? []
   const selectedCredential = selectedProvider === 'custom'
-    ? providerProducts.custom?.credentials.find((credential) => credential.id === selectedCredentialId)
+    ? customCredentials.find((credential) => credential.id === selectedCredentialId)
     : undefined
+  const selectedGroup = selectedProvider === 'custom' && selectedCredentialId
+    ? customConnectionGroupFor(groupCustomConnections(customCredentials), selectedCredentialId)
+    : undefined
+  const groupCredentialIds = selectedGroup?.credentialIds
+  const groupCredentials = selectedGroup?.credentials
   const pinnedLabel = AI_CONNECTIONS_PINNED_SECTIONS.find((item) => item.id === selectedSection)?.title
-  const providerName = selectedCredential?.label ?? providerProducts[selectedProvider]?.name ?? provider?.name ?? selectedProvider
+  const providerName = selectedGroup?.name
+    ?? selectedCredential?.label
+    ?? providerProducts[selectedProvider]?.name
+    ?? provider?.name
+    ?? selectedProvider
   const regionLabel = pinnedLabel ?? `${providerName} 详情`
   const scopedProducts = selectedProvider === 'custom' && selectedCredentialId && providerProducts.custom
     ? {
@@ -69,9 +81,13 @@ function AiConnectionsMainBody({
         custom: {
           ...providerProducts.custom,
           name: providerName,
-          offerings: scopedCustomOfferings(providerProducts.custom, selectedCredential),
-          credentials: providerProducts.custom.credentials.filter((credential) => credential.id === selectedCredentialId),
-          selectedModels: providerProducts.custom.selectedModels.filter((model) => model.credentialId === selectedCredentialId),
+          offerings: scopedCustomOfferings(providerProducts.custom, groupCredentials ?? []),
+          credentials: groupCredentials ?? providerProducts.custom.credentials.filter((credential) => credential.id === selectedCredentialId),
+          selectedModels: providerProducts.custom.selectedModels.filter((model) => (
+            groupCredentialIds
+              ? model.credentialId !== undefined && groupCredentialIds.includes(model.credentialId)
+              : model.credentialId === selectedCredentialId
+          )),
         },
       }
     : providerProducts
@@ -106,6 +122,8 @@ function AiConnectionsMainBody({
         selectedSection={selectedSection}
         selectedProvider={selectedProvider}
         selectedCredentialId={selectedCredentialId}
+        selectedCredentialIds={groupCredentialIds}
+        selectedGroupName={selectedGroup?.name}
         openExternal={controller.openExternal}
         providerSummaries={providerSummaries}
         providerProducts={scopedProducts}
@@ -115,26 +133,35 @@ function AiConnectionsMainBody({
         liveRevision={liveRevision}
         liveCredentialRows={liveCredentialRows}
       />
+      {/* CLI status shares the client setup page and uses the active Pod's host capability. */}
+      {selectedSection === 'keys' && controller.aiNativeExecution ? (
+        <AiNativeExecutionSection capability={controller.aiNativeExecution} />
+      ) : null}
     </section>
   )
 }
 
 function scopedCustomOfferings(
   product: NonNullable<ReturnType<typeof useProviderProducts>['custom']>,
-  credential: NonNullable<ReturnType<typeof useProviderProducts>['custom']>['credentials'][number] | undefined,
+  credentials: NonNullable<ReturnType<typeof useProviderProducts>['custom']>['credentials'],
 ) {
+  const credential = credentials[0]
   if (!credential) return product.offerings
   const compatibility = credential.compatibility ?? (credential.offeringId === 'anthropic-compatible' ? 'anthropic' : 'openai')
   const base = product.offerings.find((offering) => offering.id === credential.offeringId)
     ?? product.offerings[0]
   if (!base) return []
+  const endpoints = credentials
+    .filter((member) => member.baseUrl)
+    .map((member) => ({
+      protocol: (member.compatibility ?? (member.offeringId === 'anthropic-compatible' ? 'anthropic' : 'openai')) === 'anthropic' ? 'anthropic' : 'chatCompletions',
+      baseUrl: member.baseUrl!,
+    }))
   return [{
     ...base,
     id: credential.offeringId,
     label: compatibility === 'auto' ? '自动探测' : compatibility === 'anthropic' ? 'Anthropic 兼容' : 'OpenAI 兼容',
-    endpoints: credential.baseUrl
-      ? [{ protocol: compatibility === 'anthropic' ? 'anthropic' : 'chatCompletions', baseUrl: credential.baseUrl }]
-      : base.endpoints,
+    endpoints: endpoints.length > 0 ? endpoints : base.endpoints,
     modelDiscovery: compatibility === 'anthropic'
       ? { strategy: 'anthropic', path: '/models', endpointProtocol: 'anthropic' }
       : compatibility === 'auto'

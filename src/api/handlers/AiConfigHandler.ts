@@ -79,11 +79,13 @@ export interface AiConfigRebuildJob {
   completedAt?: string;
   progress?: number;
   error?: string;
+  retryAt?: string;
 }
 export interface AiConfigLifecycleSnapshot {
   configurationVersion?: string;
   pending: number;
   recent: AiConfigRebuildJob[];
+  automaticPending?: Array<{ reason: string; count: number }>;
 }
 export interface AiConfigOwner {
   webId: string;

@@ -140,7 +140,7 @@ jobs:
             --required-check native-public16 \
             --required-check native-private17 \
             --required-check native-namespace-pull \
-            --required-check qlever-local \
+            --required-check local-embedded-rdf3x \
             --required-check package-consumers \
             --required-check legacy-root-compat \
             --required-check runtime-mode-matrix > "$RUNNER_TEMP/acceptance-validation.json"
@@ -218,9 +218,7 @@ jobs:
       XPOD_PUBLISH_TAG: stable-staging
       XPOD_ACCEPTED_SHA: ${{ github.sha }}
       RELEASE_VERSION: ${{ needs.promotion_guard.outputs.version }}
-      CANDIDATE_RUN_ID: ${{ needs.promotion_guard.outputs.candidate_run_id }}
       GH_TOKEN: ${{ github.token }}
-      XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT: ${{ github.workspace }}/.test-data/qlever-runtime/qlever-local-runtime-darwin-arm64.tar.gz
     steps:
       - uses: actions/checkout@v4
         with:
@@ -235,22 +233,13 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           registry-url: 'https://registry.npmjs.org'
 
       - name: Check out accepted commit
         run: git checkout --detach "$XPOD_ACCEPTED_SHA"
 
       - run: bun install --frozen-lockfile
-
-      - name: Download the accepted native runtime without rebuilding
-        run: |
-          set -euo pipefail
-          mkdir -p "$(dirname "$XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT")"
-          gh run download "$CANDIDATE_RUN_ID" \
-            -n "qlever-local-runtime-darwin-arm64-${XPOD_ACCEPTED_SHA}" \
-            -D "$(dirname "$XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT")"
-          test -s "$XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT"
 
       - name: Validate package version
         run: |
@@ -422,7 +411,7 @@ jobs:
     steps:
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
       - name: Guard and promote npm latest only after consumer verification
         run: |

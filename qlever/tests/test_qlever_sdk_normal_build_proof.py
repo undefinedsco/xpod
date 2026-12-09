@@ -18,7 +18,7 @@ FILES = [
     '.github/workflows/publish-qlever-runtime-sdk.yml',
     '.dockerignore',
     'scripts/lib/module-artifact-limits.json',
-    'scripts/lib/independent-admission/normal-sdk-gates.json',
+    'qlever/normal-sdk-gates.json',
     'scripts/agentfs-native-ci/supervise.py',
     'docker/qlever-runtime-sdk/Dockerfile.normal',
     'docker/qlever-runtime-sdk/Dockerfile.normal.incremental',
@@ -119,7 +119,7 @@ class NormalBuildProof(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='inputs-', dir=ROOT / '.test-data/sdk-normal-build-proof') as directory:
             root, commit = self.repo(directory)
             baseline = self.body(root, commit)['inputHash']
-            for name in ['.dockerignore', 'scripts/lib/module-artifact-limits.json', 'scripts/lib/independent-admission/normal-sdk-gates.json', 'scripts/agentfs-native-ci/supervise.py',
+            for name in ['.dockerignore', 'scripts/lib/module-artifact-limits.json', 'qlever/normal-sdk-gates.json', 'scripts/agentfs-native-ci/supervise.py',
                          'docker/qlever-local-runtime/Dockerfile', 'docker/qlever-runtime-sdk/Dockerfile.normal',
                          'qlever/qlever.lock.json', 'qlever/scripts/build-qlever-runtime-sdk.sh','qlever/scripts/validate-prior-sdk.py']:
                 path = root / name

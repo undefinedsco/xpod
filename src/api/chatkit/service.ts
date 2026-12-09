@@ -5,6 +5,7 @@
  * Based on https://github.com/openai/chatkit-python/blob/main/chatkit/server.py
  */
 
+import { createHash } from 'node:crypto';
 import { getLoggerFor } from 'global-logger-factory';
 import type { ChatKitStore, StoreContext } from './store';
 import type {
@@ -45,7 +46,20 @@ import {
   extractUserMessageText,
 } from './types';
 import { RunStateCenter, type RunStateEvent } from '../runs/RunStateCenter';
+import {
+  mergeAgentProfileIntoRuntimeConfig,
+  resolvePodAgentProfileForRun,
+  type PodAgentProfileResolver,
+} from '../runs/AgentProfileResolver';
 import type { RunContextRetriever, RunExecutionBackend } from '../runs/RunExecutionBackend';
+import {
+  isRunnerType,
+  type AcpRunnerType,
+  type AgentRole,
+  type AgentRuntimeConfig,
+  type RunnerProtocol,
+  type RunnerType,
+} from '../runs/AgentRuntimeTypes';
 import { isWorkspaceRef } from '../workspace/types';
 import type { WorkspaceRef } from '../workspace/types';
 import {
@@ -54,6 +68,7 @@ import {
   withReconcilerCoordinationMetadata,
 } from '../reconciler';
 import type { AiConnectionsInvocationKeyIssuer } from '../ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
+import type { LocalChatKitHistory, LocalChatKitStart, LocalChatKitTurn } from './LocalPiThreadHistory';
 
 /**
  * AI Provider interface for direct text generation in tests/dev harnesses.
@@ -82,6 +97,9 @@ export interface AiProvider {
  */
 export interface ChatKitServiceOptions<TContext = StoreContext> {
   store: ChatKitStore<TContext>;
+  localHistory?: LocalChatKitHistory<TContext>;
+  localStart?: LocalChatKitStart<TContext>;
+  localTurn?: LocalChatKitTurn<TContext>;
   aiProvider?: AiProvider;
   systemPrompt?: string;
   /**
@@ -89,11 +107,24 @@ export interface ChatKitServiceOptions<TContext = StoreContext> {
    * When enabled, thread.metadata.runtime controls the runner/worktree.
    */
   enableAgentRuntime?: boolean;
+  /**
+   * ACP executors this ChatKit host can start for a new Agent Thread.
+   *
+   * This is a program-owned declaration, not a probe and not a backend
+   * introspection: the caller lists only an executor whose ACP launch this host
+   * provides (its own argv/CLI verification), because ChatKit has no installed
+   * ACP device authority. It defaults to none, so a new external Agent
+   * declaration is refused before the private first input is written instead of
+   * falling through to the legacy whole-Run executor.
+   */
+  acpExecutors?: readonly AcpRunnerType[];
   allowDirectAiFallback?: boolean;
   runExecutionBackend?: RunExecutionBackend;
   contextRetriever?: RunContextRetriever<TContext>;
   aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   requireAiConnectionsInvocationKeyIssuer?: boolean;
+  /** Optional Pod Agent Profile resolver (`/agents/<agentId>/AGENTS.md` + `.meta`). */
+  agentProfileResolver?: PodAgentProfileResolver<TContext>;
 }
 
 /**
@@ -101,7 +132,7 @@ export interface ChatKitServiceOptions<TContext = StoreContext> {
  */
 export interface StreamingResult {
   type: 'streaming';
-  stream(): AsyncIterable<Uint8Array>;
+  stream(signal?: AbortSignal): AsyncIterable<Uint8Array>;
 }
 
 /**
@@ -120,20 +151,33 @@ export type ChatKitResult = StreamingResult | NonStreamingResult;
 export class ChatKitService<TContext = StoreContext> {
   private readonly logger = getLoggerFor(this);
   private readonly store: ChatKitStore<TContext>;
+  private readonly localHistory?: LocalChatKitHistory<TContext>;
+  private readonly localStart?: LocalChatKitStart<TContext>;
+  private readonly localTurn?: LocalChatKitTurn<TContext>;
   private readonly aiProvider?: AiProvider;
   private readonly systemPrompt: string;
   private readonly allowDirectAiFallback: boolean;
+  private readonly enableAgentRuntime: boolean;
+  private readonly acpExecutors: readonly AcpRunnerType[];
   private readonly runStateCenter: RunStateCenter<TContext>;
   private readonly aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   private readonly requireAiConnectionsInvocationKeyIssuer: boolean;
+  private readonly agentProfileResolver: PodAgentProfileResolver<TContext>;
 
   public constructor(options: ChatKitServiceOptions<TContext>) {
     this.store = options.store;
+    this.localHistory = options.localHistory;
+    this.localStart = options.localStart;
+    this.localTurn = options.localTurn;
     this.aiProvider = options.aiProvider;
     this.systemPrompt = options.systemPrompt ?? 'You are a helpful assistant.';
     this.allowDirectAiFallback = options.allowDirectAiFallback ?? false;
+    this.enableAgentRuntime = options.enableAgentRuntime ?? true;
+    this.acpExecutors = options.acpExecutors ?? [];
     this.aiConnectionInvocationKeyIssuer = options.aiConnectionInvocationKeyIssuer;
     this.requireAiConnectionsInvocationKeyIssuer = options.requireAiConnectionsInvocationKeyIssuer ?? false;
+    this.agentProfileResolver = options.agentProfileResolver
+      ?? ((agentId, ctx) => resolvePodAgentProfileForRun(agentId, ctx as StoreContext | undefined));
     this.runStateCenter = new RunStateCenter({
       store: this.store,
       enableAgentRuntime: options.enableAgentRuntime ?? true,
@@ -160,7 +204,7 @@ export class ChatKitService<TContext = StoreContext> {
     if (isStreamingReq(request)) {
       return {
         type: 'streaming',
-        stream: () => this.processStreamingAsBytes(request, context),
+        stream: signal => this.processStreamingAsBytes(request, context, signal),
       };
     } else {
       const result = await this.processNonStreaming(request, context);
@@ -174,15 +218,16 @@ export class ChatKitService<TContext = StoreContext> {
   /**
    * Convert streaming events to SSE bytes
    */
-  private async *processStreamingAsBytes(request: StreamingReq, context: TContext): AsyncIterable<Uint8Array> {
+  private async *processStreamingAsBytes(request: StreamingReq, context: TContext, signal?: AbortSignal): AsyncIterable<Uint8Array> {
     const encoder = new TextEncoder();
     try {
-      for await (const event of this.processStreaming(request, context)) {
+      for await (const event of this.processStreaming(request, context, signal)) {
         this.logger.info(`ChatKit streaming event (${request.type}): ${event.type}`);
         const data = JSON.stringify(event);
         yield encoder.encode(`data: ${data}\n\n`);
       }
     } catch (error: any) {
+      if (signal?.aborted) return;
       this.logger.error(`ChatKit streaming request failed (${request.type}): ${error?.stack || error}`);
       const errorEvent: ThreadStreamEvent = {
         type: 'error',
@@ -198,13 +243,13 @@ export class ChatKitService<TContext = StoreContext> {
   /**
    * Process streaming requests
    */
-  private async *processStreaming(request: StreamingReq, context: TContext): AsyncIterable<ThreadStreamEvent> {
+  private async *processStreaming(request: StreamingReq, context: TContext, signal?: AbortSignal): AsyncIterable<ThreadStreamEvent> {
     switch (request.type) {
       case 'threads.create':
-        yield* this.handleThreadsCreate(request.params, context, request.metadata);
+        yield* this.handleThreadsCreate(request.params, context, request.metadata, signal);
         break;
       case 'threads.add_user_message':
-        yield* this.handleThreadsAddUserMessage(request.params, context);
+        yield* this.handleThreadsAddUserMessage(request.params, context, signal);
         break;
       case 'threads.add_client_tool_output':
         yield* this.handleThreadsAddClientToolOutput(request.params, context);
@@ -253,7 +298,45 @@ export class ChatKitService<TContext = StoreContext> {
     params: ThreadCreateParams,
     context: TContext,
     metadata?: Record<string, unknown>,
+    signal?: AbortSignal,
   ): AsyncIterable<ThreadStreamEvent> {
+    const declaredRuntime = this.validateDeclaredAgentRuntime(params, metadata, context);
+    const local = declaredRuntime && declaredRuntime.runner.type !== 'pi'
+      // A declared non-Pi runner has its own executor selection; this Pi device
+      // must never be chosen for it. It also keeps its prior ChatKit route.
+      ? undefined
+      : await this.localStart?.(params, context, {
+        makeThreadId: key => this.store.generateThreadId(context, key),
+        readItem: (thread, itemId) => this.store.loadItem(thread, itemId, context, 'history-import'),
+      }, signal, {
+        // Only a declared Pi Agent session may use this installation's verified
+        // device when the client did not pin one. Ordinary chat and every other
+        // runner keep the prior, explicit selection rules.
+        allowVerifiedDefaultDevice: declaredRuntime?.runner.type === 'pi' &&
+          params.execution_device_id === undefined,
+      });
+    if (local) {
+      yield { type: 'thread.created', thread: local.thread };
+      yield* this.localTurnEvents(await local.read(signal));
+      return;
+    }
+    if (params.execution_device_id !== undefined) {
+      throw new Error('The selected execution device is unavailable');
+    }
+    if (params.handoff) {
+      throw new Error('Importing selected history requires an authorized local execution device and a first message');
+    }
+    // A new Pi Agent Thread cannot fall through to the legacy Pod body writer
+    // and whole-Run executor: that persists its private first input before a
+    // device is selected. Refuse here, before any Thread or item is written,
+    // even when this host has no local device callback. Ordinary chat has no
+    // declaration and keeps its previous Pod/model behavior; a declared non-Pi
+    // runner keeps its own executor route.
+    if (declaredRuntime?.runner.type === 'pi') {
+      throw new Error(
+        'A new Agent conversation requires an explicitly selected verified execution device',
+      );
+    }
     // Create new thread
     const threadId = this.store.generateThreadId(context);
     const now = nowTimestamp();
@@ -308,12 +391,49 @@ export class ChatKitService<TContext = StoreContext> {
   private async *handleThreadsAddUserMessage(
     params: ThreadAddUserMessageParams,
     context: TContext,
+    signal?: AbortSignal,
   ): AsyncIterable<ThreadStreamEvent> {
     const threadRef = this.threadRefFromParams(params);
+    const items = await this.localTurn?.(threadRef, params.input, context, signal);
+    if (items) {
+      yield* this.localTurnEvents(items);
+      return;
+    }
+    const local = await this.checkLocalExecution(threadRef, context);
+    if (local) {
+      yield local;
+      return;
+    }
     const thread = await this.store.loadThread(threadRef, context);
 
+    const { request_id: requestId, ...input } = params.input;
+    if (requestId !== undefined) {
+      if (typeof requestId !== 'string' || !requestId || requestId.length > 256 || requestId.trim() !== requestId) {
+        yield { type: 'error', error: { code: 'invalid_request', message: 'A valid request ID is required' } };
+        return;
+      }
+      if (!this.store.claimLegacyTurn) {
+        yield {
+          type: 'error',
+          error: { code: 'request_claim_unavailable', message: 'This thread cannot safely accept a retryable request' },
+        };
+        return;
+      }
+      const fingerprint = createHash('sha256').update(canonicalTurnInput(input)).digest('hex');
+      const claim = await this.store.claimLegacyTurn(threadRef, requestId, fingerprint, context);
+      if (claim !== 'claimed') {
+        yield {
+          type: 'error',
+          error: claim === 'conflict'
+            ? { code: 'request_id_conflict', message: 'This request ID was used with different input' }
+            : { code: 'request_already_submitted', message: 'Open the thread history to check the previous submission' },
+        };
+        return;
+      }
+    }
+
     // Create and save user message
-    const userMessage = await this.createUserMessage(threadRef, params.input.content, context);
+    const userMessage = await this.createUserMessage(threadRef, params.input.content, context, thread);
     await this.store.addThreadItem(threadRef, userMessage, context);
 
     yield {
@@ -330,6 +450,13 @@ export class ChatKitService<TContext = StoreContext> {
     yield* this.respond(thread, userMessage, context, params.input.inference_options, threadRef);
   }
 
+  private *localTurnEvents(items: ThreadItem[]): Iterable<ThreadStreamEvent> {
+    for (const item of items) {
+      yield { type: 'thread.item.added', item };
+      yield { type: 'thread.item.done', item };
+    }
+  }
+
   /**
    * Handle threads.add_client_tool_output - Handle tool output (not fully implemented)
    */
@@ -338,6 +465,11 @@ export class ChatKitService<TContext = StoreContext> {
     context: TContext,
   ): AsyncIterable<ThreadStreamEvent> {
     const threadRef = this.threadRefFromParams(params);
+    const local = await this.checkLocalExecution(threadRef, context);
+    if (local) {
+      yield local;
+      return;
+    }
     const prepared = await this.runStateCenter.prepareClientToolOutput({
       threadRef,
       itemId: params.item_id,
@@ -377,6 +509,12 @@ export class ChatKitService<TContext = StoreContext> {
   ): AsyncIterable<ThreadStreamEvent> {
     const threadRef = this.threadRefFromParams(params);
     const thread = await this.store.loadThread(threadRef, context);
+
+    const local = await this.checkLocalExecution(threadRef, context);
+    if (local) {
+      yield local;
+      return;
+    }
     
     // Load all items and find the last user message before the retry point
     const items = await this.store.loadThreadItems(threadRef, undefined, 1000, 'asc', context);
@@ -420,7 +558,7 @@ export class ChatKitService<TContext = StoreContext> {
   ): Promise<Thread> {
     const threadRef = this.threadRefFromParams(params);
     const thread = await this.store.loadThread(threadRef, context);
-    const items = await this.store.loadThreadItems(threadRef, undefined, 50, 'asc', context);
+    const items = await this.loadItemsForThread(threadRef, undefined, 50, 'asc', context);
     
     return {
       ...thread,
@@ -450,13 +588,35 @@ export class ChatKitService<TContext = StoreContext> {
     params: ItemsListParams,
     context: TContext,
   ): Promise<Page<ThreadItem>> {
-    return this.store.loadThreadItems(
+    return this.loadItemsForThread(
       this.threadRefFromParams(params),
       params.after,
       params.limit ?? 50,
       params.order ?? 'asc',
       context,
     );
+  }
+
+  public async loadItemsForThread(
+    thread: ThreadRef,
+    after: string | undefined,
+    limit: number,
+    order: string,
+    context: TContext,
+  ): Promise<Page<ThreadItem>> {
+    const localItems = await this.localHistory?.(thread, { after, limit, order }, context);
+    return localItems ?? this.store.loadThreadItems(thread, after, limit, order, context);
+  }
+
+  private async checkLocalExecution(thread: ThreadRef, context: TContext): Promise<ThreadStreamEvent | undefined> {
+    if (await this.localHistory?.(thread, { limit: 0, order: 'asc' }, context) ||
+        await this.store.hasLocalRunForThread?.(thread, context)) {
+      return this.projectRunStateEvent({
+        type: 'error',
+        code: 'local_execution_required',
+        message: 'Continue this conversation on its execution device',
+      });
+    }
   }
 
   /**
@@ -552,8 +712,11 @@ export class ChatKitService<TContext = StoreContext> {
     const executionContext = configuredRuntime
       ? await this.withInvocationAiConnections(context)
       : context;
-    const runtimeConfig = configuredRuntime
+    const baseRuntimeConfig = configuredRuntime
       ? (this.runStateCenter.getAgentRuntimeConfig(thread, executionContext) ?? configuredRuntime)
+      : null;
+    const runtimeConfig = baseRuntimeConfig
+      ? await this.resolveRuntimeConfigWithAgentProfile(thread, baseRuntimeConfig, executionContext)
       : null;
     if (runtimeConfig) {
       for await (
@@ -675,6 +838,40 @@ export class ChatKitService<TContext = StoreContext> {
         // Don't throw - title generation failure shouldn't affect the response
       }
     }
+  }
+
+  private async resolveRuntimeConfigWithAgentProfile(
+    thread: ThreadMetadata,
+    runtimeConfig: AgentRuntimeConfig,
+    context: TContext,
+  ): Promise<AgentRuntimeConfig> {
+    const threadMeta = (thread.metadata ?? {}) as Record<string, unknown>;
+    const runtimeMeta = (threadMeta.runtime ?? {}) as Record<string, unknown>;
+    const agentId = [
+      threadMeta.agentId,
+      runtimeMeta.agentId,
+      runtimeConfig.agentConfig?.id,
+    ].find((candidate): candidate is string => typeof candidate === 'string' && candidate.trim().length > 0)?.trim();
+    const isCanonicalSuperAgent = agentId?.toLowerCase() === 'superagent';
+    const rawRole = runtimeConfig.agentRole ?? runtimeMeta.agentRole ?? threadMeta.agentRole;
+    const explicitRole: AgentRole | undefined = isCanonicalSuperAgent
+      ? 'superagent'
+      : (rawRole === 'superagent' || rawRole === 'worker' ? rawRole : undefined);
+
+    if (!agentId && !explicitRole) {
+      return runtimeConfig;
+    }
+
+    const profile = !runtimeConfig.agentConfig && agentId
+      ? await this.agentProfileResolver(agentId, context)
+      : null;
+
+    return mergeAgentProfileIntoRuntimeConfig({
+      runtimeConfig,
+      agentId,
+      profile,
+      explicitRole,
+    });
   }
 
   private async withInvocationAiConnections(context: TContext): Promise<TContext> {
@@ -806,6 +1003,108 @@ export class ChatKitService<TContext = StoreContext> {
     );
   }
 
+  /**
+   * Resolve the caller's declared Agent intent through the same contract that
+   * executes the Thread, before any Thread or item is written.
+   *
+   * Any explicitly provided `metadata.runtime` is Agent intent, even when it is
+   * malformed or this process cannot execute Agent Runs. An absent declaration
+   * is ordinary Pod/model chat and keeps its previous behavior. Declarations
+   * therefore fail here, before persistence, instead of after a private first
+   * input has already been saved.
+   */
+  private validateDeclaredAgentRuntime(
+    params: ThreadCreateParams,
+    metadata: Record<string, unknown> | undefined,
+    context: TContext,
+  ): AgentRuntimeConfig | undefined {
+    if (!metadata || !Object.prototype.hasOwnProperty.call(metadata, 'runtime') || metadata.runtime === undefined) {
+      return undefined;
+    }
+    if (!this.enableAgentRuntime) {
+      throw new Error('A new Agent conversation requires an enabled Agent Runtime');
+    }
+    const runtime = metadata.runtime;
+    if (!runtime || typeof runtime !== 'object' || Array.isArray(runtime)) {
+      throw new Error('Invalid thread.metadata.runtime: runtime must be an object');
+    }
+    const declaration = runtime as Record<string, unknown>;
+    const selection = this.declaredRunnerSelection(declaration);
+    const candidate: ThreadMetadata = {
+      id: '',
+      status: { type: 'active' },
+      workspace: this.resolveThreadWorkspace(params.workspace),
+      created_at: 0,
+      updated_at: 0,
+      metadata: { runtime: declaration },
+    };
+    const resolved = this.runStateCenter.getAgentRuntimeConfig(candidate, context);
+    if (!resolved) throw new Error('A new Agent conversation requires an enabled Agent Runtime');
+    // The declared pair is validated before the runtime contract so that a
+    // mismatched or unknown selection never reaches the legacy whole-run
+    // executor, which would persist the private first input first.
+    this.assertDeclaredExecutorAvailable(selection);
+    return resolved;
+  }
+
+  /**
+   * Read the persisted `protocol:type` runner reference a new Agent Thread
+   * declares.
+   *
+   * A declaration is only accepted when the pair itself is unambiguous:
+   * `pi` is the only Pi protocol, an ACP executor must name `acp`, and Pi is
+   * never an ACP executor. An omitted protocol is accepted only for the
+   * unambiguous Pi runner. Anything else needs an explicit selection instead
+   * of being normalized to Pi or to another executor.
+   */
+  private declaredRunnerSelection(runtime: Record<string, unknown>): {
+    protocol: RunnerProtocol;
+    type: RunnerType;
+  } {
+    const runner = runtime.runner;
+    if (!runner || typeof runner !== 'object' || Array.isArray(runner)) {
+      throw new Error('Invalid thread.metadata.runtime: runner is required');
+    }
+    const { type, protocol } = runner as { type?: unknown; protocol?: unknown };
+    if (!isRunnerType(type)) {
+      throw new Error(`Invalid thread.metadata.runtime.runner.type: ${String(type)}`);
+    }
+    if (protocol === undefined && type === 'pi') {
+      return { protocol: 'pi', type };
+    }
+    if (protocol !== 'pi' && protocol !== 'acp') {
+      throw new Error(`Invalid thread.metadata.runtime.runner.protocol: ${String(protocol)}`);
+    }
+    if (type === 'pi' && protocol === 'acp') {
+      throw new Error('Pi cannot be selected as an ACP executor; select acp:agy or another registered ACP runtime');
+    }
+    if (type !== 'pi' && protocol === 'pi') {
+      throw new Error(
+        `Invalid thread.metadata.runtime.runner: ${type} cannot run on the Pi protocol; declare pi:pi or acp:${type}`,
+      );
+    }
+    return { protocol, type };
+  }
+
+  /**
+   * Refuse a declared executor this host cannot start for a new Thread.
+   *
+   * A Pi declaration is admitted by the verified installed device above, and a
+   * declared ACP executor must be one this host actually provides. Without that
+   * proof the request would otherwise fall through to the legacy whole-run
+   * path, save the private first input and only fail at execution time.
+   */
+  private assertDeclaredExecutorAvailable(selection: { protocol: RunnerProtocol; type: RunnerType }): void {
+    if (selection.protocol !== 'acp') return;
+    const type = selection.type;
+    if (type === 'pi') return;
+    if (!this.acpExecutors.includes(type)) {
+      throw new Error(
+        `A new ${type} ACP Agent conversation requires a verified execution device; select an explicit device on the host that provides it`,
+      );
+    }
+  }
+
   private resolveThreadWorkspace(workspace: WorkspaceRef | undefined): WorkspaceRef | undefined {
     return isWorkspaceRef(workspace) ? workspace : undefined;
   }
@@ -819,4 +1118,12 @@ export class ChatKitService<TContext = StoreContext> {
       thread_id: thread.id,
     };
   }
+}
+
+/** Hash the parsed wire input independent of the order of JSON object keys. */
+function canonicalTurnInput(input: unknown): string {
+  return JSON.stringify(input, (_key, value: unknown) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
+  });
 }

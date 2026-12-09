@@ -708,13 +708,14 @@ class NativeAuditTimer(_NativeAuditFixture):
     """Real owned-timer expiry. The ONLY class that shortens the owned window."""
     owned_window_seconds=0.9
     def test_real_owned_timer_keeps_primary_and_nonlease_closing(self):
-        # Use the already-owned 0.9s fixture window; no 25ms pre-entry race or
-        # attempted restore of an expired owned deadline. Product bounds unchanged.
+        # Exercise the real alarm while blocked. Polling check() here can raise a
+        # separate monotonic-deadline exception just as the alarm is delivered.
         seen=[]
         def body():
             try:
-                while True:self.o.check();time.sleep(0.001)
-            except BaseException as error:seen.append(error);raise
+                time.sleep(2*self.owned_window_seconds)
+            except TimeoutError as error:seen.append(error);raise
+            self.fail('owned timer did not interrupt the blocking read body')
         with self.assertRaises(TimeoutError) as caught:self.body(body,'read_capture_fd')
         self.assertIs(caught.exception,seen[0]);self.assertEqual(self.events.count('lease'),0)
         self.assertIsNone(self.o.owned_read_body_frame)

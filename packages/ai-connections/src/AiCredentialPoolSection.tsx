@@ -2,7 +2,6 @@ import { Button, SectionHeader, TooltipProvider } from '@undefineds.co/shared-ui
 import { Plus, Settings2 } from 'lucide-react'
 import type {
   AiConnectAttempt,
-  AiConnectionsMode,
   AiProviderAuthorizationMethod,
   AiProviderCredentialSummary,
   AiProviderOffering,
@@ -31,7 +30,7 @@ import { AiAuthorizationActions } from './AiAuthorizationActions'
 import { AiConnectDialog } from './AiConnectDialog'
 import { AiCredentialRow } from './AiCredentialRow'
 import { AiSortableCredentialList } from './AiSortableCredentialList'
-import { useAiConnectDialog } from './useAiConnectDialog'
+import { useAiConnectDialog, type BeginOfferingAuthorization } from './useAiConnectDialog'
 
 export interface AiOfferingActionError {
   message: string
@@ -105,7 +104,7 @@ export function AiCredentialPoolSection({
   onApiKeyChange: (value: string) => void
   onBaseUrlChange?: (value: string) => void
   onBeginApiKey: () => void
-  onBeginOffering?: (offering: AiProviderOffering, mode: AiConnectionsMode, method?: AiProviderAuthorizationMethod) => void
+  onBeginOffering?: BeginOfferingAuthorization
   onCancelConnect?: (attempt: Pick<AiConnectAttempt, 'attemptId' | 'state' | 'signature' | 'offeringId'> & Partial<Pick<AiConnectAttempt, 'mode'>>) => void
   onBeginBrowser: () => void
   onSaveApiKey: () => void
@@ -120,6 +119,7 @@ export function AiCredentialPoolSection({
   onCreateLocalCredential?: (offering: AiProviderOffering, method?: AiProviderAuthorizationMethod) => Promise<void>
   onUpdateCredential?: (credential: AiProviderCredentialSummary, patch: {
     apiKey?: string
+    offeringId?: string
     label?: string
     enabled?: boolean
     priority?: number
@@ -168,6 +168,7 @@ export function AiCredentialPoolSection({
   ].sort((left, right) => left.rank - right.rank)
   const authorizationPending = isPendingAttempt(attempt) && isOAuthMode(attempt?.mode)
   const orderedCredentials = [...credentials].sort((a, b) => a.priority - b.priority)
+  const writableCredentials = orderedCredentials.filter(credentialSettingsWritable)
   const quotaBusy = credentials.some((credential) => quotas[credential.id]?.busy)
   const dialog = useAiConnectDialog({
     attempt,
@@ -231,10 +232,16 @@ export function AiCredentialPoolSection({
         {credentials.some((credential) => credential.enabled && credential.lastFailureCode === 'upstream_unavailable') ?
           <p role="status" className="text-sm text-destructive">连接暂时不可用，请检查网络或稍后重试。</p> : null}
         <div aria-label="凭据列表" className="space-y-2">
-          <AiSortableCredentialList credentials={orderedCredentials} disabled={busy || disabled}
+          <AiSortableCredentialList credentials={orderedCredentials} disabled={busy || disabled} canMove={credentialSettingsWritable}
             onMove={onReorderCredentials ? (from, to) => {
-              const offering = offerings.find((item) => item.id === orderedCredentials[from]?.offeringId)
-              if (offering) onReorderCredentials(offering, orderedCredentials, from, to)
+              const source = orderedCredentials[from]
+              const target = orderedCredentials[to]
+              const offering = offerings.find((item) => item.id === source?.offeringId)
+              const fromIndex = writableCredentials.indexOf(source)
+              const toIndex = writableCredentials.indexOf(target)
+              if (offering && fromIndex >= 0 && toIndex >= 0) {
+                onReorderCredentials(offering, writableCredentials, fromIndex, toIndex)
+              }
             } : undefined}>
             {(credential, handle) => {
               const offering = offerings.find((item) => item.id === credential.offeringId)
@@ -243,25 +250,33 @@ export function AiCredentialPoolSection({
                 : credential.label ? maskAccountLabel(credential.label) : credentialDisplayLabel(credential)
               const state = quotas[credential.id]
               const quotaState = state?.credentialId === credential.id ? state : undefined
+              const settingsWritable = credentialSettingsWritable(credential)
+              const method = authorizationMethodsForOffering(offering).find((candidate) =>
+                candidate.lifecycle === 'active' && candidate.authMode === credential.authMode)
+              const revoke = credential.actions?.includes('revoke') || credential.authMode === 'apiKey'
+                ? onDeleteCredential : settingsWritable ? onDisconnect : undefined
               return <AiCredentialRow credential={credential} label={label} dragHandle={handle}
                 kindLabel={offeringTitle(offering)}
                 offering={offering}
-                onReconnect={() => { const method = authorizationMethodsForOffering(offering).find((candidate) => candidate.lifecycle === 'active' && candidate.authMode === credential.authMode); if (method) dialog.beginAuthorization(offering, method.connectMode ?? 'connectUnsupported', method) }}
+                onReconnect={method && (settingsWritable || credential.actions?.includes('reauthorize'))
+                  ? () => dialog.beginAuthorization(offering, method.connectMode ?? 'connectUnsupported', method,
+                    credential.actions?.includes('reauthorize') ? credential.id : undefined)
+                  : undefined}
                 busy={busy} disabled={disabled}
                 // A row action is a click, not a call site: the failure is already
                 // reported through `setProviderError`, so it must not also surface
                 // as an unhandled rejection from the button.
-                onToggle={onUpdateCredential
+                onToggle={settingsWritable && onUpdateCredential
                   ? (current, patch) => { void onUpdateCredential(current, patch).catch(() => undefined) }
                   : undefined}
-                onTest={onTestCredential}
-                onEdit={credential.authMode === 'apiKey' ? () => dialog.beginEdit(credential) : undefined}
-                onDelete={() => credential.authMode === 'apiKey' ? onDeleteCredential?.(credential) : onDisconnect(credential)}
+                onTest={settingsWritable || credential.actions?.includes('test') ? onTestCredential : undefined}
+                onEdit={settingsWritable && credential.authMode === 'apiKey' ? () => dialog.beginEdit(credential) : undefined}
+                onDelete={revoke ? () => revoke(credential) : undefined}
                 deleteAriaLabel={credential.authMode === 'apiKey' ? `删除 ${label}` : `${label} 移除`}
                 quota={<AiQuotaCard compact providerName={definition.name} offeringName={offeringTitle(offering)}
                   credentialLabel={credentialDisplayLabel(credential)} multiple={credentials.length > 1}
                   quota={quotaState?.quota} busy={quotaState?.busy ?? false} error={quotaState?.error}
-                  paused={!credential.enabled} disabled={disabled || !onRefreshQuota}
+                  paused={!credential.enabled} disabled={disabled || !onRefreshQuota || !settingsWritable}
                   onRefresh={() => onRefreshQuota?.(offering, credential)} />} />
             }}
           </AiSortableCredentialList>
@@ -282,7 +297,7 @@ export function AiCredentialPoolSection({
           onApiKeyChange={onApiKeyChange} onBaseUrlChange={onBaseUrlChange} onBeginApiKey={onBeginApiKey}
           onBeginBrowser={onBeginBrowser} onSaveApiKey={onSaveApiKey} onDisconnect={onDisconnect}
           onUpdateCredential={onUpdateCredential} onCreateApiKeyCredential={onCreateApiKeyCredential}
-          onBeginOffering={onBeginOffering} onCancelConnect={onCancelConnect} onDismissError={onDismissError} />
+          onCancelConnect={onCancelConnect} onDismissError={onDismissError} />
 
         {dialog.error && !dialog.open && dialog.error !== error?.message ? <p role="alert" className="text-sm text-destructive">{dialog.error}</p> : null}
         {error && (error.offeringId ? !dialog.open : !suppressError)
@@ -290,4 +305,8 @@ export function AiCredentialPoolSection({
       </section>
     </TooltipProvider>
   )
+}
+
+function credentialSettingsWritable(credential: AiProviderCredentialSummary): boolean {
+  return credential.actions === undefined
 }

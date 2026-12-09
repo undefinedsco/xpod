@@ -21,7 +21,7 @@ function commandBudget(command, args, { cwd, env = {}, label }) {
     if (!before.isFile()) throw new Error('Fixed CLI parent executable is not a regular file');
     const probe = spawnSync(executable, ['--version'], { encoding: 'utf8', timeout: 10000, maxBuffer: 1024, env });
     const after = fs.statSync(executable, { bigint: true });
-    if (probe.error || probe.signal || probe.status !== 0 || !/^v22\.\d+\.\d+\n?$/.test(probe.stdout || '') || probe.stderr || ['dev','ino','size','ctimeNs','mtimeNs','mode'].some(key => before[key] !== after[key])) throw new Error('Fixed CLI parent requires an unchanged actual Node 22 executable');
+    if (probe.error || probe.signal || probe.status !== 0 || !/^v24\.\d+\.\d+\n?$/.test(probe.stdout || '') || probe.stderr || ['dev','ino','size','ctimeNs','mtimeNs','mode'].some(key => before[key] !== after[key])) throw new Error('Fixed CLI parent requires an unchanged actual Node 22 executable');
     const fd = fs.openSync(executable, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW), digest = crypto.createHash('sha256'), block = Buffer.alloc(65536);
     try { for (let count; (count = fs.readSync(fd, block, 0, block.length, null)) > 0;) digest.update(block.subarray(0, count)); } finally { fs.closeSync(fd); }
     const hashed = fs.statSync(executable, { bigint: true });
@@ -44,9 +44,6 @@ function commandBudget(command, args, { cwd, env = {}, label }) {
     const plan = JSON.parse(fs.readFileSync(args[1], 'utf8'));
     if (plan.checkout !== root || plan.temporaryParent !== cwd || !['production-npm-registry','collected-product-archives'].includes(plan.transport)) throw new Error('Fixed AFS plan scope mismatch');
     return { maximumTimeoutMs: require('./afs-consumer-budget.cjs').afsConsumerBudget().consumerRunSeconds * 1000 };
-  }
-  if (path.resolve(cwd) === root && command === process.execPath && process.versions.bun && label === 'registry-consumer' && exact('scripts/run-independent-publication.ts', []) && env.REGISTRY_CONSUMER_MODULE === 'afs' && env.INDEPENDENT_PUBLICATION_PHASE === 'registry-consumer-child' && ['prepublish','postpublish'].includes(env.PRODUCT_CONSUMER_STAGE) && ['linux-x64','linux-arm64','darwin-x64','darwin-arm64'].includes(env.REGISTRY_CONSUMER_TARGET)) {
-    return { maximumTimeoutMs: require('./afs-consumer-budget.cjs').afsConsumerBudget(env.PRODUCT_CONSUMER_STAGE).maximumDurationSeconds * 1000 };
   }
   return ordinary;
 }

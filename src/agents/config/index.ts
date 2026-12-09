@@ -22,4 +22,4 @@ export { parseAgentInstructions, extractMarkdownBody } from './parse-agent-instr
 export { AgentMetaSchema } from './agent-meta-schema';
 
 // Resolver
-export { resolveAgentConfig } from './resolve';
+export { resolveAgentConfig, isRuntimeKind } from './resolve';

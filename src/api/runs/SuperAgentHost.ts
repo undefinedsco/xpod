@@ -1,0 +1,1326 @@
+import { getLoggerFor } from 'global-logger-factory';
+import type { ChatKitStore, StoreContext } from '../chatkit/store';
+import { EvidenceKind, ReportKind, ReportStatus } from '../chatkit/schema';
+import {
+  extractAssistantMessageText,
+  nowTimestamp,
+  toThreadRef,
+  type AssistantMessageItem,
+  type ClientToolCallItem,
+} from '../chatkit/types';
+import {
+  TaskAuthBindingKind,
+  TaskAuthBindingStatus,
+  type TaskAuthBindingSnapshot,
+} from '../tasks/TaskAuthBinding';
+import { TaskStatus, TaskTriggerKind } from '../tasks/schema';
+import type { CreateTaskInput, CreateTaskResult } from '../tasks/TaskService';
+import type { TaskRecordData, TaskStore } from '../tasks/store';
+import type { AgentRole } from './AgentRuntimeTypes';
+import {
+  CausalChainError,
+  readCausalChain,
+  validateCausalChainIntegrity,
+  type CausalChain,
+} from './CausalChain';
+import { cancelRun } from './RunCancellation';
+import type { CustomToolsResolver, RunFinishedEventData } from './RunExecutionBackend';
+import { prepareReverseWakeFromRunFinished, type ReverseWakeRequest } from './RunFinishedEvent';
+import { RunStatus, XpodRunStepType as RunStepType } from './schema';
+import type { RunRecordData, RunStore } from './store';
+import {
+  clampInheritedBudget,
+  createSuperAgentCustomToolsResolver,
+  DEFAULT_LIST_TASKS_LIMIT,
+  findOverlappingOwnedPaths,
+  MAX_LIST_TASKS_LIMIT,
+  normalizeOwnedPaths,
+  normalizeTaskRefId,
+  sameTaskRefId,
+  SUPERAGENT_ORCHESTRATION_TOOL_NAMES,
+  SuperAgentOrchestrationError,
+  type CancelTaskRunHostInput,
+  type CancelTaskRunResult,
+  type DispatchWorkerTaskHostInput,
+  type DispatchWorkerTaskResult,
+  type GetTaskRunResultHostInput,
+  type ListTasksHostInput,
+  type ListTasksResult,
+  type SubmitReviewReportHostInput,
+  type SubmitReviewReportResult,
+  type SuperAgentBudgetLimits,
+  type SuperAgentTaskProgressItem,
+  type SuperAgentToolHost,
+  type TaskRunApprovalSummary,
+  type TaskRunEvidenceSummary,
+  type TaskRunResultSnapshot,
+} from './SuperAgentTools';
+
+export type SuperAgentHostStore<TContext = StoreContext> = ChatKitStore<TContext> & RunStore<TContext> & TaskStore<TContext>;
+
+export interface SuperAgentTaskServicePort<TContext = StoreContext> {
+  createTask(input: CreateTaskInput, context: TContext): Promise<CreateTaskResult>;
+  loadTask?(taskId: string, context: TContext): Promise<TaskRecordData>;
+}
+
+export interface SuperAgentRunFinishedOutcome {
+  evidenceIds: string[];
+  woken: boolean;
+  blocked: boolean;
+  wakeTaskId?: string;
+  wakeRunId?: string;
+  errorCode?: string;
+}
+
+export interface SuperAgentHostOptions<TContext extends StoreContext = StoreContext> {
+  store: SuperAgentHostStore<TContext>;
+  taskService?: SuperAgentTaskServicePort<TContext>;
+  getTaskService?: () => SuperAgentTaskServicePort<TContext>;
+  /** Resolve a bound execution context for an unattended child/wake TaskAuthBinding. */
+  resolveRunContext?: (bindingId: string, context: TContext) => Promise<TContext | undefined>;
+  /** Resolve a TaskAuthBinding when no parent Task binding exists (for example from interactive Chat). */
+  resolveAuthBinding?: (input: {
+    parentTaskId?: string;
+    parentRunId?: string;
+    context: TContext;
+  }) => Promise<TaskAuthBindingSnapshot | undefined>;
+  /** Optional fallback context when a host call omits `storeContext`. */
+  getDefaultContext?: () => TContext | undefined;
+  /** Optional recorder (for example RunAuthContextRegistry.remember) for background callbacks. */
+  contextRecorder?: (context: TContext | undefined) => void;
+  /** Default execution mode for dispatched workers. Defaults to `true` (background + reverse wake). */
+  dispatchInBackground?: boolean;
+  /** Default execution mode for reverse-woken SuperAgent review tasks. Defaults to `true`. */
+  wakeInBackground?: boolean;
+  /** Optional cancellation implementation override (defaults to `cancelRun`). */
+  cancelRun?: typeof cancelRun;
+  /** Optional durable execution cancellation notifier (e.g. Inngest `emitRunCancel`). */
+  emitRunCancel?: (runId: string) => Promise<void> | void;
+  /** Optional hook invoked after a reverse-wake SuperAgent review task is created. */
+  onReverseWake?: (
+    request: ReverseWakeRequest,
+    created: { taskId: string; runId?: string; evidenceIds: string[] },
+    event: RunFinishedEventData,
+    context: TContext,
+  ) => void | Promise<void>;
+  /** Optional hook invoked when CausalChain blocks a reverse wake. */
+  onReverseWakeBlocked?: (
+    error: CausalChainError,
+    event: RunFinishedEventData,
+    context: TContext,
+  ) => void | Promise<void>;
+}
+
+/**
+ * Host adapter bridging SuperAgent orchestration tools (`dispatch_worker_task`,
+ * `get_task_run_result`, `submit_review_report`, `list_tasks`, `cancel_task_run`)
+ * and `xpod/run.finished` terminal events into Xpod's Pod-backed Task/Run/Evidence/Report services.
+ */
+export class SuperAgentHost<TContext extends StoreContext = StoreContext> implements SuperAgentToolHost {
+  private readonly logger = getLoggerFor(this);
+  private readonly store: SuperAgentHostStore<TContext>;
+  private readonly getTaskServiceFn: () => SuperAgentTaskServicePort<TContext>;
+  private readonly dispatchInBackground: boolean;
+  private readonly wakeInBackground: boolean;
+
+  public constructor(private readonly options: SuperAgentHostOptions<TContext>) {
+    this.store = options.store;
+    if (options.getTaskService) {
+      this.getTaskServiceFn = options.getTaskService;
+    } else if (options.taskService) {
+      const service = options.taskService;
+      this.getTaskServiceFn = () => service;
+    } else {
+      throw new Error('SuperAgentHost requires either taskService or getTaskService');
+    }
+    this.dispatchInBackground = options.dispatchInBackground ?? true;
+    this.wakeInBackground = options.wakeInBackground ?? true;
+  }
+
+  public createCustomToolsResolver(): CustomToolsResolver {
+    return createSuperAgentCustomToolsResolver(this, {
+      resolveTaskId: (input) => input.taskId ?? input.causalChain?.parentTaskId,
+      resolveBudget: (input) => input.budget,
+    });
+  }
+
+  public async dispatchWorkerTask(input: DispatchWorkerTaskHostInput): Promise<DispatchWorkerTaskResult> {
+    const causalChain = validateCausalChainIntegrity(input.causalChain);
+    if (causalChain.hopCount > causalChain.maxHops) {
+      throw new CausalChainError(
+        'CAUSAL_CHAIN_MAX_HOPS_EXCEEDED',
+        `CausalChain hopCount (${causalChain.hopCount}) exceeds maxHops (${causalChain.maxHops})`,
+        { chain: causalChain, nextAgentId: input.targetAgentId },
+      );
+    }
+
+    const ownedPaths = normalizeOwnedPaths(input.ownedPaths);
+    const dependsOnTaskIds = normalizeOptionalStringList(input.dependsOnTaskIds);
+    const supersedesTaskId = nonEmptyString(input.supersedesTaskId);
+
+    const baseContext = this.requireStoreContext(input.storeContext as TContext | undefined, 'dispatchWorkerTask');
+    const parentTask = await this.tryLoadParentTask(input.parentTaskId, input.parentRunId, baseContext);
+    const parentRun = !parentTask && input.parentRunId
+      ? await this.tryLoadRun(input.parentRunId, baseContext)
+      : undefined;
+    const effectiveParentTaskId = input.parentTaskId ?? parentTask?.id;
+
+    let allTasks: TaskRecordData[] | undefined;
+    const loadAllTasks = async (): Promise<TaskRecordData[]> => {
+      if (!allTasks) {
+        allTasks = await this.store.listTasks({}, baseContext);
+      }
+      return allTasks;
+    };
+
+    let supersededTarget: TaskRecordData | undefined;
+    if (supersedesTaskId) {
+      if (effectiveParentTaskId && sameTaskRefId(supersedesTaskId, effectiveParentTaskId)) {
+        throw new SuperAgentOrchestrationError(
+          'SELF_CANCELLATION_FORBIDDEN',
+          'Cannot supersede or cancel the currently executing SuperAgent task',
+        );
+      }
+      const tasks = await loadAllTasks();
+      supersededTarget = tasks.find((task) => sameTaskRefId(task.id, supersedesTaskId))
+        ?? await this.tryLoadTask(supersedesTaskId, baseContext);
+      if (!supersededTarget || !this.isTaskWithinOwnerScope(supersededTarget, baseContext)) {
+        throw new SuperAgentOrchestrationError(
+          'TASK_NOT_FOUND',
+          `Superseded task not found in current owner scope: ${supersedesTaskId}`,
+        );
+      }
+      if (input.parentRunId) {
+        const targetRuns = await this.store.listRuns({ task: supersededTarget.id }, baseContext);
+        if (targetRuns.some((run) => run.id === input.parentRunId)) {
+          throw new SuperAgentOrchestrationError(
+            'SELF_CANCELLATION_FORBIDDEN',
+            'Cannot supersede or cancel the currently executing SuperAgent run',
+          );
+        }
+      }
+    }
+
+    if (dependsOnTaskIds && dependsOnTaskIds.length > 0) {
+      const tasks = await loadAllTasks();
+      const pendingDependencies: string[] = [];
+      const failedDependencies: string[] = [];
+      for (const depId of dependsOnTaskIds) {
+        const depTask = tasks.find((task) => sameTaskRefId(task.id, depId))
+          ?? await this.tryLoadTask(depId, baseContext);
+        if (!depTask || !this.isTaskWithinOwnerScope(depTask, baseContext)) {
+          failedDependencies.push(depId);
+          continue;
+        }
+        if (
+          depTask.status === TaskStatus.FAILED
+          || depTask.status === TaskStatus.CANCELLED
+          || depTask.metadata?.superseded === true
+          || (supersededTarget && sameTaskRefId(depTask.id, supersededTarget.id))
+        ) {
+          failedDependencies.push(depId);
+          continue;
+        }
+        if (depTask.status !== TaskStatus.COMPLETED) {
+          pendingDependencies.push(depId);
+        }
+      }
+      if (pendingDependencies.length > 0 || failedDependencies.length > 0) {
+        throw new SuperAgentOrchestrationError(
+          'TASK_DEPENDENCIES_NOT_READY',
+          `Prerequisite tasks are not ready (pending: ${pendingDependencies.length}, failed/cancelled: ${failedDependencies.length})`,
+          {
+            pendingDependencies,
+            failedDependencies,
+          },
+        );
+      }
+    }
+
+    if (ownedPaths && ownedPaths.length > 0) {
+      const tasks = await loadAllTasks();
+      const targetWorkspace = normalizeWorkspaceRef(input.workspace);
+      for (const sibling of tasks) {
+        if (!this.isTaskWithinOwnerScope(sibling, baseContext)) {
+          continue;
+        }
+        if (normalizeWorkspaceRef(sibling.workspace) !== targetWorkspace) {
+          continue;
+        }
+        if (isTerminalTaskStatus(sibling.status) || sibling.metadata?.superseded === true) {
+          continue;
+        }
+        if (sibling.metadata?.agentRole === 'superagent') {
+          continue;
+        }
+        if (supersededTarget && sameTaskRefId(sibling.id, supersededTarget.id)) {
+          continue;
+        }
+        const siblingOwnedPaths = readNormalizedOwnedPaths(sibling.metadata?.ownedPaths);
+        if (!siblingOwnedPaths || siblingOwnedPaths.length === 0) {
+          continue;
+        }
+        const overlappingPaths = findOverlappingOwnedPaths(ownedPaths, siblingOwnedPaths);
+        if (overlappingPaths.length > 0) {
+          throw new SuperAgentOrchestrationError(
+            'WORKSPACE_PATH_CONFLICT',
+            `Workspace ownedPaths conflict with active sibling task ${sibling.id}: ${overlappingPaths.join(', ')}`,
+            {
+              conflictingTaskId: sibling.id,
+              overlappingPaths,
+              hint: 'Cancel/supersede the conflicting task first or assign disjoint ownedPaths.',
+            },
+          );
+        }
+      }
+    }
+
+    const resolvedBinding = await this.resolveInheritedAuthBinding({
+      parentTask,
+      parentRun,
+      parentTaskId: input.parentTaskId,
+      parentRunId: input.parentRunId,
+      context: baseContext,
+    });
+    const authBinding = resolvedBinding.binding;
+    const executionContext = await this.resolveBoundExecutionContext(resolvedBinding, baseContext);
+    this.options.contextRecorder?.(executionContext);
+
+    if (supersededTarget) {
+      await this.cancelTaskRun({
+        taskId: supersededTarget.id,
+        reason: `Superseded by replacement worker task (${input.title?.trim() || input.targetAgentId})`,
+        callerTaskId: effectiveParentTaskId,
+        callerRunId: input.parentRunId,
+        storeContext: baseContext,
+      });
+    }
+
+    const parentBudget = readBudgetLimits(parentTask?.metadata?.budget);
+    const inheritedBudget = clampInheritedBudget(parentBudget, input.budget);
+    const disallowedTools = Array.from(new Set([
+      ...(input.disallowedTools ?? []),
+      ...SUPERAGENT_ORCHESTRATION_TOOL_NAMES,
+    ]));
+
+    const prompt = this.buildWorkerPrompt(input.instruction, input.contextRefs, ownedPaths);
+    const background = input.waitForCompletion !== undefined
+      ? !input.waitForCompletion
+      : this.dispatchInBackground;
+    const notifyAgentId = 'notifyAgentId' in input
+      ? input.notifyAgentId
+      : 'superagent';
+
+    const taskService = this.getTaskServiceFn();
+    const created = await taskService.createTask({
+      title: input.title?.trim() || `Worker task (${input.targetAgentId})`,
+      prompt,
+      workspace: input.workspace,
+      runner: input.runner?.trim() || 'pi:pi',
+      triggerKind: TaskTriggerKind.ONCE,
+      authBinding,
+      agentId: input.targetAgentId,
+      // Dispatched workers are always hard-locked to 'worker'.
+      agentRole: 'worker',
+      parentTaskId: effectiveParentTaskId,
+      parentRunId: input.parentRunId,
+      notifyAgentId,
+      causalChain,
+      background,
+      metadata: {
+        parentThreadId: input.parentThreadId,
+        ...(notifyAgentId === undefined ? { notifyOnFinish: false } : {}),
+        ...(input.contextRefs?.length ? { contextRefs: input.contextRefs } : {}),
+        ...(ownedPaths?.length ? { ownedPaths } : {}),
+        ...(dependsOnTaskIds?.length ? { dependsOnTaskIds } : {}),
+        ...(supersededTarget ? { supersedesTaskId: supersededTarget.id } : {}),
+        ...(input.allowedTools?.length ? { allowedTools: input.allowedTools } : {}),
+        disallowedTools,
+        ...(input.model?.trim() ? { model: input.model.trim() } : {}),
+        ...(inheritedBudget ? { budget: inheritedBudget } : {}),
+      },
+    }, executionContext);
+
+    if (supersededTarget) {
+      const latestOld = await this.tryLoadTask(supersededTarget.id, baseContext) ?? supersededTarget;
+      await this.store.saveTask({
+        ...latestOld,
+        metadata: {
+          ...(latestOld.metadata ?? {}),
+          superseded: true,
+          supersededByTaskId: created.task.id,
+        },
+        updatedAt: nowTimestamp(),
+      }, baseContext);
+    }
+
+    return {
+      taskId: created.task.id,
+      ...(created.run?.id ? { runId: created.run.id } : {}),
+      threadId: created.task.thread,
+      status: created.run?.status ?? created.task.status,
+      targetAgentId: input.targetAgentId,
+      causalChain,
+      ...(ownedPaths?.length ? { ownedPaths } : {}),
+      ...(dependsOnTaskIds?.length ? { dependsOnTaskIds } : {}),
+      ...(supersededTarget ? { supersedesTaskId: supersededTarget.id } : {}),
+    };
+  }
+
+  public async getTaskRunResult(input: GetTaskRunResultHostInput): Promise<TaskRunResultSnapshot> {
+    const context = this.requireStoreContext(input.storeContext as TContext | undefined, 'getTaskRunResult');
+    const task = await this.store.loadTask(input.taskId, context);
+
+    const targetRun = await this.resolveTargetRun(task, input.runId, context);
+    const outputSummary = targetRun
+      ? await this.extractRunOutputSummary(task, targetRun, context)
+      : undefined;
+
+    const evidences = await this.loadEvidencesForTask(task.id, input.runId, context);
+    const approvals = await this.loadApprovalsForTask(task, targetRun, context);
+
+    let runCausalChain: CausalChain | undefined;
+    if (targetRun?.metadata?.causalChain !== undefined) {
+      try {
+        runCausalChain = readCausalChain(targetRun.metadata.causalChain);
+      } catch {
+        runCausalChain = undefined;
+      }
+    }
+
+    return {
+      taskId: task.id,
+      taskStatus: task.status,
+      ...(task.title ? { title: task.title } : {}),
+      ...(targetRun
+        ? {
+          latestRun: {
+            runId: targetRun.id,
+            status: targetRun.status,
+            ...(outputSummary ? { outputSummary } : {}),
+            ...(targetRun.error ? { error: targetRun.error } : {}),
+            ...(targetRun.startedAt !== undefined ? { startedAt: targetRun.startedAt } : {}),
+            ...(targetRun.completedAt !== undefined ? { completedAt: targetRun.completedAt } : {}),
+            ...(runCausalChain ? { causalChain: runCausalChain } : {}),
+          },
+        }
+        : {}),
+      evidences,
+      approvals,
+    };
+  }
+
+  public async submitReviewReport(input: SubmitReviewReportHostInput): Promise<SubmitReviewReportResult> {
+    const context = this.requireStoreContext(input.storeContext as TContext | undefined, 'submitReviewReport');
+    if (typeof this.store.saveReport !== 'function') {
+      throw new Error('Configured ChatKitStore does not support Report persistence');
+    }
+
+    const taskId = nonEmptyString(input.taskId);
+    if (!taskId) {
+      throw new SuperAgentOrchestrationError('INVALID_ARGUMENT', 'taskId must be a non-empty string');
+    }
+
+    const task = await this.tryLoadTask(taskId, context)
+      ?? (await this.store.listTasks({}, context)).find((candidate) => sameTaskRefId(candidate.id, taskId));
+    if (!task || !this.isTaskWithinOwnerScope(task, context)) {
+      throw new SuperAgentOrchestrationError(
+        'TASK_NOT_FOUND',
+        `Task not found in current owner scope: ${taskId}`,
+      );
+    }
+
+    let runId = input.runId?.trim() || undefined;
+    if (!runId) {
+      const latest = (await this.store.listRuns({ task: task.id, limit: 1 }, context))[0];
+      runId = latest?.id;
+    }
+
+    const now = new Date();
+    const saved = await this.store.saveReport(context, {
+      reportKind: ReportKind.REVIEW,
+      status: ReportStatus.PUBLISHED,
+      outcome: input.reportOutcome,
+      about: task.id,
+      task: task.id,
+      ...(runId ? { run: runId } : {}),
+      ...(task.thread ? { thread: task.thread } : {}),
+      evidence: input.evidenceIds,
+      summary: input.summary,
+      reviewer: toAgentActorUri(input.reviewerAgentId),
+      actor: toAgentActorUri(input.reviewerAgentId),
+      publishedAt: now,
+      createdAt: now,
+      updatedAt: now,
+      metadata: {
+        reviewerAgentId: input.reviewerAgentId,
+        verdict: input.verdict,
+        findings: input.findings,
+        ...(input.nextAction ? { nextAction: input.nextAction } : {}),
+        causalChain: input.causalChain,
+      },
+    });
+
+    return {
+      reportId: saved.id,
+      taskId: task?.id ?? input.taskId,
+      ...(saved.run ?? runId ? { runId: saved.run ?? runId } : {}),
+      verdict: input.verdict,
+      reportOutcome: input.reportOutcome,
+      summary: saved.summary,
+      evidenceIds: saved.evidence,
+      findings: input.findings,
+      ...(input.nextAction ? { nextAction: input.nextAction } : {}),
+      createdAt: saved.createdAt.toISOString(),
+    };
+  }
+
+  public async listTasks(input: ListTasksHostInput): Promise<ListTasksResult> {
+    const context = this.requireStoreContext(input.storeContext as TContext | undefined, 'listTasks');
+    const statusFilter = input.status ?? 'all';
+    const limit = clampListTasksLimit(input.limit);
+    const parentTaskIdFilter = nonEmptyString(input.parentTaskId);
+
+    const [allTasks, allRuns, allEvidences, allReports] = await Promise.all([
+      this.store.listTasks({}, context),
+      this.store.listRuns({}, context),
+      typeof this.store.listEvidence === 'function' ? this.store.listEvidence(context) : Promise.resolve([]),
+      typeof this.store.listReports === 'function' ? this.store.listReports(context) : Promise.resolve([]),
+    ]);
+
+    const latestRunByTask = new Map<string, RunRecordData>();
+    for (const run of allRuns) {
+      if (!run.task) {
+        continue;
+      }
+      const key = normalizeTaskRefId(run.task);
+      const existing = latestRunByTask.get(key);
+      if (
+        !existing
+        || run.createdAt > existing.createdAt
+        || (run.createdAt === existing.createdAt && run.id.localeCompare(existing.id) > 0)
+      ) {
+        latestRunByTask.set(key, run);
+      }
+    }
+
+    const evidenceCountByTask = new Map<string, number>();
+    for (const evidence of allEvidences) {
+      if (!evidence.task) {
+        continue;
+      }
+      const key = normalizeTaskRefId(evidence.task);
+      evidenceCountByTask.set(key, (evidenceCountByTask.get(key) ?? 0) + 1);
+    }
+
+    const reportCountByTask = new Map<string, number>();
+    for (const report of allReports) {
+      if (!report.task) {
+        continue;
+      }
+      const key = normalizeTaskRefId(report.task);
+      reportCountByTask.set(key, (reportCountByTask.get(key) ?? 0) + 1);
+    }
+
+    const filtered = allTasks
+      .filter((task) => this.isTaskWithinOwnerScope(task, context))
+      .filter((task) => {
+        if (parentTaskIdFilter) {
+          const taskParent = nonEmptyString(task.metadata?.parentTaskId);
+          if (!taskParent || !sameTaskRefId(taskParent, parentTaskIdFilter)) {
+            return false;
+          }
+        }
+        if (statusFilter === 'all') {
+          return true;
+        }
+        if (statusFilter === 'active') {
+          return !isTerminalTaskStatus(task.status);
+        }
+        if (statusFilter === 'running') {
+          const latestRun = latestRunByTask.get(normalizeTaskRefId(task.id));
+          return !isTerminalTaskStatus(task.status) && latestRun?.status === RunStatus.RUNNING;
+        }
+        if (statusFilter === 'completed') {
+          return task.status === TaskStatus.COMPLETED;
+        }
+        if (statusFilter === 'failed') {
+          return task.status === TaskStatus.FAILED;
+        }
+        return task.status === TaskStatus.CANCELLED;
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || b.id.localeCompare(a.id));
+
+    const total = filtered.length;
+    const page = filtered.slice(0, limit);
+    const items: SuperAgentTaskProgressItem[] = [];
+
+    for (const task of page) {
+      const canonicalKey = normalizeTaskRefId(task.id);
+      const latestRun = latestRunByTask.get(canonicalKey);
+      const outputSummary = latestRun
+        ? await this.extractRunOutputSummary(task, latestRun, context)
+        : undefined;
+      const meta = task.metadata ?? {};
+      const agentId = nonEmptyString(meta.agentId);
+      const agentRole: AgentRole | undefined = meta.agentRole === 'superagent' || meta.agentRole === 'worker'
+        ? meta.agentRole
+        : undefined;
+      const parentTaskId = nonEmptyString(meta.parentTaskId);
+      const ownedPaths = readStringArray(meta.ownedPaths);
+      const dependsOnTaskIds = readStringArray(meta.dependsOnTaskIds);
+      const supersededByTaskId = nonEmptyString(meta.supersededByTaskId);
+      const supersedesTaskId = nonEmptyString(meta.supersedesTaskId);
+
+      items.push({
+        taskId: task.id,
+        ...(task.title ? { title: task.title } : {}),
+        status: task.status,
+        ...(agentId ? { agentId } : {}),
+        ...(agentRole ? { agentRole } : {}),
+        ...(parentTaskId ? { parentTaskId } : {}),
+        ...(ownedPaths?.length ? { ownedPaths } : {}),
+        ...(dependsOnTaskIds?.length ? { dependsOnTaskIds } : {}),
+        ...(supersededByTaskId ? { supersededByTaskId } : {}),
+        ...(supersedesTaskId ? { supersedesTaskId } : {}),
+        ...(latestRun
+          ? {
+            latestRun: {
+              runId: latestRun.id,
+              status: latestRun.status,
+              ...(outputSummary ? { outputSummary } : {}),
+            },
+          }
+          : {}),
+        evidenceCount: evidenceCountByTask.get(canonicalKey) ?? 0,
+        reportCount: reportCountByTask.get(canonicalKey) ?? 0,
+        createdAt: task.createdAt,
+        updatedAt: task.updatedAt,
+      });
+    }
+
+    return {
+      tasks: items,
+      total,
+    };
+  }
+
+  public async cancelTaskRun(input: CancelTaskRunHostInput): Promise<CancelTaskRunResult> {
+    const context = this.requireStoreContext(input.storeContext as TContext | undefined, 'cancelTaskRun');
+    const taskId = nonEmptyString(input.taskId);
+    const reason = nonEmptyString(input.reason);
+    if (!taskId) {
+      throw new SuperAgentOrchestrationError('INVALID_ARGUMENT', 'taskId must be a non-empty string');
+    }
+    if (!reason) {
+      throw new SuperAgentOrchestrationError('INVALID_ARGUMENT', 'reason must be a non-empty string');
+    }
+    if (input.callerTaskId && sameTaskRefId(taskId, input.callerTaskId)) {
+      throw new SuperAgentOrchestrationError(
+        'SELF_CANCELLATION_FORBIDDEN',
+        'Cannot cancel the currently executing SuperAgent task',
+      );
+    }
+
+    const task = await this.tryLoadTask(taskId, context)
+      ?? (await this.store.listTasks({}, context)).find((candidate) => sameTaskRefId(candidate.id, taskId));
+    if (!task || !this.isTaskWithinOwnerScope(task, context)) {
+      throw new SuperAgentOrchestrationError(
+        'TASK_NOT_FOUND',
+        `Task not found in current owner scope: ${taskId}`,
+      );
+    }
+
+    const runs = await this.store.listRuns({ task: task.id }, context);
+    if (input.callerRunId && runs.some((run) => run.id === input.callerRunId)) {
+      throw new SuperAgentOrchestrationError(
+        'SELF_CANCELLATION_FORBIDDEN',
+        'Cannot cancel the currently executing SuperAgent run',
+      );
+    }
+
+    const cancelRunFn = this.options.cancelRun ?? cancelRun;
+    const cancelledRunIds: string[] = [];
+    for (const run of runs) {
+      if (['queued', 'running', 'waiting_input', 'waiting_runner'].includes(run.status)) {
+        await cancelRunFn({
+          store: this.store,
+          runId: run.id,
+          context,
+          resourceIri: (record) => record.id,
+        });
+        await this.options.emitRunCancel?.(run.id);
+        cancelledRunIds.push(run.id);
+      }
+    }
+
+    const previousStatus = task.status;
+    const alreadyTerminal = isTerminalTaskStatus(previousStatus);
+    const existingMeta = task.metadata ?? {};
+    const existingReason = nonEmptyString(existingMeta.cancelledReason);
+    const nextReason = existingReason ?? reason;
+    const nextSupersededByTaskId = nonEmptyString(input.supersededByTaskId)
+      ?? nonEmptyString(existingMeta.supersededByTaskId);
+    const nextStatus = alreadyTerminal ? previousStatus : TaskStatus.CANCELLED;
+
+    const updatedTask: TaskRecordData = {
+      ...task,
+      status: nextStatus,
+      metadata: {
+        ...existingMeta,
+        cancelledReason: nextReason,
+        superseded: true,
+        ...(nextSupersededByTaskId ? { supersededByTaskId: nextSupersededByTaskId } : {}),
+      },
+      updatedAt: nowTimestamp(),
+    };
+    await this.store.saveTask(updatedTask, context);
+
+    return {
+      taskId: updatedTask.id,
+      previousStatus,
+      taskStatus: updatedTask.status,
+      cancelledRunIds,
+      alreadyTerminal,
+      reason: nextReason,
+      superseded: true,
+      ...(nextSupersededByTaskId ? { supersededByTaskId: nextSupersededByTaskId } : {}),
+    };
+  }
+
+  /**
+   * Handle terminal `xpod/run.finished` events:
+   * 1. Suppress stale callbacks for cancelled/superseded tasks so obsolete
+   *    worker outputs never pollute Pod Evidence or wake SuperAgent.
+   * 2. Auto-persist a durable Pod `Evidence` record (idempotently per `runId`) for
+   *    finished child Worker runs (`agentRole !== 'superagent'` with `parentTaskId`).
+   * 3. Run `prepareReverseWakeFromRunFinished` (CausalChain cycle & `maxHops` breaker).
+   * 4. Wake the target SuperAgent review Run with Worker run/evidence context.
+   *
+   * Ordinary tasks without `parentTaskId` or `notifyAgentId` exit immediately with zero I/O.
+   */
+  public async handleRunFinished(
+    event: RunFinishedEventData,
+    context: TContext,
+  ): Promise<SuperAgentRunFinishedOutcome> {
+    if (!event.parentTaskId && !event.notifyAgentId) {
+      return { evidenceIds: [], woken: false, blocked: false };
+    }
+
+    const sourceTask = event.taskId ? await this.tryLoadTask(event.taskId, context) : undefined;
+    if (
+      sourceTask?.status === TaskStatus.CANCELLED
+      || sourceTask?.metadata?.superseded === true
+      || (event.status === 'cancelled' && Boolean(sourceTask?.metadata?.supersededByTaskId))
+    ) {
+      this.logger.info(
+        `Suppressed reverse wake for superseded/cancelled task ${event.taskId ?? event.runId} (run ${event.runId})`,
+      );
+      return {
+        evidenceIds: [],
+        woken: false,
+        blocked: true,
+        errorCode: 'SUPERSEDED_OR_CANCELLED_TASK',
+      };
+    }
+
+    const sourceRun = await this.tryLoadRun(event.runId, context);
+    const effectiveRole = this.resolveFinishedRunRole(event, sourceTask, sourceRun);
+
+    const evidenceIds = (effectiveRole !== 'superagent' && Boolean(event.parentTaskId))
+      ? await this.ensureWorkerTerminalEvidence(event, context)
+      : [];
+
+    if (sourceTask?.metadata?.notifyOnFinish === false || sourceRun?.metadata?.notifyOnFinish === false) {
+      return { evidenceIds, woken: false, blocked: false };
+    }
+
+    const decision = prepareReverseWakeFromRunFinished(event);
+    if (!decision.shouldWake) {
+      if (decision.blocked) {
+        this.logger.warn(
+          `Blocked reverse wake for run ${event.runId} (${decision.error.code}): ${decision.error.message}`,
+        );
+        await this.options.onReverseWakeBlocked?.(decision.error, event, context);
+        return {
+          evidenceIds,
+          woken: false,
+          blocked: true,
+          errorCode: decision.error.code,
+        };
+      }
+      return { evidenceIds, woken: false, blocked: false };
+    }
+
+    const request = decision.request;
+    const parentTask = request.parentTaskId
+      ? await this.tryLoadTask(request.parentTaskId, context)
+      : undefined;
+
+    const resolvedBinding = await this.resolveInheritedAuthBinding({
+      parentTask: sourceTask?.authBinding ? sourceTask : parentTask,
+      parentRun: sourceRun,
+      parentTaskId: request.parentTaskId ?? request.sourceTaskId,
+      parentRunId: request.parentRunId ?? request.sourceRunId,
+      context,
+    });
+    const authBinding = resolvedBinding.binding;
+    const executionContext = await this.resolveBoundExecutionContext(resolvedBinding, context);
+    this.options.contextRecorder?.(executionContext);
+
+    const inheritedBudget = clampInheritedBudget(
+      readBudgetLimits(parentTask?.metadata?.budget),
+      readBudgetLimits(sourceTask?.metadata?.budget),
+    );
+    const targetRole: AgentRole = request.targetAgentId.trim().toLowerCase() === 'superagent'
+      ? 'superagent'
+      : 'worker';
+
+    const evidenceSuffix = evidenceIds.length > 0
+      ? `\nRecorded evidence IDs: ${evidenceIds.join(', ')}`
+      : '';
+    const reviewPrompt = `${request.reviewPrompt}${evidenceSuffix}`;
+
+    const taskService = this.getTaskServiceFn();
+    const created = await taskService.createTask({
+      title: `Review ${request.sourceAgentId} (${request.sourceStatus})`,
+      prompt: reviewPrompt,
+      workspace: request.workspace,
+      runner: 'pi:pi',
+      triggerKind: TaskTriggerKind.ONCE,
+      authBinding,
+      agentId: request.targetAgentId,
+      agentRole: targetRole,
+      parentTaskId: request.parentTaskId ?? request.sourceTaskId,
+      parentRunId: request.sourceRunId,
+      notifyAgentId: undefined,
+      causalChain: request.causalChain,
+      background: this.wakeInBackground,
+      metadata: {
+        reverseWake: {
+          sourceTaskId: request.sourceTaskId,
+          sourceRunId: request.sourceRunId,
+          sourceAgentId: request.sourceAgentId,
+          sourceStatus: request.sourceStatus,
+          evidenceIds,
+        },
+        ...(inheritedBudget ? { budget: inheritedBudget } : {}),
+      },
+    }, executionContext);
+
+    await this.options.onReverseWake?.(
+      request,
+      {
+        taskId: created.task.id,
+        runId: created.run?.id,
+        evidenceIds,
+      },
+      event,
+      executionContext,
+    );
+
+    return {
+      evidenceIds,
+      woken: true,
+      blocked: false,
+      wakeTaskId: created.task.id,
+      ...(created.run?.id ? { wakeRunId: created.run.id } : {}),
+    };
+  }
+
+  private async ensureWorkerTerminalEvidence(
+    event: RunFinishedEventData,
+    context: TContext,
+  ): Promise<string[]> {
+    if (typeof this.store.saveEvidence !== 'function') {
+      return [];
+    }
+    if (typeof this.store.listEvidence === 'function') {
+      const existing = await this.store.listEvidence(context, { runId: event.runId });
+      if (existing.length > 0) {
+        return existing.map((item) => item.id);
+      }
+    }
+
+    const summary = event.outputSummary?.trim()
+      || event.error?.trim()
+      || `Worker "${event.agentId}" finished run ${event.runId} with status ${event.status}`;
+    const saved = await this.store.saveEvidence(context, {
+      evidenceKind: EvidenceKind.RUNTIME_LOG,
+      about: event.taskId ?? event.runId,
+      ...(event.taskId ? { task: event.taskId } : {}),
+      run: event.runId,
+      thread: event.threadId,
+      summary,
+      source: event.workspace,
+      actor: toAgentActorUri(event.agentId),
+      outcome: event.status,
+      metadata: {
+        runId: event.runId,
+        ...(event.taskId ? { taskId: event.taskId } : {}),
+        ...(event.parentTaskId ? { parentTaskId: event.parentTaskId } : {}),
+        ...(event.parentRunId ? { parentRunId: event.parentRunId } : {}),
+        agentId: event.agentId,
+        status: event.status,
+        workspace: event.workspace,
+        ...(event.outputSummary ? { outputSummary: event.outputSummary } : {}),
+        ...(event.error ? { error: event.error } : {}),
+        ...(event.causalChain ? { causalChain: event.causalChain } : {}),
+      },
+    });
+    return [saved.id];
+  }
+
+  private resolveFinishedRunRole(
+    event: RunFinishedEventData,
+    task: TaskRecordData | undefined,
+    run: RunRecordData | undefined,
+  ): AgentRole {
+    const runRole = run?.metadata?.agentRole;
+    if (runRole === 'superagent' || runRole === 'worker') {
+      return runRole;
+    }
+    const taskRole = task?.metadata?.agentRole;
+    if (taskRole === 'superagent' || taskRole === 'worker') {
+      return taskRole;
+    }
+    if (event.agentId.trim().toLowerCase() === 'superagent') {
+      return 'superagent';
+    }
+    return 'worker';
+  }
+
+  private buildWorkerPrompt(instruction: string, contextRefs?: string[], ownedPaths?: string[]): string {
+    const sections = [instruction.trim()];
+    if (ownedPaths && ownedPaths.length > 0) {
+      sections.push(`Owned workspace paths:\n${ownedPaths.map((entry) => `- ${entry}`).join('\n')}`);
+    }
+    if (contextRefs && contextRefs.length > 0) {
+      sections.push(`Context references:\n${contextRefs.map((ref) => `- ${ref}`).join('\n')}`);
+    }
+    return sections.join('\n\n');
+  }
+
+  private isTaskWithinOwnerScope(task: TaskRecordData, context: TContext): boolean {
+    const auth = context.auth as { type?: unknown; webId?: unknown } | undefined;
+    const callerWebId = auth?.type === 'solid' && typeof auth.webId === 'string' && auth.webId.trim().length > 0
+      ? auth.webId.trim()
+      : undefined;
+    const taskWebId = nonEmptyString(task.authBinding?.webId);
+    if (callerWebId && taskWebId && callerWebId !== taskWebId) {
+      return false;
+    }
+    return true;
+  }
+
+  private requireStoreContext(context: TContext | undefined, operation: string): TContext {
+    const resolved = context ?? this.options.getDefaultContext?.();
+    if (!resolved) {
+      throw new Error(`SuperAgentHost.${operation} requires a StoreContext`);
+    }
+    return resolved;
+  }
+
+  private async tryLoadTask(taskId: string, context: TContext): Promise<TaskRecordData | undefined> {
+    try {
+      return await this.store.loadTask(taskId, context);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async tryLoadRun(runId: string, context: TContext): Promise<RunRecordData | undefined> {
+    try {
+      return await this.store.loadRun(runId, context);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async tryLoadParentTask(
+    parentTaskId: string | undefined,
+    parentRunId: string | undefined,
+    context: TContext,
+  ): Promise<TaskRecordData | undefined> {
+    if (parentTaskId) {
+      const direct = await this.tryLoadTask(parentTaskId, context);
+      if (direct) {
+        return direct;
+      }
+    }
+    if (parentRunId) {
+      const run = await this.tryLoadRun(parentRunId, context);
+      if (run?.task) {
+        return this.tryLoadTask(run.task, context);
+      }
+    }
+    return undefined;
+  }
+
+  private async resolveInheritedAuthBinding(input: {
+    parentTask?: TaskRecordData;
+    parentRun?: RunRecordData;
+    parentTaskId?: string;
+    parentRunId?: string;
+    context: TContext;
+  }): Promise<{ binding: TaskAuthBindingSnapshot; requireResolvedContext: boolean }> {
+    if (input.parentTask?.authBinding) {
+      return { binding: input.parentTask.authBinding, requireResolvedContext: true };
+    }
+    const runBinding = input.parentRun?.metadata?.authBinding as TaskAuthBindingSnapshot | undefined;
+    if (runBinding && typeof runBinding.id === 'string' && runBinding.id.trim().length > 0) {
+      return { binding: runBinding, requireResolvedContext: true };
+    }
+    const resolved = await this.options.resolveAuthBinding?.({
+      parentTaskId: input.parentTaskId,
+      parentRunId: input.parentRunId,
+      context: input.context,
+    });
+    if (resolved) {
+      return { binding: resolved, requireResolvedContext: true };
+    }
+
+    const auth = input.context.auth as {
+      type?: unknown;
+      webId?: unknown;
+      clientId?: unknown;
+      taskCredential?: { credentialRef?: unknown };
+    } | undefined;
+    const contextTaskCredential = input.context.taskCredential as { credentialRef?: unknown } | undefined;
+    const webId = auth?.type === 'solid' && typeof auth.webId === 'string' && auth.webId.trim().length > 0
+      ? auth.webId.trim()
+      : undefined;
+    const credentialRef = typeof contextTaskCredential?.credentialRef === 'string' && contextTaskCredential.credentialRef.trim().length > 0
+      ? contextTaskCredential.credentialRef.trim()
+      : (typeof auth?.taskCredential?.credentialRef === 'string' && auth.taskCredential.credentialRef.trim().length > 0
+        ? auth.taskCredential.credentialRef.trim()
+        : undefined);
+    const clientId = typeof auth?.clientId === 'string' && auth.clientId.trim().length > 0
+      ? auth.clientId.trim()
+      : undefined;
+
+    if (webId && credentialRef) {
+      return {
+        binding: {
+          id: credentialRef,
+          kind: TaskAuthBindingKind.SOLID_CLIENT_CREDENTIALS,
+          webId,
+          clientId: clientId ?? 'task-credential',
+          status: TaskAuthBindingStatus.ACTIVE,
+          createdAt: nowTimestamp(),
+        },
+        requireResolvedContext: true,
+      };
+    }
+
+    const explicitBindingId = typeof input.context.authBindingId === 'string' && input.context.authBindingId.trim().length > 0
+      ? input.context.authBindingId.trim()
+      : undefined;
+    if (webId && clientId) {
+      return {
+        binding: {
+          id: explicitBindingId ?? 'task-auth-inline',
+          kind: TaskAuthBindingKind.SOLID_CLIENT_CREDENTIALS,
+          webId,
+          clientId,
+          status: TaskAuthBindingStatus.ACTIVE,
+          createdAt: nowTimestamp(),
+        },
+        requireResolvedContext: Boolean(explicitBindingId),
+      };
+    }
+
+    throw new Error('Unable to resolve TaskAuthBinding for SuperAgent child/review task');
+  }
+
+  private async resolveBoundExecutionContext(
+    resolved: { binding: TaskAuthBindingSnapshot; requireResolvedContext: boolean },
+    baseContext: TContext,
+  ): Promise<TContext> {
+    const authBinding = resolved.binding;
+    if (
+      authBinding.status !== TaskAuthBindingStatus.ACTIVE
+      || (authBinding.expiresAt !== undefined && authBinding.expiresAt <= nowTimestamp())
+    ) {
+      throw new Error(`Task auth binding is inactive or expired: ${authBinding.id}`);
+    }
+    if (this.options.resolveRunContext && authBinding.id) {
+      const bound = await this.options.resolveRunContext(authBinding.id, baseContext);
+      if (bound) {
+        return stripEphemeralAiConnection(bound);
+      }
+      if (resolved.requireResolvedContext) {
+        throw new Error(`Bound task credential is unavailable or revoked: ${authBinding.id}`);
+      }
+    }
+    return stripEphemeralAiConnection(baseContext);
+  }
+
+  private async resolveTargetRun(
+    task: TaskRecordData,
+    runId: string | undefined,
+    context: TContext,
+  ): Promise<RunRecordData | undefined> {
+    if (runId) {
+      const direct = await this.tryLoadRun(runId, context);
+      if (direct) {
+        if (direct.task && direct.task !== task.id) {
+          throw new Error(`Run ${runId} does not belong to task ${task.id}`);
+        }
+        return direct;
+      }
+    }
+    const runs = await this.store.listRuns({ task: task.id, limit: 1 }, context);
+    return runs[0];
+  }
+
+  private async extractRunOutputSummary(
+    task: TaskRecordData,
+    run: RunRecordData,
+    context: TContext,
+  ): Promise<string | undefined> {
+    const threadRef = toThreadRef({ thread_id: task.thread || run.thread });
+    const assistantItemId = typeof run.metadata?.assistantItemId === 'string'
+      ? run.metadata.assistantItemId
+      : undefined;
+    if (assistantItemId) {
+      try {
+        const item = await this.store.loadItem(threadRef, assistantItemId, context);
+        if (item.type === 'assistant_message') {
+          const text = extractAssistantMessageText((item as AssistantMessageItem).content).trim();
+          if (text) {
+            return text;
+          }
+        }
+      } catch {
+        // Fall through to thread item scan / run steps.
+      }
+    }
+
+    try {
+      const items = await this.store.loadThreadItems(threadRef, undefined, 200, 'desc', context);
+      const latestAssistant = items.data.find((item): item is AssistantMessageItem => item.type === 'assistant_message');
+      if (latestAssistant) {
+        const text = extractAssistantMessageText(latestAssistant.content).trim();
+        if (text) {
+          return text;
+        }
+      }
+    } catch {
+      // Fall through to run steps.
+    }
+
+    try {
+      const steps = await this.store.loadRunSteps(run.id, context);
+      const deltaText = steps
+        .filter((step) => step.type === RunStepType.TEXT_DELTA)
+        .map((step) => {
+          const delta = step.data?.delta;
+          return typeof delta === 'string' ? delta : (step.message ?? '');
+        })
+        .join('')
+        .trim();
+      if (deltaText) {
+        return deltaText;
+      }
+    } catch {
+      // Fall through to run error.
+    }
+
+    return run.error?.trim() || undefined;
+  }
+
+  private async loadEvidencesForTask(
+    taskId: string,
+    runId: string | undefined,
+    context: TContext,
+  ): Promise<TaskRunEvidenceSummary[]> {
+    if (typeof this.store.listEvidence !== 'function') {
+      return [];
+    }
+    const records = await this.store.listEvidence(context, {
+      taskId,
+      ...(runId ? { runId } : {}),
+    });
+    return records.map((record) => ({
+      id: record.id,
+      evidenceKind: record.evidenceKind,
+      ...(record.summary ? { summary: record.summary } : {}),
+      ...(record.source ? { source: record.source } : {}),
+      ...(record.outcome ? { outcome: record.outcome } : {}),
+      createdAt: record.createdAt instanceof Date ? record.createdAt.toISOString() : record.createdAt,
+    }));
+  }
+
+  private async loadApprovalsForTask(
+    task: TaskRecordData,
+    run: RunRecordData | undefined,
+    context: TContext,
+  ): Promise<TaskRunApprovalSummary[]> {
+    const threadId = task.thread || run?.thread;
+    if (!threadId) {
+      return [];
+    }
+
+    let items: ClientToolCallItem[];
+    try {
+      const page = await this.store.loadThreadItems(toThreadRef({ thread_id: threadId }), undefined, 200, 'asc', context);
+      items = page.data.filter((item): item is ClientToolCallItem =>
+        item.type === 'client_tool_call'
+        && item.name === 'request_approval'
+        && (!run || !item.metadata?.runId || item.metadata.runId === run.id));
+    } catch {
+      return [];
+    }
+
+    const waitingTool = run?.metadata?.waitingTool as { itemId?: string; approval?: string } | undefined;
+    const summaries: TaskRunApprovalSummary[] = [];
+
+    for (const item of items) {
+      const parsedArgs = parseJsonRecord(item.arguments);
+      const parsedOutput = parseJsonRecord(item.output);
+      const approvalIri = (typeof item.metadata?.approval === 'string' && item.metadata.approval)
+        || (waitingTool?.itemId === item.id && typeof waitingTool.approval === 'string' ? waitingTool.approval : undefined)
+        || (typeof parsedOutput?.approval === 'string' ? parsedOutput.approval : undefined);
+
+      if (approvalIri && typeof this.store.readTaskApproval === 'function') {
+        try {
+          const row = await this.store.readTaskApproval(approvalIri, context);
+          if (row) {
+            summaries.push({
+              id: approvalIri,
+              status: String(row.status),
+              toolName: row.toolName ?? item.name,
+              ...(row.target ? { target: row.target } : {}),
+              ...(row.action ? { action: row.action } : {}),
+              ...(row.risk ? { risk: row.risk } : {}),
+              ...(row.decisionBy ? { decisionBy: row.decisionBy } : {}),
+              ...(row.resolvedAt ? { resolvedAt: row.resolvedAt instanceof Date ? row.resolvedAt.toISOString() : String(row.resolvedAt) } : {}),
+            });
+            continue;
+          }
+        } catch {
+          // Fall back to checkpoint item projection.
+        }
+      }
+
+      const decisionStatus = typeof parsedOutput?.decision === 'string'
+        ? parsedOutput.decision
+        : (item.status === 'pending' ? 'pending' : (item.status ?? 'pending'));
+      summaries.push({
+        id: approvalIri ?? item.call_id ?? item.id,
+        status: decisionStatus,
+        toolName: item.name,
+        ...(typeof parsedArgs?.target === 'string' ? { target: parsedArgs.target } : {}),
+        ...(typeof parsedArgs?.action === 'string' ? { action: parsedArgs.action } : {}),
+        ...(typeof parsedArgs?.risk === 'string' ? { risk: parsedArgs.risk } : {}),
+      });
+    }
+
+    return summaries;
+  }
+}
+
+function toAgentActorUri(agentId: string): string {
+  const trimmed = agentId.trim();
+  if (/^[a-z][a-z0-9+.-]*:/iu.test(trimmed)) {
+    return trimmed;
+  }
+  return `urn:xpod:agent:${encodeURIComponent(trimmed || 'agent')}`;
+}
+
+function stripEphemeralAiConnection<TContext extends StoreContext>(context: TContext): TContext {
+  if (!('aiConnection' in context)) {
+    return context;
+  }
+  const copy = { ...context };
+  delete (copy as Record<string, unknown>).aiConnection;
+  return copy;
+}
+
+function readBudgetLimits(value: unknown): SuperAgentBudgetLimits | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  const result: SuperAgentBudgetLimits = {};
+  if (typeof record.maxRuns === 'number' && Number.isFinite(record.maxRuns) && record.maxRuns > 0) {
+    result.maxRuns = Math.floor(record.maxRuns);
+  }
+  if (typeof record.maxTokens === 'number' && Number.isFinite(record.maxTokens) && record.maxTokens > 0) {
+    result.maxTokens = Math.floor(record.maxTokens);
+  }
+  if (typeof record.maxDurationMs === 'number' && Number.isFinite(record.maxDurationMs) && record.maxDurationMs > 0) {
+    result.maxDurationMs = Math.floor(record.maxDurationMs);
+  }
+  if (typeof record.maxCostUsd === 'number' && Number.isFinite(record.maxCostUsd) && record.maxCostUsd > 0) {
+    result.maxCostUsd = record.maxCostUsd;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function parseJsonRecord(value: string | undefined): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'string') {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeOptionalStringList(values: unknown): string[] | undefined {
+  if (!Array.isArray(values)) {
+    return undefined;
+  }
+  const normalized = values
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  return normalized.length > 0 ? Array.from(new Set(normalized)) : undefined;
+}
+
+function readStringArray(value: unknown): string[] | undefined {
+  return normalizeOptionalStringList(value);
+}
+
+function readNormalizedOwnedPaths(value: unknown): string[] | undefined {
+  const raw = readStringArray(value);
+  if (!raw) {
+    return undefined;
+  }
+  try {
+    return normalizeOwnedPaths(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeWorkspaceRef(workspace: string): string {
+  return workspace.trim().replace(/\/+$/u, '');
+}
+
+function isTerminalTaskStatus(status: string): boolean {
+  return status === TaskStatus.COMPLETED
+    || status === TaskStatus.FAILED
+    || status === TaskStatus.CANCELLED;
+}
+
+function clampListTasksLimit(limit: number | undefined): number {
+  if (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 1) {
+    return DEFAULT_LIST_TASKS_LIMIT;
+  }
+  return Math.min(Math.floor(limit), MAX_LIST_TASKS_LIMIT);
+}

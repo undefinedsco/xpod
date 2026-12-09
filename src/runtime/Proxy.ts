@@ -61,10 +61,88 @@ const SOLID_LOCAL_ROUTE_HEADERS = [
   SOLID_LOCAL_ROUTE_LOCAL_URL_HEADER,
 ] as const;
 
+/**
+ * Relays a premature downstream disconnect to the outbound request that
+ * `http-proxy` opened for it.
+ *
+ * `http-proxy` only forwards a client abort while the upload is incomplete
+ * (`IncomingMessage.aborted`) and only destroys the upstream response once
+ * headers arrived (`proxyRes`). A client that closes after a complete upload
+ * but before the upstream answered therefore used to leave the outbound
+ * request - and the provider stream behind it - open.
+ */
+class DownstreamDisconnect {
+  private readonly downstream: http.ServerResponse;
+  private outboundRequest?: http.ClientRequest;
+  private upstreamResponse?: http.IncomingMessage;
+  /** Downstream closed before its response was fully flushed. */
+  private premature = false;
+  private settled = false;
+  private readonly handleClose = (): void => this.onDownstreamClose();
+  private readonly handleFinish = (): void => this.dispose();
+
+  public constructor(downstream: http.ServerResponse) {
+    this.downstream = downstream;
+    downstream.once('close', this.handleClose);
+    downstream.once('finish', this.handleFinish);
+    // A disconnect can beat the first `proxyReq`/`proxyRes` hook.
+    if (downstream.destroyed) this.onDownstreamClose();
+  }
+
+  /** Called from the proxy's `proxyReq` hook, before any response exists. */
+  public attachOutboundRequest(outboundRequest: http.ClientRequest): void {
+    this.outboundRequest = outboundRequest;
+    if (this.premature) this.abortOutbound();
+  }
+
+  /** Fallback for requests whose `proxyReq` event `http-proxy` skipped. */
+  public attachUpstreamResponse(upstreamResponse: http.IncomingMessage): void {
+    this.upstreamResponse = upstreamResponse;
+    if (this.premature) this.abortOutbound();
+  }
+
+  /** Removes downstream listeners; safe to call repeatedly and on success. */
+  public dispose(): void {
+    if (this.settled) return;
+    this.settled = true;
+    this.downstream.off('close', this.handleClose);
+    this.downstream.off('finish', this.handleFinish);
+  }
+
+  private onDownstreamClose(): void {
+    // Node emits `close` after a normal end too; only a close before the
+    // response was fully flushed is a premature client disconnect. Bun also
+    // reports `writableFinished` for an ordinary completed response.
+    if (this.downstream.writableFinished || this.downstream.writableEnded) {
+      this.dispose();
+      return;
+    }
+    this.premature = true;
+    this.abortOutbound();
+    this.dispose();
+  }
+
+  private abortOutbound(): void {
+    // Destroying the outbound request closes its socket in both Node and Bun,
+    // including the interval before upstream headers existed. The upstream
+    // response is a fallback for connections that never emitted `proxyReq`.
+    const outbound = this.outboundRequest;
+    if (outbound && !outbound.destroyed) {
+      outbound.destroy();
+      return;
+    }
+    if (this.upstreamResponse && !this.upstreamResponse.destroyed) {
+      this.upstreamResponse.destroy();
+    }
+  }
+}
+
 export class GatewayProxy {
   private readonly logger = getLoggerFor(this);
   private proxy: httpProxy;
   private readonly proxyResponses = new WeakMap<http.IncomingMessage, http.IncomingMessage>();
+  /** Downstream disconnect relay for each in-flight proxied request. */
+  private readonly downstreamDisconnects = new WeakMap<http.IncomingMessage, DownstreamDisconnect>();
   private server: http.Server;
   private targets: { css?: GatewayProxyTarget; api?: GatewayProxyTarget } = {};
   private readonly runtimeHost: RuntimeHost;
@@ -119,15 +197,28 @@ export class GatewayProxy {
 
     this.proxy.on('error', (err, req, res) => this.handleProxyError(err, req, res));
 
+    // `http-proxy` only exposes the outbound request through this hook. Track it
+    // so a disconnect before the upstream answers still closes that resource.
+    this.proxy.on('proxyReq', (proxyReq, req) => {
+      this.downstreamDisconnects.get(req)?.attachOutboundRequest(proxyReq);
+    });
+
     this.proxy.on('proxyRes', (proxyRes, req, res) => {
       this.proxyResponses.set(req, proxyRes);
-      proxyRes.once('close', () => this.proxyResponses.delete(req));
+      const outgoing = res as http.ServerResponse;
+      const disconnect = this.downstreamDisconnects.get(req);
+      // Safety net for the response phase: should `http-proxy` ever skip its
+      // `proxyReq` hook again, the relay can still abort the upstream stream.
+      disconnect?.attachUpstreamResponse(proxyRes);
+      proxyRes.once('close', () => {
+        this.proxyResponses.delete(req);
+        disconnect?.dispose();
+      });
       proxyRes.once('error', (err) => this.handleProxyError(err, req, res));
       this.normalizeProxiedCorsHeaders(req, proxyRes);
       this.sanitizeProxyResponseHeaders(req, proxyRes);
       const interceptedRequest = req as InterceptedRequest;
-      const outgoing = res as http.ServerResponse;
-      if (!interceptedRequest.__xpodInspectRootMutation || !outgoing || outgoing.headersSent) {
+      if (!interceptedRequest.__xpodInspectRootMutation || outgoing.headersSent) {
         return;
       }
 
@@ -158,6 +249,7 @@ export class GatewayProxy {
 
   private handleProxyError(err: Error, req: http.IncomingMessage, res: http.ServerResponse | Duplex): void {
     this.logger.error('Proxy error:', err);
+    this.downstreamDisconnects.get(req)?.dispose();
     if (!res || !('writeHead' in res)) return;
     // http-proxy copies headers before piping data. A parser error can arrive
     // between those steps, so terminate that stream before writing a new body.
@@ -373,6 +465,7 @@ export class GatewayProxy {
     const podDeletion = podDeletionRouteName(req.method, url) !== undefined;
     const apiHost = !podDeletion && this.isApiHost(originalHost);
     const apiPath = this.shouldRouteToApi(pathname, req.method);
+    const agentInvocationRequest = this.isAgentInvocationAuthorization(req.headers.authorization);
     const clientCanonicalUrl = originalClientLoopback
       ? this.firstHeaderValue(req.headers[SOLID_LOCAL_ROUTE_CANONICAL_URL_HEADER])
       : undefined;
@@ -402,9 +495,10 @@ export class GatewayProxy {
       req.headers['x-forwarded-proto'] = 'https';
     }
 
-    // API requests keep their signed ingress origin, including single-origin
-    // /api and /v1 clients. CSS canonicalization must not change the DPoP htu.
-    if (apiHost || apiPath) {
+    // API requests (and scoped agent invocation Pod proxy requests) keep their
+    // signed ingress origin, including single-origin /api and /v1 clients.
+    // CSS canonicalization must not change the DPoP htu.
+    if (apiHost || apiPath || (agentInvocationRequest && !pathname.startsWith('/service/'))) {
       if (originalHost) {
         req.headers.host = originalHost;
         req.headers['x-forwarded-host'] = originalHost;
@@ -468,7 +562,21 @@ export class GatewayProxy {
         return;
       }
       this.applyInternalAdminProxyHeaders(req, originalClientLoopback);
-      this.proxy.web(req, res, { target: this.toProxyTarget(this.targets.api) as any });
+      this.forwardToTarget(req, res, this.targets.api);
+      return;
+    }
+
+    // 2b. Scoped agent invocation tokens (`Bearer xpod_inv_v1.*`) targeting
+    // Solid Pod URLs are routed to the API server's PodInvocationProxyHandler
+    // so CSS never receives unverified agent invocation tokens directly.
+    // Never attach internal admin proxy attestation headers to untrusted agent traffic.
+    if (agentInvocationRequest) {
+      if (this.targets.api) {
+        this.forwardToTarget(req, res, this.targets.api);
+      } else {
+        res.writeHead(503);
+        res.end('API Service Not Available');
+      }
       return;
     }
 
@@ -487,13 +595,55 @@ export class GatewayProxy {
         // the user's DPoP proof against the actual ingress URL.
         this.applyInternalAdminProxyHeaders(req, originalClientLoopback);
       }
-      this.proxy.web(req, res, {
-        target: this.toProxyTarget(this.targets.css) as any,
-        ...(interceptedRequest.__xpodInspectRootMutation ? { selfHandleResponse: true } : {}),
-      } as any);
+      this.forwardToTarget(req, res, this.targets.css, interceptedRequest.__xpodInspectRootMutation
+        ? { selfHandleResponse: true }
+        : {});
     } else {
       res.writeHead(503);
       res.end('CSS Service Not Available');
+    }
+  }
+
+  private isAgentInvocationAuthorization(authorization: string | string[] | undefined): boolean {
+    const value = this.firstHeaderValue(authorization);
+    if (!value || !value.startsWith('Bearer ')) {
+      return false;
+    }
+    return value.slice(7).trim().startsWith('xpod_inv_v1.');
+  }
+
+  /**
+   * Starts a proxied request and arms the downstream disconnect relay.
+   *
+   * The relay is created before `proxy.web` so a client that closes while the
+   * outbound request is still connecting cannot race past the listener.
+   */
+  private forwardToTarget(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    target: GatewayProxyTarget,
+    options: httpProxy.ServerOptions = {},
+  ): void {
+    this.stripSatisfiedExpectation(req.headers);
+    this.downstreamDisconnects.set(req, new DownstreamDisconnect(res));
+    this.proxy.web(req, res, { ...options, target: this.toProxyTarget(target) as any } as any);
+  }
+
+  /**
+   * Drops an `Expect: 100-continue` that this listener already satisfied.
+   *
+   * Node/Bun answer the interim `100 Continue` from the Gateway's own HTTP
+   * server before the request handler runs, so the client is already uploading
+   * and never waits on the upstream. Forwarding the header would only ask the
+   * upstream for a second, now unobserved expectation - and `http-proxy` skips
+   * its `proxyReq` hook whenever the outbound request carries `expect`, which
+   * left the disconnect relay without the outbound request to close.
+   */
+  private stripSatisfiedExpectation(headers: http.IncomingHttpHeaders): void {
+    const expectation = headers.expect;
+    const value = Array.isArray(expectation) ? expectation.join(',') : expectation;
+    if (value?.toLowerCase().includes('100-continue')) {
+      delete headers.expect;
     }
   }
 

@@ -8,6 +8,13 @@ import type {
 } from './contract/ai-connections-client'
 import { isOAuthMode, isPendingAttempt } from './authorization-methods'
 
+export type BeginOfferingAuthorization = (
+  offering: AiProviderOffering,
+  mode: AiConnectionsMode,
+  method?: AiProviderAuthorizationMethod,
+  credentialId?: string,
+) => void
+
 /**
  * Lifecycle of the connect dialog: which offering is being connected, whether the
  * user is creating or editing, and the busy/error state the toolbar and the
@@ -23,6 +30,7 @@ export interface AiConnectDialogController {
   title: string
   editing?: AiProviderCredentialSummary
   authorizationOfferingId?: string
+  authorizationCredentialId?: string
   error?: string
   saving: boolean
   /** Open the dialog on a blank API key form. */
@@ -30,11 +38,7 @@ export interface AiConnectDialogController {
   /** Open the dialog on an existing credential's form. */
   beginEdit(credential: AiProviderCredentialSummary): void
   /** Open the dialog on an authorization that runs outside it. */
-  beginAuthorization(
-    offering: AiProviderOffering,
-    mode: AiConnectionsMode,
-    method?: AiProviderAuthorizationMethod,
-  ): void
+  beginAuthorization: BeginOfferingAuthorization
   /** Start the browser-assisted API key flow the dialog reports progress for. */
   beginBrowser(offering?: AiProviderOffering, method?: AiProviderAuthorizationMethod): void
   /** Import the local client's login state, reporting failures inside the dialog. */
@@ -53,7 +57,7 @@ export function useAiConnectDialog({
 }: {
   attempt?: AiConnectAttempt
   onDismissError?: () => void
-  onBeginOffering?: (offering: AiProviderOffering, mode: AiConnectionsMode, method?: AiProviderAuthorizationMethod) => void
+  onBeginOffering?: BeginOfferingAuthorization
   onBeginBrowser: () => void
   onCreateLocalCredential?: (offering: AiProviderOffering, method?: AiProviderAuthorizationMethod) => Promise<void>
 }): AiConnectDialogController {
@@ -61,6 +65,7 @@ export function useAiConnectDialog({
   const [choosingConsole, setChoosingConsole] = useState(false)
   const [editing, setEditing] = useState<AiProviderCredentialSummary>()
   const [authorizationOfferingId, setAuthorizationOfferingId] = useState<string>()
+  const [authorizationCredentialId, setAuthorizationCredentialId] = useState<string>()
   const [error, setError] = useState<string>()
   const [saving, setSaving] = useState(false)
 
@@ -69,6 +74,7 @@ export function useAiConnectDialog({
     setChoosingConsole(false)
     setCreatingApiKey(false)
     setAuthorizationOfferingId(undefined)
+    setAuthorizationCredentialId(undefined)
     setEditing(undefined)
     setError(undefined)
   }, [])
@@ -95,6 +101,7 @@ export function useAiConnectDialog({
 
   const beginBrowser = useCallback((offering?: AiProviderOffering, method?: AiProviderAuthorizationMethod) => {
     dismissErrors()
+    setAuthorizationCredentialId(undefined)
     if (!offering) {
       setChoosingConsole(true)
       return
@@ -110,10 +117,13 @@ export function useAiConnectDialog({
     offering: AiProviderOffering,
     mode: AiConnectionsMode,
     method?: AiProviderAuthorizationMethod,
+    credentialId?: string,
   ) => {
     dismissErrors()
     setAuthorizationOfferingId(offering.id)
-    onBeginOffering?.(offering, mode, method)
+    setAuthorizationCredentialId(credentialId)
+    if (credentialId) onBeginOffering?.(offering, mode, method, credentialId)
+    else onBeginOffering?.(offering, mode, method)
   }, [dismissErrors, onBeginOffering])
 
   const beginLocal = useCallback(async (
@@ -144,6 +154,7 @@ export function useAiConnectDialog({
     title: choosingConsole ? '选择控制台' : editing ? '编辑连接' : creatingApiKey ? '新建连接' : authorizationOfferingId ? '连接账号' : '新建连接',
     ...(editing ? { editing } : {}),
     ...(authorizationOfferingId ? { authorizationOfferingId } : {}),
+    ...(authorizationCredentialId ? { authorizationCredentialId } : {}),
     ...(error ? { error } : {}),
     saving,
     beginApiKey,

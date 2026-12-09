@@ -47,18 +47,6 @@
     600
   ],
   [
-    "native-inputs",
-    [
-      "bun",
-      "/repo/packages/xpod-api/scripts/prepare-inngest-inputs.ts",
-      "--target",
-      "linux-arm64",
-      "--out",
-      "/out/originals"
-    ],
-    300
-  ],
-  [
     "stage",
     [
       "bun",
@@ -71,16 +59,6 @@
       "1.0.0"
     ],
     600
-  ],
-  [
-    "native-material",
-    [
-      "bun",
-      "/repo/packages/xpod-api/scripts/native-material.ts",
-      "/out/stage",
-      "/out/originals"
-    ],
-    300
   ],
   [
     "notices",

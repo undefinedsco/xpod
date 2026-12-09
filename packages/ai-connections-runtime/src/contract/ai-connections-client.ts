@@ -11,7 +11,8 @@
  * parsers under `./client` are internal, and `export *` would publish them.
  */
 export { AI_CONNECTIONS_PROVIDERS } from './client/types'
-export { PLATFORM_MODEL_ROLES, matchesPlatformModelRole } from './client/gateway-model-roles'
+export { commonDiscoveredModelEvidence } from './client/model-evidence'
+export { PLATFORM_MODEL_ROLES, matchesPlatformModelRole, platformCatalogModel } from './client/gateway-model-roles'
 export type {
   AiBuiltinProviderSummary,
   AiConnectAttempt,
@@ -46,6 +47,7 @@ export {
   AiConnectionsRequestError,
   aiConnectionsErrorCode,
   normalizeProxyUrl,
+  parseBuiltinProviderDirectory,
   redactProxyUrl,
 } from './client/normalize'
 export { createAiConnectionsClient, resolveAiConnectionsApiBase } from './client/request'

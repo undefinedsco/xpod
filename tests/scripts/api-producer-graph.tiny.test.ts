@@ -19,6 +19,34 @@ function fixture(){
 }
 describe('API producer graph draft',()=>{
  it('parses the unique root recipe as distinct ordered roles and rejects new shell shapes',()=>{const workspaces=new Map([['cli',{path:'packages/cli',manifest:{name:'cli',scripts:{'build:tools':'bun scripts/tools.ts',build:'bun scripts/build.ts'}}}]]);const recipe={name:'root',scripts:{'build:packages':"bun run --filter cli build:tools && bun run --filter 'cli' build && bun scripts/driver.ts --mode client"}};const result=rootWorkspaceBuildRoles(recipe,workspaces,()=>Buffer.from('// original'));expect(result.roles.map(row=>row.script??'direct')).toEqual(['build:tools','build','direct']);expect(result.roles[1]!.after).toEqual([result.roles[0]!.id]);expect(()=>rootWorkspaceBuildRoles({name:'root',scripts:{'build:packages':'bun scripts/a.ts; curl forbidden'}},workspaces,()=>Buffer.alloc(0))).toThrow();});
+ it('expands root script aliases in order and refuses missing, cyclic or implicit commands', () => {
+  const workspaces = new Map([['cli', { path: 'packages/cli', manifest: { name: 'cli', scripts: { build: 'bun scripts/build.ts' } } }]]);
+  const scripts = {
+   'build:packages': 'bun run build:runtime-packages && bun run --filter cli build',
+   'build:runtime-packages': 'bun scripts/prepare.ts && bun run build:finish',
+   'build:finish': 'bun scripts/finish.ts --mode client',
+  };
+  const read = (file: string) => Buffer.from(file);
+  const result = rootWorkspaceBuildRoles({ name: 'root', scripts }, workspaces, read);
+  expect(result.roles.map(row => row.command)).toEqual([
+   'bun scripts/prepare.ts',
+   'bun scripts/finish.ts --mode client',
+   'bun run --filter cli build',
+  ]);
+  expect(result.roles.map(row => row.entryOriginals[0]?.path)).toEqual([
+   'scripts/prepare.ts', 'scripts/finish.ts', 'packages/cli/scripts/build.ts',
+  ]);
+  expect(result.roles.map(row => row.after)).toEqual([[], [result.roles[0]!.id], [result.roles[1]!.id]]);
+  const withFinish = (build: string) => rootWorkspaceBuildRoles({
+   name: 'root', scripts: { ...scripts, 'build:finish': build },
+  }, workspaces, read);
+  expect(() => withFinish('bun run build:packages')).toThrow('cyclic');
+  expect(() => withFinish('bun run build:missing')).toThrow('unavailable');
+  expect(() => withFinish('bun scripts/finish.ts; echo unexpected')).toThrow('syntax');
+  expect(() => rootWorkspaceBuildRoles({
+   name: 'root', scripts: { ...scripts, 'prebuild:finish': 'bun scripts/hidden.ts' },
+  }, workspaces, read)).toThrow('lifecycle');
+ });
  it('keeps build dev tools, optional platform candidates and peer absence; does not claim installation',()=>{
   const p=fixture().plan();expect(['root','@undefineds.co/xpod-api','ui','lib'].every(name=>p.workspaces.some(row=>row.name===name))).toBe(true);expect(p.workspaces.some(row=>row.name==='desktop')).toBe(false);
   expect(['builder','apicompiler','vite','native-linux','native-darwin'].every(key=>p.registry.some(row=>row.lockKey===key))).toBe(true);expect(p.registry.some(row=>row.lockKey==='electron')).toBe(false);
@@ -43,7 +71,7 @@ describe('API producer graph draft',()=>{
  });
  it('projects current immutable API entry and retains conservative root tool authority',()=>{
   const sourceSha=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();const p=deriveApiProducerGraph({sourceSha,target:'linux-arm64',trackedPaths:[],readGitObject(path){return{mode:'100644',bytes:execFileSync('git',['show',sourceSha+':'+path],{maxBuffer:4*1024**2})};}});
-  expect(p.workspaces.some(row=>row.path==='desktop')).toBe(false);expect(p.registry.length>100).toBe(true);expect(p.pending).toContain('workspace-build-cycle:@undefineds.co/xpod-cli');expect(p.pending).toContain('root-build-tools-and-runtime-import-partition-unverified');expect(p.executable).toBe(false);expect(p.rootBuildRoles.slice(0,3).map(row=>row.script)).toEqual(['build:tools','build','build']);expect(p.rootBuildRoles.every((row,index)=>index===0?row.after.length===0:row.after[0]===p.rootBuildRoles[index-1]!.id)).toBe(true);expect(p.staticBuilds.map(row=>row.target)).toEqual(['dashboard','settings']);
+  expect(p.workspaces.some(row=>row.path==='desktop')).toBe(false);expect(p.registry.length>100).toBe(true);expect(p.pending).toContain('workspace-build-cycle:@undefineds.co/xpod-cli');expect(p.pending).toContain('root-build-tools-and-runtime-import-partition-unverified');expect(p.executable).toBe(false);expect(p.rootBuildRoles.slice(0,3).map(row=>row.script)).toEqual(['build:tools','build','build']);expect(p.rootBuildRoles.every((row,index)=>index===0?row.after.length===0:row.after[0]===p.rootBuildRoles[index-1]!.id)).toBe(true);expect(p.staticBuilds.map(row=>row.target)).toEqual(['settings']);
  });
  it('root-minimal keeps source declarations but installs only explicit API/UI catalog owners',()=>{
   const f=fixture();const root=f.manifests['package.json'],api=f.manifests['packages/xpod-api/package.json'];root.catalogs={'api-producer':{semver:'1.0.0'}};api.devDependencies.semver='catalog:api-producer';f.lock.packages.semver=['semver@1.0.0','',{},integrity];

@@ -134,7 +134,7 @@ export function validateInstalledReport(
   }
   const semantic = report.semantic;
   const expectedEngine = backend === 'sqlite'
-    ? 'local-qlever-prepared-update-authority' : 'pg-qlever-prepared-update-authority';
+    ? 'local-embedded-rdf3x-authority' : 'pg-qlever-prepared-update-authority';
   if (semantic.schemaVersion !== 1 || semantic.backend !== backend || semantic.engine !== expectedEngine
     || semantic.status !== 'ok' || semantic.skipped.length || semantic.failed.length
     || !isDeepStrictEqual(semantic.caseIds, [...fixture.REQUIRED_CASES])
@@ -165,7 +165,7 @@ export function validateInstalledReport(
     fusedDuringMove: movedRow, fusedDuringMoveExact: movedRow, fusedAfterMove: movedRow,
     oldSourceAfterMove: [], deniedSource: [],
   };
-  if (!isDeepStrictEqual(report.search, expectedSearch)) throw new Error('incomplete native search conformance');
+  if (!isDeepStrictEqual(report.search, expectedSearch)) throw new Error('incomplete installed search conformance');
 }
 
 export function validateImageInspection(raw: string, ref: string, source?: { sha: string; url: string }): void {
@@ -509,7 +509,7 @@ async function main(): Promise<void> {
     networkID = createOwnedResource('network', network, []);
     const probe = `xpod-qlever-runner-${suffix}`;
     const probeID = createOwnedResource('container', probe, [args.installedImage, 'bun', '-e',
-      `const {createHash}=require('node:crypto');const {readFileSync}=require('node:fs');if(createHash('sha256').update(readFileSync('${RUNNER_PATH}')).digest('hex')!=='${args.runnerSha256}')process.exit(41);`]);
+      `const {createHash}=require('node:crypto');const {existsSync,readFileSync}=require('node:fs');if(createHash('sha256').update(readFileSync('${RUNNER_PATH}')).digest('hex')!=='${args.runnerSha256}')process.exit(41);if(existsSync('/opt/xpod/qlever')||process.env.XPOD_QLEVER_LOCAL_RUNTIME_COMMAND!==undefined)process.exit(42);`]);
     runStep('compiled runner source hash', ['start', '--attach', probeID]);
     runInstalledProduct('sqlite', sqliteArtifact, sqliteContainer);
     const pgID = createOwnedResource('container', pgContainer, ['--network-alias', 'qlever-pg', '-e', 'POSTGRES_PASSWORD=xpod', args.pgImage]);
@@ -523,10 +523,12 @@ async function main(): Promise<void> {
     validateInstalledReport(local, 'sqlite', fixture);
     validateInstalledReport(cloud, 'pg', fixture);
     const semanticParity = assertSemanticConformanceParity(local.semantic, cloud.semantic);
-    if (!isDeepStrictEqual(local.search, cloud.search)) throw new Error('Local/Cloud native search mismatch');
+    if (!isDeepStrictEqual(local.search, cloud.search)) throw new Error('Local/Cloud search mismatch');
     evidence = { schemaVersion: 1, status: 'ok', installedImage: args.installedImage, pgImage: args.pgImage,
       sourceSha: args.sourceSha, sourceUrl: args.sourceUrl, runnerSha256: args.runnerSha256,
       fixtureSHA256, database, nativeAbiVersion: 1, semanticParity, search: local.search,
+      sqlite: { engine: local.semantic.engine, semanticCases: local.semantic.results.length,
+        searchCases: Object.keys(local.search).length },
       artifacts: { sqlite: sqliteArtifact, pg: pgArtifact } };
   } catch (error) {
     primary = error;

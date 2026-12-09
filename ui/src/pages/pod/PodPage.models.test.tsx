@@ -4,11 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   save: vi.fn(async () => {}),
   testModel: vi.fn(async () => {}),
-  gatewayCatalog: { status: 'available' as 'loading' | 'available' | 'unauthorized' | 'error', models: [] as Array<{ id: string; displayName?: string; provider?: string }> },
+  gatewayCatalog: { status: 'available' as 'loading' | 'available' | 'unauthorized' | 'error', models: [] as Array<{ id: string; routeId?: string; displayName?: string; provider?: string }> },
   config: { models: {} as Record<string, string>, searchIndexing: {}, lifecycle: {} },
-  models: [{ id: 'my-chat', owner: 'openai', ref: '/settings/providers/openai.ttl#my-chat', capabilities: ['chat'] }],
+  models: [{ id: 'my-chat', owner: 'openai', ref: '/settings/providers/openai.ttl#my-chat', capabilities: ['chat'] }] as Array<{ id: string; owner: string; ref: string; capabilities: string[]; routeId?: string }>,
 }));
-vi.mock('../settings/ai-config/AiConfigContext', () => ({
+vi.mock('../settings/ai-config/AiConfigContext', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../settings/ai-config/AiConfigContext')>(),
   AiConfigProvider: ({ children }: { children: React.ReactNode }) => children,
   useAiConfig: () => ({ ...mocks, saving: false, rebuilding: false, capabilities: {}, rebuild: vi.fn(), saveAndRebuild: vi.fn() }),
 }));
@@ -87,6 +88,22 @@ describe('Pod model settings Gateway defaults', () => {
     expect(mocks.testModel).not.toHaveBeenCalled();
     expect(mocks.save).not.toHaveBeenCalled();
   });
+  it('uses the deployment role and its published route when a personal connection lists the same raw id', async () => {
+    mocks.gatewayCatalog.models = [
+      { id: 'linx', provider: 'deepseek', displayName: 'Personal Smart', routeId: 'deepseek/linx' },
+      { id: 'linx', provider: 'xpod-builtin', displayName: 'Gateway Smart', routeId: 'xpod-builtin/linx' },
+      { id: 'linx-lite', provider: 'openai', displayName: 'Personal Fast', routeId: 'openai/linx-lite' },
+    ];
+    render(<PodPage section="models" onSection={vi.fn()} />);
+    expect(row('智能').getByRole('option', { name: 'Gateway Smart' })).toBeTruthy();
+    expect(row('快速').queryByRole('button', { name: '测试' })).toBeNull();
+    fireEvent.click(row('智能').getByRole('button', { name: '测试' }));
+    await waitFor(() => expect(mocks.testModel).toHaveBeenCalledWith(fetch, {
+      id: 'xpod-builtin/linx',
+      capabilities: ['chat'],
+    }));
+    expect(mocks.testModel).toHaveBeenCalledTimes(1);
+  });
   it('tests supported prefixed platform aliases using their actual published wire ids', async () => {
     mocks.gatewayCatalog.models = [{ id: 'undefineds/LINX', provider: 'cloud' }, { id: 'undefineds/linx-lite', provider: 'cloud' }];
     render(<PodPage section="models" onSection={vi.fn()} />);
@@ -96,5 +113,39 @@ describe('Pod model settings Gateway defaults', () => {
     fireEvent.click(row('快速').getByRole('button', { name: '测试' }));
     await waitFor(() => expect(mocks.testModel).toHaveBeenCalledWith(fetch, { id: 'undefineds/linx-lite', capabilities: ['chat'] }));
     expect(mocks.save).not.toHaveBeenCalled();
+  });
+  it('probes a personal model through its own owner route, not a same-named sibling', async () => {
+    mocks.models = [
+      { id: 'team/shared', owner: 'deepseek', ref: '/settings/providers/deepseek.ttl#team%2Fshared', capabilities: ['chat'], routeId: 'deepseek/team/shared' },
+      { id: 'team/shared', owner: 'kimi', ref: '/settings/providers/kimi.ttl#team%2Fshared', capabilities: ['chat'], routeId: 'kimi/team/shared' },
+    ];
+    mocks.config.models.chatModel = '/settings/providers/kimi.ttl#team%2Fshared';
+    render(<PodPage section="models" onSection={vi.fn()} />);
+    fireEvent.click(row('智能').getByRole('button', { name: '测试' }));
+    await waitFor(() => expect(mocks.testModel).toHaveBeenCalledWith(fetch, {
+      id: 'kimi/team/shared',
+      capabilities: ['chat'],
+    }));
+    expect(mocks.testModel).toHaveBeenCalledTimes(1);
+    expect(mocks.save).not.toHaveBeenCalled();
+  });
+  it('withholds the probe for a personal model whose raw id another owner also publishes', () => {
+    mocks.models = [
+      { id: 'team/shared', owner: 'deepseek', ref: '/settings/providers/deepseek.ttl#team%2Fshared', capabilities: ['chat'] },
+      { id: 'team/shared', owner: 'kimi', ref: '/settings/providers/kimi.ttl#team%2Fshared', capabilities: ['chat'] },
+    ];
+    mocks.config.models.chatModel = '/settings/providers/deepseek.ttl#team%2Fshared';
+    render(<PodPage section="models" onSection={vi.fn()} />);
+    expect(row('智能').queryByRole('button', { name: '测试' })).toBeNull();
+    expect(mocks.testModel).not.toHaveBeenCalled();
+  });
+  it('does not probe the deployment role with a same-named personal route or its ambiguous raw id', () => {
+    mocks.gatewayCatalog.models = [
+      { id: 'linx', provider: 'deepseek', routeId: 'deepseek/linx' },
+      { id: 'linx', provider: 'xpod-builtin' },
+    ];
+    render(<PodPage section="models" onSection={vi.fn()} />);
+    expect(row('智能').queryByRole('button', { name: '测试' })).toBeNull();
+    expect(mocks.testModel).not.toHaveBeenCalled();
   });
 });

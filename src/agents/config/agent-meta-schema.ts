@@ -36,6 +36,7 @@ export const AgentMetaSchema = solidSchema({
   instructions: text('instructions').predicate(UDFS('systemPrompt')),
   provider: uri('provider').predicate(UDFS('provider')),
   runtimeKind: string('runtimeKind').predicate(UDFS('runtimeKind')),
+  agentRole: string('agentRole').predicate(UDFS('agentRole')),
   credential: uri('credential').predicate(UDFS('credential')).link(credentialResource),
   model: uri('model').predicate(UDFS('model')).link(aiModelResource),
   enabled: string('enabled').predicate(UDFS('enabled')).default('true'),

@@ -27,6 +27,40 @@ const AMBIENT_AI_PROVIDER_ENV_KEY_PATTERNS = [
   /^ANTHROPIC_DEFAULT_[A-Z0-9_]*MODEL$/u,
 ] as const;
 
+export const SANDBOX_WORKER_ALLOWED_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'LANG',
+  'TZ',
+  'TERM',
+  'COLORTERM',
+  'NO_COLOR',
+  'FORCE_COLOR',
+  'NODE_ENV',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'PI_CODING_AGENT_DIR',
+  'XPOD_POD_URL',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy',
+] as const;
+
+const SANDBOX_WORKER_ALLOWED_ENV_KEY_SET = new Set<string>(SANDBOX_WORKER_ALLOWED_ENV_KEYS);
+const SANDBOX_WORKER_ALLOWED_ENV_PATTERNS = [
+  /^LC_[A-Z0-9_]+$/u,
+] as const;
+
 export interface AiConnectionsRuntimeConfig {
   baseUrl: string;
   apiKey: string;
@@ -42,6 +76,30 @@ export function sanitizeRuntimeEnv(
       env[key] = value;
     }
   }
+  return env;
+}
+
+/**
+ * Build a minimal allowlisted environment for sandboxed agent worker processes.
+ * Host secrets (e.g. XPOD_SECRET_CELL_KEY, DATABASE_URL, XPOD_SERVICE_TOKEN,
+ * INNGEST_SIGNING_KEY, cloud/storage credentials) are never forwarded.
+ */
+export function buildSandboxedWorkerEnv(
+  source: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (typeof value !== 'string') {
+      continue;
+    }
+    if (
+      SANDBOX_WORKER_ALLOWED_ENV_KEY_SET.has(key)
+      || SANDBOX_WORKER_ALLOWED_ENV_PATTERNS.some((pattern) => pattern.test(key))
+    ) {
+      env[key] = value;
+    }
+  }
+  env.XPOD_AGENT_LOOP_WORKER = '1';
   return env;
 }
 

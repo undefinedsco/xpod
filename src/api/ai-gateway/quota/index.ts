@@ -24,8 +24,6 @@ export { KimiQuotaAdapter } from './KimiQuotaAdapter';
 export { BailianQuotaAdapter } from './BailianQuotaAdapter';
 export { DeepSeekQuotaAdapter } from './DeepSeekQuotaAdapter';
 export { UnsupportedQuotaAdapter } from './UnsupportedQuotaAdapter';
-export {
-  ClaudeSubscriptionQuotaAdapter,
-  CodexSubscriptionQuotaAdapter,
-  KimiCodeSubscriptionQuotaAdapter,
-} from './SubscriptionQuotaAdapters';
+export { KimiCodeSubscriptionQuotaAdapter } from './SubscriptionQuotaAdapters';
+
+export * from './DeclaredUsageQuotaAdapter';

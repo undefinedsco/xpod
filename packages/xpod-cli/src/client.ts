@@ -9,3 +9,14 @@ export * from './commands/auth';
 export * from './commands/login';
 export * from './commands/pod';
 export * from './commands/resource';
+export {
+  MODULE_VERSION_PATTERN,
+  acquireModuleLibrary,
+  acquireModuleLibraryFirstUse,
+  isLibraryProvisioningStore,
+  type LibraryFirstUseOptions,
+  type LibraryLease,
+  type LibraryModuleStore,
+  type LibraryProvisioningStore,
+  type LibraryStore,
+} from './module-library';
