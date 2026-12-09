@@ -31,6 +31,11 @@ on:
         required: false
         type: string
         default: ''
+      from_check_run:
+        description: publish mode only - publish the packages of this successful check run on the same commit instead of rebuilding
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: module-release-${{ inputs.module }}
@@ -42,7 +47,7 @@ permissions:
 jobs:
   build:
     # Other modules' check mode installs with the CLI and client built from the same source.
-    if: ${{ inputs.mode != 'promote' && (inputs.module == 'cli' || inputs.mode == 'check') }}
+    if: ${{ inputs.mode != 'promote' && inputs.from_check_run == '' && (inputs.module == 'cli' || inputs.mode == 'check') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -117,7 +122,7 @@ jobs:
           path: reports/
 
   api-targets:
-    if: ${{ inputs.mode != 'promote' && inputs.module == 'api' }}
+    if: ${{ inputs.mode != 'promote' && inputs.from_check_run == '' && inputs.module == 'api' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -262,7 +267,7 @@ jobs:
 
   # Build the CSS package once, then install that archive on all supported hosts.
   css-targets:
-    if: ${{ inputs.mode != 'promote' && inputs.module == 'css' }}
+    if: ${{ inputs.mode != 'promote' && inputs.from_check_run == '' && inputs.module == 'css' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -398,7 +403,7 @@ jobs:
 
 
   afs-native:
-    if: ${{ inputs.mode != 'promote' && inputs.module == 'afs' }}
+    if: ${{ inputs.mode != 'promote' && inputs.from_check_run == '' && inputs.module == 'afs' }}
     uses: ./.github/workflows/agentfs-native-acceptance.yml
 
   afs-build:
@@ -620,7 +625,7 @@ jobs:
 
   publish:
     needs: [check, api-build, api-install, css-build, css-install, afs-install]
-    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || (needs.api-build.result == 'success' && needs.api-install.result == 'success') || (needs.css-build.result == 'success' && needs.css-install.result == 'success') || needs.afs-install.result == 'success') }}
+    if: ${{ !cancelled() && inputs.mode == 'publish' && (inputs.from_check_run != '' || needs.check.result == 'success' || (needs.api-build.result == 'success' && needs.api-install.result == 'success') || (needs.css-build.result == 'success' && needs.css-install.result == 'success') || needs.afs-install.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -629,6 +634,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      actions: read
     env:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
@@ -643,7 +649,32 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+      # Reuse a passed check run's packages instead of rebuilding: the same workflow on
+      # staging, the same commit, concluded success with this module's installs passed.
+      - name: Require a passed check run of this commit
+        if: ${{ inputs.from_check_run != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM_RUN: ${{ inputs.from_check_run }}
+          MODULE: ${{ inputs.module }}
+        run: bun scripts/module-release/reuse-check-run.ts --run "$FROM_RUN" --module "$MODULE" --sha "$GITHUB_SHA"
       - uses: actions/download-artifact@v4
+        if: ${{ inputs.from_check_run != '' }}
+        with:
+          pattern: module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ inputs.from_check_run }}
+          merge-multiple: true
+          path: dist/module-release
+          run-id: ${{ inputs.from_check_run }}
+          github-token: ${{ github.token }}
+      # Later jobs read this run's package artifact by name.
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.from_check_run != '' }}
+        with:
+          name: module-release-${{ inputs.module }}-reused-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release/
+          if-no-files-found: error
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.from_check_run == '' }}
         with:
           pattern: module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}
           merge-multiple: true

@@ -213,12 +213,14 @@ describe('module release workflow', () => {
     expect(steps.length).toBeGreaterThan(4);
     for (const name of steps) {
       expect(name.includes('run_attempt')).toBe(false);
-      expect(name.endsWith('-${{ github.sha }}-${{ github.run_id }}')).toBe(true);
+      // Publishing a check run reads that run's artifacts for this same commit.
+      expect(name.endsWith('-${{ github.sha }}-${{ github.run_id }}') || name.endsWith('-${{ github.sha }}-${{ inputs.from_check_run }}')).toBe(true);
     }
     // The module-independent jobs read every package artifact of the module by one pattern.
     for (const job of ['publish', 'verify', 'promote']) {
-      const download = (workflow.jobs[job].steps as Step[]).find(step => step.uses?.startsWith('actions/download-artifact'));
-      expect(download?.with?.pattern).toBe('module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}');
+      // publish also has a from_check_run download; this run's own artifacts are read by pattern.
+      const downloads = (workflow.jobs[job].steps as Step[]).filter(step => step.uses?.startsWith('actions/download-artifact'));
+      expect(downloads.map(step => step.with?.pattern)).toContain('module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}');
     }
   });
 
@@ -232,7 +234,7 @@ describe('module release workflow', () => {
     expect(commands).toContain('scripts/api-module-producer.py --target linux-x64');
     expect(commands).toContain('--notice-supplement packages/xpod-api/notice-supplements');
     // Every module's check mode installs with the CLI and client built from the same source.
-    expect(jobs.build.if).toBe("${{ inputs.mode != 'promote' && (inputs.module == 'cli' || inputs.mode == 'check') }}");
+    expect(jobs.build.if).toBe("${{ inputs.mode != 'promote' && inputs.from_check_run == '' && (inputs.module == 'cli' || inputs.mode == 'check') }}");
     expect(jobs.check.if).toBe("${{ inputs.module == 'cli' }}");
     expect(build.needs).toEqual(['api-targets', 'build']);
     expect(jobs['api-build'].if).toContain("inputs.mode == 'publish' || needs.build.result == 'success'");
