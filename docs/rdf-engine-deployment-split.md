@@ -54,7 +54,7 @@ SPARQL 文本（+ vectorQuery 等请求参数）
   - 检索扩展：识别出的检索写法（如 `ql:contains-word`）在 QLever 路径原样放行，只有 RDF-3X 路径需要改写；
   - 参数传递：`vectorQuery`、访问范围等以请求参数交给 QLever，不改写 SPARQL 文本。
 - QLever 的"端到端"止于执行器：存储不是它自己的。Xpod 的补丁让它经物理后端接口（`xpod_rdf_physical_backend.h`）读取 Xpod 的事实与全文、向量索引。两个后端读同一份数据与索引，差别只在谁解析、规划和执行。
-- 已接通的共用入口是 `analyzeServerOwnedSparql`（`RdfSparqlBoundary.ts`）。QLever、Comunica 和 embedded 编译器复用其 AST、外部 SERVICE 与 FROM 数据集准入；QLever 扩展 SERVICE 被识别并交给后端能力判断。共用入口识别全文谓词。内嵌执行器将全文与向量选项编译成 `RdfQuery`，QLever 服务适配器保留查询文本并把 `vectorQuery` 和访问范围传给原生执行器。
+- 已接通的共用入口是 `analyzeServerOwnedSparql`（`RdfSparqlBoundary.ts`）。QLever 和 RDF-3X 的查询适配器复用其 AST、外部 SERVICE 与 FROM 数据集准入；QLever 扩展 SERVICE 被识别并交给后端能力判断。共用入口识别全文谓词。内嵌执行器将全文与向量选项编译成 `RdfQuery`，QLever 服务适配器保留查询文本并把 `vectorQuery` 和访问范围传给原生执行器。
 
 ### 3.2 SPARQL 里的全文与向量检索
 
@@ -274,6 +274,8 @@ SQLite 和 PGlite 都通过了空 `OPTIONAL`、未知图、拒绝前缀以及以
 ### E4 SQLite 默认执行器
 
 `local.json`、`bun.json` 和 `xpod.json` 共用 `local.rdf.json`。SQLite 事实、全文与向量索引继续使用同一文件，默认 SPARQL 执行器为 `EmbeddedRdfSparqlEngine`。配置不再创建 QLever 子进程。默认 Local 服务在 QLever 路径不存在时通过真实 Pod HTTP 验收，覆盖元数据写后立即读取、替换、删除、分组 `VALUES` 投影和不支持查询的 400 `rewrite_query` 响应。
+
+上游 CSS 的资源 PATCH 与 RDF 内容转换仍有自己的 Comunica 依赖，处理范围见 [Comunica 替换规格 §9](comunica-replacement.md#9-第二部分css-自身的-comunica)。
 
 ### E5 CSS 单包及验收进度
 
