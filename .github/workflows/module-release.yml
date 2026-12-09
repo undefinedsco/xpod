@@ -910,10 +910,12 @@ jobs:
             npm dist-tag add "$coordinate" latest
           done
           ref="refs/tags/$MODULE-v$VERSION"
-          existing="$(gh api "repos/$GITHUB_REPOSITORY/git/$ref" --jq .object.sha 2>/dev/null || true)"
-          if [ -z "$existing" ]; then
+          # gh api prints a 404 body on stdout, so decide by its exit status, not its output.
+          if existing="$(gh api "repos/$GITHUB_REPOSITORY/git/$ref" --jq .object.sha 2>/dev/null)"; then
+            if [ "$existing" != "$TAG_SHA" ]; then
+              echo "::error::$ref already points at $existing, not $TAG_SHA"; exit 1
+            fi
+          else
             gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$ref" -f sha="$TAG_SHA" >/dev/null
-          elif [ "$existing" != "$TAG_SHA" ]; then
-            echo "::error::$ref already points at $existing, not $TAG_SHA"; exit 1
           fi
           echo "latest -> $PACKAGES; $ref -> $TAG_SHA"
