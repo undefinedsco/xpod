@@ -102,3 +102,26 @@ if [[ "$XPOD_DEPLOYMENT" == xpod-co ]]; then
     printf '%s\n' '{"backupReceiverIdentity":"unconfirmed"}'
   fi
 fi
+
+if [[ "$XPOD_DEPLOYMENT" == xpod-co ]]; then
+  kubectl -n "$ns" get resourcequota -o json | jq -c '
+    {recoveryQuota:[.items[]|{name:.metadata.name,hard:(.status.hard // {}),used:(.status.used // {})}
+      | .hard |= with_entries(select(.key | test("storage|persistentvolumeclaims|pods|jobs|cpu|memory";"i")))
+      | .used |= with_entries(select(.key | test("storage|persistentvolumeclaims|pods|jobs|cpu|memory";"i")))]}'
+  for resource in pods persistentvolumeclaims; do
+    for verb in create delete; do
+      decision=$(kubectl -n "$ns" auth can-i "$verb" "$resource" || true)
+      case "$decision" in yes|no) ;; *) decision=unknown;; esac
+      jq -cn --arg verb "$verb" --arg resource "$resource" --arg decision "$decision" '{recoveryPermission:$verb,resource:$resource,decision:$decision}'
+    done
+  done
+  kubectl -n "$ns" get pvc postgres-data-xpod-rdf-postgres-0 -o json |
+    jq -c '{productionPvcClass:.spec.storageClassName,accessModes:.spec.accessModes,capacity:.status.capacity.storage}'
+  if [[ -n "${pg_container:-}" ]]; then
+    kubectl -n "$ns" exec xpod-rdf-postgres-0 -c "$pg_container" -- sh -c '
+      for binary in pg_basebackup pg_verifybackup pg_controldata; do
+        if command -v "$binary" >/dev/null 2>&1; then "$binary" --version; fi
+      done
+    '
+  fi
+fi
