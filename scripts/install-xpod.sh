@@ -64,7 +64,8 @@ download() {
   url="$1"
   dest="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 --retry-delay 1 "$url" -o "$dest"
+    curl -fsSL --retry 3 --retry-delay 1 "$url" -o "$dest" \
+      || curl -fsSL --http1.1 --retry 3 --retry-delay 1 "$url" -o "$dest"
   elif command -v wget >/dev/null 2>&1; then
     wget -qO "$dest" "$url"
   else
