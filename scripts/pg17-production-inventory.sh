@@ -22,3 +22,21 @@ for verb in create delete; do
   case "$decision" in yes|no) ;; *) decision=unknown;; esac
   jq -cn --arg verb "$verb" --arg decision "$decision" '{snapshotPermission:$verb,decision:$decision}'
 done
+
+printf '%s\n' '{"apiVersion":"snapshot.storage.k8s.io/v1","kind":"VolumeSnapshot","metadata":{"generateName":"pg17-recovery-class-probe-"},"spec":{"source":{"persistentVolumeClaimName":"postgres-data-xpod-rdf-postgres-0"}}}' |
+if result=$(kubectl -n "$ns" create --dry-run=server --request-timeout=12s -o json -f - 2>/dev/null); then
+  jq -c '{sourceSnapshotDryRun:true,snapshotClass:(.spec.volumeSnapshotClassName // null)}' <<< "$result"
+else
+  printf '%s\n' '{"sourceSnapshotDryRun":false}'
+fi
+
+kubectl -n "$ns" get pvc postgres-data-xpod-rdf-postgres-0 -o json |
+  jq -c '{sourcePvcProvisioner:(.metadata.annotations["volume.kubernetes.io/storage-provisioner"] // .metadata.annotations["volume.beta.kubernetes.io/storage-provisioner"] // null),sourcePvcClass:.spec.storageClassName}'
+kubectl -n "$ns" get volumesnapshots -o json |
+  jq -c '{namespaceSnapshotClasses:[.items[] | select(.status.readyToUse) | .spec.volumeSnapshotClassName // empty] | unique}'
+
+kubectl -n "$ns" exec xpod-rdf-postgres-0 -c postgres -- sh -c '
+  for binary in curl openssl python3 pg_receivewal pg_basebackup; do
+    if command -v "$binary" >/dev/null 2>&1; then printf "%s\n" "$binary"; fi
+  done
+' | jq -Rsc '{physicalBackupTools:(split("\n") | map(select(test("^(curl|openssl|python3|pg_receivewal|pg_basebackup)$"))))}'
