@@ -65,9 +65,14 @@ sql() { psql -X -w -qAt -v ON_ERROR_STOP=1 -d "$1" -c "$2"; }
 [ "$(sql postgres "SELECT count(*) FROM pg_database WHERE datname IN ('postgres','xpod_co','xpod_cn','xpod_rc','litellm')")" = 5 ]
 [ "$(sql postgres "SELECT current_setting('listen_addresses') = '' AND NOT pg_is_in_recovery() AND current_setting('default_transaction_read_only') = 'on'")" = t ]
 for db in xpod_co xpod_cn; do
-  [ "$(sql "$db" "SELECT count(*) FROM pg_extension WHERE extname IN ('vector','xpod_rdf','xpod_qlever')")" = 3 ]
+  versions=$(sql "$db" "SELECT string_agg(name || '=' || installed_version || '/' || default_version, ' ' ORDER BY name)
+     FROM pg_available_extensions
+     WHERE name IN ('vector','xpod_rdf','xpod_qlever') AND installed_version IS NOT NULL
+     HAVING count(*) = 3")
+  [ -n "$versions" ]
+  printf '%s\n' "$versions" | grep -Eq '^vector=[a-z0-9._/-]+ xpod_qlever=[a-z0-9._/-]+ xpod_rdf=[a-z0-9._/-]+$'
   [ "$(sql "$db" "SELECT (xpod_rdf.native_sparql_capabilities()->>'ready')::boolean AND (xpod_rdf.native_sparql_capabilities()->>'abiVersion')::integer = 1")" = t ]
-  printf 'XPOD_RESTORE_DATABASE %s extensions=3 abi=1\n' "$db"
+  printf 'XPOD_RESTORE_DATABASE %s abi=1 %s\n' "$db" "$versions"
 done
 mkdir -m 700 /restore/logical
 pg_dumpall -w --globals-only --file=/restore/logical/globals.sql
@@ -106,7 +111,7 @@ for ((attempt=0; attempt<160; attempt++)); do
       exit 1
     }
     kubectl -n "$ns" logs "$name" -c restore |
-      awk '/^XPOD_RESTORE_(VERIFIED|DATABASE|ARCHIVE) [a-z0-9_= -]+$/ {print; count++} END {if (count!=4) exit 1}'
+      awk '/^XPOD_RESTORE_(VERIFIED|DATABASE|ARCHIVE) [a-z0-9_./= -]+$/ {print; count++} END {if (count!=4) exit 1}'
     exit 0
   fi
   jq -e '(.status.phase // "") != "Failed" and all(.status.containerStatuses[]?; (.state.waiting.reason // "") | IN("InvalidImageName","ErrImagePull","ImagePullBackOff","CreateContainerConfigError")|not)' "$work/status" >/dev/null || {
