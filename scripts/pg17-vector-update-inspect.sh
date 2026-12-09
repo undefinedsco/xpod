@@ -19,6 +19,13 @@ test -r "$file"
 printf 'XPOD_VECTOR_UPDATE_SQL '
 sha256sum "$file" | cut -d' ' -f1
 awk 'NF && $1 !~ /^--/ && $1 !~ /^\\echo/ { count++ } END { print "XPOD_VECTOR_UPDATE_STATEMENT_LINES", count+0 }' "$file"
+awk '
+  /^[[:space:]]*(ALTER|CREATE|DROP|UPDATE|DELETE|INSERT|TRUNCATE|GRANT|REVOKE)[[:space:]]/ {
+    first=toupper($1)
+    second=toupper($2)
+    if (second ~ /^[A-Z_]+$/) print "XPOD_VECTOR_UPDATE_OPERATION", first, second
+  }
+' "$file" | sort | uniq -c
 export PGPASSWORD="$POSTGRES_PASSWORD" PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=10000"
 for db in xpod_co xpod_cn; do
   result=$(psql -X -w -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$db" -c "
