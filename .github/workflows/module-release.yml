@@ -191,6 +191,8 @@ jobs:
           # Replace the closure with exact dependencies, the pruned repository lock and its patches;
           # the conversion fails unless a frozen install reproduces the checked closure.
           bun scripts/module-release/dependency-form.ts "$staged" dist/module-release/api.tgz --directory packages/xpod-api
+          # Build evidence leaves the installed package; NOTICE names the companion (P14).
+          bun scripts/module-release/split-materials.ts dist/module-release/api.tgz --module api --materials dist/module-release/api-materials.tgz
       - uses: actions/upload-artifact@v4
         with:
           name: module-release-api-package-${{ github.sha }}-${{ github.run_id }}
