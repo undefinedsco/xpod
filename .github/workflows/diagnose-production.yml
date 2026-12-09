@@ -25,6 +25,7 @@ on:
           - observe-pg17
           - resume-pg17-writers
           - rehearse-pgvector
+          - inspect-pgvector-sql
         default: inspect
       backup_pvc:
         description: Verified backup PVC to restore or the recorded empty backup PVC to reuse
@@ -44,7 +45,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ contains(fromJSON('["inspect","observe-backup","plan-pg17-rollout","pg17-live-metadata","observe-pg17"]'), inputs.action) && format('pg17-observe-{0}', github.run_id) || 'pg17-production-recovery-protected' }}
+  group: ${{ contains(fromJSON('["inspect","observe-backup","plan-pg17-rollout","pg17-live-metadata","observe-pg17","inspect-pgvector-sql"]'), inputs.action) && format('pg17-observe-{0}', github.run_id) || 'pg17-production-recovery-protected' }}
   cancel-in-progress: false
 
 jobs:
@@ -158,3 +159,9 @@ jobs:
           KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
           SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
         run: bash scripts/pg17-vector-rehearsal.sh
+      - name: Inspect the installed pgvector upgrade SQL
+        if: inputs.action == 'inspect-pgvector-sql' && inputs.environment == 'co'
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+          SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
+        run: bash scripts/pg17-vector-update-inspect.sh
