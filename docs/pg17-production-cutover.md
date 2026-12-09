@@ -6,7 +6,7 @@
 
 | 项 | 值 | 来源 |
 |---|---|---|
-| 已验收 staging | `6701f2cc16eccb1fd64915a7a47b96197c153b07`，RC [48281467279](https://github.com/undefinedsco/xpod/actions/runs/48281467279) 全绿（Private17 准入、部署、三模式、桌面） | candidate.yml |
+| 已验收 staging | `0f815213c1ebbd855f273b77f1b5bda41e841ec2`，RC [48355022783](https://github.com/undefinedsco/xpod/actions/runs/48355022783) 全绿（Private17 准入、部署、三模式、桌面） | candidate.yml |
 | 已验收 PG 镜像 | `ccr.ccs.tencentyun.com/undefineds/xpod-rdf-postgres@sha256:08c6d0bd…c2f4`（#339） | `NATIVE_PG_IMAGE` |
 | 生产 PG 工作负载 | `statefulset/xpod-rdf-postgres`（GZ，命名空间 `ns-iknkxtc8`，20 GiB PVC，`PGDATA=/var/lib/postgresql/data/pgdata`），镜像已从 `@sha256:ba4a58e3…` 切到 `@sha256:08c6d0bd…c2f4` | [切换后读回](https://github.com/undefinedsco/xpod/actions/runs/48343083813)、[声明式 pin #357](https://github.com/undefinedsco/xpod/pull/357) |
 | 生产服务 | `deployment/xpod-co`、`deployment/xpod-cn`，同在 `ns-iknkxtc8`，镜像 `ghcr.io/undefinedsco/xpod@sha256:ff86d0ef…`（早于 #318） | `diagnose-production.yml` cn，2026-12-08 |

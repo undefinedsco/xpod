@@ -275,7 +275,7 @@ SQLite 和 PGlite 都通过了空 `OPTIONAL`、未知图、拒绝前缀以及以
 
 `local.json`、`bun.json` 和 `xpod.json` 共用 `local.rdf.json`。SQLite 事实、全文与向量索引继续使用同一文件，默认 SPARQL 执行器为 `EmbeddedRdfSparqlEngine`。配置不再创建 QLever 子进程。默认 Local 服务在 QLever 路径不存在时通过真实 Pod HTTP 验收，覆盖元数据写后立即读取、替换、删除、分组 `VALUES` 投影和不支持查询的 400 `rewrite_query` 响应。
 
-上游 CSS 的资源 PATCH 与 RDF 内容转换仍有自己的 Comunica 依赖，处理范围见 [Comunica 替换规格 §9](comunica-replacement.md#9-第二部分css-自身的-comunica)。
+上游 CSS 的资源 PATCH 与 RDF 内容转换仍有自己的 Comunica 依赖，处理范围见 [Comunica 替换规格 §9](https://github.com/undefinedsco/xpod/blob/0f815213c1ebbd855f273b77f1b5bda41e841ec2/docs/comunica-replacement.md#9-第二部分css-自身的-comunica)。
 
 ### E5 CSS 单包及验收进度
 
