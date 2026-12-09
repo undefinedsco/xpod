@@ -20,6 +20,7 @@ on:
           - restore-pg17
           - observe-backup
           - plan-pg17-rollout
+          - pg17-live-metadata
         default: inspect
       backup_pvc:
         description: Verified backup PVC to restore or the recorded empty backup PVC to reuse
@@ -35,7 +36,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ contains(fromJSON('["inspect","observe-backup","plan-pg17-rollout"]'), inputs.action) && format('pg17-observe-{0}', github.run_id) || 'pg17-production-recovery-protected' }}
+  group: ${{ contains(fromJSON('["inspect","observe-backup","plan-pg17-rollout","pg17-live-metadata"]'), inputs.action) && format('pg17-observe-{0}', github.run_id) || 'pg17-production-recovery-protected' }}
   cancel-in-progress: false
 
 jobs:
@@ -83,3 +84,9 @@ jobs:
           KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
           SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
         run: bash scripts/pg17-production-rollout-plan.sh
+      - name: Collect database metadata fingerprints
+        if: inputs.action == 'pg17-live-metadata' && inputs.environment == 'co'
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+          SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
+        run: bash scripts/pg17-production-metadata.sh
