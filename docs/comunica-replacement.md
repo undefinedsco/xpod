@@ -105,3 +105,42 @@ drizzle-solid 传入的 `context`（`dist/core/sparql-executor.js`）：
 | 结果项细节不同（空白节点标签、数值字面量的规范形式） | §6.2 差分逐项比较；以 drizzle-solid 的 `convertComunicaTerm` 实际读取的字段为准 |
 | 文档很大或来源很多时的内存与时延 | 采集时记录来源大小；必要时只对端点来源下推查询，文档来源设上限并报错 |
 | 执行器带入服务端依赖 | 引擎所在包的依赖由打包闭包检查确认，只允许 sparqljs、n3 与内嵌执行器所需的 SQLite 运行时 |
+
+## 9. 第二部分：CSS 自身的 Comunica
+
+上游 `@solid/community-server`（8.0.0-alpha.1）自己依赖 Comunica，与 §2 的 drizzle-solid 路径无关。runner、API、CLI 不装 CSS，不受影响；受影响的是 CSS 模块、服务镜像与桌面（本机托管 Pod）。
+
+### 9.1 用到 Comunica 的地方
+
+| CSS 依赖 | 用处 |
+|---|---|
+| `@comunica/query-sparql` | `storage/patch/SparqlUpdatePatcher`：把资源读进内存 N3 Store，用 `queryVoid` 执行 `application/sparql-update` 的 PATCH |
+| `@comunica/context-entries` | `RdfToQuadConverter`、`BaseChannelType` 只取一个常量键名（`KeysRdfParseJsonLd.documentLoader.name`） |
+| `rdf-parse` / `rdf-serialize` / `rdf-dereference` | 内容协商的解析与序列化（`RdfToQuadConverter`、`QuadToRdfConverter`），基于 Comunica actor 总线 |
+
+### 9.2 各层可省的依赖（CSS 依赖闭包，2026-12-09 实测）
+
+| 去掉 | 包数 | 体积 |
+|---|---|---|
+| 现状 | 986 | 273.8 MB（`@comunica/*` 115.0 MB） |
+| `@comunica/query-sparql` | 517 | 159.5 MB（−469 包，−114 MB） |
+| 再加 `@comunica/context-entries` | 513 | 157.2 MB |
+| 再加 `rdf-parse` / `rdf-serialize` / `rdf-dereference` | 408 | 124.8 MB（Comunica 归零） |
+
+### 9.3 第一层：替换 SPARQL UPDATE patcher（做）
+
+- CSS 的 patcher 只支持 DELETE/INSERT DATA 与 WHERE 为单个 BGP 的 DELETE/INSERT，且只在默认图（`validateDeleteInsert`），其余报 `NotImplementedHttpError`。
+- 按「等位替换」写 Xpod patcher，实现同一 `RepresentationPatcher` 接口：用 CSS 已依赖的 `sparqlalgebrajs` 解析，在 N3 Store 上做 BGP 匹配与增删，错误类型与 CSS 一致；在 `config/` 中替换原 patcher，并更新 `docs/COMPONENTS.md` 的等位替换表。
+- Xpod 的 `SparqlUpdateResourceStore` 会直接执行一部分 PATCH，CSS patcher 是其余情况的兜底；新 patcher 必须覆盖全部兜底情况。用 CSS 自身的 patcher 测试与 Xpod 的 PATCH 集成测试做差分（同一组 PATCH，比较结果资源的四元组集合与错误）。
+- CSS 的入口在加载时就 `require("@comunica/query-sparql")`，所以替换 patcher 后包仍会被安装。用仓库 `resolutions` 把 `@comunica/query-sparql` 指向一个只导出 `QueryEngine`（构造即可、调用即抛错）的 stub，以 `file:./vendor/*.tgz` 形式随 CSS 包分发（与 CSS 现在内嵌 client/afs 的方式相同，见 `scripts/module-release/dependency-form.ts`）。stub 被实际调用即说明有遗漏的兜底路径，测试中应断言从不调用。
+- `@comunica/context-entries` 可同法以 stub 只导出该常量键名，键名字符串须与原包完全一致（JSON-LD 解析依赖它）。
+
+### 9.4 第二层：rdf-parse / rdf-serialize / rdf-dereference（暂不做）
+
+只再省约 32 MB，但它们承担 CSS 全部格式（Turtle、JSON-LD、RDFa、microdata 等）的内容协商，替换的兼容风险高。若以后要做，优先向 CSS 上游提议可注入的解析/序列化实现，而不是在 Xpod 里重写。
+
+### 9.5 验收
+
+- CSS 模块的 `module-release` 检查通过，依赖闭包中不再有 `@comunica/query-sparql`，记录前后体积；
+- PATCH 差分全部一致，stub 在全部测试中从未被调用；
+- `bun run test:integration`、RC 三模式与桌面验收通过。
