@@ -6,4 +6,6 @@
 
 默认受控 preview notice/pack 仍可生成 `publishReady:false` / `noticeAudit:pending` 产物，其 dependency-form、package check、公开 CLI 安装与 Bun/Node health 检查通过；这些检查不证明完整法律或正式发布材料通过。
 
-后续应让 sourcekit 显式证明 publisher 原始文件集 + 已声明补丁的派生关系，同时保留原始 notice。未建立该证明前，完整 supplement 校验保持失败，正式发布资格不成立。本问题与 Comunica 查询引擎是否进入生产闭包分开验收。
+补充材料生成和离线复验现在从锁定的 npm 归档重放仓库的 refresh、transport 补丁，计算完整派生文件集的指纹，并保留上游原始条款。隔离产物验证了实际 sourcekit 指纹，篡改指纹会被拒绝。发布者归档和 sourcekit 均为 116 个文件，其中五个文件由补丁改变。
+
+同一 API preview 产物的严格检查仍缺少六个依赖的原始条款。五个依赖没有补充材料条目：`tr46@0.0.3`、`@aws-sdk/nested-clients@3.998.4`、`proxy-agent-negotiate@1.1.0`、`@aws-sdk/credential-provider-http@3.972.87` 和 `@aws-sdk/credential-provider-login@3.972.93`。`@earendil-works/pi-tui@1.7.0` 的补充材料已保留历史 LICENSE，校验仍标记 native 内容的条款未覆盖。正式发布材料仍待验收。

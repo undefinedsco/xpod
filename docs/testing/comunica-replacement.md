@@ -42,7 +42,7 @@ CSS RDF PATCH 链保持 N3Patcher 优先，随后等位替换为 `XpodSparqlUpda
 
 退出守卫同时用于 Bun 和 Node 子进程，业务捕获 stub 错误也会令整轮失败。故意调用 stub 的单元测试单独执行。
 
-API 原始 notice 补充链发现 `@inrupt/solid-client-authn-core@3.1.1` 的已安装补丁文件集与原始 npm payload 不相同，完整 publisher-file-set 门禁拒绝。不得删除补丁、伪造原始文件集或把 preview 的 `noticeAudit: pending` 误报为正式许可材料通过。默认 preview notice/pack 与完整 supplement 验证分别保留结果。
+API notice 补充链已验证 `@inrupt/solid-client-authn-core@3.1.1` 的补丁后文件集可从锁定的 npm 归档重建，并拒绝篡改的 sourcekit 指纹。该 preview 产物仍缺六份原始条款，正式 notice 验收待完成。见 [告知材料记录](../issues/api-patched-source-notice-material.md)。
 
 生产/测试类型检查、依赖状态自检、88 项专项测试及修复后的 179 项前端/执行器/语料回归通过。API/CSS 安装检查各 8 项通过，CLI/client 来自同一正常 producer 的真实 tarball，版本依赖一致；预览材料明确保留 dirty 工作区身份。
 
