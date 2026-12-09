@@ -340,6 +340,8 @@ CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览�
 - 在相同 PG 镜像启动的独立恢复库中，CO、CN 均通过应用使用的 `xpod_rdf.native_sparql_query` 查询、向量距离和 PostgreSQL 文本匹配，事务回滚后读回复原版本。这里验证的是数据库执行入口，生产 Pod 的登录与检索仍待验收。[独立恢复库实测](https://github.com/undefinedsco/xpod/actions/runs/48350598526/job/148469761235)
 - `0.4.38-rc.551` 的服务报告绑定源码 `6701f2cc16eccb1fd64915a7a47b96197c153b07` 和应用镜像 `sha256:b3dac651da66a69bdc2bb2bcab33cb029028818b54ed0fc91b4e71c4a232e01c`。同源码的发布校验器确认报告 31 项通过，覆盖全部 28 项稳定发布要求。另用正式发布校验器复核六路旧入口兼容原件，以及 Cloud、Local、Standalone 三模式报告与实际作业、镜像和原件绑定，两项均通过。桌面权限与从 `0.4.37` 自更新的原件绑定同一个 RC 安装包。[候选验收](https://github.com/undefinedsco/xpod/actions/runs/48281467279)
 
+生产 PG 镜像 pin 合入后的 staging `110a26b84e7098f9c29f62cdeb35f151a484e5a5` 使用同一 PG digest。它的共享 RC [服务验收](https://github.com/undefinedsco/xpod/actions/runs/48348431277/job/148472258638) 原件 16308993089 记录 28 项通过。 [三模式报告](https://github.com/undefinedsco/xpod/actions/runs/48348431277/job/148490558520) 原件 16311932511 记录 Cloud、Local、Standalone 的续期、空闲和过期共 9 项通过。首轮共享 RC 已清理。macOS Bun 兼容性和桌面构建因 GitHub 未分配 runner 而取消，[第二轮](https://github.com/undefinedsco/xpod/actions/runs/48348431277/attempts/2) 由工作流自动补跑，整个候选仍待验收。
+
 应用仍在旧稳定版本。下一步是用现有生产测试 Pod 完成登录、写入、读回和删除，再同步已验收的应用代码树并发布稳定版。应用提升后还要复验生产 SPARQL、全文与向量检索、带认证的模型与 Chat，以及稳定版桌面的 Cloud 登录和 Local 配对。
 
 ### E1 同库性能样本
