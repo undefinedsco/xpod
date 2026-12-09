@@ -18,9 +18,13 @@ on:
           - inspect
           - backup-pg17
           - restore-pg17
+          - observe-backup
         default: inspect
       backup_pvc:
         description: Verified backup PVC to restore or the recorded empty backup PVC to reuse
+        type: string
+      backup_pod:
+        description: Owned backup operation Pod to observe
         type: string
       manifest_sha256:
         description: Verified backup manifest SHA-256 for restore-pg17
@@ -30,7 +34,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pg17-production-recovery-protected
+  group: ${{ inputs.action == 'observe-backup' && format('pg17-observe-{0}', github.run_id) || 'pg17-production-recovery-protected' }}
   cancel-in-progress: false
 
 jobs:
@@ -65,3 +69,10 @@ jobs:
           BACKUP_PVC: ${{ inputs.backup_pvc }}
           MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
         run: bash scripts/pg17-production-restore.sh
+      - name: Observe production backup progress
+        if: inputs.action == 'observe-backup' && inputs.environment == 'co'
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+          SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
+          BACKUP_POD: ${{ inputs.backup_pod }}
+        run: bash scripts/pg17-production-backup-progress.sh
