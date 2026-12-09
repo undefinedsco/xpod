@@ -1,0 +1,101 @@
+diff --git a/src/engine/QueryPlanner.cpp b/src/engine/QueryPlanner.cpp
+--- a/src/engine/QueryPlanner.cpp
++++ b/src/engine/QueryPlanner.cpp
+@@ -3089,7 +3089,96 @@
+       }
+     }
+
+-    auto candidates = planner_.optimize(&arg._child);
++    std::vector<SubtreePlan> candidates;
++    bool plannedScopedGroup = false;
++    if constexpr (std::is_same_v<T, p::GroupGraphPattern>) {
++      const auto* graph = std::get_if<std::pair<
++          Variable, p::GroupGraphPattern::GraphVariableBehaviour>>(&arg.graphSpec_);
++      if (graph != nullptr &&
++          graph->second == p::GroupGraphPattern::GraphVariableBehaviour::NAMED &&
++          qec_ != nullptr && qec_->xpodPhysicalIndex() != nullptr) {
++        bool valuesOnly = arg._child._filters.empty();
++        bool hasSubquery = false;
++        for (auto& operation : arg._child._graphPatterns) {
++          operation.visit([&](auto& child) {
++            using Child = std::decay_t<decltype(child)>;
++            valuesOnly = valuesOnly && std::is_same_v<Child, p::Values>;
++            hasSubquery = hasSubquery || std::is_same_v<Child, p::Subquery>;
++          });
++        }
++        if (valuesOnly || hasSubquery) {
++          auto catalog = xpod::qlever::physicalNamedGraphCatalog(
++              *qec_->xpodPhysicalIndex(), planner_.getActiveGraphs());
++          if (catalog.status != XPOD_RDF_STATUS_OK) {
++            throw std::runtime_error("Xpod could not enumerate scoped named graphs");
++          }
++          const auto makeGraphValues = [&graph]() {
++            return p::Values{p::SparqlValues{{graph->first}, {}}};
++          };
++          const auto appendGraph = [](p::Values& names, const auto& iri) {
++            names._inlineValues._values.push_back({TripleComponent{iri}});
++          };
++          if (valuesOnly) {
++            // VALUES does not read the active graph. Join it with the visible
++            // graph names, including solutions where the graph variable is UNDEF.
++            auto names = makeGraphValues();
++            names._inlineValues._values.reserve(catalog.graph_iris.size());
++            for (const auto& iri : catalog.graph_iris) {
++              appendGraph(names, TripleComponent::Iri::fromIrirefWithoutBrackets(iri));
++            }
++            candidates = planner_.applyPostQueryValues(
++                names, planner_.optimize(&arg._child));
++          } else {
++            // A subquery's grouping and pagination belong to one active graph.
++            // Plan its body against that graph before binding the GRAPH variable.
++            planner_.activeGraphVariable_.reset();
++            const auto namedDataset = activeDatasets;
++            const auto planForGraph = [&](const std::string* iri) {
++              auto names = makeGraphValues();
++              if (iri != nullptr) {
++                const auto graphIri =
++                    TripleComponent::Iri::fromIrirefWithoutBrackets(*iri);
++                activeDatasets = namedDataset.getDatasetClauseForGraphClause(graphIri);
++                appendGraph(names, graphIri);
++              }
++              auto child = arg._child;
++              auto plans = planner_.applyPostQueryValues(names, planner_.optimize(&child));
++              AD_CORRECTNESS_CHECK(!plans.empty());
++              const auto best = planner_.findCheapestExecutionTree(plans);
++              return std::move(plans[best]);
++            };
++            if (catalog.graph_iris.empty()) {
++              candidates.push_back(planForGraph(nullptr));
++            } else {
++              std::vector<SubtreePlan> perGraph;
++              perGraph.reserve(catalog.graph_iris.size());
++              for (const auto& iri : catalog.graph_iris) {
++                perGraph.push_back(planForGraph(&iri));
++              }
++              // Keep the UNION depth logarithmic for large named datasets.
++              while (perGraph.size() > 1) {
++                std::vector<SubtreePlan> merged;
++                merged.reserve((perGraph.size() + 1) / 2);
++                for (size_t i = 0; i < perGraph.size(); i += 2) {
++                  if (i + 1 == perGraph.size()) {
++                    merged.push_back(std::move(perGraph[i]));
++                  } else {
++                    merged.push_back(makeSubtreePlan<Union>(
++                        qec_, perGraph[i]._qet, perGraph[i + 1]._qet));
++                  }
++                }
++                perGraph = std::move(merged);
++              }
++              candidates = std::move(perGraph);
++            }
++          }
++          plannedScopedGroup = true;
++        }
++      }
++    }
++    if (!plannedScopedGroup) {
++      candidates = planner_.optimize(&arg._child);
++    }
+     if constexpr (std::is_same_v<T, p::Optional>) {
+       for (auto& c : candidates) {
+         c.type = SubtreePlan::OPTIONAL;

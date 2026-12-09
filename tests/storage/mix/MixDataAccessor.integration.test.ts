@@ -18,6 +18,10 @@ import {
   BaseIdentifierStrategy,
 } from '@solid/community-server';
 import { DataFactory } from 'n3';
+import { sql } from 'drizzle-orm';
+import { executeStatement, getIdentityDatabase } from '../../../src/identity/drizzle/db';
+import { RdfSearchReconciliationIntentSink } from '../../../src/search/RdfSearchIntentSink';
+import { RdfSearchReconciliationRepository, indexRebuildPodKey } from '../../../src/search/RdfSearchReconciliationRepository';
 import { MixDataAccessor } from '../../../src/storage/accessors/MixDataAccessor';
 import { SolidRdfDataAccessor } from '../../../src/storage/accessors/SolidRdfDataAccessor';
 import { SolidRdfEngine, UnsupportedSparqlQueryError } from '../../../src/storage/rdf';
@@ -232,10 +236,21 @@ describe('MixDataAccessor (local profile integration)', () => {
       textIndex: { path: path.join(workDir, 'rdf-text-search.sqlite') },
     });
     const textStructuredAccessor = new SolidRdfDataAccessor(textEngine, new SimpleIdentifierStrategy(baseUrl));
-    const intentSink = {
-      recordTextCommitted: vi.fn(async () => {}),
-      recordSourceDeleted: vi.fn(async () => {}),
-    };
+    const podRoot = `${baseUrl}alice/`;
+    const ownerWebId = `${podRoot}profile/card#me`;
+    const identityUrl = `sqlite:${path.join(workDir, 'rdf-intent-identity.sqlite')}`;
+    const identityDb = getIdentityDatabase(identityUrl);
+    await executeStatement(identityDb, sql`CREATE TABLE internal_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+    await executeStatement(identityDb, sql`
+      INSERT INTO internal_kv (key, value) VALUES (
+        'accounts/data/local',
+        ${JSON.stringify({ '**pod**': { alice: { baseUrl: podRoot, webId: ownerWebId } } })}
+      )
+    `);
+    const intentSink = new RdfSearchReconciliationIntentSink(identityUrl);
+    const queue = new RdfSearchReconciliationRepository(identityDb);
+    const recordTextCommitted = vi.spyOn(intentSink, 'recordTextCommitted');
+    const recordSourceDeleted = vi.spyOn(intentSink, 'recordSourceDeleted');
     const deleteVectorSource = vi.spyOn(textEngine, 'deleteVectorSource')
       .mockReturnValue(1);
     const textAccessor = new MixDataAccessor(
@@ -247,7 +262,7 @@ describe('MixDataAccessor (local profile integration)', () => {
       true,
       undefined,
       undefined,
-      intentSink as any,
+      intentSink,
     );
     const resourceId = { path: `${baseUrl}alice/searchable.ttl` };
     const metadata = new RepresentationMetadata(resourceId);
@@ -269,7 +284,7 @@ describe('MixDataAccessor (local profile integration)', () => {
           content: expect.stringContaining('managed runtime'),
         }),
       ]);
-      expect(intentSink.recordTextCommitted).toHaveBeenCalledWith(expect.objectContaining({
+      expect(recordTextCommitted).toHaveBeenCalledWith(expect.objectContaining({
         source: resourceId.path,
         workspace: `${baseUrl}alice/`,
         localPath: 'searchable.ttl',
@@ -277,6 +292,15 @@ describe('MixDataAccessor (local profile integration)', () => {
         sourceHash: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
       }));
       expect(deleteVectorSource).toHaveBeenCalledWith(resourceId.path);
+
+      const lease = await queue.claimNext('fixture', indexRebuildPodKey(podRoot));
+      expect(lease).toMatchObject({
+        sourceKey: resourceId.path,
+        sourceHash: recordTextCommitted.mock.calls[0]?.[0].sourceHash,
+        ownerWebId,
+        podRoot,
+        state: 'in-progress',
+      });
 
       deleteVectorSource.mockClear();
       await textAccessor.writeDocument(resourceId, guardStream(Readable.from([
@@ -288,14 +312,19 @@ describe('MixDataAccessor (local profile integration)', () => {
       ])), metadata);
 
       expect(deleteVectorSource).toHaveBeenCalledWith(resourceId.path);
-      expect(intentSink.recordTextCommitted).toHaveBeenLastCalledWith(expect.objectContaining({
+      expect(recordTextCommitted).toHaveBeenLastCalledWith(expect.objectContaining({
         source: resourceId.path,
         sourceHash: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
       }));
 
+      await expect(queue.get(resourceId.path)).resolves.toMatchObject({
+        state: 'ready', sourceHash: recordTextCommitted.mock.lastCall?.[0].sourceHash,
+      });
+      await expect(queue.complete(resourceId.path, 'fixture')).rejects.toThrow('ownership mismatch');
       await textAccessor.deleteResource(resourceId);
+      await expect(queue.get(resourceId.path)).resolves.toBeUndefined();
       expect(textEngine.searchText({ query: 'managed runtime' })).toEqual([]);
-      expect(intentSink.recordSourceDeleted).toHaveBeenCalledWith(resourceId.path);
+      expect(recordSourceDeleted).toHaveBeenCalledWith(resourceId.path);
     } finally {
       await textStructuredAccessor.finalize().catch(() => {});
     }
@@ -500,7 +529,7 @@ describe('MixDataAccessor (local profile integration)', () => {
     expect(await fileExists(metaLink.filePath)).toBe(false);
   });
 
-  it('fails closed when native QLever cannot prepare the authority update', async () => {
+  it('commits embedded updates only when the whole request can be prepared', async () => {
     const resourceId = { path: `${baseUrl}alice/embedded-update.ttl` };
     const metadata = new RepresentationMetadata(resourceId);
     metadata.contentType = 'internal/quads';
@@ -512,21 +541,29 @@ describe('MixDataAccessor (local profile integration)', () => {
         literal('before embedded update')
       )
     ])), metadata);
-    await expect(accessor.executeSparqlUpdate(`
+    const update = `
 DELETE DATA { GRAPH <${resourceId.path}> { <${resourceId.path}> <https://schema.org/name> "before embedded update" . } };
 INSERT DATA { GRAPH <${resourceId.path}> { <${resourceId.path}> <https://schema.org/name> "after embedded update" . } }
-`.trim(), resourceId.path)).rejects.toMatchObject({
-      code: 'qlever_runtime_unavailable',
-    });
+`.trim();
+    await expect(accessor.executeSparqlUpdate(
+      `${update}; CLEAR GRAPH <${resourceId.path}>`,
+      resourceId.path,
+    )).rejects.toBeInstanceOf(UnsupportedSparqlQueryError);
 
     const rdfLink = await mapper.mapUrlToFilePath(resourceId as ResourceIdentifier, false, 'text/turtle');
-    const localRdf = await readFile(rdfLink.filePath, 'utf8');
-    expect(localRdf).toContain('before embedded update');
-    expect(localRdf).not.toContain('after embedded update');
+    const before = await readFile(rdfLink.filePath, 'utf8');
+    expect(before).toContain('before embedded update');
+    expect(before).not.toContain('after embedded update');
+    expect((await arrayifyStream(await accessor.getData(resourceId))).map(quad => quad.object.value))
+      .toEqual(['before embedded update']);
 
-    const resultQuads = await arrayifyStream(await accessor.getData(resourceId));
-    expect(resultQuads).toHaveLength(1);
-    expect(resultQuads[0].object.value).toBe('before embedded update');
+    await accessor.executeSparqlUpdate(update, resourceId.path);
+
+    const after = await readFile(rdfLink.filePath, 'utf8');
+    expect(after).not.toContain('before embedded update');
+    expect(after).toContain('after embedded update');
+    expect((await arrayifyStream(await accessor.getData(resourceId))).map(quad => quad.object.value))
+      .toEqual(['after embedded update']);
   });
 
   it('commits a native prepared delta through the local RDF authority file', async () => {

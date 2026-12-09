@@ -24,6 +24,35 @@ snapshots=importlib.util.module_from_spec(snapshot_spec);snapshot_spec.loader.ex
 def closed_receipt(receipt):
     return (type(receipt.get('exit')) is int and receipt['exit']==0 and receipt.get('actualWait') is True and receipt.get('ownedGroupAbsentAfterWait') is True and receipt.get('rawClosedBeforeHash') is True and all(key in receipt and receipt[key] is None for key in ('signal','resourceStop','supervisorError')) and isinstance(receipt.get('cleanupErrors'),list) and not receipt['cleanupErrors'])
 
+def build_failure(stage, receipt, raw):
+    # Failed Docker layers do not retain the receipts. Emit only fixed labels,
+    # numeric status, and compiler codes, never raw output or exception strings.
+    fields = []
+    for key in ('exit', 'signal'):
+        value = receipt.get(key)
+        if type(value) is int:
+            fields.append(f'{key}={value}')
+    stop = receipt.get('resourceStop')
+    if stop is not None:
+        known_stops = (
+            'raw byte budget', 'parent absolute deadline', 'producer deadline',
+            'free-space floor', 'target allocation budget',
+        )
+        fields.append('resourceStop=' + (stop if stop in known_stops else 'other'))
+    if receipt.get('supervisorError') is not None:
+        fields.append('supervisorError=true')
+    if receipt.get('cleanupErrors'):
+        fields.append('cleanupErrors=true')
+    for key in ('actualWait', 'ownedGroupAbsentAfterWait', 'rawClosedBeforeHash'):
+        if receipt.get(key) is not True:
+            fields.append(f'{key}=false')
+    if (stage == 'build-ts' and isinstance(raw, str)
+            and all(receipt.get(key) is True for key in ('actualWait', 'ownedGroupAbsentAfterWait', 'rawClosedBeforeHash'))):
+        codes = list(dict.fromkeys(re.findall(r'\berror (TS[0-9]{4,5}):', raw)))[:5]
+        if codes:
+            fields.append('typescript=' + ','.join(codes))
+    return 'actual service build did not close successfully: ' + stage + ' (' + '; '.join(fields) + ')'
+
 def pack_failure(receipt, raw, evidence):
     """Concrete failure text for the parent wrapper.
 
@@ -85,9 +114,9 @@ def _run(source_sha,include_build=False,root_check=lambda:None,root_observation=
         for stage,argv in BUILD_COMMANDS:
             check()
             if build_charged+3*META>=ceiling:raise ValueError('same parent build evidence budget exhausted')
-            receipt,_=supervisor.run_stage(stage,list(argv),evidence,root,timeout=max(0,monotonic_end-time.monotonic()),absolute_deadline=monotonic_end,raw_limit_bytes=META,receipt_limit_bytes=META,stop_bytes=LIMITS['freeFloorBytes'])
+            receipt,raw=supervisor.run_stage(stage,list(argv),evidence,root,timeout=max(0,monotonic_end-time.monotonic()),absolute_deadline=monotonic_end,raw_limit_bytes=META,receipt_limit_bytes=META,stop_bytes=LIMITS['freeFloorBytes'])
             root_check()
-            if not closed_receipt(receipt):raise RuntimeError('actual service build did not close successfully: '+stage)
+            if not closed_receipt(receipt):raise RuntimeError(build_failure(stage,receipt,raw))
             build_charged=0
             for file in evidence.iterdir():
                 value=os.lstat(file)

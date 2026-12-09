@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import {
@@ -17,12 +17,20 @@ import { DataFactory } from 'n3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SubgraphSparqlHttpHandler } from '../../src/http/SubgraphSparqlHttpHandler';
 import { PostgresRdfEngine } from '../../src/storage/rdf/PostgresRdfEngine';
+import { EmbeddedRdfSparqlEngine } from '../../src/storage/rdf/EmbeddedRdfSparqlEngine';
+import { SolidRdfEngine } from '../../src/storage/rdf/SolidRdfEngine';
+import type { RdfEngineLike } from '../../src/storage/rdf/types';
 import { QleverSparqlEngine } from '../../src/storage/rdf/QleverSparqlEngine';
 import { SubgraphQueryEngine } from '../../src/storage/sparql/SubgraphQueryEngine';
 import { MixDataAccessor } from '../../src/storage/accessors/MixDataAccessor';
 import { SolidRdfDataAccessor } from '../../src/storage/accessors/SolidRdfDataAccessor';
 
-const run = process.env.XPOD_RUN_NATIVE_RDF_PG_E2E === 'true' ? describe : describe.skip;
+const backends = [
+  { name: 'embedded SQLite', requiresDocker: false },
+  ...(process.env.XPOD_RUN_NATIVE_RDF_PG_E2E === 'true'
+    ? [{ name: 'native PostgreSQL', requiresDocker: true }]
+    : []),
+];
 const image = process.env.XPOD_RDF_POSTGRES_IMAGE ?? 'xpod-rdf-postgres:pg17-dev';
 
 function createNativeRdfEngine(connectionString: string): PostgresRdfEngine {
@@ -42,11 +50,11 @@ describe('native RDF product HTTP fixture contract', () => {
   });
 });
 
-run('native RDF product HTTP path', () => {
-  const container = `xpod-native-rdf-product-http-${process.pid}`;
+describe.each(backends)('RDF product HTTP path ($name)', ({ requiresDocker }) => {
+  const container = `xpod-native-rdf-product-http-${randomUUID()}`;
+  let ownsContainer = false;
   let server: Server;
-  let engine: PostgresRdfEngine;
-  let sparqlEngine: QleverSparqlEngine;
+  let engine: RdfEngineLike;
   let origin: string;
   let publicGraph: string;
   let privateGraph: string;
@@ -55,24 +63,31 @@ run('native RDF product HTTP path', () => {
   let structuredAccessor: SolidRdfDataAccessor;
 
   beforeAll(async () => {
-    docker('rm', '-f', container, { ignoreFailure: true });
-    docker(
-      'run', '--rm', '-d', '--name', container,
-      '-e', 'POSTGRES_PASSWORD=xpod',
-      '-e', 'POSTGRES_DB=xpod',
-      '-p', '127.0.0.1::5432',
-      image,
-    );
-    await waitForPostgres(container);
-
-    const postgresPort = docker('port', container, '5432/tcp').trim().split(':').at(-1);
-    if (!postgresPort) {
-      throw new Error('Docker did not publish the PostgreSQL port');
+    await mkdir('.test-data', { recursive: true });
+    workDir = await mkdtemp(path.join('.test-data', 'xpod-rdf-product-http-'));
+    if (requiresDocker) {
+      docker(
+        'run', '--rm', '-d', '--name', container,
+        '-e', 'POSTGRES_PASSWORD=xpod',
+        '-e', 'POSTGRES_DB=xpod',
+        '-p', '127.0.0.1::5432',
+        image,
+      );
+      ownsContainer = true;
+      await waitForPostgres(container);
+      const postgresPort = docker('port', container, '5432/tcp').trim().split(':').at(-1);
+      if (!postgresPort) {
+        throw new Error('Docker did not publish the PostgreSQL port');
+      }
+      engine = createNativeRdfEngine(`postgres://postgres:xpod@127.0.0.1:${postgresPort}/xpod`);
+    } else {
+      engine = new SolidRdfEngine({
+        index: { path: path.join(workDir, 'facts.sqlite') },
+        derivedIndexProfile: 'rdf3x',
+      });
     }
-    engine = createNativeRdfEngine(`postgres://postgres:xpod@127.0.0.1:${postgresPort}/xpod`);
     await engine.open();
-
-    sparqlEngine = new QleverSparqlEngine(engine);
+    const sparqlEngine = requiresDocker ? new QleverSparqlEngine(engine) : new EmbeddedRdfSparqlEngine(engine);
     const queryEngine = new SubgraphQueryEngine(sparqlEngine);
     const credentialsExtractor = {
       handleSafe: async (request: { headers: Record<string, string | string[] | undefined> }) => ({
@@ -106,7 +121,6 @@ run('native RDF product HTTP path', () => {
     publicGraph = `${origin}/alice/public.ttl`;
     privateGraph = `${origin}/alice/private.ttl`;
 
-    workDir = await mkdtemp(path.join(tmpdir(), 'xpod-native-product-http-'));
     const localDataDir = path.join(workDir, 'data');
     await mkdir(localDataDir, { recursive: true });
     rdfFileMapper = new ExtensionBasedMapper(`${origin}/`, localDataDir);
@@ -162,10 +176,10 @@ run('native RDF product HTTP path', () => {
     if (workDir) {
       await rm(workDir, { recursive: true, force: true });
     }
-    docker('rm', '-f', container, { ignoreFailure: true });
+    if (ownsContainer) docker('rm', '-f', container, { ignoreFailure: true });
   });
 
-  it('keeps ACL/ACR-derived graph scope through HTTP, RDF engine, and the linked PostgreSQL runtime', async () => {
+  it('keeps ACL/ACR-derived graph scope through the HTTP and RDF engine boundaries', async () => {
     const query = encodeURIComponent(`
       SELECT ?g ?s WHERE {
         GRAPH ?g { ?s <urn:p> <urn:o> }
@@ -191,6 +205,16 @@ run('native RDF product HTTP path', () => {
     expect(bobBody.results.bindings.map((row: any) => row.s.value)).toEqual([
       'urn:public',
     ]);
+  });
+
+  it('uses the document graph on an exact-source HTTP sidecar', async () => {
+    const query = encodeURIComponent('SELECT ?s WHERE { ?s <urn:p> <urn:o> } ORDER BY ?s');
+    const response = await fetch(`${publicGraph}/-/sparql?query=${query}`, {
+      headers: { 'x-webid': 'https://id.example/alice#me' },
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json() as { results: { bindings: { s: { value: string } }[] } };
+    expect(body.results.bindings.map(({ s }) => s.value)).toEqual(['urn:public']);
   });
 
   it('applies the same access scope to ASK and CONSTRUCT', async () => {

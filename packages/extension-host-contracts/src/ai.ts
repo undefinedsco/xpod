@@ -61,7 +61,7 @@ export interface AiClientConfigurationCapability {
 }
 
 export interface AiConnectionsPodStore {
-  listProviders(): Promise<unknown[]>;
+  listProviders(hostConnections?: readonly AiConnectionsHostModelConnection[]): Promise<unknown[]>;
   listModels?(): Promise<unknown[]>;
   /**
    * `settings/credentials.ttl`: the document credential rows live in, and
@@ -112,6 +112,7 @@ export interface AiConnectionsPodStore {
     input: AiConnectionsOAuthCredential,
   ): Promise<unknown>;
   updateProviderCredential?(provider: string, credentialId: string, input: {
+    offeringId?: string;
     apiKey?: string;
     expectedVersion: number;
     label?: string;
@@ -129,7 +130,22 @@ export interface AiConnectionsPodStore {
   deleteProviderCredential?(provider: string, credentialId: string): Promise<unknown | undefined>;
   readCredentialSecret?(provider: string, credentialId: string): Promise<Record<string, unknown>>;
   saveDiscoveredModels?(provider: string, credentialId: string, models: unknown[]): Promise<void>;
-  saveModelSelection?(provider: string, models: AiConnectionsModelSelection[], credentialId?: string): Promise<void>;
+  /** Add confirmed models from a partial refresh without invalidating unseen models. */
+  upsertDiscoveredModels?(provider: string, credentialId: string, models: unknown[]): Promise<void>;
+  saveModelSelection?(
+    provider: string,
+    models: AiConnectionsModelSelection[],
+    credentialId?: string,
+    hostConnection?: AiConnectionsHostModelConnection,
+  ): Promise<void>;
+}
+
+/** Nonsecret selection binding returned by the authenticated execution host. */
+export interface AiConnectionsHostModelConnection {
+  id: string;
+  provider: string;
+  offeringId: string;
+  modelSelectionRef: string;
 }
 
 /**

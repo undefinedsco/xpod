@@ -1,4 +1,5 @@
-import { PodLookupRepository } from '../identity/drizzle/PodLookupRepository';
+import { PodLookupRepository, type PodLookupResult } from '../identity/drizzle/PodLookupRepository';
+import { normalizeVerifiedPodRoot } from '../api/ai-gateway/pod/PodBaseUrlResolver';
 import { getIdentityDatabase } from '../identity/drizzle/db';
 import type { RdfTextSourceInput } from '../storage/rdf';
 import { RdfSearchReconciliationRepository } from './RdfSearchReconciliationRepository';
@@ -33,17 +34,48 @@ export class RdfSearchReconciliationIntentSink {
       return;
     }
 
-    await this.repository.waitForConfig({
+    const binding = resolveRdfSearchSourceBinding(pod, source.source);
+    const intent = {
       sourceKey,
       sourceUri: source.source,
-      podRoot,
+      podRoot: binding?.podUrl ?? podRoot,
       sourceHash: source.sourceHash,
       sourceVersion: source.sourceVersion,
       reason: 'text-source-committed',
-    });
+    };
+    if (binding) {
+      await this.repository.enqueueOwnedSource({ ...intent, ownerWebId: binding.webId });
+    } else {
+      await this.repository.waitForConfig(intent);
+    }
   }
 
   public async recordSourceDeleted(sourceKey: string): Promise<void> {
     await this.repository.deleteSource(sourceKey);
+  }
+}
+
+/** Registry ownership identifies the task grant to verify, and grants no access by itself. */
+export function resolveRdfSearchSourceBinding(
+  pod: PodLookupResult | undefined,
+  sourceUri: string,
+): { webId: string; podUrl: string } | undefined {
+  if (!pod) return undefined;
+  const owners = new Set([pod.webId, ...(pod.webIds ?? [])].filter(Boolean));
+  const webId = owners.values().next().value;
+  if (owners.size !== 1 || !webId) return undefined;
+
+  try {
+    const owner = new URL(webId);
+    const podUrl = normalizeVerifiedPodRoot(pod.storageUrl ?? pod.baseUrl);
+    const source = new URL(sourceUri);
+    if (!['https:', 'http:'].includes(owner.protocol) || owner.username || owner.password ||
+        source.href !== sourceUri || source.search || source.hash || source.username || source.password ||
+        /%2f|%5c/iu.test(source.pathname) || source.href === podUrl || !source.href.startsWith(podUrl)) {
+      return undefined;
+    }
+    return { webId, podUrl };
+  } catch {
+    return undefined;
   }
 }

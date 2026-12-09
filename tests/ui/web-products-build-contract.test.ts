@@ -10,10 +10,10 @@ describe('Xpod web product build contract', () => {
     expect(buildTargets.settings).toEqual({
       base: '/settings/',
       outDir: '../static/settings',
-      input: { settings: 'settings.html', 'auth-callback': 'auth-callback.html' },
+      input: { settings: 'settings.html', dashboard: 'dashboard.html', 'auth-callback': 'auth-callback.html' },
     });
-    expect(Object.keys(buildTargets).sort()).toEqual(['app', 'dashboard', 'settings']);
-    expect(new Set(Object.values(buildTargets).map(target => target.outDir)).size).toBe(3);
+    expect(Object.keys(buildTargets).sort()).toEqual(['app', 'settings']);
+    expect(new Set(Object.values(buildTargets).map(target => target.outDir)).size).toBe(2);
 
     const { default: createConfig } = await import('../../ui/vite.config');
     if (typeof createConfig !== 'function') throw new Error('Expected the Vite target config factory');
@@ -44,23 +44,30 @@ describe('Xpod web product build contract', () => {
     expect(existsSync(path.join(root, 'static/auth-callback'))).toBe(false);
   });
 
+  it('builds the dashboard document into the settings target instead of a second shell', () => {
+    // Both documents render XpodProductEntry; a separate target shipped every shell chunk twice.
+    expect(buildTargets.settings.input.dashboard).toBe('dashboard.html');
+    expect(buildTargets).not.toHaveProperty('dashboard');
+    expect(existsSync(path.join(root, 'static/dashboard'))).toBe(false);
+  });
+
   it('keeps the Inrupt verifier on the current Xpod instead of exposing a provider chooser', () => {
     const smokeSource = readFileSync(path.join(root, 'ui/src/inrupt-smoke.ts'), 'utf8');
 
     expect(buildTargets.app.input['inrupt-smoke']).toBe('inrupt-smoke.html');
-    expect(buildTargets.dashboard.input).not.toBe('inrupt-smoke.html');
     expect(Object.values(buildTargets.settings.input)).not.toContain('inrupt-smoke.html');
     expect(smokeSource).toContain('requireCurrentXpodUrl');
     expect(smokeSource).not.toContain("params.get('issuer') || window.location.origin");
     expect(smokeSource).toContain('Current Xpod OIDC Issuer');
   });
 
-  it('builds app, dashboard, settings, and callback from the aggregate UI command', () => {
+  it('builds app and the settings shell (dashboard and callback included) from the aggregate UI command', () => {
     const uiPackage = JSON.parse(readFileSync(path.join(root, 'ui/package.json'), 'utf8'));
     const rootPackage = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
 
     expect(uiPackage.scripts['build:settings']).toBe('tsc -b && BUILD_TARGET=settings vite build');
-    expect(uiPackage.scripts['build:all']).toBe('bun run build:app && bun run build:dashboard && bun run build:settings');
+    expect(uiPackage.scripts['build:all']).toBe('bun run build:app && bun run build:settings');
+    expect(uiPackage.scripts).not.toHaveProperty('build:dashboard');
     expect(rootPackage.scripts['build:ui']).toBe('bun run --filter ui build:all');
   });
 

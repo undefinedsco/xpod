@@ -39,10 +39,6 @@ describe('publish Xpod image workflow', () => {
             required: true,
             type: 'string',
           }),
-          'qlever-local-runtime-image': expect.objectContaining({
-            required: true,
-            type: 'string',
-          }),
         }),
       },
     });
@@ -61,7 +57,7 @@ describe('publish Xpod image workflow', () => {
       typeof step.uses === 'string' && step.uses.startsWith('actions/checkout@'));
 
     expect(runText).toContain('source_commit must be a 40-character lowercase commit SHA');
-    expect(runText).toContain('qlever-local-runtime-image must be immutable repository@sha256');
+    expect(runText).not.toContain('qlever-local-runtime-image');
     expect(checkout.with.ref).toBe('${{ steps.source.outputs.commit }}');
   });
 
@@ -78,7 +74,7 @@ describe('publish Xpod image workflow', () => {
     expect(build.with.tags).toBe('${{ env.IMAGE }}:sha-${{ steps.source.outputs.commit }}');
     expect(build.with['cache-from']).toBe('type=gha,scope=xpod-server');
     expect(build.with['cache-to']).toBe('type=gha,mode=max,scope=xpod-server');
-    expect(build.with['build-args']).toContain('XPOD_QLEVER_LOCAL_RUNTIME_IMAGE=${{ inputs.qlever-local-runtime-image }}');
+    expect(build.with['build-args']).toBe('XPOD_SOURCE_SHA=${{ steps.source.outputs.commit }}\n');
     expect(build.with.labels).toContain('org.opencontainers.image.revision=${{ steps.source.outputs.commit }}');
     expect(runText).toContain('docker buildx imagetools inspect "${tag}"');
     expect(runText).toContain('echo "image=${IMAGE}@${digest}" >> "${GITHUB_OUTPUT}"');

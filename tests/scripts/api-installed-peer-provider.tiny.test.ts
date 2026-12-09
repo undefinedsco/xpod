@@ -95,3 +95,15 @@ test('both payload roots share a single byte ledger instead of resetting for eac
  const previous=limits.dependencyBytes;const one=fs.statSync(path.join(root,copy,'package.json')).size+fs.statSync(path.join(root,copy,'.hidden')).size+fs.statSync(path.join(root,copy,'lib/node_modules/retained-payload.json')).size;
  try{limits.dependencyBytes=one+1;expect(state).toThrow('shared byte bound');}finally{limits.dependencyBytes=previous;}
 }));
+
+test('verifies many equal payload members within the shared metadata budget',()=>physicalCopy(({state,put,anchor,copy})=>{
+ const previous=limits.metadataBytes;
+ for(let index=0;index<24;index++){
+  const member='lib/definition-'+index+'.json';
+  put(anchor+'/'+member,{index});put(copy+'/'+member,{index});
+ }
+ try{
+  limits.metadataBytes=8192;
+  expect(state().peerProviders[0]?.payloadCopy?.files).toBe(27);
+ }finally{limits.metadataBytes=previous;}
+}));

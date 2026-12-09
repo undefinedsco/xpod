@@ -24,12 +24,22 @@ describe('DesktopWindowRecovery', () => {
     expect(recovery.shouldReloadOnPresent(contents(false))).toBe(false)
   })
 
-  it('clears the failure once a page finishes loading', () => {
+  it('clears the failure after a successful main-frame HTTP commit', () => {
     const recovery = new DesktopWindowRecovery()
     recovery.handleDidFailLoad({ errorCode: -105, isMainFrame: true })
-    recovery.handleDidFinishLoad()
+    recovery.handleDidNavigate(200)
     expect(recovery.shouldReloadOnPresent(contents(false))).toBe(false)
   })
+
+  it.each([undefined, -1, 0, 199, 200.5, 300, 404, 503])(
+    'does not clear a failed load for a non-successful commit (%s)',
+    (status) => {
+      const recovery = new DesktopWindowRecovery()
+      recovery.handleDidFailLoad({ errorCode: -102, isMainFrame: true })
+      expect(recovery.handleDidNavigate(status)).toBe(false)
+      expect(recovery.needsRecovery()).toBe(true)
+    },
+  )
 
   it('reloads when the renderer crashed even without a load failure', () => {
     const recovery = new DesktopWindowRecovery()
@@ -173,11 +183,22 @@ describe('runFailedLoadRecovery sequencing', () => {
     expect(f.recovery.isRecovering()).toBe(false)
   })
 
+  it('reloads the failed main frame after an unsuccessful navigation event while waiting', async () => {
+    const f = controlled()
+    const running = runFailedLoadRecovery(f.input)
+    await flush()
+    expect(f.recovery.handleDidNavigate(-1)).toBe(false)
+    await reachFinalGate(f)
+    f.gates.cacheClear!()
+    expect(await running).toBe(true)
+    expect(f.loadCount()).toBe(1)
+  })
+
   it('stops when a new page commits while waiting for the runtime (the RC418 race)', async () => {
     const f = controlled()
     const running = runFailedLoadRecovery(f.input)
     await flush()
-    f.recovery.handleDidFinishLoad()
+    f.recovery.handleDidNavigate(200)
     f.gates.reachable!(true)
     expect(await running).toBe(false)
     expect(f.loadCount()).toBe(0)
@@ -193,7 +214,7 @@ describe('runFailedLoadRecovery sequencing', () => {
     f.gates.reachable!(true)
     await flush()
     expect(f.gates.delay).toBeDefined()
-    f.recovery.handleDidFinishLoad()
+    f.recovery.handleDidNavigate(200)
     f.gates.delay!()
     expect(await running).toBe(false)
     expect(f.loadCount()).toBe(0)
@@ -205,7 +226,7 @@ describe('runFailedLoadRecovery sequencing', () => {
     await flush()
     f.gates.reachable!(true)
     await flush()
-    f.recovery.handleDidFinishLoad()
+    f.recovery.handleDidNavigate(200)
     f.gates.issuer!(undefined)
     expect(await running).toBe(false)
     expect(f.loadCount()).toBe(0)
@@ -216,7 +237,7 @@ describe('runFailedLoadRecovery sequencing', () => {
     const running = runFailedLoadRecovery(f.input)
     await reachFinalGate(f)
     f.gates.cacheClear!()
-    f.recovery.handleDidFinishLoad()
+    f.recovery.handleDidNavigate(200)
     expect(await running).toBe(false)
     expect(f.loadCount()).toBe(0)
     expect(f.events).toContain('skipped')
@@ -233,7 +254,7 @@ describe('runFailedLoadRecovery sequencing', () => {
     f.gates.issuer!(undefined)
     await flush()
     // Cancelled at the final gate instead of navigating.
-    f.recovery.handleDidFinishLoad()
+    f.recovery.handleDidNavigate(200)
     f.gates.cacheClear!()
     expect(await running).toBe(false)
     expect(f.loadCount()).toBe(0)

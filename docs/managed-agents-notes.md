@@ -145,8 +145,7 @@ Runtime 进程本身不拥有长期状态。长期事实在 Pod:
 - `src/api/chatkit/pod-store.ts`: `PodChatKitStore` 初始化并读写 `Run` / `RunStep`，source of truth 在用户 Pod。
 - `src/api/tasks/*`: Task 已作为和 Chat 并列的任务式 command surface；once/interval/event Task 都会 materialize 成 `Run`，不是自己保存执行过程。
 - `src/api/tasks/InngestTaskScheduler.ts`: Task due/event 触发通过 Inngest event/function 边界进入 materializer；API 手动触发也走这条 bridge。
-- `InngestRunExecutionBackend` 支持 API 进程内 inline bridge，也支持 Inngest function 在没有 pending HTTP stream 时通过 `ManagedRunWorker` 从 Pod 恢复 `Run/Thread/Message` 后执行。
-- `ManagedRunWorker` 执行前会 claim `Run` lease，避免重复 Inngest callback/多 worker 重复执行；执行中会检查 `cancelRequestedAt` 并写入 `run.cancelled`。
+- `InlineRunExecutionBackend` 在原请求内执行 Chat 和显式续作。Inngest 投递定时和事件任务以及索引作业，设备的持久会话从本机检查点恢复。
 - `Run` API 暴露观察面和取消入口；steer 当前仍走 ChatKit client tool output/消息入口，后续可补专用 Run steer endpoint。
 
 ## pi Agent Runtime 边界
@@ -483,12 +482,12 @@ XPOD_INNGEST_BASE_URL=...           # xpod API -> Inngest service；cloud/manage
 XPOD_API_BASE_URL=...               # 可选；覆盖 xpod 推导出的 API callback base
 XPOD_INNGEST_EVENT_KEY=...          # Inngest event key；cloud/managed 必填
 XPOD_INNGEST_SIGNING_KEY=...        # Inngest signing key；cloud/managed 必填；self-hosted start 要求偶数长度 hex
-XPOD_INNGEST_BIN=...                # local spawn 时覆盖 inngest CLI 路径
+XPOD_INNGEST_BIN=...                # local spawn 时指定 inngest 二进制；设了就不自动下载
 XPOD_INNGEST_SQLITE_DIR=...         # local spawn 的 Inngest SQLite/state 目录
 CSS_REDIS_CLIENT / REDIS_URL        # cloud spawn/cluster 可供 Inngest 使用的 Redis URL
 ```
 
-若本地显式启用了 `XPOD_INNGEST_MODE=spawn`，但 `inngest-cli` 的 native binary 因安装脚本未执行而不可用，xpod 会让 Chat 走 inline runner，`durableDelivery=false`。这只是本地开发降级；生产/cloud 应保证 `XPOD_INNGEST_BASE_URL` 指向可用的 Inngest service，并提供显式 event/signing key。
+本地 `spawn` 模式用的 Inngest 二进制是可选组件，不随 Xpod 发布：首次启用时从上游官方发布下载并按声明的 sha256 校验，装到 `<数据根>/.components/inngest/<版本>/<平台>/`（见 [`inngest-optional-component.md`](inngest-optional-component.md)）。显式设了 `XPOD_INNGEST_BIN` 时只用它、不下载。下载失败或二进制不可用时，xpod 记录告警并让 Chat 走 inline runner，`durableDelivery=false`；生产/cloud 应保证 `XPOD_INNGEST_BASE_URL` 指向可用的 Inngest service，并提供显式 event/signing key。
 
 集群模型:
 

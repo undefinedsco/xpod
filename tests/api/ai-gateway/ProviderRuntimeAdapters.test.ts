@@ -10,12 +10,12 @@ import { DeepSeekRuntimeAdapter } from '../../../src/api/ai-gateway/providers/De
 import { KimiRuntimeAdapter } from '../../../src/api/ai-gateway/providers/KimiRuntimeAdapter';
 import { OpenAiRuntimeAdapter } from '../../../src/api/ai-gateway/providers/OpenAiRuntimeAdapter';
 import { CustomRuntimeAdapter } from '../../../src/api/ai-gateway/providers/CustomRuntimeAdapter';
+import { mergeRuntimeCredential, offeringRuntimeCredential } from '../../../src/api/ai-gateway/routing/CredentialRoutingScope';
 import { ProviderRuntimeRegistry } from '../../../src/api/ai-gateway/providers/ProviderRuntimeRegistry';
 import {
   createDefaultProviderRegistry,
   ProviderRegistry,
 } from '../../../src/api/ai-gateway/providers/ProviderRegistry';
-import { OpenAiCompatibleRuntimeAdapter } from '../../../src/api/ai-gateway/providers/ProviderRuntimeAdapter';
 import {
   ProviderHttpTransport,
   normalizeProviderProxyUrl,
@@ -71,6 +71,11 @@ function sse(lines: string[]): ReadableStream<Uint8Array> {
 
 function jsonSse(events: Array<Record<string, unknown> | '[DONE]'>): ReadableStream<Uint8Array> {
   return sse(events.map((event) => event === '[DONE]' ? 'data: [DONE]\n\n' : `data: ${JSON.stringify(event)}\n\n`));
+}
+
+/** Real Anthropic SSE frames carry the event name; the vendor SDK dispatches on it. */
+function anthropicSse(events: Array<Record<string, unknown>>): ReadableStream<Uint8Array> {
+  return sse(events.map((event) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`));
 }
 
 function fetchFixture(response: Response | (() => Response)): { fetch: typeof fetch; captured: CapturedRequest[] } {
@@ -246,22 +251,61 @@ describe('Provider runtime adapters', () => {
     expect(fixture.captured).toHaveLength(0);
   });
 
-  it('routes explicit Anthropic-compatible custom providers through /messages', async () => {
-    const fixture = fetchFixture(() => new Response(jsonSse([
-      { type: 'message_start', message: { id: 'msg_custom', usage: { input_tokens: 1 } } },
-      { type: 'content_block_delta', delta: { type: 'text_delta', text: 'anthropic-ok' } },
-      { type: 'message_stop' },
-    ]), { status: 200 }));
+  it.each([
+    'insufficient_quota',
+    'billing_hard_limit_reached',
+    'credit_balance_exhausted',
+    'organization_spend_limit_exceeded',
+    'project_spend_limit_exceeded',
+    'organization_usage_limit_exceeded',
+    'subscription_sharing_usage_limit_exceeded',
+  ])('does not probe a different protocol after a custom endpoint reports %s', async (code) => {
+    const fixture = fetchFixture(() => Response.json(
+      { error: { code, message: 'private quota response' } },
+      { status: 429 },
+    ));
     const runtimes = new ProviderRuntimeRegistry({
       registry: createDefaultProviderRegistry(),
+      transport: new ProviderHttpTransport({ fetch: fixture.fetch, resolver: async () => [{ address: '93.184.216.34', family: 4 }] }),
+    });
+    await expect(collect(runtimes.get('custom').execute({
+      request: baseRequest(),
+      apiKey: 'fixture-provider-key',
+      credential: { baseUrl: 'https://provider.example/v1', compatibility: 'auto' },
+    }))).rejects.toMatchObject({ status: 429, details: { classification: 'quota_exhausted' } });
+    expect(fixture.captured).toHaveLength(1);
+    expect(fixture.captured[0].url).toBe('https://provider.example/v1/chat/completions');
+  });
+
+  it.each(['explicit', 'offering'] as const)('routes %s Anthropic-compatible custom providers through /messages', async mode => {
+    const fixture = fetchFixture(() => new Response(anthropicSse([
+      { type: 'message_start', message: { id: 'msg_custom', usage: { input_tokens: 1, output_tokens: 0 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'anthropic-ok' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
+      { type: 'message_stop' },
+    ]), { status: 200 }));
+    const registry = createDefaultProviderRegistry();
+    const runtimes = new ProviderRuntimeRegistry({
+      registry,
       transport: new ProviderHttpTransport({ fetch: fixture.fetch }),
+    });
+    const offering = registry.requireOffering('custom', 'anthropic-compatible');
+    const credential = mergeRuntimeCredential({
+      offering: offeringRuntimeCredential(offering, 'anthropic'),
+      metadata: {
+        baseUrl: 'https://custom.example',
+        ...(mode === 'explicit' ? { compatibility: 'anthropic' } : {}),
+      },
     });
 
     await expect(collect(runtimes.get('custom').execute({
       request: baseRequest({ model: 'claude-compatible' }),
       apiKey: 'custom-secret',
-      credential: { baseUrl: 'https://custom.example', compatibility: 'anthropic' },
+      credential,
     }))).resolves.toContainEqual({ type: 'text.delta', text: 'anthropic-ok' });
+    expect(fixture.captured).toHaveLength(1);
     expect(fixture.captured[0].url).toBe('https://custom.example/v1/messages');
     expect(fixture.captured[0].headers.get('x-api-key')).toBe('custom-secret');
   });
@@ -469,7 +513,7 @@ describe('Provider runtime adapters', () => {
     expect(fixture.captured[0].body).not.toHaveProperty('messages');
   });
 
-  it.each([undefined, 'https://chatgpt.com/backend-api/codex'])('routes imported OpenAI subscriptions through the Codex backend with base URL %s', async (baseUrl) => {
+  it('forwards an OpenAI subscription credential to the public Responses API only', async () => {
     const fixture = fetchFixture(new Response(jsonSse([
       { type: 'response.created', response: { id: 'resp_subscription' } },
       { type: 'response.output_text.delta', delta: 'ok' },
@@ -482,7 +526,6 @@ describe('Provider runtime adapters', () => {
       request: baseRequest({ model: 'gpt-5' }),
       apiKey: 'subscription-access-token',
       credential: {
-        baseUrl,
         metadata: {
           offeringId: 'official-subscription',
           accountId: 'acct_subscription',
@@ -491,12 +534,15 @@ describe('Provider runtime adapters', () => {
       },
     }));
 
-    expect(fixture.captured[0].url).toBe('https://chatgpt.com/backend-api/codex/responses');
+    // Admission decides whether a subscription credential may run at all; once
+    // it runs, the call is Xpod's own public Responses request, not the
+    // first-party CLI client with borrowed account headers.
+    expect(fixture.captured[0].url).toBe('https://api.openai.com/v1/responses');
     expect(fixture.captured[0].headers.get('Authorization')).toBe('Bearer subscription-access-token');
-    expect(fixture.captured[0].headers.get('ChatGPT-Account-Id')).toBe('acct_subscription');
-    expect(fixture.captured[0].headers.get('originator')).toBe('xpod');
-    expect(fixture.captured[0].body).toMatchObject({ model: 'gpt-5', stream: true, store: false });
-    expect(fixture.captured[0].body).not.toHaveProperty('max_output_tokens');
+    expect(fixture.captured[0].headers.has('ChatGPT-Account-Id')).toBe(false);
+    expect(fixture.captured[0].headers.has('originator')).toBe(false);
+    expect(fixture.captured[0].body).toMatchObject({ model: 'gpt-5', stream: true });
+    expect(fixture.captured[0].body).not.toHaveProperty('store');
   });
 
   it.each([
@@ -605,18 +651,31 @@ describe('Provider runtime adapters', () => {
   });
 
   it('streams Anthropic Messages events including thinking, signatures, partial tool JSON, usage and midstream errors', async () => {
-    const fixture = fetchFixture(new Response(jsonSse([
-      { type: 'message_start', message: { id: 'msg_anthropic' } },
+    const fixture = fetchFixture(new Response(anthropicSse([
+      {
+        type: 'message_start',
+        message: {
+          id: 'msg_anthropic',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-sonnet-4-5-20250929',
+          content: [],
+          usage: { input_tokens: 4, output_tokens: 0, cache_read_input_tokens: 2 },
+        },
+      },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
       { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hi' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'content_block_start', index: 1, content_block: { type: 'thinking', thinking: '' } },
       { type: 'content_block_delta', index: 1, delta: { type: 'thinking_delta', thinking: 'chain' } },
       { type: 'content_block_delta', index: 1, delta: { type: 'signature_delta', signature: 'sig' } },
-      { type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: 'toolu_1', name: 'lookup' } },
+      { type: 'content_block_stop', index: 1 },
+      { type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: 'toolu_1', name: 'lookup', input: {} } },
       { type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"q":' } },
       { type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '"xpod"}' } },
       { type: 'content_block_stop', index: 2 },
-      { type: 'message_delta', usage: { input_tokens: 4, output_tokens: 6, cache_read_input_tokens: 2 } },
-      { type: 'message_stop', stop_reason: 'tool_use' },
-      '[DONE]',
+      { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 6 } },
+      { type: 'message_stop' },
     ]), { status: 200 }));
     const adapter = new AnthropicRuntimeAdapter({ transport: new ProviderHttpTransport({ fetch: fixture.fetch }) });
 
@@ -626,8 +685,8 @@ describe('Provider runtime adapters', () => {
     }))).resolves.toEqual([
       { type: 'response.started', id: 'msg_anthropic' },
       { type: 'text.delta', text: 'hi' },
-      { type: 'reasoning.delta', text: 'chain' },
-      { type: 'reasoning.signature', provider: 'anthropic', signature: 'sig' },
+      { type: 'reasoning.delta', text: 'chain', blockIndex: 1 },
+      { type: 'reasoning.signature', provider: 'anthropic', signature: 'sig', blockIndex: 1 },
       { type: 'tool.started', callId: 'toolu_1', name: 'lookup' },
       { type: 'tool.arguments.delta', callId: 'toolu_1', delta: '{"q":' },
       { type: 'tool.arguments.delta', callId: 'toolu_1', delta: '"xpod"}' },
@@ -687,8 +746,18 @@ describe('Provider runtime adapters', () => {
       },
     ]);
 
-    const errorFixture = fetchFixture(new Response(jsonSse([
-      { type: 'message_start', message: { id: 'msg_error' } },
+    const errorFixture = fetchFixture(new Response(anthropicSse([
+      {
+        type: 'message_start',
+        message: {
+          id: 'msg_error',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-sonnet-4-5-20250929',
+          content: [],
+          usage: { input_tokens: 1, output_tokens: 0 },
+        },
+      },
       { type: 'error', error: { type: 'overloaded_error', message: 'temporarily unavailable' } },
     ]), { status: 200 }));
     const errorAdapter = new AnthropicRuntimeAdapter({ transport: new ProviderHttpTransport({ fetch: errorFixture.fetch }) });
@@ -700,11 +769,20 @@ describe('Provider runtime adapters', () => {
       status: 503,
     });
 
-    const stopReasonFixture = fetchFixture(new Response(jsonSse([
-      { type: 'message_start', message: { id: 'msg_stop' } },
-      { type: 'message_delta', delta: { stop_reason: 'max_tokens' } },
+    const stopReasonFixture = fetchFixture(new Response(anthropicSse([
+      {
+        type: 'message_start',
+        message: {
+          id: 'msg_stop',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-sonnet-4-5-20250929',
+          content: [],
+          usage: { input_tokens: 1, output_tokens: 0 },
+        },
+      },
+      { type: 'message_delta', delta: { stop_reason: 'max_tokens' }, usage: { output_tokens: 1 } },
       { type: 'message_stop' },
-      '[DONE]',
     ]), { status: 200 }));
     const stopReasonAdapter = new AnthropicRuntimeAdapter({
       transport: new ProviderHttpTransport({ fetch: stopReasonFixture.fetch }),
@@ -783,7 +861,7 @@ describe('Provider runtime adapters', () => {
     await expect(collect(adapter.execute({
       request: baseRequest({ model: 'kimi-k3-thinking', reasoning: { effort: 'high' } }),
       apiKey: 'sk-kimi-secret',
-    }))).resolves.toContainEqual({ type: 'reasoning.delta', text: 'think' });
+    }))).resolves.toContainEqual({ type: 'reasoning.delta', text: 'think', blockIndex: 0 });
     expect(fixture.captured[0].url).toBe('https://api.moonshot.ai/v1/chat/completions');
     expect(fixture.captured[0].headers.get('Authorization')).toBe('Bearer sk-kimi-secret');
     expect(fixture.captured[0].body).toMatchObject({
@@ -883,11 +961,23 @@ describe('Provider runtime adapters', () => {
     }));
     expect(standard.captured[0].url).toBe('https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions');
 
-    const codingPlan = fetchFixture(new Response(jsonSse([
-      { type: 'message_start', message: { id: 'msg_bailian' } },
+    const codingPlan = fetchFixture(new Response(anthropicSse([
+      {
+        type: 'message_start',
+        message: {
+          id: 'msg_bailian',
+          type: 'message',
+          role: 'assistant',
+          model: 'qwen-coder-plus',
+          content: [],
+          usage: { input_tokens: 1, output_tokens: 0 },
+        },
+      },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
       { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } },
-      { type: 'message_stop', stop_reason: 'end_turn' },
-      '[DONE]',
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
+      { type: 'message_stop' },
     ]), { status: 200 }));
     const codingAdapter = new BailianRuntimeAdapter({ transport: new ProviderHttpTransport({ fetch: codingPlan.fetch }) });
     await collect(codingAdapter.execute({
@@ -965,11 +1055,23 @@ describe('Provider runtime adapters', () => {
 
   it('projects a Chat Completions frontend request onto the Bailian Coding Plan Anthropic Messages upstream', async () => {
     const frontend = new ChatCompletionsFrontend();
-    const fixture = fetchFixture(new Response(jsonSse([
-      { type: 'message_start', message: { id: 'msg_coding_projection' } },
+    const fixture = fetchFixture(new Response(anthropicSse([
+      {
+        type: 'message_start',
+        message: {
+          id: 'msg_coding_projection',
+          type: 'message',
+          role: 'assistant',
+          model: 'qwen-coder-plus',
+          content: [],
+          usage: { input_tokens: 1, output_tokens: 0 },
+        },
+      },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
       { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'projected' } },
-      { type: 'message_stop', stop_reason: 'end_turn' },
-      '[DONE]',
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
+      { type: 'message_stop' },
     ]), { status: 200 }));
     const adapter = new BailianRuntimeAdapter({
       transport: new ProviderHttpTransport({ fetch: fixture.fetch }),
@@ -1067,6 +1169,263 @@ describe('Provider runtime adapters', () => {
     }))).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
   });
 
+  it('routes Bailian pay-as-you-go and Token Plan Chat through the Pi transport while preserving request reasoning', async () => {
+    const standard = fetchFixture(new Response(jsonSse([
+      {
+        id: 'chatcmpl_payg',
+        choices: [{ delta: { role: 'assistant', reasoning_content: 'plan' } }],
+      },
+      { choices: [{ delta: { content: 'ok' } }] },
+      {
+        choices: [{ delta: {}, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+      },
+      '[DONE]',
+    ]), { status: 200 }));
+    const adapter = new BailianRuntimeAdapter({
+      transport: new ProviderHttpTransport({
+        fetch: standard.fetch,
+        resolver: async() => [{ address: '93.184.216.34', family: 4 }],
+      }),
+    });
+
+    const events = await collect(adapter.execute({
+      request: baseRequest({
+        model: 'qwen-max',
+        reasoning: { effort: 'qwen-adaptive' },
+        maxOutputTokens: 321,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+        tools: [{
+          type: 'function',
+          name: 'lookup',
+          inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
+        }],
+        protocolExtensions: { chatCompletions: { temperature: 0.2 } },
+      }),
+      apiKey: 'sk-bailian-standard',
+      // Same shape AiGatewayService derives from the catalog: the offering's
+      // endpoint baseUrl plus its `cn` region label.
+      credential: {
+        keyType: 'dashscope',
+        baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        region: 'cn',
+      },
+      invocationMetadata: { sessionId: 'bailian-session-1', userAgent: 'Xpod/test' },
+    }));
+
+    expect(events).toEqual([
+      { type: 'response.started', id: 'chatcmpl_payg' },
+      { type: 'reasoning.delta', text: 'plan', blockIndex: 0 },
+      { type: 'text.delta', text: 'ok' },
+      { type: 'usage', usage: { inputTokens: 4, outputTokens: 2, totalTokens: 6 } },
+      { type: 'response.completed', finishReason: 'stop' },
+    ]);
+    const request = standard.captured[0];
+    expect(request.url).toBe('https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions');
+    expect(request.headers.get('authorization')).toBe('Bearer sk-bailian-standard');
+    expect(request.headers.get('x-opencode-session')).toBe('bailian-session-1');
+    expect(request.headers.get('user-agent')).toBe('Xpod/test');
+    expect(request.headers.has('x-api-key')).toBe(false);
+    expect(request.body).toMatchObject({
+      model: 'qwen-max',
+      stream: true,
+      stream_options: { include_usage: true },
+      max_tokens: 321,
+      temperature: 0.2,
+      // Reasoning is a request-level value for Bailian; it is forwarded verbatim
+      // instead of being narrowed to pi's own effort vocabulary.
+      reasoning_effort: 'qwen-adaptive',
+      messages: [{ role: 'system', content: 'Use strict JSON when tools are called.' }, {
+        role: 'user',
+        content: 'hello',
+      }],
+      tools: [{
+        type: 'function',
+        function: {
+          name: 'lookup',
+          parameters: { type: 'object', properties: { q: { type: 'string' } } },
+        },
+      }],
+    });
+
+    const tokenPlanUrl = 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1';
+    const tokenPlan = fetchFixture(new Response(jsonSse([
+      { id: 'chatcmpl_token_plan', choices: [{ delta: { role: 'assistant', content: 'ok' } }] },
+      { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      '[DONE]',
+    ]), { status: 200 }));
+    const tokenAdapter = new BailianRuntimeAdapter({
+      transport: new ProviderHttpTransport({
+        fetch: tokenPlan.fetch,
+        resolver: async() => [{ address: '93.184.216.34', family: 4 }],
+      }),
+    });
+    await collect(tokenAdapter.execute({
+      request: baseRequest({
+        model: 'qwen-max',
+        reasoning: { effort: 'high' },
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+        tools: [],
+      }),
+      apiKey: 'sk-bailian-token-plan',
+      credential: { keyType: 'tokenPlan', baseUrl: tokenPlanUrl, region: 'cn-beijing' },
+    }));
+    expect(tokenPlan.captured[0].url).toBe(`${tokenPlanUrl}/chat/completions`);
+    expect(tokenPlan.captured[0].headers.get('authorization')).toBe('Bearer sk-bailian-token-plan');
+    expect(tokenPlan.captured[0].body).toMatchObject({ reasoning_effort: 'high', stream: true });
+  });
+
+  it('derives Bailian workspace URLs from strict region enums and keeps the catalog endpoint label harmless', async () => {
+    const catalog = fetchFixture(new Response(jsonSse(['[DONE]']), { status: 200 }));
+    const adapter = new BailianRuntimeAdapter({
+      transport: new ProviderHttpTransport({
+        fetch: catalog.fetch,
+        resolver: async() => [{ address: '93.184.216.34', family: 4 }],
+      }),
+    });
+
+    // AiGatewayService attaches the offering endpoint's `cn` label to every
+    // pay-as-you-go request. Without a workspaceId it must not become a
+    // workspace URL, nor a validation failure.
+    await collect(adapter.execute({
+      request: baseRequest({ model: 'qwen-max' }),
+      apiKey: 'sk-bailian-standard',
+      credential: { keyType: 'apiKey', region: 'cn' },
+    }));
+    expect(catalog.captured[0].url).toBe('https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions');
+
+    const workspace = fetchFixture(() => new Response(jsonSse(['[DONE]']), { status: 200 }));
+    const workspaceAdapter = new BailianRuntimeAdapter({
+      transport: new ProviderHttpTransport({
+        fetch: workspace.fetch,
+        resolver: async() => [{ address: '93.184.216.34', family: 4 }],
+      }),
+    });
+    await collect(workspaceAdapter.execute({
+      request: baseRequest({ model: 'qwen-max' }),
+      apiKey: 'sk-bailian-standard',
+      credential: { keyType: 'apiKey', region: 'intl', workspaceId: 'ws_safe_9' },
+    }));
+    expect(workspace.captured[0].url).toBe(
+      'https://dashscope-intl.aliyuncs.com/api/v1/workspaces/ws_safe_9/compatible-mode/v1/chat/completions',
+    );
+
+    // The catalog's `cn` label names the China host, so it is also usable when a
+    // Pod supplies a workspaceId for that region.
+    await collect(workspaceAdapter.execute({
+      request: baseRequest({ model: 'qwen-max' }),
+      apiKey: 'sk-bailian-standard',
+      credential: { keyType: 'apiKey', region: 'cn', workspaceId: 'ws_cn_1' },
+    }));
+    expect(workspace.captured[1].url).toBe(
+      'https://dashscope.aliyuncs.com/api/v1/workspaces/ws_cn_1/compatible-mode/v1/chat/completions',
+    );
+
+    for (const credential of [
+      { keyType: 'apiKey', workspaceId: 'ws_without_region' },
+      { keyType: 'apiKey', region: 'cn', workspaceId: '../evil' },
+      { keyType: 'apiKey', region: 'https://evil.example', workspaceId: 'ws_safe_9' },
+      { keyType: 'apiKey', region: 'mars' },
+    ]) {
+      await expect(collect(workspaceAdapter.execute({
+        request: baseRequest({ model: 'qwen-max' }),
+        apiKey: 'sk-bailian-standard',
+        credential,
+      }))).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
+    }
+    expect(workspace.captured).toHaveLength(2);
+  });
+
+  it('does not widen Bailian private-network policy even when the runtime credential asks for it', async () => {
+    const fixture = fetchFixture(new Response(jsonSse(['[DONE]']), { status: 200 }));
+    const adapter = new BailianRuntimeAdapter({
+      transport: new ProviderHttpTransport({
+        fetch: fixture.fetch,
+        resolver: async() => [{ address: '10.20.30.40', family: 4 }],
+      }),
+    });
+
+    for (const credential of [
+      { keyType: 'dashscope', allowPrivateNetwork: true },
+      {
+        keyType: 'tokenPlan',
+        baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+        allowPrivateNetwork: true,
+      },
+    ]) {
+      await expect(collect(adapter.execute({
+        request: baseRequest({ model: 'qwen-max' }),
+        apiKey: 'sk-bailian-standard',
+        credential,
+      }))).rejects.toMatchObject({ code: 'provider_error', status: 502 });
+    }
+    expect(fixture.captured).toHaveLength(0);
+  });
+
+  it('keeps the Bailian Chat wire shape for developer, image and tool-replay history', async () => {
+    const fixture = fetchFixture(new Response(jsonSse(['[DONE]']), { status: 200 }));
+    const adapter = new BailianRuntimeAdapter({
+      transport: new ProviderHttpTransport({
+        fetch: fixture.fetch,
+        resolver: async() => [{ address: '93.184.216.34', family: 4 }],
+      }),
+    });
+
+    await collect(adapter.execute({
+      request: baseRequest({
+        model: 'qwen-max',
+        instructions: undefined,
+        reasoning: undefined,
+        messages: [
+          { role: 'developer', content: [{ type: 'text', text: 'Follow the coding policy.' }] },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'see this' },
+              { type: 'image', imageUrl: 'https://example.test/diagram.png', detail: 'low' },
+            ],
+          },
+          {
+            role: 'assistant',
+            content: [{ type: 'text', text: '' }],
+            protocolExtensions: {
+              tool_calls: [{
+                id: 'call_lookup',
+                type: 'function',
+                function: { name: 'lookup', arguments: '{"q":"xpod"}' },
+              }],
+            },
+          },
+          { role: 'tool', toolCallId: 'call_lookup', name: 'lookup', content: [{ type: 'text', text: 'result' }] },
+        ],
+        tools: [],
+      }),
+      apiKey: 'sk-bailian-standard',
+      credential: { keyType: 'apiKey' },
+    }));
+
+    expect(fixture.captured[0].body.messages).toEqual([
+      { role: 'developer', content: 'Follow the coding policy.' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'see this' },
+          { type: 'image_url', image_url: { url: 'https://example.test/diagram.png', detail: 'low' } },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [{
+          id: 'call_lookup',
+          type: 'function',
+          function: { name: 'lookup', arguments: '{"q":"xpod"}' },
+        }],
+      },
+      { role: 'tool', content: 'result', tool_call_id: 'call_lookup', name: 'lookup' },
+    ]);
+  });
+
   it('enforces DeepSeek policies, maps reasoning effort through capability gate and preserves reasoning_content replay', async () => {
     const fixture = fetchFixture(new Response(jsonSse([
       { id: 'chatcmpl_deepseek', choices: [{ delta: { role: 'assistant' } }] },
@@ -1094,7 +1453,7 @@ describe('Provider runtime adapters', () => {
         ],
       }),
       apiKey: 'sk-deepseek',
-    }))).resolves.toContainEqual({ type: 'reasoning.delta', text: 'reason' });
+    }))).resolves.toContainEqual({ type: 'reasoning.delta', text: 'reason', blockIndex: 0 });
     expect(fixture.captured[0].url).toBe('https://api.deepseek.com/v1/chat/completions');
     const replayMessage = fixture.captured[0].body.messages.find((message: Record<string, unknown>) =>
       message.role === 'assistant');
@@ -1107,7 +1466,7 @@ describe('Provider runtime adapters', () => {
       reasoning_effort: 'high',
     });
 
-    const max = fetchFixture(new Response(jsonSse(['[DONE]']), { status: 200 }));
+    const max = fetchFixture(() => new Response(jsonSse(['[DONE]']), { status: 200 }));
     const maxAdapter = new DeepSeekRuntimeAdapter({ transport: new ProviderHttpTransport({ fetch: max.fetch }) });
     await collect(maxAdapter.execute({
       request: baseRequest({
@@ -1308,7 +1667,7 @@ describe('Provider runtime adapters', () => {
   });
 
   it('redacts secrets from streaming provider errors across native and OpenAI-compatible adapters', async () => {
-    const fixture = fetchFixture(() => new Response(jsonSse([
+    const fixture = fetchFixture(() => new Response(anthropicSse([
       { type: 'error', error: { type: 'rate_limit_error', message: 'secret is sk-stream-secret' } },
     ]), { status: 200 }));
     const adapter = new AnthropicRuntimeAdapter({ transport: new ProviderHttpTransport({ fetch: fixture.fetch }) });
@@ -1496,20 +1855,20 @@ describe('Provider runtime adapters', () => {
       { id: 'chatcmpl_custom', choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] },
       '[DONE]',
     ]), { status: 200 }));
-    const adapter = new OpenAiCompatibleRuntimeAdapter({
-      provider: 'custom',
-      defaultBaseUrl: 'https://timicc.com/v1',
-      safeBaseUrls: ['https://timicc.com/v1'],
-      transport: new ProviderHttpTransport({ fetch: fixture.fetch }),
-    });
+    const adapter = new ProviderRuntimeRegistry({
+      transport: new ProviderHttpTransport({
+        fetch: fixture.fetch,
+        resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+      }),
+    }).get('custom');
 
     await expect(collect(adapter.execute({
       request: baseRequest({ model: 'gpt-4o-compatible' }),
       apiKey: 'sk-custom-secret',
-      credential: { baseUrl: 'https://timicc.com' },
+      credential: { baseUrl: 'https://fixture.example.test' },
     }))).resolves.toContainEqual({ type: 'text.delta', text: 'ok' });
 
-    expect(fixture.captured[0].url).toBe('https://timicc.com/v1/chat/completions');
+    expect(fixture.captured[0].url).toBe('https://fixture.example.test/v1/chat/completions');
   });
 
   it('accepts non-streaming JSON when an OpenAI-compatible provider ignores stream mode', async () => {
@@ -1526,22 +1885,90 @@ describe('Provider runtime adapters', () => {
       status: 200,
       headers: { 'content-type': 'application/json; charset=utf-8' },
     }));
-    const adapter = new OpenAiCompatibleRuntimeAdapter({
-      provider: 'custom',
-      defaultBaseUrl: 'https://timicc.com/v1',
-      safeBaseUrls: ['https://timicc.com/v1'],
-      transport: new ProviderHttpTransport({ fetch: fixture.fetch }),
-    });
+    const adapter = new ProviderRuntimeRegistry({
+      transport: new ProviderHttpTransport({
+        fetch: fixture.fetch,
+        resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+      }),
+    }).get('custom');
 
     await expect(collect(adapter.execute({
       request: baseRequest({ model: 'gpt-4o-compatible' }),
       apiKey: 'sk-custom-secret',
+      credential: { baseUrl: 'https://fixture.example.test/v1' },
     }))).resolves.toEqual(expect.arrayContaining([
       { type: 'response.started', id: 'chatcmpl_non_streaming' },
       { type: 'text.delta', text: 'XPOD_OK' },
       { type: 'usage', usage: { inputTokens: 3, outputTokens: 1, totalTokens: 4 } },
       { type: 'response.completed', finishReason: 'stop' },
     ]));
+  });
+
+  it('preserves complete tool calls when a compatible provider returns one JSON response', async () => {
+    const fixture = fetchFixture(new Response(JSON.stringify({
+      id: 'chatcmpl_tool_json',
+      object: 'chat.completion',
+      choices: [{
+        index: 0,
+        message: { role: 'assistant', content: null, tool_calls: [
+          { id: 'call_first', type: 'function', function: { name: 'lookup', arguments: '{"q":"first"}' } },
+          { id: 'call_second', type: 'function', function: { name: 'lookup', arguments: '{"q":"second"}' } },
+        ] },
+        finish_reason: 'tool_calls',
+      }],
+    }), { status: 200, headers: { 'content-type': 'application/vnd.fixture+json' } }));
+    const adapter = new ProviderRuntimeRegistry({
+      transport: new ProviderHttpTransport({
+        fetch: fixture.fetch,
+        resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+      }),
+    }).get('custom');
+    const events = await collect(adapter.execute({
+      request: baseRequest(),
+      apiKey: 'sk-fixture',
+      credential: { baseUrl: 'https://fixture.example.test/v1' },
+    }));
+    expect(fixture.captured).toHaveLength(1);
+    expect(events).toEqual(expect.arrayContaining([
+      { type: 'tool.started', callId: 'call_first', name: 'lookup' },
+      { type: 'tool.arguments.delta', callId: 'call_first', delta: '{"q":"first"}' },
+      { type: 'tool.completed', callId: 'call_first' },
+      { type: 'tool.started', callId: 'call_second', name: 'lookup' },
+      { type: 'tool.arguments.delta', callId: 'call_second', delta: '{"q":"second"}' },
+      { type: 'tool.completed', callId: 'call_second' },
+      { type: 'response.completed', finishReason: 'tool_calls' },
+    ]));
+  });
+
+  it.each([
+    ['invalid JSON', '{"provider-secret"', 'upstream_unavailable'],
+    ['incomplete completion', JSON.stringify({
+      choices: [{ message: { role: 'assistant', content: 'provider-secret' } }],
+    }), 'upstream_unavailable'],
+    ['error envelope', JSON.stringify({
+      error: { code: 'insufficient_quota', message: 'provider-secret' },
+    }), 'quota_exhausted'],
+  ])('rejects %s from a compatible provider without replaying the request', async (_label, body, classification) => {
+    const fixture = fetchFixture(new Response(body, {
+      status: 200, headers: { 'content-type': 'application/json' },
+    }));
+    const adapter = new ProviderRuntimeRegistry({
+      transport: new ProviderHttpTransport({
+        fetch: fixture.fetch,
+        resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+      }),
+    }).get('custom');
+    const result = await collect(adapter.execute({
+      request: baseRequest(),
+      apiKey: 'sk-fixture',
+      credential: { baseUrl: 'https://fixture.example.test/v1', compatibility: 'auto' },
+    })).catch(error => error);
+    expect(result).toMatchObject({
+      status: 502, code: 'provider_error',
+      details: { providerStatusCode: 200, classification },
+    });
+    expect(JSON.stringify(result)).not.toContain('provider-secret');
+    expect(fixture.captured).toHaveLength(1);
   });
 
   it('accepts only HTTP proxy URLs for provider transport configuration', () => {

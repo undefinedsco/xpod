@@ -3,9 +3,8 @@
  *
  * Uses Linux namespaces via bubblewrap for process isolation.
  */
-import { spawn } from 'child_process';
-import { existsSync } from 'fs';
-import { execSync } from 'child_process';
+import { spawn, execSync } from 'child_process';
+import { existsSync, statSync } from 'fs';
 import { getLoggerFor } from 'global-logger-factory';
 import type { Sandbox, SandboxConfig, SandboxResult } from './types';
 
@@ -98,9 +97,37 @@ export class BubblewrapSandbox implements Sandbox {
       }
     }
 
-    // Mount the working directory with write access
-    args.push('--bind', config.workdir, config.workdir);
+    // Mount the working directory (read-only when readOnlyWorkdir is enabled)
+    args.push(config.readOnlyWorkdir === true ? '--ro-bind' : '--bind', config.workdir, config.workdir);
     args.push('--chdir', config.workdir);
+
+    // Mask sensitive host paths with an empty read-only tmpfs (directories) or /dev/null (files)
+    if (config.denyReadPaths) {
+      const normalizedWorkdir = config.workdir.replace(/\/+$/u, '') || '/';
+      for (const denyPath of config.denyReadPaths) {
+        if (!denyPath || !existsSync(denyPath)) {
+          continue;
+        }
+        const normalizedDeny = denyPath.replace(/\/+$/u, '') || '/';
+        if (
+          normalizedWorkdir === normalizedDeny
+          || normalizedWorkdir.startsWith(`${normalizedDeny}/`)
+        ) {
+          continue;
+        }
+        let isDirectory = true;
+        try {
+          isDirectory = typeof statSync === 'function' ? statSync(normalizedDeny).isDirectory() : true;
+        } catch {
+          continue;
+        }
+        if (isDirectory) {
+          args.push('--tmpfs', normalizedDeny, '--remount-ro', normalizedDeny);
+        } else {
+          args.push('--ro-bind', '/dev/null', normalizedDeny);
+        }
+      }
+    }
 
     // Environment variables
     for (const [key, value] of Object.entries(config.env)) {

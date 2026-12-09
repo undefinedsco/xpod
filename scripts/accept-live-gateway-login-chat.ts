@@ -1196,12 +1196,12 @@ async function main(): Promise<void> {
   const verifyTaskApproval = async (ownerInterfaceKey: string): Promise<void> => {
     if (!TASK_APPROVAL_ENABLED) return;
     const result = await acceptLiveTaskApproval({
-      gateway: BASE_URL, podUrl: account.podUrl, webId: account.webId,
+      mode: 'device', gateway: BASE_URL, podUrl: account.podUrl, webId: account.webId,
       ownerInterfaceKey, ownerFetch: ownerCredentialFetch, session: authSession,
       onEvidence: (evidence) => { report.taskApproval = evidence; writeEvidence(); },
     });
     if (!result.ok) fail('taskApproval', result.failure ?? 'Task acceptance cleanup failed');
-    layer('taskApproval', true, 'Real producer approve/reject/Stop; same Run, owner CAS, Session terminal, Pod marker and duplicate stability verified');
+    layer('taskApproval', true, 'Device approve/reject/Stop, same Run and attempt, owner CAS, terminal Session and stable duplicate delivery verified');
   };
 
   const { gatewayKey, initialModelIds } = await verifyGatewayKeyLifecycle({

@@ -2299,10 +2299,9 @@ export class Rdf3xIndex {
         return `MIN(${termAlias}.numeric_value) AS ${alias}`;
       case 'max':
         return `MAX(${termAlias}.numeric_value) AS ${alias}`;
-      default: {
-        const exhaustive: never = aggregate.type;
-        throw new Error(`Unsupported RDF-3X BGP aggregate type: ${exhaustive}`);
-      }
+      case 'sample':
+      case 'group_concat':
+        throw new Error(`Unsupported aggregate in numeric execution path: ${aggregate.type}`);
     }
   }
 

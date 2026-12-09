@@ -9,7 +9,6 @@ import {
 } from '@undefineds.co/shared-ui'
 import type {
   AiConnectAttempt,
-  AiConnectionsMode,
   AiProviderAuthorizationMethod,
   AiProviderCredentialSummary,
   AiProviderOffering,
@@ -59,7 +58,6 @@ export function AiConnectDialog({
   onDisconnect,
   onUpdateCredential,
   onCreateApiKeyCredential,
-  onBeginOffering,
   onCancelConnect,
   onDismissError,
 }: {
@@ -84,6 +82,7 @@ export function AiConnectDialog({
   onDisconnect: (credential?: AiProviderCredentialSummary) => void
   onUpdateCredential?: (credential: AiProviderCredentialSummary, patch: {
     apiKey?: string
+    offeringId?: string
     label?: string
     enabled?: boolean
     priority?: number
@@ -97,7 +96,6 @@ export function AiConnectDialog({
     proxyUrl?: string
     priority: number
   }) => Promise<void>
-  onBeginOffering?: (offering: AiProviderOffering, mode: AiConnectionsMode, method?: AiProviderAuthorizationMethod) => void
   onCancelConnect?: (attempt: Pick<AiConnectAttempt, 'attemptId' | 'state' | 'signature' | 'offeringId'> & Partial<Pick<AiConnectAttempt, 'mode'>>) => void
   onDismissError?: () => void
 }) {
@@ -151,7 +149,9 @@ export function AiConnectDialog({
                 {offeringAttempt?.status === 'unsupported'
                   ? <p className="text-sm">当前部署未启用账号授权</p>
                   : <LoginFailureView title="登录未完成" description={offeringError} primaryLabel="重试登录"
-                      onPrimary={() => onBeginOffering?.(offering, failedAuthorizationMode, attemptedMethod)}
+                      onPrimary={() => controller.beginAuthorization(
+                        offering, failedAuthorizationMode, attemptedMethod, controller.authorizationCredentialId,
+                      )}
                       secondaryLabel="关闭" onSecondary={() => { onDismissError?.(); controller.close() }} />}
               </fieldset>
             }
@@ -179,7 +179,7 @@ export function AiConnectDialog({
               {supportsApiKey && authorizationOfferingId ? <p className="text-sm text-muted-foreground">请在控制台创建 API Key，再返回此处填写；无需等待网页授权。</p> : null}
               {supportsApiKey ? <AiApiKeyPool key={`${offering.id}:${editing?.id ?? ''}`}
                 definition={definition} offering={offering} status={status}
-                createOfferings={[offering]} initialCreate={!editing}
+                createOfferings={editing ? apiOfferings : [offering]} initialCreate={!editing}
                 credentials={credentials} initialEditing={editing?.offeringId === offering.id ? editing : undefined}
                 onCloseEdit={controller.close} onSavingChange={controller.setSaving}
                 attempt={offeringAttempt ?? (!attemptOfferingId && !attempt?.offeringId && attempt?.mode === 'browserAssistedApiKey' ? attempt : undefined)}

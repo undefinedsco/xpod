@@ -5,12 +5,38 @@ import {
   type AuthorizationCallbackPageState,
 } from './AuthorizationCallbackPage';
 
+declare const authorizationCallbackIssuedClientIdBrand: unique symbol;
+
+/**
+ * A single client id returned by the authorization server on the callback query.
+ *
+ * This is a deliberately scoped type: it says only "the authorization server
+ * included this value on the loopback callback", not that it belongs to a
+ * registration, that a token exchange may use it, or that any callback-declared
+ * scope was granted. A provider protocol must validate and bind it to a pending
+ * attempt before it can become a trusted issued client id.
+ */
+export type AuthorizationCallbackIssuedClientId = string & {
+  readonly [authorizationCallbackIssuedClientIdBrand]: true;
+};
+
+export interface AuthorizationCallbackResult {
+  code?: string;
+  error?: string;
+  /**
+   * The single, unambiguous `client_id` from the callback query, when present.
+   * The receiver never trusts it: no callback `scope`, `error_description` or
+   * other query value is forwarded, and this value is not a registration.
+   */
+  issuedClientId?: AuthorizationCallbackIssuedClientId;
+}
+
 export interface AuthorizationCodeCallbackReceiver {
   register(input: {
     redirectUris: string[];
     state: string;
     expiresAt: Date;
-    onCallback(result: { code?: string; error?: string }): Promise<void> | void;
+    onCallback(result: AuthorizationCallbackResult): Promise<void> | void;
   }): Promise<{ redirectUri: string; close(): void }>;
 }
 
@@ -111,11 +137,12 @@ export class LoopbackAuthorizationCallbackReceiver implements AuthorizationCodeC
     let uri: URL;
     try { uri = new URL(request.url, `http://127.0.0.1:${port}`); } catch { reply(400); return; }
     const query = uri.searchParams;
-    if (['state', 'code', 'error'].some(key => query.getAll(key).length > 1) ||
+    if (['state', 'code', 'error', 'client_id'].some(key => query.getAll(key).length > 1) ||
       !query.get('state') || (!!query.get('code') === !!query.get('error')) ||
       (query.has('code') && query.has('error'))) {
       reply(400); return;
     }
+    const issuedClientId = query.get('client_id');
     const registration = registrations.get(query.get('state')!);
     if (!registration || registration.path !== request.url.split('?')[0] || uri.hash ||
       registration.expiresAt.getTime() <= Date.now()) {
@@ -123,7 +150,11 @@ export class LoopbackAuthorizationCallbackReceiver implements AuthorizationCodeC
     }
     registration.close();
     try {
-      await registration.onCallback(query.has('code') ? { code: query.get('code')! } : { error: query.get('error')! });
+      const result: AuthorizationCallbackResult = query.has('code') ? { code: query.get('code')! } : { error: query.get('error')! };
+      if (issuedClientId !== null && issuedClientId !== '') {
+        result.issuedClientId = issuedClientId as AuthorizationCallbackIssuedClientId;
+      }
+      await registration.onCallback(result);
       reply(200, query.has('error') ? 'denied' : 'received');
     } catch {
       reply(500, 'failed');

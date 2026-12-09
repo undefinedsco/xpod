@@ -1,5 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { APICallError } from 'ai';
 import { promises as fs } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AcmeCertificateManager } from '../../src/edge/acme/AcmeCertificateManager';
@@ -18,6 +20,8 @@ import { registerRoutes, resolveLocalStorageProviderBaseUrl } from '../../src/ap
 import { createOwnerPodBaseUrlResolver } from '../../src/api/ai-gateway/pod/PodBaseUrlResolver';
 import type { ApiContainerConfig } from '../../src/api/container/types';
 import type { ApiServer } from '../../src/api/ApiServer';
+import { LOCAL_RUN_DELIVERY_PATH } from '../../src/api/runs/LocalRunDelivery';
+import { DEVICE_PAIRING_REQUESTS_PATH } from '../../src/api/runs/RunDevicePairing';
 import { serve } from 'inngest/node';
 import { useCertificateTestClock } from '../helpers/certificateTestClock';
 
@@ -44,6 +48,33 @@ rfWd+Y8jP9+2OHWWDZb4Y/28T35JgI9qQ18eS3HoX1l0wQ==
 describe('registerRoutes mode wiring', () => {
   let routes: Record<string, Function>;
   let mockServer: ApiServer;
+
+  it.each(['local', 'cloud'] as const)('mounts a registered device receiver only in the Local API', edition => {
+    const close = vi.fn();
+    registerRoutes(createContainer(edition, {
+      config: {
+        localRunExecution: {
+          receiver: { podBaseUrlResolver: async () => undefined, resolveDevice: async () => undefined },
+          close,
+        },
+      },
+    }));
+    const route = `POST ${LOCAL_RUN_DELIVERY_PATH}`;
+    if (edition === 'local') expect(routes[route]).toBeTypeOf('function');
+    else expect(routes[route]).toBeUndefined();
+    if (edition === 'local') expect(mockServer.addShutdownHandler).toHaveBeenCalledWith(close);
+  });
+
+  it.each(['local', 'cloud'] as const)('only mounts the pairing control plane on Cloud from %s configuration', edition => {
+    registerRoutes(createContainer(edition));
+    for (const route of [
+      'POST /v1/runs/device-pairings', 'GET /v1/runs/device-pairings', 'DELETE /v1/runs/device-pairings/:id',
+      `GET ${DEVICE_PAIRING_REQUESTS_PATH}`, `POST ${DEVICE_PAIRING_REQUESTS_PATH}/:id/confirm`,
+    ]) {
+      if (edition === 'cloud') expect(routes[route]).toBeTypeOf('function');
+      else expect(routes[route]).toBeUndefined();
+    }
+  });
 
   function storeRoute(method: string, path: string, handlerOrOptions: Function | { public?: boolean }, maybeOptions?: { public?: boolean }): void {
     const handler = typeof handlerOrOptions === 'function' ? handlerOrOptions : undefined;
@@ -112,6 +143,7 @@ describe('registerRoutes mode wiring', () => {
       config,
       nodeRepo: {},
       chatService: {},
+      vectorService: { embed: vi.fn(), embedBatch: vi.fn() },
       aiGatewayService: {
         complete: vi.fn(),
         execute: vi.fn(),
@@ -126,7 +158,10 @@ describe('registerRoutes mode wiring', () => {
       matrixStore: {},
       clientReconcilerCoordinator: {},
       runExecutionBackend: {
-        getClient: vi.fn(() => ({ id: 'test-inngest' })),
+        getClient: vi.fn(() => ({
+          id: 'test-inngest',
+          createFunction: vi.fn((options: unknown, handler: unknown) => ({ options, handler })),
+        })),
         agentRunFunction: {},
       },
       taskService: {},
@@ -191,6 +226,12 @@ describe('registerRoutes mode wiring', () => {
       // Agent-wake routes take the reconciler queue at registration time; wiring only
       // needs the accessor, not a live reconciler.
       serverGroupReconcilerService: { getQueue: () => ({}) },
+      installedLocalRunExecution: edition === 'local' ? overrides.config?.localRunExecution : undefined,
+      installedAcpDevices: undefined,
+      managedDeviceTaskService: undefined,
+      // The Pod invocation proxy takes the SuperAgent host at registration time; wiring only
+      // needs the dependency, not a live host.
+      superAgentHost: {},
       ...overrides.services,
     };
 
@@ -270,6 +311,8 @@ describe('registerRoutes mode wiring', () => {
     expect(routes['POST /api/ai/gateway/keys/:keyId/reveal']).toBeUndefined();
     expect(routes['PATCH /api/ai/gateway/keys/:keyId']).toBeUndefined();
     expect(routes['DELETE /api/ai/gateway/keys/:keyId']).toBeUndefined();
+    expect(routes['POST /v1/embeddings']).toBeTypeOf('function');
+    expect(routes['POST /v1/vectors/upsert']).toBeUndefined();
     expect(routes['POST /v1/responses']).toBeTypeOf('function');
     expect(routes['POST /v1/messages']).toBeTypeOf('function');
     expect(routes['POST /v1/chat/completions']).toBeTypeOf('function');
@@ -339,6 +382,67 @@ describe('registerRoutes mode wiring', () => {
     }
   });
 
+  it('keeps the registered embeddings route scoped to direct Pod inference', async () => {
+    const vectorService = {
+      embed: vi.fn().mockResolvedValue([1, 2]),
+      embedBatch: vi.fn().mockResolvedValue([[1, 2], [3, 4]]),
+    };
+    registerRoutes(createContainer('local', { services: { vectorService } }));
+    const route = routes['POST /v1/embeddings'];
+    const principal = { type: 'solid', webId: 'https://id.example/card#me', viaApiKey: true };
+    const send = async (input: unknown, auth?: unknown) => {
+      const req = Object.assign(Readable.from([ Buffer.from(JSON.stringify({ model: 'fixture', input })) ]), {
+        headers: {}, auth,
+      });
+      const response = { statusCode: 0, setHeader: vi.fn(), end: vi.fn() };
+      await route(req, response);
+      return { status: response.statusCode, body: JSON.parse(response.end.mock.calls[0][0]) };
+    };
+
+    expect((await send('text')).status).toBe(401);
+    expect((await send('text', { ...principal, internalInvocation: true })).status).toBe(403);
+    expect((await send('text', { ...principal, scopes: ['models:read'] })).status).toBe(403);
+    expect((await send(['text', 3], principal)).status).toBe(400);
+    expect(vectorService.embed).not.toHaveBeenCalled();
+    expect(vectorService.embedBatch).not.toHaveBeenCalled();
+    expect(await send('text', principal)).toMatchObject({ status: 200, body: { data: [{ index: 0, embedding: [1, 2] }] } });
+    expect(await send(['text', 'next'], principal)).toMatchObject({
+      status: 200, body: { data: [{ index: 0, embedding: [1, 2] }, { index: 1, embedding: [3, 4] }] },
+    });
+    expect(vectorService.embed).toHaveBeenCalledWith('text', 'fixture', principal);
+    expect(vectorService.embedBatch).toHaveBeenCalledWith(['text', 'next'], 'fixture', principal);
+  });
+
+  it.each([
+    { status: 429, hint: '0042', expectedHint: '42' },
+    { status: 503, hint: 'Tue, 29 Nov 2039 00:00:00 GMT', expectedHint: 'Tue, 29 Nov 2039 00:00:00 GMT' },
+    { status: 429, hint: 'invalid-private-marker', expectedHint: undefined },
+  ])('preserves safe embedding error details for upstream $status with hint $hint', async ({ status, hint, expectedHint }) => {
+    const failure = new APICallError({
+      message: 'private upstream detail',
+      url: 'https://private-endpoint.invalid/embeddings',
+      requestBodyValues: { input: 'private input' },
+      statusCode: status,
+      responseHeaders: { 'retry-after': hint, 'x-internal': 'private header' },
+      responseBody: 'private response body',
+    });
+    const vectorService = { embed: vi.fn().mockRejectedValue(failure) };
+    registerRoutes(createContainer('local', { services: { vectorService } }));
+    const route = routes['POST /v1/embeddings'];
+    const request = Object.assign(Readable.from([ Buffer.from(JSON.stringify({ model: 'fixture', input: 'text' })) ]), {
+      headers: {}, auth: { type: 'solid', webId: 'https://id.example/card#me', viaApiKey: true },
+    });
+    const response = { statusCode: 0, setHeader: vi.fn(), end: vi.fn() };
+    await route(request, response);
+
+    expect(response.statusCode).toBe(status);
+    expect(JSON.parse(response.end.mock.calls[0][0])).toEqual({
+      error: { code: 'provider_error', message: 'Embedding provider rejected the request' },
+    });
+    const retryHeaders = response.setHeader.mock.calls.filter(([name]) => name !== 'Content-Type');
+    expect(retryHeaders).toEqual(expectedHint === undefined ? [] : [['Retry-After', expectedHint]]);
+  });
+
   it('starts non-AI routes when key-backed AI services are unavailable', () => {
     registerRoutes(createContainer('local', {
       services: {
@@ -349,6 +453,7 @@ describe('registerRoutes mode wiring', () => {
 
     expect(routes['GET /health']).toBeTypeOf('function');
     expect(routes['GET /v1/rdf/stats']).toBeTypeOf('function');
+    expect(routes['POST /v1/embeddings']).toBeUndefined();
     expect(routes['POST /v1/chat/completions']).toBeUndefined();
     expect(routes['GET /v1/models']).toBeUndefined();
     expect(routes['GET /api/applets/service-access/ai-connections']).toBeTypeOf('function');

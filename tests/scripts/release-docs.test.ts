@@ -25,7 +25,7 @@ describe('release lifecycle documentation', () => {
       'npm `latest`',
       '`@undefineds.co/xpod-darwin-arm64`',
       'macOS ARM64',
-      'RDF、FTS、VEC Local conformance',
+      'SQLite RDF、FTS、VEC 验收',
       'https://id-rc.undefineds.cn',
       'https://pods-rc.undefineds.cn',
       'https://api-rc.undefineds.cn',

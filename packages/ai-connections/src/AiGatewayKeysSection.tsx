@@ -39,10 +39,25 @@ import { xpodProtocolEndpoints } from './gateway-endpoints'
 import { XPOD_AVATAR } from './provider-visuals'
 import { AiGatewayKeyRow } from './AiGatewayKeyRow'
 import { AiGatewayModelsSection, type GatewayModelSelection } from './AiGatewayModelsSection'
-import { AiBuiltinProvidersSection, type BuiltinDirectoryState } from './AiBuiltinProvidersSection'
+import { builtinModelProjections, type BuiltinDirectoryState } from './AiBuiltinProvidersSection'
+import type { ModelCatalogReadState } from './useModelCatalog'
 
 const DEFAULT_KEY_NAME = '我的 Xpod 密钥'
 const CREATED_NOTIFICATION = 'Xpod 密钥 已创建，请复制或应用到客户端。'
+
+function codexGatewayModels(models: AiGatewayModel[]) {
+  const ownersById = new Map<string, Set<string>>()
+  for (const { id, provider } of models) {
+    const owners = ownersById.get(id) ?? new Set<string>()
+    owners.add(provider)
+    ownersById.set(id, owners)
+  }
+  return models.flatMap(({ id, routeId, provider, displayName, availability, contextWindow, inputModalities, capabilities }) => {
+    // A legacy bare id cannot tell Codex which owner to invoke.
+    if (!routeId && ownersById.get(id)!.size > 1) return []
+    return [{ id: routeId ?? id, provider, displayName, availability, contextWindow, inputModalities, capabilities }]
+  })
+}
 const UNPERSISTED_COPY_MESSAGE = '这个 Xpod 密钥 只在创建时可见：请销毁它，然后重新创建并立即复制或应用。'
 const UNPERSISTED_APPLY_MESSAGE = '这个 Xpod 密钥 只在创建时可见：请销毁它，然后重新创建并直接应用到客户端。'
 /** Header tooltip: what Xpod is, then how the Key itself is protected. */
@@ -61,6 +76,8 @@ export function AiGatewayKeysSection({
   onAuthorizeService,
   clientConfigurationBridge,
   gatewayModels,
+  gatewayCatalogState,
+  personalCatalogState,
   modelSelection,
   liveRevision = 0,
   builtinDirectory,
@@ -69,6 +86,8 @@ export function AiGatewayKeysSection({
   onAuthorizeService?: () => Promise<void>
   clientConfigurationBridge?: AiClientConfigurationBridge
   gatewayModels?: AiGatewayModel[]
+  gatewayCatalogState?: ModelCatalogReadState
+  personalCatalogState?: ModelCatalogReadState
   /** Publishes or withdraws models on the models list endpoint, from this page. */
   modelSelection?: GatewayModelSelection
   /**
@@ -85,6 +104,13 @@ export function AiGatewayKeysSection({
   builtinDirectory?: BuiltinDirectoryState
 }) {
   const bridge = clientConfigurationBridge?.available === false ? undefined : clientConfigurationBridge
+  const currentGatewayModels = !gatewayCatalogState || gatewayCatalogState.status === 'ready' ? gatewayModels : undefined
+  // The deployment's declared directory is a source of the same model list, so
+  // its four read states are resolved once here and handed to that list.
+  const directoryState: BuiltinDirectoryState = builtinDirectory
+    ?? (typeof client.listBuiltinProviders === 'function'
+      ? { status: 'loading' }
+      : { status: 'unsupported' })
   /**
    * Whether this client can manage keys at all.
    *
@@ -331,10 +357,8 @@ export function AiGatewayKeysSection({
       const plan = await bridge.plan({
         client: issuedClient,
         endpoint: client.apiBase,
-        ...(issuedClient === 'codex' && gatewayModels !== undefined ? {
-          activeModels: gatewayModels.map(({ id, provider, displayName, availability, contextWindow, inputModalities, capabilities }) => ({
-            id, provider, displayName, availability, contextWindow, inputModalities, capabilities,
-          })),
+        ...(issuedClient === 'codex' && currentGatewayModels !== undefined ? {
+          activeModels: codexGatewayModels(currentGatewayModels),
         } : {}),
       })
       await bridge.apply({
@@ -358,7 +382,7 @@ export function AiGatewayKeysSection({
       setKeys((current) => current.map((record) => record.id === issued.id
         ? { ...record, appliedTo: plan.client }
         : record))
-      notify({ variant: 'success', description: plan.client === 'codex' && gatewayModels === undefined
+      notify({ variant: 'success', description: plan.client === 'codex' && currentGatewayModels === undefined
         ? 'Codex 连接配置已应用，模型目录尚未加载，请稍后刷新配置。'
         : `${AI_CLIENT_LABELS[plan.client]} 配置已应用。` })
     } catch (cause) {
@@ -521,13 +545,14 @@ export function AiGatewayKeysSection({
 
         </section>
 
-        <AiBuiltinProvidersSection
-          state={builtinDirectory ?? (typeof client.listBuiltinProviders === 'function'
-            ? { status: 'loading' }
-            : { status: 'unsupported' })}
+        <AiGatewayModelsSection
+          models={gatewayModels}
+          routingState={gatewayCatalogState}
+          personalState={personalCatalogState}
+          selection={modelSelection}
+          deploymentModels={builtinModelProjections(directoryState)}
+          deploymentState={directoryState}
         />
-
-        <AiGatewayModelsSection models={gatewayModels} selection={modelSelection} />
 
         <DialogContent className="sm:max-w-md" aria-describedby={undefined}>
             <DialogHeader>

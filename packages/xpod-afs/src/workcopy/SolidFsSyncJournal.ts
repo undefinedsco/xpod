@@ -643,6 +643,7 @@ export interface WorkspaceJournaledSolidFsSyncerOptions {
   syncer: SolidFsSyncer;
   journalRoot?: string;
   resolveJournalPath?: (workspace: SolidFsManifest) => string;
+  isMountedAuthority?: (workspace: SolidFsManifest) => boolean;
   now?: () => number;
   doneRetentionMs?: number;
   tombstoneRetentionMs?: number;
@@ -720,13 +721,15 @@ export class WorkspaceJournaledSolidFsSyncer implements SolidFsSyncer {
 
   public async initializeWorkspace(workspace: SolidFsManifest, context?: unknown): Promise<void> {
     const journal = this.journalFor(workspace);
-    await journal.bootstrapWorkspace({
-      workspace: workspace.workspace,
-      cwd: workspace.cwd,
-      projection: workspace.projection,
-      source: sourceForProjection(workspace.projection, workspace.workspace),
-      shouldTrackPath: this.shouldTrackPath.bind(this),
-    });
+    if (!this.options.isMountedAuthority?.(workspace)) {
+      await journal.bootstrapWorkspace({
+        workspace: workspace.workspace,
+        cwd: workspace.cwd,
+        projection: workspace.projection,
+        source: sourceForProjection(workspace.projection, workspace.workspace),
+        shouldTrackPath: this.shouldTrackPath.bind(this),
+      });
+    }
     await journal.replayPending(this.syncer, context);
     await journal.compact();
   }

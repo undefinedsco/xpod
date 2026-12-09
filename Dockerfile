@@ -8,17 +8,9 @@
 #   API_PORT=6301 (cloud) / 5738 (local)
 #
 
-ARG XPOD_QLEVER_LOCAL_RUNTIME_IMAGE
-FROM ${XPOD_QLEVER_LOCAL_RUNTIME_IMAGE} AS qlever-local-runtime
-ARG XPOD_QLEVER_LOCAL_RUNTIME_IMAGE
-RUN printf '%s' "${XPOD_QLEVER_LOCAL_RUNTIME_IMAGE}" \
-    | grep -Eq '^.+@sha256:[0-9a-f]{64}$' \
- || { echo "XPOD_QLEVER_LOCAL_RUNTIME_IMAGE must be an immutable @sha256 image reference" >&2; exit 64; } \
- && test -x /opt/xpod/qlever/bin/xpod_qlever_local_runtime
-
 FROM oven/bun:1.4.2 AS bun
 
-FROM node:22-bookworm AS build
+FROM node:24.23.0-bookworm AS build
 
 # The Xpod application image is TypeScript/Bun. PostgreSQL-native search
 # acceleration, including pgvector or xpod_rdf/QLever-style extensions, is
@@ -68,13 +60,10 @@ RUN if [ -n "${XPOD_SOURCE_SHA}" ]; then \
     fi \
  && rm -rf /service/runtime-packages
 
-FROM node:22-bookworm-slim AS node-runtime
+# Service execution stays in Bun. Cloud SPARQL reaches QLever through PostgreSQL;
+# SQLite uses the embedded RDF-3X engine in this same application image.
+FROM node:24.23.0-bookworm-slim AS runtime
 
-# Runtime. Use the immutable QLever runtime image as the native ABI authority;
-# Node and Bun are copied in without replacing its native dependency set.
-FROM qlever-local-runtime AS runtime
-
-COPY --from=node-runtime /usr/local /usr/local
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=bun /usr/local/bin/bunx /usr/local/bin/bunx
 
@@ -91,14 +80,12 @@ COPY --from=build /service ./
 
 RUN mkdir -p /app/data /app/logs \
  && mkdir -p /app/node_modules/@undefineds.co \
- && ln -s /app /app/node_modules/@undefineds.co/xpod \
- && test -x /opt/xpod/qlever/bin/xpod_qlever_local_runtime
+ && ln -s /app /app/node_modules/@undefineds.co/xpod
 
 ENV NODE_ENV=production
 ENV XPOD_EDITION=local
 ENV CSS_PORT=5737
 ENV API_PORT=5738
-ENV XPOD_QLEVER_LOCAL_RUNTIME_COMMAND=/opt/xpod/qlever/bin/xpod_qlever_local_runtime
 
 EXPOSE 5737 5738 6300 6301
 

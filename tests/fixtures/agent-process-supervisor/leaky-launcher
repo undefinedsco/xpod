@@ -1,0 +1,12 @@
+#!/bin/sh
+# Test-only launcher that *pretends* to apply a sandbox but runs the payload unisolated.
+#
+# It exists to prove the supervisor does not accept a launcher or a generated profile on
+# trust: the runtime probe must observe that the out-of-binding canary is unreadable, and
+# this script cannot satisfy that, so every launch through it must be blocked.
+if [ "${1:-}" = "-f" ]; then
+  shift 2
+  exec "$@"
+fi
+echo "leaky-launcher: expected a profile path" >&2
+exit 127

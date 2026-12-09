@@ -46,7 +46,7 @@ COPY qlever/scripts/native /components/qlever/scripts/native
 COPY qlever/qlever_local_runtime /components/qlever/qlever_local_runtime
 COPY qlever/rdf_sqlite_backend /components/qlever/rdf_sqlite_backend
 COPY scripts/lib/module-artifact-limits.json /components/scripts/lib/module-artifact-limits.json
-COPY scripts/lib/independent-admission/normal-sdk-gates.json /components/scripts/lib/independent-admission/normal-sdk-gates.json
+COPY qlever/normal-sdk-gates.json /components/qlever/normal-sdk-gates.json
 COPY scripts/agentfs-native-ci/supervise.py /components/scripts/agentfs-native-ci/supervise.py
 
 # The prior image supplies the compiler cache and toolchain; this RUN must still

@@ -1,16 +1,32 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { PostgresRdfEngine } from '../../src/storage/rdf/PostgresRdfEngine';
 import {
-  runPublicRdfQuerySemanticCase,
+  runLocalEmbeddedSemanticConformance,
+  runEmbeddedRdfQuerySemanticCase,
   runPostgresPublicSemanticConformance,
 } from '../../src/acceptance/PublicCloudSemanticConformance';
 import type { SemanticFixtureCase } from '../../src/acceptance/RdfSemanticConformance';
 
 const repoRoot = path.resolve(__dirname, '../..');
 const fixturePath = path.join(repoRoot, 'qlever/tests/fixtures/qlever-semantic-conformance.cjs');
+
+it('conforms to the shared public16 fixture through SQLite RDF-3X', async () => {
+  const testRoot = path.join(repoRoot, '.test-data', 'embedded-semantic');
+  await mkdir(testRoot, { recursive: true });
+  const directory = await mkdtemp(path.join(testRoot, 'case-'));
+  try {
+    const report = await runLocalEmbeddedSemanticConformance({
+      fixturePath, tempRoot: directory, artifactPath: path.join(directory, 'result.json'),
+    });
+    expect(report).toMatchObject({ engine: 'local-embedded-rdf3x-authority', status: 'ok', failed: [] });
+    expect(report.results.map(({ caseId }) => caseId)).toEqual(fixtureCases().map(({ id }) => id));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 describe('PublicCloudSemanticConformance', () => {
   it('keeps the public Cloud RDF query authority out of the QLever native module', () => {
@@ -22,7 +38,8 @@ describe('PublicCloudSemanticConformance', () => {
     expect(qlever).not.toContain('runPostgresPublicSemanticConformance');
     expect(publicCloud).toContain('RdfSparqlAdapter');
     expect(publicCloud).toContain('compileUpdateDelta');
-    expect(publicCloud).toContain('RdfQuerySparqlEngine');
+    expect(publicCloud).toContain('new EmbeddedRdfSparqlEngine(engine)');
+    expect(publicCloud).not.toContain('RdfQuerySparqlEngine');
   });
 
   it('exposes a public PostgreSQL semantic conformance entry point', () => {
@@ -40,7 +57,7 @@ describe('PublicCloudSemanticConformance', () => {
       .toEqual(['urn:xpod:semantic:source:allowed']);
   });
 
-  it.each(fixtureCases())('conforms to $id through the public RDF query authority', async (testCase) => {
+  it.each(fixtureCases())('conforms to $id through PostgreSQL RDF-3X using PGlite', async (testCase) => {
     await expect(expectPublicCase(testCase.id)).resolves.toMatchObject({
       caseId: testCase.id,
       status: 'ok',
@@ -74,7 +91,7 @@ async function expectPublicCase(id: string) {
       maintenanceIntervalMs: 0,
     });
     expect(engine.sparqlQuery).toBeUndefined();
-    return await runPublicRdfQuerySemanticCase(
+    return await runEmbeddedRdfQuerySemanticCase(
       engine,
       testCase,
       120_000,

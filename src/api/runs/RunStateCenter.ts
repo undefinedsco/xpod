@@ -24,14 +24,17 @@ import {
 } from '../chatkit/types';
 import {
   deepScrubApiKey,
+  isRunnerType,
+  parseRunnerReference,
   toPersistedAgentRuntimeConfig,
   withInvocationAiConnections,
   type AgentRuntimeConfig,
   type RunnerProtocol,
-  type RunnerType,
 } from './AgentRuntimeTypes';
 import type { AgentRuntimeEvent } from './AgentRuntimeTypes';
-import { InngestRunExecutionBackend } from './InngestRunExecutionBackend';
+import { InlineRunExecutionBackend } from './InlineRunExecutionBackend';
+import { readCausalChain } from './CausalChain';
+import type { SuperAgentBudgetLimits } from './SuperAgentTools';
 import type {
   RunContextRetriever,
   RunConversationMessage,
@@ -103,7 +106,7 @@ export class RunStateCenter<TContext = StoreContext> {
     this.store = options.store;
     this.runStore = this.resolveRunStore(options.store);
     this.enableAgentRuntime = options.enableAgentRuntime ?? false;
-    this.executionBackend = options.executionBackend ?? new InngestRunExecutionBackend();
+    this.executionBackend = options.executionBackend ?? new InlineRunExecutionBackend();
     this.contextRetriever = options.contextRetriever;
   }
 
@@ -118,9 +121,15 @@ export class RunStateCenter<TContext = StoreContext> {
     if (!runtime.runner) {
       throw new Error('Invalid thread.metadata.runtime: runner is required');
     }
-    const runnerType = runtime.runner.type as RunnerType;
-    if (!runnerType) {
-      throw new Error('Invalid thread.metadata.runtime.runner.type');
+    const runnerType = runtime.runner.type;
+    if (!isRunnerType(runnerType)) {
+      throw new Error(`Invalid thread.metadata.runtime.runner.type: ${String(runnerType)}`);
+    }
+    if (runnerType === 'agy' && runtime.runner.protocol !== 'acp') {
+      throw new Error('AGY is an ACP-only executor; thread.metadata.runtime.runner.protocol must be acp');
+    }
+    if (runnerType === 'pi' && runtime.runner.protocol === 'acp') {
+      throw new Error('Pi cannot be selected as an ACP executor; select acp:agy or another registered ACP runtime');
     }
 
     const protocol = this.resolveRunnerProtocol(runtime.runner.protocol);
@@ -424,6 +433,8 @@ export class RunStateCenter<TContext = StoreContext> {
           signal: monitor?.signal,
           runId: run.id,
           threadId: this.extractThreadIdFromRef(threadRef),
+          ...(run.task ? { taskId: run.task } : {}),
+          ...(run.metadata?.budget ? { budget: run.metadata.budget as SuperAgentBudgetLimits } : {}),
           prompt: continuationPrompt,
           conversation,
           retrievedContext,
@@ -433,6 +444,7 @@ export class RunStateCenter<TContext = StoreContext> {
             itemId: updatedItem.id,
           },
           authBindingId: resolveRunAuthBindingId(run),
+          causalChain: readCausalChain(run.metadata?.causalChain),
           context: context as StoreContext,
         })
       ) {
@@ -519,6 +531,8 @@ export class RunStateCenter<TContext = StoreContext> {
         threadId: thread.id,
         userMessageId: userMessage.id,
         runtimeConfig: toPersistedAgentRuntimeConfig(runtimeConfig),
+        ...(runtimeConfig.agentConfig?.id ? { agentId: runtimeConfig.agentConfig.id } : {}),
+        ...(runtimeConfig.agentRole ? { agentRole: runtimeConfig.agentRole } : {}),
       },
       createdAt: now,
       updatedAt: now,
@@ -861,18 +875,18 @@ export class RunStateCenter<TContext = StoreContext> {
     if (!isWorkspaceRef(run.workspace)) {
       throw new Error('Run workspace reference is required');
     }
-    const [protocol, type] = run.runner.split(':');
+    // Refuse an unknown or AGY-as-Pi runner instead of silently resuming as Pi.
+    const parsed = parseRunnerReference(run.runner);
+    if (!parsed) {
+      throw new Error(`Unsupported Run runner reference: ${run.runner}`);
+    }
     return {
       workspace: run.workspace,
       runner: {
-        protocol: protocol === 'acp' ? 'acp' : 'pi',
-        type: this.isRunnerType(type) ? type : 'pi',
+        protocol: parsed.protocol,
+        type: parsed.type,
       },
     };
-  }
-
-  private isRunnerType(value: unknown): value is RunnerType {
-    return value === 'pi' || value === 'codex' || value === 'claude' || value === 'codebuddy';
   }
 
   private resolveThreadStorageParent(thread: ThreadMetadata): { parentKind: 'chat' | 'task'; parentKey: string } {

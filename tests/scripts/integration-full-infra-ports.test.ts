@@ -14,6 +14,7 @@ vi.mock('../../tests/helpers/dockerObjectStore', async importOriginal => ({
   ...await importOriginal<typeof import('../../tests/helpers/dockerObjectStore')>(), probeObjectStore: objectProbe,
 }));
 import { hasHealthyComposeInfra, selectFullInfrastructurePorts, startFullRuntimes, waitForInfraServices } from '../../scripts/run-integration-full';
+import { fullIntegrationInfraEnv, fullIntegrationInfraPorts, parseFullIntegrationInfra } from '../../scripts/helpers/full-integration-infra';
 import { findGatewayIngressPort, requireFreePortForWildcard, getEphemeralLoopbackPort } from '../../src/runtime/port-finder';
 import { reservedPorts } from '../../src/runtime/port-reservations';
 import { resolveFullIntegrationInfra } from '../helpers/fullIntegrationInfra';
@@ -30,13 +31,45 @@ function clearEnv(key: string): void {
   delete process.env[key];
 }
 
+interface BoundListener { server: net.Server; port: number; listening: boolean; }
+async function boundListener(): Promise<BoundListener> {
+  const server = net.createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Missing bound listener port');
+  return { server, port: address.port, get listening() { return server.listening; } };
+}
+async function closeListeners(listeners: BoundListener[]): Promise<void> {
+  await Promise.all(listeners.map(listener => new Promise<void>((resolve, reject) => {
+    if (!listener.server.listening) { resolve(); return; }
+    listener.server.close(error => error ? reject(error) : resolve());
+  })));
+}
+
+const host = (port: number | undefined): string => port === undefined ? '' : `:${port}`;
+function externalText(postgres: number | undefined, redis: number | undefined, objectStore: number | undefined): string {
+  return [
+    `XPOD_FULL_PG_URL=postgresql://fixture:secret@127.0.0.1${host(postgres)}/fixture`,
+    `CSS_REDIS_CLIENT=redis://127.0.0.1${host(redis)}/0`,
+    'CSS_REDIS_USERNAME=',
+    'CSS_REDIS_PASSWORD=',
+    `CSS_MINIO_ENDPOINT=http://127.0.0.1${host(objectStore)}`,
+    'CSS_MINIO_ACCESS_KEY=fixture',
+    'CSS_MINIO_SECRET_KEY=secret',
+    'CSS_MINIO_BUCKET_NAME=fixture',
+  ].join('\n');
+}
+
 describe('Full infrastructure host-port authority', () => {
   afterEach(() => { vi.unstubAllEnvs(); startRuntime.mockReset(); spawn.mockReset(); socket.mockReset(); objectProbe.mockReset(); });
 
   it('keeps default runtime endpoints', async () => {
     for (const key of ['XPOD_FULL_POSTGRES_PORT', 'XPOD_FULL_REDIS_PORT', 'XPOD_FULL_OBJECT_STORE_PORT', 'XPOD_FULL_PG_URL']) clearEnv(key);
     startRuntime.mockResolvedValue({ stop: vi.fn() });
-    await startFullRuntimes(ports, 'fixture-command');
+    await startFullRuntimes(ports);
     expect(startRuntime.mock.calls[0][0]).toMatchObject({
       identityDbUrl: 'postgres://xpod:xpod@localhost:5432/xpod',
       env: { CSS_REDIS_CLIENT: 'localhost:6379', CSS_MINIO_ENDPOINT: 'http://localhost:9000' },
@@ -49,7 +82,7 @@ describe('Full infrastructure host-port authority', () => {
     vi.stubEnv('XPOD_FULL_OBJECT_STORE_PORT', '19000');
     clearEnv('XPOD_FULL_PG_URL');
     startRuntime.mockResolvedValue({ stop: vi.fn() });
-    await startFullRuntimes(ports, 'fixture-command');
+    await startFullRuntimes(ports);
     for (const [options] of startRuntime.mock.calls.slice(0, 2)) {
       expect(options).toMatchObject({
         identityDbUrl: 'postgres://xpod:xpod@localhost:15432/xpod',
@@ -71,7 +104,7 @@ describe('Full infrastructure host-port authority', () => {
 
   it.each(['', '0', '65536', '-1', '01', '1.5', ' 5432', '5432x'])('rejects invalid host port %j before startup or probes', async raw => {
     vi.stubEnv('XPOD_FULL_POSTGRES_PORT', raw);
-    await expect(startFullRuntimes(ports, 'fixture-command')).rejects.toThrow('Invalid XPOD_FULL_POSTGRES_PORT');
+    await expect(startFullRuntimes(ports)).rejects.toThrow('Invalid XPOD_FULL_POSTGRES_PORT');
     expect(startRuntime).not.toHaveBeenCalled();
     expect(spawn).not.toHaveBeenCalled();
     expect(socket).not.toHaveBeenCalled();
@@ -94,6 +127,9 @@ describe('Full infrastructure host-port authority', () => {
   it('makes the implicit PostgreSQL port explicit instead of inheriting PGPORT', () => {
     expect(resolveFullIntegrationInfra({ XPOD_FULL_PG_URL: 'postgres://custom:fixture@localhost/custom' }).postgresUrl)
       .toBe('postgres://custom:fixture@localhost:5432/custom');
+    const config = parseFullIntegrationInfra(externalText(undefined, 16379, 19000));
+    expect(config.XPOD_FULL_PG_URL).toBe('postgresql://fixture:secret@127.0.0.1:5432/fixture');
+    expect(fullIntegrationInfraEnv(config).XPOD_FULL_PG_URL).toBe('postgresql://fixture:secret@127.0.0.1:5432/fixture');
   });
 
   it('preserves a matching custom loopback PG URL and propagates the same authority to PG consumers', async () => {
@@ -109,7 +145,7 @@ describe('Full infrastructure host-port authority', () => {
     }
     vi.stubEnv('XPOD_FULL_POSTGRES_PORT', '15432'); vi.stubEnv('XPOD_FULL_PG_URL', url);
     startRuntime.mockResolvedValue({ stop: vi.fn() });
-    await startFullRuntimes(ports, 'fixture-command');
+    await startFullRuntimes(ports);
     expect(startRuntime.mock.calls[0][0].identityDbUrl).toBe(infra.postgresUrl);
   });
 
@@ -153,7 +189,7 @@ describe('Full infrastructure host-port authority', () => {
       if (options.gatewayPort === base) expect(options.env.XPOD_RESERVED_PORTS).toContain('4599,4600');
       return { stop: vi.fn() };
     });
-    await startFullRuntimes(planned, 'fixture-command');
+    await startFullRuntimes(planned);
     expect(ingress).toBeDefined();
     expect(process.env.XPOD_RESERVED_PORTS).toBe('4599,4600');
   });
@@ -163,7 +199,7 @@ describe('Full infrastructure host-port authority', () => {
     const primary = new Error('startup primary');
     const stop = vi.fn(async () => { throw new Error('cleanup secondary'); });
     startRuntime.mockResolvedValueOnce({ stop }).mockRejectedValueOnce(primary);
-    await expect(startFullRuntimes(ports, 'fixture-command')).rejects.toBe(primary);
+    await expect(startFullRuntimes(ports)).rejects.toBe(primary);
     expect(stop).toHaveBeenCalledOnce();
     expect(process.env.XPOD_RESERVED_PORTS).toBe(old);
   });
@@ -181,7 +217,7 @@ describe('Full infrastructure host-port authority', () => {
         expect(reservedPorts().has(4666)).toBe(true);
         throw primary;
       });
-      await expect(startFullRuntimes(ports, 'fixture-command')).rejects.toBe(primary);
+      await expect(startFullRuntimes(ports)).rejects.toBe(primary);
       expect(await readFile(file, 'utf8')).toBe(bytes);
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
@@ -221,6 +257,84 @@ describe('Full infrastructure host-port authority', () => {
     expect(reserved).toEqual(new Set([25432, 26379, 29000]));
     expect(process.env.XPOD_FULL_POSTGRES_PORT).toBe('25432'); expect(process.env.XPOD_FULL_REDIS_PORT).toBeUndefined();
     expect(socket).not.toHaveBeenCalled(); expect(objectProbe).not.toHaveBeenCalled();
+  });
+
+  it('takes occupied external listener ports as authoritative without allocating or probing them free', async () => {
+    const listeners = await Promise.all([0, 0, 0].map(() => boundListener()));
+    try {
+      const [postgres, redis, objectStore] = listeners.map(listener => listener.port);
+      const external = parseFullIntegrationInfra(externalText(postgres, redis, objectStore));
+      const reserved = new Set<number>();
+      expect(await selectFullInfrastructurePorts(false, reserved, external)).toEqual({ postgres, redis, minio: objectStore });
+      expect(reserved).toEqual(new Set([postgres, redis, objectStore]));
+      expect(spawn).not.toHaveBeenCalled(); expect(socket).not.toHaveBeenCalled(); expect(objectProbe).not.toHaveBeenCalled();
+      for (const listener of listeners) expect(listener.listening).toBe(true);
+    } finally { await closeListeners(listeners); }
+  });
+
+  it('passes the verified external endpoints to every child runtime with used loopback ports', async () => {
+    const listeners = await Promise.all([0, 0, 0].map(() => boundListener()));
+    try {
+      const [postgres, redis, objectStore] = listeners.map(listener => listener.port);
+      const url = `postgresql://fixture:secret@127.0.0.1:${postgres}/fixture`;
+      const external = parseFullIntegrationInfra(externalText(postgres, redis, objectStore));
+      const env = fullIntegrationInfraEnv(external);
+      expect(env.XPOD_FULL_PG_URL).toBe(url);
+      expect(env.XPOD_FULL_POSTGRES_PORT).toBe(String(postgres));
+      expect(env.XPOD_FULL_REDIS_PORT).toBe(String(redis));
+      expect(env.XPOD_FULL_OBJECT_STORE_PORT).toBe(String(objectStore));
+      startRuntime.mockImplementation(async options => {
+        expect(reservedPorts().has(postgres)).toBe(true);
+        expect(reservedPorts().has(redis)).toBe(true);
+        expect(reservedPorts().has(objectStore)).toBe(true);
+        return { stop: vi.fn() };
+      });
+      await startFullRuntimes(ports, undefined, external);
+      expect(startRuntime).toHaveBeenCalledTimes(4);
+      // The test side sees the same binding the runner publishes: the verified
+      // DSN plus the listener ports the endpoints actually use.
+      const testSide = resolveFullIntegrationInfra(fullIntegrationInfraEnv(external));
+      expect(testSide.postgresUrl).toBe(url);
+      expect(testSide.hostEnv).toEqual({
+        XPOD_FULL_POSTGRES_PORT: String(postgres),
+        XPOD_FULL_REDIS_PORT: String(redis),
+        XPOD_FULL_OBJECT_STORE_PORT: String(objectStore),
+      });
+      for (const [options] of startRuntime.mock.calls.slice(0, 2)) {
+        expect(options.identityDbUrl).toBe(url);
+        expect(options.sparqlEndpoint).toBe(url);
+        expect(options.env).toMatchObject({
+          XPOD_FULL_PG_URL: url,
+          XPOD_FULL_POSTGRES_PORT: String(postgres),
+          XPOD_FULL_REDIS_PORT: String(redis),
+          XPOD_FULL_OBJECT_STORE_PORT: String(objectStore),
+          CSS_REDIS_CLIENT: `redis://127.0.0.1:${redis}/0`,
+          CSS_MINIO_ENDPOINT: `http://127.0.0.1:${objectStore}`,
+        });
+      }
+      expect(spawn).not.toHaveBeenCalled(); expect(socket).not.toHaveBeenCalled(); expect(objectProbe).not.toHaveBeenCalled();
+    } finally { await closeListeners(listeners); }
+  });
+
+  it('derives omitted external listener ports from each protocol', () => {
+    const external = parseFullIntegrationInfra(externalText(undefined, undefined, undefined)
+      .replace('CSS_MINIO_ENDPOINT=http://127.0.0.1', 'CSS_MINIO_ENDPOINT=https://127.0.0.1'));
+    expect(fullIntegrationInfraPorts(external)).toEqual({ postgres: 5432, redis: 6379, objectStore: 443 });
+    expect(fullIntegrationInfraEnv(external)).toMatchObject({
+      XPOD_FULL_POSTGRES_PORT: '5432', XPOD_FULL_REDIS_PORT: '6379', XPOD_FULL_OBJECT_STORE_PORT: '443',
+    });
+  });
+
+  it('still rejects a postgres URL whose query overrides the external loopback host or port', () => {
+    for (const query of ['?host=foreign.invalid', '?port=5432', '?host=127.0.0.1&host=foreign.invalid', '?port=15432&port=5432']) {
+      const external = parseFullIntegrationInfra(externalText(15432, 16379, 19000)
+        .replace('postgresql://fixture:secret@127.0.0.1:15432/fixture', `postgresql://fixture:secret@127.0.0.1:15432/fixture${query}`));
+      const env = fullIntegrationInfraEnv(external);
+      let error: Error | undefined;
+      try { resolveFullIntegrationInfra(env); } catch (cause) { error = cause as Error; }
+      expect(error?.message).toBe('XPOD_FULL_PG_URL must address the selected loopback PostgreSQL host port');
+      expect(error?.message).not.toContain('secret');
+    }
   });
 
 });

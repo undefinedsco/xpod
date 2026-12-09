@@ -12,7 +12,11 @@ const ports = {
 };
 
 describe('full integration startup cleanup', () => {
-  afterEach(() => { vi.restoreAllMocks(); startRuntime.mockReset(); });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    startRuntime.mockReset();
+  });
 
   it.each([false, true])('reports the startup error before stopping partial runtimes (stop fails=%s)', async stopFails => {
     const order: string[] = [];
@@ -21,16 +25,30 @@ describe('full integration startup cleanup', () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => { order.push('error'); });
     startRuntime.mockResolvedValueOnce({ stop }).mockRejectedValueOnce(original);
 
-    await expect(startFullRuntimes(ports, 'fixture-command')).rejects.toBe(original);
+    await expect(startFullRuntimes(ports)).rejects.toBe(original);
     expect(stop).toHaveBeenCalledOnce();
     expect(log).toHaveBeenCalledWith('[full] Runtime startup failed:', original);
     expect(order).toEqual(['error', 'stop']);
   });
 
+  it.each(['', `registry.example/database@sha256:${'a'.repeat(64)}`])(
+    'uses the stock PG reference only with the default database fixture (%s)',
+    async image => {
+      vi.stubEnv('XPOD_FULL_POSTGRES_IMAGE', image);
+      startRuntime.mockResolvedValue({ stop: vi.fn() });
+
+      await startFullRuntimes(ports);
+
+      const runnerNames = startRuntime.mock.calls.map(([options]) => options.cssRunner?.name);
+      const expectedCloudRunner = image ? undefined : 'cloud-reference-postgres';
+      expect(runnerNames).toEqual([expectedCloudRunner, expectedCloudRunner, undefined, undefined]);
+    },
+  );
+
   it('hands successful runtimes to the caller without stopping them', async () => {
     const stop = vi.fn(async () => {});
     startRuntime.mockResolvedValue({ stop });
-    const runtimes = await startFullRuntimes(ports, 'fixture-command');
+    const runtimes = await startFullRuntimes(ports);
     expect(runtimes).toHaveLength(4);
     for (const [index, plan] of Object.values(ports).entries()) {
       expect(startRuntime.mock.calls[index][0]).toMatchObject({

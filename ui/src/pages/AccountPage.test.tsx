@@ -940,4 +940,644 @@ describe('legacy Pod deletion authorization', () => {
     expect(JSON.parse(String(requests[0][1]?.body))).toEqual({ action: 'requestDeletionAuthorization' });
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
   });
+
+  test('resolves CSS credential labels to advertised detail resources, even for WebIDs absent from the WebID inventory', async () => {
+    const origin = window.location.origin;
+    const collectionUrl = `${origin}/.account/client-credentials/`;
+    const detailUrl = `${collectionUrl}credential-detail-7/`;
+    const orphanWebId = `${origin}/gbb-mini/profile/card#me`;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/web-id/')) {
+        return new Response(JSON.stringify({ webIdLinks: { [`${origin}/gtest/profile/card#me`]: `${origin}/.account/web-id/gtest/` } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      // The installed CSS CreateClientCredentialsHandler#getView advertises
+      // `{ [label]: detailPath }`; the label is not a resource.
+      if (url === collectionUrl) {
+        return new Response(JSON.stringify({ clientCredentials: { 'gbb-mini_7': detailUrl } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      // ClientCredentialsDetailsHandler answers `{ id: label, webId }` only.
+      if (url === detailUrl) {
+        return new Response(JSON.stringify({ id: 'gbb-mini_7', webId: orphanWebId }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`unexpected request ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        webId: '/.account/account/web-id/',
+        clientCredentials: '/.account/client-credentials/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    expect(await screen.findByText('gbb-mini_7')).toBeTruthy();
+    // The advertised detail path is the resource, never the collection label.
+    expect(fetchMock.mock.calls.some(([input]) => String(input) === detailUrl)).toBe(true);
+    expect(fetchMock.mock.calls.some(([input]) => String(input) === `${collectionUrl}gbb-mini_7/`)).toBe(false);
+    expect(screen.queryByText('No client credentials found.')).toBeNull();
+  });
+
+  test('surfaces a credential listing error instead of the empty state', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/client-credentials/')) {
+        return new Response(JSON.stringify({ message: 'unavailable' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ webIdLinks: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        webId: '/.account/account/web-id/',
+        clientCredentials: '/.account/client-credentials/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    expect(await screen.findByText('Could not load client credentials. Try again.')).toBeTruthy();
+    expect(screen.queryByText('No client credentials found.')).toBeNull();
+  });
+
+  test('shows the authoritative empty credential inventory as empty, not as an error', async () => {
+    const origin = window.location.origin;
+    const webId = `${origin}/alice/profile/card#me`;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/web-id/')) return Response.json({ webIdLinks: { [webId]: `${origin}/.account/web-id/alice/` } });
+      if (url.endsWith('/client-credentials/')) return Response.json({ clientCredentials: {} });
+      return Response.json({});
+    }));
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        webId: '/.account/account/web-id/',
+        clientCredentials: '/.account/client-credentials/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    expect(await screen.findByRole('link', { name: webIdShortName(webId) })).toBeTruthy();
+    expect(await screen.findByText('No client credentials found.')).toBeTruthy();
+    expect(screen.queryByText('Could not load client credentials. Try again.')).toBeNull();
+  });
+
+  test('keeps the valid WebID section when the credential collection read fails at the network layer', async () => {
+    const origin = window.location.origin;
+    const webId = `${origin}/alice/profile/card#me`;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/web-id/')) return Response.json({ webIdLinks: { [webId]: `${origin}/.account/web-id/alice/` } });
+      if (url.endsWith('/client-credentials/')) throw new TypeError('fetch failed');
+      return Response.json({});
+    }));
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        webId: '/.account/account/web-id/',
+        clientCredentials: '/.account/client-credentials/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    expect(await screen.findByRole('link', { name: webIdShortName(webId) })).toBeTruthy();
+    expect(await screen.findByText('Could not load client credentials. Try again.')).toBeTruthy();
+    expect(screen.queryByText('No client credentials found.')).toBeNull();
+    // The page-level load failure literal stays absent: only the credential
+    // section reports the failure.
+    expect(screen.queryByText('无法加载账号信息，请重试。')).toBeNull();
+  });
+
+  test('fails an authenticated detail that cannot prove its WebID instead of showing an empty inventory', async () => {
+    const origin = window.location.origin;
+    const webId = `${origin}/alice/profile/card#me`;
+    const collectionUrl = `${origin}/.account/client-credentials/`;
+    const detailUrl = `${collectionUrl}credential-1/`;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/web-id/')) return Response.json({ webIdLinks: { [webId]: `${origin}/.account/web-id/alice/` } });
+      if (url === collectionUrl) return Response.json({ clientCredentials: { alice_1: detailUrl } });
+      // A successful detail with the right id but no owner WebID is not proof
+      // of an empty Account; the overview must report it as a failed read.
+      if (url === detailUrl) return Response.json({ id: 'alice_1' });
+      return Response.json({});
+    }));
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        webId: '/.account/account/web-id/',
+        clientCredentials: '/.account/client-credentials/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    expect(await screen.findByRole('link', { name: webIdShortName(webId) })).toBeTruthy();
+    expect(await screen.findByText('Could not load client credentials. Try again.')).toBeTruthy();
+    expect(screen.queryByText('No client credentials found.')).toBeNull();
+  });
+
+  test('keeps the valid WebID section when an authenticated credential detail read fails', async () => {
+    const origin = window.location.origin;
+    const webId = `${origin}/alice/profile/card#me`;
+    const collectionUrl = `${origin}/.account/client-credentials/`;
+    const detailUrl = `${collectionUrl}credential-1/`;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/web-id/')) {
+        return Response.json({ webIdLinks: { [webId]: `${origin}/.account/web-id/alice/` } });
+      }
+      if (url === collectionUrl) {
+        return Response.json({ clientCredentials: { alice_1: detailUrl } });
+      }
+      if (url === detailUrl) {
+        return new Response(JSON.stringify({ message: 'unauthorized' }), { status: 401 });
+      }
+      throw new Error(`unexpected request ${url}`);
+    }));
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        webId: '/.account/account/web-id/',
+        clientCredentials: '/.account/client-credentials/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    expect(await screen.findByRole('link', { name: webIdShortName(webId) })).toBeTruthy();
+    expect(await screen.findByText('Could not load client credentials. Try again.')).toBeTruthy();
+    // A failed/unauthorized detail read is not an authoritative empty inventory.
+    expect(screen.queryByText('No client credentials found.')).toBeNull();
+  });
+
+  test('drops an expired credential detail but keeps the rest of the inventory', async () => {
+    const origin = window.location.origin;
+    const collectionUrl = `${origin}/.account/client-credentials/`;
+    const presentWebId = `${origin}/alice/profile/card#me`;
+    const expiredDetail = `${collectionUrl}credential-gone/`;
+    const presentDetail = `${collectionUrl}credential-live/`;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === collectionUrl) {
+        return Response.json({
+          clientCredentials: { gone_1: expiredDetail, live_1: presentDetail },
+        });
+      }
+      if (url === expiredDetail) return new Response(null, { status: 404 });
+      if (url === presentDetail) return Response.json({ id: 'live_1', webId: presentWebId });
+      return Response.json({ webIdLinks: { [presentWebId]: `${origin}/.account/web-id/alice/` } });
+    }));
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        webId: '/.account/account/web-id/',
+        clientCredentials: '/.account/client-credentials/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    expect(await screen.findByText('live_1')).toBeTruthy();
+    expect(screen.queryByText('gone_1')).toBeNull();
+    expect(screen.queryByText('Could not load client credentials. Try again.')).toBeNull();
+    expect(screen.getAllByText('alice').length).toBeGreaterThan(0);
+  });
+
+  test('surfaces a malformed credential collection as a credential error, not an empty list', async () => {
+    const origin = window.location.origin;
+    const webId = `${origin}/alice/profile/card#me`;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/web-id/')) return Response.json({ webIdLinks: { [webId]: `${origin}/.account/web-id/alice/` } });
+      if (url.endsWith('/client-credentials/')) return Response.json({ clientCredentials: { 'label': 42 } });
+      return Response.json({});
+    }));
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        webId: '/.account/account/web-id/',
+        clientCredentials: '/.account/client-credentials/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    expect(await screen.findByRole('link', { name: webIdShortName(webId) })).toBeTruthy();
+    expect(await screen.findByText('Could not load client credentials. Try again.')).toBeTruthy();
+    expect(screen.queryByText('No client credentials found.')).toBeNull();
+  });
+
+  test('revokes the advertised credential detail URL and never the collection label', async () => {
+    const origin = window.location.origin;
+    const webId = `${origin}/alice/profile/card#me`;
+    const collectionUrl = `${origin}/.account/client-credentials/`;
+    const detailUrl = `${collectionUrl}credential-detail-9/`;
+    let deleted = false;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === collectionUrl) {
+        return Response.json({ clientCredentials: deleted ? {} : { 'work_9': detailUrl } });
+      }
+      if (url === detailUrl && init?.method === 'DELETE') {
+        deleted = true;
+        return new Response(null, { status: 204 });
+      }
+      if (url === detailUrl) return Response.json({ id: 'work_9', webId });
+      if (url.endsWith('/web-id/')) return Response.json({ webIdLinks: { [webId]: `${origin}/.account/web-id/alice/` } });
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        webId: '/.account/account/web-id/',
+        clientCredentials: '/.account/client-credentials/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Revoke Credential work_9' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Revoke Credential' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Revoke Credential', exact: true }));
+
+    await waitFor(() => expect(deleted).toBe(true));
+    const deletes = fetchMock.mock.calls.filter(([, init]) => init?.method === 'DELETE');
+    expect(deletes.map(([input]) => String(input))).toEqual([detailUrl]);
+    expect(deletes[0]?.[1]).toMatchObject({ credentials: 'include', redirect: 'error' });
+    await waitFor(() => expect(screen.queryByText('work_9')).toBeNull());
+  });
+
+  test('renders the Account inventory and its credentials once both reads settle', async () => {
+    const origin = window.location.origin;
+    const webId = `${origin}/alice/profile/card#me`;
+    const collectionUrl = `${origin}/.account/client-credentials/`;
+    const detailUrl = `${collectionUrl}key-1/`;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/web-id/')) {
+        return Response.json({ webIdLinks: { [webId]: `${origin}/.account/web-id/alice/` } });
+      }
+      if (url === collectionUrl) {
+        return Response.json({ clientCredentials: { 'key-1': detailUrl } });
+      }
+      if (url === detailUrl) return Response.json({ id: 'key-1', webId });
+      throw new Error(`unexpected request ${url}`);
+    }));
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        webId: '/.account/account/web-id/',
+        clientCredentials: '/.account/client-credentials/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    expect(await screen.findByRole('link', { name: webIdShortName(webId) })).toBeTruthy();
+    expect(await screen.findByText('key-1')).toBeTruthy();
+    // The detail-supplied WebID labels the row via the same WebID inventory.
+    expect(screen.getAllByText(webIdShortName(webId)).length).toBeGreaterThan(0);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  test('never sends Account auth to an untrusted advertised credential detail path', async () => {
+    const origin = window.location.origin;
+    const webId = `${origin}/alice/profile/card#me`;
+    const collectionUrl = `${origin}/.account/client-credentials/`;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === collectionUrl) {
+        return Response.json({ clientCredentials: { alice_1: 'https://evil.example/.account/credential/' } });
+      }
+      if (url.endsWith('/web-id/')) return Response.json({ webIdLinks: { [webId]: `${origin}/.account/web-id/alice/` } });
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        webId: '/.account/account/web-id/',
+        clientCredentials: '/.account/client-credentials/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    expect(await screen.findByRole('link', { name: webIdShortName(webId) })).toBeTruthy();
+    expect(await screen.findByText('Could not load client credentials. Try again.')).toBeTruthy();
+    expect(screen.queryByText('No client credentials found.')).toBeNull();
+    // The detail path is not a resource here: no request leaves the trusted
+    // Account authority, with or without the Account token.
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes('evil.example'))).toBe(false);
+    for (const [input, init] of fetchMock.mock.calls) {
+      if (String(input) !== collectionUrl) continue;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      expect(headers.authorization ?? headers.Authorization).toBeUndefined();
+    }
+  });
+
+  test('keeps a failed Account read an error instead of an empty inventory', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/bindings/')) throw new TypeError('fetch failed');
+      if (url.endsWith('/client-credentials/')) return Response.json({ clientCredentials: {} });
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        bindings: '/.account/account/bindings/',
+        clientCredentials: '/.account/client-credentials/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="zh-CN" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    expect((await screen.findByRole('alert')).textContent).toContain('无法加载账号信息，请重试。');
+    // Neither inventory may be presented as "this Account owns nothing".
+    expect(screen.queryByText('还没有客户端凭据。')).toBeNull();
+    expect(screen.queryByText('还没有 WebID。先创建存储空间即可获得 WebID。')).toBeNull();
+    // A failed read is not a licence to keep querying the authority.
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/client-credentials/'))).toHaveLength(0);
+  });
+
+  test('discards a delayed read from the Account that was open before a switch', async () => {
+    const origin = window.location.origin;
+    const aliceWebId = `${origin}/alice/profile/card#me`;
+    const bobWebId = `${origin}/bob/profile/card#me`;
+    let releaseAlice: (() => void) | undefined;
+    const aliceGate = new Promise<void>((resolve) => { releaseAlice = resolve; });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/web-id/') && url.includes('/alice/')) {
+        await aliceGate;
+        return Response.json({ webIdLinks: { [aliceWebId]: `${origin}/.account/alice/web-id/` } });
+      }
+      if (url.endsWith('/web-id/')) {
+        return Response.json({ webIdLinks: { [bobWebId]: `${origin}/.account/bob/web-id/` } });
+      }
+      return Response.json({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const tree = (account: 'alice' | 'bob') => (
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        webId: `/.account/account/${account}/web-id/`,
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>
+    );
+    const { rerender } = render(tree('alice'));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/alice/'))).toBe(true));
+
+    rerender(tree('bob'));
+    expect(await screen.findByRole('link', { name: webIdShortName(bobWebId) })).toBeTruthy();
+
+    await act(async () => { releaseAlice?.(); await Promise.resolve(); });
+
+    // The old Account's answer must never land in the new Account's view.
+    expect(screen.queryByRole('link', { name: webIdShortName(aliceWebId) })).toBeNull();
+    expect(screen.getByRole('link', { name: webIdShortName(bobWebId) })).toBeTruthy();
+  });
+
+
+  test('discards an in-flight read when the Account session capability is revoked', async () => {
+    const origin = window.location.origin;
+    const webId = `${origin}/alice/profile/card#me`;
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      await gate;
+      return Response.json({ webIdLinks: { [webId]: `${origin}/.account/web-id/alice/` } });
+    }));
+
+    // Stands in for `AuthProvider`: the same Account controls, but the session
+    // behind them has ended by the time the response arrives.
+    let current = true;
+    const assertAccount = vi.fn(() => {
+      if (!current) throw new Error('Account 登录状态已改变，请重新打开客户端凭据操作。');
+    });
+
+    render(
+      <AuthContext.Provider value={authValue({
+        bindAccountCapability: () => assertAccount,
+        controls: { account: { webId: '/.account/account/web-id/' } },
+      })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    await waitFor(() => expect(assertAccount).toHaveBeenCalled());
+    current = false;
+    await act(async () => { release?.(); await Promise.resolve(); });
+
+    expect(screen.queryByRole('link', { name: webIdShortName(webId) })).toBeNull();
+    // A revoked session must not be described as an Account without WebIDs.
+    expect(screen.queryByText('No WebIDs found. Create a Pod first to get a WebID.')).toBeNull();
+  });
+
+  test('discards a delayed read when a different Account reuses the same control URL', async () => {
+    const origin = window.location.origin;
+    const aliceWebId = `${origin}/alice/profile/card#me`;
+    const bobWebId = `${origin}/bob/profile/card#me`;
+    let releaseAlice: (() => void) | undefined;
+    const aliceGate = new Promise<void>((resolve) => { releaseAlice = resolve; });
+    let account: 'alice' | 'bob' = 'alice';
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (!String(input).endsWith('/web-id/')) return Response.json({});
+      if (account === 'alice') {
+        await aliceGate;
+        return Response.json({ webIdLinks: { [aliceWebId]: `${origin}/.account/web-id/alice/` } });
+      }
+      return Response.json({ webIdLinks: { [bobWebId]: `${origin}/.account/web-id/bob/` } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const tree = (id: 'alice' | 'bob') => (
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        id,
+        webId: '/.account/account/web-id/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>
+    );
+    const { rerender } = render(tree('alice'));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    // Same URL, different authoritative Account: only the session id separates them.
+    account = 'bob';
+    rerender(tree('bob'));
+
+    expect(await screen.findByRole('link', { name: webIdShortName(bobWebId) })).toBeTruthy();
+    await act(async () => { releaseAlice?.(); await Promise.resolve(); });
+    expect(screen.queryByRole('link', { name: webIdShortName(aliceWebId) })).toBeNull();
+  });
+
+
+
+  test('retries the read when a failed Account load is dismissed', async () => {
+    const origin = window.location.origin;
+    const webId = `${origin}/alice/profile/card#me`;
+    let failing = true;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (failing) throw new TypeError('fetch failed');
+      if (url.endsWith('/web-id/')) return Response.json({ webIdLinks: { [webId]: `${origin}/.account/web-id/alice/` } });
+      return Response.json({});
+    }));
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        webId: '/.account/account/web-id/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    const alert = await screen.findByRole('alert');
+    failing = false;
+    fireEvent.click(within(alert).getByRole('button', { name: 'Dismiss error' }));
+
+    expect(await screen.findByRole('link', { name: webIdShortName(webId) })).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  test('lets the newest read of one session win over a slower older credential detail read', async () => {
+    const origin = window.location.origin;
+    const baseWebId = `${origin}/alice/profile/card#me`;
+    const staleWebId = `${origin}/alice-stale/profile/card#me`;
+    const freshWebId = `${origin}/alice-fresh/profile/card#me`;
+    const collectionUrl = `${origin}/.account/client-credentials/`;
+    const detailUrl = (key: string) => `${collectionUrl}${key}/`;
+    let releaseStale: (() => void) | undefined;
+    const staleGate = new Promise<void>((resolve) => { releaseStale = resolve; });
+    let collectionReads = 0;
+    let writes = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === collectionUrl && init?.method === 'POST') {
+        writes += 1;
+        return Response.json({ id: `key-${writes}`, secret: 'test-secret', resource: detailUrl(`key-${writes}`) });
+      }
+      // CSS collection: `{ [label]: detailPath }`; the detail carries the WebID.
+      if (url === collectionUrl) {
+        collectionReads += 1;
+        const read = collectionReads;
+        if (read === 1) return Response.json({ clientCredentials: { 'key-base': detailUrl('key-base') } });
+        // The read started by the first submission answers with an inventory
+        // that the second submission has already superseded.
+        if (read === 2) return Response.json({ clientCredentials: { 'key-stale': detailUrl('key-stale') } });
+        return Response.json({ clientCredentials: { 'key-fresh': detailUrl('key-fresh') } });
+      }
+      if (url === detailUrl('key-base')) return Response.json({ id: 'key-base', webId: baseWebId });
+      if (url === detailUrl('key-fresh')) return Response.json({ id: 'key-fresh', webId: freshWebId });
+      if (url === detailUrl('key-stale')) {
+        // The older read's detail resolves last and must be dropped.
+        await staleGate;
+        return Response.json({ id: 'key-stale', webId: staleWebId });
+      }
+      if (url.endsWith('/web-id/')) {
+        const read = collectionReads;
+        return Response.json({ webIdLinks: {
+          [read >= 3 ? freshWebId : read === 2 ? staleWebId : baseWebId]: `${origin}/.account/web-id/alice/`,
+        } });
+      }
+      return Response.json({});
+    }));
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        webId: '/.account/account/alice/web-id/',
+        clientCredentials: '/.account/client-credentials/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    expect(await screen.findByText('key-base')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /new credential/i }));
+    fireEvent.change(screen.getByPlaceholderText('my-solid-client'), { target: { value: 'Workbench' } });
+    const form = screen.getByRole('button', { name: /^create$/i }).closest('form');
+    expect(form).toBeTruthy();
+    // A repeated submit while the first create is still running starts a second
+    // read of the same session; the older one's detail answers last.
+    fireEvent.submit(form as HTMLFormElement);
+    fireEvent.submit(form as HTMLFormElement);
+
+    expect(await screen.findByText('key-fresh')).toBeTruthy();
+    await act(async () => { releaseStale?.(); await Promise.resolve(); });
+    expect(screen.queryByText('key-stale')).toBeNull();
+    expect(screen.queryByRole('link', { name: webIdShortName(staleWebId) })).toBeNull();
+    expect(screen.getByText('key-fresh')).toBeTruthy();
+  });
+
+  test('discards a delayed read when the interaction scope changes under the same Account', async () => {
+    const origin = window.location.origin;
+    const firstWebId = `${origin}/first/profile/card#me`;
+    const secondWebId = `${origin}/second/profile/card#me`;
+    // The advertised control is already interaction-scoped, so `scopeAccountUrl`
+    // leaves it alone: both interactions resolve to this exact same URL, and
+    // only the interaction itself distinguishes the two sessions.
+    const sharedControl = '/.account/interaction/flow-one/account/web-id/';
+    const navigation: { href: string; origin: string; pathname: string; host: string } = {
+      href: `${origin}${sharedControl}`,
+      origin,
+      pathname: sharedControl,
+      host: window.location.host,
+    };
+    const facade = Object.create(window);
+    Object.defineProperty(facade, 'location', { value: navigation });
+    vi.stubGlobal('window', facade);
+    let releaseFirst: (() => void) | undefined;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const fetchMock = vi.fn(async () => {
+      const scoped = window.location.pathname.includes('flow-one');
+      if (scoped) await firstGate;
+      return Response.json({ webIdLinks: {
+        [scoped ? firstWebId : secondWebId]: `${origin}/.account/web-id/${scoped ? 'first' : 'second'}/`,
+      } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const tree = () => (
+      <AuthContext.Provider value={authValue({ controls: { account: { webId: sharedControl } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>
+    );
+    const { rerender } = render(tree());
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    navigation.pathname = '/.account/interaction/flow-two/account/';
+    rerender(tree());
+
+    expect(await screen.findByRole('link', { name: webIdShortName(secondWebId) })).toBeTruthy();
+    // The first interaction's answer arrives last and must be dropped.
+    await act(async () => { releaseFirst?.(); await Promise.resolve(); });
+    expect(screen.queryByRole('link', { name: webIdShortName(firstWebId) })).toBeNull();
+    expect(screen.getByRole('link', { name: webIdShortName(secondWebId) })).toBeTruthy();
+  });
+
 });

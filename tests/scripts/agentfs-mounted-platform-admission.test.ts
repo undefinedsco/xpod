@@ -149,7 +149,7 @@ describe('required mounted-case gate (real Vitest JSON report)', () => {
   });
 });
 
-describe('driver runtime boundaries (Node22 ESM entry + JSON reporter)', () => {
+describe('driver runtime boundaries (Node24 ESM entry + JSON reporter)', () => {
   it('isEntryPoint is false when imported (no absolute entry argv)', () => {
     // Under the test runner, process.argv[1] is vitest, not this module.
     expect(typeof isEntryPoint()).toBe('boolean');
@@ -167,16 +167,16 @@ describe('driver runtime boundaries (Node22 ESM entry + JSON reporter)', () => {
     expect(passedCountFromReport(JSON.stringify({ foo: 1 }))).toBeUndefined();
   });
 
-  it('runs the driver module under Node22 --experimental-strip-types without a require ReferenceError', async () => {
+  it('runs the driver module under Node24 --experimental-strip-types without a require ReferenceError', async () => {
     // A REAL cross-runtime import probe: strip-types loads the TS module and the
     // ESM entry guard must not throw `require is not defined`. No mount, no env.
     const { execFileSync } = await import('node:child_process');
-    const node22 = process.env.XPOD_NODE22_BIN ?? process.execPath;
+    const node24 = process.env.XPOD_NODE24_BIN ?? process.execPath;
     const script = "import('./scripts/agentfs-native-ci/mounted/platform-admission.ts').then(m=>{if(typeof m.isEntryPoint!=='function')process.exit(3);process.exit(0)}).catch(e=>{process.stderr.write(String(e));process.exit(4)})";
     try {
-      execFileSync(node22, [ '--experimental-strip-types', '-e', script ], { cwd: process.cwd(), stdio: 'pipe' });
+      execFileSync(node24, [ '--experimental-strip-types', '-e', script ], { cwd: process.cwd(), stdio: 'pipe' });
     } catch (error) {
-      throw new Error(`Node22 strip-types import failed (${node22}): ${(error as { stderr?: Buffer }).stderr?.toString() ?? String(error)}`);
+      throw new Error(`Node24 strip-types import failed (${node24}): ${(error as { stderr?: Buffer }).stderr?.toString() ?? String(error)}`);
     }
   });
 

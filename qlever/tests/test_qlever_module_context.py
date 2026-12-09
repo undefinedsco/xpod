@@ -62,7 +62,7 @@ class ModuleContextTests(unittest.TestCase):
                 with self.subTest(dockerfile=dockerfile, source=source):
                     self.assertIn('!' + source, self.rules)
                     self.assertTrue((ROOT / source).is_file())
-            self.assertIn('COPY scripts/lib/independent-admission/normal-sdk-gates.json', recipe)
+            self.assertIn('COPY qlever/normal-sdk-gates.json', recipe)
             self.assertIn('COPY scripts/agentfs-native-ci/supervise.py', recipe)
 
     def test_every_module_sdk_docker_recipe_copy_has_an_exact_context_exception(self):
@@ -87,7 +87,8 @@ class ModuleContextTests(unittest.TestCase):
 
     def test_package_build_driver_and_nonbuiltin_dependency_sources_are_available(self):
         manifest = json.loads((ROOT / 'package.json').read_text())
-        command = manifest['scripts']['build:packages']
+        self.assertIn('bun run build:runtime-packages', manifest['scripts']['build:packages'])
+        command = manifest['scripts']['build:runtime-packages']
         driver = 'scripts/build-afs-from-producer.ts'
         self.assertIn(driver, command); self.assertIn('!' + driver, self.rules)
         self.assertLess(command.index('--filter @undefineds.co/xpod-cli build &&'), command.index(driver))

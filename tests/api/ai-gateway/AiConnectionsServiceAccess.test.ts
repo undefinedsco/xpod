@@ -43,6 +43,7 @@ const EXPECTED_PROVIDER_DOCUMENT_IDS = [
   'custom',
   'custom-openai-compatible',
   'custom-anthropic-compatible',
+  'custom-opencode-go',
 ];
 
 describe('createAiConnectionsServiceAccess', () => {

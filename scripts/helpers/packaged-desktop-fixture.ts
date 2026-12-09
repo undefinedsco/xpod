@@ -45,6 +45,57 @@ const { describeArchive } = createRequire(import.meta.url)('../desktop-permissio
   describeArchive(file: string): Promise<{ size: number; sha256: string; sha512: string }>;
 };
 
+/**
+ * Electron's startup recovery can replace Playwright's navigation to the same
+ * product page. Chromium can report either an explicit interruption or ERR_ABORTED.
+ */
+export async function gotoOrJoinSameNavigation(
+  page: {
+    goto(url: string, options: { timeout: number }): Promise<{ ok(): boolean; url(): string; status(): number } | null>;
+    waitForFunction(predicate: (target: string) => boolean, target: string, options: { timeout: number }):
+      Promise<{ dispose(): Promise<void> }>;
+  },
+  url: string,
+  timeoutMs = 30_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  // waitForURL alone can succeed on Chromium's failed document or a rendered HTTP
+  // error. Inspect the committed document, including its HTTP response status.
+  const joinCommittedDocument = async (remaining: number) => {
+    const documentReady = await page.waitForFunction(target => {
+      const navigation = performance.getEntriesByType('navigation')[0];
+      const status = navigation && 'responseStatus' in navigation ? navigation.responseStatus : undefined;
+      return window.location.href === target && document.readyState === 'complete'
+        && navigation?.name === target && typeof status === 'number' && status >= 200 && status < 300;
+    }, url, { timeout: remaining });
+    await documentReady.dispose();
+  };
+  let response: Awaited<ReturnType<typeof page.goto>>;
+  try {
+    response = await page.goto(url, { timeout: timeoutMs });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!message.includes(`is interrupted by another navigation to "${url}"`)
+      && !/\bnet::ERR_ABORTED\b/u.test(message)) throw error;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw error;
+    await joinCommittedDocument(remaining);
+    return;
+  }
+  if (response?.ok() && response.url() === url) return;
+  // The desktop reloads its product page after a failed load (desktop/src/main.ts), so a
+  // response from before that reload is not the final page. Only the committed target
+  // document with a 2xx status passes; anything else still fails within the deadline.
+  const observed = `status ${response?.status() ?? 'none'} at ${response?.url() ?? 'no response'}`;
+  const remaining = deadline - Date.now();
+  try {
+    if (remaining <= 0) throw new Error('deadline exhausted');
+    await joinCommittedDocument(remaining);
+  } catch (cause) {
+    throw new Error(`Packaged desktop did not load the requested product page successfully (${observed})`, { cause });
+  }
+}
+
 /** Avoid importing the caller's server profile or reusable authentication material. */
 export function createPackagedFixtureEnvironment(options: {
   inherited: NodeJS.ProcessEnv; profile: string; port: number; issuer: string;
@@ -55,7 +106,9 @@ export function createPackagedFixtureEnvironment(options: {
     throw new Error('Invalid packaged fixture authority or port');
   }
   const env: Record<string, string> = {};
-  for (const key of ['PATH', 'HOME', 'USER', 'TMPDIR', 'SHELL', 'LANG', 'TZ', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {
+  // NPM_CONFIG_REGISTRY: where the desktop installs the modules it pins (a release
+  // candidate serves its own API from a loopback registry).
+  for (const key of ['PATH', 'HOME', 'USER', 'TMPDIR', 'SHELL', 'LANG', 'TZ', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'NPM_CONFIG_REGISTRY']) {
     const value = options.inherited[key];
     if (value !== undefined) env[key] = value;
   }
@@ -778,7 +831,7 @@ export async function launchOwnedPackagedDesktop(options: {
     if (!serviceInfo.ok || (await serviceInfo.json() as { edition?: string }).edition !== 'local') {
       throw new Error('Owned packaged runtime does not report the Local edition');
     }
-    await page.goto(new URL('device/services', gateway).href);
+    await gotoOrJoinSameNavigation(page, new URL('device/services', gateway).href);
     emitSubphase(options, 'bridge');
     // Gateway 200 proves the runtime answers, not that the manager has finished
     // its own transition to running. Poll the product's real snapshot inside the

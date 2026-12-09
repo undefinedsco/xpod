@@ -1,11 +1,8 @@
 import type { GatewayEvent } from '../types';
 import { GatewayProtocolError } from '../errors';
 import { AnthropicRuntimeAdapter } from './AnthropicRuntimeAdapter';
-import {
-  OpenAiCompatibleRuntimeAdapter,
-  type ProviderRuntimeAdapter,
-  type ProviderRuntimeExecuteInput,
-} from './ProviderRuntimeAdapter';
+import { PiCompatibleChatRuntimeAdapter } from './PiCompatibleChatRuntimeAdapter';
+import type { ProviderRuntimeAdapter, ProviderRuntimeExecuteInput } from './ProviderRuntimeAdapter';
 import type { ProviderDescriptor } from './ProviderRegistry';
 import type { ProviderHttpTransport } from '../../service/provider-http-transport';
 
@@ -26,7 +23,7 @@ export class CustomRuntimeAdapter implements ProviderRuntimeAdapter {
     allowCredentialBaseUrl?: boolean;
   }) {
     const options = { allowCredentialBaseUrl: input.allowCredentialBaseUrl ?? true };
-    this.openai = new OpenAiCompatibleRuntimeAdapter({
+    this.openai = new PiCompatibleChatRuntimeAdapter({
       transport: input.transport,
       provider: 'custom',
       descriptor: input.descriptor,
@@ -35,7 +32,8 @@ export class CustomRuntimeAdapter implements ProviderRuntimeAdapter {
       allowCredentialBaseUrl: options.allowCredentialBaseUrl,
       supportsImages: input.descriptor.capabilities.imageInput,
       supportsDeveloperMessages: true,
-      allowToolChoiceRequired: true,
+      preserveCompatibleMessageFields: true,
+      reasoningEffortMapper: () => undefined,
     });
     this.anthropic = new AnthropicRuntimeAdapter({
       transport: input.transport,
@@ -63,7 +61,11 @@ export class CustomRuntimeAdapter implements ProviderRuntimeAdapter {
         yield event;
       }
     } catch (error) {
-      if (emitted) throw error;
+      const classification = error instanceof GatewayProtocolError ? error.details?.classification : undefined;
+      if (emitted || classification === 'quota_exhausted' || classification === 'rate_limited' ||
+          classification === 'upstream_unavailable') {
+        throw error;
+      }
       let anthropicEmitted = false;
       try {
         for await (const event of this.anthropic.execute(input)) {

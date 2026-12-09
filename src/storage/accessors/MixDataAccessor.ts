@@ -392,7 +392,7 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
         { code: 'rdf.sparql.update_authority_required' },
       );
     }
-    const prepared = await this.prepareNativeRdfSparqlUpdate(query, baseIri, accessScope, options);
+    const prepared = await this.prepareRdfSparqlUpdate(query, baseIri, accessScope, options);
     const writtenIdentifiers = await this.executePreparedRdfSparqlUpdate(
       prepared,
       baseIri,
@@ -403,7 +403,7 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     }
   }
 
-  private async prepareNativeRdfSparqlUpdate(
+  private async prepareRdfSparqlUpdate(
     query: string,
     baseIri: string,
     accessScope?: RdfAccessScope,
@@ -419,7 +419,7 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     };
     if (typeof accessor.prepareSparqlUpdate !== 'function') {
       throw new UnsupportedSparqlQueryError(
-        'Native QLever prepared-update support is required for Pod SPARQL UPDATE',
+        'Prepared-delta support is required for Pod SPARQL UPDATE',
         {
           code: 'rdf.sparql.update_authority_required',
           capability: 'sparql.update.authority',
@@ -435,7 +435,7 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     const prepared = await accessor.prepareSparqlUpdate(query, baseIri, accessScope, prepareOptions);
     if (!prepared) {
       throw new UnsupportedSparqlQueryError(
-        'Native QLever did not return a prepared update delta',
+        'The Pod update authority did not return a prepared delta',
         {
           code: 'rdf.sparql.update_authority_required',
           capability: 'sparql.update.authority',

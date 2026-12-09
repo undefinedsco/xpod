@@ -1,17 +1,33 @@
 import { useEffect, useState } from 'react';
 import { eligiblePodEmbeddingModels, podCapabilityNames, podModelsForAssignment } from './model-options';
 import { PodBody, type PodBodyProps, type PodModel, type PodModelRow, type PodSection } from '@undefineds.co/pod-settings';
-import { AiConfigProvider, useAiConfig } from '../settings/ai-config/AiConfigContext';
+import { aiConfigModelProbe, aiConfigRouteFacts, AiConfigProvider, confirmedModelRoute, useAiConfig, type AiConfigModelRoute } from '../settings/ai-config/AiConfigContext';
 import { rebuildInFlight, rebuildTargetForCapabilities } from '../settings/ai-config/model-assignment-state';
 import { useBackgroundPodAccess } from '../settings/ai-config/useBackgroundPodAccess';
 import { useXpodSolidRuntime } from '../../solid/useXpodSolidRuntime';
 import { testAiConfigModel, type AiConfigModelAssignment } from '../../api/ai-config';
 import { fetchPodSettingsStatus, type PodStorageStatus } from '../../api/pod-settings';
-import { matchesPlatformModelRole, type PLATFORM_MODEL_ROLES } from '@undefineds.co/ai-connections/client';
+import type { AiGatewayCatalogModel } from '@undefineds.co/ai-connections/client';
+import { platformCatalogModel } from '@undefineds.co/ai-connections/client';
 
 export interface PodPageProps { section: PodSection; onSection(section: PodSection): void; accountUrl?: string }
 export default function PodPage(props: PodPageProps) {
   return <AiConfigProvider><PodPageContent {...props} /></AiConfigProvider>;
+}
+
+/**
+ * The wire id a Gateway default may be probed with.
+ *
+ * The role row is only addressable through its own confirmed route or, when no
+ * other owner publishes the id, its raw id. Never the same-named personal
+ * model's route.
+ */
+function platformDefaultProbe(
+  model: AiGatewayCatalogModel | undefined,
+  routeFacts: ReadonlyArray<AiConfigModelRoute>,
+): string | undefined {
+  if (!model) return undefined;
+  return confirmedModelRoute({ id: model.id, owner: model.provider, routeId: model.routeId }, routeFacts);
 }
 
 function PodPageContent({ section, onSection, accountUrl }: PodPageProps) {
@@ -30,24 +46,28 @@ function PodPageContent({ section, onSection, accountUrl }: PodPageProps) {
   }
   const config = state.config;
   const gatewayStatus: PodModelRow['status'] = state.gatewayCatalog.status === 'available' && state.gatewayCatalog.models.length === 0 ? 'empty' : state.gatewayCatalog.status;
-  const gatewayModel = (role: keyof typeof PLATFORM_MODEL_ROLES) => state.gatewayCatalog.models.find(model => matchesPlatformModelRole(model.id, role));
+  // Identity evidence for probe addressing: a raw id shared by another owner is
+  // not addressable without the route the Gateway published for this owner.
+  const routeFacts = aiConfigRouteFacts(state.models, state.gatewayCatalog.models);
   const option = (model: (typeof state.models)[number]): PodModel => ({ ref: model.ref, label: `${model.displayName ?? model.id} · ${model.owner}`, capabilities: model.capabilities, source: 'own' });
   const assignment = (id: AiConfigModelAssignment, label: string, group: string, defaultLabel: string): PodModelRow => {
     const models = podModelsForAssignment(state.models, id);
     const selected = models.find(model => model.ref === config?.models[id]);
-    return { id, label, group, defaultLabel, value: config?.models[id], models: models.map(option), supported: true, status: config?.models[id] && !selected ? 'unavailable' : undefined, testable: Boolean(selected && podCapabilityNames(selected.capabilities).some(value => ['chat', 'embedding'].includes(value))) };
+    return { id, label, group, defaultLabel, value: config?.models[id], models: models.map(option), supported: true, status: config?.models[id] && !selected ? 'unavailable' : undefined, testable: Boolean(selected && aiConfigModelProbe(selected, routeFacts) && podCapabilityNames(selected.capabilities).some(value => ['chat', 'embedding'].includes(value))) };
   };
-  const smartDefault = gatewayModel('smart');
-  const fastDefault = gatewayModel('fast');
+  const smartDefault = platformCatalogModel(state.gatewayCatalog.models, 'smart');
+  const fastDefault = platformCatalogModel(state.gatewayCatalog.models, 'fast');
+  const smartProbe = platformDefaultProbe(smartDefault, routeFacts);
+  const fastProbe = platformDefaultProbe(fastDefault, routeFacts);
   const smart = assignment('chatModel', '智能', '对话', smartDefault?.displayName ?? 'Xpod 提供');
   if (!smart.value) {
     smart.status = gatewayStatus;
-    smart.testable = state.gatewayCatalog.status === 'available' && Boolean(smartDefault);
-    smart.testValue = smartDefault?.id;
+    smart.testable = state.gatewayCatalog.status === 'available' && Boolean(smartProbe);
+    smart.testValue = smartProbe;
   }
   const modelRows: PodModelRow[] = [
     smart,
-    { id: 'fast', label: '快速', group: '对话', defaultLabel: fastDefault?.displayName ?? 'Xpod 提供', supported: true, status: gatewayStatus, testable: state.gatewayCatalog.status === 'available' && Boolean(fastDefault), testValue: fastDefault?.id },
+    { id: 'fast', label: '快速', group: '对话', defaultLabel: fastDefault?.displayName ?? 'Xpod 提供', supported: true, status: gatewayStatus, testable: state.gatewayCatalog.status === 'available' && Boolean(fastProbe), testValue: fastProbe },
     assignment('ocrModel', '视觉辅助', '对话', '不使用'),
     assignment('readerModel', '文档理解', '文档理解', 'PaddleOCR · 百度（Xpod 提供）'),
     { id: 'embeddingModel', label: '语义检索', group: '向量', defaultLabel: '' },
@@ -86,7 +106,25 @@ function PodPageContent({ section, onSection, accountUrl }: PodPageProps) {
       { label: '计算时长', value: usage ? `${usage.computeSeconds.toLocaleString()} 秒` : '—' },
     ]}
     onModel={async (id, value) => { if (id === 'chatModel' || id === 'ocrModel' || id === 'readerModel') await state.save({ models: { [id]: value || null } }); }}
-    onTest={async (_id, ref) => { const model = state.models.find(item => item.ref === ref); const gateway = state.gatewayCatalog.models.find(item => item.id === ref); if (!model && !gateway) throw new Error('Model unavailable'); await testAiConfigModel(runtime.fetch, model ? { ...model, capabilities: podCapabilityNames(model.capabilities) } : { id: gateway!.id, capabilities: ['chat'] }); }}
+    onTest={async (id, ref) => {
+      if (id === 'fast') {
+        if (!fastProbe) throw new Error('Model unavailable');
+        await testAiConfigModel(runtime.fetch, { id: fastProbe, capabilities: ['chat'] });
+        return;
+      }
+      const model = state.models.find(item => item.ref === ref);
+      if (model) {
+        const probe = aiConfigModelProbe({ ...model, capabilities: podCapabilityNames(model.capabilities) }, routeFacts);
+        if (!probe) throw new Error('Model unavailable');
+        await testAiConfigModel(runtime.fetch, probe);
+        return;
+      }
+      if (id === 'chatModel' && smartProbe) {
+        await testAiConfigModel(runtime.fetch, { id: smartProbe, capabilities: ['chat'] });
+        return;
+      }
+      throw new Error('Model unavailable');
+    }}
     onToggle={toggle} onEmbedding={async value => { if (!target || rebuildInFlight(state.lifecycle, state.rebuilding)) throw new Error('Rebuild unavailable'); if (value === config?.models.embeddingModel) await state.rebuild(target); else await state.saveAndRebuild({ models: { embeddingModel: value } }, target); }}
   />;
 }

@@ -1,11 +1,12 @@
 import { buildWithBun } from './bun-build-api';
 import { createHash } from 'node:crypto';
+import { SourceMap } from 'node:module';
 import { lstatSync, readFileSync, realpathSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
 import { resolvePhysicalRuntimeImport, type PhysicalRuntimeImport } from '../../../scripts/lib/physical-module-stage';
 import { nodeBuiltinAuthority, verifyNodeBuiltinAuthority, type NodeBuiltinAuthority } from './node-builtins';
-import { observableStoreAdapterVersion, observableStoreSource, observableStoreBundlePlugin, apiRuntimeArtifacts, esmRuntimeEntry, packageRootAdapterVersion, workerAdapterVersion, packageRootBundlePlugin, piWorkerBundlePlugin } from './bundle-runtime';
+import { observableStoreAdapterVersion, observableStoreSource, observableStoreBundlePlugin, apiRuntimeArtifacts, esmRuntimeEntry, packageRootAdapterVersion, workerAdapterVersion, packageRootBundlePlugin, piWorkerBundlePlugin, capabilityLibraryBundlePlugin, capabilityLibraryAdapterVersion, capabilityLibrarySource, moduleLibrarySource } from './bundle-runtime';
 
 export interface BundleFile { path: string; sha256: string; bytes: number }
 export interface AdapterReceipt { source: string; sourceSHA256: string; adapterVersion: string }
@@ -15,6 +16,7 @@ export interface ApiBundleProduct {
   entry: BundleFile;
   metadata: BundleFile;
   rawMetadata: BundleFile;
+  dynamicLoadMap?: BundleFile;
   buildCwdRelativeToRepo: string;
   metadataNormalizationVersion: 'api-metafile-repo-v1';
   inputs: BundleFile[];
@@ -55,6 +57,7 @@ export const apiRuntimeImportDeclarations: ReadonlyArray<{ specifier: string; fr
   { specifier: '@comunica/actor-query-result-serialize-stats', externalize: true },
   { specifier: 'awilix', externalize: true },
   { specifier: '@ai-sdk/provider-utils', externalize: true },
+  { specifier: '@earendil-works/pi-ai', externalize: true },
 ];
 
 export function runtimeImportBindings(repoRoot: string, metadata: ApiMetafile, externals: string[]): PhysicalRuntimeImport[] {
@@ -71,7 +74,7 @@ export function runtimeImportBindings(repoRoot: string, metadata: ApiMetafile, e
     return observed.map(file => resolvePhysicalRuntimeImport(repoRoot, file, item.specifier).binding);
   });
 }
-function apiModuleLoads(emitted: string): { externals: string[]; dynamic: string[] } {
+function apiModuleLoads(emitted: string) {
   const syntax = ts.createSourceFile('runtime.mjs', emitted, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   const creators = new Set(['createRequire']), loaders = new Set(['require']);
   const declarations: ts.VariableDeclaration[] = [];
@@ -105,7 +108,7 @@ function apiModuleLoads(emitted: string): { externals: string[]; dynamic: string
       if ((loader(value) || ts.isCallExpression(value) && creator(value.expression)) && !loaders.has(node.name.text)) { loaders.add(node.name.text); changed = true; }
     }
   }
-  const externals = new Set<string>(), dynamic = new Set<string>();
+  const externals = new Set<string>(), dynamic: ts.CallExpression[] = [];
   const visit = (node: ts.Node) => {
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
       const typeOnly = ts.isImportDeclaration(node) ? node.importClause?.isTypeOnly || (!node.importClause?.name && node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings) && node.importClause.namedBindings.elements.length > 0 && node.importClause.namedBindings.elements.every(item => item.isTypeOnly)) : node.isTypeOnly;
@@ -114,12 +117,12 @@ function apiModuleLoads(emitted: string): { externals: string[]; dynamic: string
     if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || loader(node.expression)
       || ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'resolve' && loader(node.expression.expression))) {
       if (node.arguments.length === 1 && ts.isStringLiteralLike(node.arguments[0])) externals.add(node.arguments[0].text);
-      else dynamic.add(node.getText(syntax));
+      else dynamic.push(node);
     }
     ts.forEachChild(node, visit);
   };
   visit(syntax);
-  return { externals: [...externals].sort(), dynamic: [...dynamic].sort() };
+  return { externals: [...externals].sort(), dynamic, syntax };
 }
 
 export function apiBundleExternals(metadata: ApiMetafile, emitted: string): string[] {
@@ -128,7 +131,74 @@ export function apiBundleExternals(metadata: ApiMetafile, emitted: string): stri
     .flatMap(node => (node.imports ?? []).filter(edge => edge.external).map(edge => edge.path))])].sort();
 }
 export function unqualifiedApiDynamicLoads(emitted: string): string[] {
-  return apiModuleLoads(emitted).dynamic;
+  const loads = apiModuleLoads(emitted);
+  return dynamicLoadTexts(loads.dynamic, loads.syntax);
+}
+
+function dynamicLoadTexts(calls: ts.CallExpression[], source: ts.SourceFile): string[] {
+  return [...new Set(calls.map(call => call.getText(source)))].sort();
+}
+
+const maxDynamicLoadMapBytes = 16 * 1024 * 1024;
+
+function isModuleEntryLoad(call: ts.CallExpression, source: ts.SourceFile): boolean {
+  if (call.arguments.length !== 1 || !ts.isCallExpression(call.expression) || call.expression.arguments.length !== 1) return false;
+  const entry = call.arguments[0];
+  return ts.isPropertyAccessExpression(entry) && entry.name.text === 'entry'
+    && entry.getText(source) === call.expression.arguments[0].getText(source);
+}
+
+/** Only the canonical loader inside a verified ModuleStore lease may load a selected library. */
+function admittedLibraryLoadOrigin(repoRoot: string) {
+  const source = ts.createSourceFile(moduleLibrarySource, readFileSync(path.join(repoRoot, moduleLibrarySource), 'utf8'),
+    ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const candidates: ts.CallExpression[] = [];
+  function visit(node: ts.Node) {
+    if (ts.isCallExpression(node) && isModuleEntryLoad(node, source) &&
+      node.getText(source) === 'createRequire(module.entry)(module.entry)') {
+      let owner: ts.Node = node.parent;
+      while (owner !== source && !ts.isArrowFunction(owner)) owner = owner.parent;
+      if (ts.isArrowFunction(owner) && ts.isCallExpression(owner.parent) &&
+        ts.isPropertyAccessExpression(owner.parent.expression) && owner.parent.expression.name.text === 'withAdmittedModules' &&
+        owner.parent.arguments[1] === owner) candidates.push(node);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  if (candidates.length !== 1) throw new Error('API admitted library loader contract changed');
+  const call = candidates[0];
+  return { source, start: call.getStart(source), end: call.end };
+}
+
+function remainingDynamicLoads(repoRoot: string, buildRoot: string, product: ApiBundleProduct,
+  loads: ReturnType<typeof apiModuleLoads>, inputs: Map<string, BundleFile>,
+): string[] {
+  const mapFile = product.dynamicLoadMap;
+  if (!mapFile) return dynamicLoadTexts(loads.dynamic, loads.syntax);
+  if (product.role !== 'main' || mapFile.path !== 'main.dynamic-loads.map' || mapFile.bytes > maxDynamicLoadMapBytes ||
+    !inputs.has(moduleLibrarySource) || !inputs.has(capabilityLibrarySource) ||
+    !product.adapters.some(adapter => adapter.source === capabilityLibrarySource && adapter.adapterVersion === capabilityLibraryAdapterVersion)) {
+    throw new Error('Unbound API dynamic loader source map');
+  }
+  const map = JSON.parse(readFileSync(path.join(buildRoot, mapFile.path), 'utf8'));
+  if (map.version !== 3 || map.sourcesContent !== undefined || map.sourceRoot !== undefined) {
+    throw new Error('Invalid API dynamic loader source map');
+  }
+  const mappings = new SourceMap(map);
+  const origin = admittedLibraryLoadOrigin(repoRoot);
+  const buildCwd = path.resolve(repoRoot, product.buildCwdRelativeToRepo);
+  const expected = path.join(repoRoot, moduleLibrarySource);
+  function mapsIntoOrigin(position: number): boolean {
+    const { line, character } = loads.syntax.getLineAndCharacterOfPosition(position);
+    const entry = mappings.findEntry(line, character);
+    if (!('originalSource' in entry) || path.resolve(buildCwd, entry.originalSource) !== expected) return false;
+    const actual = origin.source.getPositionOfLineAndCharacter(entry.originalLine, entry.originalColumn);
+    return actual >= origin.start && actual < origin.end;
+  }
+  const qualified = loads.dynamic.filter(call => isModuleEntryLoad(call, loads.syntax) &&
+    mapsIntoOrigin(call.getStart(loads.syntax)) && mapsIntoOrigin(call.end - 1));
+  if (qualified.length !== 1) throw new Error('API admitted library loader source map must bind exactly one call');
+  return dynamicLoadTexts(loads.dynamic.filter(call => !qualified.includes(call)), loads.syntax);
 }
 
 export async function buildApiBundleProducts(repoRoot: string, out: string, declaredRuntimePackages: string[]): Promise<ApiBundleReceipt> {
@@ -138,23 +208,36 @@ export async function buildApiBundleProducts(repoRoot: string, out: string, decl
   for (const role of Object.keys(apiRuntimeArtifacts) as Array<keyof typeof apiRuntimeArtifacts>) {
     const artifact = apiRuntimeArtifacts[role];
     const adapters: AdapterReceipt[] = [];
-    const config = { entrypoints: [path.join(repoRoot, artifact.source)], target: 'node' as const, format: 'esm' as const,
+    const config = { sourcemap: role === 'main' ? 'external' as const : undefined, define: { __XPOD_PACKAGED_CAPABILITIES__: 'true' }, entrypoints: [path.join(repoRoot, artifact.source)], target: 'node' as const, format: 'esm' as const,
       external: apiRuntimeImportDeclarations.filter(item => item.externalize).map(item => item.specifier),
-      metafile: true, plugins: [observableStoreBundlePlugin(repoRoot, row => adapters.push(row)), packageRootBundlePlugin(repoRoot, row => adapters.push(row)), piWorkerBundlePlugin(repoRoot, row => adapters.push(row))] };
+      metafile: true, plugins: [observableStoreBundlePlugin(repoRoot, row => adapters.push(row)), packageRootBundlePlugin(repoRoot, row => adapters.push(row)), piWorkerBundlePlugin(repoRoot, row => adapters.push(row)),
+        capabilityLibraryBundlePlugin(repoRoot, row => adapters.push(row))] };
     const buildCwd = process.cwd();
     const result = await buildWithBun(config);
     if (!result.success) throw new AggregateError(result.logs, 'API ' + role + ' bundle failed');
     const rawMetadata = (result as typeof result & { metafile: ApiMetafile }).metafile;
-    if (!rawMetadata?.inputs || !Object.keys(rawMetadata.inputs).length || result.outputs.length !== 1) throw new Error('API physical bundle metadata/output missing');
+    const emitted = result.outputs.find(output => !output.path.endsWith('.map'));
+    const sourceMap = result.outputs.find(output => output.path.endsWith('.map'));
+    if (!rawMetadata?.inputs || !Object.keys(rawMetadata.inputs).length || !emitted ||
+      result.outputs.length !== (role === 'main' ? 2 : 1) || (role === 'main' && !sourceMap)) {
+      throw new Error('API physical bundle metadata/output missing');
+    }
     const metadata = normalizeApiMetafile(repoRoot, buildCwd, rawMetadata);
     const implementation = path.basename(artifact.implementation), entry = path.basename(artifact.entry), metadataPath = role + '.inputs.json', rawMetadataPath = role + '.raw.inputs.json';
-    writeFileSync(path.join(out, implementation), Buffer.from(await result.outputs[0].arrayBuffer()));
+    let dynamicLoadMap: BundleFile | undefined;
+    if (sourceMap && metadata.inputs[moduleLibrarySource]) {
+      const mapPath = 'main.dynamic-loads.map';
+      const { sourcesContent: _sourcesContent, ...map } = JSON.parse(await sourceMap.text());
+      writeFileSync(path.join(out, mapPath), JSON.stringify(map));
+      dynamicLoadMap = bundleFile(out, mapPath);
+    }
+    writeFileSync(path.join(out, implementation), Buffer.from(await emitted.arrayBuffer()));
     writeFileSync(path.join(out, entry), esmRuntimeEntry(artifact.implementation, artifact.entry));
     writeFileSync(path.join(out, metadataPath), JSON.stringify(metadata, null, 2) + '\n');
     writeFileSync(path.join(out, rawMetadataPath), JSON.stringify(rawMetadata, null, 2) + '\n');
     const externals = apiBundleExternals(metadata, readFileSync(path.join(out, implementation), 'utf8'));
     products.push({ role, implementation: bundleFile(out, implementation), entry: bundleFile(out, entry), metadata: bundleFile(out, metadataPath), rawMetadata: bundleFile(out, rawMetadataPath),
-      buildCwdRelativeToRepo: path.relative(repoRoot, buildCwd), metadataNormalizationVersion: 'api-metafile-repo-v1',
+      ...(dynamicLoadMap && { dynamicLoadMap }), buildCwdRelativeToRepo: path.relative(repoRoot, buildCwd), metadataNormalizationVersion: 'api-metafile-repo-v1',
       inputs: Object.keys(metadata.inputs).sort().map(file => bundleFile(repoRoot, file)), adapters, externals, runtimeImports: runtimeImportBindings(repoRoot, metadata, externals),
       dynamicLoads: unqualifiedApiDynamicLoads(readFileSync(path.join(out, implementation), 'utf8')) });
     Object.assign(combinedInputs, metadata.inputs);
@@ -224,10 +307,13 @@ export function verifyApiBundleProducts(repoRoot: string, buildRoot: string, rec
     const inputs = new Map(product.inputs.map(row => [row.path, row]));
     if (!metadata.inputs || inputs.size !== product.inputs.length || JSON.stringify(Object.keys(metadata.inputs).sort()) !== JSON.stringify([...inputs.keys()].sort()) || !inputs.has(artifact.source)) throw new Error('API metadata/source inventory mismatch');
     for (const row of product.inputs) verify(repoRoot, row);
-    const externals = apiBundleExternals(metadata, readFileSync(path.join(buildRoot, product.implementation.path), 'utf8'));
-    const unknownLoads = unqualifiedApiDynamicLoads(readFileSync(path.join(buildRoot, product.implementation.path), 'utf8'));
+    const emitted = readFileSync(path.join(buildRoot, product.implementation.path), 'utf8');
+    const externals = apiBundleExternals(metadata, emitted);
+    const loads = apiModuleLoads(emitted);
+    if (product.dynamicLoadMap) verify(buildRoot, product.dynamicLoadMap);
+    const unknownLoads = remainingDynamicLoads(repoRoot, buildRoot, product, loads, inputs);
     if (options.requireClosedDynamicLoads && unknownLoads.length) throw new Error('Unqualified API dynamic module loads: ' + unknownLoads.join(', '));
-    if (JSON.stringify(product.dynamicLoads) !== JSON.stringify(unknownLoads)) throw new Error('API dynamic load inventory drift');
+    if (JSON.stringify(product.dynamicLoads) !== JSON.stringify(dynamicLoadTexts(loads.dynamic, loads.syntax))) throw new Error('API dynamic load inventory drift');
     if (JSON.stringify(externals) !== JSON.stringify([...new Set(product.externals)].sort())) throw new Error('API metadata/external inventory mismatch');
     if (JSON.stringify(product.runtimeImports) !== JSON.stringify(runtimeImportBindings(repoRoot, metadata, externals))) throw new Error('API runtime external owner binding drift');
     for (const external of externals) {
@@ -240,6 +326,7 @@ export function verifyApiBundleProducts(repoRoot: string, buildRoot: string, rec
       const source = inputs.get(adapter.source);
       const expectedVersion = adapter.source === 'src/runtime/package-root.ts' ? packageRootAdapterVersion
         : adapter.source === observableStoreSource ? observableStoreAdapterVersion
+        : adapter.source === capabilityLibrarySource ? capabilityLibraryAdapterVersion
         : ['src/api/runs/PiAgentRuntimeDriver.ts', apiRuntimeArtifacts.worker.source].includes(adapter.source) ? workerAdapterVersion : undefined;
       if (!source || source.sha256 !== adapter.sourceSHA256 || !expectedVersion || adapter.adapterVersion !== expectedVersion || localAdapters.has(adapter.source)) throw new Error('API adapter source binding mismatch');
       localAdapters.add(adapter.source);
@@ -248,7 +335,8 @@ export function verifyApiBundleProducts(repoRoot: string, buildRoot: string, rec
       if (previous && previous !== identity) throw new Error('API source has conflicting adapter variants');
       adapterIdentities.set(adapter.source, identity);
     }
-    for (const source of [...(inputs.has(observableStoreSource) ? [observableStoreSource] : []), 'src/runtime/package-root.ts', 'src/api/runs/PiAgentRuntimeDriver.ts', ...(product.role === 'worker' ? [artifact.source] : [])]) {
+    for (const source of [...(inputs.has(observableStoreSource) ? [observableStoreSource] : []),
+      ...(inputs.has(capabilityLibrarySource) ? [capabilityLibrarySource] : []), 'src/runtime/package-root.ts', 'src/api/runs/PiAgentRuntimeDriver.ts', ...(product.role === 'worker' ? [artifact.source] : [])]) {
       if (!localAdapters.has(source)) throw new Error('Required API build adapter missing: ' + source);
     }
   }

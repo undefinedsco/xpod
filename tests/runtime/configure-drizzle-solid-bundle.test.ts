@@ -36,7 +36,7 @@ describe('drizzle-solid SPARQL runtime bundle', () => {
       bundle: true,
       platform: 'node',
       format: 'cjs',
-      target: 'node22',
+      target: 'node24',
       logLevel: 'silent',
     });
 

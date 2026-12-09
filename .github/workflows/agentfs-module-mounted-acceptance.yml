@@ -65,7 +65,7 @@ jobs:
           bun-version: 1.4.2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.21.1
+          node-version: 24.23.0
       # Different runner from the fast `contract` job: this job keeps its own
       # exact Python 3.12 toolchain (hashlib.file_digest) rather than relying on
       # whatever the hosted image defaults to. Only the cidfile REGRESSION moved.
@@ -115,7 +115,7 @@ jobs:
           cp "$(command -v node)" "$root/tools/node/node"
           cp "$(command -v bun)" "$root/tools/bun/bun"
           chmod 700 "$root/tools/node/node" "$root/tools/bun/bun"
-          test "$("$root/tools/node/node" --version)" = v22.21.1
+          test "$("$root/tools/node/node" --version)" = v24.23.0
           test "$("$root/tools/bun/bun" --version)" = 1.4.2
       - name: Produce controlled normal AFS source and product originals
         env:
@@ -226,9 +226,9 @@ jobs:
           cat > "$context/Dockerfile" <<'DOCKERFILE'
           FROM rust@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
           RUN apt-get update && apt-get install -y --no-install-recommends fuse3 ca-certificates ripgrep procps git python3 && rm -rf /var/lib/apt/lists/*
-          COPY node /opt/node22/bin/node
+          COPY node /opt/node24/bin/node
           COPY bun /opt/bun/bin/bun
-          RUN chmod 755 /opt/node22/bin/node /opt/bun/bin/bun && test "$(/opt/node22/bin/node --version)" = v22.21.1 && test "$(/opt/bun/bin/bun --version)" = 1.4.2
+          RUN chmod 755 /opt/node24/bin/node /opt/bun/bin/bun && test "$(/opt/node24/bin/node --version)" = v24.23.0 && test "$(/opt/bun/bin/bun --version)" = 1.4.2
           DOCKERFILE
           tag="xpod-module-mount:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "XPOD_MOUNT_IMAGE=$tag" >> "$GITHUB_ENV"
@@ -249,7 +249,7 @@ jobs:
           if [[ "$TARGET" == linux-* ]]; then
             consumer=/module-product; workspace=/workspace; ev=/evidence
             home="/workspace/.test-data/module-home-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$ENTRY_RUNTIME"
-            node=/opt/node22/bin/node; bun=/opt/bun/bin/bun
+            node=/opt/node24/bin/node; bun=/opt/bun/bin/bun
           else
             consumer="$product"; workspace="$GITHUB_WORKSPACE"; ev="$evidence"
             home="$MODULE_RUN_ROOT/home-$ENTRY_RUNTIME"

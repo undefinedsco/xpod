@@ -2,20 +2,19 @@
  *
  * Extracted from the portable-original test so the same REAL originals (three
  * tgz members, the closed producer/command/CLI source records, the generated
- * supply index, the real ZIP and same-run custody metadata) can be reused by
- * later chain tests without copying the setup.
+ * supply index and the consumer request) can be reused by later chain tests
+ * without copying the setup.
  *
- * Every producer-side coordinate (runAttempt, source, head, runId, artifact
- * name/id/digest, job closure, index and CLI context) is derived from the same
- * options, so a fixture is internally consistent by construction. The consumer
- * coordinate is NOT part of the producer originals: it exists only on the
- * request top level, and only when the caller asks for a split record.
+ * Every producer-side coordinate (runAttempt, source, head, runId, index and CLI
+ * context) is derived from the same options, so a fixture is internally
+ * consistent by construction. The consumer attempt is NOT part of the producer
+ * originals: it exists only on the request top level.
  */
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { execFileSync, spawnSync } = require('node:child_process');
+const { execFileSync } = require('node:child_process');
 const normal = require('../../../scripts/lib/legacy-afs-supply.cjs');
 const helper = require('../../../scripts/lib/root-registry-supply.cjs');
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -153,7 +152,7 @@ function buildNormalSupplyFixture(root, options = {}) {
     { ...closed(root, originals, 'producer', 'normal-afs'), command: 'bun', cwd: '/posix/source',
       args: ['/posix/source/packages/xpod-afs/scripts/build-client-publication.ts', '--cli-package', '/posix/cli', '--client-package', '/posix/client', '--output', '/posix/native/afs'] }];
   const nodeRuntime = { ...closed(root, originals, 'producer', 'normal-node'), command: 'node', cwd: '/posix/source', args: ['-e', normal.NODE_PROBE] };
-  write(path.join(originals, 'producer', nodeRuntime.raw[0].path), { execPath: '/posix/node', node: '22.21.1', bun: null });
+  write(path.join(originals, 'producer', nodeRuntime.raw[0].path), { execPath: '/posix/node', node: '24.23.0', bun: null });
   nodeRuntime.raw[0] = { ...helper.reference(path.join(originals, 'producer', nodeRuntime.raw[0].path)), path: nodeRuntime.raw[0].path };
 
   const index = { kind: 'legacy-root-original-afs-supply', nodeRuntime, nativeSourceRoot: '/posix/source',
@@ -168,45 +167,16 @@ function buildNormalSupplyFixture(root, options = {}) {
   const verified = normal.verify(originals, context.input, root);
   if (verified.artifacts.length !== 3) throw new Error('fixture must expose exactly three normal artifacts');
 
-  const custody = path.join(root, 'custody');
-  fs.mkdirSync(custody);
-  const archive = path.join(custody, 'artifact.zip');
-  const zipped = spawnSync('python3', ['-c', "import pathlib,sys,zipfile\nwith zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as z:\n for p in pathlib.Path(sys.argv[1]).rglob('*'):\n  if p.is_file(): z.write(p,p.relative_to(sys.argv[1]).as_posix())", originals, archive], { encoding: 'utf8' });
-  if (zipped.status !== 0) throw new Error('fixture ZIP failed: ' + zipped.stderr);
-  const archiveRef = helper.reference(archive, 16 * 1024 ** 2);
-  const f = contextFixture(options);
-  f.input.artifactSha256 = archiveRef.sha256;
-  f.metadata.artifact.digest = 'sha256:' + archiveRef.sha256;
-  f.metadata.artifact.size_in_bytes = archiveRef.bytes;
-  const inspected = spawnSync('python3', [path.resolve('scripts/lib/inspect-product-artifact.py'), archive, archiveRef.sha256,
-    String(16 * 1024 ** 2), String(40 * 1024 ** 2), '4096'], { encoding: 'utf8' });
-  if (inspected.status !== 0) throw new Error('fixture inventory failed: ' + inspected.stderr);
-  const originalsBinding = {};
-  for (const name of ['run', 'workflow', 'artifact']) {
-    const member = 'metadata/' + name + '.original.json';
-    write(path.join(custody, member), f.metadata[name]);
-    originalsBinding[name] = { ...helper.reference(path.join(custody, member)), path: member };
-  }
-  write(path.join(custody, 'metadata.json'), f.metadata);
-  write(path.join(custody, 'metadata/jobs.original.json'), f.jobs);
-  const custodyReceipt = { kind: 'legacy-root-same-run-acquisition', status: 'blocked', ...f.input,
-    expectedSourceSha: sourceSha, archive: { ...archiveRef, path: 'artifact.zip' },
-    inventory: JSON.parse(inspected.stdout),
-    metadata: { originals: originalsBinding, projection: { ...helper.reference(path.join(custody, 'metadata.json')), path: 'metadata.json' } },
-    producerJob: { ...helper.reference(path.join(custody, 'metadata/jobs.original.json')), path: 'metadata/jobs.original.json' } };
-  write(path.join(custody, 'receipt.json'), custodyReceipt);
-  const request = { input: f.input, custodyReceipt: helper.reference(path.join(custody, 'receipt.json')), index: helper.reference(indexFile) };
-  if (options.consumerAttempt !== undefined) {
-    // Explicit split record: producer coordinates stay untouched in the originals.
-    request.producerAttempt = runAttempt;
-    request.consumerAttempt = options.consumerAttempt;
-  }
+  // The consumer's view: the lane downloaded `originals` and binds it by the
+  // producer's index digest (scripts/legacy-root-afs-supply.ts).
+  const input = { sourceSha, runHeadSha: context.input.runHeadSha, runId: context.input.runId, runAttempt,
+    indexSha256: helper.reference(indexFile).sha256 };
+  const request = { kind: 'legacy-root-same-run-supply', input, producerAttempt: runAttempt,
+    consumerAttempt: options.consumerAttempt ?? runAttempt, index: helper.reference(indexFile) };
   write(path.join(root, 'request.original.json'), request);
 
   return { root, context: context.input, producerContext: { sourceSha, runId: String(context.input.runId), runAttempt },
-    index, indexFile, metadata: f.metadata, jobs: f.jobs, input: f.input,
-    originals, custody, archive, archiveBytes: archiveRef.bytes, archiveRef,
-    request, requestFile: path.join(root, 'request.original.json'),
+    index, indexFile, input, originals, request, requestFile: path.join(root, 'request.original.json'),
     artifacts: verified.artifacts };
 }
 
