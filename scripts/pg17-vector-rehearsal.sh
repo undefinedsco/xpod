@@ -38,6 +38,7 @@ pull=$(k get pod xpod-rdf-postgres-0 -o json |
 cat > "$work/rehearse" <<'REHEARSE'
 set -eu
 umask 077
+printf 'XPOD_PGVECTOR_PHASE volume-guard\n'
 test -s /restore/logical/SHA256SUMS
 test "$(pg_controldata /restore/pgdata | awk -F ': *' '/^Database system identifier:/ { print $2 }')" = 7679818853780336665
 test "$(cat /restore/pgdata/PG_VERSION)" = 17
@@ -45,10 +46,30 @@ test ! -e /restore/pgdata/standby.signal
 test ! -e /restore/pgdata/recovery.signal
 mkdir -m 700 /tmp/xpod-vector
 export PGHOST=/tmp/xpod-vector PGPORT=15433
+printf 'XPOD_PGVECTOR_PHASE boot\n'
 trap 'pg_ctl -D /restore/pgdata -m fast -w stop >/tmp/xpod-vector/stop.log 2>&1 || true' EXIT
-pg_ctl -D /restore/pgdata -l /tmp/xpod-vector/postgres.log -w -t 180 start   -o "-c data_directory=/restore/pgdata -c listen_addresses= -c unix_socket_directories=/tmp/xpod-vector -c port=15433 -c archive_mode=off -c ssl=off -c default_transaction_read_only=on"
+if ! pg_ctl -D /restore/pgdata -l /tmp/xpod-vector/postgres.log -w -t 180 start   -o "-c data_directory=/restore/pgdata -c listen_addresses= -c unix_socket_directories=/tmp/xpod-vector -c port=15433 -c archive_mode=off -c ssl=off -c default_transaction_read_only=on"; then
+  if grep -qi 'lock file.*already exists' /tmp/xpod-vector/postgres.log; then
+    printf 'XPOD_PGVECTOR_FAILURE boot-existing-lock\n'
+  else
+    printf 'XPOD_PGVECTOR_FAILURE boot-postgres\n'
+  fi
+  exit 1
+fi
 for db in xpod_co xpod_cn; do
-  result=$(psql -X -w -qAt -v ON_ERROR_STOP=1 -d "$db" <<'SQL'
+  printf 'XPOD_PGVECTOR_PHASE check-%s\n' "$db"
+  installed=$(psql -X -w -qAt -v ON_ERROR_STOP=1 -d "$db" -c "SELECT extversion FROM pg_extension WHERE extname='vector'")
+  case "$installed" in
+    0.8.6) ;;
+    *) printf 'XPOD_PGVECTOR_FAILURE unexpected-installed-version\n'; exit 1;;
+  esac
+  path_exists=$(psql -X -w -qAt -v ON_ERROR_STOP=1 -d "$db" -c "SELECT EXISTS (
+    SELECT 1 FROM pg_extension_update_paths('vector') WHERE source='0.8.6' AND target='0.8.7' AND path IS NOT NULL)")
+  if [ "$path_exists" != t ]; then
+    printf 'XPOD_PGVECTOR_FAILURE no-update-path\n'
+    exit 1
+  fi
+  if ! result=$(psql -X -w -qAt -v ON_ERROR_STOP=1 -d "$db" 2>/tmp/xpod-vector/sql.err <<'SQL'
 BEGIN READ WRITE;
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '30s';
@@ -60,8 +81,20 @@ FROM pg_extension WHERE extname='vector';
 ROLLBACK;
 SELECT extversion = '0.8.6' FROM pg_extension WHERE extname='vector';
 SQL
-)
-  test "$result" = "$(printf 't\nt')"
+ ); then
+    if grep -qi 'permission denied' /tmp/xpod-vector/sql.err; then
+      printf 'XPOD_PGVECTOR_FAILURE update-permission\n'
+    elif grep -qi 'does not exist' /tmp/xpod-vector/sql.err; then
+      printf 'XPOD_PGVECTOR_FAILURE object-missing\n'
+    else
+      printf 'XPOD_PGVECTOR_FAILURE update-or-query\n'
+    fi
+    exit 1
+  fi
+  if [ "$result" != "$(printf 't\nt')" ]; then
+    printf 'XPOD_PGVECTOR_FAILURE result-mismatch\n'
+    exit 1
+  fi
   printf 'XPOD_PGVECTOR_REHEARSAL %s target=0.8.7 vector=true abi=1 rollback=0.8.6\n' "$db"
 done
 REHEARSE
@@ -82,7 +115,8 @@ for ((i=0; i<50; i++)); do
   phase=$(k get pod "$name" -o jsonpath='{.status.phase}') || exit 1
   case "$phase" in
     Succeeded) k logs "$name" -c rehearse | awk '/^XPOD_PGVECTOR_REHEARSAL / { print; n++ } END { exit n!=2 }'; exit ;;
-    Failed) k get pod "$name" -o json | jq -c '[.status.containerStatuses[]? | {exit:.state.terminated.exitCode,reason:.state.terminated.reason}]'; exit 1 ;;
+    Failed) k logs "$name" -c rehearse | awk '/^XPOD_PGVECTOR_(PHASE|FAILURE) [a-z0-9_-]+$/ {print}'
+      k get pod "$name" -o json | jq -c '[.status.containerStatuses[]? | {exit:.state.terminated.exitCode,reason:.state.terminated.reason}]'; exit 1 ;;
   esac
   sleep 8
 done
