@@ -24,6 +24,23 @@ if [[ -s "$work/pg" ]]; then
     kubectl -n "$ns" exec xpod-rdf-postgres-0 -c "$pg_container" -- sh -c 'case "$PGDATA" in /var/lib/postgresql/data*) df -Pk -- "$PGDATA";; esac' | awk 'NR==2 && $4 ~ /^[0-9]+$/ {print "{\"pgAvailableKiB\":" $4 "}"}'
   fi
 fi
+kubectl -n "$ns" get configmap $(jq -r '[.spec.template.spec.volumes[]? | .configMap.name // empty] | unique | .[]' "$work/deployment") -o json | jq -c '
+  [(.items // [.])[] | {name:.metadata.name, settings:[
+    .data | to_entries[] | (.value|fromjson?) | objects | to_entries[] |
+    select(.key|test("^(options_)?(nativeSparqlEnabled|rdfEngine|sparqlEngine|qleverEnabled)$"; "i")) |
+    select((.value|type)=="boolean" or (.value|type)=="number" or (.value|IN("qlever","rdf3x","postgres","comunica")))
+  ]}]'
+if [[ "$XPOD_DEPLOYMENT" == xpod-co && -n "${pg_container:-}" ]]; then
+  jq -c '{statefulSetIdentity:{uid:.metadata.uid,revision:.status.currentRevision}}' "$work/pg"
+  kubectl -n "$ns" exec xpod-rdf-postgres-0 -c "$pg_container" -- sh -c 'pg_controldata "$PGDATA"' |
+    awk -F ': *' '/^Database system identifier:/ && $2 ~ /^[0-9]+$/ { print "{\"pgSystemIdentifier\":\"" $2 "\"}" }'
+  for kind in deployments statefulsets pvc jobs cronjobs; do
+    kubectl -n "$ns" get "$kind" -o json | jq -c --arg kind "$kind" '{kind:$kind, related:[
+      .items[] | select(.metadata.name|test("(^xpod-(co|cn|rc|inngest|rdf-postgres)$|pg.*(backup|restore)|postgres.*(backup|restore)|(backup|restore).*(pg|postgres)|postgres-data.xpod-rdf-postgres)";"i"))
+      | {name:.metadata.name,uid:.metadata.uid,desired:.spec.replicas,ready:.status.readyReplicas,phase:.status.phase,completed:.status.completionTime,active:.status.active,lastSuccessfulTime:.status.lastSuccessfulTime}
+    ]}'
+  done
+fi
 kubectl -n "$ns" get pod "$pod" -o json | jq -c --arg c "$container" '{appPod:.metadata.name,containers:[.status.containerStatuses[] | select(.name==$c) | {imageID,ready,restartCount}]}'
 kubectl -n "$ns" exec -i "$pod" -c "$container" -- node - <<'NODE'
 (async () => {
