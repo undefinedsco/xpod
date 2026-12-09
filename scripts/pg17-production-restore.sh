@@ -69,6 +69,17 @@ for db in xpod_co xpod_cn; do
   [ "$(sql "$db" "SELECT (xpod_rdf.native_sparql_capabilities()->>'ready')::boolean AND (xpod_rdf.native_sparql_capabilities()->>'abiVersion')::integer = 1")" = t ]
   printf 'XPOD_RESTORE_DATABASE %s extensions=3 abi=1\n' "$db"
 done
+mkdir -m 700 /restore/logical
+pg_dumpall -w --globals-only --file=/restore/logical/globals.sql
+db_list=$(sql postgres "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname")
+printf '%s\n' "$db_list" | while IFS= read -r db; do
+  case "$db" in ''|*[!a-zA-Z0-9_-]*) exit 3;; esac
+  pg_dump -w --format=custom --file="/restore/logical/$db.dump" --dbname="$db"
+  pg_restore --list "/restore/logical/$db.dump" >/dev/null
+done
+(cd /restore/logical && sha256sum -- globals.sql ./*.dump > SHA256SUMS && sha256sum --check --status SHA256SUMS)
+logical_sha=$(sha256sum /restore/logical/SHA256SUMS | cut -d' ' -f1)
+printf 'XPOD_RESTORE_ARCHIVE %s\n' "$logical_sha"
 printf 'XPOD_RESTORE_VERIFIED %s %s\n' "$id" "$expected"
 RESTORE
 jq -cn --argjson metadata "$metadata" --arg source "$BACKUP_PVC" --arg name "$name"  --arg sha "$MANIFEST_SHA256" --argjson pull "$pull_refs" --rawfile restore "$work/restore" '
@@ -95,7 +106,7 @@ for ((attempt=0; attempt<160; attempt++)); do
       exit 1
     }
     kubectl -n "$ns" logs "$name" -c restore |
-      awk '/^XPOD_RESTORE_(VERIFIED|DATABASE) [a-z0-9_= -]+$/ {print; count++} END {if (count!=3) exit 1}'
+      awk '/^XPOD_RESTORE_(VERIFIED|DATABASE|ARCHIVE) [a-z0-9_= -]+$/ {print; count++} END {if (count!=4) exit 1}'
     exit 0
   fi
   jq -e '(.status.phase // "") != "Failed" and all(.status.containerStatuses[]?; (.state.waiting.reason // "") | IN("InvalidImageName","ErrImagePull","ImagePullBackOff","CreateContainerConfigError")|not)' "$work/status" >/dev/null || {
