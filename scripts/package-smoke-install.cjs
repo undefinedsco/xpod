@@ -230,7 +230,7 @@ async function runCommand(packageManager, args, cwd, cacheDir, baseEnv) {
 // bundled `file:` edges. Uses npm's real publication capture (no hand-written
 // packument) and pins the loopback registry so an inherited override cannot
 // redirect the install elsewhere.
-async function installLocalTarballViaRegistry(tarballPath, targetDir, cacheDir, baseEnv, manifestEvidenceFile) {
+async function installLocalTarballViaRegistry(tarballPath, targetDir, cacheDir, baseEnv, manifestEvidenceFile, npmArgs) {
   // Fail closed rather than let the installer walk up to an ancestor project and
   // write outside the target (a consumer manifest must exist in the target).
   if (!fs.existsSync(path.join(targetDir, 'package.json'))) {
@@ -294,10 +294,15 @@ async function installLocalTarballViaRegistry(tarballPath, targetDir, cacheDir, 
     captureMetadata();
     // The shared resolver reads XPOD_INSTALL_REGISTRY; pinning it is the single
     // source of truth and prevents an inherited override redirecting the install.
-    await runCommand('bun', [ 'add', `${manifest.name}@${manifest.version}` ], targetDir, cacheDir, {
-      ...baseEnv,
-      XPOD_INSTALL_REGISTRY: registry,
-    });
+    const registryEnv = { ...baseEnv, XPOD_INSTALL_REGISTRY: registry };
+    if (npmArgs) {
+      // The isolated install must resolve this run's artifacts, even if a
+      // previous smoke cached a public package with the same version.
+      const installCache = path.join(evidenceRoot, 'install-cache');
+      await runCommand('npm', npmArgs, targetDir, installCache, registryEnv);
+    } else {
+      await runCommand('bun', [ 'add', `${manifest.name}@${manifest.version}` ], targetDir, cacheDir, registryEnv);
+    }
     if (inputFile) await verifyRootRegistryInstallation(artifact, targetDir, supplyDirectory, baseEnv);
     return registry;
   } finally {
@@ -357,7 +362,12 @@ async function main() {
       const optionalArgs = installEnv.XPOD_PACKAGE_SMOKE_INCLUDE_OPTIONAL === 'true'
         ? []
         : [ '--omit=optional' ];
-      await runCommand(packageManager, [ 'install', ...optionalArgs, '--prefer-offline', '--no-audit', '--no-fund', installerSpec ], targetDir, cacheDir, installEnv);
+      const npmArgs = [ 'install', ...optionalArgs, '--prefer-offline', '--no-audit', '--no-fund', installerSpec ];
+      if (installEnv.XPOD_LEGACY_ROOT_SUPPLY_INPUT) {
+        usedRegistry = await installLocalTarballViaRegistry(resolvedInstallSpec, targetDir, cacheDir, installEnv, undefined, npmArgs);
+      } else {
+        await runCommand(packageManager, npmArgs, targetDir, cacheDir, installEnv);
+      }
     }
 
     const probe = path.join(__dirname, '..', 'tests', 'scripts', 'packaged-auth-probe.cjs');

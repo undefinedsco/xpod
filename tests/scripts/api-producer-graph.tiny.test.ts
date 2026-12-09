@@ -72,6 +72,12 @@ describe('API producer graph draft',()=>{
  it('projects current immutable API entry and retains conservative root tool authority',()=>{
   const sourceSha=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();const p=deriveApiProducerGraph({sourceSha,target:'linux-arm64',trackedPaths:[],readGitObject(path){return{mode:'100644',bytes:execFileSync('git',['show',sourceSha+':'+path],{maxBuffer:4*1024**2})};}});
   expect(p.workspaces.some(row=>row.path==='desktop')).toBe(false);expect(p.registry.length>100).toBe(true);expect(p.pending).toContain('workspace-build-cycle:@undefineds.co/xpod-cli');expect(p.pending).toContain('root-build-tools-and-runtime-import-partition-unverified');expect(p.executable).toBe(false);expect(p.rootBuildRoles.slice(0,3).map(row=>row.script)).toEqual(['build:tools','build','build']);expect(p.rootBuildRoles.every((row,index)=>index===0?row.after.length===0:row.after[0]===p.rootBuildRoles[index-1]!.id)).toBe(true);expect(p.staticBuilds.map(row=>row.target)).toEqual(['settings']);
+  expect(p.originals.some(row=>row.path==='vendor/comunica-query-sparql-stub.tgz')).toBe(true);
+  expect(()=>deriveApiProducerGraph({sourceSha,target:'linux-arm64',trackedPaths:[],readGitObject(path){
+    const bytes=execFileSync('git',['show',sourceSha+':'+path],{maxBuffer:4*1024**2});
+    if(path==='vendor/comunica-query-sparql-stub.tgz')bytes[0]^=1;
+    return {mode:'100644',bytes};
+  }})).toThrow('local resolution archive differs: @comunica/query-sparql');
  });
  it('root-minimal keeps source declarations but installs only explicit API/UI catalog owners',()=>{
   const f=fixture();const root=f.manifests['package.json'],api=f.manifests['packages/xpod-api/package.json'];root.catalogs={'api-producer':{semver:'1.0.0'}};api.devDependencies.semver='catalog:api-producer';f.lock.packages.semver=['semver@1.0.0','',{},integrity];

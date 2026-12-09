@@ -47,7 +47,7 @@ function fixture(operation) {
     fs.writeFileSync(path.join(directory,'pack.original.json'),pack);
     receipt.pack={original:{path:'pack.original.json',bytes:pack.length,sha256:digest(pack)},archive:{filename:'root.tgz',name:'@undefineds.co/xpod',version:'1.2.3',integrity,bytes:7,sha256:digest(Buffer.from('fixture'))}};
     fs.mkdirSync(path.join(directory,'archives'));fs.writeFileSync(path.join(directory,'archives/root.tgz'),'fixture');receipt.pack.archive.path='archives/root.tgz';
-    if (lane.runtime === 'bun') Object.assign(receipt, supplyFixture(directory));
+    Object.assign(receipt, supplyFixture(directory));
     rootCompatCommands(lane.runtime, receipt.consumerRoot).forEach((command, index) => {
       const phase = phases[index], refs = {};
       for (const stream of ['stdout', 'stderr']) {
