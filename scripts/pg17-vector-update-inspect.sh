@@ -26,6 +26,11 @@ awk '
     if (second ~ /^[A-Z_]+$/) print "XPOD_VECTOR_UPDATE_OPERATION", first, second
   }
 ' "$file" | sort | uniq -c
+expected=910d5594be4593f495b5dc0df78afa1a06c616727e1453aa479ba71a01b156d8
+test "$(sha256sum "$file" | cut -d' ' -f1)" = "$expected"
+printf 'XPOD_VECTOR_UPDATE_SOURCE_BEGIN\n'
+sed -n '1,180p' "$file"
+printf 'XPOD_VECTOR_UPDATE_SOURCE_END\n'
 export PGPASSWORD="$POSTGRES_PASSWORD" PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=10000"
 for db in xpod_co xpod_cn; do
   result=$(psql -X -w -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$db" -c "
