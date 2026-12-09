@@ -247,7 +247,7 @@ describe('module release workflow', () => {
     const form = convert.run.indexOf('dependency-form.ts "$staged" dist/module-release/api.tgz --directory packages/xpod-api');
     expect(check >= 0 && form > check).toBe(true);
     expect(install.needs).toEqual(['api-targets', 'api-build', 'build']);
-    expect(install['runs-on']).toBe('${{ matrix.runner }}');
+    expect(install['runs-on']).toBe("${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}");
     expect(install.strategy.matrix).toBe('${{ fromJSON(needs.api-targets.outputs.matrix) }}');
     const download = install.steps.find((step: { name?: string }) => step.name === 'Download the same-source CLI and client for check mode');
     expect(download.if).toBe("${{ inputs.mode == 'check' }}");
@@ -329,7 +329,7 @@ describe('module release workflow', () => {
     expect(check >= 0 && form > check).toBe(true);
     for (const job of ['css-install', 'css-registry-install']) {
       expect(workflow.jobs[job].strategy.matrix).toBe('${{ fromJSON(needs.css-targets.outputs.matrix) }}');
-      expect(workflow.jobs[job]['runs-on']).toBe('${{ matrix.runner }}');
+      expect(workflow.jobs[job]['runs-on']).toBe("${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}");
     }
     expect(workflow.jobs.publish.if).toContain("needs.css-install.result == 'success'");
     expect(workflow.jobs.promote.if).toContain("needs.css-registry-install.result == 'success'");

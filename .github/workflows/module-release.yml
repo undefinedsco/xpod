@@ -222,7 +222,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.api-targets.outputs.matrix) }}
     name: api-install (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    # Dispatch-only workflow: arm64 macOS jobs may use the self-hosted Mac named by MACOS_ARM64_RUNNER.
+    runs-on: ${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -358,7 +359,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.css-targets.outputs.matrix) }}
     name: css-install (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    # Dispatch-only workflow: arm64 macOS jobs may use the self-hosted Mac named by MACOS_ARM64_RUNNER.
+    runs-on: ${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -424,7 +426,8 @@ jobs:
           - target: linux-x64
             runner: ubuntu-24.04
     name: afs-build (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    # Dispatch-only workflow: arm64 macOS jobs may use the self-hosted Mac named by MACOS_ARM64_RUNNER.
+    runs-on: ${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -580,7 +583,8 @@ jobs:
           - target: linux-x64
             runner: ubuntu-24.04
     name: afs-install (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    # Dispatch-only workflow: arm64 macOS jobs may use the self-hosted Mac named by MACOS_ARM64_RUNNER.
+    runs-on: ${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -735,7 +739,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.api-targets.outputs.matrix) }}
     name: api-registry-install (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    # Dispatch-only workflow: arm64 macOS jobs may use the self-hosted Mac named by MACOS_ARM64_RUNNER.
+    runs-on: ${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -777,7 +782,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.css-targets.outputs.matrix) }}
     name: css-registry-install (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    # Dispatch-only workflow: arm64 macOS jobs may use the self-hosted Mac named by MACOS_ARM64_RUNNER.
+    runs-on: ${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -828,7 +834,8 @@ jobs:
           - target: linux-x64
             runner: ubuntu-24.04
     name: afs-registry-install (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    # Dispatch-only workflow: arm64 macOS jobs may use the self-hosted Mac named by MACOS_ARM64_RUNNER.
+    runs-on: ${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
