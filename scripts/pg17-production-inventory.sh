@@ -40,3 +40,12 @@ kubectl -n "$ns" exec xpod-rdf-postgres-0 -c postgres -- sh -c '
     if command -v "$binary" >/dev/null 2>&1; then printf "%s\n" "$binary"; fi
   done
 ' | jq -Rsc '{physicalBackupTools:(split("\n") | map(select(test("^(curl|openssl|python3|pg_receivewal|pg_basebackup)$"))))}'
+
+for resource in serviceaccounts roles.rbac.authorization.k8s.io rolebindings.rbac.authorization.k8s.io; do
+  decision=$(kubectl -n "$ns" auth can-i create "$resource" || true)
+  case "$decision" in yes|no) ;; *) decision=unknown;; esac
+  jq -cn --arg resource "$resource" --arg decision "$decision" '{isolatedBackupPermission:$resource,decision:$decision}'
+done
+decision=$(kubectl -n "$ns" auth can-i create pods/xpod-rdf-postgres-0 --subresource=portforward || true)
+case "$decision" in yes|no) ;; *) decision=unknown;; esac
+jq -cn --arg decision "$decision" '{productionPortForwardPermission:$decision}'
