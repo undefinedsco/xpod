@@ -2,11 +2,13 @@
 set -euo pipefail
 umask 077
 [[ "$SEALOS_NAMESPACE" == ns-iknkxtc8 ]]
-work=$(mktemp -d)
-trap 'rm -r "$work"' EXIT
-printf '%s' "$KUBE_CONFIG_DATA" | base64 -d > "$work/kubeconfig"
-unset KUBE_CONFIG_DATA
-export KUBECONFIG="$work/kubeconfig"
+if [[ "${XPOD_REUSE_KUBECONFIG:-no}" != yes ]]; then
+  work=$(mktemp -d)
+  trap 'rm -r "$work"' EXIT
+  printf '%s' "$KUBE_CONFIG_DATA" | base64 -d > "$work/kubeconfig"
+  unset KUBE_CONFIG_DATA
+  export KUBECONFIG="$work/kubeconfig"
+fi
 ns=$SEALOS_NAMESPACE
 kubectl -n "$ns" get statefulset xpod-rdf-postgres --request-timeout=10s -o json |
   jq -e -c 'select(.metadata.uid=="916f5e78-579a-4d46-a41c-bc5fefe7f4a1" and .spec.replicas==1 and .status.readyReplicas==1) |
@@ -32,6 +34,19 @@ printf 'XPOD_PG_METADATA system=%s version=%s databases=%s\n' "$id" "$version" "
 for db in litellm postgres xpod_cn xpod_co xpod_rc; do
   ext=$(sql "$db" "SELECT COALESCE(jsonb_agg(jsonb_build_array(extname,extversion) ORDER BY extname),'[]') FROM pg_extension")
   seq=$(sql "$db" "SELECT COALESCE(jsonb_agg(to_jsonb(s) ORDER BY schemaname,sequencename),'[]') FROM pg_sequences s")
-  printf 'XPOD_PG_DB %s extensions=%s sequences=%s\n' "$db" "$(hash_value "$ext")" "$(hash_value "$seq")"
+  catalog=$(sql "$db" "SELECT COALESCE(jsonb_agg(jsonb_build_array(n.nspname,c.relname,c.relkind,
+      pg_get_userbyid(c.relowner),c.relacl,c.relrowsecurity) ORDER BY n.nspname,c.relname),'[]')
+    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+    WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%'
+      AND n.nspname NOT LIKE 'pg_temp%'")
+  case "$db" in
+    xpod_co|xpod_cn)
+      abi=$(sql "$db" "SELECT (caps->>'ready')::boolean AND (caps->>'abiVersion')::integer=1
+        FROM (SELECT xpod_rdf.native_sparql_capabilities() AS caps) AS native")
+      [ "$abi" = t ]
+      printf 'XPOD_PG_NATIVE %s abi=1 ready=true\n' "$db"
+      ;;
+  esac
+  printf 'XPOD_PG_DB %s extensions=%s sequences=%s catalog=%s\n' "$db" "$(hash_value "$ext")" "$(hash_value "$seq")" "$(hash_value "$catalog")"
 done
 COLLECT

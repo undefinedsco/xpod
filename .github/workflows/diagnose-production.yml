@@ -21,9 +21,13 @@ on:
           - observe-backup
           - plan-pg17-rollout
           - pg17-live-metadata
+          - cutover-pg17
         default: inspect
       backup_pvc:
         description: Verified backup PVC to restore or the recorded empty backup PVC to reuse
+        type: string
+      restore_run:
+        description: Completed verified independent restore run for cutover-pg17
         type: string
       backup_pod:
         description: Owned backup operation Pod to observe
@@ -34,6 +38,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ${{ contains(fromJSON('["inspect","observe-backup","plan-pg17-rollout","pg17-live-metadata"]'), inputs.action) && format('pg17-observe-{0}', github.run_id) || 'pg17-production-recovery-protected' }}
@@ -90,3 +95,13 @@ jobs:
           KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
           SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
         run: bash scripts/pg17-production-metadata.sh
+      - name: Run the authorized production PG17 maintenance
+        if: inputs.action == 'cutover-pg17' && inputs.environment == 'co'
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+          SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
+          RESTORE_RUN: ${{ inputs.restore_run }}
+          BACKUP_PVC: ${{ inputs.backup_pvc }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/pg17-production-cutover.sh
