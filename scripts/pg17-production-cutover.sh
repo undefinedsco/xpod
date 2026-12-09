@@ -34,7 +34,7 @@ scale_writer() {
     [{op:"test",path:"/metadata/uid",value:.metadata.uid},{op:"test",path:"/metadata/resourceVersion",value:.metadata.resourceVersion},
      {op:"test",path:"/spec/replicas",value:$from},{op:"replace",path:"/spec/replicas",value:$to}]' <<< "$obj")
   k patch deployment "$name" --subresource=scale --type=json --patch "$patch" -o json "${@:5}" |
-    jq -e -c --arg uid "$expected_uid" --argjson to "$to" 'select(.metadata.uid==$uid and .spec.replicas==$to)|{writer:.metadata.name,replicas:.spec.replicas}'
+    jq -e -c --arg uid "$expected_uid" --argjson to "$to" 'select(.kind=="Scale" and .metadata.uid==$uid and (.spec.replicas//0)==$to)|{writer:.metadata.name,replicas:(.spec.replicas//0)}'
 }
 
 resume_writers() {
