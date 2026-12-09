@@ -75,3 +75,11 @@ bun run test:integration
 ```
 
 模块使用正常 producer 的 preview stage/pack，再按 module-release.yml 执行 dependency-form、repository stamp、package check 与 CLI install check；API 各步需使用同一个官方 Node 24 PATH。原件和日志留在隔离工作区 .test-data 与监督日志目录。RC 按 [RELEASE.md](../RELEASE.md#先合入再发-rc) 从 staging 不可变 SHA/digest 单独验收，不部署本工作区临时组合到共享环境。
+
+## PR 远端检查发现的追加修复
+
+PR #361 初次远端完整集成通过；综合检查要求更新静态 Account UI，已通过正常 Vite producer 重建。unit3 有 8 项失败来自两份测试 fixture 仍直接实例化旧 CSS patcher，现已使用同一生产 replacement，全部 45 项断言通过。没有改变断言或为旧夹具增加产品回退。
+
+旧根包 Node 安装成功而 `--help` 无法从 client 的可选 peer 位置找到宿主 SDK。根因与修复见 [SDK owner issue](../issues/legacy-root-sdk-owner.md)：共享 `/host` 程序入口不提前导出 Session，旧 `/client` 兼容契约保留；Root 通过既有 loader 绑定自身 SDK。CJS/ESM 的真实宿主 adapter、命令及 capability-library 在无环境 peer 的隔离 Node 布局中验证类身份与 authenticate。相关 57 项测试以及 CLI 自身 verify 的 93 项测试通过；最终完整集成与安装产物再次复核。
+
+追加修复后的最终工作区再次通过完整集成（309 / 18 skip）、生产/测试类型检查与依赖自检；最终 CLI 正常 producer、API/CSS preview stage/pack/dependency-form/package check 均成功。v3 实际 API/CSS 归档通过新 CLI 的 module install，并在 Bun / Node 24 下分别得到 health / OIDC discovery；每模块安装检查各 8 项通过。封存语料与 PATCH 差分再次通过。远端 CI 结果必须绑定后续具体提交，不能继承先前失败 run 的资格。
