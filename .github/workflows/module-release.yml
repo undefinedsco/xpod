@@ -16,16 +16,21 @@ on:
         type: choice
         options: [cli, api, css, afs]
       mode:
-        description: check builds and verifies only; publish also publishes to next
+        description: check builds and verifies only; publish also publishes to next; promote moves latest to an already-published version (no build)
         required: true
         type: choice
-        options: [check, publish]
+        options: [check, publish, promote]
         default: check
       promote:
         description: After the registry read-back passes, move latest and push the module tag
         required: true
         type: boolean
         default: false
+      version:
+        description: promote mode only - the exact version already on next
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: module-release-${{ inputs.module }}
@@ -37,7 +42,7 @@ permissions:
 jobs:
   build:
     # Other modules' check mode installs with the CLI and client built from the same source.
-    if: ${{ inputs.module == 'cli' || inputs.mode == 'check' }}
+    if: ${{ inputs.mode != 'promote' && (inputs.module == 'cli' || inputs.mode == 'check') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -112,7 +117,7 @@ jobs:
           path: reports/
 
   api-targets:
-    if: ${{ inputs.module == 'api' }}
+    if: ${{ inputs.mode != 'promote' && inputs.module == 'api' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -257,7 +262,7 @@ jobs:
 
   # Build the CSS package once, then install that archive on all supported hosts.
   css-targets:
-    if: ${{ inputs.module == 'css' }}
+    if: ${{ inputs.mode != 'promote' && inputs.module == 'css' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -393,7 +398,7 @@ jobs:
 
 
   afs-native:
-    if: ${{ inputs.module == 'afs' }}
+    if: ${{ inputs.mode != 'promote' && inputs.module == 'afs' }}
     uses: ./.github/workflows/agentfs-native-acceptance.yml
 
   afs-build:
@@ -863,3 +868,52 @@ jobs:
             case "$(basename "$tarball")" in client.tgz) ;; *) tag_version="$version" ;; esac
           done
           gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$MODULE-v$tag_version" -f sha="$TAG_SHA"
+
+  # mode=promote: move latest to a version this workflow already published to next and
+  # checked from the registry, without rebuilding (docs/module-publication-v2.md P12). A
+  # package carrying its producing run (CSS) can never be rebuilt byte for byte.
+  promote-existing:
+    if: ${{ inputs.mode == 'promote' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+      MODULE: ${{ inputs.module }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Require staging
+        run: test "$GITHUB_REF" = refs/heads/staging || { echo "::error::module promotion runs only from staging"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Check the published provenance
+        id: provenance
+        run: bun scripts/module-release/promote-existing.ts --module "$MODULE" --version "$VERSION"
+      - name: Move latest and tag the commit that built it
+        env:
+          PACKAGES: ${{ steps.provenance.outputs.packages }}
+          TAG_SHA: ${{ steps.provenance.outputs.tag-sha }}
+        run: |
+          set -euo pipefail
+          for coordinate in $(node -e 'for (const p of JSON.parse(process.env.PACKAGES)) console.log(p.name + "@" + p.version)'); do
+            npm dist-tag add "$coordinate" latest
+          done
+          ref="refs/tags/$MODULE-v$VERSION"
+          existing="$(gh api "repos/$GITHUB_REPOSITORY/git/$ref" --jq .object.sha 2>/dev/null || true)"
+          if [ -z "$existing" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$ref" -f sha="$TAG_SHA" >/dev/null
+          elif [ "$existing" != "$TAG_SHA" ]; then
+            echo "::error::$ref already points at $existing, not $TAG_SHA"; exit 1
+          fi
+          echo "latest -> $PACKAGES; $ref -> $TAG_SHA"
