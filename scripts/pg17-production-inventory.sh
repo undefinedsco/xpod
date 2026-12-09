@@ -125,3 +125,21 @@ if [[ "$XPOD_DEPLOYMENT" == xpod-co ]]; then
     '
   fi
 fi
+
+if [[ "$XPOD_DEPLOYMENT" == xpod-co && -n "${pg_container:-}" ]]; then
+  kubectl -n "$ns" exec -i xpod-rdf-postgres-0 -c "$pg_container" -- sh -c '
+    PGPASSWORD="$POSTGRES_PASSWORD" PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=5000" \
+      psql -X -w -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres
+  ' <<'SQL'
+SELECT json_build_object(
+  'physicalBackupPreflight', true,
+  'replicationRole', (SELECT rolsuper OR rolreplication FROM pg_roles WHERE rolname = current_user),
+  'walLevel', current_setting('wal_level'),
+  'walSenders', current_setting('max_wal_senders')::integer,
+  'activeWalSenders', (SELECT count(*) FROM pg_stat_replication),
+  'tls', current_setting('ssl') = 'on',
+  'hbaReplication', (SELECT coalesce(json_agg(json_build_object('type', type, 'method', auth_method)), '[]')
+    FROM pg_hba_file_rules WHERE error IS NULL AND 'replication' = ANY(database))
+);
+SQL
+fi
