@@ -19,6 +19,7 @@ on:
           - backup-pg17
           - restore-pg17
           - observe-backup
+          - plan-pg17-rollout
         default: inspect
       backup_pvc:
         description: Verified backup PVC to restore or the recorded empty backup PVC to reuse
@@ -34,7 +35,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ inputs.action == 'observe-backup' && format('pg17-observe-{0}', github.run_id) || 'pg17-production-recovery-protected' }}
+  group: ${{ contains(fromJSON('["inspect","observe-backup","plan-pg17-rollout"]'), inputs.action) && format('pg17-observe-{0}', github.run_id) || 'pg17-production-recovery-protected' }}
   cancel-in-progress: false
 
 jobs:
@@ -76,3 +77,9 @@ jobs:
           SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
           BACKUP_POD: ${{ inputs.backup_pod }}
         run: bash scripts/pg17-production-backup-progress.sh
+      - name: Dry-run the image-only production PostgreSQL patch
+        if: inputs.action == 'plan-pg17-rollout' && inputs.environment == 'co'
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+          SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
+        run: bash scripts/pg17-production-rollout-plan.sh
