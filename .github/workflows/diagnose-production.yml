@@ -26,6 +26,7 @@ on:
           - resume-pg17-writers
           - rehearse-pgvector
           - inspect-pgvector-sql
+          - apply-pgvector
         default: inspect
       backup_pvc:
         description: Verified backup PVC to restore or the recorded empty backup PVC to reuse
@@ -165,3 +166,10 @@ jobs:
           KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
           SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
         run: bash scripts/pg17-vector-update-inspect.sh
+      - name: Apply the verified pgvector metadata update to CO and CN
+        if: inputs.action == 'apply-pgvector' && inputs.environment == 'co'
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+          SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/pg17-vector-production-update.sh
