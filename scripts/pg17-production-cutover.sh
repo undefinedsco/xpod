@@ -89,7 +89,7 @@ gh run view 48335652150 -R "$repo" --json status,conclusion,headSha |
 gh run view "$RESTORE_RUN" -R "$repo" --json status,conclusion,headSha |
   jq -e '.status=="completed" and .conclusion=="success" and (.headSha|startswith("bf8e7baae"))' >/dev/null
 gh run view "$RESTORE_RUN" -R "$repo" --log |
-  rg -o 'XPOD_RESTORE_VERIFIED 7679818853780336665 [a-f0-9]{64}' |
+  grep -Eo 'XPOD_RESTORE_VERIFIED 7679818853780336665 [a-f0-9]{64}' |
   grep -Fx "XPOD_RESTORE_VERIFIED 7679818853780336665 $MANIFEST_SHA256" >/dev/null
 gh run view 48281467279 -R "$repo" --json status,conclusion,headSha |
   jq -e '.status=="completed" and .conclusion=="success" and .headSha=="6701f2cc16eccb1fd64915a7a47b96197c153b07"' >/dev/null
@@ -131,7 +131,7 @@ for ((poll=0; poll<60; poll++)); do
   fi
   sleep 3
 done
-[[ "$poll" -lt 60 ]]
+[[ "$poll" -lt 60 ]] || { printf 'A configured writer still had a live Pod\n' >&2; exit 1; }
 mark quiesced
 collect > "$work/before"
 for ((poll=0; poll<12; poll++)); do
@@ -145,7 +145,7 @@ SQL
   if [[ $(cat "$work/activity") == 0 ]]; then break; fi
   sleep 5
 done
-[[ "$poll" -lt 12 ]]
+[[ "$poll" -lt 12 ]] || { printf 'PostgreSQL still has an external client\n' >&2; exit 1; }
 k get statefulset "$source_pg" -o json > "$work/live"
 k get pvc "$source_claim" -o json | jq -e --arg uid "$source_uid" '.metadata.uid==$uid and .status.phase=="Bound"' >/dev/null
 index=$(jq -er --arg uid "$pg_uid" --arg old "$old" 'select(.metadata.uid==$uid and .spec.replicas==1 and .status.readyReplicas==1) |
@@ -170,10 +170,10 @@ for ((poll=0; poll<96; poll++)); do
   fi
   sleep 5
 done
-[[ "$poll" -lt 96 ]]
+[[ "$poll" -lt 96 ]] || { printf 'The target PostgreSQL Pod did not become Ready\n' >&2; exit 1; }
 collect > "$work/after"
-diff -u <(grep -E '^XPOD_PG_' "$work/before" | sed -E 's/ version=1700[0-9]{2} / version=17 /')   <(grep -E '^XPOD_PG_' "$work/after" | sed -E 's/ version=1700[0-9]{2} / version=17 /')
+diff -u <(grep -E '^XPOD_PG_' "$work/before" | sed -E 's/ version=1700[0-9]{2} / version=17 /')   <(grep -E '^XPOD_PG_' "$work/after" | sed -E 's/ version=1700[0-9]{2} / version=17 /') || exit 1
 mark verified
-resume_writers
+resume_writers || exit 1
 mark resumed
 cat "$work/after"
