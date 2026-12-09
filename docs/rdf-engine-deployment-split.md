@@ -329,7 +329,16 @@ CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览�
 
 [候选汇总](https://github.com/undefinedsco/xpod/actions/runs/48174746625/job/147917226495)与[共享 RC 清理](https://github.com/undefinedsco/xpod/actions/runs/48174746625/job/147917771896)均通过。服务汇总原件 16229943886 绑定上述 staging 源码、应用镜像与 `0.4.38-rc.543`。仓库校验器复核 31 项记录、28 项必需检查、6 路旧入口兼容证据和三模式原件，均通过。桌面验收原件单独绑定同一源码与安装包。
 
-CO、CN 的生产装配仍待现场读回。2026-12-08 UTC 直连检查中，CO 的 OIDC discovery 与 `/api/service-info` 均返回 200，CN 同两入口均返回 502。上述 HTTP 状态未确认生产 PostgreSQL 镜像或原生 ABI。
+### E6 生产数据库切换与待验项
+
+2026-12-10（北京时间），CO、CN 生产使用同一套 PostgreSQL 17。Identity 和 SPARQL 在每个环境绑定同一个库，CO 使用 `xpod_co`，CN 使用 `xpod_cn`。本次采用 [2A 同主版本换镜像](pg17-production-cutover.md)，使用原 StatefulSet、PVC 与 PGDATA。
+
+- [物理备份](https://github.com/undefinedsco/xpod/actions/runs/48335652150) 通过文件和 WAL 校验。[独立恢复](https://github.com/undefinedsco/xpod/actions/runs/48339332953) 用目标镜像启动恢复库，两侧 ABI 1 通过，逻辑归档摘要已读回。
+- [切换作业](https://github.com/undefinedsco/xpod/actions/runs/48342192951) 更换生产 PG 镜像后，五库的目录、扩展、序列摘要和 system identifier 比对通过。首次恢复副本请求被 Kubernetes 拒绝。[恢复作业](https://github.com/undefinedsco/xpod/actions/runs/48343083813) 在重新校验 PG 健康、原 PVC 与双侧 ABI 后恢复四个写入服务，均为 1/1 Ready，维护锁已删除。
+- 生产 PG 目标 digest 为 `sha256:08c6d0bd08e97541d7f8459288d01716685b67e490105ffdba024805c103c2f4`。[配置 PR #357](https://github.com/undefinedsco/xpod/pull/357) 已合入，仓库 pin 与生产一致。[pgvector 更新](https://github.com/undefinedsco/xpod/actions/runs/48348037491) 后两库读回 0.8.7；事务提交前验证了向量距离和 ABI 1。
+- 切换后 CO、CN 的公开健康、OIDC 发现、Dashboard、设置及未登录鉴权共 16 项直连检查通过。
+
+应用仍在旧稳定版本。下一步是用现有生产测试 Pod 完成登录、写入、读回和删除，再同步已验收的应用代码树并发布稳定版。应用提升后还要复验生产 SPARQL、全文与向量检索、带认证的模型与 Chat，以及稳定版桌面的 Cloud 登录和 Local 配对。
 
 ### E1 同库性能样本
 
