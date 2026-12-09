@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { EventEmitter } from 'node:events';
-import { loginWithBrowserOidc } from '../src/lib/browser-login';
+import { loginWithBrowserOidc, renderBrowserLoginResultPage } from '../src/lib/browser-login';
 import { normalizeUserEnteredServerUrl, runLoginFlow } from '../src/lib/login-flow';
 import { OFFICIAL_CN_LOGIN_URL, OFFICIAL_GLOBAL_LOGIN_URL } from '../src/lib/login-server';
 import {
@@ -100,6 +100,8 @@ describe('loginWithBrowserOidc', () => {
     expect(openedUrl).toBe('https://id.undefineds.cn/.oidc/auth?state=test-state');
     expect(callbackResponseStatus).toBe(200);
     expect(callbackHtml).toContain('Signed in to Xpod');
+    expect(callbackHtml).toContain('id.undefineds.cn');
+    expect(callbackHtml).toContain('data-pod-sign-in="idp-chrome"');
     expect(result.authType).toBe('oidc_oauth');
     expect(result.webId).toBe('https://id.undefineds.cn/alice/profile/card#me');
     expect(result.podRoot).toBe('https://pods.undefineds.cn/alice/');
@@ -143,6 +145,55 @@ describe('loginWithBrowserOidc', () => {
         saveCredentialsImpl: () => undefined,
       }),
     ).rejects.toThrow('User cancelled');
+  });
+});
+
+describe('renderBrowserLoginResultPage', () => {
+  it('renders Xpod warm theme tokens, IdpChrome bar, XpodMark, serviceHost, and status badges', () => {
+    const successHtml = renderBrowserLoginResultPage({
+      title: 'Signed in to Xpod',
+      body: 'Authentication succeeded. You can close this tab and return to your terminal.',
+      ok: true,
+      serviceHost: 'id.undefineds.cn',
+    });
+
+    expect(successHtml).toContain('42 38.5% 94.9%');
+    expect(successHtml).toContain('260.6 36.1% 38%');
+    expect(successHtml).toContain('prefers-color-scheme: dark');
+    expect(successHtml).toContain('data-pod-sign-in="idp-chrome"');
+    expect(successHtml).toContain('#563E84');
+    expect(successHtml).toContain('viewBox="0 0 100 100"');
+    expect(successHtml).toContain('Xpod · CLI');
+    expect(successHtml).toContain('id.undefineds.cn');
+    expect(successHtml).toContain('data-status="success"');
+    expect(successHtml).toContain('Close this tab');
+    expect(successHtml).toContain('xpod pod list');
+
+    const errorHtml = renderBrowserLoginResultPage({
+      title: 'Sign-in cancelled',
+      body: 'User cancelled',
+      ok: false,
+    });
+
+    expect(errorHtml).toContain('data-status="error"');
+    expect(errorHtml).toContain('xpod login');
+    expect(errorHtml).not.toContain('data-status="success"');
+    expect(errorHtml).not.toContain('id.undefineds.cn');
+  });
+
+  it('HTML-escapes <script>, &, " and \' in title, body, and serviceHost', () => {
+    const html = renderBrowserLoginResultPage({
+      title: '<script>alert("t")</script>',
+      body: 'Tom & Jerry\'s "quote"',
+      ok: false,
+      serviceHost: 'pod.example.com/<script>',
+    });
+
+    expect(html).not.toContain('<script>alert');
+    expect(html).toContain('&lt;script&gt;alert(&quot;t&quot;)&lt;/script&gt;');
+    expect(html).toContain('Tom &amp; Jerry&#39;s &quot;quote&quot;');
+    expect(html).toContain('pod.example.com/&lt;script&gt;');
+    expect(html).not.toContain('pod.example.com/<script>');
   });
 });
 
