@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { ApiServer } from '../../../src/api/ApiServer';
+import type { AuthMiddleware } from '../../../src/api/middleware/AuthMiddleware';
 import {
   CLI_DEVICE_AUTH_BASE_PATH,
   registerCliDeviceAuthRoutes,
@@ -22,7 +23,8 @@ describe('CliDeviceAuthHandler', () => {
   }) {
     const store = new MemoryCliDeviceAuthStore({ now: options?.now });
     const owned = options?.ownedWebIds ?? new Set(['https://id.example/alice/profile/card#me']);
-    const server = new ApiServer({ port: 0, host: '127.0.0.1' });
+    const authMiddleware = { process: async () => true } as unknown as AuthMiddleware;
+    const server = new ApiServer({ port: 0, host: '127.0.0.1', authMiddleware });
     registerCliDeviceAuthRoutes(server, {
       publicBaseUrl: 'https://id.example',
       solidBaseUrl: 'https://id.example',

@@ -89,8 +89,7 @@ describe('AGY ACP SuperAgent control surface', () => {
         start: async function* (input) {
           capturedInputs.push(input);
           input.localExecution?.confirmTurnCompleted?.();
-          yield { type: 'text_delta', text: 'Dispatched DeepSeek builder worker and verified code gate.' };
-          yield { type: 'done' };
+          yield { type: 'text', text: 'Dispatched DeepSeek builder worker and verified code gate.' };
         },
       },
       resolveContext: async () => context,
