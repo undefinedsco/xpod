@@ -9,6 +9,9 @@
 !bunfig.toml
 !patches/
 !patches/**
+# Root `resolutions` install these local archives (file:./vendor/*.tgz).
+!vendor/
+!vendor/*.tgz
 !yarn.lock
 !tsconfig.json
 !.componentsjs-generator-config.json

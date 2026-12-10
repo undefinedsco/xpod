@@ -4,6 +4,26 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 describe('Docker runtime workspace packaging', () => {
+  it('delivers local resolution archives before both installs', async () => {
+    const dockerfile = await readFile(new URL('../../Dockerfile', import.meta.url), 'utf8');
+    const ignore = (await readFile(new URL('../../.dockerignore', import.meta.url), 'utf8')).split(/\r?\n/u);
+    const manifest = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'));
+    const archives = Object.values(manifest.resolutions as Record<string, string>)
+      .filter(spec => spec.startsWith('file:./vendor/')).map(spec => spec.slice('file:./'.length));
+    expect(archives.length).toBeGreaterThan(0);
+    for (const archive of archives) {
+      expect(archive).toMatch(/^vendor\/[^/]+\.tgz$/u);
+      expect(existsSync(path.join(process.cwd(), archive)), `${archive} must exist on disk`).toBe(true);
+    }
+    expect(ignore).toContain('!vendor/');
+    expect(ignore).toContain('!vendor/*.tgz');
+    const workspaceInstall = dockerfile.indexOf('bun install --frozen-lockfile');
+    expect(dockerfile.slice(0, workspaceInstall)).toContain('COPY vendor/*.tgz ./vendor/');
+    // The packed service keeps root resolutions but its `files` omit vendor/.
+    const serviceInstall = dockerfile.indexOf('cd /service && bun install --production');
+    expect(dockerfile.slice(workspaceInstall, serviceInstall)).toContain('cp /app/vendor/*.tgz /service/vendor/');
+  });
+
   it('includes authentication postinstall patches before installing dependencies', async () => {
     const dockerfile = await readFile(new URL('../../Dockerfile', import.meta.url), 'utf8');
     const ignore = await readFile(new URL('../../.dockerignore', import.meta.url), 'utf8');
