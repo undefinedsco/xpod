@@ -3,7 +3,7 @@ import {createRequire} from 'node:module';
 import {posix} from 'node:path';
 import ts from 'typescript';
 const require=createRequire(import.meta.url);
-const {readApiWorkspaceDeclarations,installFilterArguments,deriveApiInstallSelection,resolveLock:resolveLockShared}=require('./api-install-selection.cjs') as {readApiWorkspaceDeclarations(input:{read(name:string):Buffer;trackedPaths:readonly string[]}):{root:Manifest;lock:any;workspaces:Map<string,{path:string;manifest:Manifest}>;api:{path:string;manifest:Manifest};ui:{path:string;manifest:Manifest}};installFilterArguments(workspaces:Map<string,{path:string;manifest:Manifest}>,selected:Iterable<string>,mode:string,rootName:string):string[];deriveApiInstallSelection(input:ApiGraphInput):{install:readonly string[];[key:string]:unknown};resolveLock(packages:Record<string,any>,owner:string,name:string):string|undefined};
+const {readApiWorkspaceDeclarations,installFilterArguments,deriveApiInstallSelection,lockDeclarations:lockDeclarationsShared,resolveLock:resolveLockShared}=require('./api-install-selection.cjs') as {readApiWorkspaceDeclarations(input:{read(name:string):Buffer;trackedPaths:readonly string[]}):{root:Manifest;lock:any;workspaces:Map<string,{path:string;manifest:Manifest}>;api:{path:string;manifest:Manifest};ui:{path:string;manifest:Manifest}};installFilterArguments(workspaces:Map<string,{path:string;manifest:Manifest}>,selected:Iterable<string>,mode:string,rootName:string):string[];deriveApiInstallSelection(input:ApiGraphInput):{install:readonly string[];[key:string]:unknown};lockDeclarations(row:unknown):Manifest|undefined;resolveLock(packages:Record<string,any>,owner:string,name:string):string|undefined};
 const {satisfies}=require('semver') as typeof import('semver');
 const {inspectTarballBuffer}=require('../workspace-package-payload.cjs') as {
  inspectTarballBuffer(bytes:Buffer):{manifest:{name:string}};
@@ -24,6 +24,7 @@ export interface ApiGraphInput {
 }
 /** Exact shared lock ancestry; no second preinstall resolver. */
 export const resolveLock=resolveLockShared;
+export const lockDeclarations=lockDeclarationsShared;
 /** Parse the existing root recipe, never a second list of workspace names.
  * Sequential edges are actual `&&` ordering; outputs remain declarations until
  * the normal build supplies its physical bundle/export inventories.
@@ -114,9 +115,9 @@ export function deriveApiProducerGraph(input:ApiGraphInput){
  const visitWorkspace=(name:string)=>{const row=workspaces.get(name);if(!row)return fail('workspace missing');if(selected.has(name))return;selected.set(name,row);workspaceEdges.set(name,new Set());visitDeclarations(name,row.manifest,true);};
  const visitLock=(key:string)=>{
   if(registry.has(key))return;
-  const row=lock.packages[key];if(!Array.isArray(row)||typeof row[0]!=='string')return fail('lock node malformed');
+  const row=lock.packages[key],declared=lockDeclarations(row);if(!declared)return fail('lock node malformed');
   const workspace=/^(.+)@workspace:(.*)$/u.exec(row[0]);if(workspace){const actual=workspaces.get(workspace[1]!);if(!actual||actual.path!==workspace[2])return fail('workspace lock target differs');visitWorkspace(workspace[1]!);return;}
-  const meta=row[2]??{},integrity=row[row.length-1];
+  const meta:any=declared,integrity=row[row.length-1];
   registry.set(key,{lockKey:key,identity:row[0],...(typeof integrity==='string'&&/^sha512-[A-Za-z0-9+/]{86}==$/u.test(integrity)?{integrity}:{}),platform:meta.os??null,architecture:meta.cpu??null,optionalPeers:meta.optionalPeers??[]});
   if(!registry.get(key)!.integrity)pending.add('non-registry-or-unpinned-node:'+key);
   // Registry devDependencies are not installed transitively; workspace dev tools are.
