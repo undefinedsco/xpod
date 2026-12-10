@@ -28,6 +28,22 @@ describe('optional self-hosted arm64 Mac', () => {
     }
   });
 
+  it('keeps macOS off pull requests and runs it after merge, while releases still install on macOS', () => {
+    for (const file of ['cli-package.yml', 'afs-js-archive-consumer.yml']) {
+      const row = workflows.find(item => item.file === file)!;
+      expect(Object.keys(row.yaml.on)).toContain('push');
+      expect(row.yaml.on.push.branches).toEqual(['staging']);
+      for (const job of Object.values(row.yaml.jobs) as any[]) {
+        const os = String(job.strategy?.matrix?.os ?? '');
+        if (!os.includes('macos')) continue;
+        expect(os).toContain(`github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]')`);
+        expect(os).toContain(`fromJSON('["ubuntu-latest","macos-latest"]')`);
+      }
+    }
+    const release = workflows.find(item => item.file === 'module-release.yml')!.text;
+    expect(release).toContain('runner: macos-15');
+  });
+
   it('falls back to the hosted runner when the variable is unset', () => {
     for (const row of routed) expect(/\|\| matrix\.(os|runner) \}\}$/u.test(row.runsOn)).toBe(true);
   });
