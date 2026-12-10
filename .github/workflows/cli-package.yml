@@ -33,7 +33,10 @@ jobs:
   standalone-cli:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS waits on scarce hosted capacity, so pull requests check Linux only; pushes to
+        # staging and manual runs add macOS, and module-release still installs on every
+        # platform before anything is published.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","macos-latest"]') }}
     # Self-hosted arm64 Mac only when MACOS_ARM64_RUNNER is set and never for fork PRs (public repo).
     runs-on: ${{ (matrix.os == 'macos-latest' && vars.MACOS_ARM64_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.MACOS_ARM64_RUNNER || matrix.os }}
     timeout-minutes: 15
@@ -69,7 +72,10 @@ jobs:
   normal-publication:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS waits on scarce hosted capacity, so pull requests check Linux only; pushes to
+        # staging and manual runs add macOS, and module-release still installs on every
+        # platform before anything is published.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","macos-latest"]') }}
     # Self-hosted arm64 Mac only when MACOS_ARM64_RUNNER is set and never for fork PRs (public repo).
     runs-on: ${{ (matrix.os == 'macos-latest' && vars.MACOS_ARM64_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.MACOS_ARM64_RUNNER || matrix.os }}
     timeout-minutes: 86
