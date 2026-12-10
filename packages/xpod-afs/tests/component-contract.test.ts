@@ -20,7 +20,7 @@ test('the built AFS artifact exposes its journal constructor options to a real e
     mkdirSync(path.join(root, 'dist'), { recursive: true });
     writeFileSync(path.join(root, 'package.json'), JSON.stringify({
       name: '@undefineds.co/afs-component-consumer', version: '0.0.0', types: 'dist/index.d.ts',
-      dependencies: { '@undefineds.co/xpod-afs': '0.1.0-preview.1' },
+      dependencies: { '@undefineds.co/xpod-afs': JSON.parse(readFileSync(path.join(afs, 'package.json'), 'utf8')).version },
       'lsd:module': 'https://linkedsoftwaredependencies.org/bundles/npm/@undefineds.co/afs-component-consumer',
       'lsd:components': 'dist/components/components.jsonld',
       'lsd:contexts': { 'https://linkedsoftwaredependencies.org/bundles/npm/@undefineds.co/afs-component-consumer/^0.0.0/components/context.jsonld': 'dist/components/context.jsonld' },
