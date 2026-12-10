@@ -34,6 +34,7 @@ function registry(rows: Record<string, { dependencies?: Record<string, string>; 
         return Response.json({ attestations: [{ predicateType: 'https://slsa.dev/provenance/v1', bundle: { dsseEnvelope: { payload } } }] });
       }
     }
+    if (url.includes('-materials/')) return new Response('{}', { status: 404 });
     return new Response('{}', { status: 403 });
   };
 }
@@ -44,6 +45,12 @@ describe('promoting a version module-release already published', () => {
     const cli = registry({ '@undefineds.co/xpod-cli@0.1.0-preview.7': { dependencies: { '@undefineds.co/xpod-client': '0.1.0-preview.6' } } });
     expect(await promotionPackages('cli', '0.1.0-preview.7', cli)).toEqual([
       { name: '@undefineds.co/xpod-cli', version: '0.1.0-preview.7' }, { name: '@undefineds.co/xpod-client', version: '0.1.0-preview.6' }]);
+  });
+
+  it('moves a module\'s same-version materials companion when it was published', async () => {
+    const css = registry({ '@undefineds.co/xpod-css-materials@0.1.0-preview.3': {} });
+    expect(await promotionPackages('css', '0.1.0-preview.3', css)).toEqual([
+      { name: '@undefineds.co/xpod-css', version: '0.1.0-preview.3' }, { name: '@undefineds.co/xpod-css-materials', version: '0.1.0-preview.3' }]);
   });
 
   it('refuses ranges and modules that are not single packages', async () => {

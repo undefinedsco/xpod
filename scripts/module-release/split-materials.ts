@@ -14,7 +14,7 @@
  */
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { c as createTar } from 'tar';
@@ -27,12 +27,19 @@ import { RELEASE_TAR_MTIME } from './stamp-repository';
  * - AFS keeps every licence text under licenses/ and LICENSES.txt; sources/ and the top-level
  *   provenance/ are source archives and build evidence. Its only source-offer crate
  *   (option-ext, MPL-2.0) stays obtainable from the companion at the same version.
- * - CSS carries notices among provenance/compiler-originals and has no NOTICE, so it stays
- *   whole until those are separated.
+ * - CSS records the TypeScript compiler that emitted dist/ under provenance/compiler-originals;
+ *   only its LICENSE.txt and ThirdPartyNoticeText.txt stay beside the program. CSS ships no
+ *   NOTICE, so one is created that names those texts and the companion.
  */
-export const MATERIAL_RULES: Record<string, { move: RegExp[]; notice: string }> = {
+export const MATERIAL_RULES: Record<string, { move: RegExp[]; notice: string; createNotice?: string }> = {
   api: { move: [/^source\//u, /^provenance\/(?!terms\/)/u], notice: 'NOTICE' },
   afs: { move: [/^sources\//u, /^provenance\//u], notice: 'LICENSES.txt' },
+  css: {
+    move: [/^source\//u, /^provenance\/(?!compiler-originals\/typescript\/(?:LICENSE\.txt|ThirdPartyNoticeText\.txt)$)/u],
+    notice: 'NOTICE',
+    createNotice: 'dist/ is emitted by the TypeScript compiler; its licence and third-party notices are\n'
+      + 'provenance/compiler-originals/typescript/LICENSE.txt and ThirdPartyNoticeText.txt.\n',
+  },
 };
 
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -73,6 +80,9 @@ export async function splitMaterials(tarball: string, module: string, materialsO
 
     // NOTICE names the companion so the evidence stays one exact coordinate away.
     const notice = path.join(runtime, rule.notice);
+    const created = !existsSync(notice);
+    if (created && !rule.createNotice) throw new Error(`${module} package has no ${rule.notice}`);
+    if (created) writeFileSync(notice, rule.createNotice!);
     const pointer = `\nBuild evidence and the source archive of this release are published separately as\n${materialsName}@${manifest.version} (same version, same npm provenance).\n`;
     writeFileSync(notice, readFileSync(notice, 'utf8').replace(/\n*$/u, '\n') + pointer);
     const movedSet = new Set(moved);
@@ -83,6 +93,10 @@ export async function splitMaterials(tarball: string, module: string, materialsO
         const bytes = readFileSync(notice);
         return { ...row, sha256: sha256(bytes), size: bytes.length };
       });
+    if (created) {
+      const bytes = readFileSync(notice);
+      inventory.push({ path: rule.notice, sha256: sha256(bytes), size: bytes.length, mode: 0o644 });
+    }
     const present = new Set(files(runtime).filter(name => name !== 'package.json'));
     if (inventory.length !== present.size || inventory.some(row => !present.has(row.path))) {
       throw new Error('runtime inventory does not match the files that remain');

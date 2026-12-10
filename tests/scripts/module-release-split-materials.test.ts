@@ -83,15 +83,46 @@ describe('moving build evidence out of the installed API package', () => {
     expect(readFileSync(path.join(runtime, 'LICENSES.txt'), 'utf8')).toContain('@undefineds.co/xpod-afs-materials@0.1.0');
   });
 
-  it('moves evidence only for modules whose notices and source duties are settled', async () => {
-    expect(Object.keys(MATERIAL_RULES)).toEqual(['api', 'afs']);
-    const { root, tarball } = apiPackage();
-    await expect(splitMaterials(tarball, 'css', path.join(root, 'x.tgz'))).rejects.toThrow('no material rules for module css');
+  it('moves CSS sources and compiler evidence, keeps the TypeScript notices, and creates a NOTICE naming both', async () => {
+    const base = path.resolve('.test-data/module-release-split'); mkdirSync(base, { recursive: true });
+    const root = mkdtempSync(path.join(base, 'css-')); roots.push(root);
+    const ts = 'provenance/compiler-originals/typescript/';
+    const files: Record<string, string> = {
+      'entry.mjs': 'export {};\n', LICENSE: 'MIT\n', 'dist/index.js': 'x\n', 'source/LICENSE': 'MIT\n', 'source/src/a.ts': 'a\n',
+      [ts + 'LICENSE.txt']: 'Apache-2.0\n', [ts + 'ThirdPartyNoticeText.txt']: 'notices\n', [ts + 'lib/tsc.js']: 'tsc\n',
+      'provenance/packages/0.json': '{}\n', 'provenance/publication.json': '{}\n',
+    };
+    const rows = Object.entries(files).map(([file, body]) => {
+      mkdirSync(path.dirname(path.join(root, 'package', file)), { recursive: true });
+      writeFileSync(path.join(root, 'package', file), body);
+      return { path: file, sha256: createHash('sha256').update(body).digest('hex'), size: Buffer.byteLength(body), mode: 0o644 };
+    });
+    writeFileSync(path.join(root, 'package/package.json'), JSON.stringify({ name: '@undefineds.co/xpod-css', version: '0.1.0', license: 'MIT',
+      xpodModule: { schemaVersion: 1, id: 'css', platform: 'any', arch: 'any', entry: 'entry.mjs', files: rows } }));
+    const tarball = path.join(root, 'css.tgz');
+    expect(spawnSync('tar', ['-czf', tarball, '-C', root, 'package']).status).toBe(0);
+    expect(await splitMaterials(tarball, 'css', path.join(root, 'css-materials.tgz'))).toEqual({ moved: 5, kept: 6, materials: '@undefineds.co/xpod-css-materials' });
+    const runtime = unpack(tarball, path.join(root, 'runtime'));
+    for (const kept of ['LICENSE', ts + 'LICENSE.txt', ts + 'ThirdPartyNoticeText.txt']) expect(existsSync(path.join(runtime, kept))).toBe(true);
+    for (const moved of ['source/LICENSE', 'source/src/a.ts', ts + 'lib/tsc.js', 'provenance/packages/0.json', 'provenance/publication.json']) {
+      expect(existsSync(path.join(runtime, moved))).toBe(false);
+    }
+    const notice = readFileSync(path.join(runtime, 'NOTICE'), 'utf8');
+    expect(notice).toContain(ts + 'LICENSE.txt');
+    expect(notice).toContain('@undefineds.co/xpod-css-materials@0.1.0');
+    const inventory = JSON.parse(readFileSync(path.join(runtime, 'package.json'), 'utf8')).xpodModule.files;
+    expect(inventory.find((row: { path: string }) => row.path === 'NOTICE')).toMatchObject({ size: Buffer.byteLength(notice), mode: 0o644 });
   });
 
-  it('splits API and AFS after the complete package was checked and converted, before it is installed', () => {
+  it('refuses modules without rules and packages without the notice they need', async () => {
+    expect(Object.keys(MATERIAL_RULES)).toEqual(['api', 'afs', 'css']);
+    const { root, tarball } = apiPackage();
+    await expect(splitMaterials(tarball, 'cli', path.join(root, 'x.tgz'))).rejects.toThrow('no material rules for module cli');
+  });
+
+  it('splits API, AFS and CSS after the complete package was checked and converted, before it is installed', () => {
     const workflow = parse(readFileSync(path.resolve(import.meta.dir, '../../.github/workflows/module-release.yml'), 'utf8'));
-    for (const [job, module] of [['api-build', 'api'], ['afs-merge', 'afs']]) {
+    for (const [job, module] of [['api-build', 'api'], ['afs-merge', 'afs'], ['css-build', 'css']]) {
       const run = workflow.jobs[job].steps.map((step: { run?: string }) => step.run ?? '').join('\n');
       const check = run.indexOf('check-package.ts'), convert = run.indexOf('dependency-form.ts'), split = run.indexOf('split-materials.ts');
       expect(check > -1 && check < convert && convert < split).toBe(true);
