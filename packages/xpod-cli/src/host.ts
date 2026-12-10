@@ -8,6 +8,7 @@ export * from './commands/auth';
 export * from './commands/login';
 export * from './commands/pod';
 export * from './commands/resource';
+export * from './commands/superagent-control';
 export {
   MODULE_VERSION_PATTERN,
   acquireModuleLibrary,

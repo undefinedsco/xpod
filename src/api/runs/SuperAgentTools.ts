@@ -1,6 +1,7 @@
 import type { StoreContext } from '../chatkit/store';
 import { isWorkspaceRef, type WorkspaceRef } from '../workspace/types';
 import type { AgentRole } from './AgentRuntimeTypes';
+import type { SwarmWorkerRole } from './SwarmTierPolicy';
 import {
   advanceCausalChain,
   CausalChainError,
@@ -92,7 +93,13 @@ export interface DispatchWorkerTaskHostInput {
   allowedTools?: string[];
   disallowedTools?: string[];
   model?: string;
+  /** Optional declarative Swarm model tier (e.g. 'deepseek', 'hydrogen', 'fast', 'balanced', 'strong'). */
+  modelTier?: string;
+  /** Optional Swarm worker specialization (`builder`, `verifier`, `scout`). Read-only roles automatically block write tools. */
+  swarmRole?: SwarmWorkerRole;
   runner?: string;
+  /** A verified placement supplied by the controller, never by the model tool. */
+  executionDeviceId?: string;
   /** Dispatched workers are always locked to the 'worker' role with no dispatch tools. */
   agentRole: 'worker';
   parentTaskId?: string;
@@ -748,7 +755,7 @@ export function createSuperAgentCustomTools(
     name: SUPERAGENT_GET_TASK_RUN_RESULT_TOOL,
     label: 'Get task run result',
     description:
-      'Read-only query of a child task status, its latest Run output summary, associated Evidence records, and Approval status.',
+      'Read a child task and its Run output, Evidence, and Approval status. Specify runId to read that exact Run, or omit it to read the latest Run.',
     parameters: {
       type: 'object',
       additionalProperties: false,

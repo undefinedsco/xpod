@@ -1,6 +1,8 @@
 import { registerPodDeletionGrantRoutes } from '../handlers/PodDeletionGrantHandler';
 import { PodDeletionOperationRepository } from '../../identity/drizzle/PodDeletionOperationRepository';
 import { RunDevicePairingRepository } from '../../identity/drizzle/RunDevicePairingRepository';
+import { confirmedRunDeviceOrigin, registeredRunDeviceOrigin } from '../runs/RunDevicePairing';
+import type { RunProjectionScope } from '../runs/RunProjectionIdentity';
 import { registerRunDevicePairingRoutes } from '../handlers/RunDevicePairingHandler';
 import { NodeTokenAuthenticator } from '../auth/NodeTokenAuthenticator';
 import { createMatrixPodResolver, resolveMatrixContext } from '../matrix/MatrixPodResolver';
@@ -44,6 +46,7 @@ import { registerCoordinationRoutes } from '../handlers/CoordinationHandler';
 import { registerDashboardRoutes } from '../handlers/DashboardHandler';
 import { registerSettingsRoutes } from '../handlers/SettingsHandler';
 import { registerAuthCallbackRoutes } from '../handlers/AuthCallbackHandler';
+import { registerCliDeviceAuthRoutes } from '../handlers/CliDeviceAuthHandler';
 import { readDurableAdminEnvironment, registerAdminRoutes, writeDurableAdminEnvironmentPatch } from '../handlers/AdminHandler';
 import { registerAdminDdnsRoutes } from '../handlers/AdminDdnsHandler';
 import { registerLinxCapabilitiesRoutes } from '../handlers/LinxCapabilitiesHandler';
@@ -76,6 +79,7 @@ import { registerEmbeddingRoute } from '../handlers/VectorHandler';
 import { registerTaskCredentialRoutes } from '../handlers/TaskCredentialHandler';
 import { registerAiClientConfigurationRoutes } from '../handlers/AiClientConfigurationHandler';
 import { registerDeviceNotificationRuntime, type DeviceNotificationRuntimeOptions } from '../handlers/DeviceNotificationRuntime';
+import { registerSystemNotificationRoutes } from '../handlers/SystemNotificationHandler';
 import { AiClientConfigurationService } from '../service/AiClientConfigurationService';
 import type { EdgeNodeRepository } from '../../identity/drizzle/EdgeNodeRepository';
 import { UsageRepository } from '../../storage/quota/UsageRepository';
@@ -101,20 +105,37 @@ export function registerRoutes(container: AwilixContainer<ApiContainerCradle>): 
   const localExecution = container.resolve('installedLocalRunExecution');
   const acp = container.resolve('installedAcpDevices');
 
+  let workerMessageOrigin: ((scope: RunProjectionScope) => Promise<string | undefined>) | undefined;
   if (config.edition === 'cloud') {
     const nodes = container.resolve('nodeRepo');
     const pods = container.resolve('podLookupRepo');
     const nodeAuth = new NodeTokenAuthenticator({ repository: nodes });
     registerPodDeletionGrantRoutes(server, new PodDeletionOperationRepository(config.databaseUrl), nodeAuth, pods && { pods, nodes });
+    const pairings = new RunDevicePairingRepository(config.databaseUrl);
+    const ownedDeviceIds = async (webId: string) => {
+      const owned = await pods?.findAllByWebId(webId) ?? [];
+      return [...new Set(owned.flatMap(pod => [pod.edgeNodeId, pod.nodeId]).filter(id => id !== undefined))];
+    };
     registerRunDevicePairingRoutes(server, {
-      store: new RunDevicePairingRepository(config.databaseUrl),
+      store: pairings,
       nodeAuth, resolvePod: container.resolve('aiConnectionsPodBaseUrlResolver'),
       getDevice: id => nodes.getSpNode(id),
-      async ownedDeviceIds(webId) {
-        const owned = await pods?.findAllByWebId(webId) ?? [];
-        return [...new Set(owned.flatMap(pod => [pod.edgeNodeId, pod.nodeId]).filter(id => id !== undefined))];
-      },
+      ownedDeviceIds,
     });
+    workerMessageOrigin = async scope => {
+      const [owned, device, records] = await Promise.all([
+        ownedDeviceIds(scope.webId), nodes.getSpNode(scope.deviceId), pairings.list(scope),
+      ]);
+      return confirmedRunDeviceOrigin(scope, owned, device, records);
+    };
+  } else if (localExecution && config.nodeId) {
+    const publicUrl = config.publicUrl ?? config.solidBaseUrl;
+    const origin = publicUrl && registeredRunDeviceOrigin(publicUrl);
+    const resolvePod = config.managedRunPodAuthority?.resolveAdmission ?? container.resolve('aiConnectionsPodBaseUrlResolver');
+    if (origin) {
+      workerMessageOrigin = async scope => scope.deviceId === config.nodeId &&
+        await resolvePod(scope.webId, scope.podIri) === scope.podIri ? origin : undefined;
+    }
   }
 
   // 公共健康检查端点
@@ -184,13 +205,21 @@ export function registerRoutes(container: AwilixContainer<ApiContainerCradle>): 
 
   // Scoped Solid Pod Proxy for agent invocation tokens (MUST be registered LAST)
   const podLookupRepository = container.resolve('podLookupRepo');
-  if (podLookupRepository) {
+  const managedAuthority = config.managedRunPodAuthority;
+  const managedHost = managedAuthority && container.resolve('managedDeviceSuperAgentHost');
+  const managedStore = managedHost && container.resolve('managedDeviceTaskStore');
+  if (podLookupRepository || managedHost) {
     registerPodInvocationProxyRoutes(server, {
       superAgentHost: container.resolve('superAgentHost'),
       store: container.resolve('chatKitStore'),
+      workerMessageOrigin,
+      resolveManagedOrchestration: managedAuthority && managedHost && managedStore
+        ? async (webId, podIri) => await managedAuthority.ownsRemoteScope(webId, podIri)
+          ? { superAgentHost: managedHost, store: managedStore } : undefined
+        : undefined,
       podAccess: container.resolve('ownerPodAccess'),
       podBaseUrlResolver: async (webId) => {
-        const pod = await podLookupRepository.findByWebId(webId);
+        const pod = await podLookupRepository?.findByWebId(webId);
         return pod?.storageUrl ?? pod?.baseUrl;
       },
     });
@@ -282,6 +311,15 @@ function registerSharedRoutes(
     canAccessNode: createPodOwnershipNodeAccessResolver(podLookupRepository),
   });
   registerNodeRoutes(server, { repository: nodeRepo });
+  const deviceAuthSolidBaseUrl = config.solidBaseUrl
+    ?? config.publicUrl
+    ?? process.env.CSS_BASE_URL
+    ?? `http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${config.port}`;
+  registerCliDeviceAuthRoutes(server, {
+    publicBaseUrl: config.publicUrl ?? config.solidBaseUrl,
+    solidBaseUrl: deviceAuthSolidBaseUrl,
+    redisUrl: config.redisUrl,
+  });
   const aiGatewayService = container.resolve('aiGatewayService');
   if (aiGatewayService) {
     registerChatRoutes(server, {
@@ -389,6 +427,10 @@ function registerSharedRoutes(
   registerDeviceNotificationRuntime(server, {
     origin: notificationOrigin,
     authorizeTopic: createOwnerOnlyNotificationTopicAuthorizer(notificationOrigin),
+  });
+  registerSystemNotificationRoutes(server, {
+    publicOrigin: notificationOrigin,
+    dataDir: process.env.CSS_ROOT_FILE_PATH?.trim() || undefined,
   });
   registerPodSettingsRoutes(server, {
     podLookupRepository,

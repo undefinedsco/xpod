@@ -17,6 +17,7 @@
 
 1. **原生 API 直接转发**：供应商的原生 API 允许第三方访问时，经 Xpod `/v1` 由 pi-ai 发出请求（M 线）。包括 API Key、各家 Coding/Token Plan 的 Key，以及官方明确允许第三方使用的订阅接入。
 2. **Agent 套在 pi 里**：需要 Agent 能力时使用 pi 执行器，持久化由 pi-durable 承担，Inngest 只负责触发与投递（D 线）。
+   > **修订说明（2026-12-06，正式修订本条）**：按 [SuperAgent / Worker 多 Harness 与 Durable 架构决策点](superagent-durable-harness-decisions.md) 的 **D1-B / D2-A** 结论，本条口径已修订，以决策记录为准，**不得两条并存**。`pi-durable` 现定位为 **Pi Harness 的可选内部引擎**（只承担 Pi 进程内的细粒度 tool-loop / compaction 崩溃续跑，配执行设备本机 SQLite），**不再是** Agent 的跨 Harness durable 底座；跨 Harness 的**粗粒度** durable 状态（任务、主脑归属、运行中收件箱、切换交接指针）移出 Pi，由 **Pod + 设备端 `device.sqlite`** 在 Harness 外面持有。非目标：不在外层重写细粒度工具循环与 compaction 恢复。
 3. **通过 ACP 接入外部 Agent**：原生 API 未覆盖的 Agent 能力，在厂商允许的范围内通过统一的 ACP 执行器接入（X 线，见外部 Agent 执行器规格）。首版 AGY 使用原生 ACP，Claude Code 使用经过审查的 ACP 适配器。
 
 已按此原则决定：Claude Pro/Max 订阅**不进入模型执行**。依据是 Anthropic 的[认证规则](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)。按[计费说明](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)，用户以订阅登录运行 `claude -p` 或 Agent SDK 时，用量计入套餐限额。Claude ACP 按实际适配器的认证方式和使用范围单独验收。Anthropic 模型经 API Key 直接转发。目录中现有的 Anthropic `official-subscription` 在 P2 下线。

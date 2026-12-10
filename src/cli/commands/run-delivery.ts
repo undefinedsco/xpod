@@ -4,6 +4,8 @@ import { lstat, mkdir, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Argv, CommandModule } from 'yargs';
 import { normalizeVerifiedPodRoot } from '../../api/ai-gateway/pod/PodBaseUrlResolver';
+import { parseLocalWorkerMessageRequest } from '../../api/runs/LocalWorkerMessageAdmission';
+import { createLocalWorkerMessageHttpTransport } from '../../api/runs/LocalWorkerMessageTransport';
 import { createLocalRunHttpTransport, LocalRunDelivery, PENDING_RUN_PROJECTION_PATH } from '../../api/runs/LocalRunDelivery';
 import { isDispatchInExecutionPod, LocalRunDispatchStore, type LocalRunDispatch, type PendingLocalRunDispatch } from '../../api/runs/LocalRunDispatchStore';
 import { getSqliteRuntime } from '../../storage/SqliteRuntime';
@@ -36,6 +38,27 @@ function deviceOrigin(value: string): URL {
     throw new Error('The device endpoint must be an HTTPS origin or a local loopback origin');
   }
   return url;
+}
+
+async function authenticatedDeviceFetch(podIri: string, expectedOwner?: string): Promise<typeof fetch> {
+  const context = await requireAuthContext();
+  if (expectedOwner && context.webId !== expectedOwner) throw new Error('The signed-in Solid account changed');
+  return (input, options) => {
+    const headers = new Headers(options?.headers);
+    headers.set('X-Xpod-Pod-Url', podIri);
+    return authFetch(context, String(input), { ...options, headers, redirect: 'error' });
+  };
+}
+
+export async function executeWorkerDeviceMessage(
+  value: unknown,
+  args: Pick<DeliveryArgs, 'endpoint' | 'device' | 'pod'>,
+) {
+  const request = parseLocalWorkerMessageRequest(value);
+  if (request.targetDeviceId !== args.device) throw new Error('Worker message does not match the selected device');
+  const podIri = normalizeVerifiedPodRoot(args.pod);
+  const transport = createLocalWorkerMessageHttpTransport(deviceOrigin(args.endpoint), await authenticatedDeviceFetch(podIri));
+  return transport(request, AbortSignal.timeout(20_000));
 }
 
 async function withDelivery<T>(args: DeliveryArgs, operate: (
@@ -74,15 +97,7 @@ async function withDelivery<T>(args: DeliveryArgs, operate: (
   try {
     const outbox = new LocalRunDispatchStore(db, { webId, podIri, deviceId: 'cli-origin' });
     let authorizedFetch: Promise<typeof fetch> | undefined;
-    const connect = () => authorizedFetch ??= (async (): Promise<typeof fetch> => {
-      const context = await requireAuthContext();
-      if (context.webId !== webId) throw new Error('The signed-in Solid account changed');
-      return (input, options) => {
-        const headers = new Headers(options?.headers);
-        headers.set('X-Xpod-Pod-Url', podIri);
-        return authFetch(context, String(input), { ...options, headers, redirect: 'error' });
-      };
-    })();
+    const connect = () => authorizedFetch ??= authenticatedDeviceFetch(podIri, webId);
     const delivery = new LocalRunDelivery(outbox, async device => device === args.device
       ? createLocalRunHttpTransport(endpoint, await connect()) : undefined);
     const publishPending = async (projections: PendingLocalRunDispatch[]) => {
@@ -112,18 +127,23 @@ async function withDelivery<T>(args: DeliveryArgs, operate: (
   } finally { db.close(); }
 }
 
-async function readDispatch(): Promise<LocalRunDispatch> {
+async function readEnvelope(label: string): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of process.stdin) {
     const bytes = Buffer.from(chunk);
     size += bytes.length;
-    if (size > MAX_ENVELOPE_BYTES) throw new Error('The Run dispatch exceeds 64 KiB');
+    if (size > MAX_ENVELOPE_BYTES) throw new Error(`The ${label} exceeds 64 KiB`);
     chunks.push(bytes);
   }
   let value: unknown;
   try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-  catch { throw new Error('Supply one JSON Run dispatch on stdin'); }
+  catch { throw new Error(`Supply one JSON ${label} on stdin`); }
+  return value;
+}
+
+async function readDispatch(): Promise<LocalRunDispatch> {
+  const value = await readEnvelope('Run dispatch');
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Run dispatch');
   return value as LocalRunDispatch;
 }
@@ -177,6 +197,18 @@ export const runDeliveryCommand: CommandModule = {
             });
           if (args.json) writeJsonResult({ pending });
           else console.log(pending.length === 0 ? 'Pending Runs delivered' : 'Runs remain queued locally');
+        } catch (error) { handleCliError(error, args.json); }
+      },
+    })
+    .command<DeliveryArgs>({
+      command: 'worker-message',
+      describe: 'Deliver an admitted Worker message or read its receipt using a JSON envelope on stdin',
+      builder: deliveryOptions,
+      handler: async args => {
+        try {
+          const result = await executeWorkerDeviceMessage(await readEnvelope('Worker message'), args);
+          if (args.json) writeJsonResult(result);
+          else console.log(result.status === 'replied' ? result.reply : result.status);
         } catch (error) { handleCliError(error, args.json); }
       },
     })

@@ -20,6 +20,7 @@ import type { TaskAgentBinding } from '../tasks/TaskAgentBinding';
 import { DEFAULT_TASK_AGENT } from '../tasks/TaskAgentBinding';
 import { LocalStorageLockBusyError } from './PiDurableStorageLock';
 import { runExecutionScopeKey, type RunProjectionScope } from './RunProjectionOutbox';
+import type { SuperAgentControlBinding } from './SuperAgentControlContext';
 
 export function nativeAcpDeviceStorageRoot(reviewRoot: string): string {
   return path.join(reviewRoot, 'native-acp');
@@ -83,6 +84,15 @@ export class InstalledAcpDevices {
       'syncNextLocalRunProjection' | 'isProjectedRunCancellationRequested' | 'createRunApprovalSource' |
       'loadTask'> & Partial<Pick<PodChatKitStore, 'loadCommittedTask'>>;
     authorizeScheduledTask(task: Pick<TaskRecordData, 'authBinding'>, context: StoreContext): Promise<boolean>;
+    resolveSuperAgentControl?(input: {
+      runId: string;
+      taskId?: string;
+      threadId: string;
+      workspace: string;
+      scope: RunProjectionScope;
+      context: StoreContext;
+      signal: AbortSignal;
+    }): Promise<SuperAgentControlBinding | undefined>;
   }) {}
 
   public start(replayEvent?: ReplayTaskEvent, reconcilePairings?: (signal: AbortSignal) => Promise<void>): void {
@@ -495,6 +505,7 @@ export class InstalledAcpDevices {
         const context = await this.resolveContext(scope, signal);
         return context ? pod.isProjectedRunCancellationRequested(runId, { ...scope, attemptId }, context, signal) : false;
       },
+      ...(this.options.resolveSuperAgentControl ? { resolveSuperAgentControl: this.options.resolveSuperAgentControl } : {}),
     }).catch(error => {
       this.devices.delete(key);
       if (error instanceof LocalStorageLockBusyError) return undefined;

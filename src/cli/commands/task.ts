@@ -28,6 +28,7 @@ interface TaskDispatchArgs extends TaskBaseArgs {
   workspace?: string;
   model?: string;
   runner?: string;
+  'execution-device'?: string;
   'notify-on-finish'?: boolean;
   'wait-for-completion'?: boolean;
 }
@@ -49,6 +50,7 @@ export interface TaskDispatchClientInput {
   workspace?: string;
   model?: string;
   runner?: string;
+  executionDeviceId?: string;
   notifyOnFinish?: boolean;
   waitForCompletion?: boolean;
 }
@@ -139,6 +141,9 @@ export function buildTaskDispatchSparqlUpdate(input: TaskDispatchClientInput): s
   }
   if (input.runner?.trim()) {
     metaPredicates.push(`udfs:runner ${formatSparqlLiteral(input.runner.trim())}`);
+  }
+  if (input.executionDeviceId?.trim()) {
+    metaPredicates.push(`udfs:executionDeviceId ${formatSparqlLiteral(input.executionDeviceId.trim())}`);
   }
   if (typeof input.notifyOnFinish === 'boolean') {
     metaPredicates.push(`udfs:notifyOnFinish ${input.notifyOnFinish ? 'true' : 'false'}`);
@@ -277,6 +282,10 @@ const dispatchCommand: CommandModule<object, TaskDispatchArgs> = {
         type: 'string',
         description: 'Optional runner binding (e.g. pi:pi)',
       })
+      .option('execution-device', {
+        type: 'string',
+        description: 'Verified execution device for a managed SuperAgent Worker',
+      })
       .option('notify-on-finish', {
         type: 'boolean',
         default: true,
@@ -299,6 +308,7 @@ const dispatchCommand: CommandModule<object, TaskDispatchArgs> = {
         workspace: argv.workspace,
         model: argv.model,
         runner: argv.runner,
+        executionDeviceId: argv['execution-device'],
         notifyOnFinish: argv['notify-on-finish'],
         ...(typeof argv['wait-for-completion'] === 'boolean'
           ? { waitForCompletion: argv['wait-for-completion'] }

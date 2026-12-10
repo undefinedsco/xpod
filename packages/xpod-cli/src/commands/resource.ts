@@ -128,7 +128,7 @@ async function writeCommand(argv: WriteArgs, method: 'PUT' | 'PATCH'): Promise<v
 
 export const getCommand: CommandModule<object, GetArgs> = {
   command: 'get <path>',
-  describe: 'Read a raw Pod resource',
+  describe: 'Read a file or resource from your Pod',
   builder: (yargs) =>
     resourceOptions<GetArgs>(yargs)
       .positional('path', { type: 'string', demandOption: true, description: 'Pod-root relative path or absolute URL' })
@@ -139,7 +139,7 @@ export const getCommand: CommandModule<object, GetArgs> = {
 
 export const headCommand: CommandModule<object, GetArgs> = {
   command: 'head <path>',
-  describe: 'Read raw Pod resource metadata',
+  describe: 'Inspect metadata headers of a Pod resource',
   builder: (yargs) =>
     resourceOptions<GetArgs>(yargs)
       .positional('path', { type: 'string', demandOption: true, description: 'Pod-root relative path or absolute URL' })
@@ -149,7 +149,7 @@ export const headCommand: CommandModule<object, GetArgs> = {
 
 export const putCommand: CommandModule<object, WriteArgs> = {
   command: 'put <path>',
-  describe: 'Write a raw Pod resource',
+  describe: 'Upload a local file to your Pod',
   builder: (yargs) =>
     resourceOptions<WriteArgs>(yargs)
       .positional('path', { type: 'string', demandOption: true, description: 'Pod-root relative path or absolute URL' })
@@ -161,7 +161,7 @@ export const putCommand: CommandModule<object, WriteArgs> = {
 
 export const patchCommand: CommandModule<object, WriteArgs> = {
   command: 'patch <path>',
-  describe: 'Patch a raw Pod resource',
+  describe: 'Patch a resource in your Pod',
   builder: (yargs) =>
     resourceOptions<WriteArgs>(yargs)
       .positional('path', { type: 'string', demandOption: true, description: 'Pod-root relative path or absolute URL' })
@@ -173,7 +173,7 @@ export const patchCommand: CommandModule<object, WriteArgs> = {
 
 export const deleteCommand: CommandModule<object, DeleteArgs> = {
   command: 'delete <path>',
-  describe: 'Delete a raw Pod resource',
+  describe: 'Delete a resource from your Pod',
   builder: (yargs) =>
     resourceOptions<DeleteArgs>(yargs)
       .positional('path', { type: 'string', demandOption: true, description: 'Pod-root relative path or absolute URL' })
@@ -200,24 +200,25 @@ export const deleteCommand: CommandModule<object, DeleteArgs> = {
 };
 
 export const listCommand: CommandModule<object, ListArgs> = {
-  command: 'list <path>',
-  describe: 'List a raw Pod container resource',
+  command: 'list [path]',
+  describe: 'List files in a Pod container (defaults to Pod root)',
   builder: (yargs) =>
     resourceOptions<ListArgs>(yargs)
-      .positional('path', { type: 'string', demandOption: true, description: 'Pod-root relative container path or absolute URL' })
-      .option('depth', { type: 'number', default: 1, description: 'List depth. Only depth=1 is currently supported.' }),
+      .positional('path', { type: 'string', default: '/', description: 'Pod-root relative container path or absolute URL' })
+      .option('depth', { type: 'number', default: 1, description: 'List depth (currently 1)' }),
   handler: async (argv) => {
     try {
       if (argv.depth !== 1) {
         throw new Error('Only --depth 1 is currently supported.');
       }
+      const rawPath = argv.path?.trim() || '/';
       const context = await requireAuthContext(argv);
-      const target = resolveResourceTarget(context, argv.path.endsWith('/') ? argv.path : `${argv.path}/`);
+      const target = resolveResourceTarget(context, rawPath.endsWith('/') ? rawPath : `${rawPath}/`);
       const response = await fetchResource(context, target, {
         method: 'GET',
         headers: { Accept: 'text/turtle' },
       });
-      ensureOk(response, response.status === 404 ? 'resource_not_found' : 'container_list_failed', `Failed to list ${argv.path}`);
+      ensureOk(response, response.status === 404 ? 'resource_not_found' : 'container_list_failed', `Failed to list ${rawPath}`);
       const turtle = await response.text();
       const resources = parseContainedResources(turtle, target.resourceUrl).map((url) => ({
         url,
@@ -229,6 +230,10 @@ export const listCommand: CommandModule<object, ListArgs> = {
       };
       if (argv.json) {
         writeJsonResult(data);
+        return;
+      }
+      if (resources.length === 0) {
+        console.log('(empty)');
         return;
       }
       for (const resource of resources) {

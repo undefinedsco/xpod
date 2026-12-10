@@ -71,6 +71,39 @@ export type LocalRunApprovalCandidate = Omit<LocalRunApprovalBinding, 'submissio
   submissionId?: number;
 };
 
+export type LocalWorkerMessageReceipt =
+  | { status: 'queued' | 'received' }
+  | { status: 'replied'; reply: string }
+  | { status: 'closed' | 'missing' };
+
+export interface ClaimedWorkerMessage {
+  messageId: string;
+  text: string;
+}
+
+export interface LocalWorkerMessageInbox {
+  acceptWorkerMessage(input: { runId: string; messageId: string; text: string; active: boolean }): LocalWorkerMessageReceipt;
+  readWorkerMessageReceipt(input: { runId: string; messageId: string; active: boolean }): LocalWorkerMessageReceipt;
+  readWorkerMessages(input: { runId: string; attemptId: string; claimKey: string; limit?: number }): ClaimedWorkerMessage[];
+  replyWorkerMessage(input: { runId: string; attemptId: string; messageId: string; reply: string }): void;
+  handoffWorkerInboxToAttempt(input: { runId: string; newAttemptId: string; newRunner?: string }): {
+    previousAttemptId: string;
+    resetMessageIds: string[];
+    pendingMessageIds: string[];
+  };
+}
+
+interface StoredWorkerMessage {
+  message_id: string;
+  text: string;
+  status: string;
+  claimed_by: string | null;
+  claimed_attempt_id: string | null;
+  replied_attempt_id: string | null;
+  reply: string | null;
+  created_seq: number;
+}
+
 interface StoredNativeSubmission {
   conversation_id: number;
   submission_id: number | null;
@@ -129,6 +162,15 @@ export class LocalRunDispatchStore {
         failure_reason TEXT,
         PRIMARY KEY (scope, request_id)
       );
+      CREATE TABLE IF NOT EXISTS local_run_worker_messages (
+        scope TEXT NOT NULL, run_id TEXT NOT NULL, message_id TEXT NOT NULL,
+        text TEXT NOT NULL, status TEXT NOT NULL,
+        claimed_by TEXT, claimed_attempt_id TEXT, replied_attempt_id TEXT,
+        reply TEXT, created_seq INTEGER NOT NULL,
+        PRIMARY KEY (scope, run_id, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS local_run_worker_messages_claim
+        ON local_run_worker_messages (scope, run_id, claimed_by, created_seq);
     `);
     // Existing devices predate the typed failure reason. Add the nullable
     // column in place; every unrelated history row keeps `NULL`.
@@ -572,6 +614,209 @@ export class LocalRunDispatchStore {
     if (result.changes !== 1) throw new Error('Terminal projection does not match the native Run binding');
   }
 
+  /** Enqueue a message in the Harness-neutral device inbox keyed by (runId, deviceId, messageId). */
+  public acceptWorkerMessage(input: {
+    runId: string;
+    messageId: string;
+    text: string;
+    active: boolean;
+  }): LocalWorkerMessageReceipt {
+    if (!isWorkerMessageId(input.messageId) || !input.text.trim() || Buffer.byteLength(input.text, 'utf8') > 4096) {
+      throw new Error('Invalid Worker message');
+    }
+    return this.db.transaction((): LocalWorkerMessageReceipt => {
+      const accepted = this.incomingByRunId(input.runId);
+      if (!accepted) return { status: 'closed' };
+      const existing = this.workerMessageRow(input.runId, input.messageId);
+      if (existing) {
+        if (existing.text !== input.text) {
+          throw new Error('Worker message ID already names different text');
+        }
+        if (existing.reply !== null) return { status: 'replied', reply: existing.reply };
+        if (!input.active) return { status: 'closed' };
+        if (existing.status === 'received') return { status: 'received' };
+        return { status: 'queued' };
+      }
+      if (!input.active) return { status: 'closed' };
+      const stats = this.db.prepare<{ count: number; max_seq: number | null }>(`
+        SELECT COUNT(*) AS count, MAX(created_seq) AS max_seq
+        FROM local_run_worker_messages WHERE scope = ? AND run_id = ?
+      `).get(this.scopeKey, input.runId);
+      if ((stats?.count ?? 0) >= 32) {
+        throw new Error('Worker message inbox limit reached');
+      }
+      const nextSeq = (stats?.max_seq ?? 0) + 1;
+      this.db.prepare(`
+        INSERT INTO local_run_worker_messages (
+          scope, run_id, message_id, text, status, claimed_by, claimed_attempt_id, replied_attempt_id, reply, created_seq
+        ) VALUES (?, ?, ?, ?, 'queued', NULL, NULL, NULL, NULL, ?)
+      `).run(this.scopeKey, input.runId, input.messageId, input.text, nextSeq);
+      return { status: 'queued' };
+    })();
+  }
+
+  /** Read message receipt from the Harness-neutral device inbox without coupling identity to attemptId. */
+  public readWorkerMessageReceipt(input: {
+    runId: string;
+    messageId: string;
+    active: boolean;
+  }): LocalWorkerMessageReceipt {
+    if (!isWorkerMessageId(input.messageId)) return { status: 'missing' };
+    const accepted = this.incomingByRunId(input.runId);
+    if (!accepted) return { status: 'missing' };
+    const row = this.workerMessageRow(input.runId, input.messageId);
+    if (!row) return { status: 'missing' };
+    if (row.reply !== null) return { status: 'replied', reply: row.reply };
+    if (!input.active) return { status: 'closed' };
+    if (row.status === 'received') return { status: 'received' };
+    return { status: 'queued' };
+  }
+
+  /**
+   * Claim queued Worker messages idempotently by (runId, claimKey).
+   *
+   * If a Harness crashes after SQLite marks messages `received` under `claimKey`
+   * but before the Harness persists its tool result, replaying with the same
+   * `claimKey` returns the exact same batch of messages.
+   */
+  public readWorkerMessages(input: {
+    runId: string;
+    attemptId: string;
+    claimKey: string;
+    limit?: number;
+  }): ClaimedWorkerMessage[] {
+    if (!isDispatchLabel(input.attemptId) || !isDispatchLabel(input.claimKey)) {
+      throw new Error('Invalid Worker message read claim');
+    }
+    const limit = Math.max(1, Math.min(32, Math.floor(input.limit ?? 4)));
+    return this.db.transaction((): ClaimedWorkerMessage[] => {
+      const accepted = this.incomingByRunId(input.runId);
+      if (!accepted || accepted.attempt_id !== input.attemptId) {
+        throw new Error('Stale execution attempt cannot read Worker messages');
+      }
+      const prior = this.db.prepare<Pick<StoredWorkerMessage, 'message_id' | 'text'>>(`
+        SELECT message_id, text FROM local_run_worker_messages
+        WHERE scope = ? AND run_id = ? AND claimed_by = ?
+        ORDER BY created_seq ASC
+      `).all(this.scopeKey, input.runId, input.claimKey);
+      if (prior.length > 0) {
+        return prior.map(row => ({ messageId: row.message_id, text: row.text }));
+      }
+      const next = this.db.prepare<Pick<StoredWorkerMessage, 'message_id' | 'text'>>(`
+        SELECT message_id, text FROM local_run_worker_messages
+        WHERE scope = ? AND run_id = ? AND status = 'queued'
+        ORDER BY created_seq ASC LIMIT ?
+      `).all(this.scopeKey, input.runId, limit);
+      if (next.length === 0) return [];
+      const mark = this.db.prepare(`
+        UPDATE local_run_worker_messages
+        SET status = 'received', claimed_by = ?, claimed_attempt_id = ?
+        WHERE scope = ? AND run_id = ? AND message_id = ? AND status = 'queued'
+      `);
+      for (const row of next) {
+        mark.run(input.claimKey, input.attemptId, this.scopeKey, input.runId, row.message_id);
+      }
+      return next.map(row => ({ messageId: row.message_id, text: row.text }));
+    })();
+  }
+
+  /**
+   * Record a Worker reply with active-attempt write fencing.
+   *
+   * Inbox and receipt identity exclude `attemptId`, but only the currently
+   * active execution attempt may write a reply; stale zombie Harness attempts
+   * are rejected.
+   */
+  public replyWorkerMessage(input: {
+    runId: string;
+    attemptId: string;
+    messageId: string;
+    reply: string;
+  }): void {
+    if (!isDispatchLabel(input.attemptId) || !isWorkerMessageId(input.messageId) ||
+        !input.reply.trim() || Buffer.byteLength(input.reply, 'utf8') > 4096) {
+      throw new Error('Invalid Worker message reply');
+    }
+    this.db.transaction(() => {
+      const accepted = this.incomingByRunId(input.runId);
+      if (!accepted || accepted.attempt_id !== input.attemptId) {
+        throw new Error('Stale execution attempt cannot reply to Worker message');
+      }
+      const row = this.workerMessageRow(input.runId, input.messageId);
+      if (!row || (row.status !== 'received' && row.status !== 'replied')) {
+        throw new Error('Read the Worker message before replying');
+      }
+      if (row.reply !== null && row.reply !== input.reply) {
+        throw new Error('Worker message already has a different reply');
+      }
+      if (row.reply === input.reply) return;
+      this.db.prepare(`
+        UPDATE local_run_worker_messages
+        SET status = 'replied', reply = ?, replied_attempt_id = ?
+        WHERE scope = ? AND run_id = ? AND message_id = ?
+      `).run(input.reply, input.attemptId, this.scopeKey, input.runId, input.messageId);
+    })();
+  }
+
+  /**
+   * Advance a Run to a new same-environment Harness attempt and reset any
+   * `received && reply IS NULL` inbox messages back to `queued` so the new
+   * Harness attempt can claim and answer them. Already `replied` messages are
+   * preserved unchanged.
+   */
+  public handoffWorkerInboxToAttempt(input: {
+    runId: string;
+    newAttemptId: string;
+    newRunner?: string;
+  }): { previousAttemptId: string; resetMessageIds: string[]; pendingMessageIds: string[] } {
+    if (!isDispatchLabel(input.newAttemptId)) {
+      throw new Error('Invalid replacement execution attempt');
+    }
+    return this.db.transaction(() => {
+      const accepted = this.incomingByRunId(input.runId);
+      if (!accepted?.attempt_id) {
+        throw new Error('Local Run has not been durably accepted');
+      }
+      const previousAttemptId = accepted.attempt_id;
+      let nextProjection = accepted.projection;
+      if (input.newRunner !== undefined) {
+        const seed = validateProjectionSeed({
+          ...(JSON.parse(accepted.projection) as LocalRunProjectionSeed),
+          runner: input.newRunner,
+        });
+        nextProjection = JSON.stringify(seed);
+      }
+      this.db.prepare(`
+        UPDATE local_run_accepted SET attempt_id = ?, projection = ?
+        WHERE scope = ? AND request_id = ?
+      `).run(input.newAttemptId, nextProjection, this.scopeKey, accepted.request_id);
+      const unreplied = this.db.prepare<{ message_id: string }>(`
+        SELECT message_id FROM local_run_worker_messages
+        WHERE scope = ? AND run_id = ? AND status = 'received' AND reply IS NULL
+          AND (claimed_attempt_id IS NULL OR claimed_attempt_id != ?)
+        ORDER BY created_seq ASC
+      `).all(this.scopeKey, input.runId, input.newAttemptId);
+      if (unreplied.length > 0) {
+        this.db.prepare(`
+          UPDATE local_run_worker_messages
+          SET status = 'queued', claimed_by = NULL, claimed_attempt_id = NULL
+          WHERE scope = ? AND run_id = ? AND status = 'received' AND reply IS NULL
+            AND (claimed_attempt_id IS NULL OR claimed_attempt_id != ?)
+        `).run(this.scopeKey, input.runId, input.newAttemptId);
+      }
+      const pending = this.db.prepare<{ message_id: string }>(`
+        SELECT message_id FROM local_run_worker_messages
+        WHERE scope = ? AND run_id = ? AND status = 'queued'
+        ORDER BY created_seq ASC
+      `).all(this.scopeKey, input.runId);
+      return {
+        previousAttemptId,
+        resetMessageIds: unreplied.map(row => row.message_id),
+        pendingMessageIds: pending.map(row => row.message_id),
+      };
+    })();
+  }
+
   private assertAccepted(receipt: LocalRunDispatchReceipt): void {
     const row = this.incoming(receipt.requestId);
     if (!row || row.run_id !== receipt.runId || row.target_device_id !== receipt.targetDeviceId ||
@@ -594,6 +839,18 @@ export class LocalRunDispatchStore {
   private incoming(requestId: string): StoredDispatch | undefined {
     return this.db.prepare<StoredDispatch>('SELECT * FROM local_run_accepted WHERE scope = ? AND request_id = ?')
       .get(this.scopeKey, requestId);
+  }
+
+  private incomingByRunId(runId: string): StoredDispatch | undefined {
+    return this.db.prepare<StoredDispatch>('SELECT * FROM local_run_accepted WHERE scope = ? AND run_id = ?')
+      .get(this.scopeKey, runId);
+  }
+
+  private workerMessageRow(runId: string, messageId: string): StoredWorkerMessage | undefined {
+    return this.db.prepare<StoredWorkerMessage>(`
+      SELECT message_id, text, status, claimed_by, claimed_attempt_id, replied_attempt_id, reply, created_seq
+      FROM local_run_worker_messages WHERE scope = ? AND run_id = ? AND message_id = ?
+    `).get(this.scopeKey, runId, messageId);
   }
 }
 
@@ -731,6 +988,10 @@ function isInExecutionPod(value: unknown, root: string): boolean {
 
 function isDispatchLabel(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 256 && value.trim() === value;
+}
+
+function isWorkerMessageId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 }
 
 function isNativeId(value: number): boolean {

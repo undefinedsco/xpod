@@ -9,6 +9,7 @@ import type { StoreContext } from '../chatkit/store';
 import type { WorkspaceRef } from '../workspace/types';
 import type { AcpPermissionBridge } from '../chatkit/runtime/AcpAgentRuntime';
 import type { RunProjectionScope } from './RunProjectionOutbox';
+import type { SuperAgentControlBinding } from './SuperAgentControlContext';
 
 export const XPOD_RUN_FINISHED_EVENT = 'xpod/run.finished';
 export const XPOD_RUN_CANCEL_REQUESTED_EVENT = 'xpod/run.cancel_requested';
@@ -104,6 +105,8 @@ export interface RunExecutionInput {
     attemptId: string;
     requiresExistingSession?: true;
     permissionBridge?: AcpPermissionBridge;
+    /** Optional neutral SuperAgent control binding for `acp:*` SuperAgent runs. */
+    superAgentControl?: SuperAgentControlBinding;
     /** Confirms the native agent returned a successful terminal prompt result for this attempt. */
     confirmTurnCompleted?: () => void;
   }>;
