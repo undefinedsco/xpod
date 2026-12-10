@@ -110,7 +110,9 @@ export function deriveApiProducerGraph(input:ApiGraphInput){
  if(mode==='api-ui-root-minimal-v2'&&(!root.catalogs?.['api-producer']||!api.manifest.devDependencies?.semver))return fail('package-owned API build declarations and catalog required before root-minimal recipe');
  const callWorkspaces=new Set<string>();const callVisit=(name:string)=>{if(callWorkspaces.has(name))return;const row=workspaces.get(name);if(!row)return fail('API/UI declared workspace missing');callWorkspaces.add(name);for(const kind of groups)for(const [dependency,range] of Object.entries(row.manifest[kind]??{}) as [string,string][])if(range.startsWith('workspace:'))callVisit(dependency);};callVisit(api.manifest.name);callVisit(ui.manifest.name);
  const selected=new Map<string,{path:string;manifest:Manifest}>(),edges:Array<{from:string;name:string;range:string;kind:string;lockKey?:string;optional:boolean;selected?:boolean}> = [];
- const registry=new Map<string,{lockKey:string;identity:string;integrity?:string;platform:unknown;architecture:unknown;optionalPeers:unknown}>();
+ const registry=new Map<string,{lockKey:string;identity:string;installedIdentity?:string;integrity?:string;platform:unknown;architecture:unknown;optionalPeers:unknown}>();
+ // Local vendor archives lock as name@./vendor/x.tgz; installs report the archive's own version.
+ const localVersions=new Map<string,string>();
  const workspaceEdges=new Map<string,Set<string>>();
  const visitWorkspace=(name:string)=>{const row=workspaces.get(name);if(!row)return fail('workspace missing');if(selected.has(name))return;selected.set(name,row);workspaceEdges.set(name,new Set());visitDeclarations(name,row.manifest,true);};
  const visitLock=(key:string)=>{
@@ -118,7 +120,7 @@ export function deriveApiProducerGraph(input:ApiGraphInput){
   const row=lock.packages[key],declared=lockDeclarations(row);if(!declared)return fail('lock node malformed');
   const workspace=/^(.+)@workspace:(.*)$/u.exec(row[0]);if(workspace){const actual=workspaces.get(workspace[1]!);if(!actual||actual.path!==workspace[2])return fail('workspace lock target differs');visitWorkspace(workspace[1]!);return;}
   const meta:any=declared,integrity=row[row.length-1];
-  registry.set(key,{lockKey:key,identity:row[0],...(typeof integrity==='string'&&/^sha512-[A-Za-z0-9+/]{86}==$/u.test(integrity)?{integrity}:{}),platform:meta.os??null,architecture:meta.cpu??null,optionalPeers:meta.optionalPeers??[]});
+  registry.set(key,{lockKey:key,identity:row[0],...(localVersions.has(key)?{installedIdentity:row[0].slice(0,row[0].lastIndexOf('@'))+'@'+localVersions.get(key)}:{}),...(typeof integrity==='string'&&/^sha512-[A-Za-z0-9+/]{86}==$/u.test(integrity)?{integrity}:{}),platform:meta.os??null,architecture:meta.cpu??null,optionalPeers:meta.optionalPeers??[]});
   if(!registry.get(key)!.integrity)pending.add('non-registry-or-unpinned-node:'+key);
   // Registry devDependencies are not installed transitively; workspace dev tools are.
   visitDeclarations(key,meta,false);
@@ -142,7 +144,9 @@ export function deriveApiProducerGraph(input:ApiGraphInput){
         || identity!==name+'@'+rootResolution.slice(5)) return fail('local resolution differs: '+name);
       const archive=read(rootResolution.slice(7));
       const sri='sha512-'+createHash('sha512').update(archive).digest('base64');
-      if (lock.packages[key].at(-1)!==sri || inspectTarballBuffer(archive).manifest.name!==name) return fail('local resolution archive differs: '+name);
+      const manifest=lock.packages[key].at(-1)===sri?inspectTarballBuffer(archive).manifest as {name:string;version?:unknown}:undefined;
+      if (manifest?.name!==name || typeof manifest.version!=='string') return fail('local resolution archive differs: '+name);
+      localVersions.set(key,manifest.version);
     } else if(at>0&&!identity.includes('@workspace:')&&!range.startsWith('npm:')&&!/^(?:git|https?|file|link|github):/u.test(range)&&!satisfies(identity.slice(at+1),lock.overrides?.[name]??range,{includePrerelease:true})){if(kind==='peerDependencies')pending.add('installed-peer-range-and-resolution-unverified:'+owner+' -> '+name);else return fail('lock range differs: '+owner+' -> '+name);}
     if(workspace&&identity===name+'@workspace:'+workspace.path){workspaceEdges.get(owner)?.add(name);visitWorkspace(name);}else visitLock(key);
    }

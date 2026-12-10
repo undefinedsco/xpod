@@ -8,6 +8,8 @@ import limits from './module-artifact-limits.json';
 import {exactVersion} from './publication-manifest';
 import {satisfies} from 'semver';
 import {createHash} from 'node:crypto';
+// Lock identity, or the archive identity a local vendor resolution installs as.
+const installedIdentity=(node:any):string|undefined=>node?.installedIdentity??node?.identity;
 const identityFailurePrefix='API scoped dependencies: actual installed package differs from exact lock identity: ';
 const peerRangeFailurePrefix='API scoped dependencies: actual peer provider does not satisfy immutable declared range: ';
 export interface ApiPeerProviderObservation {
@@ -236,19 +238,19 @@ export function inspectApiInstalledGraph(input:{root:string;graph:any;readWorksp
    need(actual===inside(realpathSync(path.join(root,workspace.path)))&&equal(value,input.readWorkspaceManifest(workspace.path)),'actual workspace manifest/path differs');record(actual,value);visit(edge.name,actual);return true;
   }
   need(node&&typeof node.identity==='string'&&typeof node.integrity==='string'&&/^sha512-[A-Za-z0-9+/]{86}==$/u.test(node.integrity),'required registry edge lacks immutable lock identity');
-  const at=node.identity.lastIndexOf('@'),exact=at>0&&value.name===node.identity.slice(0,at)&&value.version===node.identity.slice(at+1);
+  const installed=installedIdentity(node)!,at=installed.lastIndexOf('@'),exact=at>0&&value.name===installed.slice(0,at)&&value.version===installed.slice(at+1);
   if(exact){bindRegistry(actual,value,node,edge.lockKey);visit(edge.lockKey,actual);return true;}
   // Exact locked peers retain the existing installed-identity contract. The
   // immutable graph separately retains unresolved peer-range obligations. Only
   // selecting a different actual provider adds this range admission condition.
-  if(peer&&!(typeof edge.range==='string'&&typeof value.version==='string'&&satisfies(value.version,edge.range)))throw Error(peerRangeFailurePrefix+identityFailureContext(owner,edge,node.identity,value,directory,actual,binding!.named,peerRangeFailurePrefix));
+  if(peer&&!(typeof edge.range==='string'&&typeof value.version==='string'&&satisfies(value.version,edge.range)))throw Error(peerRangeFailurePrefix+identityFailureContext(owner,edge,installed,value,directory,actual,binding!.named,peerRangeFailurePrefix));
   if(peer&&!finalPeer)return false;
   let proven=peer?boundRegistry.get(actual):undefined;let payloadCopy:ApiPeerProviderObservation['payloadCopy'];
   if(peer&&!proven){
    const anchors:[string,Map<string,{integrity:string;manifestProjectionSha256:string}>][]=[];let anchorBytes=0;
-   for(const[directory,bindings]of anchorRegistry){checkPayload();if(directory===actual||![...bindings].some(([key])=>registry.get(key)?.identity===value.name+'@'+value.version))continue;anchorBytes+=Buffer.byteLength(directory)+128;for(const key of bindings.keys())anchorBytes+=Buffer.byteLength(key)+128;need(anchorBytes<=limits.metadataBytes,'copy provider metadata bound');anchors.push([directory,bindings]);}
+   for(const[directory,bindings]of anchorRegistry){checkPayload();if(directory===actual||![...bindings].some(([key])=>installedIdentity(registry.get(key))===value.name+'@'+value.version))continue;anchorBytes+=Buffer.byteLength(directory)+128;for(const key of bindings.keys())anchorBytes+=Buffer.byteLength(key)+128;need(anchorBytes<=limits.metadataBytes,'copy provider metadata bound');anchors.push([directory,bindings]);}
    if(anchors.length){
-    const integrities=new Set(anchors.flatMap(([,bindings])=>[...bindings].map(([key,row])=>{need(registry.get(key)?.identity===value.name+'@'+value.version,'physical provider context identity differs');return row.integrity;})));need(integrities.size===1,'copy provider has conflicting immutable integrity');
+    const integrities=new Set(anchors.flatMap(([,bindings])=>[...bindings].map(([key,row])=>{need(installedIdentity(registry.get(key))===value.name+'@'+value.version,'physical provider context identity differs');return row.integrity;})));need(integrities.size===1,'copy provider has conflicting immutable integrity');
     const actualPayload=payload(actual),providerDirectories:string[]=[];const matched=new Map<string,{integrity:string;manifestProjectionSha256:string}>();
     for(const[directory,bindings]of anchors){const originalPayload=payload(directory);need(actualPayload.sha256===originalPayload.sha256&&actualPayload.files===originalPayload.files&&actualPayload.bytes===originalPayload.bytes,'actual peer package payload differs from proven provider');providerDirectories.push(path.relative(root,directory));for(const[key,row]of bindings)matched.set(key,row);}
     actualPayload.guard();for(const[directory]of anchors)payload(directory).guard();
@@ -259,10 +261,10 @@ export function inspectApiInstalledGraph(input:{root:string;graph:any;readWorksp
    }
   }
   if(proven?.size){
-   need(at>0&&value.name===node.identity.slice(0,at),'actual peer provider package name differs from immutable declared identity');
+   need(at>0&&value.name===installed.slice(0,at),'actual peer provider package name differs from immutable declared identity');
    const projection=createHash('sha256').update(JSON.stringify(value)).digest('hex'),providerKeys:string[]=[];let integrity:string|undefined,keyBytes=0;
    for(const [key,before]of proven){
-    const provider=registry.get(key);need(provider?.identity===value.name+'@'+value.version&&before.manifestProjectionSha256===projection,'actual peer provider differs from selected physical binding');
+    const provider=registry.get(key);need(installedIdentity(provider)===value.name+'@'+value.version&&before.manifestProjectionSha256===projection,'actual peer provider differs from selected physical binding');
     need(integrity===undefined||integrity===before.integrity,'actual peer provider has ambiguous immutable integrity');integrity=before.integrity;
     keyBytes+=Buffer.byteLength(key)+4;need(keyBytes<=limits.metadataBytes,'actual peer context metadata bound');providerKeys.push(key);
    }
@@ -273,7 +275,7 @@ export function inspectApiInstalledGraph(input:{root:string;graph:any;readWorksp
    return true;
   }
   if(peer&&!requireProof)return false;
-  throw Error(identityFailurePrefix+identityFailureContext(owner,edge,node.identity,value,directory,actual,binding!.named));
+  throw Error(identityFailurePrefix+identityFailureContext(owner,edge,installed,value,directory,actual,binding!.named));
  };
  for(const row of workspaces.values()){
   if(!row.path)continue;const directory=inside(realpathSync(path.join(root,row.path))),actual=manifest(directory);need(equal(actual,input.readWorkspaceManifest(row.path)),'source workspace manifest changed');workspacePackages.push({name:row.name,directory});visit(row.name,directory);
