@@ -203,6 +203,7 @@ describe('runLoginFlow interactive experience', () => {
     let chosenServer = '';
     const result = await runLoginFlow({
       isInteractive: true,
+      platform: 'darwin',
       timeZone: 'Asia/Shanghai',
       env: {},
       writeLine: (line) => lines.push(line),
@@ -240,6 +241,7 @@ describe('runLoginFlow interactive experience', () => {
 
     const result = await runLoginFlow({
       isInteractive: true,
+      platform: 'darwin',
       timeZone: 'Asia/Shanghai',
       env: {},
       writeLine: (line) => lines.push(line),
