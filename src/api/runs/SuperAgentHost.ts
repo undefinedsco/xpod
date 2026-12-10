@@ -17,6 +17,7 @@ import { TaskStatus, TaskTriggerKind } from '../tasks/schema';
 import type { CreateTaskInput, CreateTaskResult } from '../tasks/TaskService';
 import type { TaskRecordData, TaskStore } from '../tasks/store';
 import type { AgentRole } from './AgentRuntimeTypes';
+import { resolveSwarmWorkerToolPolicy } from './SwarmTierPolicy';
 import {
   CausalChainError,
   readCausalChain,
@@ -356,8 +357,11 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
 
     const parentBudget = readBudgetLimits(parentTask?.metadata?.budget);
     const inheritedBudget = clampInheritedBudget(parentBudget, input.budget);
+    const swarmPolicy = input.swarmRole
+      ? resolveSwarmWorkerToolPolicy({ swarmRole: input.swarmRole, disallowedTools: input.disallowedTools })
+      : undefined;
     const disallowedTools = Array.from(new Set([
-      ...(input.disallowedTools ?? []),
+      ...(swarmPolicy ? swarmPolicy.disallowedTools : (input.disallowedTools ?? [])),
       ...SUPERAGENT_ORCHESTRATION_TOOL_NAMES,
     ]));
 
@@ -401,6 +405,8 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
         ...(input.allowedTools?.length ? { allowedTools: input.allowedTools } : {}),
         disallowedTools,
         ...(input.model?.trim() ? { model: input.model.trim() } : {}),
+        ...(input.modelTier?.trim() ? { modelTier: input.modelTier.trim() } : {}),
+        ...(input.swarmRole ? { swarmRole: input.swarmRole } : {}),
         ...(inheritedBudget ? { budget: inheritedBudget } : {}),
       },
     }, executionContext);

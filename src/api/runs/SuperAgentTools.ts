@@ -1,6 +1,7 @@
 import type { StoreContext } from '../chatkit/store';
 import { isWorkspaceRef, type WorkspaceRef } from '../workspace/types';
 import type { AgentRole } from './AgentRuntimeTypes';
+import type { SwarmWorkerRole } from './SwarmTierPolicy';
 import {
   advanceCausalChain,
   CausalChainError,
@@ -92,6 +93,10 @@ export interface DispatchWorkerTaskHostInput {
   allowedTools?: string[];
   disallowedTools?: string[];
   model?: string;
+  /** Optional declarative Swarm model tier (e.g. 'deepseek', 'hydrogen', 'fast', 'balanced', 'strong'). */
+  modelTier?: string;
+  /** Optional Swarm worker specialization (`builder`, `verifier`, `scout`). Read-only roles automatically block write tools. */
+  swarmRole?: SwarmWorkerRole;
   runner?: string;
   /** A verified placement supplied by the controller, never by the model tool. */
   executionDeviceId?: string;
