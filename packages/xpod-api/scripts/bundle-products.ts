@@ -50,7 +50,6 @@ export function normalizeApiMetafile(repoRoot: string, buildCwd: string, metadat
 // Program dependency declarations, resolved through each real importing owner.
 export const apiRuntimeImportDeclarations: ReadonlyArray<{ specifier: string; from?: string; externalize: boolean }> = [
   { from: 'node_modules/inngest/helpers/env.js', specifier: 'cross-fetch', externalize: false },
-  { specifier: '@electric-sql/pglite', externalize: true },
   { specifier: 'awilix', externalize: true },
   { specifier: '@ai-sdk/provider-utils', externalize: true },
   { specifier: '@earendil-works/pi-ai', externalize: true },

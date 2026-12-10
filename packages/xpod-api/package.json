@@ -63,7 +63,6 @@
   },
   "dependencies": {
     "@ai-sdk/provider-utils": "catalog:api-producer",
-    "@electric-sql/pglite": "catalog:api-producer",
     "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.7.0",
     "awilix": "catalog:api-producer",
