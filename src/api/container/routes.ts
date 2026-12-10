@@ -79,6 +79,7 @@ import { registerEmbeddingRoute } from '../handlers/VectorHandler';
 import { registerTaskCredentialRoutes } from '../handlers/TaskCredentialHandler';
 import { registerAiClientConfigurationRoutes } from '../handlers/AiClientConfigurationHandler';
 import { registerDeviceNotificationRuntime, type DeviceNotificationRuntimeOptions } from '../handlers/DeviceNotificationRuntime';
+import { registerSystemNotificationRoutes } from '../handlers/SystemNotificationHandler';
 import { AiClientConfigurationService } from '../service/AiClientConfigurationService';
 import type { EdgeNodeRepository } from '../../identity/drizzle/EdgeNodeRepository';
 import { UsageRepository } from '../../storage/quota/UsageRepository';
@@ -422,6 +423,10 @@ function registerSharedRoutes(
   registerDeviceNotificationRuntime(server, {
     origin: notificationOrigin,
     authorizeTopic: createOwnerOnlyNotificationTopicAuthorizer(notificationOrigin),
+  });
+  registerSystemNotificationRoutes(server, {
+    publicOrigin: notificationOrigin,
+    dataDir: process.env.CSS_ROOT_FILE_PATH?.trim() || undefined,
   });
   registerPodSettingsRoutes(server, {
     podLookupRepository,
