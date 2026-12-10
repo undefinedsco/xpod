@@ -57,17 +57,45 @@ describe('moving build evidence out of the installed API package', () => {
     expect(existsSync(path.join(companion, 'LICENSE'))).toBe(true);
   });
 
+  it('moves AFS source archives and build evidence, keeps licences and platform material, and names the companion in LICENSES.txt', async () => {
+    const base = path.resolve('.test-data/module-release-split'); mkdirSync(base, { recursive: true });
+    const root = mkdtempSync(path.join(base, 'afs-')); roots.push(root);
+    const files: Record<string, string> = {
+      'dist/entry.mjs': 'export {};\n', LICENSE: 'MIT\n', 'LICENSES.txt': 'Notices\n', 'licenses/native/LICENSE-turso.md': 'MIT\n',
+      'platforms/linux-x64/helper/agentfs-pod': 'elf\n', 'platforms/linux-x64/sources/native-source-build.json': '{}\n',
+      'sources/native-source.tar.gz': 'tar\n', 'provenance/native-source-kit.json': '{}\n',
+    };
+    const rows = Object.entries(files).map(([file, body]) => {
+      mkdirSync(path.dirname(path.join(root, 'package', file)), { recursive: true });
+      writeFileSync(path.join(root, 'package', file), body);
+      return { path: file, sha256: createHash('sha256').update(body).digest('hex'), size: Buffer.byteLength(body), mode: 0o644 };
+    });
+    writeFileSync(path.join(root, 'package/package.json'), JSON.stringify({ name: '@undefineds.co/xpod-afs', version: '0.1.0', license: 'MIT',
+      xpodModule: { schemaVersion: 1, id: 'afs', platform: 'any', arch: 'any', entry: 'dist/entry.mjs', files: rows } }));
+    const tarball = path.join(root, 'afs.tgz');
+    expect(spawnSync('tar', ['-czf', tarball, '-C', root, 'package']).status).toBe(0);
+    expect(await splitMaterials(tarball, 'afs', path.join(root, 'afs-materials.tgz'))).toEqual({ moved: 2, kept: 6, materials: '@undefineds.co/xpod-afs-materials' });
+    const runtime = unpack(tarball, path.join(root, 'runtime'));
+    for (const kept of ['licenses/native/LICENSE-turso.md', 'platforms/linux-x64/helper/agentfs-pod', 'platforms/linux-x64/sources/native-source-build.json']) {
+      expect(existsSync(path.join(runtime, kept))).toBe(true);
+    }
+    for (const moved of ['sources/native-source.tar.gz', 'provenance/native-source-kit.json']) expect(existsSync(path.join(runtime, moved))).toBe(false);
+    expect(readFileSync(path.join(runtime, 'LICENSES.txt'), 'utf8')).toContain('@undefineds.co/xpod-afs-materials@0.1.0');
+  });
+
   it('moves evidence only for modules whose notices and source duties are settled', async () => {
-    expect(Object.keys(MATERIAL_RULES)).toEqual(['api']);
+    expect(Object.keys(MATERIAL_RULES)).toEqual(['api', 'afs']);
     const { root, tarball } = apiPackage();
     await expect(splitMaterials(tarball, 'css', path.join(root, 'x.tgz'))).rejects.toThrow('no material rules for module css');
   });
 
-  it('splits the API after the complete package was checked and converted, before it is installed', () => {
+  it('splits API and AFS after the complete package was checked and converted, before it is installed', () => {
     const workflow = parse(readFileSync(path.resolve(import.meta.dir, '../../.github/workflows/module-release.yml'), 'utf8'));
-    const run = workflow.jobs['api-build'].steps.map((step: { run?: string }) => step.run ?? '').join('\n');
-    const check = run.indexOf('check-package.ts'), convert = run.indexOf('dependency-form.ts'), split = run.indexOf('split-materials.ts');
-    expect(check > -1 && check < convert && convert < split).toBe(true);
-    expect(run).toContain('--materials dist/module-release/api-materials.tgz');
+    for (const [job, module] of [['api-build', 'api'], ['afs-merge', 'afs']]) {
+      const run = workflow.jobs[job].steps.map((step: { run?: string }) => step.run ?? '').join('\n');
+      const check = run.indexOf('check-package.ts'), convert = run.indexOf('dependency-form.ts'), split = run.indexOf('split-materials.ts');
+      expect(check > -1 && check < convert && convert < split).toBe(true);
+      expect(run).toContain(`--materials dist/module-release/${module}-materials.tgz`);
+    }
   });
 });

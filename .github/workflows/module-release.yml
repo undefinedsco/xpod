@@ -553,6 +553,8 @@ jobs:
           bun scripts/module-release/stamp-repository.ts .test-data/afs-release/afs-merged.tgz "$staged" "${stamp_args[@]}"
           bun scripts/module-release/check-package.ts "$staged" --module afs --target linux-x64 --out reports/package
           bun scripts/module-release/dependency-form.ts "$staged" dist/module-release/afs.tgz --directory packages/xpod-afs
+          # Source archives and build evidence leave the installed package; LICENSES.txt names the companion (P14).
+          bun scripts/module-release/split-materials.ts dist/module-release/afs.tgz --module afs --materials dist/module-release/afs-materials.tgz
       - uses: actions/upload-artifact@v4
         with:
           name: module-release-afs-package-${{ github.sha }}-${{ github.run_id }}
