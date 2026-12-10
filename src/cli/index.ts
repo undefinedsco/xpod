@@ -2,6 +2,7 @@
 import { ensureSupportedBun } from '../runtime/compat/ensureSupportedBun';
 import { ensureBunUndiciCompat } from '../runtime/compat/ensureBunUndiciCompat';
 import '../runtime/configure-drizzle-solid';
+import './lib/configure-client-sdk';
 import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
 import type { CommandModule } from 'yargs';

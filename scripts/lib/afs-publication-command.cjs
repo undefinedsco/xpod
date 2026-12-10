@@ -45,9 +45,6 @@ function commandBudget(command, args, { cwd, env = {}, label }) {
     if (plan.checkout !== root || plan.temporaryParent !== cwd || !['production-npm-registry','collected-product-archives'].includes(plan.transport)) throw new Error('Fixed AFS plan scope mismatch');
     return { maximumTimeoutMs: require('./afs-consumer-budget.cjs').afsConsumerBudget().consumerRunSeconds * 1000 };
   }
-  if (path.resolve(cwd) === root && command === process.execPath && process.versions.bun && label === 'registry-consumer' && exact('scripts/run-independent-publication.ts', []) && env.REGISTRY_CONSUMER_MODULE === 'afs' && env.INDEPENDENT_PUBLICATION_PHASE === 'registry-consumer-child' && ['prepublish','postpublish'].includes(env.PRODUCT_CONSUMER_STAGE) && ['linux-x64','linux-arm64','darwin-x64','darwin-arm64'].includes(env.REGISTRY_CONSUMER_TARGET)) {
-    return { maximumTimeoutMs: require('./afs-consumer-budget.cjs').afsConsumerBudget(env.PRODUCT_CONSUMER_STAGE).maximumDurationSeconds * 1000 };
-  }
   return ordinary;
 }
 async function runPublicationCommand(command, args, { cwd, env, evidence, label, timeoutMs = 180000, rawLimit = RAW_LIMIT }) {

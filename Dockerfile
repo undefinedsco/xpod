@@ -8,17 +8,9 @@
 #   API_PORT=6301 (cloud) / 5738 (local)
 #
 
-ARG XPOD_QLEVER_LOCAL_RUNTIME_IMAGE
-FROM ${XPOD_QLEVER_LOCAL_RUNTIME_IMAGE} AS qlever-local-runtime
-ARG XPOD_QLEVER_LOCAL_RUNTIME_IMAGE
-RUN printf '%s' "${XPOD_QLEVER_LOCAL_RUNTIME_IMAGE}" \
-    | grep -Eq '^.+@sha256:[0-9a-f]{64}$' \
- || { echo "XPOD_QLEVER_LOCAL_RUNTIME_IMAGE must be an immutable @sha256 image reference" >&2; exit 64; } \
- && test -x /opt/xpod/qlever/bin/xpod_qlever_local_runtime
-
 FROM oven/bun:1.4.2 AS bun
 
-FROM node:22-bookworm AS build
+FROM node:24.23.0-bookworm AS build
 
 # The Xpod application image is TypeScript/Bun. PostgreSQL-native search
 # acceleration, including pgvector or xpod_rdf/QLever-style extensions, is
@@ -35,6 +27,7 @@ WORKDIR /app
 
 COPY package.json bun.lock bunfig.toml ./
 COPY patches ./patches
+COPY vendor/*.tgz ./vendor/
 COPY ui/package.json ./ui/package.json
 COPY desktop/package.json ./desktop/package.json
 COPY packages ./packages
@@ -58,6 +51,7 @@ RUN if [ -n "${XPOD_SOURCE_SHA}" ]; then \
     fi \
  && mkdir /service \
  && tar -xzf .test-data/service-pack/*.tgz -C /service --strip-components=1 \
+ && mkdir -p /service/vendor && cp /app/vendor/*.tgz /service/vendor/ \
  && cd /service && bun install --production --ignore-scripts \
  && node -e "const {execFileSync}=require('node:child_process');const fs=require('node:fs');const dir='/service/node_modules/inngest-cli';const pkg=JSON.parse(fs.readFileSync(dir+'/package.json','utf8'));if(!pkg.scripts||!pkg.scripts.postinstall)throw Error('inngest-cli declares no postinstall lifecycle');const bin=dir+'/bin/inngest';execFileSync(process.execPath,['postinstall.js'],{cwd:dir,stdio:'inherit',env:{...process.env}});const size=fs.existsSync(bin)?fs.statSync(bin).size:0;if(!(size>1048576))throw Error('inngest-cli postinstall left no real executable (size='+size+')');const raw=execFileSync(bin,['--version'],{encoding:'utf8',timeout:60000}).trim();const m=/inngest version ([0-9]+[.][0-9]+[.][0-9]+)/.exec(raw);if(!m)throw Error('inngest-cli --version differs: '+raw);if(m[1]!==pkg.version.trim())throw Error('inngest-cli version mismatch: binary='+m[1]+' package='+pkg.version);console.log('[inngest-cli] installed '+m[1]+' bytes '+size)" \
  && node -e "for (const name of ['refresh','transport','operation-cleanup']) require('/app/scripts/patch-inrupt-authn-' + name + '.js').patchInstalledPackage('/service', {runtimeOnly:true}); require('/app/scripts/patch-jose.js').patchInstalledPackages('/service'); require('/app/patches/comunica-undici-entry.cjs').patchInstalledPackage('/service')" \
@@ -68,13 +62,10 @@ RUN if [ -n "${XPOD_SOURCE_SHA}" ]; then \
     fi \
  && rm -rf /service/runtime-packages
 
-FROM node:22-bookworm-slim AS node-runtime
+# Service execution stays in Bun. Cloud SPARQL reaches QLever through PostgreSQL;
+# SQLite uses the embedded RDF-3X engine in this same application image.
+FROM node:24.23.0-bookworm-slim AS runtime
 
-# Runtime. Use the immutable QLever runtime image as the native ABI authority;
-# Node and Bun are copied in without replacing its native dependency set.
-FROM qlever-local-runtime AS runtime
-
-COPY --from=node-runtime /usr/local /usr/local
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=bun /usr/local/bin/bunx /usr/local/bin/bunx
 
@@ -91,14 +82,12 @@ COPY --from=build /service ./
 
 RUN mkdir -p /app/data /app/logs \
  && mkdir -p /app/node_modules/@undefineds.co \
- && ln -s /app /app/node_modules/@undefineds.co/xpod \
- && test -x /opt/xpod/qlever/bin/xpod_qlever_local_runtime
+ && ln -s /app /app/node_modules/@undefineds.co/xpod
 
 ENV NODE_ENV=production
 ENV XPOD_EDITION=local
 ENV CSS_PORT=5737
 ENV API_PORT=5738
-ENV XPOD_QLEVER_LOCAL_RUNTIME_COMMAND=/opt/xpod/qlever/bin/xpod_qlever_local_runtime
 
 EXPOSE 5737 5738 6300 6301
 

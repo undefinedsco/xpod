@@ -122,58 +122,6 @@ test('actual mandatory shell keeps all bindings and excludes ABI for either disp
   }
 });
 
-test('actual diagnostic shell reuses bindings with its own output, temp root and fresh 120s budget', () => {
-  const f = fixture();
-  const main = f.run(mandatory, 'mandatory.outputs');
-  expect(main.status).toBe(0);
-  writeFileSync(f.clock, '5000');
-  const extra = f.run(diagnostic, 'diagnostic.outputs');
-  expect(extra.status).toBe(0);
-  const [canonical, probe] = f.captures();
-  expect(probe!.argv.filter(token => token === ABI)).toHaveLength(1);
-  expect(bindings(probe!.argv)).toEqual([...bindings(canonical!.argv), ABI]);
-  expect(value(probe!.argv, '--deadline')).toBe('5120');
-  expect(value(probe!.argv, '--out')).toBe(path.join(f.runner, 'service-abi-diagnostic/service-image-originals'));
-  expect(probe!.runnerTemp).toBe(path.join(f.runner, 'service-abi-diagnostic'));
-  expect(probe!.githubOutput).not.toBe(canonical!.githubOutput);
-});
-
-test('failing actual diagnostic shell leaves the canonical master and step outputs unchanged', () => {
-  const f = fixture();
-  const main = f.run(mandatory, 'mandatory.outputs');
-  expect(main.status).toBe(0);
-  const master = path.join(f.runner, 'service-image-originals/service-image-materials.json');
-  const before = readFileSync(master);
-  writeFileSync(f.clock, '5000');
-  const failed = f.run(diagnostic, 'diagnostic.outputs', true);
-  expect(failed.status).toBe(7);
-  expect(failed.outputText).toBe('');
-  expect(readFileSync(master)).toEqual(before);
-  expect(readFileSync(main.output, 'utf8')).toBe(main.outputText);
-  expect(JSON.stringify(doc.jobs.build_image.outputs)).not.toContain('service_abi_diagnostic');
-});
-
-test('only the explicitly isolated diagnostic job, capture and upload may tolerate failure', () => {
-  expect(diagnostic.if).toBe(expression("github.event_name == 'workflow_dispatch' && inputs.service_source_diagnostics == true"));
-  expect(upload).toBeDefined();
-  expect(upload.if).toContain("steps.service_abi_diagnostic.outcome != 'skipped'");
-  const permitted = ['build_image:service_abi_diagnostic', 'build_image:service_abi_diagnostic_upload'];
-  const actual: string[] = [];
-  const jobs: string[] = [];
-  for (const [name, config] of Object.entries<any>(doc.jobs)) {
-    if (config['continue-on-error'] === true) jobs.push(name);
-    for (const step of config.steps ?? []) {
-      if (step['continue-on-error'] === true) actual.push(name + ':' + String(step.id));
-    }
-  }
-  expect(jobs).toEqual(['observe_service_sdk_source']);
-  expect(actual.sort()).toEqual(permitted.sort());
-  expect(upload.with.path).toBe(expression('runner.temp') + '/service-abi-diagnostic/service-image-originals');
-  expect(job.steps.find((step: any) => step.id === 'service_originals_upload').with.path)
-    .toBe(expression('runner.temp') + '/service-image-originals');
-  for (const ref of Object.values(job.outputs)) expect(String(ref)).not.toContain('service_abi_diagnostic');
-});
-
 test('the real producer enforces output ownership under the per-invocation temporary root', () => {
   const f = fixture();
   const isolated = path.join(f.root, 'guard-isolated');

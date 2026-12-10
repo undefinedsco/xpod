@@ -73,9 +73,19 @@ jobs:
           # Use the runner-configured signed Ubuntu sources so apt can fail over
           # across its mirrors; no custom mirror or source/key rewrite.
           if [ "$missing" -eq 1 ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends \
-              g++-12 gcc-12 clang-19 cmake ninja-build
+            # A stalled mirror otherwise eats the whole bound on one package (30 s per
+            # "Ign:"); short timeouts and retries let apt move to its next mirror.
+            apt_opts=(-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=3)
+            for attempt in 1 2 3; do
+              if sudo apt-get "${apt_opts[@]}" update \
+                && sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends \
+                  g++-12 gcc-12 clang-19 cmake ninja-build; then
+                break
+              fi
+              [ "$attempt" -lt 3 ] || exit 1
+              echo "::warning::compiler install attempt $attempt failed; retrying"
+              sleep 10
+            done
           fi
           g++-12 --version | head -1
           clang++-19 --version | head -1
@@ -623,9 +633,19 @@ jobs:
           # Use the runner-configured signed Ubuntu sources so apt can fail over
           # across its mirrors; no custom mirror or source/key rewrite.
           if [ "$missing" -eq 1 ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends \
-              g++-12 gcc-12 clang-19 cmake ninja-build
+            # A stalled mirror otherwise eats the whole bound on one package (30 s per
+            # "Ign:"); short timeouts and retries let apt move to its next mirror.
+            apt_opts=(-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=3)
+            for attempt in 1 2 3; do
+              if sudo apt-get "${apt_opts[@]}" update \
+                && sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends \
+                  g++-12 gcc-12 clang-19 cmake ninja-build; then
+                break
+              fi
+              [ "$attempt" -lt 3 ] || exit 1
+              echo "::warning::compiler install attempt $attempt failed; retrying"
+              sleep 10
+            done
           fi
           g++-12 --version | head -1
           clang++-19 --version | head -1
@@ -905,8 +925,8 @@ jobs:
   # 759379b8d5a3b82cf008e6e42c5742b0305c4dd6: same job id, same single manual
   # operation, same macOS 15 image, same original 120-minute OUTER build budget.
   # The launch helper keeps its own unchanged 60s gateway deadline; no OTHER check
-  # deadline moves. The native input is the retained RC415-era QLever artifact, NOT
-  # the obsolete 021c input. No rc Environment, no kubectl, no production credential,
+  # deadline moves. The current source chooses the packaged runtime.
+  # No rc Environment, no kubectl, no production credential,
   # no account grant, no model call, no publish step: contents/actions are READ-only.
   desktop-launch-diagnostic:
     name: desktop-launch-diagnostic (NOT release acceptance)
@@ -918,23 +938,14 @@ jobs:
       contents: read
       actions: read
     env:
-      # Read-only token for the retained GH API metadata/download. Never echoed.
+      # Read-only token for the native Source material lookup. Never echoed.
       GH_TOKEN: ${{ github.token }}
       # The NEW diagnostic App takes this label; it is not an RC qualification.
       DIAGNOSTIC_CANDIDATE: '0.4.31-rc.415'
-      # Exact retained RC415-era QLever native input, by immutable identity.
-      DIAGNOSTIC_ARTIFACT_ID: '14036640427'
-      DIAGNOSTIC_ARTIFACT_NAME: 'qlever-local-runtime-darwin-arm64-a6e35a647048e448d6b6c9fe48351add52eb3a5f'
-      DIAGNOSTIC_ARTIFACT_SHA256: 'ee68601e33d0a6f10c128ae8a90a80a122bb4bc288c2e4036aa8099598476a76'
-      DIAGNOSTIC_ARTIFACT_SIZE: '358609641'
-      DIAGNOSTIC_RUN_ID: '43423375885'
-      DIAGNOSTIC_RUN_SOURCE_SHA: 'a6e35a647048e448d6b6c9fe48351add52eb3a5f'
-      DIAGNOSTIC_REPOSITORY_ID: '880257842'
       # PROVENANCE ONLY: the rejected RC415 App candidate identity. Never accepted,
       # never compared, never treated as the archive this job produces.
       ORIGINAL_RC415_APP_SHA_PROVENANCE: 'sha256:af38dab0dc6955ab7c54f5b2d14b4e0870258e08479cc1f52495f74e14700e74'
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-      XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT: ${{ github.workspace }}/.test-data/qlever-runtime/qlever-local-runtime-darwin-arm64.tar.gz
     steps:
       - uses: actions/checkout@v4
         with:
@@ -955,68 +966,17 @@ jobs:
             printf 'diagnosticSourceSha=%s\n' "$GITHUB_SHA"
             printf 'newDiagnosticAppSource=%s\n' "$GITHUB_SHA"
             printf 'candidate=%s\n' "$DIAGNOSTIC_CANDIDATE"
-            printf 'nativeArtifactId=%s\n' "$DIAGNOSTIC_ARTIFACT_ID"
-            printf 'nativeArtifactName=%s\n' "$DIAGNOSTIC_ARTIFACT_NAME"
-            printf 'nativeArtifactSha256=%s\n' "$DIAGNOSTIC_ARTIFACT_SHA256"
-            printf 'nativeArtifactRun=%s\n' "$DIAGNOSTIC_RUN_ID"
-            printf 'nativeArtifactRunSource=%s\n' "$DIAGNOSTIC_RUN_SOURCE_SHA"
             printf 'originalRc415AppShaProvenance=%s\n' "$ORIGINAL_RC415_APP_SHA_PROVENANCE"
             printf 'newAppEqualsOriginalRc415=NO\n'
           } > "${RUNNER_TEMP}/diagnostic-not-qualification.txt"
-      # GENERIC retained-artifact metadata mode: explicit id/name/digest/size/run/
-      # head/repo are all checked, so no hardcoded 021c helper is reused.
-      - name: Verify the pinned QLever artifact identity from retained metadata
-        run: |
-          set -euo pipefail
-          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${DIAGNOSTIC_ARTIFACT_ID}" > "${RUNNER_TEMP}/qlever-artifact.json"
-          python3 scripts/diagnostics/verify-retained-desktop-artifact.py metadata \
-            "${RUNNER_TEMP}/qlever-artifact.json" \
-            --id "$DIAGNOSTIC_ARTIFACT_ID" \
-            --name "$DIAGNOSTIC_ARTIFACT_NAME" \
-            --sha256 "$DIAGNOSTIC_ARTIFACT_SHA256" \
-            --size "$DIAGNOSTIC_ARTIFACT_SIZE" \
-            --run "$DIAGNOSTIC_RUN_ID" \
-            --run-source "$DIAGNOSTIC_RUN_SOURCE_SHA" \
-            --repository-id "$DIAGNOSTIC_REPOSITORY_ID"
-      - name: Download, hash-verify and safely extract the QLever artifact
-        run: |
-          set -euo pipefail
-          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${DIAGNOSTIC_ARTIFACT_ID}/zip" > "${RUNNER_TEMP}/qlever-artifact.zip"
-          # The optional 5th argument is the exact expected artifact id: the
-          # extractor's own metadata check must name THIS artifact, never 13912079864.
-          python3 scripts/diagnostics/extract-qlever-artifact.py \
-            "${RUNNER_TEMP}/qlever-artifact.zip" \
-            .test-data/qlever-runtime \
-            "${DIAGNOSTIC_ARTIFACT_SHA256}" \
-            "${RUNNER_TEMP}/qlever-artifact.json" \
-            "${DIAGNOSTIC_ARTIFACT_ID}"
-          test -f .test-data/qlever-runtime/qlever-local-runtime-darwin-arm64.tar.gz
-          # The untouched original ZIP and tar stay in place unchanged.
-          test -f .test-data/qlever-runtime/qlever-native-artifact.zip
       - run: bun install --frozen-lockfile
       # SAME order as candidate.yml: workspace packages first, then the existing
       # candidate version helper (never a hand-rolled version writer), then the
       # cold root compile/components that the native producer hard-requires.
       - name: Build workspace packages required by the desktop contracts
         run: bun run build:packages
-      # Produce the API capability EXACTLY ONCE, on CLEAN source, BEFORE the
-      # diagnostic version stamp. Same canonical pipeline as the release path;
-      # stage-runtime consumes the verified tree rather than rebuilding dirty
-      # source. No second pipeline, no extra job.
-      - name: Produce the API capability from clean source (before any version stamp)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # Publish the canonical owned path so a failure can retain the producer's
-          # own receipt/evidence without guessing the directory later.
-          XPOD_API_CAPABILITY_ROOT="$PWD/.test-data/api-capability-$(git rev-parse HEAD)"
-          echo "XPOD_API_CAPABILITY_ROOT=$XPOD_API_CAPABILITY_ROOT" >> "$GITHUB_ENV"
-          bun -e 'import { prepareApiCapability } from "./desktop/scripts/api-capability-producer.ts"; prepareApiCapability({ repoRoot: process.cwd() });'
-          test -d "$XPOD_API_CAPABILITY_ROOT"
-
-      # Restore root declarations after filtered API production, before stamping
-      # or compiling the root package. The finalized API receipt/archive is retained.
+      # Restore the normal full-frozen root tree before stamping or compiling the
+      # root package.
       - name: Restore the normal full-frozen root dependency tree
         run: bun scripts/restore-root-dependencies.ts "$PWD"
       # Bun skips Electron's postinstall during the canonical root install, and the
@@ -1024,21 +984,6 @@ jobs:
       # exactly once AFTER the final tree exists.
       - name: Bootstrap the Electron vendor binary
         run: node node_modules/electron/install.js
-
-      # Failure evidence only: the producer already writes its own receipt and
-      # evidence/ before exiting, so retain those narrow members (never a
-      # workspace/source/env dump). Diagnostic artifact, not qualification.
-      - name: Upload failed API preparation diagnostics separately
-        if: failure() && env.XPOD_API_CAPABILITY_ROOT != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: api-capability-diagnostics-ci-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.XPOD_API_CAPABILITY_ROOT }}/producer.receipt.json
-            ${{ env.XPOD_API_CAPABILITY_ROOT }}/evidence/
-            ${{ env.XPOD_API_CAPABILITY_ROOT }}/originals/prepare-inputs.receipt.safe.json
-          if-no-files-found: warn
-          retention-days: 30
 
       - name: Apply and verify the diagnostic version label with the existing helper
         run: |
@@ -1054,7 +999,7 @@ jobs:
           bun run build:components
           test -s dist/runtime/index.js
           test -s dist/components/components.jsonld
-      - name: Build desktop with the accepted native runtime
+      - name: Build desktop with the current runtime
         working-directory: desktop
         run: |
           bun x --no-install tsc --noEmit -p tsconfig.scripts.json

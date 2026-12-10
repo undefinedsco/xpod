@@ -16,7 +16,24 @@ import { createModuleInstallDiagnostics, type ModuleInstallDiagnosticObserver,
 import { checkInventoryFiles } from './module-inventory-workers';
 import { withModuleOwnedLock } from './module-owned-lock';
 
-const REGISTRY = 'https://registry.npmjs.org';
+const DEFAULT_REGISTRY = 'https://registry.npmjs.org';
+
+/**
+ * The registry modules come from: npm's own `registry` setting (which Bun also reads
+ * for the dependency install), else npmjs. A mirror or a release-candidate registry
+ * therefore needs no Xpod setting. Plain http is accepted only on loopback.
+ */
+export function moduleRegistry(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.NPM_CONFIG_REGISTRY || env.npm_config_registry;
+  if (!configured) return DEFAULT_REGISTRY;
+  let url: URL;
+  try { url = new URL(configured); } catch { throw error('module_registry_invalid', 'The npm registry setting is not a URL.'); }
+  const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  if (!(url.protocol === 'https:' || (url.protocol === 'http:' && loopback)) || url.username || url.password || url.search || url.hash) {
+    throw error('module_registry_invalid', 'The npm registry must be https (http only on loopback) without credentials.');
+  }
+  return url.href.replace(/\/+$/, '');
+}
 /** Prefix for a seed import identity: the packaged package.json digest. */
 const SEED_INTEGRITY_PREFIX = 'seed-package-sha256-';
 /** Fixed global file-copy fanout for seed staging. Not user-configurable. */
@@ -132,6 +149,8 @@ export interface InstalledModule {
 }
 export interface StoreOptions {
   root?: string; platform?: string; arch?: string; fetch?: typeof fetch;
+  /** Registry base URL; defaults to `moduleRegistry()`. */
+  registry?: string;
   /** Read-only seed of packaged module artifacts shipped beside the runtime. */
   seed?: string;
   /** Packaged runtime: capabilities must already be present in `root`. */
@@ -149,6 +168,7 @@ export class ModuleStore {
   private readonly platform: string;
   private readonly arch: string;
   private readonly request: typeof fetch;
+  private readonly registry: string;
   /** Read-only packaged seed; import source only, never written to. */
   private readonly seed?: string;
   /** Offline runtime: never fall back to a registry download. */
@@ -162,6 +182,7 @@ export class ModuleStore {
     this.platform = options.platform ?? process.platform;
     this.arch = options.arch ?? process.arch;
     this.request = options.fetch ?? fetch;
+    this.registry = options.registry ?? moduleRegistry();
   }
   private definition(id: string) {
     const row = moduleDefinition(id);
@@ -183,9 +204,13 @@ export class ModuleStore {
     // Two bundles can carry different bytes with the same package version. Keep
     // both immutable trees; only their current pointer changes after admission.
     const root = seeded ? path.join(this.root, 'packaged', row.manifestSha256) : this.root;
-    return path.join(root, row.id, `${this.platform}-${this.arch}`, row.version);
+    return path.join(this.moduleDirectory(root, definition), row.version);
   }
-  private pointer(id: ModuleId) { return path.join(this.root, id, `${this.platform}-${this.arch}`, 'current.json'); }
+  private moduleDirectory(root: string, definition: NonNullable<ReturnType<typeof moduleDefinition>>): string {
+    const name = 'storeDirectory' in definition ? definition.storeDirectory : definition.id;
+    return path.join(root, name, `${this.platform}-${this.arch}`);
+  }
+  private pointer(id: ModuleId) { return path.join(this.moduleDirectory(this.root, this.definition(id)), 'current.json'); }
   /** `pending` checks a staged package whose declared dependencies are not installed yet. */
   private async verify(directory: string, row: InstalledModule, diagnostics = createModuleInstallDiagnostics(),
     dependencies: 'installed' | 'pending' = 'installed'): Promise<ModuleManifest> {
@@ -314,17 +339,17 @@ export class ModuleStore {
     diagnostics: ModuleInstallDiagnostics): Promise<InstalledModule> {
     const packageName = modulePackageName(definition.id, this.platform, this.arch)!;
     const metadata = await diagnostics.run('metadata', async () => {
-      const response = await this.request(`${REGISTRY}/${encodeURIComponent(packageName)}/${version}`, { signal: AbortSignal.timeout(30_000), redirect: 'error' });
+      const response = await this.request(`${this.registry}/${encodeURIComponent(packageName)}/${version}`, { signal: AbortSignal.timeout(30_000), redirect: 'error' });
       if (!response.ok) throw error('module_unavailable', `Module ${definition.id} is unavailable (${response.status}).`);
       const metadata = await response.json() as { name: string; version: string; dist: { integrity: string; tarball: string } };
       if (metadata.name !== packageName || !VERSION.test(metadata.version) || (version !== 'latest' && metadata.version !== version)
         || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(metadata.dist?.integrity || '')) throw error('module_metadata_invalid', 'Module registry identity or integrity is invalid.');
       const url = new URL(metadata.dist.tarball);
-      if (url.origin !== REGISTRY || url.username || url.password) throw error('module_origin_invalid', 'Module download must come from the npm registry.');
+      if (url.origin !== new URL(this.registry).origin || url.username || url.password) throw error('module_origin_invalid', 'Module download must come from the configured npm registry.');
       return metadata;
     });
     const url = new URL(metadata.dist.tarball);
-    const parent = path.join(this.root, definition.id, `${this.platform}-${this.arch}`); await mkdir(parent, { recursive: true, mode: 0o700 });
+    const parent = this.moduleDirectory(this.root, definition); await mkdir(parent, { recursive: true, mode: 0o700 });
     const stage = await mkdtemp(path.join(parent, '.install-'));
     let primaryError: unknown;
     let failed = false;
@@ -437,6 +462,24 @@ export class ModuleStore {
     }
     // Identity derived from bytes we read, not from a guess about provenance.
     return { from, version, manifestSha256: createHash('sha256').update(manifestSource).digest('hex') };
+  }
+
+  /**
+   * The exact registry version a packaged seed pins for a capability it does not carry
+   * (`<seed>/pins.json`, `{ "modules": { "<id>": "<version>" } }`). A packaged runtime
+   * never resolves `latest`: a module is either in the seed or pinned to one version.
+   */
+  private async seedPin(id: ModuleId): Promise<string | undefined> {
+    if (!this.seed) return undefined;
+    let source: string;
+    try { source = await readFile(path.join(this.seed, 'pins.json'), 'utf8'); }
+    catch (cause) { if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw cause; }
+    const pins = (JSON.parse(source) as { modules?: Record<string, unknown> }).modules;
+    const version = pins?.[id];
+    if (version === undefined) return undefined;
+    if (typeof version !== 'string' || !VERSION.test(version)) throw error('module_seed_invalid', 'Packaged seed pins an invalid module version.');
+    if (await this.seedSource(id)) throw error('module_seed_ambiguous', 'Packaged seed both carries and pins a capability.');
+    return version;
   }
 
   /**
@@ -593,13 +636,22 @@ export class ModuleStore {
       for (const definition of requested) {
         rows.set(definition.id, await this.current(definition.id) ?? await this.install(definition.id));
       }
+    } else {
+      // A packaged runtime installs only what its seed pins, at that exact version,
+      // through the same registry flow (docs/module-publication-v2.md §7 S5).
+      for (const definition of requested) {
+        const version = await this.seedPin(definition.id);
+        if (!version) continue;
+        const current = await this.current(definition.id);
+        rows.set(definition.id, current?.version === version ? current : await this.install(definition.id, version));
+      }
     }
     const admitted = new Map<ModuleId, AdmittedModule>();
     const acquire = async (index: number): Promise<T> => {
       if (index === ordered.length) return action(requested.map(row => admitted.get(row.id)!));
       const id = ordered[index]!.id;
       return this.withLock(id, async () => {
-        if (this.offline) {
+        if (this.offline && !rows.has(id)) {
           const result = await this.seedAdmitLocked(id);
           if (!result) throw error('module_not_staged', `Module ${id} is not staged for this offline runtime.`);
           admitted.set(id, this.admittedView(result.row, result.manifest));

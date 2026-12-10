@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { MODULE_API_VERSION, modulePackageName, MODULE_TARGETS } from '../packages/xpod-cli/src/module-catalog';
-import { exactVersion, type ProductInputReceipt, type Reference } from './independent-release-plan';
+import { exactVersion, type ProductInputReceipt, type Reference } from './lib/publication-manifest';
 const { inspectTarballBuffer, sha512Integrity } = createRequire(import.meta.url)('./workspace-package-payload.cjs');
 export interface ApiCollectionInput {
   schemaVersion: 1;

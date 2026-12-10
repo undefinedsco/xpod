@@ -259,12 +259,13 @@
       "options_rdfAccelerationProfile": "pg-hot-operators",
       "options_autoOpen": true,
       "options_maintenanceIntervalMs": 60000,
-      "options_maintenanceSourceBatchSize": 256
+      "options_maintenanceSourceBatchSize": 256,
+      "options_nativeSparqlEnabled": true
     },
     {
-      "comment": "Default SPARQL engine for public Cloud: evaluate SPARQL algebra with Comunica over the PostgreSQL RDF facts engine; no native QLever or per-request fallback.",
+      "comment": "QLever executes Cloud SPARQL through the PostgreSQL RDF extension.",
       "@id": "urn:undefineds:xpod:DefaultSparqlEngine",
-      "@type": "RdfQuerySparqlEngine",
+      "@type": "QleverSparqlEngine",
       "rdfEngine": {
         "@id": "urn:undefineds:xpod:SolidRdfEngine"
       }

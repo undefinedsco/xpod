@@ -1,0 +1,323 @@
+diff --git a/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp b/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
+index 8d2dace..2863f58 100644
+--- a/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
++++ b/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
+@@ -7,6 +7,10 @@
+ #include <absl/strings/ascii.h>
+ #include <absl/strings/charconv.h>
+
++#include <charconv>
++#include <cmath>
++#include <limits>
++
+ #include "backports/StartsWithAndEndsWith.h"
+ #include "engine/sparqlExpressions/NaryExpressionImpl.h"
+
+@@ -93,6 +97,48 @@ CPP_template(typename T, bool AllowExponentialNotation = true)(
+   }
+ };
+
++struct ToInt32Impl {
++  IdOrLiteralOrIri operator()(const IntDoubleStr& value) const {
++    auto converted = std::visit([](const auto& input) -> std::optional<int32_t> {
++      using Input = std::decay_t<decltype(input)>;
++      if constexpr (std::is_same_v<Input, std::string>) {
++        auto text = absl::StripAsciiWhitespace(input);
++        if (ql::starts_with(text, '+')) {
++          text.remove_prefix(1);
++          if (ql::starts_with(text, '-')) {
++            return std::nullopt;
++          }
++        }
++        int32_t number = 0;
++        const auto* end = text.data() + text.size();
++        auto [ptr, error] = std::from_chars(text.data(), end, number);
++        if (error == std::errc{} && ptr == end) {
++          return number;
++        }
++      } else if constexpr (!std::is_same_v<Input, std::monostate>) {
++        const auto number = [&] {
++          if constexpr (std::is_same_v<Input, double>) {
++            return std::trunc(input);
++          } else {
++            return input;
++          }
++        }();
++        if (number >= std::numeric_limits<int32_t>::min() &&
++            number <= std::numeric_limits<int32_t>::max()) {
++          return static_cast<int32_t>(number);
++        }
++      }
++      return std::nullopt;
++    }, value);
++    if (!converted.has_value()) {
++      return Id::makeUndefined();
++    }
++    return LiteralOrIri::literalWithoutQuotes(
++        std::to_string(*converted), Iri::fromIrirefWithoutBrackets(XSD_INT_TYPE));
++  }
++};
++using ToInt32 = NARY<1, FV<ToInt32Impl, ToNumericValueGetter>>;
++
+ using ToInteger = NARY<1, FV<ToNumericImpl<int64_t>, ToNumericValueGetter>>;
+ using ToDouble = NARY<1, FV<ToNumericImpl<double>, ToNumericValueGetter>>;
+ using ToDecimal =
+@@ -171,6 +217,10 @@ Expr makeConvertToIntExpression(Expr child) {
+   return std::make_unique<ToInteger>(std::move(child));
+ }
+
++Expr makeConvertToInt32Expression(Expr child) {
++  return std::make_unique<ToInt32>(std::move(child));
++}
++
+ Expr makeConvertToDoubleExpression(Expr child) {
+   return std::make_unique<ToDouble>(std::move(child));
+ }
+diff --git a/src/engine/sparqlExpressions/NaryExpression.h b/src/engine/sparqlExpressions/NaryExpression.h
+index 80524fd..9b9676f 100644
+--- a/src/engine/sparqlExpressions/NaryExpression.h
++++ b/src/engine/sparqlExpressions/NaryExpression.h
+@@ -151,6 +151,7 @@ SparqlExpression::Ptr makeIfExpression(SparqlExpression::Ptr child1,
+
+ // Implemented in ConvertToDtypeConstructor.cpp
+ SparqlExpression::Ptr makeConvertToIntExpression(SparqlExpression::Ptr child);
++SparqlExpression::Ptr makeConvertToInt32Expression(SparqlExpression::Ptr child);
+ SparqlExpression::Ptr makeConvertToDoubleExpression(
+     SparqlExpression::Ptr child);
+ SparqlExpression::Ptr makeConvertToDecimalExpression(
+diff --git a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
+index ab59ba7..9fa0f7a 100644
+--- a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
++++ b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
+@@ -6,6 +6,8 @@
+
+ #include <absl/strings/str_format.h>
+
++#include <charconv>
++
+ #include "XpodQleverNumericLiteralCompare.hpp"
+ #include "XpodQleverPhysicalIndex.hpp"
+ #include "XpodQleverPhysicalValueIdContextBridge.hpp"
+@@ -158,6 +160,29 @@ std::optional<xpod_rdf_term_kind> xpodPhysicalTermKindForId(
+
+ }  // namespace
+
++// _____________________________________________________________________________
++NumericValue NumericValueGetter::operator()(
++    const LiteralOrIri& literal, const EvaluationContext*) const {
++  if (!literal.isLiteral() || !literal.hasDatatype() ||
++      asStringViewUnsafe(literal.getDatatype()) != XSD_INT_TYPE) {
++    return NotNumeric{};
++  }
++  auto lexical = asStringViewUnsafe(literal.getLiteralContent());
++  if (ql::starts_with(lexical, '+')) {
++    lexical.remove_prefix(1);
++    if (ql::starts_with(lexical, '-')) {
++      return NotNumeric{};
++    }
++  }
++  int32_t number = 0;
++  const auto* end = lexical.data() + lexical.size();
++  auto [ptr, error] = std::from_chars(lexical.data(), end, number);
++  if (error != std::errc{} || ptr != end) {
++    return NotNumeric{};
++  }
++  return static_cast<int64_t>(number);
++}
++
+ // _____________________________________________________________________________
+ NumericValue NumericValueGetter::operator()(
+     ValueId id, const sparqlExpression::EvaluationContext* context) const {
+@@ -175,10 +200,13 @@ NumericValue NumericValueGetter::operator()(
+       // here. They probably should be UNDEF as soon as we have conversion
+       // functions.
+       return static_cast<int64_t>(id.getBool());
++    case Datatype::LocalVocabIndex:
++      return (*this)(context->_localVocab.getWord(id.getLocalVocabIndex())
++                         .asLiteralOrIri(),
++                     context);
+     case Datatype::Undefined:
+     case Datatype::EncodedVal:
+     case Datatype::VocabIndex:
+-    case Datatype::LocalVocabIndex:
+     case Datatype::TextRecordIndex:
+     case Datatype::WordVocabIndex:
+     case Datatype::Date:
+@@ -189,6 +217,16 @@ NumericValue NumericValueGetter::operator()(
+   AD_FAIL();
+ }
+
++// _____________________________________________________________________________
++NumericOrDateValue NumericOrDateValueGetter::operator()(
++    const LiteralOrIri& literal, const EvaluationContext* context) const {
++  if (auto number = NumericValueGetter{}(literal, context);
++      const auto* integer = std::get_if<int64_t>(&number)) {
++    return *integer;
++  }
++  return NotNumeric{};
++}
++
+ // _____________________________________________________________________________
+ NumericOrDateValue NumericOrDateValueGetter::operator()(
+     ValueId id, const sparqlExpression::EvaluationContext* context) const {
+@@ -203,10 +241,13 @@ NumericOrDateValue NumericOrDateValueGetter::operator()(
+       return id.getInt();
+     case Datatype::Bool:
+       return static_cast<int64_t>(id.getBool());
++    case Datatype::LocalVocabIndex:
++      return (*this)(context->_localVocab.getWord(id.getLocalVocabIndex())
++                         .asLiteralOrIri(),
++                     context);
+     case Datatype::Undefined:
+     case Datatype::EncodedVal:
+     case Datatype::VocabIndex:
+-    case Datatype::LocalVocabIndex:
+     case Datatype::TextRecordIndex:
+     case Datatype::WordVocabIndex:
+       return NotNumeric{};
+@@ -281,13 +322,10 @@ auto EffectiveBooleanValueGetter::operator()(
+       return context->_qec.getIndex().indexToString(index).empty() ? False
+                                                                    : True;
+     }
+-    case Datatype::LocalVocabIndex: {
+-      return (context->_localVocab.getWord(id.getLocalVocabIndex())
+-                  .getContent()
+-                  .empty())
+-                 ? False
+-                 : True;
+-    }
++    case Datatype::LocalVocabIndex:
++      return (*this)(context->_localVocab.getWord(id.getLocalVocabIndex())
++                         .asLiteralOrIri(),
++                     context);
+     case Datatype::WordVocabIndex:
+     case Datatype::TextRecordIndex:
+     case Datatype::Date:
+@@ -298,6 +336,33 @@ auto EffectiveBooleanValueGetter::operator()(
+ }
+
+ // ____________________________________________________________________________
++auto EffectiveBooleanValueGetter::operator()(
++    const LiteralOrIri& literal, const EvaluationContext* context) const -> Result {
++  const auto value = NumericValueGetter{}(literal, context);
++  if (const auto* integer = std::get_if<int64_t>(&value)) {
++    return *integer == 0 ? Result::False : Result::True;
++  }
++  return literal.getContent().empty() ? Result::False : Result::True;
++}
++
++Id IsNumericValueGetter::operator()(ValueId id,
++                                    const EvaluationContext* context) const {
++  if (id.getDatatype() == Datatype::LocalVocabIndex) {
++    return (*this)(context->_localVocab.getWord(id.getLocalVocabIndex())
++                       .asLiteralOrIri(),
++                   context);
++  }
++  return Id::makeFromBool(id.getDatatype() == Datatype::Double ||
++                          id.getDatatype() == Datatype::Int);
++}
++
++Id IsNumericValueGetter::operator()(const LiteralOrIri& literal,
++                                    const EvaluationContext* context) const {
++  return Id::makeFromBool(
++      std::holds_alternative<int64_t>(NumericValueGetter{}(literal, context)));
++}
++
++// _____________________________________________________________________________
+ std::optional<std::string> StringValueGetter::operator()(
+     Id id, const EvaluationContext* context) const {
+   // For Booleans, return the canonical "true" or "false".
+@@ -544,7 +609,7 @@ OptIri DatatypeValueGetter::operator()(ValueId id,
+     case Double:
+       return Iri::fromIrirefWithoutBrackets(XSD_DOUBLE_TYPE);
+     case Int:
+-      return Iri::fromIrirefWithoutBrackets(XSD_INT_TYPE);
++      return Iri::fromIrirefWithoutBrackets(XSD_INTEGER_TYPE);
+     case GeoPoint:
+       return Iri::fromIrirefWithoutBrackets(GEO_WKT_LITERAL);
+     case Date: {
+diff --git a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.h b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.h
+index e13893b..69e1cdc 100644
+--- a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.h
++++ b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.h
+@@ -103,9 +103,7 @@ struct Mixin {
+ struct NumericValueGetter : Mixin<NumericValueGetter> {
+   using Value = NumericValue;
+   using Mixin<NumericValueGetter>::operator();
+-  NumericValue operator()(const LiteralOrIri&, const EvaluationContext*) const {
+-    return NotNumeric{};
+-  }
++  NumericValue operator()(const LiteralOrIri&, const EvaluationContext*) const;
+
+   NumericValue operator()(ValueId id, const EvaluationContext*) const;
+ };
+@@ -115,13 +113,8 @@ struct NumericValueGetter : Mixin<NumericValueGetter> {
+ struct NumericOrDateValueGetter : Mixin<NumericOrDateValueGetter> {
+   using Mixin<NumericOrDateValueGetter>::operator();
+   using Value = NumericOrDateValue;
+-  // Same as in `NumericValueGetter`.
+-  // Here a `LiteralOrIri` can never be of type `bool`, `int`, `double` or
+-  // `DateYearOrDuration`. These types were already folded into `ValueId`s.
+   NumericOrDateValue operator()(const LiteralOrIri&,
+-                                const EvaluationContext*) const {
+-    return NotNumeric{};
+-  }
++                                const EvaluationContext*) const;
+
+   NumericOrDateValue operator()(ValueId id, const EvaluationContext*) const;
+ };
+@@ -158,10 +151,7 @@ struct EffectiveBooleanValueGetter : Mixin<EffectiveBooleanValueGetter> {
+
+   Result operator()(ValueId id, const EvaluationContext*) const;
+
+-  // Nonempty strings are true.
+-  Result operator()(const LiteralOrIri& s, const EvaluationContext*) const {
+-    return s.getContent().empty() ? Result::False : Result::True;
+-  }
++  Result operator()(const LiteralOrIri&, const EvaluationContext*) const;
+ };
+
+ // This class can be used as the `ValueGetter` argument of Expression
+@@ -229,14 +219,8 @@ struct IsValueIdValueGetter : Mixin<IsValueIdValueGetter<datatype>> {
+ struct IsNumericValueGetter : Mixin<IsNumericValueGetter> {
+   using Value = Id;
+   using Mixin<IsNumericValueGetter>::operator();
+-  Id operator()(ValueId id, const EvaluationContext*) const {
+-    Datatype datatype = id.getDatatype();
+-    return Id::makeFromBool(datatype == Datatype::Double ||
+-                            datatype == Datatype::Int);
+-  }
+-  Id operator()(const LiteralOrIri&, const EvaluationContext*) const {
+-    return Id::makeFromBool(false);
+-  }
++  Id operator()(ValueId, const EvaluationContext*) const;
++  Id operator()(const LiteralOrIri&, const EvaluationContext*) const;
+ };
+
+ // Boolean value getters for `isIRI`, `isBlank`, and `isLiteral`.
+diff --git a/src/index/ExportIds.cpp b/src/index/ExportIds.cpp
+index bd94007..cdbc814 100644
+--- a/src/index/ExportIds.cpp
++++ b/src/index/ExportIds.cpp
+@@ -252,7 +252,7 @@ idToStringAndTypeForEncodedValue(Id id) {
+     case Bool:
+       return std::pair{std::string{id.getBoolLiteral()}, XSD_BOOLEAN_TYPE};
+     case Int:
+-      return std::pair{std::to_string(id.getInt()), XSD_INT_TYPE};
++      return std::pair{std::to_string(id.getInt()), XSD_INTEGER_TYPE};
+     case Date:
+       return id.getDate().toStringAndType();
+     case GeoPoint:
+diff --git a/src/parser/sparqlParser/SparqlQleverVisitor.cpp b/src/parser/sparqlParser/SparqlQleverVisitor.cpp
+index 257638b..4a7725a 100644
+--- a/src/parser/sparqlParser/SparqlQleverVisitor.cpp
++++ b/src/parser/sparqlParser/SparqlQleverVisitor.cpp
+@@ -276,7 +276,7 @@ ExpressionPtr Visitor::processIriFunctionCall(
+   // XSD conversion functions.
+   static const UnaryFuncTable convertFuncs{
+       {"integer", &makeConvertToIntExpression},
+-      {"int", &makeConvertToIntExpression},
++      {"int", &makeConvertToInt32Expression},
+       {"decimal", &makeConvertToDecimalExpression},
+       {"double", &makeConvertToDoubleExpression},
+       // We currently don't have a float type, so we just convert to double.

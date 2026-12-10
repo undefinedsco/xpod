@@ -19,6 +19,10 @@ test('actual CI-shaped peer binds a proven physical 1.26 provider and walks its 
  const scope=state();expect(scope.peerProviders).toEqual([{owner:'@google/genai',name:'@modelcontextprotocol/sdk',range:'^1.25.2',declaredLockKey:'@modelcontextprotocol/sdk',providerLockKeys:['@zed-industries/claude-code-acp/@modelcontextprotocol/sdk'],providerIntegrity:sri,physicalDirectory:'node_modules/@modelcontextprotocol/sdk'}]);expect(scope.installed.some(row=>row.name==='sdk-helper')).toBe(true);
  graph.edges.reverse();expect(state().peerProviders).toEqual(scope.peerProviders);
 }));
+test('a local vendor archive binds by the archive version the graph recorded, not its lock path',()=>fixture(({graph,state})=>{
+ const row=graph.registry.find((item:any)=>item.lockKey==='@google/genai');row.identity='@google/genai@./vendor/genai.tgz';expect(state).toThrow('exact lock identity');
+ row.installedIdentity='@google/genai@1.40.0';expect(()=>state()).not.toThrow();
+}));
 test('a compatible same-graph row alone is never a provider proof and ordinary dependency mismatches stay fatal',()=>fixture(({graph,state})=>{
  const actual=graph.edges.find((row:any)=>row.from==='@zed-industries/claude-code-acp');graph.edges=graph.edges.filter((row:any)=>row!==actual);expect(state).toThrow('exact lock identity');
  graph.edges.push(actual);const peer=graph.edges.find((row:any)=>row.from==='@google/genai');peer.kind='dependencies';expect(state).toThrow('exact lock identity');

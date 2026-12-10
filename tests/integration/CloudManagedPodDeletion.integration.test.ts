@@ -65,11 +65,20 @@ async function startDockerInfra(): Promise<FixtureInfra> {
   const pgPort = await getFreePortForWildcard(28001);
   const s3Port = await getFreePortForWildcard(pgPort + 1);
   const redisPort = await getFreePortForWildcard(s3Port + 1);
-  const pgName = start('pg', ['-p', `127.0.0.1:${pgPort}:5432`, '-e', 'POSTGRES_USER=xpod', '-e', 'POSTGRES_PASSWORD=xpod', '-e', 'POSTGRES_DB=pod_delete', 'postgres:16-alpine']);
+  // With a native PG image Cloud runs native SPARQL (XpodTestStack drops the reference runner), so the
+  // fixture database must come from that image and carry its extensions.
+  const nativeImage = process.env.XPOD_FULL_POSTGRES_IMAGE;
+  const pgName = start('pg', ['-p', `127.0.0.1:${pgPort}:5432`, '-e', 'POSTGRES_USER=xpod', '-e', 'POSTGRES_PASSWORD=xpod', '-e', 'POSTGRES_DB=pod_delete', nativeImage || 'postgres:16-alpine']);
   start('s3', ['-p', `127.0.0.1:${s3Port}:${OBJECT_STORE_PORT}`, ...objectStoreContainerArgs('pod-delete')]);
   const redisName = start('redis', ['-p', `127.0.0.1:${redisPort}:6379`, 'redis:7-alpine', 'redis-server', '--save', '', '--appendonly', 'no']);
   // The image's initialization server accepts Unix sockets before the final TCP server starts.
   await ready(async () => spawnSync('docker', ['exec', pgName, 'pg_isready', '-h', '127.0.0.1', '-p', '5432', '-U', 'xpod', '-d', 'pod_delete'], { encoding: 'utf8', timeout: DOCKER_READY_TIMEOUT_MS, killSignal: 'SIGKILL' }).status === 0);
+  if (nativeImage) {
+    const extensions = spawnSync('docker', ['exec', pgName, 'psql', '-h', '127.0.0.1', '-U', 'xpod', '-d', 'pod_delete', '-v', 'ON_ERROR_STOP=1', '-c',
+      'CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS xpod_rdf; CREATE EXTENSION IF NOT EXISTS xpod_qlever;'],
+    { encoding: 'utf8', timeout: DOCKER_TIMEOUT_MS, killSignal: 'SIGKILL' });
+    if (extensions.status !== 0) throw new Error(`Pod deletion fixture cannot install native extensions: ${extensions.stderr}`);
+  }
   await ready(async () => hasObjectStore(s3Port, 'pod-delete'));
   await ready(async () => spawnSync('docker', ['exec', redisName, 'redis-cli', 'ping'], { encoding: 'utf8', timeout: DOCKER_READY_TIMEOUT_MS, killSignal: 'SIGKILL' }).status === 0);
   return {

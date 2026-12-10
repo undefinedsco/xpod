@@ -221,13 +221,19 @@
       "import": "./dist/workcopy/WorkspacePrompt.mjs",
       "require": "./dist/workcopy/WorkspacePrompt.cjs",
       "default": "./dist/workcopy/WorkspacePrompt.cjs"
+    },
+    "./sqlite/standalone": {
+      "types": "./dist/types/sqlite/standalone.d.ts",
+      "import": "./dist/sqlite/standalone.mjs",
+      "require": "./dist/sqlite/standalone.cjs",
+      "default": "./dist/sqlite/standalone.cjs"
     }
   },
   "dependencies": {
     "@undefineds.co/xpod-client": "workspace:*",
     "yargs": "^17.7.2",
     "drizzle-orm": "^0.45.1",
-    "@undefineds.co/models": "0.2.63"
+    "@undefineds.co/models": "0.2.65"
   },
   "devDependencies": {
     "@inrupt/solid-client-authn-node": "^3.1.1",

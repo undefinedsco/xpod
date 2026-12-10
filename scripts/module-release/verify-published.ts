@@ -14,14 +14,18 @@
  */
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 const REGISTRY = 'https://registry.npmjs.org';
 const SLSA_PROVENANCE = 'https://slsa.dev/provenance/v1';
 
-export interface Expected { repository: string; sha: string; run: string }
+/**
+ * `existing` names packages this run found already published with the same bytes: their
+ * provenance stays the run that published them, so only its commit and run are not this run's.
+ */
+export interface Expected { repository: string; sha: string; run: string; existing?: string[] }
 interface Attestation { predicateType: string; bundle: { dsseEnvelope: { payload: string } } }
 
 export function packageIdentity(tarball: string): { name: string; version: string } {
@@ -55,6 +59,15 @@ export async function waitForRegistry<T>(read: () => Promise<Response>, parse: (
   }
 }
 
+/**
+ * The tarball of a just-approved first publish can 404 on the CDN after the metadata
+ * already names it; wait it out like the metadata instead of comparing an error body.
+ */
+export function registryTarball(url: string, options: Parameters<typeof waitForRegistry>[2] = {},
+  read = () => fetch(url, { signal: AbortSignal.timeout(120_000) })): Promise<Buffer> {
+  return waitForRegistry(read, async response => Buffer.from(await response.arrayBuffer()), options);
+}
+
 function json(url: string): Promise<any> {
   return waitForRegistry(() => fetch(url, { signal: AbortSignal.timeout(30_000) }), response => response.json());
 }
@@ -68,17 +81,34 @@ export function provenanceProblems(statement: any, name: string, sha512Hex: stri
   if (workflow.repository !== `https://github.com/${expected.repository}`) problems.push(`provenance repository is ${workflow.repository}`);
   if (workflow.ref !== 'refs/heads/staging') problems.push(`provenance ref is ${workflow.ref}`);
   if (workflow.path !== '.github/workflows/module-release.yml') problems.push(`provenance workflow is ${workflow.path}`);
-  const commit = (statement?.predicate?.buildDefinition?.resolvedDependencies ?? []).find((row: any) => row?.digest?.gitCommit)?.digest?.gitCommit;
-  if (commit !== expected.sha) problems.push(`provenance commit is ${commit}`);
+  const commit = provenanceCommit(statement);
   const invocation = String(statement?.predicate?.runDetails?.metadata?.invocationId ?? '');
+  if (expected.existing?.includes(name)) {
+    if (!commit || !/^[a-f0-9]{40}$/u.test(commit)) problems.push(`provenance commit is ${commit}`);
+    if (!/\/actions\/runs\/\d+\//u.test(invocation)) problems.push(`provenance run is ${invocation}`);
+    return problems;
+  }
+  if (commit !== expected.sha) problems.push(`provenance commit is ${commit}`);
   if (!invocation.includes(`/actions/runs/${expected.run}/`)) problems.push(`provenance run is ${invocation}`);
   return problems;
 }
 
-export async function verifyPublished(tarballs: string[], out: string, expected: Expected): Promise<string[]> {
+/** The commit the SLSA statement says built the package. */
+export function provenanceCommit(statement: any): string | undefined {
+  return (statement?.predicate?.buildDefinition?.resolvedDependencies ?? []).find((row: any) => row?.digest?.gitCommit)?.digest?.gitCommit;
+}
+
+/** True when the published manifest depends on a tarball it carries itself. */
+export function embedsWorkspacePackages(manifest: { dependencies?: Record<string, unknown> }): boolean {
+  return Object.values(manifest.dependencies ?? {}).some(value => typeof value === 'string' && value.startsWith('file:'));
+}
+
+export async function verifyPublished(tarballs: string[], out: string, expected: Expected,
+  commits: Record<string, string> = {}): Promise<string[]> {
   const failures: string[] = [];
   mkdirSync(out, { recursive: true });
   const installs: string[] = [];
+  let verified = 0;
   for (const tarball of tarballs) {
     const { name, version } = packageIdentity(tarball);
     const local = readFileSync(tarball);
@@ -88,7 +118,7 @@ export async function verifyPublished(tarballs: string[], out: string, expected:
     await waitForRegistry(() => fetch(`${REGISTRY}/${name.replace('/', '%2f')}`, { headers: { accept: 'application/vnd.npm.install-v1+json' }, signal: AbortSignal.timeout(30_000) }),
       async response => { if (!(await response.json()).versions?.[version]) throw new Error(`packument lacks ${version}`); });
     if (metadata.dist?.integrity !== integrity) { failures.push(`${name}@${version}: registry integrity differs from the built tarball`); continue; }
-    const remote = Buffer.from(await (await fetch(metadata.dist.tarball, { signal: AbortSignal.timeout(120_000) })).arrayBuffer());
+    const remote = await registryTarball(metadata.dist.tarball);
     if (!remote.equals(local)) { failures.push(`${name}@${version}: registry tarball bytes differ`); continue; }
     writeFileSync(path.join(out, path.basename(tarball)), remote);
     const attestations = await json(`${REGISTRY}/-/npm/v1/attestations/${name.replace('/', '%2f')}@${version}`)
@@ -97,9 +127,14 @@ export async function verifyPublished(tarballs: string[], out: string, expected:
     if (!provenance) { failures.push(`${name}@${version}: no SLSA provenance attestation`); continue; }
     const statement = JSON.parse(Buffer.from(provenance.bundle.dsseEnvelope.payload, 'base64').toString('utf8'));
     for (const problem of provenanceProblems(statement, name, createHash('sha512').update(local).digest('hex'), expected)) failures.push(`${name}@${version}: ${problem}`);
-    installs.push(`${name}@${version}`);
+    commits[path.basename(tarball)] = provenanceCommit(statement) ?? '';
+    verified += 1;
+    // A module that embeds same-source workspace packages (CSS: file:./vendor/*.tgz) is installed
+    // by the CLI inside its own directory; npm cannot resolve those specifiers from a consumer
+    // project. Its install from the registry is the *-registry-install job's to prove.
+    if (!embedsWorkspacePackages(metadata)) installs.push(`${name}@${version}`);
   }
-  if (installs.length === tarballs.length) {
+  if (verified === tarballs.length && installs.length) {
     // Cryptographic check of registry signatures and attestations, on a clean install of exactly these versions.
     const project = mkdtempSync(path.join(tmpdir(), 'xpod-audit-signatures-'));
     try {
@@ -122,12 +157,20 @@ if (import.meta.main) {
   const at = args.indexOf('--out');
   const out = at === -1 ? undefined : args[at + 1];
   const tarballs = args.filter((value, index) => index !== at && index !== at + 1);
-  const expected = { repository: process.env.EXPECTED_REPOSITORY ?? '', sha: process.env.EXPECTED_SHA ?? '', run: process.env.EXPECTED_RUN ?? '' };
+  const expected = { repository: process.env.EXPECTED_REPOSITORY ?? '', sha: process.env.EXPECTED_SHA ?? '', run: process.env.EXPECTED_RUN ?? '',
+    existing: JSON.parse(process.env.EXISTING_PACKAGES || '[]') as string[] };
   if (!out || !tarballs.length || !expected.repository || !expected.sha || !expected.run) {
     console.error('usage: EXPECTED_REPOSITORY=… EXPECTED_SHA=… EXPECTED_RUN=… verify-published.ts <a.tgz> [...] --out <dir>');
     process.exit(64);
   }
-  const failures = await verifyPublished(tarballs.map(file => path.resolve(file)), path.resolve(out), expected);
+  const commits: Record<string, string> = {};
+  const failures = await verifyPublished(tarballs.map(file => path.resolve(file)), path.resolve(out), expected, commits);
+  // The module tag goes on the commit that built the module's own package (client.tgz rides with the CLI).
+  const own = Object.entries(commits).filter(([file]) => file !== 'client.tgz').map(([, commit]) => commit);
+  if (!failures.length && process.env.GITHUB_OUTPUT && own.length) {
+    if (new Set(own).size !== 1) failures.push(`packages were built from different commits: ${own.join(', ')}`);
+    else appendFileSync(process.env.GITHUB_OUTPUT, `tag-sha=${own[0]}\n`);
+  }
   for (const failure of failures) console.error(`FAIL ${failure}`);
   if (!failures.length) console.log(`ok   ${tarballs.length} package(s) match the registry, provenance and signatures`);
   process.exit(failures.length ? 1 : 0);

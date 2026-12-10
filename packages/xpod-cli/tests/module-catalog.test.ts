@@ -17,7 +17,7 @@ test('every declared module and target resolves one canonical package', () => {
     }
   }
   const crossPlatform = MODULE_CATALOG.filter(module => moduleIsCrossPlatform(module.id)).map(module => module.id);
-  expect(crossPlatform).toEqual(['api']);
+  expect(crossPlatform).toEqual(['css', 'api', 'afs']);
   expect(names.size).toBe((MODULE_CATALOG.length - crossPlatform.length) * MODULE_TARGETS.length + crossPlatform.length);
 });
 
@@ -25,7 +25,6 @@ test('optional ACP adapters each resolve as a library capability and expose no c
   expect(MODULE_CATALOG.map(({ id, kind, commands, packagePrefix }) => ({ id, kind, commands, packagePrefix }))).toEqual([
     { id: 'css', kind: 'executable', commands: ['css'], packagePrefix: '@undefineds.co/xpod-css' },
     { id: 'api', kind: 'executable', commands: ['api'], packagePrefix: '@undefineds.co/xpod-api' },
-    { id: 'pi-durable', kind: 'library', commands: [], packagePrefix: '@undefineds.co/xpod-pi-durable' },
     { id: 'afs', kind: 'executable', commands: ['afs', 'agent-fs'], packagePrefix: '@undefineds.co/xpod-afs' },
     { id: 'claude-acp', kind: 'library', commands: [], packagePrefix: '@undefineds.co/xpod-claude-acp' },
     { id: 'codex-acp', kind: 'library', commands: [], packagePrefix: '@undefineds.co/xpod-codex-acp' },
@@ -53,7 +52,7 @@ test('optional ACP adapters stay out of seed defaults and publication', () => {
     { id: 'api', kind: 'executable', commands: ['api'], packagePrefix: '@undefineds.co/xpod-api' },
     { id: 'afs', kind: 'executable', commands: ['afs', 'agent-fs'], packagePrefix: '@undefineds.co/xpod-afs' },
   ]);
-  expect(PUBLICATION_MODULE_CATALOG.map(row => row.id)).toEqual(['css', 'api', 'pi-durable', 'afs']);
+  expect(PUBLICATION_MODULE_CATALOG.map(row => row.id)).toEqual(['css', 'api', 'afs']);
 });
 
 test('unsupported identities never produce installable package names', () => {

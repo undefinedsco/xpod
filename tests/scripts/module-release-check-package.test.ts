@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { checkPackage, nativeServesTarget } from '../../scripts/module-release/check-package';
 
@@ -55,6 +55,13 @@ describe('module release package check', () => {
     expect(report.natives).toEqual([{ path: 'bin/helper', ok: true }]);
   });
 
+  it('checks natives under platforms/<target>/ against that target, not the runner', () => {
+    const { tarball, out } = pack({ 'dist/entry.mjs': 'export {}', 'platforms/darwin-arm64/helper/pod': mach(true), 'platforms/linux-x64/helper/pod': elf() });
+    expect(checkPackage(tarball, 'api', 'linux-x64', out).failures).toEqual([]);
+    const wrong = pack({ 'dist/entry.mjs': 'export {}', 'platforms/darwin-arm64/helper/pod': elf() });
+    expect(checkPackage(wrong.tarball, 'api', 'linux-x64', wrong.out).failures).toContain('native file cannot load on darwin-arm64: platforms/darwin-arm64/helper/pod');
+  });
+
   it('rejects a native file built for another platform', () => {
     const { tarball, out } = pack({ 'dist/entry.mjs': 'export {}', 'vendor/linux/rg': elf() });
     expect(checkPackage(tarball, 'api', 'darwin-arm64', out).failures).toContain('native file cannot load on darwin-arm64: vendor/linux/rg');
@@ -79,6 +86,14 @@ describe('module release package check', () => {
     const report = checkPackage(lgpl.tarball, 'api', 'darwin-arm64', lgpl.out);
     expect(report.failures).toEqual([]);
     expect(report.sourceOffer).toEqual([{ name: 'dep', version: '1.0.0', license: 'LGPL-3.0-or-later' }]);
+  });
+
+  it('takes an undeclared licence from an exact MIT grant file and nothing looser', () => {
+    const mit = readFileSync(path.resolve('node_modules/@inrupt/solid-client-errors/LICENSE'));
+    const granted = pack({ 'dist/entry.mjs': 'export {}', 'node_modules/dep/package.json': JSON.stringify({ name: 'dep', version: '1.0.0' }), 'node_modules/dep/LICENSE': mit });
+    expect(checkPackage(granted.tarball, 'api', 'darwin-arm64', granted.out).failures).toEqual([]);
+    const loose = pack({ 'dist/entry.mjs': 'export {}', 'node_modules/dep/package.json': JSON.stringify({ name: 'dep', version: '1.0.0' }), 'node_modules/dep/LICENSE': 'MIT-ish, ask us' });
+    expect(checkPackage(loose.tarball, 'api', 'darwin-arm64', loose.out).failures).toContain('licence not allowed: dep@1.0.0 (none)');
   });
 
   it('rejects a package whose repository would fail the npm provenance check', () => {

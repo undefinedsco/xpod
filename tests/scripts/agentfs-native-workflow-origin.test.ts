@@ -28,4 +28,13 @@ describe('AgentFS native producer workflow identity',()=>{
     expect(build).toBeLessThan(names.indexOf('Lightweight supervisor regression'));
     expect(job.steps[build].run).toContain('bun run --filter @undefineds.co/xpod-client build');
   });
+
+  it('keeps a failed attempt\'s evidence out of the artifact name module-release consumes', () => {
+    const jobs=parse(bytes.toString('utf8')).jobs;
+    for (const job of ['native-macos','native-linux']) {
+      const upload=jobs[job].steps.find((step:any)=>step.uses?.startsWith('actions/upload-artifact@'));
+      expect(upload.if).toBe('always()');
+      expect(upload.with.name).toBe("agentfs-native-${{ env.NATIVE_TARGET }}-${{ github.sha }}${{ job.status != 'success' && format('-failed-{0}', github.run_attempt) || '' }}");
+    }
+  });
 });

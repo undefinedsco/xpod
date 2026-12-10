@@ -46,6 +46,7 @@ import { SubgraphSparqlHttpHandler } from './http/SubgraphSparqlHttpHandler';
 import { AgentDirectoryHttpHandler } from './http/agent-directory/AgentDirectoryHttpHandler';
 import { QuotaAdminHttpHandler } from './http/quota/QuotaAdminHttpHandler';
 import { SparqlUpdateResourceStore } from './storage/SparqlUpdateResourceStore';
+import { XpodSparqlUpdatePatcher } from './storage/patch/XpodSparqlUpdatePatcher';
 import { HierarchyLockingResourceStore } from './storage/HierarchyLockingResourceStore';
 import { StorageETagHandler } from './storage/conditions/StorageETagHandler';
 import { StoragePutOperationHandler } from './http/StoragePutOperationHandler';
@@ -109,7 +110,7 @@ import { RdfTermDictionary } from './storage/rdf/RdfTermDictionary';
 import { SolidRdfEngine } from './storage/rdf/SolidRdfEngine';
 import { LocalQleverNativeSparqlClient } from './storage/rdf/LocalQleverNativeSparqlClient';
 import { QleverSparqlEngine } from './storage/rdf/QleverSparqlEngine';
-import { RdfQuerySparqlEngine } from './storage/rdf/RdfQuerySparqlEngine';
+import { EmbeddedRdfSparqlEngine } from './storage/rdf/EmbeddedRdfSparqlEngine';
 import { PostgresRdfEngine } from './storage/rdf/PostgresRdfEngine';
 import type { EdgeNodeCertificateProvisioner } from './edge/EdgeNodeCertificateProvisioner';
 // Vector components
@@ -205,6 +206,7 @@ export {
   resolveCurrentLogFile,
   LOG_FILE_PATTERN,
   SparqlUpdateResourceStore,
+  XpodSparqlUpdatePatcher,
   HierarchyLockingResourceStore,
   StorageETagHandler,
   StoragePutOperationHandler,
@@ -277,7 +279,7 @@ export {
   SolidRdfEngine,
   LocalQleverNativeSparqlClient,
   QleverSparqlEngine,
-  RdfQuerySparqlEngine,
+  EmbeddedRdfSparqlEngine,
   PostgresRdfEngine,
   // Vector exports
   VectorStore,

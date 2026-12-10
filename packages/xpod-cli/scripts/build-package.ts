@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { collectJavascriptNotices } from '../src/javascript-notices';
+import { PORTABLE_JAVASCRIPT_TARGET, collectJavascriptNotices } from '../src/javascript-notices';
 import { bunBundleEnvironment } from '../src/native-target';
 import { externalRuntimeLauncher } from '../src/launcher';
 
@@ -25,7 +25,7 @@ const version = JSON.parse(readFileSync(path.join(packageRoot, 'package.json'), 
 const configured = readFileSync(path.join(packageRoot, 'src/manifest.ts'), 'utf8').match(/XPOD_CLI_VERSION = '([^']+)'/)?.[1];
 if (version !== configured) throw new Error('CLI manifest/package version mismatch');
 rmSync(output, { recursive: true, force: true }); mkdirSync(path.join(output, 'bin'), { recursive: true });
-for (const [entryName, filename, format, profile] of [['npm-entry', 'xpod.mjs', 'esm', 'core'], ['client', 'client.cjs', 'cjs', 'client']] as const) {
+for (const [entryName, filename, format, profile] of [['npm-entry', 'xpod.mjs', 'esm', 'core'], ['client', 'client.cjs', 'cjs', 'client'], ['host', 'host.cjs', 'cjs', 'host']] as const) {
   const entry = path.join(packageRoot, `src/${entryName}.ts`); const payload = path.join(output, filename);
   const evidence = path.join(packageRoot, '.test-data/build'); mkdirSync(evidence, { recursive: true });
   const metadata = path.join(evidence, `${entryName}-inputs.json`);
@@ -39,15 +39,16 @@ for (const [entryName, filename, format, profile] of [['npm-entry', 'xpod.mjs', 
     const absolute = path.resolve(packageRoot, file);
     const relative = path.relative(packageRoot, absolute).replaceAll(path.sep, '/');
     return !relative.includes('node_modules/') && !hostSources.has(absolute)
-      && !/^(?:src\/(?:npm-entry|client|core|module-[^/]+|manifest)\.ts|src\/(?:lib|commands)\/[^/]+\.ts)$/.test(relative);
+      && !/^(?:src\/(?:npm-entry|client|host|core|module-[^/]+|manifest)\.ts|src\/(?:lib|commands)\/[^/]+\.ts)$/.test(relative);
   }) || inputs.some(file => /node_modules\/(?:@solid\/community-server|inngest(?:-cli)?\/|@undefineds.co\/xpod)/.test(file))) {
     throw new Error('Public CLI unexpectedly depends on server, UI or native module sources');
   }
   collectJavascriptNotices({ dependencyRoots, metafile: canonicalMetadata, stageRoot: packageRoot, repoRoot,
     canonicalSources: hostBindings,
-    destination: path.join(output, 'licenses', profile), target: `${process.platform}-${process.arch}`, cli: payload,
+    destination: path.join(output, 'licenses', profile), target: PORTABLE_JAVASCRIPT_TARGET, cli: payload,
     bunVersion: process.versions.bun ?? 'unknown', supplements: path.join(packageRoot, 'licenses/javascript'),
-    generated: path.join(packageRoot, 'licenses/javascript/generated', process.versions.bun ?? 'unknown'), generatedProfile: profile });
+    // Both CJS entries must match the same audited Bun CJS prefix byte for byte.
+    generated: path.join(packageRoot, 'licenses/javascript/generated', process.versions.bun ?? 'unknown'), generatedProfile: format === 'cjs' ? 'client' : 'core' });
   console.log(`CLI ${version} ${profile}: ${inputs.length} inputs, no CSS/API/AFS runtime payload`);
 }
 // Public presentation adapter: one CLI-owned implementation, no command or launcher graph.
@@ -60,19 +61,25 @@ const canonicalOutputMetadata = outputMetadata.replace(/\.json$/u, '.canonical.j
 writeFileSync(canonicalOutputMetadata, canonicalBuildMetafile(readFileSync(outputMetadata)));
 collectJavascriptNotices({ dependencyRoots, metafile: canonicalOutputMetadata, stageRoot: packageRoot, repoRoot,
   destination: path.join(output, 'licenses/output'), sharedObjectRoot: path.join(output, 'licenses/core/objects'),
-  target: `${process.platform}-${process.arch}`, cli: path.join(output, 'output.mjs'), bunVersion: process.versions.bun ?? 'unknown',
+  target: PORTABLE_JAVASCRIPT_TARGET, cli: path.join(output, 'output.mjs'), bunVersion: process.versions.bun ?? 'unknown',
   generated: path.join(packageRoot, 'licenses/javascript/generated', process.versions.bun ?? 'unknown'), generatedProfile: 'output-esm' });
 const declarations = spawnSync('bun', ['x', '--no-install', 'tsc', '-p', 'tsconfig.client.json'], { cwd: packageRoot, stdio: 'inherit' });
 if (declarations.status !== 0) throw new Error('Client declarations failed');
-const program = ts.createProgram([path.join(packageRoot, 'src/client.ts')], { moduleResolution: ts.ModuleResolutionKind.Bundler, module: ts.ModuleKind.ESNext, skipLibCheck: true });
-const checker = program.getTypeChecker();
-const moduleSymbol = checker.getSymbolAtLocation(program.getSourceFile(path.join(packageRoot, 'src/client.ts'))!);
-const exports = checker.getExportsOfModule(moduleSymbol!).filter(symbol => {
-  const resolved = symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
-  return Boolean(resolved.flags & ts.SymbolFlags.Value);
-}).map(symbol => symbol.name).sort();
-if (exports.some(name => !/^[A-Za-z_$][\w$]*$/.test(name))) throw new Error('Invalid client export');
-writeFileSync(path.join(output, 'client.mjs'), `import client from './client.cjs';\n${exports.map(name => `export const ${name} = client.${name};`).join('\n')}\n`);
+for (const entryName of ['client', 'host']) {
+  const entry = path.join(packageRoot, 'src', entryName + '.ts');
+  const program = ts.createProgram([entry], { moduleResolution: ts.ModuleResolutionKind.Bundler, module: ts.ModuleKind.ESNext, skipLibCheck: true });
+  const checker = program.getTypeChecker();
+  const moduleSymbol = checker.getSymbolAtLocation(program.getSourceFile(entry)!);
+  const exports = checker.getExportsOfModule(moduleSymbol!).filter(symbol => {
+    const typeOnly = symbol.declarations?.some(declaration => ts.isExportSpecifier(declaration)
+      && (declaration.isTypeOnly || (ts.isExportDeclaration(declaration.parent.parent) && declaration.parent.parent.isTypeOnly)));
+    const resolved = symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+    return !typeOnly && Boolean(resolved.flags & ts.SymbolFlags.Value);
+  }).map(symbol => symbol.name).sort();
+  if (exports.some(name => !/^[A-Za-z_$][\w$]*$/.test(name))) throw new Error('Invalid programmatic CLI export');
+  const bridge = "import host from './" + entryName + ".cjs';\n" + exports.map(name => 'export const ' + name + ' = host.' + name + ';').join('\n') + '\n';
+  writeFileSync(path.join(output, entryName + '.mjs'), bridge);
+}
 // Portable external-runtime launcher. No native engine or service runtime is shipped.
 writeFileSync(path.join(output, 'bin/xpod'), externalRuntimeLauncher({ payload: 'xpod.mjs' }));
 chmodSync(path.join(output, 'bin/xpod'), 0o755);

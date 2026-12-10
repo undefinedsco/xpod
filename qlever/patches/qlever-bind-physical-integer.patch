@@ -1,0 +1,26 @@
+diff --git a/src/engine/Bind.cpp b/src/engine/Bind.cpp
+--- a/src/engine/Bind.cpp
++++ b/src/engine/Bind.cpp
+@@ -5,6 +5,10 @@
+ // Copyright 2025, Bayerische Motoren Werke Aktiengesellschaft (BMW AG)
+ 
+ #include "engine/Bind.h"
++
++#include <span>
++
++#include "XpodQleverPhysicalBindContextBridge.hpp"
+ 
+ #include "engine/CallFixedSize.h"
+ #include "engine/ExistsJoin.h"
+@@ -242,6 +246,11 @@
+ 
+   std::visit(visitor, std::move(expressionResult));
+ 
++  xpod::qlever::resolvePhysicalBindIntegers(
++      *getExecutionContext(),
++      std::span{outputColumn.data(), outputColumn.size()},
++      [this]() { checkCancellation(); });
++
+   return idTable;
+ }
+ 

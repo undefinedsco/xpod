@@ -7,8 +7,6 @@ import { DEFAULT_TASK_AGENT } from '../../src/api/tasks/TaskAgentBinding';
 import { XpodTestStack } from '../helpers/XpodTestStack';
 import { loginWithClientCredentials, setupAccount } from './helpers/solidAccount';
 
-import { resolveNativeQleverRuntimeBinding } from '../helpers/qleverRuntime';
-
 const test = process.env.XPOD_RUN_INTEGRATION_TESTS === 'true' ? it : it.skip;
 test.each(['before Run creation', 'after queued preparation'] as const)(
   'recovers an interrupted legacy scheduled occurrence %s once',
@@ -17,7 +15,7 @@ test.each(['before Run creation', 'after queued preparation'] as const)(
     const stack = new XpodTestStack();
     try {
       await stack.start('local', { transport: 'port', apiOpen: false, runtimeRoot: profile, logLevel: 'warn',
-        env: { XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: resolveNativeQleverRuntimeBinding().command, XPOD_INNGEST_ENABLED: 'false' } });
+        env: { XPOD_INNGEST_ENABLED: 'false' } });
       const account = await setupAccount(stack.baseUrl, 'occurrence-race');
       expect(account).toBeTruthy();
       const session = await loginWithClientCredentials(account!);

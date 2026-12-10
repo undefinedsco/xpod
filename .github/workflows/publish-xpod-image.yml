@@ -7,10 +7,6 @@ on:
         description: Exact public xpod source commit to build
         required: true
         type: string
-      qlever-local-runtime-image:
-        description: Immutable xpod-qlever-local-runtime image used by the server image
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -37,13 +33,10 @@ jobs:
         shell: bash
         env:
           REQUESTED_SOURCE_COMMIT: ${{ inputs.source_commit }}
-          QLEVER_LOCAL_RUNTIME_IMAGE: ${{ inputs.qlever-local-runtime-image }}
         run: |
           set -euo pipefail
           [[ "${REQUESTED_SOURCE_COMMIT}" =~ ^[a-f0-9]{40}$ ]] \
             || { echo 'source_commit must be a 40-character lowercase commit SHA' >&2; exit 64; }
-          [[ "${QLEVER_LOCAL_RUNTIME_IMAGE}" =~ ^[A-Za-z0-9._:/-]+@sha256:[a-f0-9]{64}$ ]] \
-            || { echo 'qlever-local-runtime-image must be immutable repository@sha256' >&2; exit 64; }
           echo "commit=${REQUESTED_SOURCE_COMMIT}" >> "${GITHUB_OUTPUT}"
           echo "tag=sha-${REQUESTED_SOURCE_COMMIT}" >> "${GITHUB_OUTPUT}"
 
@@ -75,7 +68,6 @@ jobs:
           cache-from: type=gha,scope=xpod-server
           cache-to: type=gha,mode=max,scope=xpod-server
           build-args: |
-            XPOD_QLEVER_LOCAL_RUNTIME_IMAGE=${{ inputs.qlever-local-runtime-image }}
             XPOD_SOURCE_SHA=${{ steps.source.outputs.commit }}
 
       - name: Resolve immutable digest

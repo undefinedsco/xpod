@@ -529,7 +529,7 @@ describe('MixDataAccessor (local profile integration)', () => {
     expect(await fileExists(metaLink.filePath)).toBe(false);
   });
 
-  it('fails closed when native QLever cannot prepare the authority update', async () => {
+  it('commits embedded updates only when the whole request can be prepared', async () => {
     const resourceId = { path: `${baseUrl}alice/embedded-update.ttl` };
     const metadata = new RepresentationMetadata(resourceId);
     metadata.contentType = 'internal/quads';
@@ -541,21 +541,29 @@ describe('MixDataAccessor (local profile integration)', () => {
         literal('before embedded update')
       )
     ])), metadata);
-    await expect(accessor.executeSparqlUpdate(`
+    const update = `
 DELETE DATA { GRAPH <${resourceId.path}> { <${resourceId.path}> <https://schema.org/name> "before embedded update" . } };
 INSERT DATA { GRAPH <${resourceId.path}> { <${resourceId.path}> <https://schema.org/name> "after embedded update" . } }
-`.trim(), resourceId.path)).rejects.toMatchObject({
-      code: 'qlever_runtime_unavailable',
-    });
+`.trim();
+    await expect(accessor.executeSparqlUpdate(
+      `${update}; CLEAR GRAPH <${resourceId.path}>`,
+      resourceId.path,
+    )).rejects.toBeInstanceOf(UnsupportedSparqlQueryError);
 
     const rdfLink = await mapper.mapUrlToFilePath(resourceId as ResourceIdentifier, false, 'text/turtle');
-    const localRdf = await readFile(rdfLink.filePath, 'utf8');
-    expect(localRdf).toContain('before embedded update');
-    expect(localRdf).not.toContain('after embedded update');
+    const before = await readFile(rdfLink.filePath, 'utf8');
+    expect(before).toContain('before embedded update');
+    expect(before).not.toContain('after embedded update');
+    expect((await arrayifyStream(await accessor.getData(resourceId))).map(quad => quad.object.value))
+      .toEqual(['before embedded update']);
 
-    const resultQuads = await arrayifyStream(await accessor.getData(resourceId));
-    expect(resultQuads).toHaveLength(1);
-    expect(resultQuads[0].object.value).toBe('before embedded update');
+    await accessor.executeSparqlUpdate(update, resourceId.path);
+
+    const after = await readFile(rdfLink.filePath, 'utf8');
+    expect(after).not.toContain('before embedded update');
+    expect(after).toContain('after embedded update');
+    expect((await arrayifyStream(await accessor.getData(resourceId))).map(quad => quad.object.value))
+      .toEqual(['after embedded update']);
   });
 
   it('commits a native prepared delta through the local RDF authority file', async () => {

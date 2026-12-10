@@ -30,7 +30,7 @@ test('CSS stages its login resources without reading or requiring API-owned stat
     put('static/settings/index.html', 'API settings');
     const afterApiBuild = planCssResources(root);
     assert.deepEqual(afterApiBuild, beforeApiBuild, 'CSS inputs must not depend on whether API static products have been built');
-    materializeCssResources(root, output, '@undefineds.co/xpod-css-darwin-arm64', afterApiBuild);
+    materializeCssResources(root, output, '@undefineds.co/xpod-css', afterApiBuild);
     for (const file of ['static/app/auth.html', 'static/app/assets/login.js', 'static/landing/index.html', 'templates/main.html.ejs']) {
       assert.deepEqual(readFileSync(path.join(output, file)), readFileSync(path.join(root, file)));
       assert.deepEqual(readFileSync(path.join(output, 'source', file)), readFileSync(path.join(root, file)));

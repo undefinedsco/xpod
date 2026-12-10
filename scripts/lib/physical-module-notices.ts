@@ -5,11 +5,12 @@ import type {BigIntStats} from 'node:fs';
 import {openSync,closeSync,readSync,fstatSync,constants,existsSync,lstatSync,mkdirSync,readFileSync,readdirSync,writeFileSync,realpathSync} from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {verifyMitGrantText,verifyIscGrantText,explicitLicenseConflicts} from './independent-admission/legal-admission';
+import {verifyMitGrantText,verifyIscGrantText,explicitLicenseConflicts} from './legal-grant-text';
 import {createHash} from 'node:crypto';
+import {createRequire} from 'node:module';
 import {gunzipSync} from 'node:zlib';
 import {inspectNoticeSourceArchive,inspectNoticeGitObjectPaths,inspectPiDurableNoticeSourceArchive,NOTICE_SOURCE_ARCHIVE_PACKED_BYTES,PI_DURABLE_NOTICE_SOURCE_ARCHIVE_PACKED_BYTES} from './notice-source-archive';
-import {inspectRegistryLegalArchive,registryLegalLockEntries,REGISTRY_LEGAL_ORIGINAL_LIMITS} from './independent-admission/legal-registry-originals';
+import {inspectRegistryLegalArchive,registryLegalLockEntries,REGISTRY_LEGAL_ORIGINAL_LIMITS} from './registry-legal-archive';
 import { isNativeBinary } from './physical-module-native';
 const hash=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
 
@@ -323,6 +324,38 @@ function publisherFileSet(members: ReadonlyMap<string, Buffer>): string {
  return noticeFileSetSHA256([...members].map(([path, bytes]) => ({path, bytes: bytes.length, sha256: hash(bytes)})));
 }
 
+function verifiedPublisherFileSets(key: string, members: ReadonlyMap<string, Buffer>): string[] {
+ const fingerprints = [publisherFileSet(members)];
+ if (key !== '@inrupt/solid-client-authn-core@3.1.1') return fingerprints;
+
+ // Replay the repository's postinstall transforms in order on the verified
+ // registry members. Neither artifacts nor supplements supply patch code.
+ const require = createRequire(import.meta.url);
+ const {patchSource, patchBundle} = require('../patch-inrupt-authn-refresh.js') as {
+  patchSource: (source: string) => string;
+  patchBundle: (source: string) => string;
+ };
+ const {patchResourceDpop} = require('../patch-inrupt-authn-transport.js') as {
+  patchResourceDpop: (source: string, kind: 'source' | 'factory' | 'dts' | 'cjs' | 'esm') => string;
+ };
+ const patched = new Map(members);
+ const targets = [
+  ['src/authenticatedFetch/dpopUtils.ts', 'source', undefined],
+  ['src/authenticatedFetch/fetchFactory.ts', 'factory', patchSource],
+  ['dist/authenticatedFetch/dpopUtils.d.ts', 'dts', undefined],
+  ['dist/index.js', 'cjs', patchBundle],
+  ['dist/index.mjs', 'esm', patchBundle],
+ ] as const;
+ for (const [filename, kind, refresh] of targets) {
+  const original = members.get(filename);
+  if (!original) throw new Error(`Publisher authn-core patch target missing: ${filename}`);
+  const source = original.toString('utf8');
+  patched.set(filename, Buffer.from(patchResourceDpop(refresh ? refresh(source) : source, kind)));
+ }
+ fingerprints.push(publisherFileSet(patched));
+ return fingerprints;
+}
+
 export function attachPhysicalNotices(stage:string,supplementDirectories:string[],registryLock?:Buffer):void {
  const output=path.join(stage,'provenance/terms');if(existsSync(output))throw new Error('Notice material output exists');
  const records=collectOriginalPackages(stage);
@@ -388,7 +421,8 @@ export function attachPhysicalNotices(stage:string,supplementDirectories:string[
    }
    const files=entry.files.map((file:{sourcePath:string;object:string;sha256:string;sourceOrigin?:string})=>{if(typeof file.sourcePath!=='string'||!file.sourcePath||typeof file.sha256!=='string'||!/^[a-f0-9]{64}$/u.test(file.sha256)||file.object!=='objects/'+file.sha256+'.txt')throw new Error('Invalid notice original object binding');const bytes=lock?boundedOriginal(directory,file.object,4*1024**2):readFileSync(safeFile(directory,file.object));if(hash(bytes)!==file.sha256||!bytes.length)throw new Error('Notice original hash mismatch');if(archiveMembers){const member=originalMember(file,archiveMembers,source);if(!member||!member.equals(bytes))throw new Error('Notice archive member differs');}objects.set(file.sha256,bytes);return {sourcePath:file.sourcePath,object:file.object,sha256:file.sha256,bytes:bytes.length,...(file.sourceOrigin?{sourceOrigin:file.sourceOrigin}:{})};});
    const originalTermsLocated=archiveMembers?supplementTerms(files,archiveMembers,archiveManifest,source,native):true;
-   if (sourceSets && (!originalTermsLocated || !archiveMembers || !sourceSets.has(publisherFileSet(archiveMembers)))) {
+   if (sourceSets && (!originalTermsLocated || !archiveMembers ||
+     !verifiedPublisherFileSets(key, archiveMembers).some(fingerprint => sourceSets.has(fingerprint)))) {
     throw new Error('Sourcekit notice does not match an exact publisher payload');
    }
    records.set(key, record);
@@ -456,13 +490,13 @@ export function verifyPhysicalNotices(stage:string, requireComplete=false, expec
    const located=members?supplementTerms(supplement.files,members,archiveManifest,source,native):false;
    if(members&&(supplement.originalTermsLocated!==located||Boolean(supplement.nativeContentsTermsPending)!==!located))throw new Error('Notice original terms coverage scope differs');
    for(const row of supplement.files){if(!/^[a-f0-9]{64}$/u.test(row.sha256)||row.object!=='objects/'+row.sha256+'.txt'||typeof row.sourcePath!=='string'||!row.sourcePath)throw new Error('Invalid original notice object');const bytes=lock||requireComplete?boundedOriginal(stage,'provenance/terms/'+row.object,4*1024**2):readFileSync(safeFile(stage,'provenance/terms/'+row.object));if(!bytes.length||bytes.length!==row.bytes||hash(bytes)!==row.sha256)throw new Error('Actual original notice object drift');if(members&&!originalMember(row,members,source)?.equals(bytes))throw new Error('Notice archive member differs');}
-   const fingerprint = (sourceSets || expectedRegistryLock) && members && located ? publisherFileSet(members) : undefined;
-   if (sourceSets && (!fingerprint || !sourceSets.has(fingerprint))) {
+   const fingerprints = (sourceSets || expectedRegistryLock) && members && located ? verifiedPublisherFileSets(key, members) : [];
+   if (sourceSets && !fingerprints.some(fingerprint => sourceSets.has(fingerprint))) {
     throw new Error('Sourcekit notice does not match an exact publisher payload');
    }
-   if (expectedRegistryLock && fingerprint) {
+   if (expectedRegistryLock && fingerprints.length) {
     const fileSets = verifiedFileSets.get(key) ?? new Set<string>();
-    fileSets.add(fingerprint);
+    for (const fingerprint of fingerprints) fileSets.add(fingerprint);
     verifiedFileSets.set(key, fileSets);
    }
   }

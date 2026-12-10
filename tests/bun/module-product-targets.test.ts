@@ -9,7 +9,6 @@ function parseWorkflow(text: string): any {
 }
 import { MODULE_TARGETS, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
 import { productTarget, productTargets } from '../../scripts/module-product-targets';
-import { piDurableProductTarget, piDurableProductTargets } from '../../scripts/pi-durable/product-targets';
 
 test('one canonical target catalog projects matching packages and native CI hosts', () => {
   for (const module of ['api', 'css']) {
@@ -28,36 +27,20 @@ test('one canonical target catalog projects matching packages and native CI host
   expect(() => productTarget('api', 'win32-x64')).toThrow('Unsupported product target');
 });
 
-test('native source declarations cannot imply products or consumer/release acceptance', () => {
-  expect(productTargets('api').every(row => row.nativeSourceAvailable)).toBe(true);
-  const css = productTargets('css');
-  expect(css.filter(row => row.nativeSourceAvailable).map(row => row.target)).toEqual(['darwin-arm64']);
-  expect(css.filter(row => !row.nativeSourceAvailable)).toHaveLength(3);
-  for (const row of css.filter(row => !row.nativeSourceAvailable)) {
-    expect(row.status).toBe('pending-native-source');
-    expect(row.reason).toContain('no product archive');
+test('CSS and API each declare a single package across the four install targets', () => {
+  for (const module of ['css', 'api']) {
+    const rows = productTargets(module);
+    expect(new Set(rows.map(row => row.name))).toEqual(new Set([`@undefineds.co/xpod-${module}`]));
+    expect(rows.every(row => row.nativeSourceAvailable && row.status === 'production-declared-unverified')).toBe(true);
+    expect(rows.every(row => !('releaseQualified' in row) && !('consumerValidated' in row))).toBe(true);
   }
-  expect(css.every(row => !('releaseQualified' in row) && !('consumerValidated' in row))).toBe(true);
 });
 
-test('both workflows consume actual helper projections and keep target-specific artifacts', () => {
-  for (const module of ['api', 'css']) {
-    const text = readFileSync(new URL(`../../.github/workflows/${module}-module-product.yml`, import.meta.url), 'utf8');
-    const yaml = parseWorkflow(text);
-    expect(yaml.jobs.products.strategy.matrix).toBe('${{ fromJSON(needs.contract.outputs.matrix) }}');
-    expect(yaml.jobs.products.strategy['max-parallel']).toBe(module === 'api' ? 4 : 1);
-    expect(yaml.jobs.products['runs-on']).toBe('${{ matrix.runner }}');
-    expect(text).toContain(`bun scripts/module-product-targets.ts ${module}`);
-    expect(text).toContain('--target "${{ matrix.target }}"');
-    expect(text).toContain(`${module}-module-products-\${{ matrix.target }}-`);
-    expect(yaml.permissions).toEqual({ contents: 'read' });
-    if (module === 'api') expect(text).toContain('api-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ matrix.target }}');
-  }
-  const css = parseWorkflow(readFileSync(new URL('../../.github/workflows/css-module-product.yml', import.meta.url), 'utf8'));
-  const pending = css.jobs['pending-native-sources'];
-  expect(pending.strategy.matrix).toBe('${{ fromJSON(needs.contract.outputs.pending) }}');
-  expect(JSON.stringify(pending)).not.toContain('product.tgz');
-  expect(JSON.stringify(pending)).not.toContain('css-module-producer.py');
+test('CSS builds once on Linux in module-release without a QLever producer', () => {
+  const workflow = parseWorkflow(readFileSync(new URL('../../.github/workflows/module-release.yml', import.meta.url), 'utf8'));
+  expect(workflow.jobs['css-build']['runs-on']).toBe('ubuntu-24.04');
+  expect(workflow.jobs['css-build'].strategy).toBeUndefined();
+  expect(JSON.stringify(workflow.jobs['css-build'])).not.toContain('build-qlever');
 });
 
 test('CLI helper refuses a forged local host before any producer side effects', () => {
@@ -68,31 +51,3 @@ test('CLI helper refuses a forged local host before any producer side effects', 
   expect(result.stderr).toContain('host/target mismatch');
 });
 
-test('Pi Durable library candidates use the canonical hosts and require no separate native source', () => {
-  const rows = piDurableProductTargets();
-  expect(rows.map(row => row.target)).toEqual(MODULE_TARGETS.map(row => `${row.platform}-${row.arch}`));
-  for (const row of rows) {
-    expect(row.name).toBe(modulePackageName('pi-durable', row.platform, row.arch));
-    expect(row.runner).toBe(productTarget('api', row.target).runner);
-    expect(piDurableProductTarget(row.target, row)).toEqual(row);
-    expect(row.nativeSourceRequired).toBe(false);
-  }
-  const foreign = rows.find(row => row.platform !== process.platform || row.arch !== process.arch)!;
-  expect(() => piDurableProductTarget(foreign.target, process)).toThrow('host/target mismatch');
-});
-
-test('Pi Durable workflow hands a source-bound candidate to both runtime consumers', () => {
-  const text = readFileSync(new URL('../../.github/workflows/pi-durable-module-product.yml', import.meta.url), 'utf8');
-  const yaml = parseWorkflow(text);
-  expect(yaml.permissions).toEqual({ contents: 'read' });
-  expect(yaml.jobs.products.strategy.matrix).toBe('${{ fromJSON(needs.contract.outputs.matrix) }}');
-  expect(yaml.jobs.products['runs-on']).toBe('${{ matrix.runner }}');
-  expect(text).toContain('pi-durable/product-targets.ts "$PRODUCT_TARGET" --require-host');
-  expect(text).toContain('--release-version "$PRODUCT_VERSION" --source-commit "$GITHUB_SHA"');
-  expect(text).toContain('scripts/pi-durable/verify-preview.ts "$archive" --version "$PRODUCT_VERSION"');
-  expect(text).toContain('node "$root/verify-node.mjs" "$archive" --version "$PRODUCT_VERSION"');
-  expect(text).toContain('candidate/pi-durable.tgz');
-  expect(text).toContain('pi-durable/record-product.ts');
-  expect(text).toContain('pi-durable-module-products-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}');
-  expect(text).not.toContain('npm publish');
-});

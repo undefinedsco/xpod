@@ -160,7 +160,7 @@ describe('SolidRdfEngine', () => {
     });
 
     await localEngine.open();
-    await expect(localEngine.sparqlQuery('ASK {}', {
+    await expect(localEngine.sparqlQuery!('ASK {}', {
       basePath: 'https://pod.example/',
       accessScope: {
         basePath: 'https://pod.example/',
@@ -234,10 +234,8 @@ describe('SolidRdfEngine', () => {
     await localEngine.close().catch(() => {});
   });
 
-  it('fails closed when Local QLever is not configured', async () => {
-    await expect(engine.sparqlQuery('ASK {}', {
-      basePath: 'https://pod.example/',
-    })).rejects.toThrow('Local QLever runtime is not configured');
+  it('exposes no native SPARQL capability when Local QLever is not configured', () => {
+    expect(engine.sparqlQuery).toBeUndefined();
   });
 
   it('keeps local product RDF maintenance on the baseline facts engine', async () => {

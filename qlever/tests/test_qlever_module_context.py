@@ -62,7 +62,7 @@ class ModuleContextTests(unittest.TestCase):
                 with self.subTest(dockerfile=dockerfile, source=source):
                     self.assertIn('!' + source, self.rules)
                     self.assertTrue((ROOT / source).is_file())
-            self.assertIn('COPY scripts/lib/independent-admission/normal-sdk-gates.json', recipe)
+            self.assertIn('COPY qlever/normal-sdk-gates.json', recipe)
             self.assertIn('COPY scripts/agentfs-native-ci/supervise.py', recipe)
 
     def test_every_module_sdk_docker_recipe_copy_has_an_exact_context_exception(self):

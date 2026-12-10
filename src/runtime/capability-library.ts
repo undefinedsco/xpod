@@ -10,4 +10,4 @@ export {
   type LibraryModuleStore,
   type LibraryProvisioningStore,
   type LibraryStore,
-} from '@undefineds.co/xpod-cli/client';
+} from '@undefineds.co/xpod-cli/host';

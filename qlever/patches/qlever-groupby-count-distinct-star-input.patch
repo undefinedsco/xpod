@@ -1,0 +1,32 @@
+diff --git a/src/engine/GroupByImpl.cpp b/src/engine/GroupByImpl.cpp
+--- a/src/engine/GroupByImpl.cpp
++++ b/src/engine/GroupByImpl.cpp
+@@ -254,9 +254,25 @@
+                  return !map.contains(var);
+                });
+ 
+-  // The subtrees of a GROUP BY only need to compute columns that are grouped or
+-  // used in any of the aggregate aliases.
+-  if (getRuntimeParameter<&RuntimeParameters::stripColumns_>()) {
++  // COUNT(DISTINCT *) uses the visible solution mapping, even though its
++  // expression tree has no variable references.
++  const auto containsDistinctCountStar =
++      [](const auto& self, const sparqlExpression::SparqlExpression& expression)
++      -> bool {
++    if (const auto* countStar =
++            dynamic_cast<const sparqlExpression::CountStarExpression*>(&expression);
++        countStar != nullptr) {
++      return countStar->isDistinct();
++    }
++    return ql::ranges::any_of(expression.children(), [&](const auto& child) {
++      return self(self, *child);
++    });
++  };
++  if (getRuntimeParameter<&RuntimeParameters::stripColumns_>() &&
++      !ql::ranges::any_of(_aliases, [&](const Alias& alias) {
++        return containsDistinctCountStar(containsDistinctCountStar,
++                                        *alias._expression.getPimpl());
++      })) {
+     std::set<Variable> usedVariables{_groupByVariables.begin(),
+                                      _groupByVariables.end()};
+     for (const auto& alias : _aliases) {

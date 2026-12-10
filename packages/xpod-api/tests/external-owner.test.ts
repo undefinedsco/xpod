@@ -8,8 +8,10 @@ test('external declarations bind every actual importing owner and require observ
   const parent = path.resolve('.test-data/api-external-owner'); fs.mkdirSync(parent, {recursive: true});
   const root = fs.mkdtempSync(path.join(parent, 'input-'));
   const put = (file: string, value: string) => {fs.mkdirSync(path.dirname(path.join(root,file)), {recursive: true});fs.writeFileSync(path.join(root,file), value);};
-  const solid = '@comunica/query-sparql-solid';
-  const observers = ['@comunica/actor-query-result-serialize-sparql-json', '@comunica/actor-query-result-serialize-stats'];
+  // Any declared runtime import exercises the same owner-binding contract; Comunica
+  // must no longer be one of them.
+  const solid = '@ai-sdk/provider-utils';
+  const observers = ['awilix', '@earendil-works/pi-ai'];
   try {
     const source = `import * as json from '${observers[0]}';import * as stats from '${observers[1]}';export const create=()=>import('${solid}');`;
     put('package.json', JSON.stringify({name:'fixture',version:'1.0.0',dependencies:{[solid]:'4.0.2'}}));
@@ -25,7 +27,10 @@ test('external declarations bind every actual importing owner and require observ
     assert.deepEqual(bindings.filter(row=>observers.includes(row.specifier)).map(row=>row.from),['src/runtime/configure.ts','src/runtime/configure.ts']);
     assert.equal(bindings.find(row=>row.from==='node_modules/orm/index.js')!.ownerManifest,'node_modules/orm/package.json');
     assert(bindings.every(row=>/^[a-f0-9]{64}$/.test(row.ownerManifestSHA256)&&/^[a-f0-9]{64}$/.test(row.resolvedManifestSHA256)));
-    for(const name of [solid,...observers,'awilix','@ai-sdk/provider-utils']) assert(apiRuntimeImportDeclarations.some(row=>row.specifier===name&&row.externalize));
+    for(const name of [solid,...observers]) assert(apiRuntimeImportDeclarations.some(row=>row.specifier===name&&row.externalize));
+    // Comunica left the API runtime surface with the replacement engine; a
+    // regression here would silently re-enter the install-time dependency set.
+    for(const name of ['@comunica/query-sparql-solid','@comunica/actor-query-result-serialize-sparql-json','@comunica/actor-query-result-serialize-stats']) assert(!apiRuntimeImportDeclarations.some(row=>row.specifier===name));
     put('node_modules/'+solid+'/package.json',JSON.stringify({name:solid,version:'5.0.0'}));
     assert.throws(()=>runtimeImportBindings(root,metadata,[solid]), /version drift/);
     assert.equal(fs.readFileSync(path.join(root,'src/runtime/configure.ts'),'utf8'),source);

@@ -25,7 +25,8 @@ ARCHIVE_LIMIT = 512 * 1024**2
 REPOSITORY = 'undefinedsco/xpod'
 GITHUB_READ_TOKEN_KEYS = ('GH_TOKEN', 'GITHUB_TOKEN')
 # The preview product workflow, and the module release that builds what it publishes.
-WORKFLOWS = ('.github/workflows/api-module-product.yml', '.github/workflows/module-release.yml')
+# candidate.yml builds the API a release-candidate desktop installs (docs/module-publication-v2.md §7 S5).
+WORKFLOWS = ('.github/workflows/module-release.yml', '.github/workflows/candidate.yml')
 
 
 _original_deadline = None
@@ -133,7 +134,7 @@ def phase_plan(repo, output, version, target, workspace_recipe='global-v1', work
     scripts = repo / 'packages/xpod-api/scripts'
     rows = [
         ('install', ['bun', 'install', '--frozen-lockfile'], 600),
-        ('declarations', ['bun', '-e', "import {exactVersion} from './scripts/independent-release-plan';import{modulePackageName,MODULE_API_VERSION}from './packages/xpod-cli/src/module-catalog';const name=modulePackageName('api',process.platform,process.arch);if(!exactVersion(process.argv[1])||!name)throw Error('Invalid API version/target');console.log(JSON.stringify({name,cliApiVersion:MODULE_API_VERSION}));", version], 60),
+        ('declarations', ['bun', '-e', "import {exactVersion} from './scripts/lib/publication-manifest';import{modulePackageName,MODULE_API_VERSION}from './packages/xpod-cli/src/module-catalog';const name=modulePackageName('api',process.platform,process.arch);if(!exactVersion(process.argv[1])||!name)throw Error('Invalid API version/target');console.log(JSON.stringify({name,cliApiVersion:MODULE_API_VERSION}));", version], 60),
         ('shared-packages', ['bun', 'run', 'build:packages'], 600),
         ('dependency-state', ['bun', 'scripts/check-dependency-state.ts'], 120),
         ('api-build', api + ['build'], 600),

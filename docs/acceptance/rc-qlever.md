@@ -150,9 +150,7 @@ TaskCredential 的 SQL 表属于已有服务内部任务凭据状态。初始化
 
 ## 已实现的 native RC 准入与未接通边界
 
-`config/cloud.qlever.json` 导入当前 Cloud profile，只替换相同层级的原生能力与
-SPARQL engine，保留 PG DSN、FTS/VEC、hot operators 和维护能力，不设 Comunica
-回退。安装态 helper 使用 Bun。源码、测试类型与 Components 三项门禁实际退出
+共享 RC 使用默认 `config/cloud.json`，开启 PostgreSQL 原生能力与 QLever SPARQL，同时保留 PG DSN、FTS/VEC、hot operators 和维护能力。旧入口 `config/cloud.qlever.json` 只导入同一配置。安装态 helper 使用 Bun。源码、测试类型与 Components 三项门禁实际退出
 0；此前新增 helper 的 Bun 全局类型错误实际退出 2，已修复并保留失败记录。
 资源清理的 fake 回归与独立安全复审不等同于精确镜像或真实集群验收。
 

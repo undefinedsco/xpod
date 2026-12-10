@@ -1741,6 +1741,40 @@ int main() {
   if (neutral_table.numColumns() != 0 || neutral_table.numRows() != 1) return 125;
   if (!neutral_result.result.sortedBy().empty()) return 126;
 
+  xpod::qlever::BridgeResultModifier public_projection;
+  public_projection.kind = xpod::qlever::BridgeResultModifierKind::Project;
+  public_projection.columns = {xpod::qlever::BRIDGE_NO_COLUMN, 0};
+  auto projected = xpod::qlever::applyBridgeProject(
+      public_projection, std::move(sort_result));
+  if (projected.status != XPOD_RDF_STATUS_OK) return 200;
+  const auto& projected_table = projected.result.idTable();
+  if (projected_table.numColumns() != 2 || projected_table.numRows() != 2) return 201;
+  if (projected_table(0, 0).getBits() != Id::makeUndefined().getBits() ||
+      projected_table(1, 0).getBits() != Id::makeUndefined().getBits()) return 202;
+  if (projected_table(0, 1).getBits() != 1010 ||
+      projected_table(1, 1).getBits() != 1011) return 203;
+  if (projected.result.sortedBy() != std::vector<ColumnIndex>{1}) return 204;
+
+  public_projection.columns = {xpod::qlever::BRIDGE_NO_COLUMN};
+  auto unbound_row = xpod::qlever::applyBridgeProject(
+      public_projection, std::move(neutral_result));
+  if (unbound_row.status != XPOD_RDF_STATUS_OK ||
+      unbound_row.result.idTable().numColumns() != 1 ||
+      unbound_row.result.idTable().numRows() != 1 ||
+      unbound_row.result.idTable()(0, 0).getBits() != Id::makeUndefined().getBits()) return 205;
+
+  auto no_rows = xpod::qlever::makeEmptyOperationResult(XPOD_RDF_STATUS_OK, 0);
+  auto unbound_header = xpod::qlever::applyBridgeProject(
+      public_projection, std::move(no_rows));
+  if (unbound_header.status != XPOD_RDF_STATUS_OK ||
+      unbound_header.result.idTable().numColumns() != 1 ||
+      unbound_header.result.idTable().numRows() != 0) return 206;
+
+  public_projection.columns = {8};
+  const auto invalid_column = xpod::qlever::applyBridgeProject(
+      public_projection, std::move(unbound_header));
+  if (invalid_column.status != XPOD_RDF_STATUS_UNSUPPORTED) return 207;
+
   state.calls = 0;
   xpod::qlever::BridgePhysicalPlan union_plan;
   xpod::qlever::BridgePhysicalScan union_left;

@@ -27,7 +27,7 @@ describe('QleverSparqlEngine', () => {
       .toThrow('requires an RdfEngine with native SPARQL support');
   });
 
-  it('decodes SELECT bindings and forwards scope, timeout, and abort', async () => {
+  it('decodes SELECT bindings and forwards scope, vector search, timeout, and abort', async () => {
     const { engine, sparqlQuery } = engineReturning({
       status: 'ok',
       mediaType: 'application/sparql-results+json',
@@ -42,13 +42,26 @@ describe('QleverSparqlEngine', () => {
       }),
     });
     const controller = new AbortController();
-    const stream = await engine.queryBindings('SELECT ?s ?label WHERE { ?s ?p ?label }', 'https://pod.example/', {
+    const query = 'SELECT ?s ?label WHERE { ?s ?p ?label }';
+    const vectorQuery: NonNullable<RdfNativeSparqlQueryOptions['vectorQuery']> = {
+      embedding: [ 0.1, 0.2 ],
+      metric: 'cosine',
+      provider: 'fixture-provider',
+      model: 'fixture-model',
+      modelVersion: '1',
+      inputKind: 'document',
+      projectionPolicyVersion: '1',
+      resourceVariable: 's',
+      limit: 5,
+    };
+    const stream = await engine.queryBindings(query, 'https://pod.example/', {
       basePath: 'https://pod.example/',
       mode: 'read',
       allowedGraphUrls: [ 'https://pod.example/a.ttl' ],
     }, {
       sourceUri: 'https://pod.example/a.ttl',
       defaultDataset: 'exactSource',
+      vectorQuery,
       timeoutMs: 500,
       signal: controller.signal,
     });
@@ -67,10 +80,11 @@ describe('QleverSparqlEngine', () => {
       value: '你好',
       language: 'zh',
     });
-    expect(sparqlQuery).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+    expect(sparqlQuery).toHaveBeenCalledWith(query, expect.objectContaining({
       operation: 'queryBindings',
       sourceUri: 'https://pod.example/a.ttl',
       defaultDataset: 'exactSource',
+      vectorQuery,
       timeoutMs: 500,
       signal: controller.signal,
       accessScope: expect.objectContaining({

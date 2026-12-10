@@ -111,6 +111,12 @@ function noticeCandidates(root: string): string[] {
 }
 
 /** Inventory the exact portable JS bundle inputs; explicit vendored roots are shipped even when imports are external. */
+/**
+ * Target recorded for bundles that run on every platform. Recording the build host instead
+ * made byte-identical JavaScript produce different notices on each runner.
+ */
+export const PORTABLE_JAVASCRIPT_TARGET = 'any';
+
 export function collectJavascriptNotices(options: {
   metafile: string;
   stageRoot: string;
@@ -133,10 +139,10 @@ export function collectJavascriptNotices(options: {
   /** Optional shared content-addressed output, confined to the actual stage. */
   sharedObjectRoot?: string;
   generated?: string;
-  generatedProfile?: 'core' | 'client' | 'build-tools-esm' | 'build-tools-cjs' | 'output-esm' | 'preview' | 'afs-commands' | 'pi-durable';
+  generatedProfile?: 'core' | 'client' | 'build-tools-esm' | 'build-tools-cjs' | 'output-esm' | 'preview' | 'afs-commands';
 }): string[] {
   // Producer metadata for portable JavaScript, not native ABI admission.
-  if (!/^[a-z][a-z0-9]*-[a-z][a-z0-9]*$/.test(options.target)) {
+  if (options.target !== PORTABLE_JAVASCRIPT_TARGET && !/^[a-z][a-z0-9]*-[a-z][a-z0-9]*$/.test(options.target)) {
     throw new Error('Invalid JavaScript build target metadata');
   }
   const stageRoot = realpathSync(options.stageRoot);
@@ -202,7 +208,7 @@ export function collectJavascriptNotices(options: {
   if (options.generated) {
     generated = JSON.parse(readFileSync(path.join(options.generated, 'index.json'), 'utf8')) as GeneratedNoticeIndex;
     if (options.generatedProfile) {
-      if (!['core', 'client', 'build-tools-esm', 'build-tools-cjs', 'output-esm', 'preview', 'afs-commands', 'pi-durable'].includes(options.generatedProfile)) {
+      if (!['core', 'client', 'build-tools-esm', 'build-tools-cjs', 'output-esm', 'preview', 'afs-commands'].includes(options.generatedProfile)) {
         throw new Error('Unsupported generated JavaScript profile');
       }
       const profile = JSON.parse(readFileSync(path.join(options.generated, `${options.generatedProfile}.json`), 'utf8'));

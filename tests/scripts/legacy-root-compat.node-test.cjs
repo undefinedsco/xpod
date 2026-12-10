@@ -47,7 +47,7 @@ function fixture(operation) {
     fs.writeFileSync(path.join(directory,'pack.original.json'),pack);
     receipt.pack={original:{path:'pack.original.json',bytes:pack.length,sha256:digest(pack)},archive:{filename:'root.tgz',name:'@undefineds.co/xpod',version:'1.2.3',integrity,bytes:7,sha256:digest(Buffer.from('fixture'))}};
     fs.mkdirSync(path.join(directory,'archives'));fs.writeFileSync(path.join(directory,'archives/root.tgz'),'fixture');receipt.pack.archive.path='archives/root.tgz';
-    if (lane.runtime === 'bun') Object.assign(receipt, supplyFixture(directory));
+    Object.assign(receipt, supplyFixture(directory));
     rootCompatCommands(lane.runtime, receipt.consumerRoot).forEach((command, index) => {
       const phase = phases[index], refs = {};
       for (const stream of ['stdout', 'stderr']) {
@@ -147,8 +147,8 @@ test('actual YAML keeps standalone triggers, strict matrix, parallel SDK/compat 
   const directNeeds=job=>{const needs=candidate.jobs[job].needs;return (Array.isArray(needs)?needs:[needs]).filter(Boolean);};
   const depends=(job,target)=>directNeeds(job).some(name=>name===target||depends(name,target));
   assert.equal(rootCompatLanes().length,6);assert.equal(new Set(rootCompatLanes().map(row=>row.id)).size,6);
-  // The read-only RC preflight and SDK lookup/build must not wait for the compatibility lanes.
-  for(const job of ['rc_prerequisites','publish_qlever_runtime_sdk','publish_qlever_local_runtime','build_qlever_macos_runtime','build_image','observe_service_sdk_source'])
+  // The read-only RC preflight and image build must not wait for the compatibility lanes.
+  for(const job of ['rc_prerequisites','build_image'])
     assert.equal(depends(job,'legacy_root_compat'),false,job);
   // Deployment reads nothing from the lanes, so it no longer waits for them; finalize below is their join.
   assert.equal(depends('deploy_and_accept','legacy_root_compat'),false);

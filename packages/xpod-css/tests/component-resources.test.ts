@@ -19,9 +19,9 @@ describe('CSS Components/resource adapter', () => {
       expect(plan.componentExports.every(row => row.source.startsWith('src/') && row.source !== 'src/index.ts')).toBe(true);
       expect(plan.files.some(row => row.path === 'config/local.json')).toBe(true);
       expect(plan.files.some(row => row.path === 'config/cloud.json')).toBe(true);
-      const entries = materializeCssResources(root, product, '@undefineds.co/xpod-css-darwin-arm64', plan, metadataRoot);
+      const entries = materializeCssResources(root, product, '@undefineds.co/xpod-css', plan, metadataRoot);
       const manifest = JSON.parse(readFileSync(path.join(product, 'dist/components/components.jsonld'), 'utf8'));
-      expect(manifest.requireName).toBe('@undefineds.co/xpod-css-darwin-arm64');
+      expect(manifest.requireName).toBe('@undefineds.co/xpod-css');
       expect(manifest['@id']).toBe('npmd:@undefineds.co/xpod');
       expect(readFileSync(path.join(product, 'source/dist/components/components.jsonld'))).toEqual(readFileSync(path.join(metadataRoot, 'dist/components/components.jsonld')));
       expect(entries.length).toBe(plan.componentExports.length);

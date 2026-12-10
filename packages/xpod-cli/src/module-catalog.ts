@@ -1,12 +1,10 @@
 /** Program capabilities, never user Pod data. One registration per capability. */
 export const MODULE_CATALOG = [
-  { id: 'css', kind: 'executable', commands: ['css'], packagePrefix: '@undefineds.co/xpod-css' },
+  { id: 'css', kind: 'executable', commands: ['css'], packagePrefix: '@undefineds.co/xpod-css', crossPlatform: true, storeDirectory: 'css-universal' },
   // Cross-platform: one package whose dependencies the installer resolves per host.
   { id: 'api', kind: 'executable', commands: ['api'], packagePrefix: '@undefineds.co/xpod-api', crossPlatform: true },
-  // The Pi durable device library now ships inside the API and is never installed on its
-  // own. This row remains only for the historical admission records until S6 removes them.
-  { id: 'pi-durable', kind: 'library', commands: [], packagePrefix: '@undefineds.co/xpod-pi-durable' },
-  { id: 'afs', kind: 'executable', commands: ['afs', 'agent-fs'], packagePrefix: '@undefineds.co/xpod-afs' },
+  // One package for every platform: its native helper ships per platform under platforms/<platform>-<arch>/.
+  { id: 'afs', kind: 'executable', commands: ['afs', 'agent-fs'], packagePrefix: '@undefineds.co/xpod-afs', crossPlatform: true },
   // Optional ACP adapter artifact: library only, no command or default service,
   // and never auto-provisioned. A generic verified library first-use path loads
   // its adapter descriptor when a consumer explicitly asks for it.
@@ -36,11 +34,15 @@ export const MODULE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:[.-][A-Z
 export const MODULE_ANY_PLATFORM = 'any';
 /**
  * The one dependency install for a package that declares `xpodModule.install`: the
- * shipped lockfile is authoritative, no lifecycle script runs, files are copied (never
- * linked to a shared cache) and the hoisted layout is fixed. Release tooling proves
+ * shipped lockfile is authoritative, no lifecycle script runs, files are copied or
+ * cloned (never linked to a shared cache) and the hoisted layout is fixed. Release tooling proves
  * this exact command reproduces the tested closure before publishing.
  */
-export const MODULE_DEPENDENCY_INSTALL_ARGS = ['install', '--frozen-lockfile', '--ignore-scripts', '--production', '--backend=copyfile', '--linker=hoisted'] as const;
+export const MODULE_DEPENDENCY_INSTALL_ARGS = [
+  'install', '--frozen-lockfile', '--ignore-scripts', '--production',
+  process.platform === 'darwin' ? '--backend=clonefile' : '--backend=copyfile',
+  '--linker=hoisted',
+] as const;
 
 /** Supported artifact targets, shared by installation and release tooling. */
 export const MODULE_TARGETS = [

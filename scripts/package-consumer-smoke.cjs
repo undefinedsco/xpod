@@ -68,23 +68,6 @@ function runCli(consumerDir, requireFromConsumer) {
   }
 }
 
-function resolveInstalledQleverRuntime(requireFromConsumer, rootPackage) {
-  const candidates = Object.keys(rootPackage.optionalDependencies ?? {})
-    .filter((name) => name.startsWith('@undefineds.co/xpod-'));
-  for (const packageName of candidates) {
-    try {
-      const packageJsonPath = requireFromConsumer.resolve(`${packageName}/package.json`);
-      const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
-      if (typeof packageJson.xpodQleverLocalRuntime !== 'string') continue;
-      const runtimePath = path.resolve(path.dirname(packageJsonPath), packageJson.xpodQleverLocalRuntime);
-      if (fs.existsSync(runtimePath)) return runtimePath;
-    } catch {
-      // npm skips optional packages that do not match the current platform.
-    }
-  }
-  throw new Error('Installed package is missing its platform QLever runtime');
-}
-
 function resolveInstalledEmbeddedSource(requireFromConsumer, rootPackage) {
   const candidates = Object.keys(rootPackage.optionalDependencies ?? {})
     .filter((name) => name.startsWith('@undefineds.co/xpod-'));
@@ -117,21 +100,16 @@ function verifyInstalledEmbeddedSource(consumerDir) {
   return verifyInstalledNativeSource(selected);
 }
 
-function runInstalledQleverConformance(
-  consumerDir,
-  packageRoot,
-  qleverRuntimePath,
-  runtimeRoot,
-) {
+function runInstalledRdfConformance(consumerDir, packageRoot, runtimeRoot) {
   const fixturePath = process.env.XPOD_QLEVER_SEMANTIC_FIXTURE_PATH;
   if (!fixturePath || !path.isAbsolute(fixturePath) || !fs.existsSync(fixturePath)) {
     throw new Error('XPOD_QLEVER_SEMANTIC_FIXTURE_PATH must reference the exact checked-out conformance fixture');
   }
   const runnerPath = path.join(packageRoot, 'dist', 'acceptance', 'run-installed-qlever-conformance.js');
   if (!fs.existsSync(runnerPath)) {
-    throw new Error('Installed package is missing its QLever conformance runner');
+    throw new Error('Installed package is missing its RDF conformance runner');
   }
-  const artifactPath = path.join(runtimeRoot, 'installed-qlever-conformance.json');
+  const artifactPath = path.join(runtimeRoot, 'installed-rdf-conformance.json');
   const nodeExecutable = process.env.XPOD_SMOKE_NODE || 'node';
   const result = spawnSync(nodeExecutable, [ runnerPath ], {
     cwd: consumerDir,
@@ -140,18 +118,20 @@ function runInstalledQleverConformance(
     env: {
       ...process.env,
       XPOD_QLEVER_CONFORMANCE_BACKEND: 'sqlite',
-      XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: qleverRuntimePath,
       XPOD_QLEVER_CONFORMANCE_ARTIFACT_PATH: artifactPath,
-      XPOD_QLEVER_CONFORMANCE_TEMP_ROOT: path.join(runtimeRoot, 'qlever-conformance'),
+      XPOD_QLEVER_CONFORMANCE_TEMP_ROOT: path.join(runtimeRoot, 'rdf-conformance'),
       XPOD_QLEVER_CONFORMANCE_TIMEOUT_MS: '120000',
     },
   });
   if (result.status !== 0) {
-    throw new Error(`installed QLever conformance failed\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+    throw new Error(`installed SQLite RDF conformance failed\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
   }
   const report = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
-  if (report.status !== 'ok' || report.backend !== 'sqlite' || report.semantic?.failed?.length !== 0) {
-    throw new Error(`installed QLever conformance returned invalid evidence: ${JSON.stringify(report)}`);
+  if (report.status !== 'ok' || report.backend !== 'sqlite'
+      || report.semantic?.engine !== 'local-embedded-rdf3x-authority'
+      || report.semantic.results?.length !== 16 || report.semantic.failed?.length !== 0
+      || Object.keys(report.search ?? {}).length !== 9) {
+    throw new Error(`installed SQLite RDF conformance returned invalid evidence: ${JSON.stringify(report)}`);
   }
 }
 
@@ -208,8 +188,6 @@ async function main() {
 
   const packageJsonPath = requireFromConsumer.resolve('@undefineds.co/xpod/package.json');
   const packageRoot = path.dirname(packageJsonPath);
-  const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
-
   const runtime = requireFromConsumer('@undefineds.co/xpod/runtime');
   const testUtils = requireFromConsumer('@undefineds.co/xpod/test-utils');
   if (typeof runtime.startXpodRuntime !== 'function') {
@@ -226,21 +204,13 @@ async function main() {
     return;
   }
 
-  const qleverRuntimePath = resolveInstalledQleverRuntime(requireFromConsumer, packageJson);
-  process.env.XPOD_QLEVER_LOCAL_RUNTIME_COMMAND = qleverRuntimePath;
-
   const previousCwd = process.cwd();
   const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xpod-smoke-'));
   const transport = process.env.XPOD_TEST_TRANSPORT || process.env.XPOD_SMOKE_TRANSPORT || 'port';
   let xpod;
 
   try {
-    runInstalledQleverConformance(
-      consumerDir,
-      packageRoot,
-      qleverRuntimePath,
-      runtimeRoot,
-    );
+    runInstalledRdfConformance(consumerDir, packageRoot, runtimeRoot);
     process.chdir(consumerDir);
     xpod = await runtime.startXpodRuntime({
       mode: 'local',

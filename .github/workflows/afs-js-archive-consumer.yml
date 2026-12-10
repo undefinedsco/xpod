@@ -1,5 +1,20 @@
 name: AFS JS normal archive consumer
 on:
+  push:
+    branches: [staging]
+    paths:
+      - 'packages/xpod-afs/**'
+      - 'packages/xpod-cli/**'
+      - 'packages/xpod-client/**'
+      - 'src/**'
+      - 'scripts/**'
+      - 'tests/scripts/afs-*.node-test.cjs'
+      - 'types/bun/**'
+      - 'package.json'
+      - 'bun.lock'
+      - 'bunfig.toml'
+      - 'LICENSE'
+      - '.github/workflows/afs-js-archive-consumer.yml'
   pull_request:
     branches: [staging, main]
     paths:
@@ -23,8 +38,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        # macOS waits on scarce hosted capacity, so pull requests check Linux only; pushes to
+        # staging and manual runs add macOS, and module-release still installs on every
+        # platform before anything is published.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","macos-latest"]') }}
+    # Self-hosted arm64 Mac only when MACOS_ARM64_RUNNER is set and never for fork PRs (public repo).
+    runs-on: ${{ (matrix.os == 'macos-latest' && vars.MACOS_ARM64_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.MACOS_ARM64_RUNNER || matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:

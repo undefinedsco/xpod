@@ -43,7 +43,8 @@ const FORWARDED_REQUEST_HEADERS = new Set([
   'anthropic-beta',
 ]);
 
-const nativeImport = new Function('specifier', 'return import(specifier)') as (
+/** A real ESM `import()`: tsc keeps it, so CommonJS output can load ESM-only packages. */
+export const nativeImport = new Function('specifier', 'return import(specifier)') as (
   specifier: string,
 ) => Promise<unknown>;
 

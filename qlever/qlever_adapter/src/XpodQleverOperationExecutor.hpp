@@ -2247,8 +2247,9 @@ inline QleverResultWithStatus applyBridgeProject(
     return result;
   }
   const auto& input = qleverResultTable(result.result);
+  constexpr ColumnIndex unbound_column = static_cast<ColumnIndex>(BRIDGE_NO_COLUMN);
   for (ColumnIndex column : modifier.columns) {
-    if (column >= input.numColumns()) {
+    if (column != unbound_column && column >= input.numColumns()) {
       return makeEmptyOperationResult(
           XPOD_RDF_STATUS_UNSUPPORTED, modifier.columns.size());
     }
@@ -2260,7 +2261,8 @@ inline QleverResultWithStatus applyBridgeProject(
   for (size_t input_row = 0; input_row < input.numRows(); ++input_row) {
     row.clear();
     for (ColumnIndex column : modifier.columns) {
-      row.push_back(input(input_row, column));
+      row.push_back(column == unbound_column ? bridgeUndefinedId()
+                                             : input(input_row, column));
     }
     output.push_back(row);
   }

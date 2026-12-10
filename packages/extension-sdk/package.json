@@ -36,7 +36,7 @@
   },
   "dependencies": {
     "@inrupt/solid-client": "^3.0.0",
-    "@undefineds.co/models": "0.2.64",
+    "@undefineds.co/models": "0.2.65",
     "@undefineds.co/pod-collections": "workspace:*",
     "@undefineds.co/shared-ui": "workspace:*",
     "@undefineds.co/solid-sdk": "workspace:*",

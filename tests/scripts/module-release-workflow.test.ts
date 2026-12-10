@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parse } from 'yaml';
-import { provenanceProblems, waitForRegistry } from '../../scripts/module-release/verify-published';
+import { embedsWorkspacePackages, provenanceCommit, provenanceProblems, registryTarball, waitForRegistry } from '../../scripts/module-release/verify-published';
 import { publishNextPackage } from '../../scripts/module-release/publish-next';
 
 const root = path.resolve(import.meta.dir, '../..');
@@ -40,6 +40,35 @@ describe('module release provenance read-back', () => {
     expect(problems({ run: '999' })).toEqual(['provenance run is https://github.com/undefinedsco/xpod/actions/runs/999/attempts/1']);
     expect(problems({ digest: 'd'.repeat(128) })).toEqual(['provenance subject does not match the package digest']);
   });
+
+  it('leaves a module carrying its own workspace tarballs to the CLI registry install', () => {
+    expect(embedsWorkspacePackages({ dependencies: { '@undefineds.co/xpod-afs': 'file:./vendor/xpod-afs.tgz', '@undefineds.co/drizzle-solid': '0.3.26' } })).toBe(true);
+    expect(embedsWorkspacePackages({ dependencies: { '@undefineds.co/xpod-client': '0.1.0-preview.6' } })).toBe(false);
+    expect(embedsWorkspacePackages({})).toBe(false);
+    expect(workflow.jobs['css-registry-install'].needs).toContain('verify');
+  });
+
+  it('keeps the original commit and run of a version this run found already published', () => {
+    const existing = { ...expected, existing: ['@undefineds.co/xpod-cli'] };
+    const earlier = statement({ commit: 'c'.repeat(40), run: '999' });
+    expect(provenanceProblems(earlier, '@undefineds.co/xpod-cli', digest, existing)).toEqual([]);
+    expect(provenanceCommit(earlier)).toBe('c'.repeat(40));
+    // Repository, branch, workflow and digest stay strict; another package is not exempt.
+    expect(provenanceProblems(statement({ commit: 'c'.repeat(40), ref: 'refs/heads/feature' }), '@undefineds.co/xpod-cli', digest, existing))
+      .toEqual(['provenance ref is refs/heads/feature']);
+    expect(provenanceProblems(earlier, '@undefineds.co/xpod-client', digest, existing)).toContain(`provenance commit is ${'c'.repeat(40)}`);
+  });
+
+  it('tags the commit verify read from the provenance, not the promoting run', () => {
+    expect(workflow.jobs.publish.outputs.existing).toBe('${{ steps.publish.outputs.existing }}');
+    const readback = workflow.jobs.verify.steps.find((step: { id?: string }) => step.id === 'readback');
+    expect(readback.env.EXISTING_PACKAGES).toBe('${{ needs.publish.outputs.existing }}');
+    expect(workflow.jobs.verify.outputs['tag-sha']).toBe('${{ steps.readback.outputs.tag-sha }}');
+    expect(workflow.jobs.promote.env.TAG_SHA).toBe('${{ needs.verify.outputs.tag-sha }}');
+    const promote = workflow.jobs.promote.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
+    expect(promote).toContain('-f sha="$TAG_SHA"');
+    expect(promote).not.toContain('$GITHUB_SHA');
+  });
 });
 
 describe('module release registry wait', () => {
@@ -60,6 +89,16 @@ describe('module release registry wait', () => {
     error = undefined;
     await waitForRegistry(async () => new Response('', { status: 404 }), response => response.json(), { ...fast, waitMs: 0 }).catch(caught => { error = caught; });
     expect(String(error)).toContain('registry not ready');
+  });
+
+  it('waits out a tarball the CDN still 404s instead of comparing the error body', async () => {
+    let reads = 0;
+    const tarball = await registryTarball('https://registry.example/pkg.tgz', fast, async () => {
+      reads += 1;
+      return reads < 3 ? new Response('{"error":"Not found"}', { status: 404 }) : new Response(new Uint8Array([1, 2, 3]));
+    });
+    expect([...tarball]).toEqual([1, 2, 3]);
+    expect(reads).toBe(3);
   });
 
   it('retries while the parsed answer is not ready yet', async () => {
@@ -144,8 +183,8 @@ describe('module release workflow', () => {
   it('gives the signing permission and the npm token only to the jobs that publish or promote', () => {
     for (const [name, job] of Object.entries(jobs)) {
       expect(job.permissions?.['id-token'] === 'write').toBe(name === 'publish');
-      expect(Boolean(job.env?.NODE_AUTH_TOKEN)).toBe(name === 'publish' || name === 'promote');
-      expect(job.permissions?.contents === 'write').toBe(name === 'promote');
+      expect(Boolean(job.env?.NODE_AUTH_TOKEN)).toBe(['publish', 'promote', 'promote-existing'].includes(name));
+      expect(job.permissions?.contents === 'write').toBe(name === 'promote' || name === 'promote-existing');
     }
     expect(workflow.permissions).toEqual({ contents: 'read' });
   });
@@ -155,7 +194,9 @@ describe('module release workflow', () => {
     expect(jobs.publish.if).toContain("needs.check.result == 'success'");
     expect(jobs.publish.if).toContain("needs.api-build.result == 'success' && needs.api-install.result == 'success'");
     expect(jobs.publish.if).not.toContain('pi-durable');
-    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build', 'api-install']);
+    expect(jobs.publish.if).toContain("needs.css-build.result == 'success'");
+    expect(jobs.publish.if).toContain("needs.afs-install.result == 'success'");
+    expect(workflow.jobs.publish.needs).toEqual(['check', 'api-build', 'api-install', 'css-build', 'css-install', 'afs-install']);
     const steps = jobs.publish.steps.map(step => step.run ?? '');
     const publish = steps.indexOf('bun scripts/module-release/publish-next.ts dist/module-release/*.tgz');
     expect(publish).toBeGreaterThanOrEqual(0);
@@ -164,19 +205,22 @@ describe('module release workflow', () => {
 
   it('names package artifacts once per run so a rerun job finds what the build produced', () => {
     type Step = { uses?: string; with?: { name?: string; pattern?: string } };
-    const steps = Object.values(workflow.jobs as Record<string, { steps: Step[] }>).flatMap(job => job.steps)
+    // A reusable-workflow call (css-native) has no steps of its own.
+    const steps = Object.values(workflow.jobs as Record<string, { steps?: Step[] }>).flatMap(job => job.steps ?? [])
       .filter(step => /actions\/(upload|download)-artifact/u.test(step.uses ?? ''))
       .map(step => step.with?.name ?? step.with?.pattern ?? '')
       .filter(name => !name.includes('-reports-'));
     expect(steps.length).toBeGreaterThan(4);
     for (const name of steps) {
       expect(name.includes('run_attempt')).toBe(false);
-      expect(name.endsWith('-${{ github.sha }}-${{ github.run_id }}')).toBe(true);
+      // Publishing a check run reads that run's artifacts for this same commit.
+      expect(name.endsWith('-${{ github.sha }}-${{ github.run_id }}') || name.endsWith('-${{ github.sha }}-${{ inputs.from_check_run }}')).toBe(true);
     }
     // The module-independent jobs read every package artifact of the module by one pattern.
     for (const job of ['publish', 'verify', 'promote']) {
-      const download = (workflow.jobs[job].steps as Step[]).find(step => step.uses?.startsWith('actions/download-artifact'));
-      expect(download?.with?.pattern).toBe('module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}');
+      // publish also has a from_check_run download; this run's own artifacts are read by pattern.
+      const downloads = (workflow.jobs[job].steps as Step[]).filter(step => step.uses?.startsWith('actions/download-artifact'));
+      expect(downloads.map(step => step.with?.pattern)).toContain('module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}');
     }
   });
 
@@ -189,7 +233,8 @@ describe('module release workflow', () => {
     const commands = build.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
     expect(commands).toContain('scripts/api-module-producer.py --target linux-x64');
     expect(commands).toContain('--notice-supplement packages/xpod-api/notice-supplements');
-    expect(jobs.build.if).toContain("inputs.module == 'api' && inputs.mode == 'check'");
+    // Every module's check mode installs with the CLI and client built from the same source.
+    expect(jobs.build.if).toBe("${{ inputs.mode != 'promote' && inputs.from_check_run == '' && (inputs.module == 'cli' || inputs.mode == 'check') }}");
     expect(jobs.check.if).toBe("${{ inputs.module == 'cli' }}");
     expect(build.needs).toEqual(['api-targets', 'build']);
     expect(jobs['api-build'].if).toContain("inputs.mode == 'publish' || needs.build.result == 'success'");
@@ -202,7 +247,7 @@ describe('module release workflow', () => {
     const form = convert.run.indexOf('dependency-form.ts "$staged" dist/module-release/api.tgz --directory packages/xpod-api');
     expect(check >= 0 && form > check).toBe(true);
     expect(install.needs).toEqual(['api-targets', 'api-build', 'build']);
-    expect(install['runs-on']).toBe('${{ matrix.runner }}');
+    expect(install['runs-on']).toBe("${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}");
     expect(install.strategy.matrix).toBe('${{ fromJSON(needs.api-targets.outputs.matrix) }}');
     const download = install.steps.find((step: { name?: string }) => step.name === 'Download the same-source CLI and client for check mode');
     expect(download.if).toBe("${{ inputs.mode == 'check' }}");
@@ -211,9 +256,11 @@ describe('module release workflow', () => {
     expect(installCommands).toContain('install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package dist/module-release/api.tgz');
     expect(commands + installCommands).not.toContain('payload-pack.ts');
   });
-  it('releases only the CLI and the API; the Pi durable library ships inside the API', () => {
-    expect(workflow.on.workflow_dispatch.inputs.module.options).toEqual(['cli', 'api']);
-    expect(workflow.on.workflow_dispatch.inputs.version).toBeUndefined();
+  it('releases the CLI, the API, CSS and AFS; the Pi durable library ships inside the API', () => {
+    expect(workflow.on.workflow_dispatch.inputs.module.options).toEqual(['cli', 'api', 'css', 'afs']);
+    // Publish versions come from package.json; only promote mode reads an input version.
+    expect(workflow.on.workflow_dispatch.inputs.version.description).toContain('promote mode only');
+    expect(JSON.stringify(Object.entries(workflow.jobs).filter(([name]) => name !== 'promote-existing'))).not.toContain('inputs.version');
     expect(Object.keys(workflow.jobs).filter(name => name.includes('pi-durable'))).toEqual([]);
   });
 
@@ -223,13 +270,69 @@ describe('module release workflow', () => {
       (step: { uses?: string; with?: { name?: string } }) => step.uses?.startsWith('actions/upload-artifact')
         && step.with?.name?.startsWith('module-release-registry-copies-'),
     );
-    expect(registryCopies.if).toBe("${{ inputs.module == 'api' }}");
+    expect(registryCopies.if).toBe("${{ inputs.module != 'cli' }}");
     expect(registryCopies.with.name).toBe('module-release-registry-copies-${{ github.sha }}-${{ github.run_id }}');
     expect(registryCopies.with.path).toBe('dist/registry/');
 
     const promote = workflow.jobs.promote;
-    expect(promote.needs).toEqual(['verify', 'api-registry-install']);
+    expect(promote.needs).toEqual(['verify', 'api-registry-install', 'css-registry-install', 'afs-registry-install']);
+    expect(promote.if).toContain("inputs.module == 'afs' && needs.afs-registry-install.result == 'success'");
     expect(promote.if).toContain("inputs.module == 'api' && needs.api-registry-install.result == 'success'");
+    expect(promote.if).toContain("inputs.module == 'css' && needs.css-registry-install.result == 'success'");
+  });
+
+  it('builds one AFS package from four platform products, each with a native helper built in the same run', () => {
+    expect(workflow.jobs['afs-native'].uses).toBe('./.github/workflows/agentfs-native-acceptance.yml');
+    const build = workflow.jobs['afs-build'];
+    expect(build.needs).toEqual(['afs-native', 'build']);
+    const targets = build.strategy.matrix.include.map((row: { target: string }) => row.target);
+    expect(targets).toEqual(['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']);
+    expect(workflow.jobs['afs-registry-install'].strategy.matrix).toEqual(build.strategy.matrix);
+    expect(build.steps[0].run).toContain('refs/heads/staging');
+    const native = build.steps.find((step: { name?: string }) => step.name === 'Take the native helper built in this run');
+    // The artifact must come from this run; its pins are derived from the downloaded ZIP itself.
+    expect(native.run).toContain('actions/runs/$GITHUB_RUN_ID/artifacts?name=$name');
+    expect(native.run).toContain("row['workflow_run']['id'] == run");
+    expect(native.run).toContain("hashlib.sha256(open(path, 'rb').read()).hexdigest() == digest");
+    const commands = build.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
+    expect(commands).toContain('scripts/afs-module-producer.py --target "$TARGET"');
+    expect(commands).not.toContain('native-authority.json');
+    // A platform product only feeds the merge; it is never published on its own.
+    const product = build.steps.find((step: { with?: { name?: string } }) => step.with?.name?.startsWith('afs-platform-product-'));
+    expect(product.with.name).toBe('afs-platform-product-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}');
+    expect(commands).not.toContain('dependency-form.ts');
+    const merge = workflow.jobs['afs-merge'];
+    expect(merge.needs).toEqual(['afs-build']);
+    const mergeRun = merge.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
+    const steps = ['merge-platform-packages.ts --module afs', 'stamp-repository.ts', 'check-package.ts "$staged" --module afs --target linux-x64',
+      'dependency-form.ts "$staged" dist/module-release/afs.tgz --directory packages/xpod-afs'].map(text => mergeRun.indexOf(text));
+    expect(steps.every((at, index) => at >= 0 && (index === 0 || at > steps[index - 1]!))).toBe(true);
+    const upload = merge.steps.find((step: { with?: { name?: string } }) => step.with?.name === 'module-release-afs-package-${{ github.sha }}-${{ github.run_id }}');
+    expect(upload.with.path).toBe('dist/module-release/');
+    const install = workflow.jobs['afs-install'];
+    expect(install.needs).toEqual(['afs-merge', 'build']);
+    expect(install.strategy.matrix).toEqual(build.strategy.matrix);
+    expect(install.steps.map((step: { run?: string }) => step.run ?? '').join('\n')).toContain('--module afs --package dist/module-release/afs.tgz');
+    expect(workflow.jobs['afs-registry-install'].steps.map((step: { run?: string }) => step.run ?? '').join('\n')).toContain('--module afs --package dist/registry/afs.tgz');
+  });
+
+  it('builds one CSS package and gates release and readback on every installation target', () => {
+    expect(workflow.jobs['css-native']).toBeUndefined();
+    const build = workflow.jobs['css-build'];
+    expect(build.needs).toEqual(['css-targets', 'build']);
+    expect(build['runs-on']).toBe('ubuntu-24.04');
+    const produce = build.steps.find((step: { name?: string }) => step.name === 'Produce the CSS package');
+    expect(produce.run).toContain('scripts/css-module-producer.py --target linux-x64');
+    const convert = build.steps.find((step: { name?: string }) => step.name === 'Stamp, check and convert to the install-time dependency form');
+    const check = convert.run.indexOf('check-package.ts "$staged" --module css --target linux-x64');
+    const form = convert.run.indexOf('dependency-form.ts "$staged" dist/module-release/css.tgz --directory packages/xpod-css');
+    expect(check >= 0 && form > check).toBe(true);
+    for (const job of ['css-install', 'css-registry-install']) {
+      expect(workflow.jobs[job].strategy.matrix).toBe('${{ fromJSON(needs.css-targets.outputs.matrix) }}');
+      expect(workflow.jobs[job]['runs-on']).toBe("${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}");
+    }
+    expect(workflow.jobs.publish.if).toContain("needs.css-install.result == 'success'");
+    expect(workflow.jobs.promote.if).toContain("needs.css-registry-install.result == 'success'");
   });
 
 });

@@ -67,7 +67,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: agentfs-native-${{ env.NATIVE_TARGET }}-${{ github.sha }}
+          # A failed attempt keeps its evidence under its own name, so a rerun leaves exactly
+          # one artifact under the name module-release consumes.
+          name: agentfs-native-${{ env.NATIVE_TARGET }}-${{ github.sha }}${{ job.status != 'success' && format('-failed-{0}', github.run_attempt) || '' }}
           if-no-files-found: error
           retention-days: 14
           path: |
@@ -138,7 +140,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: agentfs-native-${{ env.NATIVE_TARGET }}-${{ github.sha }}
+          # A failed attempt keeps its evidence under its own name, so a rerun leaves exactly
+          # one artifact under the name module-release consumes.
+          name: agentfs-native-${{ env.NATIVE_TARGET }}-${{ github.sha }}${{ job.status != 'success' && format('-failed-{0}', github.run_attempt) || '' }}
           if-no-files-found: error
           retention-days: 14
           path: |

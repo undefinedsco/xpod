@@ -6,7 +6,7 @@
 
 Pi 持久会话的设备库（`src/api/runs/PiDurableDeviceModule.ts` 与 `@earendil-works/pi-durable` SDK）随 API 一起发布，不再是单独下载的模块（2026-12-06 决定）。它是 Local 执行任务的必需部分，单独发布只会多一个 npm 包、一套发布流程和首次运行时的联网依赖。`InstalledPiDurableModule` 在首次使用时加载这份内置库一次，并核对它与当前运行的 Pi SDK 版本一致。API 模块包、桌面单文件和 `tsc` 编译的服务包（根包与服务镜像，`@earendil-works/pi-durable` 为运行时依赖）都带有这份库。
 
-`scripts/pi-durable/` 下的独立打包与验证脚本、`pi-durable-module-product.yml` 和模块目录中的 `pi-durable` 条目只为历史准入记录保留，随 S6 删除（`docs/module-publication-v2.md` §7）。
+`scripts/pi-durable/` 下的独立打包与验证脚本和 `pi-durable-module-product.yml` 已随 S6 删除（`docs/retire-source-registration.md` §8），只留 `build-host-loader.ts`（API 构建时生成设备库的 ESM 入口）。模块目录中的 `pi-durable` 条目与其 `pi-durable` 生成 notice profile 已删除；库模块机制的测试改以 `claude-acp`（同为 `library` 种类）为例。
 
 ## 本机 ACP 安装审批
 
@@ -49,6 +49,8 @@ AI 连接中的 CLI 状态按执行设备显示。页面通过当前 Pod 的会�
 | `@undefineds.co/xpod-client` | 认证上下文、凭据存储、CSS 账户与 OIDC 会话、原始 Pod HTTP；无命令与展示行为 | 运行时不依赖 CLI、服务或 AFS；认证 SDK 通过既有 peer 契约提供 |
 | CSS 模块 | Solid 协议处理、Components.js 配置及需要的存储引擎 | 可依赖共享业务/存储 adapter，不依赖 CLI 实现 |
 | API 模块 | 管理/业务 HTTP 入口及运行依赖 | 可依赖共享服务，不直接穿透 CSS 实现 |
+| API 模块（查询引擎替换） | 生产 `dependencies`、`apiRuntimeImportDeclarations` 与客户端 bundle 无 Comunica 查询引擎 | 旧引擎仅作为根包 dev 测试参照；构建输入独立审计 |
+| CSS 模块（查询引擎替换） | 默认 PATCH 走 `XpodSparqlUpdatePatcher`；随包 `file:./vendor/*.tgz` 替换完整 query-sparql | 格式转换 actor 按 spec §9.4 保留；禁止把保留 stub 的包名误报为完整引擎 |
 | AFS 模块 | 目录客户端、挂载/搜索/工作副本能力和平台 helper | 连接远端 Pod 时不要求本机 CSS/API；服务端目录扩展依赖 CSS 的授权/存储契约 |
 | 共享模块 | schema、协议或业务服务，按既有所有权规则归属 | 使用包的公开接口，禁止跨包引用源码；schema 继续归 models |
 
@@ -77,7 +79,7 @@ xpod module remove afs
 
 ## 模块产物契约 v1
 
-唯一能力声明在 CLI 的 `module-catalog.ts`，不写进用户 Pod。标准包名为 `@undefineds.co/xpod-<id>-<platform>-<arch>`，目前 id 为 css/api/afs，平台为 darwin/linux，架构为 arm64/x64。后续扩展在同一声明与同一安装接口内完成，不按 id 另开下载路径。
+唯一能力声明在 CLI 的 `module-catalog.ts`，不写进用户 Pod。目录以 `crossPlatform` 声明单包模块：包名即 `packagePrefix`（`@undefineds.co/xpod-<id>`），清单平台为 `any`，按平台不同的原生文件放在包内 `platforms/<platform>-<arch>/`。目前 css/api/afs 都是单包；未声明 `crossPlatform` 的模块仍按 `@undefineds.co/xpod-<id>-<platform>-<arch>` 拆包，平台为 darwin/linux，架构为 arm64/x64。后续扩展在同一声明与同一安装接口内完成，不按 id 另开下载路径。
 
 模块是自包含 npm tarball，运行依赖和原生 helper 随模块产物交付；安装不执行 lifecycle 脚本，也不在用户设备上编译。`package.json` 的 name/version 与 registry 元数据一致，并声明：
 
@@ -131,7 +133,7 @@ CLI、AFS、API、CSS 独立版本与独立发布，分别使用 `cli-v<version>
 
 完整旧服务包的 Node/Bun 兼容矩阵已移至 `legacy-root-compat.yml`，继续作为服务 RC/stable 的必需门禁；独立 CLI/模块检查不能覆盖其失败，证据职责见 [服务发布流程](RELEASE.md#完整旧包兼容门禁)。
 
-`api-module-product.yml` 从 `module-product-targets.ts` 投影共享目录中的四个平台，在匹配的原生 runner 上串行执行正常 build/stage/material/pack。声明具备输入来源不代表已通过该平台构建与验收。`css-module-product.yml` 使用同一投影入口，目前只为已有原生生产来源的平台生成产品；其余平台保留 `pending-native-source` 诊断，诊断 job 成功不代表产品存在。成功产品和失败诊断使用不同 artifact 名称，源码实际 checkout、事件 head、run/attempt、原 pack 日志及归档摘要分别绑定；native、legal、consumer 和 release 状态保持各自边界。
+模块产物只经 `module-release.yml` 生产：`api-module-product.yml` 与 `css-module-product.yml` 已删除，其 PR `contract` 只是重跑 `tests/bun/*` 生产者测试（CI 的 Bun-only tests 已覆盖），`products` 预览由 `module-release` 的 check 模式取代。`scripts/api-module-producer.py` 只接受 `module-release.yml` 与 `candidate.yml`，`scripts/css-module-producer.py` 只接受手动触发的 `module-release.yml`。
 
 Linux 模块原生构建使用隔离的 Bookworm/GCC12 SDK profile，保留默认 Trixie/Clang19 服务 profile。既有 SDK workflow 在模块 profile 下依次交付 exact SDK digest、runtime 与原生归档材料；模块源码必须与 workflow checkout 一致。归档复制、压缩与中央产品快照均有字节预算和实际文件系统余量检查。新的 profile、工作流或格式检查不能替代实际冷构建、完整 ABI/源码材料和最终 staging SHA 的消费验收。
 
@@ -143,11 +145,11 @@ Bookworm profile 从明确的 backports 索引精确安装同版本 `cmake` 与 
 
 发布组从实际 manifest 与共享平台目录校验完整目标集合、组内版本/源码一致性及精确依赖顺序。结构检查不签发发布权限；中央构建阶段观察只核对真实原件的顺序、命令、日志摘要和关闭状态，也不单独授予完整源码资格。共享包注册、完整源码/原生/许可准入和真实 registry 安装消费者仍须分别接通并通过。
 
-`acquire-independent-product-input.ts` 保存 GitHub 元数据原字节与 ZIP 摘要链；`project-api-product-input.ts` 仅复制约定的 producer receipt、原 tgz 和 pack raw 成员，再生成 `collect-api-release-input.ts` 的输入。投影不展开内部 tgz，也不替代 collector 的库存和源码材料检查。`project-cli-publication-input.ts` 复用同一 custody/ZIP 校验，核对正常 CLI 的 result、inventory、source-inputs、preparation、producer index 与两份原 tgz，并再次运行发布准备校验。未知的 producer source 字段保持原值；registry 消费仍单独验收。producer 的 checkout/attempt/阶段关闭声明尚未被独立准入验证时仍为 blocked，旧 CLI 测试归档不能改名充当发布候选。
+旧的产物取件与投影链路（`acquire-independent-product-input.ts`、`project-*-product-input.ts`、`module-installed-consumer.yml`）已随 S6 删除；模块产物的检查、安装与发布统一走 `module-release.yml`（`docs/module-publication-v2.md` §10）。
 
 已执行的第一步是 CLI 核心源码归属、独立 npm 构建与通用按需模块下载/校验入口。默认 test/verify 同样只覆盖 CLI 核心；test:preview/verify:preview 显式保留旧预览兼容门禁。既有 `build:preview`/`build:cli-only` 保存旧客户端+helper 预览的证据链，不是新的默认发行路径；其 `src/main.ts`/`src/entry.ts` 为显式迁移期入口，公共 npm 包只运行 `npm-entry.ts`，切换点是 package.json 的 build/bin。
 
-截至本轮验收，CLI 的安装/执行锁已与服务宿主生命周期接通，CLI/AFS/CSS/API 的独立 producer 已产生实际包并完成对应消费者验收；桌面也已完成独立端口上的真实组合启动。CSS/API/AFS 平台包仍未正式发布到 registry。各产物来源分别如下，不能将后续测试提交视为这些产物的重新构建：
+截至本轮验收，CLI 的安装/执行锁已与服务宿主生命周期接通，CLI/AFS/CSS/API 的独立 producer 已产生实际包并完成对应消费者验收；桌面也已完成独立端口上的真实组合启动。之后各模块改为单包并经 `module-release.yml` 发布：API 已在 npm（`latest`/`next`），AFS `0.1.0-preview.1` 已发到 `next`、首发待维护者批准，CSS 尚未发布（状态以 [`module-publication-v2.md`](module-publication-v2.md) §7、§10.7 为准）。各产物来源分别如下，不能将后续测试提交视为这些产物的重新构建：
 
 | 产物 | 已验产物来源 | 已确认范围与入口 |
 | --- | --- | --- |
@@ -203,17 +205,20 @@ Gateway 的 API host、API path、web product 和 API WebSocket 路径属于 API
 ## 独立模块 producer 的 CI 调度边界
 
 PR 与 `staging` 上默认只自动运行**便宜的 contract 检查**（target 投影、producer 单测、
-owned container identity 回归）。API/CSS 预览与 AFS 挂载 producer 改为显式 `workflow_dispatch`：
+owned container identity 回归）。各预览 producer 的调度如下。
 
-- `api-module-product.yml`：`contract` 自动；`products` 手动（该工作流没有 pending-native-sources job）。
-- `css-module-product.yml`：`contract` 自动；`native`、`products`、`pending-native-sources` 手动。
-- `css-native-products.yml`：保留已有工作流字节与 SDK 来源契约；仓库暂时停用整个独立原生构建
-  工作流，日常契约仍由必需 CI 的 Bun 检查覆盖。独立 CSS 发布需要时，先显式启用并在已评审的
-  `staging` 上手动运行，核对实际 run SHA；运行及发布结束且无其他调用方后再停用。
-  工作流停用期间也不能直接手动触发，须先启用。
+- API、CSS：不再有单独的预览工作流，生产者测试随 CI 的 Bun-only tests 运行，产物由 `module-release.yml` 的 check/publish 生产。
 - `agentfs-module-mounted-acceptance.yml`：PR/push 自动跑快速 `contract`（含 owned container
   identity 回归）；实际 FUSE/NFS `mounted-module` 手动。
 
 人工运行必须指定**已评审的 staging SHA（及 target）**，并在独立模块发布前完成；
 自动 contract 不能替代 producer，服务 RC 的 28 项服务门禁也不覆盖每一次独立模块发布。
 候选服务 Trixie SDK 仍随 candidate 自动运行，不受本调度影响。
+
+### 查询引擎替换的本地 archive
+
+`dependency-form` 仅保留实际 staging 依赖需要的本地 resolution，并把原始 archive 字节复制到产物 `vendor/`；不依赖源码工作树中的绝对路径。CSS 携带 query-sparql stub 及 models 0.2.65 的同源依赖修订归档。后者只删除废弃引擎补丁和运行依赖，200 个模型/schema 等文件与固定 npm 原始包逐字节相同；来源、重建与证明见 [models packaging](../vendor/MODELS-PACKAGING.md)。上游能力缺口分别记录为 issue，不在 Xpod 复制共享模型定义。
+
+本轮体积、差分与产物检查的实际结果见 [验收记录](testing/comunica-replacement.md)。预览包检查不授予注册表发布、RC 或桌面验收资格。
+
+旧服务宿主使用 `@undefineds.co/xpod-cli/host` 获取 CLI 共享行为与模块交付库，避免通过完整 `/client` 接口提前加载可选 SDK peer。`/client` 复用同一套实现并保留真实 Session 导出；`/host` 不导出 Session 值。旧 CLI 在自己的入口通过现有 SDK loader 接口绑定宿主直接依赖，认证与原始 Pod HTTP 仍归 xpod-client。正常 producer 分别保留 host CJS/ESM、类型与原始输入/产物摘要；两种 CJS 入口复用逐字节验证的同一份 Bun runtime prefix 材料。实际 npm 布局问题见 [SDK owner issue](issues/legacy-root-sdk-owner.md)。

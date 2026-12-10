@@ -10,7 +10,8 @@ interface ComunicaTermComparator {
 }
 
 /**
- * Creates the public Cloud evaluator with Xpod's QLever-aligned NaN ordering.
+ * Creates the retired test reference with Xpod's QLever-aligned NaN ordering.
+ * Production entrypoints must not import this module.
  *
  * Comunica exposes term comparison through a shared actor bus used by ORDER BY
  * and MIN/MAX. Its generated engine does not expose that bus on QueryEngine's

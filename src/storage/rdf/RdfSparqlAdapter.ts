@@ -1,5 +1,5 @@
 import { DataFactory, termToId } from 'n3';
-import { Parser, Wildcard } from 'sparqljs';
+import { Wildcard } from 'sparqljs';
 import type {
   AggregateExpression,
   BindPattern,
@@ -34,6 +34,8 @@ import type { NamedNode, Quad, Term } from '@rdfjs/types';
 import type {
   RdfBindExpression,
   RdfQuery,
+  RdfNativeSparqlQueryOptions,
+  RdfNativeSparqlVectorQueryOptions,
   RdfBindingRow,
   RdfConstructTemplate,
   RdfQueryFilter,
@@ -42,6 +44,7 @@ import type {
   RdfQueryAggregate,
   RdfQueryBind,
   RdfQueryPattern,
+  RdfPropertyPath,
   RdfQueryTermPattern,
   RdfUnionQueryGroup,
   RdfValuesBindingSource,
@@ -51,28 +54,21 @@ import type {
   RdfOptionalQueryGroup,
 } from './types';
 import { variable as rdfVar } from './RdfQueryExecutor';
+import { hasRdfScalarArity, isRdfScalarFunction } from './RdfTermSemantics';
+import { ACTIVE_GRAPH, GRAPH_CATALOG_VARIABLE } from './RdfGraphGroup';
+import { analyzeServerOwnedSparql, parseServerOwnedSparql, DisabledSparqlFeatureError, UnsupportedSparqlQueryError, isQleverContainsWord } from './RdfSparqlBoundary';
+
+export { DisabledSparqlFeatureError, UnsupportedSparqlQueryError, sparqlCorrectionForCapability } from './RdfSparqlBoundary';
+export type { SparqlCorrection, SparqlCorrectionAction, SparqlCorrectionTarget, UnsupportedSparqlQueryErrorOptions } from './RdfSparqlBoundary';
 
 const PATH_JOIN_VARIABLE_PREFIX = '__rdf_path';
 const XPATH_FUNCTION_NS = 'http://www.w3.org/2005/xpath-functions#';
-function assertNoExternalService(value: unknown): void {
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      assertNoExternalService(item);
-    }
-    return;
+function parseEmbeddedSparql(query: string | SparqlQuery, basePath: string): SparqlQuery {
+  const { parsed, usesQleverExtensionService } = analyzeServerOwnedSparql(query, basePath);
+  if (usesQleverExtensionService) {
+    throw new DisabledSparqlFeatureError('SPARQL SERVICE federation is disabled for server-owned Pod queries');
   }
-  if (value === null || typeof value !== 'object') {
-    return;
-  }
-  const record = value as Record<string, unknown>;
-  if (record.type === 'service') {
-    throw new DisabledSparqlFeatureError(
-      'SPARQL SERVICE federation is disabled for server-owned Pod queries',
-    );
-  }
-  for (const child of Object.values(record)) {
-    assertNoExternalService(child);
-  }
+  return parsed;
 }
 
 interface FixedPathSegment {
@@ -132,6 +128,7 @@ export interface RdfSparqlCompileResult {
   queryType: 'SELECT' | 'ASK' | 'CONSTRUCT' | 'DESCRIBE';
   constructTemplate?: RdfConstructTemplate[];
   describeTargets?: RdfQueryTermPattern[];
+  describeGraph?: RdfQueryTermPattern;
 }
 
 export interface RdfSparqlInsertOperation {
@@ -189,287 +186,104 @@ export interface RdfSparqlUpdateCompileOptions {
   defaultGraph?: string | NamedNode;
 }
 
-export interface UnsupportedSparqlQueryErrorOptions {
-  code?: string;
-  capability?: string;
-  hint?: string;
-  correction?: SparqlCorrection;
-}
-
-export type SparqlCorrectionAction =
-  | 'rewrite_query'
-  | 'constrain_graph_scope'
-  | 'materialize_intermediate'
-  | 'route_external_executor'
-  | 'use_write_api';
-
-export type SparqlCorrectionTarget =
-  | 'embedded_rdf_engine'
-  | 'trusted_client_or_federated_engine'
-  | 'pod_write_api';
-
-export interface SparqlCorrection {
-  capability: string;
-  primaryAction: SparqlCorrectionAction;
-  availableActions: SparqlCorrectionAction[];
-  target: SparqlCorrectionTarget;
-  message: string;
-}
-
-export class UnsupportedSparqlQueryError extends Error {
-  public readonly code: string;
-  public readonly capability: string;
-  public readonly hint: string;
-  public readonly correction: SparqlCorrection;
-
-  public constructor(message: string, options: UnsupportedSparqlQueryErrorOptions = {}) {
-    const normalizedMessage = normalizeUnsupportedSparqlMessage(message);
-    super(normalizedMessage);
-    this.name = 'UnsupportedSparqlQueryError';
-    this.code = options.code ?? 'rdf.sparql.unsupported_query_shape';
-    this.capability = options.capability ?? inferUnsupportedSparqlCapability(normalizedMessage);
-    this.hint = options.hint ?? unsupportedSparqlHint(this.capability);
-    this.correction = options.correction ?? sparqlCorrectionForCapability(this.capability);
-  }
-}
-
-export class DisabledSparqlFeatureError extends Error {
-  public constructor(message: string) {
-    super(message);
-    this.name = 'DisabledSparqlFeatureError';
-  }
-}
-
-function normalizeUnsupportedSparqlMessage(message: string): string {
-  return normalizeEmbeddedUnsupportedReason(message);
-}
-
-function normalizeEmbeddedUnsupportedReason(reason: string): string {
-  let normalized = reason;
-  if (/^unsupported shape$/i.test(normalized.trim())) {
-    normalized = 'Query shape is not supported by the embedded RDF engine';
-  }
-  return normalized;
-}
-
-function inferUnsupportedSparqlCapability(message: string): string {
-  const normalized = message.toLowerCase();
-  if (normalized.includes('subquer')) {
-    return 'sparql.query.subquery';
-  }
-  if (normalized.includes('rdf-star')) {
-    return 'sparql.query.rdf_star';
-  }
-  if (normalized.includes('property path')) {
-    return 'sparql.query.property_path';
-  }
-  if (normalized.includes('default graph')) {
-    return 'sparql.graph.default';
-  }
-  if (normalized.includes('graph variable')) {
-    return 'sparql.graph.variable';
-  }
-  if (normalized.includes('graph outside') || normalized.includes('dataset scope')) {
-    return 'sparql.graph.scope';
-  }
-  if (normalized.includes('update')) {
-    return 'sparql.update.embedded_delta';
-  }
-  if (normalized.includes('construct')) {
-    return 'sparql.query.construct';
-  }
-  if (normalized.includes('describe')) {
-    return 'sparql.query.describe';
-  }
-  if (normalized.includes('wildcard')) {
-    return 'sparql.query.wildcard_projection';
-  }
-  if (normalized.includes('having')) {
-    return 'sparql.query.having';
-  }
-  if (normalized.includes('group by') || normalized.includes('grouped')) {
-    return 'sparql.query.group';
-  }
-  if (normalized.includes('aggregate')) {
-    return 'sparql.query.aggregate';
-  }
-  if (normalized.includes('values')) {
-    return 'sparql.query.values';
-  }
-  if (/\bbind\b/.test(normalized)) {
-    return 'sparql.query.bind';
-  }
-  if (normalized.includes('minus')) {
-    return 'sparql.query.minus';
-  }
-  if (normalized.includes('exists')) {
-    return 'sparql.query.exists';
-  }
-  if (normalized.includes('optional')) {
-    return 'sparql.query.optional';
-  }
-  if (normalized.includes('union')) {
-    return 'sparql.query.union';
-  }
-  if (normalized.includes('filter')) {
-    return 'sparql.query.filter';
-  }
-  if (normalized.includes('function')) {
-    return 'sparql.query.function';
-  }
-  return 'sparql.query.shape';
-}
-
-function unsupportedSparqlHint(capability: string): string {
-  switch (capability) {
-    case 'sparql.query.subquery':
-      return 'Flatten the subquery into required graph patterns, materialize the intermediate result, or route it through a trusted external SPARQL executor for this access scope.';
-    case 'sparql.query.property_path':
-      return 'Rewrite property paths as explicit predicate patterns before sending the query to the embedded RDF engine.';
-    case 'sparql.graph.default':
-      return 'Use explicit named GRAPH clauses inside the Pod base path instead of relying on default graph semantics.';
-    case 'sparql.graph.variable':
-      return 'Constrain graph variables with finite named graph filters before executing the query.';
-    case 'sparql.graph.scope':
-      return 'Limit GRAPH/FROM/USING targets to explicit graph documents inside the current Pod base path.';
-    case 'sparql.update.embedded_delta':
-      return 'Use embedded SPARQL UPDATE shapes that resolve to explicit local graph documents, or apply the change through a higher-level write API.';
-    case 'sparql.query.construct':
-      return 'Use CONSTRUCT templates made of ordinary triples with IRI or variable predicates, and keep the WHERE shape within the embedded query subset.';
-    case 'sparql.query.describe':
-      return 'Describe explicit IRIs or variables bound by required graph patterns; avoid DESCRIBE shapes that depend on optional-only bindings.';
-    case 'sparql.query.wildcard_projection':
-      return 'Project explicit variables for grouped or expression SELECT queries instead of mixing wildcard and computed projections.';
-    case 'sparql.query.having':
-      return 'Keep HAVING as simple comparisons between supported aggregate aliases and RDF terms.';
-    case 'sparql.query.group':
-      return 'Group only variables bound by required graph patterns or local BINDs, and project grouped variables or aggregate aliases.';
-    case 'sparql.query.aggregate':
-      return 'Use supported grouped aggregate shapes with variables bound by required graph patterns.';
-    case 'sparql.query.values':
-      return 'Bind VALUES variables from required graph patterns first, and avoid VALUES rows that introduce only standalone bindings.';
-    case 'sparql.query.bind':
-      return 'Order BIND expressions after the required graph patterns that bind every variable they reference.';
-    case 'sparql.query.minus':
-      return 'Make MINUS share at least one variable with the required query shape, and avoid nested dependent groups.';
-    case 'sparql.query.exists':
-      return 'Make FILTER EXISTS/NOT EXISTS share variables with required graph patterns, and avoid nested dependent groups.';
-    case 'sparql.query.optional':
-      return 'Keep OPTIONAL branches tied to variables already bound by required graph patterns.';
-    case 'sparql.query.union':
-      return 'Keep UNION branches as required graph-pattern branches with compatible projected variables.';
-    case 'sparql.query.filter':
-      return 'Use simple FILTER expressions over variables bound by required graph patterns.';
-    case 'sparql.query.function':
-      return 'Use the embedded engine supported XPath string functions, or precompute unsupported function results with BIND/materialized data.';
-    case 'sparql.query.rdf_star':
-      return 'Materialize RDF-star annotations as ordinary RDF resources or reification before querying this embedded engine.';
-    default:
-      return 'Rewrite the query to an embedded RDF engine supported shape, or route it through a trusted external SPARQL executor for this access scope.';
-  }
-}
-
-export function sparqlCorrectionForCapability(capability: string): SparqlCorrection {
-  if (capability === 'sparql.geosparql') {
-    return {
-      capability,
-      primaryAction: 'route_external_executor',
-      availableActions: [ 'route_external_executor', 'materialize_intermediate' ],
-      target: 'trusted_client_or_federated_engine',
-      message: 'Route GeoSPARQL queries to a trusted external executor until a concrete Xpod product workload justifies native embedded support.',
-    };
-  }
-
-  if (capability === 'sparql.federation.service') {
-    return {
-      capability,
-      primaryAction: 'route_external_executor',
-      availableActions: [ 'route_external_executor' ],
-      target: 'trusted_client_or_federated_engine',
-      message: 'Execute SERVICE federation from a trusted client-side or federated query layer instead of the server-owned Pod embedded engine.',
-    };
-  }
-
-  if (capability === 'sparql.update.embedded_delta') {
-    return {
-      capability,
-      primaryAction: 'use_write_api',
-      availableActions: [ 'use_write_api', 'rewrite_query' ],
-      target: 'pod_write_api',
-      message: 'Apply the write through a higher-level Pod write API, or rewrite the update so it targets explicit local graph documents.',
-    };
-  }
-
-  if (capability.startsWith('sparql.graph.')) {
-    return {
-      capability,
-      primaryAction: 'constrain_graph_scope',
-      availableActions: [ 'constrain_graph_scope', 'rewrite_query' ],
-      target: 'embedded_rdf_engine',
-      message: 'Constrain graph scope to explicit named graph documents inside the current Pod base path before retrying.',
-    };
-  }
-
-  if (
-    capability === 'sparql.query.subquery'
-    || capability === 'sparql.query.aggregate'
-    || capability === 'sparql.query.group'
-    || capability === 'sparql.query.having'
-    || capability === 'sparql.query.function'
-    || capability === 'sparql.query.rdf_star'
-  ) {
-    return {
-      capability,
-      primaryAction: 'materialize_intermediate',
-      availableActions: [ 'materialize_intermediate', 'rewrite_query', 'route_external_executor' ],
-      target: 'embedded_rdf_engine',
-      message: 'Materialize the unsupported intermediate result or rewrite the query into the embedded RDF subset before retrying.',
-    };
-  }
-
-  return {
-    capability,
-    primaryAction: 'rewrite_query',
-    availableActions: [ 'rewrite_query', 'route_external_executor' ],
-    target: 'embedded_rdf_engine',
-    message: 'Rewrite the query into the embedded RDF engine supported subset before retrying, or route it through a trusted external executor.',
-  };
-}
+type RdfSparqlCompileOptions = Pick<RdfNativeSparqlQueryOptions, 'sourceUri' | 'vectorQuery' | 'defaultDataset'> & {
+  scopedUnionGraphs?: readonly string[];
+  clientDataset?: boolean;
+};
 
 export class RdfSparqlAdapter {
+  private readonly namedPathGraphs = new WeakSet<object>();
   public assertServerOwnedNativeQuery(query: string, basePath: string): void {
-    const parsed = new Parser({ baseIRI: basePath }).parse(query);
-    assertNoExternalService(parsed);
-    if (parsed.type !== 'update') {
-      this.compileQueryDatasetScope(this.queryFromClause(parsed), basePath);
-    }
+    parseEmbeddedSparql(query, basePath);
   }
 
-  public compile(query: string | SparqlQuery, basePath: string): RdfSparqlCompileResult {
-    const parsed = typeof query === 'string'
-      ? new Parser({ baseIRI: basePath }).parse(query)
-      : query;
+  /**
+   * Client documents have already been authorized by the caller's fetch. Their
+   * graph names are not constrained to one server Pod prefix. An empty scope
+   * admits all graph IRIs while physical mode keeps the RDF default graph exact.
+   * Server entrypoints continue to call compile(query, podBase, options).
+   */
+  public compileClientDataset(query: string, baseIRI: string): RdfSparqlCompileResult {
+    const parsed = parseServerOwnedSparql(query, baseIRI);
+    return this.compileWithDataset(parsed, '', { defaultDataset: 'physical', clientDataset: true });
+  }
+
+  public compile(
+    query: string | SparqlQuery,
+    basePath: string,
+    options: RdfSparqlCompileOptions = {},
+  ): RdfSparqlCompileResult {
+    return this.compileWithDataset(query, basePath, options);
+  }
+
+  private compileWithDataset(
+    query: string | SparqlQuery,
+    basePath: string,
+    options: RdfSparqlCompileOptions,
+    activeGraph?: RdfQueryTermPattern,
+    inheritedNamedGraph?: RdfQueryTermPattern,
+  ): RdfSparqlCompileResult {
+    const parsed = parseEmbeddedSparql(query, basePath);
 
     if (parsed.type === 'update') {
-      throw new UnsupportedSparqlQueryError('SPARQL UPDATEis not supported by the embedded RDF engine');
+      throw new UnsupportedSparqlQueryError('SPARQL UPDATE is not supported by the embedded RDF engine');
     }
-    const datasetScope = this.compileQueryDatasetScope(this.queryFromClause(parsed), basePath);
-    const state = new CompileState(basePath);
-    this.compilePatterns(parsed.where ?? [], datasetScope.defaultGraph, state, false, datasetScope.namedGraph);
-    this.compileValuesRows(parsed.values ?? [], state);
-    this.compileGroupBy((parsed as SelectQuery).group ?? [], state);
-    if (parsed.queryType === 'SELECT') {
-      state.query.orderBy = this.compileOrder((parsed as SelectQuery).order ?? [], state);
+    const from = this.queryFromClause(parsed);
+    const datasetScope = this.compileQueryDatasetScope(from, basePath);
+    if (options.clientDataset && from && !from.named?.length) {
+      datasetScope.namedGraph = { $in: [] };
     }
+    if (!from && inheritedNamedGraph) datasetScope.namedGraph = inheritedNamedGraph;
+    if (!from && options.defaultDataset === 'exactSource') {
+      const source = options.sourceUri;
+      if (!source || !source.startsWith(basePath) || (!basePath.endsWith('/') && source !== basePath)) {
+        throw new DisabledSparqlFeatureError('Exact SPARQL source is outside the Pod scope');
+      }
+      datasetScope.defaultGraph = DataFactory.namedNode(source);
+    } else if (!from && options.defaultDataset === 'physical') {
+      datasetScope.defaultGraph = DataFactory.defaultGraph();
+    } else if (!from && options.defaultDataset === 'scopedUnion' && options.scopedUnionGraphs) {
+      datasetScope.defaultGraph = { $in: [
+        DataFactory.defaultGraph(),
+        ...options.scopedUnionGraphs.map((graph) => DataFactory.namedNode(graph)),
+      ] };
+    }
+    if (!from && activeGraph) datasetScope.defaultGraph = activeGraph;
+    const state = new CompileState(basePath, parsed.base, !this.queryFromClause(parsed));
+    const where = parsed.where ?? [];
+    if (!options.vectorQuery && this.canCompileOrderedBind(where)) {
+      this.compileOrderedBind(where, datasetScope.defaultGraph, state, datasetScope.namedGraph);
+    } else {
+      this.compilePatterns(where, datasetScope.defaultGraph, state, false, datasetScope.namedGraph);
+    }
+    if (options.sourceUri !== undefined) {
+      for (const pattern of state.query.textSearch ?? []) {
+        const allowed = options.sourceUri.startsWith(basePath) && (basePath.endsWith('/') || options.sourceUri === basePath);
+        pattern.scope = { ...pattern.scope, allowedSources: allowed ? [options.sourceUri] : [] };
+      }
+    }
+    if (options.vectorQuery) {
+      this.compileVectorSearch(state, options.vectorQuery, options.sourceUri);
+    }
+    if (parsed.values) {
+      state.query.trailingValues = [this.compileValuesSource(parsed.values)];
+    }
+    state.optimizeBoundValues();
+    // SPARQL's empty group starts from one empty solution. The plain RdfQuery
+    // API uses an empty pattern list to request a scan, so send the unit table.
+    if (!state.query.patterns.length && !state.query.unions?.length && !state.query.values?.length && !state.query.textSearch?.length && !state.query.vectorSearch?.length) {
+      state.addValuesSource({ variables: [], rows: [{}] }, false);
+    }
+    const modifiers = parsed as SelectQuery;
+    this.compileGroupBy(modifiers.group ?? [], state);
     const variables = parsed.queryType === 'SELECT'
       ? this.compileSelectVariables(parsed, state)
       : [];
     if (parsed.queryType === 'SELECT') {
       state.query.having = this.compileHaving((parsed as SelectQuery).having ?? [], state);
     }
-    state.assertBindVariablesSafe();
-    state.assertValuesVariablesBoundByRequiredPatterns();
-    state.assertDependentGroupsShareRequiredVariables();
+    state.query.orderBy = this.compileOrder(modifiers.order ?? [], state);
+    state.assertBindJoinOrder();
 
     const constructTemplate = parsed.queryType === 'CONSTRUCT'
       ? this.compileConstructTemplate(parsed)
@@ -481,10 +295,12 @@ export class RdfSparqlAdapter {
     if (parsed.queryType === 'ASK') {
       state.query.limit = 1;
     } else if (parsed.queryType === 'SELECT') {
-      state.query.select = variables.length > 0 ? variables : undefined;
+      state.query.select = variables;
       state.query.distinct = Boolean((parsed as SelectQuery).distinct);
-      state.query.limit = parsed.limit;
-      state.query.offset = parsed.offset;
+    }
+    if (parsed.queryType !== 'ASK') {
+      state.query.limit = modifiers.limit;
+      state.query.offset = modifiers.offset;
     }
 
     return {
@@ -493,6 +309,7 @@ export class RdfSparqlAdapter {
       queryType: parsed.queryType,
       constructTemplate,
       describeTargets,
+      ...(describeTargets ? { describeGraph: datasetScope.defaultGraph } : {}),
     };
   }
 
@@ -501,9 +318,7 @@ export class RdfSparqlAdapter {
     basePath: string,
     options: RdfSparqlUpdateCompileOptions = {},
   ): RdfSparqlUpdateDelta {
-    const parsed = typeof query === 'string'
-      ? new Parser({ baseIRI: basePath }).parse(query)
-      : query;
+    const parsed = parseEmbeddedSparql(query, basePath);
 
     if (parsed.type !== 'update') {
       throw new UnsupportedSparqlQueryError('Only SPARQL UPDATE can compile into update delta');
@@ -704,12 +519,12 @@ export class RdfSparqlAdapter {
     const namedGraphs = from.named ?? [];
     return {
       defaultGraph: defaultGraphs.length > 0
-        ? this.compileQueryDatasetGraphs(defaultGraphs, basePath, 'FROM')
+        ? this.compileQueryDatasetGraphs(defaultGraphs)
         : namedGraphs.length > 0
         ? this.impossibleGraph(basePath)
         : this.compileImplicitQueryDefaultGraph(basePath),
       namedGraph: namedGraphs.length > 0
-        ? this.compileQueryDatasetGraphs(namedGraphs, basePath, 'FROM NAMED')
+        ? this.compileQueryDatasetGraphs(namedGraphs)
         : undefined,
     };
   }
@@ -718,18 +533,9 @@ export class RdfSparqlAdapter {
     return implicitQueryDefaultGraph(basePath);
   }
 
-  private compileQueryDatasetGraphs(
-    graphs: IriTerm[],
-    basePath: string,
-    clause: string,
-  ): RdfQueryTermPattern {
-    const compiledGraphs: Term[] = graphs.map((graph) => {
-      const compiled = this.compileGraphTerm(graph, basePath);
-      if (compiled === null || isCompiledVariable(compiled)) {
-        throw new DisabledSparqlFeatureError(`SPARQL ${clause} outside the server-owned Pod is disabled`);
-      }
-      return compiled as Term;
-    });
+  private compileQueryDatasetGraphs(graphs: IriTerm[]): RdfQueryTermPattern {
+    // The shared front end has already validated these dataset IRIs.
+    const compiledGraphs: Term[] = graphs;
     if (compiledGraphs.length === 1) {
       return compiledGraphs[0];
     }
@@ -774,9 +580,9 @@ export class RdfSparqlAdapter {
     const state = new CompileState(basePath);
     this.assertScopedUpdateWherePatterns(patterns as Pattern[], basePath, label, Boolean(dataset.defaultGraph), dataset.namedGraph);
     this.compilePatterns(patterns as Pattern[], dataset.defaultGraph, state, false, dataset.namedGraph);
-    state.assertBindVariablesSafe();
+    state.assertBindJoinOrder();
     state.assertValuesVariablesBoundByRequiredPatterns();
-    state.assertDependentGroupsShareRequiredVariables();
+    state.optimizeBoundValues();
     this.assertFiniteUpdateGraphVariables(state.query, basePath, label);
     if (state.query.patterns.length === 0 && (state.query.unions?.length ?? 0) === 0) {
       throw new UnsupportedSparqlQueryError(`${label} without required graph BGP patterns`);
@@ -962,11 +768,18 @@ export class RdfSparqlAdapter {
           } else if (!pattern.name.value.startsWith(basePath)) {
             throw new UnsupportedSparqlQueryError(`${label} graph outside basePath`);
           }
+          if (!pattern.patterns.some(requiresActiveGraphTriples)) {
+            throw new UnsupportedSparqlQueryError(`${label} GRAPH without required triple pattern`);
+          }
           this.assertScopedUpdateWherePatterns(pattern.patterns, basePath, label, true, namedGraph);
           break;
         case 'bgp':
           if (!inGraph) {
             throw new UnsupportedSparqlQueryError(`${label} default graph`);
+          }
+          if (pattern.triples.some(({ predicate }) => !isSimpleTerm(predicate)
+            && !this.flattenFixedLengthPath(predicate))) {
+            throw new UnsupportedSparqlQueryError(`${label} extended property paths`);
           }
           break;
         case 'optional':
@@ -1141,6 +954,43 @@ export class RdfSparqlAdapter {
     throw new UnsupportedSparqlQueryError('SPARQL UPDATE object must be a named node or literal in embedded delta path');
   }
 
+  private canCompileOrderedBind(patterns: Pattern[]): boolean {
+    const firstBind = patterns.findIndex(({ type }) => type === 'bind');
+    return firstBind >= 0 && patterns.slice(firstBind + 1).some(({ type }) => type === 'bgp' || type === 'values')
+      && patterns.every((pattern) => pattern.type === 'bind' || pattern.type === 'values'
+        || (pattern.type === 'filter' && !this.existsPatterns(pattern.expression) && !this.notExistsPatterns(pattern.expression))
+        || (pattern.type === 'bgp' && pattern.triples.every(({ predicate }) =>
+          'termType' in predicate && !isQleverContainsWord(predicate))));
+  }
+
+  private compileOrderedBind(
+    patterns: Pattern[],
+    graph: RdfQueryTermPattern | undefined,
+    state: CompileState,
+    namedGraphScope?: RdfQueryTermPattern,
+  ): void {
+    // Each single-branch join consumes the mappings from the preceding stage.
+    // FILTER stays on the enclosing group, where later bindings are visible.
+    const sources = new CompileState(state.basePath, state.expressionBase);
+    const flushSources = (): void => {
+      const triples = sources.query.patterns.splice(0);
+      const values = sources.query.values?.splice(0) ?? [];
+      if (triples.length || values.length) state.addUnion([{ patterns: triples, values }]);
+    };
+    for (const pattern of patterns) {
+      if (pattern.type === 'filter') continue;
+      if (pattern.type === 'bind') {
+        flushSources();
+        state.addUnion([{ patterns: [], binds: [this.compileBind(pattern, state.expressionBase)] }]);
+      } else {
+        this.compilePatterns([pattern], graph, sources, false, namedGraphScope);
+      }
+    }
+    flushSources();
+    this.compilePatterns(patterns.filter(({ type }) => type === 'filter'), graph, state, false, namedGraphScope);
+    state.hasOrderedBind = true;
+  }
+
   private compilePatterns(
     patterns: Pattern[],
     graph: RdfQueryTermPattern | undefined,
@@ -1166,82 +1016,127 @@ export class RdfSparqlAdapter {
           const notExistsPatterns = this.notExistsPatterns(expression);
           if (notExistsPatterns) {
             if (optional) {
-              state.addOptionalMinus(this.compileAntiJoinGroup(
+              state.addOptionalMinus(this.compileDependentGroup(
                 notExistsPatterns,
                 graph,
                 state.basePath,
                 'FILTER NOT EXISTS',
                 namedGraphScope,
+                state.expressionBase,
               ));
               break;
             }
-            state.addMinus(this.compileAntiJoinGroup(notExistsPatterns, graph, state.basePath, 'FILTER NOT EXISTS', namedGraphScope));
+            state.addMinus(this.compileDependentGroup(notExistsPatterns, graph, state.basePath, 'FILTER NOT EXISTS', namedGraphScope, state.expressionBase));
             break;
           }
           const existsPatterns = this.existsPatterns(expression);
           if (existsPatterns) {
             if (optional) {
-              state.addOptionalExists(this.compileExistsGroup(
+              state.addOptionalExists(this.compileDependentGroup(
                 existsPatterns,
                 graph,
                 state.basePath,
                 'FILTER EXISTS',
                 namedGraphScope,
+                state.expressionBase,
               ));
               break;
             }
-            state.addExists(this.compileExistsGroup(existsPatterns, graph, state.basePath, 'FILTER EXISTS', namedGraphScope));
+            state.addExists(this.compileDependentGroup(existsPatterns, graph, state.basePath, 'FILTER EXISTS', namedGraphScope, state.expressionBase));
             break;
           }
           if (optional) {
-            const disjunction = this.compileDisjunctiveFilterBranches(expression);
+            const disjunction = this.compileDisjunctiveFilterBranches(expression, graph, state, namedGraphScope);
             if (disjunction) {
-              state.addOptionalUnion(disjunction);
+              state.addFilterDisjunction(disjunction, true);
               break;
             }
-            state.addOptionalFilters(this.compileFilter(expression));
+            state.addOptionalFilters(this.compileFilter(expression, state.expressionBase));
             break;
           }
-          const disjunction = this.compileDisjunctiveFilterBranches(expression);
+          const disjunction = this.compileDisjunctiveFilterBranches(expression, graph, state, namedGraphScope);
           if (disjunction) {
-            state.addUnion(disjunction);
+            state.addFilterDisjunction(disjunction, false);
             break;
           }
-          state.query.filters?.push(...this.compileFilter(expression));
+          state.query.filters?.push(...this.compileFilter(expression, state.expressionBase));
           break;
         }
-        case 'group':
-          this.compilePatterns(pattern.patterns, graph, state, optional, namedGraphScope);
+        case 'group': {
+          // A filtered braced BGP is a separate algebra scope. Its FILTER
+          // runs before the group joins bindings from outside the braces.
+          const hasFilter = pattern.patterns.some((item) => item.type === 'filter');
+          const canIsolate = pattern.patterns.every((item) => item.type === 'bgp' || (
+            item.type === 'filter' && !this.existsPatterns(item.expression) && !this.notExistsPatterns(item.expression)
+          ));
+          if (hasFilter && canIsolate && pattern.patterns.some((item) => item.type === 'bgp')) {
+            const branches = this.compileUnionBranch(pattern, graph, state.basePath, namedGraphScope, state.expressionBase);
+            if (optional) state.addOptionalUnion(branches, true);
+            else state.addUnion(branches, true);
+          } else {
+            this.compilePatterns(pattern.patterns, graph, state, optional, namedGraphScope);
+          }
           break;
-        case 'union':
+        }
+        case 'union': {
+          const branches = this.compileUnionBranches(pattern.patterns, graph, state.basePath, namedGraphScope, state.expressionBase);
+          const independent = branches.some((branch) => branch.binds?.length || branch.minus?.length || branch.exists?.length);
           if (optional) {
-            state.addOptionalUnion(this.compileUnionBranches(pattern.patterns, graph, state.basePath, namedGraphScope));
+            state.addOptionalUnion(branches, independent);
             break;
           }
-          state.addUnion(this.compileUnionBranches(pattern.patterns, graph, state.basePath, namedGraphScope));
+          state.addUnion(branches, independent);
           break;
-        case 'service':
-          throw new DisabledSparqlFeatureError('SPARQL SERVICE federation is disabled for server-owned Pod queries');
+        }
         case 'bind':
-          state.addBind(this.compileBind(pattern as BindPattern, state.basePath), optional);
+          state.addBind(this.compileBind(pattern as BindPattern, state.expressionBase), optional);
           break;
         case 'minus':
           if (optional) {
-            state.addOptionalMinus(this.compileMinusGroup(pattern as MinusPattern, graph, state.basePath, namedGraphScope));
+            state.addOptionalMinus(this.compileMinusGroup(pattern as MinusPattern, graph, state.basePath, namedGraphScope, state.expressionBase));
             break;
           }
-          state.addMinus(this.compileMinusGroup(pattern as MinusPattern, graph, state.basePath, namedGraphScope));
+          state.addMinus(this.compileMinusGroup(pattern as MinusPattern, graph, state.basePath, namedGraphScope, state.expressionBase));
           break;
         case 'values':
           this.compileValuesRows((pattern as ValuesPattern).values, state, optional);
           break;
         default:
           if ('queryType' in pattern) {
-            throw new UnsupportedSparqlQueryError('Subqueries');
+            const branch = this.compileSubqueryBranch(pattern, graph, state.basePath, namedGraphScope, state.expressionBase);
+            if (optional) state.addOptionalUnion([branch], true);
+            else state.addUnion([branch], true);
+            break;
           }
           throw new UnsupportedSparqlQueryError(`Unsupported SPARQL pattern: ${(pattern as { type?: string }).type ?? 'unknown'}`);
       }
     }
+  }
+
+  private compileSubqueryBranch(
+    pattern: SelectQuery,
+    graph: RdfQueryTermPattern | undefined,
+    basePath: string,
+    namedGraphScope: RdfQueryTermPattern | undefined,
+    expressionBase: string,
+  ): RdfUnionQueryBranch {
+    if (graph === ACTIVE_GRAPH) {
+      const { query } = this.compileWithDataset({ ...pattern, base: pattern.base ?? expressionBase },
+        basePath, {}, ACTIVE_GRAPH, namedGraphScope);
+      return { patterns: [], subquery: query };
+    }
+    const isPhysical = Boolean(graph && 'termType' in graph && graph.termType === 'DefaultGraph');
+    const unionGraphs = graph && '$in' in graph && isScopedUnionGraph(graph)
+      ? graph.$in?.filter(isNamedNodeTerm).map((term) => term.value)
+      : undefined;
+    if ((!isImplicitQueryGraph(graph, basePath) && !isPhysical && !unionGraphs) || namedGraphScope) {
+      throw new UnsupportedSparqlQueryError('Subquery with an inherited GRAPH or dataset restriction');
+    }
+    const { query } = this.compile({ ...pattern, base: pattern.base ?? expressionBase }, basePath, {
+      ...(isPhysical ? { defaultDataset: 'physical' } : {}),
+      ...(unionGraphs ? { defaultDataset: 'scopedUnion', scopedUnionGraphs: unionGraphs } : {}),
+    });
+    return { patterns: [], subquery: query };
   }
 
   private compileUnionBranches(
@@ -1249,13 +1144,14 @@ export class RdfSparqlAdapter {
     graph: RdfQueryTermPattern | undefined,
     basePath: string,
     namedGraphScope?: RdfQueryTermPattern,
+    expressionBase = basePath,
   ): RdfUnionQueryBranch[] {
     if (branches.length < 2) {
       throw new UnsupportedSparqlQueryError('UNION requires at least two branches locally');
     }
     const compiledBranches: RdfUnionQueryBranch[] = [];
     for (const branch of branches) {
-      compiledBranches.push(...this.compileUnionBranch(branch, graph, basePath, namedGraphScope));
+      compiledBranches.push(...this.compileUnionBranch(branch, graph, basePath, namedGraphScope, expressionBase));
     }
     return compiledBranches;
   }
@@ -1265,24 +1161,28 @@ export class RdfSparqlAdapter {
     graph: RdfQueryTermPattern | undefined,
     basePath: string,
     namedGraphScope?: RdfQueryTermPattern,
+    expressionBase = basePath,
   ): RdfUnionQueryBranch[] {
     if (branch.type === 'union') {
       return branch.patterns.flatMap((nestedBranch) => (
-        this.compileUnionBranch(nestedBranch, graph, basePath, namedGraphScope)
+        this.compileUnionBranch(nestedBranch, graph, basePath, namedGraphScope, expressionBase)
       ));
     }
-    const branchState = new CompileState(basePath);
-    this.compilePatterns(this.unionBranchPatterns(branch), graph, branchState, false, namedGraphScope);
-    branchState.assertBindVariablesSafe();
-    branchState.assertValuesVariablesBoundByRequiredPatterns();
-    if (branchState.query.patterns.length === 0 && (branchState.query.unions?.length ?? 0) === 0) {
-      throw new UnsupportedSparqlQueryError('UNION branch without required BGP');
+    const patterns = this.unionBranchPatterns(branch);
+    if (patterns.length === 1 && 'queryType' in patterns[0]) {
+      return [this.compileSubqueryBranch(patterns[0], graph, basePath, namedGraphScope, expressionBase)];
     }
+    const branchState = new CompileState(basePath, expressionBase);
+    this.compilePatterns(patterns, graph, branchState, false, namedGraphScope);
+    branchState.optimizeBoundValues();
+    branchState.assertBindJoinOrder();
     return [{
       patterns: branchState.query.patterns,
       ...(branchState.query.values?.length ? { values: branchState.query.values } : {}),
       ...(branchState.query.unions?.length ? { unions: branchState.query.unions } : {}),
       ...(branchState.query.optional?.length ? { optional: branchState.query.optional } : {}),
+      ...(branchState.query.minus?.length ? { minus: branchState.query.minus } : {}),
+      ...(branchState.query.exists?.length ? { exists: branchState.query.exists } : {}),
       ...(branchState.query.binds?.length ? { binds: branchState.query.binds } : {}),
       ...(branchState.query.filters?.length ? { filters: branchState.query.filters } : {}),
     }];
@@ -1293,84 +1193,68 @@ export class RdfSparqlAdapter {
     graph: RdfQueryTermPattern | undefined,
     basePath: string,
     namedGraphScope?: RdfQueryTermPattern,
+    expressionBase = basePath,
   ): RdfMinusQueryGroup {
-    return this.compileAntiJoinGroup(pattern.patterns, graph, basePath, 'MINUS', namedGraphScope);
+    const group = this.compileDependentGroup(pattern.patterns, graph, basePath, 'MINUS', namedGraphScope, expressionBase);
+    if (!graph || !isCompiledVariable(graph)) return { ...group, independent: true };
+
+    // GRAPH binds its name outside the inner MINUS algebra. The flattened plan
+    // uses that binding to identify the active graph without adding it to MINUS's domain.
+    const explicitVariables = new Set<string>();
+    for (const child of pattern.patterns) collectPatternVariables(child, explicitVariables);
+    if (explicitVariables.has(graph.variable) || !group.patterns.some(({ graph: active }) =>
+      active && isCompiledVariable(active) && active.variable === graph.variable)) {
+      throw new UnsupportedSparqlQueryError('MINUS with a non-partitionable GRAPH variable');
+    }
+    return { ...group, independent: true, graphPartitionVariable: graph.variable };
   }
 
-  private compileAntiJoinGroup(
+  private compileDependentGroup(
     patterns: Pattern[],
     graph: RdfQueryTermPattern | undefined,
     basePath: string,
     label: string,
     namedGraphScope?: RdfQueryTermPattern,
-  ): RdfMinusQueryGroup {
-    const minusState = new CompileState(basePath, true);
-    this.compilePatterns(patterns, graph, minusState, false, namedGraphScope);
-    minusState.assertBindVariablesSafe();
-    minusState.assertValuesVariablesBoundByRequiredPatterns();
-    if (minusState.query.minus?.length || minusState.query.exists?.length) {
-      throw new UnsupportedSparqlQueryError(`Nested ${label}`);
-    }
-    if (minusState.query.patterns.length === 0 && (minusState.query.unions?.length ?? 0) === 0) {
-      throw new UnsupportedSparqlQueryError(`${label} without required BGP`);
-    }
-    return {
-      patterns: minusState.query.patterns,
-      ...(minusState.query.values?.length ? { values: minusState.query.values } : {}),
-      ...(minusState.query.unions?.length ? { unions: minusState.query.unions } : {}),
-      ...(minusState.query.optional?.length ? { optional: minusState.query.optional } : {}),
-      ...(minusState.query.binds?.length ? { binds: minusState.query.binds } : {}),
-      ...(minusState.query.filters?.length ? { filters: minusState.query.filters } : {}),
-    };
-  }
-
-  private compileExistsGroup(
-    patterns: Pattern[],
-    graph: RdfQueryTermPattern | undefined,
-    basePath: string,
-    label: string,
-    namedGraphScope?: RdfQueryTermPattern,
+    expressionBase = basePath,
   ): RdfExistsQueryGroup {
-    const existsState = new CompileState(basePath, true);
-    this.compilePatterns(patterns, graph, existsState, false, namedGraphScope);
-    existsState.assertBindVariablesSafe();
-    existsState.assertValuesVariablesBoundByRequiredPatterns();
-    if (existsState.query.minus?.length || existsState.query.exists?.length) {
-      throw new UnsupportedSparqlQueryError(`Nested ${label}`);
-    }
-    if (existsState.query.patterns.length === 0 && (existsState.query.unions?.length ?? 0) === 0) {
+    const state = new CompileState(basePath, expressionBase);
+    this.compilePatterns(patterns, graph, state, false, namedGraphScope);
+    state.assertBindJoinOrder();
+    state.assertValuesVariablesBoundByRequiredPatterns();
+    const { patterns: required, values, unions, optional, minus, exists, binds, filters } = state.query;
+    if (required.length === 0 && !unions?.length) {
       throw new UnsupportedSparqlQueryError(`${label} without required BGP`);
     }
     return {
-      patterns: existsState.query.patterns,
-      ...(existsState.query.values?.length ? { values: existsState.query.values } : {}),
-      ...(existsState.query.unions?.length ? { unions: existsState.query.unions } : {}),
-      ...(existsState.query.optional?.length ? { optional: existsState.query.optional } : {}),
-      ...(existsState.query.binds?.length ? { binds: existsState.query.binds } : {}),
-      ...(existsState.query.filters?.length ? { filters: existsState.query.filters } : {}),
+      patterns: required,
+      ...(values?.length ? { values } : {}),
+      ...(unions?.length ? { unions } : {}),
+      ...(optional?.length ? { optional } : {}),
+      ...(minus?.length ? { minus } : {}),
+      ...(exists?.length ? { exists } : {}),
+      ...(binds?.length ? { binds } : {}),
+      ...(filters?.length ? { filters } : {}),
     };
   }
 
   private notExistsPatterns(expression: Expression): Pattern[] | null {
-    if (!isOperationExpression(expression) || expression.operator.toLowerCase() !== 'notexists') {
-      return null;
-    }
-    const pattern = expression.args[0];
-    if (!pattern || !isPattern(pattern)) {
-      throw new UnsupportedSparqlQueryError('FILTER NOT EXISTS without graph pattern');
-    }
-    return pattern.type === 'group'
-      ? pattern.patterns
-      : [pattern];
+    return this.existencePatterns(expression, true);
   }
 
   private existsPatterns(expression: Expression): Pattern[] | null {
-    if (!isOperationExpression(expression) || expression.operator.toLowerCase() !== 'exists') {
-      return null;
+    return this.existencePatterns(expression, false);
+  }
+
+  private existencePatterns(expression: Expression, negated: boolean): Pattern[] | null {
+    if (!isOperationExpression(expression)) return null;
+    const operator = expression.operator.toLowerCase();
+    if (operator === '!' && expression.args.length === 1) {
+      return this.existencePatterns(expression.args[0] as Expression, !negated);
     }
+    if (operator !== (negated ? 'notexists' : 'exists')) return null;
     const pattern = expression.args[0];
     if (!pattern || !isPattern(pattern)) {
-      throw new UnsupportedSparqlQueryError('FILTER EXISTS without graph pattern');
+      throw new UnsupportedSparqlQueryError(`FILTER ${negated ? 'NOT EXISTS' : 'EXISTS'} without graph pattern`);
     }
     return pattern.type === 'group'
       ? pattern.patterns
@@ -1390,10 +1274,87 @@ export class RdfSparqlAdapter {
     optional: boolean,
   ): void {
     for (const triple of pattern.triples) {
-      for (const queryPattern of this.compileTriple(triple, graph, state)) {
+      if (isQleverContainsWord(triple.predicate)) {
+        this.compileTextSearch(triple, graph, state, optional);
+        continue;
+      }
+      for (const queryPattern of this.compileTriple(triple, graph, state, true)) {
         state.addPattern(queryPattern, optional);
       }
     }
+  }
+
+  private compileTextSearch(
+    triple: Triple,
+    graph: RdfQueryTermPattern | undefined,
+    state: CompileState,
+    optional: boolean,
+  ): void {
+    if (!state.allowTextSearch || optional || (!isImplicitQueryGraph(graph, state.basePath) && !isScopedUnionGraph(graph)) ||
+      triple.subject.termType !== 'Variable' || triple.object.termType !== 'Literal' ||
+      triple.object.datatype.value !== 'http://www.w3.org/2001/XMLSchema#string') {
+      throw new UnsupportedSparqlQueryError('Text search needs a retrieval variable and string in the default BGP', {
+        capability: 'sparql.query.text_search',
+      });
+    }
+    state.query.textSearch ??= [];
+    state.query.textSearch.push({
+      query: triple.object.value,
+      content: triple.subject.value,
+      scope: {
+        accessBasePath: state.basePath,
+        sourcePrefix: state.basePath,
+        ...(state.basePath.endsWith('/') ? {} : { allowedSources: [state.basePath] }),
+      },
+    });
+  }
+
+  private compileVectorSearch(
+    state: CompileState,
+    input: RdfNativeSparqlVectorQueryOptions,
+    sourceUri?: string,
+  ): void {
+    const { basePath } = state;
+    const text = state.query.textSearch?.[0];
+    if (!state.allowTextSearch || (state.query.textSearch?.length ?? 0) > 1) {
+      throw new UnsupportedSparqlQueryError('Vector search needs the default dataset and at most one text retrieval pattern', {
+        capability: 'sparql.query.vector_search',
+      });
+    }
+    const retrieval = input.retrievalPointVariable?.replace(/^[?$]/, '');
+    const resource = input.resourceVariable?.replace(/^[?$]/, '');
+    if ((!retrieval && !resource) || !input.embedding.length || !input.embedding.every(Number.isFinite)) {
+      throw new TypeError('SPARQL vector search requires a finite embedding and a retrieval or resource variable');
+    }
+    const exactSourceAllowed = sourceUri !== undefined && sourceUri.startsWith(basePath) &&
+      (basePath.endsWith('/') || sourceUri === basePath);
+    const scope = {
+      accessBasePath: basePath,
+      sourcePrefix: basePath,
+      ...(basePath.endsWith('/') ? {} : { allowedSources: [basePath] }),
+      ...(!text && sourceUri !== undefined ? { allowedSources: exactSourceAllowed ? [sourceUri] : [] } : {}),
+    };
+    const sourceKey = '__rdf_search#source';
+    const retrievalPoint = '__rdf_search#point';
+    if (text) {
+      text.source = resource;
+      text.sourceKey = sourceKey;
+      text.retrievalPoint = retrievalPoint;
+    }
+    state.query.vectorSearch = [{
+      embedding: input.embedding,
+      metric: input.metric,
+      vectorProvider: input.provider,
+      vectorModel: input.model,
+      vectorModelVersion: input.modelVersion,
+      vectorInputKind: input.inputKind,
+      vectorProjectionPolicyVersion: input.projectionPolicyVersion,
+      limit: input.limit,
+      threshold: input.threshold,
+      scope,
+      ...(text ? { sourceKey, retrievalPoint } : { source: resource }),
+      ...(retrieval && retrieval !== text?.content ? { content: retrieval } : {}),
+    }];
   }
 
   private compileGraphPattern(
@@ -1407,6 +1368,13 @@ export class RdfSparqlAdapter {
       state.addImpossibleGraphPattern(optional);
       return;
     }
+    if (!pattern.patterns.some(requiresActiveGraphTriples) || pattern.patterns.some(containsSubquery)) {
+      const branch = this.compileGraphGroup(pattern, graph, state, namedGraphScope);
+      if (optional) state.addOptionalUnion([branch], true);
+      else state.addUnion([branch], true);
+      return;
+    }
+    this.namedPathGraphs.add(graph);
     if (pattern.name.termType === 'Variable') {
       const graphScopeFilter: RdfQueryFilter = namedGraphScope
         ? {
@@ -1426,6 +1394,39 @@ export class RdfSparqlAdapter {
       }
     }
     this.compilePatterns(pattern.patterns, graph, state, optional, namedGraphScope);
+  }
+
+  private compileGraphGroup(
+    pattern: GraphPattern,
+    graph: RdfQueryTermPattern,
+    state: CompileState,
+    namedGraphScope?: RdfQueryTermPattern,
+  ): RdfUnionQueryBranch {
+    this.namedPathGraphs.add(ACTIVE_GRAPH);
+    const { query: body } = this.compileWithDataset({
+      type: 'query',
+      queryType: 'SELECT',
+      variables: [new Wildcard()],
+      prefixes: {},
+      where: pattern.patterns,
+      base: state.expressionBase,
+    }, state.basePath, {}, ACTIVE_GRAPH, namedGraphScope);
+    const variable = GRAPH_CATALOG_VARIABLE;
+    const filters: RdfQueryFilter[] = [{ variable, operator: '$startsWith', value: state.basePath }];
+    if (namedGraphScope) {
+      filters.push({ variable, operator: '$in', values: this.graphScopeFilterValues(namedGraphScope) });
+    }
+    if (!isCompiledVariable(graph)) {
+      filters.push({ variable, operator: '$eq', value: graph as Term });
+    }
+    return {
+      patterns: [],
+      graphGroup: {
+        catalog: { patterns: [{ graph: rdfVar(variable) }], filters, select: [variable], distinct: true },
+        body,
+        ...(isCompiledVariable(graph) ? { graphVariable: graph.variable } : {}),
+      },
+    };
   }
 
   private compileScopedGraphTerm(
@@ -1503,16 +1504,17 @@ export class RdfSparqlAdapter {
     }
 
     const operator = normalized.operator.toLowerCase();
-    if (operator === 'str') {
-      return {
-        type: 'stringValue',
-        variable: this.expressionVariable(this.expressionArg(normalized.args[0])),
-      };
+    if (operator === 'in' || operator === 'notin') {
+      return this.compileMembership(normalized, basePath, false);
     }
-    if (operator === 'strlen') {
+    if (isRdfScalarFunction(operator)) {
+      if (!hasRdfScalarArity(operator, normalized.args.length)) {
+        throw new UnsupportedSparqlQueryError(`${label} ${operator} argument count`);
+      }
       return {
-        type: 'stringLength',
-        variable: this.stringOperandVariable(this.expressionArg(normalized.args[0])).variable,
+        type: 'scalar',
+        functionName: operator,
+        expressions: normalized.args.map((arg) => this.compileBindLikeExpression(this.expressionArg(arg), basePath, label)),
       };
     }
     if (operator === 'lcase' || operator === 'lower-case') {
@@ -1538,7 +1540,7 @@ export class RdfSparqlAdapter {
     if (operator === 'if') {
       return {
         type: 'if',
-        condition: this.compileFilter(this.expressionArg(normalized.args[0])),
+        condition: this.compileBindLikeExpression(this.expressionArg(normalized.args[0]), basePath, 'IF condition'),
         then: this.compileBindExpression(this.expressionArg(normalized.args[1]), basePath),
         else: this.compileBindExpression(this.expressionArg(normalized.args[2]), basePath),
       };
@@ -1586,9 +1588,17 @@ export class RdfSparqlAdapter {
     throw new UnsupportedSparqlQueryError(`${label} ${operator}`);
   }
 
-  private compileTriple(triple: Triple, graph: RdfQueryTermPattern | undefined, state: CompileState): RdfQueryPattern[] {
-    const subject = this.compileTerm(triple.subject);
-    const object = this.compileTerm(triple.object);
+  private compileTriple(
+    triple: Triple,
+    graph: RdfQueryTermPattern | undefined,
+    state: CompileState,
+    existentialBlankNodes = false,
+  ): RdfQueryPattern[] {
+    const queryTerm = (term: SparqlTerm) => existentialBlankNodes && term.termType === 'BlankNode'
+      ? rdfVar(`__rdf_blank#${term.value}`)
+      : this.compileTerm(term);
+    const subject = queryTerm(triple.subject);
+    const object = queryTerm(triple.object);
     const pathPatterns = this.compilePropertyPath(triple.predicate, subject, object, graph, state);
     if (pathPatterns) {
       return pathPatterns;
@@ -1635,7 +1645,10 @@ export class RdfSparqlAdapter {
     }
     const segments = this.flattenFixedLengthPath(predicate);
     if (!segments) {
-      throw new UnsupportedSparqlQueryError('Property paths');
+      return [{
+        graph, subject, object, path: this.compilePathExpression(predicate),
+        ...(graph && this.namedPathGraphs.has(graph) ? { pathNamedGraph: true } : {}),
+      }];
     }
     if (segments.length === 0) {
       throw new UnsupportedSparqlQueryError('Empty property paths');
@@ -1671,6 +1684,44 @@ export class RdfSparqlAdapter {
       : { $in: segment.predicates.map((entry) => entry as unknown as Term) };
   }
 
+  private compilePathExpression(path: IriTerm | PropertyPath, reverse = false): RdfPropertyPath {
+    if (isNamedNodeTerm(path)) return { type: 'edge', predicate: path.value, reverse };
+    const first = path.items[0];
+    switch (path.pathType) {
+      case '^':
+        return this.compilePathExpression(first, !reverse);
+      case '|':
+        return { type: 'alternative', items: path.items.map((item) => this.compilePathExpression(item, reverse)) };
+      case '/': {
+        const items = reverse ? [...path.items].reverse() : path.items;
+        return { type: 'sequence', items: items.map((item) => this.compilePathExpression(item, reverse)) };
+      }
+      case '?':
+      case '*':
+      case '+':
+        return {
+          type: 'repeat',
+          minimum: path.pathType === '+' ? 1 : 0,
+          ...(path.pathType === '?' ? { maximum: 1 } : {}),
+          item: this.compilePathExpression(first, reverse),
+        };
+      case '!': {
+        const excluded: RdfPropertyPath & { type: 'negated' } = { type: 'negated' };
+        const items = !isNamedNodeTerm(first) && first.pathType === '|' ? first.items : path.items;
+        for (const item of items) {
+          const reversed = !isNamedNodeTerm(item);
+          const term = isNamedNodeTerm(item) ? item : item.pathType === '^' ? item.items[0] : undefined;
+          if (!term || !isNamedNodeTerm(term)) throw new UnsupportedSparqlQueryError('Malformed negated property set');
+          const direction = reversed === reverse ? 'forward' : 'reverse';
+          (excluded[direction] ??= []).push(term.value);
+        }
+        return excluded;
+      }
+      default:
+        throw new UnsupportedSparqlQueryError('Unsupported property path operator');
+    }
+  }
+
   private flattenFixedLengthPath(path: PropertyPath): FixedPathSegment[] | null {
     return this.flattenFixedLengthPathItem(path, false);
   }
@@ -1697,7 +1748,7 @@ export class RdfSparqlAdapter {
       }
       predicates.push(nestedItem as IriTerm);
     }
-    return predicates.length > 0
+    return predicates.length > 0 && new Set(predicates.map((predicate) => predicate.value)).size === predicates.length
       ? { predicates, inverse }
       : null;
   }
@@ -1717,7 +1768,7 @@ export class RdfSparqlAdapter {
         }
         predicates.push(nestedItem as IriTerm);
       }
-      return predicates.length > 0
+      return predicates.length > 0 && new Set(predicates.map((predicate) => predicate.value)).size === predicates.length
         ? [{ predicates, inverse }]
         : null;
     }
@@ -1764,6 +1815,7 @@ export class RdfSparqlAdapter {
         graph: graph ?? DataFactory.defaultGraph(),
       })),
       rows,
+      template.some(({ subject, object }) => this.isTemplateBlankNode(subject) || this.isTemplateBlankNode(object)),
     );
   }
 
@@ -1771,15 +1823,38 @@ export class RdfSparqlAdapter {
     return this.materializeTemplate(template, rows);
   }
 
-  private materializeTemplate(template: RdfSparqlUpdateTemplate[], rows: RdfBindingRow[]): Quad[] {
+  private isTemplateBlankNode(term: RdfQueryTermPattern): term is Term & { termType: 'BlankNode' } {
+    return isRdfJsTerm(term) && term.termType === 'BlankNode';
+  }
+
+  private materializeTemplate(template: RdfSparqlUpdateTemplate[], rows: RdfBindingRow[], freshBlankNodes = false): Quad[] {
     const quads: Quad[] = [];
     const seen = new Set<string>();
+    const boundBlankNodes = new Set<string>();
+    if (freshBlankNodes) {
+      for (const row of rows) {
+        for (const term of Object.values(row)) {
+          if (term.termType === 'BlankNode') boundBlankNodes.add(term.value);
+        }
+      }
+    }
     for (const row of rows) {
+      // A label denotes one node within a solution, with fresh nodes for every solution.
+      const generated = new Map<string, Term>();
+      const resolve = (term: RdfQueryTermPattern): Term | undefined => {
+        if (!freshBlankNodes || !this.isTemplateBlankNode(term)) return this.resolveTemplateTerm(term, row);
+        const previous = generated.get(term.value);
+        if (previous) return previous;
+        let node = DataFactory.blankNode();
+        while (boundBlankNodes.has(node.value)) node = DataFactory.blankNode();
+        generated.set(term.value, node);
+        return node;
+      };
       for (const triple of template) {
-        const graph = this.resolveTemplateTerm(triple.graph, row);
-        const subject = this.resolveTemplateTerm(triple.subject, row);
-        const predicate = this.resolveTemplateTerm(triple.predicate, row);
-        const object = this.resolveTemplateTerm(triple.object, row);
+        const graph = resolve(triple.graph);
+        const subject = resolve(triple.subject);
+        const predicate = resolve(triple.predicate);
+        const object = resolve(triple.object);
         if (!graph || !subject || !predicate || !object) {
           continue;
         }
@@ -1876,6 +1951,10 @@ export class RdfSparqlAdapter {
     const variables: string[] = [];
     const visibleVariables = visibleSelectVariables(query);
     state.setVisibleSolutionVariables(visibleVariables);
+    const grouped = Boolean(rdfQuery.groupBy?.length)
+      || query.variables.some((item) => isVariableExpression(item) && containsAggregateExpression(item.expression))
+      || (query.having ?? []).some(containsAggregateExpression)
+      || (query.order ?? []).some(({ expression }) => containsAggregateExpression(expression));
     for (const variable of query.variables) {
       if (isSelectVariableTerm(variable)) {
         variables.push(variable.value);
@@ -1886,9 +1965,6 @@ export class RdfSparqlAdapter {
       }
 
       if (!isAggregateExpression(variable.expression)) {
-        if ((rdfQuery.groupBy?.length ?? 0) > 0) {
-          throw new UnsupportedSparqlQueryError('Grouped SELECT expression projection');
-        }
         const alias = variable.variable.value;
         if (
           variables.includes(alias)
@@ -1898,10 +1974,12 @@ export class RdfSparqlAdapter {
         ) {
           throw new UnsupportedSparqlQueryError('SELECT expression alias is already bound locally');
         }
-        this.addSolutionBind(state, {
+        const bind = {
           variable: alias,
-          expression: this.compileSelectProjectionExpression(variable.expression, state.basePath),
-        });
+          expression: this.compileSelectProjectionExpression(this.liftAggregateExpressions(variable.expression, state), state.expressionBase),
+        };
+        if (grouped || rdfQuery.trailingValues?.length) state.addResultBind(bind);
+        else this.addSolutionBind(state, bind);
         variables.push(alias);
         continue;
       }
@@ -1912,7 +1990,7 @@ export class RdfSparqlAdapter {
       rdfQuery.aggregate ??= compiledAggregate;
       variables.push(variable.variable.value);
     }
-    this.assertGroupProjection(query, rdfQuery, variables);
+    if (grouped) this.assertGroupProjection(query, rdfQuery);
     return variables;
   }
 
@@ -1926,17 +2004,25 @@ export class RdfSparqlAdapter {
     if (type !== 'count' && isWildcardTerm(aggregateExpression)) {
       throw new UnsupportedSparqlQueryError(`${type.toUpperCase()}(*)`);
     }
-    const variable = isWildcardTerm(aggregateExpression)
-      ? undefined
-      : this.expressionVariable(aggregateExpression);
-    if (type !== 'count') {
-      this.assertNumericAggregateSafe(variable, state);
+    let variable: string | undefined;
+    if (!isWildcardTerm(aggregateExpression)) {
+      if (isVariableTerm(aggregateExpression)) {
+        variable = aggregateExpression.value;
+      } else {
+        variable = state.nextAggregateInputVariable();
+        state.addPostOptionalBind({
+          variable,
+          expression: this.compileBindLikeExpression(aggregateExpression, state.expressionBase, 'Aggregate input'),
+        });
+      }
     }
     return {
       type,
       as,
       variable,
       distinct: aggregate.distinct,
+      ...(type === 'group_concat' ? { separator: aggregate.separator ?? ' ' } : {}),
+      ...(type !== 'count' ? { sparqlSemantics: true } : {}),
       ...(type === 'count' && aggregate.distinct && !variable
         ? { distinctVariables: state.visibleSolutionVariables }
         : {}),
@@ -1950,21 +2036,11 @@ export class RdfSparqlAdapter {
       case 'avg':
       case 'min':
       case 'max':
+      case 'sample':
+      case 'group_concat':
         return aggregation.toLowerCase() as RdfQueryAggregate['type'];
       default:
         throw new UnsupportedSparqlQueryError(`Aggregate ${aggregation}`);
-    }
-  }
-
-  private assertNumericAggregateSafe(variable: string | undefined, state: CompileState): void {
-    if (!variable) {
-      throw new UnsupportedSparqlQueryError('Numeric aggregate requires a variable locally');
-    }
-    if (!queryBindsVariableInRequiredShape(state.query, variable)) {
-      throw new UnsupportedSparqlQueryError('Numeric aggregate variable must be bound by required embedded query patterns');
-    }
-    if (!hasNumericGuard(state.query.filters ?? [], variable)) {
-      throw new UnsupportedSparqlQueryError('Numeric aggregate requires FILTER(isNumeric(?var)) locally');
     }
   }
 
@@ -1982,22 +2058,22 @@ export class RdfSparqlAdapter {
         const groupVariable = entry.variable?.value ?? entry.expression.value;
         groupBy.push(groupVariable);
         if (entry.variable && entry.variable.value !== entry.expression.value) {
-          state.addBind({
+          this.addSolutionBind(state, {
             variable: entry.variable.value,
             expression: {
               type: 'variable',
               variable: entry.expression.value,
             },
-          }, false);
+          });
         }
         return;
       }
 
       const groupVariable = entry.variable?.value ?? state.nextGroupVariable(index);
-      state.addBind({
+      this.addSolutionBind(state, {
         variable: groupVariable,
-        expression: this.compileGroupByExpression(entry.expression, state.basePath),
-      }, false);
+        expression: this.compileGroupByExpression(entry.expression, state.expressionBase),
+      });
       groupBy.push(groupVariable);
     });
     state.query.groupBy = groupBy;
@@ -2012,11 +2088,6 @@ export class RdfSparqlAdapter {
     if (having.length === 0) {
       return undefined;
     }
-    const rdfQuery = state.query;
-    if ((rdfQuery.aggregates?.length ?? 0) === 0 && !rdfQuery.aggregate) {
-      throw new UnsupportedSparqlQueryError('HAVING without aggregate');
-    }
-
     const filters = having.flatMap((expression) => this.compileHavingFilter(expression, state));
     return filters.length > 0 ? filters : undefined;
   }
@@ -2068,84 +2139,68 @@ export class RdfSparqlAdapter {
   private havingAggregateVariableOrUndefined(expression: Expression, state: CompileState): string | undefined {
     const rdfQuery = state.query;
     const aggregates = rdfQuery.aggregates ?? (rdfQuery.aggregate ? [rdfQuery.aggregate] : []);
-    if (aggregates.length === 0) {
-      return undefined;
-    }
     if (isVariableExpressionTerm(expression)) {
       return aggregates.some((aggregate) => aggregate.as === expression.value) ? expression.value : undefined;
     }
     if (!isAggregateExpression(expression)) {
       return undefined;
     }
+    return this.registerAggregateExpression(expression, state);
+  }
+
+  private registerAggregateExpression(expression: AggregateExpression, state: CompileState): string {
+    const rdfQuery = state.query;
+    const aggregates = rdfQuery.aggregates ?? (rdfQuery.aggregate ? [rdfQuery.aggregate] : []);
     const type = this.aggregateType(expression.aggregation);
     const aggregateExpression = expression.expression;
-    const variable = isWildcardTerm(aggregateExpression)
-      ? undefined
-      : this.expressionVariable(aggregateExpression);
+    const wildcard = isWildcardTerm(aggregateExpression);
+    const variable = !wildcard && isVariableTerm(aggregateExpression) ? aggregateExpression.value : undefined;
     const matchingAggregate = aggregates.find((aggregate) => (
-      type === aggregate.type
+      (wildcard || variable !== undefined) && type === aggregate.type
         && variable === aggregate.variable
         && expression.distinct === Boolean(aggregate.distinct)
+        && (type !== 'group_concat' || (expression.separator ?? ' ') === (aggregate.separator ?? ' '))
     ));
     if (matchingAggregate) {
       return matchingAggregate.as;
     }
-    if (type !== 'count') {
-      this.assertNumericAggregateSafe(variable, state);
-    }
-    const hiddenAggregate: RdfQueryAggregate = {
-      type,
-      as: state.nextHavingAggregateVariable(),
-      variable,
-      distinct: expression.distinct,
-      ...(type === 'count' && expression.distinct && !variable
-        ? { distinctVariables: state.visibleSolutionVariables }
-        : {}),
-    };
+    const hiddenAggregate = this.compileAggregateProjection(expression, state.nextAggregateExpressionVariable(), state);
     rdfQuery.aggregates = [...(rdfQuery.aggregates ?? []), hiddenAggregate];
     return hiddenAggregate.as;
   }
 
-  private assertGroupProjection(query: SelectQuery, rdfQuery: RdfQuery, variables: string[]): void {
+  private assertGroupProjection(query: SelectQuery, rdfQuery: RdfQuery): void {
     const groupBy = rdfQuery.groupBy ?? [];
-    if (groupBy.length === 0) {
-      return;
-    }
-    const aggregates = rdfQuery.aggregates ?? (rdfQuery.aggregate ? [rdfQuery.aggregate] : []);
-    if (aggregates.length === 0) {
-      throw new UnsupportedSparqlQueryError('GROUP BY without aggregate');
-    }
     const groupableVariables = new Set([
-      ...rdfQuery.patterns.flatMap((pattern) => variablesInPattern(pattern)),
-      ...(rdfQuery.binds ?? []).map((bind) => bind.variable),
+      ...variablesBoundByRequiredShape(rdfQuery),
+      ...(rdfQuery.postOptionalBinds ?? []).map((bind) => bind.variable),
+      ...variablesBoundByNestedOptionalGroups(rdfQuery.optional ?? []),
     ]);
     if (groupBy.some((variableName) => !groupableVariables.has(variableName))) {
       throw new UnsupportedSparqlQueryError('GROUP BY variables must come from required BGP patterns or local binds');
     }
 
-    const groupVariables = new Set(groupBy);
-    const aggregateVariables = new Set<string>();
+    const groupVariables = new Set([...groupBy, ...variablesInValuesSources(rdfQuery.trailingValues ?? [])]);
     for (const variable of query.variables) {
-      if (isSelectVariableTerm(variable)) {
-        if (!groupVariables.has(variable.value)) {
-          throw new UnsupportedSparqlQueryError('Grouped SELECT variables must be present in GROUP BY');
-        }
-        continue;
-      }
-      if (isVariableExpression(variable) && isAggregateExpression(variable.expression)) {
-        aggregateVariables.add(variable.variable.value);
+      if (isSelectVariableTerm(variable) && !groupVariables.has(variable.value)) {
+        throw new UnsupportedSparqlQueryError('Grouped SELECT variables must be present in GROUP BY or trailing VALUES');
       }
     }
-    const aggregateAliases = new Set(aggregates.map((aggregate) => aggregate.as));
-    if (aggregateVariables.size !== aggregateAliases.size) {
-      throw new UnsupportedSparqlQueryError('Grouped local queries require aggregate projections to be aggregate aliases');
+  }
+
+  private liftAggregateExpressions(expression: Expression, state: CompileState): Expression {
+    if (isAggregateExpression(expression)) {
+      return DataFactory.variable(this.registerAggregateExpression(expression, state)) as VariableTerm;
     }
-    if ([...aggregateVariables].some((variableName) => !aggregateAliases.has(variableName))) {
-      throw new UnsupportedSparqlQueryError('Grouped local queries require aggregate projections to be aggregate aliases');
+    if (isFunctionCallExpression(expression)) {
+      return { ...expression, args: expression.args.map((arg) => this.liftAggregateExpressions(arg, state)) };
     }
-    if (variables.some((variableName) => !groupVariables.has(variableName) && !aggregateAliases.has(variableName))) {
-      throw new UnsupportedSparqlQueryError('Grouped SELECT projection');
+    if (isOperationExpression(expression)) {
+      return { ...expression, args: expression.args.map((arg) => Array.isArray(arg)
+        ? arg.map((item) => this.liftAggregateExpressions(this.expressionArg(item), state))
+        : isPattern(arg) ? arg : this.liftAggregateExpressions(arg, state)) };
     }
+    return expression;
   }
 
   private compileOrder(order: Ordering[], state: CompileState): RdfQuery['orderBy'] {
@@ -2157,16 +2212,21 @@ export class RdfSparqlAdapter {
         return {
           variable: entry.expression.value,
           direction: entry.descending ? 'desc' : 'asc',
+          rdfTermOrder: true,
         };
       }
       const orderVariable = state.nextOrderVariable(index);
-      this.addSolutionBind(state, {
-        variable: orderVariable,
-        expression: this.compileOrderExpression(entry.expression, state.basePath),
-      });
+      const expression = this.liftAggregateExpressions(entry.expression, state);
+      const bind = { variable: orderVariable, expression: this.compileOrderExpression(expression, state.expressionBase) };
+      if (state.query.groupBy?.length || state.query.aggregates?.length || state.query.trailingValues?.length) {
+        state.addResultBind(bind);
+      } else {
+        this.addSolutionBind(state, bind);
+      }
       return {
         variable: orderVariable,
         direction: entry.descending ? 'desc' : 'asc',
+        rdfTermOrder: true,
       };
     });
   }
@@ -2175,7 +2235,7 @@ export class RdfSparqlAdapter {
     const optionalVariables = new Set(variablesBoundByNestedOptionalGroups(state.query.optional ?? []));
     const dependsOnOptionalVariable = variablesInBindExpression(bind.expression)
       .some((variableName) => optionalVariables.has(variableName));
-    if (dependsOnOptionalVariable) {
+    if (state.hasOrderedBind || state.query.unions?.length || dependsOnOptionalVariable) {
       state.addPostOptionalBind(bind);
       return;
     }
@@ -2186,7 +2246,21 @@ export class RdfSparqlAdapter {
     return this.compileBindLikeExpression(expression, basePath, 'ORDER BY');
   }
 
-  private compileFilter(expression: Expression): RdfQueryFilter[] {
+  private compileFilter(expression: Expression, basePath: string): RdfQueryFilter[] {
+    try {
+      return this.compileIndexedFilter(expression, basePath);
+    } catch (error) {
+      if (!(error instanceof UnsupportedSparqlQueryError)) throw error;
+      try {
+        return [{ operator: '$expression', variable: '', expression: this.compileBindLikeExpression(expression, basePath, 'FILTER') }];
+      } catch (expressionError) {
+        if (!(expressionError instanceof UnsupportedSparqlQueryError)) throw expressionError;
+        throw error;
+      }
+    }
+  }
+
+  private compileIndexedFilter(expression: Expression, basePath: string): RdfQueryFilter[] {
     const normalizedExpression = this.normalizeFunctionCallExpression(expression);
     if (!isOperationExpression(expression)) {
       if (!normalizedExpression || !isOperationExpression(normalizedExpression)) {
@@ -2199,10 +2273,10 @@ export class RdfSparqlAdapter {
 
     const operator = expression.operator.toLowerCase();
     if (operator === '&&') {
-      return expression.args.flatMap((arg: Expression | Pattern) => this.compileFilter(this.expressionArg(arg)));
+      return expression.args.flatMap((arg: Expression | Pattern) => this.compileFilter(this.expressionArg(arg), basePath));
     }
     if (operator === '||') {
-      return [this.compileOrFilter(expression)];
+      return [this.compileOrFilter(expression, basePath)];
     }
     if (operator === 'bound') {
       return [{
@@ -2216,7 +2290,7 @@ export class RdfSparqlAdapter {
       return [termTest];
     }
     if (operator === '!' || operator === 'not') {
-      return this.compileNegatedFilter(this.expressionArg(expression.args[0]));
+      return this.compileNegatedFilter(this.expressionArg(expression.args[0]), basePath);
     }
     if (operator === 'langmatches') {
       return [this.compileLangMatchesFilter(expression)];
@@ -2228,25 +2302,7 @@ export class RdfSparqlAdapter {
     }
 
     if (operator === 'in' || operator === 'notin') {
-      const values = expression.args[1];
-      if (!Array.isArray(values)) {
-        throw new UnsupportedSparqlQueryError('FILTER IN tuple');
-      }
-      const functionFilter = this.compileFunctionInFilter(
-        this.expressionArg(expression.args[0]),
-        values,
-        operator === 'notin',
-      );
-      if (functionFilter) {
-        return [functionFilter];
-      }
-      const operand = this.stringOperandVariable(this.expressionArg(expression.args[0]));
-      return [{
-        variable: operand.variable,
-        operator: operator === 'in' ? '$in' : '$notIn',
-        operand: operand.operand,
-        values: values.map((value) => this.filterValue(value)),
-      }];
+      return [{ operator: '$expression', variable: '', expression: this.compileMembership(expression, basePath, false) }];
     }
 
     const stringOperator = this.stringFilter(operator);
@@ -2265,14 +2321,19 @@ export class RdfSparqlAdapter {
     throw new UnsupportedSparqlQueryError(`FILTER ${operator}`);
   }
 
-  private compileDisjunctiveFilterBranches(expression: Expression): RdfUnionQueryBranch[] | undefined {
+  private compileDisjunctiveFilterBranches(
+    expression: Expression,
+    graph: RdfQueryTermPattern | undefined,
+    state: CompileState,
+    namedGraphScope?: RdfQueryTermPattern,
+  ): RdfUnionQueryBranch[] | undefined {
     const normalized = this.normalizeFunctionCallExpression(expression);
     if (!normalized || !isOperationExpression(normalized) || normalized.operator.toLowerCase() !== '||') {
       return undefined;
     }
 
     try {
-      this.compileOrFilter(normalized);
+      this.compileOrFilter(normalized, state.expressionBase);
       return undefined;
     } catch (error) {
       if (!(error instanceof UnsupportedSparqlQueryError)) {
@@ -2280,13 +2341,17 @@ export class RdfSparqlAdapter {
       }
     }
 
-    return this.flattenOrExpressions(normalized).map((branch) => ({
-      patterns: [],
-      filters: this.compileFilter(branch),
-    }));
+    return this.flattenOrExpressions(normalized).map((branch) => {
+      const branchState = new CompileState(state.basePath, state.expressionBase);
+      const conditions = this.flattenLogicalExpressions(branch, '&&');
+      this.compilePatterns(conditions.map((condition) => ({ type: 'filter', expression: condition })), graph,
+        branchState, false, namedGraphScope);
+      const { patterns, minus, exists, unions, filters } = branchState.query;
+      return { patterns, minus, exists, unions, filters };
+    });
   }
 
-  private compileOrFilter(expression: OperationExpression): RdfQueryFilter {
+  private compileOrFilter(expression: OperationExpression, basePath: string): RdfQueryFilter {
     const branches = this.flattenOrExpressions(expression);
     let variable: string | undefined;
     let operand: RdfQueryFilter['operand'] = undefined;
@@ -2295,7 +2360,7 @@ export class RdfSparqlAdapter {
     const seen = new Set<string>();
 
     for (const branch of branches) {
-      const filters = this.compileFilter(branch);
+      const filters = this.compileFilter(branch, basePath);
       if (filters.length !== 1) {
         throw new UnsupportedSparqlQueryError('FILTER OR only supports equality or IN branches on one variable locally');
       }
@@ -2341,8 +2406,12 @@ export class RdfSparqlAdapter {
   }
 
   private flattenOrExpressions(expression: Expression): Expression[] {
-    if (isOperationExpression(expression) && expression.operator.toLowerCase() === '||') {
-      return expression.args.flatMap((arg: Expression | Pattern) => this.flattenOrExpressions(this.expressionArg(arg)));
+    return this.flattenLogicalExpressions(expression, '||');
+  }
+
+  private flattenLogicalExpressions(expression: Expression, operator: '&&' | '||'): Expression[] {
+    if (isOperationExpression(expression) && expression.operator.toLowerCase() === operator) {
+      return expression.args.flatMap((arg: Expression | Pattern) => this.flattenLogicalExpressions(this.expressionArg(arg), operator));
     }
     return [expression];
   }
@@ -2547,34 +2616,15 @@ export class RdfSparqlAdapter {
     return null;
   }
 
-  private compileFunctionInFilter(
-    functionExpression: Expression,
-    values: Expression[],
-    negated: boolean,
-  ): RdfQueryFilter | null {
-    if (!isOperationExpression(functionExpression)) {
-      return null;
-    }
-    const functionOperator = functionExpression.operator.toLowerCase();
-    if (functionOperator === 'lang') {
-      return {
-        variable: this.expressionVariable(this.expressionArg(functionExpression.args[0])),
-        operator: negated ? '$notLangIn' : '$langIn',
-        values: values.map((value) => this.literalString(value)),
-      };
-    }
-    if (functionOperator === 'datatype') {
-      const datatypeValues = values.map((value) => this.filterValue(value));
-      if (datatypeValues.some((value) => !isNamedNodeTerm(value))) {
-        throw new UnsupportedSparqlQueryError('DATATYPE FILTER values must be IRIs locally');
-      }
-      return {
-        variable: this.expressionVariable(this.expressionArg(functionExpression.args[0])),
-        operator: negated ? '$notDatatypeIn' : '$datatypeIn',
-        values: datatypeValues,
-      };
-    }
-    return null;
+  private compileMembership(expression: OperationExpression, basePath: string, negated: boolean): RdfBindExpression {
+    const [left, candidates] = expression.args;
+    if (!Array.isArray(candidates)) throw new UnsupportedSparqlQueryError('IN expects an expression list');
+    return {
+      type: 'scalar',
+      functionName: (expression.operator.toLowerCase() === 'notin') !== negated ? 'notin' : 'in',
+      expressions: [this.expressionArg(left), ...candidates].map((item) =>
+        this.compileBindLikeExpression(item, basePath, 'IN')),
+    };
   }
 
   private stringLengthVariableOrUndefined(expression: Expression): string | undefined {
@@ -2638,30 +2688,13 @@ export class RdfSparqlAdapter {
   }
 
   private compileValuesRows(rows: ValuePatternRow[], state: CompileState, optional = false): void {
-    if (rows.length === 0) {
-      return;
-    }
+    state.addValuesSource(this.compileValuesSource(rows), optional);
+  }
 
+  private compileValuesSource(rows: ValuePatternRow[]): RdfValuesBindingSource {
     const keys = unique(rows.flatMap((row) => Object.keys(row))).sort();
-
-    if (keys.length === 0) {
-      return;
-    }
-    const hasUnboundValues = rows.some((row) => keys.some((key) => !row[key]));
-
-    if (!optional && keys.length === 1 && !hasUnboundValues) {
-      const key = keys[0];
-      state.query.filters?.push({
-        variable: key.replace(/^\?/, ''),
-        operator: '$in',
-        values: rows.map((row) => this.filterValue(row[key] as Expression)),
-        source: 'values',
-      });
-      return;
-    }
-
-    const variables = keys.map((key) => key.replace(/^\?/, ''));
-    state.addValuesSource({
+    const variables = keys.map((key) => key.replace(/^\?/u, ''));
+    return {
       variables,
       rows: rows.map((row) => {
         const binding: RdfBindingRow = {};
@@ -2673,7 +2706,7 @@ export class RdfSparqlAdapter {
         });
         return binding;
       }),
-    }, optional);
+    };
   }
 
   private valuesTerm(expression: Expression): Term {
@@ -2684,7 +2717,7 @@ export class RdfSparqlAdapter {
     return value;
   }
 
-  private compileNegatedFilter(expression: Expression): RdfQueryFilter[] {
+  private compileNegatedFilter(expression: Expression, basePath: string): RdfQueryFilter[] {
     if (!isOperationExpression(expression)) {
       throw new UnsupportedSparqlQueryError('Only safely negated FILTER operations are supported locally');
     }
@@ -2709,7 +2742,7 @@ export class RdfSparqlAdapter {
       }];
     }
     if (operator === '||') {
-      const filter = this.compileOrFilter(expression);
+      const filter = this.compileOrFilter(expression, basePath);
       return [{
         ...filter,
         operator: '$notIn',
@@ -2722,25 +2755,7 @@ export class RdfSparqlAdapter {
     }
 
     if (operator === 'in' || operator === 'notin') {
-      const values = expression.args[1];
-      if (!Array.isArray(values)) {
-        throw new UnsupportedSparqlQueryError('FILTER negated IN tuple');
-      }
-      const functionFilter = this.compileFunctionInFilter(
-        this.expressionArg(expression.args[0]),
-        values,
-        operator === 'in',
-      );
-      if (functionFilter) {
-        return [functionFilter];
-      }
-      const operand = this.stringOperandVariable(this.expressionArg(expression.args[0]));
-      return [{
-        variable: operand.variable,
-        operator: operator === 'in' ? '$notIn' : '$in',
-        operand: operand.operand,
-        values: values.map((value) => this.filterValue(value)),
-      }];
+      return [{ operator: '$expression', variable: '', expression: this.compileMembership(expression, basePath, true) }];
     }
 
     const stringOperator = this.stringFilter(operator);
@@ -2904,7 +2919,8 @@ export class RdfSparqlAdapter {
     const functionIri = typeof expression.function === 'string'
       ? expression.function
       : expression.function.value;
-    const operator = this.xpathFunctionOperator(functionIri);
+    const cast = /^http:\/\/www\.w3\.org\/2001\/XMLSchema#(string|boolean|integer|decimal|float|double|dateTime)$/u.exec(functionIri);
+    const operator = cast ? 'xsd:' + cast[1].toLowerCase() : this.xpathFunctionOperator(functionIri);
     if (!operator) {
       throw new UnsupportedSparqlQueryError(`Unsupported SPARQL function ${functionIri}`);
     }
@@ -2932,8 +2948,16 @@ export class RdfSparqlAdapter {
         return 'strstarts';
       case 'ends-with':
         return 'strends';
+      case 'substring-before':
+        return 'strbefore';
+      case 'substring-after':
+        return 'strafter';
+      case 'encode-for-uri':
+        return 'encode_for_uri';
       case 'matches':
         return 'regex';
+      case 'replace':
+        return 'replace';
       case 'string-length':
         return 'strlen';
       case 'lower-case':
@@ -2962,12 +2986,15 @@ class CompileState {
   private pathJoinVariableIndex = 0;
   private groupVariableIndex = 0;
   private orderVariableIndex = 0;
-  private havingAggregateVariableIndex = 0;
+  private aggregateExpressionVariableIndex = 0;
+  private aggregateInputVariableIndex = 0;
   public visibleSolutionVariables: string[] | undefined;
+  public hasOrderedBind = false;
 
   public constructor(
     public readonly basePath: string,
-    private readonly skipMinusSharedVariableCheck = false,
+    public readonly expressionBase = basePath,
+    public readonly allowTextSearch = false,
   ) {}
 
   public setVisibleSolutionVariables(variables: string[]): void {
@@ -3025,11 +3052,12 @@ class CompileState {
         ...(frame.binds.length ? { binds: frame.binds } : {}),
         ...(frame.filters.length > 0 ? { filters: frame.filters } : {}),
       };
-      const parent = this.peekOptionalFrame();
-      if (parent) {
-        parent.optional.push(optionalGroup);
+      const parent = this.peekOptionalFrame() ?? this.query;
+      if (parent.unions?.length) {
+        // Preserve SPARQL group order when this left join follows a UNION.
+        parent.unions.push({ branches: [{ patterns: [], optional: [optionalGroup] }] });
       } else {
-        this.query.optional?.push(optionalGroup);
+        parent.optional?.push(optionalGroup);
       }
     }
   }
@@ -3052,12 +3080,28 @@ class CompileState {
     this.query.postOptionalBinds.push(bind);
   }
 
-  public addOptionalUnion(branches: RdfUnionQueryBranch[]): void {
-    this.currentOptionalFrame().unions.push({ branches });
+  public addResultBind(bind: RdfQueryBind): void {
+    this.query.resultBinds ??= [];
+    this.query.resultBinds.push(bind);
   }
 
-  public addUnion(branches: RdfUnionQueryBranch[]): void {
-    this.query.unions?.push({ branches });
+  public nextAggregateInputVariable(): string {
+    this.aggregateInputVariableIndex += 1;
+    return `__rdf_aggregate_input#${this.aggregateInputVariableIndex}`;
+  }
+
+  public addFilterDisjunction(branches: RdfUnionQueryBranch[], optional: boolean): void {
+    const group = { branches, filterOnly: true };
+    if (optional) this.currentOptionalFrame().unions.push(group);
+    else this.query.unions?.push(group);
+  }
+
+  public addOptionalUnion(branches: RdfUnionQueryBranch[], independent?: boolean): void {
+    this.currentOptionalFrame().unions.push({ branches, ...(independent ? { independent } : {}) });
+  }
+
+  public addUnion(branches: RdfUnionQueryBranch[], independent?: boolean): void {
+    this.query.unions?.push({ branches, ...(independent ? { independent } : {}) });
   }
 
   public addOptionalMinus(group: RdfMinusQueryGroup): void {
@@ -3102,9 +3146,26 @@ class CompileState {
     return `__rdf_order_${index}_${this.orderVariableIndex}`;
   }
 
-  public nextHavingAggregateVariable(): string {
-    this.havingAggregateVariableIndex += 1;
-    return `__rdf_having_aggregate_${this.havingAggregateVariableIndex}`;
+  public nextAggregateExpressionVariable(): string {
+    this.aggregateExpressionVariableIndex += 1;
+    return `__rdf_aggregate_expression#${this.aggregateExpressionVariableIndex}`;
+  }
+
+  public optimizeBoundValues(): void {
+    this.query.values = this.query.values?.filter((source) => {
+      const [variable] = source.variables;
+      if (source.variables.length !== 1 || !patternsBindVariable(this.query.patterns, variable)) return true;
+      const values: Term[] = [];
+      for (const row of source.rows) {
+        if (!row[variable]) return true;
+        values.push(row[variable]);
+      }
+      if (uniqueTerms(values).length !== values.length) return true;
+      // Required BGP already binds the variable. Membership is safe only
+      // when VALUES has no UNDEF cells or duplicate solutions.
+      this.query.filters?.push({ variable, operator: '$in', values, source: 'values' });
+      return false;
+    });
   }
 
   public assertValuesVariablesBoundByRequiredPatterns(): void {
@@ -3125,75 +3186,11 @@ class CompileState {
     }
   }
 
-  public assertBindVariablesSafe(): void {
-    const bound = new Set<string>();
-    for (const variableName of variablesInPatterns(this.query.patterns)) {
-      bound.add(variableName);
-    }
-    for (const unionGroup of this.query.unions ?? []) {
-      for (const branch of unionGroup.branches) {
-        for (const variableName of variablesInPatterns(branch.patterns)) {
-          bound.add(variableName);
-        }
-        for (const variableName of variablesInUnionGroups(branch.unions ?? [])) {
-          bound.add(variableName);
-        }
-        for (const bind of branch.binds ?? []) {
-          for (const dependency of variablesInBindExpression(bind.expression)) {
-            if (!bound.has(dependency)) {
-              throw new UnsupportedSparqlQueryError('BIND dependency must be bound before use locally');
-            }
-          }
-          bound.add(bind.variable);
-        }
-      }
-    }
+  public assertBindJoinOrder(): void {
     for (const bind of this.query.binds ?? []) {
-      for (const dependency of variablesInBindExpression(bind.expression)) {
-        if (!bound.has(dependency)) {
-          throw new UnsupportedSparqlQueryError('BIND dependency must be bound before use locally');
-        }
+      if (patternsBindVariable(this.query.patterns, bind.variable)) {
+        throw new UnsupportedSparqlQueryError('BGP consuming a BIND result requires an ordered join');
       }
-      bound.add(bind.variable);
-    }
-    for (const rawOptionalGroup of this.query.optional ?? []) {
-      assertOptionalBindVariablesSafe(rawOptionalGroup, bound);
-    }
-    const postOptionalBound = new Set(bound);
-    for (const variableName of variablesBoundByNestedOptionalGroups(this.query.optional ?? [])) {
-      postOptionalBound.add(variableName);
-    }
-    for (const bind of this.query.postOptionalBinds ?? []) {
-      for (const dependency of variablesInBindExpression(bind.expression)) {
-        if (!postOptionalBound.has(dependency)) {
-          throw new UnsupportedSparqlQueryError('BIND dependency must be bound before use locally');
-        }
-      }
-      postOptionalBound.add(bind.variable);
-    }
-  }
-
-  public assertDependentGroupsShareRequiredVariables(): void {
-    if (this.skipMinusSharedVariableCheck) {
-      return;
-    }
-    for (const minusGroup of this.query.minus ?? []) {
-      const shared = variablesInDependentGroup(minusGroup)
-        .some((variableName) => queryBindsVariableInRequiredShape(this.query, variableName));
-      if (!shared) {
-        throw new UnsupportedSparqlQueryError('MINUS must share a required query variable locally');
-      }
-    }
-    for (const existsGroup of this.query.exists ?? []) {
-      const shared = variablesInDependentGroup(existsGroup)
-        .some((variableName) => queryBindsVariableInRequiredShape(this.query, variableName));
-      if (!shared) {
-        throw new UnsupportedSparqlQueryError('FILTER EXISTS must share a required query variable locally');
-      }
-    }
-    const requiredBound = variablesBoundByRequiredShape(this.query);
-    for (const optionalGroup of this.query.optional ?? []) {
-      assertOptionalDependentGroupsShareVariables(normalizeOptionalGroupForAdapter(optionalGroup), requiredBound);
     }
   }
 
@@ -3216,6 +3213,17 @@ class CompileState {
   private peekOptionalFrame(): OptionalFrame | undefined {
     return this.optionalStack[this.optionalStack.length - 1];
   }
+}
+
+function isScopedUnionGraph(graph?: RdfQueryTermPattern): boolean {
+  return Boolean(graph && '$in' in graph && graph.$in?.some((term) =>
+    typeof term === 'object' && term !== null && 'termType' in term && term.termType === 'DefaultGraph',
+  ));
+}
+
+function isImplicitQueryGraph(graph: RdfQueryTermPattern | undefined, basePath: string): boolean {
+  return !graph || (!basePath.endsWith('/') && isNamedNodeTerm(graph) && graph.value === basePath) ||
+    ('$startsWith' in graph && graph.$startsWith === basePath);
 }
 
 function implicitQueryDefaultGraph(basePath: string): RdfQueryTermPattern {
@@ -3252,6 +3260,12 @@ function isFunctionCallExpression(value: Expression): value is FunctionCallExpre
   return Boolean(value && 'type' in value && value.type === 'functionCall');
 }
 
+function containsAggregateExpression(expression: Expression): boolean {
+  if (isAggregateExpression(expression)) return true;
+  if (!isOperationExpression(expression) && !isFunctionCallExpression(expression)) return false;
+  return expression.args.flat().some((arg) => !isPattern(arg) && containsAggregateExpression(arg));
+}
+
 function isAggregateExpression(value: Expression): value is AggregateExpression {
   return Boolean(value && 'type' in value && value.type === 'aggregate');
 }
@@ -3283,7 +3297,7 @@ function isSimpleTerm(value: Triple['predicate']): value is IriTerm | VariableTe
 function visibleSelectVariables(query: { where?: Pattern[]; values?: ValuePatternRow[] }): string[] {
   const variables = new Set<string>();
   for (const pattern of query.where ?? []) {
-    collectPatternVariables(pattern, variables);
+    collectPatternVariables(pattern, variables, true);
   }
   for (const row of query.values ?? []) {
     for (const key of Object.keys(row)) {
@@ -3293,7 +3307,7 @@ function visibleSelectVariables(query: { where?: Pattern[]; values?: ValuePatter
   return [...variables];
 }
 
-function collectPatternVariables(pattern: Pattern, variables: Set<string>): void {
+function collectPatternVariables(pattern: Pattern, variables: Set<string>, scopeOnly = false): void {
   switch (pattern.type) {
     case 'bgp':
       for (const triple of pattern.triples) {
@@ -3305,7 +3319,7 @@ function collectPatternVariables(pattern: Pattern, variables: Set<string>): void
         variables.add(pattern.name.value);
       }
       for (const child of pattern.patterns) {
-        collectPatternVariables(child, variables);
+        collectPatternVariables(child, variables, scopeOnly);
       }
       break;
     case 'optional':
@@ -3313,15 +3327,16 @@ function collectPatternVariables(pattern: Pattern, variables: Set<string>): void
     case 'union':
     case 'minus':
     case 'service':
+      if (pattern.type === 'minus' && scopeOnly) break;
       for (const child of pattern.patterns) {
-        collectPatternVariables(child, variables);
+        collectPatternVariables(child, variables, scopeOnly);
       }
       break;
     case 'filter':
-      collectExpressionVariables(pattern.expression, variables);
+      if (!scopeOnly) collectExpressionVariables(pattern.expression, variables);
       break;
     case 'bind':
-      collectExpressionVariables(pattern.expression, variables);
+      if (!scopeOnly) collectExpressionVariables(pattern.expression, variables);
       variables.add(pattern.variable.value);
       break;
     case 'values':
@@ -3333,8 +3348,14 @@ function collectPatternVariables(pattern: Pattern, variables: Set<string>): void
       break;
     default:
       if ('queryType' in pattern) {
-        for (const child of pattern.where ?? []) {
-          collectPatternVariables(child, variables);
+        for (const projection of pattern.variables) {
+          if (projection instanceof Wildcard) {
+            for (const name of visibleSelectVariables(pattern)) variables.add(name);
+          } else if (isVariableTerm(projection)) {
+            variables.add(projection.value);
+          } else if (isVariableExpression(projection)) {
+            variables.add(projection.variable.value);
+          }
         }
       }
       break;
@@ -3460,6 +3481,9 @@ function variablesBoundByOptionalGroup(optionalGroup: RdfOptionalQueryGroup): st
 function variablesInUnionGroups(unions: RdfUnionQueryGroup[]): string[] {
   return unique(unions.flatMap((unionGroup) => (
     unionGroup.branches.flatMap((branch) => [
+      ...(branch.subquery?.select ?? []),
+      ...(branch.graphGroup?.body.select ?? []),
+      ...(branch.graphGroup?.graphVariable ? [branch.graphGroup.graphVariable] : []),
       ...variablesInPatterns(branch.patterns),
       ...variablesInValuesSources(branch.values ?? []),
       ...variablesInUnionGroups(branch.unions ?? []),
@@ -3474,24 +3498,6 @@ function variablesBoundByRequiredShape(query: RdfQuery): Set<string> {
     ...variablesInValuesSources(query.values ?? []),
     ...variablesInUnionGroups(query.unions ?? []),
     ...((query.binds ?? []).map((bind) => bind.variable)),
-  ]);
-}
-
-function hasNumericGuard(filters: RdfQueryFilter[], variableName: string): boolean {
-  return filters.some((filter) => (
-    filter.variable === variableName
-      && filter.operator === '$termType'
-      && filter.value === 'numeric'
-  ));
-}
-
-function variablesInDependentGroup(group: RdfMinusQueryGroup | RdfExistsQueryGroup): string[] {
-  return unique([
-    ...variablesInPatterns(group.patterns),
-    ...variablesInValuesSources(group.values ?? []),
-    ...variablesInUnionGroups(group.unions ?? []),
-    ...((group.binds ?? []).map((bind) => bind.variable)),
-    ...variablesBoundByNestedOptionalGroups(group.optional ?? []),
   ]);
 }
 
@@ -3521,7 +3527,8 @@ function variablesInBindExpression(expression: RdfBindExpression): string[] {
       return unique(expression.expressions.flatMap((item) => variablesInBindExpression(item)));
     case 'if':
       return unique([
-        ...variablesInFilters(expression.condition),
+        ...(Array.isArray(expression.condition)
+          ? variablesInFilters(expression.condition) : variablesInBindExpression(expression.condition)),
         ...variablesInBindExpression(expression.then),
         ...variablesInBindExpression(expression.else),
       ]);
@@ -3532,6 +3539,7 @@ function variablesInBindExpression(expression: RdfBindExpression): string[] {
         ...(expression.length ? variablesInBindExpression(expression.length) : []),
       ]);
     case 'concat':
+    case 'scalar':
       return unique(expression.expressions.flatMap((item) => variablesInBindExpression(item)));
     case 'iri':
       return variablesInBindExpression(expression.expression);
@@ -3553,86 +3561,9 @@ function variablesInBindExpression(expression: RdfBindExpression): string[] {
 }
 
 function variablesInFilters(filters: RdfQueryFilter[]): string[] {
-  return unique(filters.flatMap((filter) => [
-    filter.variable,
-    filter.variable2,
-  ].filter((value): value is string => Boolean(value))));
-}
-
-function assertOptionalBindVariablesSafe(
-  rawOptionalGroup: RdfQueryPattern[] | RdfOptionalQueryGroup,
-  outerBound: Set<string>,
-): void {
-  const optionalGroup = normalizeOptionalGroupForAdapter(rawOptionalGroup);
-  const optionalBound = new Set(outerBound);
-  for (const variableName of variablesInPatterns(optionalGroup.patterns)) {
-    optionalBound.add(variableName);
-  }
-  for (const variableName of variablesInValuesSources(optionalGroup.values ?? [])) {
-    optionalBound.add(variableName);
-  }
-  for (const unionGroup of optionalGroup.unions ?? []) {
-    for (const branch of unionGroup.branches) {
-      const branchBound = new Set(optionalBound);
-      for (const variableName of variablesInPatterns(branch.patterns)) {
-        branchBound.add(variableName);
-      }
-      for (const variableName of variablesInValuesSources(branch.values ?? [])) {
-        branchBound.add(variableName);
-      }
-      for (const variableName of variablesInUnionGroups(branch.unions ?? [])) {
-        branchBound.add(variableName);
-      }
-      for (const bind of branch.binds ?? []) {
-        assertBindDependenciesBound(bind, branchBound);
-        branchBound.add(bind.variable);
-      }
-      for (const variableName of branchBound) {
-        optionalBound.add(variableName);
-      }
-    }
-  }
-  for (const bind of optionalGroup.binds ?? []) {
-    assertBindDependenciesBound(bind, optionalBound);
-    optionalBound.add(bind.variable);
-  }
-  for (const nestedOptionalGroup of optionalGroup.optional ?? []) {
-    assertOptionalBindVariablesSafe(nestedOptionalGroup, optionalBound);
-  }
-}
-
-function assertOptionalDependentGroupsShareVariables(
-  optionalGroup: RdfOptionalQueryGroup,
-  outerBound: Set<string> = new Set(),
-): void {
-  const bound = new Set(outerBound);
-  for (const variableName of variablesBoundByOptionalGroup(optionalGroup)) {
-    bound.add(variableName);
-  }
-
-  for (const minusGroup of optionalGroup.minus ?? []) {
-    const shared = variablesInDependentGroup(minusGroup).some((variableName) => bound.has(variableName));
-    if (!shared) {
-      throw new UnsupportedSparqlQueryError('OPTIONAL MINUS must share a locally bound optional variable');
-    }
-  }
-  for (const existsGroup of optionalGroup.exists ?? []) {
-    const shared = variablesInDependentGroup(existsGroup).some((variableName) => bound.has(variableName));
-    if (!shared) {
-      throw new UnsupportedSparqlQueryError('OPTIONAL FILTER EXISTS must share a locally bound optional variable');
-    }
-  }
-  for (const nestedOptionalGroup of optionalGroup.optional ?? []) {
-    assertOptionalDependentGroupsShareVariables(normalizeOptionalGroupForAdapter(nestedOptionalGroup), bound);
-  }
-}
-
-function assertBindDependenciesBound(bind: RdfQueryBind, bound: Set<string>): void {
-  for (const dependency of variablesInBindExpression(bind.expression)) {
-    if (!bound.has(dependency)) {
-      throw new UnsupportedSparqlQueryError('OPTIONAL BIND dependency must be bound before use locally');
-    }
-  }
+  return unique(filters.flatMap((filter) => filter.expression
+    ? variablesInBindExpression(filter.expression)
+    : [filter.variable, filter.variable2].filter((value): value is string => Boolean(value))));
 }
 
 function queryBindsVariableInRequiredShape(query: RdfQuery, variableName: string): boolean {
@@ -3648,6 +3579,8 @@ function queryBindsVariableInRequiredShape(query: RdfQuery, variableName: string
 }
 
 function unionBranchBindsVariable(branch: RdfUnionQueryBranch, variableName: string): boolean {
+  if (branch.subquery?.select?.includes(variableName)) return true;
+  if (branch.graphGroup?.graphVariable === variableName || branch.graphGroup?.body.select?.includes(variableName)) return true;
   if (patternsBindVariable(branch.patterns, variableName)) {
     return true;
   }
@@ -3655,6 +3588,21 @@ function unionBranchBindsVariable(branch: RdfUnionQueryBranch, variableName: str
   return unions.length > 0 && unions.every((group) => (
     group.branches.every((nestedBranch) => unionBranchBindsVariable(nestedBranch, variableName))
   ));
+}
+
+function requiresActiveGraphTriples(pattern: Pattern): boolean {
+  if (pattern.type === 'bgp') return pattern.triples.length > 0;
+  if (pattern.type === 'group') return pattern.patterns.some(requiresActiveGraphTriples);
+  if (pattern.type === 'union') return pattern.patterns.length > 0 && pattern.patterns.every(requiresActiveGraphTriples);
+  return false;
+}
+
+function containsSubquery(pattern: Pattern): boolean {
+  if ('queryType' in pattern) return true;
+  if (pattern.type === 'group' || pattern.type === 'union' || pattern.type === 'optional' || pattern.type === 'minus') {
+    return pattern.patterns.some(containsSubquery);
+  }
+  return false;
 }
 
 function normalizeOptionalGroupForAdapter(group: RdfQueryPattern[] | RdfOptionalQueryGroup): RdfOptionalQueryGroup {

@@ -14,18 +14,28 @@ on:
         description: Module to release
         required: true
         type: choice
-        options: [cli, api]
+        options: [cli, api, css, afs]
       mode:
-        description: check builds and verifies only; publish also publishes to next
+        description: check builds and verifies only; publish also publishes to next; promote moves latest to an already-published version (no build)
         required: true
         type: choice
-        options: [check, publish]
+        options: [check, publish, promote]
         default: check
       promote:
         description: After the registry read-back passes, move latest and push the module tag
         required: true
         type: boolean
         default: false
+      version:
+        description: promote mode only - the exact version already on next
+        required: false
+        type: string
+        default: ''
+      from_check_run:
+        description: publish mode only - publish the packages of this successful check run on the same commit instead of rebuilding
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: module-release-${{ inputs.module }}
@@ -36,7 +46,8 @@ permissions:
 
 jobs:
   build:
-    if: ${{ inputs.module == 'cli' || (inputs.module == 'api' && inputs.mode == 'check') }}
+    # Other modules' check mode installs with the CLI and client built from the same source.
+    if: ${{ inputs.mode != 'promote' && inputs.from_check_run == '' && (inputs.module == 'cli' || inputs.mode == 'check') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -111,7 +122,7 @@ jobs:
           path: reports/
 
   api-targets:
-    if: ${{ inputs.module == 'api' }}
+    if: ${{ inputs.mode != 'promote' && inputs.from_check_run == '' && inputs.module == 'api' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -180,6 +191,8 @@ jobs:
           # Replace the closure with exact dependencies, the pruned repository lock and its patches;
           # the conversion fails unless a frozen install reproduces the checked closure.
           bun scripts/module-release/dependency-form.ts "$staged" dist/module-release/api.tgz --directory packages/xpod-api
+          # Build evidence leaves the installed package; NOTICE names the companion (P14).
+          bun scripts/module-release/split-materials.ts dist/module-release/api.tgz --module api --materials dist/module-release/api-materials.tgz
       - uses: actions/upload-artifact@v4
         with:
           name: module-release-api-package-${{ github.sha }}-${{ github.run_id }}
@@ -209,7 +222,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.api-targets.outputs.matrix) }}
     name: api-install (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    # Dispatch-only workflow: arm64 macOS jobs may use the self-hosted Mac named by MACOS_ARM64_RUNNER.
+    runs-on: ${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -254,15 +268,381 @@ jobs:
           name: module-release-api-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: reports/
 
-  publish:
-    needs: [check, api-build, api-install]
-    if: ${{ !cancelled() && inputs.mode == 'publish' && (needs.check.result == 'success' || (needs.api-build.result == 'success' && needs.api-install.result == 'success')) }}
+  # Build the CSS package once, then install that archive on all supported hosts.
+  css-targets:
+    if: ${{ inputs.mode != 'promote' && inputs.from_check_run == '' && inputs.module == 'css' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - name: Require staging
+        run: test "$GITHUB_REF" = refs/heads/staging || { echo "::error::module releases build only from staging"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - id: targets
+        run: bun -e 'const {productTargets}=await import("./scripts/module-product-targets.ts");console.log("matrix="+JSON.stringify({include:productTargets("css").map(({target,runner})=>({target,runner}))}));' >> "$GITHUB_OUTPUT"
+
+  css-build:
+    needs: [css-targets, build]
+    if: ${{ !cancelled() && needs.css-targets.result == 'success' && (inputs.mode == 'publish' || needs.build.result == 'success') }}
+    name: css-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Produce the CSS package
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$GITHUB_WORKSPACE/.test-data"
+          root="$GITHUB_WORKSPACE/.test-data/css-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-linux-x64"
+          echo "CSS_PRODUCT_ROOT=$root" >> "$GITHUB_ENV"
+          python3 scripts/css-module-producer.py --target linux-x64 --out "$root"
+      - name: Stamp, check and convert to the install-time dependency form
+        env:
+          MODULE_RELEASE_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/module-release .test-data/css-release
+          staged=".test-data/css-release/css-staged.tgz"
+          stamp_args=(--directory packages/xpod-css)
+          # Check mode verifies a private package; publish mode makes the same package public.
+          if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
+            stamp_args+=(--publishable)
+          fi
+          bun scripts/module-release/stamp-repository.ts "$CSS_PRODUCT_ROOT/product.tgz" "$staged" "${stamp_args[@]}"
+          # Licence, native and size checks read the complete staged closure.
+          bun scripts/module-release/check-package.ts "$staged" --module css --target linux-x64 --out reports/package
+          # Replace the closure with exact dependencies, the pruned repository lock and its patches;
+          # the conversion fails unless a frozen install reproduces the checked closure.
+          bun scripts/module-release/dependency-form.ts "$staged" dist/module-release/css.tgz --directory packages/xpod-css
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-release-css-package-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-css-reports-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+      # The producer keeps each phase's own output in its evidence directory, and the
+      # job log only names the phase that failed; keep those build logs on failure.
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() && env.CSS_PRODUCT_ROOT != '' }}
+        with:
+          name: module-release-css-reports-producer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.CSS_PRODUCT_ROOT }}/evidence/*.raw.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  css-install:
+    needs: [css-targets, css-build, build]
+    if: ${{ !cancelled() && needs.css-build.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.css-targets.outputs.matrix) }}
+    name: css-install (${{ matrix.target }})
+    # Dispatch-only workflow: arm64 macOS jobs may use the self-hosted Mac named by MACOS_ARM64_RUNNER.
+    runs-on: ${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-release-css-package-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release
+      - name: Download the same-source CLI and client for check mode
+        if: ${{ inputs.mode == 'check' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: module-release-cli-packages-${{ github.sha }}-${{ github.run_id }}
+          path: dist/cli
+      - name: Install with the CLI it ships for and start under Bun and Node
+        env:
+          MODULE_RELEASE_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cli
+          if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
+            # A release uses the CLI and client versions already on the registry.
+            for role in cli client; do
+              version="$(node -p "require('./packages/xpod-$role/package.json').version")"
+              npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null || { echo "::error::@undefineds.co/xpod-$role@$version is not on the registry; release the CLI first"; exit 1; }
+              mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
+            done
+          fi
+          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module css --package dist/module-release/css.tgz --runtimes bun,node --out reports/install
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-css-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+
+
+  afs-native:
+    if: ${{ inputs.mode != 'promote' && inputs.from_check_run == '' && inputs.module == 'afs' }}
+    uses: ./.github/workflows/agentfs-native-acceptance.yml
+
+  afs-build:
+    needs: [afs-native, build]
+    if: ${{ !cancelled() && needs.afs-native.result == 'success' && (inputs.mode == 'publish' || needs.build.result == 'success') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15-intel
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: linux-x64
+            runner: ubuntu-24.04
+    name: afs-build (${{ matrix.target }})
+    # Dispatch-only workflow: arm64 macOS jobs may use the self-hosted Mac named by MACOS_ARM64_RUNNER.
+    runs-on: ${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require staging
+        run: test "$GITHUB_REF" = refs/heads/staging || { echo "::error::module releases build only from staging"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.23.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Take the native helper built in this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          native="$RUNNER_TEMP/afs-native"
+          mkdir -p "$native"
+          name="agentfs-native-$TARGET-$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$name" --jq '.artifacts' > "$native/artifacts.json"
+          read -r id digest < <(python3 - "$native/artifacts.json" "$name" "$GITHUB_RUN_ID" <<'PY'
+          import json, sys
+          rows, name, run = json.load(open(sys.argv[1])), sys.argv[2], int(sys.argv[3])
+          rows = [row for row in rows if row['name'] == name and not row['expired'] and row['workflow_run']['id'] == run]
+          assert len(rows) == 1, 'one native artifact from this run required'
+          print(rows[0]['id'], rows[0]['digest'].removeprefix('sha256:'))
+          PY
+          )
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$native/native.zip"
+          # Pins come from this run's own archive; the producer's native check verifies
+          # the archive, helper, receipts and source against them.
+          python3 - "$native/native.zip" "$digest" "$TARGET" "$GITHUB_SHA" > "$native/native-pins.json" <<'PY'
+          import hashlib, json, sys, zipfile
+          path, digest, target, sha = sys.argv[1:]
+          assert hashlib.sha256(open(path, 'rb').read()).hexdigest() == digest, 'native ZIP digest mismatch'
+          with zipfile.ZipFile(path) as archive:
+              final = json.loads(archive.read('final.json'))
+              receipt = json.loads(archive.read('native-receipt.json'))
+          prefix = target.split('-')[0].upper()
+          print(json.dumps({'PRODUCT_SHA': sha, 'PRODUCT_TARGET': target, prefix + '_ZIP_SHA': digest,
+                            prefix + '_ARCHIVE_SHA': final['archiveSHA256'], prefix + '_HELPER_SHA': receipt['helperSha256']}))
+          PY
+          echo "AFS_NATIVE=$native" >> "$GITHUB_ENV"
+      - name: Produce the AFS package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$GITHUB_WORKSPACE/.test-data"
+          root="$GITHUB_WORKSPACE/.test-data/afs-product-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$TARGET"
+          echo "AFS_PRODUCT_ROOT=$root" >> "$GITHUB_ENV"
+          python3 scripts/afs-module-producer.py --target "$TARGET" --out "$root" --native-evidence "$AFS_NATIVE/native.zip" --native-pins "$AFS_NATIVE/native-pins.json"
+      # One package serves every platform: each platform's product only feeds afs-merge.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: afs-platform-product-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ env.AFS_PRODUCT_ROOT }}/product.tgz
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() && env.AFS_PRODUCT_ROOT != '' }}
+        with:
+          name: module-release-afs-reports-producer-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.AFS_PRODUCT_ROOT }}/producer.receipt.json
+            ${{ env.AFS_PRODUCT_ROOT }}/evidence/
+          if-no-files-found: ignore
+          retention-days: 14
+
+
+  # Merge the four platform products into the single cross-platform AFS package
+  # (scripts/module-release/merge-platform-packages.ts), then check and convert it once.
+  afs-merge:
+    needs: [afs-build]
+    if: ${{ !cancelled() && needs.afs-build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: afs-platform-product-*-${{ github.sha }}-${{ github.run_id }}
+          path: .test-data/afs-platforms
+      - name: Merge, stamp, check and convert to the install-time dependency form
+        env:
+          MODULE_RELEASE_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/module-release .test-data/afs-release
+          packages=()
+          for directory in .test-data/afs-platforms/afs-platform-product-*; do
+            target="$(basename "$directory" | sed -E 's/^afs-platform-product-((darwin|linux)-(arm64|x64))-.*/\1/')"
+            packages+=(--package "$target=$directory/product.tgz")
+          done
+          test "${#packages[@]}" -eq 8
+          bun scripts/module-release/merge-platform-packages.ts --module afs --out .test-data/afs-release/afs-merged.tgz "${packages[@]}"
+          staged=".test-data/afs-release/afs-staged.tgz"
+          stamp_args=(--directory packages/xpod-afs)
+          if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
+            stamp_args+=(--publishable)
+          fi
+          bun scripts/module-release/stamp-repository.ts .test-data/afs-release/afs-merged.tgz "$staged" "${stamp_args[@]}"
+          bun scripts/module-release/check-package.ts "$staged" --module afs --target linux-x64 --out reports/package
+          bun scripts/module-release/dependency-form.ts "$staged" dist/module-release/afs.tgz --directory packages/xpod-afs
+          # Source archives and build evidence leave the installed package; LICENSES.txt names the companion (P14).
+          bun scripts/module-release/split-materials.ts dist/module-release/afs.tgz --module afs --materials dist/module-release/afs-materials.tgz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-release-afs-package-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-afs-reports-merge-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: ignore
+
+  # The same package is installed through the CLI on each platform's own runner.
+  afs-install:
+    needs: [afs-merge, build]
+    if: ${{ !cancelled() && needs.afs-merge.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15-intel
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: linux-x64
+            runner: ubuntu-24.04
+    name: afs-install (${{ matrix.target }})
+    # Dispatch-only workflow: arm64 macOS jobs may use the self-hosted Mac named by MACOS_ARM64_RUNNER.
+    runs-on: ${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-release-afs-package-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release
+      - name: Download the same-source CLI and client for check mode
+        if: ${{ inputs.mode == 'check' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: module-release-cli-packages-${{ github.sha }}-${{ github.run_id }}
+          path: dist/cli
+      - name: Install with the CLI it ships for and run under Bun and Node
+        env:
+          MODULE_RELEASE_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cli
+          if [[ "$MODULE_RELEASE_MODE" == publish ]]; then
+            for role in cli client; do
+              version="$(node -p "require('./packages/xpod-$role/package.json').version")"
+              npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null || { echo "::error::@undefineds.co/xpod-$role@$version is not on the registry; release the CLI first"; exit 1; }
+              mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
+            done
+          fi
+          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module afs --package dist/module-release/afs.tgz --runtimes bun,node --out reports/install
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-afs-reports-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: ignore
+
+  publish:
+    needs: [check, api-build, api-install, css-build, css-install, afs-install]
+    if: ${{ !cancelled() && inputs.mode == 'publish' && (inputs.from_check_run != '' || needs.check.result == 'success' || (needs.api-build.result == 'success' && needs.api-install.result == 'success') || (needs.css-build.result == 'success' && needs.css-install.result == 'success') || needs.afs-install.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      existing: ${{ steps.publish.outputs.existing }}
     # id-token signs the npm provenance statement; only this job holds it and the token.
     permissions:
       contents: read
       id-token: write
+      actions: read
     env:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
@@ -277,18 +657,46 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+      # Reuse a passed check run's packages instead of rebuilding: the same workflow on
+      # staging, the same commit, concluded success with this module's installs passed.
+      - name: Require a passed check run of this commit
+        if: ${{ inputs.from_check_run != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM_RUN: ${{ inputs.from_check_run }}
+          MODULE: ${{ inputs.module }}
+        run: bun scripts/module-release/reuse-check-run.ts --run "$FROM_RUN" --module "$MODULE" --sha "$GITHUB_SHA"
       - uses: actions/download-artifact@v4
+        if: ${{ inputs.from_check_run != '' }}
+        with:
+          pattern: module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ inputs.from_check_run }}
+          merge-multiple: true
+          path: dist/module-release
+          run-id: ${{ inputs.from_check_run }}
+          github-token: ${{ github.token }}
+      # Later jobs read this run's package artifact by name.
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.from_check_run != '' }}
+        with:
+          name: module-release-${{ inputs.module }}-reused-${{ github.sha }}-${{ github.run_id }}
+          path: dist/module-release/
+          if-no-files-found: error
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.from_check_run == '' }}
         with:
           pattern: module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}
           merge-multiple: true
           path: dist/module-release
       - name: Publish to next with provenance
+        id: publish
         run: bun scripts/module-release/publish-next.ts dist/module-release/*.tgz
 
   verify:
     needs: publish
     if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
+    outputs:
+      tag-sha: ${{ steps.readback.outputs.tag-sha }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -307,16 +715,19 @@ jobs:
           merge-multiple: true
           path: dist/module-release
       - name: Read back from the registry
+        id: readback
         env:
           EXPECTED_REPOSITORY: ${{ github.repository }}
           EXPECTED_SHA: ${{ github.sha }}
           EXPECTED_RUN: ${{ github.run_id }}
+          # Versions already on npm with the same bytes keep the provenance of the run that published them.
+          EXISTING_PACKAGES: ${{ needs.publish.outputs.existing }}
         run: bun scripts/module-release/verify-published.ts dist/module-release/*.tgz --out dist/registry
       - name: Install the registry copies and start under Bun and Node
         if: ${{ inputs.module == 'cli' }}
         run: bun scripts/module-release/install-check.ts --cli dist/registry/cli.tgz --client dist/registry/client.tgz --runtimes bun,node --out reports/registry-install
       - uses: actions/upload-artifact@v4
-        if: ${{ inputs.module == 'api' }}
+        if: ${{ inputs.module != 'cli' }}
         with:
           name: module-release-registry-copies-${{ github.sha }}-${{ github.run_id }}
           path: dist/registry/
@@ -330,7 +741,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.api-targets.outputs.matrix) }}
     name: api-registry-install (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    # Dispatch-only workflow: arm64 macOS jobs may use the self-hosted Mac named by MACOS_ARM64_RUNNER.
+    runs-on: ${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -358,10 +770,113 @@ jobs:
             mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
           done
           bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module api --package dist/registry/api.tgz --runtimes bun,node --out reports/registry-install
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-api-reports-registry-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: ignore
+
+  css-registry-install:
+    needs: [css-targets, verify]
+    if: ${{ !cancelled() && inputs.module == 'css' && needs.verify.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.css-targets.outputs.matrix) }}
+    name: css-registry-install (${{ matrix.target }})
+    # Dispatch-only workflow: arm64 macOS jobs may use the self-hosted Mac named by MACOS_ARM64_RUNNER.
+    runs-on: ${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-release-registry-copies-${{ github.sha }}-${{ github.run_id }}
+          path: dist/registry
+      - name: Install the registry copy and start under Bun and Node
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cli
+          for role in cli client; do
+            version="$(node -p "require('./packages/xpod-$role/package.json').version")"
+            npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null
+            mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
+          done
+          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module css --package dist/registry/css.tgz --runtimes bun,node --out reports/registry-install
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-css-reports-registry-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: ignore
+
+  afs-registry-install:
+    needs: verify
+    if: ${{ !cancelled() && inputs.module == 'afs' && needs.verify.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: darwin-x64
+            runner: macos-15-intel
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: linux-x64
+            runner: ubuntu-24.04
+    name: afs-registry-install (${{ matrix.target }})
+    # Dispatch-only workflow: arm64 macOS jobs may use the self-hosted Mac named by MACOS_ARM64_RUNNER.
+    runs-on: ${{ matrix.runner == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-release-registry-copies-${{ github.sha }}-${{ github.run_id }}
+          path: dist/registry
+      - name: Install the registry copy and run under Bun and Node
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cli
+          for role in cli client; do
+            version="$(node -p "require('./packages/xpod-$role/package.json').version")"
+            npm pack "@undefineds.co/xpod-$role@$version" --pack-destination dist/cli >/dev/null
+            mv "dist/cli/undefineds.co-xpod-$role-$version.tgz" "dist/cli/$role.tgz"
+          done
+          bun scripts/module-release/install-check.ts --cli dist/cli/cli.tgz --client dist/cli/client.tgz --module afs --package dist/registry/afs.tgz --runtimes bun,node --out reports/registry-install
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: module-release-afs-reports-registry-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: ignore
 
   promote:
-    needs: [verify, api-registry-install]
-    if: ${{ !cancelled() && inputs.mode == 'publish' && inputs.promote && needs.verify.result == 'success' && (inputs.module == 'cli' || (inputs.module == 'api' && needs.api-registry-install.result == 'success')) }}
+    needs: [verify, api-registry-install, css-registry-install, afs-registry-install]
+    if: ${{ !cancelled() && inputs.mode == 'publish' && inputs.promote && needs.verify.result == 'success' && (inputs.module == 'cli' || (inputs.module == 'api' && needs.api-registry-install.result == 'success') || (inputs.module == 'css' && needs.css-registry-install.result == 'success') || (inputs.module == 'afs' && needs.afs-registry-install.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -370,6 +885,8 @@ jobs:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       GH_TOKEN: ${{ github.token }}
       MODULE: ${{ inputs.module }}
+      # The commit that built the published package, which is this run's unless it was already on npm.
+      TAG_SHA: ${{ needs.verify.outputs.tag-sha }}
     steps:
       - uses: actions/setup-node@v4
         with:
@@ -392,4 +909,55 @@ jobs:
             # The module tag carries the version of the module's own package.
             case "$(basename "$tarball")" in client.tgz) ;; *) tag_version="$version" ;; esac
           done
-          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$MODULE-v$tag_version" -f sha="$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$MODULE-v$tag_version" -f sha="$TAG_SHA"
+
+  # mode=promote: move latest to a version this workflow already published to next and
+  # checked from the registry, without rebuilding (docs/module-publication-v2.md P12). A
+  # package carrying its producing run (CSS) can never be rebuilt byte for byte.
+  promote-existing:
+    if: ${{ inputs.mode == 'promote' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+      MODULE: ${{ inputs.module }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Require staging
+        run: test "$GITHUB_REF" = refs/heads/staging || { echo "::error::module promotion runs only from staging"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Check the published provenance
+        id: provenance
+        run: bun scripts/module-release/promote-existing.ts --module "$MODULE" --version "$VERSION"
+      - name: Move latest and tag the commit that built it
+        env:
+          PACKAGES: ${{ steps.provenance.outputs.packages }}
+          TAG_SHA: ${{ steps.provenance.outputs.tag-sha }}
+        run: |
+          set -euo pipefail
+          for coordinate in $(node -e 'for (const p of JSON.parse(process.env.PACKAGES)) console.log(p.name + "@" + p.version)'); do
+            npm dist-tag add "$coordinate" latest
+          done
+          ref="refs/tags/$MODULE-v$VERSION"
+          # gh api prints a 404 body on stdout, so decide by its exit status, not its output.
+          if existing="$(gh api "repos/$GITHUB_REPOSITORY/git/$ref" --jq .object.sha 2>/dev/null)"; then
+            if [ "$existing" != "$TAG_SHA" ]; then
+              echo "::error::$ref already points at $existing, not $TAG_SHA"; exit 1
+            fi
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$ref" -f sha="$TAG_SHA" >/dev/null
+          fi
+          echo "latest -> $PACKAGES; $ref -> $TAG_SHA"

@@ -1,3 +1,5 @@
+// This standalone Bun fixture boots the same engine registration as its CLI host.
+import '../../src/runtime/configure-drizzle-solid';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';

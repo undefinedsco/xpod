@@ -16,19 +16,11 @@ const { EMBEDDED_SOURCE_RELATIVE_PATH, EMBEDDED_SOURCE_MANIFEST_RELATIVE_PATH } 
 export interface NativePlatformStage {
   /** Scratch stage directory owned by the producer; never the promoted runtime. */
   readonly stageDir: string;
-  /** The accepted QLever native runtime payload inside `stageDir`. */
-  readonly qleverRuntimeOutputPath: string;
   /** Producer-written measured budget document. */
   readonly publicationBudgetPath: string;
 }
 
-/**
- * The one existing native publication producer. It builds the real Bun single
- * binary, extracts the accepted QLever artifact, stages Source/LICENSE, runs an
- * actual `npm pack --dry-run --json`, and validates the result with
- * `verifyPlatformPackageBudget` before returning. Reused here so the desktop
- * stage and stable publication measure the *same* package, never a second copy.
- */
+/** Shared platform producer for the measured pack and verified embedded Source. */
 export type NativePlatformProducer = (stageDir: string) => Promise<NativePlatformStage>;
 
 /** One packaged capability artifact produced by the existing CSS/API producers. */
@@ -51,29 +43,13 @@ const defaultNativePlatformProducer: NativePlatformProducer = async (stageDir) =
   const { buildPlatformPackage } = require('../../scripts/build-platform-package.cjs') as {
     buildPlatformPackage: (targetRef: string, options: { stageDir: string }) => Promise<NativePlatformStage>;
   };
-  // `current` resolves the host target (darwin-arm64 on both desktop runners). The
-  // accepted QLever artifact comes from XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT, which
-  // every desktop caller already sets; the producer fails closed without it.
   return buildPlatformPackage('current', { stageDir });
 };
 
-/**
- * Produce the packaged capabilities using each producer's REAL protocol.
- *
- * No second pipeline is recreated here: every step below is the exact command
- * the package's own supported entry accepts, run in its own directory.
- *
- *  - CSS: `build-package.ts --out <stage> --publication preview --version <v>
- *    --native-runtime-input <descriptor> --archive <tgz>`. The descriptor is the
- *    documented CssNativeRuntimeInput shape and is built from the ALREADY
- *    ACCEPTED QLever artifact the desktop build has staged (no SDK/C++ rebuild).
- *  - API: `stage.ts <stage> preview <version> ...` then `pack.ts <stage> <tgz>`.
- *    Only `packPhysicalModule` (called by pack) writes `xpodModule`, so BOTH run.
- */
-function capabilityProducer(repoRoot: string, nativeStage: NativePlatformStage): CapabilityProducer {
+/** Build the host-specific dependency closure for the desktop's offline CSS seed. */
+function capabilityProducer(repoRoot: string): CapabilityProducer {
   return async (stageDir) => {
     mkdirSync(stageDir, { recursive: true, mode: 0o700 });
-    const target = `${process.platform}-${process.arch}`;
     const produced: PackagedCapability[] = [];
     const runStep = (label: string, command: string[], cwd: string): string => {
       const result = spawnSync(command[0]!, command.slice(1), { cwd, encoding: 'utf8' });
@@ -83,36 +59,19 @@ function capabilityProducer(repoRoot: string, nativeStage: NativePlatformStage):
       return result.stdout ?? '';
     };
 
-    for (const id of requiredServiceCapabilities()) {
+    for (const id of seededServiceCapabilities()) {
       const scratch = path.join(stageDir, id);
       mkdirSync(scratch, { recursive: true, mode: 0o700 });
       const packageRoot = path.join(scratch, 'package');
       const archive = path.join(scratch, 'product.tgz');
 
       if (id === 'css') {
-        // CSS consumes the REAL retained originals recorded beside the accepted
-        // QLever payload: the untouched original ZIP, the original tar, the raw
-        // acceptance document and the raw runtime manifest. Nothing is re-tarred
-        // or re-identified here.
-        const materials = cssNativeMaterials(repoRoot);
-        const nativeManifest = path.join(path.dirname(path.dirname(nativeStage.qleverRuntimeOutputPath)), 'manifest.json');
-        if (!readFileSync(nativeManifest).equals(readFileSync(path.join(materials.runtimeRoot, 'manifest.json')))) {
-          throw new Error('Desktop and CSS native producers selected different QLever manifests');
-        }
         const version = JSON.parse(readFileSync(path.join(repoRoot, 'packages', 'xpod-css', 'package.json'), 'utf8')).version;
         if (typeof version !== 'string') throw new Error('CSS producer has no declared module version');
-        await cssCapability({ repoRoot, packageRoot, archive, version, materials,
+        await cssCapability({ repoRoot, packageRoot, archive, version,
           run: (label, argv, cwd) => { runStep(label, argv, cwd); } });
       } else {
-        // API capability production is C's helper; it owns that pipeline and the
-        // canonical producer invocation. We only consume its produced archive.
-        const api = await import('./api-capability-producer');
-        // Prepared from the clean checkout before candidate version stamping.
-        // Consumption rechecks its source/receipt/bytes without rebuilding.
-        const producedApi = api.consumeApiCapability({ repoRoot });
-        copyTree(producedApi.packageRoot, packageRoot);
-        produced.push({ id: 'api', packageRoot, version: producedApi.version });
-        continue;
+        throw new Error(`No packaged producer for seeded capability ${id}`);
       }
       const manifestBytes = readFileSync(path.join(packageRoot, 'package.json'));
       const manifest = JSON.parse(manifestBytes.toString()) as { version?: string; xpodModule?: unknown };
@@ -124,113 +83,18 @@ function capabilityProducer(repoRoot: string, nativeStage: NativePlatformStage):
   };
 }
 
-/**
- * The retained QLever originals this build already has on disk.
- *
- * Layout is canonical and derived (no new user setup, no env alias):
- *   <repo>/.test-data/qlever-runtime/qlever-local-runtime-<target>.tar.gz   (original tar)
- *   <repo>/.test-data/qlever-runtime/qlever-local-acceptance.json            (raw acceptance)
- *   <repo>/.test-data/qlever-runtime/runtime/manifest.json                   (raw runtime manifest)
- *   <repo>/.test-data/qlever-runtime/qlever-native-artifact.zip              (untouched ORIGINAL zip)
- *   <repo>/.test-data/qlever-runtime/qlever-native-authority.json            (verified artifact metadata)
- */
-export interface CssNativeMaterials {
-  runtimeRoot: string;
-  materialsRoot: string;
-  sourceSha: string;
-  manifest: { path: string; sizeBytes: number; sha256: string };
-  archive: { path: string; sizeBytes: number; sha256: string };
-  originalZip: { path: string; sizeBytes: number; sha256: string };
-  acceptance: { path: string; sizeBytes: number; sha256: string };
-}
-
-/**
- * Resolve the retained originals and their TRUE source identity.
- *
- * Paths are returned RELATIVE to materialsRoot because that is the
- * SourceFile contract. The source identity comes from the verified artifact
- * authority, never from the runner's GITHUB_SHA.
- */
-export function cssNativeMaterials(repoRoot: string): CssNativeMaterials {
-  const materialsRoot = path.join(repoRoot, '.test-data', 'qlever-runtime');
-  const authorityPath = path.join(materialsRoot, 'qlever-native-authority.json');
-  if (!existsSync(authorityPath)) {
-    throw new Error(`CSS native authority is missing at ${path.relative(repoRoot, authorityPath)}; the desktop build needs the retained original artifact materials`);
-  }
-  const authority = JSON.parse(readFileSync(authorityPath, 'utf8')) as {
-    sourceSha?: unknown; target?: unknown; digest?: unknown; artifactId?: unknown;
-  };
-  if (typeof authority.sourceSha !== 'string' || !/^[a-f0-9]{40}$/u.test(authority.sourceSha)) {
-    throw new Error('CSS native authority has no true source identity');
-  }
-  const target = `${process.platform}-${process.arch}`;
-  if (authority.target !== target) throw new Error('CSS native authority target differs from this build target');
-  const runtimeRoot = path.join(materialsRoot, 'runtime');
-  const archiveName = `qlever-local-runtime-${target}.tar.gz`;
-  const reference = (relative: string) => {
-    const absolute = path.join(materialsRoot, relative);
-    if (!existsSync(absolute)) throw new Error(`CSS native original is missing: ${relative}`);
-    const bytes = readFileSync(absolute);
-    return { path: relative, sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
-  };
-  // The runtime manifest is verified against runtimeRoot and MUST be named
-  // `manifest.json` there; the other three refs are relative to materialsRoot
-  // and must match the original ZIP's own member basenames.
-  const originalZip = reference('qlever-native-artifact.zip');
-  if (authority.digest !== `sha256:${originalZip.sha256}`) {
-    throw new Error('CSS retained ZIP differs from its artifact authority');
-  }
-  return {
-    runtimeRoot, materialsRoot, sourceSha: authority.sourceSha,
-    manifest: { ...reference('runtime/manifest.json'), path: 'manifest.json' },
-    archive: reference(archiveName),
-    originalZip,
-    acceptance: reference('qlever-local-acceptance.json'),
-  };
-}
-
-/**
- * Produce the CSS capability with the EXISTING builder and its real inputs.
- * The descriptor is written next to the materials so every SourceFile reference
- * stays relative and points at genuine originals.
- */
 export async function cssCapability(input: {
   repoRoot: string; packageRoot: string; archive: string; version: string;
-  materials: CssNativeMaterials; run: (label: string, argv: string[], cwd: string) => void;
+  run: (label: string, argv: string[], cwd: string) => void;
 }): Promise<void> {
-  const descriptorPath = path.join(input.materials.materialsRoot, 'css-native-input.json');
-  const { runtimeRoot, materialsRoot, sourceSha, manifest, archive, originalZip, acceptance } = input.materials;
-  writeFileSync(descriptorPath, JSON.stringify({
-    // The builder is invoked with cwd=<repo>/packages/xpod-css and reads these
-    // with path.resolve/join, so they must be ABSOLUTE. Only the SourceFile
-    // entries below are relative-to-materialsRoot, which is their contract.
-    runtimeRoot,
-    materialsRoot,
-    manifest, archive, originalZip, acceptance,
-    sourceSha,
-    format: 'macos-native-materials',
-  }, null, 2) + '\n', { mode: 0o600 });
   input.run('css build-package', ['bun', 'scripts/build-package.ts', '--out', input.packageRoot,
-    '--publication', 'preview', '--version', input.version,
-    '--native-runtime-input', descriptorPath, '--archive', input.archive],
+    '--publication', 'preview', '--version', input.version, '--archive', input.archive],
   path.join(input.repoRoot, 'packages', 'xpod-css'));
 }
 
-/** Copy a produced capability tree without following links. */
-function copyTree(from: string, to: string): void {
-  mkdirSync(to, { recursive: true, mode: 0o700 });
-  for (const entry of readdirSync(from, { withFileTypes: true })) {
-    const source = path.join(from, entry.name); const target = path.join(to, entry.name);
-    if (entry.isSymbolicLink()) throw new Error('Capability tree cannot contain links');
-    if (entry.isDirectory()) copyTree(source, target);
-    else if (entry.isFile()) writeFileSync(target, readFileSync(source), { mode: 0o600 });
-    else throw new Error('Capability tree contains an unsupported member');
-  }
-}
-
 /**
- * Capabilities this build MUST ship: the SAME declaration `xpod start` binds by
- * default. A normal packaged desktop therefore always carries them; there is no
+ * Capabilities this build MUST provide: the SAME declaration `xpod start` binds by
+ * default. A normal packaged desktop seeds or pins every one of them; there is no
  * opt-in descriptor flag and no way to build a desktop missing its own defaults.
  */
 export function requiredServiceCapabilities(): ('css' | 'api')[] {
@@ -245,6 +109,27 @@ export function requiredServiceCapabilities(): ('css' | 'api')[] {
   }
   if (!ids.length) throw new Error('A packaged desktop must declare its default service capabilities');
   return ids;
+}
+
+/** CSS is seeded so the local Pod can start before an API download. */
+export function seededServiceCapabilities(): ('css' | 'api')[] {
+  return requiredServiceCapabilities().filter(id => id === 'css');
+}
+
+/**
+ * Default services the desktop installs on first use instead of carrying them: the
+ * cross-platform ones (the API), pinned to the version this source declares
+ * (docs/module-publication-v2.md §7 S5). The runtime takes them from npm's registry
+ * setting; a release candidate points it at a registry serving its own build.
+ */
+export function pinnedServiceCapabilities(repoRoot: string): Record<string, string> {
+  const pins: Record<string, string> = {};
+  for (const id of requiredServiceCapabilities().filter(id => !seededServiceCapabilities().includes(id))) {
+    const version = JSON.parse(readFileSync(path.join(repoRoot, 'packages', `xpod-${id}`, 'package.json'), 'utf8')).version;
+    if (typeof version !== 'string' || !version) throw new Error(`Pinned capability ${id} has no declared version`);
+    pins[id] = version;
+  }
+  return pins;
 }
 
 /**
@@ -309,11 +194,8 @@ export function materializeCapabilitySeed(runtimeRoot: string, capabilities: rea
 /**
  * Install the normal public CLI and client packages; ModuleStore owns capabilities.
  *
- * The accepted native platform package is produced by the shared publication
- * producer into its own scratch sibling directory, then only its verified QLever
- * payload is folded into this runtime. The desktop ZIP is not what that producer
- * measures: the measured bytes are the upcoming native platform publication, and
- * its evidence is retained so the release gate can check a real pack.
+ * Retain the verified embedded Source and measured package reports from the
+ * shared platform producer. The Local runtime runs SPARQL in the CSS module.
  */
 export async function stageDesktopRuntime(
   repoRoot: string,
@@ -362,15 +244,6 @@ export async function stageDesktopRuntime(
     // Native stage in its own scratch sibling: the producer removes and rebuilds
     // its stage directory, so it must never be the install directory above.
     const nativeStage = await produceNativePlatform(path.join(temporary, 'native-platform'));
-    // The producer reports the binary at `<qlever root>/bin/xpod_qlever_local_runtime`;
-    // the runtime contract wants that whole root (binary + manifest) under `qlever/`.
-    const qleverRoot = path.dirname(path.dirname(nativeStage.qleverRuntimeOutputPath));
-    const qlever = path.join(install, 'qlever');
-    rmSync(qlever, { recursive: true, force: true });
-    cpSync(qleverRoot, qlever, { recursive: true, dereference: true });
-    const qleverBinary = path.join(qlever, 'bin', 'xpod_qlever_local_runtime');
-    if (!existsSync(qleverBinary)) throw new Error('Native platform stage is missing the QLever runtime binary');
-    if (!existsSync(path.join(qlever, 'manifest.json'))) throw new Error('Native platform stage is missing the QLever runtime manifest');
     if (!existsSync(path.join(nativeStage.stageDir, EMBEDDED_SOURCE_MANIFEST_RELATIVE_PATH))) {
       throw new Error('Native platform stage is missing its corresponding Source');
     }
@@ -382,14 +255,16 @@ export async function stageDesktopRuntime(
     // A normal desktop build ALWAYS ships the capabilities `xpod start` binds by
     // default; failing to produce one fails the build instead of shipping a
     // desktop that cannot start.
-    const required = requiredServiceCapabilities();
+    const required = seededServiceCapabilities();
     const produceCapabilities = capabilityProducerOverride
-      ?? capabilityProducer(repoRoot, nativeStage);
+      ?? capabilityProducer(repoRoot);
     const capabilities = (await produceCapabilities(path.join(temporary, 'capabilities')))
       .filter(capability => required.includes(capability.id));
     const staged = materializeCapabilitySeed(install, capabilities);
     const missing = required.filter(id => !staged.includes(id));
     if (missing.length) throw new Error(`Default service capability was not packaged: ${missing.join(', ')}`);
+    // The seed's pins.json is what ModuleStore reads for capabilities it does not carry.
+    writeFileSync(path.join(install, 'modules', 'pins.json'), JSON.stringify({ modules: pinnedServiceCapabilities(repoRoot) }, null, 2) + '\n', { mode: 0o644, flag: 'wx' });
 
     // Retain the producer's own measured documents verbatim, staging them out of
     // sight until the runtime is actually promoted.
@@ -410,7 +285,7 @@ export async function stageDesktopRuntime(
     for (const lock of ['bun.lock', 'bun.lockb']) rmSync(path.join(install, lock), { force: true });
     promoteDesktopRuntime(install, destination);
     // Atomic publish of the measured evidence: both files appear only once the
-    // runtime carrying that exact native package is in place.
+    // runtime carrying the verified Source is in place.
     renameSync(pending.pack, packReport);
     renameSync(pending.budget, budgetReport);
   } finally {

@@ -1,5 +1,22 @@
-import { loadPiSubpath } from '../ai-gateway/providers/PiRuntimeSupport';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { loadPiSubpath, nativeImport } from '../ai-gateway/providers/PiRuntimeSupport';
 import { PI_DURABLE_DEVICE_INTERFACE_VERSION, type PiDurableDeviceLibrary } from './PiDurableDeviceInterface';
+
+// Bundled hosts (the API module, the desktop) define this and bundle the source.
+declare const __XPOD_PACKAGED_CAPABILITIES__: boolean;
+
+/**
+ * The device library's Pi packages are ESM-only. Source runs and bundled hosts
+ * import the module itself; tsc's CommonJS output cannot require those packages,
+ * so it loads the ESM build that build:ts writes beside it.
+ */
+function importDeviceLibrary(): Promise<unknown> {
+  const bundled = typeof __XPOD_PACKAGED_CAPABILITIES__ !== 'undefined' && __XPOD_PACKAGED_CAPABILITIES__;
+  const source = typeof __filename === 'string' && __filename.endsWith('.ts');
+  if (bundled || source) return import('./PiDurableDeviceModule');
+  return nativeImport(pathToFileURL(path.join(__dirname, 'pi-durable-device.mjs')).href);
+}
 
 type DeviceLibrary = PiDurableDeviceLibrary;
 function validate(value: unknown, expectedVersion: string): DeviceLibrary {
@@ -27,7 +44,7 @@ export class InstalledPiDurableModule {
   async load(): Promise<DeviceLibrary> {
     if (this.closed) throw new Error(CLOSED);
     this.loading ??= Promise.all([
-      import('./PiDurableDeviceModule'),
+      importDeviceLibrary(),
       loadPiSubpath('utils/version') as Promise<typeof import('@earendil-works/pi-ai/utils/version')>,
     ]).then(([library, version]) => validate(library, version.PI_AI_VERSION));
     // A failed import leaves no cached failure, so a later use retries it.
