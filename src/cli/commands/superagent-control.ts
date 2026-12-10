@@ -10,4 +10,4 @@ export {
   type SuperAgentControlPayload,
   type SuperAgentControlResponse,
   type SuperAgentWorkerResultSnapshot,
-} from '@undefineds.co/xpod-cli/client';
+} from '@undefineds.co/xpod-cli/host';
