@@ -15,6 +15,9 @@ describe('RDF SPARQL component imports', () => {
     expect(qleverEngine).not.toContain('@comunica/');
     expect(qleverEngine).not.toContain('fallback');
     expect(cloudEngine).toContain('createXpodComunicaQueryEngine');
+    // Retired as a production export (test-reference only): the barrel and the
+    // package entry must stop handing it to service consumers.
+    expect(index).not.toContain('RdfQuerySparqlEngine');
     expect(cloudEngine).not.toContain('fallback');
     expect(cloudEngine).not.toContain('Shadow');
     expect(comunicaEngine).toContain('@comunica/query-sparql-solid');

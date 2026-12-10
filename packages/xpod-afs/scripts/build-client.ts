@@ -107,6 +107,24 @@ export async function buildAfsClient(producerInput: ReturnType<typeof resolvePro
     // Commands are a public host API, but do not belong to the canonical
     // storage/authentication library. Their bridges are emitted below.
     if (subpath === './commands') { publicValueExports[subpath] = valueExports(source); continue; }
+    // The client query engine needs SQLite without loading the AFS filesystem,
+    // authentication and command graph. Compile this public entry from the same
+    // source implementation; both its CJS and ESM exports share one instance.
+    if (subpath === './sqlite/standalone') {
+      const names = valueExports(source); publicValueExports[subpath] = names;
+      declarations.push(`export * as sqlite_standalone from '../src/${source}';`);
+      const outfile = path.join(root, target.default);
+      mkdirSync(path.dirname(outfile), { recursive: true });
+      const built = await buildObserver.command('client-sqlite-bundle', 'bun', [
+        'build', ...afsLibraryBuildArgs, '--outfile', outfile,
+        path.join(root, 'src/sqlite/standalone.ts'),
+      ], root);
+      if (built.status !== 0) throw new Error('AFS standalone SQLite build failed');
+      writeFileSync(outfile.replace(/\.cjs$/, '.mjs'),
+        "import sqlite from './standalone.cjs';\n" + names.map(name => `export const ${name} = sqlite.${name};`).join('\n') + '\n');
+      continue;
+    }
+
     const physicalSource = [path.join(root, 'src', source + '.ts'), path.join(root, 'src', source, 'index.ts')].find(existsSync);
     if (!physicalSource) { throw new Error('AFS shared source unavailable'); }
     sharedSources.set(physicalSource, target.default.replace(/^\.\/dist\//, './').replace(/\.cjs$/, '.mjs'));

@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { Parser, Store } from 'n3';
-import { QueryEngine } from '@comunica/query-sparql';
+import { QueryEngine } from '@comunica/query-sparql-rdfjs';
 import { chatResource, messageResource, runResource, threadResource } from '@undefineds.co/models';
 import { describe, expect, it } from 'vitest';
 

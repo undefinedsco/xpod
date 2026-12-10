@@ -22,6 +22,7 @@ import { c as createTar, x as extractTar } from 'tar';
 import { collectPhysicalDependencies, installedPackageRoot } from '../lib/physical-module-stage';
 import { MODULE_ANY_PLATFORM, MODULE_DEPENDENCY_INSTALL_ARGS, moduleIsCrossPlatform } from '../../packages/xpod-cli/src/module-catalog';
 import { RELEASE_TAR_MTIME } from './stamp-repository';
+import { retainLocalResolutions } from './local-resolutions';
 
 const repoRoot = path.resolve(import.meta.dir, '../..');
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -286,9 +287,11 @@ export async function toDependencyForm(input: string, output: string, directory:
     }
 
     const repoManifest = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+    const local = retainLocalResolutions(repoRoot, root, repoManifest.resolutions ?? {});
+    Object.assign(embedded, local.embedded);
     const project = {
       name: manifest.name, version: manifest.version, private: true, dependencies,
-      resolutions: { ...repoManifest.resolutions, ...workspaceResolutions },
+      resolutions: { ...local.resolutions, ...workspaceResolutions },
     } as Record<string, unknown>;
     const lockOf = (description: Record<string, unknown>, patches: Map<string, Buffer>) => {
       const directory = mkdtempSync(path.join(tmpdir(), 'xpod-dependency-form-lock-'));

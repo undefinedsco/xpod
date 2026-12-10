@@ -35,7 +35,7 @@ export const cloudReferencePgCssRunner: CssRuntimeRunner = {
     generatedConfig['@graph'] = [
       ...(generatedConfig['@graph'] ?? []),
       overrideComponent(facts, { options_nativeSparqlEnabled: false }),
-      overrideComponent(sparql, { '@type': 'RdfQuerySparqlEngine' }),
+      overrideComponent(sparql, { '@type': 'EmbeddedRdfSparqlEngine' }),
     ];
     await writeFile(options.configPath, JSON.stringify(generatedConfig));
     return communitySolidServerCssRunner.start(options);

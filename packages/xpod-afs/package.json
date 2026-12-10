@@ -221,6 +221,12 @@
       "import": "./dist/workcopy/WorkspacePrompt.mjs",
       "require": "./dist/workcopy/WorkspacePrompt.cjs",
       "default": "./dist/workcopy/WorkspacePrompt.cjs"
+    },
+    "./sqlite/standalone": {
+      "types": "./dist/types/sqlite/standalone.d.ts",
+      "import": "./dist/sqlite/standalone.mjs",
+      "require": "./dist/sqlite/standalone.cjs",
+      "default": "./dist/sqlite/standalone.cjs"
     }
   },
   "dependencies": {

@@ -36,7 +36,7 @@ test('normal API bundle stage and archive callbacks require strict receipts, sta
     put('node_modules/'+unresolved+'/README.md','## License\nSee https://example.org/LICENSE');
     put('src/runtime/package-root.ts',"export function findPackageRoot(dir:string){return dir;}export const PACKAGE_ROOT=findPackageRoot(__dirname);");
     put('src/api/main.ts',"import '../runtime/package-root';import './runs/PiAgentRuntimeDriver';import {acquireModuleLibrary} from '../runtime/capability-library';console.log(acquireModuleLibrary);");
-    put('src/runtime/capability-library.ts', "export {acquireModuleLibrary} from '@undefineds.co/xpod-cli/client';");
+    put('src/runtime/capability-library.ts', "export {acquireModuleLibrary} from '@undefineds.co/xpod-cli/host';");
     put('packages/xpod-cli/src/module-library.ts', `
       import { createRequire } from 'node:module';
       export async function acquireModuleLibrary(id, store) {

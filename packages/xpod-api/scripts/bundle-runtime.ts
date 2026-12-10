@@ -86,7 +86,7 @@ export function capabilityLibraryBundlePlugin(repoRoot: string, record: (receipt
         const [declaration] = syntax.statements;
         if (syntax.statements.length !== 1 || !ts.isExportDeclaration(declaration) ||
           !declaration.moduleSpecifier || !ts.isStringLiteral(declaration.moduleSpecifier) ||
-          declaration.moduleSpecifier.text !== '@undefineds.co/xpod-cli/client' ||
+          declaration.moduleSpecifier.text !== '@undefineds.co/xpod-cli/host' ||
           !declaration.exportClause || !ts.isNamedExports(declaration.exportClause)) {
           throw new Error('API capability-library export contract changed');
         }

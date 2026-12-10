@@ -232,8 +232,8 @@ test('workflow blocks every lane on the same-run successful producer and binds t
   const diagnostics = workflow.jobs.normal_afs.steps.find(row => row.name === 'Retain original producer diagnostics even when supply fails');
   assert.equal(diagnostics.if, 'always()'); assert.equal(diagnostics['continue-on-error'], undefined); assert.equal(diagnostics.with.path, '${{ runner.temp }}/legacy-root-normal-afs/'); const fullOriginals = workflow.jobs.normal_afs.steps.find(row => row.name === 'Retain full normal CLI sourcekit originals even when supply fails'); assert.equal(fullOriginals.if, 'always()'); assert.equal(fullOriginals.with.path, '.test-data/afs-js-archive-ci-producer/'); assert.match(fullOriginals.with.name, /^legacy-root-normal-cli-originals-/); assert.notEqual(diagnostics.with.name, upload.with.name);
   assert.equal(workflow.jobs.lanes.if, undefined);
-  const acquisitionDiagnostics = workflow.jobs.lanes.steps.find(row => row.name === 'Retain exact Bun acquisition diagnostics');
-  assert.equal(acquisitionDiagnostics.if, "${{ always() && matrix.runtime == 'bun' }}");
+  const acquisitionDiagnostics = workflow.jobs.lanes.steps.find(row => row.name === 'Retain acquisition diagnostics');
+  assert.equal(acquisitionDiagnostics.if, 'always()');
   assert.equal(acquisitionDiagnostics.with.path, '${{ runner.temp }}/legacy-root-afs-input/');
   assert.notEqual(acquisitionDiagnostics.with.name, upload.with.name);
   const produce = workflow.jobs.normal_afs.steps.find(row => row.run?.includes('legacy-root-afs-supply.ts produce'));
@@ -257,9 +257,9 @@ test('workflow blocks every lane on the same-run successful producer and binds t
   assert.doesNotMatch(JSON.stringify(workflow.jobs.normal_afs.outputs), /github\.run_attempt/);
   assert.equal(workflow.jobs.normal_afs.outputs['index-sha256'], '${{ steps.produce.outputs.index-sha256 }}');
   const download = workflow.jobs.lanes.steps.find(row => row.uses === 'actions/download-artifact@v4');
-  assert.equal(download.if, "matrix.runtime == 'bun'"); assert.equal(download.with['artifact-ids'], '${{ needs.normal_afs.outputs.artifact-id }}');
+  assert.equal(download.if, undefined); assert.equal(download.with['artifact-ids'], '${{ needs.normal_afs.outputs.artifact-id }}');
   const acquire = workflow.jobs.lanes.steps.find(row => row.run?.includes('legacy-root-afs-supply.ts acquire'));
-  assert.equal(acquire.if, "matrix.runtime == 'bun'"); assert.equal(acquire.env.SUPPLY_INDEX_SHA256, '${{ needs.normal_afs.outputs.index-sha256 }}');
+  assert.equal(acquire.if, undefined); assert.equal(acquire.env.SUPPLY_INDEX_SHA256, '${{ needs.normal_afs.outputs.index-sha256 }}');
   assert.ok(acquire.run.includes(download.with.path));
 });
 

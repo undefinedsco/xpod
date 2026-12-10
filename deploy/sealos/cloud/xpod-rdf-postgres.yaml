@@ -64,7 +64,7 @@
                 "value": "/var/lib/postgresql/data/pgdata"
               }
             ],
-            "image": "ccr.ccs.tencentyun.com/undefineds/xpod-rdf-postgres@sha256:ba4a58e3533d0bb1ceae0db9ac6f9a946ebb7f0c774c286e7a57b81052737bd5",
+            "image": "ccr.ccs.tencentyun.com/undefineds/xpod-rdf-postgres@sha256:08c6d0bd08e97541d7f8459288d01716685b67e490105ffdba024805c103c2f4",
             "imagePullPolicy": "IfNotPresent",
             "livenessProbe": {
               "exec": {

@@ -58,6 +58,11 @@
     "./output": {
       "types": "./dist/client-types/lib/output.d.ts",
       "import": "./dist/output.mjs"
+    },
+    "./host": {
+      "types": "./dist/client-types/host.d.ts",
+      "import": "./dist/host.mjs",
+      "require": "./dist/host.cjs"
     }
   },
   "peerDependencies": {
@@ -78,6 +83,9 @@
       ],
       "output": [
         "dist/client-types/lib/output.d.ts"
+      ],
+      "host": [
+        "dist/client-types/host.d.ts"
       ]
     }
   },

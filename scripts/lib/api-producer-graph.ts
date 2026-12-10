@@ -5,6 +5,9 @@ import ts from 'typescript';
 const require=createRequire(import.meta.url);
 const {readApiWorkspaceDeclarations,installFilterArguments,deriveApiInstallSelection,resolveLock:resolveLockShared}=require('./api-install-selection.cjs') as {readApiWorkspaceDeclarations(input:{read(name:string):Buffer;trackedPaths:readonly string[]}):{root:Manifest;lock:any;workspaces:Map<string,{path:string;manifest:Manifest}>;api:{path:string;manifest:Manifest};ui:{path:string;manifest:Manifest}};installFilterArguments(workspaces:Map<string,{path:string;manifest:Manifest}>,selected:Iterable<string>,mode:string,rootName:string):string[];deriveApiInstallSelection(input:ApiGraphInput):{install:readonly string[];[key:string]:unknown};resolveLock(packages:Record<string,any>,owner:string,name:string):string|undefined};
 const {satisfies}=require('semver') as typeof import('semver');
+const {inspectTarballBuffer}=require('../workspace-package-payload.cjs') as {
+ inspectTarballBuffer(bytes:Buffer):{manifest:{name:string}};
+};
 const {resolveCatalogManifest}=require('../prepare-package-manifest.cjs') as {resolveCatalogManifest(manifest:any,root:any):any};
 const hash=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const fail=(message:string):never=>{throw Error('API producer graph: '+message);};
@@ -131,7 +134,15 @@ export function deriveApiProducerGraph(input:ApiGraphInput){
     const key=resolveLock(lock.packages,owner,name);edges.push({from:owner,name,range,kind,optional,...(key?{lockKey:key}:{})});
     if(!key){if(!optional)return fail('required lock edge absent: '+owner+' -> '+name);pending.add('optional-lock-edge-absence-requires-installed-observation:'+owner+' -> '+name);continue;}
     const identity=lock.packages[key]?.[0];const at=typeof identity==='string'?identity.lastIndexOf('@'):-1;
-    if(at>0&&!identity.includes('@workspace:')&&!range.startsWith('npm:')&&!/^(?:git|https?|file|link|github):/u.test(range)&&!satisfies(identity.slice(at+1),lock.overrides?.[name]??range,{includePrerelease:true})){if(kind==='peerDependencies')pending.add('installed-peer-range-and-resolution-unverified:'+owner+' -> '+name);else return fail('lock range differs: '+owner+' -> '+name);}
+    const rootResolution=root.overrides?.[name]??root.resolutions?.[name];
+    const lockResolution=lock.overrides?.[name];
+    if (rootResolution?.startsWith('file:') || lockResolution?.startsWith('file:')) {
+      if (typeof rootResolution!=='string' || rootResolution!==lockResolution || !/^file:\.\/vendor\/[a-z0-9][a-z0-9._-]*\.tgz$/iu.test(rootResolution)
+        || identity!==name+'@'+rootResolution.slice(5)) return fail('local resolution differs: '+name);
+      const archive=read(rootResolution.slice(7));
+      const sri='sha512-'+createHash('sha512').update(archive).digest('base64');
+      if (lock.packages[key].at(-1)!==sri || inspectTarballBuffer(archive).manifest.name!==name) return fail('local resolution archive differs: '+name);
+    } else if(at>0&&!identity.includes('@workspace:')&&!range.startsWith('npm:')&&!/^(?:git|https?|file|link|github):/u.test(range)&&!satisfies(identity.slice(at+1),lock.overrides?.[name]??range,{includePrerelease:true})){if(kind==='peerDependencies')pending.add('installed-peer-range-and-resolution-unverified:'+owner+' -> '+name);else return fail('lock range differs: '+owner+' -> '+name);}
     if(workspace&&identity===name+'@workspace:'+workspace.path){workspaceEdges.get(owner)?.add(name);visitWorkspace(name);}else visitLock(key);
    }
   }

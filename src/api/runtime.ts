@@ -1,3 +1,4 @@
+import '../runtime/configure-drizzle-solid';
 import { ensureSupportedBun } from '../runtime/compat/ensureSupportedBun';
 import { asValue, type AwilixContainer } from 'awilix';
 import { setGlobalLoggerFactory, getLoggerFor } from 'global-logger-factory';
