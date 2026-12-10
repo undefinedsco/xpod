@@ -288,7 +288,7 @@
     },
     "packages/xpod-afs": {
       "name": "@undefineds.co/xpod-afs",
-      "version": "0.1.0-preview.1",
+      "version": "0.1.0-preview.2",
       "dependencies": {
         "@undefineds.co/models": "0.2.65",
         "@undefineds.co/xpod-client": "workspace:*",
@@ -306,7 +306,7 @@
     },
     "packages/xpod-api": {
       "name": "@undefineds.co/xpod-api",
-      "version": "0.0.0-preview.1",
+      "version": "0.0.0-preview.2",
       "dependencies": {
         "@ai-sdk/provider-utils": "catalog:api-producer",
         "@earendil-works/pi-ai": "1.7.0",
@@ -407,7 +407,7 @@
     },
     "packages/xpod-css": {
       "name": "@undefineds.co/xpod-css",
-      "version": "0.1.0-preview.2",
+      "version": "0.1.0-preview.3",
     },
     "ui": {
       "name": "ui",
