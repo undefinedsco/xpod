@@ -19,6 +19,7 @@ import { ExternalAgentSessionStore } from './ExternalAgentSessionStore';
 import { hasBoundAcpContext, nativeAcpDeviceStorageRoot, nativeAcpScopeStorageDirectory, type LocalAcpInstallation } from './InstalledAcpDevices';
 import { LocalStorageLock, LocalStorageLockBusyError } from './PiDurableStorageLock';
 import { runExecutionScopeKey, type RunProjectionScope } from './RunProjectionOutbox';
+import { buildSuperAgentControlEnv } from './SuperAgentControlContext';
 
 type Supervisor = Pick<AgentProcessSupervisor, 'launch'>;
 
@@ -389,8 +390,13 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
           const previous = store.read(attemptId);
           if (previous.status !== 'stale') return undefined;
 
+          const basePolicy = processPolicy(descriptor, readOnlyPaths, workdir, nativeHome, executor.nativeEnvironment);
+          const controlEnv = buildSuperAgentControlEnv(binding.superAgentControl, basePolicy.env.PATH);
+          const policy = Object.keys(controlEnv).length > 0
+            ? { ...basePolicy, env: { ...basePolicy.env, ...controlEnv } }
+            : basePolicy;
           return {
-            policy: processPolicy(descriptor, readOnlyPaths, workdir, nativeHome, executor.nativeEnvironment),
+            policy,
             nativeSession: { store, attempt: { attemptId, expectedPredecessor: previous.currentAttemptId } },
             permissionBridge: binding.permissionBridge,
           };
