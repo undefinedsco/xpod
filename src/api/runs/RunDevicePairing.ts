@@ -1,3 +1,4 @@
+import type { RunDevicePairing } from '../../identity/drizzle/RunDevicePairingRepository';
 import type { RunProjectionScope } from './RunProjectionOutbox';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 import type { ManagedRunPodBinding } from './ManagedRunPodBindings';
@@ -9,6 +10,20 @@ export function registeredRunDeviceOrigin(value: string): string | undefined {
   const url = new URL(value);
   return url.protocol === 'https:' && url.pathname === '/' && !url.username && !url.password &&
     !url.search && !url.hash ? url.origin : undefined;
+}
+
+export function confirmedRunDeviceOrigin(
+  scope: RunProjectionScope,
+  ownedDeviceIds: readonly string[],
+  registered: { nodeId: string; publicUrl: string } | undefined,
+  pairings: readonly RunDevicePairing[],
+): string | undefined {
+  if (!ownedDeviceIds.includes(scope.deviceId) || registered?.nodeId !== scope.deviceId) return undefined;
+  const origin = registeredRunDeviceOrigin(registered.publicUrl);
+  if (!origin) return undefined;
+  const matches = pairings.filter(pair => pair.webId === scope.webId && pair.podIri === scope.podIri &&
+    pair.deviceId === scope.deviceId);
+  return matches.length === 1 && matches[0].confirmed && matches[0].origin === origin ? origin : undefined;
 }
 
 /** The already configured managed node checks its own installation before confirming an owner request. */

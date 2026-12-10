@@ -14,6 +14,7 @@ import { RunProjectionOutbox, type RunProjectionScope } from './RunProjectionOut
 import type { RunApprovalSource } from './RunApprovalDelivery';
 import { resolveDataResource, type RunRecordData } from './store';
 import type { ScheduledLocalRunReceipt } from './ScheduledLocalRun';
+import { formatAcpSuperAgentPrompt, type SuperAgentControlBinding } from './SuperAgentControlContext';
 
 interface LocalAcpRunDeviceOptions {
   storageDir: string;
@@ -27,6 +28,16 @@ interface LocalAcpRunDeviceOptions {
   syncNextProjection(outbox: RunProjectionOutbox, dispatch: LocalRunDispatchStore, signal: AbortSignal): Promise<boolean>;
   resolveCancellation?(run: LocalRunDispatchReceipt, signal: AbortSignal): Promise<boolean>;
   resolveApprovals?(run: Pick<LocalRunDispatchReceipt, 'runId' | 'attemptId'>, signal: AbortSignal): Promise<RunApprovalSource | undefined>;
+  /** Resolve an optional scoped SuperAgent control binding for `acp:agy` / ACP SuperAgent runs. */
+  resolveSuperAgentControl?(input: {
+    runId: string;
+    taskId?: string;
+    threadId: string;
+    workspace: string;
+    scope: RunProjectionScope;
+    context: StoreContext;
+    signal: AbortSignal;
+  }): Promise<SuperAgentControlBinding | undefined>;
 }
 
 interface ActiveAcpRun {
@@ -301,14 +312,32 @@ export class LocalAcpRunDevice {
               this.kick();
             },
           });
+          const superAgentControl = this.options.resolveSuperAgentControl
+            ? await this.options.resolveSuperAgentControl({
+                runId: accepted.runId,
+                taskId: accepted.seed.task,
+                threadId: accepted.seed.thread,
+                workspace: accepted.seed.workspace,
+                scope: this.options.scope,
+                context,
+                signal: active.controller.signal,
+              })
+            : undefined;
+          const prompt = formatAcpSuperAgentPrompt(
+            accepted.body,
+            superAgentControl,
+            Boolean(accepted.seed.continueFrom),
+          );
           let completed = false;
           let failed = false;
           let failureReason: AgentRuntimeFailureReason | undefined;
           for await (const event of this.options.registry.start({
-            runId: accepted.runId, threadId: accepted.seed.thread, prompt: accepted.body, conversation: [],
-            config: { workspace: accepted.seed.workspace, runner }, context, signal: active.controller.signal,
+            runId: accepted.runId, threadId: accepted.seed.thread, taskId: accepted.seed.task, prompt, conversation: [],
+            config: { workspace: accepted.seed.workspace, runner, ...(superAgentControl ? { agentRole: 'superagent' } : {}) },
+            context, signal: active.controller.signal,
             localExecution: { scope: this.options.scope, requestId, attemptId,
               confirmTurnCompleted: () => { completed = true; },
+              ...(superAgentControl ? { superAgentControl } : {}),
               ...(accepted.seed.continueFrom && { requiresExistingSession: true }), ...(permissionBridge && { permissionBridge }) },
           })) {
             if (event.type === 'error') {

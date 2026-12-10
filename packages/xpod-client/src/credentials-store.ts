@@ -13,6 +13,8 @@ export interface StoredConfig {
   url: string;
   webId: string;
   authType: AuthType;
+  /** Verified Pod storage root discovered from WebID pim:storage or account metadata. */
+  podUrl?: string;
 }
 
 export interface ClientCredentialsSecrets {
@@ -94,11 +96,13 @@ export function loadCredentials(): StoredCredentials | null {
   }
 
   const secrets = rawSecrets as Record<string, unknown>;
+  const podUrl = typeof data.podUrl === 'string' && data.podUrl.trim() ? data.podUrl.trim() : undefined;
   if (typeof secrets.clientId === 'string' && typeof secrets.clientSecret === 'string') {
     return {
       url: data.url,
       webId: data.webId,
       authType,
+      ...(podUrl ? { podUrl } : {}),
       secrets: {
         clientId: secrets.clientId,
         clientSecret: secrets.clientSecret,
@@ -115,6 +119,7 @@ export function loadCredentials(): StoredCredentials | null {
       url: data.url,
       webId: data.webId,
       authType,
+      ...(podUrl ? { podUrl } : {}),
       secrets: {
         oidcRefreshToken: secrets.oidcRefreshToken,
         oidcAccessToken: secrets.oidcAccessToken,

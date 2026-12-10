@@ -13,6 +13,7 @@ import type { LocalPiRunDevice, LocalPiRunDeviceOptions } from './LocalPiRunDevi
 import { LocalRunDispatchStore } from './LocalRunDispatchStore';
 import { PiDurableHarnessHost, type PiDurableHarnessHostOptions } from './PiDurableHarnessHost';
 import { PI_DURABLE_DEVICE_INTERFACE_VERSION } from './PiDurableDeviceInterface';
+import { createLocalPiWorkerMessageTools } from './LocalPiWorkerMessageTools';
 import { createLocalPiApprovalTool } from './PiDurableToolRecovery';
 import {
   createLocalWorkspaceListTool,
@@ -128,6 +129,10 @@ export async function openPiDurableDevice(options: DurableDeviceOptions): Promis
         createLocalPiApprovalTool({ binding: {
           listCandidates: id => dispatch?.approvalCandidates(id) ?? [],
         } }),
+        ...createLocalPiWorkerMessageTools({
+          listCandidates: id => (dispatch?.approvalCandidates(id) ?? []).filter(candidate =>
+            Boolean(dispatch?.findProjection(candidate.runId, scope)?.seed.task)),
+        }, () => dispatch),
         createLocalWorkspaceReadTool({ scope, binding: workspaceBinding, authorize }),
         createLocalWorkspaceListTool({ scope, binding: workspaceBinding, authorize }),
         // Complete and targeted changes share the same approved conditional

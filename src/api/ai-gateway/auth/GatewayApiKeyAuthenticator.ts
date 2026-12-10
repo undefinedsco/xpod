@@ -2,6 +2,7 @@ import type { IncomingMessage } from 'node:http';
 import { createHash } from 'node:crypto';
 import type { Authenticator, AuthResult } from '../../auth/Authenticator';
 import type { SolidAuthContext } from '../../auth/AuthContext';
+import { SUPERVISOR_CONTROL_RELATIVE_PATH, SUPERVISOR_REVIEWER_RELATIVE_PATH } from '../../runs/SuperAgentControl';
 import type { GatewayDeployment, InvocationTokenClaims, InvocationTokenCodec } from './InvocationTokenCodec';
 import { requireCanonicalOrigin } from './InvocationTokenCodec';
 
@@ -167,9 +168,11 @@ function hasRequiredScopes(scopes: string[], requiredScopes: string[]): boolean 
 
 type TaskInvocationScope = 'models:read' | 'inference:write' | 'sparql:read' | 'orchestrate:tasks';
 
+type AgentActorRole = NonNullable<InvocationTokenClaims['actor']>['agentRole'];
+
 interface TaskInvocationPermission {
   scope: TaskInvocationScope;
-  requireSuperAgent?: boolean;
+  actorRole?: AgentActorRole;
 }
 
 function isAllowedTaskInvocationRequest(claims: InvocationTokenClaims, request: IncomingMessage): boolean {
@@ -184,7 +187,7 @@ function isAllowedTaskInvocationRequest(claims: InvocationTokenClaims, request: 
   if (!required || !scopes.includes(required.scope)) {
     return false;
   }
-  if (required.requireSuperAgent && actor?.agentRole !== 'superagent') {
+  if (required.actorRole && actor?.agentRole !== required.actorRole) {
     return false;
   }
   return true;
@@ -224,6 +227,13 @@ function requiredTaskInvocationPermission(request: IncomingMessage): TaskInvocat
     return undefined;
   }
 
+  if (method === 'POST' && pathname.endsWith(`/${SUPERVISOR_CONTROL_RELATIVE_PATH}`)) {
+    return { scope: 'orchestrate:tasks', actorRole: 'superagent' };
+  }
+  if (method === 'POST' && pathname.endsWith(`/${SUPERVISOR_REVIEWER_RELATIVE_PATH}`)) {
+    // The exact target is checked against the controller's Pod grant in the handler.
+    return { scope: 'inference:write', actorRole: 'worker' };
+  }
   if (method === 'POST' && pathname.endsWith('/-/sparql')) {
     return { scope: 'sparql:read' };
   }
@@ -234,7 +244,7 @@ function requiredTaskInvocationPermission(request: IncomingMessage): TaskInvocat
     (method === 'PUT' || method === 'PATCH')
     && (TASK_CONTROL_POD_PATH_PATTERN.test(pathname) || REPORT_CONTROL_POD_PATH_PATTERN.test(pathname))
   ) {
-    return { scope: 'orchestrate:tasks', requireSuperAgent: true };
+    return { scope: 'orchestrate:tasks', actorRole: 'superagent' };
   }
   return undefined;
 }

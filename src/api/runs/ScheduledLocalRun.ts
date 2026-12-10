@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { TaskStatus } from '../tasks/schema';
+import { TaskStatus, TaskTriggerKind } from '../tasks/schema';
 import {
   buildTaskResourceId, resolveTaskResource, taskExecutionDevice, type TaskRecordData,
 } from '../tasks/store';
@@ -33,6 +33,28 @@ export interface ScheduledLocalRunReceipt extends LocalRunDispatchReceipt {
 export type EventLocalRunReference = Extract<ScheduledLocalRunReference, { schedule: 'event' }>;
 
 export type ManualLocalRunReference = Extract<ScheduledLocalRunReference, { schedule: 'manual' }>;
+
+/**
+ * A device-bound one-shot Worker or SuperAgent has one stable invocation, even across a retry.
+ */
+export function placedOnceWorkerInvocation(
+  task: Pick<TaskRecordData, 'triggerKind' | 'metadata' | 'createdAt'>,
+): { id: string; at: number } | undefined {
+  if (task.triggerKind !== TaskTriggerKind.ONCE || taskExecutionDevice(task) === undefined) return undefined;
+  if (task.metadata?.agentRole === 'worker' && typeof task.metadata?.parentTaskId === 'string') {
+    return { id: 'xpod-once-worker', at: task.createdAt };
+  }
+  if (task.metadata?.agentRole === 'superagent') {
+    return { id: 'xpod-once-superagent', at: task.createdAt };
+  }
+  throw new Error('Only a placed child Worker or SuperAgent can use one-shot device admission');
+}
+
+function matchesOnceWorkerInvocation(reference: ScheduledLocalRunReference, task: TaskRecordData): boolean {
+  const placed = placedOnceWorkerInvocation(task);
+  return !placed || (reference.schedule === 'manual' &&
+    reference.invocationId === placed.id && reference.scheduledFor === placed.at);
+}
 
 const MANUAL_LOCAL_RUN_REFERENCE_FIELDS = [
   'kind', 'schedule', 'taskId', 'targetDeviceId', 'invocationId', 'scheduledFor',
@@ -145,7 +167,7 @@ export async function acceptScheduledLocalRun(input: {
       (task.status === TaskStatus.ACTIVE || task.status === TaskStatus.BLOCKED)
     : task.status === TaskStatus.ACTIVE && task.triggerKind === reference.schedule &&
       (reference.schedule === 'event' ? task.eventName === reference.eventName : task.nextRunAt === reference.scheduledFor);
-  if (task.id !== reference.taskId || !matchesOccurrence || reference.scheduledFor > Math.floor(Date.now() / 1000)) {
+  if (task.id !== reference.taskId || !matchesOccurrence || !matchesOnceWorkerInvocation(reference, task) || reference.scheduledFor > Math.floor(Date.now() / 1000)) {
     throw new Error('Scheduled Run is not the current due occurrence');
   }
   if (input.requireOccurrenceClaim && (reference.schedule === 'cron' || reference.schedule === 'interval')) {
@@ -197,7 +219,7 @@ export function projectPendingManualLocalRun(
 ): PendingLocalRunDispatch {
   const identity = scheduledLocalRunIdentity(reference);
   if (task.id !== reference.taskId || scope.deviceId !== reference.targetDeviceId ||
-      taskExecutionDevice(task) !== reference.targetDeviceId) {
+      taskExecutionDevice(task) !== reference.targetDeviceId || !matchesOnceWorkerInvocation(reference, task)) {
     throw new Error('Manual Run does not match the Task execution device');
   }
   if (task.authBinding?.status !== 'active' || task.authBinding.webId !== scope.webId) {

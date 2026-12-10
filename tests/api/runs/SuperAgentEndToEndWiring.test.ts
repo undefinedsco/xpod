@@ -254,6 +254,9 @@ function createInMemorySolidPod(seedDocuments: {
     }
 
     if (method === 'PUT') {
+      if (getHeader(init?.headers, 'if-none-match') === '*' && serializeDocument(url).trim()) {
+        return new Response('Precondition Failed', { status: 412 });
+      }
       const ifMatch = getHeader(init?.headers, 'if-match');
       if (ifMatch) {
         const currentEtag = strongEtag(serializeDocument(url));
@@ -1040,6 +1043,139 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
     expect(chatKitService).toBeDefined();
   });
 
+  it('fences competing controller handoffs and preserves admission after a stale Task save', async () => {
+    const pod = createInMemorySolidPod();
+    let rendezvous: { condition: string; writeCount: number; release: () => void; ready: Promise<void> } | undefined;
+    const pauseFirstWrite = (condition: 'if-none-match' | 'if-match') => {
+      let release!: () => void;
+      const ready = new Promise<void>(resolve => { release = resolve; });
+      rendezvous = { condition, writeCount: 0, release, ready };
+    };
+    let rejectedWrites = 0;
+    const podFetch: typeof fetch = async (resource, init) => {
+      const headers = new Headers(init?.headers);
+      const gate = rendezvous;
+      if (gate && init?.method === 'PUT' && headers.has(gate.condition) &&
+          String(resource).endsWith('/deliveries.ttl') && gate.writeCount < 2) {
+        gate.writeCount += 1;
+        if (gate.writeCount === 2) gate.release();
+        await gate.ready;
+      }
+      const response = await pod.podFetch(resource, init);
+      if (response.status === 412) rejectedWrites += 1;
+      return response;
+    };
+    const makeStore = () => new PodChatKitStore({
+      podAccess: { getPodFetch: async () => podFetch },
+      podBaseUrlResolver: async () => POD_URL,
+    });
+    const leftStore = makeStore();
+    const rightStore = makeStore();
+    const leftContext = await leftStore.createTrustedContext({ webId: WEB_ID, podUrl: POD_URL, fetch: podFetch });
+    const rightContext = await rightStore.createTrustedContext({ webId: WEB_ID, podUrl: POD_URL, fetch: podFetch });
+    const left = new SuperAgentHost({ store: leftStore, taskService: { createTask: vi.fn() } });
+    const right = new SuperAgentHost({ store: rightStore, taskService: { createTask: vi.fn() } });
+    const taskId = 'index.ttl#task_superagent_control';
+    const createdAt = 1796490000;
+    await leftStore.saveTask({
+      id: taskId, thread: '', title: 'Portable coordinator', status: 'active',
+      prompt: 'Coordinate workers', workspace: POD_URL, runner: 'pi:pi',
+      triggerKind: TaskTriggerKind.ONCE, createdAt, updatedAt: createdAt,
+    }, leftContext);
+    const thread = {
+      id: 'task/task_superagent_control/index.ttl#thread_control', parent: taskId, status: { type: 'active' } as const,
+      created_at: createdAt, updated_at: createdAt,
+    };
+    await leftStore.saveThread(thread, leftContext);
+    const scope = { taskId, threadId: thread.id };
+    const staleTask = await leftStore.loadTask(taskId, leftContext);
+    pauseFirstWrite('if-none-match');
+    const claims = await Promise.all([
+      left.applyControllerOperation({ ...scope, operation: { type: 'claim', instanceId: 'a' } }, leftContext),
+      right.applyControllerOperation({ ...scope, operation: { type: 'claim', instanceId: 'other' } }, rightContext),
+    ]);
+    expect(rejectedWrites).toBe(1);
+    expect(claims.map(claim => claim.status).sort()).toEqual(['current', 'refused']);
+    const a = claims.find(claim => claim.status === 'current')?.current;
+    if (!a) throw new Error('Missing initial controller');
+    expect(a.generation).toBe(1);
+
+    const admit = { type: 'admit', from: a, actionId: 'question', action: 'message', digest: '1'.repeat(64) } as const;
+    expect(await left.applyControllerOperation({ ...scope, operation: admit }, leftContext))
+      .toMatchObject({ status: 'admitted', accepted: a });
+
+    const childId = 'index.ttl#task_mail_worker';
+    const childThread = 'task/task_mail_worker/index.ttl#worker_thread';
+    const childRun = 'task/task_mail_worker/2026/12/06/runs.ttl#run_worker';
+    const workerScope = { webId: WEB_ID, podIri: POD_URL, deviceId: 'mini-worker' };
+    await leftStore.saveTask({
+      id: childId, thread: childThread, status: 'active', prompt: 'Write the implementation',
+      workspace: POD_URL, runner: 'pi:pi', triggerKind: TaskTriggerKind.ONCE,
+      metadata: { agentRole: 'worker', parentTaskId: taskId, parentThreadId: thread.id },
+      createdAt, updatedAt: createdAt,
+    }, leftContext);
+    await leftStore.initializeAcceptedRun({
+      requireProjection: () => ({
+        receipt: { runId: childRun, requestId: 'worker-request', attemptId: 'attempt-worker', targetDeviceId: workerScope.deviceId },
+        seed: {
+          createdAt, thread: new URL(`.data/${childThread}`, POD_URL).href,
+          workspace: POD_URL, runner: 'pi:pi', task: new URL(`.data/task/${childId}`, POD_URL).href,
+        },
+      }),
+      confirmProjectionInitialized: () => {},
+    }, childRun, workerScope, leftContext);
+    await leftStore.projectRunStatus({
+      runId: childRun, version: 1, status: 'running', startedAt: createdAt, updatedAt: createdAt,
+    }, { ...workerScope, attemptId: 'attempt-worker' }, leftContext);
+    const question = {
+      parentTaskId: taskId, parentThreadId: thread.id, from: a,
+      runId: childRun, messageId: 'original_question', text: 'Where are the results?',
+    };
+    const delivery = await left.admitWorkerMessage(question, leftContext);
+    expect(delivery).toMatchObject({
+      operation: 'send', targetDeviceId: workerScope.deviceId, attemptId: 'attempt-worker', runId: childRun,
+    });
+
+    pauseFirstWrite('if-match');
+    const moves = await Promise.all([
+      left.applyControllerOperation({ ...scope, operation: { type: 'handoff', from: a, to: 'b', operationId: 'to_b' } }, leftContext),
+      right.applyControllerOperation({ ...scope, operation: { type: 'handoff', from: a, to: 'c', operationId: 'to_c' } }, rightContext),
+    ]);
+    expect(rejectedWrites).toBe(2);
+    expect(moves.map(move => move.status).sort()).toEqual(['handed-off', 'refused']);
+    const winner = moves.find(move => move.status === 'handed-off');
+    if (!winner || winner.status !== 'handed-off') throw new Error('Missing committed handoff');
+    const current = winner.current;
+    expect(current.generation).toBe(2);
+    const proof = { type: 'verify', action: 'message', actionId: delivery.actionId, digest: delivery.digest } as const;
+    await expect(right.applyControllerOperation({ ...scope, operation: proof }, rightContext))
+      .resolves.toEqual({ status: 'verified', current, accepted: a });
+    await expect(right.applyControllerOperation({
+      ...scope, operation: { ...proof, digest: '0'.repeat(64) },
+    }, rightContext)).resolves.toEqual({ status: 'refused', current });
+    await expect(left.admitWorkerMessage({ ...question, messageId: 'stale_question' }, leftContext))
+      .rejects.toThrow('not admitted');
+    await expect(right.admitWorkerMessage({
+      ...question, from: current, messageId: 'after_handoff', text: 'Please continue',
+    }, rightContext)).resolves.toMatchObject({
+      operation: 'send', runId: childRun, attemptId: 'attempt-worker', targetDeviceId: workerScope.deviceId,
+    });
+
+    await leftStore.saveTask({ ...staleTask, notes: 'Saved by an older execution' }, leftContext);
+    expect(await right.applyControllerOperation({ ...scope, operation: { type: 'read' } }, rightContext))
+      .toEqual({ status: 'current', current });
+    expect(await left.applyControllerOperation({ ...scope, operation: { ...admit, actionId: 'new' } }, leftContext))
+      .toEqual({ status: 'refused', current });
+    expect(await left.applyControllerOperation({ ...scope, operation: admit }, leftContext))
+      .toEqual({ status: 'duplicate', current, accepted: a });
+    expect(await left.applyControllerOperation({
+      ...scope, operation: { ...admit, digest: '2'.repeat(64) },
+    }, leftContext)).toEqual({ status: 'refused', current });
+    expect(await right.applyControllerOperation({
+      ...scope, operation: { ...admit, from: current, actionId: 'next_question' },
+    }, rightContext)).toEqual({ status: 'admitted', current, accepted: current });
+  });
+
   it('hydrates Pod agent profiles in ChatKitService for superagent threads and quietly falls back when .meta is absent', async () => {
     const store = new InMemoryStore<StoreContext>();
     const workspaceRef = pathToFileURL(process.cwd()).href;
@@ -1255,6 +1391,17 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
       runId: foreignRunId,
       storeContext: baseContext,
     })).rejects.toThrow(/does not belong to task/i);
+
+    // A lookup for a vanished Run must not attach the caller to a newer attempt.
+    await expect(host.getTaskRunResult({
+      taskId: 'index.ttl#task_fc_child_1',
+      runId: 'task/task_fc_child_1/2026/12/03/runs.ttl#run_missing',
+      storeContext: baseContext,
+    })).rejects.toThrow(/run not found/i);
+    await expect(host.getTaskRunResult({
+      taskId: 'index.ttl#task_fc_child_1',
+      storeContext: baseContext,
+    })).resolves.toMatchObject({ latestRun: { runId: foreignRunId } });
   });
 
   it('locks canonical superagent to agentRole="superagent" and permissionMode="plan" (without write/edit/bash) despite malicious .meta and client downgrade attempts', async () => {
@@ -1418,5 +1565,101 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
     } finally {
       await gateway.close();
     }
+  });
+
+  it('routes reverse-wake review tasks by logical Agent ID and current controller generation/route instead of hardcoding pi:pi (D5-b)', async () => {
+    const createTask = vi.fn(async (input: {
+      runner: string;
+      executionDeviceId?: string;
+      agentId?: string;
+      metadata?: Record<string, unknown>;
+    }) => ({
+      task: {
+        id: 'index.ttl#task_wake_review',
+        thread: 'task/task_wake_review/index.ttl#thread_wake_review',
+        workspace: POD_URL,
+        runner: input.runner,
+        status: 'active',
+        createdAt: 1_700_000_000,
+        updatedAt: 1_700_000_000,
+      },
+      run: {
+        id: 'task/task_wake_review/2026/12/06/runs.ttl#run_wake_review',
+        status: 'queued',
+      },
+    }));
+
+    const store = {
+      loadTask: vi.fn(async (id: string) => ({
+        id,
+        thread: 'task/parent/index.ttl#thread_parent',
+        workspace: POD_URL,
+        runner: 'pi:pi',
+        status: 'active',
+        createdAt: 1_700_000_000,
+        updatedAt: 1_700_000_000,
+        authBinding: {
+          id: TASK_CREDENTIAL_REF,
+          kind: TaskAuthBindingKind.SOLID_CLIENT_CREDENTIALS,
+          webId: WEB_ID,
+          clientId: 'client-wake',
+          status: TaskAuthBindingStatus.ACTIVE,
+          createdAt: 1_700_000_000,
+        },
+        metadata: id === 'index.ttl#task_worker'
+          ? { agentRole: 'worker', agentId: 'worker-1', parentTaskId: 'index.ttl#task_parent' }
+          : { agentRole: 'superagent', agentId: 'superagent' },
+      })),
+      loadRun: vi.fn(async (id: string) => ({
+        id,
+        task: 'index.ttl#task_worker',
+        thread: 'task/worker/index.ttl#thread_worker',
+        workspace: POD_URL,
+        runner: 'pi:pi',
+        status: RunStatus.COMPLETED,
+        createdAt: 1_700_000_000,
+        updatedAt: 1_700_000_010,
+        metadata: { agentRole: 'worker', agentId: 'worker-1' },
+      })),
+      listEvidence: vi.fn(async () => []),
+      saveEvidence: vi.fn(async () => ({ id: 'evidence/2026/12/06/evidence.ttl#ev_1' })),
+      applySuperAgentControl: vi.fn(async () => ({
+        status: 'current' as const,
+        current: { instanceId: 'controller-b', generation: 2 },
+        route: { runner: 'acp:claude', executionDeviceId: 'device-b' },
+      })),
+    } as unknown as ConstructorParameters<typeof SuperAgentHost<StoreContext>>[0]['store'];
+
+    const host = new SuperAgentHost<StoreContext>({
+      store,
+      taskService: { createTask: createTask as unknown as NonNullable<ConstructorParameters<typeof SuperAgentHost<StoreContext>>[0]['taskService']>['createTask'] },
+    });
+
+    const outcome = await host.handleRunFinished({
+      runId: 'task/worker/2026/12/06/runs.ttl#run_worker_1',
+      taskId: 'index.ttl#task_worker',
+      parentTaskId: 'index.ttl#task_parent',
+      threadId: 'task/worker/index.ttl#thread_worker',
+      status: 'completed',
+      agentId: 'worker-1',
+      notifyAgentId: 'superagent',
+      workspace: POD_URL,
+      finishedAt: 1_700_000_010,
+    }, { userId: WEB_ID, podUrl: POD_URL, auth: { type: 'solid', webId: WEB_ID } });
+
+    expect(outcome.woken).toBe(true);
+    expect(createTask).toHaveBeenCalledTimes(1);
+    expect(createTask.mock.calls[0][0].executionDeviceId).toBeUndefined();
+    expect(createTask.mock.calls[0][0]).toMatchObject({
+      runner: 'acp:claude',
+      agentId: 'superagent',
+      metadata: {
+        reverseWake: {
+          controllerGeneration: 2,
+          controllerInstanceId: 'controller-b',
+          targetExecutionDeviceId: 'device-b',
+        },
+      },
+    });
   });
 });

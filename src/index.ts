@@ -346,3 +346,5 @@ export * from './storage/locking/PodLifecycleRedisLocker';
 
 export { CloudProfileCreator } from './provision/CloudProfileCreator';
 export { CloudProfilePreparationHandler } from './identity/CloudProfilePreparationHandler';
+export { ConfigurableEmailSender } from './identity/ConfigurableEmailSender';
+export { CheckedForgotPasswordHandler } from './identity/CheckedForgotPasswordHandler';

@@ -91,6 +91,41 @@ export function createInstalledLocalPiExecution(
       // The receiver authorizes first use only for a validated new Run.
       // A follow-up must find the existing enrollment using offline admission.
       resolveDevice: async (scope, firstUse) => (await devices.resolve(scope, firstUse, firstUse))?.device,
+      async receiveWorkerMessage(input, scope, capabilityDigest) {
+        if (scope.deviceId !== deviceId) return undefined;
+        const opened = await devices.openEnrolled(scope);
+        if (!opened) return undefined;
+        const run = await pod.loadCommittedRun(input.runId, opened.context);
+        if (run.id !== input.runId || !run.task || run.deliveryState !== 'accepted' ||
+            run.executionDeviceId !== deviceId || !run.executionAttemptId) {
+          return undefined;
+        }
+        const admission = await pod.applySuperAgentControl({
+          taskId: input.parentTaskId,
+          threadId: input.parentThreadId,
+          operation: {
+            type: 'verify', action: 'message', actionId: input.actionId, digest: input.digest,
+            ...(capabilityDigest ? { capabilityDigest, messageAccess: input.operation } : {}),
+          },
+        }, opened.context);
+        if (admission.status !== 'verified') return undefined;
+        const device = opened.opened.device;
+        // Earlier installed Pi modules may still run their own Tasks, but
+        // cannot acknowledge a message through this new protocol.
+        if (typeof device.acceptWorkerMessage !== 'function' || typeof device.readWorkerMessageReceipt !== 'function') {
+          return undefined;
+        }
+        const receipt = await (input.operation === 'send'
+          ? device.acceptWorkerMessage(input, scope)
+          : device.readWorkerMessageReceipt(input, scope));
+        if (receipt.status !== 'missing') {
+          await pod.applySuperAgentControl({
+            taskId: input.parentTaskId, threadId: input.parentThreadId,
+            operation: { type: 'record-message-status', actionId: input.actionId, digest: input.digest, status: receipt.status },
+          }, opened.context);
+        }
+        return receipt;
+      },
       findScheduledReceipt: (requestId, scope) => devices.findReceipt(scope, requestId),
       // A Pi continuation discovered through its Pod link must prove the original
       // device still owns the exact settled predecessor before any private input

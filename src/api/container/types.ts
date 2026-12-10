@@ -414,6 +414,7 @@ export interface ApiContainerCradle {
   rdfSearchReconciliationRepository: RdfSearchReconciliationRepository;
   agentProfileResolver: PodAgentProfileResolver<StoreContext>;
   superAgentHost: SuperAgentHost<StoreContext>;
+  managedDeviceSuperAgentHost?: SuperAgentHost<StoreContext>;
   runExecutionBackend: InlineRunExecutionBackend;
   taskAuthBindingService: TaskAuthBindingService<StoreContext>;
   managedDeviceTaskStore?: PodChatKitStore;

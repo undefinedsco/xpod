@@ -32,8 +32,10 @@ it('reopens a native conversation and obtains fresh Gateway credentials for its 
   const sessions: (string | null)[] = [];
   const proofs: (string | null)[] = [];
   let apiKey = 'fixture-first-lease';
-  const resolveInvocation = vi.fn(async (_signal: AbortSignal, sessionId?: string) => ({
-    baseUrl: canonicalBaseUrl, apiKey, ...(sessionId ? { localExecutionProof: 'fixture-proof' } : {}),
+  const resolveInvocation = vi.fn(async (_signal: AbortSignal, _sessionId?: string) => ({
+    baseUrl: canonicalBaseUrl,
+    apiKey,
+    ...(apiKey === 'fixture-first-lease' ? { localExecutionProof: 'fixture-proof' } : {}),
   }));
   const transport: typeof fetch = async (input, init) => {
     const request = new Request(input, init);
@@ -69,7 +71,7 @@ it('reopens a native conversation and obtains fresh Gateway credentials for its 
     expect(sessions[0]).toMatch(/^[A-Za-z0-9_-]{43}$/u);
     expect(sessions[1]).toBe(sessions[0]);
     expect(resolveInvocation.mock.calls.map(call => call[1])).toEqual(sessions);
-    expect(proofs).toEqual(['fixture-proof', 'fixture-proof']);
+    expect(proofs).toEqual(['fixture-proof', null]);
     expect(received).toEqual([
       { key: 'Bearer fixture-first-lease', pod: podIri, body: expect.objectContaining({ model: modelId, stream: true }) },
       { key: 'Bearer fixture-next-lease', pod: podIri, body: expect.objectContaining({

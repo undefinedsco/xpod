@@ -140,7 +140,7 @@
         "@id": "urn:solid-server:default:EmailSender"
       },
       "overrideParameters": {
-        "@type": "BaseEmailSender",
+        "@type": "ConfigurableEmailSender",
         "senderName": "Undefineds Support Team <support@undefineds.co>",
         "emailConfig_host": {
           "@id": "urn:solid-server:default:variable:emailConfigHost",
@@ -157,6 +157,35 @@
         "emailConfig_auth_pass": {
           "@id": "urn:solid-server:default:variable:emailConfigAuthPass",
           "@type": "Variable"
+        }
+      }
+    },
+    {
+      "comment": "Fail password recovery with 503 before account lookup when SMTP is unconfigured or broken.",
+      "@type": "Override",
+      "overrideInstance": {
+        "@id": "urn:solid-server:default:ForgotPasswordHandler"
+      },
+      "overrideParameters": {
+        "@type": "CheckedForgotPasswordHandler",
+        "passwordStore": {
+          "@id": "urn:solid-server:default:PasswordStore"
+        },
+        "forgotPasswordStore": {
+          "@id": "urn:solid-server:default:ForgotPasswordStore"
+        },
+        "templateEngine": {
+          "@type": "StaticTemplateEngine",
+          "templateEngine": {
+            "@id": "urn:solid-server:default:TemplateEngine"
+          },
+          "template": "@css:templates/identity/password/reset-email.html.ejs"
+        },
+        "emailSender": {
+          "@id": "urn:solid-server:default:EmailSender"
+        },
+        "resetRoute": {
+          "@id": "urn:solid-server:default:ResetPasswordRoute"
         }
       }
     },

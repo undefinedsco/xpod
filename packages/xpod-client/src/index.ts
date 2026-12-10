@@ -7,3 +7,5 @@ export * from './resource.js';
 export * from './solid-auth.js';
 export * from './errors.js';
 export * from './sdk.js';
+export * from './agent-gateway.js';
+export * from './superagent-control-contract.js';

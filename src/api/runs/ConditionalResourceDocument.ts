@@ -16,7 +16,7 @@ export async function updateConditionalResource<T>(input: {
   columns: Record<string, ResourceColumn>;
   allowCreate?: boolean;
   explicitColumnsOnly?: boolean;
-  resourceName?: 'Run' | 'Credential' | 'Thread' | 'Task';
+  resourceName?: 'Run' | 'Credential' | 'Thread' | 'Task' | 'Delivery' | 'Evidence';
   serialize(values: Record<string, unknown>): string;
   update(
     quads: Quad[],

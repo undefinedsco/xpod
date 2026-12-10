@@ -1,3 +1,4 @@
+import { placedOnceWorkerInvocation } from '../runs/ScheduledLocalRun';
 import { withTaskResumeStage } from './TaskResumeDiagnostics';
 import { updateRunApprovalSession } from '../runs/RunApproval';
 import { cancelRun } from '../runs/RunCancellation';
@@ -17,6 +18,7 @@ import type {
   RunFinishedCallback,
 } from '../runs/RunExecutionBackend';
 import type { AgentRole } from '../runs/AgentRuntimeTypes';
+import { canDeviceExecuteAgentRole, type DeviceRole } from '../runs/DeviceRolePolicy';
 import type { PodAgentProfileResolver } from '../runs/AgentProfileResolver';
 import {
   advanceCausalChain,
@@ -71,6 +73,7 @@ export interface TaskServiceOptions<TContext = StoreContext> {
   bindExecutionDevice?(input: Pick<TaskRecordData, 'id' | 'workspace' | 'runner' | 'authBinding'> & { deviceId: string },
     context: TContext): Promise<boolean>;
   verifyTaskExecutionBinding?: TaskServiceOptions<TContext>['bindExecutionDevice'];
+  resolveDeviceRole?(deviceId: string, context: TContext): Promise<DeviceRole | undefined>;
   contextRetriever?: RunContextRetriever<TContext>;
   aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   requireAiConnectionsInvocationKeyIssuer?: boolean;
@@ -153,9 +156,19 @@ export class TaskService<TContext = StoreContext> {
       createdAt: now,
     });
     const deviceId = input.executionDeviceId;
-    if (deviceId !== undefined && (triggerKind === TaskTriggerKind.ONCE ||
-        !await this.options.bindExecutionDevice?.({ id: taskId, workspace: input.workspace, runner, authBinding, deviceId }, context))) {
-      throw new Error('所选设备未授权执行此任务或访问此工作区');
+    const validRunner = Boolean(parseRunnerReference(runner));
+    const placedWorker = triggerKind === TaskTriggerKind.ONCE && agentRole === 'worker' && Boolean(parentTaskId) && validRunner;
+    const placedSuperAgent = triggerKind === TaskTriggerKind.ONCE && agentRole === 'superagent' && validRunner;
+    const placedOnce = placedWorker || placedSuperAgent;
+    if (deviceId !== undefined) {
+      const deviceRole = await this.options.resolveDeviceRole?.(deviceId, context);
+      if (
+        !canDeviceExecuteAgentRole(deviceRole, agentRole)
+        || (triggerKind === TaskTriggerKind.ONCE && !placedOnce)
+        || !await this.options.bindExecutionDevice?.({ id: taskId, workspace: input.workspace, runner, authBinding, deviceId }, context)
+      ) {
+        throw new Error('所选设备未授权执行此任务或访问此工作区');
+      }
     }
     const thread = await this.createTaskThread({
       taskId,
@@ -200,6 +213,7 @@ export class TaskService<TContext = StoreContext> {
     await this.store.saveTask(task, context);
 
     if (triggerKind === TaskTriggerKind.ONCE) {
+      if (deviceId !== undefined) return this.materializer.materializeManual(task, context);
       const materialized = await this.materializer.materialize({
         task,
         context,
@@ -319,7 +333,8 @@ export class TaskService<TContext = StoreContext> {
 
   public async runNow(id: string, context: TContext, invocation?: ManualTaskRunInvocation): Promise<MaterializedTaskRun> {
     const task = await this.store.loadTask(id, context);
-    if (!task.authBinding || ![TaskStatus.ACTIVE, TaskStatus.BLOCKED].includes(task.status as 'active' | 'blocked')) throw new Error('Only scheduled AI tasks can run');
+    if (!task.authBinding || (task.status !== TaskStatus.ACTIVE && task.status !== TaskStatus.BLOCKED &&
+        !placedOnceWorkerInvocation(task))) throw new Error('Only scheduled AI tasks can run');
     return this.materializer.materializeManual(task, context, invocation);
   }
 

@@ -17,6 +17,7 @@ import { TaskStatus, TaskTriggerKind } from '../tasks/schema';
 import type { CreateTaskInput, CreateTaskResult } from '../tasks/TaskService';
 import type { TaskRecordData, TaskStore } from '../tasks/store';
 import type { AgentRole } from './AgentRuntimeTypes';
+import { resolveSwarmWorkerToolPolicy } from './SwarmTierPolicy';
 import {
   CausalChainError,
   readCausalChain,
@@ -24,6 +25,14 @@ import {
   type CausalChain,
 } from './CausalChain';
 import { cancelRun } from './RunCancellation';
+import type { LocalWorkerMessageRequest } from './LocalWorkerMessageTransport';
+import type {
+  SupervisorControlInput,
+  SupervisorControllerRoute,
+  SupervisorControlResult,
+  SupervisorFence,
+  SupervisorWorkerMessageInput,
+} from './SuperAgentControl';
 import type { CustomToolsResolver, RunFinishedEventData } from './RunExecutionBackend';
 import { prepareReverseWakeFromRunFinished, type ReverseWakeRequest } from './RunFinishedEvent';
 import { RunStatus, XpodRunStepType as RunStepType } from './schema';
@@ -56,7 +65,11 @@ import {
   type TaskRunResultSnapshot,
 } from './SuperAgentTools';
 
-export type SuperAgentHostStore<TContext = StoreContext> = ChatKitStore<TContext> & RunStore<TContext> & TaskStore<TContext>;
+export type SuperAgentHostStore<TContext = StoreContext> = ChatKitStore<TContext> & RunStore<TContext> & TaskStore<TContext> & {
+  applySuperAgentControl?(input: SupervisorControlInput, context: TContext): Promise<SupervisorControlResult>;
+  admitSuperAgentWorkerMessage?(input: SupervisorWorkerMessageInput, context: TContext):
+    Promise<Extract<LocalWorkerMessageRequest, { operation: 'send' }>>;
+};
 
 export interface SuperAgentTaskServicePort<TContext = StoreContext> {
   createTask(input: CreateTaskInput, context: TContext): Promise<CreateTaskResult>;
@@ -92,6 +105,20 @@ export interface SuperAgentHostOptions<TContext extends StoreContext = StoreCont
   dispatchInBackground?: boolean;
   /** Default execution mode for reverse-woken SuperAgent review tasks. Defaults to `true`. */
   wakeInBackground?: boolean;
+  /** Optional default runner when dispatching a Worker without an explicit runner or parent runner. */
+  defaultWorkerRunner?: string;
+  /** Optional default runner when waking a controller without a control route or parent runner. */
+  defaultWakeRunner?: string;
+  /** Optional resolver for controller wake routing (logical Agent ID + current generation/route). */
+  resolveWakeTarget?: (
+    request: ReverseWakeRequest,
+    context: TContext,
+  ) => Promise<{
+    runner?: string;
+    executionDeviceId?: string;
+    controllerGeneration?: number;
+    controllerInstanceId?: string;
+  } | undefined>;
   /** Optional cancellation implementation override (defaults to `cancelRun`). */
   cancelRun?: typeof cancelRun;
   /** Optional durable execution cancellation notifier (e.g. Inngest `emitRunCancel`). */
@@ -144,7 +171,36 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     });
   }
 
+  public async readControllerFence(scope: Omit<SupervisorControlInput, 'operation'>, context: TContext) {
+    const result = await this.store.applySuperAgentControl?.({ ...scope, operation: { type: 'read' } }, context);
+    return result?.current;
+  }
+
+  public async readControllerState(
+    scope: Omit<SupervisorControlInput, 'operation'>,
+    context: TContext,
+  ): Promise<{ current?: SupervisorFence; route?: SupervisorControllerRoute } | undefined> {
+    const result = await this.store.applySuperAgentControl?.({ ...scope, operation: { type: 'read' } }, context);
+    if (!result || (result.status !== 'current' && result.status !== 'refused')) return undefined;
+    return { current: result.current, route: result.route };
+  }
+
+  /** The caller must bind instance IDs to the authenticated orchestration session. */
+  public applyControllerOperation(input: SupervisorControlInput, context: TContext): Promise<SupervisorControlResult> {
+    if (!this.store.applySuperAgentControl) throw new Error('SuperAgent control requires conditional Pod storage');
+    return this.store.applySuperAgentControl(input, context);
+  }
+
+  public admitWorkerMessage(input: SupervisorWorkerMessageInput, context: TContext):
+    Promise<Extract<LocalWorkerMessageRequest, { operation: 'send' }>> {
+    if (!this.store.admitSuperAgentWorkerMessage) throw new Error('Worker messaging requires conditional Pod storage');
+    return this.store.admitSuperAgentWorkerMessage(input, context);
+  }
+
   public async dispatchWorkerTask(input: DispatchWorkerTaskHostInput): Promise<DispatchWorkerTaskResult> {
+    if (input.executionDeviceId !== undefined && input.waitForCompletion) {
+      throw new Error('A placed Worker must be dispatched in the background');
+    }
     const causalChain = validateCausalChainIntegrity(input.causalChain);
     if (causalChain.hopCount > causalChain.maxHops) {
       throw new CausalChainError(
@@ -160,6 +216,9 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
 
     const baseContext = this.requireStoreContext(input.storeContext as TContext | undefined, 'dispatchWorkerTask');
     const parentTask = await this.tryLoadParentTask(input.parentTaskId, input.parentRunId, baseContext);
+    if (input.executionDeviceId !== undefined && (!parentTask || !this.isTaskWithinOwnerScope(parentTask, baseContext))) {
+      throw new SuperAgentOrchestrationError('TASK_NOT_FOUND', 'Placed Worker requires an authorized parent Task');
+    }
     const parentRun = !parentTask && input.parentRunId
       ? await this.tryLoadRun(input.parentRunId, baseContext)
       : undefined;
@@ -298,12 +357,20 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
 
     const parentBudget = readBudgetLimits(parentTask?.metadata?.budget);
     const inheritedBudget = clampInheritedBudget(parentBudget, input.budget);
+    const swarmPolicy = input.swarmRole
+      ? resolveSwarmWorkerToolPolicy({ swarmRole: input.swarmRole, disallowedTools: input.disallowedTools })
+      : undefined;
     const disallowedTools = Array.from(new Set([
-      ...(input.disallowedTools ?? []),
+      ...(swarmPolicy ? swarmPolicy.disallowedTools : (input.disallowedTools ?? [])),
       ...SUPERAGENT_ORCHESTRATION_TOOL_NAMES,
     ]));
 
-    const prompt = this.buildWorkerPrompt(input.instruction, input.contextRefs, ownedPaths);
+    const instruction = input.executionDeviceId === undefined ? input.instruction : [
+      input.instruction,
+      'At work boundaries, call read_worker_messages to check for questions for this Run.',
+      'Use reply_worker_message with the received message ID, then continue your original task.',
+    ].join('\n');
+    const prompt = this.buildWorkerPrompt(instruction, input.contextRefs, ownedPaths);
     const background = input.waitForCompletion !== undefined
       ? !input.waitForCompletion
       : this.dispatchInBackground;
@@ -316,7 +383,8 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       title: input.title?.trim() || `Worker task (${input.targetAgentId})`,
       prompt,
       workspace: input.workspace,
-      runner: input.runner?.trim() || 'pi:pi',
+      runner: input.runner?.trim() || parentTask?.runner?.trim() || this.options.defaultWorkerRunner?.trim() || 'pi:pi',
+      ...(input.executionDeviceId !== undefined ? { executionDeviceId: input.executionDeviceId } : {}),
       triggerKind: TaskTriggerKind.ONCE,
       authBinding,
       agentId: input.targetAgentId,
@@ -337,6 +405,8 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
         ...(input.allowedTools?.length ? { allowedTools: input.allowedTools } : {}),
         disallowedTools,
         ...(input.model?.trim() ? { model: input.model.trim() } : {}),
+        ...(input.modelTier?.trim() ? { modelTier: input.modelTier.trim() } : {}),
+        ...(input.swarmRole ? { swarmRole: input.swarmRole } : {}),
         ...(inheritedBudget ? { budget: inheritedBudget } : {}),
       },
     }, executionContext);
@@ -781,12 +851,36 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       : '';
     const reviewPrompt = `${request.reviewPrompt}${evidenceSuffix}`;
 
+    const customWakeTarget = await this.options.resolveWakeTarget?.(request, executionContext);
+    let controlState: { current?: SupervisorFence; route?: SupervisorControllerRoute } | undefined;
+    if (parentTask?.id && parentTask.thread && this.store.applySuperAgentControl) {
+      try {
+        controlState = await this.readControllerState(
+          { taskId: parentTask.id, threadId: parentTask.thread },
+          executionContext,
+        );
+      } catch {
+        // Unmanaged parent tasks may not have a SuperAgentControl record.
+      }
+    }
+    const wakeRunner = customWakeTarget?.runner?.trim()
+      || controlState?.route?.runner?.trim()
+      || parentTask?.runner?.trim()
+      || sourceRun?.runner?.trim()
+      || this.options.defaultWakeRunner?.trim()
+      || 'pi:pi';
+    const wakeExecutionDeviceId = customWakeTarget?.executionDeviceId?.trim()
+      || controlState?.route?.executionDeviceId?.trim()
+      || undefined;
+    const controllerGeneration = customWakeTarget?.controllerGeneration ?? controlState?.current?.generation;
+    const controllerInstanceId = customWakeTarget?.controllerInstanceId ?? controlState?.current?.instanceId;
+
     const taskService = this.getTaskServiceFn();
     const created = await taskService.createTask({
       title: `Review ${request.sourceAgentId} (${request.sourceStatus})`,
       prompt: reviewPrompt,
       workspace: request.workspace,
-      runner: 'pi:pi',
+      runner: wakeRunner,
       triggerKind: TaskTriggerKind.ONCE,
       authBinding,
       agentId: request.targetAgentId,
@@ -803,6 +897,9 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
           sourceAgentId: request.sourceAgentId,
           sourceStatus: request.sourceStatus,
           evidenceIds,
+          ...(controllerGeneration !== undefined ? { controllerGeneration } : {}),
+          ...(controllerInstanceId ? { controllerInstanceId } : {}),
+          ...(wakeExecutionDeviceId ? { targetExecutionDeviceId: wakeExecutionDeviceId } : {}),
         },
         ...(inheritedBudget ? { budget: inheritedBudget } : {}),
       },
@@ -1062,13 +1159,11 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     context: TContext,
   ): Promise<RunRecordData | undefined> {
     if (runId) {
-      const direct = await this.tryLoadRun(runId, context);
-      if (direct) {
-        if (direct.task && direct.task !== task.id) {
-          throw new Error(`Run ${runId} does not belong to task ${task.id}`);
-        }
-        return direct;
+      const direct = await this.store.loadRun(runId, context);
+      if (direct.task !== task.id) {
+        throw new Error(`Run ${runId} does not belong to task ${task.id}`);
       }
+      return direct;
     }
     const runs = await this.store.listRuns({ task: task.id, limit: 1 }, context);
     return runs[0];

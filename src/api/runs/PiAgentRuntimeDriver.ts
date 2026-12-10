@@ -29,6 +29,7 @@ import type {
   RunExecutionInput,
 } from './RunExecutionBackend';
 import { SUPERAGENT_ORCHESTRATION_TOOL_NAMES } from './SuperAgentTools';
+import { buildSuperAgentCliInstructions } from './SuperAgentControlContext';
 import { XPOD_VERSION } from '../../runtime/version';
 
 type PiSdk = typeof import('@earendil-works/pi-coding-agent');
@@ -1470,14 +1471,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       parts.push(config.agentConfig.skillsContent.trim());
     }
     if (this.resolveAgentRole(config) === 'superagent' && this.options.sandboxedReadOnlyBash === true) {
-      parts.push([
-        'Xpod SuperAgent CLI Tools (all operations target standard Solid Pod URLs using $XPOD_POD_URL and $XPOD_INVOCATION_TOKEN):',
-        '- Discover Pod schema & custom RDF tables: `xpod rdf sparql --schema [--scope <dir/>]`',
-        '- Run read-only SPARQL queries: `xpod rdf sparql --scope <dir/> \'<SELECT/ASK query>\'`',
-        '- Dispatch a worker task: `xpod task dispatch --instruction \'...\' --target-agent <id> [--title \'...\'] [--owned-path <path>] [--depends-on <taskId>] [--supersedes <taskId>]`',
-        '- Cancel a task run: `xpod task cancel <taskId> --reason \'...\' [--superseded-by <taskId>]`',
-        '- Submit a structured review report: `xpod report submit --task <taskId> --verdict <approved|rejected|change_requested> --summary \'...\' [--run <runId>] [--evidence <iri>] [--finding \'...\'] [--next-action <action>]`',
-      ].join('\n'));
+      parts.push(buildSuperAgentCliInstructions());
     }
     return parts.length > 0 ? parts : undefined;
   }

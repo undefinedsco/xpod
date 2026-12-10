@@ -4,10 +4,17 @@ import type { InstalledAcpDevices } from '../runs/InstalledAcpDevices';
 import { acpHistoryToolStatuses } from '../runs/AcpSessionHistoryReplay';
 import type { ApiServer } from '../ApiServer';
 import type { SolidAuthContext } from '../auth/AuthContext';
-import { resolveOwnerPodBaseUrl, type PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
+import { normalizeVerifiedPodRoot, resolveOwnerPodBaseUrl, type PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
+import { requireCanonicalWebId } from '../ai-gateway/auth/InvocationTokenCodec';
+import {
+  WORKER_MESSAGE_CAPABILITY_HEADER, WORKER_MESSAGE_OWNER_HEADER, workerMessageCapabilityDigest,
+} from '../runs/WorkerMessageCapability';
 import { readBoundedJsonBody } from '../http/readBoundedJsonBody';
 import type { LocalPiRunDevice } from '../runs/LocalPiRunDevice';
 import { parseRunnerReference, type AcpRunnerType } from '../runs/AgentRuntimeTypes';
+import { parseLocalWorkerMessageRequest } from '../runs/LocalWorkerMessageAdmission';
+import { LOCAL_WORKER_MESSAGE_PATH, type LocalWorkerMessageRequest } from '../runs/LocalWorkerMessageTransport';
+import type { LocalWorkerMessageReceipt } from '../runs/PiDurableHarnessHost';
 import { LOCAL_RUN_CONTINUATION_CHECK_PATH, LOCAL_RUN_DELIVERY_PATH } from '../runs/LocalRunDelivery';
 import { isDispatchInExecutionPod, parsePendingLocalRun, validateLocalRunDispatch, type LocalRunDispatch, type LocalRunDispatchReceipt,
   type PendingLocalRunDispatch } from '../runs/LocalRunDispatchStore';
@@ -22,6 +29,8 @@ export interface LocalRunDeliveryHandlerOptions {
   resolveNativeAcpPod?: PodBaseUrlResolver;
   /** Resolve an active local writer for this verified owner and Pod. */
   resolveDevice(scope: RunProjectionScope, firstUse: boolean): Promise<Pick<LocalPiRunDevice, 'accept'> | undefined>;
+  receiveWorkerMessage?(message: LocalWorkerMessageRequest, scope: RunProjectionScope, capabilityDigest?: string):
+    Promise<LocalWorkerMessageReceipt | undefined>;
   /** Native ACP must resolve to its own enrolled local writer. */
   resolveAcpDevice?(scope: RunProjectionScope, executor: AcpRunnerType): Promise<{
     accept(request: LocalRunDispatch, authority: RunProjectionScope): LocalRunDispatchReceipt | Promise<LocalRunDispatchReceipt>;
@@ -46,6 +55,53 @@ class ExecutionDeviceUnavailable extends Error {}
 const toolKinds = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other']);
 
 export function registerLocalRunDeliveryRoute(server: ApiServer, options: LocalRunDeliveryHandlerOptions): void {
+  const receiveWorkerMessage = options.receiveWorkerMessage;
+  if (receiveWorkerMessage) server.post(LOCAL_WORKER_MESSAGE_PATH, async (request, response) => {
+    const auth = request.auth;
+    const owner = auth?.type === 'solid' && !auth.viaGatewayApiKey && !auth.internalInvocation &&
+      auth.requestedPodUrl ? auth : undefined;
+    const capabilityDigest = auth === undefined
+      ? workerMessageCapabilityDigest(request.headers[WORKER_MESSAGE_CAPABILITY_HEADER]) : undefined;
+    const capabilityOwner = request.headers[WORKER_MESSAGE_OWNER_HEADER];
+    const capabilityPod = request.headers['x-xpod-pod-url'];
+    if (!owner && (!capabilityDigest || typeof capabilityOwner !== 'string' || capabilityOwner.length > 2048 ||
+        typeof capabilityPod !== 'string' || capabilityPod.length > 2048)) {
+      send(response, 403, { error: 'Select the Pod with a Solid session or authorized Worker message capability' });
+      return;
+    }
+    const body = await readBoundedJsonBody(request, { limitBytes: 48 * 1024 });
+    if (!body.ok) {
+      send(response, body.status, { error: body.error });
+      return;
+    }
+    let input: LocalWorkerMessageRequest;
+    try {
+      input = parseLocalWorkerMessageRequest(body.value);
+    } catch {
+      send(response, 400, { error: 'Invalid Worker message' });
+      return;
+    }
+    try {
+      const { runId, targetDeviceId, attemptId, messageId } = input;
+      // Without a Solid session these are identifiers only. The device checks
+      // its existing enrollment and the exact admitted capability in the Pod.
+      const webId = owner ? owner.webId : requireCanonicalWebId(capabilityOwner as string);
+      const podIri = owner ? await resolveOwnerPodBaseUrl(webId, options.podBaseUrlResolver, owner)
+        : normalizeVerifiedPodRoot(capabilityPod as string);
+      const scope = { webId, podIri, deviceId: targetDeviceId };
+      const receipt = owner ? await receiveWorkerMessage(input, scope)
+        : await receiveWorkerMessage(input, scope, capabilityDigest);
+      if (!receipt) {
+        send(response, 404, { error: 'Worker message unavailable' });
+        return;
+      }
+      send(response, 200, { runId, targetDeviceId, attemptId, messageId, receipt });
+    } catch (error) {
+      if (!sendPodAccessFailure(response, error)) {
+        send(response, 404, { error: 'Worker message unavailable' });
+      }
+    }
+  }, { optionalAuth: true });
   const admissions = new Map<string, Promise<ScheduledLocalRunReceipt>>();
   const readHistory = options.readAcpHistory;
   if (readHistory) server.get('/v1/runs/:runId/native-history', async (request, response, params) => {

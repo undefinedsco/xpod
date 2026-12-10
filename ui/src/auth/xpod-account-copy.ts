@@ -221,6 +221,7 @@ export const xpodFirstPodErrors = {
 
 export function safeXpodRecoveryMessage(status?: number): string {
   if (status === 429) return '请求过多，请稍后再试。';
+  if (status === 503) return '邮件服务暂不可用，请稍后再试或联系管理员。';
   return '无法发送重置链接，请重试。';
 }
 

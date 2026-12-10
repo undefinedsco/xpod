@@ -6,7 +6,7 @@ import { getLoggerFor } from 'global-logger-factory';
 import { persistRunApproval, updateRunApprovalSession } from '../runs/RunApproval';
 import { RunStateCenter } from '../runs/RunStateCenter';
 import type { ScheduledLocalRunTransport } from '../runs/LocalRunDelivery';
-import { scheduledLocalRunIdentity, type ScheduledLocalRunReference } from '../runs/ScheduledLocalRun';
+import { placedOnceWorkerInvocation, scheduledLocalRunIdentity, type ScheduledLocalRunReference } from '../runs/ScheduledLocalRun';
 import { nextCronOccurrence } from './cron';
 import { formatTaskInput } from './TaskInput';
 import type { ChatKitStore, StoreContext } from '../chatkit/store';
@@ -357,6 +357,25 @@ export class TaskMaterializer<TContext = StoreContext> {
   }
 
   public async materializeManual(task: TaskRecordData, context: TContext, invocation?: ManualTaskRunInvocation): Promise<MaterializedTaskRun> {
+    const placed = placedOnceWorkerInvocation(task);
+    if (placed) {
+      if (invocation && (invocation.id !== placed.id || invocation.at !== placed.at)) {
+        throw new Error('Placed Worker already has a fixed one-shot invocation');
+      }
+      invocation = placed;
+      if (task.status !== TaskStatus.ACTIVE && task.status !== TaskStatus.BLOCKED) {
+        const { runId } = scheduledLocalRunIdentity({
+          kind: 'scheduled-task', schedule: 'manual', taskId: task.id, targetDeviceId: taskExecutionDevice(task)!,
+          invocationId: placed.id, scheduledFor: placed.at,
+        });
+        const run = await this.store.loadCommittedRun?.(runId, context);
+        if (run?.deliveryState !== 'accepted' || run.executionDeviceId !== taskExecutionDevice(task) ||
+            !run.executionAttemptId || !isTerminalRunStatus(run.status)) {
+          throw new Error('Placed Worker has no terminal receipt for its fixed invocation');
+        }
+        return { task, run };
+      }
+    }
     const device = this.executeRuns ? await this.resolveScheduledDevice?.(task, context) : undefined;
     if (!device) {
       if (this.executeRuns && parseRunnerReference(task.runner)?.protocol === 'acp') {
@@ -369,6 +388,9 @@ export class TaskMaterializer<TContext = StoreContext> {
         throw new Error('An assigned task requires its registered execution device');
       }
       return this.materialize({ task, context, trigger: { kind: 'manual' }, background: true });
+    }
+    if (placed && device.deviceId !== taskExecutionDevice(task)) {
+      throw new Error('Placed Worker execution device does not match its assignment');
     }
     return this.materializeOnDevice(task, context, device.deliver, {
       kind: 'scheduled-task', schedule: 'manual', taskId: task.id, targetDeviceId: device.deviceId,
@@ -386,7 +408,9 @@ export class TaskMaterializer<TContext = StoreContext> {
         receipt.projection.createdAt !== scheduledFor) {
       throw new Error('Execution device returned a receipt for another scheduled Run');
     }
-    if (reference.schedule !== 'manual' || scheduledFor > (task.lastRunAt ?? -1)) {
+    // The device may have committed the terminal Worker Task before returning its receipt.
+    // A placed one-shot never writes the caller's stale Task snapshot back.
+    if (!placedOnceWorkerInvocation(task) && (reference.schedule !== 'manual' || scheduledFor > (task.lastRunAt ?? -1))) {
       await this.advanceSchedule(task, context, reference.schedule, scheduledFor);
     }
     const run: RunRecordData = {
