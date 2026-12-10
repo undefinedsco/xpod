@@ -5,7 +5,8 @@
  * A rebuild cannot reproduce a package that carries its producing run's identity (CSS),
  * and the four-platform registry installs already ran when the version was published.
  *
- * For each package (the CLI also promotes the exact client it depends on) the registry
+ * For each package (the CLI also promotes the exact client it depends on; a module also its
+ * same-version materials companion when one was published) the registry
  * provenance must name this repository, staging and module-release.yml and bind the
  * published digest. The module tag goes on the commit that built the module's package.
  *
@@ -23,7 +24,7 @@ const CLIENT = '@undefineds.co/xpod-client';
 type Fetch = (url: string) => Promise<Response>;
 const read = (fetchUrl: Fetch, url: string) => waitForRegistry(() => fetchUrl(url), response => response.json(), { waitMs: 60_000 });
 
-/** The packages one promotion moves: the module's own, plus the CLI's exact client. */
+/** The packages one promotion moves: the module's own and its materials companion, plus the CLI's exact client. */
 export async function promotionPackages(module: string, version: string, fetchUrl: Fetch = fetch): Promise<{ name: string; version: string }[]> {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(version)) throw new Error(`exact version required, got ${version}`);
   // The CLI is not a catalog module; every promotable module publishes one package.
@@ -38,6 +39,12 @@ export async function promotionPackages(module: string, version: string, fetchUr
     const client = manifest.dependencies?.[CLIENT];
     if (typeof client !== 'string' || !/^\d+\.\d+\.\d+/u.test(client)) throw new Error(`${name}@${version} does not pin an exact ${CLIENT}`);
     packages.push({ name: CLIENT, version: client });
+  } else {
+    // Build evidence that left the installed package is published beside it at the same version (P14).
+    const materials = `${name}-materials`;
+    const companion = await fetchUrl(`${REGISTRY}/${materials.replace('/', '%2f')}/${version}`);
+    if (companion.ok) packages.push({ name: materials, version });
+    else if (companion.status !== 404) throw new Error(`${materials}@${version}: registry answered ${companion.status}`);
   }
   return packages;
 }
