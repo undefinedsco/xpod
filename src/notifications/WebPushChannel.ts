@@ -309,11 +309,13 @@ export function encryptWebPushPayload(input: {
   return Buffer.concat([header, encrypted]);
 }
 
+export type WebPushFetchFn = (input: string | URL, init?: RequestInit) => Promise<Response>;
+
 export interface WebPushChannelOptions {
   vapidKeys: VapidKeyPair;
   subject: string;
   store?: WebPushSubscriptionStore;
-  fetchImpl?: typeof fetch;
+  fetchImpl?: WebPushFetchFn;
   allowInsecureEndpointsForTest?: boolean;
 }
 
@@ -322,14 +324,14 @@ export class WebPushChannel implements SystemNotificationChannel {
   public readonly vapidKeys: VapidKeyPair;
   public readonly store: WebPushSubscriptionStore;
   private readonly subject: string;
-  private readonly fetchImpl: typeof fetch;
+  private readonly fetchImpl: WebPushFetchFn;
   private readonly allowInsecureEndpointsForTest: boolean;
 
   public constructor(options: WebPushChannelOptions) {
     this.vapidKeys = options.vapidKeys;
     this.subject = options.subject;
     this.store = options.store ?? new MemoryWebPushSubscriptionStore();
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.allowInsecureEndpointsForTest = options.allowInsecureEndpointsForTest ?? false;
   }
 

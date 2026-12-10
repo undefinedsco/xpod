@@ -48,7 +48,7 @@ export class SystemNotificationDispatcher {
   private readonly logger = getLoggerFor(this);
   private readonly channels = new Map<string, SystemNotificationChannel>();
 
-  public constructor(initialChannels: readonly SystemNotificationChannel[] = []) {
+  public constructor(initialChannels: SystemNotificationChannel[] = []) {
     for (const channel of initialChannels) {
       this.register(channel);
     }

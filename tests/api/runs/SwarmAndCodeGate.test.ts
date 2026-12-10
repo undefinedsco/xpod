@@ -118,7 +118,7 @@ describe('DeterministicCodeGate', () => {
       id: 'evidence/2026/12/10/evidence.ttl#ev_gate_1',
       runId: 'task/t1/runs.ttl#run_1',
       taskId: 'index.ttl#t1',
-      createdAt: 1_700_000_000,
+      createdAt: new Date(1_700_000_000_000),
     });
     expect(evidence.source).toBe('deterministic_code_gate');
     expect(evidence.outcome).toBe('failed');

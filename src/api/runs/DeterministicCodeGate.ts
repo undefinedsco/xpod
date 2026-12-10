@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { EvidenceKind } from '../chatkit/schema';
-import type { EvidenceRecordData } from './store';
+import type { EvidenceRecordData } from '../chatkit/store';
 
 const execFileAsync = promisify(execFile);
 
@@ -235,7 +235,7 @@ export async function runDeterministicCodeGate(input: RunCodeGateInput): Promise
  */
 export function buildCodeGateEvidenceRecord(
   report: CodeGateReport,
-  refs: { id: string; runId: string; taskId?: string; createdAt?: number },
+  refs: { id: string; runId: string; taskId?: string; about?: string; createdAt?: Date },
 ): EvidenceRecordData {
   const details = report.checks.map((c) => ({
     id: c.id,
@@ -249,12 +249,18 @@ export function buildCodeGateEvidenceRecord(
   }));
   return {
     id: refs.id,
+    about: refs.about ?? refs.runId,
     run: refs.runId,
     ...(refs.taskId ? { task: refs.taskId } : {}),
-    evidenceKind: EvidenceKind.TEST_RUN,
+    evidenceKind: EvidenceKind.TEST,
     summary: `${report.summary}\n${JSON.stringify({ passed: report.passed, changedFiles: report.changedFiles, checks: details })}`,
     source: 'deterministic_code_gate',
     outcome: report.passed ? 'passed' : 'failed',
-    createdAt: refs.createdAt ?? Math.floor(Date.now() / 1_000),
+    metadata: {
+      passed: report.passed,
+      changedFiles: [...report.changedFiles],
+      checks: details,
+    },
+    createdAt: refs.createdAt ?? new Date(),
   };
 }

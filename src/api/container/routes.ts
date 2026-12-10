@@ -311,9 +311,13 @@ function registerSharedRoutes(
     canAccessNode: createPodOwnershipNodeAccessResolver(podLookupRepository),
   });
   registerNodeRoutes(server, { repository: nodeRepo });
+  const deviceAuthSolidBaseUrl = config.solidBaseUrl
+    ?? config.publicUrl
+    ?? process.env.CSS_BASE_URL
+    ?? `http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${config.port}`;
   registerCliDeviceAuthRoutes(server, {
     publicBaseUrl: config.publicUrl ?? config.solidBaseUrl,
-    solidBaseUrl: config.solidBaseUrl,
+    solidBaseUrl: deviceAuthSolidBaseUrl,
     redisUrl: config.redisUrl,
   });
   const aiGatewayService = container.resolve('aiGatewayService');
