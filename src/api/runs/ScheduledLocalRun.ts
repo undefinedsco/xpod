@@ -34,15 +34,20 @@ export type EventLocalRunReference = Extract<ScheduledLocalRunReference, { sched
 
 export type ManualLocalRunReference = Extract<ScheduledLocalRunReference, { schedule: 'manual' }>;
 
-/** A device-bound one-shot Worker has one stable invocation, even across a retry. */
+/**
+ * A device-bound one-shot Worker or SuperAgent has one stable invocation, even across a retry.
+ */
 export function placedOnceWorkerInvocation(
   task: Pick<TaskRecordData, 'triggerKind' | 'metadata' | 'createdAt'>,
 ): { id: string; at: number } | undefined {
   if (task.triggerKind !== TaskTriggerKind.ONCE || taskExecutionDevice(task) === undefined) return undefined;
-  if (task.metadata?.agentRole !== 'worker' || typeof task.metadata?.parentTaskId !== 'string') {
-    throw new Error('Only a placed child Worker can use one-shot device admission');
+  if (task.metadata?.agentRole === 'worker' && typeof task.metadata?.parentTaskId === 'string') {
+    return { id: 'xpod-once-worker', at: task.createdAt };
   }
-  return { id: 'xpod-once-worker', at: task.createdAt };
+  if (task.metadata?.agentRole === 'superagent') {
+    return { id: 'xpod-once-superagent', at: task.createdAt };
+  }
+  throw new Error('Only a placed child Worker or SuperAgent can use one-shot device admission');
 }
 
 function matchesOnceWorkerInvocation(reference: ScheduledLocalRunReference, task: TaskRecordData): boolean {

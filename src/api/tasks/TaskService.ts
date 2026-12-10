@@ -18,6 +18,7 @@ import type {
   RunFinishedCallback,
 } from '../runs/RunExecutionBackend';
 import type { AgentRole } from '../runs/AgentRuntimeTypes';
+import { canDeviceExecuteAgentRole, type DeviceRole } from '../runs/DeviceRolePolicy';
 import type { PodAgentProfileResolver } from '../runs/AgentProfileResolver';
 import {
   advanceCausalChain,
@@ -72,6 +73,7 @@ export interface TaskServiceOptions<TContext = StoreContext> {
   bindExecutionDevice?(input: Pick<TaskRecordData, 'id' | 'workspace' | 'runner' | 'authBinding'> & { deviceId: string },
     context: TContext): Promise<boolean>;
   verifyTaskExecutionBinding?: TaskServiceOptions<TContext>['bindExecutionDevice'];
+  resolveDeviceRole?(deviceId: string, context: TContext): Promise<DeviceRole | undefined>;
   contextRetriever?: RunContextRetriever<TContext>;
   aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   requireAiConnectionsInvocationKeyIssuer?: boolean;
@@ -154,10 +156,19 @@ export class TaskService<TContext = StoreContext> {
       createdAt: now,
     });
     const deviceId = input.executionDeviceId;
-    const placedWorker = triggerKind === TaskTriggerKind.ONCE && agentRole === 'worker' && Boolean(parentTaskId) && runner === 'pi:pi';
-    if (deviceId !== undefined && ((triggerKind === TaskTriggerKind.ONCE && !placedWorker) ||
-        !await this.options.bindExecutionDevice?.({ id: taskId, workspace: input.workspace, runner, authBinding, deviceId }, context))) {
-      throw new Error('所选设备未授权执行此任务或访问此工作区');
+    const validRunner = Boolean(parseRunnerReference(runner));
+    const placedWorker = triggerKind === TaskTriggerKind.ONCE && agentRole === 'worker' && Boolean(parentTaskId) && validRunner;
+    const placedSuperAgent = triggerKind === TaskTriggerKind.ONCE && agentRole === 'superagent' && validRunner;
+    const placedOnce = placedWorker || placedSuperAgent;
+    if (deviceId !== undefined) {
+      const deviceRole = await this.options.resolveDeviceRole?.(deviceId, context);
+      if (
+        !canDeviceExecuteAgentRole(deviceRole, agentRole)
+        || (triggerKind === TaskTriggerKind.ONCE && !placedOnce)
+        || !await this.options.bindExecutionDevice?.({ id: taskId, workspace: input.workspace, runner, authBinding, deviceId }, context)
+      ) {
+        throw new Error('所选设备未授权执行此任务或访问此工作区');
+      }
     }
     const thread = await this.createTaskThread({
       taskId,
