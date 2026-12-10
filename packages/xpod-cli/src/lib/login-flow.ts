@@ -11,6 +11,13 @@ import {
 } from '@undefineds.co/xpod-client';
 import { loginWithBrowserOidc, type BrowserLoginOptions } from './browser-login';
 import {
+  isHeadlessEnvironment,
+  loginWithDeviceCode,
+  type DeviceLoginOptions,
+  type DeviceLoginResult,
+  type DeviceLoginRole,
+} from './device-login';
+import {
   OFFICIAL_CN_LOGIN_URL,
   OFFICIAL_GLOBAL_LOGIN_URL,
   formatUnreachableServerMessage,
@@ -21,7 +28,7 @@ import {
 import { CliCommandError, writeJsonResult } from './output';
 import { promptChoice, promptConfirm, promptPassword, promptText } from './prompt';
 
-export type LoginMethod = 'browser' | 'password';
+export type LoginMethod = 'browser' | 'device' | 'password';
 
 export interface RunLoginFlowInput {
   explicitUrl?: string;
@@ -30,11 +37,14 @@ export interface RunLoginFlowInput {
   webId?: string;
   credentialName?: string;
   browser?: boolean;
+  device?: boolean;
+  deviceRole?: DeviceLoginRole;
   passwordLogin?: boolean;
   outputOnly?: boolean;
   json?: boolean;
   isInteractive?: boolean;
   env?: Record<string, string | undefined>;
+  platform?: NodeJS.Platform;
   timeZone?: string;
   writeLine?: (line: string) => void;
   writeError?: (line: string) => void;
@@ -48,6 +58,7 @@ export interface RunLoginFlowInput {
     authType: 'oidc_oauth';
     credentialsPath?: string;
   }>;
+  deviceLoginImpl?: (options: DeviceLoginOptions) => Promise<DeviceLoginResult>;
   discoverPodRootImpl?: typeof discoverPodRootFromWebId;
   passwordLoginImpl?: typeof login;
   getAccountControlsImpl?: typeof getAccountControls;
@@ -196,6 +207,7 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
   const promptTextImpl = input.promptTextImpl ?? promptText;
   const promptPasswordImpl = input.promptPasswordImpl ?? promptPassword;
   const browserLoginImpl = input.browserLoginImpl ?? loginWithBrowserOidc;
+  const deviceLoginImpl = input.deviceLoginImpl ?? loginWithDeviceCode;
   const passwordLoginImpl = input.passwordLoginImpl ?? login;
   const getAccountControlsImpl = input.getAccountControlsImpl ?? getAccountControls;
   const getAccountDataImpl = input.getAccountDataImpl ?? getAccountData;
@@ -205,12 +217,13 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
   const interactive = input.isInteractive ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
   const nonInteractiveOutput = input.json === true;
   const hasPasswordFlags = Boolean(
-    input.passwordLogin || input.email || input.password || input.webId || input.credentialName || input.outputOnly,
+    input.passwordLogin || input.email || input.password || input.webId || input.outputOnly,
   );
   const canPrompt = interactive && !nonInteractiveOutput;
 
-  if (input.browser && input.passwordLogin) {
-    throw new CliCommandError('invalid_options', 'Choose either --browser or --password-login, not both.', 2);
+  const selectedMethodCount = [input.browser, input.device, input.passwordLogin].filter(Boolean).length;
+  if (selectedMethodCount > 1) {
+    throw new CliCommandError('invalid_options', 'Choose only one of --browser, --device, or --password-login.', 2);
   }
 
   // Step 1: Resolve server URL.
@@ -254,19 +267,30 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
     }
   }
 
-  // Step 2: Determine sign-in method (browser OAuth vs password).
+  // Step 2: Determine sign-in method (browser OAuth, headless device code, or password).
+  const headless = isHeadlessEnvironment(env, input.platform);
   let method: LoginMethod;
   if (input.browser) {
     method = 'browser';
+  } else if (input.device) {
+    method = 'device';
   } else if (hasPasswordFlags || !canPrompt) {
     method = 'password';
   } else {
+    const choices: Array<{ label: string; detail: string; value: LoginMethod }> = headless
+      ? [
+          { label: 'Device  ', detail: '(recommended for headless/SSH — approve on laptop/phone)', value: 'device' },
+          { label: 'Password', detail: '(email & password in terminal)', value: 'password' },
+          { label: 'Browser ', detail: '(opens a local browser callback)', value: 'browser' },
+        ]
+      : [
+          { label: 'Browser ', detail: '(recommended — opens your browser)', value: 'browser' },
+          { label: 'Password', detail: '(email & password in terminal)', value: 'password' },
+          { label: 'Device  ', detail: '(headless / approve on another device)', value: 'device' },
+        ];
     method = await promptChoice<LoginMethod>(
       '\nHow would you like to sign in?',
-      [
-        { label: 'Browser ', detail: '(recommended — opens your browser)', value: 'browser' },
-        { label: 'Password', detail: '(email & password in terminal)', value: 'password' },
-      ],
+      choices,
       0,
       'Method',
       promptTextImpl,
@@ -274,7 +298,34 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
     );
   }
 
-  // Step 3A: Browser OIDC OAuth flow.
+  // Step 3A: Headless Device Code flow.
+  if (method === 'device') {
+    const deviceResult = await deviceLoginImpl({
+      baseUrl,
+      deviceName: input.credentialName,
+      deviceRole: input.deviceRole,
+      save: !input.outputOnly,
+      discoverPodRootImpl: input.discoverPodRootImpl,
+      saveCredentialsImpl,
+      onVerificationCode: (info) => {
+        if (nonInteractiveOutput) return;
+        writeLine('');
+        writeLine('Authorize this device on your laptop or phone:');
+        writeLine(`  URL:   ${info.verificationUriComplete}`);
+        writeLine(`  Code:  ${info.userCode}`);
+        writeLine('');
+        writeLine('Waiting for approval (press Ctrl-C to cancel)...');
+      },
+    });
+    if (nonInteractiveOutput) {
+      writeJsonResult(deviceResult);
+    } else {
+      printFriendlySummary(deviceResult, writeLine);
+    }
+    return deviceResult;
+  }
+
+  // Step 3B: Browser OIDC OAuth flow.
   if (method === 'browser') {
     const browserResult = await browserLoginImpl({
       baseUrl,

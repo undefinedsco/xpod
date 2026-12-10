@@ -46,6 +46,7 @@ import { registerCoordinationRoutes } from '../handlers/CoordinationHandler';
 import { registerDashboardRoutes } from '../handlers/DashboardHandler';
 import { registerSettingsRoutes } from '../handlers/SettingsHandler';
 import { registerAuthCallbackRoutes } from '../handlers/AuthCallbackHandler';
+import { registerCliDeviceAuthRoutes } from '../handlers/CliDeviceAuthHandler';
 import { readDurableAdminEnvironment, registerAdminRoutes, writeDurableAdminEnvironmentPatch } from '../handlers/AdminHandler';
 import { registerAdminDdnsRoutes } from '../handlers/AdminDdnsHandler';
 import { registerLinxCapabilitiesRoutes } from '../handlers/LinxCapabilitiesHandler';
@@ -309,6 +310,11 @@ function registerSharedRoutes(
     canAccessNode: createPodOwnershipNodeAccessResolver(podLookupRepository),
   });
   registerNodeRoutes(server, { repository: nodeRepo });
+  registerCliDeviceAuthRoutes(server, {
+    publicBaseUrl: config.publicUrl ?? config.solidBaseUrl,
+    solidBaseUrl: config.solidBaseUrl,
+    redisUrl: config.redisUrl,
+  });
   const aiGatewayService = container.resolve('aiGatewayService');
   if (aiGatewayService) {
     registerChatRoutes(server, {
