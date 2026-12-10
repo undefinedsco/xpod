@@ -187,6 +187,7 @@
     "accept:network-tunnel": "bun scripts/accept-network-tunnel.ts"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "catalog:api-producer",
     "@inrupt/solid-client": "3.0.0",
     "@jridgewell/sourcemap-codec": "1.5.5",
     "@playwright/test": "^1.57.0",
@@ -241,7 +242,6 @@
     "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-durable": "1.7.0",
     "@earendil-works/pi-schema": "1.7.0",
-    "@electric-sql/pglite": "catalog:api-producer",
     "@inrupt/solid-client-authn-core": "catalog:api-producer",
     "@inrupt/solid-client-authn-node": "^3.1.0",
     "@earendil-works/pi-coding-agent": "1.7.0",

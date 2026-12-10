@@ -1,12 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { PGlite } from '@electric-sql/pglite';
 import dotenv from 'dotenv';
 import '../src/runtime/configure-drizzle-solid';
 import { registerSocketOriginShims } from '../src/runtime/socket-shim';
+import { registerPgliteFactory } from '../src/storage/database/pglite';
 import { useNativeAbortSignals } from './helpers/jsdom-native-signals';
 
 useNativeAbortSignals();
+// PGlite is a dev dependency; production code only reaches it through this registration.
+registerPgliteFactory(dataDir => new PGlite(dataDir));
 
 const isIntegrationRun = process.env.XPOD_RUN_INTEGRATION_TESTS === 'true';
 // Integration launchers generate credentials for the ephemeral stack in an

@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { DataFactory, termToId } from 'n3';
 import type { Quad, Term } from '@rdfjs/types';
-import { PGlite } from '@electric-sql/pglite';
+import type { PGlite } from '@electric-sql/pglite';
+import { openPglite } from '../database/pglite';
 import { getLoggerFor } from 'global-logger-factory';
 import { getSharedPool, releaseSharedPool } from '../database/PostgresPoolManager';
 import { RDF_TERM_VALUE_HEAD_LENGTH, rdfTermValueHead } from './RdfTermDictionary';
@@ -9323,8 +9324,7 @@ export class PostgresRdfEngine implements RdfEngineLike {
     }
 
     if (this.pgOptions.driver === 'pglite') {
-      this.pglite = new PGlite(this.pgOptions.dataDir);
-      await this.pglite.waitReady;
+      this.pglite = await openPglite(this.pgOptions.dataDir);
       this.executor = new PgliteExecutor(this.pglite);
       return;
     }
