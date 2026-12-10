@@ -7,14 +7,6 @@
       "dependencies": {
         "@agentclientprotocol/sdk": "^0.14.1",
         "@ai-sdk/openai": "catalog:api-producer",
-        "@comunica/actor-query-result-serialize-sparql-json": "catalog:api-producer",
-        "@comunica/actor-query-result-serialize-stats": "catalog:api-producer",
-        "@comunica/core": "^4.5.0",
-        "@comunica/query-sparql": "^4.5.0",
-        "@comunica/query-sparql-rdfjs": "^4.0.2",
-        "@comunica/query-sparql-solid": "catalog:api-producer",
-        "@comunica/types": "catalog:api-producer",
-        "@comunica/utils-metadata": "^4.5.0",
         "@earendil-works/chord": "1.7.0",
         "@earendil-works/pi-ai": "1.7.0",
         "@earendil-works/pi-coding-agent": "1.7.0",
@@ -51,7 +43,6 @@
         "pgvector": "^0.2.1",
         "portfinder": "^1.0.38",
         "quadstore": "^15.4.1",
-        "quadstore-comunica": "^6.3.1",
         "rdf-parse": "catalog:api-producer",
         "sparqljs": "catalog:api-producer",
         "sqlite-vec": "^0.1.7-alpha.2",
@@ -65,6 +56,14 @@
         "zod": "^3.25.76",
       },
       "devDependencies": {
+        "@comunica/actor-query-result-serialize-sparql-json": "catalog:api-producer",
+        "@comunica/actor-query-result-serialize-stats": "catalog:api-producer",
+        "@comunica/core": "^4.5.0",
+        "@comunica/query-sparql": "^4.5.0",
+        "@comunica/query-sparql-rdfjs": "^4.0.2",
+        "@comunica/query-sparql-solid": "catalog:api-producer",
+        "@comunica/types": "catalog:api-producer",
+        "@comunica/utils-metadata": "^4.5.0",
         "@inrupt/solid-client": "3.0.0",
         "@jridgewell/sourcemap-codec": "1.5.5",
         "@playwright/test": "^1.57.0",
@@ -310,9 +309,6 @@
       "version": "0.0.0-preview.1",
       "dependencies": {
         "@ai-sdk/provider-utils": "catalog:api-producer",
-        "@comunica/actor-query-result-serialize-sparql-json": "catalog:api-producer",
-        "@comunica/actor-query-result-serialize-stats": "catalog:api-producer",
-        "@comunica/query-sparql-solid": "catalog:api-producer",
         "@earendil-works/pi-ai": "1.7.0",
         "@earendil-works/pi-coding-agent": "1.7.0",
         "@electric-sql/pglite": "catalog:api-producer",
@@ -477,13 +473,14 @@
     "@comunica/mediator-combine-union": "^4.5.0",
     "@comunica/mediator-number": "^4.5.0",
     "@comunica/mediator-race": "^4.5.0",
-    "@comunica/query-sparql": "^4.5.0",
+    "@comunica/query-sparql": "file:./vendor/comunica-query-sparql-stub.tgz",
     "@comunica/query-sparql-rdfjs": "^4.0.2",
     "@comunica/query-sparql-solid": "^4.0.2",
     "@comunica/types": "^4.5.0",
     "@inrupt/solid-client-authn-browser": "^3.1.1",
     "@inrupt/solid-client-authn-core": "^3.1.1",
     "@undefineds.co/drizzle-solid": "0.3.26",
+    "@undefineds.co/models": "file:./vendor/models-without-comunica-0.2.65.tgz",
     "oidc-provider": "9.5.1",
   },
   "catalogs": {
@@ -864,8 +861,6 @@
 
     "@comunica/actor-http-inrupt-solid-client-authn": ["@comunica/actor-http-inrupt-solid-client-authn@4.0.1", "", { "dependencies": { "@comunica/bus-http": "^4.0.1", "@comunica/context-entries": "^4.0.1", "@comunica/core": "^4.0.1", "@rubensworks/solid-client-authn-isomorphic": "^2.0.1" } }, "sha512-2CHd6f2LtOomX1V6ilCZxpB5efwqtDJCAw+vplqXTrO8oFnBtaoTAT3bmbSu0dA11lywscqXU/C0JQTwuVoSCA=="],
 
-    "@comunica/actor-http-limit-rate": ["@comunica/actor-http-limit-rate@4.5.0", "", { "dependencies": { "@comunica/bus-http": "^4.5.0", "@comunica/bus-http-invalidate": "^4.5.0", "@comunica/core": "^4.5.0", "@comunica/mediatortype-time": "^4.5.0" } }, "sha512-cJlNGqrZE2FEB+Kx7drsR0Kx7g09JOmk7qA/m9rMWRWVCU5//Q0fdUHMbdUplMc1DE+dMCiBx3o5AzHSace9Pw=="],
-
     "@comunica/actor-http-proxy": ["@comunica/actor-http-proxy@4.5.0", "", { "dependencies": { "@comunica/bus-http": "^4.5.0", "@comunica/context-entries": "^4.5.0", "@comunica/core": "^4.5.0", "@comunica/mediatortype-time": "^4.5.0", "@comunica/types": "^4.5.0" } }, "sha512-M5UQ+/IqXFNXLu9qSFNeeph/vaP349HQozqZzOY+HTO4TNWSIcB/XO6HgE3SC7r4G+KV+s9WbHwQO/8PxshBPQ=="],
 
     "@comunica/actor-http-retry": ["@comunica/actor-http-retry@4.5.0", "", { "dependencies": { "@comunica/bus-http": "^4.5.0", "@comunica/bus-http-invalidate": "^4.5.0", "@comunica/context-entries": "^4.5.0", "@comunica/core": "^4.5.0", "@comunica/mediatortype-time": "^4.5.0" } }, "sha512-tgWQzrWy/hW1tgTIA4eJvZqM/8wQA7A32JoI6UqbV+mQHcI/l6k1fe+IOS1tpYBNAr5wubBKb+JBjDNn97vi2w=="],
@@ -1016,8 +1011,6 @@
 
     "@comunica/actor-rdf-join-entries-sort-cardinality": ["@comunica/actor-rdf-join-entries-sort-cardinality@4.5.0", "", { "dependencies": { "@comunica/bus-rdf-join-entries-sort": "^4.5.0", "@comunica/core": "^4.5.0" } }, "sha512-Tk4AxcP0BdC9e5LJQqcCx1IvrVeeIbRYlin6u//s70MG4QZesFdFl3kNRPWo7PK2M40XT2yO3j5tSNrkj4TpxQ=="],
 
-    "@comunica/actor-rdf-join-entries-sort-selectivity": ["@comunica/actor-rdf-join-entries-sort-selectivity@4.5.0", "", { "dependencies": { "@comunica/bus-rdf-join-entries-sort": "^4.5.0", "@comunica/bus-rdf-join-selectivity": "^4.5.0", "@comunica/core": "^4.5.0", "@comunica/types": "^4.5.0" } }, "sha512-HLeZvjNuwg3iGmF5CC2qF0diOXT7+nVNPoyIUOiCKbY835280SCl6vNidR3p2PXKaJLzIh0UY4X5rdOukiUnUA=="],
-
     "@comunica/actor-rdf-join-inner-hash": ["@comunica/actor-rdf-join-inner-hash@4.5.0", "", { "dependencies": { "@comunica/bus-hash-bindings": "^4.5.0", "@comunica/bus-rdf-join": "^4.5.0", "@comunica/core": "^4.5.0", "@comunica/mediatortype-join-coefficients": "^4.5.0", "@comunica/types": "^4.5.0", "@comunica/utils-bindings-index": "^4.5.0", "@comunica/utils-iterator": "^4.5.0", "asynciterator": "^3.9.0", "asyncjoin": "^1.2.4", "rdf-string": "^1.6.3" } }, "sha512-goMj2HrfZp2rP30F+Ea/n8E8qYbhPHv+qG335RAX1NB1/QuIzhhKf5BP5fYVfEu55lhFAy2WpNn/eDYfXEj2Lw=="],
 
     "@comunica/actor-rdf-join-inner-multi-bind": ["@comunica/actor-rdf-join-inner-multi-bind@4.5.0", "", { "dependencies": { "@comunica/bus-merge-bindings-context": "^4.5.0", "@comunica/bus-query-operation": "^4.5.0", "@comunica/bus-rdf-join": "^4.5.0", "@comunica/bus-rdf-join-entries-sort": "^4.5.0", "@comunica/context-entries": "^4.5.0", "@comunica/core": "^4.5.0", "@comunica/mediatortype-join-coefficients": "^4.5.0", "@comunica/types": "^4.5.0", "@comunica/utils-bindings-factory": "^4.5.0", "@comunica/utils-query-operation": "^4.5.0", "asynciterator": "^3.9.0", "sparqlalgebrajs": "^5.0.2" } }, "sha512-jCJyQ0E8G589V5Is3fK6W4LpPwKdOv3jC7MtAPdbRzq57l9aY7kYc0n0U4lC7mGSjyPMAcvCQJCE8MMqYyFmeQ=="],
@@ -1066,15 +1059,11 @@
 
     "@comunica/actor-rdf-metadata-extract-patch-sparql-update": ["@comunica/actor-rdf-metadata-extract-patch-sparql-update@4.5.0", "", { "dependencies": { "@comunica/bus-rdf-metadata-extract": "^4.5.0", "@comunica/core": "^4.5.0" } }, "sha512-N+tOuoi7KwJfDbwG1ytpy7QWwqJ4dTSQNfp+Iqr5i90bIqoN+JSRKzb/9ir0e952FSoKKs2kMyxK5eyWuGp33Q=="],
 
-    "@comunica/actor-rdf-metadata-extract-post-accepted": ["@comunica/actor-rdf-metadata-extract-post-accepted@4.5.0", "", { "dependencies": { "@comunica/bus-rdf-metadata-extract": "^4.5.0", "@comunica/core": "^4.5.0" } }, "sha512-nd0B0l94biSMs2grwBf7/M1FG1K6/lQAD9BhSVD8vsW2sfegrVHzM3lLdS5SxEmElPhBqL5LBQ3iFjqAcWkXiQ=="],
-
     "@comunica/actor-rdf-metadata-extract-put-accepted": ["@comunica/actor-rdf-metadata-extract-put-accepted@4.5.0", "", { "dependencies": { "@comunica/bus-rdf-metadata-extract": "^4.5.0", "@comunica/core": "^4.5.0" } }, "sha512-x6RIoA4AtdcmP1ZpH/5XJ11M0/ybQ7JQJRihEn2UZoJhfsUNZpSjR6St6lnNAu2i1g6tn0V3K0OLV1ZRYt7/AA=="],
 
     "@comunica/actor-rdf-metadata-extract-request-time": ["@comunica/actor-rdf-metadata-extract-request-time@4.5.0", "", { "dependencies": { "@comunica/bus-rdf-metadata-extract": "^4.5.0", "@comunica/core": "^4.5.0" } }, "sha512-8it6RD/SOAUq1TnWLvb14q4PhiZqbttv9KkW0sJbLjrz1SUFWyjFjcwANkTyYtfbkRS6WMontb4yYEt47N/FGA=="],
 
     "@comunica/actor-rdf-metadata-extract-sparql-service": ["@comunica/actor-rdf-metadata-extract-sparql-service@4.5.0", "", { "dependencies": { "@comunica/bus-rdf-metadata-extract": "^4.5.0", "@comunica/core": "^4.5.0", "@rdfjs/types": "*", "relative-to-absolute-iri": "^1.0.7" } }, "sha512-keKuZuWz8sEq24fXtPKdLUwURvcy8bURWvzVAv15UADJ42zp/2LJGFFlxHqZTLDCIDuKtEdF/KqKNRWHcxhw0Q=="],
-
-    "@comunica/actor-rdf-metadata-extract-void": ["@comunica/actor-rdf-metadata-extract-void@4.5.0", "", { "dependencies": { "@comunica/bus-rdf-metadata-extract": "^4.5.0", "@comunica/core": "^4.5.0", "@comunica/types": "^4.5.0", "@rdfjs/types": "*", "sparqlalgebrajs": "^5.0.2" } }, "sha512-QtUPpKmcumXRBKRG/SWz6o5iHTuCF7n6gk8+VzXw07CU5IWnxaFUkes7fP3KYdpzaGHBE2RAINWWAKEIPoZ5Qw=="],
 
     "@comunica/actor-rdf-metadata-primary-topic": ["@comunica/actor-rdf-metadata-primary-topic@4.5.0", "", { "dependencies": { "@comunica/bus-rdf-metadata": "^4.5.0", "@comunica/core": "^4.5.0", "@rdfjs/types": "*", "readable-stream": "^4.5.2" } }, "sha512-9hGpca62ic7n9lvvO/WgTM9zZfUVxgQmHtVcN1sXXpwNrJWNO69zNMxv1+xaoNb1aIHwmRoFdJcoAcp8QFShMA=="],
 
@@ -1214,7 +1203,7 @@
 
     "@comunica/mediatortype-time": ["@comunica/mediatortype-time@4.5.0", "", { "dependencies": { "@comunica/core": "^4.5.0" } }, "sha512-HND+om4L0VW3VcQrLHHE4+7Nsg7soC98i7g7UqqzDkJ4fix2FnJs0i9WH4RP+oLcx+bPhBSl5mG1m44A6sV19g=="],
 
-    "@comunica/query-sparql": ["@comunica/query-sparql@4.5.0", "", { "dependencies": { "@comunica/actor-bindings-aggregator-factory-average": "^4.5.0", "@comunica/actor-bindings-aggregator-factory-count": "^4.5.0", "@comunica/actor-bindings-aggregator-factory-group-concat": "^4.5.0", "@comunica/actor-bindings-aggregator-factory-max": "^4.5.0", "@comunica/actor-bindings-aggregator-factory-min": "^4.5.0", "@comunica/actor-bindings-aggregator-factory-sample": "^4.5.0", "@comunica/actor-bindings-aggregator-factory-sum": "^4.5.0", "@comunica/actor-bindings-aggregator-factory-wildcard-count": "^4.5.0", "@comunica/actor-context-preprocess-convert-shortcuts": "^4.5.0", "@comunica/actor-context-preprocess-query-source-identify": "^4.5.0", "@comunica/actor-context-preprocess-query-source-skolemize": "^4.5.0", "@comunica/actor-context-preprocess-set-defaults": "^4.5.0", "@comunica/actor-context-preprocess-source-to-destination": "^4.5.0", "@comunica/actor-dereference-fallback": "^4.5.0", "@comunica/actor-dereference-http": "^4.5.0", "@comunica/actor-dereference-rdf-parse": "^4.5.0", "@comunica/actor-expression-evaluator-factory-default": "^4.5.0", "@comunica/actor-function-factory-expression-bnode": "^4.5.0", "@comunica/actor-function-factory-expression-bound": "^4.5.0", "@comunica/actor-function-factory-expression-coalesce": "^4.5.0", "@comunica/actor-function-factory-expression-concat": "^4.5.0", "@comunica/actor-function-factory-expression-extensions": "^4.5.0", "@comunica/actor-function-factory-expression-if": "^4.5.0", "@comunica/actor-function-factory-expression-in": "^4.5.0", "@comunica/actor-function-factory-expression-logical-and": "^4.5.0", "@comunica/actor-function-factory-expression-logical-or": "^4.5.0", "@comunica/actor-function-factory-expression-not-in": "^4.5.0", "@comunica/actor-function-factory-expression-same-term": "^4.5.0", "@comunica/actor-function-factory-term-abs": "^4.5.0", "@comunica/actor-function-factory-term-addition": "^4.5.0", "@comunica/actor-function-factory-term-ceil": "^4.5.0", "@comunica/actor-function-factory-term-contains": "^4.5.0", "@comunica/actor-function-factory-term-datatype": "^4.5.0", "@comunica/actor-function-factory-term-day": "^4.5.0", "@comunica/actor-function-factory-term-division": "^4.5.0", "@comunica/actor-function-factory-term-encode-for-uri": "^4.5.0", "@comunica/actor-function-factory-term-equality": "^4.5.0", "@comunica/actor-function-factory-term-floor": "^4.5.0", "@comunica/actor-function-factory-term-greater-than": "^4.5.0", "@comunica/actor-function-factory-term-greater-than-equal": "^4.5.0", "@comunica/actor-function-factory-term-hours": "^4.5.0", "@comunica/actor-function-factory-term-inequality": "^4.5.0", "@comunica/actor-function-factory-term-iri": "^4.5.0", "@comunica/actor-function-factory-term-is-blank": "^4.5.0", "@comunica/actor-function-factory-term-is-iri": "^4.5.0", "@comunica/actor-function-factory-term-is-literal": "^4.5.0", "@comunica/actor-function-factory-term-is-numeric": "^4.5.0", "@comunica/actor-function-factory-term-is-triple": "^4.5.0", "@comunica/actor-function-factory-term-lang": "^4.5.0", "@comunica/actor-function-factory-term-langmatches": "^4.5.0", "@comunica/actor-function-factory-term-lcase": "^4.5.0", "@comunica/actor-function-factory-term-lesser-than": "^4.5.0", "@comunica/actor-function-factory-term-lesser-than-equal": "^4.5.0", "@comunica/actor-function-factory-term-md5": "^4.5.0", "@comunica/actor-function-factory-term-minutes": "^4.5.0", "@comunica/actor-function-factory-term-month": "^4.5.0", "@comunica/actor-function-factory-term-multiplication": "^4.5.0", "@comunica/actor-function-factory-term-not": "^4.5.0", "@comunica/actor-function-factory-term-now": "^4.5.0", "@comunica/actor-function-factory-term-object": "^4.5.0", "@comunica/actor-function-factory-term-predicate": "^4.5.0", "@comunica/actor-function-factory-term-rand": "^4.5.0", "@comunica/actor-function-factory-term-regex": "^4.5.0", "@comunica/actor-function-factory-term-replace": "^4.5.0", "@comunica/actor-function-factory-term-round": "^4.5.0", "@comunica/actor-function-factory-term-seconds": "^4.5.0", "@comunica/actor-function-factory-term-sha1": "^4.5.0", "@comunica/actor-function-factory-term-sha256": "^4.5.0", "@comunica/actor-function-factory-term-sha384": "^4.5.0", "@comunica/actor-function-factory-term-sha512": "^4.5.0", "@comunica/actor-function-factory-term-str": "^4.5.0", "@comunica/actor-function-factory-term-str-after": "^4.5.0", "@comunica/actor-function-factory-term-str-before": "^4.5.0", "@comunica/actor-function-factory-term-str-dt": "^4.5.0", "@comunica/actor-function-factory-term-str-ends": "^4.5.0", "@comunica/actor-function-factory-term-str-lang": "^4.5.0", "@comunica/actor-function-factory-term-str-len": "^4.5.0", "@comunica/actor-function-factory-term-str-starts": "^4.5.0", "@comunica/actor-function-factory-term-str-uuid": "^4.5.0", "@comunica/actor-function-factory-term-sub-str": "^4.5.0", "@comunica/actor-function-factory-term-subject": "^4.5.0", "@comunica/actor-function-factory-term-subtraction": "^4.5.0", "@comunica/actor-function-factory-term-timezone": "^4.5.0", "@comunica/actor-function-factory-term-triple": "^4.5.0", "@comunica/actor-function-factory-term-tz": "^4.5.0", "@comunica/actor-function-factory-term-ucase": "^4.5.0", "@comunica/actor-function-factory-term-unary-minus": "^4.5.0", "@comunica/actor-function-factory-term-unary-plus": "^4.5.0", "@comunica/actor-function-factory-term-uuid": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-boolean": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-date": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-datetime": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-day-time-duration": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-decimal": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-double": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-duration": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-float": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-integer": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-string": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-time": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-year-month-duration": "^4.5.0", "@comunica/actor-function-factory-term-year": "^4.5.0", "@comunica/actor-hash-bindings-murmur": "^4.5.0", "@comunica/actor-hash-quads-murmur": "^4.5.0", "@comunica/actor-http-fetch": "^4.5.0", "@comunica/actor-http-limit-rate": "^4.5.0", "@comunica/actor-http-proxy": "^4.5.0", "@comunica/actor-http-retry": "^4.5.0", "@comunica/actor-http-wayback": "^4.5.0", "@comunica/actor-init-query": "^4.5.0", "@comunica/actor-optimize-query-operation-assign-sources-exhaustive": "^4.5.0", "@comunica/actor-optimize-query-operation-bgp-to-join": "^4.5.0", "@comunica/actor-optimize-query-operation-construct-distinct": "^4.5.0", "@comunica/actor-optimize-query-operation-describe-to-constructs-subject": "^4.5.0", "@comunica/actor-optimize-query-operation-filter-pushdown": "^4.5.0", "@comunica/actor-optimize-query-operation-group-sources": "^4.5.0", "@comunica/actor-optimize-query-operation-join-bgp": "^4.5.0", "@comunica/actor-optimize-query-operation-join-connected": "^4.5.0", "@comunica/actor-optimize-query-operation-leftjoin-expression-pushdown": "^4.5.0", "@comunica/actor-optimize-query-operation-prune-empty-source-operations": "^4.5.0", "@comunica/actor-optimize-query-operation-rewrite-add": "^4.5.0", "@comunica/actor-optimize-query-operation-rewrite-copy": "^4.5.0", "@comunica/actor-optimize-query-operation-rewrite-move": "^4.5.0", "@comunica/actor-query-operation-ask": "^4.5.0", "@comunica/actor-query-operation-bgp-join": "^4.5.0", "@comunica/actor-query-operation-construct": "^4.5.0", "@comunica/actor-query-operation-distinct-identity": "^4.5.0", "@comunica/actor-query-operation-extend": "^4.5.0", "@comunica/actor-query-operation-filter": "^4.5.0", "@comunica/actor-query-operation-from-quad": "^4.5.0", "@comunica/actor-query-operation-group": "^4.5.0", "@comunica/actor-query-operation-join": "^4.5.0", "@comunica/actor-query-operation-leftjoin": "^4.5.0", "@comunica/actor-query-operation-minus": "^4.5.0", "@comunica/actor-query-operation-nop": "^4.5.0", "@comunica/actor-query-operation-orderby": "^4.5.0", "@comunica/actor-query-operation-path-alt": "^4.5.0", "@comunica/actor-query-operation-path-inv": "^4.5.0", "@comunica/actor-query-operation-path-link": "^4.5.0", "@comunica/actor-query-operation-path-nps": "^4.5.0", "@comunica/actor-query-operation-path-one-or-more": "^4.5.0", "@comunica/actor-query-operation-path-seq": "^4.5.0", "@comunica/actor-query-operation-path-zero-or-more": "^4.5.0", "@comunica/actor-query-operation-path-zero-or-one": "^4.5.0", "@comunica/actor-query-operation-project": "^4.5.0", "@comunica/actor-query-operation-reduced-hash": "^4.5.0", "@comunica/actor-query-operation-service": "^4.5.0", "@comunica/actor-query-operation-slice": "^4.5.0", "@comunica/actor-query-operation-source": "^4.5.0", "@comunica/actor-query-operation-union": "^4.5.0", "@comunica/actor-query-operation-update-clear": "^4.5.0", "@comunica/actor-query-operation-update-compositeupdate": "^4.5.0", "@comunica/actor-query-operation-update-create": "^4.5.0", "@comunica/actor-query-operation-update-deleteinsert": "^4.5.0", "@comunica/actor-query-operation-update-drop": "^4.5.0", "@comunica/actor-query-operation-update-load": "^4.5.0", "@comunica/actor-query-operation-values": "^4.5.0", "@comunica/actor-query-parse-graphql": "^4.5.0", "@comunica/actor-query-parse-sparql": "^4.5.0", "@comunica/actor-query-process-explain-logical": "^4.5.0", "@comunica/actor-query-process-explain-parsed": "^4.5.0", "@comunica/actor-query-process-explain-physical": "^4.5.0", "@comunica/actor-query-process-sequential": "^4.5.0", "@comunica/actor-query-result-serialize-json": "^4.5.0", "@comunica/actor-query-result-serialize-rdf": "^4.5.0", "@comunica/actor-query-result-serialize-simple": "^4.5.0", "@comunica/actor-query-result-serialize-sparql-csv": "^4.5.0", "@comunica/actor-query-result-serialize-sparql-json": "^4.5.0", "@comunica/actor-query-result-serialize-sparql-tsv": "^4.5.0", "@comunica/actor-query-result-serialize-sparql-xml": "^4.5.0", "@comunica/actor-query-result-serialize-stats": "^4.5.0", "@comunica/actor-query-result-serialize-table": "^4.5.0", "@comunica/actor-query-result-serialize-tree": "^4.5.0", "@comunica/actor-query-source-identify-hypermedia": "^4.5.0", "@comunica/actor-query-source-identify-hypermedia-none": "^4.5.0", "@comunica/actor-query-source-identify-hypermedia-qpf": "^4.5.0", "@comunica/actor-query-source-identify-hypermedia-sparql": "^4.5.0", "@comunica/actor-query-source-identify-rdfjs": "^4.5.0", "@comunica/actor-query-source-identify-serialized": "^4.5.0", "@comunica/actor-rdf-join-entries-sort-cardinality": "^4.5.0", "@comunica/actor-rdf-join-entries-sort-selectivity": "^4.5.0", "@comunica/actor-rdf-join-inner-hash": "^4.5.0", "@comunica/actor-rdf-join-inner-multi-bind": "^4.5.0", "@comunica/actor-rdf-join-inner-multi-bind-source": "^4.5.0", "@comunica/actor-rdf-join-inner-multi-empty": "^4.5.0", "@comunica/actor-rdf-join-inner-multi-smallest": "^4.5.0", "@comunica/actor-rdf-join-inner-multi-smallest-filter-bindings": "^4.5.0", "@comunica/actor-rdf-join-inner-nestedloop": "^4.5.0", "@comunica/actor-rdf-join-inner-none": "^4.5.0", "@comunica/actor-rdf-join-inner-single": "^4.5.0", "@comunica/actor-rdf-join-inner-symmetrichash": "^4.5.0", "@comunica/actor-rdf-join-minus-hash": "^4.5.0", "@comunica/actor-rdf-join-optional-bind": "^4.5.0", "@comunica/actor-rdf-join-optional-hash": "^4.5.0", "@comunica/actor-rdf-join-optional-nestedloop": "^4.5.0", "@comunica/actor-rdf-join-selectivity-variable-counting": "^4.5.0", "@comunica/actor-rdf-metadata-accumulate-cardinality": "^4.5.0", "@comunica/actor-rdf-metadata-accumulate-pagesize": "^4.5.0", "@comunica/actor-rdf-metadata-accumulate-requesttime": "^4.5.0", "@comunica/actor-rdf-metadata-all": "^4.5.0", "@comunica/actor-rdf-metadata-extract-allow-http-methods": "^4.5.0", "@comunica/actor-rdf-metadata-extract-hydra-controls": "^4.5.0", "@comunica/actor-rdf-metadata-extract-hydra-count": "^4.5.0", "@comunica/actor-rdf-metadata-extract-hydra-pagesize": "^4.5.0", "@comunica/actor-rdf-metadata-extract-patch-sparql-update": "^4.5.0", "@comunica/actor-rdf-metadata-extract-post-accepted": "^4.5.0", "@comunica/actor-rdf-metadata-extract-put-accepted": "^4.5.0", "@comunica/actor-rdf-metadata-extract-request-time": "^4.5.0", "@comunica/actor-rdf-metadata-extract-sparql-service": "^4.5.0", "@comunica/actor-rdf-metadata-extract-void": "^4.5.0", "@comunica/actor-rdf-metadata-primary-topic": "^4.5.0", "@comunica/actor-rdf-parse-html": "^4.5.0", "@comunica/actor-rdf-parse-html-microdata": "^4.5.0", "@comunica/actor-rdf-parse-html-rdfa": "^4.5.0", "@comunica/actor-rdf-parse-html-script": "^4.5.0", "@comunica/actor-rdf-parse-jsonld": "^4.5.0", "@comunica/actor-rdf-parse-n3": "^4.5.0", "@comunica/actor-rdf-parse-rdfxml": "^4.5.0", "@comunica/actor-rdf-parse-shaclc": "^4.5.0", "@comunica/actor-rdf-parse-xml-rdfa": "^4.5.0", "@comunica/actor-rdf-resolve-hypermedia-links-next": "^4.5.0", "@comunica/actor-rdf-resolve-hypermedia-links-queue-fifo": "^4.5.0", "@comunica/actor-rdf-serialize-jsonld": "^4.5.0", "@comunica/actor-rdf-serialize-n3": "^4.5.0", "@comunica/actor-rdf-serialize-shaclc": "^4.5.0", "@comunica/actor-rdf-update-hypermedia-patch-sparql-update": "^4.5.0", "@comunica/actor-rdf-update-hypermedia-put-ldp": "^4.5.0", "@comunica/actor-rdf-update-hypermedia-sparql": "^4.5.0", "@comunica/actor-rdf-update-quads-hypermedia": "^4.5.0", "@comunica/actor-rdf-update-quads-rdfjs-store": "^4.5.0", "@comunica/actor-term-comparator-factory-expression-evaluator": "^4.5.0", "@comunica/bus-function-factory": "^4.5.0", "@comunica/bus-http-invalidate": "^4.5.0", "@comunica/bus-query-operation": "^4.5.0", "@comunica/config-query-sparql": "^4.4.0", "@comunica/core": "^4.5.0", "@comunica/logger-void": "^4.5.0", "@comunica/mediator-all": "^4.5.0", "@comunica/mediator-combine-pipeline": "^4.5.0", "@comunica/mediator-combine-union": "^4.5.0", "@comunica/mediator-join-coefficients-fixed": "^4.5.0", "@comunica/mediator-number": "^4.5.0", "@comunica/mediator-race": "^4.5.0", "@comunica/runner": "^4.5.0", "@comunica/runner-cli": "^4.5.0", "@comunica/types": "^4.5.0", "process": "^0.11.10" }, "bin": { "comunica-sparql": "bin/query.js", "comunica-sparql-http": "bin/http.js", "comunica-dynamic-sparql": "bin/query-dynamic.js" } }, "sha512-A33DXAVoKmRedokvekt1nNpS/TaQYgyxeJU4YL8UXsRqV1uPtKvgNygTzQ+ovy11s695qlSeg7O/djbdRWpIZA=="],
+    "@comunica/query-sparql": ["@comunica/query-sparql@./vendor/comunica-query-sparql-stub.tgz", {}, "sha512-47jq+IB61XhauarFw5o97s984MXds0qnLYJd8xZgdKRbfBIsOeQo3I7Mrb+GMTFg3WUMkLpDy2eNvLGDo+VM3g=="],
 
     "@comunica/query-sparql-rdfjs": ["@comunica/query-sparql-rdfjs@4.5.0", "", { "dependencies": { "@comunica/actor-bindings-aggregator-factory-average": "^4.5.0", "@comunica/actor-bindings-aggregator-factory-count": "^4.5.0", "@comunica/actor-bindings-aggregator-factory-group-concat": "^4.5.0", "@comunica/actor-bindings-aggregator-factory-max": "^4.5.0", "@comunica/actor-bindings-aggregator-factory-min": "^4.5.0", "@comunica/actor-bindings-aggregator-factory-sample": "^4.5.0", "@comunica/actor-bindings-aggregator-factory-sum": "^4.5.0", "@comunica/actor-bindings-aggregator-factory-wildcard-count": "^4.5.0", "@comunica/actor-context-preprocess-convert-shortcuts": "^4.5.0", "@comunica/actor-context-preprocess-query-source-identify": "^4.5.0", "@comunica/actor-context-preprocess-query-source-skolemize": "^4.5.0", "@comunica/actor-context-preprocess-set-defaults": "^4.5.0", "@comunica/actor-context-preprocess-source-to-destination": "^4.5.0", "@comunica/actor-expression-evaluator-factory-default": "^4.5.0", "@comunica/actor-function-factory-expression-bnode": "^4.5.0", "@comunica/actor-function-factory-expression-bound": "^4.5.0", "@comunica/actor-function-factory-expression-coalesce": "^4.5.0", "@comunica/actor-function-factory-expression-concat": "^4.5.0", "@comunica/actor-function-factory-expression-extensions": "^4.5.0", "@comunica/actor-function-factory-expression-if": "^4.5.0", "@comunica/actor-function-factory-expression-in": "^4.5.0", "@comunica/actor-function-factory-expression-logical-and": "^4.5.0", "@comunica/actor-function-factory-expression-logical-or": "^4.5.0", "@comunica/actor-function-factory-expression-not-in": "^4.5.0", "@comunica/actor-function-factory-expression-same-term": "^4.5.0", "@comunica/actor-function-factory-term-abs": "^4.5.0", "@comunica/actor-function-factory-term-addition": "^4.5.0", "@comunica/actor-function-factory-term-ceil": "^4.5.0", "@comunica/actor-function-factory-term-contains": "^4.5.0", "@comunica/actor-function-factory-term-datatype": "^4.5.0", "@comunica/actor-function-factory-term-day": "^4.5.0", "@comunica/actor-function-factory-term-division": "^4.5.0", "@comunica/actor-function-factory-term-encode-for-uri": "^4.5.0", "@comunica/actor-function-factory-term-equality": "^4.5.0", "@comunica/actor-function-factory-term-floor": "^4.5.0", "@comunica/actor-function-factory-term-greater-than": "^4.5.0", "@comunica/actor-function-factory-term-greater-than-equal": "^4.5.0", "@comunica/actor-function-factory-term-hours": "^4.5.0", "@comunica/actor-function-factory-term-inequality": "^4.5.0", "@comunica/actor-function-factory-term-iri": "^4.5.0", "@comunica/actor-function-factory-term-is-blank": "^4.5.0", "@comunica/actor-function-factory-term-is-iri": "^4.5.0", "@comunica/actor-function-factory-term-is-literal": "^4.5.0", "@comunica/actor-function-factory-term-is-numeric": "^4.5.0", "@comunica/actor-function-factory-term-is-triple": "^4.5.0", "@comunica/actor-function-factory-term-lang": "^4.5.0", "@comunica/actor-function-factory-term-langmatches": "^4.5.0", "@comunica/actor-function-factory-term-lcase": "^4.5.0", "@comunica/actor-function-factory-term-lesser-than": "^4.5.0", "@comunica/actor-function-factory-term-lesser-than-equal": "^4.5.0", "@comunica/actor-function-factory-term-md5": "^4.5.0", "@comunica/actor-function-factory-term-minutes": "^4.5.0", "@comunica/actor-function-factory-term-month": "^4.5.0", "@comunica/actor-function-factory-term-multiplication": "^4.5.0", "@comunica/actor-function-factory-term-not": "^4.5.0", "@comunica/actor-function-factory-term-now": "^4.5.0", "@comunica/actor-function-factory-term-object": "^4.5.0", "@comunica/actor-function-factory-term-predicate": "^4.5.0", "@comunica/actor-function-factory-term-rand": "^4.5.0", "@comunica/actor-function-factory-term-regex": "^4.5.0", "@comunica/actor-function-factory-term-replace": "^4.5.0", "@comunica/actor-function-factory-term-round": "^4.5.0", "@comunica/actor-function-factory-term-seconds": "^4.5.0", "@comunica/actor-function-factory-term-sha1": "^4.5.0", "@comunica/actor-function-factory-term-sha256": "^4.5.0", "@comunica/actor-function-factory-term-sha384": "^4.5.0", "@comunica/actor-function-factory-term-sha512": "^4.5.0", "@comunica/actor-function-factory-term-str": "^4.5.0", "@comunica/actor-function-factory-term-str-after": "^4.5.0", "@comunica/actor-function-factory-term-str-before": "^4.5.0", "@comunica/actor-function-factory-term-str-dt": "^4.5.0", "@comunica/actor-function-factory-term-str-ends": "^4.5.0", "@comunica/actor-function-factory-term-str-lang": "^4.5.0", "@comunica/actor-function-factory-term-str-len": "^4.5.0", "@comunica/actor-function-factory-term-str-starts": "^4.5.0", "@comunica/actor-function-factory-term-str-uuid": "^4.5.0", "@comunica/actor-function-factory-term-sub-str": "^4.5.0", "@comunica/actor-function-factory-term-subject": "^4.5.0", "@comunica/actor-function-factory-term-subtraction": "^4.5.0", "@comunica/actor-function-factory-term-timezone": "^4.5.0", "@comunica/actor-function-factory-term-triple": "^4.5.0", "@comunica/actor-function-factory-term-tz": "^4.5.0", "@comunica/actor-function-factory-term-ucase": "^4.5.0", "@comunica/actor-function-factory-term-unary-minus": "^4.5.0", "@comunica/actor-function-factory-term-unary-plus": "^4.5.0", "@comunica/actor-function-factory-term-uuid": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-boolean": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-date": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-datetime": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-day-time-duration": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-decimal": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-double": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-duration": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-float": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-integer": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-string": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-time": "^4.5.0", "@comunica/actor-function-factory-term-xsd-to-year-month-duration": "^4.5.0", "@comunica/actor-function-factory-term-year": "^4.5.0", "@comunica/actor-hash-bindings-murmur": "^4.5.0", "@comunica/actor-hash-quads-murmur": "^4.5.0", "@comunica/actor-init-query": "^4.5.0", "@comunica/actor-optimize-query-operation-assign-sources-exhaustive": "^4.5.0", "@comunica/actor-optimize-query-operation-bgp-to-join": "^4.5.0", "@comunica/actor-optimize-query-operation-construct-distinct": "^4.5.0", "@comunica/actor-optimize-query-operation-describe-to-constructs-subject": "^4.5.0", "@comunica/actor-optimize-query-operation-filter-pushdown": "^4.5.0", "@comunica/actor-optimize-query-operation-group-sources": "^4.5.0", "@comunica/actor-optimize-query-operation-join-bgp": "^4.5.0", "@comunica/actor-optimize-query-operation-join-connected": "^4.5.0", "@comunica/actor-optimize-query-operation-leftjoin-expression-pushdown": "^4.5.0", "@comunica/actor-optimize-query-operation-prune-empty-source-operations": "^4.5.0", "@comunica/actor-optimize-query-operation-rewrite-add": "^4.5.0", "@comunica/actor-optimize-query-operation-rewrite-copy": "^4.5.0", "@comunica/actor-optimize-query-operation-rewrite-move": "^4.5.0", "@comunica/actor-query-operation-ask": "^4.5.0", "@comunica/actor-query-operation-bgp-join": "^4.5.0", "@comunica/actor-query-operation-construct": "^4.5.0", "@comunica/actor-query-operation-distinct-identity": "^4.5.0", "@comunica/actor-query-operation-extend": "^4.5.0", "@comunica/actor-query-operation-filter": "^4.5.0", "@comunica/actor-query-operation-from-quad": "^4.5.0", "@comunica/actor-query-operation-group": "^4.5.0", "@comunica/actor-query-operation-join": "^4.5.0", "@comunica/actor-query-operation-leftjoin": "^4.5.0", "@comunica/actor-query-operation-minus": "^4.5.0", "@comunica/actor-query-operation-nop": "^4.5.0", "@comunica/actor-query-operation-orderby": "^4.5.0", "@comunica/actor-query-operation-path-alt": "^4.5.0", "@comunica/actor-query-operation-path-inv": "^4.5.0", "@comunica/actor-query-operation-path-link": "^4.5.0", "@comunica/actor-query-operation-path-nps": "^4.5.0", "@comunica/actor-query-operation-path-one-or-more": "^4.5.0", "@comunica/actor-query-operation-path-seq": "^4.5.0", "@comunica/actor-query-operation-path-zero-or-more": "^4.5.0", "@comunica/actor-query-operation-path-zero-or-one": "^4.5.0", "@comunica/actor-query-operation-project": "^4.5.0", "@comunica/actor-query-operation-reduced-hash": "^4.5.0", "@comunica/actor-query-operation-service": "^4.5.0", "@comunica/actor-query-operation-slice": "^4.5.0", "@comunica/actor-query-operation-source": "^4.5.0", "@comunica/actor-query-operation-union": "^4.5.0", "@comunica/actor-query-operation-update-clear": "^4.5.0", "@comunica/actor-query-operation-update-compositeupdate": "^4.5.0", "@comunica/actor-query-operation-update-create": "^4.5.0", "@comunica/actor-query-operation-update-deleteinsert": "^4.5.0", "@comunica/actor-query-operation-update-drop": "^4.5.0", "@comunica/actor-query-operation-update-load": "^4.5.0", "@comunica/actor-query-operation-values": "^4.5.0", "@comunica/actor-query-parse-graphql": "^4.5.0", "@comunica/actor-query-parse-sparql": "^4.5.0", "@comunica/actor-query-process-explain-logical": "^4.5.0", "@comunica/actor-query-process-explain-parsed": "^4.5.0", "@comunica/actor-query-process-explain-physical": "^4.5.0", "@comunica/actor-query-process-sequential": "^4.5.0", "@comunica/actor-query-result-serialize-json": "^4.5.0", "@comunica/actor-query-result-serialize-rdf": "^4.5.0", "@comunica/actor-query-result-serialize-simple": "^4.5.0", "@comunica/actor-query-result-serialize-sparql-csv": "^4.5.0", "@comunica/actor-query-result-serialize-sparql-json": "^4.5.0", "@comunica/actor-query-result-serialize-sparql-tsv": "^4.5.0", "@comunica/actor-query-result-serialize-sparql-xml": "^4.5.0", "@comunica/actor-query-result-serialize-stats": "^4.5.0", "@comunica/actor-query-result-serialize-table": "^4.5.0", "@comunica/actor-query-result-serialize-tree": "^4.5.0", "@comunica/actor-query-source-identify-hypermedia": "^4.5.0", "@comunica/actor-query-source-identify-hypermedia-sparql": "^4.5.0", "@comunica/actor-query-source-identify-rdfjs": "^4.5.0", "@comunica/actor-rdf-join-entries-sort-cardinality": "^4.5.0", "@comunica/actor-rdf-join-inner-hash": "^4.5.0", "@comunica/actor-rdf-join-inner-multi-bind": "^4.5.0", "@comunica/actor-rdf-join-inner-multi-bind-source": "^4.5.0", "@comunica/actor-rdf-join-inner-multi-empty": "^4.5.0", "@comunica/actor-rdf-join-inner-multi-smallest": "^4.5.0", "@comunica/actor-rdf-join-inner-multi-smallest-filter-bindings": "^4.5.0", "@comunica/actor-rdf-join-inner-nestedloop": "^4.5.0", "@comunica/actor-rdf-join-inner-none": "^4.5.0", "@comunica/actor-rdf-join-inner-single": "^4.5.0", "@comunica/actor-rdf-join-inner-symmetrichash": "^4.5.0", "@comunica/actor-rdf-join-minus-hash": "^4.5.0", "@comunica/actor-rdf-join-optional-bind": "^4.5.0", "@comunica/actor-rdf-join-optional-hash": "^4.5.0", "@comunica/actor-rdf-join-optional-nestedloop": "^4.5.0", "@comunica/actor-rdf-join-selectivity-variable-counting": "^4.5.0", "@comunica/actor-rdf-metadata-accumulate-cardinality": "^4.5.0", "@comunica/actor-rdf-metadata-accumulate-pagesize": "^4.5.0", "@comunica/actor-rdf-metadata-accumulate-requesttime": "^4.5.0", "@comunica/actor-rdf-serialize-jsonld": "^4.5.0", "@comunica/actor-rdf-serialize-n3": "^4.5.0", "@comunica/actor-rdf-serialize-shaclc": "^4.5.0", "@comunica/actor-rdf-update-quads-rdfjs-store": "^4.5.0", "@comunica/actor-term-comparator-factory-expression-evaluator": "^4.5.0", "@comunica/bus-function-factory": "^4.5.0", "@comunica/bus-http-invalidate": "^4.5.0", "@comunica/bus-query-operation": "^4.5.0", "@comunica/config-query-sparql": "^4.4.0", "@comunica/core": "^4.5.0", "@comunica/logger-void": "^4.5.0", "@comunica/mediator-all": "^4.5.0", "@comunica/mediator-combine-pipeline": "^4.5.0", "@comunica/mediator-combine-union": "^4.5.0", "@comunica/mediator-join-coefficients-fixed": "^4.5.0", "@comunica/mediator-number": "^4.5.0", "@comunica/mediator-race": "^4.5.0", "@comunica/runner": "^4.5.0", "@comunica/types": "^4.5.0" } }, "sha512-v39ceBPEYrhZQVFfbPnc7ShQoOgvvBZOB+pnHLB2aY2EOOq9i45KAuC++s0o1ZkFVIXHldoKoKZbih4ZTrjHgw=="],
 
@@ -2124,7 +2113,7 @@
 
     "@undefineds.co/extensions": ["@undefineds.co/extensions@github:undefinedsco/extensions#4979425", {}, "undefinedsco-extensions-4979425", "sha512-v/VsHBbohPzlx5PisiKKXDS6fHd5htJ8+OQT3b8tn1V1UUoUO72kSkDpTf1Txd7ianMey/wuDt8wpPm6AOjb1w=="],
 
-    "@undefineds.co/models": ["@undefineds.co/models@0.2.65", "", { "dependencies": { "@comunica/query-sparql-solid": "^4.0.2", "@inrupt/vocab-common-rdf": "^1.0.5", "@undefineds.co/drizzle-solid": "^0.3.14", "n3": "^1.26.0", "zod": "^3.22.4" }, "bin": { "udfs": "dist/bin/udfs.js" } }, "sha512-cL+Jz1k+lswvAY8TJrK0a2lH3Kr0dRkrxee/l2knep5yj3xlNmL9G1OHD3G/ljS0X99xllawuwWNu25nBf5FfQ=="],
+    "@undefineds.co/models": ["@undefineds.co/models@./vendor/models-without-comunica-0.2.65.tgz", { "dependencies": { "@inrupt/vocab-common-rdf": "^1.0.5", "@undefineds.co/drizzle-solid": "^0.3.14", "n3": "^1.26.0", "zod": "^3.22.4" }, "peerDependencies": { "@undefineds.co/drizzle-solid": "^0.3.14" }, "bin": { "udfs": "./dist/bin/udfs.js" } }, "sha512-ezZn1kCN1uyZjkNTiLG6WLMEiRmZr8sdKBxuFFCF8OBCEXOrzFj1a5Mu9nBX9LVn2Fw1w8osTWZr4wfcSUzOBw=="],
 
     "@undefineds.co/pod-collections": ["@undefineds.co/pod-collections@workspace:packages/pod-collections"],
 
@@ -3070,7 +3059,7 @@
 
     "lowercase-keys": ["lowercase-keys@2.0.0", "", {}, "sha512-tqNXrS78oMOE73NMxK4EMLQsQowWf8jKooH9g7xPavRT706R6bkQJ6DY2Te7QukaZsulxa30wQ7bk0pm4XiHmA=="],
 
-    "lru-cache": ["lru-cache@6.0.0", "", { "dependencies": { "yallist": "^4.0.0" } }, "sha512-Jo6dJ04CmSjuznwJSS3pUeWmd/H0ffTlkXXgwZi+eq1UCmqQwCh+eLsYOYCwY991i2Fah4h1BEMCx4qThGbsiA=="],
+    "lru-cache": ["lru-cache@10.4.3", "", {}, "sha512-JNAzZcXrCt42VGLuYz0zfAzDfAvJWW6AfYlDBQyDV5DClI2m5sAmK+OIO7s59XfsRsWHp02jAJrRadPRGTt6SQ=="],
 
     "lucide-react": ["lucide-react@0.525.0", "", { "peerDependencies": { "react": "^16.5.1 || ^17.0.0 || ^18.0.0 || ^19.0.0" } }, "sha512-Tm1txJ2OkymCGkvwoHt33Y2JpN5xucVq1slHcgE6Lk0WjDfjgKWor5CdVER8U6DvcfMwh4M8XxmpTiyzfmfDYQ=="],
 
@@ -3445,8 +3434,6 @@
     "qs": ["qs@6.5.5", "", {}, "sha512-mzR4sElr1bfCaPJe7m8ilJ6ZXdDaGoObcYR0ZHSsktM/Lt21MVHj5De30GQH2eiZ1qGRTO7LCAzQsUeXTNexWQ=="],
 
     "quadstore": ["quadstore@15.4.1", "", { "dependencies": { "@rdfjs/types": "^2.0.1", "abstract-level": "^3.1.1", "asynciterator": "^3.10.0", "js-sorted-set": "^0.7.0" } }, "sha512-Gqm50CqkEPzD1sZGh6IiDdBwANVnlRRWNjo6Znrn5FeCqUbsd9/z577PToHs92w9HvzWIc7ccRLuOAx1A7anqg=="],
-
-    "quadstore-comunica": ["quadstore-comunica@6.3.1", "", { "dependencies": { "@rdfjs/types": "^2.0.1", "sparqlalgebrajs": "^5.0.2", "sparqljs": "^3.7.3" }, "peerDependencies": { "asynciterator": "^3.9.0", "quadstore": "^15.4.0" } }, "sha512-Jvgq+g1hoSe6erneRY12T5TH9vQQUqMCmx1jGJwIC8eS3L5lk8mR0Gv3YoHEBOzx5fxZJgR2Eq9pMOCp9LwyGA=="],
 
     "query-string": ["query-string@7.1.3", "", { "dependencies": { "decode-uri-component": "^0.2.2", "filter-obj": "^1.1.0", "split-on-first": "^1.0.0", "strict-uri-encode": "^2.0.0" } }, "sha512-hh2WYhq4fi8+b+/2Kg9CEge4fDPvHS534aOOvOZeQ3+Vf2mCFsaFBYj0i+iXcAq6I9Vzp5fjMFBlONvayDC1qg=="],
 
@@ -4012,8 +3999,6 @@
 
     "@comunica/actor-bindings-aggregator-factory-wildcard-count/rdf-string": ["rdf-string@1.6.3", "", { "dependencies": { "@rdfjs/types": "*", "rdf-data-factory": "^1.1.0" } }, "sha512-HIVwQ2gOqf+ObsCLSUAGFZMIl3rh9uGcRf1KbM85UDhKqP+hy6qj7Vz8FKt3GA54RiThqK3mNcr66dm1LP0+6g=="],
 
-    "@comunica/actor-context-preprocess-query-source-identify/lru-cache": ["lru-cache@10.4.3", "", {}, "sha512-JNAzZcXrCt42VGLuYz0zfAzDfAvJWW6AfYlDBQyDV5DClI2m5sAmK+OIO7s59XfsRsWHp02jAJrRadPRGTt6SQ=="],
-
     "@comunica/actor-context-preprocess-query-source-skolemize/rdf-terms": ["rdf-terms@1.11.0", "", { "dependencies": { "@rdfjs/types": "*", "rdf-data-factory": "^1.1.0", "rdf-string": "^1.6.0" } }, "sha512-iKlVgnMopRKl9pHVNrQrax7PtZKRCT/uJIgYqvuw1VVQb88zDvurtDr1xp0rt7N9JtKtFwUXoIQoEsjyRo20qQ=="],
 
     "@comunica/actor-context-preprocess-set-defaults/rdf-data-factory": ["rdf-data-factory@1.1.3", "", { "dependencies": { "@rdfjs/types": "^1.0.0" } }, "sha512-ny6CI7m2bq4lfQQmDYvcb2l1F9KtGwz9chipX4oWu2aAtVoXjb7k3d8J1EsgAsEbMXnBipB/iuRen5H2fwRWWQ=="],
@@ -4032,10 +4017,6 @@
 
     "@comunica/actor-query-operation-path-zero-or-more/rdf-string": ["rdf-string@1.6.3", "", { "dependencies": { "@rdfjs/types": "*", "rdf-data-factory": "^1.1.0" } }, "sha512-HIVwQ2gOqf+ObsCLSUAGFZMIl3rh9uGcRf1KbM85UDhKqP+hy6qj7Vz8FKt3GA54RiThqK3mNcr66dm1LP0+6g=="],
 
-    "@comunica/actor-query-operation-reduced-hash/lru-cache": ["lru-cache@10.4.3", "", {}, "sha512-JNAzZcXrCt42VGLuYz0zfAzDfAvJWW6AfYlDBQyDV5DClI2m5sAmK+OIO7s59XfsRsWHp02jAJrRadPRGTt6SQ=="],
-
-    "@comunica/actor-query-operation-service/lru-cache": ["lru-cache@10.4.3", "", {}, "sha512-JNAzZcXrCt42VGLuYz0zfAzDfAvJWW6AfYlDBQyDV5DClI2m5sAmK+OIO7s59XfsRsWHp02jAJrRadPRGTt6SQ=="],
-
     "@comunica/actor-query-process-explain-physical/rdf-string": ["rdf-string@1.6.3", "", { "dependencies": { "@rdfjs/types": "*", "rdf-data-factory": "^1.1.0" } }, "sha512-HIVwQ2gOqf+ObsCLSUAGFZMIl3rh9uGcRf1KbM85UDhKqP+hy6qj7Vz8FKt3GA54RiThqK3mNcr66dm1LP0+6g=="],
 
     "@comunica/actor-query-result-serialize-json/rdf-string": ["rdf-string@1.6.3", "", { "dependencies": { "@rdfjs/types": "*", "rdf-data-factory": "^1.1.0" } }, "sha512-HIVwQ2gOqf+ObsCLSUAGFZMIl3rh9uGcRf1KbM85UDhKqP+hy6qj7Vz8FKt3GA54RiThqK3mNcr66dm1LP0+6g=="],
@@ -4046,13 +4027,9 @@
 
     "@comunica/actor-query-result-serialize-table/rdf-terms": ["rdf-terms@1.11.0", "", { "dependencies": { "@rdfjs/types": "*", "rdf-data-factory": "^1.1.0", "rdf-string": "^1.6.0" } }, "sha512-iKlVgnMopRKl9pHVNrQrax7PtZKRCT/uJIgYqvuw1VVQb88zDvurtDr1xp0rt7N9JtKtFwUXoIQoEsjyRo20qQ=="],
 
-    "@comunica/actor-query-source-identify-hypermedia/lru-cache": ["lru-cache@10.4.3", "", {}, "sha512-JNAzZcXrCt42VGLuYz0zfAzDfAvJWW6AfYlDBQyDV5DClI2m5sAmK+OIO7s59XfsRsWHp02jAJrRadPRGTt6SQ=="],
-
     "@comunica/actor-query-source-identify-hypermedia-qpf/rdf-string": ["rdf-string@1.6.3", "", { "dependencies": { "@rdfjs/types": "*", "rdf-data-factory": "^1.1.0" } }, "sha512-HIVwQ2gOqf+ObsCLSUAGFZMIl3rh9uGcRf1KbM85UDhKqP+hy6qj7Vz8FKt3GA54RiThqK3mNcr66dm1LP0+6g=="],
 
     "@comunica/actor-query-source-identify-hypermedia-qpf/rdf-terms": ["rdf-terms@1.11.0", "", { "dependencies": { "@rdfjs/types": "*", "rdf-data-factory": "^1.1.0", "rdf-string": "^1.6.0" } }, "sha512-iKlVgnMopRKl9pHVNrQrax7PtZKRCT/uJIgYqvuw1VVQb88zDvurtDr1xp0rt7N9JtKtFwUXoIQoEsjyRo20qQ=="],
-
-    "@comunica/actor-query-source-identify-hypermedia-sparql/lru-cache": ["lru-cache@10.4.3", "", {}, "sha512-JNAzZcXrCt42VGLuYz0zfAzDfAvJWW6AfYlDBQyDV5DClI2m5sAmK+OIO7s59XfsRsWHp02jAJrRadPRGTt6SQ=="],
 
     "@comunica/actor-query-source-identify-hypermedia-sparql/rdf-terms": ["rdf-terms@1.11.0", "", { "dependencies": { "@rdfjs/types": "*", "rdf-data-factory": "^1.1.0", "rdf-string": "^1.6.0" } }, "sha512-iKlVgnMopRKl9pHVNrQrax7PtZKRCT/uJIgYqvuw1VVQb88zDvurtDr1xp0rt7N9JtKtFwUXoIQoEsjyRo20qQ=="],
 
@@ -4074,8 +4051,6 @@
 
     "@comunica/actor-rdf-serialize-n3/n3": ["n3@1.26.0", "", { "dependencies": { "buffer": "^6.0.3", "readable-stream": "^4.0.0" } }, "sha512-SQknS0ua90rN+3RHuk8BeIqeYyqIH/+ecViZxX08jR4j6MugqWRjtONl3uANG/crWXnOM2WIqBJtjIhVYFha+w=="],
 
-    "@comunica/actor-rdf-update-quads-hypermedia/lru-cache": ["lru-cache@10.4.3", "", {}, "sha512-JNAzZcXrCt42VGLuYz0zfAzDfAvJWW6AfYlDBQyDV5DClI2m5sAmK+OIO7s59XfsRsWHp02jAJrRadPRGTt6SQ=="],
-
     "@comunica/actor-rdf-update-quads-rdfjs-store/rdf-string": ["rdf-string@1.6.3", "", { "dependencies": { "@rdfjs/types": "*", "rdf-data-factory": "^1.1.0" } }, "sha512-HIVwQ2gOqf+ObsCLSUAGFZMIl3rh9uGcRf1KbM85UDhKqP+hy6qj7Vz8FKt3GA54RiThqK3mNcr66dm1LP0+6g=="],
 
     "@comunica/bus-bindings-aggregator-factory/rdf-string": ["rdf-string@1.6.3", "", { "dependencies": { "@rdfjs/types": "*", "rdf-data-factory": "^1.1.0" } }, "sha512-HIVwQ2gOqf+ObsCLSUAGFZMIl3rh9uGcRf1KbM85UDhKqP+hy6qj7Vz8FKt3GA54RiThqK3mNcr66dm1LP0+6g=="],
@@ -4090,11 +4065,7 @@
 
     "@comunica/context-entries/jsonld-context-parser": ["jsonld-context-parser@2.4.0", "", { "dependencies": { "@types/http-link-header": "^1.0.1", "@types/node": "^18.0.0", "cross-fetch": "^3.0.6", "http-link-header": "^1.0.2", "relative-to-absolute-iri": "^1.0.5" }, "bin": { "jsonld-context-parse": "bin/jsonld-context-parse.js" } }, "sha512-ZYOfvh525SdPd9ReYY58dxB3E2RUEU4DJ6ZibO8AitcowPeBH4L5rCAitE2om5G1P+HMEgYEYEr4EZKbVN4tpA=="],
 
-    "@comunica/types/lru-cache": ["lru-cache@10.4.3", "", {}, "sha512-JNAzZcXrCt42VGLuYz0zfAzDfAvJWW6AfYlDBQyDV5DClI2m5sAmK+OIO7s59XfsRsWHp02jAJrRadPRGTt6SQ=="],
-
     "@comunica/utils-bindings-factory/rdf-string": ["rdf-string@1.6.3", "", { "dependencies": { "@rdfjs/types": "*", "rdf-data-factory": "^1.1.0" } }, "sha512-HIVwQ2gOqf+ObsCLSUAGFZMIl3rh9uGcRf1KbM85UDhKqP+hy6qj7Vz8FKt3GA54RiThqK3mNcr66dm1LP0+6g=="],
-
-    "@comunica/utils-expression-evaluator/lru-cache": ["lru-cache@10.4.3", "", {}, "sha512-JNAzZcXrCt42VGLuYz0zfAzDfAvJWW6AfYlDBQyDV5DClI2m5sAmK+OIO7s59XfsRsWHp02jAJrRadPRGTt6SQ=="],
 
     "@comunica/utils-expression-evaluator/rdf-data-factory": ["rdf-data-factory@1.1.3", "", { "dependencies": { "@rdfjs/types": "^1.0.0" } }, "sha512-ny6CI7m2bq4lfQQmDYvcb2l1F9KtGwz9chipX4oWu2aAtVoXjb7k3d8J1EsgAsEbMXnBipB/iuRen5H2fwRWWQ=="],
 
@@ -4197,6 +4168,8 @@
     "@rdfjs/serializer-ntriples/@rdfjs/to-ntriples": ["@rdfjs/to-ntriples@1.0.2", "", {}, "sha512-ngw5XAaGHjgGiwWWBPGlfdCclHftonmbje5lMys4G2j4NvfExraPIuRZgjSnd5lg4dnulRVUll8tRbgKO+7EDA=="],
 
     "@rubensworks/solid-client-authn-isomorphic/@inrupt/solid-client-authn-node": ["@inrupt/solid-client-authn-node@1.17.5", "", { "dependencies": { "@inrupt/solid-client-authn-core": "^1.17.5", "@inrupt/universal-fetch": "^1.0.1", "jose": "^4.15.4", "openid-client": "~5.5.0", "uuid": "^9.0.1" } }, "sha512-lY2H/Uwy4vemKr2uvQ76e1QbiWZ6oevLzqh3K3JHwRLSh1CSLBNSfNKRiTTWNHOfPBGhBuwL5amA5yl4y208rQ=="],
+
+    "@solid/access-token-verifier/lru-cache": ["lru-cache@6.0.0", "", { "dependencies": { "yallist": "^4.0.0" } }, "sha512-Jo6dJ04CmSjuznwJSS3pUeWmd/H0ffTlkXXgwZi+eq1UCmqQwCh+eLsYOYCwY991i2Fah4h1BEMCx4qThGbsiA=="],
 
     "@solid/access-token-verifier/n3": ["n3@1.26.0", "", { "dependencies": { "buffer": "^6.0.3", "readable-stream": "^4.0.0" } }, "sha512-SQknS0ua90rN+3RHuk8BeIqeYyqIH/+ecViZxX08jR4j6MugqWRjtONl3uANG/crWXnOM2WIqBJtjIhVYFha+w=="],
 
@@ -4364,6 +4337,8 @@
 
     "componentsjs/rdf-object": ["rdf-object@3.0.0", "", { "dependencies": { "jsonld-context-parser": "^3.0.0", "rdf-data-factory": "^2.0.1", "rdf-string": "^2.0.0", "streamify-array": "^1.0.1" } }, "sha512-qefryIRh1d9gqZUKp2qQwzIWLbmQspsc2bvVoOCCp126MZmKubcUTigHiMlCrUI9g7MDCrdTFAwcAal1lVR09A=="],
 
+    "componentsjs-generator/lru-cache": ["lru-cache@6.0.0", "", { "dependencies": { "yallist": "^4.0.0" } }, "sha512-Jo6dJ04CmSjuznwJSS3pUeWmd/H0ffTlkXXgwZi+eq1UCmqQwCh+eLsYOYCwY991i2Fah4h1BEMCx4qThGbsiA=="],
+
     "compress-commons/readable-stream": ["readable-stream@3.6.2", "", { "dependencies": { "inherits": "^2.0.3", "string_decoder": "^1.1.1", "util-deprecate": "^1.0.1" } }, "sha512-9u/sniCrY3D5WdsERHzHE4G2YCXqoG5FTHUiCC4SIbr6XcLZBY05ya9EKjYek9O5xOAwjGq+1JdGBAS7Q9ScoA=="],
 
     "concat-stream/readable-stream": ["readable-stream@2.3.8", "", { "dependencies": { "core-util-is": "~1.0.0", "inherits": "~2.0.3", "isarray": "~1.0.0", "process-nextick-args": "~2.0.0", "safe-buffer": "~5.1.1", "string_decoder": "~1.1.1", "util-deprecate": "~1.0.1" } }, "sha512-8p0AUk4XODgIewSi0l8Epjs+EVnWiK7NoDIEGU0HhE7+ZyY8D1IMY7odu5lRrFXGg71L15KG8QrPmum45RTtdA=="],
@@ -4458,13 +4433,13 @@
 
     "jsonfile/universalify": ["universalify@2.0.1", "", {}, "sha512-gptHNQghINnc/vTGIk0SOFGFNXw7JVrlRUtConJRlvaw6DuX0wO5Jeko9sWrMBhh+PsYAZ7oXAiOnf/UKogyiw=="],
 
+    "jsonld/lru-cache": ["lru-cache@6.0.0", "", { "dependencies": { "yallist": "^4.0.0" } }, "sha512-Jo6dJ04CmSjuznwJSS3pUeWmd/H0ffTlkXXgwZi+eq1UCmqQwCh+eLsYOYCwY991i2Fah4h1BEMCx4qThGbsiA=="],
+
     "jsonld-context-parser/@types/node": ["@types/node@18.19.130", "", { "dependencies": { "undici-types": "~5.26.4" } }, "sha512-GRaXQx6jGfL8sKfaIDD6OupbIHBr9jv7Jnaml9tB7l4v068PAOXqfcujMMo5PhbIs6ggR1XODELqahT2R8v0fg=="],
 
     "lazystream/readable-stream": ["readable-stream@2.3.8", "", { "dependencies": { "core-util-is": "~1.0.0", "inherits": "~2.0.3", "isarray": "~1.0.0", "process-nextick-args": "~2.0.0", "safe-buffer": "~5.1.1", "string_decoder": "~1.1.1", "util-deprecate": "~1.0.1" } }, "sha512-8p0AUk4XODgIewSi0l8Epjs+EVnWiK7NoDIEGU0HhE7+ZyY8D1IMY7odu5lRrFXGg71L15KG8QrPmum45RTtdA=="],
 
     "log-symbols/chalk": ["chalk@4.1.2", "", { "dependencies": { "ansi-styles": "^4.1.0", "supports-color": "^7.1.0" } }, "sha512-oKnbhFyRIXpUuez8iBMmyEa4nbj4IOQyuhc/wy9kY7/WVPcwIO9VA668Pu8RkO7+0G76SLROeyw9CpQ061i4mA=="],
-
-    "lru-cache/yallist": ["yallist@4.0.0", "", {}, "sha512-3wdGidZyq5PB084XLES5TpOSRA3wjXAlIWMhum2kRcv/41Sn2emQ0dycQW4uZXLejwKvg6EsvbdlVL+FYEct7A=="],
 
     "make-fetch-happen/http-proxy-agent": ["http-proxy-agent@5.0.0", "", { "dependencies": { "@tootallnate/once": "2", "agent-base": "6", "debug": "4" } }, "sha512-n2hY8YdoRE1i7r6M0w9DIw5GgZN0G25P8zLCRQ8rjXtTU3vsNFBI/vWK/UIeE6g5MUUz6avwAPXmL6Fy9D/90w=="],
 
@@ -4520,6 +4495,8 @@
 
     "openid-client/jose": ["jose@4.15.9", "", {}, "sha512-1vUQX+IdDMVPj4k8kOxgUqlcK518yluMuGZwqlr44FS1ppZB/5GWh4rZG89erpOBOJjU/OBsnCVFfapsRz6nEA=="],
 
+    "openid-client/lru-cache": ["lru-cache@6.0.0", "", { "dependencies": { "yallist": "^4.0.0" } }, "sha512-Jo6dJ04CmSjuznwJSS3pUeWmd/H0ffTlkXXgwZi+eq1UCmqQwCh+eLsYOYCwY991i2Fah4h1BEMCx4qThGbsiA=="],
+
     "openid-client/object-hash": ["object-hash@2.2.0", "", {}, "sha512-gScRMn0bS5fH+IuwyIFgnh9zBdo4DV+6GhygmWM9HyNJSgS0hScp1f5vjtm7oIIOiT9trXrShAkLFSc2IqKNgw=="],
 
     "ora/chalk": ["chalk@4.1.2", "", { "dependencies": { "ansi-styles": "^4.1.0", "supports-color": "^7.1.0" } }, "sha512-oKnbhFyRIXpUuez8iBMmyEa4nbj4IOQyuhc/wy9kY7/WVPcwIO9VA668Pu8RkO7+0G76SLROeyw9CpQ061i4mA=="],
@@ -4531,8 +4508,6 @@
     "p-retry/retry": ["retry@0.13.1", "", {}, "sha512-XQBQ3I8W1Cge0Seh+6gjj03LbmRFWuoszgK9ooCpwYIrhhoO80pfq4cUkU5DkknwfOfFteRwlZ56PYOGYyFWdg=="],
 
     "parse5/entities": ["entities@6.0.1", "", {}, "sha512-aN97NXWF6AWBTahfVOIrB/NShkzi5H7F9r1s9mD3cDj4Ko5f2qhhVoYMibXF7GlLveb/D2ioWay8lxI97Ven3g=="],
-
-    "path-scurry/lru-cache": ["lru-cache@10.4.3", "", {}, "sha512-JNAzZcXrCt42VGLuYz0zfAzDfAvJWW6AfYlDBQyDV5DClI2m5sAmK+OIO7s59XfsRsWHp02jAJrRadPRGTt6SQ=="],
 
     "pkg-types/pathe": ["pathe@2.0.3", "", {}, "sha512-WUjGcAqP1gQacoQe+OBJsFA7Ld4DyXuUIjZ5cc75cLHvJ7dtNsTugphxIADwspS+AraAUePCKrSVtPLFj/F88w=="],
 
@@ -4806,6 +4781,8 @@
 
     "@rubensworks/solid-client-authn-isomorphic/@inrupt/solid-client-authn-node/uuid": ["uuid@9.0.1", "", { "bin": { "uuid": "dist/bin/uuid" } }, "sha512-b+1eJOlsR9K8HJpow9Ok3fiWOWSIcIzXodvv0rQjVoOVNpWMpxf1wZNpt4y9h10odCNrqnYp1OBzRktckBe3sA=="],
 
+    "@solid/access-token-verifier/lru-cache/yallist": ["yallist@4.0.0", "", {}, "sha512-3wdGidZyq5PB084XLES5TpOSRA3wjXAlIWMhum2kRcv/41Sn2emQ0dycQW4uZXLejwKvg6EsvbdlVL+FYEct7A=="],
+
     "@solid/access-token-verifier/node-fetch/whatwg-url": ["whatwg-url@5.0.0", "", { "dependencies": { "tr46": "~0.0.3", "webidl-conversions": "^3.0.0" } }, "sha512-saE57nupxk6v3HY35+jzBwYa0rKSy0XR8JSxZPwgLr7ys0IBzhGviA1/TUGJLmSVqs8pb9AnvICXEuOHLprYTw=="],
 
     "@solid/community-server/@rdfjs/types/@types/node": ["@types/node@24.13.3", "", { "dependencies": { "undici-types": "~7.18.0" } }, "sha512-Dh8vAsV36ig5wa9OX4pXvMc9D3Veibfw2wix0CUwYODLD8nkj9UsLjASr49nPg+2eKzxhBV+v7L8pXvT4e639Q=="],
@@ -4970,6 +4947,8 @@
 
     "app-builder-lib/fs-extra/universalify": ["universalify@2.0.1", "", {}, "sha512-gptHNQghINnc/vTGIk0SOFGFNXw7JVrlRUtConJRlvaw6DuX0wO5Jeko9sWrMBhh+PsYAZ7oXAiOnf/UKogyiw=="],
 
+    "app-builder-lib/hosted-git-info/lru-cache": ["lru-cache@6.0.0", "", { "dependencies": { "yallist": "^4.0.0" } }, "sha512-Jo6dJ04CmSjuznwJSS3pUeWmd/H0ffTlkXXgwZi+eq1UCmqQwCh+eLsYOYCwY991i2Fah4h1BEMCx4qThGbsiA=="],
+
     "app-builder-lib/minimatch/brace-expansion": ["brace-expansion@5.0.9", "", { "dependencies": { "balanced-match": "^4.0.2" } }, "sha512-ScQ4IuvIEF1TMlP7Zt+vjJ//9zlPb2SDcxWxM3bk8s6t6GGdJ7KO1dCcTidOPJKePW30LE/2cT7wCyPho9/Wxg=="],
 
     "app-builder-lib/tar/chownr": ["chownr@2.0.0", "", {}, "sha512-bIomtDF5KGpdogkLd9VspvFzk9KfpyyGlS8YFVZl7TGPBHL5snIOnxeshwVgPteQ9b4Eydl+pVbIyE1DcvCWgQ=="],
@@ -5006,6 +4985,8 @@
 
     "color/color-convert/color-name": ["color-name@2.1.1", "", {}, "sha512-p2FdgwVx1a9yWBHP2wI0VgShkDpgN4kZISkxdNipGBJWpa5G6b04OINlVWCyJj0JmfvcPrgqt95E9k8yvaOJFg=="],
 
+    "componentsjs-generator/lru-cache/yallist": ["yallist@4.0.0", "", {}, "sha512-3wdGidZyq5PB084XLES5TpOSRA3wjXAlIWMhum2kRcv/41Sn2emQ0dycQW4uZXLejwKvg6EsvbdlVL+FYEct7A=="],
+
     "componentsjs/@types/node/undici-types": ["undici-types@5.26.5", "", {}, "sha512-JlCMO+ehdEIKqlFxk6IfVoAUVmgz7cU7zD/h9XZ0qzeosSHmUJVOzSQvvYSYWXkFXC+IfLKSIffhv0sVZup6pA=="],
 
     "concat-stream/readable-stream/isarray": ["isarray@1.0.0", "", {}, "sha512-VLghIWNM6ELQzo7zwmcg0NmTVyWKYjvIeM83yjp0wRDTmUnrM678fQbcKBo6n2CJEF0szoG//ytg+TKla89ALQ=="],
@@ -5025,8 +5006,6 @@
     "cssstyle/@asamuzakjp/css-color/@csstools/css-parser-algorithms": ["@csstools/css-parser-algorithms@3.0.5", "", { "peerDependencies": { "@csstools/css-tokenizer": "^3.0.4" } }, "sha512-DaDeUkXZKjdGhgYaHNJTV9pV7Y9B3b644jCLs9Upc3VeNGg6LWARAT6O+Q+/COo+2gg/bM5rhpMAtf70WqfBdQ=="],
 
     "cssstyle/@asamuzakjp/css-color/@csstools/css-tokenizer": ["@csstools/css-tokenizer@3.0.4", "", {}, "sha512-Vd/9EVDiu6PPJt9yAh6roZP6El1xHrdvIVGjyBsHR0RYwNHgL7FJPyIIW4fANJNG6FtyZfvlRPpFI4ZM/lubvw=="],
-
-    "cssstyle/@asamuzakjp/css-color/lru-cache": ["lru-cache@10.4.3", "", {}, "sha512-JNAzZcXrCt42VGLuYz0zfAzDfAvJWW6AfYlDBQyDV5DClI2m5sAmK+OIO7s59XfsRsWHp02jAJrRadPRGTt6SQ=="],
 
     "dir-compare/minimatch/brace-expansion": ["brace-expansion@1.1.18", "", { "dependencies": { "balanced-match": "^1.0.0", "concat-map": "0.0.1" } }, "sha512-Edep/X9fGqVNmzKBVsDYIOtD+z1tuezV70LBjdCst9Tqu76lsnvRiZ6oTic1n+/BIwX6QDGAO94PN4N2SADvtw=="],
 
@@ -5084,6 +5063,8 @@
 
     "jsonld-context-parser/@types/node/undici-types": ["undici-types@5.26.5", "", {}, "sha512-JlCMO+ehdEIKqlFxk6IfVoAUVmgz7cU7zD/h9XZ0qzeosSHmUJVOzSQvvYSYWXkFXC+IfLKSIffhv0sVZup6pA=="],
 
+    "jsonld/lru-cache/yallist": ["yallist@4.0.0", "", {}, "sha512-3wdGidZyq5PB084XLES5TpOSRA3wjXAlIWMhum2kRcv/41Sn2emQ0dycQW4uZXLejwKvg6EsvbdlVL+FYEct7A=="],
+
     "lazystream/readable-stream/isarray": ["isarray@1.0.0", "", {}, "sha512-VLghIWNM6ELQzo7zwmcg0NmTVyWKYjvIeM83yjp0wRDTmUnrM678fQbcKBo6n2CJEF0szoG//ytg+TKla89ALQ=="],
 
     "lazystream/readable-stream/safe-buffer": ["safe-buffer@5.1.2", "", {}, "sha512-Gd2UZBJDkXlY7GbJxfsE8/nvKkUEU1G38c1siN6QP6a9PT9MmHB8GnpscSmMJSoF8LOIrt8ud/wPtojys4G6+g=="],
@@ -5127,6 +5108,8 @@
     "node-gyp/tar/minizlib": ["minizlib@2.1.2", "", { "dependencies": { "minipass": "^3.0.0", "yallist": "^4.0.0" } }, "sha512-bAxsR8BVfj60DWXHE3u30oHzfl4G7khkSuPW+qvpd7jFRHm7dLxOjUk1EHACJ/hxLY8phGJ0YhYHZo7jil7Qdg=="],
 
     "node-gyp/tar/yallist": ["yallist@4.0.0", "", {}, "sha512-3wdGidZyq5PB084XLES5TpOSRA3wjXAlIWMhum2kRcv/41Sn2emQ0dycQW4uZXLejwKvg6EsvbdlVL+FYEct7A=="],
+
+    "openid-client/lru-cache/yallist": ["yallist@4.0.0", "", {}, "sha512-3wdGidZyq5PB084XLES5TpOSRA3wjXAlIWMhum2kRcv/41Sn2emQ0dycQW4uZXLejwKvg6EsvbdlVL+FYEct7A=="],
 
     "ora/chalk/ansi-styles": ["ansi-styles@4.3.0", "", { "dependencies": { "color-convert": "^2.0.1" } }, "sha512-zbB9rCJAT1rbjiVDb2hqKFHNYLxgtk8NURxZ3IZwD3F6NtxbXZQCnnSi1Lkx+IDohdPlFp222wVALIheZJQSEg=="],
 
@@ -5276,6 +5259,8 @@
 
     "@rdfjs/parser-jsonld/jsonld-streaming-parser/rdf-data-factory/@rdfjs/types": ["@rdfjs/types@1.1.2", "", { "dependencies": { "@types/node": "*" } }, "sha512-wqpOJK1QCbmsGNtyzYnojPU8gRDPid2JO0Q0kMtb4j65xhCK880cnKAfEOwC+dX85VJcCByQx5zOwyyfCjDJsg=="],
 
+    "@rubensworks/solid-client-authn-isomorphic/@inrupt/solid-client-authn-node/openid-client/lru-cache": ["lru-cache@6.0.0", "", { "dependencies": { "yallist": "^4.0.0" } }, "sha512-Jo6dJ04CmSjuznwJSS3pUeWmd/H0ffTlkXXgwZi+eq1UCmqQwCh+eLsYOYCwY991i2Fah4h1BEMCx4qThGbsiA=="],
+
     "@rubensworks/solid-client-authn-isomorphic/@inrupt/solid-client-authn-node/openid-client/object-hash": ["object-hash@2.2.0", "", {}, "sha512-gScRMn0bS5fH+IuwyIFgnh9zBdo4DV+6GhygmWM9HyNJSgS0hScp1f5vjtm7oIIOiT9trXrShAkLFSc2IqKNgw=="],
 
     "@solid/access-token-verifier/node-fetch/whatwg-url/tr46": ["tr46@0.0.3", "", {}, "sha512-N3WMsuqV66lT30CrXNbEjx4GEwlow3v6rr4mCcv6prnfwhS01rkgyFdjPNBYd9br7LpXV1+Emh01fHnq2Gdgrw=="],
@@ -5315,6 +5300,8 @@
     "@undefineds.co/solid-sdk/vitest/@vitest/expect/chai": ["chai@6.2.2", "", {}, "sha512-NUPRluOfOiTKBKvWPtSD4PhFvWCqOi0BGStNWs57X9js7XGTprSmFoz5F0tWhR4WPjNeR9jXqdC7/UpSJTnlRg=="],
 
     "@undefineds.co/tasks/vitest/@vitest/expect/chai": ["chai@6.2.2", "", {}, "sha512-NUPRluOfOiTKBKvWPtSD4PhFvWCqOi0BGStNWs57X9js7XGTprSmFoz5F0tWhR4WPjNeR9jXqdC7/UpSJTnlRg=="],
+
+    "app-builder-lib/hosted-git-info/lru-cache/yallist": ["yallist@4.0.0", "", {}, "sha512-3wdGidZyq5PB084XLES5TpOSRA3wjXAlIWMhum2kRcv/41Sn2emQ0dycQW4uZXLejwKvg6EsvbdlVL+FYEct7A=="],
 
     "app-builder-lib/tar/minizlib/minipass": ["minipass@3.3.6", "", { "dependencies": { "yallist": "^4.0.0" } }, "sha512-DxiNidxSEK+tHG6zOIklvNOwm3hvCrbUrdtzY74U6HKTJxvIDfOUL5W5P2Ghd3DTkhhKPYGqeNUIh5qcM4YBfw=="],
 
@@ -5473,6 +5460,8 @@
     "@opentelemetry/resource-detector-gcp/gcp-metadata/gaxios/rimraf/glob": ["glob@10.5.0", "", { "dependencies": { "foreground-child": "^3.1.0", "jackspeak": "^3.1.2", "minimatch": "^9.0.4", "minipass": "^7.1.2", "package-json-from-dist": "^1.0.0", "path-scurry": "^1.11.1" }, "bin": { "glob": "dist/esm/bin.mjs" } }, "sha512-DfXN8DfhJ7NH3Oe7cFmu3NCu1wKbkReJ8TorzSAFbSKrlNaQSKfIzqYqVY8zlbs2NLBbWpRiU52GX2PbaBVNkg=="],
 
     "@rdfjs/parser-jsonld/jsonld-streaming-parser/jsonld-context-parser/@types/node/undici-types": ["undici-types@5.26.5", "", {}, "sha512-JlCMO+ehdEIKqlFxk6IfVoAUVmgz7cU7zD/h9XZ0qzeosSHmUJVOzSQvvYSYWXkFXC+IfLKSIffhv0sVZup6pA=="],
+
+    "@rubensworks/solid-client-authn-isomorphic/@inrupt/solid-client-authn-node/openid-client/lru-cache/yallist": ["yallist@4.0.0", "", {}, "sha512-3wdGidZyq5PB084XLES5TpOSRA3wjXAlIWMhum2kRcv/41Sn2emQ0dycQW4uZXLejwKvg6EsvbdlVL+FYEct7A=="],
 
     "@solid/community-server/cross-fetch/node-fetch/whatwg-url/tr46": ["tr46@0.0.3", "", {}, "sha512-N3WMsuqV66lT30CrXNbEjx4GEwlow3v6rr4mCcv6prnfwhS01rkgyFdjPNBYd9br7LpXV1+Emh01fHnq2Gdgrw=="],
 

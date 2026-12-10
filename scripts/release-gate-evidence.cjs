@@ -754,7 +754,7 @@ function runRootCompatLane(args) {
     for (let index = 0; index < commands.length; index++) {
       const phase = ROOT_COMPAT_PHASES[index], command = commands[index];
       let supplyInput;
-      if (phase === 'install' && lane.runtime === 'bun') {
+      if (phase === 'install') {
         const observation = compatSourceObservation(uiBefore, uiEvidence);
         const sourceAfterBuildStatus = execFileSync('git', ['status', '--porcelain', '--untracked-files=all', '--no-renames'], { encoding: 'utf8' }).trimEnd();
         const uiChanges = verifyCompatSourceObservation(sourceAfterBuildStatus, observation);
@@ -790,11 +790,11 @@ function runRootCompatLane(args) {
         if (lane.runtime === 'bun') {
           try { receipt.registryMetadata = { path: 'registry.metadata.json', ...compatFile(path.join(out, 'registry.metadata.json')) }; }
           catch { receipt.registryMetadata = { status: 'unavailable' }; }
-          try { receipt.registrySupply = { path: 'registry-supply/publication.original.json', ...compatFile(path.join(out, 'registry-supply/publication.original.json')) }; }
-          catch { receipt.registrySupply = { status: 'unavailable' }; }
-          try { receipt.registryBundleProof = { path: 'registry-supply/bundle-proof.json', ...compatFile(path.join(out, 'registry-supply/bundle-proof.json')) }; }
-          catch { receipt.registryBundleProof = { status: 'unavailable' }; }
         } else receipt.registryMetadata = { status: 'not-applicable' };
+        try { receipt.registrySupply = { path: 'registry-supply/publication.original.json', ...compatFile(path.join(out, 'registry-supply/publication.original.json')) }; }
+        catch { receipt.registrySupply = { status: 'unavailable' }; }
+        try { receipt.registryBundleProof = { path: 'registry-supply/bundle-proof.json', ...compatFile(path.join(out, 'registry-supply/bundle-proof.json')) }; }
+        catch { receipt.registryBundleProof = { status: 'unavailable' }; }
       }
       console.log(`[legacy-root-compat] ${lane.id} ${phase}: exit=${result.status} signal=${result.signal}`);
       if (result.error || result.status !== 0 || result.signal) fail(`legacy root compat failed: ${lane.id}/${phase}`);
@@ -883,7 +883,7 @@ function verifyRootCompat(args) {
     if (!retainedStat.isDirectory() || retainedStat.isSymbolicLink()) fail('compat retained archive directory invalid');
     const retained = compatFile(path.join(directory, archive.path), true);
     if (retained.bytes !== archive.bytes || retained.sha256 !== archive.sha256 || retained.integrity !== archive.integrity) fail('compat retained archive mismatch');
-    if (lane.runtime === 'bun') {
+    {
       require('./lib/root-registry-supply.cjs').verifyRetainedSupply(directory, receipt.registrySupply, args.sourceSha, archive);
       const proofRef = receipt.registryBundleProof;
       if (proofRef?.path !== 'registry-supply/bundle-proof.json') fail('compat original bundle proof missing');

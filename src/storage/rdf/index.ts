@@ -71,7 +71,6 @@ export {
   type LocalQleverRuntimeErrorCode,
 } from './LocalQleverNativeSparqlClient';
 export { QleverSparqlEngine } from './QleverSparqlEngine';
-export { RdfQuerySparqlEngine } from './RdfQuerySparqlEngine';
 export { EmbeddedRdfSparqlEngine } from './EmbeddedRdfSparqlEngine';
 export {
   PostgresRdfEngine,

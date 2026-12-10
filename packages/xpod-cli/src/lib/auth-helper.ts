@@ -7,7 +7,7 @@
  * client credentials.
  */
 
-import { authenticate, type PodAuth } from './solid-auth';
+import { authenticate, type PodAuth } from '@undefineds.co/xpod-client';
 import { loadCredentials, isClientCredentials } from './credentials-store';
 
 /**

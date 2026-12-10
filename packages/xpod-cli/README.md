@@ -298,3 +298,5 @@ The legacy `/client` interface retains its real SDK `Session` value and therefor
 `xpod start` 按需安装 CSS/API，并通过 Gateway 组合启动。使用 `xpod start --modules css` 可只启动 CSS；API 单独启动须提供独立的 `--oidcIssuer`。`--mode local|cloud` 同时控制两个子服务的运行模式，已有安装版本保持固定。
 
 启动只使用经安装清单校验的模块入口；模块锁持续到 Gateway 和所有子进程关闭。`/service/stop` 的 202 表示已接受停止请求，实际关闭完成后 CLI 才退出。关闭失败保留模块锁，可再次发送停止信号重试。
+
+`@undefineds.co/xpod-cli/host` provides the same programmatic runtime, helpers and commands without a `Session` value export. Service hosts use this entry when they supply their own authentication SDK through `registerSolidAuthnSdkLoader`; SDK-free operations do not depend on where an optional peer is installed. CJS/ESM payloads, declarations and input/payload fingerprints are included in the normal producer materials. The compatibility `/client` API continues to expose the real peer SDK class.

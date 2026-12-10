@@ -1,0 +1,179 @@
+{
+  "source": "https://pod.example/alice/data.ttl",
+  "document": "@prefix ex: <https://ex/> .\n<#a> a ex:Thing; ex:id \"a\"; ex:name \"Alpha\"@en; ex:score 1 .\n<#b> a ex:Thing; ex:id \"b\"; ex:name \"Beta\"; ex:score 3 .\n<#c> a ex:Thing; ex:id \"c\" .",
+  "records": [
+    {
+      "query": "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nSELECT ?subject ?id ?name ?score WHERE {\n  ?subject rdf:type <https://ex/Thing>.\n  ?subject <https://ex/id> ?id.\n  OPTIONAL { ?subject <https://ex/name> ?name. }\n  OPTIONAL { ?subject <https://ex/score> ?score. }\n}",
+      "sources": [
+        "https://pod.example/alice/data.ttl"
+      ],
+      "result": [
+        "[[\"id\",\"Literal\",\"a\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"name\",\"Literal\",\"Alpha\",\"en\",\"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString\"],[\"score\",\"Literal\",\"1\",\"\",\"http://www.w3.org/2001/XMLSchema#integer\"],[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#a\",\"\",\"\"]]",
+        "[[\"id\",\"Literal\",\"b\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"name\",\"Literal\",\"Beta\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"score\",\"Literal\",\"3\",\"\",\"http://www.w3.org/2001/XMLSchema#integer\"],[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#b\",\"\",\"\"]]",
+        "[[\"id\",\"Literal\",\"c\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#c\",\"\",\"\"]]"
+      ]
+    },
+    {
+      "query": "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nSELECT ?subject ?id ?name ?score WHERE {\n  ?subject rdf:type <https://ex/Thing>.\n  ?subject <https://ex/id> ?id;\n    <https://ex/score> ?score.\n  OPTIONAL { ?subject <https://ex/name> ?name. }\n  FILTER(?score > 1 )\n}",
+      "sources": [
+        "https://pod.example/alice/data.ttl"
+      ],
+      "result": [
+        "[[\"id\",\"Literal\",\"b\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"name\",\"Literal\",\"Beta\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"score\",\"Literal\",\"3\",\"\",\"http://www.w3.org/2001/XMLSchema#integer\"],[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#b\",\"\",\"\"]]"
+      ]
+    },
+    {
+      "query": "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nSELECT ?subject ?id ?name ?score WHERE {\n  ?subject rdf:type <https://ex/Thing>.\n  ?subject <https://ex/id> ?id;\n    <https://ex/score> ?score.\n  OPTIONAL { ?subject <https://ex/name> ?name. }\n  FILTER(?score IN(1 , 3 ))\n}",
+      "sources": [
+        "https://pod.example/alice/data.ttl"
+      ],
+      "result": [
+        "[[\"id\",\"Literal\",\"a\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"name\",\"Literal\",\"Alpha\",\"en\",\"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString\"],[\"score\",\"Literal\",\"1\",\"\",\"http://www.w3.org/2001/XMLSchema#integer\"],[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#a\",\"\",\"\"]]",
+        "[[\"id\",\"Literal\",\"b\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"name\",\"Literal\",\"Beta\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"score\",\"Literal\",\"3\",\"\",\"http://www.w3.org/2001/XMLSchema#integer\"],[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#b\",\"\",\"\"]]"
+      ]
+    },
+    {
+      "query": "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nSELECT ?subject ?id ?name ?score WHERE {\n  ?subject rdf:type <https://ex/Thing>.\n  ?subject <https://ex/id> ?id;\n    <https://ex/name> ?name.\n  OPTIONAL { ?subject <https://ex/score> ?score. }\n  FILTER(?name = \"Beta\")\n}",
+      "sources": [
+        "https://pod.example/alice/data.ttl"
+      ],
+      "result": [
+        "[[\"id\",\"Literal\",\"b\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"name\",\"Literal\",\"Beta\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"score\",\"Literal\",\"3\",\"\",\"http://www.w3.org/2001/XMLSchema#integer\"],[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#b\",\"\",\"\"]]"
+      ]
+    },
+    {
+      "query": "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nSELECT ?subject ?id ?name ?score WHERE {\n  ?subject rdf:type <https://ex/Thing>.\n  ?subject <https://ex/id> ?id.\n  OPTIONAL { ?subject <https://ex/name> ?name. }\n  OPTIONAL { ?subject <https://ex/score> ?score. }\n}\nORDER BY DESC (?name)\nOFFSET 1\nLIMIT 2",
+      "sources": [
+        "https://pod.example/alice/data.ttl"
+      ],
+      "result": [
+        "[[\"id\",\"Literal\",\"a\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"name\",\"Literal\",\"Alpha\",\"en\",\"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString\"],[\"score\",\"Literal\",\"1\",\"\",\"http://www.w3.org/2001/XMLSchema#integer\"],[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#a\",\"\",\"\"]]",
+        "[[\"id\",\"Literal\",\"c\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#c\",\"\",\"\"]]"
+      ]
+    },
+    {
+      "query": "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nSELECT DISTINCT ?subject ?name WHERE {\n  ?subject rdf:type <https://ex/Thing>.\n  OPTIONAL { ?subject <https://ex/name> ?name. }\n}",
+      "sources": [
+        "https://pod.example/alice/data.ttl"
+      ],
+      "result": [
+        "[[\"name\",\"Literal\",\"Alpha\",\"en\",\"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString\"],[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#a\",\"\",\"\"]]",
+        "[[\"name\",\"Literal\",\"Beta\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#b\",\"\",\"\"]]",
+        "[[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#c\",\"\",\"\"]]"
+      ]
+    },
+    {
+      "query": "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nSELECT ?subject ?id ?name ?score WHERE {\n  ?subject rdf:type <https://ex/Thing>.\n  ?subject <https://ex/id> ?id.\n  OPTIONAL { ?subject <https://ex/name> ?name. }\n  OPTIONAL { ?subject <https://ex/score> ?score. }\n}",
+      "sources": [
+        "https://pod.example/alice/data.ttl"
+      ],
+      "result": [
+        "[[\"id\",\"Literal\",\"a\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"name\",\"Literal\",\"Alpha\",\"en\",\"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString\"],[\"score\",\"Literal\",\"1\",\"\",\"http://www.w3.org/2001/XMLSchema#integer\"],[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#a\",\"\",\"\"]]",
+        "[[\"id\",\"Literal\",\"b\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"name\",\"Literal\",\"Beta\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"score\",\"Literal\",\"3\",\"\",\"http://www.w3.org/2001/XMLSchema#integer\"],[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#b\",\"\",\"\"]]",
+        "[[\"id\",\"Literal\",\"c\",\"\",\"http://www.w3.org/2001/XMLSchema#string\"],[\"subject\",\"NamedNode\",\"https://pod.example/alice/data.ttl#c\",\"\",\"\"]]"
+      ]
+    }
+  ],
+  "rows": [
+    [
+      {
+        "id": "a",
+        "subject": "https://pod.example/alice/data.ttl#a",
+        "name": "Alpha",
+        "score": 1,
+        "@id": "https://pod.example/alice/data.ttl#a",
+        "uri": "https://pod.example/alice/data.ttl#a"
+      },
+      {
+        "id": "b",
+        "subject": "https://pod.example/alice/data.ttl#b",
+        "name": "Beta",
+        "score": 3,
+        "@id": "https://pod.example/alice/data.ttl#b",
+        "uri": "https://pod.example/alice/data.ttl#b"
+      },
+      {
+        "id": "c",
+        "subject": "https://pod.example/alice/data.ttl#c",
+        "@id": "https://pod.example/alice/data.ttl#c",
+        "uri": "https://pod.example/alice/data.ttl#c"
+      }
+    ],
+    [
+      {
+        "score": 3,
+        "subject": "https://pod.example/alice/data.ttl#b",
+        "id": "b",
+        "name": "Beta",
+        "@id": "https://pod.example/alice/data.ttl#b",
+        "uri": "https://pod.example/alice/data.ttl#b"
+      }
+    ],
+    [
+      {
+        "score": 1,
+        "subject": "https://pod.example/alice/data.ttl#a",
+        "id": "a",
+        "name": "Alpha",
+        "@id": "https://pod.example/alice/data.ttl#a",
+        "uri": "https://pod.example/alice/data.ttl#a"
+      },
+      {
+        "score": 3,
+        "subject": "https://pod.example/alice/data.ttl#b",
+        "id": "b",
+        "name": "Beta",
+        "@id": "https://pod.example/alice/data.ttl#b",
+        "uri": "https://pod.example/alice/data.ttl#b"
+      }
+    ],
+    [
+      {
+        "id": "b",
+        "subject": "https://pod.example/alice/data.ttl#b",
+        "name": "Beta",
+        "score": 3,
+        "@id": "https://pod.example/alice/data.ttl#b",
+        "uri": "https://pod.example/alice/data.ttl#b"
+      }
+    ],
+    [
+      {
+        "id": "a",
+        "subject": "https://pod.example/alice/data.ttl#a",
+        "name": "Alpha",
+        "score": 1,
+        "@id": "https://pod.example/alice/data.ttl#a",
+        "uri": "https://pod.example/alice/data.ttl#a"
+      },
+      {
+        "id": "c",
+        "subject": "https://pod.example/alice/data.ttl#c",
+        "@id": "https://pod.example/alice/data.ttl#c",
+        "uri": "https://pod.example/alice/data.ttl#c"
+      }
+    ],
+    [
+      {
+        "name": "Alpha"
+      },
+      {
+        "name": "Beta"
+      },
+      {}
+    ],
+    [
+      {
+        "n": 2
+      }
+    ],
+    {
+      "subject": "https://pod.example/alice/data.ttl#b",
+      "@id": "https://pod.example/alice/data.ttl#b",
+      "uri": "https://pod.example/alice/data.ttl#b",
+      "id": "b",
+      "name": "Beta",
+      "score": 3
+    }
+  ]
+}

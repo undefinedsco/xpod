@@ -56,7 +56,7 @@ import type {
 import { variable as rdfVar } from './RdfQueryExecutor';
 import { hasRdfScalarArity, isRdfScalarFunction } from './RdfTermSemantics';
 import { ACTIVE_GRAPH, GRAPH_CATALOG_VARIABLE } from './RdfGraphGroup';
-import { analyzeServerOwnedSparql, DisabledSparqlFeatureError, UnsupportedSparqlQueryError, isQleverContainsWord } from './RdfSparqlBoundary';
+import { analyzeServerOwnedSparql, parseServerOwnedSparql, DisabledSparqlFeatureError, UnsupportedSparqlQueryError, isQleverContainsWord } from './RdfSparqlBoundary';
 
 export { DisabledSparqlFeatureError, UnsupportedSparqlQueryError, sparqlCorrectionForCapability } from './RdfSparqlBoundary';
 export type { SparqlCorrection, SparqlCorrectionAction, SparqlCorrectionTarget, UnsupportedSparqlQueryErrorOptions } from './RdfSparqlBoundary';
@@ -188,12 +188,24 @@ export interface RdfSparqlUpdateCompileOptions {
 
 type RdfSparqlCompileOptions = Pick<RdfNativeSparqlQueryOptions, 'sourceUri' | 'vectorQuery' | 'defaultDataset'> & {
   scopedUnionGraphs?: readonly string[];
+  clientDataset?: boolean;
 };
 
 export class RdfSparqlAdapter {
   private readonly namedPathGraphs = new WeakSet<object>();
   public assertServerOwnedNativeQuery(query: string, basePath: string): void {
     parseEmbeddedSparql(query, basePath);
+  }
+
+  /**
+   * Client documents have already been authorized by the caller's fetch. Their
+   * graph names are not constrained to one server Pod prefix. An empty scope
+   * admits all graph IRIs while physical mode keeps the RDF default graph exact.
+   * Server entrypoints continue to call compile(query, podBase, options).
+   */
+  public compileClientDataset(query: string, baseIRI: string): RdfSparqlCompileResult {
+    const parsed = parseServerOwnedSparql(query, baseIRI);
+    return this.compileWithDataset(parsed, '', { defaultDataset: 'physical', clientDataset: true });
   }
 
   public compile(
@@ -218,6 +230,9 @@ export class RdfSparqlAdapter {
     }
     const from = this.queryFromClause(parsed);
     const datasetScope = this.compileQueryDatasetScope(from, basePath);
+    if (options.clientDataset && from && !from.named?.length) {
+      datasetScope.namedGraph = { $in: [] };
+    }
     if (!from && inheritedNamedGraph) datasetScope.namedGraph = inheritedNamedGraph;
     if (!from && options.defaultDataset === 'exactSource') {
       const source = options.sourceUri;
@@ -1223,25 +1238,23 @@ export class RdfSparqlAdapter {
   }
 
   private notExistsPatterns(expression: Expression): Pattern[] | null {
-    if (!isOperationExpression(expression) || expression.operator.toLowerCase() !== 'notexists') {
-      return null;
-    }
-    const pattern = expression.args[0];
-    if (!pattern || !isPattern(pattern)) {
-      throw new UnsupportedSparqlQueryError('FILTER NOT EXISTS without graph pattern');
-    }
-    return pattern.type === 'group'
-      ? pattern.patterns
-      : [pattern];
+    return this.existencePatterns(expression, true);
   }
 
   private existsPatterns(expression: Expression): Pattern[] | null {
-    if (!isOperationExpression(expression) || expression.operator.toLowerCase() !== 'exists') {
-      return null;
+    return this.existencePatterns(expression, false);
+  }
+
+  private existencePatterns(expression: Expression, negated: boolean): Pattern[] | null {
+    if (!isOperationExpression(expression)) return null;
+    const operator = expression.operator.toLowerCase();
+    if (operator === '!' && expression.args.length === 1) {
+      return this.existencePatterns(expression.args[0] as Expression, !negated);
     }
+    if (operator !== (negated ? 'notexists' : 'exists')) return null;
     const pattern = expression.args[0];
     if (!pattern || !isPattern(pattern)) {
-      throw new UnsupportedSparqlQueryError('FILTER EXISTS without graph pattern');
+      throw new UnsupportedSparqlQueryError(`FILTER ${negated ? 'NOT EXISTS' : 'EXISTS'} without graph pattern`);
     }
     return pattern.type === 'group'
       ? pattern.patterns

@@ -10,6 +10,7 @@ Xpod 遵循**等位替换原则**：用自定义组件替换 CSS 同层级的默
 |-------------|--------------|----------|
 | `BasicResponseWriter` | `HeadSafeResponseWriter` | HEAD 错误响应也不写正文，避免 Bun CSS 子进程向 Node Gateway 输出额外 HTTP 字节；保留原状态、metadata writer 和 GET 流式响应 |
 | `DataAccessorBasedStore` | `SparqlUpdateResourceStore` | 拦截 PATCH 操作，能处理的直接执行 SPARQL UPDATE，不能处理的抛出 `NotImplementedHttpError` 让 CSS 回落到 get-patch-set |
+| `SparqlUpdatePatcher` | `XpodSparqlUpdatePatcher` | 保留默认图 DELETE/INSERT DATA、BGP WHERE 与复合更新的 CSS 语义；N3 Store 直接匹配与修改，不调用 Comunica |
 | `BasicETagHandler` | `StorageETagHandler` | 读、条件请求、通知共享持久 HTTP metadata revision；不以截秒修改时间充当强版本 |
 | `PutOperationHandler` | `StoragePutOperationHandler` | 保留 CSS PUT 路径；只返回该次成功写入捕获的版本回执，不用后来 HEAD 的版本 |
 | `LockingResourceStore` | `HierarchyLockingResourceStore` | 按根到目标取得祖先写锁，保护递归创建与空容器删除；锁内重新建立 metadata cache，SPARQL sidecar UPDATE 复用同一边界 |
@@ -120,6 +121,14 @@ Account Cookie 之外，该组件还接受**宿主自己的 Solid 会话**作为
   - `CSS_MINIO_BUCKET_NAME` - Bucket name for storage
 - **Functionality**: Handles file upload, download, deletion with S3 API
 - **Deployment**: Server mode only
+
+### Pod 客户端与 CSS PATCH 的查询引擎
+- **客户端注入**：`src/runtime/configure-drizzle-solid.ts` 统一装配 `PodSparqlEngine`。文档来源通过会话 fetch 读取，复用 SPARQL 前端与 SQLite RDF-3X；显式 SPARQL 来源通过同一 fetch 下推 SELECT/ASK。写后失效、HTTP freshness 与会话缓存隔离均由该入口维护。
+- **独立依赖面**：SQLite 使用 AFS 的 `./sqlite/standalone` 公共入口，客户端 bundle 不经过服务端 barrel，不引入 PG/PGlite。ORM 工厂补丁只移除隐式旧引擎加载并共享 ESM/CJS 注册状态，不改变查询生成；问题记录见 [ORM issue](issues/drizzle-solid-comunica-fallback-bundle.md)。
+- **CSS 等位替换**：`config/xpod.base.json` 的 `PatchHandler_RDF` 保持 N3Patcher 优先，随后使用 `XpodSparqlUpdatePatcher`。后者保留默认图 DELETE/INSERT、BGP WHERE、复合更新与上游错误语义；整体校验通过后才修改资源。
+- **供应链约束**：CSS 启动仍加载的 `@comunica/query-sparql` 由随包 vendor stub 满足，任何执行调用都抛错。完整集成测试以进程退出断言检查没有调用。`@comunica/context-entries` 与格式转换 actor 按 spec §9.4 保留，不能称 CSS 中所有 Comunica 包归零。
+- **测试参照**：`RdfQuerySparqlEngine` / `XpodComunicaQueryEngine` 保留测试源码，已移除生产 barrel 导出。浏览器的显式旧引擎初始化不属于本次 Node/SQLite 注入替换。
+- **验收证据**：见 [实施与验收记录](testing/comunica-replacement.md)；隔离集成测试不能替代 staging exact SHA 的 RC 与桌面验收。
 
 ### QuadstoreSparqlDataAccessor
 - **Path**: `src/storage/accessors/QuadstoreSparqlDataAccessor.ts`

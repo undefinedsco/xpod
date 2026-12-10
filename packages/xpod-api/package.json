@@ -63,9 +63,6 @@
   },
   "dependencies": {
     "@ai-sdk/provider-utils": "catalog:api-producer",
-    "@comunica/actor-query-result-serialize-sparql-json": "catalog:api-producer",
-    "@comunica/actor-query-result-serialize-stats": "catalog:api-producer",
-    "@comunica/query-sparql-solid": "catalog:api-producer",
     "@electric-sql/pglite": "catalog:api-producer",
     "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.7.0",
