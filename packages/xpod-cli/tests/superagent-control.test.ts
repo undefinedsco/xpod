@@ -4,6 +4,7 @@ import {
   WORKER_RECEIPT_MAX_POLL_MS,
   askWorker,
   nextWorkerReceiptPollDelayMs,
+  superAgentControlCommand,
 } from '../src/commands/superagent-control';
 import {
   createWorkerMessageCapability,
@@ -171,5 +172,10 @@ describe('askWorker', () => {
 
     expect(recordedDelays).toEqual([]);
     expect(result.receipt).toEqual({ status: 'received' });
+  });
+
+  it('keeps superagent control hidden from top-level user help while remaining invocable', () => {
+    expect(superAgentControlCommand.command).toBe('superagent <operation>');
+    expect(superAgentControlCommand.describe).toBe(false);
   });
 });

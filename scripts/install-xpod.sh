@@ -143,10 +143,9 @@ main() {
   esac
   say ""
   say "Next steps:"
-  say "  xpod login                 # Sign in to your Solid Pod (browser or password)"
+  say "  xpod login                 # Sign in to your Solid Pod (browser, device code, or password)"
   say "  xpod pod list              # Show your signed-in Pod"
   say "  xpod list                  # Browse files in your Pod root"
-  say "  xpod superagent --help     # SuperAgent control plane commands"
   say "  xpod start                 # Start local Xpod runtime on demand"
 }
 

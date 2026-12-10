@@ -212,7 +212,8 @@ interface ControlArgs {
 
 export const superAgentControlCommand: CommandModule<object, ControlArgs> = {
   command: 'superagent <operation>',
-  describe: 'Read or transfer SuperAgent control, or admit a message to a Worker',
+  // Internal orchestration control plane used by runtimes/superagents; keep hidden from top-level user --help.
+  describe: false,
   builder: (yargs) => yargs
     .positional('operation', { choices: operations, demandOption: true })
     .option('target-run-id', { type: 'string', description: 'Replacement SuperAgent Run for handoff' })

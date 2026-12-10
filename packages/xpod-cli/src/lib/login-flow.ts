@@ -186,7 +186,6 @@ function printFriendlySummary(result: RunLoginFlowResult, writeLine: (line: stri
   writeLine('  xpod auth whoami          Check current signed-in identity');
   writeLine('  xpod pod list             Show your Pod details');
   writeLine('  xpod list                 Browse files in your Pod root');
-  writeLine('  xpod superagent --help    Manage SuperAgent control & Workers');
   writeLine('  xpod start                Start local Xpod runtime on demand');
 }
 
