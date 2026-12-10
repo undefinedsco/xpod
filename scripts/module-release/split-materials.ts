@@ -21,13 +21,18 @@ import { c as createTar } from 'tar';
 import { RELEASE_TAR_MTIME } from './stamp-repository';
 
 /**
- * What moves, per module. Data, not branches. API keeps third-party notices in NOTICE and
- * provenance/terms; its provenance/packages records are inventories, not licence texts. CSS
- * carries notices among provenance/compiler-originals and has no NOTICE, and AFS ships
- * copyleft native source: both stay whole until their notice and source duties are settled.
+ * What moves, and which notice names the companion, per module. Data, not branches.
+ * - API keeps third-party notices in NOTICE and provenance/terms; its provenance/packages
+ *   records are inventories, not licence texts.
+ * - AFS keeps every licence text under licenses/ and LICENSES.txt; sources/ and the top-level
+ *   provenance/ are source archives and build evidence. Its only source-offer crate
+ *   (option-ext, MPL-2.0) stays obtainable from the companion at the same version.
+ * - CSS carries notices among provenance/compiler-originals and has no NOTICE, so it stays
+ *   whole until those are separated.
  */
-export const MATERIAL_RULES: Record<string, RegExp[]> = {
-  api: [/^source\//u, /^provenance\/(?!terms\/)/u],
+export const MATERIAL_RULES: Record<string, { move: RegExp[]; notice: string }> = {
+  api: { move: [/^source\//u, /^provenance\/(?!terms\/)/u], notice: 'NOTICE' },
+  afs: { move: [/^sources\//u, /^provenance\//u], notice: 'LICENSES.txt' },
 };
 
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -40,8 +45,9 @@ function files(root: string, relative = ''): string[] {
 }
 
 export async function splitMaterials(tarball: string, module: string, materialsOut: string): Promise<{ moved: number; kept: number; materials: string }> {
-  const rules = MATERIAL_RULES[module];
-  if (!rules) throw new Error(`no material rules for module ${module}`);
+  const rule = MATERIAL_RULES[module];
+  if (!rule) throw new Error(`no material rules for module ${module}`);
+  const rules = rule.move;
   const scratch = mkdtempSync(path.join(tmpdir(), 'xpod-split-materials-'));
   try {
     const unpacked = path.join(scratch, 'runtime');
@@ -56,8 +62,9 @@ export async function splitMaterials(tarball: string, module: string, materialsO
     const materials = path.join(scratch, 'materials', 'package');
     const moved = files(runtime).filter(name => rules.some(rule => rule.test(name)));
     if (!moved.length) throw new Error(`${module} package has nothing to move`);
-    if (moved.some(name => /^provenance\/terms\//u.test(name) || ['LICENSE', 'NOTICE', 'package.json'].includes(name))) {
-      throw new Error('licence texts and the manifest stay with the program');
+    if (moved.some(name => /^(provenance\/terms|licenses|platforms)\//u.test(name) || /^LICENSE/u.test(name)
+      || [rule.notice, 'NOTICE', 'package.json'].includes(name))) {
+      throw new Error('licence texts, platform material and the manifest stay with the program');
     }
     for (const name of moved) {
       mkdirSync(path.dirname(path.join(materials, name)), { recursive: true });
@@ -65,14 +72,14 @@ export async function splitMaterials(tarball: string, module: string, materialsO
     }
 
     // NOTICE names the companion so the evidence stays one exact coordinate away.
-    const notice = path.join(runtime, 'NOTICE');
+    const notice = path.join(runtime, rule.notice);
     const pointer = `\nBuild evidence and the source archive of this release are published separately as\n${materialsName}@${manifest.version} (same version, same npm provenance).\n`;
     writeFileSync(notice, readFileSync(notice, 'utf8').replace(/\n*$/u, '\n') + pointer);
     const movedSet = new Set(moved);
     const inventory = (manifest.xpodModule.files as { path: string; sha256: string; size: number; mode: number }[])
       .filter(row => !movedSet.has(row.path))
       .map(row => {
-        if (row.path !== 'NOTICE') return row;
+        if (row.path !== rule.notice) return row;
         const bytes = readFileSync(notice);
         return { ...row, sha256: sha256(bytes), size: bytes.length };
       });
