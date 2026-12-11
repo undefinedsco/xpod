@@ -9,6 +9,10 @@ import { MATERIAL_RULES, splitMaterials } from '../../scripts/module-release/spl
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
+function unpackManifest(tarball: string): string {
+  return spawnSync('tar', ['-xzOf', tarball, 'package/package.json'], { encoding: 'utf8' }).stdout;
+}
+
 function apiPackage(extra: Record<string, string> = {}): { root: string; tarball: string } {
   const base = path.resolve('.test-data/module-release-split'); mkdirSync(base, { recursive: true });
   const root = mkdtempSync(path.join(base, 'case-')); roots.push(root);
@@ -98,7 +102,7 @@ describe('moving build evidence out of the installed API package', () => {
       return { path: file, sha256: createHash('sha256').update(body).digest('hex'), size: Buffer.byteLength(body), mode: 0o644 };
     });
     writeFileSync(path.join(root, 'package/package.json'), JSON.stringify({ name: '@undefineds.co/xpod-css', version: '0.1.0', license: 'MIT',
-      xpodModule: { schemaVersion: 1, id: 'css', platform: 'any', arch: 'any', entry: 'entry.mjs', files: rows } }));
+      private: true, xpodModule: { schemaVersion: 1, id: 'css', platform: 'any', arch: 'any', entry: 'entry.mjs', files: rows } }));
     const tarball = path.join(root, 'css.tgz');
     expect(spawnSync('tar', ['-czf', tarball, '-C', root, 'package']).status).toBe(0);
     expect(await splitMaterials(tarball, 'css', path.join(root, 'css-materials.tgz'))).toEqual({ moved: 5, kept: 6, materials: '@undefineds.co/xpod-css-materials' });
@@ -112,6 +116,8 @@ describe('moving build evidence out of the installed API package', () => {
     expect(notice).toContain('@undefineds.co/xpod-css-materials@0.1.0');
     const inventory = JSON.parse(readFileSync(path.join(runtime, 'package.json'), 'utf8')).xpodModule.files;
     expect(inventory.find((row: { path: string }) => row.path === 'NOTICE')).toMatchObject({ size: Buffer.byteLength(notice), mode: 0o644 });
+    // A check-mode (private) module keeps its companion private.
+    expect(JSON.parse(unpackManifest(path.join(root, 'css-materials.tgz'))).private).toBe(true);
   });
 
   it('refuses modules without rules and packages without the notice they need', async () => {

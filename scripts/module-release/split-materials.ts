@@ -107,6 +107,8 @@ export async function splitMaterials(tarball: string, module: string, materialsO
     copyFileSync(path.join(runtime, 'LICENSE'), path.join(materials, 'LICENSE'));
     writeFileSync(path.join(materials, 'package.json'), JSON.stringify({
       name: materialsName, version: manifest.version, license: manifest.license,
+      // A check-mode (private) module keeps its companion private too; publish mode clears both.
+      ...(manifest.private === true ? { private: true } : {}),
       description: `Build evidence and source archive of ${manifest.name}@${manifest.version}; not needed to run it.`,
       ...(manifest.repository ? { repository: manifest.repository } : {}),
     }, null, 2) + '\n');
