@@ -122,7 +122,8 @@ jobs:
           path: reports/
 
   api-targets:
-    if: ${{ inputs.mode != 'promote' && inputs.from_check_run == '' && inputs.module == 'api' }}
+    # Also when publishing a reused check run: registry installs read this matrix.
+    if: ${{ inputs.mode != 'promote' && inputs.module == 'api' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -144,7 +145,7 @@ jobs:
   # checked once, published with its dependencies declared, and installed on every platform.
   api-build:
     needs: [api-targets, build]
-    if: ${{ !cancelled() && needs.api-targets.result == 'success' && (inputs.mode == 'publish' || needs.build.result == 'success') }}
+    if: ${{ !cancelled() && inputs.from_check_run == '' && needs.api-targets.result == 'success' && (inputs.mode == 'publish' || needs.build.result == 'success') }}
     name: api-build
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -270,7 +271,8 @@ jobs:
 
   # Build the CSS package once, then install that archive on all supported hosts.
   css-targets:
-    if: ${{ inputs.mode != 'promote' && inputs.from_check_run == '' && inputs.module == 'css' }}
+    # Also when publishing a reused check run: registry installs read this matrix.
+    if: ${{ inputs.mode != 'promote' && inputs.module == 'css' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -290,7 +292,7 @@ jobs:
 
   css-build:
     needs: [css-targets, build]
-    if: ${{ !cancelled() && needs.css-targets.result == 'success' && (inputs.mode == 'publish' || needs.build.result == 'success') }}
+    if: ${{ !cancelled() && inputs.from_check_run == '' && needs.css-targets.result == 'success' && (inputs.mode == 'publish' || needs.build.result == 'success') }}
     name: css-build
     runs-on: ubuntu-24.04
     timeout-minutes: 60

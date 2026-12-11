@@ -39,7 +39,9 @@ describe('publishing a passed check run without rebuilding', () => {
   it('skips every build when publishing a check run, and hands its packages to the later jobs', () => {
     const workflow = parse(readFileSync(path.resolve(import.meta.dir, '../../.github/workflows/module-release.yml'), 'utf8'));
     expect(workflow.on.workflow_dispatch.inputs.from_check_run.type).toBe('string');
-    for (const name of ['build', 'api-targets', 'css-targets', 'afs-native']) expect(workflow.jobs[name].if).toContain("inputs.from_check_run == ''");
+    for (const name of ['build', 'api-build', 'css-build', 'afs-native']) expect(workflow.jobs[name].if).toContain("inputs.from_check_run == ''");
+    // The target jobs only compute matrices; the registry installs of a reused publish expand them.
+    for (const name of ['api-targets', 'css-targets']) expect(workflow.jobs[name].if).not.toContain('from_check_run');
     const publish = workflow.jobs.publish;
     expect(publish.if).toContain("inputs.from_check_run != ''");
     expect(publish.permissions.actions).toBe('read');
