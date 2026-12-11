@@ -640,13 +640,11 @@ jobs:
     timeout-minutes: 30
     outputs:
       existing: ${{ steps.publish.outputs.existing }}
-    # id-token signs the npm provenance statement; only this job holds it and the token.
+    # id-token is npm trusted publishing (no stored npm token) and signs the provenance statement.
     permissions:
       contents: read
       id-token: write
       actions: read
-    env:
-      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -659,6 +657,9 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+      - name: Require npm that publishes and moves dist-tags through trusted publishing
+        run: |
+          node -e 'const [major, minor] = process.argv[1].split(".").map(Number); if (major < 11 || (major === 11 && minor < 21)) { console.error(`npm ${process.argv[1]} cannot manage dist-tags over OIDC (needs 11.21.0)`); process.exit(1); }' "$(npm --version)"
       # Reuse a passed check run's packages instead of rebuilding: the same workflow on
       # staging, the same commit, concluded success with this module's installs passed.
       - name: Require a passed check run of this commit
@@ -881,10 +882,11 @@ jobs:
     if: ${{ !cancelled() && inputs.mode == 'publish' && inputs.promote && needs.verify.result == 'success' && (inputs.module == 'cli' || (inputs.module == 'api' && needs.api-registry-install.result == 'success') || (inputs.module == 'css' && needs.css-registry-install.result == 'success') || (inputs.module == 'afs' && needs.afs-registry-install.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # id-token is npm trusted publishing for `npm dist-tag` (no stored npm token).
     permissions:
       contents: write
+      id-token: write
     env:
-      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       GH_TOKEN: ${{ github.token }}
       MODULE: ${{ inputs.module }}
       # The commit that built the published package, which is this run's unless it was already on npm.
@@ -894,6 +896,9 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+      - name: Require npm that publishes and moves dist-tags through trusted publishing
+        run: |
+          node -e 'const [major, minor] = process.argv[1].split(".").map(Number); if (major < 11 || (major === 11 && minor < 21)) { console.error(`npm ${process.argv[1]} cannot manage dist-tags over OIDC (needs 11.21.0)`); process.exit(1); }' "$(npm --version)"
       - uses: actions/download-artifact@v4
         with:
           pattern: module-release-${{ inputs.module }}-*-${{ github.sha }}-${{ github.run_id }}
@@ -920,10 +925,11 @@ jobs:
     if: ${{ inputs.mode == 'promote' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # id-token is npm trusted publishing for `npm dist-tag` (no stored npm token).
     permissions:
       contents: write
+      id-token: write
     env:
-      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       GH_TOKEN: ${{ github.token }}
       MODULE: ${{ inputs.module }}
       VERSION: ${{ inputs.version }}
@@ -941,6 +947,9 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+      - name: Require npm that publishes and moves dist-tags through trusted publishing
+        run: |
+          node -e 'const [major, minor] = process.argv[1].split(".").map(Number); if (major < 11 || (major === 11 && minor < 21)) { console.error(`npm ${process.argv[1]} cannot manage dist-tags over OIDC (needs 11.21.0)`); process.exit(1); }' "$(npm --version)"
       - name: Check the published provenance
         id: provenance
         run: bun scripts/module-release/promote-existing.ts --module "$MODULE" --version "$VERSION"
