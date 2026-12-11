@@ -236,6 +236,12 @@ describe('module release workflow', () => {
     // Every module's check mode installs with the CLI and client built from the same source.
     expect(jobs.build.if).toBe("${{ inputs.mode != 'promote' && inputs.from_check_run == '' && (inputs.module == 'cli' || inputs.mode == 'check') }}");
     expect(jobs.check.if).toBe("${{ inputs.module == 'cli' }}");
+    // Publishing a reused check run builds nothing, yet its registry installs still need their matrices.
+    for (const module of ['api', 'css']) {
+      expect(jobs[`${module}-targets`].if).toBe(`\${{ inputs.mode != 'promote' && inputs.module == '${module}' }}`);
+      expect(jobs[`${module}-build`].if).toContain("inputs.from_check_run == ''");
+      expect((workflow.jobs[`${module}-registry-install`] as { needs: string[] }).needs).toContain(`${module}-targets`);
+    }
     expect(build.needs).toEqual(['api-targets', 'build']);
     expect(jobs['api-build'].if).toContain("inputs.mode == 'publish' || needs.build.result == 'success'");
     const convert = build.steps.find((step: { name?: string }) => step.name === 'Stamp, check and convert to the install-time dependency form');
