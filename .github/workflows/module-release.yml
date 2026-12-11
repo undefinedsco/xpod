@@ -676,6 +676,18 @@ jobs:
           path: dist/module-release
           run-id: ${{ inputs.from_check_run }}
           github-token: ${{ github.token }}
+      # Check mode verified private module packages; publish mode makes the same packages public,
+      # as a build in publish mode would have (the CLI and client are never private).
+      - name: Make the reused module packages publishable
+        if: ${{ inputs.from_check_run != '' && inputs.module != 'cli' }}
+        env:
+          MODULE: ${{ inputs.module }}
+        run: |
+          set -euo pipefail
+          for tarball in dist/module-release/*.tgz; do
+            bun scripts/module-release/stamp-repository.ts "$tarball" "$tarball.public" --directory "packages/xpod-$MODULE" --publishable
+            mv "$tarball.public" "$tarball"
+          done
       # Later jobs read this run's package artifact by name.
       - uses: actions/upload-artifact@v4
         if: ${{ inputs.from_check_run != '' }}

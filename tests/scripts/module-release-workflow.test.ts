@@ -242,6 +242,13 @@ describe('module release workflow', () => {
     expect(convert.env.MODULE_RELEASE_MODE).toBe('${{ inputs.mode }}');
     expect(convert.run).toContain('if [[ "$MODULE_RELEASE_MODE" == publish ]]; then\n  stamp_args+=(--publishable)\nfi');
     expect(convert.run).toContain('stamp_args=(--directory packages/xpod-api)');
+    // Reused check packages are private; publish makes them public as a publish-mode build would.
+    const steps = jobs.publish.steps as { name?: string; uses?: string; if?: string; run?: string }[];
+    const publishable = steps.findIndex(step => step.name === 'Make the reused module packages publishable');
+    expect(steps[publishable].if).toBe("${{ inputs.from_check_run != '' && inputs.module != 'cli' }}");
+    expect(steps[publishable].run).toContain('stamp-repository.ts "$tarball" "$tarball.public" --directory "packages/xpod-$MODULE" --publishable');
+    const reupload = steps.findIndex(step => step.uses?.startsWith('actions/upload-artifact') && step.if === "${{ inputs.from_check_run != '' }}");
+    expect(publishable > -1 && publishable < reupload).toBe(true);
     // The package check reads the complete staged closure before it is replaced by declarations.
     const check = convert.run.indexOf('check-package.ts "$staged" --module api --target linux-x64');
     const form = convert.run.indexOf('dependency-form.ts "$staged" dist/module-release/api.tgz --directory packages/xpod-api');
