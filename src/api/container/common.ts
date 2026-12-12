@@ -40,6 +40,8 @@ import { getTaskCredentialDatabase, resolveTaskCredentialDatabaseUrl } from '../
 import { createTaskCredentialSource, createTaskExecutionGrantVerifier, TaskCredentialStore } from '../tasks/TaskCredentialStore';
 import { createInstalledLocalPiExecution, localPiStorageRoot } from '../runs/createInstalledLocalPiExecution';
 import { InstalledAcpDevices, nativeAcpDeviceStorageRoot } from '../runs/InstalledAcpDevices';
+import { createAcpSuperAgentControlResolver } from '../runs/SuperAgentControlContext';
+import { createSystemNotificationRuntime } from '../handlers/SystemNotificationHandler';
 import { InstalledTaskDevices } from '../runs/InstalledTaskDevices';
 import { PodInterfaceKeyRepository } from '../../identity/drizzle/PodInterfaceKeyRepository';
 import { PodInterfaceKeyStore } from '../ai-gateway/pod/PodInterfaceKeyStore';
@@ -217,13 +219,24 @@ function podBaseUrlResolver(cradle: ApiContainerCradle, selection: 'first' | 'un
 }
 
 function createChatKitStore(cradle: ApiContainerCradle, resolver: PodBaseUrlResolver = cradle.aiConnectionsPodBaseUrlResolver) {
-  const { config, ownerPodAccess, serverGroupReconcilerService } = cradle;
+  const { config, ownerPodAccess, serverGroupReconcilerService, systemNotificationRuntime } = cradle;
   return new PodChatKitStore({
     podAccess: ownerPodAccess,
     podBaseUrlResolver: resolver,
     serverGroupReconcilerService,
     deployment: config.edition,
     credentialSecretDecoder: createAiCredentialSecretDecoder({ vault: credentialVaultForConfig(config) }),
+    onApprovalPending: ({ webId, runId, approvalIri, approval }) => {
+      void systemNotificationRuntime.dispatcher.dispatch(webId, {
+        kind: 'approval_required',
+        title: `需要审批：${approval.action}`,
+        body: approval.description || `操作目标：${approval.target}`,
+        runId,
+        approvalId: approvalIri,
+        priority: 'high',
+        createdAt: Date.now(),
+      }).catch(() => undefined);
+    },
   });
 }
 
@@ -281,6 +294,14 @@ function createSuperAgentHost(
     },
     contextRecorder: (context) => runAuthContextRegistry.remember(context),
     emitRunCancel: async (runId) => cradle.runExecutionBackend.emitRunCancel(runId),
+    listAvailableModels: cradle.aiGatewayService
+      ? async (context) => {
+          const auth = context.auth as AuthContext | undefined;
+          if (!auth) return [];
+          const items = await cradle.aiGatewayService!.listModels(auth);
+          return items.map((item) => item.id);
+        }
+      : undefined,
   });
 }
 
@@ -914,6 +935,17 @@ export function registerCommonServices(
       });
     }).singleton(),
 
+    systemNotificationRuntime: asFunction(({ config }: ApiContainerCradle) => {
+      const publicOrigin = config.publicUrl
+        ?? config.solidBaseUrl
+        ?? process.env.CSS_BASE_URL
+        ?? `http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${config.port}`;
+      return createSystemNotificationRuntime({
+        publicOrigin,
+        dataDir: config.solidRootFilePath?.trim() || process.env.CSS_ROOT_FILE_PATH?.trim() || undefined,
+      });
+    }).singleton(),
+
     // ChatKit 存储与服务
     chatKitStore: asFunction((cradle: ApiContainerCradle) => createChatKitStore(cradle)).singleton(),
 
@@ -952,7 +984,7 @@ export function registerCommonServices(
     }).singleton(),
 
     installedAcpDevices: asFunction((cradle: ApiContainerCradle) => {
-      const { config, chatKitStore, taskAuthBindingService, aiConnectionsPodBaseUrlResolver, managedDeviceTaskStore } = cradle;
+      const { config, chatKitStore, taskAuthBindingService, aiConnectionsPodBaseUrlResolver, managedDeviceTaskStore, aiConnectionInvocationKeyIssuer } = cradle;
       const { localAcpInstallation: installation, nodeId, solidRootFilePath, managedRunPodAuthority } = config;
       if (config.edition !== 'local' || !installation || !nodeId || !solidRootFilePath) return undefined;
       const root = localPiStorageRoot(config.databaseUrl, solidRootFilePath);
@@ -960,14 +992,25 @@ export function registerCommonServices(
       const bindings = managedDeviceTaskStore && managedRunPodAuthority
         ? createTaskAuthBindingService(cradle, managedDeviceTaskStore, managedRunPodAuthority.resolveKnown)
         : taskAuthBindingService;
+      const pod = managedDeviceTaskStore ?? chatKitStore;
+      const resolveSuperAgentControl = aiConnectionInvocationKeyIssuer
+        ? createAcpSuperAgentControlResolver<StoreContext>({
+            loadTask: (taskId, context) => (pod.loadCommittedTask
+              ? pod.loadCommittedTask(taskId, context)
+              : pod.loadTask(taskId, context)),
+            issueInvocation: (context) => aiConnectionInvocationKeyIssuer.issue(context),
+            gatewayUrl: resolveAiConnectionsRuntimeBaseUrl(config),
+          })
+        : undefined;
       return new InstalledAcpDevices({
         storageRoot: nativeAcpDeviceStorageRoot(root), deviceId: nodeId, installation,
-        pod: managedDeviceTaskStore ?? chatKitStore,
+        pod,
         resolvePod: managedRunPodAuthority?.resolveAdmission ?? aiConnectionsPodBaseUrlResolver,
         managedPairings: Boolean(managedRunPodAuthority),
         ownsRemoteTaskScope: managedRunPodAuthority?.ownsRemoteScope,
         authorizeScheduledTask: async (task, context) => Boolean(task.authBinding &&
           await bindings.resolveRunContext(task.authBinding.id, context)),
+        ...(resolveSuperAgentControl ? { resolveSuperAgentControl } : {}),
       });
     }).singleton(),
 
@@ -1064,7 +1107,7 @@ export function registerCommonServices(
     }).singleton(),
 
     runExecutionBackend: asFunction((cradle: ApiContainerCradle) => {
-      const { config, inngestRuntimeConfig, taskAuthBindingService, runAuthContextRegistry, ownerPodAccess, superAgentHost } = cradle;
+      const { config, inngestRuntimeConfig, taskAuthBindingService, runAuthContextRegistry, ownerPodAccess, superAgentHost, systemNotificationRuntime } = cradle;
       return new InlineRunExecutionBackend({
         baseUrl: inngestRuntimeConfig?.baseUrl,
         eventKey: inngestRuntimeConfig?.eventKey,
@@ -1080,6 +1123,18 @@ export function registerCommonServices(
         executeInline: true,
         onRunFinished: async (event, context) => {
           await superAgentHost.handleRunFinished(event, context);
+          if (event.webId && (event.status === 'completed' || event.status === 'failed')) {
+            const isCompleted = event.status === 'completed';
+            void systemNotificationRuntime.dispatcher.dispatch(event.webId, {
+              kind: isCompleted ? 'run_completed' : 'run_failed',
+              title: isCompleted ? `任务已完成（${event.agentId}）` : `任务执行失败（${event.agentId}）`,
+              body: event.outputSummary || event.error || `Run ${event.runId} ${event.status}`,
+              runId: event.runId,
+              taskId: event.taskId,
+              priority: isCompleted ? 'normal' : 'high',
+              createdAt: Date.now(),
+            }).catch(() => undefined);
+          }
         },
         // Explicit turns stream here. Scheduled tasks, run-finished callbacks and
         // indexing share the Inngest client without registering a whole-turn replay handler.

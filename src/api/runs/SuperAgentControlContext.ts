@@ -124,3 +124,89 @@ export function formatAcpSuperAgentPrompt(
   });
   return `[Xpod SuperAgent Control Context]\n${instructions}\n\n[User Request]\n${prompt}`;
 }
+
+export interface AcpSuperAgentControlResolverOptions<TContext extends Record<string, unknown>> {
+  loadTask: (taskId: string, context: TContext) => Promise<{ metadata?: Record<string, unknown> } | undefined>;
+  issueInvocation: (context: TContext & {
+    actor: {
+      role: 'superagent';
+      agentId: string;
+      runId: string;
+      taskId: string;
+      threadId: string;
+    };
+  }) => Promise<{ apiKey?: string; baseUrl?: string } | undefined>;
+  gatewayUrl?: string;
+  cliBinDir?: string;
+}
+
+/**
+ * Resolve a scoped short-lived `SuperAgentControlBinding` for native ACP
+ * SuperAgent runs (`acp:agy`, etc.). Fails closed (`undefined`) for worker runs,
+ * unlinked runs, or when invocation token issuance is unavailable.
+ */
+export function createAcpSuperAgentControlResolver<TContext extends Record<string, unknown>>(
+  options: AcpSuperAgentControlResolverOptions<TContext>,
+) {
+  return async (input: {
+    runId: string;
+    taskId?: string;
+    threadId: string;
+    workspace: string;
+    scope: { webId: string; podIri: string; deviceId: string };
+    context: TContext;
+    signal: AbortSignal;
+  }): Promise<SuperAgentControlBinding | undefined> => {
+    if (input.signal.aborted || !input.taskId?.trim()) {
+      return undefined;
+    }
+    const taskId = input.taskId.trim();
+    let task: { metadata?: Record<string, unknown> } | undefined;
+    try {
+      task = await options.loadTask(taskId, input.context);
+    } catch {
+      return undefined;
+    }
+    if (input.signal.aborted || !task) {
+      return undefined;
+    }
+    const meta = task.metadata ?? {};
+    const rawAgentId = typeof meta.agentId === 'string' && meta.agentId.trim().length > 0
+      ? meta.agentId.trim()
+      : undefined;
+    const isSuperAgent = meta.agentRole === 'superagent' || rawAgentId?.toLowerCase() === 'superagent';
+    if (!isSuperAgent) {
+      return undefined;
+    }
+
+    let invocation: { apiKey?: string; baseUrl?: string } | undefined;
+    try {
+      invocation = await options.issueInvocation({
+        ...input.context,
+        actor: {
+          role: 'superagent',
+          agentId: rawAgentId ?? 'superagent',
+          runId: input.runId,
+          taskId,
+          threadId: input.threadId,
+        },
+      });
+    } catch {
+      return undefined;
+    }
+    if (input.signal.aborted || !isValidInvocationToken(invocation?.apiKey)) {
+      return undefined;
+    }
+
+    return {
+      agentRole: 'superagent',
+      podUrl: input.scope.podIri,
+      gatewayUrl: invocation.baseUrl ?? options.gatewayUrl,
+      invocationToken: invocation.apiKey.trim(),
+      runId: input.runId,
+      taskId,
+      threadId: input.threadId,
+      ...(options.cliBinDir?.trim() ? { cliBinDir: options.cliBinDir.trim() } : {}),
+    };
+  };
+}

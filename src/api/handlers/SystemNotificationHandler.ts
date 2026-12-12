@@ -43,6 +43,8 @@ export interface SystemNotificationHandlerOptions {
   sendEmail?: SendNotificationEmailFn;
   fetchImpl?: typeof fetch;
   allowInsecureEndpointsForTest?: boolean;
+  /** Pre-created shared notification runtime handle (avoids duplicate initialization). */
+  runtime?: SystemNotificationRuntimeHandle;
 }
 
 export interface SystemNotificationRuntimeHandle {
@@ -71,9 +73,8 @@ function requireSolidWebId(req: AuthenticatedRequest, res: ServerResponse): stri
   return req.auth.webId;
 }
 
-export function registerSystemNotificationRoutes(
-  server: ApiServer,
-  options: SystemNotificationHandlerOptions,
+export function createSystemNotificationRuntime(
+  options: Omit<SystemNotificationHandlerOptions, 'runtime'>,
 ): SystemNotificationRuntimeHandle {
   const notifDir = options.dataDir ? path.join(options.dataDir, 'notifications') : undefined;
   const vapidKeys = loadOrCreateVapidKeyPair({
@@ -100,6 +101,15 @@ export function registerSystemNotificationRoutes(
     sendEmail: options.sendEmail ?? createSmtpEmailSenderFromEnv(),
   });
   const dispatcher = new SystemNotificationDispatcher([webPush, email]);
+  return { dispatcher, webPush, email };
+}
+
+export function registerSystemNotificationRoutes(
+  server: ApiServer,
+  options: SystemNotificationHandlerOptions,
+): SystemNotificationRuntimeHandle {
+  const runtime = options.runtime ?? createSystemNotificationRuntime(options);
+  const { dispatcher, webPush, email } = runtime;
 
   // Public VAPID key discovery for PWA PushManager.subscribe()
   server.get('/v1/notifications/push/vapid-public-key', async (_req, res) => {
