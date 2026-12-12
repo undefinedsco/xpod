@@ -54,7 +54,7 @@ SPARQL 文本（+ vectorQuery 等请求参数）
   - 检索扩展：识别出的检索写法（如 `ql:contains-word`）在 QLever 路径原样放行，只有 RDF-3X 路径需要改写；
   - 参数传递：`vectorQuery`、访问范围等以请求参数交给 QLever，不改写 SPARQL 文本。
 - QLever 的"端到端"止于执行器：存储不是它自己的。Xpod 的补丁让它经物理后端接口（`xpod_rdf_physical_backend.h`）读取 Xpod 的事实与全文、向量索引。两个后端读同一份数据与索引，差别只在谁解析、规划和执行。
-- 已接通的共用入口是 `analyzeServerOwnedSparql`（`RdfSparqlBoundary.ts`）。QLever、Comunica 和 embedded 编译器复用其 AST、外部 SERVICE 与 FROM 数据集准入；QLever 扩展 SERVICE 被识别并交给后端能力判断。共用入口识别全文谓词。内嵌执行器将全文与向量选项编译成 `RdfQuery`，QLever 服务适配器保留查询文本并把 `vectorQuery` 和访问范围传给原生执行器。
+- 已接通的共用入口是 `analyzeServerOwnedSparql`（`RdfSparqlBoundary.ts`）。QLever 和 RDF-3X 的查询适配器复用其 AST、外部 SERVICE 与 FROM 数据集准入；QLever 扩展 SERVICE 被识别并交给后端能力判断。共用入口识别全文谓词。内嵌执行器将全文与向量选项编译成 `RdfQuery`，QLever 服务适配器保留查询文本并把 `vectorQuery` 和访问范围传给原生执行器。
 
 ### 3.2 SPARQL 里的全文与向量检索
 
@@ -275,6 +275,8 @@ SQLite 和 PGlite 都通过了空 `OPTIONAL`、未知图、拒绝前缀以及以
 
 `local.json`、`bun.json` 和 `xpod.json` 共用 `local.rdf.json`。SQLite 事实、全文与向量索引继续使用同一文件，默认 SPARQL 执行器为 `EmbeddedRdfSparqlEngine`。配置不再创建 QLever 子进程。默认 Local 服务在 QLever 路径不存在时通过真实 Pod HTTP 验收，覆盖元数据写后立即读取、替换、删除、分组 `VALUES` 投影和不支持查询的 400 `rewrite_query` 响应。
 
+上游 CSS 的资源 PATCH 与 RDF 内容转换仍有自己的 Comunica 依赖，处理范围见 [Comunica 替换规格 §9](https://github.com/undefinedsco/xpod/blob/0f815213c1ebbd855f273b77f1b5bda41e841ec2/docs/comunica-replacement.md#9-第二部分css-自身的-comunica)。
+
 ### E5 CSS 单包及验收进度
 
 CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览归档为 63.31 MiB，解包文件共 298.96 MiB，无 `native/qlever` 文件。同一归档通过独立 CLI 的 ModuleStore 安装校验，Bun 启动后的真实 OIDC discovery 返回 200，issuer 与测试地址一致。
@@ -293,7 +295,7 @@ CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览�
 
 候选与 stable 已移除 macOS QLever 作业和归档依赖。`local-embedded-rdf3x` 门禁要求本轮应用镜像通过 16 条 SQLite RDF 用例和 9 条检索场景。正式 Node 与 Bun npm 消费者从安装后的包重跑同一套 SQLite 验收，并核对平台包的 Source。
 
-[CSS preview.2 发布作业](https://github.com/undefinedsco/xpod/actions/runs/48127820173/attempts/2) 的四个平台均通过归档安装及 Bun、Node 启动，构建报告记录解包为 315,438,722 字节。npm `@undefineds.co/xpod-css@0.1.0-preview.2` 已可下载，核对的 SHA-256 为 `d67d3b74a5aef587d140c00dfc91fddd701fbddc2f53ab4f5402a96acba917bd`，与候选安装归档一致。[发布验证第四次尝试](https://github.com/undefinedsco/xpod/actions/runs/48127820173/attempts/4) 已结束，Linux x64、Linux arm64、macOS x64 和 macOS arm64 从 npm 复装后，各通过 8 项检查，包含 Bun、Node 的 OIDC discovery。注册表归档原件为 16200014346。npm `next` 指向 `0.1.0-preview.2`，`latest` 仍指向 `0.1.0-preview.1`。
+[CSS preview.2 发布作业](https://github.com/undefinedsco/xpod/actions/runs/48127820173/attempts/2) 的四个平台均通过归档安装及 Bun、Node 启动，构建报告记录解包为 315,438,722 字节。npm `@undefineds.co/xpod-css@0.1.0-preview.2` 已可下载，核对的 SHA-256 为 `d67d3b74a5aef587d140c00dfc91fddd701fbddc2f53ab4f5402a96acba917bd`，与候选安装归档一致。[发布验证第四次尝试](https://github.com/undefinedsco/xpod/actions/runs/48127820173/attempts/4) 已结束，Linux x64、Linux arm64、macOS x64 和 macOS arm64 从 npm 复装后，各通过 8 项检查，包含 Bun、Node 的 OIDC discovery。注册表归档原件为 16200014346。该轮验证后，npm `next` 已指向 `0.1.0-preview.2`，`latest` 当时仍为 `0.1.0-preview.1`。2026-12-10 复核注册表时，两个标签均已指向 `0.1.0-preview.2`，并重新下载归档校验了上述 SHA-256。
 
 ### E6 应用镜像与数据库边界
 
@@ -329,7 +331,22 @@ CSS 启动入口已移除对包内 QLever 命令的绑定。macOS arm64 预览�
 
 [候选汇总](https://github.com/undefinedsco/xpod/actions/runs/48174746625/job/147917226495)与[共享 RC 清理](https://github.com/undefinedsco/xpod/actions/runs/48174746625/job/147917771896)均通过。服务汇总原件 16229943886 绑定上述 staging 源码、应用镜像与 `0.4.38-rc.543`。仓库校验器复核 31 项记录、28 项必需检查、6 路旧入口兼容证据和三模式原件，均通过。桌面验收原件单独绑定同一源码与安装包。
 
-CO、CN 的生产装配仍待现场读回。2026-12-08 UTC 直连检查中，CO 的 OIDC discovery 与 `/api/service-info` 均返回 200，CN 同两入口均返回 502。上述 HTTP 状态未确认生产 PostgreSQL 镜像或原生 ABI。
+### E6 生产数据库切换与待验项
+
+2026-12-10（北京时间），CO、CN 生产使用同一套 PostgreSQL 17。Identity 和 SPARQL 在每个环境绑定同一个库，CO 使用 `xpod_co`，CN 使用 `xpod_cn`。本次采用 [2A 同主版本换镜像](pg17-production-cutover.md)，使用原 StatefulSet、PVC 与 PGDATA。
+
+- [物理备份](https://github.com/undefinedsco/xpod/actions/runs/48335652150) 通过文件和 WAL 校验。[独立恢复](https://github.com/undefinedsco/xpod/actions/runs/48339332953) 用目标镜像启动恢复库，两侧 ABI 1 通过，逻辑归档摘要已读回。
+- [切换作业](https://github.com/undefinedsco/xpod/actions/runs/48342192951) 更换生产 PG 镜像后，五库的目录、扩展、序列摘要和 system identifier 比对通过。首次恢复副本请求被 Kubernetes 拒绝。[恢复作业](https://github.com/undefinedsco/xpod/actions/runs/48343083813) 在重新校验 PG 健康、原 PVC 与双侧 ABI 后恢复四个写入服务，均为 1/1 Ready，维护锁已删除。
+- 生产 PG 目标 digest 为 `sha256:08c6d0bd08e97541d7f8459288d01716685b67e490105ffdba024805c103c2f4`。[配置 PR #357](https://github.com/undefinedsco/xpod/pull/357) 已合入，仓库 pin 与生产一致。[pgvector 更新](https://github.com/undefinedsco/xpod/actions/runs/48348037491) 后两库读回 0.8.7；事务提交前验证了向量距离和 ABI 1。
+- 切换后 CO、CN 的公开健康、OIDC 发现、Dashboard、设置及未登录鉴权共 16 项直连检查通过。
+- 在相同 PG 镜像启动的独立恢复库中，CO、CN 均通过应用使用的 `xpod_rdf.native_sparql_query` 查询、向量距离和 PostgreSQL 文本匹配，事务回滚后读回复原版本。这里验证的是数据库执行入口，生产 Pod 的登录与检索仍待验收。[独立恢复库实测](https://github.com/undefinedsco/xpod/actions/runs/48350598526/job/148469761235)
+- `0.4.38-rc.551` 的服务报告绑定源码 `6701f2cc16eccb1fd64915a7a47b96197c153b07` 和应用镜像 `sha256:b3dac651da66a69bdc2bb2bcab33cb029028818b54ed0fc91b4e71c4a232e01c`。同源码的发布校验器确认报告 31 项通过，覆盖全部 28 项稳定发布要求。另用正式发布校验器复核六路旧入口兼容原件，以及 Cloud、Local、Standalone 三模式报告与实际作业、镜像和原件绑定，两项均通过。桌面权限与从 `0.4.37` 自更新的原件绑定同一个 RC 安装包。[候选验收](https://github.com/undefinedsco/xpod/actions/runs/48281467279)
+
+生产 PG 镜像 pin 合入后的 staging `110a26b84e7098f9c29f62cdeb35f151a484e5a5` 使用同一 PG digest。它的共享 RC [服务验收](https://github.com/undefinedsco/xpod/actions/runs/48348431277/job/148472258638) 原件 16308993089 记录 28 项通过。 [三模式报告](https://github.com/undefinedsco/xpod/actions/runs/48348431277/job/148490558520) 原件 16311932511 记录 Cloud、Local、Standalone 的续期、空闲和过期共 9 项通过。首轮共享 RC 已清理。macOS Bun 兼容性和桌面构建因 GitHub 未分配 runner 而取消，[第二轮](https://github.com/undefinedsco/xpod/actions/runs/48348431277/attempts/2) 由工作流自动补跑，整个候选仍待验收。
+
+更新的 `0.4.38-rc.554` 已完成验收并清理共享 RC。正式发布校验器复核汇总原件 16316931566，31 项全部通过，覆盖 28 项必需检查。源码为 `0f815213c1ebbd855f273b77f1b5bda41e841ec2`，应用镜像为 `sha256:bf57d7c01b19bdb02cd1f69b8baf66cb39ed67a0c13c73b16de611e3a462c211`，PG 镜像 digest 与生产相同。桌面权限和自更新报告绑定同一份安装包，三模式的 9 项会话实测全部通过。[RC554 报告](https://github.com/undefinedsco/xpod/actions/runs/48355022783)
+
+应用仍在旧稳定版本。下一步是用现有生产测试 Pod 完成登录、写入、读回和删除，再同步已验收的应用代码树并发布稳定版。应用提升后还要复验生产 SPARQL、全文与向量检索、带认证的模型与 Chat，以及稳定版桌面的 Cloud 登录和 Local 配对。
 
 ### E1 同库性能样本
 
