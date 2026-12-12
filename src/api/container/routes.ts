@@ -431,7 +431,7 @@ function registerSharedRoutes(
   registerSystemNotificationRoutes(server, {
     publicOrigin: notificationOrigin,
     dataDir: process.env.CSS_ROOT_FILE_PATH?.trim() || undefined,
-    runtime: container.resolve('systemNotificationRuntime'),
+    runtime: container.resolve('systemNotificationRuntime', { allowUnregistered: true }),
   });
   registerPodSettingsRoutes(server, {
     podLookupRepository,

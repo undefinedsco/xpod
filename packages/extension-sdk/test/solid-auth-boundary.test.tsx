@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
   StorageSelectionState,
@@ -387,9 +387,7 @@ describe('SolidAuthBoundary storage states', () => {
     expect(onLogin).not.toHaveBeenCalled()
     expect((screen.getByRole('button', { name: 'Sign in with Local Xpod' }) as HTMLButtonElement).disabled).toBe(true)
     resolveReady()
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(onLogin).toHaveBeenCalledWith(route.id)
+    await waitFor(() => expect(onLogin).toHaveBeenCalledWith(route.id))
   })
 
   it('supports adding and signing in with an external Solid Pod provider via the floating dropdown', () => {
