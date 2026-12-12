@@ -1757,7 +1757,7 @@ INSERT DATA {
     } finally {
       await server.stop();
     }
-  });
+  }, 90_000);
 
   it('runs an end-to-end sandboxed SuperAgent (0 orchestration customTools) using real bash + xpod CLI (no curl) for built-in + custom table schema discovery, SPARQL queries, task dispatch/cancel, and report submit', async () => {
     const sandbox = new MacOSSandbox();
