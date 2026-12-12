@@ -527,17 +527,22 @@ export function PasswordResetView({
   frame = 'card',
   showHeader = true,
 }: PasswordResetViewProps) {
+  const [submittedMismatch, setSubmittedMismatch] = useState(false)
+  const [confirmationTouched, setConfirmationTouched] = useState(false)
   const passwordId = useId()
   const confirmationId = useId()
   const isPending = pending || status === 'submitting'
   const reset = onSubmit ?? onReset
   const mismatch = password.length > 0 && password !== confirmation
+  const visibleMismatch = mismatch && (confirmationTouched || submittedMismatch || confirmation.length > 0)
   const submit = (event?: FormEvent<HTMLFormElement>) => {
     event?.preventDefault()
     if (isPending) return
-    if (mismatch) {
+    if (!password || !confirmation || mismatch) {
+      setSubmittedMismatch(true)
       return
     }
+    setSubmittedMismatch(false)
     void reset?.({ password, confirmation })
   }
   const body = status === 'success' ? (
@@ -560,11 +565,24 @@ export function PasswordResetView({
           </div>
           <div className="space-y-2">
             <Label htmlFor={confirmationId}>{copy.confirmationLabel}</Label>
-            <Input id={confirmationId} type="password" autoComplete="new-password" placeholder={copy.confirmationPlaceholder} value={confirmation} disabled={isPending} aria-invalid={mismatch ? true : undefined} onChange={(event) => onConfirmationChange(event.currentTarget.value)} />
+            <Input
+              id={confirmationId}
+              type="password"
+              autoComplete="new-password"
+              placeholder={copy.confirmationPlaceholder}
+              value={confirmation}
+              disabled={isPending}
+              aria-invalid={visibleMismatch ? true : undefined}
+              onBlur={() => setConfirmationTouched(true)}
+              onChange={(event) => {
+                setConfirmationTouched(true)
+                onConfirmationChange(event.currentTarget.value)
+              }}
+            />
           </div>
           {error ? <p role="alert" aria-live="polite" className="text-sm text-destructive">{error}</p> : null}
-          {mismatch ? <p role="alert" aria-live="polite" className="text-sm text-destructive">{copy.mismatchError}</p> : null}
-          <Button type="submit" className="w-full" disabled={isPending || !reset}>{isPending ? <Loader2 aria-hidden="true" className="mr-2 h-4 w-4 animate-spin" /> : null}{copy.actionLabel}</Button>
+          {visibleMismatch ? <p role="alert" aria-live="polite" className="text-sm text-destructive">{copy.mismatchError}</p> : null}
+          <Button type="submit" className="w-full" disabled={isPending || !reset || !password || !confirmation || mismatch}>{isPending ? <Loader2 aria-hidden="true" className="mr-2 h-4 w-4 animate-spin" /> : null}{copy.actionLabel}</Button>
         </form>
       </CardContent>
     </>

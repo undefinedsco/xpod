@@ -11,7 +11,7 @@ import type { StorageLocation } from './types'
 /** Screen-level controls leave room for readable text and touch targets. */
 export const primaryButtonClass = 'h-auto min-h-12 w-full whitespace-normal break-normal rounded-lg py-2 text-base font-medium leading-snug'
 export const outlineButtonClass = primaryButtonClass
-export const textButtonClass = 'h-9 rounded-lg px-2 text-sm font-medium'
+export const textButtonClass = 'min-h-9 [@media(pointer:coarse)]:min-h-11 rounded-lg px-2 text-sm font-medium'
 
 export const fieldClass =
   'h-12 w-full rounded-lg border border-input bg-card px-4 text-base text-foreground placeholder:text-muted-foreground disabled:opacity-60'
@@ -104,7 +104,7 @@ export function CheckboxRow({
   disabled?: boolean
 }) {
   return (
-    <label className="flex min-h-9 cursor-pointer items-center gap-2 text-sm text-foreground">
+    <label className="flex min-h-9 [@media(pointer:coarse)]:min-h-11 cursor-pointer items-center gap-2 text-sm text-foreground">
       <Checkbox
         checked={checked}
         disabled={disabled}

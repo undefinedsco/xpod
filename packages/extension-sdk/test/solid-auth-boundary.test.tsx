@@ -359,4 +359,56 @@ describe('SolidAuthBoundary storage states', () => {
     }
     expect(onLogin).not.toHaveBeenCalled()
   })
+
+  it('keeps switch-account available on storage error so users are never trapped', () => {
+    const onSwitchAccount = vi.fn()
+    render(boundary({
+      state: authenticated,
+      storageState: { status: 'error', message: 'Pod unreachable' },
+      storageRouteId: route.id,
+      onRetry: vi.fn(),
+      onSwitchAccount,
+    }))
+    fireEvent.click(screen.getByRole('button', { name: 'Use another account' }))
+    expect(onSwitchAccount).toHaveBeenCalledTimes(1)
+  })
+
+  it('awaits waitForReady before calling onLogin and shows busy state while waiting', async () => {
+    let resolveReady!: () => void
+    const waitForReady = vi.fn(() => new Promise<void>((resolve) => { resolveReady = resolve }))
+    const onLogin = vi.fn()
+    render(boundary({
+      state: { status: 'anonymous' },
+      waitForReady,
+      onLogin,
+    }))
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with Local Xpod' }))
+    expect(waitForReady).toHaveBeenCalledTimes(1)
+    expect(onLogin).not.toHaveBeenCalled()
+    expect((screen.getByRole('button', { name: 'Sign in with Local Xpod' }) as HTMLButtonElement).disabled).toBe(true)
+    resolveReady()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(onLogin).toHaveBeenCalledWith(route.id)
+  })
+
+  it('supports adding and signing in with an external Solid Pod provider via the floating dropdown', () => {
+    window.localStorage.clear()
+    const onLogin = vi.fn()
+    const onCustomLogin = vi.fn()
+    render(boundary({
+      state: { status: 'anonymous' },
+      onLogin,
+      onCustomLogin,
+      appIsHttps: true,
+    }))
+    fireEvent.click(screen.getByRole('button', { name: /Pod provider/i }))
+    fireEvent.change(screen.getByPlaceholderText('https://pod.example.com'), {
+      target: { value: 'https://solidcommunity.net' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    expect(onCustomLogin).toHaveBeenCalledWith('https://solidcommunity.net')
+    expect(onLogin).not.toHaveBeenCalled()
+  })
 })

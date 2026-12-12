@@ -1787,6 +1787,7 @@ describe('AI Connection controller host.solid integration', () => {
     expect(document.getElementById(describedBy!)?.textContent).toBe('已配置')
 
     fireEvent.click(screen.getByRole('button', { name: '删除 API Key' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认删除 API Key' }))
 
     await waitFor(() => expect(fetcher).toHaveBeenCalledWith(
       expect.stringContaining('/api/ai/providers/openai/credentials/credential-1'),
