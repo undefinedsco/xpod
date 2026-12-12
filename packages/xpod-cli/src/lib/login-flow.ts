@@ -176,10 +176,16 @@ async function resolvePasswordIdentity(input: {
   throw new CliCommandError('webid_missing', 'No WebID found for this account. Specify --web-id explicitly.', 2);
 }
 
-function printFriendlySummary(result: RunLoginFlowResult, writeLine: (line: string) => void): void {
-  const methodLabel = result.authType === 'oidc_oauth'
-    ? 'Browser (OIDC OAuth)'
-    : 'Password (client credentials)';
+function printFriendlySummary(
+  result: RunLoginFlowResult,
+  writeLine: (line: string) => void,
+  method?: LoginMethod,
+): void {
+  const methodLabel = method === 'device'
+    ? 'Device code (client credentials)'
+    : result.authType === 'oidc_oauth'
+      ? 'Browser (OIDC OAuth)'
+      : 'Password (client credentials)';
   writeLine('');
   writeLine('Signed in to Xpod!');
   writeLine(`  Account:     ${result.webId}`);
@@ -308,19 +314,23 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
       discoverPodRootImpl: input.discoverPodRootImpl,
       saveCredentialsImpl,
       onVerificationCode: (info) => {
-        if (nonInteractiveOutput) return;
-        writeLine('');
-        writeLine('Authorize this device on your laptop or phone:');
-        writeLine(`  URL:   ${info.verificationUriComplete}`);
-        writeLine(`  Code:  ${info.userCode}`);
-        writeLine('');
-        writeLine('Waiting for approval (press Ctrl-C to cancel)...');
+        const emit = nonInteractiveOutput ? writeError : writeLine;
+        const expiresMinutes = Math.max(1, Math.round((info.expiresIn || 600) / 60));
+        emit('');
+        emit('Authorize this device on your laptop or phone:');
+        emit(`  Direct URL: ${info.verificationUriComplete}`);
+        if (info.verificationUri && info.verificationUri !== info.verificationUriComplete) {
+          emit(`  Short URL:  ${info.verificationUri}`);
+        }
+        emit(`  Code:       ${info.userCode} (expires in ~${expiresMinutes} min)`);
+        emit('');
+        emit('Waiting for approval (press Ctrl-C to cancel)...');
       },
     });
     if (nonInteractiveOutput) {
       writeJsonResult(deviceResult);
     } else {
-      printFriendlySummary(deviceResult, writeLine);
+      printFriendlySummary(deviceResult, writeLine, 'device');
     }
     return deviceResult;
   }
@@ -331,17 +341,17 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
       baseUrl,
       save: !input.outputOnly,
       onAuthorizeUrl: (authUrl, opened) => {
-        if (nonInteractiveOutput) return;
-        writeLine('');
+        const emit = nonInteractiveOutput ? writeError : writeLine;
+        emit('');
         if (opened) {
-          writeLine('Opening your browser to sign in...');
-          writeLine('If the browser did not open automatically, visit:');
+          emit('Opening your browser to sign in...');
+          emit('If the browser did not open automatically, visit:');
         } else {
-          writeLine('Open this URL in your browser to sign in:');
+          emit('Open this URL in your browser to sign in:');
         }
-        writeLine(`  ${authUrl}`);
-        writeLine('');
-        writeLine('Waiting for authorization in browser (press Ctrl-C to cancel)...');
+        emit(`  ${authUrl}`);
+        emit('');
+        emit('Waiting for authorization in browser (press Ctrl-C to cancel)...');
       },
     });
 
@@ -355,7 +365,7 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
     if (nonInteractiveOutput) {
       writeJsonResult(result);
     } else {
-      printFriendlySummary(result, writeLine);
+      printFriendlySummary(result, writeLine, 'browser');
     }
     return result;
   }

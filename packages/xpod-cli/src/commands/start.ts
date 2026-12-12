@@ -207,7 +207,10 @@ export function startCommand(store: ModuleStore): CommandModule {
         const modules: RuntimeModuleDescription[] = admitted.map(module => {
           if (module.installed.id !== 'css' && module.installed.id !== 'api') throw new Error('Unsupported service capability');
           const id = module.installed.id;
-          const childEnv = { ...process.env, XPOD_EDITION: mode, CSS_ROOT_FILE_PATH: data,
+          const childEnv = {
+            ...process.env,
+            ...(process.versions.bun ? { BUN_BE_BUN: '1' } : {}),
+            XPOD_EDITION: mode, CSS_ROOT_FILE_PATH: data,
             ...provisionedRuntimeEnv({ ...provisioned, oidcIssuer: externalOidcIssuer }),
             CSS_IDENTITY_DB_URL: databases.identityDbUrl, CSS_USAGE_DB_URL: databases.usageDbUrl,
             CSS_SPARQL_ENDPOINT: databases.sparqlEndpoint, CSS_RDF_INDEX_PATH: databases.rdfIndexPath,

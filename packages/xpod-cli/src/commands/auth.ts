@@ -184,7 +184,7 @@ const createCredentialsCommand: CommandModule<AuthArgs, CreateCredentialsArgs> =
       });
       console.log(`\nSaved to ${getSolidCredentialsPath()}`);
       console.log('\n✓ Setup complete! You can now use xpod commands without entering password.');
-      console.log('  Example: xpod backup export');
+      console.log('  Example: xpod auth whoami');
     } else {
       console.log('Credentials created.');
     }
@@ -352,8 +352,8 @@ const whoamiCommand: CommandModule<AuthArgs, AuthArgs> = {
       if (argv.json) {
         handleCliError(new CliCommandError('auth_required', 'Not signed in. Run `xpod login` first.', 2), true);
       }
-      console.log('Not signed in. Run `xpod login`.');
-      return;
+      console.error('Not signed in. Run `xpod login`.');
+      process.exit(1);
     }
     if (argv.json) {
       writeJsonResult(status);

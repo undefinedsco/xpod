@@ -44,7 +44,10 @@ describe('CliDeviceAuthHandler', () => {
       initialUserCode: 'ABCD-EFGH" onclick="x()',
     });
     expect(html).toContain('Authorize Device');
-    expect(html).toContain('--bg: #f7f6f2');
+    expect(html).toContain('--bg: #f7f4ed');
+    expect(html).toContain('--primary: #563e84');
+    expect(html).toContain('<form id="signin-box"');
+    expect(html).toContain('id="pod-select"');
     expect(html).not.toContain('<script>alert(1)</script>');
     expect(html).toContain('&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;');
     expect(html).toContain('ABCD-EFGH&quot; onclick=&quot;x()');

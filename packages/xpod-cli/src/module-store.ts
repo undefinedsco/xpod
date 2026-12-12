@@ -68,10 +68,18 @@ async function bunExecutable(): Promise<string> {
   }
   throw error('module_installer_missing', 'Installing this module needs Bun (https://bun.sh).');
 }
+/**
+ * When running from a Bun compiled standalone binary, spawning `process.execPath`
+ * re-enters the bundled CLI entrypoint unless `BUN_BE_BUN=1` is set in the child env.
+ */
+export function embeddedBunChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return process.versions.bun ? { ...baseEnv, BUN_BE_BUN: '1' } : baseEnv;
+}
+
 async function installDependencies(packageDirectory: string): Promise<void> {
   const executable = await bunExecutable();
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(executable, [...MODULE_DEPENDENCY_INSTALL_ARGS], { cwd: packageDirectory, env: process.env, stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn(executable, [...MODULE_DEPENDENCY_INSTALL_ARGS], { cwd: packageDirectory, env: embeddedBunChildEnv(process.env), stdio: ['ignore', 'ignore', 'pipe'] });
     let tail = '';
     child.stderr.on('data', (chunk: Buffer) => { tail = (tail + chunk.toString()).slice(-4096); });
     const timer = setTimeout(() => child.kill('SIGKILL'), 15 * 60_000);
@@ -677,7 +685,7 @@ export class ModuleStore {
     return this.withAdmission([definition], async modules => {
       const module = modules[0]!;
       return new Promise<number>((resolve, reject) => {
-        const child = spawn(process.execPath, [module.entry, ...args], { stdio: 'inherit', env: process.env });
+        const child = spawn(process.execPath, [module.entry, ...args], { stdio: 'inherit', env: embeddedBunChildEnv(process.env) });
         const interrupt = () => { child.kill('SIGINT'); };
         const terminate = () => { child.kill('SIGTERM'); };
         process.on('SIGINT', interrupt); process.on('SIGTERM', terminate);

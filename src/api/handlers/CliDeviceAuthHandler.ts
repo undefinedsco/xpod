@@ -126,28 +126,29 @@ export function renderDeviceApprovalPage(options: {
   <title>Authorize Device — Xpod</title>
   <style>
     :root {
-      --bg: #f7f6f2;
-      --surface: #ffffff;
-      --border: #e6e3da;
-      --text: #1c1917;
-      --muted: #57534e;
-      --primary: #7c3aed;
-      --primary-hover: #6d28d9;
-      --primary-soft: rgba(124, 58, 237, 0.1);
+      color-scheme: light dark;
+      --bg: #f7f4ed;
+      --surface: #fbf9f5;
+      --border: #e4ded2;
+      --text: #2a2621;
+      --muted: #655f56;
+      --primary: #563e84;
+      --primary-hover: #493471;
+      --primary-soft: rgba(86, 62, 132, 0.12);
       --danger: #dc2626;
       --success: #15803d;
-      --radius: 14px;
+      --radius: 16px;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #141311;
-        --surface: #1d1b18;
-        --border: #2e2b26;
-        --text: #f5f5f4;
-        --muted: #a8a29e;
-        --primary: #a78bfa;
-        --primary-hover: #8b5cf6;
-        --primary-soft: rgba(167, 139, 250, 0.14);
+        --bg: #151412;
+        --surface: #1e1c19;
+        --border: #2f2c27;
+        --text: #f7f4ed;
+        --muted: #ada69a;
+        --primary: #9d85cf;
+        --primary-hover: #8a6ec4;
+        --primary-soft: rgba(157, 133, 207, 0.16);
         --danger: #f87171;
         --success: #4ade80;
       }
@@ -237,8 +238,9 @@ export function renderDeviceApprovalPage(options: {
     .actions { display: flex; gap: 10px; margin-top: 8px; }
     button {
       flex: 1;
+      min-height: 44px;
       padding: 11px 16px;
-      border-radius: 10px;
+      border-radius: 12px;
       font-size: 14px;
       font-weight: 600;
       cursor: pointer;
@@ -262,9 +264,12 @@ export function renderDeviceApprovalPage(options: {
 <body>
   <header>
     <div class="brand">
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <rect width="24" height="24" rx="6" fill="currentColor" fill-opacity="0.12"/>
-        <path d="M7 7l10 10M17 7L7 17" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="24" height="24" aria-hidden="true" focusable="false">
+        <rect x="10" y="10" width="80" height="80" rx="18" fill="#563E84" />
+        <g fill="#F7F4ED">
+          <path d="M31 24H52V45H73V73Q73 76 70 76H31Q28 76 28 73V27Q28 24 31 24Z" />
+          <path d="M58 24L76 39H58Z" />
+        </g>
       </svg>
       <span>Xpod</span>
     </div>
@@ -275,19 +280,19 @@ export function renderDeviceApprovalPage(options: {
       <h1>Authorize Device</h1>
       <p class="sub">Confirm the code shown in your terminal to connect this device to your Solid Pod.</p>
 
-      <div id="signin-box" class="hidden">
+      <form id="signin-box" class="hidden" novalidate>
         <p class="sub">Sign in with your Xpod account to approve this device.</p>
         <label for="email">Email</label>
         <input id="email" type="email" autocomplete="email" placeholder="you@example.com" />
         <label for="password">Password</label>
         <input id="password" type="password" autocomplete="current-password" />
         <div class="actions">
-          <button id="btn-signin" class="primary" type="button">Sign in</button>
+          <button id="btn-signin" class="primary" type="submit">Sign in</button>
         </div>
         <p class="status"><a href="/.account/login/password/forgot/">Forgot password?</a></p>
-      </div>
+      </form>
 
-      <div id="code-box" class="hidden">
+      <form id="code-box" class="hidden" novalidate>
         <label for="user-code">Device code</label>
         <input id="user-code" class="code-input" value="${safeCode}" maxlength="9" placeholder="XXXX-YYYY" />
         <div id="device-meta" class="meta hidden"></div>
@@ -295,12 +300,16 @@ export function renderDeviceApprovalPage(options: {
           <label for="webid-select">Account identity (WebID)</label>
           <select id="webid-select"></select>
         </div>
+        <div id="pod-row" class="hidden">
+          <label for="pod-select">Target Pod</label>
+          <select id="pod-select"></select>
+        </div>
         <div class="actions">
-          <button id="btn-lookup" class="primary" type="button">Continue</button>
+          <button id="btn-lookup" class="primary" type="submit">Continue</button>
           <button id="btn-approve" class="primary hidden" type="button">Authorize Device</button>
           <button id="btn-deny" class="secondary hidden" type="button">Deny</button>
         </div>
-      </div>
+      </form>
 
       <p id="status" class="status"></p>
     </section>
@@ -313,6 +322,8 @@ export function renderDeviceApprovalPage(options: {
       const deviceMeta = document.getElementById('device-meta');
       const webIdRow = document.getElementById('webid-row');
       const webIdSelect = document.getElementById('webid-select');
+      const podRow = document.getElementById('pod-row');
+      const podSelect = document.getElementById('pod-select');
       const btnLookup = document.getElementById('btn-lookup');
       const btnApprove = document.getElementById('btn-approve');
       const btnDeny = document.getElementById('btn-deny');
@@ -356,7 +367,7 @@ export function renderDeviceApprovalPage(options: {
         };
       }
 
-      function populateWebIds(webIds) {
+      function populateWebIds(webIds, pods) {
         webIdSelect.innerHTML = '';
         for (const id of webIds) {
           const opt = document.createElement('option');
@@ -365,6 +376,23 @@ export function renderDeviceApprovalPage(options: {
           webIdSelect.appendChild(opt);
         }
         webIdRow.classList.toggle('hidden', webIds.length <= 1);
+        podSelect.innerHTML = '';
+        for (const pod of pods) {
+          const opt = document.createElement('option');
+          opt.value = pod;
+          opt.textContent = pod;
+          podSelect.appendChild(opt);
+        }
+        podRow.classList.toggle('hidden', pods.length <= 1);
+      }
+
+      function resolveSelectedPodUrl(selectedWebId, pods) {
+        if (pods.length > 1 && podSelect.value) return podSelect.value;
+        if (selectedWebId && pods.length > 0) {
+          const matched = pods.find((p) => selectedWebId.startsWith(p));
+          if (matched) return matched;
+        }
+        return pods[0] || undefined;
       }
 
       async function lookupCode() {
@@ -422,7 +450,8 @@ export function renderDeviceApprovalPage(options: {
         setStatus('Verify the device details above, then authorize.');
       }
 
-      btnSignin.addEventListener('click', async () => {
+      signinBox.addEventListener('submit', async (event) => {
+        event.preventDefault();
         const email = document.getElementById('email').value.trim();
         const password = document.getElementById('password').value;
         if (!email || !password) {
@@ -450,7 +479,12 @@ export function renderDeviceApprovalPage(options: {
         }
       });
 
-      btnLookup.addEventListener('click', () => { void lookupCode(); });
+      codeBox.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (!btnLookup.classList.contains('hidden')) {
+          void lookupCode();
+        }
+      });
 
       btnApprove.addEventListener('click', async () => {
         if (!activeSession || !accountData) return;
@@ -482,7 +516,7 @@ export function renderDeviceApprovalPage(options: {
             body: JSON.stringify({
               userCode: activeSession.userCode,
               webId,
-              podUrl: accountData.pods[0] || undefined,
+              podUrl: resolveSelectedPodUrl(webId, accountData.pods || []),
               clientId: cred.id,
               clientSecret: cred.secret,
             }),
@@ -526,7 +560,7 @@ export function renderDeviceApprovalPage(options: {
         }
         signinBox.classList.add('hidden');
         codeBox.classList.remove('hidden');
-        populateWebIds(accountData.webIds);
+        populateWebIds(accountData.webIds, accountData.pods || []);
         setStatus('');
         if (codeInput.value.trim().length >= 8) {
           await lookupCode();
