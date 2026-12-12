@@ -880,10 +880,27 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
 
   const signInCopy = resolvePodSignInCopy(accountLocale);
   const pendingInteraction = currentInteractionScope();
+  // Remember when a genuinely live OIDC interaction was observed for this
+  // session so that if it subsequently expires while the user is configuring a
+  // Pod/device, the banner transitions to the expired recovery state instead of
+  // silently disappearing (while never fabricating a banner for a daily visit).
+  const [observedPendingInteraction, setObservedPendingInteraction] = useState<string | null>(() => (
+    hasOidcPending && pendingInteraction ? pendingInteraction : null
+  ));
+  if (hasOidcPending && pendingInteraction && observedPendingInteraction !== pendingInteraction) {
+    setObservedPendingInteraction(pendingInteraction);
+  } else if (!pendingInteraction && observedPendingInteraction !== null) {
+    setObservedPendingInteraction(null);
+  }
+  const resumeExpired = Boolean(
+    pendingInteraction
+    && observedPendingInteraction === pendingInteraction
+    && !hasOidcPending,
+  );
   // Only the provider's own pending flag, together with this page's scoped
   // interaction, is proof an authorization is still live. A bare
   // interaction-shaped URL must never fabricate a resume task.
-  const showPendingBanner = hasOidcPending && Boolean(pendingInteraction);
+  const showPendingBanner = Boolean(pendingInteraction) && (hasOidcPending || resumeExpired);
 
   const storageLocationFor = (storageUrl: string | undefined): StorageLocation | undefined => {
     if (!storageUrl) return undefined;
@@ -1060,15 +1077,29 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
           <ConsentResumeBanner
             app={{ name: '' }}
             podReady={pods.length > 0}
+            expired={resumeExpired}
             pending={isLoading}
             onContinue={handleContinuePendingAuthorization}
             onCancel={() => void handleCancelPendingAuthorization()}
+            onRestart={() => {
+              clearConsentContinuation();
+              setObservedPendingInteraction(null);
+              navigate('/.account/account/', { replace: true });
+            }}
             locale={accountLocale}
             copy={{
               resumeTitle: copy.authorizationPendingTitle,
               resumeWaiting: copy.authorizationPendingLead,
               resumeCancel: copy.cancelAuthorization,
               resumeContinue: copy.continueAuthorization,
+              resumeExpiredTitle: accountLocale === 'en' ? 'Authorization expired' : '授权请求已超时',
+              resumeExpiredReady: accountLocale === 'en'
+                ? 'Your Pod is ready. This authorization session timed out — return to the app and sign in again.'
+                : 'Pod 已创建完成；本次授权会话已超时，返回应用重新发起登录即可。',
+              resumeExpiredNotReady: accountLocale === 'en'
+                ? 'No Pod created yet. This authorization session timed out — finish setup here, then return to the app and sign in again.'
+                : '尚未创建 Pod；本次授权会话已超时，可继续在此完成配置后返回应用重新登录。',
+              resumeRestart: accountLocale === 'en' ? 'Restart sign-in' : '重新发起登录',
             }}
           />
         ) : null}

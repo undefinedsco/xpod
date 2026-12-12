@@ -1580,4 +1580,33 @@ describe('legacy Pod deletion authorization', () => {
     expect(screen.getByRole('link', { name: webIdShortName(secondWebId) })).toBeTruthy();
   });
 
+  test('transitions ConsentResumeBanner to expired recovery when a live authorization expires', async () => {
+    const browserWindow = window;
+    const interactionPath = '/.account/interaction/flow-expire/account/';
+    const navigation = { href: `${browserWindow.location.origin}${interactionPath}`, origin: browserWindow.location.origin, pathname: interactionPath };
+    const facade = Object.create(browserWindow);
+    Object.defineProperty(facade, 'location', { value: navigation });
+    vi.stubGlobal('window', facade);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({}), {
+      status: 200, headers: { 'Content-Type': 'application/json' },
+    })));
+
+    const renderWithPending = (hasOidcPending: boolean) => (
+      <AuthContext.Provider value={authValue({
+        hasOidcPending,
+        controls: { account: { id: 'alice', pod: '/.account/account/alice/pod/' } },
+      })}>
+        <MemoryRouter><AccountPage locale="zh-CN" /></MemoryRouter>
+      </AuthContext.Provider>
+    );
+
+    const { rerender } = render(renderWithPending(true));
+    expect(await screen.findByRole('button', { name: '取消授权' })).toBeTruthy();
+
+    // Simulate OIDC interaction expiring while user is still on AccountPage.
+    rerender(renderWithPending(false));
+    expect(await screen.findByText('授权请求已超时')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重新发起登录' })).toBeTruthy();
+  });
+
 });

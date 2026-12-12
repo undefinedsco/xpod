@@ -1,7 +1,7 @@
 import { scopeAccountUrl } from '../utils/account-interaction-url';
 import { resolveHostedAccountControlUrl } from '../utils/account-control-url';
 import { useState } from 'react';
-import { useNavigate, Navigate, useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Button } from '@undefineds.co/shared-ui';
 import { XpodAccountPageSurface } from '../auth/XpodAuthSurface';
 import { PasswordRecoveryView } from '../auth/XpodAccountViews';
@@ -22,10 +22,6 @@ export function ForgotPasswordPage() {
 
   const returnTo = searchParams.get('returnTo');
   const loginSearch = returnTo ? `?${new URLSearchParams({ returnTo })}` : '';
-
-  if (isLoggedIn) {
-    return <Navigate to={scopeAccountUrl("/.account/account/")} replace />;
-  }
 
   const submit = async (value: string) => {
     if (status === 'submitting') return;
@@ -79,8 +75,17 @@ export function ForgotPasswordPage() {
           showHeader={false}
         />
         <div className="mt-3 flex gap-2">
-          <Button type="button" variant="outline" className="flex-1" onClick={() => navigate({ pathname: scopeAccountUrl('/.account/login/password/'), search: loginSearch })}>
-            {xpodAccountPageCopy.backToSignIn}
+          <Button
+            type="button"
+            variant="outline"
+            className="flex-1"
+            onClick={() => navigate(
+              isLoggedIn
+                ? scopeAccountUrl('/.account/account/')
+                : { pathname: scopeAccountUrl('/.account/login/password/'), search: loginSearch },
+            )}
+          >
+            {isLoggedIn ? '返回账号' : xpodAccountPageCopy.backToSignIn}
           </Button>
           {status === 'success' ? (
             <Button type="button" className="flex-1" onClick={() => { setStatus('idle'); setError(undefined); }}>

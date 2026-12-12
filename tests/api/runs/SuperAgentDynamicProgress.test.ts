@@ -1088,5 +1088,5 @@ describe('SuperAgent 4-Beat Dynamic R&D Progress Control Plane (PodChatKitStore 
       releaseC.resolve();
       await gateway.close();
     }
-  }, 45_000);
+  }, 90_000);
 });

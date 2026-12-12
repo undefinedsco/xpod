@@ -1,3 +1,6 @@
+import { existsSync } from 'node:fs';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getLoggerFor } from 'global-logger-factory';
 import type { ChatKitStore, StoreContext } from '../chatkit/store';
 import { EvidenceKind, ReportKind, ReportStatus } from '../chatkit/schema';
@@ -17,7 +20,14 @@ import { TaskStatus, TaskTriggerKind } from '../tasks/schema';
 import type { CreateTaskInput, CreateTaskResult } from '../tasks/TaskService';
 import type { TaskRecordData, TaskStore } from '../tasks/store';
 import type { AgentRole } from './AgentRuntimeTypes';
-import { resolveSwarmWorkerToolPolicy } from './SwarmTierPolicy';
+import { resolveSwarmWorkerToolPolicy, SwarmTierRegistry } from './SwarmTierPolicy';
+import {
+  buildCodeGateEvidenceRecord,
+  runDeterministicCodeGate,
+  type CodeGateCommandSpec,
+  type CodeGateReport,
+  type RunCodeGateInput,
+} from './DeterministicCodeGate';
 import {
   CausalChainError,
   readCausalChain,
@@ -136,6 +146,16 @@ export interface SuperAgentHostOptions<TContext extends StoreContext = StoreCont
     event: RunFinishedEventData,
     context: TContext,
   ) => void | Promise<void>;
+  /**
+   * Optional user-Pod Gateway model listing used by `SwarmTierRegistry` to map
+   * logical tiers (`deepseek`, `hydrogen`, `fast`, `balanced`, `strong`) onto
+   * concrete configured model IDs without env fallbacks.
+   */
+  listAvailableModels?: (context: TContext) => Promise<readonly string[]>;
+  /** Optional custom Swarm tier registry (defaults to built-in `SwarmTierRegistry`). */
+  swarmTierRegistry?: SwarmTierRegistry;
+  /** Optional override for Layer-1 deterministic code gate execution on completed workers. */
+  runCodeGate?: (input: RunCodeGateInput) => Promise<CodeGateReport>;
 }
 
 /**
@@ -149,6 +169,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
   private readonly getTaskServiceFn: () => SuperAgentTaskServicePort<TContext>;
   private readonly dispatchInBackground: boolean;
   private readonly wakeInBackground: boolean;
+  private readonly swarmTierRegistry: SwarmTierRegistry;
 
   public constructor(private readonly options: SuperAgentHostOptions<TContext>) {
     this.store = options.store;
@@ -162,6 +183,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     }
     this.dispatchInBackground = options.dispatchInBackground ?? true;
     this.wakeInBackground = options.wakeInBackground ?? true;
+    this.swarmTierRegistry = options.swarmTierRegistry ?? new SwarmTierRegistry();
   }
 
   public createCustomToolsResolver(): CustomToolsResolver {
@@ -365,6 +387,31 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       ...SUPERAGENT_ORCHESTRATION_TOOL_NAMES,
     ]));
 
+    // Resolve logical Swarm model tier (`deepseek` / `hydrogen` / `fast` / etc.)
+    // against the user's actual configured Pod AI Gateway model catalog.
+    const requestedModel = input.model?.trim() || undefined;
+    const requestedTier = input.modelTier?.trim() || swarmPolicy?.defaultTier;
+    let resolvedModel = requestedModel;
+    let resolvedTier = requestedTier;
+    if (this.options.listAvailableModels && (requestedTier || (requestedModel && this.swarmTierRegistry.get(requestedModel)))) {
+      try {
+        const availableModels = await this.options.listAvailableModels(executionContext);
+        const match = this.swarmTierRegistry.resolveModel({
+          requestedModel,
+          tier: requestedTier,
+          availableModels,
+        });
+        if (match.model) {
+          resolvedModel = match.model;
+        }
+        if (match.tier) {
+          resolvedTier = match.tier;
+        }
+      } catch (err) {
+        this.logger.debug(`Swarm model tier resolution skipped: ${String(err)}`);
+      }
+    }
+
     const instruction = input.executionDeviceId === undefined ? input.instruction : [
       input.instruction,
       'At work boundaries, call read_worker_messages to check for questions for this Run.',
@@ -404,8 +451,8 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
         ...(supersededTarget ? { supersedesTaskId: supersededTarget.id } : {}),
         ...(input.allowedTools?.length ? { allowedTools: input.allowedTools } : {}),
         disallowedTools,
-        ...(input.model?.trim() ? { model: input.model.trim() } : {}),
-        ...(input.modelTier?.trim() ? { modelTier: input.modelTier.trim() } : {}),
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(resolvedTier ? { modelTier: resolvedTier } : {}),
         ...(input.swarmRole ? { swarmRole: input.swarmRole } : {}),
         ...(inheritedBudget ? { budget: inheritedBudget } : {}),
       },
@@ -797,9 +844,14 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     const sourceRun = await this.tryLoadRun(event.runId, context);
     const effectiveRole = this.resolveFinishedRunRole(event, sourceTask, sourceRun);
 
-    const evidenceIds = (effectiveRole !== 'superagent' && Boolean(event.parentTaskId))
-      ? await this.ensureWorkerTerminalEvidence(event, context)
-      : [];
+    const codeGateOutcome = (effectiveRole !== 'superagent' && event.status === 'completed')
+      ? await this.maybeRunDeterministicCodeGate(event, sourceTask, context)
+      : undefined;
+    const evidenceIds = codeGateOutcome?.evidenceId
+      ? [codeGateOutcome.evidenceId]
+      : (effectiveRole !== 'superagent' && Boolean(event.parentTaskId))
+        ? await this.ensureWorkerTerminalEvidence(event, context)
+        : [];
 
     if (sourceTask?.metadata?.notifyOnFinish === false || sourceRun?.metadata?.notifyOnFinish === false) {
       return { evidenceIds, woken: false, blocked: false };
@@ -849,7 +901,10 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     const evidenceSuffix = evidenceIds.length > 0
       ? `\nRecorded evidence IDs: ${evidenceIds.join(', ')}`
       : '';
-    const reviewPrompt = `${request.reviewPrompt}${evidenceSuffix}`;
+    const codeGateSuffix = codeGateOutcome
+      ? `\nDeterministic code gate: ${codeGateOutcome.report.passed ? 'PASSED' : 'FAILED'} — ${codeGateOutcome.report.summary}`
+      : '';
+    const reviewPrompt = `${request.reviewPrompt}${evidenceSuffix}${codeGateSuffix}`;
 
     const customWakeTarget = await this.options.resolveWakeTarget?.(request, executionContext);
     let controlState: { current?: SupervisorFence; route?: SupervisorControllerRoute } | undefined;
@@ -923,6 +978,73 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       wakeTaskId: created.task.id,
       ...(created.run?.id ? { wakeRunId: created.run.id } : {}),
     };
+  }
+
+  private async maybeRunDeterministicCodeGate(
+    event: RunFinishedEventData,
+    sourceTask: TaskRecordData | undefined,
+    context: TContext,
+  ): Promise<{ report: CodeGateReport; evidenceId?: string } | undefined> {
+    const workspaceDir = resolveLocalWorkspaceDir(event.workspace);
+    const meta = sourceTask?.metadata ?? {};
+    const ownedPaths = Array.isArray(meta.ownedPaths)
+      ? meta.ownedPaths.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : [];
+    const commands = Array.isArray(meta.codeGateCommands)
+      ? meta.codeGateCommands.filter(isCodeGateCommandSpec)
+      : [];
+
+    if (!this.options.runCodeGate) {
+      if (!workspaceDir || !existsSync(workspaceDir)) return undefined;
+      const isGitWorkspace = existsSync(path.join(workspaceDir, '.git'));
+      if (commands.length === 0 && (!isGitWorkspace || ownedPaths.length === 0)) return undefined;
+    }
+    const targetDir = workspaceDir ?? String(event.workspace);
+    const runner = this.options.runCodeGate ?? runDeterministicCodeGate;
+    let report: CodeGateReport;
+    try {
+      report = await runner({
+        workspaceDir: targetDir,
+        ...(ownedPaths.length > 0 ? { ownedPaths } : {}),
+        ...(commands.length > 0 ? { commands } : {}),
+      });
+    } catch (err) {
+      this.logger.warn(`Deterministic code gate skipped for run ${event.runId}: ${String(err)}`);
+      return undefined;
+    }
+
+    if (typeof this.store.saveEvidence !== 'function') {
+      return { report };
+    }
+    const record = buildCodeGateEvidenceRecord(report, {
+      id: `code-gate-${event.runId}`,
+      runId: event.runId,
+      ...(event.taskId ? { taskId: event.taskId } : {}),
+      about: event.taskId ?? event.runId,
+    });
+    const saved = await this.store.saveEvidence(context, {
+      evidenceKind: record.evidenceKind,
+      about: record.about ?? (event.taskId ?? event.runId),
+      ...(event.taskId ? { task: event.taskId } : {}),
+      run: event.runId,
+      thread: event.threadId,
+      summary: record.summary,
+      source: record.source,
+      actor: toAgentActorUri('deterministic_code_gate'),
+      outcome: record.outcome,
+      metadata: {
+        ...(record.metadata ?? {}),
+        runId: event.runId,
+        ...(event.taskId ? { taskId: event.taskId } : {}),
+        ...(event.parentTaskId ? { parentTaskId: event.parentTaskId } : {}),
+        ...(event.parentRunId ? { parentRunId: event.parentRunId } : {}),
+        agentId: event.agentId,
+        status: event.status,
+        workspace: event.workspace,
+        ...(event.outputSummary ? { outputSummary: event.outputSummary } : {}),
+      },
+    });
+    return { report, evidenceId: saved.id };
   }
 
   private async ensureWorkerTerminalEvidence(
@@ -1418,4 +1540,32 @@ function clampListTasksLimit(limit: number | undefined): number {
     return DEFAULT_LIST_TASKS_LIMIT;
   }
   return Math.min(Math.floor(limit), MAX_LIST_TASKS_LIMIT);
+}
+
+function resolveLocalWorkspaceDir(workspace: string | undefined): string | undefined {
+  if (typeof workspace !== 'string') return undefined;
+  const trimmed = workspace.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('file://')) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      return undefined;
+    }
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed.startsWith('/') ? trimmed : undefined;
+}
+
+function isCodeGateCommandSpec(value: unknown): value is CodeGateCommandSpec {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  return typeof candidate.id === 'string'
+    && candidate.id.trim().length > 0
+    && typeof candidate.command === 'string'
+    && candidate.command.trim().length > 0
+    && Array.isArray(candidate.args)
+    && candidate.args.every((arg) => typeof arg === 'string');
 }

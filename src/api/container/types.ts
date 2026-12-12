@@ -423,6 +423,7 @@ export interface ApiContainerCradle {
   managedDeviceTaskService?: TaskService<StoreContext>;
   inngestTaskScheduler: InngestTaskScheduler<StoreContext>;
   chatKitService: ChatKitService<StoreContext>;
+  systemNotificationRuntime: import('../handlers/SystemNotificationHandler').SystemNotificationRuntimeHandle;
   matrixStore: PodMatrixStore;
   clientReconcilerCoordinator: ClientReconcilerCoordinator;
   serverGroupReconcilerService: ServerGroupReconcilerService;

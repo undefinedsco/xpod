@@ -89,21 +89,41 @@ export async function loginWithDeviceCode(options: DeviceLoginOptions): Promise<
 
   const deadline = nowImpl() + Math.max(10, codeInfo.expiresIn) * 1_000;
   let intervalSeconds = Math.max(1, codeInfo.interval || 5);
+  let consecutiveTransientErrors = 0;
+  const maxTransientErrors = 3;
 
   while (nowImpl() < deadline) {
     await sleepImpl(intervalSeconds * 1_000);
-    const tokenRes = await fetchImpl(`${baseUrl}v1/auth/device/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ deviceCode: codeInfo.deviceCode }),
-    });
+    let tokenRes: Response;
+    try {
+      tokenRes = await fetchImpl(`${baseUrl}v1/auth/device/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ deviceCode: codeInfo.deviceCode }),
+      });
+    } catch (cause) {
+      consecutiveTransientErrors += 1;
+      if (consecutiveTransientErrors > maxTransientErrors) {
+        throw new CliCommandError(
+          'device_token_failed',
+          `Device authorization polling lost network connectivity: ${cause instanceof Error ? cause.message : String(cause)}`,
+          1,
+        );
+      }
+      continue;
+    }
     if (!tokenRes.ok) {
+      if (tokenRes.status >= 500 && consecutiveTransientErrors < maxTransientErrors) {
+        consecutiveTransientErrors += 1;
+        continue;
+      }
       throw new CliCommandError(
         'device_token_failed',
         `Device authorization polling failed (HTTP ${tokenRes.status}).`,
         1,
       );
     }
+    consecutiveTransientErrors = 0;
     const payload = await tokenRes.json() as {
       status?: string;
       interval?: number;

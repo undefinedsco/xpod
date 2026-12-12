@@ -5,68 +5,106 @@
 import { createInterface } from 'readline';
 import { stdin as input, stdout as output } from 'process';
 
+export interface PromptPasswordStreams {
+  stdin?: NodeJS.ReadStream & {
+    isTTY?: boolean;
+    isRaw?: boolean;
+    setRawMode?: (mode: boolean) => void;
+  };
+  stdout?: Pick<NodeJS.WriteStream, 'write'>;
+  onInterrupt?: () => void;
+}
+
 /**
- * Prompt for password input (masked with `*`).
+ * Prompt for password input (masked with `*` on TTY without echoing plaintext).
  */
-export async function promptPassword(prompt: string): Promise<string> {
+export async function promptPassword(
+  prompt: string,
+  streams: PromptPasswordStreams = {},
+): Promise<string> {
+  const stdin = streams.stdin ?? (process.stdin as NodeJS.ReadStream & {
+    isTTY?: boolean;
+    isRaw?: boolean;
+    setRawMode?: (mode: boolean) => void;
+  });
+  const stdout = streams.stdout ?? output;
+
+  // Non-TTY fallback (e.g. piped stdin): never attach `output` to readline so plaintext is never echoed.
+  if (!stdin.isTTY || typeof stdin.setRawMode !== 'function') {
+    return new Promise((resolve) => {
+      stdout.write(prompt);
+      const rl = createInterface({ input: stdin, terminal: false });
+      let settled = false;
+      const done = (line: string) => {
+        if (settled) return;
+        settled = true;
+        rl.close();
+        stdout.write('\n');
+        resolve(line.replace(/\r$/, ''));
+      };
+      rl.once('line', done);
+      rl.once('close', () => done(''));
+    });
+  }
+
   return new Promise((resolve) => {
-    const rl = createInterface({ input, output });
-    const stdin = process.stdin as NodeJS.ReadStream & {
-      isRaw?: boolean;
-      setRawMode?: (mode: boolean) => void;
-    };
     const originalRawMode = Boolean(stdin.isRaw);
-    if (stdin.setRawMode) {
-      stdin.setRawMode(true);
-    }
+    stdin.setRawMode!(true);
 
     let password = '';
     let settled = false;
 
+    const cleanup = () => {
+      stdin.off('data', onData);
+      stdin.pause();
+      try {
+        stdin.setRawMode!(originalRawMode);
+      } catch {
+        // Ignore if stream closed before restore.
+      }
+    };
+
     const finish = (value: string) => {
       if (settled) return;
       settled = true;
-      stdin.off('data', onData);
-      stdin.pause();
-      if (stdin.setRawMode) {
-        stdin.setRawMode(originalRawMode);
-      }
-      output.write('\n');
-      rl.close();
+      cleanup();
+      stdout.write('\n');
       resolve(value);
     };
 
-    const onData = (char: Buffer) => {
-      const text = char.toString('utf8');
+    const onData = (char: Buffer | string) => {
+      const text = typeof char === 'string' ? char : char.toString('utf8');
       for (const c of text) {
         if (c === '\n' || c === '\r' || c === '\u0004') {
           finish(password);
           return;
         }
         if (c === '\u0003') {
-          stdin.off('data', onData);
-          if (stdin.setRawMode) {
-            stdin.setRawMode(originalRawMode);
+          settled = true;
+          cleanup();
+          stdout.write('\n');
+          if (streams.onInterrupt) {
+            streams.onInterrupt();
+            resolve('');
+            return;
           }
-          output.write('\n');
-          rl.close();
           process.exit(130);
         }
         if (c === '\u007f' || c === '\b') {
           if (password.length > 0) {
             password = password.slice(0, -1);
-            output.write('\b \b');
+            stdout.write('\b \b');
           }
           continue;
         }
         // Skip non-printable control characters.
         if (c < ' ') continue;
         password += c;
-        output.write('*');
+        stdout.write('*');
       }
     };
 
-    output.write(prompt);
+    stdout.write(prompt);
     stdin.resume();
     stdin.on('data', onData);
   });

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Badge, Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger, FormField, NativeSelect, SectionHeader, SettingRow } from '@undefineds.co/shared-ui';
+import { Badge, Button, Checkbox, ConfirmationDialog, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger, FormField, NativeSelect, SectionHeader, SettingRow } from '@undefineds.co/shared-ui';
 import type { PodBodyProps, PodToggle } from './contract';
 
 const row = 'flex min-h-14 flex-wrap items-center justify-between gap-3 border-b border-border py-3';
@@ -9,6 +9,7 @@ const modelStatusLabels = { loading: '正在读取模型…', available: 'Xpod �
 /** Identical body for desktop and LinX; the host provides navigation and authenticated operations. */
 export function PodBody(props: PodBodyProps) {
   const [changeEmbedding, setChangeEmbedding] = useState(false);
+  const [confirmRevoke, setConfirmRevoke] = useState(false);
   const [source, setSource] = useState<'platform' | 'own'>('platform');
   const [embedding, setEmbedding] = useState('');
   const [notice, setNotice] = useState<string>();
@@ -59,7 +60,7 @@ export function PodBody(props: PodBodyProps) {
       </section>
       {props.error?.includes('service_access_missing') && <Button variant="outline" size="sm" disabled={busy || props.backgroundAccess.busy} onClick={() => void run(props.onGrant, '已允许 Xpod 访问')}>允许 Xpod 访问</Button>}
     </>}
-    {props.section === 'apps' && <section aria-label="授权应用"><p className="text-sm leading-normal text-muted-foreground">哪些应用和服务能读写这个 Pod。</p><div className={row}><details className="flex-1"><summary className="cursor-pointer text-sm leading-normal font-medium">Xpod 后台访问 · {props.backgroundAccess.loading ? '读取中' : props.backgroundAccess.granted ? '已授权' : '未授权'}</summary><p className="py-3 text-xs leading-normal text-muted-foreground">用于索引维护和后台任务。流量与访问记录：待接入。</p></details>{props.backgroundAccess.granted ? <details><summary aria-label="Xpod 后台访问的更多操作" className="cursor-pointer p-2">⋯</summary><span className="block py-2 text-xs leading-normal text-muted-foreground">修改权限 · 待接入</span><Button variant="outline" size="sm" disabled={busy || props.backgroundAccess.busy} onClick={() => void run(props.onRevoke, '已撤销授权')}>撤销</Button></details> : <Button variant="outline" size="sm" disabled={busy || props.backgroundAccess.busy || props.backgroundAccess.loading} onClick={() => void run(props.onGrant, '已允许 Xpod 访问')}>允许</Button>}</div>{props.backgroundAccess.error && <p role="alert" className="text-sm leading-normal">授权操作暂时不可用，请重试。</p>}<p className="mt-4 text-xs leading-normal text-muted-foreground">其他授权应用 · 待接入</p></section>}
+    {props.section === 'apps' && <section aria-label="授权应用"><p className="text-sm leading-normal text-muted-foreground">哪些应用和服务能读写这个 Pod。</p><div className={row}><details className="flex-1"><summary className="cursor-pointer text-sm leading-normal font-medium">Xpod 后台访问 · {props.backgroundAccess.loading ? '读取中' : props.backgroundAccess.granted ? '已授权' : '未授权'}</summary><p className="py-3 text-xs leading-normal text-muted-foreground">用于索引维护和后台任务。流量与访问记录：待接入。</p></details>{props.backgroundAccess.granted ? <details><summary aria-label="Xpod 后台访问的更多操作" className="cursor-pointer p-2">⋯</summary><span className="block py-2 text-xs leading-normal text-muted-foreground">修改权限 · 待接入</span><Button variant="outline" size="sm" disabled={busy || props.backgroundAccess.busy} onClick={() => setConfirmRevoke(true)}>撤销</Button></details> : <Button variant="outline" size="sm" disabled={busy || props.backgroundAccess.busy || props.backgroundAccess.loading} onClick={() => void run(props.onGrant, '已允许 Xpod 访问')}>允许</Button>}</div>{props.backgroundAccess.error && <p role="alert" className="text-sm leading-normal">授权操作暂时不可用，请重试。</p>}<p className="mt-4 text-xs leading-normal text-muted-foreground">其他授权应用 · 待接入</p></section>}
     {props.section === 'data' && <><section aria-label="用量"><SectionHeader level={2} title="用量" titleClassName="font-semibold" /><div className="mt-3 grid grid-cols-2 gap-3">{props.usage.map(item => <div key={item.label} className="rounded-xl border border-border p-4"><span className="block text-xs leading-normal text-muted-foreground">{item.label}</span><span className="mt-2 block text-sm leading-normal">{item.value}</span></div>)}</div></section><section aria-label="数据管理">{['导入', '导出', '迁移'].map(label => <div key={label} className={row}><span className="text-sm leading-normal">{label}</span><Pending />{label === '迁移' && props.accountUrl && <a className="text-sm leading-normal text-primary" href={props.accountUrl}>管理账号 ↗</a>}</div>)}</section></>}
     <DialogContent closeLabel="关闭" closeDisabled={busy} className="max-h-[90dvh] w-[calc(100%-2rem)] overflow-y-auto" onEscapeKeyDown={event => { if (busy) event.preventDefault(); }} onInteractOutside={event => { if (busy) event.preventDefault(); }}>
       <DialogHeader><DialogTitle>更换语义检索模型</DialogTitle></DialogHeader>
@@ -72,6 +73,16 @@ export function PodBody(props: PodBodyProps) {
         <Button disabled={busy || !props.canChangeEmbedding || !props.embeddingModels.some(model => model.ref === embedding && model.source === source)} onClick={() => void run(async () => { await props.onEmbedding(embedding); setChangeEmbedding(false); }, '更换已保存，重建已排队')}>更换并重建索引</Button>
       </DialogFooter>
     </DialogContent>
+    <ConfirmationDialog
+      open={confirmRevoke}
+      onOpenChange={(open) => { if (!busy) setConfirmRevoke(open); }}
+      title="撤销 Xpod 后台访问"
+      description="撤销后，语义索引维护和后台任务将暂停，随时可以重新允许。"
+      confirmLabel="确认撤销"
+      cancelLabel="取消"
+      pending={busy || props.backgroundAccess.busy}
+      onConfirm={() => void run(async () => { await props.onRevoke(); setConfirmRevoke(false); }, '已撤销授权')}
+    />
   </div></Dialog>;
 }
 function Pending() { return <Badge variant="pending" className="font-normal">待接入</Badge>; }

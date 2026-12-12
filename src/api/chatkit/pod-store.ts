@@ -214,6 +214,14 @@ export interface PodChatKitStoreOptions {
   credentialSecretDecoder?: AiCredentialSecretDecoder;
   /** Deployment whose credentials this runtime prefers when a Pod holds several. */
   deployment?: string;
+  /** Optional non-blocking hook fired after a new pending Run Approval is persisted and bound. */
+  onApprovalPending?: (event: {
+    webId: string;
+    runId: string;
+    approvalIri: string;
+    threadId?: string;
+    approval: LocalPendingApproval;
+  }) => void | Promise<void>;
 }
 
 type QueriedMessageRecord = {
@@ -434,6 +442,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   private readonly serverGroupReconcilerService?: ServerGroupReconcilerService;
   private readonly credentialSecretDecoder: AiCredentialSecretDecoder;
   private readonly deployment?: string;
+  private readonly onApprovalPending?: PodChatKitStoreOptions['onApprovalPending'];
 
   /** 默认 Chat 容器 ID */
   private static readonly DEFAULT_CHAT_ID = 'default';
@@ -444,6 +453,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     this.credentialSecretDecoder = options.credentialSecretDecoder ?? defaultAiCredentialSecretDecoder;
     this.deployment = options.deployment;
     this.serverGroupReconcilerService = options.serverGroupReconcilerService;
+    this.onApprovalPending = options.onApprovalPending;
   }
 
   /** Build a Pod-scoped context for trusted internal maintenance jobs. */
@@ -3360,6 +3370,17 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       assignedTo: scope.webId, status: 'pending', createdAt, expiresAt,
     }, context);
     await this.registerRunApprovalBinding({ runId, scope, approval: iri, approvalId: approval.approvalId }, context, signal);
+    if (this.onApprovalPending) {
+      void Promise.resolve(this.onApprovalPending({
+        webId: scope.webId,
+        runId,
+        approvalIri: iri,
+        threadId: state.runThread,
+        approval,
+      })).catch((err) => {
+        this.logger.debug(`Pending approval notification hook failed: ${String(err)}`);
+      });
+    }
   }
 
   /**

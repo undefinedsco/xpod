@@ -25,9 +25,6 @@ export function ResetPasswordPage() {
   const returnTo = searchParams.get('returnTo');
   const loginSearch = returnTo ? `?${new URLSearchParams({ returnTo })}` : '';
 
-  if (isLoggedIn) {
-    return <Navigate to={scopeAccountUrl("/.account/account/")} replace />;
-  }
   if (!recordId) {
     return <Navigate to={{ pathname: scopeAccountUrl('/.account/login/password/forgot/'), search: loginSearch }} replace />;
   }
@@ -84,9 +81,13 @@ export function ResetPasswordPage() {
           type="button"
           variant="ghost"
           className="mt-3 w-full"
-          onClick={() => navigate({ pathname: scopeAccountUrl('/.account/login/password/'), search: loginSearch })}
+          onClick={() => navigate(
+            isLoggedIn
+              ? scopeAccountUrl('/.account/account/')
+              : { pathname: scopeAccountUrl('/.account/login/password/'), search: loginSearch },
+          )}
         >
-          {xpodAccountPageCopy.backToSignIn}
+          {isLoggedIn ? '返回账号' : xpodAccountPageCopy.backToSignIn}
         </Button>
       </div>
     </XpodAccountPageSurface>

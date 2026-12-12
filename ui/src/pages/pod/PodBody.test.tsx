@@ -53,6 +53,18 @@ describe('shared Pod body', () => {
     await waitFor(() => expect(value.onGrant).toHaveBeenCalledOnce());
     expect(screen.queryByRole('button', { name: '撤销' })).toBeNull();
   });
+  it('requires explicit confirmation before revoking background authorization', async () => {
+    const value = props({ section: 'apps', backgroundAccess: { granted: true } });
+    render(<PodBody {...value} />);
+    fireEvent.click(screen.getByRole('button', { name: '撤销' }));
+    expect(value.onRevoke).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog', { name: '撤销 Xpod 后台访问' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(value.onRevoke).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '撤销' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认撤销' }));
+    await waitFor(() => expect(value.onRevoke).toHaveBeenCalledOnce());
+  });
   it('only renders progress actually supplied by individual jobs', () => {
     render(<PodBody {...props({ section: 'search', jobs: [{ id: '1', label: '语义索引', status: 'running' }] })} />);
     expect(screen.getByText('进行中')).toBeTruthy();

@@ -159,6 +159,16 @@ export interface PodSignInCopy {
   resumeReady: string
   resumeCancel: string
   resumeContinue: string
+  resumeExpiredTitle: string
+  resumeExpiredReady: string
+  resumeExpiredNotReady: string
+  resumeRestart: string
+  podProviderLabel: string
+  podProviderAddPlaceholder: string
+  podProviderAdd: string
+  podProviderRemove: string
+  forgetAccount: string
+  storageOfflineHint: string
   close: string
 }
 
@@ -307,6 +317,16 @@ const zhCN: PodSignInCopy = {
   resumeReady: 'WebID 已就绪，可以回去授权了',
   resumeCancel: '取消授权',
   resumeContinue: '继续授权 {app}',
+  resumeExpiredTitle: '授权 {app} 已超时',
+  resumeExpiredReady: 'Pod 已创建完成；本次授权会话已超时，返回 {app} 重新登录即可立即使用。',
+  resumeExpiredNotReady: '尚未创建 Pod；本次授权会话已超时，可继续在此建完后返回 {app} 重新登录。',
+  resumeRestart: '返回 {app} 重新登录',
+  podProviderLabel: 'Pod 供应商',
+  podProviderAddPlaceholder: '输入其他 Pod 供应商地址…',
+  podProviderAdd: '添加',
+  podProviderRemove: '移除 {provider}',
+  forgetAccount: '忘记',
+  storageOfflineHint: '关联存储当前离线，仍可先授权身份；需启动节点后才可读写数据。',
   close: '关闭',
 }
 
@@ -455,6 +475,16 @@ const en: PodSignInCopy = {
   resumeReady: 'Your WebID is ready. You can go back and authorize.',
   resumeCancel: 'Cancel authorization',
   resumeContinue: 'Continue authorizing {app}',
+  resumeExpiredTitle: 'Authorization for {app} expired',
+  resumeExpiredReady: 'Your Pod is ready. This authorization session timed out — return to {app} and sign in again to continue.',
+  resumeExpiredNotReady: 'No Pod created yet. This authorization session timed out — finish setup here, then return to {app} and sign in again.',
+  resumeRestart: 'Return to {app}',
+  podProviderLabel: 'Pod provider',
+  podProviderAddPlaceholder: 'https://pod.example.com',
+  podProviderAdd: 'Add',
+  podProviderRemove: 'Remove {provider}',
+  forgetAccount: 'Forget',
+  storageOfflineHint: 'Storage is currently offline. You can still grant identity now; start the node before reading or writing data.',
   close: 'Close',
 }
 

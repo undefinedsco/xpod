@@ -772,6 +772,11 @@ describe('AI Connection settings', () => {
     expect(screen.queryByText('alexander@example.com')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: /OpenAI astra.*移除/ }))
+    expect(current.disconnect).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '取消删除 OpenAI astra' }))
+    expect(current.disconnect).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: /OpenAI astra.*移除/ }))
+    fireEvent.click(screen.getByRole('button', { name: '确认删除 OpenAI astra' }))
     await waitFor(() => expect(current.disconnect).toHaveBeenCalledWith('openai', 'astra'))
     expect(screen.getByText('OpenAI subscription')).toBeTruthy()
   })
@@ -828,6 +833,7 @@ describe('AI Connection settings', () => {
     expect(screen.queryByRole('button', { name: '移除' })).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: /a\*\*\*e@example\.com.*移除/ }))
+    fireEvent.click(screen.getByRole('button', { name: '确认删除 a***e@example.com' }))
 
     await waitFor(() => expect(current.disconnect).toHaveBeenCalledWith('kimi', 'kimi-oauth-primary'))
   })
@@ -1880,6 +1886,7 @@ describe('AI Connection settings', () => {
     }))
     expect(vi.mocked(current.updateProviderCredential).mock.calls.every(([, id]) => id !== hosted.id)).toBe(true)
     fireEvent.click(await screen.findByRole('button', { name: 'Plan account 移除' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认删除 Plan account' }))
     await waitFor(() => expect(current.deleteProviderCredential).toHaveBeenCalledWith('openai', hosted.id))
     expect(current.disconnect).not.toHaveBeenCalled()
   })
@@ -1965,6 +1972,7 @@ describe('AI Connection settings', () => {
     })
 
     fireEvent.click(screen.getByRole('button', { name: '删除 Backup key' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认删除 Backup key' }))
     await waitFor(() => expect(current.deleteProviderCredential).toHaveBeenCalledWith('openai', 'openai-key-backup'))
     expect(screen.queryByText('Backup key')).toBeNull()
   })
