@@ -33,6 +33,11 @@ import { registerDdnsRoutes } from '../handlers/DdnsHandler';
 import { registerChatKitRoutes } from '../handlers/ChatKitHandler';
 import { registerChatKitV1Routes } from '../handlers/ChatKitV1Handler';
 import { registerInngestRoutes } from '../handlers/InngestHandler';
+import {
+  startInProcessStaleRunWatchdog,
+  type InProcessWatchdogHandle,
+} from '../runs/StaleRunWatchdog';
+import type { InngestTaskScheduler } from '../tasks/InngestTaskScheduler';
 import { registerTaskRoutes, type TaskHandlerOptions } from '../handlers/TaskHandler';
 import { taskExecutionDevice } from '../tasks/store';
 import type { StoreContext } from '../chatkit/store';
@@ -539,6 +544,10 @@ function registerSharedRoutes(
     runtimeConfig: inngestRuntimeConfig,
     gatewayAdminProxyAuthSecret: config.gatewayAdminProxyAuthSecret,
   });
+  registerInProcessStaleRunWatchdog(server, {
+    inngestRuntimeConfig,
+    taskScheduler: inngestTaskScheduler,
+  });
   registerAiConfigRoutes(server, {
     podLookupRepository,
     store: aiConfigStore,
@@ -763,6 +772,35 @@ export function resolveCloudSignalApiUrl(
 // Sole definition lives in the pure helper so the auth wiring can share it
 // without importing this HTTP route layer; re-exported for existing importers.
 export { resolveLocalStorageProviderBaseUrl };
+
+/**
+ * Starts a lightweight single-flight in-process periodic watchdog timer when
+ * durable Inngest delivery is disabled (e.g. local/desktop default) and hooks
+ * its teardown into `server.addShutdownHandler`.
+ */
+export function registerInProcessStaleRunWatchdog(
+  server: Pick<ApiServer, 'addShutdownHandler'>,
+  options: {
+    inngestRuntimeConfig?: { durableDelivery?: boolean };
+    taskScheduler?: Pick<InngestTaskScheduler<StoreContext>, 'sweepAllStaleRuns'>;
+    intervalMs?: number;
+    bootDelayMs?: number;
+  },
+): InProcessWatchdogHandle | undefined {
+  if (
+    options.inngestRuntimeConfig?.durableDelivery === true
+    || typeof options.taskScheduler?.sweepAllStaleRuns !== 'function'
+  ) {
+    return undefined;
+  }
+  const handle = startInProcessStaleRunWatchdog({
+    sweep: () => options.taskScheduler!.sweepAllStaleRuns(),
+    intervalMs: options.intervalMs,
+    bootDelayMs: options.bootDelayMs,
+  });
+  server.addShutdownHandler(() => handle.stop());
+  return handle;
+}
 
 /**
  * Local 模式专属路由
