@@ -295,6 +295,7 @@ export interface RunApprovalAttemptScope extends RunProjectionScope {
 
 interface RunApprovalDeliveryState {
   delivery: RunApprovalDeliveryMarker | undefined;
+  acceptsNewBindings: boolean;
   /** Absolute Thread IRI of the Run document being patched. */
   runThread: string;
   runCreatedAt: string | undefined;
@@ -3346,6 +3347,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       runId, scope, context, signal, readOnly: true, mutate: state => ({ result: state }),
     });
     if (state.delivery && Object.prototype.hasOwnProperty.call(state.delivery.bindings, approval.approvalId)) return;
+    this.assertRunAcceptsNewApproval(state);
 
     const runCreatedAt = new Date(state.runCreatedAt ?? NaN);
     const createdAt = new Date(approval.createdAt);
@@ -3422,6 +3424,11 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
           throw new Error('Approval does not belong to the Run Thread');
         }
         const current = state.delivery ?? createRunApprovalDeliveryMarker(input.scope.deviceId, input.scope.attemptId);
+        // Check status in the same conditional write as the new binding so a
+        // concurrent Stop invalidates the snapshot. Exact repeats stay safe.
+        if (!Object.prototype.hasOwnProperty.call(current.bindings, input.approvalId)) {
+          this.assertRunAcceptsNewApproval(state);
+        }
         const bound = withRunApprovalBinding(current, input.approvalId, input.approval);
         return {
           result: { approval: input.approval, approvalId: input.approvalId },
@@ -3429,6 +3436,10 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         };
       },
     });
+  }
+
+  private assertRunAcceptsNewApproval(state: RunApprovalDeliveryState): void {
+    if (!state.acceptsNewBindings) throw new Error('Run no longer accepts new approvals');
   }
 
   /** Decided, not-yet-receipted approvals bound to one accepted Run attempt. */
@@ -3554,7 +3565,11 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         const runThread = readRunRelation(quads, iri, Run.columns.thread.options.predicate!);
         if (!runThread) throw new Error('Run has no Thread');
         const runCreatedAt = resourceLiteral(quads, iri, Run.columns.createdAt.options.predicate!);
-        const mutated = input.mutate({ delivery, runThread, runCreatedAt });
+        const status = resourceLiteral(quads, iri, Run.columns.status.options.predicate!) as RunRecordData['status'] | undefined;
+        const cancelRequestedAt = resourceLiteral(quads, iri, Run.columns.cancelRequestedAt.options.predicate!);
+        const acceptsNewBindings = status !== undefined && Object.values(RunStatus).includes(status)
+          && !isTerminalProjection(status) && cancelRequestedAt === undefined;
+        const mutated = input.mutate({ delivery, acceptsNewBindings, runThread, runCreatedAt });
         if (input.readOnly || !mutated.marker) return { result: mutated.result };
         return {
           result: mutated.result,
