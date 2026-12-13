@@ -306,7 +306,7 @@
     },
     "packages/xpod-api": {
       "name": "@undefineds.co/xpod-api",
-      "version": "0.0.0-preview.2",
+      "version": "0.0.0-preview.3",
       "dependencies": {
         "@ai-sdk/provider-utils": "catalog:api-producer",
         "@earendil-works/pi-ai": "1.7.0",
@@ -361,7 +361,7 @@
     },
     "packages/xpod-cli": {
       "name": "@undefineds.co/xpod-cli",
-      "version": "0.1.0-preview.9",
+      "version": "0.1.0-preview.10",
       "bin": {
         "xpod": "./dist/bin/xpod",
       },
