@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getLoggerFor } from 'global-logger-factory';
 import type { Authenticator, AuthResult } from '../auth/Authenticator';
 import type { AuthContext } from '../auth/AuthContext';
+import { withExecutionHostAuthority } from '../auth/ExecutionHostAuthority';
 
 /**
  * Extended request with auth context
@@ -13,6 +14,8 @@ export interface AuthenticatedRequest extends IncomingMessage {
 
 export interface AuthMiddlewareOptions {
   authenticator: Authenticator;
+  /** Only set by the local deployment composition. */
+  executionHost?: { proxySecret?: string };
   /**
    * Paths that do not require authentication
    */
@@ -26,10 +29,12 @@ export class AuthMiddleware {
   private readonly logger = getLoggerFor(this);
   private readonly authenticator: Authenticator;
   private readonly publicPaths: Set<string>;
+  private readonly executionHost?: AuthMiddlewareOptions['executionHost'];
 
   public constructor(options: AuthMiddlewareOptions) {
     this.authenticator = options.authenticator;
     this.publicPaths = new Set(options.publicPaths ?? []);
+    this.executionHost = options.executionHost;
   }
 
   /**
@@ -91,9 +96,12 @@ export class AuthMiddleware {
       this.sendUnauthorized(response, 'A Pod-bound invocation is required');
       return false;
     }
-    request.auth = result.context?.type === 'solid' && requestedPodUrl !== undefined
+    const auth = result.context?.type === 'solid' && requestedPodUrl !== undefined
       ? { ...result.context, requestedPodUrl }
       : result.context;
+    request.auth = this.executionHost
+      ? withExecutionHostAuthority(auth, request, this.executionHost.proxySecret)
+      : auth;
     return true;
   }
 

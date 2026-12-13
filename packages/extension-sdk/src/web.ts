@@ -16,6 +16,12 @@ import {
   TwoPaneAppletLayoutDescriptor,
 } from './layout';
 import type { AppletManifest, ExtensionManifest } from './manifest';
+import type { AiNativeExecutionCapability } from '@undefineds.co/extension-host-contracts';
+
+export type {
+  AiNativeExecutionCapability, AiNativeExecutionDevice, AiNativeExecutionRead, DeviceTaskExecutors,
+  TaskExecutorStatus, TaskExecutorReasonCode,
+} from '@undefineds.co/extension-host-contracts';
 
 export type {
   LoginEndpointDescriptor,
@@ -47,6 +53,7 @@ import type {
   AiClientConfigurationModel,
   AiClientConfigurationCapability,
   AiConnectionsPodStore,
+  AiConnectionsHostModelConnection,
   AiConnectionsModelSelection,
   AiConnectionsOAuthCredential,
   AiClientCredentialSummary,
@@ -60,6 +67,7 @@ export type {
   AiClientConfigurationModel,
   AiClientConfigurationCapability,
   AiConnectionsPodStore,
+  AiConnectionsHostModelConnection,
   AiConnectionsModelSelection,
   AiConnectionsOAuthCredential,
   AiClientCredentialSummary,
@@ -138,6 +146,7 @@ export interface WebExtensionNavigationCapability {
 export interface WebExtensionHostCapabilities {
   aiClientConfiguration?: AiClientConfigurationCapability;
   aiConnectionsPodStore?: AiConnectionsPodStore;
+  aiNativeExecution?: AiNativeExecutionCapability;
   /** Account-owned credentials; the applet never receives the Account session token. */
   aiClientCredentials?: AiClientCredentialsCapability;
   /** Live updates for the Pod documents an applet is rendering. */

@@ -6,8 +6,12 @@ export const OIDC_ISSUER_ENV_KEYS = [
 
 export const DEFAULT_LOCAL_OIDC_ISSUER = 'https://id.undefineds.co/';
 
-/** The one Cloud identity origin implied by the Local default issuer. */
 export const OFFICIAL_CLOUD_IDENTITY_ORIGIN = new URL(DEFAULT_LOCAL_OIDC_ISSUER).origin;
+
+const officialApiByIdentityOrigin = new Map([
+  [OFFICIAL_CLOUD_IDENTITY_ORIGIN, 'https://api.undefineds.co'],
+  ['https://id.undefineds.cn', 'https://api.undefineds.cn'],
+]);
 
 function cleanEnvValue(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
@@ -58,11 +62,15 @@ export function isLoopbackIssuer(issuer: string | undefined): boolean {
   }
 }
 
-export function cloudApiEndpointFromIssuer(issuer: string): string {
-  const identity = new URL(issuer);
-  return identity.origin === 'https://id.undefineds.co'
-    ? 'https://api.undefineds.co'
-    : identity.origin;
+export function cloudApiEndpointFromIssuer(issuer: string, rememberedApiEndpoint?: string): string {
+  const { origin } = new URL(issuer);
+  const officialApi = officialApiByIdentityOrigin.get(origin);
+  // Older Local registrations could store the issuer itself as the API URL.
+  // Canonicalize only that exact origin for a declared official tenant.
+  if (officialApi && (!rememberedApiEndpoint || rememberedApiEndpoint.replace(/\/$/u, '') === origin)) {
+    return officialApi;
+  }
+  return rememberedApiEndpoint ?? origin;
 }
 
 /**

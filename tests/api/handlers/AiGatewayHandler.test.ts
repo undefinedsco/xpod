@@ -12,7 +12,7 @@ import {
 
 import { AiGatewayService, type GatewayCredentialStore } from '../../../src/api/ai-gateway/AiGatewayService';
 import { registerAiGatewayRoutes } from '../../../src/api/handlers/AiGatewayHandler';
-import { ChatCompletionsFrontend } from '../../../src/api/ai-gateway/protocol';
+import { ChatCompletionsFrontend, MessagesFrontend } from '../../../src/api/ai-gateway/protocol';
 import { GatewayProtocolError } from '../../../src/api/ai-gateway/errors';
 import { createDefaultProviderRegistry } from '../../../src/api/ai-gateway/providers/ProviderRegistry';
 import { ProviderRuntimeRegistry } from '../../../src/api/ai-gateway/providers/ProviderRuntimeRegistry';
@@ -105,9 +105,18 @@ function request(path: string, body?: unknown, auth: AuthenticatedRequest['auth'
   return req;
 }
 
+interface HeaderMutation {
+  name: string;
+  value: string;
+  /** How many body chunks had been written when the header was set. */
+  writeCount: number;
+}
+
 type TestResponse = EventEmitter & {
   statusCode: number;
   headers: Record<string, string>;
+  headerMutations: HeaderMutation[];
+  headersSent: boolean;
   chunks: string[];
   ended: boolean;
   writableEnded: boolean;
@@ -119,11 +128,18 @@ type TestResponse = EventEmitter & {
   end(payload?: unknown): void;
 };
 
+/** Mirrors Node's rejection of header values that it cannot put on the wire. */
+function validHeaderValue(value: string): boolean {
+  return !/[\u0000-\u0008\u000a-\u001f\u007f]/u.test(value);
+}
+
 function response(options: { backpressureOnWrite?: number } = {}): TestResponse {
   const emitter = new EventEmitter();
   return Object.assign(emitter, {
     statusCode: 0,
     headers: {} as Record<string, string>,
+    headerMutations: [] as HeaderMutation[],
+    headersSent: false,
     chunks: [] as string[],
     ended: false,
     writableEnded: false,
@@ -131,9 +147,17 @@ function response(options: { backpressureOnWrite?: number } = {}): TestResponse 
     writeCount: 0,
     body: undefined as string | undefined,
     setHeader(name: string, value: string) {
+      if (this.headersSent) {
+        throw new Error('ERR_HTTP_HEADERS_SENT: Cannot set headers after they are sent to the client');
+      }
+      if (!validHeaderValue(value)) {
+        throw new TypeError('Invalid character in header content');
+      }
+      this.headerMutations.push({ name, value, writeCount: this.writeCount });
       this.headers[name.toLowerCase()] = value;
     },
     write(chunk: unknown) {
+      this.headersSent = true;
       this.writeCount += 1;
       this.chunks.push(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk));
       return this.writeCount !== options.backpressureOnWrite;
@@ -142,6 +166,7 @@ function response(options: { backpressureOnWrite?: number } = {}): TestResponse 
       if (payload !== undefined) {
         this.write(payload);
       }
+      this.headersSent = true;
       this.ended = true;
       this.writableEnded = true;
       this.body = this.chunks.join('');
@@ -485,6 +510,22 @@ describe('AiGatewayHandler task failure diagnostics', () => {
 describe('AiGatewayHandler deployment built-ins', () => {
   afterEach(() => resetInternalLoggerFactory());
 
+  it.each([
+    { method: 'GET', path: '/v1/models', scope: 'models:read', granted: 'inference:write', body: undefined },
+    { method: 'POST', path: '/v1/chat/completions', scope: 'inference:write', granted: 'models:read',
+      body: { model: 'linx-lite', messages: [{ role: 'user', content: 'hello' }] } },
+  ])('requires $scope before serving a deployment model at $path', async ({ method, path, scope, granted, body }) => {
+    const { routes, builtinFetch, runtime } = createFixture({ builtin: true });
+    const res = await callRoute(routes, `${method} ${path}`, request(path, body, {
+      type: 'solid', webId: WEB_ID, scopes: [granted],
+    }));
+
+    expect(res.statusCode).toBe(403);
+    expect(JSON.parse(res.body).error).toMatchObject({ code: 'invalid_request', details: { scope } });
+    expect(builtinFetch).not.toHaveBeenCalled();
+    expect(runtime.execute).not.toHaveBeenCalled();
+  });
+
   it('serves /v1/models for a verified DPoP caller whose Pod is unreadable', async () => {
     const { routes } = createFixture({
       builtin: true,
@@ -536,9 +577,11 @@ describe('AiGatewayHandler deployment built-ins', () => {
     }));
     expect(res.statusCode).toBe(200);
     expect(res.headers['content-type']).toContain('text/event-stream');
-    expect(res.body).toContain('data: {"type":"response.created","response":{"id":"resp_builtin"}}');
+    expect(res.body).toContain('"type":"response.created"');
+    expect(res.body).toContain('"id":"resp_builtin"');
     expect(res.body).toContain('"delta":"real-answer"');
-    expect(res.body).toContain('"type":"response.usage"');
+    expect(res.body).not.toContain('"type":"response.usage"');
+    expect(res.body).toContain('"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}');
     expect(res.body).toContain('"type":"response.completed"');
     expect(res.body.trim().endsWith('data: [DONE]')).toBe(true);
     expect(runtime.execute).not.toHaveBeenCalled();
@@ -580,6 +623,21 @@ describe('AiGatewayHandler', () => {
     expect(runtime.execute.mock.calls[0][0].invocationMetadata).toEqual({ sessionId: 'conversation-123', userAgent: 'Xpod/0.4.21' });
     expect(runtime.execute.mock.calls[0][0].apiKey).toBe('sk-primary');
     expect(JSON.stringify(runtime.execute.mock.calls[0][0])).not.toContain('gateway-client-key');
+  });
+
+  it('keeps the execution proof and session inside the Gateway for ordinary providers', async () => {
+    const { routes, runtime } = createFixture();
+    const req = request('/v1/chat/completions', {
+      model: 'gpt-5', messages: [{ role: 'user', content: 'hello' }],
+    }, undefined, {
+      'x-xpod-execution-proof': 'fixture-execution-proof',
+      'x-opencode-session': 'fixture-local-session',
+      'user-agent': 'Xpod/0.4.21',
+    });
+    const res = await callRoute(routes, 'POST /v1/chat/completions', req);
+    expect(res.statusCode).toBe(200);
+    expect(runtime.execute.mock.calls[0][0].invocationMetadata).toEqual({ userAgent: 'Xpod/0.4.21' });
+    expect(JSON.stringify(runtime.execute.mock.calls[0][0])).not.toContain('fixture-execution-proof');
   });
 
   it.each([['one', 'two'], 'a'.repeat(257), 'bad\nvalue', 'first, second', ''].map(value => ({ value })))('rejects invalid session metadata $value', async ({ value }) => {
@@ -734,12 +792,30 @@ describe('AiGatewayHandler', () => {
     }));
 
     expect(responses.headers['content-type']).toContain('text/event-stream');
-    expect(responses.body).toContain('data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_0","type":"message","role":"assistant","content":[]}}');
+    expect(responses.body).toContain('data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_0","type":"message","role":"assistant","status":"in_progress","content":[]}}');
     expect(responses.body).toContain('data: {"type":"response.output_text.delta","item_id":"msg_0","output_index":0,"content_index":0,"delta":"hel"}');
     expect(responses.body.trim().endsWith('data: [DONE]')).toBe(true);
+    // Classic Chat and Responses framing stays data-only in this phase.
+    expect(responses.body).not.toContain('\nevent:');
     expect(messages.body).toContain('"type":"message_start"');
-    expect(messages.body.trim().endsWith('data: [DONE]')).toBe(true);
-    expect(chat.body).toContain('"choices":[{"index":0,"delta":{"content":"hel"}}]');
+    // Messages terminates on its own protocol frame; the OpenAI sentinel would be an
+    // unknown Messages record for the official Anthropic SDK.
+    expect(messages.body).toContain('event: message_stop\ndata: {"type":"message_stop"}');
+    expect(messages.body.trim().endsWith('data: {"type":"message_stop"}')).toBe(true);
+    const chatChunks: Array<Record<string, unknown>> = (chat.body as string).split('\n\n')
+      .map((frame: string) => frame.replace(/^data: /u, ''))
+      .filter((data: string) => data && data !== '[DONE]')
+      .map((data: string) => JSON.parse(data) as Record<string, unknown>);
+    expect(chatChunks).toContainEqual(expect.objectContaining({
+      object: 'chat.completion.chunk',
+      choices: [expect.objectContaining({ index: 0, delta: { content: 'hel' } })],
+    }));
+    // Every Chat frame keeps a valid choice array, including the finish frame.
+    expect(chatChunks.every((chunk: Record<string, unknown>) => Array.isArray(chunk.choices))).toBe(true);
+    expect(chatChunks.at(-1)).toMatchObject({
+      choices: [expect.objectContaining({ index: 0, finish_reason: 'stop' })],
+    });
+    expect(chat.body).not.toContain('\nevent:');
     expect(chat.body.trim().endsWith('data: [DONE]')).toBe(true);
   });
 
@@ -912,8 +988,21 @@ describe('AiGatewayHandler', () => {
 
     expect(JSON.parse(responses.body)).toMatchObject({
       output: expect.arrayContaining([
-        { type: 'reasoning', summary: [{ type: 'summary_text', text: 'think' }], encrypted_content: 'sig_1' },
-        { type: 'function_call', call_id: 'call_1', name: 'lookup', arguments: '{"q":"xpod"}' },
+        {
+          id: 'rs_0',
+          type: 'reasoning',
+          status: 'completed',
+          summary: [{ type: 'summary_text', text: 'think' }],
+          encrypted_content: 'sig_1',
+        },
+        {
+          id: 'fc_call_1',
+          type: 'function_call',
+          call_id: 'call_1',
+          name: 'lookup',
+          arguments: '{"q":"xpod"}',
+          status: 'completed',
+        },
       ]),
       usage: { input_tokens: 7, output_tokens: 11, total_tokens: 18 },
     });
@@ -938,9 +1027,94 @@ describe('AiGatewayHandler', () => {
             function: { name: 'lookup', arguments: '{"q":"xpod"}' },
           }],
         },
-        finish_reason: 'tool_use',
+        finish_reason: 'tool_calls',
       }],
       usage: { prompt_tokens: 7, completion_tokens: 11, total_tokens: 18 },
+    });
+  });
+
+  it('keeps each native thinking block and its own signature in non-streaming Messages and Responses output', async () => {
+    const { routes } = createFixture({
+      events: [
+        { type: 'response.started', id: 'resp_two_thinking' },
+        { type: 'reasoning.delta', text: 'first thought', blockIndex: 0 },
+        { type: 'reasoning.signature', provider: 'anthropic', signature: 'sig_first', blockIndex: 0 },
+        { type: 'reasoning.delta', text: 'second thought', blockIndex: 1 },
+        { type: 'reasoning.signature', provider: 'anthropic', signature: 'sig_second', blockIndex: 1 },
+        { type: 'text.delta', text: 'answer' },
+        { type: 'usage', usage: { inputTokens: 3, outputTokens: 2 } },
+        { type: 'response.completed', finishReason: 'stop' },
+      ],
+    });
+
+    const messages = await callRoute(routes, 'POST /v1/messages', request('/v1/messages', {
+      model: 'gpt-5',
+      max_tokens: 64,
+      messages: [{ role: 'user', content: 'hi' }],
+    }));
+    const responses = await callRoute(routes, 'POST /v1/responses', request('/v1/responses', {
+      model: 'gpt-5',
+      input: 'hi',
+    }));
+
+    expect(JSON.parse(messages.body).content).toEqual([
+      { type: 'thinking', thinking: 'first thought', signature: 'sig_first' },
+      { type: 'thinking', thinking: 'second thought', signature: 'sig_second' },
+      { type: 'text', text: 'answer' },
+    ]);
+    expect(JSON.parse(responses.body).output).toEqual([
+      {
+        id: 'rs_0',
+        type: 'reasoning',
+        status: 'completed',
+        summary: [{ type: 'summary_text', text: 'first thought' }],
+        encrypted_content: 'sig_first',
+      },
+      {
+        id: 'rs_1',
+        type: 'reasoning',
+        status: 'completed',
+        summary: [{ type: 'summary_text', text: 'second thought' }],
+        encrypted_content: 'sig_second',
+      },
+      {
+        id: 'msg_2',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'answer', annotations: [] }],
+      },
+    ]);
+  });
+
+  it('reports a truncated non-streaming response as incomplete with a partial message item', async () => {
+    const { routes } = createFixture({
+      events: [
+        { type: 'response.started', id: 'resp_truncated' },
+        { type: 'text.delta', text: 'partial answer' },
+        { type: 'usage', usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 } },
+        { type: 'response.completed', finishReason: 'max_tokens' },
+      ],
+    });
+
+    const responses = await callRoute(routes, 'POST /v1/responses', request('/v1/responses', {
+      model: 'gpt-5',
+      input: 'hi',
+    }));
+
+    expect(JSON.parse(responses.body)).toMatchObject({
+      id: 'resp_truncated',
+      object: 'response',
+      status: 'incomplete',
+      incomplete_details: { reason: 'max_output_tokens' },
+      usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+      output: [{
+        id: 'msg_0',
+        type: 'message',
+        role: 'assistant',
+        status: 'incomplete',
+        content: [{ type: 'output_text', text: 'partial answer', annotations: [] }],
+      }],
     });
   });
 
@@ -1095,5 +1269,301 @@ describe('AiGatewayHandler', () => {
       messages: [{ role: 'user', content: 'hi' }],
     }));
     expect(oversize.statusCode).toBe(413);
+  });
+});
+
+describe('AiGatewayHandler Retry-After wire boundary', () => {
+  afterEach(() => resetInternalLoggerFactory());
+
+  /** A registered-handler service whose provider fails with one controlled normalized error. */
+  function failingService(error: unknown) {
+    const execute = vi.fn(async() => ({
+      frontend: new ChatCompletionsFrontend(),
+      events: {
+        async *[Symbol.asyncIterator](): AsyncGenerator<GatewayEvent> {
+          throw error;
+        },
+      },
+    }));
+    const complete = vi.fn(async() => { throw error; });
+    const service = { execute, complete, listModels: vi.fn() } as unknown as AiGatewayService;
+    return { service, execute, complete };
+  }
+
+  it('emits a delay-seconds hint as a valid HTTP Retry-After without dropping structured details', async () => {
+    const error = new GatewayProtocolError('fixture rate limited', {
+      code: 'provider_error',
+      status: 429,
+      details: { provider: 'openai', classification: 'rate_limited', retryAfter: '37' },
+    });
+    const { service } = failingService(error);
+    const { server, routes } = createServer();
+    registerAiGatewayRoutes(server, { service });
+
+    const res = await callRoute(routes, 'POST /v1/chat/completions', request('/v1/chat/completions', {
+      model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }],
+    }));
+
+    expect(res.statusCode).toBe(429);
+    expect(res.headers['retry-after']).toBe('37');
+    expect(res.headers['content-type']).toContain('application/json');
+    expect(JSON.parse(res.body)).toEqual({
+      error: {
+        code: 'provider_error',
+        message: 'fixture rate limited',
+        details: { provider: 'openai', classification: 'rate_limited', retryAfter: '37' },
+      },
+    });
+  });
+
+  it('normalizes a valid HTTP-date hint to a canonical header value', async () => {
+    const deadline = new Date(Date.now() + 90_000);
+    deadline.setUTCMilliseconds(0);
+    const error = new GatewayProtocolError('fixture upstream unavailable', {
+      code: 'provider_error',
+      status: 503,
+      details: { classification: 'upstream_unavailable', retryAfter: deadline.toUTCString() },
+    });
+    const { service } = failingService(error);
+    const { server, routes } = createServer();
+    registerAiGatewayRoutes(server, { service });
+
+    const res = await callRoute(routes, 'POST /v1/chat/completions', request('/v1/chat/completions', {
+      model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }],
+    }));
+
+    expect(res.statusCode).toBe(503);
+    expect(res.headers['retry-after']).toBe(deadline.toUTCString());
+    expect(JSON.parse(res.body).error.details.retryAfter).toBe(deadline.toUTCString());
+  });
+
+  it.each([
+    ['obsolete RFC 850 date', (date: Date) => {
+      const weekday = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][date.getUTCDay()];
+      const month = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][date.getUTCMonth()];
+      const pad = (value: number): string => String(value).padStart(2, '0');
+      return `${weekday}, ${pad(date.getUTCDate())}-${month}-${pad(date.getUTCFullYear() % 100)} `
+        + `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())} GMT`;
+    }],
+    ['obsolete asctime date', (date: Date) => {
+      const weekday = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][date.getUTCDay()];
+      const month = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][date.getUTCMonth()];
+      const pad = (value: number): string => String(value).padStart(2, '0');
+      return `${weekday} ${month} ${String(date.getUTCDate()).padStart(2, ' ')} `
+        + `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())} ${date.getUTCFullYear()}`;
+    }],
+  ])('interprets %s', async (_label, render) => {
+    const deadline = new Date(Date.now() + 86_400_000);
+    deadline.setUTCMilliseconds(0);
+    const error = new GatewayProtocolError('fixture rate limited', {
+      code: 'provider_error', status: 429, details: { retryAfter: render(deadline) },
+    });
+    const { service } = failingService(error);
+    const { server, routes } = createServer();
+    registerAiGatewayRoutes(server, { service });
+    const res = await callRoute(routes, 'POST /v1/chat/completions', request('/v1/chat/completions', {
+      model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }],
+    }));
+    expect(res.statusCode).toBe(429);
+    expect(res.headers['retry-after']).toBe(deadline.toUTCString());
+  });
+
+  it('clamps an already-elapsed HTTP-date to retry-now instead of a past date', async () => {
+    const error = new GatewayProtocolError('fixture rate limited', {
+      code: 'provider_error', status: 429, details: { retryAfter: 'Wed, 25 Nov 2020 17:07:08 GMT' },
+    });
+    const { service } = failingService(error);
+    const { server, routes } = createServer();
+    registerAiGatewayRoutes(server, { service });
+    const res = await callRoute(routes, 'POST /v1/chat/completions', request('/v1/chat/completions', {
+      model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }],
+    }));
+    expect(res.statusCode).toBe(429);
+    expect(res.headers['retry-after']).toBe('0');
+  });
+
+  it('emits the hint for a stream that fails before the first event while keeping the JSON error shape', async () => {
+    const error = new GatewayProtocolError('fixture rate limited', {
+      code: 'provider_error',
+      status: 429,
+      details: { classification: 'rate_limited', retryAfter: '12' },
+    });
+    const { service, execute } = failingService(error);
+    const { server, routes } = createServer();
+    registerAiGatewayRoutes(server, { service });
+
+    const res = await callRoute(routes, 'POST /v1/chat/completions', request('/v1/chat/completions', {
+      model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }],
+    }));
+
+    expect(execute).toHaveBeenCalledOnce();
+    expect(res.statusCode).toBe(429);
+    expect(res.headers['retry-after']).toBe('12');
+    expect(res.headers['content-type']).toContain('application/json');
+    expect(res.headers['content-type']).not.toContain('text/event-stream');
+    expect(JSON.parse(res.body)).toMatchObject({
+      error: { code: 'provider_error', details: { retryAfter: '12' } },
+    });
+  });
+
+  it.each([
+    'invalid retry hint',
+    '37\nX-Injected: private',
+    '37\r\nX-Injected: private',
+    '30.5',
+    '1e3',
+    '+30',
+    '-30',
+    '',
+    '   ',
+    '999999999999999999999999',
+    'Wed, 25 Nov 2026 17:07:08 UTC',
+    '2026-11-25T17:07:08Z',
+    'tomorrow',
+    // Calendar forms that Date.UTC would silently roll over instead of rejecting.
+    'Wed, 31 Feb 2027 17:07:08 GMT',
+    'Wed, 25 Nov 2026 25:07:08 GMT',
+    'Wed, 25 Nov 2026 17:61:08 GMT',
+    'Wed, 25 Nov 2026 17:07:60 GMT',
+    'Wed, 25 Nov 12345 17:07:08 GMT',
+    // Overflowing delay-seconds beyond a finite, safe integer.
+    '9007199254740993',
+  ])('never turns malformed hint %j into a header', async hint => {
+    const error = new GatewayProtocolError('fixture rate limited', {
+      code: 'provider_error', status: 429, details: { retryAfter: hint },
+    });
+    const { service } = failingService(error);
+    const { server, routes } = createServer();
+    registerAiGatewayRoutes(server, { service });
+
+    const res = await callRoute(routes, 'POST /v1/chat/completions', request('/v1/chat/completions', {
+      model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }],
+    }));
+
+    expect(res.statusCode).toBe(429);
+    expect(res.headers['retry-after']).toBeUndefined();
+    expect(res.headers['content-type']).toContain('application/json');
+    expect(JSON.parse(res.body).error.details.retryAfter).toBe(hint);
+  });
+
+  it('ignores non-string hints instead of coercing them', async () => {
+    const error = new GatewayProtocolError('fixture rate limited', {
+      code: 'provider_error', status: 429, details: { retryAfter: 37 },
+    });
+    const { service } = failingService(error);
+    const { server, routes } = createServer();
+    registerAiGatewayRoutes(server, { service });
+    const res = await callRoute(routes, 'POST /v1/chat/completions', request('/v1/chat/completions', {
+      model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }],
+    }));
+    expect(res.headers['retry-after']).toBeUndefined();
+  });
+
+  it('does not mutate headers after SSE streaming has started', async () => {
+    const error = new GatewayProtocolError('upstream reset', {
+      code: 'provider_error', status: 429, details: { classification: 'rate_limited', retryAfter: '12' },
+    });
+    const service = {
+      execute: vi.fn(async() => ({
+        frontend: new ChatCompletionsFrontend(),
+        events: {
+          async *[Symbol.asyncIterator](): AsyncGenerator<GatewayEvent> {
+            yield { type: 'response.started', id: 'resp_1' };
+            throw error;
+          },
+        },
+      })),
+      complete: vi.fn(),
+      listModels: vi.fn(),
+    };
+    const { server, routes } = createServer();
+    registerAiGatewayRoutes(server, { service: service as any });
+
+    const res = await callRoute(routes, 'POST /v1/chat/completions', request('/v1/chat/completions', {
+      model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }],
+    }));
+
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['content-type']).toContain('text/event-stream');
+    expect(res.headers['retry-after']).toBeUndefined();
+    expect(res.body).toContain('"retryAfter":"12"');
+    expect(res.body.trim().endsWith('data: [DONE]')).toBe(true);
+    // Every header mutation happened before any body byte; nothing was added mid-stream.
+    expect(res.headerMutations.filter((mutation: HeaderMutation) => mutation.writeCount !== 0)).toEqual([]);
+    expect(res.headerMutations.map((mutation: HeaderMutation) => mutation.name.toLowerCase())).not.toContain('retry-after');
+  });
+
+  it('keeps early Messages 429 JSON status and Retry-After before any SSE byte', async () => {
+    const error = new GatewayProtocolError('fixture rate limited', {
+      code: 'provider_error',
+      status: 429,
+      details: { provider: 'custom', classification: 'rate_limited', retryAfter: '17' },
+    });
+    const service = {
+      execute: vi.fn(async() => ({
+        frontend: new MessagesFrontend(),
+        events: {
+          async *[Symbol.asyncIterator](): AsyncGenerator<GatewayEvent> {
+            throw error;
+          },
+        },
+      })),
+      complete: vi.fn(),
+      listModels: vi.fn(),
+    };
+    const { server, routes } = createServer();
+    registerAiGatewayRoutes(server, { service: service as any });
+
+    const res = await callRoute(routes, 'POST /v1/messages', request('/v1/messages', {
+      model: 'claude-sonnet-4-5', stream: true, max_tokens: 16,
+      messages: [{ role: 'user', content: 'hi' }],
+    }));
+
+    expect(res.statusCode).toBe(429);
+    expect(res.headers['retry-after']).toBe('17');
+    expect(res.headers['content-type']).toContain('application/json');
+    expect(res.body).not.toContain('event:');
+    expect(JSON.parse(res.body)).toMatchObject({
+      error: { code: 'provider_error', details: { retryAfter: '17' } },
+    });
+  });
+
+  it('frames a late Messages provider failure as a protocol-owned error event without replay or Retry-After', async () => {
+    const error = new GatewayProtocolError('controlled interruption', {
+      code: 'provider_error',
+      status: 503,
+      details: { provider: 'custom', classification: 'upstream_unavailable', retryAfter: '9' },
+    });
+    const service = {
+      execute: vi.fn(async() => ({
+        frontend: new MessagesFrontend(),
+        route: { model: 'claude-sonnet-4-5-20250929' },
+        events: {
+          async *[Symbol.asyncIterator](): AsyncGenerator<GatewayEvent> {
+            yield { type: 'response.started', id: 'msg_partial' };
+            yield { type: 'text.delta', text: 'partial-fixture' };
+            throw error;
+          },
+        },
+      })),
+      complete: vi.fn(),
+      listModels: vi.fn(),
+    };
+    const { server, routes } = createServer();
+    registerAiGatewayRoutes(server, { service: service as any });
+
+    const res = await callRoute(routes, 'POST /v1/messages', request('/v1/messages', {
+      model: 'claude-sonnet-4-5', stream: true, max_tokens: 16,
+      messages: [{ role: 'user', content: 'hi' }],
+    }));
+
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['retry-after']).toBeUndefined();
+    expect(service.execute).toHaveBeenCalledTimes(1);
+    expect(res.body).toContain('event: message_start\ndata: {"type":"message_start"');
+    expect(res.body).toContain('"model":"claude-sonnet-4-5-20250929"');
+    expect(res.body).toContain('event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"controlled interruption"}}');
+    expect(res.body).not.toContain('[DONE]');
+    expect(res.body).not.toContain('retryAfter');
   });
 });

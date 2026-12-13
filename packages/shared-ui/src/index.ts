@@ -25,6 +25,7 @@ export * from './list'
 export * from './segmented-control'
 export * from './setting-row'
 export * from './meter'
+/** @deprecated Legacy login primitives kept for backwards compatibility; prefer `PodSignIn` / `PodSignInFrame`. Planned for removal in next major version. */
 export {
   LoginAccountView,
   LoginAvatar,
@@ -104,4 +105,5 @@ export * from './utils'
 export * from './storage-bootstrap'
 export * from './webid-auth'
 export * from './workspace'
+export * from './executor-status'
 export * from './pod-sign-in/index'

@@ -4,6 +4,9 @@ import {
   DEFAULT_PROVIDER_OFFERINGS,
   PROVIDER_OFFERINGS,
   PROVIDER_LABELS,
+  canChangeCredentialOffering,
+  credentialMigrationEndpoint,
+  isCredentialMigrationEndpoint,
 } from '@undefineds.co/ai-connections/provider-catalog';
 import { createDefaultProviderRegistry, DEFAULT_PROVIDER_PRODUCT_DESCRIPTORS } from '../../../src/api/ai-gateway/providers/ProviderRegistry';
 
@@ -104,12 +107,37 @@ describe('provider catalog wiring', () => {
       publishedOffering(providerId, offeringId).upstream.map((capability) => capability.protocol);
 
     // Renaming an offering in the shared catalog would detach these overrides
-    // without any other symptom.
-    expect(protocols('openai', 'official-subscription')).toEqual([ 'codex-models', 'rolling-quota-windows' ]);
-    expect(protocols('anthropic', 'official-subscription')).toEqual([ 'rolling-quota-windows' ]);
+    // without any other symptom. The retired Claude subscription has no runtime
+    // override at all, so it keeps the catalog's generic projection rather than a
+    // bespoke rolling-quota client.
+    expect(protocols('anthropic', 'official-subscription')).toEqual([ 'openai-models', 'unsupported-quota' ]);
     expect(protocols('kimi', 'subscription-key')).toEqual([ 'openai-models', 'chatCompletions', 'anthropic', 'rolling-quota-windows' ]);
     expect(protocols('kimi', 'api-platform')).toEqual([ 'openai-models', 'chatCompletions', 'api-balance' ]);
     expect(protocols('deepseek', 'api-platform')).toEqual([ 'openai-models', 'chatCompletions', 'api-balance' ]);
+  });
+
+  it('publishes no bespoke Codex route for the unadmitted OpenAI subscription', () => {
+    // With no registration there is no runtime capability override, so the
+    // offering keeps the catalog's generic projection: its declared endpoint and
+    // protocols, never a Codex models client or rolling-quota handler.
+    const upstream = publishedOffering('openai', 'official-subscription').upstream;
+    expect(upstream).toEqual([
+      {
+        capability: 'models',
+        protocol: 'openai-models',
+        options: { path: '/models', endpointProtocol: 'responses' },
+      },
+      {
+        capability: 'inference',
+        protocol: 'responses',
+        options: { baseUrl: 'https://api.openai.com/v1' },
+      },
+      { capability: 'quota', protocol: 'unsupported-quota' },
+    ]);
+    expect(upstream.map((capability) => capability.protocol)).not.toContain('codex-models');
+    expect(upstream.map((capability) => capability.protocol)).not.toContain('rolling-quota-windows');
+    // The retired ChatGPT backend is not advertised anywhere in the projection.
+    expect(JSON.stringify(upstream)).not.toContain('chatgpt.com/backend-api');
   });
 
   it('derives an inference capability from every catalog endpoint', () => {
@@ -127,6 +155,43 @@ describe('provider catalog wiring', () => {
         options: { baseUrl: 'https://api.openai.com/v1' },
       }),
     ]));
+  });
+
+  it('scopes a declared migration to the target offering own endpoint', () => {
+    // The declared transition is opt-in catalog content ...
+    expect(canChangeCredentialOffering('custom', 'openai-compatible', 'opencode-go')).toBe(true);
+    expect(credentialMigrationEndpoint('custom', 'openai-compatible', 'opencode-go'))
+      .toBe('https://opencode.ai/inference/go/openai/v1');
+    // ... and an undeclared source or target has no endpoint to prove.
+    for (const [from, to] of [
+      ['anthropic-compatible', 'opencode-go'],
+      ['openai-compatible', 'anthropic-compatible'],
+      ['opencode-go', 'openai-compatible'],
+    ] as const) {
+      expect(canChangeCredentialOffering('custom', from, to)).toBe(false);
+      expect(credentialMigrationEndpoint('custom', from, to)).toBeUndefined();
+    }
+  });
+
+  it('compares migration endpoints by effective authority and path only', () => {
+    const go = 'https://opencode.ai/inference/go/openai/v1';
+    expect(isCredentialMigrationEndpoint(go, go)).toBe(true);
+    expect(isCredentialMigrationEndpoint(`${go}/`, go)).toBe(true);
+    expect(isCredentialMigrationEndpoint('HTTPS://OpenCode.ai/inference/go/openai/v1', go)).toBe(true);
+    for (const rejected of [
+      'https://gateway.example/v1',
+      'https://opencode.ai/inference/go/v1',
+      'https://opencode.ai/inference/go/openai',
+      'https://opencode.ai/inference/go/openai/v1/extra',
+      'http://opencode.ai/inference/go/openai/v1',
+      'https://opencode.ai:8443/inference/go/openai/v1',
+      'https://opencode.ai/inference/go/openai/v1?x=1',
+      'https://user:pass@opencode.ai/inference/go/openai/v1',
+      '',
+      undefined,
+    ]) {
+      expect(isCredentialMigrationEndpoint(rejected, go)).toBe(false);
+    }
   });
 
   it('keeps the developer-message restriction on the Kimi coding endpoint', () => {

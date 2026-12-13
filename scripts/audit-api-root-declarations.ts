@@ -4,7 +4,7 @@ import {execFileSync} from 'node:child_process';
 import {posix} from 'node:path';
 import {createHash} from 'node:crypto';
 import {createRequire,builtinModules} from 'node:module';
-import {deriveApiProducerGraph,resolveLock} from './lib/api-producer-graph';
+import {deriveApiProducerGraph,lockDeclarations,resolveLock} from './lib/api-producer-graph';
 const sha=process.argv[2];if(!sha||!/^([a-f0-9]{40})$/u.test(sha))throw Error('Exact immutable Git SHA required');
 const git=(args:string[])=>execFileSync('git',args,{maxBuffer:4*1024**2,timeout:10000});
 const paths=git(['ls-tree','-r','--name-only',sha]).toString().split('\n').filter(Boolean),known=new Set(paths),cache=new Map<string,Buffer>();
@@ -36,7 +36,7 @@ const lock=JSONC.parse(read('bun.lock').toString());
 const groups=['dependencies','devDependencies','optionalDependencies','peerDependencies'];
 function lockClosure(rootSeedNames:Set<string>){
  const selected=new Set<string>(),unknown=new Set<string>();
- const visit=(ownerName:string,name:string)=>{const key=resolveLock(lock.packages,ownerName,name);if(!key){unknown.add(ownerName+' -> '+name);return;}if(selected.has(key))return;selected.add(key);const row=lock.packages[key];if(typeof row?.[0]!=='string'){unknown.add(key);return;}const identity=row[0] as string;if(identity.includes('@workspace:')){const workspace=manifests.find(item=>item.manifest.name===identity.slice(0,identity.indexOf('@workspace:')));if(!workspace){unknown.add(identity);return;}for(const kind of groups)for(const dependency of Object.keys(workspace.manifest[kind]??{}))visit(workspace.manifest.name,dependency);}else for(const kind of ['dependencies','optionalDependencies','peerDependencies'])for(const dependency of Object.keys(row[2]?.[kind]??{}))visit(key,dependency);};
+ const visit=(ownerName:string,name:string)=>{const key=resolveLock(lock.packages,ownerName,name);if(!key){unknown.add(ownerName+' -> '+name);return;}if(selected.has(key))return;selected.add(key);const row=lock.packages[key];if(typeof row?.[0]!=='string'){unknown.add(key);return;}const identity=row[0] as string;if(identity.includes('@workspace:')){const workspace=manifests.find(item=>item.manifest.name===identity.slice(0,identity.indexOf('@workspace:')));if(!workspace){unknown.add(identity);return;}for(const kind of groups)for(const dependency of Object.keys(workspace.manifest[kind]??{}))visit(workspace.manifest.name,dependency);}else for(const kind of ['dependencies','optionalDependencies','peerDependencies'])for(const dependency of Object.keys((lockDeclarations(row) as any)?.[kind]??{}))visit(key,dependency);};
  for(const workspace of plan.workspaces)if(workspace.path){const manifest=manifests.find(row=>row.directory===workspace.path)!.manifest;for(const kind of groups)for(const name of Object.keys(manifest[kind]??{}))visit(manifest.name,name);}
  for(const name of rootSeedNames)visit(root.name,name);
  return {keys:[...selected].sort(),unknown:[...unknown].sort()};

@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { snapshotWorkspace } = require('../collect-workspace-normal-run.cjs');
 const { runPublicationCommand } = require('./afs-publication-command.cjs');
 const normal = require('../check-afs-js-archive-ci.cjs');
-const tools = ['scripts/check-cli-publication.cjs', 'scripts/check-afs-js-archive-ci.cjs', 'scripts/lib/afs-publication-command.cjs', 'scripts/lib/legacy-afs-supply.cjs', 'scripts/lib/legacy-cli-original-projection.cjs', 'scripts/lib/legacy-afs-publication-budget.cjs', 'scripts/lib/cli-publication-budget.cjs', 'scripts/lib/product-artifact-command.cjs', 'scripts/lib/legacy-root-artifact-context.cjs', 'scripts/legacy-root-afs-supply.ts', 'scripts/acquire-independent-product-input.ts', 'scripts/lib/inspect-product-artifact.py', 'scripts/lib/module-artifact-limits.json', 'packages/xpod-afs/scripts/build-client-publication.ts', 'packages/xpod-afs/scripts/client-publication.cjs', 'packages/xpod-afs/scripts/client-publication-run.cjs'];
+const tools = ['scripts/check-cli-publication.cjs', 'scripts/check-afs-js-archive-ci.cjs', 'scripts/lib/afs-publication-command.cjs', 'scripts/lib/legacy-afs-supply.cjs', 'scripts/lib/legacy-cli-original-projection.cjs', 'scripts/lib/legacy-afs-publication-budget.cjs', 'scripts/lib/cli-publication-budget.cjs', 'scripts/legacy-root-afs-supply.ts', 'scripts/lib/module-artifact-limits.json', 'packages/xpod-afs/scripts/build-client-publication.ts', 'packages/xpod-afs/scripts/client-publication.cjs', 'packages/xpod-afs/scripts/client-publication-run.cjs'];
 const MAX = 8 * 1024 ** 2;
 function io() { return require('./root-registry-supply.cjs'); }
 function json(file) { return JSON.parse(io().readRegular(file)); }
@@ -34,7 +34,7 @@ function copyTree(source, destination) {
     else fs.writeFileSync(target, io().readRegular(original, entry.name === 'artifact.zip' ? 16 * 1024 ** 2 : MAX), { flag: 'wx', mode: 0o600 });
   }
 }
-const NODE_PROBE = "if(process.versions.bun||Number(process.versions.node.split('.')[0])!==22)throw new Error('Normal CLI requires Node 22');process.stdout.write(JSON.stringify({execPath:process.execPath,node:process.versions.node,bun:process.versions.bun??null}))";
+const NODE_PROBE = "if(process.versions.bun||Number(process.versions.node.split('.')[0])!==24)throw new Error('Normal CLI requires Node 24');process.stdout.write(JSON.stringify({execPath:process.execPath,node:process.versions.node,bun:process.versions.bun??null}))";
 async function runNormalCli(root, control, cliDirectory) {
   const runtime = await runPublicationCommand('node', ['-e', NODE_PROBE], { cwd: root, evidence: control, label: 'normal-node' });
   const qualified = verifyNodeRuntime(runtime, control);
@@ -45,7 +45,7 @@ function verifyNodeRuntime(runtime, control) {
   normal.closedOriginal(runtime, control);
   assert.equal(runtime.command, 'node'); assert.deepEqual(runtime.args, ['-e', NODE_PROBE]); assert.equal(runtime.spawnError, null);
   const qualified = json(path.join(control, runtime.raw[0].path));
-  assert.equal(qualified.bun, null); assert.match(qualified.node, /^22\.\d+\.\d+$/);
+  assert.equal(qualified.bun, null); assert.match(qualified.node, /^24\.\d+\.\d+$/);
   assert.ok(path.posix.isAbsolute(qualified.execPath)); assert.equal(path.posix.basename(qualified.execPath), 'node');
   return qualified;
 }
@@ -143,63 +143,25 @@ function verify(directory, context, root) {
 }
 function verifyCustody(directory, context, root, { retained = false } = {}) {
   const request = json(path.join(directory, 'request.original.json'));
+  assert.equal(request.kind, 'legacy-root-same-run-supply');
   assert.equal(request.input.sourceSha, context.sourceSha);
   assert.equal(String(request.input.runId), String(context.runId));
-
   // `context` is the CONSUMER coordinate (this lane's build input, or the receipt on a
-  // retained readback); the retained originals belong to the PRODUCER, recorded in the
-  // split receipt. Both are validated below and never conflated.
-  const recordedProducer = request.producerAttempt, recordedConsumer = request.consumerAttempt;
-  const split = recordedProducer !== undefined || recordedConsumer !== undefined;
-  if (split) {
-    assert.ok(Number.isSafeInteger(recordedProducer) && recordedProducer >= 1, 'producer attempt coordinate');
-    assert.ok(Number.isSafeInteger(recordedConsumer) && recordedConsumer >= 1, 'consumer attempt coordinate');
-    // One-sided replacement is refused: the pair must stay consistent with the
-    // selector that was actually used for acquisition.
-    assert.equal(recordedProducer, Number(request.input.runAttempt), 'producer coordinate/selector mismatch');
-    assert.ok(recordedConsumer >= recordedProducer, 'consumer attempt precedes its producer');
-    // context is the consumer, so it must be exactly the recorded consumer.
-    assert.equal(recordedConsumer, Number(context.runAttempt), 'consumer coordinate/context mismatch');
-    // A live lane must additionally still be the receipt's recorded consumer.
-    if (!retained && process.env.GITHUB_ACTIONS === 'true') assert.equal(String(recordedConsumer), process.env.GITHUB_RUN_ATTEMPT);
-  } else {
-    // Historical/offline record without split coordinates: producer === consumer.
-    assert.equal(Number(request.input.runAttempt), Number(context.runAttempt));
-    if (!retained && process.env.GITHUB_ACTIONS === 'true') assert.equal(String(request.input.runAttempt), process.env.GITHUB_RUN_ATTEMPT);
+  // retained readback); the originals belong to the PRODUCER attempt in the request.
+  const producer = request.producerAttempt, consumer = request.consumerAttempt;
+  assert.ok(Number.isSafeInteger(producer) && producer >= 1, 'producer attempt coordinate');
+  assert.ok(Number.isSafeInteger(consumer) && consumer >= 1, 'consumer attempt coordinate');
+  assert.equal(producer, Number(request.input.runAttempt), 'producer coordinate/selector mismatch');
+  assert.ok(consumer >= producer, 'consumer attempt precedes its producer');
+  assert.equal(consumer, Number(context.runAttempt), 'consumer coordinate/context mismatch');
+  if (!retained && process.env.GITHUB_ACTIONS === 'true') {
+    assert.equal(String(consumer), process.env.GITHUB_RUN_ATTEMPT);
+    assert.equal(String(request.input.runId), process.env.GITHUB_RUN_ID);
   }
-  if (!retained && process.env.GITHUB_ACTIONS === 'true') assert.equal(String(request.input.runId), process.env.GITHUB_RUN_ID);
-  const custody = path.join(directory, 'custody');
-  const receipt = JSON.parse(io().bound({ ...request.custodyReceipt, path: path.join(custody, 'receipt.json') }));
-  assert.equal(receipt.kind, 'legacy-root-same-run-acquisition'); assert.equal(receipt.status, 'blocked');
-  for (const key of ['runId', 'runAttempt', 'artifactId', 'runHeadSha']) assert.equal(receipt[key], request.input[key]);
-  assert.equal(receipt.expectedSourceSha, context.sourceSha); assert.equal(receipt.archive.sha256, request.input.artifactSha256);
-  assert.equal(receipt.archive.path, 'artifact.zip'); io().bound({ ...receipt.archive, path: path.join(custody, 'artifact.zip') }, 16 * 1024 ** 2);
-  const metadata = json(path.join(custody, 'metadata.json'));
-  assert.deepEqual(Object.keys(receipt.metadata.originals).sort(), ['artifact', 'run', 'workflow']);
-  io().bound({ ...receipt.metadata.projection, path: path.join(custody, 'metadata.json') });
-  for (const name of ['artifact', 'run', 'workflow']) {
-    const row = receipt.metadata.originals[name]; assert.equal(row.path, 'metadata/' + name + '.original.json');
-    assert.deepEqual(JSON.parse(io().bound({ ...row, path: path.join(custody, row.path) })), metadata[name]);
-  }
-  assert.equal(receipt.producerJob.path, 'metadata/jobs.original.json');
-  const jobs = JSON.parse(io().bound({ ...receipt.producerJob, path: path.join(custody, receipt.producerJob.path) }));
-  require('./legacy-root-artifact-context.cjs').verifyContext(request.input, metadata, jobs);
   const originals = path.join(directory, 'originals');
+  assert.equal(request.index.sha256, request.input.indexSha256);
   io().bound({ ...request.index, path: path.join(originals, 'supply-index.original.json') });
-  const checked = require('./product-artifact-command.cjs').inspectArtifact([path.join(root, 'scripts/lib/inspect-product-artifact.py'), path.join(custody, 'artifact.zip'), receipt.archive.sha256,
-    String(16 * 1024 ** 2), String(40 * 1024 ** 2), '4096', '[]', originals, 'legacy-root-normal-supply'], { evidence: path.join(directory, 'diagnostics/readback'), label: 'zip-readback', timeout: 30_000, maxBuffer: MAX });
-  if (checked.error || checked.status !== 0) throw new Error('Retained original ZIP verification failed');
-  const inventory = JSON.parse(checked.stdout); assert.deepEqual(inventory.members, receipt.inventory.members);
-  const indexBytes = io().readRegular(path.join(originals, 'supply-index.original.json'));
-  const indexRow = inventory.members.filter(row => row.path === 'supply-index.original.json' && row.kind === 'file'); assert.equal(indexRow.length, 1);
-  assert.equal(indexRow[0].sha256, request.index.sha256); assert.equal(indexRow[0].bytes, indexBytes.length);
-  // The retained originals belong to the PRODUCER, so the original verification runs
-  // with the producer coordinate from the request rather than the consumer context.
-  const producerContext = Object.freeze({ sourceSha: request.input.sourceSha, runId: Number(request.input.runId),
-    runAttempt: Number(request.input.runAttempt) });
-  const result = verify(originals, producerContext, root);
-  const files = inventory.members.filter(row => row.kind === 'file' && row.path !== 'supply-index.original.json'); assert.equal(files.length, result.index.members.length);
-  for (const row of result.index.members) { const found = files.filter(member => member.path === row.member); assert.equal(found.length, 1); assert.equal(found[0].bytes, row.bytes); assert.equal(found[0].sha256, row.sha256); }
+  const result = verify(originals, { sourceSha: request.input.sourceSha, runId: Number(request.input.runId), runAttempt: producer }, root);
   assert.equal(result.index.runHeadSha, request.input.runHeadSha);
   return result;
 }

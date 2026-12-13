@@ -15,8 +15,13 @@
 import '../runtime/configure-drizzle-solid';
 import { getLoggerFor } from 'global-logger-factory';
 import { startApiService } from './runtime';
+import { runNativeAcpLoginCommand } from './runs/NativeAcpLoginCommand';
 
 async function main(): Promise<void> {
+  if (process.argv[2] === 'agent-login') {
+    await runNativeAcpLoginCommand(process.argv.slice(3));
+    return;
+  }
   const logger = getLoggerFor('Main');
   const service = await startApiService();
 
@@ -31,6 +36,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((error) => {
-  console.error(`Failed to start API Service: ${error}`);
+  console.error(process.argv[2] === 'agent-login' ? `Native ACP login failed: ${error}` : `Failed to start API Service: ${error}`);
   process.exit(1);
 });

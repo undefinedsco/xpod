@@ -271,4 +271,25 @@ describe('Account auxiliary presentation', () => {
     expect(onReset).not.toHaveBeenCalled()
     expect(screen.getByText('Passwords do not match')).toBeTruthy()
   })
+
+  it('does not show password mismatch before confirmation is touched and blocks empty submit', () => {
+    const onReset = vi.fn()
+    render(
+      <PasswordResetView
+        password="secret"
+        confirmation=""
+        onPasswordChange={() => undefined}
+        onConfirmationChange={() => undefined}
+        onSubmit={onReset}
+        copy={{
+          title: 'Set a new password', passwordLabel: 'New password', passwordPlaceholder: 'New password',
+          confirmationLabel: 'Confirm new password', confirmationPlaceholder: 'Repeat password',
+          actionLabel: 'Reset password', successMessage: 'Password updated', mismatchError: 'Passwords do not match',
+        }}
+      />,
+    )
+    expect(screen.queryByText('Passwords do not match')).toBeNull()
+    expect((screen.getByRole('button', { name: 'Reset password' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(onReset).not.toHaveBeenCalled()
+  })
 })

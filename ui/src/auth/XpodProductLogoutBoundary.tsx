@@ -2,7 +2,7 @@ import { createContext, useContext, useSyncExternalStore, type ReactNode } from 
 import { LoginRestoringView } from '@undefineds.co/shared-ui';
 import { XpodAuthSurface } from './XpodAuthSurface';
 import { WebAccountFailureView } from './WebAccountViews';
-import { getXpodProductLogoutState, retryXpodProductLogout, subscribeXpodProductLogout } from './xpod-product-logout';
+import { dismissXpodProductLogout, getXpodProductLogoutState, retryXpodProductLogout, subscribeXpodProductLogout } from './xpod-product-logout';
 
 const LogoutRecoveryOwner = createContext(false);
 
@@ -23,6 +23,8 @@ export function XpodProductLogoutBoundary({ children }: { children: ReactNode })
               : 'WebID 会话尚未退出，请重试完成退出。'}
             primaryLabel="重试退出"
             onPrimary={() => { void retryXpodProductLogout().catch(() => undefined); }}
+            secondaryLabel="返回页面"
+            onSecondary={() => { dismissXpodProductLogout(); }}
           />
         )}
       </XpodAuthSurface>}

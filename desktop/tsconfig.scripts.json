@@ -2,6 +2,7 @@
   "//": "Typechecks the desktop capability packaging entry points and their shared archive reader; Bun resolves their extensionless imports.",
   "compilerOptions": {
     "target": "ES2021",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "moduleResolution": "bundler",
     "noEmit": true,
@@ -14,7 +15,6 @@
   },
   "include": [
     "scripts/stage-runtime.ts",
-    "scripts/api-capability-producer.ts",
     "../scripts/lib/desktop-archive-runtime.ts"
   ]
 }

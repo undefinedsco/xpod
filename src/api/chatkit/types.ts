@@ -467,11 +467,15 @@ export interface ThreadsGetByIdReq extends BaseReq {
 
 export interface ThreadCreateParams {
   workspace?: WorkspaceRef;
+  /** Explicit selection of an enrolled execution device for the first turn. */
+  execution_device_id?: string;
   input?: UserMessageInput;
+  handoff?: { source_thread_id: string; item_ids: string[] };
 }
 
 export interface UserMessageInput {
   content: UserMessageContent[];
+  request_id?: string;
   inference_options?: InferenceOptions;
   attachments?: string[];
 }

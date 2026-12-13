@@ -667,5 +667,14 @@ async function waitForAcceptanceEvidence({
     ) return
     await new Promise((resolve) => setTimeout(resolve, 500))
   }
+  // The private userData is removed during cleanup, so report the stage reached
+  // before failing: which update events fired, whether install was requested and
+  // which version relaunched. The App writes no secrets to these three files.
+  const read = (file) => fs.readFileSync(file, { encoding: 'utf8', flag: 'a+' }).trim()
+  console.log(`Update events at timeout:\n${read(lifecycleLog) || '(none)'}`)
+  console.log(`Install requested for: ${read(installMarker) || '(none)'}`)
+  console.log(`Relaunched version: ${read(versionFile) || '(none)'}`)
+  const installLog = path.join(path.dirname(lifecycleLog), 'updates', 'install.log')
+  if (fs.existsSync(installLog)) console.log(`Install script log:\n${fs.readFileSync(installLog, 'utf8').trim() || '(empty)'}`)
   throw new Error(`Update did not install and relaunch as Xpod ${expectedVersion} within ${timeoutMs}ms.`)
 }

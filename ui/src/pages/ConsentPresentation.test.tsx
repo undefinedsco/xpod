@@ -291,6 +291,23 @@ describe('ConsentPage presentation', () => {
     expect(setWindowMode).toHaveBeenLastCalledWith('account');
   });
 
+  it('renders requested OIDC scopes expanded by default and keeps technical scope ids in details', async () => {
+    stubConsent([cloud], {
+      client_id: 'https://app.example/client',
+      client_name: 'Northstar',
+      client_uri: 'https://app.example/',
+      scope: 'openid webid offline_access',
+    });
+    renderPage();
+    await screen.findByRole('button', { name: '允许' });
+
+    const details = screen.getByText('请求详情').closest('details')!;
+    const humanScope = screen.getByText('读取你的 WebID 身份信息');
+    expect(details.contains(humanScope)).toBe(false);
+    expect(screen.getByText('在后台保持登录状态')).toBeTruthy();
+    expect(within(details).getByText(/openid webid offline_access/)).toBeTruthy();
+  });
+
   it('keeps the missing-Pod branch in the same native host window', async () => {
     const setWindowMode = vi.fn();
     vi.stubGlobal('xpodDesktop', { setWindowMode });

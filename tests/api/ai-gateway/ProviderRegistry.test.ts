@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import {
   createDefaultProviderRegistry,
+  credentialOfferingBoundary,
+  providerOfferingScope,
   providerProductsForDeployment,
+  resolveCredentialOffering,
   type ProviderOfferingDescriptor,
 } from '../../../src/api/ai-gateway/providers/ProviderRegistry';
 import { createGatewayEmbeddingModelCatalog } from '../../../src/api/ai-gateway/models/GatewayEmbeddingModelCatalog';
@@ -101,11 +104,14 @@ describe('ProviderRegistry provider catalog', () => {
     }
   });
 
-  it.each(['local', 'cloud'] as const)('publishes the actual OpenAI subscription endpoint for %s', (deployment) => {
+  it.each(['local', 'cloud'] as const)('keeps the dormant OpenAI subscription on the public API route for %s', (deployment) => {
     const product = providerProductsForDeployment(deployment).find((item) => item.id === 'openai')!;
 
+    // The prospective, unregistered route is the public API. The retired ChatGPT
+    // backend is neither advertised nor reachable, and the paid API Platform
+    // routes stay exactly as they were.
     expect(endpointMap(offeringById(product.offerings, 'official-subscription'))).toEqual({
-      responses: 'https://chatgpt.com/backend-api/codex',
+      responses: 'https://api.openai.com/v1',
     });
     expect(endpointMap(offeringById(product.offerings, 'api-platform'))).toEqual({
       responses: 'https://api.openai.com/v1',
@@ -119,11 +125,14 @@ describe('ProviderRegistry provider catalog', () => {
     expect(registry.requireOffering('openai', 'official-subscription')).toMatchObject({
       label: 'OpenAI Subscription',
       lifecycle: 'unavailable',
-      // The capability catalog declares both subscription and import modes;
-      // deployment bindings decide which actual authorization methods are usable.
-      authModes: ['oauth', 'local'],
-      auth: [{ protocol: 'oauth-device-code' }, { protocol: 'local-none' }],
+      // The published open-source sign-in path is browser OAuth; deployment
+      // bindings decide whether its single entry is actually usable.
+      authModes: ['oauth'],
+      authorizationMethods: [
+        expect.objectContaining({ id: 'browser-oauth', connectMode: 'authorizationCodeOAuth' }),
+      ],
     });
+    expect(registry.requireOffering('openai', 'official-subscription').authModes).not.toContain('local');
     expect(registry.requireOffering('anthropic', 'official-subscription')).toMatchObject({
       lifecycle: 'unavailable',
       authModes: ['oauth'],
@@ -153,34 +162,43 @@ describe('ProviderRegistry provider catalog', () => {
     });
   });
 
-  it('exposes web login and session import independently for subscription offerings', () => {
+  it('publishes subscription entries but no active admission without approved program evidence', () => {
     // The gateway names each entry by id and says whether this deployment can
-    // offer it. The wording is the applet's (`display-wording.ts`), so a payload
-    // that carried it would be a second copy - which is why these assertions are
-    // about ids, connect modes and lifecycles rather than about button text.
-    expect(new Map(providerProductsForDeployment('local').map((product) => [product.id, product]))
-      .get('openai')?.offerings.find((offering) => offering.id === 'official-subscription')).toMatchObject({
-        label: 'OpenAI Subscription',
-        lifecycle: 'active',
-        authModes: expect.arrayContaining(['deviceCode', 'local']),
-        authorizationMethods: expect.arrayContaining([
-          { id: 'browser-oauth', authMode: 'oauth', connectMode: 'authorizationCodeOAuth', lifecycle: 'active' },
-          { id: 'device-code', authMode: 'deviceCode', connectMode: 'deviceCodeOAuth', lifecycle: 'active' },
-          { id: 'local-session-import', authMode: 'local', lifecycle: 'active' },
-        ]),
-      });
-    expect(new Map(providerProductsForDeployment('cloud').map((product) => [product.id, product]))
-      .get('openai')?.offerings.find((offering) => offering.id === 'official-subscription')).toMatchObject({
-        lifecycle: 'active',
-        authorizationMethods: expect.arrayContaining([
-          expect.objectContaining({ id: 'browser-oauth', lifecycle: 'unavailable' }),
-          expect.objectContaining({ id: 'device-code', lifecycle: 'active' }),
-          expect.objectContaining({ id: 'local-session-import', lifecycle: 'unavailable' }),
-        ]),
-      });
+    // offer it; the wording is the applet's. What the build cannot do is claim the
+    // OpenAI subscription is usable: its declaration has no approved application
+    // registration or granted inference scope, so every entry stays unavailable
+    // with that explicit reason and no integration is published to start.
+    const openai = new Map(providerProductsForDeployment('local').map((product) => [product.id, product]))
+      .get('openai')?.offerings.find((offering) => offering.id === 'official-subscription');
+    expect(openai).toMatchObject({
+      label: 'OpenAI Subscription',
+      lifecycle: 'unavailable',
+      admission: { status: 'unavailable', code: 'application_registration_unavailable' },
+      authModes: ['oauth'],
+      // The published OSS path is browser authorization-code OAuth with a
+      // loopback callback. Device code and host-session import are not entries
+      // this offering ships, so they are not even displayed as unavailable.
+      authorizationMethods: [
+        expect.objectContaining({
+          id: 'browser-oauth', authMode: 'oauth', connectMode: 'authorizationCodeOAuth', lifecycle: 'unavailable',
+          reason: expect.stringContaining('应用注册'),
+        }),
+      ],
+    });
+    expect(openai).not.toHaveProperty('oauthIntegrationId');
+    for (const deployment of ['local', 'cloud'] as const) {
+      const published = new Map(providerProductsForDeployment(deployment).map((product) => [product.id, product]))
+        .get('openai')?.offerings.find((offering) => offering.id === 'official-subscription');
+      expect(published?.authorizationMethods?.some((method) => method.lifecycle === 'active')).toBe(false);
+    }
+
     const kimi = providerProductsForDeployment('local').find((product) => product.id === 'kimi')!;
     expect(kimi.offerings.map((offering) => offering.id)).toEqual(['subscription-key', 'api-platform']);
+    // Kimi is an existing independently valid path this build does not
+    // re-adjudicate: no declaration, no admission field, catalog lifecycle kept.
     expect(kimi.offerings[0]).toMatchObject({
+      lifecycle: 'active',
+      oauthIntegrationId: 'kimi-code-public',
       authModes: expect.arrayContaining(['apiKey', 'deviceCode', 'local']),
       authorizationMethods: expect.arrayContaining([
         expect.objectContaining({ id: 'api-key', lifecycle: 'active' }),
@@ -188,6 +206,7 @@ describe('ProviderRegistry provider catalog', () => {
         expect.objectContaining({ id: 'local-session-import', lifecycle: 'active' }),
       ]),
     });
+    expect(kimi.offerings[0]).not.toHaveProperty('admission');
     // The api-platform offering has no subscription to split: it keeps the key
     // entry and the browser-assisted console entry the catalog declares.
     expect(kimi.offerings[1].authorizationMethods).toEqual([
@@ -409,7 +428,7 @@ describe('ProviderRegistry provider catalog', () => {
     const registry = createDefaultProviderRegistry();
     const custom = registry.requireProduct('custom');
 
-    expect(custom.offerings.map((offering) => ({
+    expect(custom.offerings.filter((offering) => offering.quota.strategy === 'unsupported').map((offering) => ({
       id: offering.id,
       kind: offering.kind,
       authModes: offering.authModes,
@@ -538,4 +557,72 @@ describe('ProviderRegistry deployment provider set', () => {
     expect(registry.listProvidedProviders('local').map((provider) => provider.id))
       .toEqual(['openai', 'anthropic', 'kimi', 'bailian', 'deepseek', 'zhipu', 'ollama', 'custom']);
   });
+});
+
+describe('ProviderRegistry credential offering boundary', () => {
+  const registry = createDefaultProviderRegistry();
+  const boundary = (provider: string, authMode: 'apiKey' | 'deviceCodeOAuth' | 'local', offeringId?: string) =>
+    credentialOfferingBoundary(registry.getProduct(provider), { provider, authMode, offeringId });
+
+  it('resolves an explicit declared offering to one canonical billing scope', () => {
+    expect(boundary('bailian', 'apiKey', 'token-plan')).toEqual({
+      kind: 'offering',
+      scope: 'bailian/token-plan:token-plan',
+    });
+    // Two offerings that serve the same runtime provider id must not collide.
+    expect(boundary('bailian', 'apiKey', 'pay-as-you-go')).not.toEqual(
+      boundary('bailian', 'apiKey', 'token-plan'),
+    );
+  });
+
+  it('claims an id-less ordinary API-key row through the unique catalog offering', () => {
+    expect(boundary('deepseek', 'apiKey')).toEqual({ kind: 'offering', scope: 'deepseek/api-platform:api-platform' });
+    expect(boundary('openai', 'apiKey')).toEqual({ kind: 'offering', scope: 'openai/api-platform:api-platform' });
+  });
+
+  it('treats an id-less row with several compatible offerings as unresolved', () => {
+    // `bailian-token-plan` is declared by both `token-plan` and `token-plan-team`.
+    expect(boundary('bailian-token-plan', 'apiKey')).toEqual({ kind: 'unresolved' });
+  });
+
+  it('refuses an unknown or auth-incompatible declared offering instead of guessing', () => {
+    expect(boundary('openai', 'apiKey', 'not-a-catalog-offering')).toEqual({ kind: 'unresolved' });
+    // `official-subscription` is OAuth-only, so an API key naming it is contradictory.
+    expect(boundary('openai', 'apiKey', 'official-subscription')).toEqual({ kind: 'unresolved' });
+  });
+
+  it('reports an unmodeled deployment provider as having no catalog billing axis', () => {
+    expect(credentialOfferingBoundary(undefined, { provider: 'test-provider', authMode: 'apiKey' }))
+      .toEqual({ kind: 'unmodeled' });
+  });
+
+  it('exposes one canonical offering resolver and scope for every caller', () => {
+    const registry = createDefaultProviderRegistry();
+    expect(providerOfferingScope(registry.requireProduct('bailian'), registry.requireOffering('bailian', 'token-plan')))
+      .toBe('bailian/token-plan:token-plan');
+    expect(resolveCredentialOffering(registry.getProduct('bailian'), {
+      provider: 'bailian-token-plan', authMode: 'apiKey', offeringId: 'token-plan-team',
+    })?.id).toBe('token-plan-team');
+    // An unknown or auth-incompatible declaration resolves to nothing so callers
+    // fail closed instead of guessing.
+    expect(resolveCredentialOffering(registry.getProduct('openai'), {
+      provider: 'openai', authMode: 'apiKey', offeringId: 'official-subscription',
+    })).toBeUndefined();
+    expect(resolveCredentialOffering(undefined, { provider: 'x', authMode: 'apiKey' })).toBeUndefined();
+  });
+
+  it('keeps the two generic custom pools separate', () => {
+    expect(boundary('custom', 'apiKey', 'openai-compatible')).not.toEqual(
+      boundary('custom', 'apiKey', 'anthropic-compatible'),
+    );
+  });
+});
+
+it('declares Go quota and a separate models address without changing ordinary custom offerings', () => {
+  const registry = createDefaultProviderRegistry();
+  const offering = registry.getOffering('custom', 'opencode-go')!;
+  expect(offering.endpoints[0].baseUrl).toBe('https://opencode.ai/inference/go/openai/v1');
+  expect(offering.modelDiscovery.baseUrl).toBe('https://opencode.ai/inference/go/v1');
+  expect(offering.upstream.find((item) => item.capability === 'quota')).toMatchObject({ protocol: 'usage-percent-windows', options: { url: 'https://opencode.ai/inference/go/v1/usage', windows: { rolling: 'five-hour', weekly: 'weekly', monthly: 'monthly' } } });
+  expect(registry.getOffering('custom', 'openai-compatible')!.upstream.some((item) => item.protocol === 'usage-percent-windows')).toBe(false);
 });

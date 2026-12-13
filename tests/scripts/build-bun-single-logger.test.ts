@@ -23,10 +23,11 @@ describe('single-binary logger sharing', () => {
         || ts.isVariableStatement(statement) && statement.declarationList.declarations.some((declaration) =>
           ts.isIdentifier(declaration.name) && ['CANONICAL_RUNTIME_PACKAGES', 'COMMON_BUNDLE_EXTERNALS'].includes(declaration.name.text)));
       const inertPlugin = { name: 'fixture-unused-plugin', setup() {} };
-      const loadBuild = new Function('fs', 'path', 'esbuild', 'stageRoot', 'rootPackage',
+      const { GATEWAY_PI_AI_IMPORTS } = require(path.join(root, 'scripts/lib/runtime-esm-packages.cjs'));
+      const loadBuild = new Function('fs', 'path', 'esbuild', 'stageRoot', 'rootPackage', 'GATEWAY_PI_AI_IMPORTS',
         'createPackagePatchPlugin', 'extractedComponentsPlugin', 'kyUniversalBrowserPlugin',
         declarations.map((statement) => statement.getText(parsed)).join('\n') + '\nreturn bundlePackageMain;');
-      const bundle = loadBuild(fs, path, esbuild, stageRoot, { name: '@undefineds.co/xpod' },
+      const bundle = loadBuild(fs, path, esbuild, stageRoot, { name: '@undefineds.co/xpod' }, GATEWAY_PI_AI_IMPORTS,
         () => inertPlugin, inertPlugin, inertPlugin) as (
         name: string, directory: string, metadata: { main: string }, destination: string,
       ) => Promise<string>;

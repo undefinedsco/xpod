@@ -636,13 +636,7 @@ export function resolveRuntimeLaunchCommand({
   }
   const packagedBinary = path.join(resourcesPath, 'runtime', 'xpod')
   if (!packaged && pathExists(packagedBinary)) {
-    const qleverRuntime = path.join(resourcesPath, 'runtime', 'qlever', 'bin', 'xpod_qlever_local_runtime')
-    if (!pathExists(qleverRuntime)) return undefined
-    return {
-      command: packagedBinary,
-      args: ['start'],
-      env: { XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: qleverRuntime },
-    }
+    return { command: packagedBinary, args: ['start'] }
   }
   const runtimeRoot = path.join(resourcesPath, 'runtime')
   const packagedCli = path.join(runtimeRoot, 'node_modules', '@undefineds.co', 'xpod-cli', 'dist', 'xpod.mjs')

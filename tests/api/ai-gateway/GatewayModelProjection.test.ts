@@ -25,4 +25,15 @@ describe('Gateway public model projection', () => {
       .toEqual([{ id: 'x', object: 'model', owned_by: 'cloud' }]);
     expect(parseGatewayModelList({ error: 'not a model list' })).toEqual([]);
   });
+
+  it('keeps separately owned models with the same raw id and ignores upstream route claims', () => {
+    expect(parseGatewayModelList({ data: [
+      { id: 'team/shared', owned_by: 'openai', display_name: 'First' },
+      { id: 'team/shared', owned_by: 'deepseek', xpod_route_id: 'openai/team/shared' },
+      { id: 'team/shared', owned_by: 'openai', display_name: 'Duplicate' },
+    ] })).toEqual([
+      { id: 'team/shared', owned_by: 'openai', object: 'model', display_name: 'First' },
+      { id: 'team/shared', owned_by: 'deepseek', object: 'model' },
+    ]);
+  });
 });

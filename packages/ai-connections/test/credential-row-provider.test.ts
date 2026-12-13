@@ -3,6 +3,7 @@ import {
   credentialCarriers,
   credentialSummariesForProvider,
   providerOfCredentialRow,
+  withLiveCredentials,
   type CredentialRow,
 } from '../src/collections'
 import type { AiProviderCredentialSummary } from '../src/contract/ai-connections-client'
@@ -23,6 +24,24 @@ import { providerOfCredentialKey } from '../src/contract/ai-connections-client'
  */
 
 const PROVIDER_RELATION = 'https://pod.example/alice/settings/providers/openai.ttl#this'
+
+it('retains only the current scoped host credentials alongside live Pod rows', () => {
+  const hosted: AiProviderCredentialSummary = {
+    id: 'selected-host-connection', provider: 'openai', offeringId: 'official-subscription',
+    authMode: 'oauth', enabled: true, priority: 100, health: 'unknown', version: 1,
+    custody: 'execution-host', actions: ['test', 'revoke'],
+  }
+  const rows = [credentialRow({ id: 'pod-key', provider: PROVIDER_RELATION })]
+  const product = {
+    id: 'openai' as const, name: 'OpenAI', offerings: [], status: 'available' as const,
+    credentials: [hosted], selectedModels: [],
+  }
+  const carriers = { openai: [hosted] }
+  expect(withLiveCredentials({ openai: product }, carriers, rows).openai?.credentials.map((row) => row.id))
+    .toEqual(['credentials.ttl#pod-key', hosted.id])
+  expect(withLiveCredentials({ openai: { ...product, credentials: [] } }, carriers, rows).openai?.credentials.map((row) => row.id))
+    .toEqual(['credentials.ttl#pod-key'])
+})
 
 function credentialRow(patch: Partial<CredentialRow> & { id: string }): CredentialRow {
   return {

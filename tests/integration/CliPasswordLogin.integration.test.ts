@@ -5,12 +5,9 @@ import { expect, it } from 'vitest';
 import { XpodTestStack } from '../helpers/XpodTestStack';
 import { setupAccount } from './helpers/solidAccount';
 
-const nativeCommand = process.env.XPOD_QLEVER_LOCAL_RUNTIME_COMMAND;
-
 // This exercises the actual password/client-credentials CLI entry point.
 // Browser OIDC is not currently an initial-login command in this CLI.
-it.skipIf(!nativeCommand)('restores password login in fresh CLI processes and rejects private reads after logout', async () => {
-  if (!nativeCommand) throw new Error('Set XPOD_QLEVER_LOCAL_RUNTIME_COMMAND to a real native QLever executable');
+it.skipIf(process.env.XPOD_RUN_INTEGRATION_TESTS !== 'true')('restores password login in fresh CLI processes and rejects private reads after logout', async () => {
   await mkdir(path.resolve('.test-data'), { recursive: true });
   const root = await mkdtemp(path.resolve('.test-data/cli-password-login-'));
   const solidHome = path.join(root, 'solid-home');
@@ -33,7 +30,7 @@ it.skipIf(!nativeCommand)('restores password login in fresh CLI processes and re
   try {
     await stack.start('local', {
       transport: 'port', open: false, apiOpen: false, logLevel: 'error',
-      runtimeRoot: path.join(root, 'runtime'), env: { XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: nativeCommand },
+      runtimeRoot: path.join(root, 'runtime'),
     });
     const account = await setupAccount(stack.baseUrl, 'cli-login');
     expect(account?.email && account.password).toBeTruthy();

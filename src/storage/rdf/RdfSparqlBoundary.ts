@@ -1,7 +1,8 @@
 import { Parser } from 'sparqljs';
-import type { IriTerm, SparqlQuery } from 'sparqljs';
+import type { IriTerm, SelectQuery, SparqlQuery } from 'sparqljs';
 
 const QLEVER_SERVICE_HOST = 'qlever.cs.uni-freiburg.de';
+const QLEVER_BUILTIN_PREFIX = `http://${QLEVER_SERVICE_HOST}/builtin-functions/`;
 const QLEVER_EXTENSION_SERVICE_ENDPOINTS = new Set([
   `https://${QLEVER_SERVICE_HOST}/pathSearch/`,
   `https://${QLEVER_SERVICE_HOST}/spatialSearch/`,
@@ -134,19 +135,50 @@ function inferUnsupportedSparqlCapability(message: string): string {
 function unsupportedSparqlHint(capability: string): string {
   switch (capability) {
     case 'sparql.query.subquery':
-      return 'Flatten the subquery, materialize its intermediate result, or route it through a trusted external executor.';
+      return 'Flatten the subquery into required graph patterns, materialize the intermediate result, or route it through a trusted external SPARQL executor for this access scope.';
     case 'sparql.query.property_path':
-      return 'Rewrite the property path as explicit predicate patterns, or use a QLever-supported path expression.';
+      return 'Rewrite property paths as explicit predicate patterns before sending the query to the embedded RDF engine.';
     case 'sparql.graph.default':
-      return 'Use explicit named GRAPH clauses inside the Pod base path.';
+      return 'Use explicit named GRAPH clauses inside the Pod base path instead of relying on default graph semantics.';
     case 'sparql.graph.variable':
-      return 'Constrain graph variables to finite named graphs inside the Pod base path.';
+      return 'Constrain graph variables with finite named graph filters before executing the query.';
     case 'sparql.graph.scope':
-      return 'Limit GRAPH, FROM, and USING targets to graph documents inside the current Pod base path.';
+      return 'Limit GRAPH/FROM/USING targets to explicit graph documents inside the current Pod base path.';
     case 'sparql.update.authority':
-      return 'Send the update through the Pod write authority so QLever can prepare an atomic source-file delta.';
+    case 'sparql.update.embedded_delta':
+      return 'Use embedded SPARQL UPDATE shapes that resolve to explicit local graph documents, or apply the change through a higher-level write API.';
+    case 'sparql.query.construct':
+      return 'Use CONSTRUCT templates made of ordinary triples with IRI or variable predicates, and keep the WHERE shape within the embedded query subset.';
+    case 'sparql.query.describe':
+      return 'Describe explicit IRIs or variables bound by required graph patterns; avoid DESCRIBE shapes that depend on optional-only bindings.';
+    case 'sparql.query.wildcard_projection':
+      return 'Project explicit variables for grouped or expression SELECT queries instead of mixing wildcard and computed projections.';
+    case 'sparql.query.having':
+      return 'Keep HAVING as simple comparisons between supported aggregate aliases and RDF terms.';
+    case 'sparql.query.group':
+      return 'Group only variables bound by required graph patterns or local BINDs, and project grouped variables or aggregate aliases.';
+    case 'sparql.query.aggregate':
+      return 'Use supported grouped aggregate shapes with variables bound by required graph patterns.';
+    case 'sparql.query.values':
+      return 'Bind VALUES variables from required graph patterns first, and avoid VALUES rows that introduce only standalone bindings.';
+    case 'sparql.query.bind':
+      return 'Order BIND expressions after the required graph patterns that bind every variable they reference.';
+    case 'sparql.query.minus':
+      return 'Make MINUS share at least one variable with the required query shape, and avoid nested dependent groups.';
+    case 'sparql.query.exists':
+      return 'Make FILTER EXISTS/NOT EXISTS share variables with required graph patterns, and avoid nested dependent groups.';
+    case 'sparql.query.optional':
+      return 'Keep OPTIONAL branches tied to variables already bound by required graph patterns.';
+    case 'sparql.query.union':
+      return 'Keep UNION branches as required graph-pattern branches with compatible projected variables.';
+    case 'sparql.query.filter':
+      return 'Use simple FILTER expressions over variables bound by required graph patterns.';
+    case 'sparql.query.function':
+      return 'Use the embedded engine supported XPath string functions, or precompute unsupported function results with BIND/materialized data.';
+    case 'sparql.query.rdf_star':
+      return 'Materialize RDF-star annotations as ordinary RDF resources or reification before querying this embedded engine.';
     default:
-      return 'Rewrite the query to a QLever-supported shape, or route it through a trusted external executor.';
+      return 'Rewrite the query to an embedded RDF engine supported shape, or route it through a trusted external SPARQL executor for this access scope.';
   }
 }
 
@@ -175,7 +207,7 @@ export function sparqlCorrectionForCapability(capability: string): SparqlCorrect
       primaryAction: 'use_write_api',
       availableActions: [ 'use_write_api', 'rewrite_query' ],
       target: 'pod_write_api',
-      message: 'Apply the update through the Pod write authority and its QLever prepared-delta contract.',
+      message: 'Apply the update through the Pod write authority and its prepared-delta contract.',
     };
   }
   if (capability === 'sparql.query.subquery' || capability === 'sparql.query.rdf_star') {
@@ -201,18 +233,106 @@ export function sparqlCorrectionForCapability(capability: string): SparqlCorrect
     primaryAction: 'rewrite_query',
     availableActions: [ 'rewrite_query', 'route_external_executor' ],
     target: 'embedded_rdf_engine',
-    message: 'Rewrite the query to a QLever-supported shape, or route it through a trusted external executor.',
+    message: 'Rewrite the query to a shape supported by the Pod query engine, or route it through a trusted external executor.',
   };
+}
+
+interface SparqlExtensions {
+  usesQleverExtensionService: boolean;
+  usesQleverTextSearch: boolean;
+}
+
+interface ServerOwnedSparqlAnalysis extends SparqlExtensions {
+  parsed: SparqlQuery;
+}
+
+export function isQleverContainsWord(predicate: unknown): boolean {
+  if (!predicate || typeof predicate !== 'object') return false;
+  const term = predicate as Record<string, unknown>;
+  return term.termType === 'NamedNode' && term.value === QLEVER_BUILTIN_PREFIX + 'contains-word';
+}
+
+/** Parse and validate the common dataset and SERVICE boundary. */
+export function analyzeServerOwnedSparql(
+  query: string | SparqlQuery,
+  basePath: string,
+): ServerOwnedSparqlAnalysis {
+  const parsed = typeof query === 'string' ? parseServerOwnedSparql(query, basePath) : query;
+  const extensions: SparqlExtensions = { usesQleverExtensionService: false, usesQleverTextSearch: false };
+  inspectExtensions(parsed, extensions);
+  if (parsed.type !== 'update') {
+    assertDatasetScope(queryFromClause(parsed), basePath);
+  }
+  return { parsed, ...extensions };
+}
+
+export function parseServerOwnedSparql(query: string, baseIRI: string): SparqlQuery {
+  // sparqljs checks grouped projections before attaching query-level VALUES.
+  // Validate each complete SELECT instead, including subqueries.
+  const parsed = new Parser({
+    baseIRI,
+    prefixes: { ql: QLEVER_BUILTIN_PREFIX },
+    skipUngroupedVariableCheck: true,
+  }).parse(query);
+  if (!groupedProjectionsValid(parsed)) throw new Error('Grouped SELECT projects an ungrouped variable or reuses a variable already in scope');
+  return parsed;
+}
+
+function groupedProjectionsValid(value: unknown): boolean {
+  if (Array.isArray(value)) return value.every(groupedProjectionsValid);
+  if (!value || typeof value !== 'object' || 'termType' in value) return true;
+  if ('queryType' in value && value.queryType === 'SELECT' && !groupedSelectProjectionValid(value as SelectQuery)) {
+    return false;
+  }
+  return Object.values(value).every(groupedProjectionsValid);
+}
+
+function groupedSelectProjectionValid(query: SelectQuery): boolean {
+  if (!query.group && !query.variables.some((entry) => 'expression' in entry && hasProjectionAggregate(entry.expression))) return true;
+  const available = new Set<string>();
+  for (const grouping of query.group ?? []) {
+    if (grouping.variable) available.add(grouping.variable.value);
+    else if ('termType' in grouping.expression && grouping.expression.termType === 'Variable') {
+      available.add(grouping.expression.value);
+    }
+  }
+  for (const row of query.values ?? []) {
+    for (const key of Object.keys(row)) available.add(key.replace(/^\?/u, ''));
+  }
+  for (const entry of query.variables) {
+    if ('expression' in entry) {
+      if (available.has(entry.variable.value)
+        || !projectionDependencies(entry.expression).every((name) => available.has(name))) return false;
+      available.add(entry.variable.value);
+    } else if ('termType' in entry && entry.termType === 'Variable' && !available.has(entry.value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasProjectionAggregate(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasProjectionAggregate);
+  if (!value || typeof value !== 'object' || !('type' in value)) return false;
+  return value.type === 'aggregate'
+    || ((value.type === 'operation' || value.type === 'functionCall') && 'args' in value && hasProjectionAggregate(value.args));
+}
+
+function projectionDependencies(value: unknown): string[] {
+  if (Array.isArray(value)) return value.flatMap(projectionDependencies);
+  if (!value || typeof value !== 'object') return [];
+  if ('termType' in value && value.termType === 'Variable' && 'value' in value && typeof value.value === 'string') {
+    return [value.value];
+  }
+  if ('type' in value && (value.type === 'operation' || value.type === 'functionCall') && 'args' in value) {
+    return projectionDependencies(value.args);
+  }
+  return [];
 }
 
 /** Validate only the server-owned graph and SERVICE boundary before native QLever execution. */
 export function assertServerOwnedNativeSparqlQuery(query: string, basePath: string): boolean {
-  const parsed = new Parser({ baseIRI: basePath }).parse(query);
-  const usesQleverExtensionService = assertNoExternalService(parsed);
-  if (parsed.type !== 'update') {
-    assertNativeDatasetScope(queryFromClause(parsed), basePath);
-  }
-  return usesQleverExtensionService;
+  return analyzeServerOwnedSparql(query, basePath).usesQleverExtensionService;
 }
 
 function isQleverExtensionServiceEndpoint(value: unknown): boolean {
@@ -223,32 +343,26 @@ function isQleverExtensionServiceEndpoint(value: unknown): boolean {
     || QLEVER_EXTENSION_SERVICE_PREFIXES.some((prefix) => (endpoint.value as string).startsWith(prefix));
 }
 
-function assertNoExternalService(value: unknown): boolean {
+function inspectExtensions(value: unknown, extensions: SparqlExtensions): void {
   if (Array.isArray(value)) {
-    let usesQleverExtensionService = false;
-    for (const item of value) {
-      if (assertNoExternalService(item)) usesQleverExtensionService = true;
-    }
-    return usesQleverExtensionService;
+    for (const item of value) inspectExtensions(item, extensions);
+    return;
   }
-  if (value === null || typeof value !== 'object') return false;
+  if (value === null || typeof value !== 'object') return;
   const record = value as Record<string, unknown>;
-  let usesQleverExtensionService = false;
   if (record.type === 'service') {
     if (!isQleverExtensionServiceEndpoint(record.name)) {
       throw new DisabledSparqlFeatureError(
         'SPARQL SERVICE federation is disabled for server-owned Pod queries',
       );
     }
-    usesQleverExtensionService = true;
+    extensions.usesQleverExtensionService = true;
   }
-  for (const child of Object.values(record)) {
-    if (assertNoExternalService(child)) usesQleverExtensionService = true;
-  }
-  return usesQleverExtensionService;
+  if (isQleverContainsWord(record.predicate)) extensions.usesQleverTextSearch = true;
+  for (const child of Object.values(record)) inspectExtensions(child, extensions);
 }
 
-function assertNativeDatasetScope(
+function assertDatasetScope(
   datasets: { default: IriTerm[]; named: IriTerm[] },
   basePath: string,
 ): void {

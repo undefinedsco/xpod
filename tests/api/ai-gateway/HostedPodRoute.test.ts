@@ -96,7 +96,7 @@ describe('bundled local route transport', () => {
       bundle: true,
       platform: 'node',
       format: 'cjs',
-      target: 'node22',
+      target: 'node24',
       metafile: true,
       plugins: [{
         name: 'isolate-runtime-bootstrap',

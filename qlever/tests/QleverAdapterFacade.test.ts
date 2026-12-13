@@ -228,7 +228,7 @@ describe('native QLever adapter facade', () => {
 
 #include "xpod_rdf_physical_backend.h"
 
-enum class Datatype { VocabIndex, BlankNodeIndex, LocalVocabIndex, EncodedVal, Int };
+enum class Datatype { Undefined, VocabIndex, BlankNodeIndex, LocalVocabIndex, EncodedVal, Int };
 
 class Id {
  public:
@@ -258,18 +258,23 @@ inline bool operator<(const Id& left, const Id& right) {
 
 inline bool toBoolNotUndef(bool value) { return value; }
 
+class LocalVocabEntry;
+
 namespace valueIdComparators {
 enum class ComparisonForIncompatibleTypes { CompareByType };
 enum class Comparison { LT, GT };
 using ComparisonResult = bool;
 
 template <ComparisonForIncompatibleTypes>
-bool compareIds(const Id& left, const Id& right, Comparison comparison) {
-  if (comparison == Comparison::LT) {
-    return left.getBits() < right.getBits();
-  }
-  return left.getBits() > right.getBits();
+bool compareIds(const Id& left, const Id& right, Comparison comparison);
 }
+
+struct NormalizedStringView {
+  std::string_view value;
+};
+
+inline NormalizedStringView asNormalizedStringViewUnsafe(std::string_view value) {
+  return {value};
 }
 
 namespace ad_utility::triple_component {
@@ -284,8 +289,27 @@ class Iri {
   std::string value_;
 };
 
+struct Literal {
+  std::string lexical;
+  std::string datatype;
+
+  static Literal literalWithNormalizedContent(
+      NormalizedStringView lexical,
+      std::optional<std::variant<Iri, std::string>> descriptor = std::nullopt) {
+    return {
+        std::string(lexical.value),
+        descriptor && std::holds_alternative<Iri>(*descriptor)
+            ? std::get<Iri>(*descriptor).value()
+            : std::string{},
+    };
+  }
+};
+
 class LiteralOrIri {
  public:
+  LiteralOrIri() = default;
+  explicit LiteralOrIri(Literal literal)
+      : value_(std::move(literal.lexical)), datatype_(std::move(literal.datatype)) {}
   static LiteralOrIri iriref(std::string value) {
     LiteralOrIri result;
     result.is_iri_ = true;
@@ -295,14 +319,15 @@ class LiteralOrIri {
   static LiteralOrIri literalWithoutQuotes(
       std::string value,
       std::optional<std::variant<Iri, std::string>> descriptor = std::nullopt) {
-    LiteralOrIri result;
-    result.value_ = std::move(value);
-    if (descriptor.has_value() && std::holds_alternative<Iri>(*descriptor)) {
-      result.datatype_ = std::get<Iri>(*descriptor).value();
+    const std::string newlineEscape{static_cast<char>(92), 'n'};
+    if (auto escape = value.find(newlineEscape); escape != std::string::npos) {
+      value.replace(escape, 2, 1, static_cast<char>(10));
     }
-    return result;
+    return LiteralOrIri{Literal::literalWithNormalizedContent(
+        asNormalizedStringViewUnsafe(value), std::move(descriptor))};
   }
   bool isLiteral() const { return !is_iri_; }
+  std::string_view getIri() const { return value_; }
   std::string_view getLiteralContent() const { return value_; }
   bool hasDatatype() const { return !datatype_.empty(); }
   std::string_view getDatatype() const { return datatype_; }
@@ -318,6 +343,9 @@ class LiteralOrIri {
 inline std::string_view asStringViewUnsafe(std::string_view value) {
   return value;
 }
+
+// QLever also has a distinct parser Literal in the global namespace.
+class Literal {};
 
 class LocalVocabContext {};
 class LocalVocab {
@@ -367,7 +395,30 @@ class LocalVocabEntry {
   ad_utility::triple_component::LiteralOrIri value_;
 };
 
+namespace valueIdComparators {
+template <ComparisonForIncompatibleTypes>
+bool compareIds(const Id& left, const Id& right, Comparison comparison) {
+  if (left.getDatatype() == Datatype::LocalVocabIndex &&
+      right.getDatatype() == Datatype::LocalVocabIndex) {
+    const auto& leftTerm = reinterpret_cast<const LocalVocabEntry*>(
+        left.getBits())->asLiteralOrIri();
+    const auto& rightTerm = reinterpret_cast<const LocalVocabEntry*>(
+        right.getBits())->asLiteralOrIri();
+    if (leftTerm.isLiteral() != rightTerm.isLiteral()) {
+      return comparison == Comparison::LT ? leftTerm.isLiteral()
+                                         : rightTerm.isLiteral();
+    }
+  }
+  return comparison == Comparison::LT ? left.getBits() < right.getBits()
+                                     : left.getBits() > right.getBits();
+}
+}
+
 namespace ql::exportIds {
+inline std::optional<std::string> blankNodeIriToString(std::string_view) {
+  return std::nullopt;
+}
+
 inline ad_utility::triple_component::LiteralOrIri getLiteralOrIriFromVocabIndex(
     int, const Id&, const LocalVocab&) {
   return ad_utility::triple_component::LiteralOrIri::literalWithoutQuotes("unused");
@@ -409,13 +460,23 @@ class XpodQleverPhysicalIndex {
       size_t count) const {
     XpodQleverResolveTermsResult result{XPOD_RDF_STATUS_OK, {}, {}};
     for (size_t index = 0; index < count; ++index) {
-      const bool is_ten = keys[index] == 10;
-      result.terms.push_back({
-          XPOD_RDF_TERM_LITERAL,
-          is_ten ? xpod_rdf_bytes{"10", 2} : xpod_rdf_bytes{"2", 1},
-          {"http://www.w3.org/2001/XMLSchema#integer", 40},
-          {}
-      });
+      if (keys[index] == 43) {
+        result.terms.push_back({XPOD_RDF_TERM_IRI, {"urn:z", 5}, {}, {}});
+      } else if (keys[index] == 42) {
+        static const std::string lexical = std::string("line") +
+            static_cast<char>(92) + "nend";
+        result.terms.push_back({
+            XPOD_RDF_TERM_LITERAL, {lexical.data(), lexical.size()}, {}, {},
+        });
+      } else {
+        const bool is_ten = keys[index] == 10;
+        result.terms.push_back({
+            XPOD_RDF_TERM_LITERAL,
+            is_ten ? xpod_rdf_bytes{"10", 2} : xpod_rdf_bytes{"2", 1},
+            {"http://www.w3.org/2001/XMLSchema#integer", 40},
+            {}
+        });
+      }
       result.statuses.push_back(XPOD_RDF_STATUS_OK);
     }
     return result;
@@ -427,6 +488,14 @@ class XpodQleverPhysicalIndex {
     }
     if (bits == 1010) {
       out = 10;
+      return XPOD_RDF_STATUS_OK;
+    }
+    if (bits == 1042) {
+      out = 42;
+      return XPOD_RDF_STATUS_OK;
+    }
+    if (bits == 1043) {
+      out = 43;
       return XPOD_RDF_STATUS_OK;
     }
     return XPOD_RDF_STATUS_UNSUPPORTED;
@@ -492,6 +561,20 @@ int main() {
       Id::makeFromInt(10), Id::fromBits(1002), &physical, qleverIndex,
       localVocab, context);
   if (compare <= 0) return 4;
+
+  const std::string lexical = std::string("line") + static_cast<char>(92) + "nend";
+  const auto literal = xpod::qlever::physicalValueIdEntry(
+      Id::fromBits(1042), &physical, context);
+  if (!literal || literal->asLiteralOrIri().getLiteralContent() != lexical) return 5;
+
+  compare = *xpod::qlever::comparePhysicalValueIds(
+      Id::fromBits(1043), Id::fromBits(1042), &physical, qleverIndex,
+      localVocab, context);
+  if (compare >= 0) return 6;
+  compare = *xpod::qlever::comparePhysicalValueIds(
+      Id::fromBits(1042), Id::fromBits(1043), &physical, qleverIndex,
+      localVocab, context);
+  if (compare <= 0) return 7;
 
   return 0;
 }

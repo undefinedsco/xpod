@@ -4,9 +4,18 @@ export const fakeExportIdsHeader = `
 #pragma once
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace ql::exportIds {
+inline std::optional<std::string> blankNodeIriToString(std::string_view iri) {
+  constexpr std::string_view prefix = "urn:xpod:test-blank/";
+  if (iri.substr(0, prefix.size()) != prefix) {
+    return std::nullopt;
+  }
+  return std::string(iri.substr(prefix.size()));
+}
+
 template <typename IdT>
 inline std::optional<std::pair<std::string, const char*>>
 idToStringAndTypeForEncodedValue(const IdT&) {
@@ -200,6 +209,9 @@ class SelectClause {
   const std::vector<Variable>& getSelectedVariables() const {
     return selected_;
   }
+  void setVisibleVariables(std::vector<Variable> variables) {
+    selected_ = std::move(variables);
+  }
   void setSelected(std::vector<Variable> variables) {
     asterisk_ = false;
     selected_ = std::move(variables);
@@ -376,6 +388,16 @@ class ParsedQuery {
         TripleComponent{Variable{"?p"}},
         TripleComponent{Variable{"?o"}});
     query._rootGraphPattern._graphPatterns.emplace_back(std::move(basic));
+    query.select_clause_.setVisibleVariables({Variable{"?s"}, Variable{"?p"}, Variable{"?o"}});
+    return query;
+  }
+  static ParsedQuery wildcardSubjectSelect(bool trailingValues = false) {
+    ParsedQuery query = minimalSelect();
+    query.select_clause_.setVisibleVariables({Variable{"?s"}});
+    if (trailingValues) {
+      query.postQueryValuesClause_.emplace();
+      query.postQueryValuesClause_->_inlineValues._variables = {Variable{"?s"}, Variable{"?p"}};
+    }
     return query;
   }
   static ParsedQuery minimalAsk() {
@@ -467,6 +489,8 @@ class ParsedQuery {
         TripleComponent{TripleComponent::Iri{"<urn:type>"}},
         TripleComponent{TripleComponent::Iri{"<urn:Thing>"}});
     query._rootGraphPattern._graphPatterns.emplace_back(std::move(basic));
+    query.select_clause_.setSelected(
+        {Variable{"?s"}, Variable{"?p"}, Variable{"?o"}});
     return query;
   }
   static ParsedQuery objectSubjectJoinSelect() {
@@ -818,6 +842,7 @@ class ParsedQuery {
   parsedQuery::GraphPattern _rootGraphPattern;
   std::vector<parsedQuery::OrderKey> _orderBy;
   parsedQuery::LimitOffsetClause _limitOffset;
+  std::optional<parsedQuery::Values> postQueryValuesClause_;
   bool select_ = true;
   bool ask_ = false;
   bool has_update_clause_ = false;

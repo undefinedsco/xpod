@@ -1,7 +1,5 @@
-import {
-  OpenAiCompatibleRuntimeAdapter,
-  type ProviderRuntimeAdapterOptions,
-} from './ProviderRuntimeAdapter';
+import { PiCompatibleChatRuntimeAdapter } from './PiCompatibleChatRuntimeAdapter';
+import type { ProviderRuntimeAdapterOptions } from './ProviderRuntimeAdapter';
 import {
   createDefaultProviderRegistry,
   type ProviderDescriptor,
@@ -15,7 +13,7 @@ export interface DeepSeekRuntimeAdapterOptions extends ProviderRuntimeAdapterOpt
   provider?: ProviderDescriptor;
 }
 
-export class DeepSeekRuntimeAdapter extends OpenAiCompatibleRuntimeAdapter {
+export class DeepSeekRuntimeAdapter extends PiCompatibleChatRuntimeAdapter {
   public constructor(options: DeepSeekRuntimeAdapterOptions = {}) {
     const provider = options.provider ?? createDefaultProviderRegistry().requireProvider('deepseek');
     super({
@@ -28,6 +26,7 @@ export class DeepSeekRuntimeAdapter extends OpenAiCompatibleRuntimeAdapter {
       supportsDeveloperMessages: false,
       allowToolChoiceRequired: false,
       preserveReasoningContent: true,
+      preserveCompatibleMessageFields: true,
       reasoningEffortMapper: (effort, request, model) => mapDeepSeekReasoningEffort(effort, request.model, model),
     });
   }

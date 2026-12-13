@@ -12,7 +12,7 @@ import type {
   AiConfigLifecycleSnapshot,
   AiConfigModelAssignment,
 } from '../../../api/ai-config';
-import { modelsForAssignment, useAiConfig, type AiConfigModelOption } from './AiConfigContext';
+import { modelsForAssignment, aiConfigModelProbe, aiConfigRouteFacts, useAiConfig, type AiConfigModelOption, type AiConfigModelRoute } from './AiConfigContext';
 import { BackgroundPodAccess } from './BackgroundPodAccess';
 import { isPolicyValueDirty } from './form-state';
 import {
@@ -40,11 +40,15 @@ const assignments = [
 ] as const;
 
 export function ModelAssignmentsPanel() {
-  const { config, capabilities, lifecycle, models, save, saveAndRebuild, saving, rebuilding } = useAiConfig();
+  const { config, capabilities, lifecycle, models, gatewayCatalog, save, saveAndRebuild, saving, rebuilding } = useAiConfig();
   const runtime = useXpodSolidRuntime();
   const [values, setValues] = useState<Partial<Record<AiConfigModelAssignment, string>>>({});
   const [testing, setTesting] = useState<AiConfigModelAssignment>();
   const [testResults, setTestResults] = useState<Partial<Record<AiConfigModelAssignment, 'ready' | 'failed'>>>({});
+  // The deployment directory is not an assignment option, but it can hold the
+  // same raw id as a personal model. Reading it as identity evidence keeps a
+  // path-less probe from spending whichever owner the Gateway orders first.
+  const routeFacts = aiConfigRouteFacts(models, gatewayCatalog?.models);
   const [pendingChange, setPendingChange] = useState<{
     models: Record<string, string | null>
     switch: EmbeddingModelSwitch
@@ -180,6 +184,7 @@ export function ModelAssignmentsPanel() {
               key={assignment.name}
               {...assignment}
               models={models}
+              routeFacts={routeFacts}
               value={values[assignment.name]}
               testing={testing === assignment.name}
               testResult={testResults[assignment.name]}
@@ -193,9 +198,11 @@ export function ModelAssignmentsPanel() {
                     : undefined}
               onChange={(value) => setValues((current) => ({ ...current, [assignment.name]: value }))}
               onTest={async (selected) => {
+                const probe = aiConfigModelProbe(selected, routeFacts);
+                if (!probe) return;
                 setTesting(assignment.name);
                 try {
-                  await testAiConfigModel(runtime.fetch, selected);
+                  await testAiConfigModel(runtime.fetch, probe);
                   setTestResults((current) => ({ ...current, [assignment.name]: 'ready' }));
                 } catch {
                   setTestResults((current) => ({ ...current, [assignment.name]: 'failed' }));
@@ -323,6 +330,7 @@ export function ModelAssignmentRow({
   name,
   description,
   models,
+  routeFacts,
   value,
   testing,
   testResult,
@@ -337,6 +345,12 @@ export function ModelAssignmentRow({
   name: AiConfigModelAssignment;
   description: string;
   models: AiConfigModelOption[];
+  /**
+   * Every row that can publish the same raw id, whether or not it is an
+   * assignment option. Ambiguity is a fact about the directory, not about the
+   * option list, so it is passed in instead of inferred from `models`.
+   */
+  routeFacts?: AiConfigModelRoute[];
   value?: string;
   testing: boolean;
   testResult?: 'ready' | 'failed';
@@ -349,7 +363,11 @@ export function ModelAssignmentRow({
 }) {
   const selected = models.find((model) => model.ref === value);
   const availableModels = modelsForAssignment(models, name);
-  const testable = selected?.capabilities.some((capability) => ['chat', 'embedding'].includes(capability.toLowerCase())) === true;
+  // A raw id several owners publish cannot address one of them; without a
+  // confirmed route the probe is withheld instead of quietly guessing an owner.
+  const probe = selected ? aiConfigModelProbe(selected, routeFacts ?? models) : undefined;
+  const testable = Boolean(probe
+    && selected?.capabilities.some((capability) => ['chat', 'embedding'].includes(capability.toLowerCase())));
   const selectionStatus = selected
     ? `Connected · credential ready · ${selected.owner}`
     : value

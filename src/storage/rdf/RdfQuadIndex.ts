@@ -1,6 +1,6 @@
 import { DataFactory } from 'n3';
 import type { Quad, Term } from '@rdfjs/types';
-import { createSqliteRuntime, type SqliteDatabase } from '../SqliteRuntime';
+import { createSqliteRuntime, type SqliteDatabase } from '@undefineds.co/xpod-afs/sqlite/standalone';
 import type { QueryOptions, QuintPattern, TermOperators } from '../quint/types';
 import { isTerm } from '../quint/types';
 import { RdfTermDictionary, rdfTermValueHead } from './RdfTermDictionary';
@@ -267,6 +267,10 @@ export class RdfQuadIndex {
   private readonly cardinalityCache = new Map<string, RdfCardinalityEstimate>();
 
   public constructor(private readonly options: RdfQuadIndexOptions) {}
+
+  public get databasePath(): string {
+    return this.options.path;
+  }
 
   public open(): void {
     if (this.db) {
@@ -1000,10 +1004,9 @@ export class RdfQuadIndex {
         return `MIN(${termAlias}.numeric_value) AS ${alias}`;
       case 'max':
         return `MAX(${termAlias}.numeric_value) AS ${alias}`;
-      default: {
-        const exhaustive: never = aggregate.type;
-        throw new Error(`Unsupported RDF BGP aggregate type: ${exhaustive}`);
-      }
+      case 'sample':
+      case 'group_concat':
+        throw new Error(`Unsupported aggregate in numeric execution path: ${aggregate.type}`);
     }
   }
 
@@ -1967,6 +1970,15 @@ export class RdfQuadIndex {
       params.push(...condition.params);
       queryPlan.push(`PrefixRange(${key})`);
       equality = true;
+    }
+    if (ops.$notStartsWith?.length) {
+      const alias = this.scopedSqlName(`excluded_prefix_${column}`, scope);
+      joins.push(` JOIN rdf_terms ${alias} ON ${alias}.id = ${this.scopedQuadColumn(column, scope)}`);
+      for (const prefix of ops.$notStartsWith) {
+        fragments.push(`instr(${alias}.value, ?) != 1`);
+        params.push(prefix);
+      }
+      queryPlan.push(`PrefixExclusion(${key})`);
     }
 
     equality = this.addTextSearchCondition(joins, fragments, params, queryPlan, key, column, '$contains', ops.$contains, scope) || equality;

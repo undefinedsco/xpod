@@ -245,7 +245,9 @@ test('real child: restored 5s bound abandons a stalled discovery and says unreac
 test('real child: an OK but non-array service/status is service-status-invalid',async()=>{
   const {createServer}=await import('node:http');
   const {spawn}=await import('node:child_process');
+  const requests: string[] = [];
   const srv=createServer((req,res)=>{
+    requests.push(req.url ?? '');
     if(req.url==='/.well-known/openid-configuration'){res.writeHead(200,{'content-type':'application/json'});res.end('{"issuer":"http://127.0.0.1/"}');return;}
     if(req.url==='/service/status'){res.writeHead(200,{'content-type':'application/json'});res.end('{"not":"an array"}');return;}
     res.writeHead(404);res.end();
@@ -256,14 +258,16 @@ test('real child: an OK but non-array service/status is service-status-invalid',
   mkdirSync(parent,{recursive:true});
   const root=mkdtempSync(join(parent,'invalid-'));
   try{
+    const origin = `http://127.0.0.1:${port}/`;
     const child=spawn(process.execPath,['--no-env-file',join(process.cwd(),'scripts','accept-live-gateway-login-chat.ts')],{
-      cwd:root,env:{PATH:process.env.PATH,XPOD_LIVE_MODE:'local',XPOD_BASE_URL:`http://127.0.0.1:${port}/`},stdio:'ignore'});
+      cwd:root,env:{PATH:process.env.PATH,XPOD_LIVE_MODE:'local',XPOD_BASE_URL:origin,XPOD_LIVE_CLOUD_IDP:origin},stdio:'ignore'});
     const code=await new Promise<number|null>(r=>child.once('exit',r));
     expect(code).toBe(1);
     const rep=JSON.parse(readFileSync(join(root,'.test-data','acceptance','live-gateway-login-chat-local.json'),'utf8'));
     expect(rep.failedStage).toBe('runtime');
     expect(rep.runtimeReason).toBe('service-status-invalid');
     expect(rep.runtimeHttpStatus).toBe(200);
+    expect(requests).toEqual(['/.well-known/openid-configuration', '/service/status']);
   }finally{srv.close();rmSync(root,{recursive:true,force:true});}
 },30_000);
 

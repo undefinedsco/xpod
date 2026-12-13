@@ -69,6 +69,8 @@ export class InvocationTokenAuthenticator implements Authenticator {
     const scope = requiredScope(request);
     return (
       Boolean(scope)
+      && claims.taskCredential === undefined
+      && claims.actor === undefined
       && claims.deployment === this.deployment
       && (!this.audience || claims.audience === this.audience)
       && (!this.issuer || claims.issuer === this.issuer)

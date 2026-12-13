@@ -1,4 +1,4 @@
-import { moduleDefinition, modulePackageName, MODULE_API_VERSION } from '../../packages/xpod-cli/src/module-catalog';
+import { moduleDefinition, moduleIsCrossPlatform, modulePackageName, MODULE_ANY_PLATFORM, MODULE_API_VERSION } from '../../packages/xpod-cli/src/module-catalog';
 import {existsSync,lstatSync,readdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
@@ -41,7 +41,8 @@ export function packPhysicalModule(stage:string,output:string,adapter:{moduleId:
  if(!names.includes(adapter.entry)||names.length>50000)throw new Error('Module entry missing or original member bound exceeded');
  const hash=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
  const files=names.filter(f=>f!=='package.json').map(f=>{const b=readFileSync(path.join(stage,f));return {path:f,size:b.length,sha256:hash(b),mode:(lstatSync(path.join(stage,f)).mode&0o111)?0o755:0o644};});
- manifest.xpodModule={schemaVersion:1,id:adapter.moduleId,cliApiVersion:MODULE_API_VERSION,platform:process.platform,arch:process.arch,entry:adapter.entry,files};writeFileSync(path.join(stage,'package.json'),JSON.stringify(manifest,null,2)+'\n');
+ const host=moduleIsCrossPlatform(adapter.moduleId)?{platform:MODULE_ANY_PLATFORM,arch:MODULE_ANY_PLATFORM}:{platform:process.platform,arch:process.arch};
+ manifest.xpodModule={schemaVersion:1,id:adapter.moduleId,cliApiVersion:MODULE_API_VERSION,...host,entry:adapter.entry,files};writeFileSync(path.join(stage,'package.json'),JSON.stringify(manifest,null,2)+'\n');
  adapter.verifyArchiveMaterials?.(stage);
  writePhysicalModuleArchive(stage,output);
  const readback=spawnSync('python3',['-c',`import sys,tarfile,json,hashlib,gzip

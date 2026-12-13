@@ -88,6 +88,11 @@ function packageOwner(file: string, dependencyRoot: string): { root: string; inf
   throw new Error(`No named package owner for bundler input: ${file}`);
 }
 
+/** Directory names used by published packages to ship license and notice text. */
+export function isPackageNoticeDirectory(name: string): boolean {
+  return /^(?:licen[cs]es|notices|third_party_notices)$/iu.test(name);
+}
+
 /** Root texts plus explicit license directories are candidates, not a complete per-file audit. */
 function noticeCandidates(root: string): string[] {
   const files: string[] = [];
@@ -96,7 +101,7 @@ function noticeCandidates(root: string): string[] {
       const filename = path.join(directory, entry.name);
       if (entry.isFile() && (insideNotices || /^(?:licen[cs]e|notice|copying|copyright)(?:[._-].*)?$/i.test(entry.name))) {
         files.push(filename);
-      } else if (entry.isDirectory() && (insideNotices || /^(?:licen[cs]es|notices)$/i.test(entry.name))) {
+      } else if (entry.isDirectory() && (insideNotices || isPackageNoticeDirectory(entry.name))) {
         visit(filename, true);
       }
     }
@@ -106,6 +111,12 @@ function noticeCandidates(root: string): string[] {
 }
 
 /** Inventory the exact portable JS bundle inputs; explicit vendored roots are shipped even when imports are external. */
+/**
+ * Target recorded for bundles that run on every platform. Recording the build host instead
+ * made byte-identical JavaScript produce different notices on each runner.
+ */
+export const PORTABLE_JAVASCRIPT_TARGET = 'any';
+
 export function collectJavascriptNotices(options: {
   metafile: string;
   stageRoot: string;
@@ -131,7 +142,7 @@ export function collectJavascriptNotices(options: {
   generatedProfile?: 'core' | 'client' | 'build-tools-esm' | 'build-tools-cjs' | 'output-esm' | 'preview' | 'afs-commands';
 }): string[] {
   // Producer metadata for portable JavaScript, not native ABI admission.
-  if (!/^[a-z][a-z0-9]*-[a-z][a-z0-9]*$/.test(options.target)) {
+  if (options.target !== PORTABLE_JAVASCRIPT_TARGET && !/^[a-z][a-z0-9]*-[a-z][a-z0-9]*$/.test(options.target)) {
     throw new Error('Invalid JavaScript build target metadata');
   }
   const stageRoot = realpathSync(options.stageRoot);

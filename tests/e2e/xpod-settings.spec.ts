@@ -836,8 +836,8 @@ async function openProviderKeyDialog(page: Page, expectSubscriptionActions = fal
   await expect(page.getByRole('dialog')).toHaveCount(0);
   if (expectSubscriptionActions) {
     await expect(section.getByRole('button', { name: '浏览器登录', exact: true })).toBeVisible();
-    await expect(section.getByRole('button', { name: '设备码登录', exact: true })).toBeVisible();
-    await expect(section.getByRole('button', { name: '已有登录态', exact: true })).toBeVisible();
+    await expect(section.getByRole('button', { name: '设备码登录', exact: true })).toHaveCount(0);
+    await expect(section.getByRole('button', { name: '已有登录态', exact: true })).toHaveCount(0);
     await section.screenshot({ path: path.join(screenshotDir, 'provider-header-actions.png'), animations: 'disabled' });
   }
   await section.getByRole('button', { name: '新建 API Key 连接', exact: true }).click();

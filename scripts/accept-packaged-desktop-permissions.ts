@@ -633,7 +633,7 @@ export async function acceptPackagedDesktopPermissions(options: PackagedPermissi
       });
       if (index === 0) {
         const podFetch = mountedPodFetch(phase, binding.storageUrl);
-        const task = await acceptLiveTaskApproval({ gateway, podUrl: binding.storageUrl, webId: binding.webId,
+        const task = await acceptLiveTaskApproval({ mode: 'device', gateway, podUrl: binding.storageUrl, webId: binding.webId,
           ownerInterfaceKey: key.key, ownerFetch: rendererOwnerFetch(page, gateway, binding.storageUrl, key.key),
           session: { info: { webId: binding.webId, isLoggedIn: true }, fetch: podFetch },
           onEvidence: evidence => { taskSnapshot = evidence; } });

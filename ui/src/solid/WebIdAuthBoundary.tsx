@@ -74,6 +74,7 @@ function WebIdAuthBoundaryContent({
   // auth actions, so an unobserved rejection would otherwise dead-end the UI.
   const [actionError, setActionError] = useState<string>();
   const [pending, setPending] = useState(false);
+  const [, setRememberedRevision] = useState(0);
   const [manualLoginStarted, setManualLoginStarted] = useState(false);
   // Explicit switching requests fresh authentication using the standard OIDC prompt.
   const [preflight, setPreflight] = useState<{ prompt?: 'login' } | undefined>(
@@ -148,6 +149,11 @@ function WebIdAuthBoundaryContent({
     setPending(false);
     setActionError(undefined);
   };
+  const forgetRemembered = useCallback(() => {
+    clearRememberedXpodLogin();
+    setLastRemembered(undefined);
+    setRememberedRevision((value) => value + 1);
+  }, []);
   const switchAccount = () => runAction(async () => {
     setManualLoginStarted(true);
     setSwitchRequested(true);
@@ -288,6 +294,7 @@ function WebIdAuthBoundaryContent({
         capabilities={{ customService: false, register: false }}
         onPrimary={onPrimary}
         onUseAnother={onUseAnother}
+        onForgetRemembered={identity && !connecting && !pending && state.status !== 'authenticated' ? forgetRemembered : undefined}
       />}
       {cancellable ? (
         <Button type="button" variant="ghost" className="mt-2 h-9 w-full rounded-lg px-2" onClick={cancel}>

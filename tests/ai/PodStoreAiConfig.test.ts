@@ -246,6 +246,8 @@ describe('PodChatKitStore AI Config Operations', () => {
         defaultModel: 'openrouter/auto',
         apiKey: 'sk-sparql-key',
         credentialId: 'credentials.ttl#cred-sparql',
+        // The exact owned credential IRI the settings-scoped SPARQL binding returned.
+        credentialIri: 'http://localhost:3000/test/settings/credentials.ttl#cred-sparql',
       });
       expect(sparqlFetch).toHaveBeenCalledWith(
         'http://localhost:3000/test/settings/-/sparql',

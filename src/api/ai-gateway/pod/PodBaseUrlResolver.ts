@@ -1,6 +1,9 @@
 import type { AuthContext } from '../../auth/AuthContext';
 import type { PodLookupRepository } from '../../../identity/drizzle/PodLookupRepository';
 import { resolvePodBaseUrl } from '@undefineds.co/drizzle-solid';
+import { normalizeVerifiedPodRoot } from './normalizeVerifiedPodRoot';
+
+export { normalizeVerifiedPodRoot } from './normalizeVerifiedPodRoot';
 
 export type PodBaseUrlResolver = ((webId: string, requestedPodUrl?: string) => Promise<string | undefined>) & {
   /** Canonical roots registered to the exact owner, for bounded verifier lookups only. */
@@ -71,15 +74,4 @@ export function createOwnerPodBaseUrlResolver(
     }))];
   };
   return resolver;
-}
-
-export function normalizeVerifiedPodRoot(value: string): string {
-  const url = new URL(value);
-  if (value !== value.trim() || /[\s\\?#]/u.test(value)
-    || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
-    throw new Error('Invalid Pod storage binding');
-  }
-  if (!url.pathname.endsWith('/')) url.pathname += '/';
-  if (url.href !== (value.endsWith('/') ? value : `${value}/`)) throw new Error('Invalid Pod storage binding');
-  return url.href;
 }

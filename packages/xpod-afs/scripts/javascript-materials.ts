@@ -5,7 +5,7 @@ import path from 'node:path';
 
 /** Both the public library and platform producer preserve the same original materials. */
 export function collectAfsJavascriptMaterials(options: {
-  buildTools: ProducerBuildTools; packageRoot: string; repoRoot: string; destination: string; target: string;
+  buildTools: ProducerBuildTools; packageRoot: string; repoRoot: string; destination: string;
   library: string; libraryMetafile: string; commands: string; commandsMetafile: string;
   commandInputPaths?: readonly { physicalPath: string; logicalPath: string; sha256: string }[];
   producer: { generatedRoot: string; supplements: string }; vendoredRoots?: string[];
@@ -36,12 +36,12 @@ export function collectAfsJavascriptMaterials(options: {
   writeFileSync(path.join(generated, 'index.json'), JSON.stringify(generatedIndex, null, 2) + '\n');
   const supplements = [options.producer.supplements, path.join(options.packageRoot, 'licenses/javascript')];
   options.buildTools.collectJavascriptNotices({ metafile: options.libraryMetafile, stageRoot: options.packageRoot, repoRoot: options.repoRoot,
-    destination: path.join(options.destination, 'library'), target: options.target,
+    destination: path.join(options.destination, 'library'), target: 'any' /* PORTABLE_JAVASCRIPT_TARGET */,
     cli: options.library, bunVersion, supplements, generated,
     vendoredRoots: options.vendoredRoots, requireVendoredOriginals: true });
   // Command SDK/output inputs have their own actual compiler graph and original prefix.
   options.buildTools.collectJavascriptNotices({ metafile: options.commandsMetafile, stageRoot: options.repoRoot, repoRoot: options.repoRoot,
-    destination: path.join(options.destination, 'commands'), target: options.target,
+    destination: path.join(options.destination, 'commands'), target: 'any',
     inputPaths: options.commandInputPaths,
     cli: options.commands, bunVersion, supplements, generated: originalGenerated, generatedProfile: 'afs-commands' });
   mkdirSync(options.destination, { recursive: true });

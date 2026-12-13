@@ -7,7 +7,7 @@ import { afsConsumerTarget, verifyAfsBoundFile, verifyAfsBoundBytes, verifyAfsHa
 
 describe('fixed full AFS normal consumer contracts', () => {
   it('uses the installation catalog and rejects mismatched hosts or unsupported targets', () => {
-    expect(afsConsumerTarget('darwin-arm64').name).toBe('@undefineds.co/xpod-afs-darwin-arm64');
+    expect(afsConsumerTarget('darwin-arm64').name).toBe('@undefineds.co/xpod-afs');
     expect(() => afsConsumerTarget('darwin-arm64', { platform: 'linux', arch: 'arm64' })).toThrow('host');
     expect(() => afsConsumerTarget('win32-x64')).toThrow('target');
   });

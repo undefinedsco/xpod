@@ -30,7 +30,15 @@ import {
   currentHostLocalPodRoutes,
   fetchCurrentProvisionRouteStatus,
   provisionLocalPodRoutes,
+  type XpodProvisionRouteStatus,
 } from './xpod-local-route';
+import {
+  createHostedPlatformModels,
+  hostedPlatformBinding,
+  resolveHostedPlatformAuthority,
+  withHostedPlatformInference,
+  type HostedPlatformBinding,
+} from './hosted-platform-models';
 import { resolveOnDemandSessionCapability } from '../auth/ondemand-session-credential';
 import {
   createSessionRequestCredential,
@@ -57,6 +65,21 @@ export function XpodSolidRuntimeProvider({
   const [podOpenAttempt, setPodOpenAttempt] = useState(0);
   const [aiClientConfiguration, setAiClientConfiguration] =
     useState<Pick<AiClientConfigurationCapability, 'available' | 'authority' | 'manualInstructions'>>();
+  /**
+   * The Cloud pairing this node reported for the current identity. It is set by
+   * the same bounded preflight that discovers Pod routes, so it is cleared with
+   * them: a stale pairing must never outlive the session that read it.
+   */
+  const [hostedProvision, setHostedProvision] = useState<HostedProvision | undefined>(() => {
+    // A restored or redirected session may already carry the preflight that ran
+    // during login. Seeding from it keeps the pair available on the first
+    // authenticated render instead of waiting for the Pod effect.
+    const status = runtime.getProvisionRouteStatus?.();
+    const current = runtime.session.getSnapshot();
+    return status && current.status === 'authenticated'
+      ? hostedProvisionFrom(current.webId, status)
+      : undefined;
+  });
   const snapshotRef = useRef(snapshot);
   const rejectedSessionRef = useRef(initialProviderSession.rejected);
   const rejectedSessionResetRef = useRef<Promise<void> | undefined>(undefined);
@@ -204,6 +227,65 @@ export function XpodSolidRuntimeProvider({
     getSnapshot: () => snapshotRef.current,
   }), [authorizedSessionFetch, runtime.session]);
 
+  /**
+   * What this session may do against the configured Cloud platform, resolved
+   * from facts this host already verified: the live authenticated issuer, the
+   * node's own reported pairing, and the opened Pod.
+   *
+   * The adapter signs each request with `authenticatedFetch`, whose revocable
+   * capability belongs to this exact WebID: a replaced session fails before the
+   * request is made rather than reusing the previous owner's grant.
+   */
+  const hostedBinding = useMemo<HostedPlatformBinding | undefined>(() => {
+    if (snapshot.status !== 'authenticated' || rejectedSessionRef.current) return undefined;
+    // A pairing read for another owner is not this session's pairing.
+    const provision = hostedProvision?.webId === snapshot.webId ? hostedProvision : undefined;
+    // An unread pairing is not an unmanaged one: the node may well be
+    // Cloud-paired and only the probe failed or has not settled. Platform ids
+    // then fail locally instead of being answered by a Gateway that cannot sign
+    // for them. `not_managed` is only reported once the node itself said so.
+    if (provision?.status !== 'verified') {
+      return { status: 'unavailable', reason: 'unverified_pairing' };
+    }
+    const activeIssuer = issuer ?? runtime.getIssuer();
+    const resolution = resolveHostedPlatformAuthority({
+      webId: snapshot.webId,
+      ...(activeIssuer ? { issuer: activeIssuer } : {}),
+      ...(provision?.issuer ? { configuredIssuer: provision.issuer } : {}),
+      ...(provision?.cloudUrl ? { cloudUrl: provision.cloudUrl } : {}),
+      managed: provision?.managed,
+      ...(typeof window === 'undefined' ? {} : { pageOrigin: window.location.origin }),
+      ...(currentPod ? { podUrl: currentPod.podUrl } : {}),
+    });
+    if (resolution.status !== 'ready') {
+      return hostedPlatformBinding(resolution, undefined);
+    }
+    return hostedPlatformBinding(resolution, createHostedPlatformModels({
+      authority: resolution.authority,
+      session: {
+        authorizedFetch: authenticatedFetch,
+        currentOwner: () => {
+          const current = runtime.session.getSnapshot();
+          // The snapshot object is the SDK's authentication generation: a new
+          // login for the same WebID publishes a new one, so a response minted
+          // for the previous generation cannot be inherited by this one.
+          return current.status === 'authenticated'
+            ? { webId: current.webId, issuer: runtime.getIssuer(), sessionSnapshot: current }
+            : {};
+        },
+      },
+    }));
+  }, [authenticatedFetch, currentPod, hostedProvision, issuer, runtime, snapshot]);
+  // A new binding is a new product fetch: callers keyed on `runtime.fetch` (the
+  // AI Connection client, the readiness probe) are rebuilt with it, and the
+  // fetch itself registers that same binding for its directory reader, so the
+  // two can never disagree about the session they belong to.
+  const hostedPlatformFetch = useMemo(() => withHostedPlatformInference(
+    podAuthorizedFetch,
+    () => hostedBinding,
+    { localOrigin: window.location.origin },
+  ), [hostedBinding, podAuthorizedFetch]);
+
   useEffect(() => {
     const projectSnapshot = (nextSnapshot: SolidSessionSnapshot) => {
       const nextIssuer = runtime.getIssuer();
@@ -230,12 +312,14 @@ export function XpodSolidRuntimeProvider({
         if (nextSnapshot.status !== 'expired') setSelectedStorage(undefined);
         setPodError(undefined);
         setAiClientConfiguration(undefined);
+        setHostedProvision(undefined);
         runtime.pod.clear();
       } else if (previousSnapshot !== nextSnapshot) {
         setCurrentPod(undefined);
         setSelectedStorage(undefined);
         setPodError(undefined);
         setAiClientConfiguration(undefined);
+        setHostedProvision(undefined);
         runtime.pod.clear(previousSnapshot.status === 'authenticated'
           ? { webId: previousSnapshot.webId }
           : undefined);
@@ -283,6 +367,10 @@ export function XpodSolidRuntimeProvider({
           signal: routeDiscovery.signal,
         });
         if (cancelled) return;
+        // The hosted authority is recorded with the same preflight that owned
+        // the route probe: one read of this node's own facts per session, and a
+        // later session can never inherit them.
+        setHostedProvision(hostedProvisionFrom(snapshot.webId, provisionStatus));
         runtime.setLocalPodRoutes?.(provisionLocalPodRoutes(
           rememberedBinding?.storageUrl ?? provisionStatus.storageRoot,
           provisionStatus,
@@ -370,7 +458,9 @@ export function XpodSolidRuntimeProvider({
     return {
       session: exposedSession,
       pod: runtime.pod,
-      fetch: podAuthorizedFetch,
+      // The product fetch: Pod/business calls exactly as before, plus the one
+      // canonical platform Chat request this session can sign for Cloud.
+      fetch: hostedPlatformFetch,
       transportFetch: runtime.transportFetch ?? plainFetch,
       state: state.status === 'error' ? { ...state, error: safeAuthError(state.error) } : state,
       webId: state.webId,
@@ -440,9 +530,10 @@ export function XpodSolidRuntimeProvider({
         setCurrentPod(undefined);
         setSelectedStorage(undefined);
         setAiClientConfiguration(undefined);
+        setHostedProvision(undefined);
       },
     };
-  }, [aiClientConfiguration, podAuthorizedFetch, currentPod, exposedSession, issuer, podError, requestCredential, retryPodOpen, runtime, runtimeStorage, selectedStorage, snapshot]);
+  }, [aiClientConfiguration, currentPod, exposedSession, hostedPlatformFetch, issuer, podError, requestCredential, retryPodOpen, runtime, runtimeStorage, selectedStorage, snapshot]);
 
   return (
     <SolidRuntimeProvider value={{ session: exposedSession, pod: runtime.pod, currentPod }}>
@@ -476,6 +567,30 @@ function currentProviderSession(runtime: XpodSolidRuntimeCore): {
   )
     ? { snapshot, issuer, rejected: false }
     : { snapshot: ANONYMOUS_SNAPSHOT, issuer: undefined, rejected: true };
+}
+
+/**
+ * What the node's own `/provision/status` said about the Cloud pairing.
+ *
+ * `unverified` is deliberately separate from `unmanaged`: a probe that failed
+ * says nothing about whether this node is Cloud-paired, and treating it as
+ * "unmanaged" would route platform ids to a Gateway that cannot sign for them.
+ */
+type HostedProvision =
+  | { readonly status: 'verified'; readonly webId: string; readonly managed: boolean; readonly issuer?: string; readonly cloudUrl?: string }
+  | { readonly status: 'unverified'; readonly webId: string };
+
+function hostedProvisionFrom(webId: string, provisionStatus: XpodProvisionRouteStatus): HostedProvision {
+  if (provisionStatus.managed === undefined) {
+    return { status: 'unverified', webId };
+  }
+  return {
+    status: 'verified',
+    webId,
+    managed: provisionStatus.managed === true,
+    ...(provisionStatus.oidcIssuer ? { issuer: provisionStatus.oidcIssuer } : {}),
+    ...(provisionStatus.cloudUrl ? { cloudUrl: provisionStatus.cloudUrl } : {}),
+  };
 }
 
 function sameUrl(left: string, right: string): boolean {

@@ -1,0 +1,213 @@
+diff --git a/src/engine/GroupByHashMapOptimization.cpp b/src/engine/GroupByHashMapOptimization.cpp
+index e32f92a..2e78c4a 100644
+--- a/src/engine/GroupByHashMapOptimization.cpp
++++ b/src/engine/GroupByHashMapOptimization.cpp
+@@ -6,8 +6,11 @@
+
+ // _____________________________________________________________________________
+ [[nodiscard]] ValueId AvgAggregationData::calculateResult(
+-    [[maybe_unused]] const LocalVocabContext& context,
+-    [[maybe_unused]] const LocalVocab* localVocab) const {
++    const LocalVocabContext& context,
++    LocalVocab* localVocab) const {
++  if (native_) {
++    return native_->result(true, context, *localVocab);
++  }
+   if (error_) {
+     return ValueId::makeUndefined();
+   }
+@@ -40,8 +43,11 @@ template struct ExtremumAggregationData<valueIdComparators::Comparison::GT>;
+
+ // _____________________________________________________________________________
+ [[nodiscard]] ValueId SumAggregationData::calculateResult(
+-    [[maybe_unused]] const LocalVocabContext& context,
+-    [[maybe_unused]] const LocalVocab* localVocab) const {
++    const LocalVocabContext& context,
++    LocalVocab* localVocab) const {
++  if (native_) {
++    return native_->result(false, context, *localVocab);
++  }
+   if (error_) {
+     return ValueId::makeUndefined();
+   }
+diff --git a/src/engine/GroupByHashMapOptimization.h b/src/engine/GroupByHashMapOptimization.h
+index 75cbb97..ae3a0a6 100644
+--- a/src/engine/GroupByHashMapOptimization.h
++++ b/src/engine/GroupByHashMapOptimization.h
+@@ -8,6 +8,9 @@
+ #ifndef QLEVER_SRC_ENGINE_GROUPBYHASHMAPOPTIMIZATION_H
+ #define QLEVER_SRC_ENGINE_GROUPBYHASHMAPOPTIMIZATION_H
+
++#include <optional>
++
++#include "XpodQleverNumericAggregate.hpp"
+ #include "engine/sparqlExpressions/AggregateExpression.h"
+ #include "engine/sparqlExpressions/SparqlExpressionGenerators.h"
+ #include "engine/sparqlExpressions/SparqlExpressionValueGetters.h"
+@@ -31,6 +34,7 @@ static constexpr auto valueAdder = []() {
+ // Data to perform the AVG aggregation using the HashMap optimization.
+ struct AvgAggregationData {
+   using ValueGetter = sparqlExpression::detail::NumericValueGetter;
++  std::optional<xpod::qlever::NativeNumericAggregate> native_;
+   bool error_ = false;
+   double sum_ = 0;
+   int64_t count_ = 0;
+@@ -38,6 +42,13 @@ struct AvgAggregationData {
+   // _____________________________________________________________________________
+   template <typename T>
+   void addValue(T&& value, const sparqlExpression::EvaluationContext* ctx) {
++    if (ctx != nullptr && ctx->_qec.xpodPhysicalIndex() != nullptr) {
++      if (!native_) {
++        native_.emplace();
++      }
++      native_->add(value, *ctx);
++      return;
++    }
+     auto val = ValueGetter{}(AD_FWD(value), ctx);
+     std::visit([this](auto val) { valueAdder(val, sum_, error_); }, val);
+     count_++;
+@@ -46,7 +57,7 @@ struct AvgAggregationData {
+   // _____________________________________________________________________________
+   [[nodiscard]] ValueId calculateResult(
+       [[maybe_unused]] const LocalVocabContext& context,
+-      [[maybe_unused]] const LocalVocab* localVocab) const;
++      LocalVocab* localVocab) const;
+
+   void reset() { *this = AvgAggregationData{}; }
+ };
+@@ -105,6 +116,7 @@ using MaxAggregationData =
+ // Data to perform the SUM aggregation using the HashMap optimization.
+ struct SumAggregationData {
+   using ValueGetter = sparqlExpression::detail::NumericValueGetter;
++  std::optional<xpod::qlever::NativeNumericAggregate> native_;
+   bool error_ = false;
+   bool intSumValid_ = true;
+   double sum_ = 0;
+@@ -113,6 +125,13 @@ struct SumAggregationData {
+   // _____________________________________________________________________________
+   template <typename T>
+   void addValue(T&& value, const sparqlExpression::EvaluationContext* ctx) {
++    if (ctx != nullptr && ctx->_qec.xpodPhysicalIndex() != nullptr) {
++      if (!native_) {
++        native_.emplace();
++      }
++      native_->add(value, *ctx);
++      return;
++    }
+     auto val = ValueGetter{}(AD_FWD(value), ctx);
+
+     auto doubleValueAdder = [this](double value) {
+@@ -135,7 +154,7 @@ struct SumAggregationData {
+   // _____________________________________________________________________________
+   [[nodiscard]] ValueId calculateResult(
+       [[maybe_unused]] const LocalVocabContext& context,
+-      [[maybe_unused]] const LocalVocab* localVocab) const;
++      LocalVocab* localVocab) const;
+
+   void reset() { *this = SumAggregationData{}; }
+ };
+diff --git a/src/engine/sparqlExpressions/AggregateExpression.cpp b/src/engine/sparqlExpressions/AggregateExpression.cpp
+index a95e9db..09fc392 100644
+--- a/src/engine/sparqlExpressions/AggregateExpression.cpp
++++ b/src/engine/sparqlExpressions/AggregateExpression.cpp
+@@ -7,6 +7,7 @@
+
+ #include "engine/sparqlExpressions/AggregateExpression.h"
+
++#include "XpodQleverNumericAggregate.hpp"
+ #include "engine/sparqlExpressions/GroupConcatExpression.h"
+ #include "engine/sparqlExpressions/StdevExpression.h"
+
+@@ -144,6 +145,34 @@ AggregateExpression<AggregateOperation, FinalOperation>::evaluate(
+     EvaluationContext* context) const {
+   auto childResult = _child->evaluate(context);
+
++  constexpr bool isSum = std::is_same_v<AggregateExpression, SumExpressionBase>;
++  constexpr bool isAvg = std::is_same_v<AggregateExpression, AvgExpressionBase>;
++  if constexpr (isSum || isAvg) {
++    if (context->_qec.xpodPhysicalIndex() != nullptr) {
++      return std::visit([this, context](auto&& input) -> ExpressionResult {
++        const auto size = getResultSize(*context, input);
++        if (size == 0) {
++          return Id::makeFromInt(0);
++        }
++        auto operands = makeGenerator(AD_FWD(input), size, context);
++        xpod::qlever::NativeNumericAggregate aggregate;
++        auto accumulate = [&](auto&& values) {
++          for (const auto& value : values) {
++            context->cancellationHandle_->throwIfCancelled();
++            aggregate.add(value, *context);
++          }
++        };
++        if (_distinct) {
++          accumulate(getUniqueElements(context, size, std::move(operands)));
++        } else {
++          accumulate(operands);
++        }
++        return aggregate.result(
++            isAvg, context->getLocalVocabContext(), context->_localVocab);
++      }, std::move(childResult));
++    }
++  }
++
+   return std::visit(
+       [this, context](auto&& arg) {
+         return EvaluateOnChildOperand<AggregateOperation, FinalOperation>{}(
+diff --git a/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp b/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
+index fb5d17b..eb51d31 100644
+--- a/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
++++ b/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
+@@ -7,7 +7,6 @@
+ #include <absl/strings/ascii.h>
+ #include <absl/strings/charconv.h>
+
+-#include <array>
+ #include <charconv>
+ #include <cmath>
+ #include <limits>
+@@ -174,20 +173,9 @@ struct ToFloatingImpl {
+       return Id::makeUndefined();
+     }
+
+-    const T number = *converted;
+-    std::string lexical;
+-    if (std::isnan(number)) {
+-      lexical = "NaN";
+-    } else if (std::isinf(number)) {
+-      lexical = std::signbit(number) ? "-INF" : "INF";
+-    } else {
+-      std::array<char, 64> buffer{};
+-      const auto [end, error] = std::to_chars(
+-          buffer.data(), buffer.data() + buffer.size(), number);
+-      if (error != std::errc{}) {
+-        return Id::makeUndefined();
+-      }
+-      lexical.assign(buffer.data(), end);
++    auto lexical = xpod::qlever::numeric_literal::formatFloatingLexical(*converted);
++    if (lexical.empty()) {
++      return Id::makeUndefined();
+     }
+     const auto datatype = std::is_same_v<T, float>
+         ? XSD_FLOAT_TYPE
+diff --git a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
+index 4f76b7a..2e209bd 100644
+--- a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
++++ b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
+@@ -219,6 +219,17 @@ NumericValue NumericValueGetter::operator()(
+   if (auto value = xpodFloatingValueFromLexical(lexical, datatype)) {
+     return *value;
+   }
++  if (datatype == XSD_DECIMAL_TYPE ||
++      datatype == "http://www.w3.org/2001/XMLSchema#integer") {
++    const IntDoubleStr value = xpodNumericConstructorInput(lexical, datatype);
++    if (const auto* integer = std::get_if<int64_t>(&value)) {
++      return *integer;
++    }
++    if (const auto* floating = std::get_if<double>(&value)) {
++      return *floating;
++    }
++    return NotNumeric{};
++  }
+   if (datatype != XSD_INT_TYPE) {
+     return NotNumeric{};
+   }

@@ -1,0 +1,15 @@
+{
+  "name": "@comunica/query-sparql",
+  "version": "4.5.0-xpod-stub.1",
+  "private": true,
+  "description": "Xpod fail-closed compatibility stub; not the upstream Comunica query engine",
+  "license": "MIT",
+  "main": "./index.cjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": { "types": "./index.d.ts", "import": "./index.mjs", "require": "./index.cjs", "default": "./index.cjs" },
+    "./package.json": "./package.json"
+  },
+  "xpodStub": true,
+  "files": ["index.cjs", "index.mjs", "index.d.ts", "LICENSE", "README.md"]
+}

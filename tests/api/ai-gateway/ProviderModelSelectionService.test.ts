@@ -105,7 +105,7 @@ function createHarness(options: {
 }
 
 describe('ProviderModelSelectionService', () => {
-  it('uses the offering-specific model capability for a Codex subscription', async () => {
+  it('refuses to discover models for an unadmitted Codex subscription', async () => {
     const modelsService = {
       listFromSecret: vi.fn(async () => ({ models: [{ id: 'gpt-5.6-sol' }] })),
     };
@@ -117,21 +117,21 @@ describe('ProviderModelSelectionService', () => {
       },
     });
 
-    const catalog = await harness.service.discover({
+    // No approved registration exists for this offering, so its stored session
+    // is not a discoverable credential in either deployment.
+    await expect(harness.service.discover({
       webId: ALICE,
       provider: 'openai',
       deployment: 'local',
       auth: AUTH_ALICE,
+    })).rejects.toMatchObject({
+      code: 'credential_unavailable',
+      details: {
+        provider: 'openai',
+        reason: 'application_registration_unavailable',
+      },
     });
-
-    expect(catalog.status).toBe('ready');
-    expect(catalog.models).toEqual([
-      expect.objectContaining({ id: 'gpt-5.6-sol', availability: 'available' }),
-    ]);
-    expect(modelsService.listFromSecret).toHaveBeenCalledWith(expect.objectContaining({
-      provider: 'openai',
-      offeringId: 'official-subscription',
-    }));
+    expect(modelsService.listFromSecret).not.toHaveBeenCalled();
     expect(harness.adapter.discover).not.toHaveBeenCalled();
   });
 

@@ -8,8 +8,7 @@ import type {
   RdfQueryTermPattern,
   RdfUnionQueryBranch,
   RdfUnionQueryGroup,
-  RdfMinusQueryGroup,
-  RdfExistsQueryGroup,
+  RdfDependentQueryGroup,
   RdfOptionalQueryGroup,
   RdfQueryVariable,
   RdfQueryCacheScope,
@@ -43,6 +42,8 @@ export interface RdfAccessScope {
 }
 
 interface ApplyState {
+  physicalDefaultGraph: boolean;
+  scopedUnionWithPhysicalGraph: boolean;
   impossibleGraph: RdfQueryTermPattern;
 }
 
@@ -78,13 +79,19 @@ export function rdfAccessCacheScope(scope?: RdfAccessScope): RdfQueryCacheScope 
   };
 }
 
-export function applyRdfAccessScope(query: RdfQuery, scope?: RdfAccessScope): RdfQuery {
+export function applyRdfAccessScope(
+  query: RdfQuery,
+  scope?: RdfAccessScope,
+  options?: { physicalDefaultGraph?: boolean; scopedUnionWithPhysicalGraph?: boolean },
+): RdfQuery {
   const cacheScope = rdfAccessCacheScope(scope);
   if (!scope) {
     return query;
   }
 
   const state: ApplyState = {
+    physicalDefaultGraph: options?.physicalDefaultGraph ?? false,
+    scopedUnionWithPhysicalGraph: options?.scopedUnionWithPhysicalGraph ?? false,
     impossibleGraph: { $in: [] },
   };
   const scoped = applyScopeToQuery(query, scope, state);
@@ -206,8 +213,8 @@ function applyScopeToQuery(query: RdfQuery, scope: RdfAccessScope, state: ApplyS
     patterns,
     filters: rootFilters.length > 0 ? rootFilters : undefined,
     unions: query.unions?.map((group) => scopeUnionGroup(group, scope, state)),
-    minus: query.minus?.map((group) => scopeMinusGroup(group, scope, state)),
-    exists: query.exists?.map((group) => scopeExistsGroup(group, scope, state)),
+    minus: query.minus?.map((group) => scopeDependentGroup(group, scope, state)),
+    exists: query.exists?.map((group) => scopeDependentGroup(group, scope, state)),
     optional: query.optional?.map((group) => scopeOptionalGroup(group, scope, state)),
     textSearch: query.textSearch?.map((pattern) => scopeTextSearch(pattern, scope)),
     vectorSearch: query.vectorSearch?.map((pattern) => scopeVectorSearch(pattern, scope)),
@@ -230,38 +237,33 @@ function scopeVectorSearch(pattern: RdfVectorSearchPattern, scope: RdfAccessScop
 
 function scopeUnionGroup(group: RdfUnionQueryGroup, scope: RdfAccessScope, state: ApplyState): RdfUnionQueryGroup {
   return {
+    ...group,
     branches: group.branches.map((branch) => scopeUnionBranch(branch, scope, state)),
   };
 }
 
 function scopeUnionBranch(branch: RdfUnionQueryBranch, scope: RdfAccessScope, state: ApplyState): RdfUnionQueryBranch {
-  const filters: RdfQueryFilter[] = [...(branch.filters ?? [])];
   return {
-    ...branch,
-    patterns: branch.patterns.map((pattern) => scopePattern(pattern, filters, scope, state)),
-    filters: filters.length > 0 ? filters : undefined,
-    unions: branch.unions?.map((group) => scopeUnionGroup(group, scope, state)),
-    optional: branch.optional?.map((group) => scopeOptionalGroup(group, scope, state)),
+    ...scopeDependentGroup(branch, scope, state),
+    subquery: branch.subquery && applyScopeToQuery(branch.subquery, scope, state),
+    graphGroup: branch.graphGroup && {
+      ...branch.graphGroup,
+      catalog: applyRdfAccessScope(branch.graphGroup.catalog, scope, state),
+      scope,
+    },
   };
 }
 
-function scopeMinusGroup(group: RdfMinusQueryGroup, scope: RdfAccessScope, state: ApplyState): RdfMinusQueryGroup {
+function scopeDependentGroup<T extends RdfDependentQueryGroup>(group: T, scope: RdfAccessScope, state: ApplyState): T {
   const filters: RdfQueryFilter[] = [...(group.filters ?? [])];
   return {
     ...group,
     patterns: group.patterns.map((pattern) => scopePattern(pattern, filters, scope, state)),
     filters: filters.length > 0 ? filters : undefined,
     unions: group.unions?.map((union) => scopeUnionGroup(union, scope, state)),
-  };
-}
-
-function scopeExistsGroup(group: RdfExistsQueryGroup, scope: RdfAccessScope, state: ApplyState): RdfExistsQueryGroup {
-  const filters: RdfQueryFilter[] = [...(group.filters ?? [])];
-  return {
-    ...group,
-    patterns: group.patterns.map((pattern) => scopePattern(pattern, filters, scope, state)),
-    filters: filters.length > 0 ? filters : undefined,
-    unions: group.unions?.map((union) => scopeUnionGroup(union, scope, state)),
+    optional: group.optional?.map((optional) => scopeOptionalGroup(optional, scope, state)),
+    minus: group.minus?.map((minus) => scopeDependentGroup(minus, scope, state)),
+    exists: group.exists?.map((exists) => scopeDependentGroup(exists, scope, state)),
   };
 }
 
@@ -281,8 +283,8 @@ function scopeOptionalGroup(
     filters: filters.length > 0 ? filters : undefined,
     unions: group.unions?.map((union) => scopeUnionGroup(union, scope, state)),
     optional: group.optional?.map((optional) => scopeOptionalGroup(optional, scope, state)),
-    minus: group.minus?.map((minus) => scopeMinusGroup(minus, scope, state)),
-    exists: group.exists?.map((exists) => scopeExistsGroup(exists, scope, state)),
+    minus: group.minus?.map((minus) => scopeDependentGroup(minus, scope, state)),
+    exists: group.exists?.map((exists) => scopeDependentGroup(exists, scope, state)),
   };
 }
 
@@ -292,6 +294,7 @@ function scopePattern(
   scope: RdfAccessScope,
   state: ApplyState,
 ): RdfQueryPattern {
+  if (pattern.path) pattern = { ...pattern, pathGraphScope: scope };
   const sourceScope = scopeFactSources(pattern.sourceScope, scope);
   if (scope.allowedGraphUrls?.length === 0) {
     return { ...pattern, graph: state.impossibleGraph, ...(sourceScope ? { sourceScope } : {}) };
@@ -306,7 +309,7 @@ function scopePattern(
   // A metadata facet graph is always exact, even when its IRI ends in `/`
   // because its subject is a container. Only data graph IRIs keep the
   // container-prefix meaning.
-  const containerPrefix = isTerm(requested as any)
+  const containerPrefix = !pattern.exactGraph && isTerm(requested as any)
     && (requested as Term).termType === 'NamedNode'
     && (requested as Term).value.endsWith('/')
     && !isMetadataGraphIri((requested as Term).value)
@@ -326,7 +329,7 @@ function scopePattern(
   if (isTerm(graph as any)) {
     if ((graph as Term).termType === 'DefaultGraph') {
       const defaultGraphSourceScope = defaultGraphFactSources(pattern.sourceScope, scope);
-      if (defaultGraphSourceScope === false) {
+      if (defaultGraphSourceScope === false || (state.physicalDefaultGraph && scope.allowedGraphUrls !== undefined)) {
         return { ...pattern, graph: state.impossibleGraph, ...(sourceScope ? { sourceScope } : {}) };
       }
       return scope.allowedGraphUrls !== undefined
@@ -340,11 +343,24 @@ function scopePattern(
       ? { ...pattern, ...(sourceScope ? { sourceScope } : {}) }
       : { ...pattern, graph: state.impossibleGraph, ...(sourceScope ? { sourceScope } : {}) };
   }
+  if (state.scopedUnionWithPhysicalGraph && '$in' in graph && graph.$in?.some(isPhysicalDefaultGraphTerm)) {
+    const defaultSources = defaultGraphFactSources(pattern.sourceScope, scope);
+    if (defaultSources === false) return { ...pattern, graph: state.impossibleGraph };
+    const graphs = graph.$in.filter((term) => isPhysicalDefaultGraphTerm(term)
+      ? scope.allowedGraphUrls === undefined
+      : typeof term === 'object' && term !== null && 'termType' in term && term.termType === 'NamedNode'
+        && rdfReadGraphAllowed(term.value, scope));
+    return { ...pattern, graph: { $in: graphs }, ...(defaultSources ? { sourceScope: defaultSources } : {}) };
+  }
   return {
     ...pattern,
     graph: scopeGraphOperators(graph, scope, state.impossibleGraph),
     ...(sourceScope ? { sourceScope } : {}),
   };
+}
+
+function isPhysicalDefaultGraphTerm(term: unknown): boolean {
+  return typeof term === 'object' && term !== null && 'termType' in term && term.termType === 'DefaultGraph';
 }
 
 function defaultGraphFactSources(
@@ -393,6 +409,10 @@ function scopeGraphOperators(
     if ((operators.$in as Term[]).length === 0) {
       return impossibleGraph;
     }
+  }
+  if (scope.allowedGraphUrls === undefined && scope.deniedGraphPrefixes?.length) {
+    const existing = Array.isArray(operators.$notStartsWith) ? operators.$notStartsWith as string[] : undefined;
+    operators.$notStartsWith = unionStringArrays(existing, scope.deniedGraphPrefixes);
   }
   if (scope.deniedGraphUrls?.length) {
     const deniedTerms = scope.deniedGraphUrls.map((url) => DataFactory.namedNode(url) as unknown as Term);

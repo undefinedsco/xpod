@@ -479,6 +479,10 @@ export class ProviderModelSelectionService {
     if (!credential || credential.status !== 'active' || credential.reauthRequired || credential.enabled === false) {
       throw activeCredentialRequiredError(provider);
     }
+    // A subscription the build may not use is not a discoverable credential: its
+    // stored token must not be opened for a model endpoint, and the stored row
+    // itself stays where it is.
+    this.assertCredentialAdmitted(provider, credential, input.deployment ?? 'local');
     return credential;
   }
 
@@ -494,6 +498,30 @@ export class ProviderModelSelectionService {
       }
       throw error;
     }
+  }
+
+  /**
+   * Program-side subscription admission for a stored credential. Offerings
+   * without a declaration (API keys, local services, custom endpoints) are
+   * untouched.
+   */
+  private assertCredentialAdmitted(
+    provider: string,
+    credential: ConnectCredentialRecord,
+    deployment: GatewayDeployment,
+  ): void {
+    const decision = this.providerRegistry.admissionForCredential({
+      provider,
+      authMode: credential.authMode,
+      offeringId: credential.offeringId,
+      deployment: deployment === 'cloud' ? 'cloud' : 'local',
+    })?.decision;
+    if (!decision || decision.status === 'admitted') return;
+    throw new GatewayProtocolError('active_credential_required', {
+      code: 'credential_unavailable',
+      status: 401,
+      details: { provider, reason: decision.code, message: decision.reason },
+    });
   }
 
   private discoveryContext(provider: string, credential: ConnectCredentialRecord): DiscoveryContext {

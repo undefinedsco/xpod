@@ -16,7 +16,7 @@ mini 没有 Cargo/rustup；初次接续的 GitHub SSH 读取返回 `Permission d
 
 ## Linux Bookworm 基线
 
-支持的 Linux 目标是 Debian 12 Bookworm（glibc 2.36 + OpenSSL 3），并且在同一容器内用官方 Node 22.21.1 走 noBun 外部运行时加载。Linux job 只把 checkout 和 `RUNNER_TEMP` 挂载进容器，一切编译产物都针对容器内 glibc/OpenSSL，而不是 Ubuntu 24.04 runner 的 glibc 2.39：
+支持的 Linux 目标是 Debian 12 Bookworm（glibc 2.36 + OpenSSL 3），并且在同一容器内用官方 Node 24.23.0 走 noBun 外部运行时加载。Linux job 只把 checkout 和 `RUNNER_TEMP` 挂载进容器，一切编译产物都针对容器内 glibc/OpenSSL，而不是 Ubuntu 24.04 runner 的 glibc 2.39：
 
 - 固定镜像 `rust@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e`（arm64 manifest digest）。CI 先 `docker pull` 该 digest（registry 元数据即身份证明），再复用同一镜像，不重复拉取。两个容器运行都带 `--init`：构建阶段是唯一可能留下已退出子进程的入口，用真实 PID1 收尸，而不是把 group-present 当无害或放宽 wait/日志关闭/hash。
 - 容器内 `bookworm-entry.sh` 先断言 `ID=debian`/`VERSION_CODENAME=bookworm`/`GNU_LIBC_VERSION=glibc 2.36`/`aarch64`，TLS 源重试安装 `pkg-config/liblzma-dev/libssl-dev/build-essential/ca-certificates/git/unzip/xz-utils/python3/curl`（`libssl-dev` 提供 `libssl3`），再装固定 SHA256 的官方 Node 22.21.1。
@@ -29,7 +29,7 @@ mini 没有 Cargo/rustup；初次接续的 GitHub SSH 读取返回 `Permission d
 专用入口为 `scripts/agentfs-native-ci/accept.py`，supervisor 为同目录 `supervise.py`。输入是该次 checkout 精确 Git SHA 的产品源码，不使用私人 kit5、旧 helper 或公开 preview 的旧 source index。旧归档无法在替换 helper 后保持原始完整索引，故使用现有官方 exporter 生成全新 kit。
 
 - Bun 1.4.2 取自官方 GitHub immutable release URL；Mac/Linux ARM64 zip SHA256 固定在脚本，来自该 release 的官方 asset digest。
-- Node 22.21.1 为固定版本：Mac 用固定 commit 的官方 `setup-node` action，Linux 在 Bookworm 容器内用固定 SHA256 的官方 nodejs.org tarball；Bun/Node 是外部构建和运行依赖，不内嵌安装包。
+- Node 24.23.0 为固定版本：Mac 用固定 commit 的官方 `setup-node` action，Linux 在 Bookworm 容器内用固定 SHA256 的官方 nodejs.org tarball；Bun/Node 是外部构建和运行依赖，不内嵌安装包。
 - Rust `nightly-2026-09-30` 取自官方 `static.rust-lang.org`。先验证日期锁定的发行 manifest SHA256，再由 runner 自带 rustup 安装 minimal profile；assert compiler commit `5c543b0b8c73c7b72bc8284ced4fb22ead15734d`，官方 receipt 记录该平台 cargo/rustc 实际摘要。rustup 和系统 SDK/编译器为外部工具，不声称完整工具链可复现。
 - upstream 固定 `0a014ebd4918615baff589ed17486e557e7c6a23`，官方 `export-native.ts` 使用当前 Cargo.toml/原 Cargo.lock、两已有 patches、当前 helper、recipe 和许可证。首次 registry 缓存为空，导出如实在线 `cargo vendor --locked`，没有宣称首次导出 offline，也不更换锁版本。
 - kit 内 `rebuild-native.ts --verify-only` → `--out <fresh> --test`。recipe 使用隔离 Cargo home、验证后的 stage、内部 jobs2、实际 `build/test --release --frozen`。

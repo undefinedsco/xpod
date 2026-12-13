@@ -55,9 +55,9 @@ test('a tag/root version mismatch fails before changing either manifest', () => 
   });
 });
 
-test('the manifest transform follows clean API production and precedes packaging', () => {
+test('the manifest transform follows the pinned API check and the restore, and precedes packaging', () => {
   const at = steps.indexOf(versionStep);
-  const api = steps.findIndex(step => step.name === 'Produce the API capability from clean source');
+  const api = steps.findIndex(step => step.name === 'Require the pinned API version on npm');
   const restore = steps.findIndex(step => step.name === 'Restore the normal full-frozen root dependency tree');
   const build = steps.findIndex(step => step.name === 'Build DMG and ZIP');
   assert.ok(api >= 0 && restore > api && at > restore && build > at);

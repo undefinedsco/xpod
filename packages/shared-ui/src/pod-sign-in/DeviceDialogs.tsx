@@ -144,7 +144,7 @@ export function AddDeviceDialog({
         {step === 2 ? (
           <div className="flex flex-col gap-4">
             {device ? <DeviceOnlineCard device={device} copy={copy} /> : null}
-            {network.checks.wan === 'failed' ? (
+            {network.checks.wan === 'failed' || (network.checks.wan === 'checking' && network.checks.local === 'ok' && network.checks.lan === 'ok') ? (
               <NetworkPanel {...network} locale={locale} copy={overrides} onSkip={onNetworkDone} />
             ) : (
               <>

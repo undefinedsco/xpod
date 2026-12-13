@@ -2,13 +2,17 @@
 #define XPOD_NUMERIC_LITERAL_COMPARE_HPP
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cerrno>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace xpod::qlever::numeric_literal {
@@ -417,6 +421,131 @@ inline ParsedNumericLiteral parseNumericLiteral(
 }
 
 }  // namespace detail
+
+inline bool isValid(std::string_view value, std::string_view datatype) {
+  const auto kind = detail::xsdNumericKind(datatype);
+  return detail::parseNumericLiteral(value, datatype, kind).category !=
+         detail::NumericCategory::kInvalid;
+}
+
+template <typename T>
+inline std::optional<T> castFloatingLexical(std::string_view value) {
+  static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>);
+  if (value == "INF") {
+    return std::numeric_limits<T>::infinity();
+  }
+  if (value == "-INF") {
+    return -std::numeric_limits<T>::infinity();
+  }
+  if (value == "NaN") {
+    return std::numeric_limits<T>::quiet_NaN();
+  }
+  if (!detail::isFloatLexical(value)) {
+    return std::nullopt;
+  }
+
+  // Parse directly at the target precision, including IEEE range boundaries.
+  const std::string storage(value);
+  char* end = nullptr;
+  T parsed;
+  if constexpr (std::is_same_v<T, float>) {
+    parsed = std::strtof(storage.c_str(), &end);
+  } else {
+    parsed = std::strtod(storage.c_str(), &end);
+  }
+  if (end != storage.c_str() + storage.size()) {
+    return std::nullopt;
+  }
+  return parsed;
+}
+
+template <typename T>
+inline std::string formatFloatingLexical(T number) {
+  if (std::isnan(number)) {
+    return "NaN";
+  }
+  if (std::isinf(number)) {
+    return std::signbit(number) ? "-INF" : "INF";
+  }
+  // Shortest round-tripping spelling for the actual precision of the result.
+  std::array<char, 64> buffer{};
+  const auto [end, error] =
+      std::to_chars(buffer.data(), buffer.data() + buffer.size(), number);
+  return error == std::errc{} ? std::string(buffer.data(), end) : std::string{};
+}
+
+template <typename T>
+inline std::string castFloatingToString(T number) {
+  if (!std::isfinite(number) || number == 0) {
+    return formatFloatingLexical(number);
+  }
+  const double magnitude = std::abs(static_cast<double>(number));
+  const bool fixed = magnitude >= 1e-6 && magnitude < 1e6;
+  std::array<char, 64> buffer{};
+  const auto [end, error] = std::to_chars(
+      buffer.data(), buffer.data() + buffer.size(), number,
+      fixed ? std::chars_format::fixed : std::chars_format::scientific);
+  if (error != std::errc{}) {
+    return {};
+  }
+
+  std::string lexical(buffer.data(), end);
+  if (fixed) {
+    return lexical;
+  }
+  const auto separator = lexical.find('e');
+  if (separator == std::string::npos) {
+    return {};
+  }
+  const char* exponentStart = lexical.data() + separator + 1;
+  if (*exponentStart == '+') {
+    ++exponentStart;
+  }
+  int exponent = 0;
+  const auto [exponentEnd, exponentError] = std::from_chars(
+      exponentStart, lexical.data() + lexical.size(), exponent);
+  if (exponentError != std::errc{} ||
+      exponentEnd != lexical.data() + lexical.size()) {
+    return {};
+  }
+  lexical.resize(separator);
+  if (lexical.find('.') == std::string::npos) {
+    lexical += ".0";
+  }
+  return lexical + 'E' + std::to_string(exponent);
+}
+
+inline std::optional<std::string> castNumericToString(
+    std::string_view lexical, std::string_view datatype) {
+  const auto local = detail::xsdDatatypeLocalName(datatype);
+  if (local == "float") {
+    if (const auto value = castFloatingLexical<float>(lexical)) {
+      return castFloatingToString(*value);
+    }
+    return std::nullopt;
+  }
+  if (local == "double") {
+    if (const auto value = castFloatingLexical<double>(lexical)) {
+      return castFloatingToString(*value);
+    }
+    return std::nullopt;
+  }
+
+  detail::NormalizedDecimal normalized;
+  const auto kind = detail::xsdNumericKind(datatype);
+  const bool valid = kind == detail::XsdNumericKind::kDecimal
+      ? detail::normalizeDecimalLiteral(lexical, normalized)
+      : kind == detail::XsdNumericKind::kInteger &&
+            detail::normalizeIntegerLiteral(lexical, datatype, normalized);
+  if (!valid) {
+    return std::nullopt;
+  }
+  std::string result = (normalized.negative ? "-" : "") + normalized.whole;
+  if (!normalized.fractional.empty()) {
+    result += '.' + normalized.fractional;
+  }
+  return result;
+}
 
 inline bool isNaN(std::string_view value, std::string_view datatype) {
   const detail::XsdNumericKind kind = detail::xsdNumericKind(datatype);

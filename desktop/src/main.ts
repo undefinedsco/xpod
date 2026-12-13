@@ -266,10 +266,18 @@ function createWindow(): BrowserWindow {
   applyDesktopThemeToWindow(window, nativeTheme)
 
   window.setMenuBarVisibility(process.platform !== 'darwin')
+  let successfulMainDocument = false
   window.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
-    if (isMainFrame && !isInPlace) { committedDocumentUrls.delete(window.webContents); navigationReadyContents.delete(window.webContents); approvalDelivery.reload(window.webContents) }
+    if (!isMainFrame || isInPlace) return
+    successfulMainDocument = false
+    committedDocumentUrls.delete(window.webContents)
+    navigationReadyContents.delete(window.webContents)
+    approvalDelivery.reload(window.webContents)
   })
-  window.webContents.on('did-navigate', (_event, url) => { committedDocumentUrls.set(window.webContents, url) })
+  window.webContents.on('did-navigate', (_event, url, httpResponseCode) => {
+    committedDocumentUrls.set(window.webContents, url)
+    successfulMainDocument = recovery.handleDidNavigate(httpResponseCode)
+  })
   window.webContents.setWindowOpenHandler(({ url }) => {
     desktopConsole.info(`[desktop] window-open ${safeNavigationTarget(url)}`)
     if (isTrustedOidcNavigation(url, desktopOidcIssuer)) {
@@ -315,15 +323,13 @@ function createWindow(): BrowserWindow {
   window.webContents.on('page-title-updated', (event, title) => {
     if (windowMode.handlePageTitleUpdate(title)) event.preventDefault()
   })
-  window.webContents.once('did-finish-load', () => {
-    if (smokeMode) {
+  if (smokeMode) {
+    window.webContents.on('did-finish-load', () => {
+      if (!successfulMainDocument) return
       desktopConsole.log(`[xpod-desktop] smoke ok: ${window.webContents.getURL()}`)
       app.exit(0)
-    }
-  })
-  window.webContents.on('did-finish-load', () => {
-    recovery.handleDidFinishLoad()
-  })
+    })
+  }
   window.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
     if (recovery.handleDidFailLoad({ errorCode, isMainFrame })) {
       void recoverWindowAfterFailedLoad(window).catch((error: unknown) => {

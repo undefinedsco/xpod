@@ -18,7 +18,7 @@ export async function verifyPackagedSourceCheckout(input: { cwd: string; sourceS
   const changed = (await git('diff', '--name-only', '-z', input.sourceSha)).split('\0').filter(Boolean);
   const untracked = (await git('ls-files', '--others', '--exclude-standard', '-z')).split('\0').filter(Boolean);
   for (const file of new Set([...changed, ...untracked])) {
-    if (['dist/', 'static/app/', 'static/dashboard/', 'static/settings/', 'components/', 'desktop/dist/', 'desktop/release/']
+    if (['dist/', 'static/app/', 'static/settings/', 'components/', 'desktop/dist/', 'desktop/release/']
       .some(directory => file.startsWith(directory))) continue;
     if (['desktop/runtime-pack.json', 'desktop/runtime-pack-budget.json'].includes(file)) continue;
     if (file !== 'package.json' && file !== 'desktop/package.json') throw new Error('Uncommitted source prevents exact-source desktop acceptance');

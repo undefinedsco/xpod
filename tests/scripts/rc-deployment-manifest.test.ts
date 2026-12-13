@@ -212,6 +212,6 @@ describe('fresh native pull template', () => {
 
   it('uses the explicit cloud native override while retaining gateway launch arguments', () => {
     const deployment = findOne(renderObjects(readFileSync(path.join(rcOverlayPath, 'deployment.yaml'), 'utf8')), 'Deployment', 'xpod-rc');
-    expect(deployment.spec?.template.spec.containers[0].args).toEqual(['node', 'dist/main.js', '-c', 'config/cloud.qlever.json', '-p', '3000']);
+    expect(deployment.spec?.template.spec.containers[0].args).toEqual(['node', 'dist/main.js', '-c', 'config/cloud.json', '-p', '3000']);
   });
 });

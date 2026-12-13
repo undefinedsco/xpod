@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { PodRdfAccessScopeResolver } from '../../src/api/runs/PodRdfAccessScopeResolver';
+import { createOwnerPodBaseUrlResolver } from '../../src/api/ai-gateway/pod/PodBaseUrlResolver';
 import { createApiRunContextRetriever } from '../../src/api/container/rdf';
 import type { RunContextRetrievalInput } from '../../src/api/runs/RunExecutionBackend';
 import type { StoreContext } from '../../src/api/chatkit/store';
@@ -21,6 +22,36 @@ function setup(entries: RdfTextSourceMetadata[], statuses: Record<string, number
 }
 
 describe('Run context authorization via the Pod interface', () => {
+  it('reads the authenticated Cloud Pod even if the same owner has a Local Pod registered first', async () => {
+    const local = { podId: 'local', accountId: 'alice', baseUrl: pod };
+    const cloud = { podId: 'cloud', accountId: 'alice', baseUrl: 'https://cloud.test/alice/' };
+    const app = setup([]);
+    const resolver = new PodRdfAccessScopeResolver({
+      ...app.options,
+      podBaseUrlResolver: createOwnerPodBaseUrlResolver({
+        findByWebId: async () => local,
+        findAllByWebId: async () => [local, cloud],
+      }),
+    });
+    const auth = {
+      type: 'solid' as const, webId: owner, viaGatewayApiKey: true,
+      requestedPodUrl: cloud.baseUrl, authorizedPodUrl: cloud.baseUrl,
+    };
+    const context = { ...input.context, auth };
+    const cloudWorkspace = `${cloud.baseUrl}work/`;
+    await expect(resolver.resolve({
+      ...input, context, config: { ...input.config, workspace: cloudWorkspace },
+    })).resolves.toMatchObject({ basePath: cloudWorkspace, principal: owner });
+    await expect(resolver.resolve({ ...input, context })).rejects.toThrow('authenticated Pod');
+    await expect(resolver.resolve({
+      ...input, context: { ...context, auth: { ...auth, authorizedPodUrl: undefined } },
+    })).rejects.toThrow('service_access_missing');
+    expect(app.getPodFetch).toHaveBeenCalledTimes(1);
+    expect(app.getPodFetch).toHaveBeenCalledWith(owner, { auth, podBaseUrl: cloud.baseUrl });
+    expect(app.fetch).toHaveBeenCalledTimes(1);
+    expect(app.fetch).toHaveBeenCalledWith(cloudWorkspace, { method: 'HEAD', redirect: 'manual' });
+  });
+
   it('includes only indexed, workspace-bound sources whose authenticated HEAD passes', async () => {
     const good = `${workspace}report.txt`; const denied = `${workspace}private.txt`; const redirect = `${workspace}redirect.txt`;
     const app = setup([source(good), source(denied), source(redirect), source(good),

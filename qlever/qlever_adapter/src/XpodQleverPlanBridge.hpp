@@ -1284,17 +1284,31 @@ inline bool appendTripleTermBindings(
   return true;
 }
 
-inline std::optional<std::vector<std::string>> selectedVariablesFromParsedQuery(
+inline std::vector<std::string> publicSelectedVariables(
     const ParsedQuery& parsed) {
-  const auto& select = parsed.selectClause();
-  if (select.isAsterisk()) {
-    return std::nullopt;
-  }
   std::vector<std::string> variables;
+  const auto& select = parsed.selectClause();
   for (const Variable& variable : select.getSelectedVariables()) {
     variables.push_back(bridgeVariableName(variable));
   }
+  if (select.isAsterisk() && parsed.postQueryValuesClause_.has_value()) {
+    for (const Variable& variable :
+         parsed.postQueryValuesClause_->_inlineValues._variables) {
+      auto name = bridgeVariableName(variable);
+      if (!containsOutputVariable(variables, name)) {
+        variables.push_back(std::move(name));
+      }
+    }
+  }
   return variables;
+}
+
+inline std::optional<std::vector<std::string>> selectedVariablesFromParsedQuery(
+    const ParsedQuery& parsed) {
+  if (parsed.selectClause().isAsterisk()) {
+    return std::nullopt;
+  }
+  return publicSelectedVariables(parsed);
 }
 
 inline bool applySelectedProjection(
@@ -2411,13 +2425,7 @@ inline bool applyTermMetadataFilterDescriptor(
       filter.negated = negated ? 1 : 0;
       const size_t filter_index = plan.scan.filters.size();
       plan.scan.filters.push_back(filter);
-      std::string physical_value = expected->value;
-      if (modifier_kind == BridgeResultModifierKind::DatatypeEqual &&
-          physical_value ==
-              "http://www.w3.org/2001/XMLSchema#integer") {
-        physical_value = "http://www.w3.org/2001/XMLSchema#int";
-      }
-      setScanFilterValue(plan.scan, filter_index, std::move(physical_value));
+      setScanFilterValue(plan.scan, filter_index, expected->value);
     }
 
     BridgeResultModifier modifier;

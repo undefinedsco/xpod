@@ -51,3 +51,68 @@ subjects in the document, and conditionally replace exactly that version.
 Unlike an approval decision, a Run update may retry a conflict only after a
 fresh document read and recomputing the transition against its latest state.
 Run schema and serialization remain owned by models and drizzle-solid.
+
+## Local Run status projection needs versioned confirmation
+
+The execution device retries a projected Run state after a lost Pod response.
+Reproduce by queuing `running` and then `completed`, letting the Pod persist
+`completed`, and releasing a previously delayed `running` write. A second
+process must confirm the stored projection version without restoring the older
+state. Comparing local timestamps cannot establish which version the Pod
+persisted.
+
+The ORM still has the conditional-write gap above. Its exact document read
+also hands an inline object such as Run metadata to another query for
+hydration. In an isolated fixture, `findById` over a captured Turtle
+representation with an inline metadata child did not return that object.
+An adapter must compare the projection marker from the representation bound to
+the write's ETag. Reading the marker independently through the regular
+`findById` path would leave a race between hydration and the conditional write.
+
+Reuse the existing conditional Run document boundary for the projection.
+Preserve the cancellation invariant and separate confirmed versions from
+pending local writes. Verify the adapter against concurrent writers and a
+lost write response on both the local and Cloud Pod paths.
+
+The local-execution adapter now patches the version marker inside the existing
+Run metadata object. It derives the inline child/property from the ORM's
+serializer, keeps unrelated triples as-is, and commits the marker and
+lifecycle fields under the same strong ETag. The SQLite cursor stays put on a
+lost response and can advance on read-back from that same Run. The adapter
+requires the trusted Pod context, and an existing marker pins the device and
+attempt for subsequent writes. Initialization now uses the durable dispatch
+receipt. It creates the Run without the body under a conditional document
+write, or attaches a matching queued Run with no active lease. The authenticated
+device transport and runtime still need to invoke this operation.
+
+## Task device adoption needs the same document version for both fields
+
+The installed drizzle-solid 0.3.26 and Models preview still have no exact
+predicate write with a caller-bound strong ETag. In a native Local Pod test,
+two device contenders read the same Task document version. The existing
+conditional document adapter returned HTTP 205 and 412, preserved an unrelated
+Task and unknown inline RDF, and left the schedule unchanged.
+
+Device adoption also has to replace the Task authorization binding. Separate
+marker and grant writes can expose a device paired with the wrong grant.
+The adapter can patch both known inline properties under one ETag. Run the
+same concurrency fixture with both properties and a previously empty inline
+object before using this in the Task store. The scheduler also needs a
+committed occurrence claim before it uses a pre-adoption Task snapshot.
+
+## Legacy ChatKit request reservation
+
+A restarted Gateway previously accepted a repeated explicit request ID on an
+existing Pod Thread, stored a second user message and invoked the model again.
+The legacy ChatKit adapter now reserves the request against the canonical
+Thread document's strong ETag before it writes a message. The reservation
+stores a digest of the request input and is separate from the public Thread
+response. An exact duplicate directs the caller to the existing history.
+A different input under the same ID is refused. A lost reservation response
+or an interrupted turn does not grant a second execution.
+
+Thread edits preserve the reservation from the same document snapshot. Exact
+HTTP writes bypass drizzle-solid's normal query-cache invalidation. Without
+explicit invalidation after a title edit, the next ORM deletion can build its
+DELETE from the pre-edit document and leave the new title triple behind.
+Use the ORM executor's existing invalidation API after a conditional write.

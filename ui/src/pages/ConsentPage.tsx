@@ -8,6 +8,7 @@ import {
   IdpNoWebIdView,
   resolvePodSignInCopy,
   webIdShortName,
+  type ConsentViewProps,
 } from '@undefineds.co/shared-ui';
 import type { StorageBinding, WebIdLoginTransaction } from '@undefineds.co/solid-sdk';
 import { XpodAccountPageSurface } from '../auth/XpodAuthSurface';
@@ -54,6 +55,31 @@ interface ConsentClientInfo {
   client_id?: string;
   client_name?: string;
   client_uri?: string;
+  scope?: string;
+}
+
+const KNOWN_CONSENT_SCOPE_LABELS: Record<string, string> = {
+  openid: '验证你的身份',
+  webid: '读取你的 WebID 身份信息',
+  offline_access: '在后台保持登录状态',
+  profile: '查看你的个人资料',
+  email: '查看你的邮箱地址',
+};
+
+function resolveConsentScopes(client: ConsentClientInfo | null): ConsentViewProps['scopes'] {
+  const raw = typeof client?.scope === 'string' ? client.scope.trim() : '';
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const scopes: ConsentViewProps['scopes'] = [];
+  for (const token of raw.split(/\s+/u)) {
+    if (!token || seen.has(token)) continue;
+    seen.add(token);
+    scopes.push({
+      id: token,
+      label: KNOWN_CONSENT_SCOPE_LABELS[token] ?? token,
+    });
+  }
+  return scopes;
 }
 
 interface ConsentResponse {
@@ -720,6 +746,7 @@ export function ConsentPage() {
   const noPodVisible = contentAvailable && showNoPodStorage;
   const consentVisible = contentAvailable && !showNoPodStorage && !showFailure && !showStorageBootstrap;
   const clientName = clientInfo?.client_name || consentClientHost(clientInfo) || xpodConsentCopy.applicationFallback;
+  const consentScopes = useMemo(() => resolveConsentScopes(clientInfo), [clientInfo]);
   const wording = resolvePodSignInCopy('zh-CN');
   const serviceHost = window.location.host;
   const consentWebIds = displayOptions.map((option) => {
@@ -830,7 +857,7 @@ export function ConsentPage() {
               }}
               webIds={consentWebIds}
               selectedWebId={selectedOptionId}
-              scopes={[]}
+              scopes={consentScopes}
               rememberChoice={rememberClient}
               allowRememberChoice
               pending={isAuthorizing ? 'approve' : isCancelling ? 'deny' : undefined}

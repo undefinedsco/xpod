@@ -36,6 +36,9 @@ export interface ProviderModelDiscoverySource {
   source: string;
   status: 'available' | 'unavailable' | 'error';
   error?: string;
+  custody?: 'execution-host';
+  offeringId?: string;
+  evidence?: Pick<DiscoveredProviderModel, 'modelType' | 'capabilities'>;
 }
 
 export interface ModelsCredentialRecord extends ConnectCredentialRecord {
@@ -86,78 +89,13 @@ export class ProviderModelsResponseError extends Error {
 
 export interface OpenAiCompatibleModelsAdapterOptions {
   provider?: string;
-  protocol?: 'openai-models';
+  protocol?: 'openai-models' | 'chatgpt-plan-models';
   registry?: ProviderRegistry;
   defaultBaseUrl?: string;
   safeBaseUrls?: string[];
   product?: ProviderProductDescriptor;
   fetchImpl?: typeof fetch;
   transport?: ProviderHttpTransport;
-}
-
-export interface CodexSubscriptionModelsAdapterOptions {
-  transport?: ProviderHttpTransport;
-  clientVersion?: string;
-}
-
-// Codex protocol compatibility baseline, independent of Xpod and ACP wrapper versions.
-// Verified release: https://github.com/openai/codex/releases/tag/rust-v0.160.0
-const CODEX_MODELS_CLIENT_VERSION = '0.160.0';
-
-/** Discovers the models currently enabled for a ChatGPT Codex subscription. */
-export class CodexSubscriptionModelsAdapter implements ProviderModelsAdapter {
-  public readonly protocol = 'codex-models';
-  private readonly transport: ProviderHttpTransport;
-  private readonly clientVersion: string;
-
-  public constructor(options: CodexSubscriptionModelsAdapterOptions = {}) {
-    this.transport = options.transport ?? new ProviderHttpTransport();
-    this.clientVersion = options.clientVersion ?? CODEX_MODELS_CLIENT_VERSION;
-  }
-
-  public async fetch(input: ProviderModelsFetchInput): Promise<DiscoveredProviderModel[]> {
-    const accessToken = stringSecret(input.secret, 'accessToken', 'access_token');
-    const accountId = stringSecret(input.secret, 'accountId', 'account_id');
-    if (!accessToken) throw new Error('models_secret_missing');
-    const headers = new Headers({
-      authorization: `Bearer ${accessToken}`,
-      originator: 'xpod',
-    });
-    if (accountId) headers.set('ChatGPT-Account-Id', accountId);
-    try {
-      const body = await this.transport.getJson({
-        url: `https://chatgpt.com/backend-api/codex/models?client_version=${encodeURIComponent(this.clientVersion)}`,
-        headers,
-        proxy: input.credential.proxyUrl,
-        signal: input.signal,
-      });
-      const models: unknown[] = Array.isArray(body?.models) ? body.models : [];
-      return models
-        .filter((model: unknown): model is Record<string, unknown> => Boolean(model) && typeof model === 'object')
-        .filter((model) => model.visibility === 'list')
-        .map((model) => ({
-          id: String(model.slug ?? model.id ?? '').trim(),
-          ...(typeof model.display_name === 'string' && model.display_name.trim()
-            ? { displayName: model.display_name.trim() }
-            : {}),
-        }))
-        .filter((model) => Boolean(model.id));
-    } catch (error) {
-      const status = typeof (error as { status?: unknown })?.status === 'number'
-        ? (error as { status: number }).status
-        : undefined;
-      if (status !== undefined) throw new ProviderModelsFetchError(status);
-      throw error;
-    }
-  }
-}
-
-function stringSecret(secret: ProviderSecret, ...keys: string[]): string | undefined {
-  for (const key of keys) {
-    const value = secret[key];
-    if (typeof value === 'string' && value.trim()) return value.trim();
-  }
-  return undefined;
 }
 
 export class OpenAiCompatibleModelsAdapter implements ProviderModelsAdapter {
@@ -180,34 +118,45 @@ export class OpenAiCompatibleModelsAdapter implements ProviderModelsAdapter {
   }
 
   public async fetch(input: ProviderModelsFetchInput): Promise<DiscoveredProviderModel[]> {
+    if (this.protocol === 'chatgpt-plan-models') {
+      return this.fetchPlanModels(stringValue(input.secret.accessToken), input.signal);
+    }
     const bearerToken = bearerTokenFromSecret(input.secret);
     const product = this.registry?.getProduct(input.credential.provider) ?? this.product;
     const provider = this.registry?.getProvider(input.credential.provider);
     const offering = resolveCredentialOffering(input.credential, product);
-    if (!bearerToken
-      && input.credential.authMode !== 'local'
+    if (!bearerToken && input.credential.authMode !== 'local'
       && input.credential.provider.trim().toLowerCase() !== 'ollama'
       && !offering?.authModes.includes('local')) {
       throw new Error('models_secret_missing');
     }
     const target = resolveOfferingDiscoveryTarget(
-      input.credential,
-      product,
-      this.defaultBaseUrl ?? provider?.defaultBaseUrl ?? '',
+      input.credential, product, this.defaultBaseUrl ?? provider?.defaultBaseUrl ?? '',
       this.registry
         ? [ ...(provider?.safeBaseUrls ?? []), ...(product?.offerings.flatMap((offering) => offering.endpoints.map((endpoint) => endpoint.baseUrl)) ?? []) ]
         : this.safeBaseUrls,
       isCustomProvider(input.credential.provider),
     );
+    return this.fetchModels({
+      url: `${target.baseUrl}${target.path}`, apiKey: bearerToken, proxy: input.credential.proxyUrl,
+      signal: input.signal, allowPrivateNetwork: allowsLocalProviderNetwork(input.credential, offering),
+    }, normalizeDiscoveredModels);
+  }
+
+  /** Used only with the access token opened for the exact host-local registration. */
+  public fetchPlanModels(accessToken: string | undefined, signal?: AbortSignal): Promise<DiscoveredProviderModel[]> {
+    if (!accessToken) throw new Error('models_secret_missing');
+    return this.fetchModels({
+      url: 'https://api.openai.com/v1/models', apiKey: accessToken, signal, allowPrivateNetwork: false,
+    }, normalizePlanModels);
+  }
+
+  private async fetchModels(
+    request: Parameters<ProviderHttpTransport['getJson']>[0],
+    normalize: (body: unknown) => DiscoveredProviderModel[],
+  ): Promise<DiscoveredProviderModel[]> {
     try {
-      const body = await this.transport.getJson({
-        url: `${target.baseUrl}${target.path}`,
-        headers: bearerToken ? { authorization: `Bearer ${bearerToken}` } : undefined,
-        proxy: input.credential.proxyUrl,
-        signal: input.signal,
-        allowPrivateNetwork: allowsLocalProviderNetwork(input.credential, offering),
-      });
-      return normalizeDiscoveredModels(body);
+      return normalize(await this.transport.getJson(request));
     } catch (error) {
       const status = typeof (error as { status?: unknown })?.status === 'number'
         ? (error as { status: number }).status
@@ -224,12 +173,28 @@ export class OpenAiCompatibleModelsAdapter implements ProviderModelsAdapter {
         throw new ProviderModelsFetchError(
           status,
           headers?.get('Retry-After') ?? headers?.get('retry-after'),
-          safeProviderMessage(body, bearerToken ?? ''),
+          safeProviderMessage(body, request.apiKey ?? ''),
         );
       }
       throw error;
     }
   }
+}
+
+function normalizePlanModels(payload: unknown): DiscoveredProviderModel[] {
+  const rows = payload && typeof payload === 'object' ? (payload as Record<string, unknown>).models : undefined;
+  if (!Array.isArray(rows)) {
+    throw new ProviderModelsResponseError(providerResponseErrorMessage(payload) ?? 'Invalid plan model catalog');
+  }
+  const visible = rows.flatMap((value: unknown) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+    const row = value as Record<string, unknown>;
+    const slug = stringValue(row.slug);
+    return row.visibility === 'list' && slug
+      ? [{ id: slug, display_name: stringValue(row.display_name) }]
+      : [];
+  });
+  return normalizeDiscoveredModels({ data: visible });
 }
 
 function bearerTokenFromSecret(secret: ProviderSecret): string | undefined {
@@ -263,7 +228,7 @@ function resolveOfferingDiscoveryTarget(
     ? [endpoint.baseUrl, ...safeBaseUrls.filter((baseUrl) => !siblingBaseUrls.has(baseUrl))]
     : safeBaseUrls;
   return {
-    baseUrl: resolveSafeModelsBaseUrl(
+    baseUrl: offering?.modelDiscovery.baseUrl ?? resolveSafeModelsBaseUrl(
       credential.baseUrl,
       endpoint?.baseUrl ?? defaultBaseUrl,
       allowedBaseUrls,

@@ -67,4 +67,6 @@ test('external post-sign evidence keeps official and final hashes distinct witho
     expect(readFileSync(bun, 'utf8')).toBe('post-sign fixture bytes; not executable');
 
   } finally { rmSync(root, { recursive: true, force: true }); }
-});
+  // The macOS RC runner took 5075 ms here (RC 47682438572), over Bun's 5 s
+  // default, without a failed assertion; locally it finishes at once.
+}, 30_000);

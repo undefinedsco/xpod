@@ -36,6 +36,13 @@ export interface XpodAdvertisedAccessRoute {
 export interface XpodProvisionRouteStatus {
   managed?: boolean;
   oidcIssuer?: string;
+  /**
+   * The Cloud API origin this node is paired with, as reported by its own
+   * runtime (`/provision/status.cloudUrl`). It is data reported by the host,
+   * not a trusted authority by itself: the consumer still has to prove it is
+   * the origin implied by the verified issuer (`hosted-platform-models.ts`).
+   */
+  cloudUrl?: string;
   /** The node's canonical public URL, as reported by its own runtime. */
   storageRoot?: string;
   routes?: XpodAdvertisedAccessRoute[];
@@ -207,19 +214,33 @@ export async function fetchCurrentProvisionRouteStatus(
     url: new URL('/provision/status', window.location.origin).href,
     signal: options.signal,
     read: async (response) => {
+      // A host that has no provisioning endpoint at all is a host that declares
+      // no Cloud pairing; that is an answer, not a failure. Everything else
+      // (transport error, 5xx, non-JSON) is genuinely unknown and must stay so.
+      if (response.status === 404) {
+        await response.arrayBuffer().catch(() => undefined);
+        return { managed: false };
+      }
       if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) {
         await response.arrayBuffer().catch(() => undefined);
         return undefined;
       }
       const body = await response.json().catch(() => undefined) as {
         managed?: unknown;
+        oidcIssuer?: unknown;
+        cloudUrl?: unknown;
         publicUrl?: unknown;
         routes?: unknown;
       } | undefined;
+      if (!body || typeof body !== 'object') return undefined;
       return {
-        managed: body?.managed === true,
-        storageRoot: typeof body?.publicUrl === 'string' ? body.publicUrl : undefined,
-        routes: normalizeAdvertisedAccessRoutes(body?.routes),
+        // Only the node's own explicit boolean is an answer. A body without it
+        // says nothing about whether this deployment is Cloud-paired.
+        ...(typeof body.managed === 'boolean' ? { managed: body.managed } : {}),
+        ...(typeof body.oidcIssuer === 'string' ? { oidcIssuer: body.oidcIssuer } : {}),
+        ...(typeof body.cloudUrl === 'string' ? { cloudUrl: body.cloudUrl } : {}),
+        storageRoot: typeof body.publicUrl === 'string' ? body.publicUrl : undefined,
+        routes: normalizeAdvertisedAccessRoutes(body.routes),
       };
     },
   });

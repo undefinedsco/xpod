@@ -24,6 +24,12 @@ describe('API preinstall selection only',()=>{
   const f=fixture(),input=f.input(),selection=deriveApiInstallSelection(input),graph=deriveApiProducerGraph({...input,workspaceMode:'api-ui-root-minimal-v2'});
   expect(selection.install).toEqual(graph.isolatedInstall.argv);expect(graph.installSelection).toEqual(selection);expect(selection.install).toContain('--filter=lib');expect(selection.install).toContain('--filter=!root');expect(selection.install).toContain('--filter=!desktop');expect(selection.executable).toBe(false);expect(selection.semverAndBuildGraphVerified).toBe(false);expect(selection.requiresPostInstallGraphComparison).toBe(true);
  });
+ it('reads dependency metadata from tarball and git lock rows, not only registry rows',()=>{
+  const f=fixture();f.manifests['packages/xpod-api/package.json'].dependencies={...f.manifests['packages/xpod-api/package.json'].dependencies,stub:'./vendor/stub.tgz',git:'github:o/git#abc'};f.lock.workspaces['packages/xpod-api'].dependencies=f.manifests['packages/xpod-api/package.json'].dependencies;
+  f.lock.packages.stub=['stub@./vendor/stub.tgz',{dependencies:{lib:'workspace:*'}},'sha512-'+'A'.repeat(86)+'=='];f.lock.packages.git=['git@github:o/git#abc',{},'o-git-abc','sha512-'+'B'.repeat(86)+'=='];
+  f.manifests['ui/package.json'].dependencies={};f.lock.workspaces.ui.dependencies={};f.lock.packages.alias=['shim@1.0.0','',{}];
+  const input=f.input(),selection=deriveApiInstallSelection(input);expect(selection.install).toContain('--filter=lib');
+ });
  it('does not replace semver with a simplified preinstall range approval',()=>{
   const f=fixture();f.manifests['packages/xpod-api/package.json'].dependencies={shim:'^1.0.0'};f.lock.workspaces['packages/xpod-api'].dependencies={shim:'^1.0.0'};f.lock.packages.shim=['shim@2.0.0','',{}];const input=f.input();expect(deriveApiInstallSelection(input).semverAndBuildGraphVerified).toBe(false);expect(()=>deriveApiProducerGraph({...input,workspaceMode:'api-ui-root-minimal-v2'})).toThrow('lock range differs');
  });

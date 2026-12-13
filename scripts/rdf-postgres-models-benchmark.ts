@@ -3,6 +3,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { PGlite } from '@electric-sql/pglite';
+import { registerPgliteFactory } from '../src/storage/database/pglite';
 import {
   RDF_MODELS_BENCHMARK_POD,
   PostgresRdfEngine,
@@ -26,6 +28,8 @@ import {
   type RdfPgAccelerationProfile,
   type PostgresRdfTextSearchBackend,
 } from '../src/storage/rdf';
+
+registerPgliteFactory(dataDir => new PGlite(dataDir));
 
 interface BenchmarkGateConfigSource {
   kind: 'config' | 'report-config' | 'baseline-report';

@@ -27,6 +27,13 @@ export function subscribeXpodProductLogout(listener: () => void): () => void {
   return () => { logoutListeners.delete(listener); };
 }
 
+/** Escape hatch when a logout step stays unreachable so the user is never trapped on the overlay. */
+export function dismissXpodProductLogout(): void {
+  if (inFlight) return;
+  operation = undefined;
+  publish({ status: 'idle' });
+}
+
 function publish(state: XpodProductLogoutState): void {
   logoutState = state;
   logoutListeners.forEach((listener) => listener());

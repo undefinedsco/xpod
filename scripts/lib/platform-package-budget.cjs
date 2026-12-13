@@ -12,7 +12,10 @@ function verifyPlatformPackageBudget(pack, target, version) {
     || !Number.isSafeInteger(pack.size) || pack.size <= 0) {
     throw new Error('Invalid platform pack identity or measured size');
   }
-  const required = [target.binaryName, 'qlever/bin/xpod_qlever_local_runtime', 'SOURCE/SOURCE-MANIFEST.json', 'LICENSE'];
+  const required = [target.binaryName, 'SOURCE/SOURCE-MANIFEST.json', 'LICENSE'];
+  if (pack.files?.some(file => file.path === 'qlever' || file.path.startsWith('qlever/'))) {
+    throw new Error('Platform package contains a QLever payload');
+  }
   for (const name of required) {
     if (!pack.files?.some((file) => file.path === name && file.size > 0)) {
       throw new Error(`Required platform package file is missing: ${name}`);

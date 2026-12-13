@@ -2,7 +2,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DataFactory } from 'n3';
 import type { Quad, Term } from '@rdfjs/types';
-import { createSqliteRuntime, type SqliteDatabase } from '../SqliteRuntime';
+import { createSqliteRuntime, type SqliteDatabase } from '@undefineds.co/xpod-afs/sqlite/standalone';
 import { RdfTermDictionary, rdfTermValueHead } from './RdfTermDictionary';
 import { assertRdfFactsSchemaCompatible } from './RdfQuadIndex';
 import { openRdfSqliteDatabase } from './RdfSqliteConnection';
@@ -2299,10 +2299,9 @@ export class Rdf3xIndex {
         return `MIN(${termAlias}.numeric_value) AS ${alias}`;
       case 'max':
         return `MAX(${termAlias}.numeric_value) AS ${alias}`;
-      default: {
-        const exhaustive: never = aggregate.type;
-        throw new Error(`Unsupported RDF-3X BGP aggregate type: ${exhaustive}`);
-      }
+      case 'sample':
+      case 'group_concat':
+        throw new Error(`Unsupported aggregate in numeric execution path: ${aggregate.type}`);
     }
   }
 

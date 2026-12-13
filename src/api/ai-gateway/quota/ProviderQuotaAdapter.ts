@@ -14,6 +14,7 @@ import type { CredentialVault, ProviderSecret } from '../credentials/CredentialV
 import type { ProviderRegistry } from '../providers/ProviderRegistry';
 import { QuotaCapabilityRegistry, type QuotaHandlerCapability } from './QuotaCapabilityRegistry';
 import { ProviderHttpTransport } from '../../service/provider-http-transport';
+import { retryAfterDelayMs } from '../../../util/retry-after';
 
 export type QuotaSnapshotStatus = 'available' | 'unsupported' | 'error';
 
@@ -384,12 +385,28 @@ export class ProviderQuotaService {
   }
 
   private findAdapter(provider: string, credential: QuotaCredentialRecord): ProviderQuotaAdapter | undefined {
+    // A subscription the build is not admitted to use has no quota endpoint to
+    // ask: the generic unsupported handler keeps the stored row visible and names
+    // the offering as unsupported without sending its token anywhere.
+    if (!this.admissionAllows(provider, credential)) {
+      return this.adapters.get('metadata')?.find((adapter) => adapter.supports?.(credential) ?? true);
+    }
     if (this.providerRegistry && credential.offeringId) {
       const resolved = this.capabilityRegistry.resolve(this.providerRegistry, credential);
       if (resolved && (resolved.supports?.(credential) ?? true)) return resolved;
     }
     return this.adapters.get(provider)?.find((adapter) => adapter.supports?.(credential) ?? true)
       ?? this.adapters.get('metadata')?.find((adapter) => adapter.supports?.(credential) ?? true);
+  }
+
+  private admissionAllows(provider: string, credential: QuotaCredentialRecord): boolean {
+    const decision = this.providerRegistry?.admissionForCredential({
+      provider,
+      authMode: credential.authMode,
+      offeringId: credential.offeringId,
+      deployment: credential.deployment === 'cloud' ? 'cloud' : 'local',
+    })?.decision;
+    return !decision || decision.status === 'admitted';
   }
 
   private async resolveCredential(input: {
@@ -842,18 +859,8 @@ export function normalizeProvider(provider: string): string {
 }
 
 function retryAfterSeconds(value: string | null | undefined): number | undefined {
-  if (!value) {
-    return undefined;
-  }
-  const seconds = Number(value);
-  if (Number.isFinite(seconds)) {
-    return seconds;
-  }
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return undefined;
-  }
-  return Math.max(0, Math.ceil((date.getTime() - Date.now()) / 1000));
+  const delay = retryAfterDelayMs(value);
+  return delay === undefined ? undefined : Math.ceil(delay / 1000);
 }
 
 function quotaRefreshKey(input: {

@@ -3,11 +3,6 @@ name: RDF Installed Image Conformance
 on:
   workflow_dispatch:
     inputs:
-      qlever-local-runtime-image:
-        description: Immutable public xpod-qlever-local-runtime image
-        required: true
-        default: ghcr.io/undefinedsco/xpod-qlever-local-runtime@sha256:47e14c13b40bdf112648bc6b2f4f869fb973612b6b764f2758bb583f11f6f991
-        type: string
       pg17-public-image:
         description: Immutable public PG17 image used by public Cloud RDF/FTS/VEC conformance
         required: true
@@ -20,10 +15,6 @@ on:
         type: string
   workflow_call:
     inputs:
-      qlever-local-runtime-image:
-        required: false
-        default: ghcr.io/undefinedsco/xpod-qlever-local-runtime@sha256:47e14c13b40bdf112648bc6b2f4f869fb973612b6b764f2758bb583f11f6f991
-        type: string
       pg17-public-image:
         required: false
         default: docker.io/pgvector/pgvector@sha256:7ae6051efd0e60444282c27c7e141af07f322ce033300e727a49c3dd11075e38
@@ -52,13 +43,10 @@ jobs:
       - name: Validate immutable inputs
         shell: bash
         env:
-          QLEVER_LOCAL_RUNTIME_IMAGE: ${{ inputs.qlever-local-runtime-image }}
           PG17_PUBLIC_IMAGE: ${{ inputs.pg17-public-image }}
           TIMEOUT_MS: ${{ inputs.timeout-ms }}
         run: |
           set -euo pipefail
-          [[ "${QLEVER_LOCAL_RUNTIME_IMAGE}" =~ ^[A-Za-z0-9._:/-]+@sha256:[a-f0-9]{64}$ ]] \
-            || { echo 'qlever-local-runtime-image must be immutable repository@sha256' >&2; exit 64; }
           [[ "${PG17_PUBLIC_IMAGE}" =~ ^[A-Za-z0-9._:/-]+@sha256:[a-f0-9]{64}$ ]] \
             || { echo 'pg17-public-image must be immutable repository@sha256' >&2; exit 64; }
           [[ "${TIMEOUT_MS}" =~ ^[1-9][0-9]*$ ]] \
@@ -81,13 +69,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - name: Pull immutable public runtime inputs
+      - name: Pull immutable public PostgreSQL image
         env:
-          QLEVER_LOCAL_RUNTIME_IMAGE: ${{ inputs.qlever-local-runtime-image }}
           PG17_PUBLIC_IMAGE: ${{ inputs.pg17-public-image }}
         run: |
           set -euo pipefail
-          docker pull "${QLEVER_LOCAL_RUNTIME_IMAGE}"
           docker pull "${PG17_PUBLIC_IMAGE}"
           docker run -d --rm \
             --name xpod-installed-conformance-registry \
@@ -105,7 +91,6 @@ jobs:
           cache-from: type=gha,scope=xpod-server-rdf-installed-conformance
           cache-to: type=gha,mode=max,scope=xpod-server-rdf-installed-conformance
           build-args: |
-            XPOD_QLEVER_LOCAL_RUNTIME_IMAGE=${{ inputs.qlever-local-runtime-image }}
             XPOD_SOURCE_SHA=${{ github.sha }}
 
       - name: Resolve runner-local immutable Xpod image

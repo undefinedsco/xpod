@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 COMPONENTS = Path('/components')
-GATES = COMPONENTS / 'scripts/lib/independent-admission/normal-sdk-gates.json'
+GATES = COMPONENTS / 'qlever/normal-sdk-gates.json'
 OUTPUT = Path('/opt/qlever-sdk/build/.xpod-linked-verification.json')
 
 

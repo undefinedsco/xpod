@@ -97,6 +97,58 @@ export function resolvePodRootFromWebId(webId: string): string {
   return `${webIdUrl.origin}/`;
 }
 
+export function parsePimStorageFromProfile(turtle: string, webId: string): string | undefined {
+  const baseUrl = webId.split('#')[0] || webId;
+  const patterns = [
+    /<http:\/\/www\.w3\.org\/ns\/pim\/space#storage>\s*<([^>]+)>/iu,
+    /\b(?:pim|space):storage\s*<([^>]+)>/iu,
+  ];
+  for (const pattern of patterns) {
+    const match = turtle.match(pattern);
+    if (!match?.[1]) continue;
+    try {
+      const resolved = new URL(match[1].trim(), baseUrl);
+      if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
+        return normalizeBaseUrl(resolved.toString());
+      }
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Discovers the user's canonical Pod storage root by fetching their WebID profile
+ * and reading `pim:storage` (falling back to URL derivation from the WebID).
+ */
+export async function discoverPodRootFromWebId(
+  webId: string,
+  options: { accessToken?: string; fetchImpl?: typeof fetch } = {},
+): Promise<string> {
+  const fetchFn = options.fetchImpl ?? fetch;
+  try {
+    const headers: Record<string, string> = { Accept: 'text/turtle, application/n-triples;q=0.8' };
+    if (options.accessToken) {
+      headers.Authorization = `Bearer ${options.accessToken}`;
+    }
+    const response = await fetchFn(webId.split('#')[0] || webId, {
+      headers,
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (response.ok) {
+      const text = await response.text();
+      const storage = parsePimStorageFromProfile(text, webId);
+      if (storage) {
+        return storage;
+      }
+    }
+  } catch {
+    // Best-effort discovery; fall back to WebID origin heuristic.
+  }
+  return resolvePodRootFromWebId(webId);
+}
+
 export function getStoredAuthStatus(urlOverride?: string): AuthStatus {
   const credentials = loadCredentials();
   if (!credentials) {
@@ -105,7 +157,9 @@ export function getStoredAuthStatus(urlOverride?: string): AuthStatus {
   }
 
   const baseUrl = normalizeBaseUrl(urlOverride ?? credentials.url);
-  const podRoot = resolvePodRootFromWebId(credentials.webId);
+  const podRoot = credentials.podUrl
+    ? normalizeBaseUrl(credentials.podUrl)
+    : resolvePodRootFromWebId(credentials.webId);
   return {
     authenticated: true,
     authType: credentials.authType,
@@ -130,7 +184,7 @@ export async function requireAuthContext(options: {
     clientTokenState = undefined;
     throw new CliCommandError(
       'auth_required',
-      'No credentials found. Run `xpod auth login` first.',
+      'Not signed in. Run `xpod login` first.',
       2,
     );
   }
@@ -150,12 +204,14 @@ export async function requireAuthContext(options: {
   if (!accessToken) {
     throw new CliCommandError(
       'auth_failed',
-      'Failed to obtain an access token. Run `xpod auth login` again.',
+      'Session expired or invalid. Run `xpod login` to sign in again.',
       2,
     );
   }
 
-  const podRoot = resolvePodRootFromWebId(credentials.webId);
+  const podRoot = credentials.podUrl
+    ? normalizeBaseUrl(credentials.podUrl)
+    : resolvePodRootFromWebId(credentials.webId);
   return {
     baseUrl,
     webId: credentials.webId,

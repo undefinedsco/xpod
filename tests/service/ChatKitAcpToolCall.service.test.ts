@@ -52,6 +52,7 @@ describe('ChatKitService + ACP tool call', () => {
       store,
       aiProvider,
       enableAgentRuntime: true,
+      acpExecutors: [ 'codex' ],
       runExecutionBackend: new AcpRunExecutionBackend(),
       aiConnectionInvocationKeyIssuer: {
         issue: async () => ({
@@ -161,6 +162,7 @@ describe('ChatKitService + ACP tool call', () => {
       store,
       aiProvider,
       enableAgentRuntime: true,
+      acpExecutors: [ 'codex' ],
       runExecutionBackend: backend,
     });
 

@@ -18,6 +18,4 @@ assertions remain unchanged.
 CI runs this gate in the independent bun-runtime job, so a failing Vitest Unit
 step cannot suppress it. The runtime smoke also runs if the module gate fails,
 unless the job is cancelled. Existing timeouts and test assertions are unchanged.
-Local verification uses Node 22.21.1 and Bun 1.4.2; Node 24/25 loader execution
-remains a separate CI/runtime qualification, not implied by the Node package
-installation matrix. This gate does not run the full Vitest or integration suite.
+Local verification uses Node 24.23.0 and Bun 1.4.2, the single supported Node LTS. This gate does not run the full Vitest or integration suite.

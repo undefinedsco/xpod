@@ -18,6 +18,17 @@ export interface ProviderTargetResolution {
 export const DEFAULT_PROVIDER_HTTP_TIMEOUT_MS = 30_000;
 export const PROVIDER_ERROR_BODY_LIMIT_BYTES = 64 * 1024;
 
+/**
+ * How a raw provider request's lifetime is bounded.
+ *
+ * `transport` (default) applies the ordinary provider request deadline to the request and its
+ * whole body. `caller` means the caller's AbortSignal is the complete lifetime policy: the
+ * transport adds no independent total timer. Streaming inference uses `caller` because its
+ * liveness budget is renewed on real business progress instead of capping total duration; such a
+ * caller must always supply a signal that carries the bounded header and idle windows.
+ */
+export type ProviderRequestDeadline = 'transport' | 'caller';
+
 const LOCALHOST_NAMES = new Set(['localhost', 'localhost.localdomain']);
 
 export const defaultProviderAddressResolver: ProviderAddressResolver = async(hostname) => {

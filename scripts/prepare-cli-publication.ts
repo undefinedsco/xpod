@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createRequire, isBuiltin } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import canonicalHostSources from '../packages/xpod-cli/scripts/canonical-host-sources.json';
-import { assertPublicationDependencies, exactVersion } from './independent-release-plan';
+import { assertPublicationDependencies, exactVersion } from './lib/publication-manifest';
 const { inspectTarballBuffer, sha512Integrity } = createRequire(import.meta.url)('./workspace-package-payload.cjs');
 
 type Original = { path: string; sha256: string };

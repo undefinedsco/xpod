@@ -10,6 +10,7 @@ Xpod 遵循**等位替换原则**：用自定义组件替换 CSS 同层级的默
 |-------------|--------------|----------|
 | `BasicResponseWriter` | `HeadSafeResponseWriter` | HEAD 错误响应也不写正文，避免 Bun CSS 子进程向 Node Gateway 输出额外 HTTP 字节；保留原状态、metadata writer 和 GET 流式响应 |
 | `DataAccessorBasedStore` | `SparqlUpdateResourceStore` | 拦截 PATCH 操作，能处理的直接执行 SPARQL UPDATE，不能处理的抛出 `NotImplementedHttpError` 让 CSS 回落到 get-patch-set |
+| `SparqlUpdatePatcher` | `XpodSparqlUpdatePatcher` | 保留默认图 DELETE/INSERT DATA、BGP WHERE 与复合更新的 CSS 语义；N3 Store 直接匹配与修改，不调用 Comunica |
 | `BasicETagHandler` | `StorageETagHandler` | 读、条件请求、通知共享持久 HTTP metadata revision；不以截秒修改时间充当强版本 |
 | `PutOperationHandler` | `StoragePutOperationHandler` | 保留 CSS PUT 路径；只返回该次成功写入捕获的版本回执，不用后来 HEAD 的版本 |
 | `LockingResourceStore` | `HierarchyLockingResourceStore` | 按根到目标取得祖先写锁，保护递归创建与空容器删除；锁内重新建立 metadata cache，SPARQL sidecar UPDATE 复用同一边界 |
@@ -19,6 +20,8 @@ Xpod 遵循**等位替换原则**：用自定义组件替换 CSS 同层级的默
 | RDF `DataAccessor` (Local/Standalone) | `SolidRdfDataAccessor` | 从主 RDF 引擎读写；首次启用空索引时先完成旧 quints 数据迁移，再允许 CSS 读取资源及 ACR 元数据 |
 | `SparqlDataAccessor` | `QuadstoreSparqlDataAccessor` | 基于 Quadstore + SQLUp 的 SPARQL 存储，支持 SQLite/PostgreSQL/MySQL |
 | `BaseLoginAccountStorage` | `LoginMethodGuardStorage` + `DrizzleIndexedStorage` | 数据库存储账户信息，支持集群部署，替代 CSS 的文件存储；保留"最后一个登录方法不可删除"的防锁定保护，但允许 SP 托管账户无密码存在（不要求登录方法、不做孤儿账户过期） |
+| `BaseEmailSender` | `ConfigurableEmailSender` | 保留 CSS `nodemailer` 邮件发送路径；优先使用 `CSS_EMAIL_CONFIG_FROM`，未配置时若 `CSS_EMAIL_CONFIG_AUTH_USER` 为邮箱地址则自动推导发件人 `Undefineds Support Team <authUser>`，并提供带短缓存的 `verifyDelivery()` 预检 |
+| `ForgotPasswordHandler` | `CheckedForgotPasswordHandler` | 查邮箱之前先调用 `emailSender.verifyDelivery()`；SMTP 未配置或鉴权失败时统一返回 `503`（不假返回 `200` 且不泄露邮箱是否存在）；SMTP 正常时保留未知邮箱静默 `200`，发信突发失败则清除缓存并返回 `503` |
 | `DPoPWebIdExtractor` | `ConfiguredLoopbackDPoPWebIdExtractor` | 保留 issuer、签名、audience/expiry 与完整 DPoP 校验；仅为与 CSS `baseUrl` 完全同源的 HTTP `127/8` 或 `::1` 桌面回环地址放开 upstream 的 localhost-only URI 限制 |
 | Account `AuthorizingHttpHandler.credentialsExtractor`（暂缓方案） | `CachedHandler` + `AccountHostDPoPCredentialsExtractor` | 未接线的审计原型；基于错误 Local-profile 前提的方案已撤回，Draft PR #29 暂缓，不进入发布产物 |
 | `PassthroughStore` | `UsageTrackingStore` | 包装 Store，添加带宽/存储用量追踪和限速功能 |
@@ -120,6 +123,14 @@ Account Cookie 之外，该组件还接受**宿主自己的 Solid 会话**作为
   - `CSS_MINIO_BUCKET_NAME` - Bucket name for storage
 - **Functionality**: Handles file upload, download, deletion with S3 API
 - **Deployment**: Server mode only
+
+### Pod 客户端与 CSS PATCH 的查询引擎
+- **客户端注入**：`src/runtime/configure-drizzle-solid.ts` 统一装配 `PodSparqlEngine`。文档来源通过会话 fetch 读取，复用 SPARQL 前端与 SQLite RDF-3X；显式 SPARQL 来源通过同一 fetch 下推 SELECT/ASK。写后失效、HTTP freshness 与会话缓存隔离均由该入口维护。
+- **独立依赖面**：SQLite 使用 AFS 的 `./sqlite/standalone` 公共入口，客户端 bundle 不经过服务端 barrel，不引入 PG/PGlite。ORM 工厂补丁只移除隐式旧引擎加载并共享 ESM/CJS 注册状态，不改变查询生成；问题记录见 [ORM issue](issues/drizzle-solid-comunica-fallback-bundle.md)。
+- **CSS 等位替换**：`config/xpod.base.json` 的 `PatchHandler_RDF` 保持 N3Patcher 优先，随后使用 `XpodSparqlUpdatePatcher`。后者保留默认图 DELETE/INSERT、BGP WHERE、复合更新与上游错误语义；整体校验通过后才修改资源。
+- **供应链约束**：CSS 启动仍加载的 `@comunica/query-sparql` 由随包 vendor stub 满足，任何执行调用都抛错。完整集成测试以进程退出断言检查没有调用。`@comunica/context-entries` 与格式转换 actor 按 spec §9.4 保留，不能称 CSS 中所有 Comunica 包归零。
+- **测试参照**：`RdfQuerySparqlEngine` / `XpodComunicaQueryEngine` 保留测试源码，已移除生产 barrel 导出。浏览器的显式旧引擎初始化不属于本次 Node/SQLite 注入替换。
+- **验收证据**：见 [实施与验收记录](testing/comunica-replacement.md)；隔离集成测试不能替代 staging exact SHA 的 RC 与桌面验收。
 
 ### QuadstoreSparqlDataAccessor
 - **Path**: `src/storage/accessors/QuadstoreSparqlDataAccessor.ts`

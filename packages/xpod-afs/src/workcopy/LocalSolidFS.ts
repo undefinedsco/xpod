@@ -74,11 +74,12 @@ export class LocalSolidFS implements SolidFS {
           ? (relativePath: string): boolean => syncer.shouldTrackPath!(relativePath)
           : isLineAddressableRdfPath
         : undefined;
+      if (trackChanges && syncer?.initializeWorkspace) {
+        await syncer.initializeWorkspace(this.createManifest(input.workspace, sourceRoot, projection, []), input.context);
+      }
+      // Replay can change the mounted authority before the tool turn begins.
       const entries = changeFilter ? await snapshotDirectory(sourceRoot, changeFilter) : [];
       const manifest = this.createManifest(input.workspace, sourceRoot, projection, entries);
-      if (trackChanges && syncer?.initializeWorkspace) {
-        await syncer.initializeWorkspace(manifest, input.context);
-      }
       return new LocalMaterializedWorkspace({
         sourceRoot,
         cwd: sourceRoot,

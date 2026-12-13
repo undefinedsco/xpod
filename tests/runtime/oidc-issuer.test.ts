@@ -30,6 +30,9 @@ describe('OIDC issuer configuration', () => {
   });
 
   it('derives the official split control plane and self-hosted same-origin control plane', () => {
+    expect(cloudApiEndpointFromIssuer('https://id.undefineds.cn/')).toBe('https://api.undefineds.cn');
+    expect(cloudApiEndpointFromIssuer('https://id.undefineds.cn/', 'https://id.undefineds.cn/')).toBe('https://api.undefineds.cn');
+    expect(cloudApiEndpointFromIssuer('https://id.undefineds.cn/', 'https://deployment.example/')).toBe('https://deployment.example/');
     expect(cloudApiEndpointFromIssuer('https://id.undefineds.co/')).toBe('https://api.undefineds.co');
     expect(cloudApiEndpointFromIssuer('https://solid.example/idp/')).toBe('https://solid.example');
   });

@@ -65,14 +65,6 @@ export {
   type RunStepRecordData,
   type RunStore,
 } from '../runs/store';
-export {
-  InngestRunExecutionBackend,
-  XPOD_AGENT_RUN_FUNCTION_ID,
-  XPOD_RUN_REQUESTED_EVENT,
-  type InngestRunExecutionBackendOptions,
-  type XpodRunRequestedEvent,
-  type XpodRunRequestedEventData,
-} from '../runs/InngestRunExecutionBackend';
 export { PiAgentRuntimeDriver, type PiAgentRuntimeDriverOptions } from '../runs/PiAgentRuntimeDriver';
 export {
   RdfRunContextRetriever,

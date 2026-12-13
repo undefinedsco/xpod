@@ -5,7 +5,7 @@ import type { XpodSolidRuntimeValue } from '../solid/XpodSolidRuntime';
 import { useXpodSolidRuntime } from '../solid/useXpodSolidRuntime';
 import { fetchPodSettingsStatus } from '../api/pod-settings';
 import { getPublicIpCheck } from '../api/admin';
-import { decideApproval, emptyShellSnapshot, markActivitiesRead, readShellSnapshot } from './shell-state';
+import { decideApproval, emptyShellSnapshot, isDeviceApprovalAttention, markActivitiesRead, readShellSnapshot } from './shell-state';
 
 export function ShellStateProvider({ children }: { children: ReactNode }) {
   const runtime = useXpodSolidRuntime();
@@ -72,6 +72,13 @@ function IdentityShellStateProvider({ children, runtime }: { children: ReactNode
   useEffect(() => () => { globalThis.xpodDesktop?.publishAttention?.(emptyShellSnapshot()); }, []);
   const retryResume = useCallback(async (approvalId: string, run: string) => {
     if (!mounted.current || resumeInFlight.current.has(approvalId)) return;
+    // Device-bound attempts have no legacy continuation entry; a direct caller
+    // (not only the synthesized recovery action) must not post one either.
+    if (snapshot.attention.some(item => isDeviceApprovalAttention(item)
+      && (item.approvalId === approvalId || item.resumeApproval === approvalId))) {
+      refresh();
+      return;
+    }
     resumeInFlight.current.add(approvalId);
     setResumeFailures(items => items.map(item => item.approvalId === approvalId ? { ...item, busy: true } : item));
     try {
@@ -83,14 +90,20 @@ function IdentityShellStateProvider({ children, runtime }: { children: ReactNode
     } catch {
       if (mounted.current) setResumeFailures(items => [...items.filter(item => item.approvalId !== approvalId), { approvalId, run, message: '决定已保存，运行处理失败，请重试。' }]);
     } finally { resumeInFlight.current.delete(approvalId); }
-  }, [tasksClient, refresh]);
+  }, [tasksClient, refresh, snapshot.attention]);
   const decide = useCallback(async (iri: string, decision: 'approved' | 'rejected') => {
     if (runtime.state.status !== 'authenticated' || !runtime.currentPod || !runtime.webId) throw new Error('请先登录并打开 Pod。');
-    const run = snapshot.attention.find(item => item.approvalId === iri)?.run;
+    const approval = snapshot.attention.find(item => item.approvalId === iri);
     await decideApproval(runtime.fetch, iri, runtime.webId, decision, () => mounted.current);
     if (!mounted.current) return;
     setSnapshot(value => ({ ...value, attention: value.attention.filter(item => item.approvalId !== iri), inbox: value.inbox.map(item => item.approvalId === iri ? { ...item, approvalId: undefined } : item) }));
-    if (run) await retryResume(iri, run);
+    // Device-bound Pi/ACP attempts reconcile their own native wait point from the
+    // persisted Approval. `/api/tasks/resume` only continues a legacy whole turn.
+    if (approval && isDeviceApprovalAttention(approval)) {
+      refresh();
+      return;
+    }
+    if (approval?.run) await retryResume(iri, approval.run);
     refresh();
   }, [runtime.currentPod, runtime.webId, runtime.fetch, runtime.state.status, snapshot.attention, retryResume, refresh]);
   useEffect(() => globalThis.xpodDesktop?.onApprovalDecision?.(({ approvalId, decision }) => {

@@ -638,29 +638,36 @@ function rootCompatArchivePath(archive) {
 }
 function retainRootCompatArchive(file, directory, archive) {
   const relative = rootCompatArchivePath(archive), destination = path.join(directory, relative);
-  const stat = fs.lstatSync(file), maximum = 128 * 1024 * 1024;
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== archive.bytes || stat.size > maximum) fail('compat retained archive source invalid');
+  const maximum = 128 * 1024 * 1024;
+  // Path stats and fd stats must both be BigInt: on Windows `fs.stat` reports
+  // numbers while `fstat(..., { bigint: true })` reports exact BigInt inodes, so
+  // mixing them makes the same file look changed once the inode exceeds 2^53.
+  const stat = fs.lstatSync(file, { bigint: true });
+  if (!Number.isSafeInteger(archive.bytes) || archive.bytes < 0 || archive.bytes > maximum
+    || !stat.isFile() || stat.isSymbolicLink() || stat.size !== BigInt(archive.bytes) || stat.size > BigInt(maximum)) {
+    fail('compat retained archive source invalid');
+  }
   fs.mkdirSync(path.join(directory, 'archives'));
-  const archiveDirectory = fs.lstatSync(path.join(directory, 'archives'));
+  const archiveDirectory = fs.lstatSync(path.join(directory, 'archives'), { bigint: true });
   const input = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-  let output, failure, total = 0;
+  let output, failure, total = 0n;
   try {
     const before = fs.fstatSync(input, { bigint: true });
-    if (before.dev !== BigInt(stat.dev) || before.ino !== BigInt(stat.ino)) fail('compat retained archive source changed');
+    if (before.dev !== stat.dev || before.ino !== stat.ino) fail('compat retained archive source changed');
     output = fs.openSync(destination, 'wx', 0o600);
-    const ownedOutput = fs.fstatSync(output);
+    const ownedOutput = fs.fstatSync(output, { bigint: true });
     const buffer = Buffer.alloc(65536), sha256 = createHash('sha256'), sha512 = createHash('sha512');
     for (let count; (count = fs.readSync(input, buffer, 0, buffer.length, null)) > 0;) {
-      total += count;
-      if (total > archive.bytes || total > maximum) fail('compat retained archive source grew');
+      total += BigInt(count);
+      if (total > BigInt(archive.bytes) || total > BigInt(maximum)) fail('compat retained archive source grew');
       const chunk = buffer.subarray(0, count); fs.writeFileSync(output, chunk); sha256.update(chunk); sha512.update(chunk);
     }
     const after = fs.fstatSync(input, { bigint: true });
     if (after.size !== before.size || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs
-      || total !== archive.bytes || sha256.digest('hex') !== archive.sha256
+      || total !== BigInt(archive.bytes) || sha256.digest('hex') !== archive.sha256
       || 'sha512-' + sha512.digest('base64') !== archive.integrity) fail('compat retained archive mismatch');
     fs.fsyncSync(output);
-    const currentDirectory = fs.lstatSync(path.join(directory, 'archives')), currentOutput = fs.lstatSync(destination);
+    const currentDirectory = fs.lstatSync(path.join(directory, 'archives'), { bigint: true }), currentOutput = fs.lstatSync(destination, { bigint: true });
     if (!currentDirectory.isDirectory() || currentDirectory.isSymbolicLink()
       || currentDirectory.dev !== archiveDirectory.dev || currentDirectory.ino !== archiveDirectory.ino
       || !currentOutput.isFile() || currentOutput.isSymbolicLink()
@@ -747,7 +754,7 @@ function runRootCompatLane(args) {
     for (let index = 0; index < commands.length; index++) {
       const phase = ROOT_COMPAT_PHASES[index], command = commands[index];
       let supplyInput;
-      if (phase === 'install' && lane.runtime === 'bun') {
+      if (phase === 'install') {
         const observation = compatSourceObservation(uiBefore, uiEvidence);
         const sourceAfterBuildStatus = execFileSync('git', ['status', '--porcelain', '--untracked-files=all', '--no-renames'], { encoding: 'utf8' }).trimEnd();
         const uiChanges = verifyCompatSourceObservation(sourceAfterBuildStatus, observation);
@@ -783,11 +790,11 @@ function runRootCompatLane(args) {
         if (lane.runtime === 'bun') {
           try { receipt.registryMetadata = { path: 'registry.metadata.json', ...compatFile(path.join(out, 'registry.metadata.json')) }; }
           catch { receipt.registryMetadata = { status: 'unavailable' }; }
-          try { receipt.registrySupply = { path: 'registry-supply/publication.original.json', ...compatFile(path.join(out, 'registry-supply/publication.original.json')) }; }
-          catch { receipt.registrySupply = { status: 'unavailable' }; }
-          try { receipt.registryBundleProof = { path: 'registry-supply/bundle-proof.json', ...compatFile(path.join(out, 'registry-supply/bundle-proof.json')) }; }
-          catch { receipt.registryBundleProof = { status: 'unavailable' }; }
         } else receipt.registryMetadata = { status: 'not-applicable' };
+        try { receipt.registrySupply = { path: 'registry-supply/publication.original.json', ...compatFile(path.join(out, 'registry-supply/publication.original.json')) }; }
+        catch { receipt.registrySupply = { status: 'unavailable' }; }
+        try { receipt.registryBundleProof = { path: 'registry-supply/bundle-proof.json', ...compatFile(path.join(out, 'registry-supply/bundle-proof.json')) }; }
+        catch { receipt.registryBundleProof = { status: 'unavailable' }; }
       }
       console.log(`[legacy-root-compat] ${lane.id} ${phase}: exit=${result.status} signal=${result.signal}`);
       if (result.error || result.status !== 0 || result.signal) fail(`legacy root compat failed: ${lane.id}/${phase}`);
@@ -876,7 +883,7 @@ function verifyRootCompat(args) {
     if (!retainedStat.isDirectory() || retainedStat.isSymbolicLink()) fail('compat retained archive directory invalid');
     const retained = compatFile(path.join(directory, archive.path), true);
     if (retained.bytes !== archive.bytes || retained.sha256 !== archive.sha256 || retained.integrity !== archive.integrity) fail('compat retained archive mismatch');
-    if (lane.runtime === 'bun') {
+    {
       require('./lib/root-registry-supply.cjs').verifyRetainedSupply(directory, receipt.registrySupply, args.sourceSha, archive);
       const proofRef = receipt.registryBundleProof;
       if (proofRef?.path !== 'registry-supply/bundle-proof.json') fail('compat original bundle proof missing');

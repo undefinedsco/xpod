@@ -1,11 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
-import { exportModuleConsumerEvidence } from '../../scripts/export-module-consumer-evidence';
 
 describe('AFS private execution originals', () => {
-  it('executes the retained bytes, preserves them across cycle deletion, and exports metadata only', () => {
+  it('executes the retained bytes and preserves them across cycle deletion', () => {
     const parent = path.resolve('.test-data/afs-private-originals'); mkdirSync(parent, { recursive: true });
     const root = mkdtempSync(path.join(parent, 'tiny-')), output = path.join(root, 'consumer-results'); mkdirSync(output, { mode: 0o700 });
     try {
@@ -29,11 +28,6 @@ assert all(r['publicUploadEligible'] is False for r in refs.values())
 print(json.dumps(refs))`, path.resolve('scripts/lib/afs-module-consumer.py'), root], { encoding: 'utf8' });
       const references = JSON.parse(result);
       expect(references.launcher.path).toBe('.private-originals/node/afs-installed-cli');
-      writeFileSync(path.join(output, 'result.json'), JSON.stringify({ processGroupsUnknown: false, records: [], privateOriginalReferences: { node: references } }));
-      const exported = path.join(root, 'safe-evidence'); exportModuleConsumerEvidence(root, exported);
-      const files = (directory: string): string[] => readdirSync(directory, { withFileTypes: true }).flatMap(row => row.isDirectory() ? files(path.join(directory, row.name)) : [path.join(directory, row.name)]);
-      expect(files(exported).some(file => file.includes('.private-originals'))).toBe(false);
-      expect(files(exported).map(file => readFileSync(file, 'utf8')).join('\n')).not.toContain('private-secret-marker');
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });

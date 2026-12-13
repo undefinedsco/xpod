@@ -1,20 +1,16 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  runLocalQleverSemanticConformance,
-  runPostgresQleverSemanticConformance,
-} from './QleverSemanticConformance';
+import { runPostgresQleverSemanticConformance } from './QleverSemanticConformance';
+import { runLocalEmbeddedSemanticConformance } from './PublicCloudSemanticConformance';
 import type { SemanticConformanceReport } from './RdfSemanticConformance';
 import {
-  createLocalNativeSearchEngine,
-  runNativeSearchFusionAcceptance,
+  runEmbeddedSparqlSearchFusionAcceptance,
   runPostgresNativeSearchFusionAcceptance,
   type NativeSearchConformanceReport,
 } from './QleverSearchConformance';
-import { resolveLocalQleverRuntimeCommand } from '../storage/rdf/LocalQleverNativeSparqlClient';
 
 interface InstalledConformanceReport {
   schemaVersion: 1;
@@ -48,19 +44,13 @@ export async function runInstalledQleverConformance(): Promise<InstalledConforma
   let semantic: SemanticConformanceReport;
   let search: NativeSearchConformanceReport;
   if (backend === 'sqlite') {
-    const runtimeCommand = resolveLocalQleverRuntimeCommand();
-    semantic = await runLocalQleverSemanticConformance({
+    semantic = await runLocalEmbeddedSemanticConformance({
       fixturePath,
-      runtimeCommand,
       artifactPath: path.join(tempRoot, 'sqlite-semantic.json'),
       tempRoot: path.join(tempRoot, 'semantic'),
       timeoutMs,
     });
-    const searchDatabase = path.join(tempRoot, 'search.sqlite');
-    rmSync(searchDatabase, { force: true });
-    search = await runNativeSearchFusionAcceptance(
-      createLocalNativeSearchEngine(runtimeCommand, searchDatabase),
-    );
+    search = await runEmbeddedSparqlSearchFusionAcceptance();
   } else {
     const connectionString = requiredEnv('XPOD_QLEVER_PG_DSN');
     semantic = await runPostgresQleverSemanticConformance({

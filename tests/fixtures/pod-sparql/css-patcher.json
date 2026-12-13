@@ -1,0 +1,393 @@
+{
+  "rawTermEncoding": "Invalid subject/predicate positions use injective typed term IRIs for RDF canonicalization; raw CSS behavior is preserved.",
+  "source": "@solid/community-server 8.0.0-alpha.1 installed original SparqlUpdatePatcher; upstream unit cases plus BGP/default-graph/bnode/composite extensions",
+  "base": "http://test.com/foo",
+  "cases": [
+    {
+      "id": 0,
+      "query": "PREFIX : <http://test.com/>\n",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 1,
+      "query": "PREFIX : <http://test.com/>\nINSERT DATA { :s1 :p1 :o1 . :s2 :p2 :o2 }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/s1> <http://test.com/p1> <http://test.com/o1> .\n<http://test.com/s2> <http://test.com/p2> <http://test.com/o2> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 2,
+      "query": "PREFIX : <http://test.com/>\nDELETE DATA { :startS1 :startP1 :startO1 }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 3,
+      "query": "PREFIX : <http://test.com/>\nDELETE WHERE { :startS1 :startP1 :startO1 }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 4,
+      "query": "PREFIX : <http://test.com/>\nDELETE WHERE { :startS1 :startP1 ?o }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 5,
+      "query": "PREFIX : <http://test.com/>\nDELETE { :startS1 :startP1 :startO1 } INSERT { :s1 :p1 :o1 } WHERE {}",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/s1> <http://test.com/p1> <http://test.com/o1> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 6,
+      "query": "PREFIX : <http://test.com/>\nINSERT DATA { :s1 :p1 :o1 . :s2 :p2 :o2 }; DELETE WHERE { :s1 :p1 :o1 . :startS1 :startP1 :startO1 }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/s2> <http://test.com/p2> <http://test.com/o2> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 7,
+      "query": "PREFIX : <http://test.com/>\nDELETE DATA { :s1 :p1 :o1 . :startS1 :startP1 :startO1 }; INSERT DATA { :s1 :p1 :o1 . :s2 :p2 :o2 }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/s1> <http://test.com/p1> <http://test.com/o1> .\n<http://test.com/s2> <http://test.com/p2> <http://test.com/o2> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 8,
+      "query": "PREFIX : <http://test.com/>\nINSERT DATA { GRAPH :graph { :s1 :p1 :o1 } }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "GRAPH statements are not supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 9,
+      "query": "PREFIX : <http://test.com/>\nDELETE DATA { GRAPH :graph { :s1 :p1 :o1 } }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "GRAPH statements are not supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 10,
+      "query": "PREFIX : <http://test.com/>\nDELETE { :s1 :p1 :o1 } INSERT { :s1 :p1 :o1 } WHERE { ?s ?p ?o FILTER (?o > 5) }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "Non-BGP WHERE statements are not supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 11,
+      "query": "PREFIX : <http://test.com/>\nINSERT { :s1 :p1 :o1 } WHERE { { :s1 :p1 :o1 } UNION { :s1 :p1 :o2 } }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "Non-BGP WHERE statements are not supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 12,
+      "query": "PREFIX : <http://test.com/>\nMOVE DEFAULT TO GRAPH :newGraph",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "Only DELETE/INSERT SPARQL update operations are supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 13,
+      "query": "PREFIX : <http://test.com/>\nDELETE { ?s :p ?o } INSERT { ?s :joined ?label } WHERE { ?s :p ?o . ?o :q ?label }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/a> <http://test.com/joined> \"B\"@en .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 14,
+      "query": "PREFIX : <http://test.com/>\nINSERT { ?s :copy ?o } WHERE { ?s :score ?o }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/a> <http://test.com/copy> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/c> <http://test.com/copy> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 15,
+      "query": "PREFIX : <http://test.com/>\nDELETE { ?s :missing ?o } INSERT { ?s :new ?o } WHERE { ?s :missing ?o }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 16,
+      "query": "PREFIX : <http://test.com/>\nINSERT { ?s :again ?o } WHERE { ?s :p ?o . ?s :p ?o }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/a> <http://test.com/again> <http://test.com/b> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 17,
+      "query": "PREFIX : <http://test.com/>\nINSERT { _:b :owner ?s; :value ?value } WHERE { ?s :score ?value }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n_:e_b00 <http://test.com/value> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n_:e_b00 <http://test.com/owner> <http://test.com/a> .\n_:e_b01 <http://test.com/value> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n_:e_b01 <http://test.com/owner> <http://test.com/c> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 18,
+      "query": "PREFIX : <http://test.com/>\nINSERT DATA { _:b :p \"new\" . _:b :q \"shared\" }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n_:e_b00 <http://test.com/p> \"new\" .\n_:e_b00 <http://test.com/q> \"shared\" .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 19,
+      "query": "PREFIX : <http://test.com/>\nINSERT DATA { :a :p :a }; DELETE WHERE { ?x :p ?x }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 20,
+      "query": "PREFIX : <http://test.com/>\nDELETE WHERE { ?s ?p ?o }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 21,
+      "query": "PREFIX : <http://test.com/>\nINSERT DATA { <#relative> :p \"01\"^^<http://www.w3.org/2001/XMLSchema#integer> }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/foo#relative> <http://test.com/p> \"01\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 22,
+      "query": "PREFIX : <http://test.com/>\nINSERT { ?s :new ?o } WHERE { GRAPH :graph { ?s :p ?o } }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/new> <http://test.com/value> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 23,
+      "query": "PREFIX : <http://test.com/>\nINSERT { :a :p :b } WHERE { OPTIONAL { ?s ?p ?o } }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "Non-BGP WHERE statements are not supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 24,
+      "query": "PREFIX : <http://test.com/>\nINSERT { :a :p :b } WHERE { VALUES ?s { :a } }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "Non-BGP WHERE statements are not supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 25,
+      "query": "PREFIX : <http://test.com/>\nINSERT { :a :p :b } WHERE { BIND(:a AS ?s) }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "Non-BGP WHERE statements are not supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 26,
+      "query": "PREFIX : <http://test.com/>\nCLEAR DEFAULT",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "Only DELETE/INSERT SPARQL update operations are supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 27,
+      "query": "PREFIX : <http://test.com/>\nDROP DEFAULT",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "Only DELETE/INSERT SPARQL update operations are supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 28,
+      "query": "PREFIX : <http://test.com/>\nCREATE GRAPH :newGraph",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "Only DELETE/INSERT SPARQL update operations are supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 29,
+      "query": "PREFIX : <http://test.com/>\nCOPY DEFAULT TO GRAPH :newGraph",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "Only DELETE/INSERT SPARQL update operations are supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 30,
+      "query": "PREFIX : <http://test.com/>\nADD DEFAULT TO GRAPH :newGraph",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "Only DELETE/INSERT SPARQL update operations are supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 31,
+      "query": "PREFIX : <http://test.com/>\nLOAD <http://test.com/source>",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "Only DELETE/INSERT SPARQL update operations are supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 32,
+      "query": "PREFIX : <http://test.com/>\nWITH :graph DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "GRAPH statements are not supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 33,
+      "query": "PREFIX : <http://test.com/>\nINSERT { :a :p :b } USING :graph WHERE { ?s ?p ?o }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "Non-BGP WHERE statements are not supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 34,
+      "query": "PREFIX : <http://test.com/>\nINSERT DATA { :new :p :v }; CLEAR DEFAULT",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "error": {
+        "name": "NotImplementedHttpError",
+        "message": "Only DELETE/INSERT SPARQL update operations are supported",
+        "statusCode": 501
+      },
+      "sameRepresentation": false
+    },
+    {
+      "id": 35,
+      "query": "PREFIX : <http://test.com/>\nINSERT { ?s :seen \"yes\" } WHERE { GRAPH ?g { ?s :p ?o } }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/seen> \"yes\" .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 36,
+      "query": "PREFIX : <http://test.com/>\nINSERT { ?s :found ?g } WHERE { GRAPH ?g { ?s :p ?o } }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/found> <http://test.com/graph> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 37,
+      "query": "PREFIX : <http://test.com/>\nINSERT { ?s :joined ?o } WHERE { ?s :p _:anonymous . _:anonymous :q ?o }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/a> <http://test.com/joined> \"B\"@en .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 38,
+      "query": "PREFIX : <http://test.com/>\nINSERT { ?s :missing ?unbound } WHERE { ?s :score ?score }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 39,
+      "query": "PREFIX : <http://test.com/>\nINSERT { ?value :illegal :a } WHERE { ?s :score ?value }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<urn:xpod:css-raw-term:%7B%22termType%22%3A%22Literal%22%2C%22value%22%3A%221%22%2C%22language%22%3A%22%22%2C%22datatype%22%3A%22http%3A%2F%2Fwww.w3.org%2F2001%2FXMLSchema%23integer%22%7D> <http://test.com/illegal> <http://test.com/a> .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:xpod:css-raw-term:%7B%22termType%22%3A%22Literal%22%2C%22value%22%3A%222%22%2C%22language%22%3A%22%22%2C%22datatype%22%3A%22http%3A%2F%2Fwww.w3.org%2F2001%2FXMLSchema%23integer%22%7D> <http://test.com/illegal> <http://test.com/a> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 40,
+      "query": "PREFIX : <http://test.com/>\nDELETE { ?s :score ?value } INSERT { ?s :score 0 } WHERE { ?s :score ?value }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 41,
+      "query": "PREFIX : <http://test.com/>\nINSERT DATA { :self :p :self }; INSERT { ?x :equal \"yes\" } WHERE { ?x :p ?x }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/self> <http://test.com/p> <http://test.com/self> .\n<http://test.com/self> <http://test.com/equal> \"yes\" .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    },
+    {
+      "id": 42,
+      "query": "PREFIX : <http://test.com/>\nINSERT DATA { _:one :p \"first\" }; INSERT DATA { _:two :p \"second\" }",
+      "initial": "@prefix : <http://test.com/> .\n:startS1 :startP1 :startO1 . :startS2 :startP2 :startO2 .\n:a :p :b . :b :q \"B\"@en . :a :score 1 . :c :score 2 .\n:graph { :named :p :value . }\n",
+      "result": "<http://test.com/startS1> <http://test.com/startP1> <http://test.com/startO1> .\n<http://test.com/startS2> <http://test.com/startP2> <http://test.com/startO2> .\n<http://test.com/a> <http://test.com/p> <http://test.com/b> .\n<http://test.com/a> <http://test.com/score> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://test.com/b> <http://test.com/q> \"B\"@en .\n<http://test.com/c> <http://test.com/score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n_:e_one00 <http://test.com/p> \"first\" .\n_:e_two10 <http://test.com/p> \"second\" .\n<http://test.com/named> <http://test.com/p> <http://test.com/value> <http://test.com/graph> .\n",
+      "sameRepresentation": true
+    }
+  ]
+}

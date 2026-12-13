@@ -1,10 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { FileSessionImportAdapter } from '../../../src/api/ai-gateway/connect/FileSessionImportAdapter';
-import {
-  KIMI_CODE_SESSION_IMPORT_PROFILE,
-  OPENAI_CODEX_SESSION_IMPORT_PROFILE,
-} from '../../../src/api/ai-gateway/connect/SessionImportProfiles';
+import { KIMI_CODE_SESSION_IMPORT_PROFILE } from '../../../src/api/ai-gateway/connect/SessionImportProfiles';
 
 const HOME = '/home/alice';
 const KIMI_CANONICAL = '/home/alice/.kimi-code/credentials/kimi-code.json';
@@ -35,46 +32,6 @@ function reader(reads: string[], available: string[], payload = KIMI_PAYLOAD) {
 }
 
 describe('FileSessionImportAdapter', () => {
-  it('imports OpenAI Codex auth.json with the generic file reader', async () => {
-    const reads: string[] = [];
-    const adapter = new FileSessionImportAdapter({
-      profile: OPENAI_CODEX_SESSION_IMPORT_PROFILE,
-      homeDir: HOME,
-      readFile: async (filePath) => {
-        reads.push(filePath);
-        return JSON.stringify({
-          auth_mode: 'chatgpt',
-          tokens: {
-            access_token: 'openai-access',
-            refresh_token: 'openai-refresh',
-            id_token: 'openai-id-token',
-            account_id: 'acct_123',
-          },
-        });
-      },
-    });
-
-    await expect(adapter.importSession({ deployment: 'local' })).resolves.toEqual({
-      secret: {
-        type: 'deviceCodeOAuth',
-        authMode: 'chatgpt',
-        accessToken: 'openai-access',
-        refreshToken: 'openai-refresh',
-        idToken: 'openai-id-token',
-        accountId: 'acct_123',
-      },
-      credentialAuthMode: 'deviceCodeOAuth',
-      accountLabel: 'OpenAI Subscription acct_123',
-      metadata: {
-        source: 'local-codex-auth-json',
-        sessionPath: '~/.codex/auth.json',
-        authMode: 'chatgpt',
-        accountId: 'acct_123',
-      },
-    });
-    expect(reads).toEqual(['/home/alice/.codex/auth.json']);
-  });
-
   it('imports Kimi Code credentials from the canonical CLI data dir', async () => {
     const reads: string[] = [];
     const adapter = new FileSessionImportAdapter({
@@ -133,30 +90,6 @@ describe('FileSessionImportAdapter', () => {
     expect(reads).toEqual([KIMI_OVERRIDE]);
   });
 
-  it('keeps the OpenAI compatibility wrapper on the Codex profile', async () => {
-    const { OpenAiSubscriptionSessionImportAdapter } = await import('../../../src/api/ai-gateway/connect/OpenAiSubscriptionSessionImportAdapter');
-    const adapter = new OpenAiSubscriptionSessionImportAdapter({
-      homeDir: HOME,
-      readFile: async () => JSON.stringify({
-        tokens: {
-          access_token: 'openai-access',
-          refresh_token: 'openai-refresh',
-        },
-      }),
-    });
-
-    expect(adapter.provider).toBe('openai');
-    expect(adapter.offeringId).toBe('official-subscription');
-    await expect(adapter.importSession({ deployment: 'local' })).resolves.toMatchObject({
-      credentialAuthMode: 'deviceCodeOAuth',
-      accountLabel: 'OpenAI Subscription',
-      metadata: {
-        source: 'local-codex-auth-json',
-        sessionPath: '~/.codex/auth.json',
-      },
-    });
-  });
-
   it('rejects cloud deployment before reading local files', async () => {
     const adapter = new FileSessionImportAdapter({
       profile: KIMI_CODE_SESSION_IMPORT_PROFILE,
@@ -170,19 +103,13 @@ describe('FileSessionImportAdapter', () => {
     await expect(adapter.importSession({ deployment: 'cloud' })).rejects.toThrow('local_session_import_unavailable_in_cloud');
   });
 
+  it('ships no OpenAI host-session import profile', async () => {
+    const profiles = await import('../../../src/api/ai-gateway/connect/SessionImportProfiles');
+    expect(Object.keys(profiles)).toEqual([ 'KIMI_CODE_SESSION_IMPORT_PROFILE' ]);
+  });
+
   it('uses generic non-secret errors for missing files, invalid JSON, oversized files, and missing tokens', async () => {
     const missing = new FileSessionImportAdapter({
-      profile: OPENAI_CODEX_SESSION_IMPORT_PROFILE,
-      homeDir: HOME,
-      readFile: async () => {
-        const error = new Error('ENOENT /home/alice/.codex/auth.json') as NodeJS.ErrnoException;
-        error.code = 'ENOENT';
-        throw error;
-      },
-    });
-    await expect(missing.importSession({ deployment: 'local' })).rejects.toThrow('local_session_file_missing');
-
-    const missingKimi = new FileSessionImportAdapter({
       profile: KIMI_CODE_SESSION_IMPORT_PROFILE,
       homeDir: HOME,
       env: {},
@@ -192,18 +119,20 @@ describe('FileSessionImportAdapter', () => {
         throw error;
       },
     });
-    await expect(missingKimi.importSession({ deployment: 'local' })).rejects.toThrow('local_session_file_missing');
+    await expect(missing.importSession({ deployment: 'local' })).rejects.toThrow('local_session_file_missing');
 
     const invalidJson = new FileSessionImportAdapter({
-      profile: OPENAI_CODEX_SESSION_IMPORT_PROFILE,
+      profile: KIMI_CODE_SESSION_IMPORT_PROFILE,
       homeDir: HOME,
+      env: {},
       readFile: async () => 'not json',
     });
     await expect(invalidJson.importSession({ deployment: 'local' })).rejects.toThrow('local_session_file_invalid_json');
 
     const huge = new FileSessionImportAdapter({
-      profile: OPENAI_CODEX_SESSION_IMPORT_PROFILE,
+      profile: KIMI_CODE_SESSION_IMPORT_PROFILE,
       homeDir: HOME,
+      env: {},
       maxBytes: 8,
       readFile: async () => JSON.stringify({ tokens: { access_token: 'a', refresh_token: 'r' } }),
     });

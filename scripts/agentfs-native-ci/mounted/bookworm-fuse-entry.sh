@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Disposable Bookworm container entry for actual Linux Node22 noBun FUSE
+# Disposable Bookworm container entry for actual Linux Node24 noBun FUSE
 # acceptance of the frozen product archive. Runs inside an owned container that
 # only receives /dev/fuse + SYS_ADMIN + the mounted harness/product/evidence.
 set -euo pipefail
@@ -11,20 +11,20 @@ fail() { printf '%s\n' "$1" >&2; exit 70; }
 [ -e /dev/fuse ] || fail '{"stage":"fuse-device","errorClass":"missing-device"}'
 grep -qw fuse /proc/filesystems || fail '{"stage":"fuse-device","errorClass":"kernel-fuse-absent"}'
 
-# 2. Use the exact Node 22.21.1 runtime prepared by the network-allowed prep
+# 2. Use the exact Node 24.23.0 runtime prepared by the network-allowed prep
 #    stage into the owned prep volume; acceptance itself has no network.
-NODE_VERSION=v22.21.1
-node_home="${XPOD_MOUNTED_PREP:-/prep}/node22"
+NODE_VERSION=v24.23.0
+node_home="${XPOD_MOUNTED_PREP:-/prep}/node24"
 [ -x "${node_home}/bin/node" ] || fail '{"stage":"node-prep","errorClass":"prepared-node-missing"}'
 export PATH="${node_home}/bin:${PATH}"
 [ "$("${node_home}/bin/node" --version)" = "${NODE_VERSION}" ] || fail '{"stage":"node-prep","errorClass":"version-mismatch"}'
 
-# 3. Acceptance stage: Node22 noBun from the actual consumer PATH.
-if command -v bun >/dev/null 2>&1; then fail '{"stage":"node22-noBun","errorClass":"bun-present-in-path"}'; fi
+# 3. Acceptance stage: Node24 noBun from the actual consumer PATH.
+if command -v bun >/dev/null 2>&1; then fail '{"stage":"node24-noBun","errorClass":"bun-present-in-path"}'; fi
 export XPOD_MOUNTED_NODE="${node_home}/bin/node"
 
 # 3.5 Bounded task-private Linux environment facts (the COLLECTOR process in the
-#     acceptance container, BEFORE any mount case), collected via Node22 so JSON
+#     acceptance container, BEFORE any mount case), collected via Node24 so JSON
 #     is valid (no literal TAB) with no new dependency. Facts describe the
 #     COLLECTOR process (/proc/self), NOT the product helper. Per ROOT's minimal
 #     resolution, risky/optional facts are OMITTED as explicit unknown rather
@@ -70,7 +70,7 @@ if [ -n "${XPOD_MOUNTED_EVIDENCE:-}" ]; then
       for(const line of mi.split("\n")){ if(!line)continue; const f=line.split(" "); const sep=f.indexOf("-"); if(sep<6||f.length<sep+4)continue; const mp=unescape(f[4]); if(workspace===mp||workspace.startsWith(mp.endsWith("/")?mp:mp+"/")){ if(!best||mp.length>best.mountpoint.length) best={mountpoint:mp,type:f[sep+1],fsSource:f[sep+2]}; } }
       workspaceAncestor=best?{state:"present",...best}:{state:"no-ancestor-found"};
     }
-    const payload={schemaVersion:3,source:"acceptance-container-precase",collector:"node22-collector-process-not-helper",
+    const payload={schemaVersion:3,source:"acceptance-container-precase",collector:"node24-collector-process-not-helper",
       pid:process.pid,idOut,idState,status,statusState,lsmCurrent,lsmState,devFuse,workspace,workspaceAncestor,
       taskParent:"not-safely-observed",
       containerBinding:{state:"not-collected-in-container","note":"actualCID/imageID/NetworkMode/SecurityOpt/Mounts.RW are host-observed; never dump Env/credentials"}};
@@ -79,7 +79,7 @@ if [ -n "${XPOD_MOUNTED_EVIDENCE:-}" ]; then
   chmod 600 "$facts"
 fi
 
-# 4. Run the tracked, source-bound mounted acceptance driver under Node22.
+# 4. Run the tracked, source-bound mounted acceptance driver under Node24.
 export XPOD_MOUNTED_WORKSPACE="${XPOD_MOUNTED_WORKSPACE:-/workspace}"
 cd "${XPOD_MOUNTED_WORKSPACE}"
 exec "${node_home}/bin/node" --experimental-strip-types \

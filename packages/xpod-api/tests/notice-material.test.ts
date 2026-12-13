@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,mkdirSync,writeFileSync,rmSync,existsSync,readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
-import {attachPhysicalNotices} from '../../../scripts/lib/physical-module-notices';
+import {attachPhysicalNotices,noticeFileSetSHA256,noticeSourceArchiveRouteForVerifiedPolicy} from '../../../scripts/lib/physical-module-notices';
+import {PI_TUI_HISTORY_PACKED_BYTES,verifyPiTuiNativeNoticeHistory} from '../../../scripts/lib/pi-tui-native-notice-history';
+import {NOTICE_SOURCE_ARCHIVE_PACKED_BYTES,PI_DURABLE_NOTICE_SOURCE_ARCHIVE_PACKED_BYTES} from '../../../scripts/lib/notice-source-archive';
 for(const drift of [false,true])test('notice original objects are actual-byte-bound, drift='+drift,()=>{
  const base=path.resolve('.test-data/api-stage-tests');mkdirSync(base,{recursive:true});const root=mkdtempSync(path.join(base,'terms-'));
  const put=(f:string,bytes:string)=>{const p=path.join(root,f);mkdirSync(path.dirname(p),{recursive:true});writeFileSync(p,bytes);};const hash=(b:string)=>createHash('sha256').update(b).digest('hex');
@@ -66,9 +68,33 @@ for(const defect of ['none','member','version','sri','missing-archive','package-
   const lock=Buffer.from(JSON.stringify({lockfileVersion:1,packages:{fixture:['fixture@1.0.0',defect==='sri'?'sha512-'+Buffer.alloc(64).toString('base64'):integrity]}}));
   if(defect==='none'){
    const stage=path.join(root,'stage');attachPhysicalNotices(stage,[path.join(root,'supp')],lock);verifyPhysicalNotices(stage,true);
+   const proofs=verifyPhysicalNotices(stage,false,lock).get('fixture@1.0.0');
+   const files=Object.entries({'package.json':manifest,LICENSE:terms}).map(([path,text])=>({path,bytes:Buffer.byteLength(text),sha256:sha(text)}));
+   assert(proofs?.has(noticeFileSetSHA256([...files].reverse())));
+   assert(!proofs?.has(noticeFileSetSHA256(files.slice(0,1))));
+   assert(!proofs?.has(noticeFileSetSHA256([...files,{...files[0],path:'unexpected.js'}])));
+   assert(!proofs?.has(noticeFileSetSHA256([{...files[0],sha256:sha('patched manifest')},files[1]])));
+   assert.equal(verifyPhysicalNotices(stage).size,0);
+   assert.throws(()=>verifyPhysicalNotices(stage,false,Buffer.from('{}')),/Notice registry lock differs from producer lock/);
    const indexPath=path.join(stage,'provenance/terms/index.json'),original=readFileSync(indexPath,'utf8');
    for(const remove of ['lock','archive','metadata']){const changed=JSON.parse(original);if(remove==='lock')delete changed.registryLockOriginal;else delete changed.entries[0].supplements[0].registryOriginals[remove];writeFileSync(indexPath,JSON.stringify(changed));assert.throws(()=>verifyPhysicalNotices(stage,true));}
    writeFileSync(indexPath,original);verifyPhysicalNotices(stage,true);
+   const sourceStage = path.join(root, 'source-only');
+   mkdirSync(path.join(sourceStage, 'provenance/packages'), {recursive: true});
+   const sourceInventory = (fileSetSHA256: string) => put('source-only/provenance/api-source-materials.json', JSON.stringify({
+    schemaVersion: 1, role: 'source-only', originalPackages: [{name: 'fixture', version: '1.0.0', fileSetSHA256}],
+   }));
+   sourceInventory(noticeFileSetSHA256(files.slice(0, 1)));
+   assert.throws(() => attachPhysicalNotices(sourceStage, [path.join(root, 'supp')], lock), /exact publisher payload/);
+   sourceInventory(noticeFileSetSHA256(files));
+   assert.throws(() => attachPhysicalNotices(sourceStage, [path.join(root, 'supp')]), /requires retained registry originals/);
+   attachPhysicalNotices(sourceStage, [path.join(root, 'supp')], lock);
+   const sourceIndex = JSON.parse(readFileSync(path.join(sourceStage, 'provenance/terms/index.json'), 'utf8'));
+   assert.deepEqual(sourceIndex.entries[0].placements, []);
+   assert.deepEqual(sourceIndex.missingNamedOriginalTerms, []);
+   assert(verifyPhysicalNotices(sourceStage, true, lock).get('fixture@1.0.0')?.has(noticeFileSetSHA256(files)));
+   sourceInventory(noticeFileSetSHA256(files.slice(0, 1)));
+   assert.throws(() => verifyPhysicalNotices(sourceStage, false, lock), /exact publisher payload/);
   }else{assert.throws(()=>attachPhysicalNotices(path.join(root,'stage'),[path.join(root,'supp')],lock));assert.equal(existsSync(path.join(root,'stage/provenance/terms')),false);}
  }finally{rmSync(root,{recursive:true,force:true});}
 });
@@ -89,5 +115,60 @@ for(const defect of ['none','commit','prefix','scope','other-package','native','
    const index=JSON.parse(readFileSync(path.join(stage,'provenance/terms/index.json'),'utf8'));assert.equal(index.legalClearance,false);
    if(defect==='native'){assert.equal(index.missingNamedOriginalTerms.length,1);assert.equal(index.entries[0].supplements[0].nativeContentsTermsPending,true);assert.throws(()=>verifyPhysicalNotices(stage,true),/incomplete/);}else{verifyPhysicalNotices(stage,true);assert.equal(index.missingNamedOriginalTerms.length,0);const originalObject=index.entries[0].supplements[0].files[0].object;writeFileSync(path.join(stage,'provenance/terms',originalObject),Buffer.alloc(4*1024**2+1));assert.throws(()=>verifyPhysicalNotices(stage,true),/Notice original byte budget/);writeFileSync(path.join(stage,'provenance/terms',originalObject),license);const sourceRef=index.entries[0].supplements[0].sourceOriginals.archive;writeFileSync(path.join(stage,'provenance/terms',sourceRef.object),'changed');assert.throws(()=>verifyPhysicalNotices(stage,true),/drift/);}
   }else{assert.throws(()=>attachPhysicalNotices(stage,[path.join(root,'supp')],lock));assert.equal(existsSync(path.join(stage,'provenance/terms')),false);}
+ }finally{rmSync(root,{recursive:true,force:true});}
+});
+
+const PI_ROUTE_COMMIT='fb0fe823539f6d04850f6e34748c01f01f212e1f',PI_ROUTE_PREFIX='pi-'+PI_ROUTE_COMMIT+'/';
+const piRoutePolicy={repository:'earendil-works/pi',commit:PI_ROUTE_COMMIT,workflow:'.github/workflows/build-binaries.yml',ref:'refs/tags/v1.7.0',packageName:'@earendil-works/pi-ai',packageVersion:'1.7.0'};
+test('native notice history requires an exact Pi TUI publisher and explicit bounded originals', () => {
+ const publisher = new Map<string, Buffer>();
+ const scope = {...piRoutePolicy, packageName: '@earendil-works/pi-tui'};
+ const archive = registryFixture({'manifest.json': '{}'}, '');
+ assert.throws(() => verifyPiTuiNativeNoticeHistory(archive, piRoutePolicy, publisher, publisher, 1024), /exact verified publisher policy/);
+ assert.throws(() => verifyPiTuiNativeNoticeHistory(archive, {...scope, signingWorkflow: '.github/workflows/other.yml'}, publisher, publisher, 1024), /exact verified publisher policy/);
+ assert.throws(() => verifyPiTuiNativeNoticeHistory(archive, scope, publisher, publisher, 0), /archive budget/);
+ assert.throws(() => verifyPiTuiNativeNoticeHistory(Buffer.alloc(PI_TUI_HISTORY_PACKED_BYTES + 1), scope, publisher, publisher, 1024), /archive budget/);
+ assert.throws(() => verifyPiTuiNativeNoticeHistory(archive, scope, publisher, publisher, 1024 * 1024), /release binding/);
+});
+test('larger Pi source route requires a verified exact policy and canonical root prefix',()=>{
+ const expanded=128*1024**2,general=Buffer.alloc(NOTICE_SOURCE_ARCHIVE_PACKED_BYTES+1),pi=noticeSourceArchiveRouteForVerifiedPolicy(piRoutePolicy,PI_ROUTE_COMMIT,PI_ROUTE_PREFIX);
+ assert.equal(pi.maximumPackedBytes,PI_DURABLE_NOTICE_SOURCE_ARCHIVE_PACKED_BYTES);
+ // Reaching the gzip parser proves the selected cap admitted >16 MiB.
+ assert.throws(()=>pi.inspect(general,expanded),/incorrect header check/);
+ assert.throws(()=>pi.inspect(Buffer.alloc(PI_DURABLE_NOTICE_SOURCE_ARCHIVE_PACKED_BYTES+1),expanded),/byte budget/);
+ const wrong=[{repository:'other/pi'},{commit:'2'.repeat(40)},{ref:'refs/tags/v1.6.0'},{ref:'refs/heads/main'},{workflow:'.github/workflows/other.yml'},{packageVersion:'1.6.0'},{packageName:'@earendil-works/chord'},{packageName:'@other/pi-ai'},{packageName:'@earendil-works/pi-ai/extra'},{packageName:'@earendil-works/pi-ai@1.7.0'},undefined,null,'policy'];
+ for(const policy of wrong)for(const prefix of [PI_ROUTE_PREFIX,'other-'+PI_ROUTE_COMMIT+'/']){
+  const route=noticeSourceArchiveRouteForVerifiedPolicy(policy,PI_ROUTE_COMMIT,prefix);
+  assert.equal(route.maximumPackedBytes,NOTICE_SOURCE_ARCHIVE_PACKED_BYTES);
+  assert.throws(()=>route.inspect(general,expanded),/byte budget/);
+ }
+ const otherSigner = {...piRoutePolicy, signingWorkflow: '.github/workflows/other.yml'};
+ assert.equal(noticeSourceArchiveRouteForVerifiedPolicy(otherSigner, PI_ROUTE_COMMIT, PI_ROUTE_PREFIX).maximumPackedBytes, NOTICE_SOURCE_ARCHIVE_PACKED_BYTES);
+ for(const prefix of ['pi-'+'2'.repeat(40)+'/',PI_ROUTE_COMMIT+'/',PI_ROUTE_PREFIX.slice(0,-1),''])
+  assert.equal(noticeSourceArchiveRouteForVerifiedPolicy(piRoutePolicy,PI_ROUTE_COMMIT,prefix).maximumPackedBytes,NOTICE_SOURCE_ARCHIVE_PACKED_BYTES);
+ assert.equal(noticeSourceArchiveRouteForVerifiedPolicy(piRoutePolicy,'2'.repeat(40),'pi-'+'2'.repeat(40)+'/').maximumPackedBytes,NOTICE_SOURCE_ARCHIVE_PACKED_BYTES);
+});
+
+test('unattested Pi-shaped source archives keep the general packed cap in collector and replay verification',()=>{
+ const base=path.resolve('.test-data/api-stage-tests');mkdirSync(base,{recursive:true});const root=mkdtempSync(path.join(base,'pi-cap-'));
+ const sha=(b:Buffer|string)=>createHash('sha256').update(b).digest('hex');const put=(name:string,b:Buffer|string)=>{const dest=path.join(root,name);mkdirSync(path.dirname(dest),{recursive:true});writeFileSync(dest,b);};
+ try{
+  const name='@earendil-works/pi-ai',version='1.7.0',license='original retained terms';
+  const manifest=JSON.stringify({name,version,license:'MIT'});put('stage/node_modules/pi-ai/package.json',manifest);put('stage/provenance/packages/pi-ai.json',JSON.stringify({name,version,path:'node_modules/pi-ai',files:[{path:'package.json',bytes:Buffer.byteLength(manifest),sha256:sha(manifest)}]}));
+  const archive=registryFixture({'package.json':manifest}),integrity='sha512-'+createHash('sha512').update(archive).digest('base64'),metadata=JSON.stringify({name,version,gitHead:PI_ROUTE_COMMIT,repository:'https://github.com/earendil-works/pi',dist:{integrity,tarball:'https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.7.0.tgz'}});
+  const ref=(file:string,b:Buffer|string)=>({path:file,bytes:Buffer.byteLength(b),sha256:sha(b)});
+  put('supp/registry.tgz',archive);put('supp/metadata.json',metadata);put('supp/objects/'+sha(license)+'.txt',license);
+  const entry={name,version,provenance:{gitHead:PI_ROUTE_COMMIT,noticeUrl:'https://raw.githubusercontent.com/earendil-works/pi/'+PI_ROUTE_COMMIT+'/LICENSE',archiveUrl:'https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.7.0.tgz',archiveIntegrity:integrity},registryOriginals:{archive:ref('registry.tgz',archive),metadata:ref('metadata.json',metadata)},files:[{sourceOrigin:'source-archive',sourcePath:'LICENSE',object:'objects/'+sha(license)+'.txt',sha256:sha(license)}]};
+  const lock=Buffer.from(JSON.stringify({lockfileVersion:1,packages:{[name]:[name+'@'+version,integrity]}}));
+  // The Pi identity alone must not select the larger read: no verified attestation is present.
+  const oversized=Buffer.alloc(NOTICE_SOURCE_ARCHIVE_PACKED_BYTES+1);
+  put('supp/source.tgz',oversized);put('supp/index.json',JSON.stringify({schemaVersion:1,entries:[{...entry,sourceOriginals:{repository:'https://github.com/earendil-works/pi',commit:PI_ROUTE_COMMIT,url:'https://codeload.github.com/earendil-works/pi/tar.gz/'+PI_ROUTE_COMMIT,packageDirectory:'',archive:ref('source.tgz',oversized)}}]}));
+  const stage=path.join(root,'stage');assert.throws(()=>attachPhysicalNotices(stage,[path.join(root,'supp')],lock),/Notice archive reference invalid/);assert.equal(existsSync(path.join(stage,'provenance/terms')),false);
+  // Replay selects the same route, so a retained unattested source ref above 16 MiB stays rejected.
+  const small=registryFixture({'LICENSE':license},PI_ROUTE_PREFIX);put('supp/source.tgz',small);put('supp/index.json',JSON.stringify({schemaVersion:1,entries:[{...entry,sourceOriginals:{repository:'https://github.com/earendil-works/pi',commit:PI_ROUTE_COMMIT,url:'https://codeload.github.com/earendil-works/pi/tar.gz/'+PI_ROUTE_COMMIT,packageDirectory:'',archive:ref('source.tgz',small)}}]}));
+  attachPhysicalNotices(stage,[path.join(root,'supp')],lock);verifyPhysicalNotices(stage,true);
+  const indexPath=path.join(stage,'provenance/terms/index.json'),retained=JSON.parse(readFileSync(indexPath,'utf8')),sourceRef=retained.entries[0].supplements[0].sourceOriginals.archive;
+  sourceRef.bytes=NOTICE_SOURCE_ARCHIVE_PACKED_BYTES+1;writeFileSync(indexPath,JSON.stringify(retained));
+  assert.throws(()=>verifyPhysicalNotices(stage,true),/Invalid registry notice retained reference/);
  }finally{rmSync(root,{recursive:true,force:true});}
 });

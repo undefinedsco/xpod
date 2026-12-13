@@ -560,7 +560,11 @@ export interface ConsentResumeBannerProps extends LocalizedProps {
   app: AppIdentity
   /** False until a Pod exists: the continue button stays disabled. */
   podReady: boolean
+  /** True when the pending OIDC interaction timed out while managing account/devices. */
+  expired?: boolean
   onContinue(): void
+  /** Called when `expired` is true to return to the requesting app and start fresh. */
+  onRestart?(): void
   onCancel(): void
   /** Replaces the default status sentence. */
   statusText?: ReactNode
@@ -571,7 +575,9 @@ export interface ConsentResumeBannerProps extends LocalizedProps {
 export function ConsentResumeBanner({
   app,
   podReady,
+  expired = false,
   onContinue,
+  onRestart,
   onCancel,
   statusText,
   pending = false,
@@ -580,28 +586,46 @@ export function ConsentResumeBanner({
 }: ConsentResumeBannerProps) {
   const copy = resolvePodSignInCopy(locale, overrides)
   const titleId = useId()
+  const resolvedTitle = expired
+    ? formatCopy(copy.resumeExpiredTitle, { app: app.name })
+    : formatCopy(copy.resumeTitle, { app: app.name })
+  const resolvedStatus = statusText ?? (
+    expired
+      ? formatCopy(podReady ? copy.resumeExpiredReady : copy.resumeExpiredNotReady, { app: app.name })
+      : (podReady ? copy.resumeReady : copy.resumeWaiting)
+  )
   return (
     <section
       aria-labelledby={titleId}
       data-pod-sign-in="consent-resume"
-      className="pod-sign-in flex flex-wrap items-center gap-3 rounded-lg bg-muted px-4 py-3 text-foreground"
+      data-expired={expired ? 'true' : undefined}
+      className={cn(
+        'pod-sign-in flex flex-wrap items-center gap-3 rounded-lg px-4 py-3 text-foreground',
+        expired ? 'border border-destructive/40 bg-destructive/5' : 'bg-muted',
+      )}
     >
       {app.icon ? (
         <span aria-hidden="true" className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg">{app.icon}</span>
       ) : null}
       <div className="flex min-w-0 flex-1 flex-col">
-        <p id={titleId} className="text-sm font-semibold">{formatCopy(copy.resumeTitle, { app: app.name })}</p>
+        <p id={titleId} className={cn('text-sm font-semibold', expired && 'text-destructive')}>{resolvedTitle}</p>
         <p role="status" aria-live="polite" className="text-[13px] text-muted-foreground">
-          {statusText ?? (podReady ? copy.resumeReady : copy.resumeWaiting)}
+          {resolvedStatus}
         </p>
       </div>
       <div className="flex shrink-0 items-center gap-2">
         <button type="button" className={cn(textButtonClass, 'text-primary hover:underline')} disabled={pending} onClick={onCancel}>
           {copy.resumeCancel}
         </button>
-        <ActionButton className="h-11 rounded-lg px-4 text-sm font-medium" busy={pending} disabled={!podReady} onClick={onContinue}>
-          {formatCopy(copy.resumeContinue, { app: app.name })}
-        </ActionButton>
+        {expired ? (
+          <ActionButton className="h-11 rounded-lg px-4 text-sm font-medium" busy={pending} onClick={onRestart ?? onCancel}>
+            {formatCopy(copy.resumeRestart, { app: app.name })}
+          </ActionButton>
+        ) : (
+          <ActionButton className="h-11 rounded-lg px-4 text-sm font-medium" busy={pending} disabled={!podReady} onClick={onContinue}>
+            {formatCopy(copy.resumeContinue, { app: app.name })}
+          </ActionButton>
+        )}
       </div>
     </section>
   )

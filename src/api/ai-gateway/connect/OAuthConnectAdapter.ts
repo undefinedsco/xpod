@@ -34,6 +34,7 @@ export class OAuthConnectCredentialStore {
     secret: ProviderSecret;
     expiresAt?: Date;
     auth?: AuthContext;
+    refreshClaimId?: string;
     metadata?: Record<string, unknown>;
   }): Promise<ConnectCredentialRecord | undefined> {
     const encryptedSecret = await this.vault.seal(
@@ -48,6 +49,7 @@ export class OAuthConnectCredentialStore {
       deployment: input.deployment,
       credentialId: input.current.id,
       expectedVersion: input.current.version,
+      refreshClaimId: input.refreshClaimId,
       auth: input.auth,
       patch: {
         encryptedSecret,

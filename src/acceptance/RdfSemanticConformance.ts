@@ -58,6 +58,8 @@ export interface LocalQleverSemanticHarnessOptions {
   timeoutMs?: number;
 }
 
+export type LocalEmbeddedSemanticHarnessOptions = Pick<LocalQleverSemanticHarnessOptions, 'fixturePath' | 'artifactPath' | 'tempRoot' | 'timeoutMs'>;
+
 export interface PostgresQleverSemanticHarnessOptions {
   fixturePath: string;
   connectionString: string;
@@ -71,9 +73,10 @@ export interface SemanticConformanceReport {
   schemaVersion: 1;
   backend: 'sqlite' | 'pg';
   engine:
+    | 'local-embedded-rdf3x-authority'
     | 'local-qlever-prepared-update-authority'
     | 'pg-qlever-prepared-update-authority'
-    | 'pg-public-rdf-query-authority';
+    | 'pg-embedded-rdf3x-authority';
   status: 'ok' | 'failed';
   caseIds: string[];
   skipped: [];

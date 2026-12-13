@@ -600,6 +600,38 @@ static xpod_rdf_status scan_permutation(
   return XPOD_RDF_STATUS_OK;
 }
 
+static xpod_rdf_status resolve_terms(
+    void* data, const xpod_rdf_term_key* keys, size_t count,
+    const xpod_rdf_snapshot* snapshot, xpod_rdf_term* terms,
+    xpod_rdf_status* statuses) {
+  for (size_t i = 0; i < count; ++i) {
+    statuses[i] = resolve_term(data, keys[i], snapshot, &terms[i]);
+  }
+  return XPOD_RDF_STATUS_OK;
+}
+
+static xpod_rdf_status scan_distinct_graphs(
+    void*, const xpod_rdf_distinct_request* request,
+    xpod_rdf_term_tuple_batch_callback on_batch, void* callback_data) {
+  const auto& scan = request->scan;
+  if (request->distinct_slots != XPOD_RDF_SLOT_GRAPH ||
+      scan.needed_slots != XPOD_RDF_SLOT_GRAPH ||
+      scan.graph_scope.kind != XPOD_RDF_GRAPH_SCOPE_EXACT ||
+      scan.graph_scope.exact_graph != 100 ||
+      scan.access_scope == nullptr ||
+      scan.access_scope->denied_graphs_size != 2) {
+    return XPOD_RDF_STATUS_BACKEND_ERROR;
+  }
+  const auto* denied = scan.access_scope->denied_graphs;
+  if (std::find(denied, denied + 2, 99) == denied + 2 ||
+      std::find(denied, denied + 2, 101) == denied + 2) {
+    return XPOD_RDF_STATUS_BACKEND_ERROR;
+  }
+  const xpod_rdf_term_key visible = 100;
+  const xpod_rdf_term_tuple_batch batch{&visible, 1, 1};
+  return on_batch(callback_data, &batch);
+}
+
 int main() {
   xpod_rdf_backend_v1 raw_backend = {};
   raw_backend.abi_version = XPOD_RDF_PHYSICAL_BACKEND_ABI_VERSION;
@@ -608,6 +640,8 @@ int main() {
   raw_backend.decode_qlever_id = decode_qlever_id;
   raw_backend.lookup_term = lookup_term;
   raw_backend.resolve_term = resolve_term;
+  raw_backend.resolve_terms = resolve_terms;
+  raw_backend.distinct_scan = scan_distinct_graphs;
   raw_backend.estimate_scan = estimate_scan;
   raw_backend.scan_permutation = scan_permutation;
   raw_backend.term_key_encoding = XPOD_RDF_TERM_KEY_ENCODING_QLEVER_VALUE_ID_BITS;
@@ -740,6 +774,23 @@ int main() {
       !hasGraph(mismatched_source_scan, 100)) {
     return 11;
   }
+  request.source_scope = {};
+  request.graph_scope = {XPOD_RDF_GRAPH_SCOPE_EXACT, 100, {}, nullptr, 0};
+  const xpod_rdf_term_key denied_graph = 101;
+  xpod_rdf_access_scope access_scope = {};
+  access_scope.denied_graphs = &denied_graph;
+  access_scope.denied_graphs_size = 1;
+  request.access_scope = &access_scope;
+  xpod::qlever::XpodQleverPhysicalIndex scoped_index(planner_context);
+  const auto catalog = xpod::qlever::physicalNamedGraphCatalog(
+      scoped_index, GraphFilter::Blacklist(Id::fromBits(3000)));
+  if (catalog.status != XPOD_RDF_STATUS_OK ||
+      catalog.graph_iris != std::vector<std::string>{"urn:graphs/visible"}) {
+    return 12;
+  }
+  const auto empty = xpod::qlever::physicalNamedGraphCatalog(
+      scoped_index, GraphFilter::Whitelist({}));
+  if (empty.status != XPOD_RDF_STATUS_OK || !empty.graph_iris.empty()) return 13;
   return 0;
 }
 `, 'utf8');

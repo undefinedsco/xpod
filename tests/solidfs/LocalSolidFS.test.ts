@@ -99,6 +99,24 @@ describe('LocalSolidFS', () => {
     expect(synced).toEqual(manifest.changes);
   });
 
+  it('takes the direct baseline after replay changes the mounted workspace', async () => {
+    const synced: SolidFsChange[] = [];
+    solidfs = new LocalSolidFS({
+      workRoot,
+      syncer: {
+        async initializeWorkspace(workspace): Promise<void> {
+          await writeFile(path.join(workspace.cwd, 'data.ttl'), '<#pod> <http://schema.org/name> "Replayed" .\n');
+        },
+        async sync(change): Promise<void> {
+          synced.push(change);
+        },
+      },
+    });
+    const workspace = await solidfs.prepare({ workspace: pathToFileUrl(workspaceRoot), projection: 'direct' });
+    expect((await workspace.commit()).changes).toEqual([]);
+    expect(synced).toEqual([]);
+  });
+
   it('lets syncers opt into text paths for direct projection tracking', async () => {
     const synced: SolidFsChange[] = [];
     solidfs = new LocalSolidFS({

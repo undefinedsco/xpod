@@ -1,6 +1,8 @@
-# Default Agent 设计文档
+# Default Agent 历史设计
 
-## 概述
+本文存档原 Claude Code SDK 降级设计。该入口已退役。当前的 Chat、内置模型与外部执行器入口见 [Pi 迁移的实现与验收](pi-runtime-migration.md)。
+
+## 原方案概述
 
 当用户没有配置 AI provider/密钥或配置不可用时，系统降级到 Default Agent。Default Agent 基于 Claude Code SDK，具备读写用户 Pod 的能力，核心职责是帮助用户完成初始化配置和数据收纳。
 

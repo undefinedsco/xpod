@@ -36,4 +36,23 @@ describe('CSS locking policy', () => {
     expect(override?.overrideParameters).not.toHaveProperty('expiration');
     expect(override?.overrideParameters).not.toHaveProperty('locker');
   });
+
+  it('drains Cloud Pod mutations before closing the RDF authority and Redis clients', async () => {
+    const config = JSON.parse(await readFile('config/cloud.json', 'utf8')) as {
+      '@graph': Array<{
+        overrideInstance?: { '@id': string };
+        overrideParameters?: {
+          handlers?: Array<{ '@type': string; finalizable: { '@id': string } }>;
+        };
+      }>;
+    };
+    const finalizer = config['@graph'].find((entry) =>
+      entry.overrideInstance?.['@id'] === 'urn:solid-server:default:CleanupFinalizer');
+    expect(finalizer?.overrideParameters?.handlers).toEqual([
+      'urn:undefineds:xpod:PodLifecycleLocker',
+      'urn:undefineds:xpod:SolidRdfDataAccessor',
+      'urn:solid-server:default:ResourceLocker',
+      'urn:undefineds:xpod:RedisInternalKeyValueStorage',
+    ].map((id) => ({ '@type': 'FinalizableHandler', finalizable: { '@id': id } })));
+  });
 });

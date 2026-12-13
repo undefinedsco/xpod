@@ -92,7 +92,7 @@ test('the workflow runner commit may differ from the product tag, but the guard 
   assert.throws(() => validateDesktopRelease(forged), /tag commit does not match/);
 });
 
-test('every build, artifact, and native source binding uses the verified tag commit', () => {
+test('every desktop build and artifact uses the verified tag commit', () => {
   const release = desktopWorkflow();
   const build = release.jobs.build_desktop_macos;
   const checkout = build.steps.find(step => step.uses === 'actions/checkout@v4');
@@ -100,9 +100,7 @@ test('every build, artifact, and native source binding uses the verified tag com
     ref: '${{ needs.desktop_guard.outputs.source_sha }}', 'fetch-depth': 0,
   });
   assert.equal(build.env.XPOD_ACCEPTED_SHA, '${{ needs.desktop_guard.outputs.source_sha }}');
-  const retain = build.steps.find(step => step.run?.includes('retain-qlever-materials.py'));
-  assert.equal(retain.env.QLEVER_SOURCE_SHA, '${{ needs.desktop_guard.outputs.source_sha }}');
-  assert.equal(retain.env.QLEVER_ARTIFACT_SOURCE_RUN_ID, '${{ needs.desktop_guard.outputs.candidate_run_id }}');
+  assert.ok(!build.steps.some(step => step.run?.includes('retain-qlever-materials.py')));
 
   const uploads = build.steps.filter(step => step.uses === 'actions/upload-artifact@v4');
   assert.ok(uploads.length >= 3);

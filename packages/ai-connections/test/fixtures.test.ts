@@ -62,17 +62,38 @@ describe('catalog fixtures', () => {
     expect(openai.offerings.map((offering) => offering.id))
       .toEqual(catalogOfferings('openai').map((offering) => offering.id))
     expect(openai.status).toBe('unconfigured')
+  })
 
-    // The desktop import path is a catalog variant, not something a test invents.
-    const desktop = catalogProvider('openai', { offerings: catalogOfferings('openai', true) })
-    expect(desktop.offerings[0]?.authorizationMethods?.map((method) => method.id))
-      .toEqual(['device-code', 'local-session-import'])
+  it('publishes the dormant OpenAI subscription without a device-code or import entry', () => {
+    const subscription = catalogOffering('openai', 'official-subscription')
+    expect(subscription).toMatchObject({
+      lifecycle: 'unavailable',
+      authModes: ['oauth'],
+      // The prospective public Responses route, never the retired ChatGPT backend.
+      endpoints: [{ protocol: 'responses', baseUrl: 'https://api.openai.com/v1' }],
+    })
+    expect(subscription.authorizationMethods?.map((method) => method.id)).toEqual(['browser-oauth'])
+    expect(JSON.stringify(subscription)).not.toContain('chatgpt.com/backend-api')
   })
 
   it('builds synthetic fixtures with the traits the test names', () => {
     const provider = makeProvider({ id: 'kimi', status: 'available', offerings: [makeOffering({ id: 'api-platform' })] })
     expect(provider).toMatchObject({ id: 'kimi', name: 'Kimi', status: 'available', credentials: [], selectedModels: [] })
     expect(provider.offerings[0]).toMatchObject({ id: 'api-platform', lifecycle: 'active' })
+
+    // An enabled offering is deliberate generic fixture data, stated by the test
+    // itself: there is no fixture or production switch that turns one on.
+    const enabled = makeOffering({
+      id: 'synthetic-subscription',
+      kind: 'oauth-subscription',
+      lifecycle: 'active',
+      authModes: ['oauth'],
+      authorizationMethods: [{
+        id: 'browser-oauth', authMode: 'oauth', connectMode: 'authorizationCodeOAuth', lifecycle: 'active',
+      }],
+    })
+    expect(enabled).toMatchObject({ id: 'synthetic-subscription', lifecycle: 'active' })
+    expect(enabled.authorizationMethods?.[0]).toMatchObject({ id: 'browser-oauth', lifecycle: 'active' })
 
     const credential = makeCredential({ offeringId: 'api-platform', authMode: 'oauth', health: 'healthy' })
     expect(credential).toMatchObject({

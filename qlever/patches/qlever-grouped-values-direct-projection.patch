@@ -1,0 +1,130 @@
+diff --git a/src/parser/ParsedQuery.cpp b/src/parser/ParsedQuery.cpp
+--- a/src/parser/ParsedQuery.cpp
++++ b/src/parser/ParsedQuery.cpp
+@@ -147,6 +147,11 @@
+     }
+   };
+ 
++  const auto isBoundByTrailingValues = [this](const Variable& variable) {
++    return postQueryValuesClause_.has_value() &&
++           ad_utility::contains(postQueryValuesClause_->_inlineValues._variables,
++                                variable);
++  };
+   if (hasSelectClause()) {
+     checkAliasTargetsHaveNoOverlap();
+ 
+@@ -195,7 +200,8 @@
+                 "." + noteForGroupByError));
+           }
+         }
+-        if (!ad_utility::contains(_groupByVariables, var)) {
++        if (!ad_utility::contains(_groupByVariables, var) &&
++            !isBoundByTrailingValues(var)) {
+           throw InvalidSparqlQueryException(absl::StrCat(
+               "Variable ", var.name(), " is selected but not aggregated.",
+               noteForGroupByError));
+@@ -226,7 +232,8 @@
+     }
+ 
+     for (const auto& variable : constructClause().containedVariables()) {
+-      if (!ad_utility::contains(_groupByVariables, variable)) {
++      if (!ad_utility::contains(_groupByVariables, variable) &&
++            !isBoundByTrailingValues(variable)) {
+         throw InvalidSparqlQueryException("Variable " + variable.name() +
+                                           " is used but not aggregated." +
+                                           noteForGroupByError);
+diff --git a/src/parser/sparqlParser/SparqlQleverVisitor.cpp b/src/parser/sparqlParser/SparqlQleverVisitor.cpp
+--- a/src/parser/sparqlParser/SparqlQleverVisitor.cpp
++++ b/src/parser/sparqlParser/SparqlQleverVisitor.cpp
+@@ -349,11 +349,19 @@
+   // The prologue (BASE and PREFIX declarations)  only affects the internal
+   // state of the visitor.
+   visit(ctx->prologue());
+-  auto query =
+-      visitAlternative<ParsedQuery>(ctx->selectQuery(), ctx->constructQuery(),
+-                                    ctx->describeQuery(), ctx->askQuery());
+-
+-  query.postQueryValuesClause_ = visit(ctx->valuesClause());
++  auto values = visit(ctx->valuesClause());
++  auto query = [&]() {
++    if (ctx->selectQuery()) {
++      return visit(ctx->selectQuery(), std::move(values));
++    }
++    if (ctx->constructQuery()) {
++      return visit(ctx->constructQuery(), std::move(values));
++    }
++    auto other = visitAlternative<ParsedQuery>(ctx->describeQuery(),
++                                                ctx->askQuery());
++    other.postQueryValuesClause_ = std::move(values);
++    return other;
++  }();
+ 
+   query._originalString = ctx->getStart()->getInputStream()->toString();
+ 
+@@ -473,7 +481,8 @@
+ }
+ 
+ // ____________________________________________________________________________________
+-ParsedQuery Visitor::visit(Parser::ConstructQueryContext* ctx) {
++ParsedQuery Visitor::visit(Parser::ConstructQueryContext* ctx,
++                           std::optional<Values> trailingValues) {
+   ParsedQuery query;
+   query.datasetClauses_ =
+       setAndGetDatasetClauses(visitVector(ctx->datasetClause()));
+@@ -491,6 +500,7 @@
+     query._rootGraphPattern._graphPatterns.emplace_back(
+         toGraphPattern(query.constructClause().triples_));
+   }
++  query.postQueryValuesClause_ = std::move(trailingValues);
+   query.addSolutionModifiers(visit(ctx->solutionModifier()),
+                              makeInternalVariableGenerator());
+ 
+@@ -1602,11 +1612,13 @@
+ }
+ 
+ // ____________________________________________________________________________________
+-ParsedQuery Visitor::visit(Parser::SelectQueryContext* ctx) {
++ParsedQuery Visitor::visit(Parser::SelectQueryContext* ctx,
++                           std::optional<Values> trailingValues) {
+   parsedQuery_._clause = visit(ctx->selectClause());
+   parsedQuery_.datasetClauses_ =
+       setAndGetDatasetClauses(visitVector(ctx->datasetClause()));
+   visitWhereClause(ctx->whereClause(), parsedQuery_);
++  parsedQuery_.postQueryValuesClause_ = std::move(trailingValues);
+   parsedQuery_.addSolutionModifiers(visit(ctx->solutionModifier()),
+                                     makeInternalVariableGenerator());
+   return parsedQuery_;
+@@ -1617,9 +1629,9 @@
+   ParsedQuery& query = parsedQuery_;
+   query._clause = visit(ctx->selectClause());
+   visitWhereClause(ctx->whereClause(), query);
++  query.postQueryValuesClause_ = visit(ctx->valuesClause());
+   query.addSolutionModifiers(visit(ctx->solutionModifier()),
+                              makeInternalVariableGenerator());
+-  query.postQueryValuesClause_ = visit(ctx->valuesClause());
+   if (query.selectClause().isAsterisk() && query.postQueryValuesClause_) {
+     query.registerVariablesVisibleInQueryBody(
+         query.postQueryValuesClause_->_inlineValues._variables);
+diff --git a/src/parser/sparqlParser/SparqlQleverVisitor.h b/src/parser/sparqlParser/SparqlQleverVisitor.h
+--- a/src/parser/sparqlParser/SparqlQleverVisitor.h
++++ b/src/parser/sparqlParser/SparqlQleverVisitor.h
+@@ -209,7 +209,8 @@
+   // ___________________________________________________________________________
+   void visit(Parser::PrefixDeclContext* ctx);
+ 
+-  ParsedQuery visit(Parser::SelectQueryContext* ctx);
++  ParsedQuery visit(Parser::SelectQueryContext* ctx,
++                    std::optional<parsedQuery::Values> trailingValues = std::nullopt);
+ 
+   parsedQuery::Subquery visit(Parser::SubSelectContext* ctx);
+ 
+@@ -221,7 +222,8 @@
+ 
+   Alias visit(Parser::AliasWithoutBracketsContext* ctx);
+ 
+-  ParsedQuery visit(Parser::ConstructQueryContext* ctx);
++  ParsedQuery visit(Parser::ConstructQueryContext* ctx,
++                    std::optional<parsedQuery::Values> trailingValues = std::nullopt);
+ 
+   ParsedQuery visit(Parser::DescribeQueryContext* ctx);
+ 

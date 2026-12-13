@@ -78,7 +78,7 @@ await withStagedProducerInput(originalProducerInput, path.join(packageRoot, '.te
   writeFileSync(path.join(stage, 'LICENSES.txt'), 'This artifact contains materials with separate licenses.\nXpod-owned source: MIT, original terms in LICENSE.\nThe assembled AgentFS native helper has no asserted aggregate SPDX license here; consult the preserved native collection/declarations and AgentFS notices under licenses/native and licenses/agentfs.\nThe public CLI client and vendored drizzle-orm retain their original notices and source provenance.\nPackaging or hash verification does not grant artifact review clearance.\n');
   const inputs = Object.keys(JSON.parse(readFileSync(metadata, 'utf8')).inputs) as string[];
   if (inputs.some(p => /(?:@solid\/community-server|src\/(?:api|storage)|inngest)/.test(p))) { throw new Error('AFS bundle contains service inputs'); }
-  await buildObserver.phase('module-notices', () => collectAfsJavascriptMaterials({ buildTools: producerInput.tools, packageRoot, repoRoot, destination: path.join(stage, 'licenses/javascript-afs'), target,
+  await buildObserver.phase('module-notices', () => collectAfsJavascriptMaterials({ buildTools: producerInput.tools, packageRoot, repoRoot, destination: path.join(stage, 'licenses/javascript-afs'),
     library: path.join(stage, 'dist/library.cjs'), libraryMetafile: metadata,
     commands: path.join(stage, 'dist/command-host.mjs'), commandsMetafile: clientBuild.physicalCommandMetafile, commandInputPaths: clientBuild.commandInputPaths,
     producer, vendoredRoots: vendoredPackages.map(vendor => vendor.stageRoot!) }));

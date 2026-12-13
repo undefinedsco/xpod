@@ -1,12 +1,17 @@
 import Redis from 'ioredis';
 import { getLoggerFor } from 'global-logger-factory';
+import { RedisWorkloadLeaseStore, type WorkloadRedisClient } from './RedisWorkloadLeaseStore';
+import { WorkloadAdmission } from './WorkloadAdmission';
 
 import {
   affinityStorageKey,
   cooldownStorageKey,
   createSessionAffinityKeyDeriver,
   isExpired,
+  rotationStorageKey,
+  RotationCursorUnavailableError,
   type CredentialCooldownIdentity,
+  type CredentialRotationIdentity,
   type SessionAffinityKeyDeriver,
   type SessionAffinityEntry,
   type SessionAffinityIdentity,
@@ -30,13 +35,24 @@ export interface RedisSessionAffinityRedisClient {
   get(key: string): Promise<string | null>;
   set(key: string, value: string, ...args: unknown[]): Promise<unknown>;
   del(key: string): Promise<unknown>;
+  eval?: WorkloadRedisClient['eval'];
 }
 
 interface StoredAffinityEntry extends Omit<SessionAffinityEntry, 'expiresAt'> {
   expiresAt?: string;
 }
 
+// INCR and the bounded TTL update run in one script so concurrent replicas get
+// distinct slots and the cursor cannot grow without a lifetime. A single key
+// keeps the script Redis Cluster-safe.
+const rotationCursorScript = `
+local slot = redis.call('INCR', KEYS[1])
+redis.call('PEXPIRE', KEYS[1], ARGV[1])
+return slot
+`;
+
 export class RedisSessionAffinityStore implements SessionAffinityStore {
+  public readonly workloadAdmission?: WorkloadAdmission;
   protected readonly logger = getLoggerFor(this);
   private readonly client: RedisSessionAffinityRedisClient;
   private readonly ownClient: Redis | undefined;
@@ -62,6 +78,11 @@ export class RedisSessionAffinityStore implements SessionAffinityStore {
     } else {
       this.client = options.client;
     }
+    if (this.client.eval) {
+      this.workloadAdmission = new WorkloadAdmission(new RedisWorkloadLeaseStore({
+        eval: this.client.eval.bind(this.client),
+      }, this.prefix));
+    }
   }
 
   public async finalize(): Promise<void> {
@@ -81,6 +102,10 @@ export class RedisSessionAffinityStore implements SessionAffinityStore {
 
   public cooldownKey(input: CredentialCooldownIdentity): string {
     return cooldownStorageKey(input, this.keyDeriver);
+  }
+
+  public rotationKey(input: CredentialRotationIdentity): string {
+    return rotationStorageKey(input);
   }
 
   public async get(input: SessionAffinityIdentity): Promise<SessionAffinityEntry | undefined> {
@@ -127,6 +152,20 @@ export class RedisSessionAffinityStore implements SessionAffinityStore {
 
   public async setCooldown(input: CredentialCooldownIdentity & { until: Date }): Promise<void> {
     await this.setWithTtl(this.toKey(this.cooldownKey(input)), input.until.toISOString(), input.until);
+  }
+
+  public async nextRotationSlot(input: CredentialRotationIdentity): Promise<number> {
+    const evalScript = this.client.eval?.bind(this.client);
+    if (!evalScript) {
+      throw new RotationCursorUnavailableError('AI gateway Redis client does not support atomic rotation');
+    }
+    const key = this.toKey(this.rotationKey(input));
+    const reply = await evalScript(rotationCursorScript, 1, key, Math.max(1, this.ttlMs));
+    const slot = typeof reply === 'number' ? reply : Number(reply);
+    if (!Number.isSafeInteger(slot) || slot < 1) {
+      throw new RotationCursorUnavailableError('AI gateway Redis rotation returned an invalid slot');
+    }
+    return slot - 1;
   }
 
   public debugAffinityKey(input: SessionAffinityIdentity): string {

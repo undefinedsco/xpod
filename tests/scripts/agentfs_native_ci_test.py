@@ -1388,7 +1388,7 @@ class NativeReuseTests(unittest.TestCase):
                     entries['xpod-cli-unit-' + target + '.tar.gz'] = output.getvalue()
                     native = json.loads(entries['native-receipt.json']); native.update(target=target, helperSha256=hashlib.sha256(helper).hexdigest())
                     status = dict(platform='linux', helperPresent=True, helperPath='/opt/install/helper/agentfs-pod', pendingOperations=0)
-                    runtime = dict(nodeVersion='v22.21.1', bunAbsentFromPath=True, runtime='node', status=status, neededSonames=needed, ldd=loaded, highestGlibcRequirement='2.36')
+                    runtime = dict(nodeVersion='v24.23.0', bunAbsentFromPath=True, runtime='node', status=status, neededSonames=needed, ldd=loaded, highestGlibcRequirement='2.36')
                     sdk = dict(osRelease='debian 12', glibc='glibc 2.36', machine='aarch64' if arch == 'arm64' else 'x86_64')
                     final = json.loads(entries['final.json']); final.update(target=target, nativeReceipt=native, archiveSHA256=hashlib.sha256(output.getvalue()).hexdigest(),
                         bunAssetSHA256=a.BUN_TARGET_SHA[target], sdkBefore=sdk, sdkAfter=sdk, bookwormImage=a.BOOKWORM_IMAGE, runtimeAdmission=runtime)
@@ -1397,7 +1397,7 @@ class NativeReuseTests(unittest.TestCase):
                     metadata = dict(record=runtime, stages={})
                     for name in ['runtime-extract', 'runtime-readelf', 'runtime-dynamic', 'runtime-launcher-version', 'runtime-helper-version', 'runtime-status', 'runtime-ldd', 'runtime-node-version']:
                         raw = {'runtime-readelf': b'  0000: Name: GLIBC_2.36 Flags: none Version: 1', 'runtime-dynamic': dynamic.encode(), 'runtime-ldd': (runtime['ldd'] + '\n').encode(),
-                               'runtime-status': json.dumps(dict(ok=True, data=status)).encode(), 'runtime-node-version': b'v22.21.1\n'}.get(name, b'owned unit closed stage')
+                               'runtime-status': json.dumps(dict(ok=True, data=status)).encode(), 'runtime-node-version': b'v24.23.0\n'}.get(name, b'owned unit closed stage')
                         receipt = json.loads(entries['toolchain.receipt.json']); receipt['rawSHA256'] = hashlib.sha256(raw).hexdigest()
                         entries[name + '.raw.log'] = raw; entries[name + '.receipt.json'] = json.dumps(receipt).encode()
                         if name != 'runtime-extract': metadata['stages'][name] = dict(receiptSha256=hashlib.sha256(entries[name + '.receipt.json']).hexdigest(), rawSha256=hashlib.sha256(raw).hexdigest())

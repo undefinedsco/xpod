@@ -208,7 +208,7 @@ export function XpodUserCard() {
           data-avatar-card="true"
           data-selected-pod-url={podUrl}
           style={cardStyle}
-          className={`fixed z-50 overflow-y-auto rounded-xl border border-border/40 bg-card text-card-foreground shadow-xl shadow-black/10 ${cardStyle ? '' : 'invisible'}`}
+          className={`fixed z-[70] overflow-y-auto rounded-xl border border-border/40 bg-card text-card-foreground shadow-xl shadow-black/10 ${cardStyle ? '' : 'invisible'}`}
         >
           <div>
             <div className="flex items-start gap-5 px-6 pb-5 pt-6">

@@ -14,7 +14,7 @@ export function readBoundedJsonBody(
   options: ReadBoundedJsonBodyOptions,
 ): Promise<BoundedJsonBodyResult> {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const chunks: Buffer[] = [];
     let bytes = 0;
     let settled = false;
 
@@ -41,11 +41,12 @@ export function readBoundedJsonBody(
         return;
       }
       bytes += chunkBytes;
-      body += chunk;
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       options.onBufferedBytes?.(bytes);
     }
 
     function onEnd(): void {
+      const body = Buffer.concat(chunks, bytes).toString('utf8');
       if (!body.trim()) {
         settle({ ok: true, value: {} });
         return;

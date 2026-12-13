@@ -5,7 +5,7 @@ const { spawnSync } = require('node:child_process');
 const repository = path.resolve(__dirname, '../../..');
 const inside = (root, value) => value === root || value.startsWith(root + path.sep);
 function prepare(parent) {
-  if (process.versions.bun || process.versions.node.split('.')[0] !== '22') throw new Error('Verifier tooling requires actual Node 22');
+  if (process.versions.bun || process.versions.node.split('.')[0] !== '24') throw new Error('Verifier tooling requires actual Node 24');
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json')));
   const { resolveCatalogManifest } = require('../../../scripts/prepare-package-manifest.cjs');
   const rootManifest = resolveCatalogManifest(JSON.parse(fs.readFileSync(path.join(repository, 'package.json'))));
