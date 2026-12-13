@@ -1,3 +1,4 @@
+import { cloudReferencePgCssRunner } from './cloudReferencePgCssRunner';
 import path from 'path';
 import { randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
@@ -5,7 +6,6 @@ import { getFreePortForWildcard } from '../../src/runtime/port-finder';
 import { startXpodRuntime, type XpodRuntimeHandle, type XpodRuntimeOptions } from '../../src/runtime/XpodRuntime';
 import { resolveTestRuntimeTransport } from './runtimeTransport';
 import { isPortConflict, withRuntimeStartLock } from './testRuntime';
-import { FAKE_QLEVER_LOCAL_RUNTIME_COMMAND } from './qleverRuntime';
 
 /** Derive test environment from this attempt's locked, immutable listener plan. */
 export type TestPortPlanEnvFactory = (
@@ -98,9 +98,6 @@ export class XpodTestStack {
       // models.dev network dependencies from the developer/runner environment.
       CSS_REDIS_CLIENT: '',
       XPOD_MODELS_DEV_URL: 'data:application/json,%7B%7D',
-      ...(mode === 'local' ? {
-        XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: FAKE_QLEVER_LOCAL_RUNTIME_COMMAND,
-      } : {}),
       // A local test runtime is its own issuer unless the test explicitly
       // supplies an external IdP.
       ...(runtimeBaseUrl ? { SOLID_OIDC_ISSUER: runtimeBaseUrl } : {}),
@@ -123,6 +120,7 @@ export class XpodTestStack {
     try {
       this.runtime = await startXpodRuntime({
         mode: mode as 'local' | 'cloud',
+        ...(mode === 'cloud' && !process.env.XPOD_FULL_POSTGRES_IMAGE ? { cssRunner: cloudReferencePgCssRunner } : {}),
         open: true,
         transport,
         runtimeRoot,

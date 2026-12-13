@@ -97,9 +97,9 @@ def main():
  (output/'graph.original.json').write_text(json.dumps(plan,indent=2));supervisor=load('isolated_supervisor','scripts/agentfs-native-ci/supervise.py');parent=load('isolated_api_parent','scripts/api-module-producer.py')
  home=output/'home';home.mkdir();tmp=output/'tmp';tmp.mkdir();env=transport_environment(os.environ,home,tmp,output/'bun-cache')
  node=shutil.which('node')
- if not node:raise ValueError('Actual Node22 env-proxy support required')
+ if not node:raise ValueError('Actual Node24 env-proxy support required')
  node=str(Path(node).resolve());proxy_probe="if(!process.versions.node.startsWith('22.'))process.exit(2);process.stdout.write(JSON.stringify({node:process.versions.node,envProxyFlagAccepted:true}))"
- rows=[('node22-env-proxy-support',[node,'--use-env-proxy','-e',proxy_probe],'',10),*rows]
+ rows=[('node24-env-proxy-support',[node,'--use-env-proxy','-e',proxy_probe],'',10),*rows]
  result=dict(sourceSha=args.source_sha,target=args.target,checkout=str(source),completed=False,sourceVerified=False,toolchainVerified=False,inputUniverseCaptured=False,forwardedTransportKeys=[key for key in ['HTTP_PROXY','HTTPS_PROXY','NO_PROXY'] if key in env],steps=[],pending=plan['pending']);end=time.monotonic()+3000
  try:
   for label,argv,cwd,cap in rows:

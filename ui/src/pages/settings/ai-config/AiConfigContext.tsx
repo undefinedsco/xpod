@@ -14,7 +14,7 @@ import { useXpodSolidRuntime } from '../../../solid/useXpodSolidRuntime';
 import { aiModelResource, AI_MODEL_CLASS_DEFAULT_CAPABILITY, toAIModelClassUri, toAIModelCapabilityUri, toAIModelCapabilityName } from '@undefineds.co/models';
 import { aiConfigModelRef } from '@undefineds.co/models/ai-config';
 import { AiConnectionsRequestError, type AiGatewayCatalogModel, type AiGatewayModel } from '@undefineds.co/ai-connections/client';
-import { createXpodAiConnectionsPodStore } from '../../../extensions/XpodAiConnectionsPodStore';
+import { createXpodAiConnectionsPodStore, podModelReference } from '../../../extensions/XpodAiConnectionsPodStore';
 
 interface AiConfigContextValue {
   config?: AiConfigPolicy;
@@ -200,6 +200,14 @@ export interface AiConfigModelOption {
   owner: string;
   ref: string;
   capabilities: string[];
+  /**
+   * Gateway-issued request id confirmed for exactly this owner+model.
+   *
+   * A bare model id cannot select one owner when two connections publish the
+   * same id; this qualifier can. It is deliberately separate from `ref`: the
+   * saved Pod reference and its provider stay the exact assignment identity.
+   */
+  routeId?: string;
 }
 
 /**
@@ -210,15 +218,22 @@ export interface AiConfigModelOption {
  * capability set. Folding them keeps the union of both, so an embedding model
  * stays recognizable and a chat model keeps every mark the catalog declares.
  *
- * The folded row is named by its model id, not by the resource it lives in: the
- * assignment is persisted as a reference built from `provider + id`, so a
- * resource-shaped id here would be stored as the model's name.
+ * The Pod supplies the resource key for assignments. Routing metadata comes from
+ * the published projection for the same owner and model.
  */
 // eslint-disable-next-line react-refresh/only-export-components -- pure helper exported for focused tests and model assignment controls.
 export function mergeModelCatalog(catalog: AiGatewayModel[], published: AiGatewayModel[]): AiGatewayModel[] {
   const merged = new Map<string, AiGatewayModel>()
   const keyOf = (model: AiGatewayModel): string => `${model.provider}\u0000${modelCatalogId(model.id)}`
-  for (const model of [...catalog, ...published]) {
+  const routes = new Map<string, Set<string>>()
+  for (const model of published) {
+    if (!model.routeId) continue
+    const key = keyOf(model)
+    const ids = routes.get(key) ?? new Set<string>()
+    ids.add(model.routeId)
+    routes.set(key, ids)
+  }
+  for (const model of [...catalog, ...published.map(model => ({ ...model, resourceId: undefined }))]) {
     const key = keyOf(model)
     const existing = merged.get(key)
     if (!existing) {
@@ -240,6 +255,11 @@ export function mergeModelCatalog(catalog: AiGatewayModel[], published: AiGatewa
         : {}),
     })
   }
+  for (const [key, model] of merged) {
+    const ids = routes.get(key)
+    if (ids?.size === 1) model.routeId = ids.values().next().value
+    else delete model.routeId
+  }
   return [...merged.values()]
 }
 
@@ -249,25 +269,105 @@ function modelCatalogId(id: string): string {
   return fragment >= 0 ? id.slice(fragment + 1) : id
 }
 
-// eslint-disable-next-line react-refresh/only-export-components -- covered by focused tests and shared with non-component panels.
+// eslint-disable-next-line react-refresh/only-export-components -- pure helper exported for focused tests and model assignment controls.
 export function toAiConfigModelOptions(models: AiGatewayModel[], podUrl: string): AiConfigModelOption[] {
-  return models.map((model) => {
+  return models.flatMap((model) => {
+    const resourceId = model.resourceId ?? aiModelResource.parseRef(aiConfigModelRef(model.provider, model.id))?.resourceId;
+    const ref = resourceId && podModelReference(podUrl, resourceId);
+    if (!ref) return [];
     const capabilities = [...(model.capabilities ?? [])];
     const modelClass = model.modelType ? toAIModelClassUri(model.modelType) : undefined;
     const defaultCapability = modelClass ? AI_MODEL_CLASS_DEFAULT_CAPABILITY[modelClass] : undefined;
     if (defaultCapability && !capabilities.some(value => toAIModelCapabilityUri(value) === defaultCapability)) {
       capabilities.push(toAIModelCapabilityName(defaultCapability)!);
     }
-    const resourceRef = aiModelResource.parseRef(aiConfigModelRef(model.provider, model.id));
-    if (!resourceRef) throw new Error('Invalid AI model resource reference');
-    return {
+    return [{
       id: model.id,
       displayName: model.displayName,
       owner: model.provider,
-      ref: aiModelResource.buildIri(podUrl, { id: resourceRef.resourceId }),
+      ref,
       capabilities,
-    };
+      ...(model.routeId ? { routeId: model.routeId } : {}),
+    }];
   });
+}
+
+/** Identity facts a bounded probe needs to address one model owner. */
+export interface AiConfigModelRoute {
+  id: string;
+  owner?: string;
+  /** Gateway-issued qualifier, confirmed for exactly this owner+model. */
+  routeId?: string;
+}
+
+/**
+ * The wire id a probe may send, or `undefined` when the raw id is known to be
+ * shared by more than one owner and no qualifier was confirmed for this owner.
+ *
+ * A route is read from this exact owner+model only: two providers that publish
+ * the same raw id remain distinct models, and a sibling owner's route is never
+ * borrowed. Conflicting routes for the same owner+model are not "confirmed"
+ * either. Without any qualifier the old unit-owner behaviour is kept by sending
+ * the raw id; only an already ambiguous raw id is refused, because no probe
+ * could prove which owner it reached.
+ */
+// eslint-disable-next-line react-refresh/only-export-components -- pure helper shared by the settings and Pod pages.
+export function confirmedModelRoute(
+  model: AiConfigModelRoute,
+  models: ReadonlyArray<AiConfigModelRoute>,
+): string | undefined {
+  const owner = model.owner?.trim() || undefined;
+  const routes = new Set<string>();
+  if (model.routeId) routes.add(model.routeId);
+  if (owner) {
+    // A route is only confirmed for the same owner+model. Another owner's
+    // qualifier - even for the identical raw id - is a different identity.
+    for (const candidate of models) {
+      if (candidate.id === model.id
+        && candidate.routeId
+        && (candidate.owner?.trim() || undefined) === owner) {
+        routes.add(candidate.routeId);
+      }
+    }
+  }
+  if (routes.size === 1) return [...routes][0];
+  if (routes.size > 1) return undefined;
+  // Without a qualifier only a unit-owner raw id keeps the old safe behaviour;
+  // an id another owner also publishes cannot be addressed individually.
+  const sharedById = models.some((candidate) => candidate.id === model.id
+    && (candidate.owner?.trim() || undefined) !== owner);
+  return sharedById ? undefined : model.id;
+}
+
+export interface AiConfigModelProbe {
+  id: string;
+  capabilities: string[];
+}
+
+/** The bounded readiness probe for a purpose assignment, or `undefined` when it cannot be addressed. */
+// eslint-disable-next-line react-refresh/only-export-components -- pure helper shared by the settings and Pod pages.
+export function aiConfigModelProbe(
+  model: AiConfigModelRoute & { capabilities: string[] },
+  routeFacts: ReadonlyArray<AiConfigModelRoute>,
+): AiConfigModelProbe | undefined {
+  const id = confirmedModelRoute(model, routeFacts);
+  return id ? { id, capabilities: model.capabilities } : undefined;
+}
+
+/**
+ * Every identity fact a purpose probe may consult: the selectable Pod models
+ * plus the deployment directory, which can hold the same raw id under another
+ * owner even when that row is not itself a purpose option.
+ */
+// eslint-disable-next-line react-refresh/only-export-components -- pure helper shared by the settings and Pod pages.
+export function aiConfigRouteFacts(
+  models: ReadonlyArray<AiConfigModelOption>,
+  catalog: ReadonlyArray<AiGatewayCatalogModel> = [],
+): AiConfigModelRoute[] {
+  return [
+    ...models,
+    ...catalog.map(({ id, provider, routeId }) => ({ id, owner: provider, routeId })),
+  ];
 }
 
 // eslint-disable-next-line react-refresh/only-export-components -- pure helper exported for focused tests and model assignment controls.

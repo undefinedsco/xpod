@@ -27,11 +27,14 @@ export type McpServerConfig = {
 };
 
 /**
- * 执行器类型（SDK 类型）
+ * 执行器类型（持久化与准入标识）
  *
- * 只支持有完整 Agent SDK 的供应商：
- * - codebuddy: @tencent-ai/agent-sdk
- * - claude: @anthropic-ai/claude-agent-sdk
+ * - codebuddy: @tencent-ai/agent-sdk，进程内 SDK 执行器
+ * - claude: 仅由经过审核的官方 Claude ACP 适配器执行（
+ *   src/api/runs/createReviewedAcpInstallation.ts），不存在进程内 SDK 实现，
+ *   也不接受未审核的启动方式。
+ *
+ * 这些值同时是 Pod .meta runtimeKind 与 Run runner 引用的已接受标识，不能删除。
  *
  * 不支持的原因：
  * - OpenAI: 没有完整的 Agent SDK，Codex CLI 通过 ACP runner 接入，不走这里
@@ -75,6 +78,8 @@ export interface AIConnectionInvocationConfig {
   apiKey: string;
   /** ISO timestamp after which the delegated credential must be refreshed */
   expiresAt?: string;
+  /** Short-lived proof carried only on a request from the local execution device. */
+  localExecutionProof?: string;
   /** Optional model routed through the gateway */
   model?: string;
 }

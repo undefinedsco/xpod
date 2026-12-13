@@ -1,7 +1,5 @@
-import {
-  OpenAiCompatibleRuntimeAdapter,
-  type ProviderRuntimeAdapterOptions,
-} from './ProviderRuntimeAdapter';
+import { PiCompatibleChatRuntimeAdapter } from './PiCompatibleChatRuntimeAdapter';
+import type { ProviderRuntimeAdapterOptions } from './ProviderRuntimeAdapter';
 import {
   createDefaultProviderRegistry,
   type ProviderOfferingDescriptor,
@@ -16,7 +14,7 @@ export interface KimiRuntimeAdapterOptions extends ProviderRuntimeAdapterOptions
   provider?: ProviderDescriptor;
 }
 
-export class KimiRuntimeAdapter extends OpenAiCompatibleRuntimeAdapter {
+export class KimiRuntimeAdapter extends PiCompatibleChatRuntimeAdapter {
   public constructor(options: KimiRuntimeAdapterOptions = {}) {
     const provider = options.provider ?? createDefaultProviderRegistry().requireProvider('kimi');
     super({
@@ -32,6 +30,7 @@ export class KimiRuntimeAdapter extends OpenAiCompatibleRuntimeAdapter {
       supportsDeveloperMessages: false,
       allowToolChoiceRequired: true,
       preserveReasoningContent: true,
+      preserveCompatibleMessageFields: true,
       reasoningEffortMapper: (effort, request, model) => mapKimiReasoningEffort(effort, request, model),
       fallbackReasoningBody: (effort, request, model) => fallbackKimiThinking(effort, request, model),
       chatBodyTransform: (body, input) => normalizeKimiCodeBody(body, input.credential?.baseUrl),

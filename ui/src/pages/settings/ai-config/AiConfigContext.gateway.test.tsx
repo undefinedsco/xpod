@@ -5,14 +5,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   fetch: vi.fn<typeof fetch>(),
-  models: [] as Array<{ id: string; provider: string; modelType: 'chat' }>,
+  models: [] as Array<{ id: string; provider: string; modelType: 'chat'; resourceId?: string }>,
   config: { models: {} as Record<string, string> },
   webId: 'https://id.example/alice/profile/card#me',
   currentPod: { podUrl: 'https://id.example/alice/', webId: 'https://id.example/alice/profile/card#me', database: {} },
 }));
 vi.mock('../../../solid/useXpodSolidRuntime', () => ({ useXpodSolidRuntime: () => mocks }));
 vi.mock('../../../api/ai-config', () => ({ fetchAiConfig: async () => ({ config: mocks.config, capabilities: {}, lifecycle: {} }) }));
-vi.mock('../../../extensions/XpodAiConnectionsPodStore', () => ({ createXpodAiConnectionsPodStore: () => ({ listModels: async () => mocks.models }) }));
+vi.mock('../../../extensions/XpodAiConnectionsPodStore', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../extensions/XpodAiConnectionsPodStore')>(),
+  createXpodAiConnectionsPodStore: () => ({ listModels: async () => mocks.models }),
+}));
 
 import { AiConfigProvider, useAiConfig } from './AiConfigContext';
 import * as clientApi from '../../../api/ai-connections';
@@ -26,10 +29,10 @@ beforeEach(() => { mocks.models = []; mocks.config = { models: {} }; vi.clearAll
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe('AI Config authenticated Gateway catalog', () => {
-  it('matches a persisted canonical assignment to the mounted Pod model option', async () => {
+  it.each([undefined, 'openai-official-subscription.ttl#fixture-gpt-acceptance'])('matches the persisted assignment for Pod model key %s', async resourceId => {
     const relative = aiConfigModelRef('openai', 'fixture-gpt-acceptance');
-    const canonical = aiModelResource.buildIri(mocks.currentPod.podUrl, { id: aiModelResource.parseRef(relative)!.resourceId });
-    mocks.models = [{ id: 'fixture-gpt-acceptance', provider: 'openai', modelType: 'chat' }];
+    const canonical = aiModelResource.buildIri(mocks.currentPod.podUrl, { id: resourceId ?? aiModelResource.parseRef(relative)!.resourceId });
+    mocks.models = [{ id: 'fixture-gpt-acceptance', provider: 'openai', modelType: 'chat', resourceId }];
     mocks.config = { models: { chatModel: canonical } };
     mocks.fetch.mockImplementation(async () => new Response(JSON.stringify({ data: [] }), { headers: { 'content-type': 'application/json' } }));
     function Assignment() {

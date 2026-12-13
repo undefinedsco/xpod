@@ -1,11 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { Quad, Term } from '@rdfjs/types';
 import { Pool } from 'pg';
 import { Parser as SparqlParser } from 'sparqljs';
 import { PostgresRdfEngine } from '../storage/rdf/PostgresRdfEngine';
-import { RdfQuerySparqlEngine } from '../storage/rdf/RdfQuerySparqlEngine';
+import { EmbeddedRdfSparqlEngine } from '../storage/rdf/EmbeddedRdfSparqlEngine';
+import { SolidRdfEngine } from '../storage/rdf/SolidRdfEngine';
+import type { SparqlEngine, SparqlQueryOptions } from '../storage/sparql/SubgraphQueryEngine';
 import {
   RdfSparqlAdapter,
   type RdfSparqlUpdateDelta,
@@ -18,19 +21,55 @@ import {
   buildSemanticReport,
   connectionStringWithSearchPath,
   exactQuadPattern,
-  assertSemanticDefaultDataset,
   makeAccessScope,
   quoteIdentifier,
   runCaseWithEngine,
+  semanticCaseDefaultDataset,
   serializeQuads,
   slug,
   termToSparqlJson,
+  type LocalEmbeddedSemanticHarnessOptions,
   type PostgresPublicSemanticHarnessOptions,
   type SemanticCaseExecutor,
   type SemanticConformanceReport,
   type SemanticFixtureCase,
   type SemanticFixtureModule,
 } from './RdfSemanticConformance';
+
+export async function runLocalEmbeddedSemanticConformance(
+  options: LocalEmbeddedSemanticHarnessOptions,
+): Promise<SemanticConformanceReport> {
+  assertPath('fixturePath', options.fixturePath);
+  assertPath('artifactPath', options.artifactPath);
+  const fixture = require(path.resolve(options.fixturePath)) as SemanticFixtureModule;
+  const tempParent = options.tempRoot ?? os.tmpdir();
+  mkdirSync(tempParent, { recursive: true });
+  const tempRoot = mkdtempSync(path.join(tempParent, 'xpod-embedded-semantic-'));
+  const results: SemanticConformanceReport['results'] = [];
+  const failed: SemanticConformanceReport['failed'] = [];
+  try {
+    for (const [index, testCase] of fixture.semanticConformanceCases.entries()) {
+      const dbPath = path.join(tempRoot, `${index}-${slug(testCase.id)}.sqlite`);
+      try {
+        results.push(await runEmbeddedRdfQuerySemanticCase(
+          new SolidRdfEngine({ index: { path: dbPath } }), testCase, options.timeoutMs,
+          `sqlite:${dbPath}`,
+        ));
+      } catch (error) {
+        failed.push({ caseId: testCase.id, message: error instanceof Error ? error.message : String(error) });
+      }
+    }
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+  const report = buildSemanticReport({
+    backend: 'sqlite', engine: 'local-embedded-rdf3x-authority', caseIds: fixture.REQUIRED_CASES, failed, results,
+    sourceDeniedValidatedBy: 'allowedSourceUrls/deniedSourceUrls resolved by embedded RDF-3X scope',
+  });
+  mkdirSync(path.dirname(options.artifactPath), { recursive: true });
+  writeFileSync(options.artifactPath, `${JSON.stringify(report, null, 2)}\n`);
+  return report;
+}
 
 export async function runPostgresPublicSemanticConformance(
   options: PostgresPublicSemanticHarnessOptions,
@@ -58,7 +97,7 @@ export async function runPostgresPublicSemanticConformance(
           rdfAccelerationProfile: 'pg-hot-operators',
           maintenanceIntervalMs: 0,
         });
-        results.push(await runPublicRdfQuerySemanticCase(
+        results.push(await runEmbeddedRdfQuerySemanticCase(
           engine,
           testCase,
           options.timeoutMs,
@@ -79,29 +118,32 @@ export async function runPostgresPublicSemanticConformance(
 
   const report = buildSemanticReport({
     backend: 'pg',
-    engine: 'pg-public-rdf-query-authority',
+    engine: 'pg-embedded-rdf3x-authority',
     caseIds: fixture.REQUIRED_CASES,
     failed,
     results,
-    sourceDeniedValidatedBy: 'allowedSourceUrls/deniedSourceUrls resolved by PG RDF query authority',
+    sourceDeniedValidatedBy: 'allowedSourceUrls/deniedSourceUrls resolved by PostgreSQL RDF-3X scope',
   });
   mkdirSync(path.dirname(options.artifactPath), { recursive: true });
   writeFileSync(options.artifactPath, `${JSON.stringify(report, null, 2)}\n`);
   return report;
 }
 
-export async function runPublicRdfQuerySemanticCase(
+export async function runEmbeddedRdfQuerySemanticCase(
   engine: RdfEngineLike,
   testCase: SemanticFixtureCase,
   timeoutMs: number | undefined,
   authority: string,
 ): Promise<SemanticConformanceReport['results'][number]> {
-  return runCaseWithEngine(engine, testCase, timeoutMs, authority, true, publicRdfQueryExecutor);
+  return runCaseWithEngine(engine, testCase, timeoutMs, authority, true, embeddedRdfQueryExecutor);
 }
 
-const publicRdfQueryExecutor: SemanticCaseExecutor = {
+const embeddedRdfQueryExecutor: SemanticCaseExecutor = {
   prepareAndApplyUpdate: prepareAndApplyPublicRdfQueryUpdate,
-  query: queryPublicRdfQueryEngine,
+  query: (engine, testCase, timeoutMs) => querySemanticCase(new EmbeddedRdfSparqlEngine(engine), testCase, {
+    timeoutMs,
+    defaultDataset: semanticCaseDefaultDataset(testCase),
+  }),
 };
 
 async function prepareAndApplyPublicRdfQueryUpdate(
@@ -187,30 +229,14 @@ function graphDeltaForPublicUpdate(
   return delta;
 }
 
-async function queryPublicRdfQueryEngine(
-  engine: RdfEngineLike,
+async function querySemanticCase(
+  sparql: SparqlEngine,
   testCase: SemanticFixtureCase,
-  timeoutMs: number | undefined,
+  options: SparqlQueryOptions,
 ): Promise<RdfNativeSparqlResult> {
-  // PUBLIC AUTHORITY GAP (documented, not papered over): `RdfQuerySparqlEngine`
-  // exposes `timeoutMs` only — it cannot accept a dataset switch, and the public
-  // authority always reads the endpoint scope. A case that DECLARES a physical
-  // dataset therefore cannot be honoured here. We fail closed with explicit
-  // evidence instead of silently ignoring the declaration and claiming parity.
-  const declared = assertSemanticDefaultDataset(
-    testCase.defaultDataset,
-    `${testCase.id}: public authority`,
-  );
-  if (declared !== undefined && declared !== 'scopedUnion') {
-    throw new Error(
-      `${testCase.id}: public RDF query authority cannot represent defaultDataset='${declared}'; ` +
-      'RdfQuerySparqlEngine exposes timeoutMs only and always reads the endpoint scope',
-    );
-  }
-  const sparql = new RdfQuerySparqlEngine(engine);
   const accessScope = makeAccessScope(testCase) as RdfAccessScope;
   if (testCase.acceptMediaType === 'application/n-triples') {
-    const quads = await sparql.queryQuads(testCase.query, DEFAULT_BASE_PATH, accessScope, { timeoutMs });
+    const quads = await sparql.queryQuads(testCase.query, DEFAULT_BASE_PATH, accessScope, options);
     return {
       status: 'ok',
       mediaType: 'application/n-triples',
@@ -219,7 +245,7 @@ async function queryPublicRdfQueryEngine(
     };
   }
   if (queryType(testCase.query) === 'ASK') {
-    const result = await sparql.queryBoolean(testCase.query, DEFAULT_BASE_PATH, accessScope, { timeoutMs });
+    const result = await sparql.queryBoolean(testCase.query, DEFAULT_BASE_PATH, accessScope, options);
     return {
       status: 'ok',
       mediaType: 'application/sparql-results+json',
@@ -227,7 +253,7 @@ async function queryPublicRdfQueryEngine(
       queryStatus: 0,
     };
   }
-  const bindings = await sparql.queryBindings(testCase.query, DEFAULT_BASE_PATH, accessScope, { timeoutMs });
+  const bindings = await sparql.queryBindings(testCase.query, DEFAULT_BASE_PATH, accessScope, options);
   const metadata = typeof bindings.metadata === 'function' ? await bindings.metadata() : undefined;
   const variables = metadata?.variables?.map((variable: { value: string }) => variable.value) ?? [];
   const rows: Record<string, Record<string, string>>[] = [];

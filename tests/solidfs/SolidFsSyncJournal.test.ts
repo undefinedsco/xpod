@@ -1,5 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import {
@@ -596,6 +596,38 @@ describe('SolidFS sync journal', () => {
       lastError: 'SolidFS journal source changed before replay: data.ttl',
     });
     journal.close();
+  });
+
+  it('replays a mounted Pod change without uploading existing authority files', async () => {
+    const file = path.join(workspaceRoot, 'data.ttl');
+    const policyFile = path.join(workspaceRoot, '.acr');
+    const workspace = manifestFor(workspaceRoot);
+    const saved = '<#me> <https://schema.org/name> "Existing" .\n';
+    await writeFile(file, saved);
+    await writeFile(policyFile, saved);
+    const writes: SolidFsChange[] = [];
+    const syncer = new WorkspaceJournaledSolidFsSyncer({
+      journalRoot: path.join(root, 'control-mounted'),
+      isMountedAuthority: input => input.cwd === workspaceRoot,
+      syncer: {
+        async sync(change): Promise<void> {
+          writes.push(change);
+        },
+      },
+    });
+    try {
+      const journal = new SqliteSolidFsSyncJournal({ path: syncer.journalPathFor(workspace) });
+      const operation = await journal.recordLocalCommitted(changeFor('data.ttl', 'updated'), workspace);
+      journal.close();
+      const solidfs = new LocalSolidFS({ syncer });
+      const opened = await solidfs.prepare({ workspace: workspace.workspace, sourcePath: workspaceRoot, projection: 'direct' });
+      expect((await opened.commit()).changes).toEqual([]);
+      expect(writes).toEqual([operation.change]);
+      expect(await readFile(policyFile, 'utf8')).toBe(saved);
+      expect(await readFile(file, 'utf8')).toBe(saved);
+    } finally {
+      syncer.close();
+    }
   });
 
   it('replays pending workspace journal work from LocalSolidFS prepare after restart', async () => {

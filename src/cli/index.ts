@@ -2,6 +2,7 @@
 import { ensureSupportedBun } from '../runtime/compat/ensureSupportedBun';
 import { ensureBunUndiciCompat } from '../runtime/compat/ensureBunUndiciCompat';
 import '../runtime/configure-drizzle-solid';
+import './lib/configure-client-sdk';
 import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
 import type { CommandModule } from 'yargs';
@@ -9,7 +10,7 @@ import type { CommandModule } from 'yargs';
 // Command declarations own both help names and lazy host registration.
 // Builders own each command's argument types; the heterogeneous host registry
 // erases only that type parameter, after each module has been typechecked.
-const commandLoaders: Array<{ names: string[]; load(): Promise<Array<CommandModule<object, any>>> }> = [
+const commandLoaders: Array<{ names: string[]; hidden?: boolean; load(): Promise<Array<CommandModule<object, any>>> }> = [
   { names: ['start'], load: async () => { const module = await import('./commands/start'); return [module.startCommand]; } },
   { names: ['stop'], load: async () => { const module = await import('./commands/stop'); return [module.stopCommand]; } },
   { names: ['status'], load: async () => { const module = await import('./commands/status'); return [module.statusCommand]; } },
@@ -26,13 +27,18 @@ const commandLoaders: Array<{ names: string[]; load(): Promise<Array<CommandModu
   { names: ['account'], load: async () => { const module = await import('./commands/account'); return [module.accountCommand]; } },
   { names: ['backup', 'restore'], load: async () => { const module = await import('./commands/backup'); return [module.backupCommand, module.restoreCommand]; } },
   { names: ['doctor'], load: async () => { const module = await import('./commands/doctor'); return [module.doctorCommand]; } },
+  { names: ['superagent'], hidden: true, load: async () => { const module = await import('./commands/superagent-control'); return [module.superAgentControlCommand]; } },
+  { names: ['run'], load: async () => { const module = await import('./commands/run-delivery'); return [module.runDeliveryCommand]; } },
   { names: ['agent-fs'], load: async () => { const module = await import('./commands/agent-fs'); return [module.agentFsCommand]; } },
- ];
+  { names: ['task'], load: async () => { const module = await import('./commands/task'); return [module.taskCommand]; } },
+  { names: ['report'], load: async () => { const module = await import('./commands/report'); return [module.reportCommand]; } },
+];
 const KNOWN_COMMANDS = commandLoaders.flatMap((loader) => loader.names);
+const VISIBLE_COMMANDS = commandLoaders.filter((loader) => !loader.hidden).flatMap((loader) => loader.names);
 
 function createRootParser() {
   return yargs(hideBin(process.argv)).scriptName('xpod').usage('$0 <command> [options]')
-    .epilog(`Commands: ${KNOWN_COMMANDS.join(', ')}`).help().version();
+    .epilog(`Commands: ${VISIBLE_COMMANDS.join(', ')}`).help().version();
 }
 
 async function createCommandParser(requestedCommand?: string) {

@@ -3,6 +3,7 @@ import { ChatKitService } from '../../src/api/chatkit/service';
 import { InMemoryStore, type StoreContext } from '../../src/api/chatkit/store';
 import { cancelRun } from '../../src/api/runs/RunCancellation';
 import type { RunExecutionInput } from '../../src/api/runs/RunExecutionBackend';
+import { establishedUserItem, seedEstablishedChatThread } from '../helpers/establishedChatThread';
 
 describe('first Chat runtime cancellation', () => {
   it('aborts a silent first provider call and ends the same durable Run', async () => {
@@ -16,9 +17,16 @@ describe('first Chat runtime cancellation', () => {
     } };
     const service = new ChatKitService({ store, enableAgentRuntime: true, runExecutionBackend: backend });
     const context = { userId: 'owner', auth: { type: 'solid', webId: 'https://pod.example/alice/profile/card#me' } };
-    const result = await service.process(JSON.stringify({ type: 'threads.create', params: {
-      workspace: 'https://pod.example/alice/', input: { content: [{ type: 'input_text', text: 'Wait for me' }] },
-    }, metadata: { runtime: { runner: { type: 'pi', protocol: 'pi' } } } }), context);
+    // An established Thread keeps the runtime pair its owner already persisted;
+    // this Run is a continuation, not a newly declared Agent conversation.
+    const thread = await seedEstablishedChatThread(store, context, {
+      workspace: 'https://pod.example/alice/',
+      runtime: { runner: { type: 'pi', protocol: 'pi' } },
+      items: [establishedUserItem('chat/default/index.ttl#thread_established', 0, 'Earlier turn')],
+    });
+    const result = await service.process(JSON.stringify({ type: 'threads.add_user_message', params: {
+      thread_id: thread.id, input: { content: [{ type: 'input_text', text: 'Wait for me' }] },
+    } }), context);
     const drain = (async () => { if (result.type === 'streaming') for await (const _chunk of result.stream()) { /* Drain until Stop. */ } })();
     await running;
     const [run] = await store.listRuns({}, context);

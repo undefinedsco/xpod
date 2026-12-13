@@ -1,14 +1,19 @@
-import { useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Button,
   PodSignIn,
   PodSignInFrame,
   SourceMark,
   formatCopy,
+  mergePodProviders,
+  readRememberedProviders,
+  rememberProvider,
+  removeRememberedProvider,
   resolvePodSignInCopy,
   webIdShortName,
   type AppIdentity,
   type AuthSurfaceMode,
+  type PodProviderOption,
   type PodSignInCopy,
   type PodSignInLocale,
   type PodSignInNotice,
@@ -44,9 +49,22 @@ export interface SolidAuthBoundaryProps {
     storage?: Partial<StorageBootstrapCopy>
   }
   onLogin: (routeId: string) => void | Promise<void>
+  /** Optional custom issuer login for external Solid Pod providers added via the dropdown. */
+  onCustomLogin?: (issuerUrl: string) => void | Promise<void>
   onRetry?: (routeId: string) => void | Promise<void>
   onCancel?: () => void | Promise<void>
   onSwitchAccount?: () => void | Promise<void>
+  /** Optional action to forget the single remembered account without immediate OIDC redirect. */
+  onForgetRemembered?: () => void | Promise<void>
+  /**
+   * Optional async preflight gate awaited before initiating login (for example,
+   * waiting for host Account discovery so anonymous users stay inside one OIDC interaction).
+   */
+  waitForReady?: () => Promise<void>
+  /** Optional explicit Pod provider entries shown in the floating provider dropdown. */
+  providers?: readonly PodProviderOption[]
+  /** Whether the host app runs on HTTPS (enforces https:// for non-loopback external issuers). */
+  appIsHttps?: boolean
   /** Presentation contract for the boundary's unauthenticated surface. */
   surfaceMode?: AuthSurfaceMode
   /** Optional host-owned close action for modal presentation. */
@@ -181,9 +199,14 @@ export function SolidAuthBoundary({
   onSelectStorage,
   copy,
   onLogin,
+  onCustomLogin,
   onRetry,
   onCancel,
   onSwitchAccount,
+  onForgetRemembered,
+  waitForReady,
+  providers: providersProp,
+  appIsHttps,
   surfaceMode = 'page',
   onSurfaceClose,
   auxiliary,
@@ -194,6 +217,54 @@ export function SolidAuthBoundary({
   children,
 }: SolidAuthBoundaryProps) {
   const text = resolvePodSignInCopy(locale, podSignInCopy)
+  const [waitingReady, setWaitingReady] = useState(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+  const runWithReady = useCallback(async (action: () => void | Promise<void>) => {
+    if (!waitForReady) {
+      await action()
+      return
+    }
+    setWaitingReady(true)
+    try {
+      await waitForReady()
+      if (!mountedRef.current) return
+      await action()
+    } finally {
+      if (mountedRef.current) setWaitingReady(false)
+    }
+  }, [waitForReady])
+
+  const useProviderDropdown = Boolean(providersProp?.length || onCustomLogin)
+  const [rememberedProviders, setRememberedProviders] = useState<PodProviderOption[]>(() => (
+    useProviderDropdown ? readRememberedProviders() : []
+  ))
+  const builtInProviders = useMemo<PodProviderOption[]>(() => {
+    if (providersProp && providersProp.length > 0) return [...providersProp]
+    return routes.map((route) => ({
+      url: route.identityProvider.url,
+      label: route.identityProvider.label || route.label,
+      builtin: true,
+    }))
+  }, [providersProp, routes])
+  const mergedProviders = useMemo<PodProviderOption[]>(() => {
+    if (!useProviderDropdown) return []
+    const [first, ...rest] = builtInProviders
+    if (first) return mergePodProviders(first, [...rest, ...rememberedProviders])
+    return [...rememberedProviders]
+  }, [builtInProviders, rememberedProviders, useProviderDropdown])
+  const [selectedProviderUrl, setSelectedProviderUrl] = useState<string | undefined>(() => mergedProviders[0]?.url)
+  const effectiveSelectedProviderUrl = useMemo(() => {
+    if (!useProviderDropdown || mergedProviders.length === 0) return undefined
+    if (selectedProviderUrl && mergedProviders.some((item) => item.url === selectedProviderUrl)) {
+      return selectedProviderUrl
+    }
+    return mergedProviders[0]?.url
+  }, [mergedProviders, selectedProviderUrl, useProviderDropdown])
+
   // `connecting` carries only the route, so the screen the user pressed the button on
   // (remembered identity or first visit) is remembered from the states before it.
   const lastRemembered = useRef<RememberedWebIdLogin | undefined>(undefined)
@@ -241,14 +312,30 @@ export function SolidAuthBoundary({
   const primaryRoute = state.status === 'connecting'
     ? state.route
     : routes.find((route) => route.id === remembered?.routeId) ?? routes[0]
-  const login = () => { if (primaryRoute) void onLogin(primaryRoute.id) }
+  const login = () => {
+    if (useProviderDropdown && !remembered && effectiveSelectedProviderUrl) {
+      const normalizedSelected = effectiveSelectedProviderUrl.replace(/\/+$/, '')
+      const matchedRoute = routes.find((route) => route.identityProvider.url.replace(/\/+$/, '') === normalizedSelected)
+      if (matchedRoute) {
+        void runWithReady(() => onLogin(matchedRoute.id))
+        return
+      }
+      if (onCustomLogin) {
+        void runWithReady(() => onCustomLogin(effectiveSelectedProviderUrl))
+        return
+      }
+    }
+    if (primaryRoute) void runWithReady(() => onLogin(primaryRoute.id))
+  }
   const relogin = () => {
     const routeId = state.status === 'error' ? state.retryRouteId : primaryRoute?.id
-    if (routeId && onRetry) void onRetry(routeId)
+    if (routeId && onRetry) void runWithReady(() => onRetry(routeId))
     else login()
   }
   const noop = () => undefined
-  const extraRoutes = state.status === 'anonymous' && !remembered ? routes.filter((route) => route !== primaryRoute) : []
+  const extraRoutes = !useProviderDropdown && state.status === 'anonymous' && !remembered
+    ? routes.filter((route) => route !== primaryRoute)
+    : []
 
   let podState: PodSignInState
   let notice: PodSignInNotice | undefined
@@ -274,6 +361,7 @@ export function SolidAuthBoundary({
       notice = { tone: 'warning', text: text.noticeUnreachable, primaryLabel: text.retry, developerDetail: storageState.message }
       const retryRouteId = storageRouteId
       onPrimary = retryRouteId && onRetry ? () => void onRetry(retryRouteId) : noop
+      onUseAnother = onSwitchAccount ? () => void onSwitchAccount() : undefined
     } else if (storageState?.status === 'conflict') {
       notice = { tone: 'warning', text: text.noticeIncomplete, primaryLabel: text.useAnother, developerDetail: storageState.message }
       onPrimary = onSwitchAccount
@@ -285,7 +373,7 @@ export function SolidAuthBoundary({
     }
   } else if (state.status === 'restoring') {
     podState = { kind: 'restoring', ...(remembered ? { identity: rememberedIdentity(remembered) } : {}) }
-  } else if (state.status === 'connecting') {
+  } else if (state.status === 'connecting' || waitingReady) {
     // The screen the user pressed the button on, with the button spinning.
     podState = lastRemembered.current
       ? { kind: 'remembered', identity: rememberedIdentity(lastRemembered.current), busy: true }
@@ -329,9 +417,28 @@ export function SolidAuthBoundary({
         copy={{ ...routeCopy, ...podSignInCopy }}
         developerMode={developerMode}
         primaryIcon={null}
-        capabilities={{ customService: false, register: false }}
+        capabilities={{ customService: Boolean(onCustomLogin), register: false }}
+        providers={useProviderDropdown ? mergedProviders : undefined}
+        selectedProviderUrl={effectiveSelectedProviderUrl}
+        appIsHttps={appIsHttps}
+        onSelectProvider={useProviderDropdown ? (url) => setSelectedProviderUrl(url) : undefined}
+        onAddProvider={onCustomLogin ? (issuerUrl) => {
+          let label = issuerUrl
+          try { label = new URL(issuerUrl).host || issuerUrl } catch { /* keep raw */ }
+          const next = rememberProvider({ url: issuerUrl, label })
+          setRememberedProviders(next)
+          setSelectedProviderUrl(issuerUrl)
+          const added = next.find((item) => item.url === issuerUrl) ?? { url: issuerUrl, label }
+          return { ok: true, provider: added }
+        } : undefined}
+        onRemoveProvider={onCustomLogin ? (url) => {
+          const next = removeRememberedProvider(url)
+          setRememberedProviders(next)
+          if (selectedProviderUrl === url) setSelectedProviderUrl(builtInProviders[0]?.url)
+        } : undefined}
         onPrimary={onPrimary}
         onUseAnother={onUseAnother}
+        onForgetRemembered={onForgetRemembered ? () => void onForgetRemembered() : undefined}
       />
       {extraRoutes.length > 0 ? (
         <div className="mt-3 flex flex-col gap-2">

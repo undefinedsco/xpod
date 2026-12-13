@@ -654,3 +654,262 @@ index b4e5a80c05cb3397067061376a20f68fd41f2b72..2295ef95947a77837afe6639e95288e8
      const storageCandidates = (storages || []).filter(Boolean);
      if (storageCandidates.length > 0) {
          const sameOrigin = pickSameOrigin(webId, storageCandidates);
+diff --git a/dist/core/sparql-engine.js b/dist/core/sparql-engine.js
+--- a/dist/core/sparql-engine.js
++++ b/dist/core/sparql-engine.js
+@@ -1,132 +1,21 @@
+ "use strict";
+-var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+-    if (k2 === undefined) k2 = k;
+-    var desc = Object.getOwnPropertyDescriptor(m, k);
+-    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+-      desc = { enumerable: true, get: function() { return m[k]; } };
+-    }
+-    Object.defineProperty(o, k2, desc);
+-}) : (function(o, m, k, k2) {
+-    if (k2 === undefined) k2 = k;
+-    o[k2] = m[k];
+-}));
+-var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+-    Object.defineProperty(o, "default", { enumerable: true, value: v });
+-}) : function(o, v) {
+-    o["default"] = v;
+-});
+-var __importStar = (this && this.__importStar) || (function () {
+-    var ownKeys = function(o) {
+-        ownKeys = Object.getOwnPropertyNames || function (o) {
+-            var ar = [];
+-            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+-            return ar;
+-        };
+-        return ownKeys(o);
+-    };
+-    return function (mod) {
+-        if (mod && mod.__esModule) return mod;
+-        var result = {};
+-        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+-        __setModuleDefault(result, mod);
+-        return result;
+-    };
+-})();
+ Object.defineProperty(exports, "__esModule", { value: true });
+-exports.createNodeModuleSparqlEngineFactory = exports.getConfiguredSparqlEngineFactory = exports.configureSparqlEngine = void 0;
+-const comunica_patch_1 = require("./comunica-patch");
+-let configuredQueryEngineFactory = null;
+-const resolveCreateRequire = async () => {
+-    if (typeof window !== 'undefined') {
+-        return null;
+-    }
+-    try {
+-        const nodeRequire = eval('require');
+-        if (nodeRequire) {
+-            const moduleLib = nodeRequire('module');
+-            if (moduleLib && typeof moduleLib.createRequire === 'function') {
+-                return moduleLib.createRequire;
+-            }
+-        }
+-    }
+-    catch {
+-        // ignore and fall back to dynamic import below
+-    }
+-    try {
+-        const moduleLib = await Promise.resolve().then(() => __importStar(require('node:module')));
+-        if (typeof moduleLib.createRequire === 'function') {
+-            return moduleLib.createRequire;
+-        }
+-    }
+-    catch {
+-        // ignore
+-    }
+-    return null;
+-};
+-const buildMissingComunicaError = (reason) => {
+-    const suffix = reason instanceof Error && reason.message
+-        ? ` Original error: ${reason.message}`
+-        : '';
+-    return new Error('A SPARQL query engine is required for this operation. ' +
+-        'Install `@comunica/query-sparql-solid` in the consuming app, ' +
+-        'or provide `sparql.createQueryEngine` to `drizzle(...)`, ' +
+-        'or call `configureSparqlEngine(...)` before executing LDP/SPARQL-client queries.' +
+-        suffix);
+-};
+-const loadComunicaModuleWithRequire = async (resolveFrom) => {
+-    const createRequire = await resolveCreateRequire();
+-    if (!createRequire) {
+-        throw new Error('Node module resolution is not available in this runtime.');
+-    }
+-    const requireFrom = createRequire(resolveFrom);
+-    (0, comunica_patch_1.applyComunicaPatches)(requireFrom);
+-    const comunicaModule = requireFrom('@comunica/query-sparql-solid');
+-    (0, comunica_patch_1.applyComunicaPatches)(requireFrom);
+-    if (!comunicaModule || typeof comunicaModule.QueryEngine !== 'function') {
+-        throw new Error('Resolved module does not export QueryEngine.');
+-    }
+-    return comunicaModule;
+-};
+-const loadDefaultComunicaModule = async () => {
+-    try {
+-        return await loadComunicaModuleWithRequire(typeof __filename === 'string'
+-            ? __filename
+-            : (typeof process !== 'undefined' && typeof process.cwd === 'function'
+-                ? `${process.cwd().replace(/\/$/, '')}/package.json`
+-                : '/package.json'));
+-    }
+-    catch (requireError) {
+-        try {
+-            (0, comunica_patch_1.applyComunicaPatches)();
+-            const importedModule = await Promise.resolve().then(() => __importStar(require('@comunica/query-sparql-solid')));
+-            (0, comunica_patch_1.applyComunicaPatches)();
+-            if (importedModule && typeof importedModule.QueryEngine === 'function') {
+-                return importedModule;
+-            }
+-        }
+-        catch (importError) {
+-            throw buildMissingComunicaError(importError ?? requireError);
+-        }
+-        throw buildMissingComunicaError(requireError);
+-    }
+-};
+-const createDefaultQueryEngine = async () => {
+-    const comunicaModule = await loadDefaultComunicaModule();
+-    return new comunicaModule.QueryEngine();
++// Xpod owns engine composition. This consumer patch intentionally ships no
++// automatic or module-resolved legacy provider; hosts supply a factory.
++// Share the registry across the package's CJS and ESM exports in one runtime.
++const factoryKey = Symbol.for('@undefineds.co/drizzle-solid/0.3.26/sparql-engine-factory');
++const missingQueryEngine = async () => {
++    throw new Error('A SPARQL query engine is required for this operation. ' +
++        'Provide sparql.createQueryEngine to drizzle(...), or call configureSparqlEngine(...). ' +
++        'Legacy module loading is not shipped by Xpod; pass the engine factory explicitly.');
+ };
+ const configureSparqlEngine = (config) => {
+-    configuredQueryEngineFactory = config?.createQueryEngine ?? null;
++    globalThis[factoryKey] = config?.createQueryEngine ?? null;
+ };
++const getConfiguredSparqlEngineFactory = (createQueryEngine) => {
++    return createQueryEngine ?? globalThis[factoryKey] ?? missingQueryEngine;
++};
++const createNodeModuleSparqlEngineFactory = (_resolveFrom) => missingQueryEngine;
+ exports.configureSparqlEngine = configureSparqlEngine;
+-const getConfiguredSparqlEngineFactory = (createQueryEngine) => {
+-    return createQueryEngine ?? configuredQueryEngineFactory ?? createDefaultQueryEngine;
+-};
+ exports.getConfiguredSparqlEngineFactory = getConfiguredSparqlEngineFactory;
+-const createNodeModuleSparqlEngineFactory = (resolveFrom) => {
+-    return async () => {
+-        const comunicaModule = await loadComunicaModuleWithRequire(resolveFrom);
+-        return new comunicaModule.QueryEngine();
+-    };
+-};
+ exports.createNodeModuleSparqlEngineFactory = createNodeModuleSparqlEngineFactory;
+-//# sourceMappingURL=sparql-engine.js.map
+\ No newline at end of file
+diff --git a/dist/esm/core/sparql-engine.js b/dist/esm/core/sparql-engine.js
+--- a/dist/esm/core/sparql-engine.js
++++ b/dist/esm/core/sparql-engine.js
+@@ -1,93 +1,16 @@
+-import { applyComunicaPatches } from './comunica-patch.js';
+-let configuredQueryEngineFactory = null;
+-const resolveCreateRequire = async () => {
+-    if (typeof window !== 'undefined') {
+-        return null;
+-    }
+-    try {
+-        const nodeRequire = eval('require');
+-        if (nodeRequire) {
+-            const moduleLib = nodeRequire('module');
+-            if (moduleLib && typeof moduleLib.createRequire === 'function') {
+-                return moduleLib.createRequire;
+-            }
+-        }
+-    }
+-    catch {
+-        // ignore and fall back to dynamic import below
+-    }
+-    try {
+-        const moduleLib = await import('node:module');
+-        if (typeof moduleLib.createRequire === 'function') {
+-            return moduleLib.createRequire;
+-        }
+-    }
+-    catch {
+-        // ignore
+-    }
+-    return null;
+-};
+-const buildMissingComunicaError = (reason) => {
+-    const suffix = reason instanceof Error && reason.message
+-        ? ` Original error: ${reason.message}`
+-        : '';
+-    return new Error('A SPARQL query engine is required for this operation. ' +
+-        'Install `@comunica/query-sparql-solid` in the consuming app, ' +
+-        'or provide `sparql.createQueryEngine` to `drizzle(...)`, ' +
+-        'or call `configureSparqlEngine(...)` before executing LDP/SPARQL-client queries.' +
+-        suffix);
+-};
+-const loadComunicaModuleWithRequire = async (resolveFrom) => {
+-    const createRequire = await resolveCreateRequire();
+-    if (!createRequire) {
+-        throw new Error('Node module resolution is not available in this runtime.');
+-    }
+-    const requireFrom = createRequire(resolveFrom);
+-    applyComunicaPatches(requireFrom);
+-    const comunicaModule = requireFrom('@comunica/query-sparql-solid');
+-    applyComunicaPatches(requireFrom);
+-    if (!comunicaModule || typeof comunicaModule.QueryEngine !== 'function') {
+-        throw new Error('Resolved module does not export QueryEngine.');
+-    }
+-    return comunicaModule;
+-};
+-const loadDefaultComunicaModule = async () => {
+-    try {
+-        return await loadComunicaModuleWithRequire(typeof __filename === 'string'
+-            ? __filename
+-            : (typeof process !== 'undefined' && typeof process.cwd === 'function'
+-                ? `${process.cwd().replace(/\/$/, '')}/package.json`
+-                : '/package.json'));
+-    }
+-    catch (requireError) {
+-        try {
+-            applyComunicaPatches();
+-            const importedModule = await import('@comunica/query-sparql-solid');
+-            applyComunicaPatches();
+-            if (importedModule && typeof importedModule.QueryEngine === 'function') {
+-                return importedModule;
+-            }
+-        }
+-        catch (importError) {
+-            throw buildMissingComunicaError(importError ?? requireError);
+-        }
+-        throw buildMissingComunicaError(requireError);
+-    }
+-};
+-const createDefaultQueryEngine = async () => {
+-    const comunicaModule = await loadDefaultComunicaModule();
+-    return new comunicaModule.QueryEngine();
++// Xpod owns engine composition. This consumer patch intentionally ships no
++// automatic or module-resolved legacy provider; hosts supply a factory.
++// Share the registry across the package's CJS and ESM exports in one runtime.
++const factoryKey = Symbol.for('@undefineds.co/drizzle-solid/0.3.26/sparql-engine-factory');
++const missingQueryEngine = async () => {
++    throw new Error('A SPARQL query engine is required for this operation. ' +
++        'Provide sparql.createQueryEngine to drizzle(...), or call configureSparqlEngine(...). ' +
++        'Legacy module loading is not shipped by Xpod; pass the engine factory explicitly.');
+ };
+ export const configureSparqlEngine = (config) => {
+-    configuredQueryEngineFactory = config?.createQueryEngine ?? null;
++    globalThis[factoryKey] = config?.createQueryEngine ?? null;
+ };
+ export const getConfiguredSparqlEngineFactory = (createQueryEngine) => {
+-    return createQueryEngine ?? configuredQueryEngineFactory ?? createDefaultQueryEngine;
++    return createQueryEngine ?? globalThis[factoryKey] ?? missingQueryEngine;
+ };
+-export const createNodeModuleSparqlEngineFactory = (resolveFrom) => {
+-    return async () => {
+-        const comunicaModule = await loadComunicaModuleWithRequire(resolveFrom);
+-        return new comunicaModule.QueryEngine();
+-    };
+-};
+-//# sourceMappingURL=sparql-engine.js.map
+\ No newline at end of file
++export const createNodeModuleSparqlEngineFactory = (_resolveFrom) => missingQueryEngine;

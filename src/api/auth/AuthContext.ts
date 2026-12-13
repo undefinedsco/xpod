@@ -8,6 +8,20 @@
  * - Node Token: edge node provides node API key
  */
 
+export interface TaskCredentialBinding {
+  credentialRef?: string;
+  version?: number;
+  ownerGrant?: true;
+}
+
+export interface AgentActorTokenContext {
+  agentRole: 'superagent' | 'worker';
+  agentId: string;
+  runId: string;
+  threadId: string;
+  taskId?: string;
+}
+
 export interface SolidAuthContext {
   type: 'solid';
   /** Untrusted current-Pod selection hint; only the shared storage adapter may verify it. */
@@ -34,8 +48,16 @@ export interface SolidAuthContext {
   gatewayKeyFingerprint?: string;
   /** Whether this principal came from a stateless internal runtime invocation token. */
   internalInvocation?: boolean;
+  /** Unverified execution proof from this Gateway request. */
+  localExecutionProof?: string;
+  /** Unverified session pseudonym covered by the execution proof. */
+  localExecutionSession?: string;
   /** Explicit API scopes bound to constrained principals such as invocation tokens. */
   scopes?: string[];
+  /** Task-layer credential binding carried by unattended runs and scoped invocation tokens. */
+  taskCredential?: TaskCredentialBinding;
+  /** Signed Agent actor identity carried by scoped invocation tokens (superagent and worker). */
+  actor?: AgentActorTokenContext;
 }
 
 export interface NodeAuthContext {
@@ -64,6 +86,8 @@ export function hasSolidClientCredentialsAuthority(ctx: AuthContext | undefined)
 } {
   return ctx?.type === 'solid'
     && ctx.viaApiKey === true
+    && ctx.internalInvocation !== true
+    && ctx.viaGatewayApiKey !== true
     && typeof ctx.clientId === 'string'
     && ctx.clientId.length > 0
     && typeof ctx.clientSecret === 'string'

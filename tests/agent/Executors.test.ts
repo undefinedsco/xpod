@@ -1,9 +1,11 @@
 /**
  * Agent Executors 单元测试
  *
- * 测试支持的 2 个 Executor 的基本结构、接口实现和继承关系。
+ * 测试进程内 SDK 执行器与工厂的基本结构、接口实现和继承关系。
  * - CodeBuddyExecutor (使用 @tencent-ai/agent-sdk)
- * - ClaudeExecutor (使用 @anthropic-ai/claude-agent-sdk)
+ *
+ * Claude 不再有进程内 SDK 执行器：它只由经过审核的官方 Claude ACP 适配器执行，
+ * 因此这里只断言工厂对它 fail closed、不会创建任何执行器。
  *
  * 注意：OpenAI 和 Gemini 没有完整的 Agent SDK，已移除支持。
  */
@@ -48,103 +50,30 @@ vi.mock('@tencent-ai/agent-sdk', () => ({
   }),
 }));
 
-// Mock Claude Agent SDK
-vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
-  query: vi.fn(({ prompt }: { prompt: string }) => {
-    const generator = (async function* () {
-      // 流式事件
-      yield {
-        type: 'stream_event',
-        event: {
-          type: 'message_start',
-          message: { usage: { input_tokens: 80 } },
-        },
-        parent_tool_use_id: null,
-        uuid: 'test-uuid-1',
-        session_id: 'test-session',
-      };
-      yield {
-        type: 'stream_event',
-        event: {
-          type: 'content_block_delta',
-          delta: { type: 'text_delta', text: 'Claude ' },
-        },
-        parent_tool_use_id: null,
-        uuid: 'test-uuid-2',
-        session_id: 'test-session',
-      };
-      yield {
-        type: 'stream_event',
-        event: {
-          type: 'content_block_delta',
-          delta: { type: 'text_delta', text: `response to: ${prompt}` },
-        },
-        parent_tool_use_id: null,
-        uuid: 'test-uuid-3',
-        session_id: 'test-session',
-      };
-      yield {
-        type: 'stream_event',
-        event: {
-          type: 'message_delta',
-          usage: { output_tokens: 40 },
-        },
-        parent_tool_use_id: null,
-        uuid: 'test-uuid-4',
-        session_id: 'test-session',
-      };
-      // 完整的 assistant 消息
-      yield {
-        type: 'assistant',
-        message: {
-          content: [{ type: 'text', text: `Claude response to: ${prompt}` }],
-          usage: { input_tokens: 80, output_tokens: 40 },
-        },
-        parent_tool_use_id: null,
-        uuid: 'test-uuid-5',
-        session_id: 'test-session',
-      };
-      // 结果消息
-      yield {
-        type: 'result',
-        subtype: 'success',
-        result: `Claude completed: ${prompt}`,
-        usage: { input_tokens: 80, output_tokens: 40 },
-        duration_ms: 800,
-        modelUsage: {},
-        permission_denials: [],
-        total_cost_usd: 0.001,
-        num_turns: 1,
-        is_error: false,
-        duration_api_ms: 700,
-        uuid: 'test-uuid-6',
-        session_id: 'test-session',
-      };
-    })();
-
-    return generator;
-  }),
-}));
-
-import * as claudeAgentSdk from '@anthropic-ai/claude-agent-sdk';
 import type { ExecutorConfig, BaseExecutorOptions, AiCredential } from '../../src/agents/types';
 
 // 动态导入以确保 mock 生效
 let CodeBuddyExecutor: any, createCodeBuddyExecutor: any;
-let ClaudeExecutor: any, createClaudeExecutor: any;
 let BaseAgentExecutor: any;
 let AgentExecutorFactory: any, SUPPORTED_EXECUTOR_TYPES: any;
+let agentsIndex: any;
 
 beforeAll(async () => {
   ({ CodeBuddyExecutor, createCodeBuddyExecutor } = await import('../../src/agents/CodeBuddyExecutor'));
-  ({ ClaudeExecutor, createClaudeExecutor } = await import('../../src/agents/ClaudeExecutor'));
   ({ BaseAgentExecutor } = await import('../../src/agents/BaseAgentExecutor'));
   ({ AgentExecutorFactory, SUPPORTED_EXECUTOR_TYPES } = await import('../../src/agents/AgentExecutorFactory'));
+  agentsIndex = await import('../../src/agents/index');
 });
 
 describe('Supported Executor Types', () => {
-  it('should only support codebuddy and claude', () => {
-    expect(SUPPORTED_EXECUTOR_TYPES).toEqual(['codebuddy', 'claude']);
+  it('should only instantiate codebuddy in the SDK factory', () => {
+    expect(SUPPORTED_EXECUTOR_TYPES).toEqual(['codebuddy']);
+  });
+
+  it('should not export a direct Claude SDK executor', () => {
+    expect(agentsIndex.ClaudeExecutor).toBeUndefined();
+    expect(agentsIndex.createClaudeExecutor).toBeUndefined();
+    expect(agentsIndex.ClaudeAuthenticationError).toBeUndefined();
   });
 });
 
@@ -153,23 +82,12 @@ describe('Executor Inheritance', () => {
     const executor = new CodeBuddyExecutor();
     expect(executor).toBeInstanceOf(BaseAgentExecutor);
   });
-
-  it('ClaudeExecutor should extend BaseAgentExecutor', () => {
-    const executor = new ClaudeExecutor();
-    expect(executor).toBeInstanceOf(BaseAgentExecutor);
-  });
 });
 
 describe('Executor Optional Constructor', () => {
   it('CodeBuddyExecutor should support no-arg constructor', () => {
     const executor = new CodeBuddyExecutor();
     expect(executor.executorType).toBe('codebuddy');
-    expect(executor.providerId).toBe('default');
-  });
-
-  it('ClaudeExecutor should support no-arg constructor', () => {
-    const executor = new ClaudeExecutor();
-    expect(executor.executorType).toBe('claude');
     expect(executor.providerId).toBe('default');
   });
 });
@@ -183,19 +101,10 @@ describe('Executor With Options Constructor', () => {
   const options: BaseExecutorOptions = {
     providerId: 'custom-provider',
     credential,
-    aiConnection: {
-      baseUrl: 'http://127.0.0.1:3000/v1',
-      apiKey: 'gateway-key',
-    },
   };
 
   it('CodeBuddyExecutor should accept options', () => {
     const executor = new CodeBuddyExecutor(options);
-    expect(executor.providerId).toBe('custom-provider');
-  });
-
-  it('ClaudeExecutor should accept options', () => {
-    const executor = new ClaudeExecutor(options);
     expect(executor.providerId).toBe('custom-provider');
   });
 });
@@ -204,11 +113,6 @@ describe('Create Functions with Optional Args', () => {
   it('createCodeBuddyExecutor should work without args', () => {
     const executor = createCodeBuddyExecutor();
     expect(executor).toBeInstanceOf(CodeBuddyExecutor);
-  });
-
-  it('createClaudeExecutor should work without args', () => {
-    const executor = createClaudeExecutor();
-    expect(executor).toBeInstanceOf(ClaudeExecutor);
   });
 });
 
@@ -265,167 +169,6 @@ describe('CodeBuddyExecutor', () => {
   });
 });
 
-describe('ClaudeExecutor', () => {
-  let executor: InstanceType<typeof ClaudeExecutor>;
-
-  const testConfig: ExecutorConfig = {
-    name: 'test-claude',
-    systemPrompt: 'You are a test agent.',
-  };
-
-  const credential: AiCredential = {
-    providerId: 'anthropic',
-    apiKey: 'raw-provider-key',
-    baseUrl: 'https://raw-provider.example/v1',
-  };
-  const aiConnection = {
-    baseUrl: 'http://127.0.0.1:3000/v1',
-    apiKey: 'gateway-key',
-  };
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-    delete process.env.DEFAULT_API_KEY;
-    delete process.env.DEFAULT_API_BASE;
-    delete process.env.ANTHROPIC_API_KEY;
-    delete process.env.ANTHROPIC_BASE_URL;
-    executor = new ClaudeExecutor({
-      providerId: 'xpod',
-      credential,
-      aiConnection,
-    });
-  });
-
-  it('should have correct executorType', () => {
-    expect(executor.executorType).toBe('claude');
-  });
-
-  it('should return api-key auth type', () => {
-    expect(executor.getAuthType()).toBe('api-key');
-  });
-
-  it('should fail closed without invocation-scoped AI Connection', async () => {
-    const executorWithoutConnection = new ClaudeExecutor({
-      providerId: 'anthropic',
-      credential,
-    });
-    await expect(executorWithoutConnection.checkAuthentication()).rejects.toThrow(/AI Connection/);
-  });
-
-  it('should project only scoped AI Connection credentials into Claude SDK env', async () => {
-    const ambientProviderEnv = {
-      AI_CONNECTIONS_API_KEY: 'ambient-ai-connections-key',
-      AI_CONNECTIONS_BASE_URL: 'https://ambient-ai-connections.example/v1',
-      OPENAI_API_KEY: 'ambient-openai-key',
-      OPENAI_BASE_URL: 'https://ambient-openai.example/v1',
-      OPENAI_API_BASE: 'https://ambient-openai-api-base.example/v1',
-      OPENAI_ORG_ID: 'ambient-openai-org-id',
-      OPENAI_ORGANIZATION: 'ambient-openai-organization',
-      OPENAI_PROJECT: 'ambient-openai-project',
-      OPENAI_MODEL: 'ambient-openai-model',
-      CODEX_API_KEY: 'ambient-codex-key',
-      CODEX_MODEL: 'ambient-codex-model',
-      ANTHROPIC_API_KEY: 'ambient-anthropic-key',
-      ANTHROPIC_AUTH_TOKEN: 'ambient-anthropic-token',
-      ANTHROPIC_BASE_URL: 'https://ambient-anthropic.example',
-      ANTHROPIC_DEFAULT_SONNET_MODEL: 'ambient-sonnet',
-      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'ambient-haiku',
-      ANTHROPIC_DEFAULT_OPUS_MODEL: 'ambient-opus',
-      DEFAULT_API_KEY: 'ambient-default-key',
-      DEFAULT_API_BASE: 'https://ambient-default.example/v1',
-      DEFAULT_PROVIDER: 'ambient-provider',
-      DEFAULT_MODEL: 'ambient-default-model',
-    };
-    const savedAmbient = Object.fromEntries(
-      Object.keys(ambientProviderEnv).map((key) => [key, process.env[key]]),
-    ) as Record<string, string | undefined>;
-    Object.assign(process.env, ambientProviderEnv);
-
-    try {
-      const messages: any[] = [];
-      for await (const msg of executor.execute(testConfig, 'Hello')) {
-        messages.push(msg);
-      }
-
-      const queryOptions = (claudeAgentSdk.query as ReturnType<typeof vi.fn>).mock.calls[0][0].options;
-      expect(queryOptions.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:3000');
-      expect(queryOptions.env.ANTHROPIC_API_KEY).toBe('gateway-key');
-      expect(queryOptions.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
-      expect(queryOptions.env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBeUndefined();
-      expect(queryOptions.env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBeUndefined();
-      expect(queryOptions.env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBeUndefined();
-      expect(queryOptions.env.AI_CONNECTIONS_API_KEY).toBe('gateway-key');
-      expect(queryOptions.env.AI_CONNECTIONS_BASE_URL).toBe('http://127.0.0.1:3000/v1');
-      expect(queryOptions.env.OPENAI_API_KEY).toBeUndefined();
-      expect(queryOptions.env.OPENAI_BASE_URL).toBeUndefined();
-      expect(queryOptions.env.OPENAI_API_BASE).toBeUndefined();
-      expect(queryOptions.env.OPENAI_ORG_ID).toBeUndefined();
-      expect(queryOptions.env.OPENAI_ORGANIZATION).toBeUndefined();
-      expect(queryOptions.env.OPENAI_PROJECT).toBeUndefined();
-      expect(queryOptions.env.OPENAI_MODEL).toBeUndefined();
-      expect(queryOptions.env.CODEX_API_KEY).toBeUndefined();
-      expect(queryOptions.env.CODEX_MODEL).toBeUndefined();
-      expect(queryOptions.env.DEFAULT_API_KEY).toBeUndefined();
-      expect(queryOptions.env.DEFAULT_API_BASE).toBeUndefined();
-      expect(queryOptions.env.DEFAULT_PROVIDER).toBeUndefined();
-      expect(queryOptions.env.DEFAULT_MODEL).toBeUndefined();
-      for (const ambientValue of Object.values(ambientProviderEnv)) {
-        expect(JSON.stringify(queryOptions.env)).not.toContain(ambientValue);
-      }
-      expect(JSON.stringify(queryOptions.env)).not.toContain('raw-provider-key');
-    } finally {
-      for (const [key, value] of Object.entries(savedAmbient)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    }
-  });
-
-  it('should execute and yield messages', async () => {
-    const messages: any[] = [];
-    for await (const msg of executor.execute(testConfig, 'Hello')) {
-      messages.push(msg);
-    }
-
-    expect(messages.length).toBeGreaterThan(0);
-    const doneMsg = messages.find((m) => m.type === 'done');
-    expect(doneMsg).toBeDefined();
-    expect(doneMsg.result.success).toBe(true);
-  });
-
-  it('should yield text messages during streaming', async () => {
-    const messages: any[] = [];
-    for await (const msg of executor.execute(testConfig, 'Hello')) {
-      messages.push(msg);
-    }
-
-    const textMsgs = messages.filter((m) => m.type === 'text');
-    expect(textMsgs.length).toBeGreaterThan(0);
-    expect(textMsgs.some((m) => m.content.includes('Claude'))).toBe(true);
-  });
-
-  it('should executeAndWait and return result', async () => {
-    const result = await executor.executeAndWait(testConfig, 'Test message');
-    expect(result.success).toBe(true);
-  });
-
-  it('should chat with multiple messages', async () => {
-    const result = await executor.chat(testConfig, [
-      { role: 'user', content: 'Hello' },
-      { role: 'assistant', content: 'Hi there!' },
-      { role: 'user', content: 'How are you?' },
-    ]);
-    expect(result.success).toBe(true);
-  });
-
-  it('should check authentication', async () => {
-    const authInfo = await executor.checkAuthentication();
-    expect(authInfo.authenticated).toBe(true);
-    expect(authInfo.executorType).toBe('claude');
-    expect(authInfo.authType).toBe('api-key');
-  });
-});
-
 describe('AgentExecutorFactory', () => {
   let factory: InstanceType<typeof AgentExecutorFactory>;
 
@@ -435,7 +178,9 @@ describe('AgentExecutorFactory', () => {
 
   it('should check if executor type is supported', () => {
     expect(factory.isSupported('codebuddy')).toBe(true);
-    expect(factory.isSupported('claude')).toBe(true);
+    // Claude is an accepted product executor id, but only the reviewed ACP
+    // adapter executes it; the SDK factory must not claim it.
+    expect(factory.isSupported('claude')).toBe(false);
     expect(factory.isSupported('openai')).toBe(false);
     expect(factory.isSupported('gemini')).toBe(false);
     expect(factory.isSupported('unknown')).toBe(false);
@@ -449,17 +194,13 @@ describe('AgentExecutorFactory', () => {
     expect(executor.executorType).toBe('codebuddy');
   });
 
-  it('should create ClaudeExecutor', () => {
-    const executor = factory.createExecutor('claude', {
-      providerId: 'xpod',
-      credential: { providerId: 'anthropic', apiKey: 'key' },
-      aiConnection: {
-        baseUrl: 'http://127.0.0.1:3000/v1',
-        apiKey: 'gateway-key',
-      },
-    });
-    expect(executor.executorType).toBe('claude');
-    expect(executor.providerId).toBe('xpod');
+  it('should refuse to create a Claude executor', () => {
+    expect(() => {
+      factory.createExecutor('claude' as any, {
+        providerId: 'xpod',
+        credential: { providerId: 'anthropic', apiKey: 'key' },
+      });
+    }).toThrow('Unsupported executor type');
   });
 
   it('should throw for unsupported executor type (openai)', () => {
@@ -488,18 +229,6 @@ describe('AgentExecutorFactory', () => {
       });
     }).toThrow('Unsupported executor type');
   });
-
-  it('should createDirect with credential', () => {
-    const executor = factory.createDirect('claude', 'my-claude', {
-      providerId: 'my-claude',
-      apiKey: 'direct-key',
-    }, {
-      baseUrl: 'http://127.0.0.1:3000/v1',
-      apiKey: 'gateway-key',
-    });
-    expect(executor.executorType).toBe('claude');
-    expect(executor.providerId).toBe('xpod');
-  });
 });
 
 describe('Usage Statistics', () => {
@@ -516,21 +245,5 @@ describe('Usage Statistics', () => {
     expect(result.usage?.promptTokens).toBe(100);
     expect(result.usage?.completionTokens).toBe(50);
     expect(result.usage?.durationMs).toBeGreaterThan(0);
-  });
-
-  it('ClaudeExecutor should return usage stats', async () => {
-    const executor = new ClaudeExecutor({
-      providerId: 'xpod',
-      credential: { providerId: 'anthropic', apiKey: 'key' },
-      aiConnection: {
-        baseUrl: 'http://127.0.0.1:3000/v1',
-        apiKey: 'gateway-key',
-      },
-    });
-    const result = await executor.executeAndWait(testConfig, 'Test');
-
-    expect(result.usage).toBeDefined();
-    expect(result.usage?.promptTokens).toBe(80);
-    expect(result.usage?.completionTokens).toBe(40);
   });
 });

@@ -57,6 +57,7 @@ async function runSmoke(runner: RunnerType): Promise<{
     store,
     aiProvider,
     enableAgentRuntime: true,
+    acpExecutors: [ runner ],
     runExecutionBackend: new AcpRunExecutionBackend(),
   });
 

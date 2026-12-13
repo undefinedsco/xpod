@@ -25,3 +25,44 @@ test('missing immutable attestation and root refuse before HTTP',async()=>{
  try{for(const index of [{schemaVersion:1,entries:[]},{schemaVersion:1,entries:[{sourceOriginals:{attestation:{trustedRoot:{path:'missing-root',bytes:1,sha256:'0'.repeat(64)}}}}]}]){writeFileSync(path.join(supplement,'index.json'),JSON.stringify(index));const request=path.join(root,'request.json');writeFileSync(request,JSON.stringify({schemaVersion:1,deadlineUnixSeconds:Date.now()/1000+30,ceilingBytes:64*1024**2,supplements:[supplement]}));let rejected=false;try{await acquireNoticeVerifier(path.join(root,'tools'),request);}catch{rejected=true;}expect(rejected).toBe(true);expect(calls).toBe(0);}}
  finally{globalThis.fetch=previous;rmSync(root,{recursive:true,force:true});}
 });
+
+test('retains the bound parent metadata and makes only the independent asset request', async () => {
+  const parent = path.resolve(import.meta.dir, '../../.test-data/notice-verifier-acquisition-tests');
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(path.join(parent, 'parent-metadata-'));
+  const plan = reviewedNoticeVerifierPlan();
+  const supplements = path.resolve(import.meta.dir, '../../packages/xpod-api/notice-supplements');
+  const fixture = readFileSync(new URL('../fixtures/notice-verifier/release-v2.102.0.original.json', import.meta.url));
+  const metadata = { url: 'https://api.github.com/repos/cli/cli/releases/tags/v' + plan.version,
+    status: 200, contentType: 'application/json', contentLength: String(fixture.length),
+    bytes: fixture.length, sha256: hash(fixture) };
+  const requestPath = path.join(root, 'request.json');
+  const writeRequest = (releaseMetadata: typeof metadata) => writeFileSync(requestPath, JSON.stringify({
+    schemaVersion: 1, deadlineUnixSeconds: Date.now() / 1000 + 15, ceilingBytes: 64 * 1024 ** 2,
+    supplements: [supplements], releaseMetadata,
+  }));
+  const previous = globalThis.fetch;
+  const requested: string[] = [];
+  globalThis.fetch = (async input => {
+    requested.push(String(input));
+    throw new Error('stop before archive download');
+  }) as typeof fetch;
+  try {
+    writeFileSync(path.join(root, 'notice-verifier-release-metadata.original.json'), fixture);
+    writeRequest({ ...metadata, sha256: '0'.repeat(64) });
+    await expect(acquireNoticeVerifier(path.join(root, 'invalid'), requestPath)).rejects.toThrow('parent metadata body differs');
+    expect(requested).toEqual([]);
+
+    writeRequest(metadata);
+    const out = path.join(root, 'valid');
+    await expect(acquireNoticeVerifier(out, requestPath)).rejects.toThrow('stop before archive download');
+    expect(requested).toEqual([plan.archive.url]);
+    expect(readFileSync(path.join(out, 'http/release-metadata.original.json'))).toEqual(fixture);
+    const retainedResponse = JSON.parse(readFileSync(path.join(out, 'http/release-response.original.json'), 'utf8'));
+    expect(retainedResponse.body.sha256).toBe(metadata.sha256);
+    expect(retainedResponse.url).toBe(metadata.url);
+  } finally {
+    globalThis.fetch = previous;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

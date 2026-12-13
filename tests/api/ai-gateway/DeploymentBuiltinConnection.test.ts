@@ -5,6 +5,7 @@ import {
   DeploymentBuiltinConnection,
   resolveDeploymentBuiltinConfig,
 } from '../../../src/api/ai-gateway/builtin/DeploymentBuiltinConnection';
+import type { ProviderRegistry } from '../../../src/api/ai-gateway/providers/ProviderRegistry';
 import type { ProviderRuntimeRegistry } from '../../../src/api/ai-gateway/providers/ProviderRuntimeRegistry';
 import type { ModelRouter } from '../../../src/api/ai-gateway/routing/ModelRouter';
 import type { AuthContext } from '../../../src/api/auth/AuthContext';
@@ -32,7 +33,13 @@ function builtin(fetchImpl: typeof fetch, modelMap: Record<string, string> = {})
 }
 
 function service(connection: DeploymentBuiltinConnection | undefined, router: Partial<ModelRouter>): AiGatewayService {
-  const registry = {} as never;
+  // Minimal catalog fixture: `deepseek` is a registered provider, and no model
+  // alias shadows a qualified route. Ambiguous ids can then advertise
+  // `<provider>/<model>` only for a provider the registry actually knows.
+  const registry = {
+    resolveAlias: vi.fn((_model: string) => undefined),
+    getProvider: vi.fn((provider: string) => (provider === 'deepseek' ? { id: 'deepseek' } : undefined)),
+  } as unknown as ProviderRegistry;
   return new AiGatewayService({
     deployment: 'cloud',
     registry,
@@ -85,8 +92,14 @@ describe('DeploymentBuiltinConnection', () => {
       ]),
     };
     const models = await service(builtin(vi.fn() as never), router).listModels(DPOP_AUTH);
+    // All four rows survive in directory order: the two built-ins first, then
+    // the Pod-backed rows. The `linx` id collides, so each colliding row
+    // advertises its own qualified route; the other ids stay untouched.
     expect(models.map((model) => `${model.id}:${model.owned_by}`)).toEqual([
-      'linx:xpod-builtin', 'linx-lite:xpod-builtin', 'deepseek-chat:deepseek',
+      'linx:xpod-builtin', 'linx-lite:xpod-builtin', 'deepseek-chat:deepseek', 'linx:deepseek',
+    ]);
+    expect(models.map((model) => model.xpod_route_id)).toEqual([
+      `${builtinId}/linx`, undefined, undefined, 'deepseek/linx',
     ]);
   });
 

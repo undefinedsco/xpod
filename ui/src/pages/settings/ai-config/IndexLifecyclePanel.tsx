@@ -4,6 +4,23 @@ import { useAiConfig } from './AiConfigContext';
 import { isPolicyValueDirty } from './form-state';
 import { BackgroundPodAccess } from './BackgroundPodAccess';
 
+const pendingMessages: Record<string, string> = {
+  ready: 'Waiting to start.',
+  'in-progress': 'Indexing.',
+  automatic_vector_indexing_disabled: 'Waiting for automatic vector indexing to be enabled.',
+  source_owner_binding_unavailable: 'Waiting for this source to have a verified Pod owner.',
+  source_task_authorization_unavailable: 'Waiting for background access to this Pod source.',
+  source_temporarily_unavailable: 'Waiting for the Pod to respond.',
+  text_source_revision_unavailable: 'Waiting for the current text revision.',
+  embedding_reconciliation_failed: 'Waiting to retry vector indexing.',
+  embedding_connection_unavailable: 'Waiting for an eligible embedding connection.',
+  embedding_budget_unavailable: 'Waiting for embedding capacity.',
+  embedding_quota_exhausted: 'Waiting for the embedding connection quota.',
+  embedding_rate_limited: 'Waiting for the provider rate limit to clear.',
+  embedding_upstream_unavailable: 'Waiting for the embedding provider to recover.',
+  embedding_provider_failed: 'Waiting to retry the embedding provider.',
+};
+
 export function IndexLifecyclePanel() {
   const { config, capabilities, lifecycle, save, rebuild, saving, rebuilding, error } = useAiConfig();
   const [blockedTarget, setBlockedTarget] = useState<'fts' | 'vector' | 'all' | undefined>();
@@ -62,7 +79,30 @@ export function IndexLifecyclePanel() {
       <section className="rounded-xl border border-border p-4">
         <h2 className="text-sm font-medium">Lifecycle evidence</h2>
         <div className="mt-3 grid gap-3 sm:grid-cols-2"><Evidence label="Configuration version" value={lifecycle?.configurationVersion ?? config?.updatedAt ?? 'Default'} /><Evidence label="Pending queue" value={String(lifecycle?.pending ?? 0)} /></div>
-        <div className="mt-4 space-y-2">{lifecycle?.recent.length ? lifecycle.recent.map((job) => <div key={job.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border p-3 text-sm"><span>{job.target.toUpperCase()} · {job.status}</span><span className="text-xs text-muted-foreground">{job.progress ?? 0}% · {new Date(job.createdAt).toLocaleString()}</span>{job.error ? <span className="w-full text-xs text-destructive">{job.error}</span> : null}</div>) : <p className="text-sm text-muted-foreground">No rebuild jobs have been scheduled.</p>}</div>
+        {lifecycle?.automaticPending?.length ? (
+          <div className="mt-4 space-y-1">
+            <h3 className="text-sm font-medium">Automatic vector indexing</h3>
+            {lifecycle.automaticPending.map(({ reason, count }) => (
+              <p key={reason} className="text-xs text-muted-foreground">
+                {count} · {pendingMessages[reason] ?? reason}
+              </p>
+            ))}
+          </div>
+        ) : null}
+        <div className="mt-4 space-y-2">
+          {lifecycle?.recent.length ? lifecycle.recent.map((job) => (
+            <div key={job.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border p-3 text-sm">
+              <span>{job.target.toUpperCase()} · {job.status}</span>
+              <span className="text-xs text-muted-foreground">{job.progress ?? 0}% · {new Date(job.createdAt).toLocaleString()}</span>
+              {job.error && (
+                <span className={job.status === 'queued' ? 'w-full text-xs text-muted-foreground' : 'w-full text-xs text-destructive'}>
+                  {pendingMessages[job.error] ?? job.error}
+                  {job.retryAt && <> Next check at {new Date(job.retryAt).toLocaleString()}.</>}
+                </span>
+              )}
+            </div>
+          )) : <p className="text-sm text-muted-foreground">No rebuild jobs have been scheduled.</p>}
+        </div>
       </section>
     </AiConfigForm>
   );

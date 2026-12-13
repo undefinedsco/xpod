@@ -1,12 +1,15 @@
 /** Actual installed-state checks from the one immutable API graph, never admission. */
 import {createRequire} from 'node:module';
 import {existsSync,realpathSync,constants,openSync,closeSync,fstatSync,lstatSync,readSync,opendirSync} from 'node:fs';
+import type { BigIntStats } from 'node:fs';
 import path from 'node:path';
 import {isDeepStrictEqual as equal} from 'node:util';
 import limits from './module-artifact-limits.json';
-import {exactVersion} from '../independent-release-plan';
+import {exactVersion} from './publication-manifest';
 import {satisfies} from 'semver';
 import {createHash} from 'node:crypto';
+// Lock identity, or the archive identity a local vendor resolution installs as.
+const installedIdentity=(node:any):string|undefined=>node?.installedIdentity??node?.identity;
 const identityFailurePrefix='API scoped dependencies: actual installed package differs from exact lock identity: ';
 const peerRangeFailurePrefix='API scoped dependencies: actual peer provider does not satisfy immutable declared range: ';
 export interface ApiPeerProviderObservation {
@@ -62,40 +65,154 @@ export function inspectApiInstalledGraph(input:{root:string;graph:any;readWorksp
  const payloadDeadline=performance.now()+limits.timeoutMs;let payloadMembers=0,payloadBytes=0,payloadMetadata=0;
  type Payload={sha256:string;files:number;bytes:number;guard():void};const payloads=new Map<string,Payload>();
  const checkPayload=()=>need(performance.now()<payloadDeadline,'package payload shared deadline exhausted');
- const directoryNames=(file:string,recheck=false)=>{checkPayload();const names:string[]=[];let bytes=0;const directory=opendirSync(file);try{for(let row;(row=directory.readSync())!==null;){checkPayload();bytes+=Buffer.byteLength(row.name)+4;need(names.length<limits.sourceMembers&&bytes<=(recheck?limits.metadataBytes:limits.metadataBytes-payloadMetadata),'package payload directory metadata bound');names.push(row.name);}}finally{directory.closeSync();}return names.sort();};
- const statIdentity=(value:any)=>[value.dev,value.ino,value.mode,value.size,value.mtimeNs,value.ctimeNs,value.nlink].map(String);
- const payload=(directory:string):Payload=>{
-  const prior=payloads.get(directory);if(prior){prior.guard();return prior;}checkPayload();
-  need(inside(realpathSync(directory))===directory,'canonical package payload root required');
-  const identities:{file:string;identity:string[]}[]=[],directories:{file:string;names:string[]}[]=[],rows:{path:string;kind:string;executable:number;bytes?:number;sha256?:string}[]=[];
-  let files=0,bytes=0;const rootFd=openSync(directory,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_DIRECTORY),rootIdentity=statIdentity(fstatSync(rootFd,{bigint:true}));
-  const stable=(file:string)=>{checkPayload();const value=lstatSync(file,{bigint:true});need(!value.isSymbolicLink(),'package payload symlink forbidden');return value;};
-  const member=(file:string,relative:string,depth:number):void=>{
-   checkPayload();need(depth<=128,'package payload depth bound');need(++payloadMembers<=limits.sourceMembers,'package payload shared member bound');
-   const before=stable(file),identity=statIdentity(before);identities.push({file,identity});payloadMetadata+=Buffer.byteLength(file)+Buffer.byteLength(relative)+512;need(payloadMetadata<=limits.metadataBytes,'package payload shared metadata bound');
-   if(before.isDirectory()){
-    const names=directoryNames(file);payloadMetadata+=names.reduce((sum,name)=>sum+Buffer.byteLength(name)+64,0);need(payloadMetadata<=limits.metadataBytes,'package payload shared metadata bound');need(names.length<=limits.sourceMembers-payloadMembers,'package payload directory member bound');directories.push({file,names});rows.push({path:relative,kind:'directory',executable:Number(before.mode&0o111n)});
-    for(const name of names){need(name.length>0&&name!=='.'&&name!=='..'&&!/[\\\0\r\n]/u.test(name),'package payload member name');
-     if(relative===''&&name==='node_modules'){need(stable(path.join(file,name)).isDirectory(),'package dependency root must be a directory');continue;}
-     member(path.join(file,name),relative?relative+'/'+name:name,depth+1);
-    }
-   }else{
-    // A package manager may hard-link its cache. Include nlink in all stability
-    // checks; this proves current bytes, never lifetime/global immutability.
-    need(before.isFile()&&before.nlink>=1n&&before.size<=BigInt(limits.shardBytes),'package payload regular file bound');payloadBytes+=Number(before.size);need(payloadBytes<=limits.dependencyBytes,'package payload shared byte bound');
-    const fd=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW),hash=createHash('sha256');let count=0;
-    try{need(equal(statIdentity(fstatSync(fd,{bigint:true})),identity),'package payload opened identity differs');const block=Buffer.alloc(limits.rangeBytes);
-     while(count<Number(before.size)){checkPayload();const size=readSync(fd,block,0,Math.min(block.length,Number(before.size)-count),null);need(size>0,'package payload truncated');hash.update(block.subarray(0,size));count+=size;}
-     need(readSync(fd,block,0,1,null)===0&&equal(statIdentity(fstatSync(fd,{bigint:true})),identity),'package payload bytes changed');
-    }finally{closeSync(fd);}
-    need(equal(statIdentity(stable(file)),identity),'package payload path changed');files++;bytes+=count;rows.push({path:relative,kind:'file',executable:Number(before.mode&0o111n),bytes:count,sha256:hash.digest('hex')});
+ const directoryNames = (file: string, availableBytes: number) => {
+  checkPayload();
+  const names: string[] = [];
+  let bytes = 0;
+  const directory = opendirSync(file);
+  try {
+   for (let entry; (entry = directory.readSync()) !== null;) {
+    checkPayload();
+    bytes += Buffer.byteLength(entry.name) + 64;
+    need(names.length < limits.sourceMembers && bytes <= availableBytes, 'package payload directory metadata bound');
+    names.push(entry.name);
    }
-   need(equal(statIdentity(stable(file)),identity),'package payload member changed');
+  } finally {
+   directory.closeSync();
+  }
+  return { names: names.sort(), bytes };
+ };
+
+ const statIdentity = (stat: BigIntStats) =>
+  [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs, stat.nlink].map(String);
+ const payload = (directory: string): Payload => {
+  const prior = payloads.get(directory);
+  if (prior) {
+   prior.guard();
+   return prior;
+  }
+  checkPayload();
+  need(inside(realpathSync(directory)) === directory, 'canonical package payload root required');
+
+  // Retain one compact proof per package. Directory listings count against the
+  // same metadata budget only while their entries are needed by the traversal.
+  payloadMetadata += Buffer.byteLength(directory) + 512;
+  need(payloadMetadata <= limits.metadataBytes, 'package payload shared metadata bound');
+
+  let files = 0;
+  let bytes = 0;
+  let memberCount = 0;
+  const contents = createHash('sha256').update('[');
+  let firstRow = true;
+  const addRow = (row: unknown) => {
+   if (!firstRow) contents.update(',');
+   firstRow = false;
+   contents.update(JSON.stringify(row));
   };
-  const guard=()=>{checkPayload();need(equal(statIdentity(lstatSync(directory,{bigint:true})),rootIdentity),'package payload root changed');
-   for(const row of identities)need(equal(statIdentity(stable(row.file)),row.identity),'package payload retained identity changed');for(const row of directories)need(equal(directoryNames(row.file,true),row.names),'package payload closed member set changed');};
-  try{member(directory,'',0);guard();need(equal(statIdentity(fstatSync(rootFd,{bigint:true})),rootIdentity),'package payload held root changed');}finally{closeSync(rootFd);}
-  const result=Object.freeze({sha256:createHash('sha256').update(JSON.stringify(rows)).digest('hex'),files,bytes,guard});payloads.set(directory,result);return result;
+  const stable = (file: string) => {
+   checkPayload();
+   const stat = lstatSync(file, { bigint: true });
+   need(!stat.isSymbolicLink(), 'package payload symlink forbidden');
+   return stat;
+  };
+
+  // The same ordered walk checks membership and identity again, without
+  // retaining the first walk's individual paths, stat tuples or digest rows.
+  const walk = (checking: boolean) => {
+   const state = createHash('sha256');
+   const buffer = checking ? undefined : Buffer.alloc(limits.rangeBytes);
+   let directoryBytes = 0;
+   let observedMembers = 0;
+
+   const member = (file: string, relative: string, depth: number): void => {
+    checkPayload();
+    need(depth <= 128, 'package payload depth bound');
+    if (checking) {
+     need(++observedMembers <= memberCount, 'package payload closed member set changed');
+    } else {
+     memberCount++;
+     need(++payloadMembers <= limits.sourceMembers, 'package payload shared member bound');
+    }
+    const before = stable(file);
+    const identity = statIdentity(before);
+    const executable = Number(before.mode & 0o111n);
+    state.update(JSON.stringify([relative, identity])).update('\n');
+
+    if (before.isDirectory()) {
+     const listing = directoryNames(file, limits.metadataBytes - payloadMetadata - directoryBytes);
+     directoryBytes += listing.bytes;
+     try {
+      if (!checking) {
+       need(listing.names.length <= limits.sourceMembers - payloadMembers, 'package payload directory member bound');
+       addRow({ path: relative, kind: 'directory', executable });
+      }
+      for (const name of listing.names) {
+       need(name.length > 0 && name !== '.' && name !== '..' && !/[\\\0\r\n]/u.test(name), 'package payload member name');
+       const child = path.join(file, name);
+       if (relative === '' && name === 'node_modules') {
+        need(stable(child).isDirectory(), 'package dependency root must be a directory');
+        state.update(JSON.stringify(['dependency-root', name])).update('\n');
+        continue;
+       }
+       member(child, relative ? relative + '/' + name : name, depth + 1);
+      }
+     } finally {
+      directoryBytes -= listing.bytes;
+     }
+    } else {
+     need(before.isFile() && before.nlink >= 1n && before.size <= BigInt(limits.shardBytes), 'package payload regular file bound');
+     if (buffer) {
+      const size = Number(before.size);
+      payloadBytes += size;
+      need(payloadBytes <= limits.dependencyBytes, 'package payload shared byte bound');
+      const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const hash = createHash('sha256');
+      let count = 0;
+      try {
+       need(equal(statIdentity(fstatSync(fd, { bigint: true })), identity), 'package payload opened identity differs');
+       while (count < size) {
+        checkPayload();
+        const read = readSync(fd, buffer, 0, Math.min(buffer.length, size - count), null);
+        need(read > 0, 'package payload truncated');
+        hash.update(buffer.subarray(0, read));
+        count += read;
+       }
+       need(readSync(fd, buffer, 0, 1, null) === 0 &&
+        equal(statIdentity(fstatSync(fd, { bigint: true })), identity), 'package payload bytes changed');
+      } finally {
+       closeSync(fd);
+      }
+      files++;
+      bytes += count;
+      addRow({ path: relative, kind: 'file', executable, bytes: count, sha256: hash.digest('hex') });
+     }
+    }
+    need(equal(statIdentity(stable(file)), identity), 'package payload member changed');
+   };
+
+   member(directory, '', 0);
+   if (checking) need(observedMembers === memberCount, 'package payload closed member set changed');
+   return state.digest('hex');
+  };
+
+  const rootFd = openSync(directory, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+  let rootIdentity: ReturnType<typeof statIdentity>;
+  let firstState: string;
+  const guard = () => {
+   need(equal(statIdentity(stable(directory)), rootIdentity), 'package payload root changed');
+   need(walk(true) === firstState, 'package payload retained identity changed or closed member set changed');
+  };
+  try {
+   rootIdentity = statIdentity(fstatSync(rootFd, { bigint: true }));
+   firstState = walk(false);
+   guard();
+   need(equal(statIdentity(fstatSync(rootFd, { bigint: true })), rootIdentity), 'package payload held root changed');
+  } finally {
+   closeSync(rootFd);
+  }
+  const result = Object.freeze({ sha256: contents.update(']').digest('hex'), files, bytes, guard });
+  payloads.set(directory, result);
+  return result;
  };
 
  const bindRegistry=(directory:string,value:any,node:any,lockKey:string,canAnchor=true)=>{
@@ -121,19 +238,19 @@ export function inspectApiInstalledGraph(input:{root:string;graph:any;readWorksp
    need(actual===inside(realpathSync(path.join(root,workspace.path)))&&equal(value,input.readWorkspaceManifest(workspace.path)),'actual workspace manifest/path differs');record(actual,value);visit(edge.name,actual);return true;
   }
   need(node&&typeof node.identity==='string'&&typeof node.integrity==='string'&&/^sha512-[A-Za-z0-9+/]{86}==$/u.test(node.integrity),'required registry edge lacks immutable lock identity');
-  const at=node.identity.lastIndexOf('@'),exact=at>0&&value.name===node.identity.slice(0,at)&&value.version===node.identity.slice(at+1);
+  const installed=installedIdentity(node)!,at=installed.lastIndexOf('@'),exact=at>0&&value.name===installed.slice(0,at)&&value.version===installed.slice(at+1);
   if(exact){bindRegistry(actual,value,node,edge.lockKey);visit(edge.lockKey,actual);return true;}
   // Exact locked peers retain the existing installed-identity contract. The
   // immutable graph separately retains unresolved peer-range obligations. Only
   // selecting a different actual provider adds this range admission condition.
-  if(peer&&!(typeof edge.range==='string'&&typeof value.version==='string'&&satisfies(value.version,edge.range)))throw Error(peerRangeFailurePrefix+identityFailureContext(owner,edge,node.identity,value,directory,actual,binding!.named,peerRangeFailurePrefix));
+  if(peer&&!(typeof edge.range==='string'&&typeof value.version==='string'&&satisfies(value.version,edge.range)))throw Error(peerRangeFailurePrefix+identityFailureContext(owner,edge,installed,value,directory,actual,binding!.named,peerRangeFailurePrefix));
   if(peer&&!finalPeer)return false;
   let proven=peer?boundRegistry.get(actual):undefined;let payloadCopy:ApiPeerProviderObservation['payloadCopy'];
   if(peer&&!proven){
    const anchors:[string,Map<string,{integrity:string;manifestProjectionSha256:string}>][]=[];let anchorBytes=0;
-   for(const[directory,bindings]of anchorRegistry){checkPayload();if(directory===actual||![...bindings].some(([key])=>registry.get(key)?.identity===value.name+'@'+value.version))continue;anchorBytes+=Buffer.byteLength(directory)+128;for(const key of bindings.keys())anchorBytes+=Buffer.byteLength(key)+128;need(anchorBytes<=limits.metadataBytes,'copy provider metadata bound');anchors.push([directory,bindings]);}
+   for(const[directory,bindings]of anchorRegistry){checkPayload();if(directory===actual||![...bindings].some(([key])=>installedIdentity(registry.get(key))===value.name+'@'+value.version))continue;anchorBytes+=Buffer.byteLength(directory)+128;for(const key of bindings.keys())anchorBytes+=Buffer.byteLength(key)+128;need(anchorBytes<=limits.metadataBytes,'copy provider metadata bound');anchors.push([directory,bindings]);}
    if(anchors.length){
-    const integrities=new Set(anchors.flatMap(([,bindings])=>[...bindings].map(([key,row])=>{need(registry.get(key)?.identity===value.name+'@'+value.version,'physical provider context identity differs');return row.integrity;})));need(integrities.size===1,'copy provider has conflicting immutable integrity');
+    const integrities=new Set(anchors.flatMap(([,bindings])=>[...bindings].map(([key,row])=>{need(installedIdentity(registry.get(key))===value.name+'@'+value.version,'physical provider context identity differs');return row.integrity;})));need(integrities.size===1,'copy provider has conflicting immutable integrity');
     const actualPayload=payload(actual),providerDirectories:string[]=[];const matched=new Map<string,{integrity:string;manifestProjectionSha256:string}>();
     for(const[directory,bindings]of anchors){const originalPayload=payload(directory);need(actualPayload.sha256===originalPayload.sha256&&actualPayload.files===originalPayload.files&&actualPayload.bytes===originalPayload.bytes,'actual peer package payload differs from proven provider');providerDirectories.push(path.relative(root,directory));for(const[key,row]of bindings)matched.set(key,row);}
     actualPayload.guard();for(const[directory]of anchors)payload(directory).guard();
@@ -144,10 +261,10 @@ export function inspectApiInstalledGraph(input:{root:string;graph:any;readWorksp
    }
   }
   if(proven?.size){
-   need(at>0&&value.name===node.identity.slice(0,at),'actual peer provider package name differs from immutable declared identity');
+   need(at>0&&value.name===installed.slice(0,at),'actual peer provider package name differs from immutable declared identity');
    const projection=createHash('sha256').update(JSON.stringify(value)).digest('hex'),providerKeys:string[]=[];let integrity:string|undefined,keyBytes=0;
    for(const [key,before]of proven){
-    const provider=registry.get(key);need(provider?.identity===value.name+'@'+value.version&&before.manifestProjectionSha256===projection,'actual peer provider differs from selected physical binding');
+    const provider=registry.get(key);need(installedIdentity(provider)===value.name+'@'+value.version&&before.manifestProjectionSha256===projection,'actual peer provider differs from selected physical binding');
     need(integrity===undefined||integrity===before.integrity,'actual peer provider has ambiguous immutable integrity');integrity=before.integrity;
     keyBytes+=Buffer.byteLength(key)+4;need(keyBytes<=limits.metadataBytes,'actual peer context metadata bound');providerKeys.push(key);
    }
@@ -158,7 +275,7 @@ export function inspectApiInstalledGraph(input:{root:string;graph:any;readWorksp
    return true;
   }
   if(peer&&!requireProof)return false;
-  throw Error(identityFailurePrefix+identityFailureContext(owner,edge,node.identity,value,directory,actual,binding!.named));
+  throw Error(identityFailurePrefix+identityFailureContext(owner,edge,installed,value,directory,actual,binding!.named));
  };
  for(const row of workspaces.values()){
   if(!row.path)continue;const directory=inside(realpathSync(path.join(root,row.path))),actual=manifest(directory);need(equal(actual,input.readWorkspaceManifest(row.path)),'source workspace manifest changed');workspacePackages.push({name:row.name,directory});visit(row.name,directory);

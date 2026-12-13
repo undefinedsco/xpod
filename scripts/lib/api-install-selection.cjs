@@ -17,6 +17,14 @@ function scopeNames(key) {
   return names;
 }
 /** Sole exact lock ancestry implementation, shared with the full graph. */
+// Bun lock v1 rows: registry [id, registry, meta, integrity], tarball/folder [id, meta, integrity],
+// git [id, meta, ref, integrity], workspace [id]. Returns the dependency metadata or undefined.
+function lockDeclarations(row) {
+  if (!Array.isArray(row) || typeof row[0] !== 'string') return undefined;
+  if (row.length === 1) return {};
+  const meta = typeof row[1] === 'string' ? row[2] ?? {} : row[1];
+  return dictionary(meta) ? meta : undefined;
+}
 function resolveLock(packages, owner, name) {
   const ancestors = scopeNames(owner);
   for (let count = ancestors.length; count >= 0; count--) {
@@ -77,13 +85,13 @@ function selectApiInstallWorkspaces({ root, lock, workspaces, api, ui }) {
   const node = key => {
     if (visited.has(key)) return;
     visited.add(key);
-    const row = lock.packages[key];
-    if (!Array.isArray(row) || typeof row[0] !== 'string' || !dictionary(row[2] ?? {})) return fail('lock node malformed');
+    const row = lock.packages[key], meta = lockDeclarations(row);
+    if (!meta) return fail('lock node malformed');
     const linked = /^(.+)@workspace:(.*)$/u.exec(row[0]);
     if (linked) {
       if (workspaces.get(linked[1])?.path !== linked[2]) return fail('workspace lock target differs');
       workspace(linked[1]);
-    } else declarations(key, row[2] ?? {}, false);
+    } else declarations(key, meta, false);
   };
   const declarations = (owner, manifest, includeDev) => {
     for (const kind of GROUPS) {
@@ -123,4 +131,4 @@ function deriveApiInstallSelection(input) {
   const filters = installFilterArguments(declarations.workspaces, selected, 'api-ui-root-minimal-v2', declarations.root.name);
   return Object.freeze({ schemaVersion: 1, kind: 'api-preinstall-selection-draft', sourceSha: input.sourceSha, target: input.target, workspaceMode: 'api-ui-root-minimal-v2', rootName: declarations.root.name, install: Object.freeze(['bun', 'install', '--frozen-lockfile', ...filters]), workspaces: Object.freeze([...selected].sort().map(name => Object.freeze({ name, path: declarations.workspaces.get(name).path }))), originals: Object.freeze([...originals.values()].sort((a, b) => a.path.localeCompare(b.path))), requiresPostInstallGraphComparison: true, semverAndBuildGraphVerified: false, executable: false, sourceVerified: false });
 }
-module.exports = { GROUPS, resolveLock, readApiWorkspaceDeclarations, installFilterArguments, selectApiInstallWorkspaces, deriveApiInstallSelection };
+module.exports = { GROUPS, lockDeclarations, resolveLock, readApiWorkspaceDeclarations, installFilterArguments, selectApiInstallWorkspaces, deriveApiInstallSelection };

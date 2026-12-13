@@ -30,7 +30,7 @@ spec:
             - node
             - dist/main.js
             - -c
-            - config/cloud.qlever.json
+            - config/cloud.json
             - -p
             - "3000"
           ports:

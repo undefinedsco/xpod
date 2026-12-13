@@ -1,4 +1,5 @@
-import { PGlite } from '@electric-sql/pglite';
+import type { PGlite } from '@electric-sql/pglite';
+import { openPglite } from '../database/pglite';
 import { getSharedPool, releaseSharedPool } from '../database/PostgresPoolManager';
 import type {
   RdfSearchCardinalityEstimate,
@@ -544,7 +545,7 @@ export class PostgresRdfVectorIndex implements RdfVectorIndexLike {
 
   private async openInternal(): Promise<void> {
     if (this.options.driver === 'pglite') {
-      this.pglite = new PGlite(this.options.dataDir);
+      this.pglite = await openPglite(this.options.dataDir);
       this.executor = new PgliteRdfSqlExecutor(this.pglite);
     } else if (this.options.pool) {
       this.pgPool = this.options.pool;

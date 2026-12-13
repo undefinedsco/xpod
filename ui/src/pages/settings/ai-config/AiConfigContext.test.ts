@@ -1,7 +1,15 @@
 import { describe, expect, test } from 'bun:test';
 import { aiModelResource } from '@undefineds.co/models';
 import { aiConfigModelRef } from '@undefineds.co/models/ai-config';
-import { mergeModelCatalog, modelsForAssignment, toAiConfigModelOptions } from './AiConfigContext';
+import {
+  aiConfigModelProbe,
+  aiConfigRouteFacts,
+  confirmedModelRoute,
+  mergeModelCatalog,
+  modelsForAssignment,
+  toAiConfigModelOptions,
+  type AiConfigModelOption,
+} from './AiConfigContext';
 
 const POD_URL = 'https://storage.example/alice/';
 const canonicalRef = (provider: string, model: string) => aiModelResource.buildIri(POD_URL, { id: aiModelResource.parseRef(aiConfigModelRef(provider, model))!.resourceId });
@@ -55,5 +63,115 @@ describe('AI Config model options', () => {
     expect(modelsForAssignment(options, 'readerModel').map((item) => item.id)).toEqual(['qwen3-vl-plus']);
     expect(modelsForAssignment(options, 'embeddingModel').map((item) => item.id)).toEqual(['text-embedding-v4']);
     expect(modelsForAssignment(options, 'indexerModel').map((item) => item.id)).toEqual(['indexer-v1']);
+  });
+});
+
+describe('AI Config purpose probe identity', () => {
+  const option = (overrides: Partial<AiConfigModelOption> = {}): AiConfigModelOption => ({
+    id: 'team/shared',
+    owner: 'deepseek',
+    ref: '/settings/providers/deepseek.ttl#team%2Fshared',
+    capabilities: ['chat'],
+    ...overrides,
+  });
+
+  test('carries a confirmed route into the option without changing the saved exact reference', () => {
+    const resourceId = 'deepseek-official-subscription.ttl#team%2Fshared';
+    const [routed] = toAiConfigModelOptions([
+      { id: 'team/shared', provider: 'deepseek', resourceId, routeId: 'deepseek/team/shared', capabilities: ['chat'] },
+    ], POD_URL);
+    expect(routed).toEqual({
+      id: 'team/shared',
+      displayName: undefined,
+      owner: 'deepseek',
+      ref: aiModelResource.buildIri(POD_URL, { id: resourceId }),
+      capabilities: ['chat'],
+      routeId: 'deepseek/team/shared',
+    });
+  });
+
+  test('keeps other assignments when a supplied model reference is out of scope', () => {
+    const result = toAiConfigModelOptions([
+      { id: 'wrong', provider: 'openai', resourceId: 'https://other.example/other/settings/providers/openai.ttl#wrong' },
+      { id: 'legacy', provider: 'deepseek' },
+    ], POD_URL);
+    expect(result.map(row => row.ref)).toEqual([canonicalRef('deepseek', 'legacy')]);
+  });
+
+  test('sends the chosen owner route when two providers publish the same id', () => {
+    const models = [
+      option({ routeId: 'deepseek/team/shared' }),
+      option({ owner: 'kimi', ref: '/settings/providers/kimi.ttl#team%2Fshared', routeId: 'kimi/team/shared' }),
+    ];
+    const routeFacts = aiConfigRouteFacts(models);
+    expect(aiConfigModelProbe(models[0]!, routeFacts)).toEqual({
+      id: 'deepseek/team/shared',
+      capabilities: ['chat'],
+    });
+    expect(aiConfigModelProbe(models[1]!, routeFacts)).toEqual({
+      id: 'kimi/team/shared',
+      capabilities: ['chat'],
+    });
+  });
+
+  test('never borrows a sibling owner route and keeps the old raw-id behaviour when unqualified', () => {
+    const sole = [option()];
+    expect(aiConfigModelProbe(sole[0]!, aiConfigRouteFacts(sole))).toEqual({ id: 'team/shared', capabilities: ['chat'] });
+
+    // A sibling owns the qualifier; this owner has none, so its raw id is the
+    // only address that keeps the old (single-publisher) behaviour.
+    const siblingOnly = [
+      option(),
+      option({ owner: 'kimi', ref: '/settings/providers/kimi.ttl#team%2Fshared', routeId: 'kimi/team/shared' }),
+    ];
+    expect(aiConfigModelProbe(siblingOnly[0]!, aiConfigRouteFacts(siblingOnly))).toBeUndefined();
+    expect(confirmedModelRoute({ id: 'team/shared', owner: 'deepseek' }, aiConfigRouteFacts(siblingOnly))).toBeUndefined();
+  });
+
+  test('refuses a raw id known to be ambiguous instead of probing the wrong owner', () => {
+    // Both owners publish the bare id and neither received a qualifier: no
+    // successful probe can prove which owner answered.
+    const shared = [
+      option(),
+      option({ owner: 'kimi', ref: '/settings/providers/kimi.ttl#team%2Fshared' }),
+    ];
+    expect(aiConfigModelProbe(shared[0]!, aiConfigRouteFacts(shared))).toBeUndefined();
+    expect(aiConfigModelProbe(shared[1]!, aiConfigRouteFacts(shared))).toBeUndefined();
+
+    // The deployment directory alone is enough evidence: the row is not an
+    // assignment option, but its presence makes the bare id ambiguous.
+    const catalog = aiConfigRouteFacts([option()], [{ id: 'team/shared', provider: 'xpod-builtin' }]);
+    expect(aiConfigModelProbe(option(), catalog)).toBeUndefined();
+  });
+
+  test('drops a contested route for the same owner and model instead of guessing one', () => {
+    const merged = mergeModelCatalog(
+      [{ id: 'team/shared', provider: 'deepseek', capabilities: ['chat'] }],
+      [
+        { id: 'team/shared', provider: 'deepseek', routeId: 'deepseek/one' },
+        { id: 'team/shared', provider: 'deepseek', routeId: 'deepseek/two' },
+        { id: 'team/shared', provider: 'deepseek', routeId: 'deepseek/one' },
+      ],
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.id).toBe('team/shared');
+    expect(merged[0]?.routeId).toBeUndefined();
+  });
+
+  test('takes route ids from the Gateway and exact resource keys from the Pod', () => {
+    const agreed = mergeModelCatalog(
+      [{ id: 'team/shared', provider: 'deepseek', resourceId: 'deepseek-offering.ttl#team%2Fshared', routeId: 'pod-claimed' }],
+      [{ id: 'team/shared', provider: 'deepseek', resourceId: 'wrong.ttl#team%2Fshared', routeId: 'deepseek/team/shared', capabilities: ['chat'] }],
+    );
+    expect(agreed[0]?.routeId).toBe('deepseek/team/shared');
+    expect(agreed[0]?.resourceId).toBe('deepseek-offering.ttl#team%2Fshared');
+
+    const plain = mergeModelCatalog(
+      [{ id: 'plain', provider: 'openai', routeId: 'pod-claimed' }],
+      [{ id: 'plain', provider: 'openai', resourceId: 'wrong.ttl#plain', capabilities: ['chat'] }],
+    );
+    expect(plain[0]?.routeId).toBeUndefined();
+    expect('routeId' in plain[0]!).toBe(false);
+    expect(plain[0]?.resourceId).toBeUndefined();
   });
 });

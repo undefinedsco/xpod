@@ -20,6 +20,7 @@ import { guardPodAccessRoute } from './PodAccessFailureResponse';
 
 export interface ChatKitV1HandlerOptions {
   store: ChatKitStore<StoreContext>;
+  loadItemsForThread?: ChatKitStore<StoreContext>['loadThreadItems'];
 }
 
 type ChatKitThreadObject = ThreadMetadata & { object: 'chatkit.thread' };
@@ -27,6 +28,7 @@ type ChatKitThreadItemObject = ThreadItem & { object: 'chatkit.thread_item' };
 
 export function registerChatKitV1Routes(server: ApiServer, options: ChatKitV1HandlerOptions): void {
   const { store } = options;
+  const loadItems = options.loadItemsForThread ?? store.loadThreadItems.bind(store);
 
   const buildContext = (request: AuthenticatedRequest): StoreContext => {
     const auth = request.auth;
@@ -60,7 +62,7 @@ export function registerChatKitV1Routes(server: ApiServer, options: ChatKitV1Han
     }
     const ctx = buildContext(request);
     const thread = await store.loadThread(threadRef, ctx);
-    const items = await store.loadThreadItems(threadRef, undefined, 50, 'asc', ctx);
+    const items = await loadItems(threadRef, undefined, 50, 'asc', ctx);
 
     sendJson(response, 200, {
       ...thread,
@@ -95,7 +97,7 @@ export function registerChatKitV1Routes(server: ApiServer, options: ChatKitV1Han
     const after = url.searchParams.get('after') ?? undefined;
     const order = (url.searchParams.get('order') ?? 'asc') as 'asc' | 'desc';
 
-    const page = await store.loadThreadItems(
+    const page = await loadItems(
       threadRef,
       after,
       limit,

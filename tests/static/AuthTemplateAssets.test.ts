@@ -11,7 +11,7 @@ async function readRepoFile(relativePath: string): Promise<string> {
 describe('static auth templates', () => {
   it.each([
     'static/app/auth.html',
-    'static/dashboard/auth.html',
+    'static/settings/auth.html',
     'static/landing/index.html',
   ])('uses the app build stylesheet for %s', async (templatePath) => {
     const html = await readRepoFile(templatePath);
@@ -23,7 +23,7 @@ describe('static auth templates', () => {
   it.each([
     'ui/public/auth.html',
     'static/app/auth.html',
-    'static/dashboard/auth.html',
+    'static/settings/auth.html',
   ])('follows the global system theme for %s', async (templatePath) => {
     const html = await readRepoFile(templatePath);
 

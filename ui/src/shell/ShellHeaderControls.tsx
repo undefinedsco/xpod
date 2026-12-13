@@ -3,18 +3,20 @@ import { Bell, Inbox, RefreshCw, X } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import type { ShellAttentionItem } from '@undefineds.co/extension-sdk';
 import { InlineNotice, StatusDot } from '@undefineds.co/shared-ui';
+import { isDeviceApprovalAttention } from './shell-state';
 import { useShellState } from './useShellState';
 
 export function ApprovalCard({ item }: { item: ShellAttentionItem }) {
   const { decide } = useShellState();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const device = isDeviceApprovalAttention(item);
   async function resolve(decision: 'approved' | 'rejected') {
     if (!item.approvalId) return;
     setBusy(true);
     try {
       await decide(item.approvalId, decision);
-      setMessage('决定已保存。');
+      setMessage(device ? '决定已保存，执行设备会在下次同步时继续。' : '决定已保存。');
     } catch (error) { setMessage(error instanceof Error ? error.message : '保存失败，请重试。'); }
     finally { setBusy(false); }
   }
@@ -26,21 +28,37 @@ export function ApprovalCard({ item }: { item: ShellAttentionItem }) {
       <button disabled title="长期授权待接入" className="rounded border px-2 py-1 opacity-50">以后都允许 · 待接入</button>
       <button disabled={busy} onClick={() => void resolve('rejected')} className="rounded border px-2 py-1">拒绝</button>
     </div>
-    <p className="text-xs leading-normal text-muted-foreground">这次决定只对当前申请有效。</p>
+    <p className="text-xs leading-normal text-muted-foreground">{device ? '这次决定只对当前申请有效；执行设备会自行继续这次运行，无需在这里重试。' : '这次决定只对当前申请有效。'}</p>
     {message && <p role="status">{message}</p>}
   </div>;
+}
+function deviceReconciliationText(item: ShellAttentionItem): string {
+  const receipt = isDeviceApprovalAttention(item) ? item.deviceApprovalReceipt : undefined;
+  if (receipt?.status === 'closed') return '审批已保存，执行设备已结束本次等待。';
+  if (receipt) return '审批已送达执行设备，等待设备继续这次运行。';
+  return isDeviceApprovalAttention(item) && item.deviceApprovalDecision
+    ? '审批已保存，等待执行设备继续这次运行。'
+    : '执行设备正在处理这次申请。';
 }
 export function ShellDecisionFeedback({ run, recoveryApproval }: { run?: string; recoveryApproval?: string }) {
   const { snapshot, resumeFailures, retryResume } = useShellState();
   const failures = resumeFailures.filter(item => !run || item.run === run);
-  const recovery = snapshot.attention.filter(item => item.resumeApproval && item.run && (!run || item.run === run));
+  // Device-bound attempts reconcile their own native wait point. Report their
+  // persisted decision as state only; never synthesize a legacy recovery button.
+  const deviceDecisions = snapshot.attention.filter(item => isDeviceApprovalAttention(item) && item.resumeApproval
+    && (!run || item.run === run) && !failures.some(failure => failure.approvalId === item.resumeApproval));
+  const recovery = snapshot.attention.filter(item => item.resumeApproval && item.run && !isDeviceApprovalAttention(item) && (!run || item.run === run));
   for (const item of recovery) {
     if (!failures.some(failure => failure.approvalId === item.resumeApproval)) failures.push({ approvalId: item.resumeApproval!, run: item.run!, message: '审批决定已保存，可以继续处理这次运行。' });
   }
   if (run && recoveryApproval && !failures.some(item => item.approvalId === recoveryApproval)) {
-    failures.push({ approvalId: recoveryApproval, run, message: '审批决定已保存，可以继续处理这次运行。' });
+    const deviceOwned = snapshot.attention.some(item => isDeviceApprovalAttention(item)
+      && (item.approvalId === recoveryApproval || item.resumeApproval === recoveryApproval));
+    if (!deviceOwned) failures.push({ approvalId: recoveryApproval, run, message: '审批决定已保存，可以继续处理这次运行。' });
   }
-  return <>{failures.map(item => <InlineNotice key={item.approvalId} tone="neutral" role="alert" className="my-2" action={<button disabled={item.busy} className="underline" onClick={() => void retryResume(item.approvalId, item.run)}>{item.busy ? '正在重试…' : '重试处理运行'}</button>}>
+  return <>{deviceDecisions.map(item => <InlineNotice key={`device:${item.resumeApproval}`} tone="neutral" role="status" className="my-2">
+    {deviceReconciliationText(item)}
+  </InlineNotice>)}{failures.map(item => <InlineNotice key={item.approvalId} tone="neutral" role="alert" className="my-2" action={<button disabled={item.busy} className="underline" onClick={() => void retryResume(item.approvalId, item.run)}>{item.busy ? '正在重试…' : '重试处理运行'}</button>}>
     {item.message}
   </InlineNotice>)}</>;
 }

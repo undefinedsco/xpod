@@ -26,14 +26,14 @@ function clone<T>(value: T): T {
 }
 
 /**
- * Offerings the shared catalog publishes for a provider. `importAvailable` picks
- * the desktop variant of the OpenAI subscription, which the browser cannot offer.
+ * Offerings the shared catalog publishes for a provider.
+ *
+ * There is no availability toggle: a fixture that wants an offering which can be
+ * started states that with its own `patch` (see `catalogOffering`), so a test
+ * says which traits it needs instead of flipping a production-shaped switch.
  */
-export function catalogOfferings(
-  provider: AiConnectionsProvider,
-  importAvailable = false,
-): AiProviderOffering[] {
-  return clone(providerOfferings(provider, importAvailable))
+export function catalogOfferings(provider: AiConnectionsProvider): AiProviderOffering[] {
+  return clone(providerOfferings(provider))
 }
 
 /**
@@ -43,9 +43,9 @@ export function catalogOfferings(
 export function catalogOffering(
   provider: AiConnectionsProvider,
   offeringId: string,
-  { patch = {}, importAvailable = false }: { patch?: Partial<AiProviderOffering>; importAvailable?: boolean } = {},
+  { patch = {} }: { patch?: Partial<AiProviderOffering> } = {},
 ): AiProviderOffering {
-  const available = providerOfferings(provider, importAvailable)
+  const available = providerOfferings(provider)
   const found = available.find((offering) => offering.id === offeringId)
   if (!found) {
     throw new Error(

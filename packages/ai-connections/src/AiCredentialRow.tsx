@@ -38,6 +38,7 @@ export function AiCredentialRow({
 }) {
   const [now, setNow] = useState(Date.now)
   const [showReason, setShowReason] = useState(false)
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
   useEffect(() => {
     const reset = credential.rateLimitResetAt ? new Date(credential.rateLimitResetAt).getTime() : 0
     if (reset <= Date.now() || !Number.isFinite(reset)) return
@@ -84,7 +85,7 @@ export function AiCredentialRow({
       {failure ? (
         <div role="alert" className="order-last flex w-full flex-wrap items-center gap-2 text-sm text-destructive">
           <span>{failure.message}</span>
-          {failure.action === 'key' || failure.action === 'login' ? <Button size="sm" variant="outline" disabled={actionDisabled}
+          {(failure.action === 'key' && onEdit) || (failure.action === 'login' && onReconnect) ? <Button size="sm" variant="outline" disabled={actionDisabled}
             onClick={failure.action === 'key' ? onEdit : onReconnect}>
             {failure.action === 'key' ? '换一把 Key' : '重新登录'}
           </Button> : null}
@@ -123,11 +124,48 @@ export function AiCredentialRow({
           </AiRowAction>
         ) : null}
         {onDelete ? (
-          <AiRowAction label={deleteAriaLabel ?? `删除 ${label}`} disabled={actionDisabled} onClick={onDelete}>
+          <AiRowAction label={deleteAriaLabel ?? `删除 ${label}`} disabled={actionDisabled} onClick={() => setConfirmingDelete(true)}>
             <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
           </AiRowAction>
         ) : null}
       </div>
+      {confirmingDelete && onDelete ? (
+        <div
+          role="group"
+          aria-label={`确认删除 ${label}`}
+          data-testid="credential-delete-confirm"
+          className="order-last flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs"
+        >
+          <span className="text-foreground">移除后将不再使用这条连接（{label}），确认继续？</span>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className="h-8 text-xs text-destructive hover:text-destructive"
+              aria-label={`确认删除 ${label}`}
+              disabled={actionDisabled}
+              onClick={() => {
+                setConfirmingDelete(false)
+                onDelete()
+              }}
+            >
+              确认移除
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-8 text-xs"
+              aria-label={`取消删除 ${label}`}
+              disabled={actionDisabled}
+              onClick={() => setConfirmingDelete(false)}
+            >
+              取消
+            </Button>
+          </div>
+        </div>
+      ) : null}
     </div>
   )
 }

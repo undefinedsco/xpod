@@ -1,6 +1,6 @@
 {
   "name": "@undefineds.co/xpod-cli",
-  "version": "0.1.0-preview.2",
+  "version": "0.1.0-preview.9",
   "description": "Xpod command-line client with on-demand capability modules",
   "license": "MIT",
   "type": "module",
@@ -9,9 +9,10 @@
   },
   "scripts": {
     "build": "bun scripts/build-package.ts",
+    "build:binary": "bun scripts/build-standalone-binary.ts",
     "build:cli-only": "bun scripts/build.ts --cli-only",
     "verify": "bun run typecheck && bun run test && bun run build",
-    "test": "bun test ./tests/module-catalog.test.ts ./tests/module-store.test.ts ./tests/start.test.ts ./tests/runtime-owner.test.ts ./tests/launcher.test.ts ./tests/javascript-notices.test.ts ./tests/producer-materials.test.ts",
+    "test": "bun test ./tests/module-catalog.test.ts ./tests/module-store.test.ts ./tests/start.test.ts ./tests/runtime-owner.test.ts ./tests/launcher.test.ts ./tests/javascript-notices.test.ts ./tests/producer-materials.test.ts ./tests/superagent-control.test.ts ./tests/login-server.test.ts ./tests/login-flow.test.ts ./tests/device-login.test.ts",
     "build:preview": "bun scripts/build.ts",
     "typecheck": "tsc --noEmit -p tsconfig.core.json",
     "test:preview": "bun test ./tests",
@@ -24,7 +25,7 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=22.13"
+    "node": ">=24 <25"
   },
   "devDependencies": {
     "http-proxy": "^1.18.1",
@@ -37,7 +38,7 @@
     "yargs": "^17.7.2",
     "tar": "^7.5.3",
     "typescript": "5.5",
-    "@types/node": "^22",
+    "@types/node": "^24.10.1",
     "@types/yargs": "^17.0.33"
   },
   "publishConfig": {
@@ -58,6 +59,11 @@
     "./output": {
       "types": "./dist/client-types/lib/output.d.ts",
       "import": "./dist/output.mjs"
+    },
+    "./host": {
+      "types": "./dist/client-types/host.d.ts",
+      "import": "./dist/host.mjs",
+      "require": "./dist/host.cjs"
     }
   },
   "peerDependencies": {
@@ -78,6 +84,9 @@
       ],
       "output": [
         "dist/client-types/lib/output.d.ts"
+      ],
+      "host": [
+        "dist/client-types/host.d.ts"
       ]
     }
   },

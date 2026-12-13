@@ -1,5 +1,6 @@
 import { normalizeVerifiedPodRoot } from '../pod/PodBaseUrlResolver';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import type { AgentActorTokenContext, TaskCredentialBinding } from '../../auth/AuthContext';
 
 const PREFIX = 'xpod_inv_v1';
 const AAD_CONTEXT = 'xpod:gateway:internal-invocation:v1';
@@ -9,6 +10,11 @@ const MAX_TOKEN_LENGTH = 8_192;
 const MAX_CIPHERTEXT_BYTES = 4_096;
 const MAX_TTL_MS = 15 * 60_000;
 const MAX_SCOPES = 8;
+const MAX_TASK_CREDENTIAL_REF_LENGTH = 256;
+const MAX_ACTOR_ID_LENGTH = 512;
+const REQUIRED_PAYLOAD_KEYS = ['aud', 'deployment', 'exp', 'iat', 'iss', 'jti', 'kid', 'scopes', 'v', 'webId'] as const;
+const OPTIONAL_PAYLOAD_KEYS = new Set(['actor', 'podUrl', 'taskCredential']);
+const REQUIRED_PAYLOAD_KEY_SET = new Set<string>(REQUIRED_PAYLOAD_KEYS);
 
 export interface InvocationTokenClaims {
   version: 1;
@@ -23,6 +29,8 @@ export interface InvocationTokenClaims {
   issuedAt: Date;
   expiresAt: Date;
   jti: string;
+  taskCredential?: TaskCredentialBinding;
+  actor?: AgentActorTokenContext;
 }
 
 export type GatewayDeployment = 'cloud' | 'local';
@@ -43,6 +51,8 @@ export interface InvocationTokenInput {
   issuedAt: Date;
   expiresAt: Date;
   jti?: string;
+  taskCredential?: TaskCredentialBinding;
+  actor?: AgentActorTokenContext;
 }
 
 export interface InvocationTokenCodec {
@@ -81,6 +91,12 @@ export class AesInvocationTokenCodec implements InvocationTokenCodec {
     if (expiresAt <= issuedAt || expiresAt - issuedAt > MAX_TTL_MS) {
       throw new Error(`Invocation token TTL must be between 1 and ${MAX_TTL_MS} milliseconds`);
     }
+    const taskCredential = input.taskCredential !== undefined
+      ? normalizeTaskCredential(input.taskCredential)
+      : undefined;
+    const actor = input.actor !== undefined
+      ? normalizeActorContext(input.actor)
+      : undefined;
     const payload = {
       v: 1,
       kid: this.active.kid,
@@ -93,6 +109,8 @@ export class AesInvocationTokenCodec implements InvocationTokenCodec {
       iat: issuedAt,
       exp: expiresAt,
       jti: input.jti ?? randomBytes(18).toString('base64url'),
+      ...(taskCredential ? { taskCredential } : {}),
+      ...(actor ? { actor } : {}),
     };
     const nonce = randomBytes(NONCE_BYTES);
     const aad = Buffer.from(`${AAD_CONTEXT}.${this.active.kid}`);
@@ -148,13 +166,15 @@ export class AesInvocationTokenCodec implements InvocationTokenCodec {
       decipher.setAuthTag(tag);
       const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
       const parsed = JSON.parse(plaintext.toString('utf8')) as Record<string, unknown>;
-      const keys = Object.keys(parsed).sort();
+      const keys = Object.keys(parsed);
+      const hasAllRequiredKeys = REQUIRED_PAYLOAD_KEYS.every((k) => Object.prototype.hasOwnProperty.call(parsed, k));
+      const hasOnlyAllowedKeys = keys.every((k) => REQUIRED_PAYLOAD_KEY_SET.has(k) || OPTIONAL_PAYLOAD_KEYS.has(k));
+      const hasTaskCredential = Object.prototype.hasOwnProperty.call(parsed, 'taskCredential');
+      const hasActor = Object.prototype.hasOwnProperty.call(parsed, 'actor');
       if (
-        keys.join(',') !== (parsed.podUrl === undefined
-          ? 'aud,deployment,exp,iat,iss,jti,kid,scopes,v,webId'
-          : 'aud,deployment,exp,iat,iss,jti,kid,podUrl,scopes,v,webId')
-        ||
-        parsed.v !== 1
+        !hasAllRequiredKeys
+        || !hasOnlyAllowedKeys
+        || parsed.v !== 1
         || parsed.kid !== kid
         || (parsed.deployment !== 'local' && parsed.deployment !== 'cloud')
         || typeof parsed.aud !== 'string'
@@ -179,6 +199,12 @@ export class AesInvocationTokenCodec implements InvocationTokenCodec {
       if (expiresAt <= issuedAt || expiresAt - issuedAt > MAX_TTL_MS) {
         return undefined;
       }
+      const taskCredential = hasTaskCredential
+        ? normalizeTaskCredential(parsed.taskCredential)
+        : undefined;
+      const actor = hasActor
+        ? normalizeActorContext(parsed.actor)
+        : undefined;
       return {
         version: 1,
         kid,
@@ -191,6 +217,8 @@ export class AesInvocationTokenCodec implements InvocationTokenCodec {
         issuedAt: new Date(issuedAt),
         expiresAt: new Date(expiresAt),
         jti: parsed.jti,
+        ...(taskCredential ? { taskCredential } : {}),
+        ...(actor ? { actor } : {}),
       };
     } catch {
       return undefined;
@@ -285,4 +313,85 @@ function requireEpoch(value: number): number {
     throw new Error('Invocation token timestamp is invalid');
   }
   return value;
+}
+
+const ALLOWED_TASK_CREDENTIAL_KEYS = new Set(['credentialRef', 'version', 'ownerGrant']);
+
+export function normalizeTaskCredential(value: unknown): TaskCredentialBinding {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('Invocation token taskCredential is invalid');
+  }
+  const candidate = value as Record<string, unknown>;
+  for (const key of Object.keys(candidate)) {
+    if (!ALLOWED_TASK_CREDENTIAL_KEYS.has(key)) {
+      throw new Error('Invocation token taskCredential is invalid');
+    }
+  }
+  const { credentialRef, version, ownerGrant } = candidate;
+  if (credentialRef !== undefined) {
+    if (
+      typeof credentialRef !== 'string'
+      || credentialRef.length === 0
+      || credentialRef.length > MAX_TASK_CREDENTIAL_REF_LENGTH
+      || credentialRef.trim() !== credentialRef
+      || /[\s\u0000-\u001f\u007f]/u.test(credentialRef)
+      || ownerGrant !== undefined
+    ) {
+      throw new Error('Invocation token taskCredential is invalid');
+    }
+    if (version !== undefined) {
+      if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) {
+        throw new Error('Invocation token taskCredential is invalid');
+      }
+      return { credentialRef, version };
+    }
+    return { credentialRef };
+  }
+  if (ownerGrant === true && version === undefined) {
+    return { ownerGrant: true };
+  }
+  throw new Error('Invocation token taskCredential is invalid');
+}
+
+const ALLOWED_ACTOR_KEYS = new Set(['agentRole', 'agentId', 'runId', 'threadId', 'taskId']);
+
+function requireActorId(value: unknown, field: string): string {
+  if (
+    typeof value !== 'string'
+    || value.length === 0
+    || value.length > MAX_ACTOR_ID_LENGTH
+    || value.trim() !== value
+    || /[\u0000-\u001f\u007f]/u.test(value)
+  ) {
+    throw new Error(`Invocation token actor.${field} is invalid`);
+  }
+  return value;
+}
+
+export function normalizeActorContext(value: unknown): AgentActorTokenContext {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('Invocation token actor is invalid');
+  }
+  const candidate = value as Record<string, unknown>;
+  for (const key of Object.keys(candidate)) {
+    if (!ALLOWED_ACTOR_KEYS.has(key)) {
+      throw new Error('Invocation token actor is invalid');
+    }
+  }
+  if (candidate.agentRole !== 'superagent' && candidate.agentRole !== 'worker') {
+    throw new Error('Invocation token actor.agentRole must be "superagent" or "worker"');
+  }
+  const agentId = requireActorId(candidate.agentId, 'agentId');
+  const runId = requireActorId(candidate.runId, 'runId');
+  const threadId = requireActorId(candidate.threadId, 'threadId');
+  const taskId = candidate.taskId !== undefined
+    ? requireActorId(candidate.taskId, 'taskId')
+    : undefined;
+  return {
+    agentRole: candidate.agentRole,
+    agentId,
+    runId,
+    threadId,
+    ...(taskId !== undefined ? { taskId } : {}),
+  };
 }

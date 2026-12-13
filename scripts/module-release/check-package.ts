@@ -11,13 +11,22 @@
  */
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { MODULE_TARGETS, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
+import { MODULE_ANY_PLATFORM, MODULE_TARGETS, moduleIsCrossPlatform, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
 import { verifyNativeMaterialTarget } from '../lib/physical-module-native';
+import { licenseOf, serializeReleaseSbom } from './sbom';
+import { LEGAL_GRANT_TEMPLATE_PATHS, verifyMitGrantText } from '../lib/legal-grant-text';
 import budgets from './budgets.json';
 import licenseExceptions from './license-exceptions.json';
+
+const repoRoot = path.resolve(import.meta.dir, '../..');
+function mitLicenseFile(packageDirectory: string): boolean {
+  const name = ['LICENSE', 'LICENSE.md', 'LICENSE.txt'].find(candidate => existsSync(path.join(packageDirectory, candidate)));
+  return !!name && verifyMitGrantText(readFileSync(path.join(packageDirectory, name)),
+    readFileSync(path.join(repoRoot, LEGAL_GRANT_TEMPLATE_PATHS.mit)));
+}
 
 export type ReleaseModule = 'client' | 'cli' | 'api' | 'css' | 'afs';
 const PORTABLE: Record<'client' | 'cli', string> = { client: '@undefineds.co/xpod-client', cli: '@undefineds.co/xpod-cli' };
@@ -30,6 +39,15 @@ const PERMISSIVE = new Set(['MIT', 'ISC', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-C
 /** Weak copyleft: allowed, but the corresponding source must be offered (§4). */
 const SOURCE_OFFER = new Set(['LGPL-2.1', 'LGPL-2.1-only', 'LGPL-2.1-or-later', 'LGPL-3.0', 'LGPL-3.0-only',
   'LGPL-3.0-or-later', 'MPL-2.0', 'EPL-2.0']);
+
+const RELEASE_REPOSITORY = 'https://github.com/undefinedsco/xpod';
+
+/** Normalise the npm `repository` field the way the registry compares it with provenance. */
+export function repositoryUrl(repository: unknown): string | undefined {
+  const raw = typeof repository === 'string' ? repository : (repository as { url?: unknown } | undefined)?.url;
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  return raw.trim().replace(/^git\+/, '').replace(/^git:\/\//, 'https://').replace(/\.git$/, '').replace(/\/$/, '');
+}
 
 export interface CheckReport {
   package: string; version: string; module: ReleaseModule; target?: string;
@@ -77,14 +95,6 @@ function walk(root: string, relative = ''): string[] {
   return out;
 }
 
-function licenseOf(manifest: { license?: unknown; licenses?: unknown }): string {
-  const value = manifest.license ?? manifest.licenses;
-  if (typeof value === 'string') return value.trim();
-  if (value && typeof value === 'object' && !Array.isArray(value) && typeof (value as { type?: unknown }).type === 'string') return (value as { type: string }).type;
-  if (Array.isArray(value)) return value.map(row => (typeof row === 'string' ? row : (row as { type?: string })?.type ?? '')).filter(Boolean).join(' OR ');
-  return '';
-}
-
 /** Every SPDX alternative of `A OR B` must be checked; any allowed alternative suffices. */
 function licenseClass(expression: string): 'permissive' | 'source-offer' | 'blocked' {
   const alternatives = expression.replace(/[()]/g, '').split(/\s+OR\s+/i).map(term => term.trim());
@@ -97,7 +107,8 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
   const failures: string[] = [];
   const work = mkdtempSync(path.join(tmpdir(), 'xpod-module-check-'));
   try {
-    const extracted = spawnSync('tar', ['-xzf', tarball, '-C', work, '--no-same-owner'], { encoding: 'utf8' });
+    // The inventory binds archived permissions independently of the runner's umask.
+    const extracted = spawnSync('tar', ['-xpzf', tarball, '-C', work, '--no-same-owner'], { encoding: 'utf8' });
     if (extracted.status !== 0) throw new Error(`tarball extraction failed: ${extracted.stderr.trim()}`);
     const root = path.join(work, 'package');
     const manifest = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
@@ -107,6 +118,8 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
     if (!portable && !MODULE_TARGETS.some(row => `${row.platform}-${row.arch}` === target)) failures.push(`unsupported target: ${target}`);
     if (manifest.name !== expectedName) failures.push(`package name ${manifest.name} is not ${expectedName}`);
     if (typeof manifest.version !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(manifest.version)) failures.push('package version is not exact SemVer');
+    // npm rejects a provenance publish whose repository does not name the signing repository.
+    if (repositoryUrl(manifest.repository) !== RELEASE_REPOSITORY) failures.push(`repository.url must name ${RELEASE_REPOSITORY}`);
 
     const files = walk(root);
     for (const file of files) {
@@ -116,7 +129,9 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
 
     if (!portable) {
       const declared = manifest.xpodModule;
-      if (!declared || declared.schemaVersion !== 1 || declared.id !== module || declared.platform !== platform || declared.arch !== arch) {
+      // A cross-platform module declares `any`; its target only selects the native check below.
+      const [declaredPlatform, declaredArch] = moduleIsCrossPlatform(module) ? [MODULE_ANY_PLATFORM, MODULE_ANY_PLATFORM] : [platform, arch];
+      if (!declared || declared.schemaVersion !== 1 || declared.id !== module || declared.platform !== declaredPlatform || declared.arch !== declaredArch) {
         failures.push('xpodModule identity does not match module/target');
       } else {
         const inventory = new Map<string, { sha256: string; size: number; mode: number }>(
@@ -141,18 +156,23 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
       for (const file of files) {
         const bytes = readFileSync(path.join(root, file));
         if (!isNative(bytes)) continue;
-        const ok = nativeServesTarget(bytes, target);
+        // A cross-platform package keeps each platform's own natives under platforms/<platform>-<arch>/.
+        const platformDirectory = file.match(/^platforms\/((?:darwin|linux)-(?:arm64|x64))\//u)?.[1];
+        const servedTarget = platformDirectory ?? target;
+        const ok = nativeServesTarget(bytes, servedTarget);
         natives.push({ path: file, ok });
-        if (!ok) failures.push(`native file cannot load on ${target}: ${file}`);
+        if (!ok) failures.push(`native file cannot load on ${servedTarget}: ${file}`);
       }
     }
 
-    const components: object[] = [];
     const sourceOffer: CheckReport['sourceOffer'] = [];
-    for (const file of files.filter(file => /(^|\/)node_modules\/(?:@[^/]+\/)?[^/]+\/package\.json$/.test(file))) {
-      const dependency = JSON.parse(readFileSync(path.join(root, file), 'utf8'));
-      if (typeof dependency.name !== 'string' || typeof dependency.version !== 'string') continue;
-      const license = licenseOf(dependency);
+    const manifests = files.filter(file => /(^|\/)node_modules\/(?:@[^/]+\/)?[^/]+\/package\.json$/.test(file))
+      .map(file => ({ file, dependency: JSON.parse(readFileSync(path.join(root, file), 'utf8')) }))
+      .filter(({ dependency }) => typeof dependency.name === 'string' && typeof dependency.version === 'string');
+    const dependencies = manifests.map(({ dependency }) => dependency);
+    for (const { file, dependency } of manifests) {
+      // A package that declares no licence but ships an exact MIT grant is MIT.
+      const license = licenseOf(dependency) || (mitLicenseFile(path.join(root, path.dirname(file))) ? 'MIT' : '');
       // A package whose licence the checker cannot classify passes only through a
       // human-reviewed exception for that exact version (who reviewed it and why).
       const reviewed = (licenseExceptions.exceptions as { package: string; version: string; reason: string; reviewer: string }[])
@@ -160,9 +180,6 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
       const kind = reviewed ? 'permissive' : license ? licenseClass(license) : 'blocked';
       if (kind === 'blocked') failures.push(`licence not allowed: ${dependency.name}@${dependency.version} (${license || 'none'})`);
       if (kind === 'source-offer') sourceOffer.push({ name: dependency.name, version: dependency.version, license });
-      components.push({ type: 'library', name: dependency.name, version: dependency.version,
-        purl: `pkg:npm/${dependency.name.replace('@', '%40')}@${dependency.version}`,
-        ...(license ? { licenses: [{ expression: license }] } : {}) });
     }
 
     const unpackedBytes = files.reduce((total, file) => total + lstatSync(path.join(root, file)).size, 0);
@@ -171,9 +188,8 @@ export function checkPackage(tarball: string, module: ReleaseModule, target: str
     else if (unpackedBytes > budgetBytes) failures.push(`unpacked size ${(unpackedBytes / 1048576).toFixed(1)} MiB exceeds budget ${budgetBytes / 1048576} MiB`);
 
     mkdirSync(out, { recursive: true });
-    const sbom = { bomFormat: 'CycloneDX', specVersion: '1.5', version: 1,
-      metadata: { component: { type: 'application', name: manifest.name, version: manifest.version } }, components };
-    writeFileSync(path.join(out, 'sbom.cdx.json'), JSON.stringify(sbom, null, 2) + '\n');
+    const sbom = serializeReleaseSbom(manifest, dependencies);
+    writeFileSync(path.join(out, 'sbom.cdx.json'), sbom);
     const report: CheckReport = { package: manifest.name, version: manifest.version, module, ...(target ? { target } : {}),
       ok: failures.length === 0, failures, unpackedBytes, budgetBytes, natives, sourceOffer };
     writeFileSync(path.join(out, 'check-report.json'), JSON.stringify(report, null, 2) + '\n');

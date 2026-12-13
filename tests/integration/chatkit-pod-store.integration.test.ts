@@ -372,6 +372,30 @@ suite('ChatKit PodStore Integration', () => {
       }
     }, CHATKIT_STREAM_TIMEOUT_MS);
 
+    it('reserves an explicit legacy turn across store instances and thread edits', async () => {
+      const otherStore = new PodChatKitStore({ podAccess, podBaseUrlResolver: async () => podUrl });
+      const requestContext = () => ({ userId: testContext.userId, auth: testContext.auth });
+      const reference = { thread_id: threadId };
+      const fingerprint = 'a'.repeat(64);
+      const claims = await Promise.all([
+        store.claimLegacyTurn(reference, 'legacy-request', fingerprint, requestContext()),
+        otherStore.claimLegacyTurn(reference, 'legacy-request', fingerprint, requestContext()),
+      ]);
+      expect(claims.sort()).toEqual(['claimed', 'duplicate']);
+
+      const editable = await otherStore.loadThread(reference, requestContext());
+      const createdAt = editable.created_at;
+      expect(editable.metadata).not.toHaveProperty('xpodLegacyTurnClaims');
+      await otherStore.saveThread({ ...editable, title: 'Renamed after the claim' }, requestContext());
+
+      expect(await store.claimLegacyTurn(reference, 'legacy-request', fingerprint, requestContext())).toBe('duplicate');
+      expect(await store.claimLegacyTurn(reference, 'legacy-request', 'b'.repeat(64), requestContext())).toBe('conflict');
+      expect(await store.loadThread(reference, requestContext())).toMatchObject({
+        title: 'Renamed after the claim',
+        created_at: createdAt,
+      });
+    }, CHATKIT_POD_OPERATION_TIMEOUT_MS);
+
     it('should retrieve messages from Pod', async () => {
       const items = await waitForThreadItemsCount(threadId, 2);
       expect(items).toBeInstanceOf(Array);

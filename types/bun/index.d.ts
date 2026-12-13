@@ -36,12 +36,16 @@ declare module 'bun:test' {
 
   export function describe(name: string, body: TestBody): void;
   export function test(name: string, body: TestBody, timeout?: number): void;
+  export namespace test {
+    function each<Args extends readonly unknown[]>(cases: readonly Args[]):
+      (name: string, body: (...args: [...Args]) => void | Promise<void>, timeout?: number) => void;
+  }
   export const it: typeof test;
   export function beforeAll(body: TestBody): void;
   export function beforeEach(body: TestBody): void;
   export function afterEach(body: TestBody): void;
   export function afterAll(body: TestBody): void;
-  export function expect(value: unknown): Expectation;
+  export function expect(value: unknown, message?: string): Expectation;
 }
 
 /**

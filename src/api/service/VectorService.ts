@@ -1,10 +1,8 @@
 import { getLoggerFor } from 'global-logger-factory';
-import type { PodChatKitStore } from '../chatkit/pod-store';
-import type { StoreContext } from '../chatkit/store';
+import type { AiGatewayService } from '../ai-gateway/AiGatewayService';
 import type { AuthContext } from '../auth/AuthContext';
 import { getWebId, getAccountId } from '../auth/AuthContext';
 import type { EmbeddingService } from '../../ai/service/EmbeddingService';
-import type { AiCredential } from '../../ai/service/types';
 
 /**
  * Vector upsert request
@@ -80,10 +78,9 @@ export interface VectorStatusResponse {
 export interface VectorServiceOptions {
   /** CSS base URL for vector API */
   cssBaseUrl: string;
-  /** Pod store for getting AI credentials */
-  store: PodChatKitStore;
   /** Embedding service for generating vectors */
   embeddingService: EmbeddingService;
+  gateway: Pick<AiGatewayService, 'executePodEmbedding'>;
 }
 
 /**
@@ -97,13 +94,13 @@ export interface VectorServiceOptions {
 export class VectorService {
   private readonly logger = getLoggerFor(this);
   private readonly cssBaseUrl: string;
-  private readonly store: PodChatKitStore;
   private readonly embeddingService: EmbeddingService;
+  private readonly gateway: VectorServiceOptions['gateway'];
 
   public constructor(options: VectorServiceOptions) {
     this.cssBaseUrl = options.cssBaseUrl.replace(/\/$/, '');
-    this.store = options.store;
     this.embeddingService = options.embeddingService;
+    this.gateway = options.gateway;
   }
 
   /**
@@ -155,11 +152,7 @@ export class VectorService {
 
     // If query text provided, generate embedding
     if (request.query && !queryVector) {
-      const credential = await this.getAiCredential(auth);
-      if (!credential) {
-        throw new Error('No AI credential found for embedding generation');
-      }
-      queryVector = await this.embeddingService.embed(request.query, credential, request.model);
+      queryVector = await this.embed(request.query, request.model, auth);
     }
 
     if (!queryVector) {
@@ -247,13 +240,8 @@ export class VectorService {
     model: string,
     auth: AuthContext,
   ): Promise<number[]> {
-    const credential = await this.getAiCredential(auth);
-
-    if (!credential) {
-      throw new Error('No AI credential found for embedding generation');
-    }
-
-    return this.embeddingService.embed(text, credential, model);
+    const [embedding] = await this.embedBatch([text], model, auth);
+    return embedding;
   }
 
   /**
@@ -264,42 +252,13 @@ export class VectorService {
     model: string,
     auth: AuthContext,
   ): Promise<number[][]> {
-    const credential = await this.getAiCredential(auth);
-
-    if (!credential) {
-      throw new Error('No AI credential found for embedding generation');
-    }
-
-    return this.embeddingService.embedBatch(texts, credential, model);
+    return this.gateway.executePodEmbedding(auth, model, (credential, upstreamModel, signal) =>
+      this.embeddingService.embedBatch(texts, credential, upstreamModel, { abortSignal: signal, maxRetries: 0 }));
   }
 
   // ============================================
   // Private methods
   // ============================================
-
-  /**
-   * Create a StoreContext from AuthContext for Pod operations
-   */
-  private createStoreContext(auth: AuthContext): StoreContext {
-    return {
-      userId: getWebId(auth) ?? getAccountId(auth) ?? 'anonymous',
-      auth,
-    };
-  }
-
-  private async getAiCredential(auth: AuthContext): Promise<AiCredential | undefined> {
-    const context = this.createStoreContext(auth);
-    const config = await this.store.getAiConfig(context);
-    if (!config) {
-      return undefined;
-    }
-    return {
-      provider: config.providerId,
-      apiKey: config.apiKey,
-      baseUrl: config.baseUrl,
-      proxyUrl: config.proxyUrl,
-    };
-  }
 
   private async callCssVectorApi(
     action: string,

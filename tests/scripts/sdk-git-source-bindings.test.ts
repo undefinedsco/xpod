@@ -72,6 +72,7 @@ print(json.dumps(dict(result=result,rejected=bad,projection=projected,zipObserve
   } finally { rmSync(root, {recursive: true, force: true}); }
 });
 it('parses every actual registered patch and replays real ordinary/timestamp header samples', () => {
+  execFileSync('/usr/bin/python3', ['-I', '-B', path.resolve('qlever/scripts/verify-lock.py')], {encoding: 'utf8', timeout: 30000});
   const program = String.raw`
 import hashlib,importlib.util,json,pathlib,re,shutil,sys,time
 spec=importlib.util.spec_from_file_location('projection',sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
@@ -96,14 +97,86 @@ assert sum(1 for name in frozen69 if not (root/name).read_bytes().startswith(b'd
 assert sum(len(m.patch_targets((root/name).read_bytes())) for name in frozen69)==86
 assert frozen69[-1]=='qlever-s2-scoped-precompiled-headers.patch'
 assert m.patch_targets((root/frozen69[-1]).read_bytes())==['CMakeLists.txt']
-# The current corpus appends the ANTLR scoped-PCH / qlever-server reuse repair as
-# the 70th patch. It is an ordinary unified diff targeting the parent CMakeLists
-# only, so the corpus becomes 34 ordinary patches and 87 file headers.
-assert len(names)==70 and ordinary==34 and files==87
-assert names[-1]=='qlever-antlr-scoped-pch-and-server-pch-reuse.patch'
-assert m.patch_targets((root/names[-1]).read_bytes())==['CMakeLists.txt']
-# Both current tail patches target the single parent CMakeLists.
-assert m.patch_targets((root/names[-2]).read_bytes())==['CMakeLists.txt']
+# Preserve the completed ANTLR/PCH corpus as frozen history. Both tail
+# patches of that corpus target only the parent CMakeLists.
+frozen70=names[:70]
+assert len(frozen70)==70
+assert sum(1 for name in frozen70 if not (root/name).read_bytes().startswith(b'diff --git '))==34
+assert sum(len(m.patch_targets((root/name).read_bytes())) for name in frozen70)==87
+assert frozen70[-1]=='qlever-antlr-scoped-pch-and-server-pch-reuse.patch'
+assert m.patch_targets((root/frozen70[-1]).read_bytes())==['CMakeLists.txt']
+assert m.patch_targets((root/frozen70[-2]).read_bytes())==['CMakeLists.txt']
+# Freeze the EXISTS active-graph parser patch.
+assert sum(len(m.patch_targets((root/name).read_bytes())) for name in names[:71])==91
+assert names[70]=='qlever-exists-inherit-active-graph.patch'
+assert m.patch_targets((root/names[70]).read_bytes())==[
+ 'src/parser/DatasetClauses.cpp',
+ 'src/parser/DatasetClauses.h',
+ 'src/parser/sparqlParser/SparqlQleverVisitor.cpp',
+ 'src/parser/sparqlParser/SparqlQleverVisitor.h',
+]
+assert sum(len(m.patch_targets((root/name).read_bytes())) for name in names[:72])==97
+assert names[71]=='qlever-distinguish-integer-datatypes.patch'
+assert m.patch_targets((root/names[71]).read_bytes())==[
+ 'src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp',
+ 'src/engine/sparqlExpressions/NaryExpression.h',
+ 'src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp',
+ 'src/engine/sparqlExpressions/SparqlExpressionValueGetters.h',
+ 'src/index/ExportIds.cpp',
+ 'src/parser/sparqlParser/SparqlQleverVisitor.cpp',
+]
+assert sum(len(m.patch_targets((root/name).read_bytes())) for name in names[:73])==98
+assert names[72]=='qlever-zero-length-default-path-constant.patch'
+assert m.patch_targets((root/names[72]).read_bytes())==['src/engine/TransitivePathBase.cpp']
+assert len(names)==88 and ordinary==34 and files==134
+assert names[87]=='qlever-physical-graph-catalog.patch'
+assert m.patch_targets((root/names[87]).read_bytes())==['src/engine/QueryPlanner.cpp']
+assert names[84]=='qlever-floating-cast-result-datatypes.patch'
+assert m.patch_targets((root/names[84]).read_bytes())==[
+ 'src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp',
+ 'src/engine/sparqlExpressions/NaryExpression.h',
+ 'src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp',
+ 'src/parser/sparqlParser/SparqlQleverVisitor.cpp',
+]
+assert names[85]=='qlever-native-numeric-aggregate-datatypes.patch'
+assert m.patch_targets((root/names[85]).read_bytes())==[
+ 'src/engine/GroupByHashMapOptimization.cpp',
+ 'src/engine/GroupByHashMapOptimization.h',
+ 'src/engine/sparqlExpressions/AggregateExpression.cpp',
+ 'src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp',
+ 'src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp',
+]
+assert names[86]=='qlever-string-cast-rdf-values.patch'
+assert m.patch_targets((root/names[86]).read_bytes())==[
+ 'src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp',
+ 'src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp',
+ 'src/engine/sparqlExpressions/SparqlExpressionValueGetters.h',
+ 'src/engine/sparqlExpressions/StringExpressions.cpp',
+]
+assert names[73]=='qlever-isnumeric-rdf-literals.patch'
+assert m.patch_targets((root/names[73]).read_bytes())==[
+ 'src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp',
+]
+assert names[74]=='qlever-bind-physical-integer.patch'
+assert m.patch_targets((root/names[74]).read_bytes())==['src/engine/Bind.cpp']
+assert names[75]=='qlever-strlang-normalize-language-tag.patch'
+assert m.patch_targets((root/names[75]).read_bytes())==['src/engine/sparqlExpressions/StringExpressions.cpp']
+assert names[76]=='qlever-trailing-values-solution-modifiers.patch'
+assert m.patch_targets((root/names[76]).read_bytes())==['src/engine/QueryPlanner.cpp', 'src/parser/sparqlParser/SparqlQleverVisitor.cpp', 'src/parser/sparqlParser/SparqlQleverVisitor.h']
+assert names[77]=='qlever-date-getter-preserve-timezone.patch'
+assert m.patch_targets((root/names[77]).read_bytes())==['src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp']
+assert names[78]=='qlever-number-cast-input-rdf-types.patch'
+assert m.patch_targets((root/names[78]).read_bytes())==['src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp', 'src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp']
+assert names[79]=='qlever-grouped-values-direct-projection.patch'
+assert m.patch_targets((root/names[79]).read_bytes())==['src/parser/ParsedQuery.cpp', 'src/parser/sparqlParser/SparqlQleverVisitor.cpp', 'src/parser/sparqlParser/SparqlQleverVisitor.h']
+assert names[80]=='qlever-grouped-values-defer-expressions.patch'
+assert m.patch_targets((root/names[80]).read_bytes())==['src/engine/QueryPlanner.cpp', 'src/parser/ParsedQuery.cpp', 'src/parser/ParsedQuery.h']
+assert names[81]=='qlever-values-zero-column-multiplicity.patch'
+assert m.patch_targets((root/names[81]).read_bytes())==['src/engine/Values.h']
+assert names[82]=='qlever-grouped-values-aggregate-expressions.patch'
+assert m.patch_targets((root/names[82]).read_bytes())==['src/engine/sparqlExpressions/SparqlExpressionPimpl.cpp', 'src/engine/sparqlExpressions/SparqlExpressionPimpl.h', 'src/parser/ParsedQuery.cpp', 'src/parser/SelectClause.cpp', 'src/parser/SelectClause.h']
+assert names[83]=='qlever-groupby-count-distinct-star-input.patch'
+assert m.patch_targets((root/names[83]).read_bytes())==['src/engine/GroupByImpl.cpp']
 replayed=[]
 for name in ['qlever-exists-join-test-accessor.patch','qlever-operation-physical-cancellation.patch']:
  raw=(root/name).read_bytes();lines=raw.splitlines(keepends=True);first=next(i for i,line in enumerate(lines) if line.startswith(b'@@ '));end=next((i for i in range(first+1,len(lines)) if lines[i].startswith((b'@@ ',b'diff --git ',b'--- '))),len(lines))
@@ -123,5 +196,5 @@ assert m.patch_targets(b'--- a/file\n+++ b/file\n@@ -1,2 +1,2 @@\n--- a/evil\n++
 print(json.dumps(dict(patches=len(names),ordinary=ordinary,fileHeaders=files,replayed=replayed,rejected=len(invalid))))
 `;
   const value = JSON.parse(execFileSync('/usr/bin/python3', ['-I', '-S', '-B', '-c', program, path.resolve('qlever/scripts/sdk-git-patch-projection.py'), path.resolve('qlever/patches')], {encoding: 'utf8', timeout: 30000}));
-  expect(value).toMatchObject({patches: 70, ordinary: 34, fileHeaders: 87, rejected: 8}); expect(value.replayed).toHaveLength(2);
+  expect(value).toMatchObject({patches: 88, ordinary: 34, fileHeaders: 134, rejected: 8}); expect(value.replayed).toHaveLength(2);
 });

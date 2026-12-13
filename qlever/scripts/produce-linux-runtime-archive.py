@@ -164,7 +164,6 @@ def preparation_command(image_id, target, source, output, workspace, cidfile, ma
 def sdk_artifact_tuple(environment,target,source_sha,sdk_image):
     names=['SDK_ORIGINAL_ARTIFACT_ID','SDK_ORIGINAL_ARTIFACT_DIGEST','SDK_ORIGINAL_MASTER_SHA256','SDK_ORIGINAL_MASTER_BYTES']
     values=[environment.get(name,'') for name in names]
-    if not any(values):return None
     if not all(values):raise RuntimeError('Incomplete SDK original artifact tuple')
     aid,digest,master_sha,size=values;digest=digest.removeprefix('sha256:')
     if not aid.isdecimal() or int(aid)<=0 or not re.fullmatch('[a-f0-9]{64}',digest) or not re.fullmatch('[a-f0-9]{64}',master_sha) or not size.isdecimal() or not 0<int(size)<=8*1024**2:
@@ -175,14 +174,22 @@ def sdk_artifact_tuple(environment,target,source_sha,sdk_image):
                 scope='Reference only; central collector independently observes the official SDK artifact')
 
 
+def check_sdk_inputs(environment, target, source_sha, sdk_image):
+    immutable_image(sdk_image)
+    if target not in ('linux-x64', 'linux-arm64'):
+        raise RuntimeError('Exact Linux module target required')
+    if not re.fullmatch('[a-f0-9]{40}', source_sha): raise RuntimeError('Exact source SHA required')
+    for key in ['GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT']:
+        if not re.fullmatch('[1-9][0-9]*', environment.get(key, '')): raise RuntimeError('Official run coordinates required')
+    return sdk_artifact_tuple(environment, target, source_sha, sdk_image)
+
+
 def produce(target, sdk_image, runtime_image, output, source_sha):
-    immutable_image(sdk_image); immutable_image(runtime_image)
+    sdk_artifact = check_sdk_inputs(os.environ, target, source_sha, sdk_image)
+    immutable_image(runtime_image)
     actual_arch = {'x86_64': 'x64', 'aarch64': 'arm64'}.get(platform.machine())
     if platform.system() != 'Linux' or target != 'linux-' + str(actual_arch):
         raise RuntimeError('Actual native Linux producer host required')
-    if not re.fullmatch('[a-f0-9]{40}', source_sha): raise RuntimeError('Exact source SHA required')
-    for key in ['GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT']:
-        if not re.fullmatch('[1-9][0-9]*', os.environ.get(key, '')): raise RuntimeError('Official run coordinates required')
     if not re.fullmatch('[A-Za-z0-9_-]{1,80}', os.environ.get('GITHUB_JOB', '')): raise RuntimeError('Official producer job name required')
     output = Path(output).resolve()
     if output.exists(): raise RuntimeError('Fresh producer output required')
@@ -276,7 +283,7 @@ def produce(target, sdk_image, runtime_image, output, source_sha):
                   runId=os.environ['GITHUB_RUN_ID'], runAttempt=os.environ['GITHUB_RUN_ATTEMPT'], jobName=os.environ['GITHUB_JOB'],
                   sdkImage=sdk_image, runtimeImage=runtime_image, images=images, archive=dict(path=archive.name, sha256=digest(archive), bytes=archive.stat().st_size),
                   compilerProfile=profile, stages=records, files=files,
-                  sdkArtifact=sdk_artifact_tuple(os.environ,target,source_sha,sdk_image),
+                  sdkArtifact=sdk_artifact,
                   sdkSourceAdmission='pending-independent-sdk-artifact-observation',
                   runtimeBinarySha256=digest(runtime / 'bin/xpod_qlever_local_runtime'),
                   originalManifestSha256=digest(output / 'original/manifest.json'),
@@ -297,5 +304,15 @@ if __name__ == '__main__' and sys.argv[1:2] == ['--bounded-copy']:
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    for name in ['target', 'sdk-image', 'runtime-image', 'out', 'source-sha']: parser.add_argument('--' + name, required=True)
-    args = parser.parse_args(); produce(args.target, args.sdk_image, args.runtime_image, args.out, args.source_sha)
+    for name in ('target', 'sdk-image', 'source-sha'):
+        parser.add_argument('--' + name, required=True)
+    parser.add_argument('--check-sdk-inputs-only', action='store_true')
+    parser.add_argument('--runtime-image')
+    parser.add_argument('--out')
+    args = parser.parse_args()
+    if args.check_sdk_inputs_only:
+        check_sdk_inputs(os.environ, args.target, args.source_sha, args.sdk_image)
+    else:
+        if not args.runtime_image or not args.out:
+            parser.error('--runtime-image and --out are required for native production')
+        produce(args.target, args.sdk_image, args.runtime_image, args.out, args.source_sha)

@@ -13,9 +13,15 @@ import {
   type ConnectBeginResult,
   type ConnectCredentialRecord,
   type DeviceCodeOAuthIntegration,
+  type LocalAuthorizationCodeSession,
   type PodCredentialRepository,
 } from '../../../src/api/ai-gateway/connect';
+import type {
+  AuthorizationCallbackIssuedClientId,
+  AuthorizationCallbackResult,
+} from '../../../src/api/ai-gateway/connect/LoopbackAuthorizationCallbackReceiver';
 import { createDefaultProviderRegistry, providerProductsForDeployment } from '../../../src/api/ai-gateway/providers/ProviderRegistry';
+import { ProviderHttpTransport } from '../../../src/api/service/provider-http-transport';
 
 const WEB_ID = 'https://id.example/alice/profile/card#me';
 
@@ -99,7 +105,7 @@ class FakeCallbackReceiver implements AuthorizationCodeCallbackReceiver {
     redirectUris: string[];
     state: string;
     expiresAt: Date;
-    onCallback(result: { code?: string; error?: string }): Promise<void> | void;
+    onCallback(result: AuthorizationCallbackResult): Promise<void> | void;
     close: ReturnType<typeof vi.fn>;
   }> = [];
 
@@ -107,7 +113,7 @@ class FakeCallbackReceiver implements AuthorizationCodeCallbackReceiver {
     redirectUris: string[];
     state: string;
     expiresAt: Date;
-    onCallback(result: { code?: string; error?: string }): Promise<void> | void;
+    onCallback(result: AuthorizationCallbackResult): Promise<void> | void;
   }): Promise<{ redirectUri: string; close(): void }> {
     const close = vi.fn();
     this.registrations.push({ ...input, close });
@@ -124,9 +130,9 @@ function openAiDeviceOAuthIntegration(): DeviceCodeOAuthIntegration {
     provider: 'openai',
     offeringId: 'official-subscription',
     mode: 'deviceCodeOAuth',
-    integrationId: 'openai-device-public',
-    issuedBy: 'openai/codex',
-    clientId: 'app-openai-public-client',
+    integrationId: 'test-openai-device-oauth',
+    issuedBy: 'test/openai-oauth',
+    clientId: 'test-openai-device-client',
     accountLabel: 'OpenAI Subscription',
     protocol: {
       id: 'device-code-json',
@@ -152,9 +158,9 @@ function openAiBrowserOAuthIntegration(): AuthorizationCodeOAuthIntegration {
     provider: 'openai',
     offeringId: 'official-subscription',
     mode: 'authorizationCodeOAuth',
-    integrationId: 'openai-codex-browser-public',
-    issuedBy: 'openai/codex',
-    clientId: 'app-openai-public-client',
+    integrationId: 'test-openai-browser-oauth',
+    issuedBy: 'test/openai-oauth',
+    clientId: 'test-openai-browser-client',
     accountLabel: 'OpenAI Subscription',
     protocol: {
       id: 'authorization-code-pkce-loopback',
@@ -193,6 +199,7 @@ function makeAdapter(options: {
   fetch?: typeof fetch;
   attempts?: InMemoryConnectAttemptStore;
   repository?: RecordingCredentialRepository;
+  localSession?: LocalAuthorizationCodeSession;
 } = {}): { adapter: AuthorizationCodeConnectAdapter; receiver: FakeCallbackReceiver; repository: RecordingCredentialRepository } {
   const receiver = options.receiver ?? new FakeCallbackReceiver();
   const repository = options.repository ?? new RecordingCredentialRepository();
@@ -207,6 +214,7 @@ function makeAdapter(options: {
       deployment: 'local',
       integration: openAiBrowserOAuthIntegration(),
       callbackReceiver: receiver,
+      localSession: options.localSession,
       now: () => new Date('2026-09-08T00:00:00.000Z'),
       randomBytes: (() => {
         let value = 31;
@@ -218,6 +226,133 @@ function makeAdapter(options: {
 }
 
 describe('AuthorizationCodeConnectAdapter', () => {
+  it('propagates cancellation to the browser OAuth token request', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller disconnected');
+    const fetchToken = vi.fn(async (_url: string, init?: RequestInit) => {
+      expect(init?.signal?.aborted).toBe(false);
+      controller.abort(reason);
+      init?.signal?.throwIfAborted();
+      return Response.json({});
+    });
+    const { adapter } = makeAdapter({ fetch: fetchToken as typeof fetch });
+
+    await expect(adapter.refreshCallerOwned({
+      webId: WEB_ID, deployment: 'local', provider: 'openai', credentialId: 'test',
+      refreshToken: 'fixture-refresh', expectedVersion: 1, signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(fetchToken).toHaveBeenCalledTimes(1);
+  });
+
+  const localAuth = {
+    type: 'solid' as const, webId: WEB_ID, authorizedPodUrl: 'https://id.example/alice/',
+  };
+  const localBegin = {
+    webId: WEB_ID,
+    deployment: 'local' as const,
+    provider: 'openai',
+    offeringId: 'official-subscription',
+    requestedMode: 'authorizationCodeOAuth' as const,
+    auth: localAuth,
+  };
+
+  function makeLocalAdapter(mode: 'registration' | 'reauthorization' = 'registration') {
+    const tokenResponse = { access_token: 'fixture-access', refresh_token: 'fixture-refresh' };
+    const fetchToken = vi.fn(async (_target: string, _init: RequestInit) => Response.json(tokenResponse));
+    const complete = vi.fn(async (_input: Parameters<LocalAuthorizationCodeSession['complete']>[0]) => 'opaque-local-id');
+    const { adapter, receiver, repository } = makeAdapter({
+      localSession: {
+        transport: new ProviderHttpTransport({
+          fetch: fetchToken as unknown as typeof fetch,
+          resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+        }),
+        async authorize(input) {
+          if (input.auth?.type !== 'solid' || !input.auth.authorizedPodUrl) {
+            throw new Error('Verified local Pod is required');
+          }
+          return input.auth.authorizedPodUrl;
+        },
+        async prepare() {
+          return {
+            client: mode === 'registration'
+              ? { id: 'dynamic_agent_client', mode }
+              : { id: 'saved.application', mode, subject: 'original-account', expectedRevision: 1 },
+            authorizationParameters: { agent_name: 'Xpod' },
+            resource: 'https://api.openai.com/v1',
+          };
+        },
+        complete,
+      },
+    });
+    return { adapter, receiver, repository, fetchToken, complete, tokenResponse };
+  }
+
+  it('keeps signed dynamic authorization and its credentials on the verified host scope', async () => {
+    const { adapter, receiver, repository, fetchToken, complete, tokenResponse } = makeLocalAdapter();
+    const begun = await adapter.begin(localBegin);
+    const authorization = new URL(begun.authorizationUrl!);
+    expect(Object.fromEntries(authorization.searchParams)).toMatchObject({
+      client_id: 'dynamic_agent_client',
+      nonce: expect.any(String),
+      resource: 'https://api.openai.com/v1',
+      agent_name: 'Xpod',
+    });
+    expect(authorization.searchParams.get('nonce')).not.toBe(begun.state);
+    const issuedClientId = 'provider.assigned-client' as AuthorizationCallbackIssuedClientId;
+    await receiver.registrations[0].onCallback({ code: 'fixture-code', issuedClientId });
+    const poll = { ...localBegin, ...requireConnectAttempt(begun) };
+    await expect(adapter.pollDevice({
+      ...poll,
+      auth: { ...localAuth, authorizedPodUrl: 'https://id.example/other/' },
+    })).rejects.toThrow('Local authorization scope mismatch');
+    expect(fetchToken).not.toHaveBeenCalled();
+
+    const completed = await adapter.pollDevice(poll);
+    expect(completed).toMatchObject({ status: 'completed', credentialId: 'opaque-local-id' });
+    expect(completed).not.toHaveProperty('oauthCredential');
+    expect(fetchToken).toHaveBeenCalledTimes(1);
+    const [target, init] = fetchToken.mock.calls[0];
+    expect(target).toBe('https://auth.openai.com/oauth/token');
+    expect(init.redirect).toBe('error');
+    expect(Object.fromEntries(init.body as URLSearchParams)).toMatchObject({
+      client_id: issuedClientId,
+      code: 'fixture-code',
+      resource: 'https://api.openai.com/v1',
+      redirect_uri: authorization.searchParams.get('redirect_uri'),
+      code_verifier: expect.any(String),
+    });
+    expect(complete).toHaveBeenCalledWith(expect.objectContaining({
+      scope: localAuth.authorizedPodUrl,
+      nonce: authorization.searchParams.get('nonce'),
+      clientId: issuedClientId,
+      tokenResponse,
+    }));
+    expect(repository.rows).toHaveLength(0);
+    await expect(adapter.status(poll)).resolves.toMatchObject({ status: 'completed', credentialId: 'opaque-local-id' });
+    await expect(adapter.pollDevice(poll)).rejects.toThrow('already consumed');
+    expect(fetchToken).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a new callback missing the issued client and reauthorization attempting to switch it', async () => {
+    for (const mode of ['registration', 'reauthorization'] as const) {
+      const { adapter, receiver, fetchToken, complete } = makeLocalAdapter(mode);
+      await expect(adapter.begin({ ...localBegin, auth: undefined })).rejects.toThrow('Verified local Pod');
+      expect(receiver.registrations).toHaveLength(0);
+      const begun = await adapter.begin(localBegin);
+      await receiver.registrations[0].onCallback({
+        code: 'fixture-code',
+        ...(mode === 'reauthorization'
+          ? { issuedClientId: 'different.application' as AuthorizationCallbackIssuedClientId }
+          : {}),
+      });
+      const poll = { ...localBegin, ...requireConnectAttempt(begun) };
+      await expect(adapter.pollDevice(poll)).rejects.toThrow('client ID');
+      expect(fetchToken).not.toHaveBeenCalled();
+      expect(complete).not.toHaveBeenCalled();
+      await expect(adapter.status(poll)).resolves.toMatchObject({ status: 'denied' });
+    }
+  });
+
   it('registers a loopback callback and builds an OpenAI authorization-code PKCE URL without exposing the verifier', async () => {
     const { adapter, receiver } = makeAdapter();
 
@@ -247,7 +382,7 @@ describe('AuthorizationCodeConnectAdapter', () => {
     const authorizationUrl = new URL(begun.authorizationUrl!);
     expect(authorizationUrl.origin + authorizationUrl.pathname).toBe('https://auth.openai.com/oauth/authorize');
     expect(authorizationUrl.searchParams.get('response_type')).toBe('code');
-    expect(authorizationUrl.searchParams.get('client_id')).toBe('app-openai-public-client');
+    expect(authorizationUrl.searchParams.get('client_id')).toBe('test-openai-browser-client');
     expect(authorizationUrl.searchParams.get('redirect_uri')).toBe('http://localhost:1455/auth/callback');
     expect(authorizationUrl.searchParams.get('scope')).toBe('openid profile email offline_access');
     expect(authorizationUrl.searchParams.get('code_challenge_method')).toBe('S256');
@@ -310,7 +445,7 @@ describe('AuthorizationCodeConnectAdapter', () => {
     const body = new URLSearchParams(String(calls[0].body));
     expect(body.get('grant_type')).toBe('authorization_code');
     expect(body.get('code')).toBe('browser-auth-code');
-    expect(body.get('client_id')).toBe('app-openai-public-client');
+    expect(body.get('client_id')).toBe('test-openai-browser-client');
     expect(body.get('redirect_uri')).toBe('http://localhost:1455/auth/callback');
     expect(body.get('code_verifier')).toBeTruthy();
     expect(receiver.registrations[0].close).toHaveBeenCalledTimes(1);
@@ -507,7 +642,7 @@ describe('AuthorizationCodeConnectAdapter', () => {
     expect(receiver.registrations[0].close).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps legacy device-code credentials on the device adapter when browser OAuth is registered first', async () => {
+  it('refuses to refresh a legacy OpenAI device-code credential before selecting any adapter', async () => {
     const repository = new RecordingCredentialRepository();
     const sharedVault = vault();
     const credentialIri = 'https://id.example/alice/settings/credentials/openai.ttl#cloud-openai-oauth';
@@ -562,13 +697,21 @@ describe('AuthorizationCodeConnectAdapter', () => {
       vault: sharedVault,
     });
 
+    // The adapter order is irrelevant once the offering is unadmitted: the stored
+    // CLI session stays readable but is never refreshed, so neither the browser
+    // nor the device adapter may reach the network for it.
     await expect(service.refresh({
       webId: WEB_ID,
       deployment: 'local',
       provider: 'openai',
-    })).resolves.toMatchObject({ id: 'cloud-openai-oauth', authMode: 'deviceCodeOAuth' });
+    })).rejects.toMatchObject({
+      status: 403,
+      details: { provider: 'openai', offeringId: 'official-subscription', reason: 'application_registration_unavailable' },
+    });
     expect(browserRefresh).not.toHaveBeenCalled();
-    expect(deviceRefresh).toHaveBeenCalledTimes(1);
-    expect(repository.rows.at(-1)?.metadata?.authorizationMethodId).toBeUndefined();
+    expect(deviceRefresh).not.toHaveBeenCalled();
+    expect(repository.rows).toHaveLength(1);
+    expect(repository.rows[0]).toMatchObject({ id: 'cloud-openai-oauth', status: 'active' });
+    expect(repository.rows[0].metadata?.authorizationMethodId).toBeUndefined();
   });
 });

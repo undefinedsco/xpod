@@ -1,3 +1,10 @@
+import {
+  ReportStatus,
+  type EvidenceKindType,
+  type ReportKindType,
+  type ReportOutcomeType,
+  type ReportStatusType,
+} from './schema';
 import type { RunApprovalStore } from '../runs/RunApproval';
 /**
  * ChatKit Store Interface
@@ -21,6 +28,7 @@ import {
   buildRunStepResourceId,
   canClaimRun,
   isRunResourceId,
+  isRunStaleAt,
   type RunListOptions,
   type RunRecordData,
   type RunStepRecordData,
@@ -40,6 +48,8 @@ import {
  */
 export type StoreContext = Record<string, unknown>;
 
+export type LegacyTurnClaim = 'claimed' | 'duplicate' | 'conflict';
+
 export interface ClientToolContinuationClaim {
   claimId: string;
   threadRef: ThreadRef;
@@ -47,25 +57,126 @@ export interface ClientToolContinuationClaim {
   run: RunRecordData;
 }
 
+export interface EvidenceListFilter {
+  taskId?: string;
+  runId?: string;
+  threadId?: string;
+}
+
+export interface ReportListFilter {
+  taskId?: string;
+  runId?: string;
+  threadId?: string;
+}
+
+export interface EvidenceInput {
+  id?: string;
+  evidenceKind: EvidenceKindType | string;
+  about: string;
+  issue?: string | null;
+  task?: string | null;
+  delivery?: string | null;
+  run?: string | null;
+  thread?: string | null;
+  summary?: string | null;
+  source?: string | null;
+  actor?: string | null;
+  outcome?: string | null;
+  metadata?: Record<string, unknown> | null;
+  createdAt?: Date | string;
+}
+
+export interface EvidenceRecordData {
+  id: string;
+  evidenceKind: EvidenceKindType | string;
+  about: string;
+  issue?: string;
+  task?: string;
+  delivery?: string;
+  run?: string;
+  thread?: string;
+  summary?: string;
+  source?: string;
+  actor?: string;
+  outcome?: string;
+  metadata?: Record<string, unknown>;
+  createdAt: Date;
+}
+
+export interface ReportInput {
+  id?: string;
+  reportKind: ReportKindType | string;
+  status?: ReportStatusType | string;
+  outcome?: ReportOutcomeType | string | null;
+  about: string;
+  issue?: string | null;
+  task?: string | null;
+  delivery?: string | null;
+  run?: string | null;
+  thread?: string | null;
+  evidence?: string[] | null;
+  summary: string;
+  reviewer?: string | null;
+  actor?: string | null;
+  source?: string | null;
+  metricFacts?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown> | null;
+  createdAt?: Date | string;
+  publishedAt?: Date | string | null;
+  updatedAt?: Date | string;
+}
+
+export type ReportPatch = Partial<Omit<ReportInput, 'id'>>;
+
+export interface ReportRecordData {
+  id: string;
+  reportKind: ReportKindType | string;
+  status: ReportStatusType | string;
+  outcome?: string;
+  about: string;
+  issue?: string;
+  task?: string;
+  delivery?: string;
+  run?: string;
+  thread?: string;
+  evidence: string[];
+  summary: string;
+  reviewer?: string;
+  actor?: string;
+  source?: string;
+  metricFacts?: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
+  createdAt: Date;
+  publishedAt?: Date;
+  updatedAt: Date;
+}
+
 /**
  * Abstract Store interface
  */
 export interface ChatKitStore<TContext = StoreContext> extends Partial<RunStore<TContext>>, RunApprovalStore<TContext> {
   // ID Generation
-  generateThreadId(context: TContext): string;
+  generateThreadId(context: TContext, key?: string): string;
   generateItemId(itemType: StoreItemType, thread: ThreadMetadata, context: TContext): string;
 
   // Thread operations
   loadThread(thread: ThreadRef, context: TContext): Promise<ThreadMetadata>;
+  hasLocalRunForThread?(thread: ThreadRef, context: TContext): Promise<boolean>;
   saveThread(thread: ThreadMetadata, context: TContext): Promise<void>;
   loadThreads(limit: number, after: string | undefined, order: string, context: TContext): Promise<Page<ThreadMetadata>>;
   deleteThread(thread: ThreadRef, context: TContext): Promise<void>;
+
+  /** Atomically reserve an explicit request before legacy history or execution is changed. */
+  claimLegacyTurn?(
+    thread: ThreadRef, requestId: string, fingerprint: string, context: TContext,
+  ): Promise<LegacyTurnClaim>;
 
   // Thread Item operations
   loadThreadItems(thread: ThreadRef, after: string | undefined, limit: number, order: string, context: TContext): Promise<Page<ThreadItem>>;
   addThreadItem(thread: ThreadRef, item: ThreadItem, context: TContext): Promise<void>;
   saveItem(thread: ThreadRef, item: ThreadItem, context: TContext): Promise<void>;
-  loadItem(thread: ThreadRef, itemId: string, context: TContext): Promise<ThreadItem>;
+  /** A history import may read only an original user or assistant message. */
+  loadItem(thread: ThreadRef, itemId: string, context: TContext, purpose?: 'history-import'): Promise<ThreadItem>;
   deleteThreadItem(thread: ThreadRef, itemId: string, context: TContext): Promise<void>;
   claimClientToolContinuation?(
     input: {
@@ -87,6 +198,15 @@ export interface ChatKitStore<TContext = StoreContext> extends Partial<RunStore<
   saveAttachment?(attachment: Attachment, context: TContext): Promise<void>;
   loadAttachment?(attachmentId: string, context: TContext): Promise<Attachment>;
   deleteAttachment?(attachmentId: string, context: TContext): Promise<void>;
+
+  // Evidence & Report operations (optional)
+  saveEvidence?(context: TContext, input: EvidenceInput): Promise<EvidenceRecordData>;
+  listEvidence?(context: TContext, filter?: EvidenceListFilter): Promise<EvidenceRecordData[]>;
+  getEvidence?(context: TContext, id: string): Promise<EvidenceRecordData | null>;
+  saveReport?(context: TContext, input: ReportInput): Promise<ReportRecordData>;
+  listReports?(context: TContext, filter?: ReportListFilter): Promise<ReportRecordData[]>;
+  getReport?(context: TContext, id: string): Promise<ReportRecordData | null>;
+  updateReport?(context: TContext, id: string, patch: ReportPatch): Promise<ReportRecordData | null>;
 }
 
 /**
@@ -103,6 +223,8 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
   private runSteps: Map<string, RunStepRecordData[]> = new Map();
   private tasks: Map<string, TaskRecordData> = new Map();
   private taskAuthCredentials: Map<string, TaskAuthCredentialRecord> = new Map();
+  private evidences: Map<string, EvidenceRecordData> = new Map();
+  private reports: Map<string, ReportRecordData> = new Map();
 
   // Store per-user data using a key from context
   private getUserKey(context: TContext): string {
@@ -131,8 +253,8 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
   }
 
   // ID Generation
-  generateThreadId(_context: TContext): string {
-    return `chat/default/index.ttl#${generateId('thread')}`;
+  generateThreadId(_context: TContext, key = generateId('thread')): string {
+    return `chat/default/index.ttl#${key}`;
   }
 
   generateItemId(itemType: StoreItemType, thread: ThreadMetadata, _context: TContext): string {
@@ -390,6 +512,11 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
     return { ...run };
   }
 
+  /** Committed in-memory state is already exact; admission reads it directly. */
+  async loadCommittedRun(runId: string, context: TContext): Promise<RunRecordData> {
+    return this.loadRun(runId, context);
+  }
+
   async listRuns(options: RunListOptions, context: TContext): Promise<RunRecordData[]> {
     const userKey = this.getUserKey(context);
     const prefix = `${userKey}:`;
@@ -449,6 +576,67 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
     };
     this.runs.set(key, claimed);
     return { ...claimed };
+  }
+
+  async renewRunLease(input: {
+    runId: string;
+    leaseOwner: string;
+    leaseExpiresAt: number;
+    now: number;
+  }, context: TContext): Promise<RunRecordData | undefined> {
+    const key = this.getRunKey(input.runId, context);
+    const run = this.runs.get(key);
+    if (
+      !run
+      || run.status !== 'running'
+      || run.cancelRequestedAt !== undefined
+      || run.leaseOwner !== input.leaseOwner
+    ) {
+      return undefined;
+    }
+    const renewed: RunRecordData = {
+      ...run,
+      heartbeatAt: input.now,
+      leaseExpiresAt: input.leaseExpiresAt,
+      updatedAt: input.now,
+    };
+    this.runs.set(key, renewed);
+    return { ...renewed };
+  }
+
+  async recoverStaleRun(input: {
+    runId: string;
+    now: number;
+    fallbackStaleTimeoutSeconds: number;
+    errorMessage: string;
+  }, context: TContext): Promise<RunRecordData | undefined> {
+    const key = this.getRunKey(input.runId, context);
+    const current = this.runs.get(key);
+    if (!current || current.status !== RunStatus.RUNNING) {
+      return undefined;
+    }
+    if (!isRunStaleAt(current, input.now, input.fallbackStaleTimeoutSeconds)) {
+      return undefined;
+    }
+    const terminalStatus = current.cancelRequestedAt !== undefined
+      ? RunStatus.CANCELLED
+      : RunStatus.FAILED;
+    const recovered: RunRecordData = {
+      ...current,
+      status: terminalStatus,
+      completedAt: input.now,
+      updatedAt: input.now,
+      leaseOwner: undefined,
+      leaseExpiresAt: undefined,
+      error: terminalStatus === RunStatus.FAILED ? input.errorMessage : current.error,
+      metadata: {
+        ...(current.metadata ?? {}),
+        watchdogRecovered: true,
+        watchdogRecoveredAt: input.now,
+      },
+    };
+    this.runs.set(key, recovered);
+    return { ...recovered };
   }
 
   async saveTask(task: TaskRecordData, context: TContext): Promise<void> {
@@ -516,6 +704,185 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
     return record ? { ...record } : undefined;
   }
 
+  async saveEvidence(context: TContext, input: EvidenceInput): Promise<EvidenceRecordData> {
+    const createdAt = this.toDateValue(input.createdAt) ?? new Date();
+    const id = input.id?.trim() || this.generateInMemoryDatedId('evidence', createdAt, 'ev', false);
+    const record: EvidenceRecordData = {
+      id,
+      evidenceKind: input.evidenceKind,
+      about: input.about,
+      issue: input.issue ?? undefined,
+      task: input.task ?? undefined,
+      delivery: input.delivery ?? undefined,
+      run: input.run ?? undefined,
+      thread: input.thread ?? undefined,
+      summary: input.summary ?? undefined,
+      source: input.source ?? undefined,
+      actor: input.actor ?? undefined,
+      outcome: input.outcome ?? undefined,
+      metadata: input.metadata ? { ...input.metadata } : undefined,
+      createdAt,
+    };
+    this.evidences.set(this.getEvidenceKey(id, context), record);
+    return this.cloneEvidence(record);
+  }
+
+  async listEvidence(context: TContext, filter?: EvidenceListFilter): Promise<EvidenceRecordData[]> {
+    const prefix = `${this.getUserKey(context)}:`;
+    let items = Array.from(this.evidences.entries())
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([, item]) => this.cloneEvidence(item));
+
+    if (filter?.taskId) {
+      items = items.filter((item) => this.matchesTaskRef(item.task, filter.taskId!));
+    }
+    if (filter?.runId) {
+      items = items.filter((item) => item.run === filter.runId);
+    }
+    if (filter?.threadId) {
+      items = items.filter((item) => item.thread === filter.threadId);
+    }
+
+    return items.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));
+  }
+
+  async getEvidence(context: TContext, id: string): Promise<EvidenceRecordData | null> {
+    const record = this.evidences.get(this.getEvidenceKey(id, context));
+    return record ? this.cloneEvidence(record) : null;
+  }
+
+  async saveReport(context: TContext, input: ReportInput): Promise<ReportRecordData> {
+    const createdAt = this.toDateValue(input.createdAt) ?? new Date();
+    const updatedAt = this.toDateValue(input.updatedAt) ?? createdAt;
+    const id = input.id?.trim() || this.generateInMemoryDatedId('reports', createdAt, 'report', true);
+    const record: ReportRecordData = {
+      id,
+      reportKind: input.reportKind,
+      status: input.status ?? ReportStatus.DRAFT,
+      outcome: input.outcome ?? undefined,
+      about: input.about,
+      issue: input.issue ?? undefined,
+      task: input.task ?? undefined,
+      delivery: input.delivery ?? undefined,
+      run: input.run ?? undefined,
+      thread: input.thread ?? undefined,
+      evidence: [...(input.evidence ?? [])],
+      summary: input.summary,
+      reviewer: input.reviewer ?? undefined,
+      actor: input.actor ?? undefined,
+      source: input.source ?? undefined,
+      metricFacts: input.metricFacts ? { ...input.metricFacts } : undefined,
+      metadata: input.metadata ? { ...input.metadata } : undefined,
+      createdAt,
+      publishedAt: this.toDateValue(input.publishedAt) ?? undefined,
+      updatedAt,
+    };
+    this.reports.set(this.getReportKey(id, context), record);
+    return this.cloneReport(record);
+  }
+
+  async listReports(context: TContext, filter?: ReportListFilter): Promise<ReportRecordData[]> {
+    const prefix = `${this.getUserKey(context)}:`;
+    let items = Array.from(this.reports.entries())
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([, item]) => this.cloneReport(item));
+
+    if (filter?.taskId) {
+      items = items.filter((item) => this.matchesTaskRef(item.task, filter.taskId!));
+    }
+    if (filter?.runId) {
+      items = items.filter((item) => item.run === filter.runId);
+    }
+    if (filter?.threadId) {
+      items = items.filter((item) => item.thread === filter.threadId);
+    }
+
+    return items.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));
+  }
+
+  async getReport(context: TContext, id: string): Promise<ReportRecordData | null> {
+    const record = this.reports.get(this.getReportKey(id, context));
+    return record ? this.cloneReport(record) : null;
+  }
+
+  async updateReport(context: TContext, id: string, patch: ReportPatch): Promise<ReportRecordData | null> {
+    const key = this.getReportKey(id, context);
+    const existing = this.reports.get(key);
+    if (!existing) {
+      return null;
+    }
+
+    const updated: ReportRecordData = {
+      ...existing,
+      ...(patch.reportKind !== undefined ? { reportKind: patch.reportKind } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.outcome !== undefined ? { outcome: patch.outcome ?? undefined } : {}),
+      ...(patch.about !== undefined ? { about: patch.about } : {}),
+      ...(patch.issue !== undefined ? { issue: patch.issue ?? undefined } : {}),
+      ...(patch.task !== undefined ? { task: patch.task ?? undefined } : {}),
+      ...(patch.delivery !== undefined ? { delivery: patch.delivery ?? undefined } : {}),
+      ...(patch.run !== undefined ? { run: patch.run ?? undefined } : {}),
+      ...(patch.thread !== undefined ? { thread: patch.thread ?? undefined } : {}),
+      ...(patch.evidence !== undefined ? { evidence: [...(patch.evidence ?? [])] } : {}),
+      ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
+      ...(patch.reviewer !== undefined ? { reviewer: patch.reviewer ?? undefined } : {}),
+      ...(patch.actor !== undefined ? { actor: patch.actor ?? undefined } : {}),
+      ...(patch.source !== undefined ? { source: patch.source ?? undefined } : {}),
+      ...(patch.metricFacts !== undefined ? { metricFacts: patch.metricFacts ? { ...patch.metricFacts } : undefined } : {}),
+      ...(patch.metadata !== undefined ? { metadata: patch.metadata ? { ...patch.metadata } : undefined } : {}),
+      ...(patch.publishedAt !== undefined ? { publishedAt: this.toDateValue(patch.publishedAt) ?? undefined } : {}),
+      updatedAt: this.toDateValue(patch.updatedAt) ?? new Date(),
+    };
+    this.reports.set(key, updated);
+    return this.cloneReport(updated);
+  }
+
+  private toDateValue(value: Date | string | null | undefined): Date | undefined {
+    if (!value) {
+      return undefined;
+    }
+    const parsed = value instanceof Date ? value : new Date(value);
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+  }
+
+  private generateInMemoryDatedId(dir: string, date: Date, prefix: string, useNamedFile: boolean): string {
+    const yyyy = String(date.getUTCFullYear());
+    const MM = String(date.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(date.getUTCDate()).padStart(2, '0');
+    const localKey = generateId(prefix);
+    return useNamedFile
+      ? `${dir}/${yyyy}/${MM}/${dd}/${dir}.ttl#${localKey}`
+      : `${dir}/${yyyy}/${MM}/${dd}.ttl#${localKey}`;
+  }
+
+  private matchesTaskRef(stored: string | undefined, expected: string): boolean {
+    if (!stored) {
+      return false;
+    }
+    const normalize = (value: string) => value.replace(/^task\//, '');
+    return stored === expected || normalize(stored) === normalize(expected);
+  }
+
+  private cloneEvidence(record: EvidenceRecordData): EvidenceRecordData {
+    return {
+      ...record,
+      metadata: record.metadata ? { ...record.metadata } : undefined,
+      createdAt: new Date(record.createdAt.getTime()),
+    };
+  }
+
+  private cloneReport(record: ReportRecordData): ReportRecordData {
+    return {
+      ...record,
+      evidence: [...record.evidence],
+      metricFacts: record.metricFacts ? { ...record.metricFacts } : undefined,
+      metadata: record.metadata ? { ...record.metadata } : undefined,
+      createdAt: new Date(record.createdAt.getTime()),
+      publishedAt: record.publishedAt ? new Date(record.publishedAt.getTime()) : undefined,
+      updatedAt: new Date(record.updatedAt.getTime()),
+    };
+  }
+
   private withAuthBindingMetadata(
     metadata: Record<string, unknown> | undefined,
     authBinding: TaskRecordData['authBinding'],
@@ -550,6 +917,8 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
     this.runSteps.clear();
     this.tasks.clear();
     this.taskAuthCredentials.clear();
+    this.evidences.clear();
+    this.reports.clear();
   }
 
   private getRunKey(runId: string, context: TContext): string {
@@ -561,6 +930,14 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
   }
 
   private getTaskAuthCredentialKey(id: string, context: TContext): string {
+    return `${this.getUserKey(context)}:${id}`;
+  }
+
+  private getEvidenceKey(id: string, context: TContext): string {
+    return `${this.getUserKey(context)}:${id}`;
+  }
+
+  private getReportKey(id: string, context: TContext): string {
     return `${this.getUserKey(context)}:${id}`;
   }
 }

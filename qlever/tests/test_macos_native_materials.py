@@ -92,12 +92,4 @@ class MacMaterialsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(FileNotFoundError): module.verify_cache(directory)
 
-    def test_workflow_preserves_materials_and_uses_observer(self):
-        workflow = (SCRIPT.parents[2] / '.github/workflows/build-qlever-macos-runtime.yml').read_text()
-        self.assertIn('qlever-macos-runtime-v2-materials-', workflow)
-        self.assertIn('observe-macos-native-materials.py --target "$TARGET"', workflow)
-        self.assertIn('--verify-cache "$RUNTIME_ROOT"', workflow)
-        self.assertIn('xpod-qlever-runtime/native-materials/', workflow)
-
-
 if __name__ == '__main__': unittest.main()

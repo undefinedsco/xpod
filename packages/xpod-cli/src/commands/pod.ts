@@ -1,14 +1,20 @@
 import type { CommandModule } from 'yargs';
 import {
-  checkServer,
-  login,
-  getAccountData,
   createPod,
-} from '../lib/css-account';
-import { loadCredentials } from '../lib/credentials-store';
+  discoverPodRootFromWebId,
+  getAccountData,
+  getStoredAuthStatus,
+  loadCredentials,
+  login,
+  normalizeBaseUrl,
+} from '@undefineds.co/xpod-client';
+import { formatUnreachableServerMessage, resolveLoginServerUrl } from '../lib/login-server';
+import { promptPassword, promptText } from '../lib/prompt';
+import { handleCliError, writeJsonResult } from '../lib/output';
 
 interface PodArgs {
   url?: string;
+  json?: boolean;
 }
 
 interface PodAuthArgs extends PodArgs {
@@ -20,99 +26,162 @@ interface PodCreateArgs extends PodAuthArgs {
   name: string;
 }
 
-function resolveUrl(url?: string, credUrl?: string): string {
-  const raw = url || credUrl || process.env.CSS_BASE_URL || 'http://localhost:3000';
-  return raw.endsWith('/') ? raw : `${raw}/`;
-}
+async function resolveAccountSession(input: {
+  explicitUrl?: string;
+  storedUrl?: string;
+  email?: string;
+  password?: string;
+  json?: boolean;
+}): Promise<{ baseUrl: string; token: string }> {
+  const resolved = await resolveLoginServerUrl({
+    explicitUrl: input.explicitUrl ?? input.storedUrl,
+  });
+  if (!resolved.reachable) {
+    handleCliError(new Error(formatUnreachableServerMessage(resolved)), input.json === true, 'server_unreachable');
+  }
+  const baseUrl = resolved.url;
 
-/**
- * Try to login via email/password (CSS Account Token) or fall back to
- * client credentials from $SOLID_HOME/auth/credentials.json.
- *
- * Returns { token, mode } where mode indicates which auth was used.
- */
-async function resolveLogin(
-  email: string | undefined,
-  password: string | undefined,
-  baseUrl: string,
-): Promise<{ token: string; mode: 'account' }> {
-  if (email && password) {
-    if (!(await checkServer(baseUrl))) {
-      console.error(`Cannot reach server at ${baseUrl}`);
-      process.exit(1);
-    }
-    const token = await login(email, password, baseUrl);
-    if (!token) {
-      console.error('Login failed. Check email/password.');
-      process.exit(1);
-    }
-    return { token, mode: 'account' };
+  const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY) && !input.json;
+  let email = input.email?.trim() || '';
+  let password = input.password || '';
+
+  if ((!email || !password) && !interactive) {
+    handleCliError(
+      new Error('Creating or managing account-level Pods requires --email and --password in non-interactive mode.'),
+      input.json === true,
+      'auth_required',
+    );
   }
 
-  // Fall back to credentials store — get CSS Account Token via OIDC isn't possible,
-  // but pod/account commands need CSS Account Token. For now, require email/password
-  // for commands that use .account/ API.
-  console.error('This command requires --email and --password (or run `xpod auth create-credentials` for other commands).');
-  console.error('Pod management commands use the CSS Account API which requires email/password authentication.');
-  process.exit(1);
+  if (!email) {
+    console.log(`Server: ${baseUrl}`);
+    email = (await promptText('Email: ')).trim();
+    if (!email) {
+      handleCliError(new Error('Email is required.'), input.json === true, 'missing_email');
+    }
+  }
+  if (!password) {
+    password = await promptPassword('Password: ');
+    if (!password) {
+      handleCliError(new Error('Password is required.'), input.json === true, 'missing_password');
+    }
+  }
+
+  const token = await login(email, password, baseUrl);
+  if (!token) {
+    handleCliError(new Error(`Sign-in failed for ${baseUrl}. Check your email and password.`), input.json === true, 'auth_failed');
+  }
+  return { baseUrl, token };
 }
 
 const podCreateCommand: CommandModule<PodArgs, PodCreateArgs> = {
   command: 'create <name>',
-  describe: 'Create a new pod',
+  describe: 'Create a new Pod on your account',
   builder: (yargs) =>
     yargs
-      .positional('name', { type: 'string', demandOption: true, description: 'Pod name' })
-      .option('email', { type: 'string', description: 'Account email' })
-      .option('password', { type: 'string', description: 'Account password' }),
+      .positional('name', { type: 'string', demandOption: true, description: 'New Pod name' })
+      .option('email', { type: 'string', description: 'Account email (prompts if omitted)' })
+      .option('password', { type: 'string', description: 'Account password (prompts if omitted)' })
+      .option('json', { type: 'boolean', default: false, description: 'Output JSON envelope' }),
   handler: async (argv) => {
     const creds = loadCredentials();
-    const baseUrl = resolveUrl(argv.url, creds?.url);
-    const { token } = await resolveLogin(argv.email, argv.password, baseUrl);
+    const { baseUrl, token } = await resolveAccountSession({
+      explicitUrl: argv.url,
+      storedUrl: creds?.url,
+      email: argv.email,
+      password: argv.password,
+      json: argv.json,
+    });
 
     const data = await getAccountData(token, baseUrl);
     if (!data?.controls.pod) {
-      console.error('Cannot find pod creation endpoint.');
-      process.exit(1);
+      handleCliError(new Error(`Server at ${baseUrl} does not expose a Pod creation endpoint.`), argv.json === true, 'pod_create_unsupported');
     }
 
     const result = await createPod(token, data.controls.pod, argv.name);
     if (!result) {
-      console.error(`Failed to create pod "${argv.name}".`);
-      process.exit(1);
+      handleCliError(new Error(`Failed to create Pod "${argv.name}".`), argv.json === true, 'pod_create_failed');
     }
 
-    console.log(`Pod created:`);
-    console.log(`  URL:   ${result.podUrl}`);
-    console.log(`  WebID: ${result.webId}`);
+    if (argv.json) {
+      writeJsonResult(result);
+      return;
+    }
+    console.log('Pod created:');
+    console.log(`  Pod URL: ${result.podUrl}`);
+    console.log(`  WebID:   ${result.webId}`);
   },
 };
 
 const podListCommand: CommandModule<PodArgs, PodAuthArgs> = {
   command: 'list',
-  describe: 'List all pods for the account',
+  describe: 'Show your signed-in Pod (or list all account Pods with --email/--password)',
   builder: (yargs) =>
     yargs
-      .option('email', { type: 'string', description: 'Account email' })
-      .option('password', { type: 'string', description: 'Account password' }),
+      .option('email', { type: 'string', description: 'Account email to query all Pods via account API' })
+      .option('password', { type: 'string', description: 'Account password' })
+      .option('json', { type: 'boolean', default: false, description: 'Output JSON envelope' }),
   handler: async (argv) => {
     const creds = loadCredentials();
-    const baseUrl = resolveUrl(argv.url, creds?.url);
-    const { token } = await resolveLogin(argv.email, argv.password, baseUrl);
 
-    const data = await getAccountData(token, baseUrl);
-    if (!data) {
-      console.error('Failed to get account info.');
-      process.exit(1);
-    }
-
-    const podEntries = Object.entries(data.pods);
-    if (podEntries.length === 0) {
-      console.log('No pods found.');
+    // Fast path: when already signed in and no account email/password was explicitly passed,
+    // show the signed-in user's Pod directly without asking for a password again.
+    if (!argv.email && !argv.password && creds) {
+      const status = getStoredAuthStatus(argv.url);
+      const podUrl = creds.podUrl
+        ? normalizeBaseUrl(creds.podUrl)
+        : await discoverPodRootFromWebId(creds.webId);
+      const payload = {
+        pods: [{ url: podUrl }],
+        webId: creds.webId,
+        server: status.baseUrl ?? normalizeBaseUrl(creds.url),
+        authType: creds.authType,
+      };
+      if (argv.json) {
+        writeJsonResult(payload);
+        return;
+      }
+      console.log('Signed-in Pod:');
+      console.log(`  Pod URL: ${podUrl}`);
+      console.log(`  WebID:   ${creds.webId}`);
+      console.log(`  Server:  ${payload.server}`);
+      console.log('\nTip: run `xpod list` to browse files in your Pod.');
       return;
     }
 
-    console.log(`Found ${podEntries.length} pod(s):\n`);
+    if (!argv.email && !argv.password && !creds) {
+      handleCliError(new Error('Not signed in. Run `xpod login` first.'), argv.json === true, 'auth_required');
+    }
+
+    const { baseUrl, token } = await resolveAccountSession({
+      explicitUrl: argv.url,
+      storedUrl: creds?.url,
+      email: argv.email,
+      password: argv.password,
+      json: argv.json,
+    });
+
+    const data = await getAccountData(token, baseUrl);
+    if (!data) {
+      handleCliError(new Error('Failed to read account information.'), argv.json === true, 'account_read_failed');
+    }
+
+    const podEntries = Object.entries(data.pods);
+    if (argv.json) {
+      writeJsonResult({
+        server: baseUrl,
+        pods: podEntries.map(([url, name]) => ({ url, name })),
+        webIds: Object.keys(data.webIds),
+      });
+      return;
+    }
+
+    if (podEntries.length === 0) {
+      console.log('No Pods found on this account.');
+      return;
+    }
+
+    console.log(`Found ${podEntries.length} Pod(s):\n`);
     for (const [url, name] of podEntries) {
       console.log(`  ${name}`);
       console.log(`    URL: ${url}`);
@@ -120,7 +189,7 @@ const podListCommand: CommandModule<PodArgs, PodAuthArgs> = {
 
     const webIdEntries = Object.entries(data.webIds);
     if (webIdEntries.length > 0) {
-      console.log(`\nWebIDs:`);
+      console.log('\nWebIDs:');
       for (const [url] of webIdEntries) {
         console.log(`  ${url}`);
       }
@@ -128,34 +197,18 @@ const podListCommand: CommandModule<PodArgs, PodAuthArgs> = {
   },
 };
 
-const podDeleteCommand: CommandModule<PodArgs, PodAuthArgs & { name: string }> = {
-  command: 'delete <name>',
-  describe: 'Delete a pod (not yet supported)',
-  builder: (yargs) =>
-    yargs
-      .positional('name', { type: 'string', demandOption: true, description: 'Pod name' })
-      .option('email', { type: 'string', description: 'Account email' })
-      .option('password', { type: 'string', description: 'Account password' }),
-  handler: async () => {
-    console.error('Pod deletion is not yet supported by CSS.');
-    console.error('Please delete the pod manually through the server admin interface.');
-    process.exit(1);
-  },
-};
-
 export const podCommand: CommandModule<object, PodArgs> = {
   command: 'pod',
-  describe: 'Pod management',
+  describe: 'Show or create Pods',
   builder: (yargs) =>
     yargs
       .option('url', {
         alias: 'u',
         type: 'string',
-        description: 'Server base URL',
+        description: 'Identity server URL override',
       })
-      .command(podCreateCommand)
       .command(podListCommand)
-      .command(podDeleteCommand)
-      .demandCommand(1, 'Please specify a pod subcommand'),
+      .command(podCreateCommand)
+      .demandCommand(1, 'Please specify a pod subcommand (list or create)'),
   handler: () => {},
 };

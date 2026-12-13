@@ -10,7 +10,7 @@ it('resolves a real rg executable alias while retaining nofollow streaming ident
   try {
     const source = path.join(root, 'scripts/agentfs-native-ci/mounted/platform-admission.ts'); fs.mkdirSync(path.dirname(source), { recursive: true }); fs.writeFileSync(source, 'test-owned harness source');
     const bin = path.join(root, 'bin'); fs.mkdirSync(bin);
-    const node = path.join(root, 'node'); fs.writeFileSync(node, '#!/bin/sh\necho v22.21.1\n', { mode: 0o700 });
+    const node = path.join(root, 'node'); fs.writeFileSync(node, '#!/bin/sh\necho v24.23.0\n', { mode: 0o700 });
     const actual = path.join(root, 'rg-original'); fs.writeFileSync(actual, '#!/bin/sh\necho "ripgrep fixture version"\n', { mode: 0o700 });
     fs.symlinkSync(actual, path.join(bin, 'rg'));
     const archive = path.join(root, 'product.tgz'); fs.writeFileSync(archive, 'actual archive bytes');

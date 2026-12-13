@@ -32,7 +32,7 @@ async function main() {
     bundle: true,
     format: 'cjs',
     platform: 'node',
-    target: 'node22',
+    target: 'node24',
     sourcemap: true,
     legalComments: 'none',
     external: [...external],

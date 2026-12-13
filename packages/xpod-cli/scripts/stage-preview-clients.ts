@@ -37,6 +37,7 @@ export function stagePreviewClients(repoRoot: string, stage: string): void {
           let target = entries.get(node.text);
           if ((node.text === '@undefineds.co/xpod-client' || node.text.startsWith('@undefineds.co/xpod-client/')) && !target) throw new Error('Unknown preview runtime client import');
           if (node.text === '@undefineds.co/xpod-cli/client') target = path.join(cli, 'client.ts');
+          if (node.text === '@undefineds.co/xpod-cli/host') target = path.join(cli, 'host.ts');
           if (node.text === '@undefineds.co/xpod-cli/output') target = path.join(cli, 'lib/output.ts');
           if (node.text.startsWith('@undefineds.co/xpod-afs/')) target = path.join(afs, node.text.slice('@undefineds.co/xpod-afs/'.length));
           if (target) {

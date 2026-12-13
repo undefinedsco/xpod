@@ -5,6 +5,9 @@ import {
   POD_INTERFACE_KEY_REJECTED,
   podAccessError,
 } from '../../../src/api/ai-gateway/pod/OwnerPodAccess';
+import { isCallerOwnPodBearer } from '../../../src/api/ai-gateway/auth/CallerPodAccess';
+import { PodConnectedCredentialRepository } from '../../../src/api/ai-gateway/connect';
+import { PodModelSelectionRepository } from '../../../src/api/ai-gateway/models/PodModelSelectionRepository';
 import type { PodInterfaceCredential } from '../../../src/api/ai-gateway/pod/PodInterfaceKeyStore';
 import type { SolidAuthContext } from '../../../src/api/auth/AuthContext';
 import { createTestSolidSessions } from '../../helpers/solidSessions';
@@ -375,6 +378,187 @@ describe('OwnerPodAccess task credentials', () => {
 
     await expect(access.getPodFetch(OWNER, { taskCredential: { ownerGrant: true } })).resolves.toBeUndefined();
     expect(tokenRequests).toHaveLength(0);
+  });
+
+  it('resolves internalInvocation auth bound to taskCredential via forRef and immediately rejects after revocation or rotation', async () => {
+    let activeVersion: number | undefined = 3;
+    const forRef = vi.fn(async (input: { credentialRef: string; ownerWebId: string; version?: number }) => {
+      if (input.ownerWebId !== OWNER || input.credentialRef !== 'taskcred_inv_1') {
+        return undefined;
+      }
+      if (activeVersion === undefined || (input.version !== undefined && input.version !== activeVersion)) {
+        return undefined;
+      }
+      return { ...TASK_KEY, credentialRef: input.credentialRef, version: activeVersion };
+    });
+    const activeFor = vi.fn(async () => undefined);
+    const { access, tokenRequests, podRequests } = createHarness({
+      taskCredentials: { activeFor, forRef },
+    });
+
+    const invocationAuth: SolidAuthContext = {
+      type: 'solid',
+      webId: OWNER,
+      accountId: OWNER,
+      viaGatewayApiKey: true,
+      internalInvocation: true,
+      scopes: ['models:read', 'inference:write'],
+      tokenType: 'Bearer',
+      accessToken: 'should-never-be-replayed-as-pod-bearer',
+      taskCredential: { credentialRef: 'taskcred_inv_1', version: 3 },
+    };
+
+    // CallerPodAccess must remain strictly closed for internalInvocation even with taskCredential.
+    expect(isCallerOwnPodBearer(OWNER, invocationAuth)).toBe(false);
+
+    const podFetch = await access.getPodFetch(OWNER, { auth: invocationAuth });
+    expect(podFetch).toBeTypeOf('function');
+    await podFetch!(POD_RESOURCE);
+    expect(tokenRequests).toHaveLength(1);
+    expect(podRequests[0].authorization).toBe('DPoP access-token-1');
+    expect(forRef).toHaveBeenCalledWith({ credentialRef: 'taskcred_inv_1', ownerWebId: OWNER, version: 3 });
+
+    // Rotation bumps version from 3 -> 4: old token immediately fails both new and held fetches.
+    activeVersion = 4;
+    await expect(access.getPodFetch(OWNER, { auth: invocationAuth })).resolves.toBeUndefined();
+    await expect(podFetch!(POD_RESOURCE)).rejects.toThrow(POD_INTERFACE_KEY_REJECTED);
+
+    // Revocation also immediately fails.
+    activeVersion = undefined;
+    await expect(access.getPodFetch(OWNER, {
+      auth: { ...invocationAuth, taskCredential: { credentialRef: 'taskcred_inv_1', version: 4 } },
+    })).resolves.toBeUndefined();
+    expect(activeFor).not.toHaveBeenCalled();
+  });
+
+  it('strictly rejects internalInvocation without taskCredential or with mismatched owner or empty taskCredential', async () => {
+    const forRef = vi.fn(async () => ({ ...TASK_KEY, credentialRef: 'taskcred_inv_1', version: 1 }));
+    const activeFor = vi.fn(async () => ({ ...TASK_KEY, credentialRef: 'taskcred_inv_1', version: 1 }));
+    const { access, tokenRequests } = createHarness({
+      taskCredentials: { activeFor, forRef },
+    });
+
+    // No taskCredential on internalInvocation -> strictly rejected even if bearer or client credentials are present.
+    await expect(access.getPodFetch(OWNER, {
+      auth: {
+        type: 'solid',
+        webId: OWNER,
+        viaGatewayApiKey: true,
+        internalInvocation: true,
+        viaApiKey: true,
+        clientId: CALLER_KEY.clientId,
+        clientSecret: CALLER_KEY.clientSecret,
+        accessToken: 'inv-token',
+        tokenType: 'Bearer',
+      },
+    })).resolves.toBeUndefined();
+
+    // Mismatched owner on internalInvocation with taskCredential -> strictly rejected.
+    await expect(access.getPodFetch(OWNER, {
+      auth: {
+        type: 'solid',
+        webId: OTHER_OWNER,
+        viaGatewayApiKey: true,
+        internalInvocation: true,
+        taskCredential: { credentialRef: 'taskcred_inv_1', version: 1 },
+      },
+    })).resolves.toBeUndefined();
+
+    // Empty taskCredential object -> must not fall back to activeFor.
+    await expect(access.getPodFetch(OWNER, {
+      auth: {
+        type: 'solid',
+        webId: OWNER,
+        viaGatewayApiKey: true,
+        internalInvocation: true,
+        taskCredential: {},
+      },
+    })).resolves.toBeUndefined();
+
+    // Non-gateway internalInvocation principal (missing viaGatewayApiKey: true) -> strictly rejected.
+    await expect(access.getPodFetch(OWNER, {
+      auth: {
+        type: 'solid',
+        webId: OWNER,
+        internalInvocation: true,
+        taskCredential: { credentialRef: 'taskcred_inv_1', version: 1 },
+      },
+    })).resolves.toBeUndefined();
+
+    expect(forRef).not.toHaveBeenCalled();
+    expect(activeFor).not.toHaveBeenCalled();
+    expect(tokenRequests).toHaveLength(0);
+  });
+
+  it('threads taskCredential from internalInvocation auth through PodConnectedCredentialRepository and PodModelSelectionRepository', async () => {
+    let active = true;
+    const forRef = vi.fn(async (input: { credentialRef: string; ownerWebId: string; version?: number }) => {
+      if (!active || input.ownerWebId !== OWNER || input.credentialRef !== 'taskcred_repo_1' || input.version !== 2) {
+        return undefined;
+      }
+      return { ...TASK_KEY, credentialRef: input.credentialRef, version: 2 };
+    });
+    const { access } = createHarness({
+      taskCredentials: { activeFor: async () => undefined, forRef },
+    });
+    const getPodFetchSpy = vi.spyOn(access, 'getPodFetch');
+    const credentialRepo = new PodConnectedCredentialRepository({
+      podAccess: access,
+      dbFactory: async () => ({
+        select: () => ({ from: () => ({ where: () => ({ execute: async () => [] }) }) }),
+        findById: async () => null,
+        insert: () => ({ values: () => ({ execute: async () => [] }) }),
+        updateById: async () => null,
+        update: () => ({ set: () => ({ where: () => ({ returning: () => ({ execute: async () => [] }) }) }) }),
+      }),
+    });
+    const modelRepo = new PodModelSelectionRepository({
+      podAccess: access,
+      providerIds: ['openai'],
+      dbFactory: async () => ({
+        select: () => ({ from: () => ({ where: () => ({ execute: async () => [] }), execute: async () => [] }) }),
+        findById: async () => null,
+        insert: () => ({ values: () => ({ execute: async () => [] }) }),
+        updateById: async () => null,
+        deleteById: async () => true,
+      }),
+    });
+
+    const boundAuth: SolidAuthContext = {
+      type: 'solid',
+      webId: OWNER,
+      viaGatewayApiKey: true,
+      internalInvocation: true,
+      scopes: ['models:read', 'inference:write'],
+      tokenType: 'Bearer',
+      taskCredential: { credentialRef: 'taskcred_repo_1', version: 2 },
+    };
+
+    await expect(credentialRepo.listCredentials({ webId: OWNER, deployment: 'local', auth: boundAuth })).resolves.toEqual([]);
+    await expect(modelRepo.listActiveSelections({ webId: OWNER, auth: boundAuth })).resolves.toEqual([]);
+    expect(getPodFetchSpy).toHaveBeenCalledWith(OWNER, expect.objectContaining({
+      auth: boundAuth,
+      taskCredential: { credentialRef: 'taskcred_repo_1', version: 2 },
+    }));
+
+    active = false;
+    await expect(credentialRepo.listCredentials({ webId: OWNER, deployment: 'local', auth: boundAuth }))
+      .rejects.toThrow(POD_INTERFACE_KEY_MISSING);
+    await expect(modelRepo.listActiveSelections({ webId: OWNER, auth: boundAuth }))
+      .rejects.toThrow(POD_INTERFACE_KEY_MISSING);
+
+    const unboundAuth: SolidAuthContext = {
+      type: 'solid',
+      webId: OWNER,
+      viaGatewayApiKey: true,
+      internalInvocation: true,
+      scopes: ['models:read', 'inference:write'],
+      tokenType: 'Bearer',
+    };
+    await expect(credentialRepo.listCredentials({ webId: OWNER, deployment: 'local', auth: unboundAuth }))
+      .rejects.toThrow(POD_INTERFACE_KEY_MISSING);
+    await expect(modelRepo.listActiveSelections({ webId: OWNER, auth: unboundAuth }))
+      .rejects.toThrow(POD_INTERFACE_KEY_MISSING);
   });
 });
 

@@ -10,6 +10,10 @@ import type {
   AiClientConfigurationStatus,
   AiClientId,
 } from '@undefineds.co/extension-sdk/web';
+import {
+  lookupHostedPlatformBinding,
+  withHostedPlatformCatalog,
+} from '../solid/hosted-platform-models';
 
 interface CreateXpodAiConnectionsClientInput {
   webId: string;
@@ -30,11 +34,23 @@ export function createXpodAiConnectionsClient({
   podUrl,
   authenticatedFetch,
 }: CreateXpodAiConnectionsClientInput): AiConnectionsClient {
-  return withDisplayableErrors(createAiConnectionsClient({
+  const client = createAiConnectionsClient({
     webId,
     podBaseUrl: podUrl,
     authenticatedFetch: createInteractiveAiConnectionsFetch(authenticatedFetch),
-  }));
+  });
+  // The deployment's platform directory is read where it is authoritative:
+  // Cloud, signed for Cloud by this session. A host without that route (or a
+  // binding that fails locally) keeps the Gateway's own answer for the personal
+  // catalogue, so one listing can never stand in for the other.
+  //
+  // The overlay is applied before the displayable wrapper, which re-pins
+  // `podBaseUrl` as a non-writable accessor over the object it is handed: a
+  // spread copy after that point would quietly make the binding writable again.
+  return withDisplayableErrors(withHostedPlatformCatalog(
+    client,
+    () => lookupHostedPlatformBinding(authenticatedFetch),
+  ));
 }
 
 function createInteractiveAiConnectionsFetch(authenticatedFetch: typeof fetch): typeof fetch {

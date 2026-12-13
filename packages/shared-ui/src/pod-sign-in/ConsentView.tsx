@@ -15,6 +15,11 @@ export interface ConsentWebId {
   avatarUrl?: string
   /** Where the data of this WebID lives; expressed only as the avatar badge. */
   storage: StorageLocation
+  /** Optional storage reachability hint; never disables Allow (Solid-OIDC grants identity). */
+  storageOnline?: boolean
+  /** Optional inline convenience action to wake a stopped local edge node. */
+  waking?: boolean
+  onWakeStorage?(): void
 }
 
 export interface ConsentViewProps extends IdpViewCommonProps {
@@ -60,6 +65,7 @@ export function ConsentView(props: ConsentViewProps) {
   const busy = pending !== undefined || disabled
   const single = webIds.length === 1
   const selectedFullWebId = (webIds.find((webId) => webId.id === selectedWebId) ?? webIds[0])?.webId
+  const selectedWebIdEntry = webIds.find((webId) => webId.id === selectedWebId) ?? webIds[0]
 
   const actions = (
     <>
@@ -107,36 +113,63 @@ export function ConsentView(props: ConsentViewProps) {
       <div className="flex flex-col gap-2">
         <p id={labelId} className="text-[13px] font-medium text-foreground">{copy.chooseWebId}</p>
         {single ? (
-          <div className="rounded-lg border border-border bg-card p-3">
+          <div className="flex min-h-11 items-center justify-between gap-2 rounded-lg border border-border bg-card p-3">
             <WebIdRow webId={webIds[0]!} />
+            {webIds[0]!.storageOnline === false && webIds[0]!.onWakeStorage ? (
+              <ActionButton
+                variant="outline"
+                className="min-h-9 [@media(pointer:coarse)]:min-h-11 shrink-0 rounded-lg px-3 text-xs font-medium"
+                busy={webIds[0]!.waking}
+                disabled={busy}
+                onClick={webIds[0]!.onWakeStorage}
+              >
+                {copy.startAction}
+              </ActionButton>
+            ) : null}
           </div>
         ) : (
           <div role="radiogroup" aria-labelledby={labelId} className="flex flex-col gap-2">
             {webIds.map((webId) => {
               const selected = webId.id === selectedWebId
               return (
-                <label
+                <div
                   key={webId.id}
                   className={cn(
-                    'flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border p-3 focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring',
+                    'flex min-h-11 items-center justify-between gap-2 rounded-lg border p-3 focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring',
                     selected ? 'border-primary bg-accent' : 'border-border bg-card',
                   )}
                 >
-                  <input
-                    type="radio"
-                    name="consent-webid"
-                    className="sr-only"
-                    value={webId.id}
-                    checked={selected}
-                    disabled={busy}
-                    onChange={() => onSelectWebId(webId.id)}
-                  />
-                  <WebIdRow webId={webId} />
-                </label>
+                  <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-3">
+                    <input
+                      type="radio"
+                      name="consent-webid"
+                      className="sr-only"
+                      value={webId.id}
+                      checked={selected}
+                      disabled={busy}
+                      onChange={() => onSelectWebId(webId.id)}
+                    />
+                    <WebIdRow webId={webId} />
+                  </label>
+                  {webId.storageOnline === false && webId.onWakeStorage ? (
+                    <ActionButton
+                      variant="outline"
+                      className="min-h-9 [@media(pointer:coarse)]:min-h-11 shrink-0 rounded-lg px-3 text-xs font-medium"
+                      busy={webId.waking}
+                      disabled={busy}
+                      onClick={webId.onWakeStorage}
+                    >
+                      {copy.startAction}
+                    </ActionButton>
+                  ) : null}
+                </div>
               )
             })}
           </div>
         )}
+        {selectedWebIdEntry?.storageOnline === false ? (
+          <p className="text-xs leading-5 text-muted-foreground">{copy.storageOfflineHint}</p>
+        ) : null}
         {!single && automationSelectId ? (
           <select
             id={automationSelectId}
@@ -153,17 +186,23 @@ export function ConsentView(props: ConsentViewProps) {
           </select>
         ) : null}
         <p className="text-[13px] leading-5 text-muted-foreground">{formatCopy(copy.consentConsequence, { app: app.name })}</p>
+        {scopes.length > 0 ? (
+          <div data-pod-sign-in="consent-scopes" className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-[13px]">
+            <p className="font-medium text-foreground">{copy.scopes}</p>
+            <ul className="mt-1 list-disc space-y-0.5 pl-5 text-muted-foreground">
+              {scopes.map((scope) => <li key={scope.id}>{scope.label}</li>)}
+            </ul>
+          </div>
+        ) : null}
       </div>
 
       <Disclosure summary={copy.requestDetails}>
         <div className="flex flex-col gap-2">
           {scopes.length > 0 ? (
-            <div>
-              <p className="font-medium text-foreground">{copy.scopes}</p>
-              <ul className="list-disc pl-5">
-                {scopes.map((scope) => <li key={scope.id}>{scope.label}</li>)}
-              </ul>
-            </div>
+            <p>
+              <span className="font-medium text-foreground">{copy.scopes}</span>{' '}
+              <Hostname className="break-all">{scopes.map((scope) => scope.id).join(' ')}</Hostname>
+            </p>
           ) : null}
           {selectedFullWebId ? (
             <p>

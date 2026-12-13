@@ -1,6 +1,8 @@
+import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { AiConnectionsInvocationKeyIssuer } from '../../../src/api/ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
 import { AesInvocationTokenCodec } from '../../../src/api/ai-gateway/auth/InvocationTokenCodec';
+import { localExecutionProofInput } from '../../../src/api/ai-gateway/auth/LocalExecutionProof';
 import { canManageGatewayKeys } from '../../../src/api/ai-gateway/auth/GatewayPrincipal';
 
 const WEB_ID = 'https://pod.example/alice/profile/card#me';
@@ -132,6 +134,298 @@ describe('AiConnectionsInvocationKeyIssuer', () => {
     expect(issued.apiKey).toMatch(/^xpod_inv_v1\./);
     expect(issued.model).toBeUndefined();
   });
+
+  it('issues a short-lived scoped xpod_inv_v1 token (never sk-) for viaApiKey contexts carrying taskCredential', async () => {
+    const now = new Date('2026-07-24T00:00:00.000Z');
+    const codec = new AesInvocationTokenCodec({ active: { kid: 'active', secret: 'invocation-secret' } });
+    const issuer = new AiConnectionsInvocationKeyIssuer({
+      codec,
+      deployment: 'local',
+      baseUrl: 'http://127.0.0.1:3000/v1',
+      audience: 'http://127.0.0.1:3000',
+      now: () => now,
+      resolveModel: async () => 'openai/gpt-5',
+    });
+
+    const issued = await issuer.issue({
+      auth: {
+        type: 'solid',
+        webId: WEB_ID,
+        viaApiKey: true,
+        clientId: 'task-client-id',
+        clientSecret: 'super-secret-never-leak',
+        taskCredential: { credentialRef: 'taskcred_bg_1', version: 3 },
+      },
+      taskCredential: { credentialRef: 'taskcred_bg_1', version: 3 },
+    });
+
+    expect(issued.apiKey).toMatch(/^xpod_inv_v1\./);
+    expect(issued.apiKey.startsWith('sk-')).toBe(false);
+    expect(issued.apiKey).not.toContain('super-secret-never-leak');
+    expect(issued.apiKey).not.toContain('task-client-id');
+    expect(issued.expiresAt).toBe('2026-07-24T00:10:00.000Z');
+    expect(issued.model).toBe('openai/gpt-5');
+
+    const claims = codec.decode(issued.apiKey);
+    expect(claims).toMatchObject({
+      webId: WEB_ID,
+      scopes: ['models:read', 'inference:write'],
+      taskCredential: { credentialRef: 'taskcred_bg_1', version: 3 },
+    });
+  });
+
+  it('also issues xpod_inv_v1 when taskCredential is carried on top-level context and isolates cache by credentialRef and version', async () => {
+    const now = new Date('2026-07-24T00:00:00.000Z');
+    const codec = new AesInvocationTokenCodec({ active: { kid: 'active', secret: 'invocation-secret' } });
+    const issuer = new AiConnectionsInvocationKeyIssuer({
+      codec,
+      deployment: 'local',
+      baseUrl: 'http://127.0.0.1:3000/v1',
+      audience: 'http://127.0.0.1:3000',
+      now: () => now,
+    });
+
+    const baseAuth = {
+      type: 'solid' as const,
+      webId: WEB_ID,
+      viaApiKey: true,
+      clientId: 'task-client-id',
+      clientSecret: 'task-client-secret',
+    };
+
+    const v1 = await issuer.issue({
+      auth: { ...baseAuth, taskCredential: { credentialRef: 'taskcred_rot', version: 1 } },
+    });
+    const v1Again = await issuer.issue({
+      auth: baseAuth,
+      taskCredential: { credentialRef: 'taskcred_rot', version: 1 },
+    });
+    const v2 = await issuer.issue({
+      auth: { ...baseAuth, taskCredential: { credentialRef: 'taskcred_rot', version: 2 } },
+    });
+    const otherRef = await issuer.issue({
+      auth: { ...baseAuth, taskCredential: { credentialRef: 'taskcred_other', version: 1 } },
+    });
+
+    expect(v1.apiKey).toMatch(/^xpod_inv_v1\./);
+    expect(v1Again.apiKey).toBe(v1.apiKey);
+    expect(v2.apiKey).toMatch(/^xpod_inv_v1\./);
+    expect(v2.apiKey).not.toBe(v1.apiKey);
+    expect(otherRef.apiKey).not.toBe(v1.apiKey);
+    expect(codec.decode(v1.apiKey)?.taskCredential).toEqual({ credentialRef: 'taskcred_rot', version: 1 });
+    expect(codec.decode(v2.apiKey)?.taskCredential).toEqual({ credentialRef: 'taskcred_rot', version: 2 });
+    expect(codec.decode(otherRef.apiKey)?.taskCredential).toEqual({ credentialRef: 'taskcred_other', version: 1 });
+
+    await expect(issuer.issue({
+      auth: { ...baseAuth, taskCredential: { credentialRef: 'taskcred_rot', version: 1 } },
+      taskCredential: { credentialRef: 'taskcred_rot', version: 2 },
+    })).rejects.toThrow(/taskCredential mismatch/);
+
+    await expect(issuer.issueClientConfiguration({
+      auth: { type: 'solid', webId: WEB_ID, taskCredential: { credentialRef: 'taskcred_rot', version: 1 } },
+    })).rejects.toThrow(/interactive Solid WebID/);
+  });
+
+  it('preserves backward-compatible sk- issuance for non-taskCredential interactive viaApiKey callers', async () => {
+    const codec = new AesInvocationTokenCodec({ active: { kid: 'active', secret: 'invocation-secret' } });
+    const issuer = new AiConnectionsInvocationKeyIssuer({
+      codec,
+      deployment: 'local',
+      baseUrl: 'http://127.0.0.1:3000/v1',
+      audience: 'http://127.0.0.1:3000',
+    });
+
+    const issued = await issuer.issue({
+      auth: {
+        type: 'solid',
+        webId: WEB_ID,
+        viaApiKey: true,
+        clientId: 'interactive-client',
+        clientSecret: 'interactive-secret',
+      },
+    });
+
+    expect(issued.apiKey).toBe(`sk-${Buffer.from('interactive-client:interactive-secret', 'utf8').toString('base64')}`);
+  });
+
+  it('issues unified signed actor claims for both Worker and SuperAgent, isolates cache by runId, and keeps Worker scopes narrow', async () => {
+    const now = new Date('2026-07-24T00:00:00.000Z');
+    const codec = new AesInvocationTokenCodec({ active: { kid: 'active', secret: 'invocation-secret' } });
+    const issuer = new AiConnectionsInvocationKeyIssuer({
+      codec,
+      deployment: 'local',
+      baseUrl: 'http://127.0.0.1:3000/v1',
+      audience: 'http://127.0.0.1:3000',
+      now: () => now,
+    });
+
+    const baseCtx = {
+      auth: {
+        type: 'solid' as const,
+        webId: WEB_ID,
+        viaApiKey: true,
+        clientId: 'task-client',
+        clientSecret: 'never-leak',
+        taskCredential: { credentialRef: 'taskcred_sa_1', version: 2 },
+      },
+      taskCredential: { credentialRef: 'taskcred_sa_1', version: 2 },
+    };
+
+    const workerNoActor = await issuer.issue(baseCtx);
+    const workerWithActor = await issuer.issue({
+      ...baseCtx,
+      actor: {
+        agentRole: 'worker',
+        agentId: 'worker-coder',
+        runId: 'run-w-1',
+        threadId: 'thread-w-1',
+        taskId: 'task-w-1',
+      },
+    });
+    const saRun1 = await issuer.issue({
+      ...baseCtx,
+      actor: {
+        agentRole: 'superagent',
+        agentId: 'superagent',
+        runId: 'run-1',
+        threadId: 'thread-1',
+        taskId: 'task-1',
+      },
+    });
+    const saRun2 = await issuer.issue({
+      ...baseCtx,
+      actor: {
+        agentRole: 'superagent',
+        agentId: 'superagent',
+        runId: 'run-2',
+        threadId: 'thread-1',
+        taskId: 'task-1',
+      },
+    });
+
+    expect(workerNoActor.apiKey).toMatch(/^xpod_inv_v1\./);
+    expect(workerWithActor.apiKey).toMatch(/^xpod_inv_v1\./);
+    expect(saRun1.apiKey).toMatch(/^xpod_inv_v1\./);
+    expect(saRun2.apiKey).toMatch(/^xpod_inv_v1\./);
+    expect(workerWithActor.apiKey).not.toBe(workerNoActor.apiKey);
+    expect(saRun1.apiKey).not.toBe(workerWithActor.apiKey);
+    expect(saRun2.apiKey).not.toBe(saRun1.apiKey);
+
+    expect(codec.decode(workerNoActor.apiKey)).toMatchObject({
+      scopes: ['models:read', 'inference:write'],
+    });
+    expect(codec.decode(workerNoActor.apiKey)?.actor).toBeUndefined();
+
+    expect(codec.decode(workerWithActor.apiKey)).toMatchObject({
+      scopes: ['models:read', 'inference:write'],
+      actor: {
+        agentRole: 'worker',
+        agentId: 'worker-coder',
+        runId: 'run-w-1',
+        threadId: 'thread-w-1',
+        taskId: 'task-w-1',
+      },
+    });
+
+    expect(codec.decode(saRun1.apiKey)).toMatchObject({
+      scopes: ['models:read', 'inference:write', 'sparql:read', 'orchestrate:tasks'],
+      actor: {
+        agentRole: 'superagent',
+        agentId: 'superagent',
+        runId: 'run-1',
+        threadId: 'thread-1',
+        taskId: 'task-1',
+      },
+    });
+    expect(codec.decode(saRun2.apiKey)?.actor?.runId).toBe('run-2');
+
+    // Rejects unknown agentRole or smuggled fields (like causalChain / clientSecret)
+    await expect(issuer.issue({
+      ...baseCtx,
+      actor: {
+        agentRole: 'admin',
+        agentId: 'admin-1',
+        runId: 'run-3',
+        threadId: 'thread-1',
+      },
+    })).rejects.toThrow(/actor/);
+
+    await expect(issuer.issue({
+      ...baseCtx,
+      actor: {
+        agentRole: 'superagent',
+        agentId: 'superagent',
+        runId: 'run-3',
+        threadId: 'thread-1',
+        causalChain: { hopCount: 0 },
+      },
+    })).rejects.toThrow(/actor/);
+  });
+
+  it('issueForLocalExecution emits sk- client credentials + localExecutionProof even when taskCredential is present (while issue() stays scoped xpod_inv_v1)', async () => {
+    const now = new Date('2026-07-24T00:00:00.000Z');
+    const codec = new AesInvocationTokenCodec({
+      active: { kid: 'active', secret: 'local-exec-secret' },
+    });
+    const issuer = new AiConnectionsInvocationKeyIssuer({
+      codec,
+      deployment: 'local',
+      baseUrl: 'http://127.0.0.1:3000/v1',
+      audience: 'http://127.0.0.1:3000',
+      now: () => now,
+      resolveModel: async () => 'kimi-k3',
+    });
+
+    // Exact shape returned by createLocalDevicePodContext(): carries BOTH viaApiKey/clientId/clientSecret AND taskCredential.
+    const grant = { credentialRef: 'taskcred_local_device_1', version: 3 };
+    const podUrl = 'https://storage.example/alice/';
+    const sessionId = 'pi-session-42';
+    const localDeviceContext = {
+      userId: WEB_ID,
+      auth: {
+        type: 'solid' as const,
+        webId: WEB_ID,
+        authorizedPodUrl: podUrl,
+        viaApiKey: true,
+        clientId: 'local-device-client',
+        clientSecret: 'local-device-secret',
+      },
+      taskCredential: grant,
+    };
+
+    const localInvocation = await issuer.issueForLocalExecution(localDeviceContext, grant, sessionId);
+    expect(localInvocation.baseUrl).toBe('http://127.0.0.1:3000/v1');
+    expect(localInvocation.model).toBe('kimi-k3');
+    expect(localInvocation.apiKey).toBe(
+      `sk-${Buffer.from('local-device-client:local-device-secret', 'utf8').toString('base64')}`,
+    );
+    expect(localInvocation.apiKey.startsWith('sk-')).toBe(true);
+    expect(localInvocation.localExecutionProof).toMatch(/^xpod_inv_v1\./);
+
+    const proofInput = localExecutionProofInput({
+      type: 'solid',
+      webId: WEB_ID,
+      viaApiKey: true,
+      clientId: 'local-device-client',
+      clientSecret: 'local-device-secret',
+      requestedPodUrl: podUrl,
+      localExecutionProof: localInvocation.localExecutionProof,
+      localExecutionSession: sessionId,
+    }, WEB_ID);
+    expect(proofInput).toBeDefined();
+    expect(issuer.verifiesLocalExecution({
+      ...grant,
+      webId: proofInput!.webId,
+      podUrl: proofInput!.podUrl,
+      sessionId: proofInput!.sessionId,
+      proof: proofInput!.proof,
+    })).toBe(true);
+
+    // Regular issue() on the same context MUST stay scoped xpod_inv_v1.* and never emit sk-.
+    const regularInvocation = await issuer.issue(localDeviceContext);
+    expect(regularInvocation.apiKey).toMatch(/^xpod_inv_v1\./);
+    expect(regularInvocation.apiKey.startsWith('sk-')).toBe(false);
+  });
 });
 
 describe('AesInvocationTokenCodec', () => {
@@ -200,7 +494,100 @@ describe('AesInvocationTokenCodec', () => {
     expect(rotatingCodec.decode(oldToken)?.webId).toBe(WEB_ID);
     expect(oldCodec.decode(newToken)).toBeUndefined();
   });
+
+  it('round-trips taskCredential bindings and stays backward-compatible with legacy tokens', () => {
+    const now = new Date('2026-07-24T00:00:00.000Z');
+    const codec = new AesInvocationTokenCodec({
+      active: { kid: 'active', secret: 'shared-secret' },
+    });
+
+    const legacyToken = codec.encode({
+      deployment: 'cloud',
+      audience: AUDIENCE,
+      issuer: AUDIENCE,
+      webId: WEB_ID,
+      scopes: SCOPES,
+      issuedAt: now,
+      expiresAt: new Date(now.getTime() + 60_000),
+    });
+    const boundToken = codec.encode({
+      deployment: 'cloud',
+      audience: AUDIENCE,
+      issuer: AUDIENCE,
+      webId: WEB_ID,
+      scopes: SCOPES,
+      issuedAt: now,
+      expiresAt: new Date(now.getTime() + 60_000),
+      taskCredential: { credentialRef: 'taskcred_abc_1', version: 4 },
+    });
+    const ownerGrantToken = codec.encode({
+      deployment: 'local',
+      audience: AUDIENCE,
+      issuer: AUDIENCE,
+      webId: WEB_ID,
+      scopes: SCOPES,
+      issuedAt: now,
+      expiresAt: new Date(now.getTime() + 60_000),
+      taskCredential: { ownerGrant: true },
+    });
+
+    expect(codec.decode(legacyToken)?.taskCredential).toBeUndefined();
+    expect(codec.decode(boundToken)?.taskCredential).toEqual({ credentialRef: 'taskcred_abc_1', version: 4 });
+    expect(codec.decode(ownerGrantToken)?.taskCredential).toEqual({ ownerGrant: true });
+    expect(codec.decode(tamperInvocationTokenTag(boundToken))).toBeUndefined();
+
+    for (const invalid of [
+      {},
+      { version: 1 },
+      { credentialRef: '' },
+      { credentialRef: 'taskcred_1', version: 0 },
+      { credentialRef: 'taskcred_1', ownerGrant: true },
+      { credentialRef: 'taskcred_1', clientSecret: 'must-reject' },
+      { ownerGrant: false },
+    ]) {
+      expect(() => codec.encode({
+        deployment: 'local',
+        audience: AUDIENCE,
+        issuer: AUDIENCE,
+        webId: WEB_ID,
+        scopes: SCOPES,
+        issuedAt: now,
+        expiresAt: new Date(now.getTime() + 60_000),
+        taskCredential: invalid as any,
+      })).toThrow(/taskCredential/);
+    }
+
+    // Even a validly encrypted payload with smuggled fields inside taskCredential is rejected on decode.
+    const crafted = encryptRawInvocationPayload('active', 'shared-secret', {
+      v: 1,
+      kid: 'active',
+      deployment: 'local',
+      aud: AUDIENCE,
+      iss: AUDIENCE,
+      webId: WEB_ID,
+      scopes: SCOPES,
+      iat: now.getTime(),
+      exp: now.getTime() + 60_000,
+      jti: 'crafted_jti_1234567890',
+      taskCredential: { credentialRef: 'taskcred_1', clientSecret: 'leaked' },
+    });
+    expect(codec.decode(crafted)).toBeUndefined();
+  });
 });
+
+function encryptRawInvocationPayload(kid: string, secret: string, payload: Record<string, unknown>): string {
+  const key = createHash('sha256')
+    .update('xpod:gateway:internal-invocation:v1\0', 'utf8')
+    .update(secret, 'utf8')
+    .digest()
+    .subarray(0, 32);
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, nonce);
+  cipher.setAAD(Buffer.from(`xpod:gateway:internal-invocation:v1.${kid}`));
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return ['xpod_inv_v1', kid, nonce.toString('base64url'), ciphertext.toString('base64url'), tag.toString('base64url')].join('.');
+}
 
 function tamperInvocationTokenTag(token: string): string {
   const parts = token.split('.');

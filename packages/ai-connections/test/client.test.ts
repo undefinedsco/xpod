@@ -121,11 +121,31 @@ describe('AI Connection management client', () => {
     await expect(client.listGatewayCatalogModels!()).resolves.toEqual([])
   })
 
+  it('preserves separately routed owners without rewriting raw model ids', async () => {
+    const client = createAiConnectionsClient({
+      webId: WEB_ID,
+      podBaseUrl: POD_BASE,
+      authenticatedFetch: vi.fn(async () => jsonResponse({ data: [
+        { id: 'team/shared', owned_by: 'openai', xpod_route_id: 'openai/team/shared' },
+        { id: 'team/shared', owned_by: 'deepseek', xpod_route_id: 'deepseek/team/shared' },
+        { id: 'plain', owned_by: 'openai' },
+      ] })),
+    })
+    const models = [
+      { id: 'team/shared', provider: 'openai', routeId: 'openai/team/shared' },
+      { id: 'team/shared', provider: 'deepseek', routeId: 'deepseek/team/shared' },
+      { id: 'plain', provider: 'openai' },
+    ]
+    await expect(client.listGatewayModels!()).resolves.toEqual(models)
+    await expect(client.listGatewayCatalogModels!()).resolves.toEqual(models)
+  })
+
   it.each([{}, { data: null }, { data: 'invalid' }])('rejects a malformed HTTP 200 Gateway catalog', async payload => {
     const client = createAiConnectionsClient({ webId: WEB_ID, podBaseUrl: POD_BASE,
       authenticatedFetch: vi.fn(async () => jsonResponse(payload)),
     })
     await expect(client.listGatewayCatalogModels!()).rejects.toThrow('invalid Gateway model catalog response')
+    await expect(client.listGatewayModels!()).rejects.toThrow('invalid Gateway model catalog response')
   })
 
   it.each([401, 403, 502])('preserves HTTP %s from the Gateway catalog read', async status => {

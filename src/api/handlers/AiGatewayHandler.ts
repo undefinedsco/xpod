@@ -5,14 +5,24 @@ import type { AuthenticatedRequest } from '../middleware/AuthMiddleware';
 import { readBoundedJsonBody } from '../http/readBoundedJsonBody';
 import { GatewayProtocolError, normalizeGatewayError } from '../ai-gateway/errors';
 import type { AiGatewayService } from '../ai-gateway/AiGatewayService';
+import { LOCAL_EXECUTION_PROOF_HEADER } from '../ai-gateway/auth/LocalExecutionProof';
 import { readGatewayInvocationMetadata } from '../ai-gateway/InvocationMetadata';
+import { retryAfterHeaderValue } from '../../util/retry-after';
 import {
   hashTaskModelDiagnosticSession,
   selectTaskModelDiagnosticReceipt,
   TASK_GATEWAY_DIAGNOSTIC_CODES,
   type TaskGatewayDiagnosticReceipt,
 } from '../../util/task-model-diagnostics';
-import type { GatewayEvent, GatewayProtocol, GatewayProtocolFrontend, GatewayUsage } from '../ai-gateway/types';
+import type {
+  GatewayEvent,
+  GatewayEventSerializer,
+  GatewayProtocol,
+  GatewayProtocolFrontend,
+  GatewayStreamContext,
+  GatewayUsage,
+} from '../ai-gateway/types';
+import { gatewaySseEventName } from '../ai-gateway/types';
 
 export interface AiGatewayHandlerOptions {
   service: AiGatewayService;
@@ -101,11 +111,17 @@ export class AiGatewayHandler {
     response.once('close', abort);
 
     try {
-      const invocationMetadata = readGatewayInvocationMetadata(request.headers, request.rawHeaders);
+      const metadata = readGatewayInvocationMetadata(request.headers, request.rawHeaders);
+      const proof = request.headers[LOCAL_EXECUTION_PROOF_HEADER];
+      const provesExecution = request.auth?.type === 'solid' && typeof proof === 'string' && metadata.sessionId;
+      const auth = provesExecution
+        ? { ...request.auth!, localExecutionProof: proof, localExecutionSession: metadata.sessionId }
+        : request.auth;
+      const invocationMetadata = provesExecution ? { userAgent: metadata.userAgent } : metadata;
       const stream = isStreamRequest(bodyResult.value);
       if (!stream) {
         const result = await this.service.complete({
-          auth: request.auth!,
+          auth: auth!,
           protocol,
           body: bodyResult.value,
           signal: controller.signal,
@@ -125,13 +141,19 @@ export class AiGatewayHandler {
       }
 
       const execution = await this.service.execute({
-        auth: request.auth!,
+        auth: auth!,
         protocol,
         body: bodyResult.value,
         signal: controller.signal,
         invocationMetadata,
       });
-      const outcome = await this.sendEventStream(response, execution.frontend, execution.events);
+      // The stream envelope reports the publicly resolved model, never the
+      // caller-supplied alias used for routing. `request.model` is the resolved
+      // value too, and covers lightweight handler fixtures without a full route.
+      const outcome = await this.sendEventStream(response, execution.frontend, execution.events, {
+        model: execution.route?.model ?? execution.request?.model,
+        includeUsage: execution.request?.includeUsage === true,
+      });
       this.logInference({ protocol, model, stream: true, startedAt, ...outcome });
       if (outcome.failure) {
         this.logTaskGatewayFailure(correlationHash, response, protocol, startedAt, true, outcome.failure);
@@ -203,6 +225,7 @@ export class AiGatewayHandler {
     response: ServerResponse,
     frontend: GatewayProtocolFrontend,
     events: AsyncIterable<GatewayEvent>,
+    context?: GatewayStreamContext,
   ): Promise<InferenceStreamOutcome> {
     const iterator = events[Symbol.asyncIterator]();
     const outcome: InferenceStreamOutcome = { events: 0, outcome: 'completed' };
@@ -240,7 +263,7 @@ export class AiGatewayHandler {
     response.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     response.setHeader('Cache-Control', 'no-cache, no-transform');
     response.setHeader('Connection', 'keep-alive');
-    const serializer = frontend.createEventSerializer();
+    const serializer = frontend.createEventSerializer(context);
     try {
       trackGatewayEvent(outcome, first.value);
       await writeSerializedEvents(response, serializer.serializeEvent(first.value));
@@ -252,13 +275,15 @@ export class AiGatewayHandler {
         trackGatewayEvent(outcome, next.value);
         await writeSerializedEvents(response, serializer.serializeEvent(next.value));
       }
-      await writeWithBackpressure(response, 'data: [DONE]\n\n');
+      if (serializer.doneMarker !== false) {
+        await writeWithBackpressure(response, 'data: [DONE]\n\n');
+      }
     } catch (error) {
       outcome.outcome = disconnected ? 'disconnected' : 'failed';
       outcome.failure = taskGatewayFailure(error);
       await returnIterator();
       if (!disconnected) {
-        await this.writeTerminalStreamError(response, error);
+        await this.writeTerminalStreamError(response, error, serializer);
       }
     } finally {
       response.off('close', onClose);
@@ -315,10 +340,29 @@ export class AiGatewayHandler {
     this.logger.info(`AI Gateway inference ${fields.join(' ')}`);
   }
 
-  private async writeTerminalStreamError(response: ServerResponse, error: unknown): Promise<void> {
+  private async writeTerminalStreamError(
+    response: ServerResponse,
+    error: unknown,
+    serializer?: GatewayEventSerializer,
+  ): Promise<void> {
     const payload = normalizeGatewayError(error);
-    await writeWithBackpressure(response, `data: ${JSON.stringify({ error: payload.error })}\n\n`);
-    await writeWithBackpressure(response, 'data: [DONE]\n\n');
+    if (serializer?.serializeError) {
+      // A protocol with a native terminal error record (Messages `error`) uses
+      // only protocol-owned fields; no provider body is copied into the frame.
+      const serialized = serializer.serializeError({
+        code: payload.error.code,
+        message: payload.error.message,
+        status: payload.error.status,
+        ...(payload.error.details ? { details: payload.error.details } : {}),
+      });
+      await writeSerializedEvents(response, serialized);
+      if (serializer.doneMarker !== false) {
+        await writeWithBackpressure(response, 'data: [DONE]\n\n');
+      }
+    } else {
+      await writeWithBackpressure(response, `data: ${JSON.stringify({ error: payload.error })}\n\n`);
+      await writeWithBackpressure(response, 'data: [DONE]\n\n');
+    }
     if (!response.writableEnded) {
       response.end();
     }
@@ -327,6 +371,15 @@ export class AiGatewayHandler {
   private sendGatewayError(response: ServerResponse, error: unknown): void {
     const payload = normalizeGatewayError(error);
     this.logger.warn(`AI Gateway request failed: ${payload.error.code}: ${payload.error.message}`);
+    // Headers are only writable before the response starts: an already-open SSE stream keeps
+    // its existing terminal-error classification and never gains a late Retry-After. A malformed
+    // structured hint is dropped rather than coerced into header bytes.
+    if (!response.headersSent) {
+      const retryAfter = retryAfterHeaderValue(payload.error.details?.retryAfter);
+      if (retryAfter !== undefined) {
+        response.setHeader('Retry-After', retryAfter);
+      }
+    }
     sendJson(response, payload.error.status, {
       error: {
         code: payload.error.code,
@@ -357,7 +410,11 @@ async function writeSerializedEvents(
   serialized: Record<string, unknown> | Record<string, unknown>[],
 ): Promise<void> {
   for (const event of Array.isArray(serialized) ? serialized : [serialized]) {
-    await writeWithBackpressure(response, `data: ${JSON.stringify(event)}\n\n`);
+    // Only a protocol serializer can attach a bounded event name. Classic
+    // Chat/Responses payloads carry none and keep their data-only framing.
+    const eventName = gatewaySseEventName(event);
+    const prefix = eventName ? `event: ${eventName}\n` : '';
+    await writeWithBackpressure(response, `${prefix}data: ${JSON.stringify(event)}\n\n`);
   }
 }
 

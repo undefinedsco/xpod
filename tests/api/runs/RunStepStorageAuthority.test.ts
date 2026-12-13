@@ -8,10 +8,8 @@ import { PodChatKitStore } from '../../../src/api/chatkit/pod-store';
 import type { StoreContext } from '../../../src/api/chatkit/store';
 import { TaskMaterializer } from '../../../src/api/tasks/TaskMaterializer';
 import { RunStateCenter } from '../../../src/api/runs/RunStateCenter';
-import { ManagedRunWorker } from '../../../src/api/runs/ManagedRunWorker';
 import { RunStep } from '../../../src/api/runs/schema';
 import type { RunRecordData } from '../../../src/api/runs/store';
-import type { RunExecutionBackend } from '../../../src/api/runs/RunExecutionBackend';
 
 const WEB_ID = 'https://id.example/alice/profile/card#me';
 const STORAGE = 'https://storage.example/alice/';
@@ -63,7 +61,6 @@ type StepProducer = { appendRunStep(run: RunRecordData, type: string, context: S
 const producers = {
   TaskMaterializer: (store: PodChatKitStore) => new TaskMaterializer({ store, executeRuns: false }),
   RunStateCenter: (store: PodChatKitStore) => new RunStateCenter({ store }),
-  ManagedRunWorker: (store: PodChatKitStore) => new ManagedRunWorker({ store, runtimeDriver: {} as RunExecutionBackend }),
 };
 
 describe('RunStep storage binding across an independent Cloud WebID', () => {

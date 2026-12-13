@@ -60,6 +60,96 @@ function openAiProduct(selectedModels: AiGatewayModel[]): AiProviderSummary {
 }
 
 describe('AI Connection model selection', () => {
+  it('keeps each member’s saved selection when a grouped write partially fails', async () => {
+    const alpha = { id: 'alpha', resourceId: 'openai.ttl#alpha', provider: 'openai', credentialId: 'first',
+      availability: 'unavailable' } satisfies AiGatewayModel
+    const shared = { id: 'shared', provider: 'openai', offeringId: 'api-platform', metadata: {
+      sources: ['first', 'second'].map(credential => ({ credential, status: 'available' as const, source: 'fixture' })),
+    } } satisfies AiGatewayModel
+    const current = client([alpha, { id: 'shared', provider: 'openai', resourceId: 'openai.ttl#shared' }, shared])
+    const save = vi.fn(async (_provider, _models, memberId) => {
+      if (memberId === 'second') throw new Error('fixture write failed')
+    })
+    current.saveModelSelection = save
+    const product: AiProviderSummary = {
+      ...openAiProduct([alpha]),
+      selectedModelConnectionIds: ['first', 'second'],
+      credentials: ['first', 'second'].map(id => ({
+        id, offeringId: 'api-platform', authMode: 'apiKey', enabled: true,
+        priority: 10, health: 'healthy', version: 1,
+      })),
+    }
+    render(<AiConnectionsPanel client={current} selectedProvider="openai" providerProducts={{ openai: product }} />)
+    fireEvent.click(await screen.findByRole('button', { name: '启用 shared' }))
+    await screen.findByText('部分连接的模型选择保存失败。')
+    expect(save).toHaveBeenCalledWith('openai', [
+      { id: 'alpha', resourceId: 'openai.ttl#alpha' },
+      { id: 'shared', offeringId: 'api-platform', resourceId: 'openai.ttl#shared' },
+    ], 'first')
+    expect(save).toHaveBeenCalledWith('openai', [
+      { id: 'shared', offeringId: 'api-platform', resourceId: 'openai.ttl#shared' },
+    ], 'second')
+
+    save.mockClear()
+    fireEvent.click(await screen.findByRole('button', { name: '停用 shared' }))
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    expect(save).toHaveBeenCalledWith('openai', [{ id: 'alpha', resourceId: 'openai.ttl#alpha' }], 'first')
+  })
+
+  it('refreshes runtime source evidence before saving an ordinary member’s exact model reference', async () => {
+    // A fresh page has the Pod's durable catalog rows, so a selected model
+    // carries its exact resource reference but no in-memory evidence of which
+    // connection reported it. Enabling it must refresh that evidence instead of
+    // treating the row as unclaimed or falling back to a provider-wide write.
+    const resourceId = 'https://pod.example/alice/settings/providers/openai.ttl#gpt-5'
+    const memberId = 'openai-key-primary'
+    const current = client([
+      { id: 'gpt-5', provider: 'openai', displayName: 'GPT-5', resourceId },
+    ])
+    current.discoverModels = vi.fn(async () => ({
+      provider: 'openai',
+      credential: memberId,
+      models: [{
+        id: 'gpt-5',
+        metadata: { sources: [{ credential: memberId, status: 'available' as const, source: 'fixture' }] },
+      }],
+      observedAt: '2026-11-28T00:00:00.000Z',
+      source: 'fixture',
+    }))
+
+    render(<AiConnectionsPanel
+      client={current}
+      selectedProvider="openai"
+      providerProducts={{ openai: {
+        ...openAiProduct([]),
+        selectedModelConnectionIds: [],
+        credentials: [{
+          id: memberId,
+          offeringId: 'api-platform',
+          authMode: 'apiKey',
+          enabled: true,
+          priority: 10,
+          health: 'healthy',
+          version: 1,
+        }],
+      } }}
+    />)
+
+    fireEvent.click(await screen.findByRole('button', { name: '启用 GPT-5' }))
+    await waitFor(() => expect(current.saveModelSelection).toHaveBeenCalledWith(
+      'openai',
+      [{ id: 'gpt-5', resourceId }],
+      memberId,
+    ))
+    expect(current.discoverModels).toHaveBeenCalledTimes(1)
+    expect(current.discoverModels).toHaveBeenCalledWith('openai')
+    // The refresh resolves the member for this exact row; it never becomes a
+    // provider-wide selection write.
+    expect(vi.mocked(current.saveModelSelection!).mock.calls).toEqual([
+      ['openai', [{ id: 'gpt-5', resourceId }], memberId],
+    ])
+  })
+
   it('filters by canonical model class without clearing selected models', async () => {
     const models: AiGatewayModel[] = [
       { id: 'chat-test', provider: 'openai', modelType: 'chat' },
@@ -75,6 +165,32 @@ describe('AI Connection model selection', () => {
     expect(screen.queryByText('chat-test')).toBeNull()
     expect(current.saveModelSelection).not.toHaveBeenCalled()
     expect(screen.queryByRole('tab', { name: '语音合成' })).toBeNull()
+  })
+
+  it('shows shared capabilities without borrowing a provider-wide claim for either connection', async () => {
+    const current = client([
+      { id: 'shared', provider: 'openai', credentialId: 'first', modelType: 'chat', capabilities: ['image', 'tool_call'] },
+      { id: 'shared', provider: 'openai', credentialId: 'second', modelType: 'chat', capabilities: ['tool_call'] },
+    ])
+    current.listGatewayModels = vi.fn(async () => [{ id: 'shared', provider: 'openai', capabilities: ['image'] }])
+    render(<AiConnectionsPanel client={current} selectedProvider="openai" providerProducts={{ openai: openAiProduct([]) }} />)
+    expect(await screen.findByRole('button', { name: '函数调用' })).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: '启用 shared' })).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: '视觉识别' })).toBeNull()
+  })
+
+  it('keeps independently discovered types separate when two connections report the same id', async () => {
+    const current = client([
+      { id: 'shared', displayName: 'Conversation', provider: 'openai', credentialId: 'first', modelType: 'chat' },
+      { id: 'shared', displayName: 'Embedding', provider: 'openai', credentialId: 'second', modelType: 'embedding' },
+    ])
+    render(<AiConnectionsPanel client={current} selectedProvider="openai" providerProducts={{ openai: openAiProduct([]) }} />)
+    const embedding = await screen.findByRole('tab', { name: '向量' })
+    expect(screen.getByText('Conversation')).toBeTruthy()
+    expect(screen.queryByText('Embedding')).toBeNull()
+    fireEvent.click(embedding)
+    expect(screen.getByText('Embedding')).toBeTruthy()
+    expect(screen.queryByText('Conversation')).toBeNull()
   })
 
   it('reloads the Gateway projection after a model selection is persisted', async () => {
@@ -97,6 +213,50 @@ describe('AI Connection model selection', () => {
 
     expect(await screen.findByPlaceholderText('搜索模型')).toBeTruthy()
     expect(screen.getByText('暂无可用模型')).toBeTruthy()
+  })
+
+  it('keeps the last personal catalog visible after a failed read and protects selection', async () => {
+    const entries: AiGatewayModel[] = [{ id: 'old-model', provider: 'openai' }]
+    const current = client(entries)
+    vi.mocked(current.listModels).mockResolvedValueOnce(entries).mockRejectedValueOnce(new Error('fixture Pod offline'))
+    const view = render(<AiConnectionsPanel client={current} selectedProvider="openai" liveRevision={0} />)
+    expect(await screen.findByRole('button', { name: '启用 old-model' })).toBeTruthy()
+
+    view.rerender(<AiConnectionsPanel client={current} selectedProvider="openai" liveRevision={1} />)
+    expect(await screen.findByText(/个人模型目录读取失败/)).toBeTruthy()
+    expect(screen.queryByText('暂无可用模型')).toBeNull()
+    const old = screen.getByRole<HTMLButtonElement>('button', { name: '启用 old-model' })
+    expect(old.disabled).toBe(true)
+    fireEvent.click(old)
+    expect(current.saveModelSelection).not.toHaveBeenCalled()
+  })
+
+  it('drops pending and previously loaded models when the connection client changes', async () => {
+    const previous: AiGatewayModel[] = [{ id: 'previous-owner', provider: 'openai' }]
+    const next: AiGatewayModel[] = [{ id: 'next-owner', provider: 'openai' }]
+    const current = client(previous)
+    const switched = client(next)
+    const props = { selectedProvider: 'openai' as const, providerProducts: { openai: openAiProduct([]) } }
+    current.discoverModels = vi.fn(async () => ({
+      provider: 'openai', credential: 'previous-connection', models: [{ id: 'previous-owner' }],
+      source: 'fixture', observedAt: '2026-11-28T00:00:00Z',
+    }))
+    current.listProviders = vi.fn(async () => [openAiProduct([{ id: 'previous-selection', provider: 'openai' }])])
+    let release!: (models: AiGatewayModel[]) => void
+    const pending = new Promise<AiGatewayModel[]>((resolve) => { release = resolve })
+    vi.mocked(current.listModels).mockResolvedValueOnce(previous).mockResolvedValueOnce(previous).mockReturnValueOnce(pending)
+    const view = render(<AiConnectionsPanel {...props} client={current} liveRevision={0} />)
+    await screen.findByRole('button', { name: '启用 previous-owner' })
+    fireEvent.click(screen.getByRole('button', { name: '刷新模型' }))
+    await screen.findByRole('button', { name: '停用 previous-selection' })
+    view.rerender(<AiConnectionsPanel {...props} client={current} liveRevision={1} />)
+    await waitFor(() => expect(current.listModels).toHaveBeenCalledTimes(3))
+    view.rerender(<AiConnectionsPanel {...props} client={switched} liveRevision={1} />)
+    expect(screen.queryByRole('button', { name: '启用 previous-owner' })).toBeNull()
+    expect(screen.queryByText('previous-selection')).toBeNull()
+    await screen.findByRole('button', { name: '启用 next-owner' })
+    await act(async () => { release(previous); await pending })
+    expect(screen.queryByRole('button', { name: '启用 previous-owner' })).toBeNull()
   })
 
   it('shows a model sync failure in the empty catalog instead of a silent placeholder', async () => {

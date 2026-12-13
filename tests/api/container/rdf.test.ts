@@ -7,8 +7,9 @@ import {
   createApiRunContextRetriever,
 } from '../../../src/api/container/rdf';
 import { RdfRunContextRetriever } from '../../../src/api/runs/RdfRunContextRetriever';
+import { AgentRuntimeRegistry } from '../../../src/api/runs/AgentRuntimeRegistry';
+import { PiAgentRuntimeDriver } from '../../../src/api/runs/PiAgentRuntimeDriver';
 import { RdfSearchIndexingService } from '../../../src/api/service/RdfSearchIndexingService';
-import { RdfSearchReconciliationWorker } from '../../../src/api/service/RdfSearchReconciliationWorker';
 import { RdfSearchReconciliationRepository } from '../../../src/search/RdfSearchReconciliationRepository';
 import type { RunContextRetrievalInput } from '../../../src/api/runs/RunExecutionBackend';
 import {
@@ -49,7 +50,7 @@ function withoutLocalQleverRuntimeOverride<T>(run: () => T): T {
 }
 
 describe('API RDF container services', () => {
-  it('wires one PG-backed Run context retriever into Chat, Task, and durable Run workers', async() => {
+  it('wires one PG-backed Run context retriever into inline Chat and Task execution', async() => {
     const container = createApiContainer(baseConfig({
       sparqlEndpoint: 'postgres://user:pass@localhost:5432/xpod',
       solidBaseUrl: 'https://pod.example/',
@@ -60,29 +61,33 @@ describe('API RDF container services', () => {
       const retriever = container.resolve('runContextRetriever');
       const indexingService = container.resolve('rdfSearchIndexingService');
       const reconciliationRepository = container.resolve('rdfSearchReconciliationRepository');
-      const reconciliationWorker = container.resolve('rdfSearchReconciliationWorker') as any;
-      const rdfEngine = container.resolve('rdfEngine');
       expect(retriever).toBeInstanceOf(RdfRunContextRetriever);
       expect(indexingService).toBeInstanceOf(RdfSearchIndexingService);
       expect(reconciliationRepository).toBeInstanceOf(RdfSearchReconciliationRepository);
-      expect(reconciliationWorker).toBeInstanceOf(RdfSearchReconciliationWorker);
-      expect(reconciliationWorker.repository).toBe(reconciliationRepository);
-      expect(reconciliationWorker.indexingService).toBe(indexingService);
-      expect(reconciliationWorker).not.toHaveProperty('podConfigResolver');
-      expect(reconciliationWorker.rdfEngine).toBe(rdfEngine);
       expect(() => container.resolve('rdfSearchPodEmbeddingConfigResolver' as any)).toThrow();
 
       const backend = container.resolve('runExecutionBackend') as any;
       const chatKitService = container.resolve('chatKitService') as any;
       const taskService = container.resolve('taskService') as any;
 
-      expect(backend.managedRunWorker.contextRetriever).toBe(retriever);
+      expect(backend.managedRunWorker).toBeUndefined();
+      expect(backend.agentRunFunction).toBeUndefined();
       expect(chatKitService.runStateCenter.contextRetriever).toBe(retriever);
       expect(taskService.materializer.contextRetriever).toBe(retriever);
-      expect(backend.runtimeDriver.options.podWorkspaceMapping).toEqual({ baseUrl: 'https://pod.example/', rootFilePath: '/runtime/pods' });
-      expect(backend.runtimeDriver.options.podAccess).toBe(container.resolve('ownerPodAccess'));
-      expect(backend.runtimeDriver.options.rdfSearchIndexingService).toBe(indexingService);
-      expect(backend.runtimeDriver.options.rdfSearchReconciliationRepository).toBe(reconciliationRepository);
+      // The backend's runtime driver is the registry; the Pi driver is the built-in
+      // executor it delegates to. Its captured options are the product wiring, so the
+      // workspace and Pod identity must survive the extra registry layer.
+      const registry = backend.runtimeDriver as AgentRuntimeRegistry;
+      expect(registry).toBeInstanceOf(AgentRuntimeRegistry);
+      const piDriver = (registry as unknown as { pi: PiAgentRuntimeDriver }).pi;
+      expect(piDriver).toBeInstanceOf(PiAgentRuntimeDriver);
+      const driverOptions = (piDriver as unknown as { options: Record<string, unknown> }).options;
+      expect(driverOptions.podWorkspaceMapping).toEqual({ baseUrl: 'https://pod.example/', rootFilePath: '/runtime/pods' });
+      expect(driverOptions.podAccess).toBe(container.resolve('ownerPodAccess'));
+      // The CSS commit enqueues derived indexing. The PI run must not
+      // perform provider calls through the old inline SolidFS hook.
+      expect(driverOptions.rdfSearchIndexingService).toBeUndefined();
+      expect(driverOptions.rdfSearchReconciliationRepository).toBeUndefined();
     } finally {
       await container.resolve('rdfEngine')?.close?.();
     }
@@ -119,7 +124,7 @@ describe('API RDF container services', () => {
     })));
 
     expect(engine).toBeInstanceOf(SolidRdfEngine);
-    expect(engine?.sparqlQuery).toBeInstanceOf(Function);
+    expect(engine?.sparqlQuery).toBeUndefined();
     expect((engine as SolidRdfEngine).index).toBeDefined();
     expect((engine as SolidRdfEngine).textIndex).toBeDefined();
     expect((engine as SolidRdfEngine).vectorIndex).toBeDefined();
@@ -171,17 +176,41 @@ describe('API RDF container services', () => {
     }
   });
 
-  it('creates the RDF vector indexing service at the same product boundary as Run retrieval', () => {
-    const indexVectorSource = vi.fn();
+  it('preserves the embedding service receiver when the RDF index writes vectors', async () => {
+    const indexVectorSource = vi.fn(async () => {});
+    const embeddingService = {
+      vector: [0.1, 0.2, 0.3],
+      async embedBatch() {
+        return [this.vector];
+      },
+    };
     const service = createApiRdfSearchIndexingService(
       { indexVectorSource } as unknown as RdfEngineLike,
-      {
-        chatKitStore: { getAiConfig: vi.fn() },
-        embeddingService: { embedBatch: vi.fn() },
-      },
+      { embeddingService },
     );
 
     expect(service).toBeInstanceOf(RdfSearchIndexingService);
+    const source = {
+      source: 'https://pod.example/alice/notes.md',
+      workspace: 'https://pod.example/alice/',
+      contentType: 'text/markdown',
+    };
+    await expect(service?.indexVectorSource({
+      source,
+      text: 'Runtime approvals should be searchable.',
+      embeddingConfig: {
+        providerId: 'openai',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'fixture-index-key',
+        credentialId: 'fixture-index-connection',
+        embeddingModel: 'text-embedding-3-small',
+      },
+    })).resolves.toMatchObject({ status: 'indexed' });
+    expect(indexVectorSource).toHaveBeenCalledTimes(1);
+    expect(indexVectorSource).toHaveBeenCalledWith(
+      expect.objectContaining(source),
+      [expect.objectContaining({ embedding: embeddingService.vector })],
+    );
   });
 
   it('adds vector retrieval to product Run context only with caller-owned client credentials', async () => {
@@ -199,18 +228,29 @@ describe('API RDF container services', () => {
         textScore: literal('0.8'),
       },
     ]));
-    const embed = vi.fn(async () => [0.1, 0.2, 0.3]);
+    const embed = vi.fn(async function (this: { vector: number[] }) {
+      return this.vector;
+    });
+    const embeddingService = { vector: [0.1, 0.2, 0.3], embed };
+    const credentialIri = 'https://pod.example/alice/settings/credentials.ttl#cred-1';
+    const foregroundSignal = new AbortController().signal;
+    const reserveEmbedding = vi.fn();
+    const runInteractiveEmbedding = async <T>(scope: unknown, run: (signal: AbortSignal) => Promise<T>) => {
+      reserveEmbedding(scope);
+      return run(foregroundSignal);
+    };
     const getAiConfig = vi.fn(async () => ({
       providerId: 'openai',
       baseUrl: 'https://api.openai.com/v1',
       apiKey: 'sk-test',
       credentialId: 'cred-1',
+      credentialIri,
       embeddingModel: 'text-embedding-3-small',
       embeddingModelVersion: '2026-08-13T08:00:00.000Z',
     }));
     const retriever = createApiRunContextRetriever(
       { query: queryMock } as unknown as RdfEngineLike,
-      { chatKitStore: { getAiConfig }, embeddingService: { embed } },
+      { chatKitStore: { getAiConfig }, embeddingService, gateway: { runInteractiveEmbedding } },
     );
 
     const result = await retriever?.retrieve(runContextInput());
@@ -218,6 +258,7 @@ describe('API RDF container services', () => {
 
     expect(getAiConfig).not.toHaveBeenCalled();
     expect(embed).not.toHaveBeenCalled();
+    expect(reserveEmbedding).not.toHaveBeenCalled();
     expect(query.textSearch).toHaveLength(1);
     expect(query.vectorSearch).toBeUndefined();
     expect(result?.items[0]).toMatchObject({
@@ -237,12 +278,17 @@ describe('API RDF container services', () => {
       userId: clientCredentialsAuth().webId,
       auth: clientCredentialsAuth(),
     }));
+    expect(reserveEmbedding).toHaveBeenCalledWith({
+      webId: clientCredentialsAuth().webId,
+      provider: 'openai',
+      credentialIri,
+    });
     expect(embed).toHaveBeenCalledWith('runtime approvals', {
       provider: 'openai',
       apiKey: 'sk-test',
       baseUrl: 'https://api.openai.com/v1',
       proxyUrl: undefined,
-    }, 'text-embedding-3-small');
+    }, 'text-embedding-3-small', foregroundSignal);
     expect(vectorQuery.vectorSearch).toEqual([expect.objectContaining({
       embedding: [0.1, 0.2, 0.3],
       vectorProvider: 'openai',

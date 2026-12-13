@@ -43,7 +43,10 @@ export function resolveHelperPath(repoRoot: string, env: NodeJS.ProcessEnv = pro
   const installedModule = existsSync(manifest) && JSON.parse(readFileSync(manifest, 'utf8')).xpodModule?.id === 'afs';
   // Historical preview and explicit source fixtures keep their override. A
   // real installed module always uses its integrity-checked own payload.
-  return firstExisting([path.join(repoRoot, 'helper', 'agentfs-pod'), ...(installedModule ? [] : [env.XPOD_AGENTFS_HELPER])]);
+  // The released package carries one helper per platform (platforms/<platform>-<arch>/);
+  // a single-platform build keeps it at helper/.
+  return firstExisting([path.join(repoRoot, 'platforms', `${process.platform}-${process.arch}`, 'helper', 'agentfs-pod'),
+    path.join(repoRoot, 'helper', 'agentfs-pod'), ...(installedModule ? [] : [env.XPOD_AGENTFS_HELPER])]);
 }
 
 /** Diagnostic-only prerequisite shell; deliberately a different binary name. */

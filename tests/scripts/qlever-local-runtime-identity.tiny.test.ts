@@ -74,16 +74,12 @@ function profileIdentity(name: string): string {
 }
 
 describe('QLever local runtime identity contract', () => {
-  it('derives the canonical normal SDK identity and resolves it with candidate defaults', () => {
+  it('derives the canonical normal SDK identity and resolves it with the standalone workflow defaults', () => {
     const workflow = localRuntimeWorkflow();
     const candidate = parseDocument(readFileSync(candidateWorkflowPath, 'utf8')).toJSON();
-    const localJob = candidate.jobs.publish_qlever_local_runtime;
-    expect(localJob.uses).toBe('./.github/workflows/publish-qlever-local-runtime.yml');
-    // This is the actual caller: profile/target are callee defaults, not inputs.
-    expect(localJob.with).toEqual({
-      prior_sdk_image: '${{ needs.publish_qlever_runtime_sdk.outputs.image }}',
-    });
-    const callInputs = workflow.on.workflow_call.inputs;
+    expect(candidate.jobs.publish_qlever_local_runtime).toBeUndefined();
+    const callInputs = workflow.on.workflow_dispatch.inputs;
+    expect(callInputs).toEqual(workflow.on.workflow_call.inputs);
     expect(callInputs.sdk_profile.default).toBe('service-trixie');
     expect(callInputs.target.default).toBe('linux-x64');
 
@@ -153,7 +149,7 @@ describe('QLever local runtime identity contract', () => {
         JSON.parse(readFileSync(expectedPath, 'utf8')).inputHash,
       );
 
-      // Execute the actual resolver shell with those exact caller defaults.
+      // Execute the actual resolver shell with those exact workflow defaults.
       const resolveStep = stepById(workflow, 'resolve');
       const resolveExpressions = {
         ...expressions,

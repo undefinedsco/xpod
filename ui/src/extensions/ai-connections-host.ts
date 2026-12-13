@@ -1,15 +1,25 @@
-import { createAiConnectionsExtension, type AiConnectionsController } from '@undefineds.co/ai-connections';
+import {
+  createAiConnectionsController,
+  createAiConnectionsExtension,
+  type AiConnectionsController,
+} from '@undefineds.co/ai-connections';
+import type { AiConnectionsClient } from '@undefineds.co/ai-connections/client';
 import {
   mountApplet,
   createSolidPermissionCapability,
   type AppletModule,
   type MountedTwoPaneApplet,
+  type TwoPaneAppletModule,
   type WebExtensionHost,
 } from '@undefineds.co/extension-sdk/web';
-import { useContext, useMemo } from 'react';
+import { useContext, useLayoutEffect, useMemo, useRef } from 'react';
 import type { SolidDatabase } from '@undefineds.co/drizzle-solid';
 import type { SolidSessionSnapshot } from '@undefineds.co/solid-sdk';
 import { createXpodAiClientConfigurationBridge } from '../api/ai-connections';
+import {
+  lookupHostedPlatformBinding,
+  withHostedPlatformBuiltinDirectory,
+} from '../solid/hosted-platform-models';
 import { createXpodLoginController } from '../auth/XpodLoginController';
 import { createAccountClientCredentialsCapability } from '../auth/account-client-credentials';
 import { AuthContext, type AuthContextType } from '../context/AuthContextValue';
@@ -17,6 +27,7 @@ import type { XpodSolidRuntimeValue } from '../solid/XpodSolidRuntime';
 import { createXpodAiConnectionsPodStore } from './XpodAiConnectionsPodStore';
 import { createLazyPodCollectionsCapability } from './pod-collections-lazy-host';
 import { createSolidNotificationsCapability } from './solid-notifications';
+import { createXpodAiNativeExecutionCapability } from './ai-native-execution-host';
 
 const aiConnectionExtension = createAiConnectionsExtension({ renderToaster: false });
 const aiConnectionAppletId = aiConnectionExtension.manifest.contributes.applets[0]?.appId;
@@ -30,9 +41,54 @@ if (!discoveredAiConnectionsApplet) {
 
 const aiConnectionApplet = discoveredAiConnectionsApplet;
 
+/**
+ * The product controller, with the deployment's declared directory added.
+ *
+ * The applet builds its own client from the host, so the hosted source is
+ * attached to the controller it returns. This is deliberately the *only* change:
+ * `listProviders`, `listModels`, the Gateway routing projection, the Pod store
+ * and every credential/management call keep the local answer, which is what
+ * keeps personal models, per-connection editing and Cloud/unpaired behaviour
+ * exactly as they were.
+ *
+ * The property is redefined on the controller itself rather than on a copy,
+ * because the controller publishes live state through getters; a spread would
+ * freeze them at mount time. With no authenticated client there is nothing to
+ * decorate, so the anonymous controller is returned unchanged.
+ */
+export function createXpodAiConnectionsController(
+  host: WebExtensionHost<SolidDatabase>,
+): AiConnectionsController {
+  const controller = createAiConnectionsController(host);
+  const client = controller.client;
+  if (!client) return controller;
+  const decorated: AiConnectionsClient = withHostedPlatformBuiltinDirectory(
+    client,
+    // The binding belongs to the fetch this session was handed, so the read
+    // follows whichever session the page is actually in.
+    () => lookupHostedPlatformBinding(host.solid.session.fetch),
+  );
+  Object.defineProperty(controller, 'client', {
+    value: decorated,
+    enumerable: true,
+    configurable: true,
+  });
+  return controller;
+}
+
+/**
+ * The applet the settings page mounts: the product applet, addressing the same
+ * controller. Slots and activation are the extension's own, unchanged.
+ */
+export const xpodAiConnectionsApplet: TwoPaneAppletModule<AiConnectionsController, SolidDatabase> = {
+  ...(aiConnectionApplet as TwoPaneAppletModule<AiConnectionsController, SolidDatabase>),
+  createController: createXpodAiConnectionsController,
+};
+
 export function createXpodAiConnectionsHost(
   runtime: XpodSolidRuntimeValue,
   account?: Pick<AuthContextType, 'controls' | 'idpIndex' | 'bindAccountCapability' | 'accountFetch'> | null,
+  readRuntime: () => XpodSolidRuntimeValue = () => runtime,
 ): WebExtensionHost<SolidDatabase> {
   const loginController = createXpodLoginController({ runtime });
   const clientConfigurationPodUrl = runtime.currentPod?.podUrl
@@ -118,6 +174,19 @@ export function createXpodAiConnectionsHost(
           webId: runtime.currentPod.webId,
         })
         : undefined,
+      // Read execution status for the explicit current Pod through the same
+      // session transport as Tasks. Established pairing routes can supply
+      // device status. The live Pod and session remain the scope authority.
+      aiNativeExecution: runtime.currentPod ? createXpodAiNativeExecutionCapability({
+        selectedPod: () => {
+          const live = readRuntime();
+          const current = live.currentPod;
+          return live.session === runtime.session && current?.podUrl === runtime.currentPod?.podUrl &&
+            current?.webId === runtime.currentPod?.webId ? current : undefined;
+        },
+        session,
+        fetch: runtime.fetch,
+      }) : undefined,
       aiClientConfiguration: clientConfigurationPodUrl && (
         globalThis.xpodDesktop !== undefined || (
           runtime.aiClientConfiguration?.available === true &&
@@ -136,13 +205,15 @@ export function createXpodAiConnectionsHost(
 
 export function useMountedAiConnectionsApplet(runtime: XpodSolidRuntimeValue): MountedTwoPaneApplet<AiConnectionsController> {
   const account = useContext(AuthContext);
-  const host = useMemo(() => createXpodAiConnectionsHost(runtime, account), [runtime, account]);
+  const liveRuntime = useRef(runtime);
+  useLayoutEffect(() => { liveRuntime.current = runtime; }, [runtime]);
+  const host = useMemo(() => createXpodAiConnectionsHost(runtime, account, () => liveRuntime.current), [runtime, account]);
   // The capability is session-scoped and is not disposed from an effect: React
   // StrictMode's simulated unmount would tear down the very instance the next
   // setup reuses. Sockets are released by the applet that opened them, by the
   // pagehide/visibility rules, and by the capability's own session watch.
   return useMemo(() => {
-    const mounted = mountApplet(aiConnectionApplet, host);
+    const mounted = mountApplet(xpodAiConnectionsApplet, host);
     if (mounted.layout !== 'two-pane') {
       throw new Error('AI Connection applet must use a two-pane layout');
     }

@@ -5,7 +5,7 @@ const Module = require('node:module');
 const { execFileSync } = require('node:child_process');
 const inside = (root, value) => value === root || value.startsWith(root + path.sep);
 try {
-  if (process.versions.bun || process.versions.node.split('.')[0] !== '22') throw new Error('Verifier requires actual Node 22');
+  if (process.versions.bun || process.versions.node.split('.')[0] !== '24') throw new Error('Verifier requires actual Node 24');
   const repository = fs.realpathSync(path.resolve(__dirname, '../../..'));
   if (fs.realpathSync(process.argv[1]) !== path.join(repository, 'scripts/release-gate-evidence.cjs') || process.argv[2] !== 'verify-root-compat') throw new Error('Tooling preload is only for the original root compatibility verifier');
   const supplied = process.env.NODE_PATH;

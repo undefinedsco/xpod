@@ -2,8 +2,13 @@ import {readFileSync,mkdirSync,writeFileSync,lstatSync,existsSync} from 'node:fs
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {createRequire} from 'node:module';
+const {assertBinTargets}=createRequire(import.meta.url)('./executable-boundary.cjs') as {assertBinTargets(stage:string,packageNames:string[]):void};
 /** Standard manifest.bin declarations; no agent/provider identity registry. */
 export function materializePhysicalBins(stage:string,packageNames:string[]):void {
+ // The stage has already dropped command entrypoints that are not part of the
+ // declared library, so every remaining declaration must still resolve.
+ assertBinTargets(stage,packageNames);
  for(const directory of [stage,path.join(stage,'node_modules'),path.join(stage,'node_modules/.bin')])if(existsSync(directory)&&(!lstatSync(directory).isDirectory()||lstatSync(directory).isSymbolicLink()))throw new Error('Unsafe package bin directory');
  const records:unknown[]=[];const names=new Set<string>();
  for(const packageName of packageNames){
@@ -11,8 +16,12 @@ export function materializePhysicalBins(stage:string,packageNames:string[]):void
   const declared=typeof manifest.bin==='string'?{[manifest.name.split('/').pop()]:manifest.bin}:manifest.bin??{};
   for(const [name,target] of Object.entries(declared)){
    if(!/^[a-zA-Z0-9._-]+$/u.test(name)||['.','..'].includes(name)||names.has(name)||typeof target!=='string'||path.isAbsolute(target))throw new Error('Invalid/conflicting package bin declaration');
-   const relative=target.replace(/^\.\//u,'');if(relative.split('/').some(p=>!p||p==='.'||p==='..'))throw new Error('Unsafe package bin target');
-   let file=root;for(const part of relative.split('/')){file=path.join(file,part);if(lstatSync(file).isSymbolicLink())throw new Error('Package bin target symlink');}if(!lstatSync(file).isFile())throw new Error('Package bin target is not regular');
+   const relative=target.replace(/^\.\//u,'');
+   const parts=relative.split('/');
+   if(parts.some(part=>!part||part==='.'||part==='..'))throw new Error('Unsafe package bin target');
+   let file=root;
+   for(const part of parts){file=path.join(file,part);if(lstatSync(file).isSymbolicLink())throw new Error('Package bin target symlink');}
+   if(!lstatSync(file).isFile())throw new Error('Package bin target is not regular material');
    const bytes=readFileSync(file);const shebang=bytes.subarray(0,256).toString().split('\n')[0];const kind=/\.[cm]?js$/u.test(file)||/^#!.*(?:\bnode|\bbun)(?:\s|$)/u.test(shebang)?'javascript':'native';const destination=path.join(stage,'node_modules/.bin',name+'.cjs');try{lstatSync(destination);throw new Error('Package bin output exists');}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
    const relativeTarget=path.relative(path.dirname(destination),file).replaceAll('\\','/');
    const body=kind==='javascript'?`const path=require('node:path');const {pathToFileURL}=require('node:url');const target=path.resolve(__dirname,${JSON.stringify(relativeTarget)});process.argv[1]=target;import(pathToFileURL(target).href).catch(error=>{console.error(error);process.exitCode=1;});\n`:`const path=require('node:path');const {spawn}=require('node:child_process');const child=spawn(path.resolve(__dirname,${JSON.stringify(relativeTarget)}),process.argv.slice(2),{stdio:'inherit'});let failed=false;child.on('error',error=>{failed=true;console.error(error);process.exitCode=1;});for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>{if(child.exitCode===null&&child.signalCode===null)child.kill(signal);});child.on('close',(code,signal)=>{process.exitCode=failed?1:code??(signal==='SIGINT'?130:signal==='SIGTERM'?143:1);});\n`;

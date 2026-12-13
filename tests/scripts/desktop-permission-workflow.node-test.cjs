@@ -212,30 +212,41 @@ test('PR CI runs all Node release and tooling suites and every unit shard under 
   assert.deepEqual(jobs.test.needs, ['checks', 'unit']);
 });
 
-// ---- RC410 final wiring: clean-source API preparation + artifact custody ----
+// ---- S5: the RC desktop installs this source's own API from a loopback registry ----
 const stepIndex = (steps, predicate) => steps.findIndex(predicate);
 
-test('candidate produces the API capability ONCE on clean source BEFORE the version stamp', () => {
+test('candidate builds its API with the module-release steps and serves it to both desktop launches', () => {
   const { jobs } = read('candidate.yml');
-  const steps = jobs.build_desktop_rc.steps;
-  const api = stepIndex(steps, s => s.run?.includes('prepareApiCapability'));
-  const stamp = stepIndex(steps, s => s.run?.includes('--apply-root-version'));
-  const packages = stepIndex(steps, s => s.run?.includes('bun run build:packages'));
-  assert.ok(api >= 0, 'API capability production step must exist');
-  assert.ok(stamp >= 0, 'version stamp step must exist');
-  assert.ok(packages >= 0, 'workspace packages step must exist');
-  // Order: packages -> API production -> version stamp. The producer refuses a
-  // dirty tree, so preparing after any rewrite is invalid by construction.
-  assert.ok(packages < api, 'API production must follow workspace package build');
-  assert.ok(api < stamp, 'API production must precede the version stamp');
-  // Exactly one canonical pipeline: no duplicated producer invocation.
-  assert.equal(steps.filter(s => s.run?.includes('prepareApiCapability')).length, 1);
-  // Read-only official native input acquisition, never echoed.
-  assert.equal(steps[api].env?.GH_TOKEN, '${{ github.token }}');
-  assert.doesNotMatch(steps[api].run, /echo\s+.*GH_TOKEN|set\s+-x/);
+  const api = jobs.build_api_rc;
+  const commands = api.steps.map(step => step.run ?? '').join('\n');
+  assert.ok(commands.includes('scripts/api-module-producer.py --target linux-x64'));
+  const check = commands.indexOf('check-package.ts "$staged" --module api --target linux-x64');
+  const form = commands.indexOf('dependency-form.ts "$staged" dist/rc-modules/api.tgz --directory packages/xpod-api');
+  assert.ok(check >= 0 && form > check, 'the package check reads the full product before the dependency form');
+  assert.doesNotMatch(commands, /--publishable/);
+  const upload = api.steps.find(step => step.uses === 'actions/upload-artifact@v4' && step.with?.path === 'dist/rc-modules/');
+  assert.equal(upload.with.name, 'rc-modules-${{ github.sha }}-${{ github.run_id }}');
+  for (const [job, launch] of [['build_desktop_rc', s => s.run?.includes('packaged-update-acceptance.mjs')],
+    ['accept_desktop_rc', s => s.run?.includes('accept-packaged-desktop-permissions.ts')]]) {
+    assert.ok(jobs[job].needs.includes('build_api_rc'), `${job} needs the RC API`);
+    const steps = jobs[job].steps;
+    const registry = stepIndex(steps, s => s.uses === './.github/actions/rc-module-registry');
+    assert.ok(registry >= 0 && registry < stepIndex(steps, launch), `${job} serves the API before launching the desktop`);
+    assert.equal(steps[registry].with.artifact, upload.with.name);
+  }
+  for (const file of ['candidate.yml', 'release-desktop.yml', 'ci.yml']) {
+    assert.doesNotMatch(JSON.stringify(read(file)), /prepareApiCapability|XPOD_API_CAPABILITY_ROOT/);
+  }
 });
 
-test('diagnostic cold-builds a FRESH app on the exact RC415-era native pin', () => {
+test('stable desktop ships only once its pinned API version is on npm', () => {
+  const steps = read('release-desktop.yml').jobs.build_desktop_macos.steps;
+  const guard = steps.find(s => s.name === 'Require the pinned API version on npm');
+  assert.match(guard.run, /npm view "@undefineds\.co\/xpod-api@\$version" version/);
+  assert.ok(steps.indexOf(guard) < stepIndex(steps, s => s.run?.includes('accept-packaged-desktop-permissions.ts')));
+});
+
+test('diagnostic cold-builds a fresh app using the current runtime', () => {
   const { jobs } = read('ci.yml');
   const job = jobs['desktop-launch-diagnostic'];
   const steps = job.steps;
@@ -248,47 +259,23 @@ test('diagnostic cold-builds a FRESH app on the exact RC415-era native pin', () 
   assert.equal(job.permissions.actions, 'read');
   // Fresh diagnostic bits are built from the diagnostic branch source.
   assert.equal(job.env.DIAGNOSTIC_CANDIDATE, '0.4.31-rc.415');
-  // EXACT retained RC415-era QLever native input, never the obsolete 021c one.
-  assert.equal(job.env.DIAGNOSTIC_ARTIFACT_ID, '14036640427');
-  assert.equal(job.env.DIAGNOSTIC_ARTIFACT_NAME,
-    'qlever-local-runtime-darwin-arm64-a6e35a647048e448d6b6c9fe48351add52eb3a5f');
-  assert.equal(job.env.DIAGNOSTIC_ARTIFACT_SHA256,
-    'ee68601e33d0a6f10c128ae8a90a80a122bb4bc288c2e4036aa8099598476a76');
-  assert.equal(job.env.DIAGNOSTIC_ARTIFACT_SIZE, '358609641');
-  assert.equal(job.env.DIAGNOSTIC_RUN_ID, '43423375885');
-  assert.equal(job.env.DIAGNOSTIC_RUN_SOURCE_SHA, 'a6e35a647048e448d6b6c9fe48351add52eb3a5f');
-  assert.equal(job.env.DIAGNOSTIC_REPOSITORY_ID, '880257842');
-  assert.equal(job.env.DIAGNOSTIC_ARTIFACT_ID === '13912079864', false);
+  assert.equal(job.env.XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT, undefined);
+  assert.ok(!steps.some(step => step.run?.includes('extract-qlever-artifact.py')));
   // The rejected original App identity is PROVENANCE ONLY, never accepted.
   assert.match(String(job.env.ORIGINAL_RC415_APP_SHA_PROVENANCE), /^sha256:af38dab0/);
   // Same canonical cold-build order as the release path.
-  const api = stepIndex(steps, s => s.run?.includes('prepareApiCapability'));
   const packages = stepIndex(steps, s => s.run?.includes('bun run build:packages'));
   const restore = stepIndex(steps, s => s.run?.includes('restore-root-dependencies.ts'));
   const stamp = stepIndex(steps, s => s.run?.includes('applyRootVersion'));
   const compile = stepIndex(steps, s => s.name === 'Compile root package outputs consumed by the packed tarball');
-  const desktop = stepIndex(steps, s => s.name === 'Build desktop with the accepted native runtime');
+  const desktop = stepIndex(steps, s => s.name === 'Build desktop with the current runtime');
   const launch = stepIndex(steps, s => s.run?.includes('desktop-launch-diagnostic.ts'));
-  for (const [name, at] of [['packages', packages], ['api', api], ['restore', restore],
+  for (const [name, at] of [['packages', packages], ['restore', restore],
     ['stamp', stamp], ['compile', compile], ['desktop', desktop], ['launch', launch]]) {
     assert.ok(at >= 0, `${name} step must exist`);
   }
-  assert.ok(packages < api && api < restore && restore < stamp && stamp < compile && compile < desktop && desktop < launch,
-    'cold build order must be packages -> API -> restore -> stamp -> compile -> desktop -> launch');
-  // Exactly one canonical API pipeline: no parallel producer path.
-  assert.equal(steps.filter(s => s.run?.includes('prepareApiCapability')).length, 1);
-  // Fingerprinted native input is verified BEFORE extraction/consumption.
-  const verifyNative = stepIndex(steps, s => s.run?.includes('verify-retained-desktop-artifact.py metadata'));
-  const extractNative = stepIndex(steps, s => s.run?.includes('extract-qlever-artifact.py'));
-  assert.ok(verifyNative >= 0 && extractNative > verifyNative);
-  // The generic metadata mode is pinned to every explicit coordinate.
-  const verifyRun = String(steps[verifyNative].run);
-  for (const flag of ['--id', '--name', '--sha256', '--size', '--run', '--run-source', '--repository-id']) {
-    assert.ok(verifyRun.includes(flag), `metadata verification must pin ${flag}`);
-  }
-  assert.ok(!verifyRun.includes('verify-qlever-artifact.py'));
-  // The extractor receives the exact expected artifact id as its 5th argument.
-  assert.ok(/\$\{DIAGNOSTIC_ARTIFACT_ID\}/.test(String(steps[extractNative].run)));
+  assert.ok(packages < restore && restore < stamp && stamp < compile && compile < desktop && desktop < launch,
+    'cold build order must be packages -> restore -> stamp -> compile -> desktop -> launch');
   // Launch is bounded by the helper's unchanged 60s deadline, not this budget.
   assert.ok(!String(steps[launch].run).includes('60000') && !String(steps[launch].run).includes('--timeout'));
   // Fresh archives AND the safe enum record are retained; still unqualified.
@@ -302,160 +289,28 @@ test('diagnostic cold-builds a FRESH app on the exact RC415-era native pin', () 
   assert.ok(!steps.some(s => /upload-release-asset|gh release|npm publish|candidate-service.*publish/i.test(String(s.run ?? ''))));
 });
 
-test('RC desktop job has artifact-read permission and calls the shared retainer', () => {
-  const job = read('candidate.yml').jobs.build_desktop_rc;
-  // contents-only yields HTTP 403 from the artifact API.
-  assert.equal(job.permissions.actions, 'read');
-  assert.equal(job.permissions.contents, 'read');
-  assert.equal(job.environment, 'rc', 'rc environment must be preserved');
-  const retain = job.steps.find(s => s.run?.includes('retain-qlever-materials.py'));
-  assert.ok(retain, 'shared retainer must be used');
-  assert.equal(retain.env.QLEVER_ARTIFACT_ID, '${{ needs.build_qlever_macos_runtime.outputs.artifact_id }}');
-  assert.equal(retain.env.QLEVER_ARTIFACT_DIGEST, '${{ needs.build_qlever_macos_runtime.outputs.artifact_digest }}');
-  assert.equal(retain.env.QLEVER_SOURCE_SHA, '${{ needs.build_qlever_macos_runtime.outputs.source_sha }}');
-  // No ad-hoc re-download/re-tar path beside the shared contract.
-  assert.ok(!job.steps.some(s => s.run?.includes('gh run download')));
+test('desktop builds require bundled Bun and CLI and reject a QLever payload', () => {
+  const rc = read('candidate.yml').jobs.build_desktop_rc;
+  const stable = read('release-desktop.yml').jobs.build_desktop_macos;
+  assert.equal(rc.environment, 'rc');
+  assert.ok(!rc.needs.includes('build_qlever_macos_runtime'));
+  for (const job of [rc, stable]) {
+    assert.equal(job.permissions.actions, 'read');
+    assert.equal(job.permissions.contents, 'read');
+    assert.equal(job.env.XPOD_QLEVER_LOCAL_RUNTIME_ARTIFACT, undefined);
+    assert.ok(!job.steps.some(step => step.run?.includes('retain-qlever-materials.py')));
+    const verification = job.steps.find(step => /Verify .*version and native runtime payload/.test(step.name ?? ''));
+    assert.match(verification.run, /test -x "\$runtime\/bin\/bun"/);
+    assert.match(verification.run, /test -s "\$runtime\/node_modules\/@undefineds\.co\/xpod-cli\/dist\/xpod\.mjs"/);
+    assert.match(verification.run, /test ! -e "\$runtime\/qlever"/);
+  }
 });
 
-test('stable job consumes the ACCEPTED candidate run through the shared retainer', () => {
+test('stable builds workspace dependencies before packaging', () => {
   const job = read('release-desktop.yml').jobs.build_desktop_macos;
-  assert.equal(job.permissions.actions, 'read');
-  const retain = job.steps.find(s => s.run?.includes('retain-qlever-materials.py'));
-  assert.ok(retain, 'stable must use the shared retainer, not an ad-hoc download');
-  assert.equal(retain.env.QLEVER_ARTIFACT_SOURCE_RUN_ID, '${{ needs.desktop_guard.outputs.candidate_run_id }}');
-  assert.equal(retain.env.QLEVER_SOURCE_SHA, '${{ needs.desktop_guard.outputs.source_sha }}');
-  // No artifact-id/digest inputs for the stable path: the accepted run + accepted
-  // source define the identity breadth, and the helper selects the single match.
-  assert.equal(retain.env.QLEVER_ARTIFACT_ID, undefined);
-  assert.equal(retain.env.QLEVER_ARTIFACT_DIGEST, undefined);
-  // No ad-hoc QLever download, no latest-run discovery, no native rebuild.
-  // (Other artifacts — e.g. the self-update acceptance evidence — legitimately
-  // keep their own `gh run download` and are out of this scope.)
-  assert.ok(!job.steps.some(s => (s.run ?? '').includes('qlever-local-runtime-darwin-arm64')),
-    'stable must not hand-roll the QLever artifact name');
-  assert.ok(!job.steps.some(s => /gh run list|--latest/i.test(s.run ?? '')));
   // Same workspace-package prerequisite as the RC desktop job, before the build.
   const packages = stepIndex(job.steps, s => s.run?.includes('bun run build:packages'));
   const build = stepIndex(job.steps, s => s.run?.includes('bun run dist'));
   assert.ok(packages >= 0 && build >= 0);
   assert.ok(packages < build, 'workspace packages must be built before the desktop build');
-});
-
-// ---- FAILURE-EVIDENCE retention after an API preparation failure -------------
-// The approved canonical pattern (api-module-product.yml) uploads only the
-// producer's own receipt/evidence, never a workspace or env dump. These assert
-// the same narrow contract in each desktop job.
-const FAILURE_UPLOAD = 'Upload failed API preparation diagnostics separately';
-
-test('all three desktop jobs retain the producer receipt/evidence on API failure', () => {
-  // The restored cold-build diagnostic produces the API capability again, so it
-  // keeps the SAME narrow failure evidence contract as the two release build jobs.
-  const jobs = [
-    ['candidate.yml', 'build_desktop_rc'],
-    ['release-desktop.yml', 'build_desktop_macos'],
-    ['ci.yml', 'desktop-launch-diagnostic'],
-  ];
-  for (const [file, jobName] of jobs) {
-    const job = read(file).jobs[jobName];
-    const upload = job.steps.find(s => s.name === FAILURE_UPLOAD);
-    assert.ok(upload, `${file}:${jobName} must retain failure evidence`);
-    // Runs ONLY on failure, and only when the owned root was published.
-    assert.match(String(upload.if), /^failure\(\)/);
-    assert.match(String(upload.if), /XPOD_API_CAPABILITY_ROOT != ''/);
-    // Never fail the job for missing evidence; the real failure must stand.
-    assert.equal(upload.with['if-no-files-found'], 'warn');
-    const paths = String(upload.with.path);
-    // Exactly the approved narrow members.
-    for (const member of ['producer.receipt.json', 'evidence/', 'originals/prepare-inputs.receipt.safe.json']) {
-      assert.ok(paths.includes(member), `${file}:${jobName} must retain ${member}`);
-    }
-    // No broad tree, dependency cache, environment or credential dump.
-    assert.doesNotMatch(paths, /node_modules|workspace|\bsrc\/|\.env|token|secret/i);
-    // The artifact is explicitly a diagnostic, not desktop qualification.
-    assert.match(String(upload.with.name), /diagnostics/);
-    // The prep step must PUBLISH the canonical root, otherwise the upload can
-    // never resolve it and the reason is lost again.
-    const prep = job.steps.find(s => s.run?.includes('prepareApiCapability'));
-    assert.ok(prep, `${file}:${jobName} must run the API preparation`);
-    assert.match(String(prep.run), /XPOD_API_CAPABILITY_ROOT="\$PWD\/\.test-data\/api-capability-\$\(git rev-parse HEAD\)"/);
-    assert.match(String(prep.run), /GITHUB_ENV/);
-  }
-});
-
-test('the API failure reporter projects only allow-listed facts and leaks nothing', () => {
-  const { spawnSync } = require('node:child_process');
-  const fs = require('node:fs');
-  const os = require('node:os');
-  const root = path.resolve(__dirname, '../..');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fail-reporter-'));
-  try {
-    const probe = path.join(dir, 'probe.ts');
-    fs.writeFileSync(probe, [
-      `import { describeProducerFailure } from ${JSON.stringify(path.join(root, 'desktop/scripts/api-capability-producer.ts'))};`,
-      `import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';`,
-      `import { tmpdir } from 'node:os';`,
-      `import path from 'node:path';`,
-      `const mk = () => { const d = mkdtempSync(path.join(tmpdir(), 'fr-')); mkdirSync(path.join(d, 'evidence'), { recursive: true }); return d; };`,
-      `const out: any = {};`,
-      // A: absent receipt
-      `{ const d = mk(); out.absent = describeProducerFailure(d, 1); rmSync(d, { recursive: true, force: true }); }`,
-      // B: realistic dependency-state failure with the REAL phase receipt fields
-      `{ const d = mk();`,
-      `  writeFileSync(path.join(d, 'producer.receipt.json'), JSON.stringify({`,
-      `    status: 'failed',`,
-      `    failure: 'ValueError: API phase did not close successfully: dependency-state',`,
-      `    phases: [`,
-      `      { name: 'install', receipt: { sha256: 'a'.repeat(64) }, raw: { sha256: 'b'.repeat(64) } },`,
-      `      { name: 'dependency-state', receipt: { sha256: 'c'.repeat(64) }, raw: { sha256: 'd'.repeat(64) } },`,
-      `    ],`,
-      `  }));`,
-      `  writeFileSync(path.join(d, 'evidence', 'dependency-state.receipt.json'), JSON.stringify({`,
-      `    exit: 1, signal: null, actualWait: true, ownedGroupAbsentAfterWait: true,`,
-      `    rawClosedBeforeHash: true, resourceStop: null, supervisorError: null, cleanupErrors: [],`,
-      `  }));`,
-      `  out.real = describeProducerFailure(d, 1); rmSync(d, { recursive: true, force: true }); }`,
-      // C: malicious positions — failure text, phase.name and digests all carry a secret
-      `{ const d = mk();`,
-      `  writeFileSync(path.join(d, 'producer.receipt.json'), JSON.stringify({`,
-      `    status: 'failed',`,
-      `    failure: 'ValueError: API phase did not close successfully: SECRET-TOKEN-VALUE /Users/secret/path',`,
-      `    phases: [`,
-      `      { name: 'SECRET-TOKEN-VALUE', receipt: { sha256: 'SECRET-TOKEN-VALUE' }, raw: { sha256: 'SECRET-TOKEN-VALUE' } },`,
-      `      { name: 'dependency-state', receipt: { sha256: 'SECRET-TOKEN-VALUE' }, raw: { sha256: 'e'.repeat(64) } },`,
-      `    ],`,
-      `    env: { GH_TOKEN: 'SECRET-TOKEN-VALUE' }, token: 'SECRET-TOKEN-VALUE',`,
-      `  }));`,
-      `  writeFileSync(path.join(d, 'evidence', 'dependency-state.receipt.json'), JSON.stringify({ exit: 0, signal: null }));`,
-      `  out.malicious = describeProducerFailure(d, 1); rmSync(d, { recursive: true, force: true }); }`,
-      // D: failure text that is NOT the fixed pattern must never be echoed
-      `{ const d = mk();`,
-      `  writeFileSync(path.join(d, 'producer.receipt.json'), JSON.stringify({`,
-      `    status: 'failed', failure: 'OSError: /Users/secret/path SECRET-TOKEN-VALUE', phases: [],`,
-      `  }));`,
-      `  out.freeform = describeProducerFailure(d, 1); rmSync(d, { recursive: true, force: true }); }`,
-      `process.stdout.write(JSON.stringify(out));`,
-    ].join('\n'));
-    const run = spawnSync('bun', ['run', probe], { cwd: root, encoding: 'utf8', timeout: 120000 });
-    assert.equal(run.status, 0, run.stderr);
-    const { absent, real, malicious, freeform } = JSON.parse(String(run.stdout).trim());
-
-    // Missing receipt is reported honestly.
-    assert.match(absent, /receipt=absent/);
-
-    // Realistic dependency-state failure: phase, digests and REAL closure fields.
-    assert.match(real, /failedPhase=dependency-state/);
-    assert.match(real, /producerExit=1/);
-    assert.match(real, /\[dependency-state receipt=cccccccccccc raw=dddddddddddd exit=1 signal=null actualWait=1 groupAbsent=1 rawClosed=1 resourceStop=none supervisorError=none cleanupErrors=0\]/);
-
-    // A non-canonical phase name and non-hex digests are refused, not echoed.
-    assert.match(malicious, /failedPhase=unavailable/);
-    assert.doesNotMatch(malicious, /SECRET/);
-    assert.doesNotMatch(malicious, /secret\/path/);
-    assert.match(malicious, /\[dependency-state receipt=none raw=eeeeeeeeeeee/);
-
-    // Free-form failure text is never printed.
-    assert.match(freeform, /failedPhase=unavailable/);
-    assert.doesNotMatch(freeform, /SECRET/);
-    assert.doesNotMatch(freeform, /Users\/secret/);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

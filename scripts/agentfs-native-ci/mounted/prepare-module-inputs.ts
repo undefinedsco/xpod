@@ -531,7 +531,7 @@ export function recordInstalledConsumerFailure(evidence: string, run: string, pr
 }
 export function assertInstalledConsumerProducer(row: { state: string; code: number | null; signal: string | null; groupAbsent: boolean;
   nodeVersion: string | null; bunVersion: string | undefined; passed: number; failed: number; skipped: number; sourceUnchanged: boolean }): void {
-  if (row.state !== 'closed' || row.code !== 0 || row.signal !== null || !row.groupAbsent || row.nodeVersion !== 'v22.21.1'
+  if (row.state !== 'closed' || row.code !== 0 || row.signal !== null || !row.groupAbsent || row.nodeVersion !== 'v24.23.0'
     || row.bunVersion !== '1.4.2' || row.passed !== 1 || row.failed !== 0 || row.skipped !== 0 || !row.sourceUnchanged) throw new Error('installed consumer producer incomplete');
 }
 export function persistInstalledConsumerReceipt(evidence: string, run: string, parent: Record<string, unknown> & {
@@ -611,7 +611,7 @@ async function main(): Promise<void> {
     || cliManifest.dependencies['@undefineds.co/xpod-client'] !== clientProduct.version) {
     throw new Error('CLI tar must declare the exact public runtime client dependency');
   }
-  const runtime = (name: 'node' | 'bun') => { const filename = path.resolve(option(`--${name}`)); const sha256 = hashFile(filename); verifyBoundFile({ path: filename, sha256 }); const version = execFileSync(filename, ['--version'], { encoding: 'utf8' }).trim(); if (version !== (name === 'node' ? 'v22.21.1' : '1.4.2')) throw new Error('runtime pin mismatch'); return { path: path.resolve(option(`--consumer-${name}`)), sha256 }; };
+  const runtime = (name: 'node' | 'bun') => { const filename = path.resolve(option(`--${name}`)); const sha256 = hashFile(filename); verifyBoundFile({ path: filename, sha256 }); const version = execFileSync(filename, ['--version'], { encoding: 'utf8' }).trim(); if (version !== (name === 'node' ? 'v24.23.0' : '1.4.2')) throw new Error('runtime pin mismatch'); return { path: path.resolve(option(`--consumer-${name}`)), sha256 }; };
   const input: ModuleAdmissionInputs = { schemaVersion: 1, target: target as ModuleAdmissionInputs['target'], workspace: path.resolve(option('--consumer-workspace')), evidence: path.resolve(option('--evidence')), home: path.resolve(option('--home')),
     moduleSourceSHA: sourceSHA, nativeBuildSourceSHA: source, driver: { ...driver, sourceSHA }, core: { ...core, sourceSHA },
     cli: { archive: cliArchive, clientArchive, version: cliProduct.version, clientVersion: clientProduct.version,

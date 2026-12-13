@@ -1,5 +1,6 @@
 import { AI_MODEL_CLASS, type AIModelClass } from '@undefineds.co/models'
 import { type ReactNode } from 'react'
+import type { ModelCatalogReadState } from './useModelCatalog'
 import {
   SearchInput,
   Tooltip,
@@ -335,6 +336,23 @@ export const MODEL_CLASS_LABELS: Record<AIModelClass, string> = {
 export function catalogModelClass(model: { modelType?: string; capabilities?: readonly string[] }): AIModelClass {
   if (model.modelType && model.modelType in AI_MODEL_CLASS) return model.modelType as AIModelClass
   return (Object.keys(AI_MODEL_CLASS) as AIModelClass[]).find((kind) => kind !== 'chat' && model.capabilities?.includes(kind)) ?? 'chat'
+}
+
+export function ModelCatalogReadNotice({ name, state, showLoading }: {
+  name: string
+  state?: ModelCatalogReadState
+  showLoading: boolean
+}) {
+  if (state?.status === 'failed') {
+    return <p role="status" className="text-sm text-destructive">{name}读取失败：{state.message}</p>
+  }
+  if (state?.status === 'unsupported') {
+    return <p className="text-xs text-muted-foreground">当前客户端无法读取{name}</p>
+  }
+  if (state?.status === 'loading' && showLoading) {
+    return <p role="status" className="text-xs text-muted-foreground">{name}尚未就绪</p>
+  }
+  return null
 }
 
 export function AiModelClassTabs({ classes, selected, onChange }: {

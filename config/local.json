@@ -17,6 +17,7 @@
   "import": [
     "./main.json",
     "./xpod.base.json",
+    "./local.rdf.json",
     "./terminal.json",
     "./extensions.local.initializer.json"
   ],
@@ -179,64 +180,6 @@
       },
       "authorizer": {
         "@id": "urn:solid-server:default:Authorizer"
-      }
-    },
-    {
-      "comment": "Local FTS index sharing the canonical RDF SQLite file.",
-      "@id": "urn:undefineds:xpod:RdfTextIndex",
-      "@type": "RdfTextIndex",
-      "options_path": {
-        "@id": "urn:solid-server:default:variable:rdfIndexPath",
-        "@type": "Variable"
-      }
-    },
-    {
-      "comment": "Local vector index sharing the canonical RDF SQLite file.",
-      "@id": "urn:undefineds:xpod:RdfVectorIndex",
-      "@type": "RdfVectorIndex",
-      "options_path": {
-        "@id": "urn:solid-server:default:variable:rdfIndexPath",
-        "@type": "Variable"
-      },
-      "options_defaultMetric": "cosine"
-    },
-    {
-      "comment": "Persistent native-only QLever process backed by the canonical RDF SQLite file.",
-      "@id": "urn:undefineds:xpod:LocalQleverNativeSparqlClient",
-      "@type": "LocalQleverNativeSparqlClient",
-      "options_args": [
-        "--sqlite-path",
-        {
-          "@id": "urn:solid-server:default:variable:rdfIndexPath",
-          "@type": "Variable"
-        }
-      ]
-    },
-    {
-      "comment": "RDF facts, FTS, VEC, and native QLever share one Local SQLite file.",
-      "@id": "urn:undefineds:xpod:SolidRdfEngine",
-      "@type": "SolidRdfEngine",
-      "index_path": {
-        "@id": "urn:solid-server:default:variable:rdfIndexPath",
-        "@type": "Variable"
-      },
-      "textIndex": {
-        "@id": "urn:undefineds:xpod:RdfTextIndex"
-      },
-      "vectorIndex": {
-        "@id": "urn:undefineds:xpod:RdfVectorIndex"
-      },
-      "nativeSparqlClient": {
-        "@id": "urn:undefineds:xpod:LocalQleverNativeSparqlClient"
-      },
-      "autoOpen": true
-    },
-    {
-      "comment": "Default SPARQL engine: every server-owned Pod query requires native QLever.",
-      "@id": "urn:undefineds:xpod:DefaultSparqlEngine",
-      "@type": "QleverSparqlEngine",
-      "rdfEngine": {
-        "@id": "urn:undefineds:xpod:SolidRdfEngine"
       }
     },
     {

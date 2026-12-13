@@ -1,0 +1,31 @@
+name: Serve this candidate's modules from a loopback registry
+description: >-
+  Downloads the module packages this RC built and serves them from a loopback npm
+  registry that forwards everything else to npm, then points npm's registry setting
+  at it for the rest of the job, so a packaged desktop installs the candidate's own
+  API (docs/module-publication-v2.md §7 S5).
+inputs:
+  artifact:
+    description: Artifact holding the candidate's module tarballs.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: ${{ inputs.artifact }}
+        path: ${{ runner.temp }}/rc-modules
+    - name: Start the loopback registry
+      shell: bash
+      run: |
+        set -euo pipefail
+        packages=()
+        for tarball in "$RUNNER_TEMP"/rc-modules/*.tgz; do packages+=(--package "$tarball"); done
+        test "${#packages[@]}" -gt 0
+        url_file="$RUNNER_TEMP/rc-registry.url"
+        rm -f "$url_file"
+        nohup bun scripts/module-release/local-registry.ts "${packages[@]}" --url-file "$url_file" > "$RUNNER_TEMP/rc-registry.log" 2>&1 &
+        for _ in $(seq 1 60); do [ -s "$url_file" ] && break; sleep 1; done
+        test -s "$url_file" || { cat "$RUNNER_TEMP/rc-registry.log"; exit 1; }
+        echo "NPM_CONFIG_REGISTRY=$(cat "$url_file")" >> "$GITHUB_ENV"
+        cat "$RUNNER_TEMP/rc-registry.log"

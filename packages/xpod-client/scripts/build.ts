@@ -36,7 +36,7 @@ writeFileSync(path.join(root, '.test-data/build/client-inputs.raw.json'), rawMet
 writeFileSync(path.join(root, 'dist/inputs.json'), tooling.canonicalBuildMetafile(rawMetafile));
 const layout = tooling.buildDependencyLayout(root, { name: '@undefineds.co/xpod-client', workspacePath: 'packages/xpod-client' }, tooling.buildDependencyRootArgument(process.argv.slice(2)));
 tooling.collectJavascriptNotices({ metafile: path.join(root, 'dist/inputs.json'), stageRoot: root, ...layout,
-  destination: path.join(root, 'dist/licenses'), target: `${process.platform}-${process.arch}`,
+  destination: path.join(root, 'dist/licenses'), target: 'any' /* PORTABLE_JAVASCRIPT_TARGET: the client runs on every platform */,
   cli: path.join(root, 'dist/library.cjs'), bunVersion: process.versions.bun ?? 'unknown',
   generated: path.join(root, 'licenses/javascript/generated', process.versions.bun ?? 'unknown'), generatedProfile: 'client' });
 

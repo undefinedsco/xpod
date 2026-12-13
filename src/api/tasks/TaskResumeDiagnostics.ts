@@ -36,8 +36,8 @@ export const TASK_RESUME_FAILURE_NAMES = ['Error', 'TypeError', 'RangeError', 'S
 export const TASK_RESUME_FAILURE_CODES = ['ENOSPC', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT',
   'ENOTFOUND', 'EACCES', 'ERR_INVALID_URL'] as const;
 export const TASK_RESUME_SITE_MODULES = [
-  'api/runs/RunStateCenter', 'api/runs/InngestRunExecutionBackend', 'api/runs/ConditionalResourceDocument',
-  'api/runs/RunApproval', 'api/runs/RunCancellation', 'api/runs/ManagedRunWorker', 'api/runs/store',
+  'api/runs/RunStateCenter', 'api/runs/InlineRunExecutionBackend', 'api/runs/ConditionalResourceDocument',
+  'api/runs/RunApproval', 'api/runs/RunCancellation', 'api/runs/store',
   'api/chatkit/pod-store', 'api/tasks/TaskMaterializer', 'api/tasks/TaskService', 'api/handlers/TaskHandler',
 ] as const;
 export interface TaskResumeFailure {

@@ -1,8 +1,7 @@
 /** Formal positive chain for the legacy-root normal AFS producer/consumer split.
  *
- * Drives the REAL production entry points end to end with a synthetic GitHub
- * transport (no network): generic acquireLegacyRootSupply -> legacy wrapper
- * acquire(input, output, {fetch}) which projects the ZIP and writes the request ->
+ * Drives the REAL production entry points end to end: acquire(input, downloaded,
+ * output) binds the downloaded originals and writes the request ->
  * normal.verifyCustody -> root-registry readRootSupply -> verifyRetainedSupply.
  *
  * Producer coordinates are attempt 1; the consuming lane runs attempt 2. The
@@ -10,12 +9,11 @@
  */
 import {afterEach, expect, test} from 'bun:test';
 import {createHash} from 'node:crypto';
-import {cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
+import {appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {acquire} from '../../scripts/legacy-root-afs-supply';
-import {acquireLegacyRootSupply} from '../../scripts/acquire-independent-product-input';
 
 const require = createRequire(import.meta.url);
 const normal = require('../../scripts/lib/legacy-afs-supply.cjs');
@@ -29,8 +27,6 @@ const {buildNormalSupplyFixture} = require('../scripts/helpers/legacy-afs-supply
   buildNormalSupplyFixture: (root: string, options?: Record<string, unknown>) => any;
 };
 
-/** Synthetic GitHub transport serving the producer-attempt-1 metadata endpoints.
- * Records every request so the test can prove which attempt path was read. */
 /** Install the npm->bun pack shim on PATH; returns a restore function. */
 function installNpmShim(root: string) {
   const bin = path.join(root, 'bin');
@@ -100,57 +96,24 @@ const retainedPublication = {...rootSupply.reference(path.join(base, 'publicatio
   return {retainedDir, base, rootFile, rootPublication, publicationRef: retainedPublication, publications, receipt};
 }
 
-function transportFor(built: any, overrides: Record<string, any> = {}) {
-  const requests: string[] = [];
-  const run = {id: built.context.runId, run_attempt: built.context.runAttempt, head_sha: built.context.runHeadSha,
-    status: 'completed', conclusion: 'success', event: 'pull_request', workflow_id: 9,
-    path: '.github/workflows/legacy-root-compat.yml', run_started_at: '2026-10-16T00:59:00Z',
-    updated_at: '2026-10-16T01:03:00Z', repository: {full_name: 'undefinedsco/xpod'},
-    head_repository: {full_name: 'undefinedsco/xpod'}};
-  const workflow = {id: 9, path: run.path};
-  const artifact = {...built.metadata.artifact};
-  const jobs = structuredClone(built.jobs);
-  const responses: Record<string, any> = {
-    run: overrides.run ?? run, workflow: overrides.workflow ?? workflow,
-    artifact: overrides.artifact ?? artifact, jobs: overrides.jobs ?? jobs,
-  };
-  const zip = readFileSync(built.archive);
-  const syntheticFetch: typeof fetch = (async (url: string | URL | Request) => {
-    const address = String(url);
-    requests.push(address);
-    if (address.includes(`/attempts/${built.context.runAttempt}/jobs`)) return Response.json(responses.jobs);
-    if (address.endsWith(`/attempts/${built.context.runAttempt}`)) return Response.json(responses.run);
-    if (address.endsWith(`/workflows/${responses.run.workflow_id}`)) return Response.json(responses.workflow);
-    if (address.endsWith(`/artifacts/${built.input.artifactId}`)) return Response.json(responses.artifact);
-    if (address.endsWith(`/artifacts/${built.input.artifactId}/zip`)) return new Response(zip);
-    throw Error('unexpected endpoint ' + address);
-  }) as typeof fetch;
-  return {fetch: syntheticFetch, requests};
-}
-
 test('producer attempt 1 originals reach the consumer as REAL artifacts', async () => {
   mkdirSync('.test-data/legacy-afs-producer-attempt', {recursive: true});
   const root = mkdtempSync(path.resolve('.test-data/legacy-afs-producer-attempt/chain-'));
   roots.push(root);
   // Real originals, producer attempt 1, explicit split request recording consumer 2.
   const built = buildNormalSupplyFixture(root, {runAttempt: 1, consumerAttempt: 2});
-  const {fetch, requests} = transportFor(built);
 
   const saved = {...process.env};
   try {
     Object.assign(process.env, {GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'undefinedsco/xpod',
       GITHUB_RUN_ID: String(built.context.runId), GITHUB_RUN_ATTEMPT: '2',
-      SUPPLY_ARTIFACT_ID: String(built.input.artifactId),
       SOURCE_SHA: built.context.sourceSha, RUN_HEAD_SHA: built.context.runHeadSha});
     // Snapshot the producer's original index bytes BEFORE acquisition so the
     // comparison afterwards is meaningful (previously both sides were the same file).
     const originalIndexBytes = readFileSync(built.indexFile);
     const output = path.join(root, 'acquired');
-    await acquire(built.input, output, {fetch});
-
-    // The historical PRODUCER attempt path was read, never the consumer's.
-    expect(requests.some(url => url.includes('/attempts/1'))).toBe(true);
-    expect(requests.some(url => url.includes('/attempts/2/jobs'))).toBe(false);
+    // The lane downloaded the producer's originals; acquire binds them.
+    acquire(built.input, built.originals, output);
 
     // The request records both coordinates; producer originals are untouched.
     const request = JSON.parse(readFileSync(path.join(output, 'request.original.json'), 'utf8'));
@@ -206,12 +169,6 @@ test('retained normal supply keeps producer 1 for a consumer lane on attempt 2',
       mkdirSync(path.dirname(path.join(source, name)), {recursive: true});
       writeFileSync(path.join(source, name), readFileSync(path.resolve(name)));
     }
-    // verifyCustody resolves the ZIP parser relative to the supplied root, so the
-    // synthetic source must carry it too (the real producer root has it).
-    mkdirSync(path.join(source, 'scripts/lib'), {recursive: true});
-    for (const name of ['inspect-product-artifact.py', 'module-artifact-limits.json']) {
-      writeFileSync(path.join(source, 'scripts/lib', name), readFileSync(path.resolve('scripts/lib', name)));
-    }
     // The original verifier anchors several workspace manifests at this root; copy the
     // whole manifests-only tree rather than chasing them one by one.
     for (const pkg of readdirSync(path.resolve('packages'))) {
@@ -224,12 +181,10 @@ test('retained normal supply keeps producer 1 for a consumer lane on attempt 2',
     const sha = git('rev-parse', 'HEAD');
 
     const built = buildNormalSupplyFixture(root, {runAttempt: 1, consumerAttempt: 2, sourceSha: sha});
-    // Acquire the real originals through the wrapper with a synthetic transport.
-    const {fetch} = transportFor(built);
     Object.assign(process.env, {GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'undefinedsco/xpod',
       GITHUB_RUN_ID: String(built.context.runId), GITHUB_RUN_ATTEMPT: '2'});
     const acquired = path.join(root, 'acquired');
-    await acquire(built.input, acquired, {fetch});
+    acquire(built.input, built.originals, acquired);
 
     // (root, tools and commit were created above so the fixture shares its SHA)
     const evidence = path.join(source, '.test-data/evidence');
@@ -311,10 +266,7 @@ test('retained normal supply keeps producer 1 for a consumer lane on attempt 2',
   }
 });
 
-test('acquisition rejects every forged producer coordinate through the real wrapper', async () => {
-  // Table-driven, all through the REAL acquireLegacyRootSupply/wrapper path with the
-  // same synthetic transport. Each case mutates ONE real metadata field and asserts
-  // the exact terminal rejection, never a missing fixture or a network error.
+test('acquisition rejects forged coordinates and changed originals before writing a request', () => {
   mkdirSync('.test-data/legacy-afs-producer-attempt', {recursive: true});
   const root = mkdtempSync(path.resolve('.test-data/legacy-afs-producer-attempt/negative-'));
   roots.push(root);
@@ -323,41 +275,26 @@ test('acquisition rejects every forged producer coordinate through the real wrap
   try {
     Object.assign(process.env, {GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'undefinedsco/xpod',
       GITHUB_RUN_ID: String(built.context.runId), GITHUB_RUN_ATTEMPT: '2'});
-    const cases: Array<[string, Record<string, any>, RegExp]> = [
-      ['wrong source', {run: {...structuredClone(built.metadata.run), head_sha: 'f'.repeat(40)}},
-        /untrusted producer run|head/i],
-      ['wrong run id', {run: {...structuredClone(built.metadata.run), id: 999}},
-        /run identity|untrusted producer run/i],
-      ['wrong artifact id', {artifact: {...structuredClone(built.metadata.artifact), id: 1}},
-        /artifact identity|digest|attempt window/i],
-      ['wrong artifact digest', {artifact: {...structuredClone(built.metadata.artifact),
-        digest: 'sha256:' + '0'.repeat(64)}}, /artifact identity|digest|attempt window/i],
-      ['wrong artifact name', {artifact: {...structuredClone(built.metadata.artifact),
-        name: built.metadata.artifact.name.replace(/-1$/, '-2')}}, /artifact identity|digest|attempt window/i],
-      ['expired artifact', {artifact: {...structuredClone(built.metadata.artifact), expired: true}},
-        /artifact identity|digest|attempt window/i],
-      ['artifact before window', {artifact: {...structuredClone(built.metadata.artifact),
-        created_at: '2026-10-15T00:00:00Z'}}, /artifact identity|digest|attempt window/i],
-      ['artifact after window', {artifact: {...structuredClone(built.metadata.artifact),
-        created_at: '2026-10-17T00:00:00Z'}}, /artifact identity|digest|attempt window/i],
-      ['job failed', {jobs: {total_count: 1, jobs: [{...structuredClone(built.jobs.jobs[0]),
-        conclusion: 'failure'}]}}, /producer|failure|closure/i],
-      ['job attempt mismatch', {jobs: {total_count: 1, jobs: [{...structuredClone(built.jobs.jobs[0]),
-        run_attempt: 2}]}}, /producer job identity mismatch|attempt/i],
-      ['job missing', {jobs: {total_count: 0, jobs: []}}, /producer job is not unique|job/i],
+    const tamper = (label: string, change: (directory: string) => void) => {
+      const directory = path.join(root, 'download-' + label);
+      cpSync(built.originals, directory, {recursive: true});
+      change(directory);
+      return directory;
+    };
+    const cases: Array<[string, any, string, number, RegExp]> = [
+      ['wrong index digest', {...built.input, indexSha256: '0'.repeat(64)}, built.originals, 2, /index digest mismatch/],
+      ['wrong source', {...built.input, sourceSha: 'f'.repeat(40)}, built.originals, 2, /source\/run\/attempt mismatch/],
+      ['wrong run head', {...built.input, runHeadSha: 'f'.repeat(40)}, built.originals, 2, /run head mismatch/],
+      ['other run', {...built.input, runId: 999}, built.originals, 2, /not this run/],
+      ['consumer before producer', {...built.input, runAttempt: 3}, built.originals, 2, /precedes its producer/],
+      ['other consumer attempt', built.input, built.originals, 3, /not this run/],
+      ['unknown key', {...built.input, artifactId: 1}, built.originals, 2, /unexpected selector keys/],
+      ['changed member', built.input, tamper('changed', directory => appendFileSync(path.join(directory, 'cli/client.tgz'), 'x')), 2, /./],
+      ['extra member', built.input, tamper('extra', directory => writeFileSync(path.join(directory, 'afs/extra'), 'x')), 2, /Unexpected normal original/],
     ];
-    for (const [label, overrides, expected] of cases) {
-      const {fetch} = transportFor(built, overrides);
+    for (const [label, input, downloaded, consumer, expected] of cases) {
       const output = path.join(root, 'neg-' + label.replace(/\W+/g, '-'));
-      const error = await acquire(built.input, output, {fetch}).then(() => undefined, (v: Error) => v);
-      expect(error).toBeDefined();
-      const message = String((error as Error).message);
-      expect(expected.test(message)).toBe(true);
-      // Never a missing-fixture / transport artefact: the reason must be a real guard,
-      // either the acquirer's own `Artifact acquisition:` prefix or a closure assert.
-      expect(/^(?:Artifact acquisition: )?[A-Za-z]/.test(message)).toBe(true);
-      expect(/ENOENT|unexpected endpoint|GitHub metadata request failed/.test(message)).toBe(false);
-      // A rejected coordinate must not leave a verified output behind.
+      expect(() => acquire(input, downloaded, output, consumer)).toThrow(expected);
       expect(existsSync(path.join(output, 'request.original.json'))).toBe(false);
     }
   } finally {
@@ -377,10 +314,6 @@ async function retainedFixture(root: string) {
   for (const name of new Set([...normal.tools, ...rootSupply.ROOT_SUPPLY_TOOLS])) {
     mkdirSync(path.dirname(path.join(source, name)), {recursive: true});
     writeFileSync(path.join(source, name), readFileSync(path.resolve(name)));
-  }
-  for (const name of ['inspect-product-artifact.py', 'module-artifact-limits.json']) {
-    mkdirSync(path.join(source, 'scripts/lib'), {recursive: true});
-    writeFileSync(path.join(source, 'scripts/lib', name), readFileSync(path.resolve('scripts/lib', name)));
   }
   for (const pkg of readdirSync(path.resolve('packages'))) {
     const manifest = path.resolve('packages', pkg, 'package.json');
@@ -404,11 +337,10 @@ async function retainedFixture(root: string) {
   git('init', '-q'); git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture');
   const sha = git('rev-parse', 'HEAD');
   const built = buildNormalSupplyFixture(root, {runAttempt: 1, consumerAttempt: 2, sourceSha: sha});
-  const {fetch} = transportFor(built);
   Object.assign(process.env, {GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'undefinedsco/xpod',
     GITHUB_RUN_ID: String(built.context.runId), GITHUB_RUN_ATTEMPT: '2'});
   const acquired = path.join(root, 'acquired');
-  await acquire(built.input, acquired, {fetch});
+  acquire(built.input, built.originals, acquired);
   const evidence = path.join(source, '.test-data/evidence');
   mkdirSync(evidence, {recursive: true});
   const bytes = Buffer.from('synthetic root bytes, not an actual Xpod producer');

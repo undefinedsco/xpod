@@ -1,0 +1,96 @@
+diff --git a/src/engine/QueryPlanner.cpp b/src/engine/QueryPlanner.cpp
+--- a/src/engine/QueryPlanner.cpp
++++ b/src/engine/QueryPlanner.cpp
+@@ -190,6 +190,14 @@
+     checkCancellation();
+   }
+ 
++  // Join trailing VALUES after HAVING and before solution modifiers.
++  // A zero-variable VALUES table still contributes one mapping per row.
++  if (pq.postQueryValuesClause_.has_value()) {
++    plans.emplace_back(
++        applyPostQueryValues(pq.postQueryValuesClause_.value(), plans.back()));
++    checkCancellation();
++  }
++
+   // DISTINCT
+   if (pq.hasSelectClause()) {
+     const auto& selectClause = pq.selectClause();
+@@ -205,14 +213,6 @@
+     // just add an order by / sort to every previous result if needed.
+     // If the ordering is perfect already, just copy the plan.
+     plans.emplace_back(getOrderByRow(pq, plans));
+-    checkCancellation();
+-  }
+-
+-  // Apply trailing `VALUES` clause
+-  auto& postValues = pq.postQueryValuesClause_;
+-  if (postValues.has_value() &&
+-      !postValues.value()._inlineValues._variables.empty()) {
+-    plans.emplace_back(applyPostQueryValues(postValues.value(), plans.back()));
+     checkCancellation();
+   }
+ 
+diff --git a/src/parser/sparqlParser/SparqlQleverVisitor.cpp b/src/parser/sparqlParser/SparqlQleverVisitor.cpp
+--- a/src/parser/sparqlParser/SparqlQleverVisitor.cpp
++++ b/src/parser/sparqlParser/SparqlQleverVisitor.cpp
+@@ -1124,11 +1124,7 @@
+           });
+   if (ctx->subSelect()) {
+     auto parsedQuerySoFar = std::exchange(parsedQuery_, ParsedQuery{});
+-    auto [subquery, valuesOpt] = visit(ctx->subSelect());
+-    pattern._graphPatterns.emplace_back(std::move(subquery));
+-    if (valuesOpt.has_value()) {
+-      pattern._graphPatterns.emplace_back(std::move(valuesOpt.value()));
+-    }
++    pattern._graphPatterns.emplace_back(visit(ctx->subSelect()));
+     parsedQuery_ = std::move(parsedQuerySoFar);
+     return pattern;
+   }
+@@ -1617,18 +1613,22 @@
+ }
+ 
+ // ____________________________________________________________________________________
+-Visitor::SubQueryAndMaybeValues Visitor::visit(Parser::SubSelectContext* ctx) {
++parsedQuery::Subquery Visitor::visit(Parser::SubSelectContext* ctx) {
+   ParsedQuery& query = parsedQuery_;
+   query._clause = visit(ctx->selectClause());
+   visitWhereClause(ctx->whereClause(), query);
+   query.addSolutionModifiers(visit(ctx->solutionModifier()),
+                              makeInternalVariableGenerator());
+-  auto values = visit(ctx->valuesClause());
++  query.postQueryValuesClause_ = visit(ctx->valuesClause());
++  if (query.selectClause().isAsterisk() && query.postQueryValuesClause_) {
++    query.registerVariablesVisibleInQueryBody(
++        query.postQueryValuesClause_->_inlineValues._variables);
++  }
+   // Variables that are selected in this query are visible in the parent query.
+   for (const auto& variable : query.selectClause().getSelectedVariables()) {
+     addVisibleVariable(variable);
+   }
+-  return {parsedQuery::Subquery{std::move(query)}, std::move(values)};
++  return parsedQuery::Subquery{std::move(query)};
+ }
+ 
+ // ____________________________________________________________________________________
+diff --git a/src/parser/sparqlParser/SparqlQleverVisitor.h b/src/parser/sparqlParser/SparqlQleverVisitor.h
+--- a/src/parser/sparqlParser/SparqlQleverVisitor.h
++++ b/src/parser/sparqlParser/SparqlQleverVisitor.h
+@@ -56,8 +56,6 @@
+       std::pair<std::variant<GraphPatternOperation, SparqlFilter>,
+                 std::optional<parsedQuery::BasicGraphPattern>>;
+   using OperationOrFilter = std::variant<GraphPatternOperation, SparqlFilter>;
+-  using SubQueryAndMaybeValues =
+-      std::pair<parsedQuery::Subquery, std::optional<parsedQuery::Values>>;
+   using PatternAndVisibleVariables =
+       std::pair<ParsedQuery::GraphPattern, std::vector<Variable>>;
+   using SparqlExpressionPimpl = sparqlExpression::SparqlExpressionPimpl;
+@@ -213,7 +211,7 @@
+ 
+   ParsedQuery visit(Parser::SelectQueryContext* ctx);
+ 
+-  SubQueryAndMaybeValues visit(Parser::SubSelectContext* ctx);
++  parsedQuery::Subquery visit(Parser::SubSelectContext* ctx);
+ 
+   parsedQuery::SelectClause visit(Parser::SelectClauseContext* ctx);
+ 

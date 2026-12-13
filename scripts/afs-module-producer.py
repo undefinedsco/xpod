@@ -13,6 +13,7 @@ import time
 
 REPOSITORY = 'undefinedsco/xpod'
 WORKFLOW = '.github/workflows/agentfs-module-mounted-acceptance.yml'
+WORKFLOWS = (WORKFLOW, '.github/workflows/module-release.yml')
 
 
 def load(file, name):
@@ -51,9 +52,10 @@ def context(repo, environment, source):
     run_id, attempt = int(environment['GITHUB_RUN_ID']), int(environment['GITHUB_RUN_ATTEMPT'])
     valid_sha = lambda value: isinstance(value, str) and len(value) == 40 and all(c in '0123456789abcdef' for c in value)
     workflow_ref, workflow_sha = environment.get('GITHUB_WORKFLOW_REF', ''), environment.get('GITHUB_WORKFLOW_SHA', '')
-    if not valid_sha(head) or not valid_sha(source['sha']) or not valid_sha(workflow_sha) or run_id < 1 or attempt < 1 or not workflow_ref.startswith(REPOSITORY + '/' + WORKFLOW + '@'):
+    workflow = next((path for path in WORKFLOWS if workflow_ref.startswith(REPOSITORY + '/' + path + '@')), None)
+    if not valid_sha(head) or not valid_sha(source['sha']) or not valid_sha(workflow_sha) or run_id < 1 or attempt < 1 or workflow is None:
         raise ValueError('Immutable AFS workflow run identity missing')
-    return dict(repository=REPOSITORY, workflowPath=WORKFLOW, workflowRef=workflow_ref, workflowSha=workflow_sha,
+    return dict(repository=REPOSITORY, workflowPath=workflow, workflowRef=workflow_ref, workflowSha=workflow_sha,
                 runId=run_id, runAttempt=attempt, event=event_name, runHeadSha=head,
                 githubSha=source['sha'], actualCheckoutSha=source['sha'])
 

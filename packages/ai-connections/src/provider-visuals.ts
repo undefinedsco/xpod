@@ -1,3 +1,4 @@
+import { PROVIDER_LABELS, providerPresentation } from './contract/provider-catalog'
 import type { AiConnectionsProvider } from './contract/ai-connections-client'
 
 const openaiAvatar =
@@ -47,4 +48,9 @@ export function getProviderAvatar(provider: AiConnectionsProvider | string): str
 
 export function getProviderAvatarBackground(provider: AiConnectionsProvider | string): string | undefined {
   return providerAvatarBackgrounds[provider as AiConnectionsProvider]
+}
+
+export function getProviderMark(provider: AiConnectionsProvider): string {
+  const presentation = providerPresentation(provider)
+  return presentation?.mark ?? (PROVIDER_LABELS[provider] ?? provider).slice(0, 1).toUpperCase()
 }

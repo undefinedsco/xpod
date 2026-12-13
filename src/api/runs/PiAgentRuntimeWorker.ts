@@ -5,7 +5,10 @@ import type { RunExecutionInput } from './RunExecutionBackend';
 
 type WorkerPayload = {
   input: RunExecutionInput;
-  options?: Pick<PiAgentRuntimeDriverOptions, 'persistPiSessions' | 'sessionRootDir' | 'gatewayTransport'>;
+  options?: Pick<
+    PiAgentRuntimeDriverOptions,
+    'persistPiSessions' | 'sessionRootDir' | 'gatewayTransport' | 'sandboxedReadOnlyBash'
+  >;
 };
 
 async function readStdin(): Promise<string> {

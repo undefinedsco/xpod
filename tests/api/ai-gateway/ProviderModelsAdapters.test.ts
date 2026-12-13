@@ -9,7 +9,6 @@ import type { KeyWrapContext, KeyWrapper, WrappedDataKey } from '../../../src/ap
 import type { ProviderSecret } from '../../../src/api/ai-gateway/credentials/CredentialVault';
 import {
   AnthropicModelsAdapter,
-  CodexSubscriptionModelsAdapter,
   OpenAiCompatibleModelsAdapter,
   ProviderModelsFetchError,
   ProviderModelsResponseError,
@@ -129,59 +128,6 @@ function offeringFixture(input: {
 }
 
 describe('ProviderModelsAdapters', () => {
-  it('uses the declared Codex compatibility version without a caller override', async () => {
-    const fetch = jsonFetch((url) => {
-      expect(url).toBe('https://chatgpt.com/backend-api/codex/models?client_version=0.160.0');
-      return { body: { models: [
-        { slug: 'gpt-6-sol', display_name: 'GPT-6-Sol', visibility: 'list' },
-        { slug: 'gpt-6.1-sol', display_name: 'GPT-6.1-Sol', visibility: 'list' },
-      ] } };
-    });
-    const adapter = new CodexSubscriptionModelsAdapter({ transport: new ProviderHttpTransport({ fetch }) });
-
-    await expect(adapter.fetch({
-      credential: { ...await credential('openai'), offeringId: 'official-subscription', authMode: 'deviceCodeOAuth' },
-      secret: { accessToken: 'codex-access-token' },
-    })).resolves.toEqual([
-      { id: 'gpt-6-sol', displayName: 'GPT-6-Sol' },
-      { id: 'gpt-6.1-sol', displayName: 'GPT-6.1-Sol' },
-    ]);
-  });
-
-  it('discovers only visible ChatGPT Codex subscription models', async () => {
-    const fetch = jsonFetch((url, init) => {
-      expect(url).toBe('https://chatgpt.com/backend-api/codex/models?client_version=0.3.71');
-      const headers = new Headers(init?.headers);
-      expect(headers.get('authorization')).toBe('Bearer codex-access-token');
-      expect(headers.get('chatgpt-account-id')).toBe('account-1');
-      expect(headers.get('originator')).toBe('xpod');
-      return {
-        body: {
-          models: [
-            { slug: 'gpt-5.6-sol', display_name: 'GPT-5.6-Sol', visibility: 'list' },
-            { slug: 'codex-auto-review', display_name: 'Codex Auto Review', visibility: 'hide' },
-            { slug: 'not-in-picker', visibility: 'none' },
-            { slug: 'missing-visibility' },
-            { slug: 'unknown-visibility', visibility: 'future' },
-          ],
-        },
-      };
-    });
-    const adapter = new CodexSubscriptionModelsAdapter({
-      clientVersion: '0.3.71',
-      transport: new ProviderHttpTransport({ fetch }),
-    });
-
-    await expect(adapter.fetch({
-      credential: {
-        ...await credential('openai'),
-        offeringId: 'official-subscription',
-        authMode: 'deviceCodeOAuth',
-      },
-      secret: { accessToken: 'codex-access-token', accountId: 'account-1' },
-    })).resolves.toEqual([{ id: 'gpt-5.6-sol', displayName: 'GPT-5.6-Sol' }]);
-  });
-
   it('reuses one OpenAI models protocol handler across Provider metadata endpoints', async () => {
     const fetch = jsonFetch((url) => ({ body: { data: [{ id: url.includes('deepseek') ? 'deepseek-chat' : 'moonshot-v1' }] } }));
     const registry = createDefaultProviderRegistry();
@@ -231,6 +177,34 @@ describe('ProviderModelsAdapters', () => {
       },
       secret: { type: 'apiKey', apiKey: 'sk-kimi-token-plan' },
     })).resolves.toEqual([{ id: 'kimi-for-coding', modelType: 'chat' }]);
+  });
+
+  it('lists only the signed-in plan models, in provider order, with the plan access token', async () => {
+    const fetch = jsonFetch((url, init) => {
+      expect(url).toBe('https://api.openai.com/v1/models');
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer fixture-plan');
+      return { body: { models: [
+        { slug: 'fixture-z', id: 'unrelated-id', display_name: 'First', visibility: 'list' },
+        { slug: 'fixture-hidden', visibility: 'hide' },
+        { slug: 'fixture-unknown', display_name: 'Unknown' },
+        { slug: 'fixture-a', display_name: 'Second', visibility: 'list' },
+      ] } };
+    });
+    const adapter = new OpenAiCompatibleModelsAdapter({ protocol: 'chatgpt-plan-models', fetchImpl: fetch });
+    const connection = { ...await credential('openai'), baseUrl: 'https://unsafe.example/v1' };
+
+    await expect(adapter.fetch({
+      credential: connection,
+      secret: { apiKey: 'fixture-api-key', accessToken: 'fixture-plan' },
+    })).resolves.toEqual([
+      { id: 'fixture-z', displayName: 'First', modelType: 'chat' },
+      { id: 'fixture-a', displayName: 'Second', modelType: 'chat' },
+    ]);
+    await expect(adapter.fetch({
+      credential: connection,
+      secret: { apiKey: 'fixture-api-key' },
+    })).rejects.toThrow('models_secret_missing');
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('discovers Ollama local models without sending an Authorization header', async () => {
@@ -771,6 +745,27 @@ describe('ProviderModelsService', () => {
     });
   });
 
+  it('refuses ephemeral discovery for an unadmitted subscription without a network call', async () => {
+    const fetch = jsonFetch(() => {
+      throw new Error('models must not be fetched for an unadmitted subscription');
+    });
+    const service = new ProviderModelsService({
+      vault: createVault(),
+      providerRegistry: createDefaultProviderRegistry(),
+      adapters: [],
+    });
+
+    await expect(service.listFromSecret({
+      webId: WEB_ID,
+      provider: 'openai',
+      offeringId: 'official-subscription',
+      credentialId: 'credentials.ttl#openai-oauth',
+      authMode: 'deviceCodeOAuth',
+      secret: { type: 'deviceCodeOAuth', accessToken: 'caller-access-token' },
+    })).rejects.toThrow('models_credential_not_found');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('requires an auth-capable caller supplied secret for ephemeral model discovery', async () => {
     const service = new ProviderModelsService({
       vault: createVault(),
@@ -1059,11 +1054,13 @@ describe('ProviderModelsService', () => {
                 credential: secondary.credentialIri,
                 source: 'kimi:/models',
                 status: 'available',
+                evidence: { modelType: 'chat' },
               },
               {
                 credential: tertiary.credentialIri,
                 source: 'kimi:/models',
                 status: 'available',
+                evidence: { modelType: 'chat' },
               },
             ],
           },
@@ -1078,6 +1075,7 @@ describe('ProviderModelsService', () => {
                 credential: secondary.credentialIri,
                 source: 'kimi:/models',
                 status: 'available',
+                evidence: { modelType: 'chat' },
               },
             ],
           },
@@ -1118,7 +1116,47 @@ describe('ProviderModelsService', () => {
       ],
       observedAt: '2026-08-06T00:00:00.000Z',
       source: 'kimi:/models',
+      complete: false,
     });
+  });
+
+  it('does not discover models for an unadmitted subscription and never opens its secret', async () => {
+    const vault = createVault();
+    const subscription: ModelsCredentialRecord = {
+      ...await credential('openai'),
+      authMode: 'deviceCodeOAuth',
+      offeringId: 'official-subscription',
+      encryptedSecret: await vault.seal(
+        { webId: WEB_ID },
+        'https://id.example/alice/.data/settings/credentials.ttl#openai',
+        'openai',
+        { type: 'deviceCodeOAuth', accessToken: 'stored-cli-token' },
+      ),
+    };
+    const open = vi.spyOn(vault, 'open');
+    const fetch = jsonFetch(() => {
+      throw new Error('models must not be fetched for an unadmitted subscription');
+    });
+    const repository = {
+      listProviderCredentials: vi.fn(async () => [subscription]),
+      getActiveCredential: vi.fn(async () => subscription),
+    };
+    const service = new ProviderModelsService({
+      vault,
+      providerRegistry: createDefaultProviderRegistry(),
+      credentialRepository: repository as never,
+      adapters: [],
+    });
+
+    // The stored row stays in the Pod; discovery reports it as unavailable rather
+    // than sending its token to a model endpoint.
+    await expect(service.list({ webId: WEB_ID, deployment: 'local', provider: 'openai' }))
+      .rejects.toThrow('models_credential_not_found');
+    await expect(service.list({
+      webId: WEB_ID, deployment: 'local', provider: 'openai', credentialIri: subscription.credentialIri,
+    })).rejects.toThrow('models_credential_not_found');
+    expect(open).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('resolves a requested non-default active credential through the repository list with auth', async () => {
@@ -1471,4 +1509,13 @@ describe('AiGatewayManagementHandler models routes', () => {
     expect(res.statusCode).toBe(503);
     expect(JSON.parse(res.body)).toEqual({ error: 'AI provider models service is not configured' });
   });
+});
+
+it('uses the declared Go models address instead of appending models to the Chat endpoint', async () => {
+  const transport = new ProviderHttpTransport();
+  const getJson = vi.spyOn(transport, 'getJson').mockResolvedValue({ data: [{ id: 'deepseek-v4.1-flash' }] });
+  const adapter = new OpenAiCompatibleModelsAdapter({ registry: createDefaultProviderRegistry(), transport });
+  const models = await adapter.fetch({ credential: { provider: 'custom', offeringId: 'opencode-go', authMode: 'apiKey', baseUrl: 'https://opencode.ai/inference/go/openai/v1' } as ModelsCredentialRecord, secret: { type: 'apiKey', apiKey: 'test-go-key' } });
+  expect(models.map((model) => model.id)).toEqual(['deepseek-v4.1-flash']);
+  expect(getJson).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://opencode.ai/inference/go/v1/models' }));
 });

@@ -67,7 +67,7 @@
     ]
   },
   "devDependencies": {
-    "@types/node": "^22.10.0",
+    "@types/node": "^24.10.1",
     "@undefineds.co/solid-sdk": "workspace:*",
     "electron": "33.4.11",
     "electron-builder": "^25.1.8",

@@ -103,6 +103,8 @@ for (const runtime of ['bun', 'node']) {
   if (sdk.stdout) console.log(sdk.stdout.trim());
   if (sdk.status !== 0 || sdk.signal) throw new Error('cli_official_sdk_peer_contract_failed:' + sdk.stderr);
 }
+// Public inventory expected from a clean standalone installation.
+const pristineModuleIds = new Set(['css', 'api', 'afs', 'claude-acp', 'codex-acp']);
 for (const runtime of ['bun', 'node']) {
   const bridge = spawnSync(runtime, ['--input-type=module', '-e', "import * as esm from '@undefineds.co/xpod-cli/client'; import { createRequire } from 'node:module'; const cjs = createRequire(import.meta.url)('@undefineds.co/xpod-cli/client'); const canonical=createRequire(import.meta.url)('@undefineds.co/xpod-client'); if (esm.CliCommandError !== cjs.CliCommandError || esm.authFetch !== canonical.authFetch || esm.CliCommandError !== canonical.CliCommandError || typeof esm.authFetch !== 'function') throw new Error('client bridge invalid');"], { cwd: consumer, env: environment, encoding: 'utf8' });
   if (bridge.status !== 0 || bridge.signal) throw new Error('cli_consumer_client_bridge_failed:' + bridge.stderr);
@@ -135,7 +137,11 @@ for (const runtime of ['bun', 'node']) {
     if (args[0] === 'auth' && !result.stdout.includes('auth status')) throw new Error('cli_consumer_auth_help_invalid');
     if (args[0] === 'module') {
       const output = JSON.parse(result.stdout);
-      if (!output.ok || output.data.length !== 3 || output.data.some(row => row.installed !== null)) throw new Error('cli_consumer_module_list_invalid');
+      if (!output.ok || !Array.isArray(output.data) || output.data.length !== pristineModuleIds.size ||
+          output.data.some(row => row?.installed !== null || !pristineModuleIds.has(row.id)) ||
+          new Set(output.data.map(row => row.id)).size !== pristineModuleIds.size) {
+        throw new Error('cli_consumer_module_list_invalid');
+      }
     }
     console.log(`CLI consumer ${runtime}: ${args.join(' ')} passed`);
   }

@@ -9,7 +9,8 @@
  * 所以我们需要对序列化的字符串进行转换。
  */
 
-import { PGlite } from '@electric-sql/pglite';
+import type { PGlite } from '@electric-sql/pglite';
+import { openPglite } from '../database/pglite';
 import { createHash } from 'node:crypto';
 import type { Term } from '@rdfjs/types';
 
@@ -272,8 +273,7 @@ export class PgQuintStore extends BaseQuintStore {
       return new PgExecutor(this.pgPool);
     } else {
       // 使用 PGLite
-      this.pglite = new PGlite(this.pgOptions.dataDir);
-      await this.pglite.waitReady;
+      this.pglite = await openPglite(this.pgOptions.dataDir);
       return new PgliteExecutor(this.pglite);
     }
   }

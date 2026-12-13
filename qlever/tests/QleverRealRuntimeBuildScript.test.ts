@@ -748,16 +748,18 @@ describe('QLever real upstream runtime smoke script', () => {
       'numeric_aggregate_json',
       'stored_numeric_aggregate_json',
     ]) {
-      expect(smoke).toContain(exactDatatype(result, 'int'));
+      expect(smoke).toContain(exactDatatype(result, 'integer'));
+      expect(smoke).not.toContain(exactDatatype(result, 'int'));
     }
     for (const result of [
       'numeric_aggregate_json',
       'stored_numeric_aggregate_json',
-      'stored_double_aggregate_json',
       'stored_double_arithmetic_json',
     ]) {
       expect(smoke).toContain(exactDatatype(result, 'decimal'));
     }
+    expect(smoke).toContain(exactDatatype('stored_double_aggregate_json', 'double'));
+    expect(smoke).not.toContain(exactDatatype('stored_double_aggregate_json', 'decimal'));
     expect(smoke).toContain(exactDatatype('stored_bool_projection_json', 'boolean'));
     expect(smoke).not.toContain('.find("http://www.w3.org/2001/XMLSchema#');
   });
@@ -820,26 +822,26 @@ describe('QLever real upstream runtime smoke script', () => {
     );
   });
 
-  it('uses QLever canonical lexical forms for integral double results', async () => {
+  it('uses the native lexical forms for integral decimal and typed double aggregates', async () => {
     const smoke = await generateSmokeSource('xpod-qlever-real-runtime-double-lexical-');
 
     expect(smoke).toContain(
-      'numeric_aggregate_json.find(R"("value":"2.0")")',
-    );
-    expect(smoke).toContain(
-      'stored_double_aggregate_json.find(R"("value":"4.0")")',
-    );
-    expect(smoke).toContain(
-      'stored_double_aggregate_json.find(R"("value":"2.0")")',
-    );
-    expect(smoke).not.toContain(
       'numeric_aggregate_json.find(R"("value":"2")")',
     );
-    expect(smoke).not.toContain(
+    expect(smoke).toContain(
       'stored_double_aggregate_json.find(R"("value":"4")")',
     );
-    expect(smoke).not.toContain(
+    expect(smoke).toContain(
       'stored_double_aggregate_json.find(R"("value":"2")")',
+    );
+    expect(smoke).not.toContain(
+      'numeric_aggregate_json.find(R"("value":"2.0")")',
+    );
+    expect(smoke).not.toContain(
+      'stored_double_aggregate_json.find(R"("value":"4.0")")',
+    );
+    expect(smoke).not.toContain(
+      'stored_double_aggregate_json.find(R"("value":"2.0")")',
     );
   });
 

@@ -221,6 +221,7 @@ export const xpodFirstPodErrors = {
 
 export function safeXpodRecoveryMessage(status?: number): string {
   if (status === 429) return '请求过多，请稍后再试。';
+  if (status === 503) return '邮件服务暂不可用，请稍后再试或联系管理员。';
   return '无法发送重置链接，请重试。';
 }
 
@@ -293,6 +294,7 @@ const accountPageCopy = {
     copyClientSecret: '复制 Client Secret',
     done: '完成',
     noCredentials: '还没有客户端凭据。',
+    credentialsLoadFailed: '无法加载客户端凭据，请重试。',
     revokeCredential: '吊销凭据',
     securityTitle: '安全',
     passwordLabel: '密码',
@@ -355,6 +357,7 @@ const accountPageCopy = {
     copyClientSecret: 'Copy Client Secret',
     done: 'Done',
     noCredentials: 'No client credentials found.',
+    credentialsLoadFailed: 'Could not load client credentials. Try again.',
     revokeCredential: 'Revoke Credential',
     securityTitle: 'Security',
     passwordLabel: 'Password',

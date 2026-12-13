@@ -65,7 +65,9 @@ describe('AI Config API', () => {
   });
 
   test('runs bounded chat and embedding model probes', async () => {
-    const fetch = mock(async () => Response.json({ ok: true })) as typeof globalThis.fetch;
+    const fetch = mock(async (input: RequestInfo | URL) => Response.json(String(input).endsWith('/embeddings')
+      ? { data: [{ embedding: [0, 0.1] }] }
+      : { choices: [{ message: { content: 'OK' } }] })) as typeof globalThis.fetch;
     await testAiConfigModel(fetch, { id: 'qwen-vl', capabilities: ['chat'] });
     expect(fetch).toHaveBeenNthCalledWith(1, `${CURRENT_ORIGIN}/v1/chat/completions`, expect.objectContaining({
       method: 'POST', body: JSON.stringify({ model: 'qwen-vl', messages: [{ role: 'user', content: 'Reply OK.' }], max_tokens: 1, stream: false }),
@@ -74,6 +76,16 @@ describe('AI Config API', () => {
     expect(fetch).toHaveBeenNthCalledWith(2, `${CURRENT_ORIGIN}/v1/embeddings`, expect.objectContaining({
       method: 'POST', body: JSON.stringify({ model: 'embed-v1', input: 'xpod readiness probe' }),
     }));
+  });
+
+  test('requires a valid result even when the model probe returned HTTP 200', async () => {
+    const probe = (payload: unknown) => (async () => Response.json(payload)) as typeof globalThis.fetch;
+    await expect(testAiConfigModel(probe({ choices: [] }), { id: 'linx', capabilities: ['chat'] }))
+      .rejects.toThrow('no chat content');
+    await expect(testAiConfigModel(probe({ choices: [{ message: { content: ' ' } }] }), { id: 'linx', capabilities: ['chat'] }))
+      .rejects.toThrow('no chat content');
+    await expect(testAiConfigModel(probe({ data: [{ embedding: [0, 'wrong'] }] }), { id: 'embed-v1', capabilities: ['embedding'] }))
+      .rejects.toThrow('no valid embedding');
   });
 
   test('fails closed when no current browser origin is available', async () => {

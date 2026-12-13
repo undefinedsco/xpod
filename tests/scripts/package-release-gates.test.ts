@@ -128,8 +128,8 @@ describe('package release gates', () => {
     expect(result.stdout).toContain('[consumer-smoke] package-only ok:');
   });
 
-  it('still rejects a full runtime smoke without the native optional runtime', () => {
-    const consumerRoot = createConsumerFixture('qlever-consumer');
+  it('requires the installed RDF conformance runner for a full runtime smoke', () => {
+    const consumerRoot = createConsumerFixture('rdf-consumer');
     const result = spawnSync(process.execPath, [
       path.join(repoRoot, 'scripts', 'package-consumer-smoke.cjs'),
       consumerRoot,
@@ -139,12 +139,12 @@ describe('package release gates', () => {
       env: {
         ...process.env,
         XPOD_QLEVER_LOCAL_RUNTIME_COMMAND: '',
-        XPOD_QLEVER_SEMANTIC_FIXTURE_PATH: '',
+        XPOD_QLEVER_SEMANTIC_FIXTURE_PATH: path.join(repoRoot, 'qlever/tests/fixtures/qlever-semantic-conformance.cjs'),
       },
     });
 
     expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain('Installed package is missing its platform QLever runtime');
+    expect(result.stderr).toContain('Installed package is missing its RDF conformance runner');
   });
 
   it('builds UI artifacts before unit tests read generated static assets', () => {

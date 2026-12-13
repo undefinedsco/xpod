@@ -51,7 +51,7 @@ describe('QLever planner lazy execution path', () => {
       await writeFile(path.join(qleverSource, 'src/parser/ExternalValuesQuery.h'), '#pragma once\n#include "parser/ParsedQuery.h"\n', 'utf8');
       await writeFile(path.join(qleverSource, 'src/parser/RdfParser.h'), fakeRdfParserHeader, 'utf8');
       await writeFile(path.join(qleverSource, 'src/parser/SparqlTriple.h'), fakeSparqlTripleHeader, 'utf8');
-      await writeFile(path.join(qleverSource, 'src/parser/SparqlParser.h'), '#pragma once\n#include <string>\n#include <vector>\n#include "parser/ParsedQuery.h"\nclass EncodedIriManager;\nnamespace ad_utility { class BlankNodeManager; }\nclass SparqlParser { public: static ParsedQuery parseQuery(const void*, std::string query) { if (query.find("?tail") != std::string::npos) return ParsedQuery::objectSubjectJoinSelect(); return ParsedQuery::minimalSelect(); } static std::vector<ParsedQuery> parseUpdate(ad_utility::BlankNodeManager*, EncodedIriManager*, std::string) { return {}; } };\n', 'utf8');
+      await writeFile(path.join(qleverSource, 'src/parser/SparqlParser.h'), '#pragma once\n#include <string>\n#include <vector>\n#include "parser/ParsedQuery.h"\nclass EncodedIriManager;\nnamespace ad_utility { class BlankNodeManager; }\nclass SparqlParser { public: static ParsedQuery parseQuery(const void*, std::string query) { if (query.find("?tail") != std::string::npos) return ParsedQuery::objectSubjectJoinSelect(); if (query.find("<urn:o>") != std::string::npos) return ParsedQuery::wildcardSubjectSelect(query.find("VALUES") != std::string::npos); return ParsedQuery::minimalSelect(); } static std::vector<ParsedQuery> parseUpdate(ad_utility::BlankNodeManager*, EncodedIriManager*, std::string) { return {}; } };\n', 'utf8');
       await writeFile(path.join(qleverSource, 'src/parser/TokenizerCtre.h'), fakeTokenizerCtreHeader, 'utf8');
       await writeFile(path.join(qleverSource, 'src/util/CancellationHandle.h'), fakeCancellationHandleHeader, 'utf8');
       await writeFile(path.join(qleverSource, 'src/global/RuntimeParameters.h'), `
@@ -192,6 +192,7 @@ class LocalVocabEntry {
   bool isIri() const { return kind_ == Kind::Iri; }
   bool isLiteral() const { return kind_ == Kind::Literal; }
   std::string_view getIriContent() const { return value_; }
+  std::string_view getIri() const { return value_; }
   std::string_view getLiteralContent() const { return value_; }
   bool hasLanguageTag() const { return !language_.empty(); }
   std::string_view getLanguageTag() const { return language_; }
@@ -616,6 +617,13 @@ class LazyLocalVocabOperation final : public Operation {
         Id::fromBits(20),
         Id::makeFromLocalVocabIndex(second_index),
         Id::makeFromBlankNodeIndex(blank_index)});
+    const auto generated_blank = second_vocab.getIndexAndAddIfNotContained(
+        LocalVocabEntry::iri("urn:xpod:test-blank/_:generated-label"));
+    const auto ordinary_iri = second_vocab.getIndexAndAddIfNotContained(
+        LocalVocabEntry::iri("urn:ordinary"));
+    second_table.push_back({
+        Id::fromBits(20), Id::makeFromLocalVocabIndex(generated_blank),
+        Id::makeFromLocalVocabIndex(ordinary_iri)});
     std::vector<Result::IdTableVocabPair> chunks;
     chunks.push_back({std::move(first_table), std::move(first_vocab)});
     chunks.push_back({std::move(second_table), std::move(second_vocab)});
@@ -806,6 +814,29 @@ int main() {
   if (json.find("999") != std::string_view::npos) return 7;
   if (profile.find("planner lazy IndexScan") == std::string_view::npos) return 8;
 
+  constexpr std::string_view wildcard_query = "SELECT * WHERE { ?s <urn:p> <urn:o> }";
+  xpod_qlever_query_request wildcard_request = {};
+  wildcard_request.sparql = {wildcard_query.data(), wildcard_query.size()};
+  xpod_qlever_query_result wildcard_result = {};
+  status = xpod_qlever_adapter_query_request(adapter, &wildcard_request, &wildcard_result);
+  std::string_view wildcard_json(
+      wildcard_result.result_json.data, wildcard_result.result_json.size);
+  if (status != XPOD_RDF_STATUS_OK) return 17;
+  if (wildcard_json.find("urn:s") == std::string_view::npos) return 18;
+  if (wildcard_json.find("urn:p") != std::string_view::npos ||
+      wildcard_json.find("urn:o") != std::string_view::npos) return 19;
+
+  constexpr std::string_view values_query =
+      "SELECT * WHERE { ?s <urn:p> <urn:o> } VALUES (?s ?p) { (UNDEF <urn:p>) }";
+  wildcard_request.sparql = {values_query.data(), values_query.size()};
+  status = xpod_qlever_adapter_query_request(adapter, &wildcard_request, &wildcard_result);
+  std::string_view values_json(
+      wildcard_result.result_json.data, wildcard_result.result_json.size);
+  if (status != XPOD_RDF_STATUS_OK) return 20;
+  if (values_json.find(R"("vars":["s","p"])") == std::string_view::npos) return 21;
+  if (values_json.find("urn:p") == std::string_view::npos ||
+      values_json.find("urn:o") != std::string_view::npos) return 22;
+
   xpod_qlever_query_result vocab_result = {};
   xpod_qlever_query_request vocab_request = {};
   vocab_request.sparql = {"SELECT ?s ?tail WHERE { ?hidden ?p ?s . ?s ?p2 ?tail }", 56};
@@ -819,6 +850,8 @@ int main() {
   if (vocab_json.find("urn:s") != std::string_view::npos) return 14;
   if (vocab_json.find(R"("type":"bnode")") == std::string_view::npos) return 15;
   if (vocab_json.find("qlever-local-77") == std::string_view::npos) return 16;
+  if (vocab_json.find(R"("type":"bnode","value":"generated-label")") == std::string_view::npos) return 23;
+  if (vocab_json.find(R"("type":"uri","value":"urn:ordinary")") == std::string_view::npos) return 24;
   xpod_qlever_adapter_destroy(adapter);
   return 0;
 }

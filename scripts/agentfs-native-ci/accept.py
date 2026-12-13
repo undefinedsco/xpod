@@ -592,7 +592,7 @@ def main():
     if 'commit-hash: 5c543b0b8c73c7b72bc8284ced4fb22ead15734d' not in version:
         raise RuntimeError('Dated compiler identity drift')
     node = shutil.which('node')
-    if subprocess.check_output([node, '--version'], text=True).strip() != 'v22.21.1':
+    if subprocess.check_output([node, '--version'], text=True).strip() != 'v24.23.0':
         raise RuntimeError('External Node version drift')
     for runtime in [node, bun]:
         if subprocess.check_output([runtime, '-p', 'process.arch'], text=True).strip() != arch:
@@ -856,7 +856,7 @@ def verify_linux_runtime_materials(read, final, arch):
     status = assert_status_ready(read('runtime-status.raw.log').decode(), 'linux',
                                 Path(runtime.get('status', {}).get('helperPath', '')), expected_pending=0)
     if final.get('bookwormImage') != BOOKWORM_IMAGE or metadata.get('record') != runtime \
-            or runtime.get('nodeVersion') != 'v22.21.1' or read('runtime-node-version.raw.log').decode().strip() != 'v22.21.1' \
+            or runtime.get('nodeVersion') != 'v24.23.0' or read('runtime-node-version.raw.log').decode().strip() != 'v24.23.0' \
             or runtime.get('bunAbsentFromPath') is not True or runtime.get('runtime') != 'node' \
             or runtime.get('status') != status or runtime.get('neededSonames') != sonames or runtime.get('ldd') != loaded \
             or runtime.get('highestGlibcRequirement') != f'{highest[0]}.{highest[1]}':

@@ -11,6 +11,24 @@ export interface WindowRecoveryWebContents {
 const ERR_ABORTED = -3
 
 /**
+ * Whether a main-frame `did-navigate` committed a real, successful HTTP document.
+ *
+ * `did-navigate` is emitted only for main-frame navigations and carries the
+ * committed response's status code. Electron reports `-1` for non-HTTP
+ * navigations and may omit the code for synthetic events; those are not commits
+ * of a usable product document. Only a 2xx response is strong enough to clear
+ * failed-load recovery: a Chromium error document emits `did-finish-load` (with
+ * `getURL()` still reporting the requested target) but never a successful
+ * `did-navigate`.
+ */
+export function isSuccessfulHttpCommit(httpResponseCode: number | undefined): boolean {
+  return typeof httpResponseCode === 'number'
+    && Number.isInteger(httpResponseCode)
+    && httpResponseCode >= 200
+    && httpResponseCode < 300
+}
+
+/**
  * Tracks whether the retained desktop window currently shows a broken page.
  *
  * Xpod keeps its BrowserWindow alive across hide/show cycles, so a window that
@@ -25,8 +43,20 @@ export class DesktopWindowRecovery {
 
   public constructor(private readonly autoReloadCooldownMs = 15_000) {}
 
-  public handleDidFinishLoad(): void {
+  /**
+   * Clears a recorded main-frame failure only when a real document committed.
+   *
+   * `did-finish-load` is deliberately not used here: Electron also emits it for
+   * the Chromium error page left behind by a refused connection, while
+   * `webContents.getURL()` still reports the requested target. A successful
+   * `did-navigate` HTTP response is the event that proves the requested page
+   * actually committed, so a pending recovery for the broken page must stand
+   * down.
+   */
+  public handleDidNavigate(httpResponseCode: number | undefined): boolean {
+    if (!isSuccessfulHttpCommit(httpResponseCode)) return false
     this.mainFrameFailed = false
+    return true
   }
 
   /** Reports whether this handler recorded a main-frame failure worth recovering. */
@@ -55,8 +85,8 @@ export class DesktopWindowRecovery {
    *
    * A recovery waits on the runtime, the cooldown, issuer discovery and cache
    * invalidation. Any of those can outlive the failure: once a different document
-   * finishes loading, `handleDidFinishLoad` clears the flag and the pending reload
-   * must stand down instead of replacing the page the user is now on.
+   * commits a successful navigation, `handleDidNavigate` clears the flag and the
+   * pending reload must stand down instead of replacing the page the user is now on.
    */
   public needsRecovery(): boolean {
     return this.mainFrameFailed
@@ -113,9 +143,11 @@ export interface FailedLoadRecoveryInput {
  * The waits below (runtime reachability, the reload cooldown, issuer discovery and
  * the navigation-cache clear inside `load`) can each outlive the original failure:
  * the gateway becoming reachable is exactly what lets an in-flight page commit.
- * A committed page calls `handleDidFinishLoad`, which clears the SAME
+ * A committed page calls `handleDidNavigate`, which clears the SAME
  * `mainFrameFailed` flag this recovery is gated on, so every later step stands
- * down instead of replacing the live page.
+ * down instead of replacing the live page. A Chromium error document does NOT
+ * clear the flag: it only produces `did-finish-load`, never a successful
+ * `did-navigate`, so recovery still reloads once the gateway is reachable.
  *
  * @returns true only when a navigation was actually issued.
  */

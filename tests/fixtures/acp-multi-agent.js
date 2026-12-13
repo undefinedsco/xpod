@@ -36,8 +36,8 @@ function emitChunk(text) {
     params: {
       sessionId,
       update: {
-        type: 'agent_message_chunk',
-        content: { content: { type: 'text', text } },
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text },
       },
     },
   });

@@ -16,6 +16,17 @@ export {
   type RememberedIdentity,
 } from './PodSignIn'
 export {
+  isLoopbackHostname,
+  mergePodProviders,
+  providerLabelFromUrl,
+  readRememberedProviders,
+  rememberProvider,
+  removeRememberedProvider,
+  validateIssuerUrl,
+  type PodProviderOption,
+  type ValidateIssuerUrlResult,
+} from './provider-registry'
+export {
   IdpNoWebIdView,
   IdpRegisterView,
   IdpSignInView,

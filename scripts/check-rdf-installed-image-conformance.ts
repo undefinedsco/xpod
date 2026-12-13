@@ -167,6 +167,10 @@ async function main(): Promise<void> {
     }
     const local = JSON.parse(readFileSync(sqliteArtifact, 'utf8')) as InstalledReport;
     const cloud = JSON.parse(readFileSync(pgArtifact, 'utf8')) as InstalledReport;
+    if (local.backend !== 'sqlite' || local.semantic.engine !== 'local-embedded-rdf3x-authority'
+      || cloud.backend !== 'pg-public' || cloud.semantic.engine !== 'pg-embedded-rdf3x-authority') {
+      throw new Error('Installed reports do not match their configured RDF authorities');
+    }
     const semanticParity = assertSemanticConformanceParity(local.semantic, cloud.semantic);
     if (JSON.stringify(local.search) !== JSON.stringify(cloud.search)) {
       throw new Error(`Local/public Cloud search mismatch\nlocal=${JSON.stringify(local.search)}\ncloud=${JSON.stringify(cloud.search)}`);

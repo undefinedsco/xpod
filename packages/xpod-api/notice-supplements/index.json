@@ -1,0 +1,901 @@
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "name": "@earendil-works/pi-agent-core",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-agent-core/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.7.0.tgz",
+        "archiveIntegrity": "sha512-pLs/wTAcrUnKDILPHjnd7RiDZSotAhJ965LwVc8x37TeWF+k+vKPMmAW6Z1T8XMQuICbIYusjkT7K0lmjgQwrg==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-agent-core-1.7.0.tgz",
+          "bytes": 63442,
+          "sha256": "60a49caed275e32f899e14a2555caf15944f01e8505a7bf889e14fa8550b2638"
+        },
+        "metadata": {
+          "path": "originals/pi-agent-core-1.7.0.json",
+          "bytes": 2806,
+          "sha256": "7dee14876ef6458ae28692c2a168616a73cbb1b2fc705d8ca07dfdf66ba06175"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/agent",
+        "archive": {
+          "path": "originals/pi-1.7.0-license-git-objects.tar.gz",
+          "bytes": 2054,
+          "sha256": "1575888e16a1c21608b3b5c7c4f1abd7292626d6c2aa2d80d90228bca8c24712"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-agent-core",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-agent-core-1.7.0-attestation.json",
+            "bytes": 14793,
+            "sha256": "3269ab8a60ec58225856cd632b7f18e71f7e7e9e1d67dcf7f88d6e74a4d99118"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ]
+    },
+    {
+      "name": "@earendil-works/pi-ai",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-ai/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.7.0.tgz",
+        "archiveIntegrity": "sha512-iKryMlUYniwWbU7YU0uS7W0+cGd9c6oJ6PzRLOn8j4+1njG4c+BQq1cNawctx/npDqGeOx8ME7Gkgl6K6arPuw==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-ai-1.7.0.tgz",
+          "bytes": 929576,
+          "sha256": "d0dd546e7c7c1dfdab6582be8a177ed1184cc857b6a876d3ef576a1cc8088a12"
+        },
+        "metadata": {
+          "path": "originals/pi-ai-1.7.0.json",
+          "bytes": 4623,
+          "sha256": "0b95a1c2cf3015fc0c7227745ffc7c731877f5ab5df97d54ab3703bf1e6bd94c"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/ai",
+        "archive": {
+          "path": "originals/pi-1.7.0-license-git-objects.tar.gz",
+          "bytes": 2054,
+          "sha256": "1575888e16a1c21608b3b5c7c4f1abd7292626d6c2aa2d80d90228bca8c24712"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-ai",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-ai-1.7.0-attestation.json",
+            "bytes": 14761,
+            "sha256": "8a3f79c5f519bc9d95c221cfb7200a9ca8f43e6c0bc7a967552f097fc00466aa"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ]
+    },
+    {
+      "name": "@earendil-works/pi-codemode",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-codemode/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-codemode/-/pi-codemode-1.7.0.tgz",
+        "archiveIntegrity": "sha512-fhCoh8TLxhdRTOWSEplwp39Uv+JTsu9pCqtgu9gorO8zcaw92vsbVI/G89yFs92csTo2+yB7EsJq/+725Vj+eA==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-codemode-1.7.0.tgz",
+          "bytes": 106951,
+          "sha256": "423b548f690cab0800d1fccf0bb034108cf535652a5072e0bf35f84ed0a919d1"
+        },
+        "metadata": {
+          "path": "originals/pi-codemode-1.7.0.json",
+          "bytes": 3306,
+          "sha256": "a3a9b4baf16f30e2a7b74d95091bd4632a268fc5ead3e88f6226c5d0f7bab571"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/codemode",
+        "archive": {
+          "path": "originals/pi-1.7.0-license-git-objects.tar.gz",
+          "bytes": 2054,
+          "sha256": "1575888e16a1c21608b3b5c7c4f1abd7292626d6c2aa2d80d90228bca8c24712"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-codemode",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-codemode-1.7.0-attestation.json",
+            "bytes": 14685,
+            "sha256": "4ea45c22a189a34d84818c94407eb83e0628b05d2482fd489a0deba3a9f535d2"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ]
+    },
+    {
+      "name": "@earendil-works/pi-coding-agent",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-coding-agent/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.7.0.tgz",
+        "archiveIntegrity": "sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-coding-agent-1.7.0.tgz",
+          "bytes": 8016090,
+          "sha256": "cb031ff39b75d042797d748033987dd9c0e567373397172c0b4ed661d0bf4824"
+        },
+        "metadata": {
+          "path": "originals/pi-coding-agent-1.7.0.json",
+          "bytes": 5485,
+          "sha256": "eeff3541c2ec42fa0c2291ef0fb5ab48f07538063065a7da12bb94d2a2479868"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/coding-agent",
+        "archive": {
+          "path": "originals/pi-1.7.0-license-git-objects.tar.gz",
+          "bytes": 2054,
+          "sha256": "1575888e16a1c21608b3b5c7c4f1abd7292626d6c2aa2d80d90228bca8c24712"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-coding-agent",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-coding-agent-1.7.0-attestation.json",
+            "bytes": 14845,
+            "sha256": "7f94b2207c6cc5a0b27e52491091f3d241feeb5bdacc35577c17231d3a201bb6"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ]
+    },
+    {
+      "name": "@earendil-works/pi-mcp",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-mcp/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-mcp/-/pi-mcp-1.7.0.tgz",
+        "archiveIntegrity": "sha512-ScsDjuFXjT9eKioD5oyZqofDXtaWCMhCBa+1aDSh7WmRACLsohfGQJtAX1rv5OmEbaerrRPgyD5jgwJFBjTFNw==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-mcp-1.7.0.tgz",
+          "bytes": 158733,
+          "sha256": "c6e771cdd17d01470f2e38295c5c29de66077fd245f3a84d98f82682b6abc977"
+        },
+        "metadata": {
+          "path": "originals/pi-mcp-1.7.0.json",
+          "bytes": 2936,
+          "sha256": "cd2640da3d98a873246e2f13ee7c0229a0698bad652d3ac11646f67274489e5d"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/mcp",
+        "archive": {
+          "path": "originals/pi-1.7.0-license-git-objects.tar.gz",
+          "bytes": 2054,
+          "sha256": "1575888e16a1c21608b3b5c7c4f1abd7292626d6c2aa2d80d90228bca8c24712"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-mcp",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-mcp-1.7.0-attestation.json",
+            "bytes": 14853,
+            "sha256": "96f06c8f858f7a09c0a40582eccca8c1440ab4e1dce0a2b6327d86a7b586914e"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ]
+    },
+    {
+      "name": "@earendil-works/pi-schema",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-schema/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-schema/-/pi-schema-1.7.0.tgz",
+        "archiveIntegrity": "sha512-skji4McLg9jum3NFWzFa/4QRGEZhMGnSi3QL8b9VljJkc/QopH2/BFuGKI+VcEwYzKGwsd0I8RzvXGnZGfGltQ==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-schema-1.7.0.tgz",
+          "bytes": 145254,
+          "sha256": "37a41ff7758ce75da128176954d0c1b4db3892a5d476ec1649dcbdb51dfd313c"
+        },
+        "metadata": {
+          "path": "originals/pi-schema-1.7.0.json",
+          "bytes": 3009,
+          "sha256": "e12e49b5daaa338b6cd605196986c94626510c0fa5c6ef69a0ebb523ad528cca"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/schema",
+        "archive": {
+          "path": "originals/pi-1.7.0-license-git-objects.tar.gz",
+          "bytes": 2054,
+          "sha256": "1575888e16a1c21608b3b5c7c4f1abd7292626d6c2aa2d80d90228bca8c24712"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-schema",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-schema-1.7.0-attestation.json",
+            "bytes": 14773,
+            "sha256": "0d7112dd52eb16145c63c9640e3fa04ed0de4e59137952bc0b6b2bdc62386aa6"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ]
+    },
+    {
+      "name": "@earendil-works/pi-telemetry",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-telemetry/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-telemetry/-/pi-telemetry-1.7.0.tgz",
+        "archiveIntegrity": "sha512-QZkngqktohuFZ2TZuJSXDuUntld4sCMW1tkUPaD4moMEX/z1lwcjycXnd9ChO9HNxm/Jfo+UTiC+N2hkAF9b0w==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-telemetry-1.7.0.tgz",
+          "bytes": 51971,
+          "sha256": "43e8a99697b3b0e3f8acc78e173d026b554dae1fac3316adba0721c914b48fcf"
+        },
+        "metadata": {
+          "path": "originals/pi-telemetry-1.7.0.json",
+          "bytes": 2908,
+          "sha256": "eaa59a319d9d486554f15353fdf97bc3dd779f7b0fa32d45b9c75880fd33b930"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/telemetry",
+        "archive": {
+          "path": "originals/pi-1.7.0-license-git-objects.tar.gz",
+          "bytes": 2054,
+          "sha256": "1575888e16a1c21608b3b5c7c4f1abd7292626d6c2aa2d80d90228bca8c24712"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-telemetry",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-telemetry-1.7.0-attestation.json",
+            "bytes": 14829,
+            "sha256": "f2d1eff827226e8d4076aa0b437119cc2d35bd8b1d8ee89c81fcdbb09bd34059"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ]
+    },
+    {
+      "name": "@earendil-works/pi-tui",
+      "version": "1.7.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40earendil-works%2Fpi-tui/1.7.0",
+        "archiveUrl": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-1.7.0.tgz",
+        "archiveIntegrity": "sha512-C6vkUYGTeDdl/cMIbFOabSEPMRy9HuaUV76PS2BhvSmWifO5y8Rz8/LgFWqGIIFS7RMqu0gdeEpdXfH8jIp05g==",
+        "sourceCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "noticeUrl": "https://raw.githubusercontent.com/earendil-works/pi/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+        "repositoryUrl": "https://github.com/earendil-works/pi"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/pi-tui-1.7.0.tgz",
+          "bytes": 557785,
+          "sha256": "6c7a96f2012685c3a6a4323bec7b06a46adb560e31d65e34e60fb4627d82d5b1"
+        },
+        "metadata": {
+          "path": "originals/pi-tui-1.7.0.json",
+          "bytes": 2919,
+          "sha256": "02710e88ca2420a4119af00900b0b450b0b41cb758b34fcfdf18c0b14771680b"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/earendil-works/pi",
+        "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "url": "https://codeload.github.com/earendil-works/pi/tar.gz/fb0fe823539f6d04850f6e34748c01f01f212e1f",
+        "packageDirectory": "packages/tui",
+        "archive": {
+          "path": "originals/pi-tui-1.7.0-release-git-objects.tar.gz",
+          "bytes": 52292,
+          "sha256": "f436a966551486a4990e555354754cca31619b51cc9489a9a50398aefa9fcba8"
+        },
+        "attestation": {
+          "policy": {
+            "repository": "earendil-works/pi",
+            "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
+            "workflow": ".github/workflows/build-binaries.yml",
+            "ref": "refs/tags/v1.7.0",
+            "packageName": "@earendil-works/pi-tui",
+            "packageVersion": "1.7.0"
+          },
+          "response": {
+            "path": "originals/pi-tui-1.7.0-attestation.json",
+            "bytes": 14569,
+            "sha256": "1d12ae5da28cc8316cb0162505bc4be734a523bb738a1b52b297f8e21d5540f6"
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "bytes": 34634,
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c"
+          }
+        },
+        "archiveFormat": "git-object-paths-v1"
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt",
+          "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
+        }
+      ],
+      "nativeHistory": {
+        "archive": {
+          "path": "originals/pi-tui-1.7.0-native-history-git-objects.tar.gz",
+          "bytes": 969624,
+          "sha256": "56cac06e9d5c4e8b77751d846d6d005163e6fc007b71f12127787f19da2ee4cd"
+        }
+      }
+    },
+    {
+      "name": "@inrupt/oidc-client-ext",
+      "version": "3.1.1",
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/844fb3d1fcba1b7b2c04887fa108174167fe4ba40e5a4c6e67490c3b71731b49.txt",
+          "sha256": "844fb3d1fcba1b7b2c04887fa108174167fe4ba40e5a4c6e67490c3b71731b49"
+        }
+      ],
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40inrupt%2Foidc-client-ext/3.1.1",
+        "archiveUrl": "https://registry.npmjs.org/@inrupt/oidc-client-ext/-/oidc-client-ext-3.1.1.tgz",
+        "archiveIntegrity": "sha512-vftKD2u5nufZTFkdUDMS3Uxj5xNQwArP11OFaALFkq6/3RwCAhe3lwOv8hNzL7Scv98T+KbAErBM0TwGGrS69g==",
+        "gitHead": "94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "noticeUrl": "https://codeload.github.com/inrupt/solid-client-authn-js/tar.gz/94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "repositoryUrl": "https://github.com/inrupt/solid-client-authn-js"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/inrupt-oidc-client-ext-3.1.1.tgz",
+          "bytes": 19556,
+          "sha256": "236cdfe76e8508585d45bd6b962e1a97a112a401f2ce23e14e8dd57df3d159e5"
+        },
+        "metadata": {
+          "path": "originals/inrupt-oidc-client-ext-3.1.1.json",
+          "bytes": 3210,
+          "sha256": "eb247cc29a49f4a40bcb4bd43422d15348e227520e9114e96999a43e5f3043db"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/inrupt/solid-client-authn-js",
+        "commit": "94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "url": "https://codeload.github.com/inrupt/solid-client-authn-js/tar.gz/94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "packageDirectory": "",
+        "archive": {
+          "path": "originals/inrupt-solid-client-authn-3.1.1-source.tar.gz",
+          "bytes": 1570312,
+          "sha256": "133deb71656abf36e351b7916d6abfe2aa3608c7405c9a566d48ee3802105909"
+        }
+      }
+    },
+    {
+      "name": "@inrupt/solid-client-authn-core",
+      "version": "3.1.1",
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/844fb3d1fcba1b7b2c04887fa108174167fe4ba40e5a4c6e67490c3b71731b49.txt",
+          "sha256": "844fb3d1fcba1b7b2c04887fa108174167fe4ba40e5a4c6e67490c3b71731b49"
+        }
+      ],
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40inrupt%2Fsolid-client-authn-core/3.1.1",
+        "archiveUrl": "https://registry.npmjs.org/@inrupt/solid-client-authn-core/-/solid-client-authn-core-3.1.1.tgz",
+        "archiveIntegrity": "sha512-1oDSQCh/pVtPlTyvLQ2uwHo+hpLJF7izg82tjB+Ge8jqGYwkQyId0BrfncpCk//uJXxgRIcfAQp2MhXYbZo80Q==",
+        "gitHead": "94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "noticeUrl": "https://codeload.github.com/inrupt/solid-client-authn-js/tar.gz/94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "repositoryUrl": "https://github.com/inrupt/solid-client-authn-js"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/inrupt-solid-client-authn-core-3.1.1.tgz",
+          "bytes": 74531,
+          "sha256": "23184dcebab342826845acebdfa7e67a08d85cc8e8fa6ed89ae998cae042881f"
+        },
+        "metadata": {
+          "path": "originals/inrupt-solid-client-authn-core-3.1.1.json",
+          "bytes": 3088,
+          "sha256": "827a151c8400ebf5da0497d1e89f78bf9f7a062a67b1863d681232780cc4be57"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/inrupt/solid-client-authn-js",
+        "commit": "94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "url": "https://codeload.github.com/inrupt/solid-client-authn-js/tar.gz/94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "packageDirectory": "",
+        "archive": {
+          "path": "originals/inrupt-solid-client-authn-3.1.1-source.tar.gz",
+          "bytes": 1570312,
+          "sha256": "133deb71656abf36e351b7916d6abfe2aa3608c7405c9a566d48ee3802105909"
+        }
+      }
+    },
+    {
+      "name": "@inrupt/solid-client-authn-node",
+      "version": "3.1.1",
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/844fb3d1fcba1b7b2c04887fa108174167fe4ba40e5a4c6e67490c3b71731b49.txt",
+          "sha256": "844fb3d1fcba1b7b2c04887fa108174167fe4ba40e5a4c6e67490c3b71731b49"
+        }
+      ],
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/%40inrupt%2Fsolid-client-authn-node/3.1.1",
+        "archiveUrl": "https://registry.npmjs.org/@inrupt/solid-client-authn-node/-/solid-client-authn-node-3.1.1.tgz",
+        "archiveIntegrity": "sha512-Xv+xFA2SG/wx2Yok4wmnwq2aIXjdE1pPc6Vx5JtucIm4sbqoxeXAf6xHW0vrxvILBETLMQzxNP+sLZtL/gfjQw==",
+        "gitHead": "94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "noticeUrl": "https://codeload.github.com/inrupt/solid-client-authn-js/tar.gz/94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "repositoryUrl": "https://github.com/inrupt/solid-client-authn-js"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/inrupt-solid-client-authn-node-3.1.1.tgz",
+          "bytes": 118749,
+          "sha256": "9d84408a5e3aa50d2bef117ebda9ba1d05b88b0b6d58434814a8c93decc52e44"
+        },
+        "metadata": {
+          "path": "originals/inrupt-solid-client-authn-node-3.1.1.json",
+          "bytes": 3285,
+          "sha256": "8454be732678396f1c3162ca2b636aaf583cbc6dfa8ce0bfbf4a48772f7b7725"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/inrupt/solid-client-authn-js",
+        "commit": "94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "url": "https://codeload.github.com/inrupt/solid-client-authn-js/tar.gz/94e54693a4fabf67c331c7b9af2bdb5e9d390992",
+        "packageDirectory": "",
+        "archive": {
+          "path": "originals/inrupt-solid-client-authn-3.1.1-source.tar.gz",
+          "bytes": 1570312,
+          "sha256": "133deb71656abf36e351b7916d6abfe2aa3608c7405c9a566d48ee3802105909"
+        }
+      }
+    },
+    {
+      "name": "@rubensworks/saxes",
+      "version": "6.0.1",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/@rubensworks%2Fsaxes/6.0.1",
+        "archiveUrl": "https://registry.npmjs.org/@rubensworks/saxes/-/saxes-6.0.1.tgz",
+        "archiveIntegrity": "sha512-UW4OTIsOtJ5KSXo2Tchi4lhZqu+tlHrOAs4nNti7CrtB53kAZl3/hyrTi6HkMihxdbDM6m2Zc3swc/ZewEe1xw==",
+        "gitHead": "0f36739ccb43a87c50408e1e713382cda09e0b05",
+        "repositoryUrl": "https://github.com/rubensworks/saxes",
+        "noticeUrl": "https://raw.githubusercontent.com/rubensworks/saxes/0f36739ccb43a87c50408e1e713382cda09e0b05/LICENSE"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/rubensworks-saxes-6.0.1.tgz",
+          "sha256": "f1b0c3b02664d080671072037a96b8f6dff8c6bf2b2e3202cc0941253a633eab",
+          "bytes": 35464
+        },
+        "metadata": {
+          "path": "originals/rubensworks-saxes-6.0.1.json",
+          "sha256": "1e51484e5954cf98ab43cd491cc9d5750cb6374242b5557010bc432aa02a1b5a",
+          "bytes": 3549
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/rubensworks/saxes",
+        "commit": "0f36739ccb43a87c50408e1e713382cda09e0b05",
+        "url": "https://codeload.github.com/rubensworks/saxes/tar.gz/0f36739ccb43a87c50408e1e713382cda09e0b05",
+        "packageDirectory": "",
+        "archive": {
+          "path": "originals/rubensworks-saxes-6.0.1-source.tar.gz",
+          "sha256": "97b69400570b92cbe803807fe4af84fd8fbce73f673e36a5b2b3621a8042bb31",
+          "bytes": 228118
+        }
+      },
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "object": "objects/0fac2374380621b22e6b50451057721a9c52935b02d16d106a9f04897f061d0e.txt",
+          "sha256": "0fac2374380621b22e6b50451057721a9c52935b02d16d106a9f04897f061d0e",
+          "sourceOrigin": "source-archive"
+        }
+      ]
+    },
+    {
+      "name": "standardwebhooks",
+      "version": "1.3.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/standardwebhooks/1.3.0",
+        "archiveUrl": "https://registry.npmjs.org/standardwebhooks/-/standardwebhooks-1.3.0.tgz",
+        "archiveIntegrity": "sha512-5W9skHjqAm2dlA9wWvglTP+oX47JX4lFXVk1aJV7+TG1snvTR4QXaVgPscEzvOw9GRreeavMwbqEeL+MGhZHCg==",
+        "gitHead": "daee8284cfe9d4e435ec16e3e68a8f30084d6aaf",
+        "repositoryUrl": "https://github.com/standard-webhooks/standard-webhooks",
+        "noticeUrl": "https://raw.githubusercontent.com/standard-webhooks/standard-webhooks/daee8284cfe9d4e435ec16e3e68a8f30084d6aaf/libraries/LICENSE"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/standardwebhooks-1.3.0.tgz",
+          "sha256": "acda0e505e6c0d83afdd2856f186c2dba112ec05e699f387260093d71958e5c0",
+          "bytes": 4738
+        },
+        "metadata": {
+          "path": "originals/standardwebhooks-1.3.0.json",
+          "sha256": "ed44549c10bb79750c485fae51bd177cbcf093e97e4c291d081d008d4a29eed0",
+          "bytes": 2277
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/standard-webhooks/standard-webhooks",
+        "commit": "daee8284cfe9d4e435ec16e3e68a8f30084d6aaf",
+        "url": "https://codeload.github.com/standard-webhooks/standard-webhooks/tar.gz/daee8284cfe9d4e435ec16e3e68a8f30084d6aaf",
+        "packageDirectory": "",
+        "archiveFormat": "git-object-paths-v1",
+        "archive": {
+          "path": "originals/standardwebhooks-1.3.0-license-git-objects.tar.gz",
+          "sha256": "d49bf8ed79733a50af88e724e03d2a3bf1ea1aa912e22a5a5cfd089eb58fcf81",
+          "bytes": 4985
+        },
+        "attestation": {
+          "policy": {
+            "repository": "standard-webhooks/standard-webhooks",
+            "commit": "daee8284cfe9d4e435ec16e3e68a8f30084d6aaf",
+            "workflow": ".github/workflows/javascript-release.yml",
+            "ref": "refs/tags/v1.3.0",
+            "packageName": "standardwebhooks",
+            "packageVersion": "1.3.0"
+          },
+          "response": {
+            "path": "originals/standardwebhooks-1.3.0-attestation.json",
+            "sha256": "72a1258d4458c4fc65c53eb085a7dd7d194affbae8ba358cad38c987beaf6831",
+            "bytes": 15329
+          },
+          "trustedRoot": {
+            "path": "originals/pi-1.7.0-trusted-root.jsonl",
+            "sha256": "65ca537f6ed8a47fd0e560c421baa1f6c1efb8b25fc200d8c5c02c0e92eb2b9c",
+            "bytes": 34634
+          }
+        }
+      },
+      "files": [
+        {
+          "sourcePath": "libraries/LICENSE",
+          "object": "objects/5ec8c7b26b64d881a6706617bed25c049f97f2f35de034c756de8546fd6dbe27.txt",
+          "sha256": "5ec8c7b26b64d881a6706617bed25c049f97f2f35de034c756de8546fd6dbe27",
+          "sourceOrigin": "source-archive"
+        }
+      ]
+    },
+    {
+      "name": "type-fest",
+      "version": "2.19.0",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/type-fest/2.19.0",
+        "archiveUrl": "https://registry.npmjs.org/type-fest/-/type-fest-2.19.0.tgz",
+        "archiveIntegrity": "sha512-RAH822pAdBgcNMAfWnCBU3CFZcfZ/i1eZjwFU/dsLKumyuuP3niueg2UAukXYF0E2AAoc82ZSSf9J0WQBinzHA==",
+        "gitHead": "d07df21f8b79e35ad8411cb9ceb8b5cb8f40f9d4",
+        "repositoryUrl": "https://github.com/sindresorhus/type-fest",
+        "noticeUrl": "https://raw.githubusercontent.com/sindresorhus/type-fest/d07df21f8b79e35ad8411cb9ceb8b5cb8f40f9d4/license-cc0"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/type-fest-2.19.0.tgz",
+          "sha256": "5d84c39cfa01071c543b53cab37ac228733c3e22180d0a6eba25b74d359f41ab",
+          "bytes": 61064
+        },
+        "metadata": {
+          "path": "originals/type-fest-2.19.0.json",
+          "sha256": "baa7ab5b2f3b69291c28a826cb28c9f095fc315604af5b9659d7436ab96f2bd8",
+          "bytes": 2975
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/sindresorhus/type-fest",
+        "commit": "d07df21f8b79e35ad8411cb9ceb8b5cb8f40f9d4",
+        "url": "https://codeload.github.com/sindresorhus/type-fest/tar.gz/d07df21f8b79e35ad8411cb9ceb8b5cb8f40f9d4",
+        "packageDirectory": "",
+        "archive": {
+          "path": "originals/type-fest-2.19.0-source.tar.gz",
+          "sha256": "bd401e1fb03276100b3ba6a4379fa47407e09ec97cdd818fe484ebcdc8f9ff0c",
+          "bytes": 1007809
+        }
+      },
+      "files": [
+        {
+          "sourcePath": "license-cc0",
+          "object": "objects/a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499.txt",
+          "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+          "sourceOrigin": "source-archive"
+        },
+        {
+          "sourcePath": "license-mit",
+          "object": "objects/5c932d88256b4ab958f64a856fa48e8bd1f55bc1d96b8149c65689e0c61789d3.txt",
+          "sha256": "5c932d88256b4ab958f64a856fa48e8bd1f55bc1d96b8149c65689e0c61789d3",
+          "sourceOrigin": "source-archive"
+        }
+      ]
+    },
+    {
+      "name": "undici-types",
+      "version": "5.26.5",
+      "files": [
+        {
+          "sourcePath": "LICENSE",
+          "sourceOrigin": "source-archive",
+          "object": "objects/a6db8096b2707bc0102d256917d4d33f298ba36d8c3f25de067a2b5bb379db27.txt",
+          "sha256": "a6db8096b2707bc0102d256917d4d33f298ba36d8c3f25de067a2b5bb379db27"
+        }
+      ],
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/undici-types/5.26.5",
+        "archiveUrl": "https://registry.npmjs.org/undici-types/-/undici-types-5.26.5.tgz",
+        "archiveIntegrity": "sha512-JlCMO+ehdEIKqlFxk6IfVoAUVmgz7cU7zD/h9XZ0qzeosSHmUJVOzSQvvYSYWXkFXC+IfLKSIffhv0sVZup6pA==",
+        "gitHead": "9197790ae0d015b40b75fd0c5cdb7420704b5272",
+        "noticeUrl": "https://codeload.github.com/nodejs/undici/tar.gz/9197790ae0d015b40b75fd0c5cdb7420704b5272",
+        "repositoryUrl": "https://github.com/nodejs/undici"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/undici-types-5.26.5.tgz",
+          "bytes": 17979,
+          "sha256": "503bffdea1bee0526fb2ac75a4ac01ee5e712f251fabdeb8da4b408a519ed465"
+        },
+        "metadata": {
+          "path": "originals/undici-types-5.26.5.json",
+          "bytes": 1724,
+          "sha256": "fc08f82c353267e977c38171339ed689d541661296da62ad30d1285e6046c977"
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/nodejs/undici",
+        "commit": "9197790ae0d015b40b75fd0c5cdb7420704b5272",
+        "url": "https://codeload.github.com/nodejs/undici/tar.gz/9197790ae0d015b40b75fd0c5cdb7420704b5272",
+        "packageDirectory": "",
+        "archive": {
+          "path": "originals/undici-types-5.26.5-source.tar.gz",
+          "bytes": 2296840,
+          "sha256": "51f66d15aeba730840f82093820e33a61047c61ce208a37e9aa537ced33a5917"
+        }
+      }
+    },
+    {
+      "name": "negotiate",
+      "version": "1.0.1",
+      "provenance": {
+        "registryUrl": "https://registry.npmjs.org/negotiate/1.0.1",
+        "archiveUrl": "https://registry.npmjs.org/negotiate/-/negotiate-1.0.1.tgz",
+        "archiveIntegrity": "sha512-KBCIM4dAIT9j/pSXLHHQbZG74NmKNXTtxU2zHN0HG6uzzuFE01m1UdGoUmVHmACiBuCAOL7KwfqSW1oUQBj/vg==",
+        "gitHead": "5f9490076026a88a5b5420f69862f238f983531e",
+        "repositoryUrl": "https://github.com/RubenVerborgh/negotiate-js",
+        "noticeUrl": "https://raw.githubusercontent.com/RubenVerborgh/negotiate-js/5f9490076026a88a5b5420f69862f238f983531e/negotiate.js"
+      },
+      "registryOriginals": {
+        "archive": {
+          "path": "originals/negotiate-1.0.1.tgz",
+          "sha256": "a60ad0172baf580943d78e33cdcc6cfa0613bd94eccd0fb0a963792049fc8180",
+          "bytes": 16797
+        },
+        "metadata": {
+          "path": "originals/negotiate-1.0.1.json",
+          "sha256": "26544c6d974024f2d0450bcb9bc9047b0cb218b68f1e449df2aa6d2257b3afc1",
+          "bytes": 1347
+        }
+      },
+      "sourceOriginals": {
+        "repository": "https://github.com/RubenVerborgh/negotiate-js",
+        "commit": "5f9490076026a88a5b5420f69862f238f983531e",
+        "url": "https://codeload.github.com/RubenVerborgh/negotiate-js/tar.gz/5f9490076026a88a5b5420f69862f238f983531e",
+        "packageDirectory": "",
+        "archive": {
+          "path": "originals/negotiate-1.0.1-source.tar.gz",
+          "sha256": "5f4944d9c4653da3fab3de8ab8aa4713939a40cbccaf5837ac43ad761d997c01",
+          "bytes": 17028
+        }
+      },
+      "files": [
+        {
+          "sourcePath": "negotiate.js",
+          "sourceOrigin": "registry",
+          "object": "objects/aeb5ab8b7942d769681b559bb1271cea5673089484e1eecd4d6329c6b1742818.txt",
+          "sha256": "aeb5ab8b7942d769681b559bb1271cea5673089484e1eecd4d6329c6b1742818"
+        },
+        {
+          "sourcePath": "negotiate.js",
+          "sourceOrigin": "source-archive",
+          "object": "objects/aeb5ab8b7942d769681b559bb1271cea5673089484e1eecd4d6329c6b1742818.txt",
+          "sha256": "aeb5ab8b7942d769681b559bb1271cea5673089484e1eecd4d6329c6b1742818"
+        }
+      ]
+    }
+  ]
+}

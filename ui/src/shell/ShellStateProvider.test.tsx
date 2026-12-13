@@ -174,3 +174,35 @@ it('raises the storage quota attention at the 80% threshold and never for below/
   fireEvent(window, new Event('xpod:pod-changed'));
   await waitFor(() => expect(hasStorageQuota()).toBe(false));
 });
+
+it('persists a device-bound approval decision without calling the legacy whole-turn resume', async () => {
+  mocks.read.mockResolvedValueOnce({ attention: [{ id: 'https://pod/approval', approvalId: 'https://pod/approval', run: 'https://pod/run', thread: 'https://pod/thread', title: '设备申请', kind: 'approval', href: '/tasks', deviceApproval: true }], activity: [], inbox: [], inProgress: [] });
+  mocks.read.mockResolvedValue({ attention: [{ id: 'https://pod/run', run: 'https://pod/run', thread: 'https://pod/thread', title: '审批已保存，等待设备处理', kind: 'run', href: '/tasks?run=https%3A%2F%2Fpod%2Frun', resumeApproval: 'https://pod/approval', deviceApproval: true, deviceApprovalDecision: 'approved' }], activity: [], inbox: [], inProgress: [] });
+  mocks.network.mockResolvedValue(null);
+  mocks.usage.mockResolvedValue(null);
+  mocks.decide.mockResolvedValue(undefined);
+  render(<ShellStateProvider><View /><ResumeProbe /></ShellStateProvider>);
+  await waitFor(() => expect(screen.getByRole('status').textContent).toContain('设备申请'));
+  fireEvent.click(screen.getByText('decide'));
+  await waitFor(() => expect(screen.getByRole('status').textContent).toContain('等待设备处理'));
+  expect(mocks.decide).toHaveBeenCalledTimes(1);
+  // The decided device attempt reconciles from the Pod; no legacy /resume and no recovery button.
+  expect(mocks.resume).not.toHaveBeenCalled();
+  expect(screen.queryByText('retry run')).toBeNull();
+});
+
+function DeviceRetryProbe() {
+  const { retryResume } = useShellState();
+  return <button onClick={() => void retryResume('https://pod/approval', 'https://pod/run')}>retry device</button>;
+}
+it('does not post the legacy resume even when a device row is retried directly', async () => {
+  mocks.read.mockResolvedValue({ attention: [{ id: 'https://pod/run', run: 'https://pod/run', title: '审批已保存，等待设备处理', kind: 'run', href: '/tasks', resumeApproval: 'https://pod/approval', deviceApproval: true }], activity: [], inbox: [], inProgress: [] });
+  mocks.network.mockResolvedValue(null);
+  mocks.usage.mockResolvedValue(null);
+  render(<ShellStateProvider><View /><DeviceRetryProbe /></ShellStateProvider>);
+  await waitFor(() => expect(screen.getByRole('status').textContent).toContain('等待设备处理'));
+  fireEvent.click(screen.getByText('retry device'));
+  // The guard refreshes shell state instead of posting `/api/tasks/resume`.
+  await waitFor(() => expect(mocks.read.mock.calls.length).toBeGreaterThan(1));
+  expect(mocks.resume).not.toHaveBeenCalled();
+});

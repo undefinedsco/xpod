@@ -4,6 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import path from 'node:path';
 import { c as packTar } from 'tar';
 import { ModuleStore } from '../src/module-store';
+import { modulePackageName } from '../src/module-catalog';
 import { startCommand } from '../src/commands/start';
 import { nodeRuntimeHost } from '../../../src/runtime/host/node/NodeRuntimeHost';
 
@@ -22,7 +23,7 @@ for (const mode of ['local', 'cloud'] as const) test(`installed start selects ${
         await writeFile(path.join(input, name), bytes); await chmod(path.join(input, name), 0o644);
         files.push({ path: name, sha256: createHash('sha256').update(bytes).digest('hex'), size: Buffer.byteLength(bytes), mode: 0o644 });
       }
-      await writeFile(path.join(input, 'package.json'), JSON.stringify({ name: `@undefineds.co/xpod-${id}-darwin-arm64`, version: '0.1.0',
+      await writeFile(path.join(input, 'package.json'), JSON.stringify({ name: modulePackageName(id, 'darwin', 'arm64'), version: '0.1.0',
         xpodModule: { schemaVersion: 1, id, cliApiVersion: 1, platform: 'darwin', arch: 'arm64', entry: 'entry.mjs', files } }));
       const archive = path.join(root, `${id}.tgz`); await packTar({ cwd: path.dirname(input), file: archive, gzip: true }, ['package']);
       archives.set(id, await readFile(archive));
@@ -31,7 +32,7 @@ for (const mode of ['local', 'cloud'] as const) test(`installed start selects ${
       const url = decodeURIComponent(String(input)); const id = url.includes('xpod-css') || url.endsWith('/css.tgz') ? 'css' : 'api';
       const bytes = archives.get(id)!;
       if (url.endsWith('.tgz')) return new Response(bytes);
-      return Response.json({ name: `@undefineds.co/xpod-${id}-darwin-arm64`, version: '0.1.0',
+      return Response.json({ name: modulePackageName(id, 'darwin', 'arm64'), version: '0.1.0',
         dist: { integrity: `sha512-${createHash('sha512').update(bytes).digest('base64')}`, tarball: `https://registry.npmjs.org/${id}.tgz` } });
     }) as typeof fetch;
     const store = new ModuleStore({ root: path.join(root, 'store'), platform: 'darwin', arch: 'arm64', fetch: request });

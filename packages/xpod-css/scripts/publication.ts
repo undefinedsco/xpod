@@ -1,6 +1,5 @@
 import path from 'node:path';
 import { valid } from 'semver';
-import { verifyPhysicalNativeMaterials } from '../../../scripts/lib/physical-module-native';
 import { verifyPhysicalNotices } from '../../../scripts/lib/physical-module-notices';
 
 export interface CssPublicationOptions {
@@ -32,5 +31,4 @@ export function cssPublicationOptions(args: string[], previewVersion: string): C
 export function verifyCssReleaseMaterials(productRoot: string, options: CssPublicationOptions): void {
   if (options.publication.mode !== 'release' || !options.materialsRoot) throw new Error('Explicit CSS release material authority required');
   verifyPhysicalNotices(productRoot, true);
-  verifyPhysicalNativeMaterials(productRoot, { materialsRoot: options.materialsRoot });
 }

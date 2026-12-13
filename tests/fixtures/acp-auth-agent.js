@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 /* eslint-disable no-console */
-// Minimal ACP stdio agent for tests that triggers an auth request.
+// ACP stdio agent for tests that triggers an auth request.
 //
 // It supports:
 // - initialize
 // - session/new
-// - session/prompt (sends auth/request then streams session/update agent_message_chunk)
+// - session/prompt (sends auth/request, waits for the client ack, then streams
+//   session/update and returns a real stopReason)
 
 const readline = require('node:readline');
 
@@ -18,6 +19,7 @@ const rl = readline.createInterface({ input: process.stdin });
 let nextSessionId = 1;
 let pendingAuthRequestId = null;
 let pendingSessionId = null;
+let pendingPromptId = null;
 
 rl.on('line', (line) => {
   const trimmed = line.trim();
@@ -30,9 +32,9 @@ rl.on('line', (line) => {
     return;
   }
 
-  // Handle client -> agent responses (e.g. auth request ack).
+  // Client -> agent response to our auth request.
   if (msg && msg.jsonrpc === '2.0' && typeof msg.id === 'number' && pendingAuthRequestId === msg.id) {
-    // After the client acks, continue streaming response text.
+    pendingAuthRequestId = null;
     if (pendingSessionId) {
       write({
         jsonrpc: '2.0',
@@ -40,13 +42,16 @@ rl.on('line', (line) => {
         params: {
           sessionId: pendingSessionId,
           update: {
-            type: 'agent_message_chunk',
-            content: { content: { type: 'text', text: 'ok' } },
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'ok' },
           },
         },
       });
     }
-    pendingAuthRequestId = null;
+    if (pendingPromptId !== null) {
+      write({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn' } });
+      pendingPromptId = null;
+    }
     return;
   }
 
@@ -76,6 +81,7 @@ rl.on('line', (line) => {
     if (method === 'session/prompt') {
       const sessionId = params && params.sessionId;
       pendingSessionId = sessionId;
+      pendingPromptId = id;
 
       // Ask the client to open a browser URL (simulated auth flow).
       pendingAuthRequestId = 999;
@@ -88,8 +94,6 @@ rl.on('line', (line) => {
           message: 'Please login to continue',
         },
       });
-
-      write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
       return;
     }
 

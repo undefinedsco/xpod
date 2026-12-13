@@ -5,7 +5,7 @@ import {
   RepresentationMetadata, StaticFolderGenerator, SubfolderResourcesGenerator, SuffixAuxiliaryIdentifierStrategy,
   DataAccessorBasedStore, InMemoryDataAccessor, RoutingAuxiliaryStrategy, PreconditionFailedHttpError,
   ChainedConverter, RdfToQuadConverter, QuadToRdfConverter, ConvertingPatcher, RdfPatcher,
-  SparqlUpdatePatcher, PatchingStore, RepresentationPatchHandler, LockingResourceStore,
+  PatchingStore, RepresentationPatchHandler, LockingResourceStore,
   WrappedExpiringReadWriteLocker,
   readableToString, type Representation, type Conditions, type ResourceStore, type Patch,
 } from '@solid/community-server';
@@ -13,6 +13,7 @@ import { DataFactory, Parser, Store, Writer } from 'n3';
 import { CloudProfileCreator, type CloudProfileCreatorOptions } from '../../src/provision/CloudProfileCreator';
 import { ReservedSuffixIdentifierGenerator } from '../../src/pods/ReservedSuffixIdentifierGenerator';
 import { ClusterIdentifierStrategy } from '../../src/util/identifiers/ClusterIdentifierStrategy';
+import { XpodSparqlUpdatePatcher } from '../../src/storage/patch/XpodSparqlUpdatePatcher';
 
 const baseUrl = 'https://id.example/';
 const root = `${baseUrl}alice/`;
@@ -22,7 +23,7 @@ const solidStorage = 'http://www.w3.org/ns/solid/terms#storage';
 const pimStorage = 'http://www.w3.org/ns/pim/space#storage';
 const acl = 'http://www.w3.org/ns/auth/acl#';
 const acp = 'http://www.w3.org/ns/solid/acp#';
-const patcher = new SparqlUpdatePatcher();
+const patcher = new XpodSparqlUpdatePatcher();
 
 function fixture(authMode: 'wac' | 'acp' = 'acp') {
   const resources = new Map<string, { text: string; metadata: RepresentationMetadata }>();
@@ -94,7 +95,7 @@ function nativeStore(): ResourceStore {
   const backend = new DataAccessorBasedStore(new InMemoryDataAccessor(identifiers), identifiers, auxiliary, metadata);
   const converter = new ChainedConverter([new RdfToQuadConverter(), new QuadToRdfConverter()]);
   const patching = new PatchingStore(backend, new RepresentationPatchHandler(new ConvertingPatcher(
-    new RdfPatcher(new SparqlUpdatePatcher()), converter, 'internal/quads', 'text/turtle')));
+    new RdfPatcher(new XpodSparqlUpdatePatcher()), converter, 'internal/quads', 'text/turtle')));
   return new LockingResourceStore(patching,
     new WrappedExpiringReadWriteLocker(new EqualReadWriteLocker(new MemoryResourceLocker()), 5_000), auxiliary);
 }

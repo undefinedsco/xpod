@@ -304,6 +304,26 @@ INSERT DATA { GRAPH <${id.path}> { <${id.path}#item> <https://schema.org/name> "
     expect(delta?.graphs[0].inserts[0].graph.value).toBe(graph.value);
   });
 
+  it('prepares a WHERE delta on Local SQLite without a native SPARQL client or writing during preparation', async () => {
+    const id = `${baseUrl}alice/local-prepared.ttl`;
+    const { namedNode, literal, quad } = DataFactory;
+    await engine.open();
+    const item = namedNode(id + '#item');
+    const name = namedNode('urn:name');
+    const before = quad(item, name, literal('before'), namedNode(id));
+    engine.put(before, { source: { source: id, workspace: `${baseUrl}alice/`, contentType: 'text/turtle' } });
+
+    const delta = await accessor.prepareSparqlUpdate(
+      'DELETE { ?s <urn:name> ?name } INSERT { ?s <urn:name> "after" } WHERE { ?s <urn:name> ?name }',
+      id,
+      { basePath: id, mode: 'write', allowedGraphUrls: [id], allowedSourceUrls: [id] },
+    );
+    expect(delta?.graphs).toHaveLength(1);
+    expect(delta?.graphs[0].deletes.map((entry) => entry.object.value)).toEqual(['before']);
+    expect(delta?.graphs[0].inserts.map((entry) => entry.object.value)).toEqual(['after']);
+    expect(engine.scan({ pattern: { graph: namedNode(id), predicate: name } }).quads.map((entry) => entry.object.value)).toEqual(['before']);
+  });
+
   it('does not fall back to the public compiler when a native QLever seam rejects preparation', async () => {
     const id = { path: `${baseUrl}alice/native-fixed-authority.ttl` };
     const sparqlQuery = vi.fn().mockResolvedValue({

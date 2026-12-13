@@ -167,8 +167,13 @@ describe('RC manifest renderer', () => {
     const statefulSet = pgObjects.find((object) => object.kind === 'StatefulSet');
     expect(statefulSet.metadata.name).toBe('xpod-rc-rdf-postgres');
     expect(statefulSet.spec.template.spec.containers[0].image).toBe(pgImage);
+    expect(statefulSet.spec.template.spec.containers[0].readinessProbe.exec.command).toEqual([
+      'sh', '-c', 'pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+    ]);
     const job = pgObjects.find((object) => object.kind === 'Job');
     expect(job.metadata.name).toBe('xpod-rc-postgres-bootstrap-123-1');
+    expect(pgObjects.filter((object) => object.metadata.labels?.['app.kubernetes.io/component'] === 'postgres-bootstrap'))
+      .toEqual([job]);
     expect(job.metadata.annotations['xpod.undefineds.co/bootstrap-owner'])
       .toBe('xpod-rc-postgres-bootstrap-123-1');
     expect(await readFile(pgOutput, 'utf8')).not.toContain('xpod-rdf-postgres@sha256:635a5eee');

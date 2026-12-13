@@ -97,6 +97,7 @@ struct BridgeResultModifier {
   BridgeResultModifierKind kind = BridgeResultModifierKind::LimitOffset;
   size_t limit = 0;
   size_t offset = 0;
+  // Project may use BRIDGE_NO_COLUMN for a selected variable without a binding.
   std::vector<ColumnIndex> columns;
   std::vector<bool> descending;
   uint64_t term_id_bits = 0;

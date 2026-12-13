@@ -27,7 +27,7 @@ function fixture() {
   writeFileSync(path.join(seed, '.nojekyll'), '');
   writeFileSync(path.join(seed, 'empty.txt'), '');
   writeFileSync(path.join(seed, 'payload.js'), 'module.exports = 1;\n', { mode: 0o755 });
-  const manifestBytes = `${JSON.stringify({ name: '@undefineds.co/xpod-css-darwin-arm64', version: '1.0.0', xpodModule: { files: [{ path: 'node_modules/tr46/lib/.gitkeep', size: 0 }] } }, null, 2)}\n`;
+  const manifestBytes = `${JSON.stringify({ name: '@undefineds.co/xpod-css', version: '1.0.0', xpodModule: { files: [{ path: 'node_modules/tr46/lib/.gitkeep', size: 0 }] } }, null, 2)}\n`;
   writeFileSync(path.join(seed, 'package.json'), manifestBytes);
   mkdirSync(resources, { recursive: true });
   return { root, projectDir, appOutDir, resources, seed, manifestBytes };

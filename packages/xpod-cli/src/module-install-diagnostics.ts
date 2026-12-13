@@ -1,7 +1,8 @@
 /** Fixed, bounded timing events. Never include user, registry or filesystem values. */
 export const MODULE_INSTALL_DIAGNOSTIC_LIMIT = 64;
 export const MODULE_INSTALL_PHASES = ['lock-acquire', 'metadata', 'archive-download-hash', 'archive-scan',
-  'archive-extract', 'manifest-modes', 'verify-manifest', 'verify-files', 'verify-walk', 'publish', 'cleanup'] as const;
+  'archive-extract', 'manifest-modes', 'verify-manifest', 'verify-files', 'dependency-install',
+  'dependency-inventory', 'verify-dependencies', 'verify-walk', 'publish', 'cleanup'] as const;
 export type ModuleInstallPhase = typeof MODULE_INSTALL_PHASES[number];
 export interface ModuleInstallDiagnostic {
   kind: 'module-install-phase'; phase: ModuleInstallPhase; state: 'started' | 'completed' | 'failed';

@@ -23,9 +23,8 @@ describe('PodLifecycleRedisLocker with isolated Redis', () => {
   const releases: Array<() => void> = [];
   const operations: Promise<unknown>[] = [];
   const docker = (args: string[]) => {
-    // Bounded so an unavailable engine fails the fixture instead of blocking the
-    // event loop past the hook timeout (spawnSync cannot be interrupted).
-    const result = spawnSync('docker', args, { encoding: 'utf8', timeout: 20_000 });
+    // A cold CI runner can pull the Redis image during this bounded start.
+    const result = spawnSync('docker', args, { encoding: 'utf8', timeout: 60_000 });
     if (result.error || result.status !== 0) {
       throw new Error(`Disposable Redis fixture failed: ${result.error?.message ?? result.stderr}`);
     }
@@ -62,7 +61,7 @@ describe('PodLifecycleRedisLocker with isolated Redis', () => {
     client = new Redis(redisClient);
     client.on('error', () => {});
     await client.ping();
-  }, 30_000);
+  }, 75_000);
   afterEach(async () => {
     releases.splice(0).forEach((release) => release());
     await Promise.allSettled(operations.splice(0));

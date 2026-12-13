@@ -7,13 +7,14 @@ import {
   ComposedAuxiliaryStrategy, EqualReadWriteLocker, InMemoryDataAccessor, LockingResourceStore,
   MemoryResourceLocker, NotImplementedHttpError, PatchingStore, PreconditionFailedHttpError,
   RepresentationMetadata, RepresentationPatchHandler, RdfPatcher, SparqlUpdateBodyParser,
-  SparqlUpdatePatcher, SuffixAuxiliaryIdentifierStrategy, WrappedExpiringReadWriteLocker,
+  SuffixAuxiliaryIdentifierStrategy, WrappedExpiringReadWriteLocker,
   guardedStreamFrom, readableToString, type HttpRequest, type Patch,
 } from '@solid/community-server';
 import { MixDataAccessor } from '../../src/storage/accessors/MixDataAccessor';
 import { SparqlUpdateResourceStore } from '../../src/storage/SparqlUpdateResourceStore';
 import { ClusterIdentifierStrategy } from '../../src/util/identifiers/ClusterIdentifierStrategy';
 import { DisabledSparqlFeatureError, UnsupportedSparqlQueryError } from '../../src/storage/rdf/RdfSparqlBoundary';
+import { XpodSparqlUpdatePatcher } from '../../src/storage/patch/XpodSparqlUpdatePatcher';
 
 const root = 'https://id.example/';
 const card = { path: `${root}alice/profile/card` };
@@ -51,7 +52,7 @@ function fixture() {
     auxiliaryStrategy: auxiliary, metadataStrategy: auxiliary,
     localFirstRdfRepresentationResolver: { resolve: async () => undefined },
   });
-  const fallback = new RepresentationPatchHandler(new RdfPatcher(new SparqlUpdatePatcher()));
+  const fallback = new RepresentationPatchHandler(new RdfPatcher(new XpodSparqlUpdatePatcher()));
   const fallbackRun = vi.spyOn(fallback, 'handleSafe');
   const locks = new WrappedExpiringReadWriteLocker(new EqualReadWriteLocker(new MemoryResourceLocker()), 5_000);
   const writeLock = vi.spyOn(locks, 'withWriteLock');

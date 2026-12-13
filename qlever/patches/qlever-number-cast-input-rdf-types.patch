@@ -1,0 +1,138 @@
+diff --git a/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp b/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
+index 2863f58..682ddad 100644
+--- a/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
++++ b/src/engine/sparqlExpressions/ConvertToDtypeConstructor.cpp
+@@ -10,6 +10,7 @@
+ #include <charconv>
+ #include <cmath>
+ #include <limits>
++#include <type_traits>
+ 
+ #include "backports/StartsWithAndEndsWith.h"
+ #include "engine/sparqlExpressions/NaryExpressionImpl.h"
+@@ -55,7 +56,7 @@ CPP_template(typename T, bool AllowExponentialNotation = true)(
+     if constexpr (std::is_same_v<T, int64_t>) {
+       auto conv = std::from_chars(strStart, strEnd, resT);
+       if (conv.ec == std::error_code{} && conv.ptr == strEnd) {
+-        return Id::makeFromInt(resT);
++        return getFromNumber(resT);
+       }
+     } else {
+       auto conv = absl::from_chars(strStart, strEnd, resT,
+@@ -74,11 +75,19 @@ CPP_template(typename T, bool AllowExponentialNotation = true)(
+   auto getFromNumber(N number) const
+       -> CPP_ret(Id)(requires(concepts::integral<N> ||
+                               ql::concepts::floating_point<N>)) {
+-    auto resNumber = static_cast<T>(number);
+     if constexpr (std::is_same_v<T, int64_t>) {
+-      return Id::makeFromInt(resNumber);
++      constexpr int64_t limit = int64_t{1} << (Id::numDataBits - 1);
++      if constexpr (std::is_floating_point_v<N>) {
++        if (!std::isfinite(number) || number < -static_cast<N>(limit) ||
++            number >= static_cast<N>(limit)) {
++          return Id::makeUndefined();
++        }
++      } else if (number < -limit || number >= limit) {
++        return Id::makeUndefined();
++      }
++      return Id::makeFromInt(static_cast<int64_t>(number));
+     } else {
+-      return Id::makeFromDouble(resNumber);
++      return Id::makeFromDouble(static_cast<T>(number));
+     }
+   };
+ 
+@@ -163,7 +172,8 @@ class ToBooleanImpl {
+     } else if (std::holds_alternative<int64_t>(value)) {
+       return Id::makeFromBool(std::get<int64_t>(value) != 0);
+     } else if (std::holds_alternative<double>(value)) {
+-      return Id::makeFromBool(std::get<double>(value) != 0);
++      const auto number = std::get<double>(value);
++      return Id::makeFromBool(number != 0 && !std::isnan(number));
+     } else {
+       AD_CORRECTNESS_CHECK(std::holds_alternative<std::monostate>(value));
+       return Id::makeUndefined();
+diff --git a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
+index da2a75c..9d7682b 100644
+--- a/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
++++ b/src/engine/sparqlExpressions/SparqlExpressionValueGetters.cpp
+@@ -135,6 +135,36 @@ std::optional<Id> xpodPhysicalValueIdForExpression(
+   return xpod::qlever::inlineTypedLiteralIdFromEntry(*physicalEntry);
+ }
+ 
++// Keep the RDF value category until a datatype constructor consumes it.
++IntDoubleStr xpodNumericConstructorInput(std::string_view lexical,
++                                        std::string_view datatype) {
++  if (datatype.empty() || datatype == XSD_STRING) {
++    return std::string(lexical);
++  }
++  if (datatype == XSD_BOOLEAN_TYPE) {
++    if (lexical == "true" || lexical == "1") {
++      return int64_t{1};
++    }
++    if (lexical == "false" || lexical == "0") {
++      return int64_t{0};
++    }
++    return std::monostate{};
++  }
++  if (xpod::qlever::numeric_literal::isValid(lexical, datatype)) {
++    int64_t integer = 0;
++    if (datatype != XSD_FLOAT_TYPE && datatype != XSD_DOUBLE_TYPE &&
++        datatype != XSD_DECIMAL_TYPE &&
++        xpod::qlever::parseInt64Literal(lexical, integer)) {
++      return integer;
++    }
++    double number = 0;
++    if (xpod::qlever::parseDoubleLiteral(lexical, number)) {
++      return number;
++    }
++  }
++  return std::monostate{};
++}
++
+ std::optional<std::string> xpodPhysicalStringForId(
+     Id id,
+     const sparqlExpression::EvaluationContext* context) {
+@@ -578,7 +608,21 @@ bool IsValidValueGetter::operator()(
+ 
+ // _____________________________________________________________________________
+ IntDoubleStr ToNumericValueGetter::operator()(
+-    ValueId id, [[maybe_unused]] const EvaluationContext* context) const {
++    ValueId id, const EvaluationContext* context) const {
++  if (auto physical = xpodPhysicalTermForId(id, context);
++      physical.has_value()) {
++    if (physical->kind != XPOD_RDF_TERM_LITERAL ||
++        !physical->language.empty()) {
++      return std::monostate{};
++    }
++    return xpodNumericConstructorInput(physical->value, physical->datatype);
++  }
++  if (id.getDatatype() == Datatype::LocalVocabIndex && context != nullptr &&
++      context->_qec.xpodPhysicalIndex() != nullptr) {
++    return (*this)(context->_localVocab.getWord(id.getLocalVocabIndex())
++                       .asLiteralOrIri(),
++                   context);
++  }
+   switch (id.getDatatype()) {
+     case Datatype::Undefined:
+       return std::monostate{};
+@@ -609,9 +653,16 @@ IntDoubleStr ToNumericValueGetter::operator()(
+ 
+ // _____________________________________________________________________________
+ IntDoubleStr ToNumericValueGetter::operator()(
+-    const LiteralOrIri& s,
+-    [[maybe_unused]] const EvaluationContext* context) const {
+-  return std::string(asStringViewUnsafe(s.getContent()));
++    const LiteralOrIri& s, const EvaluationContext* context) const {
++  if (context == nullptr || context->_qec.xpodPhysicalIndex() == nullptr) {
++    return std::string(asStringViewUnsafe(s.getContent()));
++  }
++  if (!s.isLiteral() || s.hasLanguageTag()) {
++    return std::monostate{};
++  }
++  return xpodNumericConstructorInput(
++      asStringViewUnsafe(s.getLiteralContent()),
++      s.hasDatatype() ? asStringViewUnsafe(s.getDatatype()) : std::string_view{});
+ }
+ 
+ // _____________________________________________________________________________

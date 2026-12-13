@@ -11,6 +11,11 @@ on:
           - co
           - cn
         default: co
+      restart:
+        description: Also rollout-restart the Xpod deployment after capturing its state (same image)
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,3 +41,28 @@ jobs:
           kubectl -n "$SEALOS_NAMESPACE" describe pods -l app=$XPOD_DEPLOYMENT
           kubectl -n "$SEALOS_NAMESPACE" logs -l app=$XPOD_DEPLOYMENT --all-containers=true --tail=300 --prefix=true --max-log-requests=10 || true
           kubectl -n "$SEALOS_NAMESPACE" logs -l app=$XPOD_DEPLOYMENT --all-containers=true --previous --tail=300 --prefix=true --max-log-requests=10 || true
+
+  # Opt-in only. Diagnosis above stays read-only; this job rebuilds the Pod from the same
+  # Deployment spec (no image, config or Secret change) and waits for it to become ready.
+  restart:
+    name: Restart .${{ inputs.environment }}
+    needs: diagnose
+    if: ${{ inputs.restart }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 20
+    steps:
+      - name: Set up kubeconfig
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBE_CONFIG_DATA }}" | base64 -d > ~/.kube/config
+
+      - name: Rollout restart and wait for readiness
+        env:
+          SEALOS_NAMESPACE: ${{ vars.SEALOS_NAMESPACE }}
+          XPOD_DEPLOYMENT: xpod-${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          kubectl -n "$SEALOS_NAMESPACE" rollout restart "deployment/$XPOD_DEPLOYMENT"
+          kubectl -n "$SEALOS_NAMESPACE" rollout status "deployment/$XPOD_DEPLOYMENT" --timeout=15m
+          kubectl -n "$SEALOS_NAMESPACE" get pods -l app=$XPOD_DEPLOYMENT -o wide

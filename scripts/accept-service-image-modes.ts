@@ -557,7 +557,21 @@ export function projectStartupFailure(input: {
   });
 }
 
-export async function runMatrix(options: { image: string; platform: string; sourceSha: string; runId: string; runAttempt: string; output: string; providerFile: string; diagnosticSessionMatrix?: boolean }): Promise<void> {
+/**
+ * Cloud on PostgreSQL always runs native SPARQL (config/cloud.json), so its database
+ * comes from the native image and carries its extensions. The init script runs inside
+ * the image's first-start server; the health check uses TCP, which only opens after it.
+ */
+export function nativePostgres(canonical: any, pgImage: string): void {
+  canonical.configs = { ...canonical.configs, 'xpod-native-extensions': {
+    content: 'CREATE EXTENSION IF NOT EXISTS vector;\nCREATE EXTENSION IF NOT EXISTS xpod_rdf;\nCREATE EXTENSION IF NOT EXISTS xpod_qlever;\n' } };
+  const postgres = canonical.services.postgres;
+  postgres.image = pgImage;
+  postgres.configs = [{ source: 'xpod-native-extensions', target: '/docker-entrypoint-initdb.d/10-xpod-native.sql', mode: 0o444 }];
+  postgres.healthcheck = { ...postgres.healthcheck, test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U xpod -d xpod'] };
+}
+
+export async function runMatrix(options: { image: string; platform: string; sourceSha: string; runId: string; runAttempt: string; output: string; providerFile: string; pgImage?: string; diagnosticSessionMatrix?: boolean }): Promise<void> {
   // DIAGNOSTIC session-matrix: same canonical CASES×MODES order and topology as the
   // release matrix, but it runs NO live/Chat/credential-read case and therefore
   // needs no platform credential or provider fixture. It can never claim release
@@ -565,6 +579,7 @@ export async function runMatrix(options: { image: string; platform: string; sour
   const diagnosticSessionMatrix = options.diagnosticSessionMatrix === true;
   need(process.platform === 'linux', 'Owned host-network matrix requires Linux CI');
   need(/^.+@sha256:[a-f0-9]{64}$/.test(options.image) && /^[a-f0-9]{40}$/.test(options.sourceSha), 'Immutable inputs required');
+  need(options.pgImage === undefined || /^.+@sha256:[a-f0-9]{64}$/.test(options.pgImage), 'Immutable native PostgreSQL image required');
   need(/^[1-9][0-9]*$/.test(options.runId) && /^[1-9][0-9]*$/.test(options.runAttempt), 'Exact run/attempt required');
   need(options.platform === 'linux/amd64' || options.platform === 'linux/arm64', 'Unsupported matrix platform');
   // The canonical release matrix REQUIRES the real platform credential. The
@@ -691,6 +706,7 @@ export async function runMatrix(options: { image: string; platform: string; sour
       sessionBindings: {} as Record<string, any>,
     });
 
+    if (options.pgImage) nativePostgres(canonical, options.pgImage);
     for (const name of ['postgres', 'redis', 'minio']) canonical.services[name].ports = [`127.0.0.1:${ports[name]}:${name === 'postgres' ? 5432 : name === 'redis' ? 6379 : 9000}`];
     for (const mode of MODES) {
       const service = canonical.services[mode]; service.image = options.image; service.platform = options.platform;
@@ -979,6 +995,11 @@ export async function runMatrix(options: { image: string; platform: string; sour
   finally {
     try {
       if (copiedContainer) await docker('cleanup-config-reader', ['rm', '-f', '--volumes', copyName], true);
+      // A failed run keeps every service's own log in the private raw logs (sealed by CI, never
+      // uploaded in the clear) so the real server error survives the topology removal.
+      if (composeCreated && report.status !== 'passed') {
+        try { await compose('failure-service-logs', ['logs', '--no-color', '--timestamps'], true); } catch { /* never mask the original failure */ }
+      }
       if (composeCreated) await compose('cleanup-owned-topology', ['down', '--volumes', '--remove-orphans', '--timeout', '20'], true);
       for (const [resource, key] of [['container', 'containersAbsent'], ['volume', 'volumesAbsent'], ['network', 'networkAbsent']]) {
         const ids = (await docker(`absence-${resource}`, [resource === 'container' ? 'ps' : resource, ...(resource === 'container' ? ['-aq'] : ['ls', '-q']), '--filter', `label=com.docker.compose.project=${project}`], true)).toString().trim(); need(!ids, 'Owned Docker resource remains'); report.cleanup[key] = true;
@@ -1046,11 +1067,12 @@ async function main(): Promise<void> {
     await runMatrix({
       image: diagnosticImage, platform: 'linux/amd64',
       sourceSha: diagnosticSource, runId: process.env.GITHUB_RUN_ID!, runAttempt: process.env.GITHUB_RUN_ATTEMPT!,
-      providerFile: '', output, diagnosticSessionMatrix: true,
+      providerFile: '', output, pgImage: process.env.XPOD_DIAGNOSTIC_PG_IMAGE || undefined, diagnosticSessionMatrix: true,
     });
     return;
   }
   need(action === 'run', 'Expected run, verify or session-matrix-diagnostic');
-  await runMatrix({ image: process.env.XPOD_MATRIX_IMAGE!, platform: process.env.XPOD_MATRIX_PLATFORM!, sourceSha: process.env.GITHUB_SHA!, runId: process.env.GITHUB_RUN_ID!, runAttempt: process.env.GITHUB_RUN_ATTEMPT!, providerFile: process.env.XPOD_LIVE_PROVIDER_KEY_FILE!, output: file });
+  need(process.env.XPOD_MATRIX_PG_IMAGE, 'XPOD_MATRIX_PG_IMAGE required: Cloud on PostgreSQL runs native SPARQL');
+  await runMatrix({ image: process.env.XPOD_MATRIX_IMAGE!, platform: process.env.XPOD_MATRIX_PLATFORM!, pgImage: process.env.XPOD_MATRIX_PG_IMAGE, sourceSha: process.env.GITHUB_SHA!, runId: process.env.GITHUB_RUN_ID!, runAttempt: process.env.GITHUB_RUN_ATTEMPT!, providerFile: process.env.XPOD_LIVE_PROVIDER_KEY_FILE!, output: file });
 }
 if (import.meta.main) main().catch(() => { console.error('Service image mode acceptance failed (private details withheld)'); process.exitCode = 1; });

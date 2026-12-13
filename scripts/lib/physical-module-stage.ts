@@ -1,4 +1,5 @@
 import {preparePhysicalNativePlacements,type PhysicalNativePlacement} from './physical-module-native-placement';
+import { declaresForeignLibc, isForeignNative, isNativeBinary } from './physical-module-native';
 import { moduleDefinition, modulePackageName } from '../../packages/xpod-cli/src/module-catalog';
 import { valid as validSemVer, satisfies } from 'semver';
 import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
@@ -8,6 +9,21 @@ import ts from 'typescript';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 const { resolveCatalogManifest } = createRequire(import.meta.url)('../prepare-package-manifest.cjs') as { resolveCatalogManifest(manifest: any, authority: any): any };
+const boundaryFactory = createRequire(import.meta.url);
+const boundarySource = realpathSync(boundaryFactory.resolve('./executable-boundary.cjs'));
+const { POLICY: EXECUTABLE_BOUNDARY_POLICY, analyzeExecutableBoundary } = boundaryFactory('./executable-boundary.cjs') as {
+  POLICY: string;
+  analyzeExecutableBoundary(packageRoot: string): {
+    packageRoot: string; policy: string; documentation: string; name: string; version: string;
+    commandBearing: boolean; commandOnly: boolean; libraryEntries: string[]; executableEntries: string[];
+    retainedBins: Record<string, string>; removedBins: Record<string, string>;
+    excluded: Array<{ path: string; bytes: number; sha256: string; mode: number; entrypoints: string[] }>;
+    retained: Array<{ path: string; reason: string }>;
+    ignoredReferences: Array<{ path: string; referencedBy: string; kind: string }>;
+    manifest?: { path: string; original: { bytes: number; sha256: string }; staged: { bytes: number; sha256: string }; transformation: string };
+    manifestBytes?: Buffer;
+  };
+};
 const sourceManifest = (repoRoot: string, bytes: Buffer) => resolveCatalogManifest(JSON.parse(bytes.toString('utf8')), JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')));
 const hash = (b: Buffer) => createHash('sha256').update(b).digest('hex');
 export function packageRoot(file: string): string {
@@ -101,6 +117,7 @@ export function stagePhysicalService(repoRoot: string, output: string, inputs: s
   const definition = moduleDefinition(options.moduleId);
   if (!definition || definition.id !== options.moduleId) throw new Error('Unregistered module role');
   const packageName = modulePackageName(options.moduleId, process.platform, process.arch);
+  const nativeTarget = `${process.platform}-${process.arch}`;
   if (!packageName) throw new Error('Unsupported module product platform/architecture');
   const publication = options.publication ?? { mode: 'preview', version: '0.0.0-preview.1' };
   if (!['preview', 'release'].includes(publication.mode) || typeof publication.version !== 'string' || validSemVer(publication.version) !== publication.version) throw new Error('Invalid explicit publication mode/version');
@@ -243,21 +260,48 @@ export function stagePhysicalService(repoRoot: string, output: string, inputs: s
   }
   const nativePlacements=preparePhysicalNativePlacements(output,options.nativePlacements);
   const facts: Array<{name:string;version:string;files:number;path:string}>=[];
-  const copyPackage = (root: string, destination: string, ancestors: Map<string,string>) => {
+  const boundaryRecords: Array<{path:string;name:string;version:string;commandBearing:boolean;commandOnly:boolean;libraryEntries:string[];executableEntries:string[];excluded:unknown[];retained:unknown[];ignoredReferences:unknown[];retainedBins:Record<string,string>;removedBins:Record<string,string>;manifest?:unknown}>=[];
+  const copyPackage = (root: string, destination: string, visible: Map<string,string>) => {
     const {manifest,dependencies}=packages.get(root)!;
-    const inventory=[];
+    // The declared library is the service payload; command entrypoints and their
+    // exclusive closure are not. The analysis is program-derived (manifest
+    // exports + module graph), never a package/name allowlist, and packages with
+    // no library entry or no `bin` are returned untouched.
+    const boundary = analyzeExecutableBoundary(root);
+    const excluded = new Set(boundary.excluded.map(row => row.path));
+    if (excluded.size && !boundary.manifestBytes) throw new Error('Executable boundary rewrite missing for '+manifest.name);
+    const inventory=[],foreign=[],foreignLibc=declaresForeignLibc(manifest,nativeTarget);
     for (const f of files(root)) {
       const relative=path.relative(root,f),to=path.join(destination,relative),replacement=nativePlacements.copy(path.relative(output,to).replaceAll('\\','/'),to);
-      if(replacement)inventory.push({path:relative,...replacement});
-      else {const b=readFileSync(f);mkdirSync(path.dirname(to),{recursive:true});copyFileSync(f,to);chmodSync(to,lstatSync(f).mode & 0o777);inventory.push({path:relative,bytes:b.length,sha256:hash(b),mode:lstatSync(f).mode&0o777});}
+      if(replacement){if(excluded.has(relative.replaceAll('\\','/')))throw new Error('Native placement targets executable-only material: '+manifest.name+' -> '+relative);inventory.push({path:relative,...replacement});}
+      else if(excluded.has(relative.replaceAll('\\','/')))continue;
+      else if(relative==='package.json'&&boundary.manifestBytes){const b=boundary.manifestBytes;mkdirSync(path.dirname(to),{recursive:true});writeFileSync(to,b);chmodSync(to,lstatSync(f).mode & 0o777);inventory.push({path:relative,bytes:b.length,sha256:hash(b),mode:lstatSync(f).mode&0o777});}
+      else {const b=readFileSync(f);if(foreignLibc?isNativeBinary(b):isForeignNative(b,nativeTarget)){foreign.push({path:relative,bytes:b.length,sha256:hash(b)});continue;}mkdirSync(path.dirname(to),{recursive:true});copyFileSync(f,to);chmodSync(to,lstatSync(f).mode & 0o777);inventory.push({path:relative,bytes:b.length,sha256:hash(b),mode:lstatSync(f).mode&0o777});}
     }
+    // Every retained declaration still resolves; a removed one left no dangling bin.
+    for (const [name,target] of Object.entries(boundary.retainedBins)) if (!existsSync(path.join(destination,target.replace(/^\.\//u,'')))) throw new Error('Staged bin target absent: '+manifest.name+' -> '+name);
+    for (const target of Object.values(boundary.removedBins)) if (existsSync(path.join(destination,target.replace(/^\.\//u,'')))) throw new Error('Removed executable still staged: '+manifest.name+' -> '+target);
     const location=path.relative(output,destination).replaceAll('\\','/');
     facts.push({name:manifest.name,version:manifest.version,files:inventory.length,path:location});
-    const provenance=path.join(output,'provenance','packages',hash(Buffer.from(location))+'.json');mkdirSync(path.dirname(provenance),{recursive:true});writeFileSync(provenance,JSON.stringify({name:manifest.name,version:manifest.version,path:location,files:inventory},null,2)+'\n');
-    const next=new Map(ancestors);next.set(manifest.name,root);
-    for(const [name,dependency] of dependencies) {
-      if(next.get(name)===dependency) continue;
-      copyPackage(dependency,path.join(destination,'node_modules',name),next);
+    if (boundary.excluded.length || Object.keys(boundary.removedBins).length) boundaryRecords.push({
+      path:location,name:boundary.name,version:boundary.version,commandBearing:boundary.commandBearing,commandOnly:boundary.commandOnly,
+      libraryEntries:boundary.libraryEntries,executableEntries:boundary.executableEntries,excluded:boundary.excluded,
+      // Only the non-closure reasons carry product knowledge (a retained API still
+      // names the file); the library closure itself is the whole remaining tree.
+      retained:boundary.retained.filter(row=>row.reason!=='library-entry-closure'),
+      // Why a declared command's own name in a launch-string literal was not
+      // treated as a load: auditable, and deliberately not a retraction.
+      ignoredReferences:boundary.ignoredReferences,
+      retainedBins:boundary.retainedBins,removedBins:boundary.removedBins,manifest:boundary.manifest,
+    });
+    const provenance=path.join(output,'provenance','packages',hash(Buffer.from(location))+'.json');mkdirSync(path.dirname(provenance),{recursive:true});writeFileSync(provenance,JSON.stringify({name:manifest.name,version:manifest.version,path:location,files:inventory,...(foreign.length?{excludedForeignNatives:foreign}:{})},null,2)+'\n');
+    // Every package in this node_modules directory can resolve its siblings.
+    // Plan all placements before visiting any children so a nearer sibling
+    // cannot shadow a dependency the child would otherwise reuse from above.
+    const nested = [...dependencies].filter(([name, dependency]) => visible.get(name) !== dependency);
+    const childScope = new Map([...visible, ...nested]);
+    for (const [name, dependency] of nested) {
+      copyPackage(dependency, path.join(destination, 'node_modules', name), childScope);
     }
   };
   // Choose the most-referenced exact identity for shared top-level lookup;
@@ -309,10 +353,31 @@ export function stagePhysicalService(repoRoot: string, output: string, inputs: s
   mkdirSync(path.join(output, 'provenance'), { recursive: true });
   writeFileSync(path.join(output,'provenance','publication.json'), JSON.stringify({ schemaVersion: 1, mode: publication.mode, version: publication.version, sourceCommit: publicationCommit ?? null, status: publication.mode === 'release' ? 'candidate' : 'controlled-preview', declaredSourceClean: publication.mode === 'release', gateStatus: 'material-build-only' }, null, 2)+'\n');
   writeFileSync(path.join(output,'provenance','identity-dedup.json'),JSON.stringify({algorithm:'original-bytes-mode-and-complete-dependency-partition-v1',originalRootCount,canonicalIdentityCount:packages.size,identities:[...packages.keys()].map(root=>({name:packages.get(root)!.manifest.name,version:packages.get(root)!.manifest.version,originalContentSHA256:originals.get(root),identityClass:partition.get(root),dependencies:[...packages.get(root)!.dependencies].map(([name,target])=>({name,identityClass:partition.get(target)}))}))},null,2)+'\n');
+  boundaryRecords.sort((a,b)=>a.path.localeCompare(b.path));
+  writeFileSync(path.join(output,'provenance','executable-boundary.json'),JSON.stringify({
+    schemaVersion:1,policy:EXECUTABLE_BOUNDARY_POLICY,
+    factory:{source:path.relative(repoRoot,boundarySource).replaceAll('\\','/'),sha256:hash(readFileSync(boundarySource))},
+    purpose:'service product loads declared library entries, not shipped command entrypoints',
+    scope:'every staged physical package; analyses are program-derived from that package manifest and module graph',
+    packages:boundaryRecords,
+    summary:{packages:boundaryRecords.length,excludedFiles:boundaryRecords.reduce((sum,row)=>sum+row.excluded.length,0),excludedBytes:boundaryRecords.reduce((sum,row)=>sum+(row.excluded as Array<{bytes:number}>).reduce((s,item)=>s+item.bytes,0),0),removedCommands:boundaryRecords.reduce((sum,row)=>sum+Object.keys(row.removedBins).length,0),ignoredLaunchReferences:boundaryRecords.reduce((sum,row)=>sum+row.ignoredReferences.length,0)},
+  },null,2)+'\n');
   if (!options.bundle) {
   const compilerRoot=packageRoot(createRequire(import.meta.url).resolve('typescript'));
   const compilerFiles=files(compilerRoot).map(f=>{const relative=path.relative(compilerRoot,f).replaceAll('\\','/');const destination=path.join(output,'provenance','compiler-originals','typescript',relative);mkdirSync(path.dirname(destination),{recursive:true});copyFileSync(f,destination);return {path:relative,sha256:hash(readFileSync(f)),bytes:lstatSync(f).size};});
-  writeFileSync(path.join(output,'provenance','compiler.json'),JSON.stringify({package:'typescript',version:ts.version,format:'commonjs',target:'ES2021',esModuleInterop:true,originalCompilerFiles:compilerFiles,compiledSources:source.filter(f=>emittedSource.has(f)).map(f=>({source:f,sourceSHA256:hash(readFileSync(path.join(repoRoot,f))),output:f.replace(/\.[cm]?tsx?$/u,'.js'),outputSHA256:hash(readFileSync(path.join(output,f.replace(/\.[cm]?tsx?$/u,'.js'))))}))},null,2)+'\n');
+  const runtimePackages = [...directSeeds].map(root => {
+    const { name, version } = packages.get(root)!.manifest;
+    return { name, version };
+  }).sort((a, b) => a.name.localeCompare(b.name));
+  const compiledSources = source.filter(file => emittedSource.has(file)).map(file => {
+    const emitted = file.replace(/\.[cm]?tsx?$/u, '.js');
+    return { source: file, sourceSHA256: hash(readFileSync(path.join(repoRoot, file))), output: emitted,
+      outputSHA256: hash(readFileSync(path.join(output, emitted))) };
+  });
+  writeFileSync(path.join(output, 'provenance', 'compiler.json'), JSON.stringify({
+    package: 'typescript', version: ts.version, format: 'commonjs', target: 'ES2021', esModuleInterop: true,
+    originalCompilerFiles: compilerFiles, compiledSources, runtimePackages,
+  }, null, 2) + '\n');
   }
   return {packages:facts,sourceFiles:source.length};
 }

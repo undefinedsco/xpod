@@ -78,6 +78,7 @@ describe('QLever upstream OrderBy patch asset', () => {
       expect(patched).toContain('getExecutionContext()->getLocalVocabContext()');
       expect(patched).toContain('subRes->localVocab()');
       expect(patched).toContain('auto comparison = [this, &subRes]');
+      expect(patched).toMatch(/if \(\*physicalCompare == 0\) \{\s+continue;/);
       expect(patched).toContain('valueIdComparators::compareIds<');
     } finally {
       await rm(root, { recursive: true, force: true });

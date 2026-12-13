@@ -293,11 +293,12 @@ describe('ConsentView (B4)', () => {
     expect(screen.getByText('Ari')).toBeTruthy()
   })
 
-  it('folds the request details, including scope, client id and "do not ask again"', () => {
+  it('lists human-readable scopes expanded by default and folds technical scope IDs, client id and "do not ask again"', () => {
     const handlers = renderConsent()
+    expect(screen.getByText('读取你的数据')).toBeTruthy()
     const details = screen.getByText('请求详情').closest('details')!
     expect(details).not.toBeNull()
-    expect(within(details).getByText('读取你的数据')).toBeTruthy()
+    expect(within(details).getByText('read')).toBeTruthy()
     expect(within(details).getByText('https://northstar.example/id')).toBeTruthy()
     fireEvent.click(within(details).getByRole('checkbox', { name: '以后不再询问' }))
     expect(handlers.onRememberChange).toHaveBeenCalledWith(true)

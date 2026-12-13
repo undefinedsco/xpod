@@ -69,6 +69,52 @@ describe('ModelAssignmentRow', () => {
     expect(html).toContain('Connected · credential ready · openai · Probe succeeded');
     expect(html).toContain('sm:col-span-2');
   });
+
+  const probeButton = (html: string): string | undefined => html.match(/<button[^>]*aria-label="Test Embedding model"[^>]*>/u)?.[0];
+
+  test('offers the probe when the chosen owner has a confirmed route', () => {
+    const selected = {
+      id: 'team/shared',
+      owner: 'deepseek',
+      ref: '/settings/providers/deepseek.ttl#team%2Fshared',
+      capabilities: ['embedding'],
+      routeId: 'deepseek/team/shared',
+    };
+    const html = renderToStaticMarkup(
+      <ModelAssignmentRow
+        {...baseProps}
+        value={selected.ref}
+        models={[selected, { ...selected, owner: 'kimi', ref: '/settings/providers/kimi.ttl#team%2Fshared', routeId: 'kimi/team/shared' }]}
+        routeFacts={[
+          selected,
+          { ...selected, owner: 'kimi', ref: '/settings/providers/kimi.ttl#team%2Fshared', routeId: 'kimi/team/shared' },
+        ]}
+      />,
+    );
+    expect(probeButton(html)).toBeTruthy();
+    expect(probeButton(html)).not.toMatch(/\sdisabled(?:=|\s|>)/u);
+  });
+
+  test.each([
+    ['two owners publish the bare id', [
+      { id: 'team/shared', owner: 'deepseek', ref: '/settings/providers/deepseek.ttl#team%2Fshared', capabilities: ['embedding'] },
+      { id: 'team/shared', owner: 'kimi', ref: '/settings/providers/kimi.ttl#team%2Fshared', capabilities: ['embedding'] },
+    ]],
+    ['only a sibling owner has the route', [
+      { id: 'team/shared', owner: 'deepseek', ref: '/settings/providers/deepseek.ttl#team%2Fshared', capabilities: ['embedding'] },
+      { id: 'team/shared', owner: 'kimi', ref: '/settings/providers/kimi.ttl#team%2Fshared', capabilities: ['embedding'], routeId: 'kimi/team/shared' },
+    ]],
+  ])('withholds the probe when %s', (_label, routeFacts) => {
+    const html = renderToStaticMarkup(
+      <ModelAssignmentRow
+        {...baseProps}
+        value={routeFacts[0]!.ref}
+        models={routeFacts.slice(0, 1)}
+        routeFacts={routeFacts}
+      />,
+    );
+    expect(probeButton(html)).toMatch(/\sdisabled(?:=|\s|>)/u);
+  });
 });
 
 describe('embedding model switch', () => {

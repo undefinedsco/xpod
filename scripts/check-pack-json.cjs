@@ -6,6 +6,9 @@ const packJsonPath = process.argv[2] || 'pack.json';
 const packedSizeLimitMb = Number(process.env.XPOD_MAX_PACKED_SIZE_MB || '20');
 // The controlled runtime bundle includes authentication patches that consumers
 // cannot reconstruct from the registry. See docs/testing/login-release-0.4.7.md.
+// The budget was 56 MiB while #267 measured 50,679,965 bytes. The settings build
+// now carries the dashboard (#271), and green RC 47672037270 packed 47,185,832 bytes
+// (45.0 MiB), so it returns to 48 MiB.
 const unpackedSizeLimitMb = Number(process.env.XPOD_MAX_UNPACKED_SIZE_MB || '48');
 
 const resolvedPath = path.resolve(packJsonPath);

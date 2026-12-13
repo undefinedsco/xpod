@@ -7,7 +7,7 @@ import path from 'node:path';
 /**
  * Source-bound mounted-platform admission driver.
  *
- * The INSTALLED consumer runs under an explicit Node 22.21.1 absolute path on a
+ * The INSTALLED consumer runs under an explicit Node 24.23.0 absolute path on a
  * consumer PATH that is PROVEN not to resolve Bun (`command -v bun` empty); the
  * harness itself may use Bun by absolute path but never inherits it. Every exit
  * path — success or throw — writes a receipt with the actual exit/signal,
@@ -258,7 +258,7 @@ async function runMountedPlatformAdmissionImpl(product?: InstalledMountedProduct
   if (!existsSync(node)) throw new Error(`XPOD_MOUNTED_NODE not found: ${node}`);
   failureCategory = 'node-version';
   const nodeVersion = execFileSync(node, [ '--version' ], { encoding: 'utf8' }).trim();
-  if (!/^v22\.21\.1$/.test(nodeVersion)) throw new Error(`XPOD_MOUNTED_NODE must be exactly v22.21.1, got ${nodeVersion}`);
+  if (!/^v24\.23\.0$/.test(nodeVersion)) throw new Error(`XPOD_MOUNTED_NODE must be exactly v24.23.0, got ${nodeVersion}`);
   const nodeSha256 = sha256File(node);
 
   failureCategory = 'archive-integrity';
@@ -418,7 +418,7 @@ export async function runMountedPlatformAdmission(product?: InstalledMountedProd
 }
 
 // Execute ONLY when run as the entry point. Cross-runtime ESM guard (works under
-// Bun and Node22 --experimental-strip-types, where `require` is not defined).
+// Bun and Node24 --experimental-strip-types, where `require` is not defined).
 export function isEntryPoint(): boolean {
   // A bundled module-admission entry also contains this module's import.meta.
   // Its distinct entry name must not launch the legacy driver a second time.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="${REPO_URL:-https://github.com/w3c/sparql11-test-suite.git}"
+REPO_URL="${REPO_URL:-https://github.com/w3c/rdf-tests.git}"
 TARGET_DIR="${TARGET_DIR:-third_party/w3c-sparql11-test-suite}"
 
 if [ -d "${TARGET_DIR}" ]; then

@@ -1,6 +1,7 @@
 export const HOST_CAPABILITY_NAMES = [
   'navigation.openExternal',
   'aiClientConfiguration',
+  'aiNativeExecution',
   'solidNotifications',
   'podCollections',
 ] as const;

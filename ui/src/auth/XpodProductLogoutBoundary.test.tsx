@@ -116,4 +116,12 @@ describe('product logout across real auth Provider transitions', () => {
     expect(solidLogout).toHaveBeenCalledTimes(2);
     expect(accountLogout).toHaveBeenCalledTimes(1);
   });
+
+  it('offers an escape hatch so a persistent logout error never traps the user', async () => {
+    const { login } = await renderProduct('webid', 'account', 99);
+    await screen.findByText('退出未完成');
+    fireEvent.click(screen.getByRole('button', { name: '返回页面' }));
+    await waitFor(() => expect(screen.queryByText('退出未完成')).toBeNull());
+    expect(login).not.toHaveBeenCalled();
+  });
 });

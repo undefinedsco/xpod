@@ -23,6 +23,8 @@ interface PoolConfig {
 interface PoolEntry {
   pool: Pool;
   refCount: number;
+  idleRelease?: ReturnType<typeof setTimeout>;
+  closing?: Promise<void>;
 }
 
 /**
@@ -43,7 +45,7 @@ class PoolManager {
     const key = this.getPoolKey(config);
 
     let entry = this.pools.get(key);
-    if (!entry) {
+    if (!entry || entry.closing) {
       const poolConfig = { ...this.defaultConfig, ...config };
       const pool = new Pool(poolConfig);
 
@@ -58,6 +60,8 @@ class PoolManager {
       }
     }
 
+    clearTimeout(entry.idleRelease);
+    entry.idleRelease = undefined;
     entry.refCount++;
     return entry.pool;
   }
@@ -74,23 +78,38 @@ class PoolManager {
     }
 
     if (immediate) {
-      entry.pool.end().catch(() => {});
-      this.pools.delete(key);
+      void this.closePool(key, entry).catch(() => {});
       return;
     }
 
     entry.refCount--;
-
-    if (entry.refCount <= 0) {
-      // 延迟关闭，允许复用
-      setTimeout(() => {
-        const current = this.pools.get(key);
-        if (current && current.refCount <= 0) {
-          current.pool.end().catch(() => {});
-          this.pools.delete(key);
-        }
-      }, 60000);
+    if (entry.refCount === 0) {
+      // A later holder cancels the idle release and starts a fresh window
+      // when it gives the pool back.
+      entry.idleRelease = setTimeout(() => {
+        void this.closePool(key, entry).catch(() => {});
+      }, 60_000);
+      entry.idleRelease.unref();
     }
+  }
+
+  async closeAll(): Promise<void> {
+    const results = await Promise.allSettled([...this.pools].map(([key, entry]) => this.closePool(key, entry)));
+    const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+    if (errors.length) {
+      throw new AggregateError(errors, 'Failed to close shared PostgreSQL pools');
+    }
+  }
+
+  private closePool(key: string, entry: PoolEntry): Promise<void> {
+    if (!entry.closing) {
+      clearTimeout(entry.idleRelease);
+      entry.idleRelease = undefined;
+      entry.closing = Promise.resolve().then(() => entry.pool.end()).finally(() => {
+        if (this.pools.get(key) === entry) this.pools.delete(key);
+      });
+    }
+    return entry.closing;
   }
 
   /**
@@ -141,6 +160,11 @@ export function releaseSharedPool(config: PoolConfig): void {
  */
 export function releaseSharedPoolImmediately(config: PoolConfig): void {
   poolManager.releasePool(config, true);
+}
+
+/** Close process-owned pools once all services using them have drained. */
+export function closeSharedPostgresPools(): Promise<void> {
+  return poolManager.closeAll();
 }
 
 export { poolManager };

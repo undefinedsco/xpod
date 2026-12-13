@@ -51,3 +51,27 @@ it.each([false, true])('returns to login with the application destination but wi
   fireEvent.click(screen.getByRole('button', { name: '返回登录' }));
   expect(screen.getByTestId('location').textContent).toBe('/.account/login/password/?returnTo=%2Fsettings%2F');
 });
+
+it.each([false, true])('allows signed-in users to stay on password recovery/reset without redirect loop (reset=%s)', (reset) => {
+  render(
+    <AuthContext.Provider value={{
+      ...account,
+      isLoggedIn: true,
+      accountState: { status: 'authenticated' },
+      controls: { password: { forgot: '/.account/login/password/forgot/', reset: '/.account/login/password/reset/' } },
+    }}>
+      <MemoryRouter initialEntries={[`/.account/login/password/${reset ? 'reset' : 'forgot'}/?rid=signed-in-token`]}>
+        <Routes>
+          <Route path="/.account/login/password/reset/" element={<ResetPasswordPage />} />
+          <Route path="/.account/login/password/forgot/" element={<ForgotPasswordPage />} />
+          <Route path="/.account/account/" element={<div>Account</div>} />
+        </Routes>
+        <LocationProbe />
+      </MemoryRouter>
+    </AuthContext.Provider>,
+  );
+  expect(screen.getByTestId('location').textContent).toContain(`/.account/login/password/${reset ? 'reset' : 'forgot'}/`);
+  expect(screen.getByRole('button', { name: reset ? '重设密码' : '发送重置链接' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '返回账号' }));
+  expect(screen.getByTestId('location').textContent).toBe('/.account/account/');
+});

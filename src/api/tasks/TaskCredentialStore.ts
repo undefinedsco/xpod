@@ -4,6 +4,8 @@ import { getLoggerFor } from 'global-logger-factory';
 import { fromDbTimestamp, toDbTimestamp } from '../../identity/drizzle/db';
 import type { SecretCellVault } from '../../security/secret-cell';
 import type { TaskCredentialSource } from '../ai-gateway/pod/OwnerPodAccess';
+import type { TaskExecutionGrantVerifier } from '../ai-gateway/AiGatewayService';
+import type { LocalExecutionGrant, LocalExecutionProofInput } from '../ai-gateway/auth/LocalExecutionProof';
 import type { TaskCredentialDatabase } from './TaskCredentialDatabase';
 import { ensureTaskCredentialTables } from './TaskCredentialSchema';
 
@@ -174,6 +176,17 @@ export class TaskCredentialStore {
   ): Promise<TaskCredentialSummary> {
     await this.ensureReady();
     const row = await this.requireRow(credentialRef);
+    const expiresAt = fromDbTimestamp(row.expiresAt);
+    if (expiresAt && expiresAt.getTime() <= this.now().getTime()) {
+      await this.db
+        .update(this.table)
+        .set({ status: 'expired' })
+        .where(and(eq(this.table.credentialId, credentialRef), eq(this.table.status, 'active')));
+      throw new Error(`${TASK_CREDENTIAL_NOT_ACTIVE}:expired`);
+    }
+    if (String(row.status) !== 'active') {
+      throw new Error(`${TASK_CREDENTIAL_NOT_ACTIVE}:${String(row.status)}`);
+    }
     if (Number(row.credentialVersion) !== input.expectedVersion) {
       throw new Error(`${TASK_CREDENTIAL_VERSION_CONFLICT}:${row.credentialVersion}`);
     }
@@ -192,11 +205,17 @@ export class TaskCredentialStore {
         sealedSecret: sealed.sealedSecret,
         sealedSecretKeyId: sealed.keyId,
         credentialVersion: nextVersion,
-        status: 'active',
         rotatedAt: toDbTimestamp(this.db, this.now()),
       })
-      .where(and(eq(this.table.credentialId, credentialRef), eq(this.table.credentialVersion, input.expectedVersion)));
+      .where(and(
+        eq(this.table.credentialId, credentialRef),
+        eq(this.table.credentialVersion, input.expectedVersion),
+        eq(this.table.status, 'active'),
+      ));
     const rotated = await this.requireRow(credentialRef);
+    if (String(rotated.status) !== 'active') {
+      throw new Error(`${TASK_CREDENTIAL_NOT_ACTIVE}:${String(rotated.status)}`);
+    }
     if (Number(rotated.credentialVersion) !== nextVersion) {
       throw new Error(`${TASK_CREDENTIAL_VERSION_CONFLICT}:${rotated.credentialVersion}`);
     }
@@ -375,6 +394,56 @@ export class TaskCredentialStore {
         : new Error(`task_credential_table_unavailable:${String(this.initError)}`);
     }
   }
+}
+
+/**
+ * Verify that a presented Solid client credential is one of this owner's active grants.
+ *
+ * This is a match against the sealed store, not a lookup table: the caller supplies
+ * the secret it already presented, and only an exact match against an `active`,
+ * unexpired grant for the same issuer counts. Nothing is written and no new
+ * credential is created, so a Pod-stored key, a header or an assertion cannot pass.
+ */
+export function createTaskExecutionGrantVerifier(input: {
+  store: TaskCredentialStore;
+  /** Issuer whose grants this deployment can use; grants for other issuers are ignored. */
+  issuer: string;
+  verifiesLocalExecution(input: LocalExecutionProofInput & LocalExecutionGrant): boolean;
+}): TaskExecutionGrantVerifier {
+  const { store, issuer } = input;
+  return {
+    async verify({ webId, clientId, clientSecret, podUrl, proof, sessionId }) {
+      let grants: TaskCredentialSummary[];
+      try {
+        grants = await store.listForOwner(webId);
+      } catch {
+        return undefined;
+      }
+      for (const grant of grants) {
+        if (grant.status !== 'active' || grant.issuer !== issuer || grant.clientId !== clientId) continue;
+        if (grant.expiresAt && grant.expiresAt.getTime() <= Date.now()) continue;
+        if (!input.verifiesLocalExecution({
+          webId, podUrl, proof, sessionId, credentialRef: grant.credentialRef, version: grant.version,
+        })) continue;
+        let lease;
+        try {
+          lease = await store.lease({
+            credentialRef: grant.credentialRef,
+            ownerWebId: webId,
+            version: grant.version,
+            // Verification is not a use of the credential.
+            recordUsage: false,
+          });
+        } catch {
+          continue;
+        }
+        if (lease.clientId === clientId && lease.clientSecret === clientSecret) {
+          return { credentialRef: lease.credentialRef, version: lease.version };
+        }
+      }
+      return undefined;
+    },
+  };
 }
 
 /**

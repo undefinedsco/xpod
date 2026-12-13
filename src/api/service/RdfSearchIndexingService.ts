@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { EmbeddingService } from '../../ai/service';
+import type { EmbeddingBatchRequest } from '../../ai/service/EmbeddingService';
 import { chunkRdfTextSource } from '../../storage/rdf/RdfTextIndex';
 import type {
   RdfEngineLike,
@@ -21,11 +22,12 @@ export type RdfVectorIndexingSkippedReason =
   | 'ai_config_unavailable'
   | 'embedding_model_unavailable'
   | 'text_source_unavailable'
+  | 'text_source_revision_unavailable'
   | EmbeddingProviderFailureCategory;
 
 export interface RdfSearchIndexingServiceOptions {
   rdfEngine?: Pick<RdfEngineLike, 'indexVectorSource' | 'deleteVectorSource' | 'listTextSourceChunks'>;
-  store: {
+  store?: {
     getAiConfig(context: StoreContext): Promise<RdfSearchAiConfig | undefined> | RdfSearchAiConfig | undefined;
   };
   embeddingService: Pick<EmbeddingService, 'embedBatch'>;
@@ -51,6 +53,8 @@ export interface RdfSearchAiConfig {
 export interface IndexRdfVectorSourceInput {
   context?: StoreContext;
   embeddingConfig?: RdfSearchAiConfig;
+  embeddingRequest?: EmbeddingBatchRequest;
+  beforeWrite?: () => Promise<void>;
   source: RdfTextSourceInput & RdfVectorSourceInput;
   text?: string;
   chunks?: RdfTextChunkInput[];
@@ -64,6 +68,9 @@ export interface RebuildRdfVectorSourceInput {
   context?: StoreContext;
   embeddingConfig?: RdfSearchAiConfig;
   sourceKey: string;
+  expectedSource?: { sourceUri: string; sourceHash?: string; sourceVersion?: string };
+  embeddingRequest?: EmbeddingBatchRequest;
+  beforeWrite?: () => Promise<void>;
 }
 
 export type RdfVectorIndexingResult =
@@ -94,6 +101,7 @@ export type RdfVectorIndexingResult =
   }
   | {
     status: 'retryable';
+    retryAt?: number;
     source: string;
     sourceHash?: string;
     sourceVersion?: string;
@@ -190,15 +198,24 @@ export class RdfSearchIndexingService {
 
     const chunks = await this.options.rdfEngine.listTextSourceChunks(input.sourceKey);
     if (chunks.length === 0) {
-      if (this.options.rdfEngine.deleteVectorSource) {
+      if (!input.expectedSource && this.options.rdfEngine.deleteVectorSource) {
         await this.options.rdfEngine.deleteVectorSource(input.sourceKey);
       }
       return { status: 'skipped', source: input.sourceKey, reason: 'text_source_unavailable' };
+    }
+    const expected = input.expectedSource;
+    if (expected && chunks.some(chunk =>
+      chunk.source !== expected.sourceUri || chunk.sourceKey !== input.sourceKey ||
+      (expected.sourceHash !== undefined && chunk.sourceHash !== expected.sourceHash) ||
+      (expected.sourceVersion !== undefined && chunk.sourceVersion !== expected.sourceVersion))) {
+      return { status: 'skipped', source: input.sourceKey, reason: 'text_source_revision_unavailable' };
     }
     const first = chunks[0];
     return this.indexVectorSource({
       context: input.context,
       embeddingConfig: input.embeddingConfig,
+      embeddingRequest: input.embeddingRequest,
+      beforeWrite: input.beforeWrite,
       source: {
         sourceKey: first.sourceKey,
         source: first.source,
@@ -225,6 +242,8 @@ export class RdfSearchIndexingService {
   }
 
   public async indexVectorSource(input: IndexRdfVectorSourceInput): Promise<RdfVectorIndexingResult> {
+    const signal = input.embeddingRequest?.abortSignal;
+    signal?.throwIfAborted();
     if (!this.options.rdfEngine) {
       return { status: 'skipped', source: input.source.source, reason: 'rdf_engine_unavailable' };
     }
@@ -235,6 +254,8 @@ export class RdfSearchIndexingService {
     const source = this.sourceWithHash(input.source, input.text);
     const textChunks = this.textChunks(source, input);
     if (textChunks.length === 0) {
+      await input.beforeWrite?.();
+      signal?.throwIfAborted();
       await this.options.rdfEngine.indexVectorSource(source, []);
       return this.indexedResult(source, undefined, 0, [], []);
     }
@@ -243,11 +264,13 @@ export class RdfSearchIndexingService {
       this.embeddingInputs(source, textChunks),
     );
     if (embeddingInputs.length === 0) {
+      await input.beforeWrite?.();
+      signal?.throwIfAborted();
       await this.options.rdfEngine.indexVectorSource(source, []);
       return this.indexedResult(source, undefined, 0, skippedInputs, summarizedInputs);
     }
 
-    const config = input.embeddingConfig ?? (input.context ? await this.options.store.getAiConfig(input.context) : undefined);
+    const config = input.embeddingConfig ?? (input.context ? await this.options.store?.getAiConfig(input.context) : undefined);
     if (!config?.apiKey) {
       return this.skippedResult(source, 'ai_config_unavailable');
     }
@@ -265,8 +288,9 @@ export class RdfSearchIndexingService {
         apiKey: config.apiKey,
         baseUrl: config.baseUrl,
         proxyUrl: config.proxyUrl,
-      }, embeddingModel);
+      }, embeddingModel, ...(input.embeddingRequest ? [input.embeddingRequest] : []));
     } catch (error) {
+      signal?.throwIfAborted();
       const failure = classifyEmbeddingProviderFailure(error);
       if (!failure.retryable) {
         return {
@@ -288,6 +312,7 @@ export class RdfSearchIndexingService {
       }
       return {
         status: 'retryable',
+        ...(failure.retryAt !== undefined ? { retryAt: failure.retryAt } : {}),
         source: source.source,
         ...(source.sourceHash ? { sourceHash: source.sourceHash } : {}),
         ...(source.sourceVersion ? { sourceVersion: source.sourceVersion } : {}),
@@ -304,11 +329,14 @@ export class RdfSearchIndexingService {
       };
     }
 
+    signal?.throwIfAborted();
     if (embeddings.length !== embeddingInputs.length) {
       throw new Error(`Embedding batch returned ${embeddings.length} vectors for ${embeddingInputs.length} RDF embedding inputs`);
     }
 
     const projectionPolicyVersion = this.projectionPolicyVersion();
+    await input.beforeWrite?.();
+    signal?.throwIfAborted();
     await this.options.rdfEngine.indexVectorSource(
       source,
       embeddingInputs.map(({ chunk, kind, content, inputHash, summaryMetadata }, index): RdfVectorChunkInput => ({

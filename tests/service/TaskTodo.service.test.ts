@@ -44,7 +44,20 @@ describe('task todo lifecycle', () => {
     const { service } = setup();
     const task = await service.createTodo({ prompt: 'Read', workspace: 'https://pod.test/work/', assignedTo: owner }, context);
     const projected = projectTask({ ...task, runner: 'private-runner', metadata: { secret: 'not-for-ui' } });
-    expect(projected).not.toHaveProperty('runner'); expect(projected).not.toHaveProperty('metadata'); expect(projected).not.toHaveProperty('authBinding');
+    expect(projected).not.toHaveProperty('runner'); expect(projected).not.toHaveProperty('deviceId');
+    expect(projected).not.toHaveProperty('metadata'); expect(projected).not.toHaveProperty('authBinding');
+  });
+  it('keeps runner, device and schedule in an AI task projection', async () => {
+    const store = new InMemoryStore<StoreContext>();
+    const service = new TaskService({ store, executeRuns: false, bindExecutionDevice: async () => true });
+    const { task } = await service.createTask({ prompt: 'Summarize', workspace: 'https://pod.test/work/', runner: 'pi:pi',
+      executionDeviceId: 'fixture-device', triggerKind: 'interval', intervalSeconds: 3600,
+      authBinding: { id: 'credential', kind: 'solid-client-credentials', webId: owner, clientId: 'agent-key', status: 'active', createdAt: 1 },
+    }, context);
+    const projected = projectTask(task);
+    expect(projected).toMatchObject({ runner: 'pi:pi', deviceId: 'fixture-device' });
+    expect(projected.schedule).toMatchObject({ intervalSeconds: 3600 });
+    expect(projected).not.toHaveProperty('metadata'); expect(projected).not.toHaveProperty('authBinding');
   });
 });
 
