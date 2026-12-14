@@ -35,3 +35,44 @@ describe('MinIO multipart request lifetime', () => {
     });
   }
 });
+
+it.each(['part', 'commit'])('waits for an outstanding %s before releasing the writer', async(stage) => {
+  const client = new Client({ endPoint: '127.0.0.1', port: 1, useSSL: false });
+  let started!: () => void;
+  let finish!: () => void;
+  const writing = new Promise<void>(resolve => { started = resolve; });
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const complete = vi.fn(async() => {
+    if (stage === 'commit') {
+      started();
+      await gate;
+    }
+    return {};
+  });
+  Object.assign(client, {
+    calculatePartSize: () => 4,
+    findUploadId: async() => null,
+    initiateNewMultipartUpload: async() => 'upload',
+    makeRequestAsyncOmit: async() => {
+      if (stage === 'part') {
+        started();
+        await gate;
+      }
+      return { headers: { etag: 'part' } };
+    },
+    completeMultipartUpload: complete,
+  });
+  const input = new PassThrough();
+  const result = client.putObject('bucket', 'file', input).then(() => 'stored', () => 'rejected');
+  input.write('partx');
+  if (stage === 'commit') input.end();
+  try {
+    await writing;
+    input.destroy(new Error('disconnected'));
+    expect(await Promise.race([ result, sleep(50, 'pending') ])).toBe('pending');
+  } finally {
+    finish();
+  }
+  expect(await result).toBe(stage === 'commit' ? 'stored' : 'rejected');
+  expect(complete).toHaveBeenCalledTimes(stage === 'commit' ? 1 : 0);
+});
