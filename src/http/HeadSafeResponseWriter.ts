@@ -19,6 +19,30 @@ export class HeadSafeResponseWriter extends BasicResponseWriter {
       await super.handle({ ...input, result: { ...input.result, data: undefined } });
       return;
     }
-    await super.handle(input);
+    // pump cannot observe a close that preceded pipe setup.
+    const { response, result: { data } } = input;
+    if (!data) return super.handle(input);
+    if (response.req.aborted || response.destroyed || response.closed) {
+      data.destroy();
+      return;
+    }
+    const discard = (): void => { data.destroy(); };
+    // Bun may signal only request abortion, even after pipe setup.
+    const detach = (): void => { response.req.off?.('aborted', discard); };
+    response.req.once?.('aborted', discard);
+    data.once('close', detach);
+    data.once('end', detach);
+    response.once('close', discard);
+    try {
+      await super.handle(input);
+    } catch (error: unknown) {
+      // A failed metadata/header write leaves no pipe to close the body.
+      // Storage holds the hierarchy read locks until that stream settles.
+      discard();
+      throw error;
+    } finally {
+      response.off('close', discard);
+      if (response.destroyed || response.closed) discard();
+    }
   }
 }
