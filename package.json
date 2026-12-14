@@ -320,6 +320,7 @@
   },
   "packageManager": "bun@1.4.2",
   "patchedDependencies": {
+    "minio@8.0.7": "patches/minio@8.0.7.patch",
     "oidc-provider@9.5.1": "patches/oidc-provider@9.5.1.patch",
     "@undefineds.co/drizzle-solid@0.3.26": "patches/@undefineds.co%2Fdrizzle-solid@0.3.26.patch",
     "@solid/community-server@8.0.0-alpha.1": "patches/@solid%2Fcommunity-server@8.0.0-alpha.1.patch"
