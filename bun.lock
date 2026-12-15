@@ -128,7 +128,7 @@
     },
     "packages/ai-connections": {
       "name": "@undefineds.co/ai-connections",
-      "version": "0.1.8",
+      "version": "0.1.9",
       "dependencies": {
         "@undefineds.co/ai-connections-runtime": "workspace:*",
         "@undefineds.co/extension-sdk": "workspace:*",
@@ -153,7 +153,7 @@
     },
     "packages/ai-connections-runtime": {
       "name": "@undefineds.co/ai-connections-runtime",
-      "version": "0.1.7",
+      "version": "0.1.8",
       "dependencies": {
         "@undefineds.co/extension-host-contracts": "workspace:*",
         "@undefineds.co/models": "0.2.65",
