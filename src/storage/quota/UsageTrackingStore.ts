@@ -1,5 +1,5 @@
 import { getLoggerFor } from 'global-logger-factory';
-import { Transform, Readable } from 'node:stream';
+import { Transform, Readable, pipeline } from 'node:stream';
 import {
   PassthroughStore,
   guardStream,
@@ -141,17 +141,15 @@ export class UsageTrackingStore<T extends ResourceStore = ResourceStore> extends
     }
     transforms.push(counter);
 
-    let instrumented = representation.data as unknown as Readable;
-    for (const transform of transforms) {
-      instrumented = instrumented.pipe(transform) as unknown as Readable;
-    }
-
-    const countedStream = guardStream(instrumented);
+    // A disconnected upload must fail the consumer as well. Plain pipe leaves
+    // the counter open and a storage writer holding its hierarchy indefinitely.
+    const countedStream = guardStream(counter);
     const sizePromise = new Promise<number>((resolve, reject) => {
-      countedStream.on('end', () => resolve(countedBytes));
-      countedStream.on('close', () => resolve(countedBytes));
-      countedStream.on('error', reject);
-      counter.on('error', reject);
+      countedStream.once('end', () => resolve(countedBytes));
+      countedStream.once('close', () => resolve(countedBytes));
+      pipeline([representation.data as unknown as Readable, ...transforms], (error) => {
+        if (error) reject(error);
+      });
     });
 
     return {

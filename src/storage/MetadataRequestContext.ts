@@ -7,16 +7,16 @@ type MetadataCacheEntry =
 
 export interface MetadataRequestState {
   disconnected?: () => boolean;
-  waitingForMutation?: boolean;
+  waitingForHierarchy?: boolean;
   metadataCache: Map<string, MetadataCacheEntry>;
 }
 
-// Only cancel before mutation begins. The fresh context used by the action
+// Cancel only while acquiring the hierarchy. The fresh context used by the action
 // intentionally drops this guard so that a disconnect cannot interrupt commit.
-export function checkMutationWait(): void {
+export function checkHierarchyWait(): void {
   const state = metadataRequestContext.getStore();
-  if (state?.waitingForMutation && state.disconnected?.()) {
-    throw new DOMException('Client disconnected while waiting for mutation locks', 'AbortError');
+  if (state?.waitingForHierarchy && state.disconnected?.()) {
+    throw new DOMException('Client disconnected while waiting for hierarchy locks', 'AbortError');
   }
 }
 
