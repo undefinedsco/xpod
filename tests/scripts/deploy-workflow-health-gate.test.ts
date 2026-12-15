@@ -34,6 +34,19 @@ function allRunText(workflow: Workflow): string {
 }
 
 describe('production deployment workflow', () => {
+  it('uses the image cloud graph on CN while retaining the enterprise overlay', async () => {
+    const manifest = parse(await readFile(
+      path.join(repoRoot, 'deploy/sealos/cloud/overlays/cn/deployment.yaml'), 'utf8',
+    ));
+    const { containers, volumes } = manifest.spec.template.spec;
+    const mounts = containers[0].volumeMounts;
+    expect(mounts).not.toContainEqual(expect.objectContaining({ mountPath: '/app/config/cloud.json' }));
+    expect(volumes).not.toContainEqual(expect.objectContaining({ name: 'xpod-cloud-runtime-config' }));
+    expect(mounts).toContainEqual(expect.objectContaining({
+      name: 'enterprise-rdf-config', mountPath: '/app/config/cloud.enterprise.json',
+    }));
+  });
+
   it('is reusable by digest and keeps manual recovery explicit without asynchronous release triggers', async () => {
     const workflow = await loadWorkflow();
 

@@ -117,10 +117,6 @@ spec:
         - mountPath: /app/data
           name: xpod-storage
           subPath: data
-        - mountPath: /app/config/cloud.json
-          name: xpod-cloud-runtime-config
-          readOnly: true
-          subPath: cloud.json
         - mountPath: /app/config/cloud.enterprise.json
           name: enterprise-rdf-config
           subPath: cloud.enterprise.json
@@ -172,10 +168,6 @@ spec:
       - name: xpod-storage
         persistentVolumeClaim:
           claimName: xpod-cloud-storage
-      - configMap:
-          defaultMode: 420
-          name: xpod-cloud-runtime-config
-        name: xpod-cloud-runtime-config
       - configMap:
           defaultMode: 420
           name: xpod-enterprise-rdf-config
