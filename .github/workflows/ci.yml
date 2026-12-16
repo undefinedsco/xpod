@@ -710,7 +710,7 @@ jobs:
       - name: Install Chromium for browser-backed unit and layout regressions
         run: bunx playwright install --with-deps chromium
 
-      # The slow group runs in parallel in integration-lite; see scripts/ci-unit-tests.sh.
+      # The slow group runs in parallel in integration-full; see scripts/ci-unit-tests.sh.
       - name: Unit tests
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -754,10 +754,6 @@ jobs:
 
       - name: Build runtime artifacts
         run: bun run build:ts && bun run build:components
-
-      # Moved out of the `test` job's unit run so both required jobs finish sooner.
-      - name: Slow unit suites (PGlite RDF engine and full runtime)
-        run: bash scripts/ci-unit-tests.sh slow
 
       - name: Lite integration tests
         run: bun run test:integration:lite
@@ -811,6 +807,12 @@ jobs:
 
       - name: Build runtime artifacts
         run: bun run build:ts && bun run build:components
+
+      # PR 382 spent 2m22 in slow units before 8m52 of lite integration; full took 5m05.
+      # Reuse the same runtime build in this shorter job without adding a runner.
+      # Keep slow units here so lite integration can start immediately after its build.
+      - name: Slow unit suites (PGlite RDF engine and full runtime)
+        run: bash scripts/ci-unit-tests.sh slow
 
       - name: Full integration tests
         run: bun run test:integration:full

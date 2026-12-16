@@ -3,7 +3,7 @@
 #
 #   ci-unit-tests.sh main [i/n]   the unit suite minus the slow group below, optionally
 #                                 only vitest shard i of n (CI `unit` job matrix)
-#   ci-unit-tests.sh slow         only the slow group (CI `integration-lite` job, in parallel)
+#   ci-unit-tests.sh slow         only the slow group (CI `integration-full` job, in parallel)
 #
 # The slow group is a third of unit-test time: in-process PGlite RDF engine suites and
 # the full runtime suite. Both jobs are required checks, so nothing becomes optional.
