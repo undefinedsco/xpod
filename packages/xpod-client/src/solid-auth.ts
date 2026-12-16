@@ -1,4 +1,5 @@
 import { loadSolidAuthnSdk } from './sdk.js';
+import { CliCommandError } from './errors.js';
 /**
  * Solid OIDC authentication helpers for CLI.
  *
@@ -62,7 +63,37 @@ export interface SolidTokenResult {
   expiresAt: Date;
 }
 
-/** @deprecated Use authenticate() instead. */
+async function fetchTokenResponse(url: string, init?: RequestInit): Promise<Response> {
+  let response: Response;
+  try {
+    response = await fetch(url, init);
+  } catch {
+    // A failed connection says nothing about the stored credentials. Keep the
+    // CLI's transport code so background callers can retry without re-login.
+    throw new CliCommandError('transport', 'Unable to reach the authentication service. Retry when connectivity is restored.');
+  }
+  if (response.status === 408 || response.status === 429 || response.status >= 500) {
+    throw new CliCommandError('transport', `Authentication service temporarily unavailable (HTTP ${response.status}). Retry later.`);
+  }
+  return response;
+}
+
+async function readTokenResponse(response: Response): Promise<unknown> {
+  let text: string;
+  try {
+    text = await response.text();
+  } catch {
+    throw new CliCommandError('transport', 'Authentication response was interrupted. Retry when connectivity is restored.');
+  }
+  return JSON.parse(text);
+}
+
+/**
+ * Returns null for rejected credentials or invalid protocol responses.
+ * @throws CliCommandError with code `transport` when the service is unreachable
+ * or temporarily unavailable; callers must not treat this as a revoked login.
+ * @deprecated Use authenticate() instead.
+ */
 export async function getAccessToken(
   clientId: string,
   clientSecret: string,
@@ -70,12 +101,12 @@ export async function getAccessToken(
 ): Promise<SolidTokenResult | null> {
   try {
     const base = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
-    const res = await fetch(`${base}.well-known/openid-configuration`);
+    const res = await fetchTokenResponse(`${base}.well-known/openid-configuration`);
     if (!res.ok) return null;
-    const config = (await res.json()) as { token_endpoint?: string };
+    const config = (await readTokenResponse(res)) as { token_endpoint?: string };
     if (!config.token_endpoint) return null;
 
-    const tokenRes = await fetch(config.token_endpoint, {
+    const tokenRes = await fetchTokenResponse(config.token_endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
@@ -86,7 +117,7 @@ export async function getAccessToken(
     });
 
     if (!tokenRes.ok) return null;
-    const data = (await tokenRes.json()) as { access_token?: string; expires_in?: unknown };
+    const data = (await readTokenResponse(tokenRes)) as { access_token?: string; expires_in?: unknown };
     if (!data.access_token) return null;
 
     const expiresIn = typeof data.expires_in === 'number' && Number.isFinite(data.expires_in) && data.expires_in > 0
@@ -98,7 +129,8 @@ export async function getAccessToken(
       // An unadvertised lifetime permits this request, but never token reuse.
       expiresAt: new Date(Date.now() + expiresIn * 1000),
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof CliCommandError) throw error;
     return null;
   }
 }
