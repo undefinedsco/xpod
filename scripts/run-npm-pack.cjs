@@ -35,7 +35,7 @@ const PATCHED_RUNTIME_PACKAGES = [
   // Keep callers beside their patched dependencies; external hoisting would
   // make them resolve an unpatched registry copy instead.
   '@inrupt/solid-client-authn-node', '@inrupt/oidc-client-ext',
-  '@solid/access-token-verifier', 'openid-client',
+  '@solid/access-token-verifier', 'openid-client', 'minio',
 ];
 const BUNDLED_LOCAL_PACKAGES = [ DRIZZLE_SOLID_PACKAGE, EXTENSIONS_PACKAGE, ...WORKSPACE_PACKAGES ];
 

@@ -246,9 +246,7 @@ it('filters normalized public compat runtime while preserving its manifest, entr
   // The service path transports the original standard package, not the filtered runtime copy.
   const service = fixture();
   cpSync(f.source, service.source, { recursive: true });
-  mkdirSync(path.join(service.root, 'seed/package/dist/runtime'), { recursive: true });
-  writeFileSync(path.join(service.root, 'seed/package/dist/runtime/service-entry.js'), 'module.exports = {};');
-  execFileSync('tar', ['czf', service.tarball, '-C', path.join(service.root, 'seed'), 'package']);
+  addServiceEntry(service);
   bundleLocalDependenciesIntoTarball(service.tarball, service.dependencies.map(({ patchedRuntime: _patched, ...entry }) => entry), 'service');
   const servicePackage = unpack(service);
   const archive = path.join(servicePackage, 'runtime-packages/auth.tgz');
@@ -299,4 +297,26 @@ it('reapplies Drizzle ESM runtime repair after standard public compat normalizat
     `import {pathToFileURL} from 'node:url'; const result=await import(pathToFileURL(process.argv[1])); console.log(result.answer);`, entry], { encoding: 'utf8' });
   expect(actual.trim()).toBe('42');
   expect(existsSync(path.join(packaged, 'node_modules', name, 'dist/index.d.ts'))).toBe(true);
+});
+
+function addServiceEntry(service: ReturnType<typeof fixture>) {
+  mkdirSync(path.join(service.root, 'seed/package/dist/runtime'), { recursive: true });
+  writeFileSync(path.join(service.root, 'seed/package/dist/runtime/service-entry.js'), 'module.exports = {};');
+  execFileSync('tar', ['czf', service.tarball, '-C', path.join(service.root, 'seed'), 'package']);
+}
+
+it('retains both patched MinIO upload implementations in the service archive', () => {
+  const { getBundledLocalDependencies } = require('../../scripts/run-npm-pack.cjs');
+  const dependencies = getBundledLocalDependencies(process.cwd(), 'service')
+    .filter((entry: { name: string }) => entry.name === 'minio');
+  expect(dependencies).toHaveLength(1);
+  const f = fixture();
+  addServiceEntry(f);
+  bundleLocalDependenciesIntoTarball(f.tarball, [...dependencies, { name: 'auth', sourcePackageRoot: f.source, repoRoot: f.root }], 'service');
+  const root = unpack(f);
+  for (const file of ['main/internal/client.js', 'esm/internal/client.mjs']) {
+    const client = readFileSync(path.join(root, 'node_modules/minio/dist', file), 'utf8');
+    expect(client).not.toContain('body.pipe(chunkier)');
+    expect(client).toContain('pipeline(body, chunkier,');
+  }
 });
