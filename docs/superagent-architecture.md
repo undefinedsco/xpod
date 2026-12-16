@@ -165,6 +165,26 @@ flowchart TB
 - **并发 Worker**：按子任务类型与复杂度动态选择性价比/速度优先的快模型或专长模型（如只读检索/格式整理用轻量快模型，代码实现用编码模型），高并发执行、控成本与延迟。
 - **独立 Verifier**：高风险验收任务优先使用与执行 Worker 不同模型或干净独立上下文，降低同源误判（correlated failure）。
 
+### 3.5 Workspace 绑定设备与跨机透明路由模型（`1 账号 + 多设备`，Phase 1b 架构定稿）
+
+为避免“独立部署（独立账号）”与“同账号多设备集群（如 `mini` + `book` + 手机）”混淆，多设备协同严格遵循**单一 Cloud 账号 + Workspace 绑定设备**的分层模型：
+
+1. **单一账号拓扑（不是多个独立账号）**：
+   - **Cloud Xpod** 是唯一身份源与权威 Pod 宿主（唯一 `oidcIssuer`、`webId`、`podUrl`）。
+   - 用户的多台机器（如常驻台式机 `mini`、便携笔记本 `book`）均以配对执行节点身份接入**这同一个 Cloud 账号**（经 `nodeId`/`nodeToken` + `managedRunPodAuthority` 审批绑定同一个 `{ webId, podIri }`），绝不各自另建独立账号体系；手机（`linx-web`）与笔记本轻控端作为同一账号的观察与审批入口。
+2. **三层归属分离：设备只绑在 `Workspace` 上，对 SuperAgent 透明机器**：
+   | 层级 | 绑定对象 | 职责与透明边界 |
+   |---|---|---|
+   | **`Workspace`** | **绑定 0 / 1 / 多台设备**（含优先级与离线策略） | 声明逻辑工作区可由哪些机器承接：<br>• **Pod 原生工作区**（文档/笔记/纯知识库）：0 绑定，任意在线有能力的设备或 Cloud 均可认领；<br>• **单机工作区**（如 `book` 本地未同步目录）：仅绑定单台设备；<br>• **多机副本工作区**（如 `mini` 与 `book` 均克隆了 `xpod` 仓库）：绑定多台设备，通过 `priority` 权重（如常驻 `mini` 高于便携 `book`）与策略（`wait_preferred` / `failover_bound`）决定落地位置。 |
+   | **`Task`** | **只绑 `Workspace` URI（不绑定 `deviceId`）** | 严格对齐 `@undefineds.co/models` 既有的 `taskResource` 契约（只有 `workspace` 列、无 `deviceId` 列）。SuperAgent 派工只声明 `workspace` + 指令 + 所需能力/模型档位，**不感知也不硬编码物理机器名**（Phase 1a 过渡期写入 `Task.metadata.executionDeviceId` 的直指路径将在 Phase 1b 退役）。 |
+   | **`Run`** | **物化落地时才绑定 `executionDeviceId`** | 调度器结合 `Workspace` 设备绑定表 + `ClientReconcilerCoordinator` 实时在线心跳与能力（`runners`/`workspaces`），选定目标设备落成一次具体 `Run`；**一旦 `Run` 落地，其 worktree、未提交改动、运行中双向问答（`ask/reply`）与审批冻结均粘在原执行设备**，直至产物写回 Pod 或 Git remote；后续新 `Run` 或主脑交接后重新按 `Workspace` 路由。 |
+3. **两段式安全边界（路由声明 ≠ 本地磁盘授权）**：
+   - **Pod 侧 `Workspace ↔ Device` 绑定只是路由声明**：允许调度器决定把哪个 `Run` 路由给哪台机器，但**绝不存放本机绝对磁盘路径，也绝不赋予远程修改 Pod 来扩大本机目录访问面的权限**。
+   - **设备侧本地审批才是物理执行权威**：目标设备认领或接收任务前，必须独立核验本机 [ApprovedNativeAcpReview.ts](../src/api/runs/ApprovedNativeAcpReview.ts) 与 `managedRunPodAuthority` 中确实批准过该 `workspace URI → local directory` 映射与允许的 `runner`；未在本机批准的目录一律拒绝执行。
+4. **现网代码对账发现的 2 处 Phase 1b 前置断层（已登记，待 Phase 1b 同步收敛）**：
+   - **`TaskService.bindExecutionDevice` 仅支持本机同步绑定**：[common.ts](../src/api/container/common.ts#L1185) / [common.ts](../src/api/container/common.ts#L1223) 当前仅挂载本机 `installedTaskDevices.bindTaskExecution`，且 [InstalledAcpDevices.ts](../src/api/runs/InstalledAcpDevices.ts#L248)（与 Pi 同理）要求 `task.deviceId === 本机 deviceId`，Cloud 侧则无此绑定，导致 `book` / Cloud 无法跨机派单给 `mini`。Phase 1b 将切换为“按 `Workspace` 选机 → `waiting_runner` 远端认领/受控投递”，由目标执行端独立完成本地校验。
+   - **`SuperAgentHost.triggerReverseWake` 漏传路由设备**：[SuperAgentHost.ts](../src/api/runs/SuperAgentHost.ts#L927-L961) 已计算出 `wakeExecutionDeviceId`（来自当前主脑控制路由），但只写入了 `metadata.reverseWake.targetExecutionDeviceId`，未路由到目标执行端；Phase 1b 补齐跨机唤醒投递。
+
 ---
 
 ## 4. Xpod 现有源码资产与精确缺口矩阵
@@ -181,7 +201,7 @@ flowchart TB
 | **Pod Agent Profile 解析与动态编排** | `src/agents/config/resolve.ts`、`src/api/runs/AgentProfileResolver.ts`、`src/api/runs/SuperAgentHost.ts`、`src/api/runs/CausalChain.ts`、`src/api/runs/RunFinishedEvent.ts` | **源码已落地并验收** | 已支持 `/agents/superagent/AGENTS.md + .meta`（放行 `'pi'` 与可选 `provider`）；支持 `ownedPaths` 冲突拦截（409）、`dependsOnTaskIds`、`supersedesTaskId`（自动取消旧 Run 并阻断陈旧反向唤醒）、`CausalChain` 不可洗白防环与 Inngest 原生 `cancelOn`（`xpod/run.cancel_requested`）。 |
 | **Task 物化与持久运行** | `src/api/tasks/TaskMaterializer.ts`、`src/api/runs/InngestRunExecutionBackend.ts`、`src/api/runs/StaleRunWatchdog.ts`、`src/api/tasks/InngestTaskScheduler.ts` | **源码已落地并验收** | 已修复 `ONCE` 任务进入 `waiting_input`/`waiting_runner` 误标失败与 Run 预分配竞态；已落地 `TaskMaterializer` 租约与周期心跳续约（`leaseOwner`/`leaseExpiresAt`/`heartbeatAt`）及接入 `InngestTaskScheduler` 1 分钟调度的零 LLM `StaleRunWatchdog`（含防 TOCTOU 重载、租户隔离、`ONCE` 任务同步与补发 `xpod/run.finished`）。 |
 | **派发信封与 Matrix Run ID 边界** | `src/api/matrix/PodMatrixStore.ts`、`src/api/runs/store.ts` | **源码已落地（局部局限）** | `deliveryResource` 保持纯派发信封语义未与 `Evidence` 混用；`PodMatrixStore` 与 `PodChatKitStore` 的两套 `runResource` ID 规则留待 Phase 2 收敛或保持边界隔离。 |
-| **多设备协调与 Wake 通路** | `src/api/reconciler/ClientReconcilerCoordinator.ts`、`src/api/handlers/CoordinationHandler.ts`、`src/api/reconciler/WakeAgentQueue.ts` | **后续演进缺口（Phase 1b）** | `canRunAgent` / `workspaces` 消费与 `waiting_runner` 远端认领端点（`/v1/runner/runs/claim` / `/complete`）尚未落地。 |
+| **多设备协调、`Workspace ↔ Device` 绑定与 Wake 通路** | `src/api/reconciler/ClientReconcilerCoordinator.ts`、`src/api/handlers/CoordinationHandler.ts`、`src/api/reconciler/WakeAgentQueue.ts`、`src/api/runs/ApprovedNativeAcpReview.ts`、`src/api/runs/InstalledAcpDevices.ts`、`src/api/runs/SuperAgentHost.ts` | **后续演进缺口（Phase 1b）** | 同账号同机多进程交接与运行中 `ask/reply` 通信已落地；但 `@undefineds.co/models` 尚缺独立 `workspace` / 设备绑定 schema，`canRunAgent`/`workspaces` 未消费、`waiting_runner` 远端认领未落地、`bindExecutionDevice` 仅认本机 `deviceId`、`triggerReverseWake` 漏传跨机路由目标。 |
 | **长期授权 `AutonomyGrant` 与审批 TOCTOU** | `src/api/runs/RunApproval.ts`、`src/api/runs/ConditionalResourceDocument.ts` | **后续演进缺口（Phase 2）** | `settings/autonomy/grants/` 运行时 ODRL 求值、`beforeToolCall` 强拦截及 `Approval.targetDigest/targetEtag` 绑定留待 Phase 2。 |
 | **Applet SDK 与声明式工作面板** | `packages/extension-sdk/src/{manifest,web}.ts`、`packages/tasks/src/TasksPanel.tsx` | **后续演进缺口（Phase 3）** | `podFiles`、`navigation.openTarget`、`approval` 共享卡片、`DeclarativeViewSchema` 及 `TasksPanel` 展示 `Evidence`/`Report` 留待 Phase 3。 |
 
@@ -423,7 +443,7 @@ SuperAgent 不只是“替你干活”，更要随着每一次把关沉淀出**�
 flowchart LR
     P0["Phase 0: 立即 Dogfooding\nAntigravity 扮演 POA\n按 Pod/Models 契约沉淀\nSpec / Skill / 样例种子"]
     P1a["Phase 1a: Xpod 单机闭环\n前置安全与缺陷修复 +\n4 个最小代码切口\n接入 Evidence/Report"]
-    P1b["Phase 1b: 多设备集群\n消费 canRunAgent/workspaces\n统一 file://authority\nwaiting_runner 拉取认领"]
+    P1b["Phase 1b: Workspace 绑定设备\nmodels workspace schema\n消费 canRunAgent/workspaces\nwaiting_runner 透明路由认领"]
     P2["Phase 2: 强制授权与防环\nHost beforeToolCall\nAutonomyGrant 拦截\ntargetDigest 防调包 + 因果链"]
     P3["Phase 3: Applet 与工作面板\nextension-sdk 能力增补\nTasks 接 Evidence/Report\n声明式 View Schema 面板"]
     P4["Phase 4: Benchmark 飞轮\nETag diff 自动采 candidate\nHermetic 回放对照\n热替换主脑与 POM 演进"]
@@ -466,12 +486,17 @@ flowchart LR
   - 在真实编译本地 Xpod + 真实 macOS `sandbox-exec`（8 次沙盒启动）+ 真实 OpenCode Go `deepseek-v4.1-flash` 上通过 4 拍动态研发验收（[accept-live-superagent-dynamic-rd.ts](../scripts/accept-live-superagent-dynamic-rd.ts)）：四层 AI 链路全通、动态自省用户自建表 `notes/release-items.ttl`（`ReleaseItem`）、并行拆单 + 独立加需求 + `supersedes` 作废旧任务且零误伤其他模块、自动写入 `Evidence` 并反向唤醒提交关联 4 条证据的最终 `Report`，0 密钥泄漏；
   - 独立只读安全审计 Verifier 全程复核 **PASS**；`check-dependency-state`、`build:ts`、`build:components`、`typecheck:test` 与 `test:integration:lite`（33 passed / 163 passed, 0 failed）全绿。
 
-#### Phase 1b：多设备 `waiting_runner` 拉取认领集群
+#### Phase 1b：Workspace 绑定设备 + 多设备 `waiting_runner` 透明路由集群
+- **前置建模（先报再动，见 §11.3）**：
+  - 在 `@undefineds.co/models` 新增权威 `workspaceResource` 与 `workspaceBindingResource` schema，Xpod 侧只实现 `drizzle-solid` adapter，不在 `Task.metadata` 继续叠加设备路由补丁。
 - **核心改动**：
-  - 在 `ClientReconcilerCoordinator` 真正消费已有 `canRunAgent` 与 `workspaces` 字段（`src/api/reconciler/ClientReconcilerCoordinator.ts:32-33, 87-88`）；
-  - 统一跨设备工作区规范 URI：`file://<authority>/<path>`（与本地节点标识绑定，消除裸 `file:///...` 跨机歧义）；
-  - 新增认证受控端点 `/v1/runner/runs/claim`、`/v1/runner/runs/:runId/heartbeat` 与 `/v1/runner/runs/:runId/complete`，打通 `waiting_runner` 状态的远端 CLI / EdgeNode 拉取、执行与回写。
-- **出口验收**：两台不同设备接入同一 Pod，设备 A 上发起任务指向设备 B 本地工作区，由设备 B 自动认领执行并将产物与 `Evidence` 写回 Pod，设备 A 完成只读复核与展示。
+  - **Workspace → Device 路由解析**：在 `ClientReconcilerCoordinator` 消费已有 `canRunAgent` 与 `workspaces` 心跳（`src/api/reconciler/ClientReconcilerCoordinator.ts:32-33, 87-88`），结合 Pod 内 `Workspace` 绑定与 `priority` 权重（如常驻 `mini` 高于便携 `book`）及 `DeviceRolePolicy`（拒绝 `observer`）自动为 `Task` 匹配在线执行端，不再要求 SuperAgent 或 CLI 手工传入 `deviceId`；逐步退役 `Task.metadata.executionDeviceId` 过渡字段；
+  - **跨设备 `waiting_runner` 认领与本地二次验权**：新增认证受控端点 `/v1/runner/runs/claim`、`/v1/runner/runs/:runId/heartbeat` 与 `/v1/runner/runs/:runId/complete`，目标设备拉取认领 `Run` 时独立校验本机 `ApprovedNativeAcpReview`（`workspace URI → local directory` 本地审批），落地后将 `executionDeviceId` 刻在 `Run` 上；
+  - **跨机反向唤醒路由**：补齐 `SuperAgentHost.triggerReverseWake`（`src/api/runs/SuperAgentHost.ts:927-961`），Worker 完工后按当前主脑代次路由将复核唤醒精准投递到当前主脑所在设备（如 `book` 或 `mini`）。
+- **出口验收（1 账号 + `mini` + `book` 三进程真实集成测试）**：
+  - 启动 **1 个 Cloud Xpod（唯一账号/WebID/Pod）+ `mini` Edge + `book` Edge** 两个配对到同一账号的设备进程；
+  - 同一代码仓 `Workspace` 绑定 `mini`（高优先级）与 `book`，SuperAgent 仅凭 `workspace` URI 派发 Worker（不传 `deviceId`），自动落到 `mini` 执行并通过 `DeterministicCodeGate` 写回 `Evidence`；
+  - 主脑在 `book ↔ mini` 间完成代次交接后，Worker 完工自动跨机反向唤醒新主脑完成复核，并验证未在本机批准目录的设备无法被远程诱导执行。
 
 #### Phase 2：Runtime 强制 `AutonomyGrant` 拦截、触发回执收敛与防调包
 - **核心改动**：
@@ -500,10 +525,47 @@ flowchart LR
 
 | 仓库 / 包 | 职责定位 | 本方案涉及的归属内容 | 严禁越界放入 |
 |---|---|---|---|
-| **`@undefineds.co/models`** | **只放 Schema**（实体、列、URI 词表、枚举、分桶） | 已有 `evidenceResource`、`reportResource`、`approvalResource`、`grantResource`（`rdfType: UDFS.AutonomyGrant`）；后续增补 `Approval.targetDigest/targetEtag`、`Run` 因果链字段、`DeclarativeViewSchema` 基础资源引述、`LivingBenchmarkCase` schema | 内置 Agent 提示词、Provider 目录、UI 渲染逻辑、调度策略 |
+| **`@undefineds.co/models`** | **只放 Schema**（实体、列、URI 词表、枚举、分桶） | 已有 `evidenceResource`、`reportResource`、`approvalResource`、`grantResource`（`rdfType: UDFS.AutonomyGrant`）；后续增补 **`workspaceResource` / `workspaceBindingResource`**（Phase 1b，见 §11.3）、`Approval.targetDigest/targetEtag`、`Run` 因果链字段、`DeclarativeViewSchema` 基础资源引述、`LivingBenchmarkCase` schema | 内置 Agent 提示词、Provider 目录、UI 渲染逻辑、调度策略、设备本地绝对路径 |
 | **`@undefineds.co/extension-sdk`** | **宿主-Applet 稳定能力契约** | `HOST_CAPABILITY_NAMES` 扩展（`podFiles`、`navigation.openTarget`、`approval`、`declarativeView`）、声明式 View Schema 类型与校验 | 具体业务数据访问实现、宿主私有认证逻辑 |
-| **Xpod（本仓库）** | **Pod + 无状态 Agent Runtime + 多设备控制面 + 共用 Applet** | 4 项安全前置修复、`PiAgentRuntimeDriver` 角色化工具与 `beforeToolCall` 拦截、`resolveAgentConfig` 接入、`ClientReconcilerCoordinator` 能力路由与 `/v1/runner/runs/*`、`PodChatKitStore` 适配 `Evidence`/`Report`、`packages/tasks` 面板升级、Hermetic 回放器 | 厚重私有 Symphony 状态机、特定厂商私密锁死逻辑、替代 LinX 的重型聊天工作区 |
+| **Xpod（本仓库）** | **Pod + 无状态 Agent Runtime + 多设备控制面 + 共用 Applet** | 4 项安全前置修复、`PiAgentRuntimeDriver` 角色化工具与 `beforeToolCall` 拦截、`resolveAgentConfig` 接入、`Workspace` 路由适配与 `ClientReconcilerCoordinator` + `/v1/runner/runs/*`、`PodChatKitStore` 适配 `Evidence`/`Report`、`packages/tasks` 面板升级、Hermetic 回放器 | 厚重私有 Symphony 状态机、特定厂商私密锁死逻辑、替代 LinX 的重型聊天工作区 |
 | **可替换能力包 / 上游生态**（如外部主脑、Pi/Codex/ACP Runner、Foundry POM 训练） | **可热替换的大脑、执行者与模型训练** | Phase 0 Antigravity 编排实践、各类外部 Runner 适配器、未来 Foundry 个人模型训练与发布 | 私有不可迁移的持久状态库 |
+
+### 11.3 `@undefineds.co/models` `workspace` Schema 缺口与提案（Phase 1b 前置建模）
+
+> 按 `AGENTS.md` Pod 数据建模第 5–6 条：**schema 归 `@undefineds.co/models` 权威定义，资源 ID 只表达存储布局、不编码分类维度或设备名**；本节作为提交给 `@undefineds.co/models` 的正式建模缺口提案，在 models 落地前不在 Xpod 内核写第二套私有表。
+
+**现状缺口**：
+- 目前 `@undefineds.co/models` 中 `taskResource.workspace`、`threadResource.workspace`、`chatProjectContextResource.workspace` 均已引用逻辑 `workspace` URI，但缺少承载「逻辑工作区元数据」与「Workspace ↔ 设备路由绑定」的一等资源 schema。
+
+**提案最小 Schema（两张共享资源表）**：
+
+1. **`workspaceResource`（逻辑工作区本体）**
+   - 语义：唯一标识一个用户逻辑工作区，被 `Task.workspace` / `Thread.workspace` / `ChatProjectContext.workspace` 引用；不重复存储 `chatProjectContextResource` 已有的项目上下文与记忆字段。
+   - 核心列提案：
+     - `id`：纯存储布局 ID（不包含 `kind` 或 `deviceId`）；
+     - `uri`（`uri`, required）：规范工作区 URI（如 `<pod>/workspaces/{id}/` 或受控 Pod 容器 URI）；
+     - `title`（`string`, required）：人类可读名称（如 `xpod`、`linx`、`personal-notes`）；
+     - `kind`（`string`, required）：枚举 `'pod' | 'git' | 'local'`（用属性字段表达分类，不编码进路径/ID）；
+     - `routingPolicy`（`string`, required）：枚举 `'any_online' | 'preferred_device' | 'wait_preferred' | 'pinned'`；
+     - `gitRemote`（`string`, optional）：当 `kind === 'git'` 时用于多机副本一致性校验的远端锚点；
+     - `status`（`string`, required）：枚举 `'active' | 'archived'`；
+     - `createdAt` / `updatedAt`（`datetime`）。
+2. **`workspaceBindingResource`（Workspace ↔ Device 路由声明）**
+   - 语义：声明某台已配对设备可以承接指定 `Workspace` 及其路由优先级；一个 `Workspace` 可对应 0 / 1 / 多条绑定记录。
+   - 核心列提案：
+     - `id`：纯存储布局 ID；
+     - `workspace`（`uri`, required）：NamedNode 指向 `workspaceResource`；
+     - `deviceId`（`string`, required）：配对设备逻辑标识（如 `mini`、`book`）；
+     - `deviceRole`（`string`, optional）：枚举 `'workstation' | 'controller' | 'observer'`（与 [DeviceRolePolicy.ts](../src/api/runs/DeviceRolePolicy.ts) 完全对齐；`mini` 与 `book` 均为 `workstation`，通过 `priority` 区分常驻优先级，`observer` 永远不可被路由为执行端）；
+     - `priority`（`number`, optional）：整数路由权重（如常驻 `mini` 高于便携 `book`）；
+     - `capabilities`（`string[]`, optional）：用于路由预筛的执行器/工具能力声明（如 `acp:agy`、`pi:pi`）；
+     - `status`（`string`, required）：枚举 `'active' | 'paused' | 'revoked'`；
+     - `createdAt` / `updatedAt`（`datetime`）。
+
+**明确禁止写入 Pod `workspace` / `workspaceBinding` 的字段**：
+- **禁止存本机绝对磁盘路径（`localDirectory`）**：本机路径映射与目录读写审批属于各台设备的物理信任锚，必须留在各设备本地 [ApprovedNativeAcpReview.ts](../src/api/runs/ApprovedNativeAcpReview.ts) 中；
+- **禁止存实时在线心跳与租约**：在线状态、心跳时间与活跃租约属于易失运行时状态，归 `ClientReconcilerCoordinator`，不刷写 Pod；
+- **禁止存设备 Token / 凭据**：`nodeToken` 与任务凭据仍严格留在宿主 Vault / `TaskCredentialStore`。
 
 ---
 
@@ -516,7 +578,7 @@ flowchart LR
 - 任务物化、调度与凭据绑定：[src/api/tasks/TaskMaterializer.ts](../src/api/tasks/TaskMaterializer.ts)（`L83-158`）、[src/api/tasks/TaskService.ts](../src/api/tasks/TaskService.ts)（`L291-315`）、[src/api/tasks/InngestTaskScheduler.ts](../src/api/tasks/InngestTaskScheduler.ts)（`L156-186`）、[src/api/tasks/TaskAuthBinding.ts](../src/api/tasks/TaskAuthBinding.ts)（`L260-282`）、[src/api/tasks/TaskCredentialStore.ts](../src/api/tasks/TaskCredentialStore.ts)（`L171-215`）
 - AI 调用密钥签发与容器组装：[src/api/ai-gateway/auth/AiConnectionsInvocationKeyIssuer.ts](../src/api/ai-gateway/auth/AiConnectionsInvocationKeyIssuer.ts)（`L64-75`）、[src/api/container/common.ts](../src/api/container/common.ts)（`L841-847`, `L894-900`）
 - Run 状态中心、审批、检索与条件写：[src/api/runs/ManagedRunWorker.ts](../src/api/runs/ManagedRunWorker.ts)、[src/api/runs/RunStateCenter.ts](../src/api/runs/RunStateCenter.ts)、[src/api/runs/store.ts](../src/api/runs/store.ts)（`L164-176`）、[src/api/runs/RunApproval.ts](../src/api/runs/RunApproval.ts)（`L12-33`）、[src/api/runs/RdfRunContextRetriever.ts](../src/api/runs/RdfRunContextRetriever.ts)（`L303-350`）、[src/api/runs/ConditionalResourceDocument.ts](../src/api/runs/ConditionalResourceDocument.ts)（`L11-68`）
-- 多设备协调、Wake 与 Matrix 存储：[src/api/reconciler/ClientReconcilerCoordinator.ts](../src/api/reconciler/ClientReconcilerCoordinator.ts)（`L27-99`）、[src/api/handlers/CoordinationHandler.ts](../src/api/handlers/CoordinationHandler.ts)（`L14-66`）、[src/api/reconciler/WakeAgentQueue.ts](../src/api/reconciler/WakeAgentQueue.ts)、[src/api/reconciler/AgentWakeRuntimeService.ts](../src/api/reconciler/AgentWakeRuntimeService.ts)、[src/api/matrix/PodMatrixStore.ts](../src/api/matrix/PodMatrixStore.ts)（`L878-917`, `L974-1025`）、[src/api/chatkit/pod-store.ts](../src/api/chatkit/pod-store.ts)（`L2242`, `L2285`）
+- 多设备协调、设备工作区审批、Wake 与 Matrix 存储：[src/api/reconciler/ClientReconcilerCoordinator.ts](../src/api/reconciler/ClientReconcilerCoordinator.ts)（`L27-99`）、[src/api/handlers/CoordinationHandler.ts](../src/api/handlers/CoordinationHandler.ts)（`L14-66`）、[src/api/reconciler/WakeAgentQueue.ts](../src/api/reconciler/WakeAgentQueue.ts)、[src/api/reconciler/AgentWakeRuntimeService.ts](../src/api/reconciler/AgentWakeRuntimeService.ts)、[src/api/runs/ApprovedNativeAcpReview.ts](../src/api/runs/ApprovedNativeAcpReview.ts)（`L155-230`）、[src/api/runs/InstalledAcpDevices.ts](../src/api/runs/InstalledAcpDevices.ts)（`L245-260`）、[src/api/runs/DeviceRolePolicy.ts](../src/api/runs/DeviceRolePolicy.ts)、[src/api/runs/SuperAgentHost.ts](../src/api/runs/SuperAgentHost.ts)（`L927-961`）、[src/api/matrix/PodMatrixStore.ts](../src/api/matrix/PodMatrixStore.ts)（`L878-917`, `L974-1025`）、[src/api/chatkit/pod-store.ts](../src/api/chatkit/pod-store.ts)（`L2242`, `L2285`）
 - SolidFS 同步、SPARQL 处理器、Gateway 代理与 Benchmark 夹具：[src/solidfs/PodSolidFsSyncer.ts](../src/solidfs/PodSolidFsSyncer.ts)（`L36-67`）、[src/http/SubgraphSparqlHttpHandler.ts](../src/http/SubgraphSparqlHttpHandler.ts)（`L491-528`）、[src/runtime/Proxy.ts](../src/runtime/Proxy.ts)（`L419-450`, `L662-681`）、[src/storage/rdf/models-benchmark.ts](../src/storage/rdf/models-benchmark.ts)（`L1068-1080`, `L4435-4463`）
 - Applet SDK、共用任务面板与依赖声明：[packages/extension-sdk/src/manifest.ts](../packages/extension-sdk/src/manifest.ts)（`L1-8`）、[packages/extension-sdk/src/web.ts](../packages/extension-sdk/src/web.ts)、[packages/tasks/src/TasksPanel.tsx](../packages/tasks/src/TasksPanel.tsx)、[package.json](../package.json)（`L224`）
 

@@ -3,9 +3,11 @@ import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
-import { Writable } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import {
-  guardedStreamFrom,
+  BaseIdentifierStrategy, BasicRepresentation, GreedyReadWriteLocker, MemoryMapStorage,
+  MemoryResourceLocker, WrappedExpiringReadWriteLocker, type ResourceIdentifier, type ResourceStore,
+  type AuxiliaryIdentifierStrategy, guardStream, guardedStreamFrom,
   RepresentationMetadata,
   type HttpResponse,
   type MetadataWriter,
@@ -13,6 +15,7 @@ import {
 import httpProxy from 'http-proxy';
 import { describe, expect, it, vi } from 'vitest';
 import { resolveJsRuntime } from '../../src/runtime/js-runtime';
+import { HierarchyLockingResourceStore } from '../../src/storage/HierarchyLockingResourceStore';
 import { HeadSafeResponseWriter } from '../../src/http/HeadSafeResponseWriter';
 
 function fixture(method: string) {
@@ -121,3 +124,89 @@ it.skipIf(!runtime.isBun || Boolean(process.versions.bun))('serves Bun HEAD erro
     await childClosed;
   }
 }, 30_000);
+
+describe('abandoned response bodies', () => {
+  it.each(['closed', 'metadata failure', 'close during metadata', 'header failure'])('releases the unread representation on %s', async mode => {
+    const { response, writer, metadataWriter } = fixture('GET');
+    const metadata = new RepresentationMetadata();
+    const data = guardedStreamFrom(Buffer.alloc(1024 * 1024));
+    const result = { statusCode: 200, metadata, data };
+    const failure = new Error('write failed');
+    if (mode === 'closed') {
+      const closed = once(response, 'close');
+      response.destroy();
+      await closed;
+    }
+    if (mode === 'metadata failure') vi.mocked(metadataWriter.handleSafe).mockRejectedValueOnce(failure);
+    if (mode === 'header failure') vi.mocked(response.writeHead).mockImplementationOnce(() => { throw failure; });
+    if (mode === 'close during metadata') vi.mocked(metadataWriter.handleSafe).mockImplementationOnce(async () => {
+      const closed = once(response, 'close');
+      response.destroy();
+      await closed;
+    });
+    try {
+      const handling = writer.handle({ response, result });
+      if (mode.endsWith('failure')) await expect(handling).rejects.toBe(failure);
+      else await handling;
+      await new Promise(resolve => setImmediate(resolve));
+      expect(data.destroyed).toBe(true);
+    } finally {
+      data.destroy();
+      response.destroy();
+    }
+  });
+});
+
+it('unblocks an ancestor write when metadata fails before piping', async () => {
+  const root = 'http://localhost/';
+  class Strategy extends BaseIdentifierStrategy {
+    public supportsIdentifier(id: ResourceIdentifier): boolean { return id.path.startsWith(root); }
+    public isRootContainer(id: ResourceIdentifier): boolean { return id.path === root; }
+  }
+  const body = new PassThrough();
+  const source = { getRepresentation: async () => new BasicRepresentation(body, 'text/plain', true) } as unknown as ResourceStore;
+  const locks = new WrappedExpiringReadWriteLocker(new GreedyReadWriteLocker(new MemoryResourceLocker(), new MemoryMapStorage<number>()), 10_000);
+  const store = new HierarchyLockingResourceStore(source, locks, { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy());
+  const rep = await store.getRepresentation({ path: root + 'pod/dir/file.bin' }, {});
+  const { response, writer, metadataWriter } = fixture('GET');
+  const mutation = vi.fn();
+  const pending = store.withMutationLocks({ path: root + 'pod/' }, mutation);
+  const failure = new Error('metadata failed');
+  vi.mocked(metadataWriter.handleSafe).mockRejectedValueOnce(failure);
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    expect(mutation).not.toHaveBeenCalled();
+    await expect(writer.handle({ response, result: { statusCode: 200, metadata: rep.metadata, data: rep.data } })).rejects.toBe(failure);
+    await vi.waitFor(() => expect(mutation).toHaveBeenCalledOnce(), { timeout: 500 });
+  } finally {
+    rep.data.destroy();
+    response.destroy();
+    await pending;
+  }
+});
+
+it.each(['before', 'during'])('releases the body if the socket closes %s metadata handling', async when => {
+  const { response, writer, metadataWriter } = fixture('GET');
+  const body = guardedStreamFrom(['test']);
+  if (when === 'before') response.destroy();
+  else vi.mocked(metadataWriter.handleSafe).mockImplementationOnce(async () => {
+    response.destroy();
+    await once(response, 'close');
+    expect(body.destroyed).toBe(true);
+  });
+  await writer.handle({ response, result: { statusCode: 200, metadata: new RepresentationMetadata(), data: body } });
+  expect(body.destroyed).toBe(true);
+});
+
+it('stops a pending body on request abort even without response close', async () => {
+  const { response, writer } = fixture('GET');
+  const body = new PassThrough();
+  const req = Object.assign(new PassThrough(), { method: 'GET' });
+  Object.assign(response, { req });
+  await writer.handle({ response, result: { statusCode: 200, data: guardStream(body) } });
+  expect(req.listenerCount('aborted')).toBe(1);
+  req.emit('aborted');
+  await new Promise(resolve => setImmediate(resolve));
+  expect(body.destroyed).toBe(true);
+  body.destroy();
+});

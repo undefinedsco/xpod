@@ -835,3 +835,31 @@ describe('HierarchyLockingResourceStore pending read lease renewal', () => {
     }
   });
 });
+
+it('observes stream completion once per read regardless of hierarchy depth', async () => {
+  const bodies = [new PassThrough(), new PassThrough()];
+  let index = 0;
+  const source = { getRepresentation: async () => new BasicRepresentation(bodies[index++], 'text/plain', true) } as unknown as ResourceStore;
+  const locks = new WrappedExpiringReadWriteLocker(new GreedyReadWriteLocker(new MemoryResourceLocker(), new MemoryMapStorage<number>()), 6000);
+  const store = new HierarchyLockingResourceStore(source, locks, { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy());
+  const target = { path: root + 'folder/'.repeat(14) + 'data' };
+  const mutation = vi.fn();
+  const reads = await Promise.all(bodies.map(() => store.getRepresentation(target, {})));
+  const pending = store.withMutationLocks({ path: root }, mutation);
+  try {
+    for (const body of bodies) {
+      expect(body.listenerCount('end')).toBe(1);
+      expect(body.listenerCount('close')).toBe(1);
+    }
+    reads[0].data.destroy();
+    await setImmediate();
+    expect(mutation).not.toHaveBeenCalled();
+    reads[1].data.resume();
+    bodies[1].end('done');
+    await pending;
+    expect(mutation).toHaveBeenCalledOnce();
+  } finally {
+    for (const body of bodies) body.destroy();
+    await pending;
+  }
+});

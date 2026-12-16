@@ -3,7 +3,7 @@ import {
   type AuxiliaryIdentifierStrategy, type ChangeMap, type Conditions, type ExpiringReadWriteLocker,
   type IdentifierStrategy, type Patch, type Representation, type ResourceIdentifier, type ResourceStore,
 } from '@solid/community-server';
-import { metadataRequestContext } from './MetadataRequestContext';
+import { checkHierarchyWait, metadataRequestContext } from './MetadataRequestContext';
 import { LegacyStorageVersionError, storageVersionReadContext } from './StorageVersion';
 
 /**
@@ -19,6 +19,8 @@ const PENDING_LOCK_RENEWAL_MS = 1000;
  * so a single lost layer can stop all of them at once.
  */
 interface ReadOperation {
+  streamEnd?: Promise<void>;
+  readonly renewals: (() => void)[];
   active: boolean;
   readonly pending: Set<() => void>;
   abort: () => void;
@@ -64,6 +66,7 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
       const operation: ReadOperation = {
         active: true,
         pending: new Set(),
+        renewals: [],
         abort(): void {
           if (!operation.active) return;
           operation.active = false;
@@ -71,14 +74,15 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
           operation.pending.clear();
         },
       };
-      const acquire = (index: number): Promise<Representation> => {
-        if (!operation.active) return Promise.reject(new InternalServerError('Resource read lock expired'));
+      const acquire = async (index: number): Promise<Representation> => {
+        checkHierarchyWait();
+        if (!operation.active) throw new InternalServerError('Resource read lock expired');
         return index === identifiers.length
           ? this.withFreshMetadata(() => storageVersionReadContext.run(true, action))
           : this.readLockWithPendingRenewal(identifiers[index], operation, () => acquire(index + 1));
       };
       try {
-        return await acquire(0);
+        return await this.acquireHierarchy(acquire);
       } catch (error) {
         if (!(error instanceof LegacyStorageVersionError)) throw error;
         // acquire() has rejected only after every read lock was released. Never upgrade a held lock.
@@ -114,6 +118,7 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
         // A layer whose own or an ancestor's lease was already lost must not
         // start renewing or run the source even though its lock was granted late.
         if (!operation.active) throw new InternalServerError('Resource read lock expired');
+        operation.renewals.push(maintainLock);
         const pending = setInterval(maintainLock, PENDING_LOCK_RENEWAL_MS);
         const stopRenewal = (): void => { clearInterval(pending); operation.pending.delete(stopRenewal); };
         operation.pending.add(stopRenewal);
@@ -141,12 +146,18 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
           reject(new InternalServerError('Resource read lock expired'));
           return;
         }
-        // A contract-violating source that resolves no representation must fail
-        // visible: createExpiringRepresentation rejects with the same TypeError
-        // the original CSS consumer produces, instead of leaving this pending.
-        resolve(this.createExpiringRepresentation(representation, maintainLock));
-        // Release the lock when an error occurs or the data finished streaming.
-        await this.waitForStreamToEnd(representation.data);
+        // All ancestor leases protect the same stream. Wrap it once so CSS
+        // installs its error guard before the shared completion listener.
+        if (!operation.streamEnd) {
+          const wrapped = this.createExpiringRepresentation(representation, () => {
+            for (const renew of operation.renewals) renew();
+          });
+          operation.streamEnd = this.waitForStreamToEnd(representation.data);
+          resolve(wrapped);
+        } else {
+          resolve(representation);
+        }
+        await operation.streamEnd;
       }).catch((error: unknown) => {
         // Stop every pending renewal interval in this operation on any loss.
         operation.abort();
@@ -156,6 +167,12 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
         reject(error);
       });
     });
+  }
+
+  private acquireHierarchy<T>(acquire: (index: number) => Promise<T>): Promise<T> {
+    const state = metadataRequestContext.getStore();
+    if (!state?.disconnected) return acquire(0);
+    return metadataRequestContext.run({ ...state, waitingForHierarchy: true }, () => acquire(0));
   }
 
   private async withFreshMetadata<T>(action: () => Promise<T>): Promise<T> {
@@ -174,6 +191,7 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
     const timer = setInterval(() => { for (const renew of renewals) renew(); }, PENDING_LOCK_RENEWAL_MS);
     const acquire = async (index: number): Promise<T> => {
       if (!active) throw new Error('Resource mutation lock expired');
+      checkHierarchyWait();
       if (index === identifiers.length) return this.withFreshMetadata(() => storageVersionReadContext.run(false, action));
       const callback = async (renew: () => void): Promise<T> => {
         if (!active) throw new Error('Resource mutation lock expired');
@@ -189,7 +207,9 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
         throw error;
       }
     };
-    try { return await acquire(0); }
+    try {
+      return await this.acquireHierarchy(acquire);
+    }
     finally { active = false; clearInterval(timer); }
   }
 

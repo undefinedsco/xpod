@@ -36,7 +36,10 @@ export class TracingHandler extends HttpHandler {
     // Enter logging context for this request
     logContext.enterWith({ requestId });
     lockContext.enterWith(new Map());
-    metadataRequestContext.enterWith({ metadataCache: new Map() });
+    metadataRequestContext.enterWith({
+      metadataCache: new Map(),
+      disconnected: () => input.request.aborted || input.response.destroyed,
+    });
 
     // Register finish listener to log completion
     input.response.on('finish', () => {

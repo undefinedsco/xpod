@@ -1,3 +1,4 @@
+import { checkHierarchyWait } from '../MetadataRequestContext';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import Redis from 'ioredis';
@@ -104,6 +105,9 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
 
   private async claim(path: string, mode: 'read' | 'write', owner: string): Promise<void> {
     for (let attempt = 0; ; attempt += 1) {
+      // Never race an in-flight acquire against cancellation. On success the
+      // caller enters withLock's finally before checking the request again.
+      checkHierarchyWait();
       if (this.shuttingDown) throw new Error('Redis locker is shutting down');
       if (await this.redis.eval(ACQUIRE, 1, `${this.namespace}${path}`, mode, owner) === 1) return;
       if (this.retryCount >= 0 && attempt >= this.retryCount) throw new Error('Redis lock acquisition exhausted');
