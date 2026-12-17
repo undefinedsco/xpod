@@ -180,10 +180,13 @@ describe('module release workflow', () => {
     expect(jobs.build.steps[0].run).toContain('refs/heads/staging');
   });
 
-  it('gives the signing permission and the npm token only to the jobs that publish or promote', () => {
+  it('gives OIDC only to the jobs that publish or move dist-tags, and stores no npm token', () => {
     for (const [name, job] of Object.entries(jobs)) {
-      expect(job.permissions?.['id-token'] === 'write').toBe(name === 'publish');
-      expect(Boolean(job.env?.NODE_AUTH_TOKEN)).toBe(['publish', 'promote', 'promote-existing'].includes(name));
+      expect(job.permissions?.['id-token'] === 'write').toBe(['publish', 'promote', 'promote-existing'].includes(name));
+      expect(job.env?.NODE_AUTH_TOKEN).toBeUndefined();
+      if (['publish', 'promote', 'promote-existing'].includes(name)) {
+        expect(job.steps.some(step => step.run?.includes('npm --version') && step.run.includes('11.21.0'))).toBe(true);
+      }
       expect(job.permissions?.contents === 'write').toBe(name === 'promote' || name === 'promote-existing');
     }
     expect(workflow.permissions).toEqual({ contents: 'read' });
