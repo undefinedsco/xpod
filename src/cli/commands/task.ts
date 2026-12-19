@@ -29,6 +29,8 @@ interface TaskDispatchArgs extends TaskBaseArgs {
   model?: string;
   runner?: string;
   'execution-device'?: string;
+  'swarm-role'?: string;
+  'model-tier'?: string;
   'notify-on-finish'?: boolean;
   'wait-for-completion'?: boolean;
 }
@@ -51,6 +53,8 @@ export interface TaskDispatchClientInput {
   model?: string;
   runner?: string;
   executionDeviceId?: string;
+  swarmRole?: string;
+  modelTier?: string;
   notifyOnFinish?: boolean;
   waitForCompletion?: boolean;
 }
@@ -144,6 +148,12 @@ export function buildTaskDispatchSparqlUpdate(input: TaskDispatchClientInput): s
   }
   if (input.executionDeviceId?.trim()) {
     metaPredicates.push(`udfs:executionDeviceId ${formatSparqlLiteral(input.executionDeviceId.trim())}`);
+  }
+  if (input.swarmRole?.trim()) {
+    metaPredicates.push(`udfs:swarmRole ${formatSparqlLiteral(input.swarmRole.trim())}`);
+  }
+  if (input.modelTier?.trim()) {
+    metaPredicates.push(`udfs:modelTier ${formatSparqlLiteral(input.modelTier.trim())}`);
   }
   if (typeof input.notifyOnFinish === 'boolean') {
     metaPredicates.push(`udfs:notifyOnFinish ${input.notifyOnFinish ? 'true' : 'false'}`);
@@ -286,6 +296,15 @@ const dispatchCommand: CommandModule<object, TaskDispatchArgs> = {
         type: 'string',
         description: 'Verified execution device for a managed SuperAgent Worker',
       })
+      .option('swarm-role', {
+        type: 'string',
+        choices: ['builder', 'verifier', 'scout'] as const,
+        description: 'Logical Swarm worker role (verifier/scout enforce read-only tools)',
+      })
+      .option('model-tier', {
+        type: 'string',
+        description: 'Logical Swarm model tier (e.g. deepseek, hydrogen, fast, balanced, strong)',
+      })
       .option('notify-on-finish', {
         type: 'boolean',
         default: true,
@@ -309,6 +328,8 @@ const dispatchCommand: CommandModule<object, TaskDispatchArgs> = {
         model: argv.model,
         runner: argv.runner,
         executionDeviceId: argv['execution-device'],
+        swarmRole: argv['swarm-role'],
+        modelTier: argv['model-tier'],
         notifyOnFinish: argv['notify-on-finish'],
         ...(typeof argv['wait-for-completion'] === 'boolean'
           ? { waitForCompletion: argv['wait-for-completion'] }
