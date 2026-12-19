@@ -49,6 +49,7 @@ const defaultTargets = [
   'tests/integration/AgentDirectoryProtocol.integration.test.ts',
   'tests/integration/RedisLockOwnership.integration.test.ts',
   'tests/integration/CancelledWrite.integration.test.ts',
+  'tests/integration/PodRelayContention.integration.test.ts',
   'tests/integration/DockerCluster.integration.test.ts',
   'tests/integration/MultiNodeCluster.integration.test.ts',
   'tests/integration/DockerClusterProvisionFlow.integration.test.ts',
