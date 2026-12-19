@@ -212,6 +212,20 @@ test('PR CI runs all Node release and tooling suites and every unit shard under 
   assert.deepEqual(jobs.test.needs, ['checks', 'unit']);
 });
 
+test('slow unit suites share the shorter full integration job without delaying lite integration', () => {
+  const { jobs } = read('ci.yml');
+  const commands = job => job.steps.map(step => step.run ?? '');
+  const slow = 'bash scripts/ci-unit-tests.sh slow';
+  assert.equal(Object.values(jobs).flatMap(commands).filter(run => run === slow).length, 1);
+  assert.ok(!commands(jobs['integration-lite']).includes(slow));
+  const full = commands(jobs['integration-full']);
+  assert.ok(full.indexOf('bun run build:ts && bun run build:components') < full.indexOf(slow));
+  assert.ok(full.indexOf(slow) < full.indexOf('bun run test:integration:full'));
+  assert.equal(jobs['integration-full'].steps.find(step => step.run === slow).if, undefined);
+  assert.equal(jobs['integration-full'].if, jobs['integration-lite'].if);
+  assert.ok(commands(jobs['integration-lite']).includes('bun run test:integration:lite'));
+});
+
 // ---- S5: the RC desktop installs this source's own API from a loopback registry ----
 const stepIndex = (steps, predicate) => steps.findIndex(predicate);
 
