@@ -38,6 +38,7 @@ import {
   validateReadOnlyPodSparql,
 } from '../runs/PodSparqlQuery';
 import type { SuperAgentHost } from '../runs/SuperAgentHost';
+import { isSwarmWorkerRole } from '../runs/SwarmTierPolicy';
 import {
   clampInheritedBudget,
   mapReviewVerdictToReportOutcome,
@@ -1289,6 +1290,15 @@ async function handleScopedTaskMutation(input: {
   if (executionDeviceId && (executionDeviceId.length > 256 || waitForCompletion === true)) {
     throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'A placed Worker requires a device and background dispatch');
   }
+  const rawSwarmRole = nonEmptyString(metaFields.swarmRole);
+  const modelTier = nonEmptyString(metaFields.modelTier);
+  if (rawSwarmRole !== undefined && !isSwarmWorkerRole(rawSwarmRole)) {
+    throw new ProxyHttpError(
+      400,
+      'INVALID_ARGUMENT',
+      `Invalid swarmRole "${rawSwarmRole}"; expected builder, verifier, or scout`,
+    );
+  }
   const managed = await admitManagedTaskMutation({
     options, actor, context: storeContext, podBaseUrl, run: authoritative.run,
     rawBody, action: 'dispatch', targetResource: taskDocUrl,
@@ -1309,6 +1319,8 @@ async function handleScopedTaskMutation(input: {
     disallowedTools: sanitizedDisallowed,
     model: nonEmptyString(metaFields.model),
     runner: nonEmptyString(metaFields.runner),
+    ...(rawSwarmRole ? { swarmRole: rawSwarmRole } : {}),
+    ...(modelTier ? { modelTier } : {}),
     ...(executionDeviceId && { executionDeviceId }),
     agentRole: 'worker',
     parentTaskId: authoritative.taskId,
@@ -1333,6 +1345,8 @@ async function handleScopedTaskMutation(input: {
     runId: result.runId,
     ownedPaths: result.ownedPaths,
     supersedesTaskId: result.supersedesTaskId,
+    ...(rawSwarmRole ? { swarmRole: rawSwarmRole } : {}),
+    ...(modelTier ? { modelTier } : {}),
   })}`);
 
   response.setHeader('Location', location);

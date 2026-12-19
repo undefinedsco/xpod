@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createAcpSuperAgentControlResolver } from '../../../src/api/runs/SuperAgentControlContext';
+import { normalizeActorContext } from '../../../src/api/ai-gateway/auth/InvocationTokenCodec';
 import { SuperAgentHost, type SuperAgentHostStore, type SuperAgentTaskServicePort } from '../../../src/api/runs/SuperAgentHost';
 import { createRootCausalChain } from '../../../src/api/runs/CausalChain';
 import { createSystemNotificationRuntime } from '../../../src/api/handlers/SystemNotificationHandler';
@@ -23,10 +24,13 @@ describe('Self-hosting runtime wiring', () => {
       ['task-super', { metadata: { agentRole: 'superagent', agentId: 'superagent' } }],
       ['task-worker', { metadata: { agentRole: 'worker', agentId: 'builder-1' } }],
     ]);
-    const issueInvocation = vi.fn(async (ctx: { actor: { role: string; agentId: string; taskId: string } }) => ({
-      apiKey: `xpod_inv_v1.scoped-${ctx.actor.taskId}`,
-      baseUrl: 'http://127.0.0.1:3000/v1',
-    }));
+    const issueInvocation = vi.fn(async (ctx: { actor: { agentRole: string; agentId: string; taskId: string } }) => {
+      normalizeActorContext(ctx.actor);
+      return {
+        apiKey: `xpod_inv_v1.scoped-${ctx.actor.taskId}`,
+        baseUrl: 'http://127.0.0.1:3000/v1',
+      };
+    });
     const resolver = createAcpSuperAgentControlResolver<Record<string, unknown>>({
       loadTask: async (taskId) => tasks.get(taskId),
       issueInvocation,
@@ -53,7 +57,7 @@ describe('Self-hosting runtime wiring', () => {
       threadId: 'thread-1',
     });
     expect(issueInvocation).toHaveBeenCalledWith(expect.objectContaining({
-      actor: expect.objectContaining({ role: 'superagent', agentId: 'superagent', taskId: 'task-super' }),
+      actor: expect.objectContaining({ agentRole: 'superagent', agentId: 'superagent', taskId: 'task-super' }),
     }));
 
     // Worker tasks must fail closed and never receive SuperAgent control credentials.

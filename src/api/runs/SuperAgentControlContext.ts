@@ -51,7 +51,7 @@ export function buildSuperAgentCliInstructions(options?: {
     ...(options?.podUrl ? [`- Authoritative Pod Root: ${options.podUrl}`] : []),
     '- Discover Pod schema & custom RDF tables: `xpod rdf sparql --schema [--scope <dir/>]`',
     '- Run read-only SPARQL queries: `xpod rdf sparql --scope <dir/> \'<SELECT/ASK query>\'`',
-    '- Dispatch a worker task: `xpod task dispatch --instruction \'...\' --target-agent <id> [--title \'...\'] [--owned-path <path>] [--depends-on <taskId>] [--supersedes <taskId>]`',
+    '- Dispatch a worker task: `xpod task dispatch --instruction \'...\' --target-agent <id> [--title \'...\'] [--owned-path <path>] [--depends-on <taskId>] [--supersedes <taskId>] [--swarm-role <builder|verifier|scout>] [--model-tier <deepseek|hydrogen|fast|balanced|strong>]`',
     '- Cancel a task run: `xpod task cancel <taskId> --reason \'...\' [--superseded-by <taskId>]`',
     '- Submit a structured review report: `xpod report submit --task <taskId> --verdict <approved|rejected|change_requested> --summary \'...\' [--run <runId>] [--evidence <iri>] [--finding \'...\'] [--next-action <action>]`',
   ];
@@ -129,7 +129,7 @@ export interface AcpSuperAgentControlResolverOptions<TContext extends Record<str
   loadTask: (taskId: string, context: TContext) => Promise<{ metadata?: Record<string, unknown> } | undefined>;
   issueInvocation: (context: TContext & {
     actor: {
-      role: 'superagent';
+      agentRole: 'superagent';
       agentId: string;
       runId: string;
       taskId: string;
@@ -184,7 +184,7 @@ export function createAcpSuperAgentControlResolver<TContext extends Record<strin
       invocation = await options.issueInvocation({
         ...input.context,
         actor: {
-          role: 'superagent',
+          agentRole: 'superagent',
           agentId: rawAgentId ?? 'superagent',
           runId: input.runId,
           taskId,
