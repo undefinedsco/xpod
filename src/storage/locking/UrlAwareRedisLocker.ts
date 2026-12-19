@@ -17,13 +17,24 @@ export interface UrlAwareRedisLockerOptions {
   namespacePrefix?: string;
 }
 
+// An advisory drain window gives queued writers a chance to acquire under
+// overlapping reads. It never grants ownership. Existing owners remain durable.
+const MAX_READER_DEFERRAL_MS = 1000;
 const ACQUIRE = `
   local mode = ARGV[1]
   if mode == 'write' and redis.call('hget', KEYS[1], 'writer') == ARGV[2] then return 1 end
   if mode == 'read' and redis.call('hget', KEYS[1], 'reader:'..ARGV[2]) == ARGV[2] then return 1 end
-  if mode == 'write' and redis.call('hlen', KEYS[1]) > 0 then return 0 end
+  if mode == 'write' and redis.call('hlen', KEYS[1]) > 0 then
+    if KEYS[2] and redis.call('pttl', KEYS[2]) < 150 then
+      redis.call('set', KEYS[2], '1', 'PX', 300)
+    end
+    return 0
+  end
   if mode == 'read' and redis.call('hexists', KEYS[1], 'writer') == 1 then return 0 end
-  if mode == 'write' then redis.call('hset', KEYS[1], 'writer', ARGV[2])
+  if mode == 'read' and KEYS[2] and redis.call('exists', KEYS[2]) == 1 then return 0 end
+  if mode == 'write' then
+    if KEYS[2] then redis.call('del', KEYS[2]) end
+    redis.call('hset', KEYS[1], 'writer', ARGV[2])
   else redis.call('hset', KEYS[1], 'reader:'..ARGV[2], ARGV[2]) end
   return 1
 `;
@@ -104,12 +115,22 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
   }
 
   private async claim(path: string, mode: 'read' | 'write', owner: string): Promise<void> {
+    const key = this.namespace + path;
+    // A Redis hash tag keeps the hint in the owner's slot. Custom names containing
+    // braces already define their own hashing semantics. Preserve single-key
+    // locking there and for callers with an explicit finite retry budget.
+    const hint = this.retryCount < 0 && path.startsWith('rw:') && !/[{}]/u.test(key)
+      ? `__XPOD_WRITE_WAIT__:{${key}}` : undefined;
+    const admitAt = performance.now() + MAX_READER_DEFERRAL_MS;
     for (let attempt = 0; ; attempt += 1) {
       // Never race an in-flight acquire against cancellation. On success the
       // caller enters withLock's finally before checking the request again.
       checkHierarchyWait();
       if (this.shuttingDown) throw new Error('Redis locker is shutting down');
-      if (await this.redis.eval(ACQUIRE, 1, `${this.namespace}${path}`, mode, owner) === 1) return;
+      // A reader can be nested under an existing read. Bound the preference
+      // per caller so such a reader cannot deadlock with a queued writer.
+      const keys = hint && (mode === 'write' || performance.now() < admitAt) ? [key, hint] : [key];
+      if (await this.redis.eval(ACQUIRE, keys.length, ...keys, mode, owner) === 1) return;
       if (this.retryCount >= 0 && attempt >= this.retryCount) throw new Error('Redis lock acquisition exhausted');
       await delay(this.retryDelay + Math.floor(Math.random() * this.retryJitter));
     }

@@ -1,5 +1,5 @@
 import {
-  InternalServerError, LockingResourceStore,
+  InternalServerError, LockingResourceStore, PreconditionFailedHttpError,
   type AuxiliaryIdentifierStrategy, type ChangeMap, type Conditions, type ExpiringReadWriteLocker,
   type IdentifierStrategy, type Patch, type Representation, type ResourceIdentifier, type ResourceStore,
 } from '@solid/community-server';
@@ -38,7 +38,23 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
   }
 
   public override async setRepresentation(id: ResourceIdentifier, body: Representation, conditions?: Conditions): Promise<ChangeMap> {
-    return this.withMutationLocks(id, () => this.mutationSource.setRepresentation(id, body, conditions));
+    const write = () => this.mutationSource.setRepresentation(id, body, conditions);
+    if (!id.path.endsWith('/') && this.getLockIdentifier(id).path === id.path &&
+        (conditions?.matchesETag?.length || !conditions?.notMatchesETag?.includes('*'))) {
+      // Existing document PUT does not change container membership. Check under
+      // the target write lock, with fresh metadata and all ancestors read-locked.
+      const result = await this.lockMutation(id, true, async beforeCommit => {
+        const exists = await this.mutationSource.hasResource(id);
+        beforeCommit();
+        if (exists) return { changes: await write() };
+        if (conditions?.matchesETag?.length) throw new PreconditionFailedHttpError();
+        return undefined;
+      });
+      if (result) return result.changes;
+      // No body consumed. Drop all shared locks before acquiring the full
+      // hierarchy for creation. CSS revalidates conditions under those locks.
+    }
+    return this.withMutationLocks(id, write);
   }
 
   public override async addResource(id: ResourceIdentifier, body: Representation, conditions?: Conditions): Promise<ChangeMap> {
@@ -182,25 +198,54 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
   }
 
   public async withMutationLocks<T>(identifier: ResourceIdentifier, action: () => Promise<T>): Promise<T> {
+    return this.lockMutation(identifier, false, () => action());
+  }
+
+  private async lockMutation<T>(identifier: ResourceIdentifier, sharedAncestors: boolean,
+    action: (assertHeld: () => void) => Promise<T>): Promise<T> {
     const target = this.getLockIdentifier(identifier);
     const ancestors = this.ancestors(target);
     const identifiers = [...ancestors, target];
     const renewals = new Set<() => void>();
     let active = true;
+    const started = performance.now();
+    let acquired = 0;
+    let rootAt: number | undefined;
+    let waitEnd: number | undefined;
+    let actionEnd: number | undefined;
     // Existing Local wrappers use leases of at least 6s; Cloud owner locks do not expire.
     const timer = setInterval(() => { for (const renew of renewals) renew(); }, PENDING_LOCK_RENEWAL_MS);
-    const acquire = async (index: number): Promise<T> => {
+    const assertHeld = (): void => {
       if (!active) throw new Error('Resource mutation lock expired');
+    };
+    const acquire = async (index: number): Promise<T> => {
+      assertHeld();
       checkHierarchyWait();
-      if (index === identifiers.length) return this.withFreshMetadata(() => storageVersionReadContext.run(false, action));
+      if (index === identifiers.length) {
+        waitEnd = performance.now();
+        const waiting = metadataRequestContext.getStore();
+        const beforeCommit = (): void => {
+          assertHeld();
+          if (waiting?.waitingForHierarchy) metadataRequestContext.run(waiting, checkHierarchyWait);
+        };
+        try { return await this.withFreshMetadata(() => storageVersionReadContext.run(false, action, beforeCommit)); }
+        finally { actionEnd = performance.now(); }
+      }
       const callback = async (renew: () => void): Promise<T> => {
         if (!active) throw new Error('Resource mutation lock expired');
+        if (index === 0) rootAt = performance.now();
+        acquired++;
         renewals.add(renew);
         try { return await acquire(index + 1); }
-        finally { renewals.delete(renew); }
+        finally {
+          waitEnd ??= performance.now();
+          renewals.delete(renew);
+        }
       };
       try {
-        // PUT may create every missing ancestor. Conservatively serialize those metadata writes too.
+        if (sharedAncestors && index < ancestors.length) {
+          return await this.hierarchyLocks.withReadLock(identifiers[index], callback);
+        }
         return await this.hierarchyLocks.withWriteLock(identifiers[index], callback);
       } catch (error) {
         active = false;
@@ -210,7 +255,25 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
     try {
       return await this.acquireHierarchy(acquire);
     }
-    finally { active = false; clearInterval(timer); }
+    finally {
+      active = false;
+      clearInterval(timer);
+      const ended = performance.now();
+      // Log after releasing locks. A request may have disconnected during acquisition.
+      if (ended - started >= 1000) {
+        const ready = waitEnd ?? ended;
+        const done = actionEnd ?? ready;
+        const message = `[timing] hierarchy.write layers=${identifiers.length} acquired=${acquired}` +
+          ` waitMs=${Math.round(ready - started)} rootMs=${Math.round((rootAt ?? ready) - started)}` +
+          ` actionMs=${Math.round(done - ready)} releaseMs=${Math.round(ended - done)}`;
+        try {
+          if (ready - started >= 1000) this.logger.warn(message);
+          else this.logger.info(message);
+        } catch {
+          // Diagnostics must preserve the commit result and the original lock or action error.
+        }
+      }
+    }
   }
 
   private ancestors(target: ResourceIdentifier): ResourceIdentifier[] {
