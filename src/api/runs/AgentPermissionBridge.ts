@@ -3,6 +3,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type {
   AcpPermissionBridge, AcpPermissionOutcome, AcpPermissionRequest,
 } from '../chatkit/runtime/AcpAgentRuntime';
+import type { ApprovalDetailStore } from './ApprovalDetailStore';
+import { buildApprovalDetail } from './ApprovalRequestDetail';
 import type { LocalPendingApproval } from './PiDurableToolRecovery';
 import type { RunApprovalSource } from './RunApprovalDelivery';
 
@@ -29,6 +31,11 @@ interface AgentPermissionOptions {
   setWaiting(waiting: boolean): void;
   approvalMs?: number;
   pollMs?: number;
+  /**
+   * The device's private store for the full request detail, kept only while
+   * the request is open. Without it the owner sees the fixed Pod wording only.
+   */
+  detail?: { runId: string; store: Pick<ApprovalDetailStore, 'put' | 'delete'> };
 }
 
 /** Delivers explicit owner decisions only to the ACP prompt that requested them. */
@@ -48,7 +55,9 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
       const approvalMs = options.approvalMs ?? APPROVAL_MS;
       const signal = AbortSignal.any([promptSignal, deviceSignal, AbortSignal.timeout(approvalMs)]);
       const createdAt = Date.now();
-      const approval = pendingApproval(request, attemptId, options.target, createdAt, approvalMs);
+      // Stored before the Pod record exists, so the owner never sees a request whose detail is not yet readable.
+      const detailStore = options.detail && storeDetail(options.detail, request, attemptId, createdAt + approvalMs);
+      const approval = pendingApproval(request, attemptId, options.target, createdAt, approvalMs, detailStore !== undefined);
       if (++pending === 1) options.setWaiting(true);
       let published = false;
       try {
@@ -86,6 +95,14 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
         }
         return CANCELLED;
       } finally {
+        // Decided, expired or cancelled: the private detail ends with the request.
+        if (detailStore) {
+          try {
+            detailStore.delete(approval.approvalId);
+          } catch {
+            // The attempt's end and the next device start remove it as well.
+          }
+        }
         if (--pending === 0) options.setWaiting(false);
       }
     },
@@ -112,29 +129,58 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
   };
 }
 
-function pendingApproval(request: AcpPermissionRequest, attemptId: string, target: string,
-  createdAt: number, approvalMs: number): LocalPendingApproval {
+/**
+ * Keep the private detail of one request on the device. A request whose detail
+ * cannot be built or stored still reaches the owner, with the fixed wording only.
+ */
+function storeDetail(target: NonNullable<AgentPermissionOptions['detail']>, request: AcpPermissionRequest,
+  attemptId: string, expiresAt: number): Pick<ApprovalDetailStore, 'delete'> | undefined {
+  try {
+    target.store.put({
+      approvalId: approvalIdFor(request, attemptId), runId: target.runId, attemptId,
+      detail: buildApprovalDetail(request), expiresAt,
+    });
+    return target.store;
+  } catch {
+    return undefined;
+  }
+}
+
+function toolCallFields(request: AcpPermissionRequest) {
   const toolCall = request.toolCall as { toolCallId?: unknown; kind?: unknown; rawInput?: unknown } | undefined;
-  const toolCallId = typeof toolCall?.toolCallId === 'string' ? toolCall.toolCallId : null;
-  const kind = typeof toolCall?.kind === 'string' ? toolCall.kind : undefined;
-  const operation = (kind === undefined ? undefined : ACTIONS.get(kind)) ?? 'Run tool';
-  const approvalId = createHash('sha256')
+  return {
+    toolCallId: typeof toolCall?.toolCallId === 'string' ? toolCall.toolCallId : null,
+    kind: typeof toolCall?.kind === 'string' ? toolCall.kind : undefined,
+    rawInput: toolCall?.rawInput,
+  };
+}
+
+function approvalIdFor(request: AcpPermissionRequest, attemptId: string): string {
+  const { toolCallId, kind } = toolCallFields(request);
+  return createHash('sha256')
     .update(JSON.stringify([attemptId, request.sessionId, request.requestId, toolCallId, kind]))
     .digest('hex');
+}
+
+function pendingApproval(request: AcpPermissionRequest, attemptId: string, target: string,
+  createdAt: number, approvalMs: number, deviceDetail: boolean): LocalPendingApproval {
+  const { kind, rawInput } = toolCallFields(request);
+  const operation = (kind === undefined ? undefined : ACTIONS.get(kind)) ?? 'Run tool';
   return {
-    approvalId, target, action: `urn:xpod:acp:permission:${operation.toLowerCase().replace(' ', '-')}`, risk: 'high',
-    description: approvalDescription(operation, toolCall?.rawInput, request.outerSandbox === true),
+    approvalId: approvalIdFor(request, attemptId), target, action: `urn:xpod:acp:permission:${operation.toLowerCase().replace(' ', '-')}`, risk: 'high',
+    description: approvalDescription(operation, rawInput, request.outerSandbox === true, deviceDetail),
     createdAt, expiresAt: createdAt + approvalMs,
   };
 }
 
 /** Fixed wording only: no tool argument, output or local path enters the Pod record. */
-function approvalDescription(operation: string, rawInput: unknown, outerSandbox: boolean): string {
+function approvalDescription(operation: string, rawInput: unknown, outerSandbox: boolean, deviceDetail: boolean): string {
   const escalates = typeof rawInput === 'object' && rawInput !== null &&
     SANDBOX_ESCALATION_FIELDS.some(field => (rawInput as Record<string, unknown>)[field] !== undefined);
   return [
     `${operation} using the current external agent's tool. Approval is valid for this request only.`,
     ...(escalates ? [ 'The executor\'s own sandbox is unavailable here, so it asks before running this.' ] : []),
     ...(outerSandbox ? [ 'Xpod\'s outer OS sandbox remains in effect (外层沙箱仍然有效).' ] : []),
+    ...(deviceDetail ? [ 'Details are available on the execution device (详情请在执行设备上查看).' ] : []),
   ].join(' ');
 }

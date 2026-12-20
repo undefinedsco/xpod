@@ -458,6 +458,9 @@ describe('ACP turn and permission contract', () => {
     expect(seen[0].toolCall).toEqual({
       toolCallId: 'call_fixture_1', title: 'bash', kind: 'other', status: 'in_progress', rawInput: { command: 'git status' },
     });
+    // The agent's own words before the request, marked as runtime-observed rather than agent-supplied fields.
+    expect(seen[0].recentAgentText).toBe('I will check the repository status.');
+    expect(seen[0].workspaceRoots).toBeUndefined();
   }, 20_000);
 
   it('turns a rejecting bridge into the official reject outcome, not a grant', async () => {

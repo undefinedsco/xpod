@@ -95,7 +95,15 @@ rl.on('line', (line) => {
       pendingPermissionId = 7001;
       const idOnly = mode === 'announced-tool-call';
       if (idOnly) {
-        // Like DSH: the tool call is announced first; the request carries only its id.
+        // Like DSH: the agent explains, announces the tool call, and the request carries only its id.
+        write({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: activeSessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'I will check the repository status.' } },
+          },
+        });
         write({
           jsonrpc: '2.0',
           method: 'session/update',

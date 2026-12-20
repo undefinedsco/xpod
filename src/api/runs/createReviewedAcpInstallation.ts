@@ -16,7 +16,7 @@ import {
   dshAcpDescriptor, dshDependencyRoot, probeDshAcpCapability, type ReviewedDshAcpBundle,
 } from './DshAcpCapability';
 import { prepareDshRun } from './DshRunConfiguration';
-import { withRoutineWorkspaceApprovals, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
+import { withRoutineWorkspaceApprovals, withWorkspaceRoots, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
 import { readAcpSessionHistory } from './AcpSessionHistoryReader';
 import type { LibraryLease } from '../../runtime/capability-library';
 import type { AcpSessionHistoryLimits, AcpSessionHistoryReadResult } from './AcpSessionHistoryReplay';
@@ -437,14 +437,14 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
                 binding.superAgentControl.credentialFile ]) ],
             }),
           };
+          const roots = { workspace: workdir, scratch: path.join(nativeHome, 'tmp') };
           return {
             policy,
             nativeSession: { store, attempt: { attemptId, expectedPredecessor: previous.currentAttemptId } },
             // Only routine work the owner declared for this workspace is answered
             // directly; everything else still reaches the owner through the Run's bridge.
-            permissionBridge: binding.permissionBridge && withRoutineWorkspaceApprovals(binding.permissionBridge, {
-              workspace: workdir, scratch: path.join(nativeHome, 'tmp'),
-            }, routine),
+            permissionBridge: binding.permissionBridge && withRoutineWorkspaceApprovals(
+              withWorkspaceRoots(binding.permissionBridge, roots), roots, routine),
           };
         },
       } }),
