@@ -427,11 +427,13 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       : 'superagent';
 
     const taskService = this.getTaskServiceFn();
+    const rawParentRunner = parentTask?.runner?.trim();
+    const inheritedWorkerRunner = rawParentRunner && !rawParentRunner.startsWith('acp:') ? rawParentRunner : undefined;
     const created = await taskService.createTask({
       title: input.title?.trim() || `Worker task (${input.targetAgentId})`,
       prompt,
       workspace: input.workspace,
-      runner: input.runner?.trim() || parentTask?.runner?.trim() || this.options.defaultWorkerRunner?.trim() || 'pi:pi',
+      runner: input.runner?.trim() || inheritedWorkerRunner || this.options.defaultWorkerRunner?.trim() || 'pi:pi',
       ...(input.executionDeviceId !== undefined ? { executionDeviceId: input.executionDeviceId } : {}),
       triggerKind: TaskTriggerKind.ONCE,
       authBinding,
