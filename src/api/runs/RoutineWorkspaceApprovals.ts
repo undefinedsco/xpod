@@ -52,6 +52,19 @@ export const ROUTINE_WORKSPACE_OPERATIONS = {
     'ls', 'cat', 'head', 'tail', 'wc', 'pwd', 'rg', 'grep', 'find', 'echo', 'sed', 'cd', 'sort', 'cut', 'tr', 'nl',
     'diff', 'true', 'stat', 'basename', 'dirname', 'git', 'which',
   ],
+  /**
+   * Per command, arguments that make a recursive read follow links, which can
+   * lead out of the workspace through a link no argument names (grep's `-L` is
+   * unrelated and stays allowed).
+   */
+  followLinkArguments: {
+    grep: /^(?:--dereference-recursive$|-[A-Za-z]*R)/u,
+    rg: /^(?:--follow$|-[A-Za-z]*L)/u,
+    find: /^-(?:L|H|follow)$/u,
+    ls: /^(?:--dereference|-[A-Za-z]*[LH])/u,
+    // diff follows links while recursing unless told not to, so a recursive diff is not routine.
+    diff: /^(?:--recursive$|-[A-Za-z]*r)/u,
+  },
   /** Arguments that make a read command write, execute or leave the workspace. */
   deniedArguments: /^(?:--output|--ext-diff|--textconv|--pre(?:=|$|-)|--hostname-bin|--no-index|--search-zip|--open|-O|-exec|-ok|-delete|-fprint|-fls)/u,
   gitReadSubcommands: [
@@ -225,19 +238,27 @@ function realExisting(target: string): string {
 
 /** Return the rule name if every simple command in `text` is routine. */
 function routineCommand(text: string, initialCwd: string, roots: RoutineWorkspaceRoots): string | undefined {
-  const commands = parseCommandLine(text.trim());
-  if (!commands) return undefined;
+  const segments = parseCommandSegments(text.trim());
+  if (!segments) return undefined;
+  const commands = segments.map(segment => normalizeCommand(segment.words));
+  // The computed directory must be the one the shell really uses: every later
+  // command runs only after a `cd` succeeded (`&&` only), and no `cd` runs in a
+  // pipeline subshell. `cd -`, options and a missing directory are refused.
+  if (commands.some(([ name ]) => name === 'cd') &&
+      segments.some(segment => segment.separator !== undefined && segment.separator !== '&&' && segment.separator !== '|')) {
+    return undefined;
+  }
   const rules = new Set<string>();
   let cwd = initialCwd;
-  for (const words of commands) {
-    const [ name, ...args ] = normalizeCommand(words);
+  for (const [ index, [ name, ...args ] ] of commands.entries()) {
     const rule = routineSimpleCommand(name, args, cwd, roots);
     if (!rule) return undefined;
     rules.add(rule);
     if (name === 'cd') {
-      if (args.length !== 1) return undefined;
+      const piped = segments[index].separator === '|' || segments[index - 1]?.separator === '|';
+      if (piped || args.length !== 1 || args[0].startsWith('-')) return undefined;
       cwd = path.resolve(cwd, args[0]);
-      if (!resolvesInside([ roots.workspace ], cwd)) return undefined;
+      if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory() || !resolvesInside([ roots.workspace ], cwd)) return undefined;
     }
   }
   return [ ...rules ].sort().join('+');
@@ -261,6 +282,8 @@ function routineSimpleCommand(name: string, args: string[], cwd: string, roots: 
   if (name !== 'echo' && !argumentsStayInside(args, cwd, readableRoots(roots))) return undefined;
   if (tool) return routineWorkspaceTool(tool, args);
   if (args.some(arg => P.deniedArguments.test(arg))) return undefined;
+  const follow: Record<string, RegExp> = P.followLinkArguments;
+  if (Object.hasOwn(follow, name) && args.some(arg => follow[name].test(arg))) return undefined;
   if (name === 'which') return args.every(arg => /^[\w.-]+$/u.test(arg)) ? 'read-command' : undefined;
   if (name === 'sort' && args.some(arg => /^-[a-zA-Z]*[oTS]|^--(?:compress|files0|temp)/u.test(arg))) return undefined;
   if (name === 'sed') {
@@ -325,11 +348,26 @@ function isLink(candidate: string): boolean {
  * `2>&1` / `>/dev/null` redirects: no expansion, substitution or file redirect.
  */
 export function parseCommandLine(text: string): string[][] | undefined {
-  const commands: string[][] = [ [] ];
+  return parseCommandSegments(text)?.map(segment => segment.words);
+}
+
+interface CommandSegment {
+  words: string[];
+  /** The operator that ends this command; none for the last one. */
+  separator?: '&&' | '||' | ';' | '|';
+}
+
+function parseCommandSegments(text: string): CommandSegment[] | undefined {
+  const commands: CommandSegment[] = [ { words: [] } ];
   let word: string | undefined;
   const push = (): void => {
-    if (word !== undefined) commands[commands.length - 1].push(word);
+    if (word !== undefined) commands[commands.length - 1].words.push(word);
     word = undefined;
+  };
+  const end = (separator: NonNullable<CommandSegment['separator']>): void => {
+    push();
+    commands[commands.length - 1].separator = separator;
+    commands.push({ words: [] });
   };
   for (let i = 0; i < text.length;) {
     const rest = text.slice(i);
@@ -372,14 +410,12 @@ export function parseCommandLine(text: string): string[][] | undefined {
       continue;
     }
     if (rest.startsWith('&&') || rest.startsWith('||')) {
-      push();
-      commands.push([]);
+      end(rest.startsWith('&&') ? '&&' : '||');
       i += 2;
       continue;
     }
     if (c === ';' || c === '\n' || c === '|') {
-      push();
-      commands.push([]);
+      end(c === '|' ? '|' : ';');
       i += 1;
       continue;
     }
@@ -388,9 +424,8 @@ export function parseCommandLine(text: string): string[][] | undefined {
     i += 1;
   }
   push();
-  const out = commands.filter(words => words.length > 0);
   // An empty segment (`a && && b`, trailing `|`) is not a plain command line.
-  return out.length > 0 && out.length === commands.length ? out : undefined;
+  return commands.every(segment => segment.words.length > 0) ? commands : undefined;
 }
 
 // ---------------------------------------------------------------------------

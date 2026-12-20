@@ -82,6 +82,8 @@ describe('routine workspace operations', () => {
       'node_modules/.bin/vitest run tests/service/x.test.ts',
       `${roots.workspace}/node_modules/.bin/tsc --noEmit -p tsconfig.test.json`,
       'node --version',
+      'grep -rL foo src',
+      'cd src && grep -n export a.ts | head -1',
     ]) expect(routine(bash(command)), command).toBe(true);
     expect(routine(bash('cat a.ts', { workdir: 'src', timeoutMs: 5_000 }))).toBe(true);
   });
@@ -131,6 +133,25 @@ describe('routine workspace operations', () => {
       'xpod rdf sparql "DELETE WHERE { ?s ?p ?o }"',
       'ls &&',
       'FOO=1 ls',
+      // cd must leave the computed directory equal to the shell's real one.
+      'cd - && cat .ssh/id_rsa',
+      'cd -P src && cat a.ts',
+      'cd -L',
+      'cd missing && cat ../outside/secret.txt',
+      'cd src || cat ../outside/secret.txt',
+      'cd src ; cat a.ts',
+      'cd src | cat ../outside/secret.txt',
+      // Recursive reads that follow links can leave through one no argument names.
+      'grep -R foo .',
+      'grep -nR foo .',
+      'grep --dereference-recursive foo .',
+      'rg -L foo',
+      'rg --follow foo',
+      'find -L . -name x',
+      'find -H .',
+      'find . -follow',
+      'diff -r src src',
+      'ls -RL src',
     ]) expect(routine(bash(command)), command).toBe(false);
     expect(routine(bash('ls', { workdir: outside }))).toBe(false);
     expect(routine(bash('ls', { workdir: 'escape' }))).toBe(false);

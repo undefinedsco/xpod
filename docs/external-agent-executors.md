@@ -86,7 +86,7 @@ DeepSeek Harness 经审批的 ACP 执行器作为后续执行器接入同一条 
 - **本 Run 工作区内的常规操作不再逐条找人审批**。程序随发布声明一份常规操作范围（[`RoutineWorkspaceApprovals`](../src/api/runs/RoutineWorkspaceApprovals.ts) 的 `ROUTINE_WORKSPACE_OPERATIONS`），只看操作类别和路径，不看执行器身份；不新增配置项，不写入用户数据。命中范围的请求由 `withRoutineWorkspaceApprovals` 直接回复 `allow_once`，其余请求原样交给上面的审批桥。范围是：
   - 写文件：目标解析后仍在工作区内，不经符号链接或硬链接指向外部，不进入 `.git`、`node_modules`；
   - 读文件：工作区，以及执行器自己的临时目录（原生会话目录下的 `tmp/`，用于读回被截断的工具输出）；
-  - 命令：只读命令（`ls`、`cat`、`grep`、`rg`、`sed -n Np`、`find`（不含 `-exec`/`-delete` 等）、只读 `git` 子命令等）、工作区自身 `node_modules/.bin` 下的 `vitest run` 与 `tsc --noEmit`、SuperAgent 的 `xpod superagent …`、`xpod task dispatch`、`xpod report submit`（不带 `--url`/`--pod-url`/`--workspace`）。命令行只允许引号、管道、`&&`/`||`/`;` 和 `2>&1`、`>/dev/null`；变量展开、命令替换、文件重定向、通配符、环境变量前缀一律不算常规。
+  - 命令：只读命令（`ls`、`cat`、`grep`、`rg`、`sed -n Np`、`find`（不含 `-exec`/`-delete` 等）、只读 `git` 子命令等）、工作区自身 `node_modules/.bin` 下的 `vitest run` 与 `tsc --noEmit`、SuperAgent 的 `xpod superagent …`、`xpod task dispatch`、`xpod report submit`（不带 `--url`/`--pod-url`/`--workspace`）。命令行只允许引号、管道、`&&`/`||`/`;` 和 `2>&1`、`>/dev/null`；变量展开、命令替换、文件重定向、通配符、环境变量前缀一律不算常规。`cd` 只接受一个不以 `-` 开头、确实存在的工作区目录，且同一行只能用 `&&`/`|` 连接、`cd` 本身不在管道中，保证算出的工作目录与 shell 实际一致；递归读取时跟随链接的选项（grep `-R`、rg `-L`/`--follow`、find `-L`/`-H`/`-follow`、ls `-L`、递归 diff）按命令声明拒绝。
   - 联网、安装依赖、`git` 写操作（commit/push/fetch/checkout 等）、工作区外读写、未知工具或命令，仍进入审批。
   - ACP 权限请求可能只带 `toolCallId`（如 dsh）。`AcpAgentRuntime` 按协议把同一回合先前 `tool_call`/`tool_call_update` 公布的状态合并进请求，再交给审批桥判断。
   - 自动放行逐条记入服务日志（`RoutineWorkspaceApprovals`，含规则名与 `toolCallId`）；工具调用本身仍在执行器会话历史中。工作区代码（如测试）可在 OS 沙箱内任意执行，因此“运行测试”这一类别的安全边界就是第 1 层沙箱。
