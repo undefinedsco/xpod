@@ -16,6 +16,7 @@ import {
   dshAcpDescriptor, dshDependencyRoot, probeDshAcpCapability, type ReviewedDshAcpBundle,
 } from './DshAcpCapability';
 import { prepareDshRun } from './DshRunConfiguration';
+import { withRoutineWorkspaceApprovals } from './RoutineWorkspaceApprovals';
 import { readAcpSessionHistory } from './AcpSessionHistoryReader';
 import type { LibraryLease } from '../../runtime/capability-library';
 import type { AcpSessionHistoryLimits, AcpSessionHistoryReadResult } from './AcpSessionHistoryReplay';
@@ -437,7 +438,11 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
           return {
             policy,
             nativeSession: { store, attempt: { attemptId, expectedPredecessor: previous.currentAttemptId } },
-            permissionBridge: binding.permissionBridge,
+            // Routine work inside this workspace is answered by the declared policy;
+            // everything else still reaches the owner through the Run's approval bridge.
+            permissionBridge: binding.permissionBridge && withRoutineWorkspaceApprovals(binding.permissionBridge, {
+              workspace: workdir, scratch: path.join(nativeHome, 'tmp'),
+            }),
           };
         },
       } }),

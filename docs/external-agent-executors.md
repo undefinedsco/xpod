@@ -82,7 +82,14 @@ DeepSeek Harness 经审批的 ACP 执行器作为后续执行器接入同一条 
   2. **官方 CLI 的权限与沙箱设置**：启用 CLI 自带的权限规则和沙箱选项，关闭工作区之外的 hooks 与 MCP 自动加载。这一层收窄行为，但不作为隔离依据。
   3. **ACP 协商的文件能力**：根目录限制在工作区。
 - 所在平台无法提供第 1 层时，该执行器不能标为 verified，只能在用户明确知情同意后以“无隔离”状态运行，界面持续显示该状态；不得以第 2、3 层代替第 1 层宣称已隔离。
-- 权限取官方客户端原生策略与 Xpod 策略的交集；默认不 bypass、不 auto-approve、不因“无人值守”自动放行。权限请求进入现有审批并表现为 `waiting_input`，批准前不执行工具，拒绝或超时不重放工具。
+- 权限取官方客户端原生策略与 Xpod 策略的交集；默认不 bypass、不因“无人值守”自动放行。权限请求进入现有审批并表现为 `waiting_input`，批准前不执行工具，拒绝或超时不重放工具。
+- **本 Run 工作区内的常规操作不再逐条找人审批**。程序随发布声明一份常规操作范围（[`RoutineWorkspaceApprovals`](../src/api/runs/RoutineWorkspaceApprovals.ts) 的 `ROUTINE_WORKSPACE_OPERATIONS`），只看操作类别和路径，不看执行器身份；不新增配置项，不写入用户数据。命中范围的请求由 `withRoutineWorkspaceApprovals` 直接回复 `allow_once`，其余请求原样交给上面的审批桥。范围是：
+  - 写文件：目标解析后仍在工作区内，不经符号链接或硬链接指向外部，不进入 `.git`、`node_modules`；
+  - 读文件：工作区，以及执行器自己的临时目录（原生会话目录下的 `tmp/`，用于读回被截断的工具输出）；
+  - 命令：只读命令（`ls`、`cat`、`grep`、`rg`、`sed -n Np`、`find`（不含 `-exec`/`-delete` 等）、只读 `git` 子命令等）、工作区自身 `node_modules/.bin` 下的 `vitest run` 与 `tsc --noEmit`、SuperAgent 的 `xpod superagent …`、`xpod task dispatch`、`xpod report submit`（不带 `--url`/`--pod-url`/`--workspace`）。命令行只允许引号、管道、`&&`/`||`/`;` 和 `2>&1`、`>/dev/null`；变量展开、命令替换、文件重定向、通配符、环境变量前缀一律不算常规。
+  - 联网、安装依赖、`git` 写操作（commit/push/fetch/checkout 等）、工作区外读写、未知工具或命令，仍进入审批。
+  - ACP 权限请求可能只带 `toolCallId`（如 dsh）。`AcpAgentRuntime` 按协议把同一回合先前 `tool_call`/`tool_call_update` 公布的状态合并进请求，再交给审批桥判断。
+  - 自动放行逐条记入服务日志（`RoutineWorkspaceApprovals`，含规则名与 `toolCallId`）；工具调用本身仍在执行器会话历史中。工作区代码（如测试）可在 OS 沙箱内任意执行，因此“运行测试”这一类别的安全边界就是第 1 层沙箱。
 - 审批绑定具体回合、请求和动作。客户端仍在线时，将审批结果回复给原请求；进程已退出且客户端无法恢复待审批请求时，旧审批到期，后续由客户端发出新请求。ACP 回合以 `session/prompt` 的最终结果或明确的失败、取消结束；空闲超时按中断处理。
 - 固定可执行文件身份与版本：按绝对路径/受控查找结果和版本记录，argv 以数组传递，不经过 shell 插值；命令、参数和环境来自程序侧声明，不来自 Pod 任意脚本。
 - stdout 只承载协议/结构化输出；stderr 有界采集并脱敏后用于诊断，不无限缓冲、直接回显或写入用户可见错误。处理输出背压，慢消费者不能导致无界内存增长。

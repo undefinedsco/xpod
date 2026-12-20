@@ -1,0 +1,409 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { getLoggerFor } from 'global-logger-factory';
+import type { AcpPermissionBridge, AcpPermissionRequest } from '../chatkit/runtime/AcpAgentRuntime';
+
+/**
+ * Routine work inside one Run's own workspace that needs no owner approval.
+ *
+ * The policy judges what an ACP tool call does and where, never which executor
+ * sent it. Everything it does not recognize goes to the owner as before. The OS
+ * sandbox of `AgentProcessSupervisor` stays the outer boundary; this only stops
+ * asking a person about operations that cannot leave the workspace.
+ *
+ * Not routine, so still asked: network access, dependency installation, git
+ * writes (commit, push, fetch, checkout ...), writes outside the workspace or
+ * into `.git` / `node_modules`, any path that resolves outside through a link,
+ * shell features beyond plain pipes and `&&`, and every unknown tool or command.
+ */
+export type RoutineOperation = 'read' | 'write' | 'command';
+
+export interface RoutineWorkspaceRoots {
+  /** Real path of the Run's workspace; the only place routine writes may go. */
+  readonly workspace: string;
+  /** Real path of the executor's private temporary directory, readable for its own spilled output. */
+  readonly scratch?: string;
+}
+
+export type RoutineDecision =
+  | { readonly routine: true; readonly operation: RoutineOperation; readonly rule: string }
+  | { readonly routine: false };
+
+/** Program-owned declaration of the routine scope. Data only; the evaluator below is generic. */
+export const ROUTINE_WORKSPACE_OPERATIONS = {
+  /** ACP standard tool kinds. */
+  kinds: { read: 'read', search: 'read', edit: 'write', execute: 'command' },
+  /** Tool names an agent reports with the generic `other` kind (lower case). */
+  tools: {
+    read: 'read', grep: 'read', glob: 'read', ls: 'read',
+    edit: 'write', write: 'write', multiedit: 'write', multi_edit: 'write',
+    bash: 'command', shell: 'command',
+  },
+  /** Tools whose `pattern` argument is a path glob rather than a text pattern. */
+  globTools: [ 'glob' ],
+  commandFields: [ 'command' ],
+  cwdFields: [ 'workdir', 'cwd' ],
+  /** Argument keys that name a file system location. */
+  pathKey: /(?:^|_)(?:path|paths|file|files|dir|directory|cwd|workdir|filename)$/iu,
+  /** Workspace parts a routine write never touches: repository metadata and installed packages. */
+  protectedSegments: [ '.git', 'node_modules' ],
+  /** Commands that only read. Their path arguments must stay inside the readable roots. */
+  readCommands: [
+    'ls', 'cat', 'head', 'tail', 'wc', 'pwd', 'rg', 'grep', 'find', 'echo', 'sed', 'cd', 'sort', 'cut', 'tr', 'nl',
+    'diff', 'true', 'stat', 'basename', 'dirname', 'git', 'which',
+  ],
+  /** Arguments that make a read command write, execute or leave the workspace. */
+  deniedArguments: /^(?:--output|--ext-diff|--textconv|--pre(?:=|$|-)|--hostname-bin|--no-index|--search-zip|--open|-O|-exec|-ok|-delete|-fprint|-fls)/u,
+  gitReadSubcommands: [
+    'status', 'diff', 'log', 'show', 'ls-files', 'blame', 'rev-parse', 'show-ref', 'merge-base', 'for-each-ref', 'ls-tree', 'grep',
+  ],
+  /** Git subcommands that only list when given nothing but these flags. */
+  gitListSubcommands: {
+    branch: [ '-a', '-r', '-v', '-vv', '--list', '-l', '--all', '--show-current' ],
+    remote: [ '-v' ],
+    tag: [ '-l', '--list' ],
+    worktree: [ 'list' ],
+  },
+  /** Programs that report only their version. */
+  versionCommands: [ 'node', 'bun' ],
+  /** Absolute locations of system programs that may be named by full path. */
+  systemBinDirs: [ '/bin', '/usr/bin', '/Library/Developer/CommandLineTools/usr/bin' ],
+  /** Test and type-check tools, run only from the workspace's own `node_modules/.bin`. */
+  workspaceTools: {
+    vitest: { first: 'run' },
+    tsc: { required: '--noEmit', allowed: /^(?:--noEmit|-p|--project|--pretty|false|[\w./-]+\.json)$/u },
+  },
+  /** `xpod` subcommands a Run uses to claim, dispatch and report; they reach only the Run's control relay. */
+  controlCommands: [ [ 'superagent' ], [ 'task', 'dispatch' ], [ 'report', 'submit' ] ],
+  /** Options that would point the `xpod` command somewhere other than this Run's own scope. */
+  controlRedirectOptions: [ '--url', '--pod-url', '--workspace' ],
+} as const;
+
+const P = ROUTINE_WORKSPACE_OPERATIONS;
+const NOT_ROUTINE: RoutineDecision = { routine: false };
+
+/** Classify one ACP tool call (merged with what the session announced about it). */
+export function classifyRoutineToolCall(toolCall: unknown, roots: RoutineWorkspaceRoots): RoutineDecision {
+  if (!isRecord(toolCall)) return NOT_ROUTINE;
+  const tool = toolOperation(toolCall);
+  if (!tool) return NOT_ROUTINE;
+  const { operation } = tool;
+  const input = isRecord(toolCall.rawInput) ? toolCall.rawInput : {};
+  const locations = Array.isArray(toolCall.locations)
+    ? toolCall.locations.map(item => (isRecord(item) ? item.path : undefined))
+    : [];
+  try {
+    if (operation === 'command') {
+      const command = firstString(input, P.commandFields);
+      const cwdValue = firstString(input, P.cwdFields);
+      if (command === undefined || hasNonString(input, P.cwdFields)) return NOT_ROUTINE;
+      const cwd = path.resolve(roots.workspace, cwdValue ?? '.');
+      if (!resolvesInside([ roots.workspace ], cwd)) return NOT_ROUTINE;
+      const rule = routineCommand(command, cwd, roots);
+      return rule ? { routine: true, operation, rule } : NOT_ROUTINE;
+    }
+    // A file tool never carries a command; one that does is not what its kind says.
+    if (P.commandFields.some(key => input[key] !== undefined)) return NOT_ROUTINE;
+    const globs = (P.globTools as readonly string[]).includes(tool.title) && input.pattern !== undefined ? [ input.pattern ] : [];
+    const paths = [ ...pathValues(input), ...globs, ...locations ];
+    if (paths.some(value => typeof value !== 'string' || value.length === 0)) return NOT_ROUTINE;
+    // Only a named file tool defaults to the workspace; an unnamed kind must say where it reads.
+    if (paths.length === 0 && (operation === 'write' || !tool.named)) return NOT_ROUTINE;
+    if (operation === 'write') {
+      if (!(paths as string[]).every(value => writableInWorkspace(roots.workspace, value))) return NOT_ROUTINE;
+      return { routine: true, operation, rule: 'workspace-write' };
+    }
+    const readable = readableRoots(roots);
+    if (!(paths as string[]).every(value => resolvesInside(readable, path.resolve(roots.workspace, value)))) return NOT_ROUTINE;
+    return { routine: true, operation, rule: 'workspace-read' };
+  } catch {
+    return NOT_ROUTINE;
+  }
+}
+
+/**
+ * Answer routine workspace operations directly and pass everything else to the
+ * owner approval bridge unchanged. Each direct answer is logged with its rule.
+ */
+export function withRoutineWorkspaceApprovals(bridge: AcpPermissionBridge, roots: RoutineWorkspaceRoots,
+  audit: (entry: { rule: string; operation: RoutineOperation; toolCallId?: string }) => void = logRoutineApproval): AcpPermissionBridge {
+  return {
+    async requestPermission(request: AcpPermissionRequest, signal: AbortSignal) {
+      const allow = request.options.filter(option => option.kind === 'allow_once');
+      const decision = classifyRoutineToolCall(request.toolCall, roots);
+      if (decision.routine && allow.length === 1 && !signal.aborted) {
+        const toolCallId = isRecord(request.toolCall) && typeof request.toolCall.toolCallId === 'string'
+          ? request.toolCall.toolCallId : undefined;
+        audit({ rule: decision.rule, operation: decision.operation, ...(toolCallId && { toolCallId }) });
+        return { outcome: 'selected' as const, optionId: allow[0].optionId };
+      }
+      return bridge.requestPermission(request, signal);
+    },
+    ...(bridge.responseWritten && { responseWritten: bridge.responseWritten.bind(bridge) }),
+  };
+}
+
+const logger = getLoggerFor('RoutineWorkspaceApprovals');
+function logRoutineApproval(entry: { rule: string; operation: RoutineOperation; toolCallId?: string }): void {
+  logger.info(`Allowed routine workspace ${entry.operation} without owner approval (rule=${entry.rule}` +
+    `${entry.toolCallId ? `, toolCall=${entry.toolCallId}` : ''})`);
+}
+
+/** The operation both the ACP kind and the tool name agree on; a conflict or an unknown is not routine. */
+function toolOperation(toolCall: Record<string, unknown>):
+  { operation: RoutineOperation; title: string; named: boolean } | undefined {
+  const kinds: Record<string, RoutineOperation> = P.kinds;
+  const tools: Record<string, RoutineOperation> = P.tools;
+  const kind = toolCall.kind;
+  if (kind !== undefined && kind !== 'other' && (typeof kind !== 'string' || !Object.hasOwn(kinds, kind))) return undefined;
+  const byKind = typeof kind === 'string' && Object.hasOwn(kinds, kind) ? kinds[kind] : undefined;
+  const title = typeof toolCall.title === 'string' ? toolCall.title.trim().toLowerCase() : '';
+  const byTitle = Object.hasOwn(tools, title) ? tools[title] : undefined;
+  if (byKind && byTitle && byKind !== byTitle) return undefined;
+  const operation = byKind ?? byTitle;
+  return operation && { operation, title, named: byTitle !== undefined };
+}
+
+function pathValues(input: Record<string, unknown>): unknown[] {
+  return Object.entries(input).filter(([ key ]) => P.pathKey.test(key))
+    .flatMap(([ , value ]) => (Array.isArray(value) ? value : [ value ]));
+}
+
+function readableRoots(roots: RoutineWorkspaceRoots): string[] {
+  return roots.scratch ? [ roots.workspace, roots.scratch ] : [ roots.workspace ];
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+
+function within(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+/** Lexically inside one root, and still inside one after resolving every existing link on the way. */
+function resolvesInside(roots: readonly string[], candidate: string): boolean {
+  if (!roots.some(root => within(root, candidate))) return false;
+  for (let at = candidate; ; at = path.dirname(at)) {
+    try {
+      const real = fs.realpathSync(at);
+      return roots.some(root => within(root, real));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || path.dirname(at) === at) return false;
+    }
+  }
+}
+
+function writableInWorkspace(workspace: string, value: string): boolean {
+  const target = path.resolve(workspace, value);
+  const relative = path.relative(workspace, target);
+  if (!relative || !within(workspace, target)) return false;
+  if (relative.split(path.sep).some(part => (P.protectedSegments as readonly string[]).includes(part))) return false;
+  const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+  // A link, or a second name of a file elsewhere, would carry the write outside.
+  if (stat && (stat.isSymbolicLink() || !(stat.isFile() || stat.isDirectory()) || (stat.isFile() && stat.nlink > 1))) return false;
+  if (!resolvesInside([ workspace ], target)) return false;
+  const real = realExisting(target);
+  return !path.relative(workspace, real).split(path.sep).some(part => (P.protectedSegments as readonly string[]).includes(part));
+}
+
+function realExisting(target: string): string {
+  let at = target;
+  let rest = '';
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(at), rest);
+    } catch {
+      rest = path.join(path.basename(at), rest);
+      at = path.dirname(at);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+/** Return the rule name if every simple command in `text` is routine. */
+function routineCommand(text: string, initialCwd: string, roots: RoutineWorkspaceRoots): string | undefined {
+  const commands = parseCommandLine(text.trim());
+  if (!commands) return undefined;
+  const rules = new Set<string>();
+  let cwd = initialCwd;
+  for (const words of commands) {
+    const [ name, ...args ] = normalizeCommand(words);
+    const rule = routineSimpleCommand(name, args, cwd, roots);
+    if (!rule) return undefined;
+    rules.add(rule);
+    if (name === 'cd') {
+      if (args.length !== 1) return undefined;
+      cwd = path.resolve(cwd, args[0]);
+      if (!resolvesInside([ roots.workspace ], cwd)) return undefined;
+    }
+  }
+  return [ ...rules ].sort().join('+');
+}
+
+function normalizeCommand(words: string[]): string[] {
+  const [ name, ...args ] = words;
+  const system = path.isAbsolute(name) && (P.systemBinDirs as readonly string[]).includes(path.dirname(name));
+  const command = system ? path.basename(name) : name;
+  if (command === 'git' && args[0] === '--no-pager') args.shift();
+  return [ command, ...args ];
+}
+
+function routineSimpleCommand(name: string, args: string[], cwd: string, roots: RoutineWorkspaceRoots): string | undefined {
+  if (name === 'xpod') return routineControlCommand(args);
+  if ((P.versionCommands as readonly string[]).includes(name)) {
+    return args.length === 1 && [ '--version', '-v' ].includes(args[0]) ? 'version' : undefined;
+  }
+  const tool = workspaceTool(name, cwd, roots.workspace);
+  if (!tool && !(P.readCommands as readonly string[]).includes(name)) return undefined;
+  if (name !== 'echo' && !argumentsStayInside(args, cwd, readableRoots(roots))) return undefined;
+  if (tool) return routineWorkspaceTool(tool, args);
+  if (args.some(arg => P.deniedArguments.test(arg))) return undefined;
+  if (name === 'which') return args.every(arg => /^[\w.-]+$/u.test(arg)) ? 'read-command' : undefined;
+  if (name === 'sort' && args.some(arg => /^-[a-zA-Z]*[oTS]|^--(?:compress|files0|temp)/u.test(arg))) return undefined;
+  if (name === 'sed') {
+    return args[0] === '-n' && /^\d+(?:,(?:\d+|\$))?p$/u.test(args[1] ?? '') && args.slice(2).every(arg => !arg.startsWith('-'))
+      ? 'read-command' : undefined;
+  }
+  if (name === 'git') return routineGitCommand(args) ? 'git-read' : undefined;
+  return 'read-command';
+}
+
+function routineGitCommand(args: string[]): boolean {
+  const [ sub, ...rest ] = args;
+  const listing: Record<string, readonly string[]> = P.gitListSubcommands;
+  if (sub !== undefined && Object.hasOwn(listing, sub)) return rest.every(arg => listing[sub].includes(arg));
+  if (sub === 'grep' && rest.some(arg => /^-[A-Za-z]*O/u.test(arg))) return false;
+  return sub !== undefined && (P.gitReadSubcommands as readonly string[]).includes(sub);
+}
+
+function routineControlCommand(args: string[]): string | undefined {
+  if (args.at(-1) === '--help' && args.slice(0, -1).every(arg => /^[a-z][a-z-]*$/u.test(arg))) return 'xpod-help';
+  const redirect = args.some(arg => (P.controlRedirectOptions as readonly string[])
+    .some(option => arg === option || arg.startsWith(`${option}=`)));
+  if (redirect) return undefined;
+  return P.controlCommands.some(prefix => prefix.every((word, index) => args[index] === word)) ? 'superagent-control' : undefined;
+}
+
+function workspaceTool(name: string, cwd: string, workspace: string): keyof typeof P.workspaceTools | undefined {
+  if (!name.includes('/')) return undefined;
+  const bin = path.resolve(cwd, name);
+  const tool = path.basename(bin);
+  if (!Object.hasOwn(P.workspaceTools, tool) || path.basename(path.dirname(bin)) !== '.bin' ||
+      path.basename(path.dirname(path.dirname(bin))) !== 'node_modules') return undefined;
+  return resolvesInside([ workspace ], bin) ? tool as keyof typeof P.workspaceTools : undefined;
+}
+
+function routineWorkspaceTool(tool: keyof typeof P.workspaceTools, args: string[]): string | undefined {
+  if (tool === 'vitest') return args[0] === P.workspaceTools.vitest.first ? 'workspace-test' : undefined;
+  const { required, allowed } = P.workspaceTools.tsc;
+  return args.includes(required) && args.every(arg => allowed.test(arg)) ? 'workspace-typecheck' : undefined;
+}
+
+/** Every argument that names a place, written or reached through a link, stays inside the roots. */
+function argumentsStayInside(args: string[], cwd: string, roots: readonly string[]): boolean {
+  const words = args.flatMap(arg => (arg.includes('=') ? [ arg, arg.slice(arg.indexOf('=') + 1) ] : [ arg ]));
+  return words.every(word => {
+    if (word.startsWith('~')) return false;
+    const explicit = word.startsWith('/') || word.split('/').includes('..');
+    if (!explicit && (word === '' || word.startsWith('-'))) return true;
+    const candidate = path.resolve(cwd, word);
+    if (!explicit && !fs.existsSync(candidate) && !isLink(candidate)) return true;
+    return resolvesInside(roots, candidate);
+  });
+}
+
+function isLink(candidate: string): boolean {
+  return fs.lstatSync(candidate, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+}
+
+/**
+ * Split a command line into simple commands of words. Returns `undefined` for
+ * any shell feature beyond quotes, `|`, `&&`, `||`, `;`, newlines and the
+ * `2>&1` / `>/dev/null` redirects: no expansion, substitution or file redirect.
+ */
+export function parseCommandLine(text: string): string[][] | undefined {
+  const commands: string[][] = [ [] ];
+  let word: string | undefined;
+  const push = (): void => {
+    if (word !== undefined) commands[commands.length - 1].push(word);
+    word = undefined;
+  };
+  for (let i = 0; i < text.length;) {
+    const rest = text.slice(i);
+    const redirect = /^(?:2>&1|[12]?> ?\/dev\/null)(?=\s|$|[|;&])/u.exec(rest);
+    if (word === undefined && redirect) {
+      i += redirect[0].length;
+      continue;
+    }
+    const c = text[i];
+    if (c === '\'') {
+      const end = text.indexOf('\'', i + 1);
+      if (end < 0) return undefined;
+      word = (word ?? '') + text.slice(i + 1, end);
+      i = end + 1;
+      continue;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      let value = '';
+      for (; j < text.length && text[j] !== '"'; j += 1) {
+        if (text[j] === '\\') {
+          const next = text[j + 1];
+          if (next === undefined || next === '\n') return undefined;
+          value += '"\\$`'.includes(next) ? next : `\\${next}`;
+          j += 1;
+        } else if (text[j] === '`' || text[j] === '$') {
+          return undefined;
+        } else {
+          value += text[j];
+        }
+      }
+      if (j >= text.length) return undefined;
+      word = (word ?? '') + value;
+      i = j + 1;
+      continue;
+    }
+    if (c === ' ' || c === '\t') {
+      push();
+      i += 1;
+      continue;
+    }
+    if (rest.startsWith('&&') || rest.startsWith('||')) {
+      push();
+      commands.push([]);
+      i += 2;
+      continue;
+    }
+    if (c === ';' || c === '\n' || c === '|') {
+      push();
+      commands.push([]);
+      i += 1;
+      continue;
+    }
+    if (/[&<>`$(){}\\#~![\]*?]/u.test(c)) return undefined;
+    word = (word ?? '') + c;
+    i += 1;
+  }
+  push();
+  const out = commands.filter(words => words.length > 0);
+  // An empty segment (`a && && b`, trailing `|`) is not a plain command line.
+  return out.length > 0 && out.length === commands.length ? out : undefined;
+}
+
+// ---------------------------------------------------------------------------
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function firstString(input: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) if (typeof input[key] === 'string') return input[key] as string;
+  return undefined;
+}
+
+function hasNonString(input: Record<string, unknown>, keys: readonly string[]): boolean {
+  return keys.some(key => input[key] !== undefined && input[key] !== null && typeof input[key] !== 'string');
+}

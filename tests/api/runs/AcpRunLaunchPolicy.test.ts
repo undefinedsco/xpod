@@ -32,7 +32,7 @@ describe.skipIf(process.platform === 'win32')('ACP Run launch policy', () => {
 
   /** Runs one turn and returns the policies launched for it, without the installation probe. */
   async function launchTurn(localExecution: Partial<NonNullable<RunExecutionInput['localExecution']>>,
-    patch: Partial<ReviewedAcpExecutor> = {}): Promise<{ policies: AgentProcessPolicy[]; events: AgentRuntimeEvent[] }> {
+    patch: Partial<ReviewedAcpExecutor> = {}, prompt = 'hello'): Promise<{ policies: AgentProcessPolicy[]; events: AgentRuntimeEvent[] }> {
     const workdir = path.join(root, 'workspace');
     fs.mkdirSync(workdir, { recursive: true });
     // The fixture agent keeps its session under HOME, which the real supervisor provides.
@@ -46,7 +46,7 @@ describe.skipIf(process.platform === 'win32')('ACP Run launch policy', () => {
       launch.mockClear();
       const events: AgentRuntimeEvent[] = [];
       for await (const event of installed.registry.start({
-        runId: 'run-1', threadId: 'thread-1', prompt: 'hello', conversation: [], context,
+        runId: 'run-1', threadId: 'thread-1', prompt, conversation: [], context,
         config: { workspace: `${scope.podIri}work/`, runner: { type: 'claude', protocol: 'acp' } },
         localExecution: { scope, requestId: 'request-1', attemptId: 'attempt-1', ...localExecution },
       })) events.push(event);
@@ -107,6 +107,21 @@ describe.skipIf(process.platform === 'win32')('ACP Run launch policy', () => {
     const homes = prepareRun.mock.calls.map(([ home ]) => home);
     expect(homes).toHaveLength(2);
     expect(new Set(homes).size).toBe(2);
+  });
+
+  it('answers routine workspace commands itself and asks the owner for everything else', async () => {
+    const requestPermission = vi.fn(async () => ({ outcome: 'cancelled' as const }));
+    const permissionBridge = { requestPermission };
+    const effect = path.join(root, 'workspace', 'fixture-approval-effect');
+
+    await launchTurn({ permissionBridge }, {}, 'fixture-request-command:git status --short');
+    expect(requestPermission).not.toHaveBeenCalled();
+    expect(fs.readFileSync(effect, 'utf8')).toBe('approved once');
+
+    fs.rmSync(effect);
+    await launchTurn({ permissionBridge, attemptId: 'attempt-2' }, {}, 'fixture-request-command:git push origin HEAD');
+    expect(requestPermission).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(effect)).toBe(false);
   });
 
   it('does not start an executor that needs model access without it', async () => {
