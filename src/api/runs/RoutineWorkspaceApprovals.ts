@@ -4,17 +4,23 @@ import { getLoggerFor } from 'global-logger-factory';
 import type { AcpPermissionBridge, AcpPermissionRequest } from '../chatkit/runtime/AcpAgentRuntime';
 
 /**
- * Routine work inside one Run's own workspace that needs no owner approval.
+ * Routine work inside one Run's own workspace that the device owner chose not
+ * to be asked about one request at a time.
+ *
+ * Nothing is answered by default. Two conditions must both hold:
+ *
+ * 1. The owner declared a routine scope for this workspace in the device's
+ *    native ACP review file (`RoutineWorkspaceScope`). The scope only selects
+ *    from what this program can judge as safe; it cannot widen it.
+ * 2. The executor runs inside a probe-certified OS sandbox (the ACP runtime
+ *    marks the request with `outerSandbox`).
  *
  * The policy judges what an ACP tool call does and where, never which executor
- * sent it. Everything it does not recognize goes to the owner as before. The OS
- * sandbox of `AgentProcessSupervisor` stays the outer boundary; this only stops
- * asking a person about operations that cannot leave the workspace.
- *
- * Not routine, so still asked: network access, dependency installation, git
- * writes (commit, push, fetch, checkout ...), writes outside the workspace or
- * into `.git` / `node_modules`, any path that resolves outside through a link,
- * shell features beyond plain pipes and `&&`, and every unknown tool or command.
+ * sent it. Program-owned hard limits that no declaration lifts: network
+ * access, dependency installation, git writes (commit, push, fetch, checkout
+ * ...), writes outside the workspace or into `.git` / `node_modules`, any path
+ * that resolves outside through a link, shell features beyond plain pipes and
+ * `&&`, and every unknown tool or command. Those always go to the owner.
  */
 export type RoutineOperation = 'read' | 'write' | 'command';
 
@@ -25,8 +31,32 @@ export interface RoutineWorkspaceRoots {
   readonly scratch?: string;
 }
 
+/**
+ * The owner's declaration for one approved workspace. Every field is optional
+ * and absent means "keep asking". Lists can only name entries this program
+ * knows (`ROUTINE_WORKSPACE_OPERATIONS.readCommands`, `.versionCommands` and
+ * the `label` of `.workspaceTools`).
+ */
+export interface RoutineWorkspaceScope {
+  /** Edit and create files inside the workspace. */
+  readonly workspaceWrite?: boolean;
+  /** Read files inside the workspace and the executor's own temporary directory. */
+  readonly workspaceRead?: boolean;
+  /** Built-in read-only commands the owner selects, e.g. `["ls", "cat", "grep", "git"]`. */
+  readonly readCommands?: readonly string[];
+  /** Built-in test commands the owner selects, e.g. `["vitest run", "tsc --noEmit"]`. */
+  readonly testCommands?: readonly string[];
+  /** The SuperAgent claim, dispatch and report commands of the `xpod` CLI. */
+  readonly superagentControl?: boolean;
+}
+
+/** What one routine operation requires the owner to have declared. */
+export type RoutineGrant =
+  | { readonly kind: 'workspaceWrite' | 'workspaceRead' | 'superagentControl' }
+  | { readonly kind: 'readCommand' | 'testCommand'; readonly name: string };
+
 export type RoutineDecision =
-  | { readonly routine: true; readonly operation: RoutineOperation; readonly rule: string }
+  | { readonly routine: true; readonly operation: RoutineOperation; readonly rule: string; readonly grants: readonly RoutineGrant[] }
   | { readonly routine: false };
 
 /** Program-owned declaration of the routine scope. Data only; the evaluator below is generic. */
@@ -83,9 +113,11 @@ export const ROUTINE_WORKSPACE_OPERATIONS = {
   systemBinDirs: [ '/bin', '/usr/bin', '/Library/Developer/CommandLineTools/usr/bin' ],
   /** Test and type-check tools, run only from the workspace's own `node_modules/.bin`. */
   workspaceTools: {
-    vitest: { first: 'run' },
-    tsc: { required: '--noEmit', allowed: /^(?:--noEmit|-p|--project|--pretty|false|[\w./-]+\.json)$/u },
+    vitest: { label: 'vitest run', first: 'run' },
+    tsc: { label: 'tsc --noEmit', required: '--noEmit', allowed: /^(?:--noEmit|-p|--project|--pretty|false|[\w./-]+\.json)$/u },
   },
+  /** Fields of a declared `RoutineWorkspaceScope`; any other field is refused. */
+  scopeFields: [ 'workspaceWrite', 'workspaceRead', 'readCommands', 'testCommands', 'superagentControl' ],
   /** `xpod` subcommands a Run uses to claim, dispatch and report; they reach only the Run's control relay. */
   controlCommands: [ [ 'superagent' ], [ 'task', 'dispatch' ], [ 'report', 'submit' ] ],
   /** Options that would point the `xpod` command somewhere other than this Run's own scope. */
@@ -112,8 +144,8 @@ export function classifyRoutineToolCall(toolCall: unknown, roots: RoutineWorkspa
       if (command === undefined || hasNonString(input, P.cwdFields)) return NOT_ROUTINE;
       const cwd = path.resolve(roots.workspace, cwdValue ?? '.');
       if (!resolvesInside([ roots.workspace ], cwd)) return NOT_ROUTINE;
-      const rule = routineCommand(command, cwd, roots);
-      return rule ? { routine: true, operation, rule } : NOT_ROUTINE;
+      const judged = routineCommand(command, cwd, roots);
+      return judged ? { routine: true, operation, ...judged } : NOT_ROUTINE;
     }
     // A file tool never carries a command; one that does is not what its kind says.
     if (P.commandFields.some(key => input[key] !== undefined)) return NOT_ROUTINE;
@@ -124,27 +156,70 @@ export function classifyRoutineToolCall(toolCall: unknown, roots: RoutineWorkspa
     if (paths.length === 0 && (operation === 'write' || !tool.named)) return NOT_ROUTINE;
     if (operation === 'write') {
       if (!(paths as string[]).every(value => writableInWorkspace(roots.workspace, value))) return NOT_ROUTINE;
-      return { routine: true, operation, rule: 'workspace-write' };
+      return { routine: true, operation, rule: 'workspace-write', grants: [ { kind: 'workspaceWrite' } ] };
     }
     const readable = readableRoots(roots);
     if (!(paths as string[]).every(value => resolvesInside(readable, path.resolve(roots.workspace, value)))) return NOT_ROUTINE;
-    return { routine: true, operation, rule: 'workspace-read' };
+    return { routine: true, operation, rule: 'workspace-read', grants: [ { kind: 'workspaceRead' } ] };
   } catch {
     return NOT_ROUTINE;
   }
 }
 
+/** Whether the owner's declaration covers everything one routine operation needs. */
+export function routineScopeCovers(scope: RoutineWorkspaceScope, grants: readonly RoutineGrant[]): boolean {
+  return grants.length > 0 && grants.every(grant => {
+    switch (grant.kind) {
+      case 'readCommand': return scope.readCommands?.includes(grant.name) === true;
+      case 'testCommand': return scope.testCommands?.includes(grant.name) === true;
+      default: return scope[grant.kind] === true;
+    }
+  });
+}
+
 /**
- * Answer routine workspace operations directly and pass everything else to the
+ * Parse the owner's declaration. A closed shape: an unknown field, a wrong type
+ * or a name this program does not know is refused rather than ignored.
+ */
+export function parseRoutineWorkspaceScope(value: unknown): RoutineWorkspaceScope {
+  if (!isRecord(value)) throw new Error('Invalid routine workspace scope');
+  for (const key of Object.keys(value)) {
+    if (!(P.scopeFields as readonly string[]).includes(key)) throw new Error('Invalid routine workspace scope field');
+  }
+  const flag = (key: 'workspaceWrite' | 'workspaceRead' | 'superagentControl') => {
+    if (value[key] !== undefined && typeof value[key] !== 'boolean') throw new Error('Invalid routine workspace scope flag');
+    return value[key] === true ? { [key]: true } : {};
+  };
+  const list = (key: 'readCommands' | 'testCommands', known: readonly string[]) => {
+    const entries = value[key];
+    if (entries === undefined) return {};
+    if (!Array.isArray(entries) || entries.some(entry => typeof entry !== 'string' || !known.includes(entry)) ||
+        new Set(entries).size !== entries.length) {
+      throw new Error(`Invalid routine workspace ${key}`);
+    }
+    return { [key]: Object.freeze([ ...entries as string[] ]) };
+  };
+  return Object.freeze({
+    ...flag('workspaceWrite'), ...flag('workspaceRead'), ...flag('superagentControl'),
+    ...list('readCommands', [ ...P.readCommands, ...P.versionCommands ]),
+    ...list('testCommands', Object.values(P.workspaceTools).map(tool => tool.label)),
+  });
+}
+
+/**
+ * Answer the routine workspace operations the owner declared, while the
+ * executor is inside a certified OS sandbox, and pass everything else to the
  * owner approval bridge unchanged. Each direct answer is logged with its rule.
  */
 export function withRoutineWorkspaceApprovals(bridge: AcpPermissionBridge, roots: RoutineWorkspaceRoots,
+  scope: RoutineWorkspaceScope | undefined,
   audit: (entry: { rule: string; operation: RoutineOperation; toolCallId?: string }) => void = logRoutineApproval): AcpPermissionBridge {
+  if (!scope) return bridge;
   return {
     async requestPermission(request: AcpPermissionRequest, signal: AbortSignal) {
       const allow = request.options.filter(option => option.kind === 'allow_once');
-      const decision = classifyRoutineToolCall(request.toolCall, roots);
-      if (decision.routine && allow.length === 1 && !signal.aborted) {
+      const decision = request.outerSandbox === true ? classifyRoutineToolCall(request.toolCall, roots) : NOT_ROUTINE;
+      if (decision.routine && routineScopeCovers(scope, decision.grants) && allow.length === 1 && !signal.aborted) {
         const toolCallId = isRecord(request.toolCall) && typeof request.toolCall.toolCallId === 'string'
           ? request.toolCall.toolCallId : undefined;
         audit({ rule: decision.rule, operation: decision.operation, ...(toolCallId && { toolCallId }) });
@@ -237,7 +312,8 @@ function realExisting(target: string): string {
 // Commands
 
 /** Return the rule name if every simple command in `text` is routine. */
-function routineCommand(text: string, initialCwd: string, roots: RoutineWorkspaceRoots): string | undefined {
+function routineCommand(text: string, initialCwd: string, roots: RoutineWorkspaceRoots):
+  { rule: string; grants: RoutineGrant[] } | undefined {
   const segments = parseCommandSegments(text.trim());
   if (!segments) return undefined;
   const commands = segments.map(segment => normalizeCommand(segment.words));
@@ -249,11 +325,13 @@ function routineCommand(text: string, initialCwd: string, roots: RoutineWorkspac
     return undefined;
   }
   const rules = new Set<string>();
+  const grants: RoutineGrant[] = [];
   let cwd = initialCwd;
   for (const [ index, [ name, ...args ] ] of commands.entries()) {
     const rule = routineSimpleCommand(name, args, cwd, roots);
     if (!rule) return undefined;
     rules.add(rule);
+    grants.push(commandGrant(name, rule, cwd, roots.workspace));
     if (name === 'cd') {
       const piped = segments[index].separator === '|' || segments[index - 1]?.separator === '|';
       if (piped || args.length !== 1 || args[0].startsWith('-')) return undefined;
@@ -261,7 +339,14 @@ function routineCommand(text: string, initialCwd: string, roots: RoutineWorkspac
       if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory() || !resolvesInside([ roots.workspace ], cwd)) return undefined;
     }
   }
-  return [ ...rules ].sort().join('+');
+  return { rule: [ ...rules ].sort().join('+'), grants };
+}
+
+function commandGrant(name: string, rule: string, cwd: string, workspace: string): RoutineGrant {
+  if (rule === 'superagent-control' || rule === 'xpod-help') return { kind: 'superagentControl' };
+  const tool = workspaceTool(name, cwd, workspace);
+  if (tool) return { kind: 'testCommand', name: P.workspaceTools[tool].label };
+  return { kind: 'readCommand', name };
 }
 
 function normalizeCommand(words: string[]): string[] {

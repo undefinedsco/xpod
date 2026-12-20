@@ -29,7 +29,7 @@ import { CodexRuntimeProjector } from './CodexRuntimeProjector';
 import type { ResolvedAgentConfig } from '../../../agents/config/types';
 import type { AIConnectionInvocationConfig, McpServerConfig } from '../../../agents/types';
 import { codexWireApi } from '../../service/provider-registry';
-import { AgentProcessSupervisor, type AgentProcessPolicy } from '../../runs/AgentProcessSupervisor';
+import { AgentProcessSupervisor, type AgentProcessLaunch, type AgentProcessPolicy } from '../../runs/AgentProcessSupervisor';
 import type { ExternalAgentSessionBeginInput, ExternalAgentSessionStore } from '../../runs/ExternalAgentSessionStore';
 import type { RunExecutionBackend, RunExecutionInput } from '../../runs/RunExecutionBackend';
 import type {
@@ -68,6 +68,11 @@ export interface AcpPermissionRequest {
    */
   toolCall: unknown;
   options: AcpPermissionOption[];
+  /**
+   * Set by the runtime, never by the agent: the executor process was launched
+   * inside an OS sandbox whose runtime probe certified the workspace boundary.
+   */
+  outerSandbox?: true;
 }
 
 /**
@@ -307,6 +312,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     let previousSession: string | null | undefined;
     let permissionBridge = this.options.permissionBridge;
     let sessionConfig = config.agentConfig;
+    let outerSandbox = false;
 
     try {
       const transport = {
@@ -361,6 +367,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
             return;
           }
           runner.attachSupervised(launch, transport);
+          outerSandbox = isCertifiedOsSandbox(launch);
         } catch (error) {
           await launch.terminate('SIGKILL');
           throw error;
@@ -397,6 +404,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         cancelGraceMs,
         signal: controller.signal,
         permissionBridge,
+        outerSandbox,
         queue,
         history: opened.replay,
         onCompleted: () => { promptCompleted = true; },
@@ -564,13 +572,15 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       cancelGraceMs: number;
       signal?: AbortSignal;
       permissionBridge?: AcpPermissionBridge;
+      /** The process runs inside a probe-certified OS sandbox. */
+      outerSandbox?: boolean;
       queue: AsyncPushQueue<AgentRuntimeEvent>;
       onCompleted(): void;
       /** The sealed history replay; late copies of it are not live output. */
       history?: AcpSessionHistoryReplay;
     },
   ): Promise<void> {
-    const { idleMs, authWaitMs, cancelGraceMs, signal, permissionBridge, queue, history } = options;
+    const { idleMs, authWaitMs, cancelGraceMs, signal, permissionBridge, outerSandbox, queue, history } = options;
 
     let settled = false;
     let idleTimer: NodeJS.Timeout | undefined;
@@ -649,6 +659,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         void this.handlePermissionRequest(req, sessionId, permissionBridge, {
           pendingPermissions,
           announcedToolCall: toolCallId => announcedToolCalls.get(toolCallId),
+          outerSandbox: outerSandbox === true,
           signal: permissionLifetime.signal,
           refreshIdle: () => bumpIdle(pendingPermissions.size > 0 ? authWaitMs : idleMs),
         });
@@ -821,6 +832,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     hooks: {
       pendingPermissions: Map<string | number, AcpClientRequest>;
       announcedToolCall?: (toolCallId: string) => Record<string, unknown> | undefined;
+      outerSandbox?: boolean;
       signal: AbortSignal;
       refreshIdle: () => void;
     },
@@ -848,6 +860,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     }
     const request: AcpPermissionRequest = {
       sessionId, requestId: req.id, toolCall: mergeAnnouncedToolCall(params.toolCall, hooks.announcedToolCall), options,
+      ...(hooks.outerSandbox && { outerSandbox: true as const }),
     };
     hooks.pendingPermissions.set(req.id, req);
     hooks.refreshIdle();
@@ -1345,4 +1358,12 @@ function mergeAnnouncedToolCall(toolCall: unknown,
 
 function definedFields(value: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value).filter(([ , field ]) => field !== undefined && field !== null));
+}
+
+/** Only a launch the supervisor certified with a runtime probe counts as an outer sandbox. */
+function isCertifiedOsSandbox(launch: AgentProcessLaunch): boolean {
+  const { evidence } = launch;
+  return launch.status === 'launched' && launch.isolation === 'os-sandbox' && launch.verifiedBy === 'runtime-probe' &&
+    evidence?.probeExecuted === true && evidence.workspaceWrite === true &&
+    evidence.canaryReadDenied === true && evidence.canaryWriteDenied === true;
 }

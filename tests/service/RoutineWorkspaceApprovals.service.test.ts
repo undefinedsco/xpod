@@ -5,8 +5,11 @@ import type { AcpPermissionBridge, AcpPermissionRequest } from '../../src/api/ch
 import {
   classifyRoutineToolCall,
   parseCommandLine,
+  parseRoutineWorkspaceScope,
+  ROUTINE_WORKSPACE_OPERATIONS,
   withRoutineWorkspaceApprovals,
   type RoutineWorkspaceRoots,
+  type RoutineWorkspaceScope,
 } from '../../src/api/runs/RoutineWorkspaceApprovals';
 
 const base = path.join(process.cwd(), '.test-data', 'routine-workspace-approvals');
@@ -47,7 +50,7 @@ describe('routine workspace operations', () => {
     expect(routine(tool('edit', { file_path: path.join(roots.workspace, 'src', 'a.ts'), old_string: 'a', new_string: 'b' }))).toBe(true);
     expect(routine(tool('write', { file_path: 'src/new/b.ts', content: 'x' }))).toBe(true);
     expect(classifyRoutineToolCall(tool('write', { file_path: 'src/b.ts', content: 'x' }), roots))
-      .toEqual({ routine: true, operation: 'write', rule: 'workspace-write' });
+      .toEqual({ routine: true, operation: 'write', rule: 'workspace-write', grants: [{ kind: 'workspaceWrite' }] });
   });
 
   it('asks for writes outside, into protected parts, or through links', () => {
@@ -94,7 +97,7 @@ describe('routine workspace operations', () => {
       .toBe(true);
     expect(routine(bash("xpod report submit --task t --run r --verdict approved --summary 'ok'"))).toBe(true);
     expect(classifyRoutineToolCall(bash('xpod superagent claim --json'), roots))
-      .toEqual({ routine: true, operation: 'command', rule: 'superagent-control' });
+      .toEqual({ routine: true, operation: 'command', rule: 'superagent-control', grants: [{ kind: 'superagentControl' }] });
   });
 
   it('asks for network, installs, git writes, shell features and paths outside the workspace', () => {
@@ -183,41 +186,111 @@ describe('routine workspace operations', () => {
   });
 });
 
+describe('owner routine scope declaration', () => {
+  it('accepts only known fields and built-in entries', () => {
+    expect(parseRoutineWorkspaceScope({
+      workspaceWrite: true, workspaceRead: true, readCommands: [ 'ls', 'cat', 'git', 'node' ],
+      testCommands: [ 'vitest run', 'tsc --noEmit' ], superagentControl: true,
+    })).toEqual({
+      workspaceWrite: true, workspaceRead: true, readCommands: [ 'ls', 'cat', 'git', 'node' ],
+      testCommands: [ 'vitest run', 'tsc --noEmit' ], superagentControl: true,
+    });
+    expect(parseRoutineWorkspaceScope({})).toEqual({});
+    for (const invalid of [
+      { network: true },
+      { readCommands: [ 'curl' ] },
+      { readCommands: [ 'ls', 'ls' ] },
+      { readCommands: 'ls' },
+      { testCommands: [ 'bun install' ] },
+      { testCommands: [ 'vitest' ] },
+      { workspaceWrite: 'yes' },
+      [ 'ls' ],
+      null,
+    ]) expect(() => parseRoutineWorkspaceScope(invalid), JSON.stringify(invalid)).toThrow();
+  });
+});
+
 describe('routine approval bridge', () => {
   const options = [
     { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
     { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
   ] as AcpPermissionRequest['options'];
-  const request = (toolCall: unknown): AcpPermissionRequest => ({ sessionId: 's', requestId: 1, toolCall, options });
-
-  it('answers routine requests directly with an audit entry and forwards everything else', async () => {
+  const request = (toolCall: unknown, outerSandbox = true): AcpPermissionRequest =>
+    ({ sessionId: 's', requestId: 1, toolCall, options, ...(outerSandbox && { outerSandbox: true as const }) });
+  const full = parseRoutineWorkspaceScope({
+    workspaceWrite: true, workspaceRead: true, readCommands: [ ...ROUTINE_WORKSPACE_OPERATIONS.readCommands ],
+    testCommands: [ 'vitest run', 'tsc --noEmit' ], superagentControl: true,
+  });
+  const fixture = (scope: RoutineWorkspaceScope | undefined) => {
     const inner: AcpPermissionBridge = {
       requestPermission: vi.fn(async () => ({ outcome: 'cancelled' as const })),
       responseWritten: vi.fn(),
     };
     const audit = vi.fn();
-    const bridge = withRoutineWorkspaceApprovals(inner, roots, audit);
-    const signal = new AbortController().signal;
+    return { inner, audit, bridge: withRoutineWorkspaceApprovals(inner, roots, scope, audit) };
+  };
+  const signal = new AbortController().signal;
+  const allowed = { outcome: 'selected', optionId: 'allow-once' };
 
-    await expect(bridge.requestPermission(request(bash('git status')), signal))
-      .resolves.toEqual({ outcome: 'selected', optionId: 'allow-once' });
-    expect(audit).toHaveBeenCalledWith({ rule: 'git-read', operation: 'command', toolCallId: 'call' });
-    expect(inner.requestPermission).not.toHaveBeenCalled();
+  it('asks for everything when the owner declared no scope', async () => {
+    const f = fixture(undefined);
+    expect(f.bridge).toBe(f.inner);
+    for (const call of [ bash('git status'), bash('xpod superagent claim --json'), tool('write', { file_path: 'src/b.ts', content: 'x' }) ]) {
+      await expect(f.bridge.requestPermission(request(call), signal)).resolves.toEqual({ outcome: 'cancelled' });
+    }
+    expect(f.inner.requestPermission).toHaveBeenCalledTimes(3);
+  });
+
+  it('answers declared routine requests directly with an audit entry and forwards everything else', async () => {
+    const f = fixture(full);
+    await expect(f.bridge.requestPermission(request(bash('git status')), signal)).resolves.toEqual(allowed);
+    expect(f.audit).toHaveBeenCalledWith({ rule: 'git-read', operation: 'command', toolCallId: 'call' });
+    expect(f.inner.requestPermission).not.toHaveBeenCalled();
+    await expect(f.bridge.requestPermission(request(tool('write', { file_path: 'src/b.ts', content: 'x' })), signal)).resolves.toEqual(allowed);
+    await expect(f.bridge.requestPermission(request(bash('node_modules/.bin/vitest run')), signal)).resolves.toEqual(allowed);
+    await expect(f.bridge.requestPermission(request(bash('xpod report submit --task t --verdict approved')), signal)).resolves.toEqual(allowed);
 
     const push = request(bash('git push'));
-    await expect(bridge.requestPermission(push, signal)).resolves.toEqual({ outcome: 'cancelled' });
-    expect(inner.requestPermission).toHaveBeenCalledWith(push, signal);
-    expect(audit).toHaveBeenCalledTimes(1);
+    await expect(f.bridge.requestPermission(push, signal)).resolves.toEqual({ outcome: 'cancelled' });
+    expect(f.inner.requestPermission).toHaveBeenCalledWith(push, signal);
+    expect(f.audit).toHaveBeenCalledTimes(4);
+    await f.bridge.responseWritten!(push, { outcome: 'cancelled' });
+    expect(f.inner.responseWritten).toHaveBeenCalledWith(push, { outcome: 'cancelled' });
+  });
 
-    await bridge.responseWritten!(push, { outcome: 'cancelled' });
-    expect(inner.responseWritten).toHaveBeenCalledWith(push, { outcome: 'cancelled' });
+  it('cannot widen the hard limits even with every category declared', async () => {
+    const f = fixture(full);
+    for (const command of [ 'curl https://example.invalid', 'bun install', 'git commit -m x', 'git push', `cat ${outside}/secret.txt`,
+      'cat secret-link.txt', 'grep -R foo .' ]) {
+      await expect(f.bridge.requestPermission(request(bash(command)), signal), command).resolves.toEqual({ outcome: 'cancelled' });
+    }
+    await f.bridge.requestPermission(request(tool('write', { file_path: path.join(outside, 'x'), content: 'x' })), signal);
+    expect(f.inner.requestPermission).toHaveBeenCalledTimes(8);
+    expect(f.audit).not.toHaveBeenCalled();
+  });
+
+  it('answers only the categories and commands the owner selected', async () => {
+    const f = fixture(parseRoutineWorkspaceScope({ readCommands: [ 'ls', 'grep' ], testCommands: [ 'tsc --noEmit' ] }));
+    await expect(f.bridge.requestPermission(request(bash('ls src | grep a')), signal)).resolves.toEqual(allowed);
+    await expect(f.bridge.requestPermission(request(bash('node_modules/.bin/tsc --noEmit')), signal)).resolves.toEqual(allowed);
+    for (const call of [
+      bash('git status'), bash('ls src && cat src/a.ts'), bash('node_modules/.bin/vitest run'),
+      bash('xpod superagent claim'), tool('write', { file_path: 'src/b.ts', content: 'x' }), tool('read', { file_path: 'src/a.ts' }),
+    ]) await f.bridge.requestPermission(request(call), signal);
+    expect(f.inner.requestPermission).toHaveBeenCalledTimes(6);
+  });
+
+  it('asks for everything when the outer sandbox is not certified', async () => {
+    const f = fixture(full);
+    await expect(f.bridge.requestPermission(request(bash('git status'), false), signal)).resolves.toEqual({ outcome: 'cancelled' });
+    expect(f.inner.requestPermission).toHaveBeenCalledTimes(1);
+    expect(f.audit).not.toHaveBeenCalled();
   });
 
   it('never answers without exactly one allow-once option', async () => {
-    const inner: AcpPermissionBridge = { requestPermission: vi.fn(async () => ({ outcome: 'cancelled' as const })) };
-    const bridge = withRoutineWorkspaceApprovals(inner, roots, vi.fn());
+    const f = fixture(full);
     const onlyAlways = { ...request(bash('ls')), options: [{ optionId: 'always', name: 'Always', kind: 'allow_always' }] } as AcpPermissionRequest;
-    await expect(bridge.requestPermission(onlyAlways, new AbortController().signal)).resolves.toEqual({ outcome: 'cancelled' });
-    expect(inner.requestPermission).toHaveBeenCalledTimes(1);
+    await expect(f.bridge.requestPermission(onlyAlways, signal)).resolves.toEqual({ outcome: 'cancelled' });
+    expect(f.inner.requestPermission).toHaveBeenCalledTimes(1);
   });
 });
