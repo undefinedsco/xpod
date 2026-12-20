@@ -1,0 +1,129 @@
+import { expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { buildTaskDispatchSparqlUpdate } from '../src/commands/task';
+import { buildReportSubmitSparqlUpdate, resolveDailyReportsRelativePath } from '../src/commands/report';
+import {
+  compactPodSparqlUri,
+  CORE_POD_SPARQL_RESOURCES,
+  normalizePodSparqlScope,
+} from '../src/commands/rdf';
+
+test('task dispatch SPARQL update carries swarm role and model tier only when provided', () => {
+  const withSwarm = buildTaskDispatchSparqlUpdate({
+    instruction: 'Audit the storage adapter',
+    targetAgentId: 'worker',
+    title: 'Storage audit',
+    ownedPaths: ['src/storage'],
+    swarmRole: 'verifier',
+    modelTier: 'strong',
+    notifyOnFinish: false,
+  });
+  expect(withSwarm).toContain('a udfs:Task');
+  expect(withSwarm).toContain('udfs:instruction "Audit the storage adapter"');
+  expect(withSwarm).toContain('udfs:agentId "worker"');
+  expect(withSwarm).toContain('udfs:ownedPaths "src/storage"');
+  expect(withSwarm).toContain('udfs:swarmRole "verifier"');
+  expect(withSwarm).toContain('udfs:modelTier "strong"');
+  expect(withSwarm).toContain('udfs:notifyOnFinish false');
+
+  const withoutSwarm = buildTaskDispatchSparqlUpdate({ instruction: 'Plain task' });
+  expect(withoutSwarm).toContain('a udfs:Task');
+  expect(withoutSwarm).not.toContain('udfs:swarmRole');
+  expect(withoutSwarm).not.toContain('udfs:modelTier');
+});
+
+test('report submit SPARQL update emits review triples and maps approved to accepted', () => {
+  const approved = buildReportSubmitSparqlUpdate({
+    taskId: 'https://pod.example/data/task/index.ttl#task-1',
+    verdict: 'approved',
+    summary: 'All checks passed',
+    runId: 'https://pod.example/data/runs/index.ttl#run-1',
+    evidenceIds: ['https://pod.example/data/task/index.ttl#ev-1'],
+    findings: ['tests pass'],
+    nextAction: 'merge',
+  });
+  expect(approved).toContain('a udfs:Report');
+  expect(approved).toContain('udfs:outcome "accepted"');
+  expect(approved).not.toContain('udfs:outcome "approved"');
+  expect(approved).toContain('udfs:verdict "approved"');
+  expect(approved).toContain('udfs:task <https://pod.example/data/task/index.ttl#task-1>');
+  expect(approved).toContain('dcterms:abstract "All checks passed"');
+  expect(approved).toContain('udfs:run <https://pod.example/data/runs/index.ttl#run-1>');
+  expect(approved).toContain('udfs:evidence <https://pod.example/data/task/index.ttl#ev-1>');
+  expect(approved).toContain('udfs:findings "tests pass"');
+  expect(approved).toContain('udfs:nextAction "merge"');
+
+  const rejected = buildReportSubmitSparqlUpdate({
+    taskId: 'https://pod.example/data/task/index.ttl#task-2',
+    verdict: 'rejected',
+    summary: 'Needs work',
+  });
+  expect(rejected).toContain('udfs:outcome "rejected"');
+  expect(rejected).toContain('udfs:verdict "rejected"');
+  expect(resolveDailyReportsRelativePath(new Date('2026-03-05T12:00:00Z')))
+    .toBe('.data/reports/2026/03/05/reports.ttl');
+});
+
+test('normalizePodSparqlScope accepts safe relative containers and rejects sensitive or traversal scopes', () => {
+  expect(normalizePodSparqlScope()).toBe('.data/');
+  expect(normalizePodSparqlScope('.data')).toBe('.data/');
+  expect(normalizePodSparqlScope('.data/')).toBe('.data/');
+  expect(normalizePodSparqlScope(' notes/projects/ ')).toBe('notes/projects/');
+  expect(normalizePodSparqlScope('custom-crm/')).toBe('custom-crm/');
+
+  for (const forbidden of [
+    'settings/',
+    '.internal/',
+    '.well-known/',
+    'profile/',
+    'Settings/private/',
+    '..',
+    '.data/../settings/',
+    '.data/./tasks/',
+    '.data//tasks/',
+    'https://pod.example/data/',
+    '//pod.example/data/',
+    '/',
+    '.data/credentials/',
+    '.data/.acl',
+    '.data/.acp',
+    '.data/.meta',
+    '.data%2e%2e/settings/',
+    '.data/tasks/?x=1',
+  ]) {
+    expect(() => normalizePodSparqlScope(forbidden)).toThrow();
+  }
+});
+
+test('rdf schema client resources cover core Pod models and CURIE compaction', () => {
+  const names = CORE_POD_SPARQL_RESOURCES.map((resource) => resource.name);
+  expect(names).toEqual([
+    'task', 'run', 'evidence', 'report', 'approval',
+    'agentConfig', 'credential', 'aiProvider', 'aiModel',
+  ]);
+  const prefixes = new Map<string, string>();
+  expect(compactPodSparqlUri('https://undefineds.co/ns#Task', prefixes)).toBe('udfs:Task');
+  expect(prefixes.get('udfs')).toBe('https://undefineds.co/ns#');
+  expect(compactPodSparqlUri('http://schema.org/about')).toBe('schema:about');
+  expect(compactPodSparqlUri('https://example.invalid/unknown')).toBeUndefined();
+});
+
+for (const args of [
+  ['task', 'dispatch', '--help'],
+  ['rdf', 'sparql', '--help'],
+  ['report', 'submit', '--help'],
+]) {
+  test(`runCli ${args.join(' ')} exits cleanly with help output`, () => {
+    const core = new URL('../src/core.ts', import.meta.url).pathname;
+    const result = spawnSync('bun', ['-e', `
+      import { runCli } from ${JSON.stringify(core)};
+      await runCli(${JSON.stringify(args)});
+    `], { encoding: 'utf8', timeout: 10_000 });
+    expect(result.status).toBe(0);
+    expect(result.stderr).not.toContain('Error:');
+    expect(result.stdout).toContain(args[0]);
+    for (const flag of args.slice(1).filter((value) => value.startsWith('--'))) {
+      expect(result.stdout).toContain(flag.replace(/^--/u, ''));
+    }
+  });
+}

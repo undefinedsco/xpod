@@ -13,14 +13,15 @@ export { moduleStoreContext } from './module-store-context';
 export async function runCli(args: string[], store = new ModuleStore(moduleStoreContext())): Promise<number> {
   const module = moduleDefinition(args[0]);
   if (module?.kind === 'executable') return store.run(module.id, args.slice(1));
-  const [auth, login, resources, pod, superagent] = await Promise.all([
+  const [auth, login, resources, pod, superagent, rdf, task, report] = await Promise.all([
     import('./commands/auth'), import('./commands/login'), import('./commands/resource'), import('./commands/pod'),
-    import('./commands/superagent-control'),
+    import('./commands/superagent-control'), import('./commands/rdf'), import('./commands/task'), import('./commands/report'),
   ]);
   await yargs(args).scriptName('xpod').usage('$0 <command> [options]')
     .command(startCommand(store))
     .command(auth.authCommand).command(login.loginCommandModule).command(pod.podCommand)
     .command(superagent.superAgentControlCommand)
+    .command(rdf.rdfCommand).command(task.taskCommand).command(report.reportCommand)
     .command(resources.getCommand).command(resources.putCommand).command(resources.patchCommand)
     .command(resources.deleteCommand).command(resources.headCommand).command(resources.listCommand)
     .command('module <operation> [id]', 'Manage optional Xpod modules', parser => parser
