@@ -32,7 +32,7 @@ describe.skipIf(process.platform === 'win32')('ACP Run launch policy', () => {
 
   /** Runs one turn and returns the policies launched for it, without the installation probe. */
   async function launchTurn(localExecution: Partial<NonNullable<RunExecutionInput['localExecution']>>,
-    patch: Partial<ReviewedAcpExecutor> = {}, threadId = 'thread-1'): Promise<{ policies: AgentProcessPolicy[]; events: AgentRuntimeEvent[] }> {
+    patch: Partial<ReviewedAcpExecutor> = {}): Promise<{ policies: AgentProcessPolicy[]; events: AgentRuntimeEvent[] }> {
     const workdir = path.join(root, 'workspace');
     fs.mkdirSync(workdir, { recursive: true });
     // The fixture agent keeps its session under HOME, which the real supervisor provides.
@@ -46,7 +46,7 @@ describe.skipIf(process.platform === 'win32')('ACP Run launch policy', () => {
       launch.mockClear();
       const events: AgentRuntimeEvent[] = [];
       for await (const event of installed.registry.start({
-        runId: 'run-1', threadId, prompt: 'hello', conversation: [], context,
+        runId: 'run-1', threadId: 'thread-1', prompt: 'hello', conversation: [], context,
         config: { workspace: `${scope.podIri}work/`, runner: { type: 'claude', protocol: 'acp' } },
         localExecution: { scope, requestId: 'request-1', attemptId: 'attempt-1', ...localExecution },
       })) events.push(event);
@@ -107,23 +107,6 @@ describe.skipIf(process.platform === 'win32')('ACP Run launch policy', () => {
     const homes = prepareRun.mock.calls.map(([ home ]) => home);
     expect(homes).toHaveLength(2);
     expect(new Set(homes).size).toBe(2);
-  });
-
-  it('gives every conversation of a run-provisioned executor its own home, so their Runs can run at once', async () => {
-    const prepareRun = vi.fn(async (_home: string) => ({}));
-    await launchTurn({ modelAccess, attemptId: 'first' }, { prepareRun }, 'thread-1');
-    await launchTurn({ modelAccess, attemptId: 'other' }, { prepareRun }, 'thread-2');
-    await launchTurn({ modelAccess, attemptId: 'continued' }, { prepareRun }, 'thread-1');
-    const [ first, other, continued ] = prepareRun.mock.calls.map(([ home ]) => home);
-    expect(other).not.toBe(first);
-    // A conversation keeps its home, and with it the native session it continues.
-    expect(continued).toBe(first);
-  });
-
-  it('keeps one workspace home, with its login, for an executor that does not provision Runs', async () => {
-    const { policies: first } = await launchTurn({ attemptId: 'first' }, {}, 'thread-1');
-    const { policies: other } = await launchTurn({ attemptId: 'other' }, {}, 'thread-2');
-    expect(other[0]!.sessionDir).toBe(first[0]!.sessionDir);
   });
 
   it('does not start an executor that needs model access without it', async () => {

@@ -56,7 +56,6 @@ export interface LocalAcpRunDeviceOptions {
 
 interface ActiveAcpRun {
   receipt: LocalRunDispatchReceipt;
-  thread: string;
   workspace: string;
   executor: AcpRunnerType;
   controller: AbortController;
@@ -68,9 +67,13 @@ interface ActiveAcpRun {
 const INITIAL_CANCELLATION_WAIT_MS = 1_000;
 const CANCELLATION_READ_TIMEOUT_MS = 10_000;
 /**
- * Native turns of different conversations run side by side, up to this many per
- * device scope. A conversation's own turns stay one at a time: they share one
- * native session binding (and, for run-provisioned executors, one native home).
+ * Native turns of different workspaces run side by side, up to this many per
+ * device scope. The turns of one workspace stay one at a time, in acceptance
+ * order: they write the same directory and share its native homes and sessions.
+ *
+ * The accepted workspace IRI is the workspace identity. Execution only starts
+ * for the exact IRI of an approved workspace, and approvals of different IRIs
+ * cannot overlap on disk, so two IRIs never name one directory here.
  */
 export const MAX_CONCURRENT_ACP_RUNS = 4;
 
@@ -88,7 +91,7 @@ export class LocalAcpRunDevice {
   private drainRequested = false;
   private syncing?: Promise<void>;
   private checkingAuthority?: Promise<void>;
-  /** Launched turns by conversation; a thread holds at most one. */
+  /** Launched turns by workspace; a workspace holds at most one. */
   private readonly active = new Map<string, ActiveAcpRun>();
   private readonly running = new Set<Promise<void>>();
   private closing?: Promise<void>;
@@ -283,7 +286,7 @@ export class LocalAcpRunDevice {
   }
 
   private isActive(active: ActiveAcpRun): boolean {
-    return this.active.get(active.thread) === active;
+    return this.active.get(active.workspace) === active;
   }
 
   private stopActive(active: ActiveAcpRun): void {
@@ -300,9 +303,9 @@ export class LocalAcpRunDevice {
   }
 
   /**
-   * Launch every accepted turn whose conversation is idle, in acceptance order,
-   * while launch slots are free. A turn of a busy conversation waits for the
-   * next scan, which every settled turn requests.
+   * Launch every accepted turn whose workspace is idle, in acceptance order,
+   * while launch slots are free. A turn of a busy workspace waits for the next
+   * scan, which every settled turn requests.
    */
   private async executeAccepted(): Promise<void> {
     const signal = this.controller.signal;
@@ -311,7 +314,7 @@ export class LocalAcpRunDevice {
       const accepted = this.dispatch.nextAcceptedAcp(sequence);
       if (!accepted) return;
       sequence = accepted.sequence;
-      if (this.active.has(accepted.seed.thread)) continue;
+      if (this.active.has(accepted.seed.workspace)) continue;
       const runner = parseRunnerReference(accepted.seed.runner);
       if (!runner || runner.protocol !== 'acp' || runner.type === 'pi') throw new Error('Invalid accepted ACP executor');
       const context = await this.options.resolveContext(signal);
@@ -326,10 +329,10 @@ export class LocalAcpRunDevice {
 
       const { requestId, runId, targetDeviceId, attemptId } = accepted;
       const active: ActiveAcpRun = {
-        receipt: { requestId, runId, targetDeviceId, attemptId }, thread: accepted.seed.thread,
-        workspace: accepted.seed.workspace, executor: runner.type, controller: new AbortController(), stopped: false,
+        receipt: { requestId, runId, targetDeviceId, attemptId }, workspace: accepted.seed.workspace, executor: runner.type,
+        controller: new AbortController(), stopped: false,
       };
-      this.active.set(active.thread, active);
+      this.active.set(active.workspace, active);
       const running: Promise<void> = this.executeTurn(accepted, active, runner as AcpRunnerReference, context)
         .catch(() => {
           if (!signal.aborted) this.logger.warn('A native ACP turn ended without a terminal result');
@@ -419,7 +422,7 @@ export class LocalAcpRunDevice {
     } finally {
       active.cancellationAbort?.abort();
       await Promise.allSettled([ modelAccess?.close(), control?.close() ]);
-      this.active.delete(active.thread);
+      this.active.delete(active.workspace);
       const status = active.stopped ? 'cancelled' : outcome;
       // A cancelled or completed Run never carries a sign-in cause; only the
       // exact failed attempt keeps the reason observed during its turn.
