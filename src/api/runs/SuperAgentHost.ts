@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +19,7 @@ import {
 } from '../tasks/TaskAuthBinding';
 import { TaskStatus, TaskTriggerKind } from '../tasks/schema';
 import type { CreateTaskInput, CreateTaskResult } from '../tasks/TaskService';
-import type { TaskRecordData, TaskStore } from '../tasks/store';
+import { taskExecutionDevice, type TaskRecordData, type TaskStore } from '../tasks/store';
 import type { AgentRole } from './AgentRuntimeTypes';
 import { resolveSwarmWorkerToolPolicy, SwarmTierRegistry } from './SwarmTierPolicy';
 import {
@@ -857,6 +858,11 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       return { evidenceIds, woken: false, blocked: false };
     }
 
+    // A SuperAgent's own Run wakes another Agent only when its Task asks for that.
+    if (effectiveRole === 'superagent' && !event.notifyAgentId) {
+      return { evidenceIds, woken: false, blocked: false };
+    }
+
     const decision = prepareReverseWakeFromRunFinished(event);
     if (!decision.shouldWake) {
       if (decision.blocked) {
@@ -878,6 +884,12 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     const parentTask = request.parentTaskId
       ? await this.tryLoadTask(request.parentTaskId, context)
       : undefined;
+    const placed = sourceRun?.deliveryState === 'accepted' || (sourceTask && taskExecutionDevice(sourceTask) !== undefined);
+    if (placed && request.parentTaskId && !(sourceTask && sourceRun && parentTask)) {
+      // The review is created once. Guessing its device or runner from an
+      // unreadable parent would fix it in the wrong place, so let the device retry.
+      throw new Error(`The parent of device Run ${event.runId} could not be read`);
+    }
 
     const resolvedBinding = await this.resolveInheritedAuthBinding({
       parentTask: sourceTask?.authBinding ? sourceTask : parentTask,
@@ -894,7 +906,10 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       readBudgetLimits(parentTask?.metadata?.budget),
       readBudgetLimits(sourceTask?.metadata?.budget),
     );
-    const targetRole: AgentRole = request.targetAgentId.trim().toLowerCase() === 'superagent'
+    // A SuperAgent can have any Agent id, so its own Task decides whether the wake returns to it.
+    const targetsParentSuperAgent = parentTask?.metadata?.agentRole === 'superagent'
+      && nonEmptyString(parentTask.metadata.agentId) === request.targetAgentId;
+    const targetRole: AgentRole = targetsParentSuperAgent || request.targetAgentId.trim().toLowerCase() === 'superagent'
       ? 'superagent'
       : 'worker';
 
@@ -904,7 +919,17 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     const codeGateSuffix = codeGateOutcome
       ? `\nDeterministic code gate: ${codeGateOutcome.report.passed ? 'PASSED' : 'FAILED'} — ${codeGateOutcome.report.summary}`
       : '';
-    const reviewPrompt = `${request.reviewPrompt}${evidenceSuffix}${codeGateSuffix}`;
+    const workerInstruction = nonEmptyString(sourceTask?.prompt);
+    const parentRequest = parentTask?.metadata?.agentRole === 'superagent'
+      ? nonEmptyString(parentTask.prompt)
+      : undefined;
+    const workerInstructionSuffix = workerInstruction
+      ? `\n\nInstruction the Worker received:\n${cutText(workerInstruction, 4000)}`
+      : '';
+    const parentRequestSuffix = parentRequest
+      ? `\n\nOriginal request of your SuperAgent Task, for its goal and remaining steps (do not repeat steps that are already done):\n${cutText(parentRequest, 6000)}`
+      : '';
+    const reviewPrompt = `${request.reviewPrompt}${evidenceSuffix}${codeGateSuffix}${workerInstructionSuffix}${parentRequestSuffix}`;
 
     const customWakeTarget = await this.options.resolveWakeTarget?.(request, executionContext);
     let controlState: { current?: SupervisorFence; route?: SupervisorControllerRoute } | undefined;
@@ -926,7 +951,9 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       || 'pi:pi';
     const wakeExecutionDeviceId = customWakeTarget?.executionDeviceId?.trim()
       || controlState?.route?.executionDeviceId?.trim()
-      || undefined;
+      || (parentTask && taskExecutionDevice(parentTask));
+    const wakeModel = nonEmptyString(parentTask?.metadata?.model);
+    const wakeModelTier = nonEmptyString(parentTask?.metadata?.modelTier);
     const controllerGeneration = customWakeTarget?.controllerGeneration ?? controlState?.current?.generation;
     const controllerInstanceId = customWakeTarget?.controllerInstanceId ?? controlState?.current?.instanceId;
 
@@ -936,6 +963,9 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       prompt: reviewPrompt,
       workspace: request.workspace,
       runner: wakeRunner,
+      ...(wakeExecutionDeviceId ? { executionDeviceId: wakeExecutionDeviceId } : {}),
+      // A replayed completion must find the review it already created.
+      idempotencyKey: reverseWakeKey(request.sourceRunId),
       triggerKind: TaskTriggerKind.ONCE,
       authBinding,
       agentId: request.targetAgentId,
@@ -954,8 +984,9 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
           evidenceIds,
           ...(controllerGeneration !== undefined ? { controllerGeneration } : {}),
           ...(controllerInstanceId ? { controllerInstanceId } : {}),
-          ...(wakeExecutionDeviceId ? { targetExecutionDeviceId: wakeExecutionDeviceId } : {}),
         },
+        ...(wakeModel ? { model: wakeModel } : {}),
+        ...(wakeModelTier ? { modelTier: wakeModelTier } : {}),
         ...(inheritedBudget ? { budget: inheritedBudget } : {}),
       },
     }, executionContext);
@@ -985,6 +1016,9 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     sourceTask: TaskRecordData | undefined,
     context: TContext,
   ): Promise<{ report: CodeGateReport; evidenceId?: string } | undefined> {
+    // A device Worker owns its workspace, including Git configuration that can
+    // name programs. The host must not run the gate there outside its sandbox.
+    if (!this.options.runCodeGate && sourceTask && taskExecutionDevice(sourceTask) !== undefined) return undefined;
     const workspaceDir = resolveLocalWorkspaceDir(event.workspace);
     const meta = sourceTask?.metadata ?? {};
     const ownedPaths = Array.isArray(meta.ownedPaths)
@@ -1438,6 +1472,11 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
   }
 }
 
+/** One review per finished Run, whichever process reports the completion. */
+function reverseWakeKey(sourceRunId: string): string {
+  return createHash('sha256').update(JSON.stringify(['xpod-reverse-wake-v1', sourceRunId])).digest('hex');
+}
+
 function toAgentActorUri(agentId: string): string {
   const trimmed = agentId.trim();
   if (/^[a-z][a-z0-9+.-]*:/iu.test(trimmed)) {
@@ -1488,6 +1527,10 @@ function parseJsonRecord(value: string | undefined): Record<string, unknown> | u
   } catch {
     return undefined;
   }
+}
+
+function cutText(value: string, maxLength: number): string {
+  return value.length > maxLength ? value.slice(0, maxLength) : value;
 }
 
 function nonEmptyString(value: unknown): string | undefined {

@@ -10,13 +10,8 @@ import {
   type PodSparqlSchemaResource,
   type PodSparqlSchemaSummary,
 } from '../../api/runs/PodSparqlQuery';
-import {
-  LocalSolidFS,
-  RdfIndexSolidFsSyncer,
-  type RdfIndexSolidFsRebuildResult,
-} from '../../solidfs';
+import type { RdfIndexSolidFsRebuildResult } from '../../solidfs';
 import type { LocalRdfIndexAccessor } from '../../storage/accessors/MixDataAccessor';
-import { RdfTextIndex } from '../../storage/rdf';
 import { requireAuthContext } from '../lib/auth-context';
 import {
   callPodResource,
@@ -167,6 +162,10 @@ const textRebuildNoopRdfIndex: LocalRdfIndexAccessor = {
 export async function executeRdfTextRebuildCommand(
   input: RdfTextRebuildCommandInput,
 ): Promise<RdfIndexSolidFsRebuildResult> {
+  const [{ LocalSolidFS, RdfIndexSolidFsSyncer }, { RdfTextIndex }] = await Promise.all([
+    import('../../solidfs'),
+    import('../../storage/rdf'),
+  ]);
   const textIndex = new RdfTextIndex({ path: input.textIndex });
   textIndex.open();
   try {

@@ -76,7 +76,7 @@
     "postinstall": "bun scripts/patch-jose.js && bun scripts/patch-inrupt-authn-refresh.js && bun scripts/patch-inrupt-authn-transport.js && bun scripts/patch-inrupt-authn-operation-cleanup.js && bun patches/comunica-undici-entry.cjs",
     "prepack": "bun scripts/prepare-package-manifest.cjs pack",
     "postpack": "bun scripts/prepare-package-manifest.cjs restore",
-    "build:ts": "tsc && bun scripts/pi-durable/build-host-loader.ts",
+    "build:ts": "tsc && bun scripts/pi-durable/build-host-loader.ts && bun scripts/build-agent-cli.ts",
     "build:components": "componentsjs-generator -s src -c dist/components -i config/components-ignore.json . packages/xpod-afs",
     "build:ui": "bun run --filter ui build:all",
     "prepare.": "bun run build",

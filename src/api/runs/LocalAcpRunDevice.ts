@@ -6,17 +6,18 @@ import { getSqliteRuntime, type SqliteDatabase } from '../../storage/SqliteRunti
 import type { StoreContext } from '../chatkit/store';
 import { createAgentPermissionBridge } from './AgentPermissionBridge';
 import type { AgentRuntimeRegistry } from './AgentRuntimeRegistry';
-import { parseRunnerReference, type AcpRunnerType, type AgentRuntimeFailureReason } from './AgentRuntimeTypes';
+import { parseRunnerReference, usesXpodModels, type AcpRunnerType, type AgentRuntimeFailureReason } from './AgentRuntimeTypes';
 import { LocalRunDispatchStore, type LocalRunDispatch, type LocalRunDispatchReceipt, type LocalRunProjectionSeed,
   type PendingLocalRunDispatch } from './LocalRunDispatchStore';
 import { LocalStorageLock } from './PiDurableStorageLock';
 import { RunProjectionOutbox, type RunProjectionScope } from './RunProjectionOutbox';
 import type { RunApprovalSource } from './RunApprovalDelivery';
+import type { OpenRunModelAccess } from './RunModelAccess';
 import { resolveDataResource, type RunRecordData } from './store';
 import type { ScheduledLocalRunReceipt } from './ScheduledLocalRun';
-import { formatAcpSuperAgentPrompt, type SuperAgentControlBinding } from './SuperAgentControlContext';
+import { formatAcpSuperAgentPrompt, type OpenSuperAgentControl } from './SuperAgentControlContext';
 
-interface LocalAcpRunDeviceOptions {
+export interface LocalAcpRunDeviceOptions {
   storageDir: string;
   scope: RunProjectionScope;
   registry: Pick<AgentRuntimeRegistry, 'start' | 'hasProbedRuntime'> & Partial<Pick<AgentRuntimeRegistry, 'hasRestorableRuntime'>>;
@@ -28,7 +29,7 @@ interface LocalAcpRunDeviceOptions {
   syncNextProjection(outbox: RunProjectionOutbox, dispatch: LocalRunDispatchStore, signal: AbortSignal): Promise<boolean>;
   resolveCancellation?(run: LocalRunDispatchReceipt, signal: AbortSignal): Promise<boolean>;
   resolveApprovals?(run: Pick<LocalRunDispatchReceipt, 'runId' | 'attemptId'>, signal: AbortSignal): Promise<RunApprovalSource | undefined>;
-  /** Resolve an optional scoped SuperAgent control binding for `acp:agy` / ACP SuperAgent runs. */
+  /** Opens this Run's control relay when its Task is a SuperAgent. Workers resolve to nothing. */
   resolveSuperAgentControl?(input: {
     runId: string;
     taskId?: string;
@@ -36,8 +37,19 @@ interface LocalAcpRunDeviceOptions {
     workspace: string;
     scope: RunProjectionScope;
     context: StoreContext;
+    storageDir: string;
+    resolveContext(signal: AbortSignal): Promise<StoreContext | undefined>;
     signal: AbortSignal;
-  }): Promise<SuperAgentControlBinding | undefined>;
+  }): Promise<OpenSuperAgentControl | undefined>;
+  /** Opens this Run's model relay for executors that use the owner's Xpod models. */
+  openModelAccess?(input: {
+    runId: string;
+    taskId?: string;
+    threadId: string;
+    scope: RunProjectionScope;
+    resolveContext(signal: AbortSignal): Promise<StoreContext | undefined>;
+    signal: AbortSignal;
+  }): Promise<OpenRunModelAccess | undefined>;
 }
 
 interface ActiveAcpRun {
@@ -291,6 +303,8 @@ export class LocalAcpRunDevice {
       this.active = active;
       let outcome: RunRecordData['status'] = 'failed';
       let terminalFailureReason: AgentRuntimeFailureReason | undefined;
+      let modelAccess: OpenRunModelAccess | undefined;
+      let control: OpenSuperAgentControl | undefined;
       try {
         if (!signal.aborted && this.options.resolveCancellation) {
           await Promise.race([
@@ -312,17 +326,19 @@ export class LocalAcpRunDevice {
               this.kick();
             },
           });
-          const superAgentControl = this.options.resolveSuperAgentControl
-            ? await this.options.resolveSuperAgentControl({
-                runId: accepted.runId,
-                taskId: accepted.seed.task,
-                threadId: accepted.seed.thread,
-                workspace: accepted.seed.workspace,
-                scope: this.options.scope,
-                context,
-                signal: active.controller.signal,
-              })
-            : undefined;
+          control = await this.options.resolveSuperAgentControl?.({
+            runId: accepted.runId, taskId: accepted.seed.task, threadId: accepted.seed.thread, workspace: accepted.seed.workspace,
+            scope: this.options.scope, context, storageDir: this.options.storageDir,
+            resolveContext: this.options.resolveContext, signal: active.controller.signal,
+          });
+          const superAgentControl = control?.binding;
+          if (usesXpodModels(runner.type)) {
+            modelAccess = await this.options.openModelAccess?.({
+              runId: accepted.runId, taskId: accepted.seed.task, threadId: accepted.seed.thread, scope: this.options.scope,
+              resolveContext: this.options.resolveContext, signal: active.controller.signal,
+            });
+            if (!modelAccess) throw new Error('No Xpod model is available to this executor');
+          }
           const prompt = formatAcpSuperAgentPrompt(
             accepted.body,
             superAgentControl,
@@ -338,6 +354,7 @@ export class LocalAcpRunDevice {
             localExecution: { scope: this.options.scope, requestId, attemptId,
               confirmTurnCompleted: () => { completed = true; },
               ...(superAgentControl ? { superAgentControl } : {}),
+              ...(modelAccess && { modelAccess: { baseUrl: modelAccess.baseUrl, token: modelAccess.token, model: modelAccess.model } }),
               ...(accepted.seed.continueFrom && { requiresExistingSession: true }), ...(permissionBridge && { permissionBridge }) },
           })) {
             if (event.type === 'error') {
@@ -355,6 +372,7 @@ export class LocalAcpRunDevice {
         }
       } finally {
         active.cancellationAbort?.abort();
+        await Promise.allSettled([ modelAccess?.close(), control?.close() ]);
         this.active = undefined;
         const status = active.stopped ? 'cancelled' : outcome;
         // A cancelled or completed Run never carries a sign-in cause; only the

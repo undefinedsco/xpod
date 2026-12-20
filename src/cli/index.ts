@@ -5,7 +5,11 @@ import '../runtime/configure-drizzle-solid';
 import './lib/configure-client-sdk';
 import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
-import type { CommandModule } from 'yargs';
+import type { Argv, CommandModule } from 'yargs';
+
+/** Set when bundled for the agent sandbox, where the package manifest yargs looks up is not readable. */
+const EMBEDDED_VERSION = process.env.XPOD_BUNDLED_CLI_VERSION;
+const withVersion = <T>(parser: Argv<T>): Argv<T> => EMBEDDED_VERSION ? parser.version(EMBEDDED_VERSION) : parser.version();
 
 // Command declarations own both help names and lazy host registration.
 // Builders own each command's argument types; the heterogeneous host registry
@@ -37,8 +41,8 @@ const KNOWN_COMMANDS = commandLoaders.flatMap((loader) => loader.names);
 const VISIBLE_COMMANDS = commandLoaders.filter((loader) => !loader.hidden).flatMap((loader) => loader.names);
 
 function createRootParser() {
-  return yargs(hideBin(process.argv)).scriptName('xpod').usage('$0 <command> [options]')
-    .epilog(`Commands: ${VISIBLE_COMMANDS.join(', ')}`).help().version();
+  return withVersion(yargs(hideBin(process.argv)).scriptName('xpod').usage('$0 <command> [options]')
+    .epilog(`Commands: ${VISIBLE_COMMANDS.join(', ')}`).help());
 }
 
 async function createCommandParser(requestedCommand?: string) {
@@ -49,7 +53,7 @@ async function createCommandParser(requestedCommand?: string) {
   for (const loader of selected) {
     for (const command of await loader.load()) parser = parser.command(command);
   }
-  return parser.strict().help().version();
+  return withVersion(parser.strict().help());
 }
 
 async function main() {

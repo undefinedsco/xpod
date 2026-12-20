@@ -32,7 +32,7 @@ import { isWorkspaceRef, type WorkspaceRef } from '../workspace/types';
 import { TaskMaterializer, type ManualTaskRunInvocation, type MaterializedTaskRun, type TaskMaterializerOptions } from './TaskMaterializer';
 import { TaskStatus, TaskTriggerKind, type TaskTriggerKindType } from './schema';
 import type { TaskAuthBindingSnapshot } from './TaskAuthBinding';
-import { generateTaskResourceId, isRecurringTaskTrigger, sameTaskAuthBinding, taskExecutionDevice, TASK_EXECUTION_DEVICE_METADATA, type TaskListOptions, type TaskRecordData, type TaskStore } from './store';
+import { generateTaskResourceId, hasEndedTaskStatus, isRecurringTaskTrigger, sameTaskAuthBinding, taskExecutionDevice, TASK_EXECUTION_DEVICE_METADATA, type TaskListOptions, type TaskRecordData, type TaskStore } from './store';
 import type { AiConnectionsInvocationKeyIssuer } from '../ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
 
 export interface CreateTaskInput {
@@ -58,6 +58,8 @@ export interface CreateTaskInput {
   parentCausalChain?: CausalChain;
   /** For ONCE tasks, return immediately with the queued Run while execution proceeds in background. */
   background?: boolean;
+  /** Stable key for a creation that may be replayed: the same key always names the same Task and its Run. */
+  idempotencyKey?: string;
   metadata?: Record<string, unknown>;
 }
 
@@ -152,9 +154,11 @@ export class TaskService<TContext = StoreContext> {
 
     const now = nowTimestamp();
     const taskId = generateTaskResourceId({
-      key: generateId('task'),
+      key: input.idempotencyKey ? `task_${input.idempotencyKey}` : generateId('task'),
       createdAt: now,
     });
+    const existing = input.idempotencyKey ? await this.findCommittedTask(taskId, context) : undefined;
+    if (existing) return this.resumeCreatedTask(existing, context, input.background);
     const deviceId = input.executionDeviceId;
     const validRunner = Boolean(parseRunnerReference(runner));
     const placedWorker = triggerKind === TaskTriggerKind.ONCE && agentRole === 'worker' && Boolean(parentTaskId) && validRunner;
@@ -176,6 +180,7 @@ export class TaskService<TContext = StoreContext> {
       workspace: input.workspace,
       runner,
       metadata: input.metadata,
+      threadKey: input.idempotencyKey && `thread_${input.idempotencyKey}`,
       context,
     });
 
@@ -211,22 +216,42 @@ export class TaskService<TContext = StoreContext> {
     };
 
     await this.store.saveTask(task, context);
+    return this.startCreatedTask(task, context, input.background);
+  }
 
-    if (triggerKind === TaskTriggerKind.ONCE) {
-      if (deviceId !== undefined) return this.materializer.materializeManual(task, context);
-      const materialized = await this.materializer.materialize({
-        task,
-        context,
-        background: input.background,
-        trigger: {
-          kind: 'once',
-          scheduledFor: now,
-        },
-      });
-      return { task: materialized.task, run: materialized.run };
+  private async startCreatedTask(task: TaskRecordData, context: TContext, background?: boolean): Promise<CreateTaskResult> {
+    if (task.triggerKind !== TaskTriggerKind.ONCE) return { task };
+    if (taskExecutionDevice(task) !== undefined) return this.materializer.materializeManual(task, context);
+    const materialized = await this.materializer.materialize({
+      task,
+      context,
+      background,
+      trigger: {
+        kind: 'once',
+        scheduledFor: task.createdAt,
+      },
+    });
+    return { task: materialized.task, run: materialized.run };
+  }
+
+  /** Finish an interrupted creation without starting a second Run. A device re-delivery is idempotent by itself. */
+  private async resumeCreatedTask(task: TaskRecordData, context: TContext, background?: boolean): Promise<CreateTaskResult> {
+    if (taskExecutionDevice(task) === undefined) {
+      const [run] = await this.store.listRuns({ task: task.id, limit: 1 }, context);
+      if (run) return { task, run };
+      if (hasEndedTaskStatus(task.status)) return { task };
     }
+    return this.startCreatedTask(task, context, background);
+  }
 
-    return { task };
+  private async findCommittedTask(taskId: string, context: TContext): Promise<TaskRecordData | undefined> {
+    try {
+      return await (this.store.loadCommittedTask ?? this.store.loadTask).call(this.store, taskId, context);
+    } catch (error) {
+      // Only a confirmed absence may create the Task. An unreadable Pod must be retried.
+      if (error instanceof Error && error.message === `Task not found: ${taskId}`) return undefined;
+      throw error;
+    }
   }
 
   public async loadTask(taskId: string, context: TContext): Promise<TaskRecordData> {
@@ -526,12 +551,13 @@ export class TaskService<TContext = StoreContext> {
     workspace: WorkspaceRef;
     runner: string;
     metadata?: Record<string, unknown>;
+    threadKey?: string;
     context: TContext;
   }): Promise<ThreadMetadata> {
     const now = nowTimestamp();
     const taskParentKey = extractResourceLocalId(input.taskId);
     const thread: ThreadMetadata = {
-      id: `task/${taskParentKey}/index.ttl#${generateId('thread')}`,
+      id: `task/${taskParentKey}/index.ttl#${input.threadKey || generateId('thread')}`,
       parent: `task/index.ttl#${taskParentKey}`,
       title: input.title,
       status: { type: 'active' },
