@@ -62,16 +62,39 @@ it('publishes the same sanitized request after lost responses and writes receipt
   expect(await f.bridge.requestPermission(request, signal)).toEqual({ outcome: 'cancelled' });
 });
 
-it('cancels on rejection without selecting a persistent option', async () => {
-  const f = fixture();
-  const pending = f.bridge.requestPermission(request, new AbortController().signal);
+async function reject(f: ReturnType<typeof fixture>, req: AcpPermissionRequest) {
+  const pending = f.bridge.requestPermission(req, new AbortController().signal);
   await vi.waitFor(() => expect(f.listDecided).toHaveBeenCalled());
   f.listDecided.mockResolvedValue([{ ...f.approve(f.published()), decision: { outcome: 'rejected', decidedAt: Date.now() } }]);
-  expect(await pending).toEqual({ outcome: 'cancelled' });
+  return pending;
+}
+
+it('selects the reject option on rejection so the agent sees a refusal, not a cancelled turn', async () => {
+  const f = fixture();
+  const withReject = {
+    ...request,
+    options: [...request.options, { optionId: 'fixture-no-always', kind: 'reject_always', name: 'Reject always' },
+      { optionId: 'fixture-no', kind: 'reject_once', name: 'Reject once' }],
+  } as AcpPermissionRequest;
+  const outcome = await reject(f, withReject);
+  expect(outcome).toEqual({ outcome: 'selected', optionId: 'fixture-no' });
+  await f.bridge.responseWritten!(withReject, outcome!);
+  expect(f.writeDeliveryReceipt).toHaveBeenCalledTimes(1);
+});
+
+it('falls back to reject_always, then cancelled, when no reject_once is offered', async () => {
+  const onlyAlways = {
+    ...request, options: [...request.options, { optionId: 'fixture-no-always', kind: 'reject_always', name: 'Reject always' }],
+  } as AcpPermissionRequest;
+  expect(await reject(fixture(), onlyAlways)).toEqual({ outcome: 'selected', optionId: 'fixture-no-always' });
+  const f = fixture();
+  const outcome = await reject(f, request);
+  expect(outcome).toEqual({ outcome: 'cancelled' });
   await f.bridge.responseWritten!(request, { outcome: 'cancelled' });
   expect(f.writeDeliveryReceipt).toHaveBeenCalledTimes(1);
 });
 
+// The 4 minute approval timeout (approvalMs) keeps its semantics: nobody decided, so `cancelled`.
 it('cancels on expiry or prompt closure and leaves late decisions without a receipt', async () => {
   for (const closePrompt of [false, true]) {
     const f = fixture(closePrompt ? 2_000 : 100);
