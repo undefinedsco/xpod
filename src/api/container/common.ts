@@ -1005,7 +1005,12 @@ export function registerCommonServices(
         // exact device-owned binding; a Local one uses the deployment resolver.
         pod: managedDeviceTaskStore ?? cradle.chatKitStore,
         resolvePod: authority?.resolveAdmission ?? cradle.aiConnectionsPodBaseUrlResolver,
-        ...(authority ? { recoveryPod: authority.resolveKnown, managedPairings: true } : {}),
+        ...(authority ? {
+          recoveryPod: authority.resolveKnown,
+          managedPairings: true,
+          ownsRemoteTaskScope: authority.ownsRemoteScope,
+          localPodOrigin: issuer,
+        } : {}),
         // The installed workspace read tool asks this owner-bound transport for a
         // fetch on every call; it never receives a stored token.
         podAccess: cradle.ownerPodAccess,
@@ -1210,6 +1215,8 @@ export function registerCommonServices(
       config, chatKitStore, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer,
       installedTaskDevices, agentProfileResolver,
     }: ApiContainerCradle) => {
+      const localInlineDeviceId = config.edition === 'local' ? config.nodeId : undefined;
+      const localInlinePodOrigin = config.edition === 'local' ? (config.solidBaseUrl ?? config.publicUrl) : undefined;
       return new TaskService({
         store: chatKitStore,
         executionBackend: runExecutionBackend,
@@ -1222,6 +1229,8 @@ export function registerCommonServices(
         requireAiConnectionsInvocationKeyIssuer: true,
         agentProfileResolver,
         ...(config.edition === 'cloud' && { acceptsScheduledTask: task => taskExecutionDevice(task) === undefined }),
+        ...(localInlineDeviceId ? { localInlineDeviceId } : {}),
+        ...(localInlinePodOrigin ? { localInlinePodOrigin } : {}),
       });
     }).singleton(),
 
@@ -1246,15 +1255,24 @@ export function registerCommonServices(
      * path and neither can act on the other's assignment.
      */
     managedDeviceTaskService: asFunction(({
-      installedTaskDevices, managedDeviceTaskStore, chatKitStore, runExecutionBackend,
+      config, installedTaskDevices, managedDeviceTaskStore, chatKitStore, runExecutionBackend,
+      runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver,
     }: ApiContainerCradle) => {
       if (!installedTaskDevices) return undefined;
       const store = managedDeviceTaskStore ?? chatKitStore;
+      const localInlineDeviceId = config.edition === 'local' ? config.nodeId : undefined;
+      const localInlinePodOrigin = config.edition === 'local' ? (config.solidBaseUrl ?? config.publicUrl) : undefined;
       return new TaskService({
         store, executionBackend: runExecutionBackend,
+        contextRetriever: runContextRetriever,
         bindExecutionDevice: installedTaskDevices.bindTaskExecution,
         verifyTaskExecutionBinding: installedTaskDevices.verifyTaskExecutionBinding,
         resolveScheduledDevice: installedTaskDevices.resolveScheduledDevice.bind(installedTaskDevices),
+        aiConnectionInvocationKeyIssuer,
+        requireAiConnectionsInvocationKeyIssuer: true,
+        agentProfileResolver,
+        ...(localInlineDeviceId ? { localInlineDeviceId } : {}),
+        ...(localInlinePodOrigin ? { localInlinePodOrigin } : {}),
         // Only a paired Cloud Pod needs the assignment index to read its own
         // managed Tasks. A Local Pod keeps the existing deployment scheduler.
         ...(managedDeviceTaskStore && {

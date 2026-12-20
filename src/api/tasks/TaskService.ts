@@ -84,6 +84,9 @@ export interface TaskServiceOptions<TContext = StoreContext> {
   leaseOwner?: string;
   leaseDurationSeconds?: number;
   heartbeatIntervalMs?: number;
+  /** This installation's local device id; bound local `file://` tasks may run inline here. */
+  localInlineDeviceId?: string;
+  localInlinePodOrigin?: string;
   resolveScheduledDevice?: TaskMaterializerOptions<TContext>['resolveScheduledDevice'];
   acceptsScheduledTask?(task: TaskRecordData, context: TContext): boolean;
   listScheduledTasks?(options: TaskListOptions, context: TContext): Promise<TaskRecordData[]>;
@@ -107,6 +110,8 @@ export class TaskService<TContext = StoreContext> {
       leaseOwner: options.leaseOwner,
       leaseDurationSeconds: options.leaseDurationSeconds,
       heartbeatIntervalMs: options.heartbeatIntervalMs,
+      localInlineDeviceId: options.localInlineDeviceId,
+      localInlinePodOrigin: options.localInlinePodOrigin,
       resolveScheduledDevice: options.resolveScheduledDevice,
     });
   }

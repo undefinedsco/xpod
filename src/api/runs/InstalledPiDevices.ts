@@ -1,7 +1,9 @@
 import { getLoggerFor } from 'global-logger-factory';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getSqliteRuntime, type SqliteDatabase } from '../../storage/SqliteRuntime';
 import type { PodAccessFetchProvider, TaskCredentialSource } from '../ai-gateway/pod/OwnerPodAccess';
 import type { PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
@@ -127,6 +129,10 @@ export class InstalledPiDevices {
      * installation still approves only a scope it enrolled itself.
      */
     managedPairings?: boolean;
+    /** Distinguishes remote Cloud-paired Pods from this Local installation's own Pod. */
+    ownsRemoteTaskScope?: (webId: string, podIri: string) => Promise<boolean>;
+    /** Origin of this Local installation's own Pod server (`solidBaseUrl ?? publicUrl`). */
+    localPodOrigin?: string;
     /** The host's owner-bound transport for installed workspace reads. */
     podAccess?: PodAccessFetchProvider;
     grants: Pick<TaskCredentialSource, 'activeFor' | 'forRef'>;
@@ -267,7 +273,12 @@ export class InstalledPiDevices {
     if (task.deviceId !== this.options.deviceId || task.runner !== 'pi:pi') return undefined;
     if (!task.authBinding || task.authBinding.status !== 'active') return undefined;
     const scope = await this.ownerScope(context).catch(() => undefined);
-    if (!scope || task.authBinding.webId !== scope.webId || !isPodRootWorkspace(task.workspace, scope.podIri)) return undefined;
+    if (!scope || task.authBinding.webId !== scope.webId) return undefined;
+    const isRemote = this.isRemoteManagedPod(scope)
+      || (this.options.ownsRemoteTaskScope
+        ? await this.options.ownsRemoteTaskScope(scope.webId, scope.podIri)
+        : false);
+    if (!(isPodRootWorkspace(task.workspace, scope.podIri) || isAllowedLocalFileWorkspace(task.workspace, isRemote))) return undefined;
     const signal = this.controller.signal;
     if (signal.aborted) return undefined;
     const grant = await this.options.grants.forRef({ ownerWebId: scope.webId, credentialRef: task.authBinding.id });
@@ -373,6 +384,7 @@ export class InstalledPiDevices {
     if (task.authBinding?.status !== 'active') return undefined;
     const scope = await this.ownerScope(context).catch(() => undefined);
     if (!scope || task.authBinding.webId !== scope.webId || !this.hasTaskAssignment(task, scope)) return undefined;
+    if (!isPodRootWorkspace(task.workspace, scope.podIri)) return undefined;
     const { deviceId, pod } = this.options;
     const boundTaskId = task.id;
     return {
@@ -574,11 +586,21 @@ export class InstalledPiDevices {
     return this.access({ scope, grant }, 'admission').resolvePodContext(signal);
   }
 
+  private isRemoteManagedPod(scope: RunProjectionScope): boolean {
+    if (!this.options.managedPairings) return false;
+    if (!this.options.localPodOrigin) return true;
+    try {
+      return new URL(scope.podIri).origin !== new URL(this.options.localPodOrigin).origin;
+    } catch {
+      return true;
+    }
+  }
+
   /** The exact durable assignment for this owner/Pod/device, grant, runner and workspace. */
   private hasTaskAssignment(task: TaskRecordData, scope: RunProjectionScope): boolean {
     if (scope.deviceId !== this.options.deviceId || taskExecutionDevice(task) !== scope.deviceId ||
         task.authBinding?.webId !== scope.webId || task.authBinding.status !== 'active' ||
-        !isPodRootWorkspace(task.workspace, scope.podIri)) return false;
+        !(isPodRootWorkspace(task.workspace, scope.podIri) || isAllowedLocalFileWorkspace(task.workspace, this.isRemoteManagedPod(scope)))) return false;
     return Boolean(this.db().prepare(`
       SELECT 1 FROM pi_task_assignments WHERE scope = ? AND task = ? AND runner = ? AND workspace = ? AND grant_id = ?
     `).get(runExecutionScopeKey(scope), resolveTaskResource(scope.podIri, task.id), task.runner,
@@ -919,6 +941,73 @@ function isPodRootWorkspace(workspace: string, podIri: string): boolean {
   try {
     const url = new URL(workspace);
     return url.origin === new URL(podIri).origin && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+/** Paths on case-insensitive filesystems (APFS/NTFS) compare case-folded. */
+function comparablePath(value: string): string {
+  return process.platform === 'darwin' || process.platform === 'win32' ? value.toLowerCase() : value;
+}
+
+/** Filesystem identity (`dev:ino`) that survives case folding, Unicode normalization and aliases. */
+function pathIdentity(target: string): string {
+  const stat = statSync(target, { bigint: true });
+  return `${stat.dev}:${stat.ino}`;
+}
+
+/**
+ * A local `file://` workspace is allowed only when it resolves strictly inside
+ * the user's home or tmp directory and is not a sensitive configuration path.
+ * Managed pairings never accept a local file workspace.
+ *
+ * Sensitive paths are denied both by case-folded string prefix and by each
+ * directory's `dev:ino` identity along the workspace's ancestor chain, because
+ * `realpathSync` on a case-insensitive filesystem can preserve the caller's
+ * casing (`/Users/x/.SSH` stays `.SSH`) and normalization/aliases can present
+ * the same directory under another spelling.
+ */
+export function isAllowedLocalFileWorkspace(workspace: string, managedPairings?: boolean): boolean {
+  if (managedPairings) return false;
+  if (typeof workspace !== 'string' || !workspace.startsWith('file://')) return false;
+  try {
+    const parsed = new URL(workspace);
+    if (parsed.protocol !== 'file:' || parsed.username || parsed.password
+        || (parsed.hostname !== '' && parsed.hostname !== 'localhost')
+        || parsed.search || parsed.hash) return false;
+    const rawPath = fileURLToPath(parsed);
+    if (!statSync(rawPath).isDirectory()) return false;
+    const canonical = realpathSync(rawPath);
+    const canonicalHome = realpathSync(os.homedir());
+    const canonicalTmp = realpathSync(os.tmpdir());
+    const comparableCanonical = comparablePath(canonical);
+    const comparableHome = comparablePath(canonicalHome);
+    const comparableTmp = comparablePath(canonicalTmp);
+    const strictlyInside = (root: string) => comparableCanonical.startsWith(root + path.sep);
+    if (!(strictlyInside(comparableHome) || strictlyInside(comparableTmp))) return false;
+    const deniedTargets: string[] = [];
+    const deniedIdentities = new Set<string>();
+    for (const rel of ['.ssh', '.gnupg', '.aws', '.kube', path.join('.config', 'xpod')]) {
+      const denied = path.join(canonicalHome, rel);
+      deniedTargets.push(comparablePath(denied));
+      if (existsSync(denied)) {
+        deniedTargets.push(comparablePath(realpathSync(denied)));
+        deniedIdentities.add(pathIdentity(denied));
+      }
+    }
+    for (const denied of deniedTargets) {
+      if (comparableCanonical === denied || comparableCanonical.startsWith(denied + path.sep)) return false;
+    }
+    // Walk the ancestor chain: an alias of a denied directory keeps its identity
+    // even when its spelling shares no prefix with the canonical denied path.
+    for (let cur = canonical; ;) {
+      if (deniedIdentities.has(pathIdentity(cur))) return false;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return true;
   } catch {
     return false;
   }
