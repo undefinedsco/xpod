@@ -1,4 +1,4 @@
-import { checkHierarchyWait } from '../MetadataRequestContext';
+import { checkHierarchyWait, metadataRequestContext } from '../MetadataRequestContext';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import Redis from 'ioredis';
@@ -20,6 +20,10 @@ export interface UrlAwareRedisLockerOptions {
 // An advisory drain window gives queued writers a chance to acquire under
 // overlapping reads. It never grants ownership. Existing owners remain durable.
 const MAX_READER_DEFERRAL_MS = 1000;
+// Observed multi-second storage writes outlive the nested-reader allowance.
+// Only an abortable entrant may yield for a longer, still bounded drain window.
+// This deadline affects the advisory hint only, never a held owner lock.
+const ENTRY_DEFERRAL_MS = 6000;
 const ACQUIRE = `
   local mode = ARGV[1]
   if mode == 'write' and redis.call('hget', KEYS[1], 'writer') == ARGV[2] then return 1 end
@@ -121,7 +125,9 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
     // locking there and for callers with an explicit finite retry budget.
     const hint = this.retryCount < 0 && path.startsWith('rw:') && !/[{}]/u.test(key)
       ? `__XPOD_WRITE_WAIT__:{${key}}` : undefined;
-    const admitAt = performance.now() + MAX_READER_DEFERRAL_MS;
+    const entry = metadataRequestContext.getStore()?.hierarchyEntryPath;
+    const entrant = mode === 'read' && entry !== undefined && path === `rw:${entry}`;
+    const admitAt = performance.now() + (entrant ? ENTRY_DEFERRAL_MS : MAX_READER_DEFERRAL_MS);
     for (let attempt = 0; ; attempt += 1) {
       // Never race an in-flight acquire against cancellation. On success the
       // caller enters withLock's finally before checking the request again.

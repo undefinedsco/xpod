@@ -8,6 +8,7 @@ type MetadataCacheEntry =
 export interface MetadataRequestState {
   disconnected?: () => boolean;
   waitingForHierarchy?: boolean;
+  hierarchyEntryPath?: string;
   metadataCache: Map<string, MetadataCacheEntry>;
 }
 
