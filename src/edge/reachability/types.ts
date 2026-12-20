@@ -1,3 +1,5 @@
+import type { ReachabilityIssue } from './PublicRouteState';
+
 export type AccessRouteKind =
   | 'loopback'
   | 'lan'
@@ -31,6 +33,8 @@ export interface RouteSet {
   canonicalUrl: string;
   generatedAt: string;
   routes: AccessRoute[];
+  /** Why routes a client might expect are absent, e.g. the node has no public entry. */
+  issues?: ReachabilityIssue[];
 }
 
 /**
