@@ -438,6 +438,11 @@ type RunStepRecordSource = {
   createdAt?: string | Date | null;
 };
 
+/** Why a terminal device Run did not finalize its placed one-shot Task. */
+type PlacedTaskSkipReason =
+  | 'task-missing' | 'not-one-shot' | 'ambiguous-task' | 'binding-mismatch' | 'status-conflict'
+  | 'no-agent-role' | 'unknown-agent-role' | 'worker-without-parent' | 'run-mismatch' | 'schedule-unreadable';
+
 /**
  * Pod-based ChatKit Store implementation
  *
@@ -2631,23 +2636,36 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     const { taskId, iri } = this.resolveOwnedTaskDocument(input.taskRef, root, context);
     const status = input.status === RunStatus.COMPLETED ? TaskStatus.COMPLETED
       : input.status === RunStatus.CANCELLED ? TaskStatus.CANCELLED : TaskStatus.FAILED;
-    return updateConditionalResource<AgentRole | undefined>({
+    // The conditional update may run more than once; only the last decision is reported.
+    let skipped: PlacedTaskSkipReason | undefined;
+    const skip = (reason: PlacedTaskSkipReason) => {
+      skipped = reason;
+      return { result: undefined };
+    };
+    const role = await updateConditionalResource<AgentRole | undefined>({
       iri, resourceName: 'Task', allowCreate: true, explicitColumnsOnly: true,
       fetch: this.runDocumentFetch(context), columns: Task.columns,
       serialize: values => db.insert(Task).values({ id: taskId, ...values }).toSPARQL().query,
       update: (quads, readInline) => {
+        skipped = undefined;
         const task = this.readTaskExecutionBindingState(quads, iri);
-        if (task.triggerKind !== TaskTriggerKind.ONCE || task.runner !== input.runner ||
-            task.deviceId !== input.scope.deviceId || task.authBinding?.webId !== input.scope.webId ||
+        if (!task.exists) return skip('task-missing');
+        if (task.triggerKind !== TaskTriggerKind.ONCE) return skip('not-one-shot');
+        if (task.ambiguous || task.ambiguousDocument || !task.metadataOwned) return skip('ambiguous-task');
+        if (task.runner !== input.runner || task.deviceId !== input.scope.deviceId ||
+            task.authBinding?.webId !== input.scope.webId ||
             task.createdAt === undefined || task.createdAt !== input.createdAt ||
-            task.workspace !== input.workspace || task.updatedAt === undefined ||
-            task.ambiguous || task.ambiguousDocument || !task.metadataOwned ||
-            (task.status !== status && task.status !== TaskStatus.ACTIVE && task.status !== TaskStatus.BLOCKED)) {
-          return { result: undefined };
+            task.workspace !== input.workspace || task.updatedAt === undefined) {
+          return skip('binding-mismatch');
+        }
+        if (task.status !== status && task.status !== TaskStatus.ACTIVE && task.status !== TaskStatus.BLOCKED) {
+          return skip('status-conflict');
         }
         const agentRole = readInline('metadata', 'agentRole');
         const parentTaskId = task.parentTaskId;
-        if (agentRole !== 'superagent' && (agentRole !== 'worker' || !parentTaskId)) return { result: undefined };
+        if (agentRole === undefined) return skip('no-agent-role');
+        if (agentRole !== 'superagent' && agentRole !== 'worker') return skip('unknown-agent-role');
+        if (agentRole === 'worker' && !parentTaskId) return skip('worker-without-parent');
         const occurrence = placedOnceWorkerInvocation({
           triggerKind: TaskTriggerKind.ONCE, createdAt: task.createdAt,
           metadata: { agentRole, parentTaskId, [TASK_EXECUTION_DEVICE_METADATA]: task.deviceId },
@@ -2655,12 +2673,12 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         const { runId } = scheduledTaskOccurrenceIdentity({
           taskId, schedule: 'manual', invocationId: occurrence.id, scheduledFor: occurrence.at,
         });
-        if (runId !== input.runId) return { result: undefined };
+        if (runId !== input.runId) return skip('run-mismatch');
         // A prior attempt may have finalized the Task and failed before publishing Evidence.
         if (task.status === status) return { result: agentRole };
         const raw = readInline('metadata', 'xpod');
         const schedule = raw ? this.getXpodMetadata({ xpod: JSON.parse(raw) as unknown }) : undefined;
-        if (!schedule) return { result: undefined };
+        if (!schedule) return skip('schedule-unreadable');
         return {
           result: agentRole,
           values: { status, updatedAt: new Date(Math.max(nowTimestamp(), task.updatedAt + 1) * 1000) },
@@ -2668,6 +2686,15 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         };
       },
     });
+    if (role === undefined && skipped) {
+      // Identifiers only: never the Task prompt, metadata values or conversation.
+      const line = `Placed Task finalization skipped: reason=${skipped} taskId=${taskId} runId=${input.runId} ` +
+        `deviceId=${input.scope.deviceId} runStatus=${input.status}`;
+      // A Task that is not a placed one-shot Agent Task is expected here; anything else is an anomaly.
+      if (skipped === 'not-one-shot' || skipped === 'no-agent-role') this.logger.debug(line);
+      else this.logger.warn(line);
+    }
+    return role;
   }
 
   /** One append-only receipt for the original accepted Run, without its private conversation. */
