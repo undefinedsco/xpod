@@ -66,7 +66,7 @@ function publicHostForBindHost(bindHost: string): string {
  * gateway must connect to the very address the service actually bound.
  */
 export { connectHostForBindHost, localServiceUrl } from './service-url';
-import { connectHostForBindHost } from './service-url';
+import { connectHostForBindHost, internalServiceUrl } from './service-url';
 
 function normalizeWindowsAbsolutePath(filePath: string): string {
   return filePath.replace(/^[\\/]+(?=[A-Za-z]:[\\/])/, '');
@@ -234,7 +234,7 @@ export function buildRuntimeEnv(
     CSS_TOKEN_ENDPOINT: externalOidcIssuer
       ? oidcTokenEndpoint(externalOidcIssuer)
       : state.mode === 'local' && state.ports.css !== undefined
-        ? `http://localhost:${state.ports.css}/.oidc/token`
+        ? `${internalServiceUrl(state.ports.css)}/.oidc/token`
         : oidcTokenEndpoint(state.canonicalBaseUrl ?? state.baseUrl),
     CSS_ROOT_FILE_PATH: state.rootFilePath,
     CSS_RDF_INDEX_PATH: state.rdfIndexPath,
@@ -244,7 +244,8 @@ export function buildRuntimeEnv(
     DATABASE_URL: state.identityDbUrl,
     CSS_PORT: state.ports.css !== undefined ? String(state.ports.css) : undefined,
     API_PORT: state.ports.api !== undefined ? String(state.ports.api) : undefined,
-    API_HOST: state.bindHost,
+    // Internal derived value (not user config): where the API sidecar reaches the Gateway.
+    XPOD_INTERNAL_GATEWAY_HOST: state.bindHost,
     API_SOCKET_PATH: state.sockets.api,
     XPOD_MAIN_PORT: state.ports.gateway !== undefined ? String(state.ports.gateway) : undefined,
     XPOD_GATEWAY_INGRESS_PORT: state.ports.ingress !== undefined ? String(state.ports.ingress) : undefined,

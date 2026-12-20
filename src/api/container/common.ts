@@ -428,9 +428,10 @@ export function registerCommonServices(
           : {}),
         route: resolveHostedPodRoute({
           canonicalBaseUrl: config.solidBaseUrl,
-          // API_HOST is the address the runtime bound its services to; XPOD_MAIN_PORT is the
-          // Gateway's. Both are read here, while the runtime still has its environment applied.
-          gatewayHost: process.env.API_HOST,
+          // XPOD_INTERNAL_GATEWAY_HOST / XPOD_MAIN_PORT are runtime-derived (internal, not user
+          // config): the address the Gateway bound. Read here, while the runtime still has its
+          // environment applied.
+          gatewayHost: process.env.XPOD_INTERNAL_GATEWAY_HOST,
           gatewayPort: process.env.XPOD_MAIN_PORT,
         }),
       });

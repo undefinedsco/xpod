@@ -220,6 +220,15 @@ Cloud 模式以及非文件型 SQLite 部署仍需显式配置稳定根密钥，
 }
 ```
 
+### 内部服务监听地址与 Gateway 回连地址
+
+CSS 与 API 只给同机 Gateway 使用，**始终监听 `127.0.0.1`**，不跟随 `--host`（`--host` 只决定 Gateway 对外监听地址）。因此没有 `API_HOST`：旧键已删除且不保留兼容入口。
+
+- CSS：`LoopbackServerInitializer` 等位替换 CSS `ServerInitializer`（`config/xpod.base.json`），socket 模式不变。
+- API：监听地址取自 `INTERNAL_SERVICE_HOST`（`src/runtime/service-url.ts`）。
+- Gateway 到 CSS/API 的目标地址统一用 `internalServiceUrl(port)`。
+- API 回连 Gateway 的地址由运行时推导后经 `XPOD_INTERNAL_GATEWAY_HOST` 传给 API 进程。**内部使用，不供用户配置**，与 `XPOD_MAIN_PORT` 同属运行时推导值。
+
 ### 3.5 推导值（组件内部处理）
 
 这些变量可以从 `baseUrl` 推导，在组件构造函数里处理：
