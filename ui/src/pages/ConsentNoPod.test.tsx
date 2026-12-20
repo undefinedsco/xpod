@@ -245,3 +245,58 @@ describe('ConsentPage no-Pod entry', () => {
     expect(anyPosts(fetchMock)).toEqual([]);
   });
 });
+
+describe('ConsentPage accountWebIds copy', () => {
+  const titleCases: Array<[string, unknown, string]> = [
+    ['present', 'present', '这里还没有你的 Pod'],
+    ['unknown', 'unknown', '这里没有可用的 WebID'],
+    ['none', 'none', '还没有 WebID'],
+  ];
+  it.each(titleCases)('accountWebIds=%s 时显示对应标题', async (_label, accountWebIds, title) => {
+    installLocation(CONSENT_PATH);
+    const fetchMock = noPodFetch({
+      pick: () => json({ entries: [], accountWebIds }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderConsent({ controls: ACCOUNT_CONTROLS, identity: { id: ACCOUNT_ID } });
+
+    expect(await screen.findByRole('heading', { name: title })).toBeTruthy();
+  });
+
+  const unknownCases: Array<[string, Record<string, unknown>]> = [
+    ['字段缺失', { entries: [] }],
+    ['非法值', { entries: [], accountWebIds: 'maybe' }],
+  ];
+  it.each(unknownCases)('%s 时按 unknown 显示标题', async (_label, pickPayload) => {
+    installLocation(CONSENT_PATH);
+    const fetchMock = noPodFetch({
+      pick: () => json(pickPayload),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderConsent({ controls: ACCOUNT_CONTROLS, identity: { id: ACCOUNT_ID } });
+
+    expect(await screen.findByRole('heading', { name: '这里没有可用的 WebID' })).toBeTruthy();
+  });
+
+  it('present 时点「创建并继续」仍进入同一个创建页', async () => {
+    installLocation(CONSENT_PATH);
+    const fetchMock = noPodFetch({
+      pick: () => json({ entries: [], accountWebIds: 'present' }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderConsent({ controls: ACCOUNT_CONTROLS, identity: { id: ACCOUNT_ID } });
+
+    await screen.findByRole('heading', { name: '这里还没有你的 Pod' });
+    fireEvent.click(screen.getByRole('button', { name: '创建并继续' }));
+
+    await waitFor(() => expect(screen.getByTestId('location').textContent).toBe(CREATE_PATH));
+    const record = peekConsentContinuation({ accountId: ACCOUNT_ID });
+    expect(record?.kind).toBe('consent');
+    expect(record?.interaction).toBe(INTERACTION);
+    expect(record?.returnTo).toBe(CONSENT_PATH);
+    expect(anyPosts(fetchMock)).toEqual([]);
+  });
+});

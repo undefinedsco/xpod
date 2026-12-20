@@ -81,9 +81,17 @@ async function assertFirstPodCreationIsNew(
     throw new FirstPodReadinessError('inventory-unavailable');
   }
   const scope = resolveProvisionScope(provisionCode);
-  // Account inventory proves existence, never WebID ownership. Without an
-  // authoritative target, only an explicitly empty inventory permits bootstrap.
-  if (pods.some(([url]) => !scope || storageUrlBelongsToRoot(url, scope.storageRoot))) {
+  // Account inventory proves existence, never WebID ownership. A live scope
+  // keeps its exact target; without a provision code, a valid server-provided
+  // storage root names the current target. If neither exists, only an
+  // explicitly empty inventory permits bootstrap.
+  const targetRoot = scope?.storageRoot ?? (!provisionCode && typeof payload.storageRoot === 'string'
+    ? normalizeStorageUrl(payload.storageRoot)
+    : undefined);
+  const hasExistingTarget = targetRoot
+    ? pods.some(([url]) => storageUrlBelongsToRoot(url, targetRoot))
+    : pods.length > 0;
+  if (hasExistingTarget) {
     throw new FirstPodReadinessError('binding-missing');
   }
 }
@@ -207,6 +215,34 @@ async function fetchAccountWebIds(
       return false;
     }
   });
+}
+
+/** Read the Account Pod inventory's authoritative storage root. */
+export async function fetchAccountStorageRoot(
+  podControlUrl: string,
+  idpIndex: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string> {
+  const controlUrl = await resolveHostedAccountControlUrl(podControlUrl, fetchImpl, idpIndex);
+  if (!controlUrl) {
+    throw new Error('Account storage root control is unavailable');
+  }
+  const response = await fetchImpl(scopeAccountUrl(controlUrl), {
+    headers: accountTokenHeaders(getAccountSessionToken(), { Accept: 'application/json' }),
+    credentials: 'include',
+  });
+  if (!response.ok) {
+    throw new Error('Account storage root read failed');
+  }
+  const body = await response.json().catch(() => undefined) as { storageRoot?: unknown } | undefined;
+  if (!isRecord(body) || typeof body.storageRoot !== 'string') {
+    throw new Error('Account storage root response is malformed');
+  }
+  const storageRoot = normalizeStorageUrl(body.storageRoot);
+  if (!storageRoot) {
+    throw new Error('Account storage root is invalid');
+  }
+  return storageRoot;
 }
 
 export interface ConsentFirstPodOptions {
