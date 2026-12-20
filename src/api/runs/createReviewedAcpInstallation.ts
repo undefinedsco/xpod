@@ -49,7 +49,6 @@ interface ReviewedExecutor {
   descriptor: AgentExecutableDescriptor;
   readOnlyPaths: readonly string[];
   nativeEnvironment?: ReviewedAcpExecutor['nativeEnvironment'];
-  prepareRun?: ReviewedAcpExecutor['prepareRun'];
 }
 type LaunchInput = Parameters<NonNullable<AcpAgentRuntimeOptions['supervised']>['resolveLaunch']>[0];
 
@@ -159,7 +158,7 @@ export async function loginReviewedAcpExecutor(input: {
     await input.revalidate();
     const storageRoot = await privateDirectory(nativeAcpRuntimeRoot(input.reviewRoot));
     const homes = await privateDirectory(path.join(storageRoot, 'homes'));
-    const nativeHome = await privateDirectory(nativeHomePath(homes, scope, nativeWorkspaceId(workspace, workdir), [executor.id]));
+    const nativeHome = await privateDirectory(nativeHomePath(homes, scope, nativeWorkspaceId(workspace, workdir), executor.id));
     const readOnlyPaths = await approvedResources(executor.readOnlyPaths, storageRoot);
     if (!readOnlyPaths) throw new Error('The reviewed executor resources could not be opened');
     // Keep project hooks and settings outside the login sandbox. The home still
@@ -391,7 +390,7 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
     // A history read needs the same signed-off executable and a successful
     // probe; an unavailable executor never starts a client for display either.
     if (readOnlyPaths && capability.status === 'available') {
-      reviewed.set(id, { descriptor, readOnlyPaths, nativeEnvironment: executor.nativeEnvironment, prepareRun: executor.prepareRun });
+      reviewed.set(id, { descriptor, readOnlyPaths, nativeEnvironment: executor.nativeEnvironment });
     }
     registrations.push({
       id,
@@ -415,8 +414,9 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
           const { workdir, routine } = approvedWorkspace;
 
           const workspaceId = nativeWorkspaceId(input.workspace, workdir);
-          const nativeHome = await privateDirectory(nativeHomePath(homes, scope, workspaceId,
-            nativeHomeOwner(id, executor, input.threadId, Boolean(binding.superAgentControl))));
+          // Files a worker leaves in its home must not be loaded by a SuperAgent that holds control.
+          const homeRole = executor.prepareRun && binding.superAgentControl ? `${id}-superagent` : id;
+          const nativeHome = await privateDirectory(nativeHomePath(homes, scope, workspaceId, homeRole));
           if (closed || input.signal.aborted) return undefined;
           const store = sessionStore(scope, workspaceId, id, input.threadId);
           const previous = store.read(attemptId);
@@ -495,8 +495,7 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
 
       // Same descriptor, workspace directory and native home as the signed-off
       // launch policy captured at installation time.
-      const directory = nativeHomePath(homes, input.scope, workspaceId,
-        nativeHomeOwner(input.executor, signedOff, input.threadId, false));
+      const directory = nativeHomePath(homes, input.scope, workspaceId, input.executor);
       const nativeHome = await existingPrivateDirectory(directory).catch(() => undefined);
       if (!nativeHome) return historyUnavailable('the native session storage is unavailable');
       if (closed || input.signal.aborted) return historyUnavailable('the installation is closing');
@@ -593,25 +592,8 @@ function nativeWorkspaceId(workspace: string, workdir: string): string {
   return createHash('sha256').update(JSON.stringify([workspace, workdir])).digest('hex');
 }
 
-/**
- * Who owns the native home a Run launches in.
- *
- * - A login lives in its executor's workspace home, so every Run of that
- *   executor in the workspace shares it.
- * - An executor that provisions each Run in its home (`prepareRun`) writes
- *   Run-owned files there. Its home belongs to one conversation, whose Runs the
- *   device executes one at a time; Runs of other conversations run side by side
- *   in their own homes. A SuperAgent's home is also kept apart from a worker's,
- *   so files a worker leaves behind are never loaded by a Run that holds control.
- */
-function nativeHomeOwner(id: AcpRunnerType, executor: Pick<ReviewedAcpExecutor, 'prepareRun'>, threadId: string,
-  superAgent: boolean): readonly string[] {
-  if (!executor.prepareRun) return [id];
-  return [superAgent ? `${id}-superagent` : id, createHash('sha256').update(threadId).digest('hex')];
-}
-
-function nativeHomePath(homes: string, scope: RunProjectionScope, workspaceId: string, owner: readonly string[]): string {
-  const identity = JSON.stringify([runExecutionScopeKey(scope), workspaceId, ...owner]);
+function nativeHomePath(homes: string, scope: RunProjectionScope, workspaceId: string, owner: string): string {
+  const identity = JSON.stringify([runExecutionScopeKey(scope), workspaceId, owner]);
   return path.join(homes, createHash('sha256').update(identity).digest('hex'));
 }
 

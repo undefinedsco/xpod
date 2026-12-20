@@ -27,8 +27,7 @@ export async function prepareDshRun(home: string, access: RunModelAccess): Promi
     if (error.code !== 'EEXIST') throw error;
   });
   // An earlier Run could write here. Never follow a link it left behind to a
-  // directory outside this home. The home belongs to one conversation, whose Runs
-  // the device executes one at a time, so it cannot change now.
+  // directory outside this home. Runs of one home are serial, so it cannot change now.
   const stat = await lstat(directory);
   if (!stat.isDirectory() || (stat.mode & 0o077) !== 0) throw new Error('The private DSH directory was replaced');
   await replacePrivateFile(path.join(directory, '.credentials.yaml'), {

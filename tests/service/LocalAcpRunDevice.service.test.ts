@@ -147,10 +147,8 @@ it('keeps the typed sign-in cause on the exact failed attempt across restart and
   db.close();
   let device = await LocalAcpRunDevice.open(f.options);
   try {
-    // The two Runs belong to different conversations, so their turns may interleave.
-    await vi.waitFor(() => expect(f.published.map(({ runId, status }) => [runId, status]).sort()).toEqual([
-      [request.runId, 'failed'], [request.runId, 'running'], [ordinaryRun, 'failed'], [ordinaryRun, 'running'],
-    ].sort()), { timeout: 6_000 });
+    await vi.waitFor(() => expect(f.published.map(projection => projection.status))
+      .toEqual(['running', 'failed', 'running', 'failed']), { timeout: 6_000 });
     // The cause is the typed terminal fact of exactly this attempt.
     expect(device.failureReasonFor(request.runId, scope)).toBe('sign-in-required');
     expect(device.failureReasonFor(ordinaryRun, scope)).toBeUndefined();
@@ -458,73 +456,75 @@ describe('several accepted Runs on one device', () => {
     });
     return release;
   };
-  const otherThread = (name: string, extra: Partial<typeof request.projection> = {}) => ({
+  /** Another Task with its own conversation, in `workspace` (the shared one unless given). */
+  const task = (name: string, workspace = request.projection.workspace) => ({
     ...request, requestId: `request-${name}`, runId: `task/${name}/2026/11/25/runs.ttl#run`,
-    projection: { ...request.projection, thread: `${scope.podIri}.data/task/${name}/index.ttl#thread`, ...extra },
+    projection: { ...request.projection, workspace, thread: `${scope.podIri}.data/task/${name}/index.ttl#thread` },
   });
+  const inOwnWorkspace = (name: string) => task(name, `${scope.podIri}${name}/`);
+  const settled = (f: ReturnType<typeof fixture>, runId: string, status: string) => vi.waitFor(
+    () => expect(f.published).toContainEqual(expect.objectContaining({ runId, status })), { timeout: 6_000 });
 
-  it('runs the Runs of different Tasks at the same time', async () => {
+  it('runs the Tasks of different workspaces at the same time', async () => {
     const f = fixture();
     f.options.resolveContext.mockResolvedValue(f.context);
     const release = blockingStart(f);
     const device = await LocalAcpRunDevice.open(f.options);
     try {
-      const second = otherThread('second');
+      const second = inOwnWorkspace('second');
       device.accept(request, scope);
       device.accept(second, scope);
       // Neither turn has ended, yet both are executing.
       await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2), { timeout: 6_000 });
       expect(f.start.mock.calls.map(([input]) => input.runId)).toEqual([request.runId, second.runId]);
       release.get(second.runId)!();
-      await vi.waitFor(() => expect(f.published).toContainEqual(expect.objectContaining({ runId: second.runId, status: 'completed' })),
-        { timeout: 6_000 });
+      await settled(f, second.runId, 'completed');
       expect(f.published).not.toContainEqual(expect.objectContaining({ runId: request.runId, status: 'completed' }));
       release.get(request.runId)!();
-      await vi.waitFor(() => expect(f.published).toContainEqual(expect.objectContaining({ runId: request.runId, status: 'completed' })),
-        { timeout: 6_000 });
+      await settled(f, request.runId, 'completed');
     } finally {
       await device.close();
       f.clean();
     }
   }, 15_000);
 
-  it('keeps the Runs of one conversation in order, one at a time', async () => {
+  it('runs the Tasks of one workspace one at a time, in acceptance order', async () => {
     const f = fixture();
     f.options.resolveContext.mockResolvedValue(f.context);
     const release = blockingStart(f);
     const device = await LocalAcpRunDevice.open(f.options);
     try {
-      const sameThread = { ...request, requestId: 'same-thread', runId: 'task/example/2026/11/25/runs.ttl#run_same' };
-      const other = otherThread('other');
+      // A different Task and executor, but the same directory.
+      const sameWorkspace = { ...task('same'), projection: { ...task('same').projection, runner: 'acp:agy' } };
+      const elsewhere = inOwnWorkspace('elsewhere');
       device.accept(request, scope);
-      device.accept(sameThread, scope);
-      device.accept(other, scope);
+      device.accept(sameWorkspace, scope);
+      device.accept(elsewhere, scope);
       await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2), { timeout: 6_000 });
-      // The later Run of the busy conversation waits; the other conversation overtakes it.
-      expect(f.start.mock.calls.map(([input]) => input.runId)).toEqual([request.runId, other.runId]);
-      release.get(other.runId)!();
-      await vi.waitFor(() => expect(f.published).toContainEqual(expect.objectContaining({ runId: other.runId, status: 'completed' })),
-        { timeout: 6_000 });
+      // The busy workspace's later Task waits; another workspace overtakes it.
+      expect(f.start.mock.calls.map(([input]) => input.runId)).toEqual([request.runId, elsewhere.runId]);
+      release.get(elsewhere.runId)!();
+      await settled(f, elsewhere.runId, 'completed');
+      await delay(300);
       expect(f.start).toHaveBeenCalledTimes(2);
       release.get(request.runId)!();
       await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(3), { timeout: 6_000 });
-      expect(f.start.mock.calls[2][0].runId).toBe(sameThread.runId);
-      release.get(sameThread.runId)!();
-      await vi.waitFor(() => expect(f.published).toContainEqual(expect.objectContaining({ runId: sameThread.runId, status: 'completed' })),
-        { timeout: 6_000 });
+      expect(f.start.mock.calls[2][0].runId).toBe(sameWorkspace.runId);
+      release.get(sameWorkspace.runId)!();
+      await settled(f, sameWorkspace.runId, 'completed');
     } finally {
       await device.close();
       f.clean();
     }
   }, 20_000);
 
-  it(`launches at most ${MAX_CONCURRENT_ACP_RUNS} turns at once and starts the next when one ends`, async () => {
+  it(`launches at most ${MAX_CONCURRENT_ACP_RUNS} workspaces at once and starts the next when one ends`, async () => {
     const f = fixture();
     f.options.resolveContext.mockResolvedValue(f.context);
     const release = blockingStart(f);
     const device = await LocalAcpRunDevice.open(f.options);
     try {
-      const runs = Array.from({ length: MAX_CONCURRENT_ACP_RUNS + 1 }, (_, index) => otherThread(`run${index}`));
+      const runs = Array.from({ length: MAX_CONCURRENT_ACP_RUNS + 1 }, (_, index) => inOwnWorkspace(`run${index}`));
       for (const run of runs) device.accept(run, scope);
       await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(MAX_CONCURRENT_ACP_RUNS), { timeout: 6_000 });
       await delay(300);
@@ -538,27 +538,26 @@ describe('several accepted Runs on one device', () => {
     }
   }, 15_000);
 
-  it('stops only the Run whose authority was revoked, and a restart fails every lost turn', async () => {
+  it('stops only the Run whose workspace was revoked, and a restart fails every lost turn', async () => {
     const f = fixture();
     f.options.resolveContext.mockResolvedValue(f.context);
     blockingStart(f);
     const verifyExecution = vi.fn(async (_workspace: string, _executor: string) => true);
     const first = await LocalAcpRunDevice.open({ ...f.options, verifyExecution });
-    const revoked = otherThread('revoked', { workspace: `${scope.podIri}revoked/` });
-    const kept = otherThread('kept');
+    const revoked = inOwnWorkspace('revoked');
+    const kept = inOwnWorkspace('kept');
     first.accept(revoked, scope);
     first.accept(kept, scope);
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2), { timeout: 6_000 });
     verifyExecution.mockImplementation(async workspace => workspace !== revoked.projection.workspace);
-    await vi.waitFor(() => expect(f.published).toContainEqual(expect.objectContaining({ runId: revoked.runId, status: 'cancelled' })),
-      { timeout: 6_000 });
+    await settled(f, revoked.runId, 'cancelled');
     const keptSignal = f.start.mock.calls.find(([input]) => input.runId === kept.runId)![0].signal;
     expect(keptSignal?.aborted).toBe(false);
 
     // Closing releases the storage lock, as a crash would; the next owner never resumes a lost turn.
     const db = createSqliteRuntime().openDatabase(join(f.options.storageDir, 'device.sqlite'));
     const dispatch = new LocalRunDispatchStore(db, scope);
-    const lost = otherThread('lost');
+    const lost = inOwnWorkspace('lost');
     dispatch.accept(lost, scope);
     dispatch.beginAcp(dispatch.receipt(lost.requestId)!, () => {});
     db.close();
