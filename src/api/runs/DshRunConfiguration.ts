@@ -15,9 +15,9 @@ const PROVIDER = 'xpod';
  * - The single configured provider is this Run's relay, so nothing falls back
  *   to a user key or another vendor.
  * - The `read-only` preset makes DSH ask the ACP client before every write and
- *   command. Xpod answers routine workspace operations itself
- *   (`RoutineWorkspaceApprovals`) and asks the owner for the rest; its OS
- *   sandbox stays the outer boundary for what is approved.
+ *   command. Xpod answers only the routine workspace operations the device
+ *   owner declared (`RoutineWorkspaceApprovals`) and asks the owner for the
+ *   rest; its OS sandbox stays the outer boundary for what is approved.
  * - Both files are replaced for every Run, so nothing an earlier Run stored in
  *   them is used again.
  */
