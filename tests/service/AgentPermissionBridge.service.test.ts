@@ -82,11 +82,11 @@ it('selects the reject option on rejection so the agent sees a refusal, not a ca
   expect(f.writeDeliveryReceipt).toHaveBeenCalledTimes(1);
 });
 
-it('falls back to reject_always, then cancelled, when no reject_once is offered', async () => {
+it('never persists a refusal through reject_always; without reject_once it cancels', async () => {
   const onlyAlways = {
     ...request, options: [...request.options, { optionId: 'fixture-no-always', kind: 'reject_always', name: 'Reject always' }],
   } as AcpPermissionRequest;
-  expect(await reject(fixture(), onlyAlways)).toEqual({ outcome: 'selected', optionId: 'fixture-no-always' });
+  expect(await reject(fixture(), onlyAlways)).toEqual({ outcome: 'cancelled' });
   const f = fixture();
   const outcome = await reject(f, request);
   expect(outcome).toEqual({ outcome: 'cancelled' });

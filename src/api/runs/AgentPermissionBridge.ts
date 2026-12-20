@@ -110,10 +110,12 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
   };
 }
 
-/** reject_once keeps the refusal scoped to this request; reject_always is only the fallback. */
+/**
+ * reject_once keeps the refusal scoped to this request. reject_always is never
+ * chosen: it could persist a native permission preference the owner did not set.
+ */
 function rejectionOutcome(request: AcpPermissionRequest): AcpPermissionOutcome {
-  const reject = request.options.find(option => option.kind === 'reject_once') ??
-    request.options.find(option => option.kind === 'reject_always');
+  const reject = request.options.find(option => option.kind === 'reject_once');
   return reject ? { outcome: 'selected', optionId: reject.optionId } : CANCELLED;
 }
 
