@@ -1,5 +1,6 @@
 export * from './auth-context.js';
 export * from './credentials-store.js';
+export * from './account-session-store.js';
 export * from './css-account.js';
 export * from './oidc-auth.js';
 export * from './oidc-session-storage.js';
