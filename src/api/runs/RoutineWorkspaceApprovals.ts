@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getLoggerFor } from 'global-logger-factory';
-import type { AcpPermissionBridge, AcpPermissionRequest } from '../chatkit/runtime/AcpAgentRuntime';
+import type { AcpPermissionBridge, AcpPermissionOutcome, AcpPermissionRequest } from '../chatkit/runtime/AcpAgentRuntime';
 
 /**
  * Routine work inside one Run's own workspace that the device owner chose not
@@ -122,48 +122,138 @@ export const ROUTINE_WORKSPACE_OPERATIONS = {
   controlCommands: [ [ 'superagent' ], [ 'task', 'dispatch' ], [ 'report', 'submit' ] ],
   /** Options that would point the `xpod` command somewhere other than this Run's own scope. */
   controlRedirectOptions: [ '--url', '--pod-url', '--workspace' ],
+  /**
+   * Hard limits named for the owner when a request is not routine. They only
+   * label why it needs a decision; they never make anything routine.
+   */
+  limits: {
+    /** ACP tool kinds that reach the network. */
+    networkKinds: [ 'fetch' ],
+    networkCommands: [ 'curl', 'wget', 'ssh', 'scp', 'sftp', 'rsync', 'nc', 'ncat', 'telnet', 'ftp' ],
+    /** Per package manager, the subcommands that install (an empty string matches the bare command). */
+    installCommands: {
+      npm: [ 'install', 'i', 'ci', 'add', 'update', 'exec' ], npx: [ '*' ],
+      yarn: [ '', 'install', 'add', 'upgrade', 'dlx' ],
+      pnpm: [ 'install', 'i', 'add', 'update', 'dlx' ], pnpx: [ '*' ],
+      bun: [ 'install', 'i', 'add', 'update', 'x' ], bunx: [ '*' ],
+      pip: [ 'install' ], pip3: [ 'install' ], uv: [ 'add', 'sync', 'pip' ],
+      brew: [ 'install', 'upgrade' ], 'apt-get': [ 'install' ], apt: [ 'install' ],
+      cargo: [ 'install', 'add' ], gem: [ 'install' ], go: [ 'get', 'install' ],
+    },
+    /** Git subcommands that reach a remote. */
+    gitNetworkSubcommands: [ 'push', 'pull', 'fetch', 'clone', 'ls-remote', 'submodule' ],
+    /** Git subcommands that reach a remote without changing the repository. */
+    gitReadOnlyNetworkSubcommands: [ 'ls-remote' ],
+  },
 } as const;
 
 const P = ROUTINE_WORKSPACE_OPERATIONS;
 const NOT_ROUTINE: RoutineDecision = { routine: false };
 
+/**
+ * Why a tool call cannot be routine: a program-owned hard limit, or a part this
+ * program does not recognize (`unrecognized`, which covers unknown tools and
+ * commands and any shell feature beyond plain pipes and `&&`).
+ */
+export type ToolCallLimit =
+  | 'network' | 'install' | 'git-write' | 'outside-workspace' | 'protected-path' | 'link-escape' | 'unrecognized';
+
+export interface ToolCallScopeAnalysis {
+  /** The routine judgement the automatic answer uses. */
+  readonly decision: RoutineDecision;
+  /** Every limit found, in a fixed order; empty exactly when the decision is routine. */
+  readonly limits: readonly ToolCallLimit[];
+}
+
+const LIMIT_ORDER: readonly ToolCallLimit[] = [
+  'outside-workspace', 'link-escape', 'protected-path', 'network', 'install', 'git-write', 'unrecognized',
+];
+
+/**
+ * Analyse what one ACP tool call (merged with what the session announced about
+ * it) does and where. The same judgement answers routine work directly and
+ * describes a request to its owner; the limits only explain a refusal.
+ */
+export function analyzeToolCallScope(toolCall: unknown, roots: RoutineWorkspaceRoots): ToolCallScopeAnalysis {
+  const limits = new Set<ToolCallLimit>();
+  let decision: RoutineDecision = NOT_ROUTINE;
+  try {
+    decision = judgeToolCall(toolCall, roots, limits);
+  } catch {
+    decision = NOT_ROUTINE;
+  }
+  if (decision.routine) return { decision, limits: [] };
+  if (limits.size === 0) limits.add('unrecognized');
+  return { decision, limits: LIMIT_ORDER.filter(limit => limits.has(limit)) };
+}
+
 /** Classify one ACP tool call (merged with what the session announced about it). */
 export function classifyRoutineToolCall(toolCall: unknown, roots: RoutineWorkspaceRoots): RoutineDecision {
+  return analyzeToolCallScope(toolCall, roots).decision;
+}
+
+/** Where one named location lies relative to the Run's workspace, after resolving links. */
+export function locateInWorkspace(roots: RoutineWorkspaceRoots, value: string, cwd = roots.workspace):
+  { absolute: string; relative?: string; outside: boolean } {
+  const absolute = path.resolve(cwd, value);
+  const inside = escapeLimit([ roots.workspace ], absolute) === undefined;
+  return inside ? { absolute, relative: path.relative(roots.workspace, absolute) || '.', outside: false } : { absolute, outside: true };
+}
+
+function judgeToolCall(toolCall: unknown, roots: RoutineWorkspaceRoots, limits: Set<ToolCallLimit>): RoutineDecision {
   if (!isRecord(toolCall)) return NOT_ROUTINE;
   const tool = toolOperation(toolCall);
-  if (!tool) return NOT_ROUTINE;
+  if (!tool) {
+    const kind = toolCall.kind;
+    if (typeof kind === 'string' && (P.limits.networkKinds as readonly string[]).includes(kind)) limits.add('network');
+    return NOT_ROUTINE;
+  }
   const { operation } = tool;
   const input = isRecord(toolCall.rawInput) ? toolCall.rawInput : {};
   const locations = Array.isArray(toolCall.locations)
     ? toolCall.locations.map(item => (isRecord(item) ? item.path : undefined))
     : [];
-  try {
-    if (operation === 'command') {
-      const command = firstString(input, P.commandFields);
-      const cwdValue = firstString(input, P.cwdFields);
-      if (command === undefined || hasNonString(input, P.cwdFields)) return NOT_ROUTINE;
-      const cwd = path.resolve(roots.workspace, cwdValue ?? '.');
-      if (!resolvesInside([ roots.workspace ], cwd)) return NOT_ROUTINE;
-      const judged = routineCommand(command, cwd, roots);
-      return judged ? { routine: true, operation, ...judged } : NOT_ROUTINE;
-    }
-    // A file tool never carries a command; one that does is not what its kind says.
-    if (P.commandFields.some(key => input[key] !== undefined)) return NOT_ROUTINE;
-    const globs = (P.globTools as readonly string[]).includes(tool.title) && input.pattern !== undefined ? [ input.pattern ] : [];
-    const paths = [ ...pathValues(input), ...globs, ...locations ];
-    if (paths.some(value => typeof value !== 'string' || value.length === 0)) return NOT_ROUTINE;
-    // Only a named file tool defaults to the workspace; an unnamed kind must say where it reads.
-    if (paths.length === 0 && (operation === 'write' || !tool.named)) return NOT_ROUTINE;
-    if (operation === 'write') {
-      if (!(paths as string[]).every(value => writableInWorkspace(roots.workspace, value))) return NOT_ROUTINE;
-      return { routine: true, operation, rule: 'workspace-write', grants: [ { kind: 'workspaceWrite' } ] };
-    }
-    const readable = readableRoots(roots);
-    if (!(paths as string[]).every(value => resolvesInside(readable, path.resolve(roots.workspace, value)))) return NOT_ROUTINE;
-    return { routine: true, operation, rule: 'workspace-read', grants: [ { kind: 'workspaceRead' } ] };
-  } catch {
-    return NOT_ROUTINE;
+  if (operation === 'command') {
+    const command = firstString(input, P.commandFields);
+    const cwdValue = firstString(input, P.cwdFields);
+    if (command === undefined || hasNonString(input, P.cwdFields)) return NOT_ROUTINE;
+    const cwd = path.resolve(roots.workspace, cwdValue ?? '.');
+    const cwdLimit = escapeLimit([ roots.workspace ], cwd);
+    if (cwdLimit) return deny(limits, cwdLimit);
+    const judged = routineCommand(command, cwd, roots, limits);
+    return judged ? { routine: true, operation, ...judged } : NOT_ROUTINE;
   }
+  // A file tool never carries a command; one that does is not what its kind says.
+  if (P.commandFields.some(key => input[key] !== undefined)) return NOT_ROUTINE;
+  const globs = (P.globTools as readonly string[]).includes(tool.title) && input.pattern !== undefined ? [ input.pattern ] : [];
+  const paths = [ ...pathValues(input), ...globs, ...locations ];
+  if (paths.some(value => typeof value !== 'string' || value.length === 0)) return NOT_ROUTINE;
+  // Only a named file tool defaults to the workspace; an unnamed kind must say where it reads.
+  if (paths.length === 0 && (operation === 'write' || !tool.named)) return NOT_ROUTINE;
+  if (operation === 'write') {
+    const refused = (paths as string[]).map(value => writeLimit(roots.workspace, value)).filter(isLimit);
+    if (refused.length > 0) return deny(limits, ...refused);
+    return { routine: true, operation, rule: 'workspace-write', grants: [ { kind: 'workspaceWrite' } ] };
+  }
+  const readable = readableRoots(roots);
+  const refused = (paths as string[]).map(value => escapeLimit(readable, path.resolve(roots.workspace, value))).filter(isLimit);
+  if (refused.length > 0) return deny(limits, ...refused);
+  return { routine: true, operation, rule: 'workspace-read', grants: [ { kind: 'workspaceRead' } ] };
+}
+
+function deny(limits: Set<ToolCallLimit>, ...found: ToolCallLimit[]): typeof NOT_ROUTINE {
+  refuse(limits, ...found);
+  return NOT_ROUTINE;
+}
+
+/** Record why a part is refused; always `undefined`, the refusal of a part. */
+function refuse(limits: Set<ToolCallLimit>, ...found: ToolCallLimit[]): undefined {
+  for (const limit of found) limits.add(limit);
+  return undefined;
+}
+
+function isLimit(value: ToolCallLimit | undefined): value is ToolCallLimit {
+  return value !== undefined;
 }
 
 /** Whether the owner's declaration covers everything one routine operation needs. */
@@ -231,6 +321,26 @@ export function withRoutineWorkspaceApprovals(bridge: AcpPermissionBridge, roots
   };
 }
 
+/**
+ * Give the owner approval bridge the Run's real workspace paths, which only
+ * the device's launch policy knows, so a request's detail can show where it
+ * acts. The receipt hook receives the same request object it answered.
+ */
+export function withWorkspaceRoots(bridge: AcpPermissionBridge, roots: RoutineWorkspaceRoots): AcpPermissionBridge {
+  const forwarded = new WeakMap<AcpPermissionRequest, AcpPermissionRequest>();
+  return {
+    async requestPermission(request: AcpPermissionRequest, signal: AbortSignal) {
+      const bound: AcpPermissionRequest = { ...request, workspaceRoots: roots };
+      forwarded.set(request, bound);
+      return bridge.requestPermission(bound, signal);
+    },
+    ...(bridge.responseWritten && {
+      responseWritten: (request: AcpPermissionRequest, outcome: AcpPermissionOutcome) =>
+        bridge.responseWritten!(forwarded.get(request) ?? request, outcome),
+    }),
+  };
+}
+
 const logger = getLoggerFor('RoutineWorkspaceApprovals');
 function logRoutineApproval(entry: { rule: string; operation: RoutineOperation; toolCallId?: string }): void {
   logger.info(`Allowed routine workspace ${entry.operation} without owner approval (rule=${entry.rule}` +
@@ -271,28 +381,37 @@ function within(root: string, candidate: string): boolean {
 
 /** Lexically inside one root, and still inside one after resolving every existing link on the way. */
 function resolvesInside(roots: readonly string[], candidate: string): boolean {
-  if (!roots.some(root => within(root, candidate))) return false;
+  return escapeLimit(roots, candidate) === undefined;
+}
+
+/** Why `candidate` is not inside one of the roots, or nothing when it is. */
+function escapeLimit(roots: readonly string[], candidate: string): ToolCallLimit | undefined {
+  if (!roots.some(root => within(root, candidate))) return 'outside-workspace';
   for (let at = candidate; ; at = path.dirname(at)) {
     try {
       const real = fs.realpathSync(at);
-      return roots.some(root => within(root, real));
+      return roots.some(root => within(root, real)) ? undefined : 'link-escape';
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || path.dirname(at) === at) return false;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || path.dirname(at) === at) return 'unrecognized';
     }
   }
 }
 
-function writableInWorkspace(workspace: string, value: string): boolean {
+/** Why a routine write may not go to `value`, or nothing when it may. */
+function writeLimit(workspace: string, value: string): ToolCallLimit | undefined {
   const target = path.resolve(workspace, value);
   const relative = path.relative(workspace, target);
-  if (!relative || !within(workspace, target)) return false;
-  if (relative.split(path.sep).some(part => (P.protectedSegments as readonly string[]).includes(part))) return false;
+  if (!relative) return 'unrecognized';
+  if (!within(workspace, target)) return 'outside-workspace';
+  if (relative.split(path.sep).some(part => (P.protectedSegments as readonly string[]).includes(part))) return 'protected-path';
   const stat = fs.lstatSync(target, { throwIfNoEntry: false });
   // A link, or a second name of a file elsewhere, would carry the write outside.
-  if (stat && (stat.isSymbolicLink() || !(stat.isFile() || stat.isDirectory()) || (stat.isFile() && stat.nlink > 1))) return false;
-  if (!resolvesInside([ workspace ], target)) return false;
+  if (stat && (stat.isSymbolicLink() || !(stat.isFile() || stat.isDirectory()) || (stat.isFile() && stat.nlink > 1))) return 'link-escape';
+  const escaped = escapeLimit([ workspace ], target);
+  if (escaped) return escaped;
   const real = realExisting(target);
-  return !path.relative(workspace, real).split(path.sep).some(part => (P.protectedSegments as readonly string[]).includes(part));
+  return path.relative(workspace, real).split(path.sep).some(part => (P.protectedSegments as readonly string[]).includes(part))
+    ? 'protected-path' : undefined;
 }
 
 function realExisting(target: string): string {
@@ -311,35 +430,91 @@ function realExisting(target: string): string {
 // ---------------------------------------------------------------------------
 // Commands
 
-/** Return the rule name if every simple command in `text` is routine. */
-function routineCommand(text: string, initialCwd: string, roots: RoutineWorkspaceRoots):
+/**
+ * Return the rule name if every simple command in `text` is routine. A refused
+ * command does not stop the scan, so the owner sees every limit the line hits;
+ * a refused `cd` does, since later directories would be guesses.
+ */
+function routineCommand(text: string, initialCwd: string, roots: RoutineWorkspaceRoots, limits: Set<ToolCallLimit>):
   { rule: string; grants: RoutineGrant[] } | undefined {
   const segments = parseCommandSegments(text.trim());
-  if (!segments) return undefined;
+  if (!segments) {
+    // Still name the hard limits of words a shell feature hides, e.g. `curl $URL`.
+    for (const words of looseCommandWords(text)) hardCommandLimits(words, limits);
+    return refuse(limits, 'unrecognized');
+  }
   const commands = segments.map(segment => normalizeCommand(segment.words));
   // The computed directory must be the one the shell really uses: every later
   // command runs only after a `cd` succeeded (`&&` only), and no `cd` runs in a
   // pipeline subshell. `cd -`, options and a missing directory are refused.
   if (commands.some(([ name ]) => name === 'cd') &&
       segments.some(segment => segment.separator !== undefined && segment.separator !== '&&' && segment.separator !== '|')) {
-    return undefined;
+    for (const words of commands) hardCommandLimits(words, limits);
+    return refuse(limits, 'unrecognized');
   }
   const rules = new Set<string>();
   const grants: RoutineGrant[] = [];
+  let refused = false;
   let cwd = initialCwd;
   for (const [ index, [ name, ...args ] ] of commands.entries()) {
-    const rule = routineSimpleCommand(name, args, cwd, roots);
-    if (!rule) return undefined;
+    const rule = routineSimpleCommand(name, args, cwd, roots, limits);
+    if (!rule) {
+      refused = true;
+      if (name === 'cd') break;
+      continue;
+    }
     rules.add(rule);
     grants.push(commandGrant(name, rule, cwd, roots.workspace));
     if (name === 'cd') {
       const piped = segments[index].separator === '|' || segments[index - 1]?.separator === '|';
-      if (piped || args.length !== 1 || args[0].startsWith('-')) return undefined;
+      if (piped || args.length !== 1 || args[0].startsWith('-')) {
+        refuse(limits, 'unrecognized');
+        refused = true;
+        break;
+      }
       cwd = path.resolve(cwd, args[0]);
-      if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory() || !resolvesInside([ roots.workspace ], cwd)) return undefined;
+      if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+        refuse(limits, 'unrecognized');
+        refused = true;
+        break;
+      }
+      const escaped = escapeLimit([ roots.workspace ], cwd);
+      if (escaped) {
+        refuse(limits, escaped);
+        refused = true;
+        break;
+      }
     }
   }
-  return { rule: [ ...rules ].sort().join('+'), grants };
+  return refused ? undefined : { rule: [ ...rules ].sort().join('+'), grants };
+}
+
+/** Words of a command line the parser refused, split only on plain separators, for naming limits. */
+function looseCommandWords(text: string): string[][] {
+  return text.split(/&&|\|\||[|;\n]/u).map(part => part.trim().split(/\s+/u).filter(Boolean))
+    .filter(words => words.length > 0).map(normalizeCommand);
+}
+
+/** Add the network, install and git-write limits one simple command hits; whether it found any. */
+function hardCommandLimits([ name, ...args ]: string[], limits: Set<ToolCallLimit>): boolean {
+  const before = limits.size;
+  const L = P.limits;
+  if ((L.networkCommands as readonly string[]).includes(name)) limits.add('network');
+  const installs: Record<string, readonly string[]> = L.installCommands;
+  if (Object.hasOwn(installs, name)) {
+    const sub = args.find(arg => !arg.startsWith('-')) ?? '';
+    if (installs[name].includes('*') || installs[name].includes(sub)) limits.add('install');
+  }
+  if (name === 'git') {
+    const sub = args.find(arg => !arg.startsWith('-'));
+    if (sub !== undefined && (L.gitNetworkSubcommands as readonly string[]).includes(sub)) limits.add('network');
+    // Everything but a read subcommand changes the repository, including a list subcommand given other arguments.
+    if (sub !== undefined && !routineGitCommand(args) && !(L.gitReadOnlyNetworkSubcommands as readonly string[]).includes(sub) &&
+        !(P.gitReadSubcommands as readonly string[]).includes(sub)) {
+      limits.add('git-write');
+    }
+  }
+  return limits.size > before;
 }
 
 function commandGrant(name: string, rule: string, cwd: string, workspace: string): RoutineGrant {
@@ -357,18 +532,32 @@ function normalizeCommand(words: string[]): string[] {
   return [ command, ...args ];
 }
 
-function routineSimpleCommand(name: string, args: string[], cwd: string, roots: RoutineWorkspaceRoots): string | undefined {
+function routineSimpleCommand(name: string, args: string[], cwd: string, roots: RoutineWorkspaceRoots,
+  limits: Set<ToolCallLimit>): string | undefined {
+  const found = new Set<ToolCallLimit>();
+  const rule = judgeSimpleCommand(name, args, cwd, roots, found);
+  // A refusal that names no limit of its own and hits no hard limit is an unrecognized command.
+  if (!rule && !hardCommandLimits([ name, ...args ], found) && found.size === 0) found.add('unrecognized');
+  for (const limit of found) limits.add(limit);
+  return rule;
+}
+
+function judgeSimpleCommand(name: string, args: string[], cwd: string, roots: RoutineWorkspaceRoots,
+  limits: Set<ToolCallLimit>): string | undefined {
   if (name === 'xpod') return routineControlCommand(args);
   if ((P.versionCommands as readonly string[]).includes(name)) {
     return args.length === 1 && [ '--version', '-v' ].includes(args[0]) ? 'version' : undefined;
   }
   const tool = workspaceTool(name, cwd, roots.workspace);
   if (!tool && !(P.readCommands as readonly string[]).includes(name)) return undefined;
-  if (name !== 'echo' && !argumentsStayInside(args, cwd, readableRoots(roots))) return undefined;
+  if (name !== 'echo') {
+    const escaped = argumentLimit(args, cwd, readableRoots(roots));
+    if (escaped) return refuse(limits, escaped);
+  }
   if (tool) return routineWorkspaceTool(tool, args);
   if (args.some(arg => P.deniedArguments.test(arg))) return undefined;
   const follow: Record<string, RegExp> = P.followLinkArguments;
-  if (Object.hasOwn(follow, name) && args.some(arg => follow[name].test(arg))) return undefined;
+  if (Object.hasOwn(follow, name) && args.some(arg => follow[name].test(arg))) return refuse(limits, 'link-escape');
   if (name === 'which') return args.every(arg => /^[\w.-]+$/u.test(arg)) ? 'read-command' : undefined;
   if (name === 'sort' && args.some(arg => /^-[a-zA-Z]*[oTS]|^--(?:compress|files0|temp)/u.test(arg))) return undefined;
   if (name === 'sed') {
@@ -410,17 +599,19 @@ function routineWorkspaceTool(tool: keyof typeof P.workspaceTools, args: string[
   return args.includes(required) && args.every(arg => allowed.test(arg)) ? 'workspace-typecheck' : undefined;
 }
 
-/** Every argument that names a place, written or reached through a link, stays inside the roots. */
-function argumentsStayInside(args: string[], cwd: string, roots: readonly string[]): boolean {
+/** Why an argument that names a place, written or reached through a link, leaves the roots; nothing when none does. */
+function argumentLimit(args: string[], cwd: string, roots: readonly string[]): ToolCallLimit | undefined {
   const words = args.flatMap(arg => (arg.includes('=') ? [ arg, arg.slice(arg.indexOf('=') + 1) ] : [ arg ]));
-  return words.every(word => {
-    if (word.startsWith('~')) return false;
+  for (const word of words) {
+    if (word.startsWith('~')) return 'outside-workspace';
     const explicit = word.startsWith('/') || word.split('/').includes('..');
-    if (!explicit && (word === '' || word.startsWith('-'))) return true;
+    if (!explicit && (word === '' || word.startsWith('-'))) continue;
     const candidate = path.resolve(cwd, word);
-    if (!explicit && !fs.existsSync(candidate) && !isLink(candidate)) return true;
-    return resolvesInside(roots, candidate);
-  });
+    if (!explicit && !fs.existsSync(candidate) && !isLink(candidate)) continue;
+    const escaped = escapeLimit(roots, candidate);
+    if (escaped) return escaped;
+  }
+  return undefined;
 }
 
 function isLink(candidate: string): boolean {

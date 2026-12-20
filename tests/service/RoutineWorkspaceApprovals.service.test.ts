@@ -3,6 +3,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { AcpPermissionBridge, AcpPermissionRequest } from '../../src/api/chatkit/runtime/AcpAgentRuntime';
 import {
+  analyzeToolCallScope,
   classifyRoutineToolCall,
   parseCommandLine,
   parseRoutineWorkspaceScope,
@@ -292,5 +293,25 @@ describe('routine approval bridge', () => {
     const onlyAlways = { ...request(bash('ls')), options: [{ optionId: 'always', name: 'Always', kind: 'allow_always' }] } as AcpPermissionRequest;
     await expect(f.bridge.requestPermission(onlyAlways, signal)).resolves.toEqual({ outcome: 'cancelled' });
     expect(f.inner.requestPermission).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('tool call scope analysis', () => {
+  it('returns the routine decision with no limits, and every limit a refused line hits', () => {
+    expect(analyzeToolCallScope(bash('git status'), roots))
+      .toEqual({ decision: expect.objectContaining({ routine: true, rule: 'git-read' }), limits: [] });
+    expect(analyzeToolCallScope(bash('npm install && git commit -m x && wget https://example.invalid'), roots))
+      .toEqual({ decision: { routine: false }, limits: [ 'network', 'install', 'git-write' ] });
+    expect(analyzeToolCallScope(bash('git branch -D old'), roots).limits).toEqual([ 'git-write' ]);
+    expect(analyzeToolCallScope(bash('git ls-remote origin'), roots).limits).toEqual([ 'network' ]);
+    expect(analyzeToolCallScope(bash('make'), roots).limits).toEqual([ 'unrecognized' ]);
+    expect(analyzeToolCallScope({ toolCallId: 'w', kind: 'edit', title: 'write', rawInput: { file_path: '.git/config' } }, roots).limits)
+      .toEqual([ 'protected-path' ]);
+    expect(analyzeToolCallScope({ toolCallId: 'w', kind: 'edit', title: 'write', rawInput: { file_path: `${outside}/x` } }, roots).limits)
+      .toEqual([ 'outside-workspace' ]);
+    expect(analyzeToolCallScope(bash('cat escape/secret.txt'), roots).limits).toEqual([ 'link-escape' ]);
+    expect(analyzeToolCallScope(bash('grep -R foo .'), roots).limits).toEqual([ 'link-escape' ]);
+    expect(analyzeToolCallScope(bash('grep -R a . && grep -R b .'), roots).limits).toEqual([ 'link-escape' ]);
+    expect(analyzeToolCallScope('not a tool call', roots)).toEqual({ decision: { routine: false }, limits: [ 'unrecognized' ] });
   });
 });
