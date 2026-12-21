@@ -30,7 +30,7 @@
  * shared classes is out of scope, so the profiles, mount plan, env allowlist and probe are
  * owned here.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -311,6 +311,72 @@ const MACOS_SYSTEM_READ_PATHS: readonly string[] = [
   '/opt/homebrew',
   '/usr/local',
 ];
+
+/** Default developer directory used by the xcrun shims when none is selected. */
+const MACOS_DEFAULT_DEVELOPER_DIR = '/Library/Developer/CommandLineTools';
+
+interface MacosDeveloperToolReads {
+  /** Host files the shims read and the sandbox may read but never write. */
+  readonly literals: readonly string[];
+  /** Selected developer directory when it lies outside the verified system read paths. */
+  readonly subpaths: readonly string[];
+}
+
+let macosDeveloperToolReadsCache: MacosDeveloperToolReads | undefined;
+
+/**
+ * Read-only host state the macOS developer-tool shims (`/usr/bin/git`, `/usr/bin/make`, ...)
+ * need. Each shim resolves the real tool through xcrun, which caches lookups in
+ * `<DARWIN_USER_TEMP_DIR>/xcrun_db`. That directory comes from confstr and ignores TMPDIR, so
+ * the session TMPDIR cannot redirect it. Without read access every shim call tries to rebuild
+ * the cache, fails, and prints errors before running the tool. The cache is readable but never
+ * writable: a sandboxed writer could redirect host tool lookups into its own workspace. When
+ * the host has no cache yet, the shims still run and only print those errors.
+ */
+function macosDeveloperToolReads(): MacosDeveloperToolReads {
+  if (macosDeveloperToolReadsCache !== undefined) {
+    return macosDeveloperToolReadsCache;
+  }
+  const literals: string[] = [];
+  const subpaths: string[] = [];
+  if (process.platform === 'darwin') {
+    try {
+      const userTemp = execFileSync('/usr/bin/getconf', [ 'DARWIN_USER_TEMP_DIR' ], {
+        encoding: 'utf8',
+        timeout: 2_000,
+        stdio: [ 'ignore', 'pipe', 'ignore' ],
+      }).trim();
+      if (path.isAbsolute(userTemp)) {
+        literals.push(path.join(realpathAllowingMissing(userTemp), 'xcrun_db'));
+      }
+    } catch {
+      // No per-user temp directory: the shims fall back to their uncached lookup.
+    }
+    const developerDir = resolveMacosDeveloperDir();
+    if (developerDir !== undefined &&
+      !MACOS_SYSTEM_READ_PATHS.some((root) => isContainedIn(developerDir, realpathAllowingMissing(root)))) {
+      subpaths.push(developerDir);
+    }
+  }
+  macosDeveloperToolReadsCache = { literals, subpaths };
+  return macosDeveloperToolReadsCache;
+}
+
+function resolveMacosDeveloperDir(): string | undefined {
+  const candidates = [ process.env.DEVELOPER_DIR ];
+  try {
+    candidates.push(fs.readlinkSync('/var/db/xcode_select_link'));
+  } catch {
+    // Nothing selected with xcode-select: the shims use the default developer directory.
+  }
+  candidates.push(MACOS_DEFAULT_DEVELOPER_DIR);
+  for (const candidate of candidates) {
+    if (candidate && path.isAbsolute(candidate) && fs.existsSync(candidate)) {
+      return fs.realpathSync.native(candidate);
+    }
+  }
+  return undefined;
+}
 
 /**
  * Mach services the sandbox may look up.
@@ -686,6 +752,19 @@ export function buildSeatbeltProfile(input: {
   if (extraReads.length > 0) {
     rules.push('; Program-declared read-only resources.', `(allow file-read* ${extraReads.join(' ')})`, '');
   }
+  const developerTools = macosDeveloperToolReads();
+  const developerDirs = developerTools.subpaths.map((candidate) => `(subpath "${quoteSbpl(candidate)}")`);
+  const developerToolReads = [
+    ...developerTools.literals.map((candidate) => `(literal "${quoteSbpl(candidate)}")`),
+    ...developerDirs,
+  ];
+  if (developerToolReads.length > 0) {
+    rules.push(
+      '; Developer-tool shims: the xcrun lookup cache and the selected developer directory, read-only.',
+      `(allow file-read* ${developerToolReads.join(' ')})`,
+      '',
+    );
+  }
   rules.push(
     '; The task workspace and this executor\'s native session directory.',
     `(allow file-read* ${writable.join(' ')})`,
@@ -696,7 +775,7 @@ export function buildSeatbeltProfile(input: {
     `(allow file-map-executable (literal "${quoteSbpl(input.executablePath)}"))`,
     '',
     '; Standard devices.',
-    `(allow file-map-executable ${[ ...readSubpaths, ...extraReads, ...writable ].join(' ')})`,
+    `(allow file-map-executable ${[ ...readSubpaths, ...extraReads, ...developerDirs, ...writable ].join(' ')})`,
     `(allow file-read* ${deviceLiterals.join(' ')})`,
     `(allow file-write* ${deviceLiterals.join(' ')})`,
     '',

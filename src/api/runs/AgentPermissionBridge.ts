@@ -83,8 +83,10 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
                 if (decision.outcome === 'expired' || decision.decidedAt === undefined ||
                     decision.decidedAt < createdAt || decision.decidedAt >= approval.expiresAt) return CANCELLED;
                 awaitingWrite.set(request, approval.approvalId);
-                // A refusal closes this request without persisting any native permission preference.
-                return decision.outcome === 'approved' ? { outcome: 'selected', optionId: allow[0].optionId } : CANCELLED;
+                if (decision.outcome === 'approved') return { outcome: 'selected', optionId: allow[0].optionId };
+                // ACP: a refusal is a selected reject option so the agent can tell it from a cancelled
+                // turn. `cancelled` is only for turn cancellation, expiry and requests offering no reject.
+                return rejectionOutcome(request);
               }
             }
           } catch {
@@ -93,6 +95,8 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
           }
           await delay(pollMs, undefined, { signal }).catch(() => undefined);
         }
+        // Approval timeout (approvalMs, 4 minutes by default), prompt closure or device abort:
+        // nobody decided, so this stays `cancelled` rather than reading as an owner refusal.
         return CANCELLED;
       } finally {
         // Decided, expired or cancelled: the private detail ends with the request.
@@ -160,6 +164,15 @@ function approvalIdFor(request: AcpPermissionRequest, attemptId: string): string
   return createHash('sha256')
     .update(JSON.stringify([attemptId, request.sessionId, request.requestId, toolCallId, kind]))
     .digest('hex');
+}
+
+/**
+ * reject_once keeps the refusal scoped to this request. reject_always is never
+ * chosen: it could persist a native permission preference the owner did not set.
+ */
+function rejectionOutcome(request: AcpPermissionRequest): AcpPermissionOutcome {
+  const reject = request.options.find(option => option.kind === 'reject_once');
+  return reject ? { outcome: 'selected', optionId: reject.optionId } : CANCELLED;
 }
 
 function pendingApproval(request: AcpPermissionRequest, attemptId: string, target: string,
