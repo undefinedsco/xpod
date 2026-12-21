@@ -418,6 +418,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         outerSandbox,
         queue,
         history: opened.replay,
+        workdir,
         onCompleted: () => { promptCompleted = true; },
       }).catch((error) => {
         queue.push(this.errorEvent(error));
@@ -589,9 +590,11 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       onCompleted(): void;
       /** The sealed history replay; late copies of it are not live output. */
       history?: AcpSessionHistoryReplay;
+      /** Real path of the session's working directory; only edits inside it count as output. */
+      workdir: string;
     },
   ): Promise<void> {
-    const { idleMs, authWaitMs, cancelGraceMs, signal, permissionBridge, outerSandbox, queue, history } = options;
+    const { idleMs, authWaitMs, cancelGraceMs, signal, permissionBridge, outerSandbox, queue, history, workdir } = options;
 
     let settled = false;
     let idleTimer: NodeJS.Timeout | undefined;
@@ -734,6 +737,9 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         queue.push({ type: 'text', text });
         recentAgentText = (agentTextEnded ? text : recentAgentText + text).slice(-MAX_RECENT_AGENT_TEXT);
         agentTextEnded = false;
+      }
+      if (update.sessionUpdate === 'tool_call') {
+        queue.push({ type: 'activity', output: acpToolCallChangesWorkspace(update, workdir) });
       }
       // Any official session update is progress, including tool/plan updates
       // that carry no assistant text. A turn only settles on the real
@@ -1388,4 +1394,26 @@ function isCertifiedOsSandbox(launch: AgentProcessLaunch): boolean {
   return launch.status === 'launched' && launch.isolation === 'os-sandbox' && launch.verifiedBy === 'runtime-probe' &&
     evidence?.probeExecuted === true && evidence.workspaceWrite === true &&
     evidence.canaryReadDenied === true && evidence.canaryWriteDenied === true;
+}
+
+const WORKSPACE_CHANGING_TOOL_KINDS = new Set(['edit', 'delete', 'move']);
+
+/**
+ * Whether an official ACP `tool_call` update changes files inside the session
+ * workspace. Reads, searches and shell commands are operations, not output.
+ * When the agent reports locations, at least one must lie inside the workspace.
+ */
+export function acpToolCallChangesWorkspace(update: Record<string, unknown>, workdir: string): boolean {
+  if (typeof update.kind !== 'string' || !WORKSPACE_CHANGING_TOOL_KINDS.has(update.kind)) return false;
+  const locations = Array.isArray(update.locations) ? update.locations : [];
+  const paths = locations.flatMap((location: unknown) => {
+    const value = (location as { path?: unknown } | null)?.path;
+    return typeof value === 'string' && value.length > 0 ? [value] : [];
+  });
+  if (paths.length === 0) return true;
+  const root = path.resolve(workdir);
+  return paths.some(candidate => {
+    const relative = path.relative(root, path.resolve(root, candidate));
+    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  });
 }

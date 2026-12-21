@@ -620,6 +620,9 @@ export class RunStateCenter<TContext = StoreContext> {
   ): AsyncGenerator<RunStateEvent, RuntimeProjectionResult> {
     const { run, thread, threadRef, assistant, context } = input;
 
+    // Progress accounting belongs to the executing device, not this Run's transcript.
+    if (event.type === 'activity') return { action: 'continue' };
+
     if (event.type === 'text') {
       assistant.fullText += event.text;
       await this.appendRunStep(run, RunStepType.TEXT_DELTA, context, {

@@ -13,6 +13,8 @@ import { parseRunnerReference, usesXpodModels, type AcpRunnerType, type AgentRun
 import { LocalRunDispatchStore, type LocalRunDispatch, type LocalRunDispatchReceipt, type LocalRunProjectionSeed,
   type PendingLocalRunDispatch } from './LocalRunDispatchStore';
 import { LocalStorageLock } from './PiDurableStorageLock';
+import { fingerprintWorkspace, localWorkspaceDirectory } from './WorkspaceFingerprint';
+import { sharedRunActivity, type RunActivityRegistry } from './RunActivityRegistry';
 import { RunProjectionOutbox, type RunProjectionScope } from './RunProjectionOutbox';
 import type { RunApprovalSource } from './RunApprovalDelivery';
 import type { OpenRunModelAccess } from './RunModelAccess';
@@ -33,6 +35,8 @@ export interface LocalAcpRunDeviceOptions {
   syncNextProjection(outbox: RunProjectionOutbox, dispatch: LocalRunDispatchStore, signal: AbortSignal): Promise<boolean>;
   resolveCancellation?(run: LocalRunDispatchReceipt, signal: AbortSignal): Promise<boolean>;
   resolveApprovals?(run: Pick<LocalRunDispatchReceipt, 'runId' | 'attemptId'>, signal: AbortSignal): Promise<RunApprovalSource | undefined>;
+  /** Progress ledger read by the watchdog. Defaults to the process-wide one. */
+  activity?: RunActivityRegistry;
   /** Opens this Run's control relay when its Task is a SuperAgent. Workers resolve to nothing. */
   resolveSuperAgentControl?(input: {
     runId: string;
@@ -374,6 +378,9 @@ export class LocalAcpRunDevice {
     let terminalFailureReason: AgentRuntimeFailureReason | undefined;
     let modelAccess: OpenRunModelAccess | undefined;
     let control: OpenSuperAgentControl | undefined;
+    const activity = this.options.activity ?? sharedRunActivity;
+    const directory = localWorkspaceDirectory(accepted.seed.workspace);
+    activity.begin(runId, undefined, directory ? () => fingerprintWorkspace(directory) : undefined);
     try {
       if (!signal.aborted && this.options.resolveCancellation) {
         await Promise.race([
@@ -427,6 +434,7 @@ export class LocalAcpRunDevice {
             ...(modelAccess && { modelAccess: { baseUrl: modelAccess.baseUrl, token: modelAccess.token, model: modelAccess.model } }),
             ...(accepted.seed.continueFrom && { requiresExistingSession: true }), ...(permissionBridge && { permissionBridge }) },
         })) {
+          if (event.type === 'activity') activity.recordOperation(runId, event.output);
           if (event.type === 'error') {
             failed = true;
             // Only the runtime's typed, allowlisted fact is retained; the
@@ -442,6 +450,7 @@ export class LocalAcpRunDevice {
       }
     } finally {
       active.cancellationAbort?.abort();
+      activity.end(runId);
       await Promise.allSettled([ modelAccess?.close(), control?.close() ]);
       this.active.delete(active.workspace);
       try {

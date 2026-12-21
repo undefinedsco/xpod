@@ -1566,6 +1566,7 @@ async function handleScopedReportWrite(input: {
   const result = await options.superAgentHost.submitReviewReport({
     taskId,
     ...(runId ? { runId } : {}),
+    callerRunId: actor.runId,
     reviewerAgentId: actor.agentId,
     verdict,
     reportOutcome: mapReviewVerdictToReportOutcome(verdict),

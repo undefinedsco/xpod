@@ -938,6 +938,7 @@ export class TaskMaterializer<TContext = StoreContext> {
 
           break;
         }
+        if (event.type === 'activity') continue;
         if (event.type === 'text') {
           fullText += event.text;
           diagnostic.stage = 'append_text_step';
