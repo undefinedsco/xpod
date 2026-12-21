@@ -148,6 +148,23 @@ describe('UsageTrackingStore', () => {
     podLookupInstances.splice(0, podLookupInstances.length);
   });
 
+  it('POST charges only the new member without reading the locked Inbox', async () => {
+    const { store, baseStore, usageRepo, podLookup, setExistingBinary } = createStore();
+    const inbox = { path: 'https://pods.example.com/alice/inbox/' };
+    podLookup.findByResourceIdentifier.mockResolvedValue({ accountId: 'a', podId: 'p' });
+    setExistingBinary(inbox.path, Buffer.alloc(4096));
+
+    await store.addResource(inbox, createBinaryRepresentation(Buffer.from('hello')));
+
+    expect(baseStore.getRepresentation).not.toHaveBeenCalled();
+    expect(baseStore.addResource).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      const totals = usageRepo.incrementUsage.mock.calls.reduce(
+        ([ stored, received ], [, , delta, inbound ]) => [ stored + delta, received + inbound ], [ 0, 0 ]);
+      expect(totals).toEqual([ 5, 5 ]);
+    });
+  });
+
   it('addResource 会根据新增大小累计存储并记录入站带宽', async () => {
     const { store, usageRepo, podLookup } = createStore();
     const identifier = { path: 'https://pods.example.com/alice/profile/card' } as ResourceIdentifier;

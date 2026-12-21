@@ -112,12 +112,27 @@ export class RepresentationPartialConvertingStore<T extends ResourceStore = Reso
     return new BasicRepresentation(representation.data, metadata, representation.binary);
   }
 
+  private guardConversion(input: Representation['data'], output: Representation['data']): void {
+    if (input === output || input.readableEnded || output.destroyed) return;
+    // CSS propagates parser errors, but a source closed without an error or
+    // EOF can strand the quad reader and every ancestor write lock.
+    const onClose = (): void => {
+      if (!input.readableEnded) output.destroy(new DOMException('Incomplete RDF upload', 'AbortError'));
+    };
+    if (input.destroyed) {
+      onClose();
+      return;
+    }
+    input.once('close', onClose);
+    output.once('close', () => input.off('close', onClose));
+  }
+
   public override async addResource(
     identifier: ResourceIdentifier,
     representation: Representation,
     conditions?: Conditions,
   ): Promise<ChangeMap> {
-    // In case of containers, no content-type is required and the representation is not used.
+    const input = representation.data;
     try {
       if (await this.shouldConvert(identifier, representation, this.inPreferences)) {
         // We can potentially run into problems here if we convert a turtle document where the base IRI is required,
@@ -129,6 +144,7 @@ export class RepresentationPartialConvertingStore<T extends ResourceStore = Reso
     } catch (error) {
       this.logger.warn(`Conversion skipped for ${identifier.path}: ${error instanceof Error ? error.message : String(error)}`);
     }
+    this.guardConversion(input, representation.data);
     return this.source.addResource(identifier, representation, conditions);
   }
 
@@ -137,6 +153,7 @@ export class RepresentationPartialConvertingStore<T extends ResourceStore = Reso
     representation: Representation,
     conditions?: Conditions,
   ): Promise<ChangeMap> {
+    const input = representation.data;
     try {
       // When it is a metadata resource, convert it to Quads as those are expected in the later stores
       if (this.metadataStrategy.isAuxiliaryIdentifier(identifier)) {
@@ -152,6 +169,7 @@ export class RepresentationPartialConvertingStore<T extends ResourceStore = Reso
     } catch (error) {
       this.logger.warn(`Conversion skipped for ${identifier.path}: ${error instanceof Error ? error.message : String(error)}`);
     }
+    this.guardConversion(input, representation.data);
     return this.source.setRepresentation(identifier, representation, conditions);
   }
 }

@@ -69,16 +69,24 @@ export type RunnerProtocol = 'pi' | 'acp';
  * and is an executor, not a synthetic model: it must never appear in
  * `/v1/models` or a provider pool.
  */
-export type AcpRunnerType = 'agy' | 'codebuddy' | 'claude' | 'codex';
+export type AcpRunnerType = 'agy' | 'codebuddy' | 'claude' | 'codex' | 'dsh';
 export type RunnerType = 'pi' | AcpRunnerType;
 export type AgentRole = 'superagent' | 'worker';
+
+interface AcpExecution {
+  label: string;
+  requiresInstalledCapability: boolean;
+  /** Runs on the owner's Xpod models instead of a vendor sign-in of its own. */
+  xpodModels?: boolean;
+}
 
 const ACP_EXECUTION = {
   agy: { label: 'AGY', requiresInstalledCapability: true },
   codebuddy: { label: 'CodeBuddy', requiresInstalledCapability: false },
   claude: { label: 'Claude Code', requiresInstalledCapability: true },
   codex: { label: 'Codex', requiresInstalledCapability: false },
-} satisfies Record<AcpRunnerType, { label: string; requiresInstalledCapability: boolean }>;
+  dsh: { label: 'DeepSeek Harness', requiresInstalledCapability: true, xpodModels: true },
+} satisfies Record<AcpRunnerType, AcpExecution>;
 
 export function acpExecutorLabel(type: AcpRunnerType): string {
   return ACP_EXECUTION[type].label;
@@ -90,6 +98,11 @@ export function isAcpRunnerType(value: unknown): value is AcpRunnerType {
 
 export function requiresInstalledAcpCapability(type: AcpRunnerType): boolean {
   return ACP_EXECUTION[type].requiresInstalledCapability;
+}
+
+export function usesXpodModels(type: AcpRunnerType): boolean {
+  const execution: AcpExecution = ACP_EXECUTION[type];
+  return execution.xpodModels === true;
 }
 
 export function isRunnerType(value: unknown): value is RunnerType {
@@ -389,6 +402,11 @@ export function isAgentRuntimeFailureReason(value: unknown): value is AgentRunti
 
 export type AgentRuntimeEvent =
   | { type: 'text'; text: string }
+  /**
+   * One executor tool operation. `output` is true when it changed the Run's
+   * workspace. Only this fact crosses the boundary: no tool name, path or text.
+   */
+  | { type: 'activity'; output: boolean }
   | { type: 'error'; message: string; failureReason?: AgentRuntimeFailureReason }
   | {
     type: 'waiting_runner';

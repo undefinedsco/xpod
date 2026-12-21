@@ -70,6 +70,7 @@ import type { TaskRecordData, TaskStore } from './store';
 import { taskExecutionDevice } from './store';
 import type { AgentActorTokenContext } from '../auth/AuthContext';
 import type { AiConnectionsInvocationKeyIssuer } from '../ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
+import { isAllowedLocalFileWorkspace } from '../runs/InstalledPiDevices';
 
 interface TaskExecutionDiagnostic {
   stage: TaskFailureStage;
@@ -118,6 +119,10 @@ export interface TaskMaterializerOptions<TContext = StoreContext> {
   /** Resolve the registered local target even while it is offline. Only legacy tasks have no binding. */
   resolveScheduledDevice?(task: TaskRecordData, context: TContext):
     Promise<{ deviceId: string; deliver: ScheduledLocalRunTransport } | undefined>;
+  /** This installation's local device id; bound local `file://` tasks may run inline here. */
+  localInlineDeviceId?: string;
+  /** Origin of this Local installation's own Pod; remote Cloud-paired Pods never run inline. */
+  localInlinePodOrigin?: string;
 }
 
 const DEFAULT_LEASE_DURATION_SECONDS = 120;
@@ -137,6 +142,8 @@ export class TaskMaterializer<TContext = StoreContext> {
   private readonly leaseDurationSeconds: number;
   private readonly heartbeatIntervalMs: number;
   private readonly resolveScheduledDevice?: TaskMaterializerOptions<TContext>['resolveScheduledDevice'];
+  private readonly localInlineDeviceId?: string;
+  private readonly localInlinePodOrigin?: string;
 
   public constructor(options: TaskMaterializerOptions<TContext>) {
     this.store = options.store;
@@ -157,6 +164,33 @@ export class TaskMaterializer<TContext = StoreContext> {
     );
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.resolveScheduledDevice = options.resolveScheduledDevice;
+    this.localInlineDeviceId = options.localInlineDeviceId;
+    this.localInlinePodOrigin = options.localInlinePodOrigin;
+  }
+
+  private isLocalInlineFileTask(task: TaskRecordData, context?: TContext): boolean {
+    const assigned = taskExecutionDevice(task);
+    if (
+      !this.localInlineDeviceId
+      || assigned !== this.localInlineDeviceId
+      || task.runner !== 'pi:pi'
+      || task.authBinding?.status !== 'active'
+      || !isAllowedLocalFileWorkspace(task.workspace, false)
+    ) {
+      return false;
+    }
+    if (this.localInlinePodOrigin) {
+      const auth = (context as StoreContext | undefined)?.auth as { type?: string; authorizedPodUrl?: string; requestedPodUrl?: string } | undefined;
+      const podUrl = auth?.type === 'solid' ? (auth.authorizedPodUrl ?? auth.requestedPodUrl) : undefined;
+      if (podUrl) {
+        try {
+          if (new URL(podUrl).origin !== new URL(this.localInlinePodOrigin).origin) return false;
+        } catch {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   public async materializeScheduled(input: {
@@ -175,10 +209,10 @@ export class TaskMaterializer<TContext = StoreContext> {
       // An assigned Task may only run on its own device. Falling back to the
       // in-process runner would execute it on whichever host scheduled it,
       // bypassing the assignment the API recorded.
-      if (parseRunnerReference(task.runner)?.protocol === 'acp' || taskExecutionDevice(task) !== undefined) {
+      if (parseRunnerReference(task.runner)?.protocol === 'acp' || (taskExecutionDevice(task) !== undefined && !this.isLocalInlineFileTask(task, context))) {
         throw new Error('A scheduled assigned task requires its registered execution device');
       }
-      if (input.schedule === 'event' && input.hasPayload !== undefined) {
+      if (input.schedule === 'event' && input.hasPayload !== undefined && !this.isLocalInlineFileTask(task, context)) {
         throw new Error('Referenced task event requires a registered execution device');
       }
     }
@@ -384,7 +418,7 @@ export class TaskMaterializer<TContext = StoreContext> {
       // A manually started Task with a recorded assignment must not fall back to
       // the legacy in-process runner: that would execute on whichever host
       // served the request instead of the approved device.
-      if (taskExecutionDevice(task) !== undefined) {
+      if (taskExecutionDevice(task) !== undefined && !this.isLocalInlineFileTask(task, context)) {
         throw new Error('An assigned task requires its registered execution device');
       }
       return this.materialize({ task, context, trigger: { kind: 'manual' }, background: true });
@@ -904,6 +938,7 @@ export class TaskMaterializer<TContext = StoreContext> {
 
           break;
         }
+        if (event.type === 'activity') continue;
         if (event.type === 'text') {
           fullText += event.text;
           diagnostic.stage = 'append_text_step';

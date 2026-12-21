@@ -1,16 +1,15 @@
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { loginApprovedNativeAcp, NATIVE_ACP_REVIEW_FILENAME } from './ApprovedNativeAcpReview';
+import {
+  isApprovableNativeAcpExecutor, loginApprovedNativeAcp, NATIVE_ACP_REVIEW_FILENAME,
+} from './ApprovedNativeAcpReview';
 
-const usage = 'xpod api agent-login --review <native-acp-review.json> --device <id> --web-id <WebID> --pod <Pod URL> --workspace <workspace URL> --executor <agy|claude> [--install-adapter]';
+const usage = 'xpod api agent-login --review <native-acp-review.json> --device <id> --web-id <WebID> --pod <Pod URL> --workspace <workspace URL> --executor <agy|claude|dsh> [--install-adapter]';
 
 export async function runNativeAcpLoginCommand(args: string[]): Promise<void> {
   if (args.length === 1 && args[0] === '--help') {
     process.stdout.write(usage + '\n');
     return;
-  }
-  if (!process.stdin.isTTY || !process.stdout.isTTY || !process.stderr.isTTY) {
-    throw new Error('Native login requires an interactive terminal on the execution device');
   }
   let values;
   try {
@@ -24,8 +23,17 @@ export async function runNativeAcpLoginCommand(args: string[]): Promise<void> {
   }
   const { review, device, 'web-id': webId, pod, workspace, executor } = values;
   if (!review || path.basename(review) !== NATIVE_ACP_REVIEW_FILENAME ||
-      !device || !webId || !pod || !workspace || (executor !== 'agy' && executor !== 'claude')) {
+      !device || !webId || !pod || !workspace || !isApprovableNativeAcpExecutor(executor)) {
     throw new Error(usage);
+  }
+  if (executor === 'dsh') {
+    // DeepSeek Harness has no vendor login of its own in Xpod; it reuses this
+    // Xpod instance's configured models, so there is nothing to sign in to.
+    process.stdout.write('DeepSeek Harness (dsh) uses this Xpod instance\'s models and does not need a separate login.\n');
+    return;
+  }
+  if (!process.stdin.isTTY || !process.stdout.isTTY || !process.stderr.isTTY) {
+    throw new Error('Native login requires an interactive terminal on the execution device');
   }
 
   const cancellation = new AbortController();

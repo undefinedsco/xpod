@@ -1,3 +1,5 @@
+import { BaseIdentifierStrategy, type AuxiliaryIdentifierStrategy, type ResourceIdentifier, type ResourceStore } from '@solid/community-server';
+import { HierarchyLockingResourceStore } from '../../../src/storage/HierarchyLockingResourceStore';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -71,6 +73,107 @@ describe('PodLifecycleRedisLocker with isolated Redis', () => {
     client?.disconnect(false);
     // Only the attempted local Docker branch may touch Docker; the remote binding never does.
     if (dockerAttempted) { removeContainer(); }
+  });
+
+  it('serializes independent heartbeat and election files at their shared root', async () => {
+    const root = 'https://example.test/';
+    class Strategy extends BaseIdentifierStrategy {
+      public supportsIdentifier(id: ResourceIdentifier): boolean { return id.path.startsWith(root); }
+      public isRootContainer(id: ResourceIdentifier): boolean { return id.path === root; }
+    }
+    const prefix = randomUUID() + ':';
+    const clients = [makeLocker(prefix), makeLocker(prefix), makeLocker(prefix)];
+    await Promise.all(clients.map(lock => lock.initialize()));
+    const [first, second, planner] = clients.map(lock => new HierarchyLockingResourceStore(
+      {} as ResourceStore, lock, { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy,
+      new Strategy()));
+    const entered = hold(), release = hold();
+    const order: string[] = [];
+    const startPulse = first.withMutationLocks({ path: root + 'relay/a/heartbeat' }, async () => {
+      entered.resolve();
+      await release.promise;
+      order.push('first');
+    });
+    operations.push(startPulse);
+    await entered.promise;
+    const nextPulse = second.withMutationLocks({ path: root + 'relay/b/heartbeat' }, async () => {
+      order.push('second');
+    });
+    const elect = () => planner.withMutationLocks({ path: root + 'jobs/election' }, async () => {
+      order.push('planner');
+    });
+    const pending = elect();
+    operations.push(nextPulse, pending);
+    await delay(100);
+    expect(order).toEqual([]);
+    release.resolve();
+    await Promise.all([startPulse, nextPulse, pending]);
+    expect(order[0]).toBe('first');
+    expect(order.slice(1).sort()).toEqual(['planner', 'second']);
+    await elect();
+    expect(order.at(-1)).toBe('planner');
+  });
+
+  it.each(['release', 'cancel', 'nested'])('bounds late reader admission during writer wait: %s', async mode => {
+    const prefix = randomUUID() + ':';
+    const [first, writer, late] = [0, 1, 2].map(() => {
+      const locker = new UrlAwareRedisLocker({ redisClient, namespacePrefix: prefix,
+        attemptSettings_retryDelay: 10, attemptSettings_retryJitter: 0 });
+      lockers.push(locker);
+      return locker;
+    });
+    const id = { path: 'https://example.test/relay/' };
+    const key = prefix + '__XPOD_OWNER_LOCK__rw:' + id.path;
+    const hint = '__XPOD_WRITE_WAIT__:{' + key + '}';
+    const entered = hold(), release = hold(), order: string[] = [];
+    const reading = first.withReadLock(id, async () => { entered.resolve(); await release.promise; });
+    operations.push(reading);
+    await entered.promise;
+    const writing = writer.withWriteLock(id, () => { order.push('writer'); });
+    operations.push(writing);
+    for (let i = 0; i < 30 && !await client.exists(hint); i++) await delay(10);
+    expect(await client.pttl(hint)).toBeGreaterThan(0);
+    expect(await client.pttl(key)).toBe(-1);
+    if (mode === 'cancel') {
+      const stopped = expect(writing).rejects.toThrow(/shutting down|closed/i);
+      await writer.finalize();
+      await stopped;
+    }
+    const later = late.withReadLock(id, () => { order.push('late'); });
+    operations.push(later);
+    if (mode === 'release') {
+      await delay(50);
+      expect(order).toEqual([]);
+    } else {
+      // A nested reader must still make progress while the first reader holds its lock.
+      await later;
+      expect(order).toEqual(['late']);
+      expect(await client.pttl(key)).toBe(-1);
+    }
+    release.resolve();
+    await Promise.all([reading, later]);
+    if (mode !== 'cancel') await writing;
+    expect(order).toEqual(mode === 'release' ? ['writer', 'late'] : mode === 'nested' ? ['late', 'writer'] : ['late']);
+    expect(await client.exists(key)).toBe(0);
+  });
+
+  it('keeps single-key reader semantics for tagged namespaces and finite retry callers', async () => {
+    for (const options of [{ namespacePrefix: `{${randomUUID()}}:` },
+      { namespacePrefix: randomUUID() + ':', attemptSettings_retryCount: 0 }]) {
+      const locker = new UrlAwareRedisLocker({ redisClient, ...options });
+      lockers.push(locker);
+      const id = { path: 'https://example.test/relay/' };
+      const key = options.namespacePrefix + '__XPOD_OWNER_LOCK__rw:' + id.path;
+      const hint = '__XPOD_WRITE_WAIT__:{' + key + '}';
+      await client.set(hint, '1', 'PX', 5000);
+      try {
+        await locker.withReadLock(id, async () => {
+          expect(await client.pttl(key)).toBe(-1);
+          expect(await client.exists(hint)).toBe(1);
+        });
+        expect(await client.exists(key)).toBe(0);
+      } finally { await client.del(hint); }
+    }
   });
 
   it.each(['read', 'write'] as const)('keeps ordinary and %s lifecycle locks persistent without renewal and blocks an opposing writer', async (mode) => {

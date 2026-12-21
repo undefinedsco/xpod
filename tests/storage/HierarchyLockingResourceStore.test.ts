@@ -220,7 +220,7 @@ describe('HierarchyLockingResourceStore parent/child mutation boundary', () => {
     const current = new RepresentationMetadata(old);
     stampStorageVersion(current);
     const conditions = new BasicConditions(new StorageETagHandler(), { matchesETag: [new StorageETagHandler().getETag(old)!] });
-    const source = { setRepresentation: async () => {
+    const source = { hasResource: async () => true, setRepresentation: async () => {
       const cached = metadataRequestContext.getStore()?.metadataCache.get(id.path);
       const observed = cached?.kind === 'hit' ? cached.metadata : current;
       if (!conditions.matchesMetadata(observed)) throw new PreconditionFailedHttpError();
@@ -233,12 +233,26 @@ describe('HierarchyLockingResourceStore parent/child mutation boundary', () => {
     });
   });
 
+  it('does not commit when the client leaves during the existence check', async () => {
+    let disconnected = false;
+    const source = {
+      hasResource: async () => { disconnected = true; return true; },
+      setRepresentation: vi.fn(),
+    } as unknown as ResourceStore;
+    const locks = new WrappedExpiringReadWriteLocker(new GreedyReadWriteLocker(new MemoryResourceLocker(), new MemoryMapStorage<number>()), 10_000);
+    const store = new HierarchyLockingResourceStore(source, locks, { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy());
+    await metadataRequestContext.run({ metadataCache: new Map(), disconnected: () => disconnected }, async () => {
+      await expect(store.setRepresentation({ path: `${root}pod/file` }, new BasicRepresentation())).rejects.toMatchObject({ name: 'AbortError' });
+    });
+    expect(source.setRepresentation).not.toHaveBeenCalled();
+  });
+
   it('maintains every acquired lock beyond the wrapper lease during a long mutation', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     const entered = barrier();
     const unblock = barrier();
     let settled = false;
-    const source = { setRepresentation: async () => { entered.release(); await unblock.promise; return new Map() as ChangeMap; } } as unknown as ResourceStore;
+    const source = { hasResource: async () => true, setRepresentation: async () => { entered.release(); await unblock.promise; return new Map() as ChangeMap; } } as unknown as ResourceStore;
     const locks = new WrappedExpiringReadWriteLocker(new GreedyReadWriteLocker(new MemoryResourceLocker(), new MemoryMapStorage<number>()), 6000);
     const store = new HierarchyLockingResourceStore(source, locks, { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy());
     const running = store.setRepresentation({ path: `${root}pod/dir/file.txt` }, new BasicRepresentation()).finally(() => { settled = true; });
@@ -265,6 +279,7 @@ describe('HierarchyLockingResourceStore parent/child mutation boundary', () => {
         return callback(() => undefined);
       },
     } as unknown as import('@solid/community-server').ExpiringReadWriteLocker;
+    locks.withReadLock = locks.withWriteLock;
     const store = new HierarchyLockingResourceStore(source, locks, { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy());
     const running = store.setRepresentation({ path: `${root}pod/dir/file.txt` }, new BasicRepresentation());
     await entered.promise;
@@ -283,6 +298,7 @@ describe('HierarchyLockingResourceStore parent/child mutation boundary', () => {
       const events: string[] = [];
       const changes = new Map() as ChangeMap;
       const source = {
+        hasResource: async () => false,
         setRepresentation: async () => {
           events.push('child-create');
           if (first === 'child-create') { entered.release(); await unblock.promise; }
@@ -792,8 +808,8 @@ describe('HierarchyLockingResourceStore pending read lease renewal', () => {
     const hierarchy = new HierarchyLockingResourceStore(source, locks, auxiliary, new Strategy());
     try {
       await hierarchy.setRepresentation(target, new BasicRepresentation());
-      // Root-first: every ancestor precedes the target, and the source runs last.
-      expect(order).toEqual([ root, `${root}pod/`, `${root}pod/dir/`, target.path ]);
+      // The initial leaf probe misses. Creation then locks the entire chain exclusively.
+      expect(order).toEqual([ target.path, root, `${root}pod/`, `${root}pod/dir/`, target.path ]);
       expect(events).toEqual([ 'source' ]);
       expect(intervals.active()).toBe(0);
     } finally {
@@ -862,4 +878,65 @@ it('observes stream completion once per read regardless of hierarchy depth', asy
     for (const body of bodies) body.destroy();
     await pending;
   }
+});
+
+describe('hierarchy write timing', () => {
+  it('separates root contention from action and release without exposing identifiers', async () => {
+    let now = 0;
+    const locks = {
+      async withWriteLock(id: ResourceIdentifier, run: (renew: () => void) => Promise<unknown>) {
+        now += id.path === root ? 1100 : 25;
+        try { return await run(() => undefined); } finally { now += 10; }
+      },
+    };
+    const store = new HierarchyLockingResourceStore({} as ResourceStore,
+      locks as unknown as ConstructorParameters<typeof HierarchyLockingResourceStore>[1],
+      { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy());
+    const warn = vi.spyOn(store['logger'], 'warn').mockReturnValue(store['logger']);
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      expect(await store.withMutationLocks({ path: root + 'private/file' }, async () => {
+        now += 300;
+        return 7;
+      })).toBe(7);
+      expect(warn).toHaveBeenCalledWith('[timing] hierarchy.write layers=3 acquired=3 waitMs=1150 rootMs=1100 actionMs=300 releaseMs=30');
+      warn.mockImplementation(() => { throw new Error('logger unavailable'); });
+      const original = new Error('mutation failed');
+      await expect(store.withMutationLocks({ path: root + 'private/file' }, async () => {
+        throw original;
+      })).rejects.toBe(original);
+    } finally { clock.mockRestore(); warn.mockRestore(); }
+  });
+});
+
+it('overlaps sibling replacements while excluding same-file writes and directory deletion', async () => {
+  const locks = new WrappedExpiringReadWriteLocker(new GreedyReadWriteLocker(new MemoryResourceLocker(), new MemoryMapStorage<number>()), 6000);
+  const started = barrier(), release = barrier(), events: string[] = [];
+  const source = {
+    hasResource: async () => true,
+    setRepresentation: async (id: ResourceIdentifier) => {
+      events.push(id.path);
+      if (events.length === 1) { started.release(); await release.promise; }
+      return new Map();
+    },
+    deleteResource: async () => { events.push('deleted'); return new Map(); },
+  } as unknown as ResourceStore;
+  const store = new HierarchyLockingResourceStore(source, locks,
+    { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy());
+  const dir = root + 'pod/relay/';
+  const put = (file: string) => store.setRepresentation({ path: dir + file }, new BasicRepresentation('v', 'application/octet-stream', true));
+  const first = put('a');
+  await started.promise;
+  const sibling = put('b');
+  const same = put('a');
+  await setImmediate();
+  const remove = store.deleteResource({ path: dir });
+  try {
+    await setImmediate();
+    expect(events).toEqual([dir + 'a', dir + 'b']);
+  } finally {
+    release.release();
+    await Promise.all([first, sibling, same, remove]);
+  }
+  expect(events).toHaveLength(4);
 });

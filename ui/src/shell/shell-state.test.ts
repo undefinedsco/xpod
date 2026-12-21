@@ -256,5 +256,8 @@ it('reads the ORM-hydrated Run metadata and canonicalizes linked Thread IRIs', a
     // Same shape the Tasks API projects, so TasksPage's exact-thread selection matches.
     thread: 'task/t/index.ttl#thread',
     deviceApproval: true,
+    // The execution device's own identifiers, to ask it for the private detail.
+    deviceApprovalId: 'native-call-1',
+    deviceRunId: 'task/t/2026/11/26/runs.ttl#run-1',
   });
 });

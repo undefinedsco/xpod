@@ -73,7 +73,7 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
     const provider = await this.providerFactory.getProvider();
     const description = parseSchema(inSchema);
     const target = await this.resolveTargetStorage(provider, oidcInteraction);
-    const entries = await this.resolveScopedEntries(accountId, target);
+    const { entries, accountWebIds } = await this.resolveScopedEntries(accountId, target);
     const resumeWebId = await this.findResumeWebId(provider, oidcInteraction, entries);
 
     return {
@@ -81,6 +81,8 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
         ...description,
         webIds: entries.map((entry) => entry.webId),
         entries,
+        storageRoot: target.storageUrl,
+        accountWebIds,
         ...(resumeWebId ? { resumeWebId } : {}),
       },
     };
@@ -121,7 +123,7 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
     const { webId, remember } = await validateWithError(inSchema, json);
     const provider = await this.providerFactory.getProvider();
     const target = await this.resolveTargetStorage(provider, oidcInteraction);
-    const entries = await this.resolveScopedEntries(accountId, target);
+    const { entries } = await this.resolveScopedEntries(accountId, target);
 
     if (!entries.some((entry) => entry.webId === webId)) {
       this.logger.warn('Rejected an unverified WebID selection; ownership could not be established');
@@ -165,12 +167,15 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
     delete interaction.lastSubmission?.consent;
   }
 
-  private async resolveScopedEntries(accountId: string, target: PodOwnershipTarget): Promise<WebIdEntry[]> {
+  private async resolveScopedEntries(
+    accountId: string,
+    target: PodOwnershipTarget,
+  ): Promise<{ entries: WebIdEntry[]; accountWebIds: 'none' | 'present' | 'unknown' }> {
     try {
       const candidateWebIds = await this.ownershipResolver.listAccountWebIds(accountId);
       if (!Array.isArray(candidateWebIds)) {
         this.logger.warn('Pod ownership resolver returned no candidate WebIDs; refusing unverified choices');
-        return [];
+        return { entries: [], accountWebIds: 'unknown' };
       }
 
       const entries = await this.ownershipResolver.resolveOwnedWebIds({
@@ -180,15 +185,18 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
       });
       if (!Array.isArray(entries)) {
         this.logger.warn('Pod ownership resolver returned no owned WebIDs; refusing unverified choices');
-        return [];
+        return { entries: [], accountWebIds: 'unknown' };
       }
 
-      return entries.filter(isOwnedWebIdEntry);
+      return {
+        entries: entries.filter(isOwnedWebIdEntry),
+        accountWebIds: candidateWebIds.length > 0 ? 'present' : 'none',
+      };
     } catch {
       // Resolver implementations may wrap database or remote failures. Do
       // not expose those details (which can include credentials) to OIDC.
       this.logger.warn('Pod ownership resolver failed; refusing unverified WebIDs');
-      return [];
+      return { entries: [], accountWebIds: 'unknown' };
     }
   }
 

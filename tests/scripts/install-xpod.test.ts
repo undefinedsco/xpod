@@ -2,7 +2,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const REPO_ROOT = path.resolve(__dirname, '../..');
@@ -142,4 +142,33 @@ describe('install-xpod.sh standalone CLI installer', () => {
       await new Promise<void>(resolve => tampered.server.close(() => resolve()));
     }
   }, 60_000);
+  it('fails clearly when the default release does not exist and never falls back to another version', async () => {
+    await mkdir(TEST_ROOT, { recursive: true });
+    const runDir = await mkdtemp(path.join(TEST_ROOT, 'missing-'));
+    const stubDir = path.join(runDir, 'stub');
+    const installDir = path.join(runDir, 'bin');
+    const fakeHome = path.join(runDir, 'home');
+    const requestLog = path.join(runDir, 'requests.log');
+    await mkdir(stubDir, { recursive: true });
+    await mkdir(fakeHome, { recursive: true });
+    // curl stand-in: records every requested URL and fails like `curl -f` on HTTP 404.
+    await writeFile(path.join(stubDir, 'curl'), `#!/bin/sh\nfor a in "$@"; do case "$a" in http*) echo "$a" >> "${requestLog}";; esac; done\nexit 22\n`);
+    await chmod(path.join(stubDir, 'curl'), 0o755);
+
+    const failed = await runAsync('/bin/sh', [INSTALLER], {
+      cwd: runDir,
+      env: { PATH: `${stubDir}:/usr/bin:/bin`, HOME: fakeHome, TMPDIR: runDir, XPOD_INSTALL_DIR: installDir },
+    });
+    expect(failed.status).not.toBe(0);
+    expect(failed.stderr).toContain('xpod install error');
+    expect(failed.stderr).toContain('no other version is tried');
+    expect(existsSync(path.join(installDir, 'xpod'))).toBe(false);
+
+    const requested = (await readFile(requestLog, 'utf8')).trim().split('\n');
+    const tags = new Set(requested.map(url => url.match(/\/releases\/download\/([^/]+)\//u)?.[1]));
+    expect(tags.size).toBe(1);
+    const [tag] = [...tags];
+    expect(tag).toMatch(/^xpod-cli-\d+\.\d+\.\d+/u);
+    expect(failed.stderr).toContain(String(tag));
+  }, 30_000);
 });

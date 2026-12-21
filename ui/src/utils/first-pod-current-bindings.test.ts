@@ -125,7 +125,7 @@ describe('resolveFirstPodCurrentBindings', () => {
     expect(result).toEqual({ status: 'unreadable', bindings: [] });
   });
 
-  it('is none without a provision target and no durable pair, ready with an unscoped durable pair', async () => {
+  it('is none without a provision target and no durable pair, without reading the Pod inventory', async () => {
     window.__XPOD__ = undefined;
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       if (requestPath(input) === BINDINGS) return jsonResponse({ bindings: [] });
@@ -133,16 +133,158 @@ describe('resolveFirstPodCurrentBindings', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    expect(await resolveFirstPodCurrentBindings({ controls: controls(), idpIndex: '/.account/' }))
-      .toEqual({ status: 'none', bindings: [] });
+    expect(await resolveFirstPodCurrentBindings({
+      controls: controls({ pod: '/.account/account/alice/pod/' }),
+      idpIndex: '/.account/',
+    })).toEqual({ status: 'none', bindings: [] });
+    expect(fetchMock.mock.calls.some(([input]) => requestPath(input) === '/.account/account/alice/pod/')).toBe(false);
+  });
 
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+  it('is none when the Account only owns an edge Pod outside the server storage root', async () => {
+    window.__XPOD__ = undefined;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = requestPath(input);
+      if (path === BINDINGS) {
+        return jsonResponse({ bindings: [{
+          webId: 'https://id.example/alice/card#me',
+          storageUrl: 'https://edge.example/alice/',
+        }] });
+      }
+      if (path === '/.account/account/alice/pod/') {
+        return jsonResponse({
+          pods: { 'https://edge.example/alice/': '/.account/pod/alice/' },
+          storageRoot: 'https://current.example/',
+        });
+      }
+      throw new Error(`Unexpected request ${path}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect(await resolveFirstPodCurrentBindings({
+      controls: controls({ pod: '/.account/account/alice/pod/' }),
+      idpIndex: '/.account/',
+    })).toEqual({ status: 'none', bindings: [] });
+  });
+
+  it('is ready when the Account has a binding under the server storage root', async () => {
+    window.__XPOD__ = undefined;
+    const binding = {
+      webId: 'https://id.example/alice/card#me',
+      storageUrl: 'https://current.example/alice/',
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = requestPath(input);
+      if (path === BINDINGS) return jsonResponse({ bindings: [binding] });
+      if (path === '/.account/account/alice/pod/') {
+        return jsonResponse({
+          pods: { 'https://current.example/alice/': '/.account/pod/alice/' },
+          storageRoot: 'https://current.example/',
+        });
+      }
+      throw new Error(`Unexpected request ${path}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect(await resolveFirstPodCurrentBindings({
+      controls: controls({ pod: '/.account/account/alice/pod/' }),
+      idpIndex: '/.account/',
+    })).toEqual({ status: 'ready', bindings: [binding] });
+  });
+
+  it('returns only the bindings under the server storage root when both roots are bound', async () => {
+    window.__XPOD__ = undefined;
+    const current = {
+      webId: 'https://id.example/alice/card#me',
+      storageUrl: 'https://current.example/alice/',
+    };
+    const edge = {
+      webId: 'https://id.example/alice/card#me',
+      storageUrl: 'https://edge.example/alice/',
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = requestPath(input);
+      if (path === BINDINGS) return jsonResponse({ bindings: [edge, current] });
+      if (path === '/.account/account/alice/pod/') {
+        return jsonResponse({
+          pods: {
+            'https://edge.example/alice/': '/.account/pod/edge/',
+            'https://current.example/alice/': '/.account/pod/alice/',
+          },
+          storageRoot: 'https://current.example/',
+        });
+      }
+      throw new Error(`Unexpected request ${path}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect(await resolveFirstPodCurrentBindings({
+      controls: controls({ pod: '/.account/account/alice/pod/' }),
+      idpIndex: '/.account/',
+    })).toEqual({ status: 'ready', bindings: [current] });
+  });
+
+  it.each([
+    { name: 'network failure', read: () => Promise.reject(new Error('network unavailable')) },
+    { name: 'HTTP error', read: () => Promise.resolve(jsonResponse({ message: 'boom' }, 500)) },
+    { name: 'missing storageRoot field', read: () => Promise.resolve(jsonResponse({ pods: {} })) },
+    { name: 'invalid storageRoot address', read: () => Promise.resolve(jsonResponse({ storageRoot: 'ftp://current.example/' })) },
+  ])('is unreadable when the server storageRoot read has $name', async ({ read }) => {
+    window.__XPOD__ = undefined;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = requestPath(input);
+      if (path === BINDINGS) {
+        return jsonResponse({ bindings: [{
+          webId: 'https://id.example/alice/card#me',
+          storageUrl: 'https://current.example/alice/',
+        }] });
+      }
+      if (path === '/.account/account/alice/pod/') return read();
+      throw new Error(`Unexpected request ${path}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect(await resolveFirstPodCurrentBindings({
+      controls: controls({ pod: '/.account/account/alice/pod/' }),
+      idpIndex: '/.account/',
+    })).toEqual({ status: 'unreadable', bindings: [] });
+  });
+
+  it('is unreadable when bindings exist without a controls.account.pod entry', async () => {
+    window.__XPOD__ = undefined;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       if (requestPath(input) === BINDINGS) {
-        return jsonResponse({ bindings: [{ webId: 'https://id.example/alice/card#me', storageUrl: 'https://id.example/alice/' }] });
+        return jsonResponse({ bindings: [{
+          webId: 'https://id.example/alice/card#me',
+          storageUrl: 'https://current.example/alice/',
+        }] });
       }
       throw new Error(`Unexpected request ${requestPath(input)}`);
-    }));
-    const ready = await resolveFirstPodCurrentBindings({ controls: controls(), idpIndex: '/.account/' });
-    expect(ready.status).toBe('ready');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect(await resolveFirstPodCurrentBindings({
+      controls: controls({ pod: undefined }),
+      idpIndex: '/.account/',
+    })).toEqual({ status: 'unreadable', bindings: [] });
+  });
+
+  it('does not read the server storage root when a local provision target is known', async () => {
+    installProvisionContext(LIVE_CODE);
+    const binding = {
+      webId: 'https://node.example/alice/card#me',
+      storageUrl: 'https://node.example/alice/',
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = requestPath(input);
+      if (path === BINDINGS) return jsonResponse({ bindings: [binding] });
+      if (path === '/.account/account/alice/pod/') throw new Error('Unexpected server storage root read');
+      throw new Error(`Unexpected request ${path}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect(await resolveFirstPodCurrentBindings({
+      controls: controls({ pod: '/.account/account/alice/pod/' }),
+      idpIndex: '/.account/',
+    })).toEqual({ status: 'ready', bindings: [binding] });
   });
 });
