@@ -6,7 +6,8 @@ import { getSqliteRuntime, type SqliteDatabase } from '../../storage/SqliteRunti
 import type { StoreContext } from '../chatkit/store';
 import { createAgentPermissionBridge } from './AgentPermissionBridge';
 import type { AgentRuntimeRegistry } from './AgentRuntimeRegistry';
-import { parseRunnerReference, usesXpodModels, type AcpRunnerType, type AgentRuntimeFailureReason } from './AgentRuntimeTypes';
+import { parseRunnerReference, usesXpodModels, type AcpRunnerType, type AgentRuntimeFailureReason,
+  type ParsedRunnerSelection } from './AgentRuntimeTypes';
 import { LocalRunDispatchStore, type LocalRunDispatch, type LocalRunDispatchReceipt, type LocalRunProjectionSeed,
   type PendingLocalRunDispatch } from './LocalRunDispatchStore';
 import { LocalStorageLock } from './PiDurableStorageLock';
@@ -15,6 +16,7 @@ import type { RunApprovalSource } from './RunApprovalDelivery';
 import type { OpenRunModelAccess } from './RunModelAccess';
 import { resolveDataResource, type RunRecordData } from './store';
 import type { ScheduledLocalRunReceipt } from './ScheduledLocalRun';
+import { dropAbandonedSuperAgentControl } from './SuperAgentControlAccess';
 import { formatAcpSuperAgentPrompt, type OpenSuperAgentControl } from './SuperAgentControlContext';
 
 export interface LocalAcpRunDeviceOptions {
@@ -64,6 +66,19 @@ interface ActiveAcpRun {
 
 const INITIAL_CANCELLATION_WAIT_MS = 1_000;
 const CANCELLATION_READ_TIMEOUT_MS = 10_000;
+/**
+ * Native turns of different workspaces run side by side, up to this many per
+ * device scope. The turns of one workspace stay one at a time, in acceptance
+ * order: they write the same directory and share its native homes and sessions.
+ *
+ * The accepted workspace IRI is the workspace identity. Execution only starts
+ * for the exact IRI of an approved workspace, and approvals of different IRIs
+ * cannot overlap on disk, so two IRIs never name one directory here.
+ */
+export const MAX_CONCURRENT_ACP_RUNS = 4;
+
+type AcceptedAcpRun = NonNullable<ReturnType<LocalRunDispatchStore['nextAcceptedAcp']>>;
+type AcpRunnerReference = ParsedRunnerSelection & { protocol: 'acp'; type: AcpRunnerType };
 
 /** Executes only durably accepted native ACP turns and publishes metadata through the device outbox. */
 export class LocalAcpRunDevice {
@@ -76,7 +91,9 @@ export class LocalAcpRunDevice {
   private drainRequested = false;
   private syncing?: Promise<void>;
   private checkingAuthority?: Promise<void>;
-  private active?: ActiveAcpRun;
+  /** Launched turns by workspace; a workspace holds at most one. */
+  private readonly active = new Map<string, ActiveAcpRun>();
+  private readonly running = new Set<Promise<void>>();
   private closing?: Promise<void>;
 
   private constructor(private readonly options: LocalAcpRunDeviceOptions, private readonly db: SqliteDatabase,
@@ -97,6 +114,8 @@ export class LocalAcpRunDevice {
     const lock = await LocalStorageLock.acquire(options.storageDir);
     let db: SqliteDatabase | undefined;
     try {
+      // No Run of this storage is live before the lock was ours.
+      await dropAbandonedSuperAgentControl(options.storageDir);
       db = getSqliteRuntime().openDatabase(path.join(options.storageDir, 'device.sqlite'));
       return new LocalAcpRunDevice(options, db, lock);
     } catch (error) {
@@ -194,12 +213,13 @@ export class LocalAcpRunDevice {
   }
 
   private async shutdown(): Promise<void> {
-    const active = this.active;
+    const active = [...this.active.values()];
     this.controller.abort();
-    active?.controller.abort();
+    for (const run of active) run.controller.abort();
     clearInterval(this.timer);
     try {
-      await Promise.allSettled([this.drain, this.syncing, active?.cancellation, this.checkingAuthority]);
+      await Promise.allSettled([this.drain, this.syncing, this.checkingAuthority, ...this.running,
+        ...active.map(run => run.cancellation)]);
       this.db.close();
     } finally {
       await this.lock.release();
@@ -218,7 +238,7 @@ export class LocalAcpRunDevice {
     this.syncing ??= this.project().catch(() => {
       if (!this.controller.signal.aborted) this.logger.warn('Native ACP Run projection is awaiting authorized Pod access');
     }).finally(() => { this.syncing = undefined; });
-    if (this.active) void this.checkActiveCancellation(this.active);
+    for (const active of this.active.values()) void this.checkActiveCancellation(active);
     this.checkingAuthority ??= this.checkActiveAuthority().catch(() => {
       if (!this.controller.signal.aborted) this.logger.warn('Native ACP execution authority could not be checked');
     }).finally(() => { this.checkingAuthority = undefined; });
@@ -256,15 +276,21 @@ export class LocalAcpRunDevice {
     });
   }
 
-  private async checkActiveAuthority(): Promise<void> {
-    const { active } = this;
+  private async checkActiveAuthority(only?: ActiveAcpRun): Promise<void> {
     const verify = this.options.verifyExecution;
-    if (!active || active.stopped || !verify) return;
-    if (!await verify(active.workspace, active.executor, this.controller.signal)) this.stopActive(active);
+    if (!verify) return;
+    await Promise.all((only ? [only] : [...this.active.values()]).map(async active => {
+      if (active.stopped) return;
+      if (!await verify(active.workspace, active.executor, this.controller.signal)) this.stopActive(active);
+    }));
+  }
+
+  private isActive(active: ActiveAcpRun): boolean {
+    return this.active.get(active.workspace) === active;
   }
 
   private stopActive(active: ActiveAcpRun): void {
-    if (active !== this.active || active.stopped || this.controller.signal.aborted) return;
+    if (!this.isActive(active) || active.stopped || this.controller.signal.aborted) return;
     active.stopped = true;
     active.controller.abort();
   }
@@ -276,13 +302,19 @@ export class LocalAcpRunDevice {
     }
   }
 
+  /**
+   * Launch every accepted turn whose workspace is idle, in acceptance order,
+   * while launch slots are free. A turn of a busy workspace waits for the next
+   * scan, which every settled turn requests.
+   */
   private async executeAccepted(): Promise<void> {
     const signal = this.controller.signal;
     let sequence = 0;
-    while (!signal.aborted) {
+    while (!signal.aborted && this.active.size < MAX_CONCURRENT_ACP_RUNS) {
       const accepted = this.dispatch.nextAcceptedAcp(sequence);
       if (!accepted) return;
       sequence = accepted.sequence;
+      if (this.active.has(accepted.seed.workspace)) continue;
       const runner = parseRunnerReference(accepted.seed.runner);
       if (!runner || runner.protocol !== 'acp' || runner.type === 'pi') throw new Error('Invalid accepted ACP executor');
       const context = await this.options.resolveContext(signal);
@@ -300,85 +332,101 @@ export class LocalAcpRunDevice {
         receipt: { requestId, runId, targetDeviceId, attemptId }, workspace: accepted.seed.workspace, executor: runner.type,
         controller: new AbortController(), stopped: false,
       };
-      this.active = active;
-      let outcome: RunRecordData['status'] = 'failed';
-      let terminalFailureReason: AgentRuntimeFailureReason | undefined;
-      let modelAccess: OpenRunModelAccess | undefined;
-      let control: OpenSuperAgentControl | undefined;
-      try {
-        if (!signal.aborted && this.options.resolveCancellation) {
-          await Promise.race([
-            this.checkActiveCancellation(active),
-            delay(INITIAL_CANCELLATION_WAIT_MS, undefined, { signal: active.controller.signal, ref: false })
-              .catch(() => undefined),
-          ]);
-        }
-        if (!signal.aborted) await this.checkActiveAuthority();
-        if (!signal.aborted && !active.stopped) {
-          const resolveApprovals = this.options.resolveApprovals;
-          const permissionBridge = resolveApprovals && createAgentPermissionBridge({
-            attemptId, target: resolveDataResource(this.options.scope.podIri, runId), deviceSignal: active.controller.signal,
-            resolveSource: approvalSignal => resolveApprovals({ runId, attemptId }, approvalSignal),
-            setWaiting: waiting => {
-              if (this.active !== active || active.controller.signal.aborted) return;
-              const status = waiting ? 'waiting_input' : 'running';
-              this.outbox.reconcileNativeStatus({ runId, status, updatedAt: Date.now() / 1_000 });
-              this.kick();
-            },
-          });
-          control = await this.options.resolveSuperAgentControl?.({
-            runId: accepted.runId, taskId: accepted.seed.task, threadId: accepted.seed.thread, workspace: accepted.seed.workspace,
-            scope: this.options.scope, context, storageDir: this.options.storageDir,
+      this.active.set(active.workspace, active);
+      const running: Promise<void> = this.executeTurn(accepted, active, runner as AcpRunnerReference, context)
+        .catch(() => {
+          if (!signal.aborted) this.logger.warn('A native ACP turn ended without a terminal result');
+        })
+        .finally(() => {
+          this.running.delete(running);
+          this.kick();
+        });
+      this.running.add(running);
+    }
+  }
+
+  /** Run one claimed turn to its terminal state. The claim is settled exactly once. */
+  private async executeTurn(accepted: AcceptedAcpRun, active: ActiveAcpRun,
+    runner: AcpRunnerReference, context: StoreContext): Promise<void> {
+    const signal = this.controller.signal;
+    const { requestId, runId, attemptId } = accepted;
+    let outcome: RunRecordData['status'] = 'failed';
+    let terminalFailureReason: AgentRuntimeFailureReason | undefined;
+    let modelAccess: OpenRunModelAccess | undefined;
+    let control: OpenSuperAgentControl | undefined;
+    try {
+      if (!signal.aborted && this.options.resolveCancellation) {
+        await Promise.race([
+          this.checkActiveCancellation(active),
+          delay(INITIAL_CANCELLATION_WAIT_MS, undefined, { signal: active.controller.signal, ref: false })
+            .catch(() => undefined),
+        ]);
+      }
+      if (!signal.aborted) await this.checkActiveAuthority(active);
+      if (!signal.aborted && !active.stopped) {
+        const resolveApprovals = this.options.resolveApprovals;
+        const permissionBridge = resolveApprovals && createAgentPermissionBridge({
+          attemptId, target: resolveDataResource(this.options.scope.podIri, runId), deviceSignal: active.controller.signal,
+          resolveSource: approvalSignal => resolveApprovals({ runId, attemptId }, approvalSignal),
+          setWaiting: waiting => {
+            if (!this.isActive(active) || active.controller.signal.aborted) return;
+            const status = waiting ? 'waiting_input' : 'running';
+            this.outbox.reconcileNativeStatus({ runId, status, updatedAt: Date.now() / 1_000 });
+            this.kick();
+          },
+        });
+        control = await this.options.resolveSuperAgentControl?.({
+          runId: accepted.runId, taskId: accepted.seed.task, threadId: accepted.seed.thread, workspace: accepted.seed.workspace,
+          scope: this.options.scope, context, storageDir: this.options.storageDir,
+          resolveContext: this.options.resolveContext, signal: active.controller.signal,
+        });
+        const superAgentControl = control?.binding;
+        if (usesXpodModels(runner.type)) {
+          modelAccess = await this.options.openModelAccess?.({
+            runId: accepted.runId, taskId: accepted.seed.task, threadId: accepted.seed.thread, scope: this.options.scope,
             resolveContext: this.options.resolveContext, signal: active.controller.signal,
           });
-          const superAgentControl = control?.binding;
-          if (usesXpodModels(runner.type)) {
-            modelAccess = await this.options.openModelAccess?.({
-              runId: accepted.runId, taskId: accepted.seed.task, threadId: accepted.seed.thread, scope: this.options.scope,
-              resolveContext: this.options.resolveContext, signal: active.controller.signal,
-            });
-            if (!modelAccess) throw new Error('No Xpod model is available to this executor');
-          }
-          const prompt = formatAcpSuperAgentPrompt(
-            accepted.body,
-            superAgentControl,
-            Boolean(accepted.seed.continueFrom),
-          );
-          let completed = false;
-          let failed = false;
-          let failureReason: AgentRuntimeFailureReason | undefined;
-          for await (const event of this.options.registry.start({
-            runId: accepted.runId, threadId: accepted.seed.thread, taskId: accepted.seed.task, prompt, conversation: [],
-            config: { workspace: accepted.seed.workspace, runner, ...(superAgentControl ? { agentRole: 'superagent' } : {}) },
-            context, signal: active.controller.signal,
-            localExecution: { scope: this.options.scope, requestId, attemptId,
-              confirmTurnCompleted: () => { completed = true; },
-              ...(superAgentControl ? { superAgentControl } : {}),
-              ...(modelAccess && { modelAccess: { baseUrl: modelAccess.baseUrl, token: modelAccess.token, model: modelAccess.model } }),
-              ...(accepted.seed.continueFrom && { requiresExistingSession: true }), ...(permissionBridge && { permissionBridge }) },
-          })) {
-            if (event.type === 'error') {
-              failed = true;
-              // Only the runtime's typed, allowlisted fact is retained; the
-              // message itself is never persisted or inferred from.
-              failureReason ??= event.failureReason;
-            }
-          }
-          if (completed && !failed && !signal.aborted && !active.controller.signal.aborted) {
-            outcome = 'completed';
-            failureReason = undefined;
-          }
-          terminalFailureReason = failureReason;
+          if (!modelAccess) throw new Error('No Xpod model is available to this executor');
         }
-      } finally {
-        active.cancellationAbort?.abort();
-        await Promise.allSettled([ modelAccess?.close(), control?.close() ]);
-        this.active = undefined;
-        const status = active.stopped ? 'cancelled' : outcome;
-        // A cancelled or completed Run never carries a sign-in cause; only the
-        // exact failed attempt keeps the reason observed during its turn.
-        this.finish(accepted, status, status === 'failed' ? terminalFailureReason : undefined);
+        const prompt = formatAcpSuperAgentPrompt(
+          accepted.body,
+          superAgentControl,
+          Boolean(accepted.seed.continueFrom),
+        );
+        let completed = false;
+        let failed = false;
+        let failureReason: AgentRuntimeFailureReason | undefined;
+        for await (const event of this.options.registry.start({
+          runId: accepted.runId, threadId: accepted.seed.thread, taskId: accepted.seed.task, prompt, conversation: [],
+          config: { workspace: accepted.seed.workspace, runner, ...(superAgentControl ? { agentRole: 'superagent' } : {}) },
+          context, signal: active.controller.signal,
+          localExecution: { scope: this.options.scope, requestId, attemptId,
+            confirmTurnCompleted: () => { completed = true; },
+            ...(superAgentControl ? { superAgentControl } : {}),
+            ...(modelAccess && { modelAccess: { baseUrl: modelAccess.baseUrl, token: modelAccess.token, model: modelAccess.model } }),
+            ...(accepted.seed.continueFrom && { requiresExistingSession: true }), ...(permissionBridge && { permissionBridge }) },
+        })) {
+          if (event.type === 'error') {
+            failed = true;
+            // Only the runtime's typed, allowlisted fact is retained; the
+            // message itself is never persisted or inferred from.
+            failureReason ??= event.failureReason;
+          }
+        }
+        if (completed && !failed && !signal.aborted && !active.controller.signal.aborted) {
+          outcome = 'completed';
+          failureReason = undefined;
+        }
+        terminalFailureReason = failureReason;
       }
+    } finally {
+      active.cancellationAbort?.abort();
+      await Promise.allSettled([ modelAccess?.close(), control?.close() ]);
+      this.active.delete(active.workspace);
+      const status = active.stopped ? 'cancelled' : outcome;
+      // A cancelled or completed Run never carries a sign-in cause; only the
+      // exact failed attempt keeps the reason observed during its turn.
+      this.finish(accepted, status, status === 'failed' ? terminalFailureReason : undefined);
     }
   }
 
