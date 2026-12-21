@@ -473,13 +473,19 @@ describe('ACP turn and permission contract', () => {
   it('cancels a caller-aborted turn via session/cancel and reports a distinguishable cancellation', async () => {
     const runtime = new AcpAgentRuntime({ cancelGraceMs: 1_000 });
     const controller = new AbortController();
-    setTimeout(() => controller.abort(), 150);
+    // An abort during the handshake is a silent cancellation by design, so only
+    // abort once the agent has the prompt; a fixed delay races process startup.
+    const promptFile = path.join(testDataDir, 'caller-abort-prompt.marker');
+    fs.mkdirSync(testDataDir, { recursive: true });
+    fs.rmSync(promptFile, { force: true });
+    const aborting = waitFor(() => fs.existsSync(promptFile), 15_000).then(() => controller.abort());
     const events = await collect(runtime, {
       threadId: 'thread-abort',
       prompt: 'hello',
-      config: runnerConfig('acp-slow-agent.js', [ 'silent' ], { idleMs: 10_000 }),
+      config: runnerConfig('acp-slow-agent.js', [ 'silent', promptFile ], { idleMs: 10_000 }),
       signal: controller.signal,
     });
+    await aborting;
 
     const errors = events.filter((event) => event.type === 'error').map((event) => (event as any).message as string);
     expect(errors).toHaveLength(1);
