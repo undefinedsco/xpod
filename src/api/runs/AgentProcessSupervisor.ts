@@ -109,6 +109,8 @@ export interface AgentProcessPolicy {
   readonly readOnlyPaths?: readonly string[];
   /** Deny network access inside the sandbox. Defaults to `false` (Agents need model calls). */
   readonly isolateNetwork?: boolean;
+  /** This launch uses a loopback service of the host, which a host proxy must not receive. */
+  readonly directLoopback?: boolean;
   /** Timeout for the isolation probe and the version probe. Defaults to 15s. */
   readonly probeTimeoutMs?: number;
   /** Bounded stderr tail kept for diagnostics. Defaults to 16 KiB. */
@@ -188,7 +190,7 @@ export interface AgentProcessSupervisorOptions {
   readonly capability?: SandboxCapability;
 }
 
-const PATH_FALLBACK = '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
+export const PATH_FALLBACK = '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
 const CANARY_CONTENT = 'xpod-supervisor-canary';
 
 /**
@@ -226,6 +228,16 @@ const HOST_NETWORK_ENV_KEYS = new Set([
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
   'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
 ]);
+
+/** Keeps the host's own exclusions, whichever spelling they use, and sets both spellings. */
+export function directLoopbackEnv(host: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const extend = (value = ''): string => {
+    const entries = value.split(',').map(entry => entry.trim()).filter(Boolean);
+    // A lone `*` already excludes everything; some clients only accept it alone.
+    return entries.includes('*') ? value : [ ...new Set([ ...entries, '127.0.0.1', 'localhost' ]) ].join(',');
+  };
+  return { NO_PROXY: extend(host.NO_PROXY || host.no_proxy), no_proxy: extend(host.no_proxy || host.NO_PROXY) };
+}
 
 const AMBIENT_PROVIDER_KEYS = new Set<string>(AMBIENT_AI_PROVIDER_ENV_KEYS);
 
@@ -1145,6 +1157,7 @@ export class AgentProcessSupervisor {
         const value = process.env[key];
         if (value !== undefined) env[key] = value;
       }
+      if (policy.directLoopback) Object.assign(env, directLoopbackEnv(env));
     }
     for (const [ key, value ] of Object.entries(policy.env)) {
       if (!ENV_KEY_PATTERN.test(key)) {

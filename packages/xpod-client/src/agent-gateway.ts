@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { requireAuthContext, type CliAuthContext } from './auth-context.js';
 import { authenticatedFetch } from './solid-auth.js';
 import { CliCommandError } from './errors.js';
@@ -20,7 +21,8 @@ export interface ResolveGatewayClientOptions {
 
 /**
  * Resolves the Solid Pod HTTP client target for CLI commands shared between
- * sandboxed agents (`XPOD_POD_URL` + `XPOD_INVOCATION_TOKEN`/`XPOD_AGENT_TOKEN`)
+ * sandboxed agents (`XPOD_POD_URL` + `XPOD_INVOCATION_TOKEN`/`XPOD_AGENT_TOKEN`,
+ * or `XPOD_AGENT_CREDENTIAL_FILE` where the environment must stay free of secrets)
  * and interactive human sessions (`xpod auth login`).
  */
 export async function resolveGatewayClient(
@@ -30,7 +32,8 @@ export async function resolveGatewayClient(
   const fetchImpl = options.fetchImpl ?? fetch;
   const explicitToken = options.token?.trim()
     || env.XPOD_INVOCATION_TOKEN?.trim()
-    || env.XPOD_AGENT_TOKEN?.trim();
+    || env.XPOD_AGENT_TOKEN?.trim()
+    || await readCredentialFile(env.XPOD_AGENT_CREDENTIAL_FILE?.trim());
   const explicitGatewayUrl = options.url?.trim() || env.XPOD_GATEWAY_URL?.trim();
   const explicitPodUrl = options.podUrl?.trim() || env.XPOD_POD_URL?.trim();
 
@@ -66,6 +69,14 @@ export async function resolveGatewayClient(
     fetchImpl,
     authContext: auth,
   };
+}
+
+/** A named file that cannot be used is an error: an agent must never fall back to a person's login. */
+async function readCredentialFile(file: string | undefined): Promise<string | undefined> {
+  if (!file) return undefined;
+  const token = await readFile(file, 'utf8').then(content => content.trim(), () => '');
+  if (token) return token;
+  throw new CliCommandError('agent_credential_unavailable', 'This Run\'s Xpod credential is no longer available', 1);
 }
 
 export function normalizePodBaseUrl(rawUrl: string): string {

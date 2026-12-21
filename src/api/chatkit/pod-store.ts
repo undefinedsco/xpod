@@ -114,7 +114,9 @@ import {
 } from '../runs/store';
 import { decideTaskOccurrenceClaim, type TaskOccurrenceClaim, type TaskOccurrenceClaimTaskState } from '../tasks/TaskOccurrenceClaimDecision';
 import { nextCronOccurrence } from '../tasks/cron';
-import { parseRunnerReference } from '../runs/AgentRuntimeTypes';
+import { parseRunnerReference, type AgentRole } from '../runs/AgentRuntimeTypes';
+import { isTerminalRunStatus, type RunFinishedCallback, type TerminalRunStatus } from '../runs/RunExecutionBackend';
+import { buildRunFinishedEvent } from '../runs/RunFinishedEvent';
 import { placedOnceWorkerInvocation, scheduledTaskOccurrenceIdentity, scheduledTaskOccurrenceMetadataKey } from '../runs/ScheduledLocalRun';
 import {
   Task,
@@ -222,6 +224,12 @@ export interface PodChatKitStoreOptions {
     threadId?: string;
     approval: LocalPendingApproval;
   }) => void | Promise<void>;
+  /**
+   * Receives the terminal event of a placed one-shot device Run after its Task
+   * is final. A rejection keeps the projection unconfirmed, so the device sends
+   * it again: the receiver must be idempotent per Run.
+   */
+  onRunFinished?: RunFinishedCallback<StoreContext>;
 }
 
 type QueriedMessageRecord = {
@@ -244,6 +252,10 @@ const LEGACY_TURN_CLAIMS = 'xpodLegacyTurnClaims';
 
 const RUN_PROJECTION_METADATA = 'xpodRunProjection';
 const RUN_PENDING_DELIVERY_METADATA = 'xpodRunPendingDelivery';
+const REFERENCE_METADATA_KEYS = new Set(['parentTaskId', 'parentThreadId']);
+/** A completion nobody can handle must not hold back every later Run of the device. */
+const RUN_FINISHED_RETRY_MS = 10 * 60_000;
+const RUN_FINISHED_MIN_ATTEMPTS = 5;
 
 interface RunProjectionMarker {
   version: number;
@@ -437,12 +449,14 @@ type RunStepRecordSource = {
  */
 export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<StoreContext>, TaskStore<StoreContext>, TaskAuthBindingRepository<StoreContext> {
   private readonly logger = getLoggerFor(this);
+  private readonly runFinishedFailures = new Map<string, { since: number; attempts: number }>();
   private readonly podAccess?: PodAccessFetchProvider;
   private readonly podBaseUrlResolver?: PodBaseUrlResolver;
   private readonly serverGroupReconcilerService?: ServerGroupReconcilerService;
   private readonly credentialSecretDecoder: AiCredentialSecretDecoder;
   private readonly deployment?: string;
   private readonly onApprovalPending?: PodChatKitStoreOptions['onApprovalPending'];
+  private readonly onRunFinished?: PodChatKitStoreOptions['onRunFinished'];
 
   /** 默认 Chat 容器 ID */
   private static readonly DEFAULT_CHAT_ID = 'default';
@@ -454,6 +468,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     this.deployment = options.deployment;
     this.serverGroupReconcilerService = options.serverGroupReconcilerService;
     this.onApprovalPending = options.onApprovalPending;
+    this.onRunFinished = options.onRunFinished;
   }
 
   /** Build a Pod-scoped context for trusted internal maintenance jobs. */
@@ -2494,6 +2509,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       runThread: string | undefined;
       runTask?: string;
       runWorkspace?: string;
+      runRunner?: string;
       runCreatedAt: string | undefined;
       delivery: RunApprovalDeliveryMarker | undefined;
     } | undefined;
@@ -2516,6 +2532,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
               runThread: readRunRelation(quads, iri, Run.columns.thread.options.predicate!),
               runTask: readRunRelation(quads, iri, Run.columns.task.options.predicate!),
               runWorkspace: readRunRelation(quads, iri, Run.columns.workspace.options.predicate!),
+              runRunner: resourceLiteral(quads, iri, Run.columns.runner.options.predicate!),
               runCreatedAt: resourceLiteral(quads, iri, Run.columns.createdAt.options.predicate!),
               delivery: this.readStoredRunApprovalDelivery(readInline('metadata', RUN_APPROVAL_DELIVERY_METADATA)),
             };
@@ -2553,14 +2570,17 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       },
     });
     const terminal = admitted;
-    if (terminal && isTerminalProjection(terminal.status)) {
-      if (terminal.runTask && terminal.runWorkspace && terminal.runCreatedAt && terminal.runThread) {
+    if (terminal && isTerminalRunStatus(terminal.status)) {
+      let placedRole: AgentRole | undefined;
+      if (terminal.runTask && terminal.runWorkspace && terminal.runCreatedAt && terminal.runThread && terminal.runRunner) {
         const completed = {
           taskRef: terminal.runTask, workspace: terminal.runWorkspace, thread: terminal.runThread,
+          runner: terminal.runRunner,
           runId: snapshot.runId, createdAt: Date.parse(terminal.runCreatedAt) / 1000,
           status: terminal.status, scope: binding,
         };
-        if (await this.finalizePlacedWorkerTask(completed, context) && terminal.status !== RunStatus.CANCELLED) {
+        placedRole = await this.finalizePlacedTask(completed, context);
+        if (placedRole === 'worker' && terminal.status !== RunStatus.CANCELLED) {
           await this.publishPlacedWorkerEvidence(completed, context);
         }
       }
@@ -2568,42 +2588,66 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         runId: snapshot.runId, scope: binding, context, status: terminal.status,
         runThread: terminal.runThread, runCreatedAt: terminal.runCreatedAt, delivery: terminal.delivery,
       });
+      if (placedRole) await this.emitPlacedRunFinished(snapshot.runId, terminal.runTask!, terminal.status, context);
     }
     return confirmation;
   }
 
-  /** Publish the terminal result of the already accepted, deterministic placed Worker. */
-  private async finalizePlacedWorkerTask(input: {
+  /** The same terminal event an in-process Task Run emits, read from the committed Run and its Task. */
+  private async emitPlacedRunFinished(
+    runId: string, taskRef: string, status: TerminalRunStatus, context: StoreContext,
+  ): Promise<void> {
+    if (!this.onRunFinished) return;
+    try {
+      const run = await this.loadCommittedRun(runId, context);
+      const task = await this.loadCommittedTask(taskRef, context);
+      await this.onRunFinished(buildRunFinishedEvent({ run, status, taskMetadata: task.metadata, context }), context);
+      this.runFinishedFailures.delete(runId);
+    } catch (error) {
+      const failure = this.runFinishedFailures.get(runId) ?? { since: Date.now(), attempts: 0 };
+      failure.attempts += 1;
+      if (failure.attempts < RUN_FINISHED_MIN_ATTEMPTS || Date.now() - failure.since < RUN_FINISHED_RETRY_MS) {
+        this.runFinishedFailures.set(runId, failure);
+        throw error;
+      }
+      this.runFinishedFailures.delete(runId);
+      this.logger.error(`Completion of device Run ${runId} could not be handled and will not be retried: ${String(error)}`);
+    }
+  }
+
+  /** Publish the terminal result of an already accepted, deterministic one-shot Task and return its trusted role. */
+  private async finalizePlacedTask(input: {
     taskRef: string;
     workspace: string;
+    runner: string;
     runId: string;
     createdAt: number;
     status: RunRecordData['status'];
     scope: RunProjectionScope;
-  }, context: StoreContext): Promise<boolean> {
+  }, context: StoreContext): Promise<AgentRole | undefined> {
     const db = await this.getDb(context);
     const root = this.ensurePodBaseUrlCache(context, db)?.replace(/\/$/, '');
     if (!root) throw new Error('Authoritative Pod storage binding unavailable');
     const { taskId, iri } = this.resolveOwnedTaskDocument(input.taskRef, root, context);
     const status = input.status === RunStatus.COMPLETED ? TaskStatus.COMPLETED
       : input.status === RunStatus.CANCELLED ? TaskStatus.CANCELLED : TaskStatus.FAILED;
-    return updateConditionalResource<boolean>({
+    return updateConditionalResource<AgentRole | undefined>({
       iri, resourceName: 'Task', allowCreate: true, explicitColumnsOnly: true,
       fetch: this.runDocumentFetch(context), columns: Task.columns,
       serialize: values => db.insert(Task).values({ id: taskId, ...values }).toSPARQL().query,
       update: (quads, readInline) => {
         const task = this.readTaskExecutionBindingState(quads, iri);
-        if (task.triggerKind !== TaskTriggerKind.ONCE || task.runner !== 'pi:pi' ||
+        if (task.triggerKind !== TaskTriggerKind.ONCE || task.runner !== input.runner ||
             task.deviceId !== input.scope.deviceId || task.authBinding?.webId !== input.scope.webId ||
             task.createdAt === undefined || task.createdAt !== input.createdAt ||
             task.workspace !== input.workspace || task.updatedAt === undefined ||
             task.ambiguous || task.ambiguousDocument || !task.metadataOwned ||
             (task.status !== status && task.status !== TaskStatus.ACTIVE && task.status !== TaskStatus.BLOCKED)) {
-          return { result: false };
+          return { result: undefined };
         }
         const agentRole = readInline('metadata', 'agentRole');
-        const parentTaskId = readInline('metadata', 'parentTaskId');
-        if (agentRole !== 'worker' || !parentTaskId) return { result: false };
+        const parentTaskId = task.parentTaskId;
+        if (agentRole !== 'superagent' && (agentRole !== 'worker' || !parentTaskId)) return { result: undefined };
         const occurrence = placedOnceWorkerInvocation({
           triggerKind: TaskTriggerKind.ONCE, createdAt: task.createdAt,
           metadata: { agentRole, parentTaskId, [TASK_EXECUTION_DEVICE_METADATA]: task.deviceId },
@@ -2611,14 +2655,14 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         const { runId } = scheduledTaskOccurrenceIdentity({
           taskId, schedule: 'manual', invocationId: occurrence.id, scheduledFor: occurrence.at,
         });
-        if (runId !== input.runId) return { result: false };
+        if (runId !== input.runId) return { result: undefined };
         // A prior attempt may have finalized the Task and failed before publishing Evidence.
-        if (task.status === status) return { result: true };
+        if (task.status === status) return { result: agentRole };
         const raw = readInline('metadata', 'xpod');
         const schedule = raw ? this.getXpodMetadata({ xpod: JSON.parse(raw) as unknown }) : undefined;
-        if (!schedule) return { result: false };
+        if (!schedule) return { result: undefined };
         return {
-          result: true,
+          result: agentRole,
           values: { status, updatedAt: new Date(Math.max(nowTimestamp(), task.updatedAt + 1) * 1000) },
           inline: { column: 'metadata', key: 'xpod', value: { ...schedule, lastRunAt: occurrence.at } },
         };
@@ -4147,7 +4191,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   }
 
   /** Extract the committed facts from the exact document being mutated or proved. */
-  private readTaskExecutionBindingState(quads: Quad[], iri: string): TaskExecutionBindingState {
+  private readTaskExecutionBindingState(quads: Quad[], iri: string): TaskExecutionBindingState & { parentTaskId?: string } {
     const columns = Task.columns as unknown as Record<string, { options: { predicate?: string } }>;
     const predicate = (field: string): string => {
       const value = columns[field]?.options.predicate;
@@ -4211,8 +4255,10 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         || (metadata?.xpod !== undefined && xpod === undefined)
         || (metadata?.authBinding !== undefined && authBinding === undefined)
         || (device !== undefined && (typeof device !== 'string' || device.length === 0 || device !== device.trim()))
+        || (metadata?.parentTaskId !== undefined && typeof metadata.parentTaskId !== 'string')
         || Array.isArray(xpod?.runner) || Array.isArray(xpod?.triggerKind),
       deviceId: typeof device === 'string' && device ? device : undefined,
+      parentTaskId: typeof metadata?.parentTaskId === 'string' ? metadata.parentTaskId : undefined,
       authBinding,
       workspace,
       status,
@@ -4249,15 +4295,19 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     let ambiguous = false;
     for (const quad of quads) {
       if (!quad.subject.equals(child)) continue;
-      if (quad.object.termType !== 'Literal') {
+      const key = entry(quad);
+      let value: unknown;
+      if (quad.object.termType === 'Literal') {
+        value = quad.object.value;
+      } else if (quad.object.termType === 'NamedNode' && REFERENCE_METADATA_KEYS.has(key)) {
+        value = quad.object.value;
+      } else {
         // A non-literal child property cannot be one of the JSON metadata
         // values the Task schema writes; do not attribute it to this Task.
         ambiguous = true;
         continue;
       }
-      const key = entry(quad);
-      let value: unknown = quad.object.value;
-      if (quad.object.datatype?.value.includes('#json')) {
+      if (quad.object.termType === 'Literal' && quad.object.datatype?.value.includes('#json')) {
         try {
           value = JSON.parse(quad.object.value) as unknown;
         } catch {

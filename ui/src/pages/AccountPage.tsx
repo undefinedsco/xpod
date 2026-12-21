@@ -30,6 +30,8 @@ import {
   xpodFirstPodErrors,
 } from '../auth/xpod-account-copy';
 import { fetchAccountStorageBindings } from '../auth/account-storage-bindings';
+import { CreatePodForm } from '../auth/CreatePodForm';
+import { getXpodAuthSurfaceHost } from '../auth/xpod-auth-surface-host';
 import {
   createAccountClientCredentialsCapability,
   listAccountClientCredentials,
@@ -72,6 +74,7 @@ interface AccountPodResponse {
   pods?: Record<string, string>;
   podDeletionControls?: Record<string, string>;
   podDeletionAuthorizationControls?: Record<string, string>;
+  storageRoot?: unknown;
 }
 
 interface AccountWebIdResponse {
@@ -279,6 +282,8 @@ interface AccountView {
    * this page cannot make when the read failed.
    */
   inventoryUnknown: boolean;
+  /** Whether the advertised storage root already hosts one of this Account's Pods. */
+  hasCurrentPod: boolean;
 }
 
 /**
@@ -307,6 +312,16 @@ function sameControlUrls(left: AccountControlUrls, right: AccountControlUrls): b
     && left.logout === right.logout;
 }
 
+function isHttpAddress(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 function emptyAccountView(scopeKey: string, generation: number, read: number): AccountView {
   return {
     scopeKey,
@@ -319,6 +334,7 @@ function emptyAccountView(scopeKey: string, generation: number, read: number): A
     credentialsError: null,
     loadError: null,
     inventoryUnknown: true,
+    hasCurrentPod: false,
   };
 }
 
@@ -344,8 +360,16 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
   const current = session.scopeKey === scopeKey ? session : resetSession;
   if (current !== session) setSession(current);
   const { generation, view } = current;
-  const { webIds, pods, bindings, credentials, credentialsError, inventoryUnknown } = view;
+  const { webIds, pods, bindings, credentials, credentialsError, inventoryUnknown, hasCurrentPod } = view;
   const [isLoading, setIsLoading] = useState(false);
+  const [showCreatePod, setShowCreatePod] = useState(false);
+  const [podCreated, setPodCreated] = useState(false);
+  const [createPodScopeKey, setCreatePodScopeKey] = useState(scopeKey);
+  if (createPodScopeKey !== scopeKey) {
+    setCreatePodScopeKey(scopeKey);
+    setShowCreatePod(false);
+    setPodCreated(false);
+  }
   const [newCredential, setNewCredential] = useState<{ id: string; secret: string } | null>(null);
   const [showCreateCredential, setShowCreateCredential] = useState(false);
   const [credentialWebId, setCredentialWebId] = useState('');
@@ -508,6 +532,8 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
       let allWebIds: string[] = [];
       let allPods: PodView[] = [];
       let scopedEntries: ScopedWebIdEntry[] = [];
+      let podStorageRoot: unknown;
+      let rawPodUrls: string[] = [];
       if (urls.bindings) {
         const bindings = await fetchAccountStorageBindings({
           controls: { account: { bindings: urls.bindings } },
@@ -535,6 +561,8 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
         const res = await fetch(scopeAccountUrl(urls.pod), { headers: storedAccountTokenHeaders(), credentials: 'include' });
         if (res.ok) {
           const json = await res.json() as AccountPodResponse;
+          podStorageRoot = json.storageRoot;
+          rawPodUrls = json.pods && typeof json.pods === 'object' ? Object.keys(json.pods) : [];
           allPods = mergePodsByStorageUrl(allPods, normalizePods(json));
         }
       }
@@ -619,6 +647,10 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
         }
       }
 
+      const podStorageRootUrl = isHttpAddress(podStorageRoot) ? podStorageRoot : undefined;
+      const hasCurrentPod = podStorageRootUrl !== undefined
+        && rawPodUrls.some((podUrl) => storageUrlBelongsToRoot(podUrl, podStorageRootUrl));
+
       publishAccountView(capture, () => ({
         scopeKey: capture.scopeKey,
         generation: capture.generation,
@@ -630,6 +662,7 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
         credentialsError: nextCredentialsError,
         loadError: scopedLookupError,
         inventoryUnknown: false,
+        hasCurrentPod,
       }));
     } catch (err) {
       console.error('Failed to fetch account data:', err);
@@ -646,6 +679,7 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
         credentialsError: null,
         loadError: accountActionError(err, '无法加载账号信息，请重试。'),
         inventoryUnknown: true,
+        hasCurrentPod: false,
       }));
     }
   }, [copy.credentialsLoadFailed, idpIndex, publishAccountView]);
@@ -1113,6 +1147,31 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
             <Button onClick={handleManagePods} className="shrink-0">{copy.openWorkspace}</Button>
           </section>
         ) : null}
+
+        {getXpodAuthSurfaceHost() !== 'window' && resolvedControlUrls.pod ? (() => {
+          const canCreatePod = !inventoryUnknown && !hasCurrentPod;
+          const showButton = canCreatePod && !podCreated;
+          const showCreateForm = showCreatePod && (podCreated || canCreatePod);
+          if (!showButton && !showCreateForm) return null;
+          return (
+            <section aria-label={copy.newPod} className="rounded-xl border border-border bg-card p-4">
+              {showButton ? (
+                <Button type="button" onClick={() => setShowCreatePod(true)}>{copy.newPod}</Button>
+              ) : null}
+              {showCreateForm ? (
+                <div className="mt-3">
+                  <CreatePodForm
+                    locale={accountLocale}
+                    onCreated={async () => {
+                      setPodCreated(true);
+                      await reloadAccount();
+                    }}
+                  />
+                </div>
+              ) : null}
+            </section>
+          );
+        })() : null}
 
         {showInventory ? (
           <WebIdSection

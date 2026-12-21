@@ -9,6 +9,7 @@ import type { StoreContext } from '../chatkit/store';
 import type { WorkspaceRef } from '../workspace/types';
 import type { AcpPermissionBridge } from '../chatkit/runtime/AcpAgentRuntime';
 import type { RunProjectionScope } from './RunProjectionOutbox';
+import type { RunModelAccess } from './RunModelAccess';
 import type { SuperAgentControlBinding } from './SuperAgentControlContext';
 
 export const XPOD_RUN_FINISHED_EVENT = 'xpod/run.finished';
@@ -107,6 +108,8 @@ export interface RunExecutionInput {
     permissionBridge?: AcpPermissionBridge;
     /** Optional neutral SuperAgent control binding for `acp:*` SuperAgent runs. */
     superAgentControl?: SuperAgentControlBinding;
+    /** This Run's model relay, for executors that use the owner's Xpod models. */
+    modelAccess?: RunModelAccess;
     /** Confirms the native agent returned a successful terminal prompt result for this attempt. */
     confirmTurnCompleted?: () => void;
   }>;
