@@ -8,6 +8,7 @@ import type { AuthMode } from '../authorization/AuthMode';
 import { applyAuthModeEnv, isAuthModeEnvKey, resolveAuthModeInput } from '../authorization/AuthMode';
 import { cssAuthModeConfigImports } from './css-auth-config';
 import { normalizeDatabaseUrl, sqliteDatabaseFilePath } from './database-url';
+import { internalServiceUrl } from './service-url';
 
 const CSS_CONFIG_BASE = 'https://linkedsoftwaredependencies.org/bundles/npm/@solid/community-server/^8.0.0/config/';
 const XPOD_CONFIG_BASE = 'https://linkedsoftwaredependencies.org/bundles/npm/@undefineds.co/xpod/^0.0.0/config/';
@@ -339,6 +340,8 @@ export function buildApiChildEnv(options: {
   authMode?: AuthMode | string
   externalOidcIssuer?: string
   gatewayAdminProxyAuthSecret?: string
+  /** Address the Gateway bound; the API sidecar reaches the Gateway through it. */
+  gatewayHost?: string
   baseEnv?: Record<string, string | undefined>
 }): Record<string, string> {
   const authMode = resolveAuthModeInput(options.authMode, options.baseEnv);
@@ -350,6 +353,8 @@ export function buildApiChildEnv(options: {
     XPOD_MAIN_PORT: options.mainPort.toString(),
     ...(options.ingressPort !== undefined ? { XPOD_GATEWAY_INGRESS_PORT: options.ingressPort.toString() } : {}),
     CSS_PORT: options.cssPort.toString(),
+    // Internal derived value (not user config): where the API reaches the Gateway.
+    ...(options.gatewayHost ? { XPOD_INTERNAL_GATEWAY_HOST: options.gatewayHost } : {}),
     CSS_BASE_URL: baseUrl,
     ...(options.gatewayAdminProxyAuthSecret ? { XPOD_GATEWAY_ADMIN_PROXY_AUTH_SECRET: options.gatewayAdminProxyAuthSecret } : {}),
     ...(options.rdfIndexPath ? { CSS_RDF_INDEX_PATH: options.rdfIndexPath } : {}),
@@ -357,7 +362,7 @@ export function buildApiChildEnv(options: {
     // mode that is the external IdP; standalone mode keeps the local CSS IdP.
     CSS_TOKEN_ENDPOINT: options.externalOidcIssuer
       ? oidcTokenEndpoint(options.externalOidcIssuer)
-      : `http://localhost:${options.cssPort}/.oidc/token`,
+      : `${internalServiceUrl(options.cssPort)}/.oidc/token`,
   } as Record<string, string>;
 
   applyAuthModeEnv(env, authMode);

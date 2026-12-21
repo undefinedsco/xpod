@@ -3,21 +3,17 @@ import { ensureSupportedBun } from '../runtime/compat/ensureSupportedBun';
 import { ensureBunUndiciCompat } from '../runtime/compat/ensureBunUndiciCompat';
 import '../runtime/configure-drizzle-solid';
 import './lib/configure-client-sdk';
-import yargs from 'yargs';
-import { hideBin } from 'yargs/helpers';
-import type { CommandModule } from 'yargs';
+import { runCommands, type CommandLoader } from './run';
 
-// Command declarations own both help names and lazy host registration.
-// Builders own each command's argument types; the heterogeneous host registry
-// erases only that type parameter, after each module has been typechecked.
-const commandLoaders: Array<{ names: string[]; hidden?: boolean; load(): Promise<Array<CommandModule<object, any>>> }> = [
+// See ./run.ts for the loader contract.
+const commandLoaders: CommandLoader[] = [
   { names: ['start'], load: async () => { const module = await import('./commands/start'); return [module.startCommand]; } },
   { names: ['stop'], load: async () => { const module = await import('./commands/stop'); return [module.stopCommand]; } },
   { names: ['status'], load: async () => { const module = await import('./commands/status'); return [module.statusCommand]; } },
   { names: ['logs'], load: async () => { const module = await import('./commands/logs'); return [module.logsCommand]; } },
   { names: ['server'], load: async () => { const module = await import('./commands/server'); return [module.serverCommand]; } },
   { names: ['get', 'put', 'patch', 'delete', 'head', 'list'], load: async () => { const module = await import('./commands/resource'); return [module.getCommand, module.putCommand, module.patchCommand, module.deleteCommand, module.headCommand, module.listCommand]; } },
-  { names: ['rdf'], load: async () => { const module = await import('./commands/rdf'); return [module.rdfCommand]; } },
+  { names: ['rdf'], load: async () => { const module = await import('./commands/rdf-text-rebuild'); return [module.fullRdfCommand]; } },
   { names: ['obj'], load: async () => { const module = await import('./commands/obj'); return [module.objCommand]; } },
   { names: ['secret'], load: async () => { const module = await import('./commands/secret'); return [module.secretCommand]; } },
   { names: ['auth'], load: async () => { const module = await import('./commands/auth'); return [module.authCommand]; } },
@@ -33,24 +29,6 @@ const commandLoaders: Array<{ names: string[]; hidden?: boolean; load(): Promise
   { names: ['task'], load: async () => { const module = await import('./commands/task'); return [module.taskCommand]; } },
   { names: ['report'], load: async () => { const module = await import('./commands/report'); return [module.reportCommand]; } },
 ];
-const KNOWN_COMMANDS = commandLoaders.flatMap((loader) => loader.names);
-const VISIBLE_COMMANDS = commandLoaders.filter((loader) => !loader.hidden).flatMap((loader) => loader.names);
-
-function createRootParser() {
-  return yargs(hideBin(process.argv)).scriptName('xpod').usage('$0 <command> [options]')
-    .epilog(`Commands: ${VISIBLE_COMMANDS.join(', ')}`).help().version();
-}
-
-async function createCommandParser(requestedCommand?: string) {
-  let parser = createRootParser();
-  // Flags before the command retain the complete legacy parser.
-  const selected = KNOWN_COMMANDS.includes(requestedCommand ?? '')
-    ? commandLoaders.filter((loader) => loader.names.includes(requestedCommand!)) : commandLoaders;
-  for (const loader of selected) {
-    for (const command of await loader.load()) parser = parser.command(command);
-  }
-  return parser.strict().help().version();
-}
 
 async function main() {
   ensureSupportedBun();
@@ -66,18 +44,7 @@ async function main() {
     await import('../runtime/service-entry');
     return;
   }
-  const wantsRootHelp = argv.length === 0 || argv[0] === 'help' || argv[0] === '--help' || argv[0] === '-h';
-  const wantsVersion = argv[0] === '--version' || argv[0] === '-v';
-
-  if (wantsRootHelp || wantsVersion) {
-    const parser = wantsRootHelp ? await createCommandParser() : createRootParser();
-    parser.parse(wantsVersion ? [ '--version' ] : [ '--help' ]);
-    return;
-  }
-
-  (await createCommandParser(argv[0]))
-    .demandCommand(1, 'Please specify an operations command')
-    .parse();
+  await runCommands(commandLoaders, argv);
 }
 
 main().catch((error) => {

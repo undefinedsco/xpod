@@ -29,7 +29,7 @@ import { CodexRuntimeProjector } from './CodexRuntimeProjector';
 import type { ResolvedAgentConfig } from '../../../agents/config/types';
 import type { AIConnectionInvocationConfig, McpServerConfig } from '../../../agents/types';
 import { codexWireApi } from '../../service/provider-registry';
-import { AgentProcessSupervisor, type AgentProcessPolicy } from '../../runs/AgentProcessSupervisor';
+import { AgentProcessSupervisor, type AgentProcessLaunch, type AgentProcessPolicy } from '../../runs/AgentProcessSupervisor';
 import type { ExternalAgentSessionBeginInput, ExternalAgentSessionStore } from '../../runs/ExternalAgentSessionStore';
 import type { RunExecutionBackend, RunExecutionInput } from '../../runs/RunExecutionBackend';
 import type {
@@ -61,9 +61,29 @@ export type AcpPermissionOption = RequestPermissionRequest['options'][number];
 export interface AcpPermissionRequest {
   sessionId: string;
   requestId: string | number;
-  /** Raw ACP `toolCall` payload. The bridge owns presentation and policy. */
+  /**
+   * ACP `toolCall` payload, merged over the tool call state this session
+   * already announced with `tool_call` / `tool_call_update` (the request itself
+   * may carry only the id). The bridge owns presentation and policy.
+   */
   toolCall: unknown;
   options: AcpPermissionOption[];
+  /**
+   * Set by the runtime, never by the agent: the executor process was launched
+   * inside an OS sandbox whose runtime probe certified the workspace boundary.
+   */
+  outerSandbox?: true;
+  /**
+   * Set by the runtime from this turn's own output: the agent's most recent
+   * message text before this request. It is the executor's own account, never
+   * verified, and is shown only to the owner on the execution device.
+   */
+  recentAgentText?: string;
+  /**
+   * Set by the device's launch policy, never by the agent: the real paths of
+   * the Run's workspace and the executor's private temporary directory.
+   */
+  workspaceRoots?: { readonly workspace: string; readonly scratch?: string };
 }
 
 /**
@@ -303,6 +323,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     let previousSession: string | null | undefined;
     let permissionBridge = this.options.permissionBridge;
     let sessionConfig = config.agentConfig;
+    let outerSandbox = false;
 
     try {
       const transport = {
@@ -357,6 +378,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
             return;
           }
           runner.attachSupervised(launch, transport);
+          outerSandbox = isCertifiedOsSandbox(launch);
         } catch (error) {
           await launch.terminate('SIGKILL');
           throw error;
@@ -393,8 +415,10 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         cancelGraceMs,
         signal: controller.signal,
         permissionBridge,
+        outerSandbox,
         queue,
         history: opened.replay,
+        workdir,
         onCompleted: () => { promptCompleted = true; },
       }).catch((error) => {
         queue.push(this.errorEvent(error));
@@ -560,13 +584,17 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       cancelGraceMs: number;
       signal?: AbortSignal;
       permissionBridge?: AcpPermissionBridge;
+      /** The process runs inside a probe-certified OS sandbox. */
+      outerSandbox?: boolean;
       queue: AsyncPushQueue<AgentRuntimeEvent>;
       onCompleted(): void;
       /** The sealed history replay; late copies of it are not live output. */
       history?: AcpSessionHistoryReplay;
+      /** Real path of the session's working directory; only edits inside it count as output. */
+      workdir: string;
     },
   ): Promise<void> {
-    const { idleMs, authWaitMs, cancelGraceMs, signal, permissionBridge, queue, history } = options;
+    const { idleMs, authWaitMs, cancelGraceMs, signal, permissionBridge, outerSandbox, queue, history, workdir } = options;
 
     let settled = false;
     let idleTimer: NodeJS.Timeout | undefined;
@@ -575,6 +603,10 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       resolveInterrupt = resolve;
     });
     const pendingPermissions = new Map<string | number, AcpClientRequest>();
+    const announcedToolCalls = new Map<string, Record<string, unknown>>();
+    // The agent's latest message text; a tool call ends it, the next text starts a new one.
+    let recentAgentText = '';
+    let agentTextEnded = false;
     const permissionLifetime = new AbortController();
     let promptOutcome: Promise<PromptOutcome> | undefined;
 
@@ -643,6 +675,9 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         }
         void this.handlePermissionRequest(req, sessionId, permissionBridge, {
           pendingPermissions,
+          announcedToolCall: toolCallId => announcedToolCalls.get(toolCallId),
+          recentAgentText: recentAgentText || undefined,
+          outerSandbox: outerSandbox === true,
           signal: permissionLifetime.signal,
           refreshIdle: () => bumpIdle(pendingPermissions.size > 0 ? authWaitMs : idleMs),
         });
@@ -695,9 +730,16 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         return;
       }
 
+      rememberAnnouncedToolCall(announcedToolCalls, update);
+      if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') agentTextEnded = true;
       const text = acpAgentMessageText(update);
       if (typeof text === 'string' && text.length > 0) {
         queue.push({ type: 'text', text });
+        recentAgentText = (agentTextEnded ? text : recentAgentText + text).slice(-MAX_RECENT_AGENT_TEXT);
+        agentTextEnded = false;
+      }
+      if (update.sessionUpdate === 'tool_call') {
+        queue.push({ type: 'activity', output: acpToolCallChangesWorkspace(update, workdir) });
       }
       // Any official session update is progress, including tool/plan updates
       // that carry no assistant text. A turn only settles on the real
@@ -813,6 +855,9 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     bridge: AcpPermissionBridge | undefined,
     hooks: {
       pendingPermissions: Map<string | number, AcpClientRequest>;
+      announcedToolCall?: (toolCallId: string) => Record<string, unknown> | undefined;
+      recentAgentText?: string;
+      outerSandbox?: boolean;
       signal: AbortSignal;
       refreshIdle: () => void;
     },
@@ -838,7 +883,11 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       req.respond({ outcome: { outcome: 'cancelled' } });
       return;
     }
-    const request: AcpPermissionRequest = { sessionId, requestId: req.id, toolCall: params.toolCall, options };
+    const request: AcpPermissionRequest = {
+      sessionId, requestId: req.id, toolCall: mergeAnnouncedToolCall(params.toolCall, hooks.announcedToolCall), options,
+      ...(hooks.outerSandbox && { outerSandbox: true as const }),
+      ...(hooks.recentAgentText && { recentAgentText: hooks.recentAgentText }),
+    };
     hooks.pendingPermissions.set(req.id, req);
     hooks.refreshIdle();
 
@@ -1303,4 +1352,68 @@ function estimateEventBytes(item: unknown): number {
     }
   }
   return total;
+}
+
+/** Upper bound on remembered in-flight tool calls of one prompt. */
+const MAX_ANNOUNCED_TOOL_CALLS = 256;
+/** Characters of the agent's latest message kept as the unverified reason of a permission request. */
+const MAX_RECENT_AGENT_TEXT = 500;
+
+/** Keep the latest announced state of each in-flight tool call; finished calls are forgotten. */
+function rememberAnnouncedToolCall(calls: Map<string, Record<string, unknown>>, update: Record<string, unknown>): void {
+  if ((update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') ||
+      typeof update.toolCallId !== 'string') return;
+  const id = update.toolCallId;
+  if (update.status === 'completed' || update.status === 'failed') {
+    calls.delete(id);
+    return;
+  }
+  const { sessionUpdate: _kind, ...fields } = update;
+  const known = update.sessionUpdate === 'tool_call' ? undefined : calls.get(id);
+  calls.delete(id);
+  calls.set(id, { ...known, ...definedFields(fields) });
+  if (calls.size > MAX_ANNOUNCED_TOOL_CALLS) calls.delete(calls.keys().next().value!);
+}
+
+/** ACP tool call updates carry only changed fields; the request's own fields win. */
+function mergeAnnouncedToolCall(toolCall: unknown,
+  announced: ((toolCallId: string) => Record<string, unknown> | undefined) | undefined): unknown {
+  if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) return toolCall;
+  const reported = toolCall as Record<string, unknown>;
+  const known = typeof reported.toolCallId === 'string' ? announced?.(reported.toolCallId) : undefined;
+  return known ? { ...known, ...definedFields(reported) } : toolCall;
+}
+
+function definedFields(value: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(value).filter(([ , field ]) => field !== undefined && field !== null));
+}
+
+/** Only a launch the supervisor certified with a runtime probe counts as an outer sandbox. */
+function isCertifiedOsSandbox(launch: AgentProcessLaunch): boolean {
+  const { evidence } = launch;
+  return launch.status === 'launched' && launch.isolation === 'os-sandbox' && launch.verifiedBy === 'runtime-probe' &&
+    evidence?.probeExecuted === true && evidence.workspaceWrite === true &&
+    evidence.canaryReadDenied === true && evidence.canaryWriteDenied === true;
+}
+
+const WORKSPACE_CHANGING_TOOL_KINDS = new Set(['edit', 'delete', 'move']);
+
+/**
+ * Whether an official ACP `tool_call` update changes files inside the session
+ * workspace. Reads, searches and shell commands are operations, not output.
+ * When the agent reports locations, at least one must lie inside the workspace.
+ */
+export function acpToolCallChangesWorkspace(update: Record<string, unknown>, workdir: string): boolean {
+  if (typeof update.kind !== 'string' || !WORKSPACE_CHANGING_TOOL_KINDS.has(update.kind)) return false;
+  const locations = Array.isArray(update.locations) ? update.locations : [];
+  const paths = locations.flatMap((location: unknown) => {
+    const value = (location as { path?: unknown } | null)?.path;
+    return typeof value === 'string' && value.length > 0 ? [value] : [];
+  });
+  if (paths.length === 0) return true;
+  const root = path.resolve(workdir);
+  return paths.some(candidate => {
+    const relative = path.relative(root, path.resolve(root, candidate));
+    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  });
 }

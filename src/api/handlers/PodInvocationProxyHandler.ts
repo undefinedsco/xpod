@@ -13,7 +13,7 @@ import { isPodAccessFailure } from '../ai-gateway/pod/OwnerPodAccess';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 import type { StoreContext } from '../chatkit/store';
 import { isTerminalRunStatus } from '../runs/RunExecutionBackend';
-import { resolveDataResource, type RunRecordData, type RunStore } from '../runs/store';
+import { isDeviceOwnedRun, resolveDataResource, type RunRecordData, type RunStore } from '../runs/store';
 import { assertCanonicalRunId, type RunProjectionScope } from '../runs/RunProjectionIdentity';
 import {
   SUPERVISOR_CONTROL_RELATIVE_PATH, SUPERVISOR_REVIEWER_RELATIVE_PATH, type SupervisorActionKind, type SupervisorFence,
@@ -38,6 +38,7 @@ import {
   validateReadOnlyPodSparql,
 } from '../runs/PodSparqlQuery';
 import type { SuperAgentHost } from '../runs/SuperAgentHost';
+import { isSwarmWorkerRole } from '../runs/SwarmTierPolicy';
 import {
   clampInheritedBudget,
   mapReviewVerdictToReportOutcome,
@@ -840,10 +841,86 @@ function sameSupervisorScope(left: SupervisorActorScope, right: SupervisorActorS
   return left.taskId === right.taskId && left.threadId === right.threadId;
 }
 
+/**
+ * A woken review Task may read and review only the exact Worker that woke it.
+ *
+ * Both committed Tasks must agree on their parent, while the review Task's
+ * `reverseWake` must name that Worker (and, when supplied, its exact Run).
+ */
+async function isWakingWorker(
+  options: PodInvocationProxyHandlerOptions,
+  scope: SupervisorActorScope,
+  agentId: string,
+  workerTaskId: string,
+  podBaseUrl: string,
+  context: StoreContext,
+  workerRunId?: string,
+): Promise<boolean> {
+  try {
+    const workerTaskResolved = resolveTaskResource(podBaseUrl, workerTaskId);
+    if (!workerTaskResolved.startsWith(`${podBaseUrl}.data/task/`)) return false;
+    const loadCommittedTask = options.store.loadCommittedTask;
+    if (!loadCommittedTask) return false;
+    const scopeTask = await loadCommittedTask.call(options.store, scope.taskId, context);
+    if (!scopeTask || scopeTask.metadata?.agentRole !== 'superagent' ||
+        nonEmptyString(scopeTask.metadata?.agentId) !== agentId) return false;
+    const reverseWake = scopeTask.metadata?.reverseWake;
+    if (!reverseWake || typeof reverseWake !== 'object' || Array.isArray(reverseWake)) return false;
+    const wake = reverseWake as Record<string, unknown>;
+    const sourceTaskRef = nonEmptyString(wake.sourceTaskId);
+    if (!sourceTaskRef) return false;
+    const sourceTaskResolved = resolveTaskResource(podBaseUrl, sourceTaskRef);
+    if (sourceTaskResolved !== workerTaskResolved) return false;
+    if (workerRunId !== undefined && wake.sourceRunId !== workerRunId) return false;
+    const workerTask = await loadCommittedTask.call(options.store, workerTaskId, context);
+    if (!workerTask || workerTask.metadata?.agentRole !== 'worker') return false;
+    const scopeParentRef = nonEmptyString(scopeTask.metadata?.parentTaskId);
+    const workerParentRef = nonEmptyString(workerTask.metadata?.parentTaskId);
+    if (!scopeParentRef || !workerParentRef) return false;
+    const scopeParent = resolveTaskResource(podBaseUrl, scopeParentRef);
+    const workerParent = resolveTaskResource(podBaseUrl, workerParentRef);
+    return scopeParent.startsWith(`${podBaseUrl}.data/task/`) && scopeParent === workerParent;
+  } catch (error) {
+    rethrowIfPodAuthError(error);
+    return false;
+  }
+}
+
 function requireAcceptedWorker(run: RunRecordData): void {
   if (run.deliveryState !== 'accepted' || !run.executionDeviceId || !run.executionAttemptId) {
     throw new ProxyHttpError(409, 'WORKER_NOT_ACCEPTED', 'Worker Run has no accepted execution binding');
   }
+}
+
+/**
+ * The Agent identity an exact committed Run executes as.
+ *
+ * An in-process Run stores its own identity. A Run accepted by a device is
+ * projected without one, so only its committed Task, written by the host that
+ * placed it, can name the role. Neither the token nor the request supplies it.
+ */
+async function committedRunAgent(
+  options: PodInvocationProxyHandlerOptions, run: RunRecordData, podBaseUrl: string, context: StoreContext,
+): Promise<{ agentRole?: unknown; agentId?: unknown }> {
+  const { agentRole, agentId } = run.metadata ?? {};
+  if (agentRole !== undefined || agentId !== undefined || run.deliveryState !== 'accepted') return { agentRole, agentId };
+  const scope = supervisorRunScope(run, podBaseUrl);
+  if (!scope) return {};
+  try {
+    const task = await options.store.loadCommittedTask?.(scope.taskId, context);
+    const role = task?.metadata?.agentRole;
+    return { agentRole: role, agentId: nonEmptyString(task?.metadata?.agentId) ?? (role === 'superagent' ? role : undefined) };
+  } catch (error) {
+    rethrowIfPodAuthError(error);
+    return {};
+  }
+}
+
+async function isCommittedSuperAgentRun(
+  options: PodInvocationProxyHandlerOptions, run: RunRecordData, agentId: string, podBaseUrl: string, context: StoreContext,
+): Promise<boolean> {
+  const agent = await committedRunAgent(options, run, podBaseUrl, context);
+  return agent.agentRole === 'superagent' && agent.agentId === agentId;
 }
 
 function controllerRouteForRun(run: RunRecordData) {
@@ -861,7 +938,7 @@ async function handleScopedSupervisorControl(input: ScopedSupervisorHttpRequest)
   const payload = await readSupervisorPayload(request);
   const context = buildStoreContext(auth);
   const run = await loadCommittedControlRun(options, actor.runId, context);
-  if (run.metadata?.agentRole !== 'superagent' || run.metadata?.agentId !== actor.agentId) {
+  if (!await isCommittedSuperAgentRun(options, run, actor.agentId, podBaseUrl, context)) {
     throw new ProxyHttpError(403, 'SUPERVISOR_SCOPE_MISMATCH', 'Signed Agent identity does not match its committed Run');
   }
   const scope = supervisorRunScope(run, podBaseUrl);
@@ -889,8 +966,7 @@ async function handleScopedSupervisorControl(input: ScopedSupervisorHttpRequest)
     }
     const target = await loadCommittedControlRun(options, targetRunId, context);
     const targetScope = supervisorRunScope(target, podBaseUrl);
-    if (target.id === run.id || target.metadata?.agentRole !== 'superagent' ||
-        target.metadata.agentId !== actor.agentId ||
+    if (target.id === run.id || !await isCommittedSuperAgentRun(options, target, actor.agentId, podBaseUrl, context) ||
         targetScope?.taskId !== scope.taskId || targetScope.threadId !== scope.threadId) {
       throw new ProxyHttpError(403, 'SUPERVISOR_SCOPE_MISMATCH', 'Target Run must match the logical SuperAgent, Task and Thread');
     }
@@ -957,7 +1033,9 @@ async function handleScopedSupervisorControl(input: ScopedSupervisorHttpRequest)
     const workerRunId = nonEmptyString(payload.runId);
     if (!workerRunId) throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'An exact Worker Run is required');
     const worker = await loadScopedWorker(options, workerRunId, podBaseUrl, context, false);
-    if (!sameSupervisorScope(scope, worker.parent)) {
+    const wokenWorker = !sameSupervisorScope(scope, worker.parent) &&
+      await isWakingWorker(options, scope, actor.agentId, worker.worker.taskId, podBaseUrl, context, worker.run.id);
+    if (!sameSupervisorScope(scope, worker.parent) && !wokenWorker) {
       throw new ProxyHttpError(403, 'SUPERVISOR_SCOPE_MISMATCH', 'The Worker Run is outside the parent scope');
     }
     requireAcceptedWorker(worker.run);
@@ -967,8 +1045,9 @@ async function handleScopedSupervisorControl(input: ScopedSupervisorHttpRequest)
     if (result.latestRun?.runId !== worker.run.id) {
       throw new ProxyHttpError(409, 'WORKER_BINDING_CHANGED', 'The original Worker Run is unavailable');
     }
-    if (result.latestRun.status === 'completed' || result.latestRun.status === 'failed' ||
-        result.latestRun.status === 'cancelled') {
+    if (!wokenWorker &&
+        (result.latestRun.status === 'completed' || result.latestRun.status === 'failed' ||
+          result.latestRun.status === 'cancelled')) {
       await apply({ type: 'prune-completed-messages', runId: worker.run.id }).catch(() => undefined);
     }
     sendJson(response, 200, { ...result, deviceId: worker.run.executionDeviceId, attemptId: worker.run.executionAttemptId });
@@ -1054,13 +1133,23 @@ async function admitManagedTaskMutation(
     options: PodInvocationProxyHandlerOptions; actor: AgentActorTokenContext;
     run?: RunRecordData; context: StoreContext; podBaseUrl: string;
     rawBody: string; action: SupervisorActionKind; targetTaskId?: string; targetResource: string;
+    targetRunId?: string;
   },
 ): Promise<AdmittedManagedAction | undefined> {
-  const { options, actor, run, context, podBaseUrl, rawBody, action, targetTaskId, targetResource } = input;
+  const { options, actor, run, context, podBaseUrl, rawBody, action, targetTaskId, targetResource, targetRunId } = input;
   const scope = run && supervisorRunScope(run, podBaseUrl);
   if (!scope) return undefined;
   const fence = await options.superAgentHost.readControllerFence(scope, context);
-  if (!fence) return undefined;
+  if (!fence) {
+    // A device-placed SuperAgent Run is told to claim control first; without a claim it
+    // must not mutate the swarm through the unmanaged path. Other Runs stay unmanaged.
+    if (isDeviceOwnedRun(run) && await isCommittedSuperAgentRun(options, run, actor.agentId, podBaseUrl, context)) {
+      assertSignedControlScope(actor, scope, podBaseUrl);
+      throw new ProxyHttpError(409, 'STALE_SUPERVISOR',
+        'This SuperAgent Run has not claimed control; run `xpod superagent claim --json` first');
+    }
+    return undefined;
+  }
   assertSignedControlScope(actor, scope, podBaseUrl);
   if (!run || fence.instanceId !== supervisorInstance(run.id)) {
     throw new ProxyHttpError(409, 'STALE_SUPERVISOR', 'The SuperAgent ownership generation has changed');
@@ -1069,9 +1158,19 @@ async function admitManagedTaskMutation(
     const target = await options.store.loadCommittedTask?.(targetTaskId, context);
     const parent = nonEmptyString(target?.metadata?.parentTaskId);
     const thread = nonEmptyString(target?.metadata?.parentThreadId);
-    if (!parent || !thread || resolveTaskResource(podBaseUrl, parent) !== scope.taskId ||
-        supervisorThreadId(thread, podBaseUrl) !== scope.threadId) {
-      throw new ProxyHttpError(403, 'SUPERVISOR_SCOPE_MISMATCH', 'The target does not belong to this managed SuperAgent');
+    const parentScopeMatches = Boolean(parent && thread &&
+      resolveTaskResource(podBaseUrl, parent) === scope.taskId &&
+      supervisorThreadId(thread, podBaseUrl) === scope.threadId);
+    if (!parentScopeMatches) {
+      const dataPrefix = `${podBaseUrl}.data/`;
+      const normalizedTargetRunId = targetRunId?.startsWith(dataPrefix)
+        ? targetRunId.slice(dataPrefix.length)
+        : targetRunId;
+      const wokenReview = action === 'review' &&
+        await isWakingWorker(options, scope, actor.agentId, targetTaskId, podBaseUrl, context, normalizedTargetRunId);
+      if (!wokenReview) {
+        throw new ProxyHttpError(403, 'SUPERVISOR_SCOPE_MISMATCH', 'The target does not belong to this managed SuperAgent');
+      }
     }
   }
   const digest = digestString(rawBody);
@@ -1289,6 +1388,15 @@ async function handleScopedTaskMutation(input: {
   if (executionDeviceId && (executionDeviceId.length > 256 || waitForCompletion === true)) {
     throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'A placed Worker requires a device and background dispatch');
   }
+  const rawSwarmRole = nonEmptyString(metaFields.swarmRole);
+  const modelTier = nonEmptyString(metaFields.modelTier);
+  if (rawSwarmRole !== undefined && !isSwarmWorkerRole(rawSwarmRole)) {
+    throw new ProxyHttpError(
+      400,
+      'INVALID_ARGUMENT',
+      `Invalid swarmRole "${rawSwarmRole}"; expected builder, verifier, or scout`,
+    );
+  }
   const managed = await admitManagedTaskMutation({
     options, actor, context: storeContext, podBaseUrl, run: authoritative.run,
     rawBody, action: 'dispatch', targetResource: taskDocUrl,
@@ -1309,6 +1417,8 @@ async function handleScopedTaskMutation(input: {
     disallowedTools: sanitizedDisallowed,
     model: nonEmptyString(metaFields.model),
     runner: nonEmptyString(metaFields.runner),
+    ...(rawSwarmRole ? { swarmRole: rawSwarmRole } : {}),
+    ...(modelTier ? { modelTier } : {}),
     ...(executionDeviceId && { executionDeviceId }),
     agentRole: 'worker',
     parentTaskId: authoritative.taskId,
@@ -1333,6 +1443,8 @@ async function handleScopedTaskMutation(input: {
     runId: result.runId,
     ownedPaths: result.ownedPaths,
     supersedesTaskId: result.supersedesTaskId,
+    ...(rawSwarmRole ? { swarmRole: rawSwarmRole } : {}),
+    ...(modelTier ? { modelTier } : {}),
   })}`);
 
   response.setHeader('Location', location);
@@ -1450,10 +1562,11 @@ async function handleScopedReportWrite(input: {
   });
 
   const managedReview = await admitManagedTaskMutation({ options, actor, context: storeContext, podBaseUrl, run: authoritative.run,
-    rawBody, action: 'review', targetTaskId: taskId, targetResource: reportDocUrl });
+    rawBody, action: 'review', targetTaskId: taskId, targetResource: reportDocUrl, ...(runId ? { targetRunId: runId } : {}) });
   const result = await options.superAgentHost.submitReviewReport({
     taskId,
     ...(runId ? { runId } : {}),
+    callerRunId: actor.runId,
     reviewerAgentId: actor.agentId,
     verdict,
     reportOutcome: mapReviewVerdictToReportOutcome(verdict),

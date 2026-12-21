@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
@@ -10,6 +11,7 @@ import {
   buildSeatbeltProfile,
   type AgentProcessBlock,
   type AgentProcessLaunch,
+  directLoopbackEnv,
   type AgentProcessPolicy,
   type SandboxCapability,
 } from '../../../src/api/runs/AgentProcessSupervisor';
@@ -427,6 +429,20 @@ describe('buildSeatbeltProfile', () => {
     expect(profile).toContain('(allow mach-lookup (global-name "com.apple.system.logger")');
   });
 
+  it.runIf(process.platform === 'darwin')('lets developer-tool shims read the xcrun cache but never write it', () => {
+    const workspace = makeWorkspace();
+    const profile = buildSeatbeltProfile({
+      workdir: workspace.workdir,
+      sessionDir: workspace.sessionDir,
+      readOnlyPaths: [],
+      executablePath: FIXTURE_AGENT,
+      isolateNetwork: true,
+    });
+    const cacheLines = profile.split('\n').filter((line) => line.includes('/xcrun_db"'));
+    expect(cacheLines.length).toBeGreaterThan(0);
+    expect(cacheLines.every((line) => line.startsWith('(allow file-read* '))).toBe(true);
+  });
+
   it('escapes quotes so a crafted path cannot inject rules', () => {
     const workspace = makeWorkspace();
     const profile = buildSeatbeltProfile({
@@ -580,6 +596,73 @@ describe.runIf(HOST_CAPABILITY.supported)('AgentProcessSupervisor real launch', 
     expect(mcpHop.parent).toBe(mcpLauncher.pid);
     expect(mcpLauncher.pid).not.toBe(mcpHop.pid);
     expect(numericField(readLegReport(workspace, 'mcp'), 'parent')).toBe(mcpHop.pid);
+  }, 60_000);
+
+  it.each([
+    [ 'no exclusions', {}, '127.0.0.1,localhost', '127.0.0.1,localhost' ],
+    [ 'one spelling', { NO_PROXY: '', no_proxy: 'localhost, corp.invalid' },
+      'localhost,corp.invalid,127.0.0.1', 'localhost,corp.invalid,127.0.0.1' ],
+    [ 'both spellings', { NO_PROXY: 'a.invalid', no_proxy: 'b.invalid' }, 'a.invalid,127.0.0.1,localhost', 'b.invalid,127.0.0.1,localhost' ],
+    [ 'everything excluded', { NO_PROXY: '*' }, '*', '*' ],
+  ])('adds loopback to the host proxy exclusions: %s', (_name, host, upper, lower) => {
+    expect(directLoopbackEnv(host)).toEqual({ NO_PROXY: upper, no_proxy: lower });
+  });
+
+  it.runIf(process.platform === 'darwin' && fs.existsSync('/usr/bin/git'))(
+    'runs the macOS git shim without xcrun cache errors',
+    async (ctx) => {
+      const workspace = makeWorkspace();
+      const policy = fixturePolicy(workspace);
+      const launch = await launchOnThisHost(ctx, workspace, {
+        ...policy,
+        descriptor: { ...policy.descriptor, args: [ '--run-git', '/usr/bin/git' ] },
+      });
+      if (!launch) return;
+      try {
+        expect((await launch.completed).code).toBe(0);
+      } finally {
+        await launch.terminate();
+      }
+      expect(fs.readFileSync(path.join(workspace.workdir, 'git-stdout.txt'), 'utf8')).toMatch(/^git version /u);
+      // xcrun keeps its cache in the per-user Darwin temp dir, not TMPDIR. With a host cache
+      // present the shim reads it and prints nothing; without one it still runs the tool.
+      const userTemp = execFileSync('/usr/bin/getconf', [ 'DARWIN_USER_TEMP_DIR' ], { encoding: 'utf8' }).trim();
+      if (fs.existsSync(path.join(userTemp, 'xcrun_db'))) {
+        expect(fs.readFileSync(path.join(workspace.workdir, 'git-stderr.txt'), 'utf8')).toBe('');
+      }
+    },
+    60_000,
+  );
+
+  it.runIf(fs.existsSync('/usr/bin/curl'))('reaches a loopback service directly although the host sets a proxy', async (ctx) => {
+    const requests: string[] = [];
+    const server = createServer((request, response) => {
+      requests.push(request.url ?? '');
+      response.end('ok');
+    });
+    server.listen(0, '127.0.0.1');
+    try {
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Expected a loopback HTTP listener');
+      const loopback = `http://127.0.0.1:${address.port}`;
+      vi.stubEnv('http_proxy', loopback);
+      const workspace = makeWorkspace();
+      const policy = fixturePolicy(workspace);
+      const launch = await launchOnThisHost(ctx, workspace, {
+        ...policy, directLoopback: true,
+        descriptor: { ...policy.descriptor, args: ['--check-routes', 'http://xpod-egress.invalid/proxied', loopback + '/direct'] },
+      });
+      if (!launch) return;
+      try {
+        expect((await launch.completed).code).toBe(0);
+        expect(requests).toEqual([ 'http://xpod-egress.invalid/proxied', '/direct' ]);
+      } finally {
+        await launch.terminate();
+      }
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
   }, 60_000);
 
   it.runIf(fs.existsSync('/usr/bin/curl'))('routes sandboxed requests through the host proxy and honors NO_PROXY', async (ctx) => {

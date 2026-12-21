@@ -62,18 +62,26 @@ export interface SolidTokenResult {
   expiresAt: Date;
 }
 
-/** @deprecated Use authenticate() instead. */
-export async function getAccessToken(
+export type ClientTokenOutcome =
+  | { status: 'ok'; token: SolidTokenResult }
+  /** The server answered and refused: the credentials are wrong or revoked. */
+  | { status: 'rejected' }
+  /** No usable answer (network error or 5xx): says nothing about the credentials. */
+  | { status: 'unreachable'; cause?: unknown };
+
+/** Client-credentials exchange that keeps "refused" apart from "could not ask". */
+export async function requestClientCredentialsToken(
   clientId: string,
   clientSecret: string,
   baseUrl: string,
-): Promise<SolidTokenResult | null> {
+): Promise<ClientTokenOutcome> {
   try {
     const base = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
     const res = await fetch(`${base}.well-known/openid-configuration`);
-    if (!res.ok) return null;
+    if (res.status >= 500) return { status: 'unreachable' };
+    if (!res.ok) return { status: 'rejected' };
     const config = (await res.json()) as { token_endpoint?: string };
-    if (!config.token_endpoint) return null;
+    if (!config.token_endpoint) return { status: 'rejected' };
 
     const tokenRes = await fetch(config.token_endpoint, {
       method: 'POST',
@@ -85,22 +93,36 @@ export async function getAccessToken(
       }).toString(),
     });
 
-    if (!tokenRes.ok) return null;
+    if (tokenRes.status >= 500) return { status: 'unreachable' };
+    if (!tokenRes.ok) return { status: 'rejected' };
     const data = (await tokenRes.json()) as { access_token?: string; expires_in?: unknown };
-    if (!data.access_token) return null;
+    if (!data.access_token) return { status: 'rejected' };
 
     const expiresIn = typeof data.expires_in === 'number' && Number.isFinite(data.expires_in) && data.expires_in > 0
       ? data.expires_in : 0;
 
     return {
-      accessToken: data.access_token,
-      tokenType: 'Bearer',
-      // An unadvertised lifetime permits this request, but never token reuse.
-      expiresAt: new Date(Date.now() + expiresIn * 1000),
+      status: 'ok',
+      token: {
+        accessToken: data.access_token,
+        tokenType: 'Bearer',
+        // An unadvertised lifetime permits this request, but never token reuse.
+        expiresAt: new Date(Date.now() + expiresIn * 1000),
+      },
     };
-  } catch {
-    return null;
+  } catch (cause) {
+    return { status: 'unreachable', cause };
   }
+}
+
+/** @deprecated Use authenticate() instead. */
+export async function getAccessToken(
+  clientId: string,
+  clientSecret: string,
+  baseUrl: string,
+): Promise<SolidTokenResult | null> {
+  const outcome = await requestClientCredentialsToken(clientId, clientSecret, baseUrl);
+  return outcome.status === 'ok' ? outcome.token : null;
 }
 
 /** @deprecated Use session.fetch() from authenticate() instead. */

@@ -1,6 +1,32 @@
+import os from 'node:os';
+import { getLoggerFor } from 'global-logger-factory';
 import { AcpRunner } from '../chatkit/runtime/AcpRunner';
 import type { AgentProcessLaunch } from './AgentProcessSupervisor';
 import { acpSessionRestoreCapabilities, REQUIRED_ACP_CAPABILITIES, type AcpCapability } from './AgentRuntimeTypes';
+
+const logger = getLoggerFor('AcpCapabilityNegotiation');
+const PROBE_STDERR_LOG_LIMIT = 600;
+
+/**
+ * Log-only summary of a failed probe's stderr: truncated, user directories collapsed to `~`
+ * and token-shaped strings removed. Never returned in capability status and never written to
+ * the Pod, so operators can diagnose a launch failure without it leaving the host.
+ */
+export function summarizeProbeStderr(stderr: string, homeDir: string = os.homedir()): string {
+  let text = stderr.trim();
+  if (homeDir && homeDir !== '/') {
+    text = text.split(homeDir).join('~');
+  }
+  text = text
+    .replace(/\/(?:Users|home)\/[^/\s'"`:)]+/gu, '~')
+    .replace(/[A-Za-z]:\\Users\\[^\\\s'"`:)]+/gu, '~')
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/giu, '$1[redacted]@')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gu, 'Bearer [redacted]')
+    .replace(/\b(?:sk|ghp|gho|xox[bap]|npm)[-_][A-Za-z0-9_-]{12,}/gu, '[redacted]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu, '[redacted]')
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/gu, '[redacted]');
+  return text.length <= PROBE_STDERR_LOG_LIMIT ? text : `${text.slice(0, PROBE_STDERR_LOG_LIMIT)}…`;
+}
 
 const INITIALIZE_FRAME_LIMIT_BYTES = 64 * 1024;
 const KNOWN_AGENT_CAPABILITY_KEYS: ReadonlySet<string> = new Set([
@@ -85,7 +111,11 @@ export async function negotiateAcpCapabilities(
   | { ok: false; failure: AcpNegotiationFailure; reason: string }
 > {
   const handshake = await initialize(launch, timeoutMs);
-  if (!handshake.ok) return handshake;
+  if (!handshake.ok) {
+    const stderr = summarizeProbeStderr(launch.readStderr());
+    logger.warn(`ACP probe failed (${handshake.failure}): ${handshake.reason}${stderr === '' ? '' : `; stderr: ${stderr}`}`);
+    return handshake;
+  }
   const { protocolVersion, agentCapabilities } = handshake.result;
   if (protocolVersion !== 1) {
     // Only an answered, explicit integer version is an established incompatibility.

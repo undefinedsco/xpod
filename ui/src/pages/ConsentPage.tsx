@@ -94,12 +94,20 @@ interface PickWebIdResponse {
   message?: string;
   webIds?: unknown;
   entries?: unknown;
+  accountWebIds?: unknown;
+}
+
+type AccountWebIds = 'none' | 'present' | 'unknown';
+
+function parseAccountWebIds(value: unknown): AccountWebIds {
+  return value === 'none' || value === 'present' || value === 'unknown' ? value : 'unknown';
 }
 
 interface ParsedPickWebIdResponse {
   exactBindings: StorageBinding[];
   rawIds: string[];
   hasExplicitEmptyEntries: boolean;
+  accountWebIds: AccountWebIds;
 }
 
 /** The application's host for the consent header: its client_uri, else its client_id when that is a URL. */
@@ -164,6 +172,7 @@ function parsePickWebIdResponse(data: PickWebIdResponse): ParsedPickWebIdRespons
     exactBindings: resolveConsentStorageBindings(data.entries, rawIds),
     rawIds,
     hasExplicitEmptyEntries: data.entries.length === 0,
+    accountWebIds: parseAccountWebIds(data.accountWebIds),
   };
 }
 
@@ -174,6 +183,7 @@ export function ConsentPage() {
   const [clientInfo, setClientInfo] = useState<ConsentClientInfo | null>(null);
   const [currentWebId, setCurrentWebId] = useState<string | null>(null);
   const [webIds, setWebIds] = useState<string[]>([]);
+  const [accountWebIds, setAccountWebIds] = useState<AccountWebIds>('unknown');
   const [consentBindings, setConsentBindings] = useState<StorageBinding[]>([]);
   const [selectedStorageUrl, setSelectedStorageUrl] = useState('');
   const [storageSelection, setStorageSelection] = useState<XpodStorageSelectionState>({ status: 'loading' });
@@ -245,6 +255,7 @@ export function ConsentPage() {
     preferredBinding?: StorageBinding,
     options: { allowPrebind?: boolean } = {},
   ): Promise<string[]> => {
+    setAccountWebIds('unknown');
     let activeTransaction: WebIdLoginTransaction | undefined;
     try {
       activeTransaction = transactionStore?.readSinglePending();
@@ -304,7 +315,8 @@ export function ConsentPage() {
     }
 
     const pickData = await pickRes.json().catch(() => ({})) as PickWebIdResponse;
-    const { exactBindings, rawIds, hasExplicitEmptyEntries } = parsePickWebIdResponse(pickData);
+    const { exactBindings, rawIds, hasExplicitEmptyEntries, accountWebIds: nextAccountWebIds } = parsePickWebIdResponse(pickData);
+    setAccountWebIds(nextAccountWebIds);
     if (exactBindings.length === 0 && hasExplicitEmptyEntries) {
       const currentProvisionCode = await resolveProvisionCodeForCurrentScope(provisionCode);
       setProvisionCode(currentProvisionCode);
@@ -749,6 +761,17 @@ export function ConsentPage() {
   const consentScopes = useMemo(() => resolveConsentScopes(clientInfo), [clientInfo]);
   const wording = resolvePodSignInCopy('zh-CN');
   const serviceHost = window.location.host;
+  const noWebIdCopy = accountWebIds === 'present'
+    ? {
+      noWebIdTitle: xpodConsentCopy.noWebIdPresentTitle,
+      noWebIdLead: xpodConsentCopy.noWebIdPresentLead,
+    }
+    : accountWebIds === 'unknown'
+      ? {
+        noWebIdTitle: xpodConsentCopy.noWebIdUnknownTitle,
+        noWebIdLead: xpodConsentCopy.noWebIdUnknownLead,
+      }
+      : undefined;
   const consentWebIds = displayOptions.map((option) => {
     const binding = displayBindings.find((candidate) => storageBindingKey(candidate) === option.id);
     const kind = xpodStorageLocationKind(option.storageUrl);
@@ -821,14 +844,16 @@ export function ConsentPage() {
       {!needsSignIn && !interactionExpired ? (waiting ? (
         <WebAccountRestoringView label={xpodConsentCopy.restoring} />
       ) : showNoPodStorage ? (
-        // WebID 和 Pod 绑定：授权页"缺 Pod"就是账号还没有任何 WebID。这里可以起名并创建，
-        // 创建走轻量快速创建页（受守卫的一次性续接）；也可去账号页存到边缘设备，或拒绝。
+        // 没有可用绑定不代表账号没有任何 WebID：可能已有 WebID 但数据存在别处，
+        // 也可能状态不明确。这里可以起名并创建，创建走轻量快速创建页（受守卫的一次性续接）；
+        // 也可去账号页存到边缘设备，或拒绝。
         <>
           <IdpNoWebIdView
             serviceName="Xpod"
             serviceHost={serviceHost}
             serviceIcon={<XpodDeploymentIdentity />}
             appName={clientName}
+            copy={noWebIdCopy}
             error={firstPodError ?? undefined}
             pending={isSubmitting}
             onCreate={handleGoToCreatePod}

@@ -238,6 +238,8 @@ export type ReportOutcomeValue = 'accepted' | 'rejected' | 'change_requested';
 export interface SubmitReviewReportHostInput {
   taskId: string;
   runId?: string;
+  /** The Run submitting the report, whose output this counts as. */
+  callerRunId?: string;
   reviewerAgentId: string;
   verdict: ReviewReportVerdict;
   reportOutcome: ReportOutcomeValue;
@@ -880,6 +882,7 @@ export function createSuperAgentCustomTools(
       const result = await host.submitReviewReport({
         taskId,
         runId: params.runId?.trim() || undefined,
+        callerRunId: ctx.runId,
         reviewerAgentId: ctx.agentId,
         verdict,
         reportOutcome,

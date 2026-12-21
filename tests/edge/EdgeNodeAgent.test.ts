@@ -28,6 +28,35 @@ describe('EdgeNodeAgent P2P raw TCP route advertisement', () => {
     vi.unstubAllGlobals();
   });
 
+  it('reports the public route state in heartbeat metadata and tolerates a failing reader', async () => {
+    const publicRoute = vi.fn()
+      .mockResolvedValueOnce({ configured: false, available: false })
+      .mockRejectedValue(new Error('api child down'));
+    agent = new EdgeNodeAgent();
+    await agent.start({
+      signalEndpoint: 'https://cluster.example/api/signal',
+      nodeId: 'node-1',
+      nodeToken: 'node-token',
+      baseUrl: 'https://node-1.pods.example/',
+      enableNetworkDetection: false,
+      intervalMs: 1000,
+      publicRoute,
+    });
+
+    await vi.waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+    const first = JSON.parse((fetch as any).mock.calls[0][1].body);
+    expect(first.metadata.publicRoute).toEqual({ configured: false, available: false });
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+    const second = JSON.parse((fetch as any).mock.calls[1][1].body);
+    expect(second.metadata?.publicRoute).toBeUndefined();
+  });
+
   it('advertises a managed raw TCP p2p route in heartbeat metadata when p2p is enabled', async () => {
     const signaling: P2PSignalingClient = {
       createP2PSession: vi.fn(),

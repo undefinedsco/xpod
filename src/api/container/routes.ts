@@ -25,6 +25,7 @@ import { registerEdgeNodeSignalRoutes } from '../handlers/EdgeNodeSignalHandler'
 import { registerReachabilityRoutes } from '../handlers/ReachabilityHandler';
 import { createPodOwnershipNodeAccessResolver } from '../../edge/reachability/NodeAccessResolver';
 import { buildPublicAccessRoutes } from '../../edge/reachability/RouteSetBuilder';
+import type { PublicRouteState } from '../../edge/reachability/PublicRouteState';
 import { registerNodeRoutes } from '../handlers/NodeHandler';
 import { registerChatRoutes } from '../handlers/ChatHandler';
 import { registerSubdomainRoutes } from '../handlers/SubdomainHandler';
@@ -168,6 +169,7 @@ export function registerRoutes(container: AwilixContainer<ApiContainerCradle>): 
         resolveAcpDevice: receiver.resolveAcpDevice ?? (acp ? (scope, executor) => acp.resolve(scope, executor) : undefined),
         gatewayProxySecret: config.gatewayAdminProxyAuthSecret,
         readAcpHistory: receiver.readAcpHistory ?? acp?.readSessionHistory.bind(acp),
+        readApprovalDetail: receiver.readApprovalDetail ?? acp?.readApprovalDetail.bind(acp),
         checkAcpContinuation: receiver.checkAcpContinuation ?? acp?.checkContinuation.bind(acp),
         // The provider that owns the assigned runner re-leases the installation's
         // own task grant and reads through the device-bound store. The caller's
@@ -592,11 +594,9 @@ function registerSharedRoutes(
   try {
     const quotaService = new DrizzleQuotaService({ identityDbUrl: config.databaseUrl });
     const usageRepo = new UsageRepository(container.resolve('db'));
-    registerQuotaRoutes(server, { quotaService, usageRepo });
-    registerUsageRoutes(server, {
-      usageRepo,
-      ownershipResolver: createPodLookupUsageOwnershipResolver(podLookupRepository),
-    });
+    const ownershipResolver = createPodLookupUsageOwnershipResolver(podLookupRepository);
+    registerQuotaRoutes(server, { quotaService, usageRepo, ownershipResolver, accountRoleRepository });
+    registerUsageRoutes(server, { usageRepo, ownershipResolver });
     console.log('[Shared] Quota & Usage routes registered');
   } catch (error) {
     console.log(`[Shared] Quota & Usage routes not registered: ${error}`);
@@ -851,6 +851,8 @@ function registerLocalRoutes(
     const config = container.resolve('config') as ApiContainerConfig;
     const statusTunnelProvider = (container.resolve('localTunnelProvider', { allowUnregistered: true })
       ?? container.resolve('tunnelProvider', { allowUnregistered: true })) as TunnelProvider | undefined;
+    const statusDdnsManager = resolveDdnsManager(container);
+    const readPublicRoute = (): PublicRouteState => readLocalPublicRouteState(statusTunnelProvider, statusDdnsManager);
     registerProvisionStatusRoute(server, {
       cloudUrl: config.cloudApiEndpoint,
       nodeId: config.nodeId,
@@ -869,22 +871,10 @@ function registerLocalRoutes(
         ?? process.env.SAKURA_TOKEN,
       cloudBaseUrl: config.oidcIssuer || config.cloudApiEndpoint,
       provisionCode: process.env.XPOD_PROVISION_CODE ?? config.provisionCode,
-      // A configured tunnel only becomes a public route once its provider
-      // reports a proxy-ready endpoint; clients use this to decide whether a
-      // canonical request can leave the machine at all.
-      readPublicRoute: () => {
-        if (!statusTunnelProvider) {
-          return { configured: false, available: false };
-        }
-        const status = statusTunnelProvider.getStatus();
-        const endpoint = status.endpoint ?? statusTunnelProvider.getEndpoint();
-        return {
-          configured: true,
-          available: Boolean(status.connected),
-          ...(statusTunnelProvider.name ? { provider: statusTunnelProvider.name } : {}),
-          ...(endpoint ? { endpoint } : {}),
-        };
-      },
+      // A configured tunnel (or a DDNS record pointing at a public address)
+      // only becomes a public route once it is proxy-ready; clients use this to
+      // decide whether a canonical request can leave the machine at all.
+      readPublicRoute,
       persistState: createLocalSetupProvisionStateWriter(
         config.localSetupPath,
         config.localSetupProviderId,
@@ -894,10 +884,12 @@ function registerLocalRoutes(
       // whenever a provider confirms one that is not simply the canonical URL.
       readAccessRoutes: () => {
         const status = statusTunnelProvider?.getStatus();
+        const publicRoute = readPublicRoute();
         const publicUrl = process.env.XPOD_PUBLIC_URL ?? config.publicUrl ?? process.env.CSS_BASE_URL;
         return buildPublicAccessRoutes({
           canonicalUrl: publicUrl,
-          publicRouteAvailable: Boolean(status?.connected),
+          publicRouteAvailable: publicRoute.available,
+          publicRouteConfigured: publicRoute.configured,
           tunnelEndpoint: status?.endpoint ?? statusTunnelProvider?.getEndpoint(),
         });
       },
@@ -921,6 +913,32 @@ function readPositiveInteger(value: string | undefined): number | undefined {
  * The DDNS manager is optional: a node without `XPOD_NODE_TOKEN` registers no
  * DDNS routes and reports its public route as unknowable rather than failed.
  */
+/**
+ * One answer to "does this node have a public entry": a tunnel provider, or a
+ * DDNS record that points directly at a public address. The status route, the
+ * heartbeat and the access routes all read it, so they cannot disagree.
+ */
+export function readLocalPublicRouteState(
+  tunnelProvider: TunnelProvider | undefined,
+  ddnsManager: Pick<DdnsManager, 'getStatus'> | undefined,
+): PublicRouteState {
+  if (tunnelProvider) {
+    const status = tunnelProvider.getStatus();
+    const endpoint = status.endpoint ?? tunnelProvider.getEndpoint();
+    return {
+      configured: true,
+      available: Boolean(status.connected),
+      ...(tunnelProvider.name ? { provider: tunnelProvider.name } : {}),
+      ...(endpoint ? { endpoint } : {}),
+    };
+  }
+  const ddns = ddnsManager?.getStatus();
+  if (ddns?.allocated && ddns.mode === 'direct') {
+    return { configured: true, available: true, provider: 'ddns' };
+  }
+  return { configured: false, available: false };
+}
+
 function resolveDdnsManager(container: AwilixContainer<ApiContainerCradle>): DdnsManager | undefined {
   try {
     return container.resolve('ddnsManager', { allowUnregistered: true }) as DdnsManager | undefined;
