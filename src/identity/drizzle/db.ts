@@ -558,6 +558,7 @@ function ensureSqliteTables(sqlite: SqliteDdlExecutor): void {
       tokens_used INTEGER NOT NULL DEFAULT 0,
       compute_limit_seconds INTEGER,
       token_limit_monthly INTEGER,
+      cloud_execution INTEGER,
       period_start INTEGER,
       updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
       PRIMARY KEY (scope_type, scope_id)
@@ -588,6 +589,7 @@ function migrateSqliteColumns(sqlite: SqliteDdlExecutor): void {
   addColumn('identity_usage', 'compute_limit_seconds', 'INTEGER');
   addColumn('identity_usage', 'token_limit_monthly', 'INTEGER');
   addColumn('identity_usage', 'period_start', 'INTEGER');
+  addColumn('identity_usage', 'cloud_execution', 'INTEGER');
 }
 
 /**
@@ -618,6 +620,7 @@ async function migratePgColumns(pool: { query: (sql: string) => Promise<any> }):
   await addColumn('identity_usage', 'compute_limit_seconds', 'BIGINT');
   await addColumn('identity_usage', 'token_limit_monthly', 'BIGINT');
   await addColumn('identity_usage', 'period_start', 'TIMESTAMP WITH TIME ZONE');
+  await addColumn('identity_usage', 'cloud_execution', 'INTEGER');
 
 }
 
@@ -637,6 +640,7 @@ async function ensurePostgresTables(pool: Pool): Promise<void> {
       tokens_used BIGINT NOT NULL DEFAULT 0,
       compute_limit_seconds BIGINT,
       token_limit_monthly BIGINT,
+      cloud_execution INTEGER,
       period_start TIMESTAMPTZ,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       PRIMARY KEY (scope_type, scope_id)

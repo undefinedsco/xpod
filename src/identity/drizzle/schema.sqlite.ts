@@ -13,6 +13,8 @@ export const usage = sqliteTable('identity_usage', {
   tokensUsed: integer('tokens_used').notNull().default(0),
   computeLimitSeconds: integer('compute_limit_seconds'),
   tokenLimitMonthly: integer('token_limit_monthly'),
+  /** Local capability override: 1 enables, 0 denies, NULL defers to the entitlement. */
+  cloudExecution: integer('cloud_execution'),
   periodStart: integer('period_start'),
   updatedAt: integer('updated_at').notNull().$defaultFn(() => Math.floor(Date.now() / 1000)),
 }, (table) => [

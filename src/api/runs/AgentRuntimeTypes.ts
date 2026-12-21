@@ -21,6 +21,9 @@ const TASK_EXECUTOR_REASON_CODES: ReadonlySet<string> = new Set([
   'probe-inconclusive',
   'auth-unconfirmed',
   'scope-missing',
+  'entitlement-required',
+  'quota-exhausted',
+  'concurrency-limit',
 ] satisfies TaskExecutorReasonCode[]);
 
 export function isTaskExecutorReasonCode(value: unknown): value is TaskExecutorReasonCode {

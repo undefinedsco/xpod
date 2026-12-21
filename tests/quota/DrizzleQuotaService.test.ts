@@ -13,6 +13,7 @@ const usageRepoInstances: Array<{
   setPodBandwidthLimit: ReturnType<typeof vi.fn>;
   setPodComputeLimit: ReturnType<typeof vi.fn>;
   setPodTokenLimit: ReturnType<typeof vi.fn>;
+  setAccountCloudExecution: ReturnType<typeof vi.fn>;
 }> = [];
 
 const accountRepoInstances: Array<{
@@ -36,6 +37,7 @@ vi.mock('../../src/storage/quota/UsageRepository', () => ({
       setPodBandwidthLimit: vi.fn(),
       setPodComputeLimit: vi.fn(),
       setPodTokenLimit: vi.fn(),
+      setAccountCloudExecution: vi.fn(),
     };
     usageRepoInstances.push(instance);
     return instance;
@@ -211,5 +213,26 @@ describe('DrizzleQuotaService', () => {
       storageLimitBytes: 2048,
     })).rejects.toThrow('Pod pod-missing not found or has no associated account');
     expect(usageRepo.setPodStorageLimit).not.toHaveBeenCalled();
+  });
+
+  it('cloudExecution: 本地覆盖 > entitlement > 默认不开放，且没有环境变量默认值', async () => {
+    process.env.XPOD_DEFAULT_COMPUTE_LIMIT_SECONDS = '100';
+    const entitlementProvider = createEntitlementProvider();
+    const service = new DrizzleQuotaService({ identityDbUrl: 'postgres://localhost/test', entitlementProvider });
+    const usageRepo = last(usageRepoInstances);
+
+    usageRepo.getAccountUsage.mockResolvedValueOnce(undefined);
+    await expect(service.getAccountCapabilities('acc-1')).resolves.toEqual({ cloudExecution: false });
+
+    usageRepo.getAccountUsage.mockResolvedValueOnce({ cloudExecution: null });
+    entitlementProvider.getAccountEntitlement.mockResolvedValueOnce({ accountId: 'acc-1', quota: {}, capabilities: { cloudExecution: true } });
+    await expect(service.getAccountCapabilities('acc-1')).resolves.toEqual({ cloudExecution: true });
+
+    usageRepo.getAccountUsage.mockResolvedValueOnce({ cloudExecution: false });
+    entitlementProvider.getAccountEntitlement.mockResolvedValueOnce({ accountId: 'acc-1', quota: {}, capabilities: { cloudExecution: true } });
+    await expect(service.getAccountCapabilities('acc-1')).resolves.toEqual({ cloudExecution: false });
+
+    usageRepo.getAccountUsage.mockResolvedValueOnce({ cloudExecution: true });
+    await expect(service.getAccountCapabilities('acc-1')).resolves.toEqual({ cloudExecution: true });
   });
 });
