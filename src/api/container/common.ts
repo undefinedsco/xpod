@@ -1234,9 +1234,12 @@ export function registerCommonServices(
       });
     }).singleton(),
 
-    staleRunWatchdog: asFunction(({ chatKitStore, runExecutionBackend }: ApiContainerCradle) => {
+    staleRunWatchdog: asFunction(({ chatKitStore, runExecutionBackend, superAgentHost }: ApiContainerCradle) => {
       return new StaleRunWatchdog({
         store: chatKitStore,
+        onNoProgress: async (notice, context) => {
+          await superAgentHost.handleWorkerStalled(notice, context);
+        },
         onRunFinished: async (event, context) => {
           await runExecutionBackend.emitRunFinished(event, context);
         },

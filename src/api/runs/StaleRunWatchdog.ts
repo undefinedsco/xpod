@@ -3,6 +3,14 @@ import type { StoreContext } from '../chatkit/store';
 import { generateId, nowTimestamp } from '../chatkit/types';
 import { TaskStatus, TaskTriggerKind } from '../tasks/schema';
 import type { TaskRecordData, TaskStore } from '../tasks/store';
+import { cancelRun } from './RunCancellation';
+import {
+  NO_PROGRESS_REASON,
+  NO_PROGRESS_RECLAIM_SECONDS,
+  NO_PROGRESS_REMIND_SECONDS,
+  sharedRunActivity,
+  type RunActivityRegistry,
+} from './RunActivityRegistry';
 import { updateRunApprovalSession, type RunApprovalStore } from './RunApproval';
 import type { RunFinishedCallback } from './RunExecutionBackend';
 import { buildRunFinishedEvent } from './RunFinishedEvent';
@@ -20,6 +28,21 @@ export const DEFAULT_MAX_RECOVERIES_PER_SWEEP = 50;
 export const WATCHDOG_LEASE_EXPIRED_ERROR = 'Run lease expired (stale run recovered by watchdog)';
 
 export type { StaleRunReason };
+
+export interface NoProgressNotice {
+  run: RunRecordData;
+  kind: 'reminder' | 'reclaimed';
+  sequence: number;
+  runningSeconds: number;
+  idleSeconds: number;
+  operations: number;
+  outputs: number;
+}
+
+export interface NoProgressResult {
+  runId: string;
+  action: 'reminded' | 'reclaimed';
+}
 
 export interface StaleRunRecoveryResult {
   runId: string;
@@ -48,6 +71,10 @@ export interface StaleRunWatchdogOptions<TContext = StoreContext> {
   fallbackStaleTimeoutSeconds?: number;
   /** Maximum number of stale Runs recovered per sweep call. Defaults to 50. */
   maxRecoveriesPerSweep?: number;
+  /** Progress ledger of the devices in this process. Defaults to the process-wide one. */
+  activity?: RunActivityRegistry;
+  /** Tell the dispatching SuperAgent that a Worker stalled or was reclaimed. */
+  onNoProgress?: (notice: NoProgressNotice, context: TContext) => Promise<void> | void;
 }
 
 /**
@@ -66,11 +93,15 @@ export class StaleRunWatchdog<TContext = StoreContext> {
   private readonly onRunCancel?: (runId: string) => Promise<void> | void;
   private readonly fallbackStaleTimeoutSeconds: number;
   private readonly maxRecoveriesPerSweep: number;
+  private readonly activity: RunActivityRegistry;
+  private readonly onNoProgress?: StaleRunWatchdogOptions<TContext>['onNoProgress'];
 
   public constructor(options: StaleRunWatchdogOptions<TContext>) {
     this.store = options.store;
     this.onRunFinished = options.onRunFinished;
     this.onRunCancel = options.onRunCancel;
+    this.activity = options.activity ?? sharedRunActivity;
+    this.onNoProgress = options.onNoProgress;
     this.fallbackStaleTimeoutSeconds = Math.max(
       1,
       Math.floor(options.fallbackStaleTimeoutSeconds ?? DEFAULT_FALLBACK_STALE_TIMEOUT_SECONDS),
@@ -97,6 +128,12 @@ export class StaleRunWatchdog<TContext = StoreContext> {
 
     const now = options?.now ?? nowTimestamp();
     const recoveries: StaleRunRecoveryResult[] = [];
+
+    try {
+      await this.sweepNoProgress(runningRuns, now, context);
+    } catch (error) {
+      this.logger.warn(`No-progress sweep failed: ${String(error)}`);
+    }
 
     for (const candidate of runningRuns) {
       if (recoveries.length >= maxRecoveries) {
@@ -300,6 +337,107 @@ export class StaleRunWatchdog<TContext = StoreContext> {
     return recoveries;
   }
 
+  /**
+   * Remind (every {@link NO_PROGRESS_REMIND_SECONDS} without output) and then
+   * reclaim (after {@link NO_PROGRESS_RECLAIM_SECONDS}) Runs that keep working
+   * but produce nothing. Read-only Runs are only reminded. Only Runs with an
+   * entry in the progress ledger are judged.
+   */
+  public async sweepNoProgress(
+    runningRuns: RunRecordData[],
+    now: number,
+    context: TContext,
+  ): Promise<NoProgressResult[]> {
+    const results: NoProgressResult[] = [];
+    for (const run of runningRuns) {
+      const entry = this.activity.snapshot(run.id);
+      if (!entry || run.cancelRequestedAt !== undefined) continue;
+      const idleSeconds = now - entry.lastOutputAt;
+      if (idleSeconds < NO_PROGRESS_REMIND_SECONDS) continue;
+
+      let task: TaskRecordData | undefined;
+      if (run.task && this.store.loadTask) {
+        try {
+          task = await this.store.loadTask(run.task, context);
+        } catch {
+          task = undefined;
+        }
+      }
+      if (!this.isWithinOwnerScope(run, task, context)) continue;
+
+      const base = {
+        run,
+        runningSeconds: now - entry.startedAt,
+        idleSeconds,
+        operations: entry.operations,
+        outputs: entry.outputs,
+      };
+      if (idleSeconds >= NO_PROGRESS_RECLAIM_SECONDS && !isReadOnlyRun(task)) {
+        if (await this.reclaim(run, base, now, context)) results.push({ runId: run.id, action: 'reclaimed' });
+        continue;
+      }
+      if (entry.lastRemindedAt !== undefined && now - entry.lastRemindedAt < NO_PROGRESS_REMIND_SECONDS) continue;
+      // Count first: a failing wake must not be retried on every sweep.
+      this.activity.recordReminder(run.id, now);
+      await this.notify({ ...base, kind: 'reminder', sequence: entry.reminders + 1 }, context);
+      results.push({ runId: run.id, action: 'reminded' });
+    }
+    return results;
+  }
+
+  private async reclaim(
+    run: RunRecordData,
+    base: Omit<NoProgressNotice, 'kind' | 'sequence'>,
+    now: number,
+    context: TContext,
+  ): Promise<boolean> {
+    try {
+      const fresh = await this.store.loadRun(run.id, context);
+      if (fresh.status !== RunStatus.RUNNING) return false;
+      fresh.metadata = {
+        ...(fresh.metadata ?? {}),
+        stallReclaim: {
+          reason: NO_PROGRESS_REASON,
+          at: now,
+          idleSeconds: base.idleSeconds,
+          operations: base.operations,
+        },
+      };
+      await this.store.saveRun(fresh, context);
+      await cancelRun({ store: this.store, runId: run.id, context, resourceIri: record => record.id });
+      await this.store.appendRunStep({
+        id: generateRunStepResourceId({ key: generateId('run-step'), runId: run.id, createdAt: now }),
+        runId: run.id,
+        run: run.id,
+        type: 'run.reclaimed',
+        message: 'Run reclaimed after producing nothing',
+        data: { reason: NO_PROGRESS_REASON, idleSeconds: base.idleSeconds, operations: base.operations },
+        createdAt: now,
+      }, context);
+    } catch (error) {
+      this.logger.warn(`Failed to reclaim run ${run.id}: ${String(error)}`);
+      return false;
+    }
+    this.activity.end(run.id);
+    if (this.onRunCancel) {
+      try {
+        await this.onRunCancel(run.id);
+      } catch (cancelError) {
+        this.logger.warn(`Failed to emit cancel signal for reclaimed run ${run.id}: ${String(cancelError)}`);
+      }
+    }
+    await this.notify({ ...base, kind: 'reclaimed', sequence: 1 }, context);
+    return true;
+  }
+
+  private async notify(notice: NoProgressNotice, context: TContext): Promise<void> {
+    try {
+      await this.onNoProgress?.(notice, context);
+    } catch (error) {
+      this.logger.warn(`Failed to notify about ${notice.kind} of run ${notice.run.id}: ${String(error)}`);
+    }
+  }
+
   private isWithinOwnerScope(
     run: RunRecordData,
     task: TaskRecordData | undefined,
@@ -342,6 +480,14 @@ export class StaleRunWatchdog<TContext = StoreContext> {
     }
     return Math.min(Math.floor(limit), this.maxRecoveriesPerSweep);
   }
+}
+
+/**
+ * Whether the Run only inspects: a reverse-wake review or acceptance Run.
+ * Tasks carry no explicit read-only marker yet, so only these are exempt.
+ */
+function isReadOnlyRun(task: TaskRecordData | undefined): boolean {
+  return task?.metadata?.reverseWake !== undefined && task.metadata.reverseWake !== null;
 }
 
 function isTerminalTaskStatus(status: string): boolean {
