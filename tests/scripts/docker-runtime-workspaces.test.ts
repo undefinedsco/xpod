@@ -24,6 +24,38 @@ describe('Docker runtime workspace packaging', () => {
     expect(dockerfile.slice(workspaceInstall, serviceInstall)).toContain('cp /app/vendor/*.tgz /service/vendor/');
   });
 
+  it('includes every repository script the in-image service build runs', async () => {
+    const ignore = (await readFile(new URL('../../.dockerignore', import.meta.url), 'utf8')).split(/\r?\n/u);
+    const manifest = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'));
+    const scripts = manifest.scripts as Record<string, string>;
+    // The image build runs exactly these commands (service-pack-parent.py BUILD_COMMANDS).
+    const bindings = await readFile(new URL('../../qlever/scripts/sdk-service-pack-bindings.py', import.meta.url), 'utf8');
+    const buildCommands = /^BUILD_COMMANDS=(.*)$/mu.exec(bindings)?.[1] ?? '';
+    const commands = [...buildCommands.matchAll(/\('[\w-]+',\(((?:'[^']*',?)+)\)\)/gu)]
+      .map(match => [...match[1].matchAll(/'([^']*)'/gu)].map(word => word[1]).join(' '));
+    expect(commands.length).toBeGreaterThan(0);
+
+    // Expand root `bun run <script>` chains and collect the repository files they execute.
+    const files = new Set<string>();
+    const seen = new Set<string>();
+    const visit = (command: string): void => {
+      for (const match of command.matchAll(/\b(?:bun|node)\s+((?:scripts|patches)\/[^\s;&|]+)/gu)) files.add(match[1]);
+      for (const match of command.matchAll(/\bbun run (?!--filter)([\w:-]+)/gu)) {
+        const name = match[1];
+        if (seen.has(name) || !scripts[name]) continue;
+        seen.add(name);
+        visit(scripts[name]);
+      }
+    };
+    commands.forEach(visit);
+    expect(files).toContain('scripts/build-agent-cli.ts');
+    for (const file of files) {
+      expect(existsSync(path.join(process.cwd(), file)), `${file} must exist on disk`).toBe(true);
+      const included = ignore.includes(`!${file}`) || ignore.includes(`!${file.split('/')[0]}/**`);
+      expect(included, `${file} runs in the image build and must be included in the Docker build context`).toBe(true);
+    }
+  });
+
   it('includes authentication postinstall patches before installing dependencies', async () => {
     const dockerfile = await readFile(new URL('../../Dockerfile', import.meta.url), 'utf8');
     const ignore = await readFile(new URL('../../.dockerignore', import.meta.url), 'utf8');
