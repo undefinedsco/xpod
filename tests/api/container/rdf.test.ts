@@ -8,6 +8,7 @@ import {
 } from '../../../src/api/container/rdf';
 import { RdfRunContextRetriever } from '../../../src/api/runs/RdfRunContextRetriever';
 import { AgentRuntimeRegistry } from '../../../src/api/runs/AgentRuntimeRegistry';
+import { CloudComputeMeter } from '../../../src/api/runs/CloudComputeMeter';
 import { PiAgentRuntimeDriver } from '../../../src/api/runs/PiAgentRuntimeDriver';
 import { RdfSearchIndexingService } from '../../../src/api/service/RdfSearchIndexingService';
 import { RdfSearchReconciliationRepository } from '../../../src/search/RdfSearchReconciliationRepository';
@@ -74,16 +75,19 @@ describe('API RDF container services', () => {
       expect(backend.agentRunFunction).toBeUndefined();
       expect(chatKitService.runStateCenter.contextRetriever).toBe(retriever);
       expect(taskService.materializer.contextRetriever).toBe(retriever);
-      // The backend's runtime driver is the registry; the Pi driver is the built-in
-      // executor it delegates to. Its captured options are the product wiring, so the
-      // workspace and Pod identity must survive the extra registry layer.
-      const registry = backend.runtimeDriver as AgentRuntimeRegistry;
+      // On Cloud the backend's runtime driver is the compute meter around the
+      // registry; the Pi driver is the built-in executor the registry delegates to.
+      // Its captured options are the product wiring, so the workspace and Pod
+      // identity must survive both layers.
+      expect(backend.runtimeDriver).toBeInstanceOf(CloudComputeMeter);
+      const registry = (backend.runtimeDriver as unknown as { inner: AgentRuntimeRegistry }).inner;
       expect(registry).toBeInstanceOf(AgentRuntimeRegistry);
       const piDriver = (registry as unknown as { pi: PiAgentRuntimeDriver }).pi;
       expect(piDriver).toBeInstanceOf(PiAgentRuntimeDriver);
       const driverOptions = (piDriver as unknown as { options: Record<string, unknown> }).options;
       expect(driverOptions.podWorkspaceMapping).toEqual({ baseUrl: 'https://pod.example/', rootFilePath: '/runtime/pods' });
       expect(driverOptions.podAccess).toBe(container.resolve('ownerPodAccess'));
+      expect(driverOptions.sandboxNetwork).toBe('gateway-only');
       // The CSS commit enqueues derived indexing. The PI run must not
       // perform provider calls through the old inline SolidFS hook.
       expect(driverOptions.rdfSearchIndexingService).toBeUndefined();
