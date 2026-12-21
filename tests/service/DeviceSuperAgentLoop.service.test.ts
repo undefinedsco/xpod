@@ -146,7 +146,7 @@ describe('a SuperAgent Run on a local ACP device', () => {
     expect(run.metadata).toBeUndefined();
     const lead: Actor = { agentRole: 'superagent', agentId, run };
 
-    expect(await dispatch(lead)).toMatchObject({ status: 403, body: { error: expect.anything() } });
+    expect(await dispatch(lead)).toMatchObject({ status: 409, body: { error: { code: 'STALE_SUPERVISOR' } } });
     expect(await control(lead, { operation: 'claim' })).toMatchObject({ status: 200, body: { status: 'current' } });
 
     const dispatched = await dispatch(lead, { instruction: 'Fix the bug' });
@@ -309,6 +309,17 @@ describe('a woken review', () => {
   it('refuses worker-result before the review claims control', async () => {
     const { control, worker, review } = await wokenReview();
     expect(await control(review, { operation: 'worker-result', runId: worker.id })).toMatchObject({ status: 409 });
+  });
+
+  it('refuses a report before the review claims control and accepts it once claimed', async () => {
+    const { control, report, host, worker, workerTask, review } = await wokenReview();
+    const submit = vi.spyOn(host, 'submitReviewReport');
+    const unclaimed = await report(review, { taskId: workerTask.id, runId: worker.id });
+    expect(unclaimed).toMatchObject({ status: 409, body: { error: { code: 'STALE_SUPERVISOR' } } });
+    expect(JSON.stringify(unclaimed.body)).toContain('xpod superagent claim');
+    expect(submit).not.toHaveBeenCalled();
+    expect(await control(review, { operation: 'claim' })).toMatchObject({ status: 200 });
+    expect(await report(review, { taskId: workerTask.id, runId: worker.id })).toMatchObject({ status: 201 });
   });
 
   it('refuses other Workers, reports and cancel after the review claims control', async () => {

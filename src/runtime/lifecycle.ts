@@ -7,7 +7,7 @@ import type { Logger } from 'global-logger-factory';
 import { PACKAGE_ROOT } from './package-root';
 import type { RuntimeHost } from './host/types';
 import type { RuntimeBootstrapState } from './bootstrap';
-import { localServiceUrl } from './bootstrap';
+import { INTERNAL_SERVICE_HOST, internalServiceUrl } from './service-url';
 import { closeManagedRedisClients } from '../storage/redis/RedisClientLifecycle';
 import type {
   ApiRuntimeRunner,
@@ -162,8 +162,8 @@ export async function startCssRuntime({
     }
     supervisor.addLog('css', 'info', `CSS started (unix://${state.sockets.css})`);
   } else {
-    await host.waitForPortReady(state.ports.css!, '127.0.0.1');
-    supervisor.addLog('css', 'info', `CSS started (${localServiceUrl(state.bindHost, state.ports.css!)})`);
+    await host.waitForPortReady(state.ports.css!, INTERNAL_SERVICE_HOST);
+    supervisor.addLog('css', 'info', `CSS started (${internalServiceUrl(state.ports.css!)})`);
   }
   supervisor.setStatus('css', 'running', { startTime: Date.now() });
   return cssApp;
@@ -184,7 +184,7 @@ export async function startApiRuntime({
     runtimeHost: host,
   });
 
-  supervisor.addLog('api', 'info', `API started (${state.transport === 'socket' ? `unix://${state.sockets.api}` : localServiceUrl(state.bindHost, state.ports.api!)})`);
+  supervisor.addLog('api', 'info', `API started (${state.transport === 'socket' ? `unix://${state.sockets.api}` : internalServiceUrl(state.ports.api!)})`);
   supervisor.setStatus('api', 'running', { startTime: Date.now() });
   return apiService;
 }
@@ -211,8 +211,8 @@ export async function startGatewayRuntime({
     clientRemoteAddressResolver,
     ingressPort: state.ports.ingress,
     targets: {
-      css: state.transport === 'socket' ? { socketPath: state.sockets.css! } : { url: localServiceUrl(state.bindHost, state.ports.css!) },
-      api: state.transport === 'socket' ? { socketPath: state.sockets.api! } : { url: localServiceUrl(state.bindHost, state.ports.api!) },
+      css: state.transport === 'socket' ? { socketPath: state.sockets.css! } : { url: internalServiceUrl(state.ports.css!) },
+      api: state.transport === 'socket' ? { socketPath: state.sockets.api! } : { url: internalServiceUrl(state.ports.api!) },
     },
   });
   supervisor.addLog('xpod', 'info', `Gateway started (${state.transport === 'socket' ? `unix://${state.sockets.gateway}` : state.baseUrl})`);

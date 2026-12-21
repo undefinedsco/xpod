@@ -102,7 +102,6 @@ services:
       XPOD_SERVICE_TOKEN: "svc-testservicetokenforintegration"
       CSS_BASE_STORAGE_DOMAIN: undefineds.site
       API_PORT: "6301"
-      API_HOST: "0.0.0.0"
       CSS_PORT: "6300"
       CSS_BASE_URL: http://localhost:${CLOUD_PORT:-6300}
       CSS_LOGGING_LEVEL: info
@@ -155,7 +154,6 @@ services:
       XPOD_NODE_ID: cloud-b
       XPOD_EDGE_NODES_ENABLED: "false"
       API_PORT: "6401"
-      API_HOST: "0.0.0.0"
       CSS_PORT: "6400"
       CSS_BASE_URL: http://localhost:${CLOUD_B_PORT:-6400}
       CSS_LOGGING_LEVEL: info
@@ -202,7 +200,6 @@ services:
       XPOD_NODE_ID: local-managed-node
       XPOD_SERVICE_TOKEN: "svc-testservicetokenforintegration"
       API_PORT: "5738"
-      API_HOST: "0.0.0.0"
       CSS_PORT: "5737"
       CSS_BASE_URL: http://localhost:${LOCAL_PORT:-5737}
       SOLID_OIDC_ISSUER: http://cloud:6300
@@ -216,7 +213,6 @@ services:
       HTTPS_PROXY: ""
     ports:
       - "${LOCAL_PORT:-5737}:5737"
-      - "${LOCAL_API_PORT:-5738}:5738"
     volumes:
       - local_data:/app/data
     depends_on:
@@ -239,7 +235,6 @@ services:
       XPOD_SERVICE_TOKEN: "svc-testservicetokenforintegration"
       # Standalone 模式：使用标准 local.json（自带 IdP）
       API_PORT: "5740"
-      API_HOST: "0.0.0.0"
       CSS_PORT: "5739"
       CSS_BASE_URL: http://localhost:${STANDALONE_PORT:-5739}
       CSS_ALLOWED_HOSTS: "localhost,host.docker.internal"

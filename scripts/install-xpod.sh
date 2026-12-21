@@ -8,14 +8,14 @@
 #   curl -fsSL https://raw.githubusercontent.com/undefinedsco/xpod/main/scripts/install-xpod.sh | sh
 #
 # Optional environment overrides:
-#   XPOD_RELEASE_TAG       GitHub release tag to install (default: xpod-cli-0.1.0-preview.6)
+#   XPOD_RELEASE_TAG       GitHub release tag to install (default: xpod-cli-0.1.0-preview.10)
 #   XPOD_INSTALL_DIR       Target bin directory (default: $HOME/.local/bin)
 #   XPOD_INSTALL_BASE_URL  Override download base URL (e.g. local mirror or CI server)
 
 set -eu
 
 REPO="undefinedsco/xpod"
-DEFAULT_RELEASE_TAG="xpod-cli-0.1.0-preview.6"
+DEFAULT_RELEASE_TAG="xpod-cli-0.1.0-preview.10"
 RELEASE_TAG="${XPOD_RELEASE_TAG:-$DEFAULT_RELEASE_TAG}"
 INSTALL_DIR="${XPOD_INSTALL_DIR:-$HOME/.local/bin}"
 
@@ -101,7 +101,8 @@ main() {
   trap 'rm -rf "$tmp_dir"' EXIT INT TERM
 
   say "Downloading ${asset} from ${base_url}..."
-  download "${base_url}/${asset}" "${tmp_dir}/${asset}" || fail "Failed to download ${base_url}/${asset}"
+  download "${base_url}/${asset}" "${tmp_dir}/${asset}" \
+    || fail "Failed to download ${base_url}/${asset} (release ${RELEASE_TAG} may not exist or may lack ${asset}; no other version is tried)"
   download "${base_url}/SHA256SUMS.txt" "${tmp_dir}/SHA256SUMS.txt" || fail "Failed to download ${base_url}/SHA256SUMS.txt"
 
   expected="$(awk -v target="$asset" '$2 == target { print $1; exit }' "${tmp_dir}/SHA256SUMS.txt")"

@@ -45,7 +45,8 @@ import type {
   SupervisorWorkerMessageInput,
 } from './SuperAgentControl';
 import type { CustomToolsResolver, RunFinishedEventData } from './RunExecutionBackend';
-import { prepareReverseWakeFromRunFinished, type ReverseWakeRequest } from './RunFinishedEvent';
+import { buildRunFinishedEvent, prepareReverseWakeFromRunFinished, type ReverseWakeRequest } from './RunFinishedEvent';
+import { sharedRunActivity, type RunActivityRegistry } from './RunActivityRegistry';
 import { RunStatus, XpodRunStepType as RunStepType } from './schema';
 import type { RunRecordData, RunStore } from './store';
 import {
@@ -130,6 +131,8 @@ export interface SuperAgentHostOptions<TContext extends StoreContext = StoreCont
     controllerGeneration?: number;
     controllerInstanceId?: string;
   } | undefined>;
+  /** Progress ledger that dispatching and report submission feed. Defaults to the process-wide one. */
+  activity?: RunActivityRegistry;
   /** Optional cancellation implementation override (defaults to `cancelRun`). */
   cancelRun?: typeof cancelRun;
   /** Optional durable execution cancellation notifier (e.g. Inngest `emitRunCancel`). */
@@ -474,6 +477,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       }, baseContext);
     }
 
+    (this.options.activity ?? sharedRunActivity).recordOutput(input.parentRunId);
     return {
       taskId: created.task.id,
       ...(created.run?.id ? { runId: created.run.id } : {}),
@@ -581,6 +585,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       },
     });
 
+    if (input.callerRunId) (this.options.activity ?? sharedRunActivity).recordOutput(input.callerRunId);
     return {
       reportId: saved.id,
       taskId: task?.id ?? input.taskId,
@@ -823,6 +828,37 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     event: RunFinishedEventData,
     context: TContext,
   ): Promise<SuperAgentRunFinishedOutcome> {
+    return this.processRunFinished(event, context);
+  }
+
+  /**
+   * Tell the SuperAgent that dispatched a Worker that the Worker has produced
+   * nothing for a while (`reminder`) or was reclaimed for it (`reclaimed`).
+   * Reuses the reverse-wake path, so routing, auth binding and the CausalChain
+   * breaker are the ones a finished Worker gets. The prompt carries counts and
+   * durations only. Each notice is created once per `kind` and `sequence`.
+   */
+  public async handleWorkerStalled(
+    input: WorkerStalledNotice,
+    context: TContext,
+  ): Promise<SuperAgentRunFinishedOutcome> {
+    const { run, kind, sequence } = input;
+    const sourceTask = run.task ? await this.tryLoadTask(run.task, context) : undefined;
+    const event = buildRunFinishedEvent({
+      run, status: 'cancelled', taskMetadata: sourceTask?.metadata, context: context as StoreContext,
+    });
+    return this.processRunFinished(event, context, {
+      kind,
+      idempotencyKey: `stall-${kind}-${sequence}-${run.id}`,
+      prompt: describeWorkerStall(input),
+    });
+  }
+
+  private async processRunFinished(
+    event: RunFinishedEventData,
+    context: TContext,
+    stall?: { kind: WorkerStalledNotice['kind']; idempotencyKey: string; prompt: string },
+  ): Promise<SuperAgentRunFinishedOutcome> {
     if (!event.parentTaskId && !event.notifyAgentId) {
       return { evidenceIds: [], woken: false, blocked: false };
     }
@@ -847,12 +883,15 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     const sourceRun = await this.tryLoadRun(event.runId, context);
     const effectiveRole = this.resolveFinishedRunRole(event, sourceTask, sourceRun);
 
-    const codeGateOutcome = (effectiveRole !== 'superagent' && event.status === 'completed')
+    // A Run reclaimed for producing nothing has already told its SuperAgent.
+    if (!stall && sourceRun?.metadata?.stallReclaim) return { evidenceIds: [], woken: false, blocked: false };
+
+    const codeGateOutcome = (!stall && effectiveRole !== 'superagent' && event.status === 'completed')
       ? await this.maybeRunDeterministicCodeGate(event, sourceTask, context)
       : undefined;
     const evidenceIds = codeGateOutcome?.evidenceId
       ? [codeGateOutcome.evidenceId]
-      : (effectiveRole !== 'superagent' && Boolean(event.parentTaskId))
+      : (!stall && effectiveRole !== 'superagent' && Boolean(event.parentTaskId))
         ? await this.ensureWorkerTerminalEvidence(event, context)
         : [];
 
@@ -931,7 +970,9 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     const parentRequestSuffix = parentRequest
       ? `\n\nOriginal request of your SuperAgent Task, for its goal and remaining steps (do not repeat steps that are already done):\n${cutText(parentRequest, 6000)}`
       : '';
-    const reviewPrompt = `${request.reviewPrompt}${evidenceSuffix}${codeGateSuffix}${workerInstructionSuffix}${parentRequestSuffix}`;
+    const reviewPrompt = stall
+      ? `${stall.prompt}${workerInstructionSuffix}${parentRequestSuffix}`
+      : `${request.reviewPrompt}${evidenceSuffix}${codeGateSuffix}${workerInstructionSuffix}${parentRequestSuffix}`;
 
     const customWakeTarget = await this.options.resolveWakeTarget?.(request, executionContext);
     let controlState: { current?: SupervisorFence; route?: SupervisorControllerRoute } | undefined;
@@ -961,13 +1002,15 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
 
     const taskService = this.getTaskServiceFn();
     const created = await taskService.createTask({
-      title: `Review ${request.sourceAgentId} (${request.sourceStatus})`,
+      title: stall
+        ? `Worker ${request.sourceAgentId} ${stall.kind === 'reclaimed' ? 'reclaimed' : 'stalled'}`
+        : `Review ${request.sourceAgentId} (${request.sourceStatus})`,
       prompt: reviewPrompt,
       workspace: request.workspace,
       runner: wakeRunner,
       ...(wakeExecutionDeviceId ? { executionDeviceId: wakeExecutionDeviceId } : {}),
       // A replayed completion must find the review it already created.
-      idempotencyKey: reverseWakeKey(request.sourceRunId),
+      idempotencyKey: stall?.idempotencyKey ?? reverseWakeKey(request.sourceRunId),
       triggerKind: TaskTriggerKind.ONCE,
       authBinding,
       agentId: request.targetAgentId,
@@ -982,7 +1025,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
           sourceTaskId: request.sourceTaskId,
           sourceRunId: request.sourceRunId,
           sourceAgentId: request.sourceAgentId,
-          sourceStatus: request.sourceStatus,
+          sourceStatus: stall ? stall.kind : request.sourceStatus,
           evidenceIds,
           ...(controllerGeneration !== undefined ? { controllerGeneration } : {}),
           ...(controllerInstanceId ? { controllerInstanceId } : {}),
@@ -1475,6 +1518,30 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
 }
 
 /** One review per finished Run, whichever process reports the completion. */
+export interface WorkerStalledNotice {
+  run: RunRecordData;
+  kind: 'reminder' | 'reclaimed';
+  /** 1-based reminder count; always 1 for a reclaim. */
+  sequence: number;
+  runningSeconds: number;
+  idleSeconds: number;
+  operations: number;
+  outputs: number;
+}
+
+function describeWorkerStall(input: WorkerStalledNotice): string {
+  const minutes = (seconds: number): number => Math.max(1, Math.round(seconds / 60));
+  const facts = `It has run for ${minutes(input.runningSeconds)} minutes, made ${input.operations} operations, `
+    + `and has produced nothing for ${minutes(input.idleSeconds)} minutes `
+    + `(${input.outputs === 0 ? 'no workspace change, report or dispatch at all' : 'no new workspace change, report or dispatch'}).`;
+  if (input.kind === 'reclaimed') {
+    return `Worker run "${input.run.id}" was cancelled automatically (reason: no-progress). ${facts}\n`
+      + 'Narrow the scope or answer its open design questions, then dispatch it again.';
+  }
+  return `Worker run "${input.run.id}" is still running but looks stalled. ${facts}\n`
+    + 'Narrow its scope, or reclaim it with `xpod task cancel <taskId> --reason \'...\'`.';
+}
+
 function reverseWakeKey(sourceRunId: string): string {
   return createHash('sha256').update(JSON.stringify(['xpod-reverse-wake-v1', sourceRunId])).digest('hex');
 }

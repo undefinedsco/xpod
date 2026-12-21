@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { openRunRelay, type RunRelayOptions } from './RunRelay';
 import { SUPERVISOR_CONTROL_RELATIVE_PATH } from './SuperAgentControl';
@@ -10,6 +10,21 @@ export interface SuperAgentControlAccess {
   /** Private file with the token only that relay accepts. */
   readonly credentialFile: string;
   close(): Promise<void>;
+}
+
+/**
+ * Drop the control files of Runs a crash ended without `close()`.
+ *
+ * Only the owner of `storageDir` calls this, right after it took the storage
+ * lock and before any of its Runs opened access: nothing in it can be live, and
+ * an orphaned agent loses the file it could still read.
+ */
+export async function dropAbandonedSuperAgentControl(storageDir: string): Promise<void> {
+  await rm(controlDirectory(storageDir), { recursive: true, force: true });
+}
+
+function controlDirectory(storageDir: string): string {
+  return path.join(storageDir, 'run-control');
 }
 
 /** The Gateway's own limit for these requests. */
@@ -29,11 +44,16 @@ export async function openSuperAgentControlAccess(options: Pick<RunRelayOptions,
 }): Promise<SuperAgentControlAccess> {
   const { podUrl, issue, signal, fetch } = options;
   const podPath = new URL(podUrl).pathname;
-  // Only one Run is active per storage directory, so anything here was left by a crash.
-  // A fresh name keeps an orphaned agent's sandbox away from the next Run's file.
-  const parent = path.join(options.storageDir, 'run-control');
-  await rm(parent, { recursive: true, force: true });
-  await mkdir(parent, { mode: 0o700 });
+  // Several Runs of one storage directory can be active at once, so each gets its
+  // own fresh directory and never touches another's. What a crash left behind is
+  // dropped by the storage owner when it takes the directory over.
+  const parent = controlDirectory(options.storageDir);
+  await mkdir(parent, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EEXIST') throw error;
+  });
+  // Never follow a link: the owner made this directory, and only it can write here.
+  const existing = await lstat(parent);
+  if (!existing.isDirectory() || (existing.mode & 0o077) !== 0) throw new Error('The SuperAgent control directory was replaced');
   const directory = await mkdtemp(path.join(parent, 'run-'));
   const credentialFile = path.join(directory, 'credential');
 

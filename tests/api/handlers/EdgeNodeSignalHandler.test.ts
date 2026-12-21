@@ -127,6 +127,28 @@ describe('EdgeNodeSignalHandler', () => {
     });
   });
 
+  describe('缺少公网入口提示', () => {
+    it('心跳上报 publicRoute.configured=false 时响应带 issues', async () => {
+      const handler = register();
+      const auth: NodeAuthContext = { type: 'node', nodeId: 'node-1' };
+      const res = createMockResponse();
+      await handler(createMockRequest({ metadata: { publicRoute: { configured: false, available: false } } }, auth), res, {});
+      expect(res.statusCode).toBe(200);
+      expect(res._body().issues).toEqual([ expect.objectContaining({ code: 'public-route-missing' }) ]);
+    });
+
+    it('有公网入口或未上报时没有 issues', async () => {
+      const handler = register();
+      const auth: NodeAuthContext = { type: 'node', nodeId: 'node-1' };
+      const withRoute = createMockResponse();
+      await handler(createMockRequest({ metadata: { publicRoute: { configured: true, available: true } } }, auth), withRoute, {});
+      expect(withRoute._body().issues).toBeUndefined();
+      const silent = createMockResponse();
+      await handler(createMockRequest({}, auth), silent, {});
+      expect(silent._body().issues).toBeUndefined();
+    });
+  });
+
   // ── connectivity info 注入 ──
 
   describe('connectivity info 注入', () => {

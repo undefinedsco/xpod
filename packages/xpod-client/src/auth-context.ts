@@ -1,4 +1,5 @@
-import { getAccessToken, authenticatedFetch, type SolidTokenResult } from './solid-auth.js';
+import { requestClientCredentialsToken, authenticatedFetch, type SolidTokenResult } from './solid-auth.js';
+import { explainConnectionFailure, isNetworkFailure } from './storage-reachability.js';
 import {
   getClientCredentials,
   getOAuthCredentials,
@@ -47,7 +48,12 @@ async function getClientToken(
   // Late 401s for an earlier token must not discard an exchange already in flight.
   state.token = undefined;
   state.pending = (async () => {
-    const token = await getAccessToken(client.clientId, client.clientSecret, baseUrl);
+    const outcome = await requestClientCredentialsToken(client.clientId, client.clientSecret, baseUrl);
+    if (outcome.status === 'unreachable') {
+      if (clientTokenState === state) { clientTokenState = undefined; }
+      throw await explainConnectionFailure(baseUrl, { cause: outcome.cause });
+    }
+    const token = outcome.status === 'ok' ? outcome.token : null;
     const current = loadCredentials();
     if (clientTokenState !== state || !current || clientTokenKey(current, baseUrl) !== key) {
       if (clientTokenState === state) { clientTokenState = undefined; }
@@ -197,8 +203,16 @@ export async function requireAuthContext(options: {
     accessToken = (await getClientToken(credentials, baseUrl, options.forceRefresh))?.accessToken;
   } else {
     clientTokenState = undefined;
-    accessToken = oauthCredentials
-      ? await getOidcAccessToken(credentials, { forceRefresh: options.forceRefresh }) : null;
+    try {
+      accessToken = oauthCredentials
+        ? await getOidcAccessToken(credentials, { forceRefresh: options.forceRefresh }) : null;
+    } catch (error) {
+      // A refresh that could not reach the server says nothing about the session.
+      if (isNetworkFailure(error)) {
+        throw await explainConnectionFailure(baseUrl, { cause: error });
+      }
+      throw error;
+    }
   }
 
   if (!accessToken) {
@@ -227,7 +241,23 @@ export async function authFetch(
   url: string,
   init?: RequestInit,
 ): Promise<Response> {
-  const response = await authenticatedFetch(url, context.accessToken, init);
+  let response: Response;
+  try {
+    response = await authenticatedFetch(url, context.accessToken, init);
+  } catch (error) {
+    if (isNetworkFailure(error)) {
+      throw await explainConnectionFailure(url, { cause: error });
+    }
+    throw error;
+  }
+  if (response.status === 503) {
+    // A 503 may come from a proxy standing in for a device that is gone; only a
+    // name that does not resolve proves it. Otherwise the answer is passed through.
+    const failure = await explainConnectionFailure(url);
+    if (failure.code === 'storage_device_unreachable') {
+      throw failure;
+    }
+  }
   if (response.status === 401 && clientTokenState?.token?.accessToken === context.accessToken &&
       clientTokenState.key === clientTokenKey(context.credentials, context.baseUrl)) {
     clientTokenState = undefined;

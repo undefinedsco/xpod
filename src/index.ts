@@ -1,5 +1,6 @@
 import './runtime/configure-drizzle-solid';
 export { LocalPodDeletionHttpHandler } from './http/LocalPodDeletionHttpHandler';
+export { LoopbackServerInitializer } from './http/LoopbackServerInitializer';
 import { RepresentationPartialConvertingStore } from './storage/RepresentationPartialConvertingStore';
 import { MinioDataAccessor } from './storage/accessors/MinioDataAccessor';
 import { SolidRdfDataAccessor } from './storage/accessors/SolidRdfDataAccessor';

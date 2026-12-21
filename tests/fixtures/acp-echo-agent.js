@@ -201,13 +201,16 @@ rl.on('line', (line) => {
         write({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Expected restored session' } });
         return;
       }
-      if (text.startsWith('fixture-request-permission:')) {
+      if (text.startsWith('fixture-request-permission:') || text.startsWith('fixture-request-command:')) {
         pendingTool = { promptId: id, permissionId: 'native-fixture-permission' };
+        const command = text.startsWith('fixture-request-command:') ? text.slice('fixture-request-command:'.length) : undefined;
         write({
           jsonrpc: '2.0', id: pendingTool.permissionId, method: 'session/request_permission',
           params: {
             sessionId,
-            toolCall: { toolCallId: 'private-fixture-id', kind: 'edit', title: 'private-fixture-title', rawInput: { body: text } },
+            toolCall: command === undefined
+              ? { toolCallId: 'private-fixture-id', kind: 'edit', title: 'private-fixture-title', rawInput: { body: text } }
+              : { toolCallId: 'private-fixture-id', kind: 'execute', title: 'fixture command', rawInput: { command } },
             options: [
               { optionId: 'allow-always', kind: 'allow_always', name: 'Always Allow' },
               { optionId: 'allow', kind: 'allow_once', name: 'Allow Once' },

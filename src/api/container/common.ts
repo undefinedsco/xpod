@@ -428,9 +428,10 @@ export function registerCommonServices(
           : {}),
         route: resolveHostedPodRoute({
           canonicalBaseUrl: config.solidBaseUrl,
-          // API_HOST is the address the runtime bound its services to; XPOD_MAIN_PORT is the
-          // Gateway's. Both are read here, while the runtime still has its environment applied.
-          gatewayHost: process.env.API_HOST,
+          // XPOD_INTERNAL_GATEWAY_HOST / XPOD_MAIN_PORT are runtime-derived (internal, not user
+          // config): the address the Gateway bound. Read here, while the runtime still has its
+          // environment applied.
+          gatewayHost: process.env.XPOD_INTERNAL_GATEWAY_HOST,
           gatewayPort: process.env.XPOD_MAIN_PORT,
         }),
       });
@@ -1234,9 +1235,12 @@ export function registerCommonServices(
       });
     }).singleton(),
 
-    staleRunWatchdog: asFunction(({ chatKitStore, runExecutionBackend }: ApiContainerCradle) => {
+    staleRunWatchdog: asFunction(({ chatKitStore, runExecutionBackend, superAgentHost }: ApiContainerCradle) => {
       return new StaleRunWatchdog({
         store: chatKitStore,
+        onNoProgress: async (notice, context) => {
+          await superAgentHost.handleWorkerStalled(notice, context);
+        },
         onRunFinished: async (event, context) => {
           await runExecutionBackend.emitRunFinished(event, context);
         },

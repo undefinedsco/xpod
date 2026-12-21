@@ -16,6 +16,7 @@ import {
   dshAcpDescriptor, dshDependencyRoot, probeDshAcpCapability, type ReviewedDshAcpBundle,
 } from './DshAcpCapability';
 import { prepareDshRun } from './DshRunConfiguration';
+import { withRoutineWorkspaceApprovals, withWorkspaceRoots, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
 import { readAcpSessionHistory } from './AcpSessionHistoryReader';
 import type { LibraryLease } from '../../runtime/capability-library';
 import type { AcpSessionHistoryLimits, AcpSessionHistoryReadResult } from './AcpSessionHistoryReplay';
@@ -298,7 +299,7 @@ export interface ReviewedAcpInstallationOptions {
   resolveWorkspace(input: {
     scope: RunProjectionScope; executor: AcpRunnerType; workspace: string;
     threadId: string; runId: string; attemptId: string; signal: AbortSignal;
-  }): Promise<{ workdir: string } | undefined>;
+  }): Promise<{ workdir: string; routine?: RoutineWorkspaceScope } | undefined>;
   supervisor?: Supervisor;
   /** Bounds for one in-memory history read; the defaults are fixed and bounded. */
   sessionHistoryLimits?: Partial<AcpSessionHistoryLimits>;
@@ -339,7 +340,8 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
     const allowed = await options.resolveWorkspace(input);
     if (closed || input.signal.aborted || !allowed || !path.isAbsolute(allowed.workdir)) return undefined;
     const workdir = await realpath(allowed.workdir).catch(() => undefined);
-    return workdir && !contains(storageRoot, workdir) && !contains(workdir, storageRoot) ? workdir : undefined;
+    return workdir && !contains(storageRoot, workdir) && !contains(workdir, storageRoot)
+      ? { workdir, routine: allowed.routine } : undefined;
   };
   const sessionStore = (scope: RunProjectionScope, workspaceId: string, executor: AcpRunnerType, threadId: string) => {
     db ??= getSqliteRuntime().openDatabase(path.join(storageRoot, 'sessions.sqlite'));
@@ -404,11 +406,12 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
           if (!readOnlyPaths || closed || input.signal.aborted || input.runnerType !== id || !binding || !input.runId ||
               input.worktree || !hasBoundAcpContext(input.context, binding.scope)) return undefined;
           const { scope, attemptId } = binding;
-          const workdir = await approvedWorkdir({
+          const approvedWorkspace = await approvedWorkdir({
             scope, workspace: input.workspace, threadId: input.threadId, runId: input.runId,
             attemptId, executor: id, signal: input.signal,
           });
-          if (!workdir) return undefined;
+          if (!approvedWorkspace) return undefined;
+          const { workdir, routine } = approvedWorkspace;
 
           const workspaceId = nativeWorkspaceId(input.workspace, workdir);
           // Files a worker leaves in its home must not be loaded by a SuperAgent that holds control.
@@ -434,10 +437,14 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
                 binding.superAgentControl.credentialFile ]) ],
             }),
           };
+          const roots = { workspace: workdir, scratch: path.join(nativeHome, 'tmp') };
           return {
             policy,
             nativeSession: { store, attempt: { attemptId, expectedPredecessor: previous.currentAttemptId } },
-            permissionBridge: binding.permissionBridge,
+            // Only routine work the owner declared for this workspace is answered
+            // directly; everything else still reaches the owner through the Run's bridge.
+            permissionBridge: binding.permissionBridge && withRoutineWorkspaceApprovals(
+              withWorkspaceRoots(binding.permissionBridge, roots), roots, routine),
           };
         },
       } }),
@@ -463,7 +470,7 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
     taskWorkspaces: options.taskWorkspaces,
     verifyExecution: options.verifyExecution,
     async hasNativeSession(input) {
-      const workdir = await approvedWorkdir(input);
+      const workdir = (await approvedWorkdir(input))?.workdir;
       return Boolean(workdir && !closed && !input.signal.aborted &&
         sessionStore(input.scope, nativeWorkspaceId(input.workspace, workdir), input.executor, input.threadId).hasConfirmedSession());
     },
@@ -471,7 +478,7 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
       const signedOff = reviewed.get(input.executor);
       if (!signedOff) return historyUnavailable('this executor is not available for display history');
       if (!isAttemptId(input.attemptId)) return historyMissing('the execution attempt is invalid');
-      const workdir = await approvedWorkdir(input);
+      const workdir = (await approvedWorkdir(input))?.workdir;
       if (!workdir || closed || input.signal.aborted) {
         return historyUnavailable('the approved workspace is unavailable');
       }
