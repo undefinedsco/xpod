@@ -14,6 +14,7 @@ import {
 import { createLocalDevicePodContext, type LocalDevicePodAccess } from './LocalPiDeviceAccess';
 import { runExecutionScopeKey, type RunProjectionScope } from './RunProjectionOutbox';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
+import { parseRoutineWorkspaceScope, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
 import { TASK_CREDENTIAL_REF_PREFIX } from '../tasks/TaskCredentialStore';
 
 export const NATIVE_ACP_REVIEW_FILENAME = 'native-acp-review.json';
@@ -36,6 +37,8 @@ interface WorkspaceApproval {
   uri: string;
   directory: string;
   executor: AcpRunnerType;
+  /** Routine operations the owner chose not to be asked about in this workspace. */
+  routine?: RoutineWorkspaceScope;
 }
 
 interface ScopeApproval {
@@ -171,8 +174,13 @@ export async function loadApprovedNativeAcpReview(input: Pick<LocalDevicePodAcce
     const liveExecutor = current.executors.get(executor);
     if (!priorExecutor || !liveExecutor || JSON.stringify(priorExecutor) !== JSON.stringify(liveExecutor)) return [];
     const pair = matchScope(scope, current);
-    return pair?.prior.workspaces.filter(entry => entry.executor === executor &&
-      pair.live.workspaces.some(live => live.executor === executor && live.uri === entry.uri && live.directory === entry.directory)) ?? [];
+    return pair?.prior.workspaces.flatMap(entry => {
+      const live = pair.live.workspaces.find(candidate =>
+        candidate.executor === executor && candidate.uri === entry.uri && candidate.directory === entry.directory);
+      if (entry.executor !== executor || !live) return [];
+      // A changed routine declaration takes effect only when the review is loaded again.
+      return JSON.stringify(live.routine) === JSON.stringify(entry.routine) ? [ entry ] : [ { ...entry, routine: undefined } ];
+    }) ?? [];
   };
   const approvedWorkspace = async ({ scope, workspace, executor, signal }: {
     scope: RunProjectionScope; workspace: string; executor: AcpRunnerType; signal: AbortSignal;
@@ -181,7 +189,7 @@ export async function loadApprovedNativeAcpReview(input: Pick<LocalDevicePodAcce
     const approval = current && activeWorkspaces(scope, executor, current).find(entry => entry.uri === workspace);
     const workdir = await resolveApprovedWorkdir(input.storageRoot, approval);
     signal.throwIfAborted();
-    return workdir ? { workdir } : undefined;
+    return workdir ? { workdir, ...(approval?.routine && { routine: approval.routine }) } : undefined;
   };
 
   return {
@@ -264,7 +272,8 @@ function parseScope(value: unknown, deviceId: string): ScopeApproval {
     if (!uri.startsWith(scope.podIri) || !isApprovableNativeAcpExecutor(executor)) {
       throw new Error('Invalid native ACP workspace review');
     }
-    return { uri, directory, executor };
+    const routine = workspace.routine === undefined ? undefined : parseRoutineWorkspaceScope(workspace.routine);
+    return { uri, directory, executor, ...(routine && { routine }) };
   });
   const keys = new Set(workspaces.map(({ uri, executor }) => JSON.stringify([uri, executor])));
   if (keys.size !== workspaces.length) throw new Error('Duplicate native ACP workspace review');

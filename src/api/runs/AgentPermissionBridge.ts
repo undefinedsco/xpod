@@ -14,6 +14,12 @@ const ACTIONS = new Map<string, string>([
   ['read', 'Read'], ['edit', 'Edit'], ['delete', 'Delete'], ['move', 'Move'],
   ['search', 'Search'], ['execute', 'Execute'], ['fetch', 'Fetch'],
 ]);
+/**
+ * Tool arguments with which an executor asks to widen its own sandbox for one
+ * call. Their values (such as a "full access" mode) describe the executor's
+ * sandbox, not Xpod's, so they are never shown as the reason.
+ */
+const SANDBOX_ESCALATION_FIELDS = [ 'sandbox_permissions' ] as const;
 
 interface AgentPermissionOptions {
   attemptId: string;
@@ -108,7 +114,7 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
 
 function pendingApproval(request: AcpPermissionRequest, attemptId: string, target: string,
   createdAt: number, approvalMs: number): LocalPendingApproval {
-  const toolCall = request.toolCall as { toolCallId?: unknown; kind?: unknown } | undefined;
+  const toolCall = request.toolCall as { toolCallId?: unknown; kind?: unknown; rawInput?: unknown } | undefined;
   const toolCallId = typeof toolCall?.toolCallId === 'string' ? toolCall.toolCallId : null;
   const kind = typeof toolCall?.kind === 'string' ? toolCall.kind : undefined;
   const operation = (kind === undefined ? undefined : ACTIONS.get(kind)) ?? 'Run tool';
@@ -117,7 +123,18 @@ function pendingApproval(request: AcpPermissionRequest, attemptId: string, targe
     .digest('hex');
   return {
     approvalId, target, action: `urn:xpod:acp:permission:${operation.toLowerCase().replace(' ', '-')}`, risk: 'high',
-    description: `${operation} using the current external agent's tool. Approval is valid for this request only.`,
+    description: approvalDescription(operation, toolCall?.rawInput, request.outerSandbox === true),
     createdAt, expiresAt: createdAt + approvalMs,
   };
+}
+
+/** Fixed wording only: no tool argument, output or local path enters the Pod record. */
+function approvalDescription(operation: string, rawInput: unknown, outerSandbox: boolean): string {
+  const escalates = typeof rawInput === 'object' && rawInput !== null &&
+    SANDBOX_ESCALATION_FIELDS.some(field => (rawInput as Record<string, unknown>)[field] !== undefined);
+  return [
+    `${operation} using the current external agent's tool. Approval is valid for this request only.`,
+    ...(escalates ? [ 'The executor\'s own sandbox is unavailable here, so it asks before running this.' ] : []),
+    ...(outerSandbox ? [ 'Xpod\'s outer OS sandbox remains in effect (外层沙箱仍然有效).' ] : []),
+  ].join(' ');
 }

@@ -93,13 +93,28 @@ rl.on('line', (line) => {
     if (method === 'session/prompt') {
       pendingPromptId = id;
       pendingPermissionId = 7001;
+      const idOnly = mode === 'announced-tool-call';
+      if (idOnly) {
+        // Like DSH: the tool call is announced first; the request carries only its id.
+        write({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: activeSessionId,
+            update: {
+              sessionUpdate: 'tool_call', toolCallId: 'call_fixture_1', title: 'bash', kind: 'other',
+              status: 'in_progress', rawInput: { command: 'git status' },
+            },
+          },
+        });
+      }
       write({
         jsonrpc: '2.0',
         id: pendingPermissionId,
         method: 'session/request_permission',
         params: {
           sessionId: activeSessionId,
-          toolCall: {
+          toolCall: idOnly ? { toolCallId: 'call_fixture_1' } : {
             toolCallId: 'call_fixture_1',
             title: 'Write fixture file',
             kind: 'edit',

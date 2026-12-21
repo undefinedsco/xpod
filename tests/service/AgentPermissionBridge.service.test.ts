@@ -96,3 +96,26 @@ it('refuses a native request that offers no unambiguous one-time permission', as
   }
   expect(f.resolveSource).not.toHaveBeenCalled();
 });
+
+it('says the outer sandbox still applies and never shows the executor escalation mode', async () => {
+  const describeRequest = async (input: Partial<AcpPermissionRequest>) => {
+    const f = fixture();
+    const controller = new AbortController();
+    const result = f.bridge.requestPermission({ ...request, requestId: `r-${Math.random()}`, ...input }, controller.signal);
+    await vi.waitFor(() => expect(f.publishPending).toHaveBeenCalled());
+    controller.abort();
+    await result;
+    return f.published().description;
+  };
+  const escalation = {
+    toolCallId: 'private-call', kind: 'other', title: 'bash',
+    rawInput: { command: 'private-command /private/path', sandbox_permissions: 'danger-full-access', justification: 'private-why' },
+  };
+  const sandboxed = await describeRequest({ toolCall: escalation, outerSandbox: true });
+  expect(sandboxed).toContain('外层沙箱仍然有效');
+  expect(sandboxed).toContain("executor's own sandbox is unavailable");
+  expect(sandboxed).not.toMatch(/danger|full-access|private/u);
+  const unconfirmed = await describeRequest({ toolCall: escalation });
+  expect(unconfirmed).not.toContain('外层沙箱');
+  expect(unconfirmed).not.toMatch(/danger|private/u);
+});

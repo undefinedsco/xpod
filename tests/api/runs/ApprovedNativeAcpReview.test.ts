@@ -65,6 +65,25 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     expect(await approved.resolveContext(f.scope, signal)).toBeUndefined();
   }));
 
+  it('carries the owner routine scope of one workspace and refuses an unknown or widening declaration', () => withReview(async f => {
+    const routine = { workspaceWrite: true, readCommands: [ 'ls', 'git' ], testCommands: [ 'vitest run' ], superagentControl: true };
+    const withRoutine = (value: unknown) => ({
+      ...f.document, scopes: [{ ...f.document.scopes[0], workspaces: [{ ...f.document.scopes[0].workspaces[0], routine: value }] }],
+    });
+    const signal = new AbortController().signal;
+    const request = { scope: f.scope, workspace: f.workspace, executor: 'agy' as const, signal, runId: 'r', attemptId: 'a', threadId: 't' };
+    await f.write(withRoutine(routine));
+    const approved = (await f.load())!;
+    expect(await approved.resolveWorkspace(request)).toEqual({ workdir: f.directory, routine });
+    // A changed declaration is not picked up mid-run; until reloaded nothing is answered directly.
+    await f.write(withRoutine({ ...routine, workspaceRead: true }));
+    expect(await approved.resolveWorkspace(request)).toEqual({ workdir: f.directory });
+    for (const invalid of [ { network: true }, { readCommands: [ 'curl' ] }, { testCommands: [ 'bun install' ] }, { workspaceWrite: 1 } ]) {
+      await f.write(withRoutine(invalid));
+      await expect(f.load(), JSON.stringify(invalid)).rejects.toThrow(/routine workspace/u);
+    }
+  }));
+
   it('rejects a shared, symlinked or device-mismatched review', () => withReview(async f => {
     await f.write({ ...f.document, deviceId: 'not-this-node' });
     await expect(f.load()).rejects.toThrow('Invalid native ACP device review');
