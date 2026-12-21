@@ -592,11 +592,9 @@ function registerSharedRoutes(
   try {
     const quotaService = new DrizzleQuotaService({ identityDbUrl: config.databaseUrl });
     const usageRepo = new UsageRepository(container.resolve('db'));
-    registerQuotaRoutes(server, { quotaService, usageRepo });
-    registerUsageRoutes(server, {
-      usageRepo,
-      ownershipResolver: createPodLookupUsageOwnershipResolver(podLookupRepository),
-    });
+    const ownershipResolver = createPodLookupUsageOwnershipResolver(podLookupRepository);
+    registerQuotaRoutes(server, { quotaService, usageRepo, ownershipResolver, accountRoleRepository });
+    registerUsageRoutes(server, { usageRepo, ownershipResolver });
     console.log('[Shared] Quota & Usage routes registered');
   } catch (error) {
     console.log(`[Shared] Quota & Usage routes not registered: ${error}`);
