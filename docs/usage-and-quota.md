@@ -65,7 +65,11 @@ XPOD_DEFAULT_TOKEN_LIMIT_MONTHLY=250000
 
 ## Quota Admin API
 
-Requires admin Bearer token.
+鉴权：
+
+- 写入（`PUT` / `DELETE`）：带 `quota:write` scope 的 service token，或持有账号 `admin` 角色的 Solid 身份；其他 Solid 用户返回 403。
+- 读取（`GET`）：service token、`admin` 角色，或拥有该账号 / Pod 的 Solid 身份；读取他人账号 / Pod 返回 403。
+- 未认证返回 401。
 
 ```bash
 # Get account quota
