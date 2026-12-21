@@ -64,6 +64,17 @@
   ],
   "@graph": [
     {
+      "comment": "等位替换 CSS ServerInitializer：CSS 只给同机 Gateway 使用，固定监听回环地址（socket 模式不变）。",
+      "@type": "Override",
+      "overrideInstance": { "@id": "urn:solid-server:default:ServerInitializer" },
+      "overrideParameters": {
+        "@type": "LoopbackServerInitializer",
+        "serverFactory": { "@id": "urn:solid-server:default:ServerFactory" },
+        "port": { "@id": "urn:solid-server:default:variable:port" },
+        "socketPath": { "@id": "urn:solid-server:default:variable:socket" }
+      }
+    },
+    {
       "comment": "等位替换 CSS SPARQL UPDATE fallback；N3 Patch 保持原处理器。",
       "@type": "Override",
       "overrideInstance": { "@id": "urn:solid-server:default:PatchHandler_RDF" },

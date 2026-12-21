@@ -15,6 +15,7 @@ import {
   validateBaseUrl,
 } from '../../runtime';
 import { resolveIngressPort } from '../../runtime/ingress-port';
+import { internalServiceUrl } from '../../runtime/service-url';
 import {
   buildApiChildEnv,
   buildCssArgs,
@@ -269,8 +270,8 @@ export const startCommand: CommandModule<object, StartArgs> = {
       ingressPort,
     });
     proxy.setTargets({
-      css: `http://localhost:${cssPort}`,
-      api: `http://localhost:${apiPort}`,
+      css: internalServiceUrl(cssPort),
+      api: internalServiceUrl(apiPort),
     });
 
     await supervisor.startAll();
