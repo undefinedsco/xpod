@@ -123,6 +123,18 @@ export interface TaskMaterializerOptions<TContext = StoreContext> {
   localInlineDeviceId?: string;
   /** Origin of this Local installation's own Pod; remote Cloud-paired Pods never run inline. */
   localInlinePodOrigin?: string;
+  /**
+   * A hosted device whose assigned Tasks this deployment executes in-process.
+   *
+   * Each occurrence is admitted by the device itself at the moment it runs; a
+   * refusal keeps the assigned-device failure instead of a legacy fallback.
+   */
+  hostedExecution?: HostedTaskExecution<TContext>;
+}
+
+export interface HostedTaskExecution<TContext = StoreContext> {
+  deviceId: string;
+  admit(task: TaskRecordData, context: TContext): Promise<boolean>;
 }
 
 const DEFAULT_LEASE_DURATION_SECONDS = 120;
@@ -143,6 +155,7 @@ export class TaskMaterializer<TContext = StoreContext> {
   private readonly heartbeatIntervalMs: number;
   private readonly resolveScheduledDevice?: TaskMaterializerOptions<TContext>['resolveScheduledDevice'];
   private readonly localInlineDeviceId?: string;
+  private readonly hostedExecution?: HostedTaskExecution<TContext>;
   private readonly localInlinePodOrigin?: string;
 
   public constructor(options: TaskMaterializerOptions<TContext>) {
@@ -166,6 +179,13 @@ export class TaskMaterializer<TContext = StoreContext> {
     this.resolveScheduledDevice = options.resolveScheduledDevice;
     this.localInlineDeviceId = options.localInlineDeviceId;
     this.localInlinePodOrigin = options.localInlinePodOrigin;
+    this.hostedExecution = options.hostedExecution;
+  }
+
+  /** Whether this exact occurrence is a hosted-device Run this deployment executes itself. */
+  private async admitsHostedRun(task: TaskRecordData, context: TContext): Promise<boolean> {
+    const hosted = this.hostedExecution;
+    return Boolean(hosted && taskExecutionDevice(task) === hosted.deviceId && await hosted.admit(task, context));
   }
 
   private isLocalInlineFileTask(task: TaskRecordData, context?: TContext): boolean {
@@ -205,7 +225,8 @@ export class TaskMaterializer<TContext = StoreContext> {
     const task = await this.readCurrentTask(input.task, context);
     this.assertCurrentSchedule(task, input);
     const device = this.executeRuns ? await this.resolveScheduledDevice?.(task, context) : undefined;
-    if (!device) {
+    const hosted = this.executeRuns && !device && await this.admitsHostedRun(task, context);
+    if (!device && !hosted) {
       // An assigned Task may only run on its own device. Falling back to the
       // in-process runner would execute it on whichever host scheduled it,
       // bypassing the assignment the API recorded.
@@ -218,14 +239,20 @@ export class TaskMaterializer<TContext = StoreContext> {
     }
     let claimedRunId: string | undefined;
     if (this.executeRuns && input.schedule !== 'event' && this.store.claimScheduledTaskOccurrence) {
-      const owner = device ? { kind: 'device' as const, deviceId: device.deviceId } : { kind: 'legacy' as const };
+      // A hosted occurrence is claimed by its own device id, then runs through the
+      // same atomic queued-Run lease as a legacy one, so two instances never both start it.
+      const owner = device ? { kind: 'device' as const, deviceId: device.deviceId }
+        : hosted ? { kind: 'device' as const, deviceId: taskExecutionDevice(task)! } : { kind: 'legacy' as const };
       const claim = await this.store.claimScheduledTaskOccurrence({
         taskId: task.id, schedule: input.schedule, scheduledFor: input.scheduledFor, owner,
         legacyAcpRunner: device && taskExecutionDevice(task) === undefined && parseRunnerReference(task.runner)?.protocol === 'acp'
           ? task.runner : undefined,
       }, context);
       if (claim.status === 'refused') throw new Error('Scheduled Run occurrence claim was refused');
-      if (owner.kind === 'legacy' && claim.owner.kind === 'legacy' &&
+      const inlineClaim = owner.kind === 'legacy'
+        ? claim.owner.kind === 'legacy'
+        : hosted && claim.owner.kind === 'device' && claim.owner.deviceId === owner.deviceId;
+      if (inlineClaim &&
           this.store.createQueuedRunIfAbsent && this.store.claimRun && this.store.startClaimedRun) {
         return this.materializeClaimedLegacyRun(task, input, claim.runId, context);
       }
@@ -418,7 +445,8 @@ export class TaskMaterializer<TContext = StoreContext> {
       // A manually started Task with a recorded assignment must not fall back to
       // the legacy in-process runner: that would execute on whichever host
       // served the request instead of the approved device.
-      if (taskExecutionDevice(task) !== undefined && !this.isLocalInlineFileTask(task, context)) {
+      if (taskExecutionDevice(task) !== undefined && !this.isLocalInlineFileTask(task, context) &&
+          !await this.admitsHostedRun(task, context)) {
         throw new Error('An assigned task requires its registered execution device');
       }
       return this.materialize({ task, context, trigger: { kind: 'manual' }, background: true });
