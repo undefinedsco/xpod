@@ -497,6 +497,42 @@ describe('shared task body', () => {
     }));
   });
 
+  it('requires an explicit cloud choice and notes that session content stays in the Pod', async () => {
+    const client = clientFor([]);
+    vi.mocked(client.list).mockResolvedValue({
+      tasks: [], capabilities: { createAi: true, resumeStep: false, handoff: false, approve: true },
+      execution: { deviceId: 'xpod-cloud', hosting: 'cloud', piWorkspace: podIri, acceptsManagedSchedules: true, executors: [] },
+    });
+    render(<TasksPanel client={client} webId={owner} workspace="https://pod.test/work/" />);
+    fireEvent.click(screen.getByRole('button', { name: '新建任务' }));
+    fireEvent.change(await screen.findByLabelText('要做什么'), { target: { value: 'Read news' } });
+    const create = screen.getByRole('button', { name: '创建任务' }) as HTMLButtonElement;
+    // Not pre-selected: the hosted location is never the silent default.
+    expect(create.disabled).toBe(true);
+    expect(screen.queryByText('会话内容保存在你的 Pod 中。')).toBeNull();
+    expect(screen.queryByText(/xpod-cloud/u)).toBeNull();
+    fireEvent.click(screen.getByRole('checkbox', { name: '在云端执行' }));
+    expect(screen.getByText('会话内容保存在你的 Pod 中。')).toBeTruthy();
+    fireEvent.click(create);
+    await waitFor(() => expect(client.create).toHaveBeenCalledWith({
+      prompt: 'Read news', kind: 'cron', cron: '0 9 * * *', runner: 'pi:pi', deviceId: 'xpod-cloud', workspace: podIri,
+    }));
+  });
+
+  it('shows a non-enrolled cloud location as unavailable with a neutral reason', async () => {
+    const client = clientFor([]);
+    vi.mocked(client.list).mockResolvedValue({
+      tasks: [], capabilities: { createAi: false, resumeStep: false, handoff: false, approve: true },
+      execution: { deviceId: 'xpod-cloud', hosting: 'cloud', unavailable: { code: 'entitlement-required' }, executors: [] },
+    });
+    render(<TasksPanel client={client} webId={owner} workspace="https://pod.test/work/" />);
+    fireEvent.click(screen.getByRole('button', { name: '新建任务' }));
+    const reason = await screen.findByText('云端执行：云端执行尚未对此账号开放。');
+    expect(reason.getAttribute('data-executor-reason')).toBe('entitlement-required');
+    expect(screen.queryByRole('checkbox', { name: '在云端执行' })).toBeNull();
+    expect(screen.queryByRole('link')).toBeNull();
+  });
+
   it('creates a Pi schedule from the Pi workspace without requiring an ACP executor', async () => {
     const client = clientFor([]);
     vi.mocked(client.list).mockResolvedValue({

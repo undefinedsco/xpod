@@ -149,3 +149,29 @@ it('uses the same helper for the local and every confirmed paired origin', async
     });
   }
 });
+
+it('keeps the declared cloud hosting and surfaces an unavailable hosted device with its reason only', async () => {
+  const hosted = { deviceId: 'xpod-cloud', hosting: 'cloud', executors: [], piWorkspace: POD, acceptsManagedSchedules: true };
+  expect(parseApprovedRunDevice(hosted, POD)).toEqual({
+    deviceId: 'xpod-cloud', hosting: 'cloud', acceptsManagedSchedules: true,
+    workspaces: [{ runner: 'pi:pi', workspace: POD, label: 'Pi' }],
+  });
+  const { fetcher } = recordingFetch(url => url.pathname === '/api/tasks/execution'
+    ? Response.json({ execution: { deviceId: 'xpod-cloud', hosting: 'cloud', executors: [],
+      unavailable: { code: 'entitlement-required', detail: 'never shown' } } })
+    : new Response(null, { status: 404 }));
+  const found = await discoverPairedRunDevices({
+    origin: LOCAL, podIri: POD, fetch: fetcher, signal: new AbortController().signal,
+    remembered: [], parseDevice: parseApprovedRunDevice,
+  });
+  expect(found.devices).toEqual([]);
+  expect(found.unavailable).toEqual({ deviceId: 'xpod-cloud', hosting: 'cloud', reason: 'entitlement-required' });
+
+  const { fetcher: unknownReason } = recordingFetch(url => url.pathname === '/api/tasks/execution'
+    ? Response.json({ execution: { deviceId: 'xpod-cloud', hosting: 'cloud', executors: [], unavailable: { code: 'buy-now' } } })
+    : new Response(null, { status: 404 }));
+  expect((await discoverPairedRunDevices({
+    origin: LOCAL, podIri: POD, fetch: unknownReason, signal: new AbortController().signal,
+    remembered: [], parseDevice: parseApprovedRunDevice,
+  })).unavailable).toBeUndefined();
+});

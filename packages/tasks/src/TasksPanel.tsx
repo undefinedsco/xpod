@@ -414,6 +414,9 @@ function TaskCreateForm({ supported, execution, busy, onSubmit, onCancel }: { su
   // separate facts; only both together authorize a submission.
   const piWorkspace = execution?.piWorkspace;
   const piScheduleApproved = approvedPiWorkspace(execution);
+  // A hosted (cloud) execution location is declared by the catalogue, never
+  // recognized by id, and is only used after the user explicitly picks it.
+  const hosted = execution?.hosting === 'cloud';
   const byRunner = new Map<string, Set<string>>();
   for (const pair of execution?.workspaces ?? []) {
     const workspaces = byRunner.get(pair.runner) ?? new Set<string>();
@@ -431,7 +434,7 @@ function TaskCreateForm({ supported, execution, busy, onSubmit, onCancel }: { su
   // Bind the default Pi draft once, only from this verified catalogue. The
   // guard on `selection.deviceId` deliberately keeps a stale binding stale.
   useEffect(() => {
-    if (selection.deviceId !== undefined || native || !deviceId || !piScheduleApproved) return;
+    if (hosted || selection.deviceId !== undefined || native || !deviceId || !piScheduleApproved) return;
     setSelection({ runner: 'pi:pi', deviceId, workspace: piScheduleApproved });
   }, [deviceId, native, piScheduleApproved, selection.deviceId]);
   // Submission names exactly the draft's runner, device and reviewed workspace.
@@ -478,14 +481,25 @@ function TaskCreateForm({ supported, execution, busy, onSubmit, onCancel }: { su
       {native && !selectedRunner && <option value={runner} disabled>{runnerLabel(runner, execution)}</option>}
       {choices.map(executor => <option value={executor.runner} key={executor.runner}>{executor.label} · {deviceId}</option>)}
     </NativeSelect></label>}
-    {selection.deviceId && <p className="task-muted">执行设备 {selection.deviceId}</p>}
+    {hosted && deviceId && (execution?.unavailable
+      ? <p className="task-muted" data-executor-reason={execution.unavailable.code}>云端执行：{formatExecutorReason(execution.unavailable.code)}</p>
+      : piScheduleApproved && !native && <label className="task-hosted-choice">
+        <input type="checkbox" checked={selection.deviceId === deviceId}
+          onChange={event => setSelection(event.target.checked
+            ? { runner: 'pi:pi', deviceId, workspace: piScheduleApproved } : { runner: 'pi:pi' })} />
+        在云端执行
+      </label>)}
+    {hosted && selection.deviceId === deviceId && <p className="task-muted">会话内容保存在你的 Pod 中。</p>}
+    {selection.deviceId && !hosted && <p className="task-muted">执行设备 {selection.deviceId}</p>}
     {native && workspaces.length > 0 && <label>工作区<NativeSelect aria-label="工作区" value={selected ?? ''} onChange={event => setSelection({ runner, deviceId: selection.deviceId, workspace: event.target.value })}>
       {selected === undefined && <option value="">请选择已审核的工作区</option>}
       {workspaces.map(approved => <option value={approved} key={approved}>{approved}</option>)}
     </NativeSelect></label>}
     {native && workspaces.length === 0 && <InlineNotice tone="info" role="status">这个执行器还没有已审核的工作区，暂时不能执行。</InlineNotice>}
-    {supported && !valid && (!deviceId
+    {supported && !valid && (!deviceId || (hosted && execution?.unavailable)
       ? <InlineNotice tone="info" role="status">还没有已验证的执行设备，暂时不能创建计划任务。</InlineNotice>
+      : hosted && !selection.deviceId && !native
+        ? <InlineNotice tone="info" role="status">请明确选择“在云端执行”后再创建计划任务。</InlineNotice>
       : deviceMoved
         ? <InlineNotice tone="info" role="status" action={rebindAction}>执行设备已变化，请重新选择已审核的执行器和工作区。</InlineNotice>
         : !native && !piWorkspace

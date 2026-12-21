@@ -12,6 +12,8 @@ export interface RunDevicePairing {
 
 export interface ApprovedRunDevice {
   deviceId: string;
+  /** Declared by the catalogue; a hosted location keeps its session content in the Pod. */
+  hosting?: 'cloud';
   pairing?: RunDevicePairing;
   acceptsManagedSchedules?: true;
   continuesPi?: true;

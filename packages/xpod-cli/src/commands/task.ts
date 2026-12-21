@@ -8,6 +8,7 @@ import {
   type ResolveGatewayClientOptions,
 } from '@undefineds.co/xpod-client';
 import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output';
+import { devicesCommand, scheduleCommand, sessionCommand } from './task-execution';
 
 const TASK_INDEX_RELATIVE_PATH = '.data/task/index.ttl';
 
@@ -390,6 +391,9 @@ export const taskCommand: CommandModule<object, TaskBaseArgs> = {
     (yargs
       .command(dispatchCommand)
       .command(cancelCommand)
+      .command(devicesCommand)
+      .command(scheduleCommand)
+      .command(sessionCommand)
       .demandCommand(1, 'Please specify a task subcommand') as unknown as Argv<TaskBaseArgs>),
   handler: () => {},
 };
