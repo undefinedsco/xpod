@@ -228,12 +228,12 @@ describe('CssPodOwnershipResolver', () => {
     const { resolver, webIdStore, podStore } = createResolver();
     webIdStore.findLinks = vi.fn().mockRejectedValue(new Error('database token=secret'));
 
-    await expect(resolver.listAccountWebIds('alice-account')).resolves.toEqual([]);
+    await expect(resolver.listAccountWebIds('alice-account')).rejects.toThrow('Pod ownership WebID links lookup failed');
     await expect(resolver.resolveOwnedWebIds({
       accountId: 'alice-account',
       candidateWebIds: [aliceWebId],
       target: { storageUrl: 'http://localhost:3000/' },
-    })).resolves.toEqual([]);
+    })).rejects.toThrow('Pod ownership WebID links lookup failed');
 
     webIdStore.findLinks = vi.fn().mockResolvedValue([{ id: 'link-alice', webId: aliceWebId }]);
     podStore.findPods = vi.fn().mockRejectedValue(new Error('database token=secret'));
@@ -258,7 +258,7 @@ describe('CssPodOwnershipResolver', () => {
     const resolver = new CssPodOwnershipResolver({ webIdStore, podStore, logger });
 
     webIdStore.findLinks = vi.fn().mockRejectedValue(new Error('database token=secret'));
-    await expect(resolver.listAccountWebIds('alice-account')).resolves.toEqual([]);
+    await expect(resolver.listAccountWebIds('alice-account')).rejects.toThrow('Pod ownership WebID links lookup failed');
 
     webIdStore.findLinks = vi.fn().mockResolvedValue([{ id: 'link-alice', webId: aliceWebId }]);
     podStore.findPods = vi.fn().mockRejectedValue(new Error('database token=secret'));

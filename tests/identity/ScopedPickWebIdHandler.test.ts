@@ -101,6 +101,8 @@ describe('ScopedPickWebIdHandler', () => {
       storageUrl: `${remoteStorageUrl}alice/`,
       storageMode: 'local',
     }]);
+    expect(view.json.storageRoot).toBe(cloudIssuer);
+    expect(view.json.accountWebIds).toBe('present');
     expect(ownershipResolver.listAccountWebIds).toHaveBeenCalledWith('account-1');
     expect(ownershipResolver.resolveOwnedWebIds).toHaveBeenCalledWith({
       accountId: 'account-1',
@@ -147,8 +149,9 @@ describe('ScopedPickWebIdHandler', () => {
   it('scopes durable ownership without remote lookup credentials', async () => {
     const { handler, ownershipResolver } = createHandler();
 
-    await handler.getView(getInput({ params: { provisionCode } }));
+    const view = await handler.getView(getInput({ params: { provisionCode } }));
 
+    expect(view.json.storageRoot).toBe(remoteStorageUrl);
     expect(ownershipResolver.resolveOwnedWebIds).toHaveBeenCalledWith({
       accountId: 'account-1',
       candidateWebIds: [aliceWebId, bobWebId],
@@ -236,12 +239,24 @@ describe('ScopedPickWebIdHandler', () => {
     });
   });
 
+  it('reports accountWebIds none when account has no WebIDs', async () => {
+    const { handler } = createHandler({ candidateWebIds: [], entries: [] });
+
+    const view = await handler.getView(getInput({ params: {} }));
+
+    expect(view.json.accountWebIds).toBe('none');
+    expect(view.json.webIds).toEqual([]);
+    expect(view.json.entries).toEqual([]);
+  });
+
   it('fails closed with a stable BadRequest when resolver verification fails', async () => {
     const { handler } = createHandler({ resolverError: new Error('database token=secret') });
 
     const view = await handler.getView(getInput({ params: {} }));
     expect(view.json.webIds).toEqual([]);
     expect(view.json.entries).toEqual([]);
+    expect(view.json.accountWebIds).toBe('unknown');
+    expect(JSON.stringify(view.json)).not.toContain('secret');
 
     await expect(handler.handle({
       method: 'POST',
@@ -257,6 +272,16 @@ describe('ScopedPickWebIdHandler', () => {
     })).rejects.toMatchObject({
       message: 'WebID does not belong to this storage provider.',
     });
+  });
+
+  it('reports accountWebIds unknown when candidate WebIDs are not an array', async () => {
+    const { handler, ownershipResolver } = createHandler();
+    ownershipResolver.listAccountWebIds.mockResolvedValue('not-an-array' as any);
+
+    const view = await handler.getView(getInput({ params: {} }));
+
+    expect(view.json.accountWebIds).toBe('unknown');
+    expect(view.json.entries).toEqual([]);
   });
 
   it('does not require an identity database URL', async () => {

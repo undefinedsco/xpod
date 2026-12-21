@@ -13,14 +13,13 @@ import { LocalTaskEventStore, type LocalTaskEventInput, type TaskEventReference 
 import type { AgentRuntimeRegistry } from './AgentRuntimeRegistry';
 import { parseRunnerReference, type AcpRunnerType, type DeviceTaskExecutors } from './AgentRuntimeTypes';
 import type { AcpSessionHistoryReadResult } from './AcpSessionHistoryReplay';
-import { LocalAcpRunDevice } from './LocalAcpRunDevice';
+import { LocalAcpRunDevice, type LocalAcpRunDeviceOptions } from './LocalAcpRunDevice';
 import type { ScheduledLocalRunTransport } from './LocalRunDelivery';
 import { acceptScheduledLocalRun, type EventLocalRunReference, type ScheduledLocalRunReceipt } from './ScheduledLocalRun';
 import type { TaskAgentBinding } from '../tasks/TaskAgentBinding';
 import { DEFAULT_TASK_AGENT } from '../tasks/TaskAgentBinding';
 import { LocalStorageLockBusyError } from './PiDurableStorageLock';
 import { runExecutionScopeKey, type RunProjectionScope } from './RunProjectionOutbox';
-import type { SuperAgentControlBinding } from './SuperAgentControlContext';
 
 export function nativeAcpDeviceStorageRoot(reviewRoot: string): string {
   return path.join(reviewRoot, 'native-acp');
@@ -84,15 +83,8 @@ export class InstalledAcpDevices {
       'syncNextLocalRunProjection' | 'isProjectedRunCancellationRequested' | 'createRunApprovalSource' |
       'loadTask'> & Partial<Pick<PodChatKitStore, 'loadCommittedTask'>>;
     authorizeScheduledTask(task: Pick<TaskRecordData, 'authBinding'>, context: StoreContext): Promise<boolean>;
-    resolveSuperAgentControl?(input: {
-      runId: string;
-      taskId?: string;
-      threadId: string;
-      workspace: string;
-      scope: RunProjectionScope;
-      context: StoreContext;
-      signal: AbortSignal;
-    }): Promise<SuperAgentControlBinding | undefined>;
+    resolveSuperAgentControl?: LocalAcpRunDeviceOptions['resolveSuperAgentControl'];
+    openModelAccess?: LocalAcpRunDeviceOptions['openModelAccess'];
   }) {}
 
   public start(replayEvent?: ReplayTaskEvent, reconcilePairings?: (signal: AbortSignal) => Promise<void>): void {
@@ -254,7 +246,11 @@ export class InstalledAcpDevices {
         !await this.options.authorizeScheduledTask(task, context) || !await this.openScope(scope, runner.type) || signal.aborted) {
       return false;
     }
-    this.db().prepare(`INSERT INTO acp_task_assignments (scope, task, runner, workspace, grant_id) VALUES (?, ?, ?, ?, ?)`)
+    // A replayed creation verified the same Task again. Both executors keep its latest verified grant.
+    this.db().prepare(`
+      INSERT INTO acp_task_assignments (scope, task, runner, workspace, grant_id) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (scope, task) DO UPDATE SET runner = excluded.runner, workspace = excluded.workspace, grant_id = excluded.grant_id
+    `)
       .run(runExecutionScopeKey(scope), resolveTaskResource(scope.podIri, task.id), task.runner, task.workspace, task.authBinding.id);
     return true;
   };
@@ -506,6 +502,7 @@ export class InstalledAcpDevices {
         return context ? pod.isProjectedRunCancellationRequested(runId, { ...scope, attemptId }, context, signal) : false;
       },
       ...(this.options.resolveSuperAgentControl ? { resolveSuperAgentControl: this.options.resolveSuperAgentControl } : {}),
+      ...(this.options.openModelAccess ? { openModelAccess: this.options.openModelAccess } : {}),
     }).catch(error => {
       this.devices.delete(key);
       if (error instanceof LocalStorageLockBusyError) return undefined;

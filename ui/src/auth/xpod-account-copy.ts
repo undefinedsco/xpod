@@ -101,6 +101,12 @@ export const xpodConsentCopy = {
   missingPodDescription: '批准访问前需要一个属于当前身份的存储空间。请先在 Pod 管理中创建或绑定，再回到这里继续授权。',
   createPodAndContinueLabel: '创建存储空间并继续授权',
   goToPodManagementLabel: '前往 Pod 管理',
+  // 授权页没有可用绑定，但账号已有 WebID（数据在别处，不在这里）。
+  noWebIdPresentTitle: '这里还没有你的 Pod',
+  noWebIdPresentLead: '你的 WebID 把数据存在别处，不能在这里登录 {app}。可以在这里新建一个 Pod 和 WebID，原来的数据不受影响。',
+  // 授权页没有可用绑定，且是否已有 WebID 不明确。
+  noWebIdUnknownTitle: '这里没有可用的 WebID',
+  noWebIdUnknownLead: '在这里新建一个 Pod 和 WebID，用来登录 {app}。',
   // WebID 名称的可用性提示（授权页“还没有 WebID”）：只说名称，不说 Pod。
   webIdNameChecking: '正在检查名称…',
   webIdNameAvailable: '可以使用',
@@ -265,6 +271,7 @@ const accountPageCopy = {
     storageTitle: '存储空间',
     storageLead: '你的个人数据存储（Pod）。这里的数据由你拥有和控制。',
     managePods: '管理 Pod',
+    newPod: '新建 Pod',
     workspaceTitle: '桌面 Xpod',
     openWorkspace: '桌面管理入口',
     workspaceHint: '使用桌面 Xpod 管理自己的部署、AI 连接和系统设置。',
@@ -328,6 +335,7 @@ const accountPageCopy = {
     storageTitle: 'Storage',
     storageLead: 'Your personal data stores (Pods). You own and control all data stored here.',
     managePods: 'Manage Pods',
+    newPod: 'New Pod',
     workspaceTitle: 'Xpod workspace',
     openWorkspace: 'Open Xpod workspace',
     workspaceHint: 'Manage Pods, AI connections and system settings in the workspace.',
@@ -377,6 +385,43 @@ const accountPageCopy = {
     deleteCredentialConfirm: 'Delete this credential? This cannot be undone.',
   },
 } as const;
+
+const createPodFormCopy = {
+  'zh-CN': {
+    title: '创建存储空间',
+    description: '创建是一次显式操作：不会因为登录或授权而自动发生。',
+    create: '创建',
+    creating: '正在创建…',
+    stages: {
+      submitting: '正在提交创建请求…',
+      submitted: '请求已提交，正在读取结果…',
+      'binding-confirmed': '身份绑定已确认…',
+    },
+    createEndpointMissing: '当前部署没有公布创建存储空间的入口。',
+    usernameMissing: '无法从当前账号推断 Pod 名称，请手动填写。',
+    createFailed: '无法创建存储空间，请重试。',
+    created: '存储空间已创建。',
+  },
+  en: {
+    title: 'Create storage',
+    description: 'Creating storage is an explicit action: it never happens automatically because you signed in or authorized.',
+    create: 'Create',
+    creating: 'Creating…',
+    stages: {
+      submitting: 'Submitting creation request…',
+      submitted: 'Request submitted. Reading result…',
+      'binding-confirmed': 'Identity binding confirmed…',
+    },
+    createEndpointMissing: 'This deployment does not advertise a storage creation endpoint.',
+    usernameMissing: 'Could not infer a Pod name from the current account. Enter one.',
+    createFailed: 'Could not create storage. Try again.',
+    created: 'Storage created.',
+  },
+} as const;
+
+export function xpodCreatePodFormCopy(locale: XpodAccountPageLocale = 'zh-CN') {
+  return createPodFormCopy[locale];
+}
 
 export function xpodAccountDashboardCopy(locale: XpodAccountPageLocale = 'zh-CN') {
   return accountPageCopy[locale];

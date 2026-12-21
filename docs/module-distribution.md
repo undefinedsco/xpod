@@ -17,6 +17,7 @@ Local API 在启动时从运行数据读取 `<身份 SQLite 文件>.pi-runs/nati
 - `schemaVersion` 为 `1`，`deviceId` 为当前节点身份。
 - `executors` 记录精确的已审核原件。AGY 条目含 `id: "agy"`、`executable`、`sha256`、`version`。Claude 条目含 `id: "claude"`、`adapter`、`cli`、`version`，两个可执行文件分别记录绝对路径 `executable` 和摘要 `sha256`。默认使用适配器同目录的 CLI。单独安装的 CLI 需在审核条目中显式写入 `"cliSource": "installed"`。版本使用适配器探针核对的完整版本行。
 - 使用可选 `claude-acp` 模块时，`cli` 仍记录本机独立安装的 CLI 路径与摘要，`cliSource` 为 `"installed"`。审核条目的 `adapter` 使用精确的 `packageVersion` 和官方适配器文件的 `sha256`。`version` 仍是适配器探针核对的版本行。
+- DeepSeek Harness 条目含 `id: "dsh"`、`version`、`node` 与 `entry`，两个字段各记录绝对路径 `executable` 和摘要 `sha256`；条目出现未知字段会被拒绝。`entry` 必须是 `<...>/node_modules/@deepseek-ai/dsh/lib/bin.js`，启动固定为 `<node> <entry> --profile acp`，版本探测为 `<node> <entry> --version`（已核实输出 `0.2.1-rc.2`）。dsh 使用本机 Xpod 的模型，不需要单独登录；它所属的 `node_modules` 目录作为只读资源挂载，其中依赖文件没有摘要覆盖，只有 `node` 与 `entry` 两个文件在启动前核对摘要。
 - `scopes` 的每项包含 `webId`、带尾部斜杠的规范 `podIri`、`grant` 和 `workspaces`。`grant` 记录已授权任务凭据的 `credentialRef` 和 `version`。`workspaces` 的每项含当前 Pod 的工作区 `uri`、已审核的规范本机目录 `directory` 和对应执行器 `executor`。
 
 审批原件留在本机私有目录。Xpod 核对精确版本和摘要，启动后再分别记录能力、官方登录状态和真实回合结果。从审批中移除某个执行器会撤销它的启动资格，并停止它在此设备上仍活跃的回合。仍获批准的执行器可以继续运行。设备范围和任务授权保留时，已提交的状态仍可同步到 Pod。新增执行器、目录或授权版本由 Local API 重启加载。执行器网络沿用宿主机设置。

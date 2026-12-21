@@ -10,6 +10,7 @@ import {
   buildSeatbeltProfile,
   type AgentProcessBlock,
   type AgentProcessLaunch,
+  directLoopbackEnv,
   type AgentProcessPolicy,
   type SandboxCapability,
 } from '../../../src/api/runs/AgentProcessSupervisor';
@@ -580,6 +581,47 @@ describe.runIf(HOST_CAPABILITY.supported)('AgentProcessSupervisor real launch', 
     expect(mcpHop.parent).toBe(mcpLauncher.pid);
     expect(mcpLauncher.pid).not.toBe(mcpHop.pid);
     expect(numericField(readLegReport(workspace, 'mcp'), 'parent')).toBe(mcpHop.pid);
+  }, 60_000);
+
+  it.each([
+    [ 'no exclusions', {}, '127.0.0.1,localhost', '127.0.0.1,localhost' ],
+    [ 'one spelling', { NO_PROXY: '', no_proxy: 'localhost, corp.invalid' },
+      'localhost,corp.invalid,127.0.0.1', 'localhost,corp.invalid,127.0.0.1' ],
+    [ 'both spellings', { NO_PROXY: 'a.invalid', no_proxy: 'b.invalid' }, 'a.invalid,127.0.0.1,localhost', 'b.invalid,127.0.0.1,localhost' ],
+    [ 'everything excluded', { NO_PROXY: '*' }, '*', '*' ],
+  ])('adds loopback to the host proxy exclusions: %s', (_name, host, upper, lower) => {
+    expect(directLoopbackEnv(host)).toEqual({ NO_PROXY: upper, no_proxy: lower });
+  });
+
+  it.runIf(fs.existsSync('/usr/bin/curl'))('reaches a loopback service directly although the host sets a proxy', async (ctx) => {
+    const requests: string[] = [];
+    const server = createServer((request, response) => {
+      requests.push(request.url ?? '');
+      response.end('ok');
+    });
+    server.listen(0, '127.0.0.1');
+    try {
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Expected a loopback HTTP listener');
+      const loopback = `http://127.0.0.1:${address.port}`;
+      vi.stubEnv('http_proxy', loopback);
+      const workspace = makeWorkspace();
+      const policy = fixturePolicy(workspace);
+      const launch = await launchOnThisHost(ctx, workspace, {
+        ...policy, directLoopback: true,
+        descriptor: { ...policy.descriptor, args: ['--check-routes', 'http://xpod-egress.invalid/proxied', loopback + '/direct'] },
+      });
+      if (!launch) return;
+      try {
+        expect((await launch.completed).code).toBe(0);
+        expect(requests).toEqual([ 'http://xpod-egress.invalid/proxied', '/direct' ]);
+      } finally {
+        await launch.terminate();
+      }
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
   }, 60_000);
 
   it.runIf(fs.existsSync('/usr/bin/curl'))('routes sandboxed requests through the host proxy and honors NO_PROXY', async (ctx) => {

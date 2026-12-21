@@ -7,11 +7,15 @@ import { agyAcpDescriptor, probeAgyAcpCapability, type TrustedAgyExecutable } fr
 import { AgentRuntimeRegistry, type ExternalAgentRuntimeRegistration } from './AgentRuntimeRegistry';
 import { REQUIRED_ACP_CAPABILITIES, type AcpRunnerType, type ExternalAgentRuntimeCapability, type TaskExecutorReasonCode } from './AgentRuntimeTypes';
 import {
-  AgentProcessSupervisor, type AgentExecutableDescriptor, type AgentProcessLaunch, type AgentProcessPolicy,
+  AgentProcessSupervisor, PATH_FALLBACK, type AgentExecutableDescriptor, type AgentProcessLaunch, type AgentProcessPolicy,
 } from './AgentProcessSupervisor';
 import {
   claudeAcpDescriptor, claudeAcpExecutableEnvironment, probeClaudeAcpCapability, type ReviewedClaudeAcpBundle,
 } from './ClaudeAcpCapability';
+import {
+  dshAcpDescriptor, dshDependencyRoot, probeDshAcpCapability, type ReviewedDshAcpBundle,
+} from './DshAcpCapability';
+import { prepareDshRun } from './DshRunConfiguration';
 import { readAcpSessionHistory } from './AcpSessionHistoryReader';
 import type { LibraryLease } from '../../runtime/capability-library';
 import type { AcpSessionHistoryLimits, AcpSessionHistoryReadResult } from './AcpSessionHistoryReplay';
@@ -19,6 +23,7 @@ import { ExternalAgentSessionStore } from './ExternalAgentSessionStore';
 import { hasBoundAcpContext, nativeAcpDeviceStorageRoot, nativeAcpScopeStorageDirectory, type LocalAcpInstallation } from './InstalledAcpDevices';
 import { LocalStorageLock, LocalStorageLockBusyError } from './PiDurableStorageLock';
 import { runExecutionScopeKey, type RunProjectionScope } from './RunProjectionOutbox';
+import type { RunModelAccess } from './RunModelAccess';
 import { buildSuperAgentControlEnv } from './SuperAgentControlContext';
 
 type Supervisor = Pick<AgentProcessSupervisor, 'launch'>;
@@ -57,6 +62,8 @@ export interface ReviewedAcpExecutor {
   loginStatus?: NativeLoginStatusSpec;
   /** Adds only reviewed environment values for the exact descriptor already bound for this launch. */
   nativeEnvironment?(home: string, descriptor: AgentExecutableDescriptor): Record<string, string>;
+  /** Prepares one Run in its private native home and returns the environment that Run needs. */
+  prepareRun?(home: string, access: RunModelAccess): Promise<Record<string, string>>;
   probe(supervisor: Supervisor, policy: AgentProcessPolicy): Promise<ExternalAgentRuntimeCapability>;
 }
 
@@ -97,6 +104,26 @@ export function reviewedClaudeAcpExecutor(bundle: ReviewedClaudeAcpBundle, readO
       ...claudeAcpExecutableEnvironment(reviewed, descriptor),
     }),
     probe: (supervisor, policy) => probeClaudeAcpCapability({
+      bundle: reviewed, reviewedDescriptor: policy.descriptor, supervisor, policy,
+    }),
+  };
+}
+
+export function reviewedDshAcpExecutor(bundle: ReviewedDshAcpBundle, readOnlyPaths: readonly string[] = []): ReviewedAcpExecutor {
+  const reviewed = structuredClone(bundle);
+  return {
+    id: 'dsh',
+    get readOnlyPaths() {
+      return [ ...readOnlyPaths, dshDependencyRoot(dshAcpDescriptor(reviewed)) ];
+    },
+    rejectSessionMcp: true,
+    resolveDescriptor: () => dshAcpDescriptor(reviewed),
+    // Shell commands can use the reviewed Node; everything else stays on system paths.
+    nativeEnvironment: (home, descriptor) => ({
+      DSH_HOME: path.join(home, '.dsh'), PATH: `${path.dirname(descriptor.executable)}:${PATH_FALLBACK}`,
+    }),
+    prepareRun: prepareDshRun,
+    probe: (supervisor, policy) => probeDshAcpCapability({
       bundle: reviewed, reviewedDescriptor: policy.descriptor, supervisor, policy,
     }),
   };
@@ -384,17 +411,29 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
           if (!workdir) return undefined;
 
           const workspaceId = nativeWorkspaceId(input.workspace, workdir);
-          const nativeHome = await privateDirectory(nativeHomePath(homes, scope, workspaceId, id));
+          // Files a worker leaves in its home must not be loaded by a SuperAgent that holds control.
+          const homeRole = executor.prepareRun && binding.superAgentControl ? `${id}-superagent` : id;
+          const nativeHome = await privateDirectory(nativeHomePath(homes, scope, workspaceId, homeRole));
           if (closed || input.signal.aborted) return undefined;
           const store = sessionStore(scope, workspaceId, id, input.threadId);
           const previous = store.read(attemptId);
           if (previous.status !== 'stale') return undefined;
 
           const basePolicy = processPolicy(descriptor, readOnlyPaths, workdir, nativeHome, executor.nativeEnvironment);
-          const controlEnv = buildSuperAgentControlEnv(binding.superAgentControl, basePolicy.env.PATH);
-          const policy = Object.keys(controlEnv).length > 0
-            ? { ...basePolicy, env: { ...basePolicy.env, ...controlEnv } }
-            : basePolicy;
+          if (executor.prepareRun && !binding.modelAccess) return undefined;
+          const runEnv = await executor.prepareRun?.(nativeHome, binding.modelAccess!) ?? {};
+          const controlEnv = buildSuperAgentControlEnv(binding.superAgentControl, basePolicy.env.PATH ?? PATH_FALLBACK);
+          const hasControl = Object.keys(controlEnv).length > 0;
+          const policy: AgentProcessPolicy = {
+            ...basePolicy, env: { ...basePolicy.env, ...runEnv, ...controlEnv },
+            directLoopback: Boolean(executor.prepareRun) || hasControl,
+            envAllowlist: [ ...basePolicy.envAllowlist ?? [], ...Object.keys(runEnv), ...Object.keys(controlEnv) ],
+            // The command and its credential follow the confirmed SuperAgent environment, never a worker's.
+            ...(hasControl && binding.superAgentControl && {
+              readOnlyPaths: [ ...new Set([ ...readOnlyPaths, ...binding.superAgentControl.cliReadOnlyPaths ?? [],
+                binding.superAgentControl.credentialFile ]) ],
+            }),
+          };
           return {
             policy,
             nativeSession: { store, attempt: { attemptId, expectedPredecessor: previous.currentAttemptId } },
@@ -546,8 +585,8 @@ function nativeWorkspaceId(workspace: string, workdir: string): string {
   return createHash('sha256').update(JSON.stringify([workspace, workdir])).digest('hex');
 }
 
-function nativeHomePath(homes: string, scope: RunProjectionScope, workspaceId: string, executor: AcpRunnerType): string {
-  const identity = JSON.stringify([runExecutionScopeKey(scope), workspaceId, executor]);
+function nativeHomePath(homes: string, scope: RunProjectionScope, workspaceId: string, owner: string): string {
+  const identity = JSON.stringify([runExecutionScopeKey(scope), workspaceId, owner]);
   return path.join(homes, createHash('sha256').update(identity).digest('hex'));
 }
 
