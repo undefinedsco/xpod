@@ -53,6 +53,21 @@ The supported defaults are:
 - `XPOD_DEFAULT_COMPUTE_LIMIT_SECONDS`
 - `XPOD_DEFAULT_TOKEN_LIMIT_MONTHLY`
 
+## Account Capabilities
+
+Besides the four quota dimensions, an account can hold declarative capability bits. Phase 1 defines one, `cloudExecution`: whether the account may use the deployment's hosted execution device (see [cloud-execution.md](cloud-execution.md)).
+
+Resolution follows the same precedence as quota but has **no environment default**: local override in `identity_usage.cloud_execution` (account scope; `1` enables, `0` denies, `NULL` defers) > remote entitlement `capabilities.cloudExecution` > not granted. `DrizzleQuotaService.getAccountCapabilities` / `setAccountCapabilities` implement it.
+
+Only the admin-authenticated CSS handler writes it:
+
+```http
+PUT /api/quota/accounts/:accountId
+{ "cloudExecution": true }
+```
+
+`null` clears the override. The API Server `/v1/quota/*` routes deliberately do not accept it.
+
 ## Responsibilities
 
 - `UsageRepository` owns all reads/writes to `identity_usage`.
@@ -60,6 +75,7 @@ The supported defaults are:
 - `AccountRepository` only reads account/pod ownership facts needed to locate the owning account for a Pod.
 - `UsageTrackingStore` and `SubgraphSparqlHttpHandler` record usage counters.
 - `PerAccountQuotaStrategy` enforces storage quota by reading `quota.storageLimitBytes` from `QuotaService`.
+- `CloudComputeMeter` records `compute_seconds` (account and Pod scope) for every Agent Run executed on Cloud compute; `CloudExecutionAdmission` reads `computeLimitSeconds` and `tokenLimitMonthly` before admitting hosted work.
 
 Do not add account-specific or pod-specific usage tables. Do not add single-field quota shortcut APIs; storage quota is one field in the four-field quota model.
 
