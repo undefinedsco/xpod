@@ -168,6 +168,7 @@ export function registerRoutes(container: AwilixContainer<ApiContainerCradle>): 
         resolveAcpDevice: receiver.resolveAcpDevice ?? (acp ? (scope, executor) => acp.resolve(scope, executor) : undefined),
         gatewayProxySecret: config.gatewayAdminProxyAuthSecret,
         readAcpHistory: receiver.readAcpHistory ?? acp?.readSessionHistory.bind(acp),
+        readApprovalDetail: receiver.readApprovalDetail ?? acp?.readApprovalDetail.bind(acp),
         checkAcpContinuation: receiver.checkAcpContinuation ?? acp?.checkContinuation.bind(acp),
         // The provider that owns the assigned runner re-leases the installation's
         // own task grant and reads through the device-bound store. The caller's

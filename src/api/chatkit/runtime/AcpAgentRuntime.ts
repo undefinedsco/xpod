@@ -73,6 +73,17 @@ export interface AcpPermissionRequest {
    * inside an OS sandbox whose runtime probe certified the workspace boundary.
    */
   outerSandbox?: true;
+  /**
+   * Set by the runtime from this turn's own output: the agent's most recent
+   * message text before this request. It is the executor's own account, never
+   * verified, and is shown only to the owner on the execution device.
+   */
+  recentAgentText?: string;
+  /**
+   * Set by the device's launch policy, never by the agent: the real paths of
+   * the Run's workspace and the executor's private temporary directory.
+   */
+  workspaceRoots?: { readonly workspace: string; readonly scratch?: string };
 }
 
 /**
@@ -590,6 +601,9 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     });
     const pendingPermissions = new Map<string | number, AcpClientRequest>();
     const announcedToolCalls = new Map<string, Record<string, unknown>>();
+    // The agent's latest message text; a tool call ends it, the next text starts a new one.
+    let recentAgentText = '';
+    let agentTextEnded = false;
     const permissionLifetime = new AbortController();
     let promptOutcome: Promise<PromptOutcome> | undefined;
 
@@ -659,6 +673,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         void this.handlePermissionRequest(req, sessionId, permissionBridge, {
           pendingPermissions,
           announcedToolCall: toolCallId => announcedToolCalls.get(toolCallId),
+          recentAgentText: recentAgentText || undefined,
           outerSandbox: outerSandbox === true,
           signal: permissionLifetime.signal,
           refreshIdle: () => bumpIdle(pendingPermissions.size > 0 ? authWaitMs : idleMs),
@@ -713,9 +728,12 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       }
 
       rememberAnnouncedToolCall(announcedToolCalls, update);
+      if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') agentTextEnded = true;
       const text = acpAgentMessageText(update);
       if (typeof text === 'string' && text.length > 0) {
         queue.push({ type: 'text', text });
+        recentAgentText = (agentTextEnded ? text : recentAgentText + text).slice(-MAX_RECENT_AGENT_TEXT);
+        agentTextEnded = false;
       }
       // Any official session update is progress, including tool/plan updates
       // that carry no assistant text. A turn only settles on the real
@@ -832,6 +850,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     hooks: {
       pendingPermissions: Map<string | number, AcpClientRequest>;
       announcedToolCall?: (toolCallId: string) => Record<string, unknown> | undefined;
+      recentAgentText?: string;
       outerSandbox?: boolean;
       signal: AbortSignal;
       refreshIdle: () => void;
@@ -861,6 +880,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     const request: AcpPermissionRequest = {
       sessionId, requestId: req.id, toolCall: mergeAnnouncedToolCall(params.toolCall, hooks.announcedToolCall), options,
       ...(hooks.outerSandbox && { outerSandbox: true as const }),
+      ...(hooks.recentAgentText && { recentAgentText: hooks.recentAgentText }),
     };
     hooks.pendingPermissions.set(req.id, req);
     hooks.refreshIdle();
@@ -1330,6 +1350,8 @@ function estimateEventBytes(item: unknown): number {
 
 /** Upper bound on remembered in-flight tool calls of one prompt. */
 const MAX_ANNOUNCED_TOOL_CALLS = 256;
+/** Characters of the agent's latest message kept as the unverified reason of a permission request. */
+const MAX_RECENT_AGENT_TEXT = 500;
 
 /** Keep the latest announced state of each in-flight tool call; finished calls are forgotten. */
 function rememberAnnouncedToolCall(calls: Map<string, Record<string, unknown>>, update: Record<string, unknown>): void {

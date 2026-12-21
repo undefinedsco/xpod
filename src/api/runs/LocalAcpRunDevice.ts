@@ -1,10 +1,12 @@
-import { mkdir, lstat } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open as openFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getLoggerFor } from 'global-logger-factory';
 import { getSqliteRuntime, type SqliteDatabase } from '../../storage/SqliteRuntime';
 import type { StoreContext } from '../chatkit/store';
 import { createAgentPermissionBridge } from './AgentPermissionBridge';
+import { ApprovalDetailStore } from './ApprovalDetailStore';
+import type { ApprovalDetail } from './ApprovalRequestDetail';
 import type { AgentRuntimeRegistry } from './AgentRuntimeRegistry';
 import { parseRunnerReference, usesXpodModels, type AcpRunnerType, type AgentRuntimeFailureReason,
   type ParsedRunnerSelection } from './AgentRuntimeTypes';
@@ -86,6 +88,7 @@ export class LocalAcpRunDevice {
   private readonly controller = new AbortController();
   private readonly dispatch: LocalRunDispatchStore;
   private readonly outbox: RunProjectionOutbox;
+  private readonly approvalDetails: ApprovalDetailStore;
   private readonly timer: ReturnType<typeof setInterval>;
   private drain?: Promise<void>;
   private drainRequested = false;
@@ -100,6 +103,9 @@ export class LocalAcpRunDevice {
     private readonly lock: LocalStorageLock) {
     this.dispatch = new LocalRunDispatchStore(db, options.scope);
     this.outbox = new RunProjectionOutbox(db, options.scope);
+    this.approvalDetails = new ApprovalDetailStore(db);
+    // No request of an earlier process is still open.
+    this.approvalDetails.clear();
     for (const attempt of this.dispatch.unfinishedAcp()) this.finish(attempt, 'failed');
     this.timer = setInterval(() => this.kick(), 2_000);
     this.timer.unref?.();
@@ -116,7 +122,11 @@ export class LocalAcpRunDevice {
     try {
       // No Run of this storage is live before the lock was ours.
       await dropAbandonedSuperAgentControl(options.storageDir);
-      db = getSqliteRuntime().openDatabase(path.join(options.storageDir, 'device.sqlite'));
+      const file = path.join(options.storageDir, 'device.sqlite');
+      // Owner-only before SQLite writes anything; its journal files take the same mode.
+      await (await openFile(file, 'a', 0o600)).close();
+      await chmod(file, 0o600);
+      db = getSqliteRuntime().openDatabase(file);
       return new LocalAcpRunDevice(options, db, lock);
     } catch (error) {
       try { db?.close(); } finally { await lock.release(); }
@@ -196,6 +206,16 @@ export class LocalAcpRunDevice {
   public failureReasonFor(runId: string, scope: RunProjectionScope): AgentRuntimeFailureReason | undefined {
     if (this.controller.signal.aborted) throw new Error('Native ACP execution device is closed');
     return this.dispatch.acpFailureReason(runId, scope);
+  }
+
+  /**
+   * The private detail of one open approval request of this device's exact
+   * accepted Run. A foreign, missing, decided or expired request has none.
+   */
+  public readApprovalDetail(runId: string, approvalId: string, scope: RunProjectionScope): ApprovalDetail | undefined {
+    if (this.controller.signal.aborted) throw new Error('Native ACP execution device is closed');
+    if (!this.dispatch.findProjection(runId, scope)) return undefined;
+    return this.approvalDetails.read(runId, approvalId);
   }
 
   public scheduledReceiptForScope(requestId: string, scope: RunProjectionScope): ScheduledLocalRunReceipt | undefined {
@@ -368,6 +388,7 @@ export class LocalAcpRunDevice {
         const permissionBridge = resolveApprovals && createAgentPermissionBridge({
           attemptId, target: resolveDataResource(this.options.scope.podIri, runId), deviceSignal: active.controller.signal,
           resolveSource: approvalSignal => resolveApprovals({ runId, attemptId }, approvalSignal),
+          detail: { runId, store: this.approvalDetails },
           setWaiting: waiting => {
             if (!this.isActive(active) || active.controller.signal.aborted) return;
             const status = waiting ? 'waiting_input' : 'running';
@@ -423,6 +444,11 @@ export class LocalAcpRunDevice {
       active.cancellationAbort?.abort();
       await Promise.allSettled([ modelAccess?.close(), control?.close() ]);
       this.active.delete(active.workspace);
+      try {
+        this.approvalDetails.deleteAttempt(attemptId);
+      } catch {
+        // The next device start removes every leftover.
+      }
       const status = active.stopped ? 'cancelled' : outcome;
       // A cancelled or completed Run never carries a sign-in cause; only the
       // exact failed attempt keeps the reason observed during its turn.

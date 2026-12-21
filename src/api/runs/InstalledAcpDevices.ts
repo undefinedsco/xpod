@@ -1,3 +1,4 @@
+import type { ApprovalDetail } from './ApprovalRequestDetail';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -144,6 +145,21 @@ export class InstalledAcpDevices {
     // The accepted Run owns this reason independently of native history replay.
     const failureReason = device.failureReasonFor(runId, scope);
     return { status, items, reason, ...(failureReason && { failureReason }) };
+  }
+
+  /**
+   * The private detail of one open approval request of an accepted Run on this
+   * device. Like a history read, it never enrolls a scope or starts anything,
+   * and the owner's device scope is revalidated first.
+   */
+  public async readApprovalDetail(runId: string, approvalId: string, owner: Pick<RunProjectionScope, 'webId' | 'podIri'>,
+    requestSignal: AbortSignal): Promise<ApprovalDetail | undefined> {
+    const signal = AbortSignal.any([requestSignal, this.controller.signal]);
+    const scope = { ...owner, deviceId: this.options.deviceId };
+    if (!await this.resolveContext(scope, signal)) return undefined;
+    signal.throwIfAborted();
+    const device = await this.devices.get(runExecutionScopeKey(scope));
+    return device?.readApprovalDetail(runId, approvalId, scope);
   }
 
   public async findReceipt(scope: RunProjectionScope, requestId: string): Promise<ScheduledLocalRunReceipt | undefined> {
