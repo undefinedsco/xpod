@@ -8,7 +8,7 @@ import type { StreamFn } from '@earendil-works/pi-agent-core';
 import { createAssistantMessageEventStream, streamSimple, type AssistantMessage } from '@earendil-works/pi-ai/compat';
 import * as pi from '@earendil-works/pi-coding-agent';
 import { approvalResource, sessionResource, type ApprovalInsert, type SessionInsert } from '@undefineds.co/models';
-import { PiAgentRuntimeDriver, classifyAssistantFailure, type PiAgentRuntimeDriverOptions } from '../../src/api/runs/PiAgentRuntimeDriver';
+import { PiAgentRuntimeDriver, classifyAssistantFailure, GATEWAY_ONLY_SANDBOX_LIMITS, type PiAgentRuntimeDriverOptions } from '../../src/api/runs/PiAgentRuntimeDriver';
 import type { AgentRuntimeEvent } from '../../src/api/runs/AgentRuntimeTypes';
 import type { RunExecutionInput } from '../../src/api/runs/RunExecutionBackend';
 import { InMemoryStore, type StoreContext } from '../../src/api/chatkit/store';
@@ -500,7 +500,8 @@ describe('Pi assistant terminal status', () => {
 
 
 async function transportFixture(mode: 'tcp' | 'socket' | 'external', sandbox = false,
-  scenario?: { kind: 'approval' | 'stop'; controller: AbortController; solidfs: SolidFS }) {
+  scenario?: { kind: 'approval' | 'stop'; controller: AbortController; solidfs: SolidFS },
+  driverOptions: Partial<PiAgentRuntimeDriverOptions> = {}) {
   const requests: Array<{ url: string; authorization?: string; model: string }> = [];
   const gateway = createServer(async (request, response) => {
     let body = '';
@@ -533,11 +534,12 @@ async function transportFixture(mode: 'tcp' | 'socket' | 'external', sandbox = f
     ...(scenario ? { solidfs: scenario.solidfs } : {}),
     ...(sandbox ? { agentLoopIsolation: 'sandboxed-process' as const, requireSandbox: true,
       workerPath: path.join(process.cwd(), 'dist', 'api', 'runs', 'PiAgentRuntimeWorker.js') } : {}),
+    ...driverOptions,
   });
   if (mode === 'external') app.input.config.aiConnection!.baseUrl = endpoint;
   app.input.signal = scenario ? AbortSignal.any([scenario.controller.signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000);
   const originalConnection = app.input.config.aiConnection;
-  return { app, requests, originalConnection, canonicalBaseUrl, endpoint, cleanup: async () => {
+  return { app, requests, originalConnection, canonicalBaseUrl, endpoint, socketPath, cleanup: async () => {
     await app.cleanup();
     await unregisterSocket?.();
     await new Promise<void>((resolve, reject) => gateway.close(error => error ? reject(error) : resolve()));
@@ -604,6 +606,49 @@ describe('Pi Gateway transport binding', () => {
       await transport.cleanup();
     }
   });
+  it.runIf(process.platform === 'darwin').each(['tcp', 'socket'] as const)(
+    'reaches only the inference gateway from a network-isolated sandbox over %s', async mode => {
+      const transport = await transportFixture(mode, true, undefined, { sandboxNetwork: 'gateway-only' });
+      const launch = vi.spyOn(SandboxFactory, 'launch');
+      const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+      process.env.PI_CODING_AGENT_DIR = path.join(new URL(transport.app.input.config.workspace).pathname, 'isolated-pi');
+      try {
+        expect(await drain(transport.app)).toEqual([{ type: 'text', text: 'Bound transport succeeded' }]);
+        expect(transport.requests.map(request => request.url)).toEqual(['/v1/chat/completions']);
+        const config = launch.mock.calls[0][0];
+        expect(config.isolateNetwork).toBe(true);
+        expect(config.limits).toEqual(GATEWAY_ONLY_SANDBOX_LIMITS);
+        expect(config.allowUnixSockets).toHaveLength(1);
+        // The gateway's own socket never enters the sandbox; only this Run's bridge does.
+        expect(config.readonlyPaths).not.toContain(transport.socketPath);
+        expect(config.allowUnixSockets).not.toContain(transport.socketPath);
+        // The per-Run bridge directory is gone once the Run ends.
+        expect(fs.existsSync(path.dirname(config.allowUnixSockets![0]!))).toBe(false);
+      } finally {
+        launch.mockRestore();
+        if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+        await transport.cleanup();
+      }
+    });
+
+  it('refuses a gateway-only Run when the host cannot prove network isolation', async () => {
+    const probe = vi.spyOn(SandboxFactory, 'probeNetworkIsolation').mockResolvedValue(false);
+    const available = vi.spyOn(SandboxFactory, 'isAvailable').mockReturnValue(true);
+    const launch = vi.spyOn(SandboxFactory, 'launch');
+    const transport = await transportFixture('tcp', true, undefined, { sandboxNetwork: 'gateway-only' });
+    try {
+      expect(await drain(transport.app)).toEqual([{ type: 'error', message: 'Cloud Agent Runtime refused to run without network isolation' }]);
+      expect(launch).not.toHaveBeenCalled();
+      expect(transport.requests).toEqual([]);
+      expect(transport.app.commit).not.toHaveBeenCalled();
+    } finally {
+      probe.mockRestore();
+      available.mockRestore();
+      launch.mockRestore();
+      await transport.cleanup();
+    }
+  });
+
   it.runIf(process.platform === 'darwin').each(['approval', 'stop'] as const)(
     'keeps Pod hydration/sync in the parent during actual sandbox tools (%s)', async kind => {
       const wire: Array<{ method: string; body?: string }> = [];

@@ -91,6 +91,22 @@ export class SandboxFactory {
     return false;
   }
 
+  private static isolationProbe?: Promise<boolean>;
+
+  /**
+   * Evidence, gathered once per process, that this host's sandbox really
+   * isolates the network. Hosts without a sandbox, or whose sandbox cannot
+   * show it, answer `false`; callers must then refuse isolated work.
+   */
+  public static probeNetworkIsolation(): Promise<boolean> {
+    this.isolationProbe ??= (async () => {
+      const sandbox = this.getSandbox();
+      if (sandbox === this.noSandbox || !sandbox.probeNetworkIsolation) return false;
+      return sandbox.probeNetworkIsolation().catch(() => false);
+    })();
+    return this.isolationProbe;
+  }
+
   /**
    * Get the sandbox technology name.
    */

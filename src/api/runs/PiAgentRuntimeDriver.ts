@@ -9,7 +9,8 @@ import { createInterface } from 'node:readline';
 import { getLoggerFor } from 'global-logger-factory';
 import type { WorkspaceRef } from '../workspace/types';
 import { GitWorktreeService } from '../chatkit/runtime/GitWorktreeService';
-import { SandboxFactory } from '../../terminal/sandbox';
+import { SandboxFactory, type SandboxResourceLimits } from '../../terminal/sandbox';
+import { openSandboxGatewayBridge, type SandboxGatewayBridge } from './SandboxGatewayBridge';
 import { buildSandboxedWorkerEnv, requireAiConnectionsRuntimeConfig } from '../../runtime/safe-env';
 import { PACKAGE_ROOT } from '../../runtime/package-root';
 import { LocalSolidFS } from '../../solidfs/LocalSolidFS';
@@ -91,6 +92,17 @@ type PiMessage =
     timestamp: number;
   };
 
+/**
+ * Per-Run ceilings for an isolated (hosted) Agent loop: CPU time, data memory,
+ * largest written file and wall-clock time. Phase-1 safety values, not a plan.
+ */
+export const GATEWAY_ONLY_SANDBOX_LIMITS: Readonly<SandboxResourceLimits & { wallClockMs: number }> = Object.freeze({
+  cpuSeconds: 30 * 60,
+  memoryBytes: 2 * 1024 ** 3,
+  fileSizeBytes: 512 * 1024 ** 2,
+  wallClockMs: 60 * 60 * 1000,
+});
+
 export interface PiAgentRuntimeDriverOptions {
   /** Gateway transport bound by the host runtime; canonical client configuration stays unchanged. */
   gatewayTransport?: { canonicalBaseUrl: string; baseUrl: string; socketPath?: string };
@@ -110,6 +122,20 @@ export interface PiAgentRuntimeDriverOptions {
    * process if sandbox-exec/bubblewrap is unavailable.
    */
   requireSandbox?: boolean;
+  /**
+   * Network reachable from a sandboxed Agent loop.
+   *
+   * `host` (default) keeps the historical behavior. `gateway-only` puts the
+   * worker in an isolated network and gives it one per-Run Unix-socket bridge
+   * that forwards only inference routes to the gateway. It refuses to run when
+   * the host cannot prove isolation; it never degrades to `host`.
+   */
+  sandboxNetwork?: 'host' | 'gateway-only';
+  /**
+   * Ceilings for one sandboxed Run. Defaults to {@link GATEWAY_ONLY_SANDBOX_LIMITS}
+   * under `gateway-only`, and to none otherwise.
+   */
+  sandboxLimits?: SandboxResourceLimits & { wallClockMs?: number };
   /**
    * When true, SuperAgent runs without host-bound customTools automatically execute
    * inside a read-only OS sandbox (whenever the host provides one), even in local mode.
@@ -510,6 +536,50 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     workdir: string,
     resolvedPodUrl?: string,
   ): AsyncIterable<AgentRuntimeEvent> {
+    return this.options.sandboxNetwork === 'gateway-only'
+      ? this.startGatewayOnlyAgentLoop(input, workdir, resolvedPodUrl)
+      : this.launchSandboxedAgentLoop(input, workdir, resolvedPodUrl);
+  }
+
+  /**
+   * One isolated sandbox per Run: prove network isolation, open this Run's own
+   * gateway bridge in a fresh temporary directory, run, then remove both.
+   */
+  private async *startGatewayOnlyAgentLoop(
+    input: RunExecutionInput,
+    workdir: string,
+    resolvedPodUrl?: string,
+  ): AsyncIterable<AgentRuntimeEvent> {
+    const target = this.options.gatewayTransport;
+    if (!target) {
+      yield { type: 'error', message: 'Cloud Agent Runtime requires an inference gateway binding' };
+      return;
+    }
+    if (!await SandboxFactory.probeNetworkIsolation()) {
+      yield { type: 'error', message: 'Cloud Agent Runtime refused to run without network isolation' };
+      return;
+    }
+    const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'xpod-gw-'));
+    let bridge: SandboxGatewayBridge | undefined;
+    try {
+      bridge = await openSandboxGatewayBridge({
+        targetBaseUrl: target.baseUrl,
+        targetSocketPath: target.socketPath,
+        socketPath: path.join(directory, 'gateway.sock'),
+      });
+      yield* this.launchSandboxedAgentLoop(input, workdir, resolvedPodUrl, { socketPath: bridge.socketPath, directory });
+    } finally {
+      await bridge?.close().catch(() => undefined);
+      await fs.promises.rm(directory, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  private launchSandboxedAgentLoop(
+    input: RunExecutionInput,
+    workdir: string,
+    resolvedPodUrl?: string,
+    gatewayBridge?: { socketPath: string; directory: string },
+  ): AsyncIterable<AgentRuntimeEvent> {
     const queue = new AsyncPushQueue<AgentRuntimeEvent>();
     const requireSandbox = this.options.requireSandbox ?? true;
 
@@ -524,13 +594,19 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     const isReadOnlyPlan = this.resolveEffectivePermissionMode(input.config) === 'plan';
     const cliShim = ensureXpodCliShim(this.resolveWorkerPath());
 
+    const limits = this.options.sandboxLimits ?? (gatewayBridge ? GATEWAY_ONLY_SANDBOX_LIMITS : undefined);
     const child = SandboxFactory.launch({
       workdir,
       command: process.execPath,
       args: [this.resolveWorkerPath()],
       env: this.workerEnv(input, role, cliShim?.binDir, resolvedPodUrl),
-      isolateNetwork: false,
-      readonlyPaths: this.workerReadonlyPaths(cliShim),
+      // Isolated Runs see only their own bridge socket; the gateway's own socket stays outside.
+      isolateNetwork: Boolean(gatewayBridge),
+      readonlyPaths: gatewayBridge
+        ? [ ...this.workerReadonlyPaths(cliShim, false), gatewayBridge.directory ]
+        : this.workerReadonlyPaths(cliShim),
+      ...(gatewayBridge ? { allowUnixSockets: [ gatewayBridge.socketPath ] } : {}),
+      ...(limits ? { limits } : {}),
       ...(isReadOnlyPlan ? { readOnlyWorkdir: true } : {}),
       ...(isSuperAgent ? { denyReadPaths: this.superAgentDenyReadPaths(workdir) } : {}),
     });
@@ -557,6 +633,10 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     const onAbort = () => { child.process.kill(); };
     input.signal?.addEventListener('abort', onAbort, { once: true });
     if (input.signal?.aborted) onAbort();
+    let timedOut = false;
+    const wallClock = limits?.wallClockMs && limits.wallClockMs > 0
+      ? setTimeout(() => { timedOut = true; child.process.kill('SIGKILL'); }, limits.wallClockMs)
+      : undefined;
     const {
       signal: _signal,
       resolveCustomTools: _resolveCustomTools,
@@ -571,7 +651,9 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
       options: {
         persistPiSessions: this.options.persistPiSessions === true,
         sessionRootDir: this.options.sessionRootDir,
-        gatewayTransport: this.options.gatewayTransport,
+        gatewayTransport: gatewayBridge && this.options.gatewayTransport
+          ? { ...this.options.gatewayTransport, socketPath: gatewayBridge.socketPath }
+          : this.options.gatewayTransport,
         ...(isSuperAgent && child.sandboxed ? { sandboxedReadOnlyBash: true } : {}),
       },
     }));
@@ -607,8 +689,11 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
 
     child.process.on('close', (code, signal) => {
       input.signal?.removeEventListener('abort', onAbort);
+      if (wallClock) clearTimeout(wallClock);
       rl.close();
-      if (code !== 0) {
+      if (timedOut) {
+        queue.push({ type: 'error', message: 'Agent Runtime worker exceeded its time limit' });
+      } else if (code !== 0) {
         const stderr = Buffer.concat(stderrChunks).toString('utf-8').trim();
         const suffix = stderr ? `: ${stderr}` : signal ? ` (signal ${signal})` : '';
         queue.push({ type: 'error', message: `Agent Runtime worker exited with code ${code ?? 'null'}${suffix}` });
@@ -1341,9 +1426,9 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     return path.join(__dirname, `PiAgentRuntimeWorker${path.extname(__filename)}`);
   }
 
-  private workerReadonlyPaths(cliShim?: XpodCliShim): string[] {
+  private workerReadonlyPaths(cliShim?: XpodCliShim, includeGatewaySocket = true): string[] {
     const paths = xpodRuntimeReadonlyPaths(this.resolveWorkerPath());
-    if (this.options.gatewayTransport?.socketPath) paths.push(this.options.gatewayTransport.socketPath);
+    if (includeGatewaySocket && this.options.gatewayTransport?.socketPath) paths.push(this.options.gatewayTransport.socketPath);
     return cliShim ? [ ...new Set([ ...paths, ...xpodCliShimReadonlyPaths(cliShim) ]) ] : paths;
   }
 
