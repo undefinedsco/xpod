@@ -2,7 +2,7 @@ import { getLoggerFor } from 'global-logger-factory';
 import { getIdentityDatabase } from '../identity/drizzle/db';
 import { AccountRepository } from '../identity/drizzle/AccountRepository';
 import { UsageRepository } from '../storage/quota/UsageRepository';
-import type { QuotaService, AccountQuota } from './QuotaService';
+import type { AccountCapabilities, QuotaService, AccountQuota } from './QuotaService';
 import type { EntitlementProvider } from './EntitlementProvider';
 import { createEntitlementProviderFromEnv } from './EntitlementProvider';
 
@@ -24,7 +24,8 @@ interface DrizzleQuotaServiceOptions {
 }
 
 /**
- * 统一 QuotaService 实现
+ * 统一 QuotaService 实现；同时结构化地满足 `AccountCapabilityService`
+ * （不显式 `implements`，以免 Components.js 把它当作组件接口解析）。
  *
  * 查询优先级：本地自定义配额 > 远端 entitlement > 环境变量默认值 > 不限制 (null)
  */
@@ -53,6 +54,25 @@ export class DrizzleQuotaService implements QuotaService {
       computeLimitSeconds: this.resolve(usage?.computeLimitSeconds, entitlement?.quota.computeLimitSeconds, 'XPOD_DEFAULT_COMPUTE_LIMIT_SECONDS'),
       tokenLimitMonthly: this.resolve(usage?.tokenLimitMonthly, entitlement?.quota.tokenLimitMonthly, 'XPOD_DEFAULT_TOKEN_LIMIT_MONTHLY'),
     };
+  }
+
+  /**
+   * Local override > remote entitlement > not granted. There is deliberately no
+   * environment default: hosted execution is only for explicitly listed accounts.
+   */
+  public async getAccountCapabilities(accountId: string): Promise<AccountCapabilities> {
+    const usage = await this.usageRepo.getAccountUsage(accountId);
+    if (typeof usage?.cloudExecution === 'boolean') {
+      return { cloudExecution: usage.cloudExecution };
+    }
+    const entitlement = await this.entitlementProvider.getAccountEntitlement(accountId);
+    return { cloudExecution: entitlement?.capabilities?.cloudExecution === true };
+  }
+
+  public async setAccountCapabilities(accountId: string, capabilities: { cloudExecution?: boolean | null }): Promise<void> {
+    if (capabilities.cloudExecution !== undefined) {
+      await this.usageRepo.setAccountCloudExecution(accountId, capabilities.cloudExecution);
+    }
   }
 
   public async setAccountQuota(accountId: string, quota: Partial<AccountQuota>): Promise<void> {

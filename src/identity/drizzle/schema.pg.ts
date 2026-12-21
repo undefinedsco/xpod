@@ -15,6 +15,8 @@ export const usage = pgTable('identity_usage', {
   tokensUsed: pgBigint('tokens_used', { mode: 'number' }).notNull().default(0),
   computeLimitSeconds: pgBigint('compute_limit_seconds', { mode: 'number' }),
   tokenLimitMonthly: pgBigint('token_limit_monthly', { mode: 'number' }),
+  /** Local capability override: 1 enables, 0 denies, NULL defers to the entitlement. */
+  cloudExecution: integer('cloud_execution'),
   periodStart: timestamp('period_start', { withTimezone: true, mode: 'date' }),
   updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),
 });

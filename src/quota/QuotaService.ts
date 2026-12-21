@@ -11,6 +11,24 @@ export interface AccountQuota {
   tokenLimitMonthly: number | null;
 }
 
+/**
+ * Declarative capability bits an account may hold. Absent means not granted:
+ * capabilities are opt-in, there is no environment-wide default.
+ */
+export interface AccountCapabilities {
+  /** May run work on the deployment's hosted (cloud) execution device. */
+  cloudExecution: boolean;
+}
+
+/**
+ * Same precedence as quota: local override > remote entitlement > not granted.
+ */
+export interface AccountCapabilityService {
+  getAccountCapabilities(accountId: string): Promise<AccountCapabilities>;
+  /** `null` clears the local override so the remote entitlement decides again. */
+  setAccountCapabilities(accountId: string, capabilities: { cloudExecution?: boolean | null }): Promise<void>;
+}
+
 export interface QuotaService {
   getAccountQuota(accountId: string): Promise<AccountQuota>;
   setAccountQuota(accountId: string, quota: Partial<AccountQuota>): Promise<void>;

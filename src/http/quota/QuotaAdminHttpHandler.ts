@@ -12,7 +12,7 @@ import {
 import { getIdentityDatabase } from '../../identity/drizzle/db';
 import { AccountRepository } from '../../identity/drizzle/AccountRepository';
 import { AccountRoleRepository } from '../../identity/drizzle/AccountRoleRepository';
-import type { AccountQuota, QuotaService } from '../../quota/QuotaService';
+import type { AccountCapabilityService, AccountQuota, QuotaService } from '../../quota/QuotaService';
 
 interface QuotaAdminHttpHandlerOptions {
   identityDbUrl: string;
@@ -80,10 +80,12 @@ export class QuotaAdminHttpHandler extends HttpHandler {
   private async handleGet(target: QuotaTarget, response: HttpResponse): Promise<void> {
     if (target.type === 'account') {
       const quota = await this.quotaService.getAccountQuota(target.id);
+      const capabilities = await this.capabilityService()?.getAccountCapabilities(target.id);
       this.writeJson(response, 200, {
         type: 'account',
         accountId: target.id,
         quota,
+        ...(capabilities ? { capabilities } : {}),
       });
       return;
     }
@@ -108,7 +110,9 @@ export class QuotaAdminHttpHandler extends HttpHandler {
       throw new BadRequestHttpError('Request body must be an object.');
     }
     const payload = body as Record<string, unknown>;
-    const quota = this.extractQuota(payload);
+    // Capabilities are account-scoped and only writable by this admin-authenticated route.
+    const cloudExecution = target.type === 'account' ? this.extractCloudExecution(payload) : undefined;
+    const quota = this.extractQuota(payload, cloudExecution !== undefined);
 
     if (target.type === 'pod') {
       const podInfo = await this.accountRepo.getPodInfo(target.id);
@@ -118,13 +122,20 @@ export class QuotaAdminHttpHandler extends HttpHandler {
     }
 
     if (target.type === 'account') {
-      await this.quotaService.setAccountQuota(target.id, quota);
+      if (cloudExecution !== undefined) {
+        const capabilities = this.capabilityService();
+        if (!capabilities) throw new BadRequestHttpError('This deployment cannot store account capabilities.');
+        await capabilities.setAccountCapabilities(target.id, { cloudExecution });
+      }
+      if (Object.keys(quota).length > 0) await this.quotaService.setAccountQuota(target.id, quota);
       const latest = await this.quotaService.getAccountQuota(target.id);
+      const capabilities = await this.capabilityService()?.getAccountCapabilities(target.id);
       this.writeJson(response, 200, {
         status: 'updated',
         targetType: target.type,
         targetId: target.id,
         quota: latest,
+        ...(capabilities ? { capabilities } : {}),
       });
       return;
     }
@@ -212,7 +223,23 @@ export class QuotaAdminHttpHandler extends HttpHandler {
     }
   }
 
-  private extractQuota(body: Record<string, unknown>): Partial<AccountQuota> {
+  private capabilityService(): AccountCapabilityService | undefined {
+    const candidate = this.quotaService as Partial<AccountCapabilityService>;
+    return typeof candidate.getAccountCapabilities === 'function' && typeof candidate.setAccountCapabilities === 'function'
+      ? candidate as AccountCapabilityService
+      : undefined;
+  }
+
+  private extractCloudExecution(body: Record<string, unknown>): boolean | null | undefined {
+    if (!Object.prototype.hasOwnProperty.call(body, 'cloudExecution')) return undefined;
+    const value = body.cloudExecution;
+    if (value !== null && typeof value !== 'boolean') {
+      throw new BadRequestHttpError('cloudExecution must be a boolean or null.');
+    }
+    return value;
+  }
+
+  private extractQuota(body: Record<string, unknown>, allowEmpty = false): Partial<AccountQuota> {
     const quota: Partial<AccountQuota> = {};
     let hasQuotaField = false;
     for (const field of [ 'storageLimitBytes', 'bandwidthLimitBps', 'computeLimitSeconds', 'tokenLimitMonthly' ] as const) {
@@ -226,7 +253,7 @@ export class QuotaAdminHttpHandler extends HttpHandler {
       quota[field] = value;
       hasQuotaField = true;
     }
-    if (!hasQuotaField) {
+    if (!hasQuotaField && !allowEmpty) {
       throw new BadRequestHttpError('Body must include at least one quota field.');
     }
     return quota;

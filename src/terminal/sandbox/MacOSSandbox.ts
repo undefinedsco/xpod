@@ -4,12 +4,13 @@
  * Uses macOS sandbox-exec with Seatbelt profiles for process isolation.
  */
 import { spawn, execSync } from 'child_process';
+import { createServer } from 'net';
 import { existsSync, realpathSync, statSync, writeFileSync, unlinkSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 import { randomUUID } from 'crypto';
 import { getLoggerFor } from 'global-logger-factory';
-import type { Sandbox, SandboxConfig, SandboxResult } from './types';
+import { withResourceLimits, type Sandbox, type SandboxConfig, type SandboxResult } from './types';
 
 let sandboxExecAvailable: boolean | undefined;
 
@@ -38,7 +39,9 @@ export class MacOSSandbox implements Sandbox {
 
     this.logger.info(`Launching macOS sandbox: ${config.command}`);
 
-    const childProcess = spawn('sandbox-exec', ['-f', profilePath, config.command, ...config.args], {
+    // macOS rejects RLIMIT_DATA; CPU and file-size ceilings still apply.
+    const launched = withResourceLimits(config.command, config.args, config.limits, { memory: false });
+    const childProcess = spawn('sandbox-exec', ['-f', profilePath, launched.command, ...launched.args], {
       cwd: config.workdir,
       env: {
         TERM: 'xterm-256color',
@@ -61,6 +64,34 @@ export class MacOSSandbox implements Sandbox {
       sandboxed: true,
       technology: 'sandbox-exec',
     };
+  }
+
+  /**
+   * Prove Seatbelt's `isolateNetwork` on this host: a host loopback listener
+   * must stay unreachable from inside the sandbox, and the sandboxed process
+   * must report that its connection attempt failed.
+   */
+  public async probeNetworkIsolation(): Promise<boolean> {
+    if (!this.isAvailable()) return false;
+    const server = createServer(socket => { reached = true; socket.destroy(); });
+    let reached = false;
+    await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') return false;
+      const script = `require('net').connect(${address.port},'127.0.0.1')` +
+        ".on('connect',()=>process.exit(0)).on('error',()=>process.exit(3))";
+      const workdir = tmpdir();
+      const { process: child } = this.launch({ workdir, command: process.execPath, args: ['-e', script], env: {}, isolateNetwork: true });
+      const code = await new Promise<number | null>((resolve) => {
+        const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(null); }, 10_000);
+        child.on('error', () => { clearTimeout(timer); resolve(null); });
+        child.on('close', (exit) => { clearTimeout(timer); resolve(exit); });
+      });
+      return code === 3 && !reached;
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
   }
 
   /**
@@ -139,6 +170,11 @@ export class MacOSSandbox implements Sandbox {
       rules.push('');
       rules.push('; Deny network access');
       rules.push('(deny network*)');
+      for (const socketPath of config.allowUnixSockets ?? []) {
+        for (const variant of expandMacOSPathVariants(socketPath)) {
+          rules.push(`(allow network-outbound (remote unix-socket (path-literal "${escapeSeatbeltPath(variant)}")))`);
+        }
+      }
     }
 
     // Additional read-only paths (already readable by default; deny writes if inside writable temp dirs)

@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS identity_usage (
   tokens_used INTEGER NOT NULL DEFAULT 0,
   compute_limit_seconds INTEGER,
   token_limit_monthly INTEGER,
+  cloud_execution INTEGER,
   period_start INTEGER,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (scope_type, scope_id)

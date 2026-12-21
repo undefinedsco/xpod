@@ -242,7 +242,7 @@ flowchart TB
 |---|---|---|---|---|
 | **SEC-1** | **审批暂停前提前 `workspace.commit()`** | `src/api/runs/PiAgentRuntimeDriver.ts:203-206`（sandboxed）与 `L297-298`（in-process） | 在推送 `request_approval` 等待人类批准**之前**，驱动就先执行了 `await workspace.commit()` 把工作区变更写回了 Pod，审批形同虚设且拒绝后无法回滚。 | **禁止审批前提交**：挂起审批时保留 staging/工作区快照但不 `commit()`；仅在审批通过并完成动作后 `commit()`，审批拒绝或取消则强制 `workspace.rollback()`。 |
 | **SEC-2** | **后台任务明文 `sk-` 透传给 Worker** | `src/api/tasks/TaskAuthBinding.ts:277-279` + `src/api/ai-gateway/auth/AiConnectionsInvocationKeyIssuer.ts:67-73` | 后台任务恢复上下文时设置了 `viaApiKey: true` 与明文 `clientSecret`，`AiConnectionsInvocationKeyIssuer.issue` 命中 `L67` 分支后直接编码返回用户的**完整 `sk-`（等效长期全 Pod 凭据）**，而非窄 scope token。 | 后台任务与沙箱 Worker **严禁透传 `sk-`**；统一走 `issueScoped` 签发仅含 `['models:read', 'inference:write']` 的短时 `xpod_inv_v1` token。 |
-| **SEC-3** | **沙箱环境与 SolidFS 边界 4 重泄漏** | `src/api/runs/PiAgentRuntimeDriver.ts:442-443, 750-770, 936, 1078-1082` + `src/solidfs/PodSolidFsSyncer.ts:44-63` | ① `L443` Cloud 沙箱默认 `isolateNetwork: false`；② `L1078-1082` `workerEnv()` 未做严格白名单，可能泄漏 `XPOD_SECRET_CELL_KEY` / `DATABASE_URL` / `XPOD_SERVICE_TOKEN`；③ `L768-770` `ensureSolidFsPath` 检测到路径越界工作区根目录时不抛错反而直接 `return absolutePath`；④ `L936` 默认 `'direct'` 模式跳过冲突检测且 `PodSolidFsSyncer.ts:44-63` 无 `If-Match`。 | `workerEnv()` 改为严格最小白名单；沙箱网络默认按策略隔离（仅经受控 Unix socket/proxy 访问推理网关）；`ensureSolidFsPath` 越界必须立即抛安全异常；非只读容器默认使用 `copy`/`hydrated-object` 投影并在 `PodSolidFsSyncer` 补齐 `If-Match`。 |
+| **SEC-3** | **沙箱环境与 SolidFS 边界 4 重泄漏** | `src/api/runs/PiAgentRuntimeDriver.ts:442-443, 750-770, 936, 1078-1082` + `src/solidfs/PodSolidFsSyncer.ts:44-63` | ① `L443` Cloud 沙箱默认 `isolateNetwork: false`；② `L1078-1082` `workerEnv()` 未做严格白名单，可能泄漏 `XPOD_SECRET_CELL_KEY` / `DATABASE_URL` / `XPOD_SERVICE_TOKEN`；③ `L768-770` `ensureSolidFsPath` 检测到路径越界工作区根目录时不抛错反而直接 `return absolutePath`；④ `L936` 默认 `'direct'` 模式跳过冲突检测且 `PodSolidFsSyncer.ts:44-63` 无 `If-Match`。 | `workerEnv()` 改为严格最小白名单；沙箱网络默认按策略隔离（仅经受控 Unix socket/proxy 访问推理网关）；`ensureSolidFsPath` 越界必须立即抛安全异常；非只读容器默认使用 `copy`/`hydrated-object` 投影并在 `PodSolidFsSyncer` 补齐 `If-Match`。<br>**当前状态**：①已修——Cloud 使用 `sandboxNetwork: 'gateway-only'`，每 Run 独立网络隔离沙箱，仅经本 Run 的 Unix socket 桥访问推理路径，拿不到隔离证据即拒绝执行（bubblewrap 路径需在 RC 真实环境验证，见 [cloud-execution.md](cloud-execution.md) §7）；②③已修；④`PodSolidFsSyncer` 缺 `If-Match` 留到云端执行第二阶段。 |
 | **SEC-4** | **任务凭据撤销存在 2 处绕过路径** | `src/api/tasks/TaskCredentialStore.ts:195` + `src/api/container/common.ts:841-847, 894-900` | ① `TaskCredentialStore.rotate()` 在 `L195` 硬编码 `status: 'active'`，可把已 `revoked` 凭据重新复活；② `common.ts:844, 897` 在 `resolveRunContext` 因凭据撤销返回 `undefined` 后，通过 `?? fallback` 静默回退到进程内存缓存的旧上下文继续执行。 | `rotate()` 必须在 SQL `WHERE` 与前置校验中拒绝非 `active` 行；`common.ts` 一旦存在 `authBindingId`，解析失败必须直接中止 Run，**禁止 `?? fallback`**。 |
 
 ---
@@ -468,7 +468,7 @@ flowchart LR
 - **前置安全与缺陷修复（SEC-1~4 + 2 项功能 Bug，全部已关闭并通过独立审计）**：
   - SEC-1：审批暂停前禁止 `workspace.commit()`，`plan` 模式永不提交，拒绝后 `rollback()`；
   - SEC-2：后台任务严禁透传明文 `sk-`，统一签发短时窄 scope 且带签名 `actor` 身份的 `xpod_inv_v1` token；
-  - SEC-3：`buildSandboxedWorkerEnv` 严格白名单、`assertWithinWorkspaceRoot` 越界抛错、安全 `copy` 投影 + `PodSolidFsSyncer` `If-Match`；
+  - SEC-3：`buildSandboxedWorkerEnv` 严格白名单、`assertWithinWorkspaceRoot` 越界抛错、安全 `copy` 投影；网络隔离（①）随云端执行位置第一阶段落地（[cloud-execution.md](cloud-execution.md)）；`PodSolidFsSyncer` `If-Match`（④）尚未完成，留到第二阶段；
   - SEC-4：`TaskCredentialStore.rotate()` 禁复活已撤销凭据；`resolveTaskBoundRunContext` 存在 `authBindingId` 时 fail-closed 禁用回退；
   - 2 项功能 Bug：`resolveTools` 拆开只读降级、`TaskMaterializer` `ONCE` 任务进入 `waiting_input`/`waiting_runner` 保持非失败状态。
 
@@ -485,6 +485,11 @@ flowchart LR
 - **真机验收结果（已完成，零 Mock）**：
   - 在真实编译本地 Xpod + 真实 macOS `sandbox-exec`（8 次沙盒启动）+ 真实 OpenCode Go `deepseek-v4.1-flash` 上通过 4 拍动态研发验收（[accept-live-superagent-dynamic-rd.ts](../scripts/accept-live-superagent-dynamic-rd.ts)）：四层 AI 链路全通、动态自省用户自建表 `notes/release-items.ttl`（`ReleaseItem`）、并行拆单 + 独立加需求 + `supersedes` 作废旧任务且零误伤其他模块、自动写入 `Evidence` 并反向唤醒提交关联 4 条证据的最终 `Report`，0 密钥泄漏；
   - 独立只读安全审计 Verifier 全程复核 **PASS**；`check-dependency-state`、`build:ts`、`build:components`、`typecheck:test` 与 `test:integration:lite`（33 passed / 163 passed, 0 failed）全绿。
+
+#### 云端执行位置（第一阶段，内测）
+- Cloud 注册一台 `hosting: 'cloud'` 的已安装任务设备（`xpod-cloud`），复用 `InstalledTaskScheduleProvider` 全部入口；唯一准入点在该设备 provider（作用域 → `cloudExecution` 能力位 → 隔离证据 → 算力/token 额度 → 并发上限），只对白名单开放，只计量不计费。
+- **迁移期口径**：云端会话正文写在用户 Pod（沿用 Pod 正文 + 整轮执行，不启用 pi-durable）；本机设备的 Pi 会话正文仍在设备本地。不选设备时维持原拒绝，不静默落到云端。
+- 边界、白名单操作、隔离设计与 RC 验证步骤见 [cloud-execution.md](cloud-execution.md)。
 
 #### Phase 1b：Workspace 绑定设备 + 多设备 `waiting_runner` 透明路由集群
 - **前置建模（先报再动，见 §11.3）**：

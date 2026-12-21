@@ -35,6 +35,7 @@ vi.mock('@solid/community-server', () => ({
 }));
 
 import { SandboxFactory, BubblewrapSandbox, MacOSSandbox } from '../../src/terminal/sandbox';
+import { parseProcNetDevInterfaces } from '../../src/terminal/sandbox/BubblewrapSandbox';
 import type { SandboxConfig } from '../../src/terminal/sandbox';
 import { spawn, execSync } from 'child_process';
 import { writeFileSync, existsSync, realpathSync, statSync } from 'fs';
@@ -98,6 +99,25 @@ describe('Sandbox', () => {
       expect(args).toContain('--unshare-net');
     });
 
+    it('applies CPU, memory and file-size ceilings inside the namespace before the command', () => {
+      const sandbox = new BubblewrapSandbox();
+      sandbox.launch({
+        ...defaultConfig, command: '/usr/bin/node', args: ['worker.js'], isolateNetwork: true,
+        limits: { cpuSeconds: 60, memoryBytes: 1024 * 1024 * 1024, fileSizeBytes: 1024 * 1024 },
+      });
+      const args = (spawn as unknown as ReturnType<typeof vi.fn>).mock.calls[0][1] as string[];
+      expect(args).toContain('--unshare-net');
+      expect(args.slice(-5)).toEqual([
+        '/bin/sh', '-c', 'ulimit -t 60 && ulimit -f 2048 && ulimit -d 1048576 && exec "$0" "$@"', '/usr/bin/node', 'worker.js',
+      ]);
+    });
+
+    it('treats only a loopback-only namespace as isolated', () => {
+      const header = 'Inter-|   Receive\n face |bytes\n';
+      expect(parseProcNetDevInterfaces(`${header}    lo: 0 0\n`)).toEqual(['lo']);
+      expect(parseProcNetDevInterfaces(`${header}    lo: 0 0\n  eth0: 1 2\n`)).toEqual(['lo', 'eth0']);
+    });
+
     it('should mount workdir read-only and mask directory denyReadPaths with tmpfs and file denyReadPaths with /dev/null', () => {
       const sandbox = new BubblewrapSandbox();
       (existsSync as unknown as ReturnType<typeof vi.fn>).mockImplementation((p: string) =>
@@ -147,6 +167,21 @@ describe('Sandbox', () => {
       
       expect(spawn).toHaveBeenCalled();
       expect(result.technology).toBe('sandbox-exec');
+    });
+
+    it('denies network but keeps listed Unix sockets reachable, without a data-segment limit', () => {
+      const sandbox = new MacOSSandbox();
+      Object.defineProperty(process, 'platform', { value: 'darwin' });
+      sandbox.launch({
+        ...defaultConfig, isolateNetwork: true, allowUnixSockets: ['/tmp/xpod-gw-1/gateway.sock'],
+        limits: { cpuSeconds: 60, memoryBytes: 1024, fileSizeBytes: 512 },
+      });
+      const profile = String((writeFileSync as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[1]);
+      expect(profile).toContain('(deny network*)');
+      expect(profile).toContain('(allow network-outbound (remote unix-socket (path-literal "/tmp/xpod-gw-1/gateway.sock")))');
+      expect(profile).toContain('(allow network-outbound (remote unix-socket (path-literal "/private/tmp/xpod-gw-1/gateway.sock")))');
+      const args = (spawn as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[1] as string[];
+      expect(args.slice(2, 5)).toEqual(['/bin/sh', '-c', 'ulimit -t 60 && ulimit -f 1 && exec "$0" "$@"']);
     });
 
     it('should not leak host process.env secrets into sandboxed child environment', () => {

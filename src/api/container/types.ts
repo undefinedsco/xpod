@@ -47,6 +47,8 @@ import type { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBacken
 import type { InstalledAcpDevices, LocalAcpInstallation } from '../runs/InstalledAcpDevices';
 import type { ReplayTaskEvent } from '../runs/InstalledPiDevices';
 import type { InstalledTaskScheduleProvider, InstalledTaskDevices } from '../runs/InstalledTaskDevices';
+import type { CloudExecutionDevice } from '../runs/CloudExecutionDevice';
+import type { CloudRunSlots } from '../runs/CloudExecutionAdmission';
 import type { PodAgentProfileResolver } from '../runs/AgentProfileResolver';
 import type { SuperAgentHost } from '../runs/SuperAgentHost';
 import type { StaleRunWatchdog } from '../runs/StaleRunWatchdog';
@@ -405,6 +407,10 @@ export interface ApiContainerCradle {
   installedAcpDevices?: InstalledAcpDevices;
   /** Single server-owned selection across this installation's Pi and ACP executors. */
   installedTaskDevices?: InstalledTaskDevices;
+  /** Cloud only: the deployment's hosted execution device and its single admission point. */
+  cloudExecutionDevice?: CloudExecutionDevice;
+  /** Hosted Runs currently executing on this process, by account. */
+  cloudRunSlots: CloudRunSlots;
   chatKitAiProvider: AiProvider;
   inngestRuntimeConfig: EmbeddedInngestRuntimeConfig | undefined;
   runAuthContextRegistry: RunAuthContextRegistry;

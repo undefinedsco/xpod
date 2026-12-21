@@ -45,6 +45,12 @@ import { createAcpSuperAgentControlResolver } from '../runs/SuperAgentControlCon
 import { bundledXpodCli } from '../runs/XpodCliShim';
 import { createSystemNotificationRuntime } from '../handlers/SystemNotificationHandler';
 import { InstalledTaskDevices } from '../runs/InstalledTaskDevices';
+import { CloudExecutionDevice } from '../runs/CloudExecutionDevice';
+import { CloudExecutionAdmission, CloudRunSlots, resolveCloudExecutionScope } from '../runs/CloudExecutionAdmission';
+import type { RunExecutionBackend } from '../runs/RunExecutionBackend';
+import { CloudComputeMeter } from '../runs/CloudComputeMeter';
+import { DrizzleQuotaService } from '../../quota/DrizzleQuotaService';
+import { SandboxFactory } from '../../terminal/sandbox';
 import { PodInterfaceKeyRepository } from '../../identity/drizzle/PodInterfaceKeyRepository';
 import { PodInterfaceKeyStore } from '../ai-gateway/pod/PodInterfaceKeyStore';
 import { migratePodInterfaceKeysToTaskCredentials } from '../tasks/PodInterfaceKeyMigration';
@@ -134,6 +140,7 @@ import {
   TaskAuthBindingStatus,
   TaskService,
 } from '../tasks';
+import type { TaskServiceOptions } from '../tasks/TaskService';
 import { createEmbeddingModelPolicy, EmbeddingServiceImpl, ProviderRegistryImpl } from '../../ai/service';
 import { createApiRdfEngine, createApiRdfSearchIndexingService, createApiRunContextRetriever } from './rdf';
 import {
@@ -1071,11 +1078,43 @@ export function registerCommonServices(
      * proves its own current owner/Pod/device scope, pairing and exact grant.
      */
     installedTaskDevices: asFunction((cradle: ApiContainerCradle) => {
-      const { config, installedLocalRunExecution, installedAcpDevices } = cradle;
+      const { config, installedLocalRunExecution, installedAcpDevices, cloudExecutionDevice } = cradle;
+      // Cloud registers its hosted device through the same provider selection.
+      if (cloudExecutionDevice) {
+        return new InstalledTaskDevices({ deviceId: cloudExecutionDevice.deviceId, pi: cloudExecutionDevice });
+      }
       if (config.edition !== 'local' || !config.nodeId) return undefined;
       const pi = config.localRunExecution?.schedule ?? installedLocalRunExecution?.schedule;
       if (!pi && !installedAcpDevices) return undefined;
       return new InstalledTaskDevices({ deviceId: config.nodeId, pi, acp: installedAcpDevices });
+    }).singleton(),
+
+    cloudRunSlots: asFunction(() => new CloudRunSlots()).singleton(),
+
+    /**
+     * The hosted execution device. Only a Cloud deployment registers it; its
+     * admission order (scope, capability, isolation evidence, allowance,
+     * concurrency) is the single eligibility gate for every entry point.
+     */
+    cloudExecutionDevice: asFunction((cradle: ApiContainerCradle) => {
+      const { config, podLookupRepo, taskCredentialStore, cloudRunSlots } = cradle;
+      if (config.edition !== 'cloud' || !podLookupRepo) return undefined;
+      const quota = new DrizzleQuotaService({ identityDbUrl: config.databaseUrl });
+      const usage = new UsageRepository(cradle.db);
+      const issuer = config.solidBaseUrl ?? config.publicUrl;
+      return new CloudExecutionDevice({
+        admission: new CloudExecutionAdmission({
+          findPods: webId => podLookupRepo.findAllByWebId(webId),
+          capabilities: quota,
+          quota,
+          usage,
+          networkIsolation: () => SandboxFactory.probeNetworkIsolation(),
+          slots: cloudRunSlots,
+        }),
+        ...(taskCredentialStore && issuer
+          ? { taskCredentials: createTaskCredentialSource({ store: taskCredentialStore, issuer }) }
+          : {}),
+      });
     }).singleton(),
 
     clientReconcilerCoordinator: asFunction(({ config }: ApiContainerCradle) => {
@@ -1177,7 +1216,7 @@ export function registerCommonServices(
         // indexing share the Inngest client without registering a whole-turn replay handler.
         contextRecorder: context => runAuthContextRegistry.record(context),
         contextResolver: queuedRunContextResolver(runAuthContextRegistry, taskAuthBindingService, podBaseUrlResolver(cradle, 'unique')),
-        runtimeDriver: new AgentRuntimeRegistry(new PiAgentRuntimeDriver({
+        runtimeDriver: meterCloudCompute(cradle, new AgentRuntimeRegistry(new PiAgentRuntimeDriver({
           podWorkspaceMapping: config.solidBaseUrl && config.solidRootFilePath
             ? { baseUrl: config.solidBaseUrl, rootFilePath: config.solidRootFilePath }
             : undefined,
@@ -1190,12 +1229,15 @@ export function registerCommonServices(
           },
           agentLoopIsolation: config.edition === 'cloud' ? 'sandboxed-process' : 'in-process',
           requireSandbox: config.edition === 'cloud',
+          // Cloud sandboxes reach only the inference gateway, through a
+          // per-Run Unix-socket bridge; no isolation means no Run.
+          ...(config.edition === 'cloud' ? { sandboxNetwork: 'gateway-only' as const } : {}),
           sandboxSuperAgent: true,
-        })),
+        }))),
       });
     }).singleton(),
 
-    chatKitService: asFunction(({ installedLocalRunExecution: localExecution, chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver }: ApiContainerCradle) => {
+    chatKitService: asFunction(({ installedLocalRunExecution: localExecution, chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver, cloudExecutionDevice }: ApiContainerCradle) => {
       return new ChatKitService({
         store: chatKitStore,
         localHistory: localExecution?.chatHistory,
@@ -1208,12 +1250,15 @@ export function registerCommonServices(
         aiConnectionInvocationKeyIssuer,
         requireAiConnectionsInvocationKeyIssuer: true,
         agentProfileResolver,
+        ...(cloudExecutionDevice
+          ? { admitHostedSession: (deviceId: string, context: StoreContext) => cloudExecutionDevice.admitsHostedSession(deviceId, context) }
+          : {}),
       });
     }).singleton(),
 
     taskService: asFunction(({
       config, chatKitStore, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer,
-      installedTaskDevices, agentProfileResolver,
+      installedTaskDevices, agentProfileResolver, cloudExecutionDevice,
     }: ApiContainerCradle) => {
       const localInlineDeviceId = config.edition === 'local' ? config.nodeId : undefined;
       const localInlinePodOrigin = config.edition === 'local' ? (config.solidBaseUrl ?? config.publicUrl) : undefined;
@@ -1228,7 +1273,13 @@ export function registerCommonServices(
         aiConnectionInvocationKeyIssuer,
         requireAiConnectionsInvocationKeyIssuer: true,
         agentProfileResolver,
-        ...(config.edition === 'cloud' && { acceptsScheduledTask: task => taskExecutionDevice(task) === undefined }),
+        // Cloud schedules legacy unbound Tasks (read-only compatibility) and Tasks
+        // assigned to its own hosted device; the device admits each occurrence.
+        ...(config.edition === 'cloud' && {
+          acceptsScheduledTask: task => taskExecutionDevice(task) === undefined ||
+            Boolean(cloudExecutionDevice?.acceptsManagedTask(task)),
+        }),
+        ...hostedExecutionOption(cloudExecutionDevice),
         ...(localInlineDeviceId ? { localInlineDeviceId } : {}),
         ...(localInlinePodOrigin ? { localInlinePodOrigin } : {}),
       });
@@ -1256,7 +1307,7 @@ export function registerCommonServices(
      */
     managedDeviceTaskService: asFunction(({
       config, installedTaskDevices, managedDeviceTaskStore, chatKitStore, runExecutionBackend,
-      runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver,
+      runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver, cloudExecutionDevice,
     }: ApiContainerCradle) => {
       if (!installedTaskDevices) return undefined;
       const store = managedDeviceTaskStore ?? chatKitStore;
@@ -1273,6 +1324,7 @@ export function registerCommonServices(
         agentProfileResolver,
         ...(localInlineDeviceId ? { localInlineDeviceId } : {}),
         ...(localInlinePodOrigin ? { localInlinePodOrigin } : {}),
+        ...hostedExecutionOption(cloudExecutionDevice),
         // Only a paired Cloud Pod needs the assignment index to read its own
         // managed Tasks. A Local Pod keeps the existing deployment scheduler.
         ...(managedDeviceTaskStore && {
@@ -1351,6 +1403,29 @@ export function registerCommonServices(
       });
     }).singleton(),
   });
+}
+
+/**
+ * On Cloud, every Agent Run executes on deployment compute: meter its real
+ * duration into the account and Pod usage rows and count it in flight.
+ */
+function meterCloudCompute(cradle: ApiContainerCradle, runtime: RunExecutionBackend): RunExecutionBackend {
+  const { config, podLookupRepo, cloudRunSlots } = cradle;
+  if (config.edition !== 'cloud' || !podLookupRepo) return runtime;
+  const usage = new UsageRepository(cradle.db);
+  return new CloudComputeMeter(runtime, {
+    resolveScope: context => resolveCloudExecutionScope(context, webId => podLookupRepo.findAllByWebId(webId)),
+    slots: cloudRunSlots,
+    record: (accountId, podId, seconds) => usage.incrementComputeUsage(accountId, podId, seconds),
+  });
+}
+
+/** Hosted-device Tasks run in-process here, after the device admits each occurrence. */
+function hostedExecutionOption(device: CloudExecutionDevice | undefined): Pick<TaskServiceOptions<StoreContext>, 'hostedExecution'> {
+  return device ? { hostedExecution: {
+    deviceId: device.deviceId,
+    admit: (task, context) => device.admitsScheduledTask(task, context),
+  } } : {};
 }
 
 /**

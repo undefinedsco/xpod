@@ -1,11 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { runResource, threadRepository } from '@undefineds.co/models';
 import { createTasksClient, type CreateTask } from '@undefineds.co/tasks';
-import { Button, Dialog, DialogContent, DialogHeader, DialogTitle, Input, NativeSelect, Textarea } from '@undefineds.co/shared-ui';
+import { Button, Dialog, DialogContent, DialogHeader, DialogTitle, formatExecutorReason, Input, NativeSelect, Textarea } from '@undefineds.co/shared-ui';
+import { startHostedPiSession } from './hosted-session';
 import { NativeRunHistory } from './NativeRunHistory';
 import { RunHandoffReports } from './RunHandoffReports';
 import {
   discoverPairedRunDevices, parseApprovedRunDevice, publishPendingRunProjection, RUN_DEVICE_PAIRINGS_PATH,
+  type UnavailableRunDevice,
 } from './paired-run-devices';
 import type { XpodSolidRuntimeValue } from '../../solid/XpodSolidRuntime';
 import {
@@ -115,6 +117,9 @@ export function DeviceRunComposer({ runtime, webId, podIri, continuationRunId, o
   const [eventName, setEventName] = useState('');
   const [savedSchedule, setSavedSchedule] = useState(false);
   const createSchedule = useRef<((device: ApprovedRunDevice, draft: CreateTask) => Promise<void>) | null>(null);
+  const startHosted = useRef<((device: ApprovedRunDevice, workspace: string, input: string) => Promise<void>) | null>(null);
+  const [unavailableDevice, setUnavailableDevice] = useState<UnavailableRunDevice>();
+  const [hostedStarted, setHostedStarted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -195,6 +200,7 @@ export function DeviceRunComposer({ runtime, webId, podIri, continuationRunId, o
         }
         remembered = found.choices;
         setDevices(remembered);
+        setUnavailableDevice(found.unavailable);
         setReachableDevices(found.devices);
         await outbox.rememberDevices(remembered);
         // Recover persisted manual Task entries with the devices this cycle just
@@ -291,6 +297,15 @@ export function DeviceRunComposer({ runtime, webId, podIri, continuationRunId, o
       await client.create(draft);
       activeSession();
     };
+    // A hosted location has no device outbox: this origin admits the session,
+    // writes its first input to the owner's Pod and runs it.
+    startHosted.current = async (device, workspace, input) => {
+      if (device.hosting !== 'cloud' || device.pairing) throw new Error('Only this origin hosts sessions');
+      await startHostedPiSession({
+        fetch: activeSession().fetch, origin, podIri, deviceId: device.deviceId, workspace, input, signal: controller.signal,
+      });
+      activeSession();
+    };
     void outbox.rememberedDevices().then(saved => {
       remembered = saved;
       if (!controller.signal.aborted) setDevices(saved);
@@ -306,6 +321,7 @@ export function DeviceRunComposer({ runtime, webId, podIri, continuationRunId, o
       retry.current = null;
       changePairing.current = null;
       createSchedule.current = null;
+      startHosted.current = null;
       queue.current = null;
       outbox.close();
     };
@@ -349,7 +365,16 @@ export function DeviceRunComposer({ runtime, webId, podIri, continuationRunId, o
     setBusy(true);
     setError('');
     setSavedSchedule(false);
+    setHostedStarted(false);
     try {
+      if (schedule === 'once' && !continuing && !handoff && selected?.device.hosting === 'cloud') {
+        const start = startHosted.current;
+        if (!start) throw new Error('Hosted session start is unavailable');
+        await start(selected.device, selected.choice.workspace, body);
+        setHostedStarted(true);
+        setBody('');
+        return;
+      }
       if (schedule !== 'once') {
         const create = createSchedule.current;
         if (!canSchedule || !create || !selected) throw new Error('Device task creation is unavailable');
@@ -387,7 +412,9 @@ export function DeviceRunComposer({ runtime, webId, podIri, continuationRunId, o
     } catch {
       setError(schedule !== 'once'
         ? '未收到任务创建确认，请先查看任务列表。'
-        : '内容未确认保存，请检查浏览器存储后重试。');
+        : selected?.device.hosting === 'cloud'
+          ? '云端会话未能开始，请稍后重试。'
+          : '内容未确认保存，请检查浏览器存储后重试。');
     } finally { setBusy(false); }
   };
 
@@ -404,7 +431,8 @@ export function DeviceRunComposer({ runtime, webId, podIri, continuationRunId, o
     } finally { setPairingBusy(false); }
   };
 
-  if (!devices.length && !pairings?.pairings.length && !pairings?.candidates.length && !runs.length && !error && !open) return null;
+  if (!devices.length && !unavailableDevice && !pairings?.pairings.length && !pairings?.candidates.length && !runs.length &&
+    !error && !open) return null;
   const awaiting = runs.filter(run => !run.accepted).length;
   return <>
     <Button type="button" variant="outline" size="sm" onClick={() => setOpen(true)}>
@@ -415,6 +443,10 @@ export function DeviceRunComposer({ runtime, webId, podIri, continuationRunId, o
         <DialogHeader><DialogTitle>发送到执行设备</DialogTitle></DialogHeader>
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         {savedSchedule && <p role="status">定时或事件任务已创建</p>}
+        {hostedStarted && <p role="status">已在云端开始会话，内容保存在你的 Pod 中</p>}
+        {unavailableDevice && <p className="text-sm text-muted-foreground" data-executor-reason={unavailableDevice.reason}>
+          {unavailableDevice.hosting === 'cloud' ? '云端执行' : `执行设备 ${unavailableDevice.deviceId}`}：{formatExecutorReason(unavailableDevice.reason)}
+        </p>}
         {pairings && <div className="space-y-2">
           {pairings.candidates.length > 0 && <form className="flex flex-wrap items-end gap-2" onSubmit={event => {
             event.preventDefault();
@@ -439,7 +471,9 @@ export function DeviceRunComposer({ runtime, webId, podIri, continuationRunId, o
           </ul>}
         </div>}
         {(executionChoices.length > 0 || continuing || handoff) && <form className="space-y-3" onSubmit={event => void stage(event)}>
-          {devices.length === 1 && <p className="text-xs text-muted-foreground">执行设备 {devices[0].deviceId}</p>}
+          {devices.length === 1 && <p className="text-xs text-muted-foreground">
+            {devices[0].hosting === 'cloud' ? '执行位置：云端' : `执行设备 ${devices[0].deviceId}`}
+          </p>}
           {continuing ? <div className="flex items-center gap-2">
             <span>在 {continuing.targetDeviceId} 继续 {continuing.projection.runner === 'pi:pi' ? 'Pi' : 'ACP'} 会话</span>
             {!sourceAvailable && <span className="text-sm text-muted-foreground">等待原设备</span>}
@@ -455,10 +489,13 @@ export function DeviceRunComposer({ runtime, webId, podIri, continuationRunId, o
             <NativeSelect value={choiceId} onChange={event => { setChoiceId(event.target.value); setSchedule('once'); }} required>
               <option value="">选择已授权的工作区</option>
               {executionChoices.map(({ device, choice, key }) => <option key={key} value={key}>
-                {(devices.length > 1 || device.pairing) && `${device.deviceId} · `}{choice.workspace} · {choice.label}
+                {device.hosting === 'cloud' ? '云端 · ' : (devices.length > 1 || device.pairing) && `${device.deviceId} · `}
+                {choice.workspace} · {choice.label}
               </option>)}
             </NativeSelect>
           </label>}
+          {!continuing && !handoff && selected?.device.hosting === 'cloud' &&
+            <p className="text-xs text-muted-foreground">会话内容保存在你的 Pod 中。</p>}
           {handoff && <>
             <label className="block">交接摘要
               <Textarea required placeholder="已完成事项、待处理事项和你选择的上下文"

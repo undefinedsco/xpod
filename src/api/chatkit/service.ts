@@ -125,6 +125,15 @@ export interface ChatKitServiceOptions<TContext = StoreContext> {
   requireAiConnectionsInvocationKeyIssuer?: boolean;
   /** Optional Pod Agent Profile resolver (`/agents/<agentId>/AGENTS.md` + `.meta`). */
   agentProfileResolver?: PodAgentProfileResolver<TContext>;
+  /**
+   * Admission of a hosted execution device the caller explicitly selected.
+   *
+   * This is the device provider's own admission, not a ChatKit policy: an
+   * admitted Pi session keeps its content in the owner's Pod and runs through
+   * the existing whole-Run executor on this deployment. Without it, or when it
+   * refuses, a selected device that is not local is unavailable as before.
+   */
+  admitHostedSession?(deviceId: string, context: TContext): Promise<boolean>;
 }
 
 /**
@@ -163,9 +172,11 @@ export class ChatKitService<TContext = StoreContext> {
   private readonly aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   private readonly requireAiConnectionsInvocationKeyIssuer: boolean;
   private readonly agentProfileResolver: PodAgentProfileResolver<TContext>;
+  private readonly admitHostedSession?: ChatKitServiceOptions<TContext>['admitHostedSession'];
 
   public constructor(options: ChatKitServiceOptions<TContext>) {
     this.store = options.store;
+    this.admitHostedSession = options.admitHostedSession;
     this.localHistory = options.localHistory;
     this.localStart = options.localStart;
     this.localTurn = options.localTurn;
@@ -320,7 +331,11 @@ export class ChatKitService<TContext = StoreContext> {
       yield* this.localTurnEvents(await local.read(signal));
       return;
     }
-    if (params.execution_device_id !== undefined) {
+    // Only a declared Pi session may be placed on a hosted device, and only when
+    // that device's own admission accepts this exact owner/Pod right now.
+    const hostedDeviceId = params.execution_device_id;
+    if (hostedDeviceId !== undefined && !(declaredRuntime?.runner.type === 'pi' && !params.handoff &&
+        await this.admitHostedSession?.(hostedDeviceId, context))) {
       throw new Error('The selected execution device is unavailable');
     }
     if (params.handoff) {
@@ -332,7 +347,7 @@ export class ChatKitService<TContext = StoreContext> {
     // even when this host has no local device callback. Ordinary chat has no
     // declaration and keeps its previous Pod/model behavior; a declared non-Pi
     // runner keeps its own executor route.
-    if (declaredRuntime?.runner.type === 'pi') {
+    if (declaredRuntime?.runner.type === 'pi' && hostedDeviceId === undefined) {
       throw new Error(
         'A new Agent conversation requires an explicitly selected verified execution device',
       );
@@ -340,7 +355,10 @@ export class ChatKitService<TContext = StoreContext> {
     // Create new thread
     const threadId = this.store.generateThreadId(context);
     const now = nowTimestamp();
-    const normalizedMetadata = this.normalizeThreadMetadata(metadata);
+    // The hosted placement is server-recorded so every later turn is re-admitted.
+    const normalizedMetadata = this.normalizeThreadMetadata(hostedDeviceId === undefined
+      ? withoutHostedDevice(metadata)
+      : { ...metadata, [HOSTED_EXECUTION_DEVICE_METADATA]: hostedDeviceId });
     const coordination = reconcilerCoordinationMetadata(
       normalizeReconcilerOwner(normalizedMetadata?.reconcilerOwner, 'client'),
     );
@@ -405,6 +423,12 @@ export class ChatKitService<TContext = StoreContext> {
       return;
     }
     const thread = await this.store.loadThread(threadRef, context);
+    const hostedDeviceId = thread.metadata?.[HOSTED_EXECUTION_DEVICE_METADATA];
+    if (hostedDeviceId !== undefined && !(typeof hostedDeviceId === 'string' &&
+        await this.admitHostedSession?.(hostedDeviceId, context))) {
+      yield { type: 'error', error: { code: 'execution_device_unavailable', message: 'The selected execution device is unavailable' } };
+      return;
+    }
 
     const { request_id: requestId, ...input } = params.input;
     if (requestId !== undefined) {
@@ -1126,4 +1150,14 @@ function canonicalTurnInput(input: unknown): string {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
     return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
   });
+}
+
+/** Server-owned thread metadata naming the hosted device a session was placed on. */
+export const HOSTED_EXECUTION_DEVICE_METADATA = 'executionDeviceId';
+
+/** A client may never pre-claim a hosted placement it was not admitted for. */
+function withoutHostedDevice(metadata: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!metadata || !Object.prototype.hasOwnProperty.call(metadata, HOSTED_EXECUTION_DEVICE_METADATA)) return metadata;
+  const { [HOSTED_EXECUTION_DEVICE_METADATA]: _ignored, ...rest } = metadata;
+  return rest;
 }

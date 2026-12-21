@@ -379,4 +379,35 @@ describe('QuotaAdminHttpHandler', () => {
 
     await expect(handler.handle({ request, response })).rejects.toBeInstanceOf(MethodNotAllowedHttpError);
   });
+
+  it('PUT /accounts/{id} 仅凭 cloudExecution 设置白名单，并在非管理员时拒绝', async () => {
+    const quotaService = {
+      ...createQuotaService(),
+      getAccountCapabilities: vi.fn(async () => ({ cloudExecution: true })),
+      setAccountCapabilities: vi.fn(),
+    };
+    quotaService.getAccountQuota.mockResolvedValue(EMPTY_QUOTA);
+    const { handler } = createHandler({ quotaService: quotaService as any });
+    const request = createRequest('PUT', '/api/quota/accounts/acc-1', JSON.stringify({ cloudExecution: true }), { authorization: 'Bearer good' });
+    const response = new MockResponse() as unknown as HttpResponse;
+    await handler.handle({ request, response });
+    await (response as unknown as MockResponse).done;
+    expect(quotaService.setAccountCapabilities).toHaveBeenCalledWith('acc-1', { cloudExecution: true });
+    expect(quotaService.setAccountQuota).not.toHaveBeenCalled();
+    expect(JSON.parse((response as unknown as MockResponse).getBody())).toMatchObject({ capabilities: { cloudExecution: true } });
+
+    const invalid = createRequest('PUT', '/api/quota/accounts/acc-1', JSON.stringify({ cloudExecution: 'yes' }), { authorization: 'Bearer good' });
+    await expect(handler.handle({ request: invalid, response: new MockResponse() as unknown as HttpResponse }))
+      .rejects.toBeInstanceOf(BadRequestHttpError);
+
+    verifyMock.mockResolvedValueOnce({ webid: 'https://user.example/profile#me' });
+    const denied = createHandler({
+      quotaService: quotaService as any,
+      roleRepository: { findByWebId: vi.fn(async () => ({ accountId: 'user', webId: 'https://user.example/profile#me', roles: [] })) } as any,
+    });
+    const selfGrant = createRequest('PUT', '/api/quota/accounts/user', JSON.stringify({ cloudExecution: true }), { authorization: 'Bearer user' });
+    await expect(denied.handler.handle({ request: selfGrant, response: new MockResponse() as unknown as HttpResponse }))
+      .rejects.toBeInstanceOf(ForbiddenHttpError);
+    expect(quotaService.setAccountCapabilities).toHaveBeenCalledTimes(1);
+  });
 });

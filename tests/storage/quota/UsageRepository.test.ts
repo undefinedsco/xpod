@@ -130,4 +130,24 @@ describe('UsageRepository', () => {
       }),
     ]);
   });
+
+  it('accumulates compute seconds per account and Pod and stores the cloudExecution override', async () => {
+    const db = getIdentityDatabase(`sqlite::memory:usage-repository-compute-${Date.now()}`);
+    const repo = new UsageRepository(db);
+
+    await repo.incrementComputeUsage('acc-1', 'pod-1', 3);
+    await repo.incrementComputeUsage('acc-1', 'pod-2', 4);
+    expect((await repo.getAccountUsage('acc-1'))?.computeSeconds).toBe(7);
+    expect((await repo.getPodUsage('pod-1'))?.computeSeconds).toBe(3);
+    expect((await repo.getPodUsage('pod-2'))?.computeSeconds).toBe(4);
+
+    expect((await repo.getAccountUsage('acc-1'))?.cloudExecution).toBeNull();
+    await repo.setAccountCloudExecution('acc-1', true);
+    expect((await repo.getAccountUsage('acc-1'))?.cloudExecution).toBe(true);
+    await repo.setAccountCloudExecution('acc-1', false);
+    expect((await repo.getAccountUsage('acc-1'))?.cloudExecution).toBe(false);
+    await repo.setAccountCloudExecution('acc-1', null);
+    expect((await repo.getAccountUsage('acc-1'))?.cloudExecution).toBeNull();
+    expect((await repo.getAccountUsage('acc-1'))?.computeSeconds).toBe(7);
+  });
 });

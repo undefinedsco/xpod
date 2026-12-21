@@ -15,6 +15,11 @@
  * producer may only emit them from an observed fact. Xpod treats vendor login as
  * unknown and filters unauthorized scopes before this projection, so the
  * AGY/Claude probes never emit them today; the projection must not guess them.
+ *
+ * `entitlement-required`, `quota-exhausted` and `concurrency-limit` come only
+ * from a hosted (`hosting: 'cloud'`) device's admission: the account is not
+ * enrolled, its compute/token allowance is used up, or it already has the
+ * maximum number of hosted Runs in flight. They carry no price or upgrade path.
  */
 export type TaskExecutorReasonCode =
   | 'not-installed'
@@ -24,7 +29,20 @@ export type TaskExecutorReasonCode =
   | 'isolation-failed'
   | 'probe-inconclusive'
   | 'auth-unconfirmed'
-  | 'scope-missing';
+  | 'scope-missing'
+  | 'entitlement-required'
+  | 'quota-exhausted'
+  | 'concurrency-limit';
+
+/**
+ * Who provides the execution device.
+ *
+ * `user`: an installation the user runs (desktop, server, paired machine).
+ * `cloud`: the deployment's own hosted execution location. Its Agent session
+ * content is written to the user's Pod rather than kept on the device.
+ * An absent value means `user`, so existing producers keep their meaning.
+ */
+export type TaskExecutionHosting = 'cloud' | 'user';
 
 /** Structured reason; `code` is the only value allowed to reach the task UI. */
 export interface TaskExecutorReason {
@@ -65,6 +83,14 @@ export interface TaskExecutorStatus<Runner extends string = string> {
  */
 export interface DeviceTaskExecutors<Runner extends string = string> {
   deviceId: string;
+  /** Declared provider of this device; UI renders by this field, never by device id. */
+  hosting?: TaskExecutionHosting;
+  /**
+   * Present only when the whole device admits no new work for this account and
+   * Pod, with the allowlisted cause (for example `entitlement-required`). Such a
+   * device advertises no workspace; it is listed so the user sees why.
+   */
+  unavailable?: TaskExecutorReason;
   piWorkspace?: string;
   continuesPi?: true;
   acceptsTaskAssignments?: true;
@@ -75,6 +101,8 @@ export interface DeviceTaskExecutors<Runner extends string = string> {
 
 export interface AiNativeExecutionDevice {
   deviceId: string;
+  hosting?: TaskExecutionHosting;
+  unavailable?: TaskExecutorReason;
   executors: readonly TaskExecutorStatus[];
 }
 

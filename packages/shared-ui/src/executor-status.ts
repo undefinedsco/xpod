@@ -82,6 +82,9 @@ const reasons = new Map([
   ['probe-inconclusive', '这次检查没有完成，暂时无法确认执行器状态，请稍后重新检查。'],
   ['auth-unconfirmed', '官方登录尚未确认，请先在该执行器中登录。'],
   ['scope-missing', '还没有授权这个任务使用的工作区，请先完成授权。'],
+  ['entitlement-required', '云端执行尚未对此账号开放。'],
+  ['quota-exhausted', '本账号的云端执行用量已达上限，暂时无法启动新的运行。'],
+  ['concurrency-limit', '本账号正在云端运行的任务已达上限，请等待当前运行结束后再试。'],
 ])
 
 export function formatExecutorAvailability(status: string): string {

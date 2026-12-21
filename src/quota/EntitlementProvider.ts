@@ -1,9 +1,11 @@
 import { getLoggerFor } from 'global-logger-factory';
-import type { AccountQuota } from './QuotaService';
+import type { AccountCapabilities, AccountQuota } from './QuotaService';
 
 export interface AccountEntitlement {
   accountId: string;
   quota: Partial<AccountQuota>;
+  /** Only bits the remote entitlement states explicitly; omitted bits stay ungranted. */
+  capabilities?: Partial<AccountCapabilities>;
 }
 
 export interface EntitlementProvider {
@@ -135,6 +137,9 @@ export class HttpEntitlementProvider implements EntitlementProvider {
         computeLimitSeconds: normalizeQuotaValue(quotaPayload.computeLimitSeconds),
         tokenLimitMonthly: normalizeQuotaValue(quotaPayload.tokenLimitMonthly),
       },
+      ...(isRecord(payload.capabilities) && typeof payload.capabilities.cloudExecution === 'boolean'
+        ? { capabilities: { cloudExecution: payload.capabilities.cloudExecution } }
+        : {}),
     };
   }
 }

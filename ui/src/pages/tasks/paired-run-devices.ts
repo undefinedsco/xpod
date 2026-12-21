@@ -131,6 +131,29 @@ interface PairingView extends PairingCandidate {
 
 type Discovery = { state: 'available'; value: unknown } | { state: 'denied' } | { state: 'unavailable' };
 
+/** A device this origin lists but that admits no new work, with its allowlisted reason. */
+export interface UnavailableRunDevice {
+  deviceId: string;
+  hosting?: 'cloud';
+  reason: string;
+}
+
+const UNAVAILABLE_DEVICE_REASONS = new Set([
+  'entitlement-required', 'quota-exhausted', 'concurrency-limit', 'isolation-failed', 'probe-inconclusive', 'scope-missing',
+]);
+
+/**
+ * Read a device-level `unavailable` declaration. Only a well-formed id and an
+ * allowlisted reason code survive; the UI owns the wording.
+ */
+export function parseUnavailableRunDevice(value: unknown): UnavailableRunDevice | undefined {
+  const device = value as { deviceId?: unknown; hosting?: unknown; unavailable?: { code?: unknown } } | null | undefined;
+  const code = device?.unavailable?.code;
+  if (!device || typeof device.deviceId !== 'string' || !device.deviceId || device.deviceId.length > 256 ||
+      device.deviceId.trim() !== device.deviceId || typeof code !== 'string' || !UNAVAILABLE_DEVICE_REASONS.has(code)) return undefined;
+  return { deviceId: device.deviceId, ...(device.hosting === 'cloud' && { hosting: 'cloud' as const }), reason: code };
+}
+
 /** What one confirmed pairing route actually answered for its own catalogue. */
 export type PairedRouteState = 'verified' | 'denied' | 'unavailable' | 'mismatch';
 
@@ -156,12 +179,13 @@ export interface PairedRunDevice {
 
 /** One discovery answer. `localState` is the direct local catalogue outcome. */
 type PairedRunDevicesResult<T extends PairedRunDevice> =
-  | { devices: T[]; choices: T[]; localState: Discovery['state']; pairs?: undefined; routeResults?: undefined }
-  | { devices: T[]; choices: T[]; localState: Discovery['state']; pairs: null; routeResults?: undefined }
+  | { devices: T[]; choices: T[]; localState: Discovery['state']; unavailable?: UnavailableRunDevice; pairs?: undefined; routeResults?: undefined }
+  | { devices: T[]; choices: T[]; localState: Discovery['state']; unavailable?: UnavailableRunDevice; pairs: null; routeResults?: undefined }
   | {
     devices: T[];
     choices: T[];
     localState: Discovery['state'];
+    unavailable?: UnavailableRunDevice;
     pairs: { pairings: readonly PairingView[]; candidates: readonly PairingCandidate[] };
     routeResults: PairedRouteResult[];
   };
@@ -205,6 +229,7 @@ export function parseApprovedRunDevice(value: unknown, podIri: string): Approved
   if (device.piWorkspace === podIri) workspaces.unshift({ runner: 'pi:pi', workspace: podIri, label: 'Pi' });
   return workspaces.length ? {
     deviceId: device.deviceId, workspaces,
+    ...((device as { hosting?: unknown }).hosting === 'cloud' && { hosting: 'cloud' as const }),
     ...(device.acceptsManagedSchedules === true && { acceptsManagedSchedules: true as const }),
     ...(device.piWorkspace === podIri && device.continuesPi === true && { continuesPi: true as const }),
   } : undefined;
@@ -307,10 +332,13 @@ export async function discoverPairedRunDevices<T extends PairedRunDevice>(option
   const devices: T[] = localDevice ? [localDevice] : [];
   const choices: T[] = local.state === 'unavailable' ? remembered.filter(device => !device.pairing) : [...devices];
   const localState = local.state;
+  const localUnavailable = local.state === 'available' && !localDevice
+    ? parseUnavailableRunDevice((local.value as { execution?: unknown } | null)?.execution) : undefined;
+  const unavailable = localUnavailable ? { unavailable: localUnavailable } : {};
   if (remote.state === 'unavailable') {
-    return { devices, choices: [...choices, ...remembered.filter(device => device.pairing)], localState };
+    return { devices, choices: [...choices, ...remembered.filter(device => device.pairing)], localState, ...unavailable };
   }
-  if (remote.state === 'denied') return { devices, choices, localState, pairs: null };
+  if (remote.state === 'denied') return { devices, choices, localState, pairs: null, ...unavailable };
   const listing = remote.value as { pairings?: unknown; candidates?: unknown } | null;
   const pairings = Array.isArray(listing?.pairings) ? listing.pairings.flatMap(value => parsePairing(value) ?? []) : [];
   const candidates = Array.isArray(listing?.candidates) ? listing.candidates.flatMap(value => parseCandidate(value) ?? []) : [];
@@ -346,7 +374,7 @@ export async function discoverPairedRunDevices<T extends PairedRunDevice>(option
     if (remoteDevice) choices.push(remoteDevice.choice);
     if (remoteDevice?.verified) devices.push(remoteDevice.verified);
   }
-  return { devices, choices, localState, pairs: { pairings, candidates }, routeResults };
+  return { devices, choices, localState, pairs: { pairings, candidates }, routeResults, ...unavailable };
 }
 
 /**

@@ -21,6 +21,8 @@ export interface AccountUsageRecord {
   tokensUsed: number;
   computeLimitSeconds?: number | null;
   tokenLimitMonthly?: number | null;
+  /** Local capability override; `null`/absent defers to the remote entitlement. */
+  cloudExecution?: boolean | null;
   periodStart?: number | null;
 }
 
@@ -117,6 +119,13 @@ export class UsageRepository {
     await this.upsertUsage(this.db, ACCOUNT_SCOPE, accountId, accountId, { tokenLimitMonthly: limit });
   }
 
+  /** Local whitelist override for hosted (cloud) execution; `null` clears it. */
+  public async setAccountCloudExecution(accountId: string, enabled: boolean | null): Promise<void> {
+    await this.upsertUsage(this.db, ACCOUNT_SCOPE, accountId, accountId, {
+      cloudExecution: enabled === null ? null : enabled ? 1 : 0,
+    });
+  }
+
   public async setPodComputeLimit(podId: string, accountId: string, limit: number | null): Promise<void> {
     await this.upsertUsage(this.db, POD_SCOPE, podId, accountId, { computeLimitSeconds: limit });
   }
@@ -198,6 +207,7 @@ export class UsageRepository {
       tokensUsed: this.schema.usage.tokensUsed,
       computeLimitSeconds: this.schema.usage.computeLimitSeconds,
       tokenLimitMonthly: this.schema.usage.tokenLimitMonthly,
+      cloudExecution: this.schema.usage.cloudExecution,
       periodStart: this.schema.usage.periodStart,
     }).from(this.schema.usage)
       .where(and(
@@ -282,6 +292,7 @@ export class UsageRepository {
       bandwidthLimitBps?: number | null;
       computeLimitSeconds?: number | null;
       tokenLimitMonthly?: number | null;
+      cloudExecution?: number | null;
     },
   ): Promise<void> {
     const insertValues: Record<string, unknown> = {
@@ -296,7 +307,7 @@ export class UsageRepository {
       accountId,
       updatedAt: this.now(),
     };
-    for (const field of [ 'storageBytes', 'storageLimitBytes', 'bandwidthLimitBps', 'computeLimitSeconds', 'tokenLimitMonthly' ] as const) {
+    for (const field of [ 'storageBytes', 'storageLimitBytes', 'bandwidthLimitBps', 'computeLimitSeconds', 'tokenLimitMonthly', 'cloudExecution' ] as const) {
       if (values[field] !== undefined) {
         insertValues[field] = values[field];
         updateSet[field] = values[field];
@@ -337,6 +348,8 @@ export class UsageRepository {
       tokensUsed: this.coerceNumber(row.tokensUsed),
       computeLimitSeconds: this.coerceNullable(row.computeLimitSeconds),
       tokenLimitMonthly: this.coerceNullable(row.tokenLimitMonthly),
+      cloudExecution: row.cloudExecution === null || row.cloudExecution === undefined
+        ? null : Number(row.cloudExecution) === 1,
       periodStart: this.coerceTimestamp(row.periodStart),
     };
   }
