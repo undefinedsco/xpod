@@ -13,7 +13,7 @@ import { isPodAccessFailure } from '../ai-gateway/pod/OwnerPodAccess';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 import type { StoreContext } from '../chatkit/store';
 import { isTerminalRunStatus } from '../runs/RunExecutionBackend';
-import { resolveDataResource, type RunRecordData, type RunStore } from '../runs/store';
+import { isDeviceOwnedRun, resolveDataResource, type RunRecordData, type RunStore } from '../runs/store';
 import { assertCanonicalRunId, type RunProjectionScope } from '../runs/RunProjectionIdentity';
 import {
   SUPERVISOR_CONTROL_RELATIVE_PATH, SUPERVISOR_REVIEWER_RELATIVE_PATH, type SupervisorActionKind, type SupervisorFence,
@@ -1140,7 +1140,16 @@ async function admitManagedTaskMutation(
   const scope = run && supervisorRunScope(run, podBaseUrl);
   if (!scope) return undefined;
   const fence = await options.superAgentHost.readControllerFence(scope, context);
-  if (!fence) return undefined;
+  if (!fence) {
+    // A device-placed SuperAgent Run is told to claim control first; without a claim it
+    // must not mutate the swarm through the unmanaged path. Other Runs stay unmanaged.
+    if (isDeviceOwnedRun(run) && await isCommittedSuperAgentRun(options, run, actor.agentId, podBaseUrl, context)) {
+      assertSignedControlScope(actor, scope, podBaseUrl);
+      throw new ProxyHttpError(409, 'STALE_SUPERVISOR',
+        'This SuperAgent Run has not claimed control; run `xpod superagent claim --json` first');
+    }
+    return undefined;
+  }
   assertSignedControlScope(actor, scope, podBaseUrl);
   if (!run || fence.instanceId !== supervisorInstance(run.id)) {
     throw new ProxyHttpError(409, 'STALE_SUPERVISOR', 'The SuperAgent ownership generation has changed');
