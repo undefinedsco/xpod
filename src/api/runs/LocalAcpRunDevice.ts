@@ -10,6 +10,7 @@ import { parseRunnerReference, usesXpodModels, type AcpRunnerType, type AgentRun
 import { LocalRunDispatchStore, type LocalRunDispatch, type LocalRunDispatchReceipt, type LocalRunProjectionSeed,
   type PendingLocalRunDispatch } from './LocalRunDispatchStore';
 import { LocalStorageLock } from './PiDurableStorageLock';
+import { fingerprintWorkspace, localWorkspaceDirectory } from './WorkspaceFingerprint';
 import { sharedRunActivity, type RunActivityRegistry } from './RunActivityRegistry';
 import { RunProjectionOutbox, type RunProjectionScope } from './RunProjectionOutbox';
 import type { RunApprovalSource } from './RunApprovalDelivery';
@@ -305,7 +306,8 @@ export class LocalAcpRunDevice {
       };
       this.active = active;
       const activity = this.options.activity ?? sharedRunActivity;
-      activity.begin(runId);
+      const directory = localWorkspaceDirectory(accepted.seed.workspace);
+      activity.begin(runId, undefined, directory ? () => fingerprintWorkspace(directory) : undefined);
       let outcome: RunRecordData['status'] = 'failed';
       let terminalFailureReason: AgentRuntimeFailureReason | undefined;
       let modelAccess: OpenRunModelAccess | undefined;

@@ -7,6 +7,9 @@ export const NO_PROGRESS_RECLAIM_SECONDS = 60 * 60;
 /** Structured reason recorded on a Run reclaimed for producing nothing. */
 export const NO_PROGRESS_REASON = 'no-progress';
 
+/** Reads a digest of the workspace's change state; `undefined` when it cannot be judged. */
+export type WorkspaceFingerprinter = () => Promise<string | undefined>;
+
 /** What a Run has done so far. Counts and times only: never text, paths or tool output. */
 export interface RunActivitySnapshot {
   runId: string;
@@ -30,9 +33,41 @@ export interface RunActivitySnapshot {
  */
 export class RunActivityRegistry {
   private readonly runs = new Map<string, RunActivitySnapshot>();
+  private readonly workspaces = new Map<string, { read: WorkspaceFingerprinter; last?: string }>();
 
-  public begin(runId: string, now: number = nowTimestamp()): void {
+  /**
+   * `fingerprint` reads the Run's workspace change state on the executing device.
+   * Its first result is the baseline, taken now.
+   */
+  public begin(runId: string, now: number = nowTimestamp(), fingerprint?: WorkspaceFingerprinter): void {
     this.runs.set(runId, { runId, startedAt: now, lastOutputAt: now, operations: 0, outputs: 0, reminders: 0 });
+    this.workspaces.delete(runId);
+    if (!fingerprint) return;
+    const workspace: { read: WorkspaceFingerprinter; last?: string } = { read: fingerprint };
+    this.workspaces.set(runId, workspace);
+    void fingerprint().then(value => { workspace.last ??= value; }, () => undefined);
+  }
+
+  /**
+   * Whether the workspace is provably unchanged since the last look. A changed
+   * or unjudgeable workspace counts as output (so the Run is neither reminded nor
+   * reclaimed on this evidence); only an identical fingerprint returns `true`.
+   * This is how edits made through shell commands are noticed.
+   */
+  public async workspaceUnchanged(runId: string, now: number): Promise<boolean> {
+    const workspace = this.workspaces.get(runId);
+    // A Run whose device supplied no fingerprint offers no evidence either way.
+    if (!workspace) return true;
+    let current: string | undefined;
+    try {
+      current = await workspace.read();
+    } catch {
+      current = undefined;
+    }
+    const unchanged = current !== undefined && workspace.last === current;
+    if (current !== undefined) workspace.last = current;
+    if (!unchanged) this.recordOutput(runId, now);
+    return unchanged;
   }
 
   public recordOperation(runId: string, output: boolean, now: number = nowTimestamp()): void {
@@ -57,6 +92,7 @@ export class RunActivityRegistry {
 
   public end(runId: string): void {
     this.runs.delete(runId);
+    this.workspaces.delete(runId);
   }
 
   public snapshot(runId: string): RunActivitySnapshot | undefined {

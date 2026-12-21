@@ -372,11 +372,15 @@ export class StaleRunWatchdog<TContext = StoreContext> {
         operations: entry.operations,
         outputs: entry.outputs,
       };
-      if (idleSeconds >= NO_PROGRESS_RECLAIM_SECONDS && !isReadOnlyRun(task)) {
+      const reclaimable = idleSeconds >= NO_PROGRESS_RECLAIM_SECONDS && !isReadOnlyRun(task);
+      const remindDue = entry.lastRemindedAt === undefined || now - entry.lastRemindedAt >= NO_PROGRESS_REMIND_SECONDS;
+      // Look at the workspace only at the moment of acting, not on every sweep.
+      if ((reclaimable || remindDue) && !await this.activity.workspaceUnchanged(run.id, now)) continue;
+      if (reclaimable) {
         if (await this.reclaim(run, base, now, context)) results.push({ runId: run.id, action: 'reclaimed' });
         continue;
       }
-      if (entry.lastRemindedAt !== undefined && now - entry.lastRemindedAt < NO_PROGRESS_REMIND_SECONDS) continue;
+      if (!remindDue) continue;
       // Count first: a failing wake must not be retried on every sweep.
       this.activity.recordReminder(run.id, now);
       await this.notify({ ...base, kind: 'reminder', sequence: entry.reminders + 1 }, context);

@@ -134,3 +134,82 @@ describe('ACP tool calls as output', () => {
     expect(acpToolCallChangesWorkspace({}, workdir)).toBe(false);
   });
 });
+
+describe('workspace fingerprint before acting', () => {
+  async function withFingerprint(initial: string | undefined) {
+    const ctx = await setup();
+    let value = initial;
+    ctx.activity.begin(ctx.run.id, T0, async () => value);
+    await Promise.resolve();
+    return { ...ctx, set: (next: string | undefined) => { value = next; } };
+  }
+
+  it('neither reminds nor reclaims a Run whose workspace changed through shell commands', async () => {
+    const { watchdog, set, notices, store, run } = await withFingerprint('a');
+    set('b');
+    await watchdog.sweep(context, { now: T0 + NO_PROGRESS_REMIND_SECONDS });
+    expect(notices).toEqual([]);
+    set('c');
+    await watchdog.sweep(context, { now: T0 + 20 * MIN + NO_PROGRESS_RECLAIM_SECONDS });
+    expect(notices).toEqual([]);
+    expect((await store.loadRun(run.id, context)).cancelRequestedAt).toBeUndefined();
+  });
+
+  it('reminds and reclaims as usual when the fingerprint is unchanged', async () => {
+    const { watchdog, notices } = await withFingerprint('a');
+    await watchdog.sweep(context, { now: T0 + NO_PROGRESS_REMIND_SECONDS });
+    await watchdog.sweep(context, { now: T0 + NO_PROGRESS_RECLAIM_SECONDS });
+    expect(notices.map(notice => notice.kind)).toEqual(['reminder', 'reclaimed']);
+  });
+
+  it('does not reclaim when the workspace cannot be judged', async () => {
+    const { watchdog, notices, store, run } = await withFingerprint(undefined);
+    await watchdog.sweep(context, { now: T0 + NO_PROGRESS_RECLAIM_SECONDS });
+    expect(notices).toEqual([]);
+    expect((await store.loadRun(run.id, context)).cancelRequestedAt).toBeUndefined();
+  });
+});
+
+describe('fingerprintWorkspace', () => {
+  it('changes with edits in a git workspace and stays put otherwise', async () => {
+    const { mkdtempSync, writeFileSync, rmSync, mkdirSync } = await import('node:fs');
+    const { execFileSync } = await import('node:child_process');
+    const { join } = await import('node:path');
+    const { fingerprintWorkspace } = await import('../../../src/api/runs/WorkspaceFingerprint');
+    mkdirSync(join(process.cwd(), '.test-data'), { recursive: true });
+    const dir = mkdtempSync(join(process.cwd(), '.test-data', 'fingerprint-'));
+    try {
+      const git = (...args: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args]);
+      git('init', '-q');
+      writeFileSync(join(dir, 'a.txt'), 'one');
+      git('add', 'a.txt');
+      git('commit', '-q', '-m', 'init');
+      const clean = await fingerprintWorkspace(dir);
+      expect(clean).toMatch(/^[0-9a-f]{64}$/);
+      expect(await fingerprintWorkspace(dir)).toBe(clean);
+      writeFileSync(join(dir, 'a.txt'), 'two');
+      const edited = await fingerprintWorkspace(dir);
+      expect(edited).not.toBe(clean);
+      writeFileSync(join(dir, 'new.txt'), 'x');
+      expect(await fingerprintWorkspace(dir)).not.toBe(edited);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('scans a plain directory and refuses to judge a missing one', async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { fingerprintWorkspace } = await import('../../../src/api/runs/WorkspaceFingerprint');
+    const dir = mkdtempSync(join(process.cwd(), '.test-data', 'fingerprint-'));
+    try {
+      writeFileSync(join(dir, 'a.txt'), 'one');
+      const before = await fingerprintWorkspace(dir);
+      writeFileSync(join(dir, 'b.txt'), 'two');
+      expect(await fingerprintWorkspace(dir)).not.toBe(before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    expect(await fingerprintWorkspace(join(dir, 'missing'))).toBeUndefined();
+  });
+});
