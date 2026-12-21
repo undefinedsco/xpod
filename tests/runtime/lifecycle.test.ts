@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { App } from '@solid/community-server';
 import type { AuthContext } from '../../src/api/auth/AuthContext';
@@ -64,7 +65,7 @@ describe('runtime lifecycle helpers', () => {
     expect(result).toBe(app);
     expect(cssRunner.start).toHaveBeenCalledWith({
       configPath: '/tmp/runtime-css.json',
-      packageRoot: expect.stringContaining('/xpod'),
+      packageRoot: path.resolve(__dirname, '../..'),
       logLevel: 'warn',
       shorthand: {
         port: 6111,
