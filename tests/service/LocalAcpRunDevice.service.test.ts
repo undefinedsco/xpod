@@ -1,15 +1,19 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { setTimeout as delay } from 'node:timers/promises';
+import { describe, expect, it, vi } from 'vitest';
 import { createSqliteRuntime } from '../../packages/xpod-afs/src/sqlite/SqliteRuntime';
 import { ApiServer } from '../../src/api/ApiServer';
+import { AcpAgentRuntime } from '../../src/api/chatkit/runtime/AcpAgentRuntime';
 import { registerLocalRunDeliveryRoute } from '../../src/api/handlers/LocalRunDeliveryHandler';
 import { AuthMiddleware } from '../../src/api/middleware/AuthMiddleware';
 import type { AgentRuntimeEvent } from '../../src/api/runs/AgentRuntimeTypes';
 import { InstalledAcpDevices } from '../../src/api/runs/InstalledAcpDevices';
-import { LocalAcpRunDevice } from '../../src/api/runs/LocalAcpRunDevice';
+import { LocalAcpRunDevice, MAX_CONCURRENT_ACP_RUNS } from '../../src/api/runs/LocalAcpRunDevice';
 import { LOCAL_RUN_DELIVERY_PATH } from '../../src/api/runs/LocalRunDelivery';
 import { LocalRunDispatchStore } from '../../src/api/runs/LocalRunDispatchStore';
+import type { ApprovedApprovalRecord, LocalPendingApproval } from '../../src/api/runs/PiDurableToolRecovery';
+import { withWorkspaceRoots } from '../../src/api/runs/RoutineWorkspaceApprovals';
 import type { RunExecutionInput } from '../../src/api/runs/RunExecutionBackend';
 import { RunProjectionOutbox, type RunProjection } from '../../src/api/runs/RunProjectionOutbox';
 
@@ -441,3 +445,196 @@ it('attaches the typed sign-in cause to the exact failed Run only after revalida
     f.clean();
   }
 }, 20_000);
+
+describe('several accepted Runs on one device', () => {
+  const blockingStart = (f: ReturnType<typeof fixture>) => {
+    const release = new Map<string, () => void>();
+    f.start.mockImplementation(async function* (input) {
+      yield { type: 'text', text: 'native response' };
+      await new Promise<void>(done => {
+        release.set(input.runId, done);
+        input.signal?.addEventListener('abort', () => done(), { once: true });
+      });
+      if (!input.signal?.aborted) input.localExecution?.confirmTurnCompleted?.();
+    });
+    return release;
+  };
+  /** Another Task with its own conversation, in `workspace` (the shared one unless given). */
+  const task = (name: string, workspace = request.projection.workspace) => ({
+    ...request, requestId: `request-${name}`, runId: `task/${name}/2026/11/25/runs.ttl#run`,
+    projection: { ...request.projection, workspace, thread: `${scope.podIri}.data/task/${name}/index.ttl#thread` },
+  });
+  const inOwnWorkspace = (name: string) => task(name, `${scope.podIri}${name}/`);
+  const settled = (f: ReturnType<typeof fixture>, runId: string, status: string) => vi.waitFor(
+    () => expect(f.published).toContainEqual(expect.objectContaining({ runId, status })), { timeout: 6_000 });
+
+  it('runs the Tasks of different workspaces at the same time', async () => {
+    const f = fixture();
+    f.options.resolveContext.mockResolvedValue(f.context);
+    const release = blockingStart(f);
+    const device = await LocalAcpRunDevice.open(f.options);
+    try {
+      const second = inOwnWorkspace('second');
+      device.accept(request, scope);
+      device.accept(second, scope);
+      // Neither turn has ended, yet both are executing.
+      await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2), { timeout: 6_000 });
+      expect(f.start.mock.calls.map(([input]) => input.runId)).toEqual([request.runId, second.runId]);
+      release.get(second.runId)!();
+      await settled(f, second.runId, 'completed');
+      expect(f.published).not.toContainEqual(expect.objectContaining({ runId: request.runId, status: 'completed' }));
+      release.get(request.runId)!();
+      await settled(f, request.runId, 'completed');
+    } finally {
+      await device.close();
+      f.clean();
+    }
+  }, 15_000);
+
+  it('runs the Tasks of one workspace one at a time, in acceptance order', async () => {
+    const f = fixture();
+    f.options.resolveContext.mockResolvedValue(f.context);
+    const release = blockingStart(f);
+    const device = await LocalAcpRunDevice.open(f.options);
+    try {
+      // A different Task and executor, but the same directory.
+      const sameWorkspace = { ...task('same'), projection: { ...task('same').projection, runner: 'acp:agy' } };
+      const elsewhere = inOwnWorkspace('elsewhere');
+      device.accept(request, scope);
+      device.accept(sameWorkspace, scope);
+      device.accept(elsewhere, scope);
+      await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2), { timeout: 6_000 });
+      // The busy workspace's later Task waits; another workspace overtakes it.
+      expect(f.start.mock.calls.map(([input]) => input.runId)).toEqual([request.runId, elsewhere.runId]);
+      release.get(elsewhere.runId)!();
+      await settled(f, elsewhere.runId, 'completed');
+      await delay(300);
+      expect(f.start).toHaveBeenCalledTimes(2);
+      release.get(request.runId)!();
+      await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(3), { timeout: 6_000 });
+      expect(f.start.mock.calls[2][0].runId).toBe(sameWorkspace.runId);
+      release.get(sameWorkspace.runId)!();
+      await settled(f, sameWorkspace.runId, 'completed');
+    } finally {
+      await device.close();
+      f.clean();
+    }
+  }, 20_000);
+
+  it(`launches at most ${MAX_CONCURRENT_ACP_RUNS} workspaces at once and starts the next when one ends`, async () => {
+    const f = fixture();
+    f.options.resolveContext.mockResolvedValue(f.context);
+    const release = blockingStart(f);
+    const device = await LocalAcpRunDevice.open(f.options);
+    try {
+      const runs = Array.from({ length: MAX_CONCURRENT_ACP_RUNS + 1 }, (_, index) => inOwnWorkspace(`run${index}`));
+      for (const run of runs) device.accept(run, scope);
+      await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(MAX_CONCURRENT_ACP_RUNS), { timeout: 6_000 });
+      await delay(300);
+      expect(f.start).toHaveBeenCalledTimes(MAX_CONCURRENT_ACP_RUNS);
+      release.get(runs[1].runId)!();
+      await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(MAX_CONCURRENT_ACP_RUNS + 1), { timeout: 6_000 });
+      expect(f.start.mock.calls.at(-1)![0].runId).toBe(runs.at(-1)!.runId);
+    } finally {
+      await device.close();
+      f.clean();
+    }
+  }, 15_000);
+
+  it('stops only the Run whose workspace was revoked, and a restart fails every lost turn', async () => {
+    const f = fixture();
+    f.options.resolveContext.mockResolvedValue(f.context);
+    blockingStart(f);
+    const verifyExecution = vi.fn(async (_workspace: string, _executor: string) => true);
+    const first = await LocalAcpRunDevice.open({ ...f.options, verifyExecution });
+    const revoked = inOwnWorkspace('revoked');
+    const kept = inOwnWorkspace('kept');
+    first.accept(revoked, scope);
+    first.accept(kept, scope);
+    await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2), { timeout: 6_000 });
+    verifyExecution.mockImplementation(async workspace => workspace !== revoked.projection.workspace);
+    await settled(f, revoked.runId, 'cancelled');
+    const keptSignal = f.start.mock.calls.find(([input]) => input.runId === kept.runId)![0].signal;
+    expect(keptSignal?.aborted).toBe(false);
+
+    // Closing releases the storage lock, as a crash would; the next owner never resumes a lost turn.
+    const db = createSqliteRuntime().openDatabase(join(f.options.storageDir, 'device.sqlite'));
+    const dispatch = new LocalRunDispatchStore(db, scope);
+    const lost = inOwnWorkspace('lost');
+    dispatch.accept(lost, scope);
+    dispatch.beginAcp(dispatch.receipt(lost.requestId)!, () => {});
+    db.close();
+    await first.close();
+    expect(keptSignal?.aborted).toBe(true);
+    f.published.length = 0;
+    const second = await LocalAcpRunDevice.open({ ...f.options, verifyExecution });
+    try {
+      await vi.waitFor(() => expect(f.published).toEqual(expect.arrayContaining([
+        expect.objectContaining({ runId: kept.runId, status: 'failed' }),
+        expect.objectContaining({ runId: lost.runId, status: 'failed' }),
+      ])), { timeout: 6_000 });
+      expect(f.start).toHaveBeenCalledTimes(2);
+    } finally {
+      await second.close();
+      f.clean();
+    }
+  }, 20_000);
+});
+
+it('keeps the full detail of an open native approval only on the device and removes it once decided', async () => {
+  const f = fixture();
+  f.options.resolveContext.mockResolvedValue(f.context);
+  const workspace = mkdtempSync(join(f.options.storageDir, '..', 'workspace-'));
+  const realWorkspace = realpathSync(workspace);
+  const published: LocalPendingApproval[] = [];
+  const decided: ApprovedApprovalRecord[] = [];
+  const source = {
+    publishPending: vi.fn(async (approval: LocalPendingApproval) => { published.push(approval); }),
+    feed: { listDecided: vi.fn(async () => decided) },
+    receipts: { writeDeliveryReceipt: vi.fn(async () => undefined) },
+  };
+  f.start.mockImplementation(async function* (input: RunExecutionInput) {
+    const bridge = input.localExecution?.permissionBridge;
+    if (!bridge) throw new Error('Missing approval bridge');
+    // The real ACP runtime against the fixture agent: a tool_call, then an id-only permission request.
+    const runtime = new AcpAgentRuntime({ permissionBridge: withWorkspaceRoots(bridge, { workspace: realWorkspace }) });
+    yield* runtime.run({
+      threadId: 'thread-approval-detail', prompt: 'hello', signal: input.signal,
+      config: {
+        workspace: `file://localhost${realWorkspace}`, idleMs: 10_000,
+        runner: { type: 'codex', protocol: 'acp', argv: [ 'node', resolve('tests/fixtures/acp-permission-agent.js'), 'announced-tool-call' ] },
+        aiConnection: { baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'fixture-key', model: 'fixture' },
+      },
+    } as never);
+    input.localExecution?.confirmTurnCompleted?.();
+  });
+  const device = await LocalAcpRunDevice.open({ ...f.options, resolveApprovals: async () => source });
+  try {
+    expect(statSync(join(f.options.storageDir, 'device.sqlite')).mode & 0o777).toBe(0o600);
+    const receipt = device.accept(request, scope);
+    await vi.waitFor(() => expect(published).toHaveLength(1), { timeout: 10_000 });
+    const [ approval ] = published;
+    expect(device.readApprovalDetail(request.runId, approval.approvalId, scope)).toEqual({
+      operation: { kind: 'other', title: 'bash' },
+      command: { line: 'git status' },
+      files: [],
+      changes: [],
+      reason: 'I will check the repository status.',
+      scope: { workspace: 'inside', limits: [] },
+      outerSandbox: false,
+    });
+    expect(() => device.readApprovalDetail(request.runId, approval.approvalId, { ...scope, podIri: 'https://pod.example.test/other/' }))
+      .toThrow('outside this execution device scope');
+    expect(device.readApprovalDetail('task/example/2026/11/25/runs.ttl#run_other', approval.approvalId, scope)).toBeUndefined();
+    expect(JSON.stringify(approval)).not.toMatch(/git status|repository status/u);
+    expect(approval.description).toContain('详情请在执行设备上查看');
+
+    decided.push({ approvalId: approval.approvalId, attemptId: receipt.attemptId, decision: { outcome: 'approved', decidedAt: Date.now() } });
+    await vi.waitFor(() => expect(f.published.map(projection => projection.status)).toContain('completed'), { timeout: 10_000 });
+    expect(device.readApprovalDetail(request.runId, approval.approvalId, scope)).toBeUndefined();
+  } finally {
+    await device.close();
+    f.clean();
+    rmSync(workspace, { recursive: true, force: true });
+  }
+}, 30_000);

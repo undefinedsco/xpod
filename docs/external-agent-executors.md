@@ -83,9 +83,44 @@ DeepSeek Harness 经审批的 ACP 执行器作为后续执行器接入同一条 
   3. **ACP 协商的文件能力**：根目录限制在工作区。
 - 所在平台无法提供第 1 层时，该执行器不能标为 verified，只能在用户明确知情同意后以“无隔离”状态运行，界面持续显示该状态；不得以第 2、3 层代替第 1 层宣称已隔离。
 - 权限取官方客户端原生策略与 Xpod 策略的交集；默认不 bypass、不 auto-approve、不因“无人值守”自动放行。权限请求进入现有审批并表现为 `waiting_input`，批准前不执行工具，拒绝或超时不重放工具。
+- **机主声明的常规范围（不默认放行）**。机主可以在设备审批文件（`native-acp-review.json`，与 agy/claude/dsh 执行器审批同一来源）的某个已批准工作区条目上加可选的 `routine` 声明。只有同时满足以下两点，范围内的请求才由 [`RoutineWorkspaceApprovals`](../src/api/runs/RoutineWorkspaceApprovals.ts) 直接回复 `allow_once`，其余请求原样进入审批：
+  1. 该工作区声明了 `routine`；没有声明时行为与以前完全一致，全部走审批。
+  2. 执行器进程由 `AgentProcessSupervisor` 在 OS 沙箱中启动，且启动前的运行时探测已证实边界（`isolation: os-sandbox`、`verifiedBy: runtime-probe`，探测执行、工作区可写、沙箱外金丝雀文件不可读不可写）。`AcpAgentRuntime` 据此给权限请求打上 `outerSandbox` 标记；不经监督器启动或证据不全时不打标记，也不放行。
+
+  声明格式（封闭结构，未知字段、类型错误、程序不认识的命令都会使整份审批文件解析失败）：
+
+  ```json
+  {
+    "uri": "<已批准的工作区 URI>",
+    "directory": "<已批准的本机目录>",
+    "executor": "dsh",
+    "routine": {
+      "workspaceWrite": true,
+      "workspaceRead": true,
+      "readCommands": ["ls", "cat", "head", "tail", "wc", "grep", "rg", "sed", "find", "cd", "pwd", "echo", "git"],
+      "testCommands": ["vitest run", "tsc --noEmit"],
+      "superagentControl": true
+    }
+  }
+  ```
+
+  - `workspaceWrite`：写入或新建工作区内的文件。目标解析后必须仍在工作区内，不能经符号链接或硬链接指向外部，不能进入 `.git`、`node_modules`。
+  - `workspaceRead`：读取工作区，以及执行器自己的临时目录（原生会话目录下的 `tmp/`，用于读回被截断的工具输出）。
+  - `readCommands`：从程序内置的只读命令集合（`ROUTINE_WORKSPACE_OPERATIONS.readCommands` 与 `versionCommands`）中选用；机主只能收窄，不能加入集合外的命令。一行命令里的每条命令都必须被选中。
+  - `testCommands`：从程序内置的测试命令中选用，目前是 `vitest run` 和 `tsc --noEmit`，且只认工作区自身 `node_modules/.bin` 下的程序。
+  - `superagentControl`：`xpod superagent …`、`xpod task dispatch`、`xpod report submit`，带 `--url`、`--pod-url`、`--workspace` 时不算。
+  - 修改后的声明在服务下次加载审批文件后生效；运行中途改动不会扩大放行范围，期间按“未声明”处理。
+
+  程序侧的硬性边界不受声明影响，始终进入审批：联网、安装依赖、`git` 写操作（commit/push/fetch/checkout 等）、工作区外读写、经链接逃逸、未知工具或命令，以及命令行里的变量展开、命令替换、文件重定向、通配符、环境变量前缀。命令行只接受引号、管道、`&&`/`||`/`;` 以及 `2>&1`、`>/dev/null`。`cd` 只接受一个不以 `-` 开头、确实存在的工作区目录，同一行只能用 `&&`/`|` 连接，且 `cd` 本身不在管道中，保证算出的工作目录与 shell 实际所在目录一致。递归读取时跟随链接的选项（grep `-R`、rg `-L`/`--follow`、find `-L`/`-H`/`-follow`、ls `-L`、递归 diff）按命令声明拒绝。
+  - ACP 权限请求可能只带 `toolCallId`（如 dsh）。`AcpAgentRuntime` 按协议把同一回合先前 `tool_call`/`tool_call_update` 公布的状态合并进请求，再交给审批桥判断。
+  - 自动放行逐条写入服务日志（logger `RoutineWorkspaceApprovals`，记录规则名与 `toolCallId`），工具调用本身仍保存在执行器会话历史中。工作区代码（如测试）可以在 OS 沙箱内任意执行，所以“测试命令”这一类的安全边界就是第 1 层沙箱。
+  - 仍需人工审批的请求，Pod 审批记录只使用固定文案：外层沙箱已证实时注明“Xpod's outer OS sandbox remains in effect (外层沙箱仍然有效)”；执行器申请扩大自身沙箱（如 dsh 的 `sandbox_permissions`）时说明“执行器自带沙箱在此不可用”，不展示 `danger-full-access` 之类的模式名。工具参数、输出和本机路径不写入 Pod。
+  - 审批文件与数据目录的存放位置（例如不要放在仓库内）不属于本节范围。
 - 审批绑定具体回合、请求和动作。客户端仍在线时，将审批结果回复给原请求；进程已退出且客户端无法恢复待审批请求时，旧审批到期，后续由客户端发出新请求。ACP 回合以 `session/prompt` 的最终结果或明确的失败、取消结束；空闲超时按中断处理。
 - 固定可执行文件身份与版本：按绝对路径/受控查找结果和版本记录，argv 以数组传递，不经过 shell 插值；命令、参数和环境来自程序侧声明，不来自 Pod 任意脚本。
 - stdout 只承载协议/结构化输出；stderr 有界采集并脱敏后用于诊断，不无限缓冲、直接回显或写入用户可见错误。处理输出背压，慢消费者不能导致无界内存增长。
+- 能力探测失败时，Xpod 把脱敏、截断（约 600 字符）的 stderr 摘要写入服务日志（用户目录折叠为 `~`，令牌样式串移除），状态接口仍只给 `probe-inconclusive` 等原因码；摘要不写入 Pod。
+- **数据目录不要放在代码仓库里**：数据目录放在带 `node_modules` 的仓库（包括本仓库约定的 `.test-data/`、`local/`）内时，执行器的模块解析会命中仓库的 `node_modules`，DSH 探测可能报 `Cannot find package '@deepseek-ai/dsh-acp'`；移到仓库外即恢复。请把数据目录设在仓库之外。
 - 未知或未协商的能力返回可辨识的“不支持”状态，不猜测执行。
 - 取消和超时收敛整个子进程组，关闭标准流并等待回收；重启、异常退出和取消后不留下僵尸进程或孤儿工具进程。
 - 执行器身份或用户作用域变化后，拒收旧执行尝试迟到的结果。

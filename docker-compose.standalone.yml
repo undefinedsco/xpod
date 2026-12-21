@@ -18,7 +18,6 @@ services:
       XPOD_EDITION: local
       XPOD_ENCRYPTION_KEY: dev-encryption-key-change-in-production
       API_PORT: "5740"
-      API_HOST: "0.0.0.0"
       CSS_PORT: "5739"
       CSS_BASE_URL: http://localhost:${STANDALONE_PORT:-5739}
       # Standalone is its own IdP; an unconfigured local deployment uses Cloud.

@@ -13,6 +13,7 @@ import { executeTaskCancelCommand } from '../../../src/cli/commands/task';
 import { AiConnectionsInvocationKeyIssuer } from '../../../src/api/ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
 import { AesInvocationTokenCodec } from '../../../src/api/ai-gateway/auth/InvocationTokenCodec';
 import type { StoreContext } from '../../../src/api/chatkit/store';
+import { dropAbandonedSuperAgentControl } from '../../../src/api/runs/SuperAgentControlAccess';
 import {
   buildSuperAgentControlEnv, createAcpSuperAgentControlResolver, type OpenSuperAgentControl,
 } from '../../../src/api/runs/SuperAgentControlContext';
@@ -207,17 +208,31 @@ describe('SuperAgent control access', () => {
     expect(await readdir(storageDir)).toEqual([]);
   });
 
-  it.skipIf(process.platform === 'win32')('drops files a crash left behind and never follows a link', async () => {
+  it.skipIf(process.platform === 'win32')('never follows a link, and only the storage owner drops what a crash left', async () => {
     const outside = path.join(storageDir, 'outside');
     await mkdir(outside);
     await writeFile(path.join(outside, 'kept'), 'kept');
     await symlink(outside, path.join(storageDir, 'run-control'));
-    const first = (await open())!;
+    await expect(open()).rejects.toThrow('replaced');
     expect(await readdir(outside)).toEqual([ 'kept' ]);
-    // A crash skips close(); the next Run gets another path, so an orphaned sandbox cannot read it.
+
+    await dropAbandonedSuperAgentControl(storageDir);
+    expect(await readdir(outside)).toEqual([ 'kept' ]);
+    // A crash skips close(); the owner's takeover removes the file an orphaned sandbox could still read.
+    const crashed = (await open())!;
+    await dropAbandonedSuperAgentControl(storageDir);
+    await expect(stat(crashed.binding.credentialFile)).rejects.toThrow();
+  });
+
+  it('keeps the credentials of SuperAgent Runs that are active at the same time apart', async () => {
+    const first = (await open())!;
     const second = (await open())!;
     expect(second.binding.credentialFile).not.toBe(first.binding.credentialFile);
-    await expect(stat(first.binding.credentialFile)).rejects.toThrow();
+    expect(await status(first)).toEqual({ ok: true });
+    await second.close();
+    // Ending one Run never takes the other's credential away.
+    expect((await stat(first.binding.credentialFile)).isFile()).toBe(true);
+    expect(await status(first)).toEqual({ ok: true });
   });
 
   it('still prefers the environment credential other callers use', async () => {

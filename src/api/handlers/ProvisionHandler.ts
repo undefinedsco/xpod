@@ -21,6 +21,7 @@ import type { ApiServer } from '../ApiServer';
 import { registerServiceInfoRoute } from './ServiceInfoHandler';
 import { parseTunnelProvider } from '../../tunnel/TunnelProviderCatalog';
 import type { AccessRoute } from '../../edge/reachability/types';
+import { PUBLIC_ROUTE_MISSING_ISSUE, isPublicRouteMissing, type PublicRouteState } from '../../edge/reachability/PublicRouteState';
 import type { EdgeNodeRepository } from '../../identity/drizzle/EdgeNodeRepository';
 import type { ServiceTokenRepositoryPort } from '../../identity/drizzle/ServiceTokenRepository';
 import type { DdnsRepository } from '../../identity/drizzle/DdnsRepository';
@@ -628,14 +629,7 @@ export interface ProvisionStatusOptions {
 }
 
 /** What a client can learn about reaching this node's canonical URL from outside. */
-export interface PublicRouteStatus {
-  /** A tunnel provider is configured for this node. */
-  configured: boolean;
-  /** The provider confirmed a proxy-ready public route. */
-  available: boolean;
-  provider?: string;
-  endpoint?: string;
-}
+export type PublicRouteStatus = PublicRouteState;
 
 /**
  * Only the facts a client needs to rank and use an access point are reported:
@@ -695,6 +689,36 @@ export function registerProvisionStatusRoute(
     oidcIssuer: options.cloudBaseUrl ?? options.cloudUrl,
   }));
 
+  async function readPublicRouteBody(): Promise<PublicRouteState> {
+    let publicRoute: PublicRouteStatus | undefined;
+    try {
+      publicRoute = await options.readPublicRoute?.();
+    } catch (error) {
+      logger.warn(`Failed to read public route state: ${error}`);
+    }
+    return {
+      configured: Boolean(publicRoute?.configured),
+      available: Boolean(publicRoute?.available),
+      ...(publicRoute?.provider ? { provider: publicRoute.provider } : {}),
+      ...(publicRoute?.endpoint ? { endpoint: publicRoute.endpoint } : {}),
+    };
+  }
+
+  // Read-only twin of the publicRoute part of /provision/status. The status
+  // route refreshes provisionCode and calls Cloud, so the heartbeat must not
+  // poll it; this one has no side effects.
+  server.get('/provision/public-route', async (_request, response) => {
+    if (!options.readPublicRoute) {
+      sendJson(response, 404, { error: 'public_route_unavailable' });
+      return;
+    }
+    const publicRoute = await readPublicRouteBody();
+    sendJson(response, 200, {
+      publicRoute,
+      ...(isPublicRouteMissing(publicRoute) ? { issue: PUBLIC_ROUTE_MISSING_ISSUE } : {}),
+    });
+  });
+
   server.get('/provision/status', async (_request, response) => {
     const registered = Boolean(options.nodeId && options.nodeToken && options.cloudUrl);
 
@@ -724,18 +748,12 @@ export function registerProvisionStatusRoute(
     // available, because guessing here would send a same-machine client to a
     // public route that does not answer.
     if (options.readPublicRoute) {
-      let publicRoute: PublicRouteStatus | undefined;
-      try {
-        publicRoute = await options.readPublicRoute();
-      } catch (error) {
-        logger.warn(`Failed to read public route state: ${error}`);
+      const publicRoute = await readPublicRouteBody();
+      body.publicRoute = publicRoute;
+      if (isPublicRouteMissing(publicRoute)) {
+        logger.warn(`${PUBLIC_ROUTE_MISSING_ISSUE.message}`);
+        body.issue = PUBLIC_ROUTE_MISSING_ISSUE;
       }
-      body.publicRoute = {
-        configured: Boolean(publicRoute?.configured),
-        available: Boolean(publicRoute?.available),
-        ...(publicRoute?.provider ? { provider: publicRoute.provider } : {}),
-        ...(publicRoute?.endpoint ? { endpoint: publicRoute.endpoint } : {}),
-      };
     }
 
     // Access points are reported as data: which one is best depends on where the

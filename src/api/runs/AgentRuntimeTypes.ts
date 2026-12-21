@@ -402,6 +402,11 @@ export function isAgentRuntimeFailureReason(value: unknown): value is AgentRunti
 
 export type AgentRuntimeEvent =
   | { type: 'text'; text: string }
+  /**
+   * One executor tool operation. `output` is true when it changed the Run's
+   * workspace. Only this fact crosses the boundary: no tool name, path or text.
+   */
+  | { type: 'activity'; output: boolean }
   | { type: 'error'; message: string; failureReason?: AgentRuntimeFailureReason }
   | {
     type: 'waiting_runner';

@@ -134,7 +134,21 @@ describe('CSS child process env and args', () => {
     expect(apiEnv.CSS_PORT).toBe('3001');
     expect(apiEnv.API_PORT).toBe('3002');
     expect(apiEnv.XPOD_MAIN_PORT).toBe('3000');
-    expect(apiEnv.CSS_TOKEN_ENDPOINT).toBe('http://localhost:3001/.oidc/token');
+    expect(apiEnv.CSS_TOKEN_ENDPOINT).toBe('http://127.0.0.1:3001/.oidc/token');
+    expect(apiEnv).not.toHaveProperty('API_HOST');
+    expect(apiEnv).not.toHaveProperty('XPOD_INTERNAL_GATEWAY_HOST');
+  });
+
+  it('hands the Gateway bind address to the API as an internal derived value', () => {
+    const apiEnv = buildApiChildEnv({
+      apiPort: 3002,
+      mainPort: 3000,
+      cssPort: 3001,
+      baseUrl: 'http://localhost:3000',
+      gatewayHost: '192.0.2.10',
+    });
+
+    expect(apiEnv.XPOD_INTERNAL_GATEWAY_HOST).toBe('192.0.2.10');
   });
 
   it('injects external oidcIssuer through CSS package settings', () => {

@@ -180,18 +180,39 @@ describe('completion of a placed one-shot device Run', () => {
   });
 
   it.each([
-    ['another device', { taskDevice: 'other' }],
-    ['a Worker without a parent', { parent: '' }],
-    ['an unknown role', { role: 'owner' }],
-    ['a Worker whose agentRole is an IRI', { roleIri: `${NS}worker` }],
-    ['a Worker with two different parentTaskId IRIs', { parent: '', parentIris: ['index.ttl#task_parent', 'index.ttl#task_other'] }],
-    ['a Task that already ended differently', { taskStatus: 'cancelled' }],
-  ] as const)('neither completes nor reports a Run of %s', async (_label, fixture) => {
-    const { server, writer, project, onRunFinished } = await accepted(fixture);
+    ['another device', { taskDevice: 'other' }, 'binding-mismatch'],
+    ['a Worker without a parent', { parent: '' }, 'worker-without-parent'],
+    ['an unknown role', { role: 'owner' }, 'unknown-agent-role'],
+    ['a Worker whose agentRole is an IRI', { roleIri: `${NS}worker` }, 'ambiguous-task'],
+    ['a Worker with two different parentTaskId IRIs', { parent: '', parentIris: ['index.ttl#task_parent', 'index.ttl#task_other'] }, 'ambiguous-task'],
+    ['a Task that already ended differently', { taskStatus: 'cancelled' }, 'status-conflict'],
+  ] as const)('neither completes nor reports a Run of %s, and logs why', async (_label, fixture, reason) => {
+    const { server, writer, project, runId, onRunFinished } = await accepted(fixture);
+    const logger = (writer.store as unknown as { logger: { warn: (m: string) => void; debug: (m: string) => void } }).logger;
+    const warn = vi.spyOn(logger, 'warn');
+    const debug = vi.spyOn(logger, 'debug');
     await project(writer, 'completed', 1);
     expect(server.values(taskIri, predicate('status'))).toEqual(['taskStatus' in fixture ? fixture.taskStatus : 'active']);
     expect(server.subjectsOfType(evidenceResource.config.type as string)).toEqual([]);
     expect(onRunFinished).not.toHaveBeenCalled();
+
+    const skips = [...warn.mock.calls, ...debug.mock.calls].map(([line]) => line)
+      .filter(line => line.startsWith('Placed Task finalization skipped:'));
+    expect(skips).toHaveLength(1);
+    expect(skips[0]).toContain(`taskId=${taskId} runId=${runId} deviceId=${deviceId}`);
+    expect(skips[0]).toContain(`reason=${reason} `);
+    // Identifiers only: the Task prompt never reaches the log.
+    expect(skips[0]).not.toContain('Do the work');
+  });
+
+  it('logs nothing when a placed Task is finalized', async () => {
+    const { writer, project } = await accepted();
+    const logger = (writer.store as unknown as { logger: { warn: (m: string) => void; debug: (m: string) => void } }).logger;
+    const warn = vi.spyOn(logger, 'warn');
+    const debug = vi.spyOn(logger, 'debug');
+    await project(writer, 'completed', 1);
+    expect([...warn.mock.calls, ...debug.mock.calls].map(([line]) => line)
+      .filter(line => line.startsWith('Placed Task finalization skipped:'))).toEqual([]);
   });
 
   it.each(['failed', 'completed'] as const)('finalizes a Worker whose parent is an IRI and emits one event for a %s Run', async status => {

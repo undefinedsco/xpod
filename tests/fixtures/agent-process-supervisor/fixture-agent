@@ -13,6 +13,7 @@
 # Usage:
 #   fixture-agent.sh --version
 #   fixture-agent.sh --report <sibling-file> [--noisy-stderr|--process-legs]
+#   fixture-agent.sh --run-git <git-executable>
 set -u
 
 VERSION='xpod-fixture-agent 0.0.1'
@@ -20,6 +21,12 @@ VERSION='xpod-fixture-agent 0.0.1'
 if [ "${1:-}" = '--version' ]; then
   printf '%s\n' "$VERSION"
   exit 0
+fi
+
+if [ "${1:-}" = '--run-git' ]; then
+  # The macOS git shim resolves the real tool through xcrun; record what it printed.
+  "$2" --version >git-stdout.txt 2>git-stderr.txt
+  exit $?
 fi
 
 if [ "${1:-}" = '--check-routes' ]; then

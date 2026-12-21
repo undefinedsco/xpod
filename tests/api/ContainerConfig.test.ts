@@ -170,3 +170,15 @@ describe('loadConfigFromEnv cssTokenEndpoint', () => {
     expect(config.apiBaseUrl).toBeUndefined();
   });
 });
+
+describe('loadConfigFromEnv internal bind address', () => {
+  it('always binds the API to loopback and ignores the legacy API_HOST', () => {
+    const saved = process.env.API_HOST;
+    process.env.API_HOST = '0.0.0.0';
+    try {
+      expect(loadConfigFromEnv().host).toBe('127.0.0.1');
+    } finally {
+      if (saved === undefined) delete process.env.API_HOST; else process.env.API_HOST = saved;
+    }
+  });
+});
