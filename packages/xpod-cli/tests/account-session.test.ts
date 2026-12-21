@@ -53,7 +53,7 @@ describe('error wording', () => {
 
   it('never includes tokens or cookies in messages', () => {
     const error = signInFailureError({ ...failure('forbidden', 403, 'nope') }, BASE);
-    expect(error.message).not.toMatch(/token|cookie|authorization/iu);
+    expect(/token|cookie|authorization/iu.test(error.message)).toBe(false);
   });
 });
 
@@ -116,7 +116,8 @@ describe('resolveAccountSession', () => {
     const error = await resolveAccountSession({
       baseUrl: BASE, interactive: false, store: memoryAccountSessionStore(), email: 'a@example.com', password: 'pw',
       loginImpl: async () => failure('network', undefined, 'ECONNREFUSED'),
-    }).catch((e) => e as CliCommandError);
-    expect(error.code).toBe('server_unreachable');
+    }).then(() => undefined, (e: unknown) => e as CliCommandError);
+    expect(error instanceof CliCommandError).toBe(true);
+    expect(error?.code).toBe('server_unreachable');
   });
 });
