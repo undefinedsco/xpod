@@ -25,7 +25,7 @@ import type {
 } from './PodOwnershipResolver';
 import { ProvisionCodeCodec } from '../../provision/ProvisionCodeCodec';
 import type { Provider } from 'oidc-provider';
-import { RememberedClientGrantStore, XPOD_DESKTOP_CLIENT_ID } from './RememberedClientGrantStore';
+import { isRememberedClientId, RememberedClientGrantStore } from './RememberedClientGrantStore';
 
 const inSchema = object({
   webId: string().required().test('exact-webid', 'WebID must not contain surrounding whitespace or control characters',
@@ -93,7 +93,8 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
     interaction: JsonInteractionHandlerInput['oidcInteraction'],
     entries: WebIdEntry[],
   ): Promise<string | undefined> {
-    if (interaction?.params.client_id !== XPOD_DESKTOP_CLIENT_ID || interaction.prompt?.name !== 'login' ||
+    const clientId = interaction?.params.client_id;
+    if (!isRememberedClientId(clientId) || interaction?.prompt?.name !== 'login' ||
       interaction.params.max_age !== undefined) {
       return undefined;
     }
@@ -113,7 +114,7 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
     }
     // This only offers a login choice. OIDC still evaluates consent prompts and
     // missing scopes after the client submits that choice and resumes the flow.
-    const grant = await this.rememberedClientGrantStore?.find(provider, webIds[0], XPOD_DESKTOP_CLIENT_ID);
+    const grant = await this.rememberedClientGrantStore?.find(provider, webIds[0], clientId);
     return grant ? webIds[0] : undefined;
   }
 
@@ -146,7 +147,7 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
   ): Promise<void> {
     const clientId = interaction.params.client_id;
     const accountId = interaction.session?.accountId;
-    const remembered = accountId && clientId === XPOD_DESKTOP_CLIENT_ID && interaction.grantId
+    const remembered = accountId && isRememberedClientId(clientId) && interaction.grantId
       ? await this.rememberedClientGrantStore?.find(provider, accountId, clientId)
       : undefined;
     if (!remembered || remembered.jti !== interaction.grantId) {
@@ -159,7 +160,7 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
     const session = await provider.Session.find(interaction.session!.cookie);
     if (session) {
       delete session.accountId;
-      delete session.authorizationFor(XPOD_DESKTOP_CLIENT_ID).grantId;
+      delete session.authorizationFor(clientId as string).grantId;
       await session.persist();
     }
     delete interaction.grantId;
