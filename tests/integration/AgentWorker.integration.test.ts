@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -142,6 +142,33 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
     quiet.mockRestore();
     await pollUntil(async () => expect((await load(unapproved)).status, reports.join('\n')).toBe('completed'));
     expect((await load(wrongModel)).status).toBe('blocked');
+
+    // The same directory can be approved for Codex next to Claude.
+    const codexEntry = path.join(root, 'app/node_modules/@agentclientprotocol/codex-acp/dist/index.js');
+    const codexCli = path.join(bin, 'codex');
+    await mkdir(path.dirname(codexEntry), { recursive: true });
+    await writeFile(path.resolve(codexEntry, '../../package.json'), '{}');
+    await writeFile(codexEntry, `
+if (process.argv.includes('--version')) { process.stdout.write('codex-acp 1.2.3\\n'); process.exit(0); }
+process.argv.push('--loadable-session', '--replay-history');
+require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
+`);
+    const allowCodex = async (...options: string[]) => {
+      const print = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+      await runAgentWorkerCommand([ 'allow', project, '--executor', 'codex', '--adapter', codexEntry, '--cli', codexCli,
+        '--node', realpathSync.native(process.execPath), ...options ], workerRoot).finally(() => print.mockRestore());
+    };
+    await writeFile(codexCli, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await expect(allowCodex()).rejects.toThrow('is a script');
+    await writeFile(codexCli, 'codex');
+    await allowCodex('--account', '公司');
+    const both = (await readNativeAcpReviewDocument(workerRoot))!;
+    expect(both.executors.map(({ id }) => id).sort()).toEqual([ 'claude', 'codex' ]);
+    expect(both.scopes[0].workspaces.filter(entry => entry.uri === workspace).map(({ executor, account }) => [ executor, account ]))
+      .toEqual([ [ 'claude', undefined ], [ 'codex', '公司' ] ]);
+    const forCodex = await dispatch({ title: 'For Codex', runner: 'acp:codex' });
+    await pollUntil(async () => expect((await load(forCodex)).status, reports.join('\n')).toBe('completed'));
+    expect(launch.mock.calls.some(([ policy ]) => policy.env.CODEX_PATH === codexCli)).toBe(true);
 
     // Withdrawing the offer stops the work that is still waiting for the owner.
     const cancelled = await dispatch({ title: 'Cancelled', instruction: 'fixture-request-permission: write' });

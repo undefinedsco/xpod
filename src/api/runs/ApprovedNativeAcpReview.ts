@@ -4,12 +4,13 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { createTrustedAgyExecutable } from './AgyAcpCapability';
+import type { ReviewedCodexAcpBundle } from './CodexAcpCapability';
 import type { AcpRunnerType } from './AgentRuntimeTypes';
 import type { AgentExecutablePin } from './AgentProcessSupervisor';
 import { MODULE_VERSION_PATTERN, type LibraryLease } from '../../runtime/capability-library';
 import { InstalledClaudeAcpAdapter } from './InstalledClaudeAcpAdapter';
 import {
-  loginReviewedAcpExecutor, reviewedAgyAcpExecutor, reviewedClaudeAcpExecutor, reviewedDshAcpExecutor,
+  loginReviewedAcpExecutor, reviewedAgyAcpExecutor, reviewedClaudeAcpExecutor, reviewedCodexAcpExecutor, reviewedDshAcpExecutor,
   type ReviewedAcpExecutor, type ReviewedAcpInstallationOptions,
 } from './createReviewedAcpInstallation';
 import { createLocalDevicePodContext, type LocalDevicePodAccess } from './LocalPiDeviceAccess';
@@ -26,7 +27,7 @@ const REVIEW_SIZE_LIMIT = 64 * 1024;
  * ACP review. Parsing scopes and executor entries and the login CLI all read
  * this table instead of spelling out executor names separately.
  */
-export const APPROVABLE_NATIVE_ACP_EXECUTORS = [ 'agy', 'claude', 'dsh' ] as const;
+export const APPROVABLE_NATIVE_ACP_EXECUTORS = [ 'agy', 'claude', 'codex', 'dsh' ] as const;
 export type ApprovableNativeAcpExecutor = typeof APPROVABLE_NATIVE_ACP_EXECUTORS[number];
 
 export function isApprovableNativeAcpExecutor(value: unknown): value is ApprovableNativeAcpExecutor {
@@ -67,6 +68,7 @@ type ExecutorApproval =
     /** The owner's check that must pass before every start of this Claude. */
     startCheck?: AgentExecutablePin;
   }
+  | { id: 'codex' } & ReviewedCodexAcpBundle
   | { id: 'dsh'; version: string; node: AgentExecutablePin; entry: AgentExecutablePin };
 
 interface DeviceReview {
@@ -173,6 +175,7 @@ function reviewedExecutor(executor: ExecutorApproval, review: DeviceReview) {
   if (executor.id === 'dsh') {
     return reviewedDshAcpExecutor({ node: executor.node, entry: executor.entry, version: executor.version });
   }
+  if (executor.id === 'codex') return reviewedCodexAcpExecutor(executor);
   const { adapter, cli, version, cliSource, model, startCheck } = executor;
   if ('executable' in adapter) return reviewedClaudeAcpExecutor({ adapter, cli, version, cliSource, model, startCheck });
   const reference = { packageVersion: adapter.packageVersion, adapterSha256: adapter.sha256, adapterVersion: version };
@@ -344,30 +347,35 @@ function parseExecutors(value: unknown): DeviceReview['executors'] {
     if (executors.has(id)) throw new Error('Duplicate native ACP executor review');
     const reviewed: ExecutorApproval = id === 'agy'
       ? { id, ...pin(row), version }
-      : id === 'dsh' ? parseDshReview(row, version) : parseClaudeReview(row, version);
+      : id === 'dsh' ? parseDshReview(row, version)
+        : id === 'codex' ? parseCodexReview(row, version) : parseClaudeReview(row, version);
     executors.set(id, reviewed);
   }
   return executors;
 }
 
 function parseDshReview(row: Record<string, unknown>, version: string): ExecutorApproval {
-  // The dsh row and its pins are closed shapes: a new field must be reviewed
-  // explicitly rather than silently ignored.
-  for (const key of Object.keys(row)) {
-    if (key !== 'id' && key !== 'version' && key !== 'node' && key !== 'entry') {
-      throw new Error('Invalid native ACP dsh executor review');
-    }
-  }
-  return { id: 'dsh', node: dshPin(row.node), entry: dshPin(row.entry), version };
+  closedShape(row, [ 'id', 'version', 'node', 'entry' ]);
+  return { id: 'dsh', node: closedPin(row.node), entry: closedPin(row.entry), version };
 }
 
-function dshPin(value: unknown): AgentExecutablePin {
+function parseCodexReview(row: Record<string, unknown>, version: string): ExecutorApproval {
+  closedShape(row, [ 'id', 'version', 'node', 'entry', 'cli', 'model', 'startCheck' ]);
+  return {
+    id: 'codex', node: closedPin(row.node), entry: closedPin(row.entry), cli: closedPin(row.cli), version,
+    ...(row.model !== undefined && { model: text(row.model) }),
+    ...(row.startCheck !== undefined && { startCheck: closedPin(row.startCheck) }),
+  };
+}
+
+/** A new field must be reviewed explicitly rather than silently ignored. */
+function closedShape(row: Record<string, unknown>, fields: readonly string[]): void {
+  if (Object.keys(row).some(key => !fields.includes(key))) throw new Error('Invalid native ACP executor review: unknown field');
+}
+
+function closedPin(value: unknown): AgentExecutablePin {
   const row = asRecord(value);
-  for (const key of Object.keys(row)) {
-    if (key !== 'executable' && key !== 'sha256') {
-      throw new Error('Invalid native ACP dsh executable pin');
-    }
-  }
+  closedShape(row, [ 'executable', 'sha256' ]);
   return pin(row);
 }
 

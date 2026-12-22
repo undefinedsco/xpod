@@ -324,6 +324,28 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     }
   }));
 
+  it('loads a pinned Codex review and refuses anything it does not know', () => withReview(async f => {
+    const base = path.dirname(f.directory);
+    const files = {
+      node: path.join(base, 'node'), cli: path.join(base, 'codex'),
+      entry: path.join(base, 'app', 'node_modules', '@agentclientprotocol', 'codex-acp', 'dist', 'index.js'),
+    };
+    await mkdir(path.dirname(files.entry), { recursive: true });
+    for (const file of Object.values(files)) await writeFile(file, '', { mode: 0o700 });
+    const pin = (executable: string) => ({ executable, sha256: 'd'.repeat(64) });
+    const codex = { id: 'codex', version: '1.0.0', node: pin(files.node), entry: pin(files.entry), cli: pin(files.cli), model: 'fixture-model' };
+    const load = async (executor: unknown) => {
+      await f.write({ ...f.document, executors: [ ...f.document.executors, executor ] });
+      return (await f.load())!;
+    };
+    const executor = (await load(codex)).executors.find(item => item.id === 'codex')!;
+    if ('acquire' in executor) throw new Error('The local Codex review must keep its direct file binding');
+    expect(executor.resolveDescriptor()).toMatchObject({ id: 'codex-acp', companions: [ pin(await realpath(files.entry)), pin(await realpath(files.cli)) ] });
+    await expect(load({ ...codex, extra: true })).rejects.toThrow('unknown field');
+    await expect(load({ ...codex, cli: { ...codex.cli, extra: true } })).rejects.toThrow('unknown field');
+    await expect(load({ ...codex, cli: undefined })).rejects.toThrow('Invalid native ACP');
+  }));
+
   it('revokes one executor without disabling the other or its Pod projection context', () => withReview(async f => {
     const adapter = path.join(path.dirname(f.directory), 'claude-agent-acp');
     const cli = path.join(path.dirname(f.directory), 'claude');

@@ -4,7 +4,7 @@ import {
   isApprovableNativeAcpExecutor, loginApprovedNativeAcp, NATIVE_ACP_REVIEW_FILENAME,
 } from './ApprovedNativeAcpReview';
 
-const usage = 'xpod api agent-login --review <native-acp-review.json> --device <id> --web-id <WebID> --pod <Pod URL> --workspace <workspace URL> --executor <agy|claude|dsh> [--install-adapter]';
+const usage = 'xpod api agent-login --review <native-acp-review.json> --device <id> --web-id <WebID> --pod <Pod URL> --workspace <workspace URL> --executor <agy|claude|codex|dsh> [--install-adapter]';
 
 export async function runNativeAcpLoginCommand(args: string[]): Promise<void> {
   if (args.length === 1 && args[0] === '--help') {
@@ -50,7 +50,10 @@ export async function runNativeAcpLoginCommand(args: string[]): Promise<void> {
     process.stdout.write(executor === 'claude'
       ? 'Claude reported a claude.ai login for the account this workspace uses. '
         + 'Vendor usage, billing and eligibility remain unverified.\n'
-      : 'Native login command finished. Runtime authentication must be verified in its next session.\n');
+      : executor === 'codex'
+        ? 'Codex reported a ChatGPT login for the account this workspace uses. '
+          + 'Vendor usage, billing and eligibility remain unverified.\n'
+        : 'Native login command finished. Runtime authentication must be verified in its next session.\n');
   } finally {
     process.off('SIGINT', abort);
     process.off('SIGTERM', abort);

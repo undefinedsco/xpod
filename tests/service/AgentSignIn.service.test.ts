@@ -6,7 +6,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentProcessLaunch, AgentProcessPolicy } from '../../src/api/runs/AgentProcessSupervisor';
 import { createAgentSignIn } from '../../src/api/runs/AgentSignInBridge';
-import { createReviewedAcpInstallation, reviewedClaudeAcpExecutor } from '../../src/api/runs/createReviewedAcpInstallation';
+import { createReviewedAcpInstallation, reviewedClaudeAcpExecutor, reviewedCodexAcpExecutor } from '../../src/api/runs/createReviewedAcpInstallation';
 import { LocalAcpRunDevice } from '../../src/api/runs/LocalAcpRunDevice';
 import { openNativeLoginSession, type NativeLoginSession } from '../../src/api/runs/NativeLoginSession';
 import type { ApprovedApprovalRecord, LocalPendingApproval } from '../../src/api/runs/PiDurableToolRecovery';
@@ -19,6 +19,8 @@ import { launchFixture } from '../helpers/fixtureAcpLaunch';
 const LOGIN_URL = 'https://claude.com/cai/oauth/authorize?code=true&state=fixture';
 const SPEC = { urlPrefixes: [ 'https://claude.com/cai/oauth/authorize?' ], codeRejectedText: 'Invalid code' };
 const GOOD_CODE = 'fixture-good#code';
+const DEVICE_URL = 'https://auth.openai.com/codex/device';
+const USER_CODE = 'ABCD-12345';
 const testData = path.resolve('.test-data/agent-sign-in');
 const cleanups: (() => unknown)[] = [];
 
@@ -122,6 +124,39 @@ describe('official login over pipes', () => {
   });
 });
 
+describe('official login that shows a code', () => {
+  async function open(program: string, settleMs = 5_000) {
+    const child = spawn(process.execPath, [ '-e', program ], { stdio: 'pipe' });
+    const completed = once(child, 'close').then(([ code, exitSignal ]) => ({ code, signal: exitSignal }));
+    const launch = { child, completed, terminate: async () => { child.kill(); await completed; } } as unknown as AgentProcessLaunch;
+    cleanups.push(() => launch.terminate());
+    const { remoteLogin } = reviewedCodexAcpExecutor({} as Parameters<typeof reviewedCodexAcpExecutor>[0]);
+    return openNativeLoginSession({
+      launch, spec: remoteLogin!, confirm: async () => undefined, signal: new AbortController().signal,
+      urlTimeoutMs: 2_000, submitTimeoutMs: settleMs,
+    });
+  }
+  // The layout of the real client, including its colors and a code that arrives after the link.
+  const shown = `process.stdout.write('1. Open this link\\n   \\x1b[94m${DEVICE_URL}\\x1b[0m\\n\\n2. Enter this one-time code \\x1b[90m(expires in 15 minutes)\\x1b[0m\\n');
+    setTimeout(() => process.stdout.write('   \\x1b[94m${USER_CODE}\\x1b[0m\\n'), 50);`;
+
+  it('offers the plain link with its code and ends by itself', async () => {
+    const session = await open(`${shown} setTimeout(() => process.exit(0), 300);`);
+    expect(session).toMatchObject({ url: DEVICE_URL, userCode: USER_CODE });
+    expect(await session.settle()).toBe('accepted');
+  });
+
+  it('gives up when the client keeps waiting and never types into it', async () => {
+    const session = await open(`${shown} process.stdin.on('data', () => process.exit(0));`, 200);
+    expect(await session.submit(GOOD_CODE)).toBe('failed');
+    expect(await session.settle()).toBe('failed');
+  });
+
+  it('refuses a link that comes without a code', async () => {
+    await expect(open(`process.stdout.write('${DEVICE_URL}\\n'); process.stdin.resume();`)).rejects.toThrow('sign-in link');
+  });
+});
+
 function approvals() {
   const published: LocalPendingApproval[] = [];
   const decided: ApprovedApprovalRecord[] = [];
@@ -143,10 +178,10 @@ function approvals() {
 }
 
 describe('owner sign-in request', () => {
-  function login(url: string, submit: NativeLoginSession['submit']) {
+  function login(url: string, submit: NativeLoginSession['submit'], shown: { userCode?: string; settle?: NativeLoginSession['settle'] } = {}) {
     let finish!: (signedIn: boolean) => void;
     const finished = new Promise<boolean>(resolve => { finish = resolve; });
-    return { session: { url, finished, submit: vi.fn(submit), close: vi.fn(async () => finish(false)) }, finish: (value: boolean) => finish(value) };
+    return { session: { url, userCode: shown.userCode, finished, submit: vi.fn(submit), settle: vi.fn(shown.settle ?? (async () => 'failed' as const)), close: vi.fn(async () => finish(false)) }, finish: (value: boolean) => finish(value) };
   }
 
   function fixture(logins: ReturnType<typeof login>[], signInMs = 5_000) {
@@ -189,6 +224,21 @@ describe('owner sign-in request', () => {
     expect(f.request(1).url).toBe(second);
   });
 
+  it('shows the code to the owner and takes a plain approval as done', async () => {
+    const shown = (userCode: string, result: 'accepted' | 'failed') => login(DEVICE_URL, async () => 'failed', { userCode, settle: async () => result });
+    const clients = [ shown(USER_CODE, 'failed'), shown('WXYZ-67890', 'accepted') ];
+    const f = fixture([ ...clients ]);
+    const result = f.signIn();
+    await f.decide(0, 'attempt', {});
+    await f.decide(1, 'attempt', {});
+    expect(await result).toBe(true);
+    expect(f.request(0)).toMatchObject({ url: DEVICE_URL, userCode: USER_CODE });
+    expect(f.request(1)).toMatchObject({ userCode: 'WXYZ-67890', retry: true });
+    expect(f.request(1).message).toContain('新的验证码');
+    expect(clients.every(client => client.session.submit.mock.calls.length === 0)).toBe(true);
+    expect(f.writeDeliveryReceipt).toHaveBeenCalledTimes(2);
+  });
+
   it('continues by itself when the owner signs in on the device', async () => {
     const client = login(LOGIN_URL, async () => 'failed');
     const f = fixture([ client ]);
@@ -224,7 +274,50 @@ describe.skipIf(process.platform === 'win32')('a device turn that lost its sign-
   const workspace = `${scope.podIri}work/`;
   const otherWorkspace = `${scope.podIri}other-work/`;
 
-  async function device(accounts: Record<string, string> = {}) {
+  /** Codex refuses to open a session before the sign-in, and finishes its login once the owner entered the code. */
+  function codex(root: string, file: (name: string, body: string) => { executable: string; sha256: string }) {
+    const entry = 'node_modules/@agentclientprotocol/codex-acp/dist/index.js';
+    fs.mkdirSync(path.join(root, path.dirname(entry)), { recursive: true });
+    file(path.join(path.dirname(path.dirname(entry)), 'package.json'), '{}');
+    const node = fs.realpathSync.native(process.execPath);
+    return reviewedCodexAcpExecutor({
+      node: { executable: node, sha256: createHash('sha256').update(fs.readFileSync(node)).digest('hex') },
+      cli: file('codex', 'codex'), version: '1.2.3',
+      entry: file(entry, `
+const fs = require('node:fs');
+const path = require('node:path');
+const login = path.join(process.env.CODEX_HOME, 'auth.json');
+const command = process.argv.slice(2).join(' ');
+if (command === 'cli login --device-auth') {
+  process.stdout.write('${DEVICE_URL}\\n${USER_CODE}\\n');
+  const entered = setInterval(() => {
+    if (!fs.existsSync(${JSON.stringify(path.join(root, 'entered'))})) return;
+    clearInterval(entered);
+    fs.writeFileSync(login, 'fixture');
+  }, 20);
+} else if (command === 'cli login status') {
+  const signedIn = fs.existsSync(login);
+  process.stderr.write(signedIn ? 'Logged in using ChatGPT\\n' : 'Not logged in\\n');
+  process.exitCode = signedIn ? 0 : 1;
+} else {
+  process.argv.push('--loadable-session');
+  if (process.env.CODEX_HOME.includes('probe-') || fs.existsSync(login)) {
+    require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
+  } else {
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method } = JSON.parse(line);
+      if (id === undefined) return;
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...(method === 'initialize'
+        ? { result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] } }
+        : { error: { code: -32000, message: 'Authentication required' } }) }) + '\\n');
+    });
+  }
+}
+`),
+    });
+  }
+
+  async function device(accounts: Record<string, string> = {}, executor: 'claude' | 'codex' = 'claude') {
     const root = temporaryRoot();
     const workdirs = new Map([ workspace, otherWorkspace ].map((iri, index) => [ iri, path.join(root, `approved-workspace-${index}`) ]));
     for (const workdir of workdirs.values()) fs.mkdirSync(workdir);
@@ -254,7 +347,9 @@ if (command === '--cli auth login') {
     const context = { auth: { type: 'solid', webId: scope.webId, authorizedPodUrl: scope.podIri } };
     const installation = await createReviewedAcpInstallation({
       storageRoot: path.join(root, 'private'),
-      executors: [ reviewedClaudeAcpExecutor({ adapter, cli: file('claude', '#!/bin/sh\nexit 0\n'), version: '1.2.3' }) ],
+      executors: [ executor === 'claude'
+        ? reviewedClaudeAcpExecutor({ adapter, cli: file('claude', '#!/bin/sh\nexit 0\n'), version: '1.2.3' })
+        : codex(root, file) ],
       resolveWorkspace: async input => {
         const workdir = workdirs.get(input.workspace);
         return workdir ? { workdir, account: accounts[input.workspace] } : undefined;
@@ -288,7 +383,7 @@ if (command === '--cli auth login') {
     cleanups.push(() => opened.close());
     const run = (id: string, target = workspace) => opened.accept({
       requestId: id, runId: `task/example/2026/12/22/runs.ttl#${id}`, targetDeviceId: scope.deviceId, body: 'native',
-      projection: { workspace: target, thread: `${scope.podIri}.data/task/example/index.ttl#thread${[ ...workdirs.keys() ].indexOf(target)}`, runner: 'acp:claude', createdAt: 1 },
+      projection: { workspace: target, thread: `${scope.podIri}.data/task/example/index.ttl#thread${[ ...workdirs.keys() ].indexOf(target)}`, runner: `acp:${executor}`, createdAt: 1 },
     }, scope);
     return { root, launch, pod, statuses, text, run, opened };
   }
@@ -348,6 +443,21 @@ if (command === '--cli auth login') {
     const turns = f.launch.mock.calls.map(([ policy ]) => policy)
       .filter(policy => policy.workdir.includes('approved-workspace-'));
     expect(new Set(turns.map(policy => policy.loginDir)).size).toBe(2);
+  }, 40_000);
+
+  it('signs Codex in with the code the owner enters, once for both workspaces', async () => {
+    const f = await device({}, 'codex');
+    const receipts = [ f.run('run_one'), f.run('run_two', otherWorkspace) ];
+    await vi.waitFor(() => expect(f.statuses.filter(status => status === 'waiting_input')).toHaveLength(2), { timeout: 15_000 });
+    expect(f.pod.request(0)).toMatchObject({ url: DEVICE_URL, userCode: USER_CODE });
+    expect(f.pod.published[0].action).toBe('urn:xpod:acp:sign-in:codex');
+    fs.writeFileSync(path.join(f.root, 'entered'), '');
+    for (const receipt of receipts) await f.pod.decide(0, receipt.attemptId, {});
+    await vi.waitFor(() => expect(f.statuses.filter(status => status === 'completed')).toHaveLength(2), { timeout: 15_000 });
+    expect(f.pod.published).toHaveLength(1);
+    const turns = f.launch.mock.calls.map(([ policy ]) => policy).filter(policy => policy.workdir.includes('approved-workspace-'));
+    expect(new Set(turns.map(policy => policy.loginDir)).size).toBe(1);
+    expect(new Set(turns.map(policy => policy.env.CODEX_HOME)).size).toBe(2);
   }, 40_000);
 
   it('lets the other workspace ask for itself when the first request is declined', async () => {

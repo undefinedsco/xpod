@@ -1,8 +1,8 @@
-# 外部 Agent 执行器规格（AGY、Claude Code）
+# 外部 Agent 执行器规格（AGY、Claude Code、Codex）
 
 状态：Draft，供讨论。日期：2026-11-24。
 
-本规格是 X 线：通过 ACP 把 Google Antigravity CLI（AGY）和 Claude Code 作为 Task/Run 的**外部 Agent 执行器**接入。它依赖[模型执行与持久执行规格](pi-native-provider-integration.md)（下称“主规格”）的三项合同：
+本规格是 X 线：通过 ACP 把 Google Antigravity CLI（AGY）、Claude Code 和 Codex 作为 Task/Run 的**外部 Agent 执行器**接入。它依赖[模型执行与持久执行规格](pi-native-provider-integration.md)（下称“主规格”）的三项合同：
 
 - 执行合同：主规格 §3.2 的 `RunExecutionBackend` 与合同操作表；
 - 两层持久分工：主规格 §3.3，外部 Agent 由 Inngest 投递，执行内的会话与续跑归官方客户端；
@@ -69,6 +69,21 @@ DeepSeek Harness 经审批的 ACP 执行器作为后续执行器接入同一条 
 - 已审批并做摘要校验的只有 `node` 与 `entry` 两个文件。`entry` 所属的 `node_modules` 目录以只读方式挂载供依赖读取，**其中依赖文件没有摘要覆盖**。
 - 探测成功只说明 ACP 握手通过；`authenticated` 恒为 `unknown`，`verified` 恒为 `false`。
 
+### 3.2.2 Codex（ChatGPT 订阅）
+
+Codex 通过 [codex-acp](https://github.com/agentclientprotocol/codex-acp) 接入，由它启动官方 Codex CLI。登录、模型访问和计费都归官方 CLI。
+
+- 审核条目为 `id: "codex"`、`version`、`node`、`entry`、`cli`，后三项各自记录绝对路径 `executable` 和 `sha256`，另可选 `model` 与 `startCheck`。出现未知字段会被拒绝。`entry` 必须是 `<...>/node_modules/@agentclientprotocol/codex-acp/dist/index.js`，三个文件不得解析到同一处。
+- 启动固定为 `<node> <entry>`，版本探测为 `<node> <entry> --version`。`CODEX_PATH` 指向已审核的 CLI，适配器不会改用自带或 `PATH` 中的版本。
+- 每个工作区有私有的 `CODEX_HOME=<原生目录>/.codex`。每次启动前，Xpod 重写其中的 `config.toml`，并删除之前的任务可能留下的指令、规则、技能和 hooks，只保留会话记录。工作区始终标为不受信任，仓库自带的 `.codex` 不生效。
+- `auth.json` 是指向私有登录目录的链接，同一账号的工作区共用一次登录。Xpod 不读取、复制或导入用户自己的 `~/.codex/auth.json`。
+- Codex 自带的沙箱不能嵌套在 Xpod 的沙箱里，所以命令都以提权方式发起。写文件和运行命令仍按 Codex 的规则请求审批，进入现有的 Xpod 审批；外层沙箱始终生效。
+- **登录**：使用官方 `codex login --device-auth`。收件箱显示登录链接和验证码，所有者在 OpenAI 页面输入验证码后批准，不需要把任何内容传回设备。验证码只在这次登录中有效，过期后 Xpod 发出新的一条。ChatGPT 账号须先在安全设置中[允许设备码登录](https://learn.chatgpt.com/docs/auth)。
+- 登录后以 `codex login status` 确认，只接受 ChatGPT 登录；API Key 登录会被拒绝。
+- 拒绝会话 MCP 配置。
+
+验证状态：适配器 2.16.1 已在 macOS 的真实沙箱内用模拟模型服务走通回合与审批。真实的 ChatGPT 登录和回合、多个工作区同时刷新登录、Linux 都还没有验证。
+
 ### 3.3 认证、计费与准入
 
 外部 Agent 的认证和计费归官方客户端；Xpod 不成为 token 代理，不改写父级 Codex provider，也不改变 `dsh-worker` 路由。
@@ -77,6 +92,7 @@ DeepSeek Harness 经审批的 ACP 执行器作为后续执行器接入同一条 
 | --- | --- | --- | --- |
 | AGY 原生 ACP | `agy` 官方客户端 | 启动官方进程、协商能力、按用户授权发起官方登录、桥接会话与权限 | 复制 token、读 SQLite、代收密码、无 ACP 时静默 fallback |
 | Claude ACP | Claude 运行时及用户账号 | 启动受审查的适配器、协商能力、桥接会话与权限、验证各认证模式；按用户授权启动官方登录，并把一次性验证码交给该登录进程 | 导入、复制或中介 token、代收密码、以 SDK 存在推断订阅包含、无依据扩大权限 |
+| Codex ACP | 官方 Codex CLI 及用户的 ChatGPT 账号 | 启动受审查的适配器、协商能力、桥接会话与权限；按用户授权启动官方设备码登录，并向所有者显示链接与验证码 | 使用 Codex 的 client id 自行登录、读取或导入 `~/.codex/auth.json`、在账号之间自动切换以绕过额度 |
 | API Key 模式 | 用户提供的 API Key 合同 | 作为独立能力明确标注和验证 | 伪装成订阅成功；与原生登录态混用 |
 
 技术协商成功不等于订阅允许：ACP 只是 Agent 客户端协议，不改变官方授权、计费或套餐范围。无法证明合法模式时停止启用并报告未验证，不用其他账号、执行器或 API Key 透明替代。外部 Agent 也不得反向把 Xpod `/v1` 当作自身认证/订阅的替代通道。
@@ -91,7 +107,7 @@ DeepSeek Harness 经审批的 ACP 执行器作为后续执行器接入同一条 
   3. **ACP 协商的文件能力**：根目录限制在工作区。
 - 所在平台无法提供第 1 层时，该执行器不能标为 verified，只能在用户明确知情同意后以“无隔离”状态运行，界面持续显示该状态；不得以第 2、3 层代替第 1 层宣称已隔离。
 - 权限取官方客户端原生策略与 Xpod 策略的交集；默认不 bypass、不 auto-approve、不因“无人值守”自动放行。权限请求进入现有审批并表现为 `waiting_input`，批准前不执行工具，拒绝或超时不重放工具。
-- **机主声明的常规范围（不默认放行）**。机主可以在设备审批文件（`native-acp-review.json`，与 agy/claude/dsh 执行器审批同一来源）的某个已批准工作区条目上加可选的 `routine` 声明。只有同时满足以下两点，范围内的请求才由 [`RoutineWorkspaceApprovals`](../src/api/runs/RoutineWorkspaceApprovals.ts) 直接回复 `allow_once`，其余请求原样进入审批：
+- **机主声明的常规范围（不默认放行）**。机主可以在设备审批文件（`native-acp-review.json`，与 agy/claude/codex/dsh 执行器审批同一来源）的某个已批准工作区条目上加可选的 `routine` 声明。只有同时满足以下两点，范围内的请求才由 [`RoutineWorkspaceApprovals`](../src/api/runs/RoutineWorkspaceApprovals.ts) 直接回复 `allow_once`，其余请求原样进入审批：
   1. 该工作区声明了 `routine`；没有声明时行为与以前完全一致，全部走审批。
   2. 执行器进程由 `AgentProcessSupervisor` 在 OS 沙箱中启动，且启动前的运行时探测已证实边界（`isolation: os-sandbox`、`verifiedBy: runtime-probe`，探测执行、工作区可写、沙箱外金丝雀文件不可读不可写）。`AcpAgentRuntime` 据此给权限请求打上 `outerSandbox` 标记；不经监督器启动或证据不全时不打标记，也不放行。
 
