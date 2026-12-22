@@ -24,4 +24,24 @@ describe('Xpod Desktop public application identity', () => {
     ]) expect(client!.redirectUriAllowed(uri)).toBe(false);
     expect(metadata).not.toHaveProperty('client_secret');
   });
+
+  it.each([
+    ['src/identity/oidc/linx-web-cn-client.json', 'https://linx.undefineds.cn/auth/callback'],
+    ['src/identity/oidc/linx-web-co-client.json', 'https://linx.undefineds.co/auth/callback'],
+  ])('validates bundled first-party web LinX metadata %s', async (filePath, expectedCallback) => {
+    const webMeta = JSON.parse(readFileSync(filePath, 'utf8'));
+    const provider = new Provider('https://issuer.example', { clients: [webMeta] });
+    const client = await provider.Client.find(webMeta.client_id);
+    expect(client).toBeDefined();
+    expect(client!.applicationType).toBe('web');
+    expect(client!.clientAuthMethod).toBe('none');
+    expect(client!.redirectUriAllowed(expectedCallback)).toBe(true);
+    for (const uri of [
+      'https://attacker.example/auth/callback',
+      expectedCallback.replace('https://', 'http://'),
+      `${expectedCallback}?next=https://attacker.example`,
+      expectedCallback.replace('/auth/callback', '/other'),
+    ]) expect(client!.redirectUriAllowed(uri)).toBe(false);
+    expect(webMeta).not.toHaveProperty('client_secret');
+  });
 });

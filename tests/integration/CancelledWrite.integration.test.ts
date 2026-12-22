@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -22,7 +23,7 @@ it.skipIf(!redisClient)('unwinds a disconnected queued mutation before the compe
   const response = Object.assign(new EventEmitter(), { setHeader: vi.fn(), destroyed: false });
   let pending: Promise<string> | undefined;
   try {
-    await locks.withReadLock(id, async () => {
+    await locks.withReadLock(id, AsyncResource.bind(async () => {
       await new TracingHandler().handle({ request, response } as unknown as HttpHandlerInput);
       const claim = vi.spyOn(locks, 'withWriteLock');
       pending = store.deleteResource(id).then(() => 'mutated', (e: Error) => e.name);
@@ -30,7 +31,7 @@ it.skipIf(!redisClient)('unwinds a disconnected queued mutation before the compe
       request.aborted = true;
       expect(await Promise.race([pending, sleep(500, 'still waiting')])).toBe('AbortError');
       await locks.withReadLock({ path: 'http://localhost/' }, () => undefined);
-    });
+    }));
     expect(deleteResource).not.toHaveBeenCalled();
   } finally {
     await pending;
@@ -58,17 +59,21 @@ for (const timing of ['grant', 'commit'] as const) {
       return run(renew);
     }));
     try {
-      await new TracingHandler().handle({ request, response } as unknown as HttpHandlerInput);
-      if (timing === 'grant') {
-        await expect(store.deleteResource(id)).rejects.toMatchObject({ name: 'AbortError' });
-        expect(deleteResource).not.toHaveBeenCalled();
-      } else {
-        await expect(store.deleteResource(id)).resolves.toEqual({});
-        expect(deleteResource).toHaveBeenCalledOnce();
-      }
-      for (const path of ['http://localhost/', 'http://localhost/pod/', id.path]) {
-        await locks.withReadLock({ path }, () => undefined);
-      }
+      // TracingHandler enters the caller's async context. Give this simulated
+      // HTTP request its own scope so later uploads inherit no closed response.
+      await AsyncResource.bind(async () => {
+        await new TracingHandler().handle({ request, response } as unknown as HttpHandlerInput);
+        if (timing === 'grant') {
+          await expect(store.deleteResource(id)).rejects.toMatchObject({ name: 'AbortError' });
+          expect(deleteResource).not.toHaveBeenCalled();
+        } else {
+          await expect(store.deleteResource(id)).resolves.toEqual({});
+          expect(deleteResource).toHaveBeenCalledOnce();
+        }
+        for (const path of ['http://localhost/', 'http://localhost/pod/', id.path]) {
+          await locks.withReadLock({ path }, () => undefined);
+        }
+      })();
     } finally {
       await locks.finalize();
     }
@@ -85,7 +90,7 @@ it.skipIf(!redisClient)('unwinds a disconnected representation read while the le
   const response = Object.assign(new EventEmitter(), { setHeader: vi.fn(), destroyed: false });
   let pending: Promise<string> | undefined;
   try {
-    await locks.withWriteLock(id, async () => {
+    await locks.withWriteLock(id, AsyncResource.bind(async () => {
       await new TracingHandler().handle({ request, response } as unknown as HttpHandlerInput);
       const claim = vi.spyOn(locks, 'withReadLock');
       pending = store.getRepresentation(id, {}).then(() => 'read', (e: Error) => e.name);
@@ -93,7 +98,7 @@ it.skipIf(!redisClient)('unwinds a disconnected representation read while the le
       response.destroyed = true;
       expect(await Promise.race([pending, sleep(500, 'still waiting')])).toBe('AbortError');
       await locks.withWriteLock({ path: 'http://localhost/' }, () => undefined);
-    });
+    }));
     expect(getRepresentation).not.toHaveBeenCalled();
   } finally {
     await pending;
