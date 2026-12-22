@@ -17,6 +17,7 @@ import {
 } from './DshAcpCapability';
 import { prepareDshRun } from './DshRunConfiguration';
 import { withRoutineWorkspaceApprovals, withWorkspaceRoots, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
+import { openNativeLoginSession, type NativeRemoteLoginSpec } from './NativeLoginSession';
 import { readAcpSessionHistory } from './AcpSessionHistoryReader';
 import type { LibraryLease } from '../../runtime/capability-library';
 import type { AcpSessionHistoryLimits, AcpSessionHistoryReadResult } from './AcpSessionHistoryReplay';
@@ -49,6 +50,9 @@ interface ReviewedExecutor {
   descriptor: AgentExecutableDescriptor;
   readOnlyPaths: readonly string[];
   nativeEnvironment?: ReviewedAcpExecutor['nativeEnvironment'];
+  loginArgs?: readonly string[];
+  loginStatus?: NativeLoginStatusSpec;
+  remoteLogin?: NativeRemoteLoginSpec;
 }
 type LaunchInput = Parameters<NonNullable<AcpAgentRuntimeOptions['supervised']>['resolveLaunch']>[0];
 
@@ -61,6 +65,8 @@ export interface ReviewedAcpExecutor {
   loginArgs?: readonly string[];
   /** Program-owned non-interactive readback of the login the official client wrote. */
   loginStatus?: NativeLoginStatusSpec;
+  /** Set when `loginArgs` also works without a terminal: it prints a link and reads a one-time code. */
+  remoteLogin?: NativeRemoteLoginSpec;
   /** Adds only reviewed environment values for the exact descriptor already bound for this launch. */
   nativeEnvironment?(home: string, descriptor: AgentExecutableDescriptor): Record<string, string>;
   /** Prepares one Run in its private native home and returns the environment that Run needs. */
@@ -97,11 +103,14 @@ export function reviewedClaudeAcpExecutor(bundle: ReviewedClaudeAcpBundle, readO
     // Console, API-key, helper, third-party and profile credentials are different
     // credential classes and stay unverified.
     loginStatus: { args: ['--cli', 'auth', 'status'], authMethod: 'claude.ai' },
+    remoteLogin: { urlPrefixes: ['https://claude.com/cai/oauth/authorize?'], codeRejectedText: 'Invalid code' },
     // Claude also keys the macOS credential entry to this explicit directory. An
     // installed CLI additionally receives the exact companion path already bound in
     // the descriptor, so every launch stays on the reviewed file.
     nativeEnvironment: (home, descriptor) => ({
       CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
+      // The CLI ignores TMPDIR and would otherwise need the shared host /tmp.
+      CLAUDE_CODE_TMPDIR: path.join(home, 'tmp'),
       ...claudeAcpExecutableEnvironment(reviewed, descriptor),
     }),
     probe: (supervisor, policy) => probeClaudeAcpCapability({
@@ -212,7 +221,7 @@ interface NativeLoginStatusObservation {
   readonly stdout: string;
 }
 
-async function readNativeLoginStatus(supervisor: ReviewedAcpLoginSupervisor, policy: AgentProcessPolicy,
+async function readNativeLoginStatus(supervisor: Supervisor, policy: AgentProcessPolicy,
   signal: AbortSignal, timeoutOverrideMs?: number): Promise<NativeLoginStatusObservation> {
   signal.throwIfAborted();
   const launch = await supervisor.launch(policy);
@@ -390,7 +399,8 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
     // A history read needs the same signed-off executable and a successful
     // probe; an unavailable executor never starts a client for display either.
     if (readOnlyPaths && capability.status === 'available') {
-      reviewed.set(id, { descriptor, readOnlyPaths, nativeEnvironment: executor.nativeEnvironment });
+      const { nativeEnvironment, loginArgs, loginStatus, remoteLogin } = executor;
+      reviewed.set(id, { descriptor, readOnlyPaths, nativeEnvironment, loginArgs, loginStatus, remoteLogin });
     }
     registrations.push({
       id,
@@ -420,7 +430,10 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
           if (closed || input.signal.aborted) return undefined;
           const store = sessionStore(scope, workspaceId, id, input.threadId);
           const previous = store.read(attemptId);
-          if (previous.status !== 'stale') return undefined;
+          // Only a completed sign-in may relaunch an attempt, and only while it is still the current one.
+          if (previous.status !== (input.continuesAttempt ? 'current' : 'stale')) return undefined;
+          const expectedPredecessor = previous.status === 'current'
+            ? previous.binding.predecessorAttemptId : previous.currentAttemptId;
 
           const basePolicy = processPolicy(descriptor, readOnlyPaths, workdir, nativeHome, executor.nativeEnvironment);
           if (executor.prepareRun && !binding.modelAccess) return undefined;
@@ -440,7 +453,7 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
           const roots = { workspace: workdir, scratch: path.join(nativeHome, 'tmp') };
           return {
             policy,
-            nativeSession: { store, attempt: { attemptId, expectedPredecessor: previous.currentAttemptId } },
+            nativeSession: { store, attempt: { attemptId, expectedPredecessor } },
             // Only routine work the owner declared for this workspace is answered
             // directly; everything else still reaches the owner through the Run's bridge.
             permissionBridge: binding.permissionBridge && withRoutineWorkspaceApprovals(
@@ -473,6 +486,37 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
       const workdir = (await approvedWorkdir(input))?.workdir;
       return Boolean(workdir && !closed && !input.signal.aborted &&
         sessionStore(input.scope, nativeWorkspaceId(input.workspace, workdir), input.executor, input.threadId).hasConfirmedSession());
+    },
+    async openLogin(input) {
+      const { loginArgs, loginStatus, remoteLogin, descriptor, readOnlyPaths, nativeEnvironment } = reviewed.get(input.executor) ?? {};
+      if (!descriptor || !readOnlyPaths || !loginArgs || !loginStatus || !remoteLogin) return undefined;
+      const workdir = (await approvedWorkdir(input))?.workdir;
+      if (!workdir) return undefined;
+      // The device already owns this scope and its turn has released the native
+      // home, so the login needs no lock of its own.
+      const nativeHome = await privateDirectory(
+        nativeHomePath(homes, input.scope, nativeWorkspaceId(input.workspace, workdir), input.executor));
+      // Keep project hooks and settings outside the login sandbox.
+      const scratch = await mkdtemp(path.join(storageRoot, 'login-'));
+      const cleanup = () => rm(scratch, { recursive: true, force: true });
+      try {
+        const policyFor = (args: readonly string[]) =>
+          processPolicy({ ...descriptor, args }, readOnlyPaths, scratch, nativeHome, nativeEnvironment);
+        const policy = policyFor(loginArgs);
+        const expectedConfigDirectory = policy.env.CLAUDE_CONFIG_DIR;
+        if (!expectedConfigDirectory) throw new Error('No scoped native config directory is programmed for this executor');
+        const launch = await supervisor.launch(policy);
+        if (launch.status === 'blocked') throw new Error(`Native login could not start (${launch.code})`);
+        const session = await openNativeLoginSession({
+          launch, spec: remoteLogin, signal: input.signal,
+          confirm: async () => verifyNativeLoginStatus(
+            await readNativeLoginStatus(supervisor, policyFor(loginStatus.args), input.signal), loginStatus, expectedConfigDirectory),
+        });
+        return { ...session, close: () => session.close().finally(cleanup) };
+      } catch (error) {
+        await cleanup();
+        throw error;
+      }
     },
     async readSessionHistory(input) {
       const signedOff = reviewed.get(input.executor);

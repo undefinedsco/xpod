@@ -134,6 +134,7 @@ import {
   TaskAuthBindingStatus,
   TaskService,
 } from '../tasks';
+import { approvalNotificationText } from '../../shared/agent-sign-in-approval';
 import { createEmbeddingModelPolicy, EmbeddingServiceImpl, ProviderRegistryImpl } from '../../ai/service';
 import { createApiRdfEngine, createApiRdfSearchIndexingService, createApiRunContextRetriever } from './rdf';
 import {
@@ -237,8 +238,7 @@ function createChatKitStore(
     onApprovalPending: ({ webId, runId, approvalIri, approval }) => {
       void systemNotificationRuntime.dispatcher.dispatch(webId, {
         kind: 'approval_required',
-        title: `需要审批：${approval.action}`,
-        body: approval.description || `操作目标：${approval.target}`,
+        ...approvalNotificationText(approval),
         runId,
         approvalId: approvalIri,
         priority: 'high',
