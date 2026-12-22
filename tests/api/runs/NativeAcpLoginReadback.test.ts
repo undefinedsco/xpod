@@ -125,9 +125,9 @@ function statusDocument(configDirectory: string, overrides: Record<string, unkno
 }
 
 async function login(f: Fixture, supervisor: ReviewedAcpLoginSupervisor,
-  signal = new AbortController().signal, statusTimeoutMs?: number) {
+  signal = new AbortController().signal, statusTimeoutMs?: number, account?: string) {
   return loginReviewedAcpExecutor({
-    reviewRoot: f.reviewRoot, scope, workspace, workdir: f.workdir,
+    reviewRoot: f.reviewRoot, scope, workspace, workdir: f.workdir, account,
     executor: f.executor, signal, revalidate: async () => undefined, supervisor, statusTimeoutMs,
   });
 }
@@ -163,6 +163,16 @@ describe.skipIf(process.platform === 'win32')('native Claude login completion re
     expect(readback.descriptor.sha256).toBe(interactive.descriptor.sha256);
     // The piped probe closed stdin and consumed no interactive input.
     expect(handles.at(-1)?.stdin.writableEnded).toBe(true);
+  });
+
+  it('keeps each named account in a login directory of its own', async () => {
+    const f = await fixture();
+    const fake = fakeSupervisor({ status: policy => ({ code: 0, stdout: statusDocument(policy.env.CLAUDE_CONFIG_DIR) }) });
+    for (const account of [ undefined, 'work', 'personal', 'work' ]) await login(f, fake.supervisor, undefined, undefined, account);
+    const directories = fake.interactive.map(policy => policy.loginDir);
+    expect(new Set(directories).size).toBe(3);
+    expect(directories[3]).toBe(directories[1]);
+    expect(new Set(fake.interactive.map(policy => policy.sessionDir)).size).toBe(1);
   });
 
   it.each([

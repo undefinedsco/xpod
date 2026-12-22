@@ -37,11 +37,12 @@ xpod task dispatch "<任务>" --workspace <工作区 URL> --runner acp:claude --
 ```
 
 - **批准**：`allow` 把目录、适配器和 Claude CLI 的绝对路径与摘要写进 `~/.xpod/worker/native-acp-review.json`，格式与上文相同。适配器或 CLI 升级后摘要会变，须再次执行 `allow`。`remove` 撤销目录。运行中的 worker 会读到新的批准。
+- **账号**：`--account <名字>` 让这个目录使用另一个 Claude 账号，例如 `--account 公司`。名字相同的目录共用一次登录，再次 `allow` 时不写就保持原账号，`--account default` 改回默认账号。改动在正在执行的任务结束后生效；由 Local API 执行时须重启它。额度用完时不会自动换账号。
 - **适配器**：默认在 `PATH` 查找 `claude-agent-acp` 与 `claude`，也可用 `--adapter`、`--cli` 指定。找不到时报错，不自动下载。`--cli` 须是可执行程序本体；读取用户主目录的包装脚本会被沙箱拒绝。
 - **启动检查**：`--start-check <程序>` 登记所有者自己的检查程序。每次启动 Claude 前（包括登录、能力探测和历史读取），Xpod 先在沙箱外运行它，退出码不是 `0`、超过 5 分钟或文件摘要已变化时都不启动。它对应审批条目中可选的 `startCheck`（`executable` 与 `sha256`）。Claude 沿用启动 `xpod worker` 时的代理环境变量。
 - **接单**：只接受 `executionDeviceId` 等于本机 id 的任务。目录未批准、模型不符或执行器不受支持时，任务标为 `blocked` 并写明原因；批准后自动继续。每个派单对应一个固定的本机任务编号，重启不会重复执行。
 - **回写**：任务状态和 Claude 的最后一段回复（最多 4000 字符）写入所有者 Pod 中该任务的 `notes`。登录密钥不写入 Pod 和批准文件。
-- **登录**：需要带 client credentials 的 `xpod auth login`。Claude 登录失效时走[手机登录审批](external-agent-executors.md#32-claude-code)，所有批准的目录共用一次登录。
+- **登录**：需要带 client credentials 的 `xpod auth login`。Claude 登录失效时走[手机登录审批](external-agent-executors.md#32-claude-code)，使用同一账号的目录共用一次登录。
 - **版本**：需要包含 `agent-worker` 的 `api` 模块。已安装较早版本时先执行 `xpod module install api`；较早版本不认识这个命令，会按 API 服务启动。发布时先发 `api` 模块，再发 CLI。
 
 设备操作者可在本机终端使用 `xpod api agent-login --help` 查看登录参数。选择正在使用的审批文件，并填写其中已审核的设备、WebID、Pod、工作区和执行器。若设备范围正被 Local API 使用，请在停止该 Local 运行实例后登录。登录期间持有与执行器相同的写入锁。

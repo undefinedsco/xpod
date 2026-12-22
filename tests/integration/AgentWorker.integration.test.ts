@@ -54,6 +54,17 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
     const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
     await runAgentWorkerCommand([ 'allow', project, '--adapter', adapter, '--cli', cli, '--model', 'fixture-model' ], workerRoot);
     output.mockRestore();
+    const approvedAccount = async (...options: string[]) => {
+      const print = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+      await runAgentWorkerCommand([ 'allow', project, ...options ], workerRoot).finally(() => print.mockRestore());
+      return (await readNativeAcpReviewDocument(workerRoot))!.scopes[0].workspaces[0].account;
+    };
+    expect(await approvedAccount()).toBeUndefined();
+    expect(await approvedAccount('--account', '公司')).toBe('公司');
+    // Approving a directory again keeps its account until another one is named.
+    expect(await approvedAccount()).toBe('公司');
+    await expect(approvedAccount('--account', '../work')).rejects.toThrow('account name');
+    expect(await approvedAccount('--account', 'default')).toBeUndefined();
     const review = (await readNativeAcpReviewDocument(workerRoot))!;
     const workspace = review.scopes[0].workspaces[0].uri;
     expect(JSON.stringify(review)).not.toContain(owner.clientSecret);

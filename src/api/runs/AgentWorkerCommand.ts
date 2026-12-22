@@ -18,10 +18,12 @@ import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 
 const POLL_INTERVAL_MS = 15_000;
 const CLAUDE_ADAPTER = 'claude-agent-acp';
+/** Returns a directory to the account that has no name. */
+const DEFAULT_ACCOUNT = 'default';
 
 const usage = [
   'xpod worker                      Run tasks your Pod offers to this machine',
-  'xpod worker allow <directory>    Approve a directory for Claude [--workspace <URL>] [--model <id>] [--adapter <path>] [--cli <path>] [--start-check <path>]',
+  'xpod worker allow <directory>    Approve a directory for Claude [--account <name>] [--workspace <URL>] [--model <id>] [--adapter <path>] [--cli <path>] [--start-check <path>]',
   'xpod worker remove <directory>   Withdraw that approval',
   'xpod worker status               Show this machine\'s id and approved directories',
 ].join('\n');
@@ -34,7 +36,7 @@ export async function runAgentWorkerCommand(args: string[], root = agentWorkerRo
   let parsed;
   try {
     parsed = parseArgs({ args, allowPositionals: true, options: {
-      workspace: { type: 'string' }, model: { type: 'string' }, adapter: { type: 'string' }, cli: { type: 'string' },
+      account: { type: 'string' }, workspace: { type: 'string' }, model: { type: 'string' }, adapter: { type: 'string' }, cli: { type: 'string' },
       'start-check': { type: 'string' },
       help: { type: 'boolean' },
     } });
@@ -89,7 +91,7 @@ async function runWorker(root: string): Promise<void> {
 }
 
 async function allowDirectory(root: string, requested: string, options: {
-  workspace?: string; model?: string; adapter?: string; cli?: string; 'start-check'?: string;
+  account?: string; workspace?: string; model?: string; adapter?: string; cli?: string; 'start-check'?: string;
 }): Promise<void> {
   const directory = await realpath(requested);
   if (!(await lstat(directory)).isDirectory()) throw new Error(`${requested} is not a directory`);
@@ -115,9 +117,12 @@ async function allowDirectory(root: string, requested: string, options: {
   }
   const existing = scope.workspaces.find(entry => entry.directory === directory && entry.executor === 'claude');
   const uri = options.workspace ? normalizeVerifiedPodRoot(options.workspace) : existing?.uri ?? defaultWorkspaceUri(login.podIri, directory);
+  const { account: previousAccount, ...kept } = existing ?? {};
+  const requestedAccount = options.account?.trim().normalize('NFC');
+  const account = requestedAccount === DEFAULT_ACCOUNT ? undefined : requestedAccount ?? previousAccount;
   scope.workspaces = [
     ...scope.workspaces.filter(entry => entry !== existing),
-    { ...existing, uri, directory, executor: 'claude' },
+    { ...kept, uri, directory, executor: 'claude', ...(account !== undefined && { account }) },
   ];
   await writeNativeAcpReviewDocument(storageRoot, document);
   print([
@@ -125,9 +130,10 @@ async function allowDirectory(root: string, requested: string, options: {
     `  workspace         ${uri}`,
     `  execution device  ${document.deviceId}`,
     '  runner            acp:claude',
+    `  account           ${account ?? DEFAULT_ACCOUNT}`,
     ...(claude.model ? [ `  model             ${claude.model}` ] : []),
     ...(claude.startCheck ? [ `  start check       ${pinnedPath(claude.startCheck)}` ] : []),
-    'Claude signs in once for all approved directories. The first task asks you to do that from LinX.',
+    'Directories with the same account share one Claude sign-in. The first task asks you to do that from LinX.',
   ].join('\n'));
 }
 
@@ -155,7 +161,8 @@ async function printStatus(root: string): Promise<void> {
   print([
     `Execution device  ${document.deviceId}`,
     ...document.executors.map(({ id, version, model }) => `acp:${id}  ${version}${model ? `, model ${model}` : ''}`),
-    ...workspaces.map(({ directory, uri, executor }) => `${directory}\n  ${uri} (acp:${executor})`),
+    ...workspaces.map(({ directory, uri, executor, account }) =>
+      `${directory}\n  ${uri} (acp:${executor}, account ${account ?? DEFAULT_ACCOUNT})`),
   ].join('\n'));
 }
 

@@ -41,6 +41,8 @@ interface WorkspaceApproval {
   executor: AcpRunnerType;
   /** Routine operations the owner chose not to be asked about in this workspace. */
   routine?: RoutineWorkspaceScope;
+  /** The owner's name for the vendor account this workspace signs in with; the default account when absent. */
+  account?: string;
 }
 
 interface ScopeApproval {
@@ -105,7 +107,7 @@ export async function loginApprovedNativeAcp(input: {
   if (input.installAdapter && !('install' in source)) throw new Error('This review does not authorize an optional Claude ACP package');
   await revalidate();
   const login = (checked: ReviewedAcpExecutor) => loginReviewedAcpExecutor({
-    reviewRoot, scope: approved.scope, workspace, workdir, executor: checked, signal, revalidate,
+    reviewRoot, scope: approved.scope, workspace, workdir, account: approval?.account, executor: checked, signal, revalidate,
   });
   if (!('install' in source)) {
     await login(source);
@@ -227,7 +229,7 @@ export async function loadApprovedNativeAcpReview(input: Pick<LocalDevicePodAcce
       const live = pair.live.workspaces.find(candidate =>
         candidate.executor === executor && candidate.uri === entry.uri && candidate.directory === entry.directory);
       if (entry.executor !== executor || !live) return [];
-      // A changed routine declaration takes effect only when the review is loaded again.
+      // A changed routine declaration or account takes effect only when the review is loaded again.
       return JSON.stringify(live.routine) === JSON.stringify(entry.routine) ? [ entry ] : [ { ...entry, routine: undefined } ];
     }) ?? [];
   };
@@ -238,7 +240,9 @@ export async function loadApprovedNativeAcpReview(input: Pick<LocalDevicePodAcce
     const approval = current && activeWorkspaces(scope, executor, current).find(entry => entry.uri === workspace);
     const workdir = await resolveApprovedWorkdir(input.storageRoot, approval);
     signal.throwIfAborted();
-    return workdir ? { workdir, ...(approval?.routine && { routine: approval.routine }) } : undefined;
+    return workdir ? {
+      workdir, ...(approval?.routine && { routine: approval.routine }), ...(approval?.account && { account: approval.account }),
+    } : undefined;
   };
 
   return {
@@ -322,7 +326,8 @@ function parseScope(value: unknown, deviceId: string): ScopeApproval {
       throw new Error('Invalid native ACP workspace review');
     }
     const routine = workspace.routine === undefined ? undefined : parseRoutineWorkspaceScope(workspace.routine);
-    return { uri, directory, executor, ...(routine && { routine }) };
+    const account = workspace.account === undefined ? undefined : accountName(workspace.account);
+    return { uri, directory, executor, ...(routine && { routine }), ...(account && { account }) };
   });
   const keys = new Set(workspaces.map(({ uri, executor }) => JSON.stringify([uri, executor])));
   if (keys.size !== workspaces.length) throw new Error('Duplicate native ACP workspace review');
@@ -411,6 +416,15 @@ function text(value: unknown): string {
     throw new Error('Invalid native ACP review text');
   }
   return value;
+}
+
+/** The owner reads this name in the sign-in request, so it is a short label and never a path or an address. */
+function accountName(value: unknown): string {
+  const name = text(value);
+  if (!/^[\p{L}\p{N}](?:[\p{L}\p{M}\p{N} ._-]{0,38}[\p{L}\p{M}\p{N}])?$/u.test(name)) {
+    throw new Error('An account name has up to 40 letters, digits, spaces, dots, dashes or underscores');
+  }
+  return name;
 }
 
 function absolutePath(value: unknown): string {

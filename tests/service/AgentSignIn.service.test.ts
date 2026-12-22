@@ -224,7 +224,7 @@ describe.skipIf(process.platform === 'win32')('a device turn that lost its sign-
   const workspace = `${scope.podIri}work/`;
   const otherWorkspace = `${scope.podIri}other-work/`;
 
-  async function device() {
+  async function device(accounts: Record<string, string> = {}) {
     const root = temporaryRoot();
     const workdirs = new Map([ workspace, otherWorkspace ].map((iri, index) => [ iri, path.join(root, `approved-workspace-${index}`) ]));
     for (const workdir of workdirs.values()) fs.mkdirSync(workdir);
@@ -257,7 +257,7 @@ if (command === '--cli auth login') {
       executors: [ reviewedClaudeAcpExecutor({ adapter, cli: file('claude', '#!/bin/sh\nexit 0\n'), version: '1.2.3' }) ],
       resolveWorkspace: async input => {
         const workdir = workdirs.get(input.workspace);
-        return workdir ? { workdir } : undefined;
+        return workdir ? { workdir, account: accounts[input.workspace] } : undefined;
       },
       resolveContext: async () => context, supervisor: { launch },
     });
@@ -277,6 +277,7 @@ if (command === '--cli auth login') {
         },
       },
       resolveContext: async () => context,
+      loginAccount: input => installation.loginAccount!({ scope, ...input }),
       openLogin: input => installation.openLogin!({ scope, ...input }),
       resolveApprovals: async () => pod.source,
       syncNextProjection: (outbox: RunProjectionOutbox) => outbox.syncNext(async projection => {
@@ -327,6 +328,26 @@ if (command === '--cli auth login') {
     expect(distinct(turns.map(policy => policy.loginDir))).toBe(1);
     expect(distinct(turns.map(policy => policy.env.CLAUDE_CONFIG_DIR))).toBe(2);
     expect(distinct(turns.map(policy => policy.sessionDir))).toBe(2);
+  }, 40_000);
+
+  it('asks for each account by name and signs in to them separately', async () => {
+    const f = await device({ [workspace]: '个人', [otherWorkspace]: '公司' });
+    const receipts = [ f.run('run_one'), f.run('run_two', otherWorkspace) ];
+    await vi.waitFor(() => expect(f.pod.published).toHaveLength(2), { timeout: 15_000 });
+    const messages = [ 0, 1 ].map(index => f.pod.request(index).message);
+    for (const account of [ '个人', '公司' ]) {
+      expect(messages.filter(message => message.includes(`请登录“${account}”账号`))).toHaveLength(1);
+    }
+    const personal = messages.findIndex(message => message.includes('个人'));
+    await f.pod.decide(personal, receipts[0].attemptId, { code: GOOD_CODE });
+    await vi.waitFor(() => expect(f.statuses).toContain('completed'), { timeout: 15_000 });
+    // One account's sign-in does not sign the other one in.
+    expect(f.statuses.filter(status => status === 'completed')).toHaveLength(1);
+    await f.pod.decide(1 - personal, receipts[1].attemptId, { code: GOOD_CODE });
+    await vi.waitFor(() => expect(f.statuses.filter(status => status === 'completed')).toHaveLength(2), { timeout: 15_000 });
+    const turns = f.launch.mock.calls.map(([ policy ]) => policy)
+      .filter(policy => policy.workdir.includes('approved-workspace-'));
+    expect(new Set(turns.map(policy => policy.loginDir)).size).toBe(2);
   }, 40_000);
 
   it('lets the other workspace ask for itself when the first request is declined', async () => {

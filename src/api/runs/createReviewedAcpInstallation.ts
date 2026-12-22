@@ -69,7 +69,7 @@ export interface ReviewedAcpExecutor {
   remoteLogin?: NativeRemoteLoginSpec;
   /**
    * Adds only reviewed environment values for the exact descriptor already bound for this launch.
-   * `loginDir` is shared by every approved workspace of one owner, so it may only hold login state.
+   * `loginDir` is shared by the owner's approved workspaces that use one account, so it may only hold login state.
    */
   nativeEnvironment?(home: string, descriptor: AgentExecutableDescriptor, loginDir: string): Record<string, string>;
   /** Prepares one Run in its private native home and returns the environment that Run needs. */
@@ -152,6 +152,7 @@ export async function loginReviewedAcpExecutor(input: {
   scope: RunProjectionScope;
   workspace: string;
   workdir: string;
+  account?: string;
   executor: ReviewedAcpExecutor;
   signal: AbortSignal;
   revalidate(): Promise<void>;
@@ -175,7 +176,7 @@ export async function loginReviewedAcpExecutor(input: {
     const storageRoot = await privateDirectory(nativeAcpRuntimeRoot(input.reviewRoot));
     const homes = await privateDirectory(path.join(storageRoot, 'homes'));
     const nativeHome = await privateDirectory(nativeHomePath(homes, scope, nativeWorkspaceId(workspace, workdir), executor.id));
-    const loginDir = await privateDirectory(loginDirectoryPath(storageRoot, scope, executor.id));
+    const loginDir = await privateDirectory(loginDirectoryPath(storageRoot, scope, executor.id, input.account));
     const readOnlyPaths = await approvedResources(executor.readOnlyPaths, storageRoot);
     if (!readOnlyPaths) throw new Error('The reviewed executor resources could not be opened');
     // Keep project hooks and settings outside the login sandbox. The home still
@@ -316,7 +317,7 @@ export interface ReviewedAcpInstallationOptions {
   resolveWorkspace(input: {
     scope: RunProjectionScope; executor: AcpRunnerType; workspace: string;
     threadId: string; runId: string; attemptId: string; signal: AbortSignal;
-  }): Promise<{ workdir: string; routine?: RoutineWorkspaceScope } | undefined>;
+  }): Promise<{ workdir: string; routine?: RoutineWorkspaceScope; account?: string } | undefined>;
   supervisor?: Supervisor;
   /** Bounds for one in-memory history read; the defaults are fixed and bounded. */
   sessionHistoryLimits?: Partial<AcpSessionHistoryLimits>;
@@ -358,7 +359,7 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
     if (closed || input.signal.aborted || !allowed || !path.isAbsolute(allowed.workdir)) return undefined;
     const workdir = await realpath(allowed.workdir).catch(() => undefined);
     return workdir && !contains(storageRoot, workdir) && !contains(workdir, storageRoot)
-      ? { workdir, routine: allowed.routine } : undefined;
+      ? { workdir, routine: allowed.routine, account: allowed.account } : undefined;
   };
   const sessionStore = (scope: RunProjectionScope, workspaceId: string, executor: AcpRunnerType, threadId: string) => {
     db ??= getSqliteRuntime().openDatabase(path.join(storageRoot, 'sessions.sqlite'));
@@ -429,13 +430,13 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
             attemptId, executor: id, signal: input.signal,
           });
           if (!approvedWorkspace) return undefined;
-          const { workdir, routine } = approvedWorkspace;
+          const { workdir, routine, account } = approvedWorkspace;
 
           const workspaceId = nativeWorkspaceId(input.workspace, workdir);
           // Files a worker leaves in its home must not be loaded by a SuperAgent that holds control.
           const homeRole = executor.prepareRun && binding.superAgentControl ? `${id}-superagent` : id;
           const nativeHome = await privateDirectory(nativeHomePath(homes, scope, workspaceId, homeRole));
-          const loginDir = await privateDirectory(loginDirectoryPath(storageRoot, scope, id));
+          const loginDir = await privateDirectory(loginDirectoryPath(storageRoot, scope, id, account));
           if (closed || input.signal.aborted) return undefined;
           const store = sessionStore(scope, workspaceId, id, input.threadId);
           const previous = store.read(attemptId);
@@ -496,16 +497,19 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
       return Boolean(workdir && !closed && !input.signal.aborted &&
         sessionStore(input.scope, nativeWorkspaceId(input.workspace, workdir), input.executor, input.threadId).hasConfirmedSession());
     },
+    async loginAccount(input) {
+      return (await approvedWorkdir(input))?.account;
+    },
     async openLogin(input) {
       const { loginArgs, loginStatus, remoteLogin, descriptor, readOnlyPaths, nativeEnvironment } = reviewed.get(input.executor) ?? {};
       if (!descriptor || !readOnlyPaths || !loginArgs || !loginStatus || !remoteLogin) return undefined;
-      const workdir = (await approvedWorkdir(input))?.workdir;
+      const { workdir, account } = await approvedWorkdir(input) ?? {};
       if (!workdir) return undefined;
       // The device already owns this scope and its turn has released the native
       // home, so the login needs no lock of its own.
       const nativeHome = await privateDirectory(
         nativeHomePath(homes, input.scope, nativeWorkspaceId(input.workspace, workdir), input.executor));
-      const loginDir = await privateDirectory(loginDirectoryPath(storageRoot, input.scope, input.executor));
+      const loginDir = await privateDirectory(loginDirectoryPath(storageRoot, input.scope, input.executor, account));
       // Keep project hooks and settings outside the login sandbox.
       const scratch = await mkdtemp(path.join(storageRoot, 'login-'));
       const cleanup = () => rm(scratch, { recursive: true, force: true });
@@ -532,7 +536,7 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
       const signedOff = reviewed.get(input.executor);
       if (!signedOff) return historyUnavailable('this executor is not available for display history');
       if (!isAttemptId(input.attemptId)) return historyMissing('the execution attempt is invalid');
-      const workdir = (await approvedWorkdir(input))?.workdir;
+      const { workdir, account } = await approvedWorkdir(input) ?? {};
       if (!workdir || closed || input.signal.aborted) {
         return historyUnavailable('the approved workspace is unavailable');
       }
@@ -551,7 +555,7 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
       // launch policy captured at installation time.
       const directory = nativeHomePath(homes, input.scope, workspaceId, input.executor);
       const nativeHome = await existingPrivateDirectory(directory).catch(() => undefined);
-      const loginDir = await privateDirectory(loginDirectoryPath(storageRoot, input.scope, input.executor)).catch(() => undefined);
+      const loginDir = await privateDirectory(loginDirectoryPath(storageRoot, input.scope, input.executor, account)).catch(() => undefined);
       if (!nativeHome || !loginDir) return historyUnavailable('the native session storage is unavailable');
       if (closed || input.signal.aborted) return historyUnavailable('the installation is closing');
 
@@ -655,9 +659,9 @@ function nativeHomePath(homes: string, scope: RunProjectionScope, workspaceId: s
   return path.join(homes, createHash('sha256').update(identity).digest('hex'));
 }
 
-/** One login per owner, device and executor, whatever the workspace. */
-function loginDirectoryPath(storageRoot: string, scope: RunProjectionScope, executor: AcpRunnerType): string {
-  const identity = JSON.stringify([runExecutionScopeKey(scope), executor]);
+/** One login per owner, device, executor and named account, whatever the workspace. */
+function loginDirectoryPath(storageRoot: string, scope: RunProjectionScope, executor: AcpRunnerType, account?: string): string {
+  const identity = JSON.stringify([runExecutionScopeKey(scope), executor, ...(account ? [account] : [])]);
   return path.join(storageRoot, 'logins', createHash('sha256').update(identity).digest('hex'));
 }
 

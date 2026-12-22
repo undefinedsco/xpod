@@ -87,6 +87,24 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     }
   }));
 
+  it('names the account of one workspace and keeps a loaded review on the account it was loaded with', () => withReview(async f => {
+    const withAccount = (account: unknown) => ({
+      ...f.document, scopes: [{ ...f.document.scopes[0], workspaces: [{ ...f.document.scopes[0].workspaces[0], account }] }],
+    });
+    const signal = new AbortController().signal;
+    const request = { scope: f.scope, workspace: f.workspace, executor: 'agy' as const, signal, runId: 'r', attemptId: 'a', threadId: 't' };
+    await f.write(withAccount('公司 1'));
+    const approved = (await f.load())!;
+    expect(await approved.resolveWorkspace(request)).toEqual({ workdir: f.directory, account: '公司 1' });
+    await f.write(withAccount('personal'));
+    expect(await approved.resolveWorkspace(request)).toEqual({ workdir: f.directory, account: '公司 1' });
+    expect(await (await f.load())!.resolveWorkspace(request)).toEqual({ workdir: f.directory, account: 'personal' });
+    for (const invalid of [ '', ' work', '../work', 'a/b', 'a\nb', '“x”', 'x'.repeat(41), 1, null ]) {
+      await f.write(withAccount(invalid));
+      await expect(f.load(), JSON.stringify(invalid)).rejects.toThrow();
+    }
+  }));
+
   it('rejects a shared, symlinked or device-mismatched review', () => withReview(async f => {
     await f.write({ ...f.document, deviceId: 'not-this-node' });
     await expect(f.load()).rejects.toThrow('Invalid native ACP device review');

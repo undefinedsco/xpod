@@ -17,6 +17,8 @@ export interface AgentSignInOptions {
   attemptId: string;
   target: string;
   executor: AcpRunnerType;
+  /** The owner's name for the account to sign in with, when they gave it one. */
+  account?: string;
   deviceSignal: AbortSignal;
   resolveSource(signal: AbortSignal): Promise<RunApprovalSource | undefined>;
   setWaiting(waiting: boolean): void;
@@ -34,7 +36,7 @@ export interface AgentSignInOptions {
  * after the official client confirmed the login in its scoped native home.
  */
 export function createAgentSignIn(options: AgentSignInOptions): (signal?: AbortSignal) => Promise<boolean> {
-  const { attemptId, target, executor, deviceSignal, resolveSource, pollMs = POLL_MS } = options;
+  const { attemptId, target, executor, account, deviceSignal, resolveSource, pollMs = POLL_MS } = options;
 
   return async promptSignal => {
     const expiresAt = Date.now() + (options.signInMs ?? SIGN_IN_MS);
@@ -86,7 +88,10 @@ export function createAgentSignIn(options: AgentSignInOptions): (signal?: AbortS
     const { retry, ...fields } = request;
     const description: AgentSignInRequest = {
       type: 'agent-sign-in', ...fields,
-      message: retry ? '上一个验证码没有通过，请重新获取后再填一次。' : '执行设备上的登录已失效，登录后任务会继续。',
+      message: [
+        retry ? '上一个验证码没有通过，请重新获取后再填一次。' : '执行设备上的登录已失效，登录后任务会继续。',
+        ...(account ? [ `请登录“${account}”账号。` ] : []),
+      ].join(''),
       ...(retry && { retry }),
     };
     return {

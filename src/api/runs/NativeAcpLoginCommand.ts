@@ -48,7 +48,7 @@ export async function runNativeAcpLoginCommand(args: string[]): Promise<void> {
       signal: AbortSignal.any([cancellation.signal, AbortSignal.timeout(10 * 60_000)]),
     });
     process.stdout.write(executor === 'claude'
-      ? 'Claude reported a claude.ai login for this device\'s approved workspaces. '
+      ? 'Claude reported a claude.ai login for the account this workspace uses. '
         + 'Vendor usage, billing and eligibility remain unverified.\n'
       : 'Native login command finished. Runtime authentication must be verified in its next session.\n');
   } finally {
