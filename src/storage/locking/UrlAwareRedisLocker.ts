@@ -34,7 +34,7 @@ const ACQUIRE = `
     end
     return 0
   end
-  if mode == 'read' and redis.call('hexists', KEYS[1], 'writer') == 1 then return 0 end
+  if mode == 'read' and redis.call('hexists', KEYS[1], 'writer') == 1 then return -1 end
   if mode == 'read' and KEYS[2] and redis.call('exists', KEYS[2]) == 1 then return 0 end
   if mode == 'write' then
     if KEYS[2] then redis.call('del', KEYS[2]) end
@@ -65,6 +65,9 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
   private readonly retryJitter: number;
   private readonly resourceOwners = new Map<string, string>();
   private shuttingDown = false;
+  private outstanding = 0;
+  private drained?: () => void;
+  private disconnecting?: Promise<void>;
 
   public constructor(options: UrlAwareRedisLockerOptions = {}) {
     super();
@@ -94,28 +97,54 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
 
   public async acquire(id: ResourceIdentifier): Promise<void> {
     const owner = randomUUID();
-    await this.claim(`resource:${id.path}`, 'write', owner);
-    this.resourceOwners.set(id.path, owner);
+    this.beginOperation();
+    try {
+      await this.claim(`resource:${id.path}`, 'write', owner);
+      this.resourceOwners.set(id.path, owner);
+    } catch (error) {
+      this.endOperation();
+      throw error;
+    }
   }
 
   public async release(id: ResourceIdentifier): Promise<void> {
     const owner = this.resourceOwners.get(id.path);
     if (!owner) throw new Error('This Redis locker does not own the resource lock');
     this.resourceOwners.delete(id.path);
-    await this.releaseOwner(`resource:${id.path}`, 'write', owner);
+    try { await this.releaseOwner(`resource:${id.path}`, 'write', owner); }
+    finally { this.endOperation(); }
   }
 
   public async finalize(): Promise<void> {
     this.shuttingDown = true;
-    // A premature shutdown preserves held locks; it cannot allow an in-flight writer to race.
-    this.redis.disconnect(false);
+    // Stop retries first. Keep Redis available for in-flight grants and
+    // owner-checked releases, including ancestor locks unwinding on shutdown.
+    this.disconnecting ??= new Promise<void>(resolve => {
+      if (this.outstanding === 0) resolve();
+      else this.drained = resolve;
+    }).then(() => {
+      this.redis.disconnect(false);
+    });
+    await this.disconnecting;
+  }
+
+  private beginOperation(): void {
+    if (this.shuttingDown) throw new Error('Redis locker is shutting down');
+    this.outstanding++;
+  }
+
+  private endOperation(): void {
+    if (--this.outstanding === 0) this.drained?.();
   }
 
   private async withLock<T>(id: ResourceIdentifier, mode: 'read' | 'write', action: (maintainLock: () => void) => PromiseOrValue<T>): Promise<T> {
-    const owner = randomUUID();
-    await this.claim(`rw:${id.path}`, mode, owner);
-    try { return await action(() => undefined); }
-    finally { await this.releaseOwner(`rw:${id.path}`, mode, owner); }
+    this.beginOperation();
+    try {
+      const owner = randomUUID();
+      await this.claim(`rw:${id.path}`, mode, owner);
+      try { return await action(() => undefined); }
+      finally { await this.releaseOwner(`rw:${id.path}`, mode, owner); }
+    } finally { this.endOperation(); }
   }
 
   private async claim(path: string, mode: 'read' | 'write', owner: string): Promise<void> {
@@ -127,7 +156,8 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
       ? `__XPOD_WRITE_WAIT__:{${key}}` : undefined;
     const entry = metadataRequestContext.getStore()?.hierarchyEntryPath;
     const entrant = mode === 'read' && entry !== undefined && path === `rw:${entry}`;
-    const admitAt = performance.now() + (entrant ? ENTRY_DEFERRAL_MS : MAX_READER_DEFERRAL_MS);
+    const started = performance.now();
+    const admitAt = started + (entrant ? ENTRY_DEFERRAL_MS : MAX_READER_DEFERRAL_MS);
     for (let attempt = 0; ; attempt += 1) {
       // Never race an in-flight acquire against cancellation. On success the
       // caller enters withLock's finally before checking the request again.
@@ -136,9 +166,14 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
       // A reader can be nested under an existing read. Bound the preference
       // per caller so such a reader cannot deadlock with a queued writer.
       const keys = hint && (mode === 'write' || performance.now() < admitAt) ? [key, hint] : [key];
-      if (await this.redis.eval(ACQUIRE, keys.length, ...keys, mode, owner) === 1) return;
+      const result = await this.redis.eval(ACQUIRE, keys.length, ...keys, mode, owner);
+      if (result === 1) return;
       if (this.retryCount >= 0 && attempt >= this.retryCount) throw new Error('Redis lock acquisition exhausted');
-      await delay(this.retryDelay + Math.floor(Math.random() * this.retryJitter));
+      // Only -1 identifies a held writer. Keep writer hint renewal and finite
+      // retry budgets unchanged. Sample long waits at most four times a second.
+      const slowRead = mode === 'read' && result === -1 && this.retryCount < 0 && performance.now() - started >= 1000;
+      const interval = slowRead ? Math.max(250, this.retryDelay) : this.retryDelay;
+      await delay(interval + Math.floor(Math.random() * this.retryJitter));
     }
   }
 
