@@ -15,6 +15,7 @@ import type { AgentRuntimeRegistry } from './AgentRuntimeRegistry';
 import { parseRunnerReference, type AcpRunnerType, type DeviceTaskExecutors } from './AgentRuntimeTypes';
 import type { AcpSessionHistoryReadResult } from './AcpSessionHistoryReplay';
 import { LocalAcpRunDevice, type LocalAcpRunDeviceOptions } from './LocalAcpRunDevice';
+import type { NativeLoginSession } from './NativeLoginSession';
 import type { ScheduledLocalRunTransport } from './LocalRunDelivery';
 import { acceptScheduledLocalRun, type EventLocalRunReference, type ScheduledLocalRunReceipt } from './ScheduledLocalRun';
 import type { TaskAgentBinding } from '../tasks/TaskAgentBinding';
@@ -48,6 +49,11 @@ export interface LocalAcpInstallation {
     scope: RunProjectionScope; workspace: string; executor: AcpRunnerType; threadId: string;
     runId: string; attemptId: string; signal: AbortSignal;
   }): Promise<AcpSessionHistoryReadResult>;
+  /** Starts the official login in the approved workspace's native home. Undefined without a verified remote login. */
+  openLogin?(input: {
+    scope: RunProjectionScope; workspace: string; executor: AcpRunnerType; threadId: string;
+    runId: string; attemptId: string; signal: AbortSignal;
+  }): Promise<NativeLoginSession | undefined>;
   close?(): void | Promise<void>;
 }
 
@@ -504,6 +510,7 @@ export class InstalledAcpDevices {
       verifyExecution: installation.verifyExecution && ((workspace, executor, signal) =>
         installation.verifyExecution!({ scope, workspace, executor, signal })),
       hasNativeSession: installation.hasNativeSession && (input => installation.hasNativeSession!({ scope, ...input })),
+      openLogin: installation.openLogin && (input => installation.openLogin!({ scope, ...input })),
       syncNextProjection: async (outbox, dispatch, signal) => {
         const context = await this.resolveContext(scope, signal);
         if (!context) return false;

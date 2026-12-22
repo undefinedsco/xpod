@@ -117,6 +117,8 @@ interface AcpSupervisedScope {
   context: RunExecutionInput['context'];
   localExecution: RunExecutionInput['localExecution'];
   signal: AbortSignal;
+  /** Set only after a completed sign-in: relaunch the attempt this turn already claimed. */
+  continuesAttempt?: true;
 }
 
 interface AcpNativeSessionOwner {
@@ -202,6 +204,11 @@ const SESSION_MCP_REJECTED_REASON =
   'This supervised ACP executor cannot accept MCP servers in its session configuration; '
   + 'remove the MCP servers from the agent configuration before running';
 
+/** Sent after a sign-in when the interrupted prompt had already run tools, so its work is not repeated. */
+const CONTINUE_AFTER_SIGN_IN_PROMPT =
+  'The sign-in expired while you were working and has been renewed. '
+  + 'Continue the previous request from where you stopped; do not repeat steps that already finished.';
+
 /** Official ACP `StopReason` values that represent a completed turn. */
 const COMPLETED_STOP_REASONS: ReadonlySet<StopReason> = new Set([ 'end_turn', 'max_tokens', 'max_turn_requests' ]);
 
@@ -265,7 +272,37 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     yield* this.runTurn(input, false);
   }
 
+  /**
+   * One turn, paused at most once for the owner to sign in again.
+   *
+   * The process that lost its sign-in is fully reclaimed before the owner is
+   * asked. A completed sign-in relaunches the same execution attempt; any other
+   * result reports the original typed failure.
+   */
   private async *runTurn(input: AgentRuntimeRunInput, requireNativeSession: boolean): AsyncIterable<AgentRuntimeEvent> {
+    const signIn = input.localExecution?.signIn;
+    let signInRequired: AgentRuntimeEvent | undefined;
+    let usedTools = false;
+    for await (const event of this.runProcess(input, requireNativeSession)) {
+      if (signIn && event.type === 'error' && event.failureReason === 'sign-in-required') {
+        signInRequired = event;
+        continue;
+      }
+      usedTools ||= event.type === 'activity' || event.type === 'tool_call';
+      yield event;
+    }
+    if (!signIn || !signInRequired) return;
+    const signedIn = !input.signal?.aborted && await signIn(input.signal).catch(() => false);
+    if (input.signal?.aborted) return;
+    if (!signedIn) {
+      yield signInRequired;
+      return;
+    }
+    yield* this.runProcess(usedTools ? { ...input, prompt: CONTINUE_AFTER_SIGN_IN_PROMPT } : input, requireNativeSession, true);
+  }
+
+  private async *runProcess(input: AgentRuntimeRunInput, requireNativeSession: boolean,
+    continuesAttempt = false): AsyncIterable<AgentRuntimeEvent> {
     const { threadId, prompt, config, signal } = input;
 
     if (signal?.aborted) {
@@ -337,6 +374,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         const authorized = await supervised.resolveLaunch({
           runnerType: config.runner.type, runId: input.runId, threadId, workspace: config.workspace,
           worktree: config.worktree, context: input.context, localExecution: input.localExecution, signal: controller.signal,
+          ...(continuesAttempt && { continuesAttempt }),
         });
         if (controller.signal.aborted) return;
         if (!authorized || !this.supervisor) {
@@ -361,7 +399,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         sessionOwner = nativeSession;
         if (sessionOwner) {
           const begin = sessionOwner.store.begin(sessionOwner.attempt);
-          if (begin.status !== 'claimed') throw new Error('ACP execution attempt is no longer available');
+          if (begin.status !== (continuesAttempt ? 'duplicate' : 'claimed')) throw new Error('ACP execution attempt is no longer available');
           previousSession = begin.binding.nativeSessionId;
         }
         if (input.localExecution?.requiresExistingSession && !previousSession) {

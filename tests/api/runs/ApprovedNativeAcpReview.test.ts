@@ -197,6 +197,7 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     // The environment comes from the already bound descriptor, not a fresh read of the review.
     expect(claude.nativeEnvironment?.(path.join(f.directory, 'home'), descriptor)).toEqual({
       CLAUDE_CONFIG_DIR: path.join(f.directory, 'home', '.claude'),
+      CLAUDE_CODE_TMPDIR: path.join(f.directory, 'home', 'tmp'),
       CLAUDE_CODE_EXECUTABLE: canonicalCli,
     });
     expect(claude.rejectSessionMcp).toBe(true);
