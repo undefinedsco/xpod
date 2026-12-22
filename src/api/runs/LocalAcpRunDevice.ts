@@ -25,6 +25,9 @@ import type { ScheduledLocalRunReceipt } from './ScheduledLocalRun';
 import { dropAbandonedSuperAgentControl } from './SuperAgentControlAccess';
 import { formatAcpSuperAgentPrompt, type OpenSuperAgentControl } from './SuperAgentControlContext';
 
+/** Only an upper bound; the request that is waited for ends earlier by itself. */
+const SIGN_IN_WAIT_MS = 60 * 60_000;
+
 export interface LocalAcpRunDeviceOptions {
   storageDir: string;
   scope: RunProjectionScope;
@@ -107,6 +110,8 @@ export class LocalAcpRunDevice {
   /** Launched turns by workspace; a workspace holds at most one. */
   private readonly active = new Map<string, ActiveAcpRun>();
   private readonly running = new Set<Promise<void>>();
+  /** The sign-in the owner is being asked for now, by executor; its login serves every workspace. */
+  private readonly signIns = new Map<AcpRunnerType, Promise<boolean>>();
   private closing?: Promise<void>;
 
   private constructor(private readonly options: LocalAcpRunDeviceOptions, private readonly db: SqliteDatabase,
@@ -315,6 +320,31 @@ export class LocalAcpRunDevice {
     }));
   }
 
+  /** Turns that need the same login wait for one request. If that request ends unanswered, the next turn asks itself. */
+  private async signInOnce(executor: AcpRunnerType, signIn: (signal: AbortSignal) => Promise<boolean>,
+    setWaiting: (waiting: boolean) => void, signal: AbortSignal): Promise<boolean> {
+    let waited = false;
+    try {
+      while (!signal.aborted) {
+        const pending = this.signIns.get(executor);
+        if (!pending) {
+          const own = signIn(signal).catch(() => false).finally(() => this.signIns.delete(executor));
+          this.signIns.set(executor, own);
+          return await own;
+        }
+        if (!waited) setWaiting(waited = true);
+        const ended = new AbortController();
+        const signedIn = await Promise.race([
+          pending, delay(SIGN_IN_WAIT_MS, false, { signal: AbortSignal.any([ signal, ended.signal ]) }).catch(() => false),
+        ]).finally(() => ended.abort());
+        if (signedIn && !signal.aborted) return true;
+      }
+      return false;
+    } finally {
+      if (waited) setWaiting(false);
+    }
+  }
+
   private isActive(active: ActiveAcpRun): boolean {
     return this.active.get(active.workspace) === active;
   }
@@ -411,12 +441,16 @@ export class LocalAcpRunDevice {
         const permissionBridge = approvals && createAgentPermissionBridge({
           ...approvals, detail: { runId, store: this.approvalDetails },
         });
-        const signIn = approvals && openLogin && createAgentSignIn({
+        const ownSignIn = approvals && openLogin && createAgentSignIn({
           ...approvals, executor: runner.type,
           openLogin: loginSignal => openLogin({
             workspace: accepted.seed.workspace, executor: runner.type, threadId: accepted.seed.thread, runId, attemptId, signal: loginSignal,
           }),
         });
+        const signIn = ownSignIn && ((promptSignal?: AbortSignal) => this.signInOnce(
+          runner.type, ownSignIn, approvals.setWaiting,
+          AbortSignal.any([ active.controller.signal, ...(promptSignal ? [ promptSignal ] : []) ]),
+        ));
         control = await this.options.resolveSuperAgentControl?.({
           runId: accepted.runId, taskId: accepted.seed.task, threadId: accepted.seed.thread, workspace: accepted.seed.workspace,
           scope: this.options.scope, context, storageDir: this.options.storageDir,

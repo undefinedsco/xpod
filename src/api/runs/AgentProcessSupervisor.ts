@@ -103,6 +103,8 @@ export interface AgentProcessPolicy {
   readonly workdir: string;
   /** Native session directory. Must resolve inside `bindings.sessionRoot`; created if absent. */
   readonly sessionDir: string;
+  /** Login state this executor shares between workspaces. Must already exist; writable, and disjoint from every other path. */
+  readonly loginDir?: string;
   readonly bindings: {
     readonly workspaceRoot: string;
     readonly sessionRoot: string;
@@ -462,6 +464,7 @@ interface PreparedPolicy {
   readonly sessionRoot: string;
   readonly workdir: string;
   readonly sessionDir: string;
+  readonly loginDir?: string;
   readonly sessionTmp: string;
   readonly readOnlyPaths: readonly string[];
   readonly env: Record<string, string>;
@@ -711,11 +714,12 @@ async function captureCommand(
  *
  * Exported for audit and for the syntax test: a profile is never accepted as evidence of
  * isolation by itself. Deny-by-default, reads limited to verified system locations plus the
- * two bindings, and writes limited to the two bindings.
+ * declared bindings, and writes limited to those bindings.
  */
 export function buildSeatbeltProfile(input: {
   readonly workdir: string;
   readonly sessionDir: string;
+  readonly loginDir?: string;
   readonly readOnlyPaths: readonly string[];
   readonly executablePath: string;
   readonly isolateNetwork: boolean;
@@ -727,6 +731,7 @@ export function buildSeatbeltProfile(input: {
   const writable = [
     `(subpath "${quoteSbpl(input.workdir)}")`,
     `(subpath "${quoteSbpl(input.sessionDir)}")`,
+    ...(input.loginDir === undefined ? [] : [ `(subpath "${quoteSbpl(input.loginDir)}")` ]),
   ];
   const rules: string[] = [
     '(version 1)',
@@ -774,7 +779,7 @@ export function buildSeatbeltProfile(input: {
     );
   }
   rules.push(
-    '; The task workspace and this executor\'s native session directory.',
+    '; The task workspace and this executor\'s native session and login directories.',
     `(allow file-read* ${writable.join(' ')})`,
     `(allow file-write* ${writable.join(' ')})`,
     '',
@@ -796,6 +801,7 @@ function buildBubblewrapArgs(
   input: {
     readonly workdir: string;
     readonly sessionDir: string;
+    readonly loginDir?: string;
     readonly sessionTmp: string;
     readonly executablePath: string;
     readonly readOnlyPaths: readonly string[];
@@ -834,6 +840,9 @@ function buildBubblewrapArgs(
   // approved entries under /tmp are not masked by it.
   args.push('--bind', input.workdir, input.workdir);
   args.push('--bind', input.sessionDir, input.sessionDir);
+  if (input.loginDir !== undefined) {
+    args.push('--bind', input.loginDir, input.loginDir);
+  }
   // The payload path is absolute, so bubblewrap treats it as the command (no shell parsing).
   args.push('--chdir', input.workdir);
   return args;
@@ -968,7 +977,8 @@ export class AgentProcessSupervisor {
       return pin.block;
     }
     const { realPath } = pin.value;
-    if (isContainedIn(realPath, plan.workspaceRoot) || isContainedIn(realPath, plan.sessionRoot)) {
+    const writable = [ plan.workspaceRoot, plan.sessionRoot, ...(plan.loginDir === undefined ? [] : [ plan.loginDir ]) ];
+    if (writable.some((directory) => isContainedIn(realPath, directory))) {
       return this.block('executable-in-writable-root', 'the start check is inside a writable binding', this.capability.technology);
     }
     // The check sees the owner's home and proxy settings, but none of this process's own configuration.
@@ -1049,21 +1059,29 @@ export class AgentProcessSupervisor {
         'workdir and sessionDir must be disjoint so the native session has its own binding',
       );
     }
+    const loginDir = policy.loginDir === undefined ? undefined : this.resolveRoot(policy.loginDir, 'loginDir');
+    if (loginDir && !loginDir.ok) {
+      return loginDir;
+    }
+    const writable = [ workdir.value, sessionDir.value ];
+    if (loginDir) {
+      if (writable.some((directory) => isContainedIn(directory, loginDir.value) || isContainedIn(loginDir.value, directory))) {
+        return this.invalid('path-overlap', 'loginDir must be disjoint from workdir and sessionDir');
+      }
+      writable.push(loginDir.value);
+    }
 
     const executable = this.preparePin(descriptor);
     if (!executable.ok) {
       return executable;
     }
-    if (
-      isContainedIn(executable.value.realPath, workdir.value) ||
-      isContainedIn(executable.value.realPath, sessionDir.value)
-    ) {
+    if (writable.some((directory) => isContainedIn(executable.value.realPath, directory))) {
       return this.invalid(
         'executable-in-writable-root',
         'the pinned executable must not live inside a writable binding; its bytes could change after hashing',
       );
     }
-    if (isContainedIn(launcher, workdir.value) || isContainedIn(launcher, sessionDir.value)) {
+    if (writable.some((directory) => isContainedIn(launcher, directory))) {
       return this.invalid('sandbox-unavailable', 'the sandbox launcher resolves inside a writable binding');
     }
 
@@ -1076,7 +1094,7 @@ export class AgentProcessSupervisor {
       if (executablePaths.has(companionPath)) {
         return this.invalid('invalid-descriptor', 'companion executable pins must be distinct');
       }
-      if (isContainedIn(companionPath, workdir.value) || isContainedIn(companionPath, sessionDir.value)) {
+      if (writable.some((directory) => isContainedIn(companionPath, directory))) {
         return this.invalid('executable-in-writable-root', 'a pinned companion executable is inside a writable binding');
       }
       executablePaths.add(companionPath);
@@ -1107,12 +1125,7 @@ export class AgentProcessSupervisor {
       } catch {
         return this.invalid('invalid-path', 'a declared readOnlyPath does not exist', readOnlyPath);
       }
-      if (
-        isContainedIn(realReadOnly, workdir.value) ||
-        isContainedIn(workdir.value, realReadOnly) ||
-        isContainedIn(realReadOnly, sessionDir.value) ||
-        isContainedIn(sessionDir.value, realReadOnly)
-      ) {
+      if (writable.some((directory) => isContainedIn(realReadOnly, directory) || isContainedIn(directory, realReadOnly))) {
         return this.invalid(
           'path-overlap',
           'a readOnlyPath overlaps a writable binding; mount order would change its semantics',
@@ -1146,6 +1159,7 @@ export class AgentProcessSupervisor {
         sessionRoot: sessionRoot.value,
         workdir: workdir.value,
         sessionDir: sessionDir.value,
+        ...(loginDir && { loginDir: loginDir.value }),
         sessionTmp,
         readOnlyPaths: [...readOnlyPaths],
         env: env.value,
@@ -1336,6 +1350,7 @@ export class AgentProcessSupervisor {
       const profile = buildSeatbeltProfile({
         workdir: policy.workdir,
         sessionDir: policy.sessionDir,
+        loginDir: policy.loginDir,
         readOnlyPaths: policy.readOnlyPaths,
         executablePath: policy.executable.realPath,
         isolateNetwork: policy.isolateNetwork,
@@ -1352,6 +1367,7 @@ export class AgentProcessSupervisor {
     const mountPlan = {
       workdir: policy.workdir,
       sessionDir: policy.sessionDir,
+      loginDir: policy.loginDir,
       sessionTmp: policy.sessionTmp,
       executablePath: policy.executable.realPath,
       readOnlyPaths: policy.readOnlyPaths,
@@ -1514,6 +1530,7 @@ export class AgentProcessSupervisor {
     for (const [ label, target, root ] of [
       [ 'workdir', policy.workdir, policy.workspaceRoot ],
       [ 'sessionDir', policy.sessionDir, policy.sessionRoot ],
+      ...(policy.loginDir === undefined ? [] : [ [ 'loginDir', policy.loginDir, policy.loginDir ] as const ]),
     ] as const) {
       let real: string;
       try {

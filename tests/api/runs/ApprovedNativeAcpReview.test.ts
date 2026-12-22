@@ -198,8 +198,9 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     const canonicalCli = await realpath(cli);
     expect(descriptor.companions).toMatchObject([{ executable: canonicalCli }]);
     // The environment comes from the already bound descriptor, not a fresh read of the review.
-    expect(claude.nativeEnvironment?.(path.join(f.directory, 'home'), descriptor)).toEqual({
+    expect(claude.nativeEnvironment?.(path.join(f.directory, 'home'), descriptor, path.join(f.directory, 'login'))).toEqual({
       CLAUDE_CONFIG_DIR: path.join(f.directory, 'home', '.claude'),
+      CLAUDE_SECURESTORAGE_CONFIG_DIR: path.join(f.directory, 'login'),
       CLAUDE_CODE_TMPDIR: path.join(f.directory, 'home', 'tmp'),
       CLAUDE_CODE_EXECUTABLE: canonicalCli,
     });
@@ -221,7 +222,7 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     expect(await readNativeAcpReviewDocument(root)).toEqual(document);
     const claude = (await f.load())!.executors[0];
     if ('acquire' in claude) throw new Error('The local adapter review must keep its direct file binding');
-    expect(claude.nativeEnvironment?.(path.join(f.directory, 'home'), claude.resolveDescriptor()))
+    expect(claude.nativeEnvironment?.(path.join(f.directory, 'home'), claude.resolveDescriptor(), path.join(f.directory, 'login')))
       .toMatchObject({ ANTHROPIC_MODEL: 'fixture-model' });
     expect(claude.resolveDescriptor().startCheck).toEqual({ executable: cli, sha256: 'd'.repeat(64) });
     // A refused replacement leaves the current approval, and no partial file, in place.
@@ -262,7 +263,7 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
       companions: [{ executable: await realpath(entry) }],
     });
     expect(executor.readOnlyPaths).toContain(path.join(path.dirname(f.directory), 'app', 'node_modules'));
-    expect(executor.nativeEnvironment?.(path.join(f.directory, 'home'), descriptor)).toMatchObject({ DSH_HOME: path.join(f.directory, 'home', '.dsh') });
+    expect(executor.nativeEnvironment?.(path.join(f.directory, 'home'), descriptor, path.join(f.directory, 'login'))).toMatchObject({ DSH_HOME: path.join(f.directory, 'home', '.dsh') });
     expect(executor.loginArgs).toBeUndefined();
     expect(executor.rejectSessionMcp).toBe(true);
     const signal = new AbortController().signal;

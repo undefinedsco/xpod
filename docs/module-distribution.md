@@ -41,7 +41,7 @@ xpod task dispatch "<任务>" --workspace <工作区 URL> --runner acp:claude --
 - **启动检查**：`--start-check <程序>` 登记所有者自己的检查程序。每次启动 Claude 前（包括登录、能力探测和历史读取），Xpod 先在沙箱外运行它，退出码不是 `0`、超过 5 分钟或文件摘要已变化时都不启动。它对应审批条目中可选的 `startCheck`（`executable` 与 `sha256`）。Claude 沿用启动 `xpod worker` 时的代理环境变量。
 - **接单**：只接受 `executionDeviceId` 等于本机 id 的任务。目录未批准、模型不符或执行器不受支持时，任务标为 `blocked` 并写明原因；批准后自动继续。每个派单对应一个固定的本机任务编号，重启不会重复执行。
 - **回写**：任务状态和 Claude 的最后一段回复（最多 4000 字符）写入所有者 Pod 中该任务的 `notes`。登录密钥不写入 Pod 和批准文件。
-- **登录**：需要带 client credentials 的 `xpod auth login`。Claude 登录失效时走[手机登录审批](external-agent-executors.md#32-claude-code)，每个批准的目录各登录一次。
+- **登录**：需要带 client credentials 的 `xpod auth login`。Claude 登录失效时走[手机登录审批](external-agent-executors.md#32-claude-code)，所有批准的目录共用一次登录。
 - **版本**：需要包含 `agent-worker` 的 `api` 模块。已安装较早版本时先执行 `xpod module install api`；较早版本不认识这个命令，会按 API 服务启动。发布时先发 `api` 模块，再发 CLI。
 
 设备操作者可在本机终端使用 `xpod api agent-login --help` 查看登录参数。选择正在使用的审批文件，并填写其中已审核的设备、WebID、Pod、工作区和执行器。若设备范围正被 Local API 使用，请在停止该 Local 运行实例后登录。登录期间持有与执行器相同的写入锁。
@@ -50,7 +50,7 @@ xpod task dispatch "<任务>" --workspace <工作区 URL> --runner acp:claude --
 
 使用 `bun scripts/claude-acp/pack-preview.ts` 可从已独立审核的适配器成员生成私有验证归档。命令参数为 `--output`、`--package-version`、`--adapter-version`、`--adapter` 和 `--sha256`。预览归档用于本地验证，正式分发还需要原件来源与发行许可。
 
-Claude 登录通过已审核的适配器调用官方 CLI。用户直接在终端完成授权。登录使用临时工作目录，并与后续 ACP 会话共用私有原生目录和 `CLAUDE_CONFIG_DIR`。独立安装模式下，Xpod 从同一次启动审核的文件记录设置 `CLAUDE_CODE_EXECUTABLE`，包括登录状态读取、会话恢复和历史读取。
+Claude 登录通过已审核的适配器调用官方 CLI。用户直接在终端完成授权。登录使用临时工作目录，并与后续 ACP 会话共用私有原生目录和 `CLAUDE_CONFIG_DIR`；登录另存于各工作区共用的私有登录目录（`CLAUDE_SECURESTORAGE_CONFIG_DIR`）。独立安装模式下，Xpod 从同一次启动审核的文件记录设置 `CLAUDE_CODE_EXECUTABLE`，包括登录状态读取、会话恢复和历史读取。
 
 独立安装模式拒绝带有会话 MCP 配置的回合，并在启动适配器或占用执行尝试前返回原因。官方适配器在这种模式下会把会话 MCP 配置转换为 CLI 参数，环境变量和请求头可能进入进程参数。[Claude ACP 0.112.0 独立安装说明](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.112.0/README.md#standalone-executables)
 

@@ -127,7 +127,7 @@ async function allowDirectory(root: string, requested: string, options: {
     '  runner            acp:claude',
     ...(claude.model ? [ `  model             ${claude.model}` ] : []),
     ...(claude.startCheck ? [ `  start check       ${pinnedPath(claude.startCheck)}` ] : []),
-    'Claude signs in separately for each approved directory. The first task asks you to do that from LinX.',
+    'Claude signs in once for all approved directories. The first task asks you to do that from LinX.',
   ].join('\n'));
 }
 

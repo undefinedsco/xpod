@@ -153,6 +153,10 @@ describe.skipIf(process.platform === 'win32')('native Claude login completion re
     // The login adds TERM for the interactive client; everything else is identical.
     const { TERM: _term, ...loginEnvironment } = interactive.env;
     expect(readback.env).toEqual(loginEnvironment);
+    // The login itself lands outside this workspace's native home, where every workspace finds it.
+    expect(interactive.loginDir).toBe(interactive.env.CLAUDE_SECURESTORAGE_CONFIG_DIR);
+    expect(readback.loginDir).toBe(interactive.loginDir);
+    expect(path.relative(interactive.sessionDir, interactive.loginDir!)).toMatch(/^\.\./u);
     expect(interactive.env.TERM).toBe('xterm-256color');
     expect(readback.envAllowlist).toEqual(interactive.envAllowlist);
     expect(readback.bindings).toEqual(interactive.bindings);

@@ -222,11 +222,12 @@ describe('owner sign-in request', () => {
 describe.skipIf(process.platform === 'win32')('a device turn that lost its sign-in', () => {
   const scope = { webId: 'https://id.example.test/owner#me', podIri: 'https://pod.example.test/owner/', deviceId: 'mini' };
   const workspace = `${scope.podIri}work/`;
+  const otherWorkspace = `${scope.podIri}other-work/`;
 
   async function device() {
     const root = temporaryRoot();
-    const workdir = path.join(root, 'approved-workspace');
-    fs.mkdirSync(workdir);
+    const workdirs = new Map([ workspace, otherWorkspace ].map((iri, index) => [ iri, path.join(root, `approved-workspace-${index}`) ]));
+    for (const workdir of workdirs.values()) fs.mkdirSync(workdir);
     const file = (name: string, body: string) => {
       const executable = path.join(root, name);
       fs.writeFileSync(executable, body, { mode: 0o755 });
@@ -235,10 +236,11 @@ describe.skipIf(process.platform === 'win32')('a device turn that lost its sign-
     const adapter = file('claude-agent-acp', `#!${process.execPath}
 ${LOGIN_PROGRAM}
 const home = process.env.CLAUDE_CONFIG_DIR;
-const marker = home && path.join(home, 'signed-in');
+const logins = process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
+const marker = logins && path.join(logins, 'signed-in');
 const command = process.argv.slice(2).join(' ');
 if (command === '--cli auth login') {
-  login(${JSON.stringify(LOGIN_URL)}, () => {}, () => { fs.mkdirSync(home, { recursive: true }); fs.writeFileSync(marker, ''); });
+  login(${JSON.stringify(LOGIN_URL)}, () => {}, () => { fs.writeFileSync(marker, ''); });
 } else if (command === '--cli auth status') {
   const loggedIn = fs.existsSync(marker);
   process.stdout.write(JSON.stringify({ loggedIn, authMethod: 'claude.ai', configDirectory: home }));
@@ -253,7 +255,10 @@ if (command === '--cli auth login') {
     const installation = await createReviewedAcpInstallation({
       storageRoot: path.join(root, 'private'),
       executors: [ reviewedClaudeAcpExecutor({ adapter, cli: file('claude', '#!/bin/sh\nexit 0\n'), version: '1.2.3' }) ],
-      resolveWorkspace: async input => input.workspace === workspace ? { workdir } : undefined,
+      resolveWorkspace: async input => {
+        const workdir = workdirs.get(input.workspace);
+        return workdir ? { workdir } : undefined;
+      },
       resolveContext: async () => context, supervisor: { launch },
     });
     cleanups.push(() => installation.close?.());
@@ -280,9 +285,9 @@ if (command === '--cli auth login') {
       }),
     });
     cleanups.push(() => opened.close());
-    const run = (id: string) => opened.accept({
+    const run = (id: string, target = workspace) => opened.accept({
       requestId: id, runId: `task/example/2026/12/22/runs.ttl#${id}`, targetDeviceId: scope.deviceId, body: 'native',
-      projection: { workspace, thread: `${scope.podIri}.data/task/example/index.ttl#thread`, runner: 'acp:claude', createdAt: 1 },
+      projection: { workspace: target, thread: `${scope.podIri}.data/task/example/index.ttl#thread${[ ...workdirs.keys() ].indexOf(target)}`, runner: 'acp:claude', createdAt: 1 },
     }, scope);
     return { root, launch, pod, statuses, text, run, opened };
   }
@@ -304,6 +309,34 @@ if (command === '--cli auth login') {
     f.run('run_two');
     await vi.waitFor(() => expect(f.text.join('')).toBe('loaded:native'), { timeout: 15_000 });
     expect(f.pod.published).toHaveLength(2);
+  }, 40_000);
+
+  it('asks once for two workspaces and keeps their native homes apart', async () => {
+    const f = await device();
+    const receipts = [ f.run('run_one'), f.run('run_two', otherWorkspace) ];
+    await vi.waitFor(() => expect(f.statuses.filter(status => status === 'waiting_input')).toHaveLength(2), { timeout: 15_000 });
+    expect(f.pod.published).toHaveLength(1);
+    // Only the turn that published the request reads the answer, whichever turn that was.
+    for (const receipt of receipts) await f.pod.decide(0, receipt.attemptId, { code: GOOD_CODE });
+    await vi.waitFor(() => expect(f.statuses.filter(status => status === 'completed')).toHaveLength(2), { timeout: 15_000 });
+    expect(f.pod.published).toHaveLength(1);
+
+    const turns = f.launch.mock.calls.map(([ policy ]) => policy)
+      .filter(policy => policy.workdir.includes('approved-workspace-'));
+    const distinct = (values: (string | undefined)[]) => new Set(values).size;
+    expect(distinct(turns.map(policy => policy.loginDir))).toBe(1);
+    expect(distinct(turns.map(policy => policy.env.CLAUDE_CONFIG_DIR))).toBe(2);
+    expect(distinct(turns.map(policy => policy.sessionDir))).toBe(2);
+  }, 40_000);
+
+  it('lets the other workspace ask for itself when the first request is declined', async () => {
+    const f = await device();
+    const receipts = [ f.run('run_one'), f.run('run_two', otherWorkspace) ];
+    await vi.waitFor(() => expect(f.statuses.filter(status => status === 'waiting_input')).toHaveLength(2), { timeout: 15_000 });
+    for (const receipt of receipts) await f.pod.decide(0, receipt.attemptId, { outcome: 'rejected' });
+    await vi.waitFor(() => expect(f.pod.published).toHaveLength(2), { timeout: 15_000 });
+    for (const receipt of receipts) await f.pod.decide(1, receipt.attemptId, { code: GOOD_CODE });
+    await vi.waitFor(() => expect(f.statuses).toEqual(expect.arrayContaining([ 'failed', 'completed' ])), { timeout: 15_000 });
   }, 40_000);
 
   it('fails with the typed sign-in cause when the owner declines', async () => {

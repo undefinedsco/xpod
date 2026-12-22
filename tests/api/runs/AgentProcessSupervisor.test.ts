@@ -285,6 +285,18 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
     expect(result.code).toBe('path-overlap');
   });
 
+  it('blocks a login directory that is missing or overlaps another writable binding', async () => {
+    const workspace = makeWorkspace();
+    const nested = path.join(workspace.sessionDir, 'login');
+    fs.mkdirSync(nested, { recursive: true });
+    for (const [ loginDir, code ] of [
+      [ nested, 'path-overlap' ], [ workspace.workdir, 'path-overlap' ], [ workspace.workspaceRoot, 'path-overlap' ],
+      [ path.join(workspace.siblingDir, 'missing'), 'invalid-path' ],
+    ]) {
+      expect(blocked(await policySupervisor().launch(fixturePolicy(workspace, { loginDir }))).code).toBe(code);
+    }
+  });
+
   it('blocks an environment key outside the reviewed allowlist', async () => {
     const workspace = makeWorkspace();
     const policy = fixturePolicy(workspace);
@@ -793,6 +805,29 @@ describe.runIf(HOST_CAPABILITY.supported)('AgentProcessSupervisor real launch', 
     expect(stderr).toContain('[redacted]');
     expect(stderr).toContain('noise-line-399');
   }, 60_000);
+
+  it('lets the payload write the shared login directory but nothing beside it', async (ctx) => {
+    const workspace = makeWorkspace();
+    const loginDir = path.join(workspace.siblingDir, 'login');
+    fs.mkdirSync(loginDir);
+    const executable = path.join(workspace.siblingDir, 'login-writer');
+    fs.writeFileSync(executable, `#!/bin/sh
+[ "$1" = --version ] && { echo 'login-writer 1'; exit 0; }
+mkdir "${loginDir}/.lock" && echo state > "${loginDir}/state" || exit 3
+( echo escaped > "${workspace.siblingDir}/escaped" ) 2>/dev/null && exit 4
+exit 0
+`, { mode: 0o755 });
+    const launch = await launchOnThisHost(ctx, workspace, fixturePolicy(workspace, {
+      loginDir,
+      descriptor: {
+        id: 'login-writer', executable, sha256: sha256(executable), args: [], version: { args: [ '--version' ], expected: 'login-writer 1' },
+      },
+    }));
+    if (!launch) return;
+    await expect(launch.completed).resolves.toMatchObject({ code: 0 });
+    expect(fs.readFileSync(path.join(loginDir, 'state'), 'utf8')).toBe('state\n');
+    expect(fs.existsSync(path.join(workspace.siblingDir, 'escaped'))).toBe(false);
+  });
 
   it('runs the owner start check outside the sandbox before each launch and launches nothing when it refuses', async (ctx) => {
     if (!HOST_CAPABILITY.supported) return ctx.skip();
