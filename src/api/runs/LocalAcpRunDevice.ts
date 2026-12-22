@@ -5,6 +5,7 @@ import { getLoggerFor } from 'global-logger-factory';
 import { getSqliteRuntime, type SqliteDatabase } from '../../storage/SqliteRuntime';
 import type { StoreContext } from '../chatkit/store';
 import { createAgentPermissionBridge } from './AgentPermissionBridge';
+import { createAgentSignIn } from './AgentSignInBridge';
 import { ApprovalDetailStore } from './ApprovalDetailStore';
 import type { ApprovalDetail } from './ApprovalRequestDetail';
 import type { AgentRuntimeRegistry } from './AgentRuntimeRegistry';
@@ -12,6 +13,7 @@ import { parseRunnerReference, usesXpodModels, type AcpRunnerType, type AgentRun
   type ParsedRunnerSelection } from './AgentRuntimeTypes';
 import { LocalRunDispatchStore, type LocalRunDispatch, type LocalRunDispatchReceipt, type LocalRunProjectionSeed,
   type PendingLocalRunDispatch } from './LocalRunDispatchStore';
+import type { NativeLoginSession } from './NativeLoginSession';
 import { LocalStorageLock } from './PiDurableStorageLock';
 import { fingerprintWorkspace, localWorkspaceDirectory } from './WorkspaceFingerprint';
 import { sharedRunActivity, type RunActivityRegistry } from './RunActivityRegistry';
@@ -32,6 +34,10 @@ export interface LocalAcpRunDeviceOptions {
   hasNativeSession?(input: {
     workspace: string; executor: AcpRunnerType; threadId: string; runId: string; attemptId: string; signal: AbortSignal;
   }): Promise<boolean>;
+  /** Starts the official login of an executor that lost its sign-in. */
+  openLogin?(input: {
+    workspace: string; executor: AcpRunnerType; threadId: string; runId: string; attemptId: string; signal: AbortSignal;
+  }): Promise<NativeLoginSession | undefined>;
   syncNextProjection(outbox: RunProjectionOutbox, dispatch: LocalRunDispatchStore, signal: AbortSignal): Promise<boolean>;
   resolveCancellation?(run: LocalRunDispatchReceipt, signal: AbortSignal): Promise<boolean>;
   resolveApprovals?(run: Pick<LocalRunDispatchReceipt, 'runId' | 'attemptId'>, signal: AbortSignal): Promise<RunApprovalSource | undefined>;
@@ -391,17 +397,25 @@ export class LocalAcpRunDevice {
       }
       if (!signal.aborted) await this.checkActiveAuthority(active);
       if (!signal.aborted && !active.stopped) {
-        const resolveApprovals = this.options.resolveApprovals;
-        const permissionBridge = resolveApprovals && createAgentPermissionBridge({
+        const { resolveApprovals, openLogin } = this.options;
+        const approvals = resolveApprovals && {
           attemptId, target: resolveDataResource(this.options.scope.podIri, runId), deviceSignal: active.controller.signal,
-          resolveSource: approvalSignal => resolveApprovals({ runId, attemptId }, approvalSignal),
-          detail: { runId, store: this.approvalDetails },
-          setWaiting: waiting => {
+          resolveSource: (approvalSignal: AbortSignal) => resolveApprovals({ runId, attemptId }, approvalSignal),
+          setWaiting: (waiting: boolean) => {
             if (!this.isActive(active) || active.controller.signal.aborted) return;
             const status = waiting ? 'waiting_input' : 'running';
             this.outbox.reconcileNativeStatus({ runId, status, updatedAt: Date.now() / 1_000 });
             this.kick();
           },
+        };
+        const permissionBridge = approvals && createAgentPermissionBridge({
+          ...approvals, detail: { runId, store: this.approvalDetails },
+        });
+        const signIn = approvals && openLogin && createAgentSignIn({
+          ...approvals, executor: runner.type,
+          openLogin: loginSignal => openLogin({
+            workspace: accepted.seed.workspace, executor: runner.type, threadId: accepted.seed.thread, runId, attemptId, signal: loginSignal,
+          }),
         });
         control = await this.options.resolveSuperAgentControl?.({
           runId: accepted.runId, taskId: accepted.seed.task, threadId: accepted.seed.thread, workspace: accepted.seed.workspace,
@@ -432,7 +446,8 @@ export class LocalAcpRunDevice {
             confirmTurnCompleted: () => { completed = true; },
             ...(superAgentControl ? { superAgentControl } : {}),
             ...(modelAccess && { modelAccess: { baseUrl: modelAccess.baseUrl, token: modelAccess.token, model: modelAccess.model } }),
-            ...(accepted.seed.continueFrom && { requiresExistingSession: true }), ...(permissionBridge && { permissionBridge }) },
+            ...(accepted.seed.continueFrom && { requiresExistingSession: true }), ...(permissionBridge && { permissionBridge }),
+            ...(signIn && { signIn }) },
         })) {
           if (event.type === 'activity') activity.recordOperation(runId, event.output);
           if (event.type === 'error') {

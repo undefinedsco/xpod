@@ -41,7 +41,8 @@ interface AgentPermissionOptions {
 /** Delivers explicit owner decisions only to the ACP prompt that requested them. */
 export function createAgentPermissionBridge(options: AgentPermissionOptions): AcpPermissionBridge {
   const { attemptId, deviceSignal, pollMs = POLL_MS } = options;
-  const seen = new Set<string | number>();
+  // By approval ID: a turn that resumes after a sign-in restarts its request numbers.
+  const seen = new Set<string>();
   const awaitingWrite = new WeakMap<AcpPermissionRequest, string>();
   let pending = 0;
   let publication = Promise.resolve();
@@ -50,8 +51,8 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
     async requestPermission(request, promptSignal) {
       const allow = request.options.filter(option => option.kind === 'allow_once');
       if (allow.length !== 1 || request.options.filter(option => option.optionId === allow[0].optionId).length !== 1 ||
-          seen.has(request.requestId) || promptSignal.aborted || deviceSignal.aborted) return CANCELLED;
-      seen.add(request.requestId);
+          seen.has(approvalIdFor(request, attemptId)) || promptSignal.aborted || deviceSignal.aborted) return CANCELLED;
+      seen.add(approvalIdFor(request, attemptId));
       const approvalMs = options.approvalMs ?? APPROVAL_MS;
       const signal = AbortSignal.any([promptSignal, deviceSignal, AbortSignal.timeout(approvalMs)]);
       const createdAt = Date.now();

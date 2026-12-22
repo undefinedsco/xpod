@@ -106,6 +106,8 @@ export interface RunExecutionInput {
     attemptId: string;
     requiresExistingSession?: true;
     permissionBridge?: AcpPermissionBridge;
+    /** Asks the owner to sign the executor in again. True only after the official client confirmed the login. */
+    signIn?(signal?: AbortSignal): Promise<boolean>;
     /** Optional neutral SuperAgent control binding for `acp:*` SuperAgent runs. */
     superAgentControl?: SuperAgentControlBinding;
     /** This Run's model relay, for executors that use the owner's Xpod models. */
