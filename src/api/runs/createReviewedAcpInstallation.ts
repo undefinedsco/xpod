@@ -59,7 +59,7 @@ interface ReviewedExecutor extends NativeHomeSpec, Pick<ReviewedAcpExecutor, 'lo
   descriptor: AgentExecutableDescriptor;
   readOnlyPaths: readonly string[];
 }
-type NativeHomeSpec = Pick<ReviewedAcpExecutor, 'nativeEnvironment' | 'sharesLogin' | 'prepareHome'>;
+type NativeHomeSpec = Pick<ReviewedAcpExecutor, 'proxy' | 'nativeEnvironment' | 'sharesLogin' | 'prepareHome'>;
 type LaunchInput = Parameters<NonNullable<AcpAgentRuntimeOptions['supervised']>['resolveLaunch']>[0];
 
 export interface ReviewedAcpExecutor {
@@ -78,6 +78,8 @@ export interface ReviewedAcpExecutor {
    * workspaces that use one account, so it may only hold login state. Other clients get no access to it.
    */
   sharesLogin?: true;
+  /** The owner's proxy for every start of this client, including its login; the host's proxy settings when absent. */
+  proxy?: string;
   /** Adds only reviewed environment values for the exact descriptor already bound for this launch. */
   nativeEnvironment?(home: string, descriptor: AgentExecutableDescriptor, loginDir: string): Record<string, string>;
   /** Puts the program-owned files of the native home in place before every start in it. */
@@ -107,7 +109,7 @@ export function reviewedAgyAcpExecutor(executable: TrustedAgyExecutable, readOnl
 export function reviewedClaudeAcpExecutor(bundle: ReviewedClaudeAcpBundle, readOnlyPaths: readonly string[] = []): ReviewedAcpExecutor {
   const reviewed = structuredClone(bundle);
   return {
-    id: 'claude', readOnlyPaths,
+    id: 'claude', readOnlyPaths, proxy: reviewed.proxy,
     rejectSessionMcp: reviewed.cliSource === 'installed',
     resolveDescriptor: () => claudeAcpDescriptor(reviewed),
     loginArgs: ['--cli', 'auth', 'login'],
@@ -157,7 +159,7 @@ export function reviewedCodexAcpExecutor(bundle: ReviewedCodexAcpBundle, readOnl
   const reviewed = structuredClone(bundle);
   const cliArgs = (...args: string[]) => [ codexAcpFiles(codexAcpDescriptor(reviewed)).entry, 'cli', ...args ];
   return {
-    id: 'codex',
+    id: 'codex', proxy: reviewed.proxy,
     get readOnlyPaths() {
       return [ ...readOnlyPaths, codexAcpFiles(codexAcpDescriptor(reviewed)).packageManifest ];
     },
@@ -447,8 +449,8 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
     // A history read needs the same signed-off executable and a successful
     // probe; an unavailable executor never starts a client for display either.
     if (readOnlyPaths && capability.status === 'available') {
-      const { nativeEnvironment, sharesLogin, prepareHome, loginArgs, loginStatus, remoteLogin } = executor;
-      reviewed.set(id, { descriptor, readOnlyPaths, nativeEnvironment, sharesLogin, prepareHome, loginArgs, loginStatus, remoteLogin });
+      const { proxy, nativeEnvironment, sharesLogin, prepareHome, loginArgs, loginStatus, remoteLogin } = executor;
+      reviewed.set(id, { descriptor, readOnlyPaths, proxy, nativeEnvironment, sharesLogin, prepareHome, loginArgs, loginStatus, remoteLogin });
     }
     registrations.push({
       id,
@@ -715,7 +717,7 @@ function processPolicy(descriptor: AgentExecutableDescriptor, readOnlyPaths: rea
   const env = executor.nativeEnvironment?.(sessionDir, descriptor, loginDir) ?? {};
   return {
     descriptor, workdir, sessionDir, ...(executor.sharesLogin && { loginDir }), bindings: { workspaceRoot: workdir, sessionRoot: sessionDir },
-    readOnlyPaths, env, envAllowlist: Object.keys(env),
+    readOnlyPaths, env, envAllowlist: Object.keys(env), ...(executor.proxy && { proxy: executor.proxy }),
   };
 }
 

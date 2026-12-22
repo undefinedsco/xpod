@@ -161,14 +161,25 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
     await writeFile(codexCli, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     await expect(allowCodex()).rejects.toThrow('is a script');
     await writeFile(codexCli, 'codex');
-    await allowCodex('--account', '公司');
+    const codexProxy = async () => (await readNativeAcpReviewDocument(workerRoot))!.executors.find(({ id }) => id === 'codex')?.proxy;
+    await allowCodex('--account', '公司', '--proxy', 'http://127.0.0.1:7897');
+    // Approving again keeps the proxy until it is changed or cleared, and a refused one changes nothing.
+    await allowCodex();
+    await expect(allowCodex('--proxy', 'http://user:secret@127.0.0.1:7897')).rejects.toThrow('without a user name, password');
+    expect(await codexProxy()).toBe('http://127.0.0.1:7897');
+    await allowCodex('--proxy', 'default');
+    expect(await codexProxy()).toBeUndefined();
+    await allowCodex('--proxy', 'http://127.0.0.1:7897');
     const both = (await readNativeAcpReviewDocument(workerRoot))!;
     expect(both.executors.map(({ id }) => id).sort()).toEqual([ 'claude', 'codex' ]);
     expect(both.scopes[0].workspaces.filter(entry => entry.uri === workspace).map(({ executor, account }) => [ executor, account ]))
       .toEqual([ [ 'claude', undefined ], [ 'codex', '公司' ] ]);
     const forCodex = await dispatch({ title: 'For Codex', runner: 'acp:codex' });
     await pollUntil(async () => expect((await load(forCodex)).status, reports.join('\n')).toBe('completed'));
-    expect(launch.mock.calls.some(([ policy ]) => policy.env.CODEX_PATH === codexCli)).toBe(true);
+    const proxiesOf = (codex: boolean) => new Set(launch.mock.calls
+      .filter(([ policy ]) => (policy.env.CODEX_PATH === codexCli) === codex).map(([ policy ]) => policy.proxy));
+    expect(proxiesOf(true)).toEqual(new Set([ 'http://127.0.0.1:7897' ]));
+    expect(proxiesOf(false)).toEqual(new Set([ undefined ]));
 
     // Withdrawing the offer stops the work that is still waiting for the owner.
     const cancelled = await dispatch({ title: 'Cancelled', instruction: 'fixture-request-permission: write' });

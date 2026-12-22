@@ -20,18 +20,18 @@ import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 const POLL_INTERVAL_MS = 15_000;
 const CLAUDE_ADAPTER = 'claude-agent-acp';
 const CODEX_ADAPTER = 'codex-acp';
-/** Returns a directory to the account that has no name. */
-const DEFAULT_ACCOUNT = 'default';
+/** Returns a directory to the account that has no name, or an executor to this machine's proxy settings. */
+const DEFAULT_CHOICE = 'default';
 
 const usage = [
   'xpod worker                      Run tasks your Pod offers to this machine',
-  'xpod worker allow <directory>    Approve a directory for Claude, or for Codex with --executor codex [--account <name>] [--workspace <URL>] [--model <id>] [--adapter <path>] [--cli <path>] [--node <path>] [--start-check <path>]',
+  'xpod worker allow <directory>    Approve a directory for Claude, or for Codex with --executor codex [--account <name>] [--workspace <URL>] [--model <id>] [--adapter <path>] [--cli <path>] [--node <path>] [--start-check <path>] [--proxy <URL>]',
   'xpod worker remove <directory>   Withdraw that approval',
   'xpod worker status               Show this machine\'s id and approved directories',
 ].join('\n');
 
 type ReviewedExecutor = NativeAcpReviewDocument['executors'][number];
-interface ExecutorOptions { model?: string; adapter?: string; cli?: string; node?: string; 'start-check'?: string }
+interface ExecutorOptions { model?: string; adapter?: string; cli?: string; node?: string; 'start-check'?: string; proxy?: string }
 
 /** The executors a worker can run, each with the review that pins what the owner has installed. */
 const EXECUTORS = {
@@ -48,7 +48,7 @@ export async function runAgentWorkerCommand(args: string[], root = agentWorkerRo
   try {
     parsed = parseArgs({ args, allowPositionals: true, options: {
       account: { type: 'string' }, workspace: { type: 'string' }, model: { type: 'string' }, adapter: { type: 'string' }, cli: { type: 'string' },
-      executor: { type: 'string' }, node: { type: 'string' }, 'start-check': { type: 'string' },
+      executor: { type: 'string' }, node: { type: 'string' }, 'start-check': { type: 'string' }, proxy: { type: 'string' },
       help: { type: 'boolean' },
     } });
   } catch {
@@ -133,7 +133,7 @@ async function allowDirectory(root: string, requested: string, options: {
   const uri = options.workspace ? normalizeVerifiedPodRoot(options.workspace) : existing?.uri ?? defaultWorkspaceUri(login.podIri, directory);
   const { account: previousAccount, ...kept } = existing ?? {};
   const requestedAccount = options.account?.trim().normalize('NFC');
-  const account = requestedAccount === DEFAULT_ACCOUNT ? undefined : requestedAccount ?? previousAccount;
+  const account = requestedAccount === DEFAULT_CHOICE ? undefined : requestedAccount ?? previousAccount;
   scope.workspaces = [
     ...scope.workspaces.filter(entry => entry !== existing),
     { ...kept, uri, directory, executor, ...(account !== undefined && { account }) },
@@ -144,9 +144,10 @@ async function allowDirectory(root: string, requested: string, options: {
     `  workspace         ${uri}`,
     `  execution device  ${document.deviceId}`,
     `  runner            acp:${executor}`,
-    `  account           ${account ?? DEFAULT_ACCOUNT}`,
+    `  account           ${account ?? DEFAULT_CHOICE}`,
     ...(reviewed.model ? [ `  model             ${reviewed.model}` ] : []),
     ...(reviewed.startCheck ? [ `  start check       ${pinnedPath(reviewed.startCheck)}` ] : []),
+    ...(reviewed.proxy ? [ `  proxy             ${reviewed.proxy} (every directory approved for ${label})` ] : []),
     `Directories with the same account share one ${label} sign-in. The first task asks you to do that from LinX.`,
   ].join('\n'));
 }
@@ -174,9 +175,10 @@ async function printStatus(root: string): Promise<void> {
   }
   print([
     `Execution device  ${document.deviceId}`,
-    ...document.executors.map(({ id, version, model }) => `acp:${id}  ${version}${model ? `, model ${model}` : ''}`),
+    ...document.executors.map(({ id, version, model, proxy }) =>
+      `acp:${id}  ${version}${model ? `, model ${model}` : ''}${proxy ? `, proxy ${proxy}` : ''}`),
     ...workspaces.map(({ directory, uri, executor, account }) =>
-      `${directory}\n  ${uri} (acp:${executor}, account ${account ?? DEFAULT_ACCOUNT})`),
+      `${directory}\n  ${uri} (acp:${executor}, account ${account ?? DEFAULT_CHOICE})`),
   ].join('\n'));
 }
 
@@ -193,7 +195,7 @@ async function reviewedClaude(options: ExecutorOptions, previous?: ReviewedExecu
   const [ adapter, cli ] = [ pinFile(adapterPath), pinFile(cliPath) ];
   const version = await versionOf(adapterPath, [ '--version' ]);
   claudeAcpDescriptor({ adapter, cli, version, cliSource: 'installed' });
-  return { id: 'claude', version, adapter, cli, cliSource: 'installed', ...modelAndStartCheck(options, previous) };
+  return { id: 'claude', version, adapter, cli, cliSource: 'installed', ...startOptions(options, previous) };
 }
 
 async function reviewedCodex(options: ExecutorOptions, previous?: ReviewedExecutor): Promise<ReviewedExecutor> {
@@ -212,13 +214,17 @@ async function reviewedCodex(options: ExecutorOptions, previous?: ReviewedExecut
   // The files are checked before anything of them runs.
   const { executable, args } = codexAcpDescriptor({ node, entry, cli, version: 'unread' });
   const version = await versionOf(executable, [ ...args, '--version' ]);
-  return { id: 'codex', version, node, entry, cli, ...modelAndStartCheck(options, previous) };
+  return { id: 'codex', version, node, entry, cli, ...startOptions(options, previous) };
 }
 
-function modelAndStartCheck(options: ExecutorOptions, previous?: ReviewedExecutor) {
+function startOptions(options: ExecutorOptions, previous?: ReviewedExecutor) {
   const model = options.model ?? previous?.model;
   const checkPath = options['start-check'] ? path.resolve(options['start-check']) : pinnedPath(previous?.startCheck);
-  return { ...(model && { model }), ...(checkPath && { startCheck: pinFile(checkPath) }) };
+  const requestedProxy = options.proxy?.trim();
+  const proxy = requestedProxy === DEFAULT_CHOICE ? undefined : requestedProxy ?? previous?.proxy;
+  return {
+    ...(model && { model }), ...(checkPath && { startCheck: pinFile(checkPath) }), ...(proxy !== undefined && { proxy }),
+  };
 }
 
 function isWorkerExecutor(value: string): value is keyof typeof EXECUTORS {

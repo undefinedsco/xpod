@@ -105,6 +105,16 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     }
   }));
 
+  it('starts AGY with the proxy of its review', () => withReview(async f => {
+    const load = async (proxy?: unknown) => {
+      await f.write({ ...f.document, executors: [{ ...f.document.executors[0], proxy }] });
+      return (await f.load())!.executors[0];
+    };
+    expect(await load()).toMatchObject({ id: 'agy', proxy: undefined });
+    expect(await load('http://127.0.0.1:7897')).toMatchObject({ id: 'agy', proxy: 'http://127.0.0.1:7897' });
+    await expect(load('http://user:secret@127.0.0.1:7897')).rejects.toThrow('without a user name, password');
+  }));
+
   it('rejects a shared, symlinked or device-mismatched review', () => withReview(async f => {
     await f.write({ ...f.document, deviceId: 'not-this-node' });
     await expect(f.load()).rejects.toThrow('Invalid native ACP device review');
@@ -231,7 +241,7 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     const cli = path.join(path.dirname(f.directory), 'claude');
     for (const executable of [ adapter, cli ]) await writeFile(executable, '', { mode: 0o700 });
     const document = { ...f.document, executors: [{
-      id: 'claude', version: '1.0.0', model: 'fixture-model', startCheck: { executable: cli, sha256: 'd'.repeat(64) },
+      id: 'claude', version: '1.0.0', model: 'fixture-model', proxy: 'http://127.0.0.1:7897', startCheck: { executable: cli, sha256: 'd'.repeat(64) },
       adapter: { executable: adapter, sha256: 'b'.repeat(64) }, cli: { executable: cli, sha256: 'c'.repeat(64) },
     }], scopes: [{ ...f.document.scopes[0], workspaces: [{ ...f.document.scopes[0].workspaces[0], executor: 'claude' }] }],
     } as NativeAcpReviewDocument;
@@ -243,6 +253,7 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     expect(claude.nativeEnvironment?.(path.join(f.directory, 'home'), claude.resolveDescriptor(), path.join(f.directory, 'login')))
       .toMatchObject({ ANTHROPIC_MODEL: 'fixture-model' });
     expect(claude.resolveDescriptor().startCheck).toEqual({ executable: cli, sha256: 'd'.repeat(64) });
+    expect(claude.proxy).toBe('http://127.0.0.1:7897');
     // A refused replacement leaves the current approval, and no partial file, in place.
     await expect(writeNativeAcpReviewDocument(root, { ...document, deviceId: '' })).rejects.toThrow();
     expect(await readNativeAcpReviewDocument(root)).toEqual(document);
@@ -341,6 +352,12 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     const executor = (await load(codex)).executors.find(item => item.id === 'codex')!;
     if ('acquire' in executor) throw new Error('The local Codex review must keep its direct file binding');
     expect(executor.resolveDescriptor()).toMatchObject({ id: 'codex-acp', companions: [ pin(await realpath(files.entry)), pin(await realpath(files.cli)) ] });
+    expect(executor.proxy).toBeUndefined();
+    const proxied = (await load({ ...codex, proxy: 'http://127.0.0.1:7897/' })).executors.find(item => item.id === 'codex')!;
+    expect(proxied).toMatchObject({ proxy: 'http://127.0.0.1:7897' });
+    for (const proxy of [ '', 7897, '127.0.0.1:7897', 'socks5://127.0.0.1:7897', 'http://user:secret@127.0.0.1:7897', 'http://127.0.0.1:7897/path', 'http://127.0.0.1:7897?a=b' ]) {
+      await expect(load({ ...codex, proxy })).rejects.toThrow('A proxy is an http:// or https:// address without');
+    }
     await expect(load({ ...codex, extra: true })).rejects.toThrow('unknown field');
     await expect(load({ ...codex, cli: { ...codex.cli, extra: true } })).rejects.toThrow('unknown field');
     await expect(load({ ...codex, cli: undefined })).rejects.toThrow('Invalid native ACP');

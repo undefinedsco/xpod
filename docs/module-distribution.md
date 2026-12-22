@@ -21,7 +21,7 @@ Local API 在启动时从运行数据读取 `<身份 SQLite 文件>.pi-runs/nati
 - Codex 条目含 `id: "codex"`、`version`、`node`、`entry` 与 `cli`，可选 `model`，见[外部执行器规格](external-agent-executors.md#322-codexchatgpt-订阅)。
 - `scopes` 的每项包含 `webId`、带尾部斜杠的规范 `podIri`、`grant` 和 `workspaces`。`grant` 记录已授权任务凭据的 `credentialRef` 和 `version`。`workspaces` 的每项含当前 Pod 的工作区 `uri`、已审核的规范本机目录 `directory` 和对应执行器 `executor`。
 
-审批原件留在本机私有目录。Xpod 核对精确版本和摘要，启动后再分别记录能力、官方登录状态和真实回合结果。从审批中移除某个执行器会撤销它的启动资格，并停止它在此设备上仍活跃的回合。仍获批准的执行器可以继续运行。设备范围和任务授权保留时，已提交的状态仍可同步到 Pod。新增执行器、目录或授权版本由 Local API 重启加载。执行器网络沿用宿主机设置。
+审批原件留在本机私有目录。Xpod 核对精确版本和摘要，启动后再分别记录能力、官方登录状态和真实回合结果。从审批中移除某个执行器会撤销它的启动资格，并停止它在此设备上仍活跃的回合。仍获批准的执行器可以继续运行。设备范围和任务授权保留时，已提交的状态仍可同步到 Pod。新增执行器、目录或授权版本由 Local API 重启加载。执行器网络默认沿用宿主机设置，AGY、Claude 和 Codex 条目可用可选的 `proxy` 指定[单独的代理](external-agent-executors.md#代理)。
 
 Claude 条目可选 `model`，启动时作为 `ANTHROPIC_MODEL` 交给 Claude；缺省时用 Claude 自己的默认模型。
 
@@ -41,7 +41,8 @@ xpod task dispatch "<任务>" --workspace <工作区 URL> --runner acp:claude --
 - **执行器**：默认是 Claude，`--executor codex` 改为批准 Codex。同一个目录可以分别批准两者，派单时用 `--runner acp:codex` 选择。
 - **账号**：`--account <名字>` 让这个目录使用同一供应商的另一个账号，Claude 和 Codex 都支持，例如 `--account 公司`。名字相同的目录共用一次登录，再次 `allow` 时不写就保持原账号，`--account default` 改回默认账号。改动在正在执行的任务结束后生效；由 Local API 执行时须重启它。额度用完时不会自动换账号。
 - **适配器**：默认在 `PATH` 查找 `claude-agent-acp` 与 `claude`，也可用 `--adapter`、`--cli` 指定。找不到时报错，不自动下载。`--cli` 须是可执行程序本体；读取用户主目录的包装脚本会被沙箱拒绝。Codex 查找 `codex-acp`、`codex` 与 `node`，`--node` 指定运行适配器的 Node.js；CLI 是脚本时直接报错。
-- **启动检查**：`--start-check <程序>` 登记所有者自己的检查程序。每次启动执行器前（包括登录、能力探测和历史读取），Xpod 先在沙箱外运行它，退出码不是 `0`、超过 5 分钟或文件摘要已变化时都不启动。它对应审批条目中可选的 `startCheck`（`executable` 与 `sha256`）。执行器沿用启动 `xpod worker` 时的代理环境变量。Codex 须能访问 `auth.openai.com`、`chatgpt.com` 和 `api.openai.com`。
+- **启动检查**：`--start-check <程序>` 登记所有者自己的检查程序。每次启动执行器前（包括登录、能力探测和历史读取），Xpod 先在沙箱外运行它，退出码不是 `0`、超过 5 分钟或文件摘要已变化时都不启动。它对应审批条目中可选的 `startCheck`（`executable` 与 `sha256`）。
+- **代理**：执行器默认沿用启动 `xpod worker` 时的代理环境变量。`--proxy <地址>` 为当前执行器登记单独的代理，例如 `--executor codex --proxy http://127.0.0.1:7897`，对这个执行器的所有目录生效，不影响另一个执行器。再次 `allow` 时不写就保持原值，`--proxy default` 改回环境变量。地址不能带用户名或密码。worker 自己连接 Pod 时不使用它。Codex 须能访问 `auth.openai.com`、`chatgpt.com` 和 `api.openai.com`。
 - **接单**：只接受 `executionDeviceId` 等于本机 id 的任务。目录未批准、模型不符或执行器不受支持时，任务标为 `blocked` 并写明原因；批准后自动继续。每个派单对应一个固定的本机任务编号，重启不会重复执行。
 - **回写**：任务状态和执行器的最后一段回复（最多 4000 字符）写入所有者 Pod 中该任务的 `notes`。登录密钥不写入 Pod 和批准文件。
 - **登录**：需要带 client credentials 的 `xpod auth login`。登录失效时走手机登录审批（[Claude](external-agent-executors.md#32-claude-code)、[Codex](external-agent-executors.md#322-codexchatgpt-订阅)），使用同一账号的目录共用一次登录。

@@ -37,6 +37,8 @@ export interface ReviewedCodexAcpBundle {
   readonly model?: string;
   /** The owner's check that must pass before every start of this Codex. */
   readonly startCheck?: AgentExecutablePin;
+  /** The proxy this Codex connects through; the host's proxy settings when absent. */
+  readonly proxy?: string;
 }
 
 /** Build the only Codex descriptor this deployment may launch. Digest comparison stays in the supervisor. */
