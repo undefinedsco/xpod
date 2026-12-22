@@ -6,7 +6,11 @@ import {
   AccountPromptFactory, BadRequestHttpError, FoundHttpError, MemoryMapStorage, NotFoundHttpError, WrappedExpiringStorage,
 } from '@solid/community-server';
 import { ScopedPickWebIdHandler } from '../../../src/identity/oidc/ScopedPickWebIdHandler';
-import { RememberedClientGrantStore, XPOD_DESKTOP_CLIENT_ID } from '../../../src/identity/oidc/RememberedClientGrantStore';
+import {
+  LINX_WEB_CN_CLIENT_ID,
+  RememberedClientGrantStore,
+  XPOD_DESKTOP_CLIENT_ID,
+} from '../../../src/identity/oidc/RememberedClientGrantStore';
 import { RememberedClientPromptFactory } from '../../../src/identity/oidc/RememberedClientPromptFactory';
 
 // Exercise the installed provider's grant-loading boundary after the CSS interaction is persisted.
@@ -263,5 +267,25 @@ describe('ScopedPickWebIdHandler remembered grants with real provider models', (
     expect(find).not.toHaveBeenCalled();
     expect((await provider.Session.find(session.jti))?.accountId).toBe(alice);
     expect(await provider.Grant.find(grantId)).toBeDefined();
+  });
+
+  it('offers resumption and preserves remembered consent for first-party web LinX clients', async () => {
+    const { interaction, grantId, session } = await fixture(LINX_WEB_CN_CLIENT_ID, true);
+    ownedWebIds = [alice];
+    const coldInteraction = new provider.Interaction();
+    Object.assign(coldInteraction, {
+      params: { client_id: LINX_WEB_CN_CLIENT_ID },
+      prompt: { name: 'login', reasons: ['no_session'], details: {} },
+      returnTo: 'https://id.example/resume',
+    });
+    await coldInteraction.save(3600);
+
+    const view = await handler.getView(input(coldInteraction));
+    expect(view.json.resumeWebId).toBe(alice);
+
+    ownedWebIds = [alice, bob];
+    await expect(handler.handle(input(interaction, bob))).rejects.toBeInstanceOf(FoundHttpError);
+    expect(await provider.Grant.find(grantId)).toBeDefined();
+    expect((await provider.Session.find(session.jti))?.grantIdFor(LINX_WEB_CN_CLIENT_ID)).toBeUndefined();
   });
 });
