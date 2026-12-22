@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { App } from '@solid/community-server';
 import type { AuthContext } from '../../src/api/auth/AuthContext';
@@ -64,7 +65,7 @@ describe('runtime lifecycle helpers', () => {
     expect(result).toBe(app);
     expect(cssRunner.start).toHaveBeenCalledWith({
       configPath: '/tmp/runtime-css.json',
-      packageRoot: expect.stringContaining('/xpod'),
+      packageRoot: path.resolve(__dirname, '../..'),
       logLevel: 'warn',
       shorthand: {
         port: 6111,
@@ -180,7 +181,7 @@ describe('runtime lifecycle helpers', () => {
     const shutdownHandler = async(): Promise<void> => undefined;
 
     await startGatewayRuntime({
-      // `localhost` may resolve to IPv6 only, so the proxy must not assume 127.0.0.1.
+      // CSS/API always bind the IPv4 loopback, whatever the Gateway's own bind host is.
       state: {
         mode: 'local',
         transport: 'port',
@@ -198,8 +199,8 @@ describe('runtime lifecycle helpers', () => {
 
     expect(gatewayRunner.start).toHaveBeenCalledWith(expect.objectContaining({
       targets: {
-        css: { url: 'http://localhost:6111' },
-        api: { url: 'http://localhost:6112' },
+        css: { url: 'http://127.0.0.1:6111' },
+        api: { url: 'http://127.0.0.1:6112' },
       },
     }));
 
@@ -221,8 +222,8 @@ describe('runtime lifecycle helpers', () => {
 
     expect(gatewayRunner.start).toHaveBeenLastCalledWith(expect.objectContaining({
       targets: {
-        css: { url: 'http://[::1]:6121' },
-        api: { url: 'http://[::1]:6122' },
+        css: { url: 'http://127.0.0.1:6121' },
+        api: { url: 'http://127.0.0.1:6122' },
       },
     }));
   });

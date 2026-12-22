@@ -8,6 +8,7 @@ import type {
   RouteAudience,
   RouteSet,
 } from './types';
+import { isPublicRouteMissing, parsePublicRouteState, publicRouteIssues } from './PublicRouteState';
 
 const DEFAULT_PRIORITY: Record<AccessRouteKind, number> = {
   loopback: 10,
@@ -32,20 +33,28 @@ export function buildRouteSet(source: BuildRouteSetSource, options: BuildRouteSe
       ?? deriveManagedDomainUrl(source.subdomain, options.baseStorageDomain ?? source.baseStorageDomain),
   );
 
+  // A node that reported it has no public entry has no working public-direct
+  // path, whatever its assigned domain or last known address suggest: the
+  // domain may not even resolve. Other routes (tunnel, relay, p2p) still apply.
+  const publicRoute = parsePublicRouteState(metadata.publicRoute);
+  const publicEntryMissing = isPublicRouteMissing(publicRoute);
   const routes = uniqueRoutes([
     ...routesFromMetadata(source, canonicalUrl, metadata),
     ...routesFromDirectCandidates(source, canonicalUrl, metadata),
     ...routesFromTunnel(source, canonicalUrl, metadata),
     ...routesFromConnectivity(source, canonicalUrl),
   ])
+    .filter((route) => !(publicEntryMissing && route.kind === 'public-direct'))
     .filter((route) => isVisibleToAudience(route, audience))
     .sort((left, right) => left.priority - right.priority || left.id.localeCompare(right.id));
 
+  const issues = publicRouteIssues(publicRoute);
   return {
     nodeId: source.nodeId,
     canonicalUrl,
     generatedAt: now.toISOString(),
     routes,
+    ...(issues.length > 0 ? { issues } : {}),
   };
 }
 
@@ -54,6 +63,12 @@ export interface BuildPublicAccessRoutesOptions {
   canonicalUrl?: string;
   /** A provider confirmed the canonical URL is proxy-ready right now. */
   publicRouteAvailable?: boolean;
+  /**
+   * Whether the node has a public entry at all. `false` withholds the canonical
+   * URL as a `public-direct` route: without an entry it cannot be reached from
+   * outside, and its domain may not resolve. Absent keeps the canonical route.
+   */
+  publicRouteConfigured?: boolean;
   /** Endpoint of the user's own tunnel, when one is connected. */
   tunnelEndpoint?: string;
 }
@@ -70,7 +85,7 @@ export function buildPublicAccessRoutes(options: BuildPublicAccessRoutesOptions)
   const canonicalUrl = normalizeUrlString(options.canonicalUrl);
   const tunnelEndpoint = normalizeUrlString(options.tunnelEndpoint);
   const routes: AccessRoute[] = [];
-  if (canonicalUrl) {
+  if (canonicalUrl && options.publicRouteConfigured !== false) {
     routes.push({
       id: 'public-direct',
       kind: 'public-direct',

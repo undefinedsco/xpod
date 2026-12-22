@@ -15,6 +15,7 @@ Xpod 遵循**等位替换原则**：用自定义组件替换 CSS 同层级的默
 | `PutOperationHandler` | `StoragePutOperationHandler` | 保留 CSS PUT 路径；只返回该次成功写入捕获的版本回执，不用后来 HEAD 的版本 |
 | `LockingResourceStore` | `HierarchyLockingResourceStore` | 按根到目标取得祖先写锁，保护递归创建与空容器删除；锁内重新建立 metadata cache，SPARQL sidecar UPDATE 复用同一边界 |
 | Cloud `WrappedExpiringReadWriteLocker` + `RedisLocker` | `UrlAwareRedisLocker` | Redis owner 校验释放；实例启停不清其他锁；缺 storage fencing 时不自动让活动写入失锁，崩溃残留需停写后人工恢复 |
+| `ServerInitializer` | `LoopbackServerInitializer` | 保留 CSS 初始化契约（`serverFactory`/`port`/`socketPath`，socket 模式不变）；TCP 监听固定绑定 `127.0.0.1`，因为 CSS 只给同机 Gateway 用，且 CSS 自身没有绑定地址参数。位于 `src/http/LoopbackServerInitializer.ts`，配置在 `config/xpod.base.json` |
 | `RepresentationConvertingStore` | `RepresentationPartialConvertingStore` | **能转尽量转，不能转保留原始**。CSS 默认遇到不能转换的会报错；我们的实现让 JSON、二进制等非 RDF 内容直接通过 |
 | `FileDataAccessor` | `MixDataAccessor` | 混合存储：`.ttl` / `.jsonld` 先落真实本地文件作为权威事实，再同步 Quadstore/SPARQL 索引；非结构化文件走 FileSystem/MinIO |
 | RDF `DataAccessor` (Local/Standalone) | `SolidRdfDataAccessor` | 从主 RDF 引擎读写；首次启用空索引时先完成旧 quints 数据迁移，再允许 CSS 读取资源及 ACR 元数据 |

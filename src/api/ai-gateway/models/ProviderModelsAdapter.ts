@@ -122,8 +122,9 @@ export class OpenAiCompatibleModelsAdapter implements ProviderModelsAdapter {
       return this.fetchPlanModels(stringValue(input.secret.accessToken), input.signal);
     }
     const bearerToken = bearerTokenFromSecret(input.secret);
-    const product = this.registry?.getProduct(input.credential.provider) ?? this.product;
-    const provider = this.registry?.getProvider(input.credential.provider);
+    const providerKey = isCustomProvider(input.credential.provider) ? 'custom' : input.credential.provider;
+    const product = this.registry?.getProduct(providerKey) ?? this.product;
+    const provider = this.registry?.getProvider(providerKey);
     const offering = resolveCredentialOffering(input.credential, product);
     if (!bearerToken && input.credential.authMode !== 'local'
       && input.credential.provider.trim().toLowerCase() !== 'ollama'
@@ -227,9 +228,12 @@ function resolveOfferingDiscoveryTarget(
   const allowedBaseUrls = offering && endpoint
     ? [endpoint.baseUrl, ...safeBaseUrls.filter((baseUrl) => !siblingBaseUrls.has(baseUrl))]
     : safeBaseUrls;
+  const metadataBaseUrl = credential.metadata && typeof credential.metadata === 'object'
+    ? stringValue((credential.metadata as Record<string, unknown>).baseUrl)
+    : undefined;
   return {
     baseUrl: offering?.modelDiscovery.baseUrl ?? resolveSafeModelsBaseUrl(
-      credential.baseUrl,
+      credential.baseUrl ?? metadataBaseUrl,
       endpoint?.baseUrl ?? defaultBaseUrl,
       allowedBaseUrls,
       allowCredentialBaseUrl,
@@ -362,7 +366,10 @@ export function resolveSafeModelsBaseUrl(
 }
 
 function isCustomProvider(provider: string): boolean {
-  return provider.trim().toLowerCase() === 'custom';
+  const normalized = provider.trim().toLowerCase();
+  const withoutFragment = normalized.split('#', 1)[0] ?? normalized;
+  const leaf = withoutFragment.slice(withoutFragment.lastIndexOf('/') + 1);
+  return leaf === 'custom' || leaf.startsWith('custom-instance-');
 }
 
 function allowsLocalProviderNetwork(

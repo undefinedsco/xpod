@@ -8,15 +8,28 @@ import type { AgentExecutablePin } from './AgentProcessSupervisor';
 import { MODULE_VERSION_PATTERN, type LibraryLease } from '../../runtime/capability-library';
 import { InstalledClaudeAcpAdapter } from './InstalledClaudeAcpAdapter';
 import {
-  loginReviewedAcpExecutor, reviewedAgyAcpExecutor, reviewedClaudeAcpExecutor,
+  loginReviewedAcpExecutor, reviewedAgyAcpExecutor, reviewedClaudeAcpExecutor, reviewedDshAcpExecutor,
   type ReviewedAcpExecutor, type ReviewedAcpInstallationOptions,
 } from './createReviewedAcpInstallation';
 import { createLocalDevicePodContext, type LocalDevicePodAccess } from './LocalPiDeviceAccess';
 import { runExecutionScopeKey, type RunProjectionScope } from './RunProjectionOutbox';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
+import { parseRoutineWorkspaceScope, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
 import { TASK_CREDENTIAL_REF_PREFIX } from '../tasks/TaskCredentialStore';
 
 export const NATIVE_ACP_REVIEW_FILENAME = 'native-acp-review.json';
+
+/**
+ * The single declaration of executors that may appear in an approved native
+ * ACP review. Parsing scopes and executor entries and the login CLI all read
+ * this table instead of spelling out executor names separately.
+ */
+export const APPROVABLE_NATIVE_ACP_EXECUTORS = [ 'agy', 'claude', 'dsh' ] as const;
+export type ApprovableNativeAcpExecutor = typeof APPROVABLE_NATIVE_ACP_EXECUTORS[number];
+
+export function isApprovableNativeAcpExecutor(value: unknown): value is ApprovableNativeAcpExecutor {
+  return typeof value === 'string' && (APPROVABLE_NATIVE_ACP_EXECUTORS as readonly string[]).includes(value);
+}
 
 type ReviewOptions = Omit<ReviewedAcpInstallationOptions, 'storageRoot'>;
 
@@ -24,6 +37,8 @@ interface WorkspaceApproval {
   uri: string;
   directory: string;
   executor: AcpRunnerType;
+  /** Routine operations the owner chose not to be asked about in this workspace. */
+  routine?: RoutineWorkspaceScope;
 }
 
 interface ScopeApproval {
@@ -43,7 +58,8 @@ type ExecutorApproval =
     id: 'claude'; version: string; adapter: AgentExecutablePin | ModuleAdapterApproval; cli: AgentExecutablePin;
     /** The reviewed Claude CLI is the separately installed absolute file, not the adapter sibling. */
     cliSource?: 'installed';
-  };
+  }
+  | { id: 'dsh'; version: string; node: AgentExecutablePin; entry: AgentExecutablePin };
 
 interface DeviceReview {
   scopes: Map<string, ScopeApproval>;
@@ -103,6 +119,9 @@ function reviewedExecutor(executor: ExecutorApproval, review: DeviceReview) {
       ...executor, writableRoots: [...review.scopes.values()].flatMap(scope => scope.workspaces.map(workspace => workspace.directory)),
     }));
   }
+  if (executor.id === 'dsh') {
+    return reviewedDshAcpExecutor({ node: executor.node, entry: executor.entry, version: executor.version });
+  }
   const { adapter, cli, version, cliSource } = executor;
   if ('executable' in adapter) return reviewedClaudeAcpExecutor({ adapter, cli, version, cliSource });
   const reference = { packageVersion: adapter.packageVersion, adapterSha256: adapter.sha256, adapterVersion: version };
@@ -155,8 +174,13 @@ export async function loadApprovedNativeAcpReview(input: Pick<LocalDevicePodAcce
     const liveExecutor = current.executors.get(executor);
     if (!priorExecutor || !liveExecutor || JSON.stringify(priorExecutor) !== JSON.stringify(liveExecutor)) return [];
     const pair = matchScope(scope, current);
-    return pair?.prior.workspaces.filter(entry => entry.executor === executor &&
-      pair.live.workspaces.some(live => live.executor === executor && live.uri === entry.uri && live.directory === entry.directory)) ?? [];
+    return pair?.prior.workspaces.flatMap(entry => {
+      const live = pair.live.workspaces.find(candidate =>
+        candidate.executor === executor && candidate.uri === entry.uri && candidate.directory === entry.directory);
+      if (entry.executor !== executor || !live) return [];
+      // A changed routine declaration takes effect only when the review is loaded again.
+      return JSON.stringify(live.routine) === JSON.stringify(entry.routine) ? [ entry ] : [ { ...entry, routine: undefined } ];
+    }) ?? [];
   };
   const approvedWorkspace = async ({ scope, workspace, executor, signal }: {
     scope: RunProjectionScope; workspace: string; executor: AcpRunnerType; signal: AbortSignal;
@@ -165,7 +189,7 @@ export async function loadApprovedNativeAcpReview(input: Pick<LocalDevicePodAcce
     const approval = current && activeWorkspaces(scope, executor, current).find(entry => entry.uri === workspace);
     const workdir = await resolveApprovedWorkdir(input.storageRoot, approval);
     signal.throwIfAborted();
-    return workdir ? { workdir } : undefined;
+    return workdir ? { workdir, ...(approval?.routine && { routine: approval.routine }) } : undefined;
   };
 
   return {
@@ -245,10 +269,11 @@ function parseScope(value: unknown, deviceId: string): ScopeApproval {
     const uri = normalizeVerifiedPodRoot(text(workspace.uri));
     const directory = absolutePath(workspace.directory);
     const executor = workspace.executor;
-    if (!uri.startsWith(scope.podIri) || (executor !== 'agy' && executor !== 'claude')) {
+    if (!uri.startsWith(scope.podIri) || !isApprovableNativeAcpExecutor(executor)) {
       throw new Error('Invalid native ACP workspace review');
     }
-    return { uri, directory, executor };
+    const routine = workspace.routine === undefined ? undefined : parseRoutineWorkspaceScope(workspace.routine);
+    return { uri, directory, executor, ...(routine && { routine }) };
   });
   const keys = new Set(workspaces.map(({ uri, executor }) => JSON.stringify([uri, executor])));
   if (keys.size !== workspaces.length) throw new Error('Duplicate native ACP workspace review');
@@ -261,13 +286,35 @@ function parseExecutors(value: unknown): DeviceReview['executors'] {
     const row = asRecord(entry);
     const version = text(row.version);
     const id = row.id;
-    if (id !== 'agy' && id !== 'claude') throw new Error('Unsupported native ACP executor review');
+    if (!isApprovableNativeAcpExecutor(id)) throw new Error('Unsupported native ACP executor review');
     if (executors.has(id)) throw new Error('Duplicate native ACP executor review');
     const reviewed: ExecutorApproval = id === 'agy'
-      ? { id, ...pin(row), version } : parseClaudeReview(row, version);
+      ? { id, ...pin(row), version }
+      : id === 'dsh' ? parseDshReview(row, version) : parseClaudeReview(row, version);
     executors.set(id, reviewed);
   }
   return executors;
+}
+
+function parseDshReview(row: Record<string, unknown>, version: string): ExecutorApproval {
+  // The dsh row and its pins are closed shapes: a new field must be reviewed
+  // explicitly rather than silently ignored.
+  for (const key of Object.keys(row)) {
+    if (key !== 'id' && key !== 'version' && key !== 'node' && key !== 'entry') {
+      throw new Error('Invalid native ACP dsh executor review');
+    }
+  }
+  return { id: 'dsh', node: dshPin(row.node), entry: dshPin(row.entry), version };
+}
+
+function dshPin(value: unknown): AgentExecutablePin {
+  const row = asRecord(value);
+  for (const key of Object.keys(row)) {
+    if (key !== 'executable' && key !== 'sha256') {
+      throw new Error('Invalid native ACP dsh executable pin');
+    }
+  }
+  return pin(row);
 }
 
 function parseClaudeReview(row: Record<string, unknown>, version: string): ExecutorApproval {

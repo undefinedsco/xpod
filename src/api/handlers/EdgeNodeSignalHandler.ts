@@ -1,4 +1,5 @@
 import type { ServerResponse } from 'node:http';
+import { parsePublicRouteState, publicRouteIssues } from '../../edge/reachability/PublicRouteState';
 import { getLoggerFor } from 'global-logger-factory';
 import type { AuthenticatedRequest } from '../middleware/AuthMiddleware';
 import type { ApiServer } from '../ApiServer';
@@ -113,11 +114,13 @@ export function registerEdgeNodeSignalRoutes(server: ApiServer, options: EdgeNod
 
       logger.debug(`Signal received from node ${nodeId}`);
 
+      const issues = publicRouteIssues(parsePublicRouteState(metadata.publicRoute));
       sendJson(response, 200, {
         status: 'ok',
         nodeId,
         lastSeen: now.toISOString(),
         metadata,
+        ...(issues.length > 0 ? { issues } : {}),
       });
     } catch (error) {
       logger.error(`Signal handling error for node ${nodeId}:`, error);

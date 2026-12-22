@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import type { AcpPermissionRequest } from '../../src/api/chatkit/runtime/AcpAgentRuntime';
 import { createAgentPermissionBridge } from '../../src/api/runs/AgentPermissionBridge';
+import type { ApprovalDetailStore } from '../../src/api/runs/ApprovalDetailStore';
 import type { ApprovedApprovalRecord, LocalPendingApproval } from '../../src/api/runs/PiDurableToolRecovery';
 import type { RunApprovalSource } from '../../src/api/runs/RunApprovalDelivery';
 
@@ -11,7 +12,12 @@ const request: AcpPermissionRequest = {
   options: [{ optionId: 'fixture-always', kind: 'allow_always', name: 'Allow always' }, allow],
 };
 
-function fixture(approvalMs = 2_000) {
+function fixture(approvalMs = 2_000, withDetail = false) {
+  const details = new Map<string, Parameters<ApprovalDetailStore['put']>[0]>();
+  const store = {
+    put: vi.fn((record: Parameters<ApprovalDetailStore['put']>[0]) => { details.set(record.approvalId, record); }),
+    delete: vi.fn((approvalId: string) => { details.delete(approvalId); }),
+  };
   const setWaiting = vi.fn();
   const publishPending = vi.fn<Parameters<RunApprovalSource['publishPending']>, ReturnType<RunApprovalSource['publishPending']>>().mockResolvedValue(undefined);
   const listDecided = vi.fn<Parameters<RunApprovalSource['feed']['listDecided']>, ReturnType<RunApprovalSource['feed']['listDecided']>>().mockResolvedValue([]);
@@ -20,13 +26,14 @@ function fixture(approvalMs = 2_000) {
   const bridge = createAgentPermissionBridge({
     attemptId: 'attempt', target: 'https://pod.example.invalid/.data/run', deviceSignal: new AbortController().signal,
     resolveSource, setWaiting, pollMs: 5, approvalMs,
+    ...(withDetail && { detail: { runId: 'run', store } }),
   });
   const published = () => publishPending.mock.calls[0]?.[0] as LocalPendingApproval;
   const approve = (approval: LocalPendingApproval): ApprovedApprovalRecord => ({
     approvalId: approval.approvalId, attemptId: 'attempt',
     decision: { outcome: 'approved', decidedAt: Date.now() },
   });
-  return { bridge, resolveSource, setWaiting, publishPending, listDecided, writeDeliveryReceipt, published, approve };
+  return { bridge, resolveSource, setWaiting, publishPending, listDecided, writeDeliveryReceipt, published, approve, details, store };
 }
 
 it('publishes the same sanitized request after lost responses and writes receipts only after transport delivery', async () => {
@@ -62,16 +69,39 @@ it('publishes the same sanitized request after lost responses and writes receipt
   expect(await f.bridge.requestPermission(request, signal)).toEqual({ outcome: 'cancelled' });
 });
 
-it('cancels on rejection without selecting a persistent option', async () => {
-  const f = fixture();
-  const pending = f.bridge.requestPermission(request, new AbortController().signal);
+async function reject(f: ReturnType<typeof fixture>, req: AcpPermissionRequest) {
+  const pending = f.bridge.requestPermission(req, new AbortController().signal);
   await vi.waitFor(() => expect(f.listDecided).toHaveBeenCalled());
   f.listDecided.mockResolvedValue([{ ...f.approve(f.published()), decision: { outcome: 'rejected', decidedAt: Date.now() } }]);
-  expect(await pending).toEqual({ outcome: 'cancelled' });
+  return pending;
+}
+
+it('selects the reject option on rejection so the agent sees a refusal, not a cancelled turn', async () => {
+  const f = fixture();
+  const withReject = {
+    ...request,
+    options: [...request.options, { optionId: 'fixture-no-always', kind: 'reject_always', name: 'Reject always' },
+      { optionId: 'fixture-no', kind: 'reject_once', name: 'Reject once' }],
+  } as AcpPermissionRequest;
+  const outcome = await reject(f, withReject);
+  expect(outcome).toEqual({ outcome: 'selected', optionId: 'fixture-no' });
+  await f.bridge.responseWritten!(withReject, outcome!);
+  expect(f.writeDeliveryReceipt).toHaveBeenCalledTimes(1);
+});
+
+it('never persists a refusal through reject_always; without reject_once it cancels', async () => {
+  const onlyAlways = {
+    ...request, options: [...request.options, { optionId: 'fixture-no-always', kind: 'reject_always', name: 'Reject always' }],
+  } as AcpPermissionRequest;
+  expect(await reject(fixture(), onlyAlways)).toEqual({ outcome: 'cancelled' });
+  const f = fixture();
+  const outcome = await reject(f, request);
+  expect(outcome).toEqual({ outcome: 'cancelled' });
   await f.bridge.responseWritten!(request, { outcome: 'cancelled' });
   expect(f.writeDeliveryReceipt).toHaveBeenCalledTimes(1);
 });
 
+// The 4 minute approval timeout (approvalMs) keeps its semantics: nobody decided, so `cancelled`.
 it('cancels on expiry or prompt closure and leaves late decisions without a receipt', async () => {
   for (const closePrompt of [false, true]) {
     const f = fixture(closePrompt ? 2_000 : 100);
@@ -95,4 +125,79 @@ it('refuses a native request that offers no unambiguous one-time permission', as
     expect(await outcome).toEqual({ outcome: 'cancelled' });
   }
   expect(f.resolveSource).not.toHaveBeenCalled();
+});
+
+it('says the outer sandbox still applies and never shows the executor escalation mode', async () => {
+  const describeRequest = async (input: Partial<AcpPermissionRequest>) => {
+    const f = fixture();
+    const controller = new AbortController();
+    const result = f.bridge.requestPermission({ ...request, requestId: `r-${Math.random()}`, ...input }, controller.signal);
+    await vi.waitFor(() => expect(f.publishPending).toHaveBeenCalled());
+    controller.abort();
+    await result;
+    return f.published().description;
+  };
+  const escalation = {
+    toolCallId: 'private-call', kind: 'other', title: 'bash',
+    rawInput: { command: 'private-command /private/path', sandbox_permissions: 'danger-full-access', justification: 'private-why' },
+  };
+  const sandboxed = await describeRequest({ toolCall: escalation, outerSandbox: true });
+  expect(sandboxed).toContain('外层沙箱仍然有效');
+  expect(sandboxed).toContain("executor's own sandbox is unavailable");
+  expect(sandboxed).not.toMatch(/danger|full-access|private/u);
+  const unconfirmed = await describeRequest({ toolCall: escalation });
+  expect(unconfirmed).not.toContain('外层沙箱');
+  expect(unconfirmed).not.toMatch(/danger|private/u);
+});
+
+it('keeps the full detail on the device only while the request is open, never in the Pod record', async () => {
+  const privateCall = {
+    toolCallId: 'private-call', kind: 'execute', title: 'bash',
+    rawInput: { command: 'git push private-remote', cwd: '/private/workspace', description: 'private-why' },
+    content: [{ type: 'diff', path: '/private/workspace/a.ts', oldText: 'private-old', newText: 'private-new' }],
+  };
+  const cases: Array<['approved' | 'rejected' | 'expired' | 'cancelled', number]> = [
+    [ 'approved', 2_000 ], [ 'rejected', 2_000 ], [ 'expired', 100 ], [ 'cancelled', 2_000 ],
+  ];
+  for (const [ ending, approvalMs ] of cases) {
+    const f = fixture(approvalMs, true);
+    const prompt = new AbortController();
+    const result = f.bridge.requestPermission({ ...request, toolCall: privateCall, recentAgentText: 'private-text' }, prompt.signal);
+    await vi.waitFor(() => expect(f.publishPending).toHaveBeenCalled());
+    const approval = f.published();
+    // Written before the Pod record, under the same approval id.
+    expect(f.store.put.mock.invocationCallOrder[0]).toBeLessThan(f.publishPending.mock.invocationCallOrder[0]);
+    const stored = f.details.get(approval.approvalId);
+    expect(stored).toMatchObject({
+      runId: 'run', attemptId: 'attempt', expiresAt: approval.expiresAt,
+      detail: {
+        operation: { kind: 'execute', title: 'bash' },
+        command: { line: 'git push private-remote', cwd: '/private/workspace' },
+        reason: 'private-why',
+        changes: [{ path: '/private/workspace/a.ts', diff: expect.stringContaining('+private-new') }],
+      },
+    });
+    expect(JSON.stringify(approval)).not.toContain('private');
+    expect(approval.description).toContain('详情请在执行设备上查看');
+    if (ending === 'approved' || ending === 'rejected') {
+      f.listDecided.mockResolvedValue([{ ...f.approve(approval), decision: { outcome: ending, decidedAt: Date.now() } }]);
+    } else if (ending === 'cancelled') {
+      prompt.abort();
+    }
+    await result;
+    expect(f.details.size, ending).toBe(0);
+    expect(f.store.delete).toHaveBeenCalledWith(approval.approvalId);
+  }
+});
+
+it('still asks the owner, with the fixed wording only, when the detail cannot be stored', async () => {
+  const f = fixture(2_000, true);
+  f.store.put.mockImplementationOnce(() => { throw new Error('disk full'); });
+  const prompt = new AbortController();
+  const result = f.bridge.requestPermission(request, prompt.signal);
+  await vi.waitFor(() => expect(f.publishPending).toHaveBeenCalled());
+  expect(f.published().description).not.toContain('详情');
+  prompt.abort();
+  expect(await result).toEqual({ outcome: 'cancelled' });
+  expect(f.store.delete).not.toHaveBeenCalled();
 });

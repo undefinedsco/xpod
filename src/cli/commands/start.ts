@@ -1,4 +1,5 @@
 import type { CommandModule } from 'yargs';
+import { parsePublicRouteState, type PublicRouteState } from '../../edge/reachability/PublicRouteState';
 import path from 'path';
 import fs from 'fs';
 import { getLoggerFor } from 'global-logger-factory';
@@ -14,6 +15,7 @@ import {
   validateBaseUrl,
 } from '../../runtime';
 import { resolveIngressPort } from '../../runtime/ingress-port';
+import { internalServiceUrl } from '../../runtime/service-url';
 import {
   buildApiChildEnv,
   buildCssArgs,
@@ -268,8 +270,8 @@ export const startCommand: CommandModule<object, StartArgs> = {
       ingressPort,
     });
     proxy.setTargets({
-      css: `http://localhost:${cssPort}`,
-      api: `http://localhost:${apiPort}`,
+      css: internalServiceUrl(cssPort),
+      api: internalServiceUrl(apiPort),
     });
 
     await supervisor.startAll();
@@ -281,6 +283,7 @@ export const startCommand: CommandModule<object, StartArgs> = {
         nodeId: managedEdge.nodeId,
         nodeToken: managedEdge.nodeToken,
         baseUrl,
+        publicRoute: () => readGatewayPublicRoute(mainPort),
         p2p: {
           enabled: managedEdge.p2pEnabled,
           targetBaseUrl: managedEdge.targetBaseUrl,
@@ -418,4 +421,20 @@ function validPort(value: number | undefined): number | undefined {
   return Number.isInteger(value) && value !== undefined && value > 0 && value <= 65_535
     ? value
     : undefined;
+}
+
+/**
+ * Asks the API child (through the gateway) whether this node has a public
+ * entry. The tunnel provider lives in that child, not in this process. The
+ * read-only route is used because /provision/status refreshes provisionCode.
+ */
+async function readGatewayPublicRoute(gatewayPort: number): Promise<PublicRouteState | undefined> {
+  const response = await fetch(`http://127.0.0.1:${gatewayPort}/provision/public-route`, {
+    signal: AbortSignal.timeout(3_000),
+  });
+  if (!response.ok) {
+    return undefined;
+  }
+  const body = await response.json() as { publicRoute?: unknown };
+  return parsePublicRouteState(body.publicRoute);
 }

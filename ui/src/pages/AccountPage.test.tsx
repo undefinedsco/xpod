@@ -1610,3 +1610,285 @@ describe('legacy Pod deletion authorization', () => {
   });
 
 });
+
+describe('AccountPage web Pod creation', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    sessionStorage.clear();
+    localStorage.clear();
+  });
+
+  function podInventoryFetch(pods: Record<string, string> = {}, storageRoot: unknown = window.location.origin, omitRoot = false) {
+    const origin = window.location.origin;
+    return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/pod/')) {
+        return Response.json(omitRoot ? { pods } : { pods, storageRoot });
+      }
+      throw new Error(`unexpected request ${init?.method ?? 'GET'} ${url}`);
+    });
+  }
+
+  test('offers the Chinese button on the web surface and does not write before submit', async () => {
+    const fetchMock = podInventoryFetch();
+    vi.stubGlobal('fetch', fetchMock);
+    window.sessionStorage.clear();
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        id: 'alice',
+        pod: '/.account/account/pod/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="zh-CN" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    const button = await screen.findByRole('button', { name: '新建 Pod' });
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+    fireEvent.click(button);
+    expect(screen.getByLabelText('创建存储空间')).toBeTruthy();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+  });
+
+  test('does not offer the button on the desktop surface', async () => {
+    vi.stubGlobal('xpodDesktop', { setWindowMode: vi.fn() });
+    const fetchMock = podInventoryFetch();
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        id: 'alice',
+        pod: '/.account/account/pod/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    expect(screen.queryByRole('button', { name: 'New Pod' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '新建 Pod' })).toBeNull();
+  });
+
+  test('does not offer the button when the Account advertises no Pod entry', async () => {
+    const fetchMock = vi.fn(async () => Response.json({ webIdLinks: {} }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        id: 'alice',
+        webId: '/.account/account/web-id/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    expect(screen.queryByRole('button', { name: 'New Pod' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '新建 Pod' })).toBeNull();
+  });
+
+  test('creates on an Edge-only Account with one POST and refreshes the Pod list', async () => {
+    const origin = window.location.origin;
+    const edgeStorage = 'https://edge.example/alice/';
+    const createdStorage = `${origin}/newpod/`;
+    let pods: Record<string, string> = { [edgeStorage]: `${origin}/.account/account/alice/pod/alice/` };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/pod/') && init?.method === 'POST') {
+        pods = {
+          ...pods,
+          [createdStorage]: `${origin}/.account/account/alice/pod/newpod/`,
+        };
+        return Response.json({
+          podUrl: createdStorage,
+          webId: 'https://id.example/newpod/profile/card#me',
+        });
+      }
+      if (url.endsWith('/pod/')) {
+        return Response.json({ pods, storageRoot: origin });
+      }
+      throw new Error(`unexpected request ${init?.method ?? 'GET'} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    window.sessionStorage.clear();
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        id: 'alice',
+        username: 'alice',
+        pod: '/.account/account/pod/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'New Pod' }));
+    fireEvent.change(screen.getByLabelText('Create storage'), { target: { value: 'newpod' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+
+    expect(await screen.findByText('newpod')).toBeTruthy();
+    const posts = fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts).toHaveLength(1);
+    expect(String(posts[0]?.[0])).toBe(`${origin}/.account/account/pod/`);
+  });
+
+  test('does not offer the New Pod button when the current storage root already has a Pod', async () => {
+    const origin = window.location.origin;
+    const fetchMock = podInventoryFetch({
+      [`${origin}/alice/`]: `${origin}/.account/account/alice/pod/alice/`,
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    window.sessionStorage.clear();
+
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        id: 'alice',
+        username: 'alice',
+        pod: '/.account/account/pod/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    expect(screen.queryByRole('button', { name: 'New Pod' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '新建 Pod' })).toBeNull();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+  });
+
+  test('collapses the create form when the Account switches', async () => {
+    const fetchMock = podInventoryFetch();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const tree = (accountId: string) => (
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        id: accountId,
+        pod: '/.account/account/pod/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>
+    );
+    const { rerender } = render(tree('alice'));
+
+    fireEvent.click(await screen.findByRole('button', { name: 'New Pod' }));
+    expect(screen.getByLabelText('Create storage')).toBeTruthy();
+
+    rerender(tree('bob'));
+    await waitFor(() => expect(screen.queryByLabelText('Create storage')).toBeNull());
+  });
+
+  test('offers the button for an Edge-only Account, with no Pods, or with a missing or invalid storageRoot', async () => {
+    const origin = window.location.origin;
+    const cases: Array<[string, Record<string, string>, unknown, boolean]> = [
+      ['Edge-only', { 'https://edge.example/alice/': `${origin}/.account/account/alice/pod/alice/` }, origin, false],
+      ['no Pods', {}, origin, false],
+      ['missing storageRoot', { [`${origin}/alice/`]: `${origin}/.account/account/alice/pod/alice/` }, undefined, true],
+      ['invalid storageRoot', { [`${origin}/alice/`]: `${origin}/.account/account/alice/pod/alice/` }, 'not-a-url', false],
+      ['non-http storageRoot', { [`${origin}/alice/`]: `${origin}/.account/account/alice/pod/alice/` }, 'ftp://example.test/', false],
+    ];
+    for (const [label, pods, storageRoot, omitRoot] of cases) {
+      cleanup();
+      const fetchMock = podInventoryFetch(pods, storageRoot, omitRoot);
+      vi.stubGlobal('fetch', fetchMock);
+      render(
+        <AuthContext.Provider value={authValue({ controls: { account: {
+          id: 'alice',
+          pod: '/.account/account/pod/',
+        } } })}>
+          <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+        </AuthContext.Provider>,
+      );
+      expect(await screen.findByRole('button', { name: 'New Pod' }), label).toBeTruthy();
+      cleanup();
+    }
+  });
+
+  test('does not offer the button when the Pod list read fails', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/pod/')) throw new TypeError('fetch failed');
+      throw new Error(`unexpected request ${String(input)}`);
+    }));
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        id: 'alice',
+        pod: '/.account/account/pod/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'New Pod' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '新建 Pod' })).toBeNull();
+  });
+
+  test('keeps the creation success notice, hides the button, and POSTs once', async () => {
+    const origin = window.location.origin;
+    const createdStorage = `${origin}/newpod/`;
+    let pods: Record<string, string> = {};
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/pod/') && init?.method === 'POST') {
+        pods = { ...pods, [createdStorage]: `${origin}/.account/account/alice/pod/newpod/` };
+        return Response.json({ podUrl: createdStorage, webId: 'https://id.example/newpod/profile/card#me' });
+      }
+      if (url.endsWith('/pod/')) {
+        return Response.json({ pods, storageRoot: origin });
+      }
+      throw new Error(`unexpected request ${init?.method ?? 'GET'} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        id: 'alice',
+        username: 'alice',
+        pod: '/.account/account/pod/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'New Pod' }));
+    fireEvent.change(screen.getByLabelText('Create storage'), { target: { value: 'newpod' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+
+    expect(await screen.findByText('Storage created.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'New Pod' })).toBeNull();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  });
+
+  test('renders the expanded form in English with no Chinese text, and keeps Chinese copy unchanged', async () => {
+    const fetchMock = podInventoryFetch();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { unmount } = render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        id: 'alice',
+        pod: '/.account/account/pod/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="en" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'New Pod' }));
+    const englishForm = screen.getByLabelText('Create storage').closest('form');
+    expect(englishForm).toBeTruthy();
+    expect(englishForm?.textContent).not.toMatch(/[\u4e00-\u9fff]/u);
+    expect(screen.getByRole('button', { name: 'Create' })).toBeTruthy();
+    unmount();
+    cleanup();
+
+    const chineseFetchMock = podInventoryFetch();
+    vi.stubGlobal('fetch', chineseFetchMock);
+    render(
+      <AuthContext.Provider value={authValue({ controls: { account: {
+        id: 'alice',
+        pod: '/.account/account/pod/',
+      } } })}>
+        <MemoryRouter><AccountPage locale="zh-CN" /></MemoryRouter>
+      </AuthContext.Provider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: '新建 Pod' }));
+    expect(screen.getByLabelText('创建存储空间')).toBeTruthy();
+    expect(screen.getByText('创建是一次显式操作：不会因为登录或授权而自动发生。')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '创建' })).toBeTruthy();
+  });
+});

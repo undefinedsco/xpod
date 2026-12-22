@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createAcpSuperAgentControlResolver } from '../../../src/api/runs/SuperAgentControlContext';
 import { normalizeActorContext } from '../../../src/api/ai-gateway/auth/InvocationTokenCodec';
 import { SuperAgentHost, type SuperAgentHostStore, type SuperAgentTaskServicePort } from '../../../src/api/runs/SuperAgentHost';
@@ -19,12 +22,12 @@ const MOCK_AUTH_BINDING = {
 };
 
 describe('Self-hosting runtime wiring', () => {
-  it('resolveAcpSuperAgentControl issues scoped xpod_inv_v1 binding for superagent tasks and fails closed for workers', async () => {
+  it('resolveAcpSuperAgentControl opens scoped control for superagent tasks and fails closed for workers', async () => {
     const tasks = new Map<string, { metadata?: Record<string, unknown> }>([
       ['task-super', { metadata: { agentRole: 'superagent', agentId: 'superagent' } }],
       ['task-worker', { metadata: { agentRole: 'worker', agentId: 'builder-1' } }],
     ]);
-    const issueInvocation = vi.fn(async (ctx: { actor: { agentRole: string; agentId: string; taskId: string } }) => {
+    const issueInvocation = vi.fn(async (ctx: { actor: { agentRole: string; agentId: string; taskId?: string } }) => {
       normalizeActorContext(ctx.actor);
       return {
         apiKey: `xpod_inv_v1.scoped-${ctx.actor.taskId}`,
@@ -38,24 +41,31 @@ describe('Self-hosting runtime wiring', () => {
     });
 
     const controller = new AbortController();
-    const superBinding = await resolver({
+    const storageDir = await mkdtemp(path.join(os.tmpdir(), 'xpod-self-hosting-'));
+    onTestFinished(() => rm(storageDir, { recursive: true, force: true }));
+    const device = { storageDir, resolveContext: async () => ({}) };
+    const control = (await resolver({
       runId: 'run-1',
       taskId: 'task-super',
       threadId: 'thread-1',
       workspace: 'file:///repo',
       scope: { webId: 'https://id.example/alice/profile/card#me', podIri: 'https://pod.example/alice/', deviceId: 'mac-mini' },
       context: {},
+      ...device,
       signal: controller.signal,
-    });
-    expect(superBinding).toEqual({
+    }))!;
+    const { credentialFile, gatewayUrl, ...binding } = control.binding;
+    expect(binding).toEqual({
       agentRole: 'superagent',
       podUrl: 'https://pod.example/alice/',
-      gatewayUrl: 'http://127.0.0.1:3000/v1',
-      invocationToken: 'xpod_inv_v1.scoped-task-super',
       runId: 'run-1',
       taskId: 'task-super',
       threadId: 'thread-1',
     });
+    expect(gatewayUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/u);
+    // The short-lived credential stays in the host; the file only opens this Run's relay.
+    expect(await readFile(credentialFile, 'utf8')).not.toContain('xpod_inv_v1.');
+    await control.close();
     expect(issueInvocation).toHaveBeenCalledWith(expect.objectContaining({
       actor: expect.objectContaining({ agentRole: 'superagent', agentId: 'superagent', taskId: 'task-super' }),
     }));
@@ -68,6 +78,7 @@ describe('Self-hosting runtime wiring', () => {
       workspace: 'file:///repo',
       scope: { webId: 'https://id.example/alice/profile/card#me', podIri: 'https://pod.example/alice/', deviceId: 'mac-mini' },
       context: {},
+      ...device,
       signal: controller.signal,
     });
     expect(workerBinding).toBeUndefined();
@@ -79,6 +90,7 @@ describe('Self-hosting runtime wiring', () => {
       workspace: 'file:///repo',
       scope: { webId: 'https://id.example/alice/profile/card#me', podIri: 'https://pod.example/alice/', deviceId: 'mac-mini' },
       context: {},
+      ...device,
       signal: controller.signal,
     });
     expect(unlinked).toBeUndefined();

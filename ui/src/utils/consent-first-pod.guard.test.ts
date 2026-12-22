@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
-import { createFirstPodAndWaitForBinding, createFirstPodAndWaitForWebIds } from './consent-first-pod';
+import { createFirstPodAndWaitForBinding, createFirstPodAndWaitForWebIds, fetchAccountStorageRoot } from './consent-first-pod';
 import { prepareProvisionedPod } from './provision-scope';
-vi.mock('./account-control-url', () => ({ resolveHostedAccountControlUrl: async (url: string) => url }));
+vi.mock('./account-control-url', () => ({
+  resolveHostedAccountControlUrl: async (url: string) => (url.startsWith('/') || /^https?:\/\//u.test(url) ? url : undefined),
+}));
 vi.mock('./pod', () => ({ resolveProvisionCodeForPodCreate: async (code?: string) => code, buildPodCreatePayload: (name: string, provisionCode?: string, provisionReceipt?: string) => ({ name, settings: provisionCode ? { provisionCode, provisionReceipt } : undefined }), isManagedLocalProvisionHost: () => false }));
 vi.mock('./provision-scope', async importOriginal => ({ ...await importOriginal<typeof import('./provision-scope')>(), prepareProvisionedPod: vi.fn(async () => undefined) }));
 afterEach(() => { vi.clearAllMocks(); document.cookie = 'css-account=; Max-Age=0; Path=/'; });
@@ -14,6 +16,86 @@ function fixture(pods: unknown, status = 200, onRead?: () => void) {
     onRead?.(); return new Response(JSON.stringify(String(_url).endsWith('/.account/') ? { controls: { account: { profile: `${window.location.origin}/.account/account-a/profile/` } } } : pods), { status });
   });
 }
+it('fetches and validates the Account storage root from the Pod control', async () => {
+  const fetchImpl = vi.fn(async () => new Response(JSON.stringify({
+    pods: { 'https://current.example/alice/': '/.account/pod/alice/' },
+    storageRoot: 'https://current.example',
+  }), { status: 200 }));
+  await expect(fetchAccountStorageRoot(control, '/.account/', fetchImpl as unknown as typeof fetch))
+    .resolves.toBe('https://current.example/');
+  expect(fetchImpl).toHaveBeenCalledWith(control, expect.objectContaining({
+    headers: expect.objectContaining({ Accept: 'application/json' }),
+    credentials: 'include',
+  }));
+});
+it.each([
+  { name: 'HTTP error', response: () => new Response('{}', { status: 500 }) },
+  { name: 'invalid JSON', response: () => new Response('not-json', { status: 200 }) },
+  { name: 'missing storageRoot', response: () => new Response(JSON.stringify({ pods: {} }), { status: 200 }) },
+  { name: 'invalid storageRoot', response: () => new Response(JSON.stringify({ storageRoot: 'ftp://current.example/' }), { status: 200 }) },
+])('rejects when the Account storage root read has $name', async ({ response }) => {
+  const fetchImpl = vi.fn(async () => response());
+  await expect(fetchAccountStorageRoot(control, '/.account/', fetchImpl as unknown as typeof fetch))
+    .rejects.toThrow();
+});
+it('rejects when the Account storage root control is invalid', async () => {
+  const fetchImpl = vi.fn();
+  await expect(fetchAccountStorageRoot('not a control', '/.account/', fetchImpl as unknown as typeof fetch))
+    .rejects.toThrow();
+  expect(fetchImpl).not.toHaveBeenCalled();
+});
+it.each([createFirstPodAndWaitForBinding, createFirstPodAndWaitForWebIds])('allows creating for a new account when only edge Pods exist outside the server storage root (%#)', async create => {
+  const fetchImpl = fixture({
+    pods: { 'https://edge.example/alice/': '/.account/pod/alice/' },
+    storageRoot: 'https://current.example/',
+  });
+  await expect(create({ createPodUrl: control, username: 'alice', fetchImpl })).resolves.toHaveLength(1);
+  expect(prepareProvisionedPod).toHaveBeenCalledTimes(1);
+});
+it.each([createFirstPodAndWaitForBinding, createFirstPodAndWaitForWebIds])('rejects creating when a Pod already exists under the server storage root (%#)', async create => {
+  const fetchImpl = fixture({
+    pods: { 'https://current.example/alice/': '/.account/pod/alice/' },
+    storageRoot: 'https://current.example/',
+  });
+  await expect(create({ createPodUrl: control, username: 'alice', fetchImpl })).rejects.toThrow(/绑定|binding/);
+  expect(prepareProvisionedPod).not.toHaveBeenCalled();
+  expect(fetchImpl.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+});
+it.each([
+  { pods: { 'https://edge.example/alice/': '/.account/pod/alice/' } },
+  { pods: { 'https://edge.example/alice/': '/.account/pod/alice/' }, storageRoot: 'not-a-url' },
+  { pods: { 'https://edge.example/alice/': '/.account/pod/alice/' }, storageRoot: 'ftp://current.example/' },
+])('rejects a nonempty inventory when the server storageRoot is missing or invalid %j', async payload => {
+  const fetchImpl = fixture(payload);
+  await expect(createFirstPodAndWaitForBinding({ createPodUrl: control, username: 'alice', fetchImpl }))
+    .rejects.toThrow(/绑定|binding/);
+  expect(prepareProvisionedPod).not.toHaveBeenCalled();
+  expect(fetchImpl.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+});
+it('does not use the server storage root when a provisionCode scope exists', async () => {
+  const fetchImpl = fixture({
+    pods: { 'https://cloud.example/alice/': '/.account/pod/alice/' },
+    storageRoot: 'https://cloud.example/',
+  });
+  await expect(createFirstPodAndWaitForBinding({
+    createPodUrl: control, username: 'alice', provisionCode: code, fetchImpl,
+  })).resolves.toHaveLength(1);
+  expect(prepareProvisionedPod).toHaveBeenCalledTimes(1);
+});
+it('rejects a stale provisionCode without using the server storage root to bypass it', async () => {
+  const expiredCode = `${btoa(JSON.stringify({
+    spUrl: 'https://local.example/', serviceToken: 'fixture', exp: 1,
+  }))}.signature`;
+  const fetchImpl = fixture({
+    pods: { 'https://current.example/alice/': '/.account/pod/alice/' },
+    storageRoot: 'https://current.example/',
+  });
+  await expect(createFirstPodAndWaitForBinding({
+    createPodUrl: control, username: 'alice', provisionCode: expiredCode, fetchImpl,
+  })).rejects.toThrow(/绑定|binding/);
+  expect(prepareProvisionedPod).not.toHaveBeenCalled();
+  expect(fetchImpl.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+});
 it.each([createFirstPodAndWaitForBinding, createFirstPodAndWaitForWebIds])('blocks existing target Pod before any prepare or POST (%#)', async create => {
   const fetchImpl = fixture({ pods: { 'https://local.example/orphan/': '/.account/pod/id' } });
   await expect(create({ createPodUrl: control, username: 'different-name', provisionCode: code, fetchImpl })).rejects.toThrow(/绑定|binding/);

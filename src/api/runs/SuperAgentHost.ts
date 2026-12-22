@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +19,7 @@ import {
 } from '../tasks/TaskAuthBinding';
 import { TaskStatus, TaskTriggerKind } from '../tasks/schema';
 import type { CreateTaskInput, CreateTaskResult } from '../tasks/TaskService';
-import type { TaskRecordData, TaskStore } from '../tasks/store';
+import { taskExecutionDevice, type TaskRecordData, type TaskStore } from '../tasks/store';
 import type { AgentRole } from './AgentRuntimeTypes';
 import { resolveSwarmWorkerToolPolicy, SwarmTierRegistry } from './SwarmTierPolicy';
 import {
@@ -44,7 +45,8 @@ import type {
   SupervisorWorkerMessageInput,
 } from './SuperAgentControl';
 import type { CustomToolsResolver, RunFinishedEventData } from './RunExecutionBackend';
-import { prepareReverseWakeFromRunFinished, type ReverseWakeRequest } from './RunFinishedEvent';
+import { buildRunFinishedEvent, prepareReverseWakeFromRunFinished, type ReverseWakeRequest } from './RunFinishedEvent';
+import { sharedRunActivity, type RunActivityRegistry } from './RunActivityRegistry';
 import { RunStatus, XpodRunStepType as RunStepType } from './schema';
 import type { RunRecordData, RunStore } from './store';
 import {
@@ -129,6 +131,8 @@ export interface SuperAgentHostOptions<TContext extends StoreContext = StoreCont
     controllerGeneration?: number;
     controllerInstanceId?: string;
   } | undefined>;
+  /** Progress ledger that dispatching and report submission feed. Defaults to the process-wide one. */
+  activity?: RunActivityRegistry;
   /** Optional cancellation implementation override (defaults to `cancelRun`). */
   cancelRun?: typeof cancelRun;
   /** Optional durable execution cancellation notifier (e.g. Inngest `emitRunCancel`). */
@@ -426,11 +430,13 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       : 'superagent';
 
     const taskService = this.getTaskServiceFn();
+    const rawParentRunner = parentTask?.runner?.trim();
+    const inheritedWorkerRunner = rawParentRunner && !rawParentRunner.startsWith('acp:') ? rawParentRunner : undefined;
     const created = await taskService.createTask({
       title: input.title?.trim() || `Worker task (${input.targetAgentId})`,
       prompt,
       workspace: input.workspace,
-      runner: input.runner?.trim() || parentTask?.runner?.trim() || this.options.defaultWorkerRunner?.trim() || 'pi:pi',
+      runner: input.runner?.trim() || inheritedWorkerRunner || this.options.defaultWorkerRunner?.trim() || 'pi:pi',
       ...(input.executionDeviceId !== undefined ? { executionDeviceId: input.executionDeviceId } : {}),
       triggerKind: TaskTriggerKind.ONCE,
       authBinding,
@@ -471,6 +477,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       }, baseContext);
     }
 
+    (this.options.activity ?? sharedRunActivity).recordOutput(input.parentRunId);
     return {
       taskId: created.task.id,
       ...(created.run?.id ? { runId: created.run.id } : {}),
@@ -578,6 +585,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       },
     });
 
+    if (input.callerRunId) (this.options.activity ?? sharedRunActivity).recordOutput(input.callerRunId);
     return {
       reportId: saved.id,
       taskId: task?.id ?? input.taskId,
@@ -820,6 +828,37 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     event: RunFinishedEventData,
     context: TContext,
   ): Promise<SuperAgentRunFinishedOutcome> {
+    return this.processRunFinished(event, context);
+  }
+
+  /**
+   * Tell the SuperAgent that dispatched a Worker that the Worker has produced
+   * nothing for a while (`reminder`) or was reclaimed for it (`reclaimed`).
+   * Reuses the reverse-wake path, so routing, auth binding and the CausalChain
+   * breaker are the ones a finished Worker gets. The prompt carries counts and
+   * durations only. Each notice is created once per `kind` and `sequence`.
+   */
+  public async handleWorkerStalled(
+    input: WorkerStalledNotice,
+    context: TContext,
+  ): Promise<SuperAgentRunFinishedOutcome> {
+    const { run, kind, sequence } = input;
+    const sourceTask = run.task ? await this.tryLoadTask(run.task, context) : undefined;
+    const event = buildRunFinishedEvent({
+      run, status: 'cancelled', taskMetadata: sourceTask?.metadata, context: context as StoreContext,
+    });
+    return this.processRunFinished(event, context, {
+      kind,
+      idempotencyKey: `stall-${kind}-${sequence}-${run.id}`,
+      prompt: describeWorkerStall(input),
+    });
+  }
+
+  private async processRunFinished(
+    event: RunFinishedEventData,
+    context: TContext,
+    stall?: { kind: WorkerStalledNotice['kind']; idempotencyKey: string; prompt: string },
+  ): Promise<SuperAgentRunFinishedOutcome> {
     if (!event.parentTaskId && !event.notifyAgentId) {
       return { evidenceIds: [], woken: false, blocked: false };
     }
@@ -844,16 +883,24 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     const sourceRun = await this.tryLoadRun(event.runId, context);
     const effectiveRole = this.resolveFinishedRunRole(event, sourceTask, sourceRun);
 
-    const codeGateOutcome = (effectiveRole !== 'superagent' && event.status === 'completed')
+    // A Run reclaimed for producing nothing has already told its SuperAgent.
+    if (!stall && sourceRun?.metadata?.stallReclaim) return { evidenceIds: [], woken: false, blocked: false };
+
+    const codeGateOutcome = (!stall && effectiveRole !== 'superagent' && event.status === 'completed')
       ? await this.maybeRunDeterministicCodeGate(event, sourceTask, context)
       : undefined;
     const evidenceIds = codeGateOutcome?.evidenceId
       ? [codeGateOutcome.evidenceId]
-      : (effectiveRole !== 'superagent' && Boolean(event.parentTaskId))
+      : (!stall && effectiveRole !== 'superagent' && Boolean(event.parentTaskId))
         ? await this.ensureWorkerTerminalEvidence(event, context)
         : [];
 
     if (sourceTask?.metadata?.notifyOnFinish === false || sourceRun?.metadata?.notifyOnFinish === false) {
+      return { evidenceIds, woken: false, blocked: false };
+    }
+
+    // A SuperAgent's own Run wakes another Agent only when its Task asks for that.
+    if (effectiveRole === 'superagent' && !event.notifyAgentId) {
       return { evidenceIds, woken: false, blocked: false };
     }
 
@@ -878,6 +925,12 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     const parentTask = request.parentTaskId
       ? await this.tryLoadTask(request.parentTaskId, context)
       : undefined;
+    const placed = sourceRun?.deliveryState === 'accepted' || (sourceTask && taskExecutionDevice(sourceTask) !== undefined);
+    if (placed && request.parentTaskId && !(sourceTask && sourceRun && parentTask)) {
+      // The review is created once. Guessing its device or runner from an
+      // unreadable parent would fix it in the wrong place, so let the device retry.
+      throw new Error(`The parent of device Run ${event.runId} could not be read`);
+    }
 
     const resolvedBinding = await this.resolveInheritedAuthBinding({
       parentTask: sourceTask?.authBinding ? sourceTask : parentTask,
@@ -894,7 +947,10 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       readBudgetLimits(parentTask?.metadata?.budget),
       readBudgetLimits(sourceTask?.metadata?.budget),
     );
-    const targetRole: AgentRole = request.targetAgentId.trim().toLowerCase() === 'superagent'
+    // A SuperAgent can have any Agent id, so its own Task decides whether the wake returns to it.
+    const targetsParentSuperAgent = parentTask?.metadata?.agentRole === 'superagent'
+      && nonEmptyString(parentTask.metadata.agentId) === request.targetAgentId;
+    const targetRole: AgentRole = targetsParentSuperAgent || request.targetAgentId.trim().toLowerCase() === 'superagent'
       ? 'superagent'
       : 'worker';
 
@@ -904,7 +960,19 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     const codeGateSuffix = codeGateOutcome
       ? `\nDeterministic code gate: ${codeGateOutcome.report.passed ? 'PASSED' : 'FAILED'} — ${codeGateOutcome.report.summary}`
       : '';
-    const reviewPrompt = `${request.reviewPrompt}${evidenceSuffix}${codeGateSuffix}`;
+    const workerInstruction = nonEmptyString(sourceTask?.prompt);
+    const parentRequest = parentTask?.metadata?.agentRole === 'superagent'
+      ? nonEmptyString(parentTask.prompt)
+      : undefined;
+    const workerInstructionSuffix = workerInstruction
+      ? `\n\nInstruction the Worker received:\n${cutText(workerInstruction, 4000)}`
+      : '';
+    const parentRequestSuffix = parentRequest
+      ? `\n\nOriginal request of your SuperAgent Task, for its goal and remaining steps (do not repeat steps that are already done):\n${cutText(parentRequest, 6000)}`
+      : '';
+    const reviewPrompt = stall
+      ? `${stall.prompt}${workerInstructionSuffix}${parentRequestSuffix}`
+      : `${request.reviewPrompt}${evidenceSuffix}${codeGateSuffix}${workerInstructionSuffix}${parentRequestSuffix}`;
 
     const customWakeTarget = await this.options.resolveWakeTarget?.(request, executionContext);
     let controlState: { current?: SupervisorFence; route?: SupervisorControllerRoute } | undefined;
@@ -926,16 +994,23 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       || 'pi:pi';
     const wakeExecutionDeviceId = customWakeTarget?.executionDeviceId?.trim()
       || controlState?.route?.executionDeviceId?.trim()
-      || undefined;
+      || (parentTask && taskExecutionDevice(parentTask));
+    const wakeModel = nonEmptyString(parentTask?.metadata?.model);
+    const wakeModelTier = nonEmptyString(parentTask?.metadata?.modelTier);
     const controllerGeneration = customWakeTarget?.controllerGeneration ?? controlState?.current?.generation;
     const controllerInstanceId = customWakeTarget?.controllerInstanceId ?? controlState?.current?.instanceId;
 
     const taskService = this.getTaskServiceFn();
     const created = await taskService.createTask({
-      title: `Review ${request.sourceAgentId} (${request.sourceStatus})`,
+      title: stall
+        ? `Worker ${request.sourceAgentId} ${stall.kind === 'reclaimed' ? 'reclaimed' : 'stalled'}`
+        : `Review ${request.sourceAgentId} (${request.sourceStatus})`,
       prompt: reviewPrompt,
       workspace: request.workspace,
       runner: wakeRunner,
+      ...(wakeExecutionDeviceId ? { executionDeviceId: wakeExecutionDeviceId } : {}),
+      // A replayed completion must find the review it already created.
+      idempotencyKey: stall?.idempotencyKey ?? reverseWakeKey(request.sourceRunId),
       triggerKind: TaskTriggerKind.ONCE,
       authBinding,
       agentId: request.targetAgentId,
@@ -950,12 +1025,13 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
           sourceTaskId: request.sourceTaskId,
           sourceRunId: request.sourceRunId,
           sourceAgentId: request.sourceAgentId,
-          sourceStatus: request.sourceStatus,
+          sourceStatus: stall ? stall.kind : request.sourceStatus,
           evidenceIds,
           ...(controllerGeneration !== undefined ? { controllerGeneration } : {}),
           ...(controllerInstanceId ? { controllerInstanceId } : {}),
-          ...(wakeExecutionDeviceId ? { targetExecutionDeviceId: wakeExecutionDeviceId } : {}),
         },
+        ...(wakeModel ? { model: wakeModel } : {}),
+        ...(wakeModelTier ? { modelTier: wakeModelTier } : {}),
         ...(inheritedBudget ? { budget: inheritedBudget } : {}),
       },
     }, executionContext);
@@ -985,6 +1061,9 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     sourceTask: TaskRecordData | undefined,
     context: TContext,
   ): Promise<{ report: CodeGateReport; evidenceId?: string } | undefined> {
+    // A device Worker owns its workspace, including Git configuration that can
+    // name programs. The host must not run the gate there outside its sandbox.
+    if (!this.options.runCodeGate && sourceTask && taskExecutionDevice(sourceTask) !== undefined) return undefined;
     const workspaceDir = resolveLocalWorkspaceDir(event.workspace);
     const meta = sourceTask?.metadata ?? {};
     const ownedPaths = Array.isArray(meta.ownedPaths)
@@ -1438,6 +1517,35 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
   }
 }
 
+/** One review per finished Run, whichever process reports the completion. */
+export interface WorkerStalledNotice {
+  run: RunRecordData;
+  kind: 'reminder' | 'reclaimed';
+  /** 1-based reminder count; always 1 for a reclaim. */
+  sequence: number;
+  runningSeconds: number;
+  idleSeconds: number;
+  operations: number;
+  outputs: number;
+}
+
+function describeWorkerStall(input: WorkerStalledNotice): string {
+  const minutes = (seconds: number): number => Math.max(1, Math.round(seconds / 60));
+  const facts = `It has run for ${minutes(input.runningSeconds)} minutes, made ${input.operations} operations, `
+    + `and has produced nothing for ${minutes(input.idleSeconds)} minutes `
+    + `(${input.outputs === 0 ? 'no workspace change, report or dispatch at all' : 'no new workspace change, report or dispatch'}).`;
+  if (input.kind === 'reclaimed') {
+    return `Worker run "${input.run.id}" was cancelled automatically (reason: no-progress). ${facts}\n`
+      + 'Narrow the scope or answer its open design questions, then dispatch it again.';
+  }
+  return `Worker run "${input.run.id}" is still running but looks stalled. ${facts}\n`
+    + 'Narrow its scope, or reclaim it with `xpod task cancel <taskId> --reason \'...\'`.';
+}
+
+function reverseWakeKey(sourceRunId: string): string {
+  return createHash('sha256').update(JSON.stringify(['xpod-reverse-wake-v1', sourceRunId])).digest('hex');
+}
+
 function toAgentActorUri(agentId: string): string {
   const trimmed = agentId.trim();
   if (/^[a-z][a-z0-9+.-]*:/iu.test(trimmed)) {
@@ -1488,6 +1596,10 @@ function parseJsonRecord(value: string | undefined): Record<string, unknown> | u
   } catch {
     return undefined;
   }
+}
+
+function cutText(value: string, maxLength: number): string {
+  return value.length > maxLength ? value.slice(0, maxLength) : value;
 }
 
 function nonEmptyString(value: unknown): string | undefined {

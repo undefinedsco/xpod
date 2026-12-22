@@ -3,6 +3,7 @@ import { isExecutionHostRequest } from '../../runtime/GatewayAdminProxyAuth';
 import type { InstalledAcpDevices } from '../runs/InstalledAcpDevices';
 import { acpHistoryToolStatuses } from '../runs/AcpSessionHistoryReplay';
 import type { ApiServer } from '../ApiServer';
+import type { AuthenticatedRequest } from '../middleware/AuthMiddleware';
 import type { SolidAuthContext } from '../auth/AuthContext';
 import { normalizeVerifiedPodRoot, resolveOwnerPodBaseUrl, type PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
 import { requireCanonicalWebId } from '../ai-gateway/auth/InvocationTokenCodec';
@@ -39,6 +40,8 @@ export interface LocalRunDeliveryHandlerOptions {
   /** Bodyless Pi predecessor preflight for an already enrolled device scope. */
   checkPiContinuation?(input: PendingLocalRunDispatch, scope: RunProjectionScope): Promise<void>;
   readAcpHistory?: InstalledAcpDevices['readSessionHistory'];
+  /** Private detail of an open approval request, kept only on this execution device. */
+  readApprovalDetail?: InstalledAcpDevices['readApprovalDetail'];
   gatewayProxySecret?: string;
   /** Look up the existing occurrence across the enrolled executors without opening a new enrollment. */
   findScheduledReceipt?(requestId: string, scope: RunProjectionScope): Promise<ScheduledLocalRunReceipt | undefined>;
@@ -103,15 +106,24 @@ export function registerLocalRunDeliveryRoute(server: ApiServer, options: LocalR
     }
   }, { optionalAuth: true });
   const admissions = new Map<string, Promise<ScheduledLocalRunReceipt>>();
-  const readHistory = options.readAcpHistory;
-  if (readHistory) server.get('/v1/runs/:runId/native-history', async (request, response, params) => {
+  /**
+   * Device-private reads: only the owner's own Solid session, on the execution
+   * host itself, never through a Gateway API key or an internal invocation.
+   */
+  const localOwner = (request: AuthenticatedRequest, response: ServerResponse) => {
     response.setHeader('Cache-Control', 'no-store');
     const auth = request.auth;
     if (!isExecutionHostRequest(request, options.gatewayProxySecret) || auth?.type !== 'solid' ||
         auth.viaGatewayApiKey || auth.internalInvocation || !auth.requestedPodUrl) {
       send(response, 403, { error: 'Select the Pod with a local Solid session' });
-      return;
+      return undefined;
     }
+    return auth;
+  };
+  const readHistory = options.readAcpHistory;
+  if (readHistory) server.get('/v1/runs/:runId/native-history', async (request, response, params) => {
+    const auth = localOwner(request, response);
+    if (!auth) return;
     const controller = new AbortController();
     const abort = () => controller.abort();
     response.once('close', abort);
@@ -138,6 +150,30 @@ export function registerLocalRunDeliveryRoute(server: ApiServer, options: LocalR
     } catch (error) {
       if (controller.signal.aborted || response.destroyed || sendPodAccessFailure(response, error)) return;
       send(response, 404, { status: 'unavailable', items: [] });
+    } finally {
+      response.off('close', abort);
+    }
+  });
+  const readApprovalDetail = options.readApprovalDetail;
+  if (readApprovalDetail) server.get('/v1/runs/:runId/approvals/:approvalId/detail', async (request, response, params) => {
+    const auth = localOwner(request, response);
+    if (!auth) return;
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    response.once('close', abort);
+    try {
+      const runId = decodeURIComponent(params.runId);
+      assertCanonicalRunId(runId);
+      const approvalId = decodeURIComponent(params.approvalId);
+      if (!/^[0-9a-f]{64}$/u.test(approvalId)) throw new Error('Invalid approval');
+      const podIri = await resolveOwnerPodBaseUrl(auth.webId, options.resolveNativeAcpPod ?? options.podBaseUrlResolver, auth);
+      const detail = await readApprovalDetail(runId, approvalId, { webId: auth.webId, podIri }, controller.signal);
+      if (controller.signal.aborted || response.destroyed) return;
+      if (!detail) throw new Error('No open approval detail');
+      send(response, 200, { detail });
+    } catch (error) {
+      if (controller.signal.aborted || response.destroyed || sendPodAccessFailure(response, error)) return;
+      send(response, 404, { error: 'Approval detail unavailable' });
     } finally {
       response.off('close', abort);
     }
