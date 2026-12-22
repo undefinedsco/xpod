@@ -112,6 +112,7 @@ export function reviewedClaudeAcpExecutor(bundle: ReviewedClaudeAcpBundle, readO
       // The CLI ignores TMPDIR and would otherwise need the shared host /tmp.
       CLAUDE_CODE_TMPDIR: path.join(home, 'tmp'),
       ...claudeAcpExecutableEnvironment(reviewed, descriptor),
+      ...(reviewed.model && { ANTHROPIC_MODEL: reviewed.model }),
     }),
     probe: (supervisor, policy) => probeClaudeAcpCapability({
       bundle: reviewed, reviewedDescriptor: policy.descriptor, supervisor, policy,

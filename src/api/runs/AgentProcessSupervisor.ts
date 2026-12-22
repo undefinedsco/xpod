@@ -60,6 +60,7 @@ export type SupervisorBlockCode =
   | 'probe-failed'
   | 'version-probe-failed'
   | 'version-mismatch'
+  | 'start-check-failed'
   | 'spawn-failed';
 
 /**
@@ -88,6 +89,11 @@ export interface AgentExecutableDescriptor extends AgentExecutablePin {
   readonly args: readonly string[];
   /** Pinned companion executables the adapter can launch. Mounted read-only. */
   readonly companions?: readonly AgentExecutablePin[];
+  /**
+   * The owner's own check, run outside the sandbox before every launch. It may wait until the
+   * host is ready; any exit code other than 0 refuses the launch.
+   */
+  readonly startCheck?: AgentExecutablePin;
 }
 
 /** Everything the supervisor needs to decide and perform one launch. */
@@ -251,6 +257,8 @@ const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
 const EXECUTOR_ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/u;
 
 const DEFAULT_PROBE_TIMEOUT_MS = 15_000;
+
+const START_CHECK_TIMEOUT_MS = 5 * 60_000;
 
 const DEFAULT_STDERR_BYTES = 16 * 1024;
 
@@ -525,7 +533,7 @@ function truncate(text: string, limit = 2_000): string {
   return text.length <= limit ? text : `${text.slice(0, limit)}…`;
 }
 
-function sha256File(filePath: string): string {
+export function sha256File(filePath: string): string {
   const hash = crypto.createHash('sha256');
   const buffer = Buffer.allocUnsafe(1024 * 1024);
   const fd = fs.openSync(filePath, 'r');
@@ -905,6 +913,10 @@ export class AgentProcessSupervisor {
       return prepared.block;
     }
     const plan = prepared.value;
+    const refused = await this.runStartCheck(policy.descriptor.startCheck, plan);
+    if (refused) {
+      return refused;
+    }
 
     const canaryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpod-supervisor-canary-'));
     const canaryPath = path.join(canaryDir, 'canary.txt');
@@ -943,6 +955,37 @@ export class AgentProcessSupervisor {
       `(pid ${relaunched.value.pid}, verified by runtime probe)`,
     );
     return relaunched.value;
+  }
+
+  private async runStartCheck(
+    startCheck: AgentExecutablePin | undefined, plan: PreparedPolicy,
+  ): Promise<AgentProcessBlock | undefined> {
+    if (!startCheck) {
+      return undefined;
+    }
+    const pin = this.preparePin(startCheck);
+    if (!pin.ok) {
+      return pin.block;
+    }
+    const { realPath } = pin.value;
+    if (isContainedIn(realPath, plan.workspaceRoot) || isContainedIn(realPath, plan.sessionRoot)) {
+      return this.block('executable-in-writable-root', 'the start check is inside a writable binding', this.capability.technology);
+    }
+    // The check sees the owner's home and proxy settings, but none of this process's own configuration.
+    const env: Record<string, string> = { HOME: os.homedir(), PATH: PATH_FALLBACK };
+    for (const key of HOST_NETWORK_ENV_KEYS) {
+      const value = process.env[key];
+      if (value !== undefined) env[key] = value;
+    }
+    const result = await captureCommand(realPath, [], { cwd: path.dirname(realPath), env, timeoutMs: START_CHECK_TIMEOUT_MS })
+      .catch(() => undefined);
+    if (result?.code === 0 && !result.timedOut) {
+      return undefined;
+    }
+    return this.block(
+      'start-check-failed', result?.timedOut ? 'the start check did not finish in time' : 'the start check refused this launch',
+      this.capability.technology, result?.stderr,
+    );
   }
 
   private block(

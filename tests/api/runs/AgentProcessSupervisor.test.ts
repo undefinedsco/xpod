@@ -794,6 +794,39 @@ describe.runIf(HOST_CAPABILITY.supported)('AgentProcessSupervisor real launch', 
     expect(stderr).toContain('noise-line-399');
   }, 60_000);
 
+  it('runs the owner start check outside the sandbox before each launch and launches nothing when it refuses', async (ctx) => {
+    if (!HOST_CAPABILITY.supported) return ctx.skip();
+    const workspace = makeWorkspace();
+    const check = path.join(workspace.siblingDir, 'start-check');
+    const log = path.join(workspace.siblingDir, 'start-check.log');
+    const verdict = path.join(workspace.siblingDir, 'verdict');
+    // Neither the log nor the verdict is reachable from inside the sandbox.
+    fs.writeFileSync(check, `#!/bin/sh\necho "$HOME \${XPOD_START_CHECK_SECRET:-none}" >> '${log}'\necho "guard says no" >&2\nexit "$(cat '${verdict}')"\n`, { mode: 0o700 });
+    const policy = fixturePolicy(workspace);
+    const guarded = { ...policy, descriptor: { ...policy.descriptor, startCheck: { executable: check, sha256: sha256(check) } } };
+    const supervisor = new AgentProcessSupervisor();
+    vi.stubEnv('XPOD_START_CHECK_SECRET', 'not-for-the-check');
+    try {
+      fs.writeFileSync(verdict, '75');
+      const refused = blocked(await supervisor.launch(guarded));
+      expect(refused.code).toBe('start-check-failed');
+      expect(refused.details).toContain('guard says no');
+      expect(fs.existsSync(path.join(workspace.workdir, 'agent-report.txt'))).toBe(false);
+
+      fs.writeFileSync(verdict, '0');
+      const launched = await supervisor.launch(guarded);
+      expect(launched.status).toBe('launched');
+      await (launched as AgentProcessLaunch).completed;
+      expect(fs.readFileSync(log, 'utf8')).toBe(`${os.homedir()} none\n`.repeat(2));
+
+      fs.appendFileSync(check, '# changed\n');
+      expect(blocked(await supervisor.launch(guarded)).code).toBe('identity-mismatch');
+      expect(fs.readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(2);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
+
   it('terminates the whole process group so no orphan survives', async (ctx) => {
     const workspace = makeWorkspace();
     const policy = fixturePolicy(workspace);

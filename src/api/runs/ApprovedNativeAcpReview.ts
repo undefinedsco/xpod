@@ -1,5 +1,6 @@
 import { constants } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
+import { lstat, open, realpath, rename, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { createTrustedAgyExecutable } from './AgyAcpCapability';
@@ -18,6 +19,7 @@ import { parseRoutineWorkspaceScope, type RoutineWorkspaceScope } from './Routin
 import { TASK_CREDENTIAL_REF_PREFIX } from '../tasks/TaskCredentialStore';
 
 export const NATIVE_ACP_REVIEW_FILENAME = 'native-acp-review.json';
+const REVIEW_SIZE_LIMIT = 64 * 1024;
 
 /**
  * The single declaration of executors that may appear in an approved native
@@ -58,6 +60,10 @@ type ExecutorApproval =
     id: 'claude'; version: string; adapter: AgentExecutablePin | ModuleAdapterApproval; cli: AgentExecutablePin;
     /** The reviewed Claude CLI is the separately installed absolute file, not the adapter sibling. */
     cliSource?: 'installed';
+    /** The model this Claude starts with; its own default when absent. */
+    model?: string;
+    /** The owner's check that must pass before every start of this Claude. */
+    startCheck?: AgentExecutablePin;
   }
   | { id: 'dsh'; version: string; node: AgentExecutablePin; entry: AgentExecutablePin };
 
@@ -113,6 +119,49 @@ export async function loginApprovedNativeAcp(input: {
   }
 }
 
+/** The approval file as the owner's own tool edits it. Every read and write goes through the same parser the runtime uses. */
+export interface NativeAcpReviewDocument {
+  schemaVersion: 1;
+  deviceId: string;
+  executors: Array<{ id: ApprovableNativeAcpExecutor; version: string; model?: string } & Record<string, unknown>>;
+  scopes: Array<{
+    webId: string;
+    podIri: string;
+    grant: LocalDevicePodAccess['grant'];
+    workspaces: WorkspaceApproval[];
+  }>;
+}
+
+export async function readNativeAcpReviewDocument(storageRoot: string): Promise<NativeAcpReviewDocument | undefined> {
+  const raw = await readReview(storageRoot);
+  if (!raw) return undefined;
+  const document = JSON.parse(raw.toString('utf8')) as NativeAcpReviewDocument;
+  parseReview(raw, text(asRecord(document).deviceId));
+  return document;
+}
+
+/** Replace the approval file in one step, so a running reader sees either the old approval or the new one. */
+export async function writeNativeAcpReviewDocument(storageRoot: string, document: NativeAcpReviewDocument): Promise<void> {
+  const raw = Buffer.from(JSON.stringify(document, null, 2) + '\n');
+  if (raw.length > REVIEW_SIZE_LIMIT) throw new Error('Native ACP review is too large');
+  parseReview(raw, document.deviceId);
+  const filename = path.join(storageRoot, NATIVE_ACP_REVIEW_FILENAME);
+  const temporary = `${filename}.${randomUUID()}.tmp`;
+  try {
+    const handle = await open(temporary, 'wx', 0o600);
+    try {
+      await handle.writeFile(raw);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temporary, filename);
+  } catch (error) {
+    await rm(temporary, { force: true });
+    throw error;
+  }
+}
+
 function reviewedExecutor(executor: ExecutorApproval, review: DeviceReview) {
   if (executor.id === 'agy') {
     return reviewedAgyAcpExecutor(createTrustedAgyExecutable({
@@ -122,14 +171,14 @@ function reviewedExecutor(executor: ExecutorApproval, review: DeviceReview) {
   if (executor.id === 'dsh') {
     return reviewedDshAcpExecutor({ node: executor.node, entry: executor.entry, version: executor.version });
   }
-  const { adapter, cli, version, cliSource } = executor;
-  if ('executable' in adapter) return reviewedClaudeAcpExecutor({ adapter, cli, version, cliSource });
+  const { adapter, cli, version, cliSource, model, startCheck } = executor;
+  if ('executable' in adapter) return reviewedClaudeAcpExecutor({ adapter, cli, version, cliSource, model, startCheck });
   const reference = { packageVersion: adapter.packageVersion, adapterSha256: adapter.sha256, adapterVersion: version };
   const module = new InstalledClaudeAcpAdapter(reference);
   async function bind(admission: Promise<LibraryLease<AgentExecutablePin>>): Promise<LibraryLease<ReviewedAcpExecutor>> {
     const lease = await admission;
     return {
-      library: reviewedClaudeAcpExecutor({ adapter: lease.library, cli, version, cliSource }),
+      library: reviewedClaudeAcpExecutor({ adapter: lease.library, cli, version, cliSource, model, startCheck }),
       close: () => lease.close(),
     };
   }
@@ -322,14 +371,18 @@ function parseClaudeReview(row: Record<string, unknown>, version: string): Execu
   const hasCliSource = Object.prototype.hasOwnProperty.call(row, 'cliSource');
   if (hasCliSource && row.cliSource !== 'installed') throw new Error('Invalid native ACP Claude executable source');
   const adapter = asRecord(row.adapter);
+  const start = {
+    ...(row.model !== undefined && { model: text(row.model) }),
+    ...(row.startCheck !== undefined && { startCheck: pin(row.startCheck) }),
+  };
   if (!Object.prototype.hasOwnProperty.call(adapter, 'packageVersion')) {
-    return { id: 'claude', adapter: pin(adapter), cli, version, ...(hasCliSource && { cliSource: 'installed' }) };
+    return { id: 'claude', adapter: pin(adapter), cli, version, ...(hasCliSource && { cliSource: 'installed' }), ...start };
   }
   const packageVersion = text(adapter.packageVersion);
   if (!hasCliSource || !MODULE_VERSION_PATTERN.test(packageVersion) || Object.prototype.hasOwnProperty.call(adapter, 'executable')) {
     throw new Error('An optional Claude ACP module requires an exact package version and a separately reviewed CLI');
   }
-  return { id: 'claude', adapter: { packageVersion, sha256: pinDigest(adapter.sha256) }, cli, version, cliSource: 'installed' };
+  return { id: 'claude', adapter: { packageVersion, sha256: pinDigest(adapter.sha256) }, cli, version, cliSource: 'installed', ...start };
 }
 
 function pin(value: unknown): AgentExecutablePin {
@@ -381,11 +434,10 @@ async function readReview(storageRoot: string): Promise<Buffer | undefined> {
     const handle = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = await handle.stat();
-      const limit = 64 * 1024;
       if (directory.uid !== currentUid || (directory.mode & 0o077) !== 0 ||
           !stat.isFile() || stat.uid !== currentUid || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 ||
-          stat.size === 0 || stat.size > limit) throw new Error('Native ACP review file must be private');
-      const buffer = Buffer.alloc(limit + 1);
+          stat.size === 0 || stat.size > REVIEW_SIZE_LIMIT) throw new Error('Native ACP review file must be private');
+      const buffer = Buffer.alloc(REVIEW_SIZE_LIMIT + 1);
       const { bytesRead } = await handle.read(buffer);
       if (bytesRead !== stat.size) throw new Error('Native ACP review changed during read');
       return buffer.subarray(0, bytesRead);

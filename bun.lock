@@ -333,6 +333,7 @@
         "@undefineds.co/solid-sdk": "workspace:*",
         "@undefineds.co/xpod-afs": "workspace:*",
         "@undefineds.co/xpod-cli": "workspace:*",
+        "@undefineds.co/xpod-client": "workspace:*",
         "acme-client": "catalog:api-producer",
         "ai": "catalog:api-producer",
         "arrayify-stream": "catalog:api-producer",

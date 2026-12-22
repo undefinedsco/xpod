@@ -110,12 +110,16 @@ export function buildTaskDispatchSparqlUpdate(input: TaskDispatchClientInput): s
   const suffix = randomUUID().replace(/-/gu, '').slice(0, 12);
   const taskSubject = `<#task-${suffix}>`;
   const metaSubject = `<#task-${suffix}-meta>`;
+  const now = `"${new Date().toISOString()}"^^xsd:dateTime`;
 
   const taskPredicates: string[] = [
     'a udfs:Task',
     `udfs:instruction ${formatSparqlLiteral(input.instruction)}`,
     `udfs:prompt ${formatSparqlLiteral(input.instruction)}`,
     'udfs:status "active"',
+    // Readers of the shared Task model skip a record without these dates.
+    `dcterms:created ${now}`,
+    `dcterms:modified ${now}`,
   ];
   if (input.title?.trim()) {
     taskPredicates.push(`dcterms:title ${formatSparqlLiteral(input.title.trim())}`);
@@ -174,6 +178,7 @@ export function buildTaskDispatchSparqlUpdate(input: TaskDispatchClientInput): s
   return [
     'PREFIX dcterms: <http://purl.org/dc/terms/>',
     'PREFIX udfs: <https://undefineds.co/ns#>',
+    'PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>',
     'INSERT DATA {',
     ...triples,
     '}',
@@ -185,6 +190,7 @@ export function buildTaskCancelSparqlUpdate(input: TaskCancelClientInput): strin
   const taskSubject = `<#${fragment}>`;
   const metaSubject = `<#${fragment}-cancel-${randomUUID().replace(/-/gu, '').slice(0, 8)}>`;
 
+  // The Task description has one value and may already hold a worker's note, so the reason stays here.
   const metaPredicates: string[] = [
     `udfs:reason ${formatSparqlLiteral(input.reason)}`,
   ];
@@ -193,18 +199,18 @@ export function buildTaskCancelSparqlUpdate(input: TaskCancelClientInput): strin
   }
 
   return [
-    'PREFIX dcterms: <http://purl.org/dc/terms/>',
     'PREFIX udfs: <https://undefineds.co/ns#>',
     'DELETE {',
     `  ${taskSubject} udfs:status ?oldStatus .`,
     '}',
     'INSERT {',
     `  ${taskSubject} udfs:status "cancelled" ;`,
-    `    dcterms:description ${formatSparqlLiteral(input.reason)} ;`,
     `    udfs:metadata ${metaSubject} .`,
     `  ${metaSubject} ${metaPredicates.join(' ;\n    ')} .`,
     '}',
     'WHERE {',
+    // The server needs one required pattern; it also keeps an unknown id from creating a Task.
+    `  ${taskSubject} a udfs:Task .`,
     `  OPTIONAL { ${taskSubject} udfs:status ?oldStatus . }`,
     '}',
   ].join('\n');
