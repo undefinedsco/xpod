@@ -715,8 +715,11 @@ export class ChatKitService<TContext = StoreContext> {
     const baseRuntimeConfig = configuredRuntime
       ? (this.runStateCenter.getAgentRuntimeConfig(thread, executionContext) ?? configuredRuntime)
       : null;
-    const runtimeConfig = baseRuntimeConfig
+    const resolvedRuntimeConfig = baseRuntimeConfig
       ? await this.resolveRuntimeConfigWithAgentProfile(thread, baseRuntimeConfig, executionContext)
+      : null;
+    const runtimeConfig = resolvedRuntimeConfig
+      ? applyInferenceOptionsToRuntimeConfig(resolvedRuntimeConfig, inferenceOptions)
       : null;
     if (runtimeConfig) {
       for await (
@@ -1126,4 +1129,49 @@ function canonicalTurnInput(input: unknown): string {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
     return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
   });
+}
+
+type PiThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+
+export function normalizeChatKitThinkingLevel(value: unknown): PiThinkingLevel | undefined {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'none' || normalized === 'off') return 'off';
+  if (
+    normalized === 'minimal'
+    || normalized === 'low'
+    || normalized === 'medium'
+    || normalized === 'high'
+    || normalized === 'xhigh'
+  ) {
+    return normalized;
+  }
+  return undefined;
+}
+
+export function applyInferenceOptionsToRuntimeConfig(
+  runtimeConfig: AgentRuntimeConfig,
+  inferenceOptions?: { model?: unknown; reasoning_effort?: unknown; thinking_level?: unknown },
+): AgentRuntimeConfig {
+  if (!inferenceOptions || typeof inferenceOptions !== 'object') {
+    return runtimeConfig;
+  }
+  const requestedModel = typeof inferenceOptions.model === 'string' && inferenceOptions.model.trim()
+    ? inferenceOptions.model.trim()
+    : undefined;
+  const thinkingLevel = normalizeChatKitThinkingLevel(
+    inferenceOptions.reasoning_effort ?? inferenceOptions.thinking_level,
+  );
+  if (!requestedModel && !thinkingLevel) {
+    return runtimeConfig;
+  }
+  const currentAgent = (runtimeConfig.agentConfig ?? {}) as Record<string, unknown>;
+  return {
+    ...runtimeConfig,
+    agentConfig: {
+      ...currentAgent,
+      ...(requestedModel ? { model: requestedModel } : {}),
+      ...(thinkingLevel ? { thinkingLevel } : {}),
+    } as AgentRuntimeConfig['agentConfig'],
+  };
 }
