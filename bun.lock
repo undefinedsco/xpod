@@ -104,7 +104,7 @@
         "yauzl": "catalog:api-producer",
       },
       "optionalDependencies": {
-        "@undefineds.co/xpod-darwin-arm64": "0.4.43",
+        "@undefineds.co/xpod-darwin-arm64": "0.4.44",
       },
       "peerDependencies": {
         "@tencent-ai/agent-sdk": "0.3.47",
