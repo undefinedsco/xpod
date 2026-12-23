@@ -65,6 +65,21 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
     expect(await approvedAccount()).toBe('公司');
     await expect(approvedAccount('--account', '../work')).rejects.toThrow('account name');
     expect(await approvedAccount('--account', 'default')).toBeUndefined();
+    const approvedRoutine = async (...options: string[]) => {
+      await approvedAccount(...options);
+      return (await readNativeAcpReviewDocument(workerRoot))!.scopes[0].workspaces[0].routine;
+    };
+    // Every request goes to the owner until they choose otherwise.
+    expect(await approvedRoutine()).toBeUndefined();
+    const reading = await approvedRoutine('--routine', 'read');
+    expect(reading).toMatchObject({ workspaceRead: true, readCommands: expect.arrayContaining([ 'cat', 'git' ]) });
+    expect(reading).not.toHaveProperty('workspaceWrite');
+    expect(await approvedRoutine('--routine', 'work')).toMatchObject({
+      workspaceRead: true, workspaceWrite: true, testCommands: [ 'vitest run', 'tsc --noEmit' ],
+    });
+    expect(await approvedRoutine()).toMatchObject({ workspaceWrite: true });
+    await expect(approvedRoutine('--routine', 'everything')).rejects.toThrow('Choose one of these routines');
+    expect(await approvedRoutine('--routine', 'default')).toBeUndefined();
     const review = (await readNativeAcpReviewDocument(workerRoot))!;
     const workspace = review.scopes[0].workspaces[0].uri;
     expect(JSON.stringify(review)).not.toContain(owner.clientSecret);
@@ -86,6 +101,20 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
     const load = async (id: string) => pod.loadTask(id, await pod.createTrustedContext({
       webId: owner.webId, podUrl: owner.podUrl, fetch: session.fetch,
     }));
+    // What LinX reads to offer a directory that never took a task.
+    const announced = async () => {
+      const response = await session.fetch(new URL('.data/worker/-/sparql', owner.podUrl), {
+        method: 'POST', headers: { 'Content-Type': 'application/sparql-query', Accept: 'application/sparql-results+json' },
+        body: `PREFIX udfs: <https://undefineds.co/ns#>
+SELECT ?device ?workspace ?runner ?model WHERE {
+  ?target a udfs:WorkerTarget ; udfs:executionDeviceId ?device ; udfs:workspace ?workspace ; udfs:runner ?runner .
+  OPTIONAL { ?target udfs:model ?model . }
+}`,
+      });
+      expect(response.ok).toBe(true);
+      const { results } = await response.json() as { results: { bindings: Record<string, { value: string }>[] } };
+      return results.bindings.map(row => [ row.device.value, row.workspace.value, row.runner.value, row.model?.value ].join(' ')).sort();
+    };
     const executionOf = (id: string) => generateTaskResourceId(`task_${offeredTaskExecutionKey(id, review.deviceId)}`);
 
     const reports: string[] = [];
@@ -95,7 +124,7 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
       .filter(file => existsSync(file))
       .flatMap(file => readFileSync(file, 'utf8').split('\n').filter(method => method === 'session/prompt')).length;
     const open = () => AgentWorker.open({
-      root: workerRoot, report: message => reports.push(message), supervisor: { launch },
+      root: workerRoot, report: message => reports.push(message), supervisor: { launch }, executorRetryMs: 1_000,
       login: {
         issuer: stack.baseUrl, webId: owner.webId, podIri: owner.podUrl,
         readCredential: () => ({ clientId: owner.clientId, clientSecret: owner.clientSecret }),
@@ -108,6 +137,8 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
 
     worker = await open();
     await expect(open()).rejects.toThrow('already running');
+    await worker.poll();
+    expect(await announced(), reports.join('\n')).toEqual([ `${review.deviceId} ${workspace} acp:claude fixture-model` ]);
 
     const first = await dispatch({ title: 'First', model: 'fixture-model', ownedPaths: [ 'src/a.ts', 'src/b.ts' ] });
     const second = await dispatch({ title: 'Second', dependsOnTaskIds: [ first ] });
@@ -131,7 +162,17 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
     await worker.poll();
     expect(prompts()).toBe(2);
 
+    // The Pod announces a new task, so the worker does not sit out its whole pause.
+    await worker.waitForTasks(20_000);
+    await vi.waitFor(async () => {
+      const quietSince = Date.now();
+      await worker!.waitForTasks(3_000);
+      expect(Date.now() - quietSince).toBeGreaterThan(2_500);
+    }, { timeout: 20_000 });
+    const pausedAt = Date.now();
+    const pause = worker.waitForTasks(60_000).then(() => Date.now() - pausedAt);
     const wrongModel = await dispatch({ title: 'Wrong model', model: 'unapproved-model' });
+    expect(await pause).toBeLessThan(15_000);
     const laterUri = new URL('workspaces/later/', owner.podUrl).href;
     const unapproved = await dispatch({ title: 'Later', workspace: laterUri });
     await pollUntil(async () => expect((await load(unapproved)).status).toBe('blocked'));
@@ -176,16 +217,49 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
       .toEqual([ [ 'claude', undefined ], [ 'codex', '公司' ] ]);
     const forCodex = await dispatch({ title: 'For Codex', runner: 'acp:codex' });
     await pollUntil(async () => expect((await load(forCodex)).status, reports.join('\n')).toBe('completed'));
+    const everyTarget = [
+      `${review.deviceId} ${laterUri} acp:claude fixture-model`,
+      `${review.deviceId} ${workspace} acp:claude fixture-model`,
+      `${review.deviceId} ${workspace} acp:codex `,
+    ].sort();
+    await pollUntil(async () => expect(await announced()).toEqual(everyTarget));
+    const removal = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    await runAgentWorkerCommand([ 'remove', later ], workerRoot).finally(() => removal.mockRestore());
+    await pollUntil(async () => expect(await announced()).toEqual(everyTarget.filter(entry => !entry.includes(laterUri))));
     const proxiesOf = (codex: boolean) => new Set(launch.mock.calls
       .filter(([ policy ]) => (policy.env.CODEX_PATH === codexCli) === codex).map(([ policy ]) => policy.proxy));
     expect(proxiesOf(true)).toEqual(new Set([ 'http://127.0.0.1:7897' ]));
     expect(proxiesOf(false)).toEqual(new Set([ undefined ]));
 
+    // An executor that cannot start says so on the task, and takes it once it works again.
+    const adapterContent = await readFile(codexEntry, 'utf8');
+    await worker.close();
+    await writeFile(codexEntry, 'process.exit(1);');
+    worker = await open();
+    const stranded = await dispatch({ title: 'Stranded', runner: 'acp:codex' });
+    await pollUntil(async () => expect(await load(stranded)).toMatchObject({
+      status: 'blocked', notes: 'acp:codex cannot start on this device',
+    }));
+    await writeFile(codexEntry, adapterContent);
+    await pollUntil(async () => expect((await load(stranded)).status, reports.join('\n')).toBe('completed'));
+    await pollUntil(async () => expect(await announced()).toContain(`${review.deviceId} ${workspace} acp:codex `));
+
     // Withdrawing the offer stops the work that is still waiting for the owner.
     const cancelled = await dispatch({ title: 'Cancelled', instruction: 'fixture-request-permission: write' });
     await pollUntil(async () => expect((await load(executionOf(cancelled))).status).toBe('active'));
+    const approvals = async () => {
+      const response = await session.fetch(new URL('.data/approvals/-/sparql', owner.podUrl), {
+        method: 'POST', headers: { 'Content-Type': 'application/sparql-query', Accept: 'application/sparql-results+json' },
+        body: 'PREFIX udfs: <https://undefineds.co/ns#> SELECT ?status WHERE { ?approval a udfs:ApprovalRequest ; udfs:status ?status . }',
+      });
+      const { results } = await response.json() as { results: { bindings: Record<string, { value: string }>[] } };
+      return results.bindings.map(row => row.status.value);
+    };
+    await pollUntil(async () => expect(await approvals()).toEqual([ 'pending' ]));
     await patch(buildTaskCancelSparqlUpdate({ taskId: cancelled.split('#')[1], reason: 'No longer needed' }));
     await pollUntil(async () => expect((await load(executionOf(cancelled))).status, reports.join('\n')).toBe('cancelled'));
+    // Its question goes with it instead of waiting for an answer nobody uses.
+    await pollUntil(async () => expect(await approvals()).toEqual([ 'cancelled' ]));
 
     expect(await readFile(path.join(workerRoot, 'native-acp-review.json'), 'utf8')).not.toContain(owner.clientSecret);
     expect(reports.join('\n')).not.toContain(owner.clientSecret);

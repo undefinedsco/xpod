@@ -2802,6 +2802,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       const row = await this.readTaskApproval(approvalIri, input.context);
       if (!row || row.session !== sessionIri || row.assignedTo !== scope.webId ||
           !row.thread || !this.sameApprovalThread(db, row.thread, runThread)) return;
+      if (row.status === 'pending' || row.status === 'handling') await this.closeUnansweredApproval(approvalIri, row.id, input.context);
     }
     try {
       await updateConditionalResource<void>({
@@ -2833,6 +2834,23 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       if (error instanceof Error && /document read failed: HTTP 404$/u.test(error.message)) return;
       throw error;
     }
+  }
+
+  /** Nothing waits for this answer once the Run ended, so no client may keep asking for it. A decision made meanwhile wins. */
+  private async closeUnansweredApproval(iri: string, id: string, context: StoreContext): Promise<void> {
+    const db = await this.getDb(context);
+    const { status, expiresAt } = approvalResource.columns;
+    await updateConditionalResource<void>({
+      iri, fetch: this.runDocumentFetch(context), columns: approvalResource.columns, explicitColumnsOnly: true,
+      serialize: values => db.insert(approvalResource).values({ id, ...values }).toSPARQL().query,
+      update: quads => {
+        const current = resourceLiteral(quads, iri, status.options.predicate!);
+        if (current !== 'pending' && current !== 'handling') return { result: undefined };
+        const deadline = Date.parse(resourceLiteral(quads, iri, expiresAt.options.predicate!) ?? '');
+        const now = Date.now();
+        return { result: undefined, values: { status: deadline <= now ? 'expired' : 'cancelled', resolvedAt: new Date(now) } };
+      },
+    });
   }
 
   private isTerminalSessionStatus(status: string | undefined): boolean {

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { AgentWorkerAnnouncement } from './AgentWorkerAnnouncement';
 import { cancelRun } from './RunCancellation';
 import { loadApprovedNativeAcpReview, readNativeAcpReviewDocument, type NativeAcpReviewDocument } from './ApprovedNativeAcpReview';
 import type { AgentProcessSupervisor } from './AgentProcessSupervisor';
@@ -6,6 +7,7 @@ import { parseRunnerReference } from './AgentRuntimeTypes';
 import { createReviewedAcpInstallation, nativeAcpRuntimeRoot } from './createReviewedAcpInstallation';
 import { InstalledAcpDevices, nativeAcpDeviceStorageRoot, type LocalAcpInstallation } from './InstalledAcpDevices';
 import { LocalStorageLock, LocalStorageLockBusyError } from './PiDurableStorageLock';
+import { PodDocumentChanges } from './PodDocumentChanges';
 import type { RunProjectionScope } from './RunProjectionOutbox';
 import { OwnerPodAccess, type TaskCredentialSource } from '../ai-gateway/pod/OwnerPodAccess';
 import { normalizeVerifiedPodRoot, type PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
@@ -21,6 +23,7 @@ import { TaskService } from '../tasks/TaskService';
 /** The login's grant is not rotated in place: another login is another binding. */
 export const AGENT_WORKER_GRANT_VERSION = 1;
 const RESULT_TEXT_LIMIT = 4_000;
+const EXECUTOR_RETRY_MS = 60_000;
 
 /** The owner's existing CLI login. Its secret is read again for every use and is never stored by the worker. */
 export interface AgentWorkerLogin {
@@ -36,9 +39,12 @@ export interface AgentWorkerOptions {
   login: AgentWorkerLogin;
   report(message: string): void;
   supervisor?: Pick<AgentProcessSupervisor, 'launch'>;
+  /** Pause before an executor that could not start is checked again. */
+  executorRetryMs?: number;
 }
 
 interface OpenedDevices {
+  openedAt: number;
   review: NativeAcpReviewDocument;
   fingerprint: string;
   scope: RunProjectionScope;
@@ -46,6 +52,7 @@ interface OpenedDevices {
   devices: InstalledAcpDevices;
   tasks: TaskService;
   approvedWorkspaces: NonNullable<LocalAcpInstallation['taskWorkspaces']>;
+  announcement: AgentWorkerAnnouncement;
 }
 
 export function agentWorkerCredentialRef(login: Pick<AgentWorkerLogin, 'issuer' | 'webId'>): string {
@@ -70,6 +77,8 @@ export class AgentWorker {
   private readonly bindings: TaskAuthBindingService;
   private readonly taskCredentials: TaskCredentialSource;
   private readonly resolvePod: PodBaseUrlResolver;
+  private readonly podFetch: () => Promise<typeof fetch | undefined>;
+  private readonly taskChanges: PodDocumentChanges;
   private readonly unrelated = new Set<string>();
   private readonly started = new Set<string>();
   private readonly stopped = new Set<string>();
@@ -91,12 +100,16 @@ export class AgentWorker {
     };
     this.resolvePod = async (webId, requested) =>
       webId === login.webId && (requested === undefined || normalizeVerifiedPodRoot(requested) === podIri) ? podIri : undefined;
-    this.store = new PodChatKitStore({
-      podAccess: new OwnerPodAccess({
-        sessions: new SolidSessionFactory({ tokenEndpoint: new URL('.oidc/token', login.issuer).href, publicBaseUrl: login.issuer }),
-        taskCredentials: this.taskCredentials,
-      }),
-      podBaseUrlResolver: this.resolvePod,
+    const podAccess = new OwnerPodAccess({
+      sessions: new SolidSessionFactory({ tokenEndpoint: new URL('.oidc/token', login.issuer).href, publicBaseUrl: login.issuer }),
+      taskCredentials: this.taskCredentials,
+    });
+    this.store = new PodChatKitStore({ podAccess, podBaseUrlResolver: this.resolvePod });
+    this.podFetch = () => podAccess.getPodFetch(login.webId, {
+      podBaseUrl: podIri, taskCredential: { credentialRef, version: AGENT_WORKER_GRANT_VERSION },
+    });
+    this.taskChanges = new PodDocumentChanges({
+      topic: new URL('.data/task/index.ttl', podIri).href, podFetch: this.podFetch,
     });
     this.bindings = new TaskAuthBindingService({
       repository: this.store, podBaseUrlResolver: this.resolvePod, taskCredentials: this.taskCredentials,
@@ -120,10 +133,16 @@ export class AgentWorker {
 
   public async close(): Promise<void> {
     try {
+      await this.taskChanges.close();
       await this.opened?.devices.close();
     } finally {
       await this.lock.release();
     }
+  }
+
+  /** Pauses between two polls, and ends early when the owner's Tasks change. */
+  public async waitForTasks(timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    await this.taskChanges.wait(timeoutMs, signal);
   }
 
   /** One pass over the owner's Tasks: finish, stop, then take. Every step can be repeated after an interruption. */
@@ -133,6 +152,7 @@ export class AgentWorker {
     const reviewChanged = await this.reviewFingerprint() !== opened.fingerprint;
     const context = await opened.devices.managedTaskContextFor(opened.scope);
     if (!context) throw new Error('The approval or the login no longer opens this Pod');
+    await this.announce(opened);
     const listed = await this.store.listTasks({}, context);
     const statuses = new Map(listed.map(task => [ taskFragment(task.id), task.status ]));
     const offers: TaskRecordData[] = [];
@@ -150,7 +170,10 @@ export class AgentWorker {
         this.unrelated.add(id);
       }
     }
-    if (reviewChanged && !busy) {
+    // An executor is only checked while opening, and may just have waited for its proxy or an installation.
+    const retryExecutors = this.unavailableExecutors(opened).length > 0 &&
+      Date.now() - opened.openedAt >= (this.options.executorRetryMs ?? EXECUTOR_RETRY_MS);
+    if ((reviewChanged || retryExecutors) && !busy) {
       await opened.devices.close();
       this.opened = undefined;
       await this.openDevices();
@@ -192,23 +215,46 @@ export class AgentWorker {
     });
     this.started.clear();
     this.opened = {
-      review, fingerprint, scope, installation, devices, approvedWorkspaces: loaded.taskWorkspaces,
+      openedAt: Date.now(), review, fingerprint, scope, installation, devices, approvedWorkspaces: loaded.taskWorkspaces,
+      announcement: new AgentWorkerAnnouncement({ podIri: scope.podIri, deviceId: scope.deviceId, podFetch: this.podFetch }),
       tasks: new TaskService({
         store: this.store, bindExecutionDevice: devices.bindTaskExecution,
         resolveScheduledDevice: devices.resolveScheduledDevice.bind(devices),
       }),
     };
-    for (const executor of installation.registry.taskExecutorStatuses?.() ?? []) {
-      if (!executor.probed && review.executors.some(({ id }) => executor.runner === `acp:${id}`)) {
-        this.options.report(`${executor.runner} cannot start${executor.reason ? `: ${executor.reason.code}` : ''}`);
-      }
+    const unavailable = this.unavailableExecutors(this.opened);
+    for (const { id } of review.executors) {
+      const executor = unavailable.find(({ runner }) => runner === `acp:${id}`);
+      if (!executor) this.reported.delete(`executor:${id}`);
+      else this.reportOnce(`executor:${id}`, `${executor.runner} cannot start${executor.reason ? `: ${executor.reason.code}` : ''}`);
     }
     devices.start();
+  }
+
+  private unavailableExecutors({ installation, review }: OpenedDevices) {
+    return (installation.registry.taskExecutorStatuses?.() ?? []).filter(executor =>
+      !executor.probed && review.executors.some(({ id }) => executor.runner === `acp:${id}`));
   }
 
   private async reviewFingerprint(): Promise<string | undefined> {
     const review = await readNativeAcpReviewDocument(this.options.root);
     return review ? JSON.stringify(review) : undefined;
+  }
+
+  /** Tasks can be taken without an announcement, so a failed one only waits for the next poll. */
+  private async announce({ announcement, approvedWorkspaces, installation, review, scope }: OpenedDevices): Promise<void> {
+    try {
+      const approved = await approvedWorkspaces(scope, AbortSignal.timeout(30_000));
+      await announcement.publish(approved.flatMap(({ workspace, runner }) => {
+        const executor = review.executors.find(({ id }) => runner === `acp:${id}`);
+        const type = parseRunnerReference(runner)?.type;
+        if (!executor || !type || type === 'pi' || !installation.registry.hasProbedRuntime(type)) return [];
+        return [ { workspace, runner, ...(executor.model && { model: executor.model }) } ];
+      }));
+      this.reported.delete('announce');
+    } catch (error) {
+      this.reportOnce('announce', `Other devices cannot see this machine's directories yet: ${messageOf(error)}. Trying again.`);
+    }
   }
 
   private async stopCancelledOffer(task: TaskRecordData, statuses: Map<string, string>, context: StoreContext): Promise<void> {
@@ -245,16 +291,11 @@ export class AgentWorker {
     if (typeof target === 'string') {
       // The owner may just have approved it; the changed file is loaded once running work ends.
       if (reviewChanged) return;
-      if (offer.status !== TaskStatus.BLOCKED || offer.notes !== target) {
-        await this.store.settleOfferedTask(offer.id, { status: TaskStatus.BLOCKED, notes: target }, context);
-        this.options.report(`${label} is blocked: ${target}`);
-      }
-      return;
+      return this.blockOffer(offer, target, context);
     }
     const runner = parseRunnerReference(target.runner);
     if (runner?.protocol !== 'acp' || runner.type === 'pi' || !opened.installation.registry.hasProbedRuntime(runner.type)) {
-      this.reportOnce(`runner:${offer.id}`, `${label} is waiting for ${target.runner} to become available on this machine`);
-      return;
+      return this.blockOffer(offer, `${target.runner} cannot start on this device`, context);
     }
     const agent = await devices.managedTaskAgent(context, scope.deviceId);
     if (!agent) throw new Error('The login no longer opens this Pod');
@@ -269,6 +310,14 @@ export class AgentWorker {
     }, agent.context);
     this.started.add(offer.id);
     this.options.report(`${label}: started in ${target.workspace}`);
+  }
+
+  /** Tells the owner, who may be on another device, what the offer waits for. A later pass still takes it. */
+  private async blockOffer(offer: TaskRecordData, reason: string, context: StoreContext): Promise<void> {
+    if (offer.status === TaskStatus.BLOCKED && offer.notes === reason) return;
+    if (await this.store.settleOfferedTask(offer.id, { status: TaskStatus.BLOCKED, notes: reason }, context)) {
+      this.options.report(`${offer.title ?? offer.id} is blocked: ${reason}`);
+    }
   }
 
   /** The approved directory and executor for one offer, or the reason the owner has to act. */

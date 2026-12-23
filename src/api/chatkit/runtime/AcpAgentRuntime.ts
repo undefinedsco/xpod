@@ -191,6 +191,11 @@ const DEFAULT_SHUTDOWN_GRACE_MS = 1_000;
  * default) turns silence into an idle failure.
  */
 const DEFAULT_PROMPT_IDLE_MS = 10 * 60_000;
+/**
+ * How long one permission request waits for its owner. They may be away from
+ * every screen, so it lasts overnight; the turn only waits meanwhile.
+ */
+export const OWNER_PERMISSION_WAIT_MS = 12 * 60 * 60_000;
 const DEFAULT_MAX_BUFFERED_EVENTS = 4_096;
 const DEFAULT_MAX_BUFFERED_EVENT_BYTES = 16 * 1024 * 1024;
 
@@ -450,6 +455,8 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       runPromise = this.runPrompt(runner, sessionId, prompt, {
         idleMs,
         authWaitMs: Math.max(config.authWaitMs ?? 300_000, config.idleMs ?? 0),
+        // The bridge ends an unanswered request itself; the turn must still be there then.
+        permissionWaitMs: Math.max(config.authWaitMs ?? OWNER_PERMISSION_WAIT_MS + 60_000, config.idleMs ?? 0),
         cancelGraceMs,
         signal: controller.signal,
         permissionBridge,
@@ -619,6 +626,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     options: {
       idleMs: number;
       authWaitMs: number;
+      permissionWaitMs: number;
       cancelGraceMs: number;
       signal?: AbortSignal;
       permissionBridge?: AcpPermissionBridge;
@@ -632,7 +640,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       workdir: string;
     },
   ): Promise<void> {
-    const { idleMs, authWaitMs, cancelGraceMs, signal, permissionBridge, outerSandbox, queue, history, workdir } = options;
+    const { idleMs, authWaitMs, permissionWaitMs, cancelGraceMs, signal, permissionBridge, outerSandbox, queue, history, workdir } = options;
 
     let settled = false;
     let idleTimer: NodeJS.Timeout | undefined;
@@ -717,7 +725,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
           recentAgentText: recentAgentText || undefined,
           outerSandbox: outerSandbox === true,
           signal: permissionLifetime.signal,
-          refreshIdle: () => bumpIdle(pendingPermissions.size > 0 ? authWaitMs : idleMs),
+          refreshIdle: () => bumpIdle(pendingPermissions.size > 0 ? permissionWaitMs : idleMs),
         });
         return;
       }
@@ -764,7 +772,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       // A late replay copy of a message already delivered on the history
       // channel is display history, not new live output.
       if (history?.isReplayedLiveUpdate(update)) {
-        bumpIdle(pendingPermissions.size > 0 ? authWaitMs : idleMs);
+        bumpIdle(pendingPermissions.size > 0 ? permissionWaitMs : idleMs);
         return;
       }
 
@@ -782,7 +790,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       // Any official session update is progress, including tool/plan updates
       // that carry no assistant text. A turn only settles on the real
       // session/prompt result, failure, cancellation, or idle timeout.
-      bumpIdle(pendingPermissions.size > 0 ? authWaitMs : idleMs);
+      bumpIdle(pendingPermissions.size > 0 ? permissionWaitMs : idleMs);
     };
 
     runner.on('request', onRequest);
