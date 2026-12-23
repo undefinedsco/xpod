@@ -15,7 +15,7 @@ describe('optional self-hosted arm64 Mac', () => {
     .map(([name, job]: [string, any]) => ({ file, name, runsOn: String(job['runs-on']), triggers: Object.keys(yaml.on ?? {}), push: yaml.on?.push })));
 
   it('is used by the release and package jobs that wait on hosted macOS capacity', () => {
-    expect(new Set(routed.map(row => row.file))).toEqual(new Set(['cli-package.yml', 'afs-js-archive-consumer.yml', 'module-release.yml', 'legacy-root-compat.yml', 'candidate.yml', 'release.yml']));
+    expect(new Set(routed.map(row => row.file))).toEqual(new Set(['cli-package.yml', 'afs-js-archive-consumer.yml', 'module-release.yml', 'legacy-root-compat.yml', 'candidate.yml', 'release.yml', 'release-desktop.yml']));
   });
 
   it('never runs a fork pull request on the self-hosted Mac', () => {
@@ -24,7 +24,7 @@ describe('optional self-hosted arm64 Mac', () => {
         expect(`${row.file}:${row.name} ${row.runsOn.includes(FORK_GUARD)}`).toBe(`${row.file}:${row.name} true`);
       } else {
         // Without pull requests, only maintainers start these: by hand, by merging to staging or by a release tag.
-        expect(row.triggers.filter(trigger => trigger !== 'push' && trigger !== 'workflow_dispatch')).toEqual([]);
+        expect(row.triggers.filter(trigger => !['push', 'workflow_dispatch', 'workflow_call'].includes(trigger))).toEqual([]);
         if (row.triggers.includes('push')) expect(row.push).toEqual(row.push.tags ? { tags: ['v*'] } : { branches: ['staging'] });
       }
     }
@@ -46,10 +46,13 @@ describe('optional self-hosted arm64 Mac', () => {
     expect(release).toContain('runner: macos-15');
   });
 
-  it('builds the RC desktop there but leaves the permission acceptance on a hosted Mac', () => {
+  it('builds, accepts and releases the desktop there', () => {
     const jobs = workflows.find(item => item.file === 'candidate.yml')!.yaml.jobs;
-    expect(jobs.build_desktop_rc['runs-on']).toContain('vars.MACOS_ARM64_RUNNER');
-    expect(jobs.accept_desktop_rc['runs-on']).toBe('macos-15');
+    const release = workflows.find(item => item.file === 'release-desktop.yml')!.yaml.jobs;
+    for (const job of [jobs.build_desktop_rc, jobs.accept_desktop_rc, release.build_desktop_macos]) {
+      expect(job['runs-on']).toBe("${{ vars.MACOS_ARM64_RUNNER || 'macos-15' }}");
+      expect(JSON.stringify(job)).not.toContain('secrets.');
+    }
   });
 
   it('falls back to the hosted runner when the variable is unset', () => {
