@@ -367,32 +367,28 @@ export function renderDeviceApprovalPage(options: {
         };
       }
 
-      function populateWebIds(webIds, pods) {
-        webIdSelect.innerHTML = '';
-        for (const id of webIds) {
-          const opt = document.createElement('option');
-          opt.value = id;
-          opt.textContent = id;
-          webIdSelect.appendChild(opt);
+      function populateSelect(select, row, values, prompt) {
+        select.innerHTML = '';
+        if (values.length > 1) {
+          const placeholder = document.createElement('option');
+          placeholder.value = '';
+          placeholder.textContent = prompt;
+          placeholder.disabled = true;
+          placeholder.selected = true;
+          select.appendChild(placeholder);
         }
-        webIdRow.classList.toggle('hidden', webIds.length <= 1);
-        podSelect.innerHTML = '';
-        for (const pod of pods) {
+        for (const value of values) {
           const opt = document.createElement('option');
-          opt.value = pod;
-          opt.textContent = pod;
-          podSelect.appendChild(opt);
+          opt.value = value;
+          opt.textContent = value;
+          select.appendChild(opt);
         }
-        podRow.classList.toggle('hidden', pods.length <= 1);
+        row.classList.toggle('hidden', values.length <= 1);
       }
 
-      function resolveSelectedPodUrl(selectedWebId, pods) {
-        if (pods.length > 1 && podSelect.value) return podSelect.value;
-        if (selectedWebId && pods.length > 0) {
-          const matched = pods.find((p) => selectedWebId.startsWith(p));
-          if (matched) return matched;
-        }
-        return pods[0] || undefined;
+      function populateWebIds(webIds, pods) {
+        populateSelect(webIdSelect, webIdRow, webIds, 'Choose an account identity');
+        populateSelect(podSelect, podRow, pods, 'Choose a target Pod');
       }
 
       async function lookupCode() {
@@ -488,9 +484,14 @@ export function renderDeviceApprovalPage(options: {
 
       btnApprove.addEventListener('click', async () => {
         if (!activeSession || !accountData) return;
-        const webId = webIdSelect.value || accountData.webIds[0];
+        const webId = webIdSelect.value;
+        const podUrl = podSelect.value || undefined;
         if (!webId) {
-          setStatus('No WebID found on this account.', 'error');
+          setStatus(accountData.webIds.length ? 'Choose an account identity.' : 'No WebID found on this account.', 'error');
+          return;
+        }
+        if (accountData.pods.length && !podUrl) {
+          setStatus('Choose a target Pod.', 'error');
           return;
         }
         btnApprove.disabled = true;
@@ -516,7 +517,7 @@ export function renderDeviceApprovalPage(options: {
             body: JSON.stringify({
               userCode: activeSession.userCode,
               webId,
-              podUrl: resolveSelectedPodUrl(webId, accountData.pods || []),
+              podUrl,
               clientId: cred.id,
               clientSecret: cred.secret,
             }),
