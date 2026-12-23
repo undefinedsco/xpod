@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readlink, realpath, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import type { AgentProcessLaunch, AgentProcessPolicy } from '../../../src/api/runs/AgentProcessSupervisor';
 import {
-  loginReviewedAcpExecutor, reviewedClaudeAcpExecutor, type ReviewedAcpLoginSupervisor,
+  loginReviewedAcpExecutor, reviewedClaudeAcpExecutor, reviewedCodexAcpExecutor, type ReviewedAcpLoginSupervisor,
 } from '../../../src/api/runs/createReviewedAcpInstallation';
 import { nativeAcpDeviceStorageRoot, nativeAcpScopeStorageDirectory } from '../../../src/api/runs/InstalledAcpDevices';
 import { LocalStorageLock } from '../../../src/api/runs/PiDurableStorageLock';
@@ -53,6 +53,7 @@ async function fixture(): Promise<Fixture> {
 interface StatusReply {
   code: number | null;
   stdout?: string;
+  stderr?: string;
   neverCompletes?: boolean;
 }
 
@@ -100,6 +101,7 @@ function launchHandle(reply: StatusReply): AgentProcessLaunch {
     if (reply.neverCompletes) return;
     if (reply.stdout !== undefined) stdout.write(reply.stdout);
     stdout.end();
+    stderr.end(reply.stderr);
     settle({ code: reply.code, signal: null });
   });
   return {
@@ -125,9 +127,9 @@ function statusDocument(configDirectory: string, overrides: Record<string, unkno
 }
 
 async function login(f: Fixture, supervisor: ReviewedAcpLoginSupervisor,
-  signal = new AbortController().signal, statusTimeoutMs?: number) {
+  signal = new AbortController().signal, statusTimeoutMs?: number, account?: string) {
   return loginReviewedAcpExecutor({
-    reviewRoot: f.reviewRoot, scope, workspace, workdir: f.workdir,
+    reviewRoot: f.reviewRoot, scope, workspace, workdir: f.workdir, account,
     executor: f.executor, signal, revalidate: async () => undefined, supervisor, statusTimeoutMs,
   });
 }
@@ -153,12 +155,52 @@ describe.skipIf(process.platform === 'win32')('native Claude login completion re
     // The login adds TERM for the interactive client; everything else is identical.
     const { TERM: _term, ...loginEnvironment } = interactive.env;
     expect(readback.env).toEqual(loginEnvironment);
+    // The login itself lands outside this workspace's native home, where every workspace finds it.
+    expect(interactive.loginDir).toBe(interactive.env.CLAUDE_SECURESTORAGE_CONFIG_DIR);
+    expect(readback.loginDir).toBe(interactive.loginDir);
+    expect(path.relative(interactive.sessionDir, interactive.loginDir!)).toMatch(/^\.\./u);
     expect(interactive.env.TERM).toBe('xterm-256color');
     expect(readback.envAllowlist).toEqual(interactive.envAllowlist);
     expect(readback.bindings).toEqual(interactive.bindings);
     expect(readback.descriptor.sha256).toBe(interactive.descriptor.sha256);
     // The piped probe closed stdin and consumed no interactive input.
     expect(handles.at(-1)?.stdin.writableEnded).toBe(true);
+  });
+
+  it('signs Codex in with a device code and accepts only its ChatGPT login', async () => {
+    const f = await fixture();
+    const base = path.dirname(f.workdir);
+    const files = {
+      node: path.join(base, 'node'), cli: path.join(base, 'codex'),
+      entry: path.join(base, 'node_modules/@agentclientprotocol/codex-acp/dist/index.js'),
+    };
+    await mkdir(path.dirname(files.entry), { recursive: true });
+    await writeFile(path.resolve(files.entry, '../../package.json'), '{}');
+    for (const file of Object.values(files)) await writeFile(file, '', { mode: 0o700 });
+    const pin = (executable: string) => ({ executable, sha256: createHash('sha256').update(executable).digest('hex') });
+    const codex = {
+      ...f, executor: reviewedCodexAcpExecutor({ node: pin(files.node), entry: pin(files.entry), cli: pin(files.cli), version: '1.2.3' }),
+    };
+    const signedIn = fakeSupervisor({ status: () => ({ code: 0, stderr: 'Logged in using ChatGPT\n' }) });
+    await login(codex, signedIn.supervisor);
+    const [ interactive, readback ] = [ signedIn.interactive[0]!, signedIn.status[0]! ];
+    expect(interactive.descriptor.args).toEqual([ files.entry, 'cli', 'login', '--device-auth' ]);
+    expect(readback.descriptor.args).toEqual([ files.entry, 'cli', 'login', 'status' ]);
+    expect(await readlink(path.join(interactive.env.CODEX_HOME, 'auth.json'))).toBe(path.join(interactive.loginDir!, 'auth.json'));
+
+    const apiKey = fakeSupervisor({ status: () => ({ code: 0, stderr: 'Logged in using an API key - fixture-secret\n' }) });
+    const refused = await login(codex, apiKey.supervisor).catch((error: Error) => error);
+    expect(refused).toMatchObject({ message: 'The official client reported no ChatGPT login' });
+  });
+
+  it('keeps each named account in a login directory of its own', async () => {
+    const f = await fixture();
+    const fake = fakeSupervisor({ status: policy => ({ code: 0, stdout: statusDocument(policy.env.CLAUDE_CONFIG_DIR) }) });
+    for (const account of [ undefined, 'work', 'personal', 'work' ]) await login(f, fake.supervisor, undefined, undefined, account);
+    const directories = fake.interactive.map(policy => policy.loginDir);
+    expect(new Set(directories).size).toBe(3);
+    expect(directories[3]).toBe(directories[1]);
+    expect(new Set(fake.interactive.map(policy => policy.sessionDir)).size).toBe(1);
   });
 
   it.each([

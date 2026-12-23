@@ -1,4 +1,5 @@
-import { BaseIdentifierStrategy, type AuxiliaryIdentifierStrategy, type ResourceIdentifier, type ResourceStore } from '@solid/community-server';
+import { metadataRequestContext } from '../../../src/storage/MetadataRequestContext';
+import { BasicRepresentation, BaseIdentifierStrategy, type AuxiliaryIdentifierStrategy, type ResourceIdentifier, type ResourceStore } from '@solid/community-server';
 import { HierarchyLockingResourceStore } from '../../../src/storage/HierarchyLockingResourceStore';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -113,6 +114,60 @@ describe('PodLifecycleRedisLocker with isolated Redis', () => {
     await elect();
     expect(order.at(-1)).toBe('planner');
   });
+
+  it.each(['commit', 'disconnect', 'bounded'])('drains slow root readers before admitting a new HTTP replacement: %s', async mode => {
+    const root = 'https://example.test/';
+    class Strategy extends BaseIdentifierStrategy {
+      public supportsIdentifier(id: ResourceIdentifier): boolean { return id.path.startsWith(root); }
+      public isRootContainer(id: ResourceIdentifier): boolean { return id.path === root; }
+    }
+    const prefix = randomUUID() + ':';
+    const [owner, writer, reader] = [0, 1, 2].map(() => {
+      const locker = new UrlAwareRedisLocker({ redisClient, namespacePrefix: prefix,
+        attemptSettings_retryDelay: 10, attemptSettings_retryJitter: 0 });
+      lockers.push(locker);
+      return locker;
+    });
+    const order: string[] = [];
+    const entered = hold(), release = hold();
+    const first = owner.withReadLock({ path: root }, async () => { entered.resolve(); await release.promise; });
+    operations.push(first);
+    await entered.promise;
+    const writing = writer.withWriteLock({ path: root }, () => { order.push('writer'); });
+    operations.push(writing);
+    const hint = '__XPOD_WRITE_WAIT__:{' + prefix + '__XPOD_OWNER_LOCK__rw:' + root + '}';
+    for (let i = 0; i < 50 && !await client.exists(hint); i++) await delay(10);
+    expect(await client.exists(hint)).toBe(1);
+    const source = {
+      hasResource: async () => true,
+      setRepresentation: async () => { order.push('replacement'); return {}; },
+    } as unknown as ResourceStore;
+    const store = new HierarchyLockingResourceStore(source, reader,
+      { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy());
+    let disconnected = false;
+    const later = metadataRequestContext.run({ metadataCache: new Map(), disconnected: () => disconnected },
+      () => store.setRepresentation({ path: root + 'inbox/status' }, new BasicRepresentation('ok', 'text/plain')));
+    operations.push(later);
+    await delay(1300);
+    expect(order).toEqual([]);
+    if (mode === 'bounded') {
+      await later;
+      expect(order).toEqual(['replacement']);
+      expect(await client.exists(hint)).toBe(1);
+      release.resolve();
+      await Promise.all([first, writing]);
+      expect(order).toEqual(['replacement', 'writer']);
+      return;
+    }
+    if (mode === 'disconnect') {
+      disconnected = true;
+      await expect(later).rejects.toMatchObject({ name: 'AbortError' });
+    }
+    release.resolve();
+    await Promise.all([first, writing]);
+    if (!disconnected) await later;
+    expect(order).toEqual(disconnected ? ['writer'] : ['writer', 'replacement']);
+  }, 12000);
 
   it.each(['release', 'cancel', 'nested'])('bounds late reader admission during writer wait: %s', async mode => {
     const prefix = randomUUID() + ':';

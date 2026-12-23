@@ -1,8 +1,9 @@
 /**
  * Approval records that ask the owner to sign an external agent in again.
  *
- * The owner answers with the one-time code the official login page shows. The
- * code is encrypted for the device's key of that one request, so the Pod only
+ * The owner either enters the shown `userCode` on the official login page and
+ * approves without a reply, or answers with the one-time code that page shows.
+ * That code is encrypted for the device's key of that one request, so the Pod only
  * ever stores ciphertext whose private key is dropped with the request.
  */
 const ACTION_PREFIX = 'urn:xpod:acp:sign-in:';
@@ -14,6 +15,8 @@ const CURVE = { name: 'ECDH', namedCurve: 'P-256' } as const;
 export interface AgentSignInRequest {
   type: 'agent-sign-in';
   url: string;
+  /** Present when the owner enters this code on the login page and nothing is sent back. */
+  userCode?: string;
   /** Raw P-256 public key of this request, base64url. */
   publicKey: string;
   /** Epoch milliseconds. */

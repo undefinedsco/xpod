@@ -13,6 +13,8 @@ export { moduleStoreContext } from './module-store-context';
 export async function runCli(args: string[], store = new ModuleStore(moduleStoreContext())): Promise<number> {
   const module = moduleDefinition(args[0]);
   if (module?.kind === 'executable') return store.run(module.id, args.slice(1));
+  // The worker needs the agent runtime, which the default CLI build does not carry.
+  if (args[0] === 'worker') return store.run('api', [ 'agent-worker', ...args.slice(1) ]);
   const [auth, login, resources, pod, superagent, rdf, task, report] = await Promise.all([
     import('./commands/auth'), import('./commands/login'), import('./commands/resource'), import('./commands/pod'),
     import('./commands/superagent-control'), import('./commands/rdf'), import('./commands/task'), import('./commands/report'),
@@ -36,7 +38,7 @@ export async function runCli(args: string[], store = new ModuleStore(moduleStore
         else { await store.remove(argv.id); writeJsonResult({ id: argv.id, removed: true }); }
       }
     })
-    .epilog('Optional commands: css, api, afs (agent-fs). First use downloads the selected module; installed versions remain pinned until an explicit install.')
+    .epilog('Optional commands: css, api, afs (agent-fs), worker (runs your Pod\'s tasks on this machine; uses the api module). First use downloads the selected module; installed versions remain pinned until an explicit install.')
     .strict().help().version(XPOD_CLI_VERSION).demandCommand(1).parseAsync(args.length ? args : ['--help']);
   return 0;
 }

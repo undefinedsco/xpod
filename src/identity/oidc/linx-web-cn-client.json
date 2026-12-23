@@ -1,0 +1,12 @@
+{
+  "@context": "https://www.w3.org/ns/solid/oidc-context.jsonld",
+  "client_id": "https://linx.undefineds.cn/clientid.jsonld",
+  "client_name": "LinX",
+  "application_type": "web",
+  "redirect_uris": [
+    "https://linx.undefineds.cn/auth/callback"
+  ],
+  "response_types": ["code"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "token_endpoint_auth_method": "none"
+}

@@ -27,15 +27,15 @@
       ]
     },
     {
-      "comment": "Drain Pod mutations, then close the Cloud RDF authority and Redis clients.",
+      "comment": "Drain Pod mutations and resource lock callbacks while RDF storage remains available.",
       "@type": "Override",
       "overrideInstance": { "@id": "urn:solid-server:default:CleanupFinalizer" },
       "overrideParameters": {
         "@type": "SequenceHandler",
         "handlers": [
           { "@type": "FinalizableHandler", "finalizable": { "@id": "urn:undefineds:xpod:PodLifecycleLocker" } },
-          { "@type": "FinalizableHandler", "finalizable": { "@id": "urn:undefineds:xpod:SolidRdfDataAccessor" } },
           { "@type": "FinalizableHandler", "finalizable": { "@id": "urn:solid-server:default:ResourceLocker" } },
+          { "@type": "FinalizableHandler", "finalizable": { "@id": "urn:undefineds:xpod:SolidRdfDataAccessor" } },
           { "@type": "FinalizableHandler", "finalizable": { "@id": "urn:undefineds:xpod:RedisInternalKeyValueStorage" } }
         ]
       }

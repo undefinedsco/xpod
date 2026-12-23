@@ -1513,7 +1513,9 @@ jobs:
     # the deployed RC, so it runs in parallel with the deployment. Only the
     # permission acceptance in accept_desktop_rc needs the live RC.
     needs: [metadata, build_api_rc]
-    runs-on: macos-15
+    # Self-hosted arm64 Mac only when MACOS_ARM64_RUNNER is set. This workflow never runs pull requests.
+    # The self-update test launches the app with its own user data and stops only the processes it started.
+    runs-on: ${{ vars.MACOS_ARM64_RUNNER || 'macos-15' }}
     environment: rc
     permissions:
       actions: read

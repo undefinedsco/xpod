@@ -14,7 +14,7 @@ import {
 import { createModuleInstallDiagnostics, type ModuleInstallDiagnosticObserver,
   type ModuleInstallDiagnostics } from './module-install-diagnostics';
 import { checkInventoryFiles } from './module-inventory-workers';
-import { withModuleOwnedLock } from './module-owned-lock';
+import { withModuleOwnedLock, type ModuleLockMode } from './module-owned-lock';
 
 const DEFAULT_REGISTRY = 'https://registry.npmjs.org';
 
@@ -303,17 +303,17 @@ export class ModuleStore {
   public async current(id: string): Promise<InstalledModule | undefined> {
     return (await this.verifiedCurrent(id))?.row;
   }
-  private async withLock<T>(id: ModuleId, action: () => Promise<T>): Promise<T> {
+  private async withLock<T>(id: ModuleId, mode: ModuleLockMode, action: () => Promise<T>): Promise<T> {
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     const lock = path.join(this.root, `${id}-${this.platform}-${this.arch}.lock`);
-    return withModuleOwnedLock(lock, action);
+    return withModuleOwnedLock(lock, action, mode);
   }
   public async install(id: string, version = 'latest', onDiagnostic?: ModuleInstallDiagnosticObserver): Promise<InstalledModule> {
     const diagnostics = createModuleInstallDiagnostics(onDiagnostic);
     const definition = this.definition(id);
     if (version !== 'latest' && !VERSION.test(version)) throw error('module_version_invalid', 'Use an exact module version or latest.');
     const lockFinished = diagnostics.start('lock-acquire');
-    try { return await this.withLock(definition.id, async () => {
+    try { return await this.withLock(definition.id, 'change', async () => {
       lockFinished('completed');
       return this.installLocked(definition, version, diagnostics);
     }); } catch (cause) { lockFinished('failed'); throw cause; }
@@ -335,7 +335,7 @@ export class ModuleStore {
     const definition = this.definition(id);
     if (version !== 'latest' && !VERSION.test(version)) throw error('module_version_invalid', 'Use an exact module version or latest.');
     const lockFinished = diagnostics.start('lock-acquire');
-    try { return await this.withLock(definition.id, async () => {
+    try { return await this.withLock(definition.id, 'change', async () => {
       lockFinished('completed');
       const existing = await this.verifiedCurrent(definition.id);
       if (existing) return { installed: existing.row, created: false };
@@ -432,7 +432,7 @@ export class ModuleStore {
   }
   public async remove(id: string): Promise<void> {
     const definition = this.definition(id);
-    await this.withLock(definition.id, async () => { await rm(path.dirname(this.pointer(definition.id)), { recursive: true, force: true }); });
+    await this.withLock(definition.id, 'change', async () => { await rm(path.dirname(this.pointer(definition.id)), { recursive: true, force: true }); });
   }
   /**
    * Resolve the ONE authoritative packaged artifact for a capability.
@@ -632,7 +632,7 @@ export class ModuleStore {
    * never inside another module lock), then canonical locks plus the second
    * verification still required across the first stage's unlock window.
    */
-  private async withAdmission<T>(requested: readonly { id: ModuleId }[], action: (modules: readonly AdmittedModule[]) => Promise<T>): Promise<T> {
+  private async withAdmission<T>(requested: readonly { id: ModuleId }[], mode: ModuleLockMode, action: (modules: readonly AdmittedModule[]) => Promise<T>): Promise<T> {
     if (new Set(requested.map(row => row.id)).size !== requested.length) {
       throw error('module_selection_invalid', 'Select each module only once.');
     }
@@ -658,7 +658,7 @@ export class ModuleStore {
     const acquire = async (index: number): Promise<T> => {
       if (index === ordered.length) return action(requested.map(row => admitted.get(row.id)!));
       const id = ordered[index]!.id;
-      return this.withLock(id, async () => {
+      return this.withLock(id, mode, async () => {
         if (this.offline && !rows.has(id)) {
           const result = await this.seedAdmitLocked(id);
           if (!result) throw error('module_not_staged', `Module ${id} is not staged for this offline runtime.`);
@@ -675,14 +675,16 @@ export class ModuleStore {
   }
 
   public async withAdmittedModules<T>(ids: readonly string[], action: (modules: readonly AdmittedModule[]) => Promise<T>): Promise<T> {
-    return this.withAdmission(ids.map(id => this.definition(id)), action);
+    return this.withAdmission(ids.map(id => this.definition(id)), 'own', action);
   }
   public async run(id: string, args: string[]): Promise<number> {
     // Same admission entry as withAdmittedModules: offline binds to the packaged
     // seed, online to the current pointer or a registry install.
     const definition = this.definition(id);
     if (definition.kind !== 'executable') throw error('module_selection_invalid', 'This module is a library and cannot be run as a command.');
-    return this.withAdmission([definition], async modules => {
+    // Commands of one module may overlap, such as `worker status` beside a running
+    // worker. Offline admission can publish the seed, so it stays exclusive.
+    return this.withAdmission([definition], this.offline ? 'change' : 'run', async modules => {
       const module = modules[0]!;
       return new Promise<number>((resolve, reject) => {
         const child = spawn(process.execPath, [module.entry, ...args], { stdio: 'inherit', env: embeddedBunChildEnv(process.env) });

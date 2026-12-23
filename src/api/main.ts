@@ -15,11 +15,16 @@
 import '../runtime/configure-drizzle-solid';
 import { getLoggerFor } from 'global-logger-factory';
 import { startApiService } from './runtime';
+import { runAgentWorkerCommand } from './runs/AgentWorkerCommand';
 import { runNativeAcpLoginCommand } from './runs/NativeAcpLoginCommand';
 
 async function main(): Promise<void> {
   if (process.argv[2] === 'agent-login') {
     await runNativeAcpLoginCommand(process.argv.slice(3));
+    return;
+  }
+  if (process.argv[2] === 'agent-worker') {
+    await runAgentWorkerCommand(process.argv.slice(3));
     return;
   }
   const logger = getLoggerFor('Main');
@@ -35,7 +40,12 @@ async function main(): Promise<void> {
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
+const FAILURE_PREFIXES: Record<string, string> = {
+  'agent-login': 'Native ACP login failed',
+  'agent-worker': 'xpod worker stopped',
+};
+
 main().catch((error) => {
-  console.error(process.argv[2] === 'agent-login' ? `Native ACP login failed: ${error}` : `Failed to start API Service: ${error}`);
+  console.error(`${FAILURE_PREFIXES[process.argv[2]] ?? 'Failed to start API Service'}: ${error}`);
   process.exit(1);
 });

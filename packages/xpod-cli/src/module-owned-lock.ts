@@ -4,8 +4,14 @@ import { CliCommandError } from './lib/output';
 
 const busy = () => new CliCommandError('module_busy', 'Another module operation is active; retry after it finishes.');
 
+/**
+ * `run` admits other runs, `own` admits runs but no second owner, and `change`
+ * admits nobody. They are SQLite's SHARED, RESERVED and EXCLUSIVE locks.
+ */
+export type ModuleLockMode = 'run' | 'own' | 'change';
+
 /** Local-store lock: the fixed database inode is never removed or replaced. */
-export async function withModuleOwnedLock<T>(legacyPath: string, action: () => Promise<T>): Promise<T> {
+export async function withModuleOwnedLock<T>(legacyPath: string, action: () => Promise<T>, mode: ModuleLockMode = 'own'): Promise<T> {
   const owner = process.getuid?.();
   const directory = await lstat(path.dirname(legacyPath));
   if (!directory.isDirectory() || directory.isSymbolicLink() || (directory.mode & 0o077) !== 0
@@ -29,7 +35,12 @@ export async function withModuleOwnedLock<T>(legacyPath: string, action: () => P
   let acquired = false;
   try {
     database.exec('PRAGMA busy_timeout=0');
-    try { database.exec('BEGIN IMMEDIATE'); acquired = true; }
+    try {
+      database.exec(mode === 'change' ? 'BEGIN EXCLUSIVE' : mode === 'own' ? 'BEGIN IMMEDIATE' : 'BEGIN');
+      acquired = true;
+      // A deferred transaction takes its shared lock with the first read.
+      if (mode === 'run') database.prepare('SELECT count(*) FROM sqlite_master').get();
+    }
     catch (cause) {
       const failure = cause as Error & { errcode?: number };
       // Extended SQLite results retain their primary result in the low byte.

@@ -6,7 +6,7 @@ import {
   type AuxiliaryIdentifierStrategy, type AuxiliaryStrategy, type Representation,
   type ResourceIdentifier, type ResourceStore,
 } from '@solid/community-server';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { StorageETagHandler } from '../../src/storage/conditions/StorageETagHandler';
 import { HierarchyLockingResourceStore } from '../../src/storage/HierarchyLockingResourceStore';
 import { RepresentationPartialConvertingStore } from '../../src/storage/RepresentationPartialConvertingStore';
@@ -68,5 +68,48 @@ it.skipIf(!redisClient).each([
     converted?.data.destroy();
     await pending;
     await locks.finalize();
+  }
+});
+
+it.skipIf(!redisClient)('lets the next writer enter after an already-closed Inbox read, but not a buffered read', async () => {
+  const namespacePrefix = randomUUID();
+  const locks = new UrlAwareRedisLocker({ redisClient, namespacePrefix });
+  const writer = new UrlAwareRedisLocker({ redisClient, namespacePrefix, attemptSettings_retryCount: 0 });
+  const id = { path: root + '.data/linx-relay/test/inbox/notice' };
+  const closed = new PassThrough();
+  const buffered = new PassThrough();
+  const backend = {
+    getRepresentation: async () => {
+      const data = closed.closed ? buffered : closed;
+      const result = new BasicRepresentation(data, 'application/octet-stream', true);
+      if (data === closed) {
+        const done = new Promise<void>(resolve => data.once('close', resolve));
+        data.destroy();
+        await done;
+      } else {
+        data.end('still unread');
+      }
+      return result;
+    },
+  } as unknown as ResourceStore;
+  const store = new HierarchyLockingResourceStore(backend, locks,
+    { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy());
+  const tryWrite = (target: ResourceIdentifier) => writer.withWriteLock(target, () => 'entered');
+  try {
+    await store.getRepresentation(id, {});
+    await vi.waitFor(() => expect(tryWrite(id)).resolves.toBe('entered'));
+    await vi.waitFor(() => expect(tryWrite({ path: root })).resolves.toBe('entered'));
+    const live = await store.getRepresentation(id, {});
+    await expect(tryWrite(id)).rejects.toThrow('acquisition exhausted');
+    await expect(tryWrite({ path: root })).rejects.toThrow('acquisition exhausted');
+    let text = '';
+    for await (const chunk of live.data) text += chunk;
+    expect(text).toBe('still unread');
+    await vi.waitFor(() => expect(tryWrite(id)).resolves.toBe('entered'));
+    await vi.waitFor(() => expect(tryWrite({ path: root })).resolves.toBe('entered'));
+  } finally {
+    buffered.destroy();
+    closed.destroy();
+    await Promise.all([locks.finalize(), writer.finalize()]);
   }
 });

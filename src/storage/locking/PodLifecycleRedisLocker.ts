@@ -1,4 +1,5 @@
 import type { ExpiringReadWriteLocker, PromiseOrValue, ResourceIdentifier } from '@solid/community-server';
+import { lifecycleClosing } from '../MetadataRequestContext';
 import { UrlAwareRedisLocker, type UrlAwareRedisLockerOptions } from './UrlAwareRedisLocker';
 
 /**
@@ -46,7 +47,7 @@ export class PodLifecycleRedisLocker extends UrlAwareRedisLocker implements Expi
 
   private async track<T>(run: () => Promise<T>): Promise<T> {
     if (this.closing) { throw new Error('Pod lifecycle locker is closing'); }
-    const pending = run();
+    const pending = lifecycleClosing.run(() => this.closing, run);
     this.active.add(pending);
     try { return await pending; } finally { this.active.delete(pending); }
   }
