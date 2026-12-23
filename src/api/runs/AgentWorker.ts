@@ -6,6 +6,7 @@ import { parseRunnerReference } from './AgentRuntimeTypes';
 import { createReviewedAcpInstallation, nativeAcpRuntimeRoot } from './createReviewedAcpInstallation';
 import { InstalledAcpDevices, nativeAcpDeviceStorageRoot, type LocalAcpInstallation } from './InstalledAcpDevices';
 import { LocalStorageLock, LocalStorageLockBusyError } from './PiDurableStorageLock';
+import { PodDocumentChanges } from './PodDocumentChanges';
 import type { RunProjectionScope } from './RunProjectionOutbox';
 import { OwnerPodAccess, type TaskCredentialSource } from '../ai-gateway/pod/OwnerPodAccess';
 import { normalizeVerifiedPodRoot, type PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
@@ -70,6 +71,7 @@ export class AgentWorker {
   private readonly bindings: TaskAuthBindingService;
   private readonly taskCredentials: TaskCredentialSource;
   private readonly resolvePod: PodBaseUrlResolver;
+  private readonly taskChanges: PodDocumentChanges;
   private readonly unrelated = new Set<string>();
   private readonly started = new Set<string>();
   private readonly stopped = new Set<string>();
@@ -91,12 +93,16 @@ export class AgentWorker {
     };
     this.resolvePod = async (webId, requested) =>
       webId === login.webId && (requested === undefined || normalizeVerifiedPodRoot(requested) === podIri) ? podIri : undefined;
-    this.store = new PodChatKitStore({
-      podAccess: new OwnerPodAccess({
-        sessions: new SolidSessionFactory({ tokenEndpoint: new URL('.oidc/token', login.issuer).href, publicBaseUrl: login.issuer }),
-        taskCredentials: this.taskCredentials,
+    const podAccess = new OwnerPodAccess({
+      sessions: new SolidSessionFactory({ tokenEndpoint: new URL('.oidc/token', login.issuer).href, publicBaseUrl: login.issuer }),
+      taskCredentials: this.taskCredentials,
+    });
+    this.store = new PodChatKitStore({ podAccess, podBaseUrlResolver: this.resolvePod });
+    this.taskChanges = new PodDocumentChanges({
+      topic: new URL('.data/task/index.ttl', podIri).href,
+      podFetch: () => podAccess.getPodFetch(login.webId, {
+        podBaseUrl: podIri, taskCredential: { credentialRef, version: AGENT_WORKER_GRANT_VERSION },
       }),
-      podBaseUrlResolver: this.resolvePod,
     });
     this.bindings = new TaskAuthBindingService({
       repository: this.store, podBaseUrlResolver: this.resolvePod, taskCredentials: this.taskCredentials,
@@ -120,10 +126,16 @@ export class AgentWorker {
 
   public async close(): Promise<void> {
     try {
+      await this.taskChanges.close();
       await this.opened?.devices.close();
     } finally {
       await this.lock.release();
     }
+  }
+
+  /** Pauses between two polls, and ends early when the owner's Tasks change. */
+  public async waitForTasks(timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    await this.taskChanges.wait(timeoutMs, signal);
   }
 
   /** One pass over the owner's Tasks: finish, stop, then take. Every step can be repeated after an interruption. */

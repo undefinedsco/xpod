@@ -131,7 +131,17 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
     await worker.poll();
     expect(prompts()).toBe(2);
 
+    // The Pod announces a new task, so the worker does not sit out its whole pause.
+    await worker.waitForTasks(20_000);
+    await vi.waitFor(async () => {
+      const quietSince = Date.now();
+      await worker!.waitForTasks(3_000);
+      expect(Date.now() - quietSince).toBeGreaterThan(2_500);
+    }, { timeout: 20_000 });
+    const pausedAt = Date.now();
+    const pause = worker.waitForTasks(60_000).then(() => Date.now() - pausedAt);
     const wrongModel = await dispatch({ title: 'Wrong model', model: 'unapproved-model' });
+    expect(await pause).toBeLessThan(15_000);
     const laterUri = new URL('workspaces/later/', owner.podUrl).href;
     const unapproved = await dispatch({ title: 'Later', workspace: laterUri });
     await pollUntil(async () => expect((await load(unapproved)).status).toBe('blocked'));

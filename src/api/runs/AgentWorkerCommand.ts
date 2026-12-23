@@ -3,7 +3,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { access, constants, lstat, mkdir, open, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs, promisify } from 'node:util';
 import {
   discoverPodRootFromWebId, getClientCredentials, loadCredentials, normalizeBaseUrl,
@@ -17,6 +16,7 @@ import { claudeAcpDescriptor } from './ClaudeAcpCapability';
 import { codexAcpDescriptor } from './CodexAcpCapability';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 
+/** The Pod announces new tasks; this covers the ones it misses. */
 const POLL_INTERVAL_MS = 15_000;
 const CLAUDE_ADAPTER = 'claude-agent-acp';
 const CODEX_ADAPTER = 'codex-acp';
@@ -89,7 +89,7 @@ async function runWorker(root: string): Promise<void> {
           if (message !== failure) print(`${message}. Trying again.`);
           failure = message;
         }
-        await delay(POLL_INTERVAL_MS, undefined, { signal: cancellation.signal }).catch(() => undefined);
+        await worker.waitForTasks(POLL_INTERVAL_MS, cancellation.signal);
       }
     } finally {
       await worker.close();
