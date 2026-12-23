@@ -450,6 +450,8 @@ if (command === '--cli auth login') {
     const f = await device({}, 'codex');
     const receipts = [ f.run('run_one'), f.run('run_two', otherWorkspace) ];
     await vi.waitFor(() => expect(f.statuses.filter(status => status === 'waiting_input')).toHaveLength(2), { timeout: 15_000 });
+    // Both turns can enter waiting_input before the sign-in request reaches the Pod.
+    await vi.waitFor(() => expect(f.pod.published).toHaveLength(1), { timeout: 10_000 });
     expect(f.pod.request(0)).toMatchObject({ url: DEVICE_URL, userCode: USER_CODE });
     expect(f.pod.published[0].action).toBe('urn:xpod:acp:sign-in:codex');
     fs.writeFileSync(path.join(f.root, 'entered'), '');
