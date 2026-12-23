@@ -156,6 +156,7 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
   private readonly mirrorContainersToUnstructured: boolean;
   private readonly textSearchIndexingEnabled: boolean;
   private readonly rdfSearchIntentSink?: RdfSearchReconciliationIntentSink;
+  private readonly localRdfMirrorCreations = new Map<string, Promise<void>>();
 
   constructor(
     structuredDataAccessor: DataAccessor,
@@ -224,25 +225,18 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     }
 
     if (this.isByLineRdfIdentifier(identifier)) {
-      try {
-        let sourceMetadata = new RepresentationMetadata(identifier);
-        if (storageVersionReadContext.getStore()) {
-          try {
-            sourceMetadata = await this.getMetadata(identifier);
-          } catch (error) {
-            if (!NotFoundHttpError.isInstance(error)) throw error;
-            // A file awaiting indexing remains readable, but cannot supply a storage revision.
-          }
+      let sourceMetadata = new RepresentationMetadata(identifier);
+      if (storageVersionReadContext.getStore()) {
+        try {
+          sourceMetadata = await this.getMetadata(identifier);
+        } catch (error) {
+          if (!NotFoundHttpError.isInstance(error)) throw error;
+          // A file awaiting indexing remains readable, but cannot supply a storage revision.
         }
-        const metadata = await this.getLocalRdfMetadata(identifier, sourceMetadata);
-        return {
-          data: await this.rdfFileDataAccessor.getData(identifier),
-          metadata,
-        };
-      } catch (error) {
-        if (!NotFoundHttpError.isInstance(error)) {
-          throw error;
-        }
+      }
+      const document = await this.openLocalRdfFile(identifier, sourceMetadata);
+      if (document) {
+        return document;
       }
     }
 
@@ -251,18 +245,12 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
       throw new NotFoundHttpError();
     }
 
-    try {
-      return {
-        data: await this.rdfFileDataAccessor.getData(identifier),
-        metadata: await this.getLocalRdfMetadata(identifier, metadata),
-      };
-    } catch (error) {
-      if (!NotFoundHttpError.isInstance(error)) {
-        throw error;
-      }
+    const document = await this.openLocalRdfFile(identifier, metadata);
+    if (document) {
+      return document;
     }
 
-    await this.refreshLocalRdfMirror(identifier);
+    await this.createLocalRdfMirror(identifier);
 
     return {
       data: await this.rdfFileDataAccessor.getData(identifier),
@@ -906,6 +894,60 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     }
 
     await this.structuredDataAccessor.writeDocument(identifier, guardStream(Readable.from(quads)), structuredMetadata);
+  }
+
+  /** Open the local RDF file, or return undefined when it does not exist yet. */
+  private async openLocalRdfFile(
+    identifier: ResourceIdentifier,
+    sourceMetadata: RepresentationMetadata,
+  ): Promise<LocalRdfDocument | undefined> {
+    let document: LocalRdfDocument | undefined;
+    try {
+      const metadata = await this.getLocalRdfMetadata(identifier, sourceMetadata);
+      document = { data: await this.rdfFileDataAccessor.getData(identifier), metadata };
+    } catch (error) {
+      if (!NotFoundHttpError.isInstance(error)) {
+        throw error;
+      }
+    }
+
+    const creation = this.localRdfMirrorCreations.get(identifier.path);
+    if (!creation) {
+      return document;
+    }
+    // Another first read is still writing this file: what was opened here can be empty or partial.
+    document?.data.destroy();
+    // The first read reports its own failure; this one then retries the creation itself.
+    await creation.catch(() => undefined);
+    return this.openLocalRdfFile(identifier, sourceMetadata);
+  }
+
+  /**
+   * Create a missing mirror once for all concurrent first reads. Reads only share a read lock, and the
+   * file is not written atomically, so a second writer would truncate it under a reader. For an ACR that
+   * reads as a document without policies and denies the Pod owner.
+   */
+  private async createLocalRdfMirror(identifier: ResourceIdentifier): Promise<void> {
+    let creation = this.localRdfMirrorCreations.get(identifier.path);
+    if (!creation) {
+      creation = this.refreshMissingLocalRdfMirror(identifier)
+        .finally(() => this.localRdfMirrorCreations.delete(identifier.path));
+      this.localRdfMirrorCreations.set(identifier.path, creation);
+    }
+    await creation;
+  }
+
+  private async refreshMissingLocalRdfMirror(identifier: ResourceIdentifier): Promise<void> {
+    try {
+      // An earlier creation can have finished after this read found no file.
+      (await this.rdfFileDataAccessor.getData(identifier)).destroy();
+      return;
+    } catch (error) {
+      if (!NotFoundHttpError.isInstance(error)) {
+        throw error;
+      }
+    }
+    await this.refreshLocalRdfMirror(identifier);
   }
 
   private async refreshLocalRdfMirror(identifier: ResourceIdentifier): Promise<void> {
