@@ -2,7 +2,7 @@ import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { afterAll, describe, it, expect, vi } from 'vitest';
 import { AcpRunner } from '../../src/api/chatkit/runtime/AcpRunner';
-import { AcpAgentRuntime, type AcpPermissionBridge, type AcpPermissionRequest } from '../../src/api/chatkit/runtime/AcpAgentRuntime';
+import { AcpAgentRuntime, OWNER_PERMISSION_WAIT_MS, type AcpPermissionBridge, type AcpPermissionRequest } from '../../src/api/chatkit/runtime/AcpAgentRuntime';
 import { sanitizeRuntimeEnv } from '../../src/runtime/safe-env';
 import type { AgentRuntimeEvent } from '../../src/api/runs/AgentRuntimeTypes';
 import { AgentProcessSupervisor, type AgentProcessPolicy } from '../../src/api/runs/AgentProcessSupervisor';
@@ -437,6 +437,23 @@ describe('ACP turn and permission contract', () => {
     expect((seen[0].toolCall as any).toolCallId).toBe('call_fixture_1');
     expect(responseWritten).toHaveBeenCalledTimes(1);
     expect(responseWritten).toHaveBeenCalledWith(seen[0], { outcome: 'selected', optionId: 'allow_once' });
+  }, 20_000);
+
+  it('keeps the turn for as long as its permission request may wait for the owner', async () => {
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    let waits: unknown[] = [];
+    const runtime = new AcpAgentRuntime({ permissionBridge: {
+      requestPermission: async () => {
+        waits = timers.mock.calls.map(([ , ms ]) => ms);
+        return { outcome: 'selected', optionId: 'allow_once' };
+      },
+    } });
+    try {
+      await collect(runtime, { threadId: 'thread-permission-wait', prompt: 'hello', config: runnerConfig('acp-permission-agent.js') });
+    } finally {
+      timers.mockRestore();
+    }
+    expect(waits.at(-1)).toBeGreaterThan(OWNER_PERMISSION_WAIT_MS);
   }, 20_000);
 
   it('gives the bridge the tool call state announced before an id-only permission request', async () => {

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type {
-  AcpPermissionBridge, AcpPermissionOutcome, AcpPermissionRequest,
+import {
+  OWNER_PERMISSION_WAIT_MS, type AcpPermissionBridge, type AcpPermissionOutcome, type AcpPermissionRequest,
 } from '../chatkit/runtime/AcpAgentRuntime';
 import type { ApprovalDetailStore } from './ApprovalDetailStore';
 import { buildApprovalDetail } from './ApprovalRequestDetail';
@@ -9,7 +9,9 @@ import type { LocalPendingApproval } from './PiDurableToolRecovery';
 import type { RunApprovalSource } from './RunApprovalDelivery';
 
 const POLL_MS = 1_000;
-const APPROVAL_MS = 4 * 60_000;
+/** An owner who did not answer at once is probably away, so the Pod is read less often from then on. */
+const PROMPT_ANSWER_MS = 5 * 60_000;
+const AWAY_POLL_MS = 5_000;
 const RECEIPT_MS = 15_000;
 const CANCELLED: AcpPermissionOutcome = { outcome: 'cancelled' };
 const ACTIONS = new Map<string, string>([
@@ -53,7 +55,7 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
       if (allow.length !== 1 || request.options.filter(option => option.optionId === allow[0].optionId).length !== 1 ||
           seen.has(approvalIdFor(request, attemptId)) || promptSignal.aborted || deviceSignal.aborted) return CANCELLED;
       seen.add(approvalIdFor(request, attemptId));
-      const approvalMs = options.approvalMs ?? APPROVAL_MS;
+      const approvalMs = options.approvalMs ?? OWNER_PERMISSION_WAIT_MS;
       const signal = AbortSignal.any([promptSignal, deviceSignal, AbortSignal.timeout(approvalMs)]);
       const createdAt = Date.now();
       // Stored before the Pod record exists, so the owner never sees a request whose detail is not yet readable.
@@ -94,9 +96,10 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
             // Authorization or Pod I/O may return while this same request is live.
             // Re-resolve authority on the next poll without changing the approval ID.
           }
-          await delay(pollMs, undefined, { signal }).catch(() => undefined);
+          const wait = Date.now() - createdAt < PROMPT_ANSWER_MS ? pollMs : Math.max(pollMs, AWAY_POLL_MS);
+          await delay(wait, undefined, { signal }).catch(() => undefined);
         }
-        // Approval timeout (approvalMs, 4 minutes by default), prompt closure or device abort:
+        // Approval timeout (approvalMs), prompt closure or device abort:
         // nobody decided, so this stays `cancelled` rather than reading as an owner refusal.
         return CANCELLED;
       } finally {
