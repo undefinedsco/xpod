@@ -204,10 +204,92 @@ jobs:
       accepted-sha: ${{ github.sha }}
     secrets: inherit
 
+  build_native_package:
+    # Only this job needs a Mac. It never holds the npm token, so it may use the self-hosted arm64 Mac.
+    name: Build the native package
+    needs: promotion_guard
+    runs-on: ${{ vars.MACOS_ARM64_RUNNER || 'macos-15' }}
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    env:
+      XPOD_ACCEPTED_SHA: ${{ github.sha }}
+      RELEASE_VERSION: ${{ needs.promotion_guard.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Retry transient GitHub API failures in this job
+        # Only when the checked-out source ships the shim (older stable tags do not).
+        run: if [ -f scripts/install-gh-retry.sh ]; then bash scripts/install-gh-retry.sh; fi
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Check out accepted commit
+        run: git checkout --detach "$XPOD_ACCEPTED_SHA"
+
+      - run: bun install --frozen-lockfile
+
+      - name: Validate package version
+        run: |
+          node -e '
+            const packageJson = require("./package.json");
+            if (packageJson.version !== process.env.RELEASE_VERSION) {
+              throw new Error(`packageJson.version !== process.env.RELEASE_VERSION (${packageJson.version} !== ${process.env.RELEASE_VERSION})`);
+            }
+          '
+
+      - name: Check platform package versions
+        run: bun run check:platform-package-version
+
+      - name: Build package
+        run: bun run build
+
+      - name: Build and pack the native package
+        id: pack
+        run: |
+          set -euo pipefail
+          node scripts/build-platform-package.cjs --target=darwin-arm64
+          out="$RUNNER_TEMP/native-package"
+          mkdir -p "$out"
+          tarball="$(npm pack ./dist/npm/darwin-arm64 --silent --pack-destination "$out")"
+          test -s "$out/$tarball"
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(shasum -a 256 "$out/$tarball" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Save measured stable native package publication budget
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stable-native-package-budget-${{ github.sha }}
+          path: |
+            dist/npm/darwin-arm64-pack-budget.json
+            dist/npm/darwin-arm64-pack.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stable-native-package-${{ github.sha }}
+          path: ${{ runner.temp }}/native-package/*.tgz
+          if-no-files-found: error
+          retention-days: 30
+
   publish_npm_staging:
     name: Publish npm stable staging packages
-    needs: promotion_guard
-    runs-on: macos-15
+    needs: [promotion_guard, build_native_package]
+    runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: read
@@ -272,27 +354,33 @@ jobs:
           path: .test-data/npm-preflight/pack.json
           if-no-files-found: ignore
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: stable-native-package-${{ github.sha }}
+          path: ${{ runner.temp }}/native-package
+
       - name: Publish stable native package under the staging tag
+        env:
+          NATIVE_TARBALL: ${{ needs.build_native_package.outputs.tarball }}
+          NATIVE_SHA256: ${{ needs.build_native_package.outputs.sha256 }}
         run: |
           set -euo pipefail
-          node scripts/build-platform-package.cjs --target=darwin-arm64
           package='@undefineds.co/xpod-darwin-arm64'
+          tarball="$RUNNER_TEMP/native-package/$NATIVE_TARBALL"
+          echo "$NATIVE_SHA256  $tarball" | sha256sum --check --strict -
+          packed="$(tar -xzOf "$tarball" package/package.json | node -e '
+            const { name, version } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            process.stdout.write(`${name}@${version}`);
+          ')"
+          if [[ "$packed" != "$package@$RELEASE_VERSION" ]]; then
+            echo "::error::native tarball is $packed, expected $package@$RELEASE_VERSION"
+            exit 1
+          fi
           if npm view "$package@$RELEASE_VERSION" version --json --registry "$XPOD_PUBLISH_REGISTRY" >/dev/null 2>&1; then
             [[ "$(npm view "$package@$RELEASE_VERSION" version --json --registry "$XPOD_PUBLISH_REGISTRY" | tr -d '\"')" == "$RELEASE_VERSION" ]]
           else
-            npm publish dist/npm/darwin-arm64 --registry "$XPOD_PUBLISH_REGISTRY" --access public --tag stable-staging
+            npm publish "$tarball" --registry "$XPOD_PUBLISH_REGISTRY" --access public --tag stable-staging
           fi
-
-      - name: Save measured stable native package publication budget
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: stable-native-package-budget-${{ github.sha }}
-          path: |
-            dist/npm/darwin-arm64-pack-budget.json
-            dist/npm/darwin-arm64-pack.json
-          if-no-files-found: error
-          retention-days: 30
 
       - name: Inspect npm stable version state
         id: npm_state
@@ -338,7 +426,7 @@ jobs:
   verify_npm_consumer_node:
     name: verify-npm-consumer-node (${{ matrix.os }} / node${{ matrix.node-version }})
     needs: [promotion_guard, publish_npm_staging]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.os }}
     timeout-minutes: 30
     env:
       RELEASE_VERSION: ${{ needs.promotion_guard.outputs.version }}
@@ -366,7 +454,7 @@ jobs:
   verify_npm_consumer_bun:
     name: verify-npm-consumer-bun (${{ matrix.os }} / node${{ matrix.node-version }})
     needs: [promotion_guard, publish_npm_staging]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-15' && vars.MACOS_ARM64_RUNNER || matrix.os }}
     timeout-minutes: 30
     env:
       RELEASE_VERSION: ${{ needs.promotion_guard.outputs.version }}
