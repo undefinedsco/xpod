@@ -171,7 +171,7 @@ describe('PiAgentRuntimeDriver Cloud hosted workspace and reasoning passthrough'
 
     const explicitOff = (driver as any).resolvePiConfig({
       ...baseConfig,
-      agentConfig: { id: 'assistant', model: 'linx', thinkingLevel: 'off' } as AgentRuntimeConfig['agentConfig'],
+      agentConfig: { id: 'assistant', model: 'linx', thinkingLevel: 'off' } as unknown as AgentRuntimeConfig['agentConfig'],
     });
     expect(explicitOff.model.reasoning).toBe(false);
     expect(explicitOff.model.compat?.supportsReasoningEffort).toBe(false);
@@ -179,7 +179,7 @@ describe('PiAgentRuntimeDriver Cloud hosted workspace and reasoning passthrough'
     for (const thinkingLevel of ['minimal', 'low', 'medium', 'high', 'xhigh'] as const) {
       const enabled = (driver as any).resolvePiConfig({
         ...baseConfig,
-        agentConfig: { id: 'assistant', model: 'linx', thinkingLevel } as AgentRuntimeConfig['agentConfig'],
+        agentConfig: { id: 'assistant', model: 'linx', thinkingLevel } as unknown as AgentRuntimeConfig['agentConfig'],
       });
       expect(enabled.model.reasoning).toBe(true);
       expect(enabled.model.compat?.supportsReasoningEffort).toBe(true);
