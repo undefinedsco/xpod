@@ -124,7 +124,7 @@ SELECT ?device ?workspace ?runner ?model WHERE {
       .filter(file => existsSync(file))
       .flatMap(file => readFileSync(file, 'utf8').split('\n').filter(method => method === 'session/prompt')).length;
     const open = () => AgentWorker.open({
-      root: workerRoot, report: message => reports.push(message), supervisor: { launch },
+      root: workerRoot, report: message => reports.push(message), supervisor: { launch }, executorRetryMs: 1_000,
       login: {
         issuer: stack.baseUrl, webId: owner.webId, podIri: owner.podUrl,
         readCredential: () => ({ clientId: owner.clientId, clientSecret: owner.clientSecret }),
@@ -230,6 +230,19 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
       .filter(([ policy ]) => (policy.env.CODEX_PATH === codexCli) === codex).map(([ policy ]) => policy.proxy));
     expect(proxiesOf(true)).toEqual(new Set([ 'http://127.0.0.1:7897' ]));
     expect(proxiesOf(false)).toEqual(new Set([ undefined ]));
+
+    // An executor that cannot start says so on the task, and takes it once it works again.
+    const adapterContent = await readFile(codexEntry, 'utf8');
+    await worker.close();
+    await writeFile(codexEntry, 'process.exit(1);');
+    worker = await open();
+    const stranded = await dispatch({ title: 'Stranded', runner: 'acp:codex' });
+    await pollUntil(async () => expect(await load(stranded)).toMatchObject({
+      status: 'blocked', notes: 'acp:codex cannot start on this device',
+    }));
+    await writeFile(codexEntry, adapterContent);
+    await pollUntil(async () => expect((await load(stranded)).status, reports.join('\n')).toBe('completed'));
+    await pollUntil(async () => expect(await announced()).toContain(`${review.deviceId} ${workspace} acp:codex `));
 
     // Withdrawing the offer stops the work that is still waiting for the owner.
     const cancelled = await dispatch({ title: 'Cancelled', instruction: 'fixture-request-permission: write' });
