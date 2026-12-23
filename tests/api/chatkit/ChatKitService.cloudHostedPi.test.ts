@@ -1,0 +1,206 @@
+import { describe, expect, it, vi } from 'vitest';
+import { ChatKitService } from '../../../src/api/chatkit/service';
+import { InMemoryStore, type StoreContext } from '../../../src/api/chatkit/store';
+import type { RunExecutionBackend, RunExecutionInput } from '../../../src/api/runs/RunExecutionBackend';
+
+async function collectSseEvents(
+  service: ChatKitService<StoreContext>,
+  payload: Record<string, unknown>,
+  context: StoreContext,
+): Promise<any[]> {
+  const result = await service.process(JSON.stringify(payload), context);
+  if (result.type !== 'streaming') {
+    throw new Error(`Expected streaming response, got ${result.type}`);
+  }
+  const events: any[] = [];
+  for await (const chunk of result.stream()) {
+    const text = new TextDecoder().decode(chunk);
+    for (const line of text.split('\n')) {
+      if (line.startsWith('data: {')) {
+        events.push(JSON.parse(line.slice(6)));
+      }
+    }
+  }
+  return events;
+}
+
+describe('ChatKitService Cloud hosted Pi runtime', () => {
+  const podWorkspace = 'https://pod.example/alice/';
+  const ownerContext: StoreContext = {
+    userId: 'https://pod.example/alice/profile/card#me',
+    auth: { type: 'solid', webId: 'https://pod.example/alice/profile/card#me' },
+  };
+  const issuedAiConnection = {
+    baseUrl: 'https://api.example/v1',
+    apiKey: 'xpod_inv_v1.cloud-hosted-token',
+    model: 'gateway-default',
+  };
+
+  function createHarness() {
+    const store = new InMemoryStore<StoreContext>();
+    const backendInputs: RunExecutionInput[] = [];
+    const runExecutionBackend: RunExecutionBackend = {
+      async *start(input) {
+        backendInputs.push(input);
+        yield { type: 'text', text: 'Hello ' };
+        yield { type: 'text', text: 'from Cloud Pi' };
+      },
+    };
+    const issue = vi.fn(async () => issuedAiConnection);
+    const resolveDefaultWorkspace = vi.fn(async () => podWorkspace);
+    const service = new ChatKitService<StoreContext>({
+      store,
+      enableAgentRuntime: true,
+      runExecutionBackend,
+      aiConnectionInvocationKeyIssuer: { issue },
+      requireAiConnectionsInvocationKeyIssuer: true,
+      hostedPiRuntime: {
+        defaultModel: 'linx-lite',
+        resolveDefaultWorkspace,
+      },
+    });
+    return { store, backendInputs, issue, resolveDefaultWorkspace, service };
+  }
+
+  it('runs default chat (no metadata.runtime, no params.workspace) on hosted Pi with Pod workspace, invocation aiConnection, default model, and SSE deltas', async () => {
+    const { store, backendInputs, issue, resolveDefaultWorkspace, service } = createHarness();
+
+    const events = await collectSseEvents(service, {
+      type: 'threads.create',
+      params: {
+        input: {
+          content: [{ type: 'input_text', text: 'Hi from cloud chat' }],
+        },
+      },
+    }, ownerContext);
+
+    expect(events.some((event) => event.type === 'error')).toBe(false);
+    const created = events.find((event) => event.type === 'thread.created');
+    expect(created?.thread?.workspace).toBe(podWorkspace);
+
+    const deltas = events
+      .filter((event) => event.type === 'thread.item.updated' && event.update?.type === 'assistant_message.content_part.text_delta')
+      .map((event) => event.update.delta);
+    expect(deltas).toEqual(['Hello ', 'from Cloud Pi']);
+
+    const assistantDone = events.find(
+      (event) => event.type === 'thread.item.done' && event.item?.type === 'assistant_message',
+    );
+    expect(assistantDone?.item?.content).toEqual([{ type: 'output_text', text: 'Hello from Cloud Pi' }]);
+
+    expect(resolveDefaultWorkspace).toHaveBeenCalledWith(ownerContext);
+    expect(issue).toHaveBeenCalledTimes(1);
+    expect(backendInputs).toHaveLength(1);
+    expect(backendInputs[0].config).toMatchObject({
+      workspace: podWorkspace,
+      runner: { protocol: 'pi', type: 'pi' },
+      agentConfig: { id: 'assistant', model: 'linx-lite' },
+      aiConnection: issuedAiConnection,
+    });
+
+    const threads = await store.loadThreads(20, undefined, 'desc', ownerContext);
+    expect(threads.data).toHaveLength(1);
+    expect(threads.data[0].workspace).toBe(podWorkspace);
+  });
+
+  it('allows explicit metadata.runtime Pi declaration without localStart when hostedPiRuntime is enabled', async () => {
+    const { store, backendInputs, issue, service } = createHarness();
+
+    const events = await collectSseEvents(service, {
+      type: 'threads.create',
+      metadata: {
+        runtime: {
+          runner: { type: 'pi', protocol: 'pi' },
+        },
+      },
+      params: {
+        input: {
+          content: [{ type: 'input_text', text: 'Run declared pi in cloud' }],
+        },
+      },
+    }, ownerContext);
+
+    expect(events.some((event) => event.type === 'error')).toBe(false);
+    expect(issue).toHaveBeenCalledTimes(1);
+    expect(backendInputs).toHaveLength(1);
+    expect(backendInputs[0].config).toMatchObject({
+      workspace: podWorkspace,
+      runner: { protocol: 'pi', type: 'pi' },
+      aiConnection: issuedAiConnection,
+    });
+
+    const threads = await store.loadThreads(20, undefined, 'desc', ownerContext);
+    expect(threads.data).toHaveLength(1);
+    expect(threads.data[0].workspace).toBe(podWorkspace);
+  });
+
+  it('overrides model and thinkingLevel on threads.add_user_message with inference_options while preserving aiConnection', async () => {
+    const { backendInputs, issue, service } = createHarness();
+
+    const createEvents = await collectSseEvents(service, {
+      type: 'threads.create',
+      params: {
+        input: {
+          content: [{ type: 'input_text', text: 'First turn' }],
+        },
+      },
+    }, ownerContext);
+    const threadId = createEvents.find((event) => event.type === 'thread.created')?.thread?.id as string;
+    expect(threadId).toBeTruthy();
+
+    const followUpEvents = await collectSseEvents(service, {
+      type: 'threads.add_user_message',
+      params: {
+        thread_id: threadId,
+        input: {
+          content: [{ type: 'input_text', text: 'Second turn with deep reasoning' }],
+          inference_options: {
+            model: 'linx',
+            reasoning_effort: 'high',
+          },
+        },
+      },
+    }, ownerContext);
+
+    expect(followUpEvents.some((event) => event.type === 'error')).toBe(false);
+    expect(issue).toHaveBeenCalledTimes(2);
+    expect(backendInputs).toHaveLength(2);
+    expect(backendInputs[1].config).toMatchObject({
+      workspace: podWorkspace,
+      runner: { protocol: 'pi', type: 'pi' },
+      agentConfig: {
+        id: 'assistant',
+        model: 'linx',
+        thinkingLevel: 'high',
+      },
+      aiConnection: issuedAiConnection,
+    });
+  });
+
+  it('still refuses declared ACP executors without host capability even when hostedPiRuntime is enabled', async () => {
+    const { store, backendInputs, service } = createHarness();
+
+    const events = await collectSseEvents(service, {
+      type: 'threads.create',
+      metadata: {
+        runtime: {
+          runner: { type: 'claude', protocol: 'acp' },
+        },
+      },
+      params: {
+        input: {
+          content: [{ type: 'input_text', text: 'Try ACP in cloud' }],
+        },
+      },
+    }, ownerContext);
+
+    expect(backendInputs).toHaveLength(0);
+    expect((await store.loadThreads(20, undefined, 'desc', ownerContext)).data).toEqual([]);
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'error',
+      error: expect.objectContaining({
+        message: expect.stringContaining('verified execution device'),
+      }),
+    }));
+  });
+});
