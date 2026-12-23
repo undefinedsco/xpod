@@ -262,9 +262,13 @@ export class SolidSessionFactory {
     this.pruneInvalidation(credential.clientId);
   }
 
-  private async exchange(credential: SolidClientCredential): Promise<SolidSession> {
-    const dpopKey = await generateDpopKeyPair();
-    const response = await this.fetchImpl(this.route.url, {
+  private async requestToken(
+    credential: SolidClientCredential,
+    dpopKey: KeyPair,
+    connection: Pick<RequestInit, 'keepalive'> = {},
+  ): Promise<Response> {
+    return this.fetchImpl(this.route.url, {
+      ...connection,
       method: 'POST',
       headers: {
         accept: 'application/json',
@@ -277,6 +281,21 @@ export class SolidSessionFactory {
       },
       body: new URLSearchParams({ grant_type: 'client_credentials', scope: 'webid' }),
     });
+  }
+
+  private async exchange(credential: SolidClientCredential): Promise<SolidSession> {
+    const dpopKey = await generateDpopKeyPair();
+    let response: Response;
+    try {
+      response = await this.requestToken(credential, dpopKey);
+    } catch (error) {
+      if (!isConnectionClosed(error)) {
+        throw error;
+      }
+      // The issuer closes idle connections, and a pooled one can close just as it is reused. Asking
+      // again is safe: the grant has no side effect and the new request signs its own proof.
+      response = await this.requestToken(credential, dpopKey, { keepalive: false });
+    }
 
     const body = await response.text().catch(() => '');
     if (!response.ok) {
@@ -336,6 +355,12 @@ function fingerprintSecret(secret: string): string {
 function isCredentialRefusal(error: unknown): boolean {
   const status = error instanceof SolidSessionError ? error.status : undefined;
   return status === 400 || status === 401 || status === 403;
+}
+
+/** Whether the connection closed before the issuer answered. Bun reports the code itself, Node in the cause. */
+function isConnectionClosed(error: unknown): boolean {
+  const { code, cause } = (error ?? {}) as { code?: unknown; cause?: { code?: unknown } };
+  return [code, cause?.code].some((value) => value === 'ECONNRESET' || value === 'UND_ERR_SOCKET');
 }
 
 function pruneOldest(
