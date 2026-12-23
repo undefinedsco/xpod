@@ -270,6 +270,22 @@ test('unknown modules, version paths, unsupported targets and active locks fail 
   expect(new Set(MODULE_CATALOG.flatMap(row => [...row.commands])).size).toBe(4);
 });
 
+test('a running module admits another run but no install or removal', async () => {
+  const f = await fixture({ source: "import { existsSync, writeFileSync } from 'node:fs';\nconst [ ready, release ] = process.argv.slice(2);\nif (ready) { writeFileSync(ready, ''); while (!existsSync(release)) await new Promise(resolve => setTimeout(resolve, 10)); }\n" });
+  await f.store.install('afs');
+  const ready = path.join(f.root, 'ready'); const release = path.join(f.root, 'release');
+  const running = f.store.run('afs', [ready, release]);
+  try {
+    while (!await lstat(ready).catch(() => undefined)) await new Promise(resolve => setTimeout(resolve, 10));
+    expect(await f.store.run('afs', [])).toBe(0);
+    expect(await f.store.withAdmittedModules(['afs'], async () => 'started')).toBe('started');
+    expect(await f.store.remove('afs').then(() => null, cause => cause.code)).toBe('module_busy');
+    expect(await f.store.install('afs').then(() => null, cause => cause.code)).toBe('module_busy');
+  } finally { await writeFile(release, ''); await running; }
+  expect(await running).toBe(0);
+  await f.store.remove('afs');
+  expect(await f.store.current('afs')).toBeUndefined();
+});
 test('signal termination relays the conventional exit status and releases the module lock', async () => {
   const f = await fixture({ source: "process.kill(process.pid, 'SIGTERM');\n" });
   expect(await f.store.run('afs', [])).toBe(143);
