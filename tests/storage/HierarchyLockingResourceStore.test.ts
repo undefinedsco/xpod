@@ -4,7 +4,7 @@ import {
   BaseIdentifierStrategy, BasicRepresentation, GreedyReadWriteLocker, MemoryMapStorage, MemoryResourceLocker,
   WrappedExpiringReadWriteLocker, InternalServerError,
   RepresentationMetadata, BasicConditions, PreconditionFailedHttpError,
-  type AuxiliaryIdentifierStrategy, type ChangeMap, type ResourceIdentifier, type ResourceStore,
+  type AuxiliaryIdentifierStrategy, type ChangeMap, type PromiseOrValue, type ResourceIdentifier, type ResourceStore,
 } from '@solid/community-server';
 import { describe, expect, it, vi } from 'vitest';
 import { HierarchyLockingResourceStore } from '../../src/storage/HierarchyLockingResourceStore';
@@ -23,6 +23,37 @@ function barrier(): { promise: Promise<void>; release: () => void } {
 }
 
 describe('HierarchyLockingResourceStore parent/child mutation boundary', () => {
+  it.each(['close', 'end', 'error'] as const)('releases all non-expiring grants if the source emitted %s before handoff', async outcome => {
+    const held = new Set<string>();
+    const body = new PassThrough();
+    const source = { getRepresentation: async () => {
+      const answer = new BasicRepresentation(body, 'text/plain', true);
+      const closed = new Promise<void>(resolve => body.once('close', resolve));
+      if (outcome === 'end') {
+        body.resume();
+        body.end('done');
+      } else {
+        body.on('error', () => undefined);
+        body.destroy(outcome === 'error' ? new Error('read interrupted') : undefined);
+      }
+      await closed;
+      return answer;
+    } } as unknown as ResourceStore;
+    const locks = {
+      async withReadLock<T>(id: ResourceIdentifier, action: (renew: () => void) => PromiseOrValue<T>): Promise<T> {
+        held.add(id.path);
+        try { return await action(() => undefined); } finally { held.delete(id.path); }
+      },
+      withWriteLock: vi.fn(),
+    };
+    const store = new HierarchyLockingResourceStore(source, locks,
+      { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy());
+    const response = await store.getRepresentation({ path: `${root}pod/dir/old.bin` }, {});
+    expect(response.data.destroyed).toBe(true);
+    await setImmediate();
+    expect(held.size).toBe(0);
+  });
+
   it('keeps ancestor read leases while preparing a slow representation, then releases them at stream end', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     const entered = barrier();

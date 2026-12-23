@@ -168,7 +168,13 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
           const wrapped = this.createExpiringRepresentation(representation, () => {
             for (const renew of operation.renewals) renew();
           });
-          operation.streamEnd = this.waitForStreamToEnd(representation.data);
+          // CSS waits for future events. A source can already have emitted
+          // end or close before getRepresentation resolves. Only terminal
+          // read states release here, never a buffered or still-closing stream.
+          const { data } = representation;
+          operation.streamEnd = data.readableEnded || data.closed
+            ? Promise.resolve()
+            : this.waitForStreamToEnd(data);
           resolve(wrapped);
         } else {
           resolve(representation);
