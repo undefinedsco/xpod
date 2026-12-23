@@ -77,7 +77,11 @@ jobs:
             # "Ign:"); short timeouts and retries let apt move to its next mirror.
             apt_opts=(-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=3)
             for attempt in 1 2 3; do
-              if sudo apt-get "${apt_opts[@]}" update \
+              # A download can also hang without tripping those timeouts, so apt never exits and the
+              # retry never starts. Bound the downloads only: killing dpkg would leave packages half set up.
+              if sudo timeout --kill-after=10 60 apt-get "${apt_opts[@]}" update \
+                && sudo timeout --kill-after=10 90 apt-get "${apt_opts[@]}" install -y --no-install-recommends \
+                  --download-only g++-12 gcc-12 clang-19 cmake ninja-build \
                 && sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends \
                   g++-12 gcc-12 clang-19 cmake ninja-build; then
                 break
@@ -637,7 +641,11 @@ jobs:
             # "Ign:"); short timeouts and retries let apt move to its next mirror.
             apt_opts=(-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=3)
             for attempt in 1 2 3; do
-              if sudo apt-get "${apt_opts[@]}" update \
+              # A download can also hang without tripping those timeouts, so apt never exits and the
+              # retry never starts. Bound the downloads only: killing dpkg would leave packages half set up.
+              if sudo timeout --kill-after=10 60 apt-get "${apt_opts[@]}" update \
+                && sudo timeout --kill-after=10 90 apt-get "${apt_opts[@]}" install -y --no-install-recommends \
+                  --download-only g++-12 gcc-12 clang-19 cmake ninja-build \
                 && sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends \
                   g++-12 gcc-12 clang-19 cmake ninja-build; then
                 break
