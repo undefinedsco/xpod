@@ -13,6 +13,8 @@ bun pm pack
 
 默认包不带服务、UI 或 native helper。`xpod afs` 首次使用下载匹配的平台模块，`xpod module install afs --version <version>` 显式更新；平台模块尚未发布时返回 unavailable。单独发布 CLI 不会自动发布服务或修改服务版本。
 
+`xpod worker` 在本机执行 Pod 派来的任务，不需要本机 Xpod 服务，见 [模块分发规范](../../docs/module-distribution.md#不运行本机服务只接任务xpod-worker)。
+
 ## 旧预览产物（迁移期）
 
 默认 `test` 和 `verify` 只检查独立 CLI；`test:preview` 与 `verify:preview` 保留旧预览兼容门禁。下文只描述显式 `build:preview` 的旧客户端/helper 预览。新 npm 入口为 `src/npm-entry.ts`；旧 `src/entry.ts` 不在默认发行构建中。
@@ -23,7 +25,7 @@ preview packages auth and AFS client capabilities; AgentFS is the internal AFS
 engine. Unified optional server-module startup is still a design, not an
 implemented feature. Command display name **Xpod CLI**, binary
 `xpodcli`, candidate package `@undefineds.co/xpod-cli`, candidate version
-`0.1.0-preview.10`.
+`0.1.0-preview.12`.
 
 Current delivery uses an external runtime: installed **Bun >=1.3.8**, or
 **Node.js 24** when Bun is absent. It bundles Node-compatible ESM and the

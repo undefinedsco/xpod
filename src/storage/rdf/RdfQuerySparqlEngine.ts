@@ -59,7 +59,7 @@ export class RdfQuerySparqlEngine implements SparqlEngine {
     const abort = createQueryAbort(options);
     try {
       assertQueryNotAborted(abort.signal);
-      const result = await this.comunica.query(query, this.context(basePath, accessScope, abort.signal));
+      const result = await this.comunica.query(query, this.context(basePath, accessScope, abort.signal, query));
       if (result.resultType !== 'bindings') {
         throw new UnsupportedSparqlQueryError(`${result.resultType} query cannot produce bindings`);
       }
@@ -83,7 +83,7 @@ export class RdfQuerySparqlEngine implements SparqlEngine {
     const abort = createQueryAbort(options);
     try {
       assertQueryNotAborted(abort.signal);
-      const result = await this.comunica.query(query, this.context(basePath, accessScope, abort.signal));
+      const result = await this.comunica.query(query, this.context(basePath, accessScope, abort.signal, query));
       if (result.resultType !== 'boolean') {
         throw new UnsupportedSparqlQueryError(`${result.resultType} query cannot produce a boolean`);
       }
@@ -105,7 +105,7 @@ export class RdfQuerySparqlEngine implements SparqlEngine {
     const abort = createQueryAbort(options);
     try {
       assertQueryNotAborted(abort.signal);
-      const result = await this.comunica.query(query, this.context(basePath, accessScope, abort.signal));
+      const result = await this.comunica.query(query, this.context(basePath, accessScope, abort.signal, query));
       if (result.resultType !== 'quads') {
         throw new UnsupportedSparqlQueryError(`${result.resultType} query cannot produce quads`);
       }
@@ -223,14 +223,19 @@ export class RdfQuerySparqlEngine implements SparqlEngine {
     await this.rdfEngine.close();
   }
 
-  private context(basePath: string, accessScope: RdfAccessScope | undefined, signal: AbortSignal) {
+  private context(basePath: string, accessScope: RdfAccessScope | undefined, signal: AbortSignal, query?: string) {
     const scope: RdfAccessScope = {
       ...accessScope,
       basePath,
       mode: RdfAccessMode.READ,
     };
+    const optionalCount = query ? (query.match(/\bOPTIONAL\b/giu)?.length ?? 0) : 0;
     return {
-      sources: [new RdfEngineRdfJsSource(this.rdfEngine, { accessScope: scope, signal })],
+      sources: [new RdfEngineRdfJsSource(this.rdfEngine, {
+        accessScope: scope,
+        signal,
+        subjectPrefetchThreshold: optionalCount >= 2 ? 1 : 2,
+      })],
       baseIRI: basePath,
       readOnly: true,
     };

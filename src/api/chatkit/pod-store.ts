@@ -2620,6 +2620,31 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     }
   }
 
+  /**
+   * Report on a Task another client offered to this owner's device, without replacing anything else in it.
+   * Only an open offer changes: a cancellation or an earlier result wins, and `false` tells the caller so.
+   */
+  public async settleOfferedTask(
+    taskRef: string, change: { status: TaskRecordData['status']; notes: string }, context: StoreContext,
+  ): Promise<boolean> {
+    const db = await this.getDb(context);
+    const root = this.ensurePodBaseUrlCache(context, db)?.replace(/\/$/, '');
+    if (!root) throw new Error('Authoritative Pod storage binding unavailable');
+    const { taskId, iri } = this.resolveOwnedTaskDocument(taskRef, root, context);
+    const statusPredicate = Task.columns.status.options.predicate;
+    if (!statusPredicate) throw new Error('Task column has no predicate: status');
+    return updateConditionalResource<boolean>({
+      iri, resourceName: 'Task', explicitColumnsOnly: true,
+      fetch: this.runDocumentFetch(context), columns: Task.columns,
+      serialize: values => db.insert(Task).values({ id: taskId, ...values }).toSPARQL().query,
+      update: (quads) => {
+        const status = resourceLiteral(quads, iri, statusPredicate);
+        if (status !== TaskStatus.ACTIVE && status !== TaskStatus.BLOCKED) return { result: false };
+        return { result: true, values: { ...change, updatedAt: new Date() } };
+      },
+    });
+  }
+
   /** Publish the terminal result of an already accepted, deterministic one-shot Task and return its trusted role. */
   private async finalizePlacedTask(input: {
     taskRef: string;
@@ -2777,6 +2802,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       const row = await this.readTaskApproval(approvalIri, input.context);
       if (!row || row.session !== sessionIri || row.assignedTo !== scope.webId ||
           !row.thread || !this.sameApprovalThread(db, row.thread, runThread)) return;
+      if (row.status === 'pending' || row.status === 'handling') await this.closeUnansweredApproval(approvalIri, row.id, input.context);
     }
     try {
       await updateConditionalResource<void>({
@@ -2808,6 +2834,23 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       if (error instanceof Error && /document read failed: HTTP 404$/u.test(error.message)) return;
       throw error;
     }
+  }
+
+  /** Nothing waits for this answer once the Run ended, so no client may keep asking for it. A decision made meanwhile wins. */
+  private async closeUnansweredApproval(iri: string, id: string, context: StoreContext): Promise<void> {
+    const db = await this.getDb(context);
+    const { status, expiresAt } = approvalResource.columns;
+    await updateConditionalResource<void>({
+      iri, fetch: this.runDocumentFetch(context), columns: approvalResource.columns, explicitColumnsOnly: true,
+      serialize: values => db.insert(approvalResource).values({ id, ...values }).toSPARQL().query,
+      update: quads => {
+        const current = resourceLiteral(quads, iri, status.options.predicate!);
+        if (current !== 'pending' && current !== 'handling') return { result: undefined };
+        const deadline = Date.parse(resourceLiteral(quads, iri, expiresAt.options.predicate!) ?? '');
+        const now = Date.now();
+        return { result: undefined, values: { status: deadline <= now ? 'expired' : 'cancelled', resolvedAt: new Date(now) } };
+      },
+    });
   }
 
   private isTerminalSessionStatus(status: string | undefined): boolean {

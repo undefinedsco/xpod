@@ -125,6 +125,71 @@ describe('MixDataAccessor (local profile integration)', () => {
     await rm(workDir, { recursive: true, force: true }).catch(() => {});
   });
 
+  describe('concurrent first reads of a provisioned ACR', () => {
+    const acr = { path: `${baseUrl}alice/.acr` };
+    const owner = DataFactory.quad(
+      DataFactory.namedNode(`${acr.path}#owner`),
+      DataFactory.namedNode('http://www.w3.org/ns/solid/acp#agent'),
+      DataFactory.namedNode('https://id.example/alice/profile/card#me'),
+      DataFactory.namedNode(acr.path),
+    );
+
+    // Local provisioning writes the index from another process and leaves no file.
+    beforeEach(async () => {
+      const metadata = new RepresentationMetadata(acr, { [RDF.type]: LDP.terms.Resource });
+      await structuredAccessor.initialize();
+      rdfEngine.put([
+        ...metadata.quads().map((quad) => DataFactory.quad(
+          quad.subject as any, quad.predicate as any, quad.object as any, DataFactory.namedNode(`meta:${acr.path}`),
+        )),
+        owner,
+      ]);
+    });
+
+    const read = async (): Promise<string> =>
+      Buffer.concat(await arrayifyStream<Buffer>((await accessor.getLocalRdfDocument(acr)).data)).toString();
+
+    it('never serves the file another first read is still writing', async () => {
+      const files = (accessor as any).rdfFileDataAccessor as FileDataAccessor;
+      const writeDocument = files.writeDocument.bind(files);
+      let created!: () => void;
+      let finish!: () => void;
+      const fileCreated = new Promise<void>((resolve) => { created = resolve; });
+      const mayFinish = new Promise<void>((resolve) => { finish = resolve; });
+      const write = vi.spyOn(files, 'writeDocument').mockImplementation(async (identifier, data, metadata) => {
+        const { filePath } = await mapper.mapUrlToFilePath(identifier, false, metadata.contentType);
+        await writeFile(filePath, '');
+        created();
+        await mayFinish;
+        return writeDocument(identifier, data, metadata);
+      });
+
+      const first = read();
+      await fileCreated;
+      const second = read();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      finish();
+
+      expect(await first).toContain('https://id.example/alice/profile/card#me');
+      expect(await second).toBe(await first);
+      expect(write).toHaveBeenCalledTimes(1);
+    });
+
+    it('lets a waiting read create the file when the first one fails', async () => {
+      const files = (accessor as any).rdfFileDataAccessor as FileDataAccessor;
+      vi.spyOn(files, 'writeDocument').mockRejectedValueOnce(new Error('disk unavailable'));
+
+      const results = await Promise.allSettled([read(), read().catch(() => read())]);
+      expect(results[1]).toMatchObject({ status: 'fulfilled', value: expect.stringContaining('alice/profile/card#me') });
+    });
+
+    it('serves every concurrent reader the complete document', async () => {
+      const texts = await Promise.all(Array.from({ length: 25 }, read));
+      expect(new Set(texts).size).toBe(1);
+      expect(texts[0]).toContain('https://id.example/alice/profile/card#me');
+    });
+  });
+
   it('crud operations use quadstore for containers and filesystem for unstructured files', async () => {
     const rootId = { path: baseUrl };
     const rootMetadata = new RepresentationMetadata(rootId);

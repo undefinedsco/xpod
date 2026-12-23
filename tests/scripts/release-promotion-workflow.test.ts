@@ -239,8 +239,8 @@ describe('stable release promotion workflow', () => {
     const publishRunText = jobRunText(workflow, 'publish_npm_staging');
     const publishStep = publish.steps.find((step: any) => step.name === 'Publish stable root package under the staging tag');
 
-    expect(publish.needs).toBe('promotion_guard');
-    expect(publish['runs-on']).toBe('macos-15');
+    expect(publish.needs).toEqual([ 'promotion_guard', 'build_native_package' ]);
+    expect(publish['runs-on']).toBe('ubuntu-latest');
     expect(publish.permissions).toEqual({ actions: 'read', contents: 'read' });
     expect(publish.env).toMatchObject({
       NODE_AUTH_TOKEN: '${{ secrets.NPM_TOKEN }}',
@@ -254,9 +254,12 @@ describe('stable release promotion workflow', () => {
     expect(publishRunText).not.toContain('qlever-local-runtime');
     expect(publishRunText).toContain('node -e');
     expect(publishRunText).toContain('packageJson.version !== process.env.RELEASE_VERSION');
-    expect(publishRunText).toContain('build-platform-package.cjs --target=darwin-arm64');
-    expect(publishRunText).toContain('npm publish dist/npm/darwin-arm64 --registry');
-    expect(publishRunText.indexOf('build-platform-package.cjs')).toBeLessThan(publishRunText.indexOf('if npm view'));
+    expect(publishRunText).not.toContain('build-platform-package.cjs');
+    expect(publishRunText).toContain('npm publish "$tarball" --registry');
+    // The tarball is checked against the digest and identity before anything can be published.
+    expect(publishRunText.indexOf('sha256sum --check --strict')).toBeGreaterThan(-1);
+    expect(publishRunText.indexOf('sha256sum --check --strict')).toBeLessThan(publishRunText.indexOf('npm publish "$tarball"'));
+    expect(publishRunText.indexOf('expected $package@$RELEASE_VERSION')).toBeLessThan(publishRunText.indexOf('npm publish "$tarball"'));
     expect(publishRunText).toContain('--access public --tag stable-staging');
     expect(publishRunText).toContain('registry_url="https://registry.npmjs.org/@undefineds.co%2fxpod/${RELEASE_VERSION}"');
     expect(publishRunText).toContain('npm_status=');
@@ -303,6 +306,22 @@ describe('stable release promotion workflow', () => {
     expect(promoteText).toContain('packages=(@undefineds.co/xpod @undefineds.co/xpod-darwin-arm64)');
     expect(promoteText).toContain('for package in "${packages[@]}"; do');
     expect(promoteText).toContain('npm dist-tag add "$package@$RELEASE_VERSION" latest');
+  });
+
+  it('builds the native package on a Mac that never sees the npm token', async () => {
+    const workflow = await loadWorkflow();
+    const native = workflow.jobs.build_native_package;
+    const runText = jobRunText(workflow, 'build_native_package');
+    expect(native.needs).toBe('promotion_guard');
+    expect(native['runs-on']).toBe("${{ vars.MACOS_ARM64_RUNNER || 'macos-15' }}");
+    expect(native.permissions).toEqual({ actions: 'read', contents: 'read' });
+    expect(JSON.stringify(native)).not.toContain('secrets.');
+    expect(runText).toContain('git checkout --detach "$XPOD_ACCEPTED_SHA"');
+    expect(runText).toContain('build-platform-package.cjs --target=darwin-arm64');
+    expect(runText).not.toContain('npm publish');
+    for (const jobName of [ 'verify_npm_consumer_node', 'verify_npm_consumer_bun' ]) {
+      expect(JSON.stringify(workflow.jobs[jobName])).not.toContain('secrets.');
+    }
   });
 
   it('gates shared applets on exact accepted SHA before root latest promotion', async () => {

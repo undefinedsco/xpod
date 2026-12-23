@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import type { AcpPermissionRequest } from '../../src/api/chatkit/runtime/AcpAgentRuntime';
+import { OWNER_PERMISSION_WAIT_MS, type AcpPermissionRequest } from '../../src/api/chatkit/runtime/AcpAgentRuntime';
 import { createAgentPermissionBridge } from '../../src/api/runs/AgentPermissionBridge';
 import type { ApprovalDetailStore } from '../../src/api/runs/ApprovalDetailStore';
 import type { ApprovedApprovalRecord, LocalPendingApproval } from '../../src/api/runs/PiDurableToolRecovery';
@@ -101,7 +101,7 @@ it('never persists a refusal through reject_always; without reject_once it cance
   expect(f.writeDeliveryReceipt).toHaveBeenCalledTimes(1);
 });
 
-// The 4 minute approval timeout (approvalMs) keeps its semantics: nobody decided, so `cancelled`.
+// The approval timeout (approvalMs) keeps its semantics: nobody decided, so `cancelled`.
 it('cancels on expiry or prompt closure and leaves late decisions without a receipt', async () => {
   for (const closePrompt of [false, true]) {
     const f = fixture(closePrompt ? 2_000 : 100);
@@ -115,6 +115,30 @@ it('cancels on expiry or prompt closure and leaves late decisions without a rece
     expect(f.writeDeliveryReceipt).not.toHaveBeenCalled();
     expect(await f.bridge.requestPermission(request, new AbortController().signal)).toEqual({ outcome: 'cancelled' });
     expect(f.setWaiting.mock.calls).toEqual([[true], [false]]);
+  }
+});
+
+it('waits overnight by default, and reads the Pod less often once the owner is probably away', async () => {
+  vi.useFakeTimers({ toFake: [ 'Date' ] });
+  try {
+    const f = fixture(undefined);
+    const byDefault = createAgentPermissionBridge({
+      attemptId: 'attempt', target: 'https://pod.example.invalid/.data/run', deviceSignal: new AbortController().signal,
+      resolveSource: f.resolveSource, setWaiting: f.setWaiting, pollMs: 5,
+    });
+    const prompt = new AbortController();
+    const pending = byDefault.requestPermission(request, prompt.signal);
+    await vi.waitFor(() => expect(f.listDecided.mock.calls.length).toBeGreaterThan(2));
+    expect(f.published().expiresAt - f.published().createdAt).toBe(OWNER_PERMISSION_WAIT_MS);
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    await new Promise(resolve => { setTimeout(resolve, 50); });
+    const reads = f.listDecided.mock.calls.length;
+    await new Promise(resolve => { setTimeout(resolve, 100); });
+    expect(f.listDecided.mock.calls.length).toBe(reads);
+    prompt.abort();
+    expect(await pending).toEqual({ outcome: 'cancelled' });
+  } finally {
+    vi.useRealTimers();
   }
 });
 

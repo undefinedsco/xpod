@@ -18,9 +18,36 @@ Local API 在启动时从运行数据读取 `<身份 SQLite 文件>.pi-runs/nati
 - `executors` 记录精确的已审核原件。AGY 条目含 `id: "agy"`、`executable`、`sha256`、`version`。Claude 条目含 `id: "claude"`、`adapter`、`cli`、`version`，两个可执行文件分别记录绝对路径 `executable` 和摘要 `sha256`。默认使用适配器同目录的 CLI。单独安装的 CLI 需在审核条目中显式写入 `"cliSource": "installed"`。版本使用适配器探针核对的完整版本行。
 - 使用可选 `claude-acp` 模块时，`cli` 仍记录本机独立安装的 CLI 路径与摘要，`cliSource` 为 `"installed"`。审核条目的 `adapter` 使用精确的 `packageVersion` 和官方适配器文件的 `sha256`。`version` 仍是适配器探针核对的版本行。
 - DeepSeek Harness 条目含 `id: "dsh"`、`version`、`node` 与 `entry`，两个字段各记录绝对路径 `executable` 和摘要 `sha256`；条目出现未知字段会被拒绝。`entry` 必须是 `<...>/node_modules/@deepseek-ai/dsh/lib/bin.js`，启动固定为 `<node> <entry> --profile acp`，版本探测为 `<node> <entry> --version`（已核实输出 `0.2.1-rc.2`）。dsh 使用本机 Xpod 的模型，不需要单独登录；它所属的 `node_modules` 目录作为只读资源挂载，其中依赖文件没有摘要覆盖，只有 `node` 与 `entry` 两个文件在启动前核对摘要。
+- Codex 条目含 `id: "codex"`、`version`、`node`、`entry` 与 `cli`，可选 `model`，见[外部执行器规格](external-agent-executors.md#322-codexchatgpt-订阅)。
 - `scopes` 的每项包含 `webId`、带尾部斜杠的规范 `podIri`、`grant` 和 `workspaces`。`grant` 记录已授权任务凭据的 `credentialRef` 和 `version`。`workspaces` 的每项含当前 Pod 的工作区 `uri`、已审核的规范本机目录 `directory` 和对应执行器 `executor`。
 
-审批原件留在本机私有目录。Xpod 核对精确版本和摘要，启动后再分别记录能力、官方登录状态和真实回合结果。从审批中移除某个执行器会撤销它的启动资格，并停止它在此设备上仍活跃的回合。仍获批准的执行器可以继续运行。设备范围和任务授权保留时，已提交的状态仍可同步到 Pod。新增执行器、目录或授权版本由 Local API 重启加载。执行器网络沿用宿主机设置。
+审批原件留在本机私有目录。Xpod 核对精确版本和摘要，启动后再分别记录能力、官方登录状态和真实回合结果。从审批中移除某个执行器会撤销它的启动资格，并停止它在此设备上仍活跃的回合。仍获批准的执行器可以继续运行。设备范围和任务授权保留时，已提交的状态仍可同步到 Pod。新增执行器、目录或授权版本由 Local API 重启加载。执行器网络默认沿用宿主机设置，AGY、Claude 和 Codex 条目可用可选的 `proxy` 指定[单独的代理](external-agent-executors.md#代理)。
+
+Claude 条目可选 `model`，启动时作为 `ANTHROPIC_MODEL` 交给 Claude；缺省时用 Claude 自己的默认模型。
+
+### 不运行本机服务，只接任务：`xpod worker`
+
+`xpod worker` 供没有本机 Xpod 服务的设备使用。它从所有者的 Pod 读取派给本机的任务，在已批准的目录里启动 Claude 或 Codex，再把状态和结果写回 Pod。它不监听端口，也不启动 CSS、Gateway 或调度器。命令本身在默认 CLI 中只负责转发，执行代码在按需下载的 `api` 模块里。
+
+```sh
+xpod auth login
+xpod worker allow ~/develop/app --model <模型>
+xpod worker status
+xpod worker
+xpod task dispatch "<任务>" --workspace <工作区 URL> --runner acp:claude --execution-device <设备 id>
+```
+
+- **批准**：`allow` 把目录、适配器和 Claude CLI 的绝对路径与摘要写进 `~/.xpod/worker/native-acp-review.json`，格式与上文相同。适配器或 CLI 升级后摘要会变，须再次执行 `allow`。`remove` 撤销目录。运行中的 worker 会读到新的批准。
+- **执行器**：默认是 Claude，`--executor codex` 改为批准 Codex。同一个目录可以分别批准两者，派单时用 `--runner acp:codex` 选择。
+- **账号**：`--account <名字>` 让这个目录使用同一供应商的另一个账号，Claude 和 Codex 都支持，例如 `--account 公司`。名字相同的目录共用一次登录，再次 `allow` 时不写就保持原账号，`--account default` 改回默认账号。改动在正在执行的任务结束后生效；由 Local API 执行时须重启它。额度用完时不会自动换账号。
+- **适配器**：默认在 `PATH` 查找 `claude-agent-acp` 与 `claude`，也可用 `--adapter`、`--cli` 指定。找不到时报错，不自动下载。`--cli` 须是可执行程序本体；读取用户主目录的包装脚本会被沙箱拒绝。Codex 查找 `codex-acp`、`codex` 与 `node`，`--node` 指定运行适配器的 Node.js；CLI 是脚本时直接报错。
+- **启动检查**：`--start-check <程序>` 登记所有者自己的检查程序。每次启动执行器前（包括登录、能力探测和历史读取），Xpod 先在沙箱外运行它，退出码不是 `0`、超过 5 分钟或文件摘要已变化时都不启动。它对应审批条目中可选的 `startCheck`（`executable` 与 `sha256`）。
+- **免问范围**：默认每个操作都发审批，审批 12 小时内有效，手机上的审批卡不显示命令和文件内容。`--routine read` 让这个目录内的读取不再询问，`--routine work` 再加上目录内的编辑、`vitest run` 和 `tsc --noEmit`，`--routine default` 改回全部询问。再次 `allow` 时不写就保持原值，每个执行器分别设置。它只在操作系统沙箱经探测证实后生效；联网、安装依赖、`git` 写操作和目录外读写始终询问，见[机主声明的常规范围](external-agent-executors.md)。
+- **代理**：执行器默认沿用启动 `xpod worker` 时的代理环境变量。`--proxy <地址>` 为当前执行器登记单独的代理，例如 `--executor codex --proxy http://127.0.0.1:7897`，对这个执行器的所有目录生效，不影响另一个执行器。再次 `allow` 时不写就保持原值，`--proxy default` 改回环境变量。地址不能带用户名或密码。worker 自己连接 Pod 时不使用它。Codex 须能访问 `auth.openai.com`、`chatgpt.com` 和 `api.openai.com`。
+- **接单**：只接受 `executionDeviceId` 等于本机 id 的任务。目录未批准、模型不符或执行器不受支持时，任务标为 `blocked` 并写明原因；批准后自动继续；启动不了的执行器在空闲时每分钟重新检查一次，恢复后自动继续。每个派单对应一个固定的本机任务编号，重启不会重复执行。
+- **回写**：任务状态和执行器的最后一段回复（最多 4000 字符）写入所有者 Pod 中该任务的 `notes`。登录密钥不写入 Pod 和批准文件。
+- **登录**：需要带 client credentials 的 `xpod auth login`。登录失效时走手机登录审批（[Claude](external-agent-executors.md#32-claude-code)、[Codex](external-agent-executors.md#322-codexchatgpt-订阅)），使用同一账号的目录共用一次登录。
+- **版本**：需要包含 `agent-worker` 的 `api` 模块。已安装较早版本时先执行 `xpod module install api`；较早版本不认识这个命令，会按 API 服务启动。发布时先发 `api` 模块，再发 CLI。
 
 设备操作者可在本机终端使用 `xpod api agent-login --help` 查看登录参数。选择正在使用的审批文件，并填写其中已审核的设备、WebID、Pod、工作区和执行器。若设备范围正被 Local API 使用，请在停止该 Local 运行实例后登录。登录期间持有与执行器相同的写入锁。
 
@@ -28,11 +55,13 @@ Local API 在启动时从运行数据读取 `<身份 SQLite 文件>.pi-runs/nati
 
 使用 `bun scripts/claude-acp/pack-preview.ts` 可从已独立审核的适配器成员生成私有验证归档。命令参数为 `--output`、`--package-version`、`--adapter-version`、`--adapter` 和 `--sha256`。预览归档用于本地验证，正式分发还需要原件来源与发行许可。
 
-Claude 登录通过已审核的适配器调用官方 CLI。用户直接在终端完成授权。登录使用临时工作目录，并与后续 ACP 会话共用私有原生目录和 `CLAUDE_CONFIG_DIR`。独立安装模式下，Xpod 从同一次启动审核的文件记录设置 `CLAUDE_CODE_EXECUTABLE`，包括登录状态读取、会话恢复和历史读取。
+Claude 登录通过已审核的适配器调用官方 CLI。用户直接在终端完成授权。登录使用临时工作目录，并与后续 ACP 会话共用私有原生目录和 `CLAUDE_CONFIG_DIR`；登录另存于各工作区共用的私有登录目录（`CLAUDE_SECURESTORAGE_CONFIG_DIR`）。独立安装模式下，Xpod 从同一次启动审核的文件记录设置 `CLAUDE_CODE_EXECUTABLE`，包括登录状态读取、会话恢复和历史读取。
 
 独立安装模式拒绝带有会话 MCP 配置的回合，并在启动适配器或占用执行尝试前返回原因。官方适配器在这种模式下会把会话 MCP 配置转换为 CLI 参数，环境变量和请求头可能进入进程参数。[Claude ACP 0.112.0 独立安装说明](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.112.0/README.md#standalone-executables)
 
-交互登录结束后，Xpod 持续持有同一写入锁，在同一沙箱和原生目录运行 `claude auth status`。状态读取不占用终端输入，最多读取 64 KiB，超过 15 秒或取消时回收进程。只有 CLI 以状态码 `0` 退出、报告 `loggedIn: true` 与 `authMethod: claude.ai`，并且回报的 `configDirectory` 等于当前工作区的 `<原生目录>/.claude`，命令才确认本地登录。Xpod 不输出或保存原始状态 JSON。登录能否用于真实 ACP 回合、套餐用途及计费仍需分别验证。[Claude CLI 命令参考](https://code.claude.com/docs/en/cli-reference) · [Claude 配置目录与凭据](https://code.claude.com/docs/en/authentication)
+Codex 登录在终端显示链接和验证码，所有者在浏览器中输入后自动完成。登录写入同一账号共用的私有登录目录。
+
+交互登录结束后，Xpod 持续持有同一写入锁，在同一沙箱和原生目录运行 `claude auth status`。状态读取不占用终端输入，最多读取 64 KiB，超过 15 秒或取消时回收进程。只有 CLI 以状态码 `0` 退出、报告 `loggedIn: true` 与 `authMethod: claude.ai`，并且回报的 `configDirectory` 等于当前工作区的 `<原生目录>/.claude`，命令才确认本地登录。Codex 使用 `codex login status`，只接受 ChatGPT 登录。Xpod 不输出或保存原始状态 JSON。登录能否用于真实 ACP 回合、套餐用途及计费仍需分别验证。[Claude CLI 命令参考](https://code.claude.com/docs/en/cli-reference) · [Claude 配置目录与凭据](https://code.claude.com/docs/en/authentication)
 
 受审核的 ACP 进程回报需要登录时，Xpod 提示在执行设备上使用官方客户端登录后，再手动发起回合。登录状态须在审核的原生目录内验证。初始化成功或收到会话 ID 只说明相应协议操作成功。断网夹具中，未登录的 AGY 在新建会话时拒绝请求，Claude ACP 则能创建会话，在执行回合时拒绝请求。两者均返回 ACP 的认证错误。 [ACP 认证规范](https://agentclientprotocol.com/protocol/v1/authentication)
 

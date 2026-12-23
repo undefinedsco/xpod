@@ -1,21 +1,29 @@
 import type { AgentProcessLaunch } from './AgentProcessSupervisor';
 
-/** Program-owned shape of an official login that prints a link and reads a one-time code. */
-export interface NativeRemoteLoginSpec {
+/** Program-owned shape of an official login that prints a link and exchanges a one-time code. */
+export type NativeRemoteLoginSpec = {
   /** Only a link starting with one of these is ever shown to the owner. */
   readonly urlPrefixes: readonly string[];
-  /** Printed by the official client when it refuses a code and waits for another one. */
+} & ({
+  /** The login page shows a code for the client. This is what the client prints when it refuses one and waits for another. */
   readonly codeRejectedText: string;
-}
+} | {
+  /** The client shows a code for the login page, captured by the first group, and then finishes by itself. */
+  readonly shownCode: RegExp;
+});
 
 export type NativeLoginCodeResult = 'accepted' | 'invalid' | 'failed';
 
 /** One running official login. The account password and the resulting credential never leave the client. */
 export interface NativeLoginSession {
   readonly url: string;
+  /** Set when the owner enters this code on the login page; nothing is submitted here then. */
+  readonly userCode?: string;
   /** Settles when the client exits: true only after its own status confirmed the login. */
   readonly finished: Promise<boolean>;
   submit(code: string): Promise<NativeLoginCodeResult>;
+  /** The owner says they entered the shown code; gives the client a moment to notice, then ends it. */
+  settle(): Promise<NativeLoginCodeResult>;
   close(): Promise<void>;
 }
 
@@ -33,7 +41,7 @@ export function isNativeLoginCode(value: unknown): value is string {
  * Follow an already launched official login over its pipes.
  *
  * Client output is held in memory only for this call and is never logged or
- * returned; the single value taken from it is the declared login link.
+ * returned; the only values taken from it are the declared login link and code.
  */
 export async function openNativeLoginSession(input: {
   launch: AgentProcessLaunch;
@@ -102,15 +110,22 @@ export async function openNativeLoginSession(input: {
     await finished;
   };
 
-  const url = await waitFor(() => loginUrl(output, spec), input.urlTimeoutMs ?? URL_TIMEOUT_MS);
-  if (!url || !stdin) {
+  const offer = await waitFor(() => loginOffer(output, spec), input.urlTimeoutMs ?? URL_TIMEOUT_MS);
+  if (!offer || !stdin) {
     await close();
     throw new Error('The official login did not offer a sign-in link');
   }
 
+  const settle = async (): Promise<NativeLoginCodeResult> => {
+    await waitFor(() => undefined, input.submitTimeoutMs ?? SUBMIT_TIMEOUT_MS);
+    if (!exited) await stop();
+    return await finished ? 'accepted' : 'failed';
+  };
+
   return {
-    url, finished, close,
+    ...offer, finished, close, settle,
     async submit(code) {
+      if (!('codeRejectedText' in spec)) return 'failed';
       if (!isNativeLoginCode(code)) return 'invalid';
       if (exited || stopping) return await finished ? 'accepted' : 'failed';
       const offset = output.length;
@@ -122,6 +137,16 @@ export async function openNativeLoginSession(input: {
       return await finished ? 'accepted' : 'failed';
     },
   };
+}
+
+function loginOffer(output: string, spec: NativeRemoteLoginSpec): Pick<NativeLoginSession, 'url' | 'userCode'> | undefined {
+  // Clients color their output even without a terminal.
+  const text = output.replace(/\x1b\[[0-9;]*m/gu, '');
+  const url = loginUrl(text, spec);
+  if (!url || !('shownCode' in spec)) return url ? { url } : undefined;
+  // The line break proves the code was printed completely.
+  const userCode = spec.shownCode.exec(text.slice(0, text.lastIndexOf('\n') + 1))?.[1];
+  return userCode ? { url, userCode } : undefined;
 }
 
 function loginUrl(output: string, spec: NativeRemoteLoginSpec): string | undefined {

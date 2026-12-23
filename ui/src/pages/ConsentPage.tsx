@@ -381,7 +381,10 @@ export function ConsentPage() {
     // The server offers this only for a remembered grant in the login phase.
     // Verify its WebID against the loaded, scoped owned binding; the hint must
     // never create a binding or choose among multiple identities or Pods.
-    if (isLoggedIn && typeof pickData.resumeWebId === 'string'
+    // Returning to this document must not immediately send the user forward again.
+    const navigation = window.performance?.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined;
+    const historyTraversal = navigation?.type === 'back_forward';
+    if (!historyTraversal && isLoggedIn && typeof pickData.resumeWebId === 'string'
       && exactBindings.length === 1
       && selection.status === 'ready'
       && selection.selected.webId === pickData.resumeWebId
@@ -425,7 +428,7 @@ export function ConsentPage() {
     // OIDC session identity. Absent or false stays transient; this is separate
     // from the consent checkbox, which still controls remembered client grants.
     const rememberAccount = idpIndex ? readXpodAccountRememberChoice(idpIndex) === true : false;
-    const canPrebind = options.allowPrebind === true
+    const canPrebind = !historyTraversal && options.allowPrebind === true
       && isLoggedIn
       && !consentData.webId
       && typeof pickData.resumeWebId !== 'string'
@@ -510,7 +513,8 @@ export function ConsentPage() {
       if (isAnonymous && !isAnonymous()) {
         throw new Error('Account sign-out did not complete');
       }
-      navigate(scopeAccountUrl('/.account/login/password/'));
+      // Back must not replay the consent screen belonging to the signed-out account.
+      navigate(scopeAccountUrl('/.account/login/password/'), { replace: true });
     } catch {
       setFailedAction('switch');
       setError(xpodConsentErrors.signOutIncomplete);

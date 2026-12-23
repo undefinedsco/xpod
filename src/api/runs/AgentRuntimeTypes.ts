@@ -56,7 +56,7 @@ export function taskExecutorReason(
  */
 export function taskExecutorReasonForLaunchBlock(code: string): TaskExecutorReasonCode {
   if (code === 'version-mismatch') return 'upgrade-required';
-  if (code === 'version-probe-failed') return 'probe-inconclusive';
+  if (code === 'version-probe-failed' || code === 'start-check-failed') return 'probe-inconclusive';
   if (code === 'sandbox-unavailable' || code === 'unsupported-platform' || code === 'probe-failed') {
     return 'isolation-failed';
   }

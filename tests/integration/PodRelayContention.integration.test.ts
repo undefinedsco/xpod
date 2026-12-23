@@ -91,6 +91,25 @@ it.skipIf(!redisClient)('keeps a queued Pod conditional write ahead of late rela
     expect(final.etag).not.toBe(initial.etag);
     expect(final.etag).toMatch(/^".+"$/);
 
+    // A pending creation needs the root exclusively. A later overwrite
+    // must not enter during a slow read just because one second elapsed.
+    const rootPath = new URL('/', account.podUrl).href;
+    const rootHint = '__XPOD_WRITE_WAIT__:{' + namespacePrefix + '__XPOD_OWNER_LOCK__rw:' + rootPath + '}';
+    let creation!: Promise<number>;
+    let overwrite!: Promise<number>;
+    await blocker.withReadLock({ path: rootPath }, async () => {
+      creation = put('slow-intake', 'queued');
+      pending.push(creation);
+      await vi.waitFor(async () => expect(await observer.exists(rootHint)).toBe(1), { timeout: 2500, interval: 20 });
+      let completed = false;
+      overwrite = put('heartbeat', 'changed').finally(() => { completed = true; });
+      pending.push(overwrite);
+      await delay(1600);
+      expect(completed).toBe(false);
+    });
+    expect(await creation).toBe(201);
+    expect(await overwrite).toBe(205);
+
     // Competing publishers share the same original version. Late heartbeat
     // reads must drain, and a lost election must not overwrite the winner.
     const candidates = ['mini', 'macbook'];

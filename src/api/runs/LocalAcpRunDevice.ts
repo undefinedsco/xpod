@@ -25,6 +25,9 @@ import type { ScheduledLocalRunReceipt } from './ScheduledLocalRun';
 import { dropAbandonedSuperAgentControl } from './SuperAgentControlAccess';
 import { formatAcpSuperAgentPrompt, type OpenSuperAgentControl } from './SuperAgentControlContext';
 
+/** Only an upper bound; the request that is waited for ends earlier by itself. */
+const SIGN_IN_WAIT_MS = 60 * 60_000;
+
 export interface LocalAcpRunDeviceOptions {
   storageDir: string;
   scope: RunProjectionScope;
@@ -34,6 +37,10 @@ export interface LocalAcpRunDeviceOptions {
   hasNativeSession?(input: {
     workspace: string; executor: AcpRunnerType; threadId: string; runId: string; attemptId: string; signal: AbortSignal;
   }): Promise<boolean>;
+  /** The named account a workspace signs in with. Undefined for the default account. */
+  loginAccount?(input: {
+    workspace: string; executor: AcpRunnerType; threadId: string; runId: string; attemptId: string; signal: AbortSignal;
+  }): Promise<string | undefined>;
   /** Starts the official login of an executor that lost its sign-in. */
   openLogin?(input: {
     workspace: string; executor: AcpRunnerType; threadId: string; runId: string; attemptId: string; signal: AbortSignal;
@@ -107,6 +114,8 @@ export class LocalAcpRunDevice {
   /** Launched turns by workspace; a workspace holds at most one. */
   private readonly active = new Map<string, ActiveAcpRun>();
   private readonly running = new Set<Promise<void>>();
+  /** The sign-in the owner is being asked for now, by executor; its login serves every workspace. */
+  private readonly signIns = new Map<string, Promise<boolean>>();
   private closing?: Promise<void>;
 
   private constructor(private readonly options: LocalAcpRunDeviceOptions, private readonly db: SqliteDatabase,
@@ -315,6 +324,31 @@ export class LocalAcpRunDevice {
     }));
   }
 
+  /** Turns that need the same login wait for one request. If that request ends unanswered, the next turn asks itself. */
+  private async signInOnce(login: string, signIn: (signal: AbortSignal) => Promise<boolean>,
+    setWaiting: (waiting: boolean) => void, signal: AbortSignal): Promise<boolean> {
+    let waited = false;
+    try {
+      while (!signal.aborted) {
+        const pending = this.signIns.get(login);
+        if (!pending) {
+          const own = signIn(signal).catch(() => false).finally(() => this.signIns.delete(login));
+          this.signIns.set(login, own);
+          return await own;
+        }
+        if (!waited) setWaiting(waited = true);
+        const ended = new AbortController();
+        const signedIn = await Promise.race([
+          pending, delay(SIGN_IN_WAIT_MS, false, { signal: AbortSignal.any([ signal, ended.signal ]) }).catch(() => false),
+        ]).finally(() => ended.abort());
+        if (signedIn && !signal.aborted) return true;
+      }
+      return false;
+    } finally {
+      if (waited) setWaiting(false);
+    }
+  }
+
   private isActive(active: ActiveAcpRun): boolean {
     return this.active.get(active.workspace) === active;
   }
@@ -397,7 +431,7 @@ export class LocalAcpRunDevice {
       }
       if (!signal.aborted) await this.checkActiveAuthority(active);
       if (!signal.aborted && !active.stopped) {
-        const { resolveApprovals, openLogin } = this.options;
+        const { resolveApprovals, openLogin, loginAccount } = this.options;
         const approvals = resolveApprovals && {
           attemptId, target: resolveDataResource(this.options.scope.podIri, runId), deviceSignal: active.controller.signal,
           resolveSource: (approvalSignal: AbortSignal) => resolveApprovals({ runId, attemptId }, approvalSignal),
@@ -411,11 +445,14 @@ export class LocalAcpRunDevice {
         const permissionBridge = approvals && createAgentPermissionBridge({
           ...approvals, detail: { runId, store: this.approvalDetails },
         });
-        const signIn = approvals && openLogin && createAgentSignIn({
-          ...approvals, executor: runner.type,
-          openLogin: loginSignal => openLogin({
-            workspace: accepted.seed.workspace, executor: runner.type, threadId: accepted.seed.thread, runId, attemptId, signal: loginSignal,
-          }),
+        const signIn = approvals && openLogin && (async (promptSignal?: AbortSignal) => {
+          const signInSignal = AbortSignal.any([ active.controller.signal, ...(promptSignal ? [ promptSignal ] : []) ]);
+          const login = { workspace: accepted.seed.workspace, executor: runner.type, threadId: accepted.seed.thread, runId, attemptId };
+          const account = await loginAccount?.({ ...login, signal: signInSignal });
+          return this.signInOnce(JSON.stringify([ runner.type, account ]), createAgentSignIn({
+            ...approvals, executor: runner.type, account,
+            openLogin: loginSignal => openLogin({ ...login, signal: loginSignal }),
+          }), approvals.setWaiting, signInSignal);
         });
         control = await this.options.resolveSuperAgentControl?.({
           runId: accepted.runId, taskId: accepted.seed.task, threadId: accepted.seed.thread, workspace: accepted.seed.workspace,

@@ -98,7 +98,7 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
           : this.readLockWithPendingRenewal(identifiers[index], operation, () => acquire(index + 1));
       };
       try {
-        return await this.acquireHierarchy(acquire);
+        return await this.acquireHierarchy(identifiers[0], acquire);
       } catch (error) {
         if (!(error instanceof LegacyStorageVersionError)) throw error;
         // acquire() has rejected only after every read lock was released. Never upgrade a held lock.
@@ -168,7 +168,13 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
           const wrapped = this.createExpiringRepresentation(representation, () => {
             for (const renew of operation.renewals) renew();
           });
-          operation.streamEnd = this.waitForStreamToEnd(representation.data);
+          // CSS waits for future events. A source can already have emitted
+          // end or close before getRepresentation resolves. Only terminal
+          // read states release here, never a buffered or still-closing stream.
+          const { data } = representation;
+          operation.streamEnd = data.readableEnded || data.closed
+            ? Promise.resolve()
+            : this.waitForStreamToEnd(data);
           resolve(wrapped);
         } else {
           resolve(representation);
@@ -185,10 +191,12 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
     });
   }
 
-  private acquireHierarchy<T>(acquire: (index: number) => Promise<T>): Promise<T> {
+  private acquireHierarchy<T>(entry: ResourceIdentifier, acquire: (index: number) => Promise<T>): Promise<T> {
     const state = metadataRequestContext.getStore();
     if (!state?.disconnected) return acquire(0);
-    return metadataRequestContext.run({ ...state, waitingForHierarchy: true }, () => acquire(0));
+    // Only the first lock of an outer HTTP operation has no ancestors to hold up.
+    const hierarchyEntryPath = state.waitingForHierarchy ? undefined : entry.path;
+    return metadataRequestContext.run({ ...state, waitingForHierarchy: true, hierarchyEntryPath }, () => acquire(0));
   }
 
   private async withFreshMetadata<T>(action: () => Promise<T>): Promise<T> {
@@ -253,7 +261,7 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
       }
     };
     try {
-      return await this.acquireHierarchy(acquire);
+      return await this.acquireHierarchy(identifiers[0], acquire);
     }
     finally {
       active = false;

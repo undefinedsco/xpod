@@ -51,6 +51,55 @@ describe('SolidSessionFactory', () => {
     expect(String(init.body)).toBe('grant_type=client_credentials&scope=webid');
   });
 
+  describe('when the issuer closes the connection before answering', () => {
+    const closed = (): Error => Object.assign(
+      new TypeError('The socket connection was closed unexpectedly.'), { code: 'ECONNRESET' },
+    );
+
+    it('asks once more on a new connection with a new proof', async () => {
+      const request = vi.fn().mockRejectedValueOnce(closed()).mockResolvedValueOnce(tokenResponse());
+
+      const session = await createFactory({ fetch: request })
+        .admit({ clientId: CLIENT_ID, clientSecret: CLIENT_SECRET });
+
+      expect(session).toMatchObject({ accessToken: 'solid-token', webId: WEB_ID });
+      expect(request).toHaveBeenCalledTimes(2);
+      const [first, second] = request.mock.calls.map(([, init]) => init as RequestInit);
+      expect(first.keepalive).toBeUndefined();
+      expect(second.keepalive).toBe(false);
+      expect(new Headers(second.headers).get('dpop')).not.toBe(new Headers(first.headers).get('dpop'));
+    });
+
+    it('recognizes the error Node wraps in a cause', async () => {
+      const request = vi.fn()
+        .mockRejectedValueOnce(new TypeError('fetch failed', { cause: { code: 'UND_ERR_SOCKET' } }))
+        .mockResolvedValueOnce(tokenResponse());
+
+      await expect(createFactory({ fetch: request }).admit({ clientId: CLIENT_ID, clientSecret: CLIENT_SECRET }))
+        .resolves.toMatchObject({ webId: WEB_ID });
+    });
+
+    it('reports the failure when the new connection closes too', async () => {
+      const request = vi.fn().mockImplementation(async () => { throw closed(); });
+
+      await expect(createFactory({ fetch: request }).admit({ clientId: CLIENT_ID, clientSecret: CLIENT_SECRET }))
+        .rejects.toMatchObject({ code: 'ECONNRESET' });
+      expect(request).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not repeat a refused credential or an unreachable issuer', async () => {
+      const refused = vi.fn().mockResolvedValue(new Response('invalid_client', { status: 401 }));
+      await expect(createFactory({ fetch: refused }).admit({ clientId: CLIENT_ID, clientSecret: CLIENT_SECRET }))
+        .rejects.toMatchObject({ status: 401 });
+      expect(refused).toHaveBeenCalledOnce();
+
+      const unreachable = vi.fn().mockRejectedValue(Object.assign(new TypeError('connect'), { code: 'ECONNREFUSED' }));
+      await expect(createFactory({ fetch: unreachable }).admit({ clientId: CLIENT_ID, clientSecret: CLIENT_SECRET }))
+        .rejects.toMatchObject({ code: 'ECONNREFUSED' });
+      expect(unreachable).toHaveBeenCalledOnce();
+    });
+  });
+
   it('exchanges one credential once and hands the same session to every caller', async () => {
     const request = vi.fn().mockResolvedValue(tokenResponse());
     const sessions = createFactory({ fetch: request });
