@@ -25,7 +25,7 @@ describe('optional self-hosted arm64 Mac', () => {
       } else {
         // Without pull requests, only maintainers start these: by hand, by merging to staging or by a release tag.
         expect(row.triggers.filter(trigger => trigger !== 'push' && trigger !== 'workflow_dispatch')).toEqual([]);
-        if (row.triggers.includes('push')) expect([{ branches: ['staging'] }, { tags: ['v*'] }]).toContainEqual(row.push);
+        if (row.triggers.includes('push')) expect(row.push).toEqual(row.push.tags ? { tags: ['v*'] } : { branches: ['staging'] });
       }
     }
   });
