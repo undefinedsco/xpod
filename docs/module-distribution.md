@@ -42,6 +42,7 @@ xpod task dispatch "<任务>" --workspace <工作区 URL> --runner acp:claude --
 - **账号**：`--account <名字>` 让这个目录使用同一供应商的另一个账号，Claude 和 Codex 都支持，例如 `--account 公司`。名字相同的目录共用一次登录，再次 `allow` 时不写就保持原账号，`--account default` 改回默认账号。改动在正在执行的任务结束后生效；由 Local API 执行时须重启它。额度用完时不会自动换账号。
 - **适配器**：默认在 `PATH` 查找 `claude-agent-acp` 与 `claude`，也可用 `--adapter`、`--cli` 指定。找不到时报错，不自动下载。`--cli` 须是可执行程序本体；读取用户主目录的包装脚本会被沙箱拒绝。Codex 查找 `codex-acp`、`codex` 与 `node`，`--node` 指定运行适配器的 Node.js；CLI 是脚本时直接报错。
 - **启动检查**：`--start-check <程序>` 登记所有者自己的检查程序。每次启动执行器前（包括登录、能力探测和历史读取），Xpod 先在沙箱外运行它，退出码不是 `0`、超过 5 分钟或文件摘要已变化时都不启动。它对应审批条目中可选的 `startCheck`（`executable` 与 `sha256`）。
+- **免问范围**：默认每个操作都发审批，审批 12 小时内有效，手机上的审批卡不显示命令和文件内容。`--routine read` 让这个目录内的读取不再询问，`--routine work` 再加上目录内的编辑、`vitest run` 和 `tsc --noEmit`，`--routine default` 改回全部询问。再次 `allow` 时不写就保持原值，每个执行器分别设置。它只在操作系统沙箱经探测证实后生效；联网、安装依赖、`git` 写操作和目录外读写始终询问，见[机主声明的常规范围](external-agent-executors.md)。
 - **代理**：执行器默认沿用启动 `xpod worker` 时的代理环境变量。`--proxy <地址>` 为当前执行器登记单独的代理，例如 `--executor codex --proxy http://127.0.0.1:7897`，对这个执行器的所有目录生效，不影响另一个执行器。再次 `allow` 时不写就保持原值，`--proxy default` 改回环境变量。地址不能带用户名或密码。worker 自己连接 Pod 时不使用它。Codex 须能访问 `auth.openai.com`、`chatgpt.com` 和 `api.openai.com`。
 - **接单**：只接受 `executionDeviceId` 等于本机 id 的任务。目录未批准、模型不符或执行器不受支持时，任务标为 `blocked` 并写明原因；批准后自动继续。每个派单对应一个固定的本机任务编号，重启不会重复执行。
 - **回写**：任务状态和执行器的最后一段回复（最多 4000 字符）写入所有者 Pod 中该任务的 `notes`。登录密钥不写入 Pod 和批准文件。

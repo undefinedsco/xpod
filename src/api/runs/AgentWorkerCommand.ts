@@ -14,21 +14,40 @@ import {
 } from './ApprovedNativeAcpReview';
 import { claudeAcpDescriptor } from './ClaudeAcpCapability';
 import { codexAcpDescriptor } from './CodexAcpCapability';
+import { ROUTINE_WORKSPACE_OPERATIONS, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 
 /** The Pod announces new tasks; this covers the ones it misses. */
 const POLL_INTERVAL_MS = 15_000;
 const CLAUDE_ADAPTER = 'claude-agent-acp';
 const CODEX_ADAPTER = 'codex-acp';
-/** Returns a directory to the account that has no name, or an executor to this machine's proxy settings. */
+/** Returns a directory to the account that has no name or to asking every time, or an executor to this machine's proxy settings. */
 const DEFAULT_CHOICE = 'default';
 
 const usage = [
   'xpod worker                      Run tasks your Pod offers to this machine',
-  'xpod worker allow <directory>    Approve a directory for Claude, or for Codex with --executor codex [--account <name>] [--workspace <URL>] [--model <id>] [--adapter <path>] [--cli <path>] [--node <path>] [--start-check <path>] [--proxy <URL>]',
+  'xpod worker allow <directory>    Approve a directory for Claude, or for Codex with --executor codex [--account <name>] [--workspace <URL>] [--model <id>] [--adapter <path>] [--cli <path>] [--node <path>] [--start-check <path>] [--proxy <URL>] [--routine read|work|default]',
   'xpod worker remove <directory>   Withdraw that approval',
   'xpod worker status               Show this machine\'s id and approved directories',
 ].join('\n');
+
+/**
+ * What the owner may choose not to be asked about in one directory. It only
+ * applies inside a certified OS sandbox; network access, installs, git writes
+ * and anything outside the directory always ask.
+ */
+const ROUTINE_READ: RoutineWorkspaceScope = {
+  workspaceRead: true,
+  readCommands: [ ...new Set([ ...ROUTINE_WORKSPACE_OPERATIONS.readCommands, ...ROUTINE_WORKSPACE_OPERATIONS.versionCommands ]) ],
+};
+const ROUTINES: Record<string, RoutineWorkspaceScope | undefined> = {
+  read: ROUTINE_READ,
+  work: {
+    ...ROUTINE_READ, workspaceWrite: true,
+    testCommands: Object.values(ROUTINE_WORKSPACE_OPERATIONS.workspaceTools).map(tool => tool.label),
+  },
+  [DEFAULT_CHOICE]: undefined,
+};
 
 type ReviewedExecutor = NativeAcpReviewDocument['executors'][number];
 interface ExecutorOptions { model?: string; adapter?: string; cli?: string; node?: string; 'start-check'?: string; proxy?: string }
@@ -48,7 +67,7 @@ export async function runAgentWorkerCommand(args: string[], root = agentWorkerRo
   try {
     parsed = parseArgs({ args, allowPositionals: true, options: {
       account: { type: 'string' }, workspace: { type: 'string' }, model: { type: 'string' }, adapter: { type: 'string' }, cli: { type: 'string' },
-      executor: { type: 'string' }, node: { type: 'string' }, 'start-check': { type: 'string' }, proxy: { type: 'string' },
+      executor: { type: 'string' }, node: { type: 'string' }, 'start-check': { type: 'string' }, proxy: { type: 'string' }, routine: { type: 'string' },
       help: { type: 'boolean' },
     } });
   } catch {
@@ -102,10 +121,13 @@ async function runWorker(root: string): Promise<void> {
 }
 
 async function allowDirectory(root: string, requested: string, options: {
-  account?: string; workspace?: string; executor?: string;
+  account?: string; workspace?: string; executor?: string; routine?: string;
 } & ExecutorOptions): Promise<void> {
   const executor = options.executor ?? 'claude';
   if (!isWorkerExecutor(executor)) throw new Error(`Choose one of these executors: ${Object.keys(EXECUTORS).join(', ')}`);
+  if (options.routine !== undefined && !Object.hasOwn(ROUTINES, options.routine)) {
+    throw new Error(`Choose one of these routines: ${Object.keys(ROUTINES).join(', ')}`);
+  }
   const { label, review } = EXECUTORS[executor];
   const directory = await realpath(requested);
   if (!(await lstat(directory)).isDirectory()) throw new Error(`${requested} is not a directory`);
@@ -131,12 +153,13 @@ async function allowDirectory(root: string, requested: string, options: {
   }
   const existing = scope.workspaces.find(entry => entry.directory === directory && entry.executor === executor);
   const uri = options.workspace ? normalizeVerifiedPodRoot(options.workspace) : existing?.uri ?? defaultWorkspaceUri(login.podIri, directory);
-  const { account: previousAccount, ...kept } = existing ?? {};
+  const { account: previousAccount, routine: previousRoutine, ...kept } = existing ?? {};
   const requestedAccount = options.account?.trim().normalize('NFC');
   const account = requestedAccount === DEFAULT_CHOICE ? undefined : requestedAccount ?? previousAccount;
+  const routine = options.routine === undefined ? previousRoutine : ROUTINES[options.routine];
   scope.workspaces = [
     ...scope.workspaces.filter(entry => entry !== existing),
-    { ...kept, uri, directory, executor, ...(account !== undefined && { account }) },
+    { ...kept, uri, directory, executor, ...(account !== undefined && { account }), ...(routine && { routine }) },
   ];
   await writeNativeAcpReviewDocument(storageRoot, document);
   print([
@@ -145,6 +168,7 @@ async function allowDirectory(root: string, requested: string, options: {
     `  execution device  ${document.deviceId}`,
     `  runner            acp:${executor}`,
     `  account           ${account ?? DEFAULT_CHOICE}`,
+    `  asks before       ${asksBefore(routine)}`,
     ...(reviewed.model ? [ `  model             ${reviewed.model}` ] : []),
     ...(reviewed.startCheck ? [ `  start check       ${pinnedPath(reviewed.startCheck)}` ] : []),
     ...(reviewed.proxy ? [ `  proxy             ${reviewed.proxy} (every directory approved for ${label})` ] : []),
@@ -177,9 +201,14 @@ async function printStatus(root: string): Promise<void> {
     `Execution device  ${document.deviceId}`,
     ...document.executors.map(({ id, version, model, proxy }) =>
       `acp:${id}  ${version}${model ? `, model ${model}` : ''}${proxy ? `, proxy ${proxy}` : ''}`),
-    ...workspaces.map(({ directory, uri, executor, account }) =>
-      `${directory}\n  ${uri} (acp:${executor}, account ${account ?? DEFAULT_CHOICE})`),
+    ...workspaces.map(({ directory, uri, executor, account, routine }) =>
+      `${directory}\n  ${uri} (acp:${executor}, account ${account ?? DEFAULT_CHOICE})\n  asks before ${asksBefore(routine)}`),
   ].join('\n'));
+}
+
+function asksBefore(routine: RoutineWorkspaceScope | undefined): string {
+  if (routine?.workspaceWrite) return 'anything but reading, editing and testing in this directory';
+  return routine ? 'anything but reading in this directory' : 'everything';
 }
 
 /** Pins the exact files the owner has now. A later upgrade of either one needs `allow` again. */

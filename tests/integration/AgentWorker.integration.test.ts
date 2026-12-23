@@ -65,6 +65,21 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
     expect(await approvedAccount()).toBe('公司');
     await expect(approvedAccount('--account', '../work')).rejects.toThrow('account name');
     expect(await approvedAccount('--account', 'default')).toBeUndefined();
+    const approvedRoutine = async (...options: string[]) => {
+      await approvedAccount(...options);
+      return (await readNativeAcpReviewDocument(workerRoot))!.scopes[0].workspaces[0].routine;
+    };
+    // Every request goes to the owner until they choose otherwise.
+    expect(await approvedRoutine()).toBeUndefined();
+    const reading = await approvedRoutine('--routine', 'read');
+    expect(reading).toMatchObject({ workspaceRead: true, readCommands: expect.arrayContaining([ 'cat', 'git' ]) });
+    expect(reading).not.toHaveProperty('workspaceWrite');
+    expect(await approvedRoutine('--routine', 'work')).toMatchObject({
+      workspaceRead: true, workspaceWrite: true, testCommands: [ 'vitest run', 'tsc --noEmit' ],
+    });
+    expect(await approvedRoutine()).toMatchObject({ workspaceWrite: true });
+    await expect(approvedRoutine('--routine', 'everything')).rejects.toThrow('Choose one of these routines');
+    expect(await approvedRoutine('--routine', 'default')).toBeUndefined();
     const review = (await readNativeAcpReviewDocument(workerRoot))!;
     const workspace = review.scopes[0].workspaces[0].uri;
     expect(JSON.stringify(review)).not.toContain(owner.clientSecret);
