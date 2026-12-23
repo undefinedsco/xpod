@@ -94,7 +94,8 @@ jobs:
   build_desktop_macos:
     name: Build macOS desktop release
     needs: desktop_guard
-    runs-on: macos-15
+    # Self-hosted arm64 Mac only when MACOS_ARM64_RUNNER is set. This workflow never runs pull requests.
+    runs-on: ${{ vars.MACOS_ARM64_RUNNER || 'macos-15' }}
     environment: rc
     permissions:
       actions: read
