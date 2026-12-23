@@ -123,7 +123,8 @@ jobs:
   lanes:
     needs: [plan, normal_afs]
     name: legacy-root-${{ matrix.runtime }} (${{ matrix.os }} / node${{ matrix.node }})
-    runs-on: ${{ matrix.os }}
+    # Self-hosted arm64 Mac only when MACOS_ARM64_RUNNER is set and never for fork PRs (public repo).
+    runs-on: ${{ (matrix.os == 'macos-latest' && vars.MACOS_ARM64_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.MACOS_ARM64_RUNNER || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
