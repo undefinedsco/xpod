@@ -1,7 +1,9 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { buildTaskDispatchSparqlUpdate } from '../src/commands/task';
+import { buildTaskCancelSparqlUpdate, buildTaskDispatchSparqlUpdate } from '../src/commands/task';
 import { buildReportSubmitSparqlUpdate, resolveDailyReportsRelativePath } from '../src/commands/report';
+import { runCli } from '../src/core';
+import type { ModuleStore } from '../src/module-store';
 import {
   compactPodSparqlUri,
   CORE_POD_SPARQL_RESOURCES,
@@ -30,6 +32,24 @@ test('task dispatch SPARQL update carries swarm role and model tier only when pr
   expect(withoutSwarm).toContain('a udfs:Task');
   expect(withoutSwarm).not.toContain('udfs:swarmRole');
   expect(withoutSwarm).not.toContain('udfs:modelTier');
+  // A Task without these dates is skipped by every reader of the shared model.
+  expect(/dcterms:created "[^"]+Z"\^\^xsd:dateTime/u.test(withoutSwarm)).toBe(true);
+  expect(/dcterms:modified "[^"]+Z"\^\^xsd:dateTime/u.test(withoutSwarm)).toBe(true);
+  expect(withoutSwarm).toContain('PREFIX xsd:');
+});
+
+test('task cancel SPARQL update only matches an existing Task', () => {
+  const update = buildTaskCancelSparqlUpdate({ taskId: 'https://pod.example/data/task/index.ttl#task-1', reason: 'No longer needed' });
+  const where = update.slice(update.indexOf('WHERE {'));
+  expect(where.split('\n')[1].trim()).toBe('<#task-1> a udfs:Task .');
+  expect(update).toContain('udfs:status "cancelled"');
+});
+
+test('worker forwards to the on-demand api module', async () => {
+  const calls: unknown[] = [];
+  const store = { run: async (...call: unknown[]) => { calls.push(call); return 7; } } as unknown as ModuleStore;
+  expect(await runCli(['worker', 'allow', '/work/app', '--model', 'm'], store)).toBe(7);
+  expect(calls).toEqual([['api', ['agent-worker', 'allow', '/work/app', '--model', 'm']]]);
 });
 
 test('report submit SPARQL update emits review triples and maps approved to accepted', () => {

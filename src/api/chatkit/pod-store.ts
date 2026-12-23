@@ -2620,6 +2620,31 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     }
   }
 
+  /**
+   * Report on a Task another client offered to this owner's device, without replacing anything else in it.
+   * Only an open offer changes: a cancellation or an earlier result wins, and `false` tells the caller so.
+   */
+  public async settleOfferedTask(
+    taskRef: string, change: { status: TaskRecordData['status']; notes: string }, context: StoreContext,
+  ): Promise<boolean> {
+    const db = await this.getDb(context);
+    const root = this.ensurePodBaseUrlCache(context, db)?.replace(/\/$/, '');
+    if (!root) throw new Error('Authoritative Pod storage binding unavailable');
+    const { taskId, iri } = this.resolveOwnedTaskDocument(taskRef, root, context);
+    const statusPredicate = Task.columns.status.options.predicate;
+    if (!statusPredicate) throw new Error('Task column has no predicate: status');
+    return updateConditionalResource<boolean>({
+      iri, resourceName: 'Task', explicitColumnsOnly: true,
+      fetch: this.runDocumentFetch(context), columns: Task.columns,
+      serialize: values => db.insert(Task).values({ id: taskId, ...values }).toSPARQL().query,
+      update: (quads) => {
+        const status = resourceLiteral(quads, iri, statusPredicate);
+        if (status !== TaskStatus.ACTIVE && status !== TaskStatus.BLOCKED) return { result: false };
+        return { result: true, values: { ...change, updatedAt: new Date() } };
+      },
+    });
+  }
+
   /** Publish the terminal result of an already accepted, deterministic one-shot Task and return its trusted role. */
   private async finalizePlacedTask(input: {
     taskRef: string;

@@ -1,0 +1,235 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { access, constants, lstat, mkdir, realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { parseArgs, promisify } from 'node:util';
+import {
+  discoverPodRootFromWebId, getClientCredentials, loadCredentials, normalizeBaseUrl,
+} from '@undefineds.co/xpod-client';
+import { AGENT_WORKER_GRANT_VERSION, AgentWorker, agentWorkerCredentialRef, type AgentWorkerLogin } from './AgentWorker';
+import { sha256File } from './AgentProcessSupervisor';
+import {
+  readNativeAcpReviewDocument, writeNativeAcpReviewDocument, type NativeAcpReviewDocument,
+} from './ApprovedNativeAcpReview';
+import { claudeAcpDescriptor } from './ClaudeAcpCapability';
+import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
+
+const POLL_INTERVAL_MS = 15_000;
+const CLAUDE_ADAPTER = 'claude-agent-acp';
+
+const usage = [
+  'xpod worker                      Run tasks your Pod offers to this machine',
+  'xpod worker allow <directory>    Approve a directory for Claude [--workspace <URL>] [--model <id>] [--adapter <path>] [--cli <path>] [--start-check <path>]',
+  'xpod worker remove <directory>   Withdraw that approval',
+  'xpod worker status               Show this machine\'s id and approved directories',
+].join('\n');
+
+export function agentWorkerRoot(): string {
+  return path.join(homedir(), '.xpod', 'worker');
+}
+
+export async function runAgentWorkerCommand(args: string[], root = agentWorkerRoot()): Promise<void> {
+  let parsed;
+  try {
+    parsed = parseArgs({ args, allowPositionals: true, options: {
+      workspace: { type: 'string' }, model: { type: 'string' }, adapter: { type: 'string' }, cli: { type: 'string' },
+      'start-check': { type: 'string' },
+      help: { type: 'boolean' },
+    } });
+  } catch {
+    throw new Error(`Unknown option\n${usage}`);
+  }
+  const { values: { help, ...options }, positionals: [ action, directory, ...rest ] } = parsed;
+  if (help) {
+    print(usage);
+    return;
+  }
+  const hasOptions = Object.keys(options).length > 0;
+  if (action === undefined && !hasOptions) return runWorker(root);
+  if (action === 'status' && directory === undefined && !hasOptions) return printStatus(root);
+  if (action === 'allow' && directory !== undefined && rest.length === 0) return allowDirectory(root, directory, options);
+  if (action === 'remove' && directory !== undefined && rest.length === 0 && !hasOptions) return removeDirectory(root, directory);
+  throw new Error(`Unknown command\n${usage}`);
+}
+
+async function runWorker(root: string): Promise<void> {
+  await privateRoot(root);
+  const cancellation = new AbortController();
+  const abort = () => cancellation.abort();
+  process.on('SIGINT', abort);
+  process.on('SIGTERM', abort);
+  process.on('SIGHUP', abort);
+  try {
+    const worker = await AgentWorker.open({ root: await realpath(root), login: await currentLogin(), report: print });
+    try {
+      print('Waiting for tasks. Press Ctrl+C to stop.');
+      let failure: string | undefined;
+      while (!cancellation.signal.aborted) {
+        try {
+          await worker.poll();
+          if (failure) print('Connected again.');
+          failure = undefined;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (message !== failure) print(`${message}. Trying again.`);
+          failure = message;
+        }
+        await delay(POLL_INTERVAL_MS, undefined, { signal: cancellation.signal }).catch(() => undefined);
+      }
+    } finally {
+      await worker.close();
+    }
+  } finally {
+    process.off('SIGINT', abort);
+    process.off('SIGTERM', abort);
+    process.off('SIGHUP', abort);
+  }
+}
+
+async function allowDirectory(root: string, requested: string, options: {
+  workspace?: string; model?: string; adapter?: string; cli?: string; 'start-check'?: string;
+}): Promise<void> {
+  const directory = await realpath(requested);
+  if (!(await lstat(directory)).isDirectory()) throw new Error(`${requested} is not a directory`);
+  await privateRoot(root);
+  const storageRoot = await realpath(root);
+  if ([ homedir(), storageRoot ].some(inner => contains(directory, inner)) || contains(storageRoot, directory)) {
+    throw new Error('Choose a project directory, not your home directory or the worker\'s own directory');
+  }
+  const login = await currentLogin();
+  const document: NativeAcpReviewDocument = await readNativeAcpReviewDocument(storageRoot) ??
+    { schemaVersion: 1, deviceId: `worker-${randomUUID()}`, executors: [], scopes: [] };
+  const previous = document.executors.find(({ id }) => id === 'claude');
+  const claude = await reviewedClaude(options, previous);
+  document.executors = [ ...document.executors.filter(({ id }) => id !== 'claude'), claude ];
+
+  let scope = document.scopes.find(entry => entry.webId === login.webId && normalizeVerifiedPodRoot(entry.podIri) === login.podIri);
+  if (!scope) {
+    scope = {
+      webId: login.webId, podIri: login.podIri, workspaces: [],
+      grant: { credentialRef: agentWorkerCredentialRef(login), version: AGENT_WORKER_GRANT_VERSION },
+    };
+    document.scopes.push(scope);
+  }
+  const existing = scope.workspaces.find(entry => entry.directory === directory && entry.executor === 'claude');
+  const uri = options.workspace ? normalizeVerifiedPodRoot(options.workspace) : existing?.uri ?? defaultWorkspaceUri(login.podIri, directory);
+  scope.workspaces = [
+    ...scope.workspaces.filter(entry => entry !== existing),
+    { ...existing, uri, directory, executor: 'claude' },
+  ];
+  await writeNativeAcpReviewDocument(storageRoot, document);
+  print([
+    `Approved ${directory}`,
+    `  workspace         ${uri}`,
+    `  execution device  ${document.deviceId}`,
+    '  runner            acp:claude',
+    ...(claude.model ? [ `  model             ${claude.model}` ] : []),
+    ...(claude.startCheck ? [ `  start check       ${pinnedPath(claude.startCheck)}` ] : []),
+    'Claude signs in once for all approved directories. The first task asks you to do that from LinX.',
+  ].join('\n'));
+}
+
+async function removeDirectory(root: string, requested: string): Promise<void> {
+  // A directory that no longer exists can still be withdrawn by the path that was approved.
+  const directory = await realpath(requested).catch(() => path.resolve(requested));
+  const document = await readNativeAcpReviewDocument(root);
+  if (!document?.scopes.some(scope => scope.workspaces.some(entry => entry.directory === directory))) {
+    throw new Error(`${directory} is not approved`);
+  }
+  for (const scope of document.scopes) {
+    scope.workspaces = scope.workspaces.filter(entry => entry.directory !== directory);
+  }
+  await writeNativeAcpReviewDocument(root, document);
+  print(`${directory} is no longer approved`);
+}
+
+async function printStatus(root: string): Promise<void> {
+  const document = await readNativeAcpReviewDocument(root);
+  const workspaces = document?.scopes.flatMap(scope => scope.workspaces) ?? [];
+  if (!document || workspaces.length === 0) {
+    print('No directory is approved. Run: xpod worker allow <directory>');
+    return;
+  }
+  print([
+    `Execution device  ${document.deviceId}`,
+    ...document.executors.map(({ id, version, model }) => `acp:${id}  ${version}${model ? `, model ${model}` : ''}`),
+    ...workspaces.map(({ directory, uri, executor }) => `${directory}\n  ${uri} (acp:${executor})`),
+  ].join('\n'));
+}
+
+/** Pins the exact files the owner has now. A later upgrade of either one needs `allow` again. */
+async function reviewedClaude(
+  options: { model?: string; adapter?: string; cli?: string; 'start-check'?: string }, previous?: NativeAcpReviewDocument['executors'][number],
+): Promise<NativeAcpReviewDocument['executors'][number]> {
+  const adapterPath = options.adapter ? path.resolve(options.adapter)
+    : pinnedPath(previous?.adapter) ?? await findOnPath(CLAUDE_ADAPTER);
+  const cliPath = options.cli ? path.resolve(options.cli) : pinnedPath(previous?.cli) ?? await findOnPath('claude');
+  if (!adapterPath) {
+    throw new Error(`${CLAUDE_ADAPTER} is not installed. Install its standalone release, or pass --adapter <path>`);
+  }
+  if (!cliPath) throw new Error('Claude Code is not installed. Install it, or pass --cli <path>');
+  const adapter = { executable: adapterPath, sha256: sha256File(adapterPath) };
+  const cli = { executable: cliPath, sha256: sha256File(cliPath) };
+  const { stdout } = await promisify(execFile)(adapterPath, [ '--version' ], { timeout: 15_000, encoding: 'utf8' });
+  const version = stdout.trim();
+  claudeAcpDescriptor({ adapter, cli, version, cliSource: 'installed' });
+  const model = options.model ?? previous?.model;
+  const checkPath = options['start-check'] ? path.resolve(options['start-check']) : pinnedPath(previous?.startCheck);
+  return {
+    id: 'claude', version, adapter, cli, cliSource: 'installed', ...(model && { model }),
+    ...(checkPath && { startCheck: { executable: checkPath, sha256: sha256File(checkPath) } }),
+  };
+}
+
+function pinnedPath(pin: unknown): string | undefined {
+  return (pin as { executable?: string } | undefined)?.executable;
+}
+
+async function findOnPath(name: string): Promise<string | undefined> {
+  for (const directory of (process.env.PATH ?? '').split(path.delimiter).filter(path.isAbsolute)) {
+    const candidate = path.join(directory, name);
+    if (await access(candidate, constants.X_OK).then(() => true, () => false)) return candidate;
+  }
+  return undefined;
+}
+
+async function currentLogin(): Promise<AgentWorkerLogin> {
+  const credentials = loadCredentials();
+  if (!credentials) throw new Error('Sign in first: xpod auth login');
+  if (!getClientCredentials(credentials)) {
+    throw new Error('The worker needs a login with client credentials. Run: xpod auth create-credentials');
+  }
+  const issuer = normalizeBaseUrl(credentials.url);
+  const { webId } = credentials;
+  const podUrl = credentials.podUrl ?? await discoverPodRootFromWebId(webId);
+  if (!podUrl) throw new Error(`No Pod was found for ${webId}`);
+  return {
+    issuer, webId, podIri: normalizeVerifiedPodRoot(podUrl),
+    readCredential() {
+      // A new sign-in replaces the secret on disk, and signing out removes it.
+      const current = loadCredentials();
+      return current?.webId === webId && normalizeBaseUrl(current.url) === issuer ? getClientCredentials(current) ?? undefined : undefined;
+    },
+  };
+}
+
+function defaultWorkspaceUri(podIri: string, directory: string): string {
+  const name = path.basename(directory).replace(/[^\w.-]+/gu, '-');
+  const suffix = createHash('sha256').update(directory).digest('hex').slice(0, 8);
+  return new URL(`workspaces/${name}-${suffix}/`, podIri).href;
+}
+
+async function privateRoot(root: string): Promise<void> {
+  await mkdir(root, { recursive: true, mode: 0o700 });
+}
+
+function contains(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+function print(message: string): void {
+  process.stdout.write(message + '\n');
+}

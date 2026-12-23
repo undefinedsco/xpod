@@ -1,7 +1,10 @@
-import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { loadApprovedNativeAcpReview, loginApprovedNativeAcp, NATIVE_ACP_REVIEW_FILENAME } from '../../../src/api/runs/ApprovedNativeAcpReview';
+import {
+  loadApprovedNativeAcpReview, loginApprovedNativeAcp, NATIVE_ACP_REVIEW_FILENAME, readNativeAcpReviewDocument,
+  writeNativeAcpReviewDocument, type NativeAcpReviewDocument,
+} from '../../../src/api/runs/ApprovedNativeAcpReview';
 import { nativeAcpDeviceStorageRoot, nativeAcpScopeStorageDirectory } from '../../../src/api/runs/InstalledAcpDevices';
 import { LocalStorageLock } from '../../../src/api/runs/PiDurableStorageLock';
 import { createReviewedAcpInstallation } from '../../../src/api/runs/createReviewedAcpInstallation';
@@ -195,12 +198,37 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     const canonicalCli = await realpath(cli);
     expect(descriptor.companions).toMatchObject([{ executable: canonicalCli }]);
     // The environment comes from the already bound descriptor, not a fresh read of the review.
-    expect(claude.nativeEnvironment?.(path.join(f.directory, 'home'), descriptor)).toEqual({
+    expect(claude.nativeEnvironment?.(path.join(f.directory, 'home'), descriptor, path.join(f.directory, 'login'))).toEqual({
       CLAUDE_CONFIG_DIR: path.join(f.directory, 'home', '.claude'),
+      CLAUDE_SECURESTORAGE_CONFIG_DIR: path.join(f.directory, 'login'),
       CLAUDE_CODE_TMPDIR: path.join(f.directory, 'home', 'tmp'),
       CLAUDE_CODE_EXECUTABLE: canonicalCli,
     });
     expect(claude.rejectSessionMcp).toBe(true);
+  }));
+
+  it('writes a private review that reads back and starts Claude with its reviewed model', () => withReview(async f => {
+    const root = path.dirname(f.filename);
+    const adapter = path.join(path.dirname(f.directory), 'claude-agent-acp');
+    const cli = path.join(path.dirname(f.directory), 'claude');
+    for (const executable of [ adapter, cli ]) await writeFile(executable, '', { mode: 0o700 });
+    const document = { ...f.document, executors: [{
+      id: 'claude', version: '1.0.0', model: 'fixture-model', startCheck: { executable: cli, sha256: 'd'.repeat(64) },
+      adapter: { executable: adapter, sha256: 'b'.repeat(64) }, cli: { executable: cli, sha256: 'c'.repeat(64) },
+    }], scopes: [{ ...f.document.scopes[0], workspaces: [{ ...f.document.scopes[0].workspaces[0], executor: 'claude' }] }],
+    } as NativeAcpReviewDocument;
+    expect(await readNativeAcpReviewDocument(root)).toBeUndefined();
+    await writeNativeAcpReviewDocument(root, document);
+    expect(await readNativeAcpReviewDocument(root)).toEqual(document);
+    const claude = (await f.load())!.executors[0];
+    if ('acquire' in claude) throw new Error('The local adapter review must keep its direct file binding');
+    expect(claude.nativeEnvironment?.(path.join(f.directory, 'home'), claude.resolveDescriptor(), path.join(f.directory, 'login')))
+      .toMatchObject({ ANTHROPIC_MODEL: 'fixture-model' });
+    expect(claude.resolveDescriptor().startCheck).toEqual({ executable: cli, sha256: 'd'.repeat(64) });
+    // A refused replacement leaves the current approval, and no partial file, in place.
+    await expect(writeNativeAcpReviewDocument(root, { ...document, deviceId: '' })).rejects.toThrow();
+    expect(await readNativeAcpReviewDocument(root)).toEqual(document);
+    expect(await readdir(root)).toEqual([ NATIVE_ACP_REVIEW_FILENAME ]);
   }));
 
   it('parses and binds a reviewed dsh executor with its dependency root', () => withReview(async f => {
@@ -235,7 +263,7 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
       companions: [{ executable: await realpath(entry) }],
     });
     expect(executor.readOnlyPaths).toContain(path.join(path.dirname(f.directory), 'app', 'node_modules'));
-    expect(executor.nativeEnvironment?.(path.join(f.directory, 'home'), descriptor)).toMatchObject({ DSH_HOME: path.join(f.directory, 'home', '.dsh') });
+    expect(executor.nativeEnvironment?.(path.join(f.directory, 'home'), descriptor, path.join(f.directory, 'login'))).toMatchObject({ DSH_HOME: path.join(f.directory, 'home', '.dsh') });
     expect(executor.loginArgs).toBeUndefined();
     expect(executor.rejectSessionMcp).toBe(true);
     const signal = new AbortController().signal;

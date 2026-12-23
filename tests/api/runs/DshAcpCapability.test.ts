@@ -87,7 +87,7 @@ describe('reviewed DeepSeek Harness ACP entry point', () => {
     const descriptor = executor.resolveDescriptor();
     expect(executor.id).toBe('dsh');
     expect(executor.readOnlyPaths).toContain(path.join(root, 'app', 'node_modules'));
-    expect(executor.nativeEnvironment?.(path.join(root, 'home'), descriptor)).toEqual({
+    expect(executor.nativeEnvironment?.(path.join(root, 'home'), descriptor, path.join(root, 'login'))).toEqual({
       DSH_HOME: path.join(root, 'home', '.dsh'),
       PATH: expect.stringMatching(/:\/usr\/bin:\/bin:/u),
     });
