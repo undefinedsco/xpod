@@ -33,8 +33,8 @@ test('task dispatch SPARQL update carries swarm role and model tier only when pr
   expect(withoutSwarm).not.toContain('udfs:swarmRole');
   expect(withoutSwarm).not.toContain('udfs:modelTier');
   // A Task without these dates is skipped by every reader of the shared model.
-  expect(withoutSwarm).toMatch(/dcterms:created "[^"]+Z"\^\^xsd:dateTime/u);
-  expect(withoutSwarm).toMatch(/dcterms:modified "[^"]+Z"\^\^xsd:dateTime/u);
+  expect(/dcterms:created "[^"]+Z"\^\^xsd:dateTime/u.test(withoutSwarm)).toBe(true);
+  expect(/dcterms:modified "[^"]+Z"\^\^xsd:dateTime/u.test(withoutSwarm)).toBe(true);
   expect(withoutSwarm).toContain('PREFIX xsd:');
 });
 

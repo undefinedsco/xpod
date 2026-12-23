@@ -411,7 +411,8 @@ if (command === '--cli auth login') {
     const f = await device();
     const receipts = [ f.run('run_one'), f.run('run_two', otherWorkspace) ];
     await vi.waitFor(() => expect(f.statuses.filter(status => status === 'waiting_input')).toHaveLength(2), { timeout: 15_000 });
-    expect(f.pod.published).toHaveLength(1);
+    // The status changes just before the request is published.
+    await vi.waitFor(() => expect(f.pod.published).toHaveLength(1), { timeout: 10_000 });
     // Only the turn that published the request reads the answer, whichever turn that was.
     for (const receipt of receipts) await f.pod.decide(0, receipt.attemptId, { code: GOOD_CODE });
     await vi.waitFor(() => expect(f.statuses.filter(status => status === 'completed')).toHaveLength(2), { timeout: 15_000 });

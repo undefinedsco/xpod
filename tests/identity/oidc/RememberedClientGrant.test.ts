@@ -3,7 +3,12 @@ import Provider, { interactionPolicy } from 'oidc-provider';
 import {
   AccountPromptFactory, ConsentHandler, FoundHttpError, MemoryMapStorage, WrappedExpiringStorage,
 } from '@solid/community-server';
-import { RememberedClientGrantStore, XPOD_DESKTOP_CLIENT_ID } from '../../../src/identity/oidc/RememberedClientGrantStore';
+import {
+  LINX_WEB_CN_CLIENT_ID,
+  LINX_WEB_CO_CLIENT_ID,
+  RememberedClientGrantStore,
+  XPOD_DESKTOP_CLIENT_ID,
+} from '../../../src/identity/oidc/RememberedClientGrantStore';
 import { RememberedConsentHandler } from '../../../src/identity/oidc/RememberedConsentHandler';
 import { RememberedClientPromptFactory } from '../../../src/identity/oidc/RememberedClientPromptFactory';
 
@@ -269,4 +274,28 @@ describe('remembered client consent with CSS and oidc-provider', () => {
     await store.remember(grant);
     expect(await store.find(provider, accountId, clientId)).toBeUndefined();
   });
+
+  it.each([LINX_WEB_CN_CLIENT_ID, LINX_WEB_CO_CLIENT_ID])(
+    'remembers and restores consent for first-party web LinX client %s', async (webClientId) => {
+      const request = input(true);
+      request.oidcInteraction.params.client_id = webClientId;
+      await expect(handler.handle(request)).rejects.toBeInstanceOf(FoundHttpError);
+      const grantId = request.oidcInteraction.result.consent.grantId;
+      expect((await store.find(provider, accountId, webClientId))?.jti).toBe(grantId);
+
+      const value = await policy();
+      const ctx = context(accountId, webClientId);
+      ctx.oidc.client.applicationType = 'web';
+      await restore(value, ctx);
+      expect(ctx.oidc.grant.jti).toBe(grantId);
+      expect(ctx.oidc.session.grantIdFor(webClientId)).toBe(grantId);
+      expect(await value.get('consent')!.checks.get('native_client_prompt')!.check(ctx)).toBe(false);
+      expect(await value.get('consent')!.checks.get('op_scopes_missing')!.check(ctx)).toBe(false);
+
+      const uncheckRequest = input(false, grantId);
+      uncheckRequest.oidcInteraction.params.client_id = webClientId;
+      await expect(handler.handle(uncheckRequest)).rejects.toBeInstanceOf(FoundHttpError);
+      expect(await store.find(provider, accountId, webClientId)).toBeUndefined();
+    },
+  );
 });
