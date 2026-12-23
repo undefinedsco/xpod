@@ -15,7 +15,7 @@ describe('optional self-hosted arm64 Mac', () => {
     .map(([name, job]: [string, any]) => ({ file, name, runsOn: String(job['runs-on']), triggers: Object.keys(yaml.on ?? {}) })));
 
   it('is used by the release and package jobs that wait on hosted macOS capacity', () => {
-    expect(new Set(routed.map(row => row.file))).toEqual(new Set(['cli-package.yml', 'afs-js-archive-consumer.yml', 'module-release.yml']));
+    expect(new Set(routed.map(row => row.file))).toEqual(new Set(['cli-package.yml', 'afs-js-archive-consumer.yml', 'module-release.yml', 'legacy-root-compat.yml']));
   });
 
   it('never runs a fork pull request on the self-hosted Mac', () => {
