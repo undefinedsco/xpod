@@ -26,6 +26,8 @@ export interface ReviewedClaudeAcpBundle {
   readonly model?: string;
   /** The owner's check that must pass before every start of this Claude. */
   readonly startCheck?: AgentExecutablePin;
+  /** The proxy this Claude connects through; the host's proxy settings when absent. */
+  readonly proxy?: string;
 }
 
 function reviewedCliSource(bundle: ReviewedClaudeAcpBundle): 'installed' | undefined {

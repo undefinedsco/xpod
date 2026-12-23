@@ -117,6 +117,8 @@ export interface AgentProcessPolicy {
   readonly readOnlyPaths?: readonly string[];
   /** Deny network access inside the sandbox. Defaults to `false` (Agents need model calls). */
   readonly isolateNetwork?: boolean;
+  /** The owner's proxy for this executor. It replaces the host's proxy settings, which apply when absent. */
+  readonly proxy?: string;
   /** This launch uses a loopback service of the host, which a host proxy must not receive. */
   readonly directLoopback?: boolean;
   /** Timeout for the isolation probe and the version probe. Defaults to 15s. */
@@ -245,6 +247,21 @@ export function directLoopbackEnv(host: Readonly<Record<string, string | undefin
     return entries.includes('*') ? value : [ ...new Set([ ...entries, '127.0.0.1', 'localhost' ]) ].join(',');
   };
   return { NO_PROXY: extend(host.NO_PROXY || host.no_proxy), no_proxy: extend(host.no_proxy || host.NO_PROXY) };
+}
+
+/** The proxy variables of one launch: the owner's proxy for this executor, or else the host's own settings. */
+function networkEnv(proxy: string | undefined): Record<string, string> {
+  if (proxy !== undefined) {
+    const proxied = [ 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY' ].flatMap(key => [ [ key, proxy ], [ key.toLowerCase(), proxy ] ]);
+    // The host's exclusions belong to its own proxy; only this device itself stays direct.
+    return { ...Object.fromEntries(proxied), ...directLoopbackEnv({}) };
+  }
+  const env: Record<string, string> = {};
+  for (const key of HOST_NETWORK_ENV_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return env;
 }
 
 const AMBIENT_PROVIDER_KEYS = new Set<string>(AMBIENT_AI_PROVIDER_ENV_KEYS);
@@ -922,7 +939,7 @@ export class AgentProcessSupervisor {
       return prepared.block;
     }
     const plan = prepared.value;
-    const refused = await this.runStartCheck(policy.descriptor.startCheck, plan);
+    const refused = await this.runStartCheck(policy, plan);
     if (refused) {
       return refused;
     }
@@ -967,7 +984,7 @@ export class AgentProcessSupervisor {
   }
 
   private async runStartCheck(
-    startCheck: AgentExecutablePin | undefined, plan: PreparedPolicy,
+    { descriptor: { startCheck }, proxy }: AgentProcessPolicy, plan: PreparedPolicy,
   ): Promise<AgentProcessBlock | undefined> {
     if (!startCheck) {
       return undefined;
@@ -982,11 +999,7 @@ export class AgentProcessSupervisor {
       return this.block('executable-in-writable-root', 'the start check is inside a writable binding', this.capability.technology);
     }
     // The check sees the owner's home and proxy settings, but none of this process's own configuration.
-    const env: Record<string, string> = { HOME: os.homedir(), PATH: PATH_FALLBACK };
-    for (const key of HOST_NETWORK_ENV_KEYS) {
-      const value = process.env[key];
-      if (value !== undefined) env[key] = value;
-    }
+    const env = { HOME: os.homedir(), PATH: PATH_FALLBACK, ...networkEnv(proxy) };
     const result = await captureCommand(realPath, [], { cwd: path.dirname(realPath), env, timeoutMs: START_CHECK_TIMEOUT_MS })
       .catch(() => undefined);
     if (result?.code === 0 && !result.timedOut) {
@@ -1289,10 +1302,7 @@ export class AgentProcessSupervisor {
     const allowed = new Set<string>([ ...DEFAULT_ENV_ALLOWLIST, ...(policy.envAllowlist ?? []) ]);
     const env: Record<string, string> = {};
     if (!policy.isolateNetwork) {
-      for (const key of HOST_NETWORK_ENV_KEYS) {
-        const value = process.env[key];
-        if (value !== undefined) env[key] = value;
-      }
+      Object.assign(env, networkEnv(policy.proxy));
       if (policy.directLoopback) Object.assign(env, directLoopbackEnv(env));
     }
     for (const [ key, value ] of Object.entries(policy.env)) {

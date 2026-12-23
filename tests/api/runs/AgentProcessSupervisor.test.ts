@@ -711,6 +711,39 @@ describe.runIf(HOST_CAPABILITY.supported)('AgentProcessSupervisor real launch', 
     }
   }, 60_000);
 
+  it.runIf(fs.existsSync('/usr/bin/curl'))('routes sandboxed requests through the proxy of the policy instead of the host proxy', async (ctx) => {
+    const requests: string[] = [];
+    const server = createServer((request, response) => {
+      requests.push(request.url ?? '');
+      response.end('ok');
+    });
+    server.listen(0, '127.0.0.1');
+    try {
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Expected a loopback HTTP listener');
+      const loopback = `http://127.0.0.1:${address.port}`;
+      vi.stubEnv('http_proxy', 'http://host-proxy.invalid');
+      vi.stubEnv('NO_PROXY', '*');
+      const workspace = makeWorkspace();
+      const policy = fixturePolicy(workspace);
+      const proxied = 'http://xpod-egress.invalid/proxied';
+      const launch = await launchOnThisHost(ctx, workspace, {
+        ...policy, proxy: loopback,
+        descriptor: { ...policy.descriptor, args: ['--check-routes', proxied, loopback + '/direct'] },
+      });
+      if (!launch) return;
+      try {
+        expect((await launch.completed).code).toBe(0);
+        expect(requests).toEqual([proxied, '/direct']);
+      } finally {
+        await launch.terminate();
+      }
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  }, 60_000);
+
   it.runIf(process.platform === 'linux')(
     'keeps an approved payload and companion under the host temporary root mountable',
     async (ctx) => {
@@ -836,7 +869,7 @@ exit 0
     const log = path.join(workspace.siblingDir, 'start-check.log');
     const verdict = path.join(workspace.siblingDir, 'verdict');
     // Neither the log nor the verdict is reachable from inside the sandbox.
-    fs.writeFileSync(check, `#!/bin/sh\necho "$HOME \${XPOD_START_CHECK_SECRET:-none}" >> '${log}'\necho "guard says no" >&2\nexit "$(cat '${verdict}')"\n`, { mode: 0o700 });
+    fs.writeFileSync(check, `#!/bin/sh\necho "$HOME \${XPOD_START_CHECK_SECRET:-none} \${HTTPS_PROXY:-direct}" >> '${log}'\necho "guard says no" >&2\nexit "$(cat '${verdict}')"\n`, { mode: 0o700 });
     const policy = fixturePolicy(workspace);
     const guarded = { ...policy, descriptor: { ...policy.descriptor, startCheck: { executable: check, sha256: sha256(check) } } };
     const supervisor = new AgentProcessSupervisor();
@@ -852,11 +885,17 @@ exit 0
       const launched = await supervisor.launch(guarded);
       expect(launched.status).toBe('launched');
       await (launched as AgentProcessLaunch).completed;
-      expect(fs.readFileSync(log, 'utf8')).toBe(`${os.homedir()} none\n`.repeat(2));
+      expect(fs.readFileSync(log, 'utf8')).toBe(`${os.homedir()} none direct\n`.repeat(2));
+
+      // The check sees the same proxy as the launch it decides about.
+      const proxied = await supervisor.launch({ ...guarded, proxy: 'http://127.0.0.1:9' });
+      expect(proxied.status).toBe('launched');
+      await (proxied as AgentProcessLaunch).completed;
+      expect(fs.readFileSync(log, 'utf8').trim().split('\n').at(-1)).toBe(`${os.homedir()} none http://127.0.0.1:9`);
 
       fs.appendFileSync(check, '# changed\n');
       expect(blocked(await supervisor.launch(guarded)).code).toBe('identity-mismatch');
-      expect(fs.readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(2);
+      expect(fs.readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(3);
     } finally {
       vi.unstubAllEnvs();
     }

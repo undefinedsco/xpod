@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, constants, lstat, mkdir, realpath } from 'node:fs/promises';
+import { access, constants, lstat, mkdir, open, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -14,17 +14,30 @@ import {
   readNativeAcpReviewDocument, writeNativeAcpReviewDocument, type NativeAcpReviewDocument,
 } from './ApprovedNativeAcpReview';
 import { claudeAcpDescriptor } from './ClaudeAcpCapability';
+import { codexAcpDescriptor } from './CodexAcpCapability';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 
 const POLL_INTERVAL_MS = 15_000;
 const CLAUDE_ADAPTER = 'claude-agent-acp';
+const CODEX_ADAPTER = 'codex-acp';
+/** Returns a directory to the account that has no name, or an executor to this machine's proxy settings. */
+const DEFAULT_CHOICE = 'default';
 
 const usage = [
   'xpod worker                      Run tasks your Pod offers to this machine',
-  'xpod worker allow <directory>    Approve a directory for Claude [--workspace <URL>] [--model <id>] [--adapter <path>] [--cli <path>] [--start-check <path>]',
+  'xpod worker allow <directory>    Approve a directory for Claude, or for Codex with --executor codex [--account <name>] [--workspace <URL>] [--model <id>] [--adapter <path>] [--cli <path>] [--node <path>] [--start-check <path>] [--proxy <URL>]',
   'xpod worker remove <directory>   Withdraw that approval',
   'xpod worker status               Show this machine\'s id and approved directories',
 ].join('\n');
+
+type ReviewedExecutor = NativeAcpReviewDocument['executors'][number];
+interface ExecutorOptions { model?: string; adapter?: string; cli?: string; node?: string; 'start-check'?: string; proxy?: string }
+
+/** The executors a worker can run, each with the review that pins what the owner has installed. */
+const EXECUTORS = {
+  claude: { label: 'Claude', review: reviewedClaude },
+  codex: { label: 'Codex', review: reviewedCodex },
+} as const;
 
 export function agentWorkerRoot(): string {
   return path.join(homedir(), '.xpod', 'worker');
@@ -34,8 +47,8 @@ export async function runAgentWorkerCommand(args: string[], root = agentWorkerRo
   let parsed;
   try {
     parsed = parseArgs({ args, allowPositionals: true, options: {
-      workspace: { type: 'string' }, model: { type: 'string' }, adapter: { type: 'string' }, cli: { type: 'string' },
-      'start-check': { type: 'string' },
+      account: { type: 'string' }, workspace: { type: 'string' }, model: { type: 'string' }, adapter: { type: 'string' }, cli: { type: 'string' },
+      executor: { type: 'string' }, node: { type: 'string' }, 'start-check': { type: 'string' }, proxy: { type: 'string' },
       help: { type: 'boolean' },
     } });
   } catch {
@@ -89,8 +102,11 @@ async function runWorker(root: string): Promise<void> {
 }
 
 async function allowDirectory(root: string, requested: string, options: {
-  workspace?: string; model?: string; adapter?: string; cli?: string; 'start-check'?: string;
-}): Promise<void> {
+  account?: string; workspace?: string; executor?: string;
+} & ExecutorOptions): Promise<void> {
+  const executor = options.executor ?? 'claude';
+  if (!isWorkerExecutor(executor)) throw new Error(`Choose one of these executors: ${Object.keys(EXECUTORS).join(', ')}`);
+  const { label, review } = EXECUTORS[executor];
   const directory = await realpath(requested);
   if (!(await lstat(directory)).isDirectory()) throw new Error(`${requested} is not a directory`);
   await privateRoot(root);
@@ -101,9 +117,9 @@ async function allowDirectory(root: string, requested: string, options: {
   const login = await currentLogin();
   const document: NativeAcpReviewDocument = await readNativeAcpReviewDocument(storageRoot) ??
     { schemaVersion: 1, deviceId: `worker-${randomUUID()}`, executors: [], scopes: [] };
-  const previous = document.executors.find(({ id }) => id === 'claude');
-  const claude = await reviewedClaude(options, previous);
-  document.executors = [ ...document.executors.filter(({ id }) => id !== 'claude'), claude ];
+  const previous = document.executors.find(({ id }) => id === executor);
+  const reviewed = await review(options, previous);
+  document.executors = [ ...document.executors.filter(({ id }) => id !== executor), reviewed ];
 
   let scope = document.scopes.find(entry => entry.webId === login.webId && normalizeVerifiedPodRoot(entry.podIri) === login.podIri);
   if (!scope) {
@@ -113,21 +129,26 @@ async function allowDirectory(root: string, requested: string, options: {
     };
     document.scopes.push(scope);
   }
-  const existing = scope.workspaces.find(entry => entry.directory === directory && entry.executor === 'claude');
+  const existing = scope.workspaces.find(entry => entry.directory === directory && entry.executor === executor);
   const uri = options.workspace ? normalizeVerifiedPodRoot(options.workspace) : existing?.uri ?? defaultWorkspaceUri(login.podIri, directory);
+  const { account: previousAccount, ...kept } = existing ?? {};
+  const requestedAccount = options.account?.trim().normalize('NFC');
+  const account = requestedAccount === DEFAULT_CHOICE ? undefined : requestedAccount ?? previousAccount;
   scope.workspaces = [
     ...scope.workspaces.filter(entry => entry !== existing),
-    { ...existing, uri, directory, executor: 'claude' },
+    { ...kept, uri, directory, executor, ...(account !== undefined && { account }) },
   ];
   await writeNativeAcpReviewDocument(storageRoot, document);
   print([
     `Approved ${directory}`,
     `  workspace         ${uri}`,
     `  execution device  ${document.deviceId}`,
-    '  runner            acp:claude',
-    ...(claude.model ? [ `  model             ${claude.model}` ] : []),
-    ...(claude.startCheck ? [ `  start check       ${pinnedPath(claude.startCheck)}` ] : []),
-    'Claude signs in once for all approved directories. The first task asks you to do that from LinX.',
+    `  runner            acp:${executor}`,
+    `  account           ${account ?? DEFAULT_CHOICE}`,
+    ...(reviewed.model ? [ `  model             ${reviewed.model}` ] : []),
+    ...(reviewed.startCheck ? [ `  start check       ${pinnedPath(reviewed.startCheck)}` ] : []),
+    ...(reviewed.proxy ? [ `  proxy             ${reviewed.proxy} (every directory approved for ${label})` ] : []),
+    `Directories with the same account share one ${label} sign-in. The first task asks you to do that from LinX.`,
   ].join('\n'));
 }
 
@@ -154,15 +175,16 @@ async function printStatus(root: string): Promise<void> {
   }
   print([
     `Execution device  ${document.deviceId}`,
-    ...document.executors.map(({ id, version, model }) => `acp:${id}  ${version}${model ? `, model ${model}` : ''}`),
-    ...workspaces.map(({ directory, uri, executor }) => `${directory}\n  ${uri} (acp:${executor})`),
+    ...document.executors.map(({ id, version, model, proxy }) =>
+      `acp:${id}  ${version}${model ? `, model ${model}` : ''}${proxy ? `, proxy ${proxy}` : ''}`),
+    ...workspaces.map(({ directory, uri, executor, account }) =>
+      `${directory}\n  ${uri} (acp:${executor}, account ${account ?? DEFAULT_CHOICE})`),
   ].join('\n'));
 }
 
 /** Pins the exact files the owner has now. A later upgrade of either one needs `allow` again. */
-async function reviewedClaude(
-  options: { model?: string; adapter?: string; cli?: string; 'start-check'?: string }, previous?: NativeAcpReviewDocument['executors'][number],
-): Promise<NativeAcpReviewDocument['executors'][number]> {
+async function reviewedClaude(options: ExecutorOptions, previous?: ReviewedExecutor): Promise<ReviewedExecutor> {
+  if (options.node) throw new Error('--node is only used with --executor codex');
   const adapterPath = options.adapter ? path.resolve(options.adapter)
     : pinnedPath(previous?.adapter) ?? await findOnPath(CLAUDE_ADAPTER);
   const cliPath = options.cli ? path.resolve(options.cli) : pinnedPath(previous?.cli) ?? await findOnPath('claude');
@@ -170,17 +192,62 @@ async function reviewedClaude(
     throw new Error(`${CLAUDE_ADAPTER} is not installed. Install its standalone release, or pass --adapter <path>`);
   }
   if (!cliPath) throw new Error('Claude Code is not installed. Install it, or pass --cli <path>');
-  const adapter = { executable: adapterPath, sha256: sha256File(adapterPath) };
-  const cli = { executable: cliPath, sha256: sha256File(cliPath) };
-  const { stdout } = await promisify(execFile)(adapterPath, [ '--version' ], { timeout: 15_000, encoding: 'utf8' });
-  const version = stdout.trim();
+  const [ adapter, cli ] = [ pinFile(adapterPath), pinFile(cliPath) ];
+  const version = await versionOf(adapterPath, [ '--version' ]);
   claudeAcpDescriptor({ adapter, cli, version, cliSource: 'installed' });
+  return { id: 'claude', version, adapter, cli, cliSource: 'installed', ...startOptions(options, previous) };
+}
+
+async function reviewedCodex(options: ExecutorOptions, previous?: ReviewedExecutor): Promise<ReviewedExecutor> {
+  const entryPath = options.adapter ? path.resolve(options.adapter)
+    : pinnedPath(previous?.entry) ?? await findOnPath(CODEX_ADAPTER);
+  const cliPath = options.cli ? path.resolve(options.cli) : pinnedPath(previous?.cli) ?? await findOnPath('codex');
+  const nodePath = options.node ? path.resolve(options.node) : pinnedPath(previous?.node) ?? await findOnPath('node');
+  if (!entryPath) {
+    throw new Error(`${CODEX_ADAPTER} is not installed. Install @agentclientprotocol/codex-acp, or pass --adapter <path>`);
+  }
+  if (!cliPath) throw new Error('Codex is not installed. Install it, or pass --cli <path>');
+  if (!nodePath) throw new Error('Codex needs Node.js. Install it, or pass --node <path>');
+  // A script only starts another program, so approving it would not pin the Codex that runs.
+  if (await isScript(cliPath)) throw new Error(`${cliPath} is a script. Install the standalone Codex release, or pass its program with --cli <path>`);
+  const [ node, entry, cli ] = [ pinFile(nodePath), pinFile(entryPath), pinFile(cliPath) ];
+  // The files are checked before anything of them runs.
+  const { executable, args } = codexAcpDescriptor({ node, entry, cli, version: 'unread' });
+  const version = await versionOf(executable, [ ...args, '--version' ]);
+  return { id: 'codex', version, node, entry, cli, ...startOptions(options, previous) };
+}
+
+function startOptions(options: ExecutorOptions, previous?: ReviewedExecutor) {
   const model = options.model ?? previous?.model;
   const checkPath = options['start-check'] ? path.resolve(options['start-check']) : pinnedPath(previous?.startCheck);
+  const requestedProxy = options.proxy?.trim();
+  const proxy = requestedProxy === DEFAULT_CHOICE ? undefined : requestedProxy ?? previous?.proxy;
   return {
-    id: 'claude', version, adapter, cli, cliSource: 'installed', ...(model && { model }),
-    ...(checkPath && { startCheck: { executable: checkPath, sha256: sha256File(checkPath) } }),
+    ...(model && { model }), ...(checkPath && { startCheck: pinFile(checkPath) }), ...(proxy !== undefined && { proxy }),
   };
+}
+
+function isWorkerExecutor(value: string): value is keyof typeof EXECUTORS {
+  return Object.hasOwn(EXECUTORS, value);
+}
+
+function pinFile(executable: string): { executable: string; sha256: string } {
+  return { executable, sha256: sha256File(executable) };
+}
+
+async function versionOf(executable: string, args: string[]): Promise<string> {
+  const { stdout } = await promisify(execFile)(executable, args, { timeout: 15_000, encoding: 'utf8' });
+  return stdout.trim();
+}
+
+async function isScript(executable: string): Promise<boolean> {
+  const file = await open(executable, 'r');
+  try {
+    const { buffer } = await file.read(Buffer.alloc(2), 0, 2, 0);
+    return buffer.toString('latin1') === '#!';
+  } finally {
+    await file.close();
+  }
 }
 
 function pinnedPath(pin: unknown): string | undefined {

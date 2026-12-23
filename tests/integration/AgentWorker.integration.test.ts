@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -54,6 +54,17 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
     const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
     await runAgentWorkerCommand([ 'allow', project, '--adapter', adapter, '--cli', cli, '--model', 'fixture-model' ], workerRoot);
     output.mockRestore();
+    const approvedAccount = async (...options: string[]) => {
+      const print = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+      await runAgentWorkerCommand([ 'allow', project, ...options ], workerRoot).finally(() => print.mockRestore());
+      return (await readNativeAcpReviewDocument(workerRoot))!.scopes[0].workspaces[0].account;
+    };
+    expect(await approvedAccount()).toBeUndefined();
+    expect(await approvedAccount('--account', '公司')).toBe('公司');
+    // Approving a directory again keeps its account until another one is named.
+    expect(await approvedAccount()).toBe('公司');
+    await expect(approvedAccount('--account', '../work')).rejects.toThrow('account name');
+    expect(await approvedAccount('--account', 'default')).toBeUndefined();
     const review = (await readNativeAcpReviewDocument(workerRoot))!;
     const workspace = review.scopes[0].workspaces[0].uri;
     expect(JSON.stringify(review)).not.toContain(owner.clientSecret);
@@ -131,6 +142,44 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
     quiet.mockRestore();
     await pollUntil(async () => expect((await load(unapproved)).status, reports.join('\n')).toBe('completed'));
     expect((await load(wrongModel)).status).toBe('blocked');
+
+    // The same directory can be approved for Codex next to Claude.
+    const codexEntry = path.join(root, 'app/node_modules/@agentclientprotocol/codex-acp/dist/index.js');
+    const codexCli = path.join(bin, 'codex');
+    await mkdir(path.dirname(codexEntry), { recursive: true });
+    await writeFile(path.resolve(codexEntry, '../../package.json'), '{}');
+    await writeFile(codexEntry, `
+if (process.argv.includes('--version')) { process.stdout.write('codex-acp 1.2.3\\n'); process.exit(0); }
+process.argv.push('--loadable-session', '--replay-history');
+require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
+`);
+    const allowCodex = async (...options: string[]) => {
+      const print = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+      await runAgentWorkerCommand([ 'allow', project, '--executor', 'codex', '--adapter', codexEntry, '--cli', codexCli,
+        '--node', realpathSync.native(process.execPath), ...options ], workerRoot).finally(() => print.mockRestore());
+    };
+    await writeFile(codexCli, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await expect(allowCodex()).rejects.toThrow('is a script');
+    await writeFile(codexCli, 'codex');
+    const codexProxy = async () => (await readNativeAcpReviewDocument(workerRoot))!.executors.find(({ id }) => id === 'codex')?.proxy;
+    await allowCodex('--account', '公司', '--proxy', 'http://127.0.0.1:7897');
+    // Approving again keeps the proxy until it is changed or cleared, and a refused one changes nothing.
+    await allowCodex();
+    await expect(allowCodex('--proxy', 'http://user:secret@127.0.0.1:7897')).rejects.toThrow('without a user name, password');
+    expect(await codexProxy()).toBe('http://127.0.0.1:7897');
+    await allowCodex('--proxy', 'default');
+    expect(await codexProxy()).toBeUndefined();
+    await allowCodex('--proxy', 'http://127.0.0.1:7897');
+    const both = (await readNativeAcpReviewDocument(workerRoot))!;
+    expect(both.executors.map(({ id }) => id).sort()).toEqual([ 'claude', 'codex' ]);
+    expect(both.scopes[0].workspaces.filter(entry => entry.uri === workspace).map(({ executor, account }) => [ executor, account ]))
+      .toEqual([ [ 'claude', undefined ], [ 'codex', '公司' ] ]);
+    const forCodex = await dispatch({ title: 'For Codex', runner: 'acp:codex' });
+    await pollUntil(async () => expect((await load(forCodex)).status, reports.join('\n')).toBe('completed'));
+    const proxiesOf = (codex: boolean) => new Set(launch.mock.calls
+      .filter(([ policy ]) => (policy.env.CODEX_PATH === codexCli) === codex).map(([ policy ]) => policy.proxy));
+    expect(proxiesOf(true)).toEqual(new Set([ 'http://127.0.0.1:7897' ]));
+    expect(proxiesOf(false)).toEqual(new Set([ undefined ]));
 
     // Withdrawing the offer stops the work that is still waiting for the owner.
     const cancelled = await dispatch({ title: 'Cancelled', instruction: 'fixture-request-permission: write' });

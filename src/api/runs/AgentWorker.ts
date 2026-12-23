@@ -200,7 +200,7 @@ export class AgentWorker {
     };
     for (const executor of installation.registry.taskExecutorStatuses?.() ?? []) {
       if (!executor.probed && review.executors.some(({ id }) => executor.runner === `acp:${id}`)) {
-        this.options.report(`${executor.runner} cannot start${executor.reason ? `: ${executor.reason}` : ''}`);
+        this.options.report(`${executor.runner} cannot start${executor.reason ? `: ${executor.reason.code}` : ''}`);
       }
     }
     devices.start();

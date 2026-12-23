@@ -4,16 +4,18 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { createTrustedAgyExecutable } from './AgyAcpCapability';
+import type { ReviewedCodexAcpBundle } from './CodexAcpCapability';
 import type { AcpRunnerType } from './AgentRuntimeTypes';
 import type { AgentExecutablePin } from './AgentProcessSupervisor';
 import { MODULE_VERSION_PATTERN, type LibraryLease } from '../../runtime/capability-library';
 import { InstalledClaudeAcpAdapter } from './InstalledClaudeAcpAdapter';
 import {
-  loginReviewedAcpExecutor, reviewedAgyAcpExecutor, reviewedClaudeAcpExecutor, reviewedDshAcpExecutor,
+  loginReviewedAcpExecutor, reviewedAgyAcpExecutor, reviewedClaudeAcpExecutor, reviewedCodexAcpExecutor, reviewedDshAcpExecutor,
   type ReviewedAcpExecutor, type ReviewedAcpInstallationOptions,
 } from './createReviewedAcpInstallation';
 import { createLocalDevicePodContext, type LocalDevicePodAccess } from './LocalPiDeviceAccess';
 import { runExecutionScopeKey, type RunProjectionScope } from './RunProjectionOutbox';
+import { normalizeProviderProxyUrl } from '../service/provider-http-policy';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 import { parseRoutineWorkspaceScope, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
 import { TASK_CREDENTIAL_REF_PREFIX } from '../tasks/TaskCredentialStore';
@@ -26,7 +28,7 @@ const REVIEW_SIZE_LIMIT = 64 * 1024;
  * ACP review. Parsing scopes and executor entries and the login CLI all read
  * this table instead of spelling out executor names separately.
  */
-export const APPROVABLE_NATIVE_ACP_EXECUTORS = [ 'agy', 'claude', 'dsh' ] as const;
+export const APPROVABLE_NATIVE_ACP_EXECUTORS = [ 'agy', 'claude', 'codex', 'dsh' ] as const;
 export type ApprovableNativeAcpExecutor = typeof APPROVABLE_NATIVE_ACP_EXECUTORS[number];
 
 export function isApprovableNativeAcpExecutor(value: unknown): value is ApprovableNativeAcpExecutor {
@@ -41,6 +43,8 @@ interface WorkspaceApproval {
   executor: AcpRunnerType;
   /** Routine operations the owner chose not to be asked about in this workspace. */
   routine?: RoutineWorkspaceScope;
+  /** The owner's name for the vendor account this workspace signs in with; the default account when absent. */
+  account?: string;
 }
 
 interface ScopeApproval {
@@ -55,7 +59,7 @@ interface ModuleAdapterApproval {
 }
 
 type ExecutorApproval =
-  | ({ id: 'agy'; version: string } & AgentExecutablePin)
+  | ({ id: 'agy'; version: string; proxy?: string } & AgentExecutablePin)
   | {
     id: 'claude'; version: string; adapter: AgentExecutablePin | ModuleAdapterApproval; cli: AgentExecutablePin;
     /** The reviewed Claude CLI is the separately installed absolute file, not the adapter sibling. */
@@ -64,7 +68,10 @@ type ExecutorApproval =
     model?: string;
     /** The owner's check that must pass before every start of this Claude. */
     startCheck?: AgentExecutablePin;
+    /** The proxy this Claude connects through; the host's proxy settings when absent. */
+    proxy?: string;
   }
+  | { id: 'codex' } & ReviewedCodexAcpBundle
   | { id: 'dsh'; version: string; node: AgentExecutablePin; entry: AgentExecutablePin };
 
 interface DeviceReview {
@@ -105,7 +112,7 @@ export async function loginApprovedNativeAcp(input: {
   if (input.installAdapter && !('install' in source)) throw new Error('This review does not authorize an optional Claude ACP package');
   await revalidate();
   const login = (checked: ReviewedAcpExecutor) => loginReviewedAcpExecutor({
-    reviewRoot, scope: approved.scope, workspace, workdir, executor: checked, signal, revalidate,
+    reviewRoot, scope: approved.scope, workspace, workdir, account: approval?.account, executor: checked, signal, revalidate,
   });
   if (!('install' in source)) {
     await login(source);
@@ -123,7 +130,7 @@ export async function loginApprovedNativeAcp(input: {
 export interface NativeAcpReviewDocument {
   schemaVersion: 1;
   deviceId: string;
-  executors: Array<{ id: ApprovableNativeAcpExecutor; version: string; model?: string } & Record<string, unknown>>;
+  executors: Array<{ id: ApprovableNativeAcpExecutor; version: string; model?: string; proxy?: string } & Record<string, unknown>>;
   scopes: Array<{
     webId: string;
     podIri: string;
@@ -164,21 +171,24 @@ export async function writeNativeAcpReviewDocument(storageRoot: string, document
 
 function reviewedExecutor(executor: ExecutorApproval, review: DeviceReview) {
   if (executor.id === 'agy') {
-    return reviewedAgyAcpExecutor(createTrustedAgyExecutable({
-      ...executor, writableRoots: [...review.scopes.values()].flatMap(scope => scope.workspaces.map(workspace => workspace.directory)),
-    }));
+    const { proxy, ...pinned } = executor;
+    const trusted = createTrustedAgyExecutable({
+      ...pinned, writableRoots: [...review.scopes.values()].flatMap(scope => scope.workspaces.map(workspace => workspace.directory)),
+    });
+    return { ...reviewedAgyAcpExecutor(trusted), proxy };
   }
   if (executor.id === 'dsh') {
     return reviewedDshAcpExecutor({ node: executor.node, entry: executor.entry, version: executor.version });
   }
-  const { adapter, cli, version, cliSource, model, startCheck } = executor;
-  if ('executable' in adapter) return reviewedClaudeAcpExecutor({ adapter, cli, version, cliSource, model, startCheck });
+  if (executor.id === 'codex') return reviewedCodexAcpExecutor(executor);
+  const { adapter, cli, version, cliSource, model, startCheck, proxy } = executor;
+  if ('executable' in adapter) return reviewedClaudeAcpExecutor({ adapter, cli, version, cliSource, model, startCheck, proxy });
   const reference = { packageVersion: adapter.packageVersion, adapterSha256: adapter.sha256, adapterVersion: version };
   const module = new InstalledClaudeAcpAdapter(reference);
   async function bind(admission: Promise<LibraryLease<AgentExecutablePin>>): Promise<LibraryLease<ReviewedAcpExecutor>> {
     const lease = await admission;
     return {
-      library: reviewedClaudeAcpExecutor({ adapter: lease.library, cli, version, cliSource, model, startCheck }),
+      library: reviewedClaudeAcpExecutor({ adapter: lease.library, cli, version, cliSource, model, startCheck, proxy }),
       close: () => lease.close(),
     };
   }
@@ -227,7 +237,7 @@ export async function loadApprovedNativeAcpReview(input: Pick<LocalDevicePodAcce
       const live = pair.live.workspaces.find(candidate =>
         candidate.executor === executor && candidate.uri === entry.uri && candidate.directory === entry.directory);
       if (entry.executor !== executor || !live) return [];
-      // A changed routine declaration takes effect only when the review is loaded again.
+      // A changed routine declaration or account takes effect only when the review is loaded again.
       return JSON.stringify(live.routine) === JSON.stringify(entry.routine) ? [ entry ] : [ { ...entry, routine: undefined } ];
     }) ?? [];
   };
@@ -238,7 +248,9 @@ export async function loadApprovedNativeAcpReview(input: Pick<LocalDevicePodAcce
     const approval = current && activeWorkspaces(scope, executor, current).find(entry => entry.uri === workspace);
     const workdir = await resolveApprovedWorkdir(input.storageRoot, approval);
     signal.throwIfAborted();
-    return workdir ? { workdir, ...(approval?.routine && { routine: approval.routine }) } : undefined;
+    return workdir ? {
+      workdir, ...(approval?.routine && { routine: approval.routine }), ...(approval?.account && { account: approval.account }),
+    } : undefined;
   };
 
   return {
@@ -322,7 +334,8 @@ function parseScope(value: unknown, deviceId: string): ScopeApproval {
       throw new Error('Invalid native ACP workspace review');
     }
     const routine = workspace.routine === undefined ? undefined : parseRoutineWorkspaceScope(workspace.routine);
-    return { uri, directory, executor, ...(routine && { routine }) };
+    const account = workspace.account === undefined ? undefined : accountName(workspace.account);
+    return { uri, directory, executor, ...(routine && { routine }), ...(account && { account }) };
   });
   const keys = new Set(workspaces.map(({ uri, executor }) => JSON.stringify([uri, executor])));
   if (keys.size !== workspaces.length) throw new Error('Duplicate native ACP workspace review');
@@ -338,31 +351,37 @@ function parseExecutors(value: unknown): DeviceReview['executors'] {
     if (!isApprovableNativeAcpExecutor(id)) throw new Error('Unsupported native ACP executor review');
     if (executors.has(id)) throw new Error('Duplicate native ACP executor review');
     const reviewed: ExecutorApproval = id === 'agy'
-      ? { id, ...pin(row), version }
-      : id === 'dsh' ? parseDshReview(row, version) : parseClaudeReview(row, version);
+      ? { id, ...pin(row), version, ...(row.proxy !== undefined && { proxy: proxyAddress(row.proxy) }) }
+      : id === 'dsh' ? parseDshReview(row, version)
+        : id === 'codex' ? parseCodexReview(row, version) : parseClaudeReview(row, version);
     executors.set(id, reviewed);
   }
   return executors;
 }
 
 function parseDshReview(row: Record<string, unknown>, version: string): ExecutorApproval {
-  // The dsh row and its pins are closed shapes: a new field must be reviewed
-  // explicitly rather than silently ignored.
-  for (const key of Object.keys(row)) {
-    if (key !== 'id' && key !== 'version' && key !== 'node' && key !== 'entry') {
-      throw new Error('Invalid native ACP dsh executor review');
-    }
-  }
-  return { id: 'dsh', node: dshPin(row.node), entry: dshPin(row.entry), version };
+  closedShape(row, [ 'id', 'version', 'node', 'entry' ]);
+  return { id: 'dsh', node: closedPin(row.node), entry: closedPin(row.entry), version };
 }
 
-function dshPin(value: unknown): AgentExecutablePin {
+function parseCodexReview(row: Record<string, unknown>, version: string): ExecutorApproval {
+  closedShape(row, [ 'id', 'version', 'node', 'entry', 'cli', 'model', 'startCheck', 'proxy' ]);
+  return {
+    id: 'codex', node: closedPin(row.node), entry: closedPin(row.entry), cli: closedPin(row.cli), version,
+    ...(row.model !== undefined && { model: text(row.model) }),
+    ...(row.startCheck !== undefined && { startCheck: closedPin(row.startCheck) }),
+    ...(row.proxy !== undefined && { proxy: proxyAddress(row.proxy) }),
+  };
+}
+
+/** A new field must be reviewed explicitly rather than silently ignored. */
+function closedShape(row: Record<string, unknown>, fields: readonly string[]): void {
+  if (Object.keys(row).some(key => !fields.includes(key))) throw new Error('Invalid native ACP executor review: unknown field');
+}
+
+function closedPin(value: unknown): AgentExecutablePin {
   const row = asRecord(value);
-  for (const key of Object.keys(row)) {
-    if (key !== 'executable' && key !== 'sha256') {
-      throw new Error('Invalid native ACP dsh executable pin');
-    }
-  }
+  closedShape(row, [ 'executable', 'sha256' ]);
   return pin(row);
 }
 
@@ -374,6 +393,7 @@ function parseClaudeReview(row: Record<string, unknown>, version: string): Execu
   const start = {
     ...(row.model !== undefined && { model: text(row.model) }),
     ...(row.startCheck !== undefined && { startCheck: pin(row.startCheck) }),
+    ...(row.proxy !== undefined && { proxy: proxyAddress(row.proxy) }),
   };
   if (!Object.prototype.hasOwnProperty.call(adapter, 'packageVersion')) {
     return { id: 'claude', adapter: pin(adapter), cli, version, ...(hasCliSource && { cliSource: 'installed' }), ...start };
@@ -411,6 +431,26 @@ function text(value: unknown): string {
     throw new Error('Invalid native ACP review text');
   }
   return value;
+}
+
+/** The owner reads this name in the sign-in request, so it is a short label and never a path or an address. */
+function accountName(value: unknown): string {
+  const name = text(value);
+  if (!/^[\p{L}\p{N}](?:[\p{L}\p{M}\p{N} ._-]{0,38}[\p{L}\p{M}\p{N}])?$/u.test(name)) {
+    throw new Error('An account name has up to 40 letters, digits, spaces, dots, dashes or underscores');
+  }
+  return name;
+}
+
+/** The address is stored as text and visible to the executor, so it never carries a user name or password. */
+function proxyAddress(value: unknown): string {
+  try {
+    const address = normalizeProviderProxyUrl(text(value));
+    if (address && !/[/?]/u.test(address.replace(/^https?:\/\//u, ''))) return address;
+  } catch {
+    // One message covers every form that is refused.
+  }
+  throw new Error('A proxy is an http:// or https:// address without a user name, password or path');
 }
 
 function absolutePath(value: unknown): string {

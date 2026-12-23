@@ -17,6 +17,8 @@ export interface AgentSignInOptions {
   attemptId: string;
   target: string;
   executor: AcpRunnerType;
+  /** The owner's name for the account to sign in with, when they gave it one. */
+  account?: string;
   deviceSignal: AbortSignal;
   resolveSource(signal: AbortSignal): Promise<RunApprovalSource | undefined>;
   setWaiting(waiting: boolean): void;
@@ -30,11 +32,13 @@ export interface AgentSignInOptions {
  * Lets the owner finish the official login of this device from anywhere.
  *
  * The device starts the official client, publishes its link as an Approval and
- * hands the returned one-time code only to that same process. Resolves true only
- * after the official client confirmed the login in its scoped native home.
+ * hands the returned one-time code only to that same process. A client that shows
+ * a code itself needs nothing back; it ends once the owner entered the code on
+ * the login page. Resolves true only after the official client confirmed the
+ * login in its scoped native home.
  */
 export function createAgentSignIn(options: AgentSignInOptions): (signal?: AbortSignal) => Promise<boolean> {
-  const { attemptId, target, executor, deviceSignal, resolveSource, pollMs = POLL_MS } = options;
+  const { attemptId, target, executor, account, deviceSignal, resolveSource, pollMs = POLL_MS } = options;
 
   return async promptSignal => {
     const expiresAt = Date.now() + (options.signInMs ?? SIGN_IN_MS);
@@ -48,7 +52,7 @@ export function createAgentSignIn(options: AgentSignInOptions): (signal?: AbortS
       let retry = false;
       for (let codes = 0; codes < MAX_CODES && !signal.aborted; codes++) {
         const key = await createAgentSignInKey();
-        const approval = pendingSignIn({ url: login.url, publicKey: key.publicKey, expiresAt, retry });
+        const approval = pendingSignIn({ url: login.url, userCode: login.userCode, publicKey: key.publicKey, expiresAt, retry });
         const answered = new AbortController();
         // Signing in on the device itself completes the client without a code.
         const decision = await Promise.race([
@@ -62,8 +66,9 @@ export function createAgentSignIn(options: AgentSignInOptions): (signal?: AbortS
             await writeReceipt(approval.approvalId);
             return false;
           }
-          const code = (await key.decrypt(decision.note))?.trim();
-          const result = isNativeLoginCode(code) ? await login.submit(code) : 'invalid';
+          const code = login.userCode ? undefined : (await key.decrypt(decision.note))?.trim();
+          const result = login.userCode ? await login.settle()
+            : isNativeLoginCode(code) ? await login.submit(code) : 'invalid';
           await writeReceipt(approval.approvalId);
           if (result === 'accepted') return true;
           retry = true;
@@ -82,11 +87,15 @@ export function createAgentSignIn(options: AgentSignInOptions): (signal?: AbortS
     }
   };
 
-  function pendingSignIn(request: { url: string; publicKey: string; expiresAt: number; retry: boolean }): LocalPendingApproval {
-    const { retry, ...fields } = request;
+  function pendingSignIn(request: { url: string; userCode?: string; publicKey: string; expiresAt: number; retry: boolean }): LocalPendingApproval {
+    const { retry, userCode, ...fields } = request;
+    const retryText = userCode ? '上一个验证码已失效，请用这个新的验证码登录。' : '上一个验证码没有通过，请重新获取后再填一次。';
     const description: AgentSignInRequest = {
-      type: 'agent-sign-in', ...fields,
-      message: retry ? '上一个验证码没有通过，请重新获取后再填一次。' : '执行设备上的登录已失效，登录后任务会继续。',
+      type: 'agent-sign-in', ...fields, ...(userCode && { userCode }),
+      message: [
+        retry ? retryText : '执行设备上的登录已失效，登录后任务会继续。',
+        ...(account ? [ `请登录“${account}”账号。` ] : []),
+      ].join(''),
       ...(retry && { retry }),
     };
     return {
