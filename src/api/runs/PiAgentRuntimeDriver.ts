@@ -134,6 +134,12 @@ export interface PiAgentRuntimeDriverOptions {
   solidfsProjection?: SolidFsProjection;
   solidfsJournalRootDir?: string;
   /**
+   * When true (Cloud edition), HTTP(S) Pod workspaces that are not locally mounted
+   * fall back to an empty ephemeral scratch directory projected via SolidFS `'copy'`
+   * instead of throwing `WaitingRunnerError`.
+   */
+  allowEphemeralPodWorkspace?: boolean;
+  /**
    * Optional role-aware resolver for host-bound Pi custom tools (for example
    * SuperAgent orchestration tools). Defaults to returning `[]`.
    *
@@ -682,6 +688,8 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     }, 'pi Agent Runtime');
     const provider = 'xpod';
     const api = this.resolveApiForBaseUrl(connection.baseUrl);
+    const thinkingLevel = this.resolveThinkingLevel(config);
+    const reasoningEnabled = thinkingLevel !== 'off';
 
     return {
       provider,
@@ -694,7 +702,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
         api,
         provider,
         baseUrl: connection.baseUrl,
-        reasoning: false,
+        reasoning: reasoningEnabled,
         input: ['text'],
         cost: {
           input: 0,
@@ -708,7 +716,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
           ? {
             supportsStore: false,
             supportsDeveloperRole: false,
-            supportsReasoningEffort: false,
+            supportsReasoningEffort: reasoningEnabled,
           }
           : undefined,
       },
@@ -1139,16 +1147,54 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
 
   private async prepareWorkspace(input: RunExecutionInput): Promise<MaterializedWorkspace> {
     const source = await this.resolveWorkspaceSource(input.threadId, input.config.workspace, input.config);
-    return this.solidfs.prepare({
-      run: {
-        id: input.runId,
+    const ephemeralSourceDir = source.ephemeralSourceDir;
+    let cleaned = false;
+    const cleanupEphemeralSourceDir = async (): Promise<void> => {
+      if (!ephemeralSourceDir || cleaned) {
+        return;
+      }
+      cleaned = true;
+      await fs.promises.rm(ephemeralSourceDir, { recursive: true, force: true }).catch(() => undefined);
+    };
+    let prepared: MaterializedWorkspace;
+    try {
+      prepared = await this.solidfs.prepare({
+        run: {
+          id: input.runId,
+          workspace: input.config.workspace,
+        },
         workspace: input.config.workspace,
+        sourcePath: source.sourcePath,
+        projection: ephemeralSourceDir ? 'copy' : this.defaultSolidFsProjection(input.config.workspace),
+        context: input.context,
+      });
+    } catch (error) {
+      await cleanupEphemeralSourceDir();
+      throw error;
+    }
+    if (!ephemeralSourceDir) {
+      return prepared;
+    }
+    return {
+      cwd: prepared.cwd,
+      manifest: prepared.manifest,
+      ...(prepared.hydrate ? { hydrate: prepared.hydrate.bind(prepared) } : {}),
+      ...(prepared.prune ? { prune: prepared.prune.bind(prepared) } : {}),
+      commit: async () => {
+        try {
+          return await prepared.commit();
+        } finally {
+          await cleanupEphemeralSourceDir();
+        }
       },
-      workspace: input.config.workspace,
-      sourcePath: source.sourcePath,
-      projection: this.defaultSolidFsProjection(input.config.workspace),
-      context: input.context,
-    });
+      rollback: async () => {
+        try {
+          await prepared.rollback();
+        } finally {
+          await cleanupEphemeralSourceDir();
+        }
+      },
+    };
   }
 
   private defaultSolidFsProjection(workspace: WorkspaceRef): SolidFsProjection {
@@ -1165,16 +1211,25 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     threadId: string,
     workspace: WorkspaceRef,
     config?: AgentRuntimeConfig,
-  ): Promise<{ sourcePath?: string }> {
+  ): Promise<{ sourcePath?: string; ephemeralSourceDir?: string }> {
     const url = new URL(workspace);
     let sourcePath: string | undefined;
+    let ephemeralSourceDir: string | undefined;
 
     if (url.protocol === 'http:' || url.protocol === 'https:') {
       const mapped = this.mapPodUrlToLocalPath(workspace);
       if (!mapped || !fs.existsSync(mapped)) {
-        throw new WaitingRunnerError(workspace, `Workspace is not mounted on this runner: ${workspace}`);
+        if (this.options.allowEphemeralPodWorkspace === true) {
+          const ephemeralRoot = path.join(os.tmpdir(), 'xpod-solidfs-ephemeral');
+          await fs.promises.mkdir(ephemeralRoot, { recursive: true });
+          ephemeralSourceDir = await fs.promises.mkdtemp(path.join(ephemeralRoot, 'pod-'));
+          sourcePath = ephemeralSourceDir;
+        } else {
+          throw new WaitingRunnerError(workspace, `Workspace is not mounted on this runner: ${workspace}`);
+        }
+      } else {
+        sourcePath = mapped;
       }
-      sourcePath = mapped;
     } else if (url.protocol === 'file:') {
       if (!this.canResolveFileWorkspace(url)) {
         throw new WaitingRunnerError(workspace, `Waiting for a runner that can resolve workspace ${workspace}`);
@@ -1189,38 +1244,45 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
 
     const worktree = config?.worktree;
     if (!worktree) {
-      return { sourcePath };
+      return { sourcePath, ephemeralSourceDir };
     }
 
-    const repoRoot = sourcePath;
-    if (!repoRoot) {
-      throw new Error(`Cannot create worktree without a local workspace source: ${workspace}`);
-    }
-
-    if (worktree.mode === 'existing') {
-      if (!fs.existsSync(worktree.path)) {
-        throw new Error(`worktree.path not found: ${worktree.path}`);
+    try {
+      const repoRoot = sourcePath;
+      if (!repoRoot) {
+        throw new Error(`Cannot create worktree without a local workspace source: ${workspace}`);
       }
-      return { sourcePath: worktree.path };
+
+      if (worktree.mode === 'existing') {
+        if (!fs.existsSync(worktree.path)) {
+          throw new Error(`worktree.path not found: ${worktree.path}`);
+        }
+        return { sourcePath: worktree.path, ephemeralSourceDir };
+      }
+
+      await this.git.assertGitRepo(repoRoot);
+
+      const root = path.join(repoRoot, '.xpod-worktrees');
+      const worktreePath = path.join(root, threadId);
+
+      if (fs.existsSync(worktreePath)) {
+        return { sourcePath: worktreePath, ephemeralSourceDir };
+      }
+
+      await this.git.createWorktree({
+        repoPath: repoRoot,
+        worktreePath,
+        baseRef: worktree.baseRef ?? 'main',
+        branch: worktree.branch,
+      });
+
+      return { sourcePath: worktreePath, ephemeralSourceDir };
+    } catch (error) {
+      if (ephemeralSourceDir) {
+        await fs.promises.rm(ephemeralSourceDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      throw error;
     }
-
-    await this.git.assertGitRepo(repoRoot);
-
-    const root = path.join(repoRoot, '.xpod-worktrees');
-    const worktreePath = path.join(root, threadId);
-
-    if (fs.existsSync(worktreePath)) {
-      return { sourcePath: worktreePath };
-    }
-
-    await this.git.createWorktree({
-      repoPath: repoRoot,
-      worktreePath,
-      baseRef: worktree.baseRef ?? 'main',
-      branch: worktree.branch,
-    });
-
-    return { sourcePath: worktreePath };
   }
 
   private canResolveFileWorkspace(url: URL): boolean {

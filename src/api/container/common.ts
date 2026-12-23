@@ -1192,11 +1192,12 @@ export function registerCommonServices(
           agentLoopIsolation: config.edition === 'cloud' ? 'sandboxed-process' : 'in-process',
           requireSandbox: config.edition === 'cloud',
           sandboxSuperAgent: true,
+          allowEphemeralPodWorkspace: config.edition === 'cloud',
         })),
       });
     }).singleton(),
 
-    chatKitService: asFunction(({ installedLocalRunExecution: localExecution, chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver }: ApiContainerCradle) => {
+    chatKitService: asFunction(({ config, installedLocalRunExecution: localExecution, chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver }: ApiContainerCradle) => {
       return new ChatKitService({
         store: chatKitStore,
         localHistory: localExecution?.chatHistory,
@@ -1209,6 +1210,12 @@ export function registerCommonServices(
         aiConnectionInvocationKeyIssuer,
         requireAiConnectionsInvocationKeyIssuer: true,
         agentProfileResolver,
+        hostedPiRuntime: config.edition === 'cloud'
+          ? {
+              defaultModel: process.env.DEFAULT_MODEL?.trim() || 'linx-lite',
+              resolveDefaultWorkspace: async (context) => chatKitStore.getPodBaseUrl(context),
+            }
+          : undefined,
       });
     }).singleton(),
 

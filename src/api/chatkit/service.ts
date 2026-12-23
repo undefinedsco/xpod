@@ -54,6 +54,7 @@ import {
 import type { RunContextRetriever, RunExecutionBackend } from '../runs/RunExecutionBackend';
 import {
   isRunnerType,
+  withInvocationAiConnections,
   type AcpRunnerType,
   type AgentRole,
   type AgentRuntimeConfig,
@@ -93,6 +94,14 @@ export interface AiProvider {
 }
 
 /**
+ * Cloud-hosted Pi runtime defaults for ChatKit threads without a local device.
+ */
+export interface HostedPiRuntimeOptions<TContext = StoreContext> {
+  defaultModel?: string;
+  resolveDefaultWorkspace?: (context: TContext) => Promise<WorkspaceRef | undefined>;
+}
+
+/**
  * ChatKit Service Options
  */
 export interface ChatKitServiceOptions<TContext = StoreContext> {
@@ -125,6 +134,8 @@ export interface ChatKitServiceOptions<TContext = StoreContext> {
   requireAiConnectionsInvocationKeyIssuer?: boolean;
   /** Optional Pod Agent Profile resolver (`/agents/<agentId>/AGENTS.md` + `.meta`). */
   agentProfileResolver?: PodAgentProfileResolver<TContext>;
+  /** Optional Cloud-hosted Pi runtime configuration for threads executed on the server. */
+  hostedPiRuntime?: HostedPiRuntimeOptions<TContext>;
 }
 
 /**
@@ -163,6 +174,7 @@ export class ChatKitService<TContext = StoreContext> {
   private readonly aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   private readonly requireAiConnectionsInvocationKeyIssuer: boolean;
   private readonly agentProfileResolver: PodAgentProfileResolver<TContext>;
+  private readonly hostedPiRuntime?: HostedPiRuntimeOptions<TContext>;
 
   public constructor(options: ChatKitServiceOptions<TContext>) {
     this.store = options.store;
@@ -178,6 +190,7 @@ export class ChatKitService<TContext = StoreContext> {
     this.requireAiConnectionsInvocationKeyIssuer = options.requireAiConnectionsInvocationKeyIssuer ?? false;
     this.agentProfileResolver = options.agentProfileResolver
       ?? ((agentId, ctx) => resolvePodAgentProfileForRun(agentId, ctx as StoreContext | undefined));
+    this.hostedPiRuntime = options.hostedPiRuntime;
     this.runStateCenter = new RunStateCenter({
       store: this.store,
       enableAgentRuntime: options.enableAgentRuntime ?? true,
@@ -300,7 +313,11 @@ export class ChatKitService<TContext = StoreContext> {
     metadata?: Record<string, unknown>,
     signal?: AbortSignal,
   ): AsyncIterable<ThreadStreamEvent> {
-    const declaredRuntime = this.validateDeclaredAgentRuntime(params, metadata, context);
+    const effectiveWorkspace = this.resolveThreadWorkspace(params.workspace)
+      ?? (this.hostedPiRuntime
+        ? this.resolveThreadWorkspace(await this.hostedPiRuntime.resolveDefaultWorkspace?.(context))
+        : undefined);
+    const declaredRuntime = this.validateDeclaredAgentRuntime(params, metadata, context, effectiveWorkspace);
     const local = declaredRuntime && declaredRuntime.runner.type !== 'pi'
       // A declared non-Pi runner has its own executor selection; this Pi device
       // must never be chosen for it. It also keeps its prior ChatKit route.
@@ -331,8 +348,9 @@ export class ChatKitService<TContext = StoreContext> {
     // device is selected. Refuse here, before any Thread or item is written,
     // even when this host has no local device callback. Ordinary chat has no
     // declaration and keeps its previous Pod/model behavior; a declared non-Pi
-    // runner keeps its own executor route.
-    if (declaredRuntime?.runner.type === 'pi') {
+    // runner keeps its own executor route. Cloud hosted Pi explicitly opts in
+    // via `hostedPiRuntime` to persist and execute on the sandboxed Pi backend.
+    if (declaredRuntime?.runner.type === 'pi' && !this.hostedPiRuntime) {
       throw new Error(
         'A new Agent conversation requires an explicitly selected verified execution device',
       );
@@ -349,7 +367,7 @@ export class ChatKitService<TContext = StoreContext> {
       id: threadId,
       parent: getThreadParent({ id: threadId })?.parent,
       status: { type: 'active' },
-      workspace: this.resolveThreadWorkspace(params.workspace),
+      workspace: effectiveWorkspace,
       ...coordination,
       created_at: now,
       updated_at: now,
@@ -708,12 +726,16 @@ export class ChatKitService<TContext = StoreContext> {
     threadRef: ThreadRef = this.threadRefFromThread(thread),
   ): AsyncIterable<ThreadStreamEvent> {
     const configuredRuntime = this.runStateCenter.getAgentRuntimeConfig(thread, context)
-      ?? this.runStateCenter.getDefaultAgentRuntimeConfig(context);
+      ?? this.runStateCenter.getDefaultAgentRuntimeConfig(context)
+      ?? await this.resolveHostedPiRuntimeConfig(thread, context);
     const executionContext = configuredRuntime
       ? await this.withInvocationAiConnections(context)
       : context;
     const baseRuntimeConfig = configuredRuntime
-      ? (this.runStateCenter.getAgentRuntimeConfig(thread, executionContext) ?? configuredRuntime)
+      ? withInvocationAiConnections(
+          this.runStateCenter.getAgentRuntimeConfig(thread, executionContext) ?? configuredRuntime,
+          executionContext,
+        )
       : null;
     const resolvedRuntimeConfig = baseRuntimeConfig
       ? await this.resolveRuntimeConfigWithAgentProfile(thread, baseRuntimeConfig, executionContext)
@@ -841,6 +863,36 @@ export class ChatKitService<TContext = StoreContext> {
         // Don't throw - title generation failure shouldn't affect the response
       }
     }
+  }
+
+  private async resolveHostedPiRuntimeConfig(
+    thread: ThreadMetadata,
+    context: TContext,
+  ): Promise<AgentRuntimeConfig | null> {
+    if (!this.enableAgentRuntime || !this.hostedPiRuntime) {
+      return null;
+    }
+    const workspace = this.resolveThreadWorkspace(thread.workspace)
+      ?? this.resolveThreadWorkspace(await this.hostedPiRuntime.resolveDefaultWorkspace?.(context));
+    if (!workspace) {
+      return null;
+    }
+    const defaultModel = this.hostedPiRuntime.defaultModel?.trim() || undefined;
+    return {
+      workspace,
+      runner: {
+        protocol: 'pi',
+        type: 'pi',
+      },
+      ...(defaultModel
+        ? {
+            agentConfig: {
+              id: 'assistant',
+              model: defaultModel,
+            } as AgentRuntimeConfig['agentConfig'],
+          }
+        : {}),
+    };
   }
 
   private async resolveRuntimeConfigWithAgentProfile(
@@ -1020,6 +1072,7 @@ export class ChatKitService<TContext = StoreContext> {
     params: ThreadCreateParams,
     metadata: Record<string, unknown> | undefined,
     context: TContext,
+    workspaceOverride?: WorkspaceRef,
   ): AgentRuntimeConfig | undefined {
     if (!metadata || !Object.prototype.hasOwnProperty.call(metadata, 'runtime') || metadata.runtime === undefined) {
       return undefined;
@@ -1036,7 +1089,7 @@ export class ChatKitService<TContext = StoreContext> {
     const candidate: ThreadMetadata = {
       id: '',
       status: { type: 'active' },
-      workspace: this.resolveThreadWorkspace(params.workspace),
+      workspace: workspaceOverride ?? this.resolveThreadWorkspace(params.workspace),
       created_at: 0,
       updated_at: 0,
       metadata: { runtime: declaration },
