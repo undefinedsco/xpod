@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { AgentWorkerAnnouncement } from './AgentWorkerAnnouncement';
 import { cancelRun } from './RunCancellation';
 import { loadApprovedNativeAcpReview, readNativeAcpReviewDocument, type NativeAcpReviewDocument } from './ApprovedNativeAcpReview';
 import type { AgentProcessSupervisor } from './AgentProcessSupervisor';
@@ -47,6 +48,7 @@ interface OpenedDevices {
   devices: InstalledAcpDevices;
   tasks: TaskService;
   approvedWorkspaces: NonNullable<LocalAcpInstallation['taskWorkspaces']>;
+  announcement: AgentWorkerAnnouncement;
 }
 
 export function agentWorkerCredentialRef(login: Pick<AgentWorkerLogin, 'issuer' | 'webId'>): string {
@@ -71,6 +73,7 @@ export class AgentWorker {
   private readonly bindings: TaskAuthBindingService;
   private readonly taskCredentials: TaskCredentialSource;
   private readonly resolvePod: PodBaseUrlResolver;
+  private readonly podFetch: () => Promise<typeof fetch | undefined>;
   private readonly taskChanges: PodDocumentChanges;
   private readonly unrelated = new Set<string>();
   private readonly started = new Set<string>();
@@ -98,11 +101,11 @@ export class AgentWorker {
       taskCredentials: this.taskCredentials,
     });
     this.store = new PodChatKitStore({ podAccess, podBaseUrlResolver: this.resolvePod });
+    this.podFetch = () => podAccess.getPodFetch(login.webId, {
+      podBaseUrl: podIri, taskCredential: { credentialRef, version: AGENT_WORKER_GRANT_VERSION },
+    });
     this.taskChanges = new PodDocumentChanges({
-      topic: new URL('.data/task/index.ttl', podIri).href,
-      podFetch: () => podAccess.getPodFetch(login.webId, {
-        podBaseUrl: podIri, taskCredential: { credentialRef, version: AGENT_WORKER_GRANT_VERSION },
-      }),
+      topic: new URL('.data/task/index.ttl', podIri).href, podFetch: this.podFetch,
     });
     this.bindings = new TaskAuthBindingService({
       repository: this.store, podBaseUrlResolver: this.resolvePod, taskCredentials: this.taskCredentials,
@@ -145,6 +148,7 @@ export class AgentWorker {
     const reviewChanged = await this.reviewFingerprint() !== opened.fingerprint;
     const context = await opened.devices.managedTaskContextFor(opened.scope);
     if (!context) throw new Error('The approval or the login no longer opens this Pod');
+    await this.announce(opened);
     const listed = await this.store.listTasks({}, context);
     const statuses = new Map(listed.map(task => [ taskFragment(task.id), task.status ]));
     const offers: TaskRecordData[] = [];
@@ -205,6 +209,7 @@ export class AgentWorker {
     this.started.clear();
     this.opened = {
       review, fingerprint, scope, installation, devices, approvedWorkspaces: loaded.taskWorkspaces,
+      announcement: new AgentWorkerAnnouncement({ podIri: scope.podIri, deviceId: scope.deviceId, podFetch: this.podFetch }),
       tasks: new TaskService({
         store: this.store, bindExecutionDevice: devices.bindTaskExecution,
         resolveScheduledDevice: devices.resolveScheduledDevice.bind(devices),
@@ -221,6 +226,22 @@ export class AgentWorker {
   private async reviewFingerprint(): Promise<string | undefined> {
     const review = await readNativeAcpReviewDocument(this.options.root);
     return review ? JSON.stringify(review) : undefined;
+  }
+
+  /** Tasks can be taken without an announcement, so a failed one only waits for the next poll. */
+  private async announce({ announcement, approvedWorkspaces, installation, review, scope }: OpenedDevices): Promise<void> {
+    try {
+      const approved = await approvedWorkspaces(scope, AbortSignal.timeout(30_000));
+      await announcement.publish(approved.flatMap(({ workspace, runner }) => {
+        const executor = review.executors.find(({ id }) => runner === `acp:${id}`);
+        const type = parseRunnerReference(runner)?.type;
+        if (!executor || !type || type === 'pi' || !installation.registry.hasProbedRuntime(type)) return [];
+        return [ { workspace, runner, ...(executor.model && { model: executor.model }) } ];
+      }));
+      this.reported.delete('announce');
+    } catch (error) {
+      this.reportOnce('announce', `Other devices cannot see this machine's directories yet: ${messageOf(error)}. Trying again.`);
+    }
   }
 
   private async stopCancelledOffer(task: TaskRecordData, statuses: Map<string, string>, context: StoreContext): Promise<void> {

@@ -86,6 +86,20 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
     const load = async (id: string) => pod.loadTask(id, await pod.createTrustedContext({
       webId: owner.webId, podUrl: owner.podUrl, fetch: session.fetch,
     }));
+    // What LinX reads to offer a directory that never took a task.
+    const announced = async () => {
+      const response = await session.fetch(new URL('.data/worker/-/sparql', owner.podUrl), {
+        method: 'POST', headers: { 'Content-Type': 'application/sparql-query', Accept: 'application/sparql-results+json' },
+        body: `PREFIX udfs: <https://undefineds.co/ns#>
+SELECT ?device ?workspace ?runner ?model WHERE {
+  ?target a udfs:WorkerTarget ; udfs:executionDeviceId ?device ; udfs:workspace ?workspace ; udfs:runner ?runner .
+  OPTIONAL { ?target udfs:model ?model . }
+}`,
+      });
+      expect(response.ok).toBe(true);
+      const { results } = await response.json() as { results: { bindings: Record<string, { value: string }>[] } };
+      return results.bindings.map(row => [ row.device.value, row.workspace.value, row.runner.value, row.model?.value ].join(' ')).sort();
+    };
     const executionOf = (id: string) => generateTaskResourceId(`task_${offeredTaskExecutionKey(id, review.deviceId)}`);
 
     const reports: string[] = [];
@@ -108,6 +122,8 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
 
     worker = await open();
     await expect(open()).rejects.toThrow('already running');
+    await worker.poll();
+    expect(await announced(), reports.join('\n')).toEqual([ `${review.deviceId} ${workspace} acp:claude fixture-model` ]);
 
     const first = await dispatch({ title: 'First', model: 'fixture-model', ownedPaths: [ 'src/a.ts', 'src/b.ts' ] });
     const second = await dispatch({ title: 'Second', dependsOnTaskIds: [ first ] });
@@ -186,6 +202,15 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
       .toEqual([ [ 'claude', undefined ], [ 'codex', '公司' ] ]);
     const forCodex = await dispatch({ title: 'For Codex', runner: 'acp:codex' });
     await pollUntil(async () => expect((await load(forCodex)).status, reports.join('\n')).toBe('completed'));
+    const everyTarget = [
+      `${review.deviceId} ${laterUri} acp:claude fixture-model`,
+      `${review.deviceId} ${workspace} acp:claude fixture-model`,
+      `${review.deviceId} ${workspace} acp:codex `,
+    ].sort();
+    await pollUntil(async () => expect(await announced()).toEqual(everyTarget));
+    const removal = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    await runAgentWorkerCommand([ 'remove', later ], workerRoot).finally(() => removal.mockRestore());
+    await pollUntil(async () => expect(await announced()).toEqual(everyTarget.filter(entry => !entry.includes(laterUri))));
     const proxiesOf = (codex: boolean) => new Set(launch.mock.calls
       .filter(([ policy ]) => (policy.env.CODEX_PATH === codexCli) === codex).map(([ policy ]) => policy.proxy));
     expect(proxiesOf(true)).toEqual(new Set([ 'http://127.0.0.1:7897' ]));
