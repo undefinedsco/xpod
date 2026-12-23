@@ -234,8 +234,19 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
     // Withdrawing the offer stops the work that is still waiting for the owner.
     const cancelled = await dispatch({ title: 'Cancelled', instruction: 'fixture-request-permission: write' });
     await pollUntil(async () => expect((await load(executionOf(cancelled))).status).toBe('active'));
+    const approvals = async () => {
+      const response = await session.fetch(new URL('.data/approvals/-/sparql', owner.podUrl), {
+        method: 'POST', headers: { 'Content-Type': 'application/sparql-query', Accept: 'application/sparql-results+json' },
+        body: 'PREFIX udfs: <https://undefineds.co/ns#> SELECT ?status WHERE { ?approval a udfs:ApprovalRequest ; udfs:status ?status . }',
+      });
+      const { results } = await response.json() as { results: { bindings: Record<string, { value: string }>[] } };
+      return results.bindings.map(row => row.status.value);
+    };
+    await pollUntil(async () => expect(await approvals()).toEqual([ 'pending' ]));
     await patch(buildTaskCancelSparqlUpdate({ taskId: cancelled.split('#')[1], reason: 'No longer needed' }));
     await pollUntil(async () => expect((await load(executionOf(cancelled))).status, reports.join('\n')).toBe('cancelled'));
+    // Its question goes with it instead of waiting for an answer nobody uses.
+    await pollUntil(async () => expect(await approvals()).toEqual([ 'cancelled' ]));
 
     expect(await readFile(path.join(workerRoot, 'native-acp-review.json'), 'utf8')).not.toContain(owner.clientSecret);
     expect(reports.join('\n')).not.toContain(owner.clientSecret);

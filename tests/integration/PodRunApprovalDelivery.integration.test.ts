@@ -348,6 +348,8 @@ async function verifyDecision(
       expect(run?.status).toBe('completed');
       expect((await readApprovalSession(pending.approval)).row.status).toBe('completed');
     }, { timeout: 10_000 });
+    // A decision stays as it was; an unanswered request is closed with its Run.
+    expect((await pod.readTaskApproval(approvalIri, context))?.status).toBe(outcome);
     expect((await readApprovalSession(pending.approval)).iri).toBe(pendingSession.iri);
     expect(await countThreadSessions(thread)).toBe(1);
     if (terminateWriter) expect(lostTerminalReplies).toBe(1);
