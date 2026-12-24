@@ -1774,7 +1774,9 @@ jobs:
   accept_desktop_rc:
     name: Accept macOS RC desktop against the deployed RC
     needs: [metadata, build_desktop_rc, deploy_and_accept, build_api_rc]
-    runs-on: macos-15
+    # Self-hosted arm64 Mac only when MACOS_ARM64_RUNNER is set. This workflow never runs pull requests.
+    # The acceptance launches the app with its own user data, next to any installed Xpod.
+    runs-on: ${{ vars.MACOS_ARM64_RUNNER || 'macos-15' }}
     environment: rc
     permissions:
       contents: read
