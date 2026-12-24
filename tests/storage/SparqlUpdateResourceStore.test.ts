@@ -265,6 +265,25 @@ describe('SparqlUpdateResourceStore', () => {
       expect(executedQuery).not.toContain('<#');
     });
 
+    it('keeps nested WHERE patterns in the target resource graph', async () => {
+      const identifier = { path: 'http://localhost:3000/alice/chat.ttl' };
+      const patch = createPatch(`
+        PREFIX s: <https://schema.org/>
+        DELETE { <#m> s:name ?old . }
+        WHERE {
+          <#m> a s:Message .
+          OPTIONAL { <#m> s:name ?old . }
+          FILTER NOT EXISTS { <#m> s:locked true . }
+        }
+      `);
+
+      await store.modifyResource(identifier, patch);
+
+      const executedQuery = accessor.executeSparqlUpdate.mock.calls[0][0].replace(/\s+/gu, ' ');
+      expect(executedQuery).toContain(`OPTIONAL { GRAPH <${identifier.path}> {`);
+      expect(executedQuery).toMatch(new RegExp(`NOT EXISTS ?\\{ GRAPH <${identifier.path}> \\{`, 'u'));
+    });
+
     it('rewrites DELETE/INSERT WHERE default graph updates without generating invalid BGP templates', async () => {
       const identifier = { path: 'http://localhost:3000/alice/chat.ttl' };
       const patch = createPatch(`
