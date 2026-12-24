@@ -42,7 +42,6 @@ export interface SparqlUpdateResourceStoreOptions {
  */
 export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
   private readonly generator = new SparqlGenerator();
-  private readonly parser = new SparqlParser();
   private readonly localFirstRdfRepresentationResolver: LocalFirstRdfRepresentationResolverLike;
   private readonly metadataAuxiliaryStrategy: AuxiliaryStrategy;
   protected override readonly logger = getLoggerFor(this);
@@ -279,7 +278,9 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
       rewriteQuadBlocks(items) as GraphQuads[] | undefined;
 
     try {
-      const parsed = this.parser.parse(updateText) as unknown as SparqlUpdate;
+      // Relative IRIs belong to the patched document. The engine only knows its container, so a WHERE
+      // left relative matches nothing and the update succeeds without changing anything.
+      const parsed = new SparqlParser({ baseIRI: identifier.path }).parse(updateText) as unknown as SparqlUpdate;
 
       // Explicitly reject SPARQL Queries (SELECT, ASK, CONSTRUCT) in PATCH
       if ((parsed as any).type === 'query') {
