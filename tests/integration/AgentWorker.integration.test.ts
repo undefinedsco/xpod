@@ -43,7 +43,8 @@ it.skipIf(process.platform === 'win32')('a CLI worker runs the tasks its owner o
     const adapter = path.join(bin, 'claude-agent-acp');
     const cli = path.join(bin, 'claude');
     await writeFile(adapter, `#!${process.execPath}
-if (process.argv.includes('--version')) { process.stdout.write('1.2.3\\n'); process.exit(0); }
+// A released adapter is a Bun executable: with BUN_BE_BUN it acts as Bun instead.
+if (process.argv.includes('--version')) { process.stdout.write(process.env.BUN_BE_BUN ? 'bun\\n' : '1.2.3\\n'); process.exit(0); }
 process.argv.push('--loadable-session', '--replay-history');
 require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
 `);
@@ -52,8 +53,11 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
 
     const workerRoot = path.join(root, 'worker');
     const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    // The CLI starts the worker with this set.
+    vi.stubEnv('BUN_BE_BUN', '1');
     await runAgentWorkerCommand([ 'allow', project, '--adapter', adapter, '--cli', cli, '--model', 'fixture-model' ], workerRoot);
     output.mockRestore();
+    expect((await readNativeAcpReviewDocument(workerRoot))!.executors[0].version).toBe('1.2.3');
     const approvedAccount = async (...options: string[]) => {
       const print = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
       await runAgentWorkerCommand([ 'allow', project, ...options ], workerRoot).finally(() => print.mockRestore());

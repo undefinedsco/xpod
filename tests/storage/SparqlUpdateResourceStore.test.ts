@@ -11,6 +11,7 @@ import {
   guardedStreamFrom,
   guardStream,
 } from '@solid/community-server';
+import { buildTaskCancelSparqlUpdate } from '../../packages/xpod-cli/src/commands/task';
 import { SparqlUpdateResourceStore } from '../../src/storage/SparqlUpdateResourceStore';
 import { DisabledSparqlFeatureError, UnsupportedSparqlQueryError } from '../../src/storage/rdf';
 
@@ -251,6 +252,36 @@ describe('SparqlUpdateResourceStore', () => {
       const executedQuery = accessor.executeSparqlUpdate.mock.calls[0][0];
       expect(executedQuery).toContain(`DELETE WHERE { GRAPH <${identifier.path}>`);
       expect(executedQuery).toContain(`<${identifier.path}#message> <https://schema.org/name> ?name`);
+    });
+
+    it('resolves relative IRIs against the patched document, also in WHERE', async () => {
+      const update = buildTaskCancelSparqlUpdate({ taskId: 'task-1', reason: 'No longer needed' });
+      expect(update).toContain('<#task-1> a udfs:Task');
+
+      await store.modifyResource({ path: 'http://localhost:3000/pod/.data/task/index.ttl' }, createPatch(update));
+
+      const executedQuery = accessor.executeSparqlUpdate.mock.calls[0][0];
+      expect(executedQuery).toContain('<http://localhost:3000/pod/.data/task/index.ttl#task-1>');
+      expect(executedQuery).not.toContain('<#');
+    });
+
+    it('keeps nested WHERE patterns in the target resource graph', async () => {
+      const identifier = { path: 'http://localhost:3000/alice/chat.ttl' };
+      const patch = createPatch(`
+        PREFIX s: <https://schema.org/>
+        DELETE { <#m> s:name ?old . }
+        WHERE {
+          <#m> a s:Message .
+          OPTIONAL { <#m> s:name ?old . }
+          FILTER NOT EXISTS { <#m> s:locked true . }
+        }
+      `);
+
+      await store.modifyResource(identifier, patch);
+
+      const executedQuery = accessor.executeSparqlUpdate.mock.calls[0][0].replace(/\s+/gu, ' ');
+      expect(executedQuery).toContain(`OPTIONAL { GRAPH <${identifier.path}> {`);
+      expect(executedQuery).toMatch(new RegExp(`NOT EXISTS ?\\{ GRAPH <${identifier.path}> \\{`, 'u'));
     });
 
     it('rewrites DELETE/INSERT WHERE default graph updates without generating invalid BGP templates', async () => {

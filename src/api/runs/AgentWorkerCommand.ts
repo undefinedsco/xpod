@@ -265,7 +265,10 @@ function pinFile(executable: string): { executable: string; sha256: string } {
 }
 
 async function versionOf(executable: string, args: string[]): Promise<string> {
-  const { stdout } = await promisify(execFile)(executable, args, { timeout: 15_000, encoding: 'utf8' });
+  // The CLI starts this module with BUN_BE_BUN. An adapter built as a Bun executable would then act as
+  // Bun and report Bun's version, which the first task compares with the adapter's own and refuses.
+  const { BUN_BE_BUN: _, ...env } = process.env;
+  const { stdout } = await promisify(execFile)(executable, args, { timeout: 15_000, encoding: 'utf8', env });
   return stdout.trim();
 }
 
