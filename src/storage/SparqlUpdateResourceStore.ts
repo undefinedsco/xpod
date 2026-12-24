@@ -42,7 +42,6 @@ export interface SparqlUpdateResourceStoreOptions {
  */
 export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
   private readonly generator = new SparqlGenerator();
-  private readonly parser = new SparqlParser();
   private readonly localFirstRdfRepresentationResolver: LocalFirstRdfRepresentationResolverLike;
   private readonly metadataAuxiliaryStrategy: AuxiliaryStrategy;
   protected override readonly logger = getLoggerFor(this);
@@ -221,65 +220,50 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
       });
     };
 
-    const rewritePattern = (pattern: any): any => {
-      if (pattern.type === 'bgp') {
-        return { ...pattern, triples: rewriteTriples(pattern.triples, graph) };
+    // Every triple pattern has to name the document's graph, however deeply it is nested. One left
+    // outside matches nothing, so an OPTIONAL silently leaves its variables unbound.
+    const rewritePattern = (pattern: any, insideGraph = false): any => {
+      const nested = (patterns?: any[]): any[] =>
+        (patterns ?? []).map((item: any): any => rewritePattern(item, insideGraph));
+      switch (pattern?.type) {
+        case 'bgp': {
+          const bgp = { ...pattern, triples: rewriteTriples(pattern.triples, graph) };
+          return insideGraph ? bgp : { type: 'graph', name: graph, patterns: [ bgp ]};
+        }
+        case 'graph':
+          assertGraphAllowed(pattern.name);
+          return {
+            ...pattern,
+            name: pattern.name ?? graph,
+            patterns: (pattern.patterns ?? []).map((item: any): any => rewritePattern(item, true)),
+          };
+        case 'group':
+        case 'optional':
+        case 'union':
+        case 'minus':
+        case 'service':
+          return { ...pattern, patterns: nested(pattern.patterns) };
+        case 'filter':
+          // FILTER only holds triples inside [NOT] EXISTS.
+          return [ 'exists', 'notexists' ].includes(pattern.expression?.operator) ?
+            { ...pattern, expression: { ...pattern.expression, args: nested(pattern.expression.args) }} :
+            pattern;
+        default:
+          // BIND and VALUES don't contain triples.
+          return pattern;
       }
-      if (pattern.type === 'graph') {
-        assertGraphAllowed(pattern.name);
-        return {
-          ...pattern,
-          name: pattern.name ?? graph,
-          patterns: pattern.patterns?.map(rewritePattern) ?? [],
-        };
-      }
-      if (pattern.type === 'group') {
-        return { ...pattern, patterns: pattern.patterns?.map(rewritePattern) ?? [] };
-      }
-      if (pattern.type === 'optional') {
-        return { ...pattern, patterns: pattern.patterns?.map(rewritePattern) ?? [] };
-      }
-      if (pattern.type === 'union') {
-        return { ...pattern, patterns: pattern.patterns?.map(rewritePattern) ?? [] };
-      }
-      if (pattern.type === 'minus') {
-        return { ...pattern, patterns: pattern.patterns?.map(rewritePattern) ?? [] };
-      }
-      if (pattern.type === 'filter') {
-        return pattern; // FILTER doesn't contain triples, pass through
-      }
-      if (pattern.type === 'bind') {
-        return pattern; // BIND doesn't contain triples, pass through
-      }
-      if (pattern.type === 'values') {
-        return pattern; // VALUES doesn't contain triples, pass through
-      }
-      if (pattern.type === 'service') {
-        return { ...pattern, patterns: pattern.patterns?.map(rewritePattern) ?? [] };
-      }
-      return pattern;
     };
 
     const rewriteWherePatterns = (patterns?: any[]): any[] =>
-      (patterns ?? []).map((pattern: any): any => {
-        if (pattern?.type === 'bgp') {
-          return {
-            type: 'graph',
-            name: graph,
-            patterns: [{
-              ...pattern,
-              triples: rewriteTriples(pattern.triples, graph),
-            }],
-          };
-        }
-        return rewritePattern(pattern);
-      });
+      (patterns ?? []).map((pattern: any): any => rewritePattern(pattern));
 
     const toGraphQuads = (items?: any[]): GraphQuads[] | undefined =>
       rewriteQuadBlocks(items) as GraphQuads[] | undefined;
 
     try {
-      const parsed = this.parser.parse(updateText) as unknown as SparqlUpdate;
+      // Relative IRIs belong to the patched document. The engine only knows its container, so a WHERE
+      // left relative matches nothing and the update succeeds without changing anything.
+      const parsed = new SparqlParser({ baseIRI: identifier.path }).parse(updateText) as unknown as SparqlUpdate;
 
       // Explicitly reject SPARQL Queries (SELECT, ASK, CONSTRUCT) in PATCH
       if ((parsed as any).type === 'query') {
