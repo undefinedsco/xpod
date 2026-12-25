@@ -125,6 +125,7 @@ import { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBackend';
 import { createPodAgentProfileResolver } from '../runs/AgentProfileResolver';
 import { PiAgentRuntimeDriver } from '../runs/PiAgentRuntimeDriver';
 import { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
+import { RunLiveStepBuffer } from '../runs/RunLiveStepBuffer';
 import { SuperAgentHost } from '../runs/SuperAgentHost';
 import { StaleRunWatchdog } from '../runs/StaleRunWatchdog';
 import {
@@ -1197,7 +1198,9 @@ export function registerCommonServices(
       });
     }).singleton(),
 
-    chatKitService: asFunction(({ config, installedLocalRunExecution: localExecution, chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver }: ApiContainerCradle) => {
+    runLiveStepBuffer: asFunction(() => new RunLiveStepBuffer()).singleton(),
+
+    chatKitService: asFunction(({ config, installedLocalRunExecution: localExecution, chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver, runLiveStepBuffer }: ApiContainerCradle) => {
       return new ChatKitService({
         store: chatKitStore,
         localHistory: localExecution?.chatHistory,
@@ -1207,6 +1210,7 @@ export function registerCommonServices(
         enableAgentRuntime: true,
         runExecutionBackend,
         contextRetriever: runContextRetriever,
+        liveStepBuffer: runLiveStepBuffer,
         aiConnectionInvocationKeyIssuer,
         requireAiConnectionsInvocationKeyIssuer: true,
         agentProfileResolver,
@@ -1221,7 +1225,7 @@ export function registerCommonServices(
 
     taskService: asFunction(({
       config, chatKitStore, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer,
-      installedTaskDevices, agentProfileResolver,
+      installedTaskDevices, agentProfileResolver, runLiveStepBuffer,
     }: ApiContainerCradle) => {
       const localInlineDeviceId = config.edition === 'local' ? config.nodeId : undefined;
       const localInlinePodOrigin = config.edition === 'local' ? (config.solidBaseUrl ?? config.publicUrl) : undefined;
@@ -1229,6 +1233,7 @@ export function registerCommonServices(
         store: chatKitStore,
         executionBackend: runExecutionBackend,
         contextRetriever: runContextRetriever,
+        liveStepBuffer: runLiveStepBuffer,
         bindExecutionDevice: installedTaskDevices?.bindTaskExecution,
         resolveScheduledDevice: installedTaskDevices
           ? installedTaskDevices.resolveScheduledDevice.bind(installedTaskDevices)
@@ -1267,7 +1272,7 @@ export function registerCommonServices(
      */
     managedDeviceTaskService: asFunction(({
       config, installedTaskDevices, managedDeviceTaskStore, chatKitStore, runExecutionBackend,
-      runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver,
+      runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver, runLiveStepBuffer,
     }: ApiContainerCradle) => {
       if (!installedTaskDevices) return undefined;
       const store = managedDeviceTaskStore ?? chatKitStore;
@@ -1276,6 +1281,7 @@ export function registerCommonServices(
       return new TaskService({
         store, executionBackend: runExecutionBackend,
         contextRetriever: runContextRetriever,
+        liveStepBuffer: runLiveStepBuffer,
         bindExecutionDevice: installedTaskDevices.bindTaskExecution,
         verifyTaskExecutionBinding: installedTaskDevices.verifyTaskExecutionBinding,
         resolveScheduledDevice: installedTaskDevices.resolveScheduledDevice.bind(installedTaskDevices),
