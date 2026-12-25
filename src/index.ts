@@ -5,6 +5,8 @@ import { RepresentationPartialConvertingStore } from './storage/RepresentationPa
 import { MinioDataAccessor } from './storage/accessors/MinioDataAccessor';
 import { SolidRdfDataAccessor } from './storage/accessors/SolidRdfDataAccessor';
 import { MixDataAccessor } from './storage/accessors/MixDataAccessor';
+export { BoundedReadCache, type ReadCacheOptions, type ReadCacheStats } from './storage/accessors/ReadCache';
+export { ResourceWriteLock } from './storage/ResourceWriteLock';
 export type {
   LocalRdfAuthorityJournal,
   LocalRdfIndexAccessor,
