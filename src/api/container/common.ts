@@ -42,6 +42,7 @@ import { createInstalledLocalPiExecution, localPiStorageRoot } from '../runs/cre
 import { InstalledAcpDevices, nativeAcpDeviceStorageRoot } from '../runs/InstalledAcpDevices';
 import { createRunModelAccessOpener } from '../runs/RunModelAccess';
 import { createAcpSuperAgentControlResolver } from '../runs/SuperAgentControlContext';
+import { extractAcpWorkerTaskPolicy } from '../runs/LocalAcpRunDevice';
 import { bundledXpodCli } from '../runs/XpodCliShim';
 import { createSystemNotificationRuntime } from '../handlers/SystemNotificationHandler';
 import { InstalledTaskDevices } from '../runs/InstalledTaskDevices';
@@ -1063,6 +1064,12 @@ export function registerCommonServices(
           await bindings.resolveRunContext(task.authBinding.id, context)),
         ...(resolveSuperAgentControl ? { resolveSuperAgentControl } : {}),
         ...(openModelAccess ? { openModelAccess } : {}),
+        resolveTaskPolicy: async ({ taskId, context }) => {
+          const task = await (pod.loadCommittedTask
+            ? pod.loadCommittedTask(taskId, context)
+            : pod.loadTask(taskId, context));
+          return extractAcpWorkerTaskPolicy(task?.metadata);
+        },
       });
     }).singleton(),
 
