@@ -54,6 +54,7 @@ import type { SwarmPeerSignalingService } from '../runs/SwarmPeerSignalingServic
 import type { RunContextRetriever } from '../runs/RunExecutionBackend';
 import type { EmbeddedInngestRuntimeConfig } from '../runs/EmbeddedInngestService';
 import type { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
+import type { RunLiveStepBuffer } from '../runs/RunLiveStepBuffer';
 import type { TaskAuthBindingService, TaskService, InngestTaskScheduler } from '../tasks';
 import type { TaskServiceOptions } from '../tasks/TaskService';
 import type { LocalRunDeliveryHandlerOptions } from '../handlers/LocalRunDeliveryHandler';
@@ -409,6 +410,7 @@ export interface ApiContainerCradle {
   chatKitAiProvider: AiProvider;
   inngestRuntimeConfig: EmbeddedInngestRuntimeConfig | undefined;
   runAuthContextRegistry: RunAuthContextRegistry;
+  runLiveStepBuffer: RunLiveStepBuffer;
   rdfEngine: RdfEngineLike | undefined;
   runContextRetriever: RunContextRetriever<StoreContext> | undefined;
   rdfSearchIndexingService: RdfSearchIndexingService | undefined;

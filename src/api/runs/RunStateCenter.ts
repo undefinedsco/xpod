@@ -1,4 +1,5 @@
 import { monitorRunCancellation } from './RunCancellation';
+import { resolveRunOwnerId, type RunLiveStepBuffer } from './RunLiveStepBuffer';
 import { persistRunApproval, updateRunApprovalSession } from './RunApproval';
 import type {
   ChatKitStore,
@@ -67,6 +68,7 @@ const RUN_WAITING_STATUSES = new Set<string>([
 type ActiveAssistant = {
   item: AssistantMessageItem;
   fullText: string;
+  flushedTextLength: number;
 };
 
 type RuntimeProjectionResult =
@@ -79,6 +81,7 @@ export interface RunStateCenterOptions<TContext = StoreContext> {
   enableAgentRuntime?: boolean;
   executionBackend?: RunExecutionBackend;
   contextRetriever?: RunContextRetriever<TContext>;
+  liveStepBuffer?: RunLiveStepBuffer;
 }
 
 export interface PreparedClientToolOutput {
@@ -87,6 +90,7 @@ export interface PreparedClientToolOutput {
 }
 
 const CLIENT_TOOL_CONTINUATION_LEASE_MS = 5 * 60_000;
+const CANCEL_SAFETY_CHECK_INTERVAL_MS = 5_000;
 
 /**
  * Run is the xpod-side state center for Agent execution.
@@ -101,6 +105,7 @@ export class RunStateCenter<TContext = StoreContext> {
   private readonly enableAgentRuntime: boolean;
   private readonly executionBackend: RunExecutionBackend;
   private readonly contextRetriever?: RunContextRetriever<TContext>;
+  private readonly liveStepBuffer?: RunLiveStepBuffer;
 
   public constructor(options: RunStateCenterOptions<TContext>) {
     this.store = options.store;
@@ -108,6 +113,7 @@ export class RunStateCenter<TContext = StoreContext> {
     this.enableAgentRuntime = options.enableAgentRuntime ?? false;
     this.executionBackend = options.executionBackend ?? new InlineRunExecutionBackend();
     this.contextRetriever = options.contextRetriever;
+    this.liveStepBuffer = options.liveStepBuffer;
   }
 
   public getAgentRuntimeConfig(thread: ThreadMetadata, context?: TContext): AgentRuntimeConfig | null {
@@ -196,8 +202,11 @@ export class RunStateCenter<TContext = StoreContext> {
     yield { type: 'item_added', item: assistantItem };
     await this.markRunStarted(run, context);
 
-    const assistantState: ActiveAssistant = { item: assistantItem, fullText: '' };
+    const assistantState: ActiveAssistant = { item: assistantItem, fullText: '', flushedTextLength: 0 };
+    const ownerId = resolveRunOwnerId(context);
+    this.liveStepBuffer?.start(run.id, { ownerId });
     let runtimeError: string | undefined;
+    let lastCancelCheckAt = Date.now();
 
     const conversation = await this.loadConversation(threadRef, userMessage.id, context);
     const retrievedContext = await this.retrieveRunContext({
@@ -223,11 +232,24 @@ export class RunStateCenter<TContext = StoreContext> {
           context: context as StoreContext,
         })
       ) {
-        const cancellation = await this.checkCancellation(run, threadRef, assistantState, context);
-        if (cancellation) {
-          yield { type: 'item_done', item: cancellation };
-          yield { type: 'error', code: 'runtime_cancelled', message: 'Run cancellation requested' };
-          return;
+        const isStreamingChunk = event.type === 'text' || event.type === 'activity';
+        if (monitor?.signal.aborted) {
+          const cancellation = await this.checkCancellation(run, threadRef, assistantState, context);
+          if (cancellation) {
+            yield { type: 'item_done', item: cancellation };
+            yield { type: 'error', code: 'runtime_cancelled', message: 'Run cancellation requested' };
+            return;
+          }
+          break;
+        }
+        if (!isStreamingChunk || (!monitor && Date.now() - lastCancelCheckAt >= CANCEL_SAFETY_CHECK_INTERVAL_MS)) {
+          lastCancelCheckAt = Date.now();
+          const cancellation = await this.checkCancellation(run, threadRef, assistantState, context);
+          if (cancellation) {
+            yield { type: 'item_done', item: cancellation };
+            yield { type: 'error', code: 'runtime_cancelled', message: 'Run cancellation requested' };
+            return;
+          }
         }
 
         const result = yield* this.projectRuntimeEvent(event, {
@@ -260,10 +282,12 @@ export class RunStateCenter<TContext = StoreContext> {
     const cancellation = await this.checkCancellation(run, threadRef, assistantState, context);
     if (cancellation) {
       yield { type: 'item_done', item: cancellation };
+      yield { type: 'error', code: 'runtime_cancelled', message: 'Run cancellation requested' };
       return;
     }
 
     const finalStatus = runtimeError ? 'incomplete' : 'completed';
+    await this.flushBufferedTextStep(run, assistantState, context);
     const finalItem = this.finalizeAssistantMessage(assistantState.item, assistantState.fullText, finalStatus);
     await this.store.saveItem(threadRef, finalItem, context);
     await this.finishRun(
@@ -272,6 +296,7 @@ export class RunStateCenter<TContext = StoreContext> {
       context,
       runtimeError,
     );
+    this.liveStepBuffer?.markCompleted(run.id);
     yield { type: 'item_done', item: finalItem };
   }
 
@@ -404,10 +429,15 @@ export class RunStateCenter<TContext = StoreContext> {
       await this.store.addThreadItem(threadRef, assistantItem, context);
       yield { type: 'item_added', item: assistantItem };
     }
+    const initialText = extractAssistantMessageText(assistantItem.content);
     const assistantState: ActiveAssistant = {
       item: assistantItem,
-      fullText: extractAssistantMessageText(assistantItem.content),
+      fullText: initialText,
+      flushedTextLength: initialText.length,
     };
+    const ownerId = resolveRunOwnerId(context);
+    this.liveStepBuffer?.start(run.id, { ownerId });
+    let lastCancelCheckAt = Date.now();
     await this.markRunStarted(run, context);
     const continuationPrompt = this.buildContinuationPrompt(updatedItem);
     const conversation = await this.loadConversation(threadRef, undefined, context);
@@ -448,11 +478,24 @@ export class RunStateCenter<TContext = StoreContext> {
           context: context as StoreContext,
         })
       ) {
-        const cancellation = await this.checkCancellation(run, threadRef, assistantState, context);
-        if (cancellation) {
-          yield { type: 'item_done', item: cancellation };
-          yield { type: 'error', code: 'runtime_cancelled', message: 'Run cancellation requested' };
-          return;
+        const isStreamingChunk = event.type === 'text' || event.type === 'activity';
+        if (monitor?.signal.aborted) {
+          const cancellation = await this.checkCancellation(run, threadRef, assistantState, context);
+          if (cancellation) {
+            yield { type: 'item_done', item: cancellation };
+            yield { type: 'error', code: 'runtime_cancelled', message: 'Run cancellation requested' };
+            return;
+          }
+          break;
+        }
+        if (!isStreamingChunk || (!monitor && Date.now() - lastCancelCheckAt >= CANCEL_SAFETY_CHECK_INTERVAL_MS)) {
+          lastCancelCheckAt = Date.now();
+          const cancellation = await this.checkCancellation(run, threadRef, assistantState, context);
+          if (cancellation) {
+            yield { type: 'item_done', item: cancellation };
+            yield { type: 'error', code: 'runtime_cancelled', message: 'Run cancellation requested' };
+            return;
+          }
         }
 
         const result = yield* this.projectRuntimeEvent(event, {
@@ -483,12 +526,15 @@ export class RunStateCenter<TContext = StoreContext> {
     const cancellation = await this.checkCancellation(run, threadRef, assistantState, context);
     if (cancellation) {
       yield { type: 'item_done', item: cancellation };
+      yield { type: 'error', code: 'runtime_cancelled', message: 'Run cancellation requested' };
       return;
     }
 
+    await this.flushBufferedTextStep(run, assistantState, context);
     const finalItem = this.finalizeAssistantMessage(assistantState.item, assistantState.fullText, 'completed');
     await this.store.saveItem(threadRef, finalItem, context);
     await this.finishRun(run, RunStatus.COMPLETED, context);
+    this.liveStepBuffer?.markCompleted(run.id);
     yield { type: 'item_done', item: finalItem };
   }
 
@@ -625,15 +671,13 @@ export class RunStateCenter<TContext = StoreContext> {
 
     if (event.type === 'text') {
       assistant.fullText += event.text;
-      await this.appendRunStep(run, RunStepType.TEXT_DELTA, context, {
-        message: event.text,
-        data: { delta: event.text },
-      });
+      this.appendLiveTextDelta(run, event.text, resolveRunOwnerId(context));
       yield { type: 'item_updated', itemId: assistant.item.id, delta: event.text };
       return { action: 'continue' };
     }
 
     if (event.type === 'auth_required') {
+      await this.flushBufferedTextStep(run, assistant, context);
       await this.appendRunStep(run, RunStepType.AUTH_REQUIRED, context, {
         message: event.message,
         data: {
@@ -658,6 +702,7 @@ export class RunStateCenter<TContext = StoreContext> {
     }
 
     if (event.type === 'tool_call') {
+      await this.flushBufferedTextStep(run, assistant, context);
       await this.appendRunStep(run, RunStepType.TOOL_CALL, context, {
         message: event.name,
         data: {
@@ -698,6 +743,7 @@ export class RunStateCenter<TContext = StoreContext> {
         },
       };
       await this.pauseRun(run, RunStatus.WAITING_INPUT, context, `Waiting for client tool output: ${event.name}`);
+      this.liveStepBuffer?.markCompleted(run.id);
       yield {
         type: 'error',
         code: 'runtime_waiting_input',
@@ -707,6 +753,7 @@ export class RunStateCenter<TContext = StoreContext> {
     }
 
     if (event.type === 'waiting_runner') {
+      await this.flushBufferedTextStep(run, assistant, context);
       await this.appendRunStep(run, RunStepType.WAITING_RUNNER, context, {
         message: event.message,
         data: {
@@ -715,9 +762,11 @@ export class RunStateCenter<TContext = StoreContext> {
       });
       yield { type: 'error', code: 'waiting_runner', message: event.message };
       await this.finishRun(run, RunStatus.WAITING_RUNNER, context, event.message);
+      this.liveStepBuffer?.markCompleted(run.id);
       return { action: 'return' };
     }
 
+    await this.flushBufferedTextStep(run, assistant, context);
     await this.appendRunStep(run, RunStepType.ERROR, context, {
       message: event.message,
     });
@@ -739,10 +788,12 @@ export class RunStateCenter<TContext = StoreContext> {
       return undefined;
     }
     run.cancelRequestedAt = latest.cancelRequestedAt;
+    await this.flushBufferedTextStep(run, assistant, context);
     const finalItem = this.finalizeAssistantMessage(assistant.item, assistant.fullText, 'incomplete');
     assistant.item = finalItem;
     await this.store.saveItem(threadRef, finalItem, context);
     await this.finishRun(run, RunStatus.CANCELLED, context, 'Run cancellation requested');
+    this.liveStepBuffer?.markCompleted(run.id);
     return finalItem;
   }
 
@@ -765,6 +816,54 @@ export class RunStateCenter<TContext = StoreContext> {
     Object.assign(run, persisted);
   }
 
+  private appendLiveTextDelta(run: RunRecordData, text: string, ownerId?: string): void {
+    if (!this.liveStepBuffer) {
+      return;
+    }
+    const createdAt = nowTimestamp();
+    this.liveStepBuffer.append(run.id, {
+      id: generateRunStepResourceId({
+        key: generateId('run-step'),
+        runId: run.id,
+        createdAt,
+      }),
+      runId: run.id,
+      run: run.id,
+      type: RunStepType.TEXT_DELTA,
+      message: text,
+      data: { delta: text, liveBufferOnly: true },
+      createdAt,
+    }, ownerId);
+  }
+
+  private async flushBufferedTextStep(
+    run: RunRecordData,
+    assistant: ActiveAssistant,
+    context: TContext,
+  ): Promise<void> {
+    if (assistant.fullText.length <= assistant.flushedTextLength) {
+      return;
+    }
+    const pendingText = assistant.fullText.slice(assistant.flushedTextLength);
+    const createdAt = nowTimestamp();
+    const step: RunStepRecordData = {
+      id: generateRunStepResourceId({
+        key: generateId('run-step'),
+        runId: run.id,
+        createdAt,
+      }),
+      runId: run.id,
+      run: run.id,
+      type: RunStepType.TEXT_DELTA,
+      message: pendingText,
+      data: { delta: pendingText },
+      createdAt,
+    };
+    await this.runStore?.appendRunStep(step, context);
+    this.liveStepBuffer?.consolidateTextDelta(run.id, step, RunStepType.TEXT_DELTA);
+    assistant.flushedTextLength = assistant.fullText.length;
+  }
+
   private async appendRunStep(
     run: RunRecordData,
     type: RunStepRecordData['type'],
@@ -775,7 +874,7 @@ export class RunStateCenter<TContext = StoreContext> {
     } = {},
   ): Promise<void> {
     const createdAt = nowTimestamp();
-    await this.runStore?.appendRunStep({
+    const step: RunStepRecordData = {
       id: generateRunStepResourceId({
         key: generateId('run-step'),
         runId: run.id,
@@ -787,7 +886,9 @@ export class RunStateCenter<TContext = StoreContext> {
       message: options.message,
       data: options.data,
       createdAt,
-    }, context);
+    };
+    await this.runStore?.appendRunStep(step, context);
+    this.liveStepBuffer?.append(run.id, step, resolveRunOwnerId(context));
   }
 
   private async resolveWaitingRunForToolOutput(

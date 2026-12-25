@@ -199,6 +199,7 @@
         "@id": "urn:solid-server:default:FileIdentifierMapper"
       },
       "textSearchIndexingEnabled": true,
+      "readCacheEnabled": true,
       "localRdfAuthorityJournal": {
         "@id": "urn:undefineds:xpod:LocalRdfAuthorityJournal"
       },
