@@ -339,8 +339,11 @@ function registerSharedRoutes(
   });
   const installedPiExecution = container.resolve('installedLocalRunExecution');
   const installedPiRecovery = installedPiExecution?.toolRecovery;
+  const runLiveStepBuffer = container.resolve('runLiveStepBuffer');
   registerRunRoutes(server, {
-    runStore: chatKitStore, notifyCancellation: installedPiExecution?.notifyCancellation,
+    runStore: chatKitStore,
+    liveStepBuffer: runLiveStepBuffer,
+    notifyCancellation: installedPiExecution?.notifyCancellation,
     publishPending: (pending, owner, context) => chatKitStore.publishPendingLocalRun(pending, owner, context),
     // A bodyless manual occurrence names a Task instead of a Run, so exactly that request reads
     // the canonical Task from the same authoritative Pod context it publishes with.
@@ -365,6 +368,7 @@ function registerSharedRoutes(
     : undefined;
   registerTaskRoutes(server, {
     taskService: container.resolve('taskService'), runStore: chatKitStore,
+    liveStepBuffer: runLiveStepBuffer,
     listTaskExecutors: taskDevices && (context => taskDevices.taskExecutors(context)),
     resolveDeviceTaskCreation: managedDeviceTaskService && (async (context, deviceId) => {
       const taskAgent = await taskDevices?.resolveDeviceTaskCreation(context, deviceId);
