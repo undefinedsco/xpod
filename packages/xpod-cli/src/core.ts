@@ -15,15 +15,16 @@ export async function runCli(args: string[], store = new ModuleStore(moduleStore
   if (module?.kind === 'executable') return store.run(module.id, args.slice(1));
   // The worker needs the agent runtime, which the default CLI build does not carry.
   if (args[0] === 'worker') return store.run('api', [ 'agent-worker', ...args.slice(1) ]);
-  const [auth, login, resources, pod, superagent, rdf, task, report] = await Promise.all([
+  const [auth, login, resources, pod, superagent, rdf, task, report, mesh] = await Promise.all([
     import('./commands/auth'), import('./commands/login'), import('./commands/resource'), import('./commands/pod'),
     import('./commands/superagent-control'), import('./commands/rdf'), import('./commands/task'), import('./commands/report'),
+    import('./commands/mesh'),
   ]);
   await yargs(args).scriptName('xpod').usage('$0 <command> [options]')
     .command(startCommand(store))
     .command(auth.authCommand).command(login.loginCommandModule).command(pod.podCommand)
     .command(superagent.superAgentControlCommand)
-    .command(rdf.rdfCommand).command(task.taskCommand).command(report.reportCommand)
+    .command(rdf.rdfCommand).command(task.taskCommand).command(report.reportCommand).command(mesh.meshCommand)
     .command(resources.getCommand).command(resources.putCommand).command(resources.patchCommand)
     .command(resources.deleteCommand).command(resources.headCommand).command(resources.listCommand)
     .command('module <operation> [id]', 'Manage optional Xpod modules', parser => parser
