@@ -1,5 +1,7 @@
 import type { RunStepRecordData } from './store';
 
+export type RunLiveStepListener = (step: RunStepRecordData) => void;
+
 export interface RunLiveStepBufferOptions {
   /** Maximum number of runs retained concurrently (active + completed within TTL). Defaults to 256. */
   maxRuns?: number;
@@ -67,6 +69,7 @@ export class RunLiveStepBuffer {
   private readonly completedTtlMs: number;
   private readonly now: () => number;
   private readonly entries = new Map<string, BufferedRunEntry>();
+  private readonly listeners = new Map<string, Set<RunLiveStepListener>>();
 
   public constructor(options: RunLiveStepBufferOptions = {}) {
     this.maxRuns = Math.max(1, Math.floor(options.maxRuns ?? DEFAULT_MAX_RUNS));
@@ -123,6 +126,30 @@ export class RunLiveStepBuffer {
       this.entries.set(runId, entry);
     }
     this.pushStep(entry, step);
+    this.notifyListeners(runId, step);
+  }
+
+  /**
+   * Subscribe to live steps appended to `runId` (e.g. direct P2P stream bridge).
+   * Returns an idempotent unsubscribe callback.
+   */
+  public subscribe(runId: string, listener: RunLiveStepListener): () => void {
+    let set = this.listeners.get(runId);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(runId, set);
+    }
+    set.add(listener);
+    return () => {
+      const current = this.listeners.get(runId);
+      if (!current) {
+        return;
+      }
+      current.delete(listener);
+      if (current.size === 0) {
+        this.listeners.delete(runId);
+      }
+    };
   }
 
   /**
@@ -210,6 +237,20 @@ export class RunLiveStepBuffer {
     entry.steps.push(cloned);
     entry.bytes += estimateStepBytes(cloned);
     this.enforceEntryBytes(entry);
+  }
+
+  private notifyListeners(runId: string, step: RunStepRecordData): void {
+    const set = this.listeners.get(runId);
+    if (!set || set.size === 0) {
+      return;
+    }
+    for (const listener of set) {
+      try {
+        listener(cloneStep(step));
+      } catch {
+        // Subscriber errors must never disrupt the live run or other listeners.
+      }
+    }
   }
 
   private enforceEntryBytes(entry: BufferedRunEntry): void {
