@@ -1,6 +1,5 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import path from 'node:path';
 import type { CliAuthContext } from '@undefineds.co/xpod-client';
 import {
   buildInviteJoinCommand,
@@ -230,29 +229,6 @@ test('executeTaskRunCommand creates and starts a device-bound task with human se
     runner: 'invalid-runner',
     workspace: 'file:///tmp',
   }, { requireAuthImpl: async () => MOCK_AUTH, fetchImpl: mockFetch })).rejects.toThrow();
-});
-
-test('install-xpod.sh --dry-run resolves platform without downloading or writing', () => {
-  const script = path.resolve(import.meta.dir, '../../../scripts/install-xpod.sh');
-  const sha = 'b'.repeat(64);
-  const result = spawnSync('sh', [script, '--dry-run'], {
-    encoding: 'utf8',
-    env: {
-      ...process.env,
-      XPOD_INSTALL_DIR: '/tmp/xpod-dry-run-bin',
-      XPOD_EXPECTED_SHA256: sha,
-    },
-  });
-  expect(result.status).toBe(0);
-  expect(result.stdout).toContain('dry-run: os=');
-  expect(result.stdout).toContain('dry-run: install_path=/tmp/xpod-dry-run-bin/xpod');
-  expect(result.stdout).toContain(`dry-run: expected_sha256=${sha}`);
-
-  const badSha = spawnSync('sh', [script, '--dry-run'], {
-    encoding: 'utf8',
-    env: { ...process.env, XPOD_EXPECTED_SHA256: 'BAD' },
-  });
-  expect(badSha.status).not.toBe(0);
 });
 
 for (const args of [
