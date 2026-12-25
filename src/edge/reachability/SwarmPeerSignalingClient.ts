@@ -5,7 +5,7 @@ import type {
   LeavePeerSessionResult,
   SwarmPeerSignalFrame,
   SwarmPeerSignalType,
-} from '../../api/runs/SwarmPeerSignalingService';
+} from './types';
 
 export interface SwarmPeerSignalingClientOptions {
   apiBaseUrl: string;

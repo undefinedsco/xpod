@@ -4,7 +4,18 @@ import {
   createDataPlaneSecret,
   decodeDataPlaneSecret,
 } from '../../edge/reachability/P2PDataPlaneCrypto';
-import type { P2PSessionOwner } from '../../edge/reachability/types';
+import {
+  SWARM_PEER_SIGNAL_TYPES,
+  type DrainPeerSignalsResult,
+  type JoinPeerSessionResult,
+  type LeavePeerSessionResult,
+  type P2PSessionOwner,
+  type SwarmPeerFallbackDescriptor,
+  type SwarmPeerInfo,
+  type SwarmPeerRole,
+  type SwarmPeerSignalFrame,
+  type SwarmPeerSignalType,
+} from '../../edge/reachability/types';
 import { isSolidAuth, type AuthContext, type SolidAuthContext } from '../auth/AuthContext';
 import type { StoreContext } from '../chatkit/store';
 import type { TaskRecordData, TaskStore } from '../tasks/store';
@@ -19,14 +30,17 @@ export const DEFAULT_MAX_ACTIVE_PEER_SESSIONS = 1024;
 export const DEFAULT_PEER_SESSION_TTL_MS = 120_000;
 export const DEFAULT_MAX_ANCESTOR_DEPTH = 12;
 
-export const SWARM_PEER_SIGNAL_TYPES = ['offer', 'answer', 'ice', 'endpoint', 'bye'] as const;
-export type SwarmPeerSignalType = (typeof SWARM_PEER_SIGNAL_TYPES)[number];
-
-export type SwarmPeerRole = 'owner' | 'superagent' | 'worker' | 'sibling_worker';
-
-export type SwarmPeerFallbackDescriptor =
-  | { kind: 'local-worker-message'; path: string }
-  | { kind: 'frp'; hint?: string };
+export {
+  SWARM_PEER_SIGNAL_TYPES,
+  type DrainPeerSignalsResult,
+  type JoinPeerSessionResult,
+  type LeavePeerSessionResult,
+  type SwarmPeerFallbackDescriptor,
+  type SwarmPeerInfo,
+  type SwarmPeerRole,
+  type SwarmPeerSignalFrame,
+  type SwarmPeerSignalType,
+};
 
 export interface SwarmPeerCapabilityClaims {
   sessionId: string;
@@ -51,26 +65,6 @@ export interface SwarmPeerCapabilityVerificationExpected {
 export type SwarmPeerCapabilityVerificationResult =
   | { valid: true; claims: SwarmPeerCapabilityClaims }
   | { valid: false; reason: string };
-
-export interface SwarmPeerInfo {
-  peerId: string;
-  peerRole: SwarmPeerRole;
-  fingerprint?: string;
-  publicKey?: string;
-  joinedAt: string;
-}
-
-export interface SwarmPeerSignalFrame {
-  seq: number;
-  sessionId: string;
-  runId: string;
-  fromPeerId: string;
-  fromRole: SwarmPeerRole;
-  toPeerId: string;
-  type: SwarmPeerSignalType;
-  payload: unknown;
-  at: string;
-}
 
 export interface OwnerInterventionEvent {
   webId: string;
@@ -127,17 +121,6 @@ export interface JoinPeerSessionInput {
   context?: StoreContext;
 }
 
-export interface JoinPeerSessionResult {
-  sessionId: string;
-  runId: string;
-  peerId: string;
-  peerRole: SwarmPeerRole;
-  peerCapability: string;
-  expiresAt: string;
-  peers: SwarmPeerInfo[];
-  fallback: SwarmPeerFallbackDescriptor;
-}
-
 export interface SendPeerSignalInput {
   runId: string;
   sessionId: string;
@@ -158,30 +141,12 @@ export interface DrainPeerSignalsInput {
   peerCapability?: string;
 }
 
-export interface DrainPeerSignalsResult {
-  sessionId: string;
-  runId: string;
-  peerId: string;
-  nextCursor: number;
-  signals: SwarmPeerSignalFrame[];
-  peers: SwarmPeerInfo[];
-  fallback: SwarmPeerFallbackDescriptor;
-}
-
 export interface LeavePeerSessionInput {
   runId: string;
   sessionId: string;
   peerId: string;
   auth?: AuthContext;
   peerCapability?: string;
-}
-
-export interface LeavePeerSessionResult {
-  sessionId: string;
-  runId: string;
-  peerId: string;
-  closed: boolean;
-  notifiedPeers: string[];
 }
 
 export interface SignalSubscriptionHandle {

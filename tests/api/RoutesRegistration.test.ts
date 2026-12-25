@@ -232,6 +232,7 @@ describe('registerRoutes mode wiring', () => {
       // The Pod invocation proxy takes the SuperAgent host at registration time; wiring only
       // needs the dependency, not a live host.
       superAgentHost: {},
+      swarmPeerSignalingService: {},
       ...overrides.services,
     };
 
