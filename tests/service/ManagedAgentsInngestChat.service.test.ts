@@ -732,10 +732,9 @@ describe('Managed Agents inline Chat backend', () => {
       RunStepType.CREATED,
       RunStepType.STARTED,
       RunStepType.TEXT_DELTA,
-      RunStepType.TEXT_DELTA,
       RunStepType.COMPLETED,
     ]);
-    expect(events[2].data).toEqual({ delta: `workspace:${workspaceRef}:` });
+    expect(events[2].data).toEqual({ delta: `workspace:${workspaceRef}:persist run facts` });
   });
 
   it('continues inline execution for an established thread without a queued delivery', async () => {
@@ -903,6 +902,9 @@ describe('Managed Agents inline Chat backend', () => {
     const running = await store.loadRun(runId, context);
     running.cancelRequestedAt = nowTimestamp();
     await store.saveRun(running, context);
+    while (!driver.inputs[0].signal?.aborted) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     driver.release();
     await stream;
 

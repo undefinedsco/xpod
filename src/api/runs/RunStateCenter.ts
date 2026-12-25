@@ -282,6 +282,7 @@ export class RunStateCenter<TContext = StoreContext> {
     const cancellation = await this.checkCancellation(run, threadRef, assistantState, context);
     if (cancellation) {
       yield { type: 'item_done', item: cancellation };
+      yield { type: 'error', code: 'runtime_cancelled', message: 'Run cancellation requested' };
       return;
     }
 
@@ -525,6 +526,7 @@ export class RunStateCenter<TContext = StoreContext> {
     const cancellation = await this.checkCancellation(run, threadRef, assistantState, context);
     if (cancellation) {
       yield { type: 'item_done', item: cancellation };
+      yield { type: 'error', code: 'runtime_cancelled', message: 'Run cancellation requested' };
       return;
     }
 
