@@ -118,7 +118,7 @@ import { ApiServer } from '../ApiServer';
 import { ChatKitService } from '../chatkit/service';
 import { PodChatKitStore, type PodChatKitStoreOptions } from '../chatkit/pod-store';
 import { VercelAiProvider } from '../chatkit/ai-provider';
-import { createMatrixStorageVerifier, PodMatrixStore, SqlMatrixRoomDirectory } from '../matrix';
+import { createMatrixStorageVerifier, PodMatrixStore, SqlMatrixRoomDirectory, SqlMatrixRoomInviteStore, type MatrixRoomInviteStore } from '../matrix';
 import { ClientReconcilerCoordinator, ServerGroupReconcilerService } from '../reconciler';
 import { AgentRuntimeRegistry } from '../runs/AgentRuntimeRegistry';
 import { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBackend';
@@ -1083,6 +1083,10 @@ export function registerCommonServices(
       return new ClientReconcilerCoordinator({
         redisUrl: config.redisUrl,
       });
+    }).singleton(),
+
+    matrixInviteStore: asFunction(({ db }: ApiContainerCradle) => {
+      return new SqlMatrixRoomInviteStore(db);
     }).singleton(),
 
     matrixStore: asFunction(({ db, ownerPodAccess, podLookupRepo, serverGroupReconcilerService }: ApiContainerCradle) => {

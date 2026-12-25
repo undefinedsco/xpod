@@ -56,7 +56,7 @@ import type { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
 import type { TaskAuthBindingService, TaskService, InngestTaskScheduler } from '../tasks';
 import type { TaskServiceOptions } from '../tasks/TaskService';
 import type { LocalRunDeliveryHandlerOptions } from '../handlers/LocalRunDeliveryHandler';
-import type { PodMatrixStore } from '../matrix';
+import type { MatrixRoomInviteStore, PodMatrixStore } from '../matrix';
 import type { ClientReconcilerCoordinator, ServerGroupReconcilerService } from '../reconciler';
 import type { AuthMode } from '../../authorization/AuthMode';
 import type { RdfEngineLike } from '../../storage/rdf';
@@ -425,6 +425,7 @@ export interface ApiContainerCradle {
   chatKitService: ChatKitService<StoreContext>;
   systemNotificationRuntime: import('../handlers/SystemNotificationHandler').SystemNotificationRuntimeHandle;
   matrixStore: PodMatrixStore;
+  matrixInviteStore: MatrixRoomInviteStore;
   clientReconcilerCoordinator: ClientReconcilerCoordinator;
   serverGroupReconcilerService: ServerGroupReconcilerService;
   providerRegistry: ProviderRegistry;
