@@ -50,6 +50,7 @@ import type { InstalledTaskScheduleProvider, InstalledTaskDevices } from '../run
 import type { PodAgentProfileResolver } from '../runs/AgentProfileResolver';
 import type { SuperAgentHost } from '../runs/SuperAgentHost';
 import type { StaleRunWatchdog } from '../runs/StaleRunWatchdog';
+import type { SwarmPeerSignalingService } from '../runs/SwarmPeerSignalingService';
 import type { RunContextRetriever } from '../runs/RunExecutionBackend';
 import type { EmbeddedInngestRuntimeConfig } from '../runs/EmbeddedInngestService';
 import type { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
@@ -414,6 +415,7 @@ export interface ApiContainerCradle {
   rdfSearchReconciliationRepository: RdfSearchReconciliationRepository;
   agentProfileResolver: PodAgentProfileResolver<StoreContext>;
   superAgentHost: SuperAgentHost<StoreContext>;
+  swarmPeerSignalingService: SwarmPeerSignalingService;
   managedDeviceSuperAgentHost?: SuperAgentHost<StoreContext>;
   runExecutionBackend: InlineRunExecutionBackend;
   taskAuthBindingService: TaskAuthBindingService<StoreContext>;

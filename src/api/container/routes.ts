@@ -40,6 +40,7 @@ import type { StoreContext } from '../chatkit/store';
 import type { TaskService } from '../tasks/TaskService';
 import type { InstalledTaskDevices } from '../runs/InstalledTaskDevices';
 import { registerRunRoutes } from '../handlers/RunHandler';
+import { registerSwarmPeerSignalingRoutes } from '../handlers/SwarmPeerSignalingHandler';
 import { registerPodInvocationProxyRoutes } from '../handlers/PodInvocationProxyHandler';
 import { registerLocalRunDeliveryRoute, type LocalRunDeliveryHandlerOptions } from '../handlers/LocalRunDeliveryHandler';
 import { registerMatrixRoutes } from '../handlers/MatrixHandler';
@@ -352,6 +353,9 @@ function registerSharedRoutes(
         open: input => installedPiRecovery(input),
       },
     } : {}),
+  });
+  registerSwarmPeerSignalingRoutes(server, {
+    service: container.resolve('swarmPeerSignalingService'),
   });
   const taskDevices = container.resolve('installedTaskDevices', { allowUnregistered: true });
   const managedDeviceTaskService = container.resolve('managedDeviceTaskService');
