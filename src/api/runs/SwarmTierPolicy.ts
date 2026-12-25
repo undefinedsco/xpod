@@ -1,6 +1,6 @@
 export type SwarmWorkerRole = 'builder' | 'verifier' | 'scout';
 
-export type SwarmModelTier = 'deepseek' | 'hydrogen' | 'fast' | 'balanced' | 'strong';
+export type SwarmModelTier = 'deepseek' | 'hydrogen' | 'helium' | 'neon' | 'carbon' | 'fast' | 'balanced' | 'strong';
 
 export interface SwarmTierDescriptor {
   readonly id: string;
@@ -62,22 +62,37 @@ const DEFAULT_TIERS: readonly SwarmTierDescriptor[] = [
   {
     id: 'hydrogen',
     description: 'Low-latency Hydrogen / Flash worker & verification tier',
-    modelMatchers: ['hydrogen', 'gemini-3-flash', 'gemini-2.5-flash', 'flash', 'deepseek-v4.1-flash'],
+    modelMatchers: ['gemini-4-hydrogen-medium', 'hydrogen', 'gemini-3-flash', 'gemini-2.5-flash', 'flash', 'deepseek-v4.1-flash'],
+  },
+  {
+    id: 'helium',
+    description: 'Fast Helium subagent tier for scouting, triage, and lightweight verification',
+    modelMatchers: ['gemini-helium-medium', 'gemini-helium-low', 'gemini-helium-high', 'gemini-helium', 'helium'],
+  },
+  {
+    id: 'neon',
+    description: 'High-capability Neon reasoning and implementation tier',
+    modelMatchers: ['gemini-4-neon-high', 'gemini-4-neon-medium', 'gemini-4-neon-low', 'gemini-4-neon', 'neon'],
+  },
+  {
+    id: 'carbon',
+    description: 'Balanced Carbon engineering and review tier',
+    modelMatchers: ['gemini-4-carbon-high', 'gemini-4-carbon-medium', 'gemini-4-carbon-low', 'gemini-4-carbon', 'carbon'],
   },
   {
     id: 'fast',
     description: 'Fastest low-cost model available for scouting and triage',
-    modelMatchers: ['flash-lite', 'hydrogen', 'deepseek-v4.1-flash', 'flash', 'mini', 'haiku', 'deepseek'],
+    modelMatchers: ['flash-lite', 'gemini-helium-low', 'gemini-helium-medium', 'helium', 'hydrogen', 'deepseek-v4.1-flash', 'flash', 'mini', 'haiku', 'deepseek'],
   },
   {
     id: 'balanced',
     description: 'Balanced general-purpose implementation tier',
-    modelMatchers: ['deepseek-v4', 'deepseek-chat', 'hydrogen', 'sonnet', 'gemini-2.5-pro', 'gpt-5'],
+    modelMatchers: ['deepseek-v4', 'deepseek-chat', 'gemini-helium-medium', 'gemini-4-carbon-medium', 'hydrogen', 'sonnet', 'gemini-2.5-pro', 'gpt-5'],
   },
   {
     id: 'strong',
     description: 'High-reasoning tier for complex architecture and deep review',
-    modelMatchers: ['deepseek-reasoner', 'opus', 'gemini-3-pro', 'gemini-2.5-pro', 'o3', 'pro'],
+    modelMatchers: ['deepseek-reasoner', 'gemini-4-neon-high', 'claude-opus-5-5-high', 'opus', 'gemini-4-carbon-high', 'gemini-3-pro', 'gemini-2.5-pro', 'o3', 'pro'],
   },
 ];
 
