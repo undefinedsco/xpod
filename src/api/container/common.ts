@@ -42,6 +42,7 @@ import { createInstalledLocalPiExecution, localPiStorageRoot } from '../runs/cre
 import { InstalledAcpDevices, nativeAcpDeviceStorageRoot } from '../runs/InstalledAcpDevices';
 import { createRunModelAccessOpener } from '../runs/RunModelAccess';
 import { createAcpSuperAgentControlResolver } from '../runs/SuperAgentControlContext';
+import { extractAcpWorkerTaskPolicy } from '../runs/LocalAcpRunDevice';
 import { bundledXpodCli } from '../runs/XpodCliShim';
 import { createSystemNotificationRuntime } from '../handlers/SystemNotificationHandler';
 import { InstalledTaskDevices } from '../runs/InstalledTaskDevices';
@@ -128,6 +129,7 @@ import { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
 import { RunLiveStepBuffer } from '../runs/RunLiveStepBuffer';
 import { SuperAgentHost } from '../runs/SuperAgentHost';
 import { StaleRunWatchdog } from '../runs/StaleRunWatchdog';
+import { SwarmPeerSignalingService } from '../runs/SwarmPeerSignalingService';
 import {
   InngestTaskScheduler,
   TaskAuthBindingKind,
@@ -255,6 +257,7 @@ type RunFinishedHandler = NonNullable<PodChatKitStoreOptions['onRunFinished']>;
 /** Every terminal Run ends here: the SuperAgent host of its own store first, then the owner's notification. */
 function runFinishedHandler(cradle: ApiContainerCradle, host: () => SuperAgentHost<StoreContext>): RunFinishedHandler {
   return async (event, context) => {
+    cradle.swarmPeerSignalingService.evictSessionsForRun(event.runId);
     await host().handleRunFinished(event, context);
     if (event.webId && (event.status === 'completed' || event.status === 'failed')) {
       const isCompleted = event.status === 'completed';
@@ -1064,6 +1067,12 @@ export function registerCommonServices(
           await bindings.resolveRunContext(task.authBinding.id, context)),
         ...(resolveSuperAgentControl ? { resolveSuperAgentControl } : {}),
         ...(openModelAccess ? { openModelAccess } : {}),
+        resolveTaskPolicy: async ({ taskId, context }) => {
+          const task = await (pod.loadCommittedTask
+            ? pod.loadCommittedTask(taskId, context)
+            : pod.loadTask(taskId, context));
+          return extractAcpWorkerTaskPolicy(task?.metadata);
+        },
       });
     }).singleton(),
 
@@ -1154,6 +1163,13 @@ export function registerCommonServices(
     }).singleton(),
 
     superAgentHost: asFunction((cradle: ApiContainerCradle) => createSuperAgentHost(cradle)).singleton(),
+
+    swarmPeerSignalingService: asFunction((cradle: ApiContainerCradle) => {
+      return new SwarmPeerSignalingService({
+        runStore: cradle.chatKitStore,
+        taskStore: cradle.chatKitStore,
+      });
+    }).singleton(),
 
     managedDeviceSuperAgentHost: asFunction((cradle: ApiContainerCradle) => {
       const authority = cradle.config.managedRunPodAuthority;

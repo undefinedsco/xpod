@@ -97,6 +97,7 @@ export class InstalledAcpDevices {
     authorizeScheduledTask(task: Pick<TaskRecordData, 'authBinding'>, context: StoreContext): Promise<boolean>;
     resolveSuperAgentControl?: LocalAcpRunDeviceOptions['resolveSuperAgentControl'];
     openModelAccess?: LocalAcpRunDeviceOptions['openModelAccess'];
+    resolveTaskPolicy?: LocalAcpRunDeviceOptions['resolveTaskPolicy'];
   }) {}
 
   public start(replayEvent?: ReplayTaskEvent, reconcilePairings?: (signal: AbortSignal) => Promise<void>): void {
@@ -532,6 +533,7 @@ export class InstalledAcpDevices {
       },
       ...(this.options.resolveSuperAgentControl ? { resolveSuperAgentControl: this.options.resolveSuperAgentControl } : {}),
       ...(this.options.openModelAccess ? { openModelAccess: this.options.openModelAccess } : {}),
+      ...(this.options.resolveTaskPolicy ? { resolveTaskPolicy: this.options.resolveTaskPolicy } : {}),
     }).catch(error => {
       this.devices.delete(key);
       if (error instanceof LocalStorageLockBusyError) return undefined;
