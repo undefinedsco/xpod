@@ -1,0 +1,757 @@
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import type { Argv, CommandModule } from 'yargs';
+import {
+  authenticatedFetch,
+  loadCredentials,
+  normalizeGatewayBaseUrl,
+  normalizePodBaseUrl,
+  requireAuthContext,
+  resolveGatewayClient,
+  type CliAuthContext,
+  type StoredCredentials,
+} from '@undefineds.co/xpod-client';
+import {
+  createDefaultHostHarnessRegistry,
+  DEFAULT_MAX_MESSAGES,
+  DEFAULT_SCAN_LIMIT,
+  redactSecrets,
+  type HostHarnessScannerRegistry,
+  type HostHarnessSessionSummary,
+  type HostHarnessSyncBatch,
+} from '../lib/host-sessions';
+import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output';
+
+const HOST_SESSIONS_SYNC_PATH = '/api/host-sessions/sync';
+const HOST_SESSIONS_LIST_PATH = '/api/host-sessions';
+const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
+const DEFAULT_WATCH_INTERVAL_SEC = 30;
+const MAX_SYNC_BATCH_SIZE = 100;
+
+export interface HostSessionsClientDeps {
+  registry?: HostHarnessScannerRegistry;
+  fetchImpl?: typeof fetch;
+  env?: Record<string, string | undefined>;
+  loadCredentialsImpl?: () => StoredCredentials | null;
+  requireAuthContextImpl?: (options?: { url?: string }) => Promise<CliAuthContext>;
+  resolveGatewayClientImpl?: typeof resolveGatewayClient;
+  hostnameImpl?: () => string;
+  nowImpl?: () => Date;
+  sleepImpl?: (ms: number) => Promise<void>;
+  homeDir?: string;
+}
+
+export interface SessionsScanOptions extends HostSessionsClientDeps {
+  harness?: string;
+  cwd?: string;
+  limit?: number;
+  withMessages?: boolean;
+  maxMessages?: number;
+}
+
+export interface SessionsSyncOptions extends HostSessionsClientDeps {
+  harness?: string;
+  cwd?: string;
+  limit?: number;
+  withMessages?: boolean;
+  metadataOnly?: boolean;
+  maxMessages?: number;
+  url?: string;
+  podUrl?: string;
+  hostName?: string;
+  deviceId?: string;
+  dryRun?: boolean;
+  watch?: boolean;
+  intervalSec?: number;
+  fingerprints?: Map<string, string>;
+  signal?: AbortSignal;
+  maxIterations?: number;
+}
+
+export interface SessionsListOptions extends HostSessionsClientDeps {
+  harness?: string;
+  host?: string;
+  limit?: number;
+  url?: string;
+  podUrl?: string;
+}
+
+export interface SessionsSyncResult {
+  hostId: string;
+  hostName: string;
+  deviceId: string;
+  syncedAt: string;
+  dryRun: boolean;
+  scanned: number;
+  skippedUnchanged: number;
+  uploaded: number;
+  url?: string;
+  podUrl?: string;
+  sessions: HostHarnessSessionSummary[];
+  serverResult?: unknown;
+}
+
+export function resolveHostDeviceId(options: {
+  explicitDeviceId?: string;
+  hostId: string;
+  env?: Record<string, string | undefined>;
+  homeDir?: string;
+}): string {
+  const explicit = options.explicitDeviceId?.trim();
+  if (explicit) return explicit;
+  const env = options.env ?? process.env;
+  const fromEnv = env.XPOD_DEVICE_ID?.trim();
+  if (fromEnv) return fromEnv;
+  const homeDir = options.homeDir?.trim() || os.homedir();
+  const candidates = [
+    path.join(homeDir, '.xpod', 'device.json'),
+    path.join(homeDir, '.xpod', 'identity.json'),
+  ];
+  for (const filePath of candidates) {
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+      if (typeof parsed.deviceId === 'string' && parsed.deviceId.trim()) {
+        return parsed.deviceId.trim();
+      }
+      if (typeof parsed.nodeId === 'string' && parsed.nodeId.trim()) {
+        return parsed.nodeId.trim();
+      }
+    } catch {
+      // Optional local Xpod device config may not exist.
+    }
+  }
+  return options.hostId;
+}
+
+export function deriveHostId(hostname: string, username?: string): string {
+  const normalizedHost = hostname.trim().toLowerCase() || 'localhost';
+  const normalizedUser = (username ?? safeUsername()).trim().toLowerCase();
+  const digest = createHash('sha256')
+    .update(`${normalizedHost}:${normalizedUser}`)
+    .digest('hex')
+    .slice(0, 16);
+  return `host_${digest}`;
+}
+
+function safeUsername(): string {
+  try {
+    return os.userInfo().username;
+  } catch {
+    return process.env.USER ?? process.env.USERNAME ?? 'host';
+  }
+}
+
+export function sessionFingerprint(session: Pick<HostHarnessSessionSummary, 'nativeSessionId' | 'updatedAt' | 'messageCount'>): string {
+  return `${session.nativeSessionId}\0${session.updatedAt}\0${session.messageCount}`;
+}
+
+export function sessionFingerprintKey(session: Pick<HostHarnessSessionSummary, 'harnessId' | 'nativeSessionId'>): string {
+  return `${session.harnessId}:${session.nativeSessionId}`;
+}
+
+export function parseHarnessIds(raw?: string): string[] | undefined {
+  if (!raw?.trim()) return undefined;
+  const ids = raw
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+  return ids.length > 0 ? [...new Set(ids)] : undefined;
+}
+
+function normalizePositiveInt(value: number | undefined, fallback: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return fallback;
+  }
+  return Math.min(Math.floor(value), max);
+}
+
+function requireSignedInHint(): CliCommandError {
+  return new CliCommandError('auth_required', 'Not signed in. Run "xpod login --device" first.', 2);
+}
+
+function hasExplicitTokenEnv(env: Record<string, string | undefined>): boolean {
+  return Boolean(
+    env.XPOD_INVOCATION_TOKEN?.trim()
+    || env.XPOD_AGENT_TOKEN?.trim()
+    || env.XPOD_AGENT_CREDENTIAL_FILE?.trim(),
+  );
+}
+
+async function resolveStrictGatewayTarget(
+  deps: HostSessionsClientDeps,
+  urlOverride: string | undefined,
+  podUrlOverride: string | undefined,
+): Promise<{ origin: string; podUrl: string; token: string; fetchImpl: typeof fetch; webId?: string }> {
+  const env = deps.env ?? process.env;
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const resolveClient = deps.resolveGatewayClientImpl ?? resolveGatewayClient;
+
+  if (hasExplicitTokenEnv(env)) {
+    const client = await resolveClient({
+      url: urlOverride,
+      podUrl: podUrlOverride,
+      env,
+      fetchImpl,
+    });
+    const origin = normalizeGatewayBaseUrl(urlOverride?.trim() || client.transportOrigin || env.XPOD_GATEWAY_URL?.trim() || client.podUrl);
+    return {
+      origin,
+      podUrl: client.podUrl,
+      token: client.token,
+      fetchImpl,
+    };
+  }
+
+  const loadCreds = deps.loadCredentialsImpl ?? loadCredentials;
+  const requireAuth = deps.requireAuthContextImpl ?? requireAuthContext;
+  const stored = loadCreds();
+  if (!stored) {
+    throw requireSignedInHint();
+  }
+  let auth: CliAuthContext;
+  try {
+    // Always exchange tokens against the stored issuer, never an arbitrary --url override.
+    auth = await requireAuth({ url: stored.url });
+  } catch (error) {
+    if (error instanceof CliCommandError && error.code === 'auth_required') {
+      throw requireSignedInHint();
+    }
+    throw error;
+  }
+
+  const client = await resolveClient({
+    url: urlOverride?.trim() || auth.baseUrl,
+    podUrl: podUrlOverride?.trim() || auth.podRoot,
+    token: auth.accessToken,
+    env,
+    fetchImpl,
+  });
+  const origin = normalizeGatewayBaseUrl(urlOverride?.trim() || client.transportOrigin || auth.baseUrl);
+  return {
+    origin,
+    podUrl: normalizePodBaseUrl(podUrlOverride?.trim() || auth.podRoot),
+    token: client.token,
+    fetchImpl,
+    webId: auth.webId,
+  };
+}
+
+async function callGatewayJson(
+  fetchImpl: typeof fetch,
+  targetUrl: string,
+  token: string,
+  podUrl: string,
+  init: RequestInit,
+): Promise<unknown> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'X-Xpod-Pod-Url': podUrl,
+    ...(init.headers as Record<string, string> | undefined),
+  };
+
+  let response: Response;
+  try {
+    if (fetchImpl !== fetch) {
+      headers.Authorization = `Bearer ${token}`;
+      response = await fetchImpl(targetUrl, {
+        ...init,
+        headers,
+        cache: 'no-store',
+        redirect: 'error',
+        signal: init.signal ?? AbortSignal.timeout(DEFAULT_HTTP_TIMEOUT_MS),
+      });
+    } else {
+      response = await authenticatedFetch(targetUrl, token, {
+        ...init,
+        headers,
+        cache: 'no-store',
+        redirect: 'error',
+        signal: init.signal ?? AbortSignal.timeout(DEFAULT_HTTP_TIMEOUT_MS),
+      });
+    }
+  } catch (error) {
+    const msg = redactSecrets(error instanceof Error ? error.message : String(error));
+    throw new CliCommandError('network_error', `Request to ${targetUrl} failed: ${msg}`, 1);
+  }
+
+  const rawText = await response.text();
+  let parsed: unknown;
+  if (rawText.trim()) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = undefined;
+    }
+  }
+
+  if (!response.ok) {
+    const errMessage = parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
+      ? redactSecrets((parsed as { error: string }).error)
+      : `HTTP ${response.status}`;
+    const code = response.status === 401
+      ? 'auth_required'
+      : response.status === 403
+        ? 'forbidden'
+        : 'api_error';
+    throw new CliCommandError(code, `Host session API error (${response.status}): ${errMessage}`, 1, { status: response.status });
+  }
+
+  return parsed;
+}
+
+export async function executeSessionsScan(options: SessionsScanOptions = {}): Promise<{
+  sessions: HostHarnessSessionSummary[];
+  count: number;
+  harnesses: string[];
+}> {
+  const registry = options.registry ?? createDefaultHostHarnessRegistry();
+  const harnessIds = parseHarnessIds(options.harness);
+  const limit = normalizePositiveInt(options.limit, DEFAULT_SCAN_LIMIT, 200);
+  const maxMessages = normalizePositiveInt(options.maxMessages, DEFAULT_MAX_MESSAGES, 200);
+  const sessions = await registry.scan({
+    homeDir: options.homeDir,
+    cwd: options.cwd,
+    limit,
+    withMessages: options.withMessages === true,
+    maxMessages,
+    harnessIds,
+  });
+
+  return {
+    sessions,
+    count: sessions.length,
+    harnesses: registry.list().map((scanner) => scanner.id),
+  };
+}
+
+export async function executeSessionsSync(options: SessionsSyncOptions = {}): Promise<SessionsSyncResult> {
+  const registry = options.registry ?? createDefaultHostHarnessRegistry();
+  const harnessIds = parseHarnessIds(options.harness);
+  const limit = normalizePositiveInt(options.limit, DEFAULT_SCAN_LIMIT, MAX_SYNC_BATCH_SIZE);
+  const maxMessages = normalizePositiveInt(options.maxMessages, DEFAULT_MAX_MESSAGES, 50);
+  const withMessages = options.metadataOnly ? false : options.withMessages !== false;
+  const hostname = (options.hostnameImpl ?? os.hostname)();
+  const hostName = options.hostName?.trim() || hostname || 'localhost';
+  const hostId = deriveHostId(hostname);
+  const deviceId = resolveHostDeviceId({
+    explicitDeviceId: options.deviceId,
+    hostId,
+    env: options.env,
+    homeDir: options.homeDir,
+  });
+  const syncedAt = (options.nowImpl ?? (() => new Date()))().toISOString();
+
+  const scanned = await registry.scan({
+    homeDir: options.homeDir,
+    cwd: options.cwd,
+    limit,
+    withMessages,
+    maxMessages,
+    harnessIds,
+  });
+
+  const fingerprints = options.fingerprints;
+  const changed: HostHarnessSessionSummary[] = [];
+  let skippedUnchanged = 0;
+
+  for (const session of scanned) {
+    if (fingerprints) {
+      const key = sessionFingerprintKey(session);
+      const fp = sessionFingerprint(session);
+      if (fingerprints.get(key) === fp) {
+        skippedUnchanged += 1;
+        continue;
+      }
+    }
+    changed.push(session);
+  }
+
+  if (options.dryRun) {
+    return {
+      hostId,
+      hostName,
+      deviceId,
+      syncedAt,
+      dryRun: true,
+      scanned: scanned.length,
+      skippedUnchanged,
+      uploaded: 0,
+      sessions: changed,
+    };
+  }
+
+  if (changed.length === 0) {
+    return {
+      hostId,
+      hostName,
+      deviceId,
+      syncedAt,
+      dryRun: false,
+      scanned: scanned.length,
+      skippedUnchanged,
+      uploaded: 0,
+      sessions: [],
+    };
+  }
+
+  const target = await resolveStrictGatewayTarget(options, options.url, options.podUrl);
+  const batch: HostHarnessSyncBatch = {
+    hostId,
+    hostName,
+    deviceId,
+    syncedAt,
+    sessions: changed,
+  };
+
+  const serverResult = await callGatewayJson(
+    target.fetchImpl,
+    `${target.origin}${HOST_SESSIONS_SYNC_PATH}`,
+    target.token,
+    target.podUrl,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(batch),
+      ...(options.signal ? { signal: options.signal } : {}),
+    },
+  );
+
+  if (fingerprints) {
+    for (const session of changed) {
+      fingerprints.set(sessionFingerprintKey(session), sessionFingerprint(session));
+    }
+  }
+
+  return {
+    hostId,
+    hostName,
+    deviceId,
+    syncedAt,
+    dryRun: false,
+    scanned: scanned.length,
+    skippedUnchanged,
+    uploaded: changed.length,
+    url: target.origin,
+    podUrl: target.podUrl,
+    sessions: changed,
+    serverResult,
+  };
+}
+
+export async function executeSessionsSyncWatch(
+  options: SessionsSyncOptions,
+  onCycle?: (result: SessionsSyncResult) => void,
+): Promise<SessionsSyncResult[]> {
+  const fingerprints = options.fingerprints ?? new Map<string, string>();
+  const intervalSec = normalizePositiveInt(options.intervalSec, DEFAULT_WATCH_INTERVAL_SEC, 3_600);
+  const sleepImpl = options.sleepImpl ?? ((ms: number) => sleep(ms));
+  const results: SessionsSyncResult[] = [];
+  let iteration = 0;
+
+  while (!options.signal?.aborted) {
+    const result = await executeSessionsSync({ ...options, fingerprints });
+    results.push(result);
+    onCycle?.(result);
+    iteration += 1;
+    if (options.maxIterations !== undefined && iteration >= options.maxIterations) {
+      break;
+    }
+    if (options.signal?.aborted) break;
+    await sleepImpl(intervalSec * 1_000);
+  }
+
+  return results;
+}
+
+export async function executeSessionsList(options: SessionsListOptions = {}): Promise<{
+  url: string;
+  podUrl: string;
+  sessions: unknown[];
+  raw: unknown;
+}> {
+  const target = await resolveStrictGatewayTarget(options, options.url, options.podUrl);
+  const params = new URLSearchParams();
+  if (options.harness?.trim()) params.set('harness', options.harness.trim());
+  if (options.host?.trim()) params.set('host', options.host.trim());
+  if (typeof options.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0) {
+    params.set('limit', String(Math.min(Math.floor(options.limit), 200)));
+  }
+  const query = params.toString();
+  const endpoint = `${target.origin}${HOST_SESSIONS_LIST_PATH}${query ? `?${query}` : ''}`;
+
+  const raw = await callGatewayJson(target.fetchImpl, endpoint, target.token, target.podUrl, {
+    method: 'GET',
+  });
+  const sessions = raw && typeof raw === 'object' && Array.isArray((raw as { sessions?: unknown }).sessions)
+    ? (raw as { sessions: unknown[] }).sessions
+    : [];
+
+  return {
+    url: target.origin,
+    podUrl: target.podUrl,
+    sessions,
+    raw,
+  };
+}
+
+function formatHumanSessionSummary(session: HostHarnessSessionSummary): string {
+  const model = session.model ? ` [${session.model}]` : '';
+  const msgs = `${session.messageCount} msgs`;
+  return `- [${session.harnessId}] ${session.title}${model} (${msgs}, ${session.status}, ${session.updatedAt})`;
+}
+
+export const sessionsCommand: CommandModule = {
+  command: 'sessions <operation>',
+  describe: 'Scan local host AI harness sessions and sync them into your Pod for LinX',
+  builder: (yargs: Argv) => yargs
+    .version(false)
+    .command(
+      'scan',
+      'Scan local host harness session logs offline (read-only)',
+      (parser) => parser
+        .version(false)
+        .option('harness', {
+          type: 'string',
+          description: 'Comma-separated harness ids (e.g. claude-code,codex,antigravity,opencode,pi)',
+        })
+        .option('cwd', {
+          type: 'string',
+          description: 'Filter sessions matching working directory prefix',
+        })
+        .option('limit', {
+          type: 'number',
+          default: DEFAULT_SCAN_LIMIT,
+          description: 'Maximum number of sessions to return',
+        })
+        .option('with-messages', {
+          type: 'boolean',
+          default: false,
+          description: 'Include bounded secret-redacted message history',
+        })
+        .option('max-messages', {
+          type: 'number',
+          default: DEFAULT_MAX_MESSAGES,
+          description: 'Maximum recent messages per session when --with-messages is set',
+        })
+        .option('json', {
+          type: 'boolean',
+          default: false,
+          description: 'Output CLI JSON envelope',
+        }),
+      async (argv) => {
+        try {
+          const result = await executeSessionsScan({
+            harness: argv.harness,
+            cwd: argv.cwd,
+            limit: argv.limit,
+            withMessages: argv['with-messages'],
+            maxMessages: argv['max-messages'],
+          });
+          if (argv.json) {
+            writeJsonResult(result);
+            return;
+          }
+          if (result.sessions.length === 0) {
+            console.log('No host harness sessions found.');
+            return;
+          }
+          console.log(`Found ${result.count} session(s):`);
+          for (const session of result.sessions) {
+            console.log(formatHumanSessionSummary(session));
+          }
+        } catch (error) {
+          handleCliError(error, argv.json === true);
+        }
+      },
+    )
+    .command(
+      'sync',
+      'Scan local host harness sessions and sync them to your Pod',
+      (parser) => parser
+        .version(false)
+        .option('harness', {
+          type: 'string',
+          description: 'Comma-separated harness ids to sync',
+        })
+        .option('cwd', {
+          type: 'string',
+          description: 'Filter sessions matching working directory prefix',
+        })
+        .option('limit', {
+          type: 'number',
+          default: DEFAULT_SCAN_LIMIT,
+          description: 'Maximum number of sessions to sync per cycle',
+        })
+        .option('with-messages', {
+          type: 'boolean',
+          default: true,
+          description: 'Include recent secret-redacted messages (use --no-messages or --metadata-only to sync metadata only)',
+        })
+        .option('metadata-only', {
+          type: 'boolean',
+          default: false,
+          description: 'Sync rich session metadata index without uploading message bodies',
+        })
+        .option('max-messages', {
+          type: 'number',
+          default: DEFAULT_MAX_MESSAGES,
+          description: 'Maximum recent messages per session',
+        })
+        .option('watch', {
+          type: 'boolean',
+          default: false,
+          description: 'Continuously scan and sync changed sessions',
+        })
+        .option('interval', {
+          type: 'number',
+          default: DEFAULT_WATCH_INTERVAL_SEC,
+          description: 'Watch polling interval in seconds',
+        })
+        .option('url', {
+          alias: 'u',
+          type: 'string',
+          description: 'Gateway base URL override',
+        })
+        .option('pod-url', {
+          type: 'string',
+          description: 'Solid Pod base URL override',
+        })
+        .option('host-name', {
+          type: 'string',
+          description: 'Friendly display name for this host',
+        })
+        .option('device-id', {
+          type: 'string',
+          description: 'Stable device identifier override (defaults to XPOD_DEVICE_ID, ~/.xpod/device.json, or host fingerprint)',
+        })
+        .option('dry-run', {
+          type: 'boolean',
+          default: false,
+          description: 'Scan and redact locally without uploading to Pod',
+        })
+        .option('json', {
+          type: 'boolean',
+          default: false,
+          description: 'Output CLI JSON envelope',
+        }),
+      async (argv) => {
+        try {
+          const baseOptions: SessionsSyncOptions = {
+            harness: argv.harness,
+            cwd: argv.cwd,
+            limit: argv.limit,
+            withMessages: argv['with-messages'],
+            metadataOnly: argv['metadata-only'],
+            maxMessages: argv['max-messages'],
+            url: argv.url,
+            podUrl: argv['pod-url'],
+            hostName: argv['host-name'],
+            deviceId: argv['device-id'],
+            dryRun: argv['dry-run'],
+          };
+          if (argv.watch) {
+            await executeSessionsSyncWatch(
+              { ...baseOptions, intervalSec: argv.interval },
+              (result) => {
+                if (argv.json) {
+                  console.log(JSON.stringify({ ok: true, code: 'ok', data: result, warnings: [] }));
+                } else {
+                  console.log(
+                    `[${result.syncedAt}] scanned=${result.scanned} skipped=${result.skippedUnchanged} uploaded=${result.uploaded}${result.dryRun ? ' (dry-run)' : ''}`,
+                  );
+                }
+              },
+            );
+            return;
+          }
+          const result = await executeSessionsSync(baseOptions);
+          if (argv.json) {
+            writeJsonResult(result);
+            return;
+          }
+          if (result.dryRun) {
+            console.log(`Dry run: ${result.scanned} session(s) ready to sync (${result.hostName}).`);
+            for (const session of result.sessions) {
+              console.log(formatHumanSessionSummary(session));
+            }
+            return;
+          }
+          console.log(`Synced ${result.uploaded} session(s) (scanned=${result.scanned}, skipped=${result.skippedUnchanged}) to ${result.podUrl ?? 'Pod'}.`);
+        } catch (error) {
+          handleCliError(error, argv.json === true);
+        }
+      },
+    )
+    .command(
+      'list',
+      'List synced host harness sessions stored in your Pod',
+      (parser) => parser
+        .version(false)
+        .option('harness', {
+          type: 'string',
+          description: 'Filter by harness id',
+        })
+        .option('host', {
+          type: 'string',
+          description: 'Filter by host id',
+        })
+        .option('limit', {
+          type: 'number',
+          default: DEFAULT_SCAN_LIMIT,
+          description: 'Maximum number of sessions to return',
+        })
+        .option('url', {
+          alias: 'u',
+          type: 'string',
+          description: 'Gateway base URL override',
+        })
+        .option('pod-url', {
+          type: 'string',
+          description: 'Solid Pod base URL override',
+        })
+        .option('json', {
+          type: 'boolean',
+          default: false,
+          description: 'Output CLI JSON envelope',
+        }),
+      async (argv) => {
+        try {
+          const result = await executeSessionsList({
+            harness: argv.harness,
+            host: argv.host,
+            limit: argv.limit,
+            url: argv.url,
+            podUrl: argv['pod-url'],
+          });
+          if (argv.json) {
+            writeJsonResult({
+              url: result.url,
+              podUrl: result.podUrl,
+              sessions: result.sessions,
+              count: result.sessions.length,
+            });
+            return;
+          }
+          if (result.sessions.length === 0) {
+            console.log('No synced host harness sessions found.');
+            return;
+          }
+          console.log(`Found ${result.sessions.length} synced session(s):`);
+          for (const entry of result.sessions) {
+            if (entry && typeof entry === 'object') {
+              const s = entry as Partial<HostHarnessSessionSummary> & { hostName?: string };
+              console.log(`- [${s.harnessId ?? 'unknown'}] ${s.title ?? s.nativeSessionId ?? '(untitled)'} (${s.hostName ?? 'host'}, ${s.status ?? 'unknown'})`);
+            }
+          }
+        } catch (error) {
+          handleCliError(error, argv.json === true);
+        }
+      },
+    )
+    .demandCommand(1, 'Specify an operation: scan, sync, or list.')
+    .strict(),
+  handler: () => undefined,
+};

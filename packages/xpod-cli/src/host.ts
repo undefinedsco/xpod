@@ -14,6 +14,8 @@ export * from './commands/rdf';
 export * from './commands/task';
 export * from './commands/report';
 export * from './commands/runner';
+export * from './commands/sessions';
+export * from './lib/host-sessions';
 export {
   MODULE_VERSION_PATTERN,
   acquireModuleLibrary,

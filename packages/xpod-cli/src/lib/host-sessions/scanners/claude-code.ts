@@ -1,0 +1,147 @@
+import * as path from 'node:path';
+import {
+  asNonEmptyString,
+  extractTextFromContent,
+  finalizeSession,
+  isRecord,
+  listFilesByMtime,
+  matchesCwdFilter,
+  normalizeIsoTimestamp,
+  parseJsonLines,
+  readBoundedJsonl,
+  resolveDiscoveryCap,
+  resolveHomeDir,
+  resolveMaxFileBytes,
+  resolveScanLimit,
+} from '../fs-utils';
+import type {
+  HostHarnessScanOptions,
+  HostHarnessSessionMessage,
+  HostHarnessSessionScanner,
+  HostHarnessSessionSummary,
+} from '../types';
+
+const SKIPPED_TYPES = new Set([
+  'queue-operation',
+  'attachment',
+  'last-prompt',
+  'atis-latch',
+  'system',
+  'summary',
+  'file-history-snapshot',
+]);
+
+export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
+  readonly id = 'claude-code';
+  readonly displayName = 'Claude Code';
+  readonly resumable = true;
+  readonly executorId = 'claude-acp';
+
+  async scan(options: HostHarnessScanOptions): Promise<HostHarnessSessionSummary[]> {
+    const projectsDir = path.join(resolveHomeDir(options), '.claude', 'projects');
+    const files = await listFilesByMtime(
+      projectsDir,
+      (filePath, fileName) => fileName.endsWith('.jsonl') && path.dirname(path.dirname(filePath)) === projectsDir,
+      { maxDepth: 2, maxResults: resolveDiscoveryCap(options) },
+    );
+
+    const limit = resolveScanLimit(options);
+    const maxBytes = resolveMaxFileBytes(options);
+    const results: HostHarnessSessionSummary[] = [];
+
+    for (const file of files) {
+      if (results.length >= limit) break;
+      const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options);
+      if (!summary) continue;
+      if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
+      results.push(summary);
+    }
+
+    return results;
+  }
+
+  private async parseFile(
+    filePath: string,
+    fileMtimeMs: number,
+    maxBytes: number,
+    options: HostHarnessScanOptions,
+  ): Promise<HostHarnessSessionSummary | null> {
+    const { headText, tailText } = await readBoundedJsonl(filePath, maxBytes);
+    const records = [...parseJsonLines(headText), ...parseJsonLines(tailText)];
+    if (records.length === 0) return null;
+
+    const fallbackId = path.basename(filePath, '.jsonl');
+    const fallbackIso = new Date(fileMtimeMs).toISOString();
+    let nativeSessionId = fallbackId;
+    let cwd: string | undefined;
+    let gitBranch: string | undefined;
+    let model: string | undefined;
+    let createdAt: string | undefined;
+    let updatedAt: string | undefined;
+    const messages: HostHarnessSessionMessage[] = [];
+    const seenKeys = new Set<string>();
+
+    for (let i = 0; i < records.length; i += 1) {
+      const record = records[i]!;
+      const recordType = asNonEmptyString(record.type);
+      const recordTs = asNonEmptyString(record.timestamp);
+      const normalizedTs = recordTs ? normalizeIsoTimestamp(recordTs, fallbackIso) : undefined;
+      if (normalizedTs) {
+        if (!createdAt) createdAt = normalizedTs;
+        updatedAt = normalizedTs;
+      }
+
+      const sid = asNonEmptyString(record.sessionId);
+      if (sid) nativeSessionId = sid;
+      const recordCwd = asNonEmptyString(record.cwd);
+      if (recordCwd) cwd = recordCwd;
+      const branch = asNonEmptyString(record.gitBranch);
+      if (branch) gitBranch = branch;
+      const requestedModel = asNonEmptyString(record.requestedModel);
+      if (requestedModel) model = requestedModel;
+
+      if (record.isMeta === true || record.isSidechain === true) continue;
+      if (recordType && SKIPPED_TYPES.has(recordType)) continue;
+      if (recordType !== 'user' && recordType !== 'assistant') continue;
+
+      const message = isRecord(record.message) ? record.message : undefined;
+      if (!message) continue;
+      const messageModel = asNonEmptyString(message.model);
+      if (messageModel) model = messageModel;
+
+      const role = recordType;
+      const content = extractTextFromContent(message.content, new Set(['text']));
+      if (!content) continue;
+
+      const rawKey = asNonEmptyString(record.uuid) ?? asNonEmptyString(message.id) ?? `${role}:${i}`;
+      if (seenKeys.has(rawKey)) continue;
+      seenKeys.add(rawKey);
+
+      messages.push({
+        key: rawKey,
+        role,
+        content,
+        createdAt: normalizedTs ?? fallbackIso,
+        senderName: role === 'user' ? 'User' : this.displayName,
+      });
+    }
+
+    if (messages.length === 0) return null;
+
+    return finalizeSession({
+      harnessId: this.id,
+      harnessName: this.displayName,
+      nativeSessionId,
+      cwd,
+      gitBranch,
+      model,
+      sourcePath: filePath,
+      resumable: this.resumable,
+      executorId: this.executorId,
+      createdAt,
+      updatedAt,
+      messages,
+      fileMtimeMs,
+    }, options);
+  }
+}

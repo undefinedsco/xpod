@@ -74,7 +74,7 @@ function assertCleanCliMetafile(metafilePath: string): number {
     const relativeToClient = path.relative(clientRoot, absolute).replaceAll(path.sep, '/');
     const inNodeModules = relativeToPkg.includes('node_modules/');
     const inClientDist = !relativeToClient.startsWith('..') && (relativeToClient.startsWith('dist/') || relativeToClient.startsWith('src/'));
-    const inCliSrc = /^(?:src\/(?:npm-entry|client|core|module-[^/]+|manifest)\.ts|src\/(?:lib|commands)\/[^/]+\.ts)$/.test(relativeToPkg);
+    const inCliSrc = /^(?:src\/(?:npm-entry|client|core|module-[^/]+|manifest)\.ts|src\/(?:lib|commands)\/[^/]+\.ts|src\/lib\/host-sessions\/(?:[^/]+|scanners\/[^/]+)\.ts)$/.test(relativeToPkg);
 
     if (!inNodeModules && !inClientDist && !hostSources.has(absolute) && !inCliSrc) {
       throw new Error(`Standalone CLI unexpectedly depends on non-CLI source: ${relativeToPkg}`);
