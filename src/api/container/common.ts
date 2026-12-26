@@ -42,6 +42,7 @@ import { createInstalledLocalPiExecution, localPiStorageRoot } from '../runs/cre
 import { InstalledAcpDevices, nativeAcpDeviceStorageRoot } from '../runs/InstalledAcpDevices';
 import { createRunModelAccessOpener } from '../runs/RunModelAccess';
 import { createAcpSuperAgentControlResolver } from '../runs/SuperAgentControlContext';
+import { extractAcpWorkerTaskPolicy } from '../runs/LocalAcpRunDevice';
 import { bundledXpodCli } from '../runs/XpodCliShim';
 import { createSystemNotificationRuntime } from '../handlers/SystemNotificationHandler';
 import { InstalledTaskDevices } from '../runs/InstalledTaskDevices';
@@ -118,15 +119,17 @@ import { ApiServer } from '../ApiServer';
 import { ChatKitService } from '../chatkit/service';
 import { PodChatKitStore, type PodChatKitStoreOptions } from '../chatkit/pod-store';
 import { VercelAiProvider } from '../chatkit/ai-provider';
-import { createMatrixStorageVerifier, PodMatrixStore, SqlMatrixRoomDirectory } from '../matrix';
+import { createMatrixStorageVerifier, PodMatrixStore, SqlMatrixRoomDirectory, SqlMatrixRoomInviteStore, type MatrixRoomInviteStore } from '../matrix';
 import { ClientReconcilerCoordinator, ServerGroupReconcilerService } from '../reconciler';
 import { AgentRuntimeRegistry } from '../runs/AgentRuntimeRegistry';
 import { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBackend';
 import { createPodAgentProfileResolver } from '../runs/AgentProfileResolver';
 import { PiAgentRuntimeDriver } from '../runs/PiAgentRuntimeDriver';
 import { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
+import { RunLiveStepBuffer } from '../runs/RunLiveStepBuffer';
 import { SuperAgentHost } from '../runs/SuperAgentHost';
 import { StaleRunWatchdog } from '../runs/StaleRunWatchdog';
+import { SwarmPeerSignalingService } from '../runs/SwarmPeerSignalingService';
 import {
   InngestTaskScheduler,
   TaskAuthBindingKind,
@@ -254,6 +257,7 @@ type RunFinishedHandler = NonNullable<PodChatKitStoreOptions['onRunFinished']>;
 /** Every terminal Run ends here: the SuperAgent host of its own store first, then the owner's notification. */
 function runFinishedHandler(cradle: ApiContainerCradle, host: () => SuperAgentHost<StoreContext>): RunFinishedHandler {
   return async (event, context) => {
+    cradle.swarmPeerSignalingService.evictSessionsForRun(event.runId);
     await host().handleRunFinished(event, context);
     if (event.webId && (event.status === 'completed' || event.status === 'failed')) {
       const isCompleted = event.status === 'completed';
@@ -1063,6 +1067,12 @@ export function registerCommonServices(
           await bindings.resolveRunContext(task.authBinding.id, context)),
         ...(resolveSuperAgentControl ? { resolveSuperAgentControl } : {}),
         ...(openModelAccess ? { openModelAccess } : {}),
+        resolveTaskPolicy: async ({ taskId, context }) => {
+          const task = await (pod.loadCommittedTask
+            ? pod.loadCommittedTask(taskId, context)
+            : pod.loadTask(taskId, context));
+          return extractAcpWorkerTaskPolicy(task?.metadata);
+        },
       });
     }).singleton(),
 
@@ -1083,6 +1093,10 @@ export function registerCommonServices(
       return new ClientReconcilerCoordinator({
         redisUrl: config.redisUrl,
       });
+    }).singleton(),
+
+    matrixInviteStore: asFunction(({ db }: ApiContainerCradle) => {
+      return new SqlMatrixRoomInviteStore(db);
     }).singleton(),
 
     matrixStore: asFunction(({ db, ownerPodAccess, podLookupRepo, serverGroupReconcilerService }: ApiContainerCradle) => {
@@ -1150,6 +1164,13 @@ export function registerCommonServices(
 
     superAgentHost: asFunction((cradle: ApiContainerCradle) => createSuperAgentHost(cradle)).singleton(),
 
+    swarmPeerSignalingService: asFunction((cradle: ApiContainerCradle) => {
+      return new SwarmPeerSignalingService({
+        runStore: cradle.chatKitStore,
+        taskStore: cradle.chatKitStore,
+      });
+    }).singleton(),
+
     managedDeviceSuperAgentHost: asFunction((cradle: ApiContainerCradle) => {
       const authority = cradle.config.managedRunPodAuthority;
       const store = cradle.managedDeviceTaskStore;
@@ -1197,7 +1218,9 @@ export function registerCommonServices(
       });
     }).singleton(),
 
-    chatKitService: asFunction(({ config, installedLocalRunExecution: localExecution, chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver }: ApiContainerCradle) => {
+    runLiveStepBuffer: asFunction(() => new RunLiveStepBuffer()).singleton(),
+
+    chatKitService: asFunction(({ config, installedLocalRunExecution: localExecution, chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver, runLiveStepBuffer }: ApiContainerCradle) => {
       return new ChatKitService({
         store: chatKitStore,
         localHistory: localExecution?.chatHistory,
@@ -1207,6 +1230,7 @@ export function registerCommonServices(
         enableAgentRuntime: true,
         runExecutionBackend,
         contextRetriever: runContextRetriever,
+        liveStepBuffer: runLiveStepBuffer,
         aiConnectionInvocationKeyIssuer,
         requireAiConnectionsInvocationKeyIssuer: true,
         agentProfileResolver,
@@ -1221,7 +1245,7 @@ export function registerCommonServices(
 
     taskService: asFunction(({
       config, chatKitStore, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer,
-      installedTaskDevices, agentProfileResolver,
+      installedTaskDevices, agentProfileResolver, runLiveStepBuffer,
     }: ApiContainerCradle) => {
       const localInlineDeviceId = config.edition === 'local' ? config.nodeId : undefined;
       const localInlinePodOrigin = config.edition === 'local' ? (config.solidBaseUrl ?? config.publicUrl) : undefined;
@@ -1229,6 +1253,7 @@ export function registerCommonServices(
         store: chatKitStore,
         executionBackend: runExecutionBackend,
         contextRetriever: runContextRetriever,
+        liveStepBuffer: runLiveStepBuffer,
         bindExecutionDevice: installedTaskDevices?.bindTaskExecution,
         resolveScheduledDevice: installedTaskDevices
           ? installedTaskDevices.resolveScheduledDevice.bind(installedTaskDevices)
@@ -1267,7 +1292,7 @@ export function registerCommonServices(
      */
     managedDeviceTaskService: asFunction(({
       config, installedTaskDevices, managedDeviceTaskStore, chatKitStore, runExecutionBackend,
-      runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver,
+      runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver, runLiveStepBuffer,
     }: ApiContainerCradle) => {
       if (!installedTaskDevices) return undefined;
       const store = managedDeviceTaskStore ?? chatKitStore;
@@ -1276,6 +1301,7 @@ export function registerCommonServices(
       return new TaskService({
         store, executionBackend: runExecutionBackend,
         contextRetriever: runContextRetriever,
+        liveStepBuffer: runLiveStepBuffer,
         bindExecutionDevice: installedTaskDevices.bindTaskExecution,
         verifyTaskExecutionBinding: installedTaskDevices.verifyTaskExecutionBinding,
         resolveScheduledDevice: installedTaskDevices.resolveScheduledDevice.bind(installedTaskDevices),

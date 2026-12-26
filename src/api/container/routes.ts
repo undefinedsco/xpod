@@ -40,9 +40,11 @@ import type { StoreContext } from '../chatkit/store';
 import type { TaskService } from '../tasks/TaskService';
 import type { InstalledTaskDevices } from '../runs/InstalledTaskDevices';
 import { registerRunRoutes } from '../handlers/RunHandler';
+import { registerSwarmPeerSignalingRoutes } from '../handlers/SwarmPeerSignalingHandler';
 import { registerPodInvocationProxyRoutes } from '../handlers/PodInvocationProxyHandler';
 import { registerLocalRunDeliveryRoute, type LocalRunDeliveryHandlerOptions } from '../handlers/LocalRunDeliveryHandler';
 import { registerMatrixRoutes } from '../handlers/MatrixHandler';
+import { registerMatrixInviteRoutes } from '../handlers/MatrixInviteHandler';
 import { registerCoordinationRoutes } from '../handlers/CoordinationHandler';
 import { registerDashboardRoutes } from '../handlers/DashboardHandler';
 import { registerSettingsRoutes } from '../handlers/SettingsHandler';
@@ -338,8 +340,11 @@ function registerSharedRoutes(
   });
   const installedPiExecution = container.resolve('installedLocalRunExecution');
   const installedPiRecovery = installedPiExecution?.toolRecovery;
+  const runLiveStepBuffer = container.resolve('runLiveStepBuffer');
   registerRunRoutes(server, {
-    runStore: chatKitStore, notifyCancellation: installedPiExecution?.notifyCancellation,
+    runStore: chatKitStore,
+    liveStepBuffer: runLiveStepBuffer,
+    notifyCancellation: installedPiExecution?.notifyCancellation,
     publishPending: (pending, owner, context) => chatKitStore.publishPendingLocalRun(pending, owner, context),
     // A bodyless manual occurrence names a Task instead of a Run, so exactly that request reads
     // the canonical Task from the same authoritative Pod context it publishes with.
@@ -353,6 +358,9 @@ function registerSharedRoutes(
       },
     } : {}),
   });
+  registerSwarmPeerSignalingRoutes(server, {
+    service: container.resolve('swarmPeerSignalingService'),
+  });
   const taskDevices = container.resolve('installedTaskDevices', { allowUnregistered: true });
   const managedDeviceTaskService = container.resolve('managedDeviceTaskService');
   // A manual start of a Task already assigned to this installation. Only an
@@ -364,6 +372,7 @@ function registerSharedRoutes(
     : undefined;
   registerTaskRoutes(server, {
     taskService: container.resolve('taskService'), runStore: chatKitStore,
+    liveStepBuffer: runLiveStepBuffer,
     listTaskExecutors: taskDevices && (context => taskDevices.taskExecutors(context)),
     resolveDeviceTaskCreation: managedDeviceTaskService && (async (context, deviceId) => {
       const taskAgent = await taskDevices?.resolveDeviceTaskCreation(context, deviceId);
@@ -393,6 +402,12 @@ function registerSharedRoutes(
   });
   const matrixPodResolver = createMatrixPodResolver(podLookupRepository);
   registerMatrixRoutes(server, { store: matrixStore, resolvePodUrl: matrixPodResolver, baseUrl: process.env.CSS_BASE_URL });
+  registerMatrixInviteRoutes(server, {
+    store: matrixStore,
+    inviteStore: container.resolve('matrixInviteStore'),
+    resolvePodUrl: matrixPodResolver,
+    baseUrl: process.env.CSS_BASE_URL,
+  });
   registerAgentWakeRoutes(server, {
     service: new AgentWakeRuntimeService(container.resolve('serverGroupReconcilerService').getQueue(), matrixStore),
     resolveContext: request => resolveMatrixContext(request, matrixPodResolver),

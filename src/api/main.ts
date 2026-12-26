@@ -16,7 +16,16 @@ import '../runtime/configure-drizzle-solid';
 import { getLoggerFor } from 'global-logger-factory';
 import { startApiService } from './runtime';
 import { runAgentWorkerCommand } from './runs/AgentWorkerCommand';
+import { runHeadlessRunnerCommand } from './runs/HeadlessRunnerCommand';
 import { runNativeAcpLoginCommand } from './runs/NativeAcpLoginCommand';
+
+function isRunnerModeArgv(argv: string[]): boolean {
+  const modeIndex = argv.indexOf('--mode');
+  if (modeIndex >= 0 && argv[modeIndex + 1] === 'runner') {
+    return true;
+  }
+  return argv.includes('--mode=runner');
+}
 
 async function main(): Promise<void> {
   if (process.argv[2] === 'agent-login') {
@@ -25,6 +34,14 @@ async function main(): Promise<void> {
   }
   if (process.argv[2] === 'agent-worker') {
     await runAgentWorkerCommand(process.argv.slice(3));
+    return;
+  }
+  if (process.argv[2] === 'headless-runner' || isRunnerModeArgv(process.argv.slice(2))) {
+    const rest = process.argv[2] === 'headless-runner'
+      ? process.argv.slice(3)
+      : process.argv.slice(2).filter((arg, index, all) =>
+          arg !== '--mode=runner' && arg !== '--mode' && all[index - 1] !== '--mode');
+    await runHeadlessRunnerCommand(rest);
     return;
   }
   const logger = getLoggerFor('Main');
@@ -43,6 +60,7 @@ async function main(): Promise<void> {
 const FAILURE_PREFIXES: Record<string, string> = {
   'agent-login': 'Native ACP login failed',
   'agent-worker': 'xpod worker stopped',
+  'headless-runner': 'xpod runner stopped',
 };
 
 main().catch((error) => {

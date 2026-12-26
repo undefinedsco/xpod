@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { withTaskResumeStage } from './TaskResumeDiagnostics';
 import type { TaskFailureStage, TaskRunFailureDiagnostic } from './TaskRunFailureDiagnostic';
 import { monitorRunCancellation } from '../runs/RunCancellation';
+import { resolveRunOwnerId, type RunLiveStepBuffer } from '../runs/RunLiveStepBuffer';
 import { getLoggerFor } from 'global-logger-factory';
 import { persistRunApproval, updateRunApprovalSession } from '../runs/RunApproval';
 import { RunStateCenter } from '../runs/RunStateCenter';
@@ -116,6 +117,8 @@ export interface TaskMaterializerOptions<TContext = StoreContext> {
   leaseDurationSeconds?: number;
   /** Periodic lease renewal interval in milliseconds. Defaults to 30_000ms. */
   heartbeatIntervalMs?: number;
+  /** Optional bounded in-memory hot buffer for live in-flight Run steps. */
+  liveStepBuffer?: RunLiveStepBuffer;
   /** Resolve the registered local target even while it is offline. Only legacy tasks have no binding. */
   resolveScheduledDevice?(task: TaskRecordData, context: TContext):
     Promise<{ deviceId: string; deliver: ScheduledLocalRunTransport } | undefined>;
@@ -127,6 +130,7 @@ export interface TaskMaterializerOptions<TContext = StoreContext> {
 
 const DEFAULT_LEASE_DURATION_SECONDS = 120;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
+const CANCEL_SAFETY_CHECK_INTERVAL_MS = 5_000;
 
 export class TaskMaterializer<TContext = StoreContext> {
   private readonly store: ChatKitStore<TContext> & RunStore<TContext> & Pick<TaskStore<TContext>, 'loadTask' | 'loadCommittedTask' | 'claimScheduledTaskOccurrence' | 'advanceScheduledTaskOccurrence' | 'recordRecurringTaskRunTime'>;
@@ -141,6 +145,7 @@ export class TaskMaterializer<TContext = StoreContext> {
   private readonly leaseOwner: string;
   private readonly leaseDurationSeconds: number;
   private readonly heartbeatIntervalMs: number;
+  private readonly liveStepBuffer?: RunLiveStepBuffer;
   private readonly resolveScheduledDevice?: TaskMaterializerOptions<TContext>['resolveScheduledDevice'];
   private readonly localInlineDeviceId?: string;
   private readonly localInlinePodOrigin?: string;
@@ -150,7 +155,9 @@ export class TaskMaterializer<TContext = StoreContext> {
     this.executionBackend = options.executionBackend ?? new InlineRunExecutionBackend();
     this.executeRuns = options.executeRuns ?? true;
     this.continuation = new RunStateCenter({ store: options.store, enableAgentRuntime: true,
-      executionBackend: this.executionBackend, contextRetriever: options.contextRetriever });
+      executionBackend: this.executionBackend, contextRetriever: options.contextRetriever,
+      liveStepBuffer: options.liveStepBuffer });
+    this.liveStepBuffer = options.liveStepBuffer;
     this.contextRetriever = options.contextRetriever;
     this.aiConnectionInvocationKeyIssuer = options.aiConnectionInvocationKeyIssuer;
     this.requireAiConnectionsInvocationKeyIssuer = options.requireAiConnectionsInvocationKeyIssuer ?? false;
@@ -817,7 +824,11 @@ export class TaskMaterializer<TContext = StoreContext> {
     }
 
     let fullText = '';
+    let flushedTextLength = 0;
+    let lastCancelCheckAt = Date.now();
     let runtimeError: string | undefined;
+    const ownerId = resolveRunOwnerId(context);
+    this.liveStepBuffer?.start(run.id, { ownerId });
     const prompt = run.prompt ?? task.prompt;
     let monitor: Awaited<ReturnType<typeof monitorRunCancellation<TContext>>> | undefined;
     let stopped = false;
@@ -931,26 +942,33 @@ export class TaskMaterializer<TContext = StoreContext> {
           context: context as StoreContext,
         })
       ) {
-        diagnostic.stage = 'read_current_run';
-        const latest = await this.store.loadRun(run.id, context);
-        if (latest.cancelRequestedAt) {
-          run.cancelRequestedAt = latest.cancelRequestedAt;
-
+        const isStreamingChunk = event.type === 'text' || event.type === 'activity';
+        if (monitor.signal.aborted) {
+          if (monitor.cancelRequestedAt !== undefined) {
+            run.cancelRequestedAt = monitor.cancelRequestedAt;
+          }
           break;
+        }
+        if (!isStreamingChunk || Date.now() - lastCancelCheckAt >= CANCEL_SAFETY_CHECK_INTERVAL_MS) {
+          if (!isStreamingChunk) {
+            diagnostic.stage = 'read_current_run';
+            const latest = await this.store.loadRun(run.id, context);
+            lastCancelCheckAt = Date.now();
+            if (latest.cancelRequestedAt) {
+              run.cancelRequestedAt = latest.cancelRequestedAt;
+              break;
+            }
+          }
         }
         if (event.type === 'activity') continue;
         if (event.type === 'text') {
           fullText += event.text;
-          diagnostic.stage = 'append_text_step';
-          await this.appendRunStep(run, RunStepType.TEXT_DELTA, context, {
-            message: event.text,
-            data: { delta: event.text },
-          });
-          diagnostic.stage = 'start_backend';
+          this.appendLiveTextDelta(run, event.text, ownerId);
           continue;
         }
 
         if (event.type === 'auth_required') {
+          flushedTextLength = await this.flushBufferedTextStep(run, fullText, flushedTextLength, context, diagnostic);
           diagnostic.stage = 'append_auth_step';
           await this.appendRunStep(run, RunStepType.AUTH_REQUIRED, context, {
             message: event.message,
@@ -965,6 +983,7 @@ export class TaskMaterializer<TContext = StoreContext> {
         }
 
         if (event.type === 'tool_call') {
+          flushedTextLength = await this.flushBufferedTextStep(run, fullText, flushedTextLength, context, diagnostic);
           diagnostic.stage = 'append_tool_step';
           await this.appendRunStep(run, RunStepType.TOOL_CALL, context, {
             message: event.name,
@@ -989,6 +1008,7 @@ export class TaskMaterializer<TContext = StoreContext> {
           await stopHeartbeat();
           diagnostic.stage = 'persist_waiting';
           await this.finishRun(run, RunStatus.WAITING_INPUT, context, `Tool call ${event.name} requires steering`);
+          this.liveStepBuffer?.markCompleted(run.id);
           assistantItem.status = 'incomplete';
           assistantItem.content = [{ type: 'output_text', text: fullText }];
           diagnostic.stage = 'save_waiting_assistant';
@@ -997,6 +1017,7 @@ export class TaskMaterializer<TContext = StoreContext> {
         }
 
         if (event.type === 'waiting_runner') {
+          flushedTextLength = await this.flushBufferedTextStep(run, fullText, flushedTextLength, context, diagnostic);
           runtimeError = event.message;
           diagnostic.stage = 'append_waiting_step';
           await this.appendRunStep(run, RunStepType.WAITING_RUNNER, context, {
@@ -1006,6 +1027,7 @@ export class TaskMaterializer<TContext = StoreContext> {
           await stopHeartbeat();
           diagnostic.stage = 'persist_waiting';
           await this.finishRun(run, RunStatus.WAITING_RUNNER, context, event.message);
+          this.liveStepBuffer?.markCompleted(run.id);
           assistantItem.status = 'incomplete';
           assistantItem.content = [{ type: 'output_text', text: fullText }];
           diagnostic.stage = 'save_waiting_assistant';
@@ -1013,6 +1035,7 @@ export class TaskMaterializer<TContext = StoreContext> {
           return { assistant: assistantItem, outputSummary: fullText };
         }
 
+        flushedTextLength = await this.flushBufferedTextStep(run, fullText, flushedTextLength, context, diagnostic);
         diagnostic.failure ??= { code: 'TASK_RUNTIME_ERROR', stage: 'start_backend', status: 'failed' };
         runtimeError = event.message;
         diagnostic.stage = 'append_runtime_error';
@@ -1043,6 +1066,7 @@ export class TaskMaterializer<TContext = StoreContext> {
       diagnostic.failure ??= { code: 'TASK_STATE_READ_ERROR', stage: 'read_current_run', status: 'failed' };
       runtimeError = `Unable to read execution state: ${String(monitor.error)}`;
     }
+    flushedTextLength = await this.flushBufferedTextStep(run, fullText, flushedTextLength, context, diagnostic);
     assistantItem.content = [{ type: 'output_text', text: fullText }];
     diagnostic.stage = 'persist_terminal';
     await this.finishRun(
@@ -1052,6 +1076,7 @@ export class TaskMaterializer<TContext = StoreContext> {
       runtimeError,
       diagnostic.failure,
     );
+    this.liveStepBuffer?.markCompleted(run.id);
     diagnostic.stage = 'save_terminal_assistant';
     assistantItem.status = run.status === RunStatus.COMPLETED ? 'completed' : 'incomplete';
     await this.store.saveItem(threadRef, assistantItem, context);
@@ -1301,6 +1326,58 @@ export class TaskMaterializer<TContext = StoreContext> {
     return RunStepType.FAILED;
   }
 
+  private appendLiveTextDelta(run: RunRecordData, text: string, ownerId?: string): void {
+    if (!this.liveStepBuffer) {
+      return;
+    }
+    const createdAt = nowTimestamp();
+    this.liveStepBuffer.append(run.id, {
+      id: generateRunStepResourceId({
+        key: generateId('run-step'),
+        runId: run.id,
+        createdAt,
+      }),
+      runId: run.id,
+      run: run.id,
+      type: RunStepType.TEXT_DELTA,
+      message: text,
+      data: { delta: text, liveBufferOnly: true },
+      createdAt,
+    }, ownerId);
+  }
+
+  private async flushBufferedTextStep(
+    run: RunRecordData,
+    fullText: string,
+    flushedLength: number,
+    context: TContext,
+    diagnostic: TaskExecutionDiagnostic,
+  ): Promise<number> {
+    if (fullText.length <= flushedLength) {
+      return flushedLength;
+    }
+    const pendingText = fullText.slice(flushedLength);
+    diagnostic.stage = 'append_text_step';
+    const createdAt = nowTimestamp();
+    const step: RunStepRecordData = {
+      id: generateRunStepResourceId({
+        key: generateId('run-step'),
+        runId: run.id,
+        createdAt,
+      }),
+      runId: run.id,
+      run: run.id,
+      type: RunStepType.TEXT_DELTA,
+      message: pendingText,
+      data: { delta: pendingText },
+      createdAt,
+    };
+    await this.store.appendRunStep(step, context);
+    this.liveStepBuffer?.consolidateTextDelta(run.id, step, RunStepType.TEXT_DELTA);
+    diagnostic.stage = 'start_backend';
+    return fullText.length;
+  }
+
   private async appendRunStep(
     run: RunRecordData,
     type: RunStepRecordData['type'],
@@ -1311,7 +1388,7 @@ export class TaskMaterializer<TContext = StoreContext> {
     } = {},
   ): Promise<void> {
     const createdAt = nowTimestamp();
-    await this.store.appendRunStep({
+    const step: RunStepRecordData = {
       id: generateRunStepResourceId({
         key: generateId('run-step'),
         runId: run.id,
@@ -1323,7 +1400,9 @@ export class TaskMaterializer<TContext = StoreContext> {
       message: options.message,
       data: options.data,
       createdAt,
-    }, context);
+    };
+    await this.store.appendRunStep(step, context);
+    this.liveStepBuffer?.append(run.id, step, resolveRunOwnerId(context));
   }
 
   private async createUserMessage(

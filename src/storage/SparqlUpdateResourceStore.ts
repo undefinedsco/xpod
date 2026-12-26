@@ -27,6 +27,7 @@ import {
   type LocalFirstRdfRepresentationResolverLike,
 } from '../solidfs/LocalFirstRdfRepresentationResolver';
 import { DisabledSparqlFeatureError, UnsupportedSparqlQueryError } from './rdf/RdfSparqlBoundary';
+import { ResourceWriteLock } from './ResourceWriteLock';
 
 export interface SparqlUpdateResourceStoreOptions {
   accessor: DataAccessor;
@@ -44,6 +45,7 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
   private readonly generator = new SparqlGenerator();
   private readonly localFirstRdfRepresentationResolver: LocalFirstRdfRepresentationResolverLike;
   private readonly metadataAuxiliaryStrategy: AuxiliaryStrategy;
+  private readonly writeLock = new ResourceWriteLock();
   protected override readonly logger = getLoggerFor(this);
 
   public constructor(options: SparqlUpdateResourceStoreOptions) {
@@ -70,62 +72,64 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
 
   // @ts-expect-error Upstream signature returns never; we return ChangeMap for successful PATCH.
   public override async modifyResource(identifier: ResourceIdentifier, patch: Patch, conditions?: Conditions): Promise<ChangeMap> {
-    this.logger.debug(`SparqlUpdateResourceStore.modifyResource called for ${identifier.path}`);
-    this.logger.debug(`Patch has algebra: ${typeof (patch as SparqlUpdatePatch).algebra === 'object'}, metadata.contentType: ${patch.metadata?.contentType}`);
+    return this.writeLock.withLock(identifier.path, async () => {
+      this.logger.debug(`SparqlUpdateResourceStore.modifyResource called for ${identifier.path}`);
+      this.logger.debug(`Patch has algebra: ${typeof (patch as SparqlUpdatePatch).algebra === 'object'}, metadata.contentType: ${patch.metadata?.contentType}`);
 
-    const accessor = (this as unknown as { accessor: unknown }).accessor as unknown;
-    if (!this.isSparqlCapable(accessor)) {
-      this.logger.debug('Accessor is not SPARQL capable');
-      throw new NotImplementedHttpError('SPARQL UPDATE not supported by this accessor');
-    }
+      const accessor = (this as unknown as { accessor: unknown }).accessor as unknown;
+      if (!this.isSparqlCapable(accessor)) {
+        this.logger.debug('Accessor is not SPARQL capable');
+        throw new NotImplementedHttpError('SPARQL UPDATE not supported by this accessor');
+      }
 
-    // Keep the default condition validation semantics
-    if (conditions) {
-      let metadata: RepresentationMetadata | undefined;
-      try {
-        metadata = await accessor.getMetadata(identifier);
-      } catch (error: unknown) {
-        if (!NotFoundHttpError.isInstance(error)) {
-          throw error;
+      // Keep the default condition validation semantics
+      if (conditions) {
+        let metadata: RepresentationMetadata | undefined;
+        try {
+          metadata = await accessor.getMetadata(identifier);
+        } catch (error: unknown) {
+          if (!NotFoundHttpError.isInstance(error)) {
+            throw error;
+          }
         }
+        this.validateConditions(conditions, metadata);
       }
-      this.validateConditions(conditions, metadata);
-    }
 
-    if (this.metadataAuxiliaryStrategy.isAuxiliaryIdentifier(identifier)) {
-      this.logger.debug(`Metadata PATCH for ${identifier.path} falls back to CSS metadata patcher`);
-      throw new NotImplementedHttpError('Metadata resources must be patched by the CSS metadata patcher');
-    }
-
-    // Decline per-resource authority gaps before consuming the stream: CSS's
-    // patcher needs the original algebra and data, under the same outer lock.
-    if (typeof accessor.supportsSparqlUpdate === 'function' && !await accessor.supportsSparqlUpdate(identifier)) {
-      throw new NotImplementedHttpError('Direct SPARQL UPDATE not supported for this resource');
-    }
-
-    const sparqlUpdate = await this.toSparqlUpdate(patch, identifier);
-    if (!sparqlUpdate) {
-      this.logger.debug(`toSparqlUpdate returned undefined for ${identifier.path}, falling back to CSS handler`);
-      throw new NotImplementedHttpError('Unsupported PATCH payload for SPARQL conversion');
-    }
-
-    this.logger.debug(`Applying SPARQL PATCH to ${identifier.path}: ${sparqlUpdate}`);
-    try {
-      await accessor.executeSparqlUpdate(sparqlUpdate, identifier.path);
-    } catch (error: unknown) {
-      if (error instanceof DisabledSparqlFeatureError) {
-        throw new ForbiddenHttpError(error.message, { cause: error });
+      if (this.metadataAuxiliaryStrategy.isAuxiliaryIdentifier(identifier)) {
+        this.logger.debug(`Metadata PATCH for ${identifier.path} falls back to CSS metadata patcher`);
+        throw new NotImplementedHttpError('Metadata resources must be patched by the CSS metadata patcher');
       }
-      if (error instanceof UnsupportedSparqlQueryError) {
-        throw new BadRequestHttpError(error.message, { cause: error });
-      }
-      throw error;
-    }
 
-    // PATCH does not affect containment; mark the target resource as updated.
-    const changes = new Map() as ChangeMap;
-    changes.set(identifier, new RepresentationMetadata(identifier, { [SOLID_AS.activity]: AS.terms.Update }));
-    return changes;
+      // Decline per-resource authority gaps before consuming the stream: CSS's
+      // patcher needs the original algebra and data, under the same outer lock.
+      if (typeof accessor.supportsSparqlUpdate === 'function' && !await accessor.supportsSparqlUpdate(identifier)) {
+        throw new NotImplementedHttpError('Direct SPARQL UPDATE not supported for this resource');
+      }
+
+      const sparqlUpdate = await this.toSparqlUpdate(patch, identifier);
+      if (!sparqlUpdate) {
+        this.logger.debug(`toSparqlUpdate returned undefined for ${identifier.path}, falling back to CSS handler`);
+        throw new NotImplementedHttpError('Unsupported PATCH payload for SPARQL conversion');
+      }
+
+      this.logger.debug(`Applying SPARQL PATCH to ${identifier.path}: ${sparqlUpdate}`);
+      try {
+        await accessor.executeSparqlUpdate(sparqlUpdate, identifier.path);
+      } catch (error: unknown) {
+        if (error instanceof DisabledSparqlFeatureError) {
+          throw new ForbiddenHttpError(error.message, { cause: error });
+        }
+        if (error instanceof UnsupportedSparqlQueryError) {
+          throw new BadRequestHttpError(error.message, { cause: error });
+        }
+        throw error;
+      }
+
+      // PATCH does not affect containment; mark the target resource as updated.
+      const changes = new Map() as ChangeMap;
+      changes.set(identifier, new RepresentationMetadata(identifier, { [SOLID_AS.activity]: AS.terms.Update }));
+      return changes;
+    });
   }
 
   /**
@@ -423,6 +427,6 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
   }
 
   public override async setRepresentation(identifier: ResourceIdentifier, representation: Representation, conditions?: Conditions): Promise<ChangeMap> {
-    return super.setRepresentation(identifier, representation, conditions);
+    return this.writeLock.withLock(identifier.path, () => super.setRepresentation(identifier, representation, conditions));
   }
 }

@@ -7,6 +7,7 @@ import { parseRunnerReference } from './AgentRuntimeTypes';
 import { createReviewedAcpInstallation, nativeAcpRuntimeRoot } from './createReviewedAcpInstallation';
 import { InstalledAcpDevices, nativeAcpDeviceStorageRoot, type LocalAcpInstallation } from './InstalledAcpDevices';
 import { LocalStorageLock, LocalStorageLockBusyError } from './PiDurableStorageLock';
+import { extractAcpWorkerTaskPolicy } from './LocalAcpRunDevice';
 import { PodDocumentChanges } from './PodDocumentChanges';
 import type { RunProjectionScope } from './RunProjectionOutbox';
 import { OwnerPodAccess, type TaskCredentialSource } from '../ai-gateway/pod/OwnerPodAccess';
@@ -212,6 +213,10 @@ export class AgentWorker {
       ownsRemoteTaskScope: async (webId, podIri) => webId === scope.webId && normalizeVerifiedPodRoot(podIri) === scope.podIri,
       authorizeScheduledTask: async (task, context) => Boolean(task.authBinding &&
         await this.bindings.resolveRunContext(task.authBinding.id, context)),
+      resolveTaskPolicy: async ({ taskId, context }) => {
+        const task = await this.store.loadCommittedTask(taskId, context);
+        return extractAcpWorkerTaskPolicy(task?.metadata);
+      },
     });
     this.started.clear();
     this.opened = {
@@ -303,10 +308,19 @@ export class AgentWorker {
     if (!await this.store.settleOfferedTask(offer.id, {
       status: TaskStatus.ACTIVE, notes: `Running on ${review.deviceId} as ${executionId}`,
     }, context)) return;
+    const policy = extractAcpWorkerTaskPolicy(offer.metadata);
     await opened.tasks.createTask({
       prompt: offeredPrompt(offer), ...(offer.title && { title: offer.title }),
       workspace: target.workspace, runner: target.runner, agentRole: 'worker', parentTaskId: offer.id,
       executionDeviceId: scope.deviceId, idempotencyKey: key, ...agent.binding,
+      ...(policy ? {
+        metadata: {
+          ...(policy.model ? { model: policy.model } : {}),
+          ...(policy.modelTier ? { modelTier: policy.modelTier } : {}),
+          ...(policy.swarmRole ? { swarmRole: policy.swarmRole } : {}),
+          ...(policy.ownedPaths?.length ? { ownedPaths: policy.ownedPaths } : {}),
+        },
+      } : {}),
     }, agent.context);
     this.started.add(offer.id);
     this.options.report(`${label}: started in ${target.workspace}`);
