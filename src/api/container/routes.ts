@@ -44,6 +44,7 @@ import { registerSwarmPeerSignalingRoutes } from '../handlers/SwarmPeerSignaling
 import { registerPodInvocationProxyRoutes } from '../handlers/PodInvocationProxyHandler';
 import { registerLocalRunDeliveryRoute, type LocalRunDeliveryHandlerOptions } from '../handlers/LocalRunDeliveryHandler';
 import { registerMatrixRoutes } from '../handlers/MatrixHandler';
+import { registerMatrixInviteRoutes } from '../handlers/MatrixInviteHandler';
 import { registerCoordinationRoutes } from '../handlers/CoordinationHandler';
 import { registerDashboardRoutes } from '../handlers/DashboardHandler';
 import { registerSettingsRoutes } from '../handlers/SettingsHandler';
@@ -401,6 +402,12 @@ function registerSharedRoutes(
   });
   const matrixPodResolver = createMatrixPodResolver(podLookupRepository);
   registerMatrixRoutes(server, { store: matrixStore, resolvePodUrl: matrixPodResolver, baseUrl: process.env.CSS_BASE_URL });
+  registerMatrixInviteRoutes(server, {
+    store: matrixStore,
+    inviteStore: container.resolve('matrixInviteStore'),
+    resolvePodUrl: matrixPodResolver,
+    baseUrl: process.env.CSS_BASE_URL,
+  });
   registerAgentWakeRoutes(server, {
     service: new AgentWakeRuntimeService(container.resolve('serverGroupReconcilerService').getQueue(), matrixStore),
     resolveContext: request => resolveMatrixContext(request, matrixPodResolver),

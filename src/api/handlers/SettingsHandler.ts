@@ -15,6 +15,7 @@ export function registerSettingsRoutes(server: ApiServer, options: SettingsHandl
     ['/device', 'This device'],
     ['/inbox', 'Inbox'],
     ['/notifications', 'Notifications'],
+    ['/invite', 'Group invite'],
   ] as const) {
     registerStaticSpaRoutes(server, {
       prefix,

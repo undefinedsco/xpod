@@ -42,6 +42,7 @@ import { createInstalledLocalPiExecution, localPiStorageRoot } from '../runs/cre
 import { InstalledAcpDevices, nativeAcpDeviceStorageRoot } from '../runs/InstalledAcpDevices';
 import { createRunModelAccessOpener } from '../runs/RunModelAccess';
 import { createAcpSuperAgentControlResolver } from '../runs/SuperAgentControlContext';
+import { extractAcpWorkerTaskPolicy } from '../runs/LocalAcpRunDevice';
 import { bundledXpodCli } from '../runs/XpodCliShim';
 import { createSystemNotificationRuntime } from '../handlers/SystemNotificationHandler';
 import { InstalledTaskDevices } from '../runs/InstalledTaskDevices';
@@ -118,7 +119,7 @@ import { ApiServer } from '../ApiServer';
 import { ChatKitService } from '../chatkit/service';
 import { PodChatKitStore, type PodChatKitStoreOptions } from '../chatkit/pod-store';
 import { VercelAiProvider } from '../chatkit/ai-provider';
-import { createMatrixStorageVerifier, PodMatrixStore, SqlMatrixRoomDirectory } from '../matrix';
+import { createMatrixStorageVerifier, PodMatrixStore, SqlMatrixRoomDirectory, SqlMatrixRoomInviteStore, type MatrixRoomInviteStore } from '../matrix';
 import { ClientReconcilerCoordinator, ServerGroupReconcilerService } from '../reconciler';
 import { AgentRuntimeRegistry } from '../runs/AgentRuntimeRegistry';
 import { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBackend';
@@ -1066,6 +1067,12 @@ export function registerCommonServices(
           await bindings.resolveRunContext(task.authBinding.id, context)),
         ...(resolveSuperAgentControl ? { resolveSuperAgentControl } : {}),
         ...(openModelAccess ? { openModelAccess } : {}),
+        resolveTaskPolicy: async ({ taskId, context }) => {
+          const task = await (pod.loadCommittedTask
+            ? pod.loadCommittedTask(taskId, context)
+            : pod.loadTask(taskId, context));
+          return extractAcpWorkerTaskPolicy(task?.metadata);
+        },
       });
     }).singleton(),
 
@@ -1086,6 +1093,10 @@ export function registerCommonServices(
       return new ClientReconcilerCoordinator({
         redisUrl: config.redisUrl,
       });
+    }).singleton(),
+
+    matrixInviteStore: asFunction(({ db }: ApiContainerCradle) => {
+      return new SqlMatrixRoomInviteStore(db);
     }).singleton(),
 
     matrixStore: asFunction(({ db, ownerPodAccess, podLookupRepo, serverGroupReconcilerService }: ApiContainerCradle) => {

@@ -1,6 +1,7 @@
 import type { ResolvedAgentConfig } from '../../agents/config/types';
 import type { AIConnectionInvocationConfig } from '../../agents/types';
 import type { WorkspaceRef } from '../workspace/types';
+import type { SwarmWorkerRole } from './SwarmTierPolicy';
 
 import type {
   DeviceTaskExecutors as DeviceTaskExecutorsContract,
@@ -304,6 +305,27 @@ export interface AgentRuntimeConfig {
    * When set to 'superagent', Pi enforces read-only permissionMode='plan'.
    */
   agentRole?: AgentRole;
+  /**
+   * Optional explicit model ID requested for this Run (used by ACP executors
+   * that advertise their own model catalog via `session/new`).
+   */
+  model?: string;
+  /**
+   * Optional logical Swarm model tier (`helium`, `neon`, `carbon`, `hydrogen`,
+   * `fast`, `balanced`, `strong`, etc.) resolved against the executor's live
+   * model catalog when available.
+   */
+  modelTier?: string;
+  /**
+   * Optional Swarm worker role (`builder`, `verifier`, `scout`). Read-only
+   * roles (`verifier`, `scout`) enforce read-only ACP session mode and
+   * fail-closed denial of write/edit tool permission requests.
+   */
+  swarmRole?: SwarmWorkerRole;
+  /**
+   * Optional workspace-relative paths this worker is permitted to modify.
+   */
+  ownedPaths?: readonly string[];
   /**
    * Invocation-scoped Xpod AI Connection. Model runners fail closed without it;
    * raw Pod provider credentials must never be placed in agentConfig.

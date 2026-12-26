@@ -156,6 +156,7 @@ describe('registerRoutes mode wiring', () => {
         loadRunSteps: vi.fn(),
       },
       matrixStore: {},
+      matrixInviteStore: {},
       clientReconcilerCoordinator: {},
       runExecutionBackend: {
         getClient: vi.fn(() => ({

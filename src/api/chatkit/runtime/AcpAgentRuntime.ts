@@ -43,6 +43,16 @@ import {
   acpAgentMessageText,
   type AcpSessionHistoryLimits,
 } from '../../runs/AcpSessionHistoryReplay';
+import {
+  safeAcpPermissionOutcome,
+  withOwnedPathsPolicy,
+  withReadOnlyWorkerPolicy,
+} from '../../runs/RoutineWorkspaceApprovals';
+import {
+  defaultSwarmTierRegistry,
+  getSwarmRolePolicy,
+  type SwarmWorkerRole,
+} from '../../runs/SwarmTierPolicy';
 
 interface AgentRuntimeRunInput {
   runId?: string;
@@ -436,8 +446,17 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         agentConfig: sessionConfig,
         signal: controller.signal,
         previousSession,
+        model: config.model,
+        modelTier: config.modelTier,
+        swarmRole: config.swarmRole,
       });
       const sessionId = opened.sessionId;
+      const swarmRolePolicy = config.swarmRole ? getSwarmRolePolicy(config.swarmRole) : undefined;
+      if (swarmRolePolicy?.readOnly) {
+        permissionBridge = withReadOnlyWorkerPolicy(permissionBridge);
+      } else if (config.ownedPaths?.length) {
+        permissionBridge = withOwnedPathsPolicy(permissionBridge, workdir, config.ownedPaths);
+      }
 
       // Abort may arrive while initialize/session-new is in flight. Do not
       // start a prompt for a turn the caller already cancelled.
@@ -527,10 +546,13 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       agentConfig?: ResolvedAgentConfig;
       signal?: AbortSignal;
       previousSession?: string | null;
+      model?: string;
+      modelTier?: string;
+      swarmRole?: SwarmWorkerRole;
     },
   ): Promise<{ sessionId: string; replay?: AcpSessionHistoryReplay }> {
-    const { agentConfig, signal, previousSession } = input;
-    // One total budget for initialize + session/new, not one per request.
+    const { agentConfig, signal, previousSession, model, modelTier, swarmRole } = input;
+    // One total budget for initialize + session/new (+ optional set_model/set_mode), not one per request.
     const handshake = acpHandshakeBudget(this.options.initTimeoutMs);
 
     const initialize = await initializeAcpSession(runner, handshake, signal);
@@ -567,7 +589,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         ? this.beginHistoryReplay(runner, previousSession)
         : undefined;
       try {
-        const loaded = await acpHandshakeRequest<object>(runner, method, {
+        const loaded = await acpHandshakeRequest<AcpSessionResponse>(runner, method, {
           cwd: workdir, mcpServers: sessionParams.mcpServers, sessionId: previousSession,
         }, signal, handshake);
         if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) {
@@ -577,6 +599,13 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         // for live output of the new turn. The live turn keeps only replay
         // message ids: its history text is display-only and already dropped.
         replay?.replay.sealForLiveTurn();
+        await this.applySessionPreferences(runner, previousSession, loaded, {
+          requestedModel: model?.trim() || agentConfig?.model?.trim() || undefined,
+          requestedTier: modelTier?.trim() || undefined,
+          swarmRole,
+          signal,
+          handshake,
+        });
         return { sessionId: previousSession, replay: replay?.replay };
       } catch (error) {
         replay?.replay.fail();
@@ -586,7 +615,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       }
     }
 
-    const newSession = await acpHandshakeRequest<{ sessionId: string }>(
+    const newSession = await acpHandshakeRequest<AcpSessionResponse & { sessionId: string }>(
       runner,
       'session/new',
       sessionParams,
@@ -596,7 +625,99 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     if (!newSession?.sessionId) {
       throw new Error('ACP session/new did not return sessionId');
     }
+    await this.applySessionPreferences(runner, newSession.sessionId, newSession, {
+      requestedModel: model?.trim() || agentConfig?.model?.trim() || undefined,
+      requestedTier: modelTier?.trim() || undefined,
+      swarmRole,
+      signal,
+      handshake,
+    });
     return { sessionId: newSession.sessionId };
+  }
+
+  /**
+   * Apply declarative model/tier and read-only role preferences onto an open ACP
+   * session using standard ACP `session/set_model` and `session/set_mode` calls
+   * when advertised by the executor's session response.
+   */
+  private async applySessionPreferences(
+    runner: AcpRunner,
+    sessionId: string,
+    session: AcpSessionResponse,
+    options: {
+      requestedModel?: string;
+      requestedTier?: string;
+      swarmRole?: SwarmWorkerRole;
+      signal?: AbortSignal;
+      handshake: ReturnType<typeof acpHandshakeBudget>;
+    },
+  ): Promise<void> {
+    const { requestedModel, requestedTier, swarmRole, signal, handshake } = options;
+
+    if (requestedModel || requestedTier) {
+      const availableModels = Array.isArray(session.models?.availableModels)
+        ? session.models.availableModels
+          .map((entry) => (entry && typeof entry.modelId === 'string' ? entry.modelId.trim() : ''))
+          .filter((id) => id.length > 0)
+        : [];
+      const currentModelId = typeof session.models?.currentModelId === 'string'
+        ? session.models.currentModelId.trim()
+        : undefined;
+      if (availableModels.length > 0) {
+        const match = defaultSwarmTierRegistry.resolveModel({
+          requestedModel,
+          tier: requestedTier,
+          availableModels,
+        });
+        const selected = match.model;
+        if ((match.matchedBy === 'explicit' || match.matchedBy === 'tier') && selected) {
+          if (!availableModels.includes(selected)) {
+            this.logger.warn(`Requested ACP model "${selected}" is not advertised by this session; keeping default model`);
+          } else if (selected !== currentModelId) {
+            try {
+              await acpHandshakeRequest(runner, 'session/set_model', {
+                sessionId,
+                modelId: selected,
+              }, signal, handshake);
+              this.logger.info(`Applied ACP session model "${selected}" (matchedBy=${match.matchedBy}${match.tier ? `, tier=${match.tier}` : ''})`);
+            } catch (error) {
+              if (isMethodNotFoundError(error)) {
+                this.logger.warn(`ACP executor does not implement session/set_model; keeping default model`);
+              } else {
+                throw error;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const rolePolicy = swarmRole ? getSwarmRolePolicy(swarmRole) : undefined;
+    if (rolePolicy?.readOnly) {
+      const availableModes = Array.isArray(session.modes?.availableModes)
+        ? session.modes.availableModes
+          .map((entry) => (entry && typeof entry.id === 'string' ? entry.id.trim() : ''))
+          .filter((id) => id.length > 0)
+        : [];
+      const currentModeId = typeof session.modes?.currentModeId === 'string'
+        ? session.modes.currentModeId.trim()
+        : undefined;
+      if (availableModes.includes('plan') && currentModeId !== 'plan') {
+        try {
+          await acpHandshakeRequest(runner, 'session/set_mode', {
+            sessionId,
+            modeId: 'plan',
+          }, signal, handshake);
+          this.logger.info(`Applied ACP read-only session mode "plan" for swarmRole=${swarmRole}`);
+        } catch (error) {
+          if (isMethodNotFoundError(error)) {
+            this.logger.warn(`ACP executor does not implement session/set_mode; relying on permission enforcement`);
+          } else {
+            throw error;
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -980,14 +1101,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
   }
 
   private safePermissionOutcome(options: AcpPermissionOption[]): AcpPermissionOutcome {
-    const reject =
-      options.find((option) => option.kind === 'reject_once') ??
-      options.find((option) => option.kind === 'reject_always') ??
-      options.find((option) => option.kind !== 'allow_once' && option.kind !== 'allow_always' && /reject|deny|no/i.test(option.name ?? ''));
-    if (reject) {
-      return { outcome: 'selected', optionId: reject.optionId };
-    }
-    return { outcome: 'cancelled' };
+    return safeAcpPermissionOutcome(options);
   }
 
   /**
@@ -1300,6 +1414,21 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       ? { type: 'error', message, failureReason: 'sign-in-required' }
       : { type: 'error', message };
   }
+}
+
+interface AcpSessionResponse {
+  models?: {
+    currentModelId?: string;
+    availableModels?: Array<{ modelId?: string; name?: string }>;
+  };
+  modes?: {
+    currentModeId?: string;
+    availableModes?: Array<{ id?: string; name?: string; description?: string }>;
+  };
+}
+
+function isMethodNotFoundError(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && (error as { code?: unknown }).code === -32601);
 }
 
 class AsyncPushQueue<T> {
