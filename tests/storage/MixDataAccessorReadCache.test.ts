@@ -154,9 +154,9 @@ describe('MixDataAccessor bounded post-auth read cache', () => {
     await warmBoth();
     expect(vi.mocked(structured.getMetadata).mock.calls.length - beforeWrite).toBeGreaterThanOrEqual(2);
 
-    // writeMetadata
-    const beforeMeta = vi.mocked(structured.getMetadata).mock.calls.length;
+    // writeMetadata (measure cache misses after the authoritative placement read inside writeMetadata)
     await accessor.writeMetadata(docId, makeMeta(docId));
+    const beforeMeta = vi.mocked(structured.getMetadata).mock.calls.length;
     await warmBoth();
     expect(vi.mocked(structured.getMetadata).mock.calls.length - beforeMeta).toBe(2);
 

@@ -119,12 +119,14 @@ describe('legacy storage revision upgrade under resource locks', () => {
       return original(identifier, callback);
     });
     const put = vi.spyOn(engine, 'put');
+    const applyDelta = vi.spyOn(engine, 'applyDelta');
     const response = await store.getRepresentation(id, {});
     const committed = etags.getETag(await accessor.getMetadata(id));
     expect(etags.getETag(response.metadata)).toBe(committed);
     expect(await consume(response)).toEqual(['concurrent writer']);
     // The ordinary document write persists metadata and data; the upgrade adds neither.
-    expect(put).toHaveBeenCalledTimes(2);
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(applyDelta).toHaveBeenCalledTimes(1);
   });
 
   it('fails closed on revision persistence failure and recovers without touching the old body', async () => {

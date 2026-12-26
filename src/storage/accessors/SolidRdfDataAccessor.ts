@@ -435,16 +435,11 @@ export class SolidRdfDataAccessor implements DataAccessor {
   public async deleteResource(identifier: ResourceIdentifier): Promise<void> {
     await this.initialize();
     const { name, parent } = this.getRelatedNames(identifier);
-    await this.rdfEngine.delete({ graph: name });
-    await this.rdfEngine.delete({ graph: this.getMetadataNode(name) });
-    if (parent) {
-      await this.rdfEngine.delete({
-        graph: parent,
-        subject: parent,
-        predicate: LDP.terms.contains,
-        object: name,
-      });
-    }
+    await this.rdfEngine.applyDelta([
+      { graph: name },
+      { graph: this.getMetadataNode(name) },
+      ...(parent ? [{ graph: parent, subject: parent, predicate: LDP.terms.contains, object: name }] : []),
+    ], []);
   }
 
   /** Final lifecycle sweep for Pod facts not reachable through LDP containment. */
@@ -579,12 +574,11 @@ export class SolidRdfDataAccessor implements DataAccessor {
   private async replaceMetadata(name: NamedNode, metadata: RepresentationMetadata, parent?: NamedNode): Promise<void> {
     stampStorageVersion(metadata);
     const metaName = this.getMetadataNode(name);
-    await this.rdfEngine.delete({ graph: metaName });
     const inserts = this.toGraphQuads(metaName, metadata.quads());
     if (parent) {
       inserts.push(quad(parent, LDP.terms.contains, name, parent) as Quad);
     }
-    await this.rdfEngine.put(inserts);
+    await this.rdfEngine.applyDelta([{ graph: metaName }], inserts);
     captureStorageVersion(metadata);
   }
 

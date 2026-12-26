@@ -1,0 +1,24 @@
+# Run on the NAS itself. See docs/personal-cloud-drive-spec.md.
+services:
+  xpod:
+    image: "${XPOD_IMAGE:?Set XPOD_IMAGE to an Xpod build with cold disk support}"
+    restart: unless-stopped
+    environment:
+      XPOD_EDITION: local
+      CSS_BASE_URL: "${CSS_BASE_URL:?Set the public Xpod URL}"
+      SOLID_OIDC_ISSUER: "${CSS_BASE_URL}"
+      CSS_ROOT_FILE_PATH: /app/data
+      XPOD_COLD_DISK_MOUNT: /mnt/xpod-cold
+    ports:
+      - "127.0.0.1:5737:5737"
+    volumes:
+      - type: bind
+        source: "${NAS_DATA_DIR:?Set the existing service data directory}"
+        target: /app/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${NAS_COLD_DIR:?Set the existing cold storage directory}"
+        target: /mnt/xpod-cold
+        bind:
+          create_host_path: false
