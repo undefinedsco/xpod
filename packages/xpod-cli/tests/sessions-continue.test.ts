@@ -208,7 +208,7 @@ describe('all 5 built-in continuation adapters', () => {
     expect(agySpec.executable).toBe('agy');
     expect(agySpec.args).toEqual(['acp']);
     expect(agySpec.usedHandoff).toBe(true);
-    expect(agySpec.note).toMatch(/acp\.session_load/iu);
+    expect(agySpec.note).toContain('acp.session_load');
 
     // OpenCode: handoff-only
     const opencode = registry.get('opencode')!;
@@ -405,9 +405,9 @@ describe('executeSessionsContinue CLI command', () => {
       loadCredentialsImpl: () => fakeCreds('https://issuer.example'),
       requireAuthContextImpl: async () => fakeAuth(),
       resolveGatewayClientImpl: async (opts) => ({
-        podUrl: opts.podUrl ?? 'https://pod.example/alice/',
-        transportOrigin: opts.url ?? 'https://pod.example',
-        token: opts.token ?? 'tok_test_continue',
+        podUrl: opts?.podUrl ?? 'https://pod.example/alice/',
+        transportOrigin: opts?.url ?? 'https://pod.example',
+        token: opts?.token ?? 'tok_test_continue',
       }) as any,
       fetchImpl: (async (url: RequestInfo | URL, init?: RequestInit) => {
         capturedRequests.push({
