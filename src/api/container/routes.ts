@@ -3,7 +3,7 @@ import { PodDeletionOperationRepository } from '../../identity/drizzle/PodDeleti
 import { RunDevicePairingRepository } from '../../identity/drizzle/RunDevicePairingRepository';
 import { confirmedRunDeviceOrigin, registeredRunDeviceOrigin } from '../runs/RunDevicePairing';
 import type { RunProjectionScope } from '../runs/RunProjectionIdentity';
-import { registerRunDevicePairingRoutes } from '../handlers/RunDevicePairingHandler';
+import { createCloudPairedTaskDeviceLister, registerRunDevicePairingRoutes } from '../handlers/RunDevicePairingHandler';
 import { NodeTokenAuthenticator } from '../auth/NodeTokenAuthenticator';
 import { createMatrixPodResolver, resolveMatrixContext } from '../matrix/MatrixPodResolver';
 import { AgentWakeRuntimeService } from '../reconciler/AgentWakeRuntimeService';
@@ -113,9 +113,11 @@ export function registerRoutes(container: AwilixContainer<ApiContainerCradle>): 
   const acp = container.resolve('installedAcpDevices');
 
   let workerMessageOrigin: ((scope: RunProjectionScope) => Promise<string | undefined>) | undefined;
+  let listPairedTaskDevices: TaskHandlerOptions['listPairedTaskDevices'];
   if (config.edition === 'cloud') {
     const nodes = container.resolve('nodeRepo');
     const pods = container.resolve('podLookupRepo');
+    const resolvePod = container.resolve('aiConnectionsPodBaseUrlResolver');
     const nodeAuth = new NodeTokenAuthenticator({ repository: nodes });
     registerPodDeletionGrantRoutes(server, new PodDeletionOperationRepository(config.databaseUrl), nodeAuth, pods && { pods, nodes });
     const pairings = new RunDevicePairingRepository(config.databaseUrl);
@@ -123,12 +125,17 @@ export function registerRoutes(container: AwilixContainer<ApiContainerCradle>): 
       const owned = await pods?.findAllByWebId(webId) ?? [];
       return [...new Set(owned.flatMap(pod => [pod.edgeNodeId, pod.nodeId]).filter(id => id !== undefined))];
     };
-    registerRunDevicePairingRoutes(server, {
+    const pairingDeps = {
       store: pairings,
-      nodeAuth, resolvePod: container.resolve('aiConnectionsPodBaseUrlResolver'),
-      getDevice: id => nodes.getSpNode(id),
+      resolvePod,
+      getDevice: (id: string) => nodes.getSpNode(id),
       ownedDeviceIds,
+    };
+    registerRunDevicePairingRoutes(server, {
+      ...pairingDeps,
+      nodeAuth,
     });
+    listPairedTaskDevices = createCloudPairedTaskDeviceLister(pairingDeps);
     workerMessageOrigin = async scope => {
       const [owned, device, records] = await Promise.all([
         ownedDeviceIds(scope.webId), nodes.getSpNode(scope.deviceId), pairings.list(scope),
@@ -156,7 +163,7 @@ export function registerRoutes(container: AwilixContainer<ApiContainerCradle>): 
   }
 
   // 共享路由
-  registerSharedRoutes(container, server);
+  registerSharedRoutes(container, server, { listPairedTaskDevices });
 
   // 根据 edition 注册专属路由
   if (config.edition === 'cloud') {
@@ -266,6 +273,7 @@ function registerHealthRoutes(server: ApiServer): void {
 function registerSharedRoutes(
   container: AwilixContainer<ApiContainerCradle>,
   server: ApiServer,
+  sharedOptions: { listPairedTaskDevices?: TaskHandlerOptions['listPairedTaskDevices'] } = {},
 ): void {
   const nodeRepo = container.resolve('nodeRepo') as EdgeNodeRepository;
   const chatService = container.resolve('chatService');
@@ -379,6 +387,7 @@ function registerSharedRoutes(
     taskService: container.resolve('taskService'), runStore: chatKitStore,
     liveStepBuffer: runLiveStepBuffer,
     listTaskExecutors: taskDevices && (context => taskDevices.taskExecutors(context)),
+    ...(sharedOptions.listPairedTaskDevices ? { listPairedTaskDevices: sharedOptions.listPairedTaskDevices } : {}),
     ...(acpDevices ? {
       setTaskConcurrency: (maxConcurrentRuns, context) =>
         acpDevices.setMaxConcurrentRunsForOwner(maxConcurrentRuns, context),

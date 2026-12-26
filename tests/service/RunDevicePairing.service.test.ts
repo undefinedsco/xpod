@@ -7,7 +7,7 @@ import { NodeTokenAuthenticator } from '../../src/api/auth/NodeTokenAuthenticato
 import { registerLocalRunDeliveryRoute } from '../../src/api/handlers/LocalRunDeliveryHandler';
 import { LocalAcpRunDevice } from '../../src/api/runs/LocalAcpRunDevice';
 import { LOCAL_RUN_DELIVERY_PATH } from '../../src/api/runs/LocalRunDelivery';
-import { registerRunDevicePairingRoutes } from '../../src/api/handlers/RunDevicePairingHandler';
+import { createCloudPairedTaskDeviceLister, registerRunDevicePairingRoutes } from '../../src/api/handlers/RunDevicePairingHandler';
 import { AuthMiddleware } from '../../src/api/middleware/AuthMiddleware';
 import { ManagedRunPodBindings, openManagedRunPodAuthority } from '../../src/api/runs/ManagedRunPodBindings';
 import { getSqliteRuntime } from '../../src/storage/SqliteRuntime';
@@ -246,4 +246,42 @@ it('retains confirmed ownership across a writer restart and waits for a fresh sn
     await authority?.close();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+it('lists Cloud paired task devices and candidates with strict owner scope checks', async () => {
+  const seenAt = new Date('2026-12-26T18:00:00.000Z');
+  const listDevices = createCloudPairedTaskDeviceLister({
+    store: {
+      list: async () => [
+        { id: 'pair-1', webId: owner, podIri: cloudPod, deviceId: deviceId, origin: nodeOrigin, expiresAt: 2000, confirmed: true },
+        { id: 'pair-2', webId: owner, podIri: cloudPod, deviceId: 'stale-node', origin: 'https://old.example.test', expiresAt: 2000, confirmed: true },
+      ],
+    },
+    resolvePod: createOwnerPodBaseUrlResolver({
+      findByWebId: async () => undefined,
+      findAllByWebId: async webId => webId === owner ? [{ podId: cloudPod, accountId: owner, webId, baseUrl: cloudPod }] : [],
+    }, 'unique'),
+    ownedDeviceIds: async webId => webId === owner ? [deviceId, 'stale-node', 'cand-node'] : [],
+    getDevice: async id => {
+      if (id === deviceId) return { nodeId: id, publicUrl: nodeOrigin, displayName: 'Mini', lastSeen: seenAt };
+      if (id === 'stale-node') return { nodeId: id, publicUrl: 'https://new.example.test', displayName: 'Moved' };
+      if (id === 'cand-node') return { nodeId: id, publicUrl: 'https://cand.example.test', displayName: 'Laptop', lastSeen: seenAt };
+      return undefined;
+    },
+  });
+
+  expect(await listDevices({ type: 'solid', webId: owner, requestedPodUrl: cloudPod, internalInvocation: true })).toBeUndefined();
+  expect(await listDevices({ type: 'solid', webId: owner, requestedPodUrl: cloudPod, viaGatewayApiKey: true })).toBeUndefined();
+  await expect(listDevices({ type: 'solid', webId: owner, requestedPodUrl: otherPod })).rejects.toThrow('service_access_missing');
+
+  const result = await listDevices({ type: 'solid', webId: owner, requestedPodUrl: cloudPod });
+  expect(result).toEqual({
+    devices: [
+      { id: 'pair-1', deviceId, label: 'Mini', confirmed: true, origin: nodeOrigin, lastSeen: seenAt.toISOString() },
+      { id: 'pair-2', deviceId: 'stale-node', confirmed: false, needsRepair: true },
+    ],
+    candidates: [
+      { deviceId: 'cand-node', label: 'Laptop', origin: 'https://cand.example.test', lastSeen: seenAt.toISOString() },
+    ],
+  });
 });

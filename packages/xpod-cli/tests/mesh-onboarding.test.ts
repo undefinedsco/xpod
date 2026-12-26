@@ -231,6 +231,82 @@ test('executeTaskRunCommand creates and starts a device-bound task with human se
   }, { requireAuthImpl: async () => MOCK_AUTH, fetchImpl: mockFetch })).rejects.toThrow();
 });
 
+test('executeTaskExecutorsCommand and executeTaskRunCommand never send --url override to requireAuth', async () => {
+  const seenAuthOptions: Array<{ url?: string }> = [];
+  const seenUrls: Array<{ url: string; podHeader?: string }> = [];
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    seenUrls.push({ url, podHeader: headers['X-Xpod-Pod-Url'] });
+    if (url.endsWith('/api/tasks/execution')) {
+      return new Response(JSON.stringify({
+        execution: { deviceId: 'mini-1', executors: [] },
+      }), { status: 200 });
+    }
+    if (url.endsWith('/api/tasks')) {
+      return new Response(JSON.stringify({ task: { id: 'task-1', status: 'active' } }), { status: 200 });
+    }
+    if (url.includes('/api/tasks/run?id=')) {
+      return new Response(JSON.stringify({ task: { id: 'task-1' }, run: { id: 'run-1', status: 'pending' } }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  const requireAuthImpl = async (options: { url?: string }) => {
+    seenAuthOptions.push(options);
+    return MOCK_AUTH;
+  };
+
+  const executors = await executeTaskExecutorsCommand({
+    url: 'http://127.0.0.1:3000',
+    podUrl: 'https://id.undefineds.cn/gcloud/',
+    requireAuthImpl,
+    fetchImpl: mockFetch,
+  });
+  expect(executors.apiBaseUrl).toBe('http://127.0.0.1:3000');
+  expect(executors.podRoot).toBe('https://id.undefineds.cn/gcloud/');
+  expect(executors.execution).toEqual({ deviceId: 'mini-1', executors: [] });
+
+  await executeTaskRunCommand({
+    instruction: 'Run locally',
+    deviceId: 'mini-1',
+    runner: 'pi:pi',
+    workspace: 'file:///tmp/repo',
+  }, {
+    url: 'http://127.0.0.1:3000',
+    podUrl: 'https://id.undefineds.cn/gcloud/',
+    requireAuthImpl,
+    fetchImpl: mockFetch,
+  });
+
+  expect(seenAuthOptions).toEqual([{}, {}]);
+  expect(seenUrls).toEqual([
+    { url: 'http://127.0.0.1:3000/api/tasks/execution', podHeader: 'https://id.undefineds.cn/gcloud/' },
+    { url: 'http://127.0.0.1:3000/api/tasks', podHeader: 'https://id.undefineds.cn/gcloud/' },
+    { url: 'http://127.0.0.1:3000/api/tasks/run?id=task-1', podHeader: 'https://id.undefineds.cn/gcloud/' },
+  ]);
+});
+
+test('executeTaskExecutorsCommand preserves Cloud devices and candidates when execution is null', async () => {
+  const mockFetch = (async () => new Response(JSON.stringify({
+    execution: null,
+    devices: [{ id: 'pair-1', deviceId: 'mini-1', label: 'Mini', confirmed: true, origin: 'https://mini.example' }],
+    candidates: [{ deviceId: 'laptop-1', label: 'Laptop', origin: 'https://laptop.example' }],
+  }), { status: 200 })) as typeof fetch;
+
+  const result = await executeTaskExecutorsCommand({
+    requireAuthImpl: async () => MOCK_AUTH,
+    fetchImpl: mockFetch,
+  });
+  expect(result.execution).toBeNull();
+  expect(result.devices).toEqual([
+    { id: 'pair-1', deviceId: 'mini-1', label: 'Mini', confirmed: true, origin: 'https://mini.example' },
+  ]);
+  expect(result.candidates).toEqual([
+    { deviceId: 'laptop-1', label: 'Laptop', origin: 'https://laptop.example' },
+  ]);
+});
+
 for (const args of [
   ['mesh', 'invite', '--help'],
   ['mesh', 'join', '--help'],

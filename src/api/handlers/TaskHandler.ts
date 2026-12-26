@@ -23,12 +23,15 @@ import {
 } from '../runs/LocalAcpRunDevice';
 import { sendPodAccessFailure } from './PodAccessFailureResponse';
 import type { LocalTaskEventInput, TaskEventReference } from '../tasks/LocalTaskEventStore';
+import type { PairedTaskDeviceList } from './RunDevicePairingHandler';
 
 export interface TaskHandlerOptions {
   taskService: TaskService<StoreContext>;
   runStore: RunStore<StoreContext>;
   liveStepBuffer?: RunLiveStepBuffer;
   listTaskExecutors?(context: StoreContext): Promise<DeviceTaskExecutors | undefined>;
+  /** Cloud control-plane view of owned paired execution devices (no Local executor catalogue). */
+  listPairedTaskDevices?(auth: AuthenticatedRequest['auth']): Promise<PairedTaskDeviceList | undefined>;
   setTaskConcurrency?(maxConcurrentRuns: number | null, context: StoreContext): Promise<AcpConcurrencySnapshot>;
   resolveDeviceTaskCreation?(context: StoreContext, deviceId: string): Promise<{
     service: TaskService<StoreContext>; context: StoreContext; binding: TaskAgentBinding;
@@ -67,10 +70,26 @@ export function registerTaskRoutes(server: ApiServer, options: TaskHandlerOption
     return id;
   };
   const listExecutors = options.listTaskExecutors;
-  if (listExecutors) server.get('/api/tasks/execution', guarded(async (request, context) => {
-    if (request.auth?.type !== 'solid' || !request.auth.requestedPodUrl) throw new Error('Select the exact Pod for this device');
-    return { execution: await listExecutors(context) };
-  }));
+  const listPairedDevices = options.listPairedTaskDevices;
+  if (listExecutors) {
+    server.get('/api/tasks/execution', guarded(async (request, context) => {
+      if (request.auth?.type !== 'solid' || !request.auth.requestedPodUrl) throw new Error('Select the exact Pod for this device');
+      return { execution: await listExecutors(context) };
+    }));
+  } else if (listPairedDevices) {
+    server.get('/api/tasks/execution', async (request, response) => {
+      if (request.auth?.type !== 'solid') { send(response, 401, { error: 'Authentication required' }); return; }
+      if (!request.auth.requestedPodUrl) { send(response, 400, { error: 'Select the exact Pod for this device' }); return; }
+      try {
+        const result = await listPairedDevices(request.auth);
+        if (!result) { send(response, 403, { error: 'Select an owned Pod with a Solid session' }); return; }
+        send(response, 200, { execution: null, devices: result.devices, candidates: result.candidates });
+      } catch (error) {
+        if (sendPodAccessFailure(response, error)) return;
+        send(response, 503, { error: 'Device pairings are unavailable' });
+      }
+    });
+  }
   const setTaskConcurrency = options.setTaskConcurrency;
   if (setTaskConcurrency) server.patch('/api/tasks/execution/concurrency', guarded(async (request, context) => {
     if (request.auth?.type !== 'solid' || !request.auth.requestedPodUrl) throw new Error('Select the exact Pod for this device');
