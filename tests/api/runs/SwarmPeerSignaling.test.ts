@@ -401,6 +401,16 @@ describe('SwarmPeerSignaling', () => {
       reason: 'invalid_signature',
     });
 
+    // Non-canonical trailing padding bit (decodes to the same 32 bytes under base64url).
+    const base64UrlAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const lastIdx = base64UrlAlphabet.indexOf(sig.at(-1)!);
+    expect(lastIdx).toBeGreaterThanOrEqual(0);
+    const flippedPaddingBit = `${payload}.${sig.slice(0, -1)}${base64UrlAlphabet[lastIdx ^ 1]}`;
+    expect(verifyPeerCapability(flippedPaddingBit, secret, { nowMs })).toEqual({
+      valid: false,
+      reason: 'invalid_signature',
+    });
+
     // Wrong secret.
     expect(verifyPeerCapability(token, otherSecret, { nowMs })).toEqual({
       valid: false,
