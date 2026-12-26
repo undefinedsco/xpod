@@ -11,6 +11,7 @@ import {
 } from '@undefineds.co/shared-ui'
 import { ExternalLink, Loader2, RefreshCcw, Terminal } from 'lucide-react'
 import type {
+  AcpConcurrencySnapshot,
   AiNativeExecutionCapability,
   AiNativeExecutionDevice,
   AiNativeExecutionRead,
@@ -147,16 +148,22 @@ export function AiNativeExecutionSection({
           这次检查没有完成，暂时无法读取本机 CLI 连接。你可以稍后重新检查。
         </InlineNotice>
       ) : (
-        <ExecutionRows devices={snapshot.devices} incomplete={snapshot.incomplete} />
+        <ExecutionRows
+          capability={capability}
+          devices={snapshot.devices}
+          incomplete={snapshot.incomplete}
+        />
       )}
     </section>
   )
 }
 
 function ExecutionRows({
+  capability,
   devices,
   incomplete,
 }: {
+  capability: AiNativeExecutionCapability
   devices: readonly AiNativeExecutionDevice[]
   incomplete: boolean
 }) {
@@ -170,8 +177,10 @@ function ExecutionRows({
       {devices.filter((device) => device.executors.length > 0).map((device, index) => (
         <ExecutionDevice
           key={`${device.deviceId}:${index}`}
+          capability={capability}
           deviceId={device.deviceId}
           executors={device.executors}
+          initialConcurrency={device.concurrency}
         />
       ))}
     </div>
@@ -179,15 +188,26 @@ function ExecutionRows({
 }
 
 function ExecutionDevice({
+  capability,
   deviceId,
   executors,
+  initialConcurrency,
 }: {
+  capability: AiNativeExecutionCapability
   deviceId: string
   executors: readonly TaskExecutorStatus[]
+  initialConcurrency?: AcpConcurrencySnapshot
 }) {
   return (
     <section aria-label={`执行设备 ${deviceId}`} data-device-id={deviceId} className="space-y-2">
       <p className="text-xs text-muted-foreground">执行设备：{deviceId}</p>
+      {initialConcurrency ? (
+        <DeviceConcurrencyControl
+          capability={capability}
+          deviceId={deviceId}
+          initialConcurrency={initialConcurrency}
+        />
+      ) : null}
       <ListSurface asChild className="divide-y-0 border-border/70 bg-transparent">
         <ul aria-label={`执行设备 ${deviceId} 的执行器`}>
           {executors.map((executor) => {
@@ -251,5 +271,153 @@ function ExecutionDevice({
         </ul>
       </ListSurface>
     </section>
+  )
+}
+
+function DeviceConcurrencyControl({
+  capability,
+  deviceId,
+  initialConcurrency,
+}: {
+  capability: AiNativeExecutionCapability
+  deviceId: string
+  initialConcurrency: AcpConcurrencySnapshot
+}) {
+  const [concurrency, setConcurrency] = useState<AcpConcurrencySnapshot>(initialConcurrency)
+  const [mode, setMode] = useState<'auto' | 'custom'>(initialConcurrency.mode)
+  const [customValue, setCustomValue] = useState<string>(String(initialConcurrency.limit))
+  const [saving, setSaving] = useState(false)
+  const [feedback, setFeedback] = useState<{ tone: 'ok' | 'error'; text: string } | undefined>()
+
+  useEffect(() => {
+    setConcurrency(initialConcurrency)
+    setMode(initialConcurrency.mode)
+    setCustomValue(String(initialConcurrency.limit))
+  }, [initialConcurrency])
+
+  const apply = async (next: number | null) => {
+    if (!capability.setConcurrency) return
+    setSaving(true)
+    setFeedback(undefined)
+    try {
+      const updated = await capability.setConcurrency(next, new AbortController().signal, deviceId)
+      setConcurrency(updated)
+      setMode(updated.mode)
+      setCustomValue(String(updated.limit))
+      setFeedback({ tone: 'ok', text: updated.mode === 'auto' ? '已恢复自动并发上限' : `已保存并发上限 ${updated.limit}` })
+    } catch (error) {
+      setFeedback({ tone: 'error', text: error instanceof Error ? error.message : '保存并发上限失败' })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleSave = () => {
+    if (mode === 'auto') {
+      void apply(null)
+      return
+    }
+    const parsed = Number(customValue.trim())
+    if (!Number.isInteger(parsed) || parsed < concurrency.min || parsed > concurrency.max) {
+      setFeedback({ tone: 'error', text: `请输入 ${concurrency.min}–${concurrency.max} 之间的整数` })
+      return
+    }
+    void apply(parsed)
+  }
+
+  const modeLabel = concurrency.mode === 'custom' ? '自定义' : '自动'
+  return (
+    <div
+      aria-label={`执行设备 ${deviceId} 并行 Subagent 并发上限`}
+      className="space-y-2 rounded-xl border border-border/70 px-4 py-3"
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <p className="text-sm font-medium text-foreground/90">并行 Subagent 并发上限</p>
+        <p className="text-xs text-muted-foreground">
+          运行中 {concurrency.running} · 等待审批 {concurrency.waitingInput} · 当前上限 {concurrency.limit}（{modeLabel}）
+        </p>
+      </div>
+      {capability.setConcurrency ? (
+        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+          <div role="radiogroup" aria-label="并发上限模式" className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              variant={mode === 'auto' ? 'default' : 'outline'}
+              size="sm"
+              className="h-8 text-xs"
+              disabled={saving}
+              aria-pressed={mode === 'auto'}
+              onClick={() => {
+                setMode('auto')
+                setFeedback(undefined)
+              }}
+            >
+              自动（按 CPU 核数）
+            </Button>
+            <Button
+              type="button"
+              variant={mode === 'custom' ? 'default' : 'outline'}
+              size="sm"
+              className="h-8 text-xs"
+              disabled={saving}
+              aria-pressed={mode === 'custom'}
+              onClick={() => {
+                setMode('custom')
+                setFeedback(undefined)
+              }}
+            >
+              自定义
+            </Button>
+          </div>
+          {mode === 'custom' ? (
+            <input
+              type="number"
+              aria-label="自定义并发上限"
+              min={concurrency.min}
+              max={concurrency.max}
+              step={1}
+              disabled={saving}
+              value={customValue}
+              onChange={(event) => {
+                setCustomValue(event.target.value)
+                setFeedback(undefined)
+              }}
+              className="h-8 w-20 rounded-md border border-border/70 bg-transparent px-2 text-xs text-foreground"
+            />
+          ) : null}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-8 text-xs"
+            disabled={saving}
+            onClick={handleSave}
+          >
+            {saving ? <Loader2 aria-hidden="true" className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
+            保存
+          </Button>
+          {concurrency.mode === 'custom' ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 text-xs"
+              disabled={saving}
+              onClick={() => { void apply(null) }}
+            >
+              恢复自动
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {feedback ? (
+        <p
+          role="status"
+          className={feedback.tone === 'error' ? 'text-xs text-destructive' : 'text-xs text-muted-foreground'}
+        >
+          {feedback.text}
+        </p>
+      ) : null}
+    </div>
   )
 }

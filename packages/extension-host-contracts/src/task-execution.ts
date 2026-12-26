@@ -57,6 +57,18 @@ export interface TaskExecutorStatus<Runner extends string = string> {
   sessionRestore?: 'load' | 'resume' | 'single-turn';
 }
 
+/** Live ACP subagent concurrency configuration and slot usage on one device. */
+export interface AcpConcurrencySnapshot {
+  limit: number;
+  defaultLimit: number;
+  mode: 'auto' | 'custom';
+  min: number;
+  max: number;
+  running: number;
+  waitingInput: number;
+  available: number;
+}
+
 /**
  * Executor status projected for one authenticated device.
  *
@@ -71,11 +83,13 @@ export interface DeviceTaskExecutors<Runner extends string = string> {
   acceptsManagedSchedules?: true;
   executors: TaskExecutorStatus<Runner>[];
   workspaces?: { workspace: string; runner: TaskExecutorStatus<Runner>['runner'] }[];
+  concurrency?: AcpConcurrencySnapshot;
 }
 
 export interface AiNativeExecutionDevice {
   deviceId: string;
   executors: readonly TaskExecutorStatus[];
+  concurrency?: AcpConcurrencySnapshot;
 }
 
 /** The host exposes status only for execution devices authorized for the active Pod. */
@@ -85,4 +99,9 @@ export type AiNativeExecutionRead =
 
 export interface AiNativeExecutionCapability {
   list(signal: AbortSignal): Promise<AiNativeExecutionRead>;
+  setConcurrency?(
+    maxConcurrentRuns: number | null,
+    signal: AbortSignal,
+    deviceId?: string,
+  ): Promise<AcpConcurrencySnapshot>;
 }

@@ -329,6 +329,51 @@ describe('public Pod task routes', () => {
     });
     expect(badRole.status).toBe(400);
   });
+
+  it('exposes concurrency in GET /api/tasks/execution and validates PATCH /api/tasks/execution/concurrency', async () => {
+    let limit: number | null = null;
+    const defaultLimit = 16;
+    const snapshot = () => ({
+      limit: limit ?? defaultLimit,
+      defaultLimit,
+      mode: limit === null ? 'auto' as const : 'custom' as const,
+      min: 1,
+      max: 64,
+      running: 2,
+      waitingInput: 1,
+      available: Math.max(0, (limit ?? defaultLimit) - 2),
+    });
+    const listTaskExecutors = vi.fn(async () => ({
+      deviceId: 'local-mini',
+      executors: [],
+      concurrency: snapshot(),
+    }));
+    const setTaskConcurrency = vi.fn(async (next: number | null) => {
+      limit = next;
+      return snapshot();
+    });
+    const app = setup({ listTaskExecutors, setTaskConcurrency });
+
+    const getRes = await app.request('get', '/api/tasks/execution', undefined, true, false, 'https://pod.test/');
+    expect(getRes.status).toBe(200);
+    expect(getRes.body.execution.concurrency).toEqual(snapshot());
+
+    expect((await app.request('patch', '/api/tasks/execution/concurrency', { maxConcurrentRuns: 8 }, false)).status).toBe(401);
+    expect((await app.request('patch', '/api/tasks/execution/concurrency', { maxConcurrentRuns: 8 }, true, false, undefined)).status).toBe(400);
+
+    for (const invalid of [{}, { maxConcurrentRuns: 0 }, { maxConcurrentRuns: 65 }, { maxConcurrentRuns: 2.5 }, { maxConcurrentRuns: '8' }, { maxConcurrentRuns: true }]) {
+      expect((await app.request('patch', '/api/tasks/execution/concurrency', invalid, true, false, 'https://pod.test/')).status).toBe(400);
+    }
+    expect(setTaskConcurrency).not.toHaveBeenCalled();
+
+    const setRes = await app.request('patch', '/api/tasks/execution/concurrency', { maxConcurrentRuns: 24 }, true, false, 'https://pod.test/');
+    expect(setRes).toEqual({ status: 200, body: { concurrency: { ...snapshot(), mode: 'custom', limit: 24, available: 22 } } });
+    expect(setTaskConcurrency).toHaveBeenCalledWith(24, expect.anything());
+
+    const resetRes = await app.request('patch', '/api/tasks/execution/concurrency', { maxConcurrentRuns: null }, true, false, 'https://pod.test/');
+    expect(resetRes).toEqual({ status: 200, body: { concurrency: { ...snapshot(), mode: 'auto', limit: defaultLimit, available: 14 } } });
+    expect(setTaskConcurrency).toHaveBeenCalledWith(null, expect.anything());
+  });
 });
 
 

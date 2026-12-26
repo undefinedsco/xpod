@@ -4,13 +4,14 @@ import type { WorkspaceRef } from '../workspace/types';
 import type { SwarmWorkerRole } from './SwarmTierPolicy';
 
 import type {
+  AcpConcurrencySnapshot,
   DeviceTaskExecutors as DeviceTaskExecutorsContract,
   TaskExecutorReason,
   TaskExecutorReasonCode,
   TaskExecutorStatus as TaskExecutorStatusContract,
 } from '@undefineds.co/extension-host-contracts';
 
-export type { TaskExecutorReason, TaskExecutorReasonCode } from '@undefineds.co/extension-host-contracts';
+export type { AcpConcurrencySnapshot, TaskExecutorReason, TaskExecutorReasonCode } from '@undefineds.co/extension-host-contracts';
 
 /** Runtime allowlist for a projection that crosses a process/UI boundary. */
 const TASK_EXECUTOR_REASON_CODES: ReadonlySet<string> = new Set([

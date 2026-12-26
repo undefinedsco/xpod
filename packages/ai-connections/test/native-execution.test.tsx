@@ -388,4 +388,56 @@ describe('AI Connection 本机 CLI 连接', () => {
       expect(links).toHaveLength(0)
     }
   })
+
+  it('hides concurrency control when concurrency snapshot is absent (older gateway)', async () => {
+    const list = vi.fn(async () => ({
+      state: 'ready' as const,
+      devices: [{ deviceId: 'legacy-device', executors: [CLAUDE] }],
+    }))
+    render(<AiNativeExecutionSection capability={{ list }} />)
+
+    const section = await screen.findByRole('region', { name: '执行设备 legacy-device' })
+    expect(within(section).queryByText('并行 Subagent 并发上限')).toBeNull()
+  })
+
+  it('shows live concurrency status and supports custom save and reset to auto', async () => {
+    const initial = {
+      limit: 16,
+      defaultLimit: 16,
+      mode: 'auto' as const,
+      min: 1,
+      max: 64,
+      running: 3,
+      waitingInput: 2,
+      available: 13,
+    }
+    const list = vi.fn(async () => ({
+      state: 'ready' as const,
+      devices: [{ deviceId: 'mini-test', executors: [CLAUDE], concurrency: initial }],
+    }))
+    const setConcurrency = vi.fn()
+      .mockResolvedValueOnce({ ...initial, mode: 'custom' as const, limit: 24, available: 21 })
+      .mockResolvedValueOnce({ ...initial, mode: 'auto' as const, limit: 16, available: 13 })
+
+    render(<AiNativeExecutionSection capability={{ list, setConcurrency }} />)
+
+    const panel = await screen.findByLabelText('执行设备 mini-test 并行 Subagent 并发上限')
+    expect(within(panel).getByText('运行中 3 · 等待审批 2 · 当前上限 16（自动）')).toBeTruthy()
+
+    fireEvent.click(within(panel).getByRole('button', { name: '自定义' }))
+    const input = within(panel).getByRole('spinbutton', { name: '自定义并发上限' })
+    fireEvent.change(input, { target: { value: '99' } })
+    fireEvent.click(within(panel).getByRole('button', { name: '保存' }))
+    expect(within(panel).getByText('请输入 1–64 之间的整数')).toBeTruthy()
+    expect(setConcurrency).not.toHaveBeenCalled()
+
+    fireEvent.change(input, { target: { value: '24' } })
+    fireEvent.click(within(panel).getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(setConcurrency).toHaveBeenCalledWith(24, expect.any(AbortSignal), 'mini-test'))
+    expect(await within(panel).findByText('运行中 3 · 等待审批 2 · 当前上限 24（自定义）')).toBeTruthy()
+
+    fireEvent.click(within(panel).getByRole('button', { name: '恢复自动' }))
+    await waitFor(() => expect(setConcurrency).toHaveBeenCalledWith(null, expect.any(AbortSignal), 'mini-test'))
+    expect(await within(panel).findByText('运行中 3 · 等待审批 2 · 当前上限 16（自动）')).toBeTruthy()
+  })
 })
