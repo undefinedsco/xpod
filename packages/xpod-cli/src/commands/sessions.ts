@@ -20,9 +20,12 @@ import {
   DEFAULT_ACTIVE_WITHIN_SECONDS,
   DEFAULT_MAX_MESSAGES,
   DEFAULT_SCAN_LIMIT,
+  DEFAULT_WORKER_MAX_CONCURRENT,
+  DEFAULT_WORKER_WAIT_SECONDS,
   defaultPiSessionRoots,
   executeContinuation,
   redactSecrets,
+  runHostSessionContinueWorkerLoop,
   type ContinueCommandRunner,
   type ContinueExecutionResult,
   type ContinueMode,
@@ -30,6 +33,8 @@ import {
   type HostHarnessScannerRegistry,
   type HostHarnessSessionSummary,
   type HostHarnessSyncBatch,
+  type HostSessionContinueWorkerStats,
+  type HostSessionWorkerJobEvent,
 } from '../lib/host-sessions';
 import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output';
 
@@ -74,9 +79,33 @@ export interface SessionsSyncOptions extends HostSessionsClientDeps {
   dryRun?: boolean;
   watch?: boolean;
   intervalSec?: number;
+  acceptContinue?: boolean;
+  waitSec?: number;
+  maxConcurrent?: number;
   fingerprints?: Map<string, string>;
   signal?: AbortSignal;
   maxIterations?: number;
+  onJobEvent?: (event: HostSessionWorkerJobEvent) => void;
+  onWorkerLog?: (message: string) => void;
+}
+
+export interface SessionsWorkerOptions extends HostSessionsClientDeps {
+  deviceId?: string;
+  url?: string;
+  podUrl?: string;
+  waitSec?: number;
+  maxConcurrent?: number;
+  once?: boolean;
+  signal?: AbortSignal;
+  nodeToken?: string;
+  continuationRegistry?: HostHarnessContinuationRegistry;
+  allowedSessionRoots?: readonly string[];
+  runner?: ContinueCommandRunner;
+  timeoutMs?: number;
+  backoffBaseMs?: number;
+  backoffMaxMs?: number;
+  onLog?: (message: string) => void;
+  onJobEvent?: (event: HostSessionWorkerJobEvent) => void;
 }
 
 export interface SessionsListOptions extends HostSessionsClientDeps {
@@ -485,6 +514,90 @@ export async function executeSessionsSync(options: SessionsSyncOptions = {}): Pr
   };
 }
 
+export async function executeSessionsWorker(options: SessionsWorkerOptions = {}): Promise<{
+  deviceId: string;
+  url: string;
+  podUrl?: string;
+  stats: HostSessionContinueWorkerStats;
+}> {
+  const hostname = (options.hostnameImpl ?? os.hostname)();
+  const hostId = deriveHostId(hostname);
+  const deviceId = resolveHostDeviceId({
+    explicitDeviceId: options.deviceId,
+    hostId,
+    env: options.env,
+    homeDir: options.homeDir,
+  });
+
+  const env = options.env ?? process.env;
+  const nodeToken = options.nodeToken?.trim() || undefined;
+  let gatewayOrigin: string;
+  let podUrl: string | undefined;
+  let fetchImpl = options.fetchImpl ?? fetch;
+  let getAuthHeaders: (() => Promise<Record<string, string>>) | undefined;
+  let staticAuth: { type: 'node'; nodeToken: string } | undefined;
+
+  if (nodeToken) {
+    const rawUrl = options.url?.trim() || env.XPOD_CLOUD_URL?.trim() || env.XPOD_GATEWAY_URL?.trim();
+    if (!rawUrl) {
+      throw new CliCommandError('invalid_url', 'Gateway URL (--url) is required when authenticating with a node token.', 1);
+    }
+    gatewayOrigin = normalizeGatewayBaseUrl(rawUrl);
+    staticAuth = { type: 'node', nodeToken };
+  } else {
+    const initial = await resolveStrictGatewayTarget(options, options.url, options.podUrl);
+    gatewayOrigin = initial.origin;
+    podUrl = initial.podUrl;
+    fetchImpl = initial.fetchImpl;
+    let firstToken: string | undefined = initial.token;
+    getAuthHeaders = async () => {
+      if (firstToken !== undefined) {
+        const token = firstToken;
+        firstToken = undefined;
+        return {
+          Authorization: `Bearer ${token}`,
+          'X-Xpod-Pod-Url': podUrl!,
+        };
+      }
+      const refreshed = await resolveStrictGatewayTarget(options, options.url, options.podUrl);
+      return {
+        Authorization: `Bearer ${refreshed.token}`,
+        'X-Xpod-Pod-Url': refreshed.podUrl,
+      };
+    };
+  }
+
+  const allowedSessionRoots = options.allowedSessionRoots
+    ?? (options.homeDir ? defaultPiSessionRoots(options.homeDir) : undefined);
+
+  const stats = await runHostSessionContinueWorkerLoop({
+    gatewayUrl: gatewayOrigin,
+    deviceId,
+    ...(staticAuth ? { auth: staticAuth } : {}),
+    ...(getAuthHeaders ? { getAuthHeaders } : {}),
+    waitSeconds: options.waitSec ?? DEFAULT_WORKER_WAIT_SECONDS,
+    maxConcurrent: options.maxConcurrent ?? DEFAULT_WORKER_MAX_CONCURRENT,
+    once: options.once === true,
+    signal: options.signal,
+    fetchImpl,
+    continuationRegistry: options.continuationRegistry,
+    allowedSessionRoots,
+    runner: options.runner,
+    timeoutMs: options.timeoutMs,
+    backoffBaseMs: options.backoffBaseMs,
+    backoffMaxMs: options.backoffMaxMs,
+    onLog: options.onLog,
+    onJobEvent: options.onJobEvent,
+  });
+
+  return {
+    deviceId,
+    url: gatewayOrigin,
+    ...(podUrl ? { podUrl } : {}),
+    stats,
+  };
+}
+
 export async function executeSessionsSyncWatch(
   options: SessionsSyncOptions,
   onCycle?: (result: SessionsSyncResult) => void,
@@ -495,16 +608,54 @@ export async function executeSessionsSyncWatch(
   const results: SessionsSyncResult[] = [];
   let iteration = 0;
 
-  while (!options.signal?.aborted) {
-    const result = await executeSessionsSync({ ...options, fingerprints });
-    results.push(result);
-    onCycle?.(result);
-    iteration += 1;
-    if (options.maxIterations !== undefined && iteration >= options.maxIterations) {
-      break;
+  const shouldAcceptContinue = options.acceptContinue === true && !options.dryRun;
+  let workerAbort: AbortController | undefined;
+  let workerPromise: Promise<unknown> | undefined;
+  const onParentAbort = () => workerAbort?.abort();
+
+  if (shouldAcceptContinue) {
+    workerAbort = new AbortController();
+    if (options.signal) {
+      if (options.signal.aborted) {
+        workerAbort.abort();
+      } else {
+        options.signal.addEventListener('abort', onParentAbort, { once: true });
+      }
     }
-    if (options.signal?.aborted) break;
-    await sleepImpl(intervalSec * 1_000);
+    workerPromise = executeSessionsWorker({
+      ...options,
+      waitSec: options.waitSec,
+      maxConcurrent: options.maxConcurrent,
+      signal: workerAbort.signal,
+      onLog: options.onWorkerLog,
+      onJobEvent: options.onJobEvent,
+    }).catch((error) => {
+      options.onWorkerLog?.(`Host session continuation worker stopped: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
+    });
+  }
+
+  try {
+    while (!options.signal?.aborted) {
+      const result = await executeSessionsSync({ ...options, fingerprints });
+      results.push(result);
+      onCycle?.(result);
+      iteration += 1;
+      if (options.maxIterations !== undefined && iteration >= options.maxIterations) {
+        break;
+      }
+      if (options.signal?.aborted) break;
+      await sleepImpl(intervalSec * 1_000);
+    }
+  } finally {
+    if (workerAbort) {
+      workerAbort.abort();
+    }
+    if (options.signal) {
+      options.signal.removeEventListener('abort', onParentAbort);
+    }
+    if (workerPromise) {
+      await workerPromise;
+    }
   }
 
   return results;
@@ -799,6 +950,11 @@ export const sessionsCommand: CommandModule = {
           default: DEFAULT_WATCH_INTERVAL_SEC,
           description: 'Watch polling interval in seconds',
         })
+        .option('accept-continue', {
+          type: 'boolean',
+          default: true,
+          description: 'In --watch mode, also long-poll for remote host session continuation jobs (use --no-accept-continue to disable)',
+        })
         .option('url', {
           alias: 'u',
           type: 'string',
@@ -843,7 +999,21 @@ export const sessionsCommand: CommandModule = {
           };
           if (argv.watch) {
             await executeSessionsSyncWatch(
-              { ...baseOptions, intervalSec: argv.interval },
+              {
+                ...baseOptions,
+                intervalSec: argv.interval,
+                acceptContinue: argv['accept-continue'] !== false && !argv['dry-run'],
+                onWorkerLog: (message) => {
+                  if (!argv.json) console.error(message);
+                },
+                onJobEvent: (event) => {
+                  if (argv.json) {
+                    console.log(JSON.stringify({ ok: true, code: 'job_event', data: event, warnings: [] }));
+                  } else {
+                    console.log(`[continue:${event.status}] ${event.harnessId}:${event.nativeSessionId} (${event.jobId})${event.error ? ` - ${event.error}` : ''}`);
+                  }
+                },
+              },
               (result) => {
                 if (argv.json) {
                   console.log(JSON.stringify({ ok: true, code: 'ok', data: result, warnings: [] }));
@@ -1039,7 +1209,79 @@ export const sessionsCommand: CommandModule = {
         }
       },
     )
-    .demandCommand(1, 'Specify an operation: scan, sync, list, or continue.')
+    .command(
+      'worker',
+      'Long-poll for remote host session continuation jobs and execute them locally',
+      (parser) => parser
+        .version(false)
+        .option('device-id', {
+          type: 'string',
+          description: 'Stable device identifier override (defaults to XPOD_DEVICE_ID, ~/.xpod/device.json, or host fingerprint)',
+        })
+        .option('url', {
+          alias: 'u',
+          type: 'string',
+          description: 'Gateway base URL override',
+        })
+        .option('pod-url', {
+          type: 'string',
+          description: 'Solid Pod base URL override',
+        })
+        .option('wait', {
+          type: 'number',
+          default: DEFAULT_WORKER_WAIT_SECONDS,
+          description: 'Long-poll wait duration in seconds (0-30)',
+        })
+        .option('max-concurrent', {
+          type: 'number',
+          default: DEFAULT_WORKER_MAX_CONCURRENT,
+          description: 'Maximum concurrent continuation jobs on this device',
+        })
+        .option('once', {
+          type: 'boolean',
+          default: false,
+          description: 'Poll once, wait for any claimed job to finish, and exit',
+        })
+        .option('json', {
+          type: 'boolean',
+          default: false,
+          description: 'Output CLI JSON envelope',
+        }),
+      async (argv) => {
+        try {
+          const result = await executeSessionsWorker({
+            deviceId: argv['device-id'],
+            url: argv.url,
+            podUrl: argv['pod-url'],
+            waitSec: argv.wait,
+            maxConcurrent: argv['max-concurrent'],
+            once: argv.once === true,
+            onLog: (message) => {
+              if (!argv.json) console.error(message);
+            },
+            onJobEvent: (event) => {
+              if (argv.json) {
+                if (!argv.once) {
+                  console.log(JSON.stringify({ ok: true, code: 'job_event', data: event, warnings: [] }));
+                }
+              } else {
+                console.log(`[continue:${event.status}] ${event.harnessId}:${event.nativeSessionId} (${event.jobId})${event.error ? ` - ${event.error}` : ''}`);
+              }
+            },
+          });
+          if (argv.json) {
+            writeJsonResult(result);
+            return;
+          }
+          console.log(
+            `Worker finished (deviceId=${result.deviceId}, polls=${result.stats.polls}, claimed=${result.stats.claimed}, completed=${result.stats.completed}, busy=${result.stats.busy}, failed=${result.stats.failed}).`,
+          );
+        } catch (error) {
+          handleCliError(error, argv.json === true);
+        }
+      },
+    )
+    .demandCommand(1, 'Specify an operation: scan, sync, list, continue, or worker.')
     .strict(),
   handler: () => undefined,
 };

@@ -7,7 +7,13 @@ import {
   threadResource,
 } from '@undefineds.co/models';
 import { getLoggerFor } from 'global-logger-factory';
+import { isSolidAuth } from '../auth/AuthContext';
 import { getProtocolMetadata, withProtocolMetadata } from '../protocol-metadata';
+import {
+  DEFAULT_BROKER_MAX_WAIT_MS,
+  HostSessionContinueBusyError,
+  type HostSessionContinueBroker,
+} from './HostSessionContinueBroker';
 import {
   HOST_HARNESS_SOURCE,
   HOST_SESSION_MAX_MESSAGE_CHARS,
@@ -62,6 +68,7 @@ export interface HostSessionContinueInput {
   mode?: HostSessionContinueMode;
   replyText?: string;
   activeWithinSeconds?: number;
+  waitMs?: number;
   hostId?: string;
   deviceId?: string;
   model?: string;
@@ -77,6 +84,7 @@ export interface HostSessionContinueServiceResult {
 export interface HostSessionContinueServiceOptions {
   syncService: HostSessionSyncService;
   executor?: HostSessionContinuationExecutor;
+  broker?: HostSessionContinueBroker;
   now?: () => Date;
 }
 
@@ -104,6 +112,14 @@ function validateContinueInput(raw: unknown): HostSessionContinueInput {
       ? raw.activeWithinSeconds
       : DEFAULT_CONTINUE_ACTIVE_WITHIN_SECONDS;
 
+  let waitMs: number | undefined;
+  if (raw.waitMs !== undefined) {
+    if (typeof raw.waitMs !== 'number' || !Number.isFinite(raw.waitMs) || raw.waitMs < 0) {
+      throw Object.assign(new Error('waitMs must be a non-negative number'), { statusCode: 400 });
+    }
+    waitMs = Math.min(Math.floor(raw.waitMs), DEFAULT_BROKER_MAX_WAIT_MS);
+  }
+
   const optStr = (value: unknown, maxLen: number): string | undefined => {
     if (typeof value !== 'string') return undefined;
     const trimmed = value.trim();
@@ -115,6 +131,7 @@ function validateContinueInput(raw: unknown): HostSessionContinueInput {
     mode: modeRaw,
     replyText: raw.replyText,
     activeWithinSeconds,
+    waitMs,
     hostId: optStr(raw.hostId, 128),
     deviceId: optStr(raw.deviceId, 128),
     model: optStr(raw.model, 160),
@@ -169,11 +186,13 @@ export class HostSessionContinueService {
   private readonly logger = getLoggerFor(this);
   private readonly syncService: HostSessionSyncService;
   private readonly executor?: HostSessionContinuationExecutor;
+  private readonly broker?: HostSessionContinueBroker;
   private readonly now: () => Date;
 
   constructor(options: HostSessionContinueServiceOptions) {
     this.syncService = options.syncService;
     this.executor = options.executor;
+    this.broker = options.broker;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -279,38 +298,196 @@ export class HostSessionContinueService {
       };
     }
 
-    let finalReplyText: string | undefined;
-    let nextModel: string | undefined = input.model;
-    let newNativeSessionId: string | undefined = input.newNativeSessionId;
+    if (!isSolidAuth(context.auth)) {
+      return {
+        statusCode: 401,
+        payload: { error: 'Solid authentication required' },
+      };
+    }
+
+    const execRequest: HostSessionContinuationRequest = {
+      threadId: threadLocalId,
+      threadIri: matchedThreadIri,
+      chatIri,
+      harnessId,
+      harnessName,
+      nativeSessionId,
+      deviceId,
+      hostId,
+      ...(executorId ? { executorId } : {}),
+      mode,
+      prompt: sanitizedPrompt,
+      ...(handoffContext ? { handoffContext } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(sourcePath ? { sourcePath } : {}),
+    };
+
+    const persistParamsBase = {
+      db,
+      podUrl,
+      chatIri,
+      matchedThread,
+      matchedThreadIri,
+      threadLocalId,
+      threadMetadata,
+      protocol,
+      harnessId,
+      harnessName,
+      nativeSessionId,
+      deviceId,
+      hostId,
+      hostName,
+      mode,
+      sanitizedPrompt,
+      messageKeyPrefix: input.messageKeyPrefix,
+    };
 
     if (input.replyText !== undefined) {
-      finalReplyText = sanitizeHostSessionText(input.replyText, HOST_SESSION_MAX_MESSAGE_CHARS).trim();
-    } else if (this.executor) {
-      const execResult = await this.executor.continueSession({
-        threadId: threadLocalId,
-        threadIri: matchedThreadIri,
-        chatIri,
-        harnessId,
-        harnessName,
-        nativeSessionId,
-        deviceId,
-        hostId,
-        ...(executorId ? { executorId } : {}),
-        mode,
-        prompt: sanitizedPrompt,
-        ...(handoffContext ? { handoffContext } : {}),
-        ...(cwd ? { cwd } : {}),
-        ...(sourcePath ? { sourcePath } : {}),
+      const finalReplyText = sanitizeHostSessionText(input.replyText, HOST_SESSION_MAX_MESSAGE_CHARS).trim();
+      return {
+        statusCode: 200,
+        payload: await this.persistContinuedTurn({
+          ...persistParamsBase,
+          finalReplyText,
+          model: input.model,
+          newNativeSessionId: input.newNativeSessionId,
+        }),
+      };
+    }
+
+    if (this.executor) {
+      const execResult = await this.executor.continueSession(execRequest);
+      const finalReplyText = sanitizeHostSessionText(execResult.replyText, HOST_SESSION_MAX_MESSAGE_CHARS).trim();
+      return {
+        statusCode: 200,
+        payload: await this.persistContinuedTurn({
+          ...persistParamsBase,
+          finalReplyText,
+          model: execResult.model ?? input.model,
+          newNativeSessionId: execResult.newNativeSessionId ?? input.newNativeSessionId,
+        }),
+      };
+    }
+
+    if (this.broker) {
+      const broker = this.broker;
+      if (broker.isLocalDevice(deviceId)) {
+        try {
+          const execResult = await broker.executeLocal(execRequest, { activeWithinSeconds });
+          const finalReplyText = sanitizeHostSessionText(execResult.replyText, HOST_SESSION_MAX_MESSAGE_CHARS).trim();
+          return {
+            statusCode: 200,
+            payload: await this.persistContinuedTurn({
+              ...persistParamsBase,
+              finalReplyText,
+              model: execResult.model ?? input.model,
+              newNativeSessionId: execResult.newNativeSessionId ?? input.newNativeSessionId,
+            }),
+          };
+        } catch (error) {
+          if (error instanceof HostSessionContinueBusyError) {
+            return {
+              statusCode: 409,
+              payload: {
+                error: 'session_busy',
+                sessionStatus: 'active',
+                suggestion: 'fork_or_wait',
+                message: sanitizeHostSessionText(error.message, 500),
+                threadId: threadLocalId,
+                threadIri: matchedThreadIri,
+                nativeSessionId,
+                targetDeviceId: deviceId,
+              },
+            };
+          }
+          throw error;
+        }
+      }
+
+      const job = broker.enqueueJob({
+        ownerWebId: context.auth.webId,
+        podUrl,
+        targetDeviceId: deviceId,
+        request: execRequest,
+        activeWithinSeconds,
+        onCompleted: async (outcome) => {
+          const finalReplyText = sanitizeHostSessionText(outcome.replyText, HOST_SESSION_MAX_MESSAGE_CHARS).trim();
+          return this.persistContinuedTurn({
+            ...persistParamsBase,
+            finalReplyText,
+            model: outcome.model ?? input.model,
+            newNativeSessionId: outcome.newNativeSessionId ?? input.newNativeSessionId,
+          });
+        },
       });
-      finalReplyText = sanitizeHostSessionText(execResult.replyText, HOST_SESSION_MAX_MESSAGE_CHARS).trim();
-      if (execResult.model) nextModel = execResult.model;
-      if (execResult.newNativeSessionId) newNativeSessionId = execResult.newNativeSessionId;
-    } else {
-      // No local executor wired for a remote/offline device: return structured pending handoff.
+
+      const waitMs = input.waitMs ?? broker.defaultWaitMs;
+      const settled = await broker.waitForCompletion(job.jobId, waitMs);
+
+      if (settled?.status === 'completed') {
+        return {
+          statusCode: 200,
+          payload: {
+            ...(settled.result ?? {}),
+            bypassedSuperAgent: true,
+            jobId: settled.jobId,
+          },
+        };
+      }
+
+      if (settled?.status === 'busy') {
+        return {
+          statusCode: 409,
+          payload: {
+            error: 'session_busy',
+            sessionStatus: 'active',
+            suggestion: 'fork_or_wait',
+            ...(settled.error ? { message: settled.error } : {}),
+            threadId: threadLocalId,
+            threadIri: matchedThreadIri,
+            nativeSessionId,
+            targetDeviceId: deviceId,
+            jobId: settled.jobId,
+          },
+        };
+      }
+
+      if (settled?.status === 'failed') {
+        return {
+          statusCode: 502,
+          payload: {
+            error: 'execution_failed',
+            message: settled.error ?? 'Host session continuation failed on target device',
+            threadId: threadLocalId,
+            threadIri: matchedThreadIri,
+            nativeSessionId,
+            targetDeviceId: deviceId,
+            jobId: settled.jobId,
+          },
+        };
+      }
+
+      if (settled?.status === 'expired') {
+        return {
+          statusCode: 504,
+          payload: {
+            error: 'job_expired',
+            message: settled.error ?? 'Host session continuation job expired',
+            threadId: threadLocalId,
+            threadIri: matchedThreadIri,
+            nativeSessionId,
+            targetDeviceId: deviceId,
+            jobId: settled.jobId,
+          },
+        };
+      }
+
       return {
         statusCode: 202,
         payload: {
-          status: 'pending_handoff',
+          status: settled?.status ?? job.status,
+          jobId: job.jobId,
+          pollPath: `/api/host-sessions/jobs/${job.jobId}`,
           mode,
           podUrl,
           threadId: threadLocalId,
@@ -320,16 +497,82 @@ export class HostSessionContinueService {
           harnessName,
           nativeSessionId,
           targetDeviceId: deviceId,
+          deviceOnline: settled?.deviceOnline ?? broker.isDeviceOnline(deviceId),
           ...(executorId ? { executorId } : {}),
-          ...(handoffContext ? { handoffContext } : {}),
           bypassedSuperAgent: true,
         },
       };
     }
 
+    // No local executor or broker wired for a remote/offline device: return structured pending handoff.
+    return {
+      statusCode: 202,
+      payload: {
+        status: 'pending_handoff',
+        mode,
+        podUrl,
+        threadId: threadLocalId,
+        threadIri: matchedThreadIri,
+        chatIri,
+        harnessId,
+        harnessName,
+        nativeSessionId,
+        targetDeviceId: deviceId,
+        ...(executorId ? { executorId } : {}),
+        ...(handoffContext ? { handoffContext } : {}),
+        bypassedSuperAgent: true,
+      },
+    };
+  }
+
+  private async persistContinuedTurn(params: {
+    db: any;
+    podUrl: string;
+    chatIri: string;
+    matchedThread: any;
+    matchedThreadIri: string;
+    threadLocalId: string;
+    threadMetadata: Record<string, unknown>;
+    protocol: Record<string, unknown>;
+    harnessId: string;
+    harnessName: string;
+    nativeSessionId: string;
+    deviceId: string;
+    hostId: string;
+    hostName: string;
+    mode: HostSessionContinueMode;
+    sanitizedPrompt: string;
+    finalReplyText: string;
+    model?: string;
+    newNativeSessionId?: string;
+    messageKeyPrefix?: string;
+  }): Promise<Record<string, unknown>> {
+    const {
+      db,
+      podUrl,
+      chatIri,
+      matchedThread,
+      matchedThreadIri,
+      threadLocalId,
+      threadMetadata,
+      protocol,
+      harnessId,
+      harnessName,
+      nativeSessionId,
+      deviceId,
+      hostId,
+      hostName,
+      mode,
+      sanitizedPrompt,
+      finalReplyText,
+      model: nextModel,
+      newNativeSessionId,
+      messageKeyPrefix,
+    } = params;
+
     const turnTime = this.now();
     const replyTime = new Date(turnTime.getTime() + 1);
-    const keyPrefix = input.messageKeyPrefix ?? `cont:${turnTime.toISOString()}:${randomBytes(4).toString('hex')}`;
+    const keyPrefix = messageKeyPrefix ?? `cont:${turnTime.toISOString()}:${randomBytes(4).toString('hex')}`;
     const userKey = `${keyPrefix}:user`;
     const assistantKey = `${keyPrefix}:assistant`;
     const classification = workerClassificationMetadata(harnessId, harnessName);
@@ -461,32 +704,29 @@ export class HostSessionContinueService {
     }
 
     return {
-      statusCode: 200,
-      payload: {
-        status: 'continued',
-        mode,
-        source: HOST_HARNESS_SOURCE,
-        podUrl,
-        threadId: threadLocalId,
-        threadIri: matchedThreadIri,
-        chatIri,
-        sessionIri: existingSession ? sessionIri : undefined,
-        harnessId,
-        harnessName,
-        nativeSessionId,
-        ...(newNativeSessionId ? { newNativeSessionId } : {}),
-        ...(nextModel ? { model: nextModel } : {}),
-        deviceId,
-        hostId,
-        userMessageIri: userMsgIri,
-        assistantMessageIri: assistantMsgIri,
-        replyText: assistantContent,
-        messagesWritten,
-        messageCount: nextMessageCount,
-        sessionStatus: nextSessionStatus,
-        updatedAt: replyTime.toISOString(),
-        bypassedSuperAgent: true,
-      },
+      status: 'continued',
+      mode,
+      source: HOST_HARNESS_SOURCE,
+      podUrl,
+      threadId: threadLocalId,
+      threadIri: matchedThreadIri,
+      chatIri,
+      sessionIri: existingSession ? sessionIri : undefined,
+      harnessId,
+      harnessName,
+      nativeSessionId,
+      ...(newNativeSessionId ? { newNativeSessionId } : {}),
+      ...(nextModel ? { model: nextModel } : {}),
+      deviceId,
+      hostId,
+      userMessageIri: userMsgIri,
+      assistantMessageIri: assistantMsgIri,
+      replyText: assistantContent,
+      messagesWritten,
+      messageCount: nextMessageCount,
+      sessionStatus: nextSessionStatus,
+      updatedAt: replyTime.toISOString(),
+      bypassedSuperAgent: true,
     };
   }
 

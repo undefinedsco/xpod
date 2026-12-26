@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { getLoggerFor, setGlobalLoggerFactory } from 'global-logger-factory';
 import { getClientCredentials, loadCredentials, normalizeBaseUrl } from '@undefineds.co/xpod-client';
+import { runHostSessionContinueWorkerLoop } from '@undefineds.co/xpod-cli/host';
 import { ConfigurableLoggerFactory } from '../logging/ConfigurableLoggerFactory';
 import { resolveLogFilePattern } from '../logging/log-file';
 import { loadOrGenerateDeviceId } from '../provision/device-id';
@@ -319,6 +320,7 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
   let listenPort: number | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let inFlightPoll: Promise<void> | undefined;
+  let continueWorkerPromise: Promise<unknown> | undefined;
   let stopPromise: Promise<void> | undefined;
 
   const startedAt = new Date().toISOString();
@@ -332,12 +334,15 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
   });
 
   const issuer = cloudUrl ?? cliLogin?.issuer;
+  let solidSessions: SolidSessionFactory | undefined;
   if (issuer && taskCredentials) {
+    solidSessions = new SolidSessionFactory({
+      tokenEndpoint: new URL('.oidc/token', issuer).href,
+      publicBaseUrl: issuer,
+      ...(options.fetch ? { fetch: options.fetch } : {}),
+    });
     const ownerPodAccess = options.ownerPodAccess ?? new OwnerPodAccess({
-      sessions: new SolidSessionFactory({
-        tokenEndpoint: new URL('.oidc/token', issuer).href,
-        publicBaseUrl: issuer,
-      }),
+      sessions: solidSessions,
       taskCredentials,
     });
     taskStore = new PodChatKitStore({
@@ -591,6 +596,39 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
     piDevices?.start(acpDevices ? undefined : reconcilePairings, replayEvent);
     acpDevices?.start(replayEvent, reconcilePairings);
 
+    if (cloudUrl && deviceId && (nodeToken || cliLogin)) {
+      const workerAuth = nodeToken
+        ? { type: 'node' as const, nodeToken }
+        : undefined;
+      const workerGetAuthHeaders = !nodeToken && cliLogin && solidSessions
+        ? async (): Promise<Record<string, string>> => {
+          const current = loadCredentials();
+          const creds = current ? getClientCredentials(current) : undefined;
+          if (!creds) {
+            throw new Error('CLI credentials unavailable for host session continuation worker');
+          }
+          const session = await solidSessions!.session(creds);
+          return {
+            Authorization: `Bearer ${session.accessToken}`,
+            ...(cliLogin.podIri ? { 'X-Xpod-Pod-Url': cliLogin.podIri } : {}),
+          };
+        }
+        : undefined;
+      if (workerAuth || workerGetAuthHeaders) {
+        continueWorkerPromise = runHostSessionContinueWorkerLoop({
+          gatewayUrl: cloudUrl,
+          deviceId,
+          ...(workerAuth ? { auth: workerAuth } : {}),
+          ...(workerGetAuthHeaders ? { getAuthHeaders: workerGetAuthHeaders } : {}),
+          signal: controller.signal,
+          fetchImpl,
+          onLog: (msg) => logger.debug(msg),
+        }).catch((error) => {
+          logger.debug(`Headless runner host session worker stopped: ${sanitizeErrorMessage(error)}`);
+        });
+      }
+    }
+
     const intervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     if (intervalMs > 0) {
       pollTimer = setInterval(() => {
@@ -612,6 +650,7 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
       await new Promise<void>(resolve => statusServer!.close(() => resolve()));
     }
     await Promise.allSettled([
+      continueWorkerPromise,
       acpDevices?.close(),
       piDevices?.close(),
       runBackend.close(),
@@ -632,6 +671,10 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
       }
       if (inFlightPoll) {
         await inFlightPoll.catch(() => undefined);
+      }
+      if (continueWorkerPromise) {
+        await continueWorkerPromise.catch(() => undefined);
+        continueWorkerPromise = undefined;
       }
       if (statusServer) {
         const srv = statusServer;

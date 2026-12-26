@@ -1,0 +1,431 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { authenticatedFetch } from '@undefineds.co/xpod-client';
+import {
+  createDefaultContinuationRegistry,
+  defaultPiSessionRoots,
+  executeContinuation,
+  type ContinueCommandRunner,
+  type HostHarnessContinuationRegistry,
+} from './continue';
+import { redactSecrets } from './redaction';
+
+const DEVICE_JOBS_NEXT_PATH = '/api/host-sessions/device/jobs/next';
+const DEVICE_JOBS_BASE_PATH = '/api/host-sessions/device/jobs';
+
+export const DEFAULT_WORKER_WAIT_SECONDS = 25;
+export const MAX_WORKER_WAIT_SECONDS = 30;
+export const DEFAULT_WORKER_MAX_CONCURRENT = 4;
+export const DEFAULT_WORKER_BACKOFF_BASE_MS = 2_000;
+export const DEFAULT_WORKER_BACKOFF_MAX_MS = 30_000;
+
+export type HostSessionWorkerAuth =
+  | { type: 'solid'; token: string; podUrl?: string }
+  | { type: 'node'; nodeToken: string };
+
+export interface ClaimedContinuationJob {
+  jobId: string;
+  claimToken: string;
+  ownerWebId: string;
+  podUrl: string;
+  targetDeviceId: string;
+  activeWithinSeconds: number;
+  request: {
+    threadId: string;
+    threadIri: string;
+    chatIri: string;
+    harnessId: string;
+    harnessName: string;
+    nativeSessionId: string;
+    deviceId: string;
+    hostId: string;
+    executorId?: string;
+    mode: 'resume' | 'fork';
+    prompt: string;
+    handoffContext?: string;
+    cwd?: string;
+    sourcePath?: string;
+  };
+}
+
+export interface HostSessionWorkerJobEvent {
+  jobId: string;
+  harnessId: string;
+  nativeSessionId: string;
+  mode: 'resume' | 'fork';
+  status: 'claimed' | 'completed' | 'busy' | 'failed';
+  error?: string;
+}
+
+export interface HostSessionContinueWorkerStats {
+  polls: number;
+  claimed: number;
+  completed: number;
+  busy: number;
+  failed: number;
+  errors: number;
+  unsupported404: boolean;
+}
+
+export interface HostSessionContinueWorkerOptions {
+  gatewayUrl: string;
+  deviceId: string;
+  auth?: HostSessionWorkerAuth;
+  getAuthHeaders?: () => Promise<Record<string, string>>;
+  waitSeconds?: number;
+  maxConcurrent?: number;
+  once?: boolean;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+  continuationRegistry?: HostHarnessContinuationRegistry;
+  allowedSessionRoots?: readonly string[];
+  runner?: ContinueCommandRunner;
+  timeoutMs?: number;
+  backoffBaseMs?: number;
+  backoffMaxMs?: number;
+  sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  onLog?: (message: string) => void;
+  onJobEvent?: (event: HostSessionWorkerJobEvent) => void;
+}
+
+function normalizeOrigin(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/u, '');
+  const parsed = new URL(trimmed);
+  return parsed.origin;
+}
+
+async function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return;
+  try {
+    await delay(ms, undefined, signal ? { signal } : undefined);
+  } catch {
+    // AbortError ends backoff wait cleanly.
+  }
+}
+
+function buildStaticAuthHeaders(deviceId: string, auth?: HostSessionWorkerAuth): Record<string, string> {
+  if (!auth) return {};
+  if (auth.type === 'node') {
+    return { Authorization: `XpodNode ${deviceId}:${auth.nodeToken}` };
+  }
+  return {
+    Authorization: `Bearer ${auth.token}`,
+    ...(auth.podUrl ? { 'X-Xpod-Pod-Url': auth.podUrl } : {}),
+  };
+}
+
+async function sendWorkerRequest(
+  fetchImpl: typeof fetch,
+  url: string,
+  auth: HostSessionWorkerAuth | undefined,
+  getAuthHeaders: (() => Promise<Record<string, string>>) | undefined,
+  deviceId: string,
+  init: RequestInit,
+): Promise<Response> {
+  const dynamicHeaders = getAuthHeaders ? await getAuthHeaders() : buildStaticAuthHeaders(deviceId, auth);
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...dynamicHeaders,
+    ...(init.headers as Record<string, string> | undefined),
+  };
+
+  const authHeader = headers.Authorization ?? headers.authorization ?? '';
+  const isNodeAuth = authHeader.startsWith('XpodNode ');
+  const isBearerSolid = !isNodeAuth && authHeader.startsWith('Bearer ') && fetchImpl === fetch;
+
+  if (isBearerSolid) {
+    const token = authHeader.slice(7).trim();
+    const restHeaders = { ...headers };
+    delete restHeaders.Authorization;
+    delete restHeaders.authorization;
+    return authenticatedFetch(url, token, {
+      ...init,
+      headers: restHeaders,
+      cache: 'no-store',
+      redirect: 'error',
+    });
+  }
+
+  return fetchImpl(url, {
+    ...init,
+    headers,
+    cache: 'no-store',
+    redirect: 'error',
+  });
+}
+
+function combineSignals(parent: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (!parent) return timeout;
+  return AbortSignal.any([parent, timeout]);
+}
+
+function parseClaimedJob(raw: unknown): ClaimedContinuationJob | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = 'job' in raw ? (raw as { job?: unknown }).job : raw;
+  if (!candidate || typeof candidate !== 'object') return null;
+  const job = candidate as Record<string, unknown>;
+  if (
+    typeof job.jobId !== 'string' || !job.jobId.trim()
+    || typeof job.claimToken !== 'string' || !job.claimToken.trim()
+    || !job.request || typeof job.request !== 'object'
+  ) {
+    return null;
+  }
+  return candidate as ClaimedContinuationJob;
+}
+
+/**
+ * Long-poll worker loop that pulls cross-device host session continuation jobs
+ * from Cloud/Gateway (`GET /api/host-sessions/device/jobs/next`), executes them
+ * locally via `executeContinuation()`, and reports results back with `claimToken`.
+ */
+export async function runHostSessionContinueWorkerLoop(
+  options: HostSessionContinueWorkerOptions,
+): Promise<HostSessionContinueWorkerStats> {
+  const origin = normalizeOrigin(options.gatewayUrl);
+  const deviceId = options.deviceId.trim();
+  if (!deviceId) {
+    throw new Error('deviceId is required for host session continuation worker');
+  }
+
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const waitSeconds = Math.min(
+    MAX_WORKER_WAIT_SECONDS,
+    Math.max(0, Math.floor(options.waitSeconds ?? DEFAULT_WORKER_WAIT_SECONDS)),
+  );
+  const maxConcurrent = Math.min(
+    16,
+    Math.max(1, Math.floor(options.maxConcurrent ?? DEFAULT_WORKER_MAX_CONCURRENT)),
+  );
+  const backoffBaseMs = Math.max(1, Math.floor(options.backoffBaseMs ?? DEFAULT_WORKER_BACKOFF_BASE_MS));
+  const backoffMaxMs = Math.max(backoffBaseMs, Math.floor(options.backoffMaxMs ?? DEFAULT_WORKER_BACKOFF_MAX_MS));
+  const sleepImpl = options.sleepImpl ?? defaultSleep;
+  const allowedSessionRoots = options.allowedSessionRoots ?? defaultPiSessionRoots();
+  const registry = options.continuationRegistry ?? createDefaultContinuationRegistry({
+    allowedSessionRoots,
+  });
+
+  const stats: HostSessionContinueWorkerStats = {
+    polls: 0,
+    claimed: 0,
+    completed: 0,
+    busy: 0,
+    failed: 0,
+    errors: 0,
+    unsupported404: false,
+  };
+
+  const activeTasks = new Set<Promise<void>>();
+  let backoffMs = backoffBaseMs;
+  let logged404 = false;
+
+  const dispatchJob = async (job: ClaimedContinuationJob): Promise<void> => {
+    const req = job.request;
+    options.onJobEvent?.({
+      jobId: job.jobId,
+      harnessId: req.harnessId,
+      nativeSessionId: req.nativeSessionId,
+      mode: req.mode,
+      status: 'claimed',
+    });
+
+    let outcome:
+      | { ok: true; replyText: string; newNativeSessionId?: string; model?: string }
+      | { ok: false; code: 'session_busy'; message: string; sessionStatus: 'active'; suggestion: 'fork_or_wait' }
+      | { ok: false; code: 'execution_failed'; message: string };
+
+    try {
+      const execResult = await executeContinuation({
+        harnessId: req.harnessId,
+        nativeSessionId: req.nativeSessionId,
+        prompt: req.prompt,
+        mode: req.mode,
+        sourcePath: req.sourcePath,
+        cwd: req.cwd,
+        handoffContext: req.handoffContext,
+        activeWithinSeconds: job.activeWithinSeconds,
+        allowedSessionRoots: req.harnessId === 'pi' ? allowedSessionRoots : undefined,
+        timeoutMs: options.timeoutMs,
+        registry,
+        runner: options.runner,
+      });
+
+      if (execResult.ok) {
+        outcome = {
+          ok: true,
+          replyText: redactSecrets(execResult.replyText),
+          ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
+          ...(execResult.model ? { model: execResult.model } : {}),
+        };
+      } else if (execResult.code === 'session_busy') {
+        outcome = {
+          ok: false,
+          code: 'session_busy',
+          sessionStatus: 'active',
+          suggestion: 'fork_or_wait',
+          message: redactSecrets(execResult.message),
+        };
+      } else {
+        outcome = {
+          ok: false,
+          code: 'execution_failed',
+          message: redactSecrets(execResult.message),
+        };
+      }
+    } catch (error) {
+      outcome = {
+        ok: false,
+        code: 'execution_failed',
+        message: redactSecrets(error instanceof Error ? error.message : String(error)),
+      };
+    }
+
+    const completeUrl = `${origin}${DEVICE_JOBS_BASE_PATH}/${encodeURIComponent(job.jobId)}/complete`;
+    try {
+      const response = await sendWorkerRequest(
+        fetchImpl,
+        completeUrl,
+        options.auth,
+        options.getAuthHeaders,
+        deviceId,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            deviceId,
+            claimToken: job.claimToken,
+            outcome,
+          }),
+          signal: AbortSignal.timeout(30_000),
+        },
+      );
+      if (!response.ok) {
+        stats.errors += 1;
+        options.onLog?.(`Failed to complete host session job ${job.jobId}: HTTP ${response.status}`);
+      }
+    } catch (error) {
+      stats.errors += 1;
+      options.onLog?.(`Failed to post completion for host session job ${job.jobId}: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
+    }
+
+    if (outcome.ok) {
+      stats.completed += 1;
+      options.onJobEvent?.({
+        jobId: job.jobId,
+        harnessId: req.harnessId,
+        nativeSessionId: req.nativeSessionId,
+        mode: req.mode,
+        status: 'completed',
+      });
+    } else if (outcome.code === 'session_busy') {
+      stats.busy += 1;
+      options.onJobEvent?.({
+        jobId: job.jobId,
+        harnessId: req.harnessId,
+        nativeSessionId: req.nativeSessionId,
+        mode: req.mode,
+        status: 'busy',
+        error: outcome.message,
+      });
+    } else {
+      stats.failed += 1;
+      options.onJobEvent?.({
+        jobId: job.jobId,
+        harnessId: req.harnessId,
+        nativeSessionId: req.nativeSessionId,
+        mode: req.mode,
+        status: 'failed',
+        error: outcome.message,
+      });
+    }
+  };
+
+  try {
+    while (!options.signal?.aborted) {
+      if (activeTasks.size >= maxConcurrent) {
+        await Promise.race(activeTasks);
+        continue;
+      }
+
+      const pollUrl = `${origin}${DEVICE_JOBS_NEXT_PATH}?deviceId=${encodeURIComponent(deviceId)}&wait=${waitSeconds}`;
+      stats.polls += 1;
+
+      let response: Response;
+      try {
+        response = await sendWorkerRequest(
+          fetchImpl,
+          pollUrl,
+          options.auth,
+          options.getAuthHeaders,
+          deviceId,
+          {
+            method: 'GET',
+            signal: combineSignals(options.signal, (waitSeconds + 15) * 1_000),
+          },
+        );
+      } catch (error) {
+        if (options.signal?.aborted) break;
+        stats.errors += 1;
+        options.onLog?.(`Host session worker poll failed: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
+        if (options.once) break;
+        await sleepImpl(backoffMs, options.signal);
+        backoffMs = Math.min(backoffMaxMs, backoffMs * 2);
+        continue;
+      }
+
+      if (response.status === 404) {
+        stats.unsupported404 = true;
+        if (!logged404) {
+          logged404 = true;
+          options.onLog?.('Remote gateway does not expose host session continuation jobs (404); backing off.');
+        }
+        if (options.once) break;
+        const waitMs = Math.min(backoffMaxMs, Math.max(backoffMs, backoffBaseMs * 4));
+        await sleepImpl(waitMs, options.signal);
+        backoffMs = Math.min(backoffMaxMs, waitMs * 2);
+        continue;
+      }
+
+      if (!response.ok) {
+        stats.errors += 1;
+        options.onLog?.(`Host session worker poll returned HTTP ${response.status}; backing off.`);
+        if (options.once) break;
+        await sleepImpl(backoffMs, options.signal);
+        backoffMs = Math.min(backoffMaxMs, backoffMs * 2);
+        continue;
+      }
+
+      backoffMs = backoffBaseMs;
+
+      let job: ClaimedContinuationJob | null = null;
+      if (response.status !== 204) {
+        const text = await response.text();
+        if (text.trim()) {
+          try {
+            job = parseClaimedJob(JSON.parse(text));
+          } catch {
+            job = null;
+          }
+        }
+      }
+
+      if (job) {
+        stats.claimed += 1;
+        const task = dispatchJob(job).finally(() => {
+          activeTasks.delete(task);
+        });
+        activeTasks.add(task);
+      }
+
+      if (options.once) {
+        break;
+      }
+    }
+  } finally {
+    if (activeTasks.size > 0) {
+      await Promise.allSettled(activeTasks);
+    }
+  }
+
+  return stats;
+}
