@@ -241,13 +241,9 @@ export function verifyPeerCapability(
     return { valid: false, reason: 'invalid_secret' };
   }
 
-  const expectedSig = createHmac('sha256', key).update(payloadB64).digest();
-  let actualSig: Buffer;
-  try {
-    actualSig = Buffer.from(sigB64, 'base64url');
-  } catch {
-    return { valid: false, reason: 'malformed_signature' };
-  }
+  const expectedSigB64 = createHmac('sha256', key).update(payloadB64).digest('base64url');
+  const expectedSig = Buffer.from(expectedSigB64, 'utf8');
+  const actualSig = Buffer.from(sigB64, 'utf8');
   if (actualSig.byteLength !== expectedSig.byteLength || !timingSafeEqual(actualSig, expectedSig)) {
     return { valid: false, reason: 'invalid_signature' };
   }
