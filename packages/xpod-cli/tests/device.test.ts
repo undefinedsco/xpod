@@ -678,7 +678,7 @@ describe('xpod device CLI commands', () => {
         credentials: storedCreds,
       }),
     }).catch((error) => error);
-    expect(badResult).toBeInstanceOf(Error);
+    expect(badResult instanceof Error).toBe(true);
     assertNoSecrets(String(badResult));
   });
 });
