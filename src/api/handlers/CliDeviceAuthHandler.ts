@@ -9,6 +9,10 @@ import {
   createCliDeviceAuthStore,
   normalizeUserCode,
 } from './CliDeviceAuthStore';
+import {
+  type CliDeviceInviteStore,
+  createCliDeviceInviteStore,
+} from './CliDeviceInviteStore';
 
 export const CLI_DEVICE_AUTH_BASE_PATH = '/v1/auth/device';
 
@@ -25,6 +29,8 @@ export interface CliDeviceAuthHandlerOptions {
   solidBaseUrl: string;
   /** Optional custom store (defaults to Redis if redisUrl set, else bounded memory). */
   store?: CliDeviceAuthStore;
+  /** Optional custom single-use invite store (defaults to Redis if redisUrl set, else bounded memory). */
+  inviteStore?: CliDeviceInviteStore;
   redisUrl?: string;
   /** Optional custom account session verifier (for tests). */
   verifyAccountOwnsWebId?: (input: VerifyAccountWebIdInput) => Promise<boolean>;
@@ -581,6 +587,7 @@ export function registerCliDeviceAuthRoutes(
 ): CliDeviceAuthStore {
   const logger = getLoggerFor('CliDeviceAuthHandler');
   const store = options.store ?? createCliDeviceAuthStore({ redisUrl: options.redisUrl });
+  const inviteStore = options.inviteStore ?? createCliDeviceInviteStore({ redisUrl: options.redisUrl });
   const fetchImpl = options.fetchImpl ?? fetch;
   const verifyAccountOwnsWebId = options.verifyAccountOwnsWebId
     ?? ((input: VerifyAccountWebIdInput) => defaultVerifyAccountOwnsWebId(options.solidBaseUrl, input, fetchImpl));
@@ -589,6 +596,12 @@ export function registerCliDeviceAuthRoutes(
     const closeStore = store.close.bind(store);
     server.addShutdownHandler(async () => {
       await closeStore();
+    });
+  }
+  if (inviteStore.close) {
+    const closeInviteStore = inviteStore.close.bind(inviteStore);
+    server.addShutdownHandler(async () => {
+      await closeInviteStore();
     });
   }
 
@@ -669,6 +682,139 @@ export function registerCliDeviceAuthRoutes(
       hostname: session.hostname,
       status: session.status,
       expiresAt: session.expiresAt,
+      ...(session.expectedWebId ? { expectedWebId: session.expectedWebId } : {}),
+      ...(session.expectedPodUrl ? { expectedPodUrl: session.expectedPodUrl } : {}),
+      ...(session.inviteId ? { inviteBound: true } : {}),
+    });
+  }, { public: true });
+
+  // Issue a short-lived, single-use, SHA-256-hashed join invite bound to the caller's Solid WebID.
+  server.post(`${CLI_DEVICE_AUTH_BASE_PATH}/invite`, async (req: AuthenticatedRequest, res) => {
+    const auth = req.auth;
+    if (auth?.type !== 'solid' || auth.internalInvocation || auth.viaGatewayApiKey) {
+      sendJson(res, 403, { error: 'Authenticated Solid owner session is required to create a device invite.' });
+      return;
+    }
+    const body = await readBoundedJsonBody(req, { limitBytes: 2048 });
+    if (!body.ok) {
+      sendJson(res, body.status, { error: body.error });
+      return;
+    }
+    const value = (body.value && typeof body.value === 'object' ? body.value : {}) as {
+      deviceName?: unknown;
+      deviceRole?: unknown;
+      podUrl?: unknown;
+      expiresInSeconds?: unknown;
+    };
+    const requestedPod = auth.requestedPodUrl?.trim();
+    const bodyPod = typeof value.podUrl === 'string' && value.podUrl.trim() ? value.podUrl.trim() : undefined;
+    if (requestedPod && bodyPod && requestedPod.replace(/\/+$/, '') !== bodyPod.replace(/\/+$/, '')) {
+      sendJson(res, 403, { error: 'Invite podUrl must match the selected Pod header.' });
+      return;
+    }
+    const podUrl = requestedPod ?? bodyPod;
+    if (podUrl && !/^https?:\/\//i.test(podUrl)) {
+      sendJson(res, 400, { error: 'Invite podUrl must be an http(s) URL.' });
+      return;
+    }
+    const origin = options.publicBaseUrl
+      ? normalizeOrigin(options.publicBaseUrl)
+      : resolveRequestOrigin(req, options.solidBaseUrl);
+    const deviceRole: CliDeviceRole = value.deviceRole === 'controller' ? 'controller' : 'workstation';
+    const created = await inviteStore.create({
+      webId: auth.webId,
+      ...(podUrl ? { podUrl } : {}),
+      origin,
+      deviceName: typeof value.deviceName === 'string' ? value.deviceName : undefined,
+      deviceRole,
+      expiresInSeconds: typeof value.expiresInSeconds === 'number' ? value.expiresInSeconds : undefined,
+    });
+    const joinCommand = `xpod mesh join --url ${origin} --invite ${created.inviteToken}`;
+    sendJson(res, 200, {
+      invite: {
+        ...created.invite,
+        inviteToken: created.inviteToken,
+        expiresIn: Math.max(1, Math.round((created.invite.expiresAt - created.invite.createdAt) / 1_000)),
+      },
+      joinCommand,
+    });
+  });
+
+  // List active (unused, unexpired) device invites owned by the caller (never exposes tokens or hashes).
+  server.get(`${CLI_DEVICE_AUTH_BASE_PATH}/invites`, async (req: AuthenticatedRequest, res) => {
+    const auth = req.auth;
+    if (auth?.type !== 'solid' || auth.internalInvocation || auth.viaGatewayApiKey) {
+      sendJson(res, 403, { error: 'Authenticated Solid owner session is required.' });
+      return;
+    }
+    const invites = await inviteStore.listByOwner(auth.webId);
+    sendJson(res, 200, { invites });
+  });
+
+  // Revoke an active device invite owned by the caller.
+  server.delete(`${CLI_DEVICE_AUTH_BASE_PATH}/invite/:id`, async (req: AuthenticatedRequest, res, params) => {
+    const auth = req.auth;
+    if (auth?.type !== 'solid' || auth.internalInvocation || auth.viaGatewayApiKey) {
+      sendJson(res, 403, { error: 'Authenticated Solid owner session is required.' });
+      return;
+    }
+    const removed = await inviteStore.revoke(auth.webId, params.id);
+    if (!removed) {
+      sendJson(res, 404, { error: 'Invite not found or already consumed.' });
+      return;
+    }
+    res.writeHead(204, { 'Cache-Control': 'no-store' });
+    res.end();
+  });
+
+  // Consume a single-use invite token and start an owner-bound device-code pairing session.
+  // Owner approval is still required before any long-lived per-device credential is minted.
+  server.post(`${CLI_DEVICE_AUTH_BASE_PATH}/join`, async (req, res) => {
+    const body = await readBoundedJsonBody(req, { limitBytes: 4096 });
+    if (!body.ok) {
+      sendJson(res, body.status, { error: body.error });
+      return;
+    }
+    const value = body.value as {
+      inviteToken?: unknown;
+      deviceName?: unknown;
+      hostname?: unknown;
+    } | null;
+    if (!value || typeof value.inviteToken !== 'string' || !value.inviteToken.trim()) {
+      sendJson(res, 400, { error: 'inviteToken is required.' });
+      return;
+    }
+    const invite = await inviteStore.consume(value.inviteToken);
+    if (!invite) {
+      sendJson(res, 404, { error: 'Invite token is invalid, expired, or already used.' });
+      return;
+    }
+    const session = await store.create({
+      deviceName: typeof value.deviceName === 'string' && value.deviceName.trim()
+        ? value.deviceName
+        : invite.deviceName,
+      deviceRole: invite.deviceRole,
+      hostname: typeof value.hostname === 'string' ? value.hostname : undefined,
+      expectedWebId: invite.webId,
+      expectedPodUrl: invite.podUrl,
+      inviteId: invite.id,
+    });
+    const origin = options.publicBaseUrl
+      ? normalizeOrigin(options.publicBaseUrl)
+      : resolveRequestOrigin(req, options.solidBaseUrl);
+    const verificationUri = `${origin}${CLI_DEVICE_AUTH_BASE_PATH}`;
+    const verificationUriComplete = `${verificationUri}?user_code=${encodeURIComponent(session.userCode)}`;
+    logger.debug(`Consumed device invite ${invite.id} -> session ${session.userCode} (role=${session.deviceRole})`);
+    sendJson(res, 200, {
+      deviceCode: session.deviceCode,
+      userCode: session.userCode,
+      verificationUri,
+      verificationUriComplete,
+      expiresIn: Math.max(1, Math.round((session.expiresAt - session.createdAt) / 1_000)),
+      interval: session.intervalSeconds,
+      expectedWebId: invite.webId,
+      ...(invite.podUrl ? { expectedPodUrl: invite.podUrl } : {}),
+      inviteBound: true,
     });
   }, { public: true });
 
@@ -700,6 +846,7 @@ export function registerCliDeviceAuthRoutes(
       return;
     }
     const webId = value.webId.trim();
+    const requestedPodUrl = typeof value.podUrl === 'string' && value.podUrl.trim() ? value.podUrl.trim() : undefined;
     const solidAuthMatches = req.auth?.type === 'solid' && !req.auth.internalInvocation && req.auth.webId === webId;
     const cookieHeader = firstHeaderValue(req.headers.cookie);
     const authorizationHeader = firstHeaderValue(req.headers.authorization);
@@ -712,13 +859,30 @@ export function registerCliDeviceAuthRoutes(
       sendJson(res, 403, { error: 'Active Xpod account session owning the selected WebID is required.' });
       return;
     }
+    const pendingSession = await store.findByUserCode(value.userCode);
+    if (!pendingSession || pendingSession.status !== 'pending') {
+      sendJson(res, 404, { error: 'Device code is no longer pending or has expired.' });
+      return;
+    }
+    if (pendingSession.expectedWebId && pendingSession.expectedWebId !== webId) {
+      sendJson(res, 403, { error: 'This invite-bound device code can only be approved by the inviting WebID.' });
+      return;
+    }
+    if (
+      pendingSession.expectedPodUrl
+      && requestedPodUrl
+      && pendingSession.expectedPodUrl.replace(/\/+$/, '') !== requestedPodUrl.replace(/\/+$/, '')
+    ) {
+      sendJson(res, 403, { error: 'This invite-bound device code must be approved for the invited Pod.' });
+      return;
+    }
     const origin = options.publicBaseUrl
       ? normalizeOrigin(options.publicBaseUrl)
       : resolveRequestOrigin(req, options.solidBaseUrl);
     const approved = await store.approveByUserCode(value.userCode, {
       baseUrl: `${origin}/`,
       webId,
-      podUrl: typeof value.podUrl === 'string' && value.podUrl.trim() ? value.podUrl.trim() : undefined,
+      podUrl: requestedPodUrl ?? pendingSession.expectedPodUrl,
       clientId: value.clientId.trim(),
       clientSecret: value.clientSecret.trim(),
     });
