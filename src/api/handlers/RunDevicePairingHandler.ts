@@ -10,12 +10,125 @@ import type { RunDevicePairing, RunDevicePairingRepository, RunDevicePairingScop
 
 const PAIRINGS_PATH = '/v1/runs/device-pairings';
 
-interface RunDevicePairingOptions {
-  store: RunDevicePairingRepository;
-  nodeAuth: Pick<NodeTokenAuthenticator, 'canAuthenticate' | 'authenticate'>;
+export interface RunDeviceRecord {
+  nodeId: string;
+  publicUrl: string;
+  displayName?: string;
+  lastSeen?: Date;
+}
+
+export interface PairedTaskDevice {
+  id: string;
+  deviceId: string;
+  label?: string;
+  confirmed: boolean;
+  origin?: string;
+  expiresAt?: number;
+  needsRepair?: true;
+  lastSeen?: string;
+}
+
+export interface PairedTaskDeviceCandidate {
+  deviceId: string;
+  label?: string;
+  origin: string;
+  lastSeen?: string;
+}
+
+export interface PairedTaskDeviceList {
+  devices: PairedTaskDevice[];
+  candidates: PairedTaskDeviceCandidate[];
+}
+
+export interface CloudPairedTaskDeviceOptions {
+  store: Pick<RunDevicePairingRepository, 'list'>;
   resolvePod: PodBaseUrlResolver;
   ownedDeviceIds(webId: string): Promise<string[]>;
-  getDevice(deviceId: string): Promise<{ nodeId: string; publicUrl: string; displayName?: string } | undefined>;
+  getDevice(deviceId: string): Promise<RunDeviceRecord | undefined>;
+}
+
+interface RunDevicePairingOptions extends CloudPairedTaskDeviceOptions {
+  store: RunDevicePairingRepository;
+  nodeAuth: Pick<NodeTokenAuthenticator, 'canAuthenticate' | 'authenticate'>;
+}
+
+async function resolveRunDeviceOwnerScope(
+  auth: AuthenticatedRequest['auth'],
+  resolvePod: PodBaseUrlResolver,
+): Promise<RunDevicePairingScope | undefined> {
+  if (auth?.type !== 'solid' || auth.internalInvocation || auth.viaGatewayApiKey || !auth.requestedPodUrl) {
+    return undefined;
+  }
+  const podIri = await resolveOwnerPodBaseUrl(auth.webId, resolvePod, auth);
+  if (normalizeVerifiedPodRoot(auth.requestedPodUrl) !== podIri) {
+    return undefined;
+  }
+  return { webId: auth.webId, podIri };
+}
+
+async function resolveRegisteredDevice(
+  getDevice: CloudPairedTaskDeviceOptions['getDevice'],
+  deviceId: string,
+): Promise<{ origin: string; label?: string; lastSeen?: string } | undefined> {
+  const device = await getDevice(deviceId);
+  const origin = device?.nodeId === deviceId ? registeredRunDeviceOrigin(device.publicUrl) : undefined;
+  if (!origin) return undefined;
+  return {
+    origin,
+    ...(device?.displayName ? { label: device.displayName } : {}),
+    ...(device?.lastSeen ? { lastSeen: device.lastSeen.toISOString() } : {}),
+  };
+}
+
+async function listOwnedDevicePairings(
+  scope: RunDevicePairingScope,
+  options: CloudPairedTaskDeviceOptions,
+): Promise<PairedTaskDeviceList> {
+  const [pairs, ownedDevices] = await Promise.all([options.store.list(scope), options.ownedDeviceIds(scope.webId)]);
+  const owned = new Set(ownedDevices);
+  const devices: PairedTaskDevice[] = await Promise.all(pairs.map(async (pair): Promise<PairedTaskDevice> => {
+    const device = owned.has(pair.deviceId) ? await resolveRegisteredDevice(options.getDevice, pair.deviceId) : undefined;
+    if (device?.origin !== pair.origin) {
+      return { id: pair.id, deviceId: pair.deviceId, confirmed: false, needsRepair: true };
+    }
+    return {
+      id: pair.id,
+      deviceId: pair.deviceId,
+      ...(device.label ? { label: device.label } : {}),
+      confirmed: pair.confirmed,
+      ...(pair.confirmed ? { origin: pair.origin } : { expiresAt: pair.expiresAt }),
+      ...(device.lastSeen ? { lastSeen: device.lastSeen } : {}),
+    };
+  }));
+  const candidates = (await Promise.all([...owned]
+    .filter(deviceId => !pairs.some(pair => pair.deviceId === deviceId))
+    .map(async (deviceId): Promise<PairedTaskDeviceCandidate | undefined> => {
+      const device = await resolveRegisteredDevice(options.getDevice, deviceId);
+      if (!device) return undefined;
+      return {
+        deviceId,
+        ...(device.label ? { label: device.label } : {}),
+        origin: device.origin,
+        ...(device.lastSeen ? { lastSeen: device.lastSeen } : {}),
+      };
+    }))).filter((item): item is PairedTaskDeviceCandidate => item !== undefined);
+  return { devices, candidates };
+}
+
+/**
+ * Cloud control-plane reader for `GET /api/tasks/execution`.
+ *
+ * Returns only verified, owned paired devices and candidates without
+ * fabricating a Local `DeviceTaskExecutors` catalogue.
+ */
+export function createCloudPairedTaskDeviceLister(
+  options: CloudPairedTaskDeviceOptions,
+): (auth: AuthenticatedRequest['auth']) => Promise<PairedTaskDeviceList | undefined> {
+  return async (auth) => {
+    const scope = await resolveRunDeviceOwnerScope(auth, options.resolvePod);
+    if (!scope) return undefined;
+    return listOwnedDevicePairings(scope, options);
+  };
 }
 
 function pairingView(pair: RunDevicePairing, label?: string) {
@@ -28,19 +141,8 @@ function pairingView(pair: RunDevicePairing, label?: string) {
 /** The Cloud control plane stores identity and endpoint metadata only. */
 export function registerRunDevicePairingRoutes(server: ApiServer, options: RunDevicePairingOptions): void {
   const { store, nodeAuth } = options;
-  async function ownerScope(request: AuthenticatedRequest): Promise<RunDevicePairingScope | undefined> {
-    const auth = request.auth;
-    if (auth?.type !== 'solid' || auth.internalInvocation || auth.viaGatewayApiKey || !auth.requestedPodUrl) return undefined;
-    const podIri = await resolveOwnerPodBaseUrl(auth.webId, options.resolvePod, auth);
-    if (normalizeVerifiedPodRoot(auth.requestedPodUrl) !== podIri) return undefined;
-    return { webId: auth.webId, podIri };
-  }
-
-  async function registeredDevice(deviceId: string) {
-    const device = await options.getDevice(deviceId);
-    const origin = device?.nodeId === deviceId && registeredRunDeviceOrigin(device.publicUrl);
-    return origin ? { origin, label: device?.displayName } : undefined;
-  }
+  const ownerScope = (request: AuthenticatedRequest) => resolveRunDeviceOwnerScope(request.auth, options.resolvePod);
+  const registeredDevice = (deviceId: string) => resolveRegisteredDevice(options.getDevice, deviceId);
 
   async function deviceFor(scope: RunDevicePairingScope, deviceId: string) {
     if (!(await options.ownedDeviceIds(scope.webId)).includes(deviceId)) return undefined;
@@ -95,20 +197,22 @@ export function registerRunDevicePairingRoutes(server: ApiServer, options: RunDe
   }));
 
   server.get(PAIRINGS_PATH, asOwner(async (scope, _request, response) => {
-    const [pairs, ownedDevices] = await Promise.all([store.list(scope), options.ownedDeviceIds(scope.webId)]);
-    const owned = new Set(ownedDevices);
-    const visible = await Promise.all(pairs.map(async (pair) => {
-      const device = owned.has(pair.deviceId) ? await registeredDevice(pair.deviceId) : undefined;
-      return device?.origin === pair.origin ? pairingView(pair, device.label) :
-        { id: pair.id, deviceId: pair.deviceId, confirmed: false, needsRepair: true };
-    }));
-    const candidates = await Promise.all([...owned]
-      .filter(deviceId => !pairs.some(pair => pair.deviceId === deviceId))
-      .map(async deviceId => {
-        const device = await registeredDevice(deviceId);
-        return device && { deviceId, label: device.label };
-      }));
-    send(response, 200, { pairings: visible, candidates: candidates.filter(Boolean) });
+    const { devices, candidates } = await listOwnedDevicePairings(scope, options);
+    const pairings = devices.map(({ id, deviceId, label, confirmed, origin, expiresAt, needsRepair }) => (
+      needsRepair
+        ? { id, deviceId, confirmed: false, needsRepair: true }
+        : {
+          id,
+          deviceId,
+          label,
+          confirmed,
+          ...(confirmed ? { origin } : { expiresAt }),
+        }
+    ));
+    send(response, 200, {
+      pairings,
+      candidates: candidates.map(({ deviceId, label }) => ({ deviceId, label })),
+    });
   }));
 
   server.delete(`${PAIRINGS_PATH}/:id`, asOwner(async (scope, _request, response, params) => {

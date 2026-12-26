@@ -374,6 +374,36 @@ describe('public Pod task routes', () => {
     expect(resetRes).toEqual({ status: 200, body: { concurrency: { ...snapshot(), mode: 'auto', limit: defaultLimit, available: 14 } } });
     expect(setTaskConcurrency).toHaveBeenCalledWith(null, expect.anything());
   });
+
+  it('serves Cloud paired execution devices on GET /api/tasks/execution without advertising a Local executor', async () => {
+    const devices = [
+      { id: 'pair-1', deviceId: 'mini-1', label: 'Mini', confirmed: true, origin: 'https://mini.example', lastSeen: '2026-12-26T18:00:00.000Z' },
+    ];
+    const candidates = [
+      { deviceId: 'laptop-1', label: 'Laptop', origin: 'https://laptop.example' },
+    ];
+    const listPairedTaskDevices = vi.fn(async (auth) => (
+      auth?.type === 'solid' && auth.requestedPodUrl === 'https://pod.test/'
+        ? { devices, candidates }
+        : undefined
+    ));
+    const app = setup({ listPairedTaskDevices });
+
+    expect((await app.request('get', '/api/tasks/execution', undefined, false)).status).toBe(401);
+    expect((await app.request('get', '/api/tasks/execution', undefined, true, false, undefined)).status).toBe(400);
+    expect((await app.request('get', '/api/tasks/execution', undefined, true, false, 'https://other.test/')).status).toBe(403);
+
+    const okRes = await app.request('get', '/api/tasks/execution', undefined, true, false, 'https://pod.test/');
+    expect(okRes).toEqual({
+      status: 200,
+      body: { execution: null, devices, candidates },
+    });
+
+    const tasksRes = await app.request('get', '/api/tasks', undefined, true, false, 'https://pod.test/');
+    expect(tasksRes.status).toBe(200);
+    expect(tasksRes.body.execution).toBeUndefined();
+    expect(tasksRes.body.capabilities.createAi).toBe(false);
+  });
 });
 
 

@@ -74,6 +74,7 @@ describe('registerRoutes mode wiring', () => {
       if (edition === 'cloud') expect(routes[route]).toBeTypeOf('function');
       else expect(routes[route]).toBeUndefined();
     }
+    if (edition === 'cloud') expect(routes['GET /api/tasks/execution']).toBeTypeOf('function');
   });
 
   function storeRoute(method: string, path: string, handlerOrOptions: Function | { public?: boolean }, maybeOptions?: { public?: boolean }): void {

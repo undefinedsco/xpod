@@ -54,6 +54,8 @@ export interface TaskExecutorsResult {
   baseIri: string;
   apiBaseUrl: string;
   execution: unknown;
+  devices?: unknown[];
+  candidates?: unknown[];
 }
 
 const RUNNER_REF_RE = /^[a-z0-9][a-z0-9._-]*:[a-z0-9][a-z0-9._-]*$/iu;
@@ -144,10 +146,11 @@ export async function executeTaskExecutorsCommand(
   options: TaskRunClientOptions = {},
 ): Promise<TaskExecutorsResult> {
   const requireAuth = options.requireAuthImpl ?? requireAuthContext;
-  const auth = await requireAuth({ url: options.url });
+  // Always exchange tokens against the stored issuer, never an arbitrary --url gateway override.
+  const auth = await requireAuth({});
   const podRoot = normalizePodBaseUrl(options.podUrl?.trim() || auth.podRoot);
   const apiBaseUrl = resolveApiOrigin(auth, options.url);
-  const data = await callTaskApi<{ execution?: unknown }>(
+  const data = await callTaskApi<{ execution?: unknown; devices?: unknown; candidates?: unknown }>(
     auth,
     `${apiBaseUrl}/api/tasks/execution`,
     podRoot,
@@ -160,6 +163,8 @@ export async function executeTaskExecutorsCommand(
     baseIri: auth.baseIri,
     apiBaseUrl,
     execution: data.execution ?? null,
+    ...(Array.isArray(data.devices) ? { devices: data.devices } : {}),
+    ...(Array.isArray(data.candidates) ? { candidates: data.candidates } : {}),
   };
 }
 
@@ -177,7 +182,8 @@ export async function executeTaskRunCommand(
 ): Promise<TaskRunResult> {
   validateTaskRunInput(input);
   const requireAuth = options.requireAuthImpl ?? requireAuthContext;
-  const auth = await requireAuth({ url: options.url });
+  // Always exchange tokens against the stored issuer, never an arbitrary --url gateway override.
+  const auth = await requireAuth({});
   const podRoot = normalizePodBaseUrl(options.podUrl?.trim() || auth.podRoot);
   const apiBaseUrl = resolveApiOrigin(auth, options.url);
   const nowImpl = options.nowImpl ?? (() => Date.now());
