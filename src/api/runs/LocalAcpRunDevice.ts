@@ -1,4 +1,5 @@
 import { chmod, lstat, mkdir, open as openFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getLoggerFor } from 'global-logger-factory';
@@ -9,8 +10,8 @@ import { createAgentSignIn } from './AgentSignInBridge';
 import { ApprovalDetailStore } from './ApprovalDetailStore';
 import type { ApprovalDetail } from './ApprovalRequestDetail';
 import type { AgentRuntimeRegistry } from './AgentRuntimeRegistry';
-import { parseRunnerReference, usesXpodModels, type AcpRunnerType, type AgentRuntimeFailureReason,
-  type ParsedRunnerSelection } from './AgentRuntimeTypes';
+import { parseRunnerReference, usesXpodModels, type AcpConcurrencySnapshot, type AcpRunnerType,
+  type AgentRuntimeFailureReason, type ParsedRunnerSelection } from './AgentRuntimeTypes';
 import { LocalRunDispatchStore, type LocalRunDispatch, type LocalRunDispatchReceipt, type LocalRunProjectionSeed,
   type PendingLocalRunDispatch } from './LocalRunDispatchStore';
 import type { NativeLoginSession } from './NativeLoginSession';
@@ -24,7 +25,7 @@ import { resolveDataResource, type RunRecordData } from './store';
 import type { ScheduledLocalRunReceipt } from './ScheduledLocalRun';
 import { dropAbandonedSuperAgentControl } from './SuperAgentControlAccess';
 import { formatAcpSuperAgentPrompt, type OpenSuperAgentControl } from './SuperAgentControlContext';
-import { isSwarmWorkerRole, type SwarmWorkerRole } from './SwarmTierPolicy';
+import { isReadOnlySwarmRole, isSwarmWorkerRole, type SwarmWorkerRole } from './SwarmTierPolicy';
 
 /** Non-secret worker execution preferences extracted from a Task's metadata. */
 export interface AcpWorkerTaskPolicy {
@@ -104,12 +105,16 @@ export interface LocalAcpRunDeviceOptions {
     context: StoreContext;
     signal: AbortSignal;
   }): Promise<AcpWorkerTaskPolicy | undefined>;
+  /** Live override for the maximum number of active (non-waiting) ACP turns per device scope. */
+  resolveMaxConcurrentRuns?: () => number;
 }
 
 interface ActiveAcpRun {
   receipt: LocalRunDispatchReceipt;
   workspace: string;
   executor: AcpRunnerType;
+  readOnly: boolean;
+  waitingInput: boolean;
   controller: AbortController;
   stopped: boolean;
   cancellation?: Promise<void>;
@@ -118,16 +123,42 @@ interface ActiveAcpRun {
 
 const INITIAL_CANCELLATION_WAIT_MS = 1_000;
 const CANCELLATION_READ_TIMEOUT_MS = 10_000;
+
+export const MIN_CONCURRENT_ACP_RUNS = 1;
+export const MAX_CONCURRENT_ACP_RUNS_LIMIT = 64;
+
+/** Adaptive default based on host CPU parallelism, bounded to [16, 64]. */
+export function resolveDefaultMaxConcurrentAcpRuns(): number {
+  const parallelism = typeof os.availableParallelism === 'function'
+    ? os.availableParallelism()
+    : os.cpus().length;
+  return Math.max(16, Math.min(MAX_CONCURRENT_ACP_RUNS_LIMIT, parallelism * 2));
+}
+
+/** Validate a user-configured concurrency limit. Returns `undefined` when invalid. */
+export function normalizeMaxConcurrentAcpRuns(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isInteger(value)) return undefined;
+  if (value < MIN_CONCURRENT_ACP_RUNS || value > MAX_CONCURRENT_ACP_RUNS_LIMIT) return undefined;
+  return value;
+}
+
 /**
- * Native turns of different workspaces run side by side, up to this many per
- * device scope. The turns of one workspace stay one at a time, in acceptance
- * order: they write the same directory and share its native homes and sessions.
+ * Native turns run side by side up to the active device limit (adaptive default
+ * via `resolveDefaultMaxConcurrentAcpRuns()`, live-adjustable via
+ * `setMaxConcurrentRuns` / `resolveMaxConcurrentRuns`). Turns paused in
+ * `waiting_input` do not consume an execution slot, subject to a generous total
+ * live-process safety cap.
+ *
+ * Workspace locking: mutating-vs-mutating turns on the same workspace are
+ * serialized in acceptance order so two writers never clobber one directory.
+ * Read-only Swarm roles (`scout` / `verifier`) run concurrently on the same
+ * workspace without blocking each other or waiting on/blocking a mutating turn.
  *
  * The accepted workspace IRI is the workspace identity. Execution only starts
  * for the exact IRI of an approved workspace, and approvals of different IRIs
  * cannot overlap on disk, so two IRIs never name one directory here.
  */
-export const MAX_CONCURRENT_ACP_RUNS = 4;
+export const MAX_CONCURRENT_ACP_RUNS = resolveDefaultMaxConcurrentAcpRuns();
 
 type AcceptedAcpRun = NonNullable<ReturnType<LocalRunDispatchStore['nextAcceptedAcp']>>;
 type AcpRunnerReference = ParsedRunnerSelection & { protocol: 'acp'; type: AcpRunnerType };
@@ -144,11 +175,12 @@ export class LocalAcpRunDevice {
   private drainRequested = false;
   private syncing?: Promise<void>;
   private checkingAuthority?: Promise<void>;
-  /** Launched turns by workspace; a workspace holds at most one. */
+  /** Launched turns keyed by runId; mutating turns serialize per workspace while read-only roles run concurrently. */
   private readonly active = new Map<string, ActiveAcpRun>();
   private readonly running = new Set<Promise<void>>();
   /** The sign-in the owner is being asked for now, by executor; its login serves every workspace. */
   private readonly signIns = new Map<string, Promise<boolean>>();
+  private customMaxConcurrentRuns?: number;
   private closing?: Promise<void>;
 
   private constructor(private readonly options: LocalAcpRunDeviceOptions, private readonly db: SqliteDatabase,
@@ -280,6 +312,58 @@ export class LocalAcpRunDevice {
     return this.dispatch.hasAcceptedTask(task, scope);
   }
 
+  public setMaxConcurrentRuns(limit: number | null): void {
+    if (limit === null) {
+      this.customMaxConcurrentRuns = undefined;
+    } else {
+      const normalized = normalizeMaxConcurrentAcpRuns(limit);
+      if (normalized === undefined) {
+        throw new Error(`maxConcurrentRuns must be an integer between ${MIN_CONCURRENT_ACP_RUNS} and ${MAX_CONCURRENT_ACP_RUNS_LIMIT}`);
+      }
+      this.customMaxConcurrentRuns = normalized;
+    }
+    this.kick();
+  }
+
+  public concurrencySnapshot(): AcpConcurrencySnapshot {
+    const limit = this.resolveEffectiveLimit();
+    const defaultLimit = resolveDefaultMaxConcurrentAcpRuns();
+    const { running, waitingInput } = this.activeCounts();
+    return {
+      limit,
+      defaultLimit,
+      mode: this.customMaxConcurrentRuns !== undefined ? 'custom' : 'auto',
+      min: MIN_CONCURRENT_ACP_RUNS,
+      max: MAX_CONCURRENT_ACP_RUNS_LIMIT,
+      running,
+      waitingInput,
+      available: Math.max(0, limit - running),
+    };
+  }
+
+  public activeCounts(): { running: number; waitingInput: number } {
+    let running = 0;
+    let waitingInput = 0;
+    for (const active of this.active.values()) {
+      if (active.waitingInput) waitingInput += 1;
+      else running += 1;
+    }
+    return { running, waitingInput };
+  }
+
+  private resolveEffectiveLimit(): number {
+    if (this.customMaxConcurrentRuns !== undefined) return this.customMaxConcurrentRuns;
+    const fromOption = normalizeMaxConcurrentAcpRuns(this.options.resolveMaxConcurrentRuns?.());
+    return fromOption ?? resolveDefaultMaxConcurrentAcpRuns();
+  }
+
+  private hasMutatingOnWorkspace(workspace: string): boolean {
+    for (const active of this.active.values()) {
+      if (active.workspace === workspace && !active.readOnly) return true;
+    }
+    return false;
+  }
+
   public close(): Promise<void> {
     return this.closing ??= this.shutdown();
   }
@@ -383,7 +467,7 @@ export class LocalAcpRunDevice {
   }
 
   private isActive(active: ActiveAcpRun): boolean {
-    return this.active.get(active.workspace) === active;
+    return this.active.get(active.receipt.runId) === active;
   }
 
   private stopActive(active: ActiveAcpRun): void {
@@ -400,18 +484,25 @@ export class LocalAcpRunDevice {
   }
 
   /**
-   * Launch every accepted turn whose workspace is idle, in acceptance order,
-   * while launch slots are free. A turn of a busy workspace waits for the next
-   * scan, which every settled turn requests.
+   * Launch accepted turns in acceptance order while active (non-waiting) execution
+   * slots are free and the total live-process safety cap has not been reached.
+   * Mutating turns wait if another mutating turn is active on the same workspace;
+   * read-only (`scout` / `verifier`) turns run concurrently on the same workspace
+   * without blocking each other or mutating turns.
    */
   private async executeAccepted(): Promise<void> {
     const signal = this.controller.signal;
     let sequence = 0;
-    while (!signal.aborted && this.active.size < MAX_CONCURRENT_ACP_RUNS) {
+    while (!signal.aborted) {
+      const limit = this.resolveEffectiveLimit();
+      const safetyCap = Math.max(limit * 4, 64);
+      const { running: activeRunning, waitingInput } = this.activeCounts();
+      if (activeRunning >= limit || activeRunning + waitingInput >= safetyCap) return;
       const accepted = this.dispatch.nextAcceptedAcp(sequence);
       if (!accepted) return;
       sequence = accepted.sequence;
-      if (this.active.has(accepted.seed.workspace)) continue;
+      const mutatingConflict = this.hasMutatingOnWorkspace(accepted.seed.workspace);
+      if (mutatingConflict && (!accepted.seed.task || !this.options.resolveTaskPolicy)) continue;
       const runner = parseRunnerReference(accepted.seed.runner);
       if (!runner || runner.protocol !== 'acp' || runner.type === 'pi') throw new Error('Invalid accepted ACP executor');
       const context = await this.options.resolveContext(signal);
@@ -419,6 +510,21 @@ export class LocalAcpRunDevice {
       if (!this.options.registry.hasProbedRuntime(runner.type) ||
           (this.options.verifyExecution && !await this.options.verifyExecution(accepted.seed.workspace, runner.type, signal))) continue;
       if (signal.aborted) return;
+      const prefetchedTaskPolicy = accepted.seed.task && this.options.resolveTaskPolicy
+        ? await this.options.resolveTaskPolicy({
+            taskId: accepted.seed.task,
+            context,
+            signal,
+          }).catch(() => undefined)
+        : undefined;
+      if (signal.aborted) return;
+      const readOnly = isReadOnlySwarmRole(prefetchedTaskPolicy?.swarmRole);
+      if (!readOnly && this.hasMutatingOnWorkspace(accepted.seed.workspace)) continue;
+      // Re-check live slots after async probes so concurrent drains/updates stay bounded.
+      const currentLimit = this.resolveEffectiveLimit();
+      const currentSafetyCap = Math.max(currentLimit * 4, 64);
+      const current = this.activeCounts();
+      if (current.running >= currentLimit || current.running + current.waitingInput >= currentSafetyCap) return;
       const startedAt = Date.now() / 1_000;
       if (!this.dispatch.beginAcp(accepted, () => {
         this.outbox.reconcileNativeStatusInTransaction({ runId: accepted.runId, status: 'running', startedAt, updatedAt: startedAt });
@@ -426,11 +532,16 @@ export class LocalAcpRunDevice {
 
       const { requestId, runId, targetDeviceId, attemptId } = accepted;
       const active: ActiveAcpRun = {
-        receipt: { requestId, runId, targetDeviceId, attemptId }, workspace: accepted.seed.workspace, executor: runner.type,
-        controller: new AbortController(), stopped: false,
+        receipt: { requestId, runId, targetDeviceId, attemptId },
+        workspace: accepted.seed.workspace,
+        executor: runner.type,
+        readOnly,
+        waitingInput: false,
+        controller: new AbortController(),
+        stopped: false,
       };
-      this.active.set(active.workspace, active);
-      const running: Promise<void> = this.executeTurn(accepted, active, runner as AcpRunnerReference, context)
+      this.active.set(runId, active);
+      const running: Promise<void> = this.executeTurn(accepted, active, runner as AcpRunnerReference, context, prefetchedTaskPolicy)
         .catch(() => {
           if (!signal.aborted) this.logger.warn('A native ACP turn ended without a terminal result');
         })
@@ -444,7 +555,7 @@ export class LocalAcpRunDevice {
 
   /** Run one claimed turn to its terminal state. The claim is settled exactly once. */
   private async executeTurn(accepted: AcceptedAcpRun, active: ActiveAcpRun,
-    runner: AcpRunnerReference, context: StoreContext): Promise<void> {
+    runner: AcpRunnerReference, context: StoreContext, prefetchedTaskPolicy?: AcpWorkerTaskPolicy): Promise<void> {
     const signal = this.controller.signal;
     const { requestId, runId, attemptId } = accepted;
     let outcome: RunRecordData['status'] = 'failed';
@@ -470,6 +581,7 @@ export class LocalAcpRunDevice {
           resolveSource: (approvalSignal: AbortSignal) => resolveApprovals({ runId, attemptId }, approvalSignal),
           setWaiting: (waiting: boolean) => {
             if (!this.isActive(active) || active.controller.signal.aborted) return;
+            active.waitingInput = waiting;
             const status = waiting ? 'waiting_input' : 'running';
             this.outbox.reconcileNativeStatus({ runId, status, updatedAt: Date.now() / 1_000 });
             this.kick();
@@ -493,13 +605,7 @@ export class LocalAcpRunDevice {
           resolveContext: this.options.resolveContext, signal: active.controller.signal,
         });
         const superAgentControl = control?.binding;
-        const taskPolicy = !superAgentControl && accepted.seed.task && this.options.resolveTaskPolicy
-          ? await this.options.resolveTaskPolicy({
-              taskId: accepted.seed.task,
-              context,
-              signal: active.controller.signal,
-            }).catch(() => undefined)
-          : undefined;
+        const taskPolicy = superAgentControl ? undefined : prefetchedTaskPolicy;
         if (usesXpodModels(runner.type)) {
           modelAccess = await this.options.openModelAccess?.({
             runId: accepted.runId, taskId: accepted.seed.task, threadId: accepted.seed.thread, scope: this.options.scope,
@@ -553,7 +659,9 @@ export class LocalAcpRunDevice {
       active.cancellationAbort?.abort();
       activity.end(runId);
       await Promise.allSettled([ modelAccess?.close(), control?.close() ]);
-      this.active.delete(active.workspace);
+      if (this.active.get(active.receipt.runId) === active) {
+        this.active.delete(active.receipt.runId);
+      }
       try {
         this.approvalDetails.deleteAttempt(attemptId);
       } catch {

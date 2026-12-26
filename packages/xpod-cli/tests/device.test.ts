@@ -7,6 +7,7 @@ import * as path from 'node:path';
 import type { StoredCredentials } from '@undefineds.co/xpod-client';
 import {
   executeDeviceApprove,
+  executeDeviceConcurrency,
   executeDeviceConnect,
   executeDeviceDisconnect,
   executeDeviceList,
@@ -67,6 +68,17 @@ interface MockState {
   approvedDeviceCodes: unknown[];
   confirmCalls: string[];
   deletedIds: string[];
+  concurrency: {
+    limit: number;
+    defaultLimit: number;
+    mode: 'auto' | 'custom';
+    min: number;
+    max: number;
+    running: number;
+    waitingInput: number;
+    available: number;
+  };
+  receivedConcurrencyBodies: unknown[];
 }
 
 function createInitialState(): MockState {
@@ -98,6 +110,17 @@ function createInitialState(): MockState {
     approvedDeviceCodes: [],
     confirmCalls: [],
     deletedIds: [],
+    concurrency: {
+      limit: 16,
+      defaultLimit: 16,
+      mode: 'auto',
+      min: 1,
+      max: 64,
+      running: 2,
+      waitingInput: 1,
+      available: 14,
+    },
+    receivedConcurrencyBodies: [],
   };
 }
 
@@ -195,8 +218,43 @@ describe('xpod device CLI commands', () => {
               { runner: 'acp:claude', label: 'Claude Code', selectable: true },
             ],
             workspaces: [{ runner: 'acp:agy', workspace: `${POD_IRI}repo/` }],
+            concurrency: state.concurrency,
           },
         });
+        return;
+      }
+
+      if (url.pathname === '/api/tasks/execution/concurrency' && req.method === 'PATCH') {
+        if (req.headers.authorization !== `Bearer ${ACCESS_TOKEN}` || req.headers['x-xpod-pod-url'] !== POD_IRI) {
+          sendJson(res, 403, { error: 'Select the exact Pod for this device' });
+          return;
+        }
+        const parsed = JSON.parse(await readBody(req)) as { maxConcurrentRuns: number | null };
+        state.receivedConcurrencyBodies.push(parsed);
+        if (parsed.maxConcurrentRuns === null) {
+          state.concurrency = {
+            ...state.concurrency,
+            mode: 'auto',
+            limit: state.concurrency.defaultLimit,
+            available: Math.max(0, state.concurrency.defaultLimit - state.concurrency.running),
+          };
+        } else if (
+          typeof parsed.maxConcurrentRuns === 'number' &&
+          Number.isInteger(parsed.maxConcurrentRuns) &&
+          parsed.maxConcurrentRuns >= 1 &&
+          parsed.maxConcurrentRuns <= 64
+        ) {
+          state.concurrency = {
+            ...state.concurrency,
+            mode: 'custom',
+            limit: parsed.maxConcurrentRuns,
+            available: Math.max(0, parsed.maxConcurrentRuns - state.concurrency.running),
+          };
+        } else {
+          sendJson(res, 400, { error: 'Invalid maxConcurrentRuns' });
+          return;
+        }
+        sendJson(res, 200, { concurrency: state.concurrency });
         return;
       }
 
@@ -378,6 +436,7 @@ describe('xpod device CLI commands', () => {
     ['device', 'connect', '--help'],
     ['device', 'approve', '--help'],
     ['device', 'disconnect', '--help'],
+    ['device', 'concurrency', '--help'],
   ]) {
     it(`renders help for ${args.join(' ')}`, () => {
       const result = runSubprocess(args);
@@ -414,6 +473,7 @@ describe('xpod device CLI commands', () => {
     expect(result.local.ready).toBe(true);
     expect(result.execution?.deviceId).toBe(DEVICE_ID);
     expect(result.execution?.executors.map((e) => e.runner)).toEqual(['acp:agy', 'acp:claude']);
+    expect(result.execution?.concurrency).toEqual(state.concurrency);
     expect(result.taskCredentials).toEqual([
       {
         credentialRef: 'taskcred_existing_1',
@@ -680,5 +740,50 @@ describe('xpod device CLI commands', () => {
     }).catch((error) => error);
     expect(badResult instanceof Error).toBe(true);
     assertNoSecrets(String(badResult));
+  });
+
+  it('reads and updates ACP concurrency via executeDeviceConcurrency and CLI subprocess', async () => {
+    const deps = {
+      loadCredentialsImpl: () => storedCreds,
+      requireAuthContextImpl: async () => ({
+        baseUrl: `${baseUrl}/`,
+        webId: WEB_ID,
+        podRoot: POD_IRI,
+        baseIri: POD_IRI,
+        accessToken: ACCESS_TOKEN,
+        credentials: storedCreds,
+      }),
+    };
+
+    const current = await executeDeviceConcurrency({ ...deps, url: baseUrl, podUrl: POD_IRI });
+    expect(current.action).toBe('get');
+    expect(current.concurrency).toEqual(state.concurrency);
+
+    const updated = await executeDeviceConcurrency({ ...deps, url: baseUrl, podUrl: POD_IRI, value: '24' });
+    expect(updated.action).toBe('set');
+    expect(updated.requested).toBe(24);
+    expect(updated.concurrency).toMatchObject({ mode: 'custom', limit: 24, available: 22 });
+
+    const reset = await executeDeviceConcurrency({ ...deps, url: baseUrl, podUrl: POD_IRI, value: 'auto' });
+    expect(reset.action).toBe('set');
+    expect(reset.requested).toBe('auto');
+    expect(reset.concurrency).toMatchObject({ mode: 'auto', limit: 16, available: 14 });
+    expect(state.receivedConcurrencyBodies).toEqual([
+      { maxConcurrentRuns: 24 },
+      { maxConcurrentRuns: null },
+    ]);
+
+    for (const invalid of ['0', '65', '2.5', 'invalid']) {
+      await expect(executeDeviceConcurrency({ ...deps, url: baseUrl, podUrl: POD_IRI, value: invalid }))
+        .rejects.toThrow();
+    }
+
+    const cliSet = await runSubprocessAsync(['device', 'concurrency', '32', '--url', baseUrl, '--pod-url', POD_IRI, '--json'], tmpHome);
+    expect(cliSet.status).toBe(0);
+    const parsed = JSON.parse(cliSet.stdout);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.code).toBe('device_concurrency');
+    expect(parsed.data.concurrency).toMatchObject({ mode: 'custom', limit: 32 });
+    assertNoSecrets(cliSet.stdout);
   });
 });

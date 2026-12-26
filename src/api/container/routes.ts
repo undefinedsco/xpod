@@ -362,6 +362,7 @@ function registerSharedRoutes(
     service: container.resolve('swarmPeerSignalingService'),
   });
   const taskDevices = container.resolve('installedTaskDevices', { allowUnregistered: true });
+  const acpDevices = container.resolve('installedAcpDevices', { allowUnregistered: true });
   const managedDeviceTaskService = container.resolve('managedDeviceTaskService');
   // A manual start of a Task already assigned to this installation. Only an
   // admitted device/Pod scope and its exact active grant may name the Task;
@@ -374,6 +375,10 @@ function registerSharedRoutes(
     taskService: container.resolve('taskService'), runStore: chatKitStore,
     liveStepBuffer: runLiveStepBuffer,
     listTaskExecutors: taskDevices && (context => taskDevices.taskExecutors(context)),
+    ...(acpDevices ? {
+      setTaskConcurrency: (maxConcurrentRuns, context) =>
+        acpDevices.setMaxConcurrentRunsForOwner(maxConcurrentRuns, context),
+    } : {}),
     resolveDeviceTaskCreation: managedDeviceTaskService && (async (context, deviceId) => {
       const taskAgent = await taskDevices?.resolveDeviceTaskCreation(context, deviceId);
       return taskAgent && { ...taskAgent, service: managedDeviceTaskService };
