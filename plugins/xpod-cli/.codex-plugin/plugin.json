@@ -1,7 +1,7 @@
 {
   "name": "xpod-cli",
-  "version": "0.3.19",
-  "description": "Spec-aligned Xpod CLI guidance for Solid Pod resource operations, server administration, auth, and model-boundary reviews.",
+  "version": "0.3.20",
+  "description": "Spec-aligned Xpod CLI guidance for Solid Pod resource/RDF/obj/secret operations, server administration, multi-device mesh onboarding, headless runner, device pairing/concurrency, and host harness sessions (scan/sync/list/continue).",
   "author": {
     "name": "Undefineds",
     "email": "developer@undefineds.co",
@@ -15,13 +15,17 @@
     "solid",
     "pod",
     "cli",
-    "server"
+    "server",
+    "mesh",
+    "runner",
+    "device",
+    "sessions"
   ],
   "skills": "./skills/",
   "interface": {
     "displayName": "Xpod CLI",
     "shortDescription": "Design and use the spec-aligned Xpod CLI",
-    "longDescription": "Guidance for maintaining the Xpod command surface around raw Pod resources, server administration, RDF/object/secret boundaries, standardized JSON output, and safe credential handling.",
+    "longDescription": "Guidance for maintaining and using the Xpod command surface around raw Pod resources, server administration, RDF/object/secret boundaries, multi-device mesh onboarding, decoupled headless runner, device pairing and ACP subagent concurrency, host harness sessions (scan/sync/list/continue), standardized JSON output, and safe credential handling.",
     "developerName": "Undefineds",
     "category": "Engineering",
     "capabilities": [
@@ -32,7 +36,7 @@
     "defaultPrompt": [
       "Use $xpod-cli to review this CLI change.",
       "Align this command with docs/cli-spec.md.",
-      "Check whether this Xpod command mixes Pod resource and model semantics."
+      "Use $xpod-cli to onboard a device via mesh, check runner/device concurrency, or scan/sync/continue host harness sessions."
     ],
     "brandColor": "#0F766E",
     "screenshots": []

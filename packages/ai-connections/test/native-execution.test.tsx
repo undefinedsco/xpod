@@ -425,10 +425,10 @@ describe('AI Connection 本机 CLI 连接', () => {
     expect(within(panel).getByText('运行中 3 · 等待审批 2 · 当前上限 16（自动）')).toBeTruthy()
 
     fireEvent.click(within(panel).getByRole('button', { name: '自定义' }))
-    const input = within(panel).getByRole('spinbutton', { name: '自定义并发上限' })
+    const input = await within(panel).findByRole('spinbutton', { name: '自定义并发上限' })
     fireEvent.change(input, { target: { value: '99' } })
     fireEvent.click(within(panel).getByRole('button', { name: '保存' }))
-    expect(within(panel).getByText('请输入 1–64 之间的整数')).toBeTruthy()
+    expect(await within(panel).findByText('请输入 1–64 之间的整数')).toBeTruthy()
     expect(setConcurrency).not.toHaveBeenCalled()
 
     fireEvent.change(input, { target: { value: '24' } })
