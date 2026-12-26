@@ -1,6 +1,6 @@
 {
   "name": "xpod-cli",
-  "version": "0.3.20",
+  "version": "0.3.21",
   "description": "Spec-aligned Xpod CLI guidance for Solid Pod resource/RDF/obj/secret operations, server administration, multi-device mesh onboarding, headless runner, device pairing/concurrency, and host harness sessions (scan/sync/list/continue).",
   "author": {
     "name": "Undefineds",
