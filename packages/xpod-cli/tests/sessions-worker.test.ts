@@ -19,7 +19,7 @@ afterEach(async () => {
   if (tempHome) await rm(tempHome, { recursive: true, force: true });
 });
 
-function makeJob(overrides: Partial<ClaimedContinuationJob> & { request?: Partial<ClaimedContinuationJob['request']> } = {}): ClaimedContinuationJob {
+function makeJob(overrides: Omit<Partial<ClaimedContinuationJob>, 'request'> & { request?: Partial<ClaimedContinuationJob['request']> } = {}): ClaimedContinuationJob {
   const jobId = overrides.jobId ?? 'hscj_job1';
   return {
     jobId,
@@ -188,7 +188,7 @@ describe('runHostSessionContinueWorkerLoop', () => {
 
     expect(stats.claimed).toBe(3);
     expect(stats.completed).toBe(3);
-    expect(maxInFlight).toBeLessThanOrEqual(2);
+    expect(maxInFlight <= 2).toBe(true);
     expect(maxInFlight).toBe(2);
   });
 
