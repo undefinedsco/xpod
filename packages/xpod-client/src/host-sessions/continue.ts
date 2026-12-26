@@ -3,8 +3,8 @@ import { existsSync, realpathSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { parseJsonLines, isRecord, asNonEmptyString } from './fs-utils';
-import { redactSecrets, sanitizeSingleLine, truncateText } from './redaction';
+import { parseJsonLines, isRecord, asNonEmptyString } from './fs-utils.js';
+import { redactSecrets, sanitizeSingleLine, truncateText } from './redaction.js';
 
 export type HostHarnessId =
   | 'claude-code'

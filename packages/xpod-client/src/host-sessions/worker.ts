@@ -1,13 +1,13 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { authenticatedFetch } from '@undefineds.co/xpod-client';
+import { authenticatedFetch } from '../solid-auth.js';
 import {
   createDefaultContinuationRegistry,
   defaultPiSessionRoots,
   executeContinuation,
   type ContinueCommandRunner,
   type HostHarnessContinuationRegistry,
-} from './continue';
-import { redactSecrets } from './redaction';
+} from './continue.js';
+import { redactSecrets } from './redaction.js';
 
 const DEVICE_JOBS_NEXT_PATH = '/api/host-sessions/device/jobs/next';
 const DEVICE_JOBS_BASE_PATH = '/api/host-sessions/device/jobs';

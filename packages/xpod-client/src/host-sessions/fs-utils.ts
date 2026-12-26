@@ -1,7 +1,7 @@
 import { open, readdir, readFile, stat } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { sanitizeSingleLine, sanitizeText } from './redaction';
+import { sanitizeSingleLine, sanitizeText } from './redaction.js';
 import {
   ACTIVE_SESSION_WINDOW_MS,
   DEFAULT_MAX_FILE_BYTES,
@@ -12,7 +12,7 @@ import {
   type HostHarnessSessionMessage,
   type HostHarnessSessionStatus,
   type HostHarnessSessionSummary,
-} from './types';
+} from './types.js';
 
 export interface DiscoveredFile {
   path: string;
