@@ -15,10 +15,18 @@ import {
   type StoredCredentials,
 } from '@undefineds.co/xpod-client';
 import {
+  createDefaultContinuationRegistry,
   createDefaultHostHarnessRegistry,
+  DEFAULT_ACTIVE_WITHIN_SECONDS,
   DEFAULT_MAX_MESSAGES,
   DEFAULT_SCAN_LIMIT,
+  defaultPiSessionRoots,
+  executeContinuation,
   redactSecrets,
+  type ContinueCommandRunner,
+  type ContinueExecutionResult,
+  type ContinueMode,
+  type HostHarnessContinuationRegistry,
   type HostHarnessScannerRegistry,
   type HostHarnessSessionSummary,
   type HostHarnessSyncBatch,
@@ -77,6 +85,42 @@ export interface SessionsListOptions extends HostSessionsClientDeps {
   limit?: number;
   url?: string;
   podUrl?: string;
+}
+
+export interface SessionsContinueOptions extends HostSessionsClientDeps {
+  sessionId: string;
+  prompt: string;
+  mode?: ContinueMode;
+  harness?: string;
+  cwd?: string;
+  activeWithinSeconds?: number;
+  sync?: boolean;
+  url?: string;
+  podUrl?: string;
+  deviceId?: string;
+  dryRun?: boolean;
+  allowedSessionRoots?: readonly string[];
+  continuationRegistry?: HostHarnessContinuationRegistry;
+  runner?: ContinueCommandRunner;
+  timeoutMs?: number;
+  nowMs?: number;
+}
+
+export interface SessionsContinueResult {
+  session: {
+    harnessId: string;
+    harnessName: string;
+    nativeSessionId: string;
+    title: string;
+    cwd?: string;
+    sourcePath: string;
+    threadLocalId: string;
+    hostId: string;
+    deviceId: string;
+  };
+  continuation: Extract<ContinueExecutionResult, { ok: true }>;
+  synced: boolean;
+  syncResult?: unknown;
 }
 
 export interface SessionsSyncResult {
@@ -466,6 +510,151 @@ export async function executeSessionsSyncWatch(
   return results;
 }
 
+export function deriveHostSessionThreadLocalId(deviceId: string, harnessId: string, nativeSessionId: string): string {
+  const digest = createHash('sha256')
+    .update(`${deviceId}:${harnessId}:${nativeSessionId}`)
+    .digest('hex')
+    .slice(0, 20);
+  return `hs_${digest}`;
+}
+
+export function buildSessionHandoffContext(session: HostHarnessSessionSummary): string | undefined {
+  const messages = session.messages;
+  if (!messages || messages.length === 0) return undefined;
+  return messages
+    .slice(-12)
+    .map((m) => `${m.role}: ${m.content}`)
+    .join('\n\n');
+}
+
+export function resolveSessionById(
+  sessions: readonly HostHarnessSessionSummary[],
+  query: string,
+): HostHarnessSessionSummary {
+  const needle = query.trim();
+  if (!needle) {
+    throw new CliCommandError('invalid_session_id', 'Session ID must be non-empty.', 1);
+  }
+  const exact = sessions.filter((s) => s.nativeSessionId === needle);
+  if (exact.length === 1) return exact[0]!;
+  if (exact.length > 1) {
+    const candidates = exact.map((s) => `${s.harnessId}:${s.nativeSessionId}`).join(', ');
+    throw new CliCommandError('session_ambiguous', `Session ID "${needle}" matched multiple harnesses (${candidates}). Specify --harness.`, 1, { candidates: exact.map((s) => ({ harnessId: s.harnessId, nativeSessionId: s.nativeSessionId })) });
+  }
+  const prefix = sessions.filter((s) => s.nativeSessionId.startsWith(needle));
+  if (prefix.length === 1) return prefix[0]!;
+  if (prefix.length > 1) {
+    const candidates = prefix.map((s) => `${s.harnessId}:${s.nativeSessionId.slice(0, 16)}`).join(', ');
+    throw new CliCommandError('session_ambiguous', `Session ID prefix "${needle}" is ambiguous (${candidates}).`, 1, { candidates: prefix.map((s) => ({ harnessId: s.harnessId, nativeSessionId: s.nativeSessionId })) });
+  }
+  throw new CliCommandError('session_not_found', `No local host harness session matched "${needle}".`, 1);
+}
+
+export async function executeSessionsContinue(options: SessionsContinueOptions): Promise<SessionsContinueResult> {
+  const registry = options.registry ?? createDefaultHostHarnessRegistry();
+  const harnessIds = parseHarnessIds(options.harness);
+  const mode: ContinueMode = options.mode === 'fork' ? 'fork' : 'resume';
+  const scanned = await registry.scan({
+    homeDir: options.homeDir,
+    limit: 200,
+    withMessages: true,
+    maxMessages: 20,
+    harnessIds,
+  });
+
+  const session = resolveSessionById(scanned, options.sessionId);
+  const hostname = (options.hostnameImpl ?? os.hostname)();
+  const hostId = deriveHostId(hostname);
+  const deviceId = resolveHostDeviceId({
+    explicitDeviceId: options.deviceId,
+    hostId,
+    env: options.env,
+    homeDir: options.homeDir,
+  });
+  const threadLocalId = deriveHostSessionThreadLocalId(deviceId, session.harnessId, session.nativeSessionId);
+  const allowedRoots = options.allowedSessionRoots
+    ?? (session.harnessId === 'pi' && options.homeDir ? defaultPiSessionRoots(options.homeDir) : undefined);
+
+  const continuationRegistry = options.continuationRegistry ?? createDefaultContinuationRegistry({
+    allowedSessionRoots: options.homeDir ? defaultPiSessionRoots(options.homeDir) : undefined,
+  });
+
+  const result = await executeContinuation({
+    harnessId: session.harnessId,
+    nativeSessionId: session.nativeSessionId,
+    prompt: options.prompt,
+    mode,
+    sourcePath: session.sourcePath,
+    cwd: options.cwd ?? session.cwd,
+    handoffContext: buildSessionHandoffContext(session),
+    activeWithinSeconds: options.activeWithinSeconds ?? DEFAULT_ACTIVE_WITHIN_SECONDS,
+    allowedSessionRoots: allowedRoots,
+    timeoutMs: options.timeoutMs,
+    dryRun: options.dryRun === true,
+    nowMs: options.nowMs,
+    registry: continuationRegistry,
+    runner: options.runner,
+  });
+
+  if (!result.ok) {
+    if ('sessionStatus' in result) {
+      throw new CliCommandError('session_busy', result.message, 1, {
+        status: result.status,
+        sessionStatus: result.sessionStatus,
+        suggestion: result.suggestion,
+        harnessId: result.harnessId,
+        nativeSessionId: result.nativeSessionId,
+        activeCheck: result.activeCheck,
+      });
+    }
+    throw new CliCommandError(result.code, result.message, 1, {
+      status: result.status,
+      harnessId: result.harnessId,
+      nativeSessionId: result.nativeSessionId,
+      ...(result.activeCheck ? { activeCheck: result.activeCheck } : {}),
+      ...(result.command ? { command: result.command } : {}),
+    });
+  }
+
+  let synced = false;
+  let syncResult: unknown;
+  if (options.sync && !options.dryRun) {
+    const target = await resolveStrictGatewayTarget(options, options.url, options.podUrl);
+    const endpoint = `${target.origin}${HOST_SESSIONS_LIST_PATH}/${encodeURIComponent(threadLocalId)}/continue`;
+    syncResult = await callGatewayJson(target.fetchImpl, endpoint, target.token, target.podUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: options.prompt,
+        mode,
+        replyText: result.replyText,
+        hostId,
+        deviceId,
+        ...(result.model ? { model: result.model } : {}),
+        ...(result.newNativeSessionId ? { newNativeSessionId: result.newNativeSessionId } : {}),
+      }),
+    });
+    synced = true;
+  }
+
+  return {
+    session: {
+      harnessId: session.harnessId,
+      harnessName: session.harnessName,
+      nativeSessionId: session.nativeSessionId,
+      title: session.title,
+      ...(session.cwd ? { cwd: session.cwd } : {}),
+      sourcePath: session.sourcePath,
+      threadLocalId,
+      hostId,
+      deviceId,
+    },
+    continuation: result,
+    synced,
+    ...(syncResult !== undefined ? { syncResult } : {}),
+  };
+}
+
 export async function executeSessionsList(options: SessionsListOptions = {}): Promise<{
   url: string;
   podUrl: string;
@@ -751,7 +940,106 @@ export const sessionsCommand: CommandModule = {
         }
       },
     )
-    .demandCommand(1, 'Specify an operation: scan, sync, or list.')
+    .command(
+      'continue <sessionId> <prompt>',
+      'Continue a local host harness session directly (bypassing SuperAgent)',
+      (parser) => parser
+        .version(false)
+        .positional('sessionId', {
+          type: 'string',
+          demandOption: true,
+          description: 'Native session ID or unique prefix of a local host harness session',
+        })
+        .positional('prompt', {
+          type: 'string',
+          demandOption: true,
+          description: 'Prompt text to send to the session',
+        })
+        .option('mode', {
+          type: 'string',
+          choices: ['resume', 'fork'] as const,
+          default: 'resume',
+          description: 'Resume in place (guarded against active writes) or fork/handoff safely',
+        })
+        .option('harness', {
+          type: 'string',
+          description: 'Restrict lookup to a specific harness id',
+        })
+        .option('cwd', {
+          type: 'string',
+          description: 'Working directory override for continuation command',
+        })
+        .option('active-window', {
+          type: 'number',
+          default: DEFAULT_ACTIVE_WITHIN_SECONDS,
+          description: 'Block resume if session file was written within this many seconds',
+        })
+        .option('sync', {
+          type: 'boolean',
+          default: false,
+          description: 'Opt-in: persist the new turn to Pod via POST /api/host-sessions/:threadId/continue',
+        })
+        .option('url', {
+          alias: 'u',
+          type: 'string',
+          description: 'Gateway base URL override (used with --sync)',
+        })
+        .option('pod-url', {
+          type: 'string',
+          description: 'Solid Pod base URL override (used with --sync)',
+        })
+        .option('device-id', {
+          type: 'string',
+          description: 'Stable device identifier override (used with --sync)',
+        })
+        .option('dry-run', {
+          type: 'boolean',
+          default: false,
+          description: 'Print exact redacted argv plan and active-write check without executing',
+        })
+        .option('json', {
+          type: 'boolean',
+          default: false,
+          description: 'Output CLI JSON envelope',
+        }),
+      async (argv) => {
+        try {
+          const result = await executeSessionsContinue({
+            sessionId: String(argv.sessionId),
+            prompt: String(argv.prompt),
+            mode: argv.mode as ContinueMode,
+            harness: argv.harness,
+            cwd: argv.cwd,
+            activeWithinSeconds: argv['active-window'],
+            sync: argv.sync === true,
+            url: argv.url,
+            podUrl: argv['pod-url'],
+            deviceId: argv['device-id'],
+            dryRun: argv['dry-run'] === true,
+          });
+          if (argv.json) {
+            writeJsonResult(result);
+            return;
+          }
+          if (result.continuation.dryRun) {
+            console.log(`Dry run [${result.session.harnessId}/${result.continuation.strategy}] ${result.session.nativeSessionId}`);
+            console.log(`Command: ${[result.continuation.command.executable, ...result.continuation.command.args].join(' ')}`);
+            console.log(`Active write check: busy=${result.continuation.activeCheck.busy} (window=${result.continuation.activeCheck.activeWithinSeconds}s)`);
+            if (result.continuation.command.note) {
+              console.log(`Note: ${result.continuation.command.note}`);
+            }
+            return;
+          }
+          console.log(result.continuation.replyText || '(empty reply)');
+          if (result.synced) {
+            console.log(`Synced turn to Pod thread ${result.session.threadLocalId}.`);
+          }
+        } catch (error) {
+          handleCliError(error, argv.json === true);
+        }
+      },
+    )
+    .demandCommand(1, 'Specify an operation: scan, sync, list, or continue.')
     .strict(),
   handler: () => undefined,
 };

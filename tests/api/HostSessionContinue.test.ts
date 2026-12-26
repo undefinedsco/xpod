@@ -1,0 +1,436 @@
+import { EventEmitter } from 'node:events';
+import { describe, expect, it } from 'vitest';
+import { DataFactory, Parser, Store, Writer } from 'n3';
+import {
+  chatResource,
+  messageResource,
+  sessionResource,
+  threadResource,
+} from '@undefineds.co/models';
+import { QueryEngine } from '@comunica/query-sparql-solid';
+import '../../src/runtime/configure-drizzle-solid';
+import {
+  HostSessionSyncService,
+  hostHarnessThreadLocalId,
+} from '../../src/api/service/HostSessionSyncService';
+import {
+  HostSessionContinueService,
+  type HostSessionContinuationExecutor,
+  type HostSessionContinuationRequest,
+} from '../../src/api/service/HostSessionContinueService';
+import { registerHostSessionRoutes } from '../../src/api/handlers/HostSessionSyncHandler';
+import type { ApiServer, RouteHandler } from '../../src/api/ApiServer';
+
+const POD_URL = 'https://pod.example/alice/';
+const WEB_ID = 'https://pod.example/alice/profile/card#me';
+const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
+const SIOC_HAS_MEMBER = 'http://rdfs.org/sioc/ns#has_member';
+
+function createInMemorySolidPod(options: { executor?: HostSessionContinuationExecutor; now?: () => Date } = {}) {
+  const store = new Store();
+  const engine = new QueryEngine();
+  const docs = new Set<string>();
+
+  async function serializeGraph(graphIri: string): Promise<string> {
+    const quads = store.getQuads(null, null, null, DataFactory.namedNode(graphIri))
+      .map((q) => DataFactory.quad(q.subject, q.predicate, q.object));
+    const writer = new Writer();
+    writer.addQuads(quads);
+    return new Promise((resolve, reject) => writer.end((err, out) => (err ? reject(err) : resolve(out))));
+  }
+
+  async function applySparqlUpdate(query: string, defaultGraph?: string): Promise<void> {
+    let scoped = query;
+    if (defaultGraph && !/GRAPH\s*</iu.test(query)) {
+      const statements = query
+        .split(/;\s*(?=(?:DELETE|INSERT|PREFIX|WITH|CLEAR|DROP|CREATE|LOAD)\b)/iu)
+        .map((stmt) => {
+          const trimmed = stmt.trim();
+          const deleteWhereMatch = trimmed.match(/^(DELETE\s+WHERE\s*)\{([\s\S]*)\}$/iu);
+          if (deleteWhereMatch) return `${deleteWhereMatch[1]}{ GRAPH <${defaultGraph}> { ${deleteWhereMatch[2]} } }`;
+          const deleteDataMatch = trimmed.match(/^(DELETE\s+DATA\s*)\{([\s\S]*)\}$/iu);
+          if (deleteDataMatch) return `${deleteDataMatch[1]}{ GRAPH <${defaultGraph}> { ${deleteDataMatch[2]} } }`;
+          const insertMatch = trimmed.match(/^(INSERT\s+DATA\s*)\{([\s\S]*)\}$/iu);
+          if (insertMatch) return `${insertMatch[1]}{ GRAPH <${defaultGraph}> { ${insertMatch[2]} } }`;
+          return trimmed;
+        });
+      scoped = statements.join(' ;\n');
+    }
+    for (const match of scoped.matchAll(/GRAPH\s*<([^>]+)>/giu)) {
+      if (match[1]) docs.add(match[1]);
+    }
+    if (defaultGraph) docs.add(defaultGraph);
+    await engine.queryVoid(scoped, { sources: [store] } as never);
+  }
+
+  const podFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const headers = new Headers(init?.headers);
+    const contentType = headers.get('content-type') ?? '';
+    const body = init?.body ? String(init.body) : '';
+
+    if (url.includes('/-/sparql')) {
+      if (contentType.includes('sparql-update') || /^\s*(?:PREFIX[\s\S]*?)?(?:INSERT|DELETE|WITH|LOAD|CLEAR|CREATE|DROP)/iu.test(body)) {
+        await applySparqlUpdate(body);
+        return new Response(null, { status: 205 });
+      }
+      const query = method === 'GET' ? new URL(url).searchParams.get('query') ?? '' : body;
+      const result = await engine.queryBindings(query, { sources: [store], unionDefaultGraph: true } as never);
+      const bindings = await result.toArray();
+      const vars = bindings.length > 0 ? [...bindings[0]!.keys()].map((v: any) => v.value) : [];
+      const rows = bindings.map((binding: any) => {
+        const obj: Record<string, unknown> = {};
+        for (const [k, v] of binding) {
+          if (v.termType === 'NamedNode') {
+            obj[k.value] = { type: 'uri', value: v.value };
+          } else if (v.termType === 'BlankNode') {
+            obj[k.value] = { type: 'bnode', value: v.value };
+          } else {
+            obj[k.value] = {
+              type: 'literal',
+              value: v.value,
+              ...(v.datatype?.value ? { datatype: v.datatype.value } : {}),
+            };
+          }
+        }
+        return obj;
+      });
+      return new Response(JSON.stringify({ head: { vars }, results: { bindings: rows } }), {
+        status: 200,
+        headers: { 'content-type': 'application/sparql-results+json' },
+      });
+    }
+
+    if (method === 'PATCH' && contentType.includes('sparql-update')) {
+      await applySparqlUpdate(body, url.split('#', 1)[0]);
+      return new Response(null, { status: 205 });
+    }
+
+    if (method === 'PUT') {
+      const docUrl = url.split('#', 1)[0]!;
+      store.removeQuads(store.getQuads(null, null, null, DataFactory.namedNode(docUrl)));
+      if (body.trim() && contentType.includes('turtle')) {
+        const parsed = new Parser({ baseIRI: docUrl }).parse(body);
+        store.addQuads(parsed.map((q) => DataFactory.quad(q.subject, q.predicate, q.object, DataFactory.namedNode(docUrl))));
+      }
+      docs.add(docUrl);
+      return new Response(null, { status: 201 });
+    }
+
+    if (method === 'GET' || method === 'HEAD') {
+      const docUrl = url.split('#', 1)[0]!;
+      if (docUrl.endsWith('/')) {
+        return new Response(method === 'HEAD' ? '' : `@prefix ldp: <http://www.w3.org/ns/ldp#> .\n<${docUrl}> a ldp:BasicContainer .\n`, {
+          status: 200,
+          headers: { 'content-type': 'text/turtle', 'wac-allow': 'user="read write append control"' },
+        });
+      }
+      const quads = store.getQuads(null, null, null, DataFactory.namedNode(docUrl));
+      if (!docs.has(docUrl) && quads.length === 0) {
+        return new Response('Not found', { status: 404 });
+      }
+      const ttl = method === 'HEAD' ? '' : await serializeGraph(docUrl);
+      return new Response(ttl, {
+        status: 200,
+        headers: { 'content-type': 'text/turtle', etag: `"v${quads.length}"` },
+      });
+    }
+
+    return new Response(null, { status: 404 });
+  };
+
+  const syncService = new HostSessionSyncService({
+    podAccess: { getPodFetch: async () => podFetch },
+    podBaseUrlResolver: async (_webId, explicit) => explicit ?? POD_URL,
+  });
+  const continueService = new HostSessionContinueService({
+    syncService,
+    executor: options.executor,
+    now: options.now,
+  });
+
+  return { store, syncService, continueService };
+}
+
+function makeMockServer() {
+  const routes = new Map<string, RouteHandler>();
+  const server = {
+    get: (path: string, handler: RouteHandler) => { routes.set(`GET ${path}`, handler); },
+    post: (path: string, handler: RouteHandler) => { routes.set(`POST ${path}`, handler); },
+  } as unknown as ApiServer;
+  return { routes, server };
+}
+
+async function invokeRoute(
+  handler: RouteHandler,
+  options: {
+    method: string;
+    url: string;
+    params?: Record<string, string>;
+    body?: unknown;
+    auth?: unknown;
+    headers?: Record<string, string>;
+  },
+): Promise<{ status: number; json: any }> {
+  const req = new EventEmitter() as any;
+  req.method = options.method;
+  req.url = options.url;
+  req.headers = options.headers ?? {};
+  req.auth = options.auth;
+  req.resume = () => undefined;
+
+  let status = 200;
+  let output = '';
+  const res = {
+    get statusCode() { return status; },
+    set statusCode(code: number) { status = code; },
+    setHeader: () => undefined,
+    end: (chunk?: string) => { if (chunk) output += chunk; },
+  } as any;
+
+  const done = handler(req, res, options.params ?? {});
+  if (options.body !== undefined) {
+    queueMicrotask(() => {
+      req.emit('data', Buffer.from(JSON.stringify(options.body), 'utf8'));
+      req.emit('end');
+    });
+  } else {
+    queueMicrotask(() => req.emit('end'));
+  }
+  await done;
+  return { status, json: output ? JSON.parse(output) : undefined };
+}
+
+describe('POST /api/host-sessions/:threadId/continue', () => {
+  const auth = { type: 'solid' as const, webId: WEB_ID, requestedPodUrl: POD_URL };
+  const context = { auth, podUrl: POD_URL };
+
+  it('rejects unauthenticated requests with 401 and unknown threadId with 404', async () => {
+    const pod = createInMemorySolidPod();
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, { service: pod.syncService, continueService: pod.continueService });
+    const handler = routes.get('POST /api/host-sessions/:threadId/continue')!;
+
+    const unauth = await invokeRoute(handler, {
+      method: 'POST',
+      url: '/api/host-sessions/hs_missing/continue',
+      params: { threadId: 'hs_missing' },
+      body: { prompt: 'hello' },
+    });
+    expect(unauth.status).toBe(401);
+
+    const missing = await invokeRoute(handler, {
+      method: 'POST',
+      url: '/api/host-sessions/hs_missing/continue',
+      params: { threadId: 'hs_missing' },
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: { prompt: 'hello' },
+    });
+    expect(missing.status).toBe(404);
+    expect(missing.json.error).toBe('session_not_found');
+  });
+
+  it('blocks resume on active thread with 409 session_busy and allows fork with Pod-context handoff', async () => {
+    const fixedNow = new Date('2026-12-26T10:00:00.000Z');
+    const capturedExec: HostSessionContinuationRequest[] = [];
+    const pod = createInMemorySolidPod({
+      now: () => fixedNow,
+      executor: {
+        continueSession: async (req) => {
+          capturedExec.push(req);
+          return {
+            replyText: 'Forked answer with Bearer hidden_token_xyz',
+            model: 'claude-sonnet-4-5',
+            newNativeSessionId: 'cc-fork-2',
+          };
+        },
+      },
+    });
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, { service: pod.syncService, continueService: pod.continueService });
+    const handler = routes.get('POST /api/host-sessions/:threadId/continue')!;
+
+    await pod.syncService.syncBatch(context, {
+      hostId: 'host_dev',
+      hostName: 'Dev Box',
+      deviceId: 'dev_01',
+      syncedAt: '2026-12-26T09:59:55.000Z',
+      sessions: [
+        {
+          harnessId: 'claude-code',
+          harnessName: 'Claude Code',
+          nativeSessionId: 'cc-active-1',
+          title: 'Active task',
+          status: 'active',
+          resumable: true,
+          executorId: 'claude-acp',
+          createdAt: '2026-12-26T09:50:00.000Z',
+          updatedAt: '2026-12-26T09:59:55.000Z',
+          messageCount: 1,
+          messages: [
+            {
+              key: 'm1',
+              role: 'user',
+              content: 'Prior context with sk-proj-1234567890abcdef1234',
+              createdAt: '2026-12-26T09:50:00.000Z',
+            },
+          ],
+        },
+      ],
+    });
+    const threadLocalId = hostHarnessThreadLocalId('dev_01', 'claude-code', 'cc-active-1');
+
+    // resume blocked with 409 session_busy
+    const busy = await invokeRoute(handler, {
+      method: 'POST',
+      url: `/api/host-sessions/${threadLocalId}/continue`,
+      params: { threadId: threadLocalId },
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: { prompt: 'Keep going', mode: 'resume' },
+    });
+    expect(busy.status).toBe(409);
+    expect(busy.json.error).toBe('session_busy');
+    expect(busy.json.sessionStatus).toBe('active');
+    expect(busy.json.suggestion).toBe('fork_or_wait');
+    expect(capturedExec).toHaveLength(0);
+
+    // fork bypasses busy guard, passes redacted handoff context, persists both messages, updates Thread/Session/Chat
+    const forked = await invokeRoute(handler, {
+      method: 'POST',
+      url: `/api/host-sessions/${threadLocalId}/continue`,
+      params: { threadId: threadLocalId },
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: { prompt: 'Fork with ghp_1234567890abcdefghij123456', mode: 'fork', messageKeyPrefix: 'turn-1' },
+    });
+    expect(forked.status).toBe(200);
+    expect(forked.json.status).toBe('continued');
+    expect(forked.json.mode).toBe('fork');
+    expect(forked.json.bypassedSuperAgent).toBe(true);
+    expect(forked.json.replyText).toBe('Forked answer with Bearer [REDACTED]');
+    expect(forked.json.messagesWritten).toBe(2);
+    expect(forked.json.messageCount).toBe(3);
+
+    expect(capturedExec).toHaveLength(1);
+    expect(capturedExec[0]!.handoffContext).toContain('Prior context with [REDACTED]');
+    expect(capturedExec[0]!.handoffContext).not.toContain('sk-proj-1234567890abcdef1234');
+
+    // Verify real drizzle-solid persisted 3 total Messages (1 synced + 2 continued) linked to Thread
+    expect(pod.store.getQuads(null, DataFactory.namedNode(RDF_TYPE), DataFactory.namedNode(messageResource.config.type), null)).toHaveLength(3);
+    expect(
+      pod.store.getQuads(
+        DataFactory.namedNode(forked.json.threadIri),
+        DataFactory.namedNode(SIOC_HAS_MEMBER),
+        null,
+        null,
+      ),
+    ).toHaveLength(3);
+
+    // Verify server-side redaction on persisted user & assistant message content
+    const contentPred = DataFactory.namedNode(messageResource.columns.content.options.predicate!);
+    const persistedTexts = pod.store.getQuads(null, contentPred, null, null).map((q) => q.object.value);
+    expect(persistedTexts.some((t) => t === 'Fork with [REDACTED]')).toBe(true);
+    expect(persistedTexts.some((t) => t === 'Forked answer with Bearer [REDACTED]')).toBe(true);
+    expect(persistedTexts.some((t) => t.includes('ghp_1234567890abcdefghij123456'))).toBe(false);
+    expect(persistedTexts.some((t) => t.includes('hidden_token_xyz'))).toBe(false);
+
+    // Verify Chat.lastMessagePreview updated
+    const chatPreview = pod.store.getQuads(
+      DataFactory.namedNode(forked.json.chatIri),
+      DataFactory.namedNode(chatResource.columns.lastMessagePreview.options.predicate!),
+      null,
+      null,
+    )[0]?.object.value;
+    expect(chatPreview).toBe('Forked answer with Bearer [REDACTED]');
+
+    // Verify Thread & Session updatedAt advanced to replyTime
+    const expectedReplyIso = new Date(fixedNow.getTime() + 1).toISOString();
+    const threadUpdated = pod.store.getQuads(
+      DataFactory.namedNode(forked.json.threadIri),
+      DataFactory.namedNode(threadResource.columns.updatedAt.options.predicate!),
+      null,
+      null,
+    )[0]?.object.value;
+    expect(threadUpdated).toBe(expectedReplyIso);
+
+    const sessionUpdated = pod.store.getQuads(
+      DataFactory.namedNode(forked.json.sessionIri),
+      DataFactory.namedNode(sessionResource.columns.updatedAt.options.predicate!),
+      null,
+      null,
+    )[0]?.object.value;
+    expect(sessionUpdated).toBe(expectedReplyIso);
+
+    // Replaying same messageKeyPrefix writes zero duplicate messages
+    const replay = await invokeRoute(handler, {
+      method: 'POST',
+      url: `/api/host-sessions/${threadLocalId}/continue`,
+      params: { threadId: threadLocalId },
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: {
+        prompt: 'Fork with ghp_1234567890abcdefghij123456',
+        mode: 'fork',
+        replyText: 'Forked answer with Bearer hidden_token_xyz',
+        messageKeyPrefix: 'turn-1',
+      },
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.json.messagesWritten).toBe(0);
+    expect(pod.store.getQuads(null, DataFactory.namedNode(RDF_TYPE), DataFactory.namedNode(messageResource.config.type), null)).toHaveLength(3);
+  });
+
+  it('returns 202 pending_handoff when no local executor is wired for a remote/offline device', async () => {
+    const fixedNow = new Date('2026-12-26T12:00:00.000Z');
+    const pod = createInMemorySolidPod({ now: () => fixedNow });
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, { service: pod.syncService, continueService: pod.continueService });
+    const handler = routes.get('POST /api/host-sessions/:threadId/continue')!;
+
+    await pod.syncService.syncBatch(context, {
+      hostId: 'host_remote',
+      hostName: 'Remote Linux',
+      deviceId: 'dev_remote',
+      syncedAt: '2026-12-26T10:00:00.000Z',
+      sessions: [
+        {
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          nativeSessionId: 'cx-remote-1',
+          title: 'Idle session',
+          status: 'waiting_input',
+          resumable: true,
+          executorId: 'codex-acp',
+          updatedAt: '2026-12-26T10:00:00.000Z',
+          messageCount: 1,
+          messages: [
+            { key: 'u1', role: 'user', content: 'Context from remote box', createdAt: '2026-12-26T10:00:00.000Z' },
+          ],
+        },
+      ],
+    });
+    const threadLocalId = hostHarnessThreadLocalId('dev_remote', 'codex', 'cx-remote-1');
+
+    const pending = await invokeRoute(handler, {
+      method: 'POST',
+      url: `/api/host-sessions/${threadLocalId}/continue`,
+      params: { threadId: threadLocalId },
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: { prompt: 'Run next check', mode: 'resume' },
+    });
+    expect(pending.status).toBe(202);
+    expect(pending.json.status).toBe('pending_handoff');
+    expect(pending.json.mode).toBe('resume');
+    expect(pending.json.targetDeviceId).toBe('dev_remote');
+    expect(pending.json.executorId).toBe('codex-acp');
+    expect(pending.json.nativeSessionId).toBe('cx-remote-1');
+    expect(pending.json.handoffContext).toContain('Context from remote box');
+    expect(pending.json.bypassedSuperAgent).toBe(true);
+    // No fake reply persisted
+    expect(pod.store.getQuads(null, DataFactory.namedNode(RDF_TYPE), DataFactory.namedNode(messageResource.config.type), null)).toHaveLength(1);
+  });
+});
