@@ -280,9 +280,11 @@ export function sanitizeHostSessionText(text: string, maxChars = HOST_SESSION_MA
   return `${redacted.slice(0, maxChars - TRUNCATION_SUFFIX.length)}${TRUNCATION_SUFFIX}`;
 }
 
-function sanitizeSingleLine(text: string, maxChars: number): string {
+export function sanitizeHostSessionSingleLine(text: string, maxChars: number): string {
   return sanitizeHostSessionText(text.replace(/\s+/gu, ' ').trim(), maxChars);
 }
+
+const sanitizeSingleLine = sanitizeHostSessionSingleLine;
 
 function requireNonEmptyString(value: unknown, label: string, maxLen = 512): string {
   if (typeof value !== 'string') {
@@ -335,7 +337,7 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function parseMetadata(raw: unknown): Record<string, unknown> {
+export function parseHostSessionMetadata(raw: unknown): Record<string, unknown> {
   if (isObjectRecord(raw)) return raw;
   if (typeof raw === 'string' && raw.trim()) {
     try {
@@ -347,6 +349,8 @@ function parseMetadata(raw: unknown): Record<string, unknown> {
   }
   return {};
 }
+
+const parseMetadata = parseHostSessionMetadata;
 
 function assertSafeIri(value: string): string {
   if (!/^[a-z][a-z0-9+.-]*:/iu.test(value) || /[\s<>"{}|^`\\]/u.test(value)) {
@@ -538,7 +542,7 @@ export class HostSessionSyncService {
     this.podBaseUrlResolver = options.podBaseUrlResolver;
   }
 
-  private async openPodDb(context: HostSessionSyncContext): Promise<{
+  async openPodDb(context: HostSessionSyncContext): Promise<{
     db: any;
     podUrl: string;
     webId: string;
@@ -1014,7 +1018,7 @@ export class HostSessionSyncService {
     };
   }
 
-  private async findByIdSafe(db: any, resource: unknown, id: string): Promise<any | null> {
+  async findByIdSafe(db: any, resource: unknown, id: string): Promise<any | null> {
     try {
       const row = await db.findById(resource, id);
       return row ?? null;

@@ -32,7 +32,45 @@ xpod sessions sync [--harness <ids>] [--cwd <path>] [--limit <n>] [--with-messag
 
 # List synced sessions from your Pod via GET /api/host-sessions
 xpod sessions list [--harness <id>] [--host <hostId>] [--limit <n>] [--url <gateway>] [--pod-url <podUrl>] [--json]
+
+# Continue a local host harness session directly (bypassing SuperAgent)
+xpod sessions continue <sessionId> <prompt> [--mode resume|fork] [--harness <id>] [--cwd <path>] [--active-window <sec>] [--sync] [--url <gateway>] [--pod-url <podUrl>] [--device-id <id>] [--dry-run] [--json]
 ```
+
+## Phase 2: Direct Session Continuation (`continueSession`)
+
+Direct continuation sends a follow-up prompt to a host harness session **without routing through SuperAgent**, either locally via `xpod sessions continue` or remotely via `POST /api/host-sessions/:threadId/continue`.
+
+### Unified Continuation Adapter Registry
+Location: `packages/xpod-cli/src/lib/host-sessions/continue.ts`
+
+All harnesses implement `HostHarnessSessionContinuationAdapter` and are registered in `HostHarnessContinuationRegistry` (`createDefaultContinuationRegistry()`). Commands are always pure argv arrays executed with `shell: false`, strict `nativeSessionId` validation (no leading `-` flag injection, bounded length, safe charset), verified `cwd`, bounded timeout & stdout/stderr caps, and `redactSecrets()` on captured reply text.
+
+| Harness ID | `supportsResume` | `supportsFork` | Resume Strategy | Fork Strategy | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `claude-code` | `true` | `true` | `claude --resume <id> -p <prompt> --output-format stream-json` | `claude --resume <id> --fork-session -p <prompt> --output-format stream-json` | Parses `stream-json` for `result`, `session_id`, `model`. |
+| `codex` | `true` | `false` | `codex exec resume <id> <prompt> --json` | Pod-context handoff (`codex exec <seededPrompt> --json`) | Parses `--json` for `thread_id`, `model`, `item.completed` (`agent_message`). |
+| `pi` | `true` | `false` | `pi --session <sourcePath> -p <prompt>` | Pod-context handoff (`pi -p <seededPrompt>`) | Verifies `sourcePath` exists strictly inside allowed host session root (`~/.pi/agent/sessions`). |
+| `antigravity` | `false` | `false` | Pod-context handoff (`agy acp`) | Pod-context handoff (`agy acp`) | Per `AgyAcpCapability.ts` honesty contract: native resume requires a reviewed, hash-pinned `agy` executable advertising `acp.session_load` or `acp.session_resume`. |
+| `opencode` | `false` | `false` | Pod-context handoff (`opencode run <seededPrompt>`) | Pod-context handoff (`opencode run <seededPrompt>`) | Handoff-only fallback. |
+
+### Active-Write Conflict Guard & 4-Mode Orca Alignment
+- **Local CLI (`xpod sessions continue`)**: checks the session file `mtime` against `--active-window` (default `30s`).
+  - If `--mode resume` and the file was written within `activeWithinSeconds`, returns structured conflict `{ ok: false, code: 'session_busy', status: 409, sessionStatus: 'active', suggestion: 'fork_or_wait' }` and exits non-zero without spawning a second writer process.
+  - `--mode fork` safely bypasses the active-write conflict using native fork (`claude-code`) or bounded redacted Pod-context handoff.
+  - `--dry-run` prints the exact argv plan (with prompt redacted/summarized) and active-write check result without executing.
+  - `--sync` is opt-in so offline local continuation works cleanly; when passed, posts the redacted turn to `POST /api/host-sessions/:threadId/continue`.
+- **Server API (`POST /api/host-sessions/:threadId/continue`)**:
+  - Same Solid owner auth + `X-Xpod-Pod-Url` guard as `/api/host-sessions/sync`; completely bypasses SuperAgent.
+  - Request body: `{ prompt, mode?: 'resume' | 'fork', replyText?, activeWithinSeconds?, hostId?, deviceId? }`.
+  - Returns `404` if the `Thread` is missing; returns `409 { error: 'session_busy', sessionStatus: 'active', suggestion: 'fork_or_wait' }` when `mode === 'resume'` (no pre-computed `replyText`) and the thread is `active` or recently updated.
+  - Executes via injectable `HostSessionContinuationExecutor`; when no local executor is wired for a remote/offline device, returns `202` `pending_handoff` with `mode`, `targetDeviceId`, `executorId`, `nativeSessionId`, and redacted `handoffContext`.
+  - When a reply is available (from executor or CLI `replyText`), persists **both** the user prompt `Message` and assistant reply `Message` (server-side redacted, opaque hash IDs, `parent`/`chat`/`thread`, `metadata.protocols.hostHarness`) via `drizzle-solid` and updates `Thread.updatedAt`, `Session.updatedAt`, `Chat.lastActiveAt`, and `Chat.lastMessagePreview`.
+- **4-Mode Orca Alignment**:
+  1. `active` — live session guarded against concurrent `resume` (`409 session_busy`).
+  2. `waiting_input` — idle turn awaiting user input (status set after continuation completes).
+  3. `completed` — finished historical session ready for `resume` or `fork`.
+  4. `fork` / `pod-handoff` — safe non-destructive branching or cross-harness/remote handoff seeded with bounded redacted Pod context.
 
 - `--metadata-only` is an explicit alias for `--no-messages`: it persists the full durable searchable metadata index (`Thread` + `Session` + Harness `Chat.metadata.devices`) with zero `Message` rows.
 - `--device-id <id>` overrides the stable device identifier; when omitted, `xpod` auto-resolves from `$XPOD_DEVICE_ID`, `~/.xpod/device.json` (`deviceId`/`nodeId`), `~/.xpod/identity.json`, or the deterministic host fingerprint (`host_<sha256-16>`).

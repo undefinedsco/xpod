@@ -1,0 +1,904 @@
+import { spawn } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { parseJsonLines, isRecord, asNonEmptyString } from './fs-utils';
+import { redactSecrets, sanitizeSingleLine, truncateText } from './redaction';
+
+export type HostHarnessId =
+  | 'claude-code'
+  | 'codex'
+  | 'antigravity'
+  | 'opencode'
+  | 'pi'
+  | (string & {});
+
+export type ContinueMode = 'resume' | 'fork';
+
+export type ContinueStrategy = 'native-resume' | 'native-fork' | 'pod-handoff';
+
+export const DEFAULT_ACTIVE_WITHIN_SECONDS = 30;
+export const DEFAULT_CONTINUE_TIMEOUT_MS = 120_000;
+export const DEFAULT_MAX_STDOUT_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MAX_STDERR_BYTES = 256 * 1024;
+export const DEFAULT_HANDOFF_CONTEXT_CHARS = 4_000;
+export const MAX_NATIVE_SESSION_ID_LENGTH = 128;
+
+const SAFE_NATIVE_SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
+
+export interface ContinueCommandInput {
+  nativeSessionId: string;
+  prompt: string;
+  mode: ContinueMode;
+  sourcePath?: string;
+  cwd?: string;
+  allowedSessionRoots?: readonly string[];
+  handoffContext?: string;
+}
+
+export interface ContinueCommandSpec {
+  harnessId: string;
+  strategy: ContinueStrategy;
+  executable: string;
+  args: string[];
+  prompt: string;
+  usedHandoff: boolean;
+  note?: string;
+}
+
+export interface ParsedContinueOutput {
+  replyText: string;
+  newNativeSessionId?: string;
+  model?: string;
+}
+
+export interface HostHarnessSessionContinuationAdapter {
+  readonly harnessId: HostHarnessId;
+  readonly supportsResume: boolean;
+  readonly supportsFork: boolean;
+  readonly executorId?: string;
+  buildCommand(input: ContinueCommandInput): ContinueCommandSpec;
+  parseOutput(stdout: string): ParsedContinueOutput;
+}
+
+export interface ActiveWriteCheckResult {
+  busy: boolean;
+  sourcePath?: string;
+  mtimeMs?: number;
+  ageSeconds?: number;
+  activeWithinSeconds: number;
+}
+
+export interface ContinueRunnerInput {
+  executable: string;
+  args: string[];
+  cwd?: string;
+  timeoutMs: number;
+  maxStdoutBytes: number;
+  maxStderrBytes: number;
+}
+
+export interface ContinueRunnerOutput {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  truncated?: boolean;
+}
+
+export type ContinueCommandRunner = (input: ContinueRunnerInput) => Promise<ContinueRunnerOutput>;
+
+export interface ContinueExecutionSuccess {
+  ok: true;
+  harnessId: string;
+  mode: ContinueMode;
+  strategy: ContinueStrategy;
+  nativeSessionId: string;
+  newNativeSessionId?: string;
+  model?: string;
+  replyText: string;
+  usedHandoff: boolean;
+  dryRun: boolean;
+  exitCode: number | null;
+  activeCheck: ActiveWriteCheckResult;
+  command: {
+    executable: string;
+    args: string[];
+    note?: string;
+  };
+}
+
+export interface ContinueExecutionBusyConflict {
+  ok: false;
+  code: 'session_busy';
+  status: 409;
+  sessionStatus: 'active';
+  suggestion: 'fork_or_wait';
+  message: string;
+  harnessId: string;
+  mode: ContinueMode;
+  nativeSessionId: string;
+  activeCheck: ActiveWriteCheckResult;
+}
+
+export interface ContinueExecutionError {
+  ok: false;
+  code: string;
+  status: number;
+  message: string;
+  harnessId: string;
+  mode: ContinueMode;
+  nativeSessionId: string;
+  activeCheck?: ActiveWriteCheckResult;
+  command?: {
+    executable: string;
+    args: string[];
+    note?: string;
+  };
+}
+
+export type ContinueExecutionResult =
+  | ContinueExecutionSuccess
+  | ContinueExecutionBusyConflict
+  | ContinueExecutionError;
+
+export interface ExecuteContinuationOptions {
+  harnessId: string;
+  nativeSessionId: string;
+  prompt: string;
+  mode?: ContinueMode;
+  sourcePath?: string;
+  cwd?: string;
+  handoffContext?: string;
+  activeWithinSeconds?: number;
+  allowedSessionRoots?: readonly string[];
+  timeoutMs?: number;
+  maxStdoutBytes?: number;
+  maxStderrBytes?: number;
+  dryRun?: boolean;
+  nowMs?: number;
+  registry?: HostHarnessContinuationRegistry;
+  runner?: ContinueCommandRunner;
+}
+
+/**
+ * Strictly validate a native session ID before placing it into argv.
+ * Rejects leading '-' (flag injection), whitespace, control chars, and path traversal.
+ */
+export function validateNativeSessionId(raw: string): string {
+  if (typeof raw !== 'string') {
+    throw new Error('Invalid nativeSessionId: must be a string');
+  }
+  const value = raw.trim();
+  if (!value) {
+    throw new Error('Invalid nativeSessionId: must be non-empty');
+  }
+  if (value.startsWith('-')) {
+    throw new Error('Invalid nativeSessionId: must not start with "-"');
+  }
+  if (value.length > MAX_NATIVE_SESSION_ID_LENGTH) {
+    throw new Error(`Invalid nativeSessionId: exceeds maximum length of ${MAX_NATIVE_SESSION_ID_LENGTH}`);
+  }
+  if (!SAFE_NATIVE_SESSION_ID_RE.test(value)) {
+    throw new Error('Invalid nativeSessionId: contains disallowed characters');
+  }
+  return value;
+}
+
+export function buildHandoffPrompt(
+  prompt: string,
+  handoffContext?: string,
+  maxContextChars = DEFAULT_HANDOFF_CONTEXT_CHARS,
+): string {
+  const cleanPrompt = prompt.trim();
+  const rawContext = handoffContext?.trim();
+  if (!rawContext) return cleanPrompt;
+  const boundedContext = truncateText(redactSecrets(rawContext), maxContextChars);
+  return [
+    'Continuing from synced Pod session context (redacted):',
+    '```text',
+    boundedContext,
+    '```',
+    '',
+    'User request:',
+    cleanPrompt,
+  ].join('\n');
+}
+
+function canonicalizePath(target: string): string {
+  const resolved = path.resolve(target);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+export function isPathInsideRoots(candidatePath: string, roots: readonly string[]): boolean {
+  if (!candidatePath || !path.isAbsolute(candidatePath)) return false;
+  if (/[\u0000-\u001f\u007f]/u.test(candidatePath)) return false;
+  const canonicalCandidate = canonicalizePath(candidatePath);
+  for (const root of roots) {
+    if (!root || !path.isAbsolute(root)) continue;
+    const canonicalRoot = canonicalizePath(root);
+    const prefix = canonicalRoot.endsWith(path.sep) ? canonicalRoot : `${canonicalRoot}${path.sep}`;
+    if (canonicalCandidate === canonicalRoot || canonicalCandidate.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function defaultPiSessionRoots(homeDir = os.homedir()): string[] {
+  return [path.join(homeDir, '.pi', 'agent', 'sessions')];
+}
+
+export function redactCommandArgsForDisplay(args: readonly string[], rawPrompt: string): string[] {
+  const summary = summarizePromptForDisplay(rawPrompt);
+  return args.map((arg) => {
+    if (arg === rawPrompt || (rawPrompt && arg.includes(rawPrompt))) {
+      return summary;
+    }
+    return redactSecrets(arg);
+  });
+}
+
+export function summarizePromptForDisplay(prompt: string): string {
+  const clean = sanitizeSingleLine(prompt, 60);
+  if (!clean) return '<prompt:0 chars>';
+  return `<prompt:${prompt.length} chars "${clean}">`;
+}
+
+export async function checkSessionActiveWrite(
+  sourcePath: string | undefined,
+  activeWithinSeconds = DEFAULT_ACTIVE_WITHIN_SECONDS,
+  nowMs = Date.now(),
+): Promise<ActiveWriteCheckResult> {
+  const threshold = Number.isFinite(activeWithinSeconds) && activeWithinSeconds >= 0
+    ? activeWithinSeconds
+    : DEFAULT_ACTIVE_WITHIN_SECONDS;
+  if (!sourcePath?.trim()) {
+    return { busy: false, activeWithinSeconds: threshold };
+  }
+  try {
+    const info = await stat(sourcePath);
+    if (!info.isFile()) {
+      return { busy: false, sourcePath, activeWithinSeconds: threshold };
+    }
+    const ageMs = Math.max(0, nowMs - info.mtimeMs);
+    const ageSeconds = Math.round((ageMs / 1000) * 100) / 100;
+    return {
+      busy: threshold > 0 && ageMs <= threshold * 1000,
+      sourcePath,
+      mtimeMs: info.mtimeMs,
+      ageSeconds,
+      activeWithinSeconds: threshold,
+    };
+  } catch {
+    return { busy: false, sourcePath, activeWithinSeconds: threshold };
+  }
+}
+
+export async function validateWorkingDirectory(cwd?: string): Promise<string | undefined> {
+  if (!cwd?.trim()) return undefined;
+  const resolved = path.resolve(cwd.trim());
+  let info;
+  try {
+    info = await stat(resolved);
+  } catch {
+    throw new Error(`Working directory does not exist: ${resolved}`);
+  }
+  if (!info.isDirectory()) {
+    throw new Error(`Working directory is not a directory: ${resolved}`);
+  }
+  return resolved;
+}
+
+function assertPrompt(prompt: string): string {
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    throw new Error('Continuation prompt must be a non-empty string');
+  }
+  return prompt;
+}
+
+function extractClaudeTextContent(content: unknown): string {
+  if (typeof content === 'string') return content.trim();
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const block of content) {
+    if (!isRecord(block)) continue;
+    if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+      parts.push(block.text.trim());
+    }
+  }
+  return parts.join('\n\n').trim();
+}
+
+export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinuationAdapter {
+  readonly harnessId: HostHarnessId = 'claude-code';
+  readonly supportsResume = true;
+  readonly supportsFork = true;
+  readonly executorId = 'claude-acp';
+
+  buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
+    const sessionId = validateNativeSessionId(input.nativeSessionId);
+    const prompt = assertPrompt(input.prompt);
+    if (input.mode === 'fork') {
+      return {
+        harnessId: this.harnessId,
+        strategy: 'native-fork',
+        executable: 'claude',
+        args: ['--resume', sessionId, '--fork-session', '-p', prompt, '--output-format', 'stream-json'],
+        prompt,
+        usedHandoff: false,
+      };
+    }
+    return {
+      harnessId: this.harnessId,
+      strategy: 'native-resume',
+      executable: 'claude',
+      args: ['--resume', sessionId, '-p', prompt, '--output-format', 'stream-json'],
+      prompt,
+      usedHandoff: false,
+    };
+  }
+
+  parseOutput(stdout: string): ParsedContinueOutput {
+    const records = parseJsonLines(stdout);
+    if (records.length === 0) {
+      return { replyText: redactSecrets(stdout.trim()) };
+    }
+
+    let newNativeSessionId: string | undefined;
+    let model: string | undefined;
+    let resultText: string | undefined;
+    const assistantParts: string[] = [];
+    const deltaParts: string[] = [];
+
+    for (const record of records) {
+      const sid = asNonEmptyString(record.session_id) ?? asNonEmptyString(record.sessionId);
+      if (sid) newNativeSessionId = sid;
+
+      const directModel = asNonEmptyString(record.model);
+      if (directModel) model = directModel;
+
+      if (record.type === 'result' && typeof record.result === 'string' && record.result.trim()) {
+        resultText = record.result.trim();
+        continue;
+      }
+
+      if (record.type === 'assistant' && isRecord(record.message)) {
+        const msgModel = asNonEmptyString(record.message.model);
+        if (msgModel) model = msgModel;
+        const text = extractClaudeTextContent(record.message.content);
+        if (text) assistantParts.push(text);
+        continue;
+      }
+
+      if (record.type === 'content_block_delta' && isRecord(record.delta) && typeof record.delta.text === 'string') {
+        deltaParts.push(record.delta.text);
+      }
+    }
+
+    const rawReply = resultText ?? (assistantParts.length > 0 ? assistantParts.join('\n\n') : deltaParts.join(''));
+    return {
+      replyText: redactSecrets(rawReply.trim()),
+      ...(newNativeSessionId ? { newNativeSessionId } : {}),
+      ...(model ? { model } : {}),
+    };
+  }
+}
+
+export class CodexContinuationAdapter implements HostHarnessSessionContinuationAdapter {
+  readonly harnessId: HostHarnessId = 'codex';
+  readonly supportsResume = true;
+  readonly supportsFork = false;
+  readonly executorId = 'codex-acp';
+
+  buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
+    const sessionId = validateNativeSessionId(input.nativeSessionId);
+    const prompt = assertPrompt(input.prompt);
+    if (input.mode === 'fork') {
+      const seededPrompt = buildHandoffPrompt(prompt, input.handoffContext);
+      return {
+        harnessId: this.harnessId,
+        strategy: 'pod-handoff',
+        executable: 'codex',
+        args: ['exec', seededPrompt, '--json'],
+        prompt: seededPrompt,
+        usedHandoff: true,
+        note: 'Codex does not support native session fork; falling back to bounded Pod-context handoff.',
+      };
+    }
+    return {
+      harnessId: this.harnessId,
+      strategy: 'native-resume',
+      executable: 'codex',
+      args: ['exec', 'resume', sessionId, prompt, '--json'],
+      prompt,
+      usedHandoff: false,
+    };
+  }
+
+  parseOutput(stdout: string): ParsedContinueOutput {
+    const records = parseJsonLines(stdout);
+    if (records.length === 0) {
+      return { replyText: redactSecrets(stdout.trim()) };
+    }
+
+    let newNativeSessionId: string | undefined;
+    let model: string | undefined;
+    const replyParts: string[] = [];
+
+    for (const record of records) {
+      const sid = asNonEmptyString(record.thread_id)
+        ?? asNonEmptyString(record.session_id)
+        ?? asNonEmptyString(record.sessionId);
+      if (sid) newNativeSessionId = sid;
+
+      const directModel = asNonEmptyString(record.model);
+      if (directModel) model = directModel;
+
+      if (record.type === 'item.completed' && isRecord(record.item)) {
+        const itemType = asNonEmptyString(record.item.type);
+        if ((itemType === 'agent_message' || itemType === 'message') && typeof record.item.text === 'string' && record.item.text.trim()) {
+          replyParts.push(record.item.text.trim());
+          continue;
+        }
+      }
+
+      if (record.type === 'response_item' && isRecord(record.payload) && record.payload.role === 'assistant') {
+        const text = extractClaudeTextContent(record.payload.content);
+        if (text) {
+          replyParts.push(text);
+          continue;
+        }
+        if (Array.isArray(record.payload.content)) {
+          const outParts = record.payload.content
+            .filter((b): b is Record<string, unknown> => isRecord(b) && (b.type === 'output_text' || b.type === 'text') && typeof b.text === 'string')
+            .map((b) => (b.text as string).trim())
+            .filter(Boolean);
+          if (outParts.length > 0) {
+            replyParts.push(outParts.join('\n\n'));
+            continue;
+          }
+        }
+      }
+
+      if (typeof record.message === 'string' && record.message.trim() && record.type === 'agent_message') {
+        replyParts.push(record.message.trim());
+        continue;
+      }
+
+      if (isRecord(record.payload) && record.payload.type === 'agent_message' && typeof record.payload.message === 'string' && record.payload.message.trim()) {
+        replyParts.push(record.payload.message.trim());
+      }
+    }
+
+    const rawReply = replyParts.length > 0 ? replyParts[replyParts.length - 1]! : '';
+    return {
+      replyText: redactSecrets(rawReply.trim()),
+      ...(newNativeSessionId ? { newNativeSessionId } : {}),
+      ...(model ? { model } : {}),
+    };
+  }
+}
+
+export interface PiContinuationAdapterOptions {
+  allowedSessionRoots?: readonly string[];
+  fileExists?: (filePath: string) => boolean;
+}
+
+export class PiContinuationAdapter implements HostHarnessSessionContinuationAdapter {
+  readonly harnessId: HostHarnessId = 'pi';
+  readonly supportsResume = true;
+  readonly supportsFork = false;
+  readonly executorId = 'pi';
+
+  private readonly defaultRoots: readonly string[];
+  private readonly fileExists: (filePath: string) => boolean;
+
+  constructor(options: PiContinuationAdapterOptions = {}) {
+    this.defaultRoots = options.allowedSessionRoots ?? defaultPiSessionRoots();
+    this.fileExists = options.fileExists ?? existsSync;
+  }
+
+  buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
+    validateNativeSessionId(input.nativeSessionId);
+    const prompt = assertPrompt(input.prompt);
+    if (input.mode === 'fork') {
+      const seededPrompt = buildHandoffPrompt(prompt, input.handoffContext);
+      return {
+        harnessId: this.harnessId,
+        strategy: 'pod-handoff',
+        executable: 'pi',
+        args: ['-p', seededPrompt],
+        prompt: seededPrompt,
+        usedHandoff: true,
+        note: 'Pi does not support native session fork; falling back to bounded Pod-context handoff.',
+      };
+    }
+
+    const sourcePath = input.sourcePath?.trim();
+    if (!sourcePath) {
+      throw new Error('Pi session resume requires a verified sourcePath inside the allowed session root');
+    }
+    const roots = input.allowedSessionRoots ?? this.defaultRoots;
+    if (!isPathInsideRoots(sourcePath, roots)) {
+      throw new Error('Pi session sourcePath is outside the allowed host session root');
+    }
+    if (!this.fileExists(sourcePath)) {
+      throw new Error(`Pi session file does not exist: ${sourcePath}`);
+    }
+
+    return {
+      harnessId: this.harnessId,
+      strategy: 'native-resume',
+      executable: 'pi',
+      args: ['--session', sourcePath, '-p', prompt],
+      prompt,
+      usedHandoff: false,
+    };
+  }
+
+  parseOutput(stdout: string): ParsedContinueOutput {
+    return {
+      replyText: redactSecrets(stdout.trim()),
+    };
+  }
+}
+
+/**
+ * Per `src/api/runs/AgyAcpCapability.ts`, Antigravity only supports native
+ * session restore through a reviewed, hash-pinned `agy acp` executable that
+ * explicitly negotiates `acp.session_load` or `acp.session_resume`. Outside
+ * that verified ACP runtime, continuation honestly falls back to bounded
+ * Pod-context handoff rather than inventing unverified plain-CLI flags.
+ */
+export class AntigravityContinuationAdapter implements HostHarnessSessionContinuationAdapter {
+  readonly harnessId: HostHarnessId = 'antigravity';
+  readonly supportsResume = false;
+  readonly supportsFork = false;
+  readonly executorId = 'agy-acp';
+
+  buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
+    validateNativeSessionId(input.nativeSessionId);
+    const prompt = assertPrompt(input.prompt);
+    const seededPrompt = buildHandoffPrompt(prompt, input.handoffContext);
+    return {
+      harnessId: this.harnessId,
+      strategy: 'pod-handoff',
+      executable: 'agy',
+      args: ['acp'],
+      prompt: seededPrompt,
+      usedHandoff: true,
+      note: 'Antigravity native resume requires a pinned ACP executable advertising acp.session_load or acp.session_resume; using bounded Pod-context handoff.',
+    };
+  }
+
+  parseOutput(stdout: string): ParsedContinueOutput {
+    return {
+      replyText: redactSecrets(stdout.trim()),
+    };
+  }
+}
+
+export class OpenCodeContinuationAdapter implements HostHarnessSessionContinuationAdapter {
+  readonly harnessId: HostHarnessId = 'opencode';
+  readonly supportsResume = false;
+  readonly supportsFork = false;
+
+  buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
+    validateNativeSessionId(input.nativeSessionId);
+    const prompt = assertPrompt(input.prompt);
+    const seededPrompt = buildHandoffPrompt(prompt, input.handoffContext);
+    return {
+      harnessId: this.harnessId,
+      strategy: 'pod-handoff',
+      executable: 'opencode',
+      args: ['run', seededPrompt],
+      prompt: seededPrompt,
+      usedHandoff: true,
+      note: 'OpenCode does not support native session resume; using bounded Pod-context handoff.',
+    };
+  }
+
+  parseOutput(stdout: string): ParsedContinueOutput {
+    return {
+      replyText: redactSecrets(stdout.trim()),
+    };
+  }
+}
+
+export class HostHarnessContinuationRegistry {
+  private readonly adapters = new Map<string, HostHarnessSessionContinuationAdapter>();
+
+  register(adapter: HostHarnessSessionContinuationAdapter): this {
+    this.adapters.set(adapter.harnessId, adapter);
+    return this;
+  }
+
+  get(harnessId: string): HostHarnessSessionContinuationAdapter | undefined {
+    return this.adapters.get(harnessId);
+  }
+
+  list(): HostHarnessSessionContinuationAdapter[] {
+    return [...this.adapters.values()];
+  }
+}
+
+export function createDefaultContinuationRegistry(
+  options: PiContinuationAdapterOptions = {},
+): HostHarnessContinuationRegistry {
+  return new HostHarnessContinuationRegistry()
+    .register(new ClaudeCodeContinuationAdapter())
+    .register(new CodexContinuationAdapter())
+    .register(new AntigravityContinuationAdapter())
+    .register(new OpenCodeContinuationAdapter())
+    .register(new PiContinuationAdapter(options));
+}
+
+function appendBoundedBuffer(
+  chunks: Buffer[],
+  state: { bytes: number; truncated: boolean },
+  chunk: Buffer | string,
+  limit: number,
+): void {
+  const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+  if (state.bytes >= limit) {
+    state.truncated = true;
+    return;
+  }
+  const remaining = limit - state.bytes;
+  if (buf.length > remaining) {
+    chunks.push(Buffer.from(buf.subarray(0, remaining)));
+    state.bytes += remaining;
+    state.truncated = true;
+    return;
+  }
+  chunks.push(Buffer.from(buf));
+  state.bytes += buf.length;
+}
+
+export function createDefaultContinueRunner(): ContinueCommandRunner {
+  return (input: ContinueRunnerInput) => new Promise<ContinueRunnerOutput>((resolve, reject) => {
+    const child = spawn(input.executable, input.args, {
+      cwd: input.cwd,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    const stdoutState = { bytes: 0, truncated: false };
+    const stderrState = { bytes: 0, truncated: false };
+    let timedOut = false;
+    let settled = false;
+    let killTimer: NodeJS.Timeout | undefined;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+      killTimer = setTimeout(() => child.kill('SIGKILL'), 2_000);
+      killTimer.unref?.();
+    }, Math.max(1, input.timeoutMs));
+    timer.unref?.();
+
+    const finish = (err: Error | null, exitCode: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (err) {
+        reject(err);
+        return;
+      }
+      resolve({
+        exitCode,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        timedOut,
+        truncated: stdoutState.truncated || stderrState.truncated,
+      });
+    };
+
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      appendBoundedBuffer(stdoutChunks, stdoutState, chunk, input.maxStdoutBytes);
+    });
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      appendBoundedBuffer(stderrChunks, stderrState, chunk, input.maxStderrBytes);
+    });
+    child.once('error', (error) => finish(error, null));
+    child.once('close', (code) => finish(null, code));
+  });
+}
+
+export async function executeContinuation(
+  options: ExecuteContinuationOptions,
+): Promise<ContinueExecutionResult> {
+  const mode: ContinueMode = options.mode === 'fork' ? 'fork' : 'resume';
+  const harnessId = options.harnessId.trim().toLowerCase();
+  const registry = options.registry ?? createDefaultContinuationRegistry();
+  const adapter = registry.get(harnessId);
+
+  if (!adapter) {
+    return {
+      ok: false,
+      code: 'unsupported_harness',
+      status: 400,
+      message: `No continuation adapter registered for harness "${harnessId}"`,
+      harnessId,
+      mode,
+      nativeSessionId: options.nativeSessionId,
+    };
+  }
+
+  let nativeSessionId: string;
+  try {
+    nativeSessionId = validateNativeSessionId(options.nativeSessionId);
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'invalid_session_id',
+      status: 400,
+      message: error instanceof Error ? error.message : 'Invalid nativeSessionId',
+      harnessId,
+      mode,
+      nativeSessionId: options.nativeSessionId,
+    };
+  }
+
+  let validatedCwd: string | undefined;
+  try {
+    validatedCwd = await validateWorkingDirectory(options.cwd);
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'invalid_cwd',
+      status: 400,
+      message: error instanceof Error ? error.message : 'Invalid working directory',
+      harnessId,
+      mode,
+      nativeSessionId,
+    };
+  }
+
+  const activeCheck = await checkSessionActiveWrite(
+    options.sourcePath,
+    options.activeWithinSeconds ?? DEFAULT_ACTIVE_WITHIN_SECONDS,
+    options.nowMs ?? Date.now(),
+  );
+
+  if (mode === 'resume' && activeCheck.busy) {
+    return {
+      ok: false,
+      code: 'session_busy',
+      status: 409,
+      sessionStatus: 'active',
+      suggestion: 'fork_or_wait',
+      message: `Session "${nativeSessionId}" was written ${activeCheck.ageSeconds ?? 0}s ago (within ${activeCheck.activeWithinSeconds}s active window). Wait for it to finish or retry with --mode fork.`,
+      harnessId,
+      mode,
+      nativeSessionId,
+      activeCheck,
+    };
+  }
+
+  let spec: ContinueCommandSpec;
+  try {
+    spec = adapter.buildCommand({
+      nativeSessionId,
+      prompt: options.prompt,
+      mode,
+      sourcePath: options.sourcePath,
+      cwd: validatedCwd,
+      allowedSessionRoots: options.allowedSessionRoots,
+      handoffContext: options.handoffContext,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'invalid_continuation_request',
+      status: 400,
+      message: redactSecrets(error instanceof Error ? error.message : String(error)),
+      harnessId,
+      mode,
+      nativeSessionId,
+      activeCheck,
+    };
+  }
+
+  const displayCommand = {
+    executable: spec.executable,
+    args: redactCommandArgsForDisplay(spec.args, spec.prompt),
+    ...(spec.note ? { note: spec.note } : {}),
+  };
+
+  if (options.dryRun) {
+    return {
+      ok: true,
+      harnessId,
+      mode,
+      strategy: spec.strategy,
+      nativeSessionId,
+      replyText: '',
+      usedHandoff: spec.usedHandoff,
+      dryRun: true,
+      exitCode: null,
+      activeCheck,
+      command: displayCommand,
+    };
+  }
+
+  const runner = options.runner ?? createDefaultContinueRunner();
+  let runResult: ContinueRunnerOutput;
+  try {
+    runResult = await runner({
+      executable: spec.executable,
+      args: spec.args,
+      cwd: validatedCwd,
+      timeoutMs: options.timeoutMs ?? DEFAULT_CONTINUE_TIMEOUT_MS,
+      maxStdoutBytes: options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES,
+      maxStderrBytes: options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'execution_failed',
+      status: 500,
+      message: redactSecrets(error instanceof Error ? error.message : String(error)),
+      harnessId,
+      mode,
+      nativeSessionId,
+      activeCheck,
+      command: displayCommand,
+    };
+  }
+
+  if (runResult.timedOut) {
+    return {
+      ok: false,
+      code: 'execution_timeout',
+      status: 504,
+      message: `Continuation command "${spec.executable}" timed out`,
+      harnessId,
+      mode,
+      nativeSessionId,
+      activeCheck,
+      command: displayCommand,
+    };
+  }
+
+  if (runResult.exitCode !== 0) {
+    const stderrSummary = sanitizeSingleLine(runResult.stderr, 240);
+    return {
+      ok: false,
+      code: 'execution_failed',
+      status: 502,
+      message: `Continuation command "${spec.executable}" exited with code ${runResult.exitCode}${stderrSummary ? `: ${stderrSummary}` : ''}`,
+      harnessId,
+      mode,
+      nativeSessionId,
+      activeCheck,
+      command: displayCommand,
+    };
+  }
+
+  const parsed = adapter.parseOutput(runResult.stdout);
+  return {
+    ok: true,
+    harnessId,
+    mode,
+    strategy: spec.strategy,
+    nativeSessionId,
+    ...(parsed.newNativeSessionId ? { newNativeSessionId: parsed.newNativeSessionId } : {}),
+    ...(parsed.model ? { model: parsed.model } : {}),
+    replyText: redactSecrets(parsed.replyText),
+    usedHandoff: spec.usedHandoff,
+    dryRun: false,
+    exitCode: runResult.exitCode,
+    activeCheck,
+    command: displayCommand,
+  };
+}

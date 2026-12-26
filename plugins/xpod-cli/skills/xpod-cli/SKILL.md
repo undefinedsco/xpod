@@ -126,6 +126,8 @@ LinX renders them natively:
   `xpod sessions sync [--harness <ids>] [--cwd <path>] [--limit <n>] [--with-messages|--no-messages|--metadata-only] [--max-messages <n>] [--watch] [--interval <sec>] [--url <gateway>] [--pod-url <podUrl>] [--host-name <name>] [--device-id <id>] [--dry-run] [--json]`
 - List synced sessions from your Pod:
   `xpod sessions list [--harness <id>] [--host <hostId>] [--limit <n>] [--url <gateway>] [--pod-url <podUrl>] [--json]`
+- Continue a local host harness session directly (bypassing SuperAgent; guarded against active writes):
+  `xpod sessions continue <sessionId> <prompt> [--mode resume|fork] [--harness <id>] [--cwd <path>] [--active-window <sec>] [--sync] [--url <gateway>] [--pod-url <podUrl>] [--device-id <id>] [--dry-run] [--json]`
 
 See `docs/host-harness-sessions.md` for the Harness→Device/Session hierarchy,
 worker toggle metadata (`surfaceRole: "worker"`, `hideableAsWorker: true`),

@@ -1,0 +1,444 @@
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { mkdtemp, mkdir, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import type { CliAuthContext, StoredCredentials } from '@undefineds.co/xpod-client';
+import {
+  ClaudeCodeContinuationAdapter,
+  CodexContinuationAdapter,
+  buildHandoffPrompt,
+  checkSessionActiveWrite,
+  createDefaultContinuationRegistry,
+  defaultPiSessionRoots,
+  executeContinuation,
+  isPathInsideRoots,
+  validateNativeSessionId,
+  type ContinueRunnerInput,
+} from '../src/lib/host-sessions';
+import {
+  deriveHostId,
+  deriveHostSessionThreadLocalId,
+  executeSessionsContinue,
+} from '../src/commands/sessions';
+
+let tempHome = '';
+let tempWork = '';
+
+async function writeJsonl(
+  filePath: string,
+  records: Array<Record<string, unknown>>,
+  mtimeMs?: number,
+): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  const content = records.map((entry) => JSON.stringify(entry)).join('\n') + '\n';
+  await writeFile(filePath, content, 'utf8');
+  if (mtimeMs !== undefined) {
+    const dt = new Date(mtimeMs);
+    await utimes(filePath, dt, dt);
+  }
+}
+
+function fakeAuth(overrides: Partial<CliAuthContext> = {}): CliAuthContext {
+  return {
+    webId: 'https://pod.example/alice/profile/card#me',
+    podRoot: 'https://pod.example/alice/',
+    baseUrl: 'https://pod.example',
+    accessToken: 'tok_test_continue',
+    ...overrides,
+  } as CliAuthContext;
+}
+
+function fakeCreds(url = 'https://issuer.example'): StoredCredentials {
+  return { url } as StoredCredentials;
+}
+
+beforeEach(async () => {
+  tempHome = await mkdtemp(path.join(os.tmpdir(), 'xpod-continue-home-'));
+  tempWork = await mkdtemp(path.join(os.tmpdir(), 'xpod-continue-work-'));
+});
+
+afterEach(async () => {
+  if (tempHome) await rm(tempHome, { recursive: true, force: true });
+  if (tempWork) await rm(tempWork, { recursive: true, force: true });
+});
+
+describe('continuation safety & validation', () => {
+  it('strictly validates nativeSessionId and blocks flag injection and traversal', () => {
+    expect(validateNativeSessionId('cc_session-123.abc:1')).toBe('cc_session-123.abc:1');
+    expect(() => validateNativeSessionId('')).toThrow();
+    expect(() => validateNativeSessionId('--dangerously-skip-permissions')).toThrow();
+    expect(() => validateNativeSessionId('-p')).toThrow();
+    expect(() => validateNativeSessionId('../escape')).toThrow();
+    expect(() => validateNativeSessionId('id; rm -rf /')).toThrow();
+    expect(() => validateNativeSessionId('a'.repeat(129))).toThrow();
+  });
+
+  it('builds bounded redacted handoff prompts', () => {
+    const prompt = buildHandoffPrompt('Next step', `Bearer super_secret_token_999 ${'z'.repeat(5000)}`, 200);
+    expect(prompt).not.toContain('super_secret_token_999');
+    expect(prompt).toContain('Bearer [REDACTED]');
+    expect(prompt).toContain('… [truncated]');
+    expect(prompt).toContain('Next step');
+  });
+
+  it('enforces allowed session root containment including symlinks', async () => {
+    const piRoot = path.join(tempHome, '.pi', 'agent', 'sessions');
+    const validFile = path.join(piRoot, 's1.jsonl');
+    const outsideFile = path.join(tempWork, 'evil.jsonl');
+    const linkFile = path.join(piRoot, 'link-evil.jsonl');
+
+    await writeJsonl(validFile, [{ type: 'session', id: 'pi-1' }]);
+    await writeJsonl(outsideFile, [{ type: 'session', id: 'evil' }]);
+    await symlink(outsideFile, linkFile);
+
+    expect(isPathInsideRoots(validFile, [piRoot])).toBe(true);
+    expect(isPathInsideRoots(outsideFile, [piRoot])).toBe(false);
+    expect(isPathInsideRoots(linkFile, [piRoot])).toBe(false);
+  });
+});
+
+describe('all 5 built-in continuation adapters', () => {
+  it('registers all 5 adapters and builds safe argv arrays (no shell strings)', async () => {
+    const piRoot = path.join(tempHome, '.pi', 'agent', 'sessions');
+    const piSession = path.join(piRoot, 'proj', 'pi-sess-1.jsonl');
+    await writeJsonl(piSession, [{ type: 'session', id: 'pi-sess-1' }]);
+
+    const registry = createDefaultContinuationRegistry({
+      allowedSessionRoots: [piRoot],
+    });
+    expect(registry.list().map((a) => a.harnessId)).toEqual([
+      'claude-code',
+      'codex',
+      'antigravity',
+      'opencode',
+      'pi',
+    ]);
+
+    const injectedPrompt = 'Hello $(whoami); rm -rf /';
+
+    // Claude Code: native resume + native fork
+    const claude = registry.get('claude-code')!;
+    expect(claude.supportsResume).toBe(true);
+    expect(claude.supportsFork).toBe(true);
+    const claudeResume = claude.buildCommand({
+      nativeSessionId: 'cc-1',
+      prompt: injectedPrompt,
+      mode: 'resume',
+    });
+    expect(claudeResume.strategy).toBe('native-resume');
+    expect(claudeResume.executable).toBe('claude');
+    expect(claudeResume.args).toEqual(['--resume', 'cc-1', '-p', injectedPrompt, '--output-format', 'stream-json']);
+
+    const claudeFork = claude.buildCommand({
+      nativeSessionId: 'cc-1',
+      prompt: injectedPrompt,
+      mode: 'fork',
+    });
+    expect(claudeFork.strategy).toBe('native-fork');
+    expect(claudeFork.args).toEqual(['--resume', 'cc-1', '--fork-session', '-p', injectedPrompt, '--output-format', 'stream-json']);
+
+    // Codex: native resume, fork falls back to pod-handoff
+    const codex = registry.get('codex')!;
+    expect(codex.supportsResume).toBe(true);
+    expect(codex.supportsFork).toBe(false);
+    const codexResume = codex.buildCommand({
+      nativeSessionId: 'cx-1',
+      prompt: injectedPrompt,
+      mode: 'resume',
+    });
+    expect(codexResume.strategy).toBe('native-resume');
+    expect(codexResume.executable).toBe('codex');
+    expect(codexResume.args).toEqual(['exec', 'resume', 'cx-1', injectedPrompt, '--json']);
+
+    const codexFork = codex.buildCommand({
+      nativeSessionId: 'cx-1',
+      prompt: 'Continue here',
+      mode: 'fork',
+      handoffContext: 'user: Previous turn with sk-ant-api03-1234567890abcdef',
+    });
+    expect(codexFork.strategy).toBe('pod-handoff');
+    expect(codexFork.usedHandoff).toBe(true);
+    expect(codexFork.args[0]).toBe('exec');
+    expect(codexFork.args[1]).not.toContain('sk-ant-api03-1234567890abcdef');
+    expect(codexFork.args[1]).toContain('[REDACTED]');
+    expect(codexFork.args[2]).toBe('--json');
+
+    // Pi: native resume requires verified sourcePath inside allowed root
+    const pi = registry.get('pi')!;
+    expect(pi.supportsResume).toBe(true);
+    expect(pi.supportsFork).toBe(false);
+    const piResume = pi.buildCommand({
+      nativeSessionId: 'pi-sess-1',
+      prompt: 'Follow up',
+      mode: 'resume',
+      sourcePath: piSession,
+    });
+    expect(piResume.strategy).toBe('native-resume');
+    expect(piResume.args).toEqual(['--session', piSession, '-p', 'Follow up']);
+
+    const outside = path.join(tempWork, 'outside.jsonl');
+    await writeJsonl(outside, [{ type: 'session', id: 'outside' }]);
+    expect(() => pi.buildCommand({
+      nativeSessionId: 'outside',
+      prompt: 'Follow up',
+      mode: 'resume',
+      sourcePath: outside,
+    })).toThrow(/allowed/iu);
+
+    const piFork = pi.buildCommand({
+      nativeSessionId: 'pi-sess-1',
+      prompt: 'Branch off',
+      mode: 'fork',
+      handoffContext: 'assistant: Prior answer',
+    });
+    expect(piFork.strategy).toBe('pod-handoff');
+    expect(piFork.usedHandoff).toBe(true);
+
+    // Antigravity: honest about ACP pinned requirement -> handoff fallback
+    const agy = registry.get('antigravity')!;
+    expect(agy.supportsResume).toBe(false);
+    expect(agy.supportsFork).toBe(false);
+    const agySpec = agy.buildCommand({
+      nativeSessionId: 'brain-1',
+      prompt: 'Summarize',
+      mode: 'resume',
+      handoffContext: 'user: Earlier context',
+    });
+    expect(agySpec.strategy).toBe('pod-handoff');
+    expect(agySpec.executable).toBe('agy');
+    expect(agySpec.args).toEqual(['acp']);
+    expect(agySpec.usedHandoff).toBe(true);
+    expect(agySpec.note).toContain('acp.session_load');
+
+    // OpenCode: handoff-only
+    const opencode = registry.get('opencode')!;
+    expect(opencode.supportsResume).toBe(false);
+    expect(opencode.supportsFork).toBe(false);
+    const ocSpec = opencode.buildCommand({
+      nativeSessionId: 'oc-1',
+      prompt: 'Continue',
+      mode: 'resume',
+      handoffContext: 'assistant: Earlier context',
+    });
+    expect(ocSpec.strategy).toBe('pod-handoff');
+    expect(ocSpec.usedHandoff).toBe(true);
+  });
+
+  it('parses Claude stream-json and Codex --json outputs and redacts secrets', () => {
+    const claude = new ClaudeCodeContinuationAdapter();
+    const claudeStdout = [
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cc-new-9', model: 'claude-sonnet-4-5' }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          model: 'claude-sonnet-4-5',
+          content: [{ type: 'text', text: 'Draft reply with Bearer tok_secret_12345' }],
+        },
+      }),
+      JSON.stringify({ type: 'result', session_id: 'cc-new-9', result: 'Final reply with ghp_1234567890abcdefghij123456' }),
+    ].join('\n');
+    const claudeParsed = claude.parseOutput(claudeStdout);
+    expect(claudeParsed.newNativeSessionId).toBe('cc-new-9');
+    expect(claudeParsed.model).toBe('claude-sonnet-4-5');
+    expect(claudeParsed.replyText).toBe('Final reply with [REDACTED]');
+
+    const codex = new CodexContinuationAdapter();
+    const codexStdout = [
+      JSON.stringify({ type: 'thread.started', thread_id: 'cx-thread-77', model: 'gpt-5' }),
+      JSON.stringify({
+        type: 'item.completed',
+        item: { type: 'agent_message', text: 'Codex done. Key sk-proj-1234567890abcdef1234' },
+      }),
+    ].join('\n');
+    const codexParsed = codex.parseOutput(codexStdout);
+    expect(codexParsed.newNativeSessionId).toBe('cx-thread-77');
+    expect(codexParsed.model).toBe('gpt-5');
+    expect(codexParsed.replyText).toBe('Codex done. Key [REDACTED]');
+  });
+});
+
+describe('active-write conflict guard & executeContinuation', () => {
+  it('blocks resume when session file was recently modified and allows fork', async () => {
+    const nowMs = Date.parse('2026-12-26T10:00:00.000Z');
+    const sessionFile = path.join(tempHome, '.claude', 'projects', 'p', 'busy.jsonl');
+    await writeJsonl(sessionFile, [{ type: 'user', sessionId: 'cc-busy' }], nowMs - 5_000);
+
+    const check = await checkSessionActiveWrite(sessionFile, 30, nowMs);
+    expect(check.busy).toBe(true);
+    expect(check.ageSeconds).toBe(5);
+
+    let spawned = false;
+    const runner = async (_input: ContinueRunnerInput) => {
+      spawned = true;
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ type: 'result', session_id: 'cc-fork-1', result: 'Forked reply' }),
+        stderr: '',
+        timedOut: false,
+      };
+    };
+
+    const blocked = await executeContinuation({
+      harnessId: 'claude-code',
+      nativeSessionId: 'cc-busy',
+      prompt: 'Resume please',
+      mode: 'resume',
+      sourcePath: sessionFile,
+      activeWithinSeconds: 30,
+      nowMs,
+      runner,
+    });
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok && 'sessionStatus' in blocked) {
+      expect(blocked.code).toBe('session_busy');
+      expect(blocked.status).toBe(409);
+      expect(blocked.sessionStatus).toBe('active');
+      expect(blocked.suggestion).toBe('fork_or_wait');
+    } else {
+      throw new Error('Expected session_busy conflict');
+    }
+    expect(spawned).toBe(false);
+
+    const forked = await executeContinuation({
+      harnessId: 'claude-code',
+      nativeSessionId: 'cc-busy',
+      prompt: 'Fork safely',
+      mode: 'fork',
+      sourcePath: sessionFile,
+      activeWithinSeconds: 30,
+      nowMs,
+      runner,
+    });
+    expect(forked.ok).toBe(true);
+    expect(spawned).toBe(true);
+    if (forked.ok) {
+      expect(forked.strategy).toBe('native-fork');
+      expect(forked.newNativeSessionId).toBe('cc-fork-1');
+      expect(forked.replyText).toBe('Forked reply');
+    }
+  });
+
+  it('rejects non-existent cwd and flag-like session IDs', async () => {
+    const missingCwd = await executeContinuation({
+      harnessId: 'claude-code',
+      nativeSessionId: 'cc-1',
+      prompt: 'Hi',
+      cwd: path.join(tempWork, 'does-not-exist'),
+    });
+    expect(missingCwd.ok).toBe(false);
+    if (!missingCwd.ok) {
+      expect(missingCwd.code).toBe('invalid_cwd');
+    }
+
+    const badId = await executeContinuation({
+      harnessId: 'claude-code',
+      nativeSessionId: '--exec',
+      prompt: 'Hi',
+    });
+    expect(badId.ok).toBe(false);
+    if (!badId.ok) {
+      expect(badId.code).toBe('invalid_session_id');
+    }
+  });
+});
+
+describe('executeSessionsContinue CLI command', () => {
+  it('supports prefix lookup, --dry-run redaction, and opt-in --sync to /api/host-sessions/:threadId/continue', async () => {
+    const nowMs = Date.parse('2026-12-26T10:00:00.000Z');
+    const sessionFile = path.join(tempHome, '.claude', 'projects', 'proj-1', 'cc-alpha-9876.jsonl');
+    await writeJsonl(
+      sessionFile,
+      [
+        {
+          type: 'user',
+          uuid: 'u1',
+          timestamp: '2026-12-26T09:00:00Z',
+          sessionId: 'cc-alpha-9876',
+          cwd: tempWork,
+          message: { role: 'user', content: 'Initial task' },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a1',
+          timestamp: '2026-12-26T09:01:00Z',
+          sessionId: 'cc-alpha-9876',
+          cwd: tempWork,
+          message: { role: 'assistant', model: 'claude-sonnet-4-5', content: [{ type: 'text', text: 'Done!' }] },
+        },
+      ],
+      nowMs - 120_000,
+    );
+
+    // Dry-run does not invoke runner and redacts prompt
+    let runnerCalled = false;
+    const dry = await executeSessionsContinue({
+      homeDir: tempHome,
+      sessionId: 'cc-alpha',
+      prompt: 'Use Bearer my_secret_token_abc123',
+      dryRun: true,
+      nowMs,
+      hostnameImpl: () => 'dev-mac',
+      runner: async () => {
+        runnerCalled = true;
+        return { exitCode: 0, stdout: '', stderr: '', timedOut: false };
+      },
+    });
+    expect(runnerCalled).toBe(false);
+    expect(dry.synced).toBe(false);
+    expect(dry.continuation.dryRun).toBe(true);
+    expect(dry.continuation.command.executable).toBe('claude');
+    expect(dry.continuation.command.args.join(' ')).not.toContain('my_secret_token_abc123');
+    expect(dry.continuation.activeCheck.busy).toBe(false);
+
+    // Execute with --sync posts redacted turn to /api/host-sessions/:threadId/continue
+    const capturedRequests: Array<{ url: string; method: string; body: any }> = [];
+    const hostId = deriveHostId('dev-mac');
+    const expectedThreadId = deriveHostSessionThreadLocalId(hostId, 'claude-code', 'cc-alpha-9876');
+
+    const executed = await executeSessionsContinue({
+      homeDir: tempHome,
+      sessionId: 'cc-alpha',
+      prompt: 'Follow-up prompt',
+      sync: true,
+      nowMs,
+      hostnameImpl: () => 'dev-mac',
+      loadCredentialsImpl: () => fakeCreds('https://issuer.example'),
+      requireAuthContextImpl: async () => fakeAuth(),
+      resolveGatewayClientImpl: async (opts) => ({
+        podUrl: opts?.podUrl ?? 'https://pod.example/alice/',
+        transportOrigin: opts?.url ?? 'https://pod.example',
+        token: opts?.token ?? 'tok_test_continue',
+      }) as any,
+      fetchImpl: (async (url: RequestInfo | URL, init?: RequestInit) => {
+        capturedRequests.push({
+          url: String(url),
+          method: init?.method ?? 'GET',
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        return new Response(JSON.stringify({ status: 'continued' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as typeof fetch,
+      runner: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ type: 'result', session_id: 'cc-alpha-9876', result: 'All set with Bearer leak_token_999' }),
+        stderr: '',
+        timedOut: false,
+      }),
+    });
+
+    expect(executed.synced).toBe(true);
+    expect(executed.continuation.replyText).toBe('All set with Bearer [REDACTED]');
+    expect(capturedRequests).toHaveLength(1);
+    expect(capturedRequests[0]!.method).toBe('POST');
+    expect(capturedRequests[0]!.url).toBe(`https://pod.example/api/host-sessions/${expectedThreadId}/continue`);
+    expect(capturedRequests[0]!.body.replyText).toBe('All set with Bearer [REDACTED]');
+    expect(capturedRequests[0]!.body.mode).toBe('resume');
+    expect(capturedRequests[0]!.body.hostId).toBe(hostId);
+  });
+
+  it('uses defaultPiSessionRoots when resolving Pi sessions under homeDir', () => {
+    expect(defaultPiSessionRoots('/tmp/fake-home')).toEqual([path.join('/tmp/fake-home', '.pi', 'agent', 'sessions')]);
+  });
+});
