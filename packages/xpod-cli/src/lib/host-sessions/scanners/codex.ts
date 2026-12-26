@@ -13,13 +13,11 @@ import {
   resolveHomeDir,
   resolveMaxFileBytes,
   resolveScanLimit,
-} from '../fs-utils';
-import type {
-  HostHarnessScanOptions,
-  HostHarnessSessionMessage,
-  HostHarnessSessionScanner,
-  HostHarnessSessionSummary,
-} from '../types';
+  type HostHarnessScanOptions,
+  type HostHarnessSessionMessage,
+  type HostHarnessSessionScanner,
+  type HostHarnessSessionSummary,
+} from '@undefineds.co/xpod-client';
 
 const INJECTED_USER_BLOCK_RE = /^<(?:environment_context|permissions instructions|INSTRUCTIONS|system-reminder|AGENTS\.md|collaboration_mode|user_instructions)\b/iu;
 

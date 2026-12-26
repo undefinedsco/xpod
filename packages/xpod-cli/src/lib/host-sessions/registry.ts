@@ -1,15 +1,15 @@
-import { resolveScanLimit } from './fs-utils';
-import { sanitizeSessionSummary } from './redaction';
+import {
+  resolveScanLimit,
+  sanitizeSessionSummary,
+  type HostHarnessScanOptions,
+  type HostHarnessSessionScanner,
+  type HostHarnessSessionSummary,
+} from '@undefineds.co/xpod-client';
 import { AntigravitySessionScanner } from './scanners/antigravity';
 import { ClaudeCodeSessionScanner } from './scanners/claude-code';
 import { CodexSessionScanner } from './scanners/codex';
 import { OpenCodeSessionScanner } from './scanners/opencode';
 import { PiSessionScanner } from './scanners/pi';
-import type {
-  HostHarnessScanOptions,
-  HostHarnessSessionScanner,
-  HostHarnessSessionSummary,
-} from './types';
 
 export class HostHarnessScannerRegistry {
   private readonly scanners = new Map<string, HostHarnessSessionScanner>();

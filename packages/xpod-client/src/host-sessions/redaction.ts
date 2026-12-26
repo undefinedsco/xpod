@@ -1,4 +1,4 @@
-import { DEFAULT_MAX_MESSAGE_CHARS, type HostHarnessSessionSummary } from './types';
+import { DEFAULT_MAX_MESSAGE_CHARS, type HostHarnessSessionSummary } from './types.js';
 
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu;
 const BEARER_TOKEN_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/giu;

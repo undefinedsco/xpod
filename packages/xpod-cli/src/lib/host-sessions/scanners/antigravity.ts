@@ -12,13 +12,11 @@ import {
   resolveMaxFileBytes,
   resolveScanLimit,
   type DiscoveredFile,
-} from '../fs-utils';
-import type {
-  HostHarnessScanOptions,
-  HostHarnessSessionMessage,
-  HostHarnessSessionScanner,
-  HostHarnessSessionSummary,
-} from '../types';
+  type HostHarnessScanOptions,
+  type HostHarnessSessionMessage,
+  type HostHarnessSessionScanner,
+  type HostHarnessSessionSummary,
+} from '@undefineds.co/xpod-client';
 
 const USER_REQUEST_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/u;
 const SKIPPED_TYPES = new Set(['SYSTEM_MESSAGE', 'CHECKPOINT', 'ERROR_MESSAGE', 'GENERIC']);
