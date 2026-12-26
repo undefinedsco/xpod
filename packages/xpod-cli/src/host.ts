@@ -13,6 +13,7 @@ export * from './commands/superagent-control';
 export * from './commands/rdf';
 export * from './commands/task';
 export * from './commands/report';
+export * from './commands/runner';
 export {
   MODULE_VERSION_PATTERN,
   acquireModuleLibrary,

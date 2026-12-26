@@ -8,6 +8,12 @@ import {
   type ResolveGatewayClientOptions,
 } from '@undefineds.co/xpod-client';
 import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output';
+import {
+  executeTaskExecutorsCommand,
+  executeTaskRunCommand,
+  type TaskAgentRole,
+  type TaskTriggerKind,
+} from '../lib/task-run';
 
 const TASK_INDEX_RELATIVE_PATH = '.data/task/index.ttl';
 
@@ -39,6 +45,24 @@ interface TaskCancelArgs extends TaskBaseArgs {
   taskId: string;
   reason: string;
   'superseded-by'?: string;
+}
+
+interface TaskRunArgs extends TaskBaseArgs {
+  instruction: string;
+  device: string;
+  runner: string;
+  workspace: string;
+  title?: string;
+  model?: string;
+  'agent-id'?: string;
+  'agent-role'?: TaskAgentRole;
+  'trigger-kind'?: TaskTriggerKind;
+  'event-name'?: string;
+  cron?: string;
+  'interval-seconds'?: number;
+  source?: string;
+  'request-id'?: string;
+  start?: boolean;
 }
 
 export interface TaskDispatchClientInput {
@@ -389,11 +413,134 @@ const cancelCommand: CommandModule<object, TaskCancelArgs> = {
   },
 };
 
+const executorsCommand: CommandModule<object, TaskBaseArgs> = {
+  command: 'executors',
+  describe: 'List verified execution devices, runners, and workspaces for the signed-in Pod',
+  builder: (yargs) => taskOptions<TaskBaseArgs>(yargs),
+  handler: async (argv) => {
+    try {
+      const result = await executeTaskExecutorsCommand({ url: argv.url, podUrl: argv['pod-url'] });
+      if (argv.json) {
+        writeJsonResult(result, 'task_executors');
+        return;
+      }
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } catch (error) {
+      handleCliError(error, argv.json);
+    }
+  },
+};
+
+const runCommand: CommandModule<object, TaskRunArgs> = {
+  command: 'run',
+  describe: 'Create and start a device-bound task using your signed-in human session (POST /api/tasks + POST /api/tasks/run)',
+  builder: (yargs) =>
+    taskOptions<TaskRunArgs>(yargs)
+      .option('instruction', {
+        type: 'string',
+        demandOption: true,
+        description: 'Self-contained execution instruction for the target device',
+      })
+      .option('device', {
+        type: 'string',
+        demandOption: true,
+        description: 'Target verified execution device ID',
+      })
+      .option('runner', {
+        type: 'string',
+        demandOption: true,
+        description: 'Runner binding in <protocol>:<type> form (e.g. pi:pi or acp:agy)',
+      })
+      .option('workspace', {
+        type: 'string',
+        demandOption: true,
+        description: 'Workspace URI on the target device (e.g. file:///path/to/repo)',
+      })
+      .option('title', {
+        type: 'string',
+        description: 'Short human-readable task title',
+      })
+      .option('model', {
+        type: 'string',
+        description: 'Optional model override for the task',
+      })
+      .option('agent-id', {
+        type: 'string',
+        description: 'Optional target agent identifier',
+      })
+      .option('agent-role', {
+        type: 'string',
+        choices: ['superagent', 'worker'] as const,
+        description: 'Optional agent role',
+      })
+      .option('trigger-kind', {
+        type: 'string',
+        choices: ['event', 'cron', 'interval'] as const,
+        default: 'event' as const,
+        description: 'Task trigger kind (default: event)',
+      })
+      .option('event-name', {
+        type: 'string',
+        description: 'Optional event name when trigger kind is event',
+      })
+      .option('cron', {
+        type: 'string',
+        description: 'Cron expression when trigger kind is cron',
+      })
+      .option('interval-seconds', {
+        type: 'number',
+        description: 'Interval in seconds when trigger kind is interval',
+      })
+      .option('source', {
+        type: 'string',
+        description: 'Optional HTTP source IRI',
+      })
+      .option('request-id', {
+        type: 'string',
+        description: 'Optional idempotency request ID for POST /api/tasks/run',
+      })
+      .option('start', {
+        type: 'boolean',
+        default: true,
+        description: 'Start the task immediately (use --no-start to create without running)',
+      }),
+  handler: async (argv) => {
+    try {
+      const result = await executeTaskRunCommand({
+        instruction: argv.instruction,
+        deviceId: argv.device,
+        runner: argv.runner,
+        workspace: argv.workspace,
+        title: argv.title,
+        model: argv.model,
+        agentId: argv['agent-id'],
+        agentRole: argv['agent-role'],
+        triggerKind: argv['trigger-kind'],
+        eventName: argv['event-name'],
+        cron: argv.cron,
+        intervalSeconds: argv['interval-seconds'],
+        source: argv.source,
+        requestId: argv['request-id'],
+        start: argv.start,
+      }, { url: argv.url, podUrl: argv['pod-url'] });
+      if (argv.json) {
+        writeJsonResult(result, 'task_run');
+        return;
+      }
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } catch (error) {
+      handleCliError(error, argv.json);
+    }
+  },
+};
+
 export const taskCommand: CommandModule<object, TaskBaseArgs> = {
   command: 'task',
-  describe: 'Task orchestration commands targeting standard Solid Pod Task RDF resources',
+  describe: 'Task orchestration commands for external human sessions and inside-Run invocation proxies',
   builder: (yargs) =>
     (yargs
+      .command(runCommand)
+      .command(executorsCommand)
       .command(dispatchCommand)
       .command(cancelCommand)
       .demandCommand(1, 'Please specify a task subcommand') as unknown as Argv<TaskBaseArgs>),
