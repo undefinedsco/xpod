@@ -114,6 +114,23 @@ dispatch tasks across machines without copying long-lived credentials.
      inside-Run callers carrying `xpod_inv_v1.*` invocation tokens; never pass
      human `xpod login` sessions to the invocation proxy or weaken its token boundary.
 
+## Host Harness Session Scanning & LinX Pod Sync
+
+Use `xpod sessions` to scan local AI coding harness logs (Claude Code, Codex,
+Antigravity, OpenCode, Pi) and sync secret-redacted sessions into your Pod so
+LinX renders them natively:
+
+- Offline read-only scan:
+  `xpod sessions scan [--harness <ids>] [--cwd <path>] [--limit <n>] [--with-messages] [--max-messages <n>] [--json]`
+- Sync redacted sessions (default `--with-messages`, last 20 turns; `--metadata-only` / `--no-messages` omits message bodies):
+  `xpod sessions sync [--harness <ids>] [--cwd <path>] [--limit <n>] [--with-messages|--no-messages|--metadata-only] [--max-messages <n>] [--watch] [--interval <sec>] [--url <gateway>] [--pod-url <podUrl>] [--host-name <name>] [--device-id <id>] [--dry-run] [--json]`
+- List synced sessions from your Pod:
+  `xpod sessions list [--harness <id>] [--host <hostId>] [--limit <n>] [--url <gateway>] [--pod-url <podUrl>] [--json]`
+
+See `docs/host-harness-sessions.md` for the Harness→Device/Session hierarchy,
+worker toggle metadata (`surfaceRole: "worker"`, `hideableAsWorker: true`),
+searchable Pod metadata index, and redaction/size bounds.
+
 ## Verification
 
 - Run `bun run build:ts` after TypeScript CLI changes.

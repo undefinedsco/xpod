@@ -1,0 +1,509 @@
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { mkdtemp, mkdir, rm, utimes, writeFile } from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import type { CliAuthContext, StoredCredentials } from '@undefineds.co/xpod-client';
+import {
+  createDefaultHostHarnessRegistry,
+  redactSecrets,
+  sanitizeText,
+} from '../src/lib/host-sessions';
+import {
+  executeSessionsList,
+  executeSessionsScan,
+  executeSessionsSync,
+  executeSessionsSyncWatch,
+  resolveHostDeviceId,
+  sessionFingerprint,
+} from '../src/commands/sessions';
+
+let tempHome = '';
+
+async function writeJsonl(filePath: string, records: Array<Record<string, unknown> | string>, mtimeMs?: number): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  const content = records
+    .map((entry) => (typeof entry === 'string' ? entry : JSON.stringify(entry)))
+    .join('\n') + '\n';
+  await writeFile(filePath, content, 'utf8');
+  if (mtimeMs !== undefined) {
+    const dt = new Date(mtimeMs);
+    await utimes(filePath, dt, dt);
+  }
+}
+
+async function writeJson(filePath: string, value: unknown, mtimeMs?: number): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  await writeFile(filePath, JSON.stringify(value), 'utf8');
+  if (mtimeMs !== undefined) {
+    const dt = new Date(mtimeMs);
+    await utimes(filePath, dt, dt);
+  }
+}
+
+function fakeAuth(overrides: Partial<CliAuthContext> = {}): CliAuthContext {
+  return {
+    webId: 'https://pod.example/alice/profile/card#me',
+    podRoot: 'https://pod.example/alice/',
+    baseUrl: 'https://pod.example',
+    accessToken: 'tok_test_value',
+    ...overrides,
+  } as CliAuthContext;
+}
+
+function fakeCreds(url = 'https://issuer.example'): StoredCredentials {
+  return { url } as StoredCredentials;
+}
+
+beforeEach(async () => {
+  tempHome = await mkdtemp(path.join(os.tmpdir(), 'xpod-host-sessions-test-'));
+});
+
+afterEach(async () => {
+  if (tempHome) {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+describe('host harness secret redaction & truncation', () => {
+  it('redacts bearer tokens, api keys, github tokens, slack tokens, PEM blocks, and query secrets', () => {
+    const pem = [
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'MIIEowIBAAKCAQEAtestsecret',
+      '-----END RSA PRIVATE KEY-----',
+    ].join('\n');
+    const sample = [
+      'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def',
+      'OpenAI sk-proj-1234567890abcdef1234567890',
+      'GitHub ghp_1234567890abcdefghij123456',
+      'GitHubPAT github_pat_1234567890abcdefghij_1234',
+      'Google AIzaSyD1234567890abcdefghij12345',
+      'Slack xoxb-1234567890-abcdefghij',
+      'Link https://example.com/cb?token=secretTok&password=myPass&secret=s3cr3t&ok=1',
+      pem,
+    ].join('\n');
+
+    const redacted = redactSecrets(sample);
+    expect(redacted).not.toContain('eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9');
+    expect(redacted).not.toContain('sk-proj-1234567890abcdef1234567890');
+    expect(redacted).not.toContain('ghp_1234567890abcdefghij123456');
+    expect(redacted).not.toContain('github_pat_1234567890abcdefghij_1234');
+    expect(redacted).not.toContain('AIzaSyD1234567890abcdefghij12345');
+    expect(redacted).not.toContain('xoxb-1234567890-abcdefghij');
+    expect(redacted).not.toContain('secretTok');
+    expect(redacted).not.toContain('myPass');
+    expect(redacted).not.toContain('s3cr3t');
+    expect(redacted).not.toContain('MIIEowIBAAKCAQEAtestsecret');
+    expect(redacted).toContain('Bearer [REDACTED]');
+    expect(redacted).toContain('token=[REDACTED]');
+    expect(redacted).toContain('password=[REDACTED]');
+    expect(redacted).toContain('secret=[REDACTED]');
+    expect(redacted).toContain('ok=1');
+    expect(redacted).toContain('[REDACTED_PRIVATE_KEY]');
+  });
+
+  it('truncates long messages at default 4000 chars', () => {
+    const longText = 'a'.repeat(5_000);
+    const sanitized = sanitizeText(longText);
+    expect(sanitized.length).toBe(4_000);
+    expect(sanitized.endsWith('… [truncated]')).toBe(true);
+  });
+});
+
+describe('default host harness scanner registry', () => {
+  it('registers all 5 built-in scanners and gracefully returns [] when dirs are missing', async () => {
+    const registry = createDefaultHostHarnessRegistry();
+    expect(registry.list().map((s) => s.id)).toEqual([
+      'claude-code',
+      'codex',
+      'antigravity',
+      'opencode',
+      'pi',
+    ]);
+    const sessions = await registry.scan({ homeDir: tempHome });
+    expect(sessions).toEqual([]);
+  });
+
+  it('scans Claude Code logs, skips noise and malformed lines, and redacts secrets', async () => {
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'proj-a', 'session-1.jsonl'),
+      [
+        '{not-valid-json',
+        { type: 'queue-operation', timestamp: '2026-12-26T01:00:00Z', sessionId: 'cc-1', content: 'noise' },
+        { type: 'attachment', timestamp: '2026-12-26T01:00:01Z', sessionId: 'cc-1' },
+        { type: 'last-prompt', sessionId: 'cc-1', lastPrompt: 'noise' },
+        { type: 'atis-latch', sessionId: 'cc-1', atis: true },
+        {
+          type: 'user',
+          uuid: 'u1',
+          isMeta: true,
+          timestamp: '2026-12-26T01:00:02Z',
+          sessionId: 'cc-1',
+          cwd: '/work/repo-a',
+          message: { role: 'user', content: 'meta noise' },
+        },
+        {
+          type: 'user',
+          uuid: 'u2',
+          isSidechain: true,
+          timestamp: '2026-12-26T01:00:03Z',
+          sessionId: 'cc-1',
+          cwd: '/work/repo-a',
+          message: { role: 'user', content: 'sidechain noise' },
+        },
+        {
+          type: 'user',
+          uuid: 'u3',
+          timestamp: '2026-12-26T01:01:00Z',
+          sessionId: 'cc-1',
+          cwd: '/work/repo-a',
+          gitBranch: 'feat/sync',
+          message: { role: 'user', content: 'Fix auth using sk-ant-api03-1234567890abcdef' },
+        },
+        {
+          type: 'assistant',
+          uuid: 'a1',
+          timestamp: '2026-12-26T01:01:10Z',
+          sessionId: 'cc-1',
+          cwd: '/work/repo-a',
+          gitBranch: 'feat/sync',
+          message: {
+            role: 'assistant',
+            model: 'claude-sonnet-4-5',
+            content: [
+              { type: 'thinking', thinking: 'internal thoughts' },
+              { type: 'text', text: 'Done updating auth handler.' },
+            ],
+          },
+        },
+      ],
+      Date.parse('2026-12-26T01:01:10Z'),
+    );
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['claude-code'],
+      withMessages: true,
+    });
+
+    expect(sessions).toHaveLength(1);
+    const s = sessions[0]!;
+    expect(s.harnessId).toBe('claude-code');
+    expect(s.nativeSessionId).toBe('cc-1');
+    expect(s.cwd).toBe('/work/repo-a');
+    expect(s.gitBranch).toBe('feat/sync');
+    expect(s.model).toBe('claude-sonnet-4-5');
+    expect(s.messageCount).toBe(2);
+    expect(s.messages?.[0]?.content).toBe('Fix auth using [REDACTED]');
+    expect(s.messages?.[1]?.content).toBe('Done updating auth handler.');
+  });
+
+  it('scans Codex rollout logs without duplicating event_msg mirrors', async () => {
+    await writeJsonl(
+      path.join(tempHome, '.codex', 'sessions', '2026', '12', '26', 'rollout-2026-12-26T02-00-00.jsonl'),
+      [
+        {
+          type: 'session_meta',
+          timestamp: '2026-12-26T02:00:00Z',
+          payload: { id: 'codex-1', cwd: '/work/repo-b', model: 'gpt-5', git: { branch: 'staging' } },
+        },
+        {
+          type: 'event_msg',
+          timestamp: '2026-12-26T02:00:01Z',
+          payload: { type: 'user_message', message: 'Refactor CLI' },
+        },
+        {
+          type: 'response_item',
+          timestamp: '2026-12-26T02:00:01Z',
+          payload: {
+            type: 'message',
+            id: 'rm-1',
+            role: 'user',
+            content: [
+              { type: 'input_text', text: '<environment_context>hidden</environment_context>' },
+              { type: 'input_text', text: 'Refactor CLI' },
+            ],
+          },
+        },
+        {
+          type: 'response_item',
+          timestamp: '2026-12-26T02:00:05Z',
+          payload: {
+            type: 'message',
+            id: 'rm-2',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'CLI refactored cleanly.' }],
+          },
+        },
+      ],
+      Date.parse('2026-12-26T02:00:05Z'),
+    );
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['codex'],
+      withMessages: true,
+    });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]?.nativeSessionId).toBe('codex-1');
+    expect(sessions[0]?.cwd).toBe('/work/repo-b');
+    expect(sessions[0]?.gitBranch).toBe('staging');
+    expect(sessions[0]?.model).toBe('gpt-5');
+    expect(sessions[0]?.messageCount).toBe(2);
+    expect(sessions[0]?.messages?.[0]?.content).toBe('Refactor CLI');
+  });
+
+  it('scans Antigravity transcripts, derives id from brain dir, and skips SYSTEM_MESSAGE', async () => {
+    await writeJsonl(
+      path.join(tempHome, '.gemini', 'antigravity', 'brain', 'brain-abc-123', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: '2026-12-26T03:00:00Z', content: 'system noise' },
+        { step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-26T03:00:05Z', content: 'prefix\n<USER_REQUEST>\nSummarize repo\n</USER_REQUEST>' },
+        { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-2.5-pro', created_at: '2026-12-26T03:00:06Z', tool_calls: [{ name: 'read_file' }] },
+        { step_index: 3, source: 'MODEL', type: 'GENERIC', created_at: '2026-12-26T03:00:07Z', content: 'tool output noise' },
+        { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-2.5-pro', created_at: '2026-12-26T03:00:10Z', content: 'Here is the repository summary.' },
+      ],
+      Date.parse('2026-12-26T03:00:10Z'),
+    );
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['antigravity'],
+      withMessages: true,
+    });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]?.nativeSessionId).toBe('brain-abc-123');
+    expect(sessions[0]?.model).toBe('gemini-2.5-pro');
+    expect(sessions[0]?.messageCount).toBe(2);
+    expect(sessions[0]?.messages?.[0]?.content).toBe('Summarize repo');
+    expect(sessions[0]?.messages?.[1]?.content).toBe('Here is the repository summary.');
+  });
+
+  it('scans OpenCode session and message JSON files', async () => {
+    const ocRoot = path.join(tempHome, '.local', 'share', 'opencode', 'storage');
+    await writeJson(
+      path.join(ocRoot, 'session', 'proj-1', 'oc-1.json'),
+      {
+        id: 'oc-1',
+        title: 'OpenCode debug session',
+        directory: '/work/repo-oc',
+        model: 'claude-opus-4',
+        time: { created: 1798254000000, updated: 1798254060000 },
+      },
+      1798254060000,
+    );
+    await writeJson(path.join(ocRoot, 'message', 'oc-1', 'm1.json'), {
+      id: 'm1',
+      role: 'user',
+      parts: [{ type: 'text', text: 'Check tests' }],
+      time: { created: 1798254000000 },
+    }, 1798254000000);
+    await writeJson(path.join(ocRoot, 'message', 'oc-1', 'm2.json'), {
+      id: 'm2',
+      role: 'assistant',
+      content: 'All tests pass.',
+      time: { created: 1798254060000 },
+    }, 1798254060000);
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['opencode'],
+      withMessages: true,
+    });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]?.nativeSessionId).toBe('oc-1');
+    expect(sessions[0]?.title).toBe('OpenCode debug session');
+    expect(sessions[0]?.cwd).toBe('/work/repo-oc');
+    expect(sessions[0]?.messageCount).toBe(2);
+  });
+
+  it('scans Pi JSONL sessions', async () => {
+    await writeJsonl(
+      path.join(tempHome, '.pi', 'agent', 'sessions', 'work', 'pi-1.jsonl'),
+      [
+        { type: 'session', id: 'pi-1', cwd: '/work/repo-pi', model: 'pi-model-x', timestamp: '2026-12-26T04:00:00Z' },
+        { type: 'message', id: 'pm1', timestamp: '2026-12-26T04:00:05Z', message: { role: 'user', content: [{ type: 'text', text: 'Hello Pi' }] } },
+        { type: 'message', id: 'pm2', timestamp: '2026-12-26T04:00:08Z', message: { role: 'assistant', content: [{ type: 'text', text: 'Hi from Pi!' }] } },
+      ],
+      Date.parse('2026-12-26T04:00:08Z'),
+    );
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['pi'],
+      withMessages: true,
+    });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]?.nativeSessionId).toBe('pi-1');
+    expect(sessions[0]?.cwd).toBe('/work/repo-pi');
+    expect(sessions[0]?.model).toBe('pi-model-x');
+    expect(sessions[0]?.messageCount).toBe(2);
+  });
+
+  it('supports --cwd, --harness, and --limit filters', async () => {
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'p1', 's1.jsonl'),
+      [{ type: 'user', uuid: '1', sessionId: 's1', cwd: '/repo/alpha', timestamp: '2026-12-26T01:00:00Z', message: { content: 'a' } }],
+      Date.parse('2026-12-26T01:00:00Z'),
+    );
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'p2', 's2.jsonl'),
+      [{ type: 'user', uuid: '2', sessionId: 's2', cwd: '/repo/beta', timestamp: '2026-12-26T02:00:00Z', message: { content: 'b' } }],
+      Date.parse('2026-12-26T02:00:00Z'),
+    );
+    await writeJsonl(
+      path.join(tempHome, '.pi', 'agent', 'sessions', 's3.jsonl'),
+      [
+        { type: 'session', id: 's3', cwd: '/repo/alpha/sub', timestamp: '2026-12-26T03:00:00Z' },
+        { type: 'message', id: 'm1', timestamp: '2026-12-26T03:00:01Z', message: { role: 'user', content: 'c' } },
+      ],
+      Date.parse('2026-12-26T03:00:01Z'),
+    );
+
+    const cwdFiltered = await executeSessionsScan({ homeDir: tempHome, cwd: '/repo/alpha' });
+    expect(cwdFiltered.sessions.map((s) => s.nativeSessionId)).toEqual(['s3', 's1']);
+
+    const harnessFiltered = await executeSessionsScan({ homeDir: tempHome, harness: 'claude-code' });
+    expect(harnessFiltered.sessions.map((s) => s.nativeSessionId)).toEqual(['s2', 's1']);
+
+    const limitFiltered = await executeSessionsScan({ homeDir: tempHome, limit: 1 });
+    expect(limitFiltered.sessions.map((s) => s.nativeSessionId)).toEqual(['s3']);
+  });
+});
+
+describe('sessions sync & list CLI contracts', () => {
+  it('supports --dry-run without making network requests', async () => {
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'p1', 's1.jsonl'),
+      [{ type: 'user', uuid: '1', sessionId: 's1', timestamp: '2026-12-26T01:00:00Z', message: { content: 'hi' } }],
+      Date.parse('2026-12-26T01:00:00Z'),
+    );
+    let called = false;
+    const result = await executeSessionsSync({
+      homeDir: tempHome,
+      dryRun: true,
+      fetchImpl: async () => { called = true; return new Response('{}'); },
+      hostnameImpl: () => 'dev-mac',
+    });
+    expect(called).toBe(false);
+    expect(result.dryRun).toBe(true);
+    expect(result.scanned).toBe(1);
+    expect(result.uploaded).toBe(0);
+    expect(result.sessions[0]?.messages?.length).toBe(1);
+  });
+
+  it('POSTs redacted batch using stored issuer auth and X-Xpod-Pod-Url, and skips unchanged in --watch', async () => {
+    const filePath = path.join(tempHome, '.claude', 'projects', 'p1', 's1.jsonl');
+    await writeJsonl(
+      filePath,
+      [{ type: 'user', uuid: '1', sessionId: 's1', timestamp: '2026-12-26T01:00:00Z', message: { content: 'token Bearer abcdef123456' } }],
+      Date.parse('2026-12-26T01:00:00Z'),
+    );
+
+    const requests: Array<{ url: string; method: string; headers: Headers; body: string }> = [];
+    const issuersChecked: Array<string | undefined> = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const headers = new Headers(init?.headers);
+      requests.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        headers,
+        body: init?.body ? String(init.body) : '',
+      });
+      return new Response(JSON.stringify({ syncedCount: 1 }), { status: 200 });
+    };
+
+    const cycles = await executeSessionsSyncWatch({
+      homeDir: tempHome,
+      url: 'https://gateway-override.example',
+      podUrl: 'https://pod.example/alice/',
+      hostName: 'Test Mac',
+      hostnameImpl: () => 'test-mac',
+      env: {},
+      loadCredentialsImpl: () => fakeCreds('https://stored-issuer.example'),
+      requireAuthContextImpl: async (opts) => {
+        issuersChecked.push(opts?.url);
+        return fakeAuth({ baseUrl: 'https://stored-issuer.example' });
+      },
+      fetchImpl: mockFetch,
+      sleepImpl: async () => undefined,
+      maxIterations: 2,
+    });
+
+    expect(issuersChecked).toEqual(['https://stored-issuer.example']);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.url).toBe('https://gateway-override.example/api/host-sessions/sync');
+    expect(requests[0]?.method).toBe('POST');
+    expect(requests[0]?.headers.get('authorization')).toBe('Bearer tok_test_value');
+    expect(requests[0]?.headers.get('x-xpod-pod-url')).toBe('https://pod.example/alice/');
+    expect(requests[0]?.body).not.toContain('abcdef123456');
+    expect(requests[0]?.body).toContain('Bearer [REDACTED]');
+
+    expect(cycles[0]?.uploaded).toBe(1);
+    expect(cycles[1]?.uploaded).toBe(0);
+    expect(cycles[1]?.skippedUnchanged).toBe(1);
+
+    // Fingerprint changes when messageCount or updatedAt changes
+    const fp1 = sessionFingerprint({ nativeSessionId: 's1', updatedAt: '2026-12-26T01:00:00Z', messageCount: 1 });
+    const fp2 = sessionFingerprint({ nativeSessionId: 's1', updatedAt: '2026-12-26T01:00:05Z', messageCount: 2 });
+    expect(fp1).not.toBe(fp2);
+  });
+
+  it('queries GET /api/host-sessions with filter params', async () => {
+    let seenUrl = '';
+    let seenPod = '';
+    const result = await executeSessionsList({
+      harness: 'codex',
+      host: 'host_123',
+      limit: 5,
+      env: {},
+      loadCredentialsImpl: () => fakeCreds('https://stored-issuer.example'),
+      requireAuthContextImpl: async () => fakeAuth(),
+      fetchImpl: async (input, init) => {
+        seenUrl = String(input);
+        seenPod = new Headers(init?.headers).get('x-xpod-pod-url') ?? '';
+        return new Response(JSON.stringify({ sessions: [{ harnessId: 'codex', nativeSessionId: 'c1' }] }), { status: 200 });
+      },
+    });
+    expect(seenUrl).toBe('https://pod.example/api/host-sessions?harness=codex&host=host_123&limit=5');
+    expect(seenPod).toBe('https://pod.example/alice/');
+    expect(result.sessions).toHaveLength(1);
+  });
+
+  it('supports --metadata-only sync (omits messages) and exposes resumable/executorId/deviceId', async () => {
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'p1', 's-meta.jsonl'),
+      [{ type: 'user', uuid: '1', sessionId: 's-meta', cwd: '/repo/x', gitBranch: 'staging', timestamp: '2026-12-26T01:00:00Z', message: { content: 'Meta only check' } }],
+      Date.parse('2026-12-26T01:00:00Z'),
+    );
+    await mkdir(path.join(tempHome, '.xpod'), { recursive: true });
+    await writeFile(path.join(tempHome, '.xpod', 'device.json'), JSON.stringify({ deviceId: 'dev_from_config' }), 'utf8');
+
+    expect(resolveHostDeviceId({ hostId: 'host_fallback', homeDir: tempHome, env: {} })).toBe('dev_from_config');
+    expect(resolveHostDeviceId({ explicitDeviceId: 'dev_override', hostId: 'host_fallback', homeDir: tempHome, env: {} })).toBe('dev_override');
+
+    let postedBody: any;
+    const result = await executeSessionsSync({
+      homeDir: tempHome,
+      metadataOnly: true,
+      hostName: 'Work Mac',
+      hostnameImpl: () => 'work-mac',
+      env: {},
+      loadCredentialsImpl: () => fakeCreds('https://stored-issuer.example'),
+      requireAuthContextImpl: async () => fakeAuth(),
+      fetchImpl: async (_input, init) => {
+        postedBody = JSON.parse(String(init?.body));
+        return new Response(JSON.stringify({ syncedCount: 1 }), { status: 200 });
+      },
+    });
+
+    expect(result.deviceId).toBe('dev_from_config');
+    expect(postedBody.deviceId).toBe('dev_from_config');
+    expect(postedBody.sessions[0].messages).toBeUndefined();
+    expect(postedBody.sessions[0].messageCount).toBe(1);
+    expect(postedBody.sessions[0].resumable).toBe(true);
+    expect(postedBody.sessions[0].executorId).toBe('claude-acp');
+    expect(postedBody.sessions[0].cwd).toBe('/repo/x');
+    expect(postedBody.sessions[0].gitBranch).toBe('staging');
+  });
+});
