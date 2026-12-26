@@ -4,7 +4,7 @@ import {
   defaultPiSessionRoots,
   executeContinuation,
   type ContinueExecutionResult,
-} from '@undefineds.co/xpod-cli/host';
+} from '@undefineds.co/xpod-cli/host-sessions';
 import { getLoggerFor } from 'global-logger-factory';
 import type {
   HostSessionContinuationRequest,

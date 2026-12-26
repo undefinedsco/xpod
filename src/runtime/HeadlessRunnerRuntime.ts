@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { getLoggerFor, setGlobalLoggerFactory } from 'global-logger-factory';
 import { getClientCredentials, loadCredentials, normalizeBaseUrl } from '@undefineds.co/xpod-client';
-import { runHostSessionContinueWorkerLoop } from '@undefineds.co/xpod-cli/host';
+import { runHostSessionContinueWorkerLoop } from '@undefineds.co/xpod-cli/host-sessions';
 import { ConfigurableLoggerFactory } from '../logging/ConfigurableLoggerFactory';
 import { resolveLogFilePattern } from '../logging/log-file';
 import { loadOrGenerateDeviceId } from '../provision/device-id';
