@@ -428,6 +428,87 @@ describe('TaskCredentialStore', () => {
     await expect(foreignKeyStore.lease({ credentialRef: granted.credentialRef, ownerWebId: OWNER }))
       .rejects.toThrow(TASK_CREDENTIAL_ENCRYPTION_FAILED);
   });
+
+  it('listActive returns only active unexpired grant metadata without exposing plaintext secrets and enforces limit', async () => {
+    const directory = await temporaryDirectory();
+    let now = new Date('2026-01-01T00:00:00Z');
+    const { store } = await storeAt(directory, { now: () => now });
+
+    const active1 = await store.grant({
+      ownerWebId: OWNER,
+      issuer: ISSUER,
+      clientId: 'alice-active',
+      clientSecret: 'alice-secret-never-expose',
+      status: 'active',
+      expiresAt: new Date('2026-01-10T00:00:00Z'),
+    });
+    const active2 = await store.grant({
+      ownerWebId: OTHER_OWNER,
+      issuer: ISSUER,
+      clientId: 'bob-active',
+      clientSecret: 'bob-secret-never-expose',
+      status: 'active',
+    });
+    await store.grant({
+      ownerWebId: 'https://pod.example/pending/profile/card#me',
+      issuer: ISSUER,
+      clientId: 'pending-client',
+      clientSecret: 'pending-secret',
+      status: 'pending',
+    });
+    const revoked = await store.grant({
+      ownerWebId: 'https://pod.example/revoked/profile/card#me',
+      issuer: ISSUER,
+      clientId: 'revoked-client',
+      clientSecret: 'revoked-secret',
+      status: 'active',
+    });
+    await store.revoke(revoked.credentialRef);
+
+    const pastExpiry = await store.grant({
+      ownerWebId: 'https://pod.example/past/profile/card#me',
+      issuer: ISSUER,
+      clientId: 'past-client',
+      clientSecret: 'past-secret',
+      status: 'active',
+      expiresAt: new Date('2026-01-02T00:00:00Z'),
+    });
+    const markedExpired = await store.grant({
+      ownerWebId: 'https://pod.example/expired/profile/card#me',
+      issuer: ISSUER,
+      clientId: 'expired-client',
+      clientSecret: 'expired-secret',
+      status: 'active',
+      expiresAt: new Date('2026-01-02T00:00:00Z'),
+    });
+
+    // Advance clock past 2026-01-02 so pastExpiry is past expiresAt (even while DB status is still 'active')
+    // and trigger explicit status='expired' on markedExpired via lease.
+    now = new Date('2026-01-03T00:00:00Z');
+    await expect(store.lease({ credentialRef: markedExpired.credentialRef, ownerWebId: markedExpired.ownerWebId }))
+      .rejects.toThrow(`${TASK_CREDENTIAL_NOT_ACTIVE}:expired`);
+
+    const active = await store.listActive();
+    expect(active.map((entry) => entry.credentialRef).sort()).toEqual(
+      [active1.credentialRef, active2.credentialRef].sort(),
+    );
+    expect(active.some((entry) => entry.credentialRef === pastExpiry.credentialRef)).toBe(false);
+    expect(active.some((entry) => entry.credentialRef === markedExpired.credentialRef)).toBe(false);
+    expect(active.some((entry) => entry.credentialRef === revoked.credentialRef)).toBe(false);
+
+    // Metadata ONLY — never plaintext secrets or ciphertext envelopes.
+    const serialized = JSON.stringify(active);
+    expect(serialized).not.toContain('alice-secret-never-expose');
+    expect(serialized).not.toContain('bob-secret-never-expose');
+    for (const summary of active) {
+      expect(summary).not.toHaveProperty('clientSecret');
+      expect(summary).not.toHaveProperty('sealedSecret');
+    }
+
+    // Respects limit and clamps limit < 1 to 1.
+    expect(await store.listActive({ limit: 1 })).toHaveLength(1);
+    expect(await store.listActive({ limit: 0 })).toHaveLength(1);
+  });
 });
 
 describe('createTaskCredentialSource', () => {

@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { Parser } from 'n3';
 import { drizzle } from '@undefineds.co/drizzle-solid';
@@ -5,12 +8,15 @@ import { sessionResource } from '@undefineds.co/models';
 import { PodChatKitStore } from '../../../src/api/chatkit/pod-store';
 import { InMemoryStore, type StoreContext } from '../../../src/api/chatkit/store';
 import { nowTimestamp } from '../../../src/api/chatkit/types';
+import { mergeScheduledRunContexts } from '../../../src/api/container/common';
+import { registerInProcessStaleRunWatchdog } from '../../../src/api/container/routes';
 import type { AgentRuntimeEvent } from '../../../src/api/runs/AgentRuntimeTypes';
 import {
   advanceCausalChain,
   createRootCausalChain,
 } from '../../../src/api/runs/CausalChain';
 import { InlineRunExecutionBackend } from '../../../src/api/runs/InlineRunExecutionBackend';
+import { RunAuthContextRegistry } from '../../../src/api/runs/RunAuthContextRegistry';
 import type {
   RunExecutionBackend,
   RunExecutionInput,
@@ -18,6 +24,7 @@ import type {
 } from '../../../src/api/runs/RunExecutionBackend';
 import {
   StaleRunWatchdog,
+  startInProcessStaleRunWatchdog,
   WATCHDOG_LEASE_EXPIRED_ERROR,
 } from '../../../src/api/runs/StaleRunWatchdog';
 import { SuperAgentHost } from '../../../src/api/runs/SuperAgentHost';
@@ -29,10 +36,16 @@ import {
 } from '../../../src/api/runs/store';
 import { InngestTaskScheduler } from '../../../src/api/tasks/InngestTaskScheduler';
 import { TaskAuthBindingService } from '../../../src/api/tasks/TaskAuthBinding';
+import {
+  getTaskCredentialDatabase,
+  resetTaskCredentialDatabases,
+} from '../../../src/api/tasks/TaskCredentialDatabase';
+import { TaskCredentialStore } from '../../../src/api/tasks/TaskCredentialStore';
 import { TaskMaterializer } from '../../../src/api/tasks/TaskMaterializer';
 import { TaskService } from '../../../src/api/tasks/TaskService';
 import { TaskStatus, TaskTriggerKind } from '../../../src/api/tasks/schema';
 import { generateTaskResourceId, type TaskRecordData } from '../../../src/api/tasks/store';
+import { DeploymentRootKeyProvider, SecretCellVault } from '../../../src/security/secret-cell';
 
 const ALICE_WEB_ID = 'https://pod.test/alice/profile/card#me';
 const BOB_WEB_ID = 'https://pod.test/bob/profile/card#me';
@@ -1444,5 +1457,483 @@ describe('StaleRunWatchdog & TaskMaterializer lease heartbeats', () => {
     releaseRun();
     const finished = await runPromise;
     expect(finished.run.status).toBe(RunStatus.COMPLETED);
+  });
+
+  it('recovers a pre-restart zombie Worker Run after cold restart with empty RunAuthContextRegistry using persisted TaskCredentialStore and wakes SuperAgentHost', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'xpod-watchdog-cold-restart-'));
+    try {
+      const store = new InMemoryStore<StoreContext>();
+      const now = 1_765_020_000;
+      const parentTaskId = generateTaskResourceId({ key: 'parent_cold_restart', createdAt: now - 400 });
+      const parentRunId = generateRunResourceId({
+        key: 'run_parent_cold_restart',
+        parentKind: 'task',
+        parentKey: 'parent_cold_restart',
+        createdAt: now - 400,
+      });
+
+      const rootChain = createRootCausalChain({
+        rootTriggerId: 'trig-cold-restart',
+        agentId: 'superagent',
+        maxHops: 6,
+      });
+      const workerChain = advanceCausalChain(rootChain, 'worker-coder', {
+        parentTaskId,
+        parentRunId,
+      });
+
+      const { task, run } = await seedTaskAndRun({
+        store,
+        context: aliceContext,
+        taskKey: 'cold_restart_zombie',
+        runKey: 'run_cold_restart_zombie',
+        now: now - 300,
+        runStatus: RunStatus.RUNNING,
+        leaseOwner: 'pre-restart-worker-pid-1',
+        leaseExpiresAt: now - 30,
+        heartbeatAt: now - 150,
+        taskMetadata: {
+          agentId: 'worker-coder',
+          agentRole: 'worker',
+          parentTaskId,
+          parentRunId,
+          notifyAgentId: 'superagent',
+          causalChain: workerChain,
+        },
+        runMetadata: {
+          agentId: 'worker-coder',
+          agentRole: 'worker',
+          parentTaskId,
+          parentRunId,
+          notifyAgentId: 'superagent',
+          causalChain: workerChain,
+        },
+      });
+
+      const vault = new SecretCellVault({
+        rootKeys: new DeploymentRootKeyProvider({
+          activeKeyId: 'k1',
+          keys: { k1: Buffer.alloc(32, 3) },
+        }),
+      });
+      const dbUrl = `sqlite:${path.join(tempDir, 'tasks.sqlite')}`;
+      const preRestartCredStore = new TaskCredentialStore({
+        database: getTaskCredentialDatabase(dbUrl),
+        vault,
+      });
+      const granted = await preRestartCredStore.grant({
+        ownerWebId: ALICE_WEB_ID,
+        issuer: 'https://pod.test/',
+        clientId: 'alice-client',
+        clientSecret: 'alice-secret',
+        status: 'active',
+      });
+
+      // Simulate a cold API restart: fresh DB handle + completely empty RunAuthContextRegistry!
+      resetTaskCredentialDatabases();
+      const postRestartCredStore = new TaskCredentialStore({
+        database: getTaskCredentialDatabase(dbUrl),
+        vault,
+      });
+      const runAuthContextRegistry = new RunAuthContextRegistry<StoreContext>();
+      expect(runAuthContextRegistry.list()).toEqual([]);
+
+      const taskAuthBindingService = new TaskAuthBindingService<StoreContext>({
+        repository: store,
+        taskCredentialStore: postRestartCredStore,
+        taskCredentialIssuer: 'https://pod.test/',
+      });
+
+      const wakeTaskService = new TaskService({ store, executeRuns: false });
+      const superAgentHost = new SuperAgentHost({
+        store,
+        taskService: wakeTaskService,
+        wakeInBackground: false,
+      });
+      const handleRunFinishedSpy = vi.spyOn(superAgentHost, 'handleRunFinished');
+
+      const inngestClient = new RecordingInngestClient();
+      const backend = new InlineRunExecutionBackend({
+        client: inngestClient as any,
+        durableDelivery: false,
+        executeInline: true,
+        onRunFinished: async (event, ctx) => {
+          await superAgentHost.handleRunFinished(event, ctx);
+        },
+      });
+
+      const watchdog = new StaleRunWatchdog({
+        store,
+        onRunFinished: async (event, ctx) => {
+          await backend.emitRunFinished(event, ctx);
+        },
+        onRunCancel: async (runId) => {
+          await backend.emitRunCancel(runId);
+        },
+      });
+
+      const scheduler = new InngestTaskScheduler<StoreContext>({
+        backend,
+        taskService: wakeTaskService,
+        getContexts: () => mergeScheduledRunContexts({
+          runAuthContextRegistry,
+          taskAuthBindingService,
+        }),
+        sweepStaleRuns: (ctx, options) => watchdog.sweep(ctx, options),
+        durableDelivery: false,
+        executeInline: true,
+      });
+
+      // Trigger cold-restart sweep with ZERO prior user requests since restart!
+      const recovered = await scheduler.sweepAllStaleRuns({ now });
+      expect(recovered).toHaveLength(1);
+      expect(recovered[0]).toMatchObject({
+        runId: run.id,
+        taskId: task.id,
+        status: RunStatus.FAILED,
+        reason: 'lease_expired',
+        error: WATCHDOG_LEASE_EXPIRED_ERROR,
+      });
+
+      // Pre-restart zombie Run transitioned to FAILED and ONCE task synced.
+      const loadedRun = await store.loadRun(run.id, aliceContext);
+      expect(loadedRun.status).toBe(RunStatus.FAILED);
+      expect(loadedRun.metadata?.watchdogRecovered).toBe(true);
+      expect((await store.loadTask(task.id, aliceContext)).status).toBe(TaskStatus.FAILED);
+
+      // SuperAgentHost was woken with the reconstructed task-grant context and spawned a review task.
+      expect(handleRunFinishedSpy).toHaveBeenCalledTimes(1);
+      const evidences = await store.listEvidence(aliceContext);
+      expect(evidences.some((ev) => ev.run === run.id && ev.outcome === 'failed')).toBe(true);
+      const allTasks = await store.listTasks({}, aliceContext);
+      expect(allTasks.some((candidate) => (
+        candidate.id !== task.id
+        && candidate.metadata?.agentId === 'superagent'
+        && (candidate.metadata?.reverseWake as { sourceRunId?: string } | undefined)?.sourceRunId === run.id
+      ))).toBe(true);
+
+      // Background sweep used recordUsage: false, so lastUsedAt remains untouched.
+      const [summary] = await postRestartCredStore.listForOwner(ALICE_WEB_ID);
+      expect(summary?.credentialRef).toBe(granted.credentialRef);
+      expect(summary?.lastUsedAt).toBeUndefined();
+    } finally {
+      resetTaskCredentialDatabases();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('mergeScheduledRunContexts deduplicates by (webId, podUrl), prefers persisted taskCredential, keeps multi-Pod scopes, and tolerates DB failure', async () => {
+    const podA = 'https://pod-a.test/alice/';
+    const podB = 'https://pod-b.test/alice/';
+    const hotPodANoGrant: StoreContext = {
+      userId: ALICE_WEB_ID,
+      auth: { type: 'solid', webId: ALICE_WEB_ID, authorizedPodUrl: podA, clientId: 'hot-a' },
+    };
+    const hotPodB: StoreContext = {
+      userId: ALICE_WEB_ID,
+      auth: { type: 'solid', webId: ALICE_WEB_ID, authorizedPodUrl: podB, clientId: 'hot-b' },
+    };
+    const persistedPodAWithGrant: StoreContext = {
+      userId: ALICE_WEB_ID,
+      taskCredential: { credentialRef: 'taskcred_alice', version: 1 },
+      auth: {
+        type: 'solid',
+        webId: ALICE_WEB_ID,
+        authorizedPodUrl: podA,
+        clientId: 'grant-a',
+        taskCredential: { credentialRef: 'taskcred_alice', version: 1 },
+      },
+    };
+    const persistedBob: StoreContext = {
+      userId: BOB_WEB_ID,
+      taskCredential: { credentialRef: 'taskcred_bob', version: 1 },
+      auth: {
+        type: 'solid',
+        webId: BOB_WEB_ID,
+        clientId: 'grant-bob',
+        taskCredential: { credentialRef: 'taskcred_bob', version: 1 },
+      },
+    };
+
+    const merged = await mergeScheduledRunContexts({
+      runAuthContextRegistry: { list: () => [hotPodANoGrant, hotPodB] },
+      taskAuthBindingService: {
+        listActiveContexts: async () => [persistedPodAWithGrant, persistedBob],
+      },
+    });
+
+    // Pod A replaced by persisted task-grant context; Pod B kept as distinct Pod; Bob added.
+    expect(merged).toHaveLength(3);
+    expect(merged).toContain(persistedPodAWithGrant);
+    expect(merged).not.toContain(hotPodANoGrant);
+    expect(merged).toContain(hotPodB);
+    expect(merged).toContain(persistedBob);
+
+    // DB failure in listActiveContexts does not break in-memory contexts.
+    const fallbackOnly = await mergeScheduledRunContexts({
+      runAuthContextRegistry: { list: () => [hotPodANoGrant] },
+      taskAuthBindingService: {
+        listActiveContexts: async () => {
+          throw new Error('database unavailable');
+        },
+      },
+    });
+    expect(fallbackOnly).toEqual([hotPodANoGrant]);
+
+    // Unscoped (webId, '') in registry + Pod-scoped [podA, podB] in persisted -> drops unscoped, returns ONLY [podA, podB].
+    const hotUnscopedAlice: StoreContext = {
+      userId: ALICE_WEB_ID,
+      auth: { type: 'solid', webId: ALICE_WEB_ID, clientId: 'hot-unscoped' },
+    };
+    const persistedPodBWithGrant: StoreContext = {
+      userId: ALICE_WEB_ID,
+      taskCredential: { credentialRef: 'taskcred_alice', version: 1 },
+      auth: {
+        type: 'solid',
+        webId: ALICE_WEB_ID,
+        authorizedPodUrl: podB,
+        clientId: 'grant-b',
+        taskCredential: { credentialRef: 'taskcred_alice', version: 1 },
+      },
+    };
+    const droppedHotUnscoped = await mergeScheduledRunContexts({
+      runAuthContextRegistry: { list: () => [hotUnscopedAlice] },
+      taskAuthBindingService: {
+        listActiveContexts: async () => [persistedPodAWithGrant, persistedPodBWithGrant],
+      },
+    });
+    expect(droppedHotUnscoped).toEqual([persistedPodAWithGrant, persistedPodBWithGrant]);
+
+    // Reverse direction: Pod-scoped in registry + unscoped persisted -> drops unscoped, keeps scoped!
+    const persistedUnscopedAlice: StoreContext = {
+      userId: ALICE_WEB_ID,
+      taskCredential: { credentialRef: 'taskcred_alice', version: 1 },
+      auth: {
+        type: 'solid',
+        webId: ALICE_WEB_ID,
+        clientId: 'grant-unscoped',
+        taskCredential: { credentialRef: 'taskcred_alice', version: 1 },
+      },
+    };
+    const droppedPersistedUnscoped = await mergeScheduledRunContexts({
+      runAuthContextRegistry: { list: () => [hotPodANoGrant] },
+      taskAuthBindingService: {
+        listActiveContexts: async () => [persistedUnscopedAlice],
+      },
+    });
+    expect(droppedPersistedUnscoped).toEqual([hotPodANoGrant]);
+  });
+
+  it('InngestTaskScheduler isolates failing contexts in handleDueTasks and normalizes/suppresses unscoped duplicates in sweepAllStaleRuns', async () => {
+    const store = new InMemoryStore<StoreContext>();
+    const now = 1_765_030_000;
+    const { run: bobStaleRun } = await seedTaskAndRun({
+      store,
+      context: bobContext,
+      taskKey: 'bob_due_isolation_stale',
+      runKey: 'run_bob_due_isolation_stale',
+      now: now - 300,
+      runStatus: RunStatus.RUNNING,
+      leaseOwner: 'bob-crashed',
+      leaseExpiresAt: now - 10,
+    });
+
+    const inngestClient = new RecordingInngestClient();
+    const backend = new InlineRunExecutionBackend({
+      client: inngestClient as any,
+      durableDelivery: false,
+      executeInline: true,
+    });
+    const taskService = new TaskService({
+      store,
+      executionBackend: backend,
+      executeRuns: false,
+    });
+
+    const materializedFor: string[] = [];
+    vi.spyOn(taskService, 'materializeDueTasks').mockImplementation(async (ctx) => {
+      const userId = String(ctx.userId ?? 'unknown');
+      materializedFor.push(userId);
+      if (userId === ALICE_WEB_ID) {
+        throw new Error('simulated Alice due materialization failure');
+      }
+      return [];
+    });
+
+    const watchdog = new StaleRunWatchdog({ store });
+    const scheduler = new InngestTaskScheduler<StoreContext>({
+      backend,
+      taskService,
+      getContexts: () => [aliceContext, bobContext],
+      sweepStaleRuns: (ctx, options) => watchdog.sweep(ctx, options),
+      durableDelivery: false,
+      executeInline: true,
+    });
+
+    const cronHandler = (scheduler.materializeDueRunsFunction as unknown as {
+      handler: (ctx: {
+        event?: { data?: { now?: number } };
+        step: { run<T>(id: string, fn: () => Promise<T> | T): Promise<T> };
+      }) => Promise<unknown>;
+    }).handler;
+
+    const stepIds: string[] = [];
+    await cronHandler({
+      event: { data: { now } },
+      step: {
+        run: async <T>(id: string, fn: () => Promise<T> | T): Promise<T> => {
+          stepIds.push(id);
+          return fn();
+        },
+      },
+    });
+
+    // Alice failed in materializeDueTasks, yet Bob's due tasks AND sweep-stale-runs both ran!
+    expect(materializedFor).toEqual([ALICE_WEB_ID, BOB_WEB_ID]);
+    expect(stepIds).toEqual(['materialize-due-tasks', 'sweep-stale-runs']);
+    expect((await store.loadRun(bobStaleRun.id, bobContext)).status).toBe(RunStatus.FAILED);
+
+    // sweepAllStaleRuns normalizes trailing slashes and drops unscoped webId when Pod-scoped exists across resolveDueContexts + managedTasks.
+    const sweptPodUrls: Array<string | undefined> = [];
+    const aliceUnscoped: StoreContext = {
+      userId: ALICE_WEB_ID,
+      auth: { type: 'solid', webId: ALICE_WEB_ID },
+    };
+    const aliceScopedNoSlash: StoreContext = {
+      userId: ALICE_WEB_ID,
+      auth: { type: 'solid', webId: ALICE_WEB_ID, authorizedPodUrl: 'https://pod-a.test/alice' },
+    };
+    const aliceScopedWithSlash: StoreContext = {
+      userId: ALICE_WEB_ID,
+      auth: { type: 'solid', webId: ALICE_WEB_ID, authorizedPodUrl: 'https://pod-a.test/alice/' },
+    };
+    const dedupeScheduler = new InngestTaskScheduler<StoreContext>({
+      backend,
+      taskService,
+      getContexts: () => [aliceUnscoped, aliceScopedNoSlash],
+      managedTasks: {
+        service: taskService,
+        contexts: async function* () {
+          yield aliceScopedWithSlash;
+        },
+        identifyEvent: async () => undefined,
+        resolveEvent: async () => undefined,
+      },
+      sweepStaleRuns: async (ctx) => {
+        const auth = ctx.auth as { authorizedPodUrl?: string } | undefined;
+        sweptPodUrls.push(auth?.authorizedPodUrl);
+        return [];
+      },
+      durableDelivery: false,
+      executeInline: true,
+    });
+
+    await dedupeScheduler.sweepAllStaleRuns({ now });
+    expect(sweptPodUrls).toEqual(['https://pod-a.test/alice']);
+  });
+
+  it('in-process watchdog timer enforces single-flight guard, clean shutdown teardown, zero-I/O when empty, and does not start when durableDelivery is true', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. When durableDelivery is true, no timer and no shutdown handler are registered.
+      const addShutdownWhenEnabled = vi.fn();
+      const sweepWhenEnabled = vi.fn(async () => []);
+      const enabledHandle = registerInProcessStaleRunWatchdog(
+        { addShutdownHandler: addShutdownWhenEnabled },
+        {
+          inngestRuntimeConfig: { durableDelivery: true },
+          taskScheduler: { sweepAllStaleRuns: sweepWhenEnabled },
+          bootDelayMs: 50,
+          intervalMs: 100,
+        },
+      );
+      expect(enabledHandle).toBeUndefined();
+      expect(addShutdownWhenEnabled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(sweepWhenEnabled).not.toHaveBeenCalled();
+
+      // 2. When durableDelivery is false, boot timer + periodic timer fire with single-flight guard and clean teardown.
+      const shutdownHandlers: Array<() => void | Promise<void>> = [];
+      let releaseFirstSweep!: () => void;
+      let sweepCalls = 0;
+      const sweepAllStaleRuns = vi.fn(async () => {
+        sweepCalls += 1;
+        if (sweepCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstSweep = resolve;
+          });
+        } else if (sweepCalls === 2) {
+          throw new Error('transient sweep failure');
+        }
+        return [];
+      });
+
+      const handle = registerInProcessStaleRunWatchdog(
+        {
+          addShutdownHandler: (fn) => {
+            shutdownHandlers.push(fn);
+          },
+        },
+        {
+          inngestRuntimeConfig: { durableDelivery: false },
+          taskScheduler: { sweepAllStaleRuns },
+          bootDelayMs: 50,
+          intervalMs: 100,
+        },
+      );
+      expect(handle).toBeDefined();
+      expect(shutdownHandlers).toHaveLength(1);
+
+      // Boot sweep fires at 50ms and remains in-flight.
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sweepAllStaleRuns).toHaveBeenCalledTimes(1);
+
+      // Periodic ticks at 100ms and 200ms are skipped by the single-flight guard while call #1 is in-flight!
+      await vi.advanceTimersByTimeAsync(200);
+      expect(sweepAllStaleRuns).toHaveBeenCalledTimes(1);
+
+      // Finish call #1, then next periodic tick runs call #2 (which throws transiently and is swallowed).
+      releaseFirstSweep();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sweepAllStaleRuns).toHaveBeenCalledTimes(2);
+
+      // Next periodic tick runs call #3 despite call #2 having thrown.
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sweepAllStaleRuns).toHaveBeenCalledTimes(3);
+
+      // Shutdown clears timers immediately and prevents any further firing.
+      await shutdownHandlers[0]();
+      expect(handle?.isStopped()).toBe(true);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sweepAllStaleRuns).toHaveBeenCalledTimes(3);
+
+      // 3. Direct helper with empty scheduler performs zero sweepStaleRunsFn calls (strictly zero I/O).
+      const emptyStore = new InMemoryStore<StoreContext>();
+      const emptyBackend = new InlineRunExecutionBackend({
+        client: new RecordingInngestClient() as any,
+        durableDelivery: false,
+        executeInline: true,
+      });
+      const sweepSpy = vi.fn(async () => []);
+      const emptyScheduler = new InngestTaskScheduler<StoreContext>({
+        backend: emptyBackend,
+        taskService: new TaskService({ store: emptyStore, executeRuns: false }),
+        getContexts: () => [],
+        sweepStaleRuns: sweepSpy,
+        durableDelivery: false,
+        executeInline: true,
+      });
+      const zeroIoHandle = startInProcessStaleRunWatchdog({
+        sweep: () => emptyScheduler.sweepAllStaleRuns(),
+        bootDelayMs: 10,
+        intervalMs: 50,
+      });
+      await vi.advanceTimersByTimeAsync(120);
+      expect(sweepSpy).not.toHaveBeenCalled();
+      zeroIoHandle.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

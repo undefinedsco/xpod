@@ -1,6 +1,7 @@
 import { getLoggerFor } from 'global-logger-factory';
 import { createHash } from 'node:crypto';
 import type { EventPayload } from 'inngest/types';
+import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 import type { InlineRunExecutionBackend, XpodRunFinishedEvent } from '../runs/InlineRunExecutionBackend';
 import { scopedQueueId, type RunQueueScope } from '../runs/RunAuthContextRegistry';
 import type { StaleRunRecoveryResult } from '../runs/StaleRunWatchdog';
@@ -279,6 +280,118 @@ export class InngestTaskScheduler<TContext = StoreContext> {
     return this.sweepStaleRunsFn(context, options);
   }
 
+  public async sweepAllStaleRuns(
+    options: { now?: number; limit?: number } = {},
+  ): Promise<StaleRunRecoveryResult[]> {
+    if (!this.sweepStaleRunsFn) {
+      return [];
+    }
+
+    const byKey = new Map<string, { context: TContext; webId?: string; podScope?: string }>();
+    const scopedWebIds = new Set<string>();
+    const unkeyed: TContext[] = [];
+    const seenRefs = new Set<TContext>();
+    const addContext = (context: TContext): void => {
+      if (seenRefs.has(context)) {
+        return;
+      }
+      seenRefs.add(context);
+      const identity = this.contextSweepIdentity(context);
+      if (!identity) {
+        unkeyed.push(context);
+        return;
+      }
+      if (identity.webId && identity.podScope) {
+        scopedWebIds.add(identity.webId);
+      }
+      if (!byKey.has(identity.key)) {
+        byKey.set(identity.key, {
+          context,
+          webId: identity.webId,
+          podScope: identity.podScope,
+        });
+      }
+    };
+
+    try {
+      for (const context of await this.resolveDueContexts(undefined)) {
+        addContext(context);
+      }
+    } catch (error) {
+      getLoggerFor(this).error(`Failed to resolve due contexts for stale run sweep: ${String(error)}`);
+    }
+
+    if (this.managedTasks) {
+      try {
+        for await (const context of this.managedTasks.contexts()) {
+          addContext(context);
+        }
+      } catch (error) {
+        getLoggerFor(this).error(`Failed to enumerate managed task contexts for stale run sweep: ${String(error)}`);
+      }
+    }
+
+    const contexts: TContext[] = [];
+    for (const entry of byKey.values()) {
+      if (entry.webId && entry.podScope === '' && scopedWebIds.has(entry.webId)) {
+        continue;
+      }
+      contexts.push(entry.context);
+    }
+    contexts.push(...unkeyed);
+
+    const recovered: StaleRunRecoveryResult[] = [];
+    for (const context of contexts) {
+      try {
+        recovered.push(...await this.sweepStaleRunsFn(context, options));
+      } catch (error) {
+        getLoggerFor(this).error(`Failed to sweep stale runs for scheduled context: ${String(error)}`);
+      }
+    }
+    return recovered;
+  }
+
+  private contextSweepIdentity(context: TContext): {
+    key: string;
+    webId?: string;
+    podScope?: string;
+  } | undefined {
+    const record = context as {
+      userId?: unknown;
+      auth?: {
+        type?: unknown;
+        webId?: unknown;
+        authorizedPodUrl?: unknown;
+        requestedPodUrl?: unknown;
+      };
+    } | undefined;
+    const auth = record?.auth;
+    if (auth?.type === 'solid' && typeof auth.webId === 'string' && auth.webId.length > 0) {
+      const rawPodUrl = typeof auth.authorizedPodUrl === 'string' && auth.authorizedPodUrl.length > 0
+        ? auth.authorizedPodUrl
+        : typeof auth.requestedPodUrl === 'string' && auth.requestedPodUrl.length > 0
+          ? auth.requestedPodUrl
+          : '';
+      let podScope = '';
+      if (rawPodUrl) {
+        try {
+          podScope = normalizeVerifiedPodRoot(rawPodUrl);
+        } catch {
+          podScope = rawPodUrl;
+        }
+      }
+      return {
+        key: `solid:${auth.webId}\u0000${podScope}`,
+        webId: auth.webId,
+        podScope,
+      };
+    }
+    if (typeof record?.userId === 'string' && record.userId.length > 0) {
+      return { key: `user:${record.userId}` };
+    }
+    return undefined;
+  }
+
   private async handleDueTasks<T>(
     ctx: InngestCronContext, project: (runs: MaterializedTaskRun[]) => T, inlineContext?: TContext,
   ): Promise<T> {
@@ -300,7 +413,14 @@ export class InngestTaskScheduler<TContext = StoreContext> {
         }
       }
       for (const context of contexts) {
-        runs.push(...await this.taskService.materializeDueTasks(context, options));
+        try {
+          runs.push(...await this.taskService.materializeDueTasks(context, options));
+        } catch (error) {
+          if (inlineContext) {
+            throw error;
+          }
+          getLoggerFor(this).warn(`Failed to materialize due tasks for scheduled context: ${String(error)}`);
+        }
       }
       // Inngest persists the step result. Project here, before it sees the
       // Pod's task definition, prompt or transcript.
