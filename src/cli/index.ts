@@ -20,6 +20,7 @@ const commandLoaders: CommandLoader[] = [
   { names: ['login'], load: async () => { const module = await import('./commands/login'); return [module.loginCommandModule]; } },
   { names: ['import'], load: async () => { const module = await import('./commands/import'); return [module.importCommand]; } },
   { names: ['pod'], load: async () => { const module = await import('./commands/pod'); return [module.podCommand]; } },
+  { names: ['device'], load: async () => { const module = await import('./commands/device'); return [module.deviceCommand]; } },
   { names: ['account'], load: async () => { const module = await import('./commands/account'); return [module.accountCommand]; } },
   { names: ['backup', 'restore'], load: async () => { const module = await import('./commands/backup'); return [module.backupCommand, module.restoreCommand]; } },
   { names: ['doctor'], load: async () => { const module = await import('./commands/doctor'); return [module.doctorCommand]; } },
