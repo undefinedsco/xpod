@@ -114,6 +114,31 @@ dispatch tasks across machines without copying long-lived credentials.
      inside-Run callers carrying `xpod_inv_v1.*` invocation tokens; never pass
      human `xpod login` sessions to the invocation proxy or weaken its token boundary.
 
+## Decoupled Headless Runner & Device Management
+
+Use `xpod runner` to run a decoupled headless AI runner against a remote Pod using
+only the `api` module (no local CSS or Pod storage):
+
+- Start the headless runner (foreground by default; `--port` never defaults to 3000):
+  `xpod runner start [--cloud <gatewayUrl>] [--data <dir>] [--device-id <id>] [--port <n>] [--foreground|--no-foreground] [--json]`
+- Inspect local runner state, `deviceId`, and detected ACP CLIs (`pi`, `agy`, `claude`, `codex`, `codebuddy`, `dsh`):
+  `xpod runner status [--data <dir>] [--json]`
+
+Use `xpod device` to inspect, pair, configure, and disconnect devices bound to your Pod:
+
+- Inspect local health, execution catalogue, task credentials, and Cloud Pod bindings:
+  `xpod device status [--url <localUrl>] [--cloud <cloudUrl>] [--pod-url <podUrl>] [--json]`
+- List devices, confirmed pairings, pending requests, and registered candidates:
+  `xpod device list [--url <gatewayUrl>] [--pod-url <podUrl>] [--json]`
+- Pair this machine to your Cloud Pod (`--role workstation|controller|observer`):
+  `xpod device connect [--cloud <cloudUrl>] [--local <localUrl>] [--pod-url <podUrl>] [--device-id <id>] [--role <role>] [--label <name>] [--activate-grant] [--wait] [--json]`
+- Approve/confirm a pending pairing UUID, device ID, or 8-char device login code:
+  `xpod device approve <target> [--url <cloudUrl>] [--pod-url <podUrl>] [--device-id <id>] [--json]`
+- Revoke and remove a device pairing (aliases: `unpair`, `remove`):
+  `xpod device disconnect <target> [--url <cloudUrl>] [--pod-url <podUrl>] [--json]`
+- Inspect or configure the local ACP subagent concurrency limit (`auto` or integer `1`–`64`):
+  `xpod device concurrency [auto|<1..64>] [--url <localUrl>] [--pod-url <podUrl>] [--json]`
+
 ## Host Harness Session Scanning & LinX Pod Sync
 
 Use `xpod sessions` to scan local AI coding harness logs (Claude Code, Codex,
