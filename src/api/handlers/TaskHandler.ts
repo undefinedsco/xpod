@@ -10,6 +10,7 @@ import { taskExecutionDevice, type TaskRecordData } from '../tasks/store';
 import type { ManualTaskRunInvocation, MaterializedTaskRun } from '../tasks/TaskMaterializer';
 import type { AgentRole } from '../runs/AgentRuntimeTypes';
 import type { RunRecordData, RunStore } from '../runs/store';
+import type { RunLiveStepBuffer } from '../runs/RunLiveStepBuffer';
 import { cancelRun } from '../runs/RunCancellation';
 import { parseRunnerReference, type DeviceTaskExecutors } from '../runs/AgentRuntimeTypes';
 import { sendPodAccessFailure } from './PodAccessFailureResponse';
@@ -18,6 +19,7 @@ import type { LocalTaskEventInput, TaskEventReference } from '../tasks/LocalTask
 export interface TaskHandlerOptions {
   taskService: TaskService<StoreContext>;
   runStore: RunStore<StoreContext>;
+  liveStepBuffer?: RunLiveStepBuffer;
   listTaskExecutors?(context: StoreContext): Promise<DeviceTaskExecutors | undefined>;
   resolveDeviceTaskCreation?(context: StoreContext, deviceId: string): Promise<{
     service: TaskService<StoreContext>; context: StoreContext; binding: TaskAgentBinding;
@@ -218,11 +220,16 @@ export function registerTaskRoutes(server: ApiServer, options: TaskHandlerOption
     if (!task) throw new Error('Task not found for this run');
     return { taskId: task.id, run: projectRun(run) };
   }));
-  server.get('/api/tasks/steps', guarded(async (request, context) => ({
-    steps: (await options.runStore.loadRunSteps(idOf(request), context)).map(step => ({
-      id: step.id, type: step.type, message: step.message, createdAt: step.createdAt,
-    })),
-  })));
+  server.get('/api/tasks/steps', guarded(async (request, context, owner) => {
+    const runId = idOf(request);
+    const steps = options.liveStepBuffer?.get(runId, owner)
+      ?? await options.runStore.loadRunSteps(runId, context);
+    return {
+      steps: steps.map(step => ({
+        id: step.id, type: step.type, message: step.message, createdAt: step.createdAt,
+      })),
+    };
+  }));
   server.post('/api/tasks/stop', guarded(async (request, context, owner) => {
     const run = await cancelRun({
       store: options.runStore, runId: idOf(request), context,

@@ -77,6 +77,43 @@ or agent-facing workflows that depend on the CLI.
 - Update tests with the command-surface change. Existing AI-specific
   `config` tests should not keep the old top-level meaning alive.
 
+## Multi-Device Mesh Onboarding & External Harness Dispatch
+
+Use this workflow when bringing a second machine onto the same Xpod account or
+letting an external harness (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
+dispatch tasks across machines without copying long-lived credentials.
+
+1. **Install & verify the standalone CLI** (zero Node/Bun prerequisite, SHA-256 verified):
+   - Preview without writing: `sh scripts/install-xpod.sh --dry-run`
+   - Install with optional digest pin:
+     `XPOD_EXPECTED_SHA256=<64-hex> curl -fsSL https://raw.githubusercontent.com/undefinedsco/xpod/main/scripts/install-xpod.sh | sh`
+   - Optional overrides: `XPOD_RELEASE_TAG`, `XPOD_INSTALL_DIR`, `XPOD_INSTALL_BASE_URL`.
+2. **Sign in on Machine 1**:
+   - Interactive / browser: `xpod login` (or headless: `xpod login --device`).
+   - Verify active identity: `xpod auth status --json`.
+3. **Enroll Machine 2** (never copy Machine 1's `$SOLID_HOME/auth/credentials.json`):
+   - **Path A — SSH push-install & auto-approve**:
+     - Preview plan: `xpod mesh enroll <user@host> --dry-run --json`
+     - Execute: `xpod mesh enroll <user@host> --device-name "<name>"`
+     - Installs/verifies `xpod`, sends a short-lived single-use invite over SSH stdin
+       (never on remote argv), mints a **separate revocable** per-device credential
+       via Machine 1's account session, and approves the join automatically.
+   - **Path B — No-SSH single-use invite**:
+     - On Machine 1: `xpod mesh invite --device-name "<name>" --expires-in 600`
+     - The server stores only the SHA-256 hash of the single-use invite token.
+     - Paste the printed `xpod mesh join --url ... --invite ...` command on Machine 2
+       (or pipe via `--invite-stdin`), then approve the emitted short code as the
+       inviting owner.
+4. **Discover executors and dispatch from an external harness (human session)**:
+   - List verified execution devices, runners, and workspaces:
+     `xpod task executors --json`
+   - Create and immediately start a device-bound task (calls `POST /api/tasks` +
+     `POST /api/tasks/run` with `X-Xpod-Pod-Url`):
+     `xpod task run --device <deviceId> --runner <pi:pi|acp:agy> --workspace <file:///...> --instruction '<task>' --json`
+   - Keep `xpod task dispatch` (`PATCH <podUrl>/.data/task/index.ttl`) strictly for
+     inside-Run callers carrying `xpod_inv_v1.*` invocation tokens; never pass
+     human `xpod login` sessions to the invocation proxy or weaken its token boundary.
+
 ## Verification
 
 - Run `bun run build:ts` after TypeScript CLI changes.

@@ -20,7 +20,7 @@ import {
 import { TaskStatus, TaskTriggerKind } from '../tasks/schema';
 import type { CreateTaskInput, CreateTaskResult } from '../tasks/TaskService';
 import { taskExecutionDevice, type TaskRecordData, type TaskStore } from '../tasks/store';
-import type { AgentRole } from './AgentRuntimeTypes';
+import { parseRunnerReference, usesXpodModels, type AgentRole } from './AgentRuntimeTypes';
 import { resolveSwarmWorkerToolPolicy, SwarmTierRegistry } from './SwarmTierPolicy';
 import {
   buildCodeGateEvidenceRecord,
@@ -391,13 +391,24 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       ...SUPERAGENT_ORCHESTRATION_TOOL_NAMES,
     ]));
 
-    // Resolve logical Swarm model tier (`deepseek` / `hydrogen` / `fast` / etc.)
-    // against the user's actual configured Pod AI Gateway model catalog.
+    const rawParentRunner = parentTask?.runner?.trim();
+    const inheritedWorkerRunner = rawParentRunner && !rawParentRunner.startsWith('acp:') ? rawParentRunner : undefined;
+    const effectiveRunner = input.runner?.trim() || inheritedWorkerRunner || this.options.defaultWorkerRunner?.trim() || 'pi:pi';
+    const parsedRunner = parseRunnerReference(effectiveRunner);
+    // Vendor-managed ACP executors (e.g. `acp:agy`, `acp:claude`, `acp:codex`)
+    // own their live model catalogs via `session/new`. Do not resolve their
+    // `modelTier` against the Pod AI Gateway's `/v1/models` list; preserve the
+    // requested model and tier so the ACP runtime resolves against live models.
+    const usesVendorModelCatalog = parsedRunner?.protocol === 'acp' && parsedRunner.type !== 'pi' && !usesXpodModels(parsedRunner.type);
+
+    // Resolve logical Swarm model tier (`deepseek` / `hydrogen` / `helium` / etc.)
+    // against the user's actual configured Pod AI Gateway model catalog when
+    // targeting an Xpod-model runner.
     const requestedModel = input.model?.trim() || undefined;
     const requestedTier = input.modelTier?.trim() || swarmPolicy?.defaultTier;
     let resolvedModel = requestedModel;
     let resolvedTier = requestedTier;
-    if (this.options.listAvailableModels && (requestedTier || (requestedModel && this.swarmTierRegistry.get(requestedModel)))) {
+    if (!usesVendorModelCatalog && this.options.listAvailableModels && (requestedTier || (requestedModel && this.swarmTierRegistry.get(requestedModel)))) {
       try {
         const availableModels = await this.options.listAvailableModels(executionContext);
         const match = this.swarmTierRegistry.resolveModel({
@@ -430,13 +441,11 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       : 'superagent';
 
     const taskService = this.getTaskServiceFn();
-    const rawParentRunner = parentTask?.runner?.trim();
-    const inheritedWorkerRunner = rawParentRunner && !rawParentRunner.startsWith('acp:') ? rawParentRunner : undefined;
     const created = await taskService.createTask({
       title: input.title?.trim() || `Worker task (${input.targetAgentId})`,
       prompt,
       workspace: input.workspace,
-      runner: input.runner?.trim() || inheritedWorkerRunner || this.options.defaultWorkerRunner?.trim() || 'pi:pi',
+      runner: effectiveRunner,
       ...(input.executionDeviceId !== undefined ? { executionDeviceId: input.executionDeviceId } : {}),
       triggerKind: TaskTriggerKind.ONCE,
       authBinding,
