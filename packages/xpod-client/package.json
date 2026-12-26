@@ -1,6 +1,6 @@
 {
   "name": "@undefineds.co/xpod-client",
-  "version": "0.1.0-preview.8",
+  "version": "0.1.0-preview.9",
   "description": "Shared Xpod authentication and Pod HTTP runtime client",
   "license": "MIT",
   "type": "module",

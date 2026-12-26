@@ -12,13 +12,11 @@ import {
   resolveHomeDir,
   resolveMaxMessages,
   resolveScanLimit,
-} from '../fs-utils';
-import type {
-  HostHarnessScanOptions,
-  HostHarnessSessionMessage,
-  HostHarnessSessionScanner,
-  HostHarnessSessionSummary,
-} from '../types';
+  type HostHarnessScanOptions,
+  type HostHarnessSessionMessage,
+  type HostHarnessSessionScanner,
+  type HostHarnessSessionSummary,
+} from '@undefineds.co/xpod-client';
 
 export class OpenCodeSessionScanner implements HostHarnessSessionScanner {
   readonly id = 'opencode';

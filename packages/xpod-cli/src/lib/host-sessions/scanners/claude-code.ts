@@ -13,13 +13,11 @@ import {
   resolveHomeDir,
   resolveMaxFileBytes,
   resolveScanLimit,
-} from '../fs-utils';
-import type {
-  HostHarnessScanOptions,
-  HostHarnessSessionMessage,
-  HostHarnessSessionScanner,
-  HostHarnessSessionSummary,
-} from '../types';
+  type HostHarnessScanOptions,
+  type HostHarnessSessionMessage,
+  type HostHarnessSessionScanner,
+  type HostHarnessSessionSummary,
+} from '@undefineds.co/xpod-client';
 
 const SKIPPED_TYPES = new Set([
   'queue-operation',
