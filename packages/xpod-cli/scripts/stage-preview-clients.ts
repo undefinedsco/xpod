@@ -39,6 +39,7 @@ export function stagePreviewClients(repoRoot: string, stage: string): void {
           if (node.text === '@undefineds.co/xpod-cli/client') target = path.join(cli, 'client.ts');
           if (node.text === '@undefineds.co/xpod-cli/host') target = path.join(cli, 'host.ts');
           if (node.text === '@undefineds.co/xpod-cli/output') target = path.join(cli, 'lib/output.ts');
+          if (node.text === '@undefineds.co/xpod-cli/host-sessions') target = path.join(cli, 'lib/host-sessions/index.ts');
           if (node.text.startsWith('@undefineds.co/xpod-afs/')) target = path.join(afs, node.text.slice('@undefineds.co/xpod-afs/'.length));
           if (target) {
             let relative = path.relative(directory, target).split(path.sep).join('/');

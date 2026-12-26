@@ -1,6 +1,6 @@
 {
   "name": "@undefineds.co/xpod-cli",
-  "version": "0.1.0-preview.14",
+  "version": "0.1.0-preview.15",
   "description": "Xpod command-line client with on-demand capability modules",
   "license": "MIT",
   "type": "module",
@@ -60,6 +60,11 @@
       "types": "./dist/client-types/lib/output.d.ts",
       "import": "./dist/output.mjs"
     },
+    "./host-sessions": {
+      "types": "./dist/client-types/lib/host-sessions/index.d.ts",
+      "import": "./dist/host-sessions.mjs",
+      "require": "./dist/host-sessions.cjs"
+    },
     "./host": {
       "types": "./dist/client-types/host.d.ts",
       "import": "./dist/host.mjs",
@@ -84,6 +89,9 @@
       ],
       "output": [
         "dist/client-types/lib/output.d.ts"
+      ],
+      "host-sessions": [
+        "dist/client-types/lib/host-sessions/index.d.ts"
       ],
       "host": [
         "dist/client-types/host.d.ts"
