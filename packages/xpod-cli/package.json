@@ -62,7 +62,8 @@
     },
     "./host-sessions": {
       "types": "./dist/client-types/lib/host-sessions/index.d.ts",
-      "import": "./dist/host-sessions.mjs"
+      "import": "./dist/host-sessions.mjs",
+      "require": "./dist/host-sessions.cjs"
     },
     "./host": {
       "types": "./dist/client-types/host.d.ts",

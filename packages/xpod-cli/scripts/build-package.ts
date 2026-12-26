@@ -64,25 +64,31 @@ collectJavascriptNotices({ dependencyRoots, metafile: canonicalOutputMetadata, s
   target: PORTABLE_JAVASCRIPT_TARGET, cli: path.join(output, 'output.mjs'), bunVersion: process.versions.bun ?? 'unknown',
   generated: path.join(packageRoot, 'licenses/javascript/generated', process.versions.bun ?? 'unknown'), generatedProfile: 'output-esm' });
 // Pure host-sessions adapter: scanners, redaction, continuation, and worker loop without module-library dynamic loads.
-const hostSessionsMetadata = path.join(packageRoot, '.test-data/build/host-sessions-inputs.json');
-const hostSessionsBuild = spawnSync('bun', ['build', '--target=node', '--format=esm', '--external=@undefineds.co/xpod-client',
-  `--metafile=${hostSessionsMetadata}`, '--outfile', path.join(output, 'host-sessions.mjs'), path.join(packageRoot, 'src/lib/host-sessions/index.ts')],
-  { cwd: packageRoot, stdio: 'inherit', env: bunBundleEnvironment(process.env) });
-if (hostSessionsBuild.error || hostSessionsBuild.status !== 0) throw new Error('Public host-sessions build failed');
-const canonicalHostSessionsMetadata = hostSessionsMetadata.replace(/\.json$/u, '.canonical.json');
-writeFileSync(canonicalHostSessionsMetadata, canonicalBuildMetafile(readFileSync(hostSessionsMetadata)));
-const hostSessionsInputs = Object.keys(JSON.parse(readFileSync(canonicalHostSessionsMetadata, 'utf8')).inputs);
-if (hostSessionsInputs.some(file => {
-  const absolute = path.resolve(packageRoot, file);
-  const relative = path.relative(packageRoot, absolute).replaceAll(path.sep, '/');
-  return !/^src\/lib\/host-sessions\/(?:[^/]+|scanners\/[^/]+)\.ts$/.test(relative);
-})) {
-  throw new Error('Public host-sessions unexpectedly depends on files outside src/lib/host-sessions');
+// Emit both ESM (used by xpod-api) and CJS (used by legacy root package compiled to CJS).
+for (const [format, filename, metaName, noticesDir, generatedProfile] of [
+  ['esm', 'host-sessions.mjs', 'host-sessions-inputs.json', 'licenses/host-sessions', 'output-esm'],
+  ['cjs', 'host-sessions.cjs', 'host-sessions-cjs-inputs.json', 'licenses/host-sessions-cjs', 'build-tools-cjs'],
+] as const) {
+  const metaPath = path.join(packageRoot, '.test-data/build', metaName);
+  const built = spawnSync('bun', ['build', '--target=node', `--format=${format}`, '--external=@undefineds.co/xpod-client',
+    `--metafile=${metaPath}`, '--outfile', path.join(output, filename), path.join(packageRoot, 'src/lib/host-sessions/index.ts')],
+    { cwd: packageRoot, stdio: 'inherit', env: bunBundleEnvironment(process.env) });
+  if (built.error || built.status !== 0) throw new Error(`Public host-sessions ${format.toUpperCase()} build failed`);
+  const canonicalMetaPath = metaPath.replace(/\.json$/u, '.canonical.json');
+  writeFileSync(canonicalMetaPath, canonicalBuildMetafile(readFileSync(metaPath)));
+  const inputs = Object.keys(JSON.parse(readFileSync(canonicalMetaPath, 'utf8')).inputs);
+  if (inputs.some(file => {
+    const absolute = path.resolve(packageRoot, file);
+    const relative = path.relative(packageRoot, absolute).replaceAll(path.sep, '/');
+    return !/^src\/lib\/host-sessions\/(?:[^/]+|scanners\/[^/]+)\.ts$/.test(relative);
+  })) {
+    throw new Error(`Public host-sessions ${format.toUpperCase()} unexpectedly depends on files outside src/lib/host-sessions`);
+  }
+  collectJavascriptNotices({ dependencyRoots, metafile: canonicalMetaPath, stageRoot: packageRoot, repoRoot,
+    destination: path.join(output, noticesDir), sharedObjectRoot: path.join(output, 'licenses/core/objects'),
+    target: PORTABLE_JAVASCRIPT_TARGET, cli: path.join(output, filename), bunVersion: process.versions.bun ?? 'unknown',
+    generated: path.join(packageRoot, 'licenses/javascript/generated', process.versions.bun ?? 'unknown'), generatedProfile });
 }
-collectJavascriptNotices({ dependencyRoots, metafile: canonicalHostSessionsMetadata, stageRoot: packageRoot, repoRoot,
-  destination: path.join(output, 'licenses/host-sessions'), sharedObjectRoot: path.join(output, 'licenses/core/objects'),
-  target: PORTABLE_JAVASCRIPT_TARGET, cli: path.join(output, 'host-sessions.mjs'), bunVersion: process.versions.bun ?? 'unknown',
-  generated: path.join(packageRoot, 'licenses/javascript/generated', process.versions.bun ?? 'unknown'), generatedProfile: 'output-esm' });
 const declarations = spawnSync('bun', ['x', '--no-install', 'tsc', '-p', 'tsconfig.client.json'], { cwd: packageRoot, stdio: 'inherit' });
 if (declarations.status !== 0) throw new Error('Client declarations failed');
 for (const entryName of ['client', 'host']) {
