@@ -24,6 +24,33 @@ import { resolveDataResource, type RunRecordData } from './store';
 import type { ScheduledLocalRunReceipt } from './ScheduledLocalRun';
 import { dropAbandonedSuperAgentControl } from './SuperAgentControlAccess';
 import { formatAcpSuperAgentPrompt, type OpenSuperAgentControl } from './SuperAgentControlContext';
+import { isSwarmWorkerRole, type SwarmWorkerRole } from './SwarmTierPolicy';
+
+/** Non-secret worker execution preferences extracted from a Task's metadata. */
+export interface AcpWorkerTaskPolicy {
+  readonly model?: string;
+  readonly modelTier?: string;
+  readonly swarmRole?: SwarmWorkerRole;
+  readonly ownedPaths?: readonly string[];
+}
+
+export function extractAcpWorkerTaskPolicy(metadata: Record<string, unknown> | undefined): AcpWorkerTaskPolicy | undefined {
+  if (!metadata) return undefined;
+  const model = typeof metadata.model === 'string' && metadata.model.trim().length > 0 ? metadata.model.trim() : undefined;
+  const modelTier = typeof metadata.modelTier === 'string' && metadata.modelTier.trim().length > 0 ? metadata.modelTier.trim() : undefined;
+  const swarmRole = isSwarmWorkerRole(metadata.swarmRole) ? metadata.swarmRole : undefined;
+  const rawOwned = Array.isArray(metadata.ownedPaths)
+    ? metadata.ownedPaths
+    : typeof metadata.ownedPaths === 'string' ? [ metadata.ownedPaths ] : [];
+  const ownedPaths = rawOwned.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0).map(entry => entry.trim());
+  if (!model && !modelTier && !swarmRole && ownedPaths.length === 0) return undefined;
+  return {
+    ...(model ? { model } : {}),
+    ...(modelTier ? { modelTier } : {}),
+    ...(swarmRole ? { swarmRole } : {}),
+    ...(ownedPaths.length > 0 ? { ownedPaths } : {}),
+  };
+}
 
 /** Only an upper bound; the request that is waited for ends earlier by itself. */
 const SIGN_IN_WAIT_MS = 60 * 60_000;
@@ -71,6 +98,12 @@ export interface LocalAcpRunDeviceOptions {
     resolveContext(signal: AbortSignal): Promise<StoreContext | undefined>;
     signal: AbortSignal;
   }): Promise<OpenRunModelAccess | undefined>;
+  /** Resolves non-secret worker policy (`model`, `modelTier`, `swarmRole`, `ownedPaths`) from the Task. */
+  resolveTaskPolicy?(input: {
+    taskId: string;
+    context: StoreContext;
+    signal: AbortSignal;
+  }): Promise<AcpWorkerTaskPolicy | undefined>;
 }
 
 interface ActiveAcpRun {
@@ -460,6 +493,13 @@ export class LocalAcpRunDevice {
           resolveContext: this.options.resolveContext, signal: active.controller.signal,
         });
         const superAgentControl = control?.binding;
+        const taskPolicy = !superAgentControl && accepted.seed.task && this.options.resolveTaskPolicy
+          ? await this.options.resolveTaskPolicy({
+              taskId: accepted.seed.task,
+              context,
+              signal: active.controller.signal,
+            }).catch(() => undefined)
+          : undefined;
         if (usesXpodModels(runner.type)) {
           modelAccess = await this.options.openModelAccess?.({
             runId: accepted.runId, taskId: accepted.seed.task, threadId: accepted.seed.thread, scope: this.options.scope,
@@ -477,7 +517,16 @@ export class LocalAcpRunDevice {
         let failureReason: AgentRuntimeFailureReason | undefined;
         for await (const event of this.options.registry.start({
           runId: accepted.runId, threadId: accepted.seed.thread, taskId: accepted.seed.task, prompt, conversation: [],
-          config: { workspace: accepted.seed.workspace, runner, ...(superAgentControl ? { agentRole: 'superagent' } : {}) },
+          config: {
+            workspace: accepted.seed.workspace,
+            runner,
+            ...(superAgentControl ? { agentRole: 'superagent' } : {
+              ...(taskPolicy?.model ? { model: taskPolicy.model } : {}),
+              ...(taskPolicy?.modelTier ? { modelTier: taskPolicy.modelTier } : {}),
+              ...(taskPolicy?.swarmRole ? { agentRole: 'worker', swarmRole: taskPolicy.swarmRole } : {}),
+              ...(taskPolicy?.ownedPaths?.length ? { ownedPaths: taskPolicy.ownedPaths } : {}),
+            }),
+          },
           context, signal: active.controller.signal,
           localExecution: { scope: this.options.scope, requestId, attemptId,
             confirmTurnCompleted: () => { completed = true; },

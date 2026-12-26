@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getLoggerFor } from 'global-logger-factory';
-import type { AcpPermissionBridge, AcpPermissionOutcome, AcpPermissionRequest } from '../chatkit/runtime/AcpAgentRuntime';
+import type { AcpPermissionBridge, AcpPermissionOption, AcpPermissionOutcome, AcpPermissionRequest } from '../chatkit/runtime/AcpAgentRuntime';
+import { isPathWithinOwnedPaths } from './DeterministicCodeGate';
 
 /**
  * Routine work inside one Run's own workspace that the device owner chose not
@@ -338,6 +339,142 @@ export function withWorkspaceRoots(bridge: AcpPermissionBridge, roots: RoutineWo
       responseWritten: (request: AcpPermissionRequest, outcome: AcpPermissionOutcome) =>
         bridge.responseWritten!(forwarded.get(request) ?? request, outcome),
     }),
+  };
+}
+
+/**
+ * Pick the safest protocol rejection outcome from the options an ACP agent offered.
+ */
+export function safeAcpPermissionOutcome(options: readonly AcpPermissionOption[]): AcpPermissionOutcome {
+  const reject =
+    options.find((option) => option.kind === 'reject_once') ??
+    options.find((option) => option.kind === 'reject_always') ??
+    options.find((option) => option.kind !== 'allow_once' && option.kind !== 'allow_always' && /reject|deny|no/i.test(option.name ?? ''));
+  if (reject) {
+    return { outcome: 'selected', optionId: reject.optionId };
+  }
+  return { outcome: 'cancelled' };
+}
+
+const READ_ONLY_DENIED_KINDS = new Set([ 'edit', 'delete', 'move' ]);
+
+const READ_ONLY_DENIED_TOOLS = new Set([
+  'write', 'edit', 'multiedit', 'multi_edit', 'patch', 'delete_file', 'delete', 'move',
+  'create_file', 'write_file', 'edit_file', 'write_to_file',
+  'replace_file_content', 'multi_replace_file_content', 'apply_patch',
+]);
+
+const MUTATING_SHELL_COMMANDS = new Set([
+  'rm', 'mv', 'cp', 'mkdir', 'rmdir', 'touch', 'chmod', 'chown', 'tee', 'truncate', 'dd', 'ln', 'patch',
+]);
+
+function isWriteFileToolCall(toolCall: unknown): boolean {
+  if (!isRecord(toolCall)) return false;
+  const kind = typeof toolCall.kind === 'string' ? toolCall.kind.trim().toLowerCase() : '';
+  if (READ_ONLY_DENIED_KINDS.has(kind)) return true;
+  const title = typeof toolCall.title === 'string' ? toolCall.title.trim().toLowerCase() : '';
+  const name = typeof toolCall.name === 'string' ? toolCall.name.trim().toLowerCase() : '';
+  if (READ_ONLY_DENIED_TOOLS.has(title) || READ_ONLY_DENIED_TOOLS.has(name)) return true;
+  const op = toolOperation(toolCall);
+  return op?.operation === 'write';
+}
+
+function isMutatingShellCommand(command: string): boolean {
+  const limits = new Set<ToolCallLimit>();
+  for (const words of looseCommandWords(command)) {
+    const [ name, ...args ] = words;
+    if (!name) continue;
+    if (MUTATING_SHELL_COMMANDS.has(name)) return true;
+    if (name === 'sed' && args.some(arg => /^-[a-zA-Z]*i|^--in-place/u.test(arg))) return true;
+    if (name === 'perl' && args.some(arg => /^-[a-zA-Z]*i/u.test(arg))) return true;
+    if (name === 'git' && args.some(arg => arg === 'apply' || arg === 'am' || arg === 'checkout' || arg === 'restore' || arg === 'clean' || arg === 'reset')) return true;
+    hardCommandLimits(words, limits);
+  }
+  if (limits.has('git-write') || limits.has('install')) return true;
+  // Detect output file redirection other than `2>&1` or `[12]?>/dev/null`.
+  const withoutSafeRedirects = command.replace(/(?:2>&1|[12]?>\s*\/dev\/null)(?=\s|$|[|;&])/gu, '');
+  if (/>/u.test(withoutSafeRedirects)) return true;
+  return false;
+}
+
+/**
+ * Whether an ACP tool call attempts to modify files, dependencies or git state.
+ */
+export function isMutatingAcpToolCall(toolCall: unknown): boolean {
+  if (!isRecord(toolCall)) return false;
+  if (isWriteFileToolCall(toolCall)) return true;
+  const input = isRecord(toolCall.rawInput) ? toolCall.rawInput : {};
+  const command = firstString(input, P.commandFields);
+  if (command !== undefined && isMutatingShellCommand(command)) return true;
+  return false;
+}
+
+/**
+ * Fail-closed permission wrapper for read-only Swarm workers (`verifier`, `scout`).
+ * Denies write/edit/delete/move and mutating shell commands before reaching either
+ * routine auto-approvals or the caller's bridge.
+ */
+export function withReadOnlyWorkerPolicy(bridge?: AcpPermissionBridge): AcpPermissionBridge {
+  return {
+    async requestPermission(request: AcpPermissionRequest, signal: AbortSignal) {
+      if (isMutatingAcpToolCall(request.toolCall)) {
+        logger.info('Denied mutating tool call for read-only ACP worker');
+        return safeAcpPermissionOutcome(request.options);
+      }
+      if (!bridge) {
+        return safeAcpPermissionOutcome(request.options);
+      }
+      return bridge.requestPermission(request, signal);
+    },
+    ...(bridge?.responseWritten && { responseWritten: bridge.responseWritten.bind(bridge) }),
+  };
+}
+
+/**
+ * Fail-closed permission wrapper enforcing `ownedPaths` boundaries for ACP builder
+ * workers on file write/edit/delete/move tool calls.
+ */
+export function withOwnedPathsPolicy(
+  bridge: AcpPermissionBridge | undefined,
+  workspaceRoot: string,
+  ownedPaths: readonly string[],
+): AcpPermissionBridge {
+  const realWorkspace = realExisting(path.resolve(workspaceRoot));
+  return {
+    async requestPermission(request: AcpPermissionRequest, signal: AbortSignal) {
+      if (isWriteFileToolCall(request.toolCall)) {
+        const toolCall = request.toolCall as Record<string, unknown>;
+        const input = isRecord(toolCall.rawInput) ? toolCall.rawInput : {};
+        const locations = Array.isArray(toolCall.locations)
+          ? toolCall.locations.map(item => (isRecord(item) ? item.path : undefined))
+          : [];
+        const rawTargets = [ ...pathValues(input), ...locations ];
+        const targets = rawTargets.filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+        if (targets.length === 0 || targets.length !== rawTargets.length) {
+          logger.info('Denied write tool call with missing or invalid target path under ownedPaths policy');
+          return safeAcpPermissionOutcome(request.options);
+        }
+        for (const target of targets) {
+          const resolved = realExisting(path.resolve(realWorkspace, target));
+          const relative = path.relative(realWorkspace, resolved);
+          if (
+            !relative
+            || relative === '..'
+            || relative.startsWith(`..${path.sep}`)
+            || path.isAbsolute(relative)
+            || !isPathWithinOwnedPaths(relative, ownedPaths)
+          ) {
+            logger.info('Denied out-of-scope write tool call outside worker ownedPaths');
+            return safeAcpPermissionOutcome(request.options);
+          }
+        }
+      }
+      if (!bridge) {
+        return safeAcpPermissionOutcome(request.options);
+      }
+      return bridge.requestPermission(request, signal);
+    },
+    ...(bridge?.responseWritten && { responseWritten: bridge.responseWritten.bind(bridge) }),
   };
 }
 

@@ -16,6 +16,26 @@ export {
   MATRIX_STORAGE_BINDING_EVENT_TYPE,
   matrixUserIdForWebId,
 } from './MatrixIdentity';
+export {
+  InMemoryMatrixRoomInviteStore,
+  SqlMatrixRoomInviteStore,
+  computeInviteStatus,
+  generateInviteToken,
+  hashInviteToken,
+  toInvitePreview,
+  toInvitePublicView,
+  verifyInviteTokenHash,
+  type CreateRoomInviteInput,
+  type CreatedRoomInvite,
+  type MatrixInviteMemberType,
+  type MatrixInviteRedemptionStatus,
+  type MatrixInviteStatus,
+  type MatrixRoomInvitePreview,
+  type MatrixRoomInvitePublicView,
+  type MatrixRoomInviteRecord,
+  type MatrixRoomInviteRedemption,
+  type MatrixRoomInviteStore,
+} from './MatrixRoomInvites';
 export { encodeSyncCursor, parseSyncCursor, type MatrixSyncCursor } from './MatrixSyncCursor';
 export {
   createMatrixPodResolver,

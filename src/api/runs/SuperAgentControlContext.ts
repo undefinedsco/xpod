@@ -65,7 +65,7 @@ export function buildSuperAgentCliInstructions(options?: {
     ...(options?.podUrl ? [`- Authoritative Pod Root: ${options.podUrl}`] : []),
     '- Discover Pod schema & custom RDF tables: `xpod rdf sparql --schema [--scope <dir/>]`',
     '- Run read-only SPARQL queries: `xpod rdf sparql --scope <dir/> \'<SELECT/ASK query>\'`',
-    '- Dispatch a worker task: `xpod task dispatch --instruction \'...\' --target-agent <id> [--title \'...\'] [--owned-path <path>] [--depends-on <taskId>] [--supersedes <taskId>] [--swarm-role <builder|verifier|scout>] [--model-tier <deepseek|hydrogen|fast|balanced|strong>]`',
+    '- Dispatch a worker task: `xpod task dispatch --instruction \'...\' --target-agent <id> [--title \'...\'] [--owned-path <path>] [--depends-on <taskId>] [--supersedes <taskId>] [--swarm-role <builder|verifier|scout>] [--model-tier <deepseek|hydrogen|helium|neon|carbon|fast|balanced|strong>]`',
     '- Cancel a task run: `xpod task cancel <taskId> --reason \'...\' [--superseded-by <taskId>]`',
     '- Submit a structured review report: `xpod report submit --task <taskId> --verdict <approved|rejected|change_requested> --summary \'...\' [--run <runId>] [--evidence <iri>] [--finding \'...\'] [--next-action <action>]`',
   ];

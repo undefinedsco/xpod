@@ -24,6 +24,9 @@ export interface CliDeviceAuthSession {
   expiresAt: number;
   intervalSeconds: number;
   lastPolledAt?: number;
+  expectedWebId?: string;
+  expectedPodUrl?: string;
+  inviteId?: string;
   approvedPayload?: CliDeviceApprovedPayload;
 }
 
@@ -33,6 +36,9 @@ export interface CreateDeviceAuthInput {
   hostname?: string;
   expiresInSeconds?: number;
   intervalSeconds?: number;
+  expectedWebId?: string;
+  expectedPodUrl?: string;
+  inviteId?: string;
 }
 
 export type ConsumeDeviceTokenResult =
@@ -131,6 +137,9 @@ export class MemoryCliDeviceAuthStore implements CliDeviceAuthStore {
       createdAt: now,
       expiresAt: now + expiresInSeconds * 1_000,
       intervalSeconds,
+      ...(input.expectedWebId ? { expectedWebId: input.expectedWebId } : {}),
+      ...(input.expectedPodUrl ? { expectedPodUrl: input.expectedPodUrl } : {}),
+      ...(input.inviteId ? { inviteId: input.inviteId } : {}),
     };
 
     this.byDeviceCode.set(session.deviceCode, session);
@@ -267,6 +276,9 @@ export class RedisCliDeviceAuthStore implements CliDeviceAuthStore {
       createdAt: now,
       expiresAt: now + expiresInSeconds * 1_000,
       intervalSeconds,
+      ...(input.expectedWebId ? { expectedWebId: input.expectedWebId } : {}),
+      ...(input.expectedPodUrl ? { expectedPodUrl: input.expectedPodUrl } : {}),
+      ...(input.inviteId ? { inviteId: input.inviteId } : {}),
     };
     const normalized = normalizeUserCode(userCode);
     await this.redis
