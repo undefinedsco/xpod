@@ -28,14 +28,46 @@ All scanners implement a single interface (`HostHarnessSessionScanner`) and are 
 xpod sessions scan [--harness <ids>] [--cwd <path>] [--limit <n>] [--with-messages] [--max-messages <n>] [--json]
 
 # Sync redacted sessions + last 20 turns (default) into your Pod
-xpod sessions sync [--harness <ids>] [--cwd <path>] [--limit <n>] [--with-messages|--no-messages|--metadata-only] [--max-messages <n>] [--watch] [--interval <sec>] [--url <gateway>] [--pod-url <podUrl>] [--host-name <name>] [--device-id <id>] [--dry-run] [--json]
+# In --watch mode, also long-polls for remote continuation jobs by default (--no-accept-continue to disable)
+xpod sessions sync [--harness <ids>] [--cwd <path>] [--limit <n>] [--with-messages|--no-messages|--metadata-only] [--max-messages <n>] [--watch] [--interval <sec>] [--accept-continue|--no-accept-continue] [--url <gateway>] [--pod-url <podUrl>] [--host-name <name>] [--device-id <id>] [--dry-run] [--json]
 
 # List synced sessions from your Pod via GET /api/host-sessions
 xpod sessions list [--harness <id>] [--host <hostId>] [--limit <n>] [--url <gateway>] [--pod-url <podUrl>] [--json]
 
 # Continue a local host harness session directly (bypassing SuperAgent)
 xpod sessions continue <sessionId> <prompt> [--mode resume|fork] [--harness <id>] [--cwd <path>] [--active-window <sec>] [--sync] [--url <gateway>] [--pod-url <podUrl>] [--device-id <id>] [--dry-run] [--json]
+
+# Run the standalone remote continuation pull-worker on a host device
+xpod sessions worker [--device-id <id>] [--url <gateway>] [--pod-url <podUrl>] [--wait <sec>] [--max-concurrent <n>] [--once] [--json]
 ```
+
+## Phase 3: Cross-Device Host Session Continuation Bridge
+
+Location:
+- Server broker: `src/api/service/HostSessionContinueBroker.ts`
+- Server routes: `src/api/handlers/HostSessionSyncHandler.ts`
+- CLI pull-worker: `packages/xpod-cli/src/lib/host-sessions/worker.ts`
+
+When `POST /api/host-sessions/:threadId/continue` targets a session on another machine behind NAT, the gateway relays the job through an **in-memory, NAT-proof pull-queue** (`HostSessionContinueBroker`) without writing intermediate queue state to the Pod:
+
+1. **Same-host fast path** (non-cloud): when `localDeviceId` is configured and `deviceId` matches (or is empty), the server calls `executeContinuation()` directly from `@undefineds.co/xpod-cli/host`, preserving `409 session_busy` active-write conflict handling.
+2. **Remote pull-queue relay**:
+   - Bounded memory: `maxTotalJobs: 512`, `maxPendingPerOwner: 32`, `jobTtlMs: 5m`, `defaultWaitMs: 25s`, `maxWaitMs: 55s`.
+   - Zero Pod writes while queued or running.
+   - Tracks `lastSeenAt` per `deviceId` (`deviceOnline` = seen within `60s`).
+   - Caller may pass `waitMs` (`0..55000`, default `25000`):
+     - Completes within `waitMs` → **`200 OK`** with persisted turn (`threadId`, `threadIri`, `replyText`, `messagesWritten`, `userMessageIri`, `assistantMessageIri`, `jobId`, `bypassedSuperAgent: true`).
+     - Active-write conflict within `waitMs` → **`409 Conflict`** (`error: 'session_busy'`, `sessionStatus: 'active'`, `suggestion: 'fork_or_wait'`).
+     - Execution failure within `waitMs` → **`502 Bad Gateway`** with redacted error.
+     - Still `queued` or `running` after `waitMs` → **`202 Accepted`** with `{ status, jobId, pollPath: '/api/host-sessions/jobs/' + jobId, targetDeviceId, deviceOnline, bypassedSuperAgent: true }`. Even after `202` is returned, late worker completion still persists the turn into the Pod automatically via `drizzle-solid`.
+3. **Routes**:
+   - `GET /api/host-sessions/jobs/:jobId` — Solid owner auth only; returns `{ job }` (never exposes `claimToken`); cross-owner requests return `404`.
+   - `GET /api/host-sessions/device/jobs/next?deviceId=<id>&wait=<0..30>` — Dual auth (Solid owner session OR `XpodNode <deviceId>:<nodeToken>` verifying `nodeId === deviceId` and `ownedDeviceIds(job.ownerWebId)` includes `deviceId`); `Cache-Control: no-store`; atomically transitions `queued → running` and mints a single-use 32-byte base64url `claimToken`; aborts cleanly on client disconnect.
+   - `POST /api/host-sessions/device/jobs/:jobId/complete` — Same dual auth + `512 KiB` bounded JSON body; constant-time `timingSafeEqual` check on `claimToken` (`403` mismatch, `404` unknown/cross-owner, `409` already terminal).
+4. **Host worker integration**:
+   - `xpod sessions sync --watch` runs the pull-worker alongside the watch sync loop by default (`--accept-continue`, disable via `--no-accept-continue`).
+   - `xpod sessions worker` runs the pull-worker standalone with bounded concurrency (`--max-concurrent`, default `4`), `404`/transient backoff (`2s → 30s`), `--once`, and `AbortSignal` shutdown.
+   - `xpod runner start` (`HeadlessRunnerRuntime`) automatically starts `runHostSessionContinueWorkerLoop` when `cloudUrl` and `deviceId` are configured (with `nodeToken` or CLI credentials) and awaits graceful shutdown in `stop()`.
 
 ## Phase 2: Direct Session Continuation (`continueSession`)
 

@@ -147,12 +147,14 @@ LinX renders them natively:
 
 - Offline read-only scan:
   `xpod sessions scan [--harness <ids>] [--cwd <path>] [--limit <n>] [--with-messages] [--max-messages <n>] [--json]`
-- Sync redacted sessions (default `--with-messages`, last 20 turns; `--metadata-only` / `--no-messages` omits message bodies):
-  `xpod sessions sync [--harness <ids>] [--cwd <path>] [--limit <n>] [--with-messages|--no-messages|--metadata-only] [--max-messages <n>] [--watch] [--interval <sec>] [--url <gateway>] [--pod-url <podUrl>] [--host-name <name>] [--device-id <id>] [--dry-run] [--json]`
+- Sync redacted sessions (default `--with-messages`, last 20 turns; `--metadata-only` / `--no-messages` omits message bodies; `--watch` also accepts remote continuations unless `--no-accept-continue` is passed):
+  `xpod sessions sync [--harness <ids>] [--cwd <path>] [--limit <n>] [--with-messages|--no-messages|--metadata-only] [--max-messages <n>] [--watch] [--interval <sec>] [--accept-continue|--no-accept-continue] [--url <gateway>] [--pod-url <podUrl>] [--host-name <name>] [--device-id <id>] [--dry-run] [--json]`
 - List synced sessions from your Pod:
   `xpod sessions list [--harness <id>] [--host <hostId>] [--limit <n>] [--url <gateway>] [--pod-url <podUrl>] [--json]`
 - Continue a local host harness session directly (bypassing SuperAgent; guarded against active writes):
   `xpod sessions continue <sessionId> <prompt> [--mode resume|fork] [--harness <id>] [--cwd <path>] [--active-window <sec>] [--sync] [--url <gateway>] [--pod-url <podUrl>] [--device-id <id>] [--dry-run] [--json]`
+- Run the host-device pull-worker for remote cross-device session continuation jobs:
+  `xpod sessions worker [--device-id <id>] [--url <gateway>] [--pod-url <podUrl>] [--wait <sec>] [--max-concurrent <n>] [--once] [--json]`
 
 See `docs/host-harness-sessions.md` for the Harness→Device/Session hierarchy,
 worker toggle metadata (`surfaceRole: "worker"`, `hideableAsWorker: true`),

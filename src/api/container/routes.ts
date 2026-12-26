@@ -84,6 +84,7 @@ import { registerAiClientConfigurationRoutes } from '../handlers/AiClientConfigu
 import { registerDeviceNotificationRuntime, type DeviceNotificationRuntimeOptions } from '../handlers/DeviceNotificationRuntime';
 import { registerSystemNotificationRoutes } from '../handlers/SystemNotificationHandler';
 import { registerHostSessionRoutes } from '../handlers/HostSessionSyncHandler';
+import { HostSessionContinueBroker } from '../service/HostSessionContinueBroker';
 import { HostSessionContinueService } from '../service/HostSessionContinueService';
 import { HostSessionSyncService } from '../service/HostSessionSyncService';
 import { AiClientConfigurationService } from '../service/AiClientConfigurationService';
@@ -467,11 +468,28 @@ function registerSharedRoutes(
     podAccess: ownerPodAccess,
     podBaseUrlResolver: container.resolve('aiConnectionsPodBaseUrlResolver'),
   });
+  const hostSessionContinueBroker = new HostSessionContinueBroker({
+    localDeviceId: config.edition !== 'cloud' ? config.nodeId : undefined,
+  });
+  server.addShutdownHandler(() => hostSessionContinueBroker.close());
+  const hostSessionNodeAuth = config.edition === 'cloud'
+    ? new NodeTokenAuthenticator({ repository: nodeRepo })
+    : undefined;
+  const hostSessionOwnedDeviceIds = config.edition === 'cloud'
+    ? async (webId: string) => {
+      const owned = await podLookupRepository.findAllByWebId(webId);
+      return [...new Set(owned.flatMap((pod) => [pod.edgeNodeId, pod.nodeId]).filter((id): id is string => id !== undefined))];
+    }
+    : undefined;
   registerHostSessionRoutes(server, {
     service: hostSessionSyncService,
     continueService: new HostSessionContinueService({
       syncService: hostSessionSyncService,
+      broker: hostSessionContinueBroker,
     }),
+    broker: hostSessionContinueBroker,
+    nodeAuth: hostSessionNodeAuth,
+    ownedDeviceIds: hostSessionOwnedDeviceIds,
   });
   const aiConfigStore = new DrizzlePodAiConfigStore({
     podAccess: ownerPodAccess,
