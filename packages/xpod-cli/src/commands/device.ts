@@ -30,6 +30,7 @@ const PAIRINGS_PATH = '/v1/runs/device-pairings';
 const DEVICE_PAIRING_REQUESTS_PATH = '/v1/runs/device-pairing-requests';
 const DEVICE_AUTH_PATH = '/v1/auth/device';
 const TASK_EXECUTION_PATH = '/api/tasks/execution';
+const TASK_EXECUTION_CONCURRENCY_PATH = '/api/tasks/execution/concurrency';
 const TASK_CREDENTIALS_PATH = '/api/ai/task-credentials';
 const SERVICE_STATUS_PATH = '/service/status';
 
@@ -69,6 +70,17 @@ export interface DeviceWorkspaceSummary {
   workspace: string;
 }
 
+export interface DeviceConcurrencySummary {
+  limit: number;
+  defaultLimit: number;
+  mode: 'auto' | 'custom';
+  min: number;
+  max: number;
+  running: number;
+  waitingInput: number;
+  available: number;
+}
+
 export interface DeviceExecutionSummary {
   deviceId: string;
   piWorkspace?: string;
@@ -76,6 +88,16 @@ export interface DeviceExecutionSummary {
   acceptsManagedSchedules?: boolean;
   executors: DeviceExecutorSummary[];
   workspaces: DeviceWorkspaceSummary[];
+  concurrency?: DeviceConcurrencySummary;
+}
+
+export interface DeviceConcurrencyResult {
+  action: 'get' | 'set';
+  url: string;
+  podIri: string;
+  deviceId?: string;
+  requested?: 'auto' | number;
+  concurrency: DeviceConcurrencySummary;
 }
 
 export interface TaskCredentialMeta {
@@ -242,6 +264,12 @@ export interface DeviceDisconnectOptions extends DeviceClientDeps {
   podUrl?: string;
 }
 
+export interface DeviceConcurrencyOptions extends DeviceClientDeps {
+  value?: string;
+  url?: string;
+  podUrl?: string;
+}
+
 function redactSecrets(text: string): string {
   return text.replace(SECRET_VALUE_PATTERN, '[REDACTED]');
 }
@@ -385,6 +413,32 @@ function sanitizeServiceEntries(raw: unknown): ServiceStatusEntry[] {
   return entries;
 }
 
+function sanitizeConcurrency(raw: unknown): DeviceConcurrencySummary | undefined {
+  if (!isObjectRecord(raw)) {
+    return undefined;
+  }
+  if (raw.mode !== 'auto' && raw.mode !== 'custom') {
+    return undefined;
+  }
+  const fields = ['limit', 'defaultLimit', 'min', 'max', 'running', 'waitingInput', 'available'] as const;
+  for (const field of fields) {
+    const val = raw[field];
+    if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
+      return undefined;
+    }
+  }
+  return {
+    limit: raw.limit as number,
+    defaultLimit: raw.defaultLimit as number,
+    mode: raw.mode,
+    min: raw.min as number,
+    max: raw.max as number,
+    running: raw.running as number,
+    waitingInput: raw.waitingInput as number,
+    available: raw.available as number,
+  };
+}
+
 function sanitizeExecution(raw: unknown): DeviceExecutionSummary | undefined {
   const payload = isObjectRecord(raw) && 'execution' in raw ? raw.execution : raw;
   if (!isObjectRecord(payload) || typeof payload.deviceId !== 'string' || !payload.deviceId.trim()) {
@@ -414,6 +468,7 @@ function sanitizeExecution(raw: unknown): DeviceExecutionSummary | undefined {
       workspaces.push({ runner: item.runner, workspace: item.workspace });
     }
   }
+  const concurrency = sanitizeConcurrency(payload.concurrency);
   return {
     deviceId: payload.deviceId,
     ...(typeof payload.piWorkspace === 'string' ? { piWorkspace: payload.piWorkspace } : {}),
@@ -421,6 +476,7 @@ function sanitizeExecution(raw: unknown): DeviceExecutionSummary | undefined {
     ...(typeof payload.acceptsManagedSchedules === 'boolean' ? { acceptsManagedSchedules: payload.acceptsManagedSchedules } : {}),
     executors,
     workspaces,
+    ...(concurrency ? { concurrency } : {}),
   };
 }
 
@@ -1166,6 +1222,86 @@ export async function executeDeviceApprove(options: DeviceApproveOptions): Promi
   };
 }
 
+function parseConcurrencyArgument(raw: string): number | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === 'auto') {
+    return null;
+  }
+  if (/^\d+$/u.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isInteger(num) && num >= 1 && num <= 64) {
+      return num;
+    }
+  }
+  throw new CliCommandError(
+    'invalid_concurrency',
+    `Invalid concurrency value "${redactSecrets(raw)}". Expected "auto" or an integer between 1 and 64.`,
+    2,
+  );
+}
+
+export async function executeDeviceConcurrency(options: DeviceConcurrencyOptions = {}): Promise<DeviceConcurrencyResult> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const env = options.env ?? process.env;
+  const targetUrl = sanitizeLocalUrl({ url: options.url, env });
+  const { auth, podIri } = await resolveOwnerAuth(options, targetUrl, options.podUrl);
+
+  if (options.value === undefined) {
+    const execResult = await fetchExecution(fetchImpl, targetUrl, auth, podIri);
+    if (execResult.error) {
+      throw new CliCommandError(
+        'concurrency_unavailable',
+        `Failed to read ACP concurrency from ${targetUrl}: ${execResult.error}.`,
+        1,
+      );
+    }
+    if (!execResult.execution?.concurrency) {
+      throw new CliCommandError(
+        'concurrency_unavailable',
+        `Gateway at ${targetUrl} did not report ACP concurrency status.`,
+        1,
+      );
+    }
+    return {
+      action: 'get',
+      url: targetUrl,
+      podIri,
+      deviceId: execResult.execution.deviceId,
+      concurrency: execResult.execution.concurrency,
+    };
+  }
+
+  const maxConcurrentRuns = parseConcurrencyArgument(options.value);
+  const response = await fetchJson(fetchImpl, `${targetUrl}${TASK_EXECUTION_CONCURRENCY_PATH}`, {
+    method: 'PATCH',
+    headers: ownerHeaders(auth, podIri, true),
+    body: JSON.stringify({ maxConcurrentRuns }),
+  });
+  if (!response.ok) {
+    throw new CliCommandError(
+      response.status === 400 ? 'invalid_concurrency' : 'concurrency_update_failed',
+      `Failed to update ACP concurrency on ${targetUrl}: ${response.error ?? `HTTP ${response.status}`}.`,
+      response.status === 400 ? 2 : 1,
+      { status: response.status },
+    );
+  }
+  const concurrency = isObjectRecord(response.data) ? sanitizeConcurrency(response.data.concurrency) : undefined;
+  if (!concurrency) {
+    throw new CliCommandError(
+      'concurrency_update_failed',
+      `Gateway at ${targetUrl} returned an invalid concurrency response.`,
+      1,
+    );
+  }
+  return {
+    action: 'set',
+    url: targetUrl,
+    podIri,
+    requested: maxConcurrentRuns === null ? 'auto' : maxConcurrentRuns,
+    concurrency,
+  };
+}
+
 export async function executeDeviceDisconnect(options: DeviceDisconnectOptions): Promise<DeviceDisconnectResult> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const target = options.target.trim();
@@ -1264,6 +1400,10 @@ function printDeviceStatus(result: DeviceStatusResult): void {
     }
     if (result.execution.executors.length > 0) {
       lines.push(`  Executors: ${result.execution.executors.map((e) => e.runner).join(', ')}`);
+    }
+    if (result.execution.concurrency) {
+      const c = result.execution.concurrency;
+      lines.push(`  Concurrency: ${c.running} running, ${c.waitingInput} waiting_input, limit ${c.limit} (${c.mode}, default ${c.defaultLimit}, range ${c.min}-${c.max})`);
     }
   } else if (result.executionError) {
     lines.push('');
@@ -1529,9 +1669,56 @@ const deviceDisconnectCommand: CommandModule<object, DeviceDisconnectArgs> = {
   },
 };
 
+function printDeviceConcurrency(result: DeviceConcurrencyResult): void {
+  const c = result.concurrency;
+  const lines = [
+    `ACP concurrency (${result.url}):`,
+    `  Mode:          ${c.mode}`,
+    `  Limit:         ${c.limit} (default ${c.defaultLimit}, range ${c.min}-${c.max})`,
+    `  Running:       ${c.running}`,
+    `  Waiting input: ${c.waitingInput}`,
+    `  Available:     ${c.available}`,
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+interface DeviceConcurrencyArgs {
+  value?: string;
+  url?: string;
+  'pod-url'?: string;
+  json: boolean;
+}
+
+const deviceConcurrencyCommand: CommandModule<object, DeviceConcurrencyArgs> = {
+  command: 'concurrency [value]',
+  describe: 'Inspect or configure the local ACP subagent concurrency limit ("auto" or 1-64)',
+  builder: (yargs) =>
+    yargs
+      .positional('value', { type: 'string', description: 'Set limit to "auto" or an integer between 1 and 64' })
+      .option('url', { alias: 'u', type: 'string', description: 'Local Xpod gateway URL' })
+      .option('pod-url', { type: 'string', description: 'Solid Pod URL override' })
+      .option('json', { type: 'boolean', default: false, description: 'Output CLI JSON envelope' }),
+  handler: async (argv) => {
+    try {
+      const result = await executeDeviceConcurrency({
+        value: argv.value,
+        url: argv.url,
+        podUrl: argv['pod-url'],
+      });
+      if (argv.json) {
+        writeJsonResult(result, 'device_concurrency');
+        return;
+      }
+      printDeviceConcurrency(result);
+    } catch (error) {
+      handleCliError(error, argv.json);
+    }
+  },
+};
+
 export const deviceCommand: CommandModule<object, { json?: boolean }> = {
   command: 'device',
-  describe: 'Inspect, connect, approve, and disconnect devices paired with your Pod',
+  describe: 'Inspect, connect, approve, configure, and disconnect devices paired with your Pod',
   builder: (yargs) =>
     (yargs
       .command(deviceStatusCommand)
@@ -1539,6 +1726,7 @@ export const deviceCommand: CommandModule<object, { json?: boolean }> = {
       .command(deviceConnectCommand)
       .command(deviceApproveCommand)
       .command(deviceDisconnectCommand)
-      .demandCommand(1, 'Please specify a device subcommand (status, list, connect, approve, or disconnect)') as unknown as Argv<{ json?: boolean }>),
+      .command(deviceConcurrencyCommand)
+      .demandCommand(1, 'Please specify a device subcommand (status, list, connect, approve, disconnect, or concurrency)') as unknown as Argv<{ json?: boolean }>),
   handler: () => {},
 };
