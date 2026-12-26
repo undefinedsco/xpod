@@ -1,0 +1,194 @@
+import * as path from 'node:path';
+import {
+  asNonEmptyString,
+  extractTextFromContent,
+  finalizeSession,
+  isRecord,
+  listFilesByMtime,
+  matchesCwdFilter,
+  normalizeIsoTimestamp,
+  parseJsonLines,
+  readBoundedJsonl,
+  resolveDiscoveryCap,
+  resolveHomeDir,
+  resolveMaxFileBytes,
+  resolveScanLimit,
+} from '../fs-utils';
+import type {
+  HostHarnessScanOptions,
+  HostHarnessSessionMessage,
+  HostHarnessSessionScanner,
+  HostHarnessSessionSummary,
+} from '../types';
+
+const INJECTED_USER_BLOCK_RE = /^<(?:environment_context|permissions instructions|INSTRUCTIONS|system-reminder|AGENTS\.md|collaboration_mode|user_instructions)\b/iu;
+
+function extractCodexUserText(content: unknown): string {
+  if (typeof content === 'string') {
+    const trimmed = content.trim();
+    return INJECTED_USER_BLOCK_RE.test(trimmed) ? '' : trimmed;
+  }
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const block of content) {
+    if (!isRecord(block)) continue;
+    const type = asNonEmptyString(block.type);
+    if (type && type !== 'input_text' && type !== 'text') continue;
+    const text = typeof block.text === 'string' ? block.text.trim() : '';
+    if (!text || INJECTED_USER_BLOCK_RE.test(text)) continue;
+    parts.push(text);
+  }
+  return parts.join('\n\n').trim();
+}
+
+export class CodexSessionScanner implements HostHarnessSessionScanner {
+  readonly id = 'codex';
+  readonly displayName = 'Codex';
+  readonly resumable = true;
+  readonly executorId = 'codex-acp';
+
+  async scan(options: HostHarnessScanOptions): Promise<HostHarnessSessionSummary[]> {
+    const sessionsDir = path.join(resolveHomeDir(options), '.codex', 'sessions');
+    const files = await listFilesByMtime(
+      sessionsDir,
+      (_filePath, fileName) => fileName.startsWith('rollout-') && fileName.endsWith('.jsonl'),
+      { maxDepth: 6, maxResults: resolveDiscoveryCap(options) },
+    );
+
+    const limit = resolveScanLimit(options);
+    const maxBytes = resolveMaxFileBytes(options);
+    const results: HostHarnessSessionSummary[] = [];
+
+    for (const file of files) {
+      if (results.length >= limit) break;
+      const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options);
+      if (!summary) continue;
+      if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
+      results.push(summary);
+    }
+
+    return results;
+  }
+
+  private async parseFile(
+    filePath: string,
+    fileMtimeMs: number,
+    maxBytes: number,
+    options: HostHarnessScanOptions,
+  ): Promise<HostHarnessSessionSummary | null> {
+    const { headText, tailText } = await readBoundedJsonl(filePath, maxBytes);
+    const records = [...parseJsonLines(headText), ...parseJsonLines(tailText)];
+    if (records.length === 0) return null;
+
+    const fallbackId = path.basename(filePath, '.jsonl').replace(/^rollout-/u, '');
+    const fallbackIso = new Date(fileMtimeMs).toISOString();
+    let nativeSessionId = fallbackId;
+    let cwd: string | undefined;
+    let gitBranch: string | undefined;
+    let model: string | undefined;
+    let createdAt: string | undefined;
+    let updatedAt: string | undefined;
+    const responseMessages: HostHarnessSessionMessage[] = [];
+    const eventMessages: HostHarnessSessionMessage[] = [];
+    const seenResponseKeys = new Set<string>();
+    const seenEventKeys = new Set<string>();
+
+    for (let i = 0; i < records.length; i += 1) {
+      const record = records[i]!;
+      const recordType = asNonEmptyString(record.type);
+      const recordTs = asNonEmptyString(record.timestamp);
+      const normalizedTs = recordTs ? normalizeIsoTimestamp(recordTs, fallbackIso) : undefined;
+      if (normalizedTs) {
+        if (!createdAt) createdAt = normalizedTs;
+        updatedAt = normalizedTs;
+      }
+
+      const payload = isRecord(record.payload) ? record.payload : undefined;
+      if (!payload) continue;
+
+      if (recordType === 'session_meta') {
+        const metaId = asNonEmptyString(payload.id) ?? asNonEmptyString(payload.session_id);
+        if (metaId) nativeSessionId = metaId;
+        const metaCwd = asNonEmptyString(payload.cwd);
+        if (metaCwd) cwd = metaCwd;
+        const metaModel = asNonEmptyString(payload.model);
+        if (metaModel) model = metaModel;
+        const metaTs = asNonEmptyString(payload.timestamp);
+        if (metaTs) createdAt = normalizeIsoTimestamp(metaTs, createdAt ?? fallbackIso);
+        if (isRecord(payload.git)) {
+          const branch = asNonEmptyString(payload.git.branch);
+          if (branch) gitBranch = branch;
+        }
+        continue;
+      }
+
+      if (recordType === 'turn_context') {
+        const turnModel = asNonEmptyString(payload.model);
+        if (turnModel) model = turnModel;
+        const turnCwd = asNonEmptyString(payload.cwd);
+        if (turnCwd) cwd = turnCwd;
+        continue;
+      }
+
+      if (recordType === 'response_item' && payload.type === 'message') {
+        const role = payload.role;
+        if (role !== 'user' && role !== 'assistant') continue;
+        const content = role === 'user'
+          ? extractCodexUserText(payload.content)
+          : extractTextFromContent(payload.content, new Set(['output_text', 'text']));
+        if (!content) continue;
+        const key = asNonEmptyString(payload.id) ?? `resp:${role}:${record.ordinal ?? i}`;
+        if (seenResponseKeys.has(key)) continue;
+        seenResponseKeys.add(key);
+        responseMessages.push({
+          key,
+          role,
+          content,
+          createdAt: normalizedTs ?? fallbackIso,
+          senderName: role === 'user' ? 'User' : this.displayName,
+        });
+        continue;
+      }
+
+      if (recordType === 'event_msg') {
+        const eventType = asNonEmptyString(payload.type);
+        if (eventType !== 'user_message' && eventType !== 'agent_message') continue;
+        const role = eventType === 'user_message' ? 'user' : 'assistant';
+        const content = asNonEmptyString(payload.message)
+          ?? asNonEmptyString(payload.text)
+          ?? extractTextFromContent(payload.content);
+        if (!content) continue;
+        const key = asNonEmptyString(payload.id) ?? `evt:${role}:${record.ordinal ?? i}`;
+        if (seenEventKeys.has(key)) continue;
+        seenEventKeys.add(key);
+        eventMessages.push({
+          key,
+          role,
+          content,
+          createdAt: normalizedTs ?? fallbackIso,
+          senderName: role === 'user' ? 'User' : this.displayName,
+        });
+      }
+    }
+
+    // Prefer response_item messages when present to avoid duplicating event_msg mirrors.
+    const messages = responseMessages.length > 0 ? responseMessages : eventMessages;
+    if (messages.length === 0) return null;
+
+    return finalizeSession({
+      harnessId: this.id,
+      harnessName: this.displayName,
+      nativeSessionId,
+      cwd,
+      gitBranch,
+      model,
+      sourcePath: filePath,
+      resumable: this.resumable,
+      executorId: this.executorId,
+      createdAt,
+      updatedAt,
+      messages,
+      fileMtimeMs,
+    }, options);
+  }
+}

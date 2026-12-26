@@ -83,6 +83,8 @@ import { registerTaskCredentialRoutes } from '../handlers/TaskCredentialHandler'
 import { registerAiClientConfigurationRoutes } from '../handlers/AiClientConfigurationHandler';
 import { registerDeviceNotificationRuntime, type DeviceNotificationRuntimeOptions } from '../handlers/DeviceNotificationRuntime';
 import { registerSystemNotificationRoutes } from '../handlers/SystemNotificationHandler';
+import { registerHostSessionRoutes } from '../handlers/HostSessionSyncHandler';
+import { HostSessionSyncService } from '../service/HostSessionSyncService';
 import { AiClientConfigurationService } from '../service/AiClientConfigurationService';
 import type { EdgeNodeRepository } from '../../identity/drizzle/EdgeNodeRepository';
 import { UsageRepository } from '../../storage/quota/UsageRepository';
@@ -454,6 +456,12 @@ function registerSharedRoutes(
     podLookupRepository,
     usageRepo: new UsageRepository(container.resolve('db')),
     aiConnectionStatusReader: new DrizzlePodAiConnectionsStatusReader(ownerPodAccess, config.edition),
+  });
+  registerHostSessionRoutes(server, {
+    service: new HostSessionSyncService({
+      podAccess: ownerPodAccess,
+      podBaseUrlResolver: container.resolve('aiConnectionsPodBaseUrlResolver'),
+    }),
   });
   const aiConfigStore = new DrizzlePodAiConfigStore({
     podAccess: ownerPodAccess,

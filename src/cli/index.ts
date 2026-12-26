@@ -29,6 +29,7 @@ const commandLoaders: CommandLoader[] = [
   { names: ['agent-fs'], load: async () => { const module = await import('./commands/agent-fs'); return [module.agentFsCommand]; } },
   { names: ['task'], load: async () => { const module = await import('./commands/task'); return [module.taskCommand]; } },
   { names: ['report'], load: async () => { const module = await import('./commands/report'); return [module.reportCommand]; } },
+  { names: ['sessions'], load: async () => { const module = await import('./commands/sessions'); return [module.sessionsCommand]; } },
 ];
 
 async function main() {
