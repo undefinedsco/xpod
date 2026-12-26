@@ -46,6 +46,7 @@ import {
   extractUserMessageText,
 } from './types';
 import { RunStateCenter, type RunStateEvent } from '../runs/RunStateCenter';
+import type { RunLiveStepBuffer } from '../runs/RunLiveStepBuffer';
 import {
   mergeAgentProfileIntoRuntimeConfig,
   resolvePodAgentProfileForRun,
@@ -130,6 +131,7 @@ export interface ChatKitServiceOptions<TContext = StoreContext> {
   allowDirectAiFallback?: boolean;
   runExecutionBackend?: RunExecutionBackend;
   contextRetriever?: RunContextRetriever<TContext>;
+  liveStepBuffer?: RunLiveStepBuffer;
   aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue'>;
   requireAiConnectionsInvocationKeyIssuer?: boolean;
   /** Optional Pod Agent Profile resolver (`/agents/<agentId>/AGENTS.md` + `.meta`). */
@@ -196,6 +198,7 @@ export class ChatKitService<TContext = StoreContext> {
       enableAgentRuntime: options.enableAgentRuntime ?? true,
       executionBackend: options.runExecutionBackend,
       contextRetriever: options.contextRetriever,
+      liveStepBuffer: options.liveStepBuffer,
     });
   }
 

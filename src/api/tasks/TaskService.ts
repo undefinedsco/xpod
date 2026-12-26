@@ -12,11 +12,8 @@ import {
   nowTimestamp,
   toThreadRef,
 } from '../chatkit/types';
-import type {
-  RunContextRetriever,
-  RunExecutionBackend,
-  RunFinishedCallback,
-} from '../runs/RunExecutionBackend';
+import type { RunExecutionBackend, RunFinishedCallback, RunContextRetriever } from '../runs/RunExecutionBackend';
+import type { RunLiveStepBuffer } from '../runs/RunLiveStepBuffer';
 import type { AgentRole } from '../runs/AgentRuntimeTypes';
 import { canDeviceExecuteAgentRole, type DeviceRole } from '../runs/DeviceRolePolicy';
 import type { PodAgentProfileResolver } from '../runs/AgentProfileResolver';
@@ -88,6 +85,7 @@ export interface TaskServiceOptions<TContext = StoreContext> {
   localInlineDeviceId?: string;
   localInlinePodOrigin?: string;
   resolveScheduledDevice?: TaskMaterializerOptions<TContext>['resolveScheduledDevice'];
+  liveStepBuffer?: RunLiveStepBuffer;
   acceptsScheduledTask?(task: TaskRecordData, context: TContext): boolean;
   listScheduledTasks?(options: TaskListOptions, context: TContext): Promise<TaskRecordData[]>;
 }
@@ -113,6 +111,7 @@ export class TaskService<TContext = StoreContext> {
       localInlineDeviceId: options.localInlineDeviceId,
       localInlinePodOrigin: options.localInlinePodOrigin,
       resolveScheduledDevice: options.resolveScheduledDevice,
+      liveStepBuffer: options.liveStepBuffer,
     });
   }
 

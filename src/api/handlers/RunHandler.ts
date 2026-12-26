@@ -3,6 +3,7 @@ import { getLoggerFor } from 'global-logger-factory';
 import type { ApiServer } from '../ApiServer';
 import { getAccountId, getWebId } from '../auth/AuthContext';
 import { cancelRun } from '../runs/RunCancellation';
+import type { RunLiveStepBuffer } from '../runs/RunLiveStepBuffer';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 import { readBoundedJsonBody } from '../http/readBoundedJsonBody';
 import { parseRunnerReference } from '../runs/AgentRuntimeTypes';
@@ -67,6 +68,7 @@ export interface RunToolRecoveryEntrypoint {
 
 export interface RunHandlerOptions {
   runStore: RunStore<StoreContext>;
+  liveStepBuffer?: RunLiveStepBuffer;
   notifyCancellation?: (context: StoreContext) => Promise<void>;
   publishPending?(pending: PendingLocalRunDispatch, owner: Pick<RunProjectionScope, 'webId' | 'podIri'>, context: StoreContext): Promise<void>;
   /**
@@ -299,7 +301,10 @@ export function registerRunRoutes(server: ApiServer, options: RunHandlerOptions)
 
   server.get('/v1/runs/:runId/steps', async (request, response, params) => {
     try {
-      const steps = await runStore.loadRunSteps(decodeURIComponent(params.runId), buildStoreContext(request));
+      const runId = decodeURIComponent(params.runId);
+      const ownerId = request.auth ? (getWebId(request.auth) ?? getAccountId(request.auth)) : undefined;
+      const hotSteps = ownerId ? options.liveStepBuffer?.get(runId, ownerId) : undefined;
+      const steps = hotSteps ?? await runStore.loadRunSteps(runId, buildStoreContext(request));
       sendJson(response, 200, { steps: steps.map(projectRunStepForApi) });
     } catch (error) {
       logger.error(`Failed to load run steps: ${error}`);

@@ -153,3 +153,61 @@ export interface RelaySession {
   bandwidthLimitBps?: number;
   route: AccessRoute;
 }
+
+export const SWARM_PEER_SIGNAL_TYPES = ['offer', 'answer', 'ice', 'endpoint', 'bye'] as const;
+export type SwarmPeerSignalType = (typeof SWARM_PEER_SIGNAL_TYPES)[number];
+
+export type SwarmPeerRole = 'owner' | 'superagent' | 'worker' | 'sibling_worker';
+
+export type SwarmPeerFallbackDescriptor =
+  | { kind: 'local-worker-message'; path: string }
+  | { kind: 'frp'; hint?: string };
+
+export interface SwarmPeerInfo {
+  peerId: string;
+  peerRole: SwarmPeerRole;
+  fingerprint?: string;
+  publicKey?: string;
+  joinedAt: string;
+}
+
+export interface SwarmPeerSignalFrame {
+  seq: number;
+  sessionId: string;
+  runId: string;
+  fromPeerId: string;
+  fromRole: SwarmPeerRole;
+  toPeerId: string;
+  type: SwarmPeerSignalType;
+  payload: unknown;
+  at: string;
+}
+
+export interface JoinPeerSessionResult {
+  sessionId: string;
+  runId: string;
+  peerId: string;
+  peerRole: SwarmPeerRole;
+  peerCapability: string;
+  expiresAt: string;
+  peers: SwarmPeerInfo[];
+  fallback: SwarmPeerFallbackDescriptor;
+}
+
+export interface DrainPeerSignalsResult {
+  sessionId: string;
+  runId: string;
+  peerId: string;
+  nextCursor: number;
+  signals: SwarmPeerSignalFrame[];
+  peers: SwarmPeerInfo[];
+  fallback: SwarmPeerFallbackDescriptor;
+}
+
+export interface LeavePeerSessionResult {
+  sessionId: string;
+  runId: string;
+  peerId: string;
+  closed: boolean;
+  notifiedPeers: string[];
+}
