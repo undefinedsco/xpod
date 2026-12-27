@@ -19,6 +19,8 @@
       "hierarchyIdentifierStrategy": "HierarchyLockingResourceStore:_identifierStrategy",
       "versionPutStore": "StoragePutOperationHandler:_store",
       "versionPutMetadataStrategy": "StoragePutOperationHandler:_metadataStrategy",
+      "versionPutColdMigrationAccessor": "StoragePutOperationHandler:_coldMigrationAccessor",
+      "versionPutColdMigrationStore": "StoragePutOperationHandler:_coldMigrationStore",
       "versionPutETagHandler": "StoragePutOperationHandler:_eTagHandler",
       "sparqlMutationStore": "SubgraphSparqlHttpHandler:_mutationStore",
       "headResponseMetadataWriter": "HeadSafeResponseWriter:_metadataWriter",
@@ -141,7 +143,7 @@
         "handlers": [
           { "@type": "GetOperationHandler", "store": { "@id": "urn:solid-server:default:ResourceStore" }, "eTagHandler": { "@id": "urn:solid-server:default:ETagHandler" } },
           { "@type": "PostOperationHandler", "store": { "@id": "urn:solid-server:default:ResourceStore" } },
-          { "@type": "StoragePutOperationHandler", "versionPutStore": { "@id": "urn:solid-server:default:ResourceStore" }, "versionPutMetadataStrategy": { "@id": "urn:solid-server:default:MetadataStrategy" }, "versionPutETagHandler": { "@id": "urn:solid-server:default:ETagHandler" } },
+          { "@type": "StoragePutOperationHandler", "versionPutStore": { "@id": "urn:solid-server:default:ResourceStore" }, "versionPutMetadataStrategy": { "@id": "urn:solid-server:default:MetadataStrategy" }, "versionPutETagHandler": { "@id": "urn:solid-server:default:ETagHandler" }, "versionPutColdMigrationAccessor": { "@id": "urn:undefineds:xpod:MixDataAccessor" }, "versionPutColdMigrationStore": { "@id": "urn:solid-server:default:ResourceStore_Locking" } },
           { "@type": "DeleteOperationHandler", "store": { "@id": "urn:solid-server:default:ResourceStore" } },
           { "@type": "HeadOperationHandler", "store": { "@id": "urn:solid-server:default:ResourceStore" }, "eTagHandler": { "@id": "urn:solid-server:default:ETagHandler" } },
           { "@type": "PatchOperationHandler", "store": { "@id": "urn:solid-server:default:ResourceStore" } },
