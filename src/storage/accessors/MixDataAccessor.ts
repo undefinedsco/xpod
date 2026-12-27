@@ -1515,6 +1515,10 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
   }
 
   private async readExistingMetadata(identifier: ResourceIdentifier): Promise<RepresentationMetadata | undefined> {
+    const cached = this.readCache?.getMetadata(identifier.path);
+    if (cached) {
+      return cached;
+    }
     try {
       return await this.structuredDataAccessor.getMetadata(identifier);
     } catch (error) {
