@@ -160,6 +160,7 @@ export function buildRunnerModuleArgs(options: {
   port?: number;
   foreground?: boolean;
   json?: boolean;
+  syncSessions?: boolean;
 }): string[] {
   const args = ['headless-runner'];
   if (options.cloud) args.push('--cloud', options.cloud);
@@ -168,6 +169,7 @@ export function buildRunnerModuleArgs(options: {
   if (options.port !== undefined) args.push('--port', String(options.port));
   if (options.foreground) args.push('--foreground');
   if (options.json) args.push('--json');
+  if (options.syncSessions === false) args.push('--no-sync-sessions');
   return args;
 }
 
@@ -200,6 +202,7 @@ export function runnerCommand(store: Pick<ModuleStore, 'run'>): CommandModule {
           .option('device-id', { type: 'string', description: 'Explicit device ID override' })
           .option('port', { type: 'number', description: 'Optional loopback-only status/health port (never defaults to 3000)' })
           .option('foreground', { type: 'boolean', default: true, description: 'Run runner in foreground (default)' })
+          .option('sync-sessions', { type: 'boolean', default: true, description: 'Scan and sync local host harness sessions to Pod (use --no-sync-sessions to disable)' })
           .option('json', { type: 'boolean', default: false, description: 'Emit runner status snapshot as JSON' }),
         async argv => {
           const forwarded = buildRunnerModuleArgs({
@@ -209,6 +212,7 @@ export function runnerCommand(store: Pick<ModuleStore, 'run'>): CommandModule {
             port: argv.port,
             foreground: argv.foreground,
             json: argv.json,
+            syncSessions: argv['sync-sessions'],
           });
           const exitCode = await store.run('api', forwarded);
           if (exitCode !== 0) {

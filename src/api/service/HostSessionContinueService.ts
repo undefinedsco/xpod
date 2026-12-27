@@ -6,6 +6,7 @@ import {
   sessionResource,
   threadResource,
 } from '@undefineds.co/models';
+import { and, eq } from '@undefineds.co/drizzle-solid';
 import { getLoggerFor } from 'global-logger-factory';
 import { isSolidAuth } from '../auth/AuthContext';
 import { getProtocolMetadata, withProtocolMetadata } from '../protocol-metadata';
@@ -19,9 +20,11 @@ import {
   HOST_SESSION_MAX_MESSAGE_CHARS,
   HOST_SESSION_PROTOCOL_NAMESPACE,
   HostSessionSyncService,
+  getHarnessChatId,
   hostHarnessMessageLocalId,
   hostHarnessSessionLocalId,
   hostHarnessThreadLocalId,
+  isNotFoundError,
   parseHostSessionMetadata,
   sanitizeHostSessionSingleLine,
   sanitizeHostSessionText,
@@ -212,19 +215,68 @@ export class HostSessionContinueService {
     const input = validateContinueInput(rawBody);
     const mode = input.mode ?? 'resume';
     const { db, podUrl } = await this.syncService.openPodDb(context);
-    await db.init(chatResource, threadResource, messageResource, sessionResource);
+    await this.syncService.ensureInitialized(db, podUrl, [
+      chatResource,
+      threadResource,
+      messageResource,
+      sessionResource,
+    ]);
 
-    const threads: any[] = await db.select().from(threadResource).execute();
     let matchedThread: any | undefined;
     let matchedThreadIri = '';
-    for (const row of threads) {
-      const candidateIri = typeof row?.id === 'string' && /^https?:\/\//u.test(row.id)
-        ? row.id
-        : db.resolveRowIri(threadResource, { id: row.id, parent: row.parent });
-      if (matchesThreadParam(row, candidateIri, cleanThreadParam)) {
-        matchedThread = row;
-        matchedThreadIri = candidateIri;
-        break;
+
+    if (/^https?:\/\//u.test(cleanThreadParam)) {
+      try {
+        const direct = await db.findByIri(threadResource, cleanThreadParam);
+        if (direct) {
+          matchedThread = direct;
+          matchedThreadIri = cleanThreadParam;
+        }
+      } catch {
+        // Fall through to scoped harness-chat lookup if direct IRI read fails.
+      }
+    }
+
+    if (!matchedThread) {
+      let chats: any[] = [];
+      try {
+        chats = await db.select().from(chatResource).execute();
+      } catch (error) {
+        if (!isNotFoundError(error)) {
+          throw error;
+        }
+        chats = [];
+      }
+
+      const harnessChatIris: string[] = [];
+      for (const chat of chats) {
+        if (!getHarnessChatId(chat)) continue;
+        const candidateChatIri = typeof chat.id === 'string' && /^https?:\/\//u.test(chat.id)
+          ? chat.id
+          : db.resolveRowIri(chatResource, { id: chat.id });
+        harnessChatIris.push(candidateChatIri);
+      }
+
+      const threadBatches: any[][] = await Promise.all(
+        harnessChatIris.map(async (candidateChatIri) => {
+          try {
+            return await db.select().from(threadResource).where(eq(threadResource.parent, candidateChatIri)).execute();
+          } catch (error) {
+            if (isNotFoundError(error)) return [];
+            throw error;
+          }
+        }),
+      );
+
+      for (const row of threadBatches.flat()) {
+        const candidateIri = typeof row?.id === 'string' && /^https?:\/\//u.test(row.id)
+          ? row.id
+          : db.resolveRowIri(threadResource, { id: row.id, parent: row.parent });
+        if (matchesThreadParam(row, candidateIri, cleanThreadParam)) {
+          matchedThread = row;
+          matchedThreadIri = candidateIri;
+          break;
+        }
       }
     }
 
@@ -292,7 +344,7 @@ export class HostSessionContinueService {
     }
 
     // Build bounded, redacted Pod-context handoff from existing thread messages.
-    const handoffContext = await this.buildHandoffContext(db, matchedThreadIri);
+    const handoffContext = await this.buildHandoffContext(db, chatIri, matchedThreadIri);
     const threadLocalId = extractLocalThreadId(
       String(matchedThread.id ?? ''),
       matchedThreadIri,
@@ -760,10 +812,15 @@ export class HostSessionContinueService {
     };
   }
 
-  private async buildHandoffContext(db: any, threadIri: string): Promise<string | undefined> {
+  private async buildHandoffContext(db: any, chatIri: string, threadIri: string): Promise<string | undefined> {
+    if (!chatIri) return undefined;
     try {
-      const allMessages: any[] = await db.select().from(messageResource).execute();
-      const matching = allMessages
+      const scopedMessages: any[] = await db
+        .select()
+        .from(messageResource)
+        .where(and(eq(messageResource.parent, chatIri), eq(messageResource.thread, threadIri)))
+        .execute();
+      const matching = scopedMessages
         .filter((m) => String(m?.thread ?? '') === threadIri)
         .sort((a, b) => {
           const ta = Date.parse(a?.createdAt instanceof Date ? a.createdAt.toISOString() : String(a?.createdAt ?? 0));

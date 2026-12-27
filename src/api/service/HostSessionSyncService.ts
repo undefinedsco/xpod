@@ -10,7 +10,7 @@ import {
   sessionResource,
   threadResource,
 } from '@undefineds.co/models';
-import { drizzle } from '@undefineds.co/drizzle-solid';
+import { and, drizzle, eq } from '@undefineds.co/drizzle-solid';
 import { getLoggerFor } from 'global-logger-factory';
 import type { AuthContext } from '../auth/AuthContext';
 import { isSolidAuth } from '../auth/AuthContext';
@@ -532,14 +532,76 @@ export function validateAndSanitizeBatch(raw: unknown): {
   return { hostId, hostName, deviceId, syncedAt, sessions };
 }
 
+const MAX_INITIALIZED_PODS_CACHE = 500;
+
+export function isNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { status?: unknown; statusCode?: unknown; response?: { status?: unknown }; message?: unknown };
+  if (candidate.status === 404 || candidate.statusCode === 404 || candidate.response?.status === 404) {
+    return true;
+  }
+  const msg = typeof candidate.message === 'string' ? candidate.message : String(error);
+  return /\b404\b|not found/iu.test(msg);
+}
+
+/**
+ * Resolve the harnessId from a Harness Chat's metadata, supporting both
+ * `metadata.protocols.hostHarness.harnessId` and legacy top-level
+ * `metadata.source === 'host-harness' && metadata.harnessId`.
+ */
+export function getHarnessChatId(chat: any): string | undefined {
+  const meta = parseHostSessionMetadata(chat?.metadata);
+  const protocol = getProtocolMetadata(meta, HOST_SESSION_PROTOCOL_NAMESPACE);
+  if (protocol && typeof protocol.harnessId === 'string' && protocol.harnessId.trim()) {
+    return protocol.harnessId.trim().toLowerCase();
+  }
+  if (meta.source === HOST_HARNESS_SOURCE && typeof meta.harnessId === 'string' && meta.harnessId.trim()) {
+    return meta.harnessId.trim().toLowerCase();
+  }
+  return undefined;
+}
+
 export class HostSessionSyncService {
   private readonly logger = getLoggerFor(this);
   private readonly podAccess: PodAccessFetchProvider;
   private readonly podBaseUrlResolver: PodBaseUrlResolver;
+  private readonly initializedPods = new Map<string, Set<unknown>>();
 
   constructor(options: HostSessionSyncServiceOptions) {
     this.podAccess = options.podAccess;
     this.podBaseUrlResolver = options.podBaseUrlResolver;
+  }
+
+  /**
+   * Cache `db.init(...)` completion per `podUrl` so repeated sync/list/continue
+   * calls skip redundant container initialization probes. Evicts on failure.
+   */
+  async ensureInitialized(db: any, podUrl: string, resources: readonly unknown[]): Promise<void> {
+    const cached = this.initializedPods.get(podUrl);
+    const missing = cached ? resources.filter((resource) => !cached.has(resource)) : [...resources];
+    if (missing.length === 0) return;
+
+    try {
+      await db.init(...missing);
+      const next = cached ?? new Set<unknown>();
+      for (const resource of missing) {
+        next.add(resource);
+      }
+      if (!cached && this.initializedPods.size >= MAX_INITIALIZED_PODS_CACHE) {
+        const oldestKey = this.initializedPods.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.initializedPods.delete(oldestKey);
+        }
+      }
+      this.initializedPods.set(podUrl, next);
+    } catch (error) {
+      this.initializedPods.delete(podUrl);
+      throw error;
+    }
+  }
+
+  clearInitializedPods(): void {
+    this.initializedPods.clear();
   }
 
   async openPodDb(context: HostSessionSyncContext): Promise<{
@@ -580,14 +642,14 @@ export class HostSessionSyncService {
     const batch = validateAndSanitizeBatch(rawInput);
     const { db, podUrl, webId, podFetch } = await this.openPodDb(context);
 
-    await db.init(
+    await this.ensureInitialized(db, podUrl, [
       agentResource,
       contactResource,
       chatResource,
       threadResource,
       messageResource,
       sessionResource,
-    );
+    ]);
 
     const items: HostSessionSyncItemResult[] = [];
     const ensuredHarnesses = new Map<string, {
@@ -686,38 +748,88 @@ export class HostSessionSyncService {
 
       let messagesWritten = 0;
       let messagesSkipped = 0;
-      for (const message of session.messages) {
-        const messageLocalId = hostHarnessMessageLocalId(threadLocalId, message.key);
-        const messageId = messageResource.buildId({
-          parent: harness.chatIri,
-          id: messageLocalId,
-          createdAt: message.createdAt,
-        });
-        const existingMessage = await this.findByIdSafe(db, messageResource, messageId);
-        if (existingMessage) {
-          messagesSkipped += 1;
-          continue;
+      if (session.messages.length > 0) {
+        const existingMessageIds = new Set<string>();
+        const existingMessageIris = new Set<string>();
+        const existingMessageKeys = new Set<string>();
+        if (!createdThread) {
+          const existingMessages: any[] = await db
+            .select()
+            .from(messageResource)
+            .where(and(eq(messageResource.parent, harness.chatIri), eq(messageResource.thread, threadIri)))
+            .execute()
+            .catch((error: unknown) => {
+              if (isNotFoundError(error)) return [];
+              throw error;
+            });
+          for (const existing of existingMessages) {
+            if (typeof existing?.id === 'string') {
+              existingMessageIds.add(existing.id);
+              const resolvedIri = /^https?:\/\//u.test(existing.id)
+                ? existing.id
+                : db.resolveRowIri(messageResource, {
+                  id: existing.id,
+                  parent: existing.parent ?? harness.chatIri,
+                  createdAt: existing.createdAt,
+                });
+              existingMessageIris.add(resolvedIri);
+            }
+            const existingMeta = getProtocolMetadata(parseMetadata(existing?.metadata), HOST_SESSION_PROTOCOL_NAMESPACE);
+            if (typeof existingMeta?.messageKey === 'string' && existingMeta.messageKey) {
+              existingMessageKeys.add(existingMeta.messageKey);
+            }
+          }
         }
-        await db.insert(messageResource).values({
-          id: messageId,
-          parent: harness.chatIri,
-          chat: harness.chatIri,
-          thread: threadIri,
-          role: message.role,
-          content: message.content,
-          status: MessageStatus.COMPLETED,
-          senderName: message.senderName,
-          createdAt: message.createdAt,
-          metadata: withProtocolMetadata(undefined, HOST_SESSION_PROTOCOL_NAMESPACE, {
-            ...classification,
-            nativeSessionId: session.nativeSessionId,
-            deviceId: batch.deviceId,
-            hostId: batch.hostId,
-            hostName: batch.hostName,
-            messageKey: message.key,
-          }),
-        });
-        messagesWritten += 1;
+
+        const newMessages: Array<Record<string, unknown>> = [];
+        for (const message of session.messages) {
+          const messageLocalId = hostHarnessMessageLocalId(threadLocalId, message.key);
+          const messageId = messageResource.buildId({
+            parent: harness.chatIri,
+            id: messageLocalId,
+            createdAt: message.createdAt,
+          });
+          const messageIri = db.resolveRowIri(messageResource, {
+            id: messageId,
+            parent: harness.chatIri,
+            createdAt: message.createdAt,
+          });
+          if (
+            existingMessageIds.has(messageId)
+            || existingMessageIris.has(messageId)
+            || existingMessageIds.has(messageIri)
+            || existingMessageIris.has(messageIri)
+            || existingMessageKeys.has(message.key)
+          ) {
+            messagesSkipped += 1;
+            continue;
+          }
+          existingMessageKeys.add(message.key);
+          newMessages.push({
+            id: messageId,
+            parent: harness.chatIri,
+            chat: harness.chatIri,
+            thread: threadIri,
+            role: message.role,
+            content: message.content,
+            status: MessageStatus.COMPLETED,
+            senderName: message.senderName,
+            createdAt: message.createdAt,
+            metadata: withProtocolMetadata(undefined, HOST_SESSION_PROTOCOL_NAMESPACE, {
+              ...classification,
+              nativeSessionId: session.nativeSessionId,
+              deviceId: batch.deviceId,
+              hostId: batch.hostId,
+              hostName: batch.hostName,
+              messageKey: message.key,
+            }),
+          });
+        }
+
+        if (newMessages.length > 0) {
+          await db.insert(messageResource).values(newMessages);
+          messagesWritten = newMessages.length;
+        }
       }
 
       const sessionLocalId = hostHarnessSessionLocalId(batch.deviceId, session.harnessId, session.nativeSessionId);
@@ -820,7 +932,7 @@ export class HostSessionSyncService {
     sessions: ProjectedHostSession[];
   }> {
     const { db, podUrl } = await this.openPodDb(context);
-    await db.init(chatResource, threadResource);
+    await this.ensureInitialized(db, podUrl, [chatResource, threadResource]);
 
     const limit = typeof filter.limit === 'number' && Number.isFinite(filter.limit) && filter.limit > 0
       ? Math.min(Math.floor(filter.limit), HOST_SESSION_MAX_LIST_LIMIT)
@@ -829,13 +941,44 @@ export class HostSessionSyncService {
     const hostFilter = filter.host?.trim();
     const deviceFilter = filter.device?.trim();
 
-    let rows: any[] = [];
+    let chats: any[] = [];
     try {
-      rows = await db.select().from(threadResource).execute();
+      chats = await db.select().from(chatResource).execute();
     } catch (error) {
-      this.logger.warn(`Failed to list host session threads: ${error}`);
+      if (isNotFoundError(error)) {
+        return { podUrl, sessions: [] };
+      }
+      this.logger.warn(`Failed to list host session chats: ${error}`);
       throw error;
     }
+
+    const harnessChatIris: string[] = [];
+    for (const chat of chats) {
+      const chatHarnessId = getHarnessChatId(chat);
+      if (!chatHarnessId) continue;
+      if (harnessFilter && chatHarnessId !== harnessFilter) continue;
+      const chatIri = typeof chat.id === 'string' && /^https?:\/\//u.test(chat.id)
+        ? chat.id
+        : db.resolveRowIri(chatResource, { id: chat.id });
+      harnessChatIris.push(chatIri);
+    }
+
+    if (harnessChatIris.length === 0) {
+      return { podUrl, sessions: [] };
+    }
+
+    const threadBatches: any[][] = await Promise.all(
+      harnessChatIris.map(async (chatIri) => {
+        try {
+          return await db.select().from(threadResource).where(eq(threadResource.parent, chatIri)).execute();
+        } catch (error) {
+          if (isNotFoundError(error)) return [];
+          this.logger.warn(`Failed to list host session threads for chat ${chatIri}: ${error}`);
+          throw error;
+        }
+      }),
+    );
+    const rows: any[] = threadBatches.flat();
 
     const projected: ProjectedHostSession[] = [];
     for (const row of rows) {
