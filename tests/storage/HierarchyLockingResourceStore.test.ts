@@ -971,3 +971,245 @@ it('overlaps sibling replacements while excluding same-file writes and directory
   }
   expect(events).toHaveLength(4);
 });
+
+describe('HierarchyLockingResourceStore PATCH shared ancestors', () => {
+  const sparqlPatch = (algebra: unknown) => ({
+    algebra,
+    binary: true,
+    data: new PassThrough(),
+    metadata: new RepresentationMetadata(),
+    isEmpty: false,
+  }) as unknown as import('@solid/community-server').Patch;
+
+  const n3Patch = (deletes: unknown[] = [], inserts: unknown[] = [], conditions: unknown[] = []) => ({
+    deletes,
+    inserts,
+    conditions,
+    binary: true,
+    data: new PassThrough(),
+    metadata: new RepresentationMetadata(),
+    isEmpty: false,
+  }) as unknown as import('@solid/community-server').Patch;
+
+  it('does not block PATCH on an existing leaf behind concurrent GETs on sibling and parent index', async () => {
+    const locks = new WrappedExpiringReadWriteLocker(
+      new GreedyReadWriteLocker(new MemoryResourceLocker(), new MemoryMapStorage<number>()), 6000,
+    );
+    const parent = `${root}pod/chats/c1/`;
+    const indexId = { path: `${parent}index.ttl` };
+    const leafId = { path: `${parent}messages.ttl` };
+    const indexBody = new PassThrough();
+    const parentBody = new PassThrough();
+    const writeLocks: string[] = [];
+    const origWrite = locks.withWriteLock.bind(locks);
+    vi.spyOn(locks, 'withWriteLock').mockImplementation((id, callback) => {
+      writeLocks.push(id.path);
+      return origWrite(id, callback);
+    });
+    const source = {
+      hasResource: async () => true,
+      getRepresentation: async (id: ResourceIdentifier) =>
+        new BasicRepresentation(id.path === indexId.path ? indexBody : parentBody, 'text/turtle', true),
+      modifyResource: async () => new Map() as ChangeMap,
+    } as unknown as ResourceStore;
+    const store = new HierarchyLockingResourceStore(
+      source, locks, { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy(),
+    );
+    const indexRead = await store.getRepresentation(indexId, {});
+    const parentRead = await store.getRepresentation({ path: parent }, {});
+    try {
+      const patch = sparqlPatch({ type: 'deleteinsert', insert: [{ graph: { termType: 'DefaultGraph' } }] });
+      await store.modifyResource(leafId, patch);
+      // Only the leaf document took a write lock; all ancestors were read-locked.
+      expect(writeLocks).toEqual([leafId.path]);
+    } finally {
+      indexBody.end('ok');
+      parentBody.end('ok');
+      indexRead.data.resume();
+      parentRead.data.resume();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('overlaps sibling existing PATCHes while serializing same-file PATCH and excluding parent DELETE', async () => {
+    const locks = new WrappedExpiringReadWriteLocker(
+      new GreedyReadWriteLocker(new MemoryResourceLocker(), new MemoryMapStorage<number>()), 6000,
+    );
+    const started = barrier();
+    const release = barrier();
+    const events: string[] = [];
+    const source = {
+      hasResource: async () => true,
+      modifyResource: async (id: ResourceIdentifier) => {
+        events.push(id.path);
+        if (events.length === 1) { started.release(); await release.promise; }
+        return new Map() as ChangeMap;
+      },
+      deleteResource: async () => { events.push('deleted'); return new Map() as ChangeMap; },
+    } as unknown as ResourceStore;
+    const store = new HierarchyLockingResourceStore(
+      source, locks, { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy(),
+    );
+    const dir = `${root}pod/chats/`;
+    const patch = () => sparqlPatch({ type: 'deleteinsert', insert: [{ graph: { termType: 'DefaultGraph' } }] });
+    const first = store.modifyResource({ path: `${dir}a.ttl` }, patch());
+    await started.promise;
+    const sibling = store.modifyResource({ path: `${dir}b.ttl` }, patch());
+    const same = store.modifyResource({ path: `${dir}a.ttl` }, patch());
+    await setImmediate();
+    const remove = store.deleteResource({ path: dir });
+    try {
+      await setImmediate();
+      expect(events).toEqual([`${dir}a.ttl`, `${dir}b.ttl`]);
+    } finally {
+      release.release();
+      await Promise.all([first, sibling, same, remove]);
+    }
+    expect(events).toHaveLength(4);
+  });
+
+  it('falls back to full exclusive hierarchy write locks when target does not exist', async () => {
+    const locks = new WrappedExpiringReadWriteLocker(
+      new GreedyReadWriteLocker(new MemoryResourceLocker(), new MemoryMapStorage<number>()), 6000,
+    );
+    const target = { path: `${root}pod/new-dir/messages.ttl` };
+    const writeLocks: string[] = [];
+    const origWrite = locks.withWriteLock.bind(locks);
+    vi.spyOn(locks, 'withWriteLock').mockImplementation((id, callback) => {
+      writeLocks.push(id.path);
+      return origWrite(id, callback);
+    });
+    const source = {
+      hasResource: async () => false,
+      modifyResource: async () => new Map() as ChangeMap,
+    } as unknown as ResourceStore;
+    const store = new HierarchyLockingResourceStore(
+      source, locks, { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy(),
+    );
+    const patch = n3Patch();
+    const data = patch.data as unknown as PassThrough;
+    try {
+      await store.modifyResource(target, patch);
+      expect(writeLocks).toEqual([target.path, root, `${root}pod/`, `${root}pod/new-dir/`, target.path]);
+      expect(data.readableFlowing).toBeNull();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('throws 412 for If-Match PATCH on a missing document without falling back to creation', async () => {
+    const locks = new WrappedExpiringReadWriteLocker(
+      new GreedyReadWriteLocker(new MemoryResourceLocker(), new MemoryMapStorage<number>()), 6000,
+    );
+    const target = { path: `${root}pod/missing.ttl` };
+    const source = {
+      hasResource: async () => false,
+      modifyResource: vi.fn(),
+    } as unknown as ResourceStore;
+    const store = new HierarchyLockingResourceStore(
+      source, locks, { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy(),
+    );
+    const conditions = new BasicConditions(new StorageETagHandler(), { matchesETag: ['"v1"'] });
+    await expect(store.modifyResource(target, n3Patch(), conditions)).rejects.toBeInstanceOf(PreconditionFailedHttpError);
+    expect(source.modifyResource).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['If-None-Match: *', `${root}pod/messages.ttl`, sparqlPatch({ type: 'nop' }), new BasicConditions(new StorageETagHandler(), { notMatchesETag: ['*'] }), false],
+    ['container PATCH', `${root}pod/dir/`, sparqlPatch({ type: 'nop' }), undefined, false],
+    ['auxiliary PATCH', `${root}pod/messages.ttl.acr`, sparqlPatch({ type: 'nop' }), undefined, true],
+    ['cross-graph INSERT', `${root}pod/messages.ttl`, sparqlPatch({ type: 'deleteinsert', insert: [{ graph: { termType: 'NamedNode', value: `${root}pod/other.ttl` } }] }), undefined, false],
+    ['cross-graph WHERE', `${root}pod/messages.ttl`, sparqlPatch({ type: 'deleteinsert', where: { type: 'graph', name: { termType: 'NamedNode', value: `${root}pod/other.ttl` }, patterns: [] } }), undefined, false],
+    ['DROP graph op', `${root}pod/messages.ttl`, sparqlPatch({ type: 'drop' }), undefined, false],
+    ['unparsed patch', `${root}pod/messages.ttl`, sparqlPatch(undefined), undefined, false],
+  ] as const)('keeps full exclusive hierarchy write locks for %s', async (_label, path, patch, conditions, isAux) => {
+    const locks = new WrappedExpiringReadWriteLocker(
+      new GreedyReadWriteLocker(new MemoryResourceLocker(), new MemoryMapStorage<number>()), 6000,
+    );
+    const target = { path };
+    const writeLocks: string[] = [];
+    const origWrite = locks.withWriteLock.bind(locks);
+    vi.spyOn(locks, 'withWriteLock').mockImplementation((id, callback) => {
+      writeLocks.push(id.path);
+      return origWrite(id, callback);
+    });
+    const source = {
+      hasResource: async () => true,
+      modifyResource: async () => new Map() as ChangeMap,
+    } as unknown as ResourceStore;
+    const auxiliary = {
+      isAuxiliaryIdentifier: (id: ResourceIdentifier) => isAux && id.path.endsWith('.acr'),
+      getSubjectIdentifier: (id: ResourceIdentifier) => ({ path: id.path.replace(/\.acr$/u, '') }),
+    } as unknown as AuxiliaryIdentifierStrategy;
+    const store = new HierarchyLockingResourceStore(source, locks, auxiliary, new Strategy());
+    try {
+      await store.modifyResource(target, patch, conditions);
+      expect(writeLocks[0]).toBe(root);
+      expect(writeLocks.length).toBeGreaterThan(1);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('uses shared ancestors for same-graph SPARQL UPDATE, NOP, compositeupdate, and N3Patch', async () => {
+    const locks = new WrappedExpiringReadWriteLocker(
+      new GreedyReadWriteLocker(new MemoryResourceLocker(), new MemoryMapStorage<number>()), 6000,
+    );
+    const target = { path: `${root}pod/chats/messages.ttl` };
+    const patches = [
+      sparqlPatch({ type: 'nop' }),
+      sparqlPatch({ type: 'deleteinsert', insert: [{ graph: { termType: 'NamedNode', value: target.path } }] }),
+      sparqlPatch({ type: 'compositeupdate', updates: [
+        { type: 'deleteinsert', delete: [{ graph: { termType: 'DefaultGraph' } }] },
+        { type: 'deleteinsert', insert: [{ graph: { termType: 'NamedNode', value: target.path } }], where: { type: 'graph', name: { termType: 'NamedNode', value: target.path }, patterns: [] } },
+      ] }),
+      n3Patch(),
+    ];
+    for (const patch of patches) {
+      const writeLocks: string[] = [];
+      const origWrite = locks.withWriteLock.bind(locks);
+      const spy = vi.spyOn(locks, 'withWriteLock').mockImplementation((id, callback) => {
+        writeLocks.push(id.path);
+        return origWrite(id, callback);
+      });
+      const source = {
+        hasResource: async () => true,
+        modifyResource: async () => new Map() as ChangeMap,
+      } as unknown as ResourceStore;
+      const store = new HierarchyLockingResourceStore(
+        source, locks, { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy(),
+      );
+      try {
+        await store.modifyResource(target, patch);
+        expect(writeLocks).toEqual([target.path]);
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  });
+
+  it('clears request authorizationDataCache on mutation while preserving it across reads', async () => {
+    const locks = new WrappedExpiringReadWriteLocker(
+      new GreedyReadWriteLocker(new MemoryResourceLocker(), new MemoryMapStorage<number>()), 6000,
+    );
+    const body = new PassThrough();
+    const source = {
+      getRepresentation: async () => new BasicRepresentation(body, 'text/turtle', true),
+      hasResource: async () => true,
+      modifyResource: async () => new Map() as ChangeMap,
+    } as unknown as ResourceStore;
+    const store = new HierarchyLockingResourceStore(
+      source, locks, { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy(),
+    );
+    const authCache = new Map<string, Promise<undefined>>([[`${root}pod/`, Promise.resolve(undefined)]]);
+    await metadataRequestContext.run({ metadataCache: new Map(), authorizationDataCache: authCache }, async () => {
+      const read = await store.getRepresentation({ path: `${root}pod/index.ttl` }, {});
+      body.end('ok');
+      read.data.resume();
+      expect(authCache.size).toBe(1);
+
+      await store.modifyResource({ path: `${root}pod/messages.ttl` }, n3Patch());
+      expect(authCache.size).toBe(0);
+    });
+  });
+});

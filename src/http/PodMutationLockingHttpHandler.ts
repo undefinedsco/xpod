@@ -72,8 +72,10 @@ export class PodMutationLockingHttpHandler extends HttpHandler {
   }
 
   private async withReadLock(input: HttpHandlerInput, identifier: ResourceIdentifier, action: () => Promise<void>): Promise<void> {
+    const current = metadataRequestContext.getStore();
     const state = {
-      metadataCache: metadataRequestContext.getStore()?.metadataCache ?? new Map(),
+      metadataCache: current?.metadataCache ?? new Map(),
+      authorizationDataCache: current?.authorizationDataCache,
       disconnected: () => input.request.aborted || input.response.destroyed,
     };
     // The locker owns release even when cancellation coincides with a successful

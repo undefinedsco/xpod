@@ -38,10 +38,33 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
   }
 
   public override async setRepresentation(id: ResourceIdentifier, body: Representation, conditions?: Conditions): Promise<ChangeMap> {
-    const write = () => this.mutationSource.setRepresentation(id, body, conditions);
+    return this.mutateExistingDocument(id, conditions, () => this.mutationSource.setRepresentation(id, body, conditions));
+  }
+
+  public override async addResource(id: ResourceIdentifier, body: Representation, conditions?: Conditions): Promise<ChangeMap> {
+    return this.withMutationLocks(id, () => this.mutationSource.addResource(id, body, conditions));
+  }
+
+  public override async deleteResource(id: ResourceIdentifier, conditions?: Conditions): Promise<ChangeMap> {
+    return this.withMutationLocks(id, () => this.mutationSource.deleteResource(id, conditions));
+  }
+
+  public override async modifyResource(id: ResourceIdentifier, patch: Patch, conditions?: Conditions): Promise<ChangeMap> {
+    const write = () => this.mutationSource.modifyResource(id, patch, conditions);
+    if (isTargetOnlyPatch(id, patch)) {
+      return this.mutateExistingDocument(id, conditions, write);
+    }
+    return this.withMutationLocks(id, write);
+  }
+
+  private async mutateExistingDocument(
+    id: ResourceIdentifier,
+    conditions: Conditions | undefined,
+    write: () => Promise<ChangeMap>,
+  ): Promise<ChangeMap> {
     if (!id.path.endsWith('/') && this.getLockIdentifier(id).path === id.path &&
         (conditions?.matchesETag?.length || !conditions?.notMatchesETag?.includes('*'))) {
-      // Existing document PUT does not change container membership. Check under
+      // Existing document PUT/PATCH does not change container membership. Check under
       // the target write lock, with fresh metadata and all ancestors read-locked.
       const result = await this.lockMutation(id, true, async beforeCommit => {
         const exists = await this.mutationSource.hasResource(id);
@@ -55,18 +78,6 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
       // hierarchy for creation. CSS revalidates conditions under those locks.
     }
     return this.withMutationLocks(id, write);
-  }
-
-  public override async addResource(id: ResourceIdentifier, body: Representation, conditions?: Conditions): Promise<ChangeMap> {
-    return this.withMutationLocks(id, () => this.mutationSource.addResource(id, body, conditions));
-  }
-
-  public override async deleteResource(id: ResourceIdentifier, conditions?: Conditions): Promise<ChangeMap> {
-    return this.withMutationLocks(id, () => this.mutationSource.deleteResource(id, conditions));
-  }
-
-  public override async modifyResource(id: ResourceIdentifier, patch: Patch, conditions?: Conditions): Promise<ChangeMap> {
-    return this.withMutationLocks(id, () => this.mutationSource.modifyResource(id, patch, conditions));
   }
 
   protected override async lockedRepresentationRun(id: ResourceIdentifier, action: () => Promise<Representation>): Promise<Representation> {
@@ -236,8 +247,12 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
           assertHeld();
           if (waiting?.waitingForHierarchy) metadataRequestContext.run(waiting, checkHierarchyWait);
         };
+        waiting?.authorizationDataCache?.clear();
         try { return await this.withFreshMetadata(() => storageVersionReadContext.run(false, action, beforeCommit)); }
-        finally { actionEnd = performance.now(); }
+        finally {
+          waiting?.authorizationDataCache?.clear();
+          actionEnd = performance.now();
+        }
       }
       const callback = async (renew: () => void): Promise<T> => {
         if (!active) throw new Error('Resource mutation lock expired');
@@ -295,4 +310,69 @@ export class HierarchyLockingResourceStore extends LockingResourceStore {
     }
     return ancestors;
   }
+}
+
+interface TermLike {
+  termType?: string;
+  value?: string;
+}
+
+interface QuadLike {
+  graph?: TermLike;
+}
+
+interface AlgebraLike {
+  type?: string;
+  updates?: unknown;
+  delete?: unknown;
+  insert?: unknown;
+  where?: unknown;
+  name?: TermLike;
+  patterns?: unknown;
+  expression?: { args?: unknown };
+}
+
+function isTargetGraphTerm(term: TermLike | undefined, targetPath: string): boolean {
+  return term?.termType === 'DefaultGraph' || (term?.termType === 'NamedNode' && term.value === targetPath);
+}
+
+function isTargetOnlyWhere(node: unknown, targetPath: string): boolean {
+  if (!node || typeof node !== 'object') return true;
+  const current = node as AlgebraLike;
+  if (current.type === 'graph' && !isTargetGraphTerm(current.name, targetPath)) {
+    return false;
+  }
+  if (Array.isArray(current.patterns) && !current.patterns.every(child => isTargetOnlyWhere(child, targetPath))) {
+    return false;
+  }
+  if (Array.isArray(current.expression?.args) && !current.expression.args.every(child => isTargetOnlyWhere(child, targetPath))) {
+    return false;
+  }
+  return true;
+}
+
+function isTargetOnlySparqlOp(op: unknown, targetPath: string): boolean {
+  if (!op || typeof op !== 'object') return false;
+  const current = op as AlgebraLike;
+  if (current.type === 'nop') return true;
+  if (current.type === 'compositeupdate') {
+    return Array.isArray(current.updates) && current.updates.every(child => isTargetOnlySparqlOp(child, targetPath));
+  }
+  if (current.type === 'deleteinsert') {
+    const deletes = Array.isArray(current.delete) ? current.delete as QuadLike[] : [];
+    const inserts = Array.isArray(current.insert) ? current.insert as QuadLike[] : [];
+    return deletes.every(quad => isTargetGraphTerm(quad?.graph, targetPath)) &&
+      inserts.every(quad => isTargetGraphTerm(quad?.graph, targetPath)) &&
+      isTargetOnlyWhere(current.where, targetPath);
+  }
+  return false;
+}
+
+function isTargetOnlyPatch(id: ResourceIdentifier, patch: Patch): boolean {
+  if (!patch || typeof patch !== 'object') return false;
+  const candidate = patch as { deletes?: unknown; inserts?: unknown; conditions?: unknown; algebra?: unknown };
+  if (Array.isArray(candidate.deletes) && Array.isArray(candidate.inserts) && Array.isArray(candidate.conditions)) {
+    return true;
+  }
+  return isTargetOnlySparqlOp(candidate.algebra, id.path);
 }

@@ -1,15 +1,19 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { DatasetCore, Quad } from '@rdfjs/types';
 import type { RepresentationMetadata } from '@solid/community-server';
 
 type MetadataCacheEntry =
   | { kind: 'hit'; metadata: RepresentationMetadata }
   | { kind: 'miss' };
 
+export type AuthorizationDataCacheEntry = Promise<DatasetCore | Quad[] | undefined>;
+
 export interface MetadataRequestState {
   disconnected?: () => boolean;
   waitingForHierarchy?: boolean;
   hierarchyEntryPath?: string;
   metadataCache: Map<string, MetadataCacheEntry>;
+  authorizationDataCache?: Map<string, AuthorizationDataCacheEntry>;
 }
 
 // The HTTP handler replaces metadata state inside its lifecycle callback.
