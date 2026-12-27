@@ -59,7 +59,7 @@ Linux 部署将专用存储卷挂入服务容器，并设置 `XPOD_COLD_DISK_MOU
 
 ## 网盘后端统一接口
 
-Xpod 服务端直接调用后端。挂载盘、Google Drive 和后续可验证的腾讯微云、百度网盘、WebDAV 适配器共用正文存储契约 `ColdFileObjects`，并通过 `src/storage/accessors/ColdFileBackendRegistry.ts` 的 `registerColdFileBackend` / `resolveColdFileBackend` 统一注册与选择，不在 `MixDataAccessor` 内散落后端分支。S3 是后端可以采用的协议之一。真实 R2 从验收矩阵移除。
+Xpod 服务端直接调用后端。挂载盘、Google Drive、百度网盘、通用 WebDAV 以及后续可验证的腾讯微云适配器共用正文存储契约 `ColdFileObjects`，并通过 `src/storage/accessors/ColdFileBackendRegistry.ts` 的 `registerColdFileBackend` / `resolveColdFileBackend` 统一注册与选择，不在 `MixDataAccessor` 内散落后端分支。所有已配置的外部冷存储后端互斥，同一实例只能启用一个；S3 仅在未配置任何外部后端时作为回退。真实 R2 从验收矩阵移除。
 
 - 写入接收正文流，成功后返回后端对象引用。读、删接收该引用。引用至少绑定后端类型、连接 ID 和对象 ID。挂载盘可从部署配置派生连接标识。网盘账号变更必须建立新连接，已提交文件继续指向原连接。
 - 每次写入创建新对象。正文存在且校验通过后切换 Pod 权威位置。迁移、覆盖和删除继续复用 Pod 版本与授权；服务端读取或转发私有正文。短期下载链接按后端能力提供。
@@ -103,7 +103,7 @@ Xpod 直接运行在 NAS 上，无需另一台服务器或 SMB 共享。先确�
 
 启动前确认 NAS 数据卷已就绪，避免在空挂载目录上建立绑定。验收时检查 line-access 文件留在服务数据目录、媒体正文写入冷目录、重启后仍可通过原 Pod URL 读取及删除。卸载测试卷后验证冷层操作失败且无本地误写。冷目录需支持文件同步、同目录 rename 和删除。
 
-[华为家庭存储插件说明](https://consumer.huawei.com/cn/support/content/zh-cn15916694/) 未确认可运行自定义容器。具体验收以目标机型为准。
+[华为家庭存储插件说明](https://consumer.huawei.com/cn/support/content/zh-cn15916694/) 未确认可运行自定义容器。若目标华为家庭存储无法直接运行 Xpod 容器，可先在宿主机上将其通过 SMB 挂载为本地目录，再把该挂载点作为 `XPOD_COLD_DISK_MOUNT` 传入 Xpod 服务（遵循上述独立挂载点校验，避免未挂载时误写宿主机目录）。具体验收以目标机型为准。
 
 #### 在支持 Docker Compose 的 NAS 上运行
 
@@ -140,3 +140,29 @@ docker compose -f docker-compose.nas.yml up -d
    ```
 
 上传会暂存正文并以单个 PUT 完成 resumable 会话，下载会暂存并验证 SHA-256。为并行传输预留足够临时空间。当前未实现中断续传、孤儿文件对账及按 Pod 独立授权。
+
+### 百度网盘 OpenAPI
+
+使用百度网盘官方 `xpan` OpenAPI（`openapi.baidu.com`、`pan.baidu.com`、`d.pcs.baidu.com`），通过应用沙箱路径 `/apps/<app_name>/xpod/cold-files/v1/<sha256(resource)>-<uuid>` 存储不可变对象。每次写入生成独立 UUID 并使用 `rtype=0`，避免静默覆盖其他对象。
+
+1. 在百度网盘开放平台创建应用并完成 OAuth 授权，准备凭据 JSON（包含 `client_id`、`client_secret`、`refresh_token`、`app_name`）。`app_name` 会校验防路径穿越（拒绝空串、`/`、`\`、`..` 及控制字符）。
+2. 将凭据文件保存在服务私有目录并设置 `0600` 权限，挂载到容器后设置 `XPOD_BAIDU_NETDISK_CREDENTIALS=/run/secrets/baidu-netdisk.json`。若百度在刷新时轮换 `refresh_token`，适配器会先更新内存态，再 best-effort 原子写回凭据文件；只读挂载（`EROFS` / `EACCES`）会优雅忽略写入错误且不输出明文凭据。
+3. 上传执行官方三步协议：`precreate` → `superfile2`（4 MiB 分片 + MD5 `block_list`）→ `create`，返回绑定版本 `v1.<fs_id>.<sha256>.<binding>`。下载经 `filemetas` 获取 `dlink` 后带 `User-Agent: pan.baidu.com` 请求，并手动校验重定向：仅允许 HTTPS 且主机名匹配 `*.baidu.com`、`*.baidupcs.com`、`*.bdstatic.com`；正文暂存到 `0600` 临时文件并校验 SHA-256 后交付。删除经 `filemetas` 查出 `path` 后调用 `filemanager?opera=delete`，缺失 `fs_id` 视为幂等成功。
+4. 可用专用测试账号运行真机测试（默认跳过）：
+
+   ```sh
+   XPOD_TEST_BAIDU_NETDISK_FILE=/path/to/baidu-netdisk.json bunx vitest run tests/storage/baidu-netdisk.test.ts
+   ```
+
+### 通用 WebDAV
+
+基于标准 RFC 4918 WebDAV 协议，一套适配器可接入坚果云、阿里云盘官方 WebDAV（三方权益包）、群晖/绿联/飞牛/威联通 NAS 以及 OpenList。对象布局为 `<baseUrl>/xpod/cold-files/v1/<2-hex-shard>/<sha256(resource)>-<uuid>`。
+
+1. 准备凭据 JSON（包含 `url`、`username`、`password`，可选 `rootPath` 和 `allowInsecureHttp`），保存在服务私有目录并设置 `0600` 权限，设置 `XPOD_WEBDAV_CREDENTIALS=/run/secrets/webdav.json`。
+2. **默认强制 HTTPS**：仅当目标主机为 `127.0.0.1` / `localhost`（本地测试）或显式设置 `allowInsecureHttp: true`（受信任局域网 NAS 内网场景）时才允许 `http:`。请勿在公网环境中开启 `allowInsecureHttp`，以免 Basic Auth 凭据与正文被明文传输。
+3. 上传前按需通过 `MKCOL` 递归创建父目录（`201`/`405`/`301` 视为就绪，遇 `409` 向上递归至 `<baseUrl>` 封顶）；正文先暂存 `0600` 临时文件计算 `size` 和 SHA-256 再 `PUT`（`redirect: 'error'`），返回绑定版本 `v1.<uuid>.<sha256>.<binding>`。下载以 `GET`（`redirect: 'error'`）暂存并校验 SHA-256 后返回流。删除调用 `DELETE`，`200`/`204`/`404` 均视为幂等成功。
+4. 可用专用测试 WebDAV 服务运行真机测试（默认跳过）：
+
+   ```sh
+   XPOD_TEST_WEBDAV_FILE=/path/to/webdav.json bunx vitest run tests/storage/webdav-cold-objects.test.ts
+   ```
