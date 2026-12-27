@@ -234,6 +234,8 @@ flowchart TB
    - 批准一条 `Approval` **默认只对这一次有效**（单次消费，绑定一次性 `approvedAction` 与目标摘要）。
    - 仅当用户在宿主原生审批卡片中**显式勾选“以后都允许”**时，才在 `settings/autonomy/grants/` 下生成受限范围的 `AutonomyGrant`（含 `target`、`action`、`effect`、`riskCeiling`、`revokedAt`），且 Agent 永远无权通过普通文件工具修改 `settings/autonomy/grants/`。
 
+> **跨仓库收口引用**：对于 AI 裁决的 Grant Wiki，`target/action/riskCeiling` 同时承担**硬上限与候选粗筛**作用；语义覆盖判定、把握度反悔窗口（默认 `high` 10m / `medium` 2h / `low` 退回人工）、「决策」模型槽位职责与待拍板冲突，统一以 [autonomy-approval-and-decision-model.md](autonomy-approval-and-decision-model.md) 为准。
+
 ### 5.2 必须前置修复的 4 项真实安全漏洞（Phase 1a 硬门禁）
 
 红队代码审查在当前仓库中定位到 **4 类真实存在的 Critical/High 级安全漏洞**。在任何 SuperAgent 启用后台或自动执行前，**必须全部关闭**：
