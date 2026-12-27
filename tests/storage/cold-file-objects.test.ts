@@ -46,18 +46,39 @@ it('resolves backends through the shared registry and rejects conflicting destin
     env: { XPOD_GOOGLE_DRIVE_CREDENTIALS: '/run/secrets/drive.json' },
   })).toThrow('Configure only one cold storage destination');
 
+  expect(() => resolveColdFileBackend({
+    coldDiskPath: '/mnt/cold',
+    env: { XPOD_BAIDU_NETDISK_CREDENTIALS: '/run/secrets/baidu.json' },
+  })).toThrow('Configure only one cold storage destination');
+  expect(() => resolveColdFileBackend({
+    env: {
+      XPOD_GOOGLE_DRIVE_CREDENTIALS: '/run/secrets/drive.json',
+      XPOD_WEBDAV_CREDENTIALS: '/run/secrets/webdav.json',
+    },
+  })).toThrow('Configure only one cold storage destination');
+  expect(() => resolveColdFileBackend({
+    env: {
+      XPOD_BAIDU_NETDISK_CREDENTIALS: '/run/secrets/baidu.json',
+      XPOD_WEBDAV_CREDENTIALS: '/run/secrets/webdav.json',
+    },
+  })).toThrow('Configure only one cold storage destination');
+  expect(resolveColdFileBackend({ env: { XPOD_BAIDU_NETDISK_CREDENTIALS: '/run/secrets/baidu.json' } }).id)
+    .toBe('baidu-netdisk');
+  expect(resolveColdFileBackend({ env: { XPOD_WEBDAV_CREDENTIALS: '/run/secrets/webdav.json' } }).id)
+    .toBe('webdav');
+
   const customObjects = {} as ColdFileObjects;
   const unregister = registerColdFileBackend({
-    id: 'webdav',
-    isConfigured: ({ env }) => Boolean(env?.XPOD_TEST_WEBDAV_URL),
+    id: 'custom-backend',
+    isConfigured: ({ env }) => Boolean(env?.XPOD_TEST_CUSTOM_URL),
     create: () => customObjects,
   });
   try {
-    expect(resolveColdFileBackend({ objectSource: fallback, env: { XPOD_TEST_WEBDAV_URL: 'https://dav.example/' } }))
-      .toEqual({ id: 'webdav', objects: customObjects });
+    expect(resolveColdFileBackend({ objectSource: fallback, env: { XPOD_TEST_CUSTOM_URL: 'https://dav.example/' } }))
+      .toEqual({ id: 'custom-backend', objects: customObjects });
     expect(() => resolveColdFileBackend({
       coldDiskPath: '/mnt/cold',
-      env: { XPOD_TEST_WEBDAV_URL: 'https://dav.example/' },
+      env: { XPOD_TEST_CUSTOM_URL: 'https://dav.example/' },
     })).toThrow('Configure only one cold storage destination');
   } finally {
     unregister();
