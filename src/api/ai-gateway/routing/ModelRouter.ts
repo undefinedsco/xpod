@@ -27,7 +27,7 @@ import {
   type CredentialRoutingBoundary,
 } from './CredentialRoutingScope';
 import type { AuthContext } from '../../auth/AuthContext';
-import type { GatewayProtocol } from '../types';
+import type { GatewayAudioProtocol, GatewayModelProtocol, GatewayProtocol } from '../types';
 import { gatewayModelIdentity } from '../models/GatewayModelProjection';
 import { EmbeddingModelPolicy } from '../../../ai/service/EmbeddingModelPolicy';
 
@@ -132,7 +132,7 @@ export interface GatewayModelProjection {
   owned_by: string;
   context_window?: number;
   capabilities?: ProviderCapabilities;
-  protocols?: GatewayProtocol[];
+  protocols?: GatewayModelProtocol[];
   custom?: boolean;
   display_name?: string;
   modalities?: {
@@ -428,6 +428,10 @@ export class ModelRouter {
       if (!selection) {
         continue;
       }
+      const providerCandidates = candidates
+        .filter((candidate) => this.isCredentialModelVisible(candidate, input.deployment))
+        .filter((candidate) => this.credentialMatchesProvider(candidate, providerId));
+      const customModelsById = collectCustomModelsById(providerCandidates);
       const seen = new Set<string>();
       const activeModels = selection.models
         .map((selected) => typeof selected === 'string' ? { id: selected } : selected)
@@ -447,7 +451,7 @@ export class ModelRouter {
           model,
           source: 'exact-model',
           selectionDefault: Boolean(selection.defaultModel && sameModel(selection.defaultModel, selected.id)),
-          projection: modelProjection(provider, model, selected.displayName),
+          projection: modelProjection(provider, model, selected.displayName, customModelsById.get(modelKey)),
         });
       }
     }
@@ -1251,11 +1255,13 @@ export class ModelRouter {
         .filter((candidate) => candidate.source === 'platform')
         .flatMap((candidate) => candidate.modelProjections ?? [])
         .map((projection) => [projection.id, projection] as const));
+      const customModelsById = collectCustomModelsById(providerCandidates);
       for (const model of selected) {
         const platformProjection = platformProjections.get(model);
+        const id = modelIdentity(model);
         const projection: GatewayModelProjection = platformProjection
           ? { ...structuredClone(platformProjection), id: model, object: 'model', owned_by: provider.id }
-          : modelProjection(provider, model, selectedNames.get(modelIdentity(model)));
+          : modelProjection(provider, model, selectedNames.get(id), customModelsById.get(id.toLowerCase()));
         if (seen.has(projection.id)) {
           continue;
         }
@@ -1276,12 +1282,14 @@ export class ModelRouter {
           }
           seen.add(key);
           const customCapabilities = this.visibleCustomCapabilities(provider.id, id, customModel.capabilities);
+          const audioProtocols = inferAudioProtocols(id, undefined, customModel);
           models.push({
             id,
             object: 'model',
             owned_by: provider.id,
             custom: true,
             ...(customModel.displayName ? { display_name: customModel.displayName } : {}),
+            ...(audioProtocols.length > 0 ? { protocols: audioProtocols } : {}),
             ...((customModel.inputModalities?.length || customModel.outputModalities?.length)
               ? {
                   modalities: {
@@ -1357,18 +1365,98 @@ function modelProjection(
   provider: ProviderDescriptor,
   modelId: string,
   displayName?: string,
+  customModel?: CustomProviderModel,
 ): GatewayModelProjection {
+  const id = modelIdentity(modelId);
   const descriptor = resolvePublishedModelDescriptor(provider, modelId);
-  const name = displayName ?? catalogDisplayName(descriptor);
+  const name = displayName ?? customModel?.displayName ?? catalogDisplayName(descriptor);
+  const audioProtocols = inferAudioProtocols(id, descriptor, customModel);
+  const protocols: GatewayModelProtocol[] | undefined = audioProtocols.length > 0
+    ? Array.from(new Set<GatewayModelProtocol>([...(descriptor?.protocols ?? []), ...audioProtocols]))
+    : descriptor?.protocols;
   return {
-    id: modelIdentity(modelId),
+    id,
     object: 'model',
     owned_by: provider.id,
     ...(name ? { display_name: name } : {}),
     ...(descriptor?.contextWindow !== undefined ? { context_window: descriptor.contextWindow } : {}),
     ...(descriptor?.capabilities ? { capabilities: descriptor.capabilities } : {}),
-    ...(descriptor?.protocols ? { protocols: descriptor.protocols } : {}),
+    ...(protocols ? { protocols } : {}),
   };
+}
+
+const STT_CAPABILITY_TOKENS = new Set([
+  'audiotranscriptions',
+  'audiotranscription',
+  'transcription',
+  'transcriptions',
+  'stt',
+  'asr',
+]);
+const TTS_CAPABILITY_TOKENS = new Set([
+  'audiospeech',
+  'speech',
+  'tts',
+]);
+const STT_MODEL_ID_PATTERN = /(?:^|[-_/])(?:whisper|transcribe|asr|stt)(?:$|[-_/])/iu;
+const TTS_MODEL_ID_PATTERN = /(?:^|[-_/])(?:tts|speech)(?:$|[-_/])/iu;
+
+function inferAudioProtocols(
+  modelId: string,
+  descriptor?: ProviderModelDescriptor,
+  customModel?: CustomProviderModel,
+): GatewayAudioProtocol[] {
+  const protocols = new Set<GatewayAudioProtocol>();
+  if (descriptor?.capabilities?.audioTranscriptions || descriptor?.protocols?.includes('audioTranscriptions')) {
+    protocols.add('audioTranscriptions');
+  }
+  if (descriptor?.capabilities?.audioSpeech || descriptor?.protocols?.includes('audioSpeech')) {
+    protocols.add('audioSpeech');
+  }
+  for (const rawCapability of customModel?.capabilities ?? []) {
+    const token = rawCapability.trim().toLowerCase().replace(/[_-]/gu, '');
+    if (STT_CAPABILITY_TOKENS.has(token)) {
+      protocols.add('audioTranscriptions');
+    }
+    if (TTS_CAPABILITY_TOKENS.has(token)) {
+      protocols.add('audioSpeech');
+    }
+  }
+  const inputModalities = normalizeModalities(customModel?.inputModalities);
+  const outputModalities = normalizeModalities(customModel?.outputModalities);
+  if (inputModalities.has('audio') && !inputModalities.has('text')) {
+    protocols.add('audioTranscriptions');
+  }
+  if (outputModalities.has('audio') && !outputModalities.has('text')) {
+    protocols.add('audioSpeech');
+  }
+  if (STT_MODEL_ID_PATTERN.test(modelId)) {
+    protocols.add('audioTranscriptions');
+  }
+  if (TTS_MODEL_ID_PATTERN.test(modelId)) {
+    protocols.add('audioSpeech');
+  }
+  return Array.from(protocols);
+}
+
+function normalizeModalities(modalities: readonly string[] | undefined): Set<string> {
+  return new Set((modalities ?? []).map((item) => item.trim().toLowerCase()).filter(Boolean));
+}
+
+function collectCustomModelsById(
+  candidates: readonly GatewayCredentialCandidate[],
+): Map<string, CustomProviderModel> {
+  const byId = new Map<string, CustomProviderModel>();
+  for (const candidate of candidates) {
+    const customModels = candidate.customModels ?? customModelsFromMetadata(candidate.metadata);
+    for (const customModel of customModels) {
+      const key = modelIdentity(customModel.id).toLowerCase();
+      if (key && !byId.has(key)) {
+        byId.set(key, customModel);
+      }
+    }
+  }
+  return byId;
 }
 
 /** Discovery metadata names a model the same way the settings summary does. */
