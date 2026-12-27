@@ -11,6 +11,9 @@ import type { EdgeNodeRepository } from '../../../src/identity/drizzle/EdgeNodeR
 import { RunDevicePairingRepository } from '../../../src/identity/drizzle/RunDevicePairingRepository';
 import { closeAllIdentityConnections } from '../../../src/identity/drizzle/db';
 import {
+  HostHarnessScannerRegistry,
+} from '@undefineds.co/xpod-client';
+import {
   HEADLESS_RUNNER_STATUS_FILENAME,
   readHeadlessRunnerStatusFile,
   startHeadlessRunner,
@@ -283,4 +286,94 @@ describe('HeadlessRunnerRuntime', () => {
       await stack.stop().catch(() => undefined);
     }
   }, 60_000);
+
+  it('starts both host-session sync loop and continuation worker by default and respects syncHostSessions: false', async () => {
+    const root = await makeTempDir('default-sync');
+    const dataDirEnabled = path.join(root, 'enabled');
+    const dataDirDisabled = path.join(root, 'disabled');
+    const seenUrlsEnabled: string[] = [];
+    const seenUrlsDisabled: string[] = [];
+
+    const registry = new HostHarnessScannerRegistry().register({
+      id: 'codex',
+      displayName: 'Codex',
+      resumable: true,
+      scan: async () => [{
+        harnessId: 'codex',
+        harnessName: 'Codex',
+        nativeSessionId: 'cx-runner-sync-1',
+        title: 'Runner default sync test',
+        sourcePath: '/tmp/rollout-cx-runner-sync-1.jsonl',
+        status: 'completed',
+        resumable: true,
+        createdAt: '2026-12-26T01:00:00.000Z',
+        updatedAt: '2026-12-26T01:05:00.000Z',
+        messageCount: 1,
+        messages: [{ key: 'm1', role: 'user', content: 'hello', createdAt: '2026-12-26T01:00:00.000Z' }],
+      }],
+    });
+
+    const runnerEnabled = await startHeadlessRunner({
+      dataDir: dataDirEnabled,
+      deviceId: 'runner-sync-on',
+      cloudUrl: 'https://cloud.example.test',
+      nodeToken: 'fixture-node-token',
+      pollIntervalMs: 0,
+      hostSessionSyncIntervalMs: 60_000,
+      hostSessionRegistry: registry,
+      initializeLogger: false,
+      fetch: (async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        seenUrlsEnabled.push(`${(init?.method ?? 'GET').toUpperCase()} ${url}`);
+        if (url.includes('/api/host-sessions/sync')) {
+          return new Response(JSON.stringify({ syncedCount: 1 }), { status: 200 });
+        }
+        if (url.includes('/api/host-sessions/device/jobs/next')) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+          });
+        }
+        return new Response('ok', { status: 200 });
+      }) as typeof fetch,
+    });
+
+    try {
+      await vi.waitFor(() => {
+        expect(seenUrlsEnabled.some((u) => u.startsWith('POST https://cloud.example.test/api/host-sessions/sync'))).toBe(true);
+        expect(seenUrlsEnabled.some((u) => u.startsWith('GET https://cloud.example.test/api/host-sessions/device/jobs/next'))).toBe(true);
+      }, { timeout: 5_000 });
+    } finally {
+      await runnerEnabled.stop();
+    }
+
+    const runnerDisabled = await startHeadlessRunner({
+      dataDir: dataDirDisabled,
+      deviceId: 'runner-sync-off',
+      cloudUrl: 'https://cloud.example.test',
+      nodeToken: 'fixture-node-token',
+      pollIntervalMs: 0,
+      syncHostSessions: false,
+      hostSessionRegistry: registry,
+      initializeLogger: false,
+      fetch: (async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        seenUrlsDisabled.push(`${(init?.method ?? 'GET').toUpperCase()} ${url}`);
+        if (url.includes('/api/host-sessions/device/jobs/next')) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+          });
+        }
+        return new Response('ok', { status: 200 });
+      }) as typeof fetch,
+    });
+
+    try {
+      await vi.waitFor(() => {
+        expect(seenUrlsDisabled.some((u) => u.startsWith('GET https://cloud.example.test/api/host-sessions/device/jobs/next'))).toBe(true);
+      }, { timeout: 5_000 });
+      expect(seenUrlsDisabled.some((u) => u.includes('/api/host-sessions/sync'))).toBe(false);
+    } finally {
+      await runnerDisabled.stop();
+    }
+  });
 });

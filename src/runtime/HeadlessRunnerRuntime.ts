@@ -5,10 +5,13 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { getLoggerFor, setGlobalLoggerFactory } from 'global-logger-factory';
 import {
+  DEFAULT_HOST_SESSION_SYNC_INTERVAL_MS,
   getClientCredentials,
   loadCredentials,
   normalizeBaseUrl,
   runHostSessionContinueWorkerLoop,
+  runHostSessionSyncLoop,
+  type HostHarnessScannerRegistry,
 } from '@undefineds.co/xpod-client';
 import { ConfigurableLoggerFactory } from '../logging/ConfigurableLoggerFactory';
 import { resolveLogFilePattern } from '../logging/log-file';
@@ -95,6 +98,14 @@ export interface HeadlessRunnerOptions {
   fetch?: typeof fetch;
   /** Background poll interval in ms (default: 15_000; 0 disables automatic timer). */
   pollIntervalMs?: number;
+  /** Scan and sync local host harness sessions to the remote Pod by default (default: true). */
+  syncHostSessions?: boolean;
+  /** Host session sync scan interval in ms (default: 30_000). */
+  hostSessionSyncIntervalMs?: number;
+  /** Optional scanner registry override for host session sync (for tests). */
+  hostSessionRegistry?: HostHarnessScannerRegistry;
+  /** Optional homeDir override for host session scanning (for tests). */
+  hostSessionHomeDir?: string;
   /** Optional PATH override for local CLI harness detection (for tests). */
   probePath?: string;
   /** Optional log callback for CLI foreground output. */
@@ -325,6 +336,7 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let inFlightPoll: Promise<void> | undefined;
   let continueWorkerPromise: Promise<unknown> | undefined;
+  let syncLoopPromise: Promise<unknown> | undefined;
   let stopPromise: Promise<void> | undefined;
 
   const startedAt = new Date().toISOString();
@@ -630,6 +642,23 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
         }).catch((error) => {
           logger.debug(`Headless runner host session worker stopped: ${sanitizeErrorMessage(error)}`);
         });
+
+        if (options.syncHostSessions !== false) {
+          syncLoopPromise = runHostSessionSyncLoop({
+            gatewayUrl: cloudUrl,
+            deviceId,
+            ...(workerAuth ? { auth: workerAuth } : {}),
+            ...(workerGetAuthHeaders ? { getAuthHeaders: workerGetAuthHeaders } : {}),
+            ...(options.hostSessionRegistry ? { registry: options.hostSessionRegistry } : {}),
+            ...(options.hostSessionHomeDir ? { homeDir: options.hostSessionHomeDir } : {}),
+            intervalMs: options.hostSessionSyncIntervalMs ?? DEFAULT_HOST_SESSION_SYNC_INTERVAL_MS,
+            signal: controller.signal,
+            fetchImpl,
+            onLog: (msg) => logger.debug(msg),
+          }).catch((error) => {
+            logger.debug(`Headless runner host session sync stopped: ${sanitizeErrorMessage(error)}`);
+          });
+        }
       }
     }
 
@@ -654,6 +683,7 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
       await new Promise<void>(resolve => statusServer!.close(() => resolve()));
     }
     await Promise.allSettled([
+      syncLoopPromise,
       continueWorkerPromise,
       acpDevices?.close(),
       piDevices?.close(),
@@ -675,6 +705,10 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
       }
       if (inFlightPoll) {
         await inFlightPoll.catch(() => undefined);
+      }
+      if (syncLoopPromise) {
+        await syncLoopPromise.catch(() => undefined);
+        syncLoopPromise = undefined;
       }
       if (continueWorkerPromise) {
         await continueWorkerPromise.catch(() => undefined);
