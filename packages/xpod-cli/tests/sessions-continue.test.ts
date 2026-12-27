@@ -246,7 +246,7 @@ describe('all 5 built-in continuation adapters', () => {
     expect(agyAppResume.args[2]).toBe('--output-format');
     expect(agyAppResume.args[3]).toBe('json');
     expect(agyAppResume.usedHandoff).toBe(true);
-    expect(agyAppResume.note).toMatch(/Desktop App/iu);
+    expect(/Desktop App/iu.test(agyAppResume.note ?? '')).toBe(true);
 
     const agyFork = agy.buildCommand({
       nativeSessionId: 'brain-cli-1',
@@ -260,7 +260,7 @@ describe('all 5 built-in continuation adapters', () => {
     expect(agyFork.args[2]).toBe('--output-format');
     expect(agyFork.args[3]).toBe('json');
     expect(agyFork.usedHandoff).toBe(true);
-    expect(agyFork.note).toMatch(/fork/iu);
+    expect(/fork/iu.test(agyFork.note ?? '')).toBe(true);
 
     // OpenCode: handoff-only
     const opencode = registry.get('opencode')!;
