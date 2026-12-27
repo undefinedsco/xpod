@@ -22,6 +22,8 @@ import {
   DEFAULT_SCAN_LIMIT,
   DEFAULT_WORKER_MAX_CONCURRENT,
   DEFAULT_WORKER_WAIT_SECONDS,
+  defaultAntigravityAppBrainRoots,
+  defaultAntigravityCliBrainRoots,
   defaultPiSessionRoots,
   executeContinuation,
   redactSecrets,
@@ -728,6 +730,10 @@ export async function executeSessionsContinue(options: SessionsContinueOptions):
 
   const continuationRegistry = options.continuationRegistry ?? createDefaultContinuationRegistry({
     allowedSessionRoots: options.homeDir ? defaultPiSessionRoots(options.homeDir) : undefined,
+    ...(options.homeDir ? {
+      cliBrainRoots: defaultAntigravityCliBrainRoots(options.homeDir),
+      appBrainRoots: defaultAntigravityAppBrainRoots(options.homeDir),
+    } : {}),
   });
 
   const result = await executeContinuation({

@@ -10,9 +10,12 @@ import {
 import { QueryEngine } from '@comunica/query-sparql-solid';
 import '../../src/runtime/configure-drizzle-solid';
 import {
+  HOST_SESSION_PROTOCOL_NAMESPACE,
   HostSessionSyncService,
   hostHarnessThreadLocalId,
+  parseHostSessionMetadata,
 } from '../../src/api/service/HostSessionSyncService';
+import { getProtocolMetadata } from '../../src/api/protocol-metadata';
 import {
   HostSessionContinueService,
   type HostSessionContinuationExecutor,
@@ -432,5 +435,126 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
     expect(pending.json.bypassedSuperAgent).toBe(true);
     // No fake reply persisted
     expect(pod.store.getQuads(null, DataFactory.namedNode(RDF_TYPE), DataFactory.namedNode(messageResource.config.type), null)).toHaveLength(1);
+  });
+
+  it('advances resume target and clears stale Desktop App sourcePath after resume pod-handoff', async () => {
+    let clockMs = Date.parse('2026-12-26T14:00:00.000Z');
+    const capturedExec: HostSessionContinuationRequest[] = [];
+    const pod = createInMemorySolidPod({
+      now: () => new Date(clockMs),
+      executor: {
+        continueSession: async (req) => {
+          capturedExec.push(req);
+          if (capturedExec.length === 1) {
+            return {
+              replyText: 'Handed off to CLI session',
+              newNativeSessionId: 'agy-cli-new-2',
+              model: 'gemini-2.5-pro',
+            };
+          }
+          if (capturedExec.length === 2) {
+            return {
+              replyText: 'Resumed CLI session turn 2',
+              newNativeSessionId: 'agy-cli-new-2',
+              model: 'gemini-2.5-pro',
+            };
+          }
+          return {
+            replyText: 'Forked branch reply',
+            newNativeSessionId: 'agy-cli-fork-3',
+            model: 'gemini-2.5-pro',
+          };
+        },
+      },
+    });
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, { service: pod.syncService, continueService: pod.continueService });
+    const handler = routes.get('POST /api/host-sessions/:threadId/continue')!;
+
+    const appSourcePath = '/Users/alice/.gemini/antigravity/brain/agy-app-1/.system_generated/logs/transcript.jsonl';
+    await pod.syncService.syncBatch(context, {
+      hostId: 'host_mac',
+      hostName: 'Alice Mac',
+      deviceId: 'dev_mac',
+      syncedAt: '2026-12-26T13:50:00.000Z',
+      sessions: [
+        {
+          harnessId: 'antigravity',
+          harnessName: 'Antigravity',
+          nativeSessionId: 'agy-app-1',
+          title: 'Desktop App chat',
+          status: 'waiting_input',
+          resumable: true,
+          executorId: 'agy-acp',
+          sourcePath: appSourcePath,
+          createdAt: '2026-12-26T13:40:00.000Z',
+          updatedAt: '2026-12-26T13:50:00.000Z',
+          messageCount: 1,
+          messages: [
+            { key: 'm1', role: 'user', content: 'Remember marker ALPHA', createdAt: '2026-12-26T13:40:00.000Z' },
+          ],
+        },
+      ],
+    });
+    const threadLocalId = hostHarnessThreadLocalId('dev_mac', 'antigravity', 'agy-app-1');
+
+    // Turn 1: resume on App-only session triggers pod-handoff -> returns agy-cli-new-2
+    const turn1 = await invokeRoute(handler, {
+      method: 'POST',
+      url: `/api/host-sessions/${threadLocalId}/continue`,
+      params: { threadId: threadLocalId },
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: { prompt: 'First follow-up', mode: 'resume', messageKeyPrefix: 't1' },
+    });
+    expect(turn1.status).toBe(200);
+    expect(capturedExec[0]!.nativeSessionId).toBe('agy-app-1');
+    expect(capturedExec[0]!.sourcePath).toBe(appSourcePath);
+    expect(turn1.json.newNativeSessionId).toBe('agy-cli-new-2');
+
+    // Persisted thread metadata should retain canonical nativeSessionId, record resumedNativeSessionId, and drop stale sourcePath
+    const readThreadProtocol = async () => {
+      const { db } = await pod.syncService.openPodDb(context);
+      await db.init(threadResource);
+      const rows: any[] = await db.select().from(threadResource).execute();
+      const row = rows.find((r) => String(r.id).includes(threadLocalId) || db.resolveRowIri(threadResource, { id: r.id, parent: r.parent }) === turn1.json.threadIri);
+      return getProtocolMetadata(parseHostSessionMetadata(row?.metadata), HOST_SESSION_PROTOCOL_NAMESPACE);
+    };
+    const ns1 = await readThreadProtocol();
+    expect(ns1?.nativeSessionId).toBe('agy-app-1');
+    expect(ns1?.resumedNativeSessionId).toBe('agy-cli-new-2');
+    expect(ns1?.latestNativeSessionId).toBe('agy-cli-new-2');
+    expect(ns1?.sourcePath).toBeUndefined();
+
+    // Turn 2: subsequent resume routes directly to agy-cli-new-2 with no stale Desktop App sourcePath
+    clockMs += 60_000;
+    const turn2 = await invokeRoute(handler, {
+      method: 'POST',
+      url: `/api/host-sessions/${threadLocalId}/continue`,
+      params: { threadId: threadLocalId },
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: { prompt: 'Second follow-up', mode: 'resume', messageKeyPrefix: 't2' },
+    });
+    expect(turn2.status).toBe(200);
+    expect(capturedExec[1]!.nativeSessionId).toBe('agy-cli-new-2');
+    expect(capturedExec[1]!.sourcePath).toBeUndefined();
+    expect(turn2.json.sessionIri).toBe(turn1.json.sessionIri);
+    expect(turn2.json.messageCount).toBe(5);
+
+    // Turn 3: fork records latestNativeSessionId without overwriting resumedNativeSessionId
+    clockMs += 60_000;
+    const turn3 = await invokeRoute(handler, {
+      method: 'POST',
+      url: `/api/host-sessions/${threadLocalId}/continue`,
+      params: { threadId: threadLocalId },
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: { prompt: 'Fork branch', mode: 'fork', messageKeyPrefix: 't3' },
+    });
+    expect(turn3.status).toBe(200);
+    const ns3 = await readThreadProtocol();
+    expect(ns3?.latestNativeSessionId).toBe('agy-cli-fork-3');
+    expect(ns3?.resumedNativeSessionId).toBe('agy-cli-new-2');
   });
 });

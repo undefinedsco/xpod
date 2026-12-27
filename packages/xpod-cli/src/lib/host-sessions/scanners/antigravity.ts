@@ -2,6 +2,8 @@ import { readdir, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import {
   asNonEmptyString,
+  defaultAntigravityAppBrainRoots,
+  defaultAntigravityCliBrainRoots,
   finalizeSession,
   matchesCwdFilter,
   normalizeIsoTimestamp,
@@ -37,30 +39,40 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
   readonly executorId = 'agy-acp';
 
   async scan(options: HostHarnessScanOptions): Promise<HostHarnessSessionSummary[]> {
-    const brainDir = path.join(resolveHomeDir(options), '.gemini', 'antigravity', 'brain');
-    let entries;
-    try {
-      entries = await readdir(brainDir, { withFileTypes: true });
-    } catch {
-      return [];
-    }
+    const homeDir = resolveHomeDir(options);
+    const brainDirs = [
+      ...defaultAntigravityCliBrainRoots(homeDir),
+      ...defaultAntigravityAppBrainRoots(homeDir),
+    ];
 
     const candidates: Array<DiscoveredFile & { sessionId: string }> = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const transcriptPath = path.join(brainDir, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
+    const seenSessionIds = new Set<string>();
+    for (const brainDir of brainDirs) {
+      let entries;
       try {
-        const info = await stat(transcriptPath);
-        if (info.isFile() && info.size > 0) {
-          candidates.push({
-            path: transcriptPath,
-            mtimeMs: info.mtimeMs,
-            size: info.size,
-            sessionId: entry.name,
-          });
-        }
+        entries = await readdir(brainDir, { withFileTypes: true });
       } catch {
-        // Brain dir may lack a transcript.jsonl.
+        continue;
+      }
+
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        if (seenSessionIds.has(entry.name)) continue;
+        const transcriptPath = path.join(brainDir, entry.name, '.system_generated', 'logs', 'transcript.jsonl');
+        try {
+          const info = await stat(transcriptPath);
+          if (info.isFile() && info.size > 0) {
+            seenSessionIds.add(entry.name);
+            candidates.push({
+              path: transcriptPath,
+              mtimeMs: info.mtimeMs,
+              size: info.size,
+              sessionId: entry.name,
+            });
+          }
+        } catch {
+          // Brain dir may lack a transcript.jsonl.
+        }
       }
     }
 
