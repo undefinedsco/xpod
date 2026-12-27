@@ -3,8 +3,17 @@ import { getLoggerFor } from 'global-logger-factory';
 import type { ApiServer } from '../ApiServer';
 import type { AuthenticatedRequest } from '../middleware/AuthMiddleware';
 import { readBoundedJsonBody } from '../http/readBoundedJsonBody';
+import { readBoundedBuffer } from '../http/readBoundedBuffer';
 import { GatewayProtocolError, normalizeGatewayError } from '../ai-gateway/errors';
 import type { AiGatewayService } from '../ai-gateway/AiGatewayService';
+import {
+  applyConciseVoiceStyle,
+  CONCISE_VOICE_HEADER,
+  DEFAULT_AUDIO_SPEECH_JSON_LIMIT_BYTES,
+  DEFAULT_AUDIO_TRANSCRIPTION_LIMIT_BYTES,
+  parseSpeechRequest,
+  parseTranscriptionMultipart,
+} from '../ai-gateway/audio';
 import { LOCAL_EXECUTION_PROOF_HEADER } from '../ai-gateway/auth/LocalExecutionProof';
 import { readGatewayInvocationMetadata } from '../ai-gateway/InvocationMetadata';
 import { retryAfterHeaderValue } from '../../util/retry-after';
@@ -27,6 +36,8 @@ import { gatewaySseEventName } from '../ai-gateway/types';
 export interface AiGatewayHandlerOptions {
   service: AiGatewayService;
   jsonBodyLimitBytes?: number;
+  audioTranscriptionBodyLimitBytes?: number;
+  audioSpeechBodyLimitBytes?: number;
   acceptanceEndpointsEnabled?: boolean;
 }
 
@@ -67,6 +78,8 @@ export function registerAiGatewayRoutes(
   server.post('/v1/responses', (request, response) => handler.handleInference(request, response, 'responses'));
   server.post('/v1/messages', (request, response) => handler.handleInference(request, response, 'anthropic'));
   server.post('/v1/chat/completions', (request, response) => handler.handleInference(request, response, 'chatCompletions'));
+  server.post('/v1/audio/transcriptions', (request, response) => handler.handleAudioTranscription(request, response));
+  server.post('/v1/audio/speech', (request, response) => handler.handleAudioSpeech(request, response));
   server.get('/v1/models', (request, response) => handler.handleModels(request, response));
   if (options.acceptanceEndpointsEnabled === true) {
     server.get('/v1/xpod/acceptance/provenance', (request, response) => handler.handleAcceptanceProvenance(request, response));
@@ -77,10 +90,14 @@ export class AiGatewayHandler {
   private readonly logger = getLoggerFor(this);
   private readonly service: AiGatewayService;
   private readonly jsonBodyLimitBytes: number;
+  private readonly audioTranscriptionBodyLimitBytes: number;
+  private readonly audioSpeechBodyLimitBytes: number;
 
   public constructor(options: AiGatewayHandlerOptions) {
     this.service = options.service;
     this.jsonBodyLimitBytes = options.jsonBodyLimitBytes ?? DEFAULT_JSON_BODY_LIMIT_BYTES;
+    this.audioTranscriptionBodyLimitBytes = options.audioTranscriptionBodyLimitBytes ?? DEFAULT_AUDIO_TRANSCRIPTION_LIMIT_BYTES;
+    this.audioSpeechBodyLimitBytes = options.audioSpeechBodyLimitBytes ?? DEFAULT_AUDIO_SPEECH_JSON_LIMIT_BYTES;
   }
 
   public async handleInference(
@@ -118,12 +135,15 @@ export class AiGatewayHandler {
         ? { ...request.auth!, localExecutionProof: proof, localExecutionSession: metadata.sessionId }
         : request.auth;
       const invocationMetadata = provesExecution ? { userAgent: metadata.userAgent } : metadata;
-      const stream = isStreamRequest(bodyResult.value);
+      const requestBody = protocol === 'chatCompletions'
+        ? applyConciseVoiceStyle(bodyResult.value, request.headers[CONCISE_VOICE_HEADER])
+        : bodyResult.value;
+      const stream = isStreamRequest(requestBody);
       if (!stream) {
         const result = await this.service.complete({
           auth: auth!,
           protocol,
-          body: bodyResult.value,
+          body: requestBody,
           signal: controller.signal,
           invocationMetadata,
         });
@@ -143,7 +163,7 @@ export class AiGatewayHandler {
       const execution = await this.service.execute({
         auth: auth!,
         protocol,
-        body: bodyResult.value,
+        body: requestBody,
         signal: controller.signal,
         invocationMetadata,
       });
@@ -172,6 +192,102 @@ export class AiGatewayHandler {
       }
       this.sendGatewayError(response, error);
       this.logTaskGatewayFailure(correlationHash, response, protocol, startedAt, false, taskGatewayFailure(error));
+    } finally {
+      response.off('close', abort);
+    }
+  }
+
+  public async handleAudioTranscription(
+    request: AuthenticatedRequest,
+    response: ServerResponse,
+  ): Promise<void> {
+    const startedAt = Date.now();
+    const bodyResult = await readBoundedBuffer(request, { limitBytes: this.audioTranscriptionBodyLimitBytes });
+    if (!bodyResult.ok) {
+      this.sendGatewayError(response, new GatewayProtocolError(bodyResult.error, {
+        code: 'invalid_request',
+        status: bodyResult.status,
+      }));
+      return;
+    }
+
+    const controller = new AbortController();
+    const abort = (): void => controller.abort();
+    response.once('close', abort);
+
+    try {
+      const parsed = await parseTranscriptionMultipart(bodyResult.value, headerString(request.headers['content-type']));
+      const invocationMetadata = readGatewayInvocationMetadata(request.headers, request.rawHeaders);
+      const result = await this.service.transcribeAudio({
+        auth: request.auth!,
+        model: parsed.model,
+        file: parsed.file,
+        fields: parsed.fields,
+        signal: controller.signal,
+        invocationMetadata,
+      });
+      response.statusCode = result.status;
+      response.setHeader('Content-Type', result.contentType);
+      response.setHeader('Cache-Control', 'no-store');
+      response.end(Buffer.from(result.body));
+      this.logger.info(
+        `AI Gateway audio transcription model=${result.model} status=${result.status} bytes=${result.body.byteLength} durationMs=${Date.now() - startedAt}`,
+      );
+    } catch (error) {
+      if (controller.signal.aborted || response.destroyed) {
+        return;
+      }
+      this.sendGatewayError(response, error);
+    } finally {
+      response.off('close', abort);
+    }
+  }
+
+  public async handleAudioSpeech(
+    request: AuthenticatedRequest,
+    response: ServerResponse,
+  ): Promise<void> {
+    const startedAt = Date.now();
+    const bodyResult = await readBoundedJsonBody(request, { limitBytes: this.audioSpeechBodyLimitBytes });
+    if (!bodyResult.ok) {
+      this.sendGatewayError(response, new GatewayProtocolError(bodyResult.error, {
+        code: 'invalid_request',
+        status: bodyResult.status,
+      }));
+      return;
+    }
+
+    const controller = new AbortController();
+    const abort = (): void => controller.abort();
+    response.once('close', abort);
+
+    try {
+      const speechRequest = parseSpeechRequest(bodyResult.value);
+      const invocationMetadata = readGatewayInvocationMetadata(request.headers, request.rawHeaders);
+      const result = await this.service.synthesizeSpeech({
+        auth: request.auth!,
+        request: speechRequest,
+        signal: controller.signal,
+        invocationMetadata,
+      });
+      const bytes = await streamResponseBody(response, result.response, controller.signal, {
+        status: result.status,
+        contentType: result.contentType,
+      });
+      this.logger.info(
+        `AI Gateway audio speech model=${result.model} status=${result.status} bytes=${bytes} durationMs=${Date.now() - startedAt}`,
+      );
+    } catch (error) {
+      if (controller.signal.aborted || response.destroyed) {
+        return;
+      }
+      if (response.headersSent) {
+        if (typeof response.destroy === 'function') {
+          response.destroy(error instanceof Error ? error : undefined);
+        }
+        return;
+      }
+      this.sendGatewayError(response, error);
     } finally {
       response.off('close', abort);
     }
@@ -418,7 +534,97 @@ async function writeSerializedEvents(
   }
 }
 
-async function writeWithBackpressure(response: ServerResponse, chunk: string): Promise<void> {
+async function streamResponseBody(
+  response: ServerResponse,
+  upstream: Response,
+  signal: AbortSignal,
+  headers: { status: number; contentType: string },
+): Promise<number> {
+  const applyHeaders = (): void => {
+    response.statusCode = headers.status;
+    response.setHeader('Content-Type', headers.contentType);
+    response.setHeader('Cache-Control', 'no-store');
+  };
+  if (!upstream.body) {
+    const bytes = new Uint8Array(await upstream.arrayBuffer());
+    if (signal.aborted || response.destroyed) {
+      return 0;
+    }
+    applyHeaders();
+    if (!response.writableEnded) {
+      response.end(Buffer.from(bytes));
+    }
+    return bytes.byteLength;
+  }
+  const reader = upstream.body.getReader();
+  let totalBytes = 0;
+  let completed = false;
+  let headersApplied = false;
+  let firstChunk: Uint8Array | undefined;
+  try {
+    // Wait for the first non-empty chunk (or clean EOF) before committing HTTP 200
+    // headers so an immediate upstream read failure can still return a 502 error.
+    for (;;) {
+      if (signal.aborted || response.destroyed) {
+        return 0;
+      }
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        firstChunk = value;
+        break;
+      }
+    }
+    if (signal.aborted || response.destroyed) {
+      return 0;
+    }
+    applyHeaders();
+    headersApplied = true;
+    if (firstChunk) {
+      totalBytes += firstChunk.byteLength;
+      await writeWithBackpressure(response, Buffer.from(firstChunk));
+    }
+    if (!completed) {
+      for (;;) {
+        if (signal.aborted || response.destroyed) {
+          break;
+        }
+        const { done, value } = await reader.read();
+        if (done) {
+          completed = true;
+          break;
+        }
+        if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          await writeWithBackpressure(response, Buffer.from(value));
+        }
+      }
+    }
+  } catch (error) {
+    if (!headersApplied) {
+      throw new GatewayProtocolError('Provider audio stream failed', {
+        code: 'provider_error',
+        status: 502,
+        cause: error,
+      });
+    }
+    throw error;
+  } finally {
+    if (!completed) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+    if (completed && headersApplied && !response.destroyed && !response.writableEnded) {
+      response.end();
+    }
+  }
+  return totalBytes;
+}
+
+async function writeWithBackpressure(response: ServerResponse, chunk: string | Buffer): Promise<void> {
   if (response.destroyed || response.writableEnded) {
     throw new Error('Response stream closed');
   }

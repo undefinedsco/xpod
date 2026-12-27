@@ -217,7 +217,13 @@ function requiredTaskInvocationPermission(request: IncomingMessage): TaskInvocat
   }
   if (
     method === 'POST'
-    && (pathname === '/v1/chat/completions' || pathname === '/v1/responses' || pathname === '/v1/messages')
+    && (
+      pathname === '/v1/chat/completions'
+      || pathname === '/v1/responses'
+      || pathname === '/v1/messages'
+      || pathname === '/v1/audio/transcriptions'
+      || pathname === '/v1/audio/speech'
+    )
   ) {
     return { scope: 'inference:write' };
   }

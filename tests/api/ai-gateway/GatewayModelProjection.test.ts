@@ -5,15 +5,15 @@ describe('Gateway public model projection', () => {
   it('preserves declared metadata and strips arbitrary nested and top-level fields', () => {
     const models = parseGatewayModelList({ data: [{
       id: 'model', owned_by: 'upstream', display_name: ' Model ', context_window: 128_000,
-      capabilities: { toolCalls: true, imageInput: false, embedding: false, fast: 'yes', secret: 'do-not-return' },
-      protocols: ['chatCompletions', 'responses', 'anthropic', 'secret-protocol', 42],
+      capabilities: { toolCalls: true, imageInput: false, embedding: false, audioTranscriptions: true, audioSpeech: false, fast: 'yes', secret: 'do-not-return' },
+      protocols: ['chatCompletions', 'responses', 'anthropic', 'audioTranscriptions', 'audioSpeech', 'secret-protocol', 42],
       modalities: { input: ['text', 42], output: ['image'], secret: 'do-not-return' },
       custom: true, custom_capabilities: ['reasoning', 42], secret: 'do-not-return', metadata: { apiKey: 'do-not-return' },
     }] });
     expect(models).toEqual([{
       id: 'model', object: 'model', owned_by: 'upstream', display_name: 'Model', context_window: 128_000,
-      capabilities: { toolCalls: true, imageInput: false, embedding: false },
-      protocols: ['chatCompletions', 'responses', 'anthropic'],
+      capabilities: { toolCalls: true, imageInput: false, embedding: false, audioTranscriptions: true, audioSpeech: false },
+      protocols: ['chatCompletions', 'responses', 'anthropic', 'audioTranscriptions', 'audioSpeech'],
       modalities: { input: ['text'], output: ['image'] }, custom: true, custom_capabilities: ['reasoning'],
     }]);
   });
