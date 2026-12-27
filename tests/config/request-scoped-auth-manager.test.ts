@@ -24,6 +24,7 @@ describe('RequestScopedAuthorizationManager override', () => {
     [ 'local', 'config/local.json', 'acp' ],
     [ 'cloud', 'config/cloud.json', 'acp' ],
     [ 'local', 'config/local.json', 'acl' ],
+    [ 'cloud', 'config/cloud.json', 'acl' ],
   ] as const)('wires exact parameter IRIs in %s (%s)', async (_name, configPath, authMode) => {
     const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xpod-request-scoped-auth-'));
     runtimeRoots.push(runtimeRoot);

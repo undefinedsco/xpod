@@ -7,6 +7,7 @@ import {
   type AuxiliaryIdentifierStrategy, type ChangeMap, type PromiseOrValue, type ResourceIdentifier, type ResourceStore,
 } from '@solid/community-server';
 import { describe, expect, it, vi } from 'vitest';
+import { translate } from 'sparqlalgebrajs';
 import { HierarchyLockingResourceStore } from '../../src/storage/HierarchyLockingResourceStore';
 import { metadataRequestContext } from '../../src/storage/MetadataRequestContext';
 import { stampStorageVersion } from '../../src/storage/StorageVersion';
@@ -981,6 +982,9 @@ describe('HierarchyLockingResourceStore PATCH shared ancestors', () => {
     isEmpty: false,
   }) as unknown as import('@solid/community-server').Patch;
 
+  const translatedSparqlPatch = (query: string, baseIRI: string) =>
+    sparqlPatch(translate(query, { quads: true, baseIRI }));
+
   const n3Patch = (deletes: unknown[] = [], inserts: unknown[] = [], conditions: unknown[] = []) => ({
     deletes,
     inserts,
@@ -1018,7 +1022,7 @@ describe('HierarchyLockingResourceStore PATCH shared ancestors', () => {
     const indexRead = await store.getRepresentation(indexId, {});
     const parentRead = await store.getRepresentation({ path: parent }, {});
     try {
-      const patch = sparqlPatch({ type: 'deleteinsert', insert: [{ graph: { termType: 'DefaultGraph' } }] });
+      const patch = translatedSparqlPatch('INSERT DATA { <#m1> <http://example/p> "hi" . }', leafId.path);
       await store.modifyResource(leafId, patch);
       // Only the leaf document took a write lock; all ancestors were read-locked.
       expect(writeLocks).toEqual([leafId.path]);
@@ -1051,11 +1055,11 @@ describe('HierarchyLockingResourceStore PATCH shared ancestors', () => {
       source, locks, { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy(),
     );
     const dir = `${root}pod/chats/`;
-    const patch = () => sparqlPatch({ type: 'deleteinsert', insert: [{ graph: { termType: 'DefaultGraph' } }] });
-    const first = store.modifyResource({ path: `${dir}a.ttl` }, patch());
+    const patch = (name: string) => translatedSparqlPatch('INSERT DATA { <#m1> <http://example/p> "hi" . }', `${dir}${name}`);
+    const first = store.modifyResource({ path: `${dir}a.ttl` }, patch('a.ttl'));
     await started.promise;
-    const sibling = store.modifyResource({ path: `${dir}b.ttl` }, patch());
-    const same = store.modifyResource({ path: `${dir}a.ttl` }, patch());
+    const sibling = store.modifyResource({ path: `${dir}b.ttl` }, patch('b.ttl'));
+    const same = store.modifyResource({ path: `${dir}a.ttl` }, patch('a.ttl'));
     await setImmediate();
     const remove = store.deleteResource({ path: dir });
     try {
@@ -1114,14 +1118,41 @@ describe('HierarchyLockingResourceStore PATCH shared ancestors', () => {
     expect(source.modifyResource).not.toHaveBeenCalled();
   });
 
+  const targetDoc = `${root}pod/messages.ttl`;
+  const otherDoc = `${root}pod/other.ttl`;
+
   it.each([
-    ['If-None-Match: *', `${root}pod/messages.ttl`, sparqlPatch({ type: 'nop' }), new BasicConditions(new StorageETagHandler(), { notMatchesETag: ['*'] }), false],
-    ['container PATCH', `${root}pod/dir/`, sparqlPatch({ type: 'nop' }), undefined, false],
-    ['auxiliary PATCH', `${root}pod/messages.ttl.acr`, sparqlPatch({ type: 'nop' }), undefined, true],
-    ['cross-graph INSERT', `${root}pod/messages.ttl`, sparqlPatch({ type: 'deleteinsert', insert: [{ graph: { termType: 'NamedNode', value: `${root}pod/other.ttl` } }] }), undefined, false],
-    ['cross-graph WHERE', `${root}pod/messages.ttl`, sparqlPatch({ type: 'deleteinsert', where: { type: 'graph', name: { termType: 'NamedNode', value: `${root}pod/other.ttl` }, patterns: [] } }), undefined, false],
-    ['DROP graph op', `${root}pod/messages.ttl`, sparqlPatch({ type: 'drop' }), undefined, false],
-    ['unparsed patch', `${root}pod/messages.ttl`, sparqlPatch(undefined), undefined, false],
+    ['If-None-Match: *', targetDoc, translatedSparqlPatch('', targetDoc), new BasicConditions(new StorageETagHandler(), { notMatchesETag: ['*'] }), false],
+    ['container PATCH', `${root}pod/dir/`, translatedSparqlPatch('', `${root}pod/dir/`), undefined, false],
+    ['auxiliary PATCH', `${targetDoc}.acr`, translatedSparqlPatch('', `${targetDoc}.acr`), undefined, true],
+    ['INSERT DATA GRAPH <other>', targetDoc, translatedSparqlPatch(`INSERT DATA { GRAPH <${otherDoc}> { <#m1> <http://example/p> "hi" . } }`, targetDoc), undefined, false],
+    ['WHERE { GRAPH <other> }', targetDoc, translatedSparqlPatch(`DELETE { <#m1> <http://example/p> "old" } INSERT { <#m1> <http://example/p> "new" } WHERE { GRAPH <${otherDoc}> { ?s ?p ?o } }`, targetDoc), undefined, false],
+    ['WHERE { GRAPH ?g }', targetDoc, translatedSparqlPatch('DELETE { <#m1> <http://example/p> "old" } WHERE { GRAPH ?g { ?s ?p ?o } }', targetDoc), undefined, false],
+    ['OPTIONAL', targetDoc, translatedSparqlPatch(`INSERT { ?s <http://example/q> 1 } WHERE { ?s <http://example/p> 1 . OPTIONAL { GRAPH <${otherDoc}> { ?s <http://example/r> ?o } } }`, targetDoc), undefined, false],
+    ['UNION', targetDoc, translatedSparqlPatch(`INSERT { ?s <http://example/q> 1 } WHERE { { ?s <http://example/p> 1 } UNION { GRAPH <${otherDoc}> { ?s <http://example/r> 2 } } }`, targetDoc), undefined, false],
+    ['MINUS', targetDoc, translatedSparqlPatch(`INSERT { ?s <http://example/q> 1 } WHERE { ?s <http://example/p> 1 MINUS { GRAPH <${otherDoc}> { ?s <http://example/r> 2 } } }`, targetDoc), undefined, false],
+    ['FILTER EXISTS', targetDoc, translatedSparqlPatch(`INSERT { ?s <http://example/q> 1 } WHERE { ?s <http://example/p> 1 . FILTER EXISTS { GRAPH <${otherDoc}> { ?s <http://example/r> 2 } } }`, targetDoc), undefined, false],
+    ['FILTER NOT EXISTS', targetDoc, translatedSparqlPatch(`INSERT { ?s <http://example/q> 1 } WHERE { ?s <http://example/p> 1 . FILTER NOT EXISTS { GRAPH <${otherDoc}> { ?s <http://example/r> 2 } } }`, targetDoc), undefined, false],
+    ['subquery SELECT', targetDoc, translatedSparqlPatch(`INSERT { ?s <http://example/q> 1 } WHERE { SELECT ?s WHERE { GRAPH <${otherDoc}> { ?s ?p ?o } } }`, targetDoc), undefined, false],
+    ['WITH <other> INSERT { GRAPH <target> } WHERE', targetDoc, translatedSparqlPatch(`WITH <${otherDoc}> DELETE { <#m1> <http://example/p> "old" } INSERT { GRAPH <${targetDoc}> { <#m1> <http://example/p> "new" } } WHERE { ?s ?p ?o }`, targetDoc), undefined, false],
+    ['USING', targetDoc, translatedSparqlPatch(`DELETE { <#m1> <http://example/p> "old" } INSERT { <#m1> <http://example/p> "new" } USING <${otherDoc}> WHERE { ?s ?p ?o }`, targetDoc), undefined, false],
+    ['USING NAMED', targetDoc, translatedSparqlPatch(`DELETE { <#m1> <http://example/p> "old" } USING NAMED <${otherDoc}> WHERE { GRAPH ?g { ?s ?p ?o } }`, targetDoc), undefined, false],
+    ['SERVICE', targetDoc, translatedSparqlPatch('INSERT { ?s <http://example/q> 1 } WHERE { SERVICE <http://example/sparql> { ?s ?p ?o } }', targetDoc), undefined, false],
+    ['property path p+', targetDoc, translatedSparqlPatch('INSERT { ?s <http://example/q> 1 } WHERE { ?s <http://example/p>+ ?o }', targetDoc), undefined, false],
+    ['cross-graph property path', targetDoc, translatedSparqlPatch(`INSERT { ?s <http://example/q> 1 } WHERE { GRAPH <${otherDoc}> { ?s <http://example/p>+ ?o } }`, targetDoc), undefined, false],
+    ['DELETE WHERE cross-graph', targetDoc, translatedSparqlPatch(`DELETE WHERE { GRAPH <${otherDoc}> { ?s ?p ?o } }`, targetDoc), undefined, false],
+    ['ADD', targetDoc, translatedSparqlPatch(`ADD <${targetDoc}> TO <${otherDoc}>`, targetDoc), undefined, false],
+    ['COPY', targetDoc, translatedSparqlPatch(`COPY <${targetDoc}> TO <${otherDoc}>`, targetDoc), undefined, false],
+    ['MOVE', targetDoc, translatedSparqlPatch(`MOVE <${targetDoc}> TO <${otherDoc}>`, targetDoc), undefined, false],
+    ['LOAD', targetDoc, translatedSparqlPatch(`LOAD <${otherDoc}> INTO GRAPH <${targetDoc}>`, targetDoc), undefined, false],
+    ['CREATE', targetDoc, translatedSparqlPatch(`CREATE GRAPH <${otherDoc}>`, targetDoc), undefined, false],
+    ['DROP', targetDoc, translatedSparqlPatch(`DROP GRAPH <${otherDoc}>`, targetDoc), undefined, false],
+    ['CLEAR', targetDoc, translatedSparqlPatch(`CLEAR GRAPH <${otherDoc}>`, targetDoc), undefined, false],
+    ['malformed deleteinsert delete', targetDoc, sparqlPatch({ type: 'deleteinsert', delete: 'bad' }), undefined, false],
+    ['malformed deleteinsert insert', targetDoc, sparqlPatch({ type: 'deleteinsert', insert: 'bad' }), undefined, false],
+    ['malformed where null', targetDoc, sparqlPatch({ type: 'deleteinsert', where: null }), undefined, false],
+    ['unknown where operator', targetDoc, sparqlPatch({ type: 'deleteinsert', where: { type: 'unknownop' } }), undefined, false],
+    ['unparsed patch', targetDoc, sparqlPatch(undefined), undefined, false],
   ] as const)('keeps full exclusive hierarchy write locks for %s', async (_label, path, patch, conditions, isAux) => {
     const locks = new WrappedExpiringReadWriteLocker(
       new GreedyReadWriteLocker(new MemoryResourceLocker(), new MemoryMapStorage<number>()), 6000,
@@ -1151,18 +1182,18 @@ describe('HierarchyLockingResourceStore PATCH shared ancestors', () => {
     }
   });
 
-  it('uses shared ancestors for same-graph SPARQL UPDATE, NOP, compositeupdate, and N3Patch', async () => {
+  it('uses shared ancestors for real translated single-target SPARQL UPDATEs and N3Patch', async () => {
     const locks = new WrappedExpiringReadWriteLocker(
       new GreedyReadWriteLocker(new MemoryResourceLocker(), new MemoryMapStorage<number>()), 6000,
     );
     const target = { path: `${root}pod/chats/messages.ttl` };
     const patches = [
-      sparqlPatch({ type: 'nop' }),
-      sparqlPatch({ type: 'deleteinsert', insert: [{ graph: { termType: 'NamedNode', value: target.path } }] }),
-      sparqlPatch({ type: 'compositeupdate', updates: [
-        { type: 'deleteinsert', delete: [{ graph: { termType: 'DefaultGraph' } }] },
-        { type: 'deleteinsert', insert: [{ graph: { termType: 'NamedNode', value: target.path } }], where: { type: 'graph', name: { termType: 'NamedNode', value: target.path }, patterns: [] } },
-      ] }),
+      translatedSparqlPatch('', target.path),
+      translatedSparqlPatch('INSERT DATA { <#m1> <http://example/p> "hi" . }', target.path),
+      translatedSparqlPatch('DELETE DATA { <#m1> <http://example/p> "hi" . }', target.path),
+      translatedSparqlPatch('DELETE { ?s <http://example/p> ?o } INSERT { ?s <http://example/p> "new" } WHERE { ?s <http://example/p> ?o }', target.path),
+      translatedSparqlPatch(`INSERT DATA { GRAPH <${target.path}> { <#m1> <http://example/p> "hi" . } }`, target.path),
+      translatedSparqlPatch(`DELETE DATA { <#m1> <http://example/p> "old" . }; INSERT DATA { GRAPH <${target.path}> { <#m1> <http://example/p> "new" . } }`, target.path),
       n3Patch(),
     ];
     for (const patch of patches) {
