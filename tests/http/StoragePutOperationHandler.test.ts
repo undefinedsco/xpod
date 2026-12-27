@@ -1,4 +1,6 @@
-import { BasicRepresentation, HH, type AuxiliaryStrategy, type ChangeMap, type OperationHandlerInput, type Representation, type ResourceStore } from '@solid/community-server';
+import type { MixDataAccessor } from '../../src/storage/accessors/MixDataAccessor';
+import type { HierarchyLockingResourceStore } from '../../src/storage/HierarchyLockingResourceStore';
+import { BasicConditionsParser, BasicRepresentation, type HttpRequest, HH, type AuxiliaryStrategy, type ChangeMap, type OperationHandlerInput, type Representation, type ResourceStore } from '@solid/community-server';
 import { expect, it } from 'vitest';
 import { StoragePutOperationHandler } from '../../src/http/StoragePutOperationHandler';
 import { StorageETagHandler } from '../../src/storage/conditions/StorageETagHandler';
@@ -52,4 +54,33 @@ it('does not emit a validator for transformed RDF without a persisted representa
     .handle(input(new BasicRepresentation('<#a> <#b> <#c>.', target, 'text/turtle')));
   expect(response.statusCode).toBe(201);
   expect(response.metadata?.get(HH.terms.etag)).toBeUndefined();
+});
+
+it('only dispatches cold migration for a single strong Xpod precondition', async () => {
+  const revisions: string[] = [];
+  const locker = { withMutationLocks: async <T>(_id: typeof target, action: () => Promise<T>) => action() };
+  const migrator: Pick<MixDataAccessor, 'migrateToColdStorage'> = {
+    async migrateToColdStorage(_store, identifier, revision) {
+      expect(identifier).toEqual(target);
+      revisions.push(revision);
+    },
+  };
+  const handler = new StoragePutOperationHandler({} as ResourceStore, auxiliary, etags,
+    migrator as MixDataAccessor, locker as HierarchyLockingResourceStore);
+  const parser = new BasicConditionsParser(etags);
+  const makeOperation = async (tag?: string): Promise<OperationHandlerInput> => {
+    const value = input(new BasicRepresentation('', target, 'application/vnd.xpod.cold-migration'));
+    value.operation.conditions = await parser.handle({
+      method: 'PUT', headers: tag ? { 'if-match': tag } : {},
+    } as HttpRequest);
+    return value;
+  };
+  const revision = 'a'.repeat(32);
+  for (const tag of [undefined, '*', `W/"xpod-${revision}-png"`, `"xpod-${revision}-png", "other"`]) {
+    await expect(handler.handle(await makeOperation(tag))).rejects.toMatchObject({ statusCode: 412 });
+  }
+  expect(revisions).toEqual([]);
+  const response = await handler.handle(await makeOperation(`"xpod-${revision}-png"`));
+  expect(response.statusCode).toBe(204);
+  expect(revisions).toEqual([revision]);
 });

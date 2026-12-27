@@ -1,6 +1,7 @@
 import { canChangeCredentialOffering, credentialMigrationEndpoint, isCredentialMigrationEndpoint } from '@undefineds.co/ai-connections-runtime/provider-catalog';
 import type { AiConnectionsProvider } from '@undefineds.co/ai-connections-runtime/client';
 import { listPodConnectionModelSelections } from '../../../shared/pod-connection-model-selections';
+import { executeOAuthRefreshRequest, safeJson } from '../../../oauth/tokenTransport';
 import type { GatewayCredentialHealthRecord } from '../AiGatewayService';
 import {
   createHash,
@@ -1733,7 +1734,7 @@ export class DeviceCodeConnectAdapter extends SignedConnectAttemptAdapterBase {
       refresh,
       this.clientId,
       input.refreshToken,
-      input.signal,
+      { signal: input.signal },
     );
     const body = refreshResult.body;
     if (!refreshResult.ok) {
@@ -2170,7 +2171,7 @@ export class AuthorizationCodeConnectAdapter extends SignedConnectAttemptAdapter
       refresh,
       this.clientId,
       input.refreshToken,
-      input.signal,
+      { signal: input.signal },
     );
     const body = refreshResult.body;
     if (!refreshResult.ok) {
@@ -5070,31 +5071,6 @@ function customProviderInstanceCredentialId(provider: string): string | undefine
     : undefined;
 }
 
-async function safeJson(response: Response): Promise<Record<string, unknown>> {
-  const text = await response.text();
-  if (!text) {
-    if (response.ok) {
-      throw new Error('Provider returned an empty JSON response');
-    }
-    return {};
-  }
-  try {
-    const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      if (response.ok) {
-        throw new Error('Provider returned a non-object JSON response');
-      }
-      return {};
-    }
-    return parsed as Record<string, unknown>;
-  } catch {
-    if (response.ok) {
-      throw new Error('Provider returned invalid JSON');
-    }
-    return {};
-  }
-}
-
 function stringFrom(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
@@ -5279,27 +5255,6 @@ function deviceCodePollField(protocol: DeviceCodeProtocolDescriptor): string {
   return protocol.poll.deviceCodeField
     ?? protocol.begin.deviceCodeField
     ?? (protocol.poll.codec === 'deviceCodeJson' ? 'device_auth_id' : 'device_code');
-}
-
-async function executeOAuthRefreshRequest(
-  fetchImpl: typeof fetch,
-  request: (init: RequestInit) => RequestInit,
-  refresh: { endpoint: string; headers?: Record<string, string> },
-  clientId: string,
-  refreshToken: string,
-  signal?: AbortSignal,
-): Promise<{ ok: boolean; body: Record<string, unknown> }> {
-  const response = await fetchImpl(refresh.endpoint, request({
-    method: 'POST',
-    signal,
-    headers: withProtocolHeaders({ 'Content-Type': 'application/x-www-form-urlencoded' }, refresh.headers),
-    body: new URLSearchParams(metadataWithoutUndefined({
-      grant_type: 'refresh_token',
-      refresh_token: refreshToken,
-      client_id: clientId,
-    }) as Record<string, string>),
-  }));
-  return { ok: response.ok, body: await safeJson(response) };
 }
 
 function withProtocolHeaders(
