@@ -100,6 +100,10 @@ import {
   buildRunResourceId,
   buildRunStepResourceId,
   canClaimRun,
+  runFinishChanges,
+  runFinishMetadataChanges,
+  isRunFinishStatus,
+  type RunStartInput,
   canStartClaimedRun,
   extractResourceLocalId,
   isBaseRelativeResourceId,
@@ -2290,6 +2294,42 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   // Run Operations
   // =========================================================================
 
+  async finishOwnedRun(proposed: RunRecordData, owner: string, context: StoreContext): Promise<boolean> {
+    if (typeof owner !== 'string' || !owner.trim() || !isRunFinishStatus(proposed.status)) return false;
+    const db = await this.getDb(context);
+    const iri = this.resolveDataResource(proposed.id, context);
+    const merged = await updateConditionalResource<RunRecordData | undefined>({
+      iri, fetch: this.runDocumentFetch(context), columns: Run.columns, explicitColumnsOnly: true,
+      serialize: values => db.insert(Run).values({ id: proposed.id, ...values }).toSPARQL().query,
+      update: (quads, readInline) => {
+        const current = this.readRunDocumentState(quads, iri, proposed.updatedAt, proposed.createdAt);
+        if (current.status !== RunStatus.RUNNING || current.leaseOwner !== owner ||
+            readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA)) ||
+            readPendingRunDelivery(readInline('metadata', RUN_PENDING_DELIVERY_METADATA))) {
+          return { result: undefined };
+        }
+        const result = mergeRunCancellation({ ...proposed, ...current, ...runFinishChanges(proposed) }, current);
+        const values = this.runValues(result);
+        const finishValues = Object.fromEntries(
+          [...Object.keys(runFinishChanges(result)), 'cancelRequestedAt'].map(key => [key, values[key]]),
+        );
+        const metadataChanges = runFinishMetadataChanges(result, {
+          approvalSessionKey: readInline('metadata', 'approvalSessionKey'),
+          waitingTool: this.parseJsonObject(readInline('metadata', 'waitingTool')),
+        });
+        result.metadata = { ...proposed.metadata, ...metadataChanges };
+        return { result, values: finishValues,
+          inline: Object.entries(metadataChanges).map(([key, value]) => ({ column: 'metadata', key, value })),
+        };
+      },
+    });
+    if (!merged) return false;
+    await this.invalidateInlineCache(db);
+    Object.assign(proposed, runFinishChanges(merged), { cancelRequestedAt: merged.cancelRequestedAt });
+    if (merged.metadata !== undefined) proposed.metadata = merged.metadata;
+    return true;
+  }
+
   async saveRun(run: RunRecordData, context: StoreContext): Promise<void> {
     const db = await this.getDb(context);
     run.id = buildRunResourceId(run);
@@ -3290,9 +3330,10 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   }
 
   async startClaimedRun(
-    input: { runId: string; leaseOwner: string; now: number },
+    input: RunStartInput,
     context: StoreContext,
   ): Promise<RunRecordData | undefined> {
+    if (!Number.isSafeInteger(input.now)) return undefined;
     const run = await this.loadCommittedRun(input.runId, context);
     const db = await this.getDb(context);
     const iri = this.resolveDataResource(run.id, context);
@@ -3307,14 +3348,22 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         const current = this.readRunDocumentState(quads, iri, now);
         if (readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA)) ||
             readPendingRunDelivery(readInline('metadata', RUN_PENDING_DELIVERY_METADATA)) ||
-            !canStartClaimedRun(current, { leaseOwner: input.leaseOwner, now })) return { result: undefined };
+            !canStartClaimedRun(current, { ...input, now })) return { result: undefined };
         const updatedAt = Math.max(now, current.updatedAt);
         return {
-          result: { ...run, ...current, status: RunStatus.RUNNING, startedAt: now, updatedAt },
+          result: { ...run, ...current, status: RunStatus.RUNNING, startedAt: now, updatedAt,
+            ...(input.acquireUntil === undefined ? {} : {
+              leaseOwner: input.leaseOwner, leaseExpiresAt: input.acquireUntil, heartbeatAt: now,
+            }),
+          },
           values: {
             status: RunStatus.RUNNING,
             startedAt: new Date(now * 1000),
             updatedAt: new Date(updatedAt * 1000),
+            ...(input.acquireUntil === undefined ? {} : {
+              leaseOwner: input.leaseOwner, leaseExpiresAt: new Date(input.acquireUntil * 1000),
+              heartbeatAt: new Date(now * 1000),
+            }),
           },
         };
       },
