@@ -670,7 +670,8 @@ describe('process-local platform provider for an already authenticated account',
   it('accepts exactly the RC and production platform origins', () => {
     expect(requirePlatformOrigin(`${RC}/`).origin).toBe(RC);
     expect(requirePlatformOrigin('https://id.undefineds.co/').origin).toBe('https://id.undefineds.co');
-    for (const value of ['https://evil.test/', 'http://id.undefineds.co/', `${RC}/path`, 'https://id.undefineds.co:8443/']) {
+    expect(requirePlatformOrigin('https://id.undefineds.cn/').origin).toBe('https://id.undefineds.cn');
+    for (const value of ['https://evil.test/', 'http://id.undefineds.co/', 'http://id.undefineds.cn/', `${RC}/path`, 'https://id.undefineds.co:8443/', 'https://id.undefineds.cn:8443/']) {
       expect(() => requirePlatformOrigin(value)).toThrow(PlatformProviderError);
     }
   });
