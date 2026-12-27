@@ -55,7 +55,10 @@
       "cloudProfileAccounts": "CloudProfileCreator:_options_accountStorage",
       "cloudProfileLocker": "CloudProfileCreator:_options_resourceLocker",
       "cloudProfileHandlerCreator": "CloudProfilePreparationHandler:_cloudProfileCreator",
-      "provisionCloudProfiles": "ProvisionPodCreator:_args_cloudProfileCreator"
+      "provisionCloudProfiles": "ProvisionPodCreator:_args_cloudProfileCreator",
+      "intermediateCreateResourceSet": "SafeIntermediateCreateExtractor:_resourceSet",
+      "intermediateCreateStrategy": "SafeIntermediateCreateExtractor:_strategy",
+      "intermediateCreateSource": "SafeIntermediateCreateExtractor:_source"
     }
   ],
   "import": [
@@ -73,6 +76,20 @@
         "serverFactory": { "@id": "urn:solid-server:default:ServerFactory" },
         "port": { "@id": "urn:solid-server:default:variable:port" },
         "socketPath": { "@id": "urn:solid-server:default:variable:socket" }
+      }
+    },
+    {
+      "comment": "等位替换 CSS ModesExtractor：保留 CachedHandler，仅在 IntermediateCreateExtractor 增加 isRootContainer 守卫，避免根容器缺失时调用 getParentContainer 抛出 500。",
+      "@type": "Override",
+      "overrideInstance": { "@id": "urn:solid-server:default:ModesExtractor" },
+      "overrideParameters": {
+        "@type": "CachedHandler",
+        "source": {
+          "@type": "SafeIntermediateCreateExtractor",
+          "intermediateCreateResourceSet": { "@id": "urn:solid-server:default:CachedResourceSet" },
+          "intermediateCreateStrategy": { "@id": "urn:solid-server:default:IdentifierStrategy" },
+          "intermediateCreateSource": { "@id": "urn:solid-server:default:HttpModesExtractor" }
+        }
       }
     },
     {
