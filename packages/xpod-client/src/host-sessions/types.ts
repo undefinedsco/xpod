@@ -1,0 +1,63 @@
+export type HostHarnessMessageRole = 'user' | 'assistant' | 'system';
+
+export type HostHarnessSessionStatus = 'active' | 'waiting_input' | 'completed';
+
+export interface HostHarnessSessionMessage {
+  key: string;
+  role: HostHarnessMessageRole;
+  content: string;
+  createdAt: string;
+  senderName?: string;
+}
+
+export interface HostHarnessSessionSummary {
+  harnessId: string;
+  harnessName: string;
+  nativeSessionId: string;
+  title: string;
+  cwd?: string;
+  gitBranch?: string;
+  model?: string;
+  sourcePath: string;
+  status: HostHarnessSessionStatus;
+  resumable: boolean;
+  executorId?: string;
+  createdAt: string;
+  updatedAt: string;
+  messageCount: number;
+  lastMessagePreview?: string;
+  messages?: HostHarnessSessionMessage[];
+}
+
+export interface HostHarnessScanOptions {
+  homeDir?: string;
+  cwd?: string;
+  limit?: number;
+  withMessages?: boolean;
+  maxMessages?: number;
+  maxMessageChars?: number;
+  maxFileBytes?: number;
+  harnessIds?: string[];
+}
+
+export interface HostHarnessSessionScanner {
+  readonly id: string;
+  readonly displayName: string;
+  readonly resumable: boolean;
+  readonly executorId?: string;
+  scan(options: HostHarnessScanOptions): Promise<HostHarnessSessionSummary[]>;
+}
+
+export interface HostHarnessSyncBatch {
+  hostId: string;
+  hostName: string;
+  deviceId: string;
+  syncedAt: string;
+  sessions: HostHarnessSessionSummary[];
+}
+
+export const DEFAULT_SCAN_LIMIT = 20;
+export const DEFAULT_MAX_MESSAGES = 20;
+export const DEFAULT_MAX_MESSAGE_CHARS = 4_000;
+export const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const ACTIVE_SESSION_WINDOW_MS = 10 * 60 * 1000;

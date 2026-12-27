@@ -1,12 +1,13 @@
 import { isKnownExecutorReason } from '@undefineds.co/shared-ui';
 import type {
+  AcpConcurrencySnapshot,
   AiNativeExecutionCapability,
   AiNativeExecutionDevice,
   AiNativeExecutionRead,
   TaskExecutorReasonCode,
   TaskExecutorStatus,
 } from '@undefineds.co/extension-sdk/web';
-import { discoverPairedRunDevices } from '../pages/tasks/paired-run-devices';
+import { discoverPairedRunDevices, withScopedTimeout } from '../pages/tasks/paired-run-devices';
 
 /**
  * The one execution scope this capability may describe.
@@ -204,6 +205,47 @@ function parseExecutor(value: unknown): TaskExecutorStatus | undefined {
  * row, and discovery must not treat an unparsable answer as proof of the exact
  * device it claims to be.
  */
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function parseConcurrency(value: unknown): AcpConcurrencySnapshot | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const candidate = value as Record<string, unknown>;
+  if (candidate.mode !== 'auto' && candidate.mode !== 'custom') return undefined;
+  if (
+    !isNonNegativeInt(candidate.min) ||
+    !isNonNegativeInt(candidate.max) ||
+    !isNonNegativeInt(candidate.limit) ||
+    !isNonNegativeInt(candidate.defaultLimit) ||
+    !isNonNegativeInt(candidate.running) ||
+    !isNonNegativeInt(candidate.waitingInput) ||
+    !isNonNegativeInt(candidate.available)
+  ) {
+    return undefined;
+  }
+  if (
+    candidate.min < 1 ||
+    candidate.max < candidate.min ||
+    candidate.limit < candidate.min ||
+    candidate.limit > candidate.max ||
+    candidate.defaultLimit < candidate.min ||
+    candidate.defaultLimit > candidate.max
+  ) {
+    return undefined;
+  }
+  return {
+    limit: candidate.limit,
+    defaultLimit: candidate.defaultLimit,
+    mode: candidate.mode,
+    min: candidate.min,
+    max: candidate.max,
+    running: candidate.running,
+    waitingInput: candidate.waitingInput,
+    available: candidate.available,
+  };
+}
+
 function parseExecutionDevice(value: unknown): ProjectedDevice {
   // No execution device on this host is an absence, not a failed read.
   if (value === undefined || value === null) {
@@ -226,7 +268,8 @@ function parseExecutionDevice(value: unknown): ProjectedDevice {
     seen.add(executor.runner);
     executors.push(executor);
   }
-  return { deviceId, executors };
+  const concurrency = parseConcurrency(record.concurrency);
+  return { deviceId, executors, ...(concurrency ? { concurrency } : {}) };
 }
 
 /**
@@ -246,9 +289,11 @@ function parseExecutionDevice(value: unknown): ProjectedDevice {
 export function createXpodAiNativeExecutionCapability(
   options: CreateXpodAiNativeExecutionCapabilityOptions,
 ): AiNativeExecutionCapability {
+  const verifiedOrigins = new Map<string, string>();
   return {
     async list(signal: AbortSignal): Promise<AiNativeExecutionRead> {
       signal.throwIfAborted();
+      verifiedOrigins.clear();
       const origin = currentPageOrigin();
       const scope = currentScope(options);
       if (!origin || !scope) return { state: 'unavailable' };
@@ -293,6 +338,7 @@ export function createXpodAiNativeExecutionCapability(
         if (deviceId) claims.set(deviceId, (claims.get(deviceId) ?? 0) + 1);
       };
       const valid: AiNativeExecutionDevice[] = [];
+      const candidateOrigins = new Map<string, string>();
       // The local catalogue is the first entry and only it can be an absence or
       // an invalid projection; a paired route whose payload does not name its
       // own device is recorded as a mismatch instead.
@@ -310,7 +356,13 @@ export function createXpodAiNativeExecutionCapability(
           continue;
         }
         claim(device.deviceId);
-        valid.push({ deviceId: device.deviceId, executors: device.executors });
+        const pairingOrigin = (device as { pairing?: { origin?: string } }).pairing?.origin;
+        candidateOrigins.set(device.deviceId, pairingOrigin ?? origin);
+        valid.push({
+          deviceId: device.deviceId,
+          executors: device.executors,
+          ...(device.concurrency ? { concurrency: device.concurrency } : {}),
+        });
       }
 
       // An unanswered confirmed route can still conflict with another route
@@ -329,6 +381,10 @@ export function createXpodAiNativeExecutionCapability(
       );
       if (repeated.size > 0) incomplete = true;
       const devices = valid.filter(device => !repeated.has(device.deviceId));
+      for (const device of devices) {
+        const deviceOrigin = candidateOrigins.get(device.deviceId);
+        if (deviceOrigin) verifiedOrigins.set(device.deviceId, deviceOrigin);
+      }
 
       // An unreadable or denied pairing listing is a failure, not an absence:
       // the current Pod may still have confirmed devices this read cannot see.
@@ -345,6 +401,60 @@ export function createXpodAiNativeExecutionCapability(
       return incomplete
         ? { state: 'ready', devices: [], incomplete: true }
         : { state: 'ready', devices: [] };
+    },
+
+    async setConcurrency(
+      maxConcurrentRuns: number | null,
+      signal: AbortSignal,
+      deviceId?: string,
+    ): Promise<AcpConcurrencySnapshot> {
+      signal.throwIfAborted();
+      if (
+        maxConcurrentRuns !== null &&
+        (typeof maxConcurrentRuns !== 'number' || !Number.isInteger(maxConcurrentRuns) || maxConcurrentRuns < 1 || maxConcurrentRuns > 64)
+      ) {
+        throw new Error('并发上限必须是 1 到 64 之间的整数或自动');
+      }
+      const origin = currentPageOrigin();
+      const scope = currentScope(options);
+      if (!origin || !scope) throw new Error('执行设备作用域不可用');
+
+      const targetOrigin = deviceId !== undefined ? verifiedOrigins.get(deviceId) : origin;
+      if (!targetOrigin) throw new Error('执行设备不可用');
+      const url = new URL('/api/tasks/execution/concurrency', targetOrigin);
+      if (url.origin !== targetOrigin || url.pathname !== '/api/tasks/execution/concurrency') {
+        throw new Error('执行设备地址不可用');
+      }
+
+      const scopeIsCurrent = () => {
+        const current = currentScope(options);
+        return currentPageOrigin() === origin && current !== undefined && sameScope(scope, current);
+      };
+      if (!scopeIsCurrent()) throw new Error('Execution device scope changed');
+
+      const response = await options.fetch(url, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Xpod-Pod-Url': scope.podUrl,
+        },
+        credentials: 'omit',
+        redirect: 'error',
+        cache: 'no-store',
+        body: JSON.stringify({ maxConcurrentRuns }),
+        signal: withScopedTimeout(signal),
+      });
+      signal.throwIfAborted();
+      if (!scopeIsCurrent()) throw new Error('Execution device scope changed');
+      if (!response.ok) {
+        throw new Error('保存并发上限失败');
+      }
+      const payload = await response.json().catch(() => undefined) as { concurrency?: unknown } | undefined;
+      signal.throwIfAborted();
+      if (!scopeIsCurrent()) throw new Error('Execution device scope changed');
+      const concurrency = parseConcurrency(payload?.concurrency);
+      if (!concurrency) throw new Error('执行设备返回的并发配置无效');
+      return concurrency;
     },
   };
 }

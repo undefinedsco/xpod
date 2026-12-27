@@ -83,6 +83,10 @@ import { registerTaskCredentialRoutes } from '../handlers/TaskCredentialHandler'
 import { registerAiClientConfigurationRoutes } from '../handlers/AiClientConfigurationHandler';
 import { registerDeviceNotificationRuntime, type DeviceNotificationRuntimeOptions } from '../handlers/DeviceNotificationRuntime';
 import { registerSystemNotificationRoutes } from '../handlers/SystemNotificationHandler';
+import { registerHostSessionRoutes } from '../handlers/HostSessionSyncHandler';
+import { HostSessionContinueBroker } from '../service/HostSessionContinueBroker';
+import { HostSessionContinueService } from '../service/HostSessionContinueService';
+import { HostSessionSyncService } from '../service/HostSessionSyncService';
 import { AiClientConfigurationService } from '../service/AiClientConfigurationService';
 import type { EdgeNodeRepository } from '../../identity/drizzle/EdgeNodeRepository';
 import { UsageRepository } from '../../storage/quota/UsageRepository';
@@ -362,6 +366,7 @@ function registerSharedRoutes(
     service: container.resolve('swarmPeerSignalingService'),
   });
   const taskDevices = container.resolve('installedTaskDevices', { allowUnregistered: true });
+  const acpDevices = container.resolve('installedAcpDevices', { allowUnregistered: true });
   const managedDeviceTaskService = container.resolve('managedDeviceTaskService');
   // A manual start of a Task already assigned to this installation. Only an
   // admitted device/Pod scope and its exact active grant may name the Task;
@@ -374,6 +379,10 @@ function registerSharedRoutes(
     taskService: container.resolve('taskService'), runStore: chatKitStore,
     liveStepBuffer: runLiveStepBuffer,
     listTaskExecutors: taskDevices && (context => taskDevices.taskExecutors(context)),
+    ...(acpDevices ? {
+      setTaskConcurrency: (maxConcurrentRuns, context) =>
+        acpDevices.setMaxConcurrentRunsForOwner(maxConcurrentRuns, context),
+    } : {}),
     resolveDeviceTaskCreation: managedDeviceTaskService && (async (context, deviceId) => {
       const taskAgent = await taskDevices?.resolveDeviceTaskCreation(context, deviceId);
       return taskAgent && { ...taskAgent, service: managedDeviceTaskService };
@@ -454,6 +463,33 @@ function registerSharedRoutes(
     podLookupRepository,
     usageRepo: new UsageRepository(container.resolve('db')),
     aiConnectionStatusReader: new DrizzlePodAiConnectionsStatusReader(ownerPodAccess, config.edition),
+  });
+  const hostSessionSyncService = new HostSessionSyncService({
+    podAccess: ownerPodAccess,
+    podBaseUrlResolver: container.resolve('aiConnectionsPodBaseUrlResolver'),
+  });
+  const hostSessionContinueBroker = new HostSessionContinueBroker({
+    localDeviceId: config.edition !== 'cloud' ? config.nodeId : undefined,
+  });
+  server.addShutdownHandler(() => hostSessionContinueBroker.close());
+  const hostSessionNodeAuth = config.edition === 'cloud'
+    ? new NodeTokenAuthenticator({ repository: nodeRepo })
+    : undefined;
+  const hostSessionOwnedDeviceIds = config.edition === 'cloud'
+    ? async (webId: string) => {
+      const owned = await podLookupRepository.findAllByWebId(webId);
+      return [...new Set(owned.flatMap((pod) => [pod.edgeNodeId, pod.nodeId]).filter((id): id is string => id !== undefined))];
+    }
+    : undefined;
+  registerHostSessionRoutes(server, {
+    service: hostSessionSyncService,
+    continueService: new HostSessionContinueService({
+      syncService: hostSessionSyncService,
+      broker: hostSessionContinueBroker,
+    }),
+    broker: hostSessionContinueBroker,
+    nodeAuth: hostSessionNodeAuth,
+    ownedDeviceIds: hostSessionOwnedDeviceIds,
   });
   const aiConfigStore = new DrizzlePodAiConfigStore({
     podAccess: ownerPodAccess,

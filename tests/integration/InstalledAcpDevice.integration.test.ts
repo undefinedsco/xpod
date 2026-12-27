@@ -18,6 +18,11 @@ import { resolveTaskResource } from '../../src/api/tasks/store';
 import { CredentialStatus } from '../../src/credential/schema/types';
 import { runExecutionScopeKey, type RunProjectionScope } from '../../src/api/runs/RunProjectionOutbox';
 import { localPiStorageRoot } from '../../src/api/runs/createInstalledLocalPiExecution';
+import {
+  MAX_CONCURRENT_ACP_RUNS_LIMIT,
+  MIN_CONCURRENT_ACP_RUNS,
+  resolveDefaultMaxConcurrentAcpRuns,
+} from '../../src/api/runs/LocalAcpRunDevice';
 import { getSqliteRuntime } from '../../src/storage/SqliteRuntime';
 import { XpodTestStack } from '../helpers/XpodTestStack';
 import { launchFixture, reviewedClaudeFixture } from '../helpers/fixtureAcpLaunch';
@@ -150,11 +155,27 @@ it('recovers native dispatch and delivers an owner decision to the live ACP requ
     const catalog = await send('/api/tasks');
     expect(catalog.status).toBe(200);
     const entries = (await catalog.json()).execution;
-    expect(entries).toEqual({ deviceId, workspaces: [{ runner: 'acp:claude', workspace }], acceptsTaskAssignments: true, executors: [{
-      runner: 'acp:claude', label: 'Claude Code', version: '1.2.3', installed: true, probed: true,
-      availability: 'unverified', authenticated: 'unknown', verified: false, quota: null,
-      sessionRestore: 'load',
-    }] });
+    const defaultLimit = resolveDefaultMaxConcurrentAcpRuns();
+    expect(entries).toEqual({
+      deviceId,
+      workspaces: [{ runner: 'acp:claude', workspace }],
+      acceptsTaskAssignments: true,
+      concurrency: {
+        limit: defaultLimit,
+        defaultLimit,
+        mode: 'auto',
+        min: MIN_CONCURRENT_ACP_RUNS,
+        max: MAX_CONCURRENT_ACP_RUNS_LIMIT,
+        running: 0,
+        waitingInput: 0,
+        available: defaultLimit,
+      },
+      executors: [{
+        runner: 'acp:claude', label: 'Claude Code', version: '1.2.3', installed: true, probed: true,
+        availability: 'unverified', authenticated: 'unknown', verified: false, quota: null,
+        sessionRestore: 'load',
+      }],
+    });
     const deviceCatalog = await send('/api/tasks/execution');
     expect(deviceCatalog.status).toBe(200);
     expect(await deviceCatalog.json()).toEqual({ execution: entries });
