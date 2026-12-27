@@ -14,7 +14,7 @@
 |---|---|---|---|---|
 | `xpod` | `docs/superagent-architecture.md`（§5.1） | POA 硬门禁、渐进放权与安全边界 | `权威有效` | 主体规则有效；需补交叉引用说明：`target/action/riskCeiling` 同时承担硬上限与候选粗筛作用，Grant Wiki 语义覆盖与把握度等待窗口以本文为准。 |
 | `xpod` | `docs/superpowers/specs/2026-10-01-xpod-desktop-shell-and-applets-design.md`（§4.1、§5.1、§7、§8） | 桌面外壳、八类模型用途与 `InboxNotification / Approval / Grant` 分层 | `权威有效` | 八类模型用途术语与 `Approval`/`Grant` 单次/长期分离规则有效；需注意 `models@0.2.65` 尚缺 `decision` 类型及音视频/决策默认槽位（见 §3）。 |
-| `xpod` | `docs/external-agent-executors.md`（§3.4） | ACP 执行器隔离与机主声明 `routine` 放行 | `需对齐` | 机主在设备审批文件声明 `routine` 且外层 OS 沙箱运行时探测通过时，允许 `RoutineWorkspaceApprovals` 直接回复 `allow_once`，与 `auto-judge` 默认 10 分钟等待窗口存在待拍板边界冲突（见 §2.4）。 |
+| `xpod` | `docs/external-agent-executors.md`（§3.4） | ACP 执行器隔离与机主声明 `routine` 放行 | `需对齐` | 机主在设备审批文件声明 `routine` 且外层 OS 沙箱运行时探测通过时，允许 `RoutineWorkspaceApprovals` 直接回复 `allow_once`；已拍板保留为独立零等待直通边界（见 §2.4 第 1 条），建议补注交叉引用。 |
 | `xpod` | `docs/testing/task-approval-acceptance.md` | 真实 Gateway 任务审批端到端验收基线 | `权威有效` | 仍以 `request_approval` 人工单次决策为准，无 `auto-judge` / Grant 验收步骤；可保持作为 Phase 1 人工审批基线。 |
 | `xpod` | `docs/symphony-decision-upgrade.md` | Jev / Laya 有界决策模型协议差距分析 | `需对齐` | 正确反对用 `chat/completions` 冒充 `decision` 协议，但未与 R6 `auto-judge` 及 TTS/STT 前置分流场景统一收口。 |
 | `LinX` | `docs/superpowers/specs/2026-10-11-linx-r6-interaction-implementation.md`（T5 / W7 / K11 / §3.1–3.3） | R6 交互落地 Spec（含自动判断与 `GrantsView`） | `权威有效` | 核心产品规则（无 Grant 永等人工、高 10m / 中 2h / 低退回、高影响单独确认、复查与撤权）与 `auto-judge.ts` 一致；注：§3.1 仍提及 `services/chatkit-local`（代码历史留存说明），不影响自动审批规则。 |
@@ -57,7 +57,7 @@
 对齐 `LinX` `docs/cli-app-shared-core.md` 与 `packages/agent-runtime/src/auto-judge.ts`：
 
 1. **Grant Wiki 存储与形态**：
-   - `grantResource` 存于 `/settings/autonomy/grants/{id}.ttl`（主类型 `odrl:Policy`，附加 `rdf:type udfs:AutonomyGrant`），是用户可维护的 Wiki 页面（含 `title`、`summary`、`description`、`schema`、`pageKind`、`wikiStatus`、`tags`、`source`、`sourceHash`、`compiledAt`、`compiledFrom`、`related`、`context` 等字段；注意 `models@0.2.65` 尚无 `body` 列，见 §2.4）。
+   - `grantResource` 存于 `/settings/autonomy/grants/{id}.ttl`（主类型 `odrl:Policy`，附加 `rdf:type udfs:AutonomyGrant`），是用户可维护的 Wiki 页面（含 `title`、`summary`、`description`、`schema`、`pageKind`、`wikiStatus`、`tags`、`source`、`sourceHash`、`compiledAt`、`compiledFrom`、`related`、`context` 等字段；已拍板暂不补 `body` 列，统一收口使用 `description` / `policy`，见 §2.4 第 5 条）。
    - `target`、`action`、`riskCeiling` 同时承担**硬上限**与**候选粗筛/排序**（`exact` 目标优先于容器/文档级包含，排除已 `revokedAt` 与非 `allow` 条目）。
    - 由「决策」模型结合页面正文/摘要/标签/来源/上下文判定语义覆盖及把握度。
 2. **三档把握度与反悔窗口**：
@@ -101,30 +101,24 @@
   - **不提供云端代付免费模型**（platform 不代付音频推理成本）。
   - **主推 Pod BYOK**（用户自备 API Key 存入 Pod）+ **免费层 / 低价 OpenAI 兼容供应商预设** + **后续端侧 / 本地免费兜底**。
 
-### 2.4 待拍板冲突（需产品/架构显式决策，本文不擅自定死）
+### 2.4 已拍板裁决（2026-12-27）
 
-跨仓库核查发现以下 6 项无法单靠文档整理消解的真实冲突/张力，提交用户拍板：
+跨仓库核查识别的 6 项冲突/张力，已于 **2026-12-27** 由产品负责人全部拍板定案，后续 `xpod` / `LinX` / `@undefineds.co/models` 实现与文档清理均以此为准：
 
-1. **确定性低风险工具调用 / `routine` 声明是否跳过 `auto-judge` 10 分钟等待窗口？**
-   - `xpod` 侧（[`docs/external-agent-executors.md`](external-agent-executors.md) §3.4、`src/api/runs/RoutineWorkspaceApprovals.ts`）：机主在设备审批文件显式声明 `routine` 且运行时探测证实外层 OS 沙箱边界有效时，工作区内读写与内置只读/测试命令会**立即返回 `allow_once`（零等待）**。
-   - `LinX` 侧（`packages/agent-runtime/src/auto-judge.ts`）：任何命中 Grant 的高把握请求默认必须等待 **10 分钟**（除非用户在 `GrantsView` 把 `high` 档手动设为 `0`）。
-   - **需拍板**：零等待直通是否作为独立硬边界保留（仅限「机主本机显式声明 `routine` + OS 沙箱运行时探测通过 + 工作区内确定性操作」），还是所有命中 Grant 的高把握请求统一走反悔窗口？
-2. **`auto-mode.ts` 本地 fallback `reactionWindowMs: 0` 是否废除？**
-   - `LinX` `packages/agent-runtime/src/auto-mode.ts`（L1107–1111）在 AI 秘书不可用时存在本地 fallback（`confidence: 0.7`, `reactionWindowMs: 0`），且仍保留 `@deprecated` 的 5–60s 反应窗口常量（L288–292）；`docs/backend-pod-contract.md` 也保留了 `local trusted-command fallback` 描述。
-   - **需拍板**：AI 秘书/决策模型不可用时，是彻底禁止自动放行（一律退回人工等待），还是允许特定受限本地回退？
-3. **Grant 语义覆盖 vs 当前 `auto-judge.ts` 精确匹配**：
-   - `cli-app-shared-core.md` L65 要求 `target/action/riskCeiling` **只能**用于粗筛排序，语义覆盖必须由 AI 读取 Wiki 正文判定。
-   - 当前 `auto-judge.ts` `matchAutoJudgeGrants` 实际对 `action` 做**字符串严格相等匹配**，且尚未接入 LLM 语义核验。
-   - **需拍板**：保留 `target/action/riskCeiling` 作为**硬前置过滤 + 后续叠加 LLM 语义核验**，还是允许 LLM 语义召回超出字面 `action` 相等的条目（可能增大误放权面）？
-4. **`approvalResource.expiresAt` 的跨端统一语义**：
-   - `xpod` `src/api/runs/RunApproval.ts` 默认写入 `createdAt + 24h` 的 `expiresAt`；`LinX` `auto-judge.ts` 注释明确不使用 `expiresAt`。
-   - **需拍板**：跨端正式约定「`expiresAt` 只表示请求到期失效/不再等待，绝不自动批准；`auto-judge` 倒计时只使用 `leaseExpiresAt`」。
-5. **`grantResource` 是否新增 `body` 列**：
-   - `LinX` `cli-app-shared-core.md` L63 列出了 `body` 字段，但 `@undefineds.co/models@0.2.65` 的 `grantResource` 实际仅有 `summary` / `description` / `policy` / `context`。
-   - **需拍板**：在 `@undefineds.co/models` 为 `grantResource` 新增 `body` 列，还是统一收口到现有 `description` / `policy` 字段？
-6. **「决策」模型槽位过渡期是否允许显式回退至 `fast` / `chat` 模型**：
-   - `xpod` `docs/symphony-decision-upgrade.md` 反对用 `chat/completions` 冒充 `decision` 协议；`LinX` `docs/cli-app-shared-core.md` §4 则把审批判断/路由归于 `fast companion model`（`linx-lite`）。
-   - **需拍板**：在专用决策协议与 `decisionModel` 槽位落地前，是否允许用户在 UI 显式选择某个 `chat`/`fast` 模型承担 `auto-judge` 与分流（并清晰标注“通用模型代理判断”状态），禁止静默偷换？
+1. **保留本机 `routine` + 外层 OS 沙箱探测通过的零等待直通边界**（独立于 `auto-judge` 反悔窗口）。
+   - 仅限同时满足「机主在本机设备审批文件显式声明 `routine`」且「运行时探测证实外层 OS 沙箱边界有效」的工作区内确定性操作（见 [`docs/external-agent-executors.md`](external-agent-executors.md) §3.4、`src/api/runs/RoutineWorkspaceApprovals.ts`），可直接回复 `allow_once`，不进入 `auto-judge` 10 分钟等待窗口。
+   - 其余需要审批的请求继续统一走 §2.1–2.2 的 Grant + `auto-judge` 流程。
+2. **废除 `LinX` `auto-mode.ts` 本地 fallback `reactionWindowMs: 0`**。
+   - AI 秘书 / 「决策」模型不可用时，一律退回人工等待，**不得静默放行**（后续需同步清理 `packages/agent-runtime/src/auto-mode.ts:1107-1111` 的 `confidence: 0.7, reactionWindowMs: 0` fallback 及 `@deprecated` 的 5–60s 常量，并收紧 `docs/backend-pod-contract.md` 的 `local trusted-command fallback` 表述）。
+3. **Grant 覆盖采用「硬前置过滤 + 叠加「决策」模型读 Grant Wiki 正文核验」**。
+   - 硬前置过滤：排除已 `revokedAt`、非 `allow`、超出 `riskCeiling`、以及高影响未确认（缺 `AUTO_JUDGE_HIGH_IMPACT_TAG`）的条目。
+   - 在通过硬前置过滤的候选集中，叠加由「决策」模型读取 Grant Wiki 页面内容/摘要/标签/来源/上下文判定语义覆盖及把握度；不得仅凭元数据粗筛自动放行。
+4. **跨端约定 `approvalResource.expiresAt` 仅表达过期失效（绝不自动批准），`auto-judge` 倒计时只用 `leaseExpiresAt`**。
+   - `xpod` `RunApproval.ts` 写入的 `expiresAt`（默认 24h）仅用于请求到期不再等待；任何端不得将 `expiresAt` 到期解释为批准，也不得与 `auto-judge` 的 `leaseExpiresAt` 混用。
+5. **`grantResource` 暂不补 `body` 列，统一收口使用现有 `description` / `policy`**。
+   - 本期不修改 `@undefineds.co/models` 的 `grantResource` schema；Grant Wiki 正文语义统一承载在现有 `description` / `policy`（配合 `summary` / `tags` / `context`）字段中，`LinX` 文档中对 `body` 列的引用需相应修正。
+6. **「决策」模型过渡期允许用户显式指定 `chat` / `fast` 代理判断，UI 标明降级态，不冒充专用决策模型**。
+   - 在专用决策协议与 `decisionModel` 槽位落地前，允许用户在设置中**显式**选择一个 `chat` / `fast` 模型承担 `auto-judge` 与分流任务；UI 必须清晰标注其为代理/降级状态，禁止静默偷换，也不得把 `chat/completions` 包装或宣称为专用决策模型。
 
 ---
 
@@ -142,7 +136,7 @@
 | **`@undefineds.co/models`** | `voiceprintResource`（PR #13） | **已合入 `main` 未发版** | `undefinedsco/models#13` 于 `2026-12-27T09:16:00Z` 合入 `main`（新增 `/.data/voiceprints/{key}.ttl` 与 `confidence -> UDFS.confidenceScore`），最新已发版本仍为 `v0.2.65`，待发版后由 `xpod` / `LinX` 升级消费。 |
 | **`@undefineds.co/drizzle-solid`** | 浮点/小数列修复（PR #18） | **已合入 `main` 未发版** | `undefinedsco/drizzle-solid#18` 于 `2026-12-27T09:31:14Z` 合入 `main`（将 `real/float/double/decimal/numeric` 从 `xsd:integer` 修复为 `xsd:decimal`），最新已发版本仍为 `v0.3.27`；`xpod` 当前锁 `0.3.26`。 |
 | **`xpod`** | 模型设置 UI 与分类标签 | **局部落地** | `packages/ai-connections/src/AiModelCatalog.tsx` 已呈现 8 类 `AI_MODEL_CLASS` 标签并占位 `决策 · 待接入`（L366）；`ui/src/pages/pod/PodPage.tsx` 已列 `chatModel`/`fast`/`ocrModel`/`readerModel`/`embeddingModel`，并把 `语音合成`/`语音识别`/`图像生成`/`视频生成`/`decision` 标为未接入。`AiConfigStore.ts` 仅持久化 6 个旧槽位。 |
-| **`xpod`** | 音频网关 `/v1/audio/*`（PR #460） | **PR OPEN 待合并** | `undefinedsco/xpod#460`（`feat/ai-gateway-openai-audio`：OpenAI 兼容 `POST /v1/audio/transcriptions`、`POST /v1/audio/speech`、`X-Xpod-Response-Style: concise-voice`、`/v1/models` 音频协议投影）当前为 OPEN（base `staging`），尚未合入 `origin/staging`（`5abeb3ea3`），计划待 `0.4.49-rc` 后合并。 |
+| **`xpod`** | 音频网关 `/v1/audio/*`（PR #460） | **PR OPEN 待合并** | `undefinedsco/xpod#460`（`feat/ai-gateway-openai-audio`：OpenAI 兼容 `POST /v1/audio/transcriptions`、`POST /v1/audio/speech`、`X-Xpod-Response-Style: concise-voice`、`/v1/models` 音频协议投影）截至 `2026-12-27` 复核仍为 OPEN（base `staging`，`mergedAt: null`），排期：**待 `0.4.49-rc` 后合并入 `staging`**。 |
 | **`xpod`** | `RunApproval` & `RoutineWorkspaceApprovals` | **已落地（局部局限）** | `RunApproval.ts` 已落盘 `approvalResource`（默认 24h `expiresAt`），尚未绑定 `targetDigest/targetEtag`；`RoutineWorkspaceApprovals.ts` 实现 OS 沙箱内的 `routine` 直通放行；`settings/autonomy/grants/` 运行时 ODRL 求值与 `beforeToolCall` 强拦截仍为 Phase 2 缺口。 |
 | **`xpod`** | `voiceprintResource` 消费 | **未落地** | `staging` 中暂无 `voiceprint` 引用，待 `models` 发版及 `drizzle-solid` #18 发版后接入。 |
 | **`LinX`** | `auto-judge` 核心模块与 Web 定时巡检 | **已落地** | `packages/agent-runtime/src/auto-judge.ts` 已完整实现 `planAutoJudge`、三档窗口（10m/2h/never）、`AUTO_JUDGE_HIGH_IMPACT_TAG`、`settings/linx/auto-judge.ttl` 读写与 `approvalResource` 字段映射；`apps/web/src/modules/inbox/` 已实现 `GrantsView`、`useInboxAutoJudgeSweep`（30s 轮询）、接管/复查/撤权 UI。 |
@@ -172,7 +166,7 @@
 ### 4.2 局部修订对齐（保留正文主体，仅修正过期表述或缺失引用）
 
 精确路径清单与修订要点：
-1. `docs/cli-app-shared-core.md` — ① 核对并修正 L63 中 `grantResource` 的 `body` 字段表述（对齐 `models@0.2.65` 实际列或同步 `models` 决策）；② 在 §4 将 `fast companion model (linx-lite)` 与独立「决策」模型槽位边界对齐。
+1. `docs/cli-app-shared-core.md` — ① 将 L63 中 `grantResource` 的 `body` 字段表述收口为现有 `description` / `policy`（暂不补 `body` 列，见 §2.4 第 5 条）；② 在 §4 将 `fast companion model (linx-lite)` 与独立「决策」模型槽位边界对齐，注明过渡期显式代理判断须标明降级态（见 §2.4 第 6 条）。
 2. `docs/feature-plan/wave-a/02-contracts-sidecar-events.md` — 将 §6A.4 `inboxNotificationTable` 统一为 `inboxNotificationResource`，移除 §7.1 `auto_approved (risk=low)` 与 §7.3 `approve_pattern` 过时说明，区分 `inboxNotification` 与 `approvalResource` 标识。
 3. `docs/secretary/capability-contract.md` — 将“visible reaction window / product minimum”更新为引用 R6 三档等待窗口（高 10m / 中 2h / 低退回）与 `AUTO_JUDGE_HIGH_IMPACT_TAG` 高影响确认机制。
 4. `docs/secretary/auto-symphony-contract.md` — 在提及 `reaction windows` 处补充指向本文 §2.2。
