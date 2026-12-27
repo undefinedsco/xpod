@@ -278,6 +278,70 @@ describe('default host harness scanner registry', () => {
     expect(sessions[0]?.messages?.[1]?.content).toBe('Here is the repository summary.');
   });
 
+  it('scans both Antigravity CLI and Desktop App brain roots, dedupes CLI-first, and sorts by mtimeMs', async () => {
+    const cliRoot = path.join(tempHome, '.gemini', 'antigravity-cli', 'brain');
+    const appRoot = path.join(tempHome, '.gemini', 'antigravity', 'brain');
+    const cliOnlyPath = path.join(cliRoot, 'agy-cli-only', '.system_generated', 'logs', 'transcript.jsonl');
+    const dupCliPath = path.join(cliRoot, 'agy-shared-id', '.system_generated', 'logs', 'transcript.jsonl');
+    const dupAppPath = path.join(appRoot, 'agy-shared-id', '.system_generated', 'logs', 'transcript.jsonl');
+    const appNewestPath = path.join(appRoot, 'agy-app-newest', '.system_generated', 'logs', 'transcript.jsonl');
+
+    await writeJsonl(
+      cliOnlyPath,
+      [
+        { step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-26T04:00:00Z', content: '<USER_REQUEST>\nCLI only task\n</USER_REQUEST>' },
+      ],
+      Date.parse('2026-12-26T04:00:00Z'),
+    );
+    await writeJsonl(
+      dupCliPath,
+      [
+        { step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-26T04:01:00Z', content: '<USER_REQUEST>\nFrom CLI root\n</USER_REQUEST>' },
+      ],
+      Date.parse('2026-12-26T04:01:00Z'),
+    );
+    await writeJsonl(
+      dupAppPath,
+      [
+        { step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-26T04:05:00Z', content: '<USER_REQUEST>\nFrom App root\n</USER_REQUEST>' },
+      ],
+      Date.parse('2026-12-26T04:05:00Z'),
+    );
+    await writeJsonl(
+      appNewestPath,
+      [
+        { step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-26T04:10:00Z', content: '<USER_REQUEST>\nNewest App task\n</USER_REQUEST>' },
+      ],
+      Date.parse('2026-12-26T04:10:00Z'),
+    );
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['antigravity'],
+      withMessages: true,
+    });
+
+    expect(sessions.map((s) => s.nativeSessionId)).toEqual([
+      'agy-app-newest',
+      'agy-shared-id',
+      'agy-cli-only',
+    ]);
+    expect(sessions[0]?.sourcePath).toBe(appNewestPath);
+    expect(sessions[1]?.sourcePath).toBe(dupCliPath);
+    expect(sessions[1]?.messages?.[0]?.content).toBe('From CLI root');
+    expect(sessions[2]?.sourcePath).toBe(cliOnlyPath);
+
+    const limited = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['antigravity'],
+      limit: 2,
+    });
+    expect(limited.map((s) => s.nativeSessionId)).toEqual([
+      'agy-app-newest',
+      'agy-shared-id',
+    ]);
+  });
+
   it('scans OpenCode session and message JSON files', async () => {
     const ocRoot = path.join(tempHome, '.local', 'share', 'opencode', 'storage');
     await writeJson(

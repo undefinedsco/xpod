@@ -246,13 +246,24 @@ export class HostSessionContinueService {
 
     const harnessId = typeof protocol.harnessId === 'string' ? protocol.harnessId : '';
     const harnessName = typeof protocol.harnessName === 'string' ? protocol.harnessName : harnessId;
-    const nativeSessionId = typeof protocol.nativeSessionId === 'string' ? protocol.nativeSessionId : '';
+    const originalNativeSessionId = typeof protocol.nativeSessionId === 'string' ? protocol.nativeSessionId : '';
+    const resumedNativeSessionId = typeof protocol.resumedNativeSessionId === 'string' && protocol.resumedNativeSessionId.trim()
+      ? protocol.resumedNativeSessionId.trim()
+      : undefined;
+    const nativeSessionId = mode === 'resume' && resumedNativeSessionId
+      ? resumedNativeSessionId
+      : originalNativeSessionId;
     const hostId = input.hostId ?? (typeof protocol.hostId === 'string' ? protocol.hostId : '');
     const hostName = typeof protocol.hostName === 'string' ? protocol.hostName : hostId;
     const deviceId = input.deviceId ?? (typeof protocol.deviceId === 'string' ? protocol.deviceId : hostId);
     const executorId = typeof protocol.executorId === 'string' ? protocol.executorId : undefined;
     const cwd = typeof protocol.cwd === 'string' ? protocol.cwd : undefined;
-    const sourcePath = typeof protocol.sourcePath === 'string' ? protocol.sourcePath : undefined;
+    const hasAdvancedResumeTarget = mode === 'resume'
+      && Boolean(resumedNativeSessionId)
+      && resumedNativeSessionId !== originalNativeSessionId;
+    const sourcePath = hasAdvancedResumeTarget
+      ? undefined
+      : (typeof protocol.sourcePath === 'string' ? protocol.sourcePath : undefined);
     const chatIri = String(matchedThread.parent ?? '');
     const currentStatus: HostSessionStatus = typeof protocol.sessionStatus === 'string'
       ? protocol.sessionStatus as HostSessionStatus
@@ -287,7 +298,7 @@ export class HostSessionContinueService {
       matchedThreadIri,
       deviceId,
       harnessId,
-      nativeSessionId,
+      originalNativeSessionId,
     );
 
     const sanitizedPrompt = sanitizeHostSessionText(input.prompt, HOST_SESSION_MAX_MESSAGE_CHARS).trim();
@@ -333,6 +344,7 @@ export class HostSessionContinueService {
       protocol,
       harnessId,
       harnessName,
+      originalNativeSessionId,
       nativeSessionId,
       deviceId,
       hostId,
@@ -536,6 +548,7 @@ export class HostSessionContinueService {
     protocol: Record<string, unknown>;
     harnessId: string;
     harnessName: string;
+    originalNativeSessionId: string;
     nativeSessionId: string;
     deviceId: string;
     hostId: string;
@@ -558,6 +571,7 @@ export class HostSessionContinueService {
       protocol,
       harnessId,
       harnessName,
+      originalNativeSessionId,
       nativeSessionId,
       deviceId,
       hostId,
@@ -647,7 +661,10 @@ export class HostSessionContinueService {
     const preview = sanitizeHostSessionSingleLine(assistantContent, 240);
     const nextSessionStatus: HostSessionStatus = 'waiting_input';
 
-    const nextProtocolMeta = {
+    const hasNewNativeSessionId = Boolean(newNativeSessionId) && newNativeSessionId !== nativeSessionId;
+    const shouldAdvanceResumeTarget = mode === 'resume' && hasNewNativeSessionId;
+
+    const nextProtocolMeta: Record<string, unknown> = {
       ...protocol,
       ...classification,
       messageCount: nextMessageCount,
@@ -657,17 +674,30 @@ export class HostSessionContinueService {
       lastContinuedAt: replyTime.toISOString(),
       lastContinueMode: mode,
       ...(nextModel ? { model: nextModel } : {}),
-      ...(newNativeSessionId && newNativeSessionId !== nativeSessionId ? { latestNativeSessionId: newNativeSessionId } : {}),
+      ...(hasNewNativeSessionId ? { latestNativeSessionId: newNativeSessionId } : {}),
+      ...(shouldAdvanceResumeTarget ? { resumedNativeSessionId: newNativeSessionId } : {}),
     };
+    if (shouldAdvanceResumeTarget) {
+      delete nextProtocolMeta.sourcePath;
+    }
+
+    const nextThreadMetadata = withProtocolMetadata(threadMetadata, HOST_SESSION_PROTOCOL_NAMESPACE, nextProtocolMeta);
+    if (shouldAdvanceResumeTarget) {
+      const nextProtocols = nextThreadMetadata.protocols as Record<string, unknown> | undefined;
+      const nextNamespace = nextProtocols?.[HOST_SESSION_PROTOCOL_NAMESPACE] as Record<string, unknown> | undefined;
+      if (nextNamespace) {
+        delete nextNamespace.sourcePath;
+      }
+    }
 
     await db.updateByIri(threadResource, matchedThreadIri, {
       updatedAt: replyTime,
-      metadata: withProtocolMetadata(threadMetadata, HOST_SESSION_PROTOCOL_NAMESPACE, nextProtocolMeta),
+      metadata: nextThreadMetadata,
     });
 
-    // Update matching Session record if present.
+    // Update matching Session record if present (always keyed by original synced nativeSessionId).
     const threadCreatedAt = toIsoDate(matchedThread.createdAt ?? protocol.createdAt, turnTime);
-    const sessionLocalId = hostHarnessSessionLocalId(deviceId, harnessId, nativeSessionId);
+    const sessionLocalId = hostHarnessSessionLocalId(deviceId, harnessId, originalNativeSessionId);
     const sessionId = sessionResource.buildId({ id: sessionLocalId, createdAt: threadCreatedAt });
     const sessionIri = db.resolveRowIri(sessionResource, { id: sessionId, createdAt: threadCreatedAt });
     const existingSession = await this.syncService.findByIdSafe(db, sessionResource, sessionId);

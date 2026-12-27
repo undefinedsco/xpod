@@ -234,6 +234,14 @@ export function defaultPiSessionRoots(homeDir = os.homedir()): string[] {
   return [path.join(homeDir, '.pi', 'agent', 'sessions')];
 }
 
+export function defaultAntigravityCliBrainRoots(homeDir = os.homedir()): string[] {
+  return [path.join(homeDir, '.gemini', 'antigravity-cli', 'brain')];
+}
+
+export function defaultAntigravityAppBrainRoots(homeDir = os.homedir()): string[] {
+  return [path.join(homeDir, '.gemini', 'antigravity', 'brain')];
+}
+
 export function redactCommandArgsForDisplay(args: readonly string[], rawPrompt: string): string[] {
   const summary = summarizePromptForDisplay(rawPrompt);
   return args.map((arg) => {
@@ -549,37 +557,156 @@ export class PiContinuationAdapter implements HostHarnessSessionContinuationAdap
   }
 }
 
+export interface AntigravityContinuationAdapterOptions {
+  cliBrainRoots?: readonly string[];
+  appBrainRoots?: readonly string[];
+}
+
+export type DefaultContinuationRegistryOptions =
+  PiContinuationAdapterOptions & AntigravityContinuationAdapterOptions;
+
+function extractAntigravityRecordText(record: Record<string, unknown>): string {
+  if (typeof record.response === 'string' && record.response.trim()) {
+    return record.response.trim();
+  }
+  if (typeof record.result === 'string' && record.result.trim()) {
+    return record.result.trim();
+  }
+  if (record.type === 'assistant' && isRecord(record.message)) {
+    const text = extractClaudeTextContent(record.message.content);
+    if (text) return text;
+  }
+  if (typeof record.text === 'string' && record.text.trim()) {
+    return record.text.trim();
+  }
+  return '';
+}
+
 /**
- * Per `src/api/runs/AgyAcpCapability.ts`, Antigravity only supports native
- * session restore through a reviewed, hash-pinned `agy acp` executable that
- * explicitly negotiates `acp.session_load` or `acp.session_resume`. Outside
- * that verified ACP runtime, continuation honestly falls back to bounded
- * Pod-context handoff rather than inventing unverified plain-CLI flags.
+ * Antigravity (`agy` CLI) natively supports non-interactive resume via
+ * `agy --resume <conversation_id> -p <prompt> --output-format json` for CLI
+ * conversations stored under `~/.gemini/antigravity-cli/brain`. Desktop App
+ * conversations under `~/.gemini/antigravity/brain` are not directly loadable
+ * by the top-level `agy` CLI (which rejects `--app-data-dir`), so those and
+ * `fork` requests fall back to bounded Pod-context handoff into a new CLI
+ * conversation.
  */
 export class AntigravityContinuationAdapter implements HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId = 'antigravity';
-  readonly supportsResume = false;
+  readonly supportsResume = true;
   readonly supportsFork = false;
   readonly executorId = 'agy-acp';
 
+  private readonly cliBrainRoots: readonly string[];
+  private readonly appBrainRoots: readonly string[];
+
+  constructor(options: AntigravityContinuationAdapterOptions = {}) {
+    this.cliBrainRoots = options.cliBrainRoots ?? defaultAntigravityCliBrainRoots();
+    this.appBrainRoots = options.appBrainRoots ?? defaultAntigravityAppBrainRoots();
+  }
+
   buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
-    validateNativeSessionId(input.nativeSessionId);
+    const sessionId = validateNativeSessionId(input.nativeSessionId);
     const prompt = assertPrompt(input.prompt);
+    const isAppOnlySession = Boolean(input.sourcePath?.trim())
+      && isPathInsideRoots(input.sourcePath!, this.appBrainRoots)
+      && !isPathInsideRoots(input.sourcePath!, this.cliBrainRoots);
+
+    if (input.mode === 'resume' && !isAppOnlySession) {
+      return {
+        harnessId: this.harnessId,
+        strategy: 'native-resume',
+        executable: 'agy',
+        args: ['--resume', sessionId, '-p', prompt, '--output-format', 'json'],
+        prompt,
+        usedHandoff: false,
+      };
+    }
+
     const seededPrompt = buildHandoffPrompt(prompt, input.handoffContext);
+    const note = isAppOnlySession
+      ? 'Antigravity Desktop App sessions are not directly loadable by the top-level agy CLI; starting a new agy CLI session with bounded Pod-context handoff.'
+      : 'Antigravity does not support native session fork; falling back to bounded Pod-context handoff.';
     return {
       harnessId: this.harnessId,
       strategy: 'pod-handoff',
       executable: 'agy',
-      args: ['acp'],
+      args: ['-p', seededPrompt, '--output-format', 'json'],
       prompt: seededPrompt,
       usedHandoff: true,
-      note: 'Antigravity native resume requires a pinned ACP executable advertising acp.session_load or acp.session_resume; using bounded Pod-context handoff.',
+      note,
     };
   }
 
   parseOutput(stdout: string): ParsedContinueOutput {
+    const trimmed = stdout.trim();
+    if (!trimmed) {
+      return { replyText: '' };
+    }
+
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isRecord(parsed)) {
+        const newNativeSessionId = asNonEmptyString(parsed.conversation_id)
+          ?? asNonEmptyString(parsed.session_id)
+          ?? asNonEmptyString(parsed.sessionId);
+        const model = asNonEmptyString(parsed.model);
+        const replyText = typeof parsed.response === 'string'
+          ? parsed.response.trim()
+          : (typeof parsed.result === 'string' ? parsed.result.trim() : '');
+        if (replyText || newNativeSessionId || model) {
+          return {
+            replyText: redactSecrets(replyText),
+            ...(newNativeSessionId ? { newNativeSessionId } : {}),
+            ...(model ? { model } : {}),
+          };
+        }
+      }
+    } catch {
+      // Fall through to NDJSON and plain-text parsing.
+    }
+
+    const records = parseJsonLines(trimmed);
+    if (records.length > 0) {
+      let newNativeSessionId: string | undefined;
+      let model: string | undefined;
+      let finalReply: string | undefined;
+      const assistantParts: string[] = [];
+
+      for (const record of records) {
+        const sid = asNonEmptyString(record.conversation_id)
+          ?? asNonEmptyString(record.session_id)
+          ?? asNonEmptyString(record.sessionId);
+        if (sid) newNativeSessionId = sid;
+
+        const directModel = asNonEmptyString(record.model)
+          ?? (isRecord(record.message) ? asNonEmptyString(record.message.model) : undefined);
+        if (directModel) model = directModel;
+
+        if (typeof record.response === 'string' && record.response.trim()) {
+          finalReply = record.response.trim();
+          continue;
+        }
+        if (typeof record.result === 'string' && record.result.trim()) {
+          finalReply = record.result.trim();
+          continue;
+        }
+        const text = extractAntigravityRecordText(record);
+        if (text) assistantParts.push(text);
+      }
+
+      const rawReply = finalReply ?? assistantParts.join('\n\n');
+      if (rawReply.trim() || newNativeSessionId || model) {
+        return {
+          replyText: redactSecrets(rawReply.trim()),
+          ...(newNativeSessionId ? { newNativeSessionId } : {}),
+          ...(model ? { model } : {}),
+        };
+      }
+    }
+
     return {
-      replyText: redactSecrets(stdout.trim()),
+      replyText: redactSecrets(trimmed),
     };
   }
 }
@@ -629,12 +756,12 @@ export class HostHarnessContinuationRegistry {
 }
 
 export function createDefaultContinuationRegistry(
-  options: PiContinuationAdapterOptions = {},
+  options: DefaultContinuationRegistryOptions = {},
 ): HostHarnessContinuationRegistry {
   return new HostHarnessContinuationRegistry()
     .register(new ClaudeCodeContinuationAdapter())
     .register(new CodexContinuationAdapter())
-    .register(new AntigravityContinuationAdapter())
+    .register(new AntigravityContinuationAdapter(options))
     .register(new OpenCodeContinuationAdapter())
     .register(new PiContinuationAdapter(options));
 }

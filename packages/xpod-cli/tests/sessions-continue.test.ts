@@ -4,11 +4,14 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { CliAuthContext, StoredCredentials } from '@undefineds.co/xpod-client';
 import {
+  AntigravityContinuationAdapter,
   ClaudeCodeContinuationAdapter,
   CodexContinuationAdapter,
   buildHandoffPrompt,
   checkSessionActiveWrite,
   createDefaultContinuationRegistry,
+  defaultAntigravityAppBrainRoots,
+  defaultAntigravityCliBrainRoots,
   defaultPiSessionRoots,
   executeContinuation,
   isPathInsideRoots,
@@ -103,8 +106,17 @@ describe('all 5 built-in continuation adapters', () => {
     const piSession = path.join(piRoot, 'proj', 'pi-sess-1.jsonl');
     await writeJsonl(piSession, [{ type: 'session', id: 'pi-sess-1' }]);
 
+    const agyCliRoot = path.join(tempHome, '.gemini', 'antigravity-cli', 'brain');
+    const agyAppRoot = path.join(tempHome, '.gemini', 'antigravity', 'brain');
+    const agyCliTranscript = path.join(agyCliRoot, 'brain-cli-1', '.system_generated', 'logs', 'transcript.jsonl');
+    const agyAppTranscript = path.join(agyAppRoot, 'brain-app-1', '.system_generated', 'logs', 'transcript.jsonl');
+    await writeJsonl(agyCliTranscript, [{ type: 'USER_INPUT', content: 'hi' }]);
+    await writeJsonl(agyAppTranscript, [{ type: 'USER_INPUT', content: 'hi' }]);
+
     const registry = createDefaultContinuationRegistry({
       allowedSessionRoots: [piRoot],
+      cliBrainRoots: [agyCliRoot],
+      appBrainRoots: [agyAppRoot],
     });
     expect(registry.list().map((a) => a.harnessId)).toEqual([
       'claude-code',
@@ -194,21 +206,61 @@ describe('all 5 built-in continuation adapters', () => {
     expect(piFork.strategy).toBe('pod-handoff');
     expect(piFork.usedHandoff).toBe(true);
 
-    // Antigravity: honest about ACP pinned requirement -> handoff fallback
+    // Antigravity: native resume for CLI sessions, pod-handoff for Desktop App sessions and fork
     const agy = registry.get('antigravity')!;
-    expect(agy.supportsResume).toBe(false);
+    expect(agy.supportsResume).toBe(true);
     expect(agy.supportsFork).toBe(false);
-    const agySpec = agy.buildCommand({
-      nativeSessionId: 'brain-1',
+    expect(agy.executorId).toBe('agy-acp');
+
+    const agyCliResume = agy.buildCommand({
+      nativeSessionId: 'brain-cli-1',
+      prompt: injectedPrompt,
+      mode: 'resume',
+      sourcePath: agyCliTranscript,
+    });
+    expect(agyCliResume.strategy).toBe('native-resume');
+    expect(agyCliResume.executable).toBe('agy');
+    expect(agyCliResume.args).toEqual(['--resume', 'brain-cli-1', '-p', injectedPrompt, '--output-format', 'json']);
+    expect(agyCliResume.usedHandoff).toBe(false);
+
+    const agyNoSourceResume = agy.buildCommand({
+      nativeSessionId: 'brain-cli-1',
+      prompt: 'Continue CLI',
+      mode: 'resume',
+    });
+    expect(agyNoSourceResume.strategy).toBe('native-resume');
+    expect(agyNoSourceResume.args).toEqual(['--resume', 'brain-cli-1', '-p', 'Continue CLI', '--output-format', 'json']);
+
+    const agyAppResume = agy.buildCommand({
+      nativeSessionId: 'brain-app-1',
       prompt: 'Summarize',
       mode: 'resume',
-      handoffContext: 'user: Earlier context',
+      sourcePath: agyAppTranscript,
+      handoffContext: 'user: Earlier context with Bearer tok_secret_app_1',
     });
-    expect(agySpec.strategy).toBe('pod-handoff');
-    expect(agySpec.executable).toBe('agy');
-    expect(agySpec.args).toEqual(['acp']);
-    expect(agySpec.usedHandoff).toBe(true);
-    expect(agySpec.note).toContain('acp.session_load');
+    expect(agyAppResume.strategy).toBe('pod-handoff');
+    expect(agyAppResume.executable).toBe('agy');
+    expect(agyAppResume.args[0]).toBe('-p');
+    expect(agyAppResume.args[1]).not.toContain('tok_secret_app_1');
+    expect(agyAppResume.args[1]).toContain('Bearer [REDACTED]');
+    expect(agyAppResume.args[2]).toBe('--output-format');
+    expect(agyAppResume.args[3]).toBe('json');
+    expect(agyAppResume.usedHandoff).toBe(true);
+    expect(/Desktop App/iu.test(agyAppResume.note ?? '')).toBe(true);
+
+    const agyFork = agy.buildCommand({
+      nativeSessionId: 'brain-cli-1',
+      prompt: 'Branch off',
+      mode: 'fork',
+      sourcePath: agyCliTranscript,
+      handoffContext: 'user: Earlier CLI context',
+    });
+    expect(agyFork.strategy).toBe('pod-handoff');
+    expect(agyFork.args[0]).toBe('-p');
+    expect(agyFork.args[2]).toBe('--output-format');
+    expect(agyFork.args[3]).toBe('json');
+    expect(agyFork.usedHandoff).toBe(true);
+    expect(/fork/iu.test(agyFork.note ?? '')).toBe(true);
 
     // OpenCode: handoff-only
     const opencode = registry.get('opencode')!;
@@ -254,6 +306,31 @@ describe('all 5 built-in continuation adapters', () => {
     expect(codexParsed.newNativeSessionId).toBe('cx-thread-77');
     expect(codexParsed.model).toBe('gpt-5');
     expect(codexParsed.replyText).toBe('Codex done. Key [REDACTED]');
+
+    const agy = new AntigravityContinuationAdapter();
+    const agyJsonParsed = agy.parseOutput(JSON.stringify({
+      conversation_id: '05dd47bf-3701-4e4b-9eee-38502583ffd4',
+      status: 'SUCCESS',
+      response: 'OK with Bearer agy_secret_tok_999\n',
+      model: 'gemini-2.5-pro',
+      num_turns: 2,
+    }));
+    expect(agyJsonParsed.newNativeSessionId).toBe('05dd47bf-3701-4e4b-9eee-38502583ffd4');
+    expect(agyJsonParsed.model).toBe('gemini-2.5-pro');
+    expect(agyJsonParsed.replyText).toBe('OK with Bearer [REDACTED]');
+
+    const agyNdjsonParsed = agy.parseOutput([
+      JSON.stringify({ type: 'init', session_id: 'agy-nd-1', model: 'gemini-2.5-flash' }),
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Working...' }] } }),
+      JSON.stringify({ type: 'result', conversation_id: 'agy-nd-1', result: 'Done key sk-proj-1234567890abcdef1234' }),
+    ].join('\n'));
+    expect(agyNdjsonParsed.newNativeSessionId).toBe('agy-nd-1');
+    expect(agyNdjsonParsed.model).toBe('gemini-2.5-flash');
+    expect(agyNdjsonParsed.replyText).toBe('Done key [REDACTED]');
+
+    const agyPlainParsed = agy.parseOutput('Plain reply Bearer plain_secret_token_1');
+    expect(agyPlainParsed.replyText).toBe('Plain reply Bearer [REDACTED]');
+    expect(agyPlainParsed.newNativeSessionId).toBeUndefined();
   });
 });
 
@@ -438,7 +515,52 @@ describe('executeSessionsContinue CLI command', () => {
     expect(capturedRequests[0]!.body.hostId).toBe(hostId);
   });
 
-  it('uses defaultPiSessionRoots when resolving Pi sessions under homeDir', () => {
+  it('uses defaultPiSessionRoots and default Antigravity brain root helpers under homeDir', () => {
     expect(defaultPiSessionRoots('/tmp/fake-home')).toEqual([path.join('/tmp/fake-home', '.pi', 'agent', 'sessions')]);
+    expect(defaultAntigravityCliBrainRoots('/tmp/fake-home')).toEqual([path.join('/tmp/fake-home', '.gemini', 'antigravity-cli', 'brain')]);
+    expect(defaultAntigravityAppBrainRoots('/tmp/fake-home')).toEqual([path.join('/tmp/fake-home', '.gemini', 'antigravity', 'brain')]);
+  });
+
+  it('chooses native-resume for Antigravity CLI sessions and pod-handoff for Desktop App sessions under homeDir', async () => {
+    const nowMs = Date.parse('2026-12-26T10:00:00.000Z');
+    const cliTranscript = path.join(tempHome, '.gemini', 'antigravity-cli', 'brain', 'agy-cli-100', '.system_generated', 'logs', 'transcript.jsonl');
+    const appTranscript = path.join(tempHome, '.gemini', 'antigravity', 'brain', 'agy-app-200', '.system_generated', 'logs', 'transcript.jsonl');
+
+    await writeJsonl(
+      cliTranscript,
+      [{ step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-26T09:00:00Z', content: '<USER_REQUEST>\nCLI prompt\n</USER_REQUEST>' }],
+      nowMs - 120_000,
+    );
+    await writeJsonl(
+      appTranscript,
+      [{ step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-26T09:01:00Z', content: '<USER_REQUEST>\nApp prompt\n</USER_REQUEST>' }],
+      nowMs - 120_000,
+    );
+
+    const cliDry = await executeSessionsContinue({
+      homeDir: tempHome,
+      sessionId: 'agy-cli-100',
+      prompt: 'Follow up CLI',
+      dryRun: true,
+      nowMs,
+      hostnameImpl: () => 'dev-mac',
+    });
+    expect(cliDry.continuation.strategy).toBe('native-resume');
+    expect(cliDry.continuation.command.executable).toBe('agy');
+    expect(cliDry.continuation.command.args[0]).toBe('--resume');
+    expect(cliDry.continuation.command.args[1]).toBe('agy-cli-100');
+
+    const appDry = await executeSessionsContinue({
+      homeDir: tempHome,
+      sessionId: 'agy-app-200',
+      prompt: 'Follow up App',
+      dryRun: true,
+      nowMs,
+      hostnameImpl: () => 'dev-mac',
+    });
+    expect(appDry.continuation.strategy).toBe('pod-handoff');
+    expect(appDry.continuation.command.executable).toBe('agy');
+    expect(appDry.continuation.command.args[0]).toBe('-p');
+    expect(appDry.continuation.usedHandoff).toBe(true);
   });
 });
