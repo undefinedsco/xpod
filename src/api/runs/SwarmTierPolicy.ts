@@ -49,6 +49,10 @@ export function isSwarmWorkerRole(value: unknown): value is SwarmWorkerRole {
   return value === 'builder' || value === 'verifier' || value === 'scout';
 }
 
+export function isReadOnlySwarmRole(value: unknown): boolean {
+  return isSwarmWorkerRole(value) && SWARM_ROLE_POLICIES[value].readOnly;
+}
+
 export function getSwarmRolePolicy(role: SwarmWorkerRole): SwarmRolePolicy {
   return SWARM_ROLE_POLICIES[role];
 }

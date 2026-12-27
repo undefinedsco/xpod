@@ -11,3 +11,4 @@ export * from './errors.js';
 export * from './sdk.js';
 export * from './agent-gateway.js';
 export * from './superagent-control-contract.js';
+export * from './host-sessions/index.js';

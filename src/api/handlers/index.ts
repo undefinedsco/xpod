@@ -14,3 +14,4 @@ export * from './RdfStatsHandler';
 export * from './ProvisionHandler';
 export * from './PodManagementHandler';
 export * from './CoordinationHandler';
+export * from './HostSessionSyncHandler';

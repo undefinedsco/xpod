@@ -648,4 +648,81 @@ describe('Xpod AI Connections host wiring', () => {
     expect(String(vi.mocked(authenticatedFetch).mock.calls[0]?.[0])).toBe(`${ORIGIN}/api/tasks/execution`);
     expect(String(vi.mocked(authenticatedFetch).mock.calls[1]?.[0])).toBe(`${ORIGIN}/v1/runs/device-pairings`);
   });
+
+  test('parses optional concurrency snapshot, drops malformed extras, and sends PATCH via setConcurrency', async () => {
+    installDom();
+    const concurrency = {
+      limit: 20,
+      defaultLimit: 16,
+      mode: 'custom' as const,
+      min: 1,
+      max: 64,
+      running: 2,
+      waitingInput: 1,
+      available: 18,
+    };
+    const calls: { url: string; init?: RequestInit }[] = [];
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      calls.push({ url: url.toString(), init });
+      if (url.pathname === '/v1/runs/device-pairings') {
+        return pairingsResponse([{ deviceId: 'paired-device', origin: PAIRED }]);
+      }
+      if (url.pathname === '/api/tasks/execution' && url.origin === ORIGIN) {
+        return envelope({
+          deviceId: 'local-device',
+          executors: [executor],
+          concurrency: { ...concurrency, secret: 'should-strip' },
+        });
+      }
+      if (url.pathname === '/api/tasks/execution' && url.origin === PAIRED) {
+        return envelope({
+          deviceId: 'paired-device',
+          executors: [executor],
+          concurrency: { limit: -1, mode: 'invalid' },
+        });
+      }
+      if (url.pathname === '/api/tasks/execution/concurrency') {
+        const body = JSON.parse(String(init?.body)) as { maxConcurrentRuns: number | null };
+        const next = body.maxConcurrentRuns === null
+          ? { ...concurrency, limit: 16, mode: 'auto', available: 14 }
+          : { ...concurrency, limit: body.maxConcurrentRuns, mode: 'custom', available: body.maxConcurrentRuns - 2 };
+        return Response.json({ concurrency: next });
+      }
+      return new Response(null, { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const cap = capability({ fetch: fetcher });
+    const listed = await cap.list(new AbortController().signal);
+    expect(listed).toEqual({
+      state: 'ready',
+      devices: [
+        { deviceId: 'local-device', executors: [executor], concurrency },
+        { deviceId: 'paired-device', executors: [executor] },
+      ],
+    });
+
+    await expect(cap.setConcurrency!(0, new AbortController().signal, 'local-device')).rejects.toThrow();
+    await expect(cap.setConcurrency!(12, new AbortController().signal, 'unknown-device')).rejects.toThrow();
+
+    const updated = await cap.setConcurrency!(24, new AbortController().signal, 'local-device');
+    expect(updated).toEqual({ ...concurrency, limit: 24, mode: 'custom', available: 22 });
+
+    const patchCall = calls.find(c => c.url === `${ORIGIN}/api/tasks/execution/concurrency`);
+    expect(patchCall?.init).toMatchObject({
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Xpod-Pod-Url': POD_URL,
+      },
+      credentials: 'omit',
+      redirect: 'error',
+      cache: 'no-store',
+      body: JSON.stringify({ maxConcurrentRuns: 24 }),
+    });
+
+    const reset = await cap.setConcurrency!(null, new AbortController().signal, 'paired-device');
+    expect(reset).toEqual({ ...concurrency, limit: 16, mode: 'auto', available: 14 });
+    expect(calls.some(c => c.url === `${PAIRED}/api/tasks/execution/concurrency`)).toBe(true);
+  });
 });

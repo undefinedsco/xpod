@@ -12,7 +12,15 @@ import type { AgentRole } from '../runs/AgentRuntimeTypes';
 import type { RunRecordData, RunStore } from '../runs/store';
 import type { RunLiveStepBuffer } from '../runs/RunLiveStepBuffer';
 import { cancelRun } from '../runs/RunCancellation';
-import { parseRunnerReference, type DeviceTaskExecutors } from '../runs/AgentRuntimeTypes';
+import {
+  parseRunnerReference,
+  type AcpConcurrencySnapshot,
+  type DeviceTaskExecutors,
+} from '../runs/AgentRuntimeTypes';
+import {
+  MAX_CONCURRENT_ACP_RUNS_LIMIT,
+  MIN_CONCURRENT_ACP_RUNS,
+} from '../runs/LocalAcpRunDevice';
 import { sendPodAccessFailure } from './PodAccessFailureResponse';
 import type { LocalTaskEventInput, TaskEventReference } from '../tasks/LocalTaskEventStore';
 
@@ -21,6 +29,7 @@ export interface TaskHandlerOptions {
   runStore: RunStore<StoreContext>;
   liveStepBuffer?: RunLiveStepBuffer;
   listTaskExecutors?(context: StoreContext): Promise<DeviceTaskExecutors | undefined>;
+  setTaskConcurrency?(maxConcurrentRuns: number | null, context: StoreContext): Promise<AcpConcurrencySnapshot>;
   resolveDeviceTaskCreation?(context: StoreContext, deviceId: string): Promise<{
     service: TaskService<StoreContext>; context: StoreContext; binding: TaskAgentBinding;
   } | undefined>;
@@ -61,6 +70,22 @@ export function registerTaskRoutes(server: ApiServer, options: TaskHandlerOption
   if (listExecutors) server.get('/api/tasks/execution', guarded(async (request, context) => {
     if (request.auth?.type !== 'solid' || !request.auth.requestedPodUrl) throw new Error('Select the exact Pod for this device');
     return { execution: await listExecutors(context) };
+  }));
+  const setTaskConcurrency = options.setTaskConcurrency;
+  if (setTaskConcurrency) server.patch('/api/tasks/execution/concurrency', guarded(async (request, context) => {
+    if (request.auth?.type !== 'solid' || !request.auth.requestedPodUrl) throw new Error('Select the exact Pod for this device');
+    const input = await body(request);
+    if (!Object.prototype.hasOwnProperty.call(input, 'maxConcurrentRuns')) {
+      throw new Error(`maxConcurrentRuns must be an integer between ${MIN_CONCURRENT_ACP_RUNS} and ${MAX_CONCURRENT_ACP_RUNS_LIMIT} or null`);
+    }
+    const raw = input.maxConcurrentRuns;
+    if (
+      raw !== null &&
+      (typeof raw !== 'number' || !Number.isInteger(raw) || raw < MIN_CONCURRENT_ACP_RUNS || raw > MAX_CONCURRENT_ACP_RUNS_LIMIT)
+    ) {
+      throw new Error(`maxConcurrentRuns must be an integer between ${MIN_CONCURRENT_ACP_RUNS} and ${MAX_CONCURRENT_ACP_RUNS_LIMIT} or null`);
+    }
+    return { concurrency: await setTaskConcurrency(raw, context) };
   }));
   server.get('/api/tasks', guarded(async (_request, context, owner) => {
     const [tasks, waiting] = await Promise.all([
