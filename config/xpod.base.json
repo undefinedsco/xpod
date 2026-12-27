@@ -22,6 +22,7 @@
       "versionPutETagHandler": "StoragePutOperationHandler:_eTagHandler",
       "sparqlMutationStore": "SubgraphSparqlHttpHandler:_mutationStore",
       "headResponseMetadataWriter": "HeadSafeResponseWriter:_metadataWriter",
+      "loggingErrorSource": "LoggingErrorHandler:_source",
       "ownedWebSocketHandler": "FinalizingWebSocketServerConfigurator:_handler",
       "deletionPodStore": "PodDeletionLifecycleService:_options_podStore",
       "deletionAccountStorage": "PodDeletionLifecycleService:_options_accountStorage",
@@ -112,6 +113,19 @@
       "overrideParameters": {
         "@type": "HeadSafeResponseWriter",
         "headResponseMetadataWriter": { "@id": "urn:solid-server:default:MetadataWriter" }
+      }
+    },
+    {
+      "comment": "Log HTTP >= 500 errors with stack and cause before CSS ConvertingErrorHandler strips them when showStackTrace is false.",
+      "@type": "Override",
+      "overrideInstance": { "@id": "urn:solid-server:default:ErrorHandler" },
+      "overrideParameters": {
+        "@type": "LoggingErrorHandler",
+        "loggingErrorSource": {
+          "@type": "SafeErrorHandler",
+          "showStackTrace": { "@id": "urn:solid-server:default:variable:showStackTrace" },
+          "errorHandler": { "@id": "urn:solid-server:default:TargetExtractorErrorHandler" }
+        }
       }
     },
     {

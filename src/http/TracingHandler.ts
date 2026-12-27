@@ -48,10 +48,12 @@ export class TracingHandler extends HttpHandler {
       
       // Re-enter log context for the finish callback
       logContext.run({ requestId }, () => {
-        if (status < 400) {
-          this.logger.info(`${input.request.method} ${input.request.url} -> ${status} (${ms}ms)`);
-        } else {
+        if (status >= 500) {
+          this.logger.error(`${input.request.method} ${input.request.url} -> ${status} (${ms}ms)`);
+        } else if (status >= 400) {
           this.logger.warn(`${input.request.method} ${input.request.url} -> ${status} (${ms}ms)`);
+        } else {
+          this.logger.info(`${input.request.method} ${input.request.url} -> ${status} (${ms}ms)`);
         }
       });
     });
