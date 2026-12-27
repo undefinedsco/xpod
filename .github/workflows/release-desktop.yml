@@ -300,7 +300,7 @@ jobs:
             --archive "$new_zip" \
             --version "$RELEASE_VERSION" \
             --source-sha "$XPOD_ACCEPTED_SHA" \
-            --issuer "https://id.undefineds.co/" \
+            --issuer "https://id.undefineds.cn/" \
             --private-directory "${RUNNER_TEMP}/desktop-permission-private" \
             --evidence "${RUNNER_TEMP}/desktop-permission-evidence.json"
 
