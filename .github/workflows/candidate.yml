@@ -746,6 +746,7 @@ jobs:
             kubectl -n "$SEALOS_NAMESPACE" annotate deployment/xpod-rc "xpod.undefineds.co/retained-for-diagnosis-"
             kubectl -n "$SEALOS_NAMESPACE" delete secret "$retained_seed" --ignore-not-found
             kubectl -n "$SEALOS_NAMESPACE" wait --for=delete pod -l app=xpod-rc --timeout=300s
+            bash scripts/cleanup-shared-inngest-rc.sh
           fi
           rm -f "$retained_json"
       - name: Verify RC-only PostgreSQL and bootstrap without touching production
@@ -2536,3 +2537,16 @@ jobs:
           else
             exit "$ownership_status"
           fi
+
+      - name: Remove RC registration from shared Inngest
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          kubeconfig_path="${RUNNER_TEMP}/rc-cleanup-kubeconfig"
+          if [ ! -f "$kubeconfig_path" ]; then
+            echo "RC cleanup kubeconfig absent; skipping shared Inngest RC cleanup"
+            exit 0
+          fi
+          export KUBECONFIG="$kubeconfig_path"
+          node scripts/check-rc-deployment-boundary.cjs
+          bash scripts/cleanup-shared-inngest-rc.sh
