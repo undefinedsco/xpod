@@ -20,7 +20,7 @@ Xpod 遵循**等位替换原则**：用自定义组件替换 CSS 同层级的默
 | Cloud `WrappedExpiringReadWriteLocker` + `RedisLocker` | `UrlAwareRedisLocker` | Redis owner 校验释放；实例启停不清其他锁；缺 storage fencing 时不自动让活动写入失锁，崩溃残留需停写后人工恢复 |
 | `ServerInitializer` | `LoopbackServerInitializer` | 保留 CSS 初始化契约（`serverFactory`/`port`/`socketPath`，socket 模式不变）；TCP 监听固定绑定 `127.0.0.1`，因为 CSS 只给同机 Gateway 用，且 CSS 自身没有绑定地址参数。位于 `src/http/LoopbackServerInitializer.ts`，配置在 `config/xpod.base.json` |
 | `RepresentationConvertingStore` | `RepresentationPartialConvertingStore` | **能转尽量转，不能转保留原始**。CSS 默认遇到不能转换的会报错；我们的实现让 JSON、二进制等非 RDF 内容直接通过 |
-| `FileDataAccessor` | `MixDataAccessor` | 混合存储：`.ttl` / `.jsonld` 先落真实本地文件作为权威事实，再同步 Quadstore/SPARQL 索引；普通文件按配置走本地盘或版本化冷层（S3 / 自部署挂载盘 / [Google Drive](personal-cloud-drive-spec.md#google-drive)） |
+| `FileDataAccessor` | `MixDataAccessor` | 混合存储：`.ttl` / `.jsonld` 先落真实本地文件作为权威事实，再同步 Quadstore/SPARQL 索引；普通文件按配置走本地盘或版本化冷层（S3 / 自部署挂载盘 / [Google Drive](personal-cloud-drive-spec.md#google-drive) / [百度网盘](personal-cloud-drive-spec.md#百度网盘-openapi) / [通用 WebDAV](personal-cloud-drive-spec.md#通用-webdav)） |
 | RDF `DataAccessor` (Local/Standalone) | `SolidRdfDataAccessor` | 从主 RDF 引擎读写；首次启用空索引时先完成旧 quints 数据迁移，再允许 CSS 读取资源及 ACR 元数据 |
 | `SparqlDataAccessor` | `QuadstoreSparqlDataAccessor` | 基于 Quadstore + SQLUp 的 SPARQL 存储，支持 SQLite/PostgreSQL/MySQL |
 | `BaseLoginAccountStorage` | `LoginMethodGuardStorage` + `DrizzleIndexedStorage` | 数据库存储账户信息，支持集群部署，替代 CSS 的文件存储；保留"最后一个登录方法不可删除"的防锁定保护，但允许 SP 托管账户无密码存在（不要求登录方法、不做孤儿账户过期） |
