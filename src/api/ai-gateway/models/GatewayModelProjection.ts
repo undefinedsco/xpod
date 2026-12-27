@@ -1,4 +1,5 @@
 import type { GatewayModelProjection } from '../routing/ModelRouter';
+import type { GatewayModelProtocol } from '../types';
 
 export interface GatewayModelProjectionOptions {
   /** An operator-owned catalog cannot delegate ownership to its upstream payload. */
@@ -8,9 +9,11 @@ export interface GatewayModelProjectionOptions {
 
 const CAPABILITY_KEYS = [
   'toolCalls', 'parallelToolCalls', 'reasoningEffort', 'imageInput',
-  'promptCaching', 'embedding', 'fast',
+  'promptCaching', 'embedding', 'fast', 'audioTranscriptions', 'audioSpeech',
 ] as const;
-const PROTOCOLS = new Set(['chatCompletions', 'responses', 'anthropic']);
+const PROTOCOLS = new Set<string>([
+  'chatCompletions', 'responses', 'anthropic', 'audioTranscriptions', 'audioSpeech',
+]);
 
 export function gatewayModelIdentity(model: Pick<GatewayModelProjection, 'id' | 'owned_by'>): string {
   return JSON.stringify([model.owned_by, model.id]);
@@ -53,7 +56,7 @@ export function projectGatewayModel(item: unknown, options: GatewayModelProjecti
     if (Object.keys(filtered).length) projection.capabilities = filtered;
   }
   if (Array.isArray(record.protocols)) {
-    projection.protocols = record.protocols.filter((value): value is NonNullable<GatewayModelProjection['protocols']>[number] =>
+    projection.protocols = record.protocols.filter((value): value is GatewayModelProtocol =>
       typeof value === 'string' && PROTOCOLS.has(value));
   }
   if (record.custom === true) projection.custom = true;
