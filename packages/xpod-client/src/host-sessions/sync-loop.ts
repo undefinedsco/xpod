@@ -183,6 +183,7 @@ export async function runHostSessionSyncLoop(
   while (!options.signal?.aborted) {
     stats.cycles += 1;
     let nextWaitMs = intervalMs;
+    let httpCalled = false;
 
     try {
       const scanned = await registry.scan({
@@ -230,6 +231,7 @@ export async function runHostSessionSyncLoop(
         });
 
         stats.httpCalls += 1;
+        httpCalled = true;
         const response = await sendHostSessionRequest(
           fetchImpl,
           syncUrl,
@@ -297,7 +299,7 @@ export async function runHostSessionSyncLoop(
         scanned: 0,
         skippedUnchanged: 0,
         uploaded: 0,
-        httpCalled: false,
+        httpCalled,
         error: errMsg,
       });
     }
