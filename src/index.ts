@@ -1,6 +1,7 @@
 import './runtime/configure-drizzle-solid';
 export { LocalPodDeletionHttpHandler } from './http/LocalPodDeletionHttpHandler';
 export { LoopbackServerInitializer } from './http/LoopbackServerInitializer';
+export { SafeIntermediateCreateExtractor } from './authorization/SafeIntermediateCreateExtractor';
 import { RepresentationPartialConvertingStore } from './storage/RepresentationPartialConvertingStore';
 import { MinioDataAccessor } from './storage/accessors/MinioDataAccessor';
 import { SolidRdfDataAccessor } from './storage/accessors/SolidRdfDataAccessor';
@@ -54,6 +55,7 @@ import { HierarchyLockingResourceStore } from './storage/HierarchyLockingResourc
 import { StorageETagHandler } from './storage/conditions/StorageETagHandler';
 import { StoragePutOperationHandler } from './http/StoragePutOperationHandler';
 import { HeadSafeResponseWriter } from './http/HeadSafeResponseWriter';
+import { LoggingErrorHandler } from './http/LoggingErrorHandler';
 import { FinalizingWebSocketServerConfigurator } from './http/FinalizingWebSocketServerConfigurator';
 import { ClusterIngressRouter } from './http/ClusterIngressRouter';
 import { ClusterWebSocketConfigurator } from './http/ClusterWebSocketConfigurator';
@@ -214,6 +216,7 @@ export {
   StorageETagHandler,
   StoragePutOperationHandler,
   HeadSafeResponseWriter,
+  LoggingErrorHandler,
   FinalizingWebSocketServerConfigurator,
   SubgraphQueryEngine,
   SubgraphSparqlHttpHandler,

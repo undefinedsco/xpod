@@ -9,9 +9,11 @@ import {
   getClientCredentials,
   loadCredentials,
   normalizeBaseUrl,
+  resolvePodRootFromWebId,
   runHostSessionContinueWorkerLoop,
   runHostSessionSyncLoop,
   type HostHarnessScannerRegistry,
+  type HostSessionSyncCycleResult,
 } from '@undefineds.co/xpod-client';
 import { ConfigurableLoggerFactory } from '../logging/ConfigurableLoggerFactory';
 import { resolveLogFilePattern } from '../logging/log-file';
@@ -45,6 +47,9 @@ export type HeadlessRunnerAcpCli = typeof HEADLESS_RUNNER_ACP_CLIS[number];
 export const HEADLESS_RUNNER_STATUS_FILENAME = 'runner.json';
 const DEFAULT_POLL_INTERVAL_MS = 15_000;
 const RUNNER_CREDENTIAL_VERSION = 1;
+const CLI_BEARER_TOKEN_EXPIRY_SKEW_MS = 30_000;
+const CLI_BEARER_DEFAULT_LIFETIME_SECONDS = 300;
+const HOST_SESSION_WARN_THROTTLE_MS = 60_000;
 
 export interface HeadlessRunnerHarnessReport {
   id: 'pi' | HeadlessRunnerAcpCli;
@@ -243,7 +248,7 @@ function createCliLoginCredentialSource(cloudOrigin?: string): {
   };
   return {
     issuer,
-    podIri: initial.podUrl ? safeNormalizePodRoot(initial.podUrl) : undefined,
+    podIri: safeResolveCliPodIri(initial.podUrl, initial.webId),
     source: {
       activeFor: async ownerWebId => lease(ownerWebId),
       forRef: async ({ credentialRef, ownerWebId, version }) =>
@@ -254,9 +259,30 @@ function createCliLoginCredentialSource(cloudOrigin?: string): {
   };
 }
 
+function safeUrlOrigin(raw: string | undefined): string | undefined {
+  if (!raw?.trim()) return undefined;
+  try {
+    return new URL(raw.trim()).origin;
+  } catch {
+    return undefined;
+  }
+}
+
 function safeNormalizePodRoot(value: string): string | undefined {
   try {
     return normalizeVerifiedPodRoot(value);
+  } catch {
+    return undefined;
+  }
+}
+
+function safeResolveCliPodIri(podUrl: string | undefined, webId: string): string | undefined {
+  if (podUrl) {
+    const normalized = safeNormalizePodRoot(podUrl);
+    if (normalized) return normalized;
+  }
+  try {
+    return safeNormalizePodRoot(resolvePodRootFromWebId(webId));
   } catch {
     return undefined;
   }
@@ -266,9 +292,115 @@ function sanitizeErrorMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
   return raw
     .replace(/Bearer\s+\S+/giu, 'Bearer [redacted]')
+    .replace(/Basic\s+\S+/giu, 'Basic [redacted]')
     .replace(/XpodNode\s+\S+/giu, 'XpodNode [redacted]')
-    .replace(/(clientSecret|nodeToken|apiKey|authorization)\s*[:=]\s*\S+/giu, '$1=[redacted]')
+    .replace(/\bsk-[A-Za-z0-9._~+/=-]{8,}/gu, 'sk-[redacted]')
+    .replace(/(clientSecret|client_secret|nodeToken|apiKey|authorization|access_token|refresh_token)\s*[:=]\s*\S+/giu, '$1=[redacted]')
     .slice(0, 240);
+}
+
+/**
+ * Exchange CLI client credentials for a plain Bearer access token (without a
+ * DPoP header) so host-session sync and continuation endpoints can verify the
+ * token and forward caller Bearer authority to the user's Pod.
+ */
+function createCliBearerTokenProvider(
+  issuer: string,
+  fetchImpl: typeof fetch,
+  signal: AbortSignal,
+): (credential: { clientId: string; clientSecret: string }) => Promise<string> {
+  const tokenEndpoint = new URL('.oidc/token', issuer.endsWith('/') ? issuer : `${issuer}/`).href;
+  let cached: { key: string; accessToken: string; expiresAt: number } | undefined;
+  let pending: { key: string; promise: Promise<string> } | undefined;
+
+  return async (credential) => {
+    const secretFingerprint = createHash('sha256').update(credential.clientSecret).digest('hex');
+    const key = `${tokenEndpoint}\0${credential.clientId}\0${secretFingerprint}`;
+    if (cached && cached.key === key && cached.expiresAt > Date.now() + CLI_BEARER_TOKEN_EXPIRY_SKEW_MS) {
+      return cached.accessToken;
+    }
+    if (pending && pending.key === key) {
+      return pending.promise;
+    }
+
+    const requestPromise = (async () => {
+      const response = await fetchImpl(tokenEndpoint, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Authorization: `Basic ${Buffer.from(`${credential.clientId}:${credential.clientSecret}`, 'utf8').toString('base64')}`,
+        },
+        body: new URLSearchParams({
+          grant_type: 'client_credentials',
+          scope: 'webid',
+        }),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+      });
+      if (!response.ok) {
+        throw new Error(`CLI token exchange failed: HTTP ${response.status}`);
+      }
+      const raw = await response.json().catch(() => undefined) as {
+        access_token?: unknown;
+        expires_in?: unknown;
+      } | undefined;
+      if (typeof raw?.access_token !== 'string' || !raw.access_token.trim()) {
+        throw new Error('CLI token exchange returned no access token');
+      }
+      const expiresInSeconds = typeof raw.expires_in === 'number' && Number.isFinite(raw.expires_in) && raw.expires_in > 0
+        ? raw.expires_in
+        : CLI_BEARER_DEFAULT_LIFETIME_SECONDS;
+      const accessToken = raw.access_token.trim();
+      cached = {
+        key,
+        accessToken,
+        expiresAt: Date.now() + expiresInSeconds * 1000,
+      };
+      return accessToken;
+    })().finally(() => {
+      if (pending?.promise === requestPromise) {
+        pending = undefined;
+      }
+    });
+
+    pending = { key, promise: requestPromise };
+    return requestPromise;
+  };
+}
+
+function createThrottledWarnLogger(
+  logger: ReturnType<typeof getLoggerFor>,
+  windowMs = HOST_SESSION_WARN_THROTTLE_MS,
+  now: () => number = Date.now,
+): {
+  warn: (channel: string, rawMessage: unknown) => void;
+  reset: (channel: string) => void;
+} {
+  const state = new Map<string, { lastMessage: string; lastLoggedAt: number; suppressed: number }>();
+  return {
+    warn(channel: string, rawMessage: unknown) {
+      const message = sanitizeErrorMessage(rawMessage);
+      const currentTime = now();
+      const prev = state.get(channel);
+      if (prev && prev.lastMessage === message && currentTime - prev.lastLoggedAt < windowMs) {
+        prev.suppressed += 1;
+        logger.debug(message);
+        return;
+      }
+      const suffix = prev && prev.suppressed > 0
+        ? ` (suppressed ${prev.suppressed} repeated warnings)`
+        : '';
+      state.set(channel, {
+        lastMessage: message,
+        lastLoggedAt: currentTime,
+        suppressed: 0,
+      });
+      logger.warn(`${message}${suffix}`);
+    },
+    reset(channel: string) {
+      state.delete(channel);
+    },
+  };
 }
 
 function v1Endpoint(origin: string): string {
@@ -307,6 +439,11 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
   const nodeToken = options.nodeToken ?? identity.nodeToken;
   const publicUrl = options.publicUrl ?? identity.publicUrl;
   const fetchImpl = options.fetch ?? fetch;
+  const nodeTokenFromLocalSetup = !options.nodeToken && !process.env.XPOD_NODE_TOKEN && Boolean(identity.localSetupState?.nodeToken);
+  const localSetupCloudOrigin = safeUrlOrigin(identity.localSetupState?.cloudApiUrl);
+  const nodeTokenMatchesCloud = !nodeTokenFromLocalSetup
+    || !localSetupCloudOrigin
+    || (cloudUrl !== undefined && localSetupCloudOrigin === cloudUrl);
 
   const registeredOrigin = publicUrl ? registeredRunDeviceOrigin(publicUrl) : undefined;
   // Pure pull-only runners without a public HTTPS origin still need a strict,
@@ -486,7 +623,7 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
     }
     : undefined;
 
-  const rawReconcilePairings = verifyPairing && nodeToken && cloudUrl && publicUrl
+  const rawReconcilePairings = verifyPairing && nodeToken && nodeTokenMatchesCloud && cloudUrl && publicUrl
     ? createRunDevicePairingReconciler(
       { deviceId, nodeToken, cloudApiEndpoint: cloudUrl, publicUrl },
       verifyPairing,
@@ -496,6 +633,7 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
       },
     )
     : undefined;
+  const pairingActive = Boolean(rawReconcilePairings);
 
   const computeProbedAcpIds = (): Set<string> => {
     const probed = new Set<string>();
@@ -520,7 +658,7 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
     cssStarted: false,
     localPodStorage: false,
     ...(listenPort !== undefined ? { listenPort } : {}),
-    pairingActive: Boolean(rawReconcilePairings),
+    pairingActive,
     ...(lastPairingSyncAt ? { lastPairingSyncAt } : {}),
     ...(lastPairingError ? { lastPairingError } : {}),
     harnesses: probeLocalRunnerHarnesses(options.probePath, computeProbedAcpIds(), Boolean(piDevices)),
@@ -613,24 +751,35 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
     acpDevices?.start(replayEvent, reconcilePairings);
 
     if (cloudUrl && deviceId && (nodeToken || cliLogin)) {
-      const workerAuth = nodeToken
-        ? { type: 'node' as const, nodeToken }
+      const useCliLoginForWorkers = Boolean(cliLogin && solidSessions) && !(pairingActive && nodeTokenMatchesCloud);
+      const getCliBearerToken = useCliLoginForWorkers
+        ? createCliBearerTokenProvider(cliLogin!.issuer, fetchImpl, controller.signal)
         : undefined;
-      const workerGetAuthHeaders = !nodeToken && cliLogin && solidSessions
+      const workerGetAuthHeaders = useCliLoginForWorkers && getCliBearerToken
         ? async (): Promise<Record<string, string>> => {
           const current = loadCredentials();
-          const creds = current ? getClientCredentials(current) : undefined;
+          const currentOrigin = current ? safeUrlOrigin(current.url) : undefined;
+          const creds = current && currentOrigin === cloudUrl
+            ? getClientCredentials(current)
+            : undefined;
           if (!creds) {
-            throw new Error('CLI credentials unavailable for host session continuation worker');
+            throw new Error('CLI credentials unavailable for host session worker');
           }
-          const session = await solidSessions!.session(creds);
+          const accessToken = await getCliBearerToken(creds);
+          const podIri = current
+            ? safeResolveCliPodIri(current.podUrl, current.webId) ?? cliLogin!.podIri
+            : cliLogin!.podIri;
           return {
-            Authorization: `Bearer ${session.accessToken}`,
-            ...(cliLogin.podIri ? { 'X-Xpod-Pod-Url': cliLogin.podIri } : {}),
+            Authorization: `Bearer ${accessToken}`,
+            ...(podIri ? { 'X-Xpod-Pod-Url': podIri } : {}),
           };
         }
         : undefined;
+      const workerAuth = !workerGetAuthHeaders && nodeToken
+        ? { type: 'node' as const, nodeToken }
+        : undefined;
       if (workerAuth || workerGetAuthHeaders) {
+        const hostSessionWarn = createThrottledWarnLogger(logger);
         continueWorkerPromise = runHostSessionContinueWorkerLoop({
           gatewayUrl: cloudUrl,
           deviceId,
@@ -638,12 +787,18 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
           ...(workerGetAuthHeaders ? { getAuthHeaders: workerGetAuthHeaders } : {}),
           signal: controller.signal,
           fetchImpl,
-          onLog: (msg) => logger.debug(msg),
+          onLog: (msg) => hostSessionWarn.warn('continue-worker', msg),
         }).catch((error) => {
-          logger.debug(`Headless runner host session worker stopped: ${sanitizeErrorMessage(error)}`);
+          if (!controller.signal.aborted) {
+            hostSessionWarn.warn(
+              'continue-worker',
+              `Headless runner host session worker stopped: ${sanitizeErrorMessage(error)}`,
+            );
+          }
         });
 
         if (options.syncHostSessions !== false) {
+          let loggedInitialSyncSuccess = false;
           syncLoopPromise = runHostSessionSyncLoop({
             gatewayUrl: cloudUrl,
             deviceId,
@@ -654,9 +809,26 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
             intervalMs: options.hostSessionSyncIntervalMs ?? DEFAULT_HOST_SESSION_SYNC_INTERVAL_MS,
             signal: controller.signal,
             fetchImpl,
-            onLog: (msg) => logger.debug(msg),
+            onLog: (msg) => hostSessionWarn.warn('sync', msg),
+            onCycle: (cycle: HostSessionSyncCycleResult) => {
+              if (cycle.error || cycle.unsupported404) {
+                return;
+              }
+              hostSessionWarn.reset('sync');
+              if (!loggedInitialSyncSuccess || cycle.uploaded > 0) {
+                loggedInitialSyncSuccess = true;
+                logger.info(
+                  `Headless runner host session sync complete (scanned=${cycle.scanned}, uploaded=${cycle.uploaded}, skipped=${cycle.skippedUnchanged})`,
+                );
+              }
+            },
           }).catch((error) => {
-            logger.debug(`Headless runner host session sync stopped: ${sanitizeErrorMessage(error)}`);
+            if (!controller.signal.aborted) {
+              hostSessionWarn.warn(
+                'sync',
+                `Headless runner host session sync stopped: ${sanitizeErrorMessage(error)}`,
+              );
+            }
           });
         }
       }
