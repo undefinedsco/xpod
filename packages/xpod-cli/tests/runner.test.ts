@@ -162,5 +162,15 @@ test('xpod runner start requests ONLY the api module and NEVER css or afs', asyn
       '--foreground',
       '--json',
     ]);
+
+    calls.length = 0;
+    await runCli([
+      'runner', 'start',
+      '--cloud', 'https://id.undefineds.cn',
+      '--data', dataDir,
+      '--no-sync-sessions',
+    ], store);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].args).toContain('--no-sync-sessions');
   });
 });
