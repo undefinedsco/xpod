@@ -1,6 +1,8 @@
+import { createBaiduNetdiskObjects } from './BaiduNetdiskObjects';
 import { ColdDiskObjects } from './ColdDiskObjects';
 import type { ColdFileObjectSource, ColdFileObjects } from './ColdFileObjects';
 import { GoogleDriveObjects, googleDriveToken } from './GoogleDriveObjects';
+import { createWebDavColdFileObjects } from './WebDavColdFileObjects';
 
 export interface ColdFileBackendContext {
   coldDiskPath?: string;
@@ -31,6 +33,16 @@ const providers: ColdFileBackendProvider[] = [
     id: 'gdrive',
     isConfigured: ({ env = process.env }) => Boolean(env.XPOD_GOOGLE_DRIVE_CREDENTIALS),
     create: ({ env = process.env }) => new GoogleDriveObjects(googleDriveToken(env.XPOD_GOOGLE_DRIVE_CREDENTIALS!)),
+  },
+  {
+    id: 'baidu-netdisk',
+    isConfigured: ({ env = process.env }) => Boolean(env.XPOD_BAIDU_NETDISK_CREDENTIALS),
+    create: ({ env = process.env }) => createBaiduNetdiskObjects(env.XPOD_BAIDU_NETDISK_CREDENTIALS!),
+  },
+  {
+    id: 'webdav',
+    isConfigured: ({ env = process.env }) => Boolean(env.XPOD_WEBDAV_CREDENTIALS),
+    create: ({ env = process.env }) => createWebDavColdFileObjects(env.XPOD_WEBDAV_CREDENTIALS!),
   },
   {
     id: 's3',
