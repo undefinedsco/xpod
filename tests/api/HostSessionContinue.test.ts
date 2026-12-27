@@ -29,10 +29,11 @@ const WEB_ID = 'https://pod.example/alice/profile/card#me';
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
 const SIOC_HAS_MEMBER = 'http://rdfs.org/sioc/ns#has_member';
 
-function createInMemorySolidPod(options: { executor?: HostSessionContinuationExecutor; now?: () => Date } = {}) {
+function createInMemorySolidPod(options: { executor?: HostSessionContinuationExecutor; now?: () => Date; missingChatContainer?: boolean } = {}) {
   const store = new Store();
   const engine = new QueryEngine();
   const docs = new Set<string>();
+  const fetchCalls: Array<{ method: string; url: string; body: string }> = [];
 
   async function serializeGraph(graphIri: string): Promise<string> {
     const quads = store.getQuads(null, null, null, DataFactory.namedNode(graphIri))
@@ -72,6 +73,11 @@ function createInMemorySolidPod(options: { executor?: HostSessionContinuationExe
     const headers = new Headers(init?.headers);
     const contentType = headers.get('content-type') ?? '';
     const body = init?.body ? String(init.body) : '';
+    fetchCalls.push({ method, url, body });
+
+    if (options.missingChatContainer && url.includes('/.data/chat/')) {
+      return new Response('Not found', { status: 404 });
+    }
 
     if (url.includes('/-/sparql')) {
       if (contentType.includes('sparql-update') || /^\s*(?:PREFIX[\s\S]*?)?(?:INSERT|DELETE|WITH|LOAD|CLEAR|CREATE|DROP)/iu.test(body)) {
@@ -153,7 +159,7 @@ function createInMemorySolidPod(options: { executor?: HostSessionContinuationExe
     now: options.now,
   });
 
-  return { store, syncService, continueService };
+  return { store, syncService, continueService, fetchCalls };
 }
 
 function makeMockServer() {
@@ -556,5 +562,71 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
     const ns3 = await readThreadProtocol();
     expect(ns3?.latestNativeSessionId).toBe('agy-cli-fork-3');
     expect(ns3?.resumedNativeSessionId).toBe('agy-cli-new-2');
+  });
+
+  it('scopes thread & handoff message queries without crawling /.data/ or decoy containers and handles direct IRIs & 404 chat container', async () => {
+    const missingPod = createInMemorySolidPod({ missingChatContainer: true });
+    const missingResult = await missingPod.continueService.continueSession(context, 'hs_missing', { prompt: 'hello' });
+    expect(missingResult.statusCode).toBe(404);
+    expect(missingResult.payload.error).toBe('session_not_found');
+    expect(missingPod.fetchCalls.some((c) => c.url.endsWith('/.data/') || c.url.includes('/.data/decoy/'))).toBe(false);
+
+    const fixedNow = new Date('2026-12-26T15:00:00.000Z');
+    const capturedExec: HostSessionContinuationRequest[] = [];
+    const pod = createInMemorySolidPod({
+      now: () => fixedNow,
+      executor: {
+        continueSession: async (req) => {
+          capturedExec.push(req);
+          return { replyText: 'Scoped reply' };
+        },
+      },
+    });
+    const synced = await pod.syncService.syncBatch(context, {
+      hostId: 'host_scope',
+      hostName: 'Scope Box',
+      deviceId: 'dev_scope',
+      syncedAt: '2026-12-26T14:50:00.000Z',
+      sessions: [
+        {
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          nativeSessionId: 'cx-scope-1',
+          title: 'Scoped test',
+          status: 'waiting_input',
+          resumable: true,
+          updatedAt: '2026-12-26T14:50:00.000Z',
+          messageCount: 1,
+          messages: [
+            { key: 'm1', role: 'user', content: 'Handoff marker OMEGA', createdAt: '2026-12-26T14:50:00.000Z' },
+          ],
+        },
+      ],
+    });
+    const threadIri = synced.items[0]!.threadIri;
+    const chatIri = synced.items[0]!.chatIri;
+
+    pod.fetchCalls.length = 0;
+    const directRes = await pod.continueService.continueSession(context, threadIri, {
+      prompt: 'Direct IRI follow-up',
+      mode: 'fork',
+      messageKeyPrefix: 'direct-1',
+    });
+    expect(directRes.statusCode).toBe(200);
+    expect(capturedExec[0]?.handoffContext).toContain('Handoff marker OMEGA');
+    expect(pod.fetchCalls.some((c) => c.url.endsWith('/.data/') || c.url.includes('/.data/decoy/'))).toBe(false);
+
+    // Every SPARQL query against /.data/-/sparql must carry a scoped FILTER
+    const dataSparqlQueries = pod.fetchCalls
+      .filter((c) => c.url.includes('/.data/-/sparql'))
+      .map((c) => decodeURIComponent(c.url.replace(/\+/g, ' ')));
+    expect(dataSparqlQueries.length).toBeGreaterThanOrEqual(1);
+    for (const q of dataSparqlQueries) {
+      expect(q).toContain('FILTER');
+      expect(q).toContain(chatIri);
+      if (q.includes('meeting#Message')) {
+        expect(q).toContain(threadIri);
+      }
+    }
   });
 });

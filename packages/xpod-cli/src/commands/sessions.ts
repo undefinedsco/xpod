@@ -42,7 +42,7 @@ import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output'
 
 const HOST_SESSIONS_SYNC_PATH = '/api/host-sessions/sync';
 const HOST_SESSIONS_LIST_PATH = '/api/host-sessions';
-const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
+const DEFAULT_HTTP_TIMEOUT_MS = 90_000;
 const DEFAULT_WATCH_INTERVAL_SEC = 30;
 const MAX_SYNC_BATCH_SIZE = 100;
 
