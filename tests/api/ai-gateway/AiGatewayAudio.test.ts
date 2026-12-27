@@ -1,3 +1,4 @@
+import { createServer as createHttpServer } from 'node:http';
 import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
@@ -13,8 +14,12 @@ import {
   buildAudioEndpointUrl,
   CONCISE_VOICE_DEFAULT_MAX_TOKENS,
   CONCISE_VOICE_SYSTEM_INSTRUCTION,
+  MAX_TRANSCRIPTION_RESPONSE_BYTES,
   resolveSpeechContentType,
+  safeAudioUpstreamError,
 } from '../../../src/api/ai-gateway/audio';
+import { readBoundedBuffer } from '../../../src/api/http/readBoundedBuffer';
+import * as OfferingAuthorization from '../../../src/api/ai-gateway/providers/OfferingAuthorization';
 import { encodePlaintextCredential } from '../../../src/api/ai-gateway/credentials/PlaintextCredentialPayload';
 import { createDefaultProviderRegistry } from '../../../src/api/ai-gateway/providers/ProviderRegistry';
 import { ProviderRuntimeRegistry } from '../../../src/api/ai-gateway/providers/ProviderRuntimeRegistry';
@@ -124,6 +129,7 @@ function mockResponse() {
     headersSent: false,
     writableEnded: false,
     destroyed: false,
+    destroyError: undefined as Error | undefined,
     setHeader(name: string, value: string) {
       res.headers[name.toLowerCase()] = value;
     },
@@ -139,6 +145,11 @@ function mockResponse() {
       res.headersSent = true;
       res.writableEnded = true;
       res.emit('finish');
+      res.emit('close');
+    },
+    destroy(error?: Error) {
+      res.destroyed = true;
+      res.destroyError = error;
       res.emit('close');
     },
     buffer(): Buffer {
@@ -293,7 +304,7 @@ describe('POST /v1/audio/transcriptions', () => {
       url: string;
       method: string;
       headers: Record<string, string>;
-      body: FormData;
+      body: Uint8Array;
       proxy?: string;
       allowPrivateNetwork?: boolean;
     };
@@ -302,13 +313,19 @@ describe('POST /v1/audio/transcriptions', () => {
     expect(call.proxy).toBe('http://127.0.0.1:7890');
     expect(call.allowPrivateNetwork).toBe(true);
     expect(call.headers.authorization).toBe(`Bearer ${SYNTHETIC_API_KEY}`);
-    expect(call.body).toBeInstanceOf(FormData);
-    expect(call.body.get('model')).toBe('my-whisper-v3');
-    expect(call.body.get('language')).toBe('zh');
-    expect(call.body.get('prompt')).toBe('technical terms');
-    expect(call.body.get('response_format')).toBe('json');
-    expect(call.body.get('temperature')).toBe('0.2');
-    const forwardedFile = call.body.get('file') as File;
+    expect(call.headers['content-type']).toMatch(/^multipart\/form-data; boundary=/u);
+    expect(call.body).toBeInstanceOf(Uint8Array);
+    const parsedForm = await new Request('http://localhost/check', {
+      method: 'POST',
+      headers: { 'content-type': call.headers['content-type'] },
+      body: call.body,
+    }).formData();
+    expect(parsedForm.get('model')).toBe('my-whisper-v3');
+    expect(parsedForm.get('language')).toBe('zh');
+    expect(parsedForm.get('prompt')).toBe('technical terms');
+    expect(parsedForm.get('response_format')).toBe('json');
+    expect(parsedForm.get('temperature')).toBe('0.2');
+    const forwardedFile = parsedForm.get('file') as File;
     expect(forwardedFile.name).toBe('clip.wav');
     expect(forwardedFile.type).toBe('audio/wav');
     expect(new Uint8Array(await forwardedFile.arrayBuffer())).toEqual(fileBytes);
@@ -488,6 +505,140 @@ describe('POST /v1/audio/transcriptions', () => {
     }), cloudRes);
     expect(cloudRes.statusCode).toBe(400);
     expect(cloudHarness.transportRequest).not.toHaveBeenCalled();
+
+    // Native Anthropic provider (no OpenAI-compatible protocol) -> 400
+    const nativeAnthropicHarness = createHarness({
+      credentials: [makeCredential({
+        provider: 'anthropic',
+        models: ['whisper-1'],
+      })],
+    });
+    const nativeAnthropicServer = createHandlerServer(nativeAnthropicHarness);
+    const nativeAnthropicMultipart = await serializeMultipart({
+      model: 'anthropic/whisper-1',
+      file: { bytes: new Uint8Array([1, 2, 3]), filename: 'a.wav', contentType: 'audio/wav' },
+    });
+    const nativeAnthropicRes = mockResponse();
+    await nativeAnthropicServer.invoke('POST', '/v1/audio/transcriptions', mockRequest({
+      method: 'POST',
+      url: '/v1/audio/transcriptions',
+      headers: { 'content-type': nativeAnthropicMultipart.contentType },
+      body: nativeAnthropicMultipart.body,
+      auth: SOLID_AUTH,
+    }), nativeAnthropicRes);
+    expect(nativeAnthropicRes.statusCode).toBe(400);
+    expect(nativeAnthropicHarness.transportRequest).not.toHaveBeenCalled();
+  });
+
+  it('bounds oversized upstream transcription responses, redacts JSON-escaped secrets, and handles client abort', async () => {
+    // 1. Oversized upstream transcription response -> 502
+    const oversizedHarness = createHarness({
+      transportRequest: async () => new Response(new Uint8Array(MAX_TRANSCRIPTION_RESPONSE_BYTES + 128), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    });
+    const oversizedServer = createHandlerServer(oversizedHarness);
+    const multipart = await serializeMultipart({
+      model: 'openai/whisper-1',
+      file: { bytes: new Uint8Array([1, 2, 3]), filename: 'a.wav', contentType: 'audio/wav' },
+    });
+    const oversizedRes = mockResponse();
+    await oversizedServer.invoke('POST', '/v1/audio/transcriptions', mockRequest({
+      method: 'POST',
+      url: '/v1/audio/transcriptions',
+      headers: { 'content-type': multipart.contentType },
+      body: multipart.body,
+      auth: SOLID_AUTH,
+    }), oversizedRes);
+    expect(oversizedRes.statusCode).toBe(502);
+    expect(oversizedHarness.recordFailure).toHaveBeenCalledTimes(1);
+
+    // 2. JSON-escaped secret containing quotes/backslashes is redacted after JSON.parse
+    const escapedSecret = 'sk-test-"quoted"\\slash-secret';
+    const upstreamError = new Response(JSON.stringify({
+      error: { message: `rejected key ${escapedSecret}` },
+    }), { status: 401, headers: { 'content-type': 'application/json' } });
+    const shapedError = await safeAudioUpstreamError(upstreamError, escapedSecret, 'openai');
+    expect(shapedError.message).not.toContain(escapedSecret);
+    expect(shapedError.message).toContain('[REDACTED]');
+
+    // 3. readBoundedBuffer rejects cleanly on premature abort instead of hanging
+    const abortedStream = new PassThrough() as PassThrough & AuthenticatedRequest;
+    abortedStream.headers = {};
+    const pending = readBoundedBuffer(abortedStream, { limitBytes: 1024 });
+    abortedStream.write(Buffer.from('partial'));
+    abortedStream.emit('aborted');
+    await expect(pending).rejects.toThrow(/aborted/i);
+  });
+
+  it('replaces caller invocation headers with dispatchInvocationMetadata when declared', async () => {
+    const spy = vi.spyOn(OfferingAuthorization, 'offeringDispatchDeclaration').mockReturnValue({
+      upstreamIdentity: { client: 'XpodDeclaredTest' },
+    } as never);
+    try {
+      const harness = createHarness({
+        credentials: [makeCredential({
+          provider: 'openai',
+          metadata: { offeringId: 'api-platform' },
+        })],
+      });
+      const server = createHandlerServer(harness);
+      const multipart = await serializeMultipart({
+        model: 'openai/whisper-1',
+        file: { bytes: new Uint8Array([1, 2, 3]), filename: 'a.wav', contentType: 'audio/wav' },
+      });
+      const res = mockResponse();
+      await server.invoke('POST', '/v1/audio/transcriptions', mockRequest({
+        method: 'POST',
+        url: '/v1/audio/transcriptions',
+        headers: {
+          'content-type': multipart.contentType,
+          'user-agent': 'CallerSpoofedAgent/9.9',
+          'x-opencode-session': 'caller-session-should-drop',
+        },
+        body: multipart.body,
+        auth: SOLID_AUTH,
+      }), res);
+      expect(res.statusCode).toBe(200);
+      const call = harness.transportRequest.mock.calls[0]![0] as { headers: Record<string, string> };
+      expect(call.headers['user-agent']).toMatch(/^XpodDeclaredTest\//u);
+      expect(call.headers['user-agent']).not.toContain('CallerSpoofedAgent');
+      expect(call.headers['x-opencode-session']).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('rejects execution-host connections for audio endpoints', async () => {
+    const harness = createHarness({
+      credentials: [makeCredential({
+        provider: 'openai',
+        executionHostConnection: {
+          id: 'cred-1',
+          provider: 'openai',
+          authMode: 'apiKey',
+          offeringId: 'api-platform',
+          enabled: true,
+          openAccess: vi.fn(),
+        } as never,
+      })],
+    });
+    const server = createHandlerServer(harness);
+    const multipart = await serializeMultipart({
+      model: 'openai/whisper-1',
+      file: { bytes: new Uint8Array([1, 2, 3]), filename: 'a.wav', contentType: 'audio/wav' },
+    });
+    const res = mockResponse();
+    await server.invoke('POST', '/v1/audio/transcriptions', mockRequest({
+      method: 'POST',
+      url: '/v1/audio/transcriptions',
+      headers: { 'content-type': multipart.contentType },
+      body: multipart.body,
+      auth: SOLID_AUTH,
+    }), res);
+    expect(res.statusCode).toBe(403);
+    expect(harness.transportRequest).not.toHaveBeenCalled();
   });
 });
 
@@ -611,6 +762,90 @@ describe('POST /v1/audio/speech', () => {
     expect(res.statusCode).toBe(403);
     expect(harness.transportRequest).not.toHaveBeenCalled();
   });
+
+  it('returns 502 before first chunk, destroys response mid-stream error, and cancels reader on disconnect', async () => {
+    // 1. Error before first chunk -> 502 JSON error (never 200 empty body)
+    const preChunkHarness = createHarness({
+      transportRequest: async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.error(new Error('upstream failed before first byte'));
+        },
+      }), { status: 200, headers: { 'content-type': 'audio/mpeg' } }),
+    });
+    const preChunkServer = createHandlerServer(preChunkHarness);
+    const preChunkRes = mockResponse();
+    await preChunkServer.invoke('POST', '/v1/audio/speech', mockRequest({
+      method: 'POST',
+      url: '/v1/audio/speech',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'openai/tts-1', input: 'hello' }),
+      auth: SOLID_AUTH,
+    }), preChunkRes);
+    expect(preChunkRes.statusCode).toBe(502);
+    expect(preChunkRes.writableEnded).toBe(true);
+    expect(preChunkRes.json()).toMatchObject({ error: { code: 'provider_error' } });
+
+    // 2. Error mid-stream after first chunk -> destroy() (never clean end())
+    const midStreamHarness = createHarness({
+      transportRequest: async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([0x01, 0x02, 0x03]));
+        },
+        pull(controller) {
+          controller.error(new Error('upstream reset mid-stream'));
+        },
+      }), { status: 200, headers: { 'content-type': 'audio/mpeg' } }),
+    });
+    const midStreamServer = createHandlerServer(midStreamHarness);
+    const midStreamRes = mockResponse();
+    await midStreamServer.invoke('POST', '/v1/audio/speech', mockRequest({
+      method: 'POST',
+      url: '/v1/audio/speech',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'openai/tts-1', input: 'hello' }),
+      auth: SOLID_AUTH,
+    }), midStreamRes);
+    expect(midStreamRes.statusCode).toBe(200);
+    expect(new Uint8Array(midStreamRes.buffer())).toEqual(new Uint8Array([0x01, 0x02, 0x03]));
+    expect(midStreamRes.writableEnded).toBe(false);
+    expect(midStreamRes.destroyed).toBe(true);
+
+    // 3. Client disconnect cancels upstream reader cleanly
+    let cancelled = false;
+    let emitSecondChunk: (() => void) | undefined;
+    const disconnectHarness = createHarness({
+      transportRequest: async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([0xaa, 0xbb]));
+          emitSecondChunk = () => controller.enqueue(new Uint8Array([0xcc]));
+        },
+        pull() {
+          return new Promise<void>(() => {
+            // Keep open until cancelled by client disconnect.
+          });
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }), { status: 200, headers: { 'content-type': 'audio/mpeg' } }),
+    });
+    const disconnectServer = createHandlerServer(disconnectHarness);
+    const disconnectRes = mockResponse();
+    const pending = disconnectServer.invoke('POST', '/v1/audio/speech', mockRequest({
+      method: 'POST',
+      url: '/v1/audio/speech',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'openai/tts-1', input: 'hello' }),
+      auth: SOLID_AUTH,
+    }), disconnectRes);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    disconnectRes.destroyed = true;
+    disconnectRes.emit('close');
+    emitSecondChunk?.();
+    await pending;
+    expect(cancelled).toBe(true);
+    expect(disconnectRes.writableEnded).toBe(false);
+  });
 });
 
 describe('/v1/models audio protocol projection', () => {
@@ -622,6 +857,12 @@ describe('/v1/models audio protocol projection', () => {
           models: ['gpt-4.1', 'whisper-1', 'gpt-4o-transcribe', 'tts-1', 'gpt-4o-mini-tts'],
         }),
         makeCredential({
+          id: 'cred-anthropic',
+          credentialIri: 'https://pod.example/settings/credentials.ttl#cred-anthropic',
+          provider: 'anthropic',
+          models: ['whisper-1'],
+        }),
+        makeCredential({
           id: 'cred-custom',
           credentialIri: 'https://pod.example/settings/credentials.ttl#cred-custom',
           provider: 'custom',
@@ -631,6 +872,7 @@ describe('/v1/models audio protocol projection', () => {
               { id: 'corp-voice-in', capabilities: ['stt'] },
               { id: 'corp-voice-out', capabilities: ['tts'] },
               { id: 'corp-omni-chat', inputModalities: ['text', 'audio'], outputModalities: ['text', 'audio'] },
+              { id: 'whisper-text-only', inputModalities: ['text'], outputModalities: ['text'] },
             ],
           },
         }),
@@ -645,18 +887,20 @@ describe('/v1/models audio protocol projection', () => {
     }), res);
 
     expect(res.statusCode).toBe(200);
-    const data = (res.json() as { data: Array<{ id: string; protocols?: string[] }> }).data;
-    const byId = new Map(data.map((item) => [item.id, item]));
+    const data = (res.json() as { data: Array<{ id: string; owned_by: string; protocols?: string[] }> }).data;
+    const byKey = new Map(data.map((item) => [`${item.owned_by}/${item.id}`, item]));
 
-    expect(byId.get('whisper-1')?.protocols).toContain('audioTranscriptions');
-    expect(byId.get('gpt-4o-transcribe')?.protocols).toContain('audioTranscriptions');
-    expect(byId.get('tts-1')?.protocols).toContain('audioSpeech');
-    expect(byId.get('gpt-4o-mini-tts')?.protocols).toContain('audioSpeech');
-    expect(byId.get('corp-voice-in')?.protocols).toEqual(['audioTranscriptions']);
-    expect(byId.get('corp-voice-out')?.protocols).toEqual(['audioSpeech']);
-    expect(byId.get('corp-omni-chat')?.protocols).toBeUndefined();
-    expect(byId.get('gpt-4.1')?.protocols).not.toContain('audioTranscriptions');
-    expect(byId.get('gpt-4.1')?.protocols).not.toContain('audioSpeech');
+    expect(byKey.get('openai/whisper-1')?.protocols).toContain('audioTranscriptions');
+    expect(byKey.get('openai/gpt-4o-transcribe')?.protocols).toContain('audioTranscriptions');
+    expect(byKey.get('openai/tts-1')?.protocols).toContain('audioSpeech');
+    expect(byKey.get('openai/gpt-4o-mini-tts')?.protocols).toContain('audioSpeech');
+    expect(byKey.get('anthropic/whisper-1')?.protocols).toBeUndefined();
+    expect(byKey.get('custom/corp-voice-in')?.protocols).toEqual(['audioTranscriptions']);
+    expect(byKey.get('custom/corp-voice-out')?.protocols).toEqual(['audioSpeech']);
+    expect(byKey.get('custom/corp-omni-chat')?.protocols).toBeUndefined();
+    expect(byKey.get('custom/whisper-text-only')?.protocols).toBeUndefined();
+    expect(byKey.get('openai/gpt-4.1')?.protocols).not.toContain('audioTranscriptions');
+    expect(byKey.get('openai/gpt-4.1')?.protocols).not.toContain('audioSpeech');
   });
 });
 
@@ -718,6 +962,49 @@ describe('X-Xpod-Response-Style concise-voice integration in AiGatewayHandler', 
     expect(completeSpy.mock.calls[2]![0].body).toEqual({
       model: 'gpt-4.1',
       input: 'hi',
+    });
+
+    // Stream=true + existing system message preserves caller's system prompt and shapes stream request.
+    const executeSpy = vi.spyOn(harness.service, 'execute').mockResolvedValue({
+      protocol: 'chatCompletions',
+      frontend: {
+        protocol: 'chatCompletions',
+        parseRequest: vi.fn(),
+        createEventSerializer: () => ({
+          serializeEvent: () => ({ id: 'c1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }),
+        }),
+      },
+      request: { model: 'gpt-4.1', messages: [], tools: [], stream: true, protocolExtensions: {} },
+      route: { model: 'gpt-4.1' } as never,
+      events: (async function* () {
+        yield { type: 'text.delta' as const, text: 'ok' };
+      })(),
+    });
+    const streamVoiceRes = mockResponse();
+    await server.invoke('POST', '/v1/chat/completions', mockRequest({
+      method: 'POST',
+      url: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json', 'x-xpod-response-style': 'concise-voice' },
+      body: JSON.stringify({
+        model: 'gpt-4.1',
+        stream: true,
+        messages: [
+          { role: 'system', content: 'You are a terse assistant.' },
+          { role: 'user', content: 'status?' },
+        ],
+      }),
+      auth: SOLID_AUTH,
+    }), streamVoiceRes);
+    expect(streamVoiceRes.statusCode).toBe(200);
+    expect(executeSpy.mock.calls[0]![0].body).toEqual({
+      model: 'gpt-4.1',
+      stream: true,
+      max_tokens: CONCISE_VOICE_DEFAULT_MAX_TOKENS,
+      messages: [
+        { role: 'system', content: CONCISE_VOICE_SYSTEM_INSTRUCTION },
+        { role: 'system', content: 'You are a terse assistant.' },
+        { role: 'user', content: 'status?' },
+      ],
     });
   });
 });
@@ -791,6 +1078,164 @@ describe('ApiServer + GatewayApiKeyAuthenticator end-to-end audio routing', () =
       expect(new Uint8Array(await speech.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3, 4]));
     } finally {
       await apiServer.stop();
+    }
+  });
+
+  it('forwards real multipart bytes and binary speech through unmocked ProviderHttpTransport (Bun + Node)', async () => {
+    const expectedUploadBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x00, 0xfe, 0x7f, 0x11]);
+    const expectedSpeechBytes = new Uint8Array([0xff, 0xfb, 0x90, 0x64, 0xde, 0xad, 0xbe, 0xef]);
+    let seenTranscriptionContentType = '';
+    let seenTranscriptionModel: string | null = null;
+    let seenTranscriptionLanguage: string | null = null;
+    let seenTranscriptionFileName = '';
+    let seenTranscriptionFileType = '';
+    let seenTranscriptionFileBytes = new Uint8Array(0);
+    let seenSpeechJson: unknown;
+
+    const upstream = createHttpServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      req.on('end', async () => {
+        const rawBody = Buffer.concat(chunks);
+        if (req.url === '/v1/audio/transcriptions' && req.method === 'POST') {
+          seenTranscriptionContentType = req.headers['content-type'] ?? '';
+          try {
+            const form = await new Request('http://localhost/v1/audio/transcriptions', {
+              method: 'POST',
+              headers: { 'content-type': seenTranscriptionContentType },
+              body: rawBody,
+            }).formData();
+            seenTranscriptionModel = form.get('model') as string | null;
+            seenTranscriptionLanguage = form.get('language') as string | null;
+            const file = form.get('file') as File;
+            seenTranscriptionFileName = file.name;
+            seenTranscriptionFileType = file.type;
+            seenTranscriptionFileBytes = new Uint8Array(await file.arrayBuffer());
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ text: 'loopback transcript ok' }));
+          } catch (error) {
+            res.statusCode = 400;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: { message: `bad multipart: ${String(error)}`, preview: rawBody.toString('utf8').slice(0, 64) } }));
+          }
+          return;
+        }
+        if (req.url === '/v1/audio/speech' && req.method === 'POST') {
+          seenSpeechJson = JSON.parse(rawBody.toString('utf8'));
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'audio/mpeg');
+          res.end(Buffer.from(expectedSpeechBytes));
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const upstreamAddr = upstream.address();
+    if (!upstreamAddr || typeof upstreamAddr === 'string') throw new Error('Expected TCP address');
+    const upstreamOrigin = `http://127.0.0.1:${upstreamAddr.port}`;
+
+    const realTransport = new ProviderHttpTransport({
+      allowedPrivateOrigins: [upstreamOrigin],
+    });
+    const registry = createDefaultProviderRegistry();
+    const affinityStore = new InMemorySessionAffinityStore({ secret: 'loopback-audio-secret' });
+    const credentialStore: GatewayCredentialStore = {
+      listCredentials: async () => [makeCredential({
+        provider: 'custom',
+        metadata: { baseUrl: `${upstreamOrigin}/v1` },
+        models: ['my-stt', 'my-tts'],
+      })],
+    };
+    const router = new ModelRouter({
+      registry,
+      affinityStore,
+      credentials: (input) => credentialStore.listCredentials(input),
+    });
+    const service = new AiGatewayService({
+      deployment: 'local',
+      registry,
+      router,
+      credentials: credentialStore,
+      vault: { open: vi.fn(), seal: vi.fn(), rewrap: vi.fn() } as never,
+      runtimes: new ProviderRuntimeRegistry({ registry, transport: realTransport }),
+      transport: realTransport,
+    });
+    const codec = new AesInvocationTokenCodec({
+      active: { kid: 'active', secret: 'loopback-audio-invocation-secret-0123456789' },
+    });
+    const now = new Date('2026-12-27T09:00:00.000Z');
+    const token = codec.encode({
+      jti: 'inv-audio-loopback-0001',
+      deployment: 'local',
+      audience: ORIGIN,
+      issuer: ORIGIN,
+      webId: WEB_ID,
+      scopes: ['models:read', 'inference:write'],
+      issuedAt: now,
+      expiresAt: new Date(now.getTime() + 60_000),
+    });
+    const apiServer = new ApiServer({
+      port: 0,
+      host: '127.0.0.1',
+      authMiddleware: new AuthMiddleware({
+        authenticator: new MultiAuthenticator({
+          authenticators: [new GatewayApiKeyAuthenticator({
+            deployment: 'local',
+            invocationTokenCodec: codec,
+            invocationTokenAudience: ORIGIN,
+            now: () => now,
+          })],
+        }),
+      }),
+    });
+    registerAiGatewayRoutes(apiServer, { service });
+    await apiServer.start();
+    try {
+      const apiAddr = apiServer.address();
+      if (!apiAddr || typeof apiAddr === 'string') throw new Error('Expected TCP address');
+      const apiBase = `http://127.0.0.1:${apiAddr.port}`;
+
+      const multipart = await serializeMultipart({
+        model: 'custom/my-stt',
+        file: { bytes: expectedUploadBytes, filename: 'real.wav', contentType: 'audio/wav' },
+        fields: { language: 'en' },
+      });
+      const sttRes = await fetch(`${apiBase}/v1/audio/transcriptions`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': multipart.contentType,
+        },
+        body: multipart.body,
+      });
+      expect(sttRes.status).toBe(200);
+      expect(await sttRes.json()).toEqual({ text: 'loopback transcript ok' });
+      expect(seenTranscriptionContentType).toMatch(/^multipart\/form-data; boundary=/u);
+      expect(seenTranscriptionModel).toBe('my-stt');
+      expect(seenTranscriptionLanguage).toBe('en');
+      expect(seenTranscriptionFileName).toBe('real.wav');
+      expect(seenTranscriptionFileType).toBe('audio/wav');
+      expect(seenTranscriptionFileBytes).toEqual(expectedUploadBytes);
+
+      const ttsRes = await fetch(`${apiBase}/v1/audio/speech`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ model: 'custom/my-tts', input: 'hello loopback', response_format: 'mp3' }),
+      });
+      expect(ttsRes.status).toBe(200);
+      expect(ttsRes.headers.get('content-type')).toBe('audio/mpeg');
+      expect(new Uint8Array(await ttsRes.arrayBuffer())).toEqual(expectedSpeechBytes);
+      expect(seenSpeechJson).toEqual({ model: 'my-tts', input: 'hello loopback', response_format: 'mp3' });
+    } finally {
+      await apiServer.stop();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
     }
   });
 });

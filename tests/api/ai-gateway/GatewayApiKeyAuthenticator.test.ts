@@ -218,7 +218,9 @@ describe('GatewayApiKeyAuthenticator', () => {
       ['POST', '/v1/responses'],
       ['POST', '/v1/messages'],
       ['POST', '/v1/audio/transcriptions'],
+      ['POST', '/v1/audio/transcriptions?response_format=json'],
       ['POST', '/v1/audio/speech'],
+      ['POST', '/v1/audio/speech?format=mp3'],
     ] as const) {
       const req = bearerRequest(boundToken, { method, url });
       expect(taskAuthenticator.canAuthenticate(req)).toBe(true);
@@ -254,6 +256,8 @@ describe('GatewayApiKeyAuthenticator', () => {
       ['GET /v1/chat/completions', { method: 'GET', url: '/v1/chat/completions' }],
       ['GET /v1/audio/transcriptions', { method: 'GET', url: '/v1/audio/transcriptions' }],
       ['GET /v1/audio/speech', { method: 'GET', url: '/v1/audio/speech' }],
+      ['POST /v1/audio/transcriptions/', { method: 'POST', url: '/v1/audio/transcriptions/' }],
+      ['POST /v1/audio/speech/', { method: 'POST', url: '/v1/audio/speech/' }],
       ['POST /v1/audio/unknown', { method: 'POST', url: '/v1/audio/unknown' }],
       ['path traversal /v1/chatkit/../models', { method: 'GET', url: '/v1/chatkit/../models' }],
       ['protocol-relative //evil.example/v1/models', { method: 'GET', url: '//evil.example/v1/models' }],

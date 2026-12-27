@@ -27,6 +27,8 @@ export function readBoundedBuffer(
       request.off('data', onData);
       request.off('end', onEnd);
       request.off('error', onError);
+      request.off('aborted', onAbort);
+      request.off('close', onClose);
     };
 
     const settle = (result: BoundedBufferResult): void => {
@@ -36,6 +38,15 @@ export function readBoundedBuffer(
       settled = true;
       cleanup();
       resolve(result);
+    };
+
+    const fail = (error: Error): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(error);
     };
 
     function onData(chunk: Buffer | string): void {
@@ -54,17 +65,29 @@ export function readBoundedBuffer(
     }
 
     function onError(error: Error): void {
-      if (settled) {
-        return;
+      fail(error);
+    }
+
+    function onAbort(): void {
+      request.pause();
+      const error = new Error('Request aborted');
+      error.name = 'AbortError';
+      fail(error);
+    }
+
+    function onClose(): void {
+      if (!settled) {
+        const error = new Error('Request stream closed before end');
+        error.name = 'AbortError';
+        fail(error);
       }
-      settled = true;
-      cleanup();
-      reject(error);
     }
 
     request.on('data', onData);
     request.on('end', onEnd);
     request.on('error', onError);
+    request.once('aborted', onAbort);
+    request.once('close', onClose);
   });
 }
 

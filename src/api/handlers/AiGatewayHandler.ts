@@ -270,10 +270,10 @@ export class AiGatewayHandler {
         signal: controller.signal,
         invocationMetadata,
       });
-      response.statusCode = result.status;
-      response.setHeader('Content-Type', result.contentType);
-      response.setHeader('Cache-Control', 'no-store');
-      const bytes = await streamResponseBody(response, result.response, controller.signal);
+      const bytes = await streamResponseBody(response, result.response, controller.signal, {
+        status: result.status,
+        contentType: result.contentType,
+      });
       this.logger.info(
         `AI Gateway audio speech model=${result.model} status=${result.status} bytes=${bytes} durationMs=${Date.now() - startedAt}`,
       );
@@ -282,8 +282,8 @@ export class AiGatewayHandler {
         return;
       }
       if (response.headersSent) {
-        if (!response.writableEnded) {
-          response.end();
+        if (typeof response.destroy === 'function') {
+          response.destroy(error instanceof Error ? error : undefined);
         }
         return;
       }
@@ -538,10 +538,20 @@ async function streamResponseBody(
   response: ServerResponse,
   upstream: Response,
   signal: AbortSignal,
+  headers: { status: number; contentType: string },
 ): Promise<number> {
+  const applyHeaders = (): void => {
+    response.statusCode = headers.status;
+    response.setHeader('Content-Type', headers.contentType);
+    response.setHeader('Cache-Control', 'no-store');
+  };
   if (!upstream.body) {
     const bytes = new Uint8Array(await upstream.arrayBuffer());
-    if (!response.writableEnded && !response.destroyed) {
+    if (signal.aborted || response.destroyed) {
+      return 0;
+    }
+    applyHeaders();
+    if (!response.writableEnded) {
       response.end(Buffer.from(bytes));
     }
     return bytes.byteLength;
@@ -549,10 +559,14 @@ async function streamResponseBody(
   const reader = upstream.body.getReader();
   let totalBytes = 0;
   let completed = false;
+  let headersApplied = false;
+  let firstChunk: Uint8Array | undefined;
   try {
+    // Wait for the first non-empty chunk (or clean EOF) before committing HTTP 200
+    // headers so an immediate upstream read failure can still return a 502 error.
     for (;;) {
       if (signal.aborted || response.destroyed) {
-        break;
+        return 0;
       }
       const { done, value } = await reader.read();
       if (done) {
@@ -560,16 +574,50 @@ async function streamResponseBody(
         break;
       }
       if (value && value.byteLength > 0) {
-        totalBytes += value.byteLength;
-        await writeWithBackpressure(response, Buffer.from(value));
+        firstChunk = value;
+        break;
       }
     }
+    if (signal.aborted || response.destroyed) {
+      return 0;
+    }
+    applyHeaders();
+    headersApplied = true;
+    if (firstChunk) {
+      totalBytes += firstChunk.byteLength;
+      await writeWithBackpressure(response, Buffer.from(firstChunk));
+    }
+    if (!completed) {
+      for (;;) {
+        if (signal.aborted || response.destroyed) {
+          break;
+        }
+        const { done, value } = await reader.read();
+        if (done) {
+          completed = true;
+          break;
+        }
+        if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          await writeWithBackpressure(response, Buffer.from(value));
+        }
+      }
+    }
+  } catch (error) {
+    if (!headersApplied) {
+      throw new GatewayProtocolError('Provider audio stream failed', {
+        code: 'provider_error',
+        status: 502,
+        cause: error,
+      });
+    }
+    throw error;
   } finally {
     if (!completed) {
       await reader.cancel().catch(() => undefined);
     }
     reader.releaseLock();
-    if (!response.destroyed && !response.writableEnded) {
+    if (completed && headersApplied && !response.destroyed && !response.writableEnded) {
       response.end();
     }
   }

@@ -1282,7 +1282,7 @@ export class ModelRouter {
           }
           seen.add(key);
           const customCapabilities = this.visibleCustomCapabilities(provider.id, id, customModel.capabilities);
-          const audioProtocols = inferAudioProtocols(id, undefined, customModel);
+          const audioProtocols = inferAudioProtocols(provider, id, undefined, customModel);
           models.push({
             id,
             object: 'model',
@@ -1370,7 +1370,7 @@ function modelProjection(
   const id = modelIdentity(modelId);
   const descriptor = resolvePublishedModelDescriptor(provider, modelId);
   const name = displayName ?? customModel?.displayName ?? catalogDisplayName(descriptor);
-  const audioProtocols = inferAudioProtocols(id, descriptor, customModel);
+  const audioProtocols = inferAudioProtocols(provider, id, descriptor, customModel);
   const protocols: GatewayModelProtocol[] | undefined = audioProtocols.length > 0
     ? Array.from(new Set<GatewayModelProtocol>([...(descriptor?.protocols ?? []), ...audioProtocols]))
     : descriptor?.protocols;
@@ -1402,38 +1402,48 @@ const STT_MODEL_ID_PATTERN = /(?:^|[-_/])(?:whisper|transcribe|asr|stt)(?:$|[-_/
 const TTS_MODEL_ID_PATTERN = /(?:^|[-_/])(?:tts|speech)(?:$|[-_/])/iu;
 
 function inferAudioProtocols(
+  provider: ProviderDescriptor,
   modelId: string,
   descriptor?: ProviderModelDescriptor,
   customModel?: CustomProviderModel,
 ): GatewayAudioProtocol[] {
+  const supportsOpenAiProtocol = provider.protocols.includes('chatCompletions')
+    || provider.protocols.includes('responses');
+  if (!supportsOpenAiProtocol) {
+    return [];
+  }
   const protocols = new Set<GatewayAudioProtocol>();
-  if (descriptor?.capabilities?.audioTranscriptions || descriptor?.protocols?.includes('audioTranscriptions')) {
+  const sttDisabled = descriptor?.capabilities?.audioTranscriptions === false;
+  const ttsDisabled = descriptor?.capabilities?.audioSpeech === false;
+  if (!sttDisabled && (descriptor?.capabilities?.audioTranscriptions || descriptor?.protocols?.includes('audioTranscriptions'))) {
     protocols.add('audioTranscriptions');
   }
-  if (descriptor?.capabilities?.audioSpeech || descriptor?.protocols?.includes('audioSpeech')) {
+  if (!ttsDisabled && (descriptor?.capabilities?.audioSpeech || descriptor?.protocols?.includes('audioSpeech'))) {
     protocols.add('audioSpeech');
   }
   for (const rawCapability of customModel?.capabilities ?? []) {
     const token = rawCapability.trim().toLowerCase().replace(/[_-]/gu, '');
-    if (STT_CAPABILITY_TOKENS.has(token)) {
+    if (!sttDisabled && STT_CAPABILITY_TOKENS.has(token)) {
       protocols.add('audioTranscriptions');
     }
-    if (TTS_CAPABILITY_TOKENS.has(token)) {
+    if (!ttsDisabled && TTS_CAPABILITY_TOKENS.has(token)) {
       protocols.add('audioSpeech');
     }
   }
-  const inputModalities = normalizeModalities(customModel?.inputModalities);
+  const inputModalities = normalizeModalities(customModel?.inputModalities ?? descriptor?.inputModalities);
   const outputModalities = normalizeModalities(customModel?.outputModalities);
-  if (inputModalities.has('audio') && !inputModalities.has('text')) {
+  if (!sttDisabled && inputModalities.has('audio') && !inputModalities.has('text')) {
     protocols.add('audioTranscriptions');
   }
-  if (outputModalities.has('audio') && !outputModalities.has('text')) {
+  if (!ttsDisabled && outputModalities.has('audio') && !outputModalities.has('text')) {
     protocols.add('audioSpeech');
   }
-  if (STT_MODEL_ID_PATTERN.test(modelId)) {
+  const textOnlyInput = inputModalities.has('text') && !inputModalities.has('audio');
+  const textOnlyOutput = outputModalities.has('text') && !outputModalities.has('audio');
+  if (!sttDisabled && !textOnlyInput && STT_MODEL_ID_PATTERN.test(modelId)) {
     protocols.add('audioTranscriptions');
   }
-  if (TTS_MODEL_ID_PATTERN.test(modelId)) {
+  if (!ttsDisabled && !textOnlyOutput && TTS_MODEL_ID_PATTERN.test(modelId)) {
     protocols.add('audioSpeech');
   }
   return Array.from(protocols);

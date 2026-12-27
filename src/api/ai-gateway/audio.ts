@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { selectProviderErrorCode } from '../../util/provider-quota-codes';
 import { readProviderRetryAfterHeader } from '../../util/retry-after';
 import { PROVIDER_ERROR_BODY_LIMIT_BYTES } from '../service/provider-http-policy';
@@ -10,6 +11,7 @@ import {
 
 export const DEFAULT_AUDIO_TRANSCRIPTION_LIMIT_BYTES = 25 * 1024 * 1024;
 export const DEFAULT_AUDIO_SPEECH_JSON_LIMIT_BYTES = 64 * 1024;
+export const MAX_TRANSCRIPTION_RESPONSE_BYTES = 10 * 1024 * 1024;
 export const MAX_SPEECH_INPUT_CHARS = 4096;
 
 export const CONCISE_VOICE_HEADER = 'x-xpod-response-style';
@@ -43,6 +45,11 @@ export interface ParsedTranscriptionRequest {
   fields: Array<[string, string]>;
 }
 
+export interface SerializedMultipartBody {
+  body: Uint8Array;
+  contentType: string;
+}
+
 export interface SpeechRequest {
   model: string;
   input: string;
@@ -65,6 +72,67 @@ export function buildAudioEndpointUrl(
 }
 
 /**
+ * Serializes a transcription upload directly into RFC 7578 multipart/form-data
+ * bytes with an explicit boundary header.
+ *
+ * Passing a `FormData` object directly to `ProviderHttpTransport` breaks on Bun
+ * because Bun uses `undici`'s `fetch`, which stringifies native Bun `FormData`
+ * instances as `"[object FormData]"`. Explicit bytes work identically on both
+ * Bun and Node.
+ */
+export async function serializeMultipartFormData(input: {
+  file: File;
+  model: string;
+  fields: Array<[string, string]>;
+}): Promise<SerializedMultipartBody> {
+  const boundary = `----XpodAudio${randomBytes(16).toString('hex')}`;
+  const encoder = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+
+  const pushTextField = (name: string, value: string): void => {
+    const safeName = sanitizeHeaderToken(name);
+    chunks.push(
+      encoder.encode(
+        `--${boundary}\r\n`
+        + `Content-Disposition: form-data; name="${safeName}"\r\n\r\n`
+        + `${value}\r\n`,
+      ),
+    );
+  };
+
+  pushTextField('model', input.model);
+  for (const [name, value] of input.fields) {
+    pushTextField(name, value);
+  }
+
+  const filename = sanitizeHeaderToken(input.file.name.trim() || 'audio');
+  const mimeType = sanitizeMimeType(input.file.type);
+  const fileBytes = new Uint8Array(await input.file.arrayBuffer());
+  chunks.push(
+    encoder.encode(
+      `--${boundary}\r\n`
+      + `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n`
+      + `Content-Type: ${mimeType}\r\n\r\n`,
+    ),
+  );
+  chunks.push(fileBytes);
+  chunks.push(encoder.encode(`\r\n--${boundary}--\r\n`));
+
+  const totalLength = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const body = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return {
+    body,
+    contentType: `multipart/form-data; boundary=${boundary}`,
+  };
+}
+
+/**
  * Parses and validates an incoming `POST /v1/audio/transcriptions` multipart
  * upload while preserving exact binary bytes, filename, and MIME type.
  */
@@ -81,10 +149,12 @@ export async function parseTranscriptionMultipart(
 
   let formData: FormData;
   try {
+    // Pass a zero-copy Uint8Array view backed by `buffer` instead of cloning.
+    const view = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
     const request = new Request('http://localhost/v1/audio/transcriptions', {
       method: 'POST',
       headers: { 'content-type': contentType },
-      body: new Uint8Array(buffer),
+      body: view,
     });
     formData = await request.formData();
   } catch {
@@ -299,7 +369,7 @@ export async function safeAudioUpstreamError(
   const retryAfter = readProviderRetryAfterHeader(response.headers);
   const rawBody = await readBoundedText(response, PROVIDER_ERROR_BODY_LIMIT_BYTES);
   const redactedBody = redactAudioSecret(rawBody, secret);
-  const { message, errorCode } = extractSafeErrorSummary(redactedBody, status);
+  const { message, errorCode } = extractSafeErrorSummary(redactedBody, secret, status);
 
   return new GatewayProtocolError(message, {
     code: 'provider_error',
@@ -313,6 +383,64 @@ export async function safeAudioUpstreamError(
   });
 }
 
+/**
+ * Reads an upstream response body up to `limitBytes`, aborting with a safe
+ * `502 provider_error` if the upstream exceeds the cap.
+ */
+export async function readBoundedResponseBytes(
+  response: Response,
+  limitBytes: number,
+  options: { failOnTruncate?: boolean } = {},
+): Promise<Uint8Array> {
+  if (!response.body) {
+    return new Uint8Array(0);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let completed = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (total + value.byteLength > limitBytes) {
+        if (options.failOnTruncate) {
+          throw new GatewayProtocolError('Provider audio response exceeded maximum allowed size', {
+            code: 'provider_error',
+            status: 502,
+          });
+        }
+        const remaining = limitBytes - total;
+        if (remaining > 0) {
+          chunks.push(value.slice(0, remaining));
+          total += remaining;
+        }
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    try {
+      if (!completed) {
+        await reader.cancel();
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
 function redactAudioSecret(value: string, secret: string): string {
   const stripped = secret ? redactSecret(value, secret) : value;
   return stripped.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/giu, 'Bearer [REDACTED]');
@@ -320,6 +448,7 @@ function redactAudioSecret(value: string, secret: string): string {
 
 function extractSafeErrorSummary(
   redactedBody: string,
+  secret: string,
   status: number,
 ): { message: string; errorCode?: string } {
   const fallback = `Provider audio request failed with status ${status}`;
@@ -340,7 +469,8 @@ function extractSafeErrorSummary(
       : typeof record.message === 'string'
         ? record.message.trim()
         : '';
-    const message = rawMessage ? rawMessage.slice(0, 512) : fallback;
+    // Re-redact after JSON.parse so secrets containing JSON-escaped quotes/backslashes are stripped too.
+    const message = rawMessage ? redactAudioSecret(rawMessage, secret).slice(0, 512) : fallback;
     const errorCode = selectProviderErrorCode(
       typeof errorObj?.code === 'string' ? errorObj.code : undefined,
       typeof errorObj?.type === 'string' ? errorObj.type : undefined,
@@ -352,44 +482,19 @@ function extractSafeErrorSummary(
 }
 
 async function readBoundedText(response: Response, limitBytes: number): Promise<string> {
-  if (!response.body) {
-    return '';
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let completed = false;
-  try {
-    while (total < limitBytes) {
-      const { done, value } = await reader.read();
-      if (done) {
-        completed = true;
-        break;
-      }
-      const remaining = limitBytes - total;
-      const slice = value.byteLength > remaining ? value.slice(0, remaining) : value;
-      chunks.push(slice);
-      total += slice.byteLength;
-      if (value.byteLength > remaining) {
-        break;
-      }
-    }
-  } finally {
-    try {
-      if (!completed) {
-        await reader.cancel();
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(merged);
+  const bytes = await readBoundedResponseBytes(response, limitBytes, { failOnTruncate: false });
+  return new TextDecoder().decode(bytes);
+}
+
+function sanitizeHeaderToken(value: string): string {
+  return value.replace(/[\r\n"\\]/gu, '_');
+}
+
+function sanitizeMimeType(value: string): string {
+  const trimmed = value.trim().replace(/[\r\n]/gu, '');
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:\s*;\s*[^;\r\n]+)*$/iu.test(trimmed)
+    ? trimmed
+    : 'application/octet-stream';
 }
 
 function isPositiveFiniteNumber(value: unknown): value is number {
