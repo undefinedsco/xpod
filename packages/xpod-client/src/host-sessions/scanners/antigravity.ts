@@ -32,19 +32,23 @@ function isUserTranscriptRecord(record: Record<string, unknown>): boolean {
 
 async function isLikelySubagentTranscript(filePath: string, fileSize: number): Promise<boolean> {
   if (fileSize <= 0) return true;
-  const readLen = Math.min(fileSize, HEAD_PRECHECK_BYTES);
+  const maxRead = HEAD_PRECHECK_BYTES + 1;
+  const buf = Buffer.allocUnsafe(maxRead);
   let handle;
   try {
     handle = await open(filePath, 'r');
-    const buf = Buffer.allocUnsafe(readLen);
-    const { bytesRead } = await handle.read(buf, 0, readLen, 0);
-    if (bytesRead <= 0) return true;
-    let text = buf.subarray(0, bytesRead).toString('utf8');
-    if (fileSize > readLen) {
-      const lastNl = text.lastIndexOf('\n');
-      if (lastNl < 0) return false;
-      text = text.slice(0, lastNl);
+    let totalRead = 0;
+    while (totalRead < maxRead) {
+      const { bytesRead } = await handle.read(buf, totalRead, maxRead - totalRead, totalRead);
+      if (bytesRead <= 0) break;
+      totalRead += bytesRead;
     }
+    if (totalRead <= 0) return true;
+    // Fail open if the file extends past the precheck window (including if it grew after stat()).
+    if (totalRead > HEAD_PRECHECK_BYTES) return false;
+    const text = buf.subarray(0, totalRead).toString('utf8');
+    // Fail open if the last line lacks a trailing newline (may be mid-write); parseFile will decide.
+    if (!text.endsWith('\n')) return false;
     const records = parseJsonLines(text);
     if (records.length === 0) return false;
     const first = records[0]!;
@@ -113,7 +117,8 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
     }
 
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    const maxCandidates = Math.max(resolveDiscoveryCap(options) * 10, MAX_CANDIDATES_SAFETY_CAP);
+    const discoveryCap = resolveDiscoveryCap(options);
+    const maxCandidates = Math.max(discoveryCap, Math.min(discoveryCap * 10, MAX_CANDIDATES_SAFETY_CAP));
     const capped = candidates.slice(0, maxCandidates);
     const limit = resolveScanLimit(options);
     const maxBytes = resolveMaxFileBytes(options);

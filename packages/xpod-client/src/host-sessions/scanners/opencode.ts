@@ -70,8 +70,9 @@ export class OpenCodeSessionScanner implements HostHarnessSessionScanner {
     const model = asNonEmptyString(data.model)
       ?? (isRecord(data.model) ? asNonEmptyString(data.model.id) : undefined);
 
-    const messages = await this.loadMessages(storageRoot, nativeSessionId, fallbackIso, resolveMaxMessages(options));
-    if (!messages.some((message) => message.role === 'user')) return null;
+    const { messages, truncated } = await this.loadMessages(storageRoot, nativeSessionId, fallbackIso, resolveMaxMessages(options));
+    if (messages.length === 0 && !truncated) return null;
+    if (!truncated && !messages.some((message) => message.role === 'user')) return null;
 
     return finalizeSession({
       harnessId: this.id,
@@ -94,14 +95,17 @@ export class OpenCodeSessionScanner implements HostHarnessSessionScanner {
     sessionId: string,
     fallbackIso: string,
     maxMessages: number,
-  ): Promise<HostHarnessSessionMessage[]> {
+  ): Promise<{ messages: HostHarnessSessionMessage[]; truncated: boolean }> {
     const messageDir = path.join(storageRoot, 'message', sessionId);
-    const files = await listFilesByMtime(
+    const messageCap = Math.max(maxMessages, 40);
+    const discovered = await listFilesByMtime(
       messageDir,
       (_filePath, fileName) => fileName.endsWith('.json'),
-      { maxDepth: 1, maxResults: Math.max(maxMessages, 40) },
+      { maxDepth: 1, maxResults: messageCap + 1 },
     );
-    if (files.length === 0) return [];
+    if (discovered.length === 0) return { messages: [], truncated: false };
+    const truncated = discovered.length > messageCap;
+    const files = truncated ? discovered.slice(0, messageCap) : discovered;
 
     // listFilesByMtime returns newest first; sort ascending for chronological order.
     const ordered = [...files].reverse();
@@ -131,6 +135,6 @@ export class OpenCodeSessionScanner implements HostHarnessSessionScanner {
       });
     }
 
-    return messages;
+    return { messages, truncated };
   }
 }

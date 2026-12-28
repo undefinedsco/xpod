@@ -489,6 +489,94 @@ describe('default host harness scanner registry', () => {
     expect(sessions[0]?.messages?.[0]?.content).toBe('Help me ship this fix');
   });
 
+  it('preserves Antigravity sessions with SYSTEM_MESSAGE at step 0 followed by USER_INPUT across >64KB boundary', async () => {
+    const appRoot = path.join(tempHome, '.gemini', 'antigravity', 'brain');
+    const baseMs = Date.parse('2026-12-28T07:00:00Z');
+
+    // Case (a): small file starting with SYSTEM_MESSAGE followed by USER_INPUT.
+    await writeJsonl(
+      path.join(appRoot, 'sys-then-user-small', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: '2026-12-28T07:00:00Z', content: 'System notice' },
+        { step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-28T07:00:01Z', content: '<USER_REQUEST>\nSmall prompt\n</USER_REQUEST>' },
+        { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-28T07:00:02Z', content: 'Reply' },
+      ],
+      baseMs + 3_000,
+    );
+
+    // Case (b1): USER_INPUT starts strictly after byte 65,536.
+    await writeJsonl(
+      path.join(appRoot, 'sys-then-user-after-64k', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: '2026-12-28T07:00:00Z', content: 'System notice' },
+        { step_index: 1, source: 'MODEL', type: 'GENERIC', created_at: '2026-12-28T07:00:01Z', content: 'x'.repeat(66_000) },
+        { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-28T07:00:02Z', content: '<USER_REQUEST>\nPrompt after 64KB\n</USER_REQUEST>' },
+      ],
+      baseMs + 2_000,
+    );
+
+    // Case (b2): USER_INPUT line straddles byte 65,536.
+    const prefixLines = [
+      JSON.stringify({ step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: '2026-12-28T07:00:00Z', content: 'System notice' }),
+    ];
+    const paddingNeeded = 65_480 - Buffer.byteLength(`${prefixLines[0]}\n`, 'utf8');
+    prefixLines.push(JSON.stringify({ step_index: 1, source: 'MODEL', type: 'GENERIC', created_at: '2026-12-28T07:00:01Z', content: 'p'.repeat(Math.max(0, paddingNeeded - 100)) }));
+    const userLine = JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-28T07:00:02Z', content: `<USER_REQUEST>\n${'s'.repeat(120)} straddle prompt\n</USER_REQUEST>` });
+    const prefixBytes = Buffer.byteLength(`${prefixLines.join('\n')}\n`, 'utf8');
+    const userLineEnd = prefixBytes + Buffer.byteLength(`${userLine}\n`, 'utf8');
+    expect(prefixBytes).toBeLessThan(65_536);
+    expect(userLineEnd).toBeGreaterThan(65_536);
+    await writeJsonl(
+      path.join(appRoot, 'sys-then-user-straddle-64k', '.system_generated', 'logs', 'transcript.jsonl'),
+      [...prefixLines, userLine],
+      baseMs + 1_000,
+    );
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['antigravity'],
+      withMessages: true,
+    });
+    expect(sessions.map((s) => s.nativeSessionId)).toEqual([
+      'sys-then-user-small',
+      'sys-then-user-after-64k',
+      'sys-then-user-straddle-64k',
+    ]);
+    expect(sessions[0]?.messages?.[0]?.content).toBe('Small prompt');
+    expect(sessions[1]?.messages?.[0]?.content).toBe('Prompt after 64KB');
+    expect(sessions[2]?.messages?.[0]?.content).toContain('straddle prompt');
+  });
+
+  it('preserves long OpenCode sessions when the newest-40 window is all assistant messages', async () => {
+    const ocRoot = path.join(tempHome, '.local', 'share', 'opencode', 'storage');
+    const baseMs = Date.parse('2026-12-28T05:00:00Z');
+    await writeJson(
+      path.join(ocRoot, 'session', 'proj-1', 'oc-long.json'),
+      { id: 'oc-long', title: 'Long agentic run', time: { created: baseMs, updated: baseMs + 41_000 } },
+      baseMs + 41_000,
+    );
+    // Oldest message is the user prompt; 40 newer messages are assistant replies.
+    await writeJson(
+      path.join(ocRoot, 'message', 'oc-long', 'm-00.json'),
+      { id: 'm-00', role: 'user', content: 'Run full migration', time: { created: baseMs } },
+      baseMs,
+    );
+    for (let i = 1; i <= 40; i += 1) {
+      await writeJson(
+        path.join(ocRoot, 'message', 'oc-long', `m-${String(i).padStart(2, '0')}.json`),
+        { id: `m-${i}`, role: 'assistant', content: `Step ${i} complete`, time: { created: baseMs + i * 1_000 } },
+        baseMs + i * 1_000,
+      );
+    }
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['opencode'],
+      withMessages: true,
+    });
+    expect(sessions.map((s) => s.nativeSessionId)).toEqual(['oc-long']);
+  });
+
   it('skips Claude Code agent-* files, sidechain-only files, and assistant-only logs across sibling scanners', async () => {
     const baseMs = Date.parse('2026-12-28T06:00:00Z');
 
