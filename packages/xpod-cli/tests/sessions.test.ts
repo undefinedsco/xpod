@@ -254,6 +254,149 @@ describe('default host harness scanner registry', () => {
     expect(sessions[0]?.messages?.[0]?.content).toBe('Refactor CLI');
   });
 
+  it('loads Codex native titles from session_index.jsonl (latest non-empty wins) and falls back when missing', async () => {
+    await writeJsonl(
+      path.join(tempHome, '.codex', 'session_index.jsonl'),
+      [
+        '{corrupt-json',
+        { id: 'codex-titled', thread_name: 'Old Codex Title', updated_at: '2026-12-26T02:00:00Z' },
+        { id: 'codex-titled', thread_name: '  Latest Codex Title  ', updated_at: '2026-12-26T02:05:00Z' },
+        { id: 'codex-titled', thread_name: '   ', updated_at: '2026-12-26T02:06:00Z' },
+      ],
+    );
+    await writeJsonl(
+      path.join(tempHome, '.codex', 'sessions', '2026', '12', '26', 'rollout-titled.jsonl'),
+      [
+        { type: 'session_meta', timestamp: '2026-12-26T02:00:00Z', payload: { id: 'codex-titled', cwd: '/work/repo' } },
+        { type: 'response_item', timestamp: '2026-12-26T02:00:01Z', payload: { type: 'message', id: 'm1', role: 'user', content: [{ type: 'input_text', text: 'raw user prompt' }] } },
+      ],
+      Date.parse('2026-12-26T02:05:00Z'),
+    );
+    await writeJsonl(
+      path.join(tempHome, '.codex', 'sessions', '2026', '12', '26', 'rollout-untitled.jsonl'),
+      [
+        { type: 'session_meta', timestamp: '2026-12-26T02:00:00Z', payload: { id: 'codex-untitled', cwd: '/work/repo' } },
+        { type: 'response_item', timestamp: '2026-12-26T02:00:01Z', payload: { type: 'message', id: 'm2', role: 'user', content: [{ type: 'input_text', text: 'fallback user prompt' }] } },
+      ],
+      Date.parse('2026-12-26T02:04:00Z'),
+    );
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['codex'],
+    });
+    expect(sessions.map((s) => ({ id: s.nativeSessionId, title: s.title }))).toEqual([
+      { id: 'codex-titled', title: 'Latest Codex Title' },
+      { id: 'codex-untitled', title: 'fallback user prompt' },
+    ]);
+  });
+
+  it('captures Claude Code custom-title (preferred) and summary (fallback) without adding them to messages', async () => {
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'proj-titles', 'custom.jsonl'),
+      [
+        { type: 'summary', summary: 'Summary Title', sessionId: 'cc-custom' },
+        { type: 'user', uuid: 'u1', timestamp: '2026-12-26T01:00:00Z', sessionId: 'cc-custom', message: { role: 'user', content: 'raw prompt custom' } },
+        { type: 'custom-title', customTitle: 'First Custom', sessionId: 'cc-custom' },
+        { type: 'custom-title', customTitle: '  Winning Custom Title  ', sessionId: 'cc-custom' },
+        { type: 'custom-title', customTitle: '   ', sessionId: 'cc-custom' },
+        { type: 'assistant', uuid: 'a1', timestamp: '2026-12-26T01:00:05Z', sessionId: 'cc-custom', message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] } },
+      ],
+      Date.parse('2026-12-26T01:00:05Z'),
+    );
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'proj-titles', 'summary.jsonl'),
+      [
+        { type: 'summary', summary: 'First Summary', sessionId: 'cc-summary' },
+        { type: 'summary', summary: '  Latest Summary Title  ', sessionId: 'cc-summary' },
+        { type: 'user', uuid: 'u2', timestamp: '2026-12-26T01:00:00Z', sessionId: 'cc-summary', message: { role: 'user', content: 'raw prompt summary' } },
+      ],
+      Date.parse('2026-12-26T01:00:04Z'),
+    );
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['claude-code'],
+      withMessages: true,
+    });
+    expect(sessions.map((s) => ({ id: s.nativeSessionId, title: s.title, count: s.messageCount }))).toEqual([
+      { id: 'cc-custom', title: 'Winning Custom Title', count: 2 },
+      { id: 'cc-summary', title: 'Latest Summary Title', count: 1 },
+    ]);
+  });
+
+  it('loads Antigravity native titles from conversation_summaries.db and fails open when DB is missing or corrupt', async () => {
+    const appDir = path.join(tempHome, '.gemini', 'antigravity');
+    const cliDir = path.join(tempHome, '.gemini', 'antigravity-cli');
+    await mkdir(appDir, { recursive: true });
+    await mkdir(cliDir, { recursive: true });
+
+    await writeJsonl(
+      path.join(appDir, 'brain', 'agy-db-app', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-26T03:00:00Z', content: '<USER_REQUEST>\nraw app prompt\n</USER_REQUEST>' },
+      ],
+      Date.parse('2026-12-26T03:00:03Z'),
+    );
+    await writeJsonl(
+      path.join(cliDir, 'brain', 'agy-db-cli', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-26T03:00:00Z', content: '<USER_REQUEST>\nraw cli prompt\n</USER_REQUEST>' },
+      ],
+      Date.parse('2026-12-26T03:00:02Z'),
+    );
+    await writeJsonl(
+      path.join(appDir, 'brain', 'agy-db-blank', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-26T03:00:00Z', content: '<USER_REQUEST>\nfallback blank title\n</USER_REQUEST>' },
+      ],
+      Date.parse('2026-12-26T03:00:01Z'),
+    );
+
+    const { DatabaseSync } = await import('node:sqlite');
+    const appDb = new DatabaseSync(path.join(appDir, 'conversation_summaries.db'));
+    try {
+      appDb.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)');
+      const insert = appDb.prepare('INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)');
+      insert.run('agy-db-app', '  App DB Title  ');
+      insert.run('agy-db-blank', '   ');
+      insert.run('agy-db-cli', 'App Shadow Title');
+    } finally {
+      appDb.close();
+    }
+
+    const cliDb = new DatabaseSync(path.join(cliDir, 'conversation_summaries.db'));
+    try {
+      cliDb.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)');
+      cliDb.prepare('INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)').run('agy-db-cli', 'CLI DB Title');
+    } finally {
+      cliDb.close();
+    }
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['antigravity'],
+    });
+    expect(sessions.map((s) => ({ id: s.nativeSessionId, title: s.title }))).toEqual([
+      { id: 'agy-db-app', title: 'App DB Title' },
+      { id: 'agy-db-cli', title: 'CLI DB Title' },
+      { id: 'agy-db-blank', title: 'fallback blank title' },
+    ]);
+
+    // Corrupt DB must fail open to derived transcript titles.
+    await writeFile(path.join(appDir, 'conversation_summaries.db'), 'not-a-sqlite-db', 'utf8');
+    await rm(path.join(cliDir, 'conversation_summaries.db'), { force: true });
+    const fallbackSessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['antigravity'],
+    });
+    expect(fallbackSessions.map((s) => ({ id: s.nativeSessionId, title: s.title }))).toEqual([
+      { id: 'agy-db-app', title: 'raw app prompt' },
+      { id: 'agy-db-cli', title: 'raw cli prompt' },
+      { id: 'agy-db-blank', title: 'fallback blank title' },
+    ]);
+  });
+
   it('scans Antigravity transcripts, derives id from brain dir, and skips SYSTEM_MESSAGE', async () => {
     await writeJsonl(
       path.join(tempHome, '.gemini', 'antigravity', 'brain', 'brain-abc-123', '.system_generated', 'logs', 'transcript.jsonl'),
@@ -715,10 +858,12 @@ describe('sessions sync & list CLI contracts', () => {
     expect(cycles[1]?.uploaded).toBe(0);
     expect(cycles[1]?.skippedUnchanged).toBe(1);
 
-    // Fingerprint changes when messageCount or updatedAt changes
-    const fp1 = sessionFingerprint({ nativeSessionId: 's1', updatedAt: '2026-12-26T01:00:00Z', messageCount: 1 });
-    const fp2 = sessionFingerprint({ nativeSessionId: 's1', updatedAt: '2026-12-26T01:00:05Z', messageCount: 2 });
+    // Fingerprint changes when messageCount, updatedAt, or title changes
+    const fp1 = sessionFingerprint({ nativeSessionId: 's1', updatedAt: '2026-12-26T01:00:00Z', messageCount: 1, title: 'Old' });
+    const fp2 = sessionFingerprint({ nativeSessionId: 's1', updatedAt: '2026-12-26T01:00:05Z', messageCount: 2, title: 'Old' });
+    const fp3 = sessionFingerprint({ nativeSessionId: 's1', updatedAt: '2026-12-26T01:00:00Z', messageCount: 1, title: 'New' });
     expect(fp1).not.toBe(fp2);
+    expect(fp1).not.toBe(fp3);
   });
 
   it('queries GET /api/host-sessions with filter params', async () => {

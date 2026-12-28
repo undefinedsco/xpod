@@ -1,5 +1,6 @@
 import { open, readdir, stat } from 'node:fs/promises';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { defaultAntigravityAppBrainRoots, defaultAntigravityCliBrainRoots } from '../continue.js';
 import {
   asNonEmptyString,
@@ -25,6 +26,119 @@ const USER_REQUEST_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/u;
 const SKIPPED_TYPES = new Set(['SYSTEM_MESSAGE', 'CHECKPOINT', 'ERROR_MESSAGE', 'GENERIC']);
 const HEAD_PRECHECK_BYTES = 64 * 1024;
 const MAX_CANDIDATES_SAFETY_CAP = 1_000;
+const ANTIGRAVITY_SUMMARIES_QUERY = "SELECT conversation_id, title FROM conversation_summaries WHERE title IS NOT NULL AND trim(title) != ''";
+const BUN_SQLITE_SPECIFIER = 'bun:sqlite';
+const NODE_SQLITE_SPECIFIER = 'node:sqlite';
+
+interface SqliteLikeStatement {
+  all(): unknown[];
+}
+
+interface SqliteLikeDatabase {
+  prepare?(sql: string): SqliteLikeStatement;
+  query?(sql: string): SqliteLikeStatement;
+  close(): void;
+}
+
+type SqliteDatabaseCtor = new (
+  filename: string,
+  options?: Record<string, unknown>,
+) => SqliteLikeDatabase;
+
+function isBunRuntime(): boolean {
+  return typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
+}
+
+async function hasNonEmptyWal(dbPath: string): Promise<boolean> {
+  try {
+    const info = await stat(`${dbPath}-wal`);
+    return info.isFile() && info.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function openReadOnlySqlite(dbPath: string): Promise<SqliteLikeDatabase | null> {
+  if (isBunRuntime()) {
+    try {
+      const mod = await import(/* @vite-ignore */ BUN_SQLITE_SPECIFIER) as { Database?: SqliteDatabaseCtor };
+      if (typeof mod.Database === 'function') {
+        try {
+          return new mod.Database(dbPath, { readonly: true });
+        } catch {
+          // WAL-mode DBs without an existing -shm sidecar can fail with SQLITE_CANTOPEN in read-only mode.
+          if (await hasNonEmptyWal(dbPath)) {
+            return null;
+          }
+          const immutableUrl = pathToFileURL(dbPath);
+          immutableUrl.searchParams.set('immutable', '1');
+          return new mod.Database(immutableUrl.toString(), { readonly: true });
+        }
+      }
+    } catch {
+      // Fall through to node:sqlite when bun:sqlite is unavailable or open fails.
+    }
+  }
+
+  try {
+    const mod = await import(/* @vite-ignore */ NODE_SQLITE_SPECIFIER) as { DatabaseSync?: SqliteDatabaseCtor };
+    if (typeof mod.DatabaseSync === 'function') {
+      return new mod.DatabaseSync(dbPath, { readOnly: true });
+    }
+  } catch {
+    // Fail open when node:sqlite is unavailable or the DB cannot be opened.
+  }
+  return null;
+}
+
+async function loadAntigravityTitlesFromDb(dbPath: string, titleById: Map<string, string>): Promise<void> {
+  try {
+    const info = await stat(dbPath);
+    if (!info.isFile() || info.size <= 0) return;
+  } catch {
+    return;
+  }
+
+  const db = await openReadOnlySqlite(dbPath);
+  if (!db) return;
+  try {
+    const stmt = typeof db.prepare === 'function'
+      ? db.prepare(ANTIGRAVITY_SUMMARIES_QUERY)
+      : db.query?.(ANTIGRAVITY_SUMMARIES_QUERY);
+    if (!stmt) return;
+    const rows = stmt.all();
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      const typed = row as { conversation_id?: unknown; title?: unknown };
+      const id = asNonEmptyString(typed.conversation_id);
+      const title = asNonEmptyString(typed.title);
+      if (id && title) {
+        titleById.set(id, title);
+      }
+    }
+  } catch {
+    // Fail open on missing table, locked, or corrupt SQLite databases.
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // Ignore close errors on fail-open read-only handles.
+    }
+  }
+}
+
+async function loadAntigravityTitleIndex(homeDir: string): Promise<Map<string, string>> {
+  const titleById = new Map<string, string>();
+  // Load app DB first, then CLI DB so CLI wins on shared IDs (matching brain-dir precedence).
+  const dbPaths = [
+    path.join(homeDir, '.gemini', 'antigravity', 'conversation_summaries.db'),
+    path.join(homeDir, '.gemini', 'antigravity-cli', 'conversation_summaries.db'),
+  ];
+  for (const dbPath of dbPaths) {
+    await loadAntigravityTitlesFromDb(dbPath, titleById);
+  }
+  return titleById;
+}
 
 function isUserTranscriptRecord(record: Record<string, unknown>): boolean {
   return record.type === 'USER_INPUT' || record.source === 'USER_EXPLICIT';
@@ -84,6 +198,7 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
       ...defaultAntigravityCliBrainRoots(homeDir),
       ...defaultAntigravityAppBrainRoots(homeDir),
     ];
+    const titleById = await loadAntigravityTitleIndex(homeDir);
 
     const candidates: Array<DiscoveredFile & { sessionId: string }> = [];
     const seenSessionIds = new Set<string>();
@@ -127,7 +242,7 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
     for (const candidate of capped) {
       if (results.length >= limit) break;
       if (await isLikelySubagentTranscript(candidate.path, candidate.size)) continue;
-      const summary = await this.parseFile(candidate.sessionId, candidate.path, candidate.mtimeMs, maxBytes, options);
+      const summary = await this.parseFile(candidate.sessionId, candidate.path, candidate.mtimeMs, maxBytes, options, titleById);
       if (!summary) continue;
       if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
       results.push(summary);
@@ -142,6 +257,7 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
     fileMtimeMs: number,
     maxBytes: number,
     options: HostHarnessScanOptions,
+    titleById: ReadonlyMap<string, string>,
   ): Promise<HostHarnessSessionSummary | null> {
     const { headText, tailText } = await readBoundedJsonl(filePath, maxBytes);
     const records = [...parseJsonLines(headText), ...parseJsonLines(tailText)];
@@ -209,6 +325,7 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
       harnessId: this.id,
       harnessName: this.displayName,
       nativeSessionId: sessionId,
+      title: titleById.get(sessionId),
       model,
       sourcePath: filePath,
       resumable: this.resumable,

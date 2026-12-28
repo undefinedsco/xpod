@@ -90,9 +90,9 @@ function deriveHostIdForSync(hostname: string): string {
 }
 
 export function sessionSyncFingerprint(
-  session: Pick<HostHarnessSessionSummary, 'nativeSessionId' | 'updatedAt' | 'messageCount'>,
+  session: Pick<HostHarnessSessionSummary, 'nativeSessionId' | 'updatedAt' | 'messageCount'> & { title?: string },
 ): string {
-  return `${session.nativeSessionId}\0${session.updatedAt}\0${session.messageCount}`;
+  return `${session.nativeSessionId}\0${session.updatedAt}\0${session.messageCount}\0${session.title ?? ''}`;
 }
 
 export function sessionSyncFingerprintKey(
@@ -156,7 +156,7 @@ function combineSignals(parent: AbortSignal | undefined, timeoutMs: number): Abo
 
 /**
  * Periodic background loop that scans local host-harness sessions and syncs
- * only changed sessions (by `(nativeSessionId, updatedAt, messageCount)`
+ * only changed sessions (by `(nativeSessionId, updatedAt, messageCount, title)`
  * fingerprint) to `POST /api/host-sessions/sync`.
  *
  * When no sessions changed since the last successful upload, sends zero HTTP
