@@ -31,6 +31,8 @@ import {
   executeContinuation,
   redactSecrets,
   runHostSessionContinueWorkerLoop,
+  sessionSyncFingerprint,
+  sessionSyncFingerprintKey,
   type ContinueCommandRunner,
   type ContinueExecutionResult,
   type ContinueMode,
@@ -224,12 +226,14 @@ function safeUsername(): string {
   }
 }
 
-export function sessionFingerprint(session: Pick<HostHarnessSessionSummary, 'nativeSessionId' | 'updatedAt' | 'messageCount'>): string {
-  return `${session.nativeSessionId}\0${session.updatedAt}\0${session.messageCount}`;
+export function sessionFingerprint(
+  session: Pick<HostHarnessSessionSummary, 'nativeSessionId' | 'updatedAt' | 'messageCount'> & { title?: string },
+): string {
+  return sessionSyncFingerprint(session);
 }
 
 export function sessionFingerprintKey(session: Pick<HostHarnessSessionSummary, 'harnessId' | 'nativeSessionId'>): string {
-  return `${session.harnessId}:${session.nativeSessionId}`;
+  return sessionSyncFingerprintKey(session);
 }
 
 export function parseHarnessIds(raw?: string): string[] | undefined {
