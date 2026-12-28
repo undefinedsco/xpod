@@ -229,7 +229,7 @@ describe('grantMatrixRoomContainerAccess', () => {
         putCount += 1;
         putHeaders.push(new Headers(init?.headers).get('If-Match'));
         storedAcr = typeof init?.body === 'string' ? init.body : storedAcr;
-        return new Response('', { status: 205 });
+        return new Response(null, { status: 205 });
       }
       return new Response('', { status: 500 });
     });

@@ -292,7 +292,8 @@ async function grantAcp(input: {
     let turtle: string;
     try {
       turtle = await solidDatasetAsTurtle(next);
-    } catch {
+    } catch (error) {
+      logger.warn(`ACP serialization failed for ${input.controlUri}: ${error instanceof Error ? error.name : typeof error}`);
       return { granted: false, reason: 'grant-failed' };
     }
     try {
@@ -306,7 +307,8 @@ async function grantAcp(input: {
         return { granted: true, mechanism: 'acp', controlUri: input.controlUri };
       }
       return { granted: false, reason: put.status === 412 ? 'control-concurrent-modification' : 'grant-failed' };
-    } catch {
+    } catch (error) {
+      logger.warn(`ACP conditional PUT failed for ${input.controlUri}: ${error instanceof Error ? error.name : typeof error}`);
       return { granted: false, reason: 'grant-failed' };
     }
   }
@@ -316,7 +318,8 @@ async function grantAcp(input: {
       fetch: boundedFetch(input.authFetch, input.timeoutMs) as never,
     });
     return { granted: true, mechanism: 'acp', controlUri: input.controlUri };
-  } catch {
+  } catch (error) {
+    logger.warn(`ACP saveSolidDatasetAt failed for ${input.controlUri}: ${error instanceof Error ? error.name : typeof error}`);
     return { granted: false, reason: 'grant-failed' };
   }
 }
@@ -354,7 +357,8 @@ async function grantWac(input: {
       fetch: fetching as never,
     });
     return { granted: true, mechanism: 'wac', controlUri: input.controlUri };
-  } catch {
+  } catch (error) {
+    logger.warn(`WAC saveAclFor failed for ${input.controlUri}: ${error instanceof Error ? error.name : typeof error}`);
     return { granted: false, reason: 'grant-failed' };
   }
 }
