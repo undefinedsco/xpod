@@ -134,7 +134,7 @@ export class PiSessionScanner implements HostHarnessSessionScanner {
       });
     }
 
-    if (messages.length === 0) return null;
+    if (!messages.some((message) => message.role === 'user')) return null;
 
     return finalizeSession({
       harnessId: this.id,
