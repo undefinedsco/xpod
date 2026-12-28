@@ -128,7 +128,7 @@
     },
     "packages/ai-connections": {
       "name": "@undefineds.co/ai-connections",
-      "version": "0.1.12",
+      "version": "0.1.13",
       "dependencies": {
         "@undefineds.co/ai-connections-runtime": "workspace:*",
         "@undefineds.co/extension-sdk": "workspace:*",
@@ -174,7 +174,7 @@
     },
     "packages/extension-sdk": {
       "name": "@undefineds.co/extension-sdk",
-      "version": "0.1.8",
+      "version": "0.1.9",
       "dependencies": {
         "@inrupt/solid-client": "^3.0.0",
         "@undefineds.co/extension-host-contracts": "workspace:*",
@@ -197,7 +197,7 @@
     },
     "packages/pod-collections": {
       "name": "@undefineds.co/pod-collections",
-      "version": "0.1.7",
+      "version": "0.1.8",
       "dependencies": {
         "@tanstack/db": "0.9.0",
         "@tanstack/react-db": "0.3.8",
@@ -272,7 +272,7 @@
     },
     "packages/tasks": {
       "name": "@undefineds.co/tasks",
-      "version": "0.1.8",
+      "version": "0.1.9",
       "dependencies": {
         "@undefineds.co/extension-sdk": "workspace:*",
         "@undefineds.co/shared-ui": "workspace:*",
