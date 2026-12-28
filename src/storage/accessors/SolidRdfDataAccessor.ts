@@ -274,8 +274,10 @@ export class SolidRdfDataAccessor implements DataAccessor {
     const name = namedNode(identifier.path);
     const graph = this.getMetadataNode(name);
     // Only the server's operational revision changes; preserve business data and modification time.
-    await this.rdfEngine.delete({ graph, subject: name, predicate: HH.terms.etag });
-    await this.rdfEngine.put([quad(name, HH.terms.etag, DataFactory.literal(metadata.get(HH.terms.etag)!.value), graph) as Quad]);
+    await this.rdfEngine.applyDelta(
+      [{ graph, subject: name, predicate: HH.terms.etag }],
+      [quad(name, HH.terms.etag, DataFactory.literal(metadata.get(HH.terms.etag)!.value), graph) as Quad],
+    );
     captureStorageVersion(metadata);
   }
 
@@ -579,12 +581,11 @@ export class SolidRdfDataAccessor implements DataAccessor {
   private async replaceMetadata(name: NamedNode, metadata: RepresentationMetadata, parent?: NamedNode): Promise<void> {
     stampStorageVersion(metadata);
     const metaName = this.getMetadataNode(name);
-    await this.rdfEngine.delete({ graph: metaName });
     const inserts = this.toGraphQuads(metaName, metadata.quads());
     if (parent) {
       inserts.push(quad(parent, LDP.terms.contains, name, parent) as Quad);
     }
-    await this.rdfEngine.put(inserts);
+    await this.rdfEngine.applyDelta([{ graph: metaName }], inserts);
     captureStorageVersion(metadata);
   }
 

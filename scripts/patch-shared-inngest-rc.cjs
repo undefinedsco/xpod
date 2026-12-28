@@ -6,15 +6,28 @@ const RC_EVENT_KEY_ARG = `\$(${RC_EVENT_KEY_ENV})`;
 const RC_SDK_URL = 'http://xpod-rc/api/inngest';
 
 function readArgs(argv) {
-  const result = {};
-  for (let index = 0; index < argv.length; index += 2) {
+  const result = { remove: false };
+  for (let index = 0; index < argv.length; index += 1) {
     const name = argv[index];
+    if (name === '--remove') {
+      result.remove = true;
+      continue;
+    }
     const value = argv[index + 1];
-    if (!name?.startsWith('--') || !value) throw new Error(`invalid argument near ${name ?? '<end>'}`);
+    if (!name?.startsWith('--') || !value || value.startsWith('--')) {
+      throw new Error(`invalid argument near ${name ?? '<end>'}`);
+    }
     result[name.slice(2)] = value;
+    index += 1;
   }
-  for (const name of [ 'input', 'output', 'secret-name' ]) {
+  for (const name of [ 'input', 'output' ]) {
     if (!result[name]) throw new Error(`--${name} is required`);
+  }
+  if (result.remove && result['secret-name']) {
+    throw new Error('--secret-name cannot be used with --remove');
+  }
+  if (!result.remove && !result['secret-name']) {
+    throw new Error('--secret-name is required');
   }
   return result;
 }
@@ -31,13 +44,26 @@ function removeFlagValue(args, flag, value) {
   return next;
 }
 
-function patchDeployment(input, secretName) {
+function sanitizeDeploymentOutput(input) {
   if (input?.kind !== 'Deployment' || input?.metadata?.name !== 'xpod-inngest') {
     throw new Error('input must be Deployment/xpod-inngest');
   }
   const output = structuredClone(input);
   const container = output.spec?.template?.spec?.containers?.find((entry) => entry.name === 'inngest');
   if (!container) throw new Error('Deployment/xpod-inngest must contain container/inngest');
+
+  output.metadata = {
+    name: output.metadata.name,
+    namespace: output.metadata.namespace,
+    ...(output.metadata.labels ? { labels: output.metadata.labels } : {}),
+    ...(output.metadata.annotations ? { annotations: output.metadata.annotations } : {}),
+  };
+  delete output.status;
+  return { output, container };
+}
+
+function patchDeployment(input, secretName) {
+  const { output, container } = sanitizeDeploymentOutput(input);
 
   container.env = (container.env ?? []).filter((entry) => entry.name !== RC_EVENT_KEY_ENV);
   container.env.push({
@@ -50,20 +76,36 @@ function patchDeployment(input, secretName) {
   args.push('--event-key', RC_EVENT_KEY_ARG, '--sdk-url', RC_SDK_URL);
   container.args = args;
 
-  output.metadata = {
-    name: output.metadata.name,
-    namespace: output.metadata.namespace,
-    ...(output.metadata.labels ? { labels: output.metadata.labels } : {}),
-    ...(output.metadata.annotations ? { annotations: output.metadata.annotations } : {}),
-  };
-  delete output.status;
+  return output;
+}
+
+function removeRcPatch(input) {
+  const { output, container } = sanitizeDeploymentOutput(input);
+
+  if (Array.isArray(container.env)) {
+    const nextEnv = container.env.filter((entry) => entry.name !== RC_EVENT_KEY_ENV);
+    if (nextEnv.length > 0) {
+      container.env = nextEnv;
+    } else {
+      delete container.env;
+    }
+  }
+
+  if (Array.isArray(container.args)) {
+    let args = removeFlagValue(container.args, '--event-key', RC_EVENT_KEY_ARG);
+    args = removeFlagValue(args, '--sdk-url', RC_SDK_URL);
+    container.args = args;
+  }
+
   return output;
 }
 
 function main(argv = process.argv.slice(2)) {
   const args = readArgs(argv);
   const input = JSON.parse(fs.readFileSync(args.input, 'utf8'));
-  const output = patchDeployment(input, args['secret-name']);
+  const output = args.remove
+    ? removeRcPatch(input)
+    : patchDeployment(input, args['secret-name']);
   fs.writeFileSync(args.output, `${JSON.stringify(output, null, 2)}\n`);
 }
 
@@ -76,4 +118,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { patchDeployment };
+module.exports = { patchDeployment, removeRcPatch };

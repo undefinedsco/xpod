@@ -1,4 +1,4 @@
-import type { GatewayInvocationMetadata } from './InvocationMetadata';
+import { gatewayInvocationHeaders, type GatewayInvocationMetadata } from './InvocationMetadata';
 import { createHash } from 'node:crypto';
 import { getLoggerFor } from 'global-logger-factory';
 import { retryAfterDelayMs } from '../../util/retry-after';
@@ -20,7 +20,17 @@ import { decodePlaintextCredential } from './credentials/PlaintextCredentialPayl
 import { gatewayModelIdentity } from './models/GatewayModelProjection';
 import { ChatCompletionsFrontend, MessagesFrontend, ResponsesFrontend } from './protocol';
 import { mapGatewayFinishReasonToChat, mapGatewayTerminalToResponses } from './types';
-import { classifyProviderStatus, type ProviderRuntimeCredential } from './providers/ProviderRuntimeAdapter';
+import { classifyProviderStatus, normalizeRuntimeBaseUrl, type ProviderRuntimeCredential } from './providers/ProviderRuntimeAdapter';
+import { ProviderHttpTransport } from '../service/provider-http-transport';
+import {
+  buildAudioEndpointUrl,
+  MAX_TRANSCRIPTION_RESPONSE_BYTES,
+  readBoundedResponseBytes,
+  resolveSpeechContentType,
+  safeAudioUpstreamError,
+  serializeMultipartFormData,
+  type SpeechRequest,
+} from './audio';
 import type { ProviderDescriptor, ProviderRegistry } from './providers/ProviderRegistry';
 import { normalizeProviderId } from './providers/ProviderRegistry';
 import {
@@ -139,6 +149,7 @@ export interface AiGatewayServiceOptions {
   credentials: GatewayCredentialStore;
   vault: CredentialVault;
   runtimes: ProviderRuntimeRegistry;
+  transport?: ProviderHttpTransport;
   workloadAdmission?: WorkloadAdmission;
   frontends?: GatewayProtocolFrontend[];
   now?: () => Date;
@@ -231,6 +242,7 @@ export class AiGatewayService {
   private readonly credentials: GatewayCredentialStore;
   private readonly vault: CredentialVault;
   private readonly runtimes: ProviderRuntimeRegistry;
+  private readonly transport: ProviderHttpTransport;
   private readonly frontends = new Map<GatewayProtocol, GatewayProtocolFrontend>();
   private readonly now: () => Date;
   private readonly usageRecorder?: (input: GatewayUsageRecord) => Promise<void>;
@@ -247,6 +259,7 @@ export class AiGatewayService {
     this.credentials = options.credentials;
     this.vault = options.vault;
     this.runtimes = options.runtimes;
+    this.transport = options.transport ?? new ProviderHttpTransport();
     this.now = options.now ?? (() => new Date());
     this.usageRecorder = options.usageRecorder;
     this.cloudModels = options.cloudModels;
@@ -498,6 +511,258 @@ export class AiGatewayService {
       events.push(event);
     }
     return aggregateEvents(input.protocol, request.model, events, this.now());
+  }
+
+  public async transcribeAudio(input: {
+    auth: AuthContext;
+    model: string;
+    file: File;
+    fields: Array<[string, string]>;
+    signal?: AbortSignal;
+    invocationMetadata?: GatewayInvocationMetadata;
+  }): Promise<{ status: number; contentType: string; body: Uint8Array; model: string }> {
+    const target = await this.resolveAudioTarget({
+      auth: input.auth,
+      model: input.model,
+      signal: input.signal,
+      invocationMetadata: input.invocationMetadata,
+    });
+    const multipart = await serializeMultipartFormData({
+      file: input.file,
+      model: target.route.model,
+      fields: input.fields,
+    });
+    const headers: Record<string, string> = {
+      ...gatewayInvocationHeaders(target.invocationMetadata),
+      'content-type': multipart.contentType,
+      ...(target.apiKey ? { authorization: `Bearer ${target.apiKey}` } : {}),
+    };
+    const response = await this.dispatchAudioRequest(target, {
+      url: buildAudioEndpointUrl(target.baseUrl, '/audio/transcriptions'),
+      headers,
+      body: multipart.body,
+      signal: input.signal,
+      auth: input.auth,
+    });
+    let body: Uint8Array;
+    try {
+      body = await readBoundedResponseBytes(response, MAX_TRANSCRIPTION_RESPONSE_BYTES, { failOnTruncate: true });
+    } catch (error) {
+      if (input.signal?.aborted) {
+        throw abortError();
+      }
+      const gatewayError = error instanceof GatewayProtocolError
+        ? error
+        : new GatewayProtocolError('Provider audio response could not be read', {
+            code: 'provider_error',
+            status: 502,
+            details: { provider: target.route.provider.id },
+          });
+      await this.recordRouteFailure(target.principal.webId, target.route, gatewayError, input.auth);
+      throw gatewayError;
+    }
+    await this.recordAudioSuccess(target, input.auth);
+    return {
+      status: response.status,
+      contentType: response.headers.get('content-type') ?? 'application/json',
+      body,
+      model: target.route.model,
+    };
+  }
+
+  public async synthesizeSpeech(input: {
+    auth: AuthContext;
+    request: SpeechRequest;
+    signal?: AbortSignal;
+    invocationMetadata?: GatewayInvocationMetadata;
+  }): Promise<{ status: number; contentType: string; response: Response; model: string }> {
+    const target = await this.resolveAudioTarget({
+      auth: input.auth,
+      model: input.request.model,
+      signal: input.signal,
+      invocationMetadata: input.invocationMetadata,
+    });
+    const headers: Record<string, string> = {
+      ...gatewayInvocationHeaders(target.invocationMetadata),
+      'content-type': 'application/json',
+      ...(target.apiKey ? { authorization: `Bearer ${target.apiKey}` } : {}),
+    };
+    const response = await this.dispatchAudioRequest(target, {
+      url: buildAudioEndpointUrl(target.baseUrl, '/audio/speech'),
+      headers,
+      body: JSON.stringify({ ...input.request, model: target.route.model }),
+      signal: input.signal,
+      auth: input.auth,
+    });
+    await this.recordAudioSuccess(target, input.auth);
+    return {
+      status: response.status,
+      contentType: resolveSpeechContentType(response.headers.get('content-type'), input.request.response_format),
+      response,
+      model: target.route.model,
+    };
+  }
+
+  private async resolveAudioTarget(input: {
+    auth: AuthContext;
+    model: string;
+    signal?: AbortSignal;
+    invocationMetadata?: GatewayInvocationMetadata;
+  }): Promise<{
+    principal: { webId: string };
+    route: ModelRouteResult;
+    credential: StoredGatewayCredential;
+    apiKey: string;
+    baseUrl: string;
+    proxy?: string;
+    allowPrivateNetwork: boolean;
+    invocationMetadata?: GatewayInvocationMetadata;
+  }> {
+    this.requireScope(input.auth, 'inference:write');
+    const principal = this.requirePrincipal(input.auth);
+    let route = await this.router.route({
+      webId: principal.webId,
+      deployment: this.deployment,
+      auth: input.auth,
+      model: input.model,
+      signal: input.signal,
+    });
+    let credential = route.credential as StoredGatewayCredential;
+    const executionGrant = await this.assertCredentialAdmitted(route, credential, input.auth);
+    const renewalAttempted = new Set<string>();
+    if (!credential.executionHostConnection
+      && await this.renewCredentialIfExpired(principal, credential, input.auth, renewalAttempted, input.signal)) {
+      route = await this.applyRenewedCredential(principal, input.auth, route, credential);
+      credential = route.credential as StoredGatewayCredential;
+    }
+    if (credential.executionHostConnection) {
+      throw new GatewayProtocolError('The selected execution-host connection is unavailable for audio endpoints', {
+        code: 'credential_unavailable',
+        status: 403,
+      });
+    }
+    const offering = this.offeringFor(route, credential);
+    const merged = mergeRuntimeCredential({
+      metadata: credential.metadata,
+      stored: credential.runtimeCredential,
+      offering: offeringRuntimeCredential(offering, 'chatCompletions')
+        ?? offeringRuntimeCredential(offering, 'responses'),
+    });
+    const supportsOpenAiProtocol = route.provider.protocols.includes('chatCompletions')
+      || route.provider.protocols.includes('responses');
+    const offeringSupportsOpenAi = !offering
+      || offering.endpoints.length === 0
+      || offering.endpoints.some((endpoint) => endpoint.protocol === 'chatCompletions' || endpoint.protocol === 'responses');
+    if (!supportsOpenAiProtocol || !offeringSupportsOpenAi || merged?.compatibility === 'anthropic') {
+      throw new GatewayProtocolError('The selected credential does not support OpenAI-compatible audio endpoints', {
+        code: 'invalid_request',
+        status: 400,
+        details: { provider: route.provider.id, model: route.model },
+      });
+    }
+    const allowCredentialBaseUrl = this.deployment === 'local';
+    const configuredBaseUrl = merged?.baseUrl;
+    let baseUrl: string;
+    if (allowCredentialBaseUrl && configuredBaseUrl) {
+      baseUrl = normalizeRuntimeBaseUrl(configuredBaseUrl);
+    } else {
+      const candidate = normalizeRuntimeBaseUrl(configuredBaseUrl ?? route.provider.defaultBaseUrl);
+      const safeBaseUrls = route.provider.safeBaseUrls.map((url) => {
+        try {
+          return normalizeRuntimeBaseUrl(url);
+        } catch {
+          return undefined;
+        }
+      });
+      if (!safeBaseUrls.includes(candidate)) {
+        throw new GatewayProtocolError('Configured provider endpoint is not allowed', {
+          code: 'invalid_request',
+          status: 400,
+          details: { provider: route.provider.id },
+        });
+      }
+      baseUrl = candidate;
+    }
+    const apiKey = await this.openApiKey(principal, route, credential, input.auth);
+    const invocationMetadata = this.dispatchInvocationMetadata(route, credential, executionGrant) ?? input.invocationMetadata;
+    return {
+      principal,
+      route,
+      credential,
+      apiKey,
+      baseUrl,
+      proxy: merged?.proxy,
+      allowPrivateNetwork: allowCredentialBaseUrl,
+      invocationMetadata,
+    };
+  }
+
+  private async dispatchAudioRequest(
+    target: {
+      principal: { webId: string };
+      route: ModelRouteResult;
+      credential: StoredGatewayCredential;
+      apiKey: string;
+      proxy?: string;
+      allowPrivateNetwork: boolean;
+    },
+    input: {
+      url: string;
+      headers: Record<string, string>;
+      body: BodyInit;
+      signal?: AbortSignal;
+      auth: AuthContext;
+    },
+  ): Promise<Response> {
+    let response: Response;
+    try {
+      response = await this.transport.request({
+        url: input.url,
+        method: 'POST',
+        headers: input.headers,
+        body: input.body,
+        proxy: target.proxy,
+        allowPrivateNetwork: target.allowPrivateNetwork,
+        signal: input.signal,
+        redirect: 'manual',
+      });
+    } catch (error) {
+      if (input.signal?.aborted) {
+        throw abortError();
+      }
+      const gatewayError = error instanceof GatewayProtocolError
+        ? error
+        : new GatewayProtocolError('Provider audio request failed', {
+            code: 'provider_error',
+            status: 502,
+            details: { provider: target.route.provider.id },
+          });
+      await this.recordRouteFailure(target.principal.webId, target.route, gatewayError, input.auth);
+      throw gatewayError;
+    }
+    if (!response.ok) {
+      const error = await safeAudioUpstreamError(response, target.apiKey, target.route.provider.id);
+      await this.recordRouteFailure(target.principal.webId, target.route, error, input.auth);
+      throw error;
+    }
+    return response;
+  }
+
+  private async recordAudioSuccess(
+    target: {
+      principal: { webId: string };
+      route: ModelRouteResult;
+      credential: StoredGatewayCredential;
+    },
+    auth: AuthContext,
+  ): Promise<void> {
+    if (!target.credential.executionHostConnection) {
+      await this.credentials.recordSuccess?.({
+        ...healthRecord(target.principal.webId, this.deployment, target.route),
+        auth,
+        occurredAt: this.now(),
+      }).catch(() => this.logger.warn('Could not persist credential health after a successful audio request.'));
+    }
   }
 
   public async listModels(auth: AuthContext): Promise<GatewayModelListItem[]> {

@@ -1,4 +1,4 @@
-import type { GatewayProtocol } from '../types';
+import type { GatewayModelProtocol, GatewayProtocol } from '../types';
 import { DEFAULT_EMBEDDING_MODEL_ID } from '../../../ai/service/defaultEmbeddingProfile';
 import {
   API_KEY_METHOD,
@@ -158,6 +158,8 @@ export interface ProviderCapabilities {
    * surfaced to clients as the `fast` capability token.
    */
   fast?: boolean;
+  audioTranscriptions?: boolean;
+  audioSpeech?: boolean;
 }
 
 /**
@@ -239,7 +241,7 @@ export interface ProviderModelDescriptor {
   contextWindow?: number;
   inputModalities?: string[];
   capabilities?: ProviderCapabilities;
-  protocols?: GatewayProtocol[];
+  protocols?: GatewayModelProtocol[];
   metadata?: Record<string, unknown>;
 }
 

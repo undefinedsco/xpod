@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { acceptLiveDirectory } from '../../scripts/accept-live-agent-directory';
@@ -10,6 +10,7 @@ import { loginWithClientCredentials, setupAccount, type AccountSetup, type Clien
 const integration = process.env.XPOD_RUN_INTEGRATION_TESTS === 'true';
 // Only the full integration launcher supplies this isolated cloud runtime. Never use a public default.
 const cloudUrl = process.env.XPOD_AGENT_DIRECTORY_TEST_CLOUD_URL;
+const coldMount = process.env.XPOD_TEST_COLD_DISK_MOUNT;
 
 for (const mode of ['local', 'cloud'] as const) {
   describe.skipIf(!integration || (mode === 'cloud' && !cloudUrl))(`Agent directory ${mode} candidate Gateway protocol`, () => {
@@ -27,6 +28,7 @@ for (const mode of ['local', 'cloud'] as const) {
         // Actual CSS/API/Gateway and file storage; the shared helper's QLever process is a fixture.
         await stack.start('local', {
           transport: 'port', open: false, apiOpen: false, logLevel: 'error', runtimeRoot,
+          ...(coldMount ? { env: { XPOD_COLD_DISK_MOUNT: coldMount } } : {}),
         });
         baseUrl = stack.baseUrl;
       } else {
@@ -68,6 +70,60 @@ for (const mode of ['local', 'cloud'] as const) {
       expect(etag, 'Mutation baselines require a strong ETag').toMatch(/^"[^"\r\n]*"$/);
       return etag!;
     };
+
+    it.skipIf(mode !== 'cloud' && !coldMount)('serves versioned cold files through the normal private Pod URL', async () => {
+      const file = new URL(`cold-${randomUUID()}.png`, privateRoot).href;
+      const payload = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
+      const put = await session.fetch(file, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'image/png', 'If-None-Match': '*' },
+        body: payload,
+      });
+      expect(put.status).toBe(201);
+      const diskMount = mode === 'local' ? coldMount : undefined;
+      const diskPrefix = `${createHash('sha256').update(file).digest('hex')}-`;
+      if (diskMount) {
+        const names = (await readdir(diskMount)).filter((name) => name.startsWith(diskPrefix));
+        expect(names).toHaveLength(1);
+        expect(new Uint8Array(await readFile(path.join(diskMount, names[0])))).toEqual(payload);
+      }
+      const etag = await version(file);
+      const deny = await fetch(file, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/vnd.xpod.cold-migration', 'If-Match': etag },
+        body: '',
+      });
+      expect([401, 403]).toContain(deny.status);
+      const migration = await session.fetch(file, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/vnd.xpod.cold-migration', 'If-Match': etag },
+        body: '',
+      });
+      expect(migration.status, migration.ok ? undefined : await migration.text()).toBe(204);
+
+      const updated = await session.fetch(file, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'image/png', 'If-Match': etag },
+        body: payload,
+      });
+      expect(updated.status).toBe(205);
+      const newEtag = await version(file);
+      expect(newEtag).not.toBe(etag);
+      const stale = await session.fetch(file, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/vnd.xpod.cold-migration', 'If-Match': etag },
+        body: '',
+      });
+      expect(stale.status).toBe(412);
+      const response = await session.fetch(file);
+      expect(response.status).toBe(200);
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(payload);
+      expect((await session.fetch(file, { method: 'DELETE', headers: { 'If-Match': newEtag } })).ok).toBe(true);
+      expect((await session.fetch(file)).status).toBe(404);
+      if (diskMount) {
+        expect((await readdir(diskMount)).filter((name) => name.startsWith(diskPrefix))).toEqual([]);
+      }
+    }, 120_000);
 
     it('requires real identity and rejects another account at the directory boundary', async () => {
       const url = new URL('/-/agent-directory/list', baseUrl);

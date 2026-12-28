@@ -9,15 +9,18 @@ Xpod 遵循**等位替换原则**：用自定义组件替换 CSS 同层级的默
 | CSS 默认组件 | Xpod 替换组件 | 功能区别 |
 |-------------|--------------|----------|
 | `BasicResponseWriter` | `HeadSafeResponseWriter` | HEAD 错误响应也不写正文，避免 Bun CSS 子进程向 Node Gateway 输出额外 HTTP 字节；保留原状态、metadata writer 和 GET 流式响应 |
+| `ErrorHandler` (`SafeErrorHandler`) | `LoggingErrorHandler` | 包装 `SafeErrorHandler` -> `TargetExtractorErrorHandler`；在 `ConvertingErrorHandler` 按 `showStackTrace` 删除 `stack`/`cause` 前，对 HTTP `>= 500` 错误记录 `error` 级服务端日志（含方法、URL、状态码、堆栈与 `cause`），不改变对外响应体 |
+| `IntermediateCreateExtractor` (`urn:solid-server:default:ModesExtractor`) | `SafeIntermediateCreateExtractor` | 保留 `CachedHandler` 与父容器 `Create` 权限推导逻辑，仅在 `strategy.isRootContainer(key)` 时跳过 `getParentContainer(key)`，避免根容器缺失（404）时触发 HTTP `500` |
 | `DataAccessorBasedStore` | `SparqlUpdateResourceStore` | 拦截 PATCH 操作，能处理的直接执行 SPARQL UPDATE，不能处理的抛出 `NotImplementedHttpError` 让 CSS 回落到 get-patch-set |
 | `SparqlUpdatePatcher` | `XpodSparqlUpdatePatcher` | 保留默认图 DELETE/INSERT DATA、BGP WHERE 与复合更新的 CSS 语义；N3 Store 直接匹配与修改，不调用 Comunica |
 | `BasicETagHandler` | `StorageETagHandler` | 读、条件请求、通知共享持久 HTTP metadata revision；不以截秒修改时间充当强版本 |
-| `PutOperationHandler` | `StoragePutOperationHandler` | 保留 CSS PUT 路径；只返回该次成功写入捕获的版本回执，不用后来 HEAD 的版本 |
-| `LockingResourceStore` | `HierarchyLockingResourceStore` | 按根到目标取得祖先写锁，保护递归创建与空容器删除；锁内重新建立 metadata cache，SPARQL sidecar UPDATE 复用同一边界 |
+| `PutOperationHandler` | `StoragePutOperationHandler` | 复用 CSS PUT 授权，返回当前提交的版本回执，并处理带强 If-Match 的冷层迁移 |
+| `LockingResourceStore` | `HierarchyLockingResourceStore` | 按根到目标取得祖先写锁，保护递归创建与空容器删除；已存在文档 PUT 与单目标 PATCH 使用祖先读锁+目标写锁，不存在或跨图/容器/辅助资源回退全祖先写锁；写锁内重新建立 metadata cache 并清空请求级 authorization data cache |
+| `BaseAuthorizationManager` | `RequestScopedAuthorizationManager` | 在单次 HTTP 请求的 `metadataRequestContext` 内去重 ACR/ACL 读取（含并发合并与缺失缓存），写锁边界清空缓存，不做跨请求权限缓存；通过 `config/authorization/request-scoped-manager.json` 仅在 `acp`/`acl` 模式启用 |
 | Cloud `WrappedExpiringReadWriteLocker` + `RedisLocker` | `UrlAwareRedisLocker` | Redis owner 校验释放；实例启停不清其他锁；缺 storage fencing 时不自动让活动写入失锁，崩溃残留需停写后人工恢复 |
 | `ServerInitializer` | `LoopbackServerInitializer` | 保留 CSS 初始化契约（`serverFactory`/`port`/`socketPath`，socket 模式不变）；TCP 监听固定绑定 `127.0.0.1`，因为 CSS 只给同机 Gateway 用，且 CSS 自身没有绑定地址参数。位于 `src/http/LoopbackServerInitializer.ts`，配置在 `config/xpod.base.json` |
 | `RepresentationConvertingStore` | `RepresentationPartialConvertingStore` | **能转尽量转，不能转保留原始**。CSS 默认遇到不能转换的会报错；我们的实现让 JSON、二进制等非 RDF 内容直接通过 |
-| `FileDataAccessor` | `MixDataAccessor` | 混合存储：`.ttl` / `.jsonld` 先落真实本地文件作为权威事实，再同步 Quadstore/SPARQL 索引；非结构化文件走 FileSystem/MinIO |
+| `FileDataAccessor` | `MixDataAccessor` | 混合存储：`.ttl` / `.jsonld` 先落真实本地文件作为权威事实，再同步 Quadstore/SPARQL 索引；普通文件按配置走本地盘或版本化冷层（S3 / 自部署挂载盘 / [Google Drive](personal-cloud-drive-spec.md#google-drive) / [百度网盘](personal-cloud-drive-spec.md#百度网盘-openapi) / [通用 WebDAV](personal-cloud-drive-spec.md#通用-webdav)） |
 | RDF `DataAccessor` (Local/Standalone) | `SolidRdfDataAccessor` | 从主 RDF 引擎读写；首次启用空索引时先完成旧 quints 数据迁移，再允许 CSS 读取资源及 ACR 元数据 |
 | `SparqlDataAccessor` | `QuadstoreSparqlDataAccessor` | 基于 Quadstore + SQLUp 的 SPARQL 存储，支持 SQLite/PostgreSQL/MySQL |
 | `BaseLoginAccountStorage` | `LoginMethodGuardStorage` + `DrizzleIndexedStorage` | 数据库存储账户信息，支持集群部署，替代 CSS 的文件存储；保留"最后一个登录方法不可删除"的防锁定保护，但允许 SP 托管账户无密码存在（不要求登录方法、不做孤儿账户过期） |
@@ -106,6 +109,8 @@ Account Cookie 之外，该组件还接受**宿主自己的 Solid 会话**作为
 - **Durability**: 默认索引必须随配置的 SQLite 数据目录持久化，不能落入容器临时 runtime 目录。显式索引路径继续优先；详见 `docs/issues/2026-08-28-local-rdf-index-persistence.md`。
 
 ### MixDataAccessor
+
+普通文件的冷层配置、后端注册（`ColdFileBackendRegistry`）、版本切换和验收见 [个人云盘存储 Spec](personal-cloud-drive-spec.md)。
 - **Path**: `src/storage/accessors/MixDataAccessor.ts`
 - **Purpose**: Unified storage interface combining structured and unstructured data access
 - **Functionality**: Keeps line-addressable RDF resources (`.ttl`, `.jsonld`) as real local files first, then parses them into the structured RDF index; routes binary/object content to MinIO/FileSystem

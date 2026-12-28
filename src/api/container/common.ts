@@ -755,6 +755,7 @@ export function registerCommonServices(
           ? gatewaySessionAffinityStore.workloadAdmission : undefined,
         credentials: gatewayCredentialStore,
         runtimes: gatewayRuntimeRegistry,
+        transport: cradle.providerHttpTransport,
         vault: credentialVaultForConfig(config),
         cloudModels: cloudGatewayOrigin
           ? new CloudGatewayModelsClient({ cloudGatewayOrigin })
