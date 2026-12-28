@@ -41,7 +41,10 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
     const projectsDir = path.join(resolveHomeDir(options), '.claude', 'projects');
     const files = await listFilesByMtime(
       projectsDir,
-      (filePath, fileName) => fileName.endsWith('.jsonl') && path.dirname(path.dirname(filePath)) === projectsDir,
+      (filePath, fileName) =>
+        fileName.endsWith('.jsonl')
+        && !fileName.startsWith('agent-')
+        && path.dirname(path.dirname(filePath)) === projectsDir,
       { maxDepth: 2, maxResults: resolveDiscoveryCap(options) },
     );
 
@@ -126,7 +129,7 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
       });
     }
 
-    if (messages.length === 0) return null;
+    if (!messages.some((message) => message.role === 'user')) return null;
 
     return finalizeSession({
       harnessId: this.id,

@@ -5,8 +5,10 @@ import * as path from 'node:path';
 import type { CliAuthContext, StoredCredentials } from '@undefineds.co/xpod-client';
 import {
   createDefaultHostHarnessRegistry,
+  HostHarnessScannerRegistry,
   redactSecrets,
   sanitizeText,
+  type HostHarnessSessionSummary,
 } from '../src/lib/host-sessions';
 import {
   executeSessionsList,
@@ -432,6 +434,212 @@ describe('default host harness scanner registry', () => {
     const limitFiltered = await executeSessionsScan({ homeDir: tempHome, limit: 1 });
     expect(limitFiltered.sessions.map((s) => s.nativeSessionId)).toEqual(['s3']);
   });
+
+  it('skips Antigravity subagent transcripts even when >discoveryCap newer subagent dirs exist', async () => {
+    const appRoot = path.join(tempHome, '.gemini', 'antigravity', 'brain');
+    const baseMs = Date.parse('2026-12-28T07:00:00Z');
+
+    // Real user conversation is older than 60 newer subagent worker transcripts
+    // (exceeds resolveDiscoveryCap({ limit: 5 }) === 40).
+    await writeJsonl(
+      path.join(appRoot, 'real-user-conv', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-28T06:00:00Z', content: '<USER_REQUEST>\nHelp me ship this fix\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-28T06:00:05Z', content: 'Sure, let us inspect the repo.' },
+      ],
+      baseMs - 60 * 60_000,
+    );
+
+    // 60 newer internal subagent transcripts (including literal mentions of USER_INPUT/USER_EXPLICIT in content).
+    for (let i = 0; i < 60; i += 1) {
+      await writeJsonl(
+        path.join(appRoot, `subagent-${i}`, '.system_generated', 'logs', 'transcript.jsonl'),
+        [
+          { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: '2026-12-28T07:00:00Z', content: 'Worker task: check USER_INPUT and USER_EXPLICIT records' },
+          { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-28T07:00:05Z', content: `Worker ${i} done.` },
+        ],
+        baseMs + i * 1_000,
+      );
+    }
+
+    // Also skip PLANNER_RESPONSE-only and empty USER_REQUEST transcripts.
+    await writeJsonl(
+      path.join(appRoot, 'planner-only', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-28T07:10:00Z', content: 'No user prompt here.' },
+      ],
+      baseMs + 90_000,
+    );
+    await writeJsonl(
+      path.join(appRoot, 'empty-user-tag', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-28T07:11:00Z', content: '<USER_REQUEST></USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-28T07:11:05Z', content: 'Still empty.' },
+      ],
+      baseMs + 91_000,
+    );
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['antigravity'],
+      limit: 5,
+      withMessages: true,
+    });
+    expect(sessions.map((s) => s.nativeSessionId)).toEqual(['real-user-conv']);
+    expect(sessions[0]?.messages?.[0]?.content).toBe('Help me ship this fix');
+  });
+
+  it('preserves Antigravity sessions with SYSTEM_MESSAGE at step 0 followed by USER_INPUT across >64KB boundary', async () => {
+    const appRoot = path.join(tempHome, '.gemini', 'antigravity', 'brain');
+    const baseMs = Date.parse('2026-12-28T07:00:00Z');
+
+    // Case (a): small file starting with SYSTEM_MESSAGE followed by USER_INPUT.
+    await writeJsonl(
+      path.join(appRoot, 'sys-then-user-small', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: '2026-12-28T07:00:00Z', content: 'System notice' },
+        { step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-28T07:00:01Z', content: '<USER_REQUEST>\nSmall prompt\n</USER_REQUEST>' },
+        { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-28T07:00:02Z', content: 'Reply' },
+      ],
+      baseMs + 3_000,
+    );
+
+    // Case (b1): USER_INPUT starts strictly after byte 65,536.
+    await writeJsonl(
+      path.join(appRoot, 'sys-then-user-after-64k', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: '2026-12-28T07:00:00Z', content: 'System notice' },
+        { step_index: 1, source: 'MODEL', type: 'GENERIC', created_at: '2026-12-28T07:00:01Z', content: 'x'.repeat(66_000) },
+        { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-28T07:00:02Z', content: '<USER_REQUEST>\nPrompt after 64KB\n</USER_REQUEST>' },
+      ],
+      baseMs + 2_000,
+    );
+
+    // Case (b2): USER_INPUT line straddles byte 65,536.
+    const prefixLines = [
+      JSON.stringify({ step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: '2026-12-28T07:00:00Z', content: 'System notice' }),
+    ];
+    const paddingNeeded = 65_480 - Buffer.byteLength(`${prefixLines[0]}\n`, 'utf8');
+    prefixLines.push(JSON.stringify({ step_index: 1, source: 'MODEL', type: 'GENERIC', created_at: '2026-12-28T07:00:01Z', content: 'p'.repeat(Math.max(0, paddingNeeded - 100)) }));
+    const userLine = JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-28T07:00:02Z', content: `<USER_REQUEST>\n${'s'.repeat(120)} straddle prompt\n</USER_REQUEST>` });
+    const prefixBytes = Buffer.byteLength(`${prefixLines.join('\n')}\n`, 'utf8');
+    const userLineEnd = prefixBytes + Buffer.byteLength(`${userLine}\n`, 'utf8');
+    expect(prefixBytes < 65_536).toBe(true);
+    expect(userLineEnd > 65_536).toBe(true);
+    await writeJsonl(
+      path.join(appRoot, 'sys-then-user-straddle-64k', '.system_generated', 'logs', 'transcript.jsonl'),
+      [...prefixLines, userLine],
+      baseMs + 1_000,
+    );
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['antigravity'],
+      withMessages: true,
+    });
+    expect(sessions.map((s) => s.nativeSessionId)).toEqual([
+      'sys-then-user-small',
+      'sys-then-user-after-64k',
+      'sys-then-user-straddle-64k',
+    ]);
+    expect(sessions[0]?.messages?.[0]?.content).toBe('Small prompt');
+    expect(sessions[1]?.messages?.[0]?.content).toBe('Prompt after 64KB');
+    expect(sessions[2]?.messages?.[0]?.content).toContain('straddle prompt');
+  });
+
+  it('preserves long OpenCode sessions when the newest-40 window is all assistant messages', async () => {
+    const ocRoot = path.join(tempHome, '.local', 'share', 'opencode', 'storage');
+    const baseMs = Date.parse('2026-12-28T05:00:00Z');
+    await writeJson(
+      path.join(ocRoot, 'session', 'proj-1', 'oc-long.json'),
+      { id: 'oc-long', title: 'Long agentic run', time: { created: baseMs, updated: baseMs + 41_000 } },
+      baseMs + 41_000,
+    );
+    // Oldest message is the user prompt; 40 newer messages are assistant replies.
+    await writeJson(
+      path.join(ocRoot, 'message', 'oc-long', 'm-00.json'),
+      { id: 'm-00', role: 'user', content: 'Run full migration', time: { created: baseMs } },
+      baseMs,
+    );
+    for (let i = 1; i <= 40; i += 1) {
+      await writeJson(
+        path.join(ocRoot, 'message', 'oc-long', `m-${String(i).padStart(2, '0')}.json`),
+        { id: `m-${i}`, role: 'assistant', content: `Step ${i} complete`, time: { created: baseMs + i * 1_000 } },
+        baseMs + i * 1_000,
+      );
+    }
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['opencode'],
+      withMessages: true,
+    });
+    expect(sessions.map((s) => s.nativeSessionId)).toEqual(['oc-long']);
+  });
+
+  it('skips Claude Code agent-* files, sidechain-only files, and assistant-only logs across sibling scanners', async () => {
+    const baseMs = Date.parse('2026-12-28T06:00:00Z');
+
+    // Claude Code: agent-* subagent file should be ignored.
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'proj-a', 'agent-sub1.jsonl'),
+      [
+        { type: 'user', uuid: 'au1', sessionId: 'agent-sub1', timestamp: '2026-12-28T06:00:00Z', message: { role: 'user', content: 'subagent prompt' } },
+        { type: 'assistant', uuid: 'aa1', sessionId: 'agent-sub1', timestamp: '2026-12-28T06:00:01Z', message: { role: 'assistant', content: 'subagent reply' } },
+      ],
+      baseMs + 5_000,
+    );
+    // Claude Code: sidechain-only user + main assistant should be skipped (0 real user messages).
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'proj-a', 'sidechain-only.jsonl'),
+      [
+        { type: 'user', uuid: 'su1', isSidechain: true, sessionId: 'sidechain-only', timestamp: '2026-12-28T06:00:00Z', message: { role: 'user', content: 'sidechain prompt' } },
+        { type: 'assistant', uuid: 'sa1', sessionId: 'sidechain-only', timestamp: '2026-12-28T06:00:01Z', message: { role: 'assistant', content: 'orphan reply' } },
+      ],
+      baseMs + 4_000,
+    );
+    // Claude Code: real user session should be kept.
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'proj-a', 'real-cc.jsonl'),
+      [
+        { type: 'user', uuid: 'ru1', sessionId: 'real-cc', timestamp: '2026-12-28T06:00:00Z', message: { role: 'user', content: 'real question' } },
+        { type: 'assistant', uuid: 'ra1', sessionId: 'real-cc', timestamp: '2026-12-28T06:00:01Z', message: { role: 'assistant', content: 'real answer' } },
+      ],
+      baseMs,
+    );
+
+    // Codex: assistant-only rollout should be skipped.
+    await writeJsonl(
+      path.join(tempHome, '.codex', 'sessions', '2026', '12', '28', 'rollout-assistant-only.jsonl'),
+      [
+        { type: 'session_meta', timestamp: '2026-12-28T06:00:00Z', payload: { id: 'codex-asst-only' } },
+        { type: 'response_item', timestamp: '2026-12-28T06:00:01Z', payload: { type: 'message', id: 'm1', role: 'assistant', content: [{ type: 'output_text', text: 'orphan' }] } },
+      ],
+      baseMs,
+    );
+
+    // OpenCode: empty and assistant-only sessions should be skipped.
+    const ocRoot = path.join(tempHome, '.local', 'share', 'opencode', 'storage');
+    await writeJson(path.join(ocRoot, 'session', 'proj-1', 'oc-empty.json'), { id: 'oc-empty', time: { created: baseMs } }, baseMs);
+    await writeJson(path.join(ocRoot, 'session', 'proj-1', 'oc-asst.json'), { id: 'oc-asst', time: { created: baseMs } }, baseMs);
+    await writeJson(path.join(ocRoot, 'message', 'oc-asst', 'm1.json'), { id: 'm1', role: 'assistant', content: 'orphan', time: { created: baseMs } }, baseMs);
+
+    // Pi: assistant-only session should be skipped.
+    await writeJsonl(
+      path.join(tempHome, '.pi', 'agent', 'sessions', 'work', 'pi-asst-only.jsonl'),
+      [
+        { type: 'session', id: 'pi-asst-only', timestamp: '2026-12-28T06:00:00Z' },
+        { type: 'message', id: 'pm1', timestamp: '2026-12-28T06:00:01Z', message: { role: 'assistant', content: [{ type: 'text', text: 'orphan' }] } },
+      ],
+      baseMs,
+    );
+
+    const registry = createDefaultHostHarnessRegistry();
+    expect((await registry.scan({ homeDir: tempHome, harnessIds: ['claude-code'] })).map((s) => s.nativeSessionId)).toEqual(['real-cc']);
+    expect(await registry.scan({ homeDir: tempHome, harnessIds: ['codex'] })).toEqual([]);
+    expect(await registry.scan({ homeDir: tempHome, harnessIds: ['opencode'] })).toEqual([]);
+    expect(await registry.scan({ homeDir: tempHome, harnessIds: ['pi'] })).toEqual([]);
+  });
 });
 
 describe('sessions sync & list CLI contracts', () => {
@@ -569,5 +777,135 @@ describe('sessions sync & list CLI contracts', () => {
     expect(postedBody.sessions[0].executorId).toBe('claude-acp');
     expect(postedBody.sessions[0].cwd).toBe('/repo/x');
     expect(postedBody.sessions[0].gitBranch).toBe('staging');
+  });
+
+  it('chunks one-shot executeSessionsSync uploads and commits fingerprints per succeeded chunk', async () => {
+    const sessions: HostHarnessSessionSummary[] = Array.from({ length: 12 }, (_, idx) => ({
+      harnessId: 'codex',
+      harnessName: 'Codex',
+      nativeSessionId: `one-shot-${idx + 1}`,
+      title: `Session ${idx + 1}`,
+      sourcePath: `/tmp/one-shot-${idx + 1}.jsonl`,
+      status: 'completed',
+      resumable: true,
+      createdAt: '2026-12-26T01:00:00.000Z',
+      updatedAt: new Date(Date.parse('2026-12-26T01:00:00.000Z') + idx * 1000).toISOString(),
+      messageCount: 1,
+    }));
+    const registry = new HostHarnessScannerRegistry().register({
+      id: 'codex',
+      displayName: 'Codex',
+      resumable: true,
+      scan: async () => sessions,
+    });
+
+    const chunkSizes: number[] = [];
+    const fingerprints = new Map<string, string>();
+    let call = 0;
+
+    await expect(executeSessionsSync({
+      registry,
+      fingerprints,
+      env: {},
+      loadCredentialsImpl: () => fakeCreds('https://stored-issuer.example'),
+      requireAuthContextImpl: async () => fakeAuth(),
+      fetchImpl: async (_input, init) => {
+        call += 1;
+        const body = JSON.parse(String(init?.body));
+        chunkSizes.push(body.sessions.length);
+        if (call === 3) {
+          return new Response(JSON.stringify({ error: 'Gateway timeout' }), { status: 504 });
+        }
+        return new Response(JSON.stringify({ syncedCount: body.sessions.length }), { status: 200 });
+      },
+    })).rejects.toThrow('504');
+
+    expect(chunkSizes).toEqual([5, 5, 2]);
+    // Chunks #1 and #2 stay committed; chunk #3 remains pending
+    expect(fingerprints.size).toBe(10);
+
+    const retrySizes: number[] = [];
+    const retryResult = await executeSessionsSync({
+      registry,
+      fingerprints,
+      env: {},
+      loadCredentialsImpl: () => fakeCreds('https://stored-issuer.example'),
+      requireAuthContextImpl: async () => fakeAuth(),
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body));
+        retrySizes.push(body.sessions.length);
+        return new Response(JSON.stringify({ syncedCount: body.sessions.length }), { status: 200 });
+      },
+    });
+
+    expect(retrySizes).toEqual([2]);
+    expect(retryResult.skippedUnchanged).toBe(10);
+    expect(retryResult.uploaded).toBe(2);
+    expect(retryResult.batches).toBe(1);
+    expect(fingerprints.size).toBe(12);
+  });
+});
+
+describe('harness-balanced multi-scanner selection', () => {
+  it('round-robins across non-empty harnesses under a tight limit and sorts final selection newest-first', async () => {
+    const makeBatch = (harnessId: 'antigravity' | 'claude-code' | 'codex', count: number, baseMs: number) =>
+      Array.from({ length: count }, (_, idx): HostHarnessSessionSummary => ({
+        harnessId,
+        harnessName: harnessId,
+        nativeSessionId: `${harnessId}-${idx + 1}`,
+        title: `${harnessId} ${idx + 1}`,
+        sourcePath: `/tmp/${harnessId}-${idx + 1}.jsonl`,
+        status: 'completed',
+        resumable: true,
+        createdAt: new Date(baseMs - idx * 60_000).toISOString(),
+        updatedAt: new Date(baseMs - idx * 60_000).toISOString(),
+        messageCount: 1,
+      }));
+
+    // Antigravity has 20 strictly newer sessions; Claude Code & Codex are older.
+    const registry = new HostHarnessScannerRegistry()
+      .register({
+        id: 'claude-code',
+        displayName: 'Claude Code',
+        resumable: true,
+        scan: async () => makeBatch('claude-code', 3, Date.parse('2026-12-20T12:00:00Z')),
+      })
+      .register({
+        id: 'codex',
+        displayName: 'Codex',
+        resumable: true,
+        scan: async () => makeBatch('codex', 4, Date.parse('2026-12-21T12:00:00Z')),
+      })
+      .register({
+        id: 'antigravity',
+        displayName: 'Antigravity',
+        resumable: true,
+        scan: async () => makeBatch('antigravity', 20, Date.parse('2026-12-28T12:00:00Z')),
+      });
+
+    const selected = await registry.scan({ limit: 9 });
+    expect(selected).toHaveLength(9);
+    const counts = selected.reduce<Record<string, number>>((acc, s) => {
+      acc[s.harnessId] = (acc[s.harnessId] ?? 0) + 1;
+      return acc;
+    }, {});
+    expect(counts).toEqual({
+      antigravity: 3,
+      'claude-code': 3,
+      codex: 3,
+    });
+    // Final output is sorted newest-first across selected sessions.
+    for (let i = 1; i < selected.length; i += 1) {
+      expect(Date.parse(selected[i - 1]!.updatedAt)).toBeGreaterThanOrEqual(Date.parse(selected[i]!.updatedAt));
+    }
+
+    // Single harness behaves identically to newest-first slice.
+    const single = await registry.scan({ harnessIds: ['antigravity'], limit: 4 });
+    expect(single.map((s) => s.nativeSessionId)).toEqual([
+      'antigravity-1',
+      'antigravity-2',
+      'antigravity-3',
+      'antigravity-4',
+    ]);
   });
 });

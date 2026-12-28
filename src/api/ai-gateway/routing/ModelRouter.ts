@@ -126,6 +126,15 @@ export interface GatewayModelSelectionRepository {
   }): Promise<GatewayModelSelection[]>;
 }
 
+export interface GatewayModelRoutingSummary {
+  tier: 'tier0' | 'tier1' | 'tier2';
+  online: boolean;
+  health?: 'healthy' | 'degraded' | 'offline' | 'unknown';
+  latency_ms?: number;
+  node_id?: string;
+  isolation_mode?: 'in-process' | 'external-http-sidecar' | 'remote-api';
+}
+
 export interface GatewayModelProjection {
   id: string;
   object: 'model';
@@ -142,6 +151,8 @@ export interface GatewayModelProjection {
   custom_capabilities?: string[];
   /** Server-issued request id when the raw model id alone is ambiguous. */
   xpod_route_id?: string;
+  /** Optional runtime tier summary for client-side Tier 0/1/2 selection and display. */
+  xpod_routing?: GatewayModelRoutingSummary;
 }
 
 export interface ModelRouterVisibleModelsInput {

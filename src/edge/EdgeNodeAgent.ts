@@ -10,6 +10,10 @@ import { AcmeCertificateManager } from './acme/AcmeCertificateManager';
 import { ClusterCertificateManager } from './acme/ClusterCertificateManager';
 import { EdgeNodeCapabilityDetector, type NetworkAddressInfo } from './EdgeNodeCapabilityDetector';
 import {
+  validateModelGatewayAdvertisement,
+  type EdgeNodeModelCapabilityAdvertisement,
+} from './model-gateway/types';
+import {
   acceptSignaledRawTcpP2PConnectionOnce,
   createP2PDataPlaneHandler,
   createP2PSignalingClient,
@@ -61,6 +65,12 @@ export interface EdgeNodeAgentOptions {
    * side-effect-free read; failures are tolerated and simply omit the field.
    */
   publicRoute?: () => Promise<PublicRouteState | undefined>;
+  /**
+   * Optional supplier of this node's local AI Gateway capability advertisement.
+   * Must be side-effect-free or perform bounded loopback probes; invalid or failing
+   * results are logged and omitted so normal heartbeats are never disrupted.
+   */
+  modelGatewaySupplier?: () => Promise<EdgeNodeModelCapabilityAdvertisement | undefined>;
   acme?: {
     mode?: 'local' | 'cluster';
     email?: string;
@@ -171,10 +181,23 @@ export class EdgeNodeAgent {
       pods: options.pods,
       intervalMs: options.intervalMs,
       metadataSupplier: async () => {
-        const publicRoute = await this.readPublicRoute(options);
+        const [publicRoute, modelGateway] = await Promise.all([
+          this.readPublicRoute(options),
+          this.readModelGateway(options),
+        ]);
+        const baseMetadata = this.buildHeartbeatMetadata(options);
+        const existingCapabilities = baseMetadata.capabilities && typeof baseMetadata.capabilities === 'object' && !Array.isArray(baseMetadata.capabilities)
+          ? baseMetadata.capabilities as Record<string, unknown>
+          : undefined;
         const metadataPayload = {
-          ...this.buildHeartbeatMetadata(options),
+          ...baseMetadata,
           ...(publicRoute ? { publicRoute } : {}),
+          ...(modelGateway ? {
+            capabilities: {
+              ...(existingCapabilities ?? {}),
+              modelGateway,
+            },
+          } : {}),
           system: systemMetrics,
         } as Record<string, unknown>;
         return this.recordWithContent(metadataPayload);
@@ -352,6 +375,29 @@ export class EdgeNodeAgent {
       return parsePublicRouteState(await options.publicRoute());
     } catch (error) {
       this.logger.debug(`Failed to read public route state: ${error}`);
+      return undefined;
+    }
+  }
+
+  private async readModelGateway(
+    options: EdgeNodeAgentOptions,
+  ): Promise<EdgeNodeModelCapabilityAdvertisement | undefined> {
+    if (!options.modelGatewaySupplier) {
+      return undefined;
+    }
+    try {
+      const raw = await options.modelGatewaySupplier();
+      if (!raw) {
+        return undefined;
+      }
+      const validated = validateModelGatewayAdvertisement(raw, { nodeId: options.nodeId });
+      if (!validated.ok) {
+        this.logger.debug(`Ignoring invalid modelGateway advertisement: ${validated.reason}`);
+        return undefined;
+      }
+      return validated.value;
+    } catch (error) {
+      this.logger.debug(`Failed to read modelGateway capability advertisement: ${error}`);
       return undefined;
     }
   }

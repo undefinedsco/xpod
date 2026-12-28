@@ -23,6 +23,38 @@ import { createTaskCredentialSource } from './tasks/TaskCredentialStore';
 import type { TaskEventReference } from './tasks/LocalTaskEventStore';
 import type { StoreContext } from './chatkit/store';
 import type { RunProjectionScope } from './runs/RunProjectionOutbox';
+import {
+  getClientCredentials,
+  loadCredentials,
+  normalizeBaseUrl,
+  type HostHarnessScannerRegistry,
+  type HostSessionWorkerAuth,
+  type StoredCredentials,
+} from '@undefineds.co/xpod-client';
+import { loadOrGenerateDeviceId } from '../provision/device-id';
+import {
+  createCliSessionAuthHeaders,
+  safeResolveCliPodIri,
+  safeUrlOrigin,
+  sanitizeHostSessionErrorMessage,
+  startHostSessionBridge,
+  type HostSessionBridgeHandle,
+} from '../runtime/host-session-bridge';
+
+export interface ApiHostSessionBridgeOptions {
+  /** Allow starting the bridge when `process.env.VITEST` is set (for tests). */
+  allowInVitest?: boolean;
+  /** Optional fetch implementation (for tests). */
+  fetchImpl?: typeof fetch;
+  /** Optional scanner registry override (for tests). */
+  hostSessionRegistry?: HostHarnessScannerRegistry;
+  /** Optional homeDir override for host session scanning (for tests). */
+  hostSessionHomeDir?: string;
+  /** Host session sync scan interval in ms (default: 30_000). */
+  hostSessionSyncIntervalMs?: number;
+  /** Optional credentials loader override (for tests). */
+  loadCredentialsImpl?: () => StoredCredentials | null;
+}
 
 export interface StartApiServiceOptions {
   config?: ApiContainerConfig;
@@ -32,6 +64,83 @@ export interface StartApiServiceOptions {
   runtimeHost?: RuntimeHost;
   /** The reviewed local host package supplies executables and the workspace authority. */
   reviewedAcpInstallation?: Omit<ReviewedAcpInstallationOptions, 'storageRoot'>;
+  /** Scan and sync local host harness sessions when connected to a remote Cloud (default: true). */
+  syncHostSessions?: boolean;
+  /** Optional overrides for the host-session bridge (primarily for tests). */
+  hostSessionBridge?: ApiHostSessionBridgeOptions;
+}
+
+export interface ResolvedApiHostSessionBridgeConfig {
+  gatewayUrl: string;
+  deviceId: string;
+  auth?: HostSessionWorkerAuth;
+  issuer?: string;
+  fallbackPodIri?: string;
+}
+
+/**
+ * Determine whether `startApiService` should launch the shared host-session
+ * bridge. Starts ONLY in `local` mode when sync is not disabled, not running
+ * under Vitest (unless opted in), and a remote Cloud target + credentials exist.
+ */
+export function resolveApiHostSessionBridgeConfig(
+  config: ApiContainerConfig,
+  options: Pick<StartApiServiceOptions, 'syncHostSessions' | 'hostSessionBridge'> = {},
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedApiHostSessionBridgeConfig | undefined {
+  if (config.edition !== 'local') {
+    return undefined;
+  }
+  if (options.syncHostSessions === false || env.XPOD_SYNC_HOST_SESSIONS === '0') {
+    return undefined;
+  }
+  if (env.VITEST && options.hostSessionBridge?.allowInVitest !== true) {
+    return undefined;
+  }
+
+  const selfOrigins = new Set(
+    [safeUrlOrigin(config.solidBaseUrl), safeUrlOrigin(config.publicUrl)].filter((v): v is string => Boolean(v)),
+  );
+  const cloudOrigin = safeUrlOrigin(config.cloudApiEndpoint) ?? safeUrlOrigin(config.oidcIssuer);
+  if (!cloudOrigin || selfOrigins.has(cloudOrigin)) {
+    return undefined;
+  }
+
+  if (config.nodeId && config.nodeToken) {
+    return {
+      gatewayUrl: cloudOrigin,
+      deviceId: config.nodeId,
+      auth: { type: 'node', nodeToken: config.nodeToken },
+    };
+  }
+
+  const loadCreds = options.hostSessionBridge?.loadCredentialsImpl ?? loadCredentials;
+  let current: StoredCredentials | null;
+  try {
+    current = loadCreds();
+  } catch {
+    return undefined;
+  }
+  if (!current || !getClientCredentials(current)) {
+    return undefined;
+  }
+  if (safeUrlOrigin(current.url) !== cloudOrigin) {
+    return undefined;
+  }
+
+  const deviceId = config.nodeId?.trim()
+    || env.XPOD_NODE_ID?.trim()
+    || (config.solidRootFilePath ? loadOrGenerateDeviceId(undefined, config.solidRootFilePath) : undefined);
+  if (!deviceId) {
+    return undefined;
+  }
+
+  return {
+    gatewayUrl: cloudOrigin,
+    deviceId,
+    issuer: normalizeBaseUrl(current.url),
+    fallbackPodIri: safeResolveCliPodIri(current.podUrl, current.webId),
+  };
 }
 
 export interface ApiServiceHandle {
@@ -352,6 +461,8 @@ export async function startApiService(options: StartApiServiceOptions = {}): Pro
     await authority?.close();
   };
   let backgroundServicesStarted = false;
+  let hostSessionBridge: HostSessionBridgeHandle | undefined;
+  const hostSessionBridgeAbort = new AbortController();
   try {
     // A Pi-only mini needs the confirmed Cloud ownership authority and its single
     // writer lease for the whole service lifetime, with or without a reviewed ACP
@@ -419,7 +530,42 @@ export async function startApiService(options: StartApiServiceOptions = {}): Pro
       container.resolve('inngestTaskScheduler').materializeEventTasks({ eventName, reference, context });
     pi?.start?.(acp ? undefined : reconcilePairings, replayEvent);
     acp?.start(replayEvent, reconcilePairings);
+    try {
+      const bridgeConfig = resolveApiHostSessionBridgeConfig(config, options);
+      if (bridgeConfig) {
+        const bridgeOpts = options.hostSessionBridge;
+        const getAuthHeaders = !bridgeConfig.auth && bridgeConfig.issuer
+          ? createCliSessionAuthHeaders({
+            issuer: bridgeConfig.issuer,
+            expectedCredentialOrigin: bridgeConfig.gatewayUrl,
+            fallbackPodIri: bridgeConfig.fallbackPodIri,
+            fetchImpl: bridgeOpts?.fetchImpl,
+            signal: hostSessionBridgeAbort.signal,
+            loadCredentialsImpl: bridgeOpts?.loadCredentialsImpl,
+          })
+          : undefined;
+        hostSessionBridge = startHostSessionBridge({
+          gatewayUrl: bridgeConfig.gatewayUrl,
+          deviceId: bridgeConfig.deviceId,
+          ...(bridgeConfig.auth ? { auth: bridgeConfig.auth } : {}),
+          ...(getAuthHeaders ? { getAuthHeaders } : {}),
+          syncHostSessions: options.syncHostSessions,
+          hostSessionSyncIntervalMs: bridgeOpts?.hostSessionSyncIntervalMs,
+          hostSessionRegistry: bridgeOpts?.hostSessionRegistry,
+          hostSessionHomeDir: bridgeOpts?.hostSessionHomeDir,
+          fetchImpl: bridgeOpts?.fetchImpl,
+          signal: hostSessionBridgeAbort.signal,
+          logger,
+          logPrefix: 'API service',
+        });
+      }
+    } catch (error) {
+      logger.warn(`Host session bridge could not be started: ${sanitizeHostSessionErrorMessage(error)}`);
+    }
   } catch (error) {
+    hostSessionBridgeAbort.abort();
+    await hostSessionBridge?.stop().catch(() => undefined);
+    hostSessionBridge = undefined;
     if (backgroundServicesStarted) {
       await stopBackgroundServices(container);
     }
@@ -440,6 +586,12 @@ export async function startApiService(options: StartApiServiceOptions = {}): Pro
     inngestRuntimeConfig: embeddedInngest.runtimeConfig,
     stop: async(): Promise<void> => {
       logger.info('Stopping API Service...');
+      hostSessionBridgeAbort.abort();
+      if (hostSessionBridge) {
+        const bridge = hostSessionBridge;
+        hostSessionBridge = undefined;
+        await bridge.stop().catch(() => undefined);
+      }
       await stopBackgroundServices(container);
       try {
         await server.stop();

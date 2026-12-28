@@ -35,7 +35,13 @@ vi.mock('../../src/logging/ConfigurableLoggerFactory', () => ({
   ConfigurableLoggerFactory: vi.fn(),
 }));
 
-import { autoProvisionFirstRunLocal, resolveTunnelIngressPort, startApiService } from '../../src/api/runtime';
+import {
+  autoProvisionFirstRunLocal,
+  resolveApiHostSessionBridgeConfig,
+  resolveTunnelIngressPort,
+  startApiService,
+} from '../../src/api/runtime';
+import { HostHarnessScannerRegistry } from '@undefineds.co/xpod-client';
 
 describe('startApiService background services', () => {
   const savedEnv: Record<string, string | undefined> = {};
@@ -682,5 +688,239 @@ describe('resolveTunnelIngressPort', () => {
     expect(resolveTunnelIngressPort({ XPOD_MAIN_PORT: '5737', CSS_PORT: '5738' })).toBe(5737);
     expect(resolveTunnelIngressPort({ XPOD_PORT: '4000' })).toBe(4000);
     expect(resolveTunnelIngressPort({ CSS_PORT: '3001' })).toBe(3000);
+  });
+});
+
+describe('resolveApiHostSessionBridgeConfig and startApiService host-session bridge', () => {
+  const baseLocalConfig: ApiContainerConfig = {
+    edition: 'local',
+    port: 3001,
+    host: '127.0.0.1',
+    authMode: 'acp',
+    databaseUrl: 'sqlite::memory:',
+    corsOrigins: ['*'],
+    cssTokenEndpoint: 'http://127.0.0.1:3000/.oidc/token',
+    solidBaseUrl: 'http://localhost:3000/',
+  };
+
+  it('selects node auth in local+cloud mode, CLI login fallback when unpaired, and skips cloud/standalone/disabled', () => {
+    // Cloud mode NEVER starts
+    expect(resolveApiHostSessionBridgeConfig(
+      {
+        ...baseLocalConfig,
+        edition: 'cloud',
+        cloudApiEndpoint: 'https://cloud.example.test',
+        nodeId: 'node-1',
+        nodeToken: 'tok-1',
+      },
+      { hostSessionBridge: { allowInVitest: true } },
+      { VITEST: 'true' },
+    )).toBeUndefined();
+
+    // Standalone local (no Cloud endpoint / issuer) skips cleanly
+    expect(resolveApiHostSessionBridgeConfig(
+      baseLocalConfig,
+      { hostSessionBridge: { allowInVitest: true, loadCredentialsImpl: () => null } },
+      { VITEST: 'true' },
+    )).toBeUndefined();
+
+    // Local self-hosted IdP (oidcIssuer origin matches solidBaseUrl origin) skips cleanly
+    expect(resolveApiHostSessionBridgeConfig(
+      { ...baseLocalConfig, oidcIssuer: 'http://localhost:3000/' },
+      { hostSessionBridge: { allowInVitest: true, loadCredentialsImpl: () => null } },
+      { VITEST: 'true' },
+    )).toBeUndefined();
+
+    // Disabled via option or env
+    expect(resolveApiHostSessionBridgeConfig(
+      {
+        ...baseLocalConfig,
+        cloudApiEndpoint: 'https://cloud.example.test',
+        nodeId: 'node-1',
+        nodeToken: 'tok-1',
+      },
+      { syncHostSessions: false, hostSessionBridge: { allowInVitest: true } },
+      { VITEST: 'true' },
+    )).toBeUndefined();
+    expect(resolveApiHostSessionBridgeConfig(
+      {
+        ...baseLocalConfig,
+        cloudApiEndpoint: 'https://cloud.example.test',
+        nodeId: 'node-1',
+        nodeToken: 'tok-1',
+      },
+      { hostSessionBridge: { allowInVitest: true } },
+      { VITEST: 'true', XPOD_SYNC_HOST_SESSIONS: '0' },
+    )).toBeUndefined();
+
+    // Skipped under VITEST unless opted in
+    expect(resolveApiHostSessionBridgeConfig(
+      {
+        ...baseLocalConfig,
+        cloudApiEndpoint: 'https://cloud.example.test',
+        nodeId: 'node-1',
+        nodeToken: 'tok-1',
+      },
+      {},
+      { VITEST: 'true' },
+    )).toBeUndefined();
+
+    // Local with Cloud node credentials
+    expect(resolveApiHostSessionBridgeConfig(
+      {
+        ...baseLocalConfig,
+        cloudApiEndpoint: 'https://cloud.example.test/api',
+        nodeId: 'node-1',
+        nodeToken: 'tok-1',
+        publicUrl: 'https://my-node.example.test/',
+      },
+      { hostSessionBridge: { allowInVitest: true } },
+      { VITEST: 'true' },
+    )).toEqual({
+      gatewayUrl: 'https://cloud.example.test',
+      deviceId: 'node-1',
+      auth: { type: 'node', nodeToken: 'tok-1' },
+    });
+
+    // Local with matching CLI login credentials (no nodeToken)
+    expect(resolveApiHostSessionBridgeConfig(
+      {
+        ...baseLocalConfig,
+        cloudApiEndpoint: 'https://cloud.example.test',
+        nodeId: 'node-cli-1',
+      },
+      {
+        hostSessionBridge: {
+          allowInVitest: true,
+          loadCredentialsImpl: () => ({
+            url: 'https://cloud.example.test/',
+            webId: 'https://cloud.example.test/alice/profile/card#me',
+            podUrl: 'https://cloud.example.test/alice/',
+            authType: 'client_credentials',
+            secrets: { clientId: 'cid', clientSecret: 'csec' },
+          }),
+        },
+      },
+      { VITEST: 'true' },
+    )).toEqual({
+      gatewayUrl: 'https://cloud.example.test',
+      deviceId: 'node-cli-1',
+      issuer: 'https://cloud.example.test/',
+      fallbackPodIri: 'https://cloud.example.test/alice/',
+    });
+  });
+
+  it('starts and stops the host-session bridge in startApiService for local+cloud and makes zero calls in standalone/cloud', async () => {
+    const apiServer = {
+      start: vi.fn().mockResolvedValue(undefined),
+      stop: vi.fn().mockResolvedValue(undefined),
+    };
+    const services: Record<string, unknown> = {
+      apiServer,
+      serviceTokenRepo: { registerToken: vi.fn() },
+      installedLocalRunExecution: undefined,
+      installedAcpDevices: undefined,
+    };
+    const container = {
+      register: vi.fn(),
+      resolve: vi.fn((name: string, options?: { allowUnregistered?: boolean }) => {
+        if (name in services) return services[name];
+        if (options?.allowUnregistered) return undefined;
+        throw new Error(`Unexpected resolve: ${name}`);
+      }),
+    };
+    mocked.createApiContainerMock.mockReturnValue(container);
+
+    const requestedUrls: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('/api/host-sessions/sync')) {
+        return new Response(JSON.stringify({ syncedCount: 1 }), { status: 200 });
+      }
+      if (url.includes('/api/host-sessions/device/jobs/next')) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+        });
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    const registry = new HostHarnessScannerRegistry().register({
+      id: 'codex',
+      displayName: 'Codex',
+      resumable: true,
+      scan: async () => [{
+        harnessId: 'codex',
+        harnessName: 'Codex',
+        nativeSessionId: 'api-cx-1',
+        title: 'API bridge session',
+        sourcePath: '/tmp/api-cx-1.jsonl',
+        status: 'completed',
+        resumable: true,
+        createdAt: '2026-12-28T01:00:00.000Z',
+        updatedAt: '2026-12-28T01:05:00.000Z',
+        messageCount: 1,
+      }],
+    });
+
+    // Standalone local -> zero requests
+    const standalone = await startApiService({
+      config: baseLocalConfig,
+      initializeLogger: false,
+      hostSessionBridge: {
+        allowInVitest: true,
+        fetchImpl,
+        hostSessionRegistry: registry,
+        loadCredentialsImpl: () => null,
+      },
+    });
+    await standalone.stop();
+    expect(requestedUrls).toEqual([]);
+
+    // Cloud edition -> zero requests even with node credentials
+    const cloud = await startApiService({
+      config: {
+        ...baseLocalConfig,
+        edition: 'cloud',
+        cloudApiEndpoint: 'https://cloud.example.test',
+        nodeId: 'node-cloud',
+        nodeToken: 'tok-cloud',
+      },
+      initializeLogger: false,
+      hostSessionBridge: {
+        allowInVitest: true,
+        fetchImpl,
+        hostSessionRegistry: registry,
+      },
+    });
+    await cloud.stop();
+    expect(requestedUrls).toEqual([]);
+
+    // Local + Cloud node credentials -> starts bridge and stops cleanly
+    const localCloud = await startApiService({
+      config: {
+        ...baseLocalConfig,
+        cloudApiEndpoint: 'https://cloud.example.test',
+        nodeId: 'node-local',
+        nodeToken: 'tok-local',
+        publicUrl: 'https://node-local.example.test/',
+      },
+      initializeLogger: false,
+      hostSessionBridge: {
+        allowInVitest: true,
+        fetchImpl,
+        hostSessionRegistry: registry,
+        hostSessionSyncIntervalMs: 60_000,
+      },
+    });
+    try {
+      await vi.waitFor(() => {
+        expect(requestedUrls.some((u) => u === 'https://cloud.example.test/api/host-sessions/sync')).toBe(true);
+        expect(requestedUrls.some((u) => u.startsWith('https://cloud.example.test/api/host-sessions/device/jobs/next'))).toBe(true);
+      }, { timeout: 5_000 });
+    } finally {
+      await localCloud.stop();
+    }
   });
 });
