@@ -46,9 +46,30 @@ import {
 } from './CloudGatewayModelsClient';
 import { resolvePublishedModelDescriptor, type GatewayCredentialCandidate, type GatewayModelProjection, type ModelRouter, type ModelRouteResult } from './routing/ModelRouter';
 import { WorkloadAdmissionUnavailable, type WorkloadAdmission } from './routing/WorkloadAdmission';
+import { TierCircuitBreaker, tierCircuitKey } from './routing/TierCircuitBreaker';
+import {
+  costFreeBlockedError,
+  DEFAULT_PRIVACY_BOUNDARY,
+  DEFAULT_ROUTING_POLICY,
+  isRetryableTierFault,
+  planTierCandidates,
+  privacyBoundaryError,
+  type TierCandidate,
+  type TieredRoutingContext,
+} from './routing/TieredModelRouter';
+import {
+  isModelGatewayAdvertisementFresh,
+  isVerifiedCloudTier1Route,
+  type EdgeNodeModelCapabilityAdvertisement,
+  type ModelGatewayModality,
+  type ModelIsolationMode,
+  type ModelRuntimeLicenseClass,
+} from '../../edge/model-gateway/types';
+import type { AccessRoute } from '../../edge/reachability/types';
 import { GATEWAY_CREDENTIAL_SELECTION_FIELDS } from './types';
 import type {
   GatewayEvent,
+  GatewayModelProtocol,
   GatewayProtocol,
   GatewayProtocolFrontend,
   GatewayRequest,
@@ -164,6 +185,72 @@ export interface AiGatewayServiceOptions {
    * prove an execution grant, which keeps every declared offering fail-closed.
    */
   executionGrants?: TaskExecutionGrantVerifier;
+  /** Optional provider of Tier-1 home edge node advertisements & verified control-plane routes. */
+  tierModelDirectory?: TierModelDirectory;
+  /** Optional shared circuit breaker for Tier-1 `(nodeId, modality)` fault tracking. */
+  tierCircuitBreaker?: TierCircuitBreaker;
+  /** Optional Tier-1 executor used by the outer cross-tier orchestrator. */
+  tier1Executor?: Tier1ModelExecutor;
+}
+
+export interface TierModelDirectorySnapshot {
+  advertisements: EdgeNodeModelCapabilityAdvertisement[];
+  /** Control-plane-verified routes keyed by `nodeId` (mandatory for Cloud-mode Tier 1). */
+  routesByNodeId?: ReadonlyMap<string, AccessRoute[]>;
+}
+
+export interface TierModelDirectory {
+  listForPrincipal(input: {
+    webId: string;
+    deployment: string;
+    auth?: AuthContext;
+  }): Promise<TierModelDirectorySnapshot>;
+}
+
+export interface Tier1ExecutionTarget {
+  nodeId: string;
+  modelId: string;
+  route?: AccessRoute;
+  advertisement: EdgeNodeModelCapabilityAdvertisement;
+  isolationMode?: ModelIsolationMode;
+  licenseClass?: ModelRuntimeLicenseClass;
+}
+
+export interface Tier1ModelExecutor {
+  executeChatStream?(input: {
+    target: Tier1ExecutionTarget;
+    auth: AuthContext;
+    protocol: GatewayProtocol;
+    request: GatewayRequest;
+    body: unknown;
+    signal?: AbortSignal;
+    invocationMetadata?: GatewayInvocationMetadata;
+  }): AsyncIterable<GatewayEvent>;
+  completeChat?(input: {
+    target: Tier1ExecutionTarget;
+    auth: AuthContext;
+    protocol: GatewayProtocol;
+    request: GatewayRequest;
+    body: unknown;
+    signal?: AbortSignal;
+    invocationMetadata?: GatewayInvocationMetadata;
+  }): Promise<Record<string, unknown>>;
+  transcribeAudio?(input: {
+    target: Tier1ExecutionTarget;
+    auth: AuthContext;
+    model: string;
+    file: File;
+    fields: Array<[string, string]>;
+    signal?: AbortSignal;
+    invocationMetadata?: GatewayInvocationMetadata;
+  }): Promise<{ status: number; contentType: string; body: Uint8Array; model: string }>;
+  synthesizeSpeech?(input: {
+    target: Tier1ExecutionTarget;
+    auth: AuthContext;
+    request: SpeechRequest;
+    signal?: AbortSignal;
+    invocationMetadata?: GatewayInvocationMetadata;
+  }): Promise<{ status: number; contentType: string; response: Response; model: string }>;
 }
 
 /**
@@ -203,6 +290,7 @@ export interface GatewayExecutionInput {
   body: unknown;
   signal?: AbortSignal;
   invocationMetadata?: GatewayInvocationMetadata;
+  routing?: TieredRoutingContext;
 }
 
 export interface GatewayExecution {
@@ -211,6 +299,11 @@ export interface GatewayExecution {
   request: GatewayRequest;
   route: ModelRouteResult;
   events: AsyncIterable<GatewayEvent>;
+  routingMeta?: {
+    policy: TieredRoutingContext['policy'];
+    tier: 'tier1' | 'tier2';
+    fallback: boolean;
+  };
 }
 
 export interface GatewayModelListItem extends GatewayModelProjection {}
@@ -250,6 +343,9 @@ export class AiGatewayService {
   private readonly builtin?: DeploymentBuiltinConnection;
   private readonly workloadAdmission?: WorkloadAdmission;
   private readonly executionGrants?: TaskExecutionGrantVerifier;
+  private readonly tierModelDirectory?: TierModelDirectory;
+  private readonly tierCircuitBreaker: TierCircuitBreaker;
+  private readonly tier1Executor?: Tier1ModelExecutor;
 
   public constructor(options: AiGatewayServiceOptions) {
     this.workloadAdmission = options.workloadAdmission;
@@ -265,6 +361,9 @@ export class AiGatewayService {
     this.cloudModels = options.cloudModels;
     this.builtin = options.builtin;
     this.executionGrants = options.executionGrants;
+    this.tierModelDirectory = options.tierModelDirectory;
+    this.tierCircuitBreaker = options.tierCircuitBreaker ?? new TierCircuitBreaker({ now: () => this.now().getTime() });
+    this.tier1Executor = options.tier1Executor;
     for (const frontend of options.frontends ?? [
       new ResponsesFrontend(),
       new MessagesFrontend(),
@@ -393,6 +492,80 @@ export class AiGatewayService {
     const frontend = this.frontend(input.protocol);
     const request = frontend.parseRequest(input.body);
     validateGatewayRequest(request, input.protocol);
+
+    const explicitCredentialId = explicitCredentialIdFor(request);
+    if (!explicitCredentialId && (this.tierModelDirectory || input.routing)) {
+      const routing = input.routing ?? {
+        policy: DEFAULT_ROUTING_POLICY,
+        privacy: DEFAULT_PRIVACY_BOUNDARY,
+      };
+      const snapshot = await this.loadTierDirectorySnapshot(principal.webId, input.auth);
+      const builtinHandles = this.builtinHandles(input.protocol, request);
+      const plan = planTierCandidates({
+        policy: routing.policy,
+        privacy: routing.privacy,
+        modality: 'chat',
+        requestedModel: request.model,
+        deployment: this.deployment,
+        advertisements: snapshot.advertisements,
+        availableRoutesByNodeId: snapshot.routesByNodeId,
+        circuitBreaker: this.tierCircuitBreaker,
+        now: this.now(),
+        tier2: { available: true, freeOrBuiltin: builtinHandles },
+      });
+      const executableCandidates = plan.candidates.filter((candidate) =>
+        candidate.tier === 'tier2'
+        || (candidate.tier === 'tier1' && Boolean(this.tier1Executor?.executeChatStream)));
+
+      if (executableCandidates.length === 0) {
+        if (routing.privacy === 'local-only') {
+          throw privacyBoundaryError('chat');
+        }
+        if (routing.policy === 'cost-free') {
+          throw costFreeBlockedError('chat');
+        }
+      } else {
+        const hasTier1Candidate = executableCandidates.some((candidate) => candidate.tier === 'tier1');
+        if (hasTier1Candidate) {
+          const firstCandidate = executableCandidates[0]!;
+          const routingMeta = {
+            policy: routing.policy,
+            tier: firstCandidate.tier === 'tier1' ? 'tier1' as const : 'tier2' as const,
+            fallback: false,
+          };
+          const initialRoute = firstCandidate.tier === 'tier1'
+            ? this.tier1Route(firstCandidate)
+            : this.tier2PlaceholderRoute(request.model);
+          return {
+            protocol: input.protocol,
+            frontend,
+            request,
+            route: initialRoute,
+            routingMeta,
+            events: this.executeAcrossTiersStream({
+              candidates: executableCandidates,
+              routing,
+              input,
+              principal,
+              frontend,
+              request,
+              routingMeta,
+            }),
+          };
+        }
+        // Only Tier 2 remains (privacy is guaranteed default; cost-free already verified builtin).
+      }
+    }
+
+    return this.executeTier2(input, principal, frontend, request);
+  }
+
+  private async executeTier2(
+    input: GatewayExecutionInput,
+    principal: { webId: string },
+    frontend: GatewayProtocolFrontend,
+    request: GatewayRequest,
+  ): Promise<GatewayExecution> {
     if (this.builtinHandles(input.protocol, request)) {
       return {
         protocol: input.protocol,
@@ -421,7 +594,7 @@ export class AiGatewayService {
         signal: input.signal,
       });
     } catch (error) {
-      if (!this.canForwardInferenceToCloud(error, input.auth, request)) {
+      if (!this.canForwardInferenceToCloud(error, input.auth, request, input.routing)) {
         throw error;
       }
       return {
@@ -457,12 +630,279 @@ export class AiGatewayService {
     };
   }
 
+  private async *executeAcrossTiersStream(params: {
+    candidates: readonly TierCandidate[];
+    routing: TieredRoutingContext;
+    input: GatewayExecutionInput;
+    principal: { webId: string };
+    frontend: GatewayProtocolFrontend;
+    request: GatewayRequest;
+    routingMeta: { policy: TieredRoutingContext['policy']; tier: 'tier1' | 'tier2'; fallback: boolean };
+  }): AsyncIterable<GatewayEvent> {
+    const { candidates, routing, input, principal, frontend, request, routingMeta } = params;
+    let firstClientEventEmitted = false;
+    let lastError: unknown;
+    let attempts = 0;
+
+    for (const candidate of candidates) {
+      if (input.signal?.aborted) {
+        throw abortError();
+      }
+      if (candidate.tier === 'tier1') {
+        const target = toTier1Target(candidate);
+        if (!target || !this.tier1Executor?.executeChatStream) {
+          continue;
+        }
+        const circuitKey = tierCircuitKey(target.nodeId, 'chat');
+        if (!this.tierCircuitBreaker.canAttempt(circuitKey)) {
+          continue;
+        }
+        const isFallback = attempts > 0;
+        attempts += 1;
+        let succeeded = false;
+        let failed = false;
+        try {
+          routingMeta.tier = 'tier1';
+          routingMeta.fallback = isFallback;
+          const upstream = this.tier1Executor.executeChatStream({
+            target,
+            auth: input.auth,
+            protocol: input.protocol,
+            request,
+            body: input.body,
+            signal: input.signal,
+            invocationMetadata: input.invocationMetadata,
+          });
+          for await (const event of upstream) {
+            if (input.signal?.aborted) {
+              throw abortError();
+            }
+            if (!firstClientEventEmitted) {
+              firstClientEventEmitted = true;
+            }
+            yield event;
+          }
+          succeeded = true;
+          this.tierCircuitBreaker.recordSuccess(circuitKey);
+          return;
+        } catch (error) {
+          failed = true;
+          if (input.signal?.aborted) {
+            this.tierCircuitBreaker.recordFailure(circuitKey, { aborted: true });
+            throw abortError();
+          }
+          const retryable = isRetryableTierFault(error, input.signal);
+          if (retryable) {
+            this.tierCircuitBreaker.recordFailure(circuitKey);
+          } else {
+            this.tierCircuitBreaker.releaseProbe(circuitKey);
+          }
+          // Never retry or fall back once a single client event has been emitted.
+          if (firstClientEventEmitted || !retryable) {
+            throw error;
+          }
+          lastError = error;
+          this.logger.warn(
+            `Tier 1 chat attempt failed on node=${target.nodeId}; evaluating next tier candidate`,
+          );
+        } finally {
+          if (!succeeded && !failed) {
+            this.tierCircuitBreaker.releaseProbe(circuitKey);
+          }
+        }
+        continue;
+      }
+
+      // tier === 'tier2'
+      if (routing.privacy === 'local-only') {
+        continue;
+      }
+      const isFallback = attempts > 0;
+      attempts += 1;
+      try {
+        routingMeta.tier = 'tier2';
+        routingMeta.fallback = isFallback;
+        const execution = await this.executeTier2(input, principal, frontend, request);
+        for await (const event of execution.events) {
+          if (input.signal?.aborted) {
+            throw abortError();
+          }
+          if (!firstClientEventEmitted) {
+            firstClientEventEmitted = true;
+          }
+          yield event;
+        }
+        return;
+      } catch (error) {
+        if (input.signal?.aborted) {
+          throw abortError();
+        }
+        const retryable = isRetryableTierFault(error, input.signal);
+        if (firstClientEventEmitted || !retryable) {
+          throw error;
+        }
+        lastError = error;
+      }
+    }
+
+    if (routing.privacy === 'local-only') {
+      throw privacyBoundaryError('chat');
+    }
+    if (routing.policy === 'cost-free') {
+      throw costFreeBlockedError('chat');
+    }
+    throw lastError ?? new GatewayProtocolError('No model tier available', {
+      code: 'no_model_available',
+      status: 503,
+    });
+  }
+
   public async complete(input: GatewayExecutionInput): Promise<Record<string, unknown>> {
     this.requireScope(input.auth, 'inference:write');
     const principal = this.requirePrincipal(input.auth);
     const frontend = this.frontend(input.protocol);
     const request = frontend.parseRequest(input.body);
     validateGatewayRequest(request, input.protocol);
+
+    const explicitCredentialId = explicitCredentialIdFor(request);
+    if (!explicitCredentialId && (this.tierModelDirectory || input.routing)) {
+      const routing = input.routing ?? {
+        policy: DEFAULT_ROUTING_POLICY,
+        privacy: DEFAULT_PRIVACY_BOUNDARY,
+      };
+      const snapshot = await this.loadTierDirectorySnapshot(principal.webId, input.auth);
+      const builtinHandles = this.builtinHandles(input.protocol, request);
+      const plan = planTierCandidates({
+        policy: routing.policy,
+        privacy: routing.privacy,
+        modality: 'chat',
+        requestedModel: request.model,
+        deployment: this.deployment,
+        advertisements: snapshot.advertisements,
+        availableRoutesByNodeId: snapshot.routesByNodeId,
+        circuitBreaker: this.tierCircuitBreaker,
+        now: this.now(),
+        tier2: { available: true, freeOrBuiltin: builtinHandles },
+      });
+      const executableCandidates = plan.candidates.filter((candidate) =>
+        candidate.tier === 'tier2'
+        || (candidate.tier === 'tier1' && Boolean(this.tier1Executor?.completeChat || this.tier1Executor?.executeChatStream)));
+
+      if (executableCandidates.length === 0) {
+        if (routing.privacy === 'local-only') {
+          throw privacyBoundaryError('chat');
+        }
+        if (routing.policy === 'cost-free') {
+          throw costFreeBlockedError('chat');
+        }
+      } else if (executableCandidates.some((candidate) => candidate.tier === 'tier1')) {
+        let lastError: unknown;
+        for (const candidate of executableCandidates) {
+          if (input.signal?.aborted) {
+            throw abortError();
+          }
+          if (candidate.tier === 'tier1') {
+            const target = toTier1Target(candidate);
+            if (!target) {
+              continue;
+            }
+            const circuitKey = tierCircuitKey(target.nodeId, 'chat');
+            if (!this.tierCircuitBreaker.canAttempt(circuitKey)) {
+              continue;
+            }
+            let settled = false;
+            try {
+              const result = this.tier1Executor?.completeChat
+                ? await this.tier1Executor.completeChat({
+                    target,
+                    auth: input.auth,
+                    protocol: input.protocol,
+                    request,
+                    body: input.body,
+                    signal: input.signal,
+                    invocationMetadata: input.invocationMetadata,
+                  })
+                : await this.aggregateTier1Stream(target, input, request);
+              settled = true;
+              this.tierCircuitBreaker.recordSuccess(circuitKey);
+              return result;
+            } catch (error) {
+              settled = true;
+              if (input.signal?.aborted) {
+                this.tierCircuitBreaker.recordFailure(circuitKey, { aborted: true });
+                throw abortError();
+              }
+              if (isRetryableTierFault(error, input.signal)) {
+                this.tierCircuitBreaker.recordFailure(circuitKey);
+                lastError = error;
+                continue;
+              }
+              this.tierCircuitBreaker.releaseProbe(circuitKey);
+              throw error;
+            } finally {
+              if (!settled) {
+                this.tierCircuitBreaker.releaseProbe(circuitKey);
+              }
+            }
+          }
+
+          if (routing.privacy === 'local-only') {
+            continue;
+          }
+          try {
+            return await this.completeTier2(input, principal, request);
+          } catch (error) {
+            if (input.signal?.aborted) {
+              throw abortError();
+            }
+            if (isRetryableTierFault(error, input.signal)) {
+              lastError = error;
+              continue;
+            }
+            throw error;
+          }
+        }
+        if (routing.privacy === 'local-only') {
+          throw privacyBoundaryError('chat');
+        }
+        if (routing.policy === 'cost-free') {
+          throw costFreeBlockedError('chat');
+        }
+        throw lastError ?? new GatewayProtocolError('No model tier available', {
+          code: 'no_model_available',
+          status: 503,
+        });
+      }
+    }
+
+    return this.completeTier2(input, principal, request);
+  }
+
+  private async aggregateTier1Stream(
+    target: Tier1ExecutionTarget,
+    input: GatewayExecutionInput,
+    request: GatewayRequest,
+  ): Promise<Record<string, unknown>> {
+    const events: GatewayEvent[] = [];
+    for await (const event of this.tier1Executor!.executeChatStream!({
+      target,
+      auth: input.auth,
+      protocol: input.protocol,
+      request,
+      body: input.body,
+      signal: input.signal,
+      invocationMetadata: input.invocationMetadata,
+    })) {
+      events.push(event);
+    }
+    return aggregateEvents(input.protocol, target.modelId, events, this.now());
+  }
+
+  private async completeTier2(
+    input: GatewayExecutionInput,
+    principal: { webId: string },
+    request: GatewayRequest,
+  ): Promise<Record<string, unknown>> {
     if (this.builtinHandles(input.protocol, request)) {
       return this.builtin!.completeJson({
         auth: input.auth,
@@ -485,7 +925,7 @@ export class AiGatewayService {
         signal: input.signal,
       });
     } catch (error) {
-      if (!this.canForwardInferenceToCloud(error, input.auth, request)) {
+      if (!this.canForwardInferenceToCloud(error, input.auth, request, input.routing)) {
         throw error;
       }
       return this.cloudModels!.completeJson({
@@ -514,6 +954,43 @@ export class AiGatewayService {
   }
 
   public async transcribeAudio(input: {
+    auth: AuthContext;
+    model: string;
+    file: File;
+    fields: Array<[string, string]>;
+    signal?: AbortSignal;
+    invocationMetadata?: GatewayInvocationMetadata;
+    routing?: TieredRoutingContext;
+  }): Promise<{ status: number; contentType: string; body: Uint8Array; model: string }> {
+    this.requireScope(input.auth, 'inference:write');
+    const principal = this.requirePrincipal(input.auth);
+
+    if (this.tierModelDirectory || input.routing) {
+      return this.executeAudioAcrossTiers({
+        modality: 'stt',
+        model: input.model,
+        auth: input.auth,
+        principal,
+        signal: input.signal,
+        routing: input.routing,
+        runTier1: this.tier1Executor?.transcribeAudio
+          ? (target) => this.tier1Executor!.transcribeAudio!({
+              target,
+              auth: input.auth,
+              model: input.model,
+              file: input.file,
+              fields: input.fields,
+              signal: input.signal,
+              invocationMetadata: input.invocationMetadata,
+            })
+          : undefined,
+        runTier2: () => this.transcribeAudioTier2(input),
+      });
+    }
+    return this.transcribeAudioTier2(input);
+  }
+
+  private async transcribeAudioTier2(input: {
     auth: AuthContext;
     model: string;
     file: File;
@@ -575,6 +1052,39 @@ export class AiGatewayService {
     request: SpeechRequest;
     signal?: AbortSignal;
     invocationMetadata?: GatewayInvocationMetadata;
+    routing?: TieredRoutingContext;
+  }): Promise<{ status: number; contentType: string; response: Response; model: string }> {
+    this.requireScope(input.auth, 'inference:write');
+    const principal = this.requirePrincipal(input.auth);
+
+    if (this.tierModelDirectory || input.routing) {
+      return this.executeAudioAcrossTiers({
+        modality: 'tts',
+        model: input.request.model,
+        auth: input.auth,
+        principal,
+        signal: input.signal,
+        routing: input.routing,
+        runTier1: this.tier1Executor?.synthesizeSpeech
+          ? (target) => this.tier1Executor!.synthesizeSpeech!({
+              target,
+              auth: input.auth,
+              request: input.request,
+              signal: input.signal,
+              invocationMetadata: input.invocationMetadata,
+            })
+          : undefined,
+        runTier2: () => this.synthesizeSpeechTier2(input),
+      });
+    }
+    return this.synthesizeSpeechTier2(input);
+  }
+
+  private async synthesizeSpeechTier2(input: {
+    auth: AuthContext;
+    request: SpeechRequest;
+    signal?: AbortSignal;
+    invocationMetadata?: GatewayInvocationMetadata;
   }): Promise<{ status: number; contentType: string; response: Response; model: string }> {
     const target = await this.resolveAudioTarget({
       auth: input.auth,
@@ -601,6 +1111,119 @@ export class AiGatewayService {
       response,
       model: target.route.model,
     };
+  }
+
+  private async executeAudioAcrossTiers<T>(params: {
+    modality: Extract<ModelGatewayModality, 'stt' | 'tts'>;
+    model: string;
+    auth: AuthContext;
+    principal: { webId: string };
+    signal?: AbortSignal;
+    routing?: TieredRoutingContext;
+    runTier1?: (target: Tier1ExecutionTarget) => Promise<T>;
+    runTier2: () => Promise<T>;
+  }): Promise<T> {
+    const routing = params.routing ?? {
+      policy: DEFAULT_ROUTING_POLICY,
+      privacy: DEFAULT_PRIVACY_BOUNDARY,
+    };
+    const snapshot = await this.loadTierDirectorySnapshot(params.principal.webId, params.auth);
+    const plan = planTierCandidates({
+      policy: routing.policy,
+      privacy: routing.privacy,
+      modality: params.modality,
+      requestedModel: params.model,
+      deployment: this.deployment,
+      advertisements: snapshot.advertisements,
+      availableRoutesByNodeId: snapshot.routesByNodeId,
+      circuitBreaker: this.tierCircuitBreaker,
+      now: this.now(),
+      tier2: { available: true, freeOrBuiltin: false },
+    });
+    const executableCandidates = plan.candidates.filter((candidate) =>
+      candidate.tier === 'tier2'
+      || (candidate.tier === 'tier1' && Boolean(params.runTier1)));
+
+    if (executableCandidates.length === 0) {
+      if (routing.privacy === 'local-only') {
+        throw privacyBoundaryError(params.modality);
+      }
+      if (routing.policy === 'cost-free') {
+        throw costFreeBlockedError(params.modality);
+      }
+      return params.runTier2();
+    }
+
+    let lastError: unknown;
+    for (const candidate of executableCandidates) {
+      if (params.signal?.aborted) {
+        throw abortError();
+      }
+      if (candidate.tier === 'tier1') {
+        const target = toTier1Target(candidate);
+        if (!target || !params.runTier1) {
+          continue;
+        }
+        const circuitKey = tierCircuitKey(target.nodeId, params.modality);
+        if (!this.tierCircuitBreaker.canAttempt(circuitKey)) {
+          continue;
+        }
+        let settled = false;
+        try {
+          const result = await params.runTier1(target);
+          settled = true;
+          this.tierCircuitBreaker.recordSuccess(circuitKey);
+          return result;
+        } catch (error) {
+          settled = true;
+          if (params.signal?.aborted) {
+            this.tierCircuitBreaker.recordFailure(circuitKey, { aborted: true });
+            throw abortError();
+          }
+          if (isRetryableTierFault(error, params.signal)) {
+            this.tierCircuitBreaker.recordFailure(circuitKey);
+            lastError = error;
+            this.logger.warn(
+              `Tier 1 ${params.modality} failed on node=${target.nodeId}; evaluating next tier candidate`,
+            );
+            continue;
+          }
+          this.tierCircuitBreaker.releaseProbe(circuitKey);
+          throw error;
+        } finally {
+          if (!settled) {
+            this.tierCircuitBreaker.releaseProbe(circuitKey);
+          }
+        }
+      }
+
+      if (routing.privacy === 'local-only') {
+        continue;
+      }
+      try {
+        return await params.runTier2();
+      } catch (error) {
+        if (params.signal?.aborted) {
+          throw abortError();
+        }
+        if (isRetryableTierFault(error, params.signal)) {
+          lastError = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    if (routing.privacy === 'local-only') {
+      throw privacyBoundaryError(params.modality);
+    }
+    if (routing.policy === 'cost-free') {
+      throw costFreeBlockedError(params.modality);
+    }
+    throw lastError ?? new GatewayProtocolError('No model tier available', {
+      code: 'no_model_available',
+      status: 503,
+    });
   }
 
   private async resolveAudioTarget(input: {
@@ -769,16 +1392,18 @@ export class AiGatewayService {
     this.requireScope(auth, 'models:read');
     const principal = this.requirePrincipal(auth);
     const builtin = this.builtin?.listModels() ?? [];
-    const [local, cloud] = await Promise.all([
+    const [local, cloud, tierSnapshot] = await Promise.all([
       this.router.listVisibleModels({
         webId: principal.webId,
         deployment: this.deployment,
         auth,
       }).then((models) => ({ ok: true as const, models }), (error: unknown) => ({ ok: false as const, error })),
       this.cloudModels?.listModels(auth) ?? [],
+      this.tierModelDirectory ? this.loadTierDirectorySnapshot(principal.webId, auth) : Promise.resolve(undefined),
     ]);
     const localModels = local.ok ? local.models : [];
-    const models = unionGatewayModelLists([...builtin, ...localModels], cloud);
+    const tier1Models = tierSnapshot ? this.projectTier1Models(tierSnapshot) : [];
+    const models = unionGatewayModelLists([...tier1Models, ...builtin, ...localModels], cloud);
     if (!local.ok) {
       if (models.length === 0 && !this.builtin) {
         throw local.error;
@@ -786,6 +1411,68 @@ export class AiGatewayService {
       this.logger.warn(`Pod-backed models unavailable; serving the available platform directory: ${safePodFailureCode(local.error)}`);
     }
     return this.qualifyModelList(models, builtin, localModels);
+  }
+
+  private async loadTierDirectorySnapshot(webId: string, auth: AuthContext): Promise<TierModelDirectorySnapshot> {
+    if (!this.tierModelDirectory) {
+      return { advertisements: [] };
+    }
+    try {
+      return await this.tierModelDirectory.listForPrincipal({
+        webId,
+        deployment: this.deployment,
+        auth,
+      });
+    } catch {
+      this.logger.warn('Tier 1 edge node capability directory unavailable; continuing without edge advertisements.');
+      return { advertisements: [] };
+    }
+  }
+
+  private projectTier1Models(snapshot: TierModelDirectorySnapshot): GatewayModelProjection[] {
+    const now = this.now();
+    const isCloud = this.deployment === 'cloud';
+    const projected: GatewayModelProjection[] = [];
+    for (const ad of snapshot.advertisements) {
+      if (!isModelGatewayAdvertisementFresh(ad, now)) {
+        continue;
+      }
+      if (isCloud) {
+        const routes = snapshot.routesByNodeId?.get(ad.nodeId) ?? [];
+        const allowedIds = ad.routeIds && ad.routeIds.length > 0 ? new Set(ad.routeIds) : undefined;
+        const hasVerifiedRoute = routes.some((route) =>
+          (!allowedIds || allowedIds.has(route.id)) && isVerifiedCloudTier1Route(route, now));
+        if (!hasVerifiedRoute) {
+          continue;
+        }
+      }
+      for (const model of ad.models) {
+        const health = model.health?.status ?? ad.health.status;
+        const latencyMs = model.health?.latencyMs ?? ad.health.latencyMs;
+        const capabilities = {
+          ...(model.modalities.includes('stt') ? { audioTranscriptions: true } : {}),
+          ...(model.modalities.includes('tts') ? { audioSpeech: true } : {}),
+          ...(model.modalities.includes('embedding') ? { embedding: true } : {}),
+        };
+        projected.push({
+          id: model.id,
+          object: 'model',
+          owned_by: `node:${ad.nodeId}`,
+          ...(model.contextWindow !== undefined ? { context_window: model.contextWindow } : {}),
+          ...(Object.keys(capabilities).length > 0 ? { capabilities } : {}),
+          ...(model.protocols && model.protocols.length > 0 ? { protocols: model.protocols as GatewayModelProtocol[] } : {}),
+          xpod_routing: {
+            tier: 'tier1',
+            online: ad.online,
+            health,
+            ...(latencyMs !== undefined ? { latency_ms: latencyMs } : {}),
+            node_id: ad.nodeId,
+            ...(model.isolationMode ? { isolation_mode: model.isolationMode } : {}),
+          },
+        });
+      }
+    }
+    return projected;
   }
 
   private qualifyModelList(
@@ -1428,7 +2115,14 @@ export class AiGatewayService {
     error: unknown,
     auth: AuthContext,
     request: GatewayRequest,
+    routing?: TieredRoutingContext,
   ): boolean {
+    if (routing?.privacy === 'local-only') {
+      return false;
+    }
+    if (routing?.policy === 'cost-free') {
+      return false;
+    }
     if (!this.cloudModels) {
       return false;
     }
@@ -1486,6 +2180,61 @@ export class AiGatewayService {
       },
       source: 'exact-model',
       failover: { allowedBeforeFirstEvent: false, committed: true, clientEventEmitted: false },
+    };
+  }
+
+  private tier1Route(candidate: TierCandidate): ModelRouteResult {
+    const modelId = candidate.modelId ?? 'tier1';
+    const nodeId = candidate.nodeId ?? 'edge';
+    const provider: ProviderDescriptor = {
+      id: `node:${nodeId}`,
+      label: `Edge Node ${nodeId}`,
+      authModes: ['local'],
+      protocols: ['chatCompletions', 'responses', 'anthropic'],
+      defaultBaseUrl: '',
+      safeBaseUrls: [],
+      capabilities: {},
+      models: [{ id: modelId }],
+    };
+    return {
+      provider,
+      model: modelId,
+      credential: {
+        id: `tier1:${nodeId}`,
+        credentialIri: `tier1:${nodeId}`,
+        provider: provider.id,
+        authMode: 'local',
+        enabled: true,
+      },
+      source: 'exact-model',
+      failover: { allowedBeforeFirstEvent: true, committed: false, clientEventEmitted: false },
+    };
+  }
+
+  private tier2PlaceholderRoute(model: string | undefined): ModelRouteResult {
+    const requested = model?.trim() || 'tier2';
+    const provider: ProviderDescriptor = {
+      id: 'tier2',
+      label: 'Tier 2',
+      authModes: ['apiKey'],
+      protocols: ['chatCompletions', 'responses', 'anthropic'],
+      defaultBaseUrl: '',
+      safeBaseUrls: [],
+      capabilities: {},
+      models: [{ id: requested }],
+    };
+    return {
+      provider,
+      model: requested,
+      credential: {
+        id: 'tier2-gateway',
+        credentialIri: 'tier2-gateway',
+        provider: 'tier2',
+        authMode: 'apiKey',
+        enabled: true,
+      },
+      source: 'exact-model',
+      failover: { allowedBeforeFirstEvent: true, committed: false, clientEventEmitted: false },
     };
   }
 
@@ -1968,6 +2717,20 @@ function anthropicUsage(usage: GatewayUsage | undefined): Record<string, number>
 
 function normalizeTokenCount(value: number | undefined): number {
   return Number.isFinite(value) && value !== undefined && value > 0 ? Math.floor(value) : 0;
+}
+
+function toTier1Target(candidate: TierCandidate): Tier1ExecutionTarget | undefined {
+  if (!candidate.nodeId || !candidate.modelId || !candidate.advertisement) {
+    return undefined;
+  }
+  return {
+    nodeId: candidate.nodeId,
+    modelId: candidate.modelId,
+    ...(candidate.route ? { route: candidate.route } : {}),
+    advertisement: candidate.advertisement,
+    ...(candidate.isolationMode ? { isolationMode: candidate.isolationMode } : {}),
+    ...(candidate.licenseClass ? { licenseClass: candidate.licenseClass } : {}),
+  };
 }
 
 function parseJsonOrString(value: string): unknown {

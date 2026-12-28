@@ -16,6 +16,13 @@ import { claudeAcpDescriptor } from './ClaudeAcpCapability';
 import { codexAcpDescriptor } from './CodexAcpCapability';
 import { ROUTINE_WORKSPACE_OPERATIONS, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
+import { loadOrGenerateDeviceId } from '../../provision/device-id';
+import {
+  createCliSessionAuthHeaders,
+  safeUrlOrigin,
+  startHostSessionBridge,
+  type HostSessionBridgeHandle,
+} from '../../runtime/host-session-bridge';
 
 /** The Pod announces new tasks; this covers the ones it misses. */
 const POLL_INTERVAL_MS = 15_000;
@@ -25,7 +32,7 @@ const CODEX_ADAPTER = 'codex-acp';
 const DEFAULT_CHOICE = 'default';
 
 const usage = [
-  'xpod worker                      Run tasks your Pod offers to this machine',
+  'xpod worker [--no-sync-sessions] Run tasks your Pod offers to this machine (syncs local host sessions by default)',
   'xpod worker allow <directory>    Approve a directory for Claude, or for Codex with --executor codex [--account <name>] [--workspace <URL>] [--model <id>] [--adapter <path>] [--cli <path>] [--node <path>] [--start-check <path>] [--proxy <URL>] [--routine read|work|default]',
   'xpod worker remove <directory>   Withdraw that approval',
   'xpod worker status               Show this machine\'s id and approved directories',
@@ -68,25 +75,30 @@ export async function runAgentWorkerCommand(args: string[], root = agentWorkerRo
     parsed = parseArgs({ args, allowPositionals: true, options: {
       account: { type: 'string' }, workspace: { type: 'string' }, model: { type: 'string' }, adapter: { type: 'string' }, cli: { type: 'string' },
       executor: { type: 'string' }, node: { type: 'string' }, 'start-check': { type: 'string' }, proxy: { type: 'string' }, routine: { type: 'string' },
+      'no-sync-sessions': { type: 'boolean' },
       help: { type: 'boolean' },
     } });
   } catch {
     throw new Error(`Unknown option\n${usage}`);
   }
-  const { values: { help, ...options }, positionals: [ action, directory, ...rest ] } = parsed;
+  const { values: { help, 'no-sync-sessions': noSyncSessions, ...options }, positionals: [ action, directory, ...rest ] } = parsed;
   if (help) {
     print(usage);
     return;
   }
   const hasOptions = Object.keys(options).length > 0;
-  if (action === undefined && !hasOptions) return runWorker(root);
-  if (action === 'status' && directory === undefined && !hasOptions) return printStatus(root);
-  if (action === 'allow' && directory !== undefined && rest.length === 0) return allowDirectory(root, directory, options);
-  if (action === 'remove' && directory !== undefined && rest.length === 0 && !hasOptions) return removeDirectory(root, directory);
+  if (action === undefined && !hasOptions) return runWorker(root, { syncSessions: !noSyncSessions });
+  if (action === 'status' && directory === undefined && !hasOptions && !noSyncSessions) return printStatus(root);
+  if (action === 'allow' && directory !== undefined && rest.length === 0 && !noSyncSessions) return allowDirectory(root, directory, options);
+  if (action === 'remove' && directory !== undefined && rest.length === 0 && !hasOptions && !noSyncSessions) return removeDirectory(root, directory);
   throw new Error(`Unknown command\n${usage}`);
 }
 
-async function runWorker(root: string): Promise<void> {
+export interface RunWorkerOptions {
+  syncSessions?: boolean;
+}
+
+async function runWorker(root: string, options: RunWorkerOptions = {}): Promise<void> {
   await privateRoot(root);
   const cancellation = new AbortController();
   const abort = () => cancellation.abort();
@@ -94,8 +106,34 @@ async function runWorker(root: string): Promise<void> {
   process.on('SIGTERM', abort);
   process.on('SIGHUP', abort);
   try {
-    const worker = await AgentWorker.open({ root: await realpath(root), login: await currentLogin(), report: print });
+    const resolvedRoot = await realpath(root);
+    const login = await currentLogin();
+    const worker = await AgentWorker.open({ root: resolvedRoot, login, report: print });
+    let bridge: HostSessionBridgeHandle | undefined;
     try {
+      const document = await readNativeAcpReviewDocument(resolvedRoot);
+      const deviceId = document?.deviceId ?? loadOrGenerateDeviceId(undefined, resolvedRoot);
+      const gatewayUrl = safeUrlOrigin(login.podIri);
+      if (gatewayUrl && deviceId) {
+        bridge = startHostSessionBridge({
+          gatewayUrl,
+          deviceId,
+          getAuthHeaders: createCliSessionAuthHeaders({
+            issuer: login.issuer,
+            expectedCredentialOrigin: safeUrlOrigin(login.issuer),
+            fallbackPodIri: login.podIri,
+            signal: cancellation.signal,
+          }),
+          syncHostSessions: options.syncSessions !== false,
+          signal: cancellation.signal,
+          logPrefix: 'Worker',
+          logger: {
+            info: message => print(message),
+            warn: message => print(message),
+            debug: () => undefined,
+          },
+        });
+      }
       print('Waiting for tasks. Press Ctrl+C to stop.');
       let failure: string | undefined;
       while (!cancellation.signal.aborted) {
@@ -111,6 +149,7 @@ async function runWorker(root: string): Promise<void> {
         await worker.waitForTasks(POLL_INTERVAL_MS, cancellation.signal);
       }
     } finally {
+      await bridge?.stop();
       await worker.close();
     }
   } finally {

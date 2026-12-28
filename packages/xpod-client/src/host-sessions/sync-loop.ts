@@ -9,6 +9,8 @@ import { sendHostSessionRequest, type HostSessionWorkerAuth } from './worker.js'
 export const HOST_SESSIONS_SYNC_PATH = '/api/host-sessions/sync';
 export const DEFAULT_HOST_SESSION_SYNC_INTERVAL_MS = 30_000;
 export const DEFAULT_HOST_SESSION_SYNC_LIMIT = 50;
+export const DEFAULT_HOST_SESSION_SYNC_BATCH_SIZE = 5;
+export const MAX_HOST_SESSION_SYNC_BATCH_SIZE = 20;
 export const DEFAULT_HOST_SESSION_SYNC_MAX_MESSAGES = 20;
 export const DEFAULT_HOST_SESSION_SYNC_TIMEOUT_MS = 90_000;
 export const DEFAULT_HOST_SESSION_SYNC_BACKOFF_BASE_MS = 5_000;
@@ -45,6 +47,7 @@ export interface HostSessionSyncLoopOptions {
   cwd?: string;
   harnessIds?: string[];
   limit?: number;
+  batchSize?: number;
   withMessages?: boolean;
   maxMessages?: number;
   intervalMs?: number;
@@ -96,6 +99,22 @@ export function sessionSyncFingerprintKey(
   session: Pick<HostHarnessSessionSummary, 'harnessId' | 'nativeSessionId'>,
 ): string {
   return `${session.harnessId}:${session.nativeSessionId}`;
+}
+
+export function normalizeHostSessionSyncBatchSize(value?: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_HOST_SESSION_SYNC_BATCH_SIZE;
+  }
+  return Math.min(MAX_HOST_SESSION_SYNC_BATCH_SIZE, Math.max(1, Math.floor(value)));
+}
+
+export function chunkHostSessions<T>(items: readonly T[], batchSize: number): T[][] {
+  const size = normalizeHostSessionSyncBatchSize(batchSize);
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
 }
 
 export function buildHostSessionSyncPayload(params: {
@@ -161,6 +180,7 @@ export async function runHostSessionSyncLoop(
   const intervalMs = Math.max(0, Math.floor(options.intervalMs ?? DEFAULT_HOST_SESSION_SYNC_INTERVAL_MS));
   const timeoutMs = Math.max(1_000, Math.floor(options.timeoutMs ?? DEFAULT_HOST_SESSION_SYNC_TIMEOUT_MS));
   const limit = Math.min(100, Math.max(1, Math.floor(options.limit ?? DEFAULT_HOST_SESSION_SYNC_LIMIT)));
+  const batchSize = normalizeHostSessionSyncBatchSize(options.batchSize);
   const maxMessages = Math.min(50, Math.max(1, Math.floor(options.maxMessages ?? DEFAULT_HOST_SESSION_SYNC_MAX_MESSAGES)));
   const withMessages = options.withMessages !== false;
   const backoffBaseMs = Math.max(1, Math.floor(options.backoffBaseMs ?? DEFAULT_HOST_SESSION_SYNC_BACKOFF_BASE_MS));
@@ -184,6 +204,9 @@ export async function runHostSessionSyncLoop(
     stats.cycles += 1;
     let nextWaitMs = intervalMs;
     let httpCalled = false;
+    let scannedCount = 0;
+    let skippedUnchanged = 0;
+    let cycleUploaded = 0;
 
     try {
       const scanned = await registry.scan({
@@ -197,9 +220,9 @@ export async function runHostSessionSyncLoop(
 
       if (options.signal?.aborted) break;
 
-      stats.scanned += scanned.length;
+      scannedCount = scanned.length;
+      stats.scanned += scannedCount;
       const changed: HostHarnessSessionSummary[] = [];
-      let skippedUnchanged = 0;
 
       for (const session of scanned) {
         const key = sessionSyncFingerprintKey(session);
@@ -215,75 +238,95 @@ export async function runHostSessionSyncLoop(
       if (changed.length === 0) {
         backoffMs = backoffBaseMs;
         options.onCycle?.({
-          scanned: scanned.length,
+          scanned: scannedCount,
           skippedUnchanged,
           uploaded: 0,
           httpCalled: false,
         });
       } else {
-        const payload = buildHostSessionSyncPayload({
-          deviceId,
-          hostId: options.hostId,
-          hostName: options.hostName,
-          hostname: hostnameImpl(),
-          syncedAt: nowImpl().toISOString(),
-          sessions: changed,
-        });
+        const hostname = hostnameImpl();
+        const chunks = chunkHostSessions(changed, batchSize);
+        let cycleError: string | undefined;
+        let cycleUnsupported404 = false;
 
-        stats.httpCalls += 1;
-        httpCalled = true;
-        const response = await sendHostSessionRequest(
-          fetchImpl,
-          syncUrl,
-          options.auth,
-          options.getAuthHeaders,
-          deviceId,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-            signal: combineSignals(options.signal, timeoutMs),
-          },
-        );
+        for (const chunk of chunks) {
+          if (options.signal?.aborted) break;
+          const payload = buildHostSessionSyncPayload({
+            deviceId,
+            hostId: options.hostId,
+            hostName: options.hostName,
+            hostname,
+            syncedAt: nowImpl().toISOString(),
+            sessions: chunk,
+          });
 
-        if (response.status === 404) {
-          stats.unsupported404 = true;
-          if (!logged404) {
-            logged404 = true;
-            options.onLog?.('Remote gateway does not expose host session sync (404); backing off.');
+          stats.httpCalls += 1;
+          httpCalled = true;
+          const response = await sendHostSessionRequest(
+            fetchImpl,
+            syncUrl,
+            options.auth,
+            options.getAuthHeaders,
+            deviceId,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+              signal: combineSignals(options.signal, timeoutMs),
+            },
+          );
+
+          if (response.status === 404) {
+            stats.unsupported404 = true;
+            cycleUnsupported404 = true;
+            if (!logged404) {
+              logged404 = true;
+              options.onLog?.('Remote gateway does not expose host session sync (404); backing off.');
+            }
+            break;
           }
+          if (!response.ok) {
+            stats.errors += 1;
+            cycleError = `HTTP ${response.status}`;
+            options.onLog?.(`Host session sync returned ${cycleError}; backing off.`);
+            break;
+          }
+
+          for (const session of chunk) {
+            fingerprints.set(sessionSyncFingerprintKey(session), sessionSyncFingerprint(session));
+          }
+          stats.uploaded += chunk.length;
+          cycleUploaded += chunk.length;
+        }
+
+        if (options.signal?.aborted) break;
+
+        if (cycleUnsupported404) {
           nextWaitMs = Math.min(backoffMaxMs, Math.max(backoffMs, intervalMs));
           backoffMs = Math.min(backoffMaxMs, backoffMs * 2);
           options.onCycle?.({
-            scanned: scanned.length,
+            scanned: scannedCount,
             skippedUnchanged,
-            uploaded: 0,
+            uploaded: cycleUploaded,
             httpCalled: true,
             unsupported404: true,
           });
-        } else if (!response.ok) {
-          stats.errors += 1;
-          const errMsg = `HTTP ${response.status}`;
-          options.onLog?.(`Host session sync returned ${errMsg}; backing off.`);
+        } else if (cycleError) {
           nextWaitMs = Math.min(backoffMaxMs, Math.max(backoffMs, intervalMs));
           backoffMs = Math.min(backoffMaxMs, backoffMs * 2);
           options.onCycle?.({
-            scanned: scanned.length,
+            scanned: scannedCount,
             skippedUnchanged,
-            uploaded: 0,
+            uploaded: cycleUploaded,
             httpCalled: true,
-            error: errMsg,
+            error: cycleError,
           });
         } else {
           backoffMs = backoffBaseMs;
-          for (const session of changed) {
-            fingerprints.set(sessionSyncFingerprintKey(session), sessionSyncFingerprint(session));
-          }
-          stats.uploaded += changed.length;
           options.onCycle?.({
-            scanned: scanned.length,
+            scanned: scannedCount,
             skippedUnchanged,
-            uploaded: changed.length,
+            uploaded: cycleUploaded,
             httpCalled: true,
           });
         }
@@ -296,9 +339,9 @@ export async function runHostSessionSyncLoop(
       nextWaitMs = Math.min(backoffMaxMs, Math.max(backoffMs, intervalMs));
       backoffMs = Math.min(backoffMaxMs, backoffMs * 2);
       options.onCycle?.({
-        scanned: 0,
-        skippedUnchanged: 0,
-        uploaded: 0,
+        scanned: scannedCount,
+        skippedUnchanged,
+        uploaded: cycleUploaded,
         httpCalled,
         error: errMsg,
       });

@@ -1,5 +1,6 @@
 import type { ServerResponse } from 'node:http';
 import { parsePublicRouteState, publicRouteIssues } from '../../edge/reachability/PublicRouteState';
+import { validateModelGatewayAdvertisement } from '../../edge/model-gateway/types';
 import { getLoggerFor } from 'global-logger-factory';
 import type { AuthenticatedRequest } from '../middleware/AuthMiddleware';
 import type { ApiServer } from '../ApiServer';
@@ -57,7 +58,12 @@ export function registerEdgeNodeSignalRoutes(server: ApiServer, options: EdgeNod
     try {
       // Get current metadata to merge
       const existing = await repo.getNodeMetadata(nodeId);
-      let metadata = mergeMetadata(existing?.metadata ?? {}, payload, now);
+      const merged = mergeMetadata(existing?.metadata ?? {}, payload, now, nodeId);
+      const metadata = merged.metadata;
+      const modelGatewayIssue = merged.modelGatewayIssue;
+      if (modelGatewayIssue) {
+        logger.warn(`Dropped invalid modelGateway advertisement from node ${nodeId}: ${modelGatewayIssue}`);
+      }
 
       // 从 DB connectivity 列注入 subdomain/ipv4，供 dnsCoordinator 使用
       const connectivityInfo = await repo.getNodeConnectivityInfo(nodeId);
@@ -114,7 +120,10 @@ export function registerEdgeNodeSignalRoutes(server: ApiServer, options: EdgeNod
 
       logger.debug(`Signal received from node ${nodeId}`);
 
-      const issues = publicRouteIssues(parsePublicRouteState(metadata.publicRoute));
+      const issues: Array<{ code: string; message: string }> = [
+        ...publicRouteIssues(parsePublicRouteState(metadata.publicRoute)),
+        ...(modelGatewayIssue ? [{ code: 'invalid_model_gateway_advertisement', message: modelGatewayIssue }] : []),
+      ];
       sendJson(response, 200, {
         status: 'ok',
         nodeId,
@@ -139,7 +148,8 @@ function mergeMetadata(
   previous: Record<string, unknown>,
   payload: Record<string, unknown>,
   now: Date,
-): Record<string, unknown> {
+  nodeId: string,
+): { metadata: Record<string, unknown>; modelGatewayIssue?: string } {
   const next: Record<string, unknown> = { ...previous };
   next.lastHeartbeatAt = now.toISOString();
 
@@ -174,7 +184,56 @@ function mergeMetadata(
     next.routes = routes;
   }
 
-  return next;
+  // Validate ephemeral AI capability advertisement strictly and bind it to the
+  // authenticated nodeId + server clock. Never persist raw unvalidated payloads.
+  const payloadCaps = isRecord(payload.capabilities) ? payload.capabilities : undefined;
+  const nestedCaps = isRecord(nestedMetadata?.capabilities) ? nestedMetadata.capabilities : undefined;
+  const previousCaps = isRecord(previous.capabilities) ? previous.capabilities : undefined;
+  const incomingModelGateway = payload.modelGateway !== undefined
+    ? payload.modelGateway
+    : payloadCaps?.modelGateway !== undefined
+      ? payloadCaps.modelGateway
+      : nestedMetadata?.modelGateway !== undefined
+        ? nestedMetadata.modelGateway
+        : nestedCaps?.modelGateway;
+
+  delete next.modelGateway;
+  let modelGatewayIssue: string | undefined;
+
+  if (incomingModelGateway !== undefined) {
+    const baseCaps = isRecord(next.capabilities)
+      ? { ...next.capabilities }
+      : previousCaps
+        ? { ...previousCaps }
+        : {};
+    delete baseCaps.modelGateway;
+
+    const validated = validateModelGatewayAdvertisement(incomingModelGateway, { nodeId, now });
+    if (validated.ok) {
+      baseCaps.modelGateway = validated.value;
+      next.capabilities = baseCaps;
+    } else {
+      modelGatewayIssue = validated.reason;
+      if (Object.keys(baseCaps).length > 0) {
+        next.capabilities = baseCaps;
+      } else {
+        delete next.capabilities;
+      }
+    }
+  } else if (isRecord(next.capabilities) && next.capabilities.modelGateway !== undefined) {
+    const baseCaps = { ...next.capabilities };
+    delete baseCaps.modelGateway;
+    if (previousCaps?.modelGateway !== undefined) {
+      baseCaps.modelGateway = previousCaps.modelGateway;
+    }
+    if (Object.keys(baseCaps).length > 0) {
+      next.capabilities = baseCaps;
+    } else {
+      delete next.capabilities;
+    }
+  }
+
+  return { metadata: next, ...(modelGatewayIssue ? { modelGatewayIssue } : {}) };
 }
 
 function normalizeRouteArray(value: unknown): Record<string, unknown>[] {
