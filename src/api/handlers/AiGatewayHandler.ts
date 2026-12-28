@@ -16,6 +16,10 @@ import {
 } from '../ai-gateway/audio';
 import { LOCAL_EXECUTION_PROOF_HEADER } from '../ai-gateway/auth/LocalExecutionProof';
 import { readGatewayInvocationMetadata } from '../ai-gateway/InvocationMetadata';
+import {
+  parseTieredRoutingHeaders,
+  type RoutingPolicyId,
+} from '../ai-gateway/routing/TieredModelRouter';
 import { retryAfterHeaderValue } from '../../util/retry-after';
 import {
   hashTaskModelDiagnosticSession,
@@ -57,6 +61,9 @@ interface InferenceLogSummary {
   events?: number;
   finishReason?: string;
   usage?: GatewayUsage;
+  routingPolicy?: RoutingPolicyId;
+  tier?: 'tier1' | 'tier2';
+  fallback?: boolean;
 }
 
 interface InferenceStreamOutcome {
@@ -129,6 +136,7 @@ export class AiGatewayHandler {
 
     try {
       const metadata = readGatewayInvocationMetadata(request.headers, request.rawHeaders);
+      const routing = parseTieredRoutingHeaders(request.headers, request.rawHeaders);
       const proof = request.headers[LOCAL_EXECUTION_PROOF_HEADER];
       const provesExecution = request.auth?.type === 'solid' && typeof proof === 'string' && metadata.sessionId;
       const auth = provesExecution
@@ -146,6 +154,7 @@ export class AiGatewayHandler {
           body: requestBody,
           signal: controller.signal,
           invocationMetadata,
+          ...(routing ? { routing } : {}),
         });
         sendJson(response, 200, result);
         this.logInference({
@@ -156,6 +165,7 @@ export class AiGatewayHandler {
           outcome: 'completed',
           finishReason: readResultFinishReason(result),
           usage: readResultUsage(result),
+          routingPolicy: routing?.policy,
         });
         return;
       }
@@ -166,6 +176,7 @@ export class AiGatewayHandler {
         body: requestBody,
         signal: controller.signal,
         invocationMetadata,
+        ...(routing ? { routing } : {}),
       });
       // The stream envelope reports the publicly resolved model, never the
       // caller-supplied alias used for routing. `request.model` is the resolved
@@ -174,7 +185,16 @@ export class AiGatewayHandler {
         model: execution.route?.model ?? execution.request?.model,
         includeUsage: execution.request?.includeUsage === true,
       });
-      this.logInference({ protocol, model, stream: true, startedAt, ...outcome });
+      this.logInference({
+        protocol,
+        model,
+        stream: true,
+        startedAt,
+        routingPolicy: execution.routingMeta?.policy ?? routing?.policy,
+        tier: execution.routingMeta?.tier,
+        fallback: execution.routingMeta?.fallback,
+        ...outcome,
+      });
       if (outcome.failure) {
         this.logTaskGatewayFailure(correlationHash, response, protocol, startedAt, true, outcome.failure);
       }
@@ -218,6 +238,7 @@ export class AiGatewayHandler {
     try {
       const parsed = await parseTranscriptionMultipart(bodyResult.value, headerString(request.headers['content-type']));
       const invocationMetadata = readGatewayInvocationMetadata(request.headers, request.rawHeaders);
+      const routing = parseTieredRoutingHeaders(request.headers, request.rawHeaders);
       const result = await this.service.transcribeAudio({
         auth: request.auth!,
         model: parsed.model,
@@ -225,6 +246,7 @@ export class AiGatewayHandler {
         fields: parsed.fields,
         signal: controller.signal,
         invocationMetadata,
+        ...(routing ? { routing } : {}),
       });
       response.statusCode = result.status;
       response.setHeader('Content-Type', result.contentType);
@@ -264,11 +286,13 @@ export class AiGatewayHandler {
     try {
       const speechRequest = parseSpeechRequest(bodyResult.value);
       const invocationMetadata = readGatewayInvocationMetadata(request.headers, request.rawHeaders);
+      const routing = parseTieredRoutingHeaders(request.headers, request.rawHeaders);
       const result = await this.service.synthesizeSpeech({
         auth: request.auth!,
         request: speechRequest,
         signal: controller.signal,
         invocationMetadata,
+        ...(routing ? { routing } : {}),
       });
       const bytes = await streamResponseBody(response, result.response, controller.signal, {
         status: result.status,
@@ -452,6 +476,15 @@ export class AiGatewayHandler {
     const usage = formatUsage(summary.usage);
     if (usage) {
       fields.push(`usage=${usage}`);
+    }
+    if (summary.routingPolicy) {
+      fields.push(`routingPolicy=${summary.routingPolicy}`);
+    }
+    if (summary.tier) {
+      fields.push(`tier=${summary.tier}`);
+    }
+    if (summary.fallback !== undefined) {
+      fields.push(`fallback=${summary.fallback}`);
     }
     this.logger.info(`AI Gateway inference ${fields.join(' ')}`);
   }
