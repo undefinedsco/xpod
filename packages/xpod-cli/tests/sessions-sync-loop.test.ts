@@ -1,6 +1,9 @@
 import { expect, test } from 'bun:test';
 import {
+  DEFAULT_HOST_SESSION_SYNC_BATCH_SIZE,
   HostHarnessScannerRegistry,
+  MAX_HOST_SESSION_SYNC_BATCH_SIZE,
+  normalizeHostSessionSyncBatchSize,
   runHostSessionSyncLoop,
   type HostHarnessSessionScanner,
   type HostHarnessSessionSummary,
@@ -113,4 +116,106 @@ test('runHostSessionSyncLoop handles 404 gracefully and stops cleanly on abort',
   expect(stats.httpCalls).toBe(1);
   expect(stats.uploaded).toBe(0);
   expect(logs.some((l) => l.includes('404'))).toBe(true);
+});
+
+test('runHostSessionSyncLoop chunks changed sessions and commits fingerprints per chunk on partial failure', async () => {
+  expect(DEFAULT_HOST_SESSION_SYNC_BATCH_SIZE).toBe(5);
+  expect(normalizeHostSessionSyncBatchSize(0)).toBe(1);
+  expect(normalizeHostSessionSyncBatchSize(99)).toBe(MAX_HOST_SESSION_SYNC_BATCH_SIZE);
+  expect(normalizeHostSessionSyncBatchSize(undefined)).toBe(DEFAULT_HOST_SESSION_SYNC_BATCH_SIZE);
+
+  const sessions = Array.from({ length: 12 }, (_, idx) => makeSession({
+    nativeSessionId: `cx-chunk-${idx + 1}`,
+    updatedAt: new Date(Date.parse('2026-12-26T01:00:00.000Z') + idx * 1000).toISOString(),
+  }));
+  const registry = new HostHarnessScannerRegistry().register({
+    id: 'codex',
+    displayName: 'Codex',
+    resumable: true,
+    scan: async () => sessions,
+  });
+
+  const fingerprints = new Map<string, string>();
+  const batchSizes: number[] = [];
+  const cycles: HostSessionSyncCycleResult[] = [];
+  let callIndex = 0;
+
+  // Cycle 1: chunks [5, 5, 2]; chunk #3 returns HTTP 504 -> first 10 stay committed!
+  // Cycle 2: retries only the remaining 2 sessions and succeeds.
+  // Cycle 3: all 12 unchanged -> 0 HTTP requests.
+  const stats = await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-chunk',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry,
+    fingerprints,
+    intervalMs: 1,
+    maxCycles: 3,
+    sleepImpl: async () => undefined,
+    fetchImpl: (async (_url, init) => {
+      callIndex += 1;
+      const body = JSON.parse(String(init?.body));
+      batchSizes.push(body.sessions.length);
+      if (callIndex === 3) {
+        return new Response('Gateway Timeout', { status: 504 });
+      }
+      return new Response(JSON.stringify({ syncedCount: body.sessions.length }), { status: 200 });
+    }) as typeof fetch,
+    onCycle: (cycle) => cycles.push(cycle),
+  });
+
+  expect(batchSizes).toEqual([5, 5, 2, 2]);
+  expect(fingerprints.size).toBe(12);
+  expect(stats.cycles).toBe(3);
+  expect(stats.httpCalls).toBe(4);
+  expect(stats.uploaded).toBe(12);
+  expect(stats.errors).toBe(1);
+  expect(cycles[0]).toMatchObject({ scanned: 12, skippedUnchanged: 0, uploaded: 10, httpCalled: true, error: 'HTTP 504' });
+  expect(cycles[1]).toMatchObject({ scanned: 12, skippedUnchanged: 10, uploaded: 2, httpCalled: true });
+  expect(cycles[2]).toMatchObject({ scanned: 12, skippedUnchanged: 12, uploaded: 0, httpCalled: false });
+});
+
+test('runHostSessionSyncLoop preserves partial uploaded count when a later chunk throws', async () => {
+  const sessions = Array.from({ length: 7 }, (_, idx) => makeSession({
+    nativeSessionId: `cx-throw-${idx + 1}`,
+    updatedAt: new Date(Date.parse('2026-12-26T02:00:00.000Z') + idx * 1000).toISOString(),
+  }));
+  const registry = new HostHarnessScannerRegistry().register({
+    id: 'codex',
+    displayName: 'Codex',
+    resumable: true,
+    scan: async () => sessions,
+  });
+
+  const fingerprints = new Map<string, string>();
+  const cycles: HostSessionSyncCycleResult[] = [];
+  let callIndex = 0;
+
+  const stats = await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-throw',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry,
+    fingerprints,
+    batchSize: 5,
+    once: true,
+    fetchImpl: (async (_url, init) => {
+      callIndex += 1;
+      if (callIndex === 2) {
+        throw new Error('socket hang up Bearer secret-in-err');
+      }
+      const body = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ syncedCount: body.sessions.length }), { status: 200 });
+    }) as typeof fetch,
+    onCycle: (cycle) => cycles.push(cycle),
+  });
+
+  expect(fingerprints.size).toBe(5);
+  expect(stats.uploaded).toBe(5);
+  expect(stats.httpCalls).toBe(2);
+  expect(stats.errors).toBe(1);
+  expect(cycles[0]?.scanned).toBe(7);
+  expect(cycles[0]?.uploaded).toBe(5);
+  expect(cycles[0]?.httpCalled).toBe(true);
+  expect(cycles[0]?.error).toContain('Bearer [REDACTED]');
 });
