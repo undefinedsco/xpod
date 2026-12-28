@@ -15,9 +15,12 @@ import {
   type StoredCredentials,
 } from '@undefineds.co/xpod-client';
 import {
+  checkSessionActiveWrite,
+  chunkHostSessions,
   createDefaultContinuationRegistry,
   createDefaultHostHarnessRegistry,
   DEFAULT_ACTIVE_WITHIN_SECONDS,
+  DEFAULT_HOST_SESSION_SYNC_BATCH_SIZE,
   DEFAULT_MAX_MESSAGES,
   DEFAULT_SCAN_LIMIT,
   DEFAULT_WORKER_MAX_CONCURRENT,
@@ -71,6 +74,7 @@ export interface SessionsSyncOptions extends HostSessionsClientDeps {
   harness?: string;
   cwd?: string;
   limit?: number;
+  batchSize?: number;
   withMessages?: boolean;
   metadataOnly?: boolean;
   maxMessages?: number;
@@ -163,6 +167,7 @@ export interface SessionsSyncResult {
   scanned: number;
   skippedUnchanged: number;
   uploaded: number;
+  batches?: number;
   url?: string;
   podUrl?: string;
   sessions: HostHarnessSessionSummary[];
@@ -473,31 +478,38 @@ export async function executeSessionsSync(options: SessionsSyncOptions = {}): Pr
   }
 
   const target = await resolveStrictGatewayTarget(options, options.url, options.podUrl);
-  const batch: HostHarnessSyncBatch = {
-    hostId,
-    hostName,
-    deviceId,
-    syncedAt,
-    sessions: changed,
-  };
+  const chunks = chunkHostSessions(changed, options.batchSize ?? DEFAULT_HOST_SESSION_SYNC_BATCH_SIZE);
+  let lastServerResult: unknown;
+  let uploaded = 0;
 
-  const serverResult = await callGatewayJson(
-    target.fetchImpl,
-    `${target.origin}${HOST_SESSIONS_SYNC_PATH}`,
-    target.token,
-    target.podUrl,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(batch),
-      ...(options.signal ? { signal: options.signal } : {}),
-    },
-  );
+  for (const chunk of chunks) {
+    const batch: HostHarnessSyncBatch = {
+      hostId,
+      hostName,
+      deviceId,
+      syncedAt,
+      sessions: chunk,
+    };
 
-  if (fingerprints) {
-    for (const session of changed) {
-      fingerprints.set(sessionFingerprintKey(session), sessionFingerprint(session));
+    lastServerResult = await callGatewayJson(
+      target.fetchImpl,
+      `${target.origin}${HOST_SESSIONS_SYNC_PATH}`,
+      target.token,
+      target.podUrl,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(batch),
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+    );
+
+    if (fingerprints) {
+      for (const session of chunk) {
+        fingerprints.set(sessionFingerprintKey(session), sessionFingerprint(session));
+      }
     }
+    uploaded += chunk.length;
   }
 
   return {
@@ -508,11 +520,12 @@ export async function executeSessionsSync(options: SessionsSyncOptions = {}): Pr
     dryRun: false,
     scanned: scanned.length,
     skippedUnchanged,
-    uploaded: changed.length,
+    uploaded,
+    batches: chunks.length,
     url: target.origin,
     podUrl: target.podUrl,
     sessions: changed,
-    serverResult,
+    serverResult: lastServerResult,
   };
 }
 

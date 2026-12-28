@@ -173,7 +173,8 @@ export function startCommand(store: ModuleStore): CommandModule {
       .option('host', { type: 'string', default: '127.0.0.1', description: 'Bind host interface' })
       .option('mode', { type: 'string', choices: ['local', 'cloud'], default: 'local', description: 'Deployment edition profile' })
       .option('data', { type: 'string', default: path.join(homedir(), '.xpod', 'data'), description: 'Local data directory' })
-      .option('oidcIssuer', { type: 'string', description: 'External Solid OIDC issuer URL' }),
+      .option('oidcIssuer', { type: 'string', description: 'External Solid OIDC issuer URL' })
+      .option('sync-sessions', { type: 'boolean', default: true, description: 'Scan and sync local host harness sessions to Cloud Pod (use --no-sync-sessions to disable)' }),
     handler: async argv => {
       const mode = argv.mode as 'local' | 'cloud';
       const ids = argv.modules as string[];
@@ -214,6 +215,7 @@ export function startCommand(store: ModuleStore): CommandModule {
             ...provisionedRuntimeEnv({ ...provisioned, oidcIssuer: externalOidcIssuer }),
             CSS_IDENTITY_DB_URL: databases.identityDbUrl, CSS_USAGE_DB_URL: databases.usageDbUrl,
             CSS_SPARQL_ENDPOINT: databases.sparqlEndpoint, CSS_RDF_INDEX_PATH: databases.rdfIndexPath,
+            ...(id === 'api' && argv['sync-sessions'] === false ? { XPOD_SYNC_HOST_SESSIONS: '0' } : {}),
           };
           const css = id === 'css' ? createCssChildRuntimeConfig({
             configPath: path.join(module.cwd, 'config', `${mode}.json`),

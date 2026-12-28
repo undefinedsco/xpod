@@ -5,8 +5,10 @@ import * as path from 'node:path';
 import type { CliAuthContext, StoredCredentials } from '@undefineds.co/xpod-client';
 import {
   createDefaultHostHarnessRegistry,
+  HostHarnessScannerRegistry,
   redactSecrets,
   sanitizeText,
+  type HostHarnessSessionSummary,
 } from '../src/lib/host-sessions';
 import {
   executeSessionsList,
@@ -569,5 +571,135 @@ describe('sessions sync & list CLI contracts', () => {
     expect(postedBody.sessions[0].executorId).toBe('claude-acp');
     expect(postedBody.sessions[0].cwd).toBe('/repo/x');
     expect(postedBody.sessions[0].gitBranch).toBe('staging');
+  });
+
+  it('chunks one-shot executeSessionsSync uploads and commits fingerprints per succeeded chunk', async () => {
+    const sessions: HostHarnessSessionSummary[] = Array.from({ length: 12 }, (_, idx) => ({
+      harnessId: 'codex',
+      harnessName: 'Codex',
+      nativeSessionId: `one-shot-${idx + 1}`,
+      title: `Session ${idx + 1}`,
+      sourcePath: `/tmp/one-shot-${idx + 1}.jsonl`,
+      status: 'completed',
+      resumable: true,
+      createdAt: '2026-12-26T01:00:00.000Z',
+      updatedAt: new Date(Date.parse('2026-12-26T01:00:00.000Z') + idx * 1000).toISOString(),
+      messageCount: 1,
+    }));
+    const registry = new HostHarnessScannerRegistry().register({
+      id: 'codex',
+      displayName: 'Codex',
+      resumable: true,
+      scan: async () => sessions,
+    });
+
+    const chunkSizes: number[] = [];
+    const fingerprints = new Map<string, string>();
+    let call = 0;
+
+    await expect(executeSessionsSync({
+      registry,
+      fingerprints,
+      env: {},
+      loadCredentialsImpl: () => fakeCreds('https://stored-issuer.example'),
+      requireAuthContextImpl: async () => fakeAuth(),
+      fetchImpl: async (_input, init) => {
+        call += 1;
+        const body = JSON.parse(String(init?.body));
+        chunkSizes.push(body.sessions.length);
+        if (call === 3) {
+          return new Response(JSON.stringify({ error: 'Gateway timeout' }), { status: 504 });
+        }
+        return new Response(JSON.stringify({ syncedCount: body.sessions.length }), { status: 200 });
+      },
+    })).rejects.toThrow('504');
+
+    expect(chunkSizes).toEqual([5, 5, 2]);
+    // Chunks #1 and #2 stay committed; chunk #3 remains pending
+    expect(fingerprints.size).toBe(10);
+
+    const retrySizes: number[] = [];
+    const retryResult = await executeSessionsSync({
+      registry,
+      fingerprints,
+      env: {},
+      loadCredentialsImpl: () => fakeCreds('https://stored-issuer.example'),
+      requireAuthContextImpl: async () => fakeAuth(),
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body));
+        retrySizes.push(body.sessions.length);
+        return new Response(JSON.stringify({ syncedCount: body.sessions.length }), { status: 200 });
+      },
+    });
+
+    expect(retrySizes).toEqual([2]);
+    expect(retryResult.skippedUnchanged).toBe(10);
+    expect(retryResult.uploaded).toBe(2);
+    expect(retryResult.batches).toBe(1);
+    expect(fingerprints.size).toBe(12);
+  });
+});
+
+describe('harness-balanced multi-scanner selection', () => {
+  it('round-robins across non-empty harnesses under a tight limit and sorts final selection newest-first', async () => {
+    const makeBatch = (harnessId: 'antigravity' | 'claude-code' | 'codex', count: number, baseMs: number) =>
+      Array.from({ length: count }, (_, idx): HostHarnessSessionSummary => ({
+        harnessId,
+        harnessName: harnessId,
+        nativeSessionId: `${harnessId}-${idx + 1}`,
+        title: `${harnessId} ${idx + 1}`,
+        sourcePath: `/tmp/${harnessId}-${idx + 1}.jsonl`,
+        status: 'completed',
+        resumable: true,
+        createdAt: new Date(baseMs - idx * 60_000).toISOString(),
+        updatedAt: new Date(baseMs - idx * 60_000).toISOString(),
+        messageCount: 1,
+      }));
+
+    // Antigravity has 20 strictly newer sessions; Claude Code & Codex are older.
+    const registry = new HostHarnessScannerRegistry()
+      .register({
+        id: 'claude-code',
+        displayName: 'Claude Code',
+        resumable: true,
+        scan: async () => makeBatch('claude-code', 3, Date.parse('2026-12-20T12:00:00Z')),
+      })
+      .register({
+        id: 'codex',
+        displayName: 'Codex',
+        resumable: true,
+        scan: async () => makeBatch('codex', 4, Date.parse('2026-12-21T12:00:00Z')),
+      })
+      .register({
+        id: 'antigravity',
+        displayName: 'Antigravity',
+        resumable: true,
+        scan: async () => makeBatch('antigravity', 20, Date.parse('2026-12-28T12:00:00Z')),
+      });
+
+    const selected = await registry.scan({ limit: 9 });
+    expect(selected).toHaveLength(9);
+    const counts = selected.reduce<Record<string, number>>((acc, s) => {
+      acc[s.harnessId] = (acc[s.harnessId] ?? 0) + 1;
+      return acc;
+    }, {});
+    expect(counts).toEqual({
+      antigravity: 3,
+      'claude-code': 3,
+      codex: 3,
+    });
+    // Final output is sorted newest-first across selected sessions.
+    for (let i = 1; i < selected.length; i += 1) {
+      expect(Date.parse(selected[i - 1]!.updatedAt)).toBeGreaterThanOrEqual(Date.parse(selected[i]!.updatedAt));
+    }
+
+    // Single harness behaves identically to newest-first slice.
+    const single = await registry.scan({ harnessIds: ['antigravity'], limit: 4 });
+    expect(single.map((s) => s.nativeSessionId)).toEqual([
+      'antigravity-1',
+      'antigravity-2',
+      'antigravity-3',
+      'antigravity-4',
+    ]);
   });
 });
