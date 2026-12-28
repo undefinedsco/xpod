@@ -38,6 +38,7 @@ export class TracingHandler extends HttpHandler {
     lockContext.enterWith(new Map());
     metadataRequestContext.enterWith({
       metadataCache: new Map(),
+      authorizationDataCache: new Map(),
       disconnected: () => input.request.aborted || input.response.destroyed,
     });
 

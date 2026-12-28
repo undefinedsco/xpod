@@ -15,7 +15,8 @@ Xpod 遵循**等位替换原则**：用自定义组件替换 CSS 同层级的默
 | `SparqlUpdatePatcher` | `XpodSparqlUpdatePatcher` | 保留默认图 DELETE/INSERT DATA、BGP WHERE 与复合更新的 CSS 语义；N3 Store 直接匹配与修改，不调用 Comunica |
 | `BasicETagHandler` | `StorageETagHandler` | 读、条件请求、通知共享持久 HTTP metadata revision；不以截秒修改时间充当强版本 |
 | `PutOperationHandler` | `StoragePutOperationHandler` | 复用 CSS PUT 授权，返回当前提交的版本回执，并处理带强 If-Match 的冷层迁移 |
-| `LockingResourceStore` | `HierarchyLockingResourceStore` | 按根到目标取得祖先写锁，保护递归创建与空容器删除；锁内重新建立 metadata cache，SPARQL sidecar UPDATE 复用同一边界 |
+| `LockingResourceStore` | `HierarchyLockingResourceStore` | 按根到目标取得祖先写锁，保护递归创建与空容器删除；已存在文档 PUT 与单目标 PATCH 使用祖先读锁+目标写锁，不存在或跨图/容器/辅助资源回退全祖先写锁；写锁内重新建立 metadata cache 并清空请求级 authorization data cache |
+| `BaseAuthorizationManager` | `RequestScopedAuthorizationManager` | 在单次 HTTP 请求的 `metadataRequestContext` 内去重 ACR/ACL 读取（含并发合并与缺失缓存），写锁边界清空缓存，不做跨请求权限缓存；通过 `config/authorization/request-scoped-manager.json` 仅在 `acp`/`acl` 模式启用 |
 | Cloud `WrappedExpiringReadWriteLocker` + `RedisLocker` | `UrlAwareRedisLocker` | Redis owner 校验释放；实例启停不清其他锁；缺 storage fencing 时不自动让活动写入失锁，崩溃残留需停写后人工恢复 |
 | `ServerInitializer` | `LoopbackServerInitializer` | 保留 CSS 初始化契约（`serverFactory`/`port`/`socketPath`，socket 模式不变）；TCP 监听固定绑定 `127.0.0.1`，因为 CSS 只给同机 Gateway 用，且 CSS 自身没有绑定地址参数。位于 `src/http/LoopbackServerInitializer.ts`，配置在 `config/xpod.base.json` |
 | `RepresentationConvertingStore` | `RepresentationPartialConvertingStore` | **能转尽量转，不能转保留原始**。CSS 默认遇到不能转换的会报错；我们的实现让 JSON、二进制等非 RDF 内容直接通过 |

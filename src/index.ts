@@ -52,6 +52,7 @@ import { QuotaAdminHttpHandler } from './http/quota/QuotaAdminHttpHandler';
 import { SparqlUpdateResourceStore } from './storage/SparqlUpdateResourceStore';
 import { XpodSparqlUpdatePatcher } from './storage/patch/XpodSparqlUpdatePatcher';
 import { HierarchyLockingResourceStore } from './storage/HierarchyLockingResourceStore';
+import { RequestScopedAuthorizationManager } from './authorization/RequestScopedAuthorizationManager';
 import { StorageETagHandler } from './storage/conditions/StorageETagHandler';
 import { StoragePutOperationHandler } from './http/StoragePutOperationHandler';
 import { HeadSafeResponseWriter } from './http/HeadSafeResponseWriter';
@@ -213,6 +214,7 @@ export {
   SparqlUpdateResourceStore,
   XpodSparqlUpdatePatcher,
   HierarchyLockingResourceStore,
+  RequestScopedAuthorizationManager,
   StorageETagHandler,
   StoragePutOperationHandler,
   HeadSafeResponseWriter,
