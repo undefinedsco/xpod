@@ -20,13 +20,17 @@ function createWindowsJoinPath(packageRoot: string) {
   };
 }
 
+const REQUEST_SCOPED_AUTH_MANAGER_CONFIG =
+  'https://linkedsoftwaredependencies.org/bundles/npm/@undefineds.co/xpod/^0.0.0/config/authorization/request-scoped-manager.json';
 const ACP_AUTH_IMPORTS = [
   'css:config/ldp/authorization/acp.json',
   'css:config/util/auxiliary/acr.json',
+  REQUEST_SCOPED_AUTH_MANAGER_CONFIG,
 ];
 const ACL_AUTH_IMPORTS = [
   'css:config/ldp/authorization/webacl.json',
   'css:config/util/auxiliary/acl.json',
+  REQUEST_SCOPED_AUTH_MANAGER_CONFIG,
 ];
 const ALLOW_ALL_AUTH_IMPORTS = [
   'css:config/ldp/authorization/allow-all.json',

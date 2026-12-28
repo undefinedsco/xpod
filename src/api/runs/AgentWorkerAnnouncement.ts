@@ -6,6 +6,8 @@ const XSD_DATE_TIME = 'http://www.w3.org/2001/XMLSchema#dateTime';
 const DCTERMS = 'http://purl.org/dc/terms/';
 const UDFS = 'https://undefineds.co/ns#';
 const WRITE_TIMEOUT_MS = 30_000;
+const MAX_ERROR_SUMMARY_LENGTH = 512;
+const MAX_ERROR_BODY_BYTES = 4096;
 /** Also says that the worker is still running, so readers treat an old announcement as a machine that is off. */
 const REFRESH_MS = 5 * 60_000;
 
@@ -50,8 +52,14 @@ export class AgentWorkerAnnouncement {
       body: serialize(document, this.options.deviceId, targets, now),
       signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
     });
-    await response.body?.cancel();
-    if (!response.ok) throw new Error(`The Pod answered HTTP ${response.status}`);
+    if (response.ok) {
+      await response.body?.cancel();
+    } else {
+      const detail = await readErrorSummary(response);
+      throw new Error(detail
+        ? `The Pod answered HTTP ${response.status}: ${detail}`
+        : `The Pod answered HTTP ${response.status}`);
+    }
     this.announced = current;
     this.announcedAt = now.getTime();
   }
@@ -59,6 +67,53 @@ export class AgentWorkerAnnouncement {
 
 export function agentWorkerAnnouncementIri(podIri: string, deviceId: string): string {
   return new URL(`.data/worker/${encodeURIComponent(deviceId)}.ttl`, podIri).href;
+}
+
+async function readErrorSummary(response: Response): Promise<string> {
+  let raw = '';
+  try {
+    const reader = response.body?.getReader();
+    if (reader) {
+      const decoder = new TextDecoder();
+      let bytes = 0;
+      try {
+        while (bytes < MAX_ERROR_BODY_BYTES) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            const remaining = MAX_ERROR_BODY_BYTES - bytes;
+            raw += decoder.decode(value.subarray(0, remaining), { stream: value.byteLength <= remaining });
+            bytes += Math.min(value.byteLength, remaining);
+          }
+        }
+        raw += decoder.decode();
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+    } else {
+      raw = await response.text();
+    }
+  } catch {
+    return '';
+  }
+
+  const normalized = raw.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+
+  try {
+    const parsed = JSON.parse(normalized) as { name?: unknown; message?: unknown } | null;
+    if (parsed && typeof parsed === 'object') {
+      const name = typeof parsed.name === 'string' ? parsed.name.replace(/\s+/g, ' ').trim() : '';
+      const message = typeof parsed.message === 'string' ? parsed.message.replace(/\s+/g, ' ').trim() : '';
+      if (name && message) return `${name}: ${message}`.slice(0, MAX_ERROR_SUMMARY_LENGTH);
+      if (message) return message.slice(0, MAX_ERROR_SUMMARY_LENGTH);
+      if (name) return name.slice(0, MAX_ERROR_SUMMARY_LENGTH);
+    }
+  } catch {
+    // Non-JSON response body; fall back to truncated plain text.
+  }
+
+  return normalized.slice(0, MAX_ERROR_SUMMARY_LENGTH);
 }
 
 function serialize(document: string, deviceId: string, targets: readonly AgentWorkerTarget[], now: Date): string {
