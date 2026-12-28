@@ -37,6 +37,27 @@ export interface MatrixRoomReferenceInput {
   createdAt: number;
 }
 
+export interface RoomStorageBinding {
+  roomContainer: string;
+  chatIri: string;
+  threadIri: string;
+}
+
+/**
+ * Derive canonical room container, chat IRI, and thread IRI from a canonical
+ * storage root and room id using the shared models layout.
+ */
+export function deriveRoomStorageBinding(storage: string, roomId: string): RoomStorageBinding {
+  const canonical = canonicalStorageRoot(storage);
+  if (!canonical) {
+    throw new MatrixError(500, 'M_UNKNOWN', 'Room storage must be a canonical HTTP(S) root');
+  }
+  const chatIri = chatResource.buildIri(canonical, { id: surfaceId(roomId) });
+  const roomContainer = roomContainerOf(chatIri);
+  const threadIri = threadResource.buildIri(canonical, { id: 'thread', parent: chatIri });
+  return { roomContainer, chatIri, threadIri };
+}
+
 export interface MatrixRoomReference extends MatrixRoomReferenceInput {
   sequence: number;
   binding: VerifiedRoomBinding;
@@ -183,11 +204,7 @@ export class InMemoryMatrixRoomDirectory implements MatrixRoomDirectory {
     const row: MatrixRoomDirectoryTransition = {
       ...input,
       sourceStorage: verified.storage,
-      chatIri: chatResource.buildIri(verified.storage, { id: surfaceId(input.roomId) }),
-      roomContainer: roomContainerOf(chatResource.buildIri(verified.storage, { id: surfaceId(input.roomId) })),
-      threadIri: threadResource.buildIri(verified.storage, {
-        id: 'thread', parent: chatResource.buildIri(verified.storage, { id: surfaceId(input.roomId) }),
-      }),
+      ...deriveRoomStorageBinding(verified.storage, input.roomId),
       sequence: ++this.sequence,
       transitionId: `transition-${this.sequence}`,
       binding: verified,
@@ -418,11 +435,7 @@ export class SqlMatrixRoomDirectory implements MatrixRoomDirectory {
       sourceStorage: row.storage,
       binding,
       // Rebuilt from the canonical root + room id; layout belongs to models.
-      chatIri: chatResource.buildIri(row.storage, { id: surfaceId(row.room_id) }),
-      roomContainer: roomContainerOf(chatResource.buildIri(row.storage, { id: surfaceId(row.room_id) })),
-      threadIri: threadResource.buildIri(row.storage, {
-        id: 'thread', parent: chatResource.buildIri(row.storage, { id: surfaceId(row.room_id) }),
-      }),
+      ...deriveRoomStorageBinding(row.storage, row.room_id),
     };
   }
 
