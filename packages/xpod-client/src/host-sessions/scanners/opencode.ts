@@ -71,6 +71,7 @@ export class OpenCodeSessionScanner implements HostHarnessSessionScanner {
       ?? (isRecord(data.model) ? asNonEmptyString(data.model.id) : undefined);
 
     const messages = await this.loadMessages(storageRoot, nativeSessionId, fallbackIso, resolveMaxMessages(options));
+    if (!messages.some((message) => message.role === 'user')) return null;
 
     return finalizeSession({
       harnessId: this.id,

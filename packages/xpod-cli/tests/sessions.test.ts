@@ -434,6 +434,124 @@ describe('default host harness scanner registry', () => {
     const limitFiltered = await executeSessionsScan({ homeDir: tempHome, limit: 1 });
     expect(limitFiltered.sessions.map((s) => s.nativeSessionId)).toEqual(['s3']);
   });
+
+  it('skips Antigravity subagent transcripts even when >discoveryCap newer subagent dirs exist', async () => {
+    const appRoot = path.join(tempHome, '.gemini', 'antigravity', 'brain');
+    const baseMs = Date.parse('2026-12-28T07:00:00Z');
+
+    // Real user conversation is older than 60 newer subagent worker transcripts
+    // (exceeds resolveDiscoveryCap({ limit: 5 }) === 40).
+    await writeJsonl(
+      path.join(appRoot, 'real-user-conv', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-28T06:00:00Z', content: '<USER_REQUEST>\nHelp me ship this fix\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-28T06:00:05Z', content: 'Sure, let us inspect the repo.' },
+      ],
+      baseMs - 60 * 60_000,
+    );
+
+    // 60 newer internal subagent transcripts (including literal mentions of USER_INPUT/USER_EXPLICIT in content).
+    for (let i = 0; i < 60; i += 1) {
+      await writeJsonl(
+        path.join(appRoot, `subagent-${i}`, '.system_generated', 'logs', 'transcript.jsonl'),
+        [
+          { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: '2026-12-28T07:00:00Z', content: 'Worker task: check USER_INPUT and USER_EXPLICIT records' },
+          { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-28T07:00:05Z', content: `Worker ${i} done.` },
+        ],
+        baseMs + i * 1_000,
+      );
+    }
+
+    // Also skip PLANNER_RESPONSE-only and empty USER_REQUEST transcripts.
+    await writeJsonl(
+      path.join(appRoot, 'planner-only', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-28T07:10:00Z', content: 'No user prompt here.' },
+      ],
+      baseMs + 90_000,
+    );
+    await writeJsonl(
+      path.join(appRoot, 'empty-user-tag', '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-28T07:11:00Z', content: '<USER_REQUEST></USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-28T07:11:05Z', content: 'Still empty.' },
+      ],
+      baseMs + 91_000,
+    );
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['antigravity'],
+      limit: 5,
+      withMessages: true,
+    });
+    expect(sessions.map((s) => s.nativeSessionId)).toEqual(['real-user-conv']);
+    expect(sessions[0]?.messages?.[0]?.content).toBe('Help me ship this fix');
+  });
+
+  it('skips Claude Code agent-* files, sidechain-only files, and assistant-only logs across sibling scanners', async () => {
+    const baseMs = Date.parse('2026-12-28T06:00:00Z');
+
+    // Claude Code: agent-* subagent file should be ignored.
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'proj-a', 'agent-sub1.jsonl'),
+      [
+        { type: 'user', uuid: 'au1', sessionId: 'agent-sub1', timestamp: '2026-12-28T06:00:00Z', message: { role: 'user', content: 'subagent prompt' } },
+        { type: 'assistant', uuid: 'aa1', sessionId: 'agent-sub1', timestamp: '2026-12-28T06:00:01Z', message: { role: 'assistant', content: 'subagent reply' } },
+      ],
+      baseMs + 5_000,
+    );
+    // Claude Code: sidechain-only user + main assistant should be skipped (0 real user messages).
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'proj-a', 'sidechain-only.jsonl'),
+      [
+        { type: 'user', uuid: 'su1', isSidechain: true, sessionId: 'sidechain-only', timestamp: '2026-12-28T06:00:00Z', message: { role: 'user', content: 'sidechain prompt' } },
+        { type: 'assistant', uuid: 'sa1', sessionId: 'sidechain-only', timestamp: '2026-12-28T06:00:01Z', message: { role: 'assistant', content: 'orphan reply' } },
+      ],
+      baseMs + 4_000,
+    );
+    // Claude Code: real user session should be kept.
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'proj-a', 'real-cc.jsonl'),
+      [
+        { type: 'user', uuid: 'ru1', sessionId: 'real-cc', timestamp: '2026-12-28T06:00:00Z', message: { role: 'user', content: 'real question' } },
+        { type: 'assistant', uuid: 'ra1', sessionId: 'real-cc', timestamp: '2026-12-28T06:00:01Z', message: { role: 'assistant', content: 'real answer' } },
+      ],
+      baseMs,
+    );
+
+    // Codex: assistant-only rollout should be skipped.
+    await writeJsonl(
+      path.join(tempHome, '.codex', 'sessions', '2026', '12', '28', 'rollout-assistant-only.jsonl'),
+      [
+        { type: 'session_meta', timestamp: '2026-12-28T06:00:00Z', payload: { id: 'codex-asst-only' } },
+        { type: 'response_item', timestamp: '2026-12-28T06:00:01Z', payload: { type: 'message', id: 'm1', role: 'assistant', content: [{ type: 'output_text', text: 'orphan' }] } },
+      ],
+      baseMs,
+    );
+
+    // OpenCode: empty and assistant-only sessions should be skipped.
+    const ocRoot = path.join(tempHome, '.local', 'share', 'opencode', 'storage');
+    await writeJson(path.join(ocRoot, 'session', 'proj-1', 'oc-empty.json'), { id: 'oc-empty', time: { created: baseMs } }, baseMs);
+    await writeJson(path.join(ocRoot, 'session', 'proj-1', 'oc-asst.json'), { id: 'oc-asst', time: { created: baseMs } }, baseMs);
+    await writeJson(path.join(ocRoot, 'message', 'oc-asst', 'm1.json'), { id: 'm1', role: 'assistant', content: 'orphan', time: { created: baseMs } }, baseMs);
+
+    // Pi: assistant-only session should be skipped.
+    await writeJsonl(
+      path.join(tempHome, '.pi', 'agent', 'sessions', 'work', 'pi-asst-only.jsonl'),
+      [
+        { type: 'session', id: 'pi-asst-only', timestamp: '2026-12-28T06:00:00Z' },
+        { type: 'message', id: 'pm1', timestamp: '2026-12-28T06:00:01Z', message: { role: 'assistant', content: [{ type: 'text', text: 'orphan' }] } },
+      ],
+      baseMs,
+    );
+
+    const registry = createDefaultHostHarnessRegistry();
+    expect((await registry.scan({ homeDir: tempHome, harnessIds: ['claude-code'] })).map((s) => s.nativeSessionId)).toEqual(['real-cc']);
+    expect(await registry.scan({ homeDir: tempHome, harnessIds: ['codex'] })).toEqual([]);
+    expect(await registry.scan({ homeDir: tempHome, harnessIds: ['opencode'] })).toEqual([]);
+    expect(await registry.scan({ homeDir: tempHome, harnessIds: ['pi'] })).toEqual([]);
+  });
 });
 
 describe('sessions sync & list CLI contracts', () => {

@@ -1,4 +1,4 @@
-import { readdir, stat } from 'node:fs/promises';
+import { open, readdir, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import { defaultAntigravityAppBrainRoots, defaultAntigravityCliBrainRoots } from '../continue.js';
 import {
@@ -23,6 +23,41 @@ import type {
 
 const USER_REQUEST_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/u;
 const SKIPPED_TYPES = new Set(['SYSTEM_MESSAGE', 'CHECKPOINT', 'ERROR_MESSAGE', 'GENERIC']);
+const HEAD_PRECHECK_BYTES = 64 * 1024;
+const MAX_CANDIDATES_SAFETY_CAP = 1_000;
+
+function isUserTranscriptRecord(record: Record<string, unknown>): boolean {
+  return record.type === 'USER_INPUT' || record.source === 'USER_EXPLICIT';
+}
+
+async function isLikelySubagentTranscript(filePath: string, fileSize: number): Promise<boolean> {
+  if (fileSize <= 0) return true;
+  const readLen = Math.min(fileSize, HEAD_PRECHECK_BYTES);
+  let handle;
+  try {
+    handle = await open(filePath, 'r');
+    const buf = Buffer.allocUnsafe(readLen);
+    const { bytesRead } = await handle.read(buf, 0, readLen, 0);
+    if (bytesRead <= 0) return true;
+    let text = buf.subarray(0, bytesRead).toString('utf8');
+    if (fileSize > readLen) {
+      const lastNl = text.lastIndexOf('\n');
+      if (lastNl < 0) return false;
+      text = text.slice(0, lastNl);
+    }
+    const records = parseJsonLines(text);
+    if (records.length === 0) return false;
+    const first = records[0]!;
+    if (first.step_index !== 0 || first.source !== 'SYSTEM' || first.type !== 'SYSTEM_MESSAGE') {
+      return false;
+    }
+    return !records.some(isUserTranscriptRecord);
+  } catch {
+    return false;
+  } finally {
+    await handle?.close();
+  }
+}
 
 function extractUserRequest(raw: string): string {
   const match = raw.match(USER_REQUEST_RE);
@@ -78,13 +113,15 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
     }
 
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    const capped = candidates.slice(0, resolveDiscoveryCap(options));
+    const maxCandidates = Math.max(resolveDiscoveryCap(options) * 10, MAX_CANDIDATES_SAFETY_CAP);
+    const capped = candidates.slice(0, maxCandidates);
     const limit = resolveScanLimit(options);
     const maxBytes = resolveMaxFileBytes(options);
     const results: HostHarnessSessionSummary[] = [];
 
     for (const candidate of capped) {
       if (results.length >= limit) break;
+      if (await isLikelySubagentTranscript(candidate.path, candidate.size)) continue;
       const summary = await this.parseFile(candidate.sessionId, candidate.path, candidate.mtimeMs, maxBytes, options);
       if (!summary) continue;
       if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
@@ -134,7 +171,7 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
         ? `step:${record.step_index}`
         : `idx:${i}`;
 
-      if (recordType === 'USER_INPUT' || record.source === 'USER_EXPLICIT') {
+      if (isUserTranscriptRecord(record)) {
         const text = extractUserRequest(rawContent);
         if (!text || seenKeys.has(stepKey)) continue;
         seenKeys.add(stepKey);
@@ -161,7 +198,7 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
       }
     }
 
-    if (messages.length === 0) return null;
+    if (!messages.some((message) => message.role === 'user')) return null;
 
     return finalizeSession({
       harnessId: this.id,
