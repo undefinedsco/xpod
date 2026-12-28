@@ -3,7 +3,10 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { AbsolutePathInteractionRoute, IdInteractionRoute } from '@solid/community-server';
 import type { Configuration } from 'oidc-provider';
-import { SessionBoundIdentityProviderFactory } from '../../../src/identity/oidc/SessionBoundIdentityProviderFactory';
+import {
+  defaultRotateRefreshToken,
+  SessionBoundIdentityProviderFactory,
+} from '../../../src/identity/oidc/SessionBoundIdentityProviderFactory';
 import {
   LINX_WEB_CN_CLIENT_ID,
   LINX_WEB_CO_CLIENT_ID,
@@ -76,12 +79,106 @@ describe('SessionBoundIdentityProviderFactory', () => {
   });
 
   it('preserves the online refresh hook through the CSS configuration clone', async () => {
-    const config = await configuration({ ttl: { AccessToken: 3600, Session: 1209600 } });
+    const config = await configuration({ ttl: { AccessToken: 14400, Session: 2592000 } });
     expect(await issue(config, authorization(XPOD_DESKTOP_CLIENT_ID))).toBe(true);
     expect(await issue(config, authorization(LINX_WEB_CN_CLIENT_ID))).toBe(true);
     expect(await issue(config, authorization(LINX_WEB_CO_CLIENT_ID))).toBe(true);
-    expect(config.ttl).toEqual({ AccessToken: 3600, Session: 1209600 });
+    expect(config.ttl).toEqual({ AccessToken: 14400, Session: 2592000 });
     expect(config).not.toHaveProperty('expiresWithSession');
+  });
+
+  it('preserves rotateRefreshToken through the CSS configuration clone and respects overrides', async () => {
+    const config = await configuration();
+    expect(config.rotateRefreshToken).toBe(defaultRotateRefreshToken);
+
+    const customRotate = vi.fn(() => true);
+    expect((await configuration({ rotateRefreshToken: customRotate })).rotateRefreshToken).toBe(customRotate);
+    expect((await configuration({ rotateRefreshToken: false })).rotateRefreshToken).toBe(false);
+    expect((await configuration({ rotateRefreshToken: true })).rotateRefreshToken).toBe(true);
+  });
+
+  describe('defaultRotateRefreshToken', () => {
+    const makeCtx = (options: {
+      clientId: string;
+      clientAuthMethod?: string;
+      senderConstrained?: boolean;
+      totalLifetime?: number;
+      ttlPercentagePassed?: number;
+    }): any => ({
+      oidc: {
+        entities: {
+          Client: {
+            clientId: options.clientId,
+            clientAuthMethod: options.clientAuthMethod ?? 'none',
+          },
+          RefreshToken: {
+            isSenderConstrained: () => options.senderConstrained ?? false,
+            totalLifetime: () => options.totalLifetime ?? 60,
+            ttlPercentagePassed: () => options.ttlPercentagePassed ?? 10,
+          },
+        },
+      },
+    });
+
+    it('skips rotation for sender-constrained tokens even past 70% TTL', () => {
+      expect(defaultRotateRefreshToken(makeCtx({
+        clientId: 'https://third-party.example/client',
+        clientAuthMethod: 'none',
+        senderConstrained: true,
+        ttlPercentagePassed: 95,
+      }))).toBe(false);
+      expect(defaultRotateRefreshToken(makeCtx({
+        clientId: LINX_WEB_CN_CLIENT_ID,
+        clientAuthMethod: 'none',
+        senderConstrained: true,
+        ttlPercentagePassed: 99,
+      }))).toBe(false);
+    });
+
+    it('skips rotation for remembered first-party public clients', () => {
+      for (const clientId of [XPOD_DESKTOP_CLIENT_ID, LINX_WEB_CN_CLIENT_ID, LINX_WEB_CO_CLIENT_ID]) {
+        expect(defaultRotateRefreshToken(makeCtx({
+          clientId,
+          clientAuthMethod: 'none',
+          senderConstrained: false,
+          ttlPercentagePassed: 90,
+        }))).toBe(false);
+      }
+    });
+
+    it('rotates unrecognized non-sender-constrained public clients on every use', () => {
+      expect(defaultRotateRefreshToken(makeCtx({
+        clientId: 'https://third-party.example/client',
+        clientAuthMethod: 'none',
+        senderConstrained: false,
+        ttlPercentagePassed: 1,
+      }))).toBe(true);
+    });
+
+    it('caps rotation lifetime at 1 year and keeps 70% threshold for confidential clients', () => {
+      expect(defaultRotateRefreshToken(makeCtx({
+        clientId: 'https://confidential.example/client',
+        clientAuthMethod: 'client_secret_basic',
+        senderConstrained: false,
+        ttlPercentagePassed: 69,
+      }))).toBe(false);
+      expect(defaultRotateRefreshToken(makeCtx({
+        clientId: 'https://confidential.example/client',
+        clientAuthMethod: 'client_secret_basic',
+        senderConstrained: false,
+        ttlPercentagePassed: 70,
+      }))).toBe(true);
+      expect(defaultRotateRefreshToken(makeCtx({
+        clientId: 'https://third-party.example/client',
+        clientAuthMethod: 'none',
+        senderConstrained: false,
+        totalLifetime: 365.25 * 24 * 60 * 60,
+      }))).toBe(false);
+    });
+
+    it('defaults to rotating when expected OIDC entities are missing', () => {
+      expect(defaultRotateRefreshToken({ oidc: { entities: {} } } as any)).toBe(true);
+    });
   });
 
   it.each([
@@ -139,7 +236,13 @@ describe('SessionBoundIdentityProviderFactory DI configuration', () => {
       const args = raw.properties['https://linkedsoftwaredependencies.org/vocabularies/object-oriented#arguments'][0].list;
       expect(resource!.property.type.value).toContain('#SessionBoundIdentityProviderFactory');
       const config = JSON.parse(args[0].value);
-      expect(config.ttl.AccessToken).toBe(3600);
+      expect(config.cookies.long.maxAge).toBe(2592000000);
+      expect(config.ttl.Session).toBe(2592000);
+      expect(config.ttl.Grant).toBe(2592000);
+      expect(config.ttl.RefreshToken).toBe(2592000);
+      expect(config.cookies.long.maxAge).toBe(config.ttl.Session * 1000);
+      expect(config.ttl.AccessToken).toBe(14400);
+      expect(config.ttl.IdToken).toBe(14400);
       expect(config.scopes).toContain('offline_access');
       const prefix = `${resource!.property.type.value}_args_`;
       for (const name of ['promptFactory', 'adapterFactory', 'baseUrl', 'oidcPath', 'clientCredentialsStore',
