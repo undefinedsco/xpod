@@ -1,4 +1,4 @@
-import type { GatewayModelProjection } from '../routing/ModelRouter';
+import type { GatewayModelProjection, GatewayModelRoutingSummary } from '../routing/ModelRouter';
 import type { GatewayModelProtocol } from '../types';
 
 export interface GatewayModelProjectionOptions {
@@ -14,6 +14,9 @@ const CAPABILITY_KEYS = [
 const PROTOCOLS = new Set<string>([
   'chatCompletions', 'responses', 'anthropic', 'audioTranscriptions', 'audioSpeech',
 ]);
+const ROUTING_TIERS = new Set<string>(['tier0', 'tier1', 'tier2']);
+const ROUTING_HEALTH = new Set<string>(['healthy', 'degraded', 'offline', 'unknown']);
+const ROUTING_ISOLATION_MODES = new Set<string>(['in-process', 'external-http-sidecar', 'remote-api']);
 
 export function gatewayModelIdentity(model: Pick<GatewayModelProjection, 'id' | 'owned_by'>): string {
   return JSON.stringify([model.owned_by, model.id]);
@@ -70,7 +73,34 @@ export function projectGatewayModel(item: unknown, options: GatewayModelProjecti
   }
   const customCapabilities = stringArray(record.custom_capabilities);
   if (customCapabilities) projection.custom_capabilities = customCapabilities;
+  const routing = projectRoutingSummary(record.xpod_routing);
+  if (routing) projection.xpod_routing = routing;
   return projection;
+}
+
+function projectRoutingSummary(value: unknown): GatewayModelRoutingSummary | undefined {
+  const record = objectRecord(value);
+  if (!record) return undefined;
+  if (typeof record.tier !== 'string' || !ROUTING_TIERS.has(record.tier)) return undefined;
+  if (typeof record.online !== 'boolean') return undefined;
+  const summary: GatewayModelRoutingSummary = {
+    tier: record.tier as GatewayModelRoutingSummary['tier'],
+    online: record.online,
+  };
+  if (typeof record.health === 'string' && ROUTING_HEALTH.has(record.health)) {
+    summary.health = record.health as GatewayModelRoutingSummary['health'];
+  }
+  if (typeof record.latency_ms === 'number' && Number.isFinite(record.latency_ms) && record.latency_ms >= 0) {
+    summary.latency_ms = record.latency_ms;
+  }
+  const nodeId = stringValue(record.node_id);
+  if (nodeId) {
+    summary.node_id = nodeId;
+  }
+  if (typeof record.isolation_mode === 'string' && ROUTING_ISOLATION_MODES.has(record.isolation_mode)) {
+    summary.isolation_mode = record.isolation_mode as GatewayModelRoutingSummary['isolation_mode'];
+  }
+  return summary;
 }
 
 function objectRecord(value: unknown): Record<string, unknown> | undefined {

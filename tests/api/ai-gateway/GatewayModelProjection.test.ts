@@ -36,4 +36,47 @@ describe('Gateway public model projection', () => {
       { id: 'team/shared', owned_by: 'deepseek', object: 'model' },
     ]);
   });
+
+  it('projects whitelisted xpod_routing summary and strips arbitrary upstream routing keys', () => {
+    const models = parseGatewayModelList({ data: [
+      {
+        id: 'whisper-small',
+        owned_by: 'node:home-1',
+        xpod_routing: {
+          tier: 'tier1',
+          online: true,
+          health: 'healthy',
+          latency_ms: 19,
+          node_id: 'home-1',
+          isolation_mode: 'external-http-sidecar',
+          privateIp: '192.168.1.10',
+        },
+      },
+      {
+        id: 'bad-routing',
+        owned_by: 'node:home-1',
+        xpod_routing: { tier: 'tier99', online: 'yes' },
+      },
+    ] });
+    expect(models).toEqual([
+      {
+        id: 'whisper-small',
+        object: 'model',
+        owned_by: 'node:home-1',
+        xpod_routing: {
+          tier: 'tier1',
+          online: true,
+          health: 'healthy',
+          latency_ms: 19,
+          node_id: 'home-1',
+          isolation_mode: 'external-http-sidecar',
+        },
+      },
+      {
+        id: 'bad-routing',
+        object: 'model',
+        owned_by: 'node:home-1',
+      },
+    ]);
+  });
 });
