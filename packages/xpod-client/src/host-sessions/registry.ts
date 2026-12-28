@@ -11,6 +11,18 @@ import type {
   HostHarnessSessionSummary,
 } from './types.js';
 
+function parseUpdatedAtMs(value: string): number {
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function compareUpdatedAtDesc(
+  a: Pick<HostHarnessSessionSummary, 'updatedAt'>,
+  b: Pick<HostHarnessSessionSummary, 'updatedAt'>,
+): number {
+  return parseUpdatedAtMs(b.updatedAt) - parseUpdatedAtMs(a.updatedAt);
+}
+
 export class HostHarnessScannerRegistry {
   private readonly scanners = new Map<string, HostHarnessSessionScanner>();
 
@@ -49,11 +61,33 @@ export class HostHarnessScannerRegistry {
 
     const limit = resolveScanLimit(options);
     const maxChars = options.maxMessageChars;
-    return batches
-      .flat()
-      .map((session) => sanitizeSessionSummary(session, maxChars))
-      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
-      .slice(0, limit);
+    const nonEmptyBatches = batches
+      .filter((batch) => batch.length > 0)
+      .map((batch) => [...batch].sort(compareUpdatedAtDesc))
+      .sort((a, b) => compareUpdatedAtDesc(a[0]!, b[0]!));
+
+    const selected: HostHarnessSessionSummary[] = [];
+    if (nonEmptyBatches.length === 1) {
+      selected.push(...nonEmptyBatches[0]!.slice(0, limit));
+    } else if (nonEmptyBatches.length > 1) {
+      const cursors = nonEmptyBatches.map(() => 0);
+      while (selected.length < limit) {
+        let pickedAny = false;
+        for (let i = 0; i < nonEmptyBatches.length && selected.length < limit; i += 1) {
+          const cursor = cursors[i]!;
+          const batch = nonEmptyBatches[i]!;
+          if (cursor < batch.length) {
+            selected.push(batch[cursor]!);
+            cursors[i] = cursor + 1;
+            pickedAny = true;
+          }
+        }
+        if (!pickedAny) break;
+      }
+      selected.sort(compareUpdatedAtDesc);
+    }
+
+    return selected.map((session) => sanitizeSessionSummary(session, maxChars));
   }
 }
 
