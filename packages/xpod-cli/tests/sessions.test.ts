@@ -353,21 +353,22 @@ describe('default host harness scanner registry', () => {
       Date.parse('2026-12-26T03:00:01Z'),
     );
 
-    const { Database } = await import('bun:sqlite');
-    const appDb = new Database(path.join(appDir, 'conversation_summaries.db'));
+    const { DatabaseSync } = await import('node:sqlite');
+    const appDb = new DatabaseSync(path.join(appDir, 'conversation_summaries.db'));
     try {
-      appDb.run('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)');
-      appDb.run('INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)', ['agy-db-app', '  App DB Title  ']);
-      appDb.run('INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)', ['agy-db-blank', '   ']);
-      appDb.run('INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)', ['agy-db-cli', 'App Shadow Title']);
+      appDb.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)');
+      const insert = appDb.prepare('INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)');
+      insert.run('agy-db-app', '  App DB Title  ');
+      insert.run('agy-db-blank', '   ');
+      insert.run('agy-db-cli', 'App Shadow Title');
     } finally {
       appDb.close();
     }
 
-    const cliDb = new Database(path.join(cliDir, 'conversation_summaries.db'));
+    const cliDb = new DatabaseSync(path.join(cliDir, 'conversation_summaries.db'));
     try {
-      cliDb.run('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)');
-      cliDb.run('INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)', ['agy-db-cli', 'CLI DB Title']);
+      cliDb.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)');
+      cliDb.prepare('INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)').run('agy-db-cli', 'CLI DB Title');
     } finally {
       cliDb.close();
     }
