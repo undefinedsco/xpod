@@ -25,11 +25,12 @@ import {
   acpHandshakeRequest,
   initializeAcpSession,
 } from './AcpHandshake';
+import { confirmAcpModel, type AcpModelState } from './AcpModelConfirmation';
 import { CodexRuntimeProjector } from './CodexRuntimeProjector';
 import type { ResolvedAgentConfig } from '../../../agents/config/types';
 import type { AIConnectionInvocationConfig, McpServerConfig } from '../../../agents/types';
 import { codexWireApi } from '../../service/provider-registry';
-import { AgentProcessSupervisor, type AgentProcessLaunch, type AgentProcessPolicy } from '../../runs/AgentProcessSupervisor';
+import { AgentProcessSupervisor, type AgentExecutableDescriptor, type AgentProcessLaunch, type AgentProcessPolicy } from '../../runs/AgentProcessSupervisor';
 import type { ExternalAgentSessionBeginInput, ExternalAgentSessionStore } from '../../runs/ExternalAgentSessionStore';
 import type { RunExecutionBackend, RunExecutionInput } from '../../runs/RunExecutionBackend';
 import type {
@@ -376,6 +377,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     let permissionBridge = this.options.permissionBridge;
     let sessionConfig = config.agentConfig;
     let outerSandbox = false;
+    let reviewedCodexModel = false;
 
     try {
       const transport = {
@@ -432,6 +434,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
           }
           runner.attachSupervised(launch, transport);
           outerSandbox = isCertifiedOsSandbox(launch);
+          reviewedCodexModel = isReviewedCodexModelLaunch(config.runner.type, policy.descriptor, launch);
         } catch (error) {
           await launch.terminate('SIGKILL');
           throw error;
@@ -447,6 +450,8 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         signal: controller.signal,
         previousSession,
         model: config.model,
+        reviewedCodexModel,
+        requireModelConfirmation: Boolean(input.localExecution && config.model?.trim()),
         modelTier: config.modelTier,
         swarmRole: config.swarmRole,
       });
@@ -548,6 +553,8 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       previousSession?: string | null;
       model?: string;
       modelTier?: string;
+      requireModelConfirmation?: boolean;
+      reviewedCodexModel?: boolean;
       swarmRole?: SwarmWorkerRole;
     },
   ): Promise<{ sessionId: string; replay?: AcpSessionHistoryReplay }> {
@@ -600,6 +607,8 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         // message ids: its history text is display-only and already dropped.
         replay?.replay.sealForLiveTurn();
         await this.applySessionPreferences(runner, previousSession, loaded, {
+          requireModelConfirmation: input.requireModelConfirmation,
+          reviewedCodexModel: input.reviewedCodexModel,
           requestedModel: model?.trim() || agentConfig?.model?.trim() || undefined,
           requestedTier: modelTier?.trim() || undefined,
           swarmRole,
@@ -626,6 +635,8 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       throw new Error('ACP session/new did not return sessionId');
     }
     await this.applySessionPreferences(runner, newSession.sessionId, newSession, {
+      requireModelConfirmation: input.requireModelConfirmation,
+      reviewedCodexModel: input.reviewedCodexModel,
       requestedModel: model?.trim() || agentConfig?.model?.trim() || undefined,
       requestedTier: modelTier?.trim() || undefined,
       swarmRole,
@@ -646,6 +657,8 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     session: AcpSessionResponse,
     options: {
       requestedModel?: string;
+      requireModelConfirmation?: boolean;
+      reviewedCodexModel?: boolean;
       requestedTier?: string;
       swarmRole?: SwarmWorkerRole;
       signal?: AbortSignal;
@@ -654,7 +667,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
   ): Promise<void> {
     const { requestedModel, requestedTier, swarmRole, signal, handshake } = options;
 
-    if (requestedModel || requestedTier) {
+    if (!options.requireModelConfirmation && (requestedModel || requestedTier)) {
       const availableModels = Array.isArray(session.models?.availableModels)
         ? session.models.availableModels
           .map((entry) => (entry && typeof entry.modelId === 'string' ? entry.modelId.trim() : ''))
@@ -692,6 +705,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       }
     }
 
+    let modeChanged = false;
     const rolePolicy = swarmRole ? getSwarmRolePolicy(swarmRole) : undefined;
     if (rolePolicy?.readOnly) {
       const availableModes = Array.isArray(session.modes?.availableModes)
@@ -708,6 +722,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
             sessionId,
             modeId: 'plan',
           }, signal, handshake);
+          modeChanged = true;
           this.logger.info(`Applied ACP read-only session mode "plan" for swarmRole=${swarmRole}`);
         } catch (error) {
           if (isMethodNotFoundError(error)) {
@@ -717,6 +732,10 @@ export class AcpAgentRuntime implements RunExecutionBackend {
           }
         }
       }
+    }
+    if (options.requireModelConfirmation) {
+      if (!requestedModel) throw new Error('Missing required ACP model');
+      await confirmAcpModel(runner, sessionId, session, requestedModel, modeChanged, signal, handshake, options.reviewedCodexModel);
     }
   }
 
@@ -1416,7 +1435,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
   }
 }
 
-interface AcpSessionResponse {
+interface AcpSessionResponse extends AcpModelState {
   models?: {
     currentModelId?: string;
     availableModels?: Array<{ modelId?: string; name?: string }>;
@@ -1561,6 +1580,28 @@ function mergeAnnouncedToolCall(toolCall: unknown,
 
 function definedFields(value: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value).filter(([ , field ]) => field !== undefined && field !== null));
+}
+
+/** Trust supervisor-verified bytes and argv, never initialize.agentInfo or task fields. */
+export function isReviewedCodexModelLaunch(runner: AcpRunnerType, descriptor: AgentExecutableDescriptor,
+  launch: AgentProcessLaunch): boolean {
+  const version = '@agentclientprotocol/codex-acp 2.17.0';
+  const [entry, cli] = descriptor.companions ?? [];
+  return runner === 'codex' && isCertifiedOsSandbox(launch) &&
+    descriptor.id === 'codex-acp' && launch.executable.id === descriptor.id &&
+    descriptor.version.expected === version && launch.executable.version === version &&
+    descriptor.executable === launch.executable.path && descriptor.executable === launch.executable.realPath &&
+    descriptor.sha256 === launch.executable.sha256 && /^[0-9a-f]{64}$/u.test(descriptor.sha256) &&
+    launch.command.path === launch.executable.realPath &&
+    descriptor.companions?.length === 2 && Boolean(entry && cli) &&
+    path.isAbsolute(entry.executable) && entry.executable.endsWith('/@agentclientprotocol/codex-acp/dist/index.js') &&
+    entry.sha256 === '812b89aafbf686423fce75a108e2d62b9d074f28f91141361ddc2b188e63e008' &&
+    path.isAbsolute(cli.executable) && /^[0-9a-f]{64}$/u.test(cli.sha256) &&
+    new Set([descriptor.executable, entry.executable, cli.executable]).size === 3 &&
+    descriptor.args.length === 1 && descriptor.args[0] === entry.executable &&
+    launch.command.args.length === 1 && launch.command.args[0] === entry.executable &&
+    descriptor.version.args.length === 2 && descriptor.version.args[0] === entry.executable &&
+    descriptor.version.args[1] === '--version';
 }
 
 /** Only a launch the supervisor certified with a runtime probe counts as an outer sandbox. */
