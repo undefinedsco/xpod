@@ -8,7 +8,14 @@ import {
   type AccountCredentialsValues,
 } from '../auth/XpodAccountViews';
 import { useAuth } from '../context/AuthContextValue';
-import { persistReturnTo, consumeReturnTo, getReturnToFromLocation, consumeAccountContinuation } from '../utils/returnTo';
+import {
+  consumeAccountContinuation,
+  consumeReturnTo,
+  getReturnToFromLocation,
+  peekReturnTo,
+  persistReturnTo,
+  resolveReturnToSearch,
+} from '../utils/returnTo';
 import {
 } from '../utils/registration';
 import {
@@ -54,9 +61,24 @@ export function WelcomePage({ initialIsRegister = false }: WelcomePageProps) {
   const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
-    const returnTo = getReturnToFromLocation();
+    const returnTo = getReturnToFromLocation(location.search);
     if (returnTo) persistReturnTo(returnTo);
-  }, []);
+  }, [location.search]);
+
+  const safeReturnTo = getReturnToFromLocation(location.search) ?? peekReturnTo();
+  const shouldRedirectToReturnTo = isLoggedIn && !hasOidcPending && Boolean(safeReturnTo);
+
+  useEffect(() => {
+    if (!shouldRedirectToReturnTo) return;
+    const target = getReturnToFromLocation(location.search) ?? consumeReturnTo();
+    if (!target) return;
+    consumeReturnTo();
+    window.location.assign(scopeAccountUrl(target));
+  }, [location.search, shouldRedirectToReturnTo]);
+
+  if (shouldRedirectToReturnTo) {
+    return null;
+  }
 
   if (isLoggedIn) {
     // 账号已登录不等于 Pod 就绪（设计 §4.1）：落到 Account 管理，由用户显式建 Pod。
@@ -163,10 +185,13 @@ export function WelcomePage({ initialIsRegister = false }: WelcomePageProps) {
         return;
       }
 
-      const returnTo = consumeReturnTo();
-      if (returnTo) {
-        window.location.href = scopeAccountUrl(returnTo);
-        return;
+      if (!hasOidcPending) {
+        const returnTo = getReturnToFromLocation(location.search) ?? consumeReturnTo();
+        if (returnTo) {
+          consumeReturnTo();
+          window.location.href = scopeAccountUrl(returnTo);
+          return;
+        }
       }
 
       try {
@@ -196,11 +221,13 @@ export function WelcomePage({ initialIsRegister = false }: WelcomePageProps) {
     }
   };
 
+  const returnToSearch = resolveReturnToSearch(location.search);
+
   const toggleMode = (mode: 'login' | 'register') => {
     setModeSwitch({ from: initialIsRegister, register: mode === 'register' });
     navigate({
       pathname: mode === 'register' ? scopeAccountUrl('/.account/login/password/register/') : scopeAccountUrl('/.account/login/password/'),
-      search: location.search,
+      search: returnToSearch,
     });
     setValues({ email: '', password: '', confirmation: '' });
     setEmailError(null);
@@ -251,7 +278,7 @@ export function WelcomePage({ initialIsRegister = false }: WelcomePageProps) {
       }}
       copy={xpodAccountCredentialsCopy}
       onRegister={() => toggleMode('register')}
-      onForgot={() => navigate({ pathname: scopeAccountUrl('/.account/login/password/forgot/'), search: location.search })}
+      onForgot={() => navigate({ pathname: scopeAccountUrl('/.account/login/password/forgot/'), search: returnToSearch })}
       footer={!isRegister && hasOidcPending && controls?.oidc?.cancel ? (
         <Button type="button" variant="outline" className="h-11 w-full rounded-lg" disabled={isSubmitting || isCancelling} onClick={handleCancel}>
           {isCancelling ? xpodAccountPageCopy.cancellingAuthorization : xpodAccountPageCopy.cancelAuthorization}
