@@ -524,8 +524,8 @@ describe('default host harness scanner registry', () => {
     const userLine = JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-28T07:00:02Z', content: `<USER_REQUEST>\n${'s'.repeat(120)} straddle prompt\n</USER_REQUEST>` });
     const prefixBytes = Buffer.byteLength(`${prefixLines.join('\n')}\n`, 'utf8');
     const userLineEnd = prefixBytes + Buffer.byteLength(`${userLine}\n`, 'utf8');
-    expect(prefixBytes).toBeLessThan(65_536);
-    expect(userLineEnd).toBeGreaterThan(65_536);
+    expect(prefixBytes < 65_536).toBe(true);
+    expect(userLineEnd > 65_536).toBe(true);
     await writeJsonl(
       path.join(appRoot, 'sys-then-user-straddle-64k', '.system_generated', 'logs', 'transcript.jsonl'),
       [...prefixLines, userLine],
