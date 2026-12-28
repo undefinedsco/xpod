@@ -1,4 +1,5 @@
 import { scopeAccountUrl } from '../utils/account-interaction-url';
+import { resolveReturnToSearch } from '../utils/returnTo';
 import { resolveHostedAccountControlUrl } from '../utils/account-control-url';
 import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
@@ -20,8 +21,7 @@ export function ForgotPasswordPage() {
   const [status, setStatus] = useState<'idle' | 'submitting' | 'success' | 'error'>('idle');
   const [error, setError] = useState<string | undefined>();
 
-  const returnTo = searchParams.get('returnTo');
-  const loginSearch = returnTo ? `?${new URLSearchParams({ returnTo })}` : '';
+  const loginSearch = resolveReturnToSearch(searchParams.toString());
 
   const submit = async (value: string) => {
     if (status === 'submitting') return;

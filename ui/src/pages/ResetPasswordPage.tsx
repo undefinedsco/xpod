@@ -1,4 +1,5 @@
 import { scopeAccountUrl } from '../utils/account-interaction-url';
+import { resolveReturnToSearch } from '../utils/returnTo';
 import { resolveHostedAccountControlUrl } from '../utils/account-control-url';
 import { useState } from 'react';
 import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
@@ -22,8 +23,7 @@ export function ResetPasswordPage() {
   const [error, setError] = useState<string | undefined>();
   const recordId = searchParams.get('rid') || searchParams.get('token');
 
-  const returnTo = searchParams.get('returnTo');
-  const loginSearch = returnTo ? `?${new URLSearchParams({ returnTo })}` : '';
+  const loginSearch = resolveReturnToSearch(searchParams.toString());
 
   if (!recordId) {
     return <Navigate to={{ pathname: scopeAccountUrl('/.account/login/password/forgot/'), search: loginSearch }} replace />;
