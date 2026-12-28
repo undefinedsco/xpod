@@ -173,7 +173,7 @@ export class CodexSessionScanner implements HostHarnessSessionScanner {
 
     // Prefer response_item messages when present to avoid duplicating event_msg mirrors.
     const messages = responseMessages.length > 0 ? responseMessages : eventMessages;
-    if (messages.length === 0) return null;
+    if (!messages.some((message) => message.role === 'user')) return null;
 
     return finalizeSession({
       harnessId: this.id,
