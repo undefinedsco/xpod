@@ -144,7 +144,7 @@ async function discoverControl(
   } catch {
     return { error: 'control-undiscoverable' };
   }
-  if (advertised.hash || advertised.username || advertised.password) {
+  if (advertised.search || advertised.hash || advertised.username || advertised.password) {
     return { error: 'control-unsafe-uri' };
   }
   const containerUrl = new URL(container);
@@ -288,29 +288,34 @@ async function grantAcp(input: {
     .addUrl(ACP_AGENT, input.agent)
     .build());
 
+  if (input.loaded.etag) {
+    let turtle: string;
+    try {
+      turtle = await solidDatasetAsTurtle(next);
+    } catch {
+      return { granted: false, reason: 'grant-failed' };
+    }
+    try {
+      const put = await input.authFetch(input.controlUri, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'text/turtle', 'If-Match': input.loaded.etag },
+        body: turtle,
+        signal: AbortSignal.timeout(input.timeoutMs),
+      });
+      if (put.ok) {
+        return { granted: true, mechanism: 'acp', controlUri: input.controlUri };
+      }
+      return { granted: false, reason: put.status === 412 ? 'control-concurrent-modification' : 'grant-failed' };
+    } catch {
+      return { granted: false, reason: 'grant-failed' };
+    }
+  }
+
   try {
     await saveSolidDatasetAt(input.controlUri, next, {
       fetch: boundedFetch(input.authFetch, input.timeoutMs) as never,
     });
     return { granted: true, mechanism: 'acp', controlUri: input.controlUri };
-  } catch {
-    if (!input.loaded.etag) {
-      return { granted: false, reason: 'control-concurrent-modification' };
-    }
-  }
-
-  try {
-    const turtle = await solidDatasetAsTurtle(next);
-    const put = await input.authFetch(input.controlUri, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'text/turtle', 'If-Match': input.loaded.etag },
-      body: turtle,
-      signal: AbortSignal.timeout(input.timeoutMs),
-    });
-    if (put.ok) {
-      return { granted: true, mechanism: 'acp', controlUri: input.controlUri };
-    }
-    return { granted: false, reason: put.status === 412 ? 'control-concurrent-modification' : 'grant-failed' };
   } catch {
     return { granted: false, reason: 'grant-failed' };
   }
@@ -458,10 +463,10 @@ export interface OwnerRoomMemberAccessGranterOptions {
   grantContainerAccess?: typeof grantMatrixRoomContainerAccess;
 }
 
-function serverNameFor(configured: string | undefined, storage: string): string {
+function serverNameFor(configured: string | undefined, ownerWebId: string): string {
   if (configured) return configured;
   try {
-    return new URL(storage).host || 'localhost';
+    return new URL(ownerWebId).host || 'localhost';
   } catch {
     return 'localhost';
   }
@@ -505,19 +510,10 @@ export function createOwnerRoomMemberAccessGranter(
       return { granted: false };
     }
 
-    const aclResult = await grantContainerAccess({
-      roomId: input.roomId,
-      storage: input.storage,
-      roomContainer: input.roomContainer,
-      ownerWebId: input.ownerWebId,
-      redeemerWebId: input.redeemerWebId,
-      authFetch: ownerFetch,
-    });
-    if (!aclResult.granted) {
-      logger.warn(`Room container ACL grant declined for invite ${input.inviteId} (${aclResult.reason ?? 'unknown'}); falling back to pending_acl`);
-      return { granted: false };
-    }
-
+    // Write the room invite event and directory reference BEFORE granting container ACL.
+    // `inviteUser` runs under the owner's own deployment grant, so the invitee does not
+    // need container access yet. If `inviteUser` fails, no ACL is ever granted; if the
+    // subsequent ACL grant fails, the invite safely remains in `pending_acl` state.
     const ownerContext: MatrixStoreContext = {
       webId: input.ownerWebId,
       podUrl: input.storage,
@@ -531,7 +527,7 @@ export function createOwnerRoomMemberAccessGranter(
         taskCredential: { ownerGrant: true },
       },
     };
-    const redeemerMxid = matrixUserIdForWebId(input.redeemerWebId, serverNameFor(options.serverName, input.storage));
+    const redeemerMxid = matrixUserIdForWebId(input.redeemerWebId, serverNameFor(options.serverName, input.ownerWebId));
     try {
       await options.matrixStore.inviteUser(input.roomId, redeemerMxid, ownerContext, input.redeemerWebId);
     } catch (error) {
@@ -543,6 +539,19 @@ export function createOwnerRoomMemberAccessGranter(
         return { granted: false };
       }
       throw error;
+    }
+
+    const aclResult = await grantContainerAccess({
+      roomId: input.roomId,
+      storage: input.storage,
+      roomContainer: input.roomContainer,
+      ownerWebId: input.ownerWebId,
+      redeemerWebId: input.redeemerWebId,
+      authFetch: ownerFetch,
+    });
+    if (!aclResult.granted) {
+      logger.warn(`Room container ACL grant declined for invite ${input.inviteId} (${aclResult.reason ?? 'unknown'}); falling back to pending_acl`);
+      return { granted: false };
     }
 
     return { granted: true };

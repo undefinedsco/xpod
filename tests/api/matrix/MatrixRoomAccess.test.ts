@@ -111,6 +111,21 @@ describe('grantMatrixRoomContainerAccess', () => {
     })).toEqual({ granted: false, reason: 'control-not-own-resource' });
     expect(foreignFetch).toHaveBeenCalledTimes(1);
 
+    // Query-string ACL link is refused.
+    const queryFetch = vi.fn(async () => new Response('', {
+      status: 200,
+      headers: { Link: `<${roomContainer}.acr?foo=1>; rel="acl"` },
+    }));
+    expect(await grantMatrixRoomContainerAccess({
+      roomId,
+      storage: alicePod,
+      roomContainer,
+      ownerWebId: alice,
+      redeemerWebId: bob,
+      authFetch: queryFetch,
+    })).toEqual({ granted: false, reason: 'control-unsafe-uri' });
+    expect(queryFetch).toHaveBeenCalledTimes(1);
+
     // Owner already owns the room: short-circuit without touching ACL.
     authFetch.mockClear();
     expect(await grantMatrixRoomContainerAccess({
@@ -194,6 +209,7 @@ describe('grantMatrixRoomContainerAccess', () => {
     ].join('\n');
     let putCount = 0;
 
+    const putHeaders: Array<string | null> = [];
     const authFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const method = (init?.method ?? 'GET').toUpperCase();
@@ -211,6 +227,7 @@ describe('grantMatrixRoomContainerAccess', () => {
       }
       if (url === acrUri && method === 'PUT') {
         putCount += 1;
+        putHeaders.push(new Headers(init?.headers).get('If-Match'));
         storedAcr = typeof init?.body === 'string' ? init.body : storedAcr;
         return new Response('', { status: 205 });
       }
@@ -227,6 +244,7 @@ describe('grantMatrixRoomContainerAccess', () => {
     });
     expect(first).toEqual({ granted: true, mechanism: 'acp', controlUri: acrUri });
     expect(putCount).toBe(1);
+    expect(putHeaders[0]).toBe('"v1"');
     expect(storedAcr).toContain(alice);
     expect(storedAcr).toContain(bob);
     expect(storedAcr).not.toContain('PublicAgent');
@@ -257,6 +275,45 @@ describe('grantMatrixRoomContainerAccess', () => {
     expect(storedAcr).toContain(alice);
     expect(storedAcr).toContain(bob);
     expect(storedAcr).toContain(carol);
+  });
+
+  it('sends conditional If-Match on the first ACR PUT and fails closed on 412 without retrying', async () => {
+    const acrUri = `${roomContainer}.acr`;
+    const storedAcr = [
+      '@prefix acp: <http://www.w3.org/ns/solid/acp#>.',
+      '@prefix acl: <http://www.w3.org/ns/auth/acl#>.',
+      `<${acrUri}#acr> a acp:AccessControlResource; acp:resource <${roomContainer}>.`,
+    ].join('\n');
+    const puts: Array<string | null> = [];
+    const authFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === roomContainer && method === 'HEAD') {
+        return new Response('', { status: 200, headers: { Link: `<${acrUri}>; rel="acl"` } });
+      }
+      if (url === acrUri && method === 'GET') {
+        return new Response(storedAcr, {
+          status: 200,
+          headers: { 'Content-Type': 'text/turtle', ETag: '"etag-42"' },
+        });
+      }
+      if (url === acrUri && method === 'PUT') {
+        puts.push(new Headers(init?.headers).get('If-Match'));
+        return new Response('', { status: 412 });
+      }
+      return new Response('', { status: 500 });
+    });
+
+    const result = await grantMatrixRoomContainerAccess({
+      roomId,
+      storage: alicePod,
+      roomContainer,
+      ownerWebId: alice,
+      redeemerWebId: bob,
+      authFetch,
+    });
+    expect(result).toEqual({ granted: false, reason: 'control-concurrent-modification' });
+    expect(puts).toEqual(['"etag-42"']);
   });
 
   it('refuses to mutate an ACR that targets a different/parent resource', async () => {
@@ -318,17 +375,29 @@ describe('createOwnerRoomMemberAccessGranter wired into registerMatrixInviteRout
     };
   }
 
-  it('uses owner grant to grant room ACL + inviteUser, then joins as redeemer with storageBinding', async () => {
+  it('calls inviteUser BEFORE grantContainerAccess, then joins as redeemer with storageBinding', async () => {
+    const order: string[] = [];
     const ownerFetch = vi.fn() as unknown as typeof fetch;
     const podAccess: PodAccessFetchProvider = {
       getPodFetch: vi.fn(async () => ownerFetch),
     };
-    const grantContainerAccess = vi.fn(async () => ({
-      granted: true,
-      mechanism: 'acp' as const,
-      controlUri: `${roomContainer}.acr`,
-    }));
-    const store = createStoreMock();
+    const grantContainerAccess = vi.fn(async () => {
+      order.push('grantContainerAccess');
+      return {
+        granted: true,
+        mechanism: 'acp' as const,
+        controlUri: `${roomContainer}.acr`,
+      };
+    });
+    const store = createStoreMock({
+      inviteUser: vi.fn(async () => {
+        order.push('inviteUser');
+      }),
+      joinRoom: vi.fn(async () => {
+        order.push('joinRoom');
+        return { roomId };
+      }),
+    });
     const inviteStore = new InMemoryMatrixRoomInviteStore(() => 10_000);
     const { server, routes } = createMockServer();
 
@@ -368,6 +437,7 @@ describe('createOwnerRoomMemberAccessGranter wired into registerMatrixInviteRout
       status: 'joined',
       storageBinding: binding,
     });
+    expect(order).toEqual(['inviteUser', 'grantContainerAccess', 'joinRoom']);
 
     expect(podAccess.getPodFetch).toHaveBeenCalledWith(alice, {
       podBaseUrl: alicePod,
@@ -477,6 +547,9 @@ describe('createOwnerRoomMemberAccessGranter wired into registerMatrixInviteRout
       expect(res.body().status, scenario.name).toBe('pending_acl');
       expect(res.body().storageBinding, scenario.name).toBeUndefined();
       expect(store.joinRoom, scenario.name).not.toHaveBeenCalled();
+      if (scenario.name === 'inviteUser denied' && scenario.grantContainerAccess) {
+        expect(scenario.grantContainerAccess).not.toHaveBeenCalled();
+      }
     }
   });
 
