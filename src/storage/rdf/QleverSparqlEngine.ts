@@ -1,6 +1,7 @@
 import type { AsyncIterator } from 'asynciterator';
 import { ArrayIterator } from 'asynciterator';
 import type { Quad, Term, Variable } from '@rdfjs/types';
+import { getLoggerFor } from 'global-logger-factory';
 import { Parser as N3Parser } from 'n3';
 import { DataFactory as RdfDataFactory } from 'rdf-data-factory';
 import type {
@@ -29,6 +30,56 @@ type QleverBindingsStream = AsyncIterator<RdfSparqlBindings> & {
 
 const rdfDataFactory = new RdfDataFactory();
 const XPOD_RDF_STATUS_CANCELLED = 3;
+const XPOD_RDF_STATUS_STALE_STATS = 5;
+const XPOD_RDF_STATUS_BACKEND_ERROR = 100;
+const CONCURRENT_TERM_RESOLUTION_RETRY_DELAYS_MS = [ 25, 75 ] as const;
+const OVERALL_RESULT_TERM_RESOLUTION_ERROR_RE =
+  /^(?:Native SPARQL engine failed:\s*)?failed to resolve QLever result terms\b/i;
+
+function isRetryableConcurrentTermResolutionFailure(result: RdfNativeSparqlResult): boolean {
+  if (result.status !== 'error') {
+    return false;
+  }
+  if (result.queryStatus === XPOD_RDF_STATUS_STALE_STATS) {
+    return true;
+  }
+  if (
+    typeof result.error === 'string'
+    && OVERALL_RESULT_TERM_RESOLUTION_ERROR_RE.test(result.error.trim())
+    && (
+      result.queryStatus === undefined
+      || result.queryStatus === XPOD_RDF_STATUS_BACKEND_ERROR
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function formatNativeSparqlError(result: RdfNativeSparqlResult): string {
+  const detail = result.error || 'QLever returned an error result';
+  if (result.queryStatus === undefined || /\(status=\d+\)/i.test(detail)) {
+    return detail;
+  }
+  return `${detail} (status=${result.queryStatus})`;
+}
+
+async function waitWithSignal(delayMs: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) {
+    return false;
+  }
+  return new Promise<boolean>((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, delayMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 /**
  * Thin CSS SparqlEngine adapter over the shared native QLever envelope.
@@ -37,6 +88,8 @@ const XPOD_RDF_STATUS_CANCELLED = 3;
  * alternate evaluator, planner, update compiler, or secondary execution path.
  */
 export class QleverSparqlEngine implements SparqlEngine {
+  private readonly logger = getLoggerFor(this);
+
   public constructor(private readonly rdfEngine: RdfEngineLike) {
     if (typeof rdfEngine.sparqlQuery !== 'function') {
       throw new Error('QleverSparqlEngine requires an RdfEngine with native SPARQL support');
@@ -219,30 +272,55 @@ export class QleverSparqlEngine implements SparqlEngine {
     options?: SparqlQueryOptions,
   ): Promise<RdfNativeSparqlResult> {
     assertServerOwnedNativeSparqlQuery(query, basePath);
-    const result = await this.rdfEngine.sparqlQuery!(query, {
-      basePath,
-      operation,
-      acceptMediaType,
-      ...(accessScope ? { accessScope } : {}),
-      ...(options?.sourceUri === undefined ? {} : { sourceUri: options.sourceUri }),
-      ...(options?.vectorQuery === undefined ? {} : { vectorQuery: options.vectorQuery }),
-      ...(options?.defaultDataset === undefined ? {} : { defaultDataset: options.defaultDataset }),
-      ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-      ...(options?.signal ? { signal: options.signal } : {}),
-    });
-    if (result.status === 'ok') {
-      return result;
+    const deadline = options?.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
+    let attempt = 0;
+
+    while (true) {
+      const remainingMs = deadline !== undefined ? Math.max(1, deadline - Date.now()) : undefined;
+      const result = await this.rdfEngine.sparqlQuery!(query, {
+        basePath,
+        operation,
+        acceptMediaType,
+        ...(accessScope ? { accessScope } : {}),
+        ...(options?.sourceUri === undefined ? {} : { sourceUri: options.sourceUri }),
+        ...(options?.vectorQuery === undefined ? {} : { vectorQuery: options.vectorQuery }),
+        ...(options?.defaultDataset === undefined ? {} : { defaultDataset: options.defaultDataset }),
+        ...(remainingMs === undefined ? {} : { timeoutMs: remainingMs }),
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      if (result.status === 'ok') {
+        return result;
+      }
+      if (result.status === 'unsupported') {
+        throw new UnsupportedSparqlQueryError(
+          result.error || 'QLever reported the SPARQL query as unsupported',
+          { capability: 'sparql.qlever' },
+        );
+      }
+      if (options?.timeoutMs !== undefined && result.queryStatus === XPOD_RDF_STATUS_CANCELLED) {
+        throw new NativeSparqlTimeoutError(options.timeoutMs, result.error);
+      }
+      if (
+        attempt < CONCURRENT_TERM_RESOLUTION_RETRY_DELAYS_MS.length
+        && !options?.signal?.aborted
+        && isRetryableConcurrentTermResolutionFailure(result)
+      ) {
+        const delayMs = CONCURRENT_TERM_RESOLUTION_RETRY_DELAYS_MS[attempt];
+        if (deadline === undefined || deadline - Date.now() > delayMs) {
+          attempt += 1;
+          this.logger.warn(
+            `Retrying native SPARQL ${operation} after transient term/snapshot race `
+            + `(attempt ${attempt}/${CONCURRENT_TERM_RESOLUTION_RETRY_DELAYS_MS.length}, `
+            + `status=${result.queryStatus ?? 'unknown'})`,
+          );
+          const completed = await waitWithSignal(delayMs, options?.signal);
+          if (completed) {
+            continue;
+          }
+        }
+      }
+      throw new NativeSparqlExecutionError(formatNativeSparqlError(result));
     }
-    if (result.status === 'unsupported') {
-      throw new UnsupportedSparqlQueryError(
-        result.error || 'QLever reported the SPARQL query as unsupported',
-        { capability: 'sparql.qlever' },
-      );
-    }
-    if (options?.timeoutMs !== undefined && result.queryStatus === XPOD_RDF_STATUS_CANCELLED) {
-      throw new NativeSparqlTimeoutError(options.timeoutMs, result.error);
-    }
-    throw new NativeSparqlExecutionError(result.error || 'QLever returned an error result');
   }
 }
 
