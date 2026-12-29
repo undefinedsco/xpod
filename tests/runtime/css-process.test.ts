@@ -585,4 +585,17 @@ describe('CSS child process env and args', () => {
     expect(env.CSS_USAGE_DB_URL).toBeUndefined();
     expect(env.KEEP_ME).toBe('yes');
   });
+
+  it('passes dynamic API_PORT and API_SOCKET_PATH into CSS child env for resource-change forwarding', () => {
+    const portEnv = buildCssChildEnv('http://localhost:3000/', 3001, undefined, undefined, {}, 'sec', 'local', {
+      apiPort: 4321,
+    });
+    expect(portEnv.API_PORT).toBe('4321');
+    expect(portEnv.API_SOCKET_PATH).toBeUndefined();
+
+    const socketEnv = buildCssChildEnv('http://localhost:3000/', 3001, undefined, undefined, {}, 'sec', 'local', {
+      apiSocketPath: '/tmp/xpod-api.sock',
+    });
+    expect(socketEnv.API_SOCKET_PATH).toBe('/tmp/xpod-api.sock');
+  });
 });

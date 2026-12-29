@@ -91,10 +91,12 @@ describe('ResourceChangeBridge', () => {
 
     const publisher = new ResourceChangeBridgeListener({
       redisUrl: 'redis://127.0.0.1:6379',
+      originId: 'css-proc-1',
       createRedisClient: () => pubRedis.client,
     });
     const subscriber = new ResourceChangeRedisSubscriber({
       redisUrl: 'redis://127.0.0.1:6379',
+      originId: 'api-proc-2',
       createRedisClient: () => subRedis.client,
       onEvent: (event) => { received.push(event); },
     });
@@ -105,11 +107,12 @@ describe('ResourceChangeBridge', () => {
     expect(subRedis.subscribed).toEqual([RESOURCE_CHANGES_REDIS_CHANNEL]);
     expect(pubRedis.published).toHaveLength(1);
     expect(pubRedis.published[0].channel).toBe(RESOURCE_CHANGES_REDIS_CHANNEL);
-    expect(JSON.parse(pubRedis.published[0].message)).toEqual(sampleEvent);
+    expect(JSON.parse(pubRedis.published[0].message)).toEqual({ ...sampleEvent, originId: 'css-proc-1' });
 
-    // Wrong channel and malformed JSON are ignored.
+    // Wrong channel, malformed JSON, and same-origin self-echoes are ignored.
     subRedis.emitter.emit('message', 'other-channel', JSON.stringify(sampleEvent));
     subRedis.emitter.emit('message', RESOURCE_CHANGES_REDIS_CHANNEL, 'not-json');
+    subRedis.emitter.emit('message', RESOURCE_CHANGES_REDIS_CHANNEL, JSON.stringify({ ...sampleEvent, originId: 'api-proc-2' }));
     subRedis.emitter.emit('message', RESOURCE_CHANGES_REDIS_CHANNEL, pubRedis.published[0].message);
     await Promise.resolve();
     expect(received).toEqual([sampleEvent]);
@@ -147,6 +150,7 @@ describe('ResourceChangeBridge', () => {
     const runtime = registerDeviceNotificationRuntime(server, {
       origin,
       internalAuthSecret: secret,
+      originId: 'api-proc-1',
     });
     await server.start();
     cleanups.push(async () => {
@@ -188,11 +192,22 @@ describe('ResourceChangeBridge', () => {
     });
     expect(bad.status).toBe(400);
 
-    // Valid loopback publisher forward reaches the subscribed DeviceNotificationHub connection.
+    // Same-process loopback echo is suppressed so in-process globalListeners do not double-publish.
+    const selfPublisher = new ResourceChangeBridgeListener({
+      redisUrl: '',
+      apiPort: port.port,
+      internalAuthSecret: secret,
+      originId: 'api-proc-1',
+    });
+    await selfPublisher.onResourceChanged(sampleEvent);
+    expect(delivered.filter((frame: any) => frame.type === 'event')).toHaveLength(0);
+
+    // Cross-process loopback publisher forward reaches the subscribed DeviceNotificationHub connection once.
     const publisher = new ResourceChangeBridgeListener({
       redisUrl: '',
       apiPort: port.port,
       internalAuthSecret: secret,
+      originId: 'css-proc-2',
     });
     await publisher.onResourceChanged(sampleEvent);
 

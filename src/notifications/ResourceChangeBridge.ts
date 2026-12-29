@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import * as http from 'node:http';
 import type { IncomingMessage } from 'node:http';
 import { getLoggerFor } from 'global-logger-factory';
@@ -14,6 +14,8 @@ import { attachRedisClientErrorHandler, closeRedisClient } from '../storage/redi
 export const RESOURCE_CHANGES_REDIS_CHANNEL = 'xpod:resource-changes';
 export const INTERNAL_RESOURCE_CHANGE_ENDPOINT = '/internal/notifications/resource-change';
 export const INTERNAL_RESOURCE_CHANGE_HEADER = 'x-xpod-internal-notification-secret';
+export const RESOURCE_CHANGE_ORIGIN_HEADER = 'x-xpod-internal-notification-origin';
+export const PROCESS_RESOURCE_CHANGE_ORIGIN_ID = randomUUID();
 
 const VALID_ACTIONS = new Set<ResourceChangeAction>(['create', 'update', 'delete']);
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
@@ -28,6 +30,8 @@ export interface ResourceChangeBridgePublisherOptions {
   apiSocketPath?: string;
   /** Shared secret matching API gatewayAdminProxyAuthSecret (defaults to XPOD_GATEWAY_ADMIN_PROXY_AUTH_SECRET). */
   internalAuthSecret?: string;
+  /** Per-process origin identifier used to skip duplicate self-delivery when CSS and API share a process. */
+  originId?: string;
   /** Optional Redis client factory for tests. */
   createRedisClient?: (url: string) => Redis;
   /** Optional HTTP request implementation for tests. */
@@ -37,6 +41,8 @@ export interface ResourceChangeBridgePublisherOptions {
 export interface ResourceChangeRedisSubscriberOptions {
   redisUrl: string;
   onEvent: (event: ResourceChangeEvent) => void | Promise<void>;
+  /** Per-process origin identifier; messages emitted by the same process are skipped. */
+  originId?: string;
   createRedisClient?: (url: string) => Redis;
 }
 
@@ -108,6 +114,7 @@ export class ResourceChangeBridgeListener implements ResourceChangeListener, Fin
   private readonly apiPort?: number;
   private readonly apiSocketPath?: string;
   private readonly internalAuthSecret?: string;
+  private readonly originId: string;
   private readonly createRedisClient: (url: string) => Redis;
   private readonly httpRequest: typeof http.request;
   private redisClient?: Redis;
@@ -118,19 +125,19 @@ export class ResourceChangeBridgeListener implements ResourceChangeListener, Fin
     this.apiPort = options.apiPort ?? parsePort(process.env.API_PORT);
     this.apiSocketPath = options.apiSocketPath ?? (process.env.API_SOCKET_PATH?.trim() || undefined);
     this.internalAuthSecret = options.internalAuthSecret ?? (process.env.XPOD_GATEWAY_ADMIN_PROXY_AUTH_SECRET || undefined);
+    this.originId = options.originId ?? PROCESS_RESOURCE_CHANGE_ORIGIN_ID;
     this.createRedisClient = options.createRedisClient ?? ((url) => new Redis(url, { lazyConnect: true, maxRetriesPerRequest: 1 }));
     this.httpRequest = options.httpRequest ?? http.request;
   }
 
   public async onResourceChanged(event: ResourceChangeEvent): Promise<void> {
     if (this.shuttingDown) return;
-    const payload = JSON.stringify(event);
     if (this.redisUrl) {
-      await this.publishRedis(payload);
+      await this.publishRedis(JSON.stringify({ ...event, originId: this.originId }));
       return;
     }
     if (this.apiSocketPath || this.apiPort) {
-      await this.publishLoopbackHttp(payload);
+      await this.publishLoopbackHttp(JSON.stringify(event));
     }
   }
 
@@ -176,6 +183,7 @@ export class ResourceChangeBridgeListener implements ResourceChangeListener, Fin
       const headers: Record<string, string | number> = {
         'Content-Type': 'application/json',
         'Content-Length': body.length,
+        [RESOURCE_CHANGE_ORIGIN_HEADER]: this.originId,
         ...(this.internalAuthSecret ? { [INTERNAL_RESOURCE_CHANGE_HEADER]: this.internalAuthSecret } : {}),
       };
       const reqOptions: http.RequestOptions = this.apiSocketPath
@@ -218,10 +226,12 @@ export class ResourceChangeBridgeListener implements ResourceChangeListener, Fin
 export class ResourceChangeRedisSubscriber {
   private readonly logger = getLoggerFor(this);
   private readonly client: Redis;
+  private readonly originId: string;
   private shuttingDown = false;
   private started = false;
 
   public constructor(private readonly options: ResourceChangeRedisSubscriberOptions) {
+    this.originId = options.originId ?? PROCESS_RESOURCE_CHANGE_ORIGIN_ID;
     const create = options.createRedisClient ?? ((url) => new Redis(url, { lazyConnect: true, maxRetriesPerRequest: 1 }));
     this.client = create(options.redisUrl);
     attachRedisClientErrorHandler(this.client, {
@@ -235,6 +245,10 @@ export class ResourceChangeRedisSubscriber {
       try {
         parsed = JSON.parse(message);
       } catch {
+        return;
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        && (parsed as Record<string, unknown>).originId === this.originId) {
         return;
       }
       const event = parseResourceChangeEvent(parsed);

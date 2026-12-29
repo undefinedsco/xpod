@@ -7,6 +7,8 @@ import { DeviceNotificationHub } from '../../notifications/DeviceNotificationHub
 import { DeviceNotificationResourceListener } from '../../notifications/DeviceNotificationResourceListener';
 import {
   INTERNAL_RESOURCE_CHANGE_ENDPOINT,
+  PROCESS_RESOURCE_CHANGE_ORIGIN_ID,
+  RESOURCE_CHANGE_ORIGIN_HEADER,
   ResourceChangeRedisSubscriber,
   isInternalResourceChangeAuthorized,
   parseResourceChangeEvent,
@@ -24,6 +26,8 @@ export interface DeviceNotificationRuntimeOptions {
   ticketTtlMs?: number;
   redisUrl?: string;
   internalAuthSecret?: string;
+  /** Per-process origin identifier used to skip duplicate self-delivery when CSS and API share a process. */
+  originId?: string;
   createRedisClient?: (url: string) => Redis;
   authorizeTopic?: ConstructorParameters<typeof DeviceNotificationHub>[0]['authorizeTopic'];
 }
@@ -72,9 +76,11 @@ export function registerDeviceNotificationRuntime(
     origin: options.origin,
     hub,
   });
+  const originId = options.originId ?? PROCESS_RESOURCE_CHANGE_ORIGIN_ID;
   const redisSubscriber = options.redisUrl
     ? new ResourceChangeRedisSubscriber({
       redisUrl: options.redisUrl,
+      originId,
       onEvent: (event) => resourceListener.onResourceChanged(event),
       createRedisClient: options.createRedisClient,
     })
@@ -89,6 +95,11 @@ export function registerDeviceNotificationRuntime(
   server.post(INTERNAL_RESOURCE_CHANGE_ENDPOINT, async (request, response) => {
     if (!isInternalResourceChangeAuthorized(request, options.internalAuthSecret)) {
       sendJson(response, 403, { error: 'Forbidden' });
+      return;
+    }
+    if (request.headers[RESOURCE_CHANGE_ORIGIN_HEADER] === originId) {
+      response.writeHead(204);
+      response.end();
       return;
     }
     let body: unknown;
