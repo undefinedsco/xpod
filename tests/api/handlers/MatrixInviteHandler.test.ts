@@ -1,7 +1,15 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import { registerMatrixInviteRoutes } from '../../../src/api/handlers/MatrixInviteHandler';
-import { InMemoryMatrixRoomInviteStore } from '../../../src/api/matrix/MatrixRoomInvites';
+import {
+  DEFAULT_AUTO_GRANT_MAX_USES,
+  DEFAULT_INVITE_EXPIRES_IN_SECONDS,
+  InMemoryMatrixRoomInviteStore,
+} from '../../../src/api/matrix/MatrixRoomInvites';
+import { deriveRoomStorageBinding } from '../../../src/api/matrix/MatrixRoomDirectory';
 import { MatrixError } from '../../../src/api/matrix/MatrixError';
 import { matrixUserIdForWebId } from '../../../src/api/matrix/MatrixIdentity';
 import type { ApiServer } from '../../../src/api/ApiServer';
@@ -155,6 +163,7 @@ describe('MatrixInviteHandler', () => {
       memberCount: 2,
       superAgentCount: 1,
       allowSuperAgentJoin: true,
+      joinMode: 'owner_approval',
       expiresAt: 10_000 + 3_600_000,
       maxUses: 3,
       remainingUses: 3,
@@ -257,5 +266,401 @@ describe('MatrixInviteHandler', () => {
     );
     expect(redeem.response.statusCode).toBe(200);
     expect(redeem.body().status).toBe('joined');
+    expect(redeem.body().storageBinding).toEqual(deriveRoomStorageBinding(alicePod, roomId));
+  });
+
+  it('auto_grant consumes slot first, grants room-scoped ACL only, joins as redeemer, returns storageBinding, and retries idempotently', async () => {
+    const events: string[] = [];
+    const expectedBinding = deriveRoomStorageBinding(alicePod, roomId);
+    const inviteStore = new InMemoryMatrixRoomInviteStore(() => 10_000);
+    const baseConsume = inviteStore.consumeAndRecordRedemption.bind(inviteStore);
+    inviteStore.consumeAndRecordRedemption = vi.fn(async (input) => {
+      events.push(`consume:${input.memberType}`);
+      return baseConsume(input);
+    });
+    const grantRoomMemberAccess = vi.fn(async (input) => {
+      events.push(`grant:${input.redeemerWebId}:${input.roomContainer}`);
+      return { granted: true };
+    });
+    const store = createStoreMock({
+      joinRoom: vi.fn(async (_roomId, ctx) => {
+        events.push(`join:${ctx.webId}:${ctx.roomContainer}`);
+        return { roomId };
+      }),
+    });
+    const { server, routes } = createMockServer();
+    registerMatrixInviteRoutes(server, {
+      store,
+      inviteStore,
+      baseUrl: 'https://chat.example',
+      resolvePodUrl: async webId => (webId === alice ? alicePod : bobPod),
+      grantRoomMemberAccess,
+    });
+
+    // Owner mints auto_grant invite with omitted limits -> defaults to maxUses=20, 7d expiry.
+    const minted = createResponse();
+    await routes['POST /api/matrix/rooms/:roomId/invites'].handler(
+      createRequest(
+        `/api/matrix/rooms/${encodeURIComponent(roomId)}/invites`,
+        { joinMode: 'auto_grant', creatorDisplayName: 'Alice' },
+        alice,
+      ),
+      minted.response,
+      { roomId: encodeURIComponent(roomId) },
+    );
+    expect(minted.response.statusCode).toBe(201);
+    const mintedBody = minted.body();
+    expect(mintedBody.joinMode).toBe('auto_grant');
+    expect(mintedBody.maxUses).toBe(DEFAULT_AUTO_GRANT_MAX_USES);
+    expect(mintedBody.expiresAt).toBe(10_000 + DEFAULT_INVITE_EXPIRES_IN_SECONDS * 1000);
+
+    // Public preview NEVER leaks storageBinding, Pod URL, WebID, or roomId.
+    const preview = createResponse();
+    await routes['GET /api/matrix/invites/:token'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(mintedBody.token)}`),
+      preview.response,
+      { token: encodeURIComponent(mintedBody.token) },
+    );
+    expect(preview.response.statusCode).toBe(200);
+    expect(preview.body().joinMode).toBe('auto_grant');
+    const previewJson = JSON.stringify(preview.body());
+    expect(previewJson).not.toContain('storageBinding');
+    expect(previewJson).not.toContain(expectedBinding.roomContainer);
+    expect(previewJson).not.toContain(expectedBinding.chatIri);
+    expect(previewJson).not.toContain(expectedBinding.threadIri);
+    expect(previewJson).not.toContain(alicePod);
+    expect(previewJson).not.toContain(alice);
+    expect(previewJson).not.toContain(roomId);
+
+    // Reject kind: 'worker' BEFORE consuming any slot or granting ACL.
+    const workerAttempt = createResponse();
+    await routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(
+        `/api/matrix/invites/${encodeURIComponent(mintedBody.token)}/redeem`,
+        { bringSuperAgent: { agentUri: 'https://pods.example/bob/workers/w1#this', kind: 'worker' } },
+        bob,
+      ),
+      workerAttempt.response,
+      { token: encodeURIComponent(mintedBody.token) },
+    );
+    expect(workerAttempt.response.statusCode).toBe(400);
+    expect(grantRoomMemberAccess).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+
+    // Happy path redemption: consume -> grant (room container only) -> joinRoom as Bob.
+    const redeemed = createResponse();
+    await routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(mintedBody.token)}/redeem`, {}, bob),
+      redeemed.response,
+      { token: encodeURIComponent(mintedBody.token) },
+    );
+    expect(redeemed.response.statusCode).toBe(200);
+    expect(redeemed.body()).toMatchObject({
+      inviteId: mintedBody.inviteId,
+      roomId,
+      status: 'joined',
+      alreadyRedeemed: false,
+      storageBinding: expectedBinding,
+    });
+    expect(grantRoomMemberAccess).toHaveBeenCalledTimes(1);
+    expect(grantRoomMemberAccess).toHaveBeenCalledWith({
+      roomId,
+      storage: alicePod,
+      roomContainer: expectedBinding.roomContainer,
+      ownerWebId: alice,
+      redeemerWebId: bob,
+      inviteId: mintedBody.inviteId,
+    });
+    expect(expectedBinding.roomContainer).not.toBe(alicePod);
+    expect(events).toEqual([
+      'consume:human',
+      `grant:${bob}:${expectedBinding.roomContainer}`,
+      `join:${bob}:${expectedBinding.roomContainer}`,
+    ]);
+
+    // Idempotent retry does not consume another slot or re-invoke grantRoomMemberAccess.
+    const retry = createResponse();
+    await routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(mintedBody.token)}/redeem`, {}, bob),
+      retry.response,
+      { token: encodeURIComponent(mintedBody.token) },
+    );
+    expect(retry.response.statusCode).toBe(200);
+    expect(retry.body()).toMatchObject({
+      status: 'joined',
+      alreadyRedeemed: true,
+      storageBinding: expectedBinding,
+    });
+    expect(grantRoomMemberAccess).toHaveBeenCalledTimes(1);
+    const updated = await inviteStore.getInviteByToken(mintedBody.token);
+    expect(updated?.usesCount).toBe(1);
+  });
+
+  it('rejects unbounded auto_grant limits and never grants on revoked, expired, or exhausted invites', async () => {
+    let now = 10_000;
+    const grantRoomMemberAccess = vi.fn(async () => ({ granted: true }));
+    const store = createStoreMock({ joinRoom: vi.fn(async () => ({ roomId })) });
+    const inviteStore = new InMemoryMatrixRoomInviteStore(() => now);
+    const { server, routes } = createMockServer();
+    registerMatrixInviteRoutes(server, {
+      store,
+      inviteStore,
+      baseUrl: 'https://chat.example',
+      resolvePodUrl: async webId => (webId === alice ? alicePod : bobPod),
+      grantRoomMemberAccess,
+    });
+
+    // Reject maxUses: null and expiresInSeconds: null.
+    for (const payload of [
+      { joinMode: 'auto_grant', maxUses: null },
+      { joinMode: 'auto_grant', expiresInSeconds: null },
+      { joinMode: 'bogus' },
+    ]) {
+      const res = createResponse();
+      await routes['POST /api/matrix/rooms/:roomId/invites'].handler(
+        createRequest(`/api/matrix/rooms/${encodeURIComponent(roomId)}/invites`, payload, alice),
+        res.response,
+        { roomId: encodeURIComponent(roomId) },
+      );
+      expect(res.response.statusCode).toBe(400);
+    }
+
+    // Single-use auto_grant: first user succeeds even though slot is now full; second gets 409.
+    const oneShot = await inviteStore.createInvite({
+      storage: alicePod,
+      roomId,
+      creatorWebId: alice,
+      joinMode: 'auto_grant',
+      maxUses: 1,
+      expiresInSeconds: 120,
+    });
+    const firstRedeem = createResponse();
+    await routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(oneShot.token)}/redeem`, {}, bob),
+      firstRedeem.response,
+      { token: encodeURIComponent(oneShot.token) },
+    );
+    expect(firstRedeem.response.statusCode).toBe(200);
+    expect(firstRedeem.body().status).toBe('joined');
+    expect(grantRoomMemberAccess).toHaveBeenCalledTimes(1);
+
+    const carol = 'https://id.example/carol#me';
+    const exhaustedRes = createResponse();
+    await routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(oneShot.token)}/redeem`, {}, carol),
+      exhaustedRes.response,
+      { token: encodeURIComponent(oneShot.token) },
+    );
+    expect(exhaustedRes.response.statusCode).toBe(409);
+    expect(grantRoomMemberAccess).toHaveBeenCalledTimes(1);
+
+    // Revoked invite -> 410 without granting ACL.
+    const revokedInvite = await inviteStore.createInvite({
+      storage: alicePod,
+      roomId,
+      creatorWebId: alice,
+      joinMode: 'auto_grant',
+      maxUses: 5,
+      expiresInSeconds: 120,
+    });
+    await inviteStore.revokeInvite(alicePod, roomId, revokedInvite.invite.inviteId);
+    const revokedRes = createResponse();
+    await routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(revokedInvite.token)}/redeem`, {}, bob),
+      revokedRes.response,
+      { token: encodeURIComponent(revokedInvite.token) },
+    );
+    expect(revokedRes.response.statusCode).toBe(410);
+    expect(grantRoomMemberAccess).toHaveBeenCalledTimes(1);
+
+    // Expired invite -> 410 without granting ACL.
+    const expInvite = await inviteStore.createInvite({
+      storage: alicePod,
+      roomId,
+      creatorWebId: alice,
+      joinMode: 'auto_grant',
+      maxUses: 5,
+      expiresInSeconds: 60,
+    });
+    now += 61_000;
+    const expRes = createResponse();
+    await routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(expInvite.token)}/redeem`, {}, bob),
+      expRes.response,
+      { token: encodeURIComponent(expInvite.token) },
+    );
+    expect(expRes.response.statusCode).toBe(410);
+    expect(grantRoomMemberAccess).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back safely to pending_acl without storageBinding for owner_approval or missing/declined grant handler', async () => {
+    const store = createStoreMock();
+    const inviteStore = new InMemoryMatrixRoomInviteStore(() => 10_000);
+
+    // 1) auto_grant with NO grantRoomMemberAccess wired -> pending_acl, no storageBinding.
+    const s1 = createMockServer();
+    registerMatrixInviteRoutes(s1.server, {
+      store,
+      inviteStore,
+      baseUrl: 'https://chat.example',
+      resolvePodUrl: async webId => (webId === alice ? alicePod : bobPod),
+    });
+    const autoInvite = await inviteStore.createInvite({
+      storage: alicePod,
+      roomId,
+      creatorWebId: alice,
+      joinMode: 'auto_grant',
+    });
+    const r1 = createResponse();
+    await s1.routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(autoInvite.token)}/redeem`, {}, bob),
+      r1.response,
+      { token: encodeURIComponent(autoInvite.token) },
+    );
+    expect(r1.response.statusCode).toBe(200);
+    expect(r1.body().status).toBe('pending_acl');
+    expect(r1.body().storageBinding).toBeUndefined();
+
+    // 2) owner_approval NEVER calls grantRoomMemberAccess even when one is wired.
+    const grantSpy = vi.fn(async () => ({ granted: true }));
+    const s2 = createMockServer();
+    registerMatrixInviteRoutes(s2.server, {
+      store,
+      inviteStore,
+      baseUrl: 'https://chat.example',
+      resolvePodUrl: async webId => (webId === alice ? alicePod : bobPod),
+      grantRoomMemberAccess: grantSpy,
+    });
+    const approvalInvite = await inviteStore.createInvite({
+      storage: alicePod,
+      roomId,
+      creatorWebId: alice,
+      joinMode: 'owner_approval',
+    });
+    const r2 = createResponse();
+    await s2.routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(approvalInvite.token)}/redeem`, {}, bob),
+      r2.response,
+      { token: encodeURIComponent(approvalInvite.token) },
+    );
+    expect(r2.response.statusCode).toBe(200);
+    expect(r2.body().status).toBe('pending_acl');
+    expect(r2.body().storageBinding).toBeUndefined();
+    expect(grantSpy).not.toHaveBeenCalled();
+
+    // 3) auto_grant where grant handler returns { granted: false } -> pending_acl without joining.
+    const declinedStore = createStoreMock({ joinRoom: vi.fn(async () => ({ roomId })) });
+    const s3 = createMockServer();
+    registerMatrixInviteRoutes(s3.server, {
+      store: declinedStore,
+      inviteStore,
+      baseUrl: 'https://chat.example',
+      resolvePodUrl: async webId => (webId === alice ? alicePod : bobPod),
+      grantRoomMemberAccess: vi.fn(async () => ({ granted: false })),
+    });
+    const auto2 = await inviteStore.createInvite({
+      storage: alicePod,
+      roomId,
+      creatorWebId: alice,
+      joinMode: 'auto_grant',
+    });
+    const r3 = createResponse();
+    await s3.routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(auto2.token)}/redeem`, {}, bob),
+      r3.response,
+      { token: encodeURIComponent(auto2.token) },
+    );
+    expect(r3.response.statusCode).toBe(200);
+    expect(r3.body().status).toBe('pending_acl');
+    expect(r3.body().storageBinding).toBeUndefined();
+    expect(declinedStore.joinRoom).not.toHaveBeenCalled();
+
+    // 4) auto_grant where grant handler throws 403 -> pending_acl safely.
+    const s4 = createMockServer();
+    registerMatrixInviteRoutes(s4.server, {
+      store: declinedStore,
+      inviteStore,
+      baseUrl: 'https://chat.example',
+      resolvePodUrl: async webId => (webId === alice ? alicePod : bobPod),
+      grantRoomMemberAccess: vi.fn(async () => {
+        throw new MatrixError(403, 'M_FORBIDDEN', 'Owner credential unavailable');
+      }),
+    });
+    const auto3 = await inviteStore.createInvite({
+      storage: alicePod,
+      roomId,
+      creatorWebId: alice,
+      joinMode: 'auto_grant',
+    });
+    const r4 = createResponse();
+    await s4.routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(auto3.token)}/redeem`, {}, bob),
+      r4.response,
+      { token: encodeURIComponent(auto3.token) },
+    );
+    expect(r4.response.statusCode).toBe(200);
+    expect(r4.body().status).toBe('pending_acl');
+    expect(r4.body().storageBinding).toBeUndefined();
+  });
+
+  it('validates ?returnTo= safely in register.html.ejs and login.html.ejs templates', () => {
+    const loadHelpers = (relativeTemplatePath: string) => {
+      const source = readFileSync(path.resolve(relativeTemplatePath), 'utf8');
+      const match = source.match(/<script>([\s\S]*?)<\/script>/);
+      expect(match).not.toBeNull();
+      // Replace the async IIFE tail so we evaluate the exact template helpers in isolation.
+      const helperScript = match![1].replace(/\(\s*async\s*\(\)\s*=>\s*\{[\s\S]*\}\)\(\);?\s*$/, '');
+      const sandbox: Record<string, unknown> = {
+        URL,
+        location: { origin: 'https://xpod.undefineds.co' },
+      };
+      runInNewContext(`${helperScript}\n;this.resolveSafeReturnTo = resolveSafeReturnTo; this.appendReturnTo = appendReturnTo;`, sandbox);
+      return {
+        resolveSafeReturnTo: sandbox.resolveSafeReturnTo as (raw: string | null) => string | null,
+        appendReturnTo: sandbox.appendReturnTo as (url: string, returnTo: string | null) => string,
+      };
+    };
+
+    for (const templatePath of [
+      'templates/identity/password/register.html.ejs',
+      'templates/identity/password/login.html.ejs',
+    ]) {
+      const { resolveSafeReturnTo, appendReturnTo } = loadHelpers(templatePath);
+
+      // Safe relative paths and allowlisted origins.
+      expect(resolveSafeReturnTo('/invite/inv_abc123')).toBe('/invite/inv_abc123');
+      expect(resolveSafeReturnTo('/invite/inv_abc123?tab=join#ok')).toBe('/invite/inv_abc123?tab=join#ok');
+      expect(resolveSafeReturnTo('https://xpod.undefineds.co/invite/inv_1')).toBe('https://xpod.undefineds.co/invite/inv_1');
+      expect(resolveSafeReturnTo('https://linx.undefineds.cn/invite/inv_1')).toBe('https://linx.undefineds.cn/invite/inv_1');
+      expect(resolveSafeReturnTo('https://linx.undefineds.co/channels/room-1')).toBe('https://linx.undefineds.co/channels/room-1');
+      expect(resolveSafeReturnTo('http://localhost:5173/invite/inv_1')).toBe('http://localhost:5173/invite/inv_1');
+      expect(resolveSafeReturnTo('http://127.0.0.1:3001/callback')).toBe('http://127.0.0.1:3001/callback');
+      expect(resolveSafeReturnTo('http://[::1]:5173/')).toBe('http://[::1]:5173/');
+
+      // Unsafe / open redirect attempts MUST be rejected.
+      expect(resolveSafeReturnTo(null)).toBeNull();
+      expect(resolveSafeReturnTo('   ')).toBeNull();
+      expect(resolveSafeReturnTo('javascript:alert(1)')).toBeNull();
+      expect(resolveSafeReturnTo('JAVASCRIPT:alert(1)')).toBeNull();
+      expect(resolveSafeReturnTo('javascript%3aalert(1)')).toBeNull();
+      expect(resolveSafeReturnTo('data:text/html,<script>alert(1)</script>')).toBeNull();
+      expect(resolveSafeReturnTo('//evil.example/phish')).toBeNull();
+      expect(resolveSafeReturnTo('/%2f/evil.example/phish')).toBeNull();
+      expect(resolveSafeReturnTo('/\\evil.example')).toBeNull();
+      expect(resolveSafeReturnTo('/%5cevil.example')).toBeNull();
+      expect(resolveSafeReturnTo('https://evil.example/steal')).toBeNull();
+      expect(resolveSafeReturnTo('https://linx.undefineds.cn.evil.example/')).toBeNull();
+      expect(resolveSafeReturnTo('https://localhost.evil.example/')).toBeNull();
+      expect(resolveSafeReturnTo('http://linx.undefineds.cn/')).toBeNull();
+      expect(resolveSafeReturnTo('https://user:pass@linx.undefineds.cn/')).toBeNull();
+      expect(resolveSafeReturnTo('/invite/%E0%A4%A')).toBeNull();
+      expect(resolveSafeReturnTo('/invite/abc\r\nLocation: https://evil.example')).toBeNull();
+
+      // appendReturnTo preserves query parameter cleanly when valid.
+      expect(appendReturnTo('/.account/login/password/register/', '/invite/inv_abc'))
+        .toBe('https://xpod.undefineds.co/.account/login/password/register/?returnTo=%2Finvite%2Finv_abc');
+      expect(appendReturnTo('/.account/login/password/register/', null))
+        .toBe('/.account/login/password/register/');
+    }
   });
 });

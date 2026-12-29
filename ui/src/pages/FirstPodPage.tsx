@@ -1,6 +1,6 @@
 import { getXpodAuthSurfaceHost } from '../auth/xpod-auth-surface-host';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { Button, Input } from '@undefineds.co/shared-ui';
 import { XpodAccountPageSurface } from '../auth/XpodAuthSurface';
 import { WebAccountFailureView, WebAccountRestoringView } from '../auth/WebAccountViews';
@@ -29,6 +29,7 @@ import {
   type ConsentContinuation,
 } from '../utils/safe-continuation';
 import { scopeAccountUrl } from '../utils/account-interaction-url';
+import { getReturnToFromLocation, persistReturnTo, resolveReturnToSearch } from '../utils/returnTo';
 import { xpodFirstPodErrors, xpodRegistrationCopy } from '../auth/xpod-account-copy';
 import { fetchOidcCancelRedirectLocation, resolveOidcCancelUrl } from './ConsentPage.utils';
 
@@ -73,6 +74,7 @@ const SAFE_CREATE_MESSAGES = new Set([
 
 export function FirstPodPage() {
   const { bindAccountCapability, controls, idpIndex, identity } = useAuth();
+  const location = useLocation();
   const navigate = useNavigate();
   const [phase, setPhase] = useState<FirstPodPhase>({ status: 'checking' });
   const [podName, setPodName] = useState('');
@@ -106,7 +108,12 @@ export function FirstPodPage() {
       // task to resume. Hand the user to Account management without reading,
       // looking up or creating anything.
       if (!interaction) {
-        navigate(scopeAccountUrl('/.account/account/'), { replace: true });
+        const queryReturnTo = getReturnToFromLocation(location.search);
+        if (queryReturnTo) persistReturnTo(queryReturnTo);
+        navigate(
+          { pathname: scopeAccountUrl('/.account/account/'), search: resolveReturnToSearch(location.search) },
+          { replace: true },
+        );
         return;
       }
       if (!accountId) {
@@ -163,7 +170,7 @@ export function FirstPodPage() {
     })();
 
     return () => { cancelled = true; };
-  }, [accountId, attempt, bindAccountCapability, controls, identity, idpIndex, interaction, navigate]);
+  }, [accountId, attempt, bindAccountCapability, controls, identity, idpIndex, interaction, location.search, navigate]);
 
   /** Non-destructive exit: keep the one-time task and go back to its consent. */
   const handleReturnToConsent = useCallback(() => {

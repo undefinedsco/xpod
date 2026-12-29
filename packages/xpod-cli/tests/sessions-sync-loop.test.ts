@@ -219,3 +219,50 @@ test('runHostSessionSyncLoop preserves partial uploaded count when a later chunk
   expect(cycles[0]?.httpCalled).toBe(true);
   expect(cycles[0]?.error).toContain('Bearer [REDACTED]');
 });
+
+test('runHostSessionSyncLoop re-uploads when only session title changes', async () => {
+  let scanCount = 0;
+  const scanner: HostHarnessSessionScanner = {
+    id: 'codex',
+    displayName: 'Codex',
+    resumable: true,
+    scan: async () => {
+      scanCount += 1;
+      return [
+        makeSession({
+          title: scanCount === 1 ? 'Raw prompt fallback' : 'Native session title',
+        }),
+      ];
+    },
+  };
+
+  const registry = new HostHarnessScannerRegistry().register(scanner);
+  const postedTitles: string[] = [];
+  const cycles: HostSessionSyncCycleResult[] = [];
+
+  const stats = await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-title',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry,
+    intervalMs: 1,
+    maxCycles: 3,
+    sleepImpl: async () => undefined,
+    fetchImpl: (async (_url, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      postedTitles.push(body?.sessions?.[0]?.title);
+      return new Response(JSON.stringify({ syncedCount: 1 }), { status: 200 });
+    }) as typeof fetch,
+    onCycle: (cycle) => cycles.push(cycle),
+  });
+
+  // Cycle 1: initial title uploaded
+  // Cycle 2: same updatedAt & messageCount, ONLY title changed -> re-uploaded
+  // Cycle 3: unchanged -> skipped
+  expect(stats.cycles).toBe(3);
+  expect(stats.httpCalls).toBe(2);
+  expect(stats.uploaded).toBe(2);
+  expect(stats.skippedUnchanged).toBe(1);
+  expect(postedTitles).toEqual(['Raw prompt fallback', 'Native session title']);
+  expect(cycles.map((c) => c.httpCalled)).toEqual([true, true, false]);
+});

@@ -104,7 +104,7 @@
         "yauzl": "catalog:api-producer",
       },
       "optionalDependencies": {
-        "@undefineds.co/xpod-darwin-arm64": "0.4.51",
+        "@undefineds.co/xpod-darwin-arm64": "0.4.52",
       },
       "peerDependencies": {
         "@tencent-ai/agent-sdk": "0.3.47",
@@ -128,7 +128,7 @@
     },
     "packages/ai-connections": {
       "name": "@undefineds.co/ai-connections",
-      "version": "0.1.14",
+      "version": "0.1.15",
       "dependencies": {
         "@undefineds.co/ai-connections-runtime": "workspace:*",
         "@undefineds.co/extension-sdk": "workspace:*",
@@ -153,7 +153,7 @@
     },
     "packages/ai-connections-runtime": {
       "name": "@undefineds.co/ai-connections-runtime",
-      "version": "0.1.12",
+      "version": "0.1.13",
       "dependencies": {
         "@undefineds.co/extension-host-contracts": "workspace:*",
         "@undefineds.co/models": "0.2.65",
@@ -306,7 +306,7 @@
     },
     "packages/xpod-api": {
       "name": "@undefineds.co/xpod-api",
-      "version": "0.0.0-preview.11",
+      "version": "0.0.0-preview.12",
       "dependencies": {
         "@ai-sdk/provider-utils": "catalog:api-producer",
         "@earendil-works/pi-ai": "1.7.0",
@@ -362,7 +362,7 @@
     },
     "packages/xpod-cli": {
       "name": "@undefineds.co/xpod-cli",
-      "version": "0.1.0-preview.20",
+      "version": "0.1.0-preview.22",
       "bin": {
         "xpod": "./dist/bin/xpod",
       },
@@ -392,7 +392,7 @@
     },
     "packages/xpod-client": {
       "name": "@undefineds.co/xpod-client",
-      "version": "0.1.0-preview.13",
+      "version": "0.1.0-preview.15",
       "devDependencies": {
         "@inrupt/solid-client-authn-node": "^3.1.1",
         "@types/node": "^24.10.1",

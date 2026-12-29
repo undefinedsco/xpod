@@ -6,6 +6,7 @@ import type { RunProjectionScope } from '../runs/RunProjectionIdentity';
 import { registerRunDevicePairingRoutes } from '../handlers/RunDevicePairingHandler';
 import { NodeTokenAuthenticator } from '../auth/NodeTokenAuthenticator';
 import { createMatrixPodResolver, resolveMatrixContext } from '../matrix/MatrixPodResolver';
+import { createOwnerRoomMemberAccessGranter } from '../matrix/MatrixRoomAccess';
 import { AgentWakeRuntimeService } from '../reconciler/AgentWakeRuntimeService';
 import { registerAgentWakeRoutes } from '../handlers/AgentWakeHandler';
 /**
@@ -410,12 +411,25 @@ function registerSharedRoutes(
     resolveExecutionContext: (task, context) => task.authBinding ? container.resolve('taskAuthBindingService').resolveRunContext(task.authBinding.id, context) : Promise.resolve(undefined),
   });
   const matrixPodResolver = createMatrixPodResolver(podLookupRepository);
+  const matrixServerName = (() => {
+    try {
+      return new URL(process.env.CSS_BASE_URL ?? '').host || undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  const grantRoomMemberAccess = createOwnerRoomMemberAccessGranter({
+    podAccess: ownerPodAccess,
+    matrixStore,
+    serverName: matrixServerName,
+  });
   registerMatrixRoutes(server, { store: matrixStore, resolvePodUrl: matrixPodResolver, baseUrl: process.env.CSS_BASE_URL });
   registerMatrixInviteRoutes(server, {
     store: matrixStore,
     inviteStore: container.resolve('matrixInviteStore'),
     resolvePodUrl: matrixPodResolver,
     baseUrl: process.env.CSS_BASE_URL,
+    grantRoomMemberAccess,
   });
   registerAgentWakeRoutes(server, {
     service: new AgentWakeRuntimeService(container.resolve('serverGroupReconcilerService').getQueue(), matrixStore),

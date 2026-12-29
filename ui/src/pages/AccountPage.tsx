@@ -1,6 +1,7 @@
-import { scopeAccountUrl } from '../utils/account-interaction-url';
+import { accountInteractionBase, scopeAccountUrl } from '../utils/account-interaction-url';
+import { consumeReturnTo, getReturnToFromLocation, persistReturnTo } from '../utils/returnTo';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import { useLocation, useNavigate, Link } from 'react-router-dom';
 import type { StorageBinding } from '@undefineds.co/solid-sdk';
 import { LogOut, Key, Copy, Check, ChevronDown, Info, AlertCircle, X } from 'lucide-react';
 import {
@@ -343,6 +344,13 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
   const accountLocale = resolveXpodAccountPageLocale(locale);
   const copy = xpodAccountDashboardCopy(accountLocale);
   const navigate = useNavigate();
+  const location = useLocation();
+  const inInteraction = accountInteractionBase(location.pathname) !== '/.account';
+  useEffect(() => {
+    if (inInteraction) return;
+    const queryReturnTo = getReturnToFromLocation(location.search);
+    if (queryReturnTo) persistReturnTo(queryReturnTo);
+  }, [inInteraction, location.search]);
   /**
    * The current Account session, derived during render.
    *
@@ -1165,6 +1173,13 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
                     onCreated={async () => {
                       setPodCreated(true);
                       await reloadAccount();
+                      if (!hasOidcPending && !inInteraction) {
+                        const returnTo = getReturnToFromLocation(location.search) ?? consumeReturnTo();
+                        if (returnTo) {
+                          consumeReturnTo();
+                          window.location.assign(scopeAccountUrl(returnTo));
+                        }
+                      }
                     }}
                   />
                 </div>
