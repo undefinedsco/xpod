@@ -146,6 +146,8 @@ export class PiSessionScanner implements HostHarnessSessionScanner {
       model,
       sourcePath: filePath,
       resumable: this.resumable,
+      canTakeover: true,
+      canFork: true,
       executorId: this.executorId,
       createdAt,
       updatedAt,

@@ -5,7 +5,9 @@ import {
   defaultPiSessionRoots,
   executeContinuation,
   type ContinueCommandRunner,
+  type ContinueMode,
   type HostHarnessContinuationRegistry,
+  type HostSessionActionCapabilities,
 } from './continue.js';
 import { redactSecrets } from './redaction.js';
 
@@ -39,7 +41,7 @@ export interface ClaimedContinuationJob {
     deviceId: string;
     hostId: string;
     executorId?: string;
-    mode: 'resume' | 'fork';
+    mode: ContinueMode;
     prompt: string;
     handoffContext?: string;
     cwd?: string;
@@ -51,7 +53,7 @@ export interface HostSessionWorkerJobEvent {
   jobId: string;
   harnessId: string;
   nativeSessionId: string;
-  mode: 'resume' | 'fork';
+  mode: ContinueMode;
   status: 'claimed' | 'completed' | 'busy' | 'failed';
   error?: string;
 }
@@ -231,7 +233,14 @@ export async function runHostSessionContinueWorkerLoop(
 
     let outcome:
       | { ok: true; replyText: string; newNativeSessionId?: string; model?: string }
-      | { ok: false; code: 'session_busy'; message: string; sessionStatus: 'active'; suggestion: 'fork_or_wait' }
+      | {
+        ok: false;
+        code: 'session_busy';
+        message: string;
+        sessionStatus: 'active';
+        suggestion: 'fork_or_wait';
+        capabilities: HostSessionActionCapabilities;
+      }
       | { ok: false; code: 'execution_failed'; message: string };
 
     try {
@@ -257,12 +266,22 @@ export async function runHostSessionContinueWorkerLoop(
           ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
           ...(execResult.model ? { model: execResult.model } : {}),
         };
+      } else if (execResult.code === 'session_busy' && 'capabilities' in execResult) {
+        outcome = {
+          ok: false,
+          code: 'session_busy',
+          sessionStatus: 'active',
+          suggestion: 'fork_or_wait',
+          capabilities: execResult.capabilities,
+          message: redactSecrets(execResult.message),
+        };
       } else if (execResult.code === 'session_busy') {
         outcome = {
           ok: false,
           code: 'session_busy',
           sessionStatus: 'active',
           suggestion: 'fork_or_wait',
+          capabilities: { canTakeover: false, canFork: true },
           message: redactSecrets(execResult.message),
         };
       } else {

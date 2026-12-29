@@ -539,9 +539,18 @@ describe('default host harness scanner registry', () => {
       'agy-cli-only',
     ]);
     expect(sessions[0]?.sourcePath).toBe(appNewestPath);
+    expect(sessions[0]?.resumable).toBe(false);
+    expect(sessions[0]?.canTakeover).toBe(false);
+    expect(sessions[0]?.canFork).toBe(true);
     expect(sessions[1]?.sourcePath).toBe(dupCliPath);
+    expect(sessions[1]?.resumable).toBe(true);
+    expect(sessions[1]?.canTakeover).toBe(true);
+    expect(sessions[1]?.canFork).toBe(true);
     expect(sessions[1]?.messages?.[0]?.content).toBe('From CLI root');
     expect(sessions[2]?.sourcePath).toBe(cliOnlyPath);
+    expect(sessions[2]?.resumable).toBe(true);
+    expect(sessions[2]?.canTakeover).toBe(true);
+    expect(sessions[2]?.canFork).toBe(true);
 
     const limited = await createDefaultHostHarnessRegistry().scan({
       homeDir: tempHome,

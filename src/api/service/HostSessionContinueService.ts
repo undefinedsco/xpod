@@ -7,7 +7,11 @@ import {
   threadResource,
 } from '@undefineds.co/models';
 import { and, eq } from '@undefineds.co/drizzle-solid';
-import { createDefaultContinuationRegistry } from '@undefineds.co/xpod-client';
+import {
+  createDefaultContinuationRegistry,
+  type ContinueMode,
+  type HostSessionCapabilities,
+} from '@undefineds.co/xpod-client';
 import { getLoggerFor } from 'global-logger-factory';
 import { isSolidAuth } from '../auth/AuthContext';
 import { getProtocolMetadata, withProtocolMetadata } from '../protocol-metadata';
@@ -29,6 +33,7 @@ import {
   parseHostSessionMetadata,
   sanitizeHostSessionSingleLine,
   sanitizeHostSessionText,
+  sha256Hex,
   workerClassificationMetadata,
   type HostSessionStatus,
   type HostSessionSyncContext,
@@ -38,7 +43,7 @@ export const DEFAULT_CONTINUE_ACTIVE_WITHIN_SECONDS = 30;
 export const DEFAULT_HANDOFF_MAX_MESSAGES = 12;
 export const DEFAULT_HANDOFF_MAX_CHARS = 4_000;
 
-export type HostSessionContinueMode = 'resume' | 'fork';
+export type HostSessionContinueMode = ContinueMode;
 
 export interface HostSessionContinuationRequest {
   threadId: string;
@@ -104,8 +109,8 @@ function validateContinueInput(raw: unknown): HostSessionContinueInput {
     throw Object.assign(new Error('prompt must be a non-empty string'), { statusCode: 400 });
   }
   const modeRaw = raw.mode === undefined ? 'resume' : raw.mode;
-  if (modeRaw !== 'resume' && modeRaw !== 'fork') {
-    throw Object.assign(new Error('mode must be "resume" or "fork"'), { statusCode: 400 });
+  if (modeRaw !== 'resume' && modeRaw !== 'takeover' && modeRaw !== 'fork') {
+    throw Object.assign(new Error('mode must be "resume", "takeover", or "fork"'), { statusCode: 400 });
   }
   if (raw.replyText !== undefined && typeof raw.replyText !== 'string') {
     throw Object.assign(new Error('replyText must be a string when provided'), { statusCode: 400 });
@@ -304,7 +309,7 @@ export class HostSessionContinueService {
     const resumedNativeSessionId = typeof protocol.resumedNativeSessionId === 'string' && protocol.resumedNativeSessionId.trim()
       ? protocol.resumedNativeSessionId.trim()
       : undefined;
-    const requiresOriginalIdentity = mode === 'resume'
+    const requiresOriginalIdentity = (mode === 'resume' || mode === 'takeover')
       && this.continuationRegistry.get(harnessId)?.preservesNativeSessionIdentityOnResume === true;
     if (requiresOriginalIdentity && resumedNativeSessionId && resumedNativeSessionId !== originalNativeSessionId) {
       return {
@@ -317,7 +322,7 @@ export class HostSessionContinueService {
         },
       };
     }
-    const nativeSessionId = mode === 'resume' && resumedNativeSessionId
+    const nativeSessionId = (mode === 'resume' || mode === 'takeover') && resumedNativeSessionId
       ? resumedNativeSessionId
       : originalNativeSessionId;
     const hostId = input.hostId ?? (typeof protocol.hostId === 'string' ? protocol.hostId : '');
@@ -325,12 +330,42 @@ export class HostSessionContinueService {
     const deviceId = input.deviceId ?? (typeof protocol.deviceId === 'string' ? protocol.deviceId : hostId);
     const executorId = typeof protocol.executorId === 'string' ? protocol.executorId : undefined;
     const cwd = typeof protocol.cwd === 'string' ? protocol.cwd : undefined;
-    const hasAdvancedResumeTarget = mode === 'resume'
+    const hasAdvancedResumeTarget = (mode === 'resume' || mode === 'takeover')
       && Boolean(resumedNativeSessionId)
       && resumedNativeSessionId !== originalNativeSessionId;
     const sourcePath = hasAdvancedResumeTarget
       ? undefined
       : (typeof protocol.sourcePath === 'string' ? protocol.sourcePath : undefined);
+    const adapter = this.continuationRegistry.get(harnessId);
+    const adapterCapabilities: HostSessionCapabilities = adapter?.resolveCapabilities?.({ sourcePath }) ?? {
+      resumable: adapter?.supportsResume === true,
+      canTakeover: adapter?.supportsTakeover === true,
+      canFork: true,
+    };
+    const capabilities: HostSessionCapabilities = {
+      resumable: typeof protocol.resumable === 'boolean' ? protocol.resumable : adapterCapabilities.resumable,
+      canTakeover: typeof protocol.canTakeover === 'boolean'
+        ? protocol.canTakeover
+        : (typeof protocol.resumable === 'boolean' ? protocol.resumable && adapterCapabilities.canTakeover : adapterCapabilities.canTakeover),
+      canFork: typeof protocol.canFork === 'boolean' ? protocol.canFork : adapterCapabilities.canFork,
+    };
+    const actionCapabilities = {
+      canTakeover: capabilities.canTakeover,
+      canFork: capabilities.canFork,
+    };
+    if (mode === 'takeover' && !capabilities.canTakeover) {
+      return {
+        statusCode: 400,
+        payload: {
+          error: 'takeover_unsupported',
+          message: `Session takeover is not supported for harness "${harnessId}" on this thread.`,
+          capabilities: actionCapabilities,
+          threadId: cleanThreadParam,
+          threadIri: matchedThreadIri,
+          nativeSessionId,
+        },
+      };
+    }
     const chatIri = String(matchedThread.parent ?? '');
     const currentStatus: HostSessionStatus = typeof protocol.sessionStatus === 'string'
       ? protocol.sessionStatus as HostSessionStatus
@@ -343,6 +378,7 @@ export class HostSessionContinueService {
 
     // When executing server-side (no pre-computed replyText from CLI), guard
     // against resuming a session that is actively being written elsewhere.
+    // `mode === 'takeover'` intentionally bypasses this guard to take ownership.
     if (mode === 'resume' && input.replyText === undefined && (currentStatus === 'active' || recentlyActive)) {
       return {
         statusCode: 409,
@@ -350,6 +386,7 @@ export class HostSessionContinueService {
           error: 'session_busy',
           sessionStatus: 'active',
           suggestion: 'fork_or_wait',
+          capabilities: actionCapabilities,
           threadId: cleanThreadParam,
           threadIri: matchedThreadIri,
           nativeSessionId,
@@ -471,6 +508,7 @@ export class HostSessionContinueService {
                 error: 'session_busy',
                 sessionStatus: 'active',
                 suggestion: 'fork_or_wait',
+                capabilities: error.capabilities ?? actionCapabilities,
                 message: sanitizeHostSessionText(error.message, 500),
                 threadId: threadLocalId,
                 threadIri: matchedThreadIri,
@@ -515,12 +553,14 @@ export class HostSessionContinueService {
       }
 
       if (settled?.status === 'busy') {
+        const resultCaps = (settled.result as { capabilities?: unknown } | undefined)?.capabilities;
         return {
           statusCode: 409,
           payload: {
             error: 'session_busy',
             sessionStatus: 'active',
             suggestion: 'fork_or_wait',
+            capabilities: resultCaps ?? actionCapabilities,
             ...(settled.error ? { message: settled.error } : {}),
             threadId: threadLocalId,
             threadIri: matchedThreadIri,
@@ -651,7 +691,7 @@ export class HostSessionContinueService {
       messageKeyPrefix,
     } = params;
 
-    if (mode === 'resume'
+    if ((mode === 'resume' || mode === 'takeover')
       && this.continuationRegistry.get(harnessId)?.preservesNativeSessionIdentityOnResume
       && newNativeSessionId !== originalNativeSessionId) {
       throw Object.assign(new Error('Native continuation did not confirm the original session identity; no reply was saved.'), {
@@ -665,6 +705,208 @@ export class HostSessionContinueService {
     const userKey = `${keyPrefix}:user`;
     const assistantKey = `${keyPrefix}:assistant`;
     const classification = workerClassificationMetadata(harnessId, harnessName);
+    const assistantContent = finalReplyText || '(no output)';
+    const preview = sanitizeHostSessionSingleLine(assistantContent, 240);
+
+    if (mode === 'fork') {
+      const forkedThreadLocalId = messageKeyPrefix
+        ? `hs_fork_${sha256Hex(`${matchedThreadIri}:${messageKeyPrefix}`, 16)}`
+        : `hs_fork_${randomBytes(8).toString('hex')}`;
+      const forkedThreadId = threadResource.buildId({ parent: chatIri, id: forkedThreadLocalId });
+      const forkedThreadIri = db.resolveRowIri(threadResource, { id: forkedThreadId, parent: chatIri });
+      const rawSourceTitle = typeof protocol.title === 'string' && protocol.title.trim()
+        ? protocol.title.trim()
+        : (typeof matchedThread.title === 'string' && matchedThread.title.trim() ? matchedThread.title.trim() : harnessName);
+      const forkedTitle = rawSourceTitle.startsWith('[分支] ')
+        ? rawSourceTitle
+        : `[分支] ${rawSourceTitle}`;
+      const forkedNativeSessionId = newNativeSessionId ?? nativeSessionId;
+      const forkedCwd = typeof protocol.cwd === 'string' && protocol.cwd.trim() ? protocol.cwd : undefined;
+
+      const existingForkThread = await this.syncService.findByIdSafe(db, threadResource, forkedThreadId);
+      let messagesWritten = 0;
+
+      if (!existingForkThread) {
+        const forkedProtocolMeta: Record<string, unknown> = {
+          ...classification,
+          nativeSessionId: forkedNativeSessionId,
+          forkedFromThreadIri: matchedThreadIri,
+          forkedFromNativeSessionId: originalNativeSessionId,
+          deviceId,
+          hostId,
+          hostName,
+          title: forkedTitle,
+          preview,
+          messageCount: 0,
+          sessionStatus: 'completed',
+          resumable: true,
+          canTakeover: true,
+          canFork: true,
+          ...(forkedCwd ? { cwd: forkedCwd } : {}),
+          ...(nextModel ? { model: nextModel } : (typeof protocol.model === 'string' ? { model: protocol.model } : {})),
+          ...(typeof protocol.executorId === 'string' ? { executorId: protocol.executorId } : {}),
+          createdAt: turnTime.toISOString(),
+          updatedAt: replyTime.toISOString(),
+          lastContinuedAt: replyTime.toISOString(),
+          lastContinueMode: 'fork',
+        };
+        await db.insert(threadResource).values({
+          id: forkedThreadId,
+          parent: chatIri,
+          title: forkedTitle,
+          status: 'active',
+          createdAt: turnTime,
+          updatedAt: replyTime,
+          metadata: withProtocolMetadata(undefined, HOST_SESSION_PROTOCOL_NAMESPACE, forkedProtocolMeta),
+        });
+      }
+
+      const userMsgLocalId = hostHarnessMessageLocalId(forkedThreadLocalId, userKey);
+      const userMsgId = messageResource.buildId({ parent: chatIri, id: userMsgLocalId, createdAt: turnTime });
+      const userMsgIri = db.resolveRowIri(messageResource, { id: userMsgId, parent: chatIri, createdAt: turnTime });
+      const existingUserMsg = await this.syncService.findByIdSafe(db, messageResource, userMsgId);
+      if (!existingUserMsg) {
+        await db.insert(messageResource).values({
+          id: userMsgId,
+          parent: chatIri,
+          chat: chatIri,
+          thread: forkedThreadIri,
+          role: 'user',
+          content: sanitizedPrompt,
+          status: MessageStatus.COMPLETED,
+          senderName: 'User',
+          createdAt: turnTime,
+          metadata: withProtocolMetadata(undefined, HOST_SESSION_PROTOCOL_NAMESPACE, {
+            ...classification,
+            nativeSessionId: forkedNativeSessionId,
+            forkedFromThreadIri: matchedThreadIri,
+            forkedFromNativeSessionId: originalNativeSessionId,
+            deviceId,
+            hostId,
+            hostName,
+            messageKey: userKey,
+            continued: true,
+            continueMode: 'fork',
+          }),
+        });
+        messagesWritten += 1;
+      }
+
+      const assistantMsgLocalId = hostHarnessMessageLocalId(forkedThreadLocalId, assistantKey);
+      const assistantMsgId = messageResource.buildId({ parent: chatIri, id: assistantMsgLocalId, createdAt: replyTime });
+      const assistantMsgIri = db.resolveRowIri(messageResource, { id: assistantMsgId, parent: chatIri, createdAt: replyTime });
+      const existingAssistantMsg = await this.syncService.findByIdSafe(db, messageResource, assistantMsgId);
+      if (!existingAssistantMsg) {
+        await db.insert(messageResource).values({
+          id: assistantMsgId,
+          parent: chatIri,
+          chat: chatIri,
+          thread: forkedThreadIri,
+          role: 'assistant',
+          content: assistantContent,
+          status: MessageStatus.COMPLETED,
+          senderName: harnessName,
+          createdAt: replyTime,
+          metadata: withProtocolMetadata(undefined, HOST_SESSION_PROTOCOL_NAMESPACE, {
+            ...classification,
+            nativeSessionId: forkedNativeSessionId,
+            forkedFromSessionId: nativeSessionId,
+            forkedFromThreadIri: matchedThreadIri,
+            forkedFromNativeSessionId: originalNativeSessionId,
+            deviceId,
+            hostId,
+            hostName,
+            messageKey: assistantKey,
+            continued: true,
+            continueMode: 'fork',
+          }),
+        });
+        messagesWritten += 1;
+      }
+
+      const existingForkProtocol = existingForkThread
+        ? (getProtocolMetadata(parseHostSessionMetadata(existingForkThread.metadata), HOST_SESSION_PROTOCOL_NAMESPACE) ?? {})
+        : {};
+      const prevForkCount = typeof existingForkProtocol.messageCount === 'number' && Number.isFinite(existingForkProtocol.messageCount)
+        ? existingForkProtocol.messageCount
+        : 0;
+      const nextForkCount = prevForkCount + messagesWritten;
+
+      if (messagesWritten > 0) {
+        const updatedForkMeta = withProtocolMetadata(
+          existingForkThread ? parseHostSessionMetadata(existingForkThread.metadata) : undefined,
+          HOST_SESSION_PROTOCOL_NAMESPACE,
+          {
+            ...existingForkProtocol,
+            ...classification,
+            nativeSessionId: forkedNativeSessionId,
+            forkedFromThreadIri: matchedThreadIri,
+            forkedFromNativeSessionId: originalNativeSessionId,
+            deviceId,
+            hostId,
+            hostName,
+            title: forkedTitle,
+            preview,
+            messageCount: nextForkCount,
+            sessionStatus: 'completed',
+            resumable: true,
+            canTakeover: true,
+            canFork: true,
+            ...(forkedCwd ? { cwd: forkedCwd } : {}),
+            ...(nextModel ? { model: nextModel } : {}),
+            ...(typeof protocol.executorId === 'string' ? { executorId: protocol.executorId } : {}),
+            updatedAt: replyTime.toISOString(),
+            lastContinuedAt: replyTime.toISOString(),
+            lastContinueMode: 'fork',
+          },
+        );
+        await db.updateByIri(threadResource, forkedThreadIri, {
+          updatedAt: replyTime,
+          metadata: updatedForkMeta,
+        });
+      }
+
+      if (chatIri) {
+        try {
+          await db.updateByIri(chatResource, chatIri, {
+            lastActiveAt: replyTime,
+            lastMessagePreview: preview,
+            updatedAt: replyTime,
+          });
+        } catch (error) {
+          this.logger.warn(`Failed to update Harness Chat ${chatIri} after fork: ${error}`);
+        }
+      }
+
+      return {
+        status: 'continued',
+        mode: 'fork',
+        source: HOST_HARNESS_SOURCE,
+        podUrl,
+        sourceThreadId: threadLocalId,
+        sourceThreadIri: matchedThreadIri,
+        forkedThreadId: forkedThreadLocalId,
+        forkedThreadIri,
+        threadId: forkedThreadLocalId,
+        threadIri: forkedThreadIri,
+        chatIri,
+        harnessId,
+        harnessName,
+        nativeSessionId: forkedNativeSessionId,
+        ...(newNativeSessionId ? { newNativeSessionId } : {}),
+        ...(nextModel ? { model: nextModel } : {}),
+        deviceId,
+        hostId,
+        userMessageIri: userMsgIri,
+        assistantMessageIri: assistantMsgIri,
+        replyText: assistantContent,
+        messagesWritten,
+        messageCount: nextForkCount,
+        sessionStatus: 'completed',
+        updatedAt: replyTime.toISOString(),
+        bypassedSuperAgent: true,
+      };
+    }
 
     const userMsgLocalId = hostHarnessMessageLocalId(threadLocalId, userKey);
     const userMsgId = messageResource.buildId({ parent: chatIri, id: userMsgLocalId, createdAt: turnTime });
@@ -697,7 +939,6 @@ export class HostSessionContinueService {
       messagesWritten += 1;
     }
 
-    const assistantContent = finalReplyText || '(no output)';
     const assistantMsgLocalId = hostHarnessMessageLocalId(threadLocalId, assistantKey);
     const assistantMsgId = messageResource.buildId({ parent: chatIri, id: assistantMsgLocalId, createdAt: replyTime });
     const assistantMsgIri = db.resolveRowIri(messageResource, { id: assistantMsgId, parent: chatIri, createdAt: replyTime });
@@ -733,11 +974,10 @@ export class HostSessionContinueService {
       ? protocol.messageCount
       : 0;
     const nextMessageCount = prevCount + messagesWritten;
-    const preview = sanitizeHostSessionSingleLine(assistantContent, 240);
     const nextSessionStatus: HostSessionStatus = 'waiting_input';
 
     const hasNewNativeSessionId = Boolean(newNativeSessionId) && newNativeSessionId !== nativeSessionId;
-    const shouldAdvanceResumeTarget = mode === 'resume' && hasNewNativeSessionId;
+    const shouldAdvanceResumeTarget = (mode === 'resume' || mode === 'takeover') && hasNewNativeSessionId;
 
     const nextProtocolMeta: Record<string, unknown> = {
       ...protocol,
