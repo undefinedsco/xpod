@@ -8,27 +8,40 @@ export interface FencingLease {
   expired: boolean;
 }
 
-const fencingLeaseStorage = new AsyncLocalStorage<FencingLease>();
+const fencingLeaseStorage = new AsyncLocalStorage<readonly FencingLease[]>();
+
+export function getActiveFencingLeases(): readonly FencingLease[] {
+  return fencingLeaseStorage.getStore() ?? [];
+}
 
 export function getActiveFencingLease(): FencingLease | undefined {
-  return fencingLeaseStorage.getStore();
+  const stack = fencingLeaseStorage.getStore();
+  return stack && stack.length > 0 ? stack[stack.length - 1] : undefined;
 }
 
 export function runWithFencingLease<T>(lease: FencingLease, fn: () => T): T {
-  return fencingLeaseStorage.run(lease, fn);
+  const current = fencingLeaseStorage.getStore();
+  return fencingLeaseStorage.run(current ? [...current, lease] : [lease], fn);
 }
 
 /**
- * Throws 409 Conflict if the active writer lease has already lost ownership.
+ * Throws 409 Conflict if any active ancestor or leaf writer lease has lost ownership.
  */
-export function assertActiveFencingLease(): FencingLease | undefined {
-  const lease = fencingLeaseStorage.getStore();
-  if (lease?.expired) {
-    throw new ConflictHttpError(
-      `FENCING_LEASE_EXPIRED: writer lease lost for resource=${lease.resourceKey} token=${lease.token} leaseId=${lease.leaseId}`,
-    );
+export function assertActiveFencingLeases(): readonly FencingLease[] {
+  const stack = fencingLeaseStorage.getStore() ?? [];
+  for (const lease of stack) {
+    if (lease.expired) {
+      throw new ConflictHttpError(
+        `FENCING_LEASE_EXPIRED: writer lease lost for resource=${lease.resourceKey} token=${lease.token} leaseId=${lease.leaseId}`,
+      );
+    }
   }
-  return lease;
+  return stack;
+}
+
+export function assertActiveFencingLease(): FencingLease | undefined {
+  const stack = assertActiveFencingLeases();
+  return stack.length > 0 ? stack[stack.length - 1] : undefined;
 }
 
 /**

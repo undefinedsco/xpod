@@ -4,7 +4,7 @@ import type { Quad, Term } from '@rdfjs/types';
 import type { PGlite } from '@electric-sql/pglite';
 import { openPglite } from '../database/pglite';
 import { ConflictHttpError } from '@solid/community-server';
-import { assertActiveFencingLease } from '../locking/FencingToken';
+import { assertActiveFencingLeases } from '../locking/FencingToken';
 import { getLoggerFor } from 'global-logger-factory';
 import { getSharedPool, releaseSharedPool } from '../database/PostgresPoolManager';
 import { RDF_TERM_VALUE_HEAD_LENGTH, rdfTermValueHead } from './RdfTermDictionary';
@@ -3580,27 +3580,44 @@ export class PostgresRdfEngine implements RdfEngineLike {
   }
 
   private async assertAndRecordFencingLease(tx: AsyncSqlExecutor): Promise<void> {
-    const lease = assertActiveFencingLease();
-    if (!lease) {
+    const stack = assertActiveFencingLeases();
+    if (stack.length === 0) {
       return;
     }
-    const rows = await tx.query<{ last_token: string | number }>(
-      `INSERT INTO ${RDF_FENCING_TOKENS_TABLE} (resource_key, last_token, lease_id, updated_at)
-       VALUES ($1, $2::BIGINT, $3, NOW())
-       ON CONFLICT (resource_key) DO UPDATE
-       SET last_token = EXCLUDED.last_token,
-           lease_id = EXCLUDED.lease_id,
-           updated_at = NOW()
-       WHERE ${RDF_FENCING_TOKENS_TABLE}.last_token < EXCLUDED.last_token
-          OR (${RDF_FENCING_TOKENS_TABLE}.last_token = EXCLUDED.last_token
-              AND ${RDF_FENCING_TOKENS_TABLE}.lease_id = EXCLUDED.lease_id)
-       RETURNING last_token`,
-      [lease.resourceKey, lease.token.toString(), lease.leaseId],
-    );
-    if (rows.length === 0) {
-      throw new ConflictHttpError(
-        `FENCING_TOKEN_STALE: rejected stale write for resource=${lease.resourceKey} token=${lease.token} leaseId=${lease.leaseId}`,
+    // Deduplicate identical (resourceKey, token, leaseId) entries and sort by
+    // resourceKey (then token, leaseId) for deadlock-free lock acquisition order.
+    const unique = new Map<string, (typeof stack)[number]>();
+    for (const lease of stack) {
+      unique.set(`${lease.resourceKey}\0${lease.token}\0${lease.leaseId}`, lease);
+    }
+    const ordered = [...unique.values()].sort((a, b) => {
+      if (a.resourceKey < b.resourceKey) return -1;
+      if (a.resourceKey > b.resourceKey) return 1;
+      if (a.token < b.token) return -1;
+      if (a.token > b.token) return 1;
+      if (a.leaseId < b.leaseId) return -1;
+      if (a.leaseId > b.leaseId) return 1;
+      return 0;
+    });
+    for (const lease of ordered) {
+      const rows = await tx.query<{ last_token: string | number }>(
+        `INSERT INTO ${RDF_FENCING_TOKENS_TABLE} (resource_key, last_token, lease_id, updated_at)
+         VALUES ($1, $2::BIGINT, $3, NOW())
+         ON CONFLICT (resource_key) DO UPDATE
+         SET last_token = EXCLUDED.last_token,
+             lease_id = EXCLUDED.lease_id,
+             updated_at = NOW()
+         WHERE ${RDF_FENCING_TOKENS_TABLE}.last_token < EXCLUDED.last_token
+            OR (${RDF_FENCING_TOKENS_TABLE}.last_token = EXCLUDED.last_token
+                AND ${RDF_FENCING_TOKENS_TABLE}.lease_id = EXCLUDED.lease_id)
+         RETURNING last_token`,
+        [lease.resourceKey, lease.token.toString(), lease.leaseId],
       );
+      if (rows.length === 0) {
+        throw new ConflictHttpError(
+          `FENCING_TOKEN_STALE: rejected stale write for resource=${lease.resourceKey} token=${lease.token} leaseId=${lease.leaseId}`,
+        );
+      }
     }
   }
 

@@ -79,4 +79,71 @@ describe('PostgresRdfEngine fencing token guard', () => {
       await engine.close();
     }
   });
+
+  it('enforces the full nested (parent, child) fencing lease stack and rejects stale/expired ancestors', async () => {
+    const engine = new PostgresRdfEngine({ driver: 'pglite' });
+    await engine.open();
+    try {
+      const parent = 'https://pod.example/alice/';
+      const child = 'https://pod.example/alice/nested.ttl';
+      const subject = namedNode(`${child}#item`);
+      const predicate = namedNode('https://schema.org/name');
+      const graph = namedNode(child);
+
+      const parentToken1 = combineFencingToken(1_700_000_000_100n, 1n);
+      const parentToken2 = combineFencingToken(1_700_000_000_100n, 2n);
+      const childToken1 = combineFencingToken(1_700_000_000_200n, 1n);
+      const childToken2 = combineFencingToken(1_700_000_000_200n, 2n);
+
+      // 1. Happy-path nested (parent, child) multi-write succeeds and records both keys.
+      const parentLease1 = { resourceKey: parent, token: parentToken1, leaseId: 'parent-A', expired: false };
+      const childLease1 = { resourceKey: child, token: childToken1, leaseId: 'child-A', expired: false };
+      await runWithFencingLease(parentLease1, async () => {
+        await runWithFencingLease(childLease1, async () => {
+          await engine.put(quad(subject, predicate, literal('nested-v1-a'), graph), { source: { source: child, workspace: 'alice' } });
+          await engine.put(quad(subject, predicate, literal('nested-v1-b'), graph), { source: { source: child, workspace: 'alice' } });
+        });
+      });
+
+      // 2. Expired parent lease with healthy child lease must reject with 409.
+      const expiredParent = { resourceKey: parent, token: parentToken2, leaseId: 'parent-expired', expired: true };
+      const freshChild = { resourceKey: child, token: childToken2, leaseId: 'child-fresh', expired: false };
+      await expect(
+        runWithFencingLease(expiredParent, async () => {
+          await runWithFencingLease(freshChild, async () => {
+            await engine.replaceSource(
+              [quad(subject, predicate, literal('should-fail-expired-parent'), graph)],
+              { source: child, workspace: 'alice' },
+            );
+          });
+        }),
+      ).rejects.toBeInstanceOf(ConflictHttpError);
+
+      // 3. Advance parent's token in Postgres with a newer writer; stale parent + fresh child must reject & roll back.
+      const newerParent = { resourceKey: parent, token: parentToken2, leaseId: 'parent-B', expired: false };
+      await runWithFencingLease(newerParent, async () => {
+        await engine.put(
+          quad(namedNode(`${parent}#meta`), predicate, literal('parent-v2'), namedNode(parent)),
+          { source: { source: parent, workspace: 'alice' } },
+        );
+      });
+
+      await expect(
+        runWithFencingLease(parentLease1, async () => {
+          await runWithFencingLease(freshChild, async () => {
+            await engine.replaceSource(
+              [quad(subject, predicate, literal('should-fail-stale-parent'), graph)],
+              { source: child, workspace: 'alice' },
+            );
+          });
+        }),
+      ).rejects.toBeInstanceOf(ConflictHttpError);
+
+      // Child remains at v1 (rolled back), never overwritten by either rejected nested write.
+      const scan = await engine.scan({ pattern: { graph, subject, predicate } });
+      expect(scan.quads.map((q) => q.object.value).sort()).toEqual(['nested-v1-a', 'nested-v1-b']);
+    } finally {
+      await engine.close();
+    }
+  });
 });
