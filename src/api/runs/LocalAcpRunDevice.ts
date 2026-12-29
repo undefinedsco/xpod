@@ -1,3 +1,4 @@
+import { NativeLoginOwnerReviewRequiredError } from './NativeLoginSession';
 import { chmod, lstat, mkdir, open as openFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -449,7 +450,10 @@ export class LocalAcpRunDevice {
       while (!signal.aborted) {
         const pending = this.signIns.get(login);
         if (!pending) {
-          const own = signIn(signal).catch(() => false).finally(() => this.signIns.delete(login));
+          const own = signIn(signal).catch(error => {
+            if (error instanceof NativeLoginOwnerReviewRequiredError) throw error;
+            return false;
+          }).finally(() => this.signIns.delete(login));
           this.signIns.set(login, own);
           return await own;
         }

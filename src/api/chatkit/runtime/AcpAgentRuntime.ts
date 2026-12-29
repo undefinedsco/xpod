@@ -1,3 +1,4 @@
+import { NATIVE_LOGIN_OWNER_REVIEW_MESSAGE, NativeLoginOwnerReviewRequiredError } from '../../runs/NativeLoginSession';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
@@ -308,10 +309,14 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       yield event;
     }
     if (!signIn || !signInRequired) return;
-    const signedIn = !input.signal?.aborted && await signIn(input.signal).catch(() => false);
+    let ownerReview: NativeLoginOwnerReviewRequiredError | undefined;
+    const signedIn = !input.signal?.aborted && await signIn(input.signal).catch(error => {
+      if (error instanceof NativeLoginOwnerReviewRequiredError) ownerReview = error;
+      return false;
+    });
     if (input.signal?.aborted) return;
     if (!signedIn) {
-      yield signInRequired;
+      yield ownerReview ? { type: 'error', failureReason: 'sign-in-owner-review-required', message: NATIVE_LOGIN_OWNER_REVIEW_MESSAGE } : signInRequired;
       return;
     }
     yield* this.runProcess(usedTools ? { ...input, prompt: CONTINUE_AFTER_SIGN_IN_PROMPT } : input, requireNativeSession, true);

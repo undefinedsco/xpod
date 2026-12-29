@@ -360,7 +360,7 @@ describe('Local Run dispatch', () => {
     }
   });
 
-  it('adds the typed ACP failure reason to an existing database without changing old rows', () => {
+  it.each(['sign-in-required', 'sign-in-owner-review-required'] as const)('persists %s in an existing database without changing old rows', failureReason => {
     const f = fixture();
     try {
       const legacyPath = join(f.directory, 'legacy.sqlite');
@@ -393,16 +393,22 @@ describe('Local Run dispatch', () => {
       expect(() => store.finishAcp(receipt, () => undefined, 'vendor-private' as never))
         .toThrow('Invalid native ACP failure reason');
       expect(store.acpFailureReason(receipt.runId, executor)).toBeUndefined();
-      store.finishAcp(receipt, () => undefined, 'sign-in-required');
-      expect(store.acpFailureReason(receipt.runId, executor)).toBe('sign-in-required');
+      store.finishAcp(receipt, () => undefined, failureReason);
+      expect(store.acpFailureReason(receipt.runId, executor)).toBe(failureReason);
       reopened.close();
       // Restarting the exact accepted attempt keeps the same typed cause.
       const restart = runtime.openDatabase(legacyPath);
       const again = new LocalRunDispatchStore(restart, executor);
-      expect(again.acpFailureReason(receipt.runId, executor)).toBe('sign-in-required');
+      expect(again.acpFailureReason(receipt.runId, executor)).toBe(failureReason);
       expect(again.acpFailureReason('task/example/2026/11/25/runs.ttl#run_missing', executor)).toBeUndefined();
       expect(() => again.acpFailureReason(receipt.runId, { ...executor, webId: 'https://id.example.test/other#me' }))
         .toThrow('outside this execution device scope');
+      restart.prepare('UPDATE local_run_acp_started SET failure_reason = ? WHERE request_id = ?')
+        .run('vendor-private', receipt.requestId);
+      expect(again.acpFailureReason(receipt.runId, executor)).toBeUndefined();
+      restart.prepare('UPDATE local_run_acp_started SET failure_reason = ?, attempt_id = ? WHERE request_id = ?')
+        .run(failureReason, 'stale-attempt', receipt.requestId);
+      expect(again.acpFailureReason(receipt.runId, executor)).toBeUndefined();
       restart.close();
     } finally {
       f.close();
