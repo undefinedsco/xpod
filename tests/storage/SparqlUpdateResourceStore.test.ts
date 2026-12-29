@@ -370,6 +370,64 @@ describe('SparqlUpdateResourceStore', () => {
 
       await expect(store.modifyResource(identifier, patch)).rejects.toBeInstanceOf(ForbiddenHttpError);
     });
+
+    it('passes timeoutMs to executeSparqlUpdate', async () => {
+      const identifier = { path: 'http://localhost:3000/alice/doc.ttl' };
+      const patch = createPatch(`
+        INSERT DATA {
+          GRAPH <${identifier.path}> {
+            <${identifier.path}#item> <https://schema.org/name> "bounded" .
+          }
+        }
+      `);
+
+      await store.modifyResource(identifier, patch);
+
+      expect(accessor.executeSparqlUpdate).toHaveBeenCalledWith(
+        expect.any(String),
+        identifier.path,
+        undefined,
+        { timeoutMs: 30_000 },
+      );
+    });
+
+    it('times out a hung patch.data stream and releases the write lock for subsequent patches', async () => {
+      vi.useFakeTimers();
+      try {
+        const identifier = { path: 'http://localhost:3000/alice/hung.ttl' };
+        const hungStream = guardStream(new Readable({ read() {} }));
+        const destroySpy = vi.spyOn(hungStream, 'destroy');
+        const hungPatch = {
+          data: hungStream,
+          metadata: new RepresentationMetadata({ contentType: 'application/sparql-update' }),
+          binary: true,
+          isEmpty: false,
+          algebra: {},
+        };
+
+        const pending = store.modifyResource(identifier, hungPatch);
+        const assertion = expect(pending).rejects.toMatchObject({
+          statusCode: 408,
+          name: 'RequestTimeoutHttpError',
+        });
+        await vi.advanceTimersByTimeAsync(30_000);
+        await assertion;
+        expect(destroySpy).toHaveBeenCalledTimes(1);
+        expect(accessor.executeSparqlUpdate).not.toHaveBeenCalled();
+
+        // Subsequent PATCH on the same resource succeeds immediately (lock was released).
+        await store.modifyResource(identifier, createPatch(`
+          INSERT DATA {
+            GRAPH <${identifier.path}> {
+              <${identifier.path}#item> <https://schema.org/name> "after-timeout" .
+            }
+          }
+        `));
+        expect(accessor.executeSparqlUpdate).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   describe('local-first RDF reads', () => {
