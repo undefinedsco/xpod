@@ -34,6 +34,7 @@ const DEFAULT_CHOICE = 'default';
 const usage = [
   'xpod worker [--no-sync-sessions] Run tasks your Pod offers to this machine (syncs local host sessions by default)',
   'xpod worker allow <directory>    Approve a directory for Claude, or for Codex with --executor codex [--account <name>] [--workspace <URL>] [--model <id>] [--adapter <path>] [--cli <path>] [--node <path>] [--start-check <path>] [--proxy <URL>] [--routine read|work|default]',
+  '                                 --routine sets the most this device stops asking about; a grant in your Pod must also allow it',
   'xpod worker remove <directory>   Withdraw that approval',
   'xpod worker status               Show this machine\'s id and approved directories',
 ].join('\n');
@@ -207,7 +208,8 @@ async function allowDirectory(root: string, requested: string, options: {
     `  execution device  ${document.deviceId}`,
     `  runner            acp:${executor}`,
     `  account           ${account ?? DEFAULT_CHOICE}`,
-    `  asks before       ${asksBefore(routine)}`,
+    `  device limit      ${deviceLimit(routine)}`,
+    ...(routine ? [ `  ${POD_GRANT_NOTE}` ] : []),
     ...(reviewed.model ? [ `  model             ${reviewed.model}` ] : []),
     ...(reviewed.startCheck ? [ `  start check       ${pinnedPath(reviewed.startCheck)}` ] : []),
     ...(reviewed.proxy ? [ `  proxy             ${reviewed.proxy} (every directory approved for ${label})` ] : []),
@@ -241,13 +243,20 @@ async function printStatus(root: string): Promise<void> {
     ...document.executors.map(({ id, version, model, proxy }) =>
       `acp:${id}  ${version}${model ? `, model ${model}` : ''}${proxy ? `, proxy ${proxy}` : ''}`),
     ...workspaces.map(({ directory, uri, executor, account, routine }) =>
-      `${directory}\n  ${uri} (acp:${executor}, account ${account ?? DEFAULT_CHOICE})\n  asks before ${asksBefore(routine)}`),
+      `${directory}\n  ${uri} (acp:${executor}, account ${account ?? DEFAULT_CHOICE})\n  device limit ${deviceLimit(routine)}`),
+    ...(workspaces.some(({ routine }) => routine) ? [ POD_GRANT_NOTE ] : []),
   ].join('\n'));
 }
 
-function asksBefore(routine: RoutineWorkspaceScope | undefined): string {
-  if (routine?.workspaceWrite) return 'anything but reading, editing and testing in this directory';
-  return routine ? 'anything but reading in this directory' : 'everything';
+/**
+ * What `--routine` means. It is the most this device will ever stop asking about, never a permission:
+ * a request is answered without asking only while a grant in the owner's Pod also covers the workspace.
+ */
+const POD_GRANT_NOTE = 'A device limit alone never skips a question. Tasks are asked unless a grant in your Pod also allows the same work for this workspace.';
+
+function deviceLimit(routine: RoutineWorkspaceScope | undefined): string {
+  if (routine?.workspaceWrite) return 'at most reading, editing and testing in this directory; everything else is always asked';
+  return routine ? 'at most reading in this directory; everything else is always asked' : 'none, everything is asked';
 }
 
 /** Pins the exact files the owner has now. A later upgrade of either one needs `allow` again. */

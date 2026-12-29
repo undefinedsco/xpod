@@ -20,6 +20,8 @@ import {
 } from './DshAcpCapability';
 import { prepareDshRun } from './DshRunConfiguration';
 import { withRoutineWorkspaceApprovals, withWorkspaceRoots, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
+import { createPodGrantAuthority, grantTargets, POD_GRANT_CACHE_MS, type PodGrantStore } from './WorkerPodGrants';
+import type { StoreContext } from '../chatkit/store';
 import { openNativeLoginSession, NativeLoginOwnerReviewRequiredError, type NativeRemoteLoginSpec } from './NativeLoginSession';
 import { readAcpSessionHistory } from './AcpSessionHistoryReader';
 import type { LibraryLease } from '../../runtime/capability-library';
@@ -367,6 +369,14 @@ export interface ReviewedAcpInstallationOptions {
     scope: RunProjectionScope; executor: AcpRunnerType; workspace: string;
     threadId: string; runId: string; attemptId: string; signal: AbortSignal;
   }): Promise<{ workdir: string; routine?: RoutineWorkspaceScope; account?: string } | undefined>;
+  /**
+   * Where the owner's Pod grants are read, as the owner (`resolveContext`). The device's `routine`
+   * declaration is only a ceiling: without this source, or without a grant in the Pod, every
+   * request still reaches the owner.
+   */
+  podGrants?: PodGrantStore<StoreContext>;
+  /** Test seam; can only shorten how long one read of the Pod grants answers (never beyond 60 seconds). */
+  podGrantCacheMs?: number;
   supervisor?: Supervisor;
   /** Bounds for one in-memory history read; the defaults are fixed and bounded. */
   sessionHistoryLimits?: Partial<AcpSessionHistoryLimits>;
@@ -410,6 +420,11 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
     return workdir && !contains(storageRoot, workdir) && !contains(workdir, storageRoot)
       ? { workdir, routine: allowed.routine, account: allowed.account } : undefined;
   };
+  const grantAuthority = options.podGrants && createPodGrantAuthority({
+    store: options.podGrants, resolveContext: (scope, signal) => options.resolveContext(scope, signal),
+    ...(options.podGrantCacheMs !== undefined && Number.isFinite(options.podGrantCacheMs) && options.podGrantCacheMs > 0 &&
+      { ttlMs: Math.min(options.podGrantCacheMs, POD_GRANT_CACHE_MS) }),
+  });
   const sessionStore = (scope: RunProjectionScope, workspaceId: string, executor: AcpRunnerType, threadId: string) => {
     db ??= getSqliteRuntime().openDatabase(path.join(storageRoot, 'sessions.sqlite'));
     return new ExternalAgentSessionStore(db, {
@@ -514,10 +529,14 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
           return {
             policy,
             nativeSession: { store, attempt: { attemptId, expectedPredecessor } },
-            // Only routine work the owner declared for this workspace is answered
-            // directly; everything else still reaches the owner through the Run's bridge.
+            // Routine work is answered directly only while the owner's declaration for this workspace
+            // (the device ceiling) and a grant in the owner's Pod both allow it; everything else
+            // still reaches the owner through the Run's bridge. The judgement sees the operation
+            // and the task's target, never the executor.
             permissionBridge: binding.permissionBridge && withRoutineWorkspaceApprovals(
-              withWorkspaceRoots(binding.permissionBridge, roots), roots, routine),
+              withWorkspaceRoots(binding.permissionBridge, roots), roots, routine,
+              grantAuthority && ((actions, signal) => grantAuthority.authorize(
+                scope, { targets: grantTargets({ workspace: input.workspace }), actions }, signal))),
           };
         },
       } }),

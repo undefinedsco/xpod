@@ -107,9 +107,21 @@ Codex 通过 [codex-acp](https://github.com/agentclientprotocol/codex-acp) 接�
   3. **ACP 协商的文件能力**：根目录限制在工作区。
 - 所在平台无法提供第 1 层时，该执行器不能标为 verified，只能在用户明确知情同意后以“无隔离”状态运行，界面持续显示该状态；不得以第 2、3 层代替第 1 层宣称已隔离。
 - 权限取官方客户端原生策略与 Xpod 策略的交集；默认不 bypass、不 auto-approve、不因“无人值守”自动放行。权限请求进入现有审批并表现为 `waiting_input`，批准前不执行工具，拒绝或超时不重放工具。
-- **机主声明的常规范围（不默认放行）**。机主可以在设备审批文件（`native-acp-review.json`，与 agy/claude/codex/dsh 执行器审批同一来源）的某个已批准工作区条目上加可选的 `routine` 声明。只有同时满足以下两点，范围内的请求才由 [`RoutineWorkspaceApprovals`](../src/api/runs/RoutineWorkspaceApprovals.ts) 直接回复 `allow_once`，其余请求原样进入审批：
-  1. 该工作区声明了 `routine`；没有声明时行为与以前完全一致，全部走审批。
-  2. 执行器进程由 `AgentProcessSupervisor` 在 OS 沙箱中启动，且启动前的运行时探测已证实边界（`isolation: os-sandbox`、`verifiedBy: runtime-probe`，探测执行、工作区可写、沙箱外金丝雀文件不可读不可写）。`AcpAgentRuntime` 据此给权限请求打上 `outerSandbox` 标记；不经监督器启动或证据不全时不打标记，也不放行。
+- **设备上限加 Pod 授权（不默认放行）**。机主可以在设备审批文件（`native-acp-review.json`，与 agy/claude/codex/dsh 执行器审批同一来源）的某个已批准工作区条目上加可选的 `routine` 声明。**`routine` 只是这台设备的上限，自己不再放行任何操作。** 范围内的请求只有同时满足以下全部条件，才由 [`RoutineWorkspaceApprovals`](../src/api/runs/RoutineWorkspaceApprovals.ts) 直接回复 `allow_once`，任一条不满足都原样进入审批；判断只看操作，所有 ACP harness 相同：
+  1. 程序硬边界：联网、安装依赖、`git` 写操作、工作区外读写永远询问。
+  2. 设备上限：该工作区声明了 `routine` 且覆盖该操作；没有声明时全部走审批。
+  3. Pod 授权：所有者自己的 Pod 里有覆盖该操作的 `grantResource`（见下）。没有 Pod 授权时，声明了 `routine` 也询问，不保留回退。
+  4. 任务限制：`ownedPaths`、只读角色在外层先行拒绝，只会收窄。
+  5. 执行器进程由 `AgentProcessSupervisor` 在 OS 沙箱中启动，且启动前的运行时探测已证实边界（`isolation: os-sandbox`、`verifiedBy: runtime-probe`，探测执行、工作区可写、沙箱外金丝雀文件不可读不可写）。`AcpAgentRuntime` 据此给权限请求打上 `outerSandbox` 标记；不经监督器启动或证据不全时不打标记，也不放行。
+
+  Pod 授权（[`WorkerPodGrants`](../src/api/runs/WorkerPodGrants.ts)）：经 drizzle-solid 以所有者自己的上下文读取 `settings/autonomy/grants/`，匹配规则如下。
+  - `effect` 为 `allow`、未撤销（`revokedAt` 为空）、`decisionBy` 是该 Pod 所有者、`decisionRole` 为 `human`；存在匹配的未撤销 `deny`（不论谁决定）一律不放行。
+  - `action`：`odrl:read`（对应 `workspaceRead`、`readCommand`）、`odrl:modify`（`workspaceWrite`）、`udfs:testAction`（`testCommand`）；一行命令含多类操作时每类都要有授权。`superagentControl` 不属于这三类，仍只由设备上限决定（保持原行为）。
+  - `target`：任务引用的仓库 IRI；任务还没有仓库引用时用工作区 IRI。只做精确匹配，不做前缀或容器包含。
+  - `riskCeiling`：读风险为 `low`，编辑与测试为 `medium`；上限低于操作风险或取值不识别时不匹配，缺省视为无上限。
+  - 决策模型不参与这三类操作。
+  - 时效：读取结果最多缓存 60 秒（按所有者、Pod、设备隔离，并发共用一次读取），撤销最迟 60 秒内恢复询问；读取失败、超时（10 秒）或无法解析按没有授权处理，不沿用过期缓存。
+  - 审计：每次自动放行记录规则、授权 IRI 和工具调用 id，不记录参数和本机路径。
 
   声明格式（封闭结构，未知字段、类型错误、程序不认识的命令都会使整份审批文件解析失败）：
 

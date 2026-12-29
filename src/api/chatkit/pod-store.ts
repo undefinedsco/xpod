@@ -8,9 +8,11 @@ import {
   DeliveryStatus,
   EvidenceKind,
   evidenceResource,
+  grantResource,
   issueResource,
   reportResource,
   ReportStatus,
+  WORKER_ACTIONS,
   type ApprovalRow,
   type ApprovalInsert,
   type SessionInsert,
@@ -34,7 +36,7 @@ import type { LocalWorkerMessageRequest } from '../runs/LocalWorkerMessageTransp
  *     #{threadId}                     # Thread (sioc:Thread, sioc:has_parent)
  *   {yyyy}/{MM}/{dd}/messages.ttl     # Messages (meeting:Message)
  */
-import { drizzle, eq, and, asc, parsePodResourceRef, renderDefaultIdTemplate, resolvePodResourceIriForDatabase } from '@undefineds.co/drizzle-solid';
+import { drizzle, eq, and, asc, inArray, parsePodResourceRef, renderDefaultIdTemplate, resolvePodResourceIriForDatabase } from '@undefineds.co/drizzle-solid';
 import { getLoggerFor } from 'global-logger-factory';
 import type {
   ChatKitStore,
@@ -570,7 +572,13 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     }
   }
 
-  private async openDb(context: StoreContext): Promise<any> {
+  /**
+   * The caller's authenticated Pod fetch and authoritative Pod root, without opening a database.
+   * Every database of this store and every fresh read goes through this one credential path.
+   */
+  private async resolvePodAccess(context: StoreContext): Promise<{
+    auth: Extract<AuthContext, { type: 'solid' }>; credentialBinding: string; podBaseUrl: string; podFetch: typeof fetch;
+  }> {
     const auth = context.auth as AuthContext | undefined;
 
     if (!auth || !isSolidAuth(auth) || !auth.webId) {
@@ -612,6 +620,12 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     if (credentialBinding !== this.podCredentialBinding(context)) {
       throw new Error('Authoritative Pod credential binding changed while opening database');
     }
+
+    return { auth, credentialBinding, podBaseUrl, podFetch };
+  }
+
+  private async openDb(context: StoreContext): Promise<any> {
+    const { auth, credentialBinding, podBaseUrl, podFetch } = await this.resolvePodAccess(context);
 
     const db: any = drizzle(
       { fetch: podFetch, info: { webId: auth.webId, isLoggedIn: true } } as any,
@@ -3443,6 +3457,48 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     }
     const approval = await db.findByIri(approvalResource, iri) as ApprovalRow | null;
     return approval ? { ...approval, thread: this.toResourceRelation(Thread, approval.thread, context) ?? approval.thread } : null;
+  }
+
+  /**
+   * The owner's autonomy grants for the Worker action classes (read, edit, test), read as the
+   * owner straight from the Pod. Each call opens its own binding over the same already validated
+   * credential path, so an answer is never served from a database that saw an earlier write: a
+   * revocation must be visible to the next read. `signal` cancels the Pod requests themselves.
+   * Rows are returned as read; the caller decides what they mean.
+   */
+  public async listAutonomyGrants(context: StoreContext, options: { signal: AbortSignal }): Promise<Array<Record<string, unknown>>> {
+    const { signal } = options;
+    signal.throwIfAborted();
+    const cachedFetch = (context as any)._cachedDb ? this.getCachedFetch(context) : undefined;
+    const access = cachedFetch
+      ? await this.openCommittedAccess(context, cachedFetch)
+      : await this.resolvePodAccess(context).then(({ auth, podBaseUrl, podFetch }) =>
+        ({ owner: auth.webId, root: podBaseUrl, fetch: podFetch }));
+    signal.throwIfAborted();
+    const bounded: typeof fetch = (input, init) =>
+      access.fetch(input, { ...init, signal: init?.signal ? AbortSignal.any([ init.signal, signal ]) : signal });
+    const db = drizzle(
+      { fetch: bounded, info: { webId: access.owner, isLoggedIn: true } } as any,
+      { podUrl: access.root, schema: { grantResource } },
+    ) as any;
+    const rows = await db.select().from(grantResource).where(inArray(grantResource.action, [ ...WORKER_ACTIONS ])) as Array<Record<string, unknown>>;
+    signal.throwIfAborted();
+    return rows.map(row => ({ ...row, iri: this.grantIri(db, row) }));
+  }
+
+  /** The exact binding of a context that already carries a verified database. */
+  private async openCommittedAccess(context: StoreContext, fetch: typeof globalThis.fetch): Promise<{ owner: string; root: string; fetch: typeof globalThis.fetch }> {
+    const db = await this.getDb(context);
+    const owner = this.getWebId(context) ?? this.readWebIdFromDatabase(db);
+    const root = this.ensurePodBaseUrlCache(context, db);
+    if (!owner || !root) throw new Error('Authoritative Pod storage binding unavailable');
+    return { owner, root, fetch };
+  }
+
+  private grantIri(db: unknown, row: Record<string, unknown>): string | undefined {
+    if (typeof row['@id'] === 'string') return row['@id'];
+    const resolved = typeof row.id === 'string' ? grantResource.resolveIriForDatabase(db, { id: row.id } as any) : undefined;
+    return resolved ?? undefined;
   }
 
   // =========================================================================

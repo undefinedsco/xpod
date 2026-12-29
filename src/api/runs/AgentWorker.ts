@@ -202,6 +202,7 @@ export class AgentWorker {
     }
     const loaded = await loadApprovedNativeAcpReview({
       storageRoot: root, deviceId: review.deviceId, resolvePod: this.resolvePod, taskCredentials: this.taskCredentials,
+      podGrants: this.store,
     });
     if (!loaded?.taskWorkspaces) throw new Error('The approval file could not be read');
     const installation = await createReviewedAcpInstallation({
