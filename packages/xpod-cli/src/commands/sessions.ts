@@ -191,6 +191,7 @@ export function resolveHostDeviceId(options: {
   const candidates = [
     path.join(homeDir, '.xpod', 'device.json'),
     path.join(homeDir, '.xpod', 'identity.json'),
+    path.join(homeDir, '.xpod', 'worker', 'native-acp-review.json'),
   ];
   for (const filePath of candidates) {
     try {
@@ -993,7 +994,7 @@ export const sessionsCommand: CommandModule = {
         })
         .option('device-id', {
           type: 'string',
-          description: 'Stable device identifier override (defaults to XPOD_DEVICE_ID, ~/.xpod/device.json, or host fingerprint)',
+          description: 'Stable device identifier override (defaults to XPOD_DEVICE_ID, ~/.xpod/device.json, ~/.xpod/identity.json, ~/.xpod/worker/native-acp-review.json, or host fingerprint)',
         })
         .option('dry-run', {
           type: 'boolean',
@@ -1239,7 +1240,7 @@ export const sessionsCommand: CommandModule = {
         .version(false)
         .option('device-id', {
           type: 'string',
-          description: 'Stable device identifier override (defaults to XPOD_DEVICE_ID, ~/.xpod/device.json, or host fingerprint)',
+          description: 'Stable device identifier override (defaults to XPOD_DEVICE_ID, ~/.xpod/device.json, ~/.xpod/identity.json, ~/.xpod/worker/native-acp-review.json, or host fingerprint)',
         })
         .option('url', {
           alias: 'u',

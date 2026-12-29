@@ -291,6 +291,73 @@ describe('default host harness scanner registry', () => {
     ]);
   });
 
+  it('filters Markdown AGENTS.md instructions on both Codex response_item and event_msg paths', async () => {
+    await writeJsonl(
+      path.join(tempHome, '.codex', 'sessions', '2026', '12', '29', 'rollout-agents-resp.jsonl'),
+      [
+        { type: 'session_meta', timestamp: '2026-12-29T01:00:00Z', payload: { id: 'codex-agents-resp', cwd: '/work/repo-r' } },
+        { type: 'response_item', timestamp: '2026-12-29T01:00:01Z', payload: { type: 'message', id: 'm1', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions for /work/repo-r\n\nFollow rules.' }] } },
+        { type: 'response_item', timestamp: '2026-12-29T01:00:02Z', payload: { type: 'message', id: 'm2', role: 'user', content: [{ type: 'input_text', text: 'Real response_item prompt' }] } },
+      ],
+      Date.parse('2026-12-29T01:00:02Z'),
+    );
+    await writeJsonl(
+      path.join(tempHome, '.codex', 'sessions', '2026', '12', '29', 'rollout-agents-evt.jsonl'),
+      [
+        { type: 'session_meta', timestamp: '2026-12-29T01:00:00Z', payload: { id: 'codex-agents-evt', cwd: '/work/repo-e' } },
+        { type: 'event_msg', timestamp: '2026-12-29T01:00:01Z', payload: { type: 'user_message', id: 'e1', message: '# AGENTS.md instructions for /work/repo-e\n\nFollow rules.' } },
+        { type: 'event_msg', timestamp: '2026-12-29T01:00:02Z', payload: { type: 'user_message', id: 'e2', message: 'Real event_msg prompt' } },
+      ],
+      Date.parse('2026-12-29T01:00:01Z'),
+    );
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['codex'],
+      withMessages: true,
+    });
+    expect(sessions.map((s) => ({
+      id: s.nativeSessionId,
+      title: s.title,
+      firstMessage: s.messages?.[0]?.content,
+    }))).toEqual([
+      { id: 'codex-agents-resp', title: 'Real response_item prompt', firstMessage: 'Real response_item prompt' },
+      { id: 'codex-agents-evt', title: 'Real event_msg prompt', firstMessage: 'Real event_msg prompt' },
+    ]);
+  });
+
+  it('skips continuation boilerplate messages when deriving fallback session titles', async () => {
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'proj-boiler', 'cont-next.jsonl'),
+      [
+        { type: 'user', uuid: 'u1', timestamp: '2026-12-29T01:00:00Z', sessionId: 'cc-cont-next', cwd: '/work/demo-app', message: { role: 'user', content: 'This session is being continued from a previous conversation that ran out of context.' } },
+        { type: 'user', uuid: 'u2', timestamp: '2026-12-29T01:00:01Z', sessionId: 'cc-cont-next', cwd: '/work/demo-app', message: { role: 'user', content: 'Actual follow-up task' } },
+      ],
+      Date.parse('2026-12-29T01:00:02Z'),
+    );
+    await writeJsonl(
+      path.join(tempHome, '.claude', 'projects', 'proj-boiler', 'cont-only.jsonl'),
+      [
+        { type: 'user', uuid: 'u3', timestamp: '2026-12-29T01:00:00Z', sessionId: 'cc-cont-only', cwd: '/work/demo-app', message: { role: 'user', content: 'Continuing from synced Pod session context (redacted):\n...' } },
+      ],
+      Date.parse('2026-12-29T01:00:01Z'),
+    );
+
+    const sessions = await createDefaultHostHarnessRegistry().scan({
+      homeDir: tempHome,
+      harnessIds: ['claude-code'],
+      withMessages: true,
+    });
+    expect(sessions.map((s) => ({
+      id: s.nativeSessionId,
+      title: s.title,
+      count: s.messageCount,
+    }))).toEqual([
+      { id: 'cc-cont-next', title: 'Actual follow-up task', count: 2 },
+      { id: 'cc-cont-only', title: 'Claude Code: demo-app', count: 1 },
+    ]);
+  });
+
   it('captures Claude Code custom-title (preferred) and summary (fallback) without adding them to messages', async () => {
     await writeJsonl(
       path.join(tempHome, '.claude', 'projects', 'proj-titles', 'custom.jsonl'),
@@ -898,6 +965,22 @@ describe('sessions sync & list CLI contracts', () => {
 
     expect(resolveHostDeviceId({ hostId: 'host_fallback', homeDir: tempHome, env: {} })).toBe('dev_from_config');
     expect(resolveHostDeviceId({ explicitDeviceId: 'dev_override', hostId: 'host_fallback', homeDir: tempHome, env: {} })).toBe('dev_override');
+
+    // When device.json/identity.json are absent, resolve the persisted worker deviceId from ~/.xpod/worker/native-acp-review.json.
+    const workerHome = await mkdtemp(path.join(os.tmpdir(), 'xpod-worker-device-test-'));
+    try {
+      expect(resolveHostDeviceId({ hostId: 'host_fallback', homeDir: workerHome, env: {} })).toBe('host_fallback');
+      await mkdir(path.join(workerHome, '.xpod', 'worker'), { recursive: true });
+      await writeFile(
+        path.join(workerHome, '.xpod', 'worker', 'native-acp-review.json'),
+        JSON.stringify({ schemaVersion: 1, deviceId: 'worker-11111111-2222-3333-4444-555555555555', executors: [], scopes: [] }),
+        'utf8',
+      );
+      expect(resolveHostDeviceId({ hostId: 'host_fallback', homeDir: workerHome, env: {} })).toBe('worker-11111111-2222-3333-4444-555555555555');
+      expect(resolveHostDeviceId({ hostId: 'host_fallback', homeDir: workerHome, env: { XPOD_DEVICE_ID: 'env_override' } })).toBe('env_override');
+    } finally {
+      await rm(workerHome, { recursive: true, force: true });
+    }
 
     let postedBody: any;
     const result = await executeSessionsSync({

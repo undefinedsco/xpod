@@ -21,7 +21,7 @@ import type {
   HostHarnessSessionSummary,
 } from '../types.js';
 
-const INJECTED_USER_BLOCK_RE = /^<(?:environment_context|permissions instructions|INSTRUCTIONS|system-reminder|AGENTS\.md|collaboration_mode|user_instructions)\b/iu;
+const INJECTED_USER_BLOCK_RE = /^(?:<(?:environment_context|permissions instructions|INSTRUCTIONS|system-reminder|AGENTS\.md|collaboration_mode|user_instructions)\b|#\s+AGENTS\.md\s+instructions\b)/iu;
 const MAX_SESSION_INDEX_BYTES = 4 * 1024 * 1024;
 
 async function loadCodexTitleIndex(homeDir: string): Promise<Map<string, string>> {
@@ -174,9 +174,11 @@ export class CodexSessionScanner implements HostHarnessSessionScanner {
         const eventType = asNonEmptyString(payload.type);
         if (eventType !== 'user_message' && eventType !== 'agent_message') continue;
         const role = eventType === 'user_message' ? 'user' : 'assistant';
-        const content = asNonEmptyString(payload.message)
-          ?? asNonEmptyString(payload.text)
-          ?? extractTextFromContent(payload.content);
+        const content = role === 'user'
+          ? extractCodexUserText(payload.message ?? payload.text ?? payload.content)
+          : (asNonEmptyString(payload.message)
+            ?? asNonEmptyString(payload.text)
+            ?? extractTextFromContent(payload.content));
         if (!content) continue;
         const key = asNonEmptyString(payload.id) ?? `evt:${role}:${record.ordinal ?? i}`;
         if (seenEventKeys.has(key)) continue;
