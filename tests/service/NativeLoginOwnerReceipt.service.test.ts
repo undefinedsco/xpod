@@ -53,8 +53,8 @@ it.each([true, false])('carries the actual runtime failure to the owner receipt 
   };
   let devices = new InstalledAcpDevices(options);
   const history = (id = runId) => devices.readSessionHistory(id, scope, new AbortController().signal);
-  const receipt = () => (AgentWorker.prototype as any).describeResult.call({ store: { listRuns: async () => [{ id: runId }] } },
-    'synthetic-execution', 'failed', { scope, devices }, {});
+  const receipt = async () => (await (AgentWorker.prototype as any).describeResult.call({ store: { listRuns: async () => [{ id: runId }] } },
+    'synthetic-execution', 'failed', { scope, devices }, {})).notes as string;
   try {
     const writer = await devices.resolve(scope, 'codex');
     expect(writer).toBeDefined();
@@ -70,16 +70,24 @@ it.each([true, false])('carries the actual runtime failure to the owner receipt 
     expect(signIn).toHaveBeenCalledOnce();
     await devices.close();
     devices = new InstalledAcpDevices(options);
+    // Before startup has restored the scope, history must neither enroll it nor claim the conversation is missing.
+    expect(await history()).toEqual({ status: 'unavailable', items: [], reason: 'the device has not restored this scope yet' });
     devices.start();
     await vi.waitFor(async () => expect(await history()).toEqual({ status: 'unavailable', items: [], failureReason }));
     expect(await receipt()).toContain(permanent ? safeMessage : 'Reason: sign-in-required');
     expect(start).toHaveBeenCalledOnce();
     expect(signIn).toHaveBeenCalledOnce();
-    expect(await history('task/example/2026/11/25/runs.ttl#run_missing')).toEqual({ status: 'missing', items: [] });
+    expect(await history('task/example/2026/11/25/runs.ttl#run_missing')).toEqual({
+      status: 'missing', items: [], reason: 'this device has no conversation recorded for the run',
+    });
     expect(await devices.readSessionHistory(runId, { ...scope, webId: 'https://id.example.test/other#me' },
-      new AbortController().signal)).toEqual({ status: 'unavailable', items: [] });
+      new AbortController().signal)).toEqual({
+      status: 'unavailable', items: [], reason: 'the owner login does not open this device scope',
+    });
     authorized = false;
-    expect(await history()).toEqual({ status: 'unavailable', items: [] });
+    expect(await history()).toEqual({
+      status: 'unavailable', items: [], reason: 'the approved workspace is not verified on this device',
+    });
     expect(await receipt()).not.toContain(safeMessage);
   } finally {
     await devices.close();
@@ -88,9 +96,9 @@ it.each([true, false])('carries the actual runtime failure to the owner receipt 
 });
 
 it.each([undefined, 'vendor-private', 'future-unknown-reason'])('omits unrecognized receipt causes (%s)', async failureReason => {
-  const notes = await (AgentWorker.prototype as any).describeResult.call({ store: { listRuns: async () => [{ id: 'run' }] } },
+  const { notes } = await (AgentWorker.prototype as any).describeResult.call({ store: { listRuns: async () => [{ id: 'run' }] } },
     'execution', 'failed', { scope: { deviceId: 'mini' }, devices: {
-      readSessionHistory: async () => ({ items: [], failureReason }),
+      readSessionHistory: async () => ({ status: 'complete', items: [], failureReason }),
     } }, {});
-  expect(notes).toBe('Finished on mini with status failed (execution)');
+  expect(notes).toBe('Finished on mini with status failed (execution)\n\nReply unavailable: the executor sent no reply text');
 });

@@ -45,7 +45,7 @@ xpod task dispatch "<任务>" --workspace <工作区 URL> --runner acp:claude --
 - **免问范围**：默认每个操作都发审批，审批 12 小时内有效，手机上的审批卡不显示命令和文件内容。`--routine read` 让这个目录内的读取不再询问，`--routine work` 再加上目录内的编辑、`vitest run` 和 `tsc --noEmit`，`--routine default` 改回全部询问。再次 `allow` 时不写就保持原值，每个执行器分别设置。它只在操作系统沙箱经探测证实后生效；联网、安装依赖、`git` 写操作和目录外读写始终询问，见[机主声明的常规范围](external-agent-executors.md)。
 - **代理**：执行器默认沿用启动 `xpod worker` 时的代理环境变量。`--proxy <地址>` 为当前执行器登记单独的代理，例如 `--executor codex --proxy http://127.0.0.1:7897`，对这个执行器的所有目录生效，不影响另一个执行器。再次 `allow` 时不写就保持原值，`--proxy default` 改回环境变量。地址不能带用户名或密码。worker 自己连接 Pod 时不使用它。Codex 须能访问 `auth.openai.com`、`chatgpt.com` 和 `api.openai.com`。
 - **接单**：只接受 `executionDeviceId` 等于本机 id 的任务。目录未批准、模型不符或执行器不受支持时，任务标为 `blocked` 并写明原因；批准后自动继续；启动不了的执行器在空闲时每分钟重新检查一次，恢复后自动继续。每个派单对应一个固定的本机任务编号，重启不会重复执行。
-- **回写**：任务状态和执行器的最后一段回复（最多 4000 字符）写入所有者 Pod 中该任务的 `notes`。登录密钥不写入 Pod 和批准文件。
+- **回写**：任务状态和执行器的最后一段非空回复（最多 4000 字符）写入所有者 Pod 中该任务的 `notes`。取不到正文时，`notes` 与 worker 输出都会加一行 `Reply unavailable: <原因>`，区分找不到 Run、历史状态（含底层原因）、执行器没有回复文字和读取异常；原因只写归类后的说明，不带本机路径、令牌、登录链接或进程原始输出，异常细节只进本机日志。找不到 Run（可能只是 Pod 写入延迟）、设备尚未恢复、超时或读取异常属于暂时失败：任务保持 `active`，两次读取至少间隔 20 秒（间隔内的轮询直接返回，不计次也不重复输出），最多读 3 次，仍取不到则带原因定稿；已取消的任务不会被覆盖，也不会重复执行。登录密钥不写入 Pod 和批准文件。
 - **登录**：需要带 client credentials 的 `xpod auth login`。登录失效时走手机登录审批（[Claude](external-agent-executors.md#32-claude-code)、[Codex](external-agent-executors.md#322-codexchatgpt-订阅)），使用同一账号的目录共用一次登录。
 - **版本**：需要包含 `agent-worker` 的 `api` 模块。已安装较早版本时先执行 `xpod module install api`；较早版本不认识这个命令，会按 API 服务启动。发布时先发 `api` 模块，再发 CLI。
 
@@ -247,7 +247,7 @@ owned container identity 回归）。各预览 producer 的调度如下。
 
 ### 查询引擎替换的本地 archive
 
-`dependency-form` 仅保留实际 staging 依赖需要的本地 resolution，并把原始 archive 字节复制到产物 `vendor/`；不依赖源码工作树中的绝对路径。CSS 携带 query-sparql stub 及 models 0.2.65 的同源依赖修订归档。后者只删除废弃引擎补丁和运行依赖，200 个模型/schema 等文件与固定 npm 原始包逐字节相同；来源、重建与证明见 [models packaging](../vendor/MODELS-PACKAGING.md)。上游能力缺口分别记录为 issue，不在 Xpod 复制共享模型定义。
+`dependency-form` 仅保留实际 staging 依赖需要的本地 resolution，并把原始 archive 字节复制到产物 `vendor/`；不依赖源码工作树中的绝对路径。CSS 携带 query-sparql stub 及 models 0.2.68 的同源依赖修订归档。后者只删除废弃引擎补丁和运行依赖，216 个模型/schema 等文件与固定 npm 原始包逐字节相同；来源、重建与证明见 [models packaging](../vendor/MODELS-PACKAGING.md)。上游能力缺口分别记录为 issue，不在 Xpod 复制共享模型定义。
 
 本轮体积、差分与产物检查的实际结果见 [验收记录](testing/comunica-replacement.md)。预览包检查不授予注册表发布、RC 或桌面验收资格。
 
