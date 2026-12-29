@@ -647,9 +647,15 @@ export class ManagedWorkCopies {
       const trusted: TrustedGit = { gitDir, workTree: directory };
       const run = (args: string[], options: { maxBuffer?: number } = {}) => this.git(args, holder, { ...options, trusted });
       const head = (await run([ 'rev-parse', '--verify', 'HEAD^{commit}' ])).trim();
+      // For a submodule entry in the index, git starts another git inside that directory, which would read the
+      // task's own config there. No such entry may reach the index; a copy with one is kept for the owner.
+      const tree = await run([ 'ls-tree', '-r', '-z', head ], { maxBuffer: 512 * 1024 * 1024 });
+      if (tree.split('\0').some(line => line.startsWith('160000 '))) checkFailed();
       await run([ 'read-tree', head ]);
 
-      const status = (await run([ 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored' ])).split('\0');
+      const status = (await run([
+        'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored', '--ignore-submodules=all',
+      ])).split('\0');
       const unsaved = new Set<UnsavedKind>();
       const changed: string[] = [];
       let ignoredCount = 0;

@@ -533,6 +533,43 @@ describe('checking a copy never runs what the task wrote', () => {
     expect(existsSync(path.join(dir, 'marker'))).toBe(false);
   });
 
+  it('does not enter a nested repository the task committed as a submodule', async () => {
+    const manager = await open();
+    const copy = await ready(manager);
+    const run = script('run.sh');
+    const nested = path.join(copy.directory, 'nested');
+    const git = (cwd: string, ...args: string[]) => execFileSync('git', [ '-c', 'user.name=t', '-c', 'user.email=t@t', ...args ], { cwd, stdio: 'pipe' });
+    mkdirSync(nested);
+    git(nested, 'init', '-q');
+    writeFileSync(path.join(nested, 'f'), 'one');
+    git(nested, 'add', 'f');
+    git(nested, 'commit', '-qm', 'nested');
+    git(copy.directory, 'add', 'nested');
+    git(copy.directory, 'commit', '-qm', 'link');
+    appendFileSync(path.join(nested, '.git', 'config'), `[filter "x"]\n\tclean = ${run}\n[core]\n\tfsmonitor = ${run}\n`);
+    writeFileSync(path.join(nested, '.gitattributes'), '* filter=x\n');
+    writeFileSync(path.join(nested, 'f'), 'two');
+    await manager.markFailed(copy.copyId);
+    expect(await manager.reclaim(copy.copyId)).toMatchObject({ reclaimed: false, reason: 'check_failed' });
+    expect(existsSync(path.join(dir, 'marker'))).toBe(false);
+    expect(existsSync(copy.directory)).toBe(true);
+  });
+
+  it('does not run a nested repository the task left untracked', async () => {
+    const manager = await open();
+    const copy = await ready(manager);
+    const run = script('run.sh');
+    const nested = path.join(copy.directory, 'nested');
+    mkdirSync(nested);
+    execFileSync('git', [ 'init', '-q' ], { cwd: nested, stdio: 'pipe' });
+    appendFileSync(path.join(nested, '.git', 'config'), `[filter "x"]\n\tclean = ${run}\n[core]\n\tfsmonitor = ${run}\n`);
+    writeFileSync(path.join(nested, '.gitattributes'), '* filter=x\n');
+    writeFileSync(path.join(nested, 'f'), 'two');
+    await manager.markFailed(copy.copyId);
+    expect(await manager.reclaim(copy.copyId)).toMatchObject({ reclaimed: false, reason: 'unsaved_changes' });
+    expect(existsSync(path.join(dir, 'marker'))).toBe(false);
+  });
+
   it('refuses copies whose git directory points elsewhere', async () => {
     const manager = await open();
     const copy = await ready(manager);
