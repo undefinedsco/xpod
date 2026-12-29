@@ -345,42 +345,15 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
             return `<${term.value}>`;
           }
           if (term.termType === 'Literal') {
-            // Escape special characters in literal values
-            const hasQuotes = term.value.includes('"');
-            const hasNewlines = term.value.includes('\n') || term.value.includes('\r');
-
-            let escaped: string;
-            let useTripleQuotes = false;
-
-            if (hasQuotes || hasNewlines) {
-              // Use triple-quoted strings for values with quotes or newlines
-              useTripleQuotes = true;
-              escaped = term.value;
-              // Escape triple-quote sequences
-              escaped = escaped.replace(/"""/g, '"\\"\\""');
-              // Escape trailing quotes to avoid """content"""" sequences
-              if (escaped.endsWith('"')) {
-                const match = escaped.match(/"*$/);
-                const trailingQuotes = match ? match[0].length : 0;
-                if (trailingQuotes > 0) {
-                  escaped = escaped.slice(0, -trailingQuotes) + '\\"'.repeat(trailingQuotes);
-                }
-              }
-            } else {
-              // Regular escaping for simple strings
-              escaped = term.value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-            }
-
-            const quote = useTripleQuotes ? '"""' : '"';
-
-            // Handle language tags and datatypes
+            // The parser already decoded this lexical value. Quote it exactly once.
+            const lexical = JSON.stringify(term.value);
             if (term.language) {
-              return `${quote}${escaped}${quote}@${term.language}`;
+              return `${lexical}@${term.language}`;
             }
             if (term.datatype && term.datatype.value !== 'http://www.w3.org/2001/XMLSchema#string') {
-              return `${quote}${escaped}${quote}^^<${term.datatype.value}>`;
+              return `${lexical}^^<${term.datatype.value}>`;
             }
-            return `${quote}${escaped}${quote}`;
+            return lexical;
           }
           if (term.termType === 'BlankNode') {
             return `_:${term.value}`;
