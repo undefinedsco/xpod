@@ -183,4 +183,209 @@ describe('QleverSparqlEngine', () => {
     await engine.close();
     expect(close).toHaveBeenCalledOnce();
   });
+
+  it('retries concurrent reads hitting STALE_STATS or overall resolveTerms race until fresh snapshot succeeds', async () => {
+    const attempts = new Map<string, number>();
+    const okResult = (id: string): RdfNativeSparqlResult => ({
+      status: 'ok',
+      mediaType: 'application/sparql-results+json',
+      body: JSON.stringify({
+        head: { vars: [ 's' ] },
+        results: { bindings: [ { s: { type: 'uri', value: `https://pod.example/thread/${id}` } } ] },
+      }),
+    });
+
+    const sparqlQuery = vi.fn(async (query: string) => {
+      const seen = (attempts.get(query) ?? 0) + 1;
+      attempts.set(query, seen);
+      const id = /#task_offer_(\d+)/.exec(query)?.[1] ?? '0';
+      if (seen === 1) {
+        const mod = Number(id) % 3;
+        if (mod === 0) {
+          return {
+            status: 'error' as const,
+            mediaType: 'application/json',
+            body: '',
+            queryStatus: 5,
+            error: 'failed to resolve QLever result terms',
+          };
+        }
+        if (mod === 1) {
+          return {
+            status: 'error' as const,
+            mediaType: 'application/json',
+            body: '',
+            queryStatus: 100,
+            error: 'failed to resolve QLever result terms (status=100)',
+          };
+        }
+        return {
+          status: 'error' as const,
+          mediaType: 'application/json',
+          body: '',
+          error: 'failed to resolve QLever result terms',
+        };
+      }
+      return okResult(id);
+    });
+
+    const engine = new QleverSparqlEngine({ sparqlQuery, close: vi.fn() } as unknown as RdfEngineLike);
+    const ids = Array.from({ length: 8 }, (_, index) => String(index));
+    const results = await Promise.all(ids.map(async (id) => {
+      const stream = await engine.queryBindings(
+        `SELECT ?s WHERE { ?s <http://rdfs.org/sioc/ns#has_parent> <https://pod.example/task/index.ttl#task_offer_${id}> }`,
+        'https://pod.example/',
+      );
+      const values: string[] = [];
+      for await (const row of stream) {
+        values.push(row.get('s')?.value ?? '');
+      }
+      return values;
+    }));
+
+    expect(results).toEqual(ids.map((id) => [ `https://pod.example/thread/${id}` ]));
+    expect(sparqlQuery).toHaveBeenCalledTimes(16);
+  });
+
+  it('retries STALE_STATS regardless of error text and bounds persistent races to 2 retries', async () => {
+    const sparqlQuery = vi.fn(async (): Promise<RdfNativeSparqlResult> => ({
+      status: 'error',
+      mediaType: 'application/json',
+      body: '',
+      queryStatus: 5,
+      error: 'snapshot invalidated during scan',
+    }));
+    const engine = new QleverSparqlEngine({ sparqlQuery, close: vi.fn() } as unknown as RdfEngineLike);
+
+    await expect(engine.queryBoolean('ASK { ?s ?p ?o }', 'https://pod.example/'))
+      .rejects.toThrow('Native SPARQL engine failed: snapshot invalidated during scan (status=5)');
+    expect(sparqlQuery).toHaveBeenCalledTimes(3);
+
+    const single = engineReturning({
+      status: 'ok',
+      mediaType: 'application/sparql-results+json',
+      body: '{"boolean":true}',
+    });
+    await expect(single.engine.queryBoolean('ASK { ?s ?p ?o }', 'https://pod.example/')).resolves.toBe(true);
+    expect(single.sparqlQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry missing term rows, non-transient statuses, cancelled queries, or aborted signals', async () => {
+    const nonRetryable: RdfNativeSparqlResult[] = [
+      {
+        status: 'error',
+        mediaType: 'application/json',
+        body: '',
+        queryStatus: 100,
+        error: 'failed to resolve one or more QLever result terms',
+      },
+      {
+        status: 'error',
+        mediaType: 'application/json',
+        body: '',
+        queryStatus: 1,
+        error: 'failed to resolve QLever result terms',
+      },
+      {
+        status: 'error',
+        mediaType: 'application/json',
+        body: '',
+        queryStatus: 2,
+        error: 'failed to resolve QLever result terms',
+      },
+      {
+        status: 'error',
+        mediaType: 'application/json',
+        body: '',
+        queryStatus: 3,
+        error: 'failed to resolve QLever result terms',
+      },
+      {
+        status: 'error',
+        mediaType: 'application/json',
+        body: '',
+        queryStatus: 4,
+        error: 'failed to resolve QLever result terms',
+      },
+    ];
+
+    for (const failure of nonRetryable) {
+      const { engine, sparqlQuery } = engineReturning(failure);
+      await expect(engine.queryBoolean('ASK { ?s ?p ?o }', 'https://pod.example/'))
+        .rejects.toMatchObject({ name: 'NativeSparqlExecutionError' });
+      expect(sparqlQuery).toHaveBeenCalledTimes(1);
+    }
+
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = engineReturning({
+      status: 'error',
+      mediaType: 'application/json',
+      body: '',
+      queryStatus: 5,
+      error: 'failed to resolve QLever result terms',
+    });
+    await expect(
+      aborted.engine.queryBoolean('ASK { ?s ?p ?o }', 'https://pod.example/', undefined, { signal: controller.signal }),
+    ).rejects.toMatchObject({ name: 'NativeSparqlExecutionError' });
+    expect(aborted.sparqlQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it('respects remaining timeout budget and stops retry backoff promptly on abort', async () => {
+    const tightBudget = engineReturning({
+      status: 'error',
+      mediaType: 'application/json',
+      body: '',
+      queryStatus: 5,
+      error: 'failed to resolve QLever result terms',
+    });
+    await expect(
+      tightBudget.engine.queryBoolean('ASK { ?s ?p ?o }', 'https://pod.example/', undefined, { timeoutMs: 20 }),
+    ).rejects.toMatchObject({ name: 'NativeSparqlExecutionError' });
+    expect(tightBudget.sparqlQuery).toHaveBeenCalledTimes(1);
+
+    const shrinking = vi.fn<
+      [string, RdfNativeSparqlQueryOptions],
+      Promise<RdfNativeSparqlResult>
+    >(async (_query, _options) => {
+      if (shrinking.mock.calls.length === 1) {
+        return {
+          status: 'error',
+          mediaType: 'application/json',
+          body: '',
+          queryStatus: 5,
+          error: 'failed to resolve QLever result terms',
+        };
+      }
+      return {
+        status: 'ok',
+        mediaType: 'application/sparql-results+json',
+        body: '{"boolean":true}',
+      };
+    });
+    const budgetEngine = new QleverSparqlEngine({ sparqlQuery: shrinking, close: vi.fn() } as unknown as RdfEngineLike);
+    await expect(
+      budgetEngine.queryBoolean('ASK { ?s ?p ?o }', 'https://pod.example/', undefined, { timeoutMs: 500 }),
+    ).resolves.toBe(true);
+    expect(shrinking).toHaveBeenCalledTimes(2);
+    expect(shrinking.mock.calls[1][1].timeoutMs).toBeLessThan(500);
+    expect(shrinking.mock.calls[1][1].timeoutMs).toBeGreaterThan(0);
+
+    const abortMidSleep = new AbortController();
+    const aborting = vi.fn(async (): Promise<RdfNativeSparqlResult> => {
+      setTimeout(() => abortMidSleep.abort(), 5);
+      return {
+        status: 'error',
+        mediaType: 'application/json',
+        body: '',
+        queryStatus: 5,
+        error: 'failed to resolve QLever result terms',
+      };
+    });
+    const abortEngine = new QleverSparqlEngine({ sparqlQuery: aborting, close: vi.fn() } as unknown as RdfEngineLike);
+    await expect(
+      abortEngine.queryBoolean('ASK { ?s ?p ?o }', 'https://pod.example/', undefined, { signal: abortMidSleep.signal }),
+    ).rejects.toMatchObject({ name: 'NativeSparqlExecutionError' });
+    expect(aborting).toHaveBeenCalledTimes(1);
+  });
 });
