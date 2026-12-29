@@ -1,5 +1,13 @@
 export { PodMatrixStore, type PodMatrixStoreOptions } from './PodMatrixStore';
 export {
+  createOwnerRoomMemberAccessGranter,
+  grantMatrixRoomContainerAccess,
+  type MatrixRoomAccessGrantParams,
+  type MatrixRoomAccessMechanism,
+  type MatrixRoomAccessResult,
+  type OwnerRoomMemberAccessGranterOptions,
+} from './MatrixRoomAccess';
+export {
   canonicalStorageRoot,
   deriveRoomStorageBinding,
   InMemoryMatrixRoomDirectory,

@@ -7,6 +7,7 @@ import {
   threadResource,
 } from '@undefineds.co/models';
 import { and, eq } from '@undefineds.co/drizzle-solid';
+import { createDefaultContinuationRegistry } from '@undefineds.co/xpod-client';
 import { getLoggerFor } from 'global-logger-factory';
 import { isSolidAuth } from '../auth/AuthContext';
 import { getProtocolMetadata, withProtocolMetadata } from '../protocol-metadata';
@@ -187,6 +188,7 @@ function extractLocalThreadId(rowId: string, threadIri: string, deviceId: string
  */
 export class HostSessionContinueService {
   private readonly logger = getLoggerFor(this);
+  private readonly continuationRegistry = createDefaultContinuationRegistry();
   private readonly syncService: HostSessionSyncService;
   private readonly executor?: HostSessionContinuationExecutor;
   private readonly broker?: HostSessionContinueBroker;
@@ -302,6 +304,19 @@ export class HostSessionContinueService {
     const resumedNativeSessionId = typeof protocol.resumedNativeSessionId === 'string' && protocol.resumedNativeSessionId.trim()
       ? protocol.resumedNativeSessionId.trim()
       : undefined;
+    const requiresOriginalIdentity = mode === 'resume'
+      && this.continuationRegistry.get(harnessId)?.preservesNativeSessionIdentityOnResume === true;
+    if (requiresOriginalIdentity && resumedNativeSessionId && resumedNativeSessionId !== originalNativeSessionId) {
+      return {
+        statusCode: 422,
+        payload: {
+          error: 'session_identity_conflict',
+          message: 'This thread records a different resumed session. Original-session continuation is blocked until its host-session identity is repaired.',
+          threadId: cleanThreadParam,
+          nativeSessionId: originalNativeSessionId,
+        },
+      };
+    }
     const nativeSessionId = mode === 'resume' && resumedNativeSessionId
       ? resumedNativeSessionId
       : originalNativeSessionId;
@@ -428,7 +443,7 @@ export class HostSessionContinueService {
           ...persistParamsBase,
           finalReplyText,
           model: execResult.model ?? input.model,
-          newNativeSessionId: execResult.newNativeSessionId ?? input.newNativeSessionId,
+          newNativeSessionId: execResult.newNativeSessionId ?? (requiresOriginalIdentity ? undefined : input.newNativeSessionId),
         }),
       };
     }
@@ -445,7 +460,7 @@ export class HostSessionContinueService {
               ...persistParamsBase,
               finalReplyText,
               model: execResult.model ?? input.model,
-              newNativeSessionId: execResult.newNativeSessionId ?? input.newNativeSessionId,
+              newNativeSessionId: execResult.newNativeSessionId ?? (requiresOriginalIdentity ? undefined : input.newNativeSessionId),
             }),
           };
         } catch (error) {
@@ -480,7 +495,7 @@ export class HostSessionContinueService {
             ...persistParamsBase,
             finalReplyText,
             model: outcome.model ?? input.model,
-            newNativeSessionId: outcome.newNativeSessionId ?? input.newNativeSessionId,
+            newNativeSessionId: outcome.newNativeSessionId ?? (requiresOriginalIdentity ? undefined : input.newNativeSessionId),
           });
         },
       });
@@ -635,6 +650,14 @@ export class HostSessionContinueService {
       newNativeSessionId,
       messageKeyPrefix,
     } = params;
+
+    if (mode === 'resume'
+      && this.continuationRegistry.get(harnessId)?.preservesNativeSessionIdentityOnResume
+      && newNativeSessionId !== originalNativeSessionId) {
+      throw Object.assign(new Error('Native continuation did not confirm the original session identity; no reply was saved.'), {
+        statusCode: 502,
+      });
+    }
 
     const turnTime = this.now();
     const replyTime = new Date(turnTime.getTime() + 1);

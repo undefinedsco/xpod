@@ -50,6 +50,8 @@ export interface ContinueCommandSpec {
 export interface ParsedContinueOutput {
   replyText: string;
   newNativeSessionId?: string;
+  nativeSessionIdentityConflict?: boolean;
+  nativeSessionIdentityConfirmed?: boolean;
   model?: string;
 }
 
@@ -57,6 +59,8 @@ export interface HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId;
   readonly supportsResume: boolean;
   readonly supportsFork: boolean;
+  /** Resume must confirm the original native identity, including at Pod persistence. */
+  readonly preservesNativeSessionIdentityOnResume?: boolean;
   readonly executorId?: string;
   buildCommand(input: ContinueCommandInput): ContinueCommandSpec;
   parseOutput(stdout: string): ParsedContinueOutput;
@@ -402,6 +406,7 @@ export class CodexContinuationAdapter implements HostHarnessSessionContinuationA
   readonly harnessId: HostHarnessId = 'codex';
   readonly supportsResume = true;
   readonly supportsFork = false;
+  readonly preservesNativeSessionIdentityOnResume = true;
   readonly executorId = 'codex-acp';
 
   buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
@@ -435,7 +440,9 @@ export class CodexContinuationAdapter implements HostHarnessSessionContinuationA
       return { replyText: redactSecrets(stdout.trim()) };
     }
 
-    let newNativeSessionId: string | undefined;
+    const officialSessionIds = new Set<string>();
+    const compatibilitySessionIds = new Set<string>();
+    let officialIdentityConflict = false;
     let model: string | undefined;
     const replyParts: string[] = [];
 
@@ -443,7 +450,14 @@ export class CodexContinuationAdapter implements HostHarnessSessionContinuationA
       const sid = asNonEmptyString(record.thread_id)
         ?? asNonEmptyString(record.session_id)
         ?? asNonEmptyString(record.sessionId);
-      if (sid) newNativeSessionId = sid;
+      if (sid) compatibilitySessionIds.add(sid);
+      if (record.type === 'thread.started') {
+        const threadId = asNonEmptyString(record.thread_id);
+        if (threadId) officialSessionIds.add(threadId);
+        const declaredIds = [record.thread_id, record.session_id, record.sessionId]
+          .map(asNonEmptyString).filter((id): id is string => Boolean(id));
+        if (new Set(declaredIds).size > 1) officialIdentityConflict = true;
+      }
 
       const directModel = asNonEmptyString(record.model);
       if (directModel) model = directModel;
@@ -485,9 +499,14 @@ export class CodexContinuationAdapter implements HostHarnessSessionContinuationA
     }
 
     const rawReply = replyParts.length > 0 ? replyParts[replyParts.length - 1]! : '';
+    const sessionIds = officialSessionIds.size > 0 ? officialSessionIds : compatibilitySessionIds;
+    const newNativeSessionId = [...sessionIds].at(-1);
+    const nativeSessionIdentityConflict = officialIdentityConflict || officialSessionIds.size > 1;
     return {
       replyText: redactSecrets(rawReply.trim()),
       ...(newNativeSessionId ? { newNativeSessionId } : {}),
+      nativeSessionIdentityConfirmed: officialSessionIds.size === 1 && !nativeSessionIdentityConflict,
+      ...(nativeSessionIdentityConflict ? { nativeSessionIdentityConflict: true } : {}),
       ...(model ? { model } : {}),
     };
   }
@@ -1013,6 +1032,20 @@ export async function executeContinuation(
   }
 
   const parsed = adapter.parseOutput(runResult.stdout);
+  if (mode === 'resume' && adapter.preservesNativeSessionIdentityOnResume
+    && (!parsed.nativeSessionIdentityConfirmed || parsed.nativeSessionIdentityConflict || parsed.newNativeSessionId !== nativeSessionId)) {
+    return {
+      ok: false,
+      code: 'session_identity_unconfirmed',
+      status: 502,
+      message: 'Native continuation did not confirm the requested session identity; its reply was not accepted.',
+      harnessId,
+      mode,
+      nativeSessionId,
+      activeCheck,
+      command: displayCommand,
+    };
+  }
   return {
     ok: true,
     harnessId,
