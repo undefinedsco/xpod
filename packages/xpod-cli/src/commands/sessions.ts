@@ -11,6 +11,8 @@ import {
   normalizePodBaseUrl,
   requireAuthContext,
   resolveGatewayClient,
+  resolveLocalSetupPath,
+  resolveLocalSetupProviderId,
   type CliAuthContext,
   type StoredCredentials,
 } from '@undefineds.co/xpod-client';
@@ -44,7 +46,6 @@ import {
   type HostSessionWorkerJobEvent,
 } from '../lib/host-sessions';
 import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output';
-import { resolveLocalSetupPath, resolveLocalSetupProviderId } from '../../../../src/provision/LocalProvisionState';
 
 const HOST_SESSIONS_SYNC_PATH = '/api/host-sessions/sync';
 const HOST_SESSIONS_LIST_PATH = '/api/host-sessions';

@@ -1032,6 +1032,7 @@ describe('sessions sync & list CLI contracts', () => {
     let call = 0;
 
     await expect(executeSessionsSync({
+      homeDir: tempHome,
       registry,
       fingerprints,
       env: {},
@@ -1054,6 +1055,7 @@ describe('sessions sync & list CLI contracts', () => {
 
     const retrySizes: number[] = [];
     const retryResult = await executeSessionsSync({
+      homeDir: tempHome,
       registry,
       fingerprints,
       env: {},

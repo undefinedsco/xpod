@@ -1,8 +1,18 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import {
+  DEFAULT_LOCAL_SETUP_FILE_NAME,
+  DEFAULT_LOCAL_SETUP_PROVIDER_ID,
+  resolveLocalSetupPath,
+  resolveLocalSetupProviderId,
+} from '@undefineds.co/xpod-client';
 
-export const DEFAULT_LOCAL_SETUP_PROVIDER_ID = 'local';
-export const DEFAULT_LOCAL_SETUP_FILE_NAME = '.xpod-cloud-registration.json';
+export {
+  DEFAULT_LOCAL_SETUP_FILE_NAME,
+  DEFAULT_LOCAL_SETUP_PROVIDER_ID,
+  resolveLocalSetupPath,
+  resolveLocalSetupProviderId,
+};
 
 export interface LocalProvisionState {
   nodeId?: string;
@@ -32,14 +42,6 @@ export interface LocalProvisionStateUpdate {
   tunnelEndpoint?: string;
   cloudUrl?: string;
   cloudBaseUrl?: string;
-}
-
-export function resolveLocalSetupProviderId(value: string | undefined): string {
-  return value?.trim() || DEFAULT_LOCAL_SETUP_PROVIDER_ID;
-}
-
-export function resolveLocalSetupPath(value: string | undefined, rootDir = process.env.CSS_ROOT_FILE_PATH || './data'): string {
-  return path.resolve(value?.trim() || path.join(rootDir, DEFAULT_LOCAL_SETUP_FILE_NAME));
 }
 
 export function readLocalProvisionState(
