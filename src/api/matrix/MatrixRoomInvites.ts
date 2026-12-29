@@ -10,6 +10,7 @@ import { MatrixError } from './MatrixError';
 import { canonicalStorageRoot } from './MatrixRoomDirectory';
 
 export type MatrixInviteStatus = 'active' | 'expired' | 'revoked' | 'exhausted';
+export type MatrixInviteJoinMode = 'auto_grant' | 'owner_approval';
 export type MatrixInviteMemberType = 'human' | 'superagent';
 export type MatrixInviteRedemptionStatus = 'joined' | 'pending_acl';
 
@@ -23,6 +24,7 @@ export interface MatrixRoomInviteRecord {
   memberCount: number;
   superAgentCount: number;
   allowSuperAgentJoin: boolean;
+  joinMode: MatrixInviteJoinMode;
   maxUses: number | null;
   usesCount: number;
   expiresAt: number | null;
@@ -38,6 +40,7 @@ export interface MatrixRoomInvitePublicView {
   memberCount: number;
   superAgentCount: number;
   allowSuperAgentJoin: boolean;
+  joinMode: MatrixInviteJoinMode;
   maxUses: number | null;
   usesCount: number;
   remainingUses: number | null;
@@ -60,6 +63,7 @@ export interface MatrixRoomInvitePreview {
   memberCount: number;
   superAgentCount: number;
   allowSuperAgentJoin: boolean;
+  joinMode: MatrixInviteJoinMode;
   expiresAt: number | null;
   maxUses: number | null;
   remainingUses: number | null;
@@ -85,6 +89,7 @@ export interface CreateRoomInviteInput {
   memberCount?: number;
   superAgentCount?: number;
   allowSuperAgentJoin?: boolean;
+  joinMode?: MatrixInviteJoinMode;
   expiresInSeconds?: number | null;
   maxUses?: number | null;
 }
@@ -120,6 +125,7 @@ export interface MatrixRoomInviteStore {
 }
 
 export const DEFAULT_INVITE_EXPIRES_IN_SECONDS = 7 * 24 * 60 * 60; // 7 days
+export const DEFAULT_AUTO_GRANT_MAX_USES = 20;
 export const MIN_INVITE_EXPIRES_IN_SECONDS = 60;
 export const MAX_INVITE_EXPIRES_IN_SECONDS = 30 * 24 * 60 * 60; // 30 days
 export const MAX_INVITE_MAX_USES = 1000;
@@ -158,6 +164,7 @@ export function toInvitePublicView(record: MatrixRoomInviteRecord, now = Date.no
     memberCount: record.memberCount,
     superAgentCount: record.superAgentCount,
     allowSuperAgentJoin: record.allowSuperAgentJoin,
+    joinMode: record.joinMode,
     maxUses: record.maxUses,
     usesCount: record.usesCount,
     remainingUses,
@@ -177,6 +184,7 @@ export function toInvitePreview(record: MatrixRoomInviteRecord, now = Date.now()
     memberCount: Math.max(1, record.memberCount),
     superAgentCount: Math.max(0, record.superAgentCount),
     allowSuperAgentJoin: record.allowSuperAgentJoin,
+    joinMode: record.joinMode,
     expiresAt: record.expiresAt,
     maxUses: record.maxUses,
     remainingUses,
@@ -195,6 +203,7 @@ function fallbackInviterName(webId: string): string {
 
 function validateCreateInput(input: CreateRoomInviteInput, now: number): {
   storage: string;
+  joinMode: MatrixInviteJoinMode;
   expiresAt: number | null;
   maxUses: number | null;
   allowSuperAgentJoin: boolean;
@@ -209,8 +218,20 @@ function validateCreateInput(input: CreateRoomInviteInput, now: number): {
     throw new MatrixError(400, 'M_BAD_JSON', 'roomId and creatorWebId are required');
   }
 
+  const joinMode: MatrixInviteJoinMode = input.joinMode ?? 'owner_approval';
+  if (joinMode !== 'auto_grant' && joinMode !== 'owner_approval') {
+    throw new MatrixError(400, 'M_BAD_JSON', 'joinMode must be auto_grant or owner_approval');
+  }
+
   let expiresAt: number | null;
   if (input.expiresInSeconds === null) {
+    if (joinMode === 'auto_grant') {
+      throw new MatrixError(
+        400,
+        'M_BAD_JSON',
+        `auto_grant invites require a finite expiresInSeconds between ${MIN_INVITE_EXPIRES_IN_SECONDS} and ${MAX_INVITE_EXPIRES_IN_SECONDS}`,
+      );
+    }
     expiresAt = null;
   } else {
     const seconds = input.expiresInSeconds ?? DEFAULT_INVITE_EXPIRES_IN_SECONDS;
@@ -225,7 +246,18 @@ function validateCreateInput(input: CreateRoomInviteInput, now: number): {
   }
 
   let maxUses: number | null = null;
-  if (input.maxUses !== undefined && input.maxUses !== null) {
+  if (input.maxUses === null) {
+    if (joinMode === 'auto_grant') {
+      throw new MatrixError(
+        400,
+        'M_BAD_JSON',
+        `auto_grant invites require a finite maxUses between 1 and ${MAX_INVITE_MAX_USES}`,
+      );
+    }
+    maxUses = null;
+  } else if (input.maxUses === undefined) {
+    maxUses = joinMode === 'auto_grant' ? DEFAULT_AUTO_GRANT_MAX_USES : null;
+  } else {
     if (!Number.isSafeInteger(input.maxUses) || input.maxUses < 1 || input.maxUses > MAX_INVITE_MAX_USES) {
       throw new MatrixError(400, 'M_BAD_JSON', `maxUses must be an integer between 1 and ${MAX_INVITE_MAX_USES}, or null`);
     }
@@ -234,6 +266,7 @@ function validateCreateInput(input: CreateRoomInviteInput, now: number): {
 
   return {
     storage,
+    joinMode,
     expiresAt,
     maxUses,
     allowSuperAgentJoin: input.allowSuperAgentJoin ?? true,
@@ -282,6 +315,7 @@ export class InMemoryMatrixRoomInviteStore implements MatrixRoomInviteStore {
       memberCount: validated.memberCount,
       superAgentCount: validated.superAgentCount,
       allowSuperAgentJoin: validated.allowSuperAgentJoin,
+      joinMode: validated.joinMode,
       maxUses: validated.maxUses,
       usesCount: 0,
       expiresAt: validated.expiresAt,
@@ -423,6 +457,7 @@ interface InviteRow {
   member_count: number | string;
   super_agent_count: number | string;
   allow_super_agent_join: number | boolean;
+  join_mode?: string | null;
   max_uses: number | string | null;
   uses_count: number | string;
   expires_at: number | string | null;
@@ -462,11 +497,11 @@ export class SqlMatrixRoomInviteStore implements MatrixRoomInviteStore {
       INSERT INTO xpod_matrix_room_invites (
         invite_id, token_hash, storage, room_id, room_name, creator_web_id,
         creator_display_name, member_count, super_agent_count, allow_super_agent_join,
-        max_uses, uses_count, expires_at, revoked_at, created_at
+        join_mode, max_uses, uses_count, expires_at, revoked_at, created_at
       ) VALUES (
         ${inviteId}, ${tokenHash}, ${validated.storage}, ${input.roomId}, ${input.roomName ?? null},
         ${input.creatorWebId}, ${input.creatorDisplayName ?? null}, ${validated.memberCount},
-        ${validated.superAgentCount}, ${allowFlag}, ${validated.maxUses}, 0,
+        ${validated.superAgentCount}, ${allowFlag}, ${validated.joinMode}, ${validated.maxUses}, 0,
         ${validated.expiresAt}, NULL, ${createdAt}
       )
     `);
@@ -481,6 +516,7 @@ export class SqlMatrixRoomInviteStore implements MatrixRoomInviteStore {
       memberCount: validated.memberCount,
       superAgentCount: validated.superAgentCount,
       allowSuperAgentJoin: validated.allowSuperAgentJoin,
+      joinMode: validated.joinMode,
       maxUses: validated.maxUses,
       usesCount: 0,
       expiresAt: validated.expiresAt,
@@ -498,7 +534,7 @@ export class SqlMatrixRoomInviteStore implements MatrixRoomInviteStore {
     const result = await executeQuery<InviteRow>(this.db, sql`
       SELECT invite_id, token_hash, storage, room_id, room_name, creator_web_id,
              creator_display_name, member_count, super_agent_count, allow_super_agent_join,
-             max_uses, uses_count, expires_at, revoked_at, created_at
+             join_mode, max_uses, uses_count, expires_at, revoked_at, created_at
       FROM xpod_matrix_room_invites
       WHERE storage = ${canonical} AND room_id = ${roomId}
       ORDER BY created_at DESC
@@ -536,7 +572,7 @@ export class SqlMatrixRoomInviteStore implements MatrixRoomInviteStore {
     const result = await executeQuery<InviteRow>(this.db, sql`
       SELECT invite_id, token_hash, storage, room_id, room_name, creator_web_id,
              creator_display_name, member_count, super_agent_count, allow_super_agent_join,
-             max_uses, uses_count, expires_at, revoked_at, created_at
+             join_mode, max_uses, uses_count, expires_at, revoked_at, created_at
       FROM xpod_matrix_room_invites
       WHERE invite_id = ${inviteId} AND storage = ${canonical} AND room_id = ${roomId}
       LIMIT 1
@@ -684,7 +720,7 @@ export class SqlMatrixRoomInviteStore implements MatrixRoomInviteStore {
     const result = await executeQuery<InviteRow>(this.db, sql`
       SELECT invite_id, token_hash, storage, room_id, room_name, creator_web_id,
              creator_display_name, member_count, super_agent_count, allow_super_agent_join,
-             max_uses, uses_count, expires_at, revoked_at, created_at
+             join_mode, max_uses, uses_count, expires_at, revoked_at, created_at
       FROM xpod_matrix_room_invites
       WHERE token_hash = ${hash}
       LIMIT 1
@@ -705,6 +741,7 @@ export class SqlMatrixRoomInviteStore implements MatrixRoomInviteStore {
       memberCount: Number(row.member_count),
       superAgentCount: Number(row.super_agent_count),
       allowSuperAgentJoin: row.allow_super_agent_join === true || Number(row.allow_super_agent_join) === 1,
+      joinMode: row.join_mode === 'auto_grant' ? 'auto_grant' : 'owner_approval',
       maxUses: row.max_uses === null ? null : Number(row.max_uses),
       usesCount: Number(row.uses_count),
       expiresAt: row.expires_at === null ? null : Number(row.expires_at),
@@ -761,6 +798,7 @@ export class SqlMatrixRoomInviteStore implements MatrixRoomInviteStore {
         member_count INTEGER NOT NULL DEFAULT 1,
         super_agent_count INTEGER NOT NULL DEFAULT 0,
         allow_super_agent_join INTEGER NOT NULL DEFAULT 1,
+        join_mode TEXT NOT NULL DEFAULT 'owner_approval',
         max_uses INTEGER,
         uses_count INTEGER NOT NULL DEFAULT 0,
         expires_at BIGINT,
@@ -772,6 +810,7 @@ export class SqlMatrixRoomInviteStore implements MatrixRoomInviteStore {
       CREATE INDEX IF NOT EXISTS xpod_matrix_room_invites_room
       ON xpod_matrix_room_invites (storage, room_id, created_at)
     `);
+    await this.ensureJoinModeColumn(db);
     await executeStatement(db, sql`
       CREATE TABLE IF NOT EXISTS xpod_matrix_room_invite_redemptions (
         redemption_id TEXT PRIMARY KEY,
@@ -789,5 +828,24 @@ export class SqlMatrixRoomInviteStore implements MatrixRoomInviteStore {
       CREATE INDEX IF NOT EXISTS xpod_matrix_room_invite_redemptions_invite
       ON xpod_matrix_room_invite_redemptions (invite_id, redeemed_at)
     `);
+  }
+
+  private async ensureJoinModeColumn(db: IdentityDatabase): Promise<void> {
+    if (isDatabaseSqlite(db)) {
+      const cols = await executeQuery<{ name: string }>(
+        db,
+        sql`PRAGMA table_info(xpod_matrix_room_invites)`,
+      );
+      if (cols.rows.some(col => col.name === 'join_mode')) return;
+      await executeStatement(
+        db,
+        sql`ALTER TABLE xpod_matrix_room_invites ADD COLUMN join_mode TEXT NOT NULL DEFAULT 'owner_approval'`,
+      );
+      return;
+    }
+    await executeStatement(
+      db,
+      sql`ALTER TABLE xpod_matrix_room_invites ADD COLUMN IF NOT EXISTS join_mode TEXT NOT NULL DEFAULT 'owner_approval'`,
+    );
   }
 }

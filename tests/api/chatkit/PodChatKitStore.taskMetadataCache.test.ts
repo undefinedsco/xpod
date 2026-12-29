@@ -215,4 +215,96 @@ describe('PodChatKitStore Task/Run inline metadata cache invalidation (F-13)', (
     expect(listed).toHaveLength(1);
     expect(harness.invalidateHttpCache).toHaveBeenCalledTimes(2);
   });
+
+  it('skips per-task Thread SPARQL queries for terminal tasks in listTasks while keeping active tasks and loadTask hydrated', async () => {
+    const store = new PodChatKitStore({});
+    const tasks = new Map<string, Record<string, any>>();
+    const threadsByParent = new Map<string, Array<Record<string, any>>>();
+    const threadQueryParents: string[] = [];
+
+    const authBinding = {
+      id: 'cred_1',
+      kind: 'client_credentials',
+      webId: WEB_ID,
+      clientId: 'client_1',
+      status: 'active',
+      createdAt: 1000,
+    };
+
+    const seedTask = (id: string, status: string) => {
+      tasks.set(id, {
+        id,
+        title: id,
+        instruction: 'test',
+        prompt: 'test',
+        workspace: 'file:///tmp/ws',
+        status,
+        metadata: {
+          authBinding,
+          xpod: { runner: 'acp:codex', triggerKind: 'once' },
+        },
+        createdAt: '2026-12-24T00:00:00.000Z',
+        updatedAt: '2026-12-24T00:00:00.000Z',
+      });
+    };
+
+    seedTask('index.ttl#task_failed', TaskStatus.FAILED);
+    seedTask('index.ttl#task_cancelled', TaskStatus.CANCELLED);
+    seedTask('index.ttl#task_completed', TaskStatus.COMPLETED);
+    seedTask('index.ttl#task_active', TaskStatus.ACTIVE);
+    seedTask('index.ttl#task_open', TaskStatus.OPEN);
+    seedTask('index.ttl#task_blocked', TaskStatus.BLOCKED);
+
+    threadsByParent.set(`${POD_URL}.data/task/index.ttl#task_active`, [
+      { id: 'task/active/index.ttl#thread_old', updatedAt: '2026-12-25T00:00:00.000Z' },
+      { id: 'task/active/index.ttl#thread_new', updatedAt: '2026-12-26T00:00:00.000Z' },
+    ]);
+    threadsByParent.set(`${POD_URL}.data/task/index.ttl#task_completed`, [
+      { id: 'task/completed/index.ttl#thread_done', updatedAt: '2026-12-25T00:00:00.000Z' },
+    ]);
+
+    const db = {
+      getDialect: () => ({
+        getSPARQLExecutor: () => ({ invalidateHttpCache: vi.fn(async () => {}) }),
+      }),
+      findById: vi.fn(async (table: any, id: string) => {
+        const name = table?.config?.name ?? table?.name ?? '';
+        return name === 'task' ? (tasks.get(id) ?? null) : null;
+      }),
+      select: vi.fn(() => ({
+        from: (table: any) => {
+          const name = table?.config?.name ?? table?.name ?? '';
+          const result: any = Promise.resolve(name === 'task' ? Array.from(tasks.values()) : []);
+          result.where = vi.fn(async (cond: any) => {
+            if (name === 'thread') {
+              const parent = String(cond?.value ?? cond?.right ?? '');
+              threadQueryParents.push(parent);
+              return threadsByParent.get(parent) ?? [];
+            }
+            return name === 'task' ? Array.from(tasks.values()) : [];
+          });
+          return result;
+        },
+      })),
+    };
+
+    const ctx = contextWithDb(db);
+    const listed = await store.listTasks({}, ctx);
+
+    expect(listed).toHaveLength(6);
+    expect(threadQueryParents).toHaveLength(3);
+    expect(threadQueryParents.sort()).toEqual([
+      `${POD_URL}.data/task/index.ttl#task_active`,
+      `${POD_URL}.data/task/index.ttl#task_blocked`,
+      `${POD_URL}.data/task/index.ttl#task_open`,
+    ]);
+    expect(listed.find((t) => t.id === 'index.ttl#task_active')?.thread).toBe('task/active/index.ttl#thread_new');
+    expect(listed.find((t) => t.id === 'index.ttl#task_failed')?.thread).toBe('');
+    expect(listed.find((t) => t.id === 'index.ttl#task_cancelled')?.thread).toBe('');
+    expect(listed.find((t) => t.id === 'index.ttl#task_completed')?.thread).toBe('');
+
+    // Single-task lookup must still hydrate terminal tasks.
+    const completed = await store.loadTask('index.ttl#task_completed', ctx);
+    expect(completed.thread).toBe('task/completed/index.ttl#thread_done');
+  });
 });

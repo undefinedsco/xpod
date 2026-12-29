@@ -32,7 +32,83 @@
 
 
 <script>
+  const SAFE_RETURN_TO_ORIGINS = new Set([
+    'https://linx.undefineds.cn',
+    'https://linx.undefineds.co',
+  ]);
+
+  function isLocalhostHost(hostname) {
+    return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+  }
+
+  function decodeForValidation(value) {
+    let decoded = value;
+    for (let i = 0; i < 4; i += 1) {
+      let next;
+      try {
+        next = decodeURIComponent(decoded);
+      } catch {
+        return null;
+      }
+      if (next === decoded) return decoded;
+      decoded = next;
+    }
+    return decoded;
+  }
+
+  function resolveSafeReturnTo(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || /[\u0000-\u001f\u007f\\]/.test(trimmed)) return null;
+    const decoded = decodeForValidation(trimmed);
+    if (decoded === null || /[\u0000-\u001f\u007f\\]/.test(decoded)) return null;
+
+    if (trimmed.startsWith('/')) {
+      if (trimmed.startsWith('//') || decoded.startsWith('//') || /^[a-z][a-z\d+.-]*:/i.test(decoded)) {
+        return null;
+      }
+      try {
+        const parsed = new URL(trimmed, location.origin);
+        if (parsed.origin !== location.origin || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+          return null;
+        }
+        return parsed.pathname + parsed.search + parsed.hash;
+      } catch {
+        return null;
+      }
+    }
+
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.username || parsed.password) return null;
+      if (parsed.origin === location.origin && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
+        return parsed.href;
+      }
+      if (SAFE_RETURN_TO_ORIGINS.has(parsed.origin)) {
+        return parsed.href;
+      }
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && isLocalhostHost(parsed.hostname)) {
+        return parsed.href;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  function appendReturnTo(url, returnTo) {
+    if (!url || !returnTo) return url;
+    try {
+      const target = new URL(url, location.origin);
+      target.searchParams.set('returnTo', returnTo);
+      return target.toString();
+    } catch {
+      return url;
+    }
+  }
+
   (async() => {
+    const safeReturnTo = resolveSafeReturnTo(new URLSearchParams(location.search).get('returnTo'));
     let controls = await fetchControls('<%= idpIndex %>');
 
     // 仅在 OIDC 交互中展示“取消”按钮
@@ -45,14 +121,14 @@
     addPostListener(async() => {
       const json = await postJsonForm(controls.password.login, false,
         (json) => Object.assign(json, { remember: Boolean(json.remember) }));
-      // 若无强制 OIDC 跳转，登录成功后进入账户页面
+      // 若无强制 OIDC 跳转，登录成功后跳转到安全的 returnTo 或账户页面
       if (json) {
         controls = await fetchControls('<%= idpIndex %>');
-        location.href = controls.html.account.account;
+        location.href = safeReturnTo || controls.html.account.account;
       }
     });
 
-    updateElement('register-link', controls.html.password.register, { href: true });
-    updateElement('forgot-link', controls.html.password.forgot, { href: true });
+    updateElement('register-link', appendReturnTo(controls.html.password.register, safeReturnTo), { href: true });
+    updateElement('forgot-link', appendReturnTo(controls.html.password.forgot, safeReturnTo), { href: true });
   })();
 </script>

@@ -38,10 +38,11 @@ const WF_PARTICIPANT = 'http://www.w3.org/2005/01/wf/flow-1.0#participant';
 const SIOC_HAS_PARENT = 'http://rdfs.org/sioc/ns#has_parent';
 const SIOC_HAS_MEMBER = 'http://rdfs.org/sioc/ns#has_member';
 
-function createInMemorySolidPod() {
+function createInMemorySolidPod(options: { missingChatContainer?: boolean } = {}) {
   const store = new Store();
   const engine = new QueryEngine();
   const docs = new Set<string>();
+  const fetchCalls: Array<{ method: string; url: string; body: string }> = [];
 
   async function serializeGraph(graphIri: string): Promise<string> {
     const quads = store.getQuads(null, null, null, DataFactory.namedNode(graphIri))
@@ -82,6 +83,11 @@ function createInMemorySolidPod() {
     const headers = new Headers(init?.headers);
     const contentType = headers.get('content-type') ?? '';
     const body = init?.body ? String(init.body) : '';
+    fetchCalls.push({ method, url, body });
+
+    if (options.missingChatContainer && url.includes('/.data/chat/')) {
+      return new Response('Not found', { status: 404 });
+    }
 
     if (url.includes('/-/sparql')) {
       if (contentType.includes('sparql-update') || /^\s*(?:PREFIX[\s\S]*?)?(?:INSERT|DELETE|WITH|LOAD|CLEAR|CREATE|DROP)/iu.test(body)) {
@@ -133,6 +139,18 @@ function createInMemorySolidPod() {
 
     if (method === 'GET' || method === 'HEAD') {
       const docUrl = url.split('#', 1)[0]!;
+      if (docUrl.endsWith('/.data/')) {
+        return new Response(
+          method === 'HEAD' ? '' : `@prefix ldp: <http://www.w3.org/ns/ldp#> .\n<${docUrl}> a ldp:BasicContainer ; ldp:contains <${docUrl}decoy/>, <${docUrl}chat/> .\n`,
+          { status: 200, headers: { 'content-type': 'text/turtle', 'wac-allow': 'user="read write append control"' } },
+        );
+      }
+      if (docUrl.endsWith('/.data/decoy/')) {
+        return new Response(
+          method === 'HEAD' ? '' : `@prefix ldp: <http://www.w3.org/ns/ldp#> .\n<${docUrl}> a ldp:BasicContainer ; ldp:contains <${docUrl}huge.ttl> .\n`,
+          { status: 200, headers: { 'content-type': 'text/turtle' } },
+        );
+      }
       if (docUrl.endsWith('/')) {
         return new Response(method === 'HEAD' ? '' : `@prefix ldp: <http://www.w3.org/ns/ldp#> .\n<${docUrl}> a ldp:BasicContainer .\n`, {
           status: 200,
@@ -160,7 +178,7 @@ function createInMemorySolidPod() {
     podBaseUrlResolver: async (_webId, explicit) => explicit ?? POD_URL,
   });
 
-  return { store, service, podFetch };
+  return { store, service, podFetch, fetchCalls };
 }
 
 function makeMockServer() {
@@ -615,5 +633,110 @@ describe('HostSessionSyncService real drizzle-solid persistence & idempotency', 
     expect(s.cwd).toBe('/work/xpod');
     expect(s.gitBranch).toBe('staging');
     expect(s.model).toBe('gpt-5');
+  });
+
+  it('returns empty sessions when /.data/chat/ is missing (404)', async () => {
+    const pod = createInMemorySolidPod({ missingChatContainer: true });
+    const context = {
+      auth: { type: 'solid' as const, webId: WEB_ID, requestedPodUrl: POD_URL },
+      podUrl: POD_URL,
+    };
+    const listed = await pod.service.listSessions(context);
+    expect(listed.podUrl).toBe(POD_URL);
+    expect(listed.sessions).toEqual([]);
+    expect(pod.fetchCalls.some((c) => c.url.endsWith('/.data/') || c.url.includes('/.data/decoy/'))).toBe(false);
+  });
+
+  it('never crawls /.data/ or decoy containers in listSessions and batches 10-message syncBatch writes', async () => {
+    const pod = createInMemorySolidPod();
+    const context = {
+      auth: { type: 'solid' as const, webId: WEB_ID, requestedPodUrl: POD_URL },
+      podUrl: POD_URL,
+    };
+
+    // Seed decoy triple under /.data/decoy/
+    pod.store.addQuad(
+      DataFactory.namedNode(`${POD_URL}.data/decoy/item.ttl#this`),
+      DataFactory.namedNode(RDF_TYPE),
+      DataFactory.namedNode('https://example.test/Decoy'),
+      DataFactory.namedNode(`${POD_URL}.data/decoy/item.ttl`),
+    );
+
+    const tenMessages = Array.from({ length: 10 }, (_, i) => ({
+      key: `msg-${i}`,
+      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      content: `Message number ${i}`,
+      createdAt: `2026-12-26T05:00:${String(i).padStart(2, '0')}.000Z`,
+    }));
+
+    const batchPayload = {
+      hostId: 'host_perf',
+      hostName: 'Perf Box',
+      deviceId: 'dev_perf',
+      syncedAt: '2026-12-26T06:00:00.000Z',
+      sessions: [
+        {
+          harnessId: 'claude-code',
+          harnessName: 'Claude Code',
+          nativeSessionId: 'cc-batch-10',
+          title: 'Batch test 10 messages',
+          createdAt: '2026-12-26T05:00:00.000Z',
+          updatedAt: '2026-12-26T05:00:09.000Z',
+          messageCount: 10,
+          messages: tenMessages,
+        },
+        {
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          nativeSessionId: 'cx-other-1',
+          title: 'Other harness session',
+          createdAt: '2026-12-26T05:10:00.000Z',
+          updatedAt: '2026-12-26T05:10:00.000Z',
+          messageCount: 0,
+        },
+      ],
+    };
+
+    pod.fetchCalls.length = 0;
+    const first = await pod.service.syncBatch(context, batchPayload);
+    expect(first.items[0]?.createdThread).toBe(true);
+    expect(first.items[0]?.messagesWritten).toBe(10);
+    expect(first.items[0]?.messagesSkipped).toBe(0);
+
+    const messageWritesFirst = pod.fetchCalls.filter((c) => c.method === 'PATCH' && c.url.includes('messages.ttl'));
+    const messageGetsFirst = pod.fetchCalls.filter((c) => c.method === 'GET' && c.url.includes('messages.ttl'));
+    expect(messageWritesFirst).toHaveLength(1);
+    expect(messageGetsFirst).toHaveLength(0);
+    expect(pod.fetchCalls.some((c) => c.url.endsWith('/.data/') || c.url.includes('/.data/decoy/'))).toBe(false);
+
+    // Re-sync: single scoped SPARQL query for existing messages, zero per-message GETs or PATCHes
+    pod.fetchCalls.length = 0;
+    const second = await pod.service.syncBatch(context, batchPayload);
+    expect(second.items[0]?.createdThread).toBe(false);
+    expect(second.items[0]?.messagesWritten).toBe(0);
+    expect(second.items[0]?.messagesSkipped).toBe(10);
+
+    const messageWritesSecond = pod.fetchCalls.filter((c) => c.method === 'PATCH' && c.url.includes('messages.ttl'));
+    const messageGetsSecond = pod.fetchCalls.filter((c) => c.method === 'GET' && c.url.includes('messages.ttl'));
+    const messageSparqlSecond = pod.fetchCalls.filter((c) => c.url.includes('/-/sparql') && c.url.includes('Message'));
+    expect(messageWritesSecond).toHaveLength(0);
+    // At most 1 document GET (for metadata blank-node hydration on the shared date-bucket doc), never 10 per-message GETs
+    expect(messageGetsSecond.length).toBeLessThanOrEqual(1);
+    expect(messageSparqlSecond).toHaveLength(1);
+    expect(decodeURIComponent(messageSparqlSecond[0]!.url.replace(/\+/g, ' '))).toContain('FILTER');
+    expect(pod.fetchCalls.some((c) => c.url.endsWith('/.data/') || c.url.includes('/.data/decoy/'))).toBe(false);
+
+    // listSessions filtered to harness=codex queries chatResource once, then ONLY codex's chat threads
+    pod.fetchCalls.length = 0;
+    const codexOnly = await pod.service.listSessions(context, { harness: 'codex' });
+    expect(codexOnly.sessions.map((s) => s.nativeSessionId)).toEqual(['cx-other-1']);
+    expect(pod.fetchCalls.some((c) => c.url.endsWith('/.data/') || c.url.includes('/.data/decoy/'))).toBe(false);
+    const chatQueries = pod.fetchCalls.filter((c) => c.url.includes('/.data/chat/-/sparql'));
+    const threadQueries = pod.fetchCalls.filter((c) => c.url.includes('/.data/-/sparql'));
+    expect(chatQueries).toHaveLength(1);
+    expect(threadQueries).toHaveLength(1);
+    const decodedThreadQuery = decodeURIComponent(threadQueries[0]!.url.replace(/\+/g, ' '));
+    expect(decodedThreadQuery).toContain(first.items[1]!.chatIri);
+    expect(decodedThreadQuery).not.toContain(first.items[0]!.chatIri);
   });
 });

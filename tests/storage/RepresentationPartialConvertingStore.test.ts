@@ -124,4 +124,18 @@ describe('RepresentationPartialConvertingStore', () => {
 
     expect(baseStore.deleteResource).toHaveBeenCalledWith(identifier, undefined);
   });
+
+  it('读取转换失败时会销毁上游流避免泄漏读锁', async () => {
+    const { store, outConverter } = createStore();
+    const upstream = createRepresentation('internal/quads');
+    baseStore.getRepresentation.mockResolvedValueOnce(upstream);
+    outConverter.handleSafe.mockRejectedValueOnce(new Error('converter boom'));
+
+    await expect(store.getRepresentation(
+      { path: 'http://localhost:3000/alice/profile/card' } as ResourceIdentifier,
+      { type: { 'text/turtle': 1 } },
+    )).rejects.toThrow('converter boom');
+
+    expect(upstream.data.destroyed).toBe(true);
+  });
 });

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
 
@@ -178,4 +178,70 @@ export function observableStoreBundlePlugin(repoRoot: string, record: (receipt: 
       return { contents: adapted.contents, loader: 'ts' as const };
     });
   } };
+}
+
+export const xpodClientSqliteAdapterVersion = 'api-xpod-client-sqlite-v1';
+export const xpodClientLibrarySource = 'packages/xpod-client/dist/library.cjs';
+const sqliteSpecifierContracts = [
+  ['BUN_SQLITE_SPECIFIER', 'bun:sqlite'],
+  ['NODE_SQLITE_SPECIFIER', 'node:sqlite'],
+] as const;
+
+/** Keep published xpod-client bytes unchanged; literalize only the two verified optional sqlite imports. */
+export function adaptXpodClientSqlite(source: string) {
+  const file = ts.createSourceFile('library.cjs', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const replacements: Array<{ start: number; end: number; text: string }> = [];
+  for (const [identifier, specifier] of sqliteSpecifierContracts) {
+    const declarations: ts.VariableDeclaration[] = [];
+    const importArgs: ts.Identifier[] = [];
+    const references: ts.Identifier[] = [];
+    const visit = (node: ts.Node) => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === identifier) {
+        declarations.push(node);
+      }
+      if (ts.isIdentifier(node) && node.text === identifier) {
+        references.push(node);
+      }
+      if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword
+        && node.arguments.length === 1 && ts.isIdentifier(node.arguments[0]) && node.arguments[0].text === identifier) {
+        importArgs.push(node.arguments[0]);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(file);
+    const declaration = declarations[0];
+    if (declarations.length !== 1 || !declaration?.initializer || !ts.isStringLiteral(declaration.initializer)
+      || declaration.initializer.text !== specifier || !ts.isVariableDeclarationList(declaration.parent)
+      || importArgs.length !== 1 || references.length !== 2
+      || !references.includes(declaration.name as ts.Identifier) || !references.includes(importArgs[0])) {
+      throw new Error(`API xpod-client sqlite import contract changed for ${identifier}`);
+    }
+    replacements.push({ start: importArgs[0].getStart(file), end: importArgs[0].end, text: JSON.stringify(specifier) });
+  }
+  replacements.sort((left, right) => right.start - left.start);
+  let contents = source;
+  for (const replacement of replacements) {
+    contents = contents.slice(0, replacement.start) + replacement.text + contents.slice(replacement.end);
+  }
+  return {
+    contents,
+    sourceSHA256: createHash('sha256').update(source).digest('hex'),
+    adapterVersion: xpodClientSqliteAdapterVersion,
+  };
+}
+
+export function xpodClientSqliteBundlePlugin(repoRoot: string, record: (receipt: { source: string; sourceSHA256: string; adapterVersion: string }) => void) {
+  const candidate = path.join(repoRoot, xpodClientLibrarySource);
+  const canonical = existsSync(candidate) ? realpathSync(candidate) : undefined;
+  return {
+    name: xpodClientSqliteAdapterVersion,
+    setup(build: { onLoad(options: { filter: RegExp }, callback: (args: { path: string }) => unknown): void }) {
+      build.onLoad({ filter: /[/\\]library\.cjs$/u }, args => {
+        if (!canonical || realpathSync(args.path) !== canonical) return undefined;
+        const adapted = adaptXpodClientSqlite(readFileSync(canonical, 'utf8'));
+        record({ source: xpodClientLibrarySource, sourceSHA256: adapted.sourceSHA256, adapterVersion: adapted.adapterVersion });
+        return { contents: adapted.contents, loader: 'js' as const };
+      });
+    },
+  };
 }
