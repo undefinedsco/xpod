@@ -42,7 +42,7 @@
       }
     },
     {
-      "comment": "Owner-checked Redis locks; do not expire in-flight writers without storage fencing.",
+      "comment": "Owner-checked Redis writer locks with monotonic fencing tokens, bounded lease TTL, and heartbeat renewal.",
       "@type": "Override",
       "overrideInstance": {
         "@id": "urn:solid-server:default:ResourceLocker"

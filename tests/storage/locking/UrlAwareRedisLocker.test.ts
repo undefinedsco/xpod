@@ -108,7 +108,7 @@ describe('UrlAwareRedisLocker deadlock resilience', () => {
   it('retries transient Redis errors in releaseOwner and succeeds cleanly', async () => {
     const { locker, evalsha } = mockLocker();
     evalsha
-      .mockResolvedValueOnce(1) // acquire
+      .mockResolvedValueOnce([1, '1000', '1']) // fenced acquire
       .mockRejectedValueOnce(new Error('Connection is closed'))
       .mockRejectedValueOnce(new Error('READONLY blip'))
       .mockResolvedValueOnce(1); // release succeeds on 3rd attempt
@@ -126,7 +126,7 @@ describe('UrlAwareRedisLocker deadlock resilience', () => {
     const { locker, evalsha } = mockLocker();
     const errorSpy = vi.spyOn((locker as unknown as { logger: { error: (msg: string) => void } }).logger, 'error');
     evalsha
-      .mockResolvedValueOnce(1) // acquire
+      .mockResolvedValueOnce([1, '1000', '1']) // fenced acquire
       .mockRejectedValue(new Error('redis down'));
 
     try {
@@ -134,7 +134,8 @@ describe('UrlAwareRedisLocker deadlock resilience', () => {
         .rejects.toThrow('redis down');
       // 1 acquire + 5 release attempts (initial + 4 retries)
       expect(evalsha).toHaveBeenCalledTimes(6);
-      const owner = evalsha.mock.calls[0]?.[evalsha.mock.calls[0].length - 1];
+      const args = evalsha.mock.calls[0] ?? [];
+      const owner = args[args.length - 4];
       expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('test:__XPOD_OWNER_LOCK__rw:https://pod.example/stranded.ttl'));
       expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(String(owner)));
     } finally {
@@ -146,7 +147,7 @@ describe('UrlAwareRedisLocker deadlock resilience', () => {
     const { locker, evalsha } = mockLocker();
     const errorSpy = vi.spyOn((locker as unknown as { logger: { error: (msg: string) => void } }).logger, 'error');
     evalsha
-      .mockResolvedValueOnce(1) // acquire
+      .mockResolvedValueOnce([1, '1000', '1']) // fenced acquire
       .mockResolvedValueOnce(0); // owned by someone else
 
     try {
@@ -154,6 +155,47 @@ describe('UrlAwareRedisLocker deadlock resilience', () => {
         .rejects.toThrow('Redis lock ownership lost');
       expect(evalsha).toHaveBeenCalledTimes(2);
       expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('test:__XPOD_OWNER_LOCK__rw:https://pod.example/lost.ttl'));
+    } finally {
+      await locker.finalize();
+    }
+  });
+
+  it('refuses writerLeaseTtlMs > 0 when fencingEnabled is false', () => {
+    expect(() => new UrlAwareRedisLocker({
+      redisClient: '127.0.0.1:6379',
+      fencingEnabled: false,
+      writerLeaseTtlMs: 5_000,
+    })).toThrow(/fencingEnabled=true/);
+  });
+
+  it('marks the active fencing lease expired when renewal returns 0 (ownership lost)', async () => {
+    const { getActiveFencingLease } = await import('../../../src/storage/locking/FencingToken');
+    const locker = new UrlAwareRedisLocker({
+      redisClient: '127.0.0.1:6379',
+      namespacePrefix: 'test:',
+      fencingEnabled: true,
+      writerLeaseTtlMs: 60,
+    });
+    const original = (locker as unknown as { redis: { disconnect: (reconnect?: boolean) => void } }).redis;
+    original.disconnect(false);
+    const evalsha = vi.fn()
+      .mockResolvedValueOnce([1, '1000', '7']) // fenced acquire
+      .mockResolvedValueOnce(0) // renewal fails (ownership lost)
+      .mockResolvedValueOnce(1); // release
+    (locker as unknown as { redis: { evalsha: typeof evalsha; eval: typeof evalsha; disconnect: () => void } }).redis = {
+      evalsha,
+      eval: vi.fn(),
+      disconnect: vi.fn(),
+    };
+
+    try {
+      await locker.withWriteLock({ path: 'https://pod.example/expired.ttl' }, async () => {
+        const lease = getActiveFencingLease();
+        expect(lease?.expired).toBe(false);
+        expect(lease?.token).toBe((1000n << 20n) | 7n);
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        expect(lease?.expired).toBe(true);
+      });
     } finally {
       await locker.finalize();
     }
