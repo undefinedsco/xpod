@@ -19,6 +19,6 @@ it.each([true, false])('renders only the safe owner-review message for permanent
     localExecution: { signIn: async () => { throw permanent ? new NativeLoginOwnerReviewRequiredError() : new Error('private vendor detail'); } },
     signal: new AbortController().signal,
   }, true)) events.push(event);
-  expect(events).toEqual([permanent ? { ...original, message: new NativeLoginOwnerReviewRequiredError().message } : original]);
+  expect(events).toEqual([permanent ? { ...original, failureReason: 'sign-in-owner-review-required', message: new NativeLoginOwnerReviewRequiredError().message } : original]);
   expect(JSON.stringify(events)).not.toContain('private vendor detail');
 });

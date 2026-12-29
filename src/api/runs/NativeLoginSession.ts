@@ -1,7 +1,9 @@
+export const NATIVE_LOGIN_OWNER_REVIEW_MESSAGE = '旧授权已保留，未替换。请本人检查并处理现有登录后再重试；无需重新获取验证码。';
+
 /** A permanent local conflict; safe to show without vendor output or storage paths. */
 export class NativeLoginOwnerReviewRequiredError extends Error {
   constructor() {
-    super('旧授权已保留，未替换。请本人检查并处理现有登录后再重试；无需重新获取验证码。');
+    super(NATIVE_LOGIN_OWNER_REVIEW_MESSAGE);
     this.name = 'NativeLoginOwnerReviewRequiredError';
   }
 }
