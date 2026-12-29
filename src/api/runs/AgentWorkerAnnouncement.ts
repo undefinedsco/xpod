@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import * as os from 'node:os';
 import { DataFactory, Writer } from 'n3';
 
 const { literal, namedNode, quad } = DataFactory;
@@ -20,8 +22,43 @@ export interface AgentWorkerTarget {
 export interface AgentWorkerAnnouncementOptions {
   podIri: string;
   deviceId: string;
+  /** Optional human-readable device name published as dcterms:title on each WorkerTarget. */
+  deviceLabel?: string;
   /** The owner's authenticated fetch, or nothing while there is no usable login. */
   podFetch(): Promise<typeof fetch | undefined>;
+}
+
+export interface ResolveDefaultDeviceLabelOptions {
+  platform?: NodeJS.Platform;
+  execFile?: (file: string, args: readonly string[], options: { encoding: 'utf8'; timeout: number; stdio: ['ignore', 'pipe', 'ignore'] }) => string | Buffer;
+  hostname?: () => string;
+}
+
+const DEVICE_LABEL_TIMEOUT_MS = 1_500;
+
+export function normalizeDeviceLabel(value: string | undefined): string | undefined {
+  const normalized = value?.replace(/\s+/gu, ' ').trim();
+  return normalized ? normalized : undefined;
+}
+
+export function resolveDefaultDeviceLabel(options: ResolveDefaultDeviceLabelOptions = {}): string | undefined {
+  const platform = options.platform ?? process.platform;
+  if (platform === 'darwin') {
+    const exec = options.execFile ?? execFileSync;
+    try {
+      const computerName = exec('scutil', [ '--get', 'ComputerName' ], {
+        encoding: 'utf8',
+        timeout: DEVICE_LABEL_TIMEOUT_MS,
+        stdio: [ 'ignore', 'pipe', 'ignore' ],
+      });
+      const label = normalizeDeviceLabel(typeof computerName === 'string' ? computerName : computerName.toString('utf8'));
+      if (label) return label;
+    } catch {
+      // Fall back to hostname when scutil is unavailable or times out.
+    }
+  }
+  const host = (options.hostname ?? os.hostname)().trim().replace(/\.local$/iu, '');
+  return normalizeDeviceLabel(host);
 }
 
 /**
@@ -41,7 +78,8 @@ export class AgentWorkerAnnouncement {
 
   /** Writes only what changed, or what is about to look outdated. */
   public async publish(targets: readonly AgentWorkerTarget[]): Promise<void> {
-    const current = JSON.stringify(targets);
+    const deviceLabel = normalizeDeviceLabel(this.options.deviceLabel);
+    const current = JSON.stringify({ targets, ...(deviceLabel ? { deviceLabel } : {}) });
     if (current === this.announced && Date.now() - this.announcedAt < REFRESH_MS) return;
     const podFetch = await this.options.podFetch();
     if (!podFetch) throw new Error('The login no longer opens this Pod');
@@ -49,7 +87,7 @@ export class AgentWorkerAnnouncement {
     const now = new Date();
     const response = await podFetch(document, {
       method: 'PUT', headers: { 'Content-Type': 'text/turtle' },
-      body: serialize(document, this.options.deviceId, targets, now),
+      body: serialize(document, this.options.deviceId, deviceLabel, targets, now),
       signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
     });
     if (response.ok) {
@@ -116,12 +154,19 @@ async function readErrorSummary(response: Response): Promise<string> {
   return normalized.slice(0, MAX_ERROR_SUMMARY_LENGTH);
 }
 
-function serialize(document: string, deviceId: string, targets: readonly AgentWorkerTarget[], now: Date): string {
+function serialize(
+  document: string,
+  deviceId: string,
+  deviceLabel: string | undefined,
+  targets: readonly AgentWorkerTarget[],
+  now: Date,
+): string {
   return new Writer().quadsToString(targets.flatMap(({ workspace, runner, model }, index) => {
     const subject = namedNode(`${document}#target-${index + 1}`);
     return [
       quad(subject, namedNode(RDF_TYPE), namedNode(`${UDFS}WorkerTarget`)),
       quad(subject, namedNode(`${UDFS}executionDeviceId`), literal(deviceId)),
+      ...(deviceLabel ? [ quad(subject, namedNode(`${DCTERMS}title`), literal(deviceLabel)) ] : []),
       quad(subject, namedNode(`${UDFS}workspace`), namedNode(workspace)),
       quad(subject, namedNode(`${UDFS}runner`), literal(runner)),
       ...(model ? [ quad(subject, namedNode(`${UDFS}model`), literal(model)) ] : []),
