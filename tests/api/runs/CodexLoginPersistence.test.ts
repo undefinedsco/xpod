@@ -128,7 +128,7 @@ describe('Codex shared authorization survives an unsuccessful replacement', () =
 
   it('gives the official login and status the same candidate store but no write access to the shared store', async () => {
     const f = await fixture();
-    await expect(f.run('success')).rejects.toThrow('already exists');
+    await expect(f.run('success')).rejects.toThrow('旧授权已保留');
     const [login, status] = f.policies.slice(-2);
     expect(login.env.CODEX_HOME).toBe(status.env.CODEX_HOME);
     expect(login.env.CODEX_HOME).not.toBe(path.dirname(f.shared));
@@ -288,4 +288,18 @@ it('isolates publication ownership by account without granting the client access
     await first.close();
     await other.close();
   }
+});
+
+it('stops the bridge after one owner-review conflict instead of issuing another login', async () => {
+  const { createAgentSignIn } = await import('../../../src/api/runs/AgentSignInBridge');
+  const f = await remoteFixture();
+  const openLogin = vi.fn(async () => { const session = await f.open(); setImmediate(() => f.finish(0)); return session; });
+  try {
+    const signIn = createAgentSignIn({ attemptId: 'attempt', target: 'https://pod.test/run', executor: 'codex',
+      deviceSignal: new AbortController().signal, resolveSource: async () => undefined, setWaiting: () => undefined,
+      openLogin, pollMs: 1, signInMs: 2000 });
+    await expect(signIn()).rejects.toThrow('旧授权已保留');
+    expect(openLogin).toHaveBeenCalledTimes(1);
+    expect(await readFile(f.shared, 'utf8')).toBe('synthetic-existing');
+  } finally { await f.installation.close?.(); }
 });

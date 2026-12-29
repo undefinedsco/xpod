@@ -1,3 +1,11 @@
+/** A permanent local conflict; safe to show without vendor output or storage paths. */
+export class NativeLoginOwnerReviewRequiredError extends Error {
+  constructor() {
+    super('旧授权已保留，未替换。请本人检查并处理现有登录后再重试；无需重新获取验证码。');
+    this.name = 'NativeLoginOwnerReviewRequiredError';
+  }
+}
+
 import type { AgentProcessLaunch } from './AgentProcessSupervisor';
 
 /** Program-owned shape of an official login that prints a link and exchanges a one-time code. */

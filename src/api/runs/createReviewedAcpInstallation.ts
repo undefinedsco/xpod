@@ -20,7 +20,7 @@ import {
 } from './DshAcpCapability';
 import { prepareDshRun } from './DshRunConfiguration';
 import { withRoutineWorkspaceApprovals, withWorkspaceRoots, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
-import { openNativeLoginSession, type NativeRemoteLoginSpec } from './NativeLoginSession';
+import { openNativeLoginSession, NativeLoginOwnerReviewRequiredError, type NativeRemoteLoginSpec } from './NativeLoginSession';
 import { readAcpSessionHistory } from './AcpSessionHistoryReader';
 import type { LibraryLease } from '../../runtime/capability-library';
 import type { AcpSessionHistoryLimits, AcpSessionHistoryReadResult } from './AcpSessionHistoryReplay';
@@ -588,7 +588,12 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
           signal.throwIfAborted();
           transaction.commitVerified(signal);
           return true;
-        }).catch(() => false);
+        }).catch(error => {
+          if (error instanceof NativeLoginOwnerReviewRequiredError) throw error;
+          return false;
+        });
+        // Observe rejection even before the bridge attaches; callers still receive it.
+        void finished.catch(() => undefined);
         return {
           ...session, finished,
           settle: async () => { await session.settle(); return await finished ? 'accepted' : 'failed'; },
@@ -598,9 +603,7 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
           },
           close: async () => {
             cancel.abort();
-            await session.close();
-            await finished;
-            await cleanup();
+            try { await session.close(); await finished; } finally { await cleanup(); }
           },
         };
       } catch (error) {

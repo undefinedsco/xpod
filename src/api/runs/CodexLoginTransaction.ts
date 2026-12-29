@@ -1,3 +1,4 @@
+import { NativeLoginOwnerReviewRequiredError } from './NativeLoginSession';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, linkSync, writeFileSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, rm } from 'node:fs/promises';
@@ -43,13 +44,16 @@ export async function beginCodexLogin(storageRoot: string, loginDir: string): Pr
         signal.throwIfAborted();
         const candidate = credential(path.join(codexHome(home), 'auth.json'));
         if (!candidate) throw new Error('The verified Codex login file is missing');
-        if (hadExistingLogin) throw new Error('A shared Codex login already exists; owner review is required before replacing it');
+        if (hadExistingLogin) throw new NativeLoginOwnerReviewRequiredError();
         // No asynchronous boundary between the final cancellation check and the
         // atomic create: link fails with EEXIST if any writer created the target.
         // Never unlink or replace a shared credential, including a concurrent refresh.
         writeFileSync(pending, candidate.bytes, { mode: 0o600, flag: 'wx' });
         signal.throwIfAborted();
-        linkSync(pending, target);
+        try { linkSync(pending, target); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new NativeLoginOwnerReviewRequiredError();
+          throw error;
+        }
         committed = true;
       },
       close() {
