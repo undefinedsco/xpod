@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
+import { NATIVE_LOGIN_OWNER_REVIEW_MESSAGE } from './NativeLoginSession';
 import { AgentWorkerAnnouncement } from './AgentWorkerAnnouncement';
 import { cancelRun } from './RunCancellation';
 import { loadApprovedNativeAcpReview, readNativeAcpReviewDocument, type NativeAcpReviewDocument } from './ApprovedNativeAcpReview';
 import type { AgentProcessSupervisor } from './AgentProcessSupervisor';
-import { parseRunnerReference } from './AgentRuntimeTypes';
+import { isAgentRuntimeFailureReason, parseRunnerReference } from './AgentRuntimeTypes';
 import { createReviewedAcpInstallation, nativeAcpRuntimeRoot } from './createReviewedAcpInstallation';
 import { InstalledAcpDevices, nativeAcpDeviceStorageRoot, type LocalAcpInstallation } from './InstalledAcpDevices';
 import { LocalStorageLock, LocalStorageLockBusyError } from './PiDurableStorageLock';
@@ -361,9 +362,12 @@ export class AgentWorker {
       if (!run) return summary;
       const history = await opened.devices.readSessionHistory(run.id, opened.scope, AbortSignal.timeout(60_000));
       const reply = history.items.filter(item => item.kind === 'agent_text').at(-1)?.text.trim();
+      const reason = history.failureReason === 'sign-in-owner-review-required'
+        ? NATIVE_LOGIN_OWNER_REVIEW_MESSAGE
+        : isAgentRuntimeFailureReason(history.failureReason) ? history.failureReason : undefined;
       return [
         summary,
-        ...(history.failureReason ? [ `Reason: ${history.failureReason}` ] : []),
+        ...(reason ? [ `Reason: ${reason}` ] : []),
         ...(reply ? [ reply.length > RESULT_TEXT_LIMIT ? `${reply.slice(0, RESULT_TEXT_LIMIT)}…` : reply ] : []),
       ].join('\n\n');
     } catch {

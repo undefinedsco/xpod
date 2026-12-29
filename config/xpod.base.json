@@ -19,9 +19,12 @@
       "hierarchyIdentifierStrategy": "HierarchyLockingResourceStore:_identifierStrategy",
       "versionPutStore": "StoragePutOperationHandler:_store",
       "versionPutMetadataStrategy": "StoragePutOperationHandler:_metadataStrategy",
+      "versionPutColdMigrationAccessor": "StoragePutOperationHandler:_coldMigrationAccessor",
+      "versionPutColdMigrationStore": "StoragePutOperationHandler:_coldMigrationStore",
       "versionPutETagHandler": "StoragePutOperationHandler:_eTagHandler",
       "sparqlMutationStore": "SubgraphSparqlHttpHandler:_mutationStore",
       "headResponseMetadataWriter": "HeadSafeResponseWriter:_metadataWriter",
+      "loggingErrorSource": "LoggingErrorHandler:_source",
       "ownedWebSocketHandler": "FinalizingWebSocketServerConfigurator:_handler",
       "deletionPodStore": "PodDeletionLifecycleService:_options_podStore",
       "deletionAccountStorage": "PodDeletionLifecycleService:_options_accountStorage",
@@ -54,7 +57,10 @@
       "cloudProfileAccounts": "CloudProfileCreator:_options_accountStorage",
       "cloudProfileLocker": "CloudProfileCreator:_options_resourceLocker",
       "cloudProfileHandlerCreator": "CloudProfilePreparationHandler:_cloudProfileCreator",
-      "provisionCloudProfiles": "ProvisionPodCreator:_args_cloudProfileCreator"
+      "provisionCloudProfiles": "ProvisionPodCreator:_args_cloudProfileCreator",
+      "intermediateCreateResourceSet": "SafeIntermediateCreateExtractor:_resourceSet",
+      "intermediateCreateStrategy": "SafeIntermediateCreateExtractor:_strategy",
+      "intermediateCreateSource": "SafeIntermediateCreateExtractor:_source"
     }
   ],
   "import": [
@@ -72,6 +78,20 @@
         "serverFactory": { "@id": "urn:solid-server:default:ServerFactory" },
         "port": { "@id": "urn:solid-server:default:variable:port" },
         "socketPath": { "@id": "urn:solid-server:default:variable:socket" }
+      }
+    },
+    {
+      "comment": "等位替换 CSS ModesExtractor：保留 CachedHandler，仅在 IntermediateCreateExtractor 增加 isRootContainer 守卫，避免根容器缺失时调用 getParentContainer 抛出 500。",
+      "@type": "Override",
+      "overrideInstance": { "@id": "urn:solid-server:default:ModesExtractor" },
+      "overrideParameters": {
+        "@type": "CachedHandler",
+        "source": {
+          "@type": "SafeIntermediateCreateExtractor",
+          "intermediateCreateResourceSet": { "@id": "urn:solid-server:default:CachedResourceSet" },
+          "intermediateCreateStrategy": { "@id": "urn:solid-server:default:IdentifierStrategy" },
+          "intermediateCreateSource": { "@id": "urn:solid-server:default:HttpModesExtractor" }
+        }
       }
     },
     {
@@ -115,6 +135,19 @@
       }
     },
     {
+      "comment": "Log HTTP >= 500 errors with stack and cause before CSS ConvertingErrorHandler strips them when showStackTrace is false.",
+      "@type": "Override",
+      "overrideInstance": { "@id": "urn:solid-server:default:ErrorHandler" },
+      "overrideParameters": {
+        "@type": "LoggingErrorHandler",
+        "loggingErrorSource": {
+          "@type": "SafeErrorHandler",
+          "showStackTrace": { "@id": "urn:solid-server:default:variable:showStackTrace" },
+          "errorHandler": { "@id": "urn:solid-server:default:TargetExtractorErrorHandler" }
+        }
+      }
+    },
+    {
       "comment": "Use persisted storage revisions for GET/HEAD, conditions and notifications; legacy revisions are initialized under resource write locks before reads.",
       "@type": "Override",
       "overrideInstance": { "@id": "urn:solid-server:default:ETagHandler" },
@@ -141,7 +174,7 @@
         "handlers": [
           { "@type": "GetOperationHandler", "store": { "@id": "urn:solid-server:default:ResourceStore" }, "eTagHandler": { "@id": "urn:solid-server:default:ETagHandler" } },
           { "@type": "PostOperationHandler", "store": { "@id": "urn:solid-server:default:ResourceStore" } },
-          { "@type": "StoragePutOperationHandler", "versionPutStore": { "@id": "urn:solid-server:default:ResourceStore" }, "versionPutMetadataStrategy": { "@id": "urn:solid-server:default:MetadataStrategy" }, "versionPutETagHandler": { "@id": "urn:solid-server:default:ETagHandler" } },
+          { "@type": "StoragePutOperationHandler", "versionPutStore": { "@id": "urn:solid-server:default:ResourceStore" }, "versionPutMetadataStrategy": { "@id": "urn:solid-server:default:MetadataStrategy" }, "versionPutETagHandler": { "@id": "urn:solid-server:default:ETagHandler" }, "versionPutColdMigrationAccessor": { "@id": "urn:undefineds:xpod:MixDataAccessor" }, "versionPutColdMigrationStore": { "@id": "urn:solid-server:default:ResourceStore_Locking" } },
           { "@type": "DeleteOperationHandler", "store": { "@id": "urn:solid-server:default:ResourceStore" } },
           { "@type": "HeadOperationHandler", "store": { "@id": "urn:solid-server:default:ResourceStore" }, "eTagHandler": { "@id": "urn:solid-server:default:ETagHandler" } },
           { "@type": "PatchOperationHandler", "store": { "@id": "urn:solid-server:default:ResourceStore" } },

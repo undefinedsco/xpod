@@ -1,6 +1,15 @@
 export { PodMatrixStore, type PodMatrixStoreOptions } from './PodMatrixStore';
 export {
+  createOwnerRoomMemberAccessGranter,
+  grantMatrixRoomContainerAccess,
+  type MatrixRoomAccessGrantParams,
+  type MatrixRoomAccessMechanism,
+  type MatrixRoomAccessResult,
+  type OwnerRoomMemberAccessGranterOptions,
+} from './MatrixRoomAccess';
+export {
   canonicalStorageRoot,
+  deriveRoomStorageBinding,
   InMemoryMatrixRoomDirectory,
   SqlMatrixRoomDirectory,
   verifyRoomBinding,
@@ -8,6 +17,7 @@ export {
   type MatrixRoomDirectoryTransition,
   type MatrixRoomReference,
   type MatrixRoomReferenceInput,
+  type RoomStorageBinding,
   type VerifiedRoomBinding,
 } from './MatrixRoomDirectory';
 export {
@@ -17,6 +27,8 @@ export {
   matrixUserIdForWebId,
 } from './MatrixIdentity';
 export {
+  DEFAULT_AUTO_GRANT_MAX_USES,
+  DEFAULT_INVITE_EXPIRES_IN_SECONDS,
   InMemoryMatrixRoomInviteStore,
   SqlMatrixRoomInviteStore,
   computeInviteStatus,
@@ -27,6 +39,7 @@ export {
   verifyInviteTokenHash,
   type CreateRoomInviteInput,
   type CreatedRoomInvite,
+  type MatrixInviteJoinMode,
   type MatrixInviteMemberType,
   type MatrixInviteRedemptionStatus,
   type MatrixInviteStatus,

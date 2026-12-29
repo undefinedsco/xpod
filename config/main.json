@@ -124,7 +124,7 @@
             "cookies": {
               "long": {
                 "signed": true,
-                "maxAge": 86400000
+                "maxAge": 2592000000
               },
               "short": {
                 "signed": true
@@ -181,16 +181,16 @@
               "public"
             ],
             "ttl": {
-              "AccessToken": 3600,
+              "AccessToken": 14400,
               "AuthorizationCode": 600,
               "BackchannelAuthenticationRequest": 600,
               "ClientCredentials": 600,
               "DeviceCode": 600,
-              "Grant": 1209600,
-              "IdToken": 3600,
+              "Grant": 2592000,
+              "IdToken": 14400,
               "Interaction": 3600,
-              "RefreshToken": 1209600,
-              "Session": 1209600
+              "RefreshToken": 2592000,
+              "Session": 2592000
             }
           }
         }

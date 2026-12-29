@@ -66,7 +66,7 @@ describe.skipIf(!redisUrl)('Relay heartbeat blocked by a persistent writer', () 
     const id = { path: 'https://candidate.example/pod/heartbeat.bin' };
     const key = namespace + '__XPOD_OWNER_LOCK__rw:' + id.path;
     await client.hset(key, 'writer', 'fixture');
-    const calls = vi.spyOn(client, 'eval');
+    const calls = vi.spyOn(client, 'evalsha');
     const action = vi.fn();
     const pending = locker.withReadLock(id, action);
     try {
@@ -95,7 +95,7 @@ describe.skipIf(!redisUrl)('Relay heartbeat blocked by a persistent writer', () 
       const id = { path: 'https://candidate.example/pod/heartbeat.bin' };
       const key = namespace + '__XPOD_OWNER_LOCK__rw:' + id.path;
       await client.hset(key, 'writer', 'fixture');
-      const calls = vi.spyOn(client, 'eval');
+      const calls = vi.spyOn(client, 'evalsha');
       const action = vi.fn();
       let closed = false;
       const state = guarded ? { metadataCache: new Map(), waitingForHierarchy: true, disconnected: () => closed } : { metadataCache: new Map() };

@@ -22,6 +22,7 @@ server {
   listen ${HOMEPAGE_PORT};
   server_name _;
   client_max_body_size ${CLIENT_MAX_BODY_SIZE};
+  client_body_buffer_size 1m;
 
   location = /healthz {
     default_type text/plain;
@@ -50,6 +51,7 @@ server {
   listen ${ID_PORT};
   server_name _;
   client_max_body_size ${CLIENT_MAX_BODY_SIZE};
+  client_body_buffer_size 1m;
 
   location = /healthz {
     default_type text/plain;
@@ -78,6 +80,7 @@ server {
   listen ${PODS_PORT};
   server_name _;
   client_max_body_size ${CLIENT_MAX_BODY_SIZE};
+  client_body_buffer_size 1m;
 
   location = /healthz {
     default_type text/plain;
@@ -106,6 +109,7 @@ server {
   listen ${API_PORT};
   server_name _;
   client_max_body_size ${CLIENT_MAX_BODY_SIZE};
+  client_body_buffer_size 1m;
 
   location = /healthz {
     default_type text/plain;
@@ -134,6 +138,7 @@ server {
   listen ${DISCOVERY_PORT};
   server_name _;
   client_max_body_size ${CLIENT_MAX_BODY_SIZE};
+  client_body_buffer_size 1m;
 
   location = /healthz {
     default_type text/plain;
@@ -162,6 +167,7 @@ server {
   listen ${BILLING_PORT};
   server_name _;
   client_max_body_size ${CLIENT_MAX_BODY_SIZE};
+  client_body_buffer_size 1m;
 
   location = /healthz {
     default_type text/plain;

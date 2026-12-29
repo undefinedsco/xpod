@@ -14,12 +14,13 @@ import {
 } from './ClaudeAcpCapability';
 import { codexAcpDescriptor, codexAcpFiles, probeCodexAcpCapability, type ReviewedCodexAcpBundle } from './CodexAcpCapability';
 import { codexHome, prepareCodexHome, type CodexHomeOptions } from './CodexRunConfiguration';
+import { beginCodexLogin } from './CodexLoginTransaction';
 import {
   dshAcpDescriptor, dshDependencyRoot, probeDshAcpCapability, type ReviewedDshAcpBundle,
 } from './DshAcpCapability';
 import { prepareDshRun } from './DshRunConfiguration';
 import { withRoutineWorkspaceApprovals, withWorkspaceRoots, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
-import { openNativeLoginSession, type NativeRemoteLoginSpec } from './NativeLoginSession';
+import { openNativeLoginSession, NativeLoginOwnerReviewRequiredError, type NativeRemoteLoginSpec } from './NativeLoginSession';
 import { readAcpSessionHistory } from './AcpSessionHistoryReader';
 import type { LibraryLease } from '../../runtime/capability-library';
 import type { AcpSessionHistoryLimits, AcpSessionHistoryReadResult } from './AcpSessionHistoryReplay';
@@ -59,7 +60,7 @@ interface ReviewedExecutor extends NativeHomeSpec, Pick<ReviewedAcpExecutor, 'lo
   descriptor: AgentExecutableDescriptor;
   readOnlyPaths: readonly string[];
 }
-type NativeHomeSpec = Pick<ReviewedAcpExecutor, 'proxy' | 'nativeEnvironment' | 'sharesLogin' | 'prepareHome'>;
+type NativeHomeSpec = Pick<ReviewedAcpExecutor, 'proxy' | 'nativeEnvironment' | 'sharesLogin' | 'prepareHome' | 'stagedLogin'>;
 type LaunchInput = Parameters<NonNullable<AcpAgentRuntimeOptions['supervised']>['resolveLaunch']>[0];
 
 export interface ReviewedAcpExecutor {
@@ -78,6 +79,8 @@ export interface ReviewedAcpExecutor {
    * workspaces that use one account, so it may only hold login state. Other clients get no access to it.
    */
   sharesLogin?: true;
+  /** Official login first clears credentials; verify in a fresh home before publishing. */
+  stagedLogin?: true;
   /** The owner's proxy for every start of this client, including its login; the host's proxy settings when absent. */
   proxy?: string;
   /** Adds only reviewed environment values for the exact descriptor already bound for this launch. */
@@ -159,7 +162,7 @@ export function reviewedCodexAcpExecutor(bundle: ReviewedCodexAcpBundle, readOnl
   const reviewed = structuredClone(bundle);
   const cliArgs = (...args: string[]) => [ codexAcpFiles(codexAcpDescriptor(reviewed)).entry, 'cli', ...args ];
   return {
-    id: 'codex', proxy: reviewed.proxy,
+    id: 'codex', proxy: reviewed.proxy, stagedLogin: true,
     get readOnlyPaths() {
       return [ ...readOnlyPaths, codexAcpFiles(codexAcpDescriptor(reviewed)).packageManifest ];
     },
@@ -185,7 +188,7 @@ export function reviewedCodexAcpExecutor(bundle: ReviewedCodexAcpBundle, readOnl
   };
 }
 
-/** Launch the reviewed client's own login in the same native home and login directory used by ACP. */
+/** Run the reviewed login in its scoped store; Codex publishes only after private-home confirmation. */
 export async function loginReviewedAcpExecutor(input: {
   reviewRoot: string;
   scope: RunProjectionScope;
@@ -218,23 +221,28 @@ export async function loginReviewedAcpExecutor(input: {
     const loginDir = await privateDirectory(loginDirectoryPath(storageRoot, scope, executor.id, input.account));
     const readOnlyPaths = await approvedResources(executor.readOnlyPaths, storageRoot);
     if (!readOnlyPaths) throw new Error('The reviewed executor resources could not be opened');
-    // Keep project hooks and settings outside the login sandbox. The home still
-    // belongs to the exact approved workspace used for subsequent ACP turns.
-    const scratch = await mkdtemp(path.join(storageRoot, 'login-'));
+    // Keep project hooks outside login. Codex uses a fresh home so a failed
+    // attempt cannot clear the shared authorization used by other workspaces.
+    const transaction = executor.stagedLogin ? await beginCodexLogin(storageRoot, loginDir) : undefined;
+    const scratch = transaction?.workdir ?? await mkdtemp(path.join(storageRoot, 'login-'));
+    const loginHome = transaction?.home ?? nativeHome;
     try {
       const supervisor = input.supervisor ?? new AgentProcessSupervisor();
-      await executor.prepareHome?.(nativeHome, { workdir: scratch, loginDir });
+      await executor.prepareHome?.(loginHome, { workdir: scratch, loginDir, login: Boolean(transaction) });
       const policyFor = (args: readonly string[]) =>
-        processPolicy({ ...descriptor, args }, readOnlyPaths, scratch, nativeHome, loginDir, executor);
+        processPolicy({ ...descriptor, args }, readOnlyPaths, scratch, loginHome, loginDir, executor, Boolean(transaction));
       await runInteractiveLogin(supervisor, policyFor(executor.loginArgs), signal);
       // The status readback is piped, so it never consumes terminal input, and uses
       // the same certified sandbox, scratch cwd and native home as the login.
       const statusPolicy = policyFor(executor.loginStatus.args);
       const observed = await readNativeLoginStatus(supervisor, statusPolicy, signal, input.statusTimeoutMs);
       executor.loginStatus.verify(observed, statusPolicy.env);
+      if (transaction) await input.revalidate();
       signal.throwIfAborted();
+      transaction?.commitVerified(signal);
     } finally {
-      await rm(scratch, { recursive: true, force: true });
+      if (transaction) await transaction.close();
+      else await rm(scratch, { recursive: true, force: true });
     }
   } finally {
     await lock.release();
@@ -449,8 +457,8 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
     // A history read needs the same signed-off executable and a successful
     // probe; an unavailable executor never starts a client for display either.
     if (readOnlyPaths && capability.status === 'available') {
-      const { proxy, nativeEnvironment, sharesLogin, prepareHome, loginArgs, loginStatus, remoteLogin } = executor;
-      reviewed.set(id, { descriptor, readOnlyPaths, proxy, nativeEnvironment, sharesLogin, prepareHome, loginArgs, loginStatus, remoteLogin });
+      const { proxy, nativeEnvironment, sharesLogin, prepareHome, stagedLogin, loginArgs, loginStatus, remoteLogin } = executor;
+      reviewed.set(id, { descriptor, readOnlyPaths, proxy, nativeEnvironment, sharesLogin, prepareHome, stagedLogin, loginArgs, loginStatus, remoteLogin });
     }
     registrations.push({
       id,
@@ -548,27 +556,56 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
       if (!signedOff || !loginArgs || !loginStatus || !remoteLogin) return undefined;
       const { workdir, account } = await approvedWorkdir(input) ?? {};
       if (!workdir) return undefined;
-      // The device already owns this scope and its turn has released the native
-      // home, so the login needs no lock of its own.
+      // The device owns the scope. Codex additionally serializes publication of
+      // the shared account while authenticating in a fresh restricted home.
       const nativeHome = await privateDirectory(
         nativeHomePath(homes, input.scope, nativeWorkspaceId(input.workspace, workdir), input.executor));
       const loginDir = await privateDirectory(loginDirectoryPath(storageRoot, input.scope, input.executor, account));
       // Keep project hooks and settings outside the login sandbox.
-      const scratch = await mkdtemp(path.join(storageRoot, 'login-'));
-      const cleanup = () => rm(scratch, { recursive: true, force: true });
+      const transaction = signedOff.stagedLogin ? await beginCodexLogin(storageRoot, loginDir) : undefined;
+      const scratch = transaction?.workdir ?? await mkdtemp(path.join(storageRoot, 'login-'));
+      const loginHome = transaction?.home ?? nativeHome;
+      const cancel = new AbortController();
+      const signal = AbortSignal.any([input.signal, cancel.signal]);
+      const cleanup = () => transaction ? transaction.close() : rm(scratch, { recursive: true, force: true });
       try {
-        await signedOff.prepareHome?.(nativeHome, { workdir: scratch, loginDir });
+        await signedOff.prepareHome?.(loginHome, { workdir: scratch, loginDir, login: Boolean(transaction) });
         const policyFor = (args: readonly string[]) =>
-          processPolicy({ ...signedOff.descriptor, args }, signedOff.readOnlyPaths, scratch, nativeHome, loginDir, signedOff);
+          processPolicy({ ...signedOff.descriptor, args }, signedOff.readOnlyPaths, scratch, loginHome, loginDir, signedOff, Boolean(transaction));
         const statusPolicy = policyFor(loginStatus.args);
         const launch = await supervisor.launch(policyFor(loginArgs));
         if (launch.status === 'blocked') throw new Error(`Native login could not start (${launch.code})`);
         const session = await openNativeLoginSession({
-          launch, spec: remoteLogin, signal: input.signal,
+          launch, spec: remoteLogin, signal,
           confirm: async () => loginStatus.verify(
-            await readNativeLoginStatus(supervisor, statusPolicy, input.signal), statusPolicy.env),
+            await readNativeLoginStatus(supervisor, statusPolicy, signal), statusPolicy.env),
         });
-        return { ...session, close: () => session.close().finally(cleanup) };
+        if (!transaction) return { ...session, close: () => session.close().finally(cleanup) };
+        const finished = session.finished.then(async accepted => {
+          if (!accepted || signal.aborted) return false;
+          const current = await approvedWorkdir(input);
+          if (closed || current?.workdir !== workdir || current.account !== account) return false;
+          signal.throwIfAborted();
+          transaction.commitVerified(signal);
+          return true;
+        }).catch(error => {
+          if (error instanceof NativeLoginOwnerReviewRequiredError) throw error;
+          return false;
+        });
+        // Observe rejection even before the bridge attaches; callers still receive it.
+        void finished.catch(() => undefined);
+        return {
+          ...session, finished,
+          settle: async () => { await session.settle(); return await finished ? 'accepted' : 'failed'; },
+          submit: async code => {
+            const result = await session.submit(code);
+            return result === 'accepted' && !await finished ? 'failed' : result;
+          },
+          close: async () => {
+            cancel.abort();
+            try { await session.close(); await finished; } finally { await cleanup(); }
+          },
+        };
       } catch (error) {
         await cleanup();
         throw error;
@@ -713,10 +750,10 @@ function loginDirectoryPath(storageRoot: string, scope: RunProjectionScope, exec
 }
 
 function processPolicy(descriptor: AgentExecutableDescriptor, readOnlyPaths: readonly string[], workdir: string,
-  sessionDir: string, loginDir: string, executor: NativeHomeSpec): AgentProcessPolicy {
+  sessionDir: string, loginDir: string, executor: NativeHomeSpec, stagedLogin = false): AgentProcessPolicy {
   const env = executor.nativeEnvironment?.(sessionDir, descriptor, loginDir) ?? {};
   return {
-    descriptor, workdir, sessionDir, ...(executor.sharesLogin && { loginDir }), bindings: { workspaceRoot: workdir, sessionRoot: sessionDir },
+    descriptor, workdir, sessionDir, ...(executor.sharesLogin && !stagedLogin && { loginDir }), bindings: { workspaceRoot: workdir, sessionRoot: sessionDir },
     readOnlyPaths, env, envAllowlist: Object.keys(env), ...(executor.proxy && { proxy: executor.proxy }),
   };
 }

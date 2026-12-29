@@ -4,13 +4,15 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { closeAllIdentityConnections, getIdentityDatabase } from '../../../src/identity/drizzle/db';
 import {
+  DEFAULT_AUTO_GRANT_MAX_USES,
+  DEFAULT_INVITE_EXPIRES_IN_SECONDS,
   InMemoryMatrixRoomInviteStore,
   SqlMatrixRoomInviteStore,
   hashInviteToken,
 } from '../../../src/api/matrix/MatrixRoomInvites';
 import { PodMatrixStore } from '../../../src/api/matrix/PodMatrixStore';
 import { matrixHarness } from '../../helpers/MatrixMemoryDatabase';
-import { executeQuery } from '../../../src/identity/drizzle/db';
+import { executeQuery, executeStatement } from '../../../src/identity/drizzle/db';
 import { sql } from 'drizzle-orm';
 
 const tempDirs: string[] = [];
@@ -71,6 +73,7 @@ describe('MatrixRoomInvites', () => {
       memberCount: 2,
       superAgentCount: 1,
       allowSuperAgentJoin: true,
+      joinMode: 'owner_approval',
       expiresAt: 1_000_000 + 3600_000,
       maxUses: 5,
       remainingUses: 5,
@@ -231,5 +234,114 @@ describe('MatrixRoomInvites', () => {
         displayName: 'Alice LinX',
       }],
     }, context)).resolves.toMatchObject({ eventId: expect.any(String) });
+  });
+
+  it('enforces bounded defaults and rejects unbounded limits for auto_grant invites', async () => {
+    const now = 2_000_000;
+    const { store } = await createSqlStore(() => now);
+
+    // Omitted limits default to 7 days and 20 uses.
+    const created = await store.createInvite({
+      storage: roomStorage,
+      roomId,
+      roomName: 'Auto Room',
+      creatorWebId: alice,
+      joinMode: 'auto_grant',
+    });
+    expect(created.invite.joinMode).toBe('auto_grant');
+    expect(created.invite.maxUses).toBe(DEFAULT_AUTO_GRANT_MAX_USES);
+    expect(created.invite.remainingUses).toBe(DEFAULT_AUTO_GRANT_MAX_USES);
+    expect(created.invite.expiresAt).toBe(now + DEFAULT_INVITE_EXPIRES_IN_SECONDS * 1000);
+
+    // Preview exposes joinMode and still hides private storage/identity data.
+    const preview = await store.getInvitePreview(created.token);
+    expect(preview?.joinMode).toBe('auto_grant');
+    expect(JSON.stringify(preview)).not.toContain(alice);
+    expect(JSON.stringify(preview)).not.toContain(roomStorage);
+    expect(JSON.stringify(preview)).not.toContain(roomId);
+
+    // Unbounded maxUses: null or expiresInSeconds: null MUST be rejected on auto_grant.
+    await expect(store.createInvite({
+      storage: roomStorage,
+      roomId,
+      creatorWebId: alice,
+      joinMode: 'auto_grant',
+      maxUses: null,
+    })).rejects.toMatchObject({ status: 400, errcode: 'M_BAD_JSON' });
+
+    await expect(store.createInvite({
+      storage: roomStorage,
+      roomId,
+      creatorWebId: alice,
+      joinMode: 'auto_grant',
+      expiresInSeconds: null,
+    })).rejects.toMatchObject({ status: 400, errcode: 'M_BAD_JSON' });
+
+    // Unknown joinMode rejected.
+    await expect(store.createInvite({
+      storage: roomStorage,
+      roomId,
+      creatorWebId: alice,
+      joinMode: 'public_open' as any,
+    })).rejects.toMatchObject({ status: 400, errcode: 'M_BAD_JSON' });
+
+    // owner_approval keeps backwards-compatible unbounded defaults.
+    const legacy = await store.createInvite({
+      storage: roomStorage,
+      roomId,
+      creatorWebId: alice,
+      maxUses: null,
+      expiresInSeconds: null,
+    });
+    expect(legacy.invite.joinMode).toBe('owner_approval');
+    expect(legacy.invite.maxUses).toBeNull();
+    expect(legacy.invite.expiresAt).toBeNull();
+  });
+
+  it('migrates legacy SQLite xpod_matrix_room_invites table without join_mode column', async () => {
+    const { db, store } = await createSqlStore(() => 5_000_000);
+    await executeStatement(db, sql`
+      CREATE TABLE xpod_matrix_room_invites (
+        invite_id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        storage TEXT NOT NULL,
+        room_id TEXT NOT NULL,
+        room_name TEXT,
+        creator_web_id TEXT NOT NULL,
+        creator_display_name TEXT,
+        member_count INTEGER NOT NULL DEFAULT 1,
+        super_agent_count INTEGER NOT NULL DEFAULT 0,
+        allow_super_agent_join INTEGER NOT NULL DEFAULT 1,
+        max_uses INTEGER,
+        uses_count INTEGER NOT NULL DEFAULT 0,
+        expires_at BIGINT,
+        revoked_at BIGINT,
+        created_at BIGINT NOT NULL
+      )
+    `);
+    const legacyToken = 'inv_legacy_token';
+    await executeStatement(db, sql`
+      INSERT INTO xpod_matrix_room_invites (
+        invite_id, token_hash, storage, room_id, room_name, creator_web_id,
+        creator_display_name, member_count, super_agent_count, allow_super_agent_join,
+        max_uses, uses_count, expires_at, revoked_at, created_at
+      ) VALUES (
+        'inv_legacy_1', ${hashInviteToken(legacyToken)}, ${roomStorage}, ${roomId}, 'Legacy Room', ${alice},
+        'Alice', 2, 0, 1, NULL, 0, NULL, NULL, 4000000
+      )
+    `);
+
+    const loaded = await store.getInviteByToken(legacyToken);
+    expect(loaded?.joinMode).toBe('owner_approval');
+    expect(loaded?.roomName).toBe('Legacy Room');
+
+    const fresh = await store.createInvite({
+      storage: roomStorage,
+      roomId,
+      creatorWebId: alice,
+      joinMode: 'auto_grant',
+      maxUses: 5,
+    });
+    expect(fresh.invite.joinMode).toBe('auto_grant');
   });
 });

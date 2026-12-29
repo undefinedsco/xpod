@@ -435,6 +435,7 @@ export class ApiServer {
         'Accept',
         'DPoP',
         'X-Xpod-Pod-Url',
+        'X-Xpod-Response-Style',
         'Origin',
         'X-Requested-With',
         'If-Match',

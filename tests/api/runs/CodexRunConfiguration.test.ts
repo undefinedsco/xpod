@@ -44,6 +44,34 @@ describe.skipIf(process.platform === 'win32')('Codex home', () => {
     expect(await readFile(path.join(options.loginDir, 'auth.json'), 'utf8')).toBe('fixture');
   });
 
+  it.each([false, true])('preserves an unexpected regular login without promoting it (shared=%s)', async shared => {
+    await prepareCodexHome(home, options);
+    await rm(inHome('auth.json'));
+    await writeFile(inHome('auth.json'), 'synthetic-local-only', { mode: 0o600 });
+    const before = await lstat(inHome('auth.json'));
+    await expect(prepareCodexHome(home, { ...options, shared })).rejects.toThrow('authentication entry');
+    expect((await lstat(inHome('auth.json'))).ino).toBe(before.ino);
+    expect(await readFile(inHome('auth.json'), 'utf8')).toBe('synthetic-local-only');
+    await expect(lstat(path.join(options.loginDir, 'auth.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('does not repair a missing authentication entry during history preparation', async () => {
+    await prepareCodexHome(home, options);
+    await rm(inHome('auth.json'));
+    await expect(prepareCodexHome(home, { ...options, shared: true })).rejects.toThrow('authentication entry');
+    await expect(lstat(inHome('auth.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps a regular entry and an older shared login separate', async () => {
+    await prepareCodexHome(home, options);
+    await writeFile(path.join(options.loginDir, 'auth.json'), 'synthetic-shared');
+    await rm(inHome('auth.json'));
+    await writeFile(inHome('auth.json'), 'synthetic-local');
+    await expect(prepareCodexHome(home, options)).rejects.toThrow('authentication entry');
+    expect(await readFile(path.join(options.loginDir, 'auth.json'), 'utf8')).toBe('synthetic-shared');
+    expect(await readFile(inHome('auth.json'), 'utf8')).toBe('synthetic-local');
+  });
+
   it('drops what an earlier Run could have planted and keeps the conversation', async () => {
     await prepareCodexHome(home, options);
     const planted = [ 'AGENTS.md', 'hooks.json', 'config.toml.bak', 'state.sqlite.d' ];

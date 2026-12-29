@@ -68,6 +68,13 @@ it('returns display-only history to the execution host and selected owner, throu
         { kind: 'tool', toolKind: 'read', status: 'completed' }, { kind: 'tool' },
       ],
     });
+    for (const failureReason of ['sign-in-owner-review-required', 'vendor-private']) {
+      read.mockResolvedValueOnce({ status: 'unavailable', items: [], failureReason });
+      const response = await fetchHistory();
+      expect(await response.json()).toEqual({ status: 'unavailable', items: [],
+        ...(failureReason === 'sign-in-owner-review-required' && { failureReason }),
+      });
+    }
     // Completed prior history and the ordinary status/items stay unchanged for
     // an unaffected read.
     read.mockResolvedValueOnce(history);

@@ -113,7 +113,7 @@ function buildStaticAuthHeaders(deviceId: string, auth?: HostSessionWorkerAuth):
   };
 }
 
-async function sendWorkerRequest(
+export async function sendHostSessionRequest(
   fetchImpl: typeof fetch,
   url: string,
   auth: HostSessionWorkerAuth | undefined,
@@ -282,7 +282,7 @@ export async function runHostSessionContinueWorkerLoop(
 
     const completeUrl = `${origin}${DEVICE_JOBS_BASE_PATH}/${encodeURIComponent(job.jobId)}/complete`;
     try {
-      const response = await sendWorkerRequest(
+      const response = await sendHostSessionRequest(
         fetchImpl,
         completeUrl,
         options.auth,
@@ -352,7 +352,7 @@ export async function runHostSessionContinueWorkerLoop(
 
       let response: Response;
       try {
-        response = await sendWorkerRequest(
+        response = await sendHostSessionRequest(
           fetchImpl,
           pollUrl,
           options.auth,

@@ -293,7 +293,8 @@ if (command === 'cli login --device-auth') {
   const entered = setInterval(() => {
     if (!fs.existsSync(${JSON.stringify(path.join(root, 'entered'))})) return;
     clearInterval(entered);
-    fs.writeFileSync(login, 'fixture');
+    fs.rmSync(login, { force: true });
+    fs.writeFileSync(login, 'fixture', { mode: 0o600 });
   }, 20);
 } else if (command === 'cli login status') {
   const signedIn = fs.existsSync(login);
@@ -461,6 +462,15 @@ if (command === '--cli auth login') {
     const turns = f.launch.mock.calls.map(([ policy ]) => policy).filter(policy => policy.workdir.includes('approved-workspace-'));
     expect(new Set(turns.map(policy => policy.loginDir)).size).toBe(1);
     expect(new Set(turns.map(policy => policy.env.CODEX_HOME)).size).toBe(2);
+    const loginPolicies = f.launch.mock.calls.map(([policy]) => policy)
+      .filter(policy => policy.descriptor.args.includes('login'));
+    expect(loginPolicies).toHaveLength(2);
+    expect(loginPolicies.every(policy => policy.loginDir === undefined)).toBe(true);
+    expect(new Set(loginPolicies.map(policy => policy.env.CODEX_HOME)).size).toBe(1);
+    f.run('run_three');
+    await vi.waitFor(() => expect(f.statuses.filter(status => status === 'completed')).toHaveLength(3), { timeout: 15_000 });
+    expect(f.pod.published).toHaveLength(1);
+    expect(f.launch.mock.calls.filter(([policy]) => policy.descriptor.args.includes('--device-auth'))).toHaveLength(1);
   }, 40_000);
 
   it('lets the other workspace ask for itself when the first request is declined', async () => {

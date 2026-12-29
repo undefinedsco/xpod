@@ -5,7 +5,7 @@ import {
 } from '../../runtime/HeadlessRunnerRuntime';
 
 const usage = [
-  'xpod runner start [--cloud <url>] [--data <dir>] [--device-id <id>] [--port <port>] [--foreground] [--json]',
+  'xpod runner start [--cloud <url>] [--data <dir>] [--device-id <id>] [--port <port>] [--no-sync-sessions] [--foreground] [--json]',
 ].join('\n');
 
 export async function runHeadlessRunnerCommand(args: string[]): Promise<void> {
@@ -17,6 +17,7 @@ export async function runHeadlessRunnerCommand(args: string[]): Promise<void> {
       data: { type: 'string' },
       'device-id': { type: 'string' },
       port: { type: 'string' },
+      'no-sync-sessions': { type: 'boolean' },
       foreground: { type: 'boolean' },
       json: { type: 'boolean' },
       help: { type: 'boolean' },
@@ -40,6 +41,7 @@ export async function runHeadlessRunnerCommand(args: string[]): Promise<void> {
     dataDir: parsed.values.data ?? defaultHeadlessRunnerDataDir(),
     deviceId: parsed.values['device-id'],
     port,
+    syncHostSessions: parsed.values['no-sync-sessions'] ? false : true,
     onLog: message => {
       if (!parsed.values.json) {
         process.stdout.write(`${message}\n`);

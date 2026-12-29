@@ -1566,4 +1566,36 @@ describe('AiGatewayHandler Retry-After wire boundary', () => {
     expect(res.body).not.toContain('[DONE]');
     expect(res.body).not.toContain('retryAfter');
   });
+
+  it('rejects invalid X-Xpod-Routing-Policy / X-Xpod-Privacy-Boundary headers with 400 and forwards valid ones', async () => {
+    const service = {
+      execute: vi.fn(),
+      complete: vi.fn(async () => ({ id: 'chatcmpl_1', object: 'chat.completion', choices: [] })),
+      listModels: vi.fn(),
+    };
+    const { server, routes } = createServer();
+    registerAiGatewayRoutes(server, { service: service as any });
+
+    const badReq = request('/v1/chat/completions', {
+      model: 'gpt-4o-mini',
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    badReq.headers['x-xpod-routing-policy'] = 'invalid-policy';
+    const badRes = await callRoute(routes, 'POST /v1/chat/completions', badReq);
+    expect(badRes.statusCode).toBe(400);
+    expect(JSON.parse(badRes.body)).toMatchObject({ error: { code: 'invalid_request' } });
+    expect(service.complete).not.toHaveBeenCalled();
+
+    const okReq = request('/v1/chat/completions', {
+      model: 'gpt-4o-mini',
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    okReq.headers['x-xpod-routing-policy'] = 'home-first';
+    okReq.headers['x-xpod-privacy-boundary'] = 'local-only';
+    const okRes = await callRoute(routes, 'POST /v1/chat/completions', okReq);
+    expect(okRes.statusCode).toBe(200);
+    expect(service.complete).toHaveBeenCalledWith(expect.objectContaining({
+      routing: { policy: 'home-first', privacy: 'local-only' },
+    }));
+  });
 });

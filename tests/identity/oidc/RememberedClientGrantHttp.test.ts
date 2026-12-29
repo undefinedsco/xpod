@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import https from 'node:https';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -12,7 +12,11 @@ import {
   RepresentationMetadata, WrappedExpiringStorage, finishInteraction,
   type CookieStore, type WebIdStore,
 } from '@solid/community-server';
-import { RememberedClientGrantStore, XPOD_DESKTOP_CLIENT_ID } from '../../../src/identity/oidc/RememberedClientGrantStore';
+import {
+  LINX_WEB_CN_CLIENT_ID,
+  RememberedClientGrantStore,
+  XPOD_DESKTOP_CLIENT_ID,
+} from '../../../src/identity/oidc/RememberedClientGrantStore';
 import { RememberedClientPromptFactory } from '../../../src/identity/oidc/RememberedClientPromptFactory';
 import { RememberedConsentHandler } from '../../../src/identity/oidc/RememberedConsentHandler';
 import { SessionBoundIdentityProviderFactory } from '../../../src/identity/oidc/SessionBoundIdentityProviderFactory';
@@ -30,6 +34,34 @@ const { CookieJar } = createRequire(import.meta.url)('jsdom') as { CookieJar: ne
 type User = keyof typeof webIds;
 interface InteractionPage { uid: string; prompt: string; details: Record<string, unknown> }
 interface Journey { code: string; prompts: string[]; callback: URL; tokens: Record<string, unknown>; grantId: string; sessionUid: string }
+
+function createDpopProofFactory(): {
+  createProof(method: string, url: string): string;
+} {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwk = publicKey.export({ format: 'jwk' });
+  return {
+    createProof(method: string, url: string): string {
+      const header = Buffer.from(JSON.stringify({
+        alg: 'ES256',
+        typ: 'dpop+jwt',
+        jwk: { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y },
+      })).toString('base64url');
+      const payload = Buffer.from(JSON.stringify({
+        jti: randomUUID(),
+        htm: method,
+        htu: url,
+        iat: Math.floor(Date.now() / 1000),
+      })).toString('base64url');
+      const signingInput = `${header}.${payload}`;
+      const signature = sign('sha256', Buffer.from(signingInput), {
+        key: privateKey,
+        dsaEncoding: 'ieee-p1363',
+      }).toString('base64url');
+      return `${signingInput}.${signature}`;
+    },
+  };
+}
 
 describe('remembered desktop consent over real OIDC HTTP interactions', () => {
   let server: Server;
@@ -74,11 +106,21 @@ describe('remembered desktop consent over real OIDC HTTP interactions', () => {
     const cloned = await (factoryConfig as any).initConfig({ alg: 'RS256' }) as Configuration;
     provider = new Provider(origin, {
       issueRefreshToken: cloned.issueRefreshToken,
-      ttl: { AccessToken: () => accessTokenTtl },
-      clients: cloned.clients,
+      rotateRefreshToken: cloned.rotateRefreshToken,
+      ttl: { AccessToken: () => accessTokenTtl, RefreshToken: 100 },
+      clients: [
+        ...(cloned.clients ?? []),
+        {
+          client_id: 'https://third-party.example/client.json',
+          redirect_uris: ['https://third-party.example/callback'],
+          response_types: ['code'],
+          grant_types: ['authorization_code', 'refresh_token'],
+          token_endpoint_auth_method: 'none',
+        },
+      ],
       adapter: cloned.adapter,
       cookies: { keys: ['isolated-http-consent-test-key'] },
-      features: { devInteractions: { enabled: false } },
+      features: { devInteractions: { enabled: false }, dPoP: { enabled: true } },
       scopes: ['openid', 'webid', 'offline_access', 'email'],
       conformIdTokenClaims: false,
       claims: { webid: ['webid'], email: ['email'] },
@@ -430,5 +472,170 @@ describe('remembered desktop consent over real OIDC HTTP interactions', () => {
     expect(invalid.status).toBe(400);
     expect(invalid.headers.get('location')).toBeNull();
     expect(await invalid.text()).toContain('redirect_uri');
+  });
+
+  async function authorizeClient(options: {
+    clientId: string;
+    redirectUri: string;
+    scope?: string;
+    prompt?: string;
+    dpop?: ReturnType<typeof createDpopProofFactory>;
+  }): Promise<{ tokens: Record<string, unknown>; grantId: string }> {
+    const start = authorization({
+      client_id: options.clientId,
+      redirect_uri: options.redirectUri,
+      scope: options.scope ?? 'openid webid offline_access',
+      ...(options.prompt ? { prompt: options.prompt } : {}),
+    });
+    const state = new URL(start).searchParams.get('state');
+    let url = start;
+    let response = await request(url);
+    for (let step = 0; step < 20; step += 1) {
+      if (response.status === 200) {
+        const page = await response.json() as InteractionPage;
+        response = await request(url, { user: 'alice', remember: true });
+        void page;
+        continue;
+      }
+      const location = response.headers.get('location');
+      expect(location).toBeTruthy();
+      const next = new URL(location!, url);
+      if (next.origin !== origin) {
+        expect(next.searchParams.get('error'), next.href).toBeNull();
+        expect(next.searchParams.get('state')).toBe(state);
+        const code = next.searchParams.get('code')!;
+        const issuedCode = await provider.AuthorizationCode.find(code);
+        expect(issuedCode?.grantId).toBeTypeOf('string');
+        const tokenUrl = `${origin}/token`;
+        const tokenResponse = await fetch(tokenUrl, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/x-www-form-urlencoded',
+            ...(options.dpop ? { DPoP: options.dpop.createProof('POST', tokenUrl) } : {}),
+          },
+          body: new URLSearchParams({
+            grant_type: 'authorization_code',
+            code,
+            client_id: options.clientId,
+            redirect_uri: options.redirectUri,
+            code_verifier: 'http-fixture-pkce-verifier-at-least-forty-three-characters',
+          }),
+        });
+        const tokens = await tokenResponse.json() as Record<string, unknown>;
+        expect(tokenResponse.status, JSON.stringify(tokens)).toBe(200);
+        return { tokens, grantId: issuedCode!.grantId! };
+      }
+      url = next.href;
+      response = await request(url);
+    }
+    throw new Error('OIDC redirect loop');
+  }
+
+  it('allows concurrent DPoP refreshes for a remembered first-party client without revoking the grant (even past 70% TTL)', async () => {
+    const dpop = createDpopProofFactory();
+    const attackerDpop = createDpopProofFactory();
+    const login = await authorizeClient({
+      clientId: LINX_WEB_CN_CLIENT_ID,
+      redirectUri: 'https://linx.undefineds.cn/auth/callback',
+      scope: 'openid webid',
+      dpop,
+    });
+    expect(login.tokens.token_type).toBe('DPoP');
+    const refreshTokenValue = login.tokens.refresh_token as string;
+    expect(refreshTokenValue).toBeTypeOf('string');
+
+    // Age the refresh token past oidc-provider's default 70% rotation threshold.
+    const stored = await provider.RefreshToken.find(refreshTokenValue);
+    expect(stored).toBeDefined();
+    expect(stored!.isSenderConstrained()).toBe(true);
+    stored!.iat = Math.floor(Date.now() / 1000) - 80;
+    stored!.exp = stored!.iat + 100;
+    await stored!.save();
+
+    const tokenUrl = `${origin}/token`;
+    const refreshWithDpop = async (proofFactory: ReturnType<typeof createDpopProofFactory>) => {
+      const response = await fetch(tokenUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          DPoP: proofFactory.createProof('POST', tokenUrl),
+        },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: refreshTokenValue,
+          client_id: LINX_WEB_CN_CLIENT_ID,
+        }),
+      });
+      return { status: response.status, tokens: await response.json() as Record<string, unknown> };
+    };
+
+    const [first, second] = await Promise.all([refreshWithDpop(dpop), refreshWithDpop(dpop)]);
+    expect(first.status, JSON.stringify(first.tokens)).toBe(200);
+    expect(second.status, JSON.stringify(second.tokens)).toBe(200);
+    expect(first.tokens.token_type).toBe('DPoP');
+    expect(second.tokens.token_type).toBe('DPoP');
+    expect(first.tokens.refresh_token).toBe(refreshTokenValue);
+    expect(second.tokens.refresh_token).toBe(refreshTokenValue);
+    expect(await provider.Grant.find(login.grantId)).toBeDefined();
+
+    // A mismatched DPoP key must be rejected without revoking the legitimate grant.
+    const stolenAttempt = await refreshWithDpop(attackerDpop);
+    expect(stolenAttempt.status).toBe(400);
+    expect(stolenAttempt.tokens.error).toBe('invalid_grant');
+    expect(await provider.Grant.find(login.grantId)).toBeDefined();
+
+    // A subsequent legitimate refresh continues to succeed.
+    const third = await refreshWithDpop(dpop);
+    expect(third.status, JSON.stringify(third.tokens)).toBe(200);
+    expect(third.tokens.access_token).toBeTypeOf('string');
+  });
+
+  it('allows concurrent bearer refreshes for a remembered first-party public client without revoking the grant', async () => {
+    const login = await journey();
+    const refreshTokenValue = login.tokens.refresh_token as string;
+    const [first, second] = await Promise.all([refresh(refreshTokenValue), refresh(refreshTokenValue)]);
+    expect(first.status, JSON.stringify(first.tokens)).toBe(200);
+    expect(second.status, JSON.stringify(second.tokens)).toBe(200);
+    expect(first.tokens.refresh_token).toBe(refreshTokenValue);
+    expect(second.tokens.refresh_token).toBe(refreshTokenValue);
+    expect(await provider.Grant.find(login.grantId)).toBeDefined();
+
+    const third = await refresh(refreshTokenValue);
+    expect(third.status, JSON.stringify(third.tokens)).toBe(200);
+    expect(third.tokens.access_token).toBeTypeOf('string');
+  });
+
+  it('preserves single-use rotation and replay revocation for unrecognized non-DPoP public clients', async () => {
+    const clientId = 'https://third-party.example/client.json';
+    const login = await authorizeClient({
+      clientId,
+      redirectUri: 'https://third-party.example/callback',
+      scope: 'openid webid offline_access',
+      prompt: 'consent',
+    });
+    const originalRefreshToken = login.tokens.refresh_token as string;
+    expect(originalRefreshToken).toBeTypeOf('string');
+
+    const refreshThirdParty = async (token: string) => {
+      const response = await fetch(`${origin}/token`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: token,
+          client_id: clientId,
+        }),
+      });
+      return { status: response.status, tokens: await response.json() as Record<string, unknown> };
+    };
+
+    const rotated = await refreshThirdParty(originalRefreshToken);
+    expect(rotated.status, JSON.stringify(rotated.tokens)).toBe(200);
+    expect(rotated.tokens.refresh_token).not.toBe(originalRefreshToken);
+
+    const replay = await refreshThirdParty(originalRefreshToken);
+    expect(replay.status).toBe(400);
+    expect(replay.tokens.error).toBe('invalid_grant');
+    expect(await provider.Grant.find(login.grantId)).toBeUndefined();
   });
 });
