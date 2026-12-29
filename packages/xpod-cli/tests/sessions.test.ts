@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { mkdtemp, mkdir, rm, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { CliAuthContext, StoredCredentials } from '@undefineds.co/xpod-client';
@@ -970,11 +970,11 @@ describe('sessions sync & list CLI contracts', () => {
     const workerHome = await mkdtemp(path.join(os.tmpdir(), 'xpod-worker-device-test-'));
     try {
       expect(resolveHostDeviceId({ hostId: 'host_fallback', homeDir: workerHome, env: {} })).toBe('host_fallback');
-      await mkdir(path.join(workerHome, '.xpod', 'worker'), { recursive: true });
+      await mkdir(path.join(workerHome, '.xpod', 'worker'), { recursive: true, mode: 0o700 });
       await writeFile(
         path.join(workerHome, '.xpod', 'worker', 'native-acp-review.json'),
         JSON.stringify({ schemaVersion: 1, deviceId: 'worker-11111111-2222-3333-4444-555555555555', executors: [], scopes: [] }),
-        'utf8',
+        { encoding: 'utf8', mode: 0o600 },
       );
       expect(resolveHostDeviceId({ hostId: 'host_fallback', homeDir: workerHome, env: {} })).toBe('worker-11111111-2222-3333-4444-555555555555');
       expect(resolveHostDeviceId({ hostId: 'host_fallback', homeDir: workerHome, env: { XPOD_DEVICE_ID: 'env_override' } })).toBe('env_override');
@@ -1136,4 +1136,189 @@ describe('harness-balanced multi-scanner selection', () => {
       'antigravity-4',
     ]);
   });
+});
+
+
+describe('host device identity discovery', () => {
+  const resolve = (env: Record<string, string | undefined> = {}, explicitDeviceId?: string) =>
+    resolveHostDeviceId({ hostId: 'host_fallback', homeDir: tempHome, env, explicitDeviceId });
+  const review = async (deviceId = 'worker-fixture') => {
+    const root = path.join(tempHome, '.xpod', 'worker');
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    await writeFile(path.join(root, 'native-acp-review.json'), JSON.stringify({
+      schemaVersion: 1, deviceId, executors: [], scopes: [],
+    }), { mode: 0o600 });
+    return root;
+  };
+  const deviceFile = async (root: string, id: string) => {
+    await mkdir(root, { recursive: true });
+    await writeFile(path.join(root, '.device-id'), id);
+  };
+
+  it('finds the default runner and honors XPOD_NODE_ID before its persisted id', async () => {
+    await deviceFile(path.join(tempHome, '.xpod', 'runner'), 'runner-fixture');
+    expect(resolve()).toBe('runner-fixture');
+    expect(resolve({ XPOD_NODE_ID: 'node-env-fixture' })).toBe('node-env-fixture');
+  });
+
+  it('selects only the explicit runner data root, without borrowing another runtime identity', async () => {
+    await review();
+    await writeJson(path.join(tempHome, '.xpod', 'device.json'), { deviceId: 'legacy-fixture' });
+    const dataDir = path.join(tempHome, 'custom-runner');
+    await deviceFile(dataDir, 'custom-runner-fixture');
+    expect(resolve({ XPOD_RUNNER_DATA_DIR: dataDir })).toBe('custom-runner-fixture');
+    expect(() => resolve({ XPOD_RUNNER_DATA_DIR: path.join(tempHome, 'missing-runner') })).toThrow();
+  });
+
+  it('uses only the selected provider setup nodeId ahead of the runner id', async () => {
+    const dataDir = path.join(tempHome, '.xpod', 'runner');
+    await deviceFile(dataDir, 'persisted-fixture');
+    await writeJson(path.join(dataDir, '.xpod-cloud-registration.json'), {
+      local: { nodeId: 'local-fixture' }, other: { nodeId: 'other-fixture' },
+    });
+    expect(resolve()).toBe('local-fixture');
+    expect(resolve({ XPOD_PROVIDER_ID: 'other' })).toBe('other-fixture');
+    const setup = path.join(tempHome, 'custom-setup.json');
+    await writeJson(setup, { selected: { nodeId: 'custom-fixture' } });
+    expect(resolve({ XPOD_LOCAL_SETUP_PATH: setup, XPOD_PROVIDER_ID: 'selected' })).toBe('custom-fixture');
+  });
+
+  it('matches worker review precedence over its own fallback id', async () => {
+    const root = await review();
+    await deviceFile(root, 'worker-old-fallback');
+    expect(resolve()).toBe('worker-fixture');
+    await rm(path.join(root, 'native-acp-review.json'));
+    expect(resolve()).toBe('worker-old-fallback');
+  });
+
+  for (const filename of ['device.json', 'identity.json']) {
+    it(`reports ambiguous ${filename} and worker identities instead of silently retargeting`, async () => {
+      await review();
+      await writeJson(path.join(tempHome, '.xpod', filename), { deviceId: 'legacy-fixture' });
+      expect(() => resolve()).toThrow(/ambiguous/i);
+      expect(resolve({}, 'explicit-fixture')).toBe('explicit-fixture');
+      expect(resolve({ XPOD_DEVICE_ID: 'env-fixture' })).toBe('env-fixture');
+    });
+  }
+
+  it('rejects competing default runtimes but accepts matching candidate identities', async () => {
+    await review();
+    await deviceFile(path.join(tempHome, '.xpod', 'runner'), 'runner-fixture');
+    expect(() => resolve()).toThrow(/ambiguous/i);
+    await deviceFile(path.join(tempHome, '.xpod', 'runner'), 'worker-fixture');
+    await writeJson(path.join(tempHome, '.xpod', 'device.json'), { nodeId: 'worker-fixture' });
+    expect(resolve()).toBe('worker-fixture');
+  });
+
+  for (const content of ['{', '{}', '{"schemaVersion":1,"nodeId":"wrong-field","scopes":[],"executors":[]}', '{"schemaVersion":2,"deviceId":"wrong-version","scopes":[],"executors":[]}']) {
+    it(`does not silently fall back from invalid worker review ${content}`, async () => {
+      const root = await review();
+      await writeFile(path.join(root, 'native-acp-review.json'), content);
+      await writeJson(path.join(tempHome, '.xpod', 'device.json'), { deviceId: 'legacy-fixture' });
+      expect(() => resolve()).toThrow();
+      expect(resolve({}, 'override')).toBe('override');
+    });
+  }
+
+  it('keeps separate homes separate and never borrows another provider identity', async () => {
+    await review();
+    const otherHome = path.join(tempHome, 'other-home');
+    await deviceFile(path.join(otherHome, '.xpod', 'runner'), 'other-device');
+    expect(resolveHostDeviceId({ hostId: 'other-host', homeDir: otherHome, env: {} })).toBe('other-device');
+    const runnerRoot = path.join(tempHome, '.xpod', 'runner');
+    await writeJson(path.join(runnerRoot, '.xpod-cloud-registration.json'), { other: { nodeId: 'other-provider' } });
+    expect(resolve()).toBe('worker-fixture');
+  });
+
+  it('stops ambiguous sync before scanning, authentication, or network access', async () => {
+    await review();
+    await writeJson(path.join(tempHome, '.xpod', 'device.json'), { deviceId: 'legacy-fixture' });
+    let calls = 0;
+    await expect(executeSessionsSync({
+      homeDir: tempHome, env: {},
+      registry: new HostHarnessScannerRegistry().register({
+        id: 'fixture', displayName: 'Fixture', resumable: false, scan: async () => { calls++; return []; },
+      }),
+      requireAuthContextImpl: async () => { calls++; return fakeAuth(); },
+      fetchImpl: async () => { calls++; return new Response('{}'); },
+    })).rejects.toThrow(/ambiguous/i);
+    expect(calls).toBe(0);
+  });
+
+  it('rejects public or linked review files just as the worker does', async () => {
+    const root = await review();
+    const file = path.join(root, 'native-acp-review.json');
+    await chmod(file, 0o644);
+    expect(() => resolve()).toThrow();
+    await chmod(file, 0o600);
+    await chmod(root, 0o755);
+    expect(() => resolve()).toThrow();
+    await chmod(root, 0o700);
+    await rm(file);
+    const elsewhere = path.join(tempHome, 'review.json');
+    await writeFile(elsewhere, JSON.stringify({schemaVersion: 1, deviceId: 'linked', scopes: [], executors: []}), {mode: 0o600});
+    await symlink(elsewhere, file);
+    expect(() => resolve()).toThrow();
+  });
+});
+
+describe('Codex event field fallback before injected content filtering', () => {
+  for (const message of ['', '   ', 42, { unexpected: 'object' }, null]) {
+    for (const alternative of ['text', 'content']) {
+      it(`preserves valid ${alternative} when message is ${JSON.stringify(message)}`, async () => {
+        await writeJsonl(path.join(tempHome, '.codex', 'sessions', 'rollout-fields.jsonl'), [
+          { type: 'session_meta', payload: { id: 'fields', cwd: '/work/project' } },
+          { type: 'event_msg', payload: { type: 'user_message', message, [alternative]: 'Valid fallback task' } },
+        ]);
+        const { sessions } = await executeSessionsScan({ homeDir: tempHome, harness: 'codex', withMessages: true });
+        expect(sessions).toHaveLength(1);
+        expect(sessions[0].messages?.[0].content).toBe('Valid fallback task');
+      });
+    }
+  }
+
+  it('filters the chosen injected field without reviving a later mirror', async () => {
+    await writeJsonl(path.join(tempHome, '.codex', 'sessions', 'rollout-injected.jsonl'), [
+      { type: 'session_meta', payload: { id: 'injected', cwd: '/work/project' } },
+      { type: 'event_msg', payload: { type: 'user_message', message: '# AGENTS.md instructions\nInjected', text: 'Must not revive' } },
+      { type: 'event_msg', payload: { type: 'user_message', message: 'Real task', text: 'Must not replace' } },
+    ]);
+    const { sessions } = await executeSessionsScan({ homeDir: tempHome, harness: 'codex', withMessages: true });
+    expect(sessions[0].messages?.map(message => message.content)).toEqual(['Real task']);
+  });
+});
+
+describe('identity/scanner r2 regressions', () => {
+  for (const [content, expected] of [
+    [['Task'], 'Task'],
+    [[{ type: 'output_text', text: 'Task' }], 'Task'],
+    [['First', { type: 'input_text', text: 'Second' }], 'First\n\nSecond'],
+    [['# AGENTS.md instructions\nInjected', { type: 'output_text', text: 'Task' }], 'Task'],
+  ] as Array<[unknown, string]>) {
+    it(`preserves supported event content ${JSON.stringify(content)}`, async () => {
+      await writeJsonl(path.join(tempHome, '.codex', 'sessions', 'rollout-r2.jsonl'), [
+        { type: 'session_meta', payload: { id: 'r2', cwd: '/work/project' } },
+        { type: 'event_msg', payload: { type: 'user_message', content } },
+      ]);
+      const { sessions } = await executeSessionsScan({homeDir: tempHome, harness: 'codex', withMessages: true});
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0].messages?.map(message => message.content)).toEqual([expected]);
+    });
+  }
+  for (const state of ['corrupt', 'directory', 'unreadable']) {
+    it(`blocks ${state} selected setup instead of falling back to persisted id`, async () => {
+      const root = path.join(tempHome, 'runner');
+      await mkdir(root);
+      await writeFile(path.join(root, '.device-id'), 'must-not-borrow');
+      const setup = path.join(root, '.xpod-cloud-registration.json');
+      if (state === 'directory') await mkdir(setup);
+      else await writeFile(setup, state === 'corrupt' ? '{' : '{"local":{"nodeId":"configured"}}');
+      if (state === 'unreadable') await chmod(setup, 0o000);
+      try {
+        expect(() => resolveHostDeviceId({hostId: 'host', homeDir: tempHome, env: { XPOD_RUNNER_DATA_DIR: root }})).toThrow();
+      } finally {
+        if (state === 'unreadable') await chmod(setup, 0o600);
+      }
+    });
+  }
 });

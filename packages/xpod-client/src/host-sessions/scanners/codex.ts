@@ -46,10 +46,7 @@ function extractCodexUserText(content: unknown): string {
   if (!Array.isArray(content)) return '';
   const parts: string[] = [];
   for (const block of content) {
-    if (!isRecord(block)) continue;
-    const type = asNonEmptyString(block.type);
-    if (type && type !== 'input_text' && type !== 'text') continue;
-    const text = typeof block.text === 'string' ? block.text.trim() : '';
+    const text = extractTextFromContent([block]);
     if (!text || INJECTED_USER_BLOCK_RE.test(text)) continue;
     parts.push(text);
   }
@@ -175,7 +172,9 @@ export class CodexSessionScanner implements HostHarnessSessionScanner {
         if (eventType !== 'user_message' && eventType !== 'agent_message') continue;
         const role = eventType === 'user_message' ? 'user' : 'assistant';
         const content = role === 'user'
-          ? extractCodexUserText(payload.message ?? payload.text ?? payload.content)
+          ? extractCodexUserText(asNonEmptyString(payload.message)
+            ?? asNonEmptyString(payload.text)
+            ?? payload.content)
           : (asNonEmptyString(payload.message)
             ?? asNonEmptyString(payload.text)
             ?? extractTextFromContent(payload.content));

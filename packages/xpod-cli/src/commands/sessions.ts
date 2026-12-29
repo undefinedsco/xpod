@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -44,6 +44,7 @@ import {
   type HostSessionWorkerJobEvent,
 } from '../lib/host-sessions';
 import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output';
+import { resolveLocalSetupPath, resolveLocalSetupProviderId } from '../../../../src/provision/LocalProvisionState';
 
 const HOST_SESSIONS_SYNC_PATH = '/api/host-sessions/sync';
 const HOST_SESSIONS_LIST_PATH = '/api/host-sessions';
@@ -187,26 +188,99 @@ export function resolveHostDeviceId(options: {
   const env = options.env ?? process.env;
   const fromEnv = env.XPOD_DEVICE_ID?.trim();
   if (fromEnv) return fromEnv;
+  // An explicit runner node ID has the same precedence as startHeadlessRunner.
+  const nodeId = env.XPOD_NODE_ID?.trim();
+  if (nodeId) return nodeId;
   const homeDir = options.homeDir?.trim() || os.homedir();
-  const candidates = [
-    path.join(homeDir, '.xpod', 'device.json'),
-    path.join(homeDir, '.xpod', 'identity.json'),
-    path.join(homeDir, '.xpod', 'worker', 'native-acp-review.json'),
-  ];
-  for (const filePath of candidates) {
+  const text = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.trim() ? value.trim() : undefined;
+  const object = (value: unknown): Record<string, unknown> | undefined =>
+    value !== null && typeof value === 'object' && !Array.isArray(value)
+      ? value as Record<string, unknown> : undefined;
+  const invalid = (source: string): CliCommandError => new CliCommandError(
+    'invalid_device_identity',
+    `Cannot read a valid device identity from ${source}. Select the intended runtime with --device-id.`,
+    2,
+  );
+  const read = (filePath: string, privateReview = false): string | undefined => {
     try {
-      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>;
-      if (typeof parsed.deviceId === 'string' && parsed.deviceId.trim()) {
-        return parsed.deviceId.trim();
+      if (!privateReview) return readFileSync(filePath, 'utf8');
+      // Match the worker's private-file boundary. This reads identity only;
+      // it does not approve executors, account scopes, or delivery authority.
+      const uid = process.getuid?.();
+      if (uid === undefined || !constants.O_NOFOLLOW) return undefined;
+      const directory = lstatSync(path.dirname(filePath));
+      if (!directory.isDirectory()) throw invalid(filePath);
+      const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = fstatSync(fd);
+        if (directory.uid !== uid || (directory.mode & 0o077) !== 0 ||
+            !stat.isFile() || stat.uid !== uid || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 ||
+            stat.size === 0 || stat.size > 64 * 1024) throw invalid(filePath);
+        const buffer = Buffer.alloc(64 * 1024 + 1);
+        const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
+        if (bytesRead !== stat.size) throw invalid(filePath);
+        return buffer.subarray(0, bytesRead).toString('utf8');
+      } finally {
+        closeSync(fd);
       }
-      if (typeof parsed.nodeId === 'string' && parsed.nodeId.trim()) {
-        return parsed.nodeId.trim();
-      }
-    } catch {
-      // Optional local Xpod device config may not exist.
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw invalid(filePath);
     }
+  };
+  const readJson = (filePath: string, privateReview = false): Record<string, unknown> | undefined => {
+    const raw = read(filePath, privateReview);
+    if (raw === undefined) return undefined;
+    try {
+      const parsed = object(JSON.parse(raw));
+      if (!parsed) throw invalid(filePath);
+      return parsed;
+    } catch {
+      throw invalid(filePath);
+    }
+  };
+
+  // Runner precedence mirrors loadRuntimeIdentity without generating an ID or
+  // changing registration state. Only the selected provider contributes an ID.
+  const runnerRoot = path.resolve(env.XPOD_RUNNER_DATA_DIR ?? path.join(homeDir, '.xpod', 'runner'));
+  const setupPath = resolveLocalSetupPath(env.XPOD_LOCAL_SETUP_PATH, runnerRoot);
+  // Read once and preserve errors: the runtime's permissive provisioning reader
+  // would hide corrupt/inaccessible setup and silently switch routing identities.
+  const setup = readJson(setupPath);
+  const providerState = setup?.[resolveLocalSetupProviderId(env.XPOD_PROVIDER_ID)];
+  if (providerState !== undefined && !object(providerState)) throw invalid(setupPath);
+  const configuredNodeId = object(providerState)?.nodeId;
+  if (configuredNodeId !== undefined && !text(configuredNodeId)) throw invalid(setupPath);
+  const runnerId = text(configuredNodeId)
+    ?? text(read(path.join(runnerRoot, '.device-id')));
+  if (env.XPOD_RUNNER_DATA_DIR !== undefined || env.XPOD_LOCAL_SETUP_PATH?.trim()) {
+    if (!runnerId) throw invalid(runnerRoot);
+    return runnerId;
   }
-  return options.hostId;
+
+  const candidates: Array<{ source: string; id: string }> = [];
+  if (runnerId) candidates.push({ source: runnerRoot, id: runnerId });
+  const workerRoot = path.join(homeDir, '.xpod', 'worker');
+  const reviewPath = path.join(workerRoot, 'native-acp-review.json');
+  const review = readJson(reviewPath, true);
+  if (review && (review.schemaVersion !== 1 || !text(review.deviceId) || review.deviceId !== text(review.deviceId) ||
+      !Array.isArray(review.executors) || !Array.isArray(review.scopes))) throw invalid(reviewPath);
+  // The worker's reviewed ID supersedes its own .device-id fallback, not IDs
+  // from other runtimes that happen to share the same home directory.
+  const workerId = review ? text(review.deviceId) : text(read(path.join(workerRoot, '.device-id')));
+  if (workerId) candidates.push({ source: workerRoot, id: workerId });
+  for (const filename of ['device.json', 'identity.json']) {
+    const source = path.join(homeDir, '.xpod', filename);
+    const parsed = readJson(source);
+    const id = text(parsed?.deviceId) ?? text(parsed?.nodeId);
+    if (id) candidates.push({ source, id });
+  }
+  if (new Set(candidates.map(candidate => candidate.id)).size > 1) {
+    throw new CliCommandError('ambiguous_device_identity',
+      `Ambiguous device identity across ${candidates.map(candidate => candidate.source).join(', ')}. Select the intended runtime with --device-id.`, 2);
+  }
+  return candidates[0]?.id ?? options.hostId;
 }
 
 export function deriveHostId(hostname: string, username?: string): string {
