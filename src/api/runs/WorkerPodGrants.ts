@@ -47,6 +47,8 @@ export interface PodGrantRecord {
   readonly decisionBy: string;
   readonly decisionRole: string;
   readonly riskCeiling?: string;
+  /** The one assistant this grant was given to; absent when it applies to every assistant. */
+  readonly agent?: string;
   readonly revoked: boolean;
 }
 
@@ -78,13 +80,26 @@ export function parsePodGrantRows(rows: unknown): PodGrantRecord[] {
     const row = entry as Record<string, unknown>;
     const risk = row.riskCeiling;
     if (risk !== undefined && risk !== null && typeof risk !== 'string') throw new Error('A Pod grant risk ceiling is not text');
+    const agent = grantedAgent(row.context);
     return {
       iri: text(row.iri), target: text(row.target), action: text(row.action), effect: text(row.effect),
       decisionBy: text(row.decisionBy), decisionRole: text(row.decisionRole),
       ...(typeof risk === 'string' && { riskCeiling: risk }),
+      ...(agent && { agent }),
       revoked: isRevoked(row.revokedAt),
     };
   });
+}
+
+/** Clients record a grant given to one assistant as `{ "agent": "<IRI>" }` in its context; other context is free text. */
+function grantedAgent(context: unknown): string | undefined {
+  if (typeof context !== 'string') return undefined;
+  try {
+    const agent = (JSON.parse(context) as { agent?: unknown } | null)?.agent;
+    return typeof agent === 'string' && agent.trim() ? agent.trim() : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function text(value: unknown): string {
@@ -104,7 +119,8 @@ function isRevoked(value: unknown): boolean {
  *
  * A grant covers an action when it is an unrevoked `allow` decided by the
  * owner in person (`decisionRole` human) for exactly one of the targets, and
- * its risk ceiling, when it has one, is not below the action's risk. Any
+ * its risk ceiling, when it has one, is not below the action's risk. A grant
+ * given to one named assistant does not cover Workers. Any
  * unrevoked `deny` for the same target and action refuses the operation, whoever
  * decided it. Nothing else matches: no other effect, role or ceiling value.
  */
@@ -116,7 +132,7 @@ export function matchPodGrants(rows: readonly PodGrantRecord[], query: PodGrantQ
     const { action: iri, risk } = WORKER_ACTION_CLASSES[action];
     const named = rows.filter(row => !row.revoked && row.action === iri && query.targets.includes(row.target));
     if (named.some(row => row.effect === POD_GRANT_DENY)) return undefined;
-    const allowing = named.filter(row => row.effect === POD_GRANT_ALLOW && row.decisionBy === query.owner &&
+    const allowing = named.filter(row => row.effect === POD_GRANT_ALLOW && !row.agent && row.decisionBy === query.owner &&
       row.decisionRole === POD_GRANT_HUMAN_ROLE && withinCeiling(row.riskCeiling, risk)).map(row => row.iri).sort();
     if (allowing.length === 0) return undefined;
     found.push({ grant: allowing[0], action });

@@ -358,7 +358,8 @@ export function withRoutineWorkspaceApprovals(bridge: AcpPermissionBridge, roots
       const decision = request.outerSandbox === true ? classifyRoutineToolCall(request.toolCall, roots) : NOT_ROUTINE;
       if (decision.routine && routineScopeCovers(scope, decision.grants) && allow.length === 1 && !signal.aborted) {
         const evidence = await podEvidence(decision.grants, podGrants, signal);
-        if (evidence && !signal.aborted) {
+        // Reading the Pod takes time, in which the path may have come to lead elsewhere: judge the call again.
+        if (evidence && !signal.aborted && sameDecision(decision, classifyRoutineToolCall(request.toolCall, roots))) {
           const toolCallId = isRecord(request.toolCall) && typeof request.toolCall.toolCallId === 'string'
             ? request.toolCall.toolCallId : undefined;
           audit({ rule: decision.rule, operation: decision.operation, ...(toolCallId && { toolCallId }),
@@ -370,6 +371,10 @@ export function withRoutineWorkspaceApprovals(bridge: AcpPermissionBridge, roots
     },
     ...(bridge.responseWritten && { responseWritten: bridge.responseWritten.bind(bridge) }),
   };
+}
+
+function sameDecision(before: RoutineDecision, now: RoutineDecision): boolean {
+  return JSON.stringify(before) === JSON.stringify(now);
 }
 
 /** What the Pod says about one operation: the covering grants, none needed, or `undefined` (ask). */

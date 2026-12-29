@@ -35,12 +35,16 @@ describe('matching Pod grants', () => {
     ['a system decision', { decisionRole: 'system' }],
     ['a risk ceiling below the operation', { riskCeiling: 'low' }],
     ['an unknown risk ceiling', { riskCeiling: 'extreme' }],
+    ['a grant given to one named assistant', { context: '{"agent":"https://pod.example/agents/a"}' }],
   ])('does not match %s', (_label, patch) => {
     expect(matchPodGrants(records(row(patch)), query())).toBeUndefined();
   });
 
   it('treats an absent risk ceiling as no ceiling and accepts a ceiling at or above the risk', () => {
     expect(matchPodGrants(records(row({ riskCeiling: undefined })), query())).toBeDefined();
+    for (const context of [ null, '', 'free text', '{"linx":1}', '{"agent":" "}' ]) {
+      expect(matchPodGrants(records(row({ context })), query()), String(context)).toBeDefined();
+    }
     expect(matchPodGrants(records(row({ riskCeiling: 'high' })), query())).toBeDefined();
     expect(matchPodGrants(records(row({ riskCeiling: 'low', action: WorkerAction.READ })), query(['read']))).toBeDefined();
     expect(matchPodGrants(records(row({ riskCeiling: 'low', action: WorkerAction.TEST })), query(['test']))).toBeUndefined();

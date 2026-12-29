@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { AcpPermissionBridge, AcpPermissionRequest } from '../../src/api/chatkit/runtime/AcpAgentRuntime';
@@ -61,6 +61,23 @@ function build(scope: RoutineWorkspaceScope | undefined, podGrants: PodGrantChec
 }
 
 describe('free of questions only while the device ceiling and the Pod grant both allow it', () => {
+  it('asks when the path starts leading outside while the Pod is being read', async () => {
+    const target = path.join(base, 'workspace', 'swap');
+    await mkdir(target);
+    try {
+      const f = build(everything, async actions => {
+        await rm(target, { recursive: true });
+        await symlink(path.join(base, 'home'), target);
+        return actions.map(action => ({ grant: 'g', action }));
+      });
+      const call = { toolCallId: 'call-4', title: 'write', kind: 'other', rawInput: { file_path: 'swap/x.ts', content: 'x' } };
+      await expect(f.bridge.requestPermission(request(call), signal)).resolves.toEqual(asked);
+      expect(f.audit).not.toHaveBeenCalled();
+    } finally {
+      await rm(target, { recursive: true, force: true });
+    }
+  });
+
   it('answers when every condition holds', async () => {
     const check = vi.fn(grantsFor('read', 'edit', 'test'));
     const f = build(everything, check);
