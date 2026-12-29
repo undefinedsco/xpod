@@ -314,17 +314,26 @@ describe('installed durable workspace read', () => {
     const thread = threadFor(scope.podIri);
     /** The URLs the installed tool asked the authenticated transport to open. */
     const podRequests: string[] = [];
+    const notificationTicketRequests: Array<{ url: string; method?: string }> = [];
     const grants: unknown[] = [];
+    const notificationTicketUrl = new URL('/v1/notifications/tickets', scope.podIri).href;
     const podAccess: PodAccessFetchProvider = {
       async getPodFetch(owner: string, context?: PodAccessRequestContext) {
         expect(owner).toBe(scope.webId);
-        // The installed transport forwards the device's frozen task grant; the
-        // tool never holds, copies or replays a bearer token itself.
-        grants.push(context?.taskCredential);
         return async (input, init) => {
-          podRequests.push(String(input));
+          const url = String(input);
+          if (url === notificationTicketUrl) {
+            expect(init?.method).toBe('POST');
+            expect(context?.taskCredential).toEqual({ credentialRef: 'fixture-grant', version: 1 });
+            notificationTicketRequests.push({ url, method: init?.method });
+            return new Response('Not Found', { status: 404 });
+          }
+          // The installed transport forwards the device's frozen task grant; the
+          // tool never holds, copies or replays a bearer token itself.
+          grants.push(context?.taskCredential);
+          podRequests.push(url);
           expect(new Headers(init?.headers).get('authorization')).toBeNull();
-          return fetch(String(input), init);
+          return fetch(url, init);
         };
       },
     };
@@ -393,6 +402,7 @@ describe('installed durable workspace read', () => {
       expect(read).toContain('"mediaType":"text/markdown"');
       expect(read).toContain('"truncated":false');
       expect(podRequests).toEqual([`${workspace}notes/plan.md`]);
+      expect(notificationTicketRequests.every(req => req.method === 'POST' && req.url === notificationTicketUrl)).toBe(true);
       expect(grants).toEqual([{ credentialRef: 'fixture-grant', version: 1 }]);
       expect(pod.requests).toHaveLength(1);
       expect(pod.requests[0]).toMatchObject({ method: 'GET', authorization: null });
