@@ -3,6 +3,7 @@ import { HttpHandler, type HttpHandlerInput } from '@solid/community-server';
 import { logContext } from '../logging/LogContext';
 import { lockContext } from '../util/LockContext';
 import { metadataRequestContext } from '../storage/MetadataRequestContext';
+import { createRequestDisconnectedGuard } from './requestDisconnected';
 import crypto from 'node:crypto';
 
 /**
@@ -36,10 +37,11 @@ export class TracingHandler extends HttpHandler {
     // Enter logging context for this request
     logContext.enterWith({ requestId });
     lockContext.enterWith(new Map());
+    const disconnectGuard = createRequestDisconnectedGuard(input.request, input.response);
     metadataRequestContext.enterWith({
       metadataCache: new Map(),
       authorizationDataCache: new Map(),
-      disconnected: () => input.request.aborted || input.response.destroyed,
+      disconnected: disconnectGuard.disconnected,
     });
 
     // Register finish listener to log completion
