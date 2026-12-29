@@ -49,6 +49,7 @@ describe('CSS locking policy', () => {
     const finalizer = config['@graph'].find((entry) =>
       entry.overrideInstance?.['@id'] === 'urn:solid-server:default:CleanupFinalizer');
     expect(finalizer?.overrideParameters?.handlers).toEqual([
+      'urn:undefineds:xpod:ResourceChangeBridgeListener',
       'urn:undefineds:xpod:PodLifecycleLocker',
       'urn:solid-server:default:ResourceLocker',
       'urn:undefineds:xpod:SolidRdfDataAccessor',

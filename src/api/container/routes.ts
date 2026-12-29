@@ -466,6 +466,8 @@ function registerSharedRoutes(
   const notificationOrigin = config.publicUrl ?? config.solidBaseUrl ?? process.env.CSS_BASE_URL ?? `http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${config.port}`;
   registerDeviceNotificationRuntime(server, {
     origin: notificationOrigin,
+    redisUrl: config.redisUrl,
+    internalAuthSecret: config.gatewayAdminProxyAuthSecret,
     authorizeTopic: createOwnerOnlyNotificationTopicAuthorizer(notificationOrigin),
   });
   registerSystemNotificationRoutes(server, {

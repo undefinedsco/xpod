@@ -5,6 +5,7 @@ import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { SqliteDatabase } from '../../storage/SqliteRuntime';
 import { createServerSolidFsPodRequest, solidAuthFromContext } from '../../solidfs/PodSolidFsHttpClient';
+import { DeviceNotificationClient } from '../../notifications/DeviceNotificationClient';
 import type { Models } from '@earendil-works/pi-ai';
 import sdk from '@earendil-works/pi-durable/package.json';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/normalizeVerifiedPodRoot';
@@ -169,6 +170,34 @@ export async function openPiDurableDevice(options: DurableDeviceOptions): Promis
             signal.throwIfAborted();
             return context && pod.isProjectedRunCancellationRequested(runId, { ...scope, attemptId }, context, signal);
           },
+          ...(podRequest ? {
+            notifications: {
+              connect(onWake: () => void) {
+                const origin = new URL(root).origin;
+                const client = new DeviceNotificationClient({
+                  origin,
+                  deviceSessionId: `pi-device:${scope.deviceId}`,
+                  topics: [
+                    new URL('.data/approvals/', root).href,
+                    new URL('.data/task/', root).href,
+                    new URL('.data/chat/', root).href,
+                  ],
+                  logger: options.logger,
+                  fetch: async () => {
+                    const context = await options.resolvePodContext(AbortSignal.timeout(10_000));
+                    if (!context) return undefined;
+                    return (async (input: string | URL | Request, init?: RequestInit) => {
+                      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+                      return await podRequest(url, init ?? {}, context);
+                    }) as typeof fetch;
+                  },
+                  onEvent: () => onWake(),
+                });
+                client.start();
+                return { close: () => client.close() };
+              },
+            },
+          } : {}),
         };
       },
     }, BACKGROUND_CONTEXT);
