@@ -106,6 +106,7 @@
 跨仓库核查识别的 6 项冲突/张力，已于 **2026-12-27** 由产品负责人全部拍板定案，后续 `xpod` / `LinX` / `@undefineds.co/models` 实现与文档清理均以此为准：
 
 1. **保留本机 `routine` + 外层 OS 沙箱探测通过的零等待直通边界**（独立于 `auto-judge` 反悔窗口）。
+   > **已由 2026-12-29 的决定取代**：`routine` 改为设备上限，须与 Pod 授权同时满足才免问，见 [`worker-workspace-and-permissions.md`](worker-workspace-and-permissions.md) §3。实现合入前，运行时仍按本条执行。
    - 仅限同时满足「机主在本机设备审批文件显式声明 `routine`」且「运行时探测证实外层 OS 沙箱边界有效」的工作区内确定性操作（见 [`docs/external-agent-executors.md`](external-agent-executors.md) §3.4、`src/api/runs/RoutineWorkspaceApprovals.ts`），可直接回复 `allow_once`，不进入 `auto-judge` 10 分钟等待窗口。
    - 其余需要审批的请求继续统一走 §2.1–2.2 的 Grant + `auto-judge` 流程。
 2. **废除 `LinX` `auto-mode.ts` 本地 fallback `reactionWindowMs: 0`**。

@@ -1,8 +1,8 @@
 # Worker 工作区与权限的统一管理
 
-> 状态：**设计稿，待确认**。日期：2026-12-29。
+> 状态：**设计已获用户同意（2026-12-29），尚未实现**。
 > 范围：所有执行 Xpod 任务的 harness，不只 Claude。
-> 确认后需同步修订 [`autonomy-approval-and-decision-model.md`](autonomy-approval-and-decision-model.md) §2.4 第 1 条（保留本机 `routine` 直通）。
+> 本文取代 [`autonomy-approval-and-decision-model.md`](autonomy-approval-and-decision-model.md) §2.4 第 1 条（保留本机 `routine` 直通）。实现合入前，运行时仍按旧规则执行。
 
 ## 1. 目标
 
