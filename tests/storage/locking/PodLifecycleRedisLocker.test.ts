@@ -231,7 +231,7 @@ describe('PodLifecycleRedisLocker with isolated Redis', () => {
     }
   });
 
-  it.each(['read', 'write'] as const)('keeps ordinary and %s lifecycle locks persistent without renewal and blocks an opposing writer', async (mode) => {
+  it.each(['read', 'write'] as const)('keeps ordinary writer locks fenced with TTL while %s lifecycle barriers stay persistent', async (mode) => {
     const prefix = `${randomUUID()}:`;
     const first = makeLocker(prefix); const second = makeLocker(prefix);
     const ordinary = new UrlAwareRedisLocker({ redisClient, namespacePrefix: `${prefix}ordinary:` });
@@ -240,7 +240,9 @@ describe('PodLifecycleRedisLocker with isolated Redis', () => {
     const identifier = { path: 'urn:owned-test:pod' };
     await ordinary.acquire(identifier);
     const ordinaryKey = `${prefix}ordinary:__XPOD_OWNER_LOCK__resource:${identifier.path}`;
-    expect(await client.pttl(ordinaryKey)).toBe(-1);
+    const ordinaryPttl = await client.pttl(ordinaryKey);
+    expect(ordinaryPttl).toBeGreaterThan(0);
+    expect(ordinaryPttl).toBeLessThanOrEqual(ordinary.writerLeaseTtlMs);
     const entered = deferred(); const release = hold();
     const action = async (maintain: () => void) => { maintain(); entered.resolve(); await release.promise; return 'finished'; };
     const held = mode === 'read' ? first.withReadLock(identifier, action) : first.withWriteLock(identifier, action);
@@ -252,7 +254,7 @@ describe('PodLifecycleRedisLocker with isolated Redis', () => {
     const writer = second.withWriteLock(identifier, async () => { writerEntered = true; });
     operations.push(writer);
     await delay(1_200);
-    expect(await client.pttl(ordinaryKey)).toBe(-1);
+    expect(await client.pttl(ordinaryKey)).toBeGreaterThan(0);
     expect(await client.pttl(key)).toBe(-1);
     expect(writerEntered).toBe(false);
     release.resolve();
@@ -262,6 +264,52 @@ describe('PodLifecycleRedisLocker with isolated Redis', () => {
     expect(await client.exists(key)).toBe(0);
     await ordinary.release(identifier);
     expect(await client.exists(ordinaryKey)).toBe(0);
+  });
+
+  it('issues monotonic fencing tokens, renews healthy slow writers, and auto-expires crashed writers after TTL', async () => {
+    const prefix = `${randomUUID()}:`;
+    const { getActiveFencingLease } = await import('../../../src/storage/locking/FencingToken');
+    const locker = new UrlAwareRedisLocker({
+      redisClient,
+      namespacePrefix: prefix,
+      fencingEnabled: true,
+      writerLeaseTtlMs: 300,
+      attemptSettings_retryDelay: 10,
+      attemptSettings_retryJitter: 0,
+    });
+    lockers.push(locker);
+    await locker.initialize();
+    const id = { path: 'https://example.test/fenced.ttl' };
+    const lockKey = `${prefix}__XPOD_OWNER_LOCK__rw:${id.path}`;
+
+    const tokens: bigint[] = [];
+    await locker.withWriteLock(id, async () => {
+      const lease = getActiveFencingLease();
+      expect(lease).toBeDefined();
+      tokens.push(lease!.token);
+      // Wait past initial TTL (300ms): heartbeat renewal (every 100ms) keeps the lock alive.
+      await delay(500);
+      expect(lease!.expired).toBe(false);
+      expect(await client.pttl(lockKey)).toBeGreaterThan(0);
+    });
+    expect(await client.exists(lockKey)).toBe(0);
+
+    await locker.withWriteLock(id, async () => {
+      tokens.push(getActiveFencingLease()!.token);
+    });
+    expect(tokens[1]).toBeGreaterThan(tokens[0]);
+
+    // Simulate a SIGKILL/OOM-crashed owner: key exists with bounded TTL and no renewal.
+    await client.hset(lockKey, 'writer', 'dead-owner-uuid');
+    await client.pexpire(lockKey, 150);
+    await delay(220);
+    expect(await client.exists(lockKey)).toBe(0);
+
+    // New healthy writer acquires cleanly after expiry with a strictly higher fencing token.
+    await locker.withWriteLock(id, async () => {
+      tokens.push(getActiveFencingLease()!.token);
+    });
+    expect(tokens[2]).toBeGreaterThan(tokens[1]);
   });
 
   it('does not clear another process lock on initialize or finalize, and waits for its own callback before shutdown', async () => {

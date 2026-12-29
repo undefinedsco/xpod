@@ -153,15 +153,24 @@
       "identifierStrategy": { "@id": "urn:solid-server:default:IdentifierStrategy" }
     },
     {
-      "comment": "Override: ResourceStore 使用 RDF authority accessor",
+      "comment": "ResourceStore backend 使用 RDF authority accessor",
+      "@id": "urn:undefineds:xpod:SparqlResourceStoreBackend",
+      "@type": "SparqlUpdateResourceStore",
+      "identifierStrategy": { "@id": "urn:solid-server:default:IdentifierStrategy" },
+      "auxiliaryStrategy": { "@id": "urn:solid-server:default:AuxiliaryStrategy" },
+      "metadataStrategy": { "@id": "urn:solid-server:default:MetadataStrategy" },
+      "accessor": { "@id": "urn:undefineds:xpod:MixDataAccessor" }
+    },
+    {
+      "comment": "Override: 包装 ObservableResourceStore 以向 API DeviceNotificationRuntime 转发资源变更",
       "@type": "Override",
       "overrideInstance": { "@id": "urn:solid-server:default:ResourceStore_Backend" },
       "overrideParameters": {
-        "@type": "SparqlUpdateResourceStore",
-        "identifierStrategy": { "@id": "urn:solid-server:default:IdentifierStrategy" },
-        "auxiliaryStrategy": { "@id": "urn:solid-server:default:AuxiliaryStrategy" },
-        "metadataStrategy": { "@id": "urn:solid-server:default:MetadataStrategy" },
-        "accessor": { "@id": "urn:undefineds:xpod:MixDataAccessor" }
+        "@type": "ObservableResourceStore",
+        "source": { "@id": "urn:undefineds:xpod:SparqlResourceStoreBackend" },
+        "options_listeners": [
+          { "@id": "urn:undefineds:xpod:ResourceChangeBridgeListener" }
+        ]
       }
     },
     {

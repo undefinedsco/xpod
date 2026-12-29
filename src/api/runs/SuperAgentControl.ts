@@ -139,8 +139,12 @@ function hasReviewer(state: SupervisorControlState, scope: SupervisorReviewerSco
     entry.scope.reviewer === scope.reviewer && entry.scope.target === scope.target);
 }
 
+function validDigest(value: unknown): value is string {
+  return typeof value === 'string' && digestPattern.test(value);
+}
+
 function validMessageCapability(action: SupervisorActionKind, digest: unknown): boolean {
-  return action === 'message' && typeof digest === 'string' && digestPattern.test(digest);
+  return action === 'message' && validDigest(digest);
 }
 
 const messageProgress: Record<SupervisorWorkerMessageStatus, number> = {
@@ -165,11 +169,11 @@ function validEntry(entry: ControlEntry): boolean {
   if (!entry || !label(entry.id) || !validFence(entry.from)) return false;
   switch (entry.type) {
     case 'handoff': return validFence(entry.to) && entry.to.generation === entry.from.generation + 1;
-    case 'action': return actions.has(entry.action) && digestPattern.test(entry.digest) &&
+    case 'action': return actions.has(entry.action) && validDigest(entry.digest) &&
       (entry.capabilityDigest === undefined || validMessageCapability(entry.action, entry.capabilityDigest)) &&
-      (entry.reader === undefined || (validFence(entry.reader.from) && validMessageCapability(entry.action, entry.reader.digest))) &&
-      (entry.message === undefined || (entry.action === 'message' && validMessageReference(entry.message) &&
-        Object.prototype.hasOwnProperty.call(messageProgress, entry.message.status)));
+      (entry.reader === undefined || (entry.reader !== null && validFence(entry.reader.from) && validMessageCapability(entry.action, entry.reader.digest))) &&
+      (entry.message === undefined || (entry.message !== null && entry.action === 'message' && validMessageReference(entry.message) &&
+        typeof entry.message.status === 'string' && Object.prototype.hasOwnProperty.call(messageProgress, entry.message.status)));
     case 'reviewer': return validReviewerScope(entry.scope);
     default: return false;
   }
@@ -218,7 +222,7 @@ export function applySupervisorControl(raw: string | undefined, operation: Super
 
   if (operation.type === 'complete-action') {
     if (!label(operation.actionId) || !actions.has(operation.action) ||
-        (operation.digest !== undefined && !digestPattern.test(operation.digest))) {
+        (operation.digest !== undefined && !validDigest(operation.digest))) {
       throw new Error('Invalid SuperAgent action completion request');
     }
     if (!state) return { result: { status: 'pruned', removed: 0 } };
@@ -278,7 +282,7 @@ export function applySupervisorControl(raw: string | undefined, operation: Super
   if (operation.type === 'record-message-status') {
     const entry = state?.entries.find(candidate => candidate.id === operation.actionId);
     if (!state || entry?.type !== 'action' || entry.action !== 'message' || entry.digest !== operation.digest ||
-        !Object.prototype.hasOwnProperty.call(messageProgress, operation.status)) {
+        typeof operation.status !== 'string' || !Object.prototype.hasOwnProperty.call(messageProgress, operation.status)) {
       return { result: { status: 'refused', current } };
     }
     const result = { status: 'verified' as const, current: state.current, accepted: entry.from };
@@ -333,7 +337,7 @@ export function applySupervisorControl(raw: string | undefined, operation: Super
   const id = operation.type === 'handoff' ? operation.operationId : operation.actionId;
   if (!label(id) || (operation.type === 'handoff'
     ? !label(operation.to) || operation.to === operation.from.instanceId
-    : !actions.has(operation.action) || !digestPattern.test(operation.digest))) {
+    : !actions.has(operation.action) || !validDigest(operation.digest))) {
     throw new Error('Invalid SuperAgent control operation');
   }
   if (!state) return { result: { status: 'refused' } };
@@ -354,7 +358,7 @@ export function applySupervisorControl(raw: string | undefined, operation: Super
   if (prior) {
     if (!sameFence(prior.from, operation.from)) return { result: { status: 'refused', current } };
     if (operation.type === 'handoff' && prior.type === 'handoff' && operation.to === prior.to.instanceId) {
-      return { result: { status: 'handed-off', current: state.current, granted: prior.to } };
+      return { result: { status: 'handed-off', current: state.current, granted: prior.to, ...(route ? { route } : {}) } };
     }
     if (operation.type === 'admit' && prior.type === 'action' &&
         operation.action === prior.action && operation.digest === prior.digest &&

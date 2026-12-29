@@ -169,6 +169,8 @@ describe('native QLever adapter facade', () => {
     expect(source).toContain('inlineTypedLiteralComparisonBits(term)');
     expect(source).toContain('normalizeInlineIdForComparison(id)');
     expect(source).toContain('relationalValueFromPhysicalId(left, index, context)');
+    expect(source).toContain('isPhysicalOnlyTermId(left)');
+    expect(source).toContain('isPhysicalOnlyTermId(right)');
     expect(source).toContain('relationalValueFromQleverId(left, qlever_index, local_vocab, context)');
     expect(source).toContain('compareRelationalValueOrder(*left_value, *right_value)');
     expect(source).toContain('valueIdComparators::compareIds<');
@@ -419,8 +421,13 @@ inline std::optional<std::string> blankNodeIriToString(std::string_view) {
   return std::nullopt;
 }
 
+inline int vocabIndexLookupCalls = 0;
+
 inline ad_utility::triple_component::LiteralOrIri getLiteralOrIriFromVocabIndex(
-    int, const Id&, const LocalVocab&) {
+    int, const Id& id, const LocalVocab&) {
+  if (id.getDatatype() == Datatype::VocabIndex) {
+    ++vocabIndexLookupCalls;
+  }
   return ad_utility::triple_component::LiteralOrIri::literalWithoutQuotes("unused");
 }
 }
@@ -460,6 +467,11 @@ class XpodQleverPhysicalIndex {
       size_t count) const {
     XpodQleverResolveTermsResult result{XPOD_RDF_STATUS_OK, {}, {}};
     for (size_t index = 0; index < count; ++index) {
+      if (keys[index] == 99) {
+        result.terms.push_back({});
+        result.statuses.push_back(XPOD_RDF_STATUS_NOT_FOUND);
+        continue;
+      }
       if (keys[index] == 43) {
         result.terms.push_back({XPOD_RDF_TERM_IRI, {"urn:z", 5}, {}, {}});
       } else if (keys[index] == 42) {
@@ -496,6 +508,10 @@ class XpodQleverPhysicalIndex {
     }
     if (bits == 1043) {
       out = 43;
+      return XPOD_RDF_STATUS_OK;
+    }
+    if (bits == 1099) {
+      out = 99;
       return XPOD_RDF_STATUS_OK;
     }
     return XPOD_RDF_STATUS_UNSUPPORTED;
@@ -575,6 +591,20 @@ int main() {
       Id::fromBits(1042), Id::fromBits(1043), &physical, qleverIndex,
       localVocab, context);
   if (compare <= 0) return 7;
+
+  // Unresolved physical VocabIndex ids (e.g. concurrent delete / NOT_FOUND or
+  // decode failure) must fail closed as std::nullopt and never fall through to
+  // QLever's uninitialized Index vocabulary.
+  if (xpod::qlever::comparePhysicalValueIds(
+          Id::fromBits(1099), Id::fromBits(1002), &physical, qleverIndex,
+          localVocab, context).has_value()) return 8;
+  if (xpod::qlever::comparePhysicalValueIds(
+          Id::fromBits(1002), Id::fromBits(1098), &physical, qleverIndex,
+          localVocab, context).has_value()) return 9;
+  if (xpod::qlever::comparePhysicalValueIds(
+          Id::fromBits(1099), Id::makeFromInt(2), &physical, qleverIndex,
+          localVocab, context).has_value()) return 10;
+  if (ql::exportIds::vocabIndexLookupCalls != 0) return 11;
 
   return 0;
 }

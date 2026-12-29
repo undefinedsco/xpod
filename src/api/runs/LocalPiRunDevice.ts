@@ -28,6 +28,15 @@ const INITIAL_PROJECTION_RETRY_MS = 1_000;
 const MAX_PROJECTION_RETRY_MS = 30_000;
 const DEFAULT_APPROVAL_INTERVAL_MS = 30_000;
 const DEFAULT_CANCELLATION_INTERVAL_MS = 30_000;
+const DEFAULT_WS_FALLBACK_INTERVAL_MS = 120_000;
+
+export interface LocalPiNotificationHandle {
+  close(): Promise<void>;
+}
+
+export interface LocalPiNotificationSource {
+  connect(onWake: () => void): LocalPiNotificationHandle;
+}
 
 type ThreadEntries = Conversation['entries'];
 
@@ -97,6 +106,8 @@ export interface LocalPiRunDeviceOptions {
   approvalIntervalMs?: number;
   /** Periodic authorized-cancellation reconciliation; zero disables the timer. */
   cancellationIntervalMs?: number;
+  /** Optional multiplexed `/v1/notifications/ws` wakeup source; relaxes default timers to 120s. */
+  notifications?: LocalPiNotificationSource;
   configureConversation?(conversation: Conversation, receipt: Readonly<LocalRunDispatchReceipt>): Promise<void>;
   /** Apply one projection with a currently authorized Pod context. False means there is no work. */
   syncNextProjection(signal: AbortSignal): Promise<boolean>;
@@ -119,6 +130,7 @@ export class LocalPiRunDevice {
   private cancellationTimer?: ReturnType<typeof setInterval>;
   private cancellationTail?: Promise<void>;
   private cancellationRequested = false;
+  private notificationHandle?: LocalPiNotificationHandle;
   private closed = false;
 
   private constructor(
@@ -139,6 +151,13 @@ export class LocalPiRunDevice {
         },
       );
       await device.recoverLocal();
+      if (options.notifications) {
+        device.notificationHandle = options.notifications.connect(() => {
+          if (device.closed) return;
+          device.requestApprovalReconciliation();
+          device.requestCancellationReconciliation();
+        });
+      }
       device.startApprovalPolling();
       device.startCancellationPolling();
       // Startup resynchronization is best effort: an offline Pod must not block
@@ -520,8 +539,11 @@ export class LocalPiRunDevice {
       clearInterval(this.cancellationTimer);
       this.cancellationTimer = undefined;
     }
+    const notificationHandle = this.notificationHandle;
+    this.notificationHandle = undefined;
     this.syncAbort.abort();
     try {
+      await notificationHandle?.close().catch(() => undefined);
       await this.localTail?.catch(() => undefined);
       await this.observer?.stop();
     } finally {
@@ -533,7 +555,8 @@ export class LocalPiRunDevice {
 
   private startApprovalPolling(): void {
     if (!this.options.resolveApprovals) return;
-    const interval = this.options.approvalIntervalMs ?? DEFAULT_APPROVAL_INTERVAL_MS;
+    const defaultInterval = this.options.notifications ? DEFAULT_WS_FALLBACK_INTERVAL_MS : DEFAULT_APPROVAL_INTERVAL_MS;
+    const interval = this.options.approvalIntervalMs ?? defaultInterval;
     if (!Number.isFinite(interval) || interval <= 0) return;
     this.approvalTimer = setInterval(() => {
       this.requestApprovalReconciliation();
@@ -543,7 +566,8 @@ export class LocalPiRunDevice {
 
   private startCancellationPolling(): void {
     if (!this.options.resolveCancellation) return;
-    const interval = this.options.cancellationIntervalMs ?? DEFAULT_CANCELLATION_INTERVAL_MS;
+    const defaultInterval = this.options.notifications ? DEFAULT_WS_FALLBACK_INTERVAL_MS : DEFAULT_CANCELLATION_INTERVAL_MS;
+    const interval = this.options.cancellationIntervalMs ?? defaultInterval;
     if (!Number.isFinite(interval) || interval <= 0) return;
     this.cancellationTimer = setInterval(() => {
       this.requestCancellationReconciliation();

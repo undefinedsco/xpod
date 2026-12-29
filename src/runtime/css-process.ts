@@ -31,12 +31,15 @@ export function buildCssChildEnv(
   baseEnv: Record<string, string | undefined> = process.env,
   gatewayAdminProxyAuthSecret?: string,
   mode?: 'local' | 'cloud',
+  apiTarget?: { apiPort?: number; apiSocketPath?: string },
 ): Record<string, string> {
   const authMode = resolveAuthModeInput(authModeInput, baseEnv);
   const env: Record<string, string> = {
     ...baseEnv,
     CSS_PORT: cssPort.toString(),
     CSS_BASE_URL: baseUrl,
+    ...(apiTarget?.apiPort !== undefined ? { API_PORT: apiTarget.apiPort.toString() } : {}),
+    ...(apiTarget?.apiSocketPath ? { API_SOCKET_PATH: apiTarget.apiSocketPath } : {}),
     ...((gatewayAdminProxyAuthSecret ?? baseEnv.XPOD_GATEWAY_ADMIN_PROXY_AUTH_SECRET)
       ? { XPOD_GATEWAY_ADMIN_PROXY_AUTH_SECRET: gatewayAdminProxyAuthSecret ?? baseEnv.XPOD_GATEWAY_ADMIN_PROXY_AUTH_SECRET }
       : {}),
