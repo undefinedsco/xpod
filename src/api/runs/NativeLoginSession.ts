@@ -76,7 +76,7 @@ export async function openNativeLoginSession(input: {
     .then(async ({ code }) => {
       if (code !== 0 || stopping) return false;
       await input.confirm();
-      return !signal.aborted;
+      return !signal.aborted && !stopping;
     })
     .catch(() => false)
     .finally(() => {

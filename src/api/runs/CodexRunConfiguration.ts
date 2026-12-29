@@ -19,6 +19,8 @@ const INSTRUCTIONS = [
 export interface CodexHomeOptions {
   workdir: string;
   loginDir: string;
+  /** A fresh private login home receives its own regular auth file. */
+  login?: boolean;
   /** Another process may be using this home, so only the program-owned files are put back. */
   shared?: boolean;
 }
@@ -46,15 +48,23 @@ export async function prepareCodexHome(home: string, options: CodexHomeOptions &
   // Never follow a link an earlier Run left behind to a directory outside this home.
   const stat = await lstat(directory);
   if (!stat.isDirectory() || (stat.mode & 0o077) !== 0) throw new Error('The private Codex directory was replaced');
+  if (!options.login) {
+    const login = path.join(directory, 'auth.json');
+    const target = path.join(options.loginDir, 'auth.json');
+    const entry = await lstat(login).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return undefined;
+    });
+    // A regular file may be a prior login or untrusted Run output: never destroy
+    // it or promote it into a shared account without a verified login lifecycle.
+    if (entry && !entry.isSymbolicLink()) throw new Error('The Codex authentication entry requires review');
+    const linked = entry ? await readlink(login) : undefined;
+    if (linked !== target && options.shared) throw new Error('The Codex authentication entry requires review');
+    if (linked !== target) await replace(login, pending => symlink(target, pending));
+  }
   if (!options.shared) {
     const stale = (await readdir(directory)).filter(name => !KEPT.test(name)).map(name => path.join(directory, name));
     await Promise.all([ ...stale, path.join(home, '.agents') ].map(entry => rm(entry, { recursive: true, force: true })));
-  }
-
-  const login = path.join(directory, 'auth.json');
-  const target = path.join(options.loginDir, 'auth.json');
-  if (await readlink(login).catch(() => undefined) !== target) {
-    await replace(login, pending => symlink(target, pending));
   }
   await replace(path.join(directory, 'config.toml'),
     pending => writeFile(pending, codexConfig(options), { mode: 0o600, flag: 'wx' }));
