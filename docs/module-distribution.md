@@ -247,7 +247,7 @@ owned container identity 回归）。各预览 producer 的调度如下。
 
 ### 查询引擎替换的本地 archive
 
-`dependency-form` 仅保留实际 staging 依赖需要的本地 resolution，并把原始 archive 字节复制到产物 `vendor/`；不依赖源码工作树中的绝对路径。CSS 携带 query-sparql stub 及 models 0.2.65 的同源依赖修订归档。后者只删除废弃引擎补丁和运行依赖，200 个模型/schema 等文件与固定 npm 原始包逐字节相同；来源、重建与证明见 [models packaging](../vendor/MODELS-PACKAGING.md)。上游能力缺口分别记录为 issue，不在 Xpod 复制共享模型定义。
+`dependency-form` 仅保留实际 staging 依赖需要的本地 resolution，并把原始 archive 字节复制到产物 `vendor/`；不依赖源码工作树中的绝对路径。CSS 携带 query-sparql stub 及 models 0.2.68 的同源依赖修订归档。后者只删除废弃引擎补丁和运行依赖，216 个模型/schema 等文件与固定 npm 原始包逐字节相同；来源、重建与证明见 [models packaging](../vendor/MODELS-PACKAGING.md)。上游能力缺口分别记录为 issue，不在 Xpod 复制共享模型定义。
 
 本轮体积、差分与产物检查的实际结果见 [验收记录](testing/comunica-replacement.md)。预览包检查不授予注册表发布、RC 或桌面验收资格。
 
