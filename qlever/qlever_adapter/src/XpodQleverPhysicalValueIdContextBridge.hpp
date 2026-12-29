@@ -305,6 +305,11 @@ inline int32_t compareRelationalValueOrder(
   return 0;
 }
 
+inline bool isPhysicalOnlyTermId(const Id& id) {
+  return id.getDatatype() == Datatype::VocabIndex ||
+         id.getDatatype() == Datatype::BlankNodeIndex;
+}
+
 inline std::optional<int32_t> comparePhysicalValueIds(
     const Id& left,
     const Id& right,
@@ -317,6 +322,14 @@ inline std::optional<int32_t> comparePhysicalValueIds(
   }
   auto left_physical = relationalValueFromPhysicalId(left, index, context);
   auto right_physical = relationalValueFromPhysicalId(right, index, context);
+  // In physical backend mode, VocabIndex and BlankNodeIndex ids belong to the
+  // physical term dictionary, never QLever's uninitialized Index vocabulary.
+  // Failing closed prevents getLiteralOrIriFromVocabIndex() UB/SIGSEGV when
+  // resolveTerms() fails or races with concurrent writes/deletes.
+  if ((!left_physical.has_value() && isPhysicalOnlyTermId(left)) ||
+      (!right_physical.has_value() && isPhysicalOnlyTermId(right))) {
+    return std::nullopt;
+  }
   auto left_value = left_physical.has_value()
       ? std::move(left_physical)
       : relationalValueFromQleverId(left, qlever_index, local_vocab, context);
@@ -358,6 +371,11 @@ comparePhysicalValueIdsForRelational(
       relationalValueFromPhysicalId(left, index, local_context);
   auto right_physical =
       relationalValueFromPhysicalId(right, index, local_context);
+  if (index != nullptr &&
+      ((!left_physical.has_value() && isPhysicalOnlyTermId(left)) ||
+       (!right_physical.has_value() && isPhysicalOnlyTermId(right)))) {
+    return std::nullopt;
+  }
   const bool has_physical_value =
       left_physical.has_value() || right_physical.has_value();
   auto left_value = left_physical.has_value()
