@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContextValue';
-import { scopeAccountUrl } from '../utils/account-interaction-url';
+import { accountInteractionBase, scopeAccountUrl } from '../utils/account-interaction-url';
 import { resolveSameOriginAccountControlUrl } from '../utils/account-control-url';
 import {
   consumeReturnTo,
@@ -13,25 +13,26 @@ import {
 
 /** CSS identity-provider entry. Not the product login controller. */
 export function LoginSelectPage() {
-  const { controls, isLoggedIn, hasOidcPending } = useAuth();
+  const { controls, isLoggedIn, hasOidcPending, isInitializing } = useAuth();
   const location = useLocation();
-  const queryReturnTo = getReturnToFromLocation(location.search);
+  const inInteraction = accountInteractionBase(location.pathname) !== '/.account';
+  const queryReturnTo = inInteraction ? null : getReturnToFromLocation(location.search);
 
   useEffect(() => {
-    if (queryReturnTo) persistReturnTo(queryReturnTo);
-  }, [queryReturnTo]);
+    if (queryReturnTo && !inInteraction) persistReturnTo(queryReturnTo);
+  }, [inInteraction, queryReturnTo]);
 
-  const safeReturnTo = isLoggedIn && !hasOidcPending
+  const safeReturnTo = isLoggedIn && !hasOidcPending && !isInitializing && !inInteraction
     ? (queryReturnTo ?? peekReturnTo())
     : null;
 
   useEffect(() => {
-    if (!safeReturnTo) return;
+    if (!safeReturnTo || isInitializing || hasOidcPending || inInteraction) return;
     const target = queryReturnTo ?? consumeReturnTo();
     if (!target) return;
     consumeReturnTo();
     window.location.assign(scopeAccountUrl(target));
-  }, [queryReturnTo, safeReturnTo]);
+  }, [hasOidcPending, inInteraction, isInitializing, queryReturnTo, safeReturnTo]);
 
   if (safeReturnTo) {
     return null;
@@ -44,7 +45,7 @@ export function LoginSelectPage() {
   const advertised = controls?.html?.password?.login || controls?.password?.login;
   const resolved = resolveSameOriginAccountControlUrl(advertised);
   const target = resolved ? new URL(resolved) : new URL(scopeAccountUrl('/.account/login/password/'), window.location.origin);
-  const safeSearch = resolveReturnToSearch(location.search);
+  const safeSearch = inInteraction ? '' : resolveReturnToSearch(location.search);
   const mergedParams = new URLSearchParams(target.search);
   if (safeSearch) {
     mergedParams.set('returnTo', new URLSearchParams(safeSearch).get('returnTo')!);

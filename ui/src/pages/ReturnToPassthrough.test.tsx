@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ReactElement } from 'react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { AuthContext, type AuthContextType } from '../context/AuthContextValue';
 import { WelcomePage } from './WelcomePage';
@@ -55,15 +56,15 @@ function LocationProbe() {
   return <output data-testid="route">{`${loc.pathname}${loc.search}`}</output>;
 }
 
-function mockLocation() {
+function mockLocation(pathname = '/.account/login/password/') {
   const assign = vi.fn();
-  let currentHref = 'https://id.undefineds.cn/.account/login/password/';
+  let currentHref = `https://id.undefineds.cn${pathname}`;
   Object.defineProperty(window, 'location', {
     configurable: true,
     value: {
       origin: 'https://id.undefineds.cn',
       host: 'id.undefineds.cn',
-      pathname: '/.account/login/password/',
+      pathname,
       search: '',
       hash: '',
       assign,
@@ -141,6 +142,36 @@ describe('returnTo helper validation', () => {
     expect(getReturnToFromLocation('?returnTo=https%3A%2F%2Flinx.undefineds.co%2Finvite%2F1'))
       .toBe('https://linx.undefineds.co/invite/1');
     expect(resolveReturnToSearch('?returnTo=https%3A%2F%2Fevil.example%2Fsteal')).toBe('');
+  });
+
+  it('rejects ephemeral /.account/interaction/ URLs in raw, encoded, traversal, and absolute forms', () => {
+    const origin = 'https://id.undefineds.cn';
+    const interactionTargets = [
+      '/.account/interaction',
+      '/.account/interaction/',
+      '/.account/interaction/abc/oidc/consent/',
+      '/.account/interaction?step=consent',
+      '/.account/./interaction/abc/oidc/consent/',
+      '/foo/../.account/interaction/abc/oidc/consent/',
+      '/%2eaccount/interaction/abc/oidc/consent/',
+      '/.account/%69nteraction/abc/oidc/consent/',
+      '/.account/interaction%2fabc/oidc/consent/',
+      '/.account/%2569nteraction/abc/oidc/consent/',
+      'https://id.undefineds.cn/.account/interaction/abc/oidc/consent/',
+      'https://linx.undefineds.cn/.account/interaction/abc/oidc/consent/',
+      'https://id.undefineds.cn/foo/../.account/interaction/abc/oidc/consent/',
+    ];
+
+    for (const target of interactionTargets) {
+      expect(resolveSafeReturnTo(target, origin), target).toBeNull();
+      persistReturnTo(target);
+      expect(sessionStorage.getItem('xpod:returnTo'), target).toBeNull();
+    }
+
+    // Legacy / tampered interaction URL already in sessionStorage is rejected and cleared
+    sessionStorage.setItem('xpod:returnTo', '/.account/interaction/old-id/oidc/consent/');
+    expect(peekReturnTo()).toBeNull();
+    expect(sessionStorage.getItem('xpod:returnTo')).toBeNull();
   });
 });
 
@@ -370,5 +401,124 @@ describe('SPA auth pages safe returnTo passthrough', () => {
     fireEvent.click(screen.getByRole('button', { name: '返回登录' }));
     expect(screen.getByTestId('route').textContent)
       .toBe('/.account/login/password/?returnTo=https%3A%2F%2Flinx.undefineds.cn%2Finvite%2F1');
+  });
+
+  it('does not hijack active OIDC interactions even when sessionStorage holds a valid returnTo and hasOidcPending is false', async () => {
+    const validReturnTo = 'https://linx.undefineds.cn/invite/xyz';
+
+    const cases: Array<{ name: string; initialEntry: string; routePath: string; element: ReactElement }> = [
+      {
+        name: 'IndexPage',
+        initialEntry: '/.account/interaction/flow-1/',
+        routePath: '/.account/interaction/:interaction/',
+        element: <IndexPage />,
+      },
+      {
+        name: 'LoginSelectPage',
+        initialEntry: '/.account/interaction/flow-1/login/',
+        routePath: '/.account/interaction/:interaction/login/',
+        element: <LoginSelectPage />,
+      },
+      {
+        name: 'WelcomePage',
+        initialEntry: '/.account/interaction/flow-1/login/password/',
+        routePath: '/.account/interaction/:interaction/login/password/',
+        element: <WelcomePage />,
+      },
+    ];
+
+    for (const testCase of cases) {
+      cleanup();
+      sessionStorage.clear();
+      sessionStorage.setItem('xpod:returnTo', validReturnTo);
+      const loc = mockLocation(testCase.initialEntry);
+
+      render(
+        <AuthContext.Provider value={authValue({ isLoggedIn: true, hasOidcPending: false, isInitializing: false, accountState: { status: 'authenticated' } })}>
+          <MemoryRouter initialEntries={[testCase.initialEntry]}>
+            <Routes>
+              <Route path={testCase.routePath} element={testCase.element} />
+              <Route path="*" element={<LocationProbe />} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>,
+      );
+
+      await Promise.resolve();
+      expect(loc.assign, testCase.name).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem('xpod:returnTo'), testCase.name).toBe(validReturnTo);
+    }
+  });
+
+  it('does not redirect to returnTo while auth state is still initializing', async () => {
+    const validReturnTo = 'https://linx.undefineds.cn/invite/xyz';
+
+    const cases: Array<{ name: string; initialEntry: string; routePath: string; element: ReactElement }> = [
+      {
+        name: 'IndexPage',
+        initialEntry: '/.account/',
+        routePath: '/.account/',
+        element: <IndexPage />,
+      },
+      {
+        name: 'LoginSelectPage',
+        initialEntry: '/.account/login/',
+        routePath: '/.account/login/',
+        element: <LoginSelectPage />,
+      },
+      {
+        name: 'WelcomePage',
+        initialEntry: '/.account/login/password/',
+        routePath: '/.account/login/password/',
+        element: <WelcomePage />,
+      },
+    ];
+
+    for (const testCase of cases) {
+      cleanup();
+      sessionStorage.clear();
+      sessionStorage.setItem('xpod:returnTo', validReturnTo);
+      const loc = mockLocation(testCase.initialEntry);
+
+      render(
+        <AuthContext.Provider value={authValue({ isLoggedIn: true, hasOidcPending: false, isInitializing: true, accountState: { status: 'authenticated' } })}>
+          <MemoryRouter initialEntries={[testCase.initialEntry]}>
+            <Routes>
+              <Route path={testCase.routePath} element={testCase.element} />
+              <Route path="*" element={<LocationProbe />} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>,
+      );
+
+      await Promise.resolve();
+      expect(loc.assign, testCase.name).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem('xpod:returnTo'), testCase.name).toBe(validReturnTo);
+    }
+  });
+
+  it('WelcomePage registration inside an interaction routes to scoped consent instead of external returnTo', async () => {
+    const validReturnTo = 'https://linx.undefineds.cn/invite/xyz';
+    sessionStorage.setItem('xpod:returnTo', validReturnTo);
+    const loc = mockLocation('/.account/interaction/flow-2/login/password/register/');
+    flow.login.mockResolvedValue({ accountToken: 'tok-3' });
+
+    render(
+      <AuthContext.Provider value={authValue({ hasOidcPending: false, isInitializing: false })}>
+        <MemoryRouter initialEntries={['/.account/interaction/flow-2/login/password/register/']}>
+          <Routes>
+            <Route path="/.account/interaction/:interaction/login/password/register/" element={<WelcomePage initialIsRegister />} />
+            <Route path="*" element={<LocationProbe />} />
+          </Routes>
+        </MemoryRouter>
+      </AuthContext.Provider>,
+    );
+
+    fireEvent.change(screen.getByLabelText('邮箱'), { target: { value: 'alice@example.test' } });
+    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'fixture-password' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建账号', exact: true }));
+
+    await waitFor(() => expect(loc.assign).toHaveBeenCalledWith('/.account/interaction/flow-2/oidc/consent/'));
+    expect(sessionStorage.getItem('xpod:returnTo')).toBe(validReturnTo);
   });
 });

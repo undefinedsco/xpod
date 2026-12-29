@@ -7,6 +7,21 @@ const SAFE_RETURN_TO_ORIGINS = new Set([
   'https://linx.undefineds.co',
 ]);
 
+function isInteractionPath(pathname: string): boolean {
+  return /^\/\.account\/interaction(?:\/|$)/u.test(pathname);
+}
+
+function hasInteractionPath(parsed: URL, decoded: string): boolean {
+  if (isInteractionPath(parsed.pathname)) return true;
+  try {
+    const decodedUrl = new URL(decoded, parsed.origin);
+    if (isInteractionPath(decodedUrl.pathname)) return true;
+  } catch {
+    // Fall through to raw path prefix check below.
+  }
+  return isInteractionPath(decoded.split(/[?#]/, 1)[0]);
+}
+
 function isLocalhostHost(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
 }
@@ -54,6 +69,7 @@ export function resolveSafeReturnTo(
       if (parsed.origin !== origin || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
         return null;
       }
+      if (hasInteractionPath(parsed, decoded)) return null;
       return `${parsed.pathname}${parsed.search}${parsed.hash}`;
     } catch {
       return null;
@@ -63,6 +79,7 @@ export function resolveSafeReturnTo(
   try {
     const parsed = new URL(trimmed);
     if (parsed.username || parsed.password) return null;
+    if (hasInteractionPath(parsed, decoded)) return null;
     if (origin && parsed.origin === origin && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
       return parsed.href;
     }
