@@ -1,5 +1,5 @@
 import { useXpodAccountCredentialValues, useXpodAccountRememberChoice } from '../auth/useXpodAccountRememberChoice';
-import { scopeAccountUrl } from '../utils/account-interaction-url';
+import { accountInteractionBase, scopeAccountUrl } from '../utils/account-interaction-url';
 import { useEffect, useState } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { Button } from '@undefineds.co/shared-ui';
@@ -60,21 +60,24 @@ export function WelcomePage({ initialIsRegister = false }: WelcomePageProps) {
   const [emailError, setEmailError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
+  const inInteraction = accountInteractionBase(location.pathname) !== '/.account';
+
   useEffect(() => {
+    if (inInteraction) return;
     const returnTo = getReturnToFromLocation(location.search);
     if (returnTo) persistReturnTo(returnTo);
-  }, [location.search]);
+  }, [inInteraction, location.search]);
 
-  const safeReturnTo = getReturnToFromLocation(location.search) ?? peekReturnTo();
-  const shouldRedirectToReturnTo = isLoggedIn && !hasOidcPending && Boolean(safeReturnTo);
+  const safeReturnTo = inInteraction ? null : (getReturnToFromLocation(location.search) ?? peekReturnTo());
+  const shouldRedirectToReturnTo = isLoggedIn && !hasOidcPending && !isInitializing && !inInteraction && Boolean(safeReturnTo);
 
   useEffect(() => {
-    if (!shouldRedirectToReturnTo) return;
+    if (!shouldRedirectToReturnTo || isInitializing || hasOidcPending || inInteraction) return;
     const target = getReturnToFromLocation(location.search) ?? consumeReturnTo();
     if (!target) return;
     consumeReturnTo();
     window.location.assign(scopeAccountUrl(target));
-  }, [location.search, shouldRedirectToReturnTo]);
+  }, [hasOidcPending, inInteraction, isInitializing, location.search, shouldRedirectToReturnTo]);
 
   if (shouldRedirectToReturnTo) {
     return null;
@@ -100,7 +103,7 @@ export function WelcomePage({ initialIsRegister = false }: WelcomePageProps) {
   // 注册只创建 Account（设计第二部分 §4.1 / U01–U03）：不再隐式 prepare 或创建 Pod。
   // 有挂起的授权时交给 consent 去给出"缺少 Pod"的出口；否则进入 Account 管理。
   const finishRegistration = () => {
-    window.location.href = consumeAccountContinuation(hasOidcPending, scopeAccountUrl('/.account/account/'));
+    window.location.href = consumeAccountContinuation(hasOidcPending || inInteraction, scopeAccountUrl('/.account/account/'));
   };
 
   const handleSubmit = async (submitted: AccountCredentialsValues) => {
@@ -185,7 +188,7 @@ export function WelcomePage({ initialIsRegister = false }: WelcomePageProps) {
         return;
       }
 
-      if (!hasOidcPending) {
+      if (!hasOidcPending && !inInteraction) {
         const returnTo = getReturnToFromLocation(location.search) ?? consumeReturnTo();
         if (returnTo) {
           consumeReturnTo();

@@ -1,4 +1,4 @@
-import { scopeAccountUrl } from '../utils/account-interaction-url';
+import { accountInteractionBase, scopeAccountUrl } from '../utils/account-interaction-url';
 import { consumeReturnTo, getReturnToFromLocation, persistReturnTo } from '../utils/returnTo';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, Link } from 'react-router-dom';
@@ -345,10 +345,12 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
   const copy = xpodAccountDashboardCopy(accountLocale);
   const navigate = useNavigate();
   const location = useLocation();
+  const inInteraction = accountInteractionBase(location.pathname) !== '/.account';
   useEffect(() => {
+    if (inInteraction) return;
     const queryReturnTo = getReturnToFromLocation(location.search);
     if (queryReturnTo) persistReturnTo(queryReturnTo);
-  }, [location.search]);
+  }, [inInteraction, location.search]);
   /**
    * The current Account session, derived during render.
    *
@@ -1171,7 +1173,7 @@ export function AccountPage({ locale }: { locale?: string } = {}) {
                     onCreated={async () => {
                       setPodCreated(true);
                       await reloadAccount();
-                      if (!hasOidcPending) {
+                      if (!hasOidcPending && !inInteraction) {
                         const returnTo = getReturnToFromLocation(location.search) ?? consumeReturnTo();
                         if (returnTo) {
                           consumeReturnTo();

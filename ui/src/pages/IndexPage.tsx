@@ -1,24 +1,25 @@
 import { useEffect } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContextValue';
-import { scopeAccountUrl } from '../utils/account-interaction-url';
+import { accountInteractionBase, scopeAccountUrl } from '../utils/account-interaction-url';
 import { consumeReturnTo, getReturnToFromLocation, peekReturnTo } from '../utils/returnTo';
 import { WelcomePage } from './WelcomePage';
 
 export function IndexPage() {
-  const { isLoggedIn, hasOidcPending } = useAuth();
+  const { isLoggedIn, hasOidcPending, isInitializing } = useAuth();
   const location = useLocation();
-  const safeReturnTo = isLoggedIn && !hasOidcPending
+  const inInteraction = accountInteractionBase(location.pathname) !== '/.account';
+  const safeReturnTo = isLoggedIn && !hasOidcPending && !isInitializing && !inInteraction
     ? (getReturnToFromLocation(location.search) ?? peekReturnTo())
     : null;
 
   useEffect(() => {
-    if (!safeReturnTo) return;
+    if (!safeReturnTo || isInitializing || hasOidcPending || inInteraction) return;
     const target = getReturnToFromLocation(location.search) ?? consumeReturnTo();
     if (!target) return;
     consumeReturnTo();
     window.location.assign(scopeAccountUrl(target));
-  }, [location.search, safeReturnTo]);
+  }, [hasOidcPending, inInteraction, isInitializing, location.search, safeReturnTo]);
 
   // If logged in and there's an OIDC flow waiting, go to consent
   if (isLoggedIn && hasOidcPending) {
