@@ -179,3 +179,53 @@ export function observableStoreBundlePlugin(repoRoot: string, record: (receipt: 
     });
   } };
 }
+
+export const antigravitySqliteSource = 'packages/xpod-client/src/host-sessions/scanners/antigravity.ts';
+export const antigravitySqliteAdapterVersion = 'api-antigravity-sqlite-v1';
+
+/** Make the fixed native imports visible only to the API bundler, preserving the shared client's browser boundary. */
+export function adaptAntigravitySqlite(source: string) {
+  const file = ts.createSourceFile(antigravitySqliteSource, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const replacements: Array<{ start: number; end: number; text: string }> = [];
+  for (const [name, specifier] of [['BUN_SQLITE_SPECIFIER', 'bun:sqlite'], ['NODE_SQLITE_SPECIFIER', 'node:sqlite']]) {
+    const declarations = file.statements.filter(ts.isVariableStatement).flatMap(statement =>
+      statement.declarationList.declarations.filter(node => ts.isIdentifier(node.name) && node.name.text === name)
+        .map(node => ({ node, flags: statement.declarationList.flags })));
+    const declaration = declarations[0];
+    const identifiers: ts.Identifier[] = [];
+    const visit = (node: ts.Node) => {
+      if (ts.isIdentifier(node) && node.text === name) identifiers.push(node);
+      ts.forEachChild(node, visit);
+    };
+    visit(file);
+    if (declarations.length !== 1 || !(declaration.flags & ts.NodeFlags.Const)
+      || !declaration.node.initializer || !ts.isStringLiteral(declaration.node.initializer)
+      || declaration.node.initializer.text !== specifier || identifiers.length !== 2) {
+      throw new Error('API Antigravity SQLite constant contract changed');
+    }
+    const argument = identifiers.find(node => node !== declaration.node.name)!;
+    const call = argument.parent;
+    if (!ts.isCallExpression(call) || call.expression.kind !== ts.SyntaxKind.ImportKeyword
+      || call.arguments.length !== 1 || call.arguments[0] !== argument) {
+      throw new Error('API Antigravity SQLite import contract changed');
+    }
+    replacements.push({ start: argument.getStart(file), end: argument.end, text: JSON.stringify(specifier) });
+  }
+  let contents = source;
+  for (const replacement of replacements.sort((a, b) => b.start - a.start)) {
+    contents = contents.slice(0, replacement.start) + replacement.text + contents.slice(replacement.end);
+  }
+  return { contents, sourceSHA256: createHash('sha256').update(source).digest('hex'), adapterVersion: antigravitySqliteAdapterVersion };
+}
+
+export function antigravitySqliteBundlePlugin(repoRoot: string, record: (receipt: { source: string; sourceSHA256: string; adapterVersion: string }) => void) {
+  const canonical = path.join(realpathSync(repoRoot), antigravitySqliteSource);
+  return { name: antigravitySqliteAdapterVersion, setup(build: { onLoad(options: { filter: RegExp }, callback: (args: { path: string }) => unknown): void }) {
+    build.onLoad({ filter: /[/\\]antigravity\.ts$/ }, args => {
+      if (realpathSync(args.path) !== canonical) return undefined;
+      const adapted = adaptAntigravitySqlite(readFileSync(canonical, 'utf8'));
+      record({ source: antigravitySqliteSource, sourceSHA256: adapted.sourceSHA256, adapterVersion: adapted.adapterVersion });
+      return { contents: adapted.contents, loader: 'ts' as const };
+    });
+  } };
+}
