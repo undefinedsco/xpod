@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { apiRuntimeArtifacts, esmRuntimeEntry, packageRootAdapterVersion, workerAdapterVersion } from '../scripts/bundle-runtime';
+import { antigravitySqliteSource, antigravitySqliteAdapterVersion, apiRuntimeArtifacts, esmRuntimeEntry, packageRootAdapterVersion, workerAdapterVersion } from '../scripts/bundle-runtime';
 import { bundleFile, verifyApiBundleProducts, type ApiBundleReceipt } from '../scripts/bundle-products';
 import { nodeBuiltinAuthority } from '../scripts/node-builtins';
 
@@ -34,7 +34,7 @@ test('bundle receipts bind both entries, all metadata inputs, adapter identity a
   const out = path.join(root, 'build');
   mkdirSync(out);
   const put = (relative: string, contents: string) => { mkdirSync(path.dirname(path.join(root, relative)), { recursive: true }); writeFileSync(path.join(root, relative), contents); };
-  const sources = ['src/api/main.ts', 'src/runtime/package-root.ts', 'src/api/runs/PiAgentRuntimeDriver.ts', apiRuntimeArtifacts.worker.source];
+  const sources = [antigravitySqliteSource, 'src/api/main.ts', 'src/runtime/package-root.ts', 'src/api/runs/PiAgentRuntimeDriver.ts', apiRuntimeArtifacts.worker.source];
   writeFileSync(path.join(root, 'package.json'), '{"engines":{"node":">=22 <27"}}');
   put('packages/xpod-api/package.json', '{"dependencies":{}}');
   for (const source of sources) put(source, '// fixture authority ' + source);
@@ -47,10 +47,13 @@ test('bundle receipts bind both entries, all metadata inputs, adapter identity a
     writeFileSync(path.join(out, metadata), JSON.stringify({ inputs: Object.fromEntries(sources.map(source => [source, {}])), outputs: { [implementation]: { imports: [{ path: 'node:fs', external: true }] } } }));
     writeFileSync(path.join(out, rawMetadata), readFileSync(path.join(out, metadata)));
     receipt.products.push({ role, implementation: bundleFile(out, implementation), entry: bundleFile(out, entry), metadata: bundleFile(out, metadata), rawMetadata: bundleFile(out, rawMetadata), buildCwdRelativeToRepo: '.', metadataNormalizationVersion: 'api-metafile-repo-v1', inputs: sources.map(source => bundleFile(root, source)), externals: ['node:fs'], runtimeImports: [], dynamicLoads: [],
-      adapters: sources.filter(source => source !== 'src/api/main.ts').map(source => ({ source, sourceSHA256: bundleFile(root, source).sha256, adapterVersion: source === 'src/runtime/package-root.ts' ? packageRootAdapterVersion : workerAdapterVersion })) });
+      adapters: sources.filter(source => source !== 'src/api/main.ts').map(source => ({ source, sourceSHA256: bundleFile(root, source).sha256, adapterVersion: source === antigravitySqliteSource ? antigravitySqliteAdapterVersion : source === 'src/runtime/package-root.ts' ? packageRootAdapterVersion : workerAdapterVersion })) });
   }
   try {
     verifyApiBundleProducts(root, out, receipt, []);
+    const missingSqliteAdapter = structuredClone(receipt);
+    missingSqliteAdapter.products[0].adapters = missingSqliteAdapter.products[0].adapters.filter(row => row.source !== antigravitySqliteSource);
+    assert.throws(() => verifyApiBundleProducts(root, out, missingSqliteAdapter, []), /Required API build adapter missing/);
     const changed = structuredClone(receipt);
     changed.products[1].adapters[0].adapterVersion = 'unknown-variant';
     assert.throws(() => verifyApiBundleProducts(root, out, changed, []), /adapter/);

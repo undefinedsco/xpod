@@ -6,7 +6,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { resolvePhysicalRuntimeImport, type PhysicalRuntimeImport } from '../../../scripts/lib/physical-module-stage';
 import { nodeBuiltinAuthority, verifyNodeBuiltinAuthority, type NodeBuiltinAuthority } from './node-builtins';
-import { observableStoreAdapterVersion, observableStoreSource, observableStoreBundlePlugin, apiRuntimeArtifacts, esmRuntimeEntry, packageRootAdapterVersion, workerAdapterVersion, packageRootBundlePlugin, piWorkerBundlePlugin, capabilityLibraryBundlePlugin, capabilityLibraryAdapterVersion, capabilityLibrarySource, moduleLibrarySource } from './bundle-runtime';
+import { antigravitySqliteSource, antigravitySqliteAdapterVersion, antigravitySqliteBundlePlugin, observableStoreAdapterVersion, observableStoreSource, observableStoreBundlePlugin, apiRuntimeArtifacts, esmRuntimeEntry, packageRootAdapterVersion, workerAdapterVersion, packageRootBundlePlugin, piWorkerBundlePlugin, capabilityLibraryBundlePlugin, capabilityLibraryAdapterVersion, capabilityLibrarySource, moduleLibrarySource } from './bundle-runtime';
 
 export interface BundleFile { path: string; sha256: string; bytes: number }
 export interface AdapterReceipt { source: string; sourceSHA256: string; adapterVersion: string }
@@ -205,7 +205,7 @@ export async function buildApiBundleProducts(repoRoot: string, out: string, decl
     const adapters: AdapterReceipt[] = [];
     const config = { sourcemap: role === 'main' ? 'external' as const : undefined, define: { __XPOD_PACKAGED_CAPABILITIES__: 'true' }, entrypoints: [path.join(repoRoot, artifact.source)], target: 'node' as const, format: 'esm' as const,
       external: apiRuntimeImportDeclarations.filter(item => item.externalize).map(item => item.specifier),
-      metafile: true, plugins: [observableStoreBundlePlugin(repoRoot, row => adapters.push(row)), packageRootBundlePlugin(repoRoot, row => adapters.push(row)), piWorkerBundlePlugin(repoRoot, row => adapters.push(row)),
+      metafile: true, plugins: [antigravitySqliteBundlePlugin(repoRoot, row => adapters.push(row)), observableStoreBundlePlugin(repoRoot, row => adapters.push(row)), packageRootBundlePlugin(repoRoot, row => adapters.push(row)), piWorkerBundlePlugin(repoRoot, row => adapters.push(row)),
         capabilityLibraryBundlePlugin(repoRoot, row => adapters.push(row))] };
     const buildCwd = process.cwd();
     const result = await buildWithBun(config);
@@ -320,6 +320,7 @@ export function verifyApiBundleProducts(repoRoot: string, buildRoot: string, rec
     for (const adapter of product.adapters) {
       const source = inputs.get(adapter.source);
       const expectedVersion = adapter.source === 'src/runtime/package-root.ts' ? packageRootAdapterVersion
+        : adapter.source === antigravitySqliteSource ? antigravitySqliteAdapterVersion
         : adapter.source === observableStoreSource ? observableStoreAdapterVersion
         : adapter.source === capabilityLibrarySource ? capabilityLibraryAdapterVersion
         : ['src/api/runs/PiAgentRuntimeDriver.ts', apiRuntimeArtifacts.worker.source].includes(adapter.source) ? workerAdapterVersion : undefined;
@@ -330,7 +331,8 @@ export function verifyApiBundleProducts(repoRoot: string, buildRoot: string, rec
       if (previous && previous !== identity) throw new Error('API source has conflicting adapter variants');
       adapterIdentities.set(adapter.source, identity);
     }
-    for (const source of [...(inputs.has(observableStoreSource) ? [observableStoreSource] : []),
+    for (const source of [...(inputs.has(antigravitySqliteSource) ? [antigravitySqliteSource] : []),
+      ...(inputs.has(observableStoreSource) ? [observableStoreSource] : []),
       ...(inputs.has(capabilityLibrarySource) ? [capabilityLibrarySource] : []), 'src/runtime/package-root.ts', 'src/api/runs/PiAgentRuntimeDriver.ts', ...(product.role === 'worker' ? [artifact.source] : [])]) {
       if (!localAdapters.has(source)) throw new Error('Required API build adapter missing: ' + source);
     }
