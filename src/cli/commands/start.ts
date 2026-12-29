@@ -243,7 +243,7 @@ export const startCommand: CommandModule<object, StartArgs> = {
         ...cssArgs,
       ],
       cwd: cssRuntimeConfig.cwd,
-      env: buildCssChildEnv(baseUrl, cssPort, externalOidcIssuer, authMode, process.env, gatewayAdminProxyAuthSecret),
+      env: buildCssChildEnv(baseUrl, cssPort, externalOidcIssuer, authMode, process.env, gatewayAdminProxyAuthSecret, undefined, { apiPort }),
     });
 
     supervisor.register({
