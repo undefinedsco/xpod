@@ -6,10 +6,10 @@ import { expect, it } from 'vitest';
 
 it('retains every upstream model/schema/declaration byte in the packaging repair', async () => {
   const root = path.resolve('vendor');
-  const proof = JSON.parse(readFileSync(path.join(root, 'models-0.2.65.files.json'), 'utf8'));
-  const upstream = JSON.parse(readFileSync(path.join(root, 'models-0.2.65.upstream.json'), 'utf8'));
+  const proof = JSON.parse(readFileSync(path.join(root, 'models-0.2.68.files.json'), 'utf8'));
+  const upstream = JSON.parse(readFileSync(path.join(root, 'models-0.2.68.upstream.json'), 'utf8'));
   const entries = new Map<string, Buffer>();
-  await listTar({ file: path.join(root, 'models-without-comunica-0.2.65.tgz'), onReadEntry: entry => {
+  await listTar({ file: path.join(root, 'models-without-comunica-0.2.68.tgz'), onReadEntry: entry => {
     const chunks: Buffer[] = [];
     entry.on('data', chunk => chunks.push(Buffer.from(chunk)));
     entry.on('end', () => entries.set(entry.path.replace(/^package\//, ''), Buffer.concat(chunks)));
