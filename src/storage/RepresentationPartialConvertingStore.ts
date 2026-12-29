@@ -99,8 +99,9 @@ export class RepresentationPartialConvertingStore<T extends ResourceStore = Reso
     conditions?: Conditions,
   ): Promise<Representation> {
     const source = await super.getRepresentation(identifier, preferences, conditions);
-    let representation: Representation = new BasicRepresentation(source.data, new RepresentationMetadata(source.metadata), source.binary);
+    let representation: Representation | undefined;
     try {
+      representation = new BasicRepresentation(source.data, new RepresentationMetadata(source.metadata), source.binary);
       if (await this.shouldConvert(identifier, representation, preferences)) {
         representation = await this.outConverter.handleSafe({ identifier, representation, preferences });
       }
@@ -113,8 +114,10 @@ export class RepresentationPartialConvertingStore<T extends ResourceStore = Reso
       return new BasicRepresentation(representation.data, metadata, representation.binary);
     } catch (error) {
       // Never leak an open upstream stream (which holds ancestor read locks) when conversion fails.
-      if (!source.data.destroyed) source.data.destroy();
-      if (representation.data !== source.data && !representation.data.destroyed) representation.data.destroy();
+      if (source.data && !source.data.destroyed) source.data.destroy();
+      if (representation?.data && representation.data !== source.data && !representation.data.destroyed) {
+        representation.data.destroy();
+      }
       throw error;
     }
   }
