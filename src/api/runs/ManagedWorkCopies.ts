@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir, readFile, realpath, rename, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open as openFile, readdir, readFile, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -14,7 +15,8 @@ const execFileAsync = promisify(execFile);
 const logger = getLoggerFor('ManagedWorkCopies');
 
 export type WorkCopyState = 'preparing' | 'ready' | 'failed' | 'changes_saved' | 'reclaimed';
-export type UnsavedKind = 'uncommitted' | 'untracked' | 'new_commits' | 'stash' | 'other_branches' | 'changes_after_save';
+export type UnsavedKind =
+  | 'uncommitted' | 'untracked' | 'new_commits' | 'stash' | 'other_branches' | 'reflog_commits' | 'changes_after_save';
 
 const TRANSITIONS: Record<WorkCopyState, readonly WorkCopyState[]> = {
   preparing: [ 'ready', 'failed' ],
@@ -154,7 +156,7 @@ export class ManagedWorkCopies {
       logger.warn('Managed work copy root is not a private, real, absolute directory');
       throw new WorkCopyError('storage_unsafe', 'The managed work copy storage is not private');
     }
-    for (const name of [ 'copies', 'ledger', 'trash', 'home', 'lock' ]) await mkdir(path.join(root, name), { mode: 0o700, recursive: true });
+    for (const name of [ 'copies', 'ledger', 'trash', 'inspect', 'home', 'lock' ]) await mkdir(path.join(root, name), { mode: 0o700, recursive: true });
     const lock = await tryAcquirePiDurableWriter(path.join(root, 'lock'));
     if (!lock) throw new WorkCopyError('storage_unsafe', 'The managed work copy storage is owned by another process');
     const manager = new ManagedWorkCopies(options, lock);
@@ -277,14 +279,20 @@ export class ManagedWorkCopies {
 
   // ---- transitions -------------------------------------------------------------------------------------------
 
-  /** The caller has persisted the copy's changes. Reclaim later requires the copy to still look like it does now. */
-  async markChangesSaved(copyId: string): Promise<WorkCopyRecord> {
+  /**
+   * The caller has persisted the copy's changes as they were when `fingerprint` came from inspect(), taken before
+   * saving. A copy that looks different now has changes made after that point, so the mark is refused.
+   */
+  async markChangesSaved(copyId: string, fingerprint: string): Promise<WorkCopyRecord> {
     const record = await this.mustGet(copyId);
     this.requireTransition(record, 'changes_saved');
     const directory = await this.verifiedDirectory(record);
     if (!directory || !record.commit) throw new WorkCopyError('storage_unsafe', 'The work copy registration is not valid', copyId);
-    const inspection = await this.inspectDirectory(directory, record.commit);
-    return this.exclusive(() => this.commit({ ...record, savedFingerprint: inspection.fingerprint, settledAt: this.now() }, 'changes_saved'));
+    const current = await this.inspectDirectory(directory, record.commit);
+    if (current.fingerprint !== fingerprint) {
+      throw new WorkCopyError('fingerprint_mismatch', 'The work copy changed after the saved changes were captured', copyId);
+    }
+    return this.exclusive(() => this.commit({ ...record, savedFingerprint: fingerprint, settledAt: this.now() }, 'changes_saved'));
   }
 
   async markFailed(copyId: string, failure: WorkCopyErrorCode = 'prepare_failed'): Promise<WorkCopyRecord> {
@@ -355,11 +363,15 @@ export class ManagedWorkCopies {
         await this.discardPartial(record).catch(error => logger.warn(`Work copy ${record.copyId} cleanup failed: ${String(error)}`));
         await this.commit({ ...record, failure: 'interrupted', settledAt: this.now() }, 'failed');
       } else if (record.reclaiming && record.state !== 'reclaimed') {
-        await this.commit({ ...record, reclaiming: undefined }, 'reclaimed');
+        // The directory is only registered as gone once it has really left copies/. Otherwise the normal
+        // reclaim checks it again, so a crash between the marker and the move cannot orphan it.
+        if (await exists(path.join(this.root, 'copies', record.copyId))) await writeLedger(this.root, { ...record, reclaiming: undefined });
+        else await this.commit({ ...record, reclaiming: undefined }, 'reclaimed');
       }
     }
-    for (const name of await readdir(path.join(this.root, 'trash'))) {
-      await this.removeTrash(path.join(this.root, 'trash', name)).catch(error => logger.warn(`Work copy trash cleanup failed: ${String(error)}`));
+    for (const name of [ ...await readdir(path.join(this.root, 'trash')).then(names => names.map(entry => path.join('trash', entry))),
+      ...await readdir(path.join(this.root, 'inspect')).then(names => names.map(entry => path.join('inspect', entry))) ]) {
+      await this.removeTrash(path.join(this.root, name)).catch(error => logger.warn(`Work copy trash cleanup failed: ${String(error)}`));
     }
     await this.flushReports();
   }
@@ -496,13 +508,15 @@ export class ManagedWorkCopies {
 
   // ---- git ---------------------------------------------------------------------------------------------------
 
-  private git(args: string[], cwd: string, extra: { allowFile?: boolean; ceiling?: string; maxBuffer?: number } = {}): Promise<string> {
+  private git(args: string[], cwd: string, extra: { allowFile?: boolean; ceiling?: string; maxBuffer?: number; trusted?: TrustedGit } = {}): Promise<string> {
     return execFileAsync('git', [
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'credential.helper=', '-c', 'http.proxy=',
       '-c', 'https.proxy=', '-c', 'core.sshCommand=false', '-c', 'core.askPass=', '-c', 'filter.lfs.process=',
       '-c', 'filter.lfs.smudge=', '-c', 'filter.lfs.required=false', '-c', 'protocol.allow=never',
       '-c', `protocol.file.allow=${extra.allowFile ? 'always' : 'never'}`, '-c', 'gc.auto=0', '-c', 'core.quotepath=off',
-      '--no-optional-locks', ...args,
+      '-c', 'core.alternateRefsCommand=', '-c', 'core.attributesFile=/dev/null', '-c', 'core.excludesFile=/dev/null',
+      '--no-optional-locks',
+      ...(extra.trusted ? [ `--git-dir=${extra.trusted.gitDir}`, `--work-tree=${extra.trusted.workTree}` ] : []), ...args,
     ], {
       cwd,
       timeout: 10 * 60_000,
@@ -516,6 +530,8 @@ export class ManagedWorkCopies {
         GIT_ATTR_NOSYSTEM: '1',
         GIT_TERMINAL_PROMPT: '0',
         GIT_OPTIONAL_LOCKS: '0',
+        GIT_NO_REPLACE_OBJECTS: '1',
+        GIT_NO_LAZY_FETCH: '1',
         LC_ALL: 'C',
         ...(extra.ceiling && { GIT_CEILING_DIRECTORIES: extra.ceiling }),
       },
@@ -601,6 +617,8 @@ export class ManagedWorkCopies {
       const branches = (await this.git([ 'for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes', 'refs/tags' ], destination)).split('\n').filter(Boolean);
       for (const ref of branches) await this.git([ 'update-ref', '-d', ref ], destination);
       await this.git([ 'config', '--local', 'core.hooksPath', '/dev/null' ], destination);
+      // Reflogs from the clone name the source's own commits; only what the task does from here on belongs in them.
+      await rm(path.join(destination, '.git', 'logs'), { recursive: true, force: true });
       if (await exists(path.join(destination, '.git', 'objects', 'info', 'alternates'))) throw new Error('alternates present');
     } catch (error) {
       logger.warn(`Work copy ${record.copyId} clone failed: ${String(error)}`);
@@ -610,52 +628,213 @@ export class ManagedWorkCopies {
 
   /**
    * Everything the owner could lose by deleting the copy: uncommitted and untracked files, commits after the
-   * baseline, stashes and any ref beyond it. Ignored files are counted but never block.
+   * baseline (including ones only a reflog still names), stashes and any ref beyond it. Ignored files are
+   * counted but never block.
+   *
+   * The task can write anything below the copy, so git never runs against the copy's own repository metadata.
+   * It runs against a trusted git directory built outside the copy: our own config (so no filter, fsmonitor,
+   * include, hook, pager or promisor can exist), nothing from `info/` or `index`, and only plain refs, HEAD
+   * and reflogs copied as data. Objects are read through a read-only alternate, replace refs are disabled and
+   * the index is rebuilt from HEAD, so assume-unchanged, skip-worktree, excludes and core.worktree have no
+   * effect. Nothing here depends on listing dangerous settings.
    */
   private async inspectDirectory(directory: string, commit: string): Promise<WorkCopyInspection> {
-    const status = (await this.git([ 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored' ], directory)).split('\0');
-    const unsaved = new Set<UnsavedKind>();
-    const changed: string[] = [];
-    let ignoredCount = 0;
-    for (let index = 0; index < status.length; index++) {
-      const entry = status[index];
-      if (!entry) continue;
-      const code = entry.slice(0, 2);
-      if (/[RC]/u.test(code)) index++;
-      if (code === '!!') { ignoredCount++; continue; }
-      unsaved.add(code === '??' ? 'untracked' : 'uncommitted');
-      changed.push(entry.slice(3));
+    const holder = path.join(this.root, 'inspect', randomUUID());
+    const gitDir = path.join(holder, 'git');
+    try {
+      await mkdir(gitDir, { recursive: true, mode: 0o700 });
+      const sources = await buildTrustedGitDirectory(directory, gitDir, commit);
+      const trusted: TrustedGit = { gitDir, workTree: directory };
+      const run = (args: string[], options: { maxBuffer?: number } = {}) => this.git(args, holder, { ...options, trusted });
+      const head = (await run([ 'rev-parse', '--verify', 'HEAD^{commit}' ])).trim();
+      await run([ 'read-tree', head ]);
+
+      const status = (await run([ 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored' ])).split('\0');
+      const unsaved = new Set<UnsavedKind>();
+      const changed: string[] = [];
+      let ignoredCount = 0;
+      for (let index = 0; index < status.length; index++) {
+        const entry = status[index];
+        if (!entry) continue;
+        const code = entry.slice(0, 2);
+        if (/[RC]/u.test(code)) index++;
+        if (code === '!!') { ignoredCount++; continue; }
+        unsaved.add(code === '??' ? 'untracked' : 'uncommitted');
+        changed.push(entry.slice(3));
+      }
+      const outside = async (shas: string[]): Promise<boolean> => {
+        for (let start = 0; start < shas.length; start += 100) {
+          const count = Number((await run([ 'rev-list', '--count', ...shas.slice(start, start + 100), '--not', commit ])).trim());
+          if (!Number.isSafeInteger(count)) throw new Error('unreadable commit count');
+          if (count > 0) return true;
+        }
+        return false;
+      };
+      if (await outside([ head ])) unsaved.add('new_commits');
+      const refs = (await run([ 'for-each-ref', '--format=%(refname) %(objectname) %(*objectname)' ])).split('\n').filter(Boolean);
+      const refState: string[] = [];
+      const tips: string[] = [];
+      for (const line of refs) {
+        const [ name, object, peeled ] = line.split(' ');
+        if (name === 'refs/xpod/base') continue;
+        refState.push(line);
+        if (name !== 'refs/stash') tips.push(peeled || object);
+      }
+      const stash = refState.some(line => line.startsWith('refs/stash '));
+      if (stash) unsaved.add('stash');
+      if (tips.length > 0 && await outside(tips)) unsaved.add('other_branches');
+      if (sources.reflogShas.length > 0 && await outside(sources.reflogShas)) unsaved.add('reflog_commits');
+      const content = await fingerprintFiles(directory, changed.sort());
+      const fingerprint = createHash('sha256').update(JSON.stringify([ head, content, refState.sort(), sources.reflogShas.sort() ])).digest('hex');
+      return { unsaved: [ ...unsaved ], ignoredCount, fingerprint };
+    } finally {
+      await this.removeTrash(holder).catch(error => logger.warn(`Work copy inspection cleanup failed: ${String(error)}`));
     }
-    const ahead = Number((await this.git([ 'rev-list', '--count', `${commit}..HEAD` ], directory)).trim());
-    if (!Number.isSafeInteger(ahead)) throw new Error('unreadable commit count');
-    if (ahead > 0) unsaved.add('new_commits');
-    const stash = await this.git([ 'rev-parse', '--verify', '-q', 'refs/stash' ], directory).then(out => out.trim(), (error: { exitCode?: number }) => {
-      if (error.exitCode === 1) return '';
+  }
+}
+
+interface TrustedGit {
+  gitDir: string;
+  workTree: string;
+}
+
+const MAX_FILE_BYTES = 64 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
+const MAX_ENTRIES = 100_000;
+const MAX_METADATA_FILES = 20_000;
+const SHA_PATTERN = /[0-9a-f]{40}(?:[0-9a-f]{24})?/gu;
+
+function checkFailed(): never {
+  throw new Error('The work copy metadata cannot be trusted');
+}
+
+async function readRegular(file: string, maxBytes: number): Promise<Buffer> {
+  const handle = await openFile(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > maxBytes) checkFailed();
+    const buffer = Buffer.alloc(stat.size);
+    const { bytesRead } = await handle.read(buffer, 0, stat.size, 0);
+    return buffer.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Copies ref or log files as plain data. A link, a special file or an oversized or excessive tree fails the check. */
+async function copyPlainTree(from: string, to: string, maxFileBytes: number, budget: { files: number }, onFile?: (data: Buffer) => void): Promise<void> {
+  const stat = await lstat(from).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (!stat) return;
+  if (!stat.isDirectory() || stat.isSymbolicLink()) checkFailed();
+  await mkdir(to, { recursive: true, mode: 0o700 });
+  for (const name of await readdir(from)) {
+    const source = path.join(from, name);
+    const entry = await lstat(source);
+    if (entry.isSymbolicLink()) checkFailed();
+    if (entry.isDirectory()) {
+      await copyPlainTree(source, path.join(to, name), maxFileBytes, budget, onFile);
+    } else if (entry.isFile()) {
+      if (++budget.files > MAX_METADATA_FILES) checkFailed();
+      const data = await readRegular(source, maxFileBytes);
+      await writeFile(path.join(to, name), data, { mode: 0o600 });
+      onFile?.(data);
+    } else checkFailed();
+  }
+}
+
+/** Builds the trusted git directory for one inspection and returns the commits its reflogs mention. */
+async function buildTrustedGitDirectory(copy: string, gitDir: string, commit: string): Promise<{ reflogShas: string[] }> {
+  const metadata = path.join(copy, '.git');
+  const objects = path.join(metadata, 'objects');
+  const stat = await lstat(metadata);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) checkFailed();
+  // Object storage must be the copy's own: no link, no alternates, no entry that leaves it.
+  const objectStat = await lstat(objects);
+  if (!objectStat.isDirectory() || objectStat.isSymbolicLink() || await realpath(objects) !== objects) checkFailed();
+  for (const name of await readdir(objects)) {
+    const entry = await lstat(path.join(objects, name));
+    if (entry.isSymbolicLink() || !entry.isDirectory()) checkFailed();
+  }
+  for (const name of [ 'alternates', 'http-alternates' ]) {
+    if (await lstat(path.join(objects, 'info', name)).then(() => true, () => false)) checkFailed();
+  }
+  for (const name of await readdir(path.join(objects, 'pack')).catch(() => [])) {
+    if (!(await lstat(path.join(objects, 'pack', name))).isFile()) checkFailed();
+  }
+  const sha256 = commit.length === 64;
+  await writeFile(path.join(gitDir, 'config'), [
+    '[core]', `\trepositoryformatversion = ${sha256 ? 1 : 0}`, '\tbare = false', '\tfilemode = true',
+    ...(sha256 ? [ '[extensions]', '\tobjectformat = sha256' ] : []), '',
+  ].join('\n'), { mode: 0o600 });
+  await mkdir(path.join(gitDir, 'objects', 'info'), { recursive: true });
+  await writeFile(path.join(gitDir, 'objects', 'info', 'alternates'), `${objects}\n`, { mode: 0o600 });
+  const head = (await readRegular(path.join(metadata, 'HEAD'), 4096)).toString('utf8');
+  if (!/^(?:ref: refs\/[A-Za-z0-9._\/-]+|[0-9a-f]{40}(?:[0-9a-f]{24})?)\n?$/u.test(head)) checkFailed();
+  await writeFile(path.join(gitDir, 'HEAD'), head, { mode: 0o600 });
+  const budget = { files: 0 };
+  await copyPlainTree(path.join(metadata, 'refs'), path.join(gitDir, 'refs'), 4096, budget);
+  await mkdir(path.join(gitDir, 'refs'), { recursive: true });
+  const packed = await readRegular(path.join(metadata, 'packed-refs'), 32 * 1024 * 1024).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (packed) await writeFile(path.join(gitDir, 'packed-refs'), packed, { mode: 0o600 });
+  const reflogShas = new Set<string>();
+  await copyPlainTree(path.join(metadata, 'logs'), path.join(gitDir, 'logs'), 4 * 1024 * 1024, budget, data => {
+    for (const line of data.toString('utf8').split('\n')) {
+      for (const sha of line.slice(0, 130).match(SHA_PATTERN) ?? []) {
+        if (!/^0+$/u.test(sha)) reflogShas.add(sha);
+      }
+    }
+  });
+  return { reflogShas: [ ...reflogShas ] };
+}
+
+/**
+ * Hashes the content, mode and link target of every changed or untracked path, so a task cannot make a
+ * different file look the same by restoring a timestamp. Anything too large to hash fails the check.
+ */
+async function fingerprintFiles(directory: string, paths: string[]): Promise<string[]> {
+  const budget = { entries: 0, bytes: 0 };
+  const result: string[] = [];
+  const visit = async (relative: string): Promise<void> => {
+    if (++budget.entries > MAX_ENTRIES) throw new Error('Too many changed files to check');
+    const full = path.join(directory, relative);
+    const stat = await lstat(full).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return undefined;
       throw error;
     });
-    if (stash) unsaved.add('stash');
-    const refs = (await this.git([ 'for-each-ref', '--format=%(refname) %(objectname) %(*objectname)' ], directory)).split('\n').filter(Boolean);
-    const refState: string[] = [];
-    for (const line of refs) {
-      const [ name, object, peeled ] = line.split(' ');
-      if (name === 'refs/xpod/base' || name === 'refs/stash') continue;
-      refState.push(line);
-      const tip = peeled || object;
-      const inside = await this.git([ 'merge-base', '--is-ancestor', tip, commit ], directory).then(() => true, (error: { exitCode?: number }) => {
-        if (error.exitCode === 1) return false;
-        throw error;
-      });
-      if (!inside) unsaved.add('other_branches');
+    if (!stat) { result.push(`${relative}:deleted`); return; }
+    if (stat.isSymbolicLink()) {
+      result.push(`${relative}:link:${createHash('sha256').update(await readlink(full)).digest('hex')}`);
+    } else if (stat.isDirectory()) {
+      result.push(`${relative}:dir:${stat.mode & 0o777}`);
+      for (const name of (await readdir(full)).sort()) await visit(path.join(relative, name));
+    } else if (stat.isFile()) {
+      if (stat.size > MAX_FILE_BYTES || (budget.bytes += stat.size) > MAX_TOTAL_BYTES) throw new Error('A changed file is too large to check');
+      const hash = createHash('sha256');
+      const handle = await openFile(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const chunk = Buffer.alloc(1024 * 1024);
+        for (let position = 0; position < stat.size;) {
+          const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+          if (bytesRead === 0) break;
+          hash.update(chunk.subarray(0, bytesRead));
+          position += bytesRead;
+        }
+      } finally {
+        await handle.close();
+      }
+      result.push(`${relative}:file:${stat.mode & 0o777}:${hash.digest('hex')}`);
+    } else {
+      throw new Error('A changed path is not a regular file');
     }
-    const head = (await this.git([ 'rev-parse', '--verify', 'HEAD' ], directory)).trim();
-    const files: string[] = [];
-    for (const file of changed.sort()) {
-      const stat = await lstat(path.join(directory, file)).catch(() => undefined);
-      files.push(`${file}:${stat?.size ?? -1}:${stat?.mtimeMs ?? -1}`);
-    }
-    const fingerprint = createHash('sha256').update(JSON.stringify([ head, files, refState.sort(), stash ])).digest('hex');
-    return { unsaved: [ ...unsaved ], ignoredCount, fingerprint };
-  }
+  };
+  for (const relative of paths) await visit(relative.replace(/\/$/u, ''));
+  return result;
 }
 
 function copyIdFor(taskId: string, key: string): string {

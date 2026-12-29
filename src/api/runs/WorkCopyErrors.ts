@@ -15,6 +15,7 @@ export type WorkCopyErrorCode =
   | 'copy_not_found'
   | 'invalid_transition'
   | 'storage_unsafe'
+  | 'fingerprint_mismatch'
   | 'interrupted';
 
 /**

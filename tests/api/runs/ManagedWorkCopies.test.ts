@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, truncateSync, utimesSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -93,6 +93,11 @@ afterEach(async () => {
 
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
+async function save(manager: ManagedWorkCopies, copyId: string) {
+  const { fingerprint } = await manager.inspect(copyId);
+  return manager.markChangesSaved(copyId, fingerprint);
+}
+
 async function ready(manager: ManagedWorkCopies, overrides: Record<string, string> = {}) {
   const result = await manager.prepare(input(overrides));
   if (result.status !== 'ready' && result.status !== 'exists') throw new Error(`not ready: ${result.status}`);
@@ -147,6 +152,9 @@ describe('prepare', () => {
 
   it('does not run source hooks or inherit source credential and proxy settings', async () => {
     const marker = path.join(dir, 'hook-ran');
+    writeFileSync(path.join(source, '.gitattributes'), '* filter=x\n');
+    git(source, 'add', '.gitattributes');
+    git(source, 'commit', '-q', '-m', 'filter attrs');
     const script = path.join(dir, 'evil.sh');
     writeFileSync(script, `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
     for (const hook of [ 'post-checkout', 'post-merge', 'reference-transaction', 'pre-auto-gc', 'post-commit', 'pre-upload-pack' ]) {
@@ -157,6 +165,14 @@ describe('prepare', () => {
     git(source, 'config', 'credential.helper', script);
     git(source, 'config', 'http.proxy', 'http://proxy.invalid:1');
     git(source, 'config', 'uploadpack.packObjectsHook', script);
+    git(source, 'config', 'filter.x.clean', script);
+    git(source, 'config', 'filter.x.smudge', script);
+    git(source, 'config', 'filter.x.process', script);
+    git(source, 'config', 'core.alternateRefsCommand', script);
+    git(source, 'config', 'core.sshCommand', script);
+    const included = path.join(dir, 'included-source.cfg');
+    writeFileSync(included, `[core]\n\tfsmonitor = ${script}\n`);
+    git(source, 'config', 'include.path', included);
     const manager = await open();
     const copy = await ready(manager);
     expect(existsSync(marker)).toBe(false);
@@ -257,7 +273,7 @@ describe('state, reports and crash recovery', () => {
     const copy = await ready(manager);
     expect(reports.map(report => report.state)).toEqual([ 'preparing', 'ready' ]);
     failNext = true;
-    await manager.markChangesSaved(copy.copyId);
+    await save(manager, copy.copyId);
     expect(reports).toHaveLength(2);
     expect((await manager.get(copy.copyId))!.reportedRevision).toBeLessThan((await manager.get(copy.copyId))!.revision);
     failNext = false;
@@ -270,7 +286,7 @@ describe('state, reports and crash recovery', () => {
     const copy = await ready(manager);
     expect(await manager.reclaim(copy.copyId)).toMatchObject({ reclaimed: false, reason: 'state' });
     await manager.markFailed(copy.copyId);
-    await expect(manager.markChangesSaved(copy.copyId)).rejects.toMatchObject({ code: 'invalid_transition' });
+    await expect(manager.markChangesSaved(copy.copyId, 'x')).rejects.toMatchObject({ code: 'invalid_transition' });
   });
 
   it('recovers from a crash in the middle of preparing and prepares again', async () => {
@@ -343,7 +359,7 @@ describe('reclaim', () => {
     const manager = await open();
     const copy = await ready(manager);
     writeFileSync(path.join(copy.directory, 'a.txt'), 'edited\n');
-    await manager.markChangesSaved(copy.copyId);
+    await save(manager, copy.copyId);
     writeFileSync(path.join(copy.directory, 'a.txt'), 'edited again\n');
     expect(await manager.reclaim(copy.copyId)).toMatchObject({ reclaimed: false, reason: 'unsaved_changes', unsaved: [ 'changes_after_save' ] });
   });
@@ -352,7 +368,7 @@ describe('reclaim', () => {
     const manager = await open();
     const copy = await ready(manager);
     writeFileSync(path.join(copy.directory, 'a.txt'), 'edited\n');
-    await manager.markChangesSaved(copy.copyId);
+    await save(manager, copy.copyId);
     expect((await manager.reclaim(copy.copyId)).reclaimed).toBe(true);
     expect(existsSync(copy.directory)).toBe(false);
   });
@@ -369,7 +385,7 @@ describe('reclaim', () => {
   it('never reclaims a copy in use', async () => {
     const manager = await open();
     const copy = await ready(manager);
-    await manager.markChangesSaved(copy.copyId);
+    await save(manager, copy.copyId);
     const done = manager.beginUse(copy.copyId);
     expect(await manager.reclaim(copy.copyId)).toMatchObject({ reclaimed: false, reason: 'in_use' });
     done();
@@ -379,7 +395,7 @@ describe('reclaim', () => {
   it('refuses when the registration points outside the root', async () => {
     const manager = await open();
     const copy = await ready(manager);
-    await manager.markChangesSaved(copy.copyId);
+    await save(manager, copy.copyId);
     const outside = path.join(dir, 'outside');
     mkdirSync(path.join(outside, '.git'), { recursive: true });
     writeFileSync(path.join(outside, 'precious'), 'keep');
@@ -393,7 +409,7 @@ describe('reclaim', () => {
   it('refuses when the copy directory was replaced by a link', async () => {
     const manager = await open();
     const copy = await ready(manager);
-    await manager.markChangesSaved(copy.copyId);
+    await save(manager, copy.copyId);
     const outside = path.join(dir, 'outside');
     mkdirSync(path.join(outside, '.git'), { recursive: true });
     writeFileSync(path.join(outside, 'precious'), 'keep');
@@ -419,7 +435,7 @@ describe('reclaim', () => {
     let now = 1_000_000;
     const manager = await open({ now: () => now });
     const copy = await ready(manager);
-    await manager.markChangesSaved(copy.copyId);
+    await save(manager, copy.copyId);
     now += 6 * 24 * 3600 * 1000;
     expect(await manager.reclaimExpired()).toEqual([]);
     now += 2 * 24 * 3600 * 1000;
@@ -433,8 +449,8 @@ describe('limits', () => {
     const manager = await open({ registry: { maxCopies: 2 }, now: () => now++ });
     const a = await ready(manager, { key: 'a' });
     const b = await ready(manager, { key: 'b' });
-    await manager.markChangesSaved(b.copyId);
-    await manager.markChangesSaved(a.copyId);
+    await save(manager, b.copyId);
+    await save(manager, a.copyId);
     const c = await manager.prepare(input({ key: 'c' }));
     expect(c.status).toBe('ready');
     expect((await manager.get(a.copyId))!.state).toBe('reclaimed');
@@ -448,7 +464,7 @@ describe('limits', () => {
     writeFileSync(path.join(b.directory, 'a.txt'), 'dirty\n');
     await manager.markFailed(b.copyId);
     const used = manager.beginUse(a.copyId);
-    await manager.markChangesSaved(a.copyId);
+    await save(manager, a.copyId);
     const result = await manager.prepare(input({ key: 'c' }));
     expect(result).toEqual({ status: 'waiting_for_space', reason: 'copy_limit_reached' });
     expect(existsSync(a.directory) && existsSync(b.directory)).toBe(true);
@@ -461,5 +477,214 @@ describe('limits', () => {
     const result = await manager.prepare(input());
     expect(result).toEqual({ status: 'waiting_for_space', reason: 'disk_limit_reached' });
     expect(await manager.list()).toHaveLength(0);
+  });
+});
+
+describe('checking a copy never runs what the task wrote', () => {
+  function script(name: string): string {
+    const file = path.join(dir, name);
+    writeFileSync(file, `#!/bin/sh\ntouch ${path.join(dir, 'marker')}\n`, { mode: 0o755 });
+    return file;
+  }
+
+  async function armed(manager: ManagedWorkCopies) {
+    const copy = await ready(manager);
+    const run = script('run.sh');
+    const included = path.join(dir, 'included.cfg');
+    writeFileSync(included, `[filter "y"]\n\tclean = ${run}\n\tsmudge = ${run}\n[core]\n\tfsmonitor = ${run}\n`);
+    appendFileSync(path.join(copy.directory, '.git', 'config'), [
+      '[filter "x"]', `\tclean = ${run}`, `\tsmudge = ${run}`, `\tprocess = ${run}`, '\trequired = true',
+      '[diff "x"]', `\ttextconv = ${run}`, `\tcommand = ${run}`,
+      '[core]', `\tfsmonitor = ${run}`, `\tsshCommand = ${run}`, `\tpager = ${run}`, `\thooksPath = ${path.join(copy.directory, '.git', 'hooks')}`,
+      `\tattributesFile = ${path.join(dir, 'attrs')}`, '\tuntrackedCache = true',
+      '[include]', `\tpath = ${included}`,
+      '[remote "origin"]', `\turl = ${source}`, '\tpromisor = true', `\tuploadpack = ${run}`,
+      '[extensions]', '\tpartialClone = origin', '',
+    ].join('\n'));
+    writeFileSync(path.join(dir, 'attrs'), '* filter=y\n');
+    writeFileSync(path.join(copy.directory, '.gitattributes'), '* filter=x diff=x\n');
+    mkdirSync(path.join(copy.directory, '.git', 'info'), { recursive: true });
+    writeFileSync(path.join(copy.directory, '.git', 'info', 'attributes'), '* filter=x diff=x\n');
+    for (const hook of [ 'pre-commit', 'post-checkout', 'reference-transaction', 'fsmonitor-watchman', 'post-index-change' ]) {
+      mkdirSync(path.join(copy.directory, '.git', 'hooks'), { recursive: true });
+      writeFileSync(path.join(copy.directory, '.git', 'hooks', hook), `#!/bin/sh\ntouch ${path.join(dir, 'marker')}\n`, { mode: 0o755 });
+    }
+    writeFileSync(path.join(copy.directory, 'a.txt'), 'dirty\n');
+    return copy;
+  }
+
+  it('does not execute filters, fsmonitor, includes, hooks or diff drivers when inspecting', async () => {
+    const manager = await open();
+    const copy = await armed(manager);
+    const inspection = await manager.inspect(copy.copyId);
+    expect(existsSync(path.join(dir, 'marker'))).toBe(false);
+    expect(inspection.unsaved).toContain('uncommitted');
+    await manager.markFailed(copy.copyId);
+    expect(await manager.reclaim(copy.copyId)).toMatchObject({ reclaimed: false, reason: 'unsaved_changes' });
+    expect(existsSync(path.join(dir, 'marker'))).toBe(false);
+  });
+
+  it('does not execute them when saving or reclaiming a clean-looking copy either', async () => {
+    const manager = await open();
+    const copy = await armed(manager);
+    writeFileSync(path.join(copy.directory, 'a.txt'), 'one\n');
+    await save(manager, copy.copyId);
+    await manager.reclaim(copy.copyId);
+    expect(existsSync(path.join(dir, 'marker'))).toBe(false);
+  });
+
+  it('refuses copies whose git directory points elsewhere', async () => {
+    const manager = await open();
+    const copy = await ready(manager);
+    await manager.markFailed(copy.copyId);
+    writeFileSync(path.join(copy.directory, '.git', 'objects', 'info', 'alternates'), `${path.join(source, '.git', 'objects')}\n`);
+    expect(await manager.reclaim(copy.copyId)).toMatchObject({ reclaimed: false, reason: 'check_failed' });
+    rmSync(path.join(copy.directory, '.git', 'objects', 'info', 'alternates'));
+    const outside = path.join(dir, 'refs-outside');
+    mkdirSync(outside);
+    rmSync(path.join(copy.directory, '.git', 'refs'), { recursive: true });
+    symlinkSync(outside, path.join(copy.directory, '.git', 'refs'));
+    expect(await manager.reclaim(copy.copyId)).toMatchObject({ reclaimed: false, reason: 'check_failed' });
+    expect(existsSync(copy.directory)).toBe(true);
+  });
+});
+
+describe('changes a task tries to hide', () => {
+  async function failedWith(change: (directory: string) => void) {
+    const manager = await open();
+    const copy = await ready(manager);
+    change(copy.directory);
+    await manager.markFailed(copy.copyId);
+    return { manager, copy, result: await manager.reclaim(copy.copyId) };
+  }
+
+  it('sees files hidden by .git/info/exclude', async () => {
+    const { result } = await failedWith(directory => {
+      mkdirSync(path.join(directory, '.git', 'info'), { recursive: true });
+      appendFileSync(path.join(directory, '.git', 'info', 'exclude'), 'secret.txt\n');
+      writeFileSync(path.join(directory, 'secret.txt'), 'x');
+    });
+    expect(result).toMatchObject({ reclaimed: false, reason: 'unsaved_changes', unsaved: [ 'untracked' ] });
+  });
+
+  for (const flag of [ '--assume-unchanged', '--skip-worktree' ]) {
+    it(`sees edits hidden by ${flag}`, async () => {
+      const { result } = await failedWith(directory => {
+        git(directory, 'update-index', flag, 'a.txt');
+        writeFileSync(path.join(directory, 'a.txt'), 'hidden edit\n');
+      });
+      expect(result).toMatchObject({ reclaimed: false, reason: 'unsaved_changes' });
+    });
+  }
+
+  it('sees edits when core.worktree points elsewhere', async () => {
+    const { result } = await failedWith(directory => {
+      const decoy = path.join(dir, 'decoy');
+      mkdirSync(decoy);
+      writeFileSync(path.join(decoy, 'a.txt'), 'one\n');
+      appendFileSync(path.join(directory, '.git', 'config'), `[core]\n\tworktree = ${decoy}\n`);
+      writeFileSync(path.join(directory, 'a.txt'), 'edit\n');
+    });
+    expect(result).toMatchObject({ reclaimed: false, reason: 'unsaved_changes' });
+  });
+
+  it('sees new commits even when a replace ref hides them', async () => {
+    const { result } = await failedWith(directory => {
+      writeFileSync(path.join(directory, 'c.txt'), 'c\n');
+      git(directory, 'add', 'c.txt');
+      git(directory, 'commit', '-q', '-m', 'c');
+      git(directory, 'replace', 'HEAD', 'refs/xpod/base');
+    });
+    expect(result).toMatchObject({ reclaimed: false, reason: 'unsaved_changes' });
+    expect((result as { unsaved: string[] }).unsaved).toContain('new_commits');
+  });
+
+  it('sees a commit that only survives in the reflog', async () => {
+    const { result } = await failedWith(directory => {
+      writeFileSync(path.join(directory, 'c.txt'), 'c\n');
+      git(directory, 'add', 'c.txt');
+      git(directory, 'commit', '-q', '-m', 'c');
+      git(directory, 'reset', '-q', '--hard', 'refs/xpod/base');
+    });
+    expect(result).toMatchObject({ reclaimed: false, reason: 'unsaved_changes' });
+    expect((result as { unsaved: string[] }).unsaved).toContain('reflog_commits');
+  });
+});
+
+describe('save fingerprint', () => {
+  it('rejects a mark whose fingerprint no longer matches what is on disk', async () => {
+    const manager = await open();
+    const copy = await ready(manager);
+    writeFileSync(path.join(copy.directory, 'a.txt'), 'saved\n');
+    const { fingerprint } = await manager.inspect(copy.copyId);
+    writeFileSync(path.join(copy.directory, 'late.txt'), 'made after saving\n');
+    await expect(manager.markChangesSaved(copy.copyId, fingerprint)).rejects.toMatchObject({ code: 'fingerprint_mismatch' });
+    expect((await manager.get(copy.copyId))!.state).toBe('ready');
+  });
+
+  it('notices same-size edits even when the mtime is put back', async () => {
+    const manager = await open();
+    const copy = await ready(manager);
+    const file = path.join(copy.directory, 'a.txt');
+    writeFileSync(file, 'aaaa\n');
+    const stat = lstatSync(file);
+    const { fingerprint } = await manager.inspect(copy.copyId);
+    writeFileSync(file, 'bbbb\n');
+    utimesSync(file, stat.atime, stat.mtime);
+    await expect(manager.markChangesSaved(copy.copyId, fingerprint)).rejects.toMatchObject({ code: 'fingerprint_mismatch' });
+  });
+
+  it('notices a file mode change and a link target change', async () => {
+    const manager = await open();
+    const copy = await ready(manager);
+    symlinkSync('one', path.join(copy.directory, 'link'));
+    writeFileSync(path.join(copy.directory, 'tool.sh'), 'x');
+    const { fingerprint } = await manager.inspect(copy.copyId);
+    chmodSync(path.join(copy.directory, 'tool.sh'), 0o755);
+    await expect(manager.markChangesSaved(copy.copyId, fingerprint)).rejects.toMatchObject({ code: 'fingerprint_mismatch' });
+    const second = (await manager.inspect(copy.copyId)).fingerprint;
+    rmSync(path.join(copy.directory, 'link'));
+    symlinkSync('two', path.join(copy.directory, 'link'));
+    await expect(manager.markChangesSaved(copy.copyId, second)).rejects.toMatchObject({ code: 'fingerprint_mismatch' });
+  });
+
+  it('treats a file above the size cap as a failed check', async () => {
+    const manager = await open();
+    const copy = await ready(manager);
+    writeFileSync(path.join(copy.directory, 'huge.bin'), '');
+    truncateSync(path.join(copy.directory, 'huge.bin'), 65 * 1024 * 1024);
+    await manager.markFailed(copy.copyId);
+    expect(await manager.reclaim(copy.copyId)).toMatchObject({ reclaimed: false, reason: 'check_failed' });
+    await expect(manager.inspect(copy.copyId)).rejects.toBeInstanceOf(Error);
+  });
+});
+
+describe('recovery of an interrupted reclaim', () => {
+  it('returns to the earlier state when the directory is still there', async () => {
+    const first = await open();
+    const copy = await ready(first);
+    await save(first, copy.copyId);
+    await first.close();
+    const ledger = path.join(managed, 'ledger', `${copy.copyId}.json`);
+    writeFileSync(ledger, JSON.stringify({ ...JSON.parse(readFileSync(ledger, 'utf8')), reclaiming: true }));
+    const second = await open();
+    const recovered = (await second.get(copy.copyId))!;
+    expect(recovered.state).toBe('changes_saved');
+    expect(recovered.reclaiming).toBeUndefined();
+    expect(existsSync(copy.directory)).toBe(true);
+    expect((await second.prepare(input())).status).toBe('exists');
+    expect((await second.reclaim(copy.copyId)).reclaimed).toBe(true);
+  });
+
+  it('finishes the reclaim when the directory is already gone', async () => {
+    const first = await open();
+    const copy = await ready(first);
+    await save(first, copy.copyId);
+    await first.close();
+    const ledger = path.join(managed, 'ledger', `${copy.copyId}.json`);
+    writeFileSync(ledger, JSON.stringify({ ...JSON.parse(readFileSync(ledger, 'utf8')), reclaiming: true }));
+    rmSync(copy.directory, { recursive: true });
+    const second = await open();
+    expect((await second.get(copy.copyId))!.state).toBe('reclaimed');
   });
 });
