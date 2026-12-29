@@ -2298,36 +2298,83 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     if (typeof owner !== 'string' || !owner.trim() || !isRunFinishStatus(proposed.status)) return false;
     const db = await this.getDb(context);
     const iri = this.resolveDataResource(proposed.id, context);
-    const merged = await updateConditionalResource<RunRecordData | undefined>({
-      iri, fetch: this.runDocumentFetch(context), columns: Run.columns, explicitColumnsOnly: true,
-      serialize: values => db.insert(Run).values({ id: proposed.id, ...values }).toSPARQL().query,
-      update: (quads, readInline) => {
-        const current = this.readRunDocumentState(quads, iri, proposed.updatedAt, proposed.createdAt);
-        if (current.status !== RunStatus.RUNNING || current.leaseOwner !== owner ||
-            readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA)) ||
-            readPendingRunDelivery(readInline('metadata', RUN_PENDING_DELIVERY_METADATA))) {
-          return { result: undefined };
-        }
-        const result = mergeRunCancellation({ ...proposed, ...current, ...runFinishChanges(proposed) }, current);
-        const values = this.runValues(result);
-        const finishValues = Object.fromEntries(
-          [...Object.keys(runFinishChanges(result)), 'cancelRequestedAt'].map(key => [key, values[key]]),
-        );
-        const metadataChanges = runFinishMetadataChanges(result, {
-          approvalSessionKey: readInline('metadata', 'approvalSessionKey'),
-          waitingTool: this.parseJsonObject(readInline('metadata', 'waitingTool')),
-        });
-        result.metadata = { ...proposed.metadata, ...metadataChanges };
-        return { result, values: finishValues,
-          inline: Object.entries(metadataChanges).map(([key, value]) => ({ column: 'metadata', key, value })),
-        };
-      },
-    });
+    const fetchRun = this.runDocumentFetch(context);
+    const serialize = (values: Record<string, unknown>) => db.insert(Run).values({ id: proposed.id, ...values }).toSPARQL().query;
+    // The state this call asked the Pod to commit; set on every conditional-write attempt.
+    const tried: { attempted?: RunRecordData } = {};
+    let merged: RunRecordData | undefined;
+    try {
+      merged = await updateConditionalResource<RunRecordData | undefined>({
+        iri, fetch: fetchRun, columns: Run.columns, explicitColumnsOnly: true, serialize,
+        update: (quads, readInline) => {
+          const current = this.readRunDocumentState(quads, iri, proposed.updatedAt, proposed.createdAt);
+          if (current.status !== RunStatus.RUNNING || current.leaseOwner !== owner ||
+              readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA)) ||
+              readPendingRunDelivery(readInline('metadata', RUN_PENDING_DELIVERY_METADATA))) {
+            return { result: undefined };
+          }
+          const result = mergeRunCancellation({ ...proposed, ...current, ...runFinishChanges(proposed) }, current);
+          const values = this.runValues(result);
+          const finishValues = Object.fromEntries(
+            [...Object.keys(runFinishChanges(result)), 'cancelRequestedAt'].map(key => [key, values[key]]),
+          );
+          const metadataChanges = runFinishMetadataChanges(result, {
+            approvalSessionKey: readInline('metadata', 'approvalSessionKey'),
+            waitingTool: this.parseJsonObject(readInline('metadata', 'waitingTool')),
+          });
+          result.metadata = { ...proposed.metadata, ...metadataChanges };
+          tried.attempted = result;
+          return { result, values: finishValues,
+            inline: Object.entries(metadataChanges).map(([key, value]) => ({ column: 'metadata', key, value })),
+          };
+        },
+      });
+    } catch (error) {
+      // A PUT can commit although its response is lost (network error, 5xx).
+      // Never replay it: re-read once and accept only a state that is exactly
+      // what this call tried to write; anything else keeps the original failure.
+      const { attempted } = tried;
+      const committed = attempted && await this.readCommittedFinish(iri, fetchRun, serialize, owner, attempted).catch(() => undefined);
+      if (committed === undefined) throw error;
+      if (committed === false) return false;
+      merged = attempted;
+    }
     if (!merged) return false;
     await this.invalidateInlineCache(db);
     Object.assign(proposed, runFinishChanges(merged), { cancelRequestedAt: merged.cancelRequestedAt });
     if (merged.metadata !== undefined) proposed.metadata = merged.metadata;
     return true;
+  }
+
+  /**
+   * Read the Run once after an unknown write outcome.
+   * true: the Pod holds exactly the finish this caller attempted (not RUNNING, no
+   *   lease, identical status/error/timestamps and waiting tool).
+   * false: the Run is no longer this owner's RUNNING attempt and does not match.
+   * undefined: still this owner's RUNNING attempt, so the write did not commit.
+   * Timestamps have one-second resolution and no attempt id is persisted, so a
+   * foreign finish with the same status, error text and second is indistinguishable.
+   */
+  private async readCommittedFinish(
+    iri: string, fetchRun: typeof fetch, serialize: (values: Record<string, unknown>) => string,
+    owner: string, attempted: RunRecordData,
+  ): Promise<boolean | undefined> {
+    return updateConditionalResource<boolean | undefined>({
+      iri, fetch: fetchRun, columns: Run.columns, serialize,
+      update: (quads, readInline) => {
+        const state = this.readRunDocumentState(quads, iri, attempted.updatedAt, attempted.createdAt);
+        if (state.status === RunStatus.RUNNING && state.leaseOwner === owner) return { result: undefined };
+        const tool = (value: unknown) => value && typeof value === 'object' ? value as Record<string, unknown> : {};
+        const waiting = tool(this.parseJsonObject(readInline('metadata', 'waitingTool')));
+        const attemptedWaiting = tool(attempted.metadata?.waitingTool);
+        const same = state.status === attempted.status && state.leaseOwner === undefined &&
+          state.leaseExpiresAt === undefined && state.completedAt === attempted.completedAt &&
+          state.heartbeatAt === attempted.heartbeatAt && state.updatedAt === attempted.updatedAt &&
+          (state.error || undefined) === (attempted.error || undefined) &&
+          waiting.itemId === attemptedWaiting.itemId && waiting.requestId === attemptedWaiting.requestId;
+        return { result: same };
+      },
+    });
   }
 
   async saveRun(run: RunRecordData, context: StoreContext): Promise<void> {

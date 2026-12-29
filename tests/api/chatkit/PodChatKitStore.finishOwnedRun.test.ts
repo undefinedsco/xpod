@@ -2,6 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { Parser } from 'n3';
 import { drizzle } from '@undefineds.co/drizzle-solid';
 import { PodChatKitStore } from '../../../src/api/chatkit/pod-store';
+import { TaskService } from '../../../src/api/tasks/TaskService';
+import { TaskAuthBindingService } from '../../../src/api/tasks/TaskAuthBinding';
+import { TaskStatus, TaskTriggerKind } from '../../../src/api/tasks/schema';
+import type { RunExecutionBackend } from '../../../src/api/runs/RunExecutionBackend';
 import { InMemoryStore, type StoreContext } from '../../../src/api/chatkit/store';
 import { Run } from '../../../src/api/runs/schema';
 import type { RunRecordData } from '../../../src/api/runs/store';
@@ -13,14 +17,14 @@ const proposedRun = (): RunRecordData => ({
   id, thread: 'task/work/index.ttl#thread', workspace: `${pod}work/`,
   runner: 'pi:pi', status: 'completed', createdAt: 1, updatedAt: 3, completedAt: 3,
 });
-const seed = (status = 'running', owner: string | null = 'worker', cancelled = false) => [
+const seed = (status = 'running', owner: string | null = 'worker', cancelled = false, iri = `${pod}.data/${id}`) => [
   `<${iri}> a <${Run.config.type}>; <${Run.columns.status.options.predicate}> "${status}".`,
   owner === null ? '' : `<${iri}> <${Run.columns.leaseOwner.options.predicate}> "${owner}".`,
   cancelled ? `<${iri}> <${Run.columns.cancelRequestedAt.options.predicate}> "1970-01-01T00:00:02.000Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>.` : '',
   `<${iri}> <urn:untouched> "preserve".`,
 ].join('\n');
 
-function fixture(initial: string, concurrent?: string, writeStatus = 204) {
+function fixture(initial: string, concurrent?: string, writeStatus = 204, lost?: 'http500' | 'reject') {
   let body = initial;
   let version = 1;
   let puts = 0;
@@ -41,6 +45,9 @@ function fixture(initial: string, concurrent?: string, writeStatus = 204) {
       if (writeStatus !== 204) return new Response(null, { status: writeStatus });
       body = String(init.body);
       version += 1;
+      // The Pod committed the PUT, but the caller never sees a success response.
+      if (lost === 'reject') throw new TypeError('fetch failed');
+      if (lost === 'http500') return new Response(null, { status: 500 });
       return new Response(null, { status: 204 });
     }
     reads += 1;
@@ -323,5 +330,57 @@ describe.each(['memory', 'pod'] as const)('%s approval session preservation', ba
       expect(f.body).toContain(existingKey ?? 'new-session');
       if (existingKey) expect(f.body).not.toContain('new-session');
     }
+  });
+});
+
+
+describe('Pod owned Run completion with an unknown write outcome', () => {
+  const finished = () => ({ ...proposedRun(), status: 'failed' as const, error: 'boom', heartbeatAt: 3 });
+
+  it.each(['http500', 'reject'] as const)('confirms its own committed write after %s', async lost => {
+    const f = fixture(seed(), undefined, 204, lost);
+    const proposed = finished();
+    expect(await f.store.finishOwnedRun(proposed, 'worker', f.context)).toBe(true);
+    expect(f.puts).toBe(1); // never replays the write
+    expect(f.values(Run.columns.status.options.predicate!)).toEqual(['failed']);
+    expect(proposed).toMatchObject({ status: 'failed', error: 'boom', leaseOwner: undefined });
+  });
+
+  it('still surfaces the failure when the write did not commit', async () => {
+    const f = fixture(seed(), undefined, 503);
+    const proposed = finished();
+    const snapshot = structuredClone(proposed);
+    await expect(f.store.finishOwnedRun(proposed, 'worker', f.context)).rejects.toThrow('503');
+    expect(f.puts).toBe(1);
+    expect(f.body).toBe(seed());
+    expect(proposed).toEqual(snapshot);
+  });
+});
+
+
+describe('Task outcome after a Pod write whose response was lost', () => {
+  it.each(['http500', 'reject'] as const)('syncs the Task and notifies once when the PUT committed then %s', async lost => {
+    const store = new InMemoryStore<StoreContext>();
+    const pods = new Map<string, ReturnType<typeof fixture>>();
+    vi.spyOn(store, 'finishOwnedRun').mockImplementation(async (proposed, owner, ctx) => {
+      let pod = pods.get(proposed.id);
+      if (!pod) pods.set(proposed.id, pod = fixture(seed('running', owner, false, `https://pod.test/.data/${proposed.id}`), undefined, 204, lost));
+      const ok = await pod.store.finishOwnedRun(proposed, owner, pod.context);
+      if (ok) await store.saveRun({ ...proposed }, ctx);
+      return ok;
+    });
+    const onRunFinished = vi.fn(async () => undefined);
+    const backend: RunExecutionBackend = { async *start() { yield { type: 'text' as const, text: 'done' }; } };
+    const service = new TaskService({ store, executionBackend: backend, onRunFinished });
+    const context = { userId: 'u1', auth: { type: 'solid' as const, webId: 'http://localhost/alice/profile/card#me',
+      clientId: 'client', clientSecret: 'secret' } };
+    const authBinding = await new TaskAuthBindingService({ repository: store }).createBinding({}, context);
+    const result = await service.createTask({ title: 'Lost response', prompt: 'work', workspace: `file://localhost${process.cwd()}`,
+      runner: 'pi:pi', triggerKind: TaskTriggerKind.ONCE, authBinding }, context);
+    expect(result.run?.status).toBe('completed');
+    expect((await store.loadTask(result.task.id, context)).status).toBe(TaskStatus.COMPLETED);
+    expect(onRunFinished).toHaveBeenCalledTimes(1);
+    expect(onRunFinished).toHaveBeenCalledWith(expect.objectContaining({ status: 'completed' }), expect.anything());
+    expect([...pods.values()].map(pod => pod.puts)).toEqual([1]);
   });
 });

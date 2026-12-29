@@ -332,6 +332,7 @@ export class TaskMaterializer<TContext = StoreContext> {
     if (!started) return { task, run: await readRun() };
 
     const diagnostic: TaskExecutionDiagnostic = { stage: 'prepare_execution' };
+    let announced = false;
     try {
       const steps = await this.store.loadRunSteps(runId, context);
       if (!steps.some(step => step.type === RunStepType.CREATED)) await this.recordRunCreated(started, task, trigger, context);
@@ -348,6 +349,7 @@ export class TaskMaterializer<TContext = StoreContext> {
         alreadyStarted: true,
       });
       if (execution.superseded) return { task, run: started, superseded: true };
+      announced = true;
       await this.emitRunFinishedIfTerminal({
         task,
         run: started,
@@ -356,7 +358,13 @@ export class TaskMaterializer<TContext = StoreContext> {
       });
       return { task, run: started, assistant: execution.assistant };
     } catch (error) {
-      if (diagnostic.outcomeCommitted) throw error;
+      if (diagnostic.outcomeCommitted) {
+        // Same as the background path: the committed outcome is still announced once.
+        if (!announced) {
+          await this.emitRunFinishedIfTerminal({ task, run: started, error: started.error, context }).catch(() => undefined);
+        }
+        throw error;
+      }
       if (!await this.finishRun(started, RunStatus.FAILED, executionContext, String(error), undefined, diagnostic)) {
         return { task, run: started, superseded: true };
       }
@@ -1005,11 +1013,22 @@ export class TaskMaterializer<TContext = StoreContext> {
             call_id: event.requestId, status: 'pending', created_at: nowTimestamp(),
             metadata: { runId: run.id, assistantItemId: assistantItem.id },
           };
+          // Approval, Session and tool item are visible side effects with no
+          // atomic tie to the Run write, so a lost lease must be detected before
+          // them. The conditional finish below stays the authoritative gate.
           diagnostic.stage = 'save_tool_item';
+          if (!await this.holdsRunLease(run, context)) return { superseded: true };
           await this.store.addThreadItem(threadRef, toolItem, context);
           diagnostic.stage = 'persist_approval';
-          const approvalIri = await persistRunApproval({ store: this.store, run, event, context });
-          const waiting = { ...run, metadata: { ...run.metadata, assistantItemId: assistantItem.id,
+          // Write the approval before the waiting checkpoint so a crash can never
+          // leave a waiting Run without its approval (a crash before the checkpoint
+          // leaves a RUNNING Run the watchdog recovers). persistRunApproval records
+          // the Session key on its Run argument, so give it a copy and adopt the
+          // metadata only through `waiting`, which reaches `run` once the finish commits.
+          const approvalRun = { ...run, metadata: { ...run.metadata } };
+          if (event.approval && !await this.holdsRunLease(run, context)) return { superseded: true };
+          const approvalIri = await persistRunApproval({ store: this.store, run: approvalRun, event, context });
+          const waiting = { ...run, metadata: { ...approvalRun.metadata, assistantItemId: assistantItem.id,
             waitingTool: { itemId: toolItem.id, requestId: event.requestId, name: event.name, ...(approvalIri ? { approval: approvalIri } : {}) } } };
           await stopHeartbeat();
           diagnostic.stage = 'persist_waiting';
@@ -1321,6 +1340,14 @@ export class TaskMaterializer<TContext = StoreContext> {
       },
     );
     return true;
+  }
+
+  /** Exact read of the committed Run: still this execution's RUNNING attempt. */
+  private async holdsRunLease(run: RunRecordData, context: TContext): Promise<boolean> {
+    const current = this.store.loadCommittedRun
+      ? await this.store.loadCommittedRun(run.id, context)
+      : await this.store.loadRun(run.id, context);
+    return current.status === RunStatus.RUNNING && current.leaseOwner === run.leaseOwner;
   }
 
   private isWaitingStatus(status: RunRecordData['status']): boolean {
