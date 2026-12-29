@@ -66,8 +66,10 @@ import { RouterHttpHandler } from './http/RouterHttpHandler';
 import { RouterHttpRoute } from './http/RouterHttpRoute';
 import { TracingHandler } from './http/TracingHandler';
 import { TerminalHttpHandler } from './http/terminal/TerminalHttpHandler';
+import { DeviceNotificationClient } from './notifications/DeviceNotificationClient';
 import { DeviceNotificationHub } from './notifications/DeviceNotificationHub';
 import { DeviceNotificationResourceListener } from './notifications/DeviceNotificationResourceListener';
+import { ResourceChangeBridgeListener } from './notifications/ResourceChangeBridge';
 import { DeviceNotificationWebSocketServer } from './http/DeviceNotificationWebSocketServer';
 import { DeviceNotificationTicketHandler } from './api/handlers/DeviceNotificationTicketHandler';
 import { registerDeviceNotificationRuntime } from './api/handlers/DeviceNotificationRuntime';
@@ -233,8 +235,10 @@ export {
   TracingHandler,
   EdgeNodeCertificateHttpHandler,
   TerminalHttpHandler,
+  DeviceNotificationClient,
   DeviceNotificationHub,
   DeviceNotificationResourceListener,
+  ResourceChangeBridgeListener,
   DeviceNotificationWebSocketServer,
   DeviceNotificationTicketHandler,
   registerDeviceNotificationRuntime,

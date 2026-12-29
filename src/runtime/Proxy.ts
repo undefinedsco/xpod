@@ -439,6 +439,11 @@ export class GatewayProxy {
     // product URLs arrive as `/ai-connections?code=...`, and exact-path
     // comparisons against req.url would otherwise fall through to CSS and 401.
     const pathname = url.split('?')[0];
+    if (pathname.startsWith('/internal/notifications/')) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not Found' }));
+      return;
+    }
     const origin = req.headers.origin;
     const originalRemoteAddress = this.clientRemoteAddressResolver?.(req) ?? req.socket.remoteAddress;
     // A loopback peer address only proves the connection came from this machine: tunnels and

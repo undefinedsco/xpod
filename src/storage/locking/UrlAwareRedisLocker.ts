@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import Redis from 'ioredis';
 import {
+  HttpError,
   Initializer,
   type ExpiringReadWriteLocker, type Finalizable, type PromiseOrValue, type ResourceIdentifier,
 } from '@solid/community-server';
@@ -14,6 +15,7 @@ export interface UrlAwareRedisLockerOptions {
   attemptSettings_retryCount?: number;
   attemptSettings_retryDelay?: number;
   attemptSettings_retryJitter?: number;
+  hierarchyMaxWaitMs?: number;
   namespacePrefix?: string;
 }
 
@@ -24,6 +26,12 @@ const MAX_READER_DEFERRAL_MS = 1000;
 // Only an abortable entrant may yield for a longer, still bounded drain window.
 // This deadline affects the advisory hint only, never a held owner lock.
 const ENTRY_DEFERRAL_MS = 6000;
+// Bounded wait for hierarchy-lock waiters so a missed disconnect signal can
+// never spin forever while holding ancestor read locks.
+const DEFAULT_HIERARCHY_MAX_WAIT_MS = 30_000;
+// RELEASE Lua is owner-checked and idempotent; retry transient Redis failures
+// so a brief failover/socket blip cannot strand a durable lock.
+const RELEASE_RETRY_DELAYS_MS = [50, 100, 200, 400] as const;
 const ACQUIRE = `
   local mode = ARGV[1]
   if mode == 'write' and redis.call('hget', KEYS[1], 'writer') == ARGV[2] then return 1 end
@@ -69,6 +77,7 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
   private readonly retryCount: number;
   private readonly retryDelay: number;
   private readonly retryJitter: number;
+  private readonly hierarchyMaxWaitMs: number;
   private readonly resourceOwners = new Map<string, string>();
   private shuttingDown = false;
   private outstanding = 0;
@@ -84,6 +93,7 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
     this.retryCount = options.attemptSettings_retryCount ?? -1;
     this.retryDelay = options.attemptSettings_retryDelay ?? 50;
     this.retryJitter = options.attemptSettings_retryJitter ?? 30;
+    this.hierarchyMaxWaitMs = options.hierarchyMaxWaitMs ?? DEFAULT_HIERARCHY_MAX_WAIT_MS;
     attachRedisClientErrorHandler(this.redis, {
       logger: this.logger, label: 'UrlAwareRedisLocker', isShuttingDown: () => this.shuttingDown,
     });
@@ -160,7 +170,9 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
     // locking there and for callers with an explicit finite retry budget.
     const hint = this.retryCount < 0 && path.startsWith('rw:') && !/[{}]/u.test(key)
       ? `__XPOD_WRITE_WAIT__:{${key}}` : undefined;
-    const entry = metadataRequestContext.getStore()?.hierarchyEntryPath;
+    const context = metadataRequestContext.getStore();
+    const entry = context?.hierarchyEntryPath;
+    const waitingForHierarchy = Boolean(context?.waitingForHierarchy);
     const entrant = mode === 'read' && entry !== undefined && path === `rw:${entry}`;
     const started = performance.now();
     const admitAt = started + (entrant ? ENTRY_DEFERRAL_MS : MAX_READER_DEFERRAL_MS);
@@ -169,6 +181,13 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
       // caller enters withLock's finally before checking the request again.
       checkHierarchyWait();
       if (this.shuttingDown) throw new Error('Redis locker is shutting down');
+      if (waitingForHierarchy && this.retryCount < 0 && performance.now() - started >= this.hierarchyMaxWaitMs) {
+        throw new HttpError(
+          503,
+          'ServiceUnavailableHttpError',
+          `Timed out waiting for Redis lock after ${this.hierarchyMaxWaitMs}ms`,
+        );
+      }
       // A reader can be nested under an existing read. Bound the preference
       // per caller so such a reader cannot deadlock with a queued writer.
       const keys = hint && (mode === 'write' || performance.now() < admitAt) ? [key, hint] : [key];
@@ -184,9 +203,38 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
   }
 
   private async releaseOwner(path: string, mode: 'read' | 'write', owner: string): Promise<void> {
-    if (await this.evalScript(RELEASE, RELEASE_SHA, 1, `${this.namespace}${path}`, mode, owner) !== 1) {
-      throw new Error('Redis lock ownership lost; refusing to release another owner');
+    const key = `${this.namespace}${path}`;
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= RELEASE_RETRY_DELAYS_MS.length; attempt += 1) {
+      try {
+        if (await this.evalScript(RELEASE, RELEASE_SHA, 1, key, mode, owner) !== 1) {
+          const message = `Redis lock ownership lost for key=${key} mode=${mode} owner=${owner}; refusing to release another owner`;
+          this.logger.error(message);
+          throw new Error(message);
+        }
+        return;
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith('Redis lock ownership lost')) {
+          throw error;
+        }
+        lastError = error;
+        if (attempt < RELEASE_RETRY_DELAYS_MS.length) {
+          const backoffMs = RELEASE_RETRY_DELAYS_MS[attempt];
+          this.logger.warn(
+            `Retrying Redis lock release for key=${key} mode=${mode} owner=${owner} `
+            + `(attempt ${attempt + 1}/${RELEASE_RETRY_DELAYS_MS.length}, backoffMs=${backoffMs}): `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          await delay(backoffMs);
+        }
+      }
     }
+    const detail = lastError instanceof Error ? lastError.message : String(lastError);
+    this.logger.error(
+      `CRITICAL: Failed to release Redis lock after ${RELEASE_RETRY_DELAYS_MS.length + 1} attempts; `
+      + `lock may be stranded! key=${key} mode=${mode} owner=${owner}: ${detail}`,
+    );
+    throw lastError;
   }
 
   private async evalScript(script: string, sha: string, numKeys: number, ...args: (string | number)[]): Promise<unknown> {

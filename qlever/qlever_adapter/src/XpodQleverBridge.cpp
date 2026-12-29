@@ -1620,13 +1620,16 @@ xpod_rdf_status resolveIdTableTerms(
       keys.data(), keys.size(), snapshot, resolved_terms.data(),
       statuses.data());
   if (status != XPOD_RDF_STATUS_OK) {
-    error_storage = "failed to resolve QLever result terms";
+    error_storage = "failed to resolve QLever result terms (status=" +
+                    std::to_string(static_cast<int>(status)) + ")";
     return status;
   }
   for (size_t index = 0; index < statuses.size(); ++index) {
     xpod_rdf_status term_status = statuses[index];
     if (term_status != XPOD_RDF_STATUS_OK) {
-      error_storage = "failed to resolve one or more QLever result terms";
+      error_storage =
+          "failed to resolve one or more QLever result terms (status=" +
+          std::to_string(static_cast<int>(term_status)) + ")";
       return term_status;
     }
     out_terms[key_positions[index]].setFromTerm(resolved_terms[index]);
