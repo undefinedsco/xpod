@@ -15,7 +15,7 @@ import {
   hostHarnessThreadLocalId,
   parseHostSessionMetadata,
 } from '../../src/api/service/HostSessionSyncService';
-import { getProtocolMetadata } from '../../src/api/protocol-metadata';
+import { getProtocolMetadata, withProtocolMetadata } from '../../src/api/protocol-metadata';
 import {
   HostSessionContinueService,
   type HostSessionContinuationExecutor,
@@ -214,6 +214,105 @@ async function invokeRoute(
 describe('POST /api/host-sessions/:threadId/continue', () => {
   const auth = { type: 'solid' as const, webId: WEB_ID, requestedPodUrl: POD_URL };
   const context = { auth, podUrl: POD_URL };
+
+  async function codexFixture(returnedId: string | undefined) {
+    const requests: HostSessionContinuationRequest[] = [];
+    const pod = createInMemorySolidPod({
+      now: () => new Date('2026-12-26T15:00:00.000Z'),
+      executor: { continueSession: async (request) => {
+        requests.push(request);
+        return { replyText: 'Codex fixture reply', newNativeSessionId: returnedId };
+      } },
+    });
+    await pod.syncService.syncBatch(context, {
+      hostId: 'fixture-host', deviceId: 'fixture-device',
+      sessions: [{
+        harnessId: 'codex', harnessName: 'Codex', nativeSessionId: 'codex-original',
+        title: 'Original session', status: 'completed', resumable: true,
+        createdAt: '2026-12-26T13:00:00.000Z', updatedAt: '2026-12-26T14:00:00.000Z',
+        messageCount: 0, messages: [],
+      }],
+    });
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, { service: pod.syncService, continueService: pod.continueService });
+    const handler = routes.get('POST /api/host-sessions/:threadId/continue')!;
+    const threadId = hostHarnessThreadLocalId('fixture-device', 'codex', 'codex-original');
+    const { db } = await pod.syncService.openPodDb(context);
+    await db.init(threadResource);
+    const [thread] = await db.select().from(threadResource).execute();
+    const threadIri = db.resolveRowIri(threadResource, { id: thread.id, parent: thread.parent });
+    const send = (body: Record<string, unknown>) => invokeRoute(handler, {
+      method: 'POST', url: `/api/host-sessions/${threadId}/continue`, params: { threadId },
+      auth, headers: { 'x-xpod-pod-url': POD_URL }, body: { prompt: 'Fixture follow-up', ...body },
+    });
+    return { pod, requests, db, thread, threadIri, send };
+  }
+
+  it('rejects legacy Codex resume redirection before dispatch, while retaining explicit fork', async () => {
+    const fixture = await codexFixture('codex-explicit-fork');
+    await fixture.db.updateByIri(threadResource, fixture.threadIri, {
+      metadata: withProtocolMetadata(parseHostSessionMetadata(fixture.thread.metadata), HOST_SESSION_PROTOCOL_NAMESPACE, {
+        resumedNativeSessionId: 'codex-legacy-other', latestNativeSessionId: 'codex-history-fork',
+      }),
+    });
+    const rejected = await fixture.send({ mode: 'resume' });
+    expect(rejected.status).toBe(422);
+    expect(rejected.json.error).toBe('session_identity_conflict');
+    expect(rejected.json.message).toContain('different resumed session');
+    expect(fixture.requests).toHaveLength(0);
+    const forked = await fixture.send({ mode: 'fork' });
+    expect(forked.status).toBe(200);
+    expect(fixture.requests[0]!.nativeSessionId).toBe('codex-original');
+    expect(forked.json.newNativeSessionId).toBe('codex-explicit-fork');
+    expect(forked.json.messagesWritten).toBe(2);
+    const [thread] = await fixture.db.select().from(threadResource).execute();
+    const protocol = getProtocolMetadata(parseHostSessionMetadata(thread.metadata), HOST_SESSION_PROTOCOL_NAMESPACE);
+    expect(protocol?.nativeSessionId).toBe('codex-original');
+    expect(protocol?.resumedNativeSessionId).toBe('codex-legacy-other');
+    expect(protocol?.latestNativeSessionId).toBe('codex-explicit-fork');
+  });
+
+  it.each(['codex-other', undefined])('does not persist a Codex resume reply with unconfirmed identity (%s)', async (returnedId) => {
+    const fixture = await codexFixture(returnedId);
+    const writesBefore = fixture.pod.fetchCalls.filter((call) => call.method !== 'GET').length;
+    const result = await fixture.send({ mode: 'resume' });
+    expect(result.status).toBe(502);
+    expect(result.json.error).toContain('did not confirm the original session identity');
+    expect(fixture.requests[0]!.nativeSessionId).toBe('codex-original');
+    expect(fixture.pod.fetchCalls.filter((call) => call.method !== 'GET')).toHaveLength(writesBefore);
+    const [thread] = await fixture.db.select().from(threadResource).execute();
+    expect(getProtocolMetadata(parseHostSessionMetadata(thread.metadata), HOST_SESSION_PROTOCOL_NAMESPACE)?.resumedNativeSessionId).toBeUndefined();
+  });
+
+  it('persists an exact Codex resume and ignores latestNativeSessionId left by explicit fork', async () => {
+    const fixture = await codexFixture('codex-original');
+    await fixture.db.updateByIri(threadResource, fixture.threadIri, {
+      metadata: withProtocolMetadata(parseHostSessionMetadata(fixture.thread.metadata), HOST_SESSION_PROTOCOL_NAMESPACE, {
+        latestNativeSessionId: 'codex-history-fork',
+      }),
+    });
+    const result = await fixture.send({ mode: 'resume' });
+    expect(result.status).toBe(200);
+    expect(result.json.messagesWritten).toBe(2);
+    expect(result.json.threadIri).toBe(fixture.threadIri);
+    expect(fixture.requests[0]!.nativeSessionId).toBe('codex-original');
+    expect(result.json.newNativeSessionId).toBe('codex-original');
+  });
+
+  it('requires exact Codex identity for precomputed CLI replies too', async () => {
+    const fixture = await codexFixture('codex-original');
+    const result = await fixture.send({ mode: 'resume', replyText: 'Precomputed reply', newNativeSessionId: 'codex-other' });
+    expect(result.status).toBe(502);
+    expect(fixture.requests).toHaveLength(0);
+    expect(fixture.pod.fetchCalls.filter((call) => call.method === 'PATCH' && call.body.includes('Precomputed reply'))).toHaveLength(0);
+  });
+
+  it('does not substitute a caller-provided ID for missing executor identity', async () => {
+    const fixture = await codexFixture(undefined);
+    const result = await fixture.send({ mode: 'resume', newNativeSessionId: 'codex-original' });
+    expect(result.status).toBe(502);
+    expect(result.json.error).toContain('did not confirm the original session identity');
+  });
 
   it('rejects unauthenticated requests with 401 and unknown threadId with 404', async () => {
     const pod = createInMemorySolidPod();
