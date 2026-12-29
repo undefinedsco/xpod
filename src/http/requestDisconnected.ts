@@ -34,9 +34,10 @@ export function createRequestDisconnectedGuard(
 
   const isAlreadyDisconnected = (): boolean => closed
     || Boolean(req.aborted)
-    || Boolean(req.destroyed)
-    || Boolean(res.destroyed)
-    || (Boolean(res.closed) && !res.writableFinished);
+    || (Boolean(req.destroyed) && !req.complete)
+    || (Boolean(res.destroyed) && !res.writableFinished)
+    || (Boolean(res.closed) && !res.writableFinished)
+    || (Boolean(res.socket?.destroyed) && !res.writableFinished);
 
   const dispose = (): void => {
     if (detached) {

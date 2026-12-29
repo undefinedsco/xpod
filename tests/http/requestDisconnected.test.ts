@@ -4,8 +4,13 @@ import { describe, expect, it } from 'vitest';
 import { createRequestDisconnectedGuard } from '../../src/http/requestDisconnected';
 
 function mockPair() {
-  const req = Object.assign(new EventEmitter(), { aborted: false, destroyed: false }) as unknown as HttpRequest & EventEmitter;
-  const res = Object.assign(new EventEmitter(), { destroyed: false, closed: false, writableFinished: false }) as unknown as HttpResponse & EventEmitter;
+  const req = Object.assign(new EventEmitter(), { aborted: false, destroyed: false, complete: false }) as unknown as HttpRequest & EventEmitter;
+  const res = Object.assign(new EventEmitter(), {
+    destroyed: false,
+    closed: false,
+    writableFinished: false,
+    socket: { destroyed: false },
+  }) as unknown as HttpResponse & EventEmitter;
   return { req, res };
 }
 
@@ -70,5 +75,37 @@ describe('createRequestDisconnectedGuard', () => {
     openGuard.dispose();
     expect(openGuard.disconnected()).toBe(false);
     expect(listenerCount(open.req, open.res)).toBe(0);
+  });
+
+  it('does NOT treat a consumed healthy PATCH (req.complete=true, req.destroyed=true) as disconnected', () => {
+    const { req, res } = mockPair();
+    (req as unknown as { complete: boolean; destroyed: boolean }).complete = true;
+    (req as unknown as { complete: boolean; destroyed: boolean }).destroyed = true;
+    const guard = createRequestDisconnectedGuard(req, res);
+    expect(guard.disconnected()).toBe(false);
+    expect(listenerCount(req, res)).toBe(4);
+
+    // If the response socket later breaks before writableFinished, disconnect is still caught.
+    (res as unknown as { socket: { destroyed: boolean } }).socket.destroyed = true;
+    expect(guard.disconnected()).toBe(true);
+    guard.dispose();
+    expect(listenerCount(req, res)).toBe(0);
+  });
+
+  it('treats prematurely destroyed request (req.destroyed=true, req.complete=false) and response as disconnected', () => {
+    const reqBroken = mockPair();
+    (reqBroken.req as unknown as { complete: boolean; destroyed: boolean }).complete = false;
+    (reqBroken.req as unknown as { complete: boolean; destroyed: boolean }).destroyed = true;
+    expect(createRequestDisconnectedGuard(reqBroken.req, reqBroken.res).disconnected()).toBe(true);
+
+    const resBroken = mockPair();
+    (resBroken.res as unknown as { destroyed: boolean; writableFinished: boolean }).destroyed = true;
+    (resBroken.res as unknown as { destroyed: boolean; writableFinished: boolean }).writableFinished = false;
+    expect(createRequestDisconnectedGuard(resBroken.req, resBroken.res).disconnected()).toBe(true);
+
+    const resDone = mockPair();
+    (resDone.res as unknown as { destroyed: boolean; writableFinished: boolean }).destroyed = true;
+    (resDone.res as unknown as { destroyed: boolean; writableFinished: boolean }).writableFinished = true;
+    expect(createRequestDisconnectedGuard(resDone.req, resDone.res).disconnected()).toBe(false);
   });
 });
