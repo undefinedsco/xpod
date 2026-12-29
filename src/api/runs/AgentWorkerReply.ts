@@ -67,7 +67,7 @@ export async function readExecutorReply(input: {
   const { store, devices, executionId, scope, context } = input;
   try {
     const [ run ] = await store.listRuns({ task: executionId, limit: 1 }, context);
-    if (!run) return missing({ cause: 'no Run was found for this task', retryable: false });
+    if (!run) return missing({ cause: 'no Run was found for this task', retryable: true });
     const history = await devices.readSessionHistory(run.id, scope, AbortSignal.timeout(HISTORY_TIMEOUT_MS));
     const reply = lastAgentText(history.items);
     const failure = history.failureReason === 'sign-in-owner-review-required'

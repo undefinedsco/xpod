@@ -27,6 +27,8 @@ export const AGENT_WORKER_GRANT_VERSION = 1;
 /** How many times the executor's reply is read before the task is settled without it. */
 export const REPLY_READ_ATTEMPTS = 3;
 const EXECUTOR_RETRY_MS = 60_000;
+/** Longer than one pass of the device restoring its scopes, so two reads never fall into the same pass. */
+const REPLY_RETRY_MS = 20_000;
 
 /** The owner's existing CLI login. Its secret is read again for every use and is never stored by the worker. */
 export interface AgentWorkerLogin {
@@ -44,6 +46,8 @@ export interface AgentWorkerOptions {
   supervisor?: Pick<AgentProcessSupervisor, 'launch'>;
   /** Pause before an executor that could not start is checked again. */
   executorRetryMs?: number;
+  /** Least pause between two reads of a finished execution's reply. */
+  replyRetryMs?: number;
 }
 
 interface OpenedDevices {
@@ -87,7 +91,7 @@ export class AgentWorker {
   private readonly stopped = new Set<string>();
   private readonly reported = new Map<string, string>();
   /** Reads of a finished execution's reply that could not be completed yet, by offer. */
-  private readonly replyReads = new Map<string, number>();
+  private readonly replyReads = new Map<string, { count: number; at: number }>();
   private opened?: OpenedDevices;
 
   private constructor(private readonly options: AgentWorkerOptions, private readonly lock: LocalStorageLock) {
@@ -285,11 +289,14 @@ export class AgentWorker {
     const executionStatus = statuses.get(taskFragment(executionId));
     if (hasEndedTaskStatus(executionStatus)) {
       const status = executionStatus as TaskRecordData['status'];
+      const previous = this.replyReads.get(offer.id);
+      // A poll woken early by a Pod change must not use up the attempts.
+      if (previous && Date.now() - previous.at < (this.options.replyRetryMs ?? REPLY_RETRY_MS)) return;
       const { notes, unavailable } = await this.describeResult(executionId, status, opened, context);
-      const reads = (this.replyReads.get(offer.id) ?? 0) + 1;
+      const reads = (previous?.count ?? 0) + 1;
       if (unavailable?.retryable && reads < REPLY_READ_ATTEMPTS) {
         // The task stays active, so a later poll reads again without running anything twice.
-        this.replyReads.set(offer.id, reads);
+        this.replyReads.set(offer.id, { count: reads, at: Date.now() });
         this.reportOnce(`reply:${offer.id}`,
           `${label}: reply unavailable: ${unavailable.cause}. Trying again (${reads}/${REPLY_READ_ATTEMPTS}).`);
         return;

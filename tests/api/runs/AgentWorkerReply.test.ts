@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentWorker, offeredTaskExecutionKey, REPLY_READ_ATTEMPTS } from '../../../src/api/runs/AgentWorker';
 import { readExecutorReply } from '../../../src/api/runs/AgentWorkerReply';
 import type { AcpSessionHistoryReadResult } from '../../../src/api/runs/AcpSessionHistoryReplay';
@@ -34,7 +34,7 @@ describe('the reason an executor reply is missing', () => {
   it('names a missing Run', async () => {
     const { reply, readSessionHistory } = await read({ status: 'complete', items: [] }, []);
     expect(reply.body).toEqual([ 'Reply unavailable: no Run was found for this task' ]);
-    expect(reply.unavailable?.retryable).toBe(false);
+    expect(reply.unavailable?.retryable).toBe(true);
     expect(readSessionHistory).not.toHaveBeenCalled();
   });
 
@@ -80,6 +80,10 @@ describe('the reason an executor reply is missing', () => {
 });
 
 describe('reading the reply again later', () => {
+  const RETRY_MS = 20_000;
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+  const later = (ms = RETRY_MS) => vi.advanceTimersByTime(ms);
   const offer = { id: 'index.ttl#offer', title: 'Offer' };
   const executionId = generateTaskResourceId(`task_${offeredTaskExecutionKey(offer.id, scope.deviceId)}`);
 
@@ -89,7 +93,7 @@ describe('reading the reply again later', () => {
     const settle = vi.fn(async (_id: string, _change: { status: string; notes: string }, _context: unknown) => settled);
     Object.assign(worker, {
       store: { listRuns: async () => [ { id: 'run' } ], settleOfferedTask: settle },
-      options: { report: (message: string) => reports.push(message) },
+      options: { report: (message: string) => reports.push(message), replyRetryMs: RETRY_MS },
       reported: new Map(), replyReads: new Map(), started: new Set(),
     });
     const opened = { scope, devices: { readSessionHistory: vi.fn(history) } };
@@ -103,10 +107,12 @@ describe('reading the reply again later', () => {
       ? { status: 'unavailable', items: [], reason: 'the device has not restored this scope yet' }
       : { status: 'complete', items: [ text('done') ] });
     await pass();
+    later();
     await pass();
     expect(settle).not.toHaveBeenCalled();
     expect(reports).toHaveLength(2);
     expect(reports[1]).toBe('Offer: reply unavailable: the conversation history is unavailable: the device has not restored this scope yet. Trying again (2/3).');
+    later();
     await pass();
     expect(settle).toHaveBeenCalledOnce();
     expect(settle.mock.calls[0][1]).toEqual({ status: 'completed', notes: expect.stringMatching(/\n\ndone$/u) });
@@ -115,7 +121,7 @@ describe('reading the reply again later', () => {
 
   it('settles with the reason after the last attempt, and does not read again', async () => {
     const { pass, settle, reports, opened } = setup(async () => ({ status: 'unavailable', items: [], reason: 'the device has not restored this scope yet' }));
-    for (let index = 0; index < REPLY_READ_ATTEMPTS; index++) await pass();
+    for (let index = 0; index < REPLY_READ_ATTEMPTS; index++) { await pass(); later(); }
     expect(opened.devices.readSessionHistory).toHaveBeenCalledTimes(REPLY_READ_ATTEMPTS);
     expect(settle).toHaveBeenCalledOnce();
     const { notes } = settle.mock.calls[0][1];
@@ -135,6 +141,7 @@ describe('reading the reply again later', () => {
     const { pass, settle } = setup(async () => { if (++calls === 1) throw new Error('boom'); return { status: 'complete', items: [ text('ok') ] }; });
     await pass();
     expect(settle).not.toHaveBeenCalled();
+    later();
     await pass();
     expect(settle).toHaveBeenCalledOnce();
   });
@@ -142,10 +149,13 @@ describe('reading the reply again later', () => {
   it('never overwrites a task the owner cancelled meanwhile', async () => {
     const { pass, settle, reports, worker } = setup(async () => ({ status: 'unavailable', items: [] }), false);
     await pass();
+    later();
     await pass();
+    later();
     await pass();
     // The conditional write refused, so nothing was changed or announced as finished.
     expect(settle).toHaveBeenCalledOnce();
+    expect(settle).toHaveBeenCalledTimes(1);
     expect(reports.filter(message => message.endsWith(': completed'))).toEqual([]);
     expect(worker.replyReads.size).toBe(0);
   });
@@ -155,5 +165,51 @@ describe('reading the reply again later', () => {
     await pass('cancelled');
     expect(opened.devices.readSessionHistory).not.toHaveBeenCalled();
     expect(settle.mock.calls[0][1]).toEqual({ status: 'cancelled', notes: `Finished on mini with status cancelled (${executionId})` });
+  });
+
+  it('does not count or repeat a poll that comes before the interval', async () => {
+    const { pass, settle, reports, opened, worker } = setup(async () => ({ status: 'unavailable', items: [] }));
+    await pass();
+    const announced = reports.length;
+    for (let index = 0; index < 10; index++) { later(1_000); await pass(); }
+    expect(opened.devices.readSessionHistory).toHaveBeenCalledOnce();
+    expect(reports).toHaveLength(announced);
+    expect(worker.replyReads.get(offer.id).count).toBe(1);
+    expect(settle).not.toHaveBeenCalled();
+    later(RETRY_MS);
+    await pass();
+    expect(opened.devices.readSessionHistory).toHaveBeenCalledTimes(2);
+  });
+
+  it('writes the reply when the second read, after the interval, succeeds', async () => {
+    let calls = 0;
+    const { pass, settle } = setup(async () => ++calls === 1 ? { status: 'unavailable', items: [] } : { status: 'complete', items: [ text('late') ] });
+    await pass();
+    later(RETRY_MS - 1);
+    await pass();
+    expect(settle).not.toHaveBeenCalled();
+    later(1);
+    await pass();
+    expect(settle.mock.calls[0][1].notes).toMatch(/\n\nlate$/u);
+  });
+
+  it('finds a Run that appears after the first read', async () => {
+    const runs: { id: string }[] = [];
+    const { pass, settle, worker } = setup(async () => ({ status: 'complete', items: [ text('there') ] }));
+    worker.store.listRuns = async () => runs;
+    await pass();
+    expect(settle).not.toHaveBeenCalled();
+    runs.push({ id: 'run' });
+    later();
+    await pass();
+    expect(settle.mock.calls[0][1].notes).toMatch(/\n\nthere$/u);
+  });
+
+  it('settles with the reason when the Run never appears', async () => {
+    const { pass, settle, worker } = setup(async () => ({ status: 'complete', items: [] }));
+    worker.store.listRuns = async () => [];
+    for (let index = 0; index < REPLY_READ_ATTEMPTS; index++) { await pass(); later(); }
+    expect(settle).toHaveBeenCalledOnce();
+    expect(settle.mock.calls[0][1].notes).toContain('Reply unavailable: no Run was found for this task');
   });
 });
