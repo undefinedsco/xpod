@@ -99,6 +99,8 @@ describe('ObservableResourceStore', () => {
         path: '/test/existing.txt',
         action: 'update',
       });
+      expect(mockStore.hasResource).toHaveBeenCalledWith(identifier);
+      expect(mockStore.getRepresentation).not.toHaveBeenCalled();
     });
 
     it('should identify container by trailing slash', async () => {

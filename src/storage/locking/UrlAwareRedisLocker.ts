@@ -1,5 +1,5 @@
 import { checkHierarchyWait, metadataRequestContext } from '../MetadataRequestContext';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import Redis from 'ioredis';
 import {
@@ -50,6 +50,12 @@ const RELEASE = `
   if redis.call('hlen', KEYS[1]) == 0 then redis.call('del', KEYS[1]) end
   return 1
 `;
+const ACQUIRE_SHA = createHash('sha1').update(ACQUIRE).digest('hex');
+const RELEASE_SHA = createHash('sha1').update(RELEASE).digest('hex');
+
+function isNoScriptError(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('NOSCRIPT');
+}
 
 /**
  * Shared owner-checked locks. Never expire an active writer without storage fencing.
@@ -166,7 +172,7 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
       // A reader can be nested under an existing read. Bound the preference
       // per caller so such a reader cannot deadlock with a queued writer.
       const keys = hint && (mode === 'write' || performance.now() < admitAt) ? [key, hint] : [key];
-      const result = await this.redis.eval(ACQUIRE, keys.length, ...keys, mode, owner);
+      const result = await this.evalScript(ACQUIRE, ACQUIRE_SHA, keys.length, ...keys, mode, owner);
       if (result === 1) return;
       if (this.retryCount >= 0 && attempt >= this.retryCount) throw new Error('Redis lock acquisition exhausted');
       // Only -1 identifies a held writer. Keep writer hint renewal and finite
@@ -178,8 +184,17 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
   }
 
   private async releaseOwner(path: string, mode: 'read' | 'write', owner: string): Promise<void> {
-    if (await this.redis.eval(RELEASE, 1, `${this.namespace}${path}`, mode, owner) !== 1) {
+    if (await this.evalScript(RELEASE, RELEASE_SHA, 1, `${this.namespace}${path}`, mode, owner) !== 1) {
       throw new Error('Redis lock ownership lost; refusing to release another owner');
+    }
+  }
+
+  private async evalScript(script: string, sha: string, numKeys: number, ...args: (string | number)[]): Promise<unknown> {
+    try {
+      return await this.redis.evalsha(sha, numKeys, ...args);
+    } catch (error) {
+      if (!isNoScriptError(error)) throw error;
+      return await this.redis.eval(script, numKeys, ...args);
     }
   }
 }
