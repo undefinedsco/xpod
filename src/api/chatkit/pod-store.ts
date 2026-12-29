@@ -1,6 +1,13 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { Quad } from '@rdfjs/types';
 import {
+  acknowledgeSpecification,
+  isSpecificationAcknowledged,
+  observeSpecification,
+  readRunSpecification,
+  sameSpecificationVersion,
+  type RunSpecification,
   approvalResource,
   sessionResource,
   deliveryResource,
@@ -11,11 +18,16 @@ import {
   issueResource,
   reportResource,
   ReportStatus,
+  type SpecificationVersion,
   type ApprovalRow,
   type ApprovalInsert,
   type SessionInsert,
   type SessionStatus,
 } from '@undefineds.co/models';
+import { executionEvidenceVersion } from '../runs/WorkerReviewSpecification';
+import { assertWorkerSpecificationLocation, specificationFields,
+  type WorkerSpecificationInput, type WorkerSpecificationResult } from '../runs/WorkerSpecification';
+import { readBoundedRepresentation } from '../runs/WorkspaceRepresentation';
 import { placedWorkerEvidenceKey } from '../runs/PlacedWorkerEvidenceIdentity';
 import { DEFAULT_TASK_AGENT } from '../tasks/TaskAgentBinding';
 import {
@@ -43,6 +55,7 @@ import type {
   EvidenceListFilter,
   EvidenceRecordData,
   ReportInput,
+  CreateReviewReportInput,
   ReportListFilter,
   ReportPatch,
   ReportRecordData,
@@ -79,6 +92,7 @@ import {
 } from '../runs/schema';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 import { updateConditionalResource, resourceLiteral } from '../runs/ConditionalResourceDocument';
+import { ormInsertQuads } from '../../shared/orm-insert-quads';
 import {
   applySupervisorControl, SUPERAGENT_CONTROL_SLOT, type SupervisorControlInput, type SupervisorControlResult,
   type SupervisorWorkerMessageInput,
@@ -100,6 +114,10 @@ import {
   buildRunResourceId,
   buildRunStepResourceId,
   canClaimRun,
+  runFinishChanges,
+  runFinishMetadataChanges,
+  isRunFinishStatus,
+  type RunStartInput,
   canStartClaimedRun,
   extractResourceLocalId,
   isBaseRelativeResourceId,
@@ -126,6 +144,10 @@ import {
 } from '../tasks/schema';
 import {
   assertTaskExecutionDeviceId,
+  assertWorkerTaskAdmission,
+  preserveTaskWorkBinding,
+  taskExecutionDevice,
+  type TaskReadOptions,
   buildTaskResourceId,
   decideTaskExecutionBindingAttach,
   hasEndedTaskStatus,
@@ -262,6 +284,8 @@ interface RunProjectionMarker {
   digest: string;
   deviceId: string;
   attemptId: string;
+  /** Immutable document selected by the accepted execution receipt. */
+  specification?: string;
 }
 
 function validProjectionLabel(value: unknown): value is string {
@@ -271,6 +295,28 @@ function validProjectionLabel(value: unknown): value is string {
 function readRunProjectionMarker(value: string | undefined): RunProjectionMarker | undefined {
   if (value === undefined) return undefined;
   return validateRunProjectionMarker(JSON.parse(value));
+}
+
+// drizzle-solid can expose numeric columns as lexical strings after a Pod GET.
+// Decode only canonical decimal terms here. Command inputs remain strictly numeric.
+function specificationFromPod(row: Record<string, unknown>): RunSpecification | undefined {
+  const revision = (value: unknown) =>
+    typeof value === 'string' && /^[1-9]\d*$/u.test(value) ? Number(value) : value;
+  return readRunSpecification({
+    specification: row.specification, specEtag: row.specEtag, specRevision: revision(row.specRevision),
+    acknowledgedSpecEtag: row.acknowledgedSpecEtag, acknowledgedSpecRevision: revision(row.acknowledgedSpecRevision),
+  });
+}
+
+/** Decode the exact Run subject protected by this attempt's If-Match. */
+function specificationInDocument(quads: Quad[], iri: string): RunSpecification | undefined {
+  const literal = (key: 'specEtag' | 'acknowledgedSpecEtag' | 'specRevision' | 'acknowledgedSpecRevision') =>
+    resourceLiteral(quads, iri, Run.columns[key].options.predicate!);
+  return specificationFromPod({
+    specification: readRunRelation(quads, iri, Run.columns.specification.options.predicate!),
+    specEtag: literal('specEtag'), specRevision: literal('specRevision'),
+    acknowledgedSpecEtag: literal('acknowledgedSpecEtag'), acknowledgedSpecRevision: literal('acknowledgedSpecRevision'),
+  });
 }
 
 function readPendingRunDelivery(value: string | undefined): Pick<PendingLocalRunDispatch, 'requestId' | 'targetDeviceId'> | undefined {
@@ -297,7 +343,11 @@ function validateRunProjectionMarker(marker: unknown): RunProjectionMarker {
       !validProjectionLabel(entry.deviceId) || !validProjectionLabel(entry.attemptId)) {
     throw new Error('Invalid Run projection marker');
   }
-  return { version: entry.version, digest: entry.digest, deviceId: entry.deviceId, attemptId: entry.attemptId };
+  if (entry.specification !== undefined && (typeof entry.specification !== 'string' || !entry.specification)) {
+    throw new Error('Invalid Run specification binding');
+  }
+  return { version: entry.version, digest: entry.digest, deviceId: entry.deviceId, attemptId: entry.attemptId,
+    ...(entry.specification !== undefined && { specification: entry.specification }) };
 }
 
 /** The verified owner/Pod/device and exact accepted Run attempt for approval delivery. */
@@ -377,6 +427,11 @@ type ThreadParentResolution = CommandSurface & {
 };
 
 type RunRecordSource = {
+  specification?: string | null;
+  specEtag?: string | null;
+  specRevision?: number | string | null;
+  acknowledgedSpecEtag?: string | null;
+  acknowledgedSpecRevision?: number | string | null;
   id: string;
   task?: string | null;
   delivery?: string | null;
@@ -401,7 +456,10 @@ type RunRecordSource = {
 };
 
 type TaskRecordSource = {
+  specification?: string | null;
   id: string;
+  workKey?: string | null;
+  workDigest?: string | null;
   title?: string | null;
   instruction?: string | null;
   assignedTo?: string | null;
@@ -1372,6 +1430,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       deliveryState,
       executionDeviceId: accepted?.deviceId,
       executionAttemptId: accepted?.attemptId,
+      ...specificationFromPod(record),
       runner: record.runner || '',
       prompt: record.prompt || undefined,
       externalRunId: record.externalRunId || undefined,
@@ -1407,8 +1466,11 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     const xpod = this.getXpodMetadata(metadata);
     return {
       id: record.id || '',
+      workKey: record.workKey ?? undefined,
+      workDigest: record.workDigest ?? undefined,
       title: record.title || undefined,
       prompt: record.instruction || record.prompt || '',
+      specification: record.specification || undefined,
       // Legacy scheduled tasks predate assignedTo; their binding identifies the default agent.
       assignedTo: record.assignedTo || (parseTaskAuthBindingSnapshot(metadata?.authBinding) ? DEFAULT_TASK_AGENT.iri : undefined),
       source: record.source || undefined,
@@ -2290,6 +2352,42 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   // Run Operations
   // =========================================================================
 
+  async finishOwnedRun(proposed: RunRecordData, owner: string, context: StoreContext): Promise<boolean> {
+    if (typeof owner !== 'string' || !owner.trim() || !isRunFinishStatus(proposed.status)) return false;
+    const db = await this.getDb(context);
+    const iri = this.resolveDataResource(proposed.id, context);
+    const merged = await updateConditionalResource<RunRecordData | undefined>({
+      iri, fetch: this.runDocumentFetch(context), columns: Run.columns, explicitColumnsOnly: true,
+      serialize: values => db.insert(Run).values({ id: proposed.id, ...values }).toSPARQL().query,
+      update: (quads, readInline) => {
+        const current = this.readRunDocumentState(quads, iri, proposed.updatedAt, proposed.createdAt);
+        if (current.status !== RunStatus.RUNNING || current.leaseOwner !== owner ||
+            readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA)) ||
+            readPendingRunDelivery(readInline('metadata', RUN_PENDING_DELIVERY_METADATA))) {
+          return { result: undefined };
+        }
+        const result = mergeRunCancellation({ ...proposed, ...current, ...runFinishChanges(proposed) }, current);
+        const values = this.runValues(result);
+        const finishValues = Object.fromEntries(
+          [...Object.keys(runFinishChanges(result)), 'cancelRequestedAt'].map(key => [key, values[key]]),
+        );
+        const metadataChanges = runFinishMetadataChanges(result, {
+          approvalSessionKey: readInline('metadata', 'approvalSessionKey'),
+          waitingTool: this.parseJsonObject(readInline('metadata', 'waitingTool')),
+        });
+        result.metadata = { ...proposed.metadata, ...metadataChanges };
+        return { result, values: finishValues,
+          inline: Object.entries(metadataChanges).map(([key, value]) => ({ column: 'metadata', key, value })),
+        };
+      },
+    });
+    if (!merged) return false;
+    await this.invalidateInlineCache(db);
+    Object.assign(proposed, runFinishChanges(merged), { cancelRequestedAt: merged.cancelRequestedAt });
+    if (merged.metadata !== undefined) proposed.metadata = merged.metadata;
+    return true;
+  }
+
   async saveRun(run: RunRecordData, context: StoreContext): Promise<void> {
     const db = await this.getDb(context);
     run.id = buildRunResourceId(run);
@@ -2393,6 +2491,11 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     const db = await this.getDb(context);
     await this.assertProjectionScope(scope, context);
     const iri = this.resolveDataResource(runId, context);
+    if (seed.specification !== undefined) {
+      if (seed.runner !== 'pi:pi' || !seed.task) throw new Error('A worker specification requires a bound Pi Task');
+      assertWorkerSpecificationLocation(seed.specification, seed.workspace, scope.podIri);
+      this.resolveOwnedTaskDocument(seed.task, scope.podIri.replace(/\/$/, ''), context);
+    }
     const shell = localRunShell(runId, seed);
     await updateConditionalResource<void>({
       iri, fetch: this.runDocumentFetch(context), columns: Run.columns, allowCreate: true,
@@ -2400,7 +2503,8 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       update: (quads, readInline, matches) => {
         const current = readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA));
         if (current) {
-          if (current.deviceId !== receipt.targetDeviceId || current.attemptId !== receipt.attemptId) {
+          if (current.deviceId !== receipt.targetDeviceId || current.attemptId !== receipt.attemptId
+            || current.specification !== seed.specification) {
             throw new Error('Run projection is bound to another execution attempt');
           }
           return { result: undefined };
@@ -2429,7 +2533,8 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
           values,
           inline: {
             column: 'metadata', key: RUN_PROJECTION_METADATA,
-            value: { version: 0, digest: '0'.repeat(64), deviceId: receipt.targetDeviceId, attemptId: receipt.attemptId },
+            value: { version: 0, digest: '0'.repeat(64), deviceId: receipt.targetDeviceId, attemptId: receipt.attemptId,
+              ...(seed.specification !== undefined && { specification: seed.specification }) },
           },
         };
       },
@@ -2515,6 +2620,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       runTask?: string;
       runWorkspace?: string;
       runRunner?: string;
+      evidenceVersion?: SpecificationVersion;
       runCreatedAt: string | undefined;
       delivery: RunApprovalDeliveryMarker | undefined;
     } | undefined;
@@ -2531,9 +2637,13 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         const readAdmitted = (status: RunRecordData['status']) => {
           admitted = { status, runThread: undefined, runCreatedAt: undefined, delivery: undefined };
           if (!isTerminalProjection(status)) return;
+          // The attempt just verified and its acknowledgement share this Run ETag.
+          // A retry must use the newly read document, never a later Pod observation.
+          const evidenceVersion = status === RunStatus.CANCELLED
+            ? undefined : executionEvidenceVersion(specificationInDocument(quads, iri));
           try {
             admitted = {
-              status,
+              status, evidenceVersion,
               runThread: readRunRelation(quads, iri, Run.columns.thread.options.predicate!),
               runTask: readRunRelation(quads, iri, Run.columns.task.options.predicate!),
               runWorkspace: readRunRelation(quads, iri, Run.columns.workspace.options.predicate!),
@@ -2569,7 +2679,8 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
           },
           inline: {
             column: 'metadata', key: RUN_PROJECTION_METADATA,
-            value: { version: snapshot.version, digest, deviceId: binding.deviceId, attemptId: binding.attemptId },
+            value: { version: snapshot.version, digest, deviceId: binding.deviceId, attemptId: binding.attemptId,
+              ...(committed.specification !== undefined && { specification: committed.specification }) },
           },
         };
       },
@@ -2586,7 +2697,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         };
         placedRole = await this.finalizePlacedTask(completed, context);
         if (placedRole === 'worker' && terminal.status !== RunStatus.CANCELLED) {
-          await this.publishPlacedWorkerEvidence(completed, context);
+          await this.publishPlacedWorkerEvidence({ ...completed, evidenceVersion: terminal.evidenceVersion }, context);
         }
       }
       await this.finalizeRunApprovalSession({
@@ -2725,11 +2836,11 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   /** One append-only receipt for the original accepted Run, without its private conversation. */
   private async publishPlacedWorkerEvidence(input: {
     taskRef: string; thread: string; runId: string; workspace: string;
-    createdAt: number; status: RunRecordData['status'];
+    createdAt: number; status: RunRecordData['status']; evidenceVersion?: SpecificationVersion;
   }, context: StoreContext): Promise<void> {
     const db = await this.getDb(context);
     const values = {
-      evidenceKind: EvidenceKind.RUNTIME_LOG,
+      evidenceKind: EvidenceKind.RUNTIME_LOG, ...input.evidenceVersion,
       about: input.taskRef, task: input.taskRef, run: input.runId, thread: input.thread,
       source: input.workspace, outcome: input.status,
       summary: `Placed Worker finished with status ${input.status}`,
@@ -2745,7 +2856,13 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         if (!quads.some(quad => quad.subject.termType === 'NamedNode' && quad.subject.value === iri)) {
           return { result: undefined, values };
         }
-        if (!matches({ task: values.task, run: values.run, thread: values.thread, outcome: values.outcome })) {
+        // Explicit nulls also require absence on untracked receipts during replay.
+        if (!matches({
+          task: values.task, run: values.run, thread: values.thread, outcome: values.outcome,
+          specification: input.evidenceVersion?.specification ?? null,
+          specEtag: input.evidenceVersion?.specEtag ?? null,
+          specRevision: input.evidenceVersion?.specRevision ?? null,
+        })) {
           throw new Error('Existing Worker Evidence has a different Run binding');
         }
         return { result: undefined };
@@ -3011,12 +3128,99 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     };
   }
 
+  /**
+   * Re-observe the Task's document inside each conditional Run update. Reading
+   * once before the retry loop could assign an old response a newer sequence.
+   * Only the execution host supplies an expected version, never a chat reply.
+   */
+  async syncWorkerSpecification(
+    context: StoreContext, input: WorkerSpecificationInput, signal?: AbortSignal,
+  ): Promise<WorkerSpecificationResult> {
+    signal?.throwIfAborted();
+    const { runId, taskId, deviceId, attemptId, specification } = input;
+    const review = input.purpose === 'review';
+    if (review && input.expected !== undefined) throw new Error('A reviewer cannot acknowledge a Worker specification');
+    const expected = input.expected === undefined ? undefined : { ...input.expected };
+    if (expected && (!specificationFields(expected) || expected.specification !== specification)) {
+      throw new Error('Acknowledgement must name the selected specification');
+    }
+    assertCanonicalRunId(runId);
+    if (!validProjectionLabel(attemptId) || !validProjectionLabel(deviceId)) throw new Error('Invalid worker receipt');
+    const db = await this.getDb(context);
+    const root = normalizeVerifiedPodRoot(await this.getPodBaseUrl(context));
+    const task = this.resolveOwnedTaskDocument(taskId, root.slice(0, -1), context);
+    const iri = this.resolveDataResource(runId, context);
+    const fetch = this.runDocumentFetch(context, signal);
+    const reconcile = (acknowledge: boolean) => updateConditionalResource<WorkerSpecificationResult>({
+      iri, fetch, columns: Run.columns, explicitColumnsOnly: true,
+      serialize: values => db.insert(Run).values({ id: runId, ...values }).toSPARQL().query,
+      update: async (quads, readInline, matches) => {
+        const marker = readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA));
+        const workspace = readRunRelation(quads, iri, Run.columns.workspace.options.predicate!);
+        if (!marker || marker.deviceId !== deviceId || marker.attemptId !== attemptId
+          || marker.specification !== specification || !workspace
+          || readRunRelation(quads, iri, Run.columns.task.options.predicate!) !== task.iri
+          || resourceLiteral(quads, iri, Run.columns.runner.options.predicate!) !== 'pi:pi') {
+          throw new Error('The specification is not bound to this accepted Run attempt');
+        }
+        assertWorkerSpecificationLocation(specification, workspace, root);
+        const state = this.readRunDocumentState(quads, iri, 0);
+        if (state.cancelRequestedAt !== undefined || (isTerminalRunStatus(state.status)
+          && !(review && state.status === RunStatus.COMPLETED))) {
+          throw new Error('A stopped execution cannot act on the Worker specification');
+        }
+        const previous = specificationInDocument(quads, iri);
+        if (previous && !matches({ ...previous })) throw new Error('Invalid specification terms in Run');
+        // Authority lives on the Task. Re-read it on every CAS attempt and after an ACK.
+        const committed = await this.loadCommittedTask(task.taskId, context, signal, { resolveThread: false });
+        if (committed.specification !== specification || committed.workspace !== workspace
+          || committed.runner !== 'pi:pi' || taskExecutionDevice(committed) !== deviceId
+          || committed.metadata?.superseded === true
+          || (committed.status !== TaskStatus.ACTIVE && committed.status !== TaskStatus.BLOCKED
+            && !(review && committed.status === TaskStatus.COMPLETED))) {
+          throw new Error('The committed Task no longer selects this specification and execution');
+        }
+        const body = await readBoundedRepresentation({ fetch }, specification, signal);
+        if (body.status !== 'present' || !body.text.trim()) throw new Error('The complete versioned specification is unavailable');
+        const observed = observeSpecification(previous, { specification, specEtag: body.etag });
+        const changed = !sameSpecificationVersion(previous, observed);
+        // A stale acknowledgement can discover the new target. Commit that
+        // observation first, then refuse the acknowledgement outside the CAS.
+        const version = acknowledge && expected && !changed && sameSpecificationVersion(expected, observed)
+          ? acknowledgeSpecification(observed, expected) : observed;
+        const acknowledged = isSpecificationAcknowledged(version);
+        return {
+          result: { version, acknowledged, content: body.text },
+          ...(changed || (acknowledged && !isSpecificationAcknowledged(previous)) ? { values: { ...version } } : {}),
+        };
+      },
+    });
+    const initial = await reconcile(expected !== undefined);
+    signal?.throwIfAborted();
+    if (!expected) return initial;
+    // If-Match guards the Run, not the separate Task or specification. Confirm
+    // the observed target again after a positive ACK without granting another.
+    const result = initial.acknowledged && sameSpecificationVersion(initial.version, expected)
+      ? await reconcile(false) : initial;
+    signal?.throwIfAborted();
+    if (!result.acknowledged || !sameSpecificationVersion(result.version, expected)) {
+      throw new Error('Read and acknowledge the current specification version before continuing');
+    }
+    return result;
+  }
+
   private runDocumentFetch(context: StoreContext, signal?: AbortSignal): typeof fetch {
     const authenticatedFetch = context._cachedFetch as typeof fetch | undefined;
     if (!authenticatedFetch) throw new Error('Run conditional writes require authenticated Pod access');
-    return signal ? (resource, init) => authenticatedFetch(resource, {
-      ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
-    }) : authenticatedFetch;
+    if (!signal) return authenticatedFetch;
+    return async (resource, init) => {
+      // A document reader may retry a failed request. Do not start another
+      // authenticated fetch after the caller has cancelled the whole read.
+      signal.throwIfAborted();
+      return authenticatedFetch(resource, {
+        ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+      });
+    };
   }
 
   private runValues(run: RunRecordData): Record<string, unknown> {
@@ -3079,16 +3283,16 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     return this.runRecordToData(record, context);
   }
 
-  private async openCommittedReadDb(context: StoreContext): Promise<ReturnType<typeof drizzle>> {
+  private async openCommittedReadDb(context: StoreContext, signal?: AbortSignal): Promise<ReturnType<typeof drizzle>> {
     // Validate the cached binding first: it proves the context still names the
     // Pod, owner and credential this store is allowed to read.
     const db = await this.getDb(context);
     const owner = this.getWebId(context) ?? this.readWebIdFromDatabase(db);
     const root = this.ensurePodBaseUrlCache(context, db);
-    const fetch = this.getCachedFetch(context);
-    if (!owner || !root || !fetch) {
+    if (!owner || !root || !this.getCachedFetch(context)) {
       throw new Error('Authoritative Pod storage binding unavailable');
     }
+    const fetch = this.runDocumentFetch(context, signal);
     return drizzle(
       { fetch, info: { webId: owner, isLoggedIn: true } } as any,
       { podUrl: root, schema },
@@ -3290,9 +3494,10 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   }
 
   async startClaimedRun(
-    input: { runId: string; leaseOwner: string; now: number },
+    input: RunStartInput,
     context: StoreContext,
   ): Promise<RunRecordData | undefined> {
+    if (!Number.isSafeInteger(input.now)) return undefined;
     const run = await this.loadCommittedRun(input.runId, context);
     const db = await this.getDb(context);
     const iri = this.resolveDataResource(run.id, context);
@@ -3307,14 +3512,22 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         const current = this.readRunDocumentState(quads, iri, now);
         if (readRunProjectionMarker(readInline('metadata', RUN_PROJECTION_METADATA)) ||
             readPendingRunDelivery(readInline('metadata', RUN_PENDING_DELIVERY_METADATA)) ||
-            !canStartClaimedRun(current, { leaseOwner: input.leaseOwner, now })) return { result: undefined };
+            !canStartClaimedRun(current, { ...input, now })) return { result: undefined };
         const updatedAt = Math.max(now, current.updatedAt);
         return {
-          result: { ...run, ...current, status: RunStatus.RUNNING, startedAt: now, updatedAt },
+          result: { ...run, ...current, status: RunStatus.RUNNING, startedAt: now, updatedAt,
+            ...(input.acquireUntil === undefined ? {} : {
+              leaseOwner: input.leaseOwner, leaseExpiresAt: input.acquireUntil, heartbeatAt: now,
+            }),
+          },
           values: {
             status: RunStatus.RUNNING,
             startedAt: new Date(now * 1000),
             updatedAt: new Date(updatedAt * 1000),
+            ...(input.acquireUntil === undefined ? {} : {
+              leaseOwner: input.leaseOwner, leaseExpiresAt: new Date(input.acquireUntil * 1000),
+              heartbeatAt: new Date(now * 1000),
+            }),
           },
         };
       },
@@ -3753,36 +3966,123 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     const key = createHash('sha256').update(JSON.stringify(['superagent-control-v1', taskIri, threadIri])).digest('hex');
     const id = deliveryResource.buildId({ id: key, thread: threadIri, createdAt });
     const iri = deliveryResource.buildIriForDatabase(db, id);
-    return updateConditionalResource<SupervisorControlResult>({
-      iri, resourceName: 'Delivery', allowCreate: true, explicitColumnsOnly: true,
-      fetch: this.runDocumentFetch(context), columns: deliveryResource.columns,
-      serialize: values => db.insert(deliveryResource).values({ id, ...values }).toSPARQL().query,
-      update: (quads, readInline, matches) => {
-        const exists = quads.some(quad => quad.subject.value === iri);
-        const current = exists ? readInline('metadata', SUPERAGENT_CONTROL_SLOT) : undefined;
-        if (exists && (current === undefined || !matches(relation))) {
-          throw new Error('SuperAgent control record does not match its parent Task and Thread');
+    const fetch = this.runDocumentFetch(context);
+    const serialize = (values: Record<string, unknown>) =>
+      db.insert(deliveryResource).values({ id, ...values }).toSPARQL().query;
+    const readControl = (
+      quads: Quad[],
+      readInline: (column: string, key: string) => string | undefined,
+      matches: (values: Record<string, unknown>) => boolean,
+    ): { raw?: string; journal?: Record<string, unknown> } => {
+      const exists = quads.some(quad => quad.subject.termType === 'NamedNode' && quad.subject.value === iri);
+      if (!exists) return {};
+      const current = readInline('metadata', SUPERAGENT_CONTROL_SLOT);
+      if (current === undefined || !matches(relation)) {
+        throw new Error('SuperAgent control record does not match its parent Task and Thread');
+      }
+      const parsed: unknown = JSON.parse(current);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Malformed SuperAgent control record');
+      }
+      const journal = { ...parsed } as Record<string, unknown>;
+      // Delivery's typed predicates are authoritative, including their absence
+      // on legacy records. Ignore lease-like values in historical metadata.
+      delete journal.leaseExpiresAt;
+      delete journal.recoveryPending;
+      const literal = (field: 'leaseExpiresAt' | 'recoveryPending', datatype: string): string | undefined => {
+        const predicate = deliveryResource.columns[field].options.predicate!;
+        const value = resourceLiteral(quads, iri, predicate);
+        if (value !== undefined && quads.some(quad => quad.subject.value === iri && quad.predicate.value === predicate &&
+            (quad.object.termType !== 'Literal' || quad.object.datatype.value !== datatype))) {
+          throw new Error('Invalid SuperAgent lease field datatype');
         }
-        const { result, next } = applySupervisorControl(current, input.operation);
-        if (!next) return { result };
-        if (exists) {
-          return { result, inline: { column: 'metadata', key: SUPERAGENT_CONTROL_SLOT, value: next } };
-        }
-        return {
-          result,
-          explicitColumnsOnly: false,
-          values: { ...relation, status: DeliveryStatus.PENDING, createdAt, updatedAt: createdAt,
-            metadata: { [SUPERAGENT_CONTROL_SLOT]: next } },
-        };
-      },
-    });
+        return value;
+      };
+      const leaseExpiresAt = literal('leaseExpiresAt', 'http://www.w3.org/2001/XMLSchema#dateTime');
+      const recovery = literal('recoveryPending', 'http://www.w3.org/2001/XMLSchema#boolean');
+      if (leaseExpiresAt !== undefined && !Number.isFinite(Date.parse(leaseExpiresAt))) {
+        throw new Error('Invalid SuperAgent lease expiry');
+      }
+      if (recovery !== undefined && !['true', 'false', '1', '0'].includes(recovery)) {
+        throw new Error('Invalid SuperAgent recovery flag');
+      }
+      return { journal, raw: JSON.stringify({
+        ...journal,
+        ...(leaseExpiresAt === undefined ? {} : { leaseExpiresAt }),
+        ...(recovery === undefined ? {} : { recoveryPending: recovery === 'true' || recovery === '1' }),
+      }) };
+    };
+    const writeState: {
+      uncertain: boolean;
+      intended?: {
+        journal: Record<string, unknown>;
+        values: Record<string, unknown>;
+        result: SupervisorControlResult;
+      };
+    } = { uncertain: false };
+    const conditionalFetch: typeof fetch = async (resource, init) => {
+      const writing = init?.method === 'PUT';
+      if (writing) writeState.uncertain = true;
+      const response = await fetch(resource, init);
+      // A known rejection cannot have committed this write. In particular a
+      // 412 keeps the existing re-read/recompute loop, without confirmation.
+      if (writing && response.status >= 400 && response.status < 500) writeState.uncertain = false;
+      return response;
+    };
+    try {
+      return await updateConditionalResource<SupervisorControlResult>({
+        iri, resourceName: 'Delivery', allowCreate: true, explicitColumnsOnly: true,
+        fetch: conditionalFetch, columns: deliveryResource.columns, serialize,
+        update: (quads, readInline, matches) => {
+          const current = readControl(quads, readInline, matches);
+          const now = new Date();
+          const { result, next } = applySupervisorControl(current.raw, input.operation, now);
+          if (!next) return { result };
+          const { leaseExpiresAt, recoveryPending, ...journal } = next;
+          const leaseValues = { leaseExpiresAt: leaseExpiresAt ?? null, recoveryPending: recoveryPending ?? null,
+            updatedAt: now };
+          const values = current.raw === undefined
+            ? { ...relation, ...leaseValues, status: DeliveryStatus.PENDING, createdAt }
+            : leaseValues;
+          writeState.intended = { journal, values: { ...relation, ...values }, result };
+          if (current.raw !== undefined) {
+            return { result, values,
+              inline: { column: 'metadata', key: SUPERAGENT_CONTROL_SLOT, value: journal } };
+          }
+          return { result, explicitColumnsOnly: false,
+            values: { ...values, metadata: { [SUPERAGENT_CONTROL_SLOT]: journal } } };
+        },
+      });
+    } catch (error) {
+      if (!writeState.uncertain || !writeState.intended) throw error;
+      const expected = writeState.intended;
+      // One strong-ETag read, never another write. An equal owner alone is not
+      // proof: renewals must also match the exact new expiry and recovery state.
+      try {
+        return await updateConditionalResource<SupervisorControlResult>({
+          iri, resourceName: 'Delivery', allowCreate: true, columns: deliveryResource.columns,
+          fetch, serialize,
+          update: (quads, readInline, matches) => {
+            const actual = readControl(quads, readInline, matches);
+            if (!isDeepStrictEqual(actual.journal, expected.journal) || !matches(expected.values)) {
+              throw new Error('SuperAgent control write intent is not present');
+            }
+            return { result: expected.result };
+          },
+        });
+      } catch (confirmationError) {
+        throw new Error('SuperAgent control write could not be confirmed', { cause: confirmationError });
+      }
+    }
   }
 
-  async saveTask(task: TaskRecordData, context: StoreContext): Promise<void> {
-    const db = await this.getDb(context);
-    task.id = buildTaskResourceId(task.id);
-    await this.invalidateInlineCache(db);
-    const existing = await db.findById(Task, task.id) as TaskRecord | null;
+  private taskValues(task: TaskRecordData): Record<string, unknown> {
+    const specificationKeys = ['specification', 'specEtag', 'specRevision', 'acknowledgedSpecEtag', 'acknowledgedSpecRevision'];
+    for (const metadata of [task.metadata, this.getXpodMetadata(task.metadata)]) {
+      if (metadata && specificationKeys.some(key => Object.prototype.hasOwnProperty.call(metadata, key))) {
+        throw new Error('Task metadata cannot supply specification authority or acknowledgement');
+      }
+    }
     // Migration boundary: legacy runtime configuration remains in one Pod metadata adapter.
     const metadata = this.withXpodMetadata(
       this.withTaskAuthBindingMetadata(task.metadata, task.authBinding),
@@ -3796,7 +4096,9 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         lastRunAt: task.lastRunAt ?? null,
       },
     );
-    const values = {
+    return {
+      workKey: task.workKey ?? null,
+      workDigest: task.workDigest ?? null,
       title: task.title || null,
       assignedTo: task.assignedTo || null,
       source: task.source || null,
@@ -3805,6 +4107,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       notes: task.notes || null,
       priority: task.priority || null,
       instruction: task.prompt,
+      specification: task.specification ?? null,
       prompt: task.prompt,
       workspace: task.workspace,
       status: task.status,
@@ -3812,18 +4115,60 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       createdAt: this.timestampToIso(task.createdAt) ?? new Date().toISOString(),
       updatedAt: this.timestampToIso(task.updatedAt) ?? new Date().toISOString(),
     };
+  }
+
+  async admitWorkerTask(task: TaskRecordData, context: StoreContext): Promise<'created' | 'existing'> {
+    assertWorkerTaskAdmission(task);
+    const db = await this.getDb(context);
+    const root = this.ensurePodBaseUrlCache(context, db)?.replace(/\/$/, '');
+    if (!root) throw new Error('Authoritative Pod storage binding unavailable');
+    const { taskId, iri } = this.resolveOwnedTaskDocument(task.id, root, context);
+    const parent = this.resolveOwnedTaskDocument(task.metadata!.parentTaskId as string, root, context);
+    if (parent.taskId === taskId) throw new Error('Worker Task cannot be its own parent');
+    const result = await updateConditionalResource<'created' | 'existing'>({
+      iri, resourceName: 'Task', allowCreate: true,
+      fetch: this.runDocumentFetch(context), columns: Task.columns,
+      serialize: values => db.insert(Task).values({ id: taskId, ...values }).toSPARQL().query,
+      update: quads => {
+        if (quads.some(quad => quad.subject.termType === 'NamedNode' && quad.subject.value === iri)) {
+          return { result: 'existing' };
+        }
+        return { result: 'created', values: this.taskValues(task) };
+      },
+    });
+    if (result === 'created') await this.invalidateInlineCache(db);
+    return result;
+  }
+
+  async saveTask(task: TaskRecordData, context: StoreContext): Promise<void> {
+    const db = await this.getDb(context);
+    task.id = buildTaskResourceId(task.id);
+    await this.invalidateInlineCache(db);
+    const existing = await db.findById(Task, task.id) as TaskRecord | null;
+    const specification = existing?.specification ?? undefined;
+    if (existing && task.specification !== undefined && task.specification !== specification) {
+      throw new Error('Task specification may only be selected when creating the Task');
+    }
+    const binding = preserveTaskWorkBinding(task, existing ? {
+      workKey: existing.workKey ?? undefined, workDigest: existing.workDigest ?? undefined,
+    } : undefined);
+    const values = this.taskValues(task);
+    // Never include trusted identity predicates in an ordinary update or insert,
+    // including when the initial ORM read raced with a worker admission.
+    delete values.workKey;
+    delete values.workDigest;
 
     if (existing) {
+      // Ordinary saves never write the binding, including if the initial read
+      // raced with a trusted admission. A stale caller cannot clear it.
+      delete values.specification;
       await db.updateById(Task, task.id, values);
-      await this.invalidateInlineCache(db);
-      return;
+      task.specification = specification;
+    } else {
+      await db.insert(Task).values({ id: task.id, ...values });
     }
-
-    await db.insert(Task).values({
-      id: task.id,
-      ...values,
-    });
     await this.invalidateInlineCache(db);
+    Object.assign(task, binding);
   }
 
   async loadTask(taskId: string, context: StoreContext): Promise<TaskRecordData> {
@@ -3833,17 +4178,25 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   }
 
   /** Re-read scheduling authority using the same verified Pod binding and a fresh resource cache. */
-  async loadCommittedTask(taskId: string, context: StoreContext): Promise<TaskRecordData> {
-    return this.loadTaskFromDb(taskId, context, await this.openCommittedReadDb(context));
+  async loadCommittedTask(
+    taskId: string, context: StoreContext, signal?: AbortSignal, options?: TaskReadOptions,
+  ): Promise<TaskRecordData> {
+    signal?.throwIfAborted();
+    const task = await this.loadTaskFromDb(taskId, context, await this.openCommittedReadDb(context, signal), options);
+    signal?.throwIfAborted();
+    return task;
   }
 
-  private async loadTaskFromDb(taskId: string, context: StoreContext, db: ReturnType<typeof drizzle>): Promise<TaskRecordData> {
+  private async loadTaskFromDb(
+    taskId: string, context: StoreContext, db: ReturnType<typeof drizzle>, options?: TaskReadOptions,
+  ): Promise<TaskRecordData> {
     const exactId = this.exactTaskId(taskId, context);
     const record = await db.findById(Task, exactId) as TaskRecord | null;
     if (!record) {
       throw new Error(`Task not found: ${taskId}`);
     }
-    return this.hydrateTaskThread(this.taskRecordToData(record, context), context, db);
+    const task = this.taskRecordToData(record, context);
+    return options?.resolveThread === false ? task : this.hydrateTaskThread(task, context, db);
   }
 
   /**
@@ -4524,22 +4877,6 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     }
   }
 
-  private resolvePodFetchForDatabase(context: StoreContext, db: any): typeof fetch | undefined {
-    const cachedFetch = this.getCachedFetch(context);
-    if (cachedFetch) {
-      return cachedFetch;
-    }
-    const dialectFetch = db?.getDialect?.()?.getFetch?.();
-    if (typeof dialectFetch === 'function') {
-      return dialectFetch;
-    }
-    const sessionFetch = db?.getSession?.()?.fetch ?? db?.session?.fetch;
-    if (typeof sessionFetch === 'function') {
-      return sessionFetch;
-    }
-    return undefined;
-  }
-
   private toDateValue(value: Date | string | null | undefined): Date | undefined {
     if (!value) {
       return undefined;
@@ -4705,51 +5042,6 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     return [...unique];
   }
 
-  /**
-   * Persist `reportResource.evidence[]` as RDF NamedNode triples via a minimal
-   * `application/sparql-update` PATCH.
-   *
-   * Workaround for F-09 (`@undefineds.co/drizzle-solid@0.3.25` collapses URI
-   * `.array()` columns into a single escaped string literal in `insert()` and
-   * `updateById()`, see docs/issues/2026-12-02-drizzle-solid-findbyid-array-and-idp-sp.md).
-   */
-  private async persistReportEvidenceLinks(
-    db: any,
-    podFetch: typeof fetch,
-    context: StoreContext,
-    reportId: string,
-    validatedEvidenceIris: string[],
-  ): Promise<void> {
-    const predicate = reportResource.columns.evidence.options.predicate;
-    if (!predicate) {
-      throw new Error('reportResource.evidence predicate is missing');
-    }
-    const subject = this.resolveLinkedResourceIri(db, reportResource, reportId, context);
-    if (!subject) {
-      throw new Error(`Cannot resolve report subject IRI for id: ${reportId}`);
-    }
-
-    const relation = `${this.formatSparqlIri(subject)} ${this.formatSparqlIri(predicate)}`;
-    const insertTriples = validatedEvidenceIris.map((iri) => `${relation} ${this.formatSparqlIri(iri)} .`).join('\n');
-    const operations = [
-      `DELETE WHERE { ${relation} ?previous . }`,
-      ...(insertTriples ? [`INSERT DATA { ${insertTriples} }`] : []),
-    ];
-
-    const documentUrl = subject.split('#', 1)[0]!;
-    const response = await podFetch(documentUrl, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/sparql-update' },
-      body: operations.join(';\n'),
-    });
-    if (!response.ok) {
-      const text = await response.text().catch(() => '');
-      throw new Error(`Failed to persist report evidence links: ${response.status} ${response.statusText} - ${text}`);
-    }
-
-    await this.invalidateInlineCache(db, documentUrl);
-  }
-
   private parseInlineObject(value: JsonObjectSource): Record<string, unknown> | undefined {
     const parsed = this.parseJsonObject(value);
     if (!parsed) {
@@ -4792,6 +5084,9 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       run: this.toResourceRelation(Run, record.run, context),
       thread: this.toResourceRelation(Thread, record.thread, context),
       summary: typeof record.summary === 'string' ? record.summary : undefined,
+      specification: typeof record.specification === 'string' ? record.specification : undefined,
+      specEtag: typeof record.specEtag === 'string' ? record.specEtag : undefined,
+      specRevision: record.specRevision === undefined || record.specRevision === null ? undefined : Number(record.specRevision),
       source: typeof record.source === 'string' ? record.source : undefined,
       actor: typeof record.actor === 'string' ? record.actor : undefined,
       outcome: typeof record.outcome === 'string' ? record.outcome : undefined,
@@ -4827,8 +5122,13 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       thread: this.toResourceRelation(Thread, record.thread, context),
       evidence,
       summary: String(record.summary ?? ''),
+      reviewerRun: this.toResourceRelation(Run, record.reviewerRun, context),
+      evidenceDigest: typeof record.evidenceDigest === 'string' ? record.evidenceDigest : undefined,
       reviewer: typeof record.reviewer === 'string' ? record.reviewer : undefined,
       actor: typeof record.actor === 'string' ? record.actor : undefined,
+      specification: typeof record.specification === 'string' ? record.specification : undefined,
+      specEtag: typeof record.specEtag === 'string' ? record.specEtag : undefined,
+      specRevision: record.specRevision === undefined || record.specRevision === null ? undefined : Number(record.specRevision),
       source: typeof record.source === 'string' ? record.source : undefined,
       metricFacts: this.parseInlineObject(record.metricFacts),
       metadata: this.parseInlineObject(record.metadata),
@@ -4836,6 +5136,42 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       publishedAt: this.toDateValue(record.publishedAt),
       updatedAt: this.toDateValue(record.updatedAt) ?? this.toDateValue(record.createdAt) ?? new Date(),
     };
+  }
+
+  /** Read an Evidence file only after verifying the current owner, Run and workspace binding. */
+  async readReviewSource(
+    context: StoreContext, run: RunRecordData, evidence: EvidenceRecordData,
+  ): Promise<string | Uint8Array> {
+    assertCanonicalRunId(run.id);
+    const db = await this.getDb(context);
+    const boundOwner = this.readWebIdFromDatabase(db);
+    const caller = this.getWebId(context) ?? (typeof context.webId === 'string' ? context.webId : undefined);
+    const root = this.ensurePodBaseUrlCache(context, db);
+    if (!boundOwner || !root || (caller !== undefined && caller !== boundOwner)) {
+      throw new Error('Review source owner binding is unavailable or changed');
+    }
+    if (!evidence.source || !evidence.run
+      || !this.sameLinkedResourceRef(db, Run, evidence.run, run.id, context)) {
+      throw new Error('Review source Evidence does not identify this Run');
+    }
+    const committed = await this.loadCommittedRun(run.id, context);
+    if (!this.sameLinkedResourceRef(db, Run, committed.id, run.id, context)
+      || !run.task || !committed.task || !this.sameLinkedResourceRef(db, Task, committed.task, run.task, context, true)
+      || !this.sameLinkedResourceRef(db, Thread, committed.thread, run.thread, context)
+      || committed.workspace !== run.workspace || committed.runner !== run.runner
+      || committed.status !== run.status || committed.updatedAt !== run.updatedAt
+      || committed.executionDeviceId !== run.executionDeviceId || committed.executionAttemptId !== run.executionAttemptId
+      || (committed.status !== RunStatus.COMPLETED && committed.status !== RunStatus.FAILED && committed.status !== RunStatus.CANCELLED)
+      || (evidence.task && !this.sameLinkedResourceRef(db, Task, evidence.task, committed.task, context, true))
+      || (evidence.thread && !this.sameLinkedResourceRef(db, Thread, evidence.thread, committed.thread, context))) {
+      throw new Error('Review source Run binding is stale or does not match the Evidence');
+    }
+    assertWorkerSpecificationLocation(evidence.source, committed.workspace, root);
+    const representation = await readBoundedRepresentation({ fetch: this.runDocumentFetch(context) }, evidence.source);
+    if (representation.status !== 'present' || !representation.text.trim()) {
+      throw new Error('Review evidence requires a complete, bounded, versioned workspace text file');
+    }
+    return representation.text;
   }
 
   async saveEvidence(context: StoreContext, input: EvidenceInput): Promise<EvidenceRecordData> {
@@ -4869,6 +5205,9 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       ...(run !== undefined ? { run } : {}),
       ...(thread !== undefined ? { thread } : {}),
       ...(input.summary !== undefined ? { summary: input.summary } : {}),
+      ...(input.specification !== undefined ? { specification: input.specification } : {}),
+      ...(input.specEtag !== undefined ? { specEtag: input.specEtag } : {}),
+      ...(input.specRevision !== undefined ? { specRevision: input.specRevision } : {}),
       ...(input.source !== undefined ? { source: input.source } : {}),
       ...(input.actor !== undefined ? { actor: input.actor } : {}),
       ...(input.outcome !== undefined ? { outcome: input.outcome } : {}),
@@ -4923,75 +5262,172 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     return found ? this.evidenceRecordToData(found, context) : null;
   }
 
-  async saveReport(context: StoreContext, input: ReportInput): Promise<ReportRecordData> {
-    const db = await this.getDb(context);
+  private rejectReviewBindings(input: object): void {
+    if ('reviewerRun' in input || 'evidenceDigest' in input) {
+      throw new Error('Review bindings require the trusted review projection operation');
+    }
+  }
+
+  private isCommittedReview(quads: Quad[], iri: string): boolean {
+    const protectedPredicates = [reportResource.columns.reviewerRun.options.predicate,
+      reportResource.columns.evidenceDigest.options.predicate];
+    return quads.some(quad => quad.subject.value === iri && protectedPredicates.includes(quad.predicate.value));
+  }
+
+  /**
+   * Keep the F-09 URI-array workaround inside the conditional document write.
+   * See docs/issues/2026-12-02-drizzle-solid-findbyid-array-and-idp-sp.md.
+   */
+  private serializeReportValues(
+    db: any, id: string, iri: string, values: Record<string, unknown>,
+  ): string {
+    const { evidence, ...scalarValues } = values;
+    const scalar = db.insert(reportResource).values({ id, ...scalarValues }).toSPARQL().query;
+    if (!Array.isArray(evidence) || evidence.length === 0) return scalar;
+    const relation = `${this.formatSparqlIri(iri)} ${this.formatSparqlIri(reportResource.columns.evidence.options.predicate!)}`;
+    const triples = evidence.map(value => `${relation} ${this.formatSparqlIri(String(value))} .`).join('\n');
+    return `${scalar}; INSERT DATA { GRAPH ${this.formatSparqlIri(iri.split('#')[0])} { ${triples} } }`;
+  }
+
+  private reportInputValues(db: any, context: StoreContext, input: ReportInput): Record<string, unknown> {
     const createdAt = this.toDateValue(input.createdAt) ?? new Date();
-    const updatedAt = this.toDateValue(input.updatedAt) ?? createdAt;
-    const publishedAt = this.toDateValue(input.publishedAt);
-    const task = this.normalizeTaskRelationInput(input.task);
-    const run = this.normalizeDataRelationInput(input.run);
-    const thread = this.normalizeDataRelationInput(input.thread);
-    const delivery = this.normalizeDataRelationInput(input.delivery);
-    const issue = this.normalizeDataRelationInput(input.issue);
-    const about = this.resolveAboutUriInput(input.about, context);
-    const evidenceRefs = Array.isArray(input.evidence) ? input.evidence : [];
-    const validatedEvidenceIris = this.resolveAndValidateEvidenceIris(db, context, evidenceRefs);
-
-    const templateRow = {
-      about,
-      task: this.resolveLinkedResourceIri(db, Task, task, context, true),
-      run: this.resolveLinkedResourceIri(db, Run, run, context),
-      thread: this.resolveLinkedResourceIri(db, Thread, thread, context),
-      delivery: this.resolveLinkedResourceIri(db, deliveryResource, delivery, context),
-      issue: this.resolveLinkedResourceIri(db, issueResource, issue, context),
-      createdAt,
-    };
-    const id = this.resolveInsertResourceId(reportResource, input.id, templateRow, 'report');
-
-    const podFetch = this.resolvePodFetchForDatabase(context, db);
-    const values: Record<string, unknown> = {
-      id,
-      reportKind: input.reportKind,
-      status: input.status ?? ReportStatus.DRAFT,
+    return {
+      reportKind: input.reportKind, status: input.status ?? ReportStatus.DRAFT,
       ...(input.outcome !== undefined ? { outcome: input.outcome } : {}),
-      about,
-      ...(issue !== undefined ? { issue } : {}),
-      ...(task !== undefined ? { task } : {}),
-      ...(delivery !== undefined ? { delivery } : {}),
-      ...(run !== undefined ? { run } : {}),
-      ...(thread !== undefined ? { thread } : {}),
+      about: this.resolveAboutUriInput(input.about, context),
+      ...(input.issue !== undefined ? { issue: this.normalizeDataRelationInput(input.issue) } : {}),
+      ...(input.task !== undefined ? { task: this.normalizeTaskRelationInput(input.task) } : {}),
+      ...(input.delivery !== undefined ? { delivery: this.normalizeDataRelationInput(input.delivery) } : {}),
+      ...(input.run !== undefined ? { run: this.normalizeDataRelationInput(input.run) } : {}),
+      ...(input.thread !== undefined ? { thread: this.normalizeDataRelationInput(input.thread) } : {}),
       summary: input.summary,
       ...(input.reviewer !== undefined ? { reviewer: input.reviewer } : {}),
       ...(input.actor !== undefined ? { actor: input.actor } : {}),
+      ...(input.specification !== undefined ? { specification: input.specification } : {}),
+      ...(input.specEtag !== undefined ? { specEtag: input.specEtag } : {}),
+      ...(input.specRevision !== undefined ? { specRevision: input.specRevision } : {}),
       ...(input.source !== undefined ? { source: input.source } : {}),
       ...(input.metricFacts !== undefined ? { metricFacts: this.jsonObjectOrNull(input.metricFacts ?? undefined) } : {}),
       ...(input.metadata !== undefined ? { metadata: this.jsonObjectOrNull(input.metadata ?? undefined) } : {}),
-      createdAt,
-      ...(publishedAt !== undefined ? { publishedAt } : {}),
-      updatedAt,
+      publishedAt: this.toDateValue(input.publishedAt), createdAt,
+      updatedAt: this.toDateValue(input.updatedAt) ?? createdAt,
+      evidence: this.resolveAndValidateEvidenceIris(db, context, input.evidence ?? []).sort(),
     };
+  }
 
-    if (!podFetch && validatedEvidenceIris.length > 0) {
-      values.evidence = validatedEvidenceIris;
+  /** Called only after the control record has conditionally committed the authorized decision. */
+  async createReviewReportIfAbsent(context: StoreContext, input: CreateReviewReportInput): Promise<ReportRecordData> {
+    if (!isBaseRelativeResourceId(input.id) || !input.id.includes('#') ||
+        parsePodResourceRef(reportResource as never, input.id)?.resourceId !== input.id) {
+      throw new Error('Review Report requires a complete canonical shared resource id');
     }
-
-    const insertQuery = db.insert(reportResource).values(values);
-    if (typeof insertQuery?.execute === 'function') {
-      await insertQuery.execute();
-    } else {
-      await insertQuery;
+    assertCanonicalRunId(input.run);
+    assertCanonicalRunId(input.reviewerRun);
+    if (input.reportKind !== 'review' || input.status !== ReportStatus.PUBLISHED ||
+        input.run === input.reviewerRun || !/^[a-f0-9]{64}$/.test(input.evidenceDigest) ||
+        !Array.isArray(input.evidence) || input.evidence.length === 0 || !input.summary.trim()) {
+      throw new Error('Review Report requires a published decision, distinct reviewer Run and evidence binding');
     }
-
-    if (podFetch && validatedEvidenceIris.length > 0) {
-      await this.persistReportEvidenceLinks(db, podFetch, context, id, validatedEvidenceIris);
-    } else {
-      await this.invalidateInlineCache(db);
+    for (const field of ['createdAt', 'updatedAt', 'publishedAt'] as const) {
+      if (input[field] !== undefined && input[field] !== null && !this.toDateValue(input[field])) {
+        throw new Error('Review Report requires valid explicit timestamps');
+      }
     }
+    const db = await this.getDb(context);
+    const iri = this.resolveLinkedResourceIri(db, reportResource, input.id, context)!;
+    if (new URL(iri).href !== iri || this.toResourceRelation(reportResource, iri, context) !== input.id) {
+      throw new Error('Review Report identity escaped its canonical Pod binding');
+    }
+    const values = { ...this.reportInputValues(db, context, input),
+      reviewerRun: input.reviewerRun, evidenceDigest: input.evidenceDigest };
+    const serialize = (row: Record<string, unknown>) => this.serializeReportValues(db, input.id, iri, row);
+    const owns = (subject: Quad['subject']) => subject.termType === 'BlankNode'
+      || (subject.termType === 'NamedNode' && (subject.value === iri || subject.value.startsWith(iri + '/')));
+    let attempted = false;
+    let conflicting = false;
+    const authenticatedFetch = this.runDocumentFetch(context);
+    const conditionalFetch: typeof fetch = (resource, init) => {
+      if (init?.method === 'PUT') attempted = true;
+      return authenticatedFetch(resource, init);
+    };
+    const project = (readOnly: boolean) => updateConditionalResource<ReportRecordData | null>({
+      iri, fetch: conditionalFetch, columns: reportResource.columns, allowCreate: true,
+      serialize,
+      update: quads => {
+        const exists = quads.some(quad => quad.subject.termType === 'NamedNode' && quad.subject.value === iri);
+        if (!exists && readOnly) return { result: null };
+        const expected: Record<string, unknown> = { ...values };
+        if (exists) {
+          // Omitted timestamps retain the first committed receipt; explicitly supplied revisions must match.
+          for (const field of ['createdAt', 'updatedAt', 'publishedAt'] as const) {
+            if (input[field] === undefined) {
+              expected[field] = this.toDateValue(resourceLiteral(quads, iri, reportResource.columns[field].options.predicate!));
+            }
+          }
+          const serialized = ormInsertQuads(serialize(expected), iri.split('#')[0], owns);
+          const key = (term: Quad['subject'] | Quad['object']) => `${term.termType}:${term.value}`;
+          const reachable = new Set([`NamedNode:${iri}`]);
+          let size = -1;
+          while (size !== reachable.size) {
+            size = reachable.size;
+            for (const quad of quads) {
+              if (reachable.has(key(quad.subject)) && (quad.object.termType === 'BlankNode'
+                || (quad.object.termType === 'NamedNode' && quad.object.value.startsWith(iri + '/')))) {
+                reachable.add(key(quad.object));
+              }
+            }
+          }
+          const current = quads.filter(quad => reachable.has(key(quad.subject)));
+          if (current.length !== serialized.length || !serialized.every(quad => current.some(value => value.equals(quad)))) {
+            conflicting = true;
+            throw new Error('Review Report conflict: the stable identity already contains different content');
+          }
+        }
+        const result = this.reportRecordToData({ id: input.id, ...expected }, context);
+        return exists ? { result } : { result, values: expected };
+      },
+    });
+    let result: ReportRecordData | null;
+    try {
+      result = await project(false);
+    } catch (error) {
+      if (!attempted || conflicting) throw error;
+      // An uncertain response gets one exact read, never a second mutation.
+      result = await project(true);
+      if (!result) throw error;
+    }
+    if (!result) throw new Error('Review Report projection was not confirmed');
+    await this.invalidateInlineCache(db, iri.split('#')[0]);
+    return result;
+  }
 
-    return this.reportRecordToData({
+  async saveReport(context: StoreContext, input: ReportInput): Promise<ReportRecordData> {
+    this.rejectReviewBindings(input);
+    const db = await this.getDb(context);
+    const values = this.reportInputValues(db, context, input);
+    const templateRow = {
       ...values,
-      evidence: validatedEvidenceIris,
-    }, context);
+      task: this.resolveLinkedResourceIri(db, Task, values.task as string | undefined, context, true),
+      run: this.resolveLinkedResourceIri(db, Run, values.run as string | undefined, context),
+      thread: this.resolveLinkedResourceIri(db, Thread, values.thread as string | undefined, context),
+      delivery: this.resolveLinkedResourceIri(db, deliveryResource, values.delivery as string | undefined, context),
+      issue: this.resolveLinkedResourceIri(db, issueResource, values.issue as string | undefined, context),
+    };
+    const id = this.resolveInsertResourceId(reportResource, input.id, templateRow, 'report');
+    const iri = this.resolveLinkedResourceIri(db, reportResource, id, context)!;
+    // A normal save historically only installs evidence links when non-empty.
+    const writeValues = { ...values };
+    if ((values.evidence as string[]).length === 0) delete writeValues.evidence;
+    await updateConditionalResource<void>({
+      iri, fetch: this.runDocumentFetch(context), columns: reportResource.columns, allowCreate: true,
+      serialize: row => this.serializeReportValues(db, id, iri, row),
+      update: quads => {
+        if (this.isCommittedReview(quads, iri)) throw new Error('Committed review Reports are protected from ordinary saves');
+        return { result: undefined, values: writeValues };
+      },
+    });
+    await this.invalidateInlineCache(db, iri.split('#')[0]);
+    return this.reportRecordToData({ id, ...values }, context);
   }
 
   async listReports(context: StoreContext, filter?: ReportListFilter): Promise<ReportRecordData[]> {
@@ -5035,13 +5471,13 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   }
 
   async updateReport(context: StoreContext, id: string, patch: ReportPatch): Promise<ReportRecordData | null> {
+    this.rejectReviewBindings(patch);
     const existing = await this.getReport(context, id);
     if (!existing) {
       return null;
     }
 
     const db = await this.getDb(context);
-    const podFetch = this.resolvePodFetchForDatabase(context, db);
     const updatedAt = this.toDateValue(patch.updatedAt) ?? new Date();
 
     const updateValues: Record<string, unknown> = { updatedAt };
@@ -5057,6 +5493,9 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     if (patch.summary !== undefined) updateValues.summary = patch.summary;
     if (patch.reviewer !== undefined) updateValues.reviewer = patch.reviewer;
     if (patch.actor !== undefined) updateValues.actor = patch.actor;
+    if (patch.specification !== undefined) updateValues.specification = patch.specification;
+    if (patch.specEtag !== undefined) updateValues.specEtag = patch.specEtag;
+    if (patch.specRevision !== undefined) updateValues.specRevision = patch.specRevision;
     if (patch.source !== undefined) updateValues.source = patch.source;
     if (patch.metricFacts !== undefined) updateValues.metricFacts = this.jsonObjectOrNull(patch.metricFacts ?? undefined);
     if (patch.metadata !== undefined) updateValues.metadata = this.jsonObjectOrNull(patch.metadata ?? undefined);
@@ -5066,17 +5505,19 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     const validatedEvidenceIris = hasEvidenceUpdate
       ? this.resolveAndValidateEvidenceIris(db, context, patch.evidence ?? [])
       : undefined;
-    if (!podFetch && hasEvidenceUpdate) {
-      updateValues.evidence = validatedEvidenceIris;
-    }
-
-    await db.updateById(reportResource, existing.id, updateValues);
-
-    if (podFetch && hasEvidenceUpdate) {
-      await this.persistReportEvidenceLinks(db, podFetch, context, existing.id, validatedEvidenceIris ?? []);
-    } else {
-      await this.invalidateInlineCache(db);
-    }
+    if (hasEvidenceUpdate) updateValues.evidence = validatedEvidenceIris;
+    const iri = this.resolveLinkedResourceIri(db, reportResource, existing.id, context)!;
+    const updated = await updateConditionalResource<boolean>({
+      iri, fetch: this.runDocumentFetch(context), columns: reportResource.columns, explicitColumnsOnly: true,
+      serialize: row => this.serializeReportValues(db, existing.id, iri, row),
+      update: quads => {
+        if (this.isCommittedReview(quads, iri)) throw new Error('Committed review Reports are protected from ordinary patches');
+        if (!quads.some(quad => quad.subject.value === iri)) return { result: false };
+        return { result: true, values: updateValues };
+      },
+    });
+    if (!updated) return null;
+    await this.invalidateInlineCache(db, iri.split('#')[0]);
 
     const refreshed = await this.getReport(context, existing.id);
     return refreshed ?? {
@@ -5088,6 +5529,9 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
       ...(patch.reviewer !== undefined ? { reviewer: patch.reviewer ?? undefined } : {}),
       ...(patch.actor !== undefined ? { actor: patch.actor ?? undefined } : {}),
+      ...(patch.specification !== undefined ? { specification: patch.specification ?? undefined } : {}),
+      ...(patch.specEtag !== undefined ? { specEtag: patch.specEtag ?? undefined } : {}),
+      ...(patch.specRevision !== undefined ? { specRevision: patch.specRevision ?? undefined } : {}),
       ...(patch.source !== undefined ? { source: patch.source ?? undefined } : {}),
       ...(patch.metricFacts !== undefined ? { metricFacts: patch.metricFacts ?? undefined } : {}),
       ...(patch.metadata !== undefined ? { metadata: patch.metadata ?? undefined } : {}),

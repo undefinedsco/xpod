@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { DataFactory, Parser, Store, Writer, type Quad } from 'n3';
 import { QueryEngine } from '@comunica/query-sparql-solid';
@@ -16,6 +17,8 @@ import { InMemoryStore, type StoreContext } from '../../../src/api/chatkit/store
 const IDP_ORIGIN = 'https://id.example/';
 const WEB_ID = `${IDP_ORIGIN}alice/profile/card#me`;
 const POD_URL = 'https://storage.example/alice/';
+const specification = { specification: 'urn:spec:one', specEtag: '"revision-one"', specRevision: 1 };
+const nextSpecification = { specification: 'urn:spec:two', specEtag: '"revision-two"', specRevision: 2 };
 
 /**
  * In-memory Solid Pod + SPARQL endpoint harness backed by n3.Store and
@@ -25,6 +28,7 @@ const POD_URL = 'https://storage.example/alice/';
 function createInMemorySolidPod() {
   const store = new Store();
   const engine = new QueryEngine();
+  const documents = new Set<string>();
 
   const parsePrefixBlock = (sparql: string): string => {
     const lines = sparql.split('\n');
@@ -131,7 +135,9 @@ function createInMemorySolidPod() {
 
   const podFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    const method = (init?.method ?? 'GET').toUpperCase();
+    const request = input instanceof Request ? input : undefined;
+    const method = (init?.method ?? request?.method ?? 'GET').toUpperCase();
+    const headers = new Headers(init?.headers ?? request?.headers);
 
     if (url.startsWith(IDP_ORIGIN)) {
       return new Response('Forbidden IdP access', { status: 403 });
@@ -155,37 +161,51 @@ function createInMemorySolidPod() {
       });
     }
 
+    const exists = documents.has(url) || store.getQuads(null, null, null, DataFactory.namedNode(url)).length > 0;
+    const ttl = serializeDocument(url);
+    const etag = exists ? `"${createHash('sha256').update(ttl).digest('hex')}"` : undefined;
+    const ifMatch = headers.get('if-match');
+    const ifNoneMatch = headers.get('if-none-match');
+    // If-Match uses strong comparison; If-None-Match uses weak comparison.
+    if (ifMatch !== null && (!exists || (ifMatch !== '*' && !ifMatch.split(',').some(tag => tag.trim() === etag)))) {
+      return new Response(null, { status: 412 });
+    }
+    if (ifNoneMatch !== null && exists && (ifNoneMatch === '*'
+      || ifNoneMatch.split(',').some(tag => tag.trim().replace(/^W\//, '') === etag))) {
+      return new Response(null, { status: method === 'GET' || method === 'HEAD' ? 304 : 412,
+        headers: { etag: etag! } });
+    }
+
     if (method === 'PATCH') {
-      applySparqlUpdate(url, String(init?.body ?? ''));
+      applySparqlUpdate(url, init?.body !== undefined ? String(init.body) : await request?.clone().text() ?? '');
+      documents.add(url);
       return new Response(null, { status: 204 });
     }
 
     if (method === 'PUT') {
       const graphNode = DataFactory.namedNode(url);
+      const body = init?.body !== undefined ? String(init.body) : await request?.clone().text() ?? '';
+      const parsed = body.trim() ? new Parser({ baseIRI: url }).parse(body) : [];
       store.removeQuads(store.getQuads(null, null, null, graphNode));
-      const body = String(init?.body ?? '');
-      if (body.trim()) {
-        const parsed = new Parser({ baseIRI: url }).parse(body);
-        for (const quad of parsed) {
-          store.addQuad(DataFactory.quad(quad.subject, quad.predicate, quad.object, graphNode));
-        }
+      for (const quad of parsed) {
+        store.addQuad(DataFactory.quad(quad.subject, quad.predicate, quad.object, graphNode));
       }
-      return new Response(null, { status: 201 });
+      documents.add(url);
+      return new Response(null, { status: exists ? 204 : 201 });
     }
 
     if (method === 'HEAD') {
-      const exists = store.getQuads(null, null, null, DataFactory.namedNode(url)).length > 0;
-      return new Response(null, { status: exists ? 200 : 404 });
+      return new Response(null, { status: exists ? 200 : 404,
+        headers: exists ? { 'content-type': 'text/turtle', etag: etag! } : undefined });
     }
 
     if (method === 'GET') {
-      const ttl = serializeDocument(url);
-      if (!ttl.trim()) {
+      if (!exists) {
         return new Response('Not Found', { status: 404 });
       }
       return new Response(ttl, {
         status: 200,
-        headers: { 'content-type': 'text/turtle' },
+        headers: { 'content-type': 'text/turtle', etag: etag! },
       });
     }
 
@@ -221,6 +241,78 @@ function createInMemorySolidPod() {
 }
 
 describe('PodChatKitStore Evidence & Report persistence (@undefineds.co/models)', () => {
+  it('models strong document ETags and rejects conditional writes without mutating the document', async () => {
+    const { podFetch } = createInMemorySolidPod();
+    const url = `${POD_URL}conditions.ttl`;
+    const initial = '<#item> <https://example.test/value> "first" .';
+    const replacement = '<#item> <https://example.test/value> "second" .';
+    expect((await podFetch(url, { method: 'PUT', headers: { 'if-match': '*' }, body: initial })).status).toBe(412);
+    expect((await podFetch(url)).status).toBe(404);
+    expect((await podFetch(url, { method: 'PUT', headers: { 'if-none-match': '*' }, body: initial })).status).toBe(201);
+    const first = await podFetch(url);
+    const firstBody = await first.text();
+    const etag = first.headers.get('etag')!;
+    expect(etag).toMatch(/^"[a-f0-9]{64}"$/);
+    expect((await podFetch(url)).headers.get('etag')).toBe(etag);
+    expect((await podFetch(url, { method: 'HEAD' })).headers.get('etag')).toBe(etag);
+
+    const conditions: HeadersInit[] = [{ 'if-none-match': '*' }, { 'if-none-match': `W/${etag}` },
+      { 'if-match': '"stale"' }, { 'if-match': `W/${etag}` }];
+    for (const headers of conditions) {
+      expect((await podFetch(url, { method: 'PUT', headers, body: replacement })).status).toBe(412);
+      expect(await (await podFetch(url)).text()).toBe(firstBody);
+    }
+    expect((await podFetch(url, { headers: { 'if-none-match': etag } })).status).toBe(304);
+    expect((await podFetch(new Request(url, { method: 'PUT', headers: { 'if-match': etag }, body: replacement }))).status)
+      .toBe(204);
+    const second = await podFetch(url);
+    expect(second.headers.get('etag')).not.toBe(etag);
+    expect(await second.text()).toContain('second');
+    expect((await podFetch(url, { method: 'PUT', headers: { 'if-match': etag }, body: initial })).status).toBe(412);
+
+    const emptyUrl = `${POD_URL}empty.ttl`;
+    expect((await podFetch(emptyUrl, { method: 'PUT', headers: { 'if-none-match': '*' }, body: '' })).status).toBe(201);
+    expect((await podFetch(emptyUrl)).status).toBe(200);
+    expect((await podFetch(emptyUrl, { method: 'PUT', headers: { 'if-none-match': '*' }, body: '' })).status).toBe(412);
+  });
+
+  it('retries a conflicting report update with the new ETag and preserves the external change', async () => {
+    const pod = createInMemorySolidPod();
+    const chatKitStore = new PodChatKitStore({});
+    const context = await chatKitStore.createTrustedContext({
+      webId: WEB_ID, podUrl: POD_URL, fetch: pod.podFetch as unknown as typeof fetch,
+    });
+    const saved = await chatKitStore.saveReport(context, {
+      reportKind: ReportKind.REVIEW, about: 'task/index.ttl#concurrent', task: 'index.ttl#concurrent',
+      summary: 'Initial', metadata: { stage: 'initial' }, createdAt: new Date('2026-12-02T12:00:00Z'),
+    });
+    expect(pod.podFetch.mock.calls.some(([, init]) => init?.method === 'PUT'
+      && new Headers(init.headers).get('if-none-match') === '*')).toBe(true);
+    const iri = `${POD_URL}.data/${saved.id}`;
+    const url = iri.split('#')[0];
+    const originalFetch = pod.podFetch.getMockImplementation()!;
+    const writes: Array<{ etag: string | null; status: number }> = [];
+    pod.podFetch.mockImplementation(async (input, init) => {
+      const target = String(input) === url && init?.method === 'PUT';
+      if (target && writes.length === 0) {
+        pod.mutateInlinePredicateExternally(url, iri, UDFS.metadata, `${UDFS.NAMESPACE}stage`, 'external');
+      }
+      const response = await originalFetch(input, init);
+      if (target) writes.push({ etag: new Headers(init?.headers).get('if-match'), status: response.status });
+      return response;
+    });
+    const updated = await chatKitStore.updateReport(context, saved.id, { summary: 'Updated after retry' });
+    expect(writes.map(write => write.status)).toEqual([412, 204]);
+    expect(writes[0].etag).toMatch(/^"[a-f0-9]{64}"$/);
+    expect(writes[1].etag).toMatch(/^"[a-f0-9]{64}"$/);
+    expect(writes[1].etag).not.toBe(writes[0].etag);
+    expect(updated?.summary).toBe('Updated after retry');
+    expect(updated?.metadata).toEqual({ stage: 'external' });
+    expect(await chatKitStore.getReport(context, saved.id)).toMatchObject({
+      summary: 'Updated after retry', metadata: { stage: 'external' },
+    });
+  });
+
   it('saves, reads, and filters Evidence by taskId/runId/threadId with inline metadata and F-02 safe trusted context', async () => {
     const pod = createInMemorySolidPod();
     const chatKitStore = new PodChatKitStore({});
@@ -238,6 +330,7 @@ describe('PodChatKitStore Evidence & Report persistence (@undefineds.co/models)'
       run: 'task/task_alpha/2026/12/02/runs.ttl#run_1',
       thread: 'task/task_alpha/index.ttl#thread_1',
       summary: 'Unit tests passed (18/18)',
+      ...specification,
       source: `${POD_URL}work/logs/test-1.log`,
       actor: WEB_ID,
       outcome: 'passed',
@@ -261,6 +354,7 @@ describe('PodChatKitStore Evidence & Report persistence (@undefineds.co/models)'
     expect(ev2.id).toMatch(/^evidence\/2026\/12\/02\.ttl#/);
 
     const fetched = await chatKitStore.getEvidence(context, ev1.id);
+    expect(fetched).toMatchObject(specification);
     expect(fetched).toMatchObject({
       id: ev1.id,
       evidenceKind: EvidenceKind.TEST,
@@ -354,6 +448,7 @@ describe('PodChatKitStore Evidence & Report persistence (@undefineds.co/models)'
       thread: 'task/task_review/index.ttl#thread_1',
       evidence: [ev1.id, ev2.id, ev3.id],
       summary: 'Initial review complete',
+      ...specification,
       reviewer: WEB_ID,
       metricFacts: { testsPassed: 18, coverage: 92 },
       metadata: { stage: 'round-1', reviewerAgent: 'superagent' },
@@ -378,6 +473,7 @@ describe('PodChatKitStore Evidence & Report persistence (@undefineds.co/models)'
     // F-01 check: getReport and listReports return all 3 evidence items intact (never truncated to 1).
     const loaded = await chatKitStore.getReport(context, saved.id);
     expect(loaded).not.toBeNull();
+    expect(loaded).toMatchObject(specification);
     expect(loaded!.evidence).toHaveLength(3);
     expect(new Set(loaded!.evidence)).toEqual(new Set([ev1.id, ev2.id, ev3.id]));
     expect(loaded!.metricFacts).toEqual({ testsPassed: 18, coverage: 92 });
@@ -415,11 +511,13 @@ describe('PodChatKitStore Evidence & Report persistence (@undefineds.co/models)'
       status: 'approved',
       outcome: ReportOutcome.ACCEPTED,
       summary: 'Approved after verification',
+      ...nextSpecification,
       metadata: { stage: 'approved', reviewerAgent: 'superagent' },
       metricFacts: { testsPassed: 25, coverage: 95 },
       evidence: [ev1.id, ev2.id],
     });
     expect(approved).not.toBeNull();
+    expect(approved).toMatchObject(nextSpecification);
     expect(approved!.status).toBe('approved');
     expect(approved!.outcome).toBe(ReportOutcome.ACCEPTED);
     expect(approved!.summary).toBe('Approved after verification');
@@ -514,6 +612,7 @@ describe('PodChatKitStore Evidence & Report persistence (@undefineds.co/models)'
       task: 'index.ttl#t1',
       run: 'task/t1/2026/12/02/runs.ttl#r1',
       metadata: { passed: 5 },
+      ...specification,
     });
     const ev2 = await store.saveEvidence(context, {
       evidenceKind: EvidenceKind.ARTIFACT,
@@ -522,7 +621,7 @@ describe('PodChatKitStore Evidence & Report persistence (@undefineds.co/models)'
       run: 'task/t1/2026/12/02/runs.ttl#r1',
     });
 
-    expect(await store.getEvidence(context, ev1.id)).toMatchObject({ id: ev1.id, metadata: { passed: 5 } });
+    expect(await store.getEvidence(context, ev1.id)).toMatchObject({ id: ev1.id, metadata: { passed: 5 }, ...specification });
     expect((await store.listEvidence(context, { taskId: 'task/index.ttl#t1' })).length).toBe(2);
 
     const report = await store.saveReport(context, {
@@ -532,15 +631,19 @@ describe('PodChatKitStore Evidence & Report persistence (@undefineds.co/models)'
       run: 'task/t1/2026/12/02/runs.ttl#r1',
       evidence: [ev1.id, ev2.id],
       summary: 'Ready for approval',
+      ...specification,
       metricFacts: { score: 100 },
     });
 
     expect((await store.getReport(context, report.id))?.evidence).toEqual([ev1.id, ev2.id]);
+    expect(await store.getReport(context, report.id)).toMatchObject(specification);
     const updated = await store.updateReport(context, report.id, {
+      ...nextSpecification,
       status: 'approved',
       outcome: ReportOutcome.ACCEPTED,
     });
     expect(updated?.status).toBe('approved');
+    expect(updated).toMatchObject(nextSpecification);
     expect(updated?.evidence).toEqual([ev1.id, ev2.id]);
     expect((await store.listReports(context, { runId: 'task/t1/2026/12/02/runs.ttl#r1' })).length).toBe(1);
   });

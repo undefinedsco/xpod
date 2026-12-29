@@ -4,6 +4,13 @@ import { ormInsertQuads } from '../../shared/orm-insert-quads';
 
 interface ConditionalInlineUpdate { column: string; key: string; value: unknown }
 
+interface ResourceUpdate<T> {
+  result: T;
+  values?: Record<string, unknown>;
+  inline?: ConditionalInlineUpdate | readonly ConditionalInlineUpdate[];
+  explicitColumnsOnly?: boolean;
+}
+
 interface ResourceColumn {
   dataType: string;
   options: { predicate?: string };
@@ -22,12 +29,7 @@ export async function updateConditionalResource<T>(input: {
     quads: Quad[],
     readInline: (column: string, key: string) => string | undefined,
     matches: (values: Record<string, unknown>) => boolean,
-  ): {
-    result: T;
-    values?: Record<string, unknown>;
-    inline?: ConditionalInlineUpdate | readonly ConditionalInlineUpdate[];
-    explicitColumnsOnly?: boolean;
-  };
+  ): ResourceUpdate<T> | Promise<ResourceUpdate<T>>;
 }): Promise<T> {
   const name = input.resourceName ?? 'Run';
   const url = new URL(input.iri);
@@ -61,7 +63,7 @@ export async function updateConditionalResource<T>(input: {
         return current.length === written.length && written.every(value => current.some(other => other.equals(value)));
       });
     };
-    const update = input.update(quads, (column, key) => inlineSlot(column, key, true, false)?.current?.object.value, matches);
+    const update = await input.update(quads, (column, key) => inlineSlot(column, key, true, false)?.current?.object.value, matches);
     const inlineEdits = !update.inline ? [] : 'column' in update.inline ? [update.inline] : update.inline;
     if (!update.values && inlineEdits.length === 0) return update.result;
     const values = update.values ?? {};

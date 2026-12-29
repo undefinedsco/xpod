@@ -1072,7 +1072,8 @@ export function registerCommonServices(
           const task = await (pod.loadCommittedTask
             ? pod.loadCommittedTask(taskId, context)
             : pod.loadTask(taskId, context));
-          return extractAcpWorkerTaskPolicy(task?.metadata);
+          if (!task) throw new Error('Task policy source is unavailable');
+          return extractAcpWorkerTaskPolicy(task.metadata);
         },
       });
     }).singleton(),

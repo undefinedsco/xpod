@@ -262,10 +262,11 @@ it('schedules and delivers Pi-only assigned tasks on a paired Cloud Pod', async 
     const control = { podUrl: owner.podUrl, url: `http://127.0.0.1:${address.port}`, token: issueFor(actorRunId) };
     expect(await executeSuperAgentControlCommand({ operation: 'claim' }, control))
       .toMatchObject({ status: 'current', current: { generation: 1 } });
-    const child = await executeTaskDispatchCommand({
-      instruction: 'Fixture one-shot child Worker', targetAgentId: 'worker-mini',
+    const work = {
+      workKey: 'one-shot-child', instruction: 'Fixture one-shot child Worker', targetAgentId: 'worker-mini',
       workspace: owner.podUrl, runner: 'pi:pi', executionDeviceId: deviceId, notifyOnFinish: false,
-    }, control) as { taskId: string; runId: string };
+    };
+    const child = await executeTaskDispatchCommand(work, control) as { taskId: string; runId: string };
     expect(child).toMatchObject({ taskId: expect.any(String), runId: expect.any(String) });
     const placed = await store.loadCommittedTask(child.taskId, refreshed);
     const originalRunId = child.runId;
@@ -286,6 +287,9 @@ it('schedules and delivers Pi-only assigned tasks on a paired Cloud Pod', async 
       operation: 'handoff', targetRunId: successorRunId, operationId: 'fixture-handoff',
     }, control)).toMatchObject({ status: 'handed-off', current: { generation: 2 } });
     const successor = { ...control, token: issueFor(successorRunId) };
+    await expect(executeTaskDispatchCommand(work, successor)).resolves.toMatchObject({
+      taskId: child.taskId, runId: originalRunId, replayed: true,
+    });
     const sameWorker = await nativeTasks.runNow(placed.id, refreshed);
     expect(sameWorker.run.id).toBe(originalRunId);
     const rejected = await send(LOCAL_RUN_DELIVERY_PATH, 'POST', {

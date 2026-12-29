@@ -12,6 +12,7 @@ import type { AgentRole } from '../runs/AgentRuntimeTypes';
 import type { RunRecordData, RunStore } from '../runs/store';
 import type { RunLiveStepBuffer } from '../runs/RunLiveStepBuffer';
 import { cancelRun } from '../runs/RunCancellation';
+import { scheduledLocalRunIdentity } from '../runs/ScheduledLocalRun';
 import {
   parseRunnerReference,
   type AcpConcurrencySnapshot,
@@ -106,7 +107,11 @@ export function registerTaskRoutes(server: ApiServer, options: TaskHandlerOption
     const input = await body(request);
     const prompt = requiredString(input.prompt, 'Instruction');
     const workspace = requiredString(input.workspace, 'Workspace');
+    if (['specEtag', 'specRevision', 'acknowledgedSpecEtag', 'acknowledgedSpecRevision'].some(key => key in input)) {
+      throw new Error('Task creation cannot supply execution specification versions');
+    }
     if (input.kind === 'todo') {
+      if (input.specification !== undefined) throw new Error('Specification tracking requires a selected Pi execution task');
       return { task: projectTask(await options.taskService.createTodo({
         prompt, workspace, assignedTo: owner,
         dueAt: optionalTimestamp(input.dueAt),
@@ -141,6 +146,7 @@ export function registerTaskRoutes(server: ApiServer, options: TaskHandlerOption
       prompt, title, workspace, ...binding, triggerKind: input.kind, source: optionalUri(input.source),
       runner: `${runner.protocol}:${runner.type}`,
       executionDeviceId: deviceId,
+      specification: input.specification === undefined ? undefined : requiredString(input.specification, 'Specification'),
       cron: optionalString(input.cron), intervalSeconds: optionalTimestamp(input.intervalSeconds),
       eventName: optionalString(input.eventName),
       ...(agentId ? { agentId } : {}),
@@ -151,6 +157,9 @@ export function registerTaskRoutes(server: ApiServer, options: TaskHandlerOption
   }));
   server.patch('/api/tasks', guarded(async (request, context, owner) => {
     const input = await body(request);
+    if (['specification', 'specEtag', 'specRevision', 'acknowledgedSpecEtag', 'acknowledgedSpecRevision'].some(key => key in input)) {
+      throw new Error('Task updates cannot change the specification binding or execution versions');
+    }
     if (input.completed !== undefined && typeof input.completed !== 'boolean') throw new Error('completed must be boolean');
     return { task: projectTask(await options.taskService.updateTodo(idOf(request), owner, {
       completed: input.completed as boolean | undefined,
@@ -199,7 +208,17 @@ export function registerTaskRoutes(server: ApiServer, options: TaskHandlerOption
         (requestedAt !== undefined && (!Number.isSafeInteger(requestedAt) || !invocationId?.trim()))) {
       throw new Error('运行请求标识或时间不完整');
     }
-    const invocation = invocationId !== undefined && requestedAt !== undefined ? { id: invocationId, at: requestedAt } : undefined;
+    if (input.requireDeviceBound !== undefined && typeof input.requireDeviceBound !== 'boolean') {
+      throw new Error('Expected a boolean device-bound start requirement');
+    }
+    const requireDeviceBound = input.requireDeviceBound === true;
+    if (requireDeviceBound && (invocationId === undefined || requestedAt === undefined ||
+        request.auth?.type !== 'solid' || !request.auth.requestedPodUrl)) {
+      throw new Error('Protected manual start requires the exact Pod and invocation');
+    }
+    const invocation: ManualTaskRunInvocation | undefined = invocationId !== undefined && requestedAt !== undefined
+      ? { id: invocationId, at: requestedAt, ...(requireDeviceBound && { requireDeviceBound: true as const }) }
+      : undefined;
     const taskId = idOf(request);
     // A caller that explicitly selects a Pod may be the installation this Task
     // is assigned to. Only the server-owned device admission can establish that;
@@ -207,15 +226,18 @@ export function registerTaskRoutes(server: ApiServer, options: TaskHandlerOption
     // or the deployment store.
     if (options.runAssignedTask && request.auth?.type === 'solid' && request.auth.requestedPodUrl) {
       const assigned = await options.runAssignedTask(context, taskId, invocation);
-      if (assigned) return { task: projectTask(assigned.task), run: projectRun(assigned.run) };
+      if (assigned) return projectManualStart(assigned, taskId, invocation);
     }
     const task = await options.taskService.loadTask(taskId, context);
+    if (requireDeviceBound && (task.id !== taskId || !taskExecutionDevice(task))) {
+      throw new Error('Protected manual start requires an exact device-bound Task');
+    }
     const execution = await options.resolveExecutionContext?.(task, context);
     if (!execution) throw new Error('代理执行凭据待接入或已失效');
     // Re-read under the execution context: resolving the identity above may have changed the Task
     // (for example a pause), and the run must materialize from the freshest persisted state.
     const result = await options.taskService.runNow(task.id, execution, invocation);
-    return { task: projectTask(result.task), run: projectRun(result.run) };
+    return projectManualStart(result, taskId, invocation);
   }));
   server.get('/api/tasks/runs', guarded(async (request, context, owner) => {
     const task = await options.taskService.loadTask(idOf(request), context);
@@ -288,6 +310,21 @@ function advertisesScheduledCreation(
   return creationRoute && (pi || acp);
 }
 
+function projectManualStart(result: MaterializedTaskRun, taskId: string, invocation?: ManualTaskRunInvocation) {
+  const { task, run } = result;
+  const response = { task: projectTask(task), run: projectRun(run) };
+  if (!invocation?.requireDeviceBound) return response;
+  const deviceId = taskExecutionDevice(task);
+  if (!deviceId || task.id !== taskId || run.task !== taskId || run.createdAt !== invocation.at) {
+    throw new Error('Protected manual start did not return the exact device-bound Task and Run');
+  }
+  const expected = scheduledLocalRunIdentity({ kind: 'scheduled-task', schedule: 'manual', taskId,
+    targetDeviceId: deviceId, invocationId: invocation.id, scheduledFor: invocation.at });
+  if (run.id !== expected.runId) throw new Error('Protected manual start returned a different invocation');
+  return { ...response, deviceInvocation: { taskId, runId: run.id, deviceId,
+    requestId: invocation.id, requestedAt: invocation.at } };
+}
+
 export function projectTask(task: TaskRecordData) {
   const agentId = typeof task.metadata?.agentId === 'string' && task.metadata.agentId.trim().length > 0
     ? task.metadata.agentId.trim()
@@ -299,6 +336,7 @@ export function projectTask(task: TaskRecordData) {
     id: task.id, title: task.title, instruction: task.prompt, assignedTo: task.assignedTo,
     ...(agentId ? { agentId } : {}),
     ...(agentRole ? { agentRole } : {}),
+    ...(task.specification !== undefined && { specification: task.specification }),
     source: task.source, status: task.status, dueAt: task.dueAt, completedAt: task.completedAt,
     notes: task.notes, priority: task.priority, createdAt: task.createdAt, updatedAt: task.updatedAt,
     ...(task.authBinding ? {

@@ -1,4 +1,6 @@
+import type { WorkerSpecificationInput, WorkerSpecificationResult } from '../runs/WorkerSpecification';
 import {
+  Report,
   ReportStatus,
   type EvidenceKindType,
   type ReportKindType,
@@ -27,6 +29,11 @@ import {
   buildRunResourceId,
   buildRunStepResourceId,
   canClaimRun,
+  runFinishChanges,
+  runFinishMetadataChanges,
+  isRunFinishStatus,
+  canStartClaimedRun,
+  type RunStartInput,
   isRunResourceId,
   isRunStaleAt,
   type RunListOptions,
@@ -35,8 +42,9 @@ import {
   type RunStore,
 } from '../runs/store';
 import { RunStatus } from '../runs/schema';
+import { Task } from '../tasks/schema';
 import { mergeRunCancellation } from '../runs/RunStateMerge';
-import { buildTaskResourceId, type TaskListOptions, type TaskRecordData, type TaskStore } from '../tasks/store';
+import { assertWorkerTaskAdmission, preserveTaskWorkBinding, buildTaskResourceId, type TaskListOptions, type TaskRecordData, type TaskStore } from '../tasks/store';
 import {
   TASK_AUTH_CREDENTIAL_SERVICE,
   type TaskAuthBindingRepository,
@@ -79,6 +87,9 @@ export interface EvidenceInput {
   run?: string | null;
   thread?: string | null;
   summary?: string | null;
+  specification?: string | null;
+  specEtag?: string | null;
+  specRevision?: number | null;
   source?: string | null;
   actor?: string | null;
   outcome?: string | null;
@@ -96,6 +107,9 @@ export interface EvidenceRecordData {
   run?: string;
   thread?: string;
   summary?: string;
+  specification?: string;
+  specEtag?: string;
+  specRevision?: number;
   source?: string;
   actor?: string;
   outcome?: string;
@@ -118,12 +132,38 @@ export interface ReportInput {
   summary: string;
   reviewer?: string | null;
   actor?: string | null;
+  specification?: string | null;
+  specEtag?: string | null;
+  specRevision?: number | null;
   source?: string | null;
   metricFacts?: Record<string, unknown> | null;
   metadata?: Record<string, unknown> | null;
   createdAt?: Date | string;
   publishedAt?: Date | string | null;
   updatedAt?: Date | string;
+}
+
+/** Trusted projection of an already-authorized review decision. Ordinary saves cannot set these bindings. */
+export interface CreateReviewReportInput extends ReportInput {
+  id: string;
+  run: string;
+  reviewerRun: string;
+  evidenceDigest: string;
+  evidence: string[];
+}
+
+/** Shared model layout; createdAt is the target Run's Unix timestamp in seconds. */
+export function reviewReportId(taskId: string, createdAt: number, digest: string): string {
+  if (!Number.isSafeInteger(createdAt) || createdAt < 0 || !/^[a-f0-9]{64}$/.test(digest)) {
+    throw new Error('Review Report identity requires a finite Run timestamp and digest');
+  }
+  const date = new Date(createdAt * 1000);
+  if (!Number.isFinite(date.getTime())) throw new Error('Invalid Review Report timestamp');
+  const defaultId = Report.columns.id.options.defaultValue;
+  if (typeof defaultId !== 'function') throw new Error('Shared Report identity factory unavailable');
+  return String(defaultId(`report_${digest}`, {
+    task: `${Task.config.base}${buildTaskResourceId(taskId)}`, createdAt: date,
+  }));
 }
 
 export type ReportPatch = Partial<Omit<ReportInput, 'id'>>;
@@ -141,8 +181,13 @@ export interface ReportRecordData {
   thread?: string;
   evidence: string[];
   summary: string;
+  reviewerRun?: string;
+  evidenceDigest?: string;
   reviewer?: string;
   actor?: string;
+  specification?: string;
+  specEtag?: string;
+  specRevision?: number;
   source?: string;
   metricFacts?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
@@ -155,6 +200,9 @@ export interface ReportRecordData {
  * Abstract Store interface
  */
 export interface ChatKitStore<TContext = StoreContext> extends Partial<RunStore<TContext>>, RunApprovalStore<TContext> {
+  /** Observe the selected document; only the bound execution attempt may acknowledge its current version. */
+  syncWorkerSpecification?(context: TContext, input: WorkerSpecificationInput, signal?: AbortSignal): Promise<WorkerSpecificationResult>;
+
   // ID Generation
   generateThreadId(context: TContext, key?: string): string;
   generateItemId(itemType: StoreItemType, thread: ThreadMetadata, context: TContext): string;
@@ -200,10 +248,12 @@ export interface ChatKitStore<TContext = StoreContext> extends Partial<RunStore<
   deleteAttachment?(attachmentId: string, context: TContext): Promise<void>;
 
   // Evidence & Report operations (optional)
+  readReviewSource?(context: TContext, run: RunRecordData, evidence: EvidenceRecordData): Promise<string | Uint8Array>;
   saveEvidence?(context: TContext, input: EvidenceInput): Promise<EvidenceRecordData>;
   listEvidence?(context: TContext, filter?: EvidenceListFilter): Promise<EvidenceRecordData[]>;
   getEvidence?(context: TContext, id: string): Promise<EvidenceRecordData | null>;
   saveReport?(context: TContext, input: ReportInput): Promise<ReportRecordData>;
+  createReviewReportIfAbsent?(context: TContext, input: CreateReviewReportInput): Promise<ReportRecordData>;
   listReports?(context: TContext, filter?: ReportListFilter): Promise<ReportRecordData[]>;
   getReport?(context: TContext, id: string): Promise<ReportRecordData | null>;
   updateReport?(context: TContext, id: string, patch: ReportPatch): Promise<ReportRecordData | null>;
@@ -496,6 +546,21 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
     this.attachments.delete(attachmentId);
   }
 
+  async finishOwnedRun(proposed: RunRecordData, owner: string, context: TContext): Promise<boolean> {
+    if (typeof owner !== 'string' || !owner.trim() || !isRunFinishStatus(proposed.status)) return false;
+    const key = this.getRunKey(proposed.id, context);
+    const current = this.runs.get(key);
+    if (current?.status !== RunStatus.RUNNING || current.leaseOwner !== owner) return false;
+    const merged = mergeRunCancellation({ ...current, ...runFinishChanges(proposed) }, current);
+    const metadataChanges = runFinishMetadataChanges({ ...proposed, status: merged.status }, current.metadata);
+    if (Object.keys(metadataChanges).length > 0) {
+      merged.metadata = { ...current.metadata, ...metadataChanges };
+    }
+    this.runs.set(key, merged);
+    Object.assign(proposed, merged);
+    return true;
+  }
+
   async saveRun(run: RunRecordData, context: TContext): Promise<void> {
     run.id = buildRunResourceId(run.id);
     const key = this.getRunKey(run.id, context);
@@ -554,6 +619,22 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
 
   async loadRunSteps(runId: string, context: TContext): Promise<RunStepRecordData[]> {
     return [...(this.runSteps.get(this.getRunKey(runId, context)) ?? [])];
+  }
+
+  async startClaimedRun(input: RunStartInput, context: TContext): Promise<RunRecordData | undefined> {
+    if (!Number.isSafeInteger(input.now)) return undefined;
+    const key = this.getRunKey(input.runId, context);
+    const current = this.runs.get(key);
+    const now = Math.max(input.now, nowTimestamp());
+    if (!current || !canStartClaimedRun(current, { ...input, now })) return undefined;
+    const started: RunRecordData = {
+      ...current, status: RunStatus.RUNNING, startedAt: now, updatedAt: Math.max(now, current.updatedAt),
+      ...(input.acquireUntil === undefined ? {} : {
+        leaseOwner: input.leaseOwner, leaseExpiresAt: input.acquireUntil, heartbeatAt: now,
+      }),
+    };
+    this.runs.set(key, started);
+    return { ...started };
   }
 
   async claimRun(input: {
@@ -639,12 +720,30 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
     return { ...recovered };
   }
 
+  async admitWorkerTask(task: TaskRecordData, context: TContext): Promise<'created' | 'existing'> {
+    assertWorkerTaskAdmission(task);
+    if (this.tasks.has(this.getTaskKey(task.id, context))) return 'existing';
+    // No await between checking the exact subject and publishing its first row.
+    this.putTask(task, context);
+    return 'created';
+  }
+
   async saveTask(task: TaskRecordData, context: TContext): Promise<void> {
     task.id = buildTaskResourceId(task.id);
+    const binding = preserveTaskWorkBinding(task, this.tasks.get(this.getTaskKey(task.id, context)));
+    this.putTask({ ...task, ...binding }, context);
+    Object.assign(task, binding);
+  }
+
+  private putTask(task: TaskRecordData, context: TContext): void {
     this.tasks.set(this.getTaskKey(task.id, context), {
       ...task,
       metadata: this.withAuthBindingMetadata(task.metadata, task.authBinding),
     });
+  }
+
+  async loadCommittedTask(taskId: string, context: TContext): Promise<TaskRecordData> {
+    return this.loadTask(taskId, context);
   }
 
   async loadTask(taskId: string, context: TContext): Promise<TaskRecordData> {
@@ -717,6 +816,9 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
       run: input.run ?? undefined,
       thread: input.thread ?? undefined,
       summary: input.summary ?? undefined,
+      specification: input.specification ?? undefined,
+      specEtag: input.specEtag ?? undefined,
+      specRevision: input.specRevision ?? undefined,
       source: input.source ?? undefined,
       actor: input.actor ?? undefined,
       outcome: input.outcome ?? undefined,
@@ -770,6 +872,9 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
       summary: input.summary,
       reviewer: input.reviewer ?? undefined,
       actor: input.actor ?? undefined,
+      specification: input.specification ?? undefined,
+      specEtag: input.specEtag ?? undefined,
+      specRevision: input.specRevision ?? undefined,
       source: input.source ?? undefined,
       metricFacts: input.metricFacts ? { ...input.metricFacts } : undefined,
       metadata: input.metadata ? { ...input.metadata } : undefined,
@@ -827,6 +932,9 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
       ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
       ...(patch.reviewer !== undefined ? { reviewer: patch.reviewer ?? undefined } : {}),
       ...(patch.actor !== undefined ? { actor: patch.actor ?? undefined } : {}),
+      ...(patch.specification !== undefined ? { specification: patch.specification ?? undefined } : {}),
+      ...(patch.specEtag !== undefined ? { specEtag: patch.specEtag ?? undefined } : {}),
+      ...(patch.specRevision !== undefined ? { specRevision: patch.specRevision ?? undefined } : {}),
       ...(patch.source !== undefined ? { source: patch.source ?? undefined } : {}),
       ...(patch.metricFacts !== undefined ? { metricFacts: patch.metricFacts ? { ...patch.metricFacts } : undefined } : {}),
       ...(patch.metadata !== undefined ? { metadata: patch.metadata ? { ...patch.metadata } : undefined } : {}),

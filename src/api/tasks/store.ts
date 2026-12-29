@@ -1,15 +1,21 @@
+import { parsePodResourceRef } from '@undefineds.co/drizzle-solid';
 import type { RunApprovalStore } from '../runs/RunApproval';
 import type { ApprovalRow } from '@undefineds.co/models';
 import type { WorkspaceRef } from '../workspace/types';
 import type { TaskAuthBindingSnapshot } from './TaskAuthBinding';
-import { TaskStatus, TaskTriggerKind, type TaskStatusType, type TaskTriggerKindType } from './schema';
+import { Task, TaskStatus, TaskTriggerKind, type TaskStatusType, type TaskTriggerKindType } from './schema';
 
 export interface TaskRecordData {
   /** Base-relative Solid resource id, e.g. `index.ttl#task_x`. */
   id: string;
+  /** Trusted immutable worker dispatch identity; ordinary Task saves cannot install it. */
+  workKey?: string;
+  workDigest?: string;
   title?: string;
   assignedTo?: string;
   source?: string;
+  /** Explicit document selected by the authorized Task creation host. */
+  specification?: string;
   dueAt?: number;
   completedAt?: number;
   notes?: string;
@@ -29,6 +35,42 @@ export interface TaskRecordData {
   metadata?: Record<string, unknown>;
   createdAt: number;
   updatedAt: number;
+}
+
+export function assertWorkerTaskAdmission(task: TaskRecordData): void {
+  buildTaskResourceId(task.id);
+  if (typeof task.workKey !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(task.workKey)) {
+    throw new Error('Invalid worker Task workKey');
+  }
+  if (typeof task.workDigest !== 'string' || !/^[a-f0-9]{64}$/.test(task.workDigest)) {
+    throw new Error('Invalid worker Task workDigest');
+  }
+  const parentRef = task.metadata?.parentTaskId;
+  const parentId = typeof parentRef === 'string'
+    ? (isTaskResourceId(parentRef) ? parentRef : parsePodResourceRef(Task as never, parentRef)?.resourceId)
+    : undefined;
+  if (!isTaskResourceId(parentId) || parentId === task.id ||
+      task.metadata?.agentRole !== 'worker' || task.triggerKind !== TaskTriggerKind.ONCE) {
+    throw new Error('Worker admission requires a parent Task and a one-shot worker');
+  }
+}
+
+/** Only admission may install a work binding; ordinary saves retain committed values. */
+export function preserveTaskWorkBinding(
+  task: Pick<TaskRecordData, 'workKey' | 'workDigest'>,
+  current?: Pick<TaskRecordData, 'workKey' | 'workDigest'>,
+): Pick<TaskRecordData, 'workKey' | 'workDigest'> {
+  for (const key of ['workKey', 'workDigest'] as const) {
+    if (task[key] !== undefined && task[key] !== current?.[key]) {
+      throw new Error('Task work binding may only be installed through worker admission');
+    }
+  }
+  return { workKey: current?.workKey, workDigest: current?.workDigest };
+}
+
+export interface TaskReadOptions {
+  /** Skip unrelated Thread hydration for exact authorization checks. */
+  resolveThread?: boolean;
 }
 
 export interface TaskListOptions {
@@ -309,12 +351,16 @@ export type ScheduledTaskAdvanceInput = {
 export interface TaskStore<TContext> extends RunApprovalStore<TContext> {
   readTaskApproval?(iri: string, context: TContext): Promise<ApprovalRow | null>;
   saveTask(task: TaskRecordData, context: TContext): Promise<void>;
+  /** Exact create-if-absent. Existing subjects are never rewritten or certified by this call. */
+  admitWorkerTask?(task: TaskRecordData, context: TContext): Promise<'created' | 'existing'>;
   loadTask(taskId: string, context: TContext): Promise<TaskRecordData>;
   recordRecurringTaskRunTime?(taskId: string, kind: 'manual' | 'event', at: number, context: TContext): Promise<void>;
   setRecurringTaskPaused?(taskId: string, paused: boolean, context: TContext): Promise<TaskRecordData>;
   advanceScheduledTaskOccurrence?(input: ScheduledTaskAdvanceInput, context: TContext): Promise<boolean>;
   claimScheduledTaskOccurrence?(input: ScheduledTaskClaimInput, context: TContext): Promise<ScheduledTaskClaimResult>;
-  loadCommittedTask?(taskId: string, context: TContext): Promise<TaskRecordData>;
+  loadCommittedTask?(
+    taskId: string, context: TContext, signal?: AbortSignal, options?: TaskReadOptions,
+  ): Promise<TaskRecordData>;
   listTasks(options: TaskListOptions, context: TContext): Promise<TaskRecordData[]>;
   /**
    * Attach one verified Pi execution binding to an existing unbound recurring

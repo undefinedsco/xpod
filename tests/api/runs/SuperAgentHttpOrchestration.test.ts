@@ -1,3 +1,4 @@
+import { recordIndependentOpinion } from './recordIndependentOpinion';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
@@ -35,6 +36,7 @@ import {
 import { GatewayProxy } from '../../../src/runtime/Proxy';
 import type { Supervisor } from '../../../src/supervisor/Supervisor';
 import { PiAgentRuntimeDriver } from '../../../src/api/runs/PiAgentRuntimeDriver';
+import { acceptScheduledLocalRun } from '../../../src/api/runs/ScheduledLocalRun';
 import { RunStatus } from '../../../src/api/runs/schema';
 import { SuperAgentHost } from '../../../src/api/runs/SuperAgentHost';
 import { SUPERAGENT_ORCHESTRATION_TOOL_NAMES } from '../../../src/api/runs/SuperAgentTools';
@@ -1437,29 +1439,13 @@ INSERT DATA {
         expect(badEvRes.status, label).toBe(expectedStatus);
       }
 
-      // Submit multi-evidence report via thin CLI `xpod report submit` (PATCH <pod>/.data/reports/<yyyy>/<MM>/<dd>/reports.ttl)
-      const ev1 = `${POD_URL}.data/evidence/2026/12/03/evidence.ttl#ev_1`;
-      const ev2 = `${POD_URL}.data/evidence/2026/12/03/evidence.ttl#ev_2`;
-      const report = await executeReportSubmitCommand({
-        taskId: dispatched.taskId,
-        verdict: 'approved',
-        summary: 'Verified via pure Solid Pod URLs and CLI wrapper.',
-        evidenceIds: [ev1, ev2],
-        findings: ['Clean dispatch and cancel lifecycle'],
-        nextAction: 'deliver_to_user',
-      }, { env: cliEnv }) as { ok: boolean; reportId: string; reportOutcome: string; evidenceCount: number };
-      expect(report).toMatchObject({ ok: true, reportOutcome: 'accepted', evidenceCount: 2 });
+      // A caller without a claimed controller or an independent review cannot publish a decision.
+      await expect(executeReportSubmitCommand({
+        taskId: dispatched.taskId, verdict: 'approved', summary: 'No independent opinion',
+        evidenceIds: [`${POD_URL}.data/evidence/2026/12/03/evidence.ttl#ev_1`],
+      }, { env: cliEnv })).rejects.toMatchObject({ data: { status: 403 } });
 
-      const storedReports = await podStore.listReports(boundContext!);
-      const storedReport = storedReports.find((item) => item.id === report.reportId);
-      expect(storedReport?.reviewer).toBe('urn:xpod:agent:superagent');
-      expect(storedReport?.evidence).toEqual(expect.arrayContaining([
-        'evidence/2026/12/03/evidence.ttl#ev_1',
-        'evidence/2026/12/03/evidence.ttl#ev_2',
-      ]));
-      expect(storedReport?.evidence).toHaveLength(2);
-
-      // PUT with text/turtle works for Task dispatch (including supersedesTaskId!) and Report write!
+      // PUT with text/turtle supports Task dispatch, including supersedesTaskId.
       const loadedCliTask = await podStore.loadTask(cliDispatched.taskId, boundContext!);
       await podStore.saveTask({ ...loadedCliTask, status: 'active' }, boundContext!);
       const supersedeRes = await fetch(`${baseUrl}/alice/.data/task/index.ttl`, {
@@ -1506,7 +1492,7 @@ INSERT DATA {
         completedAt: undefined,
       }, boundContext!);
 
-      // Missing task -> 404 on report PATCH
+      // Before a claim, even a missing Task cannot be used to probe the Task namespace.
       const missingTaskReportRes = await fetch(`${baseUrl}/alice/.data/reports/2026/12/03/reports.ttl`, {
         method: 'PATCH',
         headers: {
@@ -1522,7 +1508,8 @@ INSERT DATA {
     dcterms:abstract "Missing task" .
 }`,
       });
-      expect(missingTaskReportRes.status).toBe(404);
+      expect(missingTaskReportRes.status).toBe(409);
+      expect(await missingTaskReportRes.json()).toMatchObject({ error: { code: 'REVIEW_CONFLICT' } });
 
       // Missing authoritative Run in RunStore MUST fail closed (403).
       const missingRunToken = (await issuer.issue({
@@ -1569,6 +1556,37 @@ INSERT DATA {
         status: 'current', current: { generation: 1 },
       });
       await expect(control(replacementToken, { operation: 'claim' })).rejects.toMatchObject({ data: { status: 409 } });
+      // CLI generates fresh RDF subjects and timestamps for every call. The
+      // request key is the durable identity, including after a controller handoff.
+      const dispatchStable = (token: string, instruction = 'Review the guide') => executeTaskDispatchCommand({
+        workKey: 'guide-v1', instruction, targetAgentId: 'guide-worker',
+        ownedPaths: ['fixtures/guide.md'], notifyOnFinish: false,
+      }, { url: baseUrl, podUrl: POD_URL, token }) as Promise<{taskId: string; runId: string; replayed?: boolean}>;
+      const firstDispatch = await dispatchStable(superAgentToken);
+      expect(firstDispatch.taskId).toBeTruthy();
+      expect(firstDispatch.runId).toBeTruthy();
+      await expect(dispatchStable(superAgentToken)).resolves.toMatchObject({
+        taskId: firstDispatch.taskId, runId: firstDispatch.runId, replayed: true,
+      });
+      await expect(dispatchStable(superAgentToken, 'Replace the guide')).rejects.toMatchObject({ data: { status: 409 } });
+      await expect(executeTaskDispatchCommand({
+        instruction: 'No stable identity', targetAgentId: 'missing-key',
+      }, { url: baseUrl, podUrl: POD_URL, token: superAgentToken })).rejects.toMatchObject({ data: { status: 400 } });
+
+      const dispatchInterrupted = (token: string) => executeTaskDispatchCommand({
+        workKey: 'interrupted', instruction: 'Check the index', targetAgentId: 'index-worker',
+        ownedPaths: ['fixtures/index.md'], notifyOnFinish: false,
+      }, { url: baseUrl, podUrl: POD_URL, token }) as Promise<{ taskId: string; runId: string }>;
+      const interruption = vi.spyOn(podStore, 'admitWorkerTask')
+        .mockRejectedValueOnce(new Error('interrupted after admission'));
+      try {
+        await expect(dispatchInterrupted(superAgentToken)).rejects.toThrow();
+        expect(interruption).toHaveBeenCalledTimes(1);
+      } finally {
+        interruption.mockRestore();
+      }
+      expect((await podStore.listTasks({}, boundContext!)).some(task => task.workKey === 'interrupted')).toBe(false);
+
       const anotherAgentRunId = replacementRunId.replace('#run_replacement', '#run_other_superagent');
       await podStore.saveRun({
         ...completedParentRun,
@@ -1599,9 +1617,26 @@ INSERT DATA {
       });
       expect(staleDispatch.status).toBe(409);
 
+      await expect(dispatchStable(superAgentToken)).rejects.toMatchObject({ data: { status: 409 } });
+      await expect(dispatchStable(replacementToken)).resolves.toMatchObject({
+        taskId: firstDispatch.taskId, runId: firstDispatch.runId, replayed: true,
+      });
+      await expect(dispatchStable(replacementToken, 'Replace the guide')).rejects.toMatchObject({ data: { status: 409 } });
+      const guideTasks = (await podStore.listTasks({}, boundContext!)).filter(task => task.workKey === 'guide-v1');
+      expect(guideTasks.map(task => task.id)).toEqual([firstDispatch.taskId]);
+
+      await expect(dispatchInterrupted(superAgentToken)).rejects.toMatchObject({ data: { status: 409 } });
+      const recovered = await dispatchInterrupted(replacementToken);
+      expect(recovered.runId).toBeTruthy();
+      await expect(dispatchInterrupted(replacementToken)).resolves.toMatchObject({
+        taskId: recovered.taskId, runId: recovered.runId, replayed: true,
+      });
+      const recoveredTasks = (await podStore.listTasks({}, boundContext!)).filter(task => task.workKey === 'interrupted');
+      expect(recoveredTasks.map(task => task.id)).toEqual([recovered.taskId]);
+
       const addChild = async (agentId: string) => {
         const child = await executeTaskDispatchCommand({
-          instruction: `Fixture work for ${agentId}`, targetAgentId: agentId,
+          workKey: agentId, instruction: `Fixture work for ${agentId}`, targetAgentId: agentId,
           ownedPaths: [`fixtures/${agentId}.txt`], notifyOnFinish: false,
         }, { url: baseUrl, podUrl: POD_URL, token: replacementToken }) as { taskId: string; runId: string };
         const task = await podStore.loadCommittedTask(child.taskId, boundContext!);
@@ -1699,6 +1734,62 @@ INSERT DATA {
         messageId: 'relay-question', receipt: { status: 'replied', reply: 'Output is verification.txt' },
       });
 
+      // Review of a terminal Run is a separate authority from live Worker messaging.
+      await podStore.projectRunStatus({
+        runId: targetRunId, status: RunStatus.COMPLETED, version: 2,
+        updatedAt: child.run.createdAt + 1, completedAt: child.run.createdAt + 1,
+      }, { ...device, attemptId }, boundContext!);
+      const targetEvidence = async (summary: string) => podStore.saveEvidence(boundContext!, {
+        evidenceKind: 'test', about: child.task.id, task: child.task.id, run: targetRunId, thread: child.run.thread,
+        summary, outcome: 'passed',
+      });
+      const evidence = await Promise.all([targetEvidence('Source verified'), targetEvidence('Checks passed')]);
+      const grantReview = () => control(replacementToken, {
+        operation: 'grant-reviewer', reviewerRunId: reviewer.run.id, runId: targetRunId,
+      });
+      const reviewerClient = { url: baseUrl, podUrl: POD_URL, token: reviewerToken };
+      const controllerClient = { ...reviewerClient, token: replacementToken };
+      const decision = {
+        taskId: child.task.id, runId: targetRunId, reviewerRunId: reviewer.run.id, verdict: 'approved' as const,
+        summary: 'Verified the complete Worker evidence.', evidenceIds: evidence.map(item => item.id),
+        findings: ['Source and tests independently checked'],
+      };
+      await expect(executeReportSubmitCommand(decision, controllerClient)).rejects.toMatchObject({ data: { status: 409 } });
+      await expect(executeReportSubmitCommand({ ...decision, taskId: 'index.ttl#nonexistent_task' }, controllerClient))
+        .rejects.toMatchObject({ data: { status: 404 } });
+      await expect(grantReview()).resolves.toMatchObject({ status: 'current', review: { evidenceDigest: expect.any(String) } });
+      const inspected = await control(reviewerToken, { operation: 'reviewer-inspect', runId: targetRunId });
+      if (!('review' in inspected) || !inspected.review) throw new Error('missing evidence receipt');
+      const opinion = {
+        operation: 'reviewer-opinion', runId: targetRunId, evidenceDigest: inspected.review.evidenceDigest,
+        verdict: 'approved', summary: 'Rechecked the independent fixture.',
+      } as const;
+      await expect(executeReportSubmitCommand(decision, controllerClient)).rejects.toMatchObject({ data: { status: 409 } });
+      await expect(control(reviewerToken, { ...opinion, evidenceDigest: '0'.repeat(64) }))
+        .rejects.toMatchObject({ data: { status: 409 } });
+      await expect(control(reviewerToken, opinion)).resolves.toMatchObject({ review: { opinion: 'approved' } });
+      await expect(executeReportSubmitCommand({ ...decision, evidenceIds: [evidence[0].id] }, controllerClient))
+        .rejects.toMatchObject({ data: { status: 409 } });
+      await expect(executeReportSubmitCommand({ ...decision, reviewerRunId: targetRunId }, controllerClient))
+        .rejects.toMatchObject({ data: { status: 409 } });
+      await expect(executeReportSubmitCommand(decision, reviewerClient)).rejects.toMatchObject({ data: { status: 401 } });
+      const report = await executeReportSubmitCommand(decision, controllerClient) as { reportId: string };
+      expect(report).toMatchObject({ ok: true, reportOutcome: 'accepted', evidenceCount: 2 });
+      await expect(executeReportSubmitCommand(decision, controllerClient)).resolves.toMatchObject({ reportId: report.reportId });
+      await expect(executeReportSubmitCommand({ ...decision, verdict: 'rejected' }, controllerClient))
+        .rejects.toMatchObject({ data: { status: 409 } });
+      const storedReports = await podStore.listReports(boundContext!, { runId: targetRunId });
+      expect(storedReports).toHaveLength(1);
+      expect(storedReports[0]).toMatchObject({
+        id: report.reportId, actor: 'urn:xpod:agent:superagent', reviewerRun: reviewer.run.id,
+        evidenceDigest: inspected.review.evidenceDigest, evidence: expect.arrayContaining(decision.evidenceIds),
+      });
+      expect(storedReports[0].evidence).toHaveLength(2);
+      await expect(superAgentHost.currentReview(report.reportId, boundContext!)).resolves.toMatchObject({ id: report.reportId });
+      await targetEvidence('A later check invalidates the previous decision');
+      await expect(superAgentHost.currentReview(report.reportId, boundContext!)).resolves.toBeUndefined();
+      await expect(executeReportSubmitCommand(decision, controllerClient)).rejects.toMatchObject({ data: { status: 409 } });
+
       // Negative 3 (spec L52): a second handoff (B -> C, generation 3) immediately invalidates reviewer's grant!
       const thirdRunId = completedParentRun.id.replace(/#[^#]+$/u, '#run_third_controller');
       await podStore.saveRun({
@@ -1708,19 +1799,191 @@ INSERT DATA {
         status: RunStatus.RUNNING,
         metadata: { agentRole: 'superagent', agentId: 'superagent' },
       }, boundContext!);
-      await expect(control(replacementToken, {
-        operation: 'handoff', targetRunId: thirdRunId, operationId: 'transfer-http-2',
-      })).resolves.toMatchObject({
-        status: 'handed-off',
-        current: { generation: 3 },
-        route: { runner: 'acp:claude' },
+      // The cancellation is admitted by B, but ownership moves to C while
+      // the cancellation provider is fetching the live Run for its write.
+      const loadRun = podStore.loadRun.bind(podStore);
+      const beforeCancel = await loadRun(reviewer.run.id, boundContext!);
+      const beforeTask = await podStore.loadCommittedTask(reviewer.task.id, boundContext!);
+      const beforeEvents = [...emittedCancelRunIds];
+      let transferred = false;
+      const delayedRead = vi.spyOn(podStore, 'loadRun').mockImplementation(async (id, context) => {
+        const run = await loadRun(id, context);
+        if (id === reviewer.run.id && !transferred) {
+          transferred = true;
+          await expect(control(replacementToken, {
+            operation: 'handoff', targetRunId: thirdRunId, operationId: 'transfer-http-2',
+          })).resolves.toMatchObject({
+            status: 'handed-off',
+            current: { generation: 3 },
+            route: { runner: 'acp:claude' },
+          });
+        }
+        return run;
       });
+      try {
+        await expect(executeTaskCancelCommand({
+          taskId: reviewer.task.id, reason: 'Interrupted by handoff',
+        }, controllerClient)).rejects.toMatchObject({ data: { status: 409 } });
+      } finally {
+        delayedRead.mockRestore();
+      }
+      expect(transferred).toBe(true);
+      // A direct tool call has no HTTP admission, so its own caller context
+      // must still resolve to the current controller before any cancellation.
+      await expect(superAgentHost.cancelTaskRun({
+        taskId: reviewer.task.id, reason: 'Stale direct cancellation',
+        callerTaskId: parentCreated.task.id, callerThreadId: parentCreated.task.thread,
+        callerRunId: replacementRunId, storeContext: boundContext!,
+      })).rejects.toMatchObject({ code: 'STALE_SUPERVISOR' });
+      expect(await loadRun(reviewer.run.id, boundContext!)).toEqual(beforeCancel);
+      expect(await podStore.loadCommittedTask(reviewer.task.id, boundContext!)).toEqual(beforeTask);
+      expect(emittedCancelRunIds).toEqual(beforeEvents);
       await expect(control(reviewerToken, {
         operation: 'reviewer-discover', runId: targetRunId,
       })).rejects.toMatchObject({ data: { status: 403 } });
       await expect(control(reviewerToken, {
         operation: 'reviewer-admit-message', runId: targetRunId, messageId: 'after-second-handoff', text: 'Should fail',
       })).rejects.toMatchObject({ data: { status: 403 } });
+
+      // Service time drives eligibility. Mutating client timing fields cannot force a transfer.
+      const thirdToken = (await issuer.issue({
+        ...boundContext!, actor: {
+          agentRole: 'superagent', agentId: 'superagent', runId: thirdRunId,
+          taskId: parentCreated.task.id, threadId: parentCreated.task.thread,
+        },
+      })).apiKey;
+      await expect(control(replacementToken, { operation: 'renew', expectedGeneration: 3 }))
+        .rejects.toMatchObject({ data: { status: 409 } });
+      await expect(control(thirdToken, { operation: 'renew', expectedGeneration: 2 }))
+        .rejects.toMatchObject({ data: { status: 409 } });
+      const activeLease = await control(thirdToken, { operation: 'renew', expectedGeneration: 3 });
+      expect(activeLease).toMatchObject({ status: 'current', current: { generation: 3 }, expired: false });
+      if (!('leaseExpiresAt' in activeLease) || !activeLease.leaseExpiresAt) throw new Error('missing server lease');
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date(activeLease.leaseExpiresAt));
+        await expect(dispatchStable(thirdToken)).rejects.toMatchObject({ data: { status: 409 } });
+        await expect(control(thirdToken, { operation: 'renew', expectedGeneration: 3 }))
+          .rejects.toMatchObject({ data: { status: 409 } });
+        await expect(control(replacementToken, { operation: 'claim' })).resolves.toMatchObject({
+          status: 'current', recoveryPending: true, current: { generation: 4 },
+        });
+        // Neither an existing key nor a new admission may be acknowledged before reconciliation.
+        await expect(dispatchStable(replacementToken)).rejects.toMatchObject({ data: { status: 409 } });
+        await expect(executeTaskDispatchCommand({
+          workKey: 'before-recovery', instruction: 'Wait for recovery', targetAgentId: 'guide-worker',
+          ownedPaths: ['fixtures/unreconciled.md'], notifyOnFinish: false,
+        }, { url: baseUrl, podUrl: POD_URL, token: replacementToken })).rejects.toMatchObject({ data: { status: 409 } });
+        await expect(control(replacementToken, {
+          operation: 'handoff', targetRunId: thirdRunId, operationId: 'before-reading',
+        })).rejects.toMatchObject({ data: { status: 409 } });
+        await expect(control(thirdToken, { operation: 'recovery' })).rejects.toMatchObject({ data: { status: 409 } });
+        const snapshot = await control(replacementToken, { operation: 'recovery' });
+        if (!('snapshotDigest' in snapshot)) throw new Error('missing takeover snapshot');
+        await expect(dispatchStable(replacementToken)).rejects.toMatchObject({ data: { status: 409 } });
+        expect(snapshot.children).toEqual(expect.arrayContaining([
+          expect.objectContaining({ taskId: reviewer.task.id }),
+          expect.objectContaining({ taskId: child.task.id }),
+        ]));
+        expect(snapshot.pendingActions).toBeInstanceOf(Array);
+        const resume = { operation: 'resume', expectedGeneration: 4, snapshotDigest: snapshot.snapshotDigest } as const;
+        await expect(control(replacementToken, { ...resume, snapshotDigest: '0'.repeat(64) }))
+          .rejects.toMatchObject({ data: { status: 409 } });
+        const before = snapshot.children.find(item => item.taskId === reviewer.task.id)!;
+        const changedStatus = before.status === 'completed' ? 'active' : 'completed';
+        await podStore.saveTask({ ...reviewer.task, status: changedStatus }, boundContext!);
+        await expect(podStore.loadCommittedTask(reviewer.task.id, boundContext!)).resolves.toMatchObject({ status: changedStatus });
+        await expect(control(replacementToken, resume)).rejects.toMatchObject({ data: { status: 409 } });
+        const recent = await control(replacementToken, { operation: 'recovery' });
+        if (!('snapshotDigest' in recent)) throw new Error('missing refreshed snapshot');
+        expect(recent.snapshotDigest).not.toBe(snapshot.snapshotDigest);
+        expect(recent.children).toContainEqual(expect.objectContaining({ taskId: reviewer.task.id, status: changedStatus }));
+        await expect(control(replacementToken, { ...resume, snapshotDigest: recent.snapshotDigest }))
+          .resolves.toMatchObject({ status: 'current', recoveryPending: false, current: { generation: 4 } });
+        await expect(dispatchStable(replacementToken)).resolves.toMatchObject({
+          taskId: firstDispatch.taskId, runId: firstDispatch.runId, replayed: true,
+        });
+        await expect(podStore.loadCommittedRun(targetRunId, boundContext!)).resolves.toMatchObject({
+          executionDeviceId: workerDeviceId, executionAttemptId: workerAttemptId,
+        });
+        await expect(control(thirdToken, { operation: 'renew', expectedGeneration: 3 }))
+          .rejects.toMatchObject({ data: { status: 409 } });
+        await expect(control(replacementToken, { operation: 'renew', expectedGeneration: 4 }))
+          .resolves.toMatchObject({ status: 'current', expired: false });
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // An accepted device Run gets its controller role from its committed Task.
+      const { task: codexTask } = await taskService.createTask({
+        title: 'Codex controller', prompt: 'Coordinate workers', workspace: POD_URL,
+        runner: 'acp:codex', agentRole: 'superagent', agentId: 'codex-lead', authBinding,
+        triggerKind: TaskTriggerKind.EVENT, eventName: 'codex-control',
+      }, boundContext!);
+      const codexAttempt = 'codex-control-attempt';
+      const occurrence = await acceptScheduledLocalRun({
+        reference: {
+          kind: 'scheduled-task', schedule: 'event', taskId: codexTask.id, targetDeviceId: device.deviceId,
+          eventId: 'codex-control-1', eventName: 'codex-control', hasPayload: false, scheduledFor: codexTask.createdAt,
+        },
+        scope: device,
+        receipt: async () => undefined,
+        loadTask: id => podStore.loadTask(id, boundContext!),
+        accept: async (request, scope) => {
+          const receipt = { runId: request.runId, requestId: request.requestId,
+            targetDeviceId: scope.deviceId, attemptId: codexAttempt };
+          await podStore.initializeAcceptedRun({
+            requireProjection: () => ({ receipt, seed: request.projection }),
+            confirmProjectionInitialized: vi.fn(),
+          }, request.runId, scope, boundContext!);
+          return receipt;
+        },
+      });
+      await podStore.projectRunStatus({
+        runId: occurrence.runId, status: RunStatus.RUNNING, version: 1,
+        updatedAt: codexTask.createdAt, startedAt: codexTask.createdAt,
+      }, { ...device, attemptId: codexAttempt }, boundContext!);
+      const acceptedCodex = await podStore.loadCommittedRun(occurrence.runId, boundContext!);
+      expect(acceptedCodex).toMatchObject({
+        runner: 'acp:codex', status: RunStatus.RUNNING, deliveryState: 'accepted',
+        executionDeviceId: device.deviceId, executionAttemptId: codexAttempt,
+      });
+      expect(acceptedCodex.metadata?.agentRole).toBeUndefined();
+
+      const issueCodexToken = async (agentRole: 'superagent' | 'worker', threadId = codexTask.thread) =>
+        (await issuer.issue({ ...boundContext!, actor: {
+          agentRole, agentId: 'codex-lead', taskId: codexTask.id, runId: occurrence.runId, threadId,
+        } })).apiKey;
+      const codexToken = await issueCodexToken('superagent');
+      await expect(control(await issueCodexToken('worker'), { operation: 'claim' }))
+        .rejects.toMatchObject({ data: { status: 401 } });
+      await expect(control(await issueCodexToken('superagent', parentCreated.task.thread), { operation: 'claim' }))
+        .rejects.toMatchObject({ data: { status: 403 } });
+      await expect(control(codexToken, { operation: 'workers' })).rejects.toMatchObject({ data: { status: 409 } });
+      await expect(control(codexToken, { operation: 'claim' }))
+        .resolves.toMatchObject({ status: 'current', current: { generation: 1 } });
+      await expect(control(codexToken, { operation: 'workers' })).resolves.toMatchObject({ workers: [] });
+      await expect(control(codexToken, { operation: 'renew', expectedGeneration: 1 }))
+        .resolves.toMatchObject({ status: 'current', expired: false });
+
+      // The signed caller can schedule another Codex model. Admission and
+      // replay are distinct from any subsequent execution on a device.
+      const offerCodexWork = (model: string) => executeTaskDispatchCommand({
+        workKey: 'codex-review-v1', instruction: 'Check the recovery contract',
+        targetAgentId: 'codex-reviewer', workspace: POD_URL, runner: 'acp:codex', model,
+        ownedPaths: ['fixtures/recovery.md'], notifyOnFinish: false,
+      }, { url: baseUrl, podUrl: POD_URL, token: codexToken }) as Promise<{ taskId: string; runId: string }>;
+      const offered = await offerCodexWork('fixture-worker-model');
+      expect(offered.taskId).toBeTruthy();
+      expect(offered.runId).toBeTruthy();
+      expect(await podStore.loadTask(offered.taskId, boundContext!)).toMatchObject({
+        runner: 'acp:codex',
+        metadata: { agentRole: 'worker', model: 'fixture-worker-model', parentTaskId: codexTask.id },
+      });
+      await expect(offerCodexWork('fixture-worker-model')).resolves.toMatchObject({
+        taskId: offered.taskId, runId: offered.runId, replayed: true,
+      });
+      await expect(offerCodexWork('other-worker-model')).rejects.toMatchObject({ data: { status: 409 } });
 
       // 7. After TaskCredential version rotation or revocation, the existing xpod_inv_v1 immediately fails with 401 on BOTH SPARQL and Task PATCH!
       activeCredential = { ...activeCredential, version: 3 };
@@ -1827,7 +2090,9 @@ INSERT DATA {
     let observedSparqlRows = 0;
     let completionSeq = 0;
 
-    const respondToModel = (req: CapturedInferenceRequest): ScriptedInferenceReply => {
+    let reviewContext: StoreContext;
+    let workerTaskId: string | undefined;
+    const respondToModel = async (req: CapturedInferenceRequest): Promise<ScriptedInferenceReply> => {
       const userMessages = req.messages.filter((m) => m.role === 'user');
       const lastUserText = flattenMessageText(userMessages[userMessages.length - 1]);
       const toolMessages = req.messages.filter((m) => m.role === 'tool');
@@ -1836,57 +2101,43 @@ INSERT DATA {
 
       if (!isWorker) {
         // === SANDBOXED SUPERAGENT (read, grep, find, ls, bash — ZERO orchestration customTools, direct `xpod` CLI!) ===
-        if (lastUserText.includes('xpod report submit')) {
-          if (toolMessages.length === 0) {
-            return {
-              toolCalls: [{
-                id: 'sa_rev_sparql',
-                name: 'bash',
-                arguments: {
-                  command: 'xpod rdf sparql --scope .data/ \'PREFIX udfs: <https://undefineds.co/ns#> SELECT ?ev ?run WHERE { ?ev a udfs:Evidence ; udfs:run ?run . } LIMIT 10\'',
-                },
-              }],
-            };
-          }
-          if (toolMessages.length === 1) {
-            return {
-              toolCalls: [{
-                id: 'sa_rev_read_file',
-                name: 'read',
-                arguments: { path: 'artifact.txt' },
-              }],
-            };
-          }
-          if (toolMessages.length === 2) {
-            const taskMatch = lastUserText.match(/task "([^"]+)"/);
-            const runMatch = lastUserText.match(/\(run "([^"]+)"\)/);
-            const evMatch = lastUserText.match(/Recorded evidence IDs:\s*([^\n]+)/);
-            const evidenceIds = evMatch ? evMatch[1].split(',').map((s) => s.trim()).filter(Boolean) : [];
-            const evidenceFlags = evidenceIds.map((id) => `--evidence '${id.replace(/'/gu, "'\\''")}'`).join(' ');
-            const runFlag = runMatch?.[1] ? `--run '${runMatch[1].replace(/'/gu, "'\\''")}'` : '';
-            return {
-              toolCalls: [{
-                id: 'sa_rev_submit_report',
-                name: 'bash',
-                arguments: {
-                  command: [
-                    'xpod report submit',
-                    `--task '${(taskMatch?.[1] ?? '').replace(/'/gu, "'\\''")}'`,
-                    runFlag,
-                    '--verdict approved',
-                    "--summary 'Sandboxed bash SuperAgent verified artifact.txt and Pod Evidence via xpod CLI.'",
-                    evidenceFlags,
-                    "--finding 'artifact.txt contains HELLO_OPTION2_V2'",
-                    "--finding '0 orchestration customTools used'",
-                    '--next-action deliver_to_user',
-                  ].filter(Boolean).join(' '),
-                },
-              }],
-            };
-          }
-          return { text: 'Review report submitted via xpod report submit.' };
+        // A reverse wake informs the controller. It cannot sign the parent's decision.
+        if (lastUserText.includes('Recorded evidence IDs:')) {
+          return { text: 'Worker evidence is available for independent review.' };
         }
-
+        if (toolMessages.length === 7) {
+          workerTaskId = JSON.parse(lastToolText.trim()).taskId;
+          return { toolCalls: [{ id: 'sa_rev_sparql', name: 'bash', arguments: {
+            command: "xpod rdf sparql --scope .data/ 'PREFIX udfs: <https://undefineds.co/ns#> SELECT ?ev ?run WHERE { ?ev a udfs:Evidence ; udfs:run ?run . } LIMIT 10'",
+          } }] };
+        }
+        if (toolMessages.length === 8) {
+          return { toolCalls: [{ id: 'sa_rev_read_file', name: 'read', arguments: { path: 'artifact.txt' } }] };
+        }
+        if (toolMessages.length === 9) {
+          if (!workerTaskId) throw new Error('Worker dispatch did not return a task');
+          const controllerId = codec.decode(req.authorization!.slice('Bearer '.length))?.actor?.runId;
+          if (!controllerId) throw new Error('Missing signed controller');
+          const taskId = workerTaskId;
+          const context = reviewContext;
+          const store = podStore;
+          const host = superAgentHost;
+          await waitForCondition(async () => (await store.listEvidence(context, { taskId })).length > 0, 10_000);
+          const runId = (await host.getTaskRunResult({ taskId, storeContext: context })).latestRun!.runId;
+          const { evidence, reviewerId } = await recordIndependentOpinion(
+            store, host, context, controllerId, taskId, runId,
+          );
+          const quote = (v: string) => "'" + v.replaceAll("'", "'\\''") + "'";
+          return { toolCalls: [{ id: 'sa_rev_submit_report', name: 'bash', arguments: {
+            command: [
+              'xpod report submit', '--task', quote(taskId), '--run', quote(runId),
+              '--reviewer-run-id', quote(reviewerId), '--verdict approved',
+              "--summary 'Sandboxed bash SuperAgent verified artifact.txt and Pod Evidence via xpod CLI.'",
+              ...evidence.snapshot.evidenceIds.flatMap(id => ['--evidence', quote(id)]),
+              '--next-action deliver_to_user',
+            ].join(' '),
+          } }] };
+        }
         // Initial orchestration turn:
         if (toolMessages.length === 0) {
           return {
@@ -2094,7 +2345,7 @@ INSERT DATA {
           .filter((name): name is string => typeof name === 'string'),
       };
       capturedRequests.push(captured);
-      const reply = respondToModel(captured);
+      const reply = await respondToModel(captured);
       completionSeq += 1;
       const model = body.model ?? 'kimi-k3';
 
@@ -2161,6 +2412,7 @@ INSERT DATA {
         auth: { type: 'solid', webId: WEB_ID },
       });
 
+      reviewContext = boundContext!;
       const authBinding = {
         id: TASK_CREDENTIAL_REF,
         kind: TaskAuthBindingKind.SOLID_CLIENT_CREDENTIALS,
@@ -2255,7 +2507,8 @@ INSERT DATA {
         reportKind: ReportKind.REVIEW,
         status: ReportStatus.PUBLISHED,
         outcome: ReportOutcome.ACCEPTED,
-        reviewer: 'urn:xpod:agent:superagent',
+        reviewer: 'urn:xpod:agent:independent-reviewer',
+        actor: 'urn:xpod:agent:superagent',
       });
       expect(reports[0].summary).toContain('Sandboxed bash SuperAgent verified');
 

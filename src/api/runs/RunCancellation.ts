@@ -47,9 +47,12 @@ export async function monitorRunCancellation<TContext>(input: {
 export async function cancelRun<TContext>(input: {
   store: RunStore<TContext> & RunApprovalStore<TContext>; runId: string; context: TContext;
   resourceIri: (run: RunRecordData) => string;
+  /** Managed cancellations must recheck ownership after the asynchronous Run read. */
+  beforeCommit?: () => Promise<void>;
 }): Promise<RunRecordData> {
   const { store, runId, context } = input;
   const run = await store.loadRun(runId, context);
+  if (input.beforeCommit) await input.beforeCommit();
   if (!['queued', 'running', 'waiting_input', 'waiting_runner'].includes(run.status)) {
     if (run.status === 'cancelled') await updateRunApprovalSession(store, run, 'completed', context);
     return run;

@@ -22,6 +22,7 @@ import {
   type LocalWorkspaceReadBindingSource,
 } from './PiDurableWorkspaceTools';
 import { createLocalWorkspaceEditTool, createLocalWorkspaceWriteTool } from './PiDurableWorkspaceWriteTool';
+import { createPiWorkerSpecificationTools, createWorkspaceSpecificationCheck, type PiWorkerSpecificationOptions } from './PiWorkerSpecificationTools';
 import { runExecutionScopeKey, type RunProjectionScope } from './RunProjectionIdentity';
 import type { RunProjectionOutbox } from './RunProjectionOutbox';
 
@@ -70,6 +71,8 @@ function workspaceReadBinding(
         receipt: accepted.receipt,
         workspace: accepted.seed.workspace,
         runner: accepted.seed.runner,
+        task: accepted.seed.task,
+        specification: accepted.seed.specification,
         submission: dispatch.confirmedSubmission(accepted.receipt),
       };
     },
@@ -89,8 +92,7 @@ export async function openPiDurableDevice(options: DurableDeviceOptions): Promis
   // but refuses every call: it never falls back to a caller token or to
   // reading Pod data through the store's private session.
   const podRequest = options.podAccess ? createServerSolidFsPodRequest({ podAccess: options.podAccess }) : undefined;
-  const authorize = async (signal: AbortSignal): Promise<LocalWorkspaceReadAuthority | undefined> => {
-    if (!podRequest) return undefined;
+  const authorizedContext = async (signal: AbortSignal) => {
     const context = await options.resolvePodContext(signal);
     signal.throwIfAborted();
     if (!context) return undefined;
@@ -107,6 +109,12 @@ export async function openPiDurableDevice(options: DurableDeviceOptions): Promis
       return undefined;
     }
     if (authorizedRoot !== root) return undefined;
+    return context;
+  };
+  const authorize = async (signal: AbortSignal): Promise<LocalWorkspaceReadAuthority | undefined> => {
+    if (!podRequest) return undefined;
+    const context = await authorizedContext(signal);
+    if (!context) return undefined;
     return {
       root,
       fetch: (input, init) => podRequest(
@@ -117,6 +125,23 @@ export async function openPiDurableDevice(options: DurableDeviceOptions): Promis
     };
   };
   const workspaceBinding = workspaceReadBinding(scope, () => dispatch);
+  const workerSpecification: PiWorkerSpecificationOptions = {
+    scope, binding: workspaceBinding,
+    async sync(input, signal) {
+      const context = await authorizedContext(signal);
+      if (!context || !dispatch || !pod.syncWorkerSpecification) throw new Error('Worker specification access is unavailable');
+      // Pi submission and the projection outbox run independently. The first
+      // tool must publish its accepted Run before the specification CAS can
+      // read it. Never recreate a previously confirmed Run from a failed read.
+      if (!dispatch.isProjectionInitialized(input.runId, input.attemptId)) {
+        if (!pod.initializeAcceptedRun) throw new Error('Worker Run publication is unavailable');
+        await pod.initializeAcceptedRun(dispatch, input.runId, scope, context);
+        signal.throwIfAborted();
+      }
+      return pod.syncWorkerSpecification(context, input, signal);
+    },
+  };
+  const checkSpecification = createWorkspaceSpecificationCheck(workerSpecification);
   const scopeKey = createHash('sha256').update(runExecutionScopeKey(scope)).digest('hex');
   const storageDir = path.join(options.storageRoot, scopeKey);
   await mkdir(storageDir, { recursive: true, mode: 0o700 });
@@ -133,12 +158,13 @@ export async function openPiDurableDevice(options: DurableDeviceOptions): Promis
           listCandidates: id => (dispatch?.approvalCandidates(id) ?? []).filter(candidate =>
             Boolean(dispatch?.findProjection(candidate.runId, scope)?.seed.task)),
         }, () => dispatch),
+        ...createPiWorkerSpecificationTools(workerSpecification),
         createLocalWorkspaceReadTool({ scope, binding: workspaceBinding, authorize }),
         createLocalWorkspaceListTool({ scope, binding: workspaceBinding, authorize }),
         // Complete and targeted changes share the same approved conditional
         // write and recovery path.
-        createLocalWorkspaceWriteTool({ scope, binding: workspaceBinding, authorize }),
-        createLocalWorkspaceEditTool({ scope, binding: workspaceBinding, authorize }),
+        createLocalWorkspaceWriteTool({ scope, binding: workspaceBinding, authorize, checkSpecification }),
+        createLocalWorkspaceEditTool({ scope, binding: workspaceBinding, authorize, checkSpecification }),
       ],
       localRunDevice: () => {
         const { database, outbox } = options.openRunStorage(path.join(storageDir, 'device.sqlite'));

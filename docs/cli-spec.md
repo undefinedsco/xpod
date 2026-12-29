@@ -39,11 +39,102 @@ commands must not parse business models, infer model-backed paths, or apply
 application semantics. Model-aware operations belong under `obj`; graph-level
 operations belong under `rdf`.
 
-`run` is not a CLI concept. Foreground startup, if needed, is expressed as:
+Top-level `run` is not a CLI concept. Foreground server startup, if needed, is expressed as:
 
 ```bash
 xpod server start --foreground
 ```
+
+## Ordinary owner offers
+
+A signed-in owner can offer work to a separately approved, advertised Pod
+worker. Match its fresh target announcement to the device, workspace, runner
+and any explicitly required model before dispatch. Keep the original Pod,
+work key and target for recovery.
+
+```text
+xpod task dispatch --work-key <key> --execution-device <id> --workspace <URI> --runner <protocol:type> --instruction <text> [--model <id>] --json
+xpod task observe --work-key <key> --json
+```
+
+`observe` requires the exact work key (1–128 ASCII letters, digits, underscores
+or hyphens). Its shared options are `--url` (`-u`, gateway override),
+`--pod-url` (Pod root override) and `--json`. Target the original Pod with
+the same authorized owner. Observation is read-only and takes no device, Run,
+revision, approval, or retry argument.
+
+**Admission.** The protected owner branch requires both a work key and a
+nonblank execution device. It captures the Task index's strong ETag (or a
+create-only precondition for a missing index), checks for the key across
+devices, and submits at most one conditional write. An existing key or failed
+precondition yields a conflict, even if another device was specified. Success
+requires a unique readback matching the submitted offer IRI and returns
+`submitted`, `offerIri`, and `workKey`. This receipt identifies the offer.
+A caller omitting either input, an older client, or another writer can bypass
+this client-side admission path. Verify the installed CLI implements it and
+the Pod supports bounded queries and conditional writes; never fall back to an
+unguarded write after a failure.
+
+**Recovery.** On conflict, timeout, dropped response, or
+`task_dispatch_unconfirmed`, observe the original key before further action.
+An HTTP success alone or a proposed IRI does not prove readback. Compare the
+returned offer and device with the saved intent. Multiple matches, broken
+relations, or unreadable state yield `task_observe_unconfirmed`.
+`task_observe_not_found` reports the current lookup; after an uncertain write,
+keep reconciling that original request rather than automatically resubmitting
+or changing the key. If the installed CLI lacks observation, use authorized
+read-only records or upgrade through the normal authorized process.
+
+| Observation | What the owner can verify |
+| --- | --- |
+| `offer_recorded` | A unique offer and device. Its initial status may already be `active`. |
+| `child_recorded` | The related worker Task on the same device. No Run was found. |
+| `run_unconfirmed` | A related Run exists without an accepted projection. |
+| Run status | The accepted projection binds device and attempt. `waiting_input` includes `nextAction: check_owner_inbox`. The owner handles any personal login there. |
+
+Observation returns identities and status. Execution output, model identity,
+requirement acknowledgment and independent acceptance need their own evidence.
+Signed managed invocations use the managed receipt, work-key and controller
+claim contract. An empty managed response remains unconfirmed. The owner
+observer rejects invocation-only callers; it grants no claim or approval.
+
+## Device-bound Task Transport
+
+The existing authenticated owner task API is exposed through `task` commands.
+The server validates the selected device, authorization, runner and workspace.
+
+```text
+xpod task executors --json
+xpod task run --device <id> --runner <protocol:type> --workspace <URI> --instruction <text> [--specification <URI>] [--no-start] --json
+xpod task start <taskId> --request-id <id> --requested-at <Unix seconds> --json
+```
+
+`--specification` refers to the existing authoritative specification file URI in
+an accepted Pod workspace. Only the binding is submitted at Task creation. The
+server owns validation, version observation and acknowledgement; the caller
+cannot select or acknowledge a revision on behalf of a Run. The server currently
+requires the selected Pi execution device for a specification-bound Task.
+
+For recovery-safe automation, create the Task with `--no-start`, save the returned
+Task identifier, choose and persist a start request ID and integer Unix timestamp
+in seconds, then run `task start` with those exact values. Retry only `task start`
+with the same Task ID and invocation values. Both start commands send one
+`POST /api/tasks/run` with `requireDeviceBound: true` and the exact invocation.
+The server checks the existing assignment and actual device route before
+starting. A protected start cannot use legacy inline execution and does not
+create a Task or change its assignment. Success includes `deviceInvocation`
+with the exact Task, Run, device, request ID and timestamp. The CLI checks this
+receipt against the request and returned Task and Run. If an older server ignores
+the guard or omits the receipt, the CLI returns `task_start_unconfirmed`. The
+server may have processed the request, so reconcile through authorized records
+and confirm server support before attempting a new or repeated start.
+
+`task run` defaults to creation followed by a start. For immediate start, it
+accepts `--request-id` and optional `--requested-at` (Unix seconds), and reports
+both invocation values on success or if starting fails after creation returned a
+Task ID. Repeating `task run` can create a new Task even when the request ID is
+unchanged. If the creation response itself is lost, discover the Task through
+owner task records before deciding whether to create another.
 
 ## Workspace Directories (Proposed)
 

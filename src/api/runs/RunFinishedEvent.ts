@@ -164,7 +164,7 @@ export function prepareReverseWakeFromRunFinished(event: RunFinishedEventData): 
   const reviewPrompt =
     `Worker agent "${event.agentId}" finished task "${taskRef}" (run "${event.runId}") with status "${event.status}".` +
     `${summaryLine}${errorLine}\n` +
-    'Inspect the worker result and Pod Evidence via bash (`xpod rdf sparql --schema` and `xpod rdf sparql --scope .data/ ...`), verify workspace artifacts with `read`, and submit a structured verdict via `xpod report submit`.';
+    'Inspect the worker result and Pod Evidence via bash (`xpod rdf sparql --schema` and `xpod rdf sparql --scope .data/ ...`), verify workspace artifacts with `read`, and request an independent reviewer. Only the current controller can use `xpod report submit` after a recorded opinion on this Run and its exact current evidence. A wake notification grants no authority.';
 
   return {
     shouldWake: true,

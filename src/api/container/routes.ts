@@ -680,7 +680,7 @@ function createAssignedTaskRunner(
     if (!devices.acceptsManagedTask(task, admitted)) {
       throw new Error('Assigned task is not executable on this device');
     }
-    return service.runNow(task.id, admitted, invocation);
+    return service.runNow(invocation?.requireDeviceBound ? taskId : task.id, admitted, invocation);
   };
 }
 

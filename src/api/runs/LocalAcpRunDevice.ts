@@ -37,7 +37,11 @@ export interface AcpWorkerTaskPolicy {
 
 export function extractAcpWorkerTaskPolicy(metadata: Record<string, unknown> | undefined): AcpWorkerTaskPolicy | undefined {
   if (!metadata) return undefined;
-  const model = typeof metadata.model === 'string' && metadata.model.trim().length > 0 ? metadata.model.trim() : undefined;
+  const hasExplicitModel = Object.prototype.hasOwnProperty.call(metadata, 'model');
+  if (hasExplicitModel && (typeof metadata.model !== 'string' || metadata.model.trim().length === 0)) {
+    throw new Error('Invalid explicit Task model policy');
+  }
+  const model = hasExplicitModel ? (metadata.model as string).trim() : undefined;
   const modelTier = typeof metadata.modelTier === 'string' && metadata.modelTier.trim().length > 0 ? metadata.modelTier.trim() : undefined;
   const swarmRole = isSwarmWorkerRole(metadata.swarmRole) ? metadata.swarmRole : undefined;
   const rawOwned = Array.isArray(metadata.ownedPaths)
@@ -510,13 +514,21 @@ export class LocalAcpRunDevice {
       if (!this.options.registry.hasProbedRuntime(runner.type) ||
           (this.options.verifyExecution && !await this.options.verifyExecution(accepted.seed.workspace, runner.type, signal))) continue;
       if (signal.aborted) return;
-      const prefetchedTaskPolicy = accepted.seed.task && this.options.resolveTaskPolicy
-        ? await this.options.resolveTaskPolicy({
+      let prefetchedTaskPolicy: AcpWorkerTaskPolicy | undefined;
+      if (accepted.seed.task && this.options.resolveTaskPolicy) {
+        try {
+          prefetchedTaskPolicy = await this.options.resolveTaskPolicy({
             taskId: accepted.seed.task,
             context,
             signal,
-          }).catch(() => undefined)
-        : undefined;
+          });
+        } catch {
+          // Keep the accepted Run pending and continue to later work. The next drain
+          // starts from the first accepted sequence again, so this Task is retried
+          // in order without making a policy failure executable as an empty policy.
+          continue;
+        }
+      }
       if (signal.aborted) return;
       const readOnly = isReadOnlySwarmRole(prefetchedTaskPolicy?.swarmRole);
       if (!readOnly && this.hasMutatingOnWorkspace(accepted.seed.workspace)) continue;
@@ -605,7 +617,7 @@ export class LocalAcpRunDevice {
           resolveContext: this.options.resolveContext, signal: active.controller.signal,
         });
         const superAgentControl = control?.binding;
-        const taskPolicy = superAgentControl ? undefined : prefetchedTaskPolicy;
+        const taskPolicy = prefetchedTaskPolicy;
         if (usesXpodModels(runner.type)) {
           modelAccess = await this.options.openModelAccess?.({
             runId: accepted.runId, taskId: accepted.seed.task, threadId: accepted.seed.thread, scope: this.options.scope,
@@ -626,7 +638,10 @@ export class LocalAcpRunDevice {
           config: {
             workspace: accepted.seed.workspace,
             runner,
-            ...(superAgentControl ? { agentRole: 'superagent' } : {
+            ...(superAgentControl ? {
+              agentRole: 'superagent',
+              ...(taskPolicy?.model ? { model: taskPolicy.model } : {}),
+            } : {
               ...(taskPolicy?.model ? { model: taskPolicy.model } : {}),
               ...(taskPolicy?.modelTier ? { modelTier: taskPolicy.modelTier } : {}),
               ...(taskPolicy?.swarmRole ? { agentRole: 'worker', swarmRole: taskPolicy.swarmRole } : {}),

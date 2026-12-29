@@ -1,3 +1,5 @@
+import { SuperAgentOrchestrationError } from '../runs/SuperAgentTools';
+import { assertWorkerSpecificationLocation } from '../runs/WorkerSpecification';
 import { placedOnceWorkerInvocation } from '../runs/ScheduledLocalRun';
 import { withTaskResumeStage } from './TaskResumeDiagnostics';
 import { updateRunApprovalSession } from '../runs/RunApproval';
@@ -36,6 +38,9 @@ export interface CreateTaskInput {
   title?: string;
   assignedTo?: string;
   source?: string;
+  specification?: string;
+  /** Host-owned recheck immediately before publishing and starting a child Task. */
+  checkWorkerAdmission?: () => Promise<void>;
   prompt: string;
   workspace: WorkspaceRef;
   runner?: string;
@@ -57,12 +62,22 @@ export interface CreateTaskInput {
   background?: boolean;
   /** Stable key for a creation that may be replayed: the same key always names the same Task and its Run. */
   idempotencyKey?: string;
+  workKey?: string;
+  workDigest?: string;
+  /** Revalidate the caller's operation authority before admission and before execution. */
+  verifyDispatch?: () => Promise<void>;
+  /** Winner-only side effects, after admission and the final authority check. */
+  beforeWorkerStart?: () => Promise<void>;
   metadata?: Record<string, unknown>;
 }
 
 export interface CreateTaskResult {
   task: TaskRecordData;
   run?: MaterializedTaskRun['run'];
+  superseded?: true;
+  replayed?: true;
+  /** Admission exists but no durable execution receipt is available. Never restart implicitly. */
+  dispatchPending?: true;
 }
 
 export interface TaskServiceOptions<TContext = StoreContext> {
@@ -127,6 +142,21 @@ export class TaskService<TContext = StoreContext> {
     this.validateTrigger(input, triggerKind);
     const authBinding = this.normalizeAuthBinding(input.authBinding);
     const runner = input.runner ?? DEFAULT_TASK_AGENT.runner;
+    const versionFields = ['specEtag', 'specRevision', 'acknowledgedSpecEtag', 'acknowledgedSpecRevision'];
+    if (versionFields.some(key => key in input || (input.metadata && key in input.metadata))
+      || input.metadata?.specification !== undefined) {
+      throw new Error('Task creation cannot supply execution specification versions');
+    }
+    if (input.specification !== undefined) {
+      const auth = (context as StoreContext | undefined)?.auth as { type?: string; authorizedPodUrl?: string } | undefined;
+      if (auth?.type !== 'solid' || !auth.authorizedPodUrl) {
+        throw new Error('Specification tracking requires a verified Pod root');
+      }
+      assertWorkerSpecificationLocation(input.specification, input.workspace, auth.authorizedPodUrl);
+      if (runner !== 'pi:pi' || !input.executionDeviceId?.trim()) {
+        throw new Error('Specification tracking requires a selected Pi execution device');
+      }
+    }
     if (input.metadata?.[TASK_EXECUTION_DEVICE_METADATA] !== undefined) {
       throw new Error('Task execution must be assigned by a device');
     }
@@ -150,6 +180,14 @@ export class TaskService<TContext = StoreContext> {
       ?? (input.metadata?.agentRole === 'superagent' || input.metadata?.agentRole === 'worker'
         ? input.metadata.agentRole
         : undefined);
+    const stableWork = input.workKey !== undefined || input.workDigest !== undefined;
+    if (stableWork && (!input.workKey?.trim() || !input.workDigest?.trim() || !input.idempotencyKey?.trim()
+      || triggerKind !== TaskTriggerKind.ONCE || agentRole !== 'worker' || !parentTaskId)) {
+      throw new Error('Stable Worker admission requires workKey, workDigest, idempotencyKey and a one-shot parented Worker');
+    }
+    if (stableWork && (!this.store.admitWorkerTask || !this.store.loadCommittedTask)) {
+      throw new Error('Stable Worker admission requires atomic admission and authoritative Task reads');
+    }
     const resolvedCausalChain = this.resolveCreateTaskCausalChain(input, {
       agentId: agentId ?? runner,
       parentTaskId,
@@ -162,13 +200,20 @@ export class TaskService<TContext = StoreContext> {
       createdAt: now,
     });
     const existing = input.idempotencyKey ? await this.findCommittedTask(taskId, context) : undefined;
-    if (existing) return this.resumeCreatedTask(existing, context, input.background);
+    if (existing && !stableWork && existing.specification !== input.specification) {
+      throw new Error('This Task already selects another specification');
+    }
+    await input.checkWorkerAdmission?.();
+    if (existing && !stableWork) {
+      return this.resumeCreatedTask(existing, context, input.background, input.checkWorkerAdmission);
+    }
     const deviceId = input.executionDeviceId;
     const validRunner = Boolean(parseRunnerReference(runner));
     const placedWorker = triggerKind === TaskTriggerKind.ONCE && agentRole === 'worker' && Boolean(parentTaskId) && validRunner;
     const placedSuperAgent = triggerKind === TaskTriggerKind.ONCE && agentRole === 'superagent' && validRunner;
     const placedOnce = placedWorker || placedSuperAgent;
-    if (deviceId !== undefined) {
+    const bindDevice = async () => {
+      if (deviceId === undefined) return;
       const deviceRole = await this.options.resolveDeviceRole?.(deviceId, context);
       if (
         !canDeviceExecuteAgentRole(deviceRole, agentRole)
@@ -177,7 +222,8 @@ export class TaskService<TContext = StoreContext> {
       ) {
         throw new Error('所选设备未授权执行此任务或访问此工作区');
       }
-    }
+    };
+    if (!stableWork) await bindDevice();
     const thread = await this.createTaskThread({
       taskId,
       title: input.title,
@@ -185,14 +231,17 @@ export class TaskService<TContext = StoreContext> {
       runner,
       metadata: input.metadata,
       threadKey: input.idempotencyKey && `thread_${input.idempotencyKey}`,
+      persist: !stableWork,
       context,
     });
 
     const task: TaskRecordData = {
       id: taskId,
+      ...(stableWork ? { workKey: input.workKey, workDigest: input.workDigest } : {}),
       title: input.title,
       assignedTo: input.assignedTo ?? DEFAULT_TASK_AGENT.iri,
       source: input.source,
+      ...(input.specification !== undefined && { specification: input.specification }),
       prompt: input.prompt,
       thread: thread.id,
       workspace: input.workspace,
@@ -219,13 +268,85 @@ export class TaskService<TContext = StoreContext> {
       updatedAt: now,
     };
 
-    await this.store.saveTask(task, context);
-    return this.startCreatedTask(task, context, input.background);
+    if (stableWork) {
+      if (existing) return this.replayWorkerTask(existing, task, context);
+      await input.verifyDispatch?.();
+      await input.checkWorkerAdmission?.();
+      // Only the conditional-create winner may bind a device, write a Thread or start a Run.
+      // A lost write receipt may only be confirmed by an authoritative read, never another write.
+      let admitted: 'created' | 'existing';
+      try {
+        admitted = await this.store.admitWorkerTask!(task, context);
+      } catch (error) {
+        const committed = await this.findCommittedTask(task.id, context);
+        if (committed) return this.replayWorkerTask(committed, task, context);
+        throw error;
+      }
+      if (admitted === 'existing') {
+        const winner = await this.store.loadCommittedTask!(task.id, context);
+        return this.replayWorkerTask(winner, task, context);
+      }
+      if (admitted !== 'created') throw new Error('Worker admission was not confirmed');
+      await bindDevice();
+      await this.store.saveThread(thread, context);
+      await input.verifyDispatch?.();
+      await input.checkWorkerAdmission?.();
+      await input.beforeWorkerStart?.();
+    } else {
+      await input.checkWorkerAdmission?.();
+      await this.store.saveTask(task, context);
+    }
+    await input.checkWorkerAdmission?.();
+    return this.startCreatedTask(task, context, input.background, input.checkWorkerAdmission);
   }
 
-  private async startCreatedTask(task: TaskRecordData, context: TContext, background?: boolean): Promise<CreateTaskResult> {
+  private async replayWorkerTask(
+    task: TaskRecordData, expected: TaskRecordData, context: TContext,
+  ): Promise<CreateTaskResult> {
+    if (task.id !== expected.id || task.workKey !== expected.workKey || task.workDigest !== expected.workDigest
+      || task.triggerKind !== TaskTriggerKind.ONCE || task.metadata?.agentRole !== 'worker'
+      || task.metadata?.parentTaskId !== expected.metadata?.parentTaskId
+      || task.metadata?.agentId !== expected.metadata?.agentId
+      || task.metadata?.notifyAgentId !== expected.metadata?.notifyAgentId
+      || task.assignedTo !== expected.assignedTo || task.prompt !== expected.prompt
+      || task.workspace !== expected.workspace || task.runner !== expected.runner
+      || task.specification !== expected.specification
+      || taskExecutionDevice(task) !== taskExecutionDevice(expected)
+      || !sameTaskAuthBinding(task.authBinding, expected.authBinding)) {
+      throw new SuperAgentOrchestrationError('DISPATCH_CONFLICT',
+        'The work key already belongs to a different Worker dispatch', { conflictingTaskId: task.id });
+    }
+    if (!task.thread) return { task, replayed: true, dispatchPending: true };
+    try {
+      await this.store.loadThread(toThreadRef({ thread_id: task.thread }), context);
+    } catch (error) {
+      if (error instanceof Error && error.message === `Thread not found: ${task.thread}`) {
+        return { task, replayed: true, dispatchPending: true };
+      }
+      throw error;
+    }
+    const [listedRun] = await this.store.listRuns({ task: task.id, limit: 1 }, context);
+    if (!listedRun) return { task, replayed: true, dispatchPending: true };
+    let run = listedRun;
+    if (this.store.loadCommittedRun) {
+      try {
+        run = await this.store.loadCommittedRun(listedRun.id, context);
+      } catch (error) {
+        if (error instanceof Error && error.message === `Run not found: ${listedRun.id}`) {
+          return { task, replayed: true, dispatchPending: true };
+        }
+        throw error;
+      }
+    }
+    if (run.task !== task.id || run.thread !== task.thread) {
+      throw new Error('Worker execution receipt does not match its admission');
+    }
+    return { task, run, replayed: true };
+  }
+
+  private async startCreatedTask(task: TaskRecordData, context: TContext, background?: boolean, checkWorkerAdmission?: () => Promise<void>): Promise<CreateTaskResult> {
     if (task.triggerKind !== TaskTriggerKind.ONCE) return { task };
-    if (taskExecutionDevice(task) !== undefined) return this.materializer.materializeManual(task, context);
+    if (taskExecutionDevice(task) !== undefined) return this.materializer.materializeManual(task, context, undefined, checkWorkerAdmission);
     const materialized = await this.materializer.materialize({
       task,
       context,
@@ -235,17 +356,17 @@ export class TaskService<TContext = StoreContext> {
         scheduledFor: task.createdAt,
       },
     });
-    return { task: materialized.task, run: materialized.run };
+    return { task: materialized.task, run: materialized.run, ...(materialized.superseded && { superseded: true }) };
   }
 
   /** Finish an interrupted creation without starting a second Run. A device re-delivery is idempotent by itself. */
-  private async resumeCreatedTask(task: TaskRecordData, context: TContext, background?: boolean): Promise<CreateTaskResult> {
+  private async resumeCreatedTask(task: TaskRecordData, context: TContext, background?: boolean, checkWorkerAdmission?: () => Promise<void>): Promise<CreateTaskResult> {
     if (taskExecutionDevice(task) === undefined) {
       const [run] = await this.store.listRuns({ task: task.id, limit: 1 }, context);
       if (run) return { task, run };
       if (hasEndedTaskStatus(task.status)) return { task };
     }
-    return this.startCreatedTask(task, context, background);
+    return this.startCreatedTask(task, context, background, checkWorkerAdmission);
   }
 
   private async findCommittedTask(taskId: string, context: TContext): Promise<TaskRecordData | undefined> {
@@ -362,6 +483,7 @@ export class TaskService<TContext = StoreContext> {
 
   public async runNow(id: string, context: TContext, invocation?: ManualTaskRunInvocation): Promise<MaterializedTaskRun> {
     const task = await this.store.loadTask(id, context);
+    if (invocation?.requireDeviceBound && task.id !== id) throw new Error('An exact Task identifier is required');
     if (!task.authBinding || (task.status !== TaskStatus.ACTIVE && task.status !== TaskStatus.BLOCKED &&
         !placedOnceWorkerInvocation(task))) throw new Error('Only scheduled AI tasks can run');
     return this.materializer.materializeManual(task, context, invocation);
@@ -556,6 +678,7 @@ export class TaskService<TContext = StoreContext> {
     runner: string;
     metadata?: Record<string, unknown>;
     threadKey?: string;
+    persist?: boolean;
     context: TContext;
   }): Promise<ThreadMetadata> {
     const now = nowTimestamp();
@@ -577,7 +700,7 @@ export class TaskService<TContext = StoreContext> {
         },
       },
     };
-    await this.store.saveThread(thread, input.context);
+    if (input.persist !== false) await this.store.saveThread(thread, input.context);
     return thread;
   }
 

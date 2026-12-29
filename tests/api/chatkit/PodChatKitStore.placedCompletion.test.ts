@@ -58,6 +58,7 @@ function taskTurtle({
 /** Conditional documents of one Pod. Absent documents are 404 until they are created. */
 function podServer(initial: Record<string, string>) {
   const documents = new Map(Object.entries(initial).map(([url, body]) => [url, { body, version: 1 }]));
+  let conflict: (() => void) | undefined;
   const request = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = (input instanceof Request ? input.url : String(input)).split('#')[0];
     // Collection queries find no Thread: the completion must not depend on one.
@@ -67,6 +68,12 @@ function podServer(initial: Record<string, string>) {
     const current = documents.get(url);
     const method = init?.method ?? 'GET';
     if (method === 'PUT') {
+      if (conflict) {
+        const update = conflict;
+        conflict = undefined;
+        update();
+        return new Response(null, { status: 412 });
+      }
       const expected = new Headers(init?.headers).get('if-match');
       if (current ? expected !== `"${current.version}"` : expected !== null) return new Response(null, { status: 412 });
       documents.set(url, { body: String(init?.body), version: (current?.version ?? 0) + 1 });
@@ -78,6 +85,12 @@ function podServer(initial: Record<string, string>) {
   }) as typeof fetch;
   return {
     request,
+    conflictOnNextPut: (change: () => void) => { conflict = change; },
+    append: (subject: string, predicates: string) => {
+      const doc = documents.get(subject.split('#')[0])!;
+      doc.body += '\n<' + subject + '> ' + predicates + '.\n';
+      doc.version++;
+    },
     values: (subject: string, property: string) => [...documents].flatMap(([url, { body }]) => new Parser({ baseIRI: url }).parse(body))
       .filter(quad => quad.subject.value === subject && quad.predicate.value === property).map(quad => quad.object.value),
     subjectsOfType: (type: string) => [...documents].flatMap(([url, { body }]) => new Parser({ baseIRI: url }).parse(body))
@@ -116,6 +129,84 @@ async function accepted(fixture: Fixture = {}, onRunFinished = vi.fn<[RunFinishe
     }, scope, client.context);
   return { server, writer, open, project, runId, onRunFinished };
 }
+
+const brief = pod + 'work/spec.md';
+const tracking = (revision: number, tag: string, ack?: [number, string]) => {
+  const columns = Run.columns;
+  const fields = [
+    '<' + columns.specification.options.predicate + '> <' + brief + '>',
+    '<' + columns.specEtag.options.predicate + '> ' + JSON.stringify(tag),
+    '<' + columns.specRevision.options.predicate + '> ' + revision,
+  ];
+  if (ack) {
+    fields.push('<' + columns.acknowledgedSpecEtag.options.predicate + '> ' + JSON.stringify(ack[1]),
+      '<' + columns.acknowledgedSpecRevision.options.predicate + '> ' + ack[0]);
+  }
+  return fields.join(' ; ');
+};
+
+describe('version of the accepted execution in a placed receipt', () => {
+  it.each([[1, '"first"'], [2, '"next"'], [3, '"first"']] as const)(
+    'keeps the original acknowledgement despite observed revision %d (%s)', async (revision, tag) => {
+      const { server, writer, open, project, runId } = await accepted({ runner: 'pi:pi' });
+      const iri = pod + '.data/' + runId;
+      server.append(iri, tracking(revision, tag, [1, '"first"']));
+      await project(writer, 'completed', 2);
+      await project(open(), 'completed', 2);
+      await project(open(), 'running', 1);
+      const receipts = server.subjectsOfType(evidenceResource.config.type as string);
+      expect(receipts).toHaveLength(1);
+      const columns = evidenceResource.columns;
+      expect(server.values(receipts[0], columns.specification.options.predicate!)).toStrictEqual([brief]);
+      expect(server.values(receipts[0], columns.specEtag.options.predicate!)).toStrictEqual(['"first"']);
+      expect(server.values(receipts[0], columns.specRevision.options.predicate!)).toStrictEqual(['1']);
+      expect(vi.mocked(server.request).mock.calls.some(([input]) => String(input).startsWith(brief))).toBe(false);
+    });
+
+  it('never upgrades a versionless receipt when a different binding appears on replay', async () => {
+    const { server, writer, open, project, runId } = await accepted({ runner: 'pi:pi' });
+    await project(writer, 'completed', 2);
+    server.append(pod + '.data/' + runId, tracking(1, '"first"', [1, '"first"']));
+    await expect(project(open(), 'completed', 2)).rejects.toThrow(/different Run binding/);
+    const [receipt] = server.subjectsOfType(evidenceResource.config.type as string);
+    expect(server.values(receipt, evidenceResource.columns.specRevision.options.predicate!)).toEqual([]);
+  });
+
+  it('rejects an unexpected version on an untracked receipt', async () => {
+    const { server, writer, open, project } = await accepted({ runner: 'pi:pi' });
+    await project(writer, 'completed', 1);
+    const [receipt] = server.subjectsOfType(evidenceResource.config.type as string);
+    server.append(receipt, '<' + evidenceResource.columns.specRevision.options.predicate + '> 1');
+    await expect(project(open(), 'completed', 1)).rejects.toThrow(/different Run binding/);
+  });
+
+  it('does not treat an observed but unacknowledged revision as approved work', async () => {
+    const { server, writer, project, runId } = await accepted({ runner: 'pi:pi' });
+    server.append(pod + '.data/' + runId, tracking(2, '"first"'));
+    await project(writer, 'completed', 1);
+    const [receipt] = server.subjectsOfType(evidenceResource.config.type as string);
+    expect(server.values(receipt, evidenceResource.columns.specRevision.options.predicate!)).toEqual([]);
+  });
+
+  it('recomputes the version after a failed Run precondition', async () => {
+    const { server, writer, project, runId } = await accepted({ runner: 'pi:pi' });
+    const iri = pod + '.data/' + runId;
+    server.conflictOnNextPut(() => server.append(iri, tracking(2, '"next"', [2, '"next"'])));
+    await project(writer, 'completed', 2);
+    const [receipt] = server.subjectsOfType(evidenceResource.config.type as string);
+    expect(server.values(receipt, evidenceResource.columns.specRevision.options.predicate!)).toStrictEqual(['2']);
+  });
+
+  it.each([tracking(1, 'W/"bad"'), tracking(0, '"bad"'), tracking(1, '"first"', [2, '"next"']),
+    tracking(1, '"first"') + ' ; <' + Run.columns.specRevision.options.predicate + '> 2'])(
+    'rejects inconsistent version data without publishing a receipt (%s)', async malformed => {
+      const { server, writer, project, runId, onRunFinished } = await accepted({ runner: 'pi:pi' });
+      server.append(pod + '.data/' + runId, malformed);
+      await expect(project(writer, 'completed', 1)).rejects.toThrow();
+      expect(server.subjectsOfType(evidenceResource.config.type as string)).toEqual([]);
+      expect(onRunFinished).not.toHaveBeenCalled();
+    });
+});
 
 describe('completion of a placed one-shot device Run', () => {
   it.each(['pi:pi', 'acp:dsh', 'acp:agy'])('completes the Task, records Evidence and emits one event for %s', async runner => {

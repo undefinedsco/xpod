@@ -38,6 +38,7 @@ import { InlineRunExecutionBackend } from '../../../src/api/runs/InlineRunExecut
 import { PiAgentRuntimeDriver } from '../../../src/api/runs/PiAgentRuntimeDriver';
 import type { RunExecutionInput } from '../../../src/api/runs/RunExecutionBackend';
 import { RunStatus } from '../../../src/api/runs/schema';
+import { recordIndependentOpinion } from './recordIndependentOpinion';
 import { SuperAgentHost } from '../../../src/api/runs/SuperAgentHost';
 import {
   SUPERAGENT_CANCEL_TASK_RUN_TOOL,
@@ -55,6 +56,47 @@ import { TASK_CREDENTIAL_REF_PREFIX } from '../../../src/api/tasks/TaskCredentia
 import { TaskTriggerKind } from '../../../src/api/tasks/schema';
 import { TaskService } from '../../../src/api/tasks/TaskService';
 import type { SolidFS } from '../../../src/solidfs';
+
+async function commitWorkerReview(
+  store: PodChatKitStore, host: SuperAgentHost<StoreContext>, context: StoreContext, taskId: string,
+  findings: string[], deliveryIds: () => string[],
+) {
+  const target = await host.getTaskRunResult({ taskId, storeContext: context });
+  expect(target.latestRun?.status).toBe(RunStatus.COMPLETED);
+  const runId = target.latestRun!.runId;
+  const parentId = (await store.loadTask(taskId, context)).metadata!.parentTaskId as string;
+  const parentRuns = await store.listRuns({ task: parentId }, context);
+  const original = parentRuns.find(run => run.task === parentId)!;
+  expect(original).toBeDefined();
+  // Committed controller/reviewer fixtures exercise the real conditional review protocol.
+  // The target remains the real, completed Pi Worker execution.
+  const controllerId = original.id.replace(/#[^#]+$/, '#review_controller');
+  await store.saveRun({ ...original, id: controllerId, status: RunStatus.RUNNING,
+    completedAt: undefined, metadata: { agentRole: 'superagent', agentId: 'superagent' },
+  }, context);
+  const { reviewerId, evidenceDigest, evidence } = await recordIndependentOpinion(
+    store, host, context, controllerId, taskId, runId,
+  );
+  expect(evidence.snapshot.evidenceIds.length).toBeGreaterThan(0);
+  const decision = {
+    taskId, runId, reviewerRunId: reviewerId, callerRunId: controllerId,
+    reviewerAgentId: 'superagent', verdict: 'approved' as const, reportOutcome: ReportOutcome.ACCEPTED,
+    summary: 'Worker output and Pod Evidence independently verified.',
+    causalChain: createRootCausalChain({ rootTriggerId: 'review', agentId: 'superagent' }),
+    evidenceIds: evidence.snapshot.evidenceIds, findings, nextAction: 'deliver_to_user', storeContext: context,
+  };
+  // Claim and reviewer authorization persist one runtime-intent Delivery before publication.
+  const controls = deliveryIds();
+  expect(controls).toHaveLength(1);
+  const report = await host.submitReviewReport(decision);
+  expect(deliveryIds()).toEqual(controls);
+  expect(await host.submitReviewReport(decision)).toEqual(report);
+  expect(deliveryIds()).toEqual(controls);
+  expect(await host.currentReview(report.reportId, context)).toMatchObject({
+    reviewerRun: reviewerId, evidenceDigest, actor: 'urn:xpod:agent:superagent',
+    reviewer: 'urn:xpod:agent:independent-reviewer', metadata: { opinion: 'approved' },
+  });
+}
 
 const TEST_ROOT = path.join(process.cwd(), '.test-data', 'superagent-e2e-wiring');
 const IDP_ORIGIN = 'https://id.example/';
@@ -542,25 +584,9 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
         if (lastUserText.includes('xpod report submit') || lastUserText.includes('submit_review_report')) {
           if (lastMessage?.role === 'tool') {
             const parsed = JSON.parse(flattenMessageText(lastTool));
-            if (Array.isArray(parsed.evidences)) {
-              const evidenceIds = parsed.evidences.map((ev: { id: string }) => ev.id);
-              return {
-                toolCalls: [{
-                  id: 'call_sa_submit_report',
-                  name: SUPERAGENT_SUBMIT_REVIEW_REPORT_TOOL,
-                  arguments: {
-                    taskId: parsed.taskId,
-                    runId: parsed.latestRun?.runId,
-                    verdict: 'approved',
-                    summary: 'Worker output and Pod Evidence independently verified.',
-                    evidenceIds,
-                    findings: ['hello-superagent.txt verified in workspace', 'SEC-2 xpod_inv_v1 key verified'],
-                    nextAction: 'deliver_to_user',
-                  },
-                }],
-              };
-            }
-            return { text: 'Review report submitted and approved.' };
+            expect(parsed.evidences?.length).toBeGreaterThan(0);
+            expect(parsed.latestRun?.status).toBe(RunStatus.COMPLETED);
+            return { text: 'Worker evidence received; independent review and current-controller submission required.' };
           }
 
           const taskMatch = lastUserText.match(/task "([^"]+)"/);
@@ -740,11 +766,16 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
       expect(rootResult.run?.error).toBeUndefined();
       expect(rootResult.run?.status).toBe(RunStatus.COMPLETED);
 
-      // Wait for background Worker + reverse-woken SuperAgent review to persist the Report.
-      await waitForCondition(async () => {
-        const reports = await podStore.listReports(boundContext!);
-        return reports.length >= 1;
-      }, 20_000);
+      // Wait for the Worker and reverse wake, then publish the independently reviewed decision.
+      await waitForCondition(() => reverseWakeRecords.length === 1, 20_000);
+      await waitForCondition(async () =>
+        (await podStore.loadRun(reverseWakeRecords[0].runId!, boundContext!)).status === RunStatus.COMPLETED);
+      const terminalEvidence = await podStore.listEvidence(boundContext!);
+      const rdfType = DataFactory.namedNode('http://www.w3.org/1999/02/22-rdf-syntax-ns#type');
+      const deliveryType = DataFactory.namedNode(deliveryResource.config.type as string);
+      const deliveryIds = () => pod.store.getQuads(null, rdfType, deliveryType, null).map(q => q.subject.value).sort();
+      await commitWorkerReview(podStore, superAgentHost, boundContext!, terminalEvidence[0].task!,
+        ['hello-superagent.txt verified in workspace', 'SEC-2 xpod_inv_v1 key verified'], deliveryIds);
 
       // Verify Pod /agents/superagent/AGENTS.md was actually loaded into SuperAgent's Pi system prompt!
       const superAgentRequests = gateway.requests.filter((r) => r.toolNames.includes(SUPERAGENT_DISPATCH_WORKER_TASK_TOOL));
@@ -831,7 +862,7 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
         reportKind: ReportKind.REVIEW,
         status: ReportStatus.PUBLISHED,
         outcome: ReportOutcome.ACCEPTED,
-        reviewer: 'urn:xpod:agent:superagent',
+        reviewer: 'urn:xpod:agent:independent-reviewer',
         evidence: [allEvidences[0].id],
       });
       expect(reports[0].metadata).toMatchObject({
@@ -839,12 +870,10 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
         findings: ['hello-superagent.txt verified in workspace', 'SEC-2 xpod_inv_v1 key verified'],
         nextAction: 'deliver_to_user',
       });
-      // Confirm RDF storage wrote a reportResource and zero deliveryResource quads!
-      const rdfType = DataFactory.namedNode('http://www.w3.org/1999/02/22-rdf-syntax-ns#type');
       const reportType = DataFactory.namedNode(reportResource.config.type as string);
-      const deliveryType = DataFactory.namedNode(deliveryResource.config.type as string);
-      expect(pod.store.getQuads(null, rdfType, reportType, null).length).toBeGreaterThanOrEqual(1);
-      expect(pod.store.getQuads(null, rdfType, deliveryType, null).length).toBe(0);
+      const published = pod.store.getQuads(null, rdfType, reportType, null);
+      expect(published).toHaveLength(1);
+      expect(deliveryIds()).not.toContain(published[0].subject.value);
 
       // =====================================================================
       // 2. Approval-pause path: Worker writes guarded.txt then calls
@@ -1163,7 +1192,7 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
 
     await leftStore.saveTask({ ...staleTask, notes: 'Saved by an older execution' }, leftContext);
     expect(await right.applyControllerOperation({ ...scope, operation: { type: 'read' } }, rightContext))
-      .toEqual({ status: 'current', current });
+      .toEqual({ status: 'current', current, leaseExpiresAt: expect.any(String), expired: false, recoveryPending: false });
     expect(await left.applyControllerOperation({ ...scope, operation: { ...admit, actionId: 'new' } }, leftContext))
       .toEqual({ status: 'refused', current });
     expect(await left.applyControllerOperation({ ...scope, operation: admit }, leftContext))

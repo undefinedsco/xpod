@@ -7,7 +7,7 @@ import {
   resolveGatewayClient,
   type ResolveGatewayClientOptions,
 } from '@undefineds.co/xpod-client';
-import { handleCliError, writeJsonResult } from '../lib/output';
+import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output';
 
 interface ReportBaseArgs {
   url?: string;
@@ -20,6 +20,7 @@ interface ReportSubmitArgs extends ReportBaseArgs {
   verdict: 'approved' | 'rejected' | 'change_requested';
   summary: string;
   run?: string;
+  'reviewer-run-id'?: string;
   evidence?: string[];
   finding?: string[];
   'next-action'?: string;
@@ -30,6 +31,7 @@ export interface ReportSubmitClientInput {
   verdict: 'approved' | 'rejected' | 'change_requested';
   summary: string;
   runId?: string;
+  reviewerRunId?: string;
   evidenceIds?: string[];
   findings?: string[];
   nextAction?: string;
@@ -75,6 +77,10 @@ function mapVerdictToOutcome(verdict: ReportSubmitClientInput['verdict']): strin
 }
 
 export function buildReportSubmitSparqlUpdate(input: ReportSubmitClientInput): string {
+  if (input.reviewerRunId !== undefined
+    && (typeof input.reviewerRunId !== 'string' || !input.reviewerRunId.trim())) {
+    throw new CliCommandError('invalid_reviewer_run', 'Supply a non-empty reviewer Run ID', 2);
+  }
   const suffix = randomUUID().replace(/-/gu, '').slice(0, 12);
   const reportSubject = `<#report-${suffix}>`;
   const metaSubject = `<#report-${suffix}-meta>`;
@@ -99,6 +105,9 @@ export function buildReportSubmitSparqlUpdate(input: ReportSubmitClientInput): s
   const metaPredicates: string[] = [
     `udfs:verdict ${formatSparqlLiteral(input.verdict)}`,
   ];
+  if (input.reviewerRunId !== undefined) {
+    metaPredicates.push(`udfs:reviewerRunId ${formatSparqlLiteral(input.reviewerRunId.trim())}`);
+  }
   for (const finding of input.findings ?? []) {
     metaPredicates.push(`udfs:findings ${formatSparqlLiteral(finding)}`);
   }
@@ -161,6 +170,10 @@ const submitCommand: CommandModule<object, ReportSubmitArgs> = {
         type: 'string',
         description: 'Optional reviewed run ID',
       })
+      .option('reviewer-run-id', {
+        type: 'string',
+        description: 'Independent reviewer Run ID required by final review submission',
+      })
       .option('evidence', {
         type: 'array',
         string: true,
@@ -182,6 +195,7 @@ const submitCommand: CommandModule<object, ReportSubmitArgs> = {
         verdict: argv.verdict,
         summary: argv.summary,
         runId: argv.run,
+        reviewerRunId: argv['reviewer-run-id'],
         evidenceIds: toStringList(argv.evidence),
         findings: toStringList(argv.finding),
         nextAction: argv['next-action'],

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { DataFactory } from 'n3';
+import { Parser } from 'sparqljs';
 import { Readable } from 'stream';
 import arrayifyStream from 'arrayify-stream';
 import {
@@ -70,6 +71,41 @@ describe('SparqlUpdateResourceStore', () => {
   });
 
   describe('literal handling in SPARQL UPDATE', () => {
+    it.each([
+      ['quotes', 'text "one"'],
+      ['line breaks', 'a\nb\r\nc'],
+      ['backslashes', 'C:\\temp\\file'],
+      ['nested JSON', JSON.stringify({ path: 'C:\\temp', lines: ['\\n', 'one\n"two"'] })],
+      ['literal escape', '"quoted"\\n'],
+      ['triple quotes', 'line\n"""text"""'],
+      ['trailing backslash', '"text"\\'],
+      ['control characters', '\t\f\r\n\b'],
+      ['unicode', '路径\\目录\n"hello"'],
+      ['language', '"bonjour"\\n', 'fr'],
+      ['datatype', '{"path":"C:\\\\temp"}', '', 'urn:test:json'],
+    ])('preserves %s through normalized insert and delete', async (_case, value, language?: string, datatype?: string) => {
+      const suffix = language ? '@' + language : datatype ? '^^<' + datatype + '>' : '';
+      const triple = '<urn:test:s> <urn:test:p> ' + JSON.stringify(value) + suffix + ' .';
+      const update = 'DELETE DATA { ' + triple + ' }; INSERT DATA { ' + triple + ' }';
+      const path = 'https://example.org/doc';
+      await store.modifyResource({ path }, createPatch(update));
+
+      const parsed = new Parser().parse(accessor.executeSparqlUpdate.mock.calls[0][0]);
+      if (!('updates' in parsed)) throw new Error('Expected normalized update');
+      expect(parsed.updates).toHaveLength(2);
+      for (const op of parsed.updates) {
+        const graphs = 'insert' in op ? op.insert : 'delete' in op ? op.delete : [];
+        expect(graphs).toMatchObject([{
+          type: 'graph', name: { value: path },
+          triples: [{ object: {
+            termType: 'Literal', value, language: language ?? '',
+            datatype: { value: language ? 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString'
+              : datatype ?? 'http://www.w3.org/2001/XMLSchema#string' },
+          } }],
+        }]);
+      }
+    });
+
     it('correctly serializes string literals with double quotes', async () => {
       const sparql = `
         DELETE DATA {

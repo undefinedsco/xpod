@@ -15,6 +15,7 @@ import type { AgentRuntimeRegistry } from './AgentRuntimeRegistry';
 import { parseRunnerReference, type AcpConcurrencySnapshot, type AcpRunnerType, type DeviceTaskExecutors } from './AgentRuntimeTypes';
 import type { AcpSessionHistoryReadResult } from './AcpSessionHistoryReplay';
 import {
+  extractAcpWorkerTaskPolicy,
   LocalAcpRunDevice,
   MAX_CONCURRENT_ACP_RUNS_LIMIT,
   MIN_CONCURRENT_ACP_RUNS,
@@ -619,7 +620,13 @@ export class InstalledAcpDevices {
       },
       ...(this.options.resolveSuperAgentControl ? { resolveSuperAgentControl: this.options.resolveSuperAgentControl } : {}),
       ...(this.options.openModelAccess ? { openModelAccess: this.options.openModelAccess } : {}),
-      ...(this.options.resolveTaskPolicy ? { resolveTaskPolicy: this.options.resolveTaskPolicy } : {}),
+      resolveTaskPolicy: this.options.resolveTaskPolicy ?? (async ({ taskId, context, signal }) => {
+        const task = pod.loadCommittedTask
+          ? await pod.loadCommittedTask(taskId, context, signal)
+          : await pod.loadTask(taskId, context);
+        if (!task) throw new Error('Task policy source is unavailable');
+        return extractAcpWorkerTaskPolicy(task.metadata);
+      }),
       resolveMaxConcurrentRuns: () => this.resolveEffectiveLimit(),
     }).then(opened => {
       if (!this.controller.signal.aborted) this.openedDevices.add(opened);

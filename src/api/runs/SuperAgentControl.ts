@@ -8,6 +8,8 @@ import {
   type SupervisorControlResult,
   type SupervisorFence,
   type SupervisorReviewerScope,
+  type SupervisorReviewReceipt,
+  type SupervisorReviewOpinion,
   type SupervisorWorkerMessageStatus,
 } from '@undefineds.co/xpod-client';
 
@@ -20,8 +22,14 @@ export {
   type SupervisorControlResult,
   type SupervisorFence,
   type SupervisorReviewerScope,
+  type SupervisorReviewReceipt,
+  type SupervisorReviewOpinion,
   type SupervisorWorkerMessageStatus,
 };
+
+export function supervisorInstance(runId: string): string {
+  return createHash('sha256').update(`superagent-run:${runId}`, 'utf8').digest('hex');
+}
 
 interface SupervisorWorkerMessageReference {
   runId: string;
@@ -35,9 +43,18 @@ type MessageAction = SupervisorWorkerMessageReference & { status: SupervisorWork
 
 export type SupervisorControlOperation =
   | { type: 'read' }
+  | { type: 'renew'; from: SupervisorFence }
+  | { type: 'read-recovery'; from: SupervisorFence }
+  | { type: 'reconcile'; from: SupervisorFence; journalDigest: string }
+  | { type: 'recover-legacy'; from: SupervisorFence; instanceId: string; route?: SupervisorControllerRoute }
   | { type: 'claim'; instanceId: string; route?: SupervisorControllerRoute }
   | { type: 'read-reviewer'; scope: SupervisorReviewerScope }
-  | { type: 'grant-reviewer'; from: SupervisorFence; scope: SupervisorReviewerScope }
+  | { type: 'grant-reviewer'; from: SupervisorFence; scope: SupervisorReviewerScope; evidenceDigest?: string }
+  | { type: 'inspect-review'; from: SupervisorFence; scope: SupervisorReviewerScope; evidenceDigest: string }
+  | { type: 'record-opinion'; from: SupervisorFence; scope: SupervisorReviewerScope; evidenceDigest: string;
+      opinion: SupervisorReviewOpinion; summary: string }
+  | { type: 'commit-review'; from: SupervisorFence; scope: SupervisorReviewerScope; evidenceDigest: string;
+      decisionDigest: string; reportId: string }
   | { type: 'authorize-receipt'; from: SupervisorFence; actionId: string; capabilityDigest: string }
   | { type: 'record-message-status'; actionId: string; digest: string;
       status: Exclude<SupervisorWorkerMessageStatus, 'admitted'> }
@@ -68,7 +85,10 @@ export interface SupervisorControlInput {
   operation: SupervisorControlOperation;
 }
 
+type ReviewEntry = SupervisorReviewReceipt & { type: 'review'; id: string; from: SupervisorFence };
+
 type ControlEntry =
+  | ReviewEntry
   | { type: 'reviewer'; id: string; from: SupervisorFence; scope: SupervisorReviewerScope }
   | { type: 'handoff'; id: string; from: SupervisorFence; to: SupervisorFence }
   | { type: 'action'; id: string; from: SupervisorFence; action: SupervisorActionKind; digest: string; capabilityDigest?: string;
@@ -77,6 +97,8 @@ type ControlEntry =
 interface SupervisorControlState {
   current: SupervisorFence;
   route?: SupervisorControllerRoute;
+  leaseExpiresAt?: Date;
+  recoveryPending?: boolean;
   entries: ControlEntry[];
 }
 
@@ -139,8 +161,12 @@ function hasReviewer(state: SupervisorControlState, scope: SupervisorReviewerSco
     entry.scope.reviewer === scope.reviewer && entry.scope.target === scope.target);
 }
 
+function validDigest(value: unknown): value is string {
+  return typeof value === 'string' && digestPattern.test(value);
+}
+
 function validMessageCapability(action: SupervisorActionKind, digest: unknown): boolean {
-  return action === 'message' && typeof digest === 'string' && digestPattern.test(digest);
+  return action === 'message' && validDigest(digest);
 }
 
 const messageProgress: Record<SupervisorWorkerMessageStatus, number> = {
@@ -165,64 +191,140 @@ function validEntry(entry: ControlEntry): boolean {
   if (!entry || !label(entry.id) || !validFence(entry.from)) return false;
   switch (entry.type) {
     case 'handoff': return validFence(entry.to) && entry.to.generation === entry.from.generation + 1;
-    case 'action': return actions.has(entry.action) && digestPattern.test(entry.digest) &&
+    case 'action': return actions.has(entry.action) && validDigest(entry.digest) &&
       (entry.capabilityDigest === undefined || validMessageCapability(entry.action, entry.capabilityDigest)) &&
-      (entry.reader === undefined || (validFence(entry.reader.from) && validMessageCapability(entry.action, entry.reader.digest))) &&
-      (entry.message === undefined || (entry.action === 'message' && validMessageReference(entry.message) &&
-        Object.prototype.hasOwnProperty.call(messageProgress, entry.message.status)));
+      (entry.reader === undefined || (entry.reader !== null && validFence(entry.reader.from) && validMessageCapability(entry.action, entry.reader.digest))) &&
+      (entry.message === undefined || (entry.message !== null && entry.action === 'message' && validMessageReference(entry.message) &&
+        typeof entry.message.status === 'string' && Object.prototype.hasOwnProperty.call(messageProgress, entry.message.status)));
     case 'reviewer': return validReviewerScope(entry.scope);
+    case 'review': return validReviewEntry(entry);
     default: return false;
   }
 }
 
-function readStored(raw: string | undefined): SupervisorControlState | undefined {
-  if (raw === undefined) return undefined;
-  const state = JSON.parse(raw) as SupervisorControlState | null;
-  if (!state || !validFence(state.current) || !validStoredRoute(state.route) ||
-      !Array.isArray(state.entries) || !state.entries.every(validEntry)) {
-    throw new Error('Malformed SuperAgent control record');
-  }
-  return state;
+export const SUPERVISOR_RENEW_INTERVAL_MS = 30_000;
+export const SUPERVISOR_LEASE_MS = 120_000;
+
+function nextGeneration(current: SupervisorFence, instanceId: string): SupervisorFence {
+  if (current.generation === Number.MAX_SAFE_INTEGER) throw new Error('SuperAgent ownership generation exhausted');
+  return { instanceId, generation: current.generation + 1 };
 }
 
-/** Pure decision, recomputed against the newest record after any failed conditional write. */
-export function applySupervisorControl(raw: string | undefined, operation: SupervisorControlOperation): {
+function leaseView(state: SupervisorControlState | undefined, now: Date) {
+  if (!state?.leaseExpiresAt) return {};
+  return {
+    leaseExpiresAt: state.leaseExpiresAt.toISOString(),
+    expired: state.leaseExpiresAt.getTime() <= now.getTime(),
+    recoveryPending: state.recoveryPending === true,
+  };
+}
+
+function recoveryJournal(state: SupervisorControlState) {
+  const pendingActions = state.entries.flatMap(entry => entry.type === 'action' ? [{
+    actionId: entry.id, action: entry.action, digest: entry.digest, from: entry.from,
+  }] : []);
+  // Include message progress and independent review state in the fingerprint,
+  // never review content in the public recovery list. Any journal change
+  // invalidates the snapshot used to reconcile a successor.
+  const entries = state.entries.filter(entry => entry.type === 'action' || entry.type === 'review');
+  const journalDigest = createHash('sha256').update(JSON.stringify([state.current, entries])).digest('hex');
+  return { pendingActions, journalDigest };
+}
+
+function readStored(raw: string | undefined): SupervisorControlState | undefined {
+  if (raw === undefined) return undefined;
+  const fields = JSON.parse(raw) as (Omit<SupervisorControlState, 'leaseExpiresAt'> & { leaseExpiresAt?: string }) | null;
+  if (!fields || !validFence(fields.current) || !validStoredRoute(fields.route) ||
+      !Array.isArray(fields.entries) || !fields.entries.every(validEntry) ||
+      (fields.recoveryPending !== undefined && typeof fields.recoveryPending !== 'boolean')) {
+    throw new Error('Malformed SuperAgent control record');
+  }
+  const { leaseExpiresAt: stamp, ...state } = fields;
+  if (stamp === undefined) {
+    if (state.recoveryPending) throw new Error('Recovery requires a controller lease');
+    return state;
+  }
+  const leaseExpiresAt = new Date(stamp);
+  if (typeof stamp !== 'string' || !Number.isFinite(leaseExpiresAt.getTime()) || leaseExpiresAt.toISOString() !== stamp) {
+    throw new Error('Malformed SuperAgent lease expiry');
+  }
+  return { ...state, leaseExpiresAt };
+}
+
+/** Recompute the decision and its time against each fresh conditional-write snapshot. */
+export function applySupervisorControl(raw: string | undefined, operation: SupervisorControlOperation, now = new Date()): {
   result: SupervisorControlResult;
   next?: SupervisorControlState;
 } {
+  if (!Number.isFinite(now.getTime())) throw new Error('Invalid SuperAgent server time');
   const state = readStored(raw);
   const current = state?.current;
   const route = state?.route;
-  if (operation.type === 'read') {
-    return { result: { status: 'current', current, ...(route ? { route } : {}) } };
-  }
+  const view = leaseView(state, now);
+  const refused = { result: { status: 'refused' as const, current } };
+  const present = (source?: SupervisorControlState) => ({
+    status: 'current' as const, current: source?.current,
+    ...(source?.route ? { route: source.route } : {}), ...leaseView(source, now),
+  });
+  const expiresAt = () => new Date(now.getTime() + SUPERVISOR_LEASE_MS);
+  if (operation.type === 'read') return { result: present(state) };
 
-  if (operation.type === 'claim') {
+  if (operation.type === 'claim' || operation.type === 'recover-legacy') {
     if (!label(operation.instanceId)) throw new Error('Invalid SuperAgent instance ID');
     const claimedRoute = normalizeRoute(operation.route);
-    if (current) {
-      return {
-        result: {
-          status: current.instanceId === operation.instanceId ? 'current' : 'refused',
-          current,
-          ...(route ? { route } : {}),
-        },
-      };
+    if (operation.type === 'recover-legacy') {
+      // No implicit timeout can be derived from a legacy journal. The signed
+      // successor must name exactly the owner and generation it is replacing.
+      if (!state || state.leaseExpiresAt || !validFence(operation.from) ||
+          !sameFence(state.current, operation.from) || state.current.instanceId === operation.instanceId) return refused;
+    } else if (state) {
+      if (state.current.instanceId === operation.instanceId) {
+        return view.expired ? refused : { result: present(state) };
+      }
+      if (!view.expired) return refused;
     }
-    const claimed = { instanceId: operation.instanceId, generation: 1 };
-    return {
-      result: { status: 'current', current: claimed, ...(claimedRoute ? { route: claimedRoute } : {}) },
-      next: { current: claimed, ...(claimedRoute ? { route: claimedRoute } : {}), entries: [] },
+    const next: SupervisorControlState = {
+      current: state ? nextGeneration(state.current, operation.instanceId) : { instanceId: operation.instanceId, generation: 1 },
+      ...(claimedRoute ? { route: claimedRoute } : {}),
+      leaseExpiresAt: expiresAt(),
+      recoveryPending: Boolean(state),
+      // Old reviewer grants and handoff routes expire with their owner.
+      entries: state ? state.entries.filter(entry => entry.type === 'action' || entry.type === 'review') : [],
     };
+    return { result: present(next), next };
+  }
+
+  if (operation.type === 'renew' || operation.type === 'read-recovery' || operation.type === 'reconcile') {
+    if (!state || !validFence(operation.from) || !sameFence(state.current, operation.from) || view.expired) return refused;
+    if (operation.type === 'renew') {
+      const leaseExpiresAt = expiresAt();
+      if (state.leaseExpiresAt && leaseExpiresAt <= state.leaseExpiresAt) return { result: present(state) };
+      const next = { ...state, leaseExpiresAt, recoveryPending: state.recoveryPending === true };
+      return { result: present(next), next };
+    }
+    if (!state.recoveryPending) return refused;
+    const journal = recoveryJournal(state);
+    if (operation.type === 'read-recovery') return { result: { ...present(state), ...journal } };
+    if (operation.journalDigest !== journal.journalDigest) return refused;
+    const next = { ...state, recoveryPending: false };
+    return { result: present(next), next };
+  }
+
+  // Already authorized Worker receipts and completion bookkeeping survive
+  // ownership changes. New controller decisions require a live, reconciled lease.
+  if ((view.expired || state?.recoveryPending) &&
+      !(operation.type === 'record-message-status' || operation.type === 'prune-completed-messages' ||
+        operation.type === 'complete-action' || (operation.type === 'verify' && operation.action === 'message'))) {
+    return refused;
   }
 
   if (operation.type === 'complete-action') {
     if (!label(operation.actionId) || !actions.has(operation.action) ||
-        (operation.digest !== undefined && !digestPattern.test(operation.digest))) {
+        (operation.digest !== undefined && !validDigest(operation.digest))) {
       throw new Error('Invalid SuperAgent action completion request');
     }
     if (!state) return { result: { status: 'pruned', removed: 0 } };
-    const entry = state.entries.find(candidate => candidate.id === operation.actionId);
+    const entry = state.entries.find(candidate => candidate.type !== 'review' && candidate.id === operation.actionId);
     if (!entry) return { result: { status: 'pruned', current: state.current, removed: 0 } };
     if (entry.type !== 'action' || entry.action !== operation.action ||
         (operation.digest !== undefined && entry.digest !== operation.digest)) {
@@ -262,7 +364,7 @@ export function applySupervisorControl(raw: string | undefined, operation: Super
   // A device may deliver an already admitted action even after the leader
   // changes. This path gives no authority to create another action.
   if (operation.type === 'verify') {
-    const action = state?.entries.find(entry => entry.id === operation.actionId);
+    const action = state?.entries.find(entry => entry.type !== 'review' && entry.id === operation.actionId);
     if (state && action?.type === 'action' &&
         action.action === operation.action && action.digest === operation.digest &&
         (operation.capabilityDigest === undefined ||
@@ -276,9 +378,9 @@ export function applySupervisorControl(raw: string | undefined, operation: Super
   }
 
   if (operation.type === 'record-message-status') {
-    const entry = state?.entries.find(candidate => candidate.id === operation.actionId);
+    const entry = state?.entries.find(candidate => candidate.type !== 'review' && candidate.id === operation.actionId);
     if (!state || entry?.type !== 'action' || entry.action !== 'message' || entry.digest !== operation.digest ||
-        !Object.prototype.hasOwnProperty.call(messageProgress, operation.status)) {
+        typeof operation.status !== 'string' || !Object.prototype.hasOwnProperty.call(messageProgress, operation.status)) {
       return { result: { status: 'refused', current } };
     }
     const result = { status: 'verified' as const, current: state.current, accepted: entry.from };
@@ -294,7 +396,7 @@ export function applySupervisorControl(raw: string | undefined, operation: Super
         !label(operation.actionId) || !validMessageCapability('message', operation.capabilityDigest)) {
       return { result: { status: 'refused', current } };
     }
-    const entry = state.entries.find(candidate => candidate.id === operation.actionId);
+    const entry = state.entries.find(candidate => candidate.type !== 'review' && candidate.id === operation.actionId);
     if (entry?.type !== 'action' || entry.action !== 'message') return { result: { status: 'refused', current } };
     const result = {
       status: 'receipt-authorized' as const, current: state.current,
@@ -309,6 +411,11 @@ export function applySupervisorControl(raw: string | undefined, operation: Super
           ? { ...entry, reader: { from: operation.from, digest: operation.capabilityDigest } } : candidate),
       },
     };
+  }
+
+  if (operation.type === 'inspect-review' || operation.type === 'record-opinion' || operation.type === 'commit-review' ||
+      (operation.type === 'grant-reviewer' && operation.evidenceDigest !== undefined)) {
+    return applyReview(state, operation, now);
   }
 
   if (operation.type === 'read-reviewer' || operation.type === 'grant-reviewer') {
@@ -333,7 +440,7 @@ export function applySupervisorControl(raw: string | undefined, operation: Super
   const id = operation.type === 'handoff' ? operation.operationId : operation.actionId;
   if (!label(id) || (operation.type === 'handoff'
     ? !label(operation.to) || operation.to === operation.from.instanceId
-    : !actions.has(operation.action) || !digestPattern.test(operation.digest))) {
+    : !actions.has(operation.action) || !validDigest(operation.digest))) {
     throw new Error('Invalid SuperAgent control operation');
   }
   if (!state) return { result: { status: 'refused' } };
@@ -350,11 +457,15 @@ export function applySupervisorControl(raw: string | undefined, operation: Super
         !sameFence(state.current, operation.from) || !hasReviewer(state, operation.reviewerScope))) {
     return { result: { status: 'refused', current } };
   }
-  const prior = state.entries.find(entry => entry.id === id);
+  const prior = state.entries.find(entry => entry.type !== 'review' && entry.id === id);
   if (prior) {
-    if (!sameFence(prior.from, operation.from)) return { result: { status: 'refused', current } };
+    // A reconciled current controller may resume the exact admitted work key.
+    // Its original fence and content remain immutable in the journal.
+    const resumeDispatch = operation.type === 'admit' && operation.action === 'dispatch' &&
+      prior.type === 'action' && prior.action === 'dispatch' && sameFence(operation.from, state.current);
+    if (!resumeDispatch && !sameFence(prior.from, operation.from)) return { result: { status: 'refused', current } };
     if (operation.type === 'handoff' && prior.type === 'handoff' && operation.to === prior.to.instanceId) {
-      return { result: { status: 'handed-off', current: state.current, granted: prior.to } };
+      return { result: { status: 'handed-off', current: state.current, granted: prior.to, ...(route ? { route } : {}) } };
     }
     if (operation.type === 'admit' && prior.type === 'action' &&
         operation.action === prior.action && operation.digest === prior.digest &&
@@ -367,9 +478,8 @@ export function applySupervisorControl(raw: string | undefined, operation: Super
   if (!sameFence(state.current, operation.from)) return { result: { status: 'refused', current } };
 
   if (operation.type === 'handoff') {
-    if (state.current.generation === Number.MAX_SAFE_INTEGER) throw new Error('SuperAgent ownership generation exhausted');
     const nextRoute = normalizeRoute(operation.route);
-    const granted = { instanceId: operation.to, generation: state.current.generation + 1 };
+    const granted = nextGeneration(state.current, operation.to);
     // Prune expired old-generation reviewer grants and keep only the latest handoff pointer,
     // while preserving every still-unfinished action entry from any generation.
     const retainedEntries = state.entries.filter(entry => {
@@ -381,6 +491,8 @@ export function applySupervisorControl(raw: string | undefined, operation: Super
       result: { status: 'handed-off', current: granted, granted, ...(nextRoute ? { route: nextRoute } : {}) },
       next: {
         current: granted,
+        leaseExpiresAt: expiresAt(),
+        recoveryPending: false,
         ...(nextRoute ? { route: nextRoute } : {}),
         entries: [...retainedEntries, { type: 'handoff', id, from: operation.from, to: granted }],
       },
@@ -394,4 +506,99 @@ export function applySupervisorControl(raw: string | undefined, operation: Super
       ...(operation.message ? { message: { ...operation.message, status: 'admitted' as const } } : {}),
     }] },
   };
+}
+
+/** Review candidates expire on the server clock; retries do not extend their lifetime. */
+export const SUPERVISOR_REVIEW_TTL_MS = 300_000;
+
+function validReviewEntry(entry: ReviewEntry): boolean {
+  const hasOpinion = entry.opinion !== undefined || entry.summary !== undefined;
+  const hasDecision = entry.reportId !== undefined || entry.decisionDigest !== undefined || entry.decidedAt !== undefined;
+  return validReviewerScope(entry.scope) && validDigest(entry.evidenceDigest) &&
+    validReviewTimestamp(entry.expiresAt) &&
+    (!hasOpinion || (validOpinion(entry.opinion) && validSummary(entry.summary))) &&
+    (!hasDecision || (hasOpinion && validDigest(entry.decisionDigest) && validReportId(entry.reportId) && validReviewTimestamp(entry.decidedAt)));
+}
+
+function validOpinion(value: unknown): value is SupervisorReviewOpinion {
+  return value === 'approved' || value === 'rejected' || value === 'change_requested';
+}
+
+function validSummary(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim() && value.length <= 16_384;
+}
+
+function validReportId(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim() && value === value.trim() && value.length <= 2048;
+}
+
+function reviewReceipt(entry: ReviewEntry): SupervisorReviewReceipt {
+  const { type: _type, id: _id, from: _from, ...receipt } = entry;
+  return receipt;
+}
+
+function applyReview(
+  state: SupervisorControlState | undefined,
+  operation: Extract<SupervisorControlOperation, { type: 'grant-reviewer' | 'inspect-review' | 'record-opinion' | 'commit-review' }>,
+  now: Date,
+): { result: SupervisorControlResult; next?: SupervisorControlState } {
+  const refused = { result: { status: 'refused' as const, current: state?.current } };
+  if (!validReviewerScope(operation.scope) || !validDigest(operation.evidenceDigest) ||
+      !Number.isFinite(now.getTime())) throw new Error('Invalid SuperAgent independent review');
+  if (operation.type === 'record-opinion' && (!validOpinion(operation.opinion) || !validSummary(operation.summary))) {
+    throw new Error('Invalid SuperAgent review opinion');
+  }
+  if (operation.type === 'commit-review' && (!validDigest(operation.decisionDigest) || !validReportId(operation.reportId))) {
+    throw new Error('Invalid SuperAgent review decision');
+  }
+  if (!state || !validFence(operation.from) || !sameFence(state.current, operation.from)) return refused;
+  const reviews = state.entries.filter((entry): entry is ReviewEntry =>
+    entry.type === 'review' && entry.scope.target === operation.scope.target);
+  const latest = reviews[reviews.length - 1];
+  const sameEvidence = latest?.evidenceDigest === operation.evidenceDigest;
+  const sameScope = sameEvidence && latest.scope.reviewer === operation.scope.reviewer;
+  const active = latest && sameFence(latest.from, state.current) && Date.parse(latest.expiresAt) > now.getTime();
+  const success = (entry: ReviewEntry) => ({
+    result: { status: 'current' as const, current: state.current, review: reviewReceipt(entry) },
+  });
+  if (operation.type === 'grant-reviewer') {
+    if (sameScope && (latest.decisionDigest || active)) return success(latest);
+    if (sameEvidence && (latest.decisionDigest || active)) return refused;
+    // A superseded evidence snapshot or candidate cannot be revived by a delayed retry (ABA).
+    if (reviews.some(entry => entry.evidenceDigest === operation.evidenceDigest &&
+        (!sameEvidence || entry.scope.reviewer === operation.scope.reviewer))) return refused;
+    const entry: ReviewEntry = {
+      type: 'review',
+      id: createHash('sha256').update(JSON.stringify(['review', operation.scope.target,
+        operation.evidenceDigest, operation.scope.reviewer, state.current.generation])).digest('hex'),
+      from: state.current, scope: { ...operation.scope }, evidenceDigest: operation.evidenceDigest,
+      expiresAt: new Date(now.getTime() + SUPERVISOR_REVIEW_TTL_MS).toISOString(),
+    };
+    return { ...success(entry), next: { ...state, entries: [...state.entries, entry] } };
+  }
+  if (!sameScope || !latest) return refused;
+  // Completed receipts survive controller handoff and timeout; only the current controller may retrieve/retry them.
+  if (latest.decisionDigest) {
+    if (operation.type === 'commit-review' &&
+        (operation.decisionDigest !== latest.decisionDigest || operation.reportId !== latest.reportId)) return refused;
+    if (operation.type === 'record-opinion' &&
+        (operation.opinion !== latest.opinion || operation.summary !== latest.summary)) return refused;
+    return success(latest);
+  }
+  if (!active) return refused;
+  if (operation.type === 'inspect-review') return success(latest);
+  let updated: ReviewEntry;
+  if (operation.type === 'record-opinion') {
+    if (latest.opinion) return operation.opinion === latest.opinion && operation.summary === latest.summary
+      ? success(latest) : refused;
+    updated = { ...latest, opinion: operation.opinion, summary: operation.summary };
+  } else {
+    if (!latest.opinion) return refused;
+    updated = { ...latest, reportId: operation.reportId, decisionDigest: operation.decisionDigest, decidedAt: now.toISOString() };
+  }
+  return { ...success(updated), next: { ...state, entries: state.entries.map(entry => entry === latest ? updated : entry) } };
+}
+
+function validReviewTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 }

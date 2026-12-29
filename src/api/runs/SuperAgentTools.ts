@@ -29,8 +29,11 @@ export const SUPERAGENT_ORCHESTRATION_TOOL_NAMES = new Set<string>([
 ]);
 
 export type SuperAgentOrchestrationErrorCode =
+  | 'DISPATCH_CONFLICT'
   | 'WORKSPACE_PATH_CONFLICT'
   | 'TASK_DEPENDENCIES_NOT_READY'
+  | 'REVIEW_CONFLICT'
+  | 'STALE_SUPERVISOR'
   | 'SELF_CANCELLATION_FORBIDDEN'
   | 'TASK_NOT_FOUND'
   | 'INVALID_ARGUMENT';
@@ -79,6 +82,8 @@ export interface SuperAgentToolContext {
 }
 
 export interface DispatchWorkerTaskHostInput {
+  /** Stable caller-supplied key within the parent task; required for managed dispatch. */
+  workKey?: string;
   title?: string;
   instruction: string;
   targetAgentId: string;
@@ -115,6 +120,8 @@ export interface DispatchWorkerTaskHostInput {
 
 export interface DispatchWorkerTaskResult {
   taskId: string;
+  dispatchPending?: true;
+  replayed?: true;
   runId?: string;
   threadId?: string;
   status: string;
@@ -140,7 +147,24 @@ export interface ListTasksHostInput {
   storeContext?: StoreContext;
 }
 
-export interface SuperAgentTaskProgressItem {
+interface TaskAssignment {
+  workKey?: string;
+  /** Task routing intent. A device confirms execution separately on the Run. */
+  assignedDeviceId?: string;
+}
+
+interface RunObservation {
+  runId: string;
+  status: string;
+  deliveryState?: 'pending' | 'accepted';
+  executionDeviceId?: string;
+  /** Last recorded Run heartbeat and lease boundary in Unix seconds, when provided by the runner. */
+  heartbeatAt?: number;
+  leaseExpiresAt?: number;
+  outputSummary?: string;
+}
+
+export interface SuperAgentTaskProgressItem extends TaskAssignment {
   taskId: string;
   title?: string;
   status: string;
@@ -151,11 +175,7 @@ export interface SuperAgentTaskProgressItem {
   dependsOnTaskIds?: string[];
   supersededByTaskId?: string;
   supersedesTaskId?: string;
-  latestRun?: {
-    runId: string;
-    status: string;
-    outputSummary?: string;
-  };
+  latestRun?: RunObservation;
   evidenceCount: number;
   reportCount: number;
   createdAt: number;
@@ -174,6 +194,7 @@ export interface CancelTaskRunHostInput {
   /** Current caller identifiers used to forbid self-cancellation deadlock. */
   callerRunId?: string;
   callerTaskId?: string;
+  callerThreadId?: string;
   storeContext?: StoreContext;
 }
 
@@ -215,14 +236,11 @@ export interface TaskRunApprovalSummary {
   resolvedAt?: string | number;
 }
 
-export interface TaskRunResultSnapshot {
+export interface TaskRunResultSnapshot extends TaskAssignment {
   taskId: string;
   taskStatus: string;
   title?: string;
-  latestRun?: {
-    runId: string;
-    status: string;
-    outputSummary?: string;
+  latestRun?: RunObservation & {
     error?: string;
     startedAt?: number;
     completedAt?: number;
@@ -237,6 +255,7 @@ export type ReportOutcomeValue = 'accepted' | 'rejected' | 'change_requested';
 
 export interface SubmitReviewReportHostInput {
   taskId: string;
+  reviewerRunId?: string;
   runId?: string;
   /** The Run submitting the report, whose output this counts as. */
   callerRunId?: string;
@@ -557,6 +576,13 @@ export function createSuperAgentCustomTools(
       additionalProperties: false,
       required: ['instruction'],
       properties: {
+        workKey: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          pattern: '^[A-Za-z0-9_-]{1,128}$',
+          description: 'Stable key unique within the parent task, required for managed dispatch. Reuse it for retries; use a new key with supersedesTaskId for rework. Never derive it from Run IDs or instructions or generate it automatically.',
+        },
         title: {
           type: 'string',
           minLength: 1,
@@ -639,6 +665,7 @@ export function createSuperAgentCustomTools(
         return structuredToolError('ABORTED', 'Run aborted before dispatching worker task');
       }
       const params = (rawParams ?? {}) as {
+        workKey?: string;
         title?: string;
         instruction?: string;
         targetAgentId?: string;
@@ -658,6 +685,14 @@ export function createSuperAgentCustomTools(
       const instruction = typeof params.instruction === 'string' ? params.instruction.trim() : '';
       if (!instruction) {
         return structuredToolError('INVALID_ARGUMENT', 'instruction must be a non-empty string');
+      }
+
+      const workKey = params.workKey;
+      // The strict end assertion also rejects trailing newlines, unlike a bare $.
+      if (workKey !== undefined && (
+        typeof workKey !== 'string' || !/^[A-Za-z0-9_-]{1,128}(?![\s\S])/u.test(workKey)
+      )) {
+        return structuredToolError('INVALID_ARGUMENT', 'workKey must contain 1–128 ASCII letters, digits, underscores or hyphens');
       }
 
       const workspace = params.workspace?.trim() || ctx.workspace;
@@ -716,6 +751,7 @@ export function createSuperAgentCustomTools(
 
       try {
         const result = await host.dispatchWorkerTask({
+          ...(workKey !== undefined ? { workKey } : {}),
           title: params.title?.trim() || undefined,
           instruction,
           targetAgentId,
@@ -757,7 +793,7 @@ export function createSuperAgentCustomTools(
     name: SUPERAGENT_GET_TASK_RUN_RESULT_TOOL,
     label: 'Get task run result',
     description:
-      'Read a child task and its Run output, Evidence, and Approval status. Specify runId to read that exact Run, or omit it to read the latest Run.',
+      'Read the selected or latest Run, its device receipt, recorded heartbeat, output, Evidence and Approval status. Missing heartbeats do not establish failure.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -810,7 +846,7 @@ export function createSuperAgentCustomTools(
     parameters: {
       type: 'object',
       additionalProperties: false,
-      required: ['taskId', 'verdict', 'summary'],
+      required: ['taskId', 'runId', 'reviewerRunId', 'evidenceIds', 'verdict', 'summary'],
       properties: {
         taskId: {
           type: 'string',
@@ -820,7 +856,12 @@ export function createSuperAgentCustomTools(
         runId: {
           type: 'string',
           minLength: 1,
-          description: 'Optional Run resource identifier being reviewed.',
+          description: 'Terminal Worker Run being reviewed.',
+        },
+        reviewerRunId: {
+          type: 'string',
+          minLength: 1,
+          description: 'Different Worker Run that submitted the independent opinion.',
         },
         verdict: {
           type: 'string',
@@ -834,6 +875,7 @@ export function createSuperAgentCustomTools(
         },
         evidenceIds: {
           type: 'array',
+          minItems: 1,
           items: { type: 'string', minLength: 1 },
           description: 'Referenced Evidence resource identifiers supporting this verdict.',
         },
@@ -856,6 +898,7 @@ export function createSuperAgentCustomTools(
       const params = (rawParams ?? {}) as {
         taskId?: string;
         runId?: string;
+        reviewerRunId?: string;
         verdict?: ReviewReportVerdict;
         summary?: string;
         evidenceIds?: string[];
@@ -878,16 +921,23 @@ export function createSuperAgentCustomTools(
         return structuredToolError('INVALID_ARGUMENT', 'summary must be a non-empty string');
       }
 
+      const reviewerRunId = typeof params.reviewerRunId === 'string' ? params.reviewerRunId.trim() : '';
+      const evidenceIds = normalizeStringList(params.evidenceIds) ?? [];
+      if (typeof params.runId !== 'string' || !params.runId.trim() || !reviewerRunId ||
+          reviewerRunId === params.runId.trim() || !evidenceIds.length) {
+        return structuredToolError('INVALID_ARGUMENT', 'A target Run, distinct reviewer Run and non-empty evidence are required');
+      }
       const reportOutcome = mapReviewVerdictToReportOutcome(verdict);
       const result = await host.submitReviewReport({
         taskId,
-        runId: params.runId?.trim() || undefined,
+        runId: params.runId.trim(),
+        reviewerRunId,
         callerRunId: ctx.runId,
         reviewerAgentId: ctx.agentId,
         verdict,
         reportOutcome,
         summary,
-        evidenceIds: normalizeStringList(params.evidenceIds) ?? [],
+        evidenceIds,
         findings: normalizeStringList(params.findings) ?? [],
         nextAction: params.nextAction?.trim() || undefined,
         causalChain: ctx.causalChain,
@@ -901,7 +951,7 @@ export function createSuperAgentCustomTools(
     name: SUPERAGENT_LIST_TASKS_TOOL,
     label: 'List tasks',
     description:
-      'Read-only progress ledger of tasks in the current owner scope, returning task status, ownedPaths, dependencies, supersession links, latest run summary, and evidence/report counts.',
+      'Read task assignments, work keys, owned paths, dependencies, supersession, latest Run observations and Task-wide evidence/report counts. Assignment alone does not confirm execution.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1019,6 +1069,7 @@ export function createSuperAgentCustomTools(
             : undefined,
           callerRunId: ctx.runId,
           callerTaskId: ctx.taskId,
+          callerThreadId: ctx.threadId,
           storeContext: ctx.storeContext,
         });
         return jsonToolResult({ ok: true as const, ...result });

@@ -1,3 +1,4 @@
+import { assertWorkerSpecificationLocation } from './WorkerSpecification';
 import { createHash } from 'node:crypto';
 import { TaskStatus, TaskTriggerKind } from '../tasks/schema';
 import {
@@ -27,7 +28,7 @@ export type ScheduledLocalRunReference = ScheduledLocalRunOccurrence & {
 export type RecurringLocalRunReference = ScheduledLocalRunReference & { schedule: 'cron' | 'interval' };
 
 export interface ScheduledLocalRunReceipt extends LocalRunDispatchReceipt {
-  projection: Pick<LocalRunProjectionSeed, 'thread' | 'workspace' | 'runner' | 'createdAt'>;
+  projection: Pick<LocalRunProjectionSeed, 'thread' | 'workspace' | 'runner' | 'createdAt' | 'specification'>;
 }
 
 export type EventLocalRunReference = Extract<ScheduledLocalRunReference, { schedule: 'event' }>;
@@ -241,12 +242,19 @@ export function projectPendingManualLocalRun(
 
 function scheduledLocalRunProjection(
   reference: Pick<ScheduledLocalRunReference, 'scheduledFor'>,
-  task: Pick<TaskRecordData, 'thread' | 'workspace' | 'runner'>,
-  scope: Pick<RunProjectionScope, 'podIri'>,
+  task: Pick<TaskRecordData, 'thread' | 'workspace' | 'runner' | 'specification' | 'metadata'>,
+  scope: Pick<RunProjectionScope, 'podIri' | 'deviceId'>,
 ): ScheduledLocalRunReceipt['projection'] {
+  if (task.specification !== undefined) {
+    assertWorkerSpecificationLocation(task.specification, task.workspace, scope.podIri);
+    if (task.runner !== 'pi:pi' || taskExecutionDevice(task) !== scope.deviceId) {
+      throw new Error('Specification tracking requires the Pi execution device');
+    }
+  }
   return {
     thread: resolveDataResource(scope.podIri, task.thread), workspace: task.workspace,
     runner: task.runner, createdAt: reference.scheduledFor,
+    ...(task.specification !== undefined && { specification: task.specification }),
   };
 }
 

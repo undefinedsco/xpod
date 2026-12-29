@@ -1,15 +1,16 @@
+import { isSpecificationAcknowledged, readRunSpecification, sameSpecificationVersion } from '@undefineds.co/models';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getLoggerFor } from 'global-logger-factory';
 import type { ChatKitStore, StoreContext } from '../chatkit/store';
-import { EvidenceKind, ReportKind, ReportStatus } from '../chatkit/schema';
+import { EvidenceKind, ReportKind } from '../chatkit/schema';
+import { commitIndependentReview, currentReviewEvidence, isCurrentReview } from './IndependentReview';
 import {
   extractAssistantMessageText,
   nowTimestamp,
   toThreadRef,
-  type AssistantMessageItem,
   type ClientToolCallItem,
 } from '../chatkit/types';
 import {
@@ -36,6 +37,7 @@ import {
   type CausalChain,
 } from './CausalChain';
 import { cancelRun } from './RunCancellation';
+import { stableWorkerDispatch } from './WorkerDispatchIdentity';
 import type { LocalWorkerMessageRequest } from './LocalWorkerMessageTransport';
 import type {
   SupervisorControlInput,
@@ -44,6 +46,7 @@ import type {
   SupervisorFence,
   SupervisorWorkerMessageInput,
 } from './SuperAgentControl';
+import { supervisorInstance } from './SuperAgentControl';
 import type { CustomToolsResolver, RunFinishedEventData } from './RunExecutionBackend';
 import { buildRunFinishedEvent, prepareReverseWakeFromRunFinished, type ReverseWakeRequest } from './RunFinishedEvent';
 import { sharedRunActivity, type RunActivityRegistry } from './RunActivityRegistry';
@@ -76,6 +79,11 @@ import {
   type TaskRunEvidenceSummary,
   type TaskRunResultSnapshot,
 } from './SuperAgentTools';
+
+interface ControllerAuthority {
+  scope: Omit<SupervisorControlInput, 'operation'>;
+  fence: SupervisorFence;
+}
 
 export type SuperAgentHostStore<TContext = StoreContext> = ChatKitStore<TContext> & RunStore<TContext> & TaskStore<TContext> & {
   applySuperAgentControl?(input: SupervisorControlInput, context: TContext): Promise<SupervisorControlResult>;
@@ -223,7 +231,22 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     return this.store.admitSuperAgentWorkerMessage(input, context);
   }
 
-  public async dispatchWorkerTask(input: DispatchWorkerTaskHostInput): Promise<DispatchWorkerTaskResult> {
+  private async requireCurrentController(
+    { scope, fence }: ControllerAuthority, callerRunId: string | undefined, context: TContext,
+    code: 'DISPATCH_CONFLICT' | 'STALE_SUPERVISOR',
+  ): Promise<void> {
+    const state = await this.applyControllerOperation({ ...scope, operation: { type: 'read' } }, context);
+    if (state.status !== 'current' || state.expired || state.recoveryPending || !callerRunId ||
+        fence.instanceId !== supervisorInstance(callerRunId) ||
+        state.current?.instanceId !== fence.instanceId || state.current.generation !== fence.generation) {
+      throw new SuperAgentOrchestrationError(code, 'A live, reconciled controller of the same generation is required');
+    }
+  }
+
+  public async dispatchWorkerTask(
+    input: DispatchWorkerTaskHostInput,
+    authority?: ControllerAuthority,
+  ): Promise<DispatchWorkerTaskResult> {
     if (input.executionDeviceId !== undefined && input.waitForCompletion) {
       throw new Error('A placed Worker must be dispatched in the background');
     }
@@ -241,7 +264,10 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     const supersedesTaskId = nonEmptyString(input.supersedesTaskId);
 
     const baseContext = this.requireStoreContext(input.storeContext as TContext | undefined, 'dispatchWorkerTask');
-    const parentTask = await this.tryLoadParentTask(input.parentTaskId, input.parentRunId, baseContext);
+    let parentTask = await this.tryLoadParentTask(input.parentTaskId, input.parentRunId, baseContext);
+    if (parentTask && this.store.loadCommittedTask) {
+      parentTask = await this.store.loadCommittedTask(parentTask.id, baseContext);
+    }
     if (input.executionDeviceId !== undefined && (!parentTask || !this.isTaskWithinOwnerScope(parentTask, baseContext))) {
       throw new SuperAgentOrchestrationError('TASK_NOT_FOUND', 'Placed Worker requires an authorized parent Task');
     }
@@ -249,6 +275,80 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       ? await this.tryLoadRun(input.parentRunId, baseContext)
       : undefined;
     const effectiveParentTaskId = input.parentTaskId ?? parentTask?.id;
+    const scope = authority?.scope ?? (input.parentTaskId && input.parentThreadId && parentTask
+      ? { taskId: parentTask.id, threadId: input.parentThreadId } : undefined);
+    const fence = authority?.fence ?? (scope ? await this.readControllerFence(scope, baseContext) : undefined);
+    const work = stableWorkerDispatch({ ...input, parentTaskId: effectiveParentTaskId });
+    if (fence && !work) {
+      throw new SuperAgentOrchestrationError('INVALID_ARGUMENT', 'Managed dispatch requires a stable workKey');
+    }
+    if (work && (!parentTask || !this.isTaskWithinOwnerScope(parentTask, baseContext))) {
+      throw new SuperAgentOrchestrationError('TASK_NOT_FOUND', 'Stable work requires an authorized parent Task');
+    }
+    const controller = input.parentRunId && supervisorInstance(input.parentRunId);
+    const sameController = (current?: SupervisorFence) => fence && current &&
+      current.generation === fence.generation && current.instanceId === fence.instanceId && fence.instanceId === controller;
+    if (fence && !sameController(fence)) {
+      throw new SuperAgentOrchestrationError('DISPATCH_CONFLICT', 'The SuperAgent ownership generation has changed');
+    }
+    if (work && supersedesTaskId && sameTaskRefId(work.taskId, supersedesTaskId)) {
+      throw new SuperAgentOrchestrationError('DISPATCH_CONFLICT', 'Rework requires a new workKey',
+        { conflictingTaskId: work.taskId });
+    }
+    const specification = parentTask?.specification;
+    const rawParentRunner = parentTask?.runner?.trim();
+    const inheritedWorkerRunner = rawParentRunner && !rawParentRunner.startsWith('acp:') ? rawParentRunner : undefined;
+    const effectiveRunner = input.runner?.trim() || inheritedWorkerRunner || this.options.defaultWorkerRunner?.trim() || 'pi:pi';
+    let checkWorkerAdmission: (() => Promise<void>) | undefined;
+    if (specification !== undefined) {
+      if (!parentTask || !this.isTaskWithinOwnerScope(parentTask, baseContext)
+        || parentTask.workspace !== input.workspace || effectiveRunner !== 'pi:pi'
+        || !input.executionDeviceId?.trim() || !input.parentRunId
+        || !this.store.loadCommittedTask || !this.store.loadCommittedRun || !this.store.syncWorkerSpecification) {
+        throw new Error('Specification Workers require a bound parent, a selected device and the pi:pi runtime');
+      }
+      const original = await this.store.loadCommittedRun(input.parentRunId, baseContext);
+      const version = readRunSpecification(original);
+      const identity = (task: TaskRecordData) => JSON.stringify([
+        task.id, task.thread, task.workspace, task.runner, task.specification, task.status,
+        task.authBinding, taskExecutionDevice(task), task.metadata?.agentRole, task.metadata?.superseded,
+      ]);
+      const originalIdentity = identity(parentTask);
+      const validRun = (run: RunRecordData) => run.id === input.parentRunId && run.task === parentTask.id
+        && run.thread === parentTask.thread && run.workspace === parentTask.workspace && run.runner === 'pi:pi'
+        && run.status === RunStatus.RUNNING && run.cancelRequestedAt === undefined && run.deliveryState === 'accepted'
+        && Boolean(run.executionAttemptId?.trim()) && Boolean(run.executionDeviceId?.trim())
+        && run.executionDeviceId === taskExecutionDevice(parentTask)
+        && run.executionAttemptId === original.executionAttemptId && run.executionDeviceId === original.executionDeviceId;
+      if (!version || !isSpecificationAcknowledged(version) || version.specification !== specification
+        || !validRun(original) || parentTask.status !== TaskStatus.ACTIVE
+        || parentTask.metadata?.agentRole !== 'superagent' || parentTask.metadata.superseded === true) {
+        throw new SuperAgentOrchestrationError('DISPATCH_CONFLICT', 'The active parent must acknowledge the specification before dispatch');
+      }
+      checkWorkerAdmission = async () => {
+        const currentTask = await this.store.loadCommittedTask!(parentTask.id, baseContext);
+        const currentRun = await this.store.loadCommittedRun!(original.id, baseContext);
+        if (identity(currentTask) !== originalIdentity || !validRun(currentRun)
+          || !sameSpecificationVersion(version, readRunSpecification(currentRun))) {
+          throw new SuperAgentOrchestrationError('DISPATCH_CONFLICT', 'The parent assignment or specification changed before dispatch');
+        }
+        const observed = await this.store.syncWorkerSpecification!(baseContext, {
+          runId: original.id, taskId: parentTask.id, attemptId: original.executionAttemptId!,
+          deviceId: original.executionDeviceId!, specification, purpose: 'review',
+        });
+        const committedTask = await this.store.loadCommittedTask!(parentTask.id, baseContext);
+        const committedRun = await this.store.loadCommittedRun!(original.id, baseContext);
+        const committedVersion = readRunSpecification(committedRun);
+        if (!observed.acknowledged || !isSpecificationAcknowledged(observed.version)
+          || !sameSpecificationVersion(version, observed.version) || !committedVersion
+          || !isSpecificationAcknowledged(committedVersion) || !sameSpecificationVersion(version, committedVersion)
+          || identity(committedTask) !== originalIdentity || !validRun(committedRun)) {
+          throw new SuperAgentOrchestrationError('DISPATCH_CONFLICT', 'The original parent specification is no longer acknowledged');
+        }
+      };
+      await checkWorkerAdmission();
+    }
+
 
     let allTasks: TaskRecordData[] | undefined;
     const loadAllTasks = async (): Promise<TaskRecordData[]> => {
@@ -326,6 +426,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       const tasks = await loadAllTasks();
       const targetWorkspace = normalizeWorkspaceRef(input.workspace);
       for (const sibling of tasks) {
+        if (work && sameTaskRefId(sibling.id, work.taskId)) continue;
         if (!this.isTaskWithinOwnerScope(sibling, baseContext)) {
           continue;
         }
@@ -371,15 +472,17 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     const executionContext = await this.resolveBoundExecutionContext(resolvedBinding, baseContext);
     this.options.contextRecorder?.(executionContext);
 
-    if (supersededTarget) {
+    const cancelReplacedWork = async () => {
+      if (!supersededTarget) return;
       await this.cancelTaskRun({
         taskId: supersededTarget.id,
         reason: `Superseded by replacement worker task (${input.title?.trim() || input.targetAgentId})`,
         callerTaskId: effectiveParentTaskId,
         callerRunId: input.parentRunId,
         storeContext: baseContext,
-      });
-    }
+      }, scope && fence ? { scope, fence } : undefined);
+    };
+    if (!work) await cancelReplacedWork();
 
     const parentBudget = readBudgetLimits(parentTask?.metadata?.budget);
     const inheritedBudget = clampInheritedBudget(parentBudget, input.budget);
@@ -391,9 +494,6 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       ...SUPERAGENT_ORCHESTRATION_TOOL_NAMES,
     ]));
 
-    const rawParentRunner = parentTask?.runner?.trim();
-    const inheritedWorkerRunner = rawParentRunner && !rawParentRunner.startsWith('acp:') ? rawParentRunner : undefined;
-    const effectiveRunner = input.runner?.trim() || inheritedWorkerRunner || this.options.defaultWorkerRunner?.trim() || 'pi:pi';
     const parsedRunner = parseRunnerReference(effectiveRunner);
     // Vendor-managed ACP executors (e.g. `acp:agy`, `acp:claude`, `acp:codex`)
     // own their live model catalogs via `session/new`. Do not resolve their
@@ -427,10 +527,15 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       }
     }
 
-    const instruction = input.executionDeviceId === undefined ? input.instruction : [
+    let instruction = input.executionDeviceId === undefined ? input.instruction : [
       input.instruction,
       'At work boundaries, call read_worker_messages to check for questions for this Run.',
       'Use reply_worker_message with the received message ID, then continue your original task.',
+    ].join('\n');
+    if (specification !== undefined) instruction += [
+      '', `The authoritative specification is ${specification}.`,
+      'Before editing, call read_worker_specification, read the complete document, then acknowledge_worker_specification with its exact specEtag and specRevision.',
+      'At work boundaries read it again; if the version changes, read and acknowledge the new version before continuing.',
     ].join('\n');
     const prompt = this.buildWorkerPrompt(instruction, input.contextRefs, ownedPaths);
     const background = input.waitForCompletion !== undefined
@@ -441,7 +546,29 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       : 'superagent';
 
     const taskService = this.getTaskServiceFn();
+    const admission = work && scope && fence ? { scope, fence, actionId: work.actionId, digest: work.digest } : undefined;
+    // Existing Tasks are read first by TaskService. A conflicting replay must not
+    // reserve the action key and block a later retry of the original request.
+    let admitted = false;
+    const verifyDispatch = admission && (async () => {
+      const result = await this.applyControllerOperation({
+        ...admission.scope, operation: admitted
+          ? { type: 'verify', action: 'dispatch', actionId: admission.actionId, digest: admission.digest }
+          : { type: 'admit', action: 'dispatch', from: admission.fence,
+              actionId: admission.actionId, digest: admission.digest },
+      }, baseContext);
+      const accepted = admitted ? result.status === 'verified' : result.status === 'admitted' || result.status === 'duplicate';
+      if (!accepted || !sameController(result.current)) {
+        throw new SuperAgentOrchestrationError('DISPATCH_CONFLICT', 'The dispatch differs from its admission or lost control',
+          { conflictingTaskId: work?.taskId });
+      }
+      admitted = true;
+    });
+    await checkWorkerAdmission?.();
     const created = await taskService.createTask({
+      ...(work && { workKey: work.workKey, workDigest: work.digest, idempotencyKey: work.actionId,
+        verifyDispatch, beforeWorkerStart: supersededTarget ? cancelReplacedWork : undefined }),
+      ...(specification !== undefined && { specification, checkWorkerAdmission }),
       title: input.title?.trim() || `Worker task (${input.targetAgentId})`,
       prompt,
       workspace: input.workspace,
@@ -473,8 +600,17 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       },
     }, executionContext);
 
-    if (supersededTarget) {
+    if (created.replayed) await checkWorkerAdmission?.();
+
+    if (admission && created.replayed) {
+      // An existing Task returns without reserving the key. Check the current
+      // lease at receipt time, including replays that raced a controller change.
+      await this.requireCurrentController(admission, input.parentRunId, baseContext, 'DISPATCH_CONFLICT');
+    }
+
+    if (supersededTarget && !created.replayed) {
       const latestOld = await this.tryLoadTask(supersededTarget.id, baseContext) ?? supersededTarget;
+      if (verifyDispatch) await verifyDispatch();
       await this.store.saveTask({
         ...latestOld,
         metadata: {
@@ -486,9 +622,19 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       }, baseContext);
     }
 
+    if (admission && admitted && !created.dispatchPending) {
+      // The Task now holds the durable work binding. A lost completion receipt
+      // can leave the action pending, but must not cause the Worker to run again.
+      await this.applyControllerOperation({
+        ...admission.scope, operation: { type: 'complete-action', action: 'dispatch',
+          actionId: admission.actionId, digest: admission.digest },
+      }, baseContext);
+    }
     (this.options.activity ?? sharedRunActivity).recordOutput(input.parentRunId);
     return {
       taskId: created.task.id,
+      ...(created.replayed && { replayed: true }),
+      ...(created.dispatchPending && { dispatchPending: true }),
       ...(created.run?.id ? { runId: created.run.id } : {}),
       threadId: created.task.thread,
       status: created.run?.status ?? created.task.status,
@@ -503,14 +649,17 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
   public async getTaskRunResult(input: GetTaskRunResultHostInput): Promise<TaskRunResultSnapshot> {
     const context = this.requireStoreContext(input.storeContext as TContext | undefined, 'getTaskRunResult');
     const task = await this.store.loadTask(input.taskId, context);
+    if (!this.isTaskWithinOwnerScope(task, context)) {
+      throw new SuperAgentOrchestrationError('TASK_NOT_FOUND', 'Task not found in this owner scope');
+    }
 
     const targetRun = await this.resolveTargetRun(task, input.runId, context);
     const outputSummary = targetRun
       ? await this.extractRunOutputSummary(task, targetRun, context)
       : undefined;
 
-    const evidences = await this.loadEvidencesForTask(task.id, input.runId, context);
-    const approvals = await this.loadApprovalsForTask(task, targetRun, context);
+    const evidences = targetRun ? await this.loadEvidencesForTask(task.id, targetRun.id, context) : [];
+    const approvals = targetRun ? await this.loadApprovalsForTask(task, targetRun, context) : [];
 
     let runCausalChain: CausalChain | undefined;
     if (targetRun?.metadata?.causalChain !== undefined) {
@@ -524,12 +673,12 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     return {
       taskId: task.id,
       taskStatus: task.status,
+      ...taskAssignment(task),
       ...(task.title ? { title: task.title } : {}),
       ...(targetRun
         ? {
           latestRun: {
-            runId: targetRun.id,
-            status: targetRun.status,
+            ...runObservation(targetRun),
             ...(outputSummary ? { outputSummary } : {}),
             ...(targetRun.error ? { error: targetRun.error } : {}),
             ...(targetRun.startedAt !== undefined ? { startedAt: targetRun.startedAt } : {}),
@@ -545,68 +694,18 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
 
   public async submitReviewReport(input: SubmitReviewReportHostInput): Promise<SubmitReviewReportResult> {
     const context = this.requireStoreContext(input.storeContext as TContext | undefined, 'submitReviewReport');
-    if (typeof this.store.saveReport !== 'function') {
-      throw new Error('Configured ChatKitStore does not support Report persistence');
-    }
-
-    const taskId = nonEmptyString(input.taskId);
-    if (!taskId) {
-      throw new SuperAgentOrchestrationError('INVALID_ARGUMENT', 'taskId must be a non-empty string');
-    }
-
-    const task = await this.tryLoadTask(taskId, context)
-      ?? (await this.store.listTasks({}, context)).find((candidate) => sameTaskRefId(candidate.id, taskId));
-    if (!task || !this.isTaskWithinOwnerScope(task, context)) {
-      throw new SuperAgentOrchestrationError(
-        'TASK_NOT_FOUND',
-        `Task not found in current owner scope: ${taskId}`,
-      );
-    }
-
-    let runId = input.runId?.trim() || undefined;
-    if (!runId) {
-      const latest = (await this.store.listRuns({ task: task.id, limit: 1 }, context))[0];
-      runId = latest?.id;
-    }
-
-    const now = new Date();
-    const saved = await this.store.saveReport(context, {
-      reportKind: ReportKind.REVIEW,
-      status: ReportStatus.PUBLISHED,
-      outcome: input.reportOutcome,
-      about: task.id,
-      task: task.id,
-      ...(runId ? { run: runId } : {}),
-      ...(task.thread ? { thread: task.thread } : {}),
-      evidence: input.evidenceIds,
-      summary: input.summary,
-      reviewer: toAgentActorUri(input.reviewerAgentId),
-      actor: toAgentActorUri(input.reviewerAgentId),
-      publishedAt: now,
-      createdAt: now,
-      updatedAt: now,
-      metadata: {
-        reviewerAgentId: input.reviewerAgentId,
-        verdict: input.verdict,
-        findings: input.findings,
-        ...(input.nextAction ? { nextAction: input.nextAction } : {}),
-        causalChain: input.causalChain,
-      },
-    });
-
+    const result = await commitIndependentReview(this.store, context, input, toAgentActorUri);
     if (input.callerRunId) (this.options.activity ?? sharedRunActivity).recordOutput(input.callerRunId);
-    return {
-      reportId: saved.id,
-      taskId: task?.id ?? input.taskId,
-      ...(saved.run ?? runId ? { runId: saved.run ?? runId } : {}),
-      verdict: input.verdict,
-      reportOutcome: input.reportOutcome,
-      summary: saved.summary,
-      evidenceIds: saved.evidence,
-      findings: input.findings,
-      ...(input.nextAction ? { nextAction: input.nextAction } : {}),
-      createdAt: saved.createdAt.toISOString(),
-    };
+    return result;
+  }
+
+  public readReviewEvidence(taskId: string, runId: string, context: TContext) {
+    return currentReviewEvidence(this.store, context, runId, taskId);
+  }
+
+  public async currentReview(reportId: string, context: TContext) {
+    const report = await this.store.getReport?.(context, reportId);
+    return report && await isCurrentReview(this.store, context, report) ? report : undefined;
   }
 
   public async listTasks(input: ListTasksHostInput): Promise<ListTasksResult> {
@@ -649,6 +748,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
 
     const reportCountByTask = new Map<string, number>();
     for (const report of allReports) {
+      if (report.reportKind === ReportKind.REVIEW && !await isCurrentReview(this.store, context, report)) continue;
       if (!report.task) {
         continue;
       }
@@ -710,6 +810,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
         taskId: task.id,
         ...(task.title ? { title: task.title } : {}),
         status: task.status,
+        ...taskAssignment(task),
         ...(agentId ? { agentId } : {}),
         ...(agentRole ? { agentRole } : {}),
         ...(parentTaskId ? { parentTaskId } : {}),
@@ -720,8 +821,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
         ...(latestRun
           ? {
             latestRun: {
-              runId: latestRun.id,
-              status: latestRun.status,
+              ...runObservation(latestRun),
               ...(outputSummary ? { outputSummary } : {}),
             },
           }
@@ -739,7 +839,9 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     };
   }
 
-  public async cancelTaskRun(input: CancelTaskRunHostInput): Promise<CancelTaskRunResult> {
+  public async cancelTaskRun(
+    input: CancelTaskRunHostInput, authority?: ControllerAuthority,
+  ): Promise<CancelTaskRunResult> {
     const context = this.requireStoreContext(input.storeContext as TContext | undefined, 'cancelTaskRun');
     const taskId = nonEmptyString(input.taskId);
     const reason = nonEmptyString(input.reason);
@@ -765,6 +867,18 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       );
     }
 
+    // HTTP passes the generation admitted before the Task lookup. Direct tools
+    // supply their own calling context; their arguments cannot choose a fence.
+    const threadId = input.callerThreadId ?? nonEmptyString(task.metadata?.parentThreadId);
+    let controller = authority;
+    if (!controller && input.callerTaskId && threadId) {
+      const scope = { taskId: input.callerTaskId, threadId };
+      const fence = await this.readControllerFence(scope, context);
+      if (fence) controller = { scope, fence };
+    }
+    const beforeCommit = controller
+      ? this.requireCurrentController.bind(this, controller, input.callerRunId, context, 'STALE_SUPERVISOR')
+      : undefined;
     const runs = await this.store.listRuns({ task: task.id }, context);
     if (input.callerRunId && runs.some((run) => run.id === input.callerRunId)) {
       throw new SuperAgentOrchestrationError(
@@ -778,11 +892,13 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
     for (const run of runs) {
       if (['queued', 'running', 'waiting_input', 'waiting_runner'].includes(run.status)) {
         await cancelRunFn({
+          beforeCommit,
           store: this.store,
           runId: run.id,
           context,
           resourceIri: (record) => record.id,
         });
+        if (beforeCommit && this.options.emitRunCancel) await beforeCommit();
         await this.options.emitRunCancel?.(run.id);
         cancelledRunIds.push(run.id);
       }
@@ -808,6 +924,7 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       },
       updatedAt: nowTimestamp(),
     };
+    if (beforeCommit) await beforeCommit();
     await this.store.saveTask(updatedTask, context);
 
     return {
@@ -1392,29 +1509,17 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
       try {
         const item = await this.store.loadItem(threadRef, assistantItemId, context);
         if (item.type === 'assistant_message') {
-          const text = extractAssistantMessageText((item as AssistantMessageItem).content).trim();
+          const text = extractAssistantMessageText(item.content).trim();
           if (text) {
             return text;
           }
         }
       } catch {
-        // Fall through to thread item scan / run steps.
+        // The referenced item may have been pruned. Run steps retain the exact binding.
       }
     }
 
-    try {
-      const items = await this.store.loadThreadItems(threadRef, undefined, 200, 'desc', context);
-      const latestAssistant = items.data.find((item): item is AssistantMessageItem => item.type === 'assistant_message');
-      if (latestAssistant) {
-        const text = extractAssistantMessageText(latestAssistant.content).trim();
-        if (text) {
-          return text;
-        }
-      }
-    } catch {
-      // Fall through to run steps.
-    }
-
+    // A Thread can contain multiple attempts. Its latest message cannot prove this Run's output.
     try {
       const steps = await this.store.loadRunSteps(run.id, context);
       const deltaText = steps
@@ -1437,16 +1542,13 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
 
   private async loadEvidencesForTask(
     taskId: string,
-    runId: string | undefined,
+    runId: string,
     context: TContext,
   ): Promise<TaskRunEvidenceSummary[]> {
     if (typeof this.store.listEvidence !== 'function') {
       return [];
     }
-    const records = await this.store.listEvidence(context, {
-      taskId,
-      ...(runId ? { runId } : {}),
-    });
+    const records = await this.store.listEvidence(context, { taskId, runId });
     return records.map((record) => ({
       id: record.id,
       evidenceKind: record.evidenceKind,
@@ -1459,26 +1561,28 @@ export class SuperAgentHost<TContext extends StoreContext = StoreContext> implem
 
   private async loadApprovalsForTask(
     task: TaskRecordData,
-    run: RunRecordData | undefined,
+    run: RunRecordData,
     context: TContext,
   ): Promise<TaskRunApprovalSummary[]> {
-    const threadId = task.thread || run?.thread;
+    const threadId = run.thread || task.thread;
     if (!threadId) {
       return [];
     }
 
+    const waitingTool = run.metadata?.waitingTool as { itemId?: string; approval?: string } | undefined;
     let items: ClientToolCallItem[];
     try {
       const page = await this.store.loadThreadItems(toThreadRef({ thread_id: threadId }), undefined, 200, 'asc', context);
       items = page.data.filter((item): item is ClientToolCallItem =>
         item.type === 'client_tool_call'
         && item.name === 'request_approval'
-        && (!run || !item.metadata?.runId || item.metadata.runId === run.id));
+        // Only the exact waiting item can link a checkpoint that has no Run id.
+        && (item.metadata?.runId === run.id
+          || (item.metadata?.runId === undefined && item.id === waitingTool?.itemId)));
     } catch {
       return [];
     }
 
-    const waitingTool = run?.metadata?.waitingTool as { itemId?: string; approval?: string } | undefined;
     const summaries: TaskRunApprovalSummary[] = [];
 
     for (const item of items) {
@@ -1609,6 +1713,25 @@ function parseJsonRecord(value: string | undefined): Record<string, unknown> | u
 
 function cutText(value: string, maxLength: number): string {
   return value.length > maxLength ? value.slice(0, maxLength) : value;
+}
+
+function taskAssignment(task: TaskRecordData) {
+  const assignedDeviceId = taskExecutionDevice(task);
+  return {
+    ...(task.workKey && { workKey: task.workKey }),
+    ...(assignedDeviceId && { assignedDeviceId }),
+  };
+}
+
+/** Preserve observations without inferring liveness or exposing private execution credentials. */
+function runObservation(run: RunRecordData) {
+  return {
+    runId: run.id, status: run.status,
+    ...(run.deliveryState && { deliveryState: run.deliveryState }),
+    ...(run.executionDeviceId && { executionDeviceId: run.executionDeviceId }),
+    ...(run.heartbeatAt !== undefined && { heartbeatAt: run.heartbeatAt }),
+    ...(run.leaseExpiresAt !== undefined && { leaseExpiresAt: run.leaseExpiresAt }),
+  };
 }
 
 function nonEmptyString(value: unknown): string | undefined {

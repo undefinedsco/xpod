@@ -1,6 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { getLoggerFor } from 'global-logger-factory';
 import { InMemoryStore, type StoreContext } from '../../src/api/chatkit/store';
-import { TaskService } from '../../src/api/tasks/TaskService';
+import { TaskService, type TaskServiceOptions } from '../../src/api/tasks/TaskService';
+import { TaskMaterializer } from '../../src/api/tasks/TaskMaterializer';
+import { cancelRun } from '../../src/api/runs/RunCancellation';
 import { TaskAuthBindingService } from '../../src/api/tasks/TaskAuthBinding';
 import { TaskStatus, TaskTriggerKind } from '../../src/api/tasks/schema';
 import { RunStepType, RunStatus } from '../../src/api/runs/schema';
@@ -355,6 +358,24 @@ describe('Task service Run materialization', () => {
     expect(reloaded.status).toBe(TaskStatus.ACTIVE);
   });
 
+  it.each([undefined, 'other-device'])('refuses a protected invocation without its exact scheduled device (%s)', async resolved => {
+    const store = new InMemoryStore<StoreContext>();
+    const backend = new RecordingRunBackend();
+    const deliver = vi.fn(async () => { throw new Error('unexpected delivery'); });
+    const service = new TaskService({ store, executionBackend: backend, bindExecutionDevice: async () => true,
+      localInlineDeviceId: 'fixture-mini', resolveScheduledDevice: async () => resolved ? { deviceId: resolved, deliver } : undefined });
+    const context = { userId: 'u1', auth: { type: 'solid' as const, webId: 'http://localhost/alice/profile/card#me',
+      clientId: 'fixture-client', clientSecret: 'fixture-secret' } };
+    const authBinding = await createTaskAuthBinding(store, context);
+    const { task } = await service.createTask({ prompt: 'Review', workspace: workspaceRef, runner: 'pi:pi',
+      triggerKind: TaskTriggerKind.INTERVAL, intervalSeconds: 3600, executionDeviceId: 'fixture-mini', authBinding }, context);
+    await expect(service.runNow(task.id, context, { id: 'request', at: 100, requireDeviceBound: true }))
+      .rejects.toThrow('registered execution device');
+    expect(deliver).not.toHaveBeenCalled();
+    expect(backend.inputs).toEqual([]);
+    expect(await store.listRuns({ task: task.id }, context)).toEqual([]);
+  });
+
   it('refuses a manual run of an assigned Task when no approved device resolves', async () => {
     const store = new InMemoryStore<StoreContext>();
     const backend = new RecordingRunBackend();
@@ -403,10 +424,12 @@ describe('Task service Run materialization', () => {
 
 
 describe('Task first-checkpoint failure diagnostics', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
   const context = { userId: 'u1', auth: { type: 'solid' as const, webId: 'https://pod.test/alice/profile/card#me', clientId: 'client', clientSecret: 'secret' } };
   async function prepare(store: InMemoryStore<StoreContext>, backend: RunExecutionBackend,
-    contextRetriever?: { retrieve: () => Promise<undefined> }) {
-    const service = new TaskService({ store, executionBackend: backend, contextRetriever });
+    contextRetriever?: { retrieve: () => Promise<undefined> },
+    options: Pick<TaskServiceOptions<StoreContext>, 'onRunFinished'> = {}) {
+    const service = new TaskService({ store, executionBackend: backend, contextRetriever, ...options });
     const authBinding = await createTaskAuthBinding(store, context);
     const { task } = await service.createTask({ prompt: 'private prompt', workspace: workspaceRef,
       runner: 'pi:codex', triggerKind: TaskTriggerKind.INTERVAL, intervalSeconds: 3600, authBinding }, context);
@@ -458,9 +481,12 @@ describe('Task first-checkpoint failure diagnostics', () => {
     await vi.waitFor(async () => expect((await load(accepted.run.id, context)).status).toBe('failed'));
     expect((await load(accepted.run.id, context)).metadata?.failureDiagnostic).toEqual({ code: 'TASK_STATE_READ_ERROR', stage: 'read_current_run', status: 'failed' });
   });
-  it('records a deferred ONCE terminal Task save at its actual boundary', async () => {
+  it('reports a deferred ONCE Task persistence failure without rewriting its committed completed Run', async () => {
     const store = new InMemoryStore<StoreContext>();
-    const { service, task } = await prepare(store, new RecordingRunBackend());
+    const logger = getLoggerFor(TaskMaterializer.prototype);
+    const log = vi.spyOn(logger, 'error').mockReturnValue(logger);
+    const onRunFinished = vi.fn();
+    const { service, task } = await prepare(store, new RecordingRunBackend(), undefined, { onRunFinished });
     task.triggerKind = TaskTriggerKind.ONCE;
     await store.saveTask(task, context);
     let reject!: (error: Error) => void;
@@ -471,21 +497,38 @@ describe('Task first-checkpoint failure diagnostics', () => {
       if (value.status === TaskStatus.COMPLETED) { entered = true; await pending; }
       else await saveTask(value, ctx);
     });
+    const finish = vi.spyOn(store, 'finishOwnedRun');
     const accepted = await service.runNow(task.id, context);
     await vi.waitFor(() => expect(entered).toBe(true));
+    const committed = await store.loadRun(accepted.run.id, context);
+    expect(committed.status).toBe(RunStatus.COMPLETED);
+
     reject(new Error('private terminal Task persistence'));
-    await vi.waitFor(async () => expect((await store.loadRun(accepted.run.id, context)).status).toBe('failed'));
-    expect((await store.loadRun(accepted.run.id, context)).metadata?.failureDiagnostic).toEqual({ code: 'TASK_BACKGROUND_ERROR', stage: 'save_task_terminal', status: 'failed' });
+
+    await vi.waitFor(() => expect(log).toHaveBeenCalledOnce());
+    expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({
+      event: 'xpod.task-persistence-error', runId: accepted.run.id,
+      stage: 'save_task_terminal', status: RunStatus.COMPLETED, outcomeCommitted: true,
+    });
+    expect(log.mock.calls[0][0]).not.toContain('private terminal');
+    expect(await store.loadRun(accepted.run.id, context)).toEqual(committed);
+    expect(committed.metadata?.failureDiagnostic).toBeUndefined();
+    expect((await store.loadTask(task.id, context)).status).toBe(TaskStatus.ACTIVE);
+    expect(finish).toHaveBeenCalledOnce();
+    expect(onRunFinished).toHaveBeenCalledOnce();
+    expect(onRunFinished).toHaveBeenCalledWith(expect.objectContaining({ runId: accepted.run.id, status: RunStatus.COMPLETED }), context);
   });
-  it('records a deferred cancelled assistant save without changing cancellation', async () => {
+
+  it('reports a deferred assistant persistence failure and emits the committed cancellation once', async () => {
     const store = new InMemoryStore<StoreContext>();
-    const { service, task } = await prepare(store, new RecordingRunBackend());
-    const saveRun = store.saveRun.bind(store);
-    let finalSaved = false;
-    vi.spyOn(store, 'saveRun').mockImplementation(async (value, ctx) => {
-      if (value.status === 'running') { value.status = 'cancelled'; value.cancelRequestedAt = Date.now() / 1000; }
-      await saveRun(value, ctx);
-      if (value.metadata?.failureDiagnostic) finalSaved = true;
+    const logger = getLoggerFor(TaskMaterializer.prototype);
+    const log = vi.spyOn(logger, 'error').mockReturnValue(logger);
+    const onRunFinished = vi.fn();
+    const { service, task } = await prepare(store, new RecordingRunBackend(), undefined, { onRunFinished });
+    const commit = store.finishOwnedRun.bind(store);
+    const finish = vi.spyOn(store, 'finishOwnedRun').mockImplementation(async (proposed, owner, ctx) => {
+      await cancelRun({ store, runId: proposed.id, context: ctx, resourceIri: run => run.id });
+      return commit(proposed, owner, ctx);
     });
     let reject!: (error: Error) => void;
     let entered = false;
@@ -493,28 +536,78 @@ describe('Task first-checkpoint failure diagnostics', () => {
     vi.spyOn(store, 'saveItem').mockImplementation(async () => { entered = true; await pending; });
     const accepted = await service.runNow(task.id, context);
     await vi.waitFor(() => expect(entered).toBe(true));
+    const committed = await store.loadRun(accepted.run.id, context);
+    expect(committed.status).toBe(RunStatus.CANCELLED);
+
     reject(new Error('private cancelled assistant persistence'));
-    await vi.waitFor(() => expect(finalSaved).toBe(true));
-    const final = await store.loadRun(accepted.run.id, context);
-    expect(final.status).toBe('cancelled');
-    expect(final.metadata?.failureDiagnostic).toEqual({ code: 'TASK_BACKGROUND_ERROR', stage: 'save_terminal_assistant', status: 'failed' });
+
+    await vi.waitFor(() => expect(log).toHaveBeenCalledOnce());
+    expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({
+      event: 'xpod.task-persistence-error', runId: accepted.run.id,
+      stage: 'save_terminal_assistant', status: RunStatus.CANCELLED, outcomeCommitted: true,
+    });
+    expect(log.mock.calls[0][0]).not.toContain('private cancelled');
+    expect(await store.loadRun(accepted.run.id, context)).toEqual(committed);
+    expect(committed.metadata?.failureDiagnostic).toBeUndefined();
+    expect(finish).toHaveBeenCalledOnce();
+    expect(onRunFinished).toHaveBeenCalledOnce();
+    expect(onRunFinished).toHaveBeenCalledWith(expect.objectContaining({ runId: accepted.run.id, status: RunStatus.CANCELLED }), context);
+    const steps = await store.loadRunSteps(accepted.run.id, context);
+    expect(steps.filter(step => step.type === RunStepType.CANCELLED)).toHaveLength(1);
+    expect(steps.filter(step => step.type === RunStepType.FAILED)).toEqual([]);
   });
-  it('allows concurrent cancellation to win over a deferred failure', async () => {
+
+  it.each([false, true])('preserves concurrent cancellation after retrieval fails (already finalized: %s)', async finalized => {
     const store = new InMemoryStore<StoreContext>();
     let reject!: (error: Error) => void;
     const pending = new Promise<undefined>((_resolve, fail) => { reject = fail; });
     let retrievalStarted = false;
-    const { service, task } = await prepare(store, new RecordingRunBackend(), { retrieve: () => { retrievalStarted = true; return pending; } });
+    const onRunFinished = vi.fn();
+    const { service, task } = await prepare(store, new RecordingRunBackend(),
+      { retrieve: () => { retrievalStarted = true; return pending; } }, { onRunFinished });
+    const commit = store.finishOwnedRun.bind(store);
+    let submitted: Parameters<typeof commit>[0] | undefined;
+    const finish = vi.spyOn(store, 'finishOwnedRun').mockImplementation(async (proposed, owner, ctx) => {
+      submitted = structuredClone(proposed);
+      return commit(proposed, owner, ctx);
+    });
     const accepted = await service.runNow(task.id, context);
     await vi.waitFor(() => expect(retrievalStarted).toBe(true));
-    const save = vi.spyOn(store, 'saveRun');
-    const current = await store.loadRun(accepted.run.id, context);
-    current.cancelRequestedAt = Date.now() / 1000; current.status = 'cancelled';
-    await store.saveRun(current, context);
+    await cancelRun({ store, runId: accepted.run.id, context, resourceIri: run => run.id });
+    const requested = await store.loadRun(accepted.run.id, context);
+    expect(requested.status).toBe(RunStatus.RUNNING);
+    expect(requested.cancelRequestedAt).toBeDefined();
+    if (finalized) {
+      if (!requested.leaseOwner) throw new Error('Expected the running lease owner');
+      expect(await commit({ ...requested, status: RunStatus.CANCELLED }, requested.leaseOwner, context)).toBe(true);
+    }
+    const beforeFailure = await store.loadRun(accepted.run.id, context);
+    const stepsBeforeFailure = await store.loadRunSteps(accepted.run.id, context);
+
     reject(new Error('private failure after cancel'));
-    await vi.waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({
-      metadata: expect.objectContaining({ failureDiagnostic: expect.objectContaining({ stage: 'retrieve_context' }) }),
-    }), context));
-    expect((await store.loadRun(accepted.run.id, context)).status).toBe('cancelled');
+
+    if (finalized) {
+      await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
+      expect(await finish.mock.results[0].value).toBe(false);
+      // Let the old execution unwind before proving that it emitted no duplicate outcome.
+      await new Promise<void>(resolve => setImmediate(resolve));
+    } else await vi.waitFor(() => expect(onRunFinished).toHaveBeenCalledOnce());
+    expect(finish).toHaveBeenCalledOnce();
+    expect(submitted).toMatchObject({
+      status: RunStatus.FAILED,
+      metadata: { failureDiagnostic: { code: 'TASK_EXECUTION_ERROR', stage: 'retrieve_context', status: 'failed' } },
+    });
+    const final = await store.loadRun(accepted.run.id, context);
+    expect(final).toMatchObject({ status: RunStatus.CANCELLED, cancelRequestedAt: requested.cancelRequestedAt });
+    expect(final.error).toBeUndefined();
+    expect(final.metadata?.failureDiagnostic).toBeUndefined();
+    if (finalized) {
+      expect(final).toEqual(beforeFailure);
+      expect(onRunFinished).not.toHaveBeenCalled();
+      expect(await store.loadRunSteps(accepted.run.id, context)).toEqual(stepsBeforeFailure);
+    } else {
+      expect(onRunFinished).toHaveBeenCalledWith(expect.objectContaining({ runId: accepted.run.id, status: RunStatus.CANCELLED }), context);
+      expect((await store.loadRunSteps(accepted.run.id, context)).filter(step => step.type === RunStepType.CANCELLED)).toHaveLength(1);
+    }
   });
 });

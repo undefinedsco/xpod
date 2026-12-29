@@ -25,6 +25,7 @@ import {
   acpHandshakeRequest,
   initializeAcpSession,
 } from './AcpHandshake';
+import { confirmAcpModel, type AcpModelState } from './AcpModelConfirmation';
 import { CodexRuntimeProjector } from './CodexRuntimeProjector';
 import type { ResolvedAgentConfig } from '../../../agents/config/types';
 import type { AIConnectionInvocationConfig, McpServerConfig } from '../../../agents/types';
@@ -447,6 +448,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         signal: controller.signal,
         previousSession,
         model: config.model,
+        requireModelConfirmation: Boolean(input.localExecution && config.model?.trim()),
         modelTier: config.modelTier,
         swarmRole: config.swarmRole,
       });
@@ -548,6 +550,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       previousSession?: string | null;
       model?: string;
       modelTier?: string;
+      requireModelConfirmation?: boolean;
       swarmRole?: SwarmWorkerRole;
     },
   ): Promise<{ sessionId: string; replay?: AcpSessionHistoryReplay }> {
@@ -600,6 +603,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         // message ids: its history text is display-only and already dropped.
         replay?.replay.sealForLiveTurn();
         await this.applySessionPreferences(runner, previousSession, loaded, {
+          requireModelConfirmation: input.requireModelConfirmation,
           requestedModel: model?.trim() || agentConfig?.model?.trim() || undefined,
           requestedTier: modelTier?.trim() || undefined,
           swarmRole,
@@ -626,6 +630,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       throw new Error('ACP session/new did not return sessionId');
     }
     await this.applySessionPreferences(runner, newSession.sessionId, newSession, {
+      requireModelConfirmation: input.requireModelConfirmation,
       requestedModel: model?.trim() || agentConfig?.model?.trim() || undefined,
       requestedTier: modelTier?.trim() || undefined,
       swarmRole,
@@ -646,6 +651,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     session: AcpSessionResponse,
     options: {
       requestedModel?: string;
+      requireModelConfirmation?: boolean;
       requestedTier?: string;
       swarmRole?: SwarmWorkerRole;
       signal?: AbortSignal;
@@ -654,7 +660,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
   ): Promise<void> {
     const { requestedModel, requestedTier, swarmRole, signal, handshake } = options;
 
-    if (requestedModel || requestedTier) {
+    if (!options.requireModelConfirmation && (requestedModel || requestedTier)) {
       const availableModels = Array.isArray(session.models?.availableModels)
         ? session.models.availableModels
           .map((entry) => (entry && typeof entry.modelId === 'string' ? entry.modelId.trim() : ''))
@@ -692,6 +698,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       }
     }
 
+    let modeChanged = false;
     const rolePolicy = swarmRole ? getSwarmRolePolicy(swarmRole) : undefined;
     if (rolePolicy?.readOnly) {
       const availableModes = Array.isArray(session.modes?.availableModes)
@@ -708,6 +715,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
             sessionId,
             modeId: 'plan',
           }, signal, handshake);
+          modeChanged = true;
           this.logger.info(`Applied ACP read-only session mode "plan" for swarmRole=${swarmRole}`);
         } catch (error) {
           if (isMethodNotFoundError(error)) {
@@ -717,6 +725,10 @@ export class AcpAgentRuntime implements RunExecutionBackend {
           }
         }
       }
+    }
+    if (options.requireModelConfirmation) {
+      if (!requestedModel) throw new Error('Missing required ACP model');
+      await confirmAcpModel(runner, sessionId, session, requestedModel, modeChanged, signal, handshake);
     }
   }
 
@@ -1416,11 +1428,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
   }
 }
 
-interface AcpSessionResponse {
-  models?: {
-    currentModelId?: string;
-    availableModels?: Array<{ modelId?: string; name?: string }>;
-  };
+interface AcpSessionResponse extends AcpModelState {
   modes?: {
     currentModeId?: string;
     availableModes?: Array<{ id?: string; name?: string; description?: string }>;

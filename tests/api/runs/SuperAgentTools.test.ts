@@ -451,6 +451,7 @@ describe('SuperAgentTools', () => {
         taskId: 'index.ttl#task_worker_1',
         runId: 'task/task_worker_1/2026/12/03/runs.ttl#run_worker_1',
         verdict: 'approved',
+        reviewerRunId: 'task/reviewer/2026/12/03/runs.ttl#run_independent',
         summary: 'Verified test evidence and diff against spec.',
         evidenceIds: ['ev-1'],
         findings: ['All 12 unit tests pass'],
@@ -463,6 +464,7 @@ describe('SuperAgentTools', () => {
     expect(host.submitReviewReport).toHaveBeenCalledWith(expect.objectContaining({
       taskId: 'index.ttl#task_worker_1',
       reviewerAgentId: 'superagent',
+      reviewerRunId: 'task/reviewer/2026/12/03/runs.ttl#run_independent',
       verdict: 'approved',
       reportOutcome: 'accepted',
       evidenceIds: ['ev-1'],
@@ -530,6 +532,7 @@ describe('SuperAgentTools', () => {
       supersededByTaskId: 'index.ttl#task_worker_2',
       callerRunId: 'run-sa-review',
       callerTaskId: 'index.ttl#task_sa_self',
+      callerThreadId: 'thread-sa-review',
       storeContext: undefined,
     });
     expect(cancelOk.details).toMatchObject({

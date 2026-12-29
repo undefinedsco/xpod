@@ -535,11 +535,12 @@ interface SparqlResultsJsonPayload {
   boolean?: boolean;
 }
 
-async function runPodSparqlEndpointQuery(
+export async function runPodSparqlEndpointQuery(
   client: GatewayClientConfig,
   rawScope: string | undefined,
   query: string,
   expectedLimit?: number,
+  requiredIriVariable?: string,
 ): Promise<RdfSparqlQueryResult> {
   const scope = normalizePodSparqlScope(rawScope ?? DEFAULT_POD_SPARQL_SCOPE);
   const { data, headers, contentType } = await callPodResource<SparqlResultsJsonPayload>(client, {
@@ -565,6 +566,11 @@ async function runPodSparqlEndpointQuery(
   }
 
   const bindings = data.results.bindings;
+  if (requiredIriVariable && (!Array.isArray(data.head?.vars) || !data.head.vars.includes(requiredIriVariable) ||
+      bindings.some(binding => !binding || binding[requiredIriVariable]?.type !== 'uri' ||
+        typeof binding[requiredIriVariable]?.value !== 'string' || !binding[requiredIriVariable]?.value))) {
+    throw new CliCommandError('invalid_sparql_response', 'SPARQL query did not return the required IRI binding.', 1);
+  }
   const seenVars = new Set<string>(Array.isArray(data.head?.vars) ? data.head.vars : []);
   const rows: Array<Record<string, string>> = [];
   for (const binding of bindings) {

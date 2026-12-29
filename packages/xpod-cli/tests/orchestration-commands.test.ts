@@ -147,3 +147,77 @@ for (const args of [
     }
   });
 }
+
+
+test('report reviewer identity remains optional for legacy callers and is serialized only in metadata when supplied', () => {
+  const common = { taskId: 'task/index.ttl#task_1', verdict: 'approved', summary: 'Reviewed exact evidence' } as const;
+  const legacy = buildReportSubmitSparqlUpdate(common);
+  expect(legacy).not.toContain('udfs:reviewerRunId');
+  const reviewed = buildReportSubmitSparqlUpdate({ ...common, reviewerRunId: 'task/reviewer/2026/12/27/runs.ttl#reviewer_1' });
+  const metadataLine = reviewed.split('\n').findIndex(line => /<#report-[a-f0-9]+-meta> udfs:verdict/u.test(line));
+  expect(metadataLine).toBeGreaterThan(0);
+  expect(reviewed.split('\n').slice(metadataLine).join('\n'))
+    .toContain('udfs:reviewerRunId "task/reviewer/2026/12/27/runs.ttl#reviewer_1"');
+  for (const reviewerRunId of ['', '  ', '\n']) {
+    expect(() => buildReportSubmitSparqlUpdate({ ...common, reviewerRunId })).toThrow();
+  }
+});
+
+function runReviewCli(args: string[]) {
+  const core = new URL('../src/core.ts', import.meta.url).pathname;
+  return spawnSync('bun', ['-e', `
+    import { runCli } from ${JSON.stringify(core)};
+    process.env.XPOD_INVOCATION_TOKEN = 'fixture-token';
+    globalThis.fetch = async (url, init) => new Response(JSON.stringify({
+      wire: { url: String(url), method: init?.method, body: init?.body }
+    }), { headers: { 'content-type': 'application/json' } });
+    await runCli(${JSON.stringify([...args, '--url', 'https://pod.test', '--pod-url', 'https://pod.test/owner/', '--json'])});
+  `], { encoding: 'utf8', timeout: 10_000 });
+}
+
+for (const [operation, extra] of [
+  ['reviewer-inspect', []],
+  ['reviewer-opinion', ['--evidence-digest', 'a'.repeat(64), '--verdict', 'change_requested', '--summary', 'Add missing evidence']],
+] as const) {
+  test(`runCli superagent ${operation} parses flags into the reviewer wire schema`, () => {
+    const result = runReviewCli(['superagent', operation, '--run-id', 'task/worker/2026/12/27/runs.ttl#run_1', ...extra]);
+    expect(result.status).toBe(0);
+    const envelope = JSON.parse(result.stdout);
+    expect(envelope.ok).toBe(true);
+    expect(envelope.data.wire.method).toBe('POST');
+    const body = JSON.parse(envelope.data.wire.body);
+    expect(body).toEqual(operation === 'reviewer-inspect'
+      ? { operation: 'inspect', runId: 'task/worker/2026/12/27/runs.ttl#run_1' }
+      : { operation: 'opinion', runId: 'task/worker/2026/12/27/runs.ttl#run_1', evidenceDigest: 'a'.repeat(64),
+          verdict: 'change_requested', summary: 'Add missing evidence' });
+  });
+}
+
+test('runCli report submit forwards the reviewer Run in the existing metadata', () => {
+  const result = runReviewCli(['report', 'submit', '--task', 'index.ttl#task_1', '--run', 'task/worker/2026/12/27/runs.ttl#run_1',
+    '--reviewer-run-id', 'task/reviewer/2026/12/27/runs.ttl#reviewer_1', '--evidence', 'evidence/2026/12/27.ttl#e1',
+    '--verdict', 'approved', '--summary', 'Ready']);
+  expect(result.status).toBe(0);
+  const envelope = JSON.parse(result.stdout);
+  expect(envelope.data.wire.method).toBe('PATCH');
+  expect(envelope.data.wire.body).toContain('udfs:reviewerRunId "task/reviewer/2026/12/27/runs.ttl#reviewer_1"');
+  expect(envelope.data.wire.body).toContain('udfs:evidence "evidence/2026/12/27.ttl#e1"');
+});
+
+
+for (const [args, code] of [
+  [['superagent', 'reviewer-inspect'], 'missing_option'],
+  [['superagent', 'reviewer-opinion', '--run-id', 'run_target'], 'missing_option'],
+  [['superagent', 'reviewer-opinion', '--run-id', 'run_target', '--evidence-digest', 'A'.repeat(64),
+    '--verdict', 'approved', '--summary', 'Ready'], 'invalid_reviewer_opinion'],
+  [['report', 'submit', '--task', 'task_1', '--verdict', 'approved', '--summary', 'Ready', '--reviewer-run-id', ' '], 'invalid_reviewer_run'],
+] as const) {
+  test(`runCli rejects incomplete or invalid reviewer arguments (${args[0]} ${args[1]}, ${code}, ${args.length})`, () => {
+    const result = runReviewCli([...args]);
+    expect(result.status).toBe(2);
+    const envelope = JSON.parse(result.stdout);
+    expect(envelope.ok).toBe(false);
+    expect(envelope.code).toBe(code);
+    expect(envelope.data?.wire).toBeUndefined();
+  });
+}

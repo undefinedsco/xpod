@@ -1,3 +1,4 @@
+import { assertWorkerSpecificationLocation } from './WorkerSpecification';
 import { isRunProjectionIri, type LocalRunDispatch, type LocalRunDispatchReceipt, type LocalRunDispatchStore, type PendingLocalRunDispatch } from './LocalRunDispatchStore';
 import { parseRunnerReference } from './AgentRuntimeTypes';
 import type { ScheduledLocalRunReceipt, ScheduledLocalRunReference } from './ScheduledLocalRun';
@@ -77,7 +78,17 @@ function readScheduledReceipt(received: unknown): ScheduledLocalRunReceipt {
     throw new Error('Execution device returned an invalid scheduled Run projection');
   }
   const { thread, workspace, runner, createdAt } = projection;
-  return { ...receipt, projection: { thread, workspace, runner, createdAt } };
+  const specification = 'specification' in projection ? projection.specification : undefined;
+  if (specification !== undefined) {
+    if (!isRunProjectionIri(specification) || runner !== 'pi:pi') {
+      throw new Error('Execution device returned an invalid specification projection');
+    }
+    // The transport has no Pod authority. Check syntax and containment here;
+    // the receiving Pod projection boundary verifies its own trusted root.
+    assertWorkerSpecificationLocation(specification, workspace, workspace);
+  }
+  return { ...receipt, projection: { thread, workspace, runner, createdAt,
+    ...(specification !== undefined && { specification }) } };
 }
 
 /** Origin-side delivery over the authenticated, direct connection to the execution device. */

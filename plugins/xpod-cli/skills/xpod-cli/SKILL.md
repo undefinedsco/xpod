@@ -1,12 +1,37 @@
 ---
 name: xpod-cli
-description: Use when designing, implementing, reviewing, testing, or using the Xpod CLI; especially docs/cli-spec.md, raw Pod resource commands, server commands, auth and JSON output contracts, RDF/obj/secret boundaries, marketplace plugin metadata, and release/install validation.
+description: Use when designing, implementing, reviewing, testing, or using the Xpod CLI; especially device-bound Codex execution, executor discovery, docs/cli-spec.md, raw Pod resource commands, server commands, auth and JSON output contracts, RDF/obj/secret boundaries, marketplace plugin metadata, and release/install validation.
 ---
 
 # Xpod CLI
 
 Use this skill when work touches the `xpod` command line, its canonical spec,
 or agent-facing workflows that depend on the CLI.
+
+## Continuing a dispatched task
+
+For an ordinary owner offer, run `xpod task observe --work-key <original-key> --json`
+against the original Pod. The lookup accepts `--pod-url` and `--url` (`-u`).
+Check the returned offer and device before following the child Task and Run.
+An offer, a child alone, or a Run without an accepted projection is partial
+evidence. After a timeout, conflict or ambiguous/missing readback, preserve
+the key and reconcile through authorized reads; do not redispatch. If the
+installed CLI lacks this command, use owner-authorized readback or report the
+version gap. Managed invocations use their own authorized control surface.
+
+For live actions,
+use host-verified records and receipts for identity, permissions, state and
+versions. A model's structured answer cannot confirm a write or an approval.
+Read the control revision from the named document, `specRevision` from the
+individual Task, and ETag from its resource response. Preserve each source's
+value; a change to one does not update the others. Require the original
+executor's acknowledgment and fresh review of affected evidence after a change.
+
+For a pending owner login, retain the same offer, Task, Run and attempt. The
+owner handles the request in the official Inbox or login UI. The external
+controller follows that request to its receipt and resumes observation; it must
+not collect codes, transfer credentials, approve for the owner or redispatch.
+Report delivery and model identity only when supported by execution evidence.
 
 ## First Checks
 
@@ -104,15 +129,31 @@ dispatch tasks across machines without copying long-lived credentials.
      - Paste the printed `xpod mesh join --url ... --invite ...` command on Machine 2
        (or pipe via `--invite-stdin`), then approve the emitted short code as the
        inviting owner.
-4. **Discover executors and dispatch from an external harness (human session)**:
-   - List verified execution devices, runners, and workspaces:
-     `xpod task executors --json`
-   - Create and immediately start a device-bound task (calls `POST /api/tasks` +
-     `POST /api/tasks/run` with `X-Xpod-Pod-Url`):
-     `xpod task run --device <deviceId> --runner <pi:pi|acp:agy> --workspace <file:///...> --instruction '<task>' --json`
-   - Keep `xpod task dispatch` (`PATCH <podUrl>/.data/task/index.ttl`) strictly for
-     inside-Run callers carrying `xpod_inv_v1.*` invocation tokens; never pass
-     human `xpod login` sessions to the invocation proxy or weaken its token boundary.
+For an already approved target, skip setup. Inspect the installed CLI's
+command help and choose the route authorized for this caller.
+
+- **Owner-authorized Pod offer.** An external Codex controller can use the
+  owner's ordinary Pod access to dispatch to a standalone `xpod worker`.
+  Read the owner's fresh `WorkerTarget` announcement and match the existing
+  approval, exact device, workspace, runner and any required model. An empty
+  `xpod device list` or a 404 from `xpod task executors` concerns a separate
+  discovery surface. It neither revokes a valid target nor supplies a missing
+  approval. With that match, use `xpod task dispatch` with `--execution-device`,
+  `--workspace`, `--runner`, a stable `--work-key`, and scoped `--instruction`;
+  pass `--model` when explicitly required and approved. Check live help first.
+  The protected owner path checks the key across devices, conditionally writes
+  once and confirms the exact offer by readback. Use the recovery step above
+  even if the first response was lost. An older CLI or a dispatch missing the
+  key or device provides no such protection. A submitted offer can already
+  say `active`; read the worker's reply and evidence and obtain independent
+  review before accepting it.
+- **Managed SuperAgentRun.** Use the authorized runtime's signed invocation,
+  current controller claim and generation for managed dispatch, handoff and
+  final decisions. Use its stable, idempotent work key under the managed
+  contract; obtain independent review bound to the Run and evidence before
+  the current controller accepts. An ordinary Pod grant or offer receipt does
+  not grant those operations. Use a signed-in device-bound `xpod task run`
+  only when its own discovery, authorization and recovery contract applies.
 
 ## Decoupled Headless Runner & Device Management
 
@@ -141,9 +182,9 @@ Use `xpod device` to inspect, pair, configure, and disconnect devices bound to y
 
 ## Host Harness Session Scanning & LinX Pod Sync
 
-Use `xpod sessions` to scan local AI coding harness logs (Claude Code, Codex,
+For an explicit harness-history import, use `xpod sessions` to scan local AI coding harness logs (Claude Code, Codex,
 Antigravity, OpenCode, Pi) and sync secret-redacted sessions into your Pod so
-LinX renders them natively:
+LinX renders them natively. For SuperAgent handoff, recover from scoped work, Run and evidence records. A handoff does not authorize transcript sync or session continuation:
 
 - Offline read-only scan:
   `xpod sessions scan [--harness <ids>] [--cwd <path>] [--limit <n>] [--with-messages] [--max-messages <n>] [--json]`

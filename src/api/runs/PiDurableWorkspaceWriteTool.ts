@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { defineDoc, defineTool, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type ToolRegistration } from '@earendil-works/pi-durable';
 import { obj, str } from '@earendil-works/pi-schema';
+import { sameSpecificationVersion, type SpecificationVersion } from '@undefineds.co/models';
+import type { CheckWorkspaceSpecification } from './PiWorkerSpecificationTools';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/normalizeVerifiedPodRoot';
 import { resolvePodWorkspaceResourceUrl } from '../../solidfs/PodSolidFsHttpClient';
 import type { LocalPiApprovalBindingSource } from './LocalPiApprovalBinding';
@@ -88,6 +90,8 @@ type WorkspaceWriteRecord = {
    * digest and intended full bytes without separate copies of the operands.
    */
   argumentDigest?: string;
+  /** Exact acknowledged specification for which these bytes were admitted. */
+  specificationVersion?: Pick<SpecificationVersion, keyof SpecificationVersion>;
   intent?: {
     status: IntentStatus;
     /** Durable tool attempt that committed the intent; a larger attempt means an owner retry. */
@@ -147,6 +151,7 @@ const WORKSPACE_EDIT_ARGUMENTS_SCHEMA = obj({
 type WorkspaceEditArgs = { path: string; oldText: string; newText: string };
 
 export interface LocalWorkspaceWriteToolOptions {
+  readonly checkSpecification?: CheckWorkspaceSpecification;
   readonly scope: RunProjectionScope;
   readonly binding: LocalWorkspaceReadBindingSource & LocalPiApprovalBindingSource;
   /** Re-resolve the current authorized Pod transport; `undefined` fails the call closed. */
@@ -198,6 +203,7 @@ export function createLocalWorkspaceWriteTool(
     async execute(args, api, context) {
       return runWorkspaceMutation({
         mode: 'write', scope, binding, authorize, root, maxBytes, approvalExpiresInMs,
+        checkSpecification: options.checkSpecification,
         api, context,
         path: args.path,
         wholeContent: args.content,
@@ -237,6 +243,7 @@ export function createLocalWorkspaceEditTool(
     async execute(args, api, context) {
       return runWorkspaceMutation({
         mode: 'edit', scope, binding, authorize, root, maxBytes, approvalExpiresInMs,
+        checkSpecification: options.checkSpecification,
         api, context,
         path: args.path,
         oldText: args.oldText,
@@ -272,6 +279,7 @@ function mutationToolOptions(
 }
 
 type WorkspaceMutationInput = {
+  readonly checkSpecification?: CheckWorkspaceSpecification;
   readonly scope: RunProjectionScope;
   readonly binding: LocalWorkspaceReadBindingSource & LocalPiApprovalBindingSource;
   authorize(signal: AbortSignal): Promise<LocalWorkspaceReadAuthority | undefined>;
@@ -299,7 +307,7 @@ async function runWorkspaceMutation(
   input: WorkspaceMutationInput,
 ): Promise<ToolExecutionResult | ToolPark> {
   const { mode, scope, binding, authorize, root, maxBytes, approvalExpiresInMs, api, context } = input;
-  const workspace = await selectWorkspaceBinding({
+  const { workspace, specification } = await selectWorkspaceBinding({
     scope, binding, root, api, context, operation: 'write',
   });
   const relative = canonicalWorkspaceSelector(input.path, 'write');
@@ -335,6 +343,26 @@ async function runWorkspaceMutation(
   // Copy the whole record out of the transaction: a nested draft is a live
   // proxy that must not escape the commit that read it.
   const existing = await api.commit(async tx => snapshot(await tx.doc(WorkspaceWriteDoc, api.taskId)), context);
+  const tracked = specification !== undefined || existing.specificationVersion !== undefined;
+  let specificationVersion: SpecificationVersion | undefined;
+  if (tracked) {
+    if (!input.checkSpecification || (existing.path !== undefined && !existing.specificationVersion)) {
+      return mutationFailure(mode, 'specification_unavailable',
+        'This workspace write has no admitted Worker specification version');
+    }
+    specificationVersion = await input.checkSpecification(api, context, resource, existing.specificationVersion);
+    if (!specificationVersion || (existing.specificationVersion
+      && !sameSpecificationVersion(specificationVersion, existing.specificationVersion))) {
+      return mutationFailure(mode, 'specification_changed', 'The Worker specification changed after this write was admitted');
+    }
+  }
+  const revalidate = specificationVersion && (async () => {
+    const current = await input.checkSpecification!(api, context, resource, specificationVersion);
+    if (!sameSpecificationVersion(current, specificationVersion)) {
+      throw new Error('The Worker specification changed before the workspace write');
+    }
+    return authorizeWorkspaceBinding({ authorize, root, signal, operation: 'write' });
+  });
   const boundMode = existing.mode ?? 'write';
   if (existing.path !== undefined && (existing.path !== relative || existing.resource !== resource ||
       existing.workspace !== workspace || boundMode !== mode ||
@@ -347,7 +375,7 @@ async function runWorkspaceMutation(
         : 'The workspace write is bound to another destination or body');
   }
   if (existing.intent) {
-    return reconcileWorkspaceWrite({ record: existing, authority, api, context, signal });
+    return reconcileWorkspaceWrite({ record: existing, authority, api, context, signal, revalidate });
   }
 
   let record = existing;
@@ -397,6 +425,7 @@ async function runWorkspaceMutation(
       resource,
       workspace,
       operation,
+      ...(specificationVersion ? { specificationVersion } : {}),
       ...(baseline.status === 'present' ? { baselineEtag: baseline.etag } : {}),
       content: wholeContent,
       mediaType: mode === 'edit' && baseline.status === 'present'
@@ -438,6 +467,9 @@ async function runWorkspaceMutation(
       + `(${outcome ?? 'undecided'})`);
   }
 
+  // A newer acknowledgement cannot approve bytes admitted for the older document.
+  if (revalidate) await revalidate();
+
   const { attempt } = await durableToolContext(api, context);
   const intent = await api.commit(async tx => {
     const state = await tx.doc(WorkspaceWriteDoc, api.taskId);
@@ -451,7 +483,7 @@ async function runWorkspaceMutation(
   }
 
   return applyWorkspaceWrite({
-    record, attempt, authority, api, context, signal,
+    record, attempt, authority, api, context, signal, revalidate,
   });
 }
 
@@ -556,6 +588,7 @@ async function settleWrite(input: {
 }
 
 interface WorkspaceWriteExecution {
+  readonly revalidate?: () => Promise<LocalWorkspaceReadAuthority>;
   readonly record: WorkspaceWriteRecord;
   readonly authority: LocalWorkspaceReadAuthority;
   readonly api: ToolExecutionApi;
@@ -575,7 +608,8 @@ async function applyWorkspaceWrite(
     state.intent.attempt = attempt;
     return { ...state.intent };
   }, context);
-  const outcome = await conditionalWrite({ record, content: record.content!, authority, signal });
+  const currentAuthority = input.revalidate ? await input.revalidate() : authority;
+  const outcome = await conditionalWrite({ record, content: record.content!, authority: currentAuthority, signal });
   if (outcome.status !== 'unknown') return settleWrite({ outcome, record, api, context });
   return reconcileWorkspaceWrite({ ...input, record: { ...record, intent } });
 }

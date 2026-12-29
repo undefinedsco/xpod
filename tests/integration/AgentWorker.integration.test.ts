@@ -45,7 +45,7 @@ it.skipIf(process.platform === 'win32')('a CLI worker runs the tasks its owner o
     await writeFile(adapter, `#!${process.execPath}
 // A released adapter is a Bun executable: with BUN_BE_BUN it acts as Bun instead.
 if (process.argv.includes('--version')) { process.stdout.write(process.env.BUN_BE_BUN ? 'bun\\n' : '1.2.3\\n'); process.exit(0); }
-process.argv.push('--loadable-session', '--replay-history');
+process.argv.push('--loadable-session', '--replay-history', '--fixture-model', 'fixture-model');
 require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
 `);
     await writeFile(cli, '#!/bin/sh\nexit 0\n');
@@ -264,6 +264,14 @@ require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
     await pollUntil(async () => expect((await load(executionOf(cancelled))).status, reports.join('\n')).toBe('cancelled'));
     // Its question goes with it instead of waiting for an answer nobody uses.
     await pollUntil(async () => expect(await approvals()).toEqual([ 'cancelled' ]));
+
+    // The Codex fixture offers no ACP model state, even when the device approves the requested model.
+    await allowCodex('--model', 'fixture-model');
+    const beforeUnconfirmed = prompts();
+    const unconfirmed = await dispatch({ title: 'Unconfirmed model', runner: 'acp:codex', model: 'fixture-model' });
+    await pollUntil(async () => expect((await load(unconfirmed)).status, reports.join('\n')).toBe('failed'));
+    expect((await load(executionOf(unconfirmed))).status).toBe('failed');
+    expect(prompts()).toBe(beforeUnconfirmed);
 
     expect(await readFile(path.join(workerRoot, 'native-acp-review.json'), 'utf8')).not.toContain(owner.clientSecret);
     expect(reports.join('\n')).not.toContain(owner.clientSecret);

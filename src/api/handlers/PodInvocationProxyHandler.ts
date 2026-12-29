@@ -16,7 +16,7 @@ import { isTerminalRunStatus } from '../runs/RunExecutionBackend';
 import { isDeviceOwnedRun, resolveDataResource, type RunRecordData, type RunStore } from '../runs/store';
 import { assertCanonicalRunId, type RunProjectionScope } from '../runs/RunProjectionIdentity';
 import {
-  SUPERVISOR_CONTROL_RELATIVE_PATH, SUPERVISOR_REVIEWER_RELATIVE_PATH, type SupervisorActionKind, type SupervisorFence,
+  SUPERVISOR_CONTROL_RELATIVE_PATH, SUPERVISOR_REVIEWER_RELATIVE_PATH, supervisorInstance, type SupervisorActionKind, type SupervisorFence,
 } from '../runs/SuperAgentControl';
 import { parseLocalWorkerMessageRequest, workerMessageActionId } from '../runs/LocalWorkerMessageAdmission';
 import { readBoundedJsonBody } from '../http/readBoundedJsonBody';
@@ -699,10 +699,6 @@ async function handleScopedLdpRead(input: {
 
 type SupervisorActorScope = { taskId: string; threadId: string };
 
-function supervisorInstance(runId: string): string {
-  return digestString(`superagent-run:${runId}`);
-}
-
 function digestString(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
@@ -931,6 +927,45 @@ function controllerRouteForRun(run: RunRecordData) {
     : undefined;
 }
 
+function expectedSupervisorGeneration(payload: Record<string, unknown>): number {
+  const generation = payload.expectedGeneration;
+  if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 1) {
+    throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'An exact ownership generation is required');
+  }
+  return generation;
+}
+
+/** Read the full scope, including terminal children and Tasks that have not yet produced a Run. */
+async function readRecoveryChildren(
+  options: PodInvocationProxyHandlerOptions, context: StoreContext, scope: SupervisorActorScope, podBaseUrl: string,
+) {
+  const [tasks, runs] = await Promise.all([options.store.listTasks({}, context), options.store.listRuns({}, context)]);
+  const latest = new Map<string, RunRecordData>();
+  for (const run of runs) {
+    if (!run.task) continue;
+    const key = resolveTaskResource(podBaseUrl, run.task);
+    const last = latest.get(key);
+    if (!last || run.createdAt > last.createdAt || (run.createdAt === last.createdAt && run.id > last.id)) latest.set(key, run);
+  }
+  const children = [];
+  for (const task of tasks) {
+    if (task.authBinding?.webId && task.authBinding.webId !== context.userId) continue;
+    const parent = nonEmptyString(task.metadata?.parentTaskId);
+    const thread = nonEmptyString(task.metadata?.parentThreadId);
+    if (!parent || !thread || resolveTaskResource(podBaseUrl, parent) !== scope.taskId ||
+        supervisorThreadId(thread, podBaseUrl) !== scope.threadId) continue;
+    const run = latest.get(resolveTaskResource(podBaseUrl, task.id));
+    children.push({
+      taskId: task.id, status: task.status, updatedAt: task.updatedAt,
+      ...(run && {
+        runId: run.id, runStatus: run.status, runUpdatedAt: run.updatedAt,
+        deviceId: run.executionDeviceId, attemptId: run.executionAttemptId,
+      }),
+    });
+  }
+  return children.sort((left, right) => left.taskId < right.taskId ? -1 : left.taskId === right.taskId ? 0 : 1);
+}
+
 async function handleScopedSupervisorControl(input: ScopedSupervisorHttpRequest): Promise<void> {
   const { request, response, auth, podBaseUrl, options } = input;
   const actor = requireSuperAgentOrchestrationActor(auth);
@@ -948,15 +983,64 @@ async function handleScopedSupervisorControl(input: ScopedSupervisorHttpRequest)
   const apply = (operation: Parameters<SuperAgentHost<StoreContext>['applyControllerOperation']>[0]['operation']) =>
     options.superAgentHost.applyControllerOperation({ ...scope, operation }, context);
 
-  if (payload.operation === 'status' || payload.operation === 'claim') {
-    const route = payload.operation === 'claim' ? controllerRouteForRun(run) : undefined;
-    const result = await apply(payload.operation === 'claim' ? { type: 'claim', instanceId, ...(route ? { route } : {}) } : { type: 'read' });
+  if (payload.operation === 'status' || payload.operation === 'claim' ||
+      payload.operation === 'renew' || payload.operation === 'recover-legacy') {
+    const route = controllerRouteForRun(run);
+    const write = payload.operation === 'claim' || payload.operation === 'recover-legacy';
+    if (write) {
+      const task = await options.store.loadCommittedTask?.(scope.taskId, context);
+      // Scheduled Tasks can predate role metadata. Their committed in-process
+      // Run is the identity checked above. Honor every explicit Task role.
+      const role = task?.metadata?.agentRole;
+      if (!task || (role !== undefined && (role !== 'superagent' ||
+          (nonEmptyString(task.metadata?.agentId) ?? 'superagent') !== actor.agentId))) {
+        throw new ProxyHttpError(403, 'SUPERVISOR_SCOPE_MISMATCH', 'Control requires the parent Task identity');
+      }
+    }
+    const previous = payload.previousInstanceId;
+    if (payload.operation === 'recover-legacy' &&
+        (typeof previous !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/u.test(previous))) {
+      throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'Legacy recovery requires the previous controller');
+    }
+    const result = await apply(payload.operation === 'renew'
+      ? { type: 'renew', from: { instanceId, generation: expectedSupervisorGeneration(payload) } }
+      : payload.operation === 'recover-legacy'
+        ? { type: 'recover-legacy', from: { instanceId: previous as string, generation: expectedSupervisorGeneration(payload) },
+            instanceId, ...(route ? { route } : {}) }
+        : payload.operation === 'claim' ? { type: 'claim', instanceId, ...(route ? { route } : {}) } : { type: 'read' });
     sendJson(response, result.status === 'refused' ? 409 : 200, { ...result, instanceId });
     return;
   }
-  const current = await options.superAgentHost.readControllerFence(scope, context);
-  if (!current || current.instanceId !== instanceId) {
+  const ownership = await apply({ type: 'read' });
+  const current = ownership.current;
+  if (ownership.status !== 'current' || ownership.expired || !current || current.instanceId !== instanceId) {
     throw new ProxyHttpError(409, 'STALE_SUPERVISOR', 'This SuperAgent Run does not hold the current ownership generation');
+  }
+  if (payload.operation === 'recovery' || payload.operation === 'resume') {
+    const journal = await apply({ type: 'read-recovery', from: current });
+    if (journal.status !== 'current' || !journal.journalDigest || !journal.pendingActions) {
+      throw new ProxyHttpError(409, 'STALE_SUPERVISOR', 'No takeover is awaiting reconciliation');
+    }
+    const children = await readRecoveryChildren(options, context, scope, podBaseUrl);
+    const snapshotDigest = digestString(JSON.stringify([scope, current, journal.journalDigest, children]));
+    if (payload.operation === 'recovery') {
+      sendJson(response, 200, {
+        status: 'current', instanceId, current, recoveryPending: true,
+        children, pendingActions: journal.pendingActions, snapshotDigest,
+      });
+      return;
+    }
+    // Re-read the child set above and compare the journal again in the CAS.
+    // Worker leases remain independent; only the controller gate is opened.
+    if (expectedSupervisorGeneration(payload) !== current.generation || payload.snapshotDigest !== snapshotDigest) {
+      throw new ProxyHttpError(409, 'STALE_RECOVERY', 'Read the current children and unfinished actions again');
+    }
+    const result = await apply({ type: 'reconcile', from: current, journalDigest: journal.journalDigest });
+    sendJson(response, result.status === 'refused' ? 409 : 200, { ...result, instanceId });
+    return;
+  }
+  if (ownership.recoveryPending) {
+    throw new ProxyHttpError(409, 'RECOVERY_PENDING', 'Read and acknowledge the current recovery snapshot first');
   }
   if (payload.operation === 'handoff') {
     const targetRunId = nonEmptyString(payload.targetRunId);
@@ -1061,14 +1145,24 @@ async function handleScopedSupervisorControl(input: ScopedSupervisorHttpRequest)
     }
     const [reviewer, target] = await Promise.all([
       loadScopedWorker(options, reviewerRunId, podBaseUrl, context),
-      loadScopedWorker(options, runId, podBaseUrl, context),
+      loadScopedWorker(options, runId, podBaseUrl, context, false),
     ]);
     if (!sameSupervisorScope(scope, reviewer.parent) || !sameSupervisorScope(scope, target.parent)) {
       throw new ProxyHttpError(403, 'SUPERVISOR_SCOPE_MISMATCH', 'Both Runs must belong to the current parent scope');
     }
-    requireAcceptedWorker(target.run);
+    const grantScope = { reviewer: digestString(reviewer.run.id), target: digestString(target.run.id) };
+    const terminal = isTerminalRunStatus(target.run.status);
+    if (!terminal) {
+      if (target.run.status !== 'running' || target.run.cancelRequestedAt) {
+        throw new ProxyHttpError(403, 'INACTIVE_ACTOR_RUN', 'The Worker is not available for messaging');
+      }
+      requireAcceptedWorker(target.run);
+    } else if (reviewer.worker.taskId === target.worker.taskId) {
+      throw new ProxyHttpError(409, 'REVIEW_CONFLICT', 'An independent reviewer must execute a different Task');
+    }
+    const proof = terminal ? await options.superAgentHost.readReviewEvidence(target.worker.taskId, target.run.id, context) : undefined;
     const result = await apply({
-      type: 'grant-reviewer', from: current, scope: { reviewer: digestString(reviewer.run.id), target: digestString(target.run.id) },
+      type: 'grant-reviewer', from: current, scope: grantScope, ...(proof && { evidenceDigest: proof.snapshot.digest }),
     });
     sendJson(response, result.status === 'refused' ? 409 : 200, result);
     return;
@@ -1089,8 +1183,9 @@ async function handleScopedReviewer(input: ScopedSupervisorHttpRequest): Promise
   response.setHeader('Cache-Control', 'no-store');
   const payload = await readSupervisorPayload(request);
   const runId = nonEmptyString(payload.runId);
-  if (!runId || (payload.operation !== 'discover' && payload.operation !== 'admit-message')) {
-    throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'Send a discovery or message request for one Worker Run');
+  if (!runId || (payload.operation !== 'discover' && payload.operation !== 'admit-message' &&
+      payload.operation !== 'inspect' && payload.operation !== 'opinion')) {
+    throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'A reviewer operation and one Worker Run are required');
   }
   const context = buildStoreContext(auth);
   if (runId === actor.runId) {
@@ -1100,6 +1195,41 @@ async function handleScopedReviewer(input: ScopedSupervisorHttpRequest): Promise
   assertSignedControlScope(actor, reviewer.worker, podBaseUrl);
   if (reviewer.agentId !== actor.agentId) {
     throw new ProxyHttpError(403, 'SUPERVISOR_SCOPE_MISMATCH', 'Signed reviewer identity does not match its committed Run');
+  }
+  if (payload.operation === 'inspect' || payload.operation === 'opinion') {
+    const target = await loadScopedWorker(options, runId, podBaseUrl, context, false);
+    if (!sameSupervisorScope(reviewer.parent, target.parent) || reviewer.worker.taskId === target.worker.taskId) {
+      throw new ProxyHttpError(403, 'SUPERVISOR_SCOPE_MISMATCH', 'Independent review requires distinct sibling Workers');
+    }
+    const from = await options.superAgentHost.readControllerFence(reviewer.parent, context);
+    if (!from) throw new ProxyHttpError(409, 'STALE_SUPERVISOR', 'The review has no current controller');
+    const { snapshot, records } = await options.superAgentHost.readReviewEvidence(target.worker.taskId, target.run.id, context);
+    const scope = { reviewer: digestString(reviewer.run.id), target: digestString(target.run.id) };
+    const binding = { scope, from, evidenceDigest: snapshot.digest };
+    const inspect = payload.operation === 'inspect';
+    const verdict = payload.verdict;
+    const summary = nonEmptyString(payload.summary);
+    if (!inspect && (verdict !== 'approved' && verdict !== 'rejected' && verdict !== 'change_requested' ||
+        !summary || Buffer.byteLength(summary, 'utf8') > 4096)) {
+      throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'A review verdict and bounded summary are required');
+    }
+    if (!inspect && payload.evidenceDigest !== snapshot.digest) {
+      throw new ProxyHttpError(409, 'REVIEW_CONFLICT', 'Read the current review evidence again');
+    }
+    const result = await options.superAgentHost.applyControllerOperation({
+      ...reviewer.parent,
+      operation: inspect ? { type: 'inspect-review', ...binding } : {
+        type: 'record-opinion', ...binding, opinion: verdict as ReviewReportVerdict, summary: summary!,
+      },
+    }, context);
+    if (result.status !== 'current' || !result.review) {
+      throw new ProxyHttpError(409, 'REVIEW_CONFLICT', 'No current grant for this reviewer and evidence');
+    }
+    sendJson(response, 200, {
+      ...result, runId, evidenceIds: snapshot.evidenceIds,
+      ...(inspect && { evidence: records.map(({ id, summary, evidenceKind, outcome }) => ({ id, summary, evidenceKind, outcome })) }),
+    });
+    return;
   }
   const grant = await options.superAgentHost.applyControllerOperation({
     ...reviewer.parent,
@@ -1123,20 +1253,20 @@ async function handleScopedReviewer(input: ScopedSupervisorHttpRequest): Promise
 
 type AdmittedManagedAction = {
   scope: SupervisorActorScope;
+  fence: SupervisorFence;
   actionId: string;
   action: SupervisorActionKind;
   digest: string;
 };
 
-async function admitManagedTaskMutation(
-  input: {
-    options: PodInvocationProxyHandlerOptions; actor: AgentActorTokenContext;
-    run?: RunRecordData; context: StoreContext; podBaseUrl: string;
-    rawBody: string; action: SupervisorActionKind; targetTaskId?: string; targetResource: string;
-    targetRunId?: string;
-  },
-): Promise<AdmittedManagedAction | undefined> {
-  const { options, actor, run, context, podBaseUrl, rawBody, action, targetTaskId, targetResource, targetRunId } = input;
+interface ManagedMutation {
+  options: PodInvocationProxyHandlerOptions; actor: AgentActorTokenContext;
+  run?: RunRecordData; context: StoreContext; podBaseUrl: string;
+  action: SupervisorActionKind; targetTaskId?: string; targetRunId?: string;
+}
+
+async function authorizeManagedMutation(input: ManagedMutation) {
+  const { options, actor, run, context, podBaseUrl, action, targetTaskId, targetRunId } = input;
   const scope = run && supervisorRunScope(run, podBaseUrl);
   if (!scope) return undefined;
   const fence = await options.superAgentHost.readControllerFence(scope, context);
@@ -1173,8 +1303,18 @@ async function admitManagedTaskMutation(
       }
     }
   }
+  return { scope, fence };
+}
+
+async function admitManagedTaskMutation(
+  input: ManagedMutation & { action: 'review' | 'cancel'; rawBody: string; targetResource: string },
+): Promise<AdmittedManagedAction | undefined> {
+  const authority = await authorizeManagedMutation(input);
+  if (!authority) return undefined;
+  const { scope, fence } = authority;
+  const { options, action, targetResource, rawBody, context, actor } = input;
   const digest = digestString(rawBody);
-  const actionId = digestString(JSON.stringify([run.id, action, targetResource, digest]));
+  const actionId = digestString(JSON.stringify([actor.runId, action, targetResource, digest]));
   const result = await options.superAgentHost.applyControllerOperation({
     ...scope,
     operation: { type: 'admit', from: fence, action, digest, actionId },
@@ -1183,7 +1323,7 @@ async function admitManagedTaskMutation(
     throw new ProxyHttpError(409, result.status === 'duplicate' ? 'ACTION_ALREADY_ADMITTED' : 'STALE_SUPERVISOR',
       result.status === 'duplicate' ? 'The action has already been admitted' : 'The SuperAgent ownership generation has changed');
   }
-  return { scope, actionId, action, digest };
+  return { scope, fence, actionId, action, digest };
 }
 
 async function completeManagedTaskMutation(
@@ -1282,7 +1422,7 @@ async function handleScopedTaskMutation(input: {
       callerTaskId: authoritative.taskId,
       callerRunId: actor.runId,
       storeContext,
-    });
+    }, managedCancel);
     await completeManagedTaskMutation(options, managedCancel, storeContext);
     const location = resolveTaskResourceIri(result.taskId, taskDocUrl);
 
@@ -1397,14 +1537,18 @@ async function handleScopedTaskMutation(input: {
       `Invalid swarmRole "${rawSwarmRole}"; expected builder, verifier, or scout`,
     );
   }
-  const managed = await admitManagedTaskMutation({
-    options, actor, context: storeContext, podBaseUrl, run: authoritative.run,
-    rawBody, action: 'dispatch', targetResource: taskDocUrl,
+  const managed = await authorizeManagedMutation({
+    options, actor, context: storeContext, podBaseUrl, run: authoritative.run, action: 'dispatch',
   });
+  const workKey = metaFields.workKey;
+  if (workKey !== undefined && typeof workKey !== 'string') {
+    throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'workKey must be a string');
+  }
   if (executionDeviceId && !managed) {
     throw new ProxyHttpError(403, 'SUPERVISOR_SCOPE_MISMATCH', 'Device placement requires a managed SuperAgent');
   }
   const result = await options.superAgentHost.dispatchWorkerTask({
+    ...(workKey !== undefined && { workKey }),
     title: firstValue(subjectTriples, PRED.title),
     instruction,
     targetAgentId: rawTargetAgent,
@@ -1429,8 +1573,7 @@ async function handleScopedTaskMutation(input: {
     budget: inheritedBudget,
     ...(waitForCompletion !== undefined ? { waitForCompletion } : {}),
     storeContext,
-  });
-  await completeManagedTaskMutation(options, managed, storeContext);
+  }, managed);
 
   const location = resolveTaskResourceIri(result.taskId, taskDocUrl);
 
@@ -1561,10 +1704,18 @@ async function handleScopedReportWrite(input: {
     agentId: actor.agentId,
   });
 
-  const managedReview = await admitManagedTaskMutation({ options, actor, context: storeContext, podBaseUrl, run: authoritative.run,
-    rawBody, action: 'review', targetTaskId: taskId, targetResource: reportDocUrl, ...(runId ? { targetRunId: runId } : {}) });
+  const caller = await loadCommittedControlRun(options, actor.runId, storeContext);
+  const parentScope = supervisorRunScope(caller, podBaseUrl);
+  if (!parentScope || !await isCommittedSuperAgentRun(options, caller, actor.agentId, podBaseUrl, storeContext)) {
+    throw new ProxyHttpError(403, 'SUPERVISOR_SCOPE_MISMATCH', 'A signed controller Run is required');
+  }
+  assertSignedControlScope(actor, parentScope, podBaseUrl);
+  const reviewerRunId = nonEmptyString(metaFields.reviewerRunId);
+  if (reviewerRunId) validateScopedPodResourceRef(reviewerRunId, podBaseUrl, 'udfs:reviewerRunId');
+  // The independent review CAS is the admission and the durable receipt.
+  // Hashing the CLI envelope here would give retries a different identity.
   const result = await options.superAgentHost.submitReviewReport({
-    taskId,
+    taskId, reviewerRunId,
     ...(runId ? { runId } : {}),
     callerRunId: actor.runId,
     reviewerAgentId: actor.agentId,
@@ -1577,7 +1728,6 @@ async function handleScopedReportWrite(input: {
     causalChain,
     storeContext,
   });
-  await completeManagedTaskMutation(options, managedReview, storeContext);
 
   const location = resolveReportResourceIri(result.reportId, podBaseUrl);
 
@@ -1921,9 +2071,13 @@ function extractMetadataFields(
       try {
         const parsed = JSON.parse(metaRef.object);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          if ('workKey' in parsed && Object.hasOwn(result, 'workKey')) {
+            throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'An action must have only one workKey');
+          }
           Object.assign(result, parsed as Record<string, unknown>);
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof ProxyHttpError) throw error;
         // Ignore unparseable literal metadata.
       }
       continue;
@@ -1980,6 +2134,9 @@ function extractMetadataFields(
         continue;
       }
 
+      if (key === 'workKey' && (Object.hasOwn(result, key) || st.objectType !== 'Literal')) {
+        throw new ProxyHttpError(400, 'INVALID_ARGUMENT', 'An action must have a single literal workKey');
+      }
       const rawVal = decodeRdfValue(st);
       if (multiFields.has(key)) {
         const existing = Array.isArray(result[key]) ? (result[key] as unknown[]) : [];

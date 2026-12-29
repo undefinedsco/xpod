@@ -22,6 +22,7 @@ import { createRootCausalChain } from '../../../src/api/runs/CausalChain';
 import { InlineRunExecutionBackend } from '../../../src/api/runs/InlineRunExecutionBackend';
 import { PiAgentRuntimeDriver } from '../../../src/api/runs/PiAgentRuntimeDriver';
 import { RunStatus } from '../../../src/api/runs/schema';
+import { supervisorInstance } from '../../../src/api/runs/SuperAgentControl';
 import { SuperAgentHost, type SuperAgentRunFinishedOutcome } from '../../../src/api/runs/SuperAgentHost';
 import {
   SUPERAGENT_CANCEL_TASK_RUN_TOOL,
@@ -39,6 +40,74 @@ import { TASK_CREDENTIAL_REF_PREFIX } from '../../../src/api/tasks/TaskCredentia
 import { TaskStatus, TaskTriggerKind } from '../../../src/api/tasks/schema';
 import { TaskService } from '../../../src/api/tasks/TaskService';
 import type { SolidFS } from '../../../src/solidfs';
+
+async function commitWorkerReview(
+  store: PodChatKitStore, host: SuperAgentHost<StoreContext>, context: StoreContext, taskId: string,
+  findings: string[],
+) {
+  const target = await host.getTaskRunResult({ taskId, storeContext: context });
+  expect(target.latestRun?.status).toBe(RunStatus.COMPLETED);
+  const runId = target.latestRun!.runId;
+  const evidence = await host.readReviewEvidence(taskId, runId, context);
+  expect(evidence.snapshot.evidenceIds.length).toBeGreaterThan(0);
+  const parentId = evidence.task.metadata!.parentTaskId as string;
+  const parent = await store.loadTask(parentId, context);
+  const parentRuns = await store.listRuns({ task: parentId }, context);
+  const original = parentRuns.find(run => run.task === parentId)!;
+  expect(original).toBeDefined();
+  // Committed controller/reviewer fixtures exercise the real conditional review protocol.
+  // The target remains the real, completed Pi Worker execution.
+  const controllerId = original.id.replace(/#[^#]+$/, '#review_controller');
+  await store.saveRun({ ...original, id: controllerId, status: RunStatus.RUNNING,
+    completedAt: undefined, metadata: { agentRole: 'superagent', agentId: 'superagent' },
+  }, context);
+  const reviewerTaskId = taskId + '_independent_reviewer';
+  await store.saveTask({ ...evidence.task, id: reviewerTaskId,
+    metadata: { parentTaskId: parent.id, parentThreadId: parent.thread,
+      agentId: 'independent-reviewer', agentRole: 'worker' },
+  }, context);
+  const reviewerId = runId.replace(/#[^#]+$/, '#independent_reviewer');
+  await store.saveRun({ ...evidence.run, id: reviewerId, task: reviewerTaskId,
+    metadata: { agentRole: 'worker', agentId: 'independent-reviewer' },
+  }, context);
+  expect(new Set([runId, reviewerId, controllerId]).size).toBe(3);
+  const ownerScope = { taskId: parent.id, threadId: parent.thread! };
+  const claimed = await store.applySuperAgentControl({
+    ...ownerScope, operation: { type: 'claim', instanceId: supervisorInstance(controllerId) },
+  }, context);
+  expect(claimed.status).toBe('current');
+  const from = claimed.current!;
+  const scope = {
+    target: crypto.createHash('sha256').update(runId).digest('hex'),
+    reviewer: crypto.createHash('sha256').update(reviewerId).digest('hex'),
+  };
+  const evidenceDigest = evidence.snapshot.digest;
+  expect(await store.applySuperAgentControl({ ...ownerScope,
+    operation: { type: 'grant-reviewer', from, scope, evidenceDigest },
+  }, context)).toMatchObject({ status: 'current', review: { evidenceDigest } });
+  const inspected = await host.readReviewEvidence(taskId, runId, context);
+  expect(inspected.snapshot).toEqual(evidence.snapshot);
+  expect(await store.applySuperAgentControl({ ...ownerScope,
+    operation: { type: 'inspect-review', from, scope, evidenceDigest: inspected.snapshot.digest },
+  }, context)).toMatchObject({ status: 'current' });
+  expect(await store.applySuperAgentControl({ ...ownerScope,
+    operation: { type: 'record-opinion', from, scope, evidenceDigest,
+      opinion: 'approved', summary: 'Independent reviewer verified complete terminal Worker evidence.' },
+  }, context)).toMatchObject({ status: 'current', review: { opinion: 'approved' } });
+  const decision = {
+    taskId, runId, reviewerRunId: reviewerId, callerRunId: controllerId,
+    reviewerAgentId: 'superagent', verdict: 'approved' as const, reportOutcome: ReportOutcome.ACCEPTED,
+    summary: 'Worker output and Pod Evidence independently verified.',
+    causalChain: createRootCausalChain({ rootTriggerId: 'review', agentId: 'superagent' }),
+    evidenceIds: evidence.snapshot.evidenceIds, findings, nextAction: 'deliver_to_user', storeContext: context,
+  };
+  const report = await host.submitReviewReport(decision);
+  expect(await host.submitReviewReport(decision)).toEqual(report);
+  expect(await host.currentReview(report.reportId, context)).toMatchObject({
+    reviewerRun: reviewerId, evidenceDigest, actor: 'urn:xpod:agent:superagent',
+    reviewer: 'urn:xpod:agent:independent-reviewer', metadata: { opinion: 'approved' },
+  });
+}
 
 const TEST_ROOT = path.join(process.cwd(), '.test-data', 'superagent-dynamic-progress');
 const IDP_ORIGIN = 'https://id.example/';
@@ -573,25 +642,9 @@ describe('SuperAgent 4-Beat Dynamic R&D Progress Control Plane (PodChatKitStore 
         if (lastUserText.includes('xpod report submit') || lastUserText.includes('submit_review_report')) {
           if (lastMessage?.role === 'tool') {
             const parsed = JSON.parse(flattenMessageText(lastTool));
-            if (Array.isArray(parsed.evidences)) {
-              const evidenceIds = parsed.evidences.map((ev: { id: string }) => ev.id);
-              return {
-                toolCalls: [{
-                  id: `call_review_submit_${parsed.taskId}`,
-                  name: SUPERAGENT_SUBMIT_REVIEW_REPORT_TOOL,
-                  arguments: {
-                    taskId: parsed.taskId,
-                    runId: parsed.latestRun?.runId,
-                    verdict: 'approved',
-                    summary: `Verified ${parsed.title ?? parsed.taskId} cleanly.`,
-                    evidenceIds,
-                    findings: [`Verified output for ${parsed.taskId}`],
-                    nextAction: 'deliver_to_user',
-                  },
-                }],
-              };
-            }
-            return { text: 'Review report persisted.' };
+            expect(parsed.evidences?.length).toBeGreaterThan(0);
+            expect(parsed.latestRun?.status).toBe(RunStatus.COMPLETED);
+            return { text: 'Worker evidence received; independent review and current-controller submission required.' };
           }
           const taskMatch = lastUserText.match(/task "([^"]+)"/);
           const runMatch = lastUserText.match(/\(run "([^"]+)"\)/);
@@ -965,10 +1018,16 @@ describe('SuperAgent 4-Beat Dynamic R&D Progress Control Plane (PodChatKitStore 
       // =====================================================================
       // BEAT T3: Acceptance — wait for all 3 valid Review Reports (A-v2, B, C)
       // =====================================================================
-      await waitForCondition(async () => {
-        const reports = await podStore.listReports(boundContext!);
-        return reports.length >= 3;
-      }, 20_000);
+      await waitForCondition(() => [dispatchedTaskA2Id, dispatchedTaskBId, dispatchedTaskCId]
+        .every(taskId => finishedOutcomes.some(entry => entry.taskId === taskId && entry.outcome.woken)), 20_000);
+      for (const taskId of [dispatchedTaskA2Id!, dispatchedTaskBId!, dispatchedTaskCId!]) {
+        const wake = finishedOutcomes.find(entry => entry.taskId === taskId)!.outcome;
+        expect(wake.wakeRunId).toBeTruthy();
+        await waitForCondition(async () =>
+          (await podStore.loadRun(wake.wakeRunId!, boundContext!)).status === RunStatus.COMPLETED);
+        await commitWorkerReview(podStore, superAgentHost, boundContext!, taskId,
+          [`Verified output for ${taskId}`]);
+      }
 
       // Give any async task status syncs a brief moment to settle.
       await waitForCondition(async () => {

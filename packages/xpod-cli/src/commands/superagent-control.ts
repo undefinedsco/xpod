@@ -13,6 +13,8 @@ import {
   type LocalWorkerMessageRoute,
   type ResolveGatewayClientOptions,
   type SupervisorControlResult,
+  type SupervisorFence,
+  type SupervisorPendingAction,
   type SupervisorWorkerMessageStatus,
 } from '@undefineds.co/xpod-client';
 import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output';
@@ -36,10 +38,15 @@ export function nextWorkerReceiptPollDelayMs(attempt: number, remainingMs: numbe
 }
 
 export type SuperAgentControlPayload =
-  | { operation: 'status' | 'claim' | 'workers' }
+  | { operation: 'status' | 'claim' | 'workers' | 'recovery' }
+  | { operation: 'renew'; expectedGeneration: number }
+  | { operation: 'recover-legacy'; previousInstanceId: string; expectedGeneration: number }
+  | { operation: 'resume'; snapshotDigest: string; expectedGeneration: number }
   | { operation: 'handoff'; targetRunId: string; operationId: string }
   | { operation: 'grant-reviewer'; reviewerRunId: string; runId: string }
-  | { operation: 'reviewer-discover' | 'worker-result'; runId: string }
+  | { operation: 'reviewer-discover' | 'reviewer-inspect' | 'worker-result'; runId: string }
+  | { operation: 'reviewer-opinion'; runId: string; evidenceDigest: string;
+      verdict: 'approved' | 'rejected' | 'change_requested'; summary: string }
   | { operation: 'worker-receipt'; runId: string; messageId: string; capabilityDigest: string }
   | { operation: 'admit-message' | 'reviewer-admit-message'; runId: string; messageId: string; text: string;
       capabilityDigest?: string };
@@ -79,7 +86,15 @@ export interface SuperAgentWorkerResultSnapshot {
 }
 
 export type SuperAgentControlResponse =
-  | (SupervisorControlResult & { instanceId?: string })
+  | (SupervisorControlResult & { instanceId?: string; evidenceIds?: string[]; runId?: string })
+  | (SupervisorControlResult & {
+      status: 'current';
+      current: SupervisorFence;
+      instanceId?: string;
+      snapshotDigest: string;
+      pendingActions?: SupervisorPendingAction[];
+      children: Array<{ taskId: string; status: string; runId?: string; runStatus?: string }>;
+    })
   | { delivery: LocalWorkerMessageRequest; route?: LocalWorkerMessageRoute; messageStatus?: SupervisorWorkerMessageStatus }
   | { runId: string; taskId: string; status: string; deviceId: string; attemptId: string }
   | SuperAgentWorkerResultSnapshot
@@ -90,8 +105,27 @@ export async function executeSuperAgentControlCommand(
   clientOptions: ResolveGatewayClientOptions = {},
 ): Promise<SuperAgentControlResponse> {
   try {
+    if (payload.operation === 'renew' || payload.operation === 'recover-legacy' || payload.operation === 'resume') {
+      requireExpectedGeneration(payload.expectedGeneration);
+    }
+    if (payload.operation === 'recover-legacy') requireOption(payload.previousInstanceId, 'previous-instance-id');
+    if (payload.operation === 'resume') requireSnapshotDigest(payload.snapshotDigest);
+    if (payload.operation === 'reviewer-inspect' || payload.operation === 'reviewer-opinion') {
+      requireOption(payload.runId, 'run-id');
+    }
+    if (payload.operation === 'reviewer-opinion' && (
+      typeof payload.evidenceDigest !== 'string' || payload.evidenceDigest.length !== 64
+      || !/^[a-f0-9]{64}$/u.test(payload.evidenceDigest)
+      || !['approved', 'rejected', 'change_requested'].includes(payload.verdict)
+      || typeof payload.summary !== 'string' || !payload.summary.trim()
+      || Buffer.byteLength(payload.summary, 'utf8') > 4096
+    )) {
+      throw new CliCommandError('invalid_reviewer_opinion',
+        'Supply a 64-character lowercase hexadecimal evidence digest, a supported verdict, and a non-empty summary of at most 4096 bytes', 2);
+    }
     const client = await resolveGatewayClient(clientOptions);
-    const reviewer = payload.operation === 'reviewer-discover' || payload.operation === 'reviewer-admit-message';
+    const reviewer = payload.operation === 'reviewer-discover' || payload.operation === 'reviewer-admit-message'
+      || payload.operation === 'reviewer-inspect' || payload.operation === 'reviewer-opinion';
     const body = reviewer ? { ...payload, operation: payload.operation.slice('reviewer-'.length) } : payload;
     const { data } = await callPodResource<SuperAgentControlResponse>(client, {
       method: 'POST',
@@ -173,9 +207,19 @@ export async function readWorkerReply(
   return { runId, targetDeviceId, attemptId, messageId, recordedStatus: response.messageStatus, receipt };
 }
 
-function requireOption(value: string | undefined, name: string): string {
-  if (value?.trim()) return value;
+function requireOption<T extends string>(value: T | undefined, name: string): T {
+  if (typeof value === 'string' && value.trim()) return value;
   throw new CliCommandError('missing_option', `Supply --${name} for this operation`, 2);
+}
+
+function requireExpectedGeneration(value: number | undefined): number {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
+  throw new CliCommandError('invalid_argument', 'Supply --expected-generation as a positive safe integer', 2);
+}
+
+function requireSnapshotDigest(value: string | undefined): string {
+  if (typeof value === 'string' && value.length === 64 && /^[0-9a-f]{64}$/u.test(value)) return value;
+  throw new CliCommandError('invalid_argument', 'Supply --snapshot-digest as exactly 64 lowercase hexadecimal characters', 2);
 }
 
 async function readMessageText(): Promise<string> {
@@ -195,14 +239,20 @@ async function readMessageText(): Promise<string> {
   return text;
 }
 
-const operations = ['status', 'claim', 'handoff', 'admit-message', 'grant-reviewer',
-  'reviewer-discover', 'reviewer-admit-message', 'ask', 'reviewer-ask', 'worker-result', 'worker-receipt', 'workers'] as const;
+const operations = ['status', 'claim', 'renew', 'recover-legacy', 'recovery', 'resume', 'handoff', 'admit-message', 'grant-reviewer',
+  'reviewer-discover', 'reviewer-inspect', 'reviewer-opinion', 'reviewer-admit-message', 'ask', 'reviewer-ask', 'worker-result', 'worker-receipt', 'workers'] as const;
 interface ControlArgs {
   operation: typeof operations[number];
+  'expected-generation'?: number;
+  'previous-instance-id'?: string;
+  'snapshot-digest'?: string;
   'target-run-id'?: string;
   'operation-id'?: string;
   'run-id'?: string;
   'reviewer-run-id'?: string;
+  'evidence-digest'?: string;
+  verdict?: 'approved' | 'rejected' | 'change_requested';
+  summary?: string;
   'message-id'?: string;
   'wait-ms'?: number;
   'pod-url'?: string;
@@ -216,10 +266,16 @@ export const superAgentControlCommand: CommandModule<object, ControlArgs> = {
   describe: false,
   builder: (yargs) => yargs
     .positional('operation', { choices: operations, demandOption: true })
+    .option('expected-generation', { type: 'number', description: 'Explicit current controller generation for renew, recover-legacy or resume' })
+    .option('previous-instance-id', { type: 'string', description: 'Explicit previous controller instance for recover-legacy' })
+    .option('snapshot-digest', { type: 'string', description: 'Exact recovery snapshot digest to acknowledge before resume' })
     .option('target-run-id', { type: 'string', description: 'Replacement SuperAgent Run for handoff' })
     .option('operation-id', { type: 'string', description: 'Stable handoff operation ID' })
     .option('run-id', { type: 'string', description: 'Exact target Worker Run' })
     .option('reviewer-run-id', { type: 'string', description: 'Exact reviewer Run to grant access' })
+    .option('evidence-digest', { type: 'string', description: 'Exact 64-character lowercase hexadecimal digest returned by reviewer-inspect' })
+    .option('verdict', { type: 'string', choices: ['approved', 'rejected', 'change_requested'] as const, description: 'Independent review verdict' })
+    .option('summary', { type: 'string', description: 'Non-empty review summary, at most 4096 UTF-8 bytes' })
     .option('message-id', { type: 'string', description: 'Stable Worker message ID' })
     .option('wait-ms', { type: 'number', description: 'How long ask waits for the Worker reply in milliseconds' })
     .option('url', { type: 'string', description: 'Gateway endpoint' })
@@ -253,7 +309,25 @@ export const superAgentControlCommand: CommandModule<object, ControlArgs> = {
         case 'status':
         case 'claim':
         case 'workers':
+        case 'recovery':
           payload = { operation };
+          break;
+        case 'renew':
+          payload = { operation, expectedGeneration: requireExpectedGeneration(args['expected-generation']) };
+          break;
+        case 'recover-legacy':
+          payload = {
+            operation,
+            previousInstanceId: requireOption(args['previous-instance-id'], 'previous-instance-id'),
+            expectedGeneration: requireExpectedGeneration(args['expected-generation']),
+          };
+          break;
+        case 'resume':
+          payload = {
+            operation,
+            snapshotDigest: requireSnapshotDigest(args['snapshot-digest']),
+            expectedGeneration: requireExpectedGeneration(args['expected-generation']),
+          };
           break;
         case 'handoff':
           payload = {
@@ -266,7 +340,13 @@ export const superAgentControlCommand: CommandModule<object, ControlArgs> = {
           payload = { operation, reviewerRunId: requireOption(args['reviewer-run-id'], 'reviewer-run-id'),
             runId: requireOption(args['run-id'], 'run-id') };
           break;
+        case 'reviewer-opinion':
+          payload = { operation, runId: requireOption(args['run-id'], 'run-id'),
+            evidenceDigest: requireOption(args['evidence-digest'], 'evidence-digest'),
+            verdict: requireOption(args.verdict, 'verdict'), summary: requireOption(args.summary, 'summary') };
+          break;
         case 'reviewer-discover':
+        case 'reviewer-inspect':
         case 'worker-result':
           payload = { operation, runId: requireOption(args['run-id'], 'run-id') };
           break;

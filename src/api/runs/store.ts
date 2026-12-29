@@ -1,7 +1,8 @@
+import type { RunSpecification } from '@undefineds.co/models';
 import type { WorkspaceRef } from '../workspace/types';
 import type { RunStatusType, RunStepTypeValue } from './schema';
 
-export interface RunRecordData {
+export interface RunRecordData extends Partial<RunSpecification> {
   /** Base-relative Solid resource id, e.g. `chat/default/2026/05/18/runs.ttl#run_x`. */
   id: string;
   task?: string;
@@ -78,11 +79,21 @@ export interface CreateQueuedRunResult {
   runId: string;
 }
 
+export interface RunStartInput {
+  runId: string;
+  leaseOwner: string;
+  now: number;
+  /** Acquire an unreserved queued Run and start it in the same conditional write. */
+  acquireUntil?: number;
+}
+
 export interface RunStore<TContext> {
   /** Resolve owned storage before constructing current-Pod relations. */
   getPodBaseUrl?(context: TContext): Promise<string | undefined>;
   /** Atomically preserve cancellation and replace the caller's row with the committed state. */
   saveRun(run: RunRecordData, context: TContext): Promise<void>;
+  /** Atomically finish the current owner's RUNNING attempt; rejection leaves the proposal unchanged. */
+  finishOwnedRun(proposed: RunRecordData, owner: string, context: TContext): Promise<boolean>;
   loadRun(id: string, context: TContext): Promise<RunRecordData>;
   /**
    * Read the currently committed Run for an admission decision.
@@ -116,8 +127,58 @@ export interface RunStore<TContext> {
   }, context: TContext): Promise<RunRecordData | undefined>;
   /** Compare the current queued lease and transition to RUNNING before starting the backend. */
   createQueuedRunIfAbsent?(run: RunRecordData, context: TContext): Promise<CreateQueuedRunResult>;
-  startClaimedRun?(input: { runId: string; leaseOwner: string; now: number }, context: TContext):
+  startClaimedRun(input: RunStartInput, context: TContext):
     Promise<RunRecordData | undefined>;
+}
+
+/** Only execution completion fields may replace concurrently committed Run data. */
+export function runFinishChanges(proposed: RunRecordData): Pick<RunRecordData,
+  'status' | 'completedAt' | 'leaseOwner' | 'leaseExpiresAt' | 'heartbeatAt' | 'updatedAt' | 'error'> {
+  return {
+    status: proposed.status,
+    completedAt: proposed.completedAt,
+    leaseOwner: undefined,
+    leaseExpiresAt: undefined,
+    heartbeatAt: proposed.heartbeatAt,
+    updatedAt: proposed.updatedAt,
+    error: proposed.error,
+  };
+}
+
+export function isRunFinishStatus(status: RunRecordData['status']): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled' ||
+    status === 'waiting_input' || status === 'waiting_runner';
+}
+
+/** Merge only metadata produced by this exit, preserving a current approval for the same tool. */
+export function runFinishMetadataChanges(
+  proposed: RunRecordData,
+  current: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const changes: Record<string, unknown> = {};
+  // Approval creation writes its Session before the Run checkpoint. Seed that
+  // relation once; a stale finisher must never replace a committed Session key.
+  const approvalSessionKey = current?.approvalSessionKey ?? proposed.metadata?.approvalSessionKey;
+  if (typeof approvalSessionKey === 'string' && approvalSessionKey.length > 0) {
+    changes.approvalSessionKey = approvalSessionKey;
+  }
+  if (proposed.status === 'failed' && proposed.metadata?.failureDiagnostic !== undefined) {
+    changes.failureDiagnostic = proposed.metadata.failureDiagnostic;
+  }
+  if (proposed.status === 'waiting_input') {
+    if (proposed.metadata?.assistantItemId !== undefined) {
+      changes.assistantItemId = proposed.metadata.assistantItemId;
+    }
+    const tool = proposed.metadata?.waitingTool;
+    if (tool && typeof tool === 'object' && !Array.isArray(tool)) {
+      const previous = current?.waitingTool;
+      changes.waitingTool = previous && typeof previous === 'object' && !Array.isArray(previous) &&
+        (previous as Record<string, unknown>).itemId === (tool as Record<string, unknown>).itemId
+        ? { ...tool, ...previous }
+        : tool;
+    }
+  }
+  return changes;
 }
 
 export type StaleRunReason = 'lease_expired' | 'unleased_timeout';
@@ -215,15 +276,18 @@ export function hasActiveRunLease(
   return Boolean(run.leaseOwner && run.leaseExpiresAt && run.leaseExpiresAt > now);
 }
 
-/** A queued Run may start only while the same lease still owns it. */
+/** Start an existing reservation, or atomically acquire an unreserved queued Run. */
 export function canStartClaimedRun(
   run: Pick<RunRecordData, 'status' | 'startedAt' | 'cancelRequestedAt' | 'deliveryState' |
     'executionDeviceId' | 'leaseOwner' | 'leaseExpiresAt'>,
-  input: { leaseOwner: string; now: number },
+  input: Pick<RunStartInput, 'leaseOwner' | 'now' | 'acquireUntil'>,
 ): boolean {
-  return Number.isSafeInteger(input.now) && input.leaseOwner.length > 0 &&
-    run.startedAt === undefined && !runExecutionRefusal(run) &&
-    run.leaseOwner === input.leaseOwner && hasActiveRunLease(run, input.now);
+  if (!Number.isSafeInteger(input.now) || typeof input.leaseOwner !== 'string' || !input.leaseOwner.trim() ||
+      run.startedAt !== undefined || runExecutionRefusal(run)) return false;
+  if (input.acquireUntil !== undefined) {
+    return Number.isSafeInteger(input.acquireUntil) && input.acquireUntil > input.now && canClaimRun(run, input);
+  }
+  return run.leaseOwner === input.leaseOwner && hasActiveRunLease(run, input.now);
 }
 
 export function canClaimRun(

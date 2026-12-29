@@ -1,13 +1,13 @@
 import { Readable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import type { ApiServer } from '../../src/api/ApiServer';
-import { InMemoryStore, type StoreContext } from '../../src/api/chatkit/store';
+import { InMemoryStore, type CreateReviewReportInput, type ReportRecordData, type StoreContext } from '../../src/api/chatkit/store';
 import { registerPodInvocationProxyRoutes } from '../../src/api/handlers/PodInvocationProxyHandler';
 import type { TerminalRunStatus } from '../../src/api/runs/RunExecutionBackend';
 import { buildRunFinishedEvent } from '../../src/api/runs/RunFinishedEvent';
 import { scheduledLocalRunIdentity, type ScheduledLocalRunReference } from '../../src/api/runs/ScheduledLocalRun';
 import {
-  applySupervisorControl, SUPERVISOR_CONTROL_RELATIVE_PATH, type SupervisorControlInput, type SupervisorControlResult,
+  applySupervisorControl, SUPERVISOR_CONTROL_RELATIVE_PATH, SUPERVISOR_REVIEWER_RELATIVE_PATH, type SupervisorControlInput, type SupervisorControlResult,
 } from '../../src/api/runs/SuperAgentControl';
 import { SuperAgentHost } from '../../src/api/runs/SuperAgentHost';
 import type { RunRecordData } from '../../src/api/runs/store';
@@ -30,14 +30,23 @@ const runner = 'acp:dsh';
 /** The control record of the Pod, held in memory around the real state machine. */
 class ControlledStore extends InMemoryStore<StoreContext> {
   private readonly control = new Map<string, string>();
+  private readonly reviewReports = new Map<string, Promise<ReportRecordData>>();
+
+  public async createReviewReportIfAbsent(context: StoreContext, input: CreateReviewReportInput): Promise<ReportRecordData> {
+    const key = JSON.stringify([context.userId, input.id]);
+    let pending = this.reviewReports.get(key);
+    if (!pending) {
+      pending = this.saveReport(context, input).then(report => ({
+        ...report, reviewerRun: input.reviewerRun, evidenceDigest: input.evidenceDigest,
+      }));
+      this.reviewReports.set(key, pending);
+    }
+    return pending;
+  }
 
   /** Like the Pod store, every Task read accepts the exact IRI as well as the base-relative id. */
   public override async loadTask(taskId: string, context: StoreContext): Promise<TaskRecordData> {
     return super.loadTask(taskId.replace(`${pod}.data/task/`, ''), context);
-  }
-
-  public async loadCommittedTask(taskId: string, context: StoreContext): Promise<TaskRecordData> {
-    return this.loadTask(taskId, context);
   }
 
   public async applySuperAgentControl(input: SupervisorControlInput): Promise<SupervisorControlResult> {
@@ -86,7 +95,7 @@ function harness() {
     const request = Object.assign(Readable.from([Buffer.from(body)]), {
       method, url, headers: { 'content-type': contentType },
       auth: {
-        type: 'solid', webId, internalInvocation: true, scopes: ['orchestrate:tasks', 'sparql:read'],
+        type: 'solid', webId, authorizedPodUrl: pod, internalInvocation: true, scopes: actor.agentRole === 'worker' ? ['inference:write'] : ['orchestrate:tasks', 'sparql:read'],
         actor: {
           agentRole: actor.agentRole, agentId: actor.agentId, runId: actor.run.id,
           threadId: actor.threadId ?? actor.run.thread, taskId: actor.run.task,
@@ -116,11 +125,11 @@ function harness() {
     return host.handleRunFinished(buildRunFinishedEvent({ run: finished, status, taskMetadata: task.metadata, context }), context);
   };
   const dispatch = (actor: Actor, extra: object = {}) => call(actor, 'PATCH', '/.data/task/index.ttl', buildTaskDispatchSparqlUpdate({
-    instruction: 'Fix it', targetAgentId: 'coder', runner, executionDeviceId: deviceId, ...extra,
+    workKey: 'fix', instruction: 'Fix it', targetAgentId: 'coder', runner, executionDeviceId: deviceId, ...extra,
   }), 'application/sparql-update');
-  const report = (actor: Actor, extra: { taskId: string; runId?: string; verdict?: 'approved' | 'rejected' | 'change_requested' }) => call(
+  const report = (actor: Actor, extra: { taskId: string; runId?: string; reviewerRunId?: string; evidenceIds?: string[]; verdict?: 'approved' | 'rejected' | 'change_requested' }) => call(
     actor, 'PATCH', '/.data/reports/2026/12/20/reports.ttl', buildReportSubmitSparqlUpdate({
-      taskId: extra.taskId, runId: extra.runId, verdict: extra.verdict ?? 'change_requested', summary: 'Reviewed the Worker result',
+      taskId: extra.taskId, runId: extra.runId, reviewerRunId: extra.reviewerRunId, evidenceIds: extra.evidenceIds, verdict: extra.verdict ?? 'change_requested', summary: 'Reviewed the Worker result',
     }), 'application/sparql-update',
   );
   const cancel = (actor: Actor, taskId: string) => call(
@@ -130,6 +139,9 @@ function harness() {
   return {
     store, taskService, host, deliver, create, finish,
     control: (actor: Actor, body: object) => call(actor, 'POST', `/${SUPERVISOR_CONTROL_RELATIVE_PATH}`, JSON.stringify(body), 'application/json'),
+    reviewerControl: (actor: Actor, body: object) => call(
+      actor, 'POST', `/${SUPERVISOR_REVIEWER_RELATIVE_PATH}`, JSON.stringify(body), 'application/json',
+    ),
     dispatch,
     report,
     cancel,
@@ -289,21 +301,71 @@ describe('a woken review', () => {
     expect(reviewRun).toBeDefined();
     const reviewTask = await h.store.loadTask(reviewRun.task!, context);
     const review: Actor = { agentRole: 'superagent', agentId: leadAgentId, run: reviewRun };
-    return { ...h, parent, lead, worker, workerTask, reviewTask, reviewRun, review };
+    const dispatchedReviewer = await h.dispatch(lead, { workKey: 'independent-review', targetAgentId: 'independent-reviewer', notifyOnFinish: false });
+    expect(dispatchedReviewer.status).toBe(201);
+    const independentRun = await h.store.loadRun(dispatchedReviewer.body.runId, context);
+    const independent: Actor = { agentRole: 'worker', agentId: 'independent-reviewer', run: independentRun };
+    // Complete proof inputs ensure refusals exercise scope checks, not missing fields.
+    const report: typeof h.report = async (actor, extra) => h.report(actor, {
+      reviewerRunId: independentRun.id,
+      evidenceIds: (await h.store.listEvidence(context, {
+        runId: extra.runId?.replace(`${pod}.data/`, ''),
+      })).map(row => row.id),
+      ...extra,
+    });
+    return { ...h, report, parent, lead, worker, workerTask, reviewTask, reviewRun, review, independent };
   }
 
-  it('lets the review read the woken Worker result and report on it', async () => {
+  it('lets the woken review read the result while only the parent controller finalizes independent review', async () => {
     for (const ids of [
       (worker: RunRecordData, workerTask: TaskRecordData) => ({ taskId: workerTask.id, runId: worker.id }),
       (worker: RunRecordData, workerTask: TaskRecordData) => ({
         taskId: fullTaskIri(workerTask), runId: `${pod}.data/${worker.id}`,
       }),
     ]) {
-      const { control, report, worker, workerTask, review } = await wokenReview();
+      const { store, control, reviewerControl, report, lead, worker, workerTask, review, independent } = await wokenReview();
       expect(await control(review, { operation: 'claim' })).toMatchObject({ status: 200 });
       expect(await control(review, { operation: 'worker-result', runId: worker.id })).toMatchObject({ status: 200 });
-      expect(await report(review, { ...ids(worker, workerTask), verdict: 'change_requested' })).toMatchObject({ status: 201 });
+      const decision = { ...ids(worker, workerTask), verdict: 'change_requested' as const };
+      expect(await report(review, decision)).toMatchObject({
+        status: 409, body: { error: { code: 'REVIEW_CONFLICT', message: 'Review participants must belong to the current SuperAgent' } },
+      });
+      expect(await report(lead, decision)).toMatchObject({
+        status: 409, body: { error: { code: 'REVIEW_CONFLICT', message: 'The independent opinion is missing, expired, or conflicts with this decision' } },
+      });
+      expect(await store.listReports(context)).toHaveLength(0);
+      expect(await control(lead, { operation: 'grant-reviewer', reviewerRunId: independent.run.id, runId: worker.id }))
+        .toMatchObject({ status: 200, body: { status: 'current' } });
+      const inspected = await reviewerControl(independent, { operation: 'inspect', runId: worker.id });
+      expect(inspected).toMatchObject({ status: 200, body: { evidenceIds: expect.any(Array) } });
+      expect(inspected.body.evidenceIds.length).toBeGreaterThan(0);
+      expect(await reviewerControl(independent, {
+        operation: 'opinion', runId: worker.id, evidenceDigest: inspected.body.review.evidenceDigest,
+        verdict: 'change_requested', summary: 'Confirmed the failed Worker evidence independently',
+      })).toMatchObject({ status: 200, body: { review: { opinion: 'change_requested' } } });
+      const submitted = await report(lead, decision);
+      expect(submitted).toMatchObject({ status: 201, body: { runId: worker.id, verdict: 'change_requested' } });
+      expect(await report(lead, decision)).toMatchObject({ status: 201, body: { reportId: submitted.body.reportId } });
+      expect(await store.listReports(context)).toHaveLength(1);
     }
+  });
+
+  it('refuses independent review when the terminal Worker has no evidence', async () => {
+    const { store, control, report, lead, worker, workerTask, independent } = await wokenReview();
+    const missingEvidence = vi.spyOn(store, 'listEvidence').mockResolvedValue([]);
+    const refused = {
+      status: 409,
+      body: { error: {
+        code: 'REVIEW_CONFLICT',
+        message: 'A terminal Run and complete, verifiable evidence are required for review',
+      } },
+    };
+    expect(await control(lead, {
+      operation: 'grant-reviewer', reviewerRunId: independent.run.id, runId: worker.id,
+    })).toMatchObject(refused);
+    expect(await report(lead, { taskId: workerTask.id, runId: worker.id })).toMatchObject(refused);
+    expect(await store.listReports(context)).toHaveLength(0);
+    missingEvidence.mockRestore();
   });
 
   it('refuses worker-result before the review claims control', async () => {
@@ -311,25 +373,28 @@ describe('a woken review', () => {
     expect(await control(review, { operation: 'worker-result', runId: worker.id })).toMatchObject({ status: 409 });
   });
 
-  it('refuses a report before the review claims control and accepts it once claimed', async () => {
-    const { control, report, host, worker, workerTask, review } = await wokenReview();
-    const submit = vi.spyOn(host, 'submitReviewReport');
-    const unclaimed = await report(review, { taskId: workerTask.id, runId: worker.id });
-    expect(unclaimed).toMatchObject({ status: 409, body: { error: { code: 'STALE_SUPERVISOR' } } });
-    expect(JSON.stringify(unclaimed.body)).toContain('xpod superagent claim');
-    expect(submit).not.toHaveBeenCalled();
+  it('requires current control and independent scope even after the woken review claims', async () => {
+    const { store, control, report, worker, workerTask, review } = await wokenReview();
+    const decision = { taskId: workerTask.id, runId: worker.id };
+    expect(await report(review, decision)).toMatchObject({
+      status: 409, body: { error: { code: 'REVIEW_CONFLICT', message: 'Only the current controller may submit a final review' } },
+    });
     expect(await control(review, { operation: 'claim' })).toMatchObject({ status: 200 });
-    expect(await report(review, { taskId: workerTask.id, runId: worker.id })).toMatchObject({ status: 201 });
+    expect(await report(review, decision)).toMatchObject({
+      status: 409, body: { error: { code: 'REVIEW_CONFLICT', message: 'Review participants must belong to the current SuperAgent' } },
+    });
+    expect(await store.listReports(context)).toHaveLength(0);
   });
 
   it('refuses other Workers, reports and cancel after the review claims control', async () => {
     const h = await wokenReview();
     const { store, control, dispatch, report, cancel, lead, workerTask, review } = h;
 
-    const secondDispatched = await dispatch(lead);
+    const secondDispatched = await dispatch(lead, { workKey: 'second-fix' });
     expect(secondDispatched.status).toBeLessThan(300);
     const secondWorker = await store.loadRun(secondDispatched.body.runId, context);
     const secondWorkerTask = await store.loadTask(secondWorker.task!, context);
+    await h.finish(secondWorker, 'completed');
 
     const otherAgentId = 'other-superagent';
     const { run: otherRun } = await h.create('superagent', otherAgentId);
@@ -339,16 +404,25 @@ describe('a woken review', () => {
     expect(otherDispatched.status).toBeLessThan(300);
     const otherWorker = await store.loadRun(otherDispatched.body.runId, context);
     const otherWorkerTask = await store.loadTask(otherWorker.task!, context);
+    await h.finish(otherWorker, 'completed');
 
     expect(await control(review, { operation: 'claim' })).toMatchObject({ status: 200 });
 
     const refused = { status: 403 };
     expect(await control(review, { operation: 'worker-result', runId: secondWorker.id })).toMatchObject(refused);
-    expect(await report(review, { taskId: secondWorkerTask.id, runId: secondWorker.id })).toMatchObject(refused);
-    expect(await report(review, { taskId: secondWorkerTask.id })).toMatchObject(refused);
+    expect(await report(review, { taskId: secondWorkerTask.id, runId: secondWorker.id })).toMatchObject({
+      status: 409, body: { error: { code: 'REVIEW_CONFLICT', message: 'Review participants must belong to the current SuperAgent' } },
+    });
+    expect(await report(review, { taskId: secondWorkerTask.id })).toMatchObject({
+      status: 409, body: { error: { code: 'REVIEW_CONFLICT', message: 'Review requires the target and reviewer Runs, a summary and a consistent verdict' } },
+    });
     expect(await control(review, { operation: 'worker-result', runId: otherWorker.id })).toMatchObject(refused);
-    expect(await report(review, { taskId: otherWorkerTask.id, runId: otherWorker.id })).toMatchObject(refused);
-    expect(await report(review, { taskId: workerTask.id, runId: secondWorker.id })).toMatchObject(refused);
+    expect(await report(review, { taskId: otherWorkerTask.id, runId: otherWorker.id })).toMatchObject({
+      status: 409, body: { error: { code: 'REVIEW_CONFLICT', message: 'Review participants must belong to the current SuperAgent' } },
+    });
+    expect(await report(review, { taskId: workerTask.id, runId: secondWorker.id })).toMatchObject({
+      status: 404, body: { error: { code: 'TASK_NOT_FOUND', message: 'Task not found within the target Run scope' } },
+    });
     expect(await cancel(review, workerTask.id)).toMatchObject(refused);
   });
 
@@ -362,7 +436,9 @@ describe('a woken review', () => {
     expect(await control(sibling, { operation: 'claim' })).toMatchObject({ status: 200 });
     const refused = { status: 403 };
     expect(await control(sibling, { operation: 'worker-result', runId: worker.id })).toMatchObject(refused);
-    expect(await report(sibling, { taskId: workerTask.id, runId: worker.id })).toMatchObject(refused);
+    expect(await report(sibling, { taskId: workerTask.id, runId: worker.id })).toMatchObject({
+      status: 409, body: { error: { code: 'REVIEW_CONFLICT', message: 'Review participants must belong to the current SuperAgent' } },
+    });
   });
 
   it('refuses when reverseWake is changed to name another SuperAgent Worker', async () => {
@@ -376,6 +452,7 @@ describe('a woken review', () => {
     expect(dispatched.status).toBeLessThan(300);
     const otherWorker = await store.loadRun(dispatched.body.runId, context);
     const otherWorkerTask = await store.loadTask(otherWorker.task!, context);
+    await h.finish(otherWorker, 'completed');
 
     expect(await control(review, { operation: 'claim' })).toMatchObject({ status: 200 });
     const reverseWake = reviewTask.metadata?.reverseWake as Record<string, unknown> | undefined;
@@ -390,6 +467,8 @@ describe('a woken review', () => {
 
     const refused = { status: 403 };
     expect(await control(review, { operation: 'worker-result', runId: otherWorker.id })).toMatchObject(refused);
-    expect(await report(review, { taskId: otherWorkerTask.id, runId: otherWorker.id })).toMatchObject(refused);
+    expect(await report(review, { taskId: otherWorkerTask.id, runId: otherWorker.id })).toMatchObject({
+      status: 409, body: { error: { code: 'REVIEW_CONFLICT', message: 'Review participants must belong to the current SuperAgent' } },
+    });
   });
 });

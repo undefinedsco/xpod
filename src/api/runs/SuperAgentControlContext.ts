@@ -65,15 +65,16 @@ export function buildSuperAgentCliInstructions(options?: {
     ...(options?.podUrl ? [`- Authoritative Pod Root: ${options.podUrl}`] : []),
     '- Discover Pod schema & custom RDF tables: `xpod rdf sparql --schema [--scope <dir/>]`',
     '- Run read-only SPARQL queries: `xpod rdf sparql --scope <dir/> \'<SELECT/ASK query>\'`',
-    '- Dispatch a worker task: `xpod task dispatch --instruction \'...\' --target-agent <id> [--title \'...\'] [--owned-path <path>] [--depends-on <taskId>] [--supersedes <taskId>] [--swarm-role <builder|verifier|scout>] [--model-tier <deepseek|hydrogen|helium|neon|carbon|fast|balanced|strong>]`',
+    '- Dispatch a worker task (managed work requires --work-key, reuse on retry, use a new key with --supersedes for rework): `xpod task dispatch --work-key <stable-key> --instruction \'...\' --target-agent <id> [--title \'...\'] [--owned-path <path>] [--depends-on <taskId>] [--supersedes <taskId>] [--swarm-role <builder|verifier|scout>] [--model-tier <deepseek|hydrogen|helium|neon|carbon|fast|balanced|strong>]`',
     '- Cancel a task run: `xpod task cancel <taskId> --reason \'...\' [--superseded-by <taskId>]`',
-    '- Submit a structured review report: `xpod report submit --task <taskId> --verdict <approved|rejected|change_requested> --summary \'...\' [--run <runId>] [--evidence <iri>] [--finding \'...\'] [--next-action <action>]`',
+    '- Only the current controller may publish after an independent opinion on the exact current evidence: `xpod report submit --task <taskId> --verdict <approved|rejected|change_requested> --summary \'...\' --run <runId> --reviewer-run-id <reviewerRunId> --evidence <iri> [--finding \'...\'] [--next-action <action>]`. Repeat --evidence for each evidence ID.',
   ];
   if (options?.includeSwarmControl) {
     lines.push(
       '- In every Run, first claim control: `xpod superagent claim --json`. Without it other control commands answer STALE_SUPERVISOR.',
+      '- After takeover, if recoveryPending is true, read `xpod superagent recovery --json`. Inspect children and unfinished actions, then use `xpod superagent resume --expected-generation <n> --snapshot-digest <digest> --json`. Read again on conflict. Never restart a Worker just because its controller changed.',
       '- To place a Worker on this device, dispatch with `--target-agent worker --runner <runner> --execution-device <deviceId> --model <model> --no-wait-for-completion`, then end this Run. The device runs one Task at a time, so waiting for the Worker blocks it. You are woken with a new Task when it finishes.',
-      '- To finish a review, always submit `xpod report submit`, also when the Worker failed.',
+      '- For a terminal Worker with evidence, authorize a separate reviewer via `xpod superagent grant-reviewer --run-id <runId> --reviewer-run-id <reviewerRunId>`. The reviewer uses reviewer-inspect and reviewer-opinion. Wait for the recorded opinion, even for a failed Worker. Recheck changed evidence.',
       '- Inspect active workers & controller fence: `xpod superagent status --json` / `xpod superagent workers --json`',
       '- Query or inspect a placed worker result: `xpod superagent worker-result --run-id <runId> --json` / `printf \'...\' | xpod superagent ask --run-id <runId> --message-id <id> --json`',
       '- Verification discipline: never trust Worker self-reports alone; require deterministic `code` gate Evidence or an independent `verifier` Worker before approving.',

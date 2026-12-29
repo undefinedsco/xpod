@@ -132,19 +132,44 @@ export function resolvePodResourceUrl(client: GatewayClientConfig, relativePath:
   return new URL(`${canonical.pathname}${canonical.search}`, client.transportOrigin).toString();
 }
 
-export async function callPodResource<T = unknown>(
-  client: GatewayClientConfig,
-  input: {
-    method: 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH';
-    relativePath: string;
-    contentType?: string;
-    accept?: string;
-    body?: string;
-  },
+interface PodResourceRequest {
+  method: 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH';
+  relativePath: string;
+  contentType?: string;
+  accept?: string;
+  body?: string;
+}
+
+export function callPodResource<T = unknown>(client: GatewayClientConfig, input: PodResourceRequest) {
+  return requestPodResource<T>(client, input);
+}
+
+/**
+ * A separate export keeps a CLI paired with an old external client from
+ * silently dropping a write precondition it does not understand.
+ */
+export async function patchPodResourceConditionally<T = unknown>(
+  client: GatewayClientConfig, input: Omit<PodResourceRequest, 'method'>,
+  condition: { ifMatch: string } | { ifNoneMatch: '*' },
+) {
+  const isObject = condition !== null && typeof condition === 'object' && !Array.isArray(condition);
+  const update = isObject && 'ifMatch' in condition && !('ifNoneMatch' in condition) &&
+    typeof condition.ifMatch === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/u.test(condition.ifMatch);
+  const create = isObject && 'ifNoneMatch' in condition && !('ifMatch' in condition) && condition.ifNoneMatch === '*';
+  if (!update && !create) {
+    throw new CliCommandError('invalid_argument', 'A single strong ETag or a create-only condition is required', 2);
+  }
+  const header: Record<string, string> = update ? { 'If-Match': condition.ifMatch } : { 'If-None-Match': '*' };
+  return requestPodResource<T>(client, { ...input, method: 'PATCH' }, header);
+}
+
+async function requestPodResource<T>(
+  client: GatewayClientConfig, input: PodResourceRequest, condition?: Record<string, string>,
 ): Promise<{ status: number; headers: Headers; contentType: string; data: T; rawText: string }> {
   const targetUrl = resolvePodResourceUrl(client, input.relativePath);
   const headers: Record<string, string> = {
     Accept: input.accept ?? 'application/json',
+    ...condition,
   };
   if (input.contentType) {
     headers['Content-Type'] = input.contentType;

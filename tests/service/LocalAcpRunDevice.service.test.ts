@@ -9,7 +9,8 @@ import { registerLocalRunDeliveryRoute } from '../../src/api/handlers/LocalRunDe
 import { AuthMiddleware } from '../../src/api/middleware/AuthMiddleware';
 import type { AgentRuntimeEvent } from '../../src/api/runs/AgentRuntimeTypes';
 import { InstalledAcpDevices } from '../../src/api/runs/InstalledAcpDevices';
-import { LocalAcpRunDevice, MAX_CONCURRENT_ACP_RUNS } from '../../src/api/runs/LocalAcpRunDevice';
+import { extractAcpWorkerTaskPolicy, LocalAcpRunDevice, MAX_CONCURRENT_ACP_RUNS,
+  type LocalAcpRunDeviceOptions } from '../../src/api/runs/LocalAcpRunDevice';
 import { LOCAL_RUN_DELIVERY_PATH } from '../../src/api/runs/LocalRunDelivery';
 import { LocalRunDispatchStore } from '../../src/api/runs/LocalRunDispatchStore';
 import type { ApprovedApprovalRecord, LocalPendingApproval } from '../../src/api/runs/PiDurableToolRecovery';
@@ -41,6 +42,8 @@ function fixture() {
     storageDir, scope,
     registry: { hasProbedRuntime: vi.fn().mockReturnValue(true), start },
     resolveContext: vi.fn().mockResolvedValue(undefined),
+    resolveTaskPolicy: undefined as LocalAcpRunDeviceOptions['resolveTaskPolicy'],
+    resolveSuperAgentControl: undefined as LocalAcpRunDeviceOptions['resolveSuperAgentControl'],
     syncNextProjection: (outbox: RunProjectionOutbox) => outbox.syncNext(async projection => {
       published.push(projection);
       return { runId: projection.runId, version: projection.version };
@@ -464,6 +467,7 @@ describe('several accepted Runs on one device', () => {
     ...request, requestId: `request-${name}`, runId: `task/${name}/2026/11/25/runs.ttl#run`,
     projection: { ...request.projection, workspace, thread: `${scope.podIri}.data/task/${name}/index.ttl#thread` },
   });
+  const taskIri = (name: string) => `${scope.podIri}.data/task/${name}/index.ttl#task_${name}`;
   const inOwnWorkspace = (name: string) => task(name, `${scope.podIri}${name}/`);
   const settled = (f: ReturnType<typeof fixture>, runId: string, status: string) => vi.waitFor(
     () => expect(f.published).toContainEqual(expect.objectContaining({ runId, status })), { timeout: 6_000 });
@@ -579,6 +583,86 @@ describe('several accepted Runs on one device', () => {
       f.clean();
     }
   }, 20_000);
+
+  it('leaves a policy-read failure pending, runs later accepted work, and retries the earlier Run once', async () => {
+    const f = fixture();
+    f.options.resolveContext.mockResolvedValue(f.context);
+    const firstTask = task('policy-first');
+    const secondTask = task('policy-second');
+    const firstId = taskIri('policy-first');
+    const secondId = taskIri('policy-second');
+    const first = { ...firstTask, projection: { ...firstTask.projection, task: firstId } };
+    const second = { ...secondTask, projection: { ...secondTask.projection, task: secondId } };
+    let firstPolicyAvailable = false;
+    let observeFirstPolicyFailure!: () => void;
+    const firstPolicyFailure = new Promise<void>((resolve) => { observeFirstPolicyFailure = resolve; });
+    const resolveTaskPolicy = vi.fn(async ({ taskId }: { taskId: string; context: unknown; signal: AbortSignal }) => {
+      if (taskId === firstId && !firstPolicyAvailable) {
+        observeFirstPolicyFailure();
+        throw new Error('temporary task policy read failure');
+      }
+      return undefined;
+    });
+    f.options.resolveTaskPolicy = resolveTaskPolicy;
+    const device = await LocalAcpRunDevice.open(f.options);
+    try {
+      device.accept(first, scope);
+      device.accept(second, scope);
+      await firstPolicyFailure;
+      await settled(f, second.runId, 'completed');
+      expect(f.start).toHaveBeenCalledTimes(1);
+      expect(f.start.mock.calls.map(([input]) => input.runId)).toEqual([second.runId]);
+      expect(f.start.mock.calls.some(([input]) => input.runId === first.runId)).toBe(false);
+
+      firstPolicyAvailable = true;
+      device.setMaxConcurrentRuns(null);
+      await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2), { timeout: 6_000 });
+      expect(f.start.mock.calls.map(([input]) => input.runId)).toEqual([second.runId, first.runId]);
+      await settled(f, first.runId, 'completed');
+      expect(resolveTaskPolicy.mock.calls.filter(([input]) => input.taskId === firstId).length).toBeGreaterThanOrEqual(2);
+      expect(f.start.mock.calls.filter(([input]) => input.runId === first.runId)).toHaveLength(1);
+    } finally {
+      await device.close();
+      f.clean();
+    }
+  }, 15_000);
+
+  it('keeps only the exact requested model on a SuperAgent control Run', async () => {
+    const f = fixture();
+    f.options.resolveContext.mockResolvedValue(f.context);
+    const control = { binding: { runId: request.runId }, close: vi.fn(async () => undefined) } as never;
+    f.options.resolveSuperAgentControl = vi.fn(async () => control);
+    f.options.resolveTaskPolicy = vi.fn()
+      .mockResolvedValueOnce({ model: 'codex-exact-model', modelTier: 'strong', swarmRole: 'builder', ownedPaths: ['src/only-this'] })
+      .mockResolvedValueOnce(undefined);
+    const device = await LocalAcpRunDevice.open(f.options);
+    try {
+      const managed = { ...request, projection: { ...request.projection, task: taskIri('superagent') } };
+      const noModelTask = task('superagent-no-model');
+      const noModel = { ...noModelTask, projection: { ...noModelTask.projection, task: taskIri('superagent-no-model') } };
+      device.accept(managed, scope);
+      device.accept(noModel, scope);
+      await vi.waitFor(() => expect(f.start).toHaveBeenCalledTimes(2), { timeout: 6_000 });
+      expect(f.start.mock.calls[0]![0].config).toMatchObject({
+        agentRole: 'superagent', model: 'codex-exact-model', runner: { protocol: 'acp', type: 'claude' },
+      });
+      expect(f.start.mock.calls[0]![0].config).not.toHaveProperty('modelTier');
+      expect(f.start.mock.calls[0]![0].config).not.toHaveProperty('swarmRole');
+      expect(f.start.mock.calls[0]![0].config).not.toHaveProperty('ownedPaths');
+      expect(f.start.mock.calls[1]![0].config).not.toHaveProperty('model');
+    } finally {
+      await device.close();
+      f.clean();
+    }
+  }, 12_000);
+});
+
+it('rejects explicitly malformed model policy instead of treating it as unrequested', () => {
+  expect(extractAcpWorkerTaskPolicy({})).toBeUndefined();
+  expect(extractAcpWorkerTaskPolicy({ model: ' exact-model ' })).toEqual({ model: 'exact-model' });
+  for (const model of [ ['first', 'second'], 17, { id: 'model' }, '' ]) {
+    expect(() => extractAcpWorkerTaskPolicy({ model })).toThrow('Invalid explicit Task model policy');
+  }
 });
 
 it('keeps the full detail of an open native approval only on the device and removes it once decided', async () => {

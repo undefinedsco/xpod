@@ -72,6 +72,8 @@ export interface LocalWorkspaceReadBindingSource {
     readonly receipt: LocalRunDispatchReceipt;
     readonly workspace: string;
     readonly runner: string;
+    readonly task?: string;
+    readonly specification?: string;
     readonly submission?: LocalRunNativeSubmission;
   } | undefined;
 }
@@ -190,7 +192,7 @@ export function createLocalWorkspaceReadTool(
       retain: 'head',
     },
     async execute(args, api, context) {
-      const workspace = await selectWorkspaceBinding({
+      const { workspace } = await selectWorkspaceBinding({
         scope, binding, root, api, context, operation: 'read',
       });
       const relative = canonicalWorkspaceSelector(args.path, 'read');
@@ -285,7 +287,7 @@ export function createLocalWorkspaceListTool(
       retain: 'head',
     },
     async execute(args, api, context) {
-      const workspace = await selectWorkspaceBinding({
+      const { workspace } = await selectWorkspaceBinding({
         scope, binding, root, api, context, operation: 'list',
       });
       const relative = canonicalWorkspaceSelector(args.path, 'list');
@@ -409,7 +411,13 @@ export async function selectWorkspaceBinding(input: {
   readonly api: ToolExecutionApi;
   readonly context: ToolContext;
   readonly operation: WorkspaceOperation;
-}): Promise<string> {
+}): Promise<{
+  workspace: string;
+  receipt: LocalRunDispatchReceipt;
+  submission: LocalRunNativeSubmission;
+  task?: string;
+  specification?: string;
+}> {
   const { scope, binding, root, api, context, operation } = input;
   const selection = await api.commit(async tx => selectLocalPiApprovalBinding(tx, {
     conversationId: api.conversationId,
@@ -442,7 +450,7 @@ export async function selectWorkspaceBinding(input: {
   if (accepted.runner !== LOCAL_PI_RUNNER) {
     throw new Error('The Run workspace does not belong to this Pi execution');
   }
-  return workspace;
+  return { workspace, receipt, submission, task: accepted.task, specification: accepted.specification };
 }
 
 /** Recheck current Pod access before each tool call. */

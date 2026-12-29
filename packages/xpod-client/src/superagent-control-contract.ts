@@ -29,8 +29,33 @@ export interface SupervisorReviewerScope {
 
 export type SupervisorWorkerMessageStatus = 'admitted' | 'queued' | 'received' | 'replied' | 'closed';
 
+export type SupervisorReviewOpinion = 'approved' | 'rejected' | 'change_requested';
+
+/** Persisted independent review state; decision fields are present after commitment. */
+export interface SupervisorReviewReceipt {
+  scope: SupervisorReviewerScope;
+  evidenceDigest: string;
+  expiresAt: string;
+  opinion?: SupervisorReviewOpinion;
+  summary?: string;
+  decisionDigest?: string;
+  reportId?: string;
+  decidedAt?: string;
+}
+
+/** Content-free action reference used to reconcile a successor's recovery snapshot. */
+export interface SupervisorPendingAction {
+  actionId: string;
+  action: SupervisorActionKind;
+  digest: string;
+  from: SupervisorFence;
+}
+
 export type SupervisorControlResult =
-  | { status: 'current' | 'refused'; current?: SupervisorFence; route?: SupervisorControllerRoute }
+  | { status: 'current'; current?: SupervisorFence; route?: SupervisorControllerRoute;
+      leaseExpiresAt?: string; expired?: boolean; recoveryPending?: boolean;
+      pendingActions?: SupervisorPendingAction[]; journalDigest?: string; review?: SupervisorReviewReceipt }
+  | { status: 'refused'; current?: SupervisorFence; route?: SupervisorControllerRoute }
   | { status: 'handed-off'; current: SupervisorFence; granted: SupervisorFence; route?: SupervisorControllerRoute }
   | { status: 'receipt-authorized'; current: SupervisorFence; digest: string; messageStatus?: SupervisorWorkerMessageStatus }
   | { status: 'admitted' | 'duplicate' | 'verified'; current: SupervisorFence; accepted: SupervisorFence }

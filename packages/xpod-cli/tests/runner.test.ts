@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { runCli } from '../src/core';
 import { probeLocalRunnerHarnesses, readRunnerStatus } from '../src/commands/runner';
@@ -49,21 +51,28 @@ function fakeStore(calls: Array<{ id: string; args: string[] }>, exitCode = 0): 
 }
 
 test('xpod runner --help and xpod runner start --help work without installing any modules', async () => {
-  const calls: Array<{ id: string; args: string[] }> = [];
-  const store = fakeStore(calls);
+  // CLI help exits the process. Run the real entry point in a child so Bun can finish the suite.
+  const help = (args: string[]) => {
+    const core = fileURLToPath(new URL('../src/core.ts', import.meta.url));
+    const child = spawnSync(process.execPath, ['-e', `
+      import { runCli } from ${JSON.stringify(core)};
+      const store = new Proxy({}, { get(_, key) { throw new Error('Unexpected module access: ' + String(key)); } });
+      await runCli(${JSON.stringify(args)}, store);
+    `], { encoding: 'utf8', timeout: 10_000 });
+    expect(child.status, child.error?.message ?? child.stderr).toBe(0);
+    return child;
+  };
 
-  const rootHelp = await captureOutput(() => runCli(['runner', '--help'], store));
+  const rootHelp = help(['runner', '--help']);
   expect(rootHelp.stdout).toContain('runner start');
   expect(rootHelp.stdout).toContain('runner status');
-  expect(calls).toEqual([]);
 
-  const startHelp = await captureOutput(() => runCli(['runner', 'start', '--help'], store));
+  const startHelp = help(['runner', 'start', '--help']);
   expect(startHelp.stdout).toContain('--cloud');
   expect(startHelp.stdout).toContain('--data');
   expect(startHelp.stdout).toContain('--device-id');
   expect(startHelp.stdout).toContain('--foreground');
   expect(startHelp.stdout).toContain('--json');
-  expect(calls).toEqual([]);
 });
 
 test('xpod runner status --json detects local ACP CLIs and reports status without css module or xpod start', async () => {

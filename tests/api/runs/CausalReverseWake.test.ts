@@ -146,6 +146,8 @@ describe('Causal reverse wake & xpod/run.finished anti-loop circuit breaker', ()
     });
     expect(wokenRequests[0].reviewPrompt).toContain('xpod rdf sparql');
     expect(wokenRequests[0].reviewPrompt).toContain('xpod report submit');
+    expect(wokenRequests[0].reviewPrompt).toContain('independent reviewer');
+    expect(wokenRequests[0].reviewPrompt).toContain('current controller');
     expect(wokenRequests[0].reviewPrompt).not.toContain('/v1/pod/sparql');
     expect(wokenRequests[0].reviewPrompt).not.toContain('/api/reports');
   });
@@ -566,6 +568,8 @@ describe('Causal reverse wake & xpod/run.finished anti-loop circuit breaker', ()
           await submitReport.execute('rev-1', {
             taskId: request.sourceTaskId!,
             runId: request.sourceRunId,
+            reviewerRunId: 'run-independent-1',
+            evidenceIds: [`evidence-${request.sourceRunId}`],
             verdict: 'change_requested',
             summary: 'Missing edge-case test',
             findings: ['Add empty-input test'],
@@ -584,6 +588,8 @@ describe('Causal reverse wake & xpod/run.finished anti-loop circuit breaker', ()
         await submitReport.execute('rev-2', {
           taskId: request.sourceTaskId!,
           runId: request.sourceRunId,
+          reviewerRunId: 'run-independent-2',
+          evidenceIds: [`evidence-${request.sourceRunId}`],
           verdict: 'approved',
           summary: 'All findings addressed',
           nextAction: 'deliver_to_user',

@@ -14,7 +14,7 @@ import {
   type SuperAgentControlBinding,
 } from '../../../src/api/runs/SuperAgentControlContext';
 
-describe('AGY ACP SuperAgent control surface', () => {
+describe('ACP SuperAgent control surface', () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
@@ -123,18 +123,20 @@ describe('AGY ACP SuperAgent control surface', () => {
     expect(briefing).toContain('xpod superagent claim --json');
     expect(briefing).toContain('STALE_SUPERVISOR');
     expect(briefing).toContain('--target-agent worker --runner <runner> --execution-device <deviceId> --model <model> --no-wait-for-completion');
-    expect(briefing).toContain('always submit `xpod report submit`, also when the Worker failed');
+    expect(briefing).toContain('xpod superagent grant-reviewer');
+    expect(briefing).toContain('--reviewer-run-id <reviewerRunId>');
+    expect(briefing).not.toContain('always submit `xpod report submit`');
 
     const withoutSwarmControl = buildSuperAgentCliInstructions({ includeSwarmControl: false });
     expect(withoutSwarmControl).not.toContain('xpod superagent claim --json');
     expect(withoutSwarmControl).not.toContain('STALE_SUPERVISOR');
     expect(withoutSwarmControl).not.toContain('--target-agent worker --runner <runner> --execution-device <deviceId> --model <model> --no-wait-for-completion');
-    expect(withoutSwarmControl).not.toContain('always submit `xpod report submit`, also when the Worker failed');
+    expect(withoutSwarmControl).not.toContain('xpod superagent grant-reviewer');
   });
 
-  it('wires acp:agy SuperAgent control binding through LocalAcpRunDevice without opening Xpod model access', async () => {
+  it.each(['agy', 'codex'] as const)('wires acp:%s SuperAgent control binding through LocalAcpRunDevice without opening Xpod model access', async (runner) => {
     const openModelAccess = vi.fn(async () => undefined);
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'xpod-agy-superagent-'));
+    const dir = await mkdtemp(path.join(os.tmpdir(), `xpod-${runner}-superagent-`));
     tempDirs.push(dir);
     const scope = { webId: 'https://id.example/alice/profile/card#me', podIri: 'https://pod.example/alice/', deviceId: 'mac-mini' };
     const context: StoreContext = { userId: scope.webId, auth: { type: 'solid', webId: scope.webId, authorizedPodUrl: scope.podIri } };
@@ -150,7 +152,7 @@ describe('AGY ACP SuperAgent control surface', () => {
       storageDir: path.join(dir, 'scope'),
       scope,
       registry: {
-        hasProbedRuntime: (id) => id === 'agy',
+        hasProbedRuntime: (id) => id === runner,
         start: async function* (input) {
           capturedInputs.push(input);
           input.localExecution?.confirmTurnCompleted?.();
@@ -182,15 +184,15 @@ describe('AGY ACP SuperAgent control surface', () => {
 
     try {
       device.accept({
-        requestId: 'req-agy-sa-1',
-        runId: 'task/sa/2026/12/10/runs.ttl#run_agy_1',
+        requestId: `req-${runner}-sa-1`,
+        runId: `task/sa/2026/12/10/runs.ttl#run_${runner}_1`,
         targetDeviceId: 'mac-mini',
         body: 'Review blueprint and dispatch builder worker',
         projection: {
           thread: 'https://pod.example/alice/.data/chat/sa/index.ttl#this',
           task: 'https://pod.example/alice/.data/tasks/index.ttl#sa',
           workspace: 'https://pod.example/alice/.data/workspaces/xpod#this',
-          runner: 'acp:agy',
+          runner: `acp:${runner}`,
           createdAt: Math.floor(Date.now() / 1_000),
         },
       }, scope);
@@ -202,7 +204,7 @@ describe('AGY ACP SuperAgent control surface', () => {
 
       expect(capturedInputs).toHaveLength(1);
       const started = capturedInputs[0]!;
-      expect(started.config.runner).toEqual({ protocol: 'acp', type: 'agy' });
+      expect(started.config.runner).toEqual({ protocol: 'acp', type: runner });
       expect(started.config.agentRole).toBe('superagent');
       expect(started.localExecution?.superAgentControl).toMatchObject({
         agentRole: 'superagent',
@@ -214,7 +216,7 @@ describe('AGY ACP SuperAgent control surface', () => {
       expect(started.prompt).toContain('[Xpod SuperAgent Control Context]');
       expect(started.prompt).toContain('Review blueprint and dispatch builder worker');
       expect(projectedStatuses).toContain('completed');
-      // AGY signs in with its own vendor, so it never gets the owner's Xpod models.
+      // These ACP adapters use their own login for inference.
       expect(openModelAccess).not.toHaveBeenCalled();
       expect(started.localExecution).not.toHaveProperty('modelAccess');
     } finally {

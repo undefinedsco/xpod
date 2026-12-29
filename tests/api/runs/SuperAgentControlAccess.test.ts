@@ -99,6 +99,38 @@ describe('SuperAgent control access', () => {
     return response.status;
   }
 
+  it('renews active ownership through the same freshly signed relay and stops on close', async () => {
+    let renewed!: () => void;
+    const observedRenewal = new Promise<void>((resolve) => { renewed = resolve; });
+    respond = (response) => {
+      const operation = JSON.parse(seen[seen.length - 1].body).operation;
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({
+        status: 'current', instanceId: 'run-1', current: { instanceId: 'run-1', generation: 7 },
+        leaseExpiresAt: '2026-12-19T00:02:00.000Z', expired: false,
+      }));
+      if (operation === 'renew') renewed();
+    };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const control = (await open())!;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await observedRenewal;
+      await control.close();
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(seen.map(({ body }) => JSON.parse(body))).toEqual([
+        { operation: 'status' }, { operation: 'renew', expectedGeneration: 7 },
+      ]);
+      for (const request of seen) {
+        const claims = codec.decode(request.authorization!.slice('Bearer '.length))!;
+        expect(claims.actor).toMatchObject({ runId: 'run-1', agentRole: 'superagent' });
+      }
+      expect(await readdir(path.join(storageDir, 'run-control'))).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps commands working long after the first credential expired', async () => {
     const control = (await open())!;
     for (let hour = 0; hour < 3; hour += 1) {

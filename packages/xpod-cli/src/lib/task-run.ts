@@ -16,6 +16,7 @@ export interface TaskRunInput {
   deviceId: string;
   runner: string;
   workspace: string;
+  specification?: string;
   title?: string;
   model?: string;
   agentId?: string;
@@ -26,7 +27,14 @@ export interface TaskRunInput {
   intervalSeconds?: number;
   source?: string;
   requestId?: string;
+  requestedAt?: number;
   start?: boolean;
+}
+
+export interface TaskStartInput {
+  taskId: string;
+  requestId: string;
+  requestedAt: number;
 }
 
 export interface TaskRunClientOptions {
@@ -35,6 +43,11 @@ export interface TaskRunClientOptions {
   requireAuthImpl?: (options: { url?: string }) => Promise<CliAuthContext>;
   fetchImpl?: typeof fetch;
   nowImpl?: () => number;
+}
+
+interface DeviceInvocationReceipt extends TaskStartInput {
+  runId: string;
+  deviceId: string;
 }
 
 export interface TaskRunResult {
@@ -46,6 +59,8 @@ export interface TaskRunResult {
   task: Record<string, unknown>;
   run?: Record<string, unknown>;
   requestId?: string;
+  requestedAt?: number;
+  deviceInvocation?: DeviceInvocationReceipt;
 }
 
 export interface TaskExecutorsResult {
@@ -76,6 +91,12 @@ function validateTaskRunInput(input: TaskRunInput): void {
   if (!input.workspace.trim()) {
     throw new CliCommandError('invalid_argument', 'Workspace URI (--workspace) is required.', 2);
   }
+  if (input.specification !== undefined && !input.specification.trim()) {
+    throw new CliCommandError('invalid_argument', 'Specification URI must be non-empty.', 2);
+  }
+  if (input.requestedAt !== undefined && (!input.requestId?.trim() || input.start === false)) {
+    throw new CliCommandError('invalid_argument', '--requested-at requires --request-id and an immediate start.', 2);
+  }
   const triggerKind = input.triggerKind ?? 'event';
   if (triggerKind !== 'event' && triggerKind !== 'cron' && triggerKind !== 'interval') {
     throw new CliCommandError('invalid_argument', `Invalid trigger kind "${triggerKind}". Expected event, cron, or interval.`, 2);
@@ -88,6 +109,13 @@ function validateTaskRunInput(input: TaskRunInput): void {
   }
   if (input.source !== undefined && !/^https?:\/\//iu.test(input.source.trim())) {
     throw new CliCommandError('invalid_argument', 'Source must be an http(s) URL.', 2);
+  }
+}
+
+function validateStartInvocation(requestId: string, requestedAt: number): void {
+  if (!requestId || requestId !== requestId.trim() || requestId.length > 256 ||
+      !Number.isSafeInteger(requestedAt) || requestedAt < 0) {
+    throw new CliCommandError('invalid_argument', 'Start requires a request ID and a non-negative integer Unix timestamp in seconds.', 2);
   }
 }
 
@@ -176,11 +204,15 @@ export async function executeTaskRunCommand(
   options: TaskRunClientOptions = {},
 ): Promise<TaskRunResult> {
   validateTaskRunInput(input);
+  const invocation = input.start === false ? undefined : {
+    requestId: input.requestId?.trim() || `cli-${randomUUID()}`,
+    requestedAt: input.requestedAt ?? Math.floor((options.nowImpl ?? Date.now)() / 1000),
+  };
+  if (invocation) validateStartInvocation(invocation.requestId, invocation.requestedAt);
   const requireAuth = options.requireAuthImpl ?? requireAuthContext;
   const auth = await requireAuth({ url: options.url });
   const podRoot = normalizePodBaseUrl(options.podUrl?.trim() || auth.podRoot);
   const apiBaseUrl = resolveApiOrigin(auth, options.url);
-  const nowImpl = options.nowImpl ?? (() => Date.now());
   const triggerKind: TaskTriggerKind = input.triggerKind ?? 'event';
 
   const createBody: Record<string, unknown> = {
@@ -190,6 +222,7 @@ export async function executeTaskRunCommand(
     deviceId: input.deviceId.trim(),
     runner: input.runner.trim(),
   };
+  if (input.specification !== undefined) createBody.specification = input.specification.trim();
   if (input.title?.trim()) createBody.title = input.title.trim();
   if (input.model?.trim()) createBody.model = input.model.trim();
   if (input.agentId?.trim()) createBody.agentId = input.agentId.trim();
@@ -215,7 +248,7 @@ export async function executeTaskRunCommand(
     throw new CliCommandError('task_create_invalid', 'Server did not return a created task identifier.', 1);
   }
 
-  if (input.start === false) {
+  if (!invocation) {
     return {
       webId: auth.webId,
       podRoot,
@@ -226,27 +259,72 @@ export async function executeTaskRunCommand(
     };
   }
 
-  const requestId = input.requestId?.trim() || `cli-${randomUUID()}`;
-  const requestedAt = Math.trunc(nowImpl());
-  const started = await callTaskApi<{ task?: Record<string, unknown>; run?: Record<string, unknown> }>(
-    auth,
-    `${apiBaseUrl}/api/tasks/run?id=${encodeURIComponent(task.id)}`,
-    podRoot,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ requestId, requestedAt }),
-    },
-    options.fetchImpl,
-  );
-  return {
-    webId: auth.webId,
-    podRoot,
-    baseIri: auth.baseIri,
-    apiBaseUrl,
-    started: true,
-    task: started.task ?? task,
-    ...(started.run ? { run: started.run } : {}),
-    requestId,
-  };
+  return startTask(auth, apiBaseUrl, podRoot, { taskId: task.id, ...invocation }, options.fetchImpl);
+}
+
+/** Start an existing Task through the same human-authenticated API and exact invocation. */
+export async function executeTaskStartCommand(
+  input: TaskStartInput,
+  options: TaskRunClientOptions = {},
+): Promise<TaskRunResult> {
+  if (!input.taskId.trim()) {
+    throw new CliCommandError('invalid_argument', 'Task identifier is required.', 2);
+  }
+  validateStartInvocation(input.requestId, input.requestedAt);
+  const requireAuth = options.requireAuthImpl ?? requireAuthContext;
+  const auth = await requireAuth({ url: options.url });
+  const podRoot = normalizePodBaseUrl(options.podUrl?.trim() || auth.podRoot);
+  const apiBaseUrl = resolveApiOrigin(auth, options.url);
+  return startTask(auth, apiBaseUrl, podRoot, input, options.fetchImpl);
+}
+
+async function startTask(
+  auth: CliAuthContext, apiBaseUrl: string, podRoot: string,
+  { taskId, requestId, requestedAt }: TaskStartInput, fetchImpl?: typeof fetch,
+): Promise<TaskRunResult> {
+  const startInput = { taskId: taskId.trim(), requestId, requestedAt };
+  try {
+    const started = await callTaskApi<{ task?: Record<string, unknown>; run?: Record<string, unknown>;
+      deviceInvocation?: DeviceInvocationReceipt }>(
+      auth,
+      `${apiBaseUrl}/api/tasks/run?id=${encodeURIComponent(startInput.taskId)}`,
+      podRoot,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId, requestedAt, requireDeviceBound: true }),
+      },
+      fetchImpl,
+    );
+    const { task, run, deviceInvocation } = started;
+    if (!task || !run || !deviceInvocation || task.id !== startInput.taskId ||
+        typeof task.deviceId !== 'string' || !task.deviceId.trim() || typeof run.id !== 'string' ||
+        !run.id.trim() || run.createdAt !== requestedAt ||
+        deviceInvocation.taskId !== task.id || deviceInvocation.runId !== run.id ||
+        deviceInvocation.deviceId !== task.deviceId || deviceInvocation.requestId !== requestId ||
+        deviceInvocation.requestedAt !== requestedAt) {
+      throw new CliCommandError('task_start_unconfirmed',
+        'Server did not confirm the exact device-bound Task and invocation; do not retry an unconfirmed legacy start.', 1);
+    }
+    return {
+      webId: auth.webId,
+      podRoot,
+      baseIri: auth.baseIri,
+      apiBaseUrl,
+      started: true,
+      task,
+      run,
+      requestId,
+      requestedAt,
+      deviceInvocation,
+    };
+  } catch (error) {
+    // The Task already exists. Even after a lost response, retain its exact
+    // invocation so the caller can reconcile before making a retry decision.
+    const prior = error instanceof CliCommandError ? error : undefined;
+    const detail = prior?.data as { status?: number; url?: string } | undefined;
+    throw new CliCommandError(prior?.code ?? 'task_start_failed',
+      `${prior?.message ?? 'Task start could not be confirmed'}; saved invocation ${JSON.stringify(startInput)}`,
+      prior?.exitCode ?? 1, { ...detail, ...startInput });
+  }
 }

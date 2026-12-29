@@ -1,3 +1,4 @@
+import { assertWorkerSpecificationLocation } from './WorkerSpecification';
 import { createHash, randomUUID } from 'node:crypto';
 import type { SqliteDatabase } from '../../storage/SqliteRuntime';
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/normalizeVerifiedPodRoot';
@@ -8,7 +9,7 @@ import type { RunRecordData } from './store';
 import type { ScheduledLocalRunReceipt } from './ScheduledLocalRun';
 
 export type LocalRunProjectionSeed = Pick<RunRecordData,
-  'thread' | 'workspace' | 'runner' | 'task' | 'delivery' | 'trigger' | 'createdAt'> & {
+  'thread' | 'workspace' | 'runner' | 'task' | 'delivery' | 'trigger' | 'createdAt' | 'specification'> & {
   /** The accepted first turn also owns publication of the new Thread's metadata. */
   createThread?: true;
   /** Canonical Run id for an earlier turn on the same device and executor. */
@@ -182,7 +183,7 @@ export class LocalRunDispatchStore {
 
   /** The origin persists before delivery. An acknowledged request is never made pending again. */
   public stage(request: LocalRunDispatch): void {
-    const { digest, projection } = validateDispatch(request);
+    const { digest, projection } = validateDispatch(request, this.scope.podIri);
     this.db.transaction(() => {
       this.db.prepare(`
         INSERT INTO local_run_outgoing (scope, request_id, run_id, target_device_id, body, body_digest, projection)
@@ -200,7 +201,7 @@ export class LocalRunDispatchStore {
     `).get(this.scopeKey, targetDeviceId);
     return row && row.body !== null ? {
       requestId: row.request_id, runId: row.run_id, targetDeviceId: row.target_device_id, body: row.body,
-      projection: JSON.parse(row.projection) as LocalRunProjectionSeed,
+      projection: readProjectionSeed(row.projection, this.scope.podIri),
     } : undefined;
   }
 
@@ -209,14 +210,14 @@ export class LocalRunDispatchStore {
       SELECT request_id, run_id, target_device_id, projection
       FROM local_run_outgoing WHERE scope = ? AND request_id = ? AND attempt_id IS NULL
     `).get(this.scopeKey, requestId);
-    return row && readOutgoingProjection(row);
+    return row && readOutgoingProjection(row, this.scope.podIri);
   }
 
   public pendingProjections(): PendingLocalRunDispatch[] {
     return this.db.prepare<StoredProjection>(`
       SELECT request_id, run_id, target_device_id, projection
       FROM local_run_outgoing WHERE scope = ? AND attempt_id IS NULL ORDER BY rowid
-    `).all(this.scopeKey).map(readOutgoingProjection);
+    `).all(this.scopeKey).map(row => readOutgoingProjection(row, this.scope.podIri));
   }
 
   /** Reconnect may resume all retained targets without the original request in memory. */
@@ -254,7 +255,7 @@ export class LocalRunDispatchStore {
         request.targetDeviceId !== this.scope.deviceId) {
       throw new Error('Run dispatch is outside this execution device scope');
     }
-    const { digest, projection, seed } = validateDispatch(request);
+    const { digest, projection, seed } = validateDispatch(request, this.scope.podIri);
     return this.db.transaction(() => {
       // Resolve an unchanged replay before allowing newer Runs to attach to the same thread.
       const replay = this.incoming(request.requestId);
@@ -314,8 +315,8 @@ export class LocalRunDispatchStore {
   public scheduledReceiptForScope(requestId: string, scope: RunProjectionScope): ScheduledLocalRunReceipt | undefined {
     const admitted = this.readProjection('request_id', requestId, scope);
     if (!admitted) return undefined;
-    const { receipt, seed: { thread, workspace, runner, createdAt } } = admitted;
-    return { ...receipt, projection: { thread, workspace, runner, createdAt } };
+    const { receipt, seed: { thread, workspace, runner, createdAt, specification } } = admitted;
+    return { ...receipt, projection: { thread, workspace, runner, createdAt, ...(specification !== undefined && { specification }) } };
   }
 
   public hasAcceptedTask(task: string, scope: RunProjectionScope): boolean {
@@ -342,7 +343,17 @@ export class LocalRunDispatchStore {
       SELECT request_id, run_id, target_device_id, attempt_id, projection
       FROM local_run_accepted WHERE scope = ? AND ${column} = ?
     `).get(this.scopeKey, id);
-    return row && { receipt: receiptFor(row), seed: JSON.parse(row.projection) as LocalRunProjectionSeed };
+    return row && { receipt: receiptFor(row), seed: readProjectionSeed(row.projection, this.scope.podIri) };
+  }
+
+  /** Check only the accepted attempt selected by the native tool binding. */
+  public isProjectionInitialized(runId: string, attemptId: string): boolean {
+    const row = this.db.prepare<{ projection_initialized: number }>(`
+      SELECT projection_initialized FROM local_run_accepted
+      WHERE scope = ? AND run_id = ? AND attempt_id = ?
+    `).get(this.scopeKey, runId, attemptId);
+    if (!row) throw new Error('Run projection is not bound to this execution attempt');
+    return row.projection_initialized === 1;
   }
 
   public nextUnprojectedRun(): string | undefined {
@@ -406,7 +417,7 @@ export class LocalRunDispatchStore {
       ORDER BY accepted.rowid LIMIT 1
     `).get(this.scopeKey, after);
     if (!row || row.body === null) return undefined;
-    return { ...receiptFor(row), body: row.body, seed: JSON.parse(row.projection) as LocalRunProjectionSeed, sequence: row.sequence };
+    return { ...receiptFor(row), body: row.body, seed: readProjectionSeed(row.projection, this.scope.podIri), sequence: row.sequence };
   }
 
   /** A committed launch claim is never retried automatically, even when its process is lost. */
@@ -778,10 +789,15 @@ export class LocalRunDispatchStore {
         throw new Error('Local Run has not been durably accepted');
       }
       const previousAttemptId = accepted.attempt_id;
+      const acceptedSeed = readProjectionSeed(accepted.projection, this.scope.podIri);
+      if (acceptedSeed.specification !== undefined &&
+          (input.newAttemptId !== previousAttemptId || (input.newRunner !== undefined && input.newRunner !== acceptedSeed.runner))) {
+        throw new Error('A specification-tracked Run cannot replace its original execution attempt');
+      }
       let nextProjection = accepted.projection;
       if (input.newRunner !== undefined) {
         const seed = validateProjectionSeed({
-          ...(JSON.parse(accepted.projection) as LocalRunProjectionSeed),
+          ...acceptedSeed,
           runner: input.newRunner,
         });
         nextProjection = JSON.stringify(seed);
@@ -900,19 +916,20 @@ export function requireLocalPiContinuation(
   }
 }
 
-function readOutgoingProjection(row: StoredProjection): PendingLocalRunDispatch {
+function readOutgoingProjection(row: StoredProjection, podRoot: string): PendingLocalRunDispatch {
   return {
     requestId: row.request_id, runId: row.run_id, targetDeviceId: row.target_device_id,
-    projection: JSON.parse(row.projection) as LocalRunProjectionSeed,
+    projection: readProjectionSeed(row.projection, podRoot),
   };
 }
 
-function validateDispatch(request: LocalRunDispatch): {
+function validateDispatch(request: LocalRunDispatch, podRoot: string): {
   digest: string;
   projection: string;
   seed: LocalRunProjectionSeed;
 } {
   const seed = validateLocalRunDispatch(request);
+  validateSpecificationScope(seed, podRoot);
   return {
     digest: createHash('sha256').update(request.body).digest('hex'),
     projection: JSON.stringify(seed),
@@ -931,8 +948,8 @@ export function validateLocalRunDispatch(request: LocalRunDispatch): LocalRunPro
 
 function validateProjectionSeed(seed: LocalRunProjectionSeed): LocalRunProjectionSeed {
   if (!seed || typeof seed !== 'object') throw new Error('Run dispatch requires projection metadata');
-  const { thread, workspace, runner, task, delivery, trigger, createdAt, createThread, continueFrom } = seed;
-  if (![thread, workspace, ...[task, delivery, trigger].filter(value => value !== undefined)].every(isRunProjectionIri)) {
+  const { thread, workspace, runner, task, delivery, trigger, createdAt, createThread, continueFrom, specification } = seed;
+  if (![thread, workspace, ...[task, delivery, trigger, specification].filter(value => value !== undefined)].every(isRunProjectionIri)) {
     throw new Error('Local Run projection requires shareable resource IRIs');
   }
   if (typeof runner !== 'string' || !/^[a-zA-Z0-9][\w.:-]{0,255}$/u.test(runner) ||
@@ -942,8 +959,29 @@ function validateProjectionSeed(seed: LocalRunProjectionSeed): LocalRunProjectio
         (runner !== 'pi:pi' && !runner.startsWith('acp:'))))) {
     throw new Error('Invalid Run projection metadata');
   }
+  if (specification !== undefined) {
+    if (!task || runner !== 'pi:pi') throw new Error('Specification tracking requires a Pi Task dispatch');
+    // This is syntax and workspace containment only. Durable admission below
+    // also checks the trusted Pod root, never a root supplied by the sender.
+    assertWorkerSpecificationLocation(specification, workspace, workspace);
+  }
   if (continueFrom !== undefined) assertCanonicalRunId(continueFrom);
-  return { thread, workspace, runner, task, delivery, trigger, createdAt, createThread, continueFrom };
+  return { thread, workspace, runner, task, delivery, trigger, createdAt, createThread, continueFrom, specification };
+}
+
+function validateSpecificationScope(seed: LocalRunProjectionSeed, podRoot: string): void {
+  if (seed.specification !== undefined) {
+    assertWorkerSpecificationLocation(seed.specification, seed.workspace, podRoot);
+    if (!isInExecutionPod(seed.task, normalizeVerifiedPodRoot(podRoot))) {
+      throw new Error('Specification tracking requires a Task in the execution Pod');
+    }
+  }
+}
+
+function readProjectionSeed(serialized: string, podRoot: string): LocalRunProjectionSeed {
+  const seed = validateProjectionSeed(JSON.parse(serialized) as LocalRunProjectionSeed);
+  validateSpecificationScope(seed, podRoot);
+  return seed;
 }
 
 function sameConversationSeed(left: LocalRunProjectionSeed, right: LocalRunProjectionSeed): boolean {
@@ -976,6 +1014,13 @@ export function parsePendingLocalRun(value: unknown): PendingLocalRunDispatch {
 
 export function isDispatchInExecutionPod(dispatch: Pick<LocalRunDispatch, 'projection'>, root: string): boolean {
   const { projection } = dispatch;
+  if (projection?.specification !== undefined) {
+    try {
+      validateSpecificationScope(projection, root);
+    } catch {
+      return false;
+    }
+  }
   return Boolean(projection && isInExecutionPod(projection.thread, root) && isInExecutionPod(projection.workspace, root) &&
     [projection.task, projection.delivery, projection.trigger].every(value => value === undefined || isInExecutionPod(value, root)));
 }

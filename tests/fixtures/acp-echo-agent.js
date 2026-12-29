@@ -10,6 +10,12 @@
 const readline = require('node:readline');
 const fs = require('node:fs');
 const path = require('node:path');
+const modelFlag = process.argv.indexOf('--fixture-model');
+const model = modelFlag >= 0 ? process.argv[modelFlag + 1] : undefined;
+const modelState = model ? { configOptions: [{
+  id: 'model', name: 'Model', category: 'model', type: 'select',
+  currentValue: model, options: [{ value: model, name: model }],
+}] } : {};
 const loadable = process.argv.includes('--loadable-session');
 const resumable = process.argv.includes('--resumable-session');
 const nativeState = loadable || resumable ? path.join(process.env.HOME, 'fixture-native-session') : undefined;
@@ -160,7 +166,7 @@ rl.on('line', (line) => {
       const sessionId = `sess_${nextSessionId++}`;
       if (nativeState) fs.writeFileSync(nativeState, sessionId);
       if (replayHistory) fs.writeFileSync(nativeState + '.jsonl', '');
-      write({ jsonrpc: '2.0', id, result: { sessionId } });
+      write({ jsonrpc: '2.0', id, result: { sessionId, ...modelState } });
       return;
     }
 
@@ -177,7 +183,7 @@ rl.on('line', (line) => {
           write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: stored, update: JSON.parse(line) } });
         }
       }
-      write({ jsonrpc: '2.0', id, result: {} });
+      write({ jsonrpc: '2.0', id, result: modelState });
       return;
     }
 

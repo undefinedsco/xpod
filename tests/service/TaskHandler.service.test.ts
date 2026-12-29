@@ -7,6 +7,8 @@ import type { AuthenticatedRequest } from '../../src/api/middleware/AuthMiddlewa
 import { InMemoryStore, type StoreContext } from '../../src/api/chatkit/store';
 import { TaskService } from '../../src/api/tasks/TaskService';
 import { registerTaskRoutes, type TaskHandlerOptions } from '../../src/api/handlers/TaskHandler';
+import type { TaskRecordData } from '../../src/api/tasks/store';
+import { scheduledLocalRunIdentity, type ScheduledLocalRunReference } from '../../src/api/runs/ScheduledLocalRun';
 const owner = 'https://pod.test/alice/profile/card#me';
 function setup(extra: Partial<TaskHandlerOptions> = {}) {
   const store = new InMemoryStore<StoreContext>();
@@ -120,6 +122,55 @@ describe('public Pod task routes', () => {
     const storageRelations = [storedTask.thread, run.task, run.thread, ...steps.map(step => step.run)]
       .filter((relation): relation is string => typeof relation === 'string');
     expect(storageRelations.every(relation => !relation.includes('pod.test'))).toBe(true);
+  });
+
+  it.each([false, true])('returns only the protected exact device invocation on manual start and replay (assigned route: %s)', async assigned => {
+    const store = new InMemoryStore<StoreContext>();
+    const workspace = 'https://pod.test/work/';
+    const context = { userId: owner, auth: { type: 'solid' as const, webId: owner } };
+    const deliver = vi.fn(async (reference: ScheduledLocalRunReference) => {
+      const record = await store.loadTask(reference.taskId, context);
+      return { ...scheduledLocalRunIdentity(reference), targetDeviceId: reference.targetDeviceId, attemptId: 'attempt-1',
+        projection: { workspace, runner: 'pi:pi', thread: record.thread, createdAt: reference.scheduledFor } };
+    });
+    const service = new TaskService({ store, executeRuns: true, bindExecutionDevice: async () => true,
+      resolveScheduledDevice: async () => ({ deviceId: 'mini', deliver }) });
+    const { task } = await service.createTask({ prompt: 'Review', workspace, triggerKind: 'interval', intervalSeconds: 3600,
+      runner: 'pi:pi', executionDeviceId: 'mini', authBinding: { id: 'grant', kind: 'solid-client-credentials',
+        webId: owner, clientId: 'agent-key', status: 'active', createdAt: 1 } }, context);
+    const resolveExecutionContext = vi.fn(async (_task: TaskRecordData, caller: StoreContext) => caller);
+    const app = setup({ taskService: service, runStore: store, resolveExecutionContext,
+      ...(assigned ? { runAssignedTask: (caller, taskId, invocation) => service.runNow(taskId, caller, invocation) } : {}) });
+    const invocation = { requestId: 'request-1', requestedAt: 100, requireDeviceBound: true };
+    const uri = `/api/tasks/run?id=${encodeURIComponent(task.id)}`;
+    const listTasks = vi.spyOn(service, 'listTasks');
+    expect((await app.request('post', uri, invocation)).status).toBe(400);
+    expect((await app.request('post', uri, { requireDeviceBound: true }, true, false, 'https://pod.test/')).status).toBe(400);
+    deliver.mockRejectedValueOnce(new Error('Lost device receipt'));
+    expect((await app.request('post', uri, invocation, true, false, 'https://pod.test/')).status).toBe(400);
+    const first = await app.request('post', uri, invocation, true, false, 'https://pod.test/');
+    expect(first).toMatchObject({ status: 200, body: { task: { id: task.id, deviceId: 'mini' },
+      run: { createdAt: invocation.requestedAt }, deviceInvocation: { taskId: task.id, runId: first.body.run.id,
+        deviceId: 'mini', requestId: invocation.requestId, requestedAt: invocation.requestedAt } } });
+    const replay = await app.request('post', uri, invocation, true, false, 'https://pod.test/');
+    expect(replay.body.deviceInvocation).toEqual(first.body.deviceInvocation);
+    expect(replay.body.run).toEqual(first.body.run);
+    expect(deliver).toHaveBeenCalledTimes(3);
+    expect(deliver.mock.calls[1][0]).toEqual(deliver.mock.calls[0][0]);
+    expect(deliver.mock.calls[2][0]).toEqual(deliver.mock.calls[0][0]);
+    expect(listTasks).not.toHaveBeenCalled();
+    if (assigned) expect(resolveExecutionContext).not.toHaveBeenCalled();
+  });
+
+  it('refuses a protected start of a legacy Task before executing or writing a Run', async () => {
+    const app = setup({ resolveExecutionContext: async (_task, caller) => caller });
+    const { task } = await app.service.createTask({ prompt: 'Review', workspace: 'https://pod.test/work/',
+      triggerKind: 'interval', intervalSeconds: 3600, authBinding: { id: 'grant', kind: 'solid-client-credentials',
+        webId: owner, clientId: 'agent-key', status: 'active', createdAt: 1 } }, { userId: owner });
+    const result = await app.request('post', `/api/tasks/run?id=${encodeURIComponent(task.id)}`,
+      { requestId: 'request-1', requestedAt: 100, requireDeviceBound: true }, true, false, 'https://pod.test/');
+    expect(result.status).toBe(400);
+    expect(await app.store.listRuns({}, { userId: owner })).toEqual([]);
   });
 
   it('returns the Pod authorization retry code for a caller DPoP replay failure', async () => {
@@ -398,4 +449,51 @@ it.each(['cancelled', 'completed', 'waiting_input', 'waiting_runner'] as const)(
     workspace: 'https://pod.test/work/', runner: 'pi:codex', createdAt: 1, updatedAt: 1 }]);
   const response = await app.request('get', `/api/tasks/runs?id=${encodeURIComponent(created.body.task.id)}`);
   expect(response.body.runs[0].failureDiagnostic).toBeUndefined();
+});
+
+describe('explicit Task specification binding', () => {
+  it('persists an explicit specification only through the selected device and never infers it from source', async () => {
+    const pod = 'https://pod.test/';
+    const specification = `${pod}work/docs/brief.md`;
+    const deviceStore = new InMemoryStore<StoreContext>();
+    const deviceContext: StoreContext = { userId: owner, auth: { type: 'solid', webId: owner, authorizedPodUrl: pod } };
+    const deviceService = new TaskService({ store: deviceStore, executeRuns: false, bindExecutionDevice: async () => true });
+    const app = setup({ resolveDeviceTaskCreation: async () => ({
+      service: deviceService, context: deviceContext,
+      binding: { assignedTo: 'urn:xpod:agent:pi', authBinding: {
+        id: 'specification-device', kind: 'solid-client-credentials', webId: owner,
+        clientId: 'device-client', status: 'active', createdAt: 1,
+      } },
+    }) });
+    const input = {
+      kind: 'interval', intervalSeconds: 3600, runner: 'pi:pi', deviceId: 'selected-device',
+      prompt: 'Follow the selected document', workspace: `${pod}work/`,
+    };
+    const created = await app.request('post', '/api/tasks', { ...input, specification }, true, false, pod);
+    expect(created).toMatchObject({ status: 200, body: { task: { specification, deviceId: 'selected-device' } } });
+    expect(await deviceStore.loadTask(created.body.task.id, deviceContext)).toMatchObject({ specification });
+    expect(app.store.getStats().threads).toBe(0);
+
+    const ordinary = await app.request('post', '/api/tasks', { ...input, source: specification }, true, false, pod);
+    expect(ordinary.status).toBe(200);
+    expect(ordinary.body.task.specification).toBeUndefined();
+    expect(await deviceStore.loadTask(ordinary.body.task.id, deviceContext)).not.toHaveProperty('specification', specification);
+    for (const forbidden of [
+      'https://other-pod.test/work/docs/brief.md',
+      `${pod}.data/credentials/device.ttl`,
+      `${pod}settings/providers/account.ttl`,
+    ]) {
+      const rejected = await app.request('post', '/api/tasks', { ...input, specification: forbidden }, true, false, pod);
+      expect(rejected.status).toBe(400);
+    }
+    for (const specification of [null, 42, '']) {
+      expect((await app.request('post', '/api/tasks', { ...input, specification }, true, false, pod)).status).toBe(400);
+    }
+    for (const fields of [{ specification: null }, { specEtag: '"v1"' }, { acknowledgedSpecRevision: 1 }]) {
+      expect((await app.request('patch', `/api/tasks?id=${encodeURIComponent(created.body.task.id)}`, fields)).status).toBe(400);
+    }
+    expect((await app.request('post', '/api/tasks', { ...input, specification, specRevision: 1 }, true, false, pod)).status).toBe(400);
+    expect((await app.request('post', '/api/tasks', { ...input, specification, runner: 'acp:codex' }, true, false, pod)).status).toBe(400);
+    expect(await deviceStore.listTasks({}, deviceContext)).toHaveLength(2);
+  });
 });

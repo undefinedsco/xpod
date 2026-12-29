@@ -51,3 +51,33 @@ it('initializes both Task binding properties on one inline node in one condition
   expect(quads.filter(quad => quad.subject.value === iri && quad.predicate.value === metadataPredicate)).toHaveLength(1);
   expect(quads.some(quad => quad.predicate.value === 'urn:test:unrelated' && quad.object.value === 'keep')).toBe(true);
 });
+
+
+it('awaits asynchronous admission again after a conditional conflict and propagates its refusal', async () => {
+  const podUrl = 'https://pod.example/alice/';
+  const id = 'index.ttl#task_async';
+  let reads = 0;
+  let admissions = 0;
+  let writes = 0;
+  const fetch = vi.fn(async (_url: RequestInfo | URL, request?: RequestInit) => {
+    if (request?.method === 'PUT') { writes += 1; return new Response(null, { status: 412 }); }
+    reads += 1;
+    return new Response('<#task_async> <urn:keep> "value".', {
+      headers: { 'content-type': 'text/turtle', etag: `"${reads}"` },
+    });
+  });
+  const db = drizzle({ fetch, info: { isLoggedIn: true, webId: `${podUrl}profile/card#me` } }, {
+    podUrl, schema: { taskResource }, autoConnect: false,
+  });
+  await expect(updateConditionalResource({
+    iri: taskResource.buildIriForDatabase(db, id), fetch, columns: taskResource.columns,
+    serialize: values => db.insert(taskResource).values({ id, ...values }).toSPARQL().query,
+    update: async () => {
+      await Promise.resolve();
+      admissions += 1;
+      if (admissions === 2) throw new Error('Authority changed');
+      return { result: 'accepted', values: { title: 'new' } };
+    },
+  })).rejects.toThrow('Authority changed');
+  expect({ reads, admissions, writes }).toEqual({ reads: 2, admissions: 2, writes: 1 });
+});

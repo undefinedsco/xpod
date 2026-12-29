@@ -11,13 +11,18 @@ import { expect, it, vi } from 'vitest';
 import { createApiContainer, type ApiContainerConfig } from '../../src/api/container';
 import { registerRoutes } from '../../src/api/container/routes';
 import { createInstalledLocalPiExecution, localPiStorageRoot } from '../../src/api/runs/createInstalledLocalPiExecution';
+import { SuperAgentHost } from '../../src/api/runs/SuperAgentHost';
 import { openManagedRunPodAuthority } from '../../src/api/runs/ManagedRunPodBindings';
-import { extractResourceLocalId, generateRunResourceId } from '../../src/api/runs/store';
+import { LocalRunDispatchStore } from '../../src/api/runs/LocalRunDispatchStore';
+import { getSqliteRuntime, type SqliteDatabase } from '../../src/storage/SqliteRuntime';
+import { resolveTaskResource } from '../../src/api/tasks/store';
+import { extractResourceLocalId, generateRunResourceId, resolveDataResource } from '../../src/api/runs/store';
 import { createTaskCredentialSource } from '../../src/api/tasks/TaskCredentialStore';
 import { DeploymentRootKeyProvider, SecretCellVault } from '../../src/security/secret-cell';
 import type { askWorker } from '../../src/cli/commands/superagent-control';
 import { approveLiveHandoffWrites } from '../helpers/LiveHandoffPodApproval';
 import { startLiveHandoffController } from '../helpers/LiveHandoffControllerProcess';
+import { scriptedHandoffModel } from '../helpers/HandoffScriptedModel';
 import { XpodTestStack } from '../helpers/XpodTestStack';
 import { loginWithClientCredentials, setupAccount } from './helpers/solidAccount';
 
@@ -56,16 +61,19 @@ async function modelGateway() {
   };
 }
 
-it.skipIf(process.env.XPOD_LIVE_SUPERAGENT_HANDOFF !== '1')(
-  'hands off the controller while two real DeepSeek Workers stay on their original paired device attempts',
-  async () => {
-    const live = await modelGateway();
+// The scripted cases exercise real processes, Pod storage, Pi tools and HTTP. Only
+// the model replies are supplied locally. The live gate always requires its own Gateway.
+function handoffScenario(mode: 'live' | 'scripted' | 'crash') {
+  return async () => {
+    const versioned = mode !== 'live';
+    const live = mode === 'live' ? await modelGateway() : scriptedHandoffModel();
     const current = path.resolve('.test-data/live-superagent-handoff');
     await mkdir(current, { recursive: true, mode: 0o700 });
     const root = await mkdtemp(path.join(current, 'fixture-'));
     const stack = new XpodTestStack();
     type Controller = Awaited<ReturnType<typeof startLiveHandoffController>>;
     const controllers: Controller[] = [];
+    let controllerDatabase: SqliteDatabase | undefined;
     let authority: Awaited<ReturnType<typeof openManagedRunPodAuthority>> | undefined;
     let api: ReturnType<typeof createApiContainer> | undefined;
     let accountSession: Awaited<ReturnType<typeof loginWithClientCredentials>> | undefined;
@@ -155,8 +163,13 @@ it.skipIf(process.env.XPOD_LIVE_SUPERAGENT_HANDOFF !== '1')(
         runner: 'pi:pi', workspace: owner.podUrl, triggerKind: 'interval' as const,
         intervalSeconds: 300, authBinding: local.binding.authBinding,
       };
+      if (versioned) {
+        controllerDatabase = getSqliteRuntime().openDatabase(path.join(root, 'controller-dispatch.sqlite'));
+      }
+      const controllerDispatch = controllerDatabase && new LocalRunDispatchStore(controllerDatabase, scope);
       const { task: parent } = await taskService.createTask({
         ...unattended, title: 'Handoff parent', prompt: spec, agentId: 'superagent', agentRole: 'superagent',
+        ...(versioned && { specification: specUrl.href, executionDeviceId: deviceId }),
       }, context);
       const { task: reviewer } = await taskService.createTask({
         ...unattended, title: 'Handoff reviewer', prompt: 'Coordinate the verification Worker',
@@ -166,10 +179,23 @@ it.skipIf(process.env.XPOD_LIVE_SUPERAGENT_HANDOFF !== '1')(
         const runId = generateRunResourceId({
           parentKind: 'task', parentKey: extractResourceLocalId(task.id), key, createdAt: task.createdAt,
         });
+        const dispatch = agentRole === 'superagent' ? controllerDispatch : undefined;
         await store.saveRun({
-          id: runId, task: task.id, thread: task.thread, workspace: task.workspace, runner: 'pi:pi', status: 'running',
+          id: runId, task: task.id, thread: task.thread, workspace: task.workspace, runner: 'pi:pi', status: dispatch ? 'queued' : 'running',
           createdAt: task.createdAt, updatedAt: task.updatedAt, metadata: { agentId, agentRole },
         }, context);
+        const receipt = dispatch?.accept({
+          requestId: `controller-${key}`, runId, targetDeviceId: deviceId, body: task.prompt,
+          projection: { thread: resolveDataResource(owner.podUrl, task.thread),
+            task: resolveTaskResource(owner.podUrl, task.id), workspace: task.workspace,
+            runner: 'pi:pi', createdAt: task.createdAt, specification: specUrl.href },
+        }, scope);
+        if (dispatch && receipt) {
+          await store.initializeAcceptedRun(dispatch, runId, scope, context);
+          const startedAt = Math.floor(Date.now() / 1000);
+          await store.projectRunStatus({ runId, version: 1, status: 'running', startedAt, updatedAt: startedAt },
+            { ...scope, attemptId: receipt.attemptId }, context);
+        }
         const issuedAt = new Date();
         const token = codec.encode({
           deployment: 'local', audience: deviceOrigin, issuer: deviceOrigin, webId: owner.webId, podUrl: owner.podUrl,
@@ -182,23 +208,39 @@ it.skipIf(process.env.XPOD_LIVE_SUPERAGENT_HANDOFF !== '1')(
         });
         const controller = await startLiveHandoffController({ gatewayUrl, podUrl: owner.podUrl, token, deviceOrigin });
         controllers.push(controller);
-        return { runId, token, controller };
+        return { runId, token, controller, receipt };
       };
       const a = await saveActor(parent, 'run_superagent_a', 'superagent', 'superagent');
       const b = await saveActor(parent, 'run_superagent_b', 'superagent', 'superagent');
       const c = await saveActor(parent, 'run_superagent_c', 'superagent', 'superagent');
       const r = await saveActor(reviewer, 'run_reviewer', 'reviewer', 'worker');
+      // Only fixture controllers are acknowledged here. Child ACKs must come from Pi tools.
+      const acknowledgeController = async (actor: typeof a) => {
+        if (!actor.receipt) throw new Error('Missing original controller receipt');
+        const binding = { runId: actor.runId, taskId: parent.id, specification: specUrl.href,
+          deviceId: actor.receipt.targetDeviceId, attemptId: actor.receipt.attemptId };
+        const read = await store.syncWorkerSpecification(context, binding);
+        const result = await store.syncWorkerSpecification(context, { ...binding, expected: read.version });
+        expect(result.acknowledged).toBe(true);
+        return result.version;
+      };
+      const firstVersion = versioned ? await acknowledgeController(a) : undefined;
       expect(new Set(controllers.map(controller => controller.pid)).size).toBe(4);
       expect(await a.controller.invoke(['superagent', 'claim'])).toMatchObject({ current: { generation: 1 } });
 
+      await a.controller.holdLease();
       expect(await a.controller.readSpec()).toBe(spec);
       const filenames = ['implementation.txt', 'verification.txt'];
-      const children = await Promise.all(filenames.map(async (file, index) => {
+      const work = filenames.map((file, index) => {
         const prompt = `Read handoff-spec.txt. Immediately call read_worker_messages with waitSeconds 120 to await one question. Reply using reply_worker_message with the exact message ID and the text ${file}. Call read_worker_messages again with waitSeconds 120 and wait for BEGIN. Only after BEGIN use write_workspace_file with path ${file} and content that gives three concrete steps for the assigned ${index === 0 ? 'implementation' : 'verification'} of durable Worker handoff. Do not write other files. After the approved write finishes, end the turn.`;
-        return a.controller.invoke(['task', 'dispatch', '--target-agent', `handoff-worker-${index + 1}`,
+        return ['task', 'dispatch', '--work-key', `fixture-${index + 1}`, '--target-agent', `handoff-worker-${index + 1}`,
           '--instruction', prompt, '--owned-path', file, '--workspace', owner.podUrl,
-          '--runner', 'pi:pi', '--execution-device', deviceId, '--notify-on-finish=false']) as Promise<{ taskId: string; runId: string }>;
-      }));
+          '--runner', 'pi:pi', '--execution-device', deviceId, '--notify-on-finish=false'];
+      });
+      const children = await Promise.all(work.map(args =>
+        a.controller.invoke(args) as Promise<{ taskId: string; runId: string }>));
+      expect(new Set(children.map(child => child.taskId)).size).toBe(2);
+      expect(new Set(children.map(child => child.runId)).size).toBe(2);
       const accepted = await vi.waitFor(async () => {
         const records = await Promise.all(children.map(child => store.loadCommittedRun(child.runId, context)));
         for (const record of records) {
@@ -207,23 +249,61 @@ it.skipIf(process.env.XPOD_LIVE_SUPERAGENT_HANDOFF !== '1')(
         }
         return records;
       }, { timeout: CREATION_WAIT, interval: 250 });
-      expect(await a.controller.invoke(['superagent', 'handoff', '--target-run-id', b.runId, '--operation-id', 'live-controlled-transfer']))
-        .toMatchObject({ status: 'handed-off', current: { generation: 2 } });
+      let previous = a.controller;
+      if (mode === 'crash') {
+        await a.controller.crash();
+        await expect(b.controller.invoke(['superagent', 'claim'])).rejects.toThrow(/HTTP 409/);
+        // Use the server's view of expiry, including the last renewal before SIGKILL.
+        await vi.waitFor(async () => {
+          expect(await b.controller.invoke(['superagent', 'status'])).toMatchObject({
+            current: { generation: 1 }, expired: true,
+          });
+        }, { timeout: 155_000, interval: 3_000 });
+        expect(await b.controller.invoke(['superagent', 'claim'])).toMatchObject({
+          status: 'current', current: { generation: 2 }, recoveryPending: true,
+        });
+        await expect(b.controller.invoke(work[0])).rejects.toThrow(/HTTP 409/);
+        const snapshot = await b.controller.invoke(['superagent', 'recovery']) as {
+          children: { taskId: string }[]; snapshotDigest: string;
+        };
+        for (const child of children) {
+          expect(snapshot.children.filter(item => item.taskId === child.taskId)).toHaveLength(1);
+        }
+        expect(await b.controller.invoke(['superagent', 'resume', '--expected-generation', '2',
+          '--snapshot-digest', snapshot.snapshotDigest])).toMatchObject({ recoveryPending: false });
+        // Restart the former identity only, with no new Run or lease.
+        previous = await startLiveHandoffController({ gatewayUrl, podUrl: owner.podUrl, token: a.token, deviceOrigin });
+        controllers.push(previous);
+        expect(previous.pid).not.toBe(a.controller.pid);
+      } else {
+        expect(await a.controller.invoke(['superagent', 'handoff', '--target-run-id', b.runId, '--operation-id', 'live-controlled-transfer']))
+          .toMatchObject({ status: 'handed-off', current: { generation: 2 } });
+      }
+      await b.controller.holdLease();
+      if (firstVersion) {
+        await expect(b.controller.invoke(work[0])).rejects.toThrow(/DISPATCH_CONFLICT, HTTP 409/);
+        expect(await acknowledgeController(b)).toMatchObject(firstVersion);
+      }
+      for (const [index, child] of children.entries()) {
+        expect(await b.controller.invoke(work[index])).toMatchObject({
+          taskId: child.taskId, runId: child.runId, replayed: true,
+        });
+      }
 
       // Negative 1: old controller A is rejected after handoff on dispatch, cancel, message, and review.
-      await expect(a.controller.invoke(['task', 'dispatch', '--target-agent', 'stale-worker',
+      await expect(previous.invoke(['task', 'dispatch', '--work-key', 'stale', '--target-agent', 'stale-worker',
         '--instruction', 'must fail', '--owned-path', 'stale.txt', '--workspace', owner.podUrl, '--notify-on-finish=false']))
         .rejects.toThrow(/HTTP 409/);
-      await expect(a.controller.invoke(['task', 'cancel', children[0].taskId, '--reason', 'stale cancel']))
+      await expect(previous.invoke(['task', 'cancel', children[0].taskId, '--reason', 'stale cancel']))
         .rejects.toThrow(/HTTP 409/);
-      await expect(a.controller.ask({
+      await expect(previous.ask({
         operation: 'admit-message', runId: children[0].runId, messageId: 'stale-a-question', text: 'must fail',
       }, 1_000)).rejects.toThrow(/HTTP 409/);
-      await expect(a.controller.invoke(['report', 'submit', '--task', parent.id, '--run', a.runId,
+      await expect(previous.invoke(['report', 'submit', '--task', parent.id, '--run', a.runId,
         '--verdict', 'approved', '--summary', 'stale review']))
         .rejects.toThrow(/HTTP 409/);
 
-      await a.controller.close();
+      await previous.close();
       expect(await b.controller.invoke(['superagent', 'status'])).toMatchObject({ current: { generation: 2 } });
       expect(await b.controller.readSpec()).toBe(spec);
       const discovered = await b.controller.invoke(['superagent', 'workers']) as {
@@ -242,7 +322,7 @@ it.skipIf(process.env.XPOD_LIVE_SUPERAGENT_HANDOFF !== '1')(
         .rejects.toThrow(/HTTP 403/);
 
       // Negative 2: reviewer subagent is rejected on dispatch, cancel, and final review.
-      await expect(r.controller.invoke(['task', 'dispatch', '--target-agent', 'rev-worker',
+      await expect(r.controller.invoke(['task', 'dispatch', '--work-key', 'review', '--target-agent', 'rev-worker',
         '--instruction', 'must fail', '--owned-path', 'rev.txt', '--workspace', owner.podUrl, '--notify-on-finish=false']))
         .rejects.toThrow(/HTTP (401|403)/);
       await expect(r.controller.invoke(['task', 'cancel', children[1].taskId, '--reason', 'reviewer cancel']))
@@ -261,11 +341,33 @@ it.skipIf(process.env.XPOD_LIVE_SUPERAGENT_HANDOFF !== '1')(
       for (const [index, reply] of replies.entries()) {
         expect(reply).toMatchObject({
           runId: children[index].runId, attemptId: accepted[index].executionAttemptId,
-          targetDeviceId: deviceId, receipt: { status: 'replied', reply: filenames[index] },
+          messageId: 'output-path', targetDeviceId: deviceId, receipt: { status: 'replied', reply: filenames[index] },
         });
-        expect(await b.controller.readReceipt({ runId: reply.runId, messageId: reply.messageId }))
+        expect(await b.controller.readReceipt({ runId: children[index].runId, messageId: 'output-path' }))
           .toEqual({ ...reply, recordedStatus: 'replied' });
         expect((await store.loadCommittedRun(reply.runId, context)).status).toBe('running');
+      }
+      // A real output-path reply follows the script's successful v1 read and ACK.
+      // Read these facts once; do not retry a failed specification tool or its 404.
+      let revisedVersion = firstVersion;
+      if (firstVersion) {
+        for (const [index, child] of children.entries()) {
+          expect(await store.loadCommittedRun(child.runId, context)).toMatchObject({
+            status: 'running', executionAttemptId: accepted[index].executionAttemptId,
+            specification: specUrl.href, specRevision: 1, specEtag: firstVersion.specEtag,
+            acknowledgedSpecRevision: 1, acknowledgedSpecEtag: firstVersion.specEtag,
+          });
+        }
+        expect(firstVersion.specEtag).toMatch(/^"[^"\r\n]+"$/);
+        const revisionWrite = await accountSession.fetch(specUrl, { method: 'PUT',
+          headers: { 'content-type': 'text/plain', 'if-match': firstVersion.specEtag },
+          body: `${spec}\nREVISION TWO\n` });
+        expect(revisionWrite.ok).toBe(true);
+        await revisionWrite.arrayBuffer();
+        await expect(b.controller.invoke(work[0])).rejects.toThrow(/DISPATCH_CONFLICT, HTTP 409/);
+        revisedVersion = await acknowledgeController(b);
+        expect(revisedVersion).toMatchObject({ specification: specUrl.href, specRevision: 2 });
+        expect(revisedVersion.specEtag).not.toBe(firstVersion.specEtag);
       }
       await Promise.all(filenames.map((_, index) => ask(index, 'finish', 'BEGIN. Follow the original task to write only the assigned file.', 0)));
       const fileUrls = filenames.map(file => new URL(file, owner.podUrl).href);
@@ -278,6 +380,13 @@ it.skipIf(process.env.XPOD_LIVE_SUPERAGENT_HANDOFF !== '1')(
         return { records, evidence: evidence.flat() };
       }, { timeout: 135_000, interval: 500 });
       for (const [index, run] of results.records.entries()) {
+        if (revisedVersion) {
+          expect(run).toMatchObject({ specification: specUrl.href, specRevision: 2,
+            specEtag: revisedVersion.specEtag, acknowledgedSpecRevision: 2,
+            acknowledgedSpecEtag: revisedVersion.specEtag });
+          expect(results.evidence[index]).toMatchObject({ specification: specUrl.href,
+            specRevision: 2, specEtag: revisedVersion.specEtag });
+        }
         expect(run).toMatchObject({
           id: accepted[index].id, task: accepted[index].task, workspace: accepted[index].workspace,
           executionDeviceId: deviceId, executionAttemptId: accepted[index].executionAttemptId,
@@ -292,11 +401,53 @@ it.skipIf(process.env.XPOD_LIVE_SUPERAGENT_HANDOFF !== '1')(
       expect((await command('git', ['-C', worktree, 'rev-parse', 'HEAD'])).stdout.trim()).toBe(initialHead);
       expect((await command('git', ['-C', worktree, 'status', '--short', '--', ...filenames])).stdout)
         .toContain('implementation.txt');
-      const review = await b.controller.invoke(['report', 'submit', '--task', parent.id, '--run', b.runId,
-        '--verdict', 'approved', '--summary', 'Both original Workers replied and produced the assigned worktree files.',
-        '--evidence', ...results.evidence.map(item => item.id)]);
-      expect(review).toMatchObject({ ok: true });
-      expect(await store.listReports(context, { taskId: parent.id })).toHaveLength(1);
+      const staleReviewer = await startLiveHandoffController({ gatewayUrl, podUrl: owner.podUrl, token: a.token, deviceOrigin });
+      controllers.push(staleReviewer);
+      const reviews = [];
+      for (const [index, child] of children.entries()) {
+        const submit = ['report', 'submit', '--task', child.taskId, '--run', child.runId,
+          '--reviewer-run-id', r.runId, '--verdict', 'approved', '--summary', 'Independent Worker verification passed.',
+          '--evidence', results.evidence[index].id];
+        await expect(b.controller.invoke(['superagent', 'grant-reviewer',
+          '--reviewer-run-id', child.runId, '--run-id', child.runId])).rejects.toThrow(/HTTP 400/);
+        const grantReview = await b.controller.invoke(['superagent', 'grant-reviewer',
+          '--reviewer-run-id', r.runId, '--run-id', child.runId]) as { review: { evidenceDigest: string } };
+        const inspected = await r.controller.invoke(['superagent', 'reviewer-inspect', '--run-id', child.runId]) as {
+          review: { evidenceDigest: string };
+        };
+        expect(inspected.review.evidenceDigest).toBe(grantReview.review.evidenceDigest);
+        await expect(b.controller.invoke(submit)).rejects.toThrow(/HTTP 409/);
+        expect(await r.controller.invoke(['superagent', 'reviewer-opinion', '--run-id', child.runId,
+          '--evidence-digest', inspected.review.evidenceDigest, '--verdict', 'approved', '--summary',
+          'The original attempt produced the assigned file.'])).toMatchObject({ review: { opinion: 'approved' } });
+        // The same otherwise valid decision is rejected under the superseded identity.
+        await expect(staleReviewer.invoke(submit)).rejects.toThrow(/HTTP 409/);
+        expect(await store.listReports(context, { taskId: child.taskId })).toHaveLength(0);
+        const review = await b.controller.invoke(submit) as { reportId: string };
+        expect(review).toMatchObject({ ok: true, reportOutcome: 'accepted', evidenceCount: 1 });
+        expect(review.reportId).toBeTruthy();
+        if (revisedVersion) {
+          expect(await store.getReport(context, review.reportId)).toMatchObject({
+            run: child.runId, specification: specUrl.href, specRevision: 2,
+            specEtag: revisedVersion.specEtag, evidence: [results.evidence[index].id],
+          });
+        }
+        expect(await b.controller.invoke(submit)).toMatchObject({ reportId: review.reportId });
+        expect(await store.listReports(context, { taskId: child.taskId })).toHaveLength(1);
+        if (index === 0 && mode !== 'live') {
+          const host = new SuperAgentHost({ store, taskService });
+          expect(await host.currentReview(review.reportId, context)).toMatchObject({ id: review.reportId });
+          await store.saveEvidence(context, {
+            evidenceKind: 'test', about: child.taskId, task: child.taskId, run: child.runId,
+            thread: results.records[index].thread, summary: 'A new check changes the evidence set.', outcome: 'passed',
+          });
+          expect(await host.currentReview(review.reportId, context)).toBeUndefined();
+          await expect(b.controller.invoke(submit)).rejects.toThrow(/HTTP 409/);
+          expect(await store.listReports(context, { taskId: child.taskId })).toHaveLength(1);
+        }
+        reviews.push(review);
+      }
+      expect(new Set(reviews.map(review => review.reportId)).size).toBe(2);
 
       // Negative 3: second handoff B -> C invalidates reviewer grant immediately.
       expect(await b.controller.invoke(['superagent', 'handoff', '--target-run-id', c.runId, '--operation-id', 'live-second-transfer']))
@@ -309,6 +460,7 @@ it.skipIf(process.env.XPOD_LIVE_SUPERAGENT_HANDOFF !== '1')(
       expect(live.calls.length).toBeGreaterThanOrEqual(4);
       expect(live.calls.every(call => call.status === 200 && call.session)).toBe(true);
       expect(new Set(live.calls.map(call => call.session)).size).toBe(2);
+      if (mode !== 'live') return;
       const artifactDir = path.join(current, 'last-worktree-outputs');
       await mkdir(artifactDir, { recursive: true, mode: 0o700 });
       const artifacts = await Promise.all(filenames.map(async filename => {
@@ -322,14 +474,28 @@ it.skipIf(process.env.XPOD_LIVE_SUPERAGENT_HANDOFF !== '1')(
         generation: 2, device: deviceId, worktreeBase: initialHead,
         specReadBeforeAndAfterHandoff: true, workers: results.records.map(run => ({
           runId: run.id, taskId: run.task, attemptId: run.executionAttemptId,
-        })), discovered, replies, controllerReadBothReceiptsBeforeFinish: true, artifacts, evidenceIds: results.evidence.map(item => item.id), review,
+        })), discovered, replies, controllerReadBothReceiptsBeforeFinish: true, artifacts, evidenceIds: results.evidence.map(item => item.id), reviews,
       }, null, 2), { mode: 0o600 });
     } finally {
       for (const controller of controllers.reverse()) await controller.close();
       await api?.resolve('apiServer').stop?.();
       await authority?.close();
+      controllerDatabase?.close();
       await accountSession?.logout();
       await stack.stop();
       await rm(root, { recursive: true, force: true });
     }
-  }, 325_000);
+  };
+}
+
+it.skipIf(process.env.XPOD_LIVE_SUPERAGENT_HANDOFF !== '1')(
+  'hands off the controller while two real DeepSeek Workers stay on their original paired device attempts',
+  handoffScenario('live'), 325_000);
+
+it.skipIf(process.env.XPOD_TEST_SUPERAGENT_HANDOFF !== '1')(
+  'replays real dispatches and reviews each Worker independently with scripted model responses',
+  handoffScenario('scripted'), 325_000);
+
+it.skipIf(process.env.XPOD_TEST_SUPERAGENT_CRASH !== '1')(
+  'recovers two Worker attempts after a controller SIGKILL and real lease expiry with scripted model responses',
+  handoffScenario('crash'), 480_000);

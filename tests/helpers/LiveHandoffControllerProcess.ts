@@ -6,6 +6,9 @@ import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { askWorker, readWorkerReply } from './src/cli/commands/superagent-control';
 
+import { startSuperAgentControllerRenewal } from './src/api/runs/SuperAgentControllerRenewal';
+
+let renewal;
 const deviceOrigin = process.env.XPOD_HANDOFF_FIXTURE_DEVICE_ORIGIN;
 const gatewayUrl = process.env.XPOD_GATEWAY_URL;
 const fixtureFetch = (input, init) => {
@@ -17,6 +20,16 @@ const fixtureFetch = (input, init) => {
 
 for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
+  if (request.kind === 'hold-lease') {
+    // Renewal must die with this process and keep running during a long Worker question.
+    renewal ??= startSuperAgentControllerRenewal({
+      relay: { origin: gatewayUrl, token: process.env.XPOD_INVOCATION_TOKEN },
+      podPath: new URL(process.env.XPOD_POD_URL).pathname,
+      signal: new AbortController().signal,
+    });
+    process.stdout.write(JSON.stringify({ id: request.id, ok: true }) + '\n');
+    continue;
+  }
   if (request.kind === 'read-spec') {
     try {
       const source = new URL('handoff-spec.txt', process.env.XPOD_POD_URL);
@@ -56,6 +69,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     : { id: request.id, ok: false, code: envelope?.code, status: envelope?.data?.status };
   process.stdout.write(JSON.stringify(response) + '\n');
 }
+await renewal?.close();
 `;
 
 interface WorkerQuestion {
@@ -117,6 +131,12 @@ export async function startLiveHandoffController(options: {
   return {
     pid: child.pid,
     invoke: (args: string[]) => run({ kind: 'command', args }),
+    holdLease: () => run({ kind: 'hold-lease' }),
+    async crash() {
+      if (closed || !child.kill('SIGKILL')) throw new Error('Could not interrupt the test controller');
+      await ended;
+      if (child.signalCode !== 'SIGKILL') throw new Error('Test controller did not exit by SIGKILL');
+    },
     readSpec: () => run({ kind: 'read-spec' }),
     ask: (input: WorkerQuestion, waitMs: number) => run({ kind: 'ask', input, waitMs }),
     readReceipt: (input: { runId: string; messageId: string }) => run({ kind: 'receipt', input }),

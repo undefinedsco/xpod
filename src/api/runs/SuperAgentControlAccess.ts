@@ -2,6 +2,7 @@ import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { openRunRelay, type RunRelayOptions } from './RunRelay';
 import { SUPERVISOR_CONTROL_RELATIVE_PATH } from './SuperAgentControl';
+import { startSuperAgentControllerRenewal } from './SuperAgentControllerRenewal';
 
 /** The `xpod` command's way to the Pod for one SuperAgent Run. Workers never get one. */
 export interface SuperAgentControlAccess {
@@ -63,7 +64,9 @@ export async function openSuperAgentControlAccess(options: Pick<RunRelayOptions,
     refusal: 'Only the Pod requests of the xpod SuperAgent commands are available to a Run',
     maxRequestBytes: MAX_REQUEST_BYTES,
   });
+  let renewal: ReturnType<typeof startSuperAgentControllerRenewal> | undefined;
   const close = async (): Promise<void> => {
+    await renewal?.close();
     await relay.close();
     await rm(directory, { recursive: true, force: true });
   };
@@ -73,6 +76,7 @@ export async function openSuperAgentControlAccess(options: Pick<RunRelayOptions,
     await close();
     throw error;
   }
+  renewal = startSuperAgentControllerRenewal({ relay, podPath, signal });
   return { gatewayUrl: relay.origin, credentialFile, close };
 }
 

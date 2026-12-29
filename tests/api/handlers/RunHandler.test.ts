@@ -257,6 +257,8 @@ describe('RunHandler', () => {
       }]),
       loadRun: vi.fn(),
       loadRunSteps: vi.fn(),
+      startClaimedRun: vi.fn(),
+      finishOwnedRun: vi.fn(),
       saveRun: vi.fn(async () => {}),
       appendRunStep: vi.fn(async () => {}),
     };
@@ -309,6 +311,8 @@ describe('RunHandler', () => {
         message: 'Run started',
         createdAt: 100,
       }]),
+      startClaimedRun: vi.fn(),
+      finishOwnedRun: vi.fn(),
       saveRun: vi.fn(async () => {}),
       appendRunStep: vi.fn(async () => {}),
     };
@@ -356,6 +360,8 @@ describe('RunHandler', () => {
         updatedAt: 101,
       })),
       loadRunSteps: vi.fn(),
+      startClaimedRun: vi.fn(),
+      finishOwnedRun: vi.fn(),
       saveRun: vi.fn(async (run) => {
         savedRuns.push(run);
       }),

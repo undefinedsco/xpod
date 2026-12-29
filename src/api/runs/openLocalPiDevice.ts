@@ -12,7 +12,9 @@ export interface OpenLocalPiDeviceOptions {
   /** Installation-private path outside the served Pod file tree. */
   storageRoot: string;
   scope: RunProjectionScope;
-  pod: Pick<PodChatKitStore, 'createRunApprovalSource' | 'isProjectedRunCancellationRequested' | 'syncNextLocalRunProjection'>;
+  /** Devices without document sync can run only Tasks with no specification. */
+  pod: Pick<PodChatKitStore, 'createRunApprovalSource' | 'isProjectedRunCancellationRequested' | 'syncNextLocalRunProjection'> &
+    Partial<Pick<PodChatKitStore, 'initializeAcceptedRun' | 'syncWorkerSpecification'>>;
   /**
    * The host's configured owner-bound Pod transport for workspace reads. It is
    * re-asked for a fetch on every call with the currently resolved device
