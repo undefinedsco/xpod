@@ -4426,7 +4426,12 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     }
 
     tasks.sort((a, b) => (a.nextRunAt ?? a.createdAt) - (b.nextRunAt ?? b.createdAt) || a.id.localeCompare(b.id));
-    return Promise.all(tasks.slice(0, options.limit ?? tasks.length).map(task => this.hydrateTaskThread(task, context)));
+    // Terminal tasks no longer need per-task Thread parent SPARQL lookups during list polling.
+    return Promise.all(
+      tasks
+        .slice(0, options.limit ?? tasks.length)
+        .map((task) => (hasEndedTaskStatus(task.status) ? task : this.hydrateTaskThread(task, context))),
+    );
   }
 
   private exactTaskId(taskId: string, context: StoreContext): string {
