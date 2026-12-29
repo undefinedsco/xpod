@@ -96,7 +96,7 @@ describe('legacy storage revision upgrade under resource locks', () => {
   });
 
   it('two readers release their read locks before initializing exactly once', async () => {
-    const put = vi.spyOn(engine, 'put');
+    const applyDelta = vi.spyOn(engine, 'applyDelta');
     const read = async (): Promise<string | undefined> => {
       const response = await store.getRepresentation(id, {});
       await consume(response);
@@ -105,7 +105,7 @@ describe('legacy storage revision upgrade under resource locks', () => {
     const tags = await Promise.all([read(), read()]);
     expect(tags[0]).toBeTruthy();
     expect(tags[1]).toBe(tags[0]);
-    expect(put).toHaveBeenCalledTimes(1);
+    expect(applyDelta).toHaveBeenCalledTimes(1);
   });
 
   it('rechecks after a competing mutation and never replaces its newly committed revision', async () => {
@@ -118,26 +118,29 @@ describe('legacy storage revision upgrade under resource locks', () => {
       }
       return original(identifier, callback);
     });
+    const applyDelta = vi.spyOn(engine, 'applyDelta');
     const put = vi.spyOn(engine, 'put');
     const response = await store.getRepresentation(id, {});
     const committed = etags.getETag(await accessor.getMetadata(id));
     expect(etags.getETag(response.metadata)).toBe(committed);
     expect(await consume(response)).toEqual(['concurrent writer']);
-    // The ordinary document write persists metadata and data; the upgrade adds neither.
-    expect(put).toHaveBeenCalledTimes(2);
+    // The ordinary document write persists metadata via applyDelta and data via put; the upgrade adds neither.
+    expect(applyDelta).toHaveBeenCalledTimes(1);
+    expect(put).toHaveBeenCalledTimes(1);
   });
 
   it('fails closed on revision persistence failure and recovers without touching the old body', async () => {
-    const put = vi.spyOn(engine, 'put').mockImplementationOnce(() => { throw new Error('storage unavailable'); });
+    const applyDelta = vi.spyOn(engine, 'applyDelta').mockImplementationOnce(() => { throw new Error('storage unavailable'); });
     await expect(store.getRepresentation(id, {})).rejects.toThrow('storage unavailable');
     expect(etags.getETag(await accessor.getMetadata(id))).toBeUndefined();
     const response = await store.getRepresentation(id, {});
     expect(etags.getETag(response.metadata)).toBeTruthy();
     expect(await consume(response)).toEqual(['legacy']);
-    expect(put).toHaveBeenCalledTimes(2);
+    expect(applyDelta).toHaveBeenCalledTimes(2);
   });
 
   it('keeps direct startup metadata reads side effect free and does not migrate inside a conditional write', async () => {
+    const applyDelta = vi.spyOn(engine, 'applyDelta');
     const put = vi.spyOn(engine, 'put');
     expect(etags.getETag(await accessor.getMetadata(id))).toBeUndefined();
     const condition = new BasicConditions(etags, { matchesETag: ['"old-timestamp-version"'] });
@@ -145,12 +148,15 @@ describe('legacy storage revision upgrade under resource locks', () => {
     await storageVersionReadContext.run(true, async () => {
       await expect(store.setRepresentation(id, document('invalid'), condition)).rejects.toBeInstanceOf(PreconditionFailedHttpError);
     });
+    expect(applyDelta).not.toHaveBeenCalled();
     expect(put).not.toHaveBeenCalled();
   });
 
   it('preserves 404 without creating metadata for a missing resource', async () => {
+    const applyDelta = vi.spyOn(engine, 'applyDelta');
     const put = vi.spyOn(engine, 'put');
     await expect(store.getRepresentation({ path: `${root}missing.ttl` }, {})).rejects.toBeInstanceOf(NotFoundHttpError);
+    expect(applyDelta).not.toHaveBeenCalled();
     expect(put).not.toHaveBeenCalled();
   });
 

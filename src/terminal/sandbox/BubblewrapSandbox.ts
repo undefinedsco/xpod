@@ -3,7 +3,7 @@
  *
  * Uses Linux namespaces via bubblewrap for process isolation.
  */
-import { spawn, execSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { existsSync, statSync } from 'fs';
 import { getLoggerFor } from 'global-logger-factory';
 import type { Sandbox, SandboxConfig, SandboxResult } from './types';
@@ -27,16 +27,52 @@ export class BubblewrapSandbox implements Sandbox {
     '/etc/ca-certificates',
   ];
 
+  private static readonly PROBE_TIMEOUT_MS = 3_000;
+
+  private static readonly PROBE_ARGS = [
+    '--unshare-user',
+    '--unshare-pid',
+    '--unshare-uts',
+    '--unshare-ipc',
+    '--unshare-cgroup-try',
+    '--ro-bind',
+    '/',
+    '/',
+    '/bin/true',
+  ] as const;
+
   public isAvailable(): boolean {
     if (bwrapAvailable === undefined) {
-      try {
-        execSync('which bwrap', { stdio: 'ignore' });
-        bwrapAvailable = true;
-      } catch {
-        bwrapAvailable = false;
-      }
+      bwrapAvailable = this.probeAvailability();
     }
     return bwrapAvailable;
+  }
+
+  private probeAvailability(): boolean {
+    try {
+      const result = spawnSync('bwrap', [...BubblewrapSandbox.PROBE_ARGS], {
+        stdio: ['ignore', 'ignore', 'pipe'],
+        encoding: 'utf8',
+        timeout: BubblewrapSandbox.PROBE_TIMEOUT_MS,
+      });
+
+      if (result && !result.error && result.status === 0) {
+        return true;
+      }
+
+      const detail = result?.error?.message
+        ?? (typeof result?.stderr === 'string' ? result.stderr.trim() : '')
+        ?? '';
+      const suffix = detail ? `: ${detail}` : '';
+      this.logger.warn(
+        `bubblewrap namespace probe failed (status=${result?.status ?? 'null'}, signal=${result?.signal ?? 'null'})${suffix}`,
+      );
+      return false;
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`bubblewrap namespace probe threw: ${message}`);
+      return false;
+    }
   }
 
   public launch(config: SandboxConfig): SandboxResult {
@@ -67,7 +103,7 @@ export class BubblewrapSandbox implements Sandbox {
     args.push('--unshare-pid');
     args.push('--unshare-uts');
     args.push('--unshare-ipc');
-    args.push('--unshare-cgroup');
+    args.push('--unshare-cgroup-try');
 
     if (config.isolateNetwork) {
       args.push('--unshare-net');

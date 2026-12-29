@@ -15,7 +15,7 @@ import {
   hostHarnessThreadLocalId,
   parseHostSessionMetadata,
 } from '../../src/api/service/HostSessionSyncService';
-import { getProtocolMetadata } from '../../src/api/protocol-metadata';
+import { getProtocolMetadata, withProtocolMetadata } from '../../src/api/protocol-metadata';
 import {
   HostSessionContinueService,
   type HostSessionContinuationExecutor,
@@ -29,10 +29,11 @@ const WEB_ID = 'https://pod.example/alice/profile/card#me';
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
 const SIOC_HAS_MEMBER = 'http://rdfs.org/sioc/ns#has_member';
 
-function createInMemorySolidPod(options: { executor?: HostSessionContinuationExecutor; now?: () => Date } = {}) {
+function createInMemorySolidPod(options: { executor?: HostSessionContinuationExecutor; now?: () => Date; missingChatContainer?: boolean } = {}) {
   const store = new Store();
   const engine = new QueryEngine();
   const docs = new Set<string>();
+  const fetchCalls: Array<{ method: string; url: string; body: string }> = [];
 
   async function serializeGraph(graphIri: string): Promise<string> {
     const quads = store.getQuads(null, null, null, DataFactory.namedNode(graphIri))
@@ -72,6 +73,11 @@ function createInMemorySolidPod(options: { executor?: HostSessionContinuationExe
     const headers = new Headers(init?.headers);
     const contentType = headers.get('content-type') ?? '';
     const body = init?.body ? String(init.body) : '';
+    fetchCalls.push({ method, url, body });
+
+    if (options.missingChatContainer && url.includes('/.data/chat/')) {
+      return new Response('Not found', { status: 404 });
+    }
 
     if (url.includes('/-/sparql')) {
       if (contentType.includes('sparql-update') || /^\s*(?:PREFIX[\s\S]*?)?(?:INSERT|DELETE|WITH|LOAD|CLEAR|CREATE|DROP)/iu.test(body)) {
@@ -153,7 +159,7 @@ function createInMemorySolidPod(options: { executor?: HostSessionContinuationExe
     now: options.now,
   });
 
-  return { store, syncService, continueService };
+  return { store, syncService, continueService, fetchCalls };
 }
 
 function makeMockServer() {
@@ -208,6 +214,105 @@ async function invokeRoute(
 describe('POST /api/host-sessions/:threadId/continue', () => {
   const auth = { type: 'solid' as const, webId: WEB_ID, requestedPodUrl: POD_URL };
   const context = { auth, podUrl: POD_URL };
+
+  async function codexFixture(returnedId: string | undefined) {
+    const requests: HostSessionContinuationRequest[] = [];
+    const pod = createInMemorySolidPod({
+      now: () => new Date('2026-12-26T15:00:00.000Z'),
+      executor: { continueSession: async (request) => {
+        requests.push(request);
+        return { replyText: 'Codex fixture reply', newNativeSessionId: returnedId };
+      } },
+    });
+    await pod.syncService.syncBatch(context, {
+      hostId: 'fixture-host', deviceId: 'fixture-device',
+      sessions: [{
+        harnessId: 'codex', harnessName: 'Codex', nativeSessionId: 'codex-original',
+        title: 'Original session', status: 'completed', resumable: true,
+        createdAt: '2026-12-26T13:00:00.000Z', updatedAt: '2026-12-26T14:00:00.000Z',
+        messageCount: 0, messages: [],
+      }],
+    });
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, { service: pod.syncService, continueService: pod.continueService });
+    const handler = routes.get('POST /api/host-sessions/:threadId/continue')!;
+    const threadId = hostHarnessThreadLocalId('fixture-device', 'codex', 'codex-original');
+    const { db } = await pod.syncService.openPodDb(context);
+    await db.init(threadResource);
+    const [thread] = await db.select().from(threadResource).execute();
+    const threadIri = db.resolveRowIri(threadResource, { id: thread.id, parent: thread.parent });
+    const send = (body: Record<string, unknown>) => invokeRoute(handler, {
+      method: 'POST', url: `/api/host-sessions/${threadId}/continue`, params: { threadId },
+      auth, headers: { 'x-xpod-pod-url': POD_URL }, body: { prompt: 'Fixture follow-up', ...body },
+    });
+    return { pod, requests, db, thread, threadIri, send };
+  }
+
+  it('rejects legacy Codex resume redirection before dispatch, while retaining explicit fork', async () => {
+    const fixture = await codexFixture('codex-explicit-fork');
+    await fixture.db.updateByIri(threadResource, fixture.threadIri, {
+      metadata: withProtocolMetadata(parseHostSessionMetadata(fixture.thread.metadata), HOST_SESSION_PROTOCOL_NAMESPACE, {
+        resumedNativeSessionId: 'codex-legacy-other', latestNativeSessionId: 'codex-history-fork',
+      }),
+    });
+    const rejected = await fixture.send({ mode: 'resume' });
+    expect(rejected.status).toBe(422);
+    expect(rejected.json.error).toBe('session_identity_conflict');
+    expect(rejected.json.message).toContain('different resumed session');
+    expect(fixture.requests).toHaveLength(0);
+    const forked = await fixture.send({ mode: 'fork' });
+    expect(forked.status).toBe(200);
+    expect(fixture.requests[0]!.nativeSessionId).toBe('codex-original');
+    expect(forked.json.newNativeSessionId).toBe('codex-explicit-fork');
+    expect(forked.json.messagesWritten).toBe(2);
+    const [thread] = await fixture.db.select().from(threadResource).execute();
+    const protocol = getProtocolMetadata(parseHostSessionMetadata(thread.metadata), HOST_SESSION_PROTOCOL_NAMESPACE);
+    expect(protocol?.nativeSessionId).toBe('codex-original');
+    expect(protocol?.resumedNativeSessionId).toBe('codex-legacy-other');
+    expect(protocol?.latestNativeSessionId).toBe('codex-explicit-fork');
+  });
+
+  it.each(['codex-other', undefined])('does not persist a Codex resume reply with unconfirmed identity (%s)', async (returnedId) => {
+    const fixture = await codexFixture(returnedId);
+    const writesBefore = fixture.pod.fetchCalls.filter((call) => call.method !== 'GET').length;
+    const result = await fixture.send({ mode: 'resume' });
+    expect(result.status).toBe(502);
+    expect(result.json.error).toContain('did not confirm the original session identity');
+    expect(fixture.requests[0]!.nativeSessionId).toBe('codex-original');
+    expect(fixture.pod.fetchCalls.filter((call) => call.method !== 'GET')).toHaveLength(writesBefore);
+    const [thread] = await fixture.db.select().from(threadResource).execute();
+    expect(getProtocolMetadata(parseHostSessionMetadata(thread.metadata), HOST_SESSION_PROTOCOL_NAMESPACE)?.resumedNativeSessionId).toBeUndefined();
+  });
+
+  it('persists an exact Codex resume and ignores latestNativeSessionId left by explicit fork', async () => {
+    const fixture = await codexFixture('codex-original');
+    await fixture.db.updateByIri(threadResource, fixture.threadIri, {
+      metadata: withProtocolMetadata(parseHostSessionMetadata(fixture.thread.metadata), HOST_SESSION_PROTOCOL_NAMESPACE, {
+        latestNativeSessionId: 'codex-history-fork',
+      }),
+    });
+    const result = await fixture.send({ mode: 'resume' });
+    expect(result.status).toBe(200);
+    expect(result.json.messagesWritten).toBe(2);
+    expect(result.json.threadIri).toBe(fixture.threadIri);
+    expect(fixture.requests[0]!.nativeSessionId).toBe('codex-original');
+    expect(result.json.newNativeSessionId).toBe('codex-original');
+  });
+
+  it('requires exact Codex identity for precomputed CLI replies too', async () => {
+    const fixture = await codexFixture('codex-original');
+    const result = await fixture.send({ mode: 'resume', replyText: 'Precomputed reply', newNativeSessionId: 'codex-other' });
+    expect(result.status).toBe(502);
+    expect(fixture.requests).toHaveLength(0);
+    expect(fixture.pod.fetchCalls.filter((call) => call.method === 'PATCH' && call.body.includes('Precomputed reply'))).toHaveLength(0);
+  });
+
+  it('does not substitute a caller-provided ID for missing executor identity', async () => {
+    const fixture = await codexFixture(undefined);
+    const result = await fixture.send({ mode: 'resume', newNativeSessionId: 'codex-original' });
+    expect(result.status).toBe(502);
+    expect(result.json.error).toContain('did not confirm the original session identity');
+  });
 
   it('rejects unauthenticated requests with 401 and unknown threadId with 404', async () => {
     const pod = createInMemorySolidPod();
@@ -556,5 +661,71 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
     const ns3 = await readThreadProtocol();
     expect(ns3?.latestNativeSessionId).toBe('agy-cli-fork-3');
     expect(ns3?.resumedNativeSessionId).toBe('agy-cli-new-2');
+  });
+
+  it('scopes thread & handoff message queries without crawling /.data/ or decoy containers and handles direct IRIs & 404 chat container', async () => {
+    const missingPod = createInMemorySolidPod({ missingChatContainer: true });
+    const missingResult = await missingPod.continueService.continueSession(context, 'hs_missing', { prompt: 'hello' });
+    expect(missingResult.statusCode).toBe(404);
+    expect(missingResult.payload.error).toBe('session_not_found');
+    expect(missingPod.fetchCalls.some((c) => c.url.endsWith('/.data/') || c.url.includes('/.data/decoy/'))).toBe(false);
+
+    const fixedNow = new Date('2026-12-26T15:00:00.000Z');
+    const capturedExec: HostSessionContinuationRequest[] = [];
+    const pod = createInMemorySolidPod({
+      now: () => fixedNow,
+      executor: {
+        continueSession: async (req) => {
+          capturedExec.push(req);
+          return { replyText: 'Scoped reply' };
+        },
+      },
+    });
+    const synced = await pod.syncService.syncBatch(context, {
+      hostId: 'host_scope',
+      hostName: 'Scope Box',
+      deviceId: 'dev_scope',
+      syncedAt: '2026-12-26T14:50:00.000Z',
+      sessions: [
+        {
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          nativeSessionId: 'cx-scope-1',
+          title: 'Scoped test',
+          status: 'waiting_input',
+          resumable: true,
+          updatedAt: '2026-12-26T14:50:00.000Z',
+          messageCount: 1,
+          messages: [
+            { key: 'm1', role: 'user', content: 'Handoff marker OMEGA', createdAt: '2026-12-26T14:50:00.000Z' },
+          ],
+        },
+      ],
+    });
+    const threadIri = synced.items[0]!.threadIri;
+    const chatIri = synced.items[0]!.chatIri;
+
+    pod.fetchCalls.length = 0;
+    const directRes = await pod.continueService.continueSession(context, threadIri, {
+      prompt: 'Direct IRI follow-up',
+      mode: 'fork',
+      messageKeyPrefix: 'direct-1',
+    });
+    expect(directRes.statusCode).toBe(200);
+    expect(capturedExec[0]?.handoffContext).toContain('Handoff marker OMEGA');
+    expect(pod.fetchCalls.some((c) => c.url.endsWith('/.data/') || c.url.includes('/.data/decoy/'))).toBe(false);
+
+    // Every SPARQL query against /.data/-/sparql must carry a scoped FILTER
+    const dataSparqlQueries = pod.fetchCalls
+      .filter((c) => c.url.includes('/.data/-/sparql'))
+      .map((c) => decodeURIComponent(c.url.replace(/\+/g, ' ')));
+    expect(dataSparqlQueries.length).toBeGreaterThanOrEqual(1);
+    for (const q of dataSparqlQueries) {
+      expect(q).toContain('FILTER');
+      expect(q).toContain(chatIri);
+      if (q.includes('meeting#Message')) {
+        expect(q).toContain(threadIri);
+      }
+    }
   });
 });

@@ -3,6 +3,8 @@ import { GatewayProtocolError } from './errors';
 export const GATEWAY_CREDENTIAL_SELECTION_FIELDS = ['credential', 'credential_id', 'xpod_credential_id'] as const;
 
 export type GatewayProtocol = 'responses' | 'anthropic' | 'chatCompletions';
+export type GatewayAudioProtocol = 'audioTranscriptions' | 'audioSpeech';
+export type GatewayModelProtocol = GatewayProtocol | GatewayAudioProtocol;
 
 export type GatewayMessageRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool';
 

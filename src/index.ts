@@ -1,6 +1,7 @@
 import './runtime/configure-drizzle-solid';
 export { LocalPodDeletionHttpHandler } from './http/LocalPodDeletionHttpHandler';
 export { LoopbackServerInitializer } from './http/LoopbackServerInitializer';
+export { SafeIntermediateCreateExtractor } from './authorization/SafeIntermediateCreateExtractor';
 import { RepresentationPartialConvertingStore } from './storage/RepresentationPartialConvertingStore';
 import { MinioDataAccessor } from './storage/accessors/MinioDataAccessor';
 import { SolidRdfDataAccessor } from './storage/accessors/SolidRdfDataAccessor';
@@ -51,9 +52,11 @@ import { QuotaAdminHttpHandler } from './http/quota/QuotaAdminHttpHandler';
 import { SparqlUpdateResourceStore } from './storage/SparqlUpdateResourceStore';
 import { XpodSparqlUpdatePatcher } from './storage/patch/XpodSparqlUpdatePatcher';
 import { HierarchyLockingResourceStore } from './storage/HierarchyLockingResourceStore';
+import { RequestScopedAuthorizationManager } from './authorization/RequestScopedAuthorizationManager';
 import { StorageETagHandler } from './storage/conditions/StorageETagHandler';
 import { StoragePutOperationHandler } from './http/StoragePutOperationHandler';
 import { HeadSafeResponseWriter } from './http/HeadSafeResponseWriter';
+import { LoggingErrorHandler } from './http/LoggingErrorHandler';
 import { FinalizingWebSocketServerConfigurator } from './http/FinalizingWebSocketServerConfigurator';
 import { ClusterIngressRouter } from './http/ClusterIngressRouter';
 import { ClusterWebSocketConfigurator } from './http/ClusterWebSocketConfigurator';
@@ -211,9 +214,11 @@ export {
   SparqlUpdateResourceStore,
   XpodSparqlUpdatePatcher,
   HierarchyLockingResourceStore,
+  RequestScopedAuthorizationManager,
   StorageETagHandler,
   StoragePutOperationHandler,
   HeadSafeResponseWriter,
+  LoggingErrorHandler,
   FinalizingWebSocketServerConfigurator,
   SubgraphQueryEngine,
   SubgraphSparqlHttpHandler,

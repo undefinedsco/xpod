@@ -263,13 +263,19 @@ export function deriveSessionStatus(updatedAtIso: string, nowMs = Date.now()): H
   return 'completed';
 }
 
+const BOILERPLATE_TITLE_RE = /^(?:This session is being continued from a previous conversation\b|Continuing from synced Pod session context\b)/iu;
+
 export function deriveSessionTitle(
   messages: readonly HostHarnessSessionMessage[],
   cwd: string | undefined,
   harnessName: string,
   nativeSessionId: string,
 ): string {
-  const firstUser = messages.find((message) => message.role === 'user' && message.content.trim().length > 0);
+  const firstUser = messages.find((message) => {
+    if (message.role !== 'user') return false;
+    const trimmed = message.content.trim();
+    return trimmed.length > 0 && !BOILERPLATE_TITLE_RE.test(trimmed);
+  });
   if (firstUser) {
     const firstLine = firstUser.content.split(/\r?\n/u).find((line) => line.trim().length > 0) ?? firstUser.content;
     return sanitizeSingleLine(firstLine, 100);

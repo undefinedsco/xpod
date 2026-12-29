@@ -12,7 +12,7 @@ import {
 } from '../runs/WorkerMessageCapability';
 import { readBoundedJsonBody } from '../http/readBoundedJsonBody';
 import type { LocalPiRunDevice } from '../runs/LocalPiRunDevice';
-import { parseRunnerReference, type AcpRunnerType } from '../runs/AgentRuntimeTypes';
+import { isAgentRuntimeFailureReason, parseRunnerReference, type AcpRunnerType } from '../runs/AgentRuntimeTypes';
 import { parseLocalWorkerMessageRequest } from '../runs/LocalWorkerMessageAdmission';
 import { LOCAL_WORKER_MESSAGE_PATH, type LocalWorkerMessageRequest } from '../runs/LocalWorkerMessageTransport';
 import type { LocalWorkerMessageReceipt } from '../runs/PiDurableHarnessHost';
@@ -145,7 +145,7 @@ export function registerLocalRunDeliveryRoute(server: ApiServer, options: LocalR
         // Only the closed, typed cause may cross this boundary. It is already
         // bound to this exact accepted failed attempt by the device (which also
         // revalidated scope and grant); arbitrary history.reason stays internal.
-        ...(history.failureReason === 'sign-in-required' && { failureReason: history.failureReason }),
+        ...(isAgentRuntimeFailureReason(history.failureReason) && { failureReason: history.failureReason }),
       });
     } catch (error) {
       if (controller.signal.aborted || response.destroyed || sendPodAccessFailure(response, error)) return;

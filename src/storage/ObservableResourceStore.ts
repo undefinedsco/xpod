@@ -10,7 +10,6 @@ import { PassthroughStore } from '@solid/community-server';
 import type {
   ChangeMap,
   Representation,
-  RepresentationPreferences,
   ResourceIdentifier,
   Conditions,
   ResourceStore,
@@ -225,8 +224,7 @@ export class ObservableResourceStore<T extends ResourceStore = ResourceStore> ex
    */
   private async resourceExists(identifier: ResourceIdentifier): Promise<boolean> {
     try {
-      await this.source.getRepresentation(identifier, {} as RepresentationPreferences);
-      return true;
+      return await this.source.hasResource(identifier);
     } catch {
       return false;
     }

@@ -45,7 +45,7 @@ it.skipIf(process.platform === 'win32')('a CLI worker runs the tasks its owner o
     await writeFile(adapter, `#!${process.execPath}
 // A released adapter is a Bun executable: with BUN_BE_BUN it acts as Bun instead.
 if (process.argv.includes('--version')) { process.stdout.write(process.env.BUN_BE_BUN ? 'bun\\n' : '1.2.3\\n'); process.exit(0); }
-process.argv.push('--loadable-session', '--replay-history');
+process.argv.push('--loadable-session', '--replay-history', '--fixture-model', 'fixture-model');
 require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
 `);
     await writeFile(cli, '#!/bin/sh\nexit 0\n');
@@ -195,7 +195,7 @@ SELECT ?device ?workspace ?runner ?model WHERE {
     await writeFile(path.resolve(codexEntry, '../../package.json'), '{}');
     await writeFile(codexEntry, `
 if (process.argv.includes('--version')) { process.stdout.write('codex-acp 1.2.3\\n'); process.exit(0); }
-process.argv.push('--loadable-session', '--replay-history');
+process.argv.push('--loadable-session', '--replay-history', '--fixture-model', 'fixture-model');
 require(${JSON.stringify(path.resolve('tests/fixtures/acp-echo-agent.js'))});
 `);
     const allowCodex = async (...options: string[]) => {

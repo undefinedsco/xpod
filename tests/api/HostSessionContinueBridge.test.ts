@@ -211,6 +211,7 @@ async function seedRemoteSession(
   syncService: HostSessionSyncService,
   deviceId = 'dev_remote',
   nativeSessionId = 'cc-remote-1',
+  harnessId = 'claude-code',
 ) {
   await syncService.syncBatch(
     { auth: { type: 'solid', webId: ALICE_WEB_ID, requestedPodUrl: POD_URL }, podUrl: POD_URL },
@@ -221,7 +222,7 @@ async function seedRemoteSession(
       syncedAt: '2026-12-26T10:00:00.000Z',
       sessions: [
         {
-          harnessId: 'claude-code',
+          harnessId,
           harnessName: 'Claude Code',
           nativeSessionId,
           title: 'Idle remote session',
@@ -238,12 +239,54 @@ async function seedRemoteSession(
       ],
     },
   );
-  return hostHarnessThreadLocalId(deviceId, 'claude-code', nativeSessionId);
+  return hostHarnessThreadLocalId(deviceId, harnessId, nativeSessionId);
 }
 
 describe('Phase 3 cross-device host session continuation bridge', () => {
   const aliceAuth = { type: 'solid' as const, webId: ALICE_WEB_ID, requestedPodUrl: POD_URL };
   const bobAuth = { type: 'solid' as const, webId: BOB_WEB_ID, requestedPodUrl: 'https://pod.example/bob/' };
+
+  it.each(['codex-original', 'codex-other', undefined])('checks late Codex worker identity before Pod persistence (%s)', async (returnedId) => {
+    const pod = createInMemorySolidPod({}, () => new Date('2026-12-26T12:00:00.000Z'));
+    try {
+      const { routes, server } = makeMockServer();
+      registerHostSessionRoutes(server, { service: pod.syncService, continueService: pod.continueService, broker: pod.broker });
+      const threadId = await seedRemoteSession(pod.syncService, 'dev_codex', 'codex-original', 'codex');
+      const accepted = await invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST', url: `/api/host-sessions/${threadId}/continue`, params: { threadId }, auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': POD_URL },
+        body: { prompt: 'Codex fixture follow-up', mode: 'resume', waitMs: 0, newNativeSessionId: 'codex-original' },
+      });
+      expect(accepted.status).toBe(202);
+      expect(pod.messageCount()).toBe(1);
+      const claimed = await invokeRoute(routes.get('GET /api/host-sessions/device/jobs/next')!, {
+        method: 'GET', url: '/api/host-sessions/device/jobs/next?deviceId=dev_codex&wait=0', auth: aliceAuth,
+      });
+      expect(claimed.json.job.request.nativeSessionId).toBe('codex-original');
+      const jobId = accepted.json.jobId;
+      const completed = await invokeRoute(routes.get('POST /api/host-sessions/device/jobs/:jobId/complete')!, {
+        method: 'POST', url: `/api/host-sessions/device/jobs/${jobId}/complete`, params: { jobId }, auth: aliceAuth,
+        body: { deviceId: 'dev_codex', claimToken: claimed.json.job.claimToken,
+          outcome: { ok: true, replyText: 'Codex fixture reply', newNativeSessionId: returnedId } },
+      });
+      expect(completed.status).toBe(200);
+      const status = await invokeRoute(routes.get('GET /api/host-sessions/jobs/:jobId')!, {
+        method: 'GET', url: `/api/host-sessions/jobs/${jobId}`, params: { jobId }, auth: aliceAuth,
+      });
+      if (returnedId === 'codex-original') {
+        expect(status.json.job.status).toBe('completed');
+        expect(status.json.job.result.messagesWritten).toBe(2);
+        expect(status.json.job.result.newNativeSessionId).toBe('codex-original');
+        expect(pod.messageCount()).toBe(3);
+      } else {
+        expect(status.json.job.status).toBe('failed');
+        expect(status.json.job.error).toContain('did not confirm the original session identity');
+        expect(pod.messageCount()).toBe(1);
+      }
+    } finally {
+      pod.broker.close();
+    }
+  });
 
   it('uses same-host fast path when localDeviceId matches and preserves 409 session_busy', async () => {
     const fixedNow = new Date('2026-12-26T12:00:00.000Z');

@@ -20,8 +20,8 @@ import { loadRcSeedAccounts, type RcSeedAccount } from './prepare-rc-authenticat
 
 /** The one deployed RC Account/Gateway origin; kept identical to the user-flow canary. */
 const RC_ORIGIN = 'https://id-rc.undefineds.cn';
-/** The RC origin plus the production stable origin WorkerC already owns. */
-const PLATFORM_ORIGINS = [RC_ORIGIN, 'https://id.undefineds.co'] as const;
+/** The RC origin plus the production stable origins (.co and .cn). */
+const PLATFORM_ORIGINS = [RC_ORIGIN, 'https://id.undefineds.co', 'https://id.undefineds.cn'] as const;
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const MODELS_TIMEOUT_MS = 20_000;

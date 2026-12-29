@@ -3,6 +3,7 @@ import { HttpHandler, type HttpHandlerInput } from '@solid/community-server';
 import { logContext } from '../logging/LogContext';
 import { lockContext } from '../util/LockContext';
 import { metadataRequestContext } from '../storage/MetadataRequestContext';
+import { createRequestDisconnectedGuard } from './requestDisconnected';
 import crypto from 'node:crypto';
 
 /**
@@ -36,9 +37,11 @@ export class TracingHandler extends HttpHandler {
     // Enter logging context for this request
     logContext.enterWith({ requestId });
     lockContext.enterWith(new Map());
+    const disconnectGuard = createRequestDisconnectedGuard(input.request, input.response);
     metadataRequestContext.enterWith({
       metadataCache: new Map(),
-      disconnected: () => input.request.aborted || input.response.destroyed,
+      authorizationDataCache: new Map(),
+      disconnected: disconnectGuard.disconnected,
     });
 
     // Register finish listener to log completion
@@ -48,10 +51,12 @@ export class TracingHandler extends HttpHandler {
       
       // Re-enter log context for the finish callback
       logContext.run({ requestId }, () => {
-        if (status < 400) {
-          this.logger.info(`${input.request.method} ${input.request.url} -> ${status} (${ms}ms)`);
-        } else {
+        if (status >= 500) {
+          this.logger.error(`${input.request.method} ${input.request.url} -> ${status} (${ms}ms)`);
+        } else if (status >= 400) {
           this.logger.warn(`${input.request.method} ${input.request.url} -> ${status} (${ms}ms)`);
+        } else {
+          this.logger.info(`${input.request.method} ${input.request.url} -> ${status} (${ms}ms)`);
         }
       });
     });

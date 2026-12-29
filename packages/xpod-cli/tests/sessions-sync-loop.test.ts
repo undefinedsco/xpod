@@ -1,0 +1,268 @@
+import { expect, test } from 'bun:test';
+import {
+  DEFAULT_HOST_SESSION_SYNC_BATCH_SIZE,
+  HostHarnessScannerRegistry,
+  MAX_HOST_SESSION_SYNC_BATCH_SIZE,
+  normalizeHostSessionSyncBatchSize,
+  runHostSessionSyncLoop,
+  type HostHarnessSessionScanner,
+  type HostHarnessSessionSummary,
+  type HostSessionSyncCycleResult,
+} from '@undefineds.co/xpod-client';
+
+function makeSession(overrides: Partial<HostHarnessSessionSummary> = {}): HostHarnessSessionSummary {
+  return {
+    harnessId: 'codex',
+    harnessName: 'Codex',
+    nativeSessionId: 'cx-sync-1',
+    title: 'Initial title',
+    sourcePath: '/tmp/rollout-cx-sync-1.jsonl',
+    status: 'completed',
+    resumable: true,
+    createdAt: '2026-12-26T01:00:00.000Z',
+    updatedAt: '2026-12-26T01:05:00.000Z',
+    messageCount: 2,
+    messages: [
+      { key: 'm1', role: 'user', content: 'hi', createdAt: '2026-12-26T01:00:00.000Z' },
+      { key: 'm2', role: 'assistant', content: 'hello', createdAt: '2026-12-26T01:05:00.000Z' },
+    ],
+    ...overrides,
+  };
+}
+
+test('runHostSessionSyncLoop skips HTTP POST when session fingerprints are unchanged', async () => {
+  let scanCount = 0;
+  let currentSessions: HostHarnessSessionSummary[] = [makeSession()];
+  const scanner: HostHarnessSessionScanner = {
+    id: 'codex',
+    displayName: 'Codex',
+    resumable: true,
+    scan: async () => {
+      scanCount += 1;
+      if (scanCount === 3) {
+        currentSessions = [
+          makeSession({
+            updatedAt: '2026-12-26T01:10:00.000Z',
+            messageCount: 3,
+          }),
+        ];
+      }
+      return currentSessions;
+    },
+  };
+
+  const registry = new HostHarnessScannerRegistry().register(scanner);
+  const postedBatches: Array<{ auth: string | null; body: any }> = [];
+  const cycles: HostSessionSyncCycleResult[] = [];
+
+  const stats = await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-1',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry,
+    intervalMs: 1,
+    maxCycles: 4,
+    sleepImpl: async () => undefined,
+    fetchImpl: (async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      postedBatches.push({
+        auth: headers.get('authorization'),
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      return new Response(JSON.stringify({ syncedCount: 1 }), { status: 200 });
+    }) as typeof fetch,
+    onCycle: (cycle) => cycles.push(cycle),
+  });
+
+  // Cycle 1: uploads initial session
+  // Cycle 2: unchanged -> 0 HTTP requests
+  // Cycle 3: updatedAt/messageCount changed -> uploads updated session
+  // Cycle 4: unchanged -> 0 HTTP requests
+  expect(stats.cycles).toBe(4);
+  expect(stats.httpCalls).toBe(2);
+  expect(stats.uploaded).toBe(2);
+  expect(stats.skippedUnchanged).toBe(2);
+  expect(stats.errors).toBe(0);
+  expect(postedBatches).toHaveLength(2);
+  expect(postedBatches[0]!.auth).toBe('XpodNode dev-loop-1:node-secret');
+  expect(postedBatches[0]!.body.deviceId).toBe('dev-loop-1');
+  expect(postedBatches[1]!.body.sessions[0].messageCount).toBe(3);
+  expect(cycles.map((c) => c.httpCalled)).toEqual([true, false, true, false]);
+});
+
+test('runHostSessionSyncLoop handles 404 gracefully and stops cleanly on abort', async () => {
+  const controller = new AbortController();
+  const registry = new HostHarnessScannerRegistry().register({
+    id: 'codex',
+    displayName: 'Codex',
+    resumable: true,
+    scan: async () => [makeSession()],
+  });
+  const logs: string[] = [];
+
+  const stats = await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-404',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry,
+    intervalMs: 1,
+    signal: controller.signal,
+    sleepImpl: async () => { controller.abort(); },
+    fetchImpl: (async () => new Response('Not found', { status: 404 })) as typeof fetch,
+    onLog: (msg) => logs.push(msg),
+  });
+
+  expect(stats.unsupported404).toBe(true);
+  expect(stats.httpCalls).toBe(1);
+  expect(stats.uploaded).toBe(0);
+  expect(logs.some((l) => l.includes('404'))).toBe(true);
+});
+
+test('runHostSessionSyncLoop chunks changed sessions and commits fingerprints per chunk on partial failure', async () => {
+  expect(DEFAULT_HOST_SESSION_SYNC_BATCH_SIZE).toBe(5);
+  expect(normalizeHostSessionSyncBatchSize(0)).toBe(1);
+  expect(normalizeHostSessionSyncBatchSize(99)).toBe(MAX_HOST_SESSION_SYNC_BATCH_SIZE);
+  expect(normalizeHostSessionSyncBatchSize(undefined)).toBe(DEFAULT_HOST_SESSION_SYNC_BATCH_SIZE);
+
+  const sessions = Array.from({ length: 12 }, (_, idx) => makeSession({
+    nativeSessionId: `cx-chunk-${idx + 1}`,
+    updatedAt: new Date(Date.parse('2026-12-26T01:00:00.000Z') + idx * 1000).toISOString(),
+  }));
+  const registry = new HostHarnessScannerRegistry().register({
+    id: 'codex',
+    displayName: 'Codex',
+    resumable: true,
+    scan: async () => sessions,
+  });
+
+  const fingerprints = new Map<string, string>();
+  const batchSizes: number[] = [];
+  const cycles: HostSessionSyncCycleResult[] = [];
+  let callIndex = 0;
+
+  // Cycle 1: chunks [5, 5, 2]; chunk #3 returns HTTP 504 -> first 10 stay committed!
+  // Cycle 2: retries only the remaining 2 sessions and succeeds.
+  // Cycle 3: all 12 unchanged -> 0 HTTP requests.
+  const stats = await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-chunk',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry,
+    fingerprints,
+    intervalMs: 1,
+    maxCycles: 3,
+    sleepImpl: async () => undefined,
+    fetchImpl: (async (_url, init) => {
+      callIndex += 1;
+      const body = JSON.parse(String(init?.body));
+      batchSizes.push(body.sessions.length);
+      if (callIndex === 3) {
+        return new Response('Gateway Timeout', { status: 504 });
+      }
+      return new Response(JSON.stringify({ syncedCount: body.sessions.length }), { status: 200 });
+    }) as typeof fetch,
+    onCycle: (cycle) => cycles.push(cycle),
+  });
+
+  expect(batchSizes).toEqual([5, 5, 2, 2]);
+  expect(fingerprints.size).toBe(12);
+  expect(stats.cycles).toBe(3);
+  expect(stats.httpCalls).toBe(4);
+  expect(stats.uploaded).toBe(12);
+  expect(stats.errors).toBe(1);
+  expect(cycles[0]).toMatchObject({ scanned: 12, skippedUnchanged: 0, uploaded: 10, httpCalled: true, error: 'HTTP 504' });
+  expect(cycles[1]).toMatchObject({ scanned: 12, skippedUnchanged: 10, uploaded: 2, httpCalled: true });
+  expect(cycles[2]).toMatchObject({ scanned: 12, skippedUnchanged: 12, uploaded: 0, httpCalled: false });
+});
+
+test('runHostSessionSyncLoop preserves partial uploaded count when a later chunk throws', async () => {
+  const sessions = Array.from({ length: 7 }, (_, idx) => makeSession({
+    nativeSessionId: `cx-throw-${idx + 1}`,
+    updatedAt: new Date(Date.parse('2026-12-26T02:00:00.000Z') + idx * 1000).toISOString(),
+  }));
+  const registry = new HostHarnessScannerRegistry().register({
+    id: 'codex',
+    displayName: 'Codex',
+    resumable: true,
+    scan: async () => sessions,
+  });
+
+  const fingerprints = new Map<string, string>();
+  const cycles: HostSessionSyncCycleResult[] = [];
+  let callIndex = 0;
+
+  const stats = await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-throw',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry,
+    fingerprints,
+    batchSize: 5,
+    once: true,
+    fetchImpl: (async (_url, init) => {
+      callIndex += 1;
+      if (callIndex === 2) {
+        throw new Error('socket hang up Bearer secret-in-err');
+      }
+      const body = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ syncedCount: body.sessions.length }), { status: 200 });
+    }) as typeof fetch,
+    onCycle: (cycle) => cycles.push(cycle),
+  });
+
+  expect(fingerprints.size).toBe(5);
+  expect(stats.uploaded).toBe(5);
+  expect(stats.httpCalls).toBe(2);
+  expect(stats.errors).toBe(1);
+  expect(cycles[0]?.scanned).toBe(7);
+  expect(cycles[0]?.uploaded).toBe(5);
+  expect(cycles[0]?.httpCalled).toBe(true);
+  expect(cycles[0]?.error).toContain('Bearer [REDACTED]');
+});
+
+test('runHostSessionSyncLoop re-uploads when only session title changes', async () => {
+  let scanCount = 0;
+  const scanner: HostHarnessSessionScanner = {
+    id: 'codex',
+    displayName: 'Codex',
+    resumable: true,
+    scan: async () => {
+      scanCount += 1;
+      return [
+        makeSession({
+          title: scanCount === 1 ? 'Raw prompt fallback' : 'Native session title',
+        }),
+      ];
+    },
+  };
+
+  const registry = new HostHarnessScannerRegistry().register(scanner);
+  const postedTitles: string[] = [];
+  const cycles: HostSessionSyncCycleResult[] = [];
+
+  const stats = await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-title',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry,
+    intervalMs: 1,
+    maxCycles: 3,
+    sleepImpl: async () => undefined,
+    fetchImpl: (async (_url, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      postedTitles.push(body?.sessions?.[0]?.title);
+      return new Response(JSON.stringify({ syncedCount: 1 }), { status: 200 });
+    }) as typeof fetch,
+    onCycle: (cycle) => cycles.push(cycle),
+  });
+
+  // Cycle 1: initial title uploaded
+  // Cycle 2: same updatedAt & messageCount, ONLY title changed -> re-uploaded
+  // Cycle 3: unchanged -> skipped
+  expect(stats.cycles).toBe(3);
+  expect(stats.httpCalls).toBe(2);
+  expect(stats.uploaded).toBe(2);
+  expect(stats.skippedUnchanged).toBe(1);
+  expect(postedTitles).toEqual(['Raw prompt fallback', 'Native session title']);
+  expect(cycles.map((c) => c.httpCalled)).toEqual([true, true, false]);
+});

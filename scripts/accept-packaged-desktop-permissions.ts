@@ -42,7 +42,7 @@ export interface PackagedPermissionOptions {
   privateDirectory: string; evidenceFile: string;
 }
 
-const ALLOWED_PLATFORM_ORIGINS = ['https://id-rc.undefineds.cn', 'https://id.undefineds.co'] as const;
+const ALLOWED_PLATFORM_ORIGINS = ['https://id-rc.undefineds.cn', 'https://id.undefineds.co', 'https://id.undefineds.cn'] as const;
 
 type PlatformProviderIssue = typeof createPlatformProviderForAccount;
 type PlatformProviderHandle = Awaited<ReturnType<PlatformProviderIssue>>;

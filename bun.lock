@@ -104,7 +104,7 @@
         "yauzl": "catalog:api-producer",
       },
       "optionalDependencies": {
-        "@undefineds.co/xpod-darwin-arm64": "0.4.48",
+        "@undefineds.co/xpod-darwin-arm64": "0.4.52",
       },
       "peerDependencies": {
         "@tencent-ai/agent-sdk": "0.3.47",
@@ -128,7 +128,7 @@
     },
     "packages/ai-connections": {
       "name": "@undefineds.co/ai-connections",
-      "version": "0.1.11",
+      "version": "0.1.15",
       "dependencies": {
         "@undefineds.co/ai-connections-runtime": "workspace:*",
         "@undefineds.co/extension-sdk": "workspace:*",
@@ -153,7 +153,7 @@
     },
     "packages/ai-connections-runtime": {
       "name": "@undefineds.co/ai-connections-runtime",
-      "version": "0.1.10",
+      "version": "0.1.13",
       "dependencies": {
         "@undefineds.co/extension-host-contracts": "workspace:*",
         "@undefineds.co/models": "0.2.65",
@@ -174,7 +174,7 @@
     },
     "packages/extension-sdk": {
       "name": "@undefineds.co/extension-sdk",
-      "version": "0.1.8",
+      "version": "0.1.9",
       "dependencies": {
         "@inrupt/solid-client": "^3.0.0",
         "@undefineds.co/extension-host-contracts": "workspace:*",
@@ -197,11 +197,11 @@
     },
     "packages/pod-collections": {
       "name": "@undefineds.co/pod-collections",
-      "version": "0.1.7",
+      "version": "0.1.8",
       "dependencies": {
         "@tanstack/db": "0.9.0",
         "@tanstack/react-db": "0.3.8",
-        "@undefineds.co/drizzle-solid": "0.3.26",
+        "@undefineds.co/drizzle-solid": "0.3.29",
         "@undefineds.co/models": "0.2.65",
       },
       "devDependencies": {
@@ -272,7 +272,7 @@
     },
     "packages/tasks": {
       "name": "@undefineds.co/tasks",
-      "version": "0.1.8",
+      "version": "0.1.9",
       "dependencies": {
         "@undefineds.co/extension-sdk": "workspace:*",
         "@undefineds.co/shared-ui": "workspace:*",
@@ -306,7 +306,7 @@
     },
     "packages/xpod-api": {
       "name": "@undefineds.co/xpod-api",
-      "version": "0.0.0-preview.7",
+      "version": "0.0.0-preview.12",
       "dependencies": {
         "@ai-sdk/provider-utils": "catalog:api-producer",
         "@earendil-works/pi-ai": "1.7.0",
@@ -362,7 +362,7 @@
     },
     "packages/xpod-cli": {
       "name": "@undefineds.co/xpod-cli",
-      "version": "0.1.0-preview.17",
+      "version": "0.1.0-preview.22",
       "bin": {
         "xpod": "./dist/bin/xpod",
       },
@@ -392,7 +392,7 @@
     },
     "packages/xpod-client": {
       "name": "@undefineds.co/xpod-client",
-      "version": "0.1.0-preview.10",
+      "version": "0.1.0-preview.15",
       "devDependencies": {
         "@inrupt/solid-client-authn-node": "^3.1.1",
         "@types/node": "^24.10.1",
@@ -462,7 +462,8 @@
   ],
   "patchedDependencies": {
     "@solid/community-server@8.0.0-alpha.1": "patches/@solid%2Fcommunity-server@8.0.0-alpha.1.patch",
-    "@undefineds.co/drizzle-solid@0.3.26": "patches/@undefineds.co%2Fdrizzle-solid@0.3.26.patch",
+    "minio@8.0.7": "patches/minio@8.0.7.patch",
+    "@undefineds.co/drizzle-solid@0.3.29": "patches/@undefineds.co%2Fdrizzle-solid@0.3.29.patch",
     "oidc-provider@9.5.1": "patches/oidc-provider@9.5.1.patch",
   },
   "overrides": {
@@ -479,7 +480,7 @@
     "@comunica/types": "^4.5.0",
     "@inrupt/solid-client-authn-browser": "^3.1.1",
     "@inrupt/solid-client-authn-core": "^3.1.1",
-    "@undefineds.co/drizzle-solid": "0.3.26",
+    "@undefineds.co/drizzle-solid": "0.3.29",
     "@undefineds.co/models": "file:./vendor/models-without-comunica-0.2.65.tgz",
     "oidc-provider": "9.5.1",
   },
@@ -498,7 +499,7 @@
       "@solid/community-server": "8.0.0-alpha.1",
       "@types/semver": "7.7.1",
       "@types/yauzl": "2.10.3",
-      "@undefineds.co/drizzle-solid": "0.3.26",
+      "@undefineds.co/drizzle-solid": "0.3.29",
       "@undefineds.co/models": "0.2.65",
       "acme-client": "^5.1.3",
       "ai": "^6.0.6",
@@ -2105,7 +2106,7 @@
 
     "@undefineds.co/ai-connections-runtime": ["@undefineds.co/ai-connections-runtime@workspace:packages/ai-connections-runtime"],
 
-    "@undefineds.co/drizzle-solid": ["@undefineds.co/drizzle-solid@0.3.26", "", { "dependencies": { "@inrupt/solid-client": "^3.0.0", "@inrupt/solid-client-authn-node": "^3.1.1", "@inrupt/universal-fetch": "^1.0.3", "@inrupt/vocab-common-rdf": "^1.0.5", "dotenv": "^17.2.2", "drizzle-orm": "^0.28.0", "n3": "^1.26.0", "node-fetch": "^3.3.2", "sparqljs": "^3.7.3", "zod": "^4.1.8" }, "peerDependencies": { "@comunica/query-sparql-solid": "^4.0.2" }, "optionalPeers": ["@comunica/query-sparql-solid"] }, "sha512-x51lhiVpNmLcky4G66pF32WdR9vRfSse9ZufKe3CmD+5/Fi4L7f6x75E8V4SokR9AHUNTYCbccldeTtxHRSkqw=="],
+    "@undefineds.co/drizzle-solid": ["@undefineds.co/drizzle-solid@0.3.29", "", { "dependencies": { "@inrupt/solid-client": "^3.0.0", "@inrupt/solid-client-authn-node": "^3.1.1", "@inrupt/universal-fetch": "^1.0.3", "@inrupt/vocab-common-rdf": "^1.0.5", "dotenv": "^17.2.2", "drizzle-orm": "^0.28.0", "n3": "^1.26.0", "node-fetch": "^3.3.2", "sparqljs": "^3.7.3", "zod": "^4.1.8" }, "peerDependencies": { "@comunica/query-sparql-solid": "^4.0.2" }, "optionalPeers": ["@comunica/query-sparql-solid"] }, "sha512-g176xNgxe7hFc8iplT/+d7dB0NBSoa3hSBMEjOuh2eCZIjyD5WhOEmok+E8v2D2VcwAxxVhVR5E2mdE/3VNjtA=="],
 
     "@undefineds.co/extension-host-contracts": ["@undefineds.co/extension-host-contracts@workspace:packages/extension-host-contracts"],
 
