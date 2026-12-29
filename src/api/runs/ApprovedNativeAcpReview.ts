@@ -1,8 +1,7 @@
-import { constants } from 'node:fs';
-import { lstat, open, realpath, rename, rm } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { homedir } from 'node:os';
+import { readPrivateDeviceFile, writePrivateDeviceFile } from './PrivateDeviceFile';
 import { createTrustedAgyExecutable } from './AgyAcpCapability';
 import type { ReviewedCodexAcpBundle } from './CodexAcpCapability';
 import type { AcpRunnerType } from './AgentRuntimeTypes';
@@ -152,21 +151,7 @@ export async function writeNativeAcpReviewDocument(storageRoot: string, document
   const raw = Buffer.from(JSON.stringify(document, null, 2) + '\n');
   if (raw.length > REVIEW_SIZE_LIMIT) throw new Error('Native ACP review is too large');
   parseReview(raw, document.deviceId);
-  const filename = path.join(storageRoot, NATIVE_ACP_REVIEW_FILENAME);
-  const temporary = `${filename}.${randomUUID()}.tmp`;
-  try {
-    const handle = await open(temporary, 'wx', 0o600);
-    try {
-      await handle.writeFile(raw);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await rename(temporary, filename);
-  } catch (error) {
-    await rm(temporary, { force: true });
-    throw error;
-  }
+  await writePrivateDeviceFile(path.join(storageRoot, NATIVE_ACP_REVIEW_FILENAME), raw);
 }
 
 function reviewedExecutor(executor: ExecutorApproval, review: DeviceReview) {
@@ -465,27 +450,5 @@ function contains(parent: string, child: string): boolean {
 }
 
 async function readReview(storageRoot: string): Promise<Buffer | undefined> {
-  const currentUid = process.getuid?.();
-  if (currentUid === undefined || !constants.O_NOFOLLOW) return undefined;
-  const filename = path.join(storageRoot, NATIVE_ACP_REVIEW_FILENAME);
-  try {
-    const directory = await lstat(storageRoot);
-    if (!directory.isDirectory()) throw new Error('Native ACP review directory must be private');
-    const handle = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const stat = await handle.stat();
-      if (directory.uid !== currentUid || (directory.mode & 0o077) !== 0 ||
-          !stat.isFile() || stat.uid !== currentUid || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 ||
-          stat.size === 0 || stat.size > REVIEW_SIZE_LIMIT) throw new Error('Native ACP review file must be private');
-      const buffer = Buffer.alloc(REVIEW_SIZE_LIMIT + 1);
-      const { bytesRead } = await handle.read(buffer);
-      if (bytesRead !== stat.size) throw new Error('Native ACP review changed during read');
-      return buffer.subarray(0, bytesRead);
-    } finally {
-      await handle.close();
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw error;
-  }
+  return readPrivateDeviceFile(storageRoot, NATIVE_ACP_REVIEW_FILENAME, REVIEW_SIZE_LIMIT);
 }
