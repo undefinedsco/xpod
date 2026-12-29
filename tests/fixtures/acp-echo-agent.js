@@ -14,6 +14,10 @@ const loadable = process.argv.includes('--loadable-session');
 const resumable = process.argv.includes('--resumable-session');
 const nativeState = loadable || resumable ? path.join(process.env.HOME, 'fixture-native-session') : undefined;
 const replayHistory = process.argv.includes('--replay-history');
+// Opt-in model state: fixtures without this flag still advertise no model.
+const modelFlag = process.argv.indexOf('--fixture-model');
+const fixtureModel = modelFlag >= 0 ? process.argv[modelFlag + 1] : undefined;
+const modelState = fixtureModel ? { models: { currentModelId: fixtureModel, availableModels: [{ modelId: fixtureModel }] } } : {};
 const probeDirFlag = process.argv.indexOf('--probe-fs-boundary');
 const probeDir = probeDirFlag >= 0 ? process.argv[probeDirFlag + 1] : undefined;
 const probeCanaryFlag = process.argv.indexOf('--probe-fs-canary');
@@ -160,7 +164,7 @@ rl.on('line', (line) => {
       const sessionId = `sess_${nextSessionId++}`;
       if (nativeState) fs.writeFileSync(nativeState, sessionId);
       if (replayHistory) fs.writeFileSync(nativeState + '.jsonl', '');
-      write({ jsonrpc: '2.0', id, result: { sessionId } });
+      write({ jsonrpc: '2.0', id, result: { sessionId, ...modelState } });
       return;
     }
 
@@ -177,7 +181,7 @@ rl.on('line', (line) => {
           write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: stored, update: JSON.parse(line) } });
         }
       }
-      write({ jsonrpc: '2.0', id, result: {} });
+      write({ jsonrpc: '2.0', id, result: { ...modelState } });
       return;
     }
 

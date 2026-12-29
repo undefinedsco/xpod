@@ -96,3 +96,52 @@ test('Observable adapter narrows only the canonical superclass import and fails 
     assert.equal(readFileSync(canonical, 'utf8'), source);
   } finally { rmSync(base, {recursive: true, force: true}); }
 });
+
+test('xpod-client sqlite adapter literalizes only the two verified optional imports and fails on drift', async () => {
+  const { adaptXpodClientSqlite, xpodClientLibrarySource, xpodClientSqliteBundlePlugin } = await import('../scripts/bundle-runtime');
+  const source = [
+    'var BUN_SQLITE_SPECIFIER = "bun:sqlite";',
+    'var NODE_SQLITE_SPECIFIER = "node:sqlite";',
+    'async function open() {',
+    '  const a = await import(BUN_SQLITE_SPECIFIER);',
+    '  const b = await import(NODE_SQLITE_SPECIFIER);',
+    '  return [a, b];',
+    '}',
+    '',
+  ].join('\n');
+  const adapted = adaptXpodClientSqlite(source);
+  assert.equal(
+    adapted.contents,
+    source
+      .replace('import(BUN_SQLITE_SPECIFIER)', 'import("bun:sqlite")')
+      .replace('import(NODE_SQLITE_SPECIFIER)', 'import("node:sqlite")'),
+  );
+  for (const changed of [
+    source.replace('"bun:sqlite"', '"other:sqlite"'),
+    source.replace('"node:sqlite"', '"other:sqlite"'),
+    source + 'console.log(BUN_SQLITE_SPECIFIER);\n',
+    source + 'var BUN_SQLITE_SPECIFIER = "bun:sqlite";\n',
+    source.replace('import(NODE_SQLITE_SPECIFIER)', 'import(OTHER)'),
+  ]) {
+    assert.throws(() => adaptXpodClientSqlite(changed));
+  }
+  const base = mkdtempSync(path.join(tmpdir(), 'xpod-client-sqlite-adapter-'));
+  try {
+    const canonical = path.join(base, xpodClientLibrarySource);
+    mkdirSync(path.dirname(canonical), { recursive: true });
+    writeFileSync(canonical, source);
+    const callbacks: Array<(args: { path: string }) => any> = [];
+    const receipts: any[] = [];
+    xpodClientSqliteBundlePlugin(base, row => receipts.push(row)).setup({ onLoad(_options, callback) { callbacks.push(callback); } });
+    const unrelated = path.join(base, 'library.cjs');
+    writeFileSync(unrelated, source);
+    assert.equal(callbacks[0]({ path: unrelated }), undefined);
+    assert.equal(callbacks[0]({ path: canonical }).contents, adapted.contents);
+    assert.equal(callbacks[0]({ path: canonical }).loader, 'js');
+    assert.equal(receipts[0].source, xpodClientLibrarySource);
+    assert.equal(receipts[0].sourceSHA256, adapted.sourceSHA256);
+    assert.equal(readFileSync(canonical, 'utf8'), source);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});

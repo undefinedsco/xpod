@@ -6,7 +6,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { resolvePhysicalRuntimeImport, type PhysicalRuntimeImport } from '../../../scripts/lib/physical-module-stage';
 import { nodeBuiltinAuthority, verifyNodeBuiltinAuthority, type NodeBuiltinAuthority } from './node-builtins';
-import { observableStoreAdapterVersion, observableStoreSource, observableStoreBundlePlugin, apiRuntimeArtifacts, esmRuntimeEntry, packageRootAdapterVersion, workerAdapterVersion, packageRootBundlePlugin, piWorkerBundlePlugin, capabilityLibraryBundlePlugin, capabilityLibraryAdapterVersion, capabilityLibrarySource, moduleLibrarySource } from './bundle-runtime';
+import { observableStoreAdapterVersion, observableStoreSource, observableStoreBundlePlugin, apiRuntimeArtifacts, esmRuntimeEntry, packageRootAdapterVersion, workerAdapterVersion, packageRootBundlePlugin, piWorkerBundlePlugin, capabilityLibraryBundlePlugin, capabilityLibraryAdapterVersion, capabilityLibrarySource, moduleLibrarySource, xpodClientSqliteAdapterVersion, xpodClientLibrarySource, xpodClientSqliteBundlePlugin } from './bundle-runtime';
 
 export interface BundleFile { path: string; sha256: string; bytes: number }
 export interface AdapterReceipt { source: string; sourceSHA256: string; adapterVersion: string }
@@ -206,7 +206,7 @@ export async function buildApiBundleProducts(repoRoot: string, out: string, decl
     const config = { sourcemap: role === 'main' ? 'external' as const : undefined, define: { __XPOD_PACKAGED_CAPABILITIES__: 'true' }, entrypoints: [path.join(repoRoot, artifact.source)], target: 'node' as const, format: 'esm' as const,
       external: apiRuntimeImportDeclarations.filter(item => item.externalize).map(item => item.specifier),
       metafile: true, plugins: [observableStoreBundlePlugin(repoRoot, row => adapters.push(row)), packageRootBundlePlugin(repoRoot, row => adapters.push(row)), piWorkerBundlePlugin(repoRoot, row => adapters.push(row)),
-        capabilityLibraryBundlePlugin(repoRoot, row => adapters.push(row))] };
+        capabilityLibraryBundlePlugin(repoRoot, row => adapters.push(row)), xpodClientSqliteBundlePlugin(repoRoot, row => adapters.push(row))] };
     const buildCwd = process.cwd();
     const result = await buildWithBun(config);
     if (!result.success) throw new AggregateError(result.logs, 'API ' + role + ' bundle failed');
@@ -322,6 +322,7 @@ export function verifyApiBundleProducts(repoRoot: string, buildRoot: string, rec
       const expectedVersion = adapter.source === 'src/runtime/package-root.ts' ? packageRootAdapterVersion
         : adapter.source === observableStoreSource ? observableStoreAdapterVersion
         : adapter.source === capabilityLibrarySource ? capabilityLibraryAdapterVersion
+        : adapter.source === xpodClientLibrarySource ? xpodClientSqliteAdapterVersion
         : ['src/api/runs/PiAgentRuntimeDriver.ts', apiRuntimeArtifacts.worker.source].includes(adapter.source) ? workerAdapterVersion : undefined;
       if (!source || source.sha256 !== adapter.sourceSHA256 || !expectedVersion || adapter.adapterVersion !== expectedVersion || localAdapters.has(adapter.source)) throw new Error('API adapter source binding mismatch');
       localAdapters.add(adapter.source);
@@ -331,7 +332,8 @@ export function verifyApiBundleProducts(repoRoot: string, buildRoot: string, rec
       adapterIdentities.set(adapter.source, identity);
     }
     for (const source of [...(inputs.has(observableStoreSource) ? [observableStoreSource] : []),
-      ...(inputs.has(capabilityLibrarySource) ? [capabilityLibrarySource] : []), 'src/runtime/package-root.ts', 'src/api/runs/PiAgentRuntimeDriver.ts', ...(product.role === 'worker' ? [artifact.source] : [])]) {
+      ...(inputs.has(capabilityLibrarySource) ? [capabilityLibrarySource] : []),
+      ...(inputs.has(xpodClientLibrarySource) ? [xpodClientLibrarySource] : []), 'src/runtime/package-root.ts', 'src/api/runs/PiAgentRuntimeDriver.ts', ...(product.role === 'worker' ? [artifact.source] : [])]) {
       if (!localAdapters.has(source)) throw new Error('Required API build adapter missing: ' + source);
     }
   }

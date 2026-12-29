@@ -34,7 +34,11 @@
 
 ### 模式三：可分享邀请链接 / 邀请码（`https://<origin>/invite/<token>`）
 适用于通过微信、邮件、口头分享，事先不知道对方 WebID 的场景：
-1. 群主在「邀请成员」面板选择有效期（如 1 小时 / 24 小时 / 7 天 / 30 天）、最大使用次数（如 1 / 5 / 20 / 不限）以及是否允许受邀人携带自己的 SuperAgent。
+1. 群主在「邀请成员」面板选择：
+   - **加入模式（`joinMode`）**：
+     - `'owner_approval'`（默认，兼容历史行为）：兑换时**不修改任何 ACL**；若受邀人尚无房间权限则记为 `pending_acl`，待群主审批并授予 ACL。
+     - `'auto_grant'`（Option B，群主显式授权）：群主签发链接时明确授权对**该房间容器**自动授予兑换者访问权限（**绝不开放 `Public` 读取，绝不扩权到 Pod 根路径**）。为控制风险，`auto_grant` 强制有界：默认 `expiresInSeconds: 7 * 86400`、`maxUses: 20`，**拒绝 `expiresInSeconds: null` 或 `maxUses: null`**（无限期/不限次）。
+   - 有效期（1 分钟 ~ 30 天）、最大使用次数（1 ~ 1000）以及是否允许受邀人携带自己的 SuperAgent（`allowSuperAgentJoin`）。
 2. 调用 `POST /api/matrix/rooms/:roomId/invites`，后端生成 256-bit 随机不透明令牌（`inv_<base64url>`），**仅将 SHA-256 哈希存入 `xpod_matrix_room_invites`**，原文仅在创建响应中返回一次。
 3. 群主一键复制 `https://<origin>/invite/<token>` 或邀请码发送给他人，并可随时在活跃邀请列表中**吊销（Revoke）**。
 
@@ -46,15 +50,15 @@
         ▼
 GET /api/matrix/invites/:token  (Public，无需登录)
         │  仅返回：房间名、邀请人展示名、人类成员数、SuperAgent 数、
-        │          allowSuperAgentJoin、过期时间、剩余次数、状态
-        │  严禁返回：消息正文、成员 WebID、Pod URL、roomContainer
+        │          allowSuperAgentJoin、joinMode、过期时间、剩余次数、状态
+        │  严禁返回：消息正文、成员 WebID、Pod URL、roomContainer、chatIri、threadIri
         ▼
    ┌────┴────┐
  未登录     已登录
    │          │
    ▼          │
-登录 / 选 Pod  │
-（保留回跳地址）│
+登录 / 注册    │
+（安全 ?returnTo= 仅允许同源相对路径或 LinX/localhost 白名单）
    └────┬─────┘
         ▼
 点击「加入群聊」（可选勾选「同时带上我的 SuperAgent (linx)」）
@@ -62,13 +66,16 @@ GET /api/matrix/invites/:token  (Public，无需登录)
         ▼
 POST /api/matrix/invites/:token/redeem  (需 Solid WebID 认证)
         │
-        ├── 原子校验：存在、未吊销、未过期、未超次数（同用户重复兑换幂等）
-        ├── 若带 SuperAgent：校验 allowSuperAgentJoin === true 且非 worker
-        ├── 写入 xpod_matrix_room_invite_redemptions
-        └── 尝试成员加入与目录登记：
-              ├── `joined`：已具有 Pod 访问权并完成入群 -> 直接跳转群聊
-              └── `pending_acl`：跨 Pod 且群主尚未授予 ACL -> 提示「已提交申请，等待群主确认权限」，
-                                 群主在邀请面板看到待处理申请并授予 ACL 后即可进入
+        ├── 前置校验：拒绝 `kind: 'worker'`（400）；校验 `allowSuperAgentJoin`
+        ├── 原子校验并消耗名额（存在、未吊销、未过期、未超次数；同用户重复兑换幂等）
+        ├── 若 `joinMode === 'auto_grant'` 且已挂载群主授权的 `grantRoomMemberAccess`：
+        │     仅对该房间容器为已认证 `redeemerWebId` 授予成员 ACL（绝不开 Public）
+        │     （若未挂载回调、回调拒绝或鉴权失败，则安全回退至 `pending_acl`）
+        ├── 以受邀人自身身份调用 `store.joinRoom(invite.roomId, roomContext)`
+        ├── 若带 SuperAgent：写入 `xpod_matrix_room_invite_redemptions`（当前记为 `pending_acl`）
+        └── 返回结果：
+              ├── `joined`：返回 `storageBinding`（`roomContainer` / `chatIri` / `threadIri`），便于 LinX 立即打开房间
+              └── `pending_acl`：不返回 `storageBinding`，提示等待群主确认权限
 ```
 
 ## 4. 后端 API 契约
@@ -102,7 +109,8 @@ POST /api/matrix/invites/:token/redeem  (需 Solid WebID 认证)
 - `member_count INTEGER NOT NULL DEFAULT 1`
 - `super_agent_count INTEGER NOT NULL DEFAULT 0`
 - `allow_super_agent_join INTEGER NOT NULL DEFAULT 1`
-- `max_uses INTEGER`（`NULL` 表示不限）
+- `join_mode TEXT NOT NULL DEFAULT 'owner_approval'`（`'auto_grant'` | `'owner_approval'`；SQLite 与 PostgreSQL 均通过幂等迁移自动补列）
+- `max_uses INTEGER`（`NULL` 表示不限；仅 `owner_approval` 允许 `NULL`，`auto_grant` 强制有界且默认 `20`）
 - `uses_count INTEGER NOT NULL DEFAULT 0`
 - `expires_at BIGINT`（`NULL` 表示不过期）
 - `revoked_at BIGINT`
@@ -130,7 +138,12 @@ POST /api/matrix/invites/:token/redeem  (需 Solid WebID 认证)
 5. **SuperAgent / Worker 隔离**：
    - 拒绝 `kind: 'worker'` 的任何入群或授权请求；
    - SuperAgent 执行仍严格走 `AgentWakeRuntimeService` 的 `authorize` / `validateTrigger` / `lease` / `fencingToken` 机制。
-6. **不绕过 Solid ACL**：服务端不隐式替访客篡改群主 Pod ACL；无 ACL 时返回 `pending_acl` 供群主确认。
+6. **严格保留 Solid ACL（Option B 授权边界）**：
+   - `owner_approval`（默认）：服务端不触碰群主 Pod ACL；无 ACL 时返回 `pending_acl`。
+   - `auto_grant`：仅在群主显式签发、有界（强制 `maxUses` 与 `expiresInSeconds` 有限且未吊销/未过期）的邀请下，通过 `MatrixInviteHandlerOptions.grantRoomMemberAccess` 回调对**单个房间容器**和**单个已认证 `redeemerWebId`** 授予成员权限，再以受邀人身份执行 `store.joinRoom`。**绝不开放 `Public` 读取，绝不扩权到 Pod 根路径，也不使用未授权的兜底超级密钥**；未配置回调或授权失败时安全回退为 `pending_acl`。
+   - `storageBinding`（`roomContainer` / `chatIri` / `threadIri`）**仅在已认证兑换且 `status === 'joined'` 时返回**；公开预览与 `pending_acl` 响应绝不泄漏任何 Pod/房间 URL。
+7. **安全 `?returnTo=` 回跳校验**：
+   - `templates/identity/password/register.html.ejs` 与 `login.html.ejs` 仅放行同源相对路径（拒绝 `//`、`\`、控制字符、非法百分号编码与伪协议）以及显式白名单来源（`https://linx.undefineds.cn`、`https://linx.undefineds.co`、`http(s)://localhost|127.0.0.1|[::1]`），杜绝开放重定向。
 
 ## 7. 前端分工与集成
 

@@ -28,6 +28,7 @@ const SKIPPED_TYPES = new Set([
   'atis-latch',
   'system',
   'summary',
+  'custom-title',
   'file-history-snapshot',
 ]);
 
@@ -81,6 +82,8 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
     let model: string | undefined;
     let createdAt: string | undefined;
     let updatedAt: string | undefined;
+    let customTitle: string | undefined;
+    let summaryTitle: string | undefined;
     const messages: HostHarnessSessionMessage[] = [];
     const seenKeys = new Set<string>();
 
@@ -102,6 +105,17 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
       if (branch) gitBranch = branch;
       const requestedModel = asNonEmptyString(record.requestedModel);
       if (requestedModel) model = requestedModel;
+
+      if (recordType === 'custom-title') {
+        const value = asNonEmptyString(record.customTitle);
+        if (value) customTitle = value;
+        continue;
+      }
+      if (recordType === 'summary') {
+        const value = asNonEmptyString(record.summary);
+        if (value) summaryTitle = value;
+        continue;
+      }
 
       if (record.isMeta === true || record.isSidechain === true) continue;
       if (recordType && SKIPPED_TYPES.has(recordType)) continue;
@@ -135,6 +149,7 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
       harnessId: this.id,
       harnessName: this.displayName,
       nativeSessionId,
+      title: customTitle ?? summaryTitle,
       cwd,
       gitBranch,
       model,

@@ -21,7 +21,22 @@ import type {
   HostHarnessSessionSummary,
 } from '../types.js';
 
-const INJECTED_USER_BLOCK_RE = /^<(?:environment_context|permissions instructions|INSTRUCTIONS|system-reminder|AGENTS\.md|collaboration_mode|user_instructions)\b/iu;
+const INJECTED_USER_BLOCK_RE = /^(?:<(?:environment_context|permissions instructions|INSTRUCTIONS|system-reminder|AGENTS\.md|collaboration_mode|user_instructions)\b|#\s+AGENTS\.md\s+instructions\b)/iu;
+const MAX_SESSION_INDEX_BYTES = 4 * 1024 * 1024;
+
+async function loadCodexTitleIndex(homeDir: string): Promise<Map<string, string>> {
+  const indexPath = path.join(homeDir, '.codex', 'session_index.jsonl');
+  const { headText, tailText } = await readBoundedJsonl(indexPath, MAX_SESSION_INDEX_BYTES);
+  const titles = new Map<string, string>();
+  for (const record of [...parseJsonLines(headText), ...parseJsonLines(tailText)]) {
+    const id = asNonEmptyString(record.id);
+    const title = asNonEmptyString(record.thread_name);
+    if (id && title) {
+      titles.set(id, title);
+    }
+  }
+  return titles;
+}
 
 function extractCodexUserText(content: unknown): string {
   if (typeof content === 'string') {
@@ -31,10 +46,7 @@ function extractCodexUserText(content: unknown): string {
   if (!Array.isArray(content)) return '';
   const parts: string[] = [];
   for (const block of content) {
-    if (!isRecord(block)) continue;
-    const type = asNonEmptyString(block.type);
-    if (type && type !== 'input_text' && type !== 'text') continue;
-    const text = typeof block.text === 'string' ? block.text.trim() : '';
+    const text = extractTextFromContent([block]);
     if (!text || INJECTED_USER_BLOCK_RE.test(text)) continue;
     parts.push(text);
   }
@@ -48,12 +60,16 @@ export class CodexSessionScanner implements HostHarnessSessionScanner {
   readonly executorId = 'codex-acp';
 
   async scan(options: HostHarnessScanOptions): Promise<HostHarnessSessionSummary[]> {
-    const sessionsDir = path.join(resolveHomeDir(options), '.codex', 'sessions');
-    const files = await listFilesByMtime(
-      sessionsDir,
-      (_filePath, fileName) => fileName.startsWith('rollout-') && fileName.endsWith('.jsonl'),
-      { maxDepth: 6, maxResults: resolveDiscoveryCap(options) },
-    );
+    const homeDir = resolveHomeDir(options);
+    const sessionsDir = path.join(homeDir, '.codex', 'sessions');
+    const [files, titleById] = await Promise.all([
+      listFilesByMtime(
+        sessionsDir,
+        (_filePath, fileName) => fileName.startsWith('rollout-') && fileName.endsWith('.jsonl'),
+        { maxDepth: 6, maxResults: resolveDiscoveryCap(options) },
+      ),
+      loadCodexTitleIndex(homeDir),
+    ]);
 
     const limit = resolveScanLimit(options);
     const maxBytes = resolveMaxFileBytes(options);
@@ -61,7 +77,7 @@ export class CodexSessionScanner implements HostHarnessSessionScanner {
 
     for (const file of files) {
       if (results.length >= limit) break;
-      const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options);
+      const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options, titleById);
       if (!summary) continue;
       if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
       results.push(summary);
@@ -75,6 +91,7 @@ export class CodexSessionScanner implements HostHarnessSessionScanner {
     fileMtimeMs: number,
     maxBytes: number,
     options: HostHarnessScanOptions,
+    titleById: ReadonlyMap<string, string>,
   ): Promise<HostHarnessSessionSummary | null> {
     const { headText, tailText } = await readBoundedJsonl(filePath, maxBytes);
     const records = [...parseJsonLines(headText), ...parseJsonLines(tailText)];
@@ -154,9 +171,13 @@ export class CodexSessionScanner implements HostHarnessSessionScanner {
         const eventType = asNonEmptyString(payload.type);
         if (eventType !== 'user_message' && eventType !== 'agent_message') continue;
         const role = eventType === 'user_message' ? 'user' : 'assistant';
-        const content = asNonEmptyString(payload.message)
-          ?? asNonEmptyString(payload.text)
-          ?? extractTextFromContent(payload.content);
+        const content = role === 'user'
+          ? extractCodexUserText(asNonEmptyString(payload.message)
+            ?? asNonEmptyString(payload.text)
+            ?? payload.content)
+          : (asNonEmptyString(payload.message)
+            ?? asNonEmptyString(payload.text)
+            ?? extractTextFromContent(payload.content));
         if (!content) continue;
         const key = asNonEmptyString(payload.id) ?? `evt:${role}:${record.ordinal ?? i}`;
         if (seenEventKeys.has(key)) continue;
@@ -179,6 +200,7 @@ export class CodexSessionScanner implements HostHarnessSessionScanner {
       harnessId: this.id,
       harnessName: this.displayName,
       nativeSessionId,
+      title: titleById.get(nativeSessionId),
       cwd,
       gitBranch,
       model,

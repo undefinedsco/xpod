@@ -415,12 +415,16 @@ function readInvocationAiConnections<TContext>(context: TContext | undefined): A
  * `sign-in-required` means the supervised ACP executor answered the exact ACP
  * v1 `auth_required` code (-32000) on `session/new` or `session/prompt`. It is a
  * historical fact about that attempt, never the current vendor account status.
+ * `sign-in-owner-review-required` means candidate publication preserved an existing
+ * authorization; the owner must review it before retrying, without another code.
+ * Older readers intentionally omit unknown reasons; they cannot display this
+ * newer explanation until upgraded.
  */
-export type AgentRuntimeFailureReason = 'sign-in-required';
+export type AgentRuntimeFailureReason = 'sign-in-required' | 'sign-in-owner-review-required';
 
 /** Runtime allowlist for a reason that crosses the local store/UI boundary. */
 export function isAgentRuntimeFailureReason(value: unknown): value is AgentRuntimeFailureReason {
-  return value === 'sign-in-required';
+  return value === 'sign-in-required' || value === 'sign-in-owner-review-required';
 }
 
 export type AgentRuntimeEvent =

@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readlink, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import type { AgentProcessLaunch, AgentProcessPolicy } from '../../../src/api/runs/AgentProcessSupervisor';
 import {
-  loginReviewedAcpExecutor, reviewedClaudeAcpExecutor, reviewedCodexAcpExecutor, type ReviewedAcpLoginSupervisor,
+  loginReviewedAcpExecutor, nativeAcpRuntimeRoot, reviewedClaudeAcpExecutor, reviewedCodexAcpExecutor, type ReviewedAcpLoginSupervisor,
 } from '../../../src/api/runs/createReviewedAcpInstallation';
 import { nativeAcpDeviceStorageRoot, nativeAcpScopeStorageDirectory } from '../../../src/api/runs/InstalledAcpDevices';
 import { LocalStorageLock } from '../../../src/api/runs/PiDurableStorageLock';
@@ -60,6 +60,7 @@ interface StatusReply {
 interface FakeSupervisorOptions {
   /** Builds the status reply from the exact policy the login readback supplied. */
   status?(policy: AgentProcessPolicy): StatusReply;
+  login?(policy: AgentProcessPolicy): Promise<void>;
 }
 
 /** Store the stdin stream so tests can prove the piped probe consumed no terminal input. */
@@ -71,6 +72,7 @@ function fakeSupervisor(options: FakeSupervisorOptions = {}) {
   const supervisor: ReviewedAcpLoginSupervisor = {
     async launchInteractive(policy) {
       interactive.push(policy);
+      await options.login?.(policy);
       return launchHandle({ code: 0, stdout: '' });
     },
     async launch(policy) {
@@ -181,12 +183,19 @@ describe.skipIf(process.platform === 'win32')('native Claude login completion re
     const codex = {
       ...f, executor: reviewedCodexAcpExecutor({ node: pin(files.node), entry: pin(files.entry), cli: pin(files.cli), version: '1.2.3' }),
     };
-    const signedIn = fakeSupervisor({ status: () => ({ code: 0, stderr: 'Logged in using ChatGPT\n' }) });
+    const signedIn = fakeSupervisor({
+      login: async policy => { await writeFile(path.join(policy.env.CODEX_HOME, 'auth.json'), 'synthetic', { mode: 0o600 }); },
+      status: () => ({ code: 0, stderr: 'Logged in using ChatGPT\n' }),
+    });
     await login(codex, signedIn.supervisor);
     const [ interactive, readback ] = [ signedIn.interactive[0]!, signedIn.status[0]! ];
     expect(interactive.descriptor.args).toEqual([ files.entry, 'cli', 'login', '--device-auth' ]);
     expect(readback.descriptor.args).toEqual([ files.entry, 'cli', 'login', 'status' ]);
-    expect(await readlink(path.join(interactive.env.CODEX_HOME, 'auth.json'))).toBe(path.join(interactive.loginDir!, 'auth.json'));
+    expect(interactive.env.CODEX_HOME).toBe(readback.env.CODEX_HOME);
+    expect(interactive.loginDir).toBeUndefined();
+    const logins = path.join(nativeAcpRuntimeRoot(f.reviewRoot), 'logins');
+    const [account] = await readdir(logins);
+    expect(await readFile(path.join(logins, account, 'auth.json'), 'utf8')).toBe('synthetic');
 
     const apiKey = fakeSupervisor({ status: () => ({ code: 0, stderr: 'Logged in using an API key - fixture-secret\n' }) });
     const refused = await login(codex, apiKey.supervisor).catch((error: Error) => error);
