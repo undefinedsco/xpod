@@ -4,10 +4,10 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import path from 'node:path';
 import { c as createTar, x as extractTar } from 'tar';
 import { RELEASE_TAR_MTIME } from '../scripts/module-release/stamp-repository';
-import upstream from './models-0.2.65.upstream.json';
+import upstream from './models-0.2.68.upstream.json';
 
 const input = process.argv[2];
-if (!input) throw new Error('Supply the immutable upstream models-0.2.65.tgz archive');
+if (!input) throw new Error('Supply the immutable upstream models-0.2.68.tgz archive');
 const source = await readFile(input);
 const integrity = `sha512-${createHash('sha512').update(source).digest('base64')}`;
 if (integrity !== upstream.dist.integrity) throw new Error('Upstream models archive integrity mismatch');
@@ -47,8 +47,8 @@ try {
     immutable: Object.fromEntries([...original].filter(([name]) => !allowed.has(name)).map(([name, bytes]) =>
       [name, createHash('sha256').update(bytes).digest('hex')])),
   };
-  await writeFile(path.join(import.meta.dirname, 'models-0.2.65.files.json'), JSON.stringify(proof, null, 2) + '\n');
-  const output = path.join(import.meta.dirname, 'models-without-comunica-0.2.65.tgz');
+  await writeFile(path.join(import.meta.dirname, 'models-0.2.68.files.json'), JSON.stringify(proof, null, 2) + '\n');
+  const output = path.join(import.meta.dirname, 'models-without-comunica-0.2.68.tgz');
   await createTar({ file: output, gzip: true, cwd: root, prefix: 'package', noDirRecurse: true,
     portable: true, mtime: RELEASE_TAR_MTIME }, members);
   const bytes = await readFile(output);

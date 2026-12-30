@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
-import { NATIVE_LOGIN_OWNER_REVIEW_MESSAGE } from './NativeLoginSession';
 import { AgentWorkerAnnouncement, resolveDefaultDeviceLabel } from './AgentWorkerAnnouncement';
 import { cancelRun } from './RunCancellation';
 import { loadApprovedNativeAcpReview, readNativeAcpReviewDocument, type NativeAcpReviewDocument } from './ApprovedNativeAcpReview';
 import type { AgentProcessSupervisor } from './AgentProcessSupervisor';
-import { isAgentRuntimeFailureReason, parseRunnerReference } from './AgentRuntimeTypes';
+import { parseRunnerReference } from './AgentRuntimeTypes';
+import { readExecutorReply, type ReplyUnavailable } from './AgentWorkerReply';
 import { createReviewedAcpInstallation, nativeAcpRuntimeRoot } from './createReviewedAcpInstallation';
 import { InstalledAcpDevices, nativeAcpDeviceStorageRoot, type LocalAcpInstallation } from './InstalledAcpDevices';
 import { LocalStorageLock, LocalStorageLockBusyError } from './PiDurableStorageLock';
@@ -24,8 +24,11 @@ import { TaskService } from '../tasks/TaskService';
 
 /** The login's grant is not rotated in place: another login is another binding. */
 export const AGENT_WORKER_GRANT_VERSION = 1;
-const RESULT_TEXT_LIMIT = 4_000;
+/** How many times the executor's reply is read before the task is settled without it. */
+export const REPLY_READ_ATTEMPTS = 3;
 const EXECUTOR_RETRY_MS = 60_000;
+/** Longer than one pass of the device restoring its scopes, so two reads never fall into the same pass. */
+const REPLY_RETRY_MS = 20_000;
 
 /** The owner's existing CLI login. Its secret is read again for every use and is never stored by the worker. */
 export interface AgentWorkerLogin {
@@ -43,6 +46,8 @@ export interface AgentWorkerOptions {
   supervisor?: Pick<AgentProcessSupervisor, 'launch'>;
   /** Pause before an executor that could not start is checked again. */
   executorRetryMs?: number;
+  /** Least pause between two reads of a finished execution's reply. */
+  replyRetryMs?: number;
 }
 
 interface OpenedDevices {
@@ -85,6 +90,8 @@ export class AgentWorker {
   private readonly started = new Set<string>();
   private readonly stopped = new Set<string>();
   private readonly reported = new Map<string, string>();
+  /** Reads of a finished execution's reply that could not be completed yet, by offer. */
+  private readonly replyReads = new Map<string, { count: number; at: number }>();
   private opened?: OpenedDevices;
 
   private constructor(private readonly options: AgentWorkerOptions, private readonly lock: LocalStorageLock) {
@@ -283,8 +290,23 @@ export class AgentWorker {
     const executionStatus = statuses.get(taskFragment(executionId));
     if (hasEndedTaskStatus(executionStatus)) {
       const status = executionStatus as TaskRecordData['status'];
-      const notes = await this.describeResult(executionId, status, opened, context);
-      if (await this.store.settleOfferedTask(offer.id, { status, notes }, context)) this.options.report(`${label}: ${status}`);
+      const previous = this.replyReads.get(offer.id);
+      // A poll woken early by a Pod change must not use up the attempts.
+      if (previous && Date.now() - previous.at < (this.options.replyRetryMs ?? REPLY_RETRY_MS)) return;
+      const { notes, unavailable } = await this.describeResult(executionId, status, opened, context);
+      const reads = (previous?.count ?? 0) + 1;
+      if (unavailable?.retryable && reads < REPLY_READ_ATTEMPTS) {
+        // The task stays active, so a later poll reads again without running anything twice.
+        this.replyReads.set(offer.id, { count: reads, at: Date.now() });
+        this.reportOnce(`reply:${offer.id}`,
+          `${label}: reply unavailable: ${unavailable.cause}. Trying again (${reads}/${REPLY_READ_ATTEMPTS}).`);
+        return;
+      }
+      this.replyReads.delete(offer.id);
+      this.reported.delete(`reply:${offer.id}`);
+      if (await this.store.settleOfferedTask(offer.id, { status, notes }, context)) {
+        this.options.report(`${label}: ${status}${unavailable ? `. Reply unavailable: ${unavailable.cause}` : ''}`);
+      }
       return;
     }
     if (this.started.has(offer.id)) return;
@@ -355,26 +377,14 @@ export class AgentWorker {
   }
 
   /** The owner's own record of the outcome. The conversation itself stays with the agent on this device. */
-  private async describeResult(executionId: string, status: string, opened: OpenedDevices, context: StoreContext): Promise<string> {
+  private async describeResult(executionId: string, status: string, opened: OpenedDevices, context: StoreContext):
+  Promise<{ notes: string; unavailable?: ReplyUnavailable }> {
     const summary = `Finished on ${opened.scope.deviceId} with status ${status} (${executionId})`;
-    if (status === TaskStatus.CANCELLED) return summary;
-    try {
-      const [ run ] = await this.store.listRuns({ task: executionId, limit: 1 }, context);
-      if (!run) return summary;
-      const history = await opened.devices.readSessionHistory(run.id, opened.scope, AbortSignal.timeout(60_000));
-      const reply = history.items.filter(item => item.kind === 'agent_text').at(-1)?.text.trim();
-      const reason = history.failureReason === 'sign-in-owner-review-required'
-        ? NATIVE_LOGIN_OWNER_REVIEW_MESSAGE
-        : isAgentRuntimeFailureReason(history.failureReason) ? history.failureReason : undefined;
-      return [
-        summary,
-        ...(reason ? [ `Reason: ${reason}` ] : []),
-        ...(reply ? [ reply.length > RESULT_TEXT_LIMIT ? `${reply.slice(0, RESULT_TEXT_LIMIT)}…` : reply ] : []),
-      ].join('\n\n');
-    } catch {
-      // The outcome matters more than its description.
-      return summary;
-    }
+    if (status === TaskStatus.CANCELLED) return { notes: summary };
+    const { body, unavailable } = await readExecutorReply({
+      store: this.store, devices: opened.devices, executionId, scope: opened.scope, context,
+    });
+    return { notes: [ summary, ...body ].join('\n\n'), ...(unavailable && { unavailable }) };
   }
 
   private reportOnce(key: string, message: string): void {
