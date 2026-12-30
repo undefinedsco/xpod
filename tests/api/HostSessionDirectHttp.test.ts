@@ -9,6 +9,7 @@ import {
   DEFAULT_DIRECT_HTTP_MAX_BODY_BYTES,
   HostDirectHttpServer,
   HostHarnessScannerRegistry,
+  parseDirectListenAddress,
   runHostSessionSyncLoop,
   signDirectHttpToken,
   type HostHarnessSessionScanner,
@@ -326,6 +327,93 @@ describe('Direct HTTP host-session RPC (K3 Part A)', () => {
     );
     expect(clearRes.response.statusCode).toBe(200);
     expect(directEndpoints.getPublicBaseUrl(deviceId, alice)).toBeUndefined();
+  });
+
+  it('rejects cross-owner direct-endpoint overwrite, clear, and pre-registration with 403 and fails closed without ownedDeviceIds', async () => {
+    const directEndpoints = new InMemoryDirectEndpointStore();
+    stores.push(directEndpoints);
+    const { server, routes } = createMockServer();
+    registerHostSessionRoutes(server, {
+      directEndpoints,
+      ownedDeviceIds: async (webId) => (webId === alice ? [deviceId] : []),
+    });
+    const handler = routes.get('POST /api/host-sessions/device/direct-endpoint')!;
+
+    // Bob cannot pre-register Alice's device before the node starts.
+    const bobPreReg = createResponse();
+    await handler(
+      createRequest('/api/host-sessions/device/direct-endpoint', {
+        deviceId,
+        directBaseUrl: 'https://evil.example',
+        directSecret: 's'.repeat(32),
+      }, { type: 'solid', webId: bob }),
+      bobPreReg.response,
+      {},
+    );
+    expect(bobPreReg.response.statusCode).toBe(403);
+    expect(directEndpoints.getPublicBaseUrl(deviceId, alice)).toBeUndefined();
+
+    // Node-auth registers Alice's device (ownerWebId undefined in store).
+    const nodeReg = createResponse();
+    await handler(
+      createRequest('/api/host-sessions/device/direct-endpoint', {
+        deviceId,
+        directBaseUrl: 'https://alice-node.example',
+        directSecret: 'a'.repeat(32),
+      }, { type: 'node', nodeId: deviceId }),
+      nodeReg.response,
+      {},
+    );
+    expect(nodeReg.response.statusCode).toBe(200);
+    expect(directEndpoints.getPublicBaseUrl(deviceId, alice)).toBe('https://alice-node.example');
+
+    // Bob cannot overwrite Alice's node-registered endpoint.
+    const bobOverwrite = createResponse();
+    await handler(
+      createRequest('/api/host-sessions/device/direct-endpoint', {
+        deviceId,
+        directBaseUrl: 'https://evil.example',
+        directSecret: 'b'.repeat(32),
+      }, { type: 'solid', webId: bob }),
+      bobOverwrite.response,
+      {},
+    );
+    expect(bobOverwrite.response.statusCode).toBe(403);
+    expect(directEndpoints.getPublicBaseUrl(deviceId, alice)).toBe('https://alice-node.example');
+
+    // Bob cannot clear Alice's node-registered endpoint.
+    const bobClear = createResponse();
+    await handler(
+      createRequest('/api/host-sessions/device/direct-endpoint', {
+        deviceId,
+        directBaseUrl: null,
+      }, { type: 'solid', webId: bob }),
+      bobClear.response,
+      {},
+    );
+    expect(bobClear.response.statusCode).toBe(403);
+    expect(directEndpoints.getPublicBaseUrl(deviceId, alice)).toBe('https://alice-node.example');
+
+    // Missing ownedDeviceIds fails closed with 403 for Solid auth.
+    const { server: noOwnerServer, routes: noOwnerRoutes } = createMockServer();
+    registerHostSessionRoutes(noOwnerServer, { directEndpoints });
+    const noOwnerRes = createResponse();
+    await noOwnerRoutes.get('POST /api/host-sessions/device/direct-endpoint')!(
+      createRequest('/api/host-sessions/device/direct-endpoint', {
+        deviceId,
+        directBaseUrl: 'https://alice.example',
+        directSecret: 'c'.repeat(32),
+      }, { type: 'solid', webId: alice }),
+      noOwnerRes.response,
+      {},
+    );
+    expect(noOwnerRes.response.statusCode).toBe(403);
+  });
+
+  it('rejects non-numeric port suffixes in parseDirectListenAddress', () => {
+    expect(parseDirectListenAddress('127.0.0.1:4190')).toEqual({ host: '127.0.0.1', port: 4190 });
+    expect(() => parseDirectListenAddress('127.0.0.1:4190abc')).toThrow(/Invalid direct HTTP listen address/);
+    expect(() => parseDirectListenAddress('127.0.0.1:')).toThrow(/Invalid direct HTTP listen address/);
   });
 
   it('enables fs.watch by default in startHostSessionBridge (K3 Part B)', async () => {

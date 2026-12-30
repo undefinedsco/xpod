@@ -637,6 +637,15 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
         const body = parsed as Record<string, unknown>;
         const deviceId = parseDeviceId(body.deviceId);
         const principal = await resolveDeviceAuth(request, deviceId);
+        if (principal.kind === 'solid') {
+          if (!options.ownedDeviceIds) {
+            throw Object.assign(new Error('Device ownership resolver is not configured'), { statusCode: 403 });
+          }
+          const owned = await options.ownedDeviceIds(principal.ownerWebId);
+          if (!owned.includes(deviceId)) {
+            throw Object.assign(new Error('Device does not belong to authenticated owner'), { statusCode: 403 });
+          }
+        }
         const directBaseUrl = body.directBaseUrl === null
           ? null
           : typeof body.directBaseUrl === 'string'

@@ -105,7 +105,11 @@ export function parseDirectListenAddress(raw?: string): { host: string; port: nu
     throw new Error(`Invalid direct HTTP listen address: ${value}`);
   }
   const host = value.slice(0, lastColon).trim();
-  const port = Number.parseInt(value.slice(lastColon + 1).trim(), 10);
+  const portRaw = value.slice(lastColon + 1).trim();
+  if (!/^\d+$/u.test(portRaw)) {
+    throw new Error(`Invalid direct HTTP listen address: ${value}`);
+  }
+  const port = Number.parseInt(portRaw, 10);
   if (!host || !Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error(`Invalid direct HTTP listen address: ${value}`);
   }
