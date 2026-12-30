@@ -114,6 +114,14 @@ const copyOf = (id: string): WorkCopyRecord => {
   return record;
 };
 
+/** How many prompts the executors received in the copy of one task, over every worker that ran it. */
+function promptsFor(id: string): number {
+  const directory = copyOf(id).directory;
+  const sessions = new Set(fixture.launch.mock.calls.filter(([ policy ]) => policy.workdir === directory).map(([ policy ]) => policy.sessionDir));
+  return [ ...sessions ].map(session => path.join(session, 'fixture-methods')).filter(file => existsSync(file))
+    .flatMap(file => readFileSync(file, 'utf8').split('\n').filter(method => method === 'session/prompt')).length;
+}
+
 const approvals = async (): Promise<string[]> => {
   const response = await fixture.session.fetch(new URL('.data/approvals/-/sparql', fixture.owner.podUrl), {
     method: 'POST', headers: { 'Content-Type': 'application/sparql-query', Accept: 'application/sparql-results+json' },
@@ -419,8 +427,9 @@ describe.skipIf(process.platform === 'win32')('tasks that name a repository', ()
     expect(gitIn(source, 'show', `refs/heads/${added[0]}:crash-${step}.txt`)).toBe('x');
     expect(await notes(id)).toContain(`Changes saved to branch ${added[0]} `);
     expect(copyOf(id).state).toBe('changes_saved');
-    // One execution only: the Pod has one finished execution task for this offer.
+    // One execution only: the Pod has one finished execution task, and the executor was prompted once.
     expect(await status(fixture.executionOf(id, deviceId))).toBe('completed');
+    expect(promptsFor(id)).toBe(1);
   }, 180_000);
 
   it('prepare again after the worker died in the middle of preparing', async () => {
@@ -443,6 +452,42 @@ describe.skipIf(process.platform === 'win32')('tasks that name a repository', ()
     expect(copyOf(id).state).toBe('changes_saved');
     expect(gitIn(source, 'show', `${/commit ([0-9a-f]{40})/u.exec(await notes(id))![1]}:after-restart.txt`)).toBe('x');
   }, 180_000);
+
+  it('save the final state of a task that amended its commits, and keep the copy for the whole retention', async () => {
+    const id = await dispatch({
+      title: 'Amends a commit',
+      instruction: edit({ write: { 'c.txt': '1\n' }, git: [ [ 'add', 'c.txt' ], [ 'commit', '-q', '-m', 'first try' ], [ 'commit', '-q', '--amend', '-m', 'second try' ] ], then: { 'u.txt': 'u\n' } }),
+    });
+    await withWorker({}, async worker => {
+      await pollUntil(worker, async () => expect(await status(id), fixture.reports.join('\n')).toBe('completed'));
+    });
+    const text = await notes(id);
+    expect(text).toContain('Changes saved to branch xpod/amends-a-commit ');
+    expect(text).toContain('1 commit replaced or discarded by the task was not saved to the branch; the work copy is kept on this device until its retention ends.');
+    expect(text).not.toContain(fixture.root);
+    expect(gitIn(source, 'log', '--format=%s', 'main..refs/heads/xpod/amends-a-commit').split('\n')).toEqual([ 'Uncommitted changes of Amends a commit', 'second try' ]);
+    expect(copyOf(id)).toMatchObject({ state: 'changes_saved', holdUntilExpiry: true });
+    expect(existsSync(copyOf(id).directory)).toBe(true);
+  }, 120_000);
+
+  it('write the copy state to the Pod again once the Pod accepts it, with local state unaffected meanwhile', async () => {
+    let down = true;
+    const id = await dispatch({ title: 'Pod is down', instruction: edit({ write: { 'pod-down.txt': 'x\n' } }) });
+    await withWorker({ workCopyPodFetch: async () => down ? undefined : fixture.session.fetch, workCopyMaintenanceMs: 0 }, async worker => {
+      await pollUntil(worker, async () => expect(await status(id), fixture.reports.join('\n')).toBe('completed'));
+      const record = copyOf(id);
+      expect(record.state).toBe('changes_saved');
+      expect(record.reportedRevision).toBeLessThan(record.revision);
+      expect((await workCopyRows()).find(row => row.task.endsWith(id.split('#')[1]))?.status).not.toBe('changes_saved');
+      expect(gitIn(source, 'show', 'refs/heads/xpod/pod-is-down:pod-down.txt')).toBe('x');
+
+      down = false;
+      await pollUntil(worker, async () => {
+        expect(copyOf(id).reportedRevision).toBe(copyOf(id).revision);
+        expect((await workCopyRows()).find(row => row.task.endsWith(id.split('#')[1]))?.status).toBe('changes_saved');
+      });
+    });
+  }, 120_000);
 
   it('save the work of a task that failed', async () => {
     const id = await dispatch({ title: 'Fails after editing', instruction: edit({ write: { 'before-failure.txt': 'kept\n' }, fail: true }) });

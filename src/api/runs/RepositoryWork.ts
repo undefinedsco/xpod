@@ -51,8 +51,9 @@ export type PrepareOutcome =
   | { status: 'blocked'; reason: string };
 
 export type FinalizeOutcome =
-  | { status: 'none' }
-  | { status: 'saved'; branch: string; commit: string }
+  | { status: 'none'; discarded?: number }
+  /** `discarded` counts commits the task replaced or dropped that the branch does not hold; the copy keeps them until its retention ends. */
+  | { status: 'saved'; branch: string; commit: string; discarded?: number }
   /** The changes could not be saved; the copy is kept. */
   | { status: 'unsaved'; reason: string };
 
@@ -215,9 +216,10 @@ export class RepositoryWork {
       await this.options.fault?.('finalizing');
       const saved = await this.copies.saveChanges(copyId, { title: input.title?.trim() || input.taskId });
       await this.options.fault?.('saved');
-      const outcome: FinalizeOutcome = saved.saved ? { status: 'saved', branch: saved.branch, commit: saved.commit } : { status: 'none' };
+      const discarded = saved.discarded > 0 ? { discarded: saved.discarded } : {};
+      const outcome: FinalizeOutcome = saved.saved ? { status: 'saved', branch: saved.branch, commit: saved.commit, ...discarded } : { status: 'none', ...discarded };
       await this.writeOutcome(copyId, outcome);
-      await this.copies.markChangesSaved(copyId, saved.fingerprint);
+      await this.copies.markChangesSaved(copyId, saved.fingerprint, { holdUntilExpiry: saved.discarded > 0 });
       await this.options.fault?.('marked');
       this.release(copyId);
       return outcome;
@@ -268,11 +270,12 @@ export class RepositoryWork {
   private async readOutcome(copyId: string): Promise<FinalizeOutcome | undefined> {
     const raw = await readPrivateDeviceFile(path.join(this.copyRoot, 'results'), `${copyId}.json`, PrivateDeviceFileLimit).catch(() => undefined);
     if (!raw) return undefined;
-    const value = JSON.parse(raw.toString()) as { status?: unknown; branch?: unknown; commit?: unknown };
+    const value = JSON.parse(raw.toString()) as { status?: unknown; branch?: unknown; commit?: unknown; discarded?: unknown };
+    const discarded = typeof value.discarded === 'number' && value.discarded > 0 ? { discarded: value.discarded } : {};
     if (value.status === 'saved' && typeof value.branch === 'string' && typeof value.commit === 'string') {
-      return { status: 'saved', branch: value.branch, commit: value.commit };
+      return { status: 'saved', branch: value.branch, commit: value.commit, ...discarded };
     }
-    return value.status === 'none' ? { status: 'none' } : undefined;
+    return value.status === 'none' ? { status: 'none', ...discarded } : undefined;
   }
 }
 

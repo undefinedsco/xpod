@@ -405,3 +405,86 @@ describe.skipIf(!sandboxAvailable)('the sandbox around git checks of a copy', ()
     await runner.run({ gitDir: path.join(holder, 'git'), workTree: copy.directory, holder, args: [ 'hash-object', '-w', '--stdin' ], input: 'scratch\n' });
   });
 });
+
+describe('commits a task replaced or discarded, and copies of repositories no longer registered', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  let clock = 0;
+  let registered = true;
+
+  async function openWith(maxCopies: number): Promise<ManagedWorkCopies> {
+    mkdirSync(managed, { recursive: true, mode: 0o700 });
+    const lookup = { get: (resource: string) => registered ? registry({ maxCopies }).get(resource) : undefined };
+    const manager = await ManagedWorkCopies.open({ root: managed, registry: lookup, now: () => clock });
+    opened.push(manager);
+    return manager;
+  }
+
+  beforeEach(() => {
+    clock = Date.now();
+    registered = true;
+  });
+
+  it('saves the final state, counts what was lost, and keeps the copy until its retention ends', async () => {
+    const m = await openWith(1);
+    const copy = await copyOf(m);
+    writeFileSync(path.join(copy.directory, 'c.txt'), 'first\n');
+    git(copy.directory, 'add', 'c.txt');
+    git(copy.directory, 'commit', '-q', '-m', 'first try');
+    git(copy.directory, 'commit', '-q', '--amend', '-m', 'second try');
+    writeFileSync(path.join(copy.directory, 'late.txt'), 'late\n');
+
+    const result = await m.saveChanges(copy.copyId, { title: 'Amended' });
+    if (!result.saved) throw new Error('expected a branch');
+    expect(result.discarded).toBe(1);
+    expect(git(source, 'log', '--format=%s', `${copy.commit}..${result.branch}`).split('\n')).toEqual([ 'Uncommitted changes of Amended', 'second try' ]);
+    const marked = await m.markChangesSaved(copy.copyId, result.fingerprint, { holdUntilExpiry: true });
+    expect(marked.holdUntilExpiry).toBe(true);
+
+    // Room is never made by reclaiming it early.
+    expect(await m.prepare({ taskId: 'other', key: 'k', repository: REPO, baseline: 'main' })).toEqual({ status: 'waiting_for_space', reason: 'copy_limit_reached' });
+    expect(existsSync(copy.directory)).toBe(true);
+    clock += 6 * DAY;
+    expect((await m.reclaimExpired()).length).toBe(0);
+    clock += 2 * DAY;
+    expect((await m.reclaimExpired()).map(entry => entry.reclaimed)).toEqual([ true ]);
+    expect(existsSync(copy.directory)).toBe(false);
+  });
+
+  it('counts a commit dropped by a reset even when nothing else is left to save', async () => {
+    const m = await openWith(5);
+    const copy = await copyOf(m);
+    writeFileSync(path.join(copy.directory, 'gone.txt'), 'x\n');
+    git(copy.directory, 'add', 'gone.txt');
+    git(copy.directory, 'commit', '-q', '-m', 'to be dropped');
+    git(copy.directory, 'reset', '-q', '--hard', 'refs/xpod/base');
+    const result = await m.saveChanges(copy.copyId, { title: 'Reset' });
+    expect(result).toMatchObject({ saved: false, discarded: 1 });
+    expect(git(source, 'for-each-ref', 'refs/heads/xpod')).toBe('');
+  });
+
+  it('still refuses work that a branch other than HEAD holds', async () => {
+    const m = await openWith(5);
+    const copy = await copyOf(m);
+    git(copy.directory, 'checkout', '-q', '-b', 'elsewhere');
+    writeFileSync(path.join(copy.directory, 'side.txt'), 's\n');
+    git(copy.directory, 'add', 'side.txt');
+    git(copy.directory, 'commit', '-q', '-m', 'side');
+    git(copy.directory, 'checkout', '-q', '--detach', 'refs/xpod/base');
+    await expect(m.saveChanges(copy.copyId, { title: 'Branch away' })).rejects.toMatchObject({ code: 'unsaved_refs' });
+  });
+
+  it('reclaims saved copies by the retention recorded with them after the repository is unregistered, and never an unsaved one', async () => {
+    const m = await openWith(5);
+    const saved = await copyOf(m, 'saved');
+    const unsaved = await copyOf(m, 'unsaved');
+    writeFileSync(path.join(unsaved.directory, 'work.txt'), 'w\n');
+    await m.markChangesSaved(saved.copyId, (await m.saveChanges(saved.copyId, { title: 'Nothing' })).fingerprint);
+    registered = false;
+    clock += 30 * DAY;
+    const results = await m.reclaimExpired();
+    expect(results.map(entry => [ entry.copyId, entry.reclaimed ])).toEqual([ [ saved.copyId, true ] ]);
+    expect(existsSync(saved.directory)).toBe(false);
+    expect(existsSync(unsaved.directory)).toBe(true);
+    expect((await m.get(unsaved.copyId))?.state).toBe('ready');
+  });
+});

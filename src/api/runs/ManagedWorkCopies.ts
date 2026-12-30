@@ -8,7 +8,7 @@ import { tryAcquirePiDurableWriter, type LocalStorageLock } from './PiDurableSto
 import { writePrivateDeviceFile } from './PrivateDeviceFile';
 import { writeBranch } from './WorkCopyBranchWriter';
 import { runHostGit, GitFailure, HostTrustedGitRunner, type TrustedGitRunner } from './WorkCopyGit';
-import type { RegisteredRepository, WorkCopyRepositoryLookup } from './WorkCopyRepositoryRegistry';
+import { DEFAULT_RETENTION_DAYS, type RegisteredRepository, type WorkCopyRepositoryLookup } from './WorkCopyRepositoryRegistry';
 import { WorkCopyError, type WorkCopyErrorCode } from './WorkCopyErrors';
 
 const logger = getLoggerFor('ManagedWorkCopies');
@@ -28,6 +28,7 @@ const TRANSITIONS: Record<WorkCopyState, readonly WorkCopyState[]> = {
 const LEDGER_FIELDS = [
   'schemaVersion', 'copyId', 'taskId', 'key', 'repository', 'baseline', 'commit', 'state', 'directory', 'createdAt',
   'updatedAt', 'settledAt', 'savedFingerprint', 'failure', 'reclaiming', 'revision', 'reportedRevision', 'ignoredCount',
+  'retentionDays', 'holdUntilExpiry',
 ] as const;
 
 /** The locally persisted registration of one managed copy. It is the only authority for what may be deleted. */
@@ -56,6 +57,10 @@ export interface WorkCopyRecord {
   reportedRevision: number;
   /** Ignored entries found when the copy was reclaimed. */
   ignoredCount?: number;
+  /** The repository's retention when the copy was made; reclaiming after it needs no registration to still exist. */
+  retentionDays?: number;
+  /** Holds commits the task discarded, which only a reflog still names: kept for the whole retention, never reclaimed early. */
+  holdUntilExpiry?: boolean;
 }
 
 export interface WorkCopyStateReport {
@@ -111,8 +116,8 @@ export interface SaveChangesRequest {
 
 export type SaveChangesResult =
   /** The copy holds nothing beyond its baseline. */
-  | { saved: false; fingerprint: string }
-  | { saved: true; fingerprint: string; branch: string; commit: string; reused: boolean };
+  | { saved: false; fingerprint: string; discarded: number }
+  | { saved: true; fingerprint: string; branch: string; commit: string; reused: boolean; discarded: number };
 
 export interface WorkCopyInspection {
   unsaved: UnsavedKind[];
@@ -271,12 +276,12 @@ export class ManagedWorkCopies {
       if (waiting) return waiting;
       const at = this.now();
       const base: WorkCopyRecord = existing
-        ? { ...existing, state: 'reclaimed' as const, failure: undefined, savedFingerprint: undefined, settledAt: undefined, reclaiming: undefined, ignoredCount: undefined }
+        ? { ...existing, state: 'reclaimed' as const, failure: undefined, savedFingerprint: undefined, settledAt: undefined, reclaiming: undefined, ignoredCount: undefined, holdUntilExpiry: undefined }
         : {
           schemaVersion: 1, copyId, taskId: input.taskId, key: input.key, repository: input.repository, baseline: input.baseline,
           state: 'reclaimed', directory: path.join(this.root, 'copies', copyId), createdAt: at, updatedAt: at, revision: 0, reportedRevision: 0,
         };
-      return this.commit({ ...base, commit: source.commit, createdAt: at }, 'preparing');
+      return this.commit({ ...base, commit: source.commit, createdAt: at, retentionDays: repository.retentionDays }, 'preparing');
     });
     if ('status' in reserved) return reserved;
 
@@ -333,6 +338,7 @@ export class ManagedWorkCopies {
       await mkdir(gitDir, { recursive: true, mode: 0o700 });
       const pack = path.join(holder, 'changes.pack');
       let tip: string;
+      let discarded = 0;
       try {
         const sources = await buildTrustedGitDirectory(directory, gitDir, base);
         const run = (args: string[], options: { maxBuffer?: number; env?: Record<string, string>; input?: string; outputFile?: string } = {}) =>
@@ -367,14 +373,20 @@ export class ManagedWorkCopies {
           if (name === 'refs/stash') throw new WorkCopyError('unsaved_refs', 'The work copy holds work that one branch cannot keep, so it was kept', copyId);
           others.push(peeled || object);
         }
-        for (const shas of [ others, sources.reflogShas ]) {
-          for (let start = 0; start < shas.length; start += 100) {
-            const count = Number((await run([ 'rev-list', '--count', ...shas.slice(start, start + 100), '--not', tip ])).trim());
-            if (!Number.isSafeInteger(count)) throw new Error('unreadable commit count');
-            if (count > 0) throw new WorkCopyError('unsaved_refs', 'The work copy holds work that one branch cannot keep, so it was kept', copyId);
-          }
+        for (let start = 0; start < others.length; start += 100) {
+          const count = Number((await run([ 'rev-list', '--count', ...others.slice(start, start + 100), '--not', tip ])).trim());
+          if (!Number.isSafeInteger(count)) throw new Error('unreadable commit count');
+          if (count > 0) throw new WorkCopyError('unsaved_refs', 'The work copy holds work that one branch cannot keep, so it was kept', copyId);
         }
-        if (tip === base) return { saved: false, fingerprint: inspection.fingerprint };
+        // Commits only a reflog still names were replaced or discarded by the task (amend, reset). The final state
+        // is what gets saved; they are only counted, as the copy is kept for the owner to find them.
+        const lost = new Set<string>();
+        for (let start = 0; start < sources.reflogShas.length; start += 100) {
+          const listed = await run([ 'rev-list', ...sources.reflogShas.slice(start, start + 100), '--not', tip, base ], { maxBuffer: 64 * 1024 * 1024 });
+          for (const sha of listed.split('\n').filter(Boolean)) lost.add(sha);
+        }
+        discarded = lost.size;
+        if (tip === base) return { saved: false, fingerprint: inspection.fingerprint, discarded };
         await run([ 'pack-objects', '--revs', '--stdout' ], { input: `${tip}\n^${base}\n`, outputFile: pack, maxBuffer: 1024 * 1024 * 1024 });
       } catch (error) {
         if (error instanceof WorkCopyError) throw error;
@@ -386,7 +398,7 @@ export class ManagedWorkCopies {
           source: repository.sourceDirectory, home: path.join(this.root, 'home'), tip, base, pack, title: request.title,
           salt: `${record.copyId}`, reason: `xpod: changes of work copy ${record.copyId}`,
         });
-        return { saved: true, fingerprint: inspection.fingerprint, ...written };
+        return { saved: true, fingerprint: inspection.fingerprint, ...written, discarded };
       } catch (error) {
         logger.warn(`Work copy ${copyId} changes could not be written to the source repository: ${String(error instanceof GitFailure ? `${error.message}: ${error.stderr}` : error)}`);
         throw new WorkCopyError('save_failed', 'The changes could not be saved as a branch, so the copy was kept', copyId);
@@ -400,7 +412,7 @@ export class ManagedWorkCopies {
    * The caller has persisted the copy's changes as they were when `fingerprint` came from inspect(), taken before
    * saving. A copy that looks different now has changes made after that point, so the mark is refused.
    */
-  async markChangesSaved(copyId: string, fingerprint: string): Promise<WorkCopyRecord> {
+  async markChangesSaved(copyId: string, fingerprint: string, options: { holdUntilExpiry?: boolean } = {}): Promise<WorkCopyRecord> {
     const record = await this.mustGet(copyId);
     this.requireTransition(record, 'changes_saved');
     const directory = await this.verifiedDirectory(record);
@@ -409,7 +421,7 @@ export class ManagedWorkCopies {
     if (current.fingerprint !== fingerprint) {
       throw new WorkCopyError('fingerprint_mismatch', 'The work copy changed after the saved changes were captured', copyId);
     }
-    return this.exclusive(() => this.commit({ ...record, savedFingerprint: fingerprint, settledAt: this.now() }, 'changes_saved'));
+    return this.exclusive(() => this.commit({ ...record, savedFingerprint: fingerprint, settledAt: this.now(), ...(options.holdUntilExpiry && { holdUntilExpiry: true }) }, 'changes_saved'));
   }
 
   async markFailed(copyId: string, failure: WorkCopyErrorCode = 'prepare_failed'): Promise<WorkCopyRecord> {
@@ -428,9 +440,10 @@ export class ManagedWorkCopies {
   async reclaimExpired(): Promise<ReclaimResult[]> {
     const results: ReclaimResult[] = [];
     for (const record of await this.list()) {
-      const repository = this.registry.get(record.repository);
-      if (!repository || !record.settledAt || (record.state !== 'changes_saved' && record.state !== 'failed')) continue;
-      if (record.settledAt + repository.retentionDays * DAY_MS <= this.now()) results.push(await this.reclaim(record.copyId));
+      if (!record.settledAt || (record.state !== 'changes_saved' && record.state !== 'failed')) continue;
+      // The retention was written into the ledger, so it still applies after the repository is unregistered.
+      const retentionDays = record.retentionDays ?? this.registry.get(record.repository)?.retentionDays ?? DEFAULT_RETENTION_DAYS;
+      if (record.settledAt + retentionDays * DAY_MS <= this.now()) results.push(await this.reclaim(record.copyId));
     }
     return results;
   }
@@ -602,7 +615,7 @@ export class ManagedWorkCopies {
       const reason = count >= repository.maxCopies ? 'copy_limit_reached'
         : bytes + estimatedBytes > repository.maxDiskBytes ? 'disk_limit_reached' : undefined;
       if (!reason) return undefined;
-      const candidates = live.filter(record => record.state === 'changes_saved' || record.state === 'failed')
+      const candidates = live.filter(record => (record.state === 'changes_saved' && !record.holdUntilExpiry) || record.state === 'failed')
         .sort((left, right) => left.createdAt - right.createdAt);
       let freed = false;
       for (const candidate of candidates) {
@@ -965,6 +978,8 @@ function parseRecord(text: string, copyId: string): WorkCopyRecord {
     throw new Error('Invalid work copy registration');
   }
   if (value.commit !== undefined && !COMMIT_PATTERN.test(String(value.commit))) throw new Error('Invalid work copy registration');
+  if ((value.retentionDays !== undefined && !Number.isSafeInteger(value.retentionDays)) ||
+      (value.holdUntilExpiry !== undefined && typeof value.holdUntilExpiry !== 'boolean')) throw new Error('Invalid work copy registration');
   return value as unknown as WorkCopyRecord;
 }
 

@@ -53,6 +53,8 @@ export interface AgentWorkerOptions {
   workCopySupervisor?: Pick<AgentProcessSupervisor, 'launch'> & Partial<Pick<AgentProcessSupervisor, 'getCapability'>>;
   /** How often saved copies are reclaimed and state reports are retried. */
   workCopyMaintenanceMs?: number;
+  /** Test seam: the fetch the state of copies is written to the Pod with; the worker's own login when absent. */
+  workCopyPodFetch?: () => Promise<typeof fetch | undefined>;
   /** Least pause before a copy that could not be made is tried again. */
   workCopyPrepareRetryMs?: number;
   /** Least pause before the changes of a copy are saved again after saving failed. */
@@ -320,7 +322,7 @@ export class AgentWorker {
     const opening = RepositoryWork.open({
       root, deviceId, podIri, report: message => this.options.report(message),
       supervisor: this.options.workCopySupervisor ?? new AgentProcessSupervisor(),
-      podStore: new WorkCopyPodStore({ webId: login.webId, podUrl: podIri, fetch: this.podFetch }, deviceId),
+      podStore: new WorkCopyPodStore({ webId: login.webId, podUrl: podIri, fetch: this.options.workCopyPodFetch ?? this.podFetch }, deviceId),
       now: this.options.workCopyNow, fault: this.options.workCopyFault,
     });
     this.repositoryWork = opening;
@@ -585,8 +587,12 @@ function offeredPrompt(offer: TaskRecordData): string {
 
 /** What the owner reads in the task result about the changes of a copy. No local path is ever named. */
 function describeSaved(outcome: FinalizeOutcome): string {
-  if (outcome.status === 'saved') return `Changes saved to branch ${outcome.branch} (commit ${outcome.commit}) in the repository.`;
-  return outcome.status === 'none' ? 'The task left no changes to save.' : `Changes were not saved: ${outcome.reason}.`;
+  if (outcome.status === 'unsaved') return `Changes were not saved: ${outcome.reason}.`;
+  const lost = outcome.discarded ?? 0;
+  const head = outcome.status === 'saved'
+    ? `Changes saved to branch ${outcome.branch} (commit ${outcome.commit}) in the repository.` : 'The task left no changes to save.';
+  return lost === 0 ? head
+    : `${head}\n\n${lost} ${lost === 1 ? 'commit' : 'commits'} replaced or discarded by the task ${lost === 1 ? 'was' : 'were'} not saved to the branch; the work copy is kept on this device until its retention ends.`;
 }
 
 function workspaceUri(value: string | undefined): string | undefined {
