@@ -453,7 +453,7 @@ describe.skipIf(process.platform === 'win32')('tasks that name a repository', ()
     expect(gitIn(source, 'show', `${/commit ([0-9a-f]{40})/u.exec(await notes(id))![1]}:after-restart.txt`)).toBe('x');
   }, 180_000);
 
-  it('save the final state of a task that amended its commits, and keep the copy for the whole retention', async () => {
+  it('save the final state of a task that amended its commits, and keep the copy for its retention', async () => {
     const id = await dispatch({
       title: 'Amends a commit',
       instruction: edit({ write: { 'c.txt': '1\n' }, git: [ [ 'add', 'c.txt' ], [ 'commit', '-q', '-m', 'first try' ], [ 'commit', '-q', '--amend', '-m', 'second try' ] ], then: { 'u.txt': 'u\n' } }),
@@ -463,7 +463,7 @@ describe.skipIf(process.platform === 'win32')('tasks that name a repository', ()
     });
     const text = await notes(id);
     expect(text).toContain('Changes saved to branch xpod/amends-a-commit ');
-    expect(text).toContain('1 commit replaced or discarded by the task was not saved to the branch; the work copy is kept on this device until its retention ends.');
+    expect(text).toContain('1 commit replaced or discarded by the task was not saved to the branch; the work copy is kept on this device until its retention ends or its space is needed.');
     expect(text).not.toContain(fixture.root);
     expect(gitIn(source, 'log', '--format=%s', 'main..refs/heads/xpod/amends-a-commit').split('\n')).toEqual([ 'Uncommitted changes of Amends a commit', 'second try' ]);
     expect(copyOf(id)).toMatchObject({ state: 'changes_saved', reclaimLast: true });
