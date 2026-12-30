@@ -62,8 +62,18 @@ export function isPublicIpAddress(address: string): boolean {
 }
 
 function normalizeMappedIpv4(address: string): string {
-  const match = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/iu.exec(address);
-  return match ? match[1] : address;
+  const dotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/iu.exec(address);
+  if (dotted) {
+    return dotted[1];
+  }
+  // Node/Bun's `new URL('http://[::ffff:127.0.0.1]/').hostname` canonicalizes to hex form.
+  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/iu.exec(address);
+  if (!hex) {
+    return address;
+  }
+  const high = Number.parseInt(hex[1], 16);
+  const low = Number.parseInt(hex[2], 16);
+  return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
 }
 
 /** Resolves every address of a probe hostname; injected in tests. */
