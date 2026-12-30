@@ -653,39 +653,48 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     }
   }
 
-  private async writeLocalRdfAuthority(identifier: ResourceIdentifier, quads: Quad[]): Promise<void> {
+  private async writeLocalRdfAuthority(
+    identifier: ResourceIdentifier,
+    quads: Quad[],
+    serialized?: string,
+  ): Promise<string> {
     await this.ensureRdfFileParentContainers(identifier);
+    const text = serialized ?? await this.serializeQuadsForLocalFile(identifier, quads);
     await this.rdfFileDataAccessor.writeDocument(
       identifier,
-      guardStream(Readable.from([ await this.serializeQuadsForLocalFile(identifier, quads) ])),
+      guardStream(Readable.from([ text ])),
       this.createLocalRdfMetadata(identifier, new RepresentationMetadata(identifier)),
     );
+    return text;
   }
 
   private async writeLocalRdfAuthorityPatches(patches: LocalRdfAuthorityPatch[]): Promise<void> {
-    const applied: LocalRdfAuthorityPatch[] = [];
+    const applied: Array<{ patch: LocalRdfAuthorityPatch; authorityQuads: Quad[]; serializedText: string }> = [];
     const journalPatches: LocalRdfAuthorityJournalPatch[] = [];
     const journalDrafts = await this.prepareLocalRdfAuthorityJournalPatches(patches);
     try {
       for (let index = 0; index < patches.length; index += 1) {
         const patch = patches[index];
         const authorityQuads = patch.nextQuads.map((quad) => this.toDefaultGraphQuad(quad));
-        await this.writeLocalRdfAuthority(patch.identifier, authorityQuads);
-        applied.push(patch);
+        const serializedText = await this.writeLocalRdfAuthority(patch.identifier, authorityQuads);
+        applied.push({ patch, authorityQuads, serializedText });
         const operation = await this.recordLocalRdfAuthorityJournalPatch(journalDrafts[index]);
         if (operation) {
           journalPatches.push({ patch, operation });
         }
       }
 
-      for (const patch of applied) {
-        const authorityQuads = patch.nextQuads.map((quad) => this.toDefaultGraphQuad(quad));
-        await this.writeStructuredRdfIndex(patch.identifier, authorityQuads, new RepresentationMetadata(patch.identifier));
+      for (const entry of applied) {
+        await this.writeStructuredRdfIndex(
+          entry.patch.identifier,
+          entry.authorityQuads,
+          new RepresentationMetadata(entry.patch.identifier),
+        );
         await this.syncTextSearchIndex(
-          patch.identifier,
-          await this.serializeQuadsForLocalFile(patch.identifier, authorityQuads),
+          entry.patch.identifier,
+          entry.serializedText,
           {},
-          authorityQuads,
+          entry.authorityQuads,
         );
       }
 
@@ -694,7 +703,7 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
       }
     } catch (error) {
       await this.markLocalRdfAuthorityJournalFailure(journalPatches, error);
-      const rollbackFailures = await this.rollbackLocalRdfAuthorityPatches(applied);
+      const rollbackFailures = await this.rollbackLocalRdfAuthorityPatches(applied.map((entry) => entry.patch));
       if (rollbackFailures.length === 0) {
         await this.markLocalRdfAuthorityRollbackComplete(journalPatches, error);
       }
@@ -814,11 +823,11 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
       try {
         if (patch.previousExists) {
           const authorityQuads = patch.previousQuads.map((quad) => this.toDefaultGraphQuad(quad));
-          await this.writeLocalRdfAuthority(patch.identifier, authorityQuads);
+          const serializedText = await this.writeLocalRdfAuthority(patch.identifier, authorityQuads);
           await this.writeStructuredRdfIndex(patch.identifier, authorityQuads, new RepresentationMetadata(patch.identifier));
           await this.syncTextSearchIndex(
             patch.identifier,
-            await this.serializeQuadsForLocalFile(patch.identifier, authorityQuads),
+            serializedText,
             {},
             authorityQuads,
           );

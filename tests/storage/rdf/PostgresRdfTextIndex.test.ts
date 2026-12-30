@@ -417,6 +417,137 @@ describe('PostgresRdfTextIndex', () => {
     });
   });
 
+  it('batches chunk, term, entity, and native FTS inserts with UNNEST instead of per-row round-trips', async () => {
+    await reopenTextIndex({ textSearchBackend: 'pg-native-fts' });
+    const source = {
+      source: 'https://pod.example/alice/.data/chat/room/2026/12/30/messages.ttl',
+      workspace: 'https://pod.example/alice/',
+      localPath: '.data/chat/room/2026/12/30/messages.ttl',
+      contentType: 'text/turtle',
+    };
+    const chunks = Array.from({ length: 60 }, (_, idx) => ({
+      chunkKey: `msg-${idx}`,
+      retrievalKind: 'entity-card' as const,
+      ordinal: idx,
+      level: 0,
+      heading: idx % 2 === 0 ? `Message ${idx}` : '',
+      path: idx % 3 === 0 ? ['chat', `room-${idx % 4}`] : [],
+      content: `alpha${idx} beta${idx} gamma sharedtoken sharedtoken 中文检索词${idx}`,
+      startOffset: 0,
+      endOffset: 50,
+      entities: [
+        {
+          entity: `${source.source}#m${idx}`,
+          predicate: 'http://rdfs.org/sioc/ns#content',
+          label: idx % 2 === 0 ? 'content' : undefined,
+          value: `alpha${idx}`,
+          datatype: undefined,
+          language: idx % 2 === 0 ? 'en' : undefined,
+          policyRole: 'searchableText',
+          occurrences: 1,
+        },
+        {
+          entity: `${source.source}#m${idx}`,
+          occurrences: 1,
+        },
+      ],
+    }));
+
+    const querySpy = vi.spyOn(PgliteRdfSqlExecutor.prototype, 'query');
+    const execSpy = vi.spyOn(PgliteRdfSqlExecutor.prototype, 'exec');
+    try {
+      await index.indexText(source, 'ignored', chunks);
+      const totalCalls = querySpy.mock.calls.length + execSpy.mock.calls.length;
+      expect(totalCalls).toBeLessThanOrEqual(10);
+      const allSql = [
+        ...querySpy.mock.calls.map(([sql]) => sql),
+        ...execSpy.mock.calls.map(([sql]) => sql),
+      ];
+      expect(allSql.some((sql) => sql.includes('INSERT INTO rdf_text_chunks') && sql.includes('UNNEST('))).toBe(true);
+      expect(allSql.some((sql) => sql.includes('INSERT INTO rdf_text_terms') && sql.includes('UNNEST('))).toBe(true);
+      expect(allSql.some((sql) => sql.includes('INSERT INTO rdf_text_entities') && sql.includes('UNNEST('))).toBe(true);
+      expect(allSql.some((sql) => sql.includes('INSERT INTO rdf_text_fts_pg') && sql.includes('UNNEST('))).toBe(true);
+    } finally {
+      querySpy.mockRestore();
+      execSpy.mockRestore();
+    }
+
+    const ftsResults = await index.search({ query: 'alpha42 sharedtoken', limit: 5 });
+    expect(ftsResults.map((row) => row.chunkKey)).toEqual(['msg-42']);
+    expect(ftsResults[0]?.scoreComponents?.algorithm).toBe('pg-ts-rank-cd');
+
+    const cjkResults = await index.search({ query: '中文检索词17', limit: 5 });
+    expect(cjkResults.map((row) => row.chunkKey)).toEqual(['msg-17']);
+    expect(cjkResults[0]?.entities).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        entity: `${source.source}#m17`,
+        predicate: undefined,
+        label: undefined,
+        occurrences: 1,
+      }),
+      expect.objectContaining({
+        entity: `${source.source}#m17`,
+        predicate: 'http://rdfs.org/sioc/ns#content',
+        value: 'alpha17',
+        language: undefined,
+        policyRole: 'searchableText',
+        occurrences: 1,
+      }),
+    ]));
+
+    expect(await nativeFtsRows(index, source.source)).toHaveLength(60);
+  });
+
+  it('handles empty chunk lists and multi-batch UNNEST slices (> 1000 rows)', async () => {
+    await reopenTextIndex({ textSearchBackend: 'pg-native-fts' });
+    const emptySource = {
+      source: 'https://pod.example/alice/docs/empty.ttl',
+      workspace: 'https://pod.example/alice/',
+      localPath: 'docs/empty.ttl',
+      contentType: 'text/turtle',
+    };
+    const querySpy = vi.spyOn(PgliteRdfSqlExecutor.prototype, 'query');
+    const execSpy = vi.spyOn(PgliteRdfSqlExecutor.prototype, 'exec');
+    try {
+      await index.indexText(emptySource, '', []);
+      const emptySql = [
+        ...querySpy.mock.calls.map(([sql]) => sql),
+        ...execSpy.mock.calls.map(([sql]) => sql),
+      ];
+      expect(emptySql.some((sql) => sql.includes('UNNEST('))).toBe(false);
+    } finally {
+      querySpy.mockRestore();
+      execSpy.mockRestore();
+    }
+    expect(await nativeFtsRows(index, emptySource.source)).toHaveLength(0);
+
+    const largeSource = {
+      source: 'https://pod.example/alice/docs/many-terms.ttl',
+      workspace: 'https://pod.example/alice/',
+      localPath: 'docs/many-terms.ttl',
+      contentType: 'text/turtle',
+    };
+    const tokens = Array.from({ length: 1205 }, (_, i) => `uniqtok${i}`);
+    await index.indexText(largeSource, tokens.join(' '), [
+      {
+        chunkKey: 'bulk-0',
+        ordinal: 0,
+        level: 0,
+        content: tokens.join(' '),
+        startOffset: 0,
+        endOffset: tokens.join(' ').length,
+      },
+    ]);
+    const termCountRows = await textIndexExecutor(index).query<{ count: number | string }>(
+      `SELECT COUNT(*) AS count FROM rdf_text_terms WHERE source_id = (SELECT id FROM rdf_text_sources WHERE source = $1)`,
+      [largeSource.source],
+    );
+    expect(Number(termCountRows[0]?.count ?? 0)).toBe(1205);
+    await expect(index.search({ query: 'uniqtok1204' })).resolves.toMatchObject([
+      { chunkKey: 'bulk-0' },
+    ]);
+  });
+
   it('preserves RDF literal provenance and policy role on entity text mentions', async () => {
     const source = {
       source: 'https://pod.example/alice/data/provenance.ttl',
