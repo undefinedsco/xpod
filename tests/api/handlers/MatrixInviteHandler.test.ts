@@ -603,6 +603,170 @@ describe('MatrixInviteHandler', () => {
     expect(r4.body().storageBinding).toBeUndefined();
   });
 
+  it('accepts bringSuperAgent: false, still rejects true and kind: worker with 400', async () => {
+    const store = createStoreMock({
+      joinRoom: vi.fn(async () => ({ roomId })),
+    });
+    const inviteStore = new InMemoryMatrixRoomInviteStore(() => 10_000);
+    const { server, routes } = createMockServer();
+    registerMatrixInviteRoutes(server, {
+      store,
+      inviteStore,
+      baseUrl: 'https://chat.example',
+      resolvePodUrl: async webId => (webId === alice ? alicePod : bobPod),
+      grantRoomMemberAccess: vi.fn(async () => ({ granted: true })),
+    });
+
+    const { token } = await inviteStore.createInvite({
+      storage: alicePod,
+      roomId,
+      roomName: 'Group',
+      creatorWebId: alice,
+      joinMode: 'auto_grant',
+      maxUses: 5,
+      expiresInSeconds: 3600,
+    });
+
+    // bringSuperAgent: true (non-object) -> 400
+    const badTrue = createResponse();
+    await routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(token)}/redeem`, { bringSuperAgent: true }, bob),
+      badTrue.response,
+      { token: encodeURIComponent(token) },
+    );
+    expect(badTrue.response.statusCode).toBe(400);
+    expect(badTrue.body().errcode).toBe('M_BAD_JSON');
+
+    // bringSuperAgent: { kind: 'worker', ... } -> 400
+    const badWorker = createResponse();
+    await routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(
+        `/api/matrix/invites/${encodeURIComponent(token)}/redeem`,
+        { bringSuperAgent: { kind: 'worker', agentUri: 'https://pods.example/bob/workers/w1#this' } },
+        bob,
+      ),
+      badWorker.response,
+      { token: encodeURIComponent(token) },
+    );
+    expect(badWorker.response.statusCode).toBe(400);
+    expect(badWorker.body().errcode).toBe('M_BAD_JSON');
+
+    // bringSuperAgent: false -> succeeds without adding a superagent redemption.
+    const okFalse = createResponse();
+    await routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(token)}/redeem`, { bringSuperAgent: false }, bob),
+      okFalse.response,
+      { token: encodeURIComponent(token) },
+    );
+    expect(okFalse.response.statusCode).toBe(200);
+    expect(okFalse.body().status).toBe('joined');
+    expect(okFalse.body().superAgent).toBeUndefined();
+    expect(okFalse.body().storageBinding).toEqual(deriveRoomStorageBinding(alicePod, roomId));
+  });
+
+  it('uses single-pass getRoomInviteSnapshot and falls back to body.roomName when m.room.name is absent', async () => {
+    const getRoomInviteSnapshot = vi.fn(async (): Promise<{
+      creatorUserId?: string;
+      isOwner?: boolean;
+      roomName?: string;
+      memberCount: number;
+      superAgentCount: number;
+    }> => ({
+      creatorUserId: aliceMxid,
+      isOwner: true,
+      roomName: undefined,
+      memberCount: 3,
+      superAgentCount: 2,
+    }));
+    const store = createStoreMock({ getRoomInviteSnapshot });
+    const inviteStore = new InMemoryMatrixRoomInviteStore(() => 10_000);
+    const { server, routes } = createMockServer();
+    registerMatrixInviteRoutes(server, {
+      store,
+      inviteStore,
+      baseUrl: 'https://chat.example',
+      resolvePodUrl: async webId => (webId === alice ? alicePod : bobPod),
+    });
+
+    const minted = createResponse();
+    await routes['POST /api/matrix/rooms/:roomId/invites'].handler(
+      createRequest(
+        `/api/matrix/rooms/${encodeURIComponent(roomId)}/invites`,
+        { maxUses: 5, expiresInSeconds: 3600, roomName: 'Fallback Room Title' },
+        alice,
+      ),
+      minted.response,
+      { roomId: encodeURIComponent(roomId) },
+    );
+    expect(minted.response.statusCode).toBe(201);
+    expect(minted.body().roomName).toBe('Fallback Room Title');
+    expect(minted.body().memberCount).toBe(3);
+    expect(minted.body().superAgentCount).toBe(2);
+    expect(getRoomInviteSnapshot).toHaveBeenCalledTimes(1);
+    expect(store.getState).not.toHaveBeenCalled();
+    expect(store.getMembers).not.toHaveBeenCalled();
+
+    // Non-owner is rejected with 403 when snapshot reports isOwner: false.
+    getRoomInviteSnapshot.mockResolvedValueOnce({
+      creatorUserId: aliceMxid,
+      isOwner: false,
+      roomName: 'Secret Room',
+      memberCount: 3,
+      superAgentCount: 2,
+    });
+    const forbidden = createResponse();
+    await routes['POST /api/matrix/rooms/:roomId/invites'].handler(
+      createRequest(`/api/matrix/rooms/${encodeURIComponent(roomId)}/invites`, { maxUses: 5 }, bob),
+      forbidden.response,
+      { roomId: encodeURIComponent(roomId) },
+    );
+    expect(forbidden.response.statusCode).toBe(403);
+  });
+
+  it('redeems owner self-invite idempotently as joined without inflating memberCount', async () => {
+    const store = createStoreMock({
+      joinRoom: vi.fn(async () => ({ roomId })),
+    });
+    const inviteStore = new InMemoryMatrixRoomInviteStore(() => 10_000);
+    const { server, routes } = createMockServer();
+    registerMatrixInviteRoutes(server, {
+      store,
+      inviteStore,
+      baseUrl: 'https://chat.example',
+      resolvePodUrl: async webId => (webId === alice ? alicePod : bobPod),
+      grantRoomMemberAccess: vi.fn(async () => ({ granted: true })),
+    });
+
+    const { token } = await inviteStore.createInvite({
+      storage: alicePod,
+      roomId,
+      roomName: 'Owner Room',
+      creatorWebId: alice,
+      memberCount: 2,
+      joinMode: 'auto_grant',
+      maxUses: 5,
+      expiresInSeconds: 3600,
+    });
+
+    const first = createResponse();
+    await routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(token)}/redeem`, {}, alice),
+      first.response,
+      { token: encodeURIComponent(token) },
+    );
+    expect(first.response.statusCode).toBe(200);
+    expect(first.body().status).toBe('joined');
+    expect(first.body().storageBinding).toEqual(deriveRoomStorageBinding(alicePod, roomId));
+
+    const preview = createResponse();
+    await routes['GET /api/matrix/invites/:token'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(token)}`),
+      preview.response,
+      { token: encodeURIComponent(token) },
+    );
+    expect(preview.body().memberCount).toBe(2);
+  });
+
   it('validates ?returnTo= safely in register.html.ejs and login.html.ejs templates', () => {
     const loadHelpers = (relativeTemplatePath: string) => {
       const source = readFileSync(path.resolve(relativeTemplatePath), 'utf8');
