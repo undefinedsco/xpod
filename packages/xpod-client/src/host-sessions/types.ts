@@ -36,6 +36,7 @@ export interface HostHarnessScanOptions {
   cwd?: string;
   limit?: number;
   perHarnessLimit?: number;
+  nativeSessionId?: string;
   withMessages?: boolean;
   maxMessages?: number;
   maxMessageChars?: number;

@@ -51,7 +51,27 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
 
     const limit = resolveScanLimit(options);
     const maxBytes = resolveMaxFileBytes(options);
+    const targetSessionId = options.nativeSessionId?.trim() || undefined;
     const results: HostHarnessSessionSummary[] = [];
+
+    if (targetSessionId) {
+      const targetFileName = `${targetSessionId}.jsonl`;
+      const exactMatch = files.find((file) => path.basename(file.path) === targetFileName);
+      if (exactMatch) {
+        const summary = await this.parseFile(exactMatch.path, exactMatch.mtimeMs, maxBytes, options);
+        if (summary && summary.nativeSessionId === targetSessionId && matchesCwdFilter(summary.cwd, options.cwd)) {
+          return [summary];
+        }
+      }
+      for (const file of files) {
+        if (file === exactMatch) continue;
+        const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options);
+        if (!summary || summary.nativeSessionId !== targetSessionId) continue;
+        if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
+        return [summary];
+      }
+      return [];
+    }
 
     for (const file of files) {
       if (results.length >= limit) break;
