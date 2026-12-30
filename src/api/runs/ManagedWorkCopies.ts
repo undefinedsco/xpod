@@ -1,17 +1,16 @@
-import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open as openFile, readdir, readFile, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
 import { getLoggerFor } from 'global-logger-factory';
 import { tryAcquirePiDurableWriter, type LocalStorageLock } from './PiDurableStorageLock';
 import { writePrivateDeviceFile } from './PrivateDeviceFile';
-import type { RegisteredRepository, WorkCopyRepositoryRegistry } from './WorkCopyRepositoryRegistry';
+import { writeBranch } from './WorkCopyBranchWriter';
+import { runHostGit, GitFailure, HostTrustedGitRunner, type TrustedGitRunner } from './WorkCopyGit';
+import type { RegisteredRepository, WorkCopyRepositoryLookup } from './WorkCopyRepositoryRegistry';
 import { WorkCopyError, type WorkCopyErrorCode } from './WorkCopyErrors';
 
-const execFileAsync = promisify(execFile);
 const logger = getLoggerFor('ManagedWorkCopies');
 
 export type WorkCopyState = 'preparing' | 'ready' | 'failed' | 'changes_saved' | 'reclaimed';
@@ -105,6 +104,16 @@ export type ReclaimResult =
     ignoredCount?: number;
   };
 
+export interface SaveChangesRequest {
+  /** The task's name; the new branch is named after it. */
+  title: string;
+}
+
+export type SaveChangesResult =
+  /** The copy holds nothing beyond its baseline. */
+  | { saved: false; fingerprint: string }
+  | { saved: true; fingerprint: string; branch: string; commit: string; reused: boolean };
+
 export interface WorkCopyInspection {
   unsaved: UnsavedKind[];
   ignoredCount: number;
@@ -114,9 +123,11 @@ export interface WorkCopyInspection {
 export interface ManagedWorkCopiesOptions {
   /** The managed root. Only directories created and registered below it are ever deleted. */
   root: string;
-  registry: WorkCopyRepositoryRegistry;
+  registry: WorkCopyRepositoryLookup;
   executor?: PrepareCommandExecutor;
   reporter?: WorkCopyReporter;
+  /** Where git runs against a copy. The host's git with a trusted git directory when absent. */
+  trustedGit?: TrustedGitRunner;
   now?: () => number;
 }
 
@@ -126,7 +137,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 export class ManagedWorkCopies {
   private readonly root: string;
-  private readonly registry: WorkCopyRepositoryRegistry;
+  private readonly registry: WorkCopyRepositoryLookup;
+  private readonly trustedGit: TrustedGitRunner;
   private readonly executor?: PrepareCommandExecutor;
   private readonly reporter?: WorkCopyReporter;
   private readonly now: () => number;
@@ -137,6 +149,7 @@ export class ManagedWorkCopies {
   private constructor(options: ManagedWorkCopiesOptions, private readonly lock: LocalStorageLock) {
     this.root = options.root;
     this.registry = options.registry;
+    this.trustedGit = options.trustedGit ?? new HostTrustedGitRunner(path.join(options.root, 'home'));
     this.executor = options.executor;
     this.reporter = options.reporter;
     this.now = options.now ?? Date.now;
@@ -278,6 +291,100 @@ export class ManagedWorkCopies {
   }
 
   // ---- transitions -------------------------------------------------------------------------------------------
+
+  /**
+   * Stores what the task did as a new branch `xpod/<title>` in the registered source repository, and says what
+   * to pass to markChangesSaved. The task's own commits keep their history; whatever is still uncommitted
+   * (including untracked files, but not ignored ones) becomes one more commit on top. A copy with nothing beyond
+   * its baseline creates no branch.
+   *
+   * The copy is read only through a git directory this module builds (see inspectDirectory), and the commit is
+   * made there, never in the copy. A copy that holds work a single branch cannot hold (a stash, or commits that
+   * no branch leads to) is refused and stays as it is.
+   */
+  async saveChanges(copyId: string, request: SaveChangesRequest): Promise<SaveChangesResult> {
+    const record = await this.mustGet(copyId);
+    this.requireTransition(record, 'changes_saved');
+    const repository = this.registry.get(record.repository);
+    if (!repository) throw new WorkCopyError('repository_not_registered', 'The repository is not registered on this device', copyId);
+    const directory = await this.verifiedDirectory(record);
+    if (!directory || !record.commit) throw new WorkCopyError('storage_unsafe', 'The work copy registration is not valid', copyId);
+    const base = record.commit;
+    const holder = path.join(this.root, 'inspect', randomUUID());
+    try {
+      let inspection: WorkCopyInspection;
+      try {
+        inspection = await this.inspectDirectory(directory, base);
+      } catch (error) {
+        logger.warn(`Work copy ${copyId} could not be checked before saving: ${String(error)}`);
+        throw new WorkCopyError('check_failed', 'The work copy could not be checked safely, so it was kept', copyId);
+      }
+      const gitDir = path.join(holder, 'git');
+      await mkdir(gitDir, { recursive: true, mode: 0o700 });
+      const pack = path.join(holder, 'changes.pack');
+      let tip: string;
+      try {
+        const sources = await buildTrustedGitDirectory(directory, gitDir, base);
+        const run = (args: string[], options: { maxBuffer?: number; env?: Record<string, string>; input?: string; outputFile?: string } = {}) =>
+          this.trustedGit.run({ args, gitDir, workTree: directory, holder, ...options });
+        const index = path.join(holder, 'index');
+        const head = (await run([ 'rev-parse', '--verify', 'HEAD^{commit}' ])).trim();
+        const hasLinks = async (tree: string) =>
+          (await run([ 'ls-tree', '-r', '-z', tree ], { maxBuffer: 512 * 1024 * 1024 })).split('\0').some(line => line.startsWith('160000 '));
+        if (await hasLinks(head)) checkFailed();
+        // What a task leaves uncommitted goes into a temporary index, so neither the copy's index nor ours is the source of truth.
+        await run([ 'read-tree', head ], { env: { GIT_INDEX_FILE: index } });
+        await run([ 'add', '--all' ], { env: { GIT_INDEX_FILE: index } });
+        const tree = (await run([ 'write-tree' ], { env: { GIT_INDEX_FILE: index } })).trim();
+        if (await hasLinks(tree)) checkFailed();
+        tip = head;
+        if (tree !== (await run([ 'rev-parse', '--verify', `${head}^{tree}` ])).trim()) {
+          // A fixed identity and date make saving the same copy twice give the same commit.
+          const at = `${Math.floor(record.createdAt / 1000)} +0000`;
+          tip = (await run([ 'commit-tree', tree, '-p', head, '-m', `Uncommitted changes of ${oneLine(request.title)}\n\nSaved by Xpod from a managed work copy.` ], {
+            env: {
+              GIT_AUTHOR_NAME: 'Xpod', GIT_AUTHOR_EMAIL: 'xpod@localhost', GIT_AUTHOR_DATE: at,
+              GIT_COMMITTER_NAME: 'Xpod', GIT_COMMITTER_EMAIL: 'xpod@localhost', GIT_COMMITTER_DATE: at,
+            },
+          })).trim();
+        }
+        // Everything a ref or a reflog still names must lead into the saved commit, or it would be lost with the copy.
+        const refs = (await run([ 'for-each-ref', '--format=%(refname) %(objectname) %(*objectname)' ])).split('\n').filter(Boolean);
+        const others: string[] = [];
+        for (const line of refs) {
+          const [ name, object, peeled ] = line.split(' ');
+          if (name === 'refs/xpod/base') continue;
+          if (name === 'refs/stash') throw new WorkCopyError('unsaved_refs', 'The work copy holds work that one branch cannot keep, so it was kept', copyId);
+          others.push(peeled || object);
+        }
+        for (const shas of [ others, sources.reflogShas ]) {
+          for (let start = 0; start < shas.length; start += 100) {
+            const count = Number((await run([ 'rev-list', '--count', ...shas.slice(start, start + 100), '--not', tip ])).trim());
+            if (!Number.isSafeInteger(count)) throw new Error('unreadable commit count');
+            if (count > 0) throw new WorkCopyError('unsaved_refs', 'The work copy holds work that one branch cannot keep, so it was kept', copyId);
+          }
+        }
+        if (tip === base) return { saved: false, fingerprint: inspection.fingerprint };
+        await run([ 'pack-objects', '--revs', '--stdout' ], { input: `${tip}\n^${base}\n`, outputFile: pack, maxBuffer: 1024 * 1024 * 1024 });
+      } catch (error) {
+        if (error instanceof WorkCopyError) throw error;
+        logger.warn(`Work copy ${copyId} could not be read for saving: ${String(error)}`);
+        throw new WorkCopyError('check_failed', 'The work copy could not be checked safely, so it was kept', copyId);
+      }
+      try {
+        const written = await writeBranch({
+          source: repository.sourceDirectory, home: path.join(this.root, 'home'), tip, base, pack, title: request.title,
+          salt: `${record.copyId}`, reason: `xpod: changes of work copy ${record.copyId}`,
+        });
+        return { saved: true, fingerprint: inspection.fingerprint, ...written };
+      } catch (error) {
+        logger.warn(`Work copy ${copyId} changes could not be written to the source repository: ${String(error instanceof GitFailure ? `${error.message}: ${error.stderr}` : error)}`);
+        throw new WorkCopyError('save_failed', 'The changes could not be saved as a branch, so the copy was kept', copyId);
+      }
+    } finally {
+      await this.removeTrash(holder).catch(error => logger.warn(`Work copy save cleanup failed: ${String(error)}`));
+    }
+  }
 
   /**
    * The caller has persisted the copy's changes as they were when `fingerprint` came from inspect(), taken before
@@ -508,36 +615,8 @@ export class ManagedWorkCopies {
 
   // ---- git ---------------------------------------------------------------------------------------------------
 
-  private git(args: string[], cwd: string, extra: { allowFile?: boolean; ceiling?: string; maxBuffer?: number; trusted?: TrustedGit } = {}): Promise<string> {
-    return execFileAsync('git', [
-      '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'credential.helper=', '-c', 'http.proxy=',
-      '-c', 'https.proxy=', '-c', 'core.sshCommand=false', '-c', 'core.askPass=', '-c', 'filter.lfs.process=',
-      '-c', 'filter.lfs.smudge=', '-c', 'filter.lfs.required=false', '-c', 'protocol.allow=never',
-      '-c', `protocol.file.allow=${extra.allowFile ? 'always' : 'never'}`, '-c', 'gc.auto=0', '-c', 'core.quotepath=off',
-      '-c', 'core.alternateRefsCommand=', '-c', 'core.attributesFile=/dev/null', '-c', 'core.excludesFile=/dev/null',
-      '--no-optional-locks',
-      ...(extra.trusted ? [ `--git-dir=${extra.trusted.gitDir}`, `--work-tree=${extra.trusted.workTree}` ] : []), ...args,
-    ], {
-      cwd,
-      timeout: 10 * 60_000,
-      maxBuffer: extra.maxBuffer ?? 64 * 1024 * 1024,
-      encoding: 'utf8',
-      env: {
-        PATH: process.env.PATH ?? '/usr/bin:/bin',
-        HOME: path.join(this.root, 'home'),
-        GIT_CONFIG_GLOBAL: '/dev/null',
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_ATTR_NOSYSTEM: '1',
-        GIT_TERMINAL_PROMPT: '0',
-        GIT_OPTIONAL_LOCKS: '0',
-        GIT_NO_REPLACE_OBJECTS: '1',
-        GIT_NO_LAZY_FETCH: '1',
-        LC_ALL: 'C',
-        ...(extra.ceiling && { GIT_CEILING_DIRECTORIES: extra.ceiling }),
-      },
-    }).then(result => result.stdout, (error: Error & { code?: number }) => {
-      throw Object.assign(new Error(`git ${args[0]} failed`), { cause: error, exitCode: error.code });
-    });
+  private git(args: string[], cwd: string, extra: { allowFile?: boolean; ceiling?: string; maxBuffer?: number } = {}): Promise<string> {
+    return runHostGit(args, { cwd, home: path.join(this.root, 'home'), ...extra });
   }
 
   /** Reads the source repository without modifying it: resolves the baseline and refuses what cannot be copied faithfully. */
@@ -644,8 +723,8 @@ export class ManagedWorkCopies {
     try {
       await mkdir(gitDir, { recursive: true, mode: 0o700 });
       const sources = await buildTrustedGitDirectory(directory, gitDir, commit);
-      const trusted: TrustedGit = { gitDir, workTree: directory };
-      const run = (args: string[], options: { maxBuffer?: number } = {}) => this.git(args, holder, { ...options, trusted });
+      const run = (args: string[], options: { maxBuffer?: number } = {}) =>
+        this.trustedGit.run({ args, gitDir, workTree: directory, holder, ...options });
       const head = (await run([ 'rev-parse', '--verify', 'HEAD^{commit}' ])).trim();
       // For a submodule entry in the index, git starts another git inside that directory, which would read the
       // task's own config there. No such entry may reach the index; a copy with one is kept for the owner.
@@ -699,16 +778,15 @@ export class ManagedWorkCopies {
   }
 }
 
-interface TrustedGit {
-  gitDir: string;
-  workTree: string;
-}
-
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
 const MAX_ENTRIES = 100_000;
 const MAX_METADATA_FILES = 20_000;
 const SHA_PATTERN = /[0-9a-f]{40}(?:[0-9a-f]{24})?/gu;
+
+function oneLine(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f]+/gu, ' ').trim().slice(0, 200) || 'a task';
+}
 
 function checkFailed(): never {
   throw new Error('The work copy metadata cannot be trusted');

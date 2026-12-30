@@ -16,7 +16,10 @@ export type WorkCopyErrorCode =
   | 'invalid_transition'
   | 'storage_unsafe'
   | 'fingerprint_mismatch'
-  | 'interrupted';
+  | 'interrupted'
+  | 'check_failed'
+  | 'save_failed'
+  | 'unsaved_refs';
 
 /**
  * Errors carry a class code and a safe description only. Local paths, git output and
