@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { ConflictHttpError } from '@solid/community-server';
+import { ConflictHttpError } from '@solid/community-server/dist/util/errors/ConflictHttpError';
 
 export interface FencingLease {
   readonly resourceKey: string;

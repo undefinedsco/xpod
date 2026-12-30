@@ -3,7 +3,7 @@ import { DataFactory, termToId } from 'n3';
 import type { Quad, Term } from '@rdfjs/types';
 import type { PGlite } from '@electric-sql/pglite';
 import { openPglite } from '../database/pglite';
-import { ConflictHttpError } from '@solid/community-server';
+import { ConflictHttpError } from '@solid/community-server/dist/util/errors/ConflictHttpError';
 import { assertActiveFencingLeases } from '../locking/FencingToken';
 import { getLoggerFor } from 'global-logger-factory';
 import { getSharedPool, releaseSharedPool } from '../database/PostgresPoolManager';
