@@ -1,7 +1,7 @@
 import { open, readdir, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { defaultAntigravityAppBrainRoots, defaultAntigravityCliBrainRoots } from '../continue.js';
+import { defaultAntigravityAppBrainRoots, defaultAntigravityCliBrainRoots, isPathInsideRoots } from '../continue.js';
 import {
   asNonEmptyString,
   finalizeSession,
@@ -194,9 +194,11 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
 
   async scan(options: HostHarnessScanOptions): Promise<HostHarnessSessionSummary[]> {
     const homeDir = resolveHomeDir(options);
+    const cliBrainRoots = defaultAntigravityCliBrainRoots(homeDir);
+    const appBrainRoots = defaultAntigravityAppBrainRoots(homeDir);
     const brainDirs = [
-      ...defaultAntigravityCliBrainRoots(homeDir),
-      ...defaultAntigravityAppBrainRoots(homeDir),
+      ...cliBrainRoots,
+      ...appBrainRoots,
     ];
     const titleById = await loadAntigravityTitleIndex(homeDir);
 
@@ -242,7 +244,7 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
     for (const candidate of capped) {
       if (results.length >= limit) break;
       if (await isLikelySubagentTranscript(candidate.path, candidate.size)) continue;
-      const summary = await this.parseFile(candidate.sessionId, candidate.path, candidate.mtimeMs, maxBytes, options, titleById);
+      const summary = await this.parseFile(candidate.sessionId, candidate.path, candidate.mtimeMs, maxBytes, options, titleById, cliBrainRoots, appBrainRoots);
       if (!summary) continue;
       if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
       results.push(summary);
@@ -258,6 +260,8 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
     maxBytes: number,
     options: HostHarnessScanOptions,
     titleById: ReadonlyMap<string, string>,
+    cliBrainRoots: readonly string[],
+    appBrainRoots: readonly string[],
   ): Promise<HostHarnessSessionSummary | null> {
     const { headText, tailText } = await readBoundedJsonl(filePath, maxBytes);
     const records = [...parseJsonLines(headText), ...parseJsonLines(tailText)];
@@ -321,6 +325,8 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
 
     if (!messages.some((message) => message.role === 'user')) return null;
 
+    const isAppOnly = isPathInsideRoots(filePath, appBrainRoots) && !isPathInsideRoots(filePath, cliBrainRoots);
+
     return finalizeSession({
       harnessId: this.id,
       harnessName: this.displayName,
@@ -328,7 +334,9 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
       title: titleById.get(sessionId),
       model,
       sourcePath: filePath,
-      resumable: this.resumable,
+      resumable: !isAppOnly,
+      canTakeover: !isAppOnly,
+      canFork: true,
       executorId: this.executorId,
       createdAt,
       updatedAt,
