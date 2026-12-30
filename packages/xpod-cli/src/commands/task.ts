@@ -32,6 +32,8 @@ interface TaskDispatchArgs extends TaskBaseArgs {
   supersedes?: string;
   'context-ref'?: string[];
   workspace?: string;
+  repository?: string;
+  base?: string;
   model?: string;
   runner?: string;
   'execution-device'?: string;
@@ -74,6 +76,10 @@ export interface TaskDispatchClientInput {
   supersedesTaskId?: string;
   contextRefs?: string[];
   workspace?: string;
+  /** The shared repository resource the task works in. It replaces `workspace`: the device makes its own copy. */
+  repository?: string;
+  /** The branch or commit the copy starts from; the repository's current HEAD when absent. */
+  baseRef?: string;
   model?: string;
   runner?: string;
   executionDeviceId?: string;
@@ -130,7 +136,41 @@ function extractTaskFragmentKey(rawTaskId: string): string {
   return fragment;
 }
 
+/** A branch name or commit as a device accepts it; the device checks it again against the repository. */
+const BASE_REF_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9._/+@-]{0,199}$/u;
+
+/**
+ * `Task.workspace` is required by the shared model and names where the work happens. A task with a repository
+ * has no directory to name, so its workspace is the repository resource itself: the device finds the real
+ * directory in its own registration and never reads one from the task.
+ */
+function repositoryFields(input: TaskDispatchClientInput): { workspace?: string; repository?: string; baseRef?: string } {
+  const repository = input.repository?.trim();
+  const baseRef = input.baseRef?.trim();
+  if (!repository) {
+    if (baseRef) throw new CliCommandError('invalid_argument', '--base needs --repository', 2);
+    return { workspace: input.workspace?.trim() };
+  }
+  if (input.workspace?.trim()) {
+    throw new CliCommandError('invalid_argument', 'Give --repository or --workspace, not both: a repository task gets its own copy', 2);
+  }
+  let url: URL;
+  try {
+    url = new URL(repository);
+  } catch {
+    throw new CliCommandError('invalid_argument', `Invalid repository IRI: ${repository}`, 2);
+  }
+  if (!/^https?:$/u.test(url.protocol) || url.username || url.password || url.hash || url.href !== repository) {
+    throw new CliCommandError('invalid_argument', `Invalid repository IRI: ${repository}`, 2);
+  }
+  if (baseRef && (!BASE_REF_PATTERN.test(baseRef) || /\.\.|@\{|\/\/|\/$|\.$|\.lock$/u.test(baseRef))) {
+    throw new CliCommandError('invalid_argument', `Invalid base branch or commit: ${baseRef}`, 2);
+  }
+  return { workspace: repository, repository, ...(baseRef && { baseRef }) };
+}
+
 export function buildTaskDispatchSparqlUpdate(input: TaskDispatchClientInput): string {
+  const { workspace, repository, baseRef } = repositoryFields(input);
   const suffix = randomUUID().replace(/-/gu, '').slice(0, 12);
   const taskSubject = `<#task-${suffix}>`;
   const metaSubject = `<#task-${suffix}-meta>`;
@@ -148,8 +188,14 @@ export function buildTaskDispatchSparqlUpdate(input: TaskDispatchClientInput): s
   if (input.title?.trim()) {
     taskPredicates.push(`dcterms:title ${formatSparqlLiteral(input.title.trim())}`);
   }
-  if (input.workspace?.trim()) {
-    taskPredicates.push(`udfs:workspace ${formatSparqlIriOrLiteral(input.workspace.trim())}`);
+  if (workspace) {
+    taskPredicates.push(`udfs:workspace ${formatSparqlIriOrLiteral(workspace)}`);
+  }
+  if (repository) {
+    taskPredicates.push(`udfs:repository <${repository}>`);
+  }
+  if (baseRef) {
+    taskPredicates.push(`udfs:baseRef ${formatSparqlLiteral(baseRef)}`);
   }
 
   const metaPredicates: string[] = [];
@@ -274,7 +320,7 @@ export async function executeTaskCancelCommand(
 
 const dispatchCommand: CommandModule<object, TaskDispatchArgs> = {
   command: 'dispatch',
-  describe: 'Dispatch a worker task via SPARQL UPDATE PATCH <podUrl>/.data/task/index.ttl',
+  describe: 'Offer a task through your Pod: SPARQL UPDATE PATCH <podUrl>/.data/task/index.ttl (an xpod worker on the executing device takes it)',
   builder: (yargs) =>
     taskOptions<TaskDispatchArgs>(yargs)
       .option('instruction', {
@@ -312,7 +358,15 @@ const dispatchCommand: CommandModule<object, TaskDispatchArgs> = {
       })
       .option('workspace', {
         type: 'string',
-        description: 'Optional workspace reference URI override',
+        description: 'Optional workspace reference URI override (not with --repository)',
+      })
+      .option('repository', {
+        type: 'string',
+        description: 'Repository resource IRI registered on the executing device (xpod worker repo add); the device makes a copy for this task',
+      })
+      .option('base', {
+        type: 'string',
+        description: 'Branch or commit the copy starts from (with --repository; the repository HEAD when omitted)',
       })
       .option('model', {
         type: 'string',
@@ -355,6 +409,8 @@ const dispatchCommand: CommandModule<object, TaskDispatchArgs> = {
         supersedesTaskId: argv.supersedes,
         contextRefs: toStringList(argv['context-ref']),
         workspace: argv.workspace,
+        repository: argv.repository,
+        baseRef: argv.base,
         model: argv.model,
         runner: argv.runner,
         executionDeviceId: argv['execution-device'],

@@ -379,10 +379,13 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
         deviceId,
         resolvePod: authority.resolveKnown,
         taskCredentials,
+        podGrants: taskStore,
       });
       if (review) {
         localAcpInstallation = await createReviewedAcpInstallation({
           ...review,
+          // A supplied review reads the owner's grants from the same Pod as the approved one.
+          podGrants: review.podGrants ?? taskStore,
           storageRoot: nativeAcpRuntimeRoot(dataDir),
         });
       }

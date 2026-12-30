@@ -57,6 +57,7 @@ Claude 执行器与“Anthropic API 模型由 pi 执行”是两条不同路径�
   - 共用登录依靠 `CLAUDE_SECURESTORAGE_CONFIG_DIR`，它决定 Claude 的钥匙串条目、凭据文件和刷新锁的位置。macOS 沙箱内没有可用的登录钥匙串，登录因此存为该私有目录下的凭据文件。该变量在 Claude Code 2.1.308 中核实，官方文档尚未收录；换用新版本时须重新核实，失效的表现是每个目录又各自要求登录。
   - 任一批准目录中的任务都能读写这份登录，因此只在同一用户内共用。旧版按目录保存的登录不迁移，升级后重新登录一次。
 - 设备不运行本机 Xpod 服务时，由 `xpod worker` 接任务并启动同一执行器，见[模块分发规范](module-distribution.md#不运行本机服务只接任务xpod-worker)。
+- **按任务自动准备工作副本**（2026-12-29 用户同意的设计，已实现，见[Worker 工作区与权限](worker-workspace-and-permissions.md)）：任务引用仓库资源和基线（`Task.repository`、`Task.baseRef`）而不写本机路径，设备主人用 `xpod worker repo add` 登记来源目录、允许的 harness 和设备上限。worker 为每个任务建一份独立副本（固定提交，不共享对象，不用 git worktree），以副本为工作目录启动执行器，结束后把改动存成来源仓库里的新分支 `xpod/<任务名>`，再按规则回收。这一层对所有执行器相同，不按执行器名分支：副本目录只来自 worker 自己登记的副本，不来自任务里的任何路径；执行器照常经审核的启动路径、审批桥和系统沙箱运行，判断 Pod 授权时的对象改为仓库 IRI，设备上限取自仓库登记。同一仓库的不同任务各用各的副本，工作区锁按副本分别计。准备命令只来自本机登记，在系统沙箱里运行（见[模块分发规范](module-distribution.md#不运行本机服务只接任务xpod-worker)）。Pi 走自己的运行时，不经这条路径。
 - 实施时先核对已有原生会话和用户授权；普通已授权登录不重复索取确认，只有缺少必要用户操作、需要接受新协议或扩大权限时才按相应动作要求处理。
 
 ### 3.2.1 DeepSeek Harness（dsh）
@@ -107,9 +108,21 @@ Codex 通过 [codex-acp](https://github.com/agentclientprotocol/codex-acp) 接�
   3. **ACP 协商的文件能力**：根目录限制在工作区。
 - 所在平台无法提供第 1 层时，该执行器不能标为 verified，只能在用户明确知情同意后以“无隔离”状态运行，界面持续显示该状态；不得以第 2、3 层代替第 1 层宣称已隔离。
 - 权限取官方客户端原生策略与 Xpod 策略的交集；默认不 bypass、不 auto-approve、不因“无人值守”自动放行。权限请求进入现有审批并表现为 `waiting_input`，批准前不执行工具，拒绝或超时不重放工具。
-- **机主声明的常规范围（不默认放行）**。机主可以在设备审批文件（`native-acp-review.json`，与 agy/claude/codex/dsh 执行器审批同一来源）的某个已批准工作区条目上加可选的 `routine` 声明。只有同时满足以下两点，范围内的请求才由 [`RoutineWorkspaceApprovals`](../src/api/runs/RoutineWorkspaceApprovals.ts) 直接回复 `allow_once`，其余请求原样进入审批：
-  1. 该工作区声明了 `routine`；没有声明时行为与以前完全一致，全部走审批。
-  2. 执行器进程由 `AgentProcessSupervisor` 在 OS 沙箱中启动，且启动前的运行时探测已证实边界（`isolation: os-sandbox`、`verifiedBy: runtime-probe`，探测执行、工作区可写、沙箱外金丝雀文件不可读不可写）。`AcpAgentRuntime` 据此给权限请求打上 `outerSandbox` 标记；不经监督器启动或证据不全时不打标记，也不放行。
+- **设备上限加 Pod 授权（不默认放行）**。机主可以在设备审批文件（`native-acp-review.json`，与 agy/claude/codex/dsh 执行器审批同一来源）的某个已批准工作区条目上加可选的 `routine` 声明。**`routine` 只是这台设备的上限，自己不再放行任何操作。** 范围内的请求只有同时满足以下全部条件，才由 [`RoutineWorkspaceApprovals`](../src/api/runs/RoutineWorkspaceApprovals.ts) 直接回复 `allow_once`，任一条不满足都原样进入审批；判断只看操作，所有 ACP harness 相同：
+  1. 程序硬边界：联网、安装依赖、`git` 写操作、工作区外读写永远询问。
+  2. 设备上限：该工作区声明了 `routine` 且覆盖该操作；没有声明时全部走审批。
+  3. Pod 授权：所有者自己的 Pod 里有覆盖该操作的 `grantResource`（见下）。没有 Pod 授权时，声明了 `routine` 也询问，不保留回退。
+  4. 任务限制：`ownedPaths`、只读角色在外层先行拒绝，只会收窄。
+  5. 执行器进程由 `AgentProcessSupervisor` 在 OS 沙箱中启动，且启动前的运行时探测已证实边界（`isolation: os-sandbox`、`verifiedBy: runtime-probe`，探测执行、工作区可写、沙箱外金丝雀文件不可读不可写）。`AcpAgentRuntime` 据此给权限请求打上 `outerSandbox` 标记；不经监督器启动或证据不全时不打标记，也不放行。
+
+  Pod 授权（[`WorkerPodGrants`](../src/api/runs/WorkerPodGrants.ts)）：经 drizzle-solid 以所有者自己的上下文读取 `settings/autonomy/grants/`，匹配规则如下。
+  - `effect` 为 `allow`、未撤销（`revokedAt` 为空）、`decisionBy` 是该 Pod 所有者、`decisionRole` 为 `human`；存在匹配的未撤销 `deny`（不论谁决定）一律不放行。
+  - `action`：`odrl:read`（对应 `workspaceRead`、`readCommand`）、`odrl:modify`（`workspaceWrite`）、`udfs:testAction`（`testCommand`）；一行命令含多类操作时每类都要有授权。`superagentControl` 不属于这三类，仍只由设备上限决定（保持原行为）。
+  - `target`：任务引用的仓库 IRI；任务还没有仓库引用时用工作区 IRI。只做精确匹配，不做前缀或容器包含。
+  - `riskCeiling`：读风险为 `low`，编辑与测试为 `medium`；上限低于操作风险或取值不识别时不匹配，缺省视为无上限。
+  - 决策模型不参与这三类操作。
+  - 时效：读取结果最多缓存 60 秒（按所有者、Pod、设备隔离，并发共用一次读取），撤销最迟 60 秒内恢复询问；读取失败、超时（10 秒）或无法解析按没有授权处理，不沿用过期缓存。
+  - 审计：每次自动放行记录规则、授权 IRI 和工具调用 id，不记录参数和本机路径。
 
   声明格式（封闭结构，未知字段、类型错误、程序不认识的命令都会使整份审批文件解析失败）：
 
@@ -132,7 +145,7 @@ Codex 通过 [codex-acp](https://github.com/agentclientprotocol/codex-acp) 接�
   - `workspaceRead`：读取工作区，以及执行器自己的临时目录（原生会话目录下的 `tmp/`，用于读回被截断的工具输出）。
   - `readCommands`：从程序内置的只读命令集合（`ROUTINE_WORKSPACE_OPERATIONS.readCommands` 与 `versionCommands`）中选用；机主只能收窄，不能加入集合外的命令。一行命令里的每条命令都必须被选中。
   - `testCommands`：从程序内置的测试命令中选用，目前是 `vitest run` 和 `tsc --noEmit`，且只认工作区自身 `node_modules/.bin` 下的程序。
-  - `superagentControl`：`xpod superagent …`、`xpod task dispatch`、`xpod report submit`，带 `--url`、`--pod-url`、`--workspace` 时不算。
+  - `superagentControl`：`xpod superagent …`、`xpod task dispatch`、`xpod report submit`，带 `--url`、`--pod-url`、`--workspace`、`--repository` 时不算。
   - 修改后的声明在服务下次加载审批文件后生效；运行中途改动不会扩大放行范围，期间按“未声明”处理。
 
   程序侧的硬性边界不受声明影响，始终进入审批：联网、安装依赖、`git` 写操作（commit/push/fetch/checkout 等）、工作区外读写、经链接逃逸、未知工具或命令，以及命令行里的变量展开、命令替换、文件重定向、通配符、环境变量前缀。命令行只接受引号、管道、`&&`/`||`/`;` 以及 `2>&1`、`>/dev/null`。`cd` 只接受一个不以 `-` 开头、确实存在的工作区目录，同一行只能用 `&&`/`|` 连接，且 `cd` 本身不在管道中，保证算出的工作目录与 shell 实际所在目录一致。递归读取时跟随链接的选项（grep `-R`、rg `-L`/`--follow`、find `-L`/`-H`/`-follow`、ls `-L`、递归 diff）按命令声明拒绝。
