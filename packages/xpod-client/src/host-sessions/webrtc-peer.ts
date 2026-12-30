@@ -14,6 +14,7 @@ import { executeReadMessagesJob } from './worker.js';
 export const WEBRTC_DATACHANNEL_LABEL = 'xpod-host-rpc';
 export const DEFAULT_WEBRTC_CHUNK_BYTES = 48 * 1024;
 export const DEFAULT_WEBRTC_MAX_CHUNKS = 256;
+export const DEFAULT_WEBRTC_MAX_PENDING_ASSEMBLIES = 32;
 export const DEFAULT_WEBRTC_MAX_MESSAGE_BYTES = 12 * 1024 * 1024;
 export const DEFAULT_WEBRTC_REASSEMBLY_TTL_MS = 30_000;
 export const DEFAULT_WEBRTC_IDLE_TIMEOUT_MS = 5 * 60_000;
@@ -100,23 +101,24 @@ export type HostRpcWireMessage =
   | HostRpcChunkEnvelope;
 
 /**
- * Splits a JSON string into UTF-8 byte-bounded chunks without splitting
- * multi-byte UTF-8 sequences (safe for CJK and emoji payloads).
+ * Splits a JSON string into chunks whose JSON-escaped UTF-8 byte length fits
+ * within `maxEscapedBytes` without splitting multi-byte code points (safe for
+ * quotes, backslashes, newlines, CJK, and emoji payloads).
  */
-function splitUtf8Safe(text: string, maxBytes: number): string[] {
+function splitJsonEscapedUtf8Safe(text: string, maxEscapedBytes: number): string[] {
   const chunks: string[] = [];
   let current = '';
-  let currentBytes = 0;
+  let currentEscapedBytes = 0;
 
   for (const char of text) {
-    const charBytes = Buffer.byteLength(char, 'utf8');
-    if (currentBytes > 0 && currentBytes + charBytes > maxBytes) {
+    const escapedBytes = Buffer.byteLength(JSON.stringify(char).slice(1, -1), 'utf8');
+    if (currentEscapedBytes > 0 && currentEscapedBytes + escapedBytes > maxEscapedBytes) {
       chunks.push(current);
       current = char;
-      currentBytes = charBytes;
+      currentEscapedBytes = escapedBytes;
     } else {
       current += char;
-      currentBytes += charBytes;
+      currentEscapedBytes += escapedBytes;
     }
   }
   if (current.length > 0 || chunks.length === 0) {
@@ -127,7 +129,8 @@ function splitUtf8Safe(text: string, maxBytes: number): string[] {
 
 /**
  * Encodes a JSON RPC message into one raw JSON string when <= `maxChunkBytes`,
- * or an ordered sequence of symmetric `chunk` envelopes when larger.
+ * or an ordered sequence of symmetric `chunk` envelopes whose final serialized
+ * UTF-8 byte length is strictly <= `maxChunkBytes`.
  */
 export function encodeDataChannelFrames(
   message: HostRpcDataChannelRequest | HostRpcDataChannelResponse,
@@ -138,7 +141,19 @@ export function encodeDataChannelFrames(
     return [serialized];
   }
   const safeBudget = Math.max(1024, maxChunkBytes);
-  const parts = splitUtf8Safe(serialized, safeBudget);
+  // Reserve enough overhead for up to max chunks digits so final envelope stays <= safeBudget.
+  const envelopeOverhead = Buffer.byteLength(
+    JSON.stringify({
+      type: 'chunk',
+      id: message.id,
+      seq: DEFAULT_WEBRTC_MAX_CHUNKS,
+      total: DEFAULT_WEBRTC_MAX_CHUNKS,
+      data: '',
+    } satisfies HostRpcChunkEnvelope),
+    'utf8',
+  );
+  const dataBudget = Math.max(128, safeBudget - envelopeOverhead);
+  const parts = splitJsonEscapedUtf8Safe(serialized, dataBudget);
   const total = parts.length;
   return parts.map((data, seq) => JSON.stringify({
     type: 'chunk',
@@ -163,17 +178,20 @@ interface PendingAssembly {
 export class DataChannelFrameAssembler {
   private readonly pending = new Map<string, PendingAssembly>();
   private readonly maxChunks: number;
+  private readonly maxPendingAssemblies: number;
   private readonly maxMessageBytes: number;
   private readonly ttlMs: number;
   private readonly now: () => number;
 
   constructor(options: {
     maxChunks?: number;
+    maxPendingAssemblies?: number;
     maxMessageBytes?: number;
     ttlMs?: number;
     now?: () => number;
   } = {}) {
     this.maxChunks = options.maxChunks ?? DEFAULT_WEBRTC_MAX_CHUNKS;
+    this.maxPendingAssemblies = options.maxPendingAssemblies ?? DEFAULT_WEBRTC_MAX_PENDING_ASSEMBLIES;
     this.maxMessageBytes = options.maxMessageBytes ?? DEFAULT_WEBRTC_MAX_MESSAGE_BYTES;
     this.ttlMs = options.ttlMs ?? DEFAULT_WEBRTC_REASSEMBLY_TTL_MS;
     this.now = options.now ?? (() => Date.now());
@@ -205,6 +223,9 @@ export class DataChannelFrameAssembler {
     const dataBytes = Buffer.byteLength(data, 'utf8');
     let state = this.pending.get(id);
     if (!state) {
+      if (this.pending.size >= this.maxPendingAssemblies) {
+        throw new Error('Too many concurrent DataChannel chunk assemblies');
+      }
       state = {
         total,
         parts: new Array<string | undefined>(total),
@@ -303,8 +324,13 @@ let cachedWeriftPromise: Promise<WeriftModule> | undefined;
 
 async function defaultLoadWerift(): Promise<WeriftModule> {
   if (!cachedWeriftPromise) {
-    // Dynamic import keeps werift completely lazy — never loaded on startup or when unused.
-    cachedWeriftPromise = import('werift') as unknown as Promise<WeriftModule>;
+    // Dynamic specifier keeps werift optional for standalone CLI builds where
+    // the peerDependency is absent, while still keeping it lazy and external.
+    const moduleName = 'werift';
+    cachedWeriftPromise = (import(moduleName) as unknown as Promise<WeriftModule>).catch((error) => {
+      cachedWeriftPromise = undefined;
+      throw error;
+    });
   }
   return cachedWeriftPromise;
 }
@@ -624,7 +650,7 @@ export class HostWebRtcPeerManager {
           id,
           ok: false,
           error: {
-            code: 'execution_failed',
+            code: execResult.code || 'execution_failed',
             message: redactSecrets(execResult.message),
           },
         };

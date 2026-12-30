@@ -317,7 +317,7 @@ describe('HostWebRtcPeerManager loopback E2E', () => {
     const frames = encodeDataChannelFrames(payload);
     expect(frames.length).toBeGreaterThan(1);
     for (const frame of frames) {
-      expect(Buffer.byteLength(frame, 'utf8')).toBeLessThanOrEqual(48 * 1024 + 256);
+      expect(Buffer.byteLength(frame, 'utf8')).toBeLessThanOrEqual(48 * 1024);
     }
 
     const assembler = new DataChannelFrameAssembler();
@@ -326,6 +326,81 @@ describe('HostWebRtcPeerManager loopback E2E', () => {
       decoded = assembler.push(frame);
     }
     expect(decoded).toEqual(payload);
+  });
+
+  it('keeps JSON-escaped worst-case chunk envelopes strictly <= 48 KiB and caps pending assemblies', () => {
+    const worstCase: HostRpcDataChannelResponse = {
+      type: 'rpc_response',
+      id: 'req_escape_1',
+      ok: true,
+      result: {
+        messages: [{
+          key: 'm1',
+          role: 'assistant',
+          // Quotes, backslashes, and newlines double under JSON.stringify.
+          content: '"\\\n'.repeat(20_000),
+          createdAt: '2026-12-30T00:00:00.000Z',
+        }],
+        nextCursor: null,
+        hasMore: false,
+      },
+    };
+    const frames = encodeDataChannelFrames(worstCase);
+    expect(frames.length).toBeGreaterThan(2);
+    for (const frame of frames) {
+      expect(Buffer.byteLength(frame, 'utf8')).toBeLessThanOrEqual(48 * 1024);
+    }
+    const assembler = new DataChannelFrameAssembler({ maxPendingAssemblies: 2 });
+    let decoded: unknown;
+    for (const frame of frames) {
+      decoded = assembler.push(frame);
+    }
+    expect(decoded).toEqual(worstCase);
+
+    assembler.push(JSON.stringify({ type: 'chunk', id: 'a', seq: 0, total: 2, data: 'x' }));
+    assembler.push(JSON.stringify({ type: 'chunk', id: 'b', seq: 0, total: 2, data: 'y' }));
+    expect(() => assembler.push(JSON.stringify({ type: 'chunk', id: 'c', seq: 0, total: 2, data: 'z' })))
+      .toThrow(/Too many concurrent/i);
+  });
+
+  it('exposes webrtcSupported on GET /api/host-sessions from broker heartbeat state', async () => {
+    const broker = new HostSessionContinueBroker();
+    const { server, routes } = createMockServer();
+    const dataPlane = {
+      listSessions: vi.fn(async () => ({
+        podUrl: alicePod,
+        storage: 'catalog' as const,
+        sessions: [
+          { deviceId, sessionKey: 's1', deviceOnline: true },
+          { deviceId: 'dev_legacy', sessionKey: 's2', deviceOnline: false },
+        ],
+      })),
+    } as any;
+    registerHostSessionRoutes(server, { broker, dataPlane });
+
+    const beforeRes = createResponse();
+    await routes.get('GET /api/host-sessions')!(
+      createRequest('/api/host-sessions', undefined, { type: 'solid', webId: alice }),
+      beforeRes.response,
+      {},
+    );
+    expect(beforeRes.body().sessions).toEqual([
+      expect.objectContaining({ deviceId, webrtcSupported: false }),
+      expect.objectContaining({ deviceId: 'dev_legacy', webrtcSupported: false }),
+    ]);
+
+    await broker.waitForNextJob({ deviceId, waitMs: 0, webrtcSupported: true });
+    const afterRes = createResponse();
+    await routes.get('GET /api/host-sessions')!(
+      createRequest('/api/host-sessions', undefined, { type: 'solid', webId: alice }),
+      afterRes.response,
+      {},
+    );
+    expect(afterRes.body().sessions).toEqual([
+      expect.objectContaining({ deviceId, webrtcSupported: true }),
+      expect.objectContaining({ deviceId: 'dev_legacy', webrtcSupported: false }),
+    ]);
+    broker.close();
   });
 
   it('completes real werift DataChannel exchange with >48 KiB chunking, secret redaction, max-peer cap, and idle close', async () => {

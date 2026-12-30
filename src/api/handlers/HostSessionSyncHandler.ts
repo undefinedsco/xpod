@@ -247,7 +247,19 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
     const rawLimit = url.searchParams.get('limit');
     const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
     if (options.dataPlane) {
-      return { payload: await options.dataPlane.listSessions(context, { harness, host, device, limit }) };
+      const result = await options.dataPlane.listSessions(context, { harness, host, device, limit });
+      const broker = options.broker;
+      return {
+        payload: broker
+          ? {
+            ...result,
+            sessions: result.sessions.map((session) => ({
+              ...session,
+              webrtcSupported: broker.isDeviceWebRtcSupported(session.deviceId),
+            })),
+          }
+          : result,
+      };
     }
     if (!options.service) {
       throw Object.assign(new Error('Host session sync service is not configured'), { statusCode: 503 });
@@ -404,12 +416,21 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
         ) {
           const signalId = typeof job.nativeSessionId === 'string' ? job.nativeSessionId : '';
           if (signalId) {
-            options.webrtcSignaling.recordAnswer({
-              signalId,
-              ownerWebId: job.ownerWebId,
-              deviceId,
-              answer: outcome.answer,
-            });
+            try {
+              options.webrtcSignaling.recordAnswer({
+                signalId,
+                ownerWebId: job.ownerWebId,
+                deviceId,
+                answer: outcome.answer,
+              });
+            } catch (error) {
+              const code = (error as { code?: string })?.code;
+              if (code === 'signal_not_found') {
+                sendJson(response, 200, { job, signalExpired: true }, { 'Cache-Control': 'no-store' });
+                return;
+              }
+              throw error;
+            }
           }
         }
 
