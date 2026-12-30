@@ -219,23 +219,24 @@ export class InstalledAcpDevices {
   public async readSessionHistory(runId: string, owner: Pick<RunProjectionScope, 'webId' | 'podIri'>,
     requestSignal: AbortSignal): Promise<AcpSessionHistoryReadResult> {
     const { installation } = this.options;
-    if (!installation.readSessionHistory) return { status: 'unsupported', items: [] };
+    if (!installation.readSessionHistory) return { status: 'unsupported', items: [], reason: 'this installation does not read conversation history' };
     const signal = AbortSignal.any([requestSignal, this.controller.signal]);
     const scope = { ...owner, deviceId: this.options.deviceId };
     // Startup restores existing writers. A history GET must never enroll a scope,
     // recover a queue, or trigger execution just to look up a conversation.
-    if (!await this.resolveContext(scope, signal)) return { status: 'unavailable', items: [] };
+    if (!await this.resolveContext(scope, signal)) return { status: 'unavailable', items: [], reason: 'the owner login does not open this device scope' };
+    // A scope that startup has not restored yet reads as temporarily unavailable, not as a missing conversation.
     const device = await this.devices.get(runExecutionScopeKey(scope));
-    if (!device) return { status: 'unavailable', items: [] };
+    if (!device) return { status: 'unavailable', items: [], reason: 'the device has not restored this scope yet' };
     const binding = device.findNativeHistoryBinding(runId, scope);
-    if (!binding) return { status: 'missing', items: [] };
+    if (!binding) return { status: 'missing', items: [], reason: 'this device has no conversation recorded for the run' };
     const input = { ...binding, signal };
     const verify = installation.verifyExecution;
-    if (!verify || !await verify(input)) return { status: 'unavailable', items: [] };
+    if (!verify || !await verify(input)) return { status: 'unavailable', items: [], reason: 'the approved workspace is not verified on this device' };
     signal.throwIfAborted();
     const { status, items, reason } = await installation.readSessionHistory(input);
     if (!await verify(input) || !await this.resolveContext(scope, signal)) {
-      return { status: 'unavailable', items: [] };
+      return { status: 'unavailable', items: [], reason: 'the device scope changed during the read' };
     }
     signal.throwIfAborted();
     // The accepted Run owns this reason independently of native history replay.

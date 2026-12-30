@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import Redis from 'ioredis';
 import { describe, expect, it, vi } from 'vitest';
-import { UrlAwareRedisLocker } from '../../src/storage/locking/UrlAwareRedisLocker';
+import { DEFAULT_WRITER_LEASE_TTL_MS, UrlAwareRedisLocker } from '../../src/storage/locking/UrlAwareRedisLocker';
 
 const redisUrl = process.env.XPOD_AGENT_DIRECTORY_TEST_REDIS_URL;
 
@@ -61,7 +61,9 @@ describe.skipIf(!redisUrl)('Candidate Redis lock ownership', () => {
       await second.initialize();
       await expect(second.withWriteLock(id, async () => undefined)).rejects.toThrow('acquisition exhausted');
       const key = `${namespace}__XPOD_OWNER_LOCK__rw:${id.path}`;
-      expect(await observer.ttl(key)).toBe(-1);
+      const ttl = await observer.ttl(key);
+      expect(ttl).toBeGreaterThan(0);
+      expect(ttl).toBeLessThanOrEqual(DEFAULT_WRITER_LEASE_TTL_MS / 1000);
       await second.finalize();
       expect(await observer.hlen(key)).toBe(1);
     } finally {

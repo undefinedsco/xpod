@@ -5,9 +5,13 @@ import {
   defaultPiSessionRoots,
   executeContinuation,
   type ContinueCommandRunner,
+  type ContinueMode,
   type HostHarnessContinuationRegistry,
+  type HostSessionActionCapabilities,
 } from './continue.js';
 import { redactSecrets } from './redaction.js';
+import { createDefaultScannerRegistry, type HostHarnessScannerRegistry } from './registry.js';
+import type { HostHarnessSessionMessage } from './types.js';
 
 const DEVICE_JOBS_NEXT_PATH = '/api/host-sessions/device/jobs/next';
 const DEVICE_JOBS_BASE_PATH = '/api/host-sessions/device/jobs';
@@ -22,8 +26,25 @@ export type HostSessionWorkerAuth =
   | { type: 'solid'; token: string; podUrl?: string }
   | { type: 'node'; nodeToken: string };
 
+export type HostSessionJobOp = 'continue' | 'read_messages';
+
+export interface ReadMessagesJobRequest {
+  threadId: string;
+  threadIri: string;
+  chatIri: string;
+  harnessId: string;
+  harnessName: string;
+  nativeSessionId: string;
+  deviceId: string;
+  hostId: string;
+  sourcePath?: string;
+  afterCursor?: string;
+  limit?: number;
+}
+
 export interface ClaimedContinuationJob {
   jobId: string;
+  op?: HostSessionJobOp;
   claimToken: string;
   ownerWebId: string;
   podUrl: string;
@@ -39,19 +60,22 @@ export interface ClaimedContinuationJob {
     deviceId: string;
     hostId: string;
     executorId?: string;
-    mode: 'resume' | 'fork';
-    prompt: string;
+    mode?: ContinueMode;
+    prompt?: string;
     handoffContext?: string;
     cwd?: string;
     sourcePath?: string;
+    afterCursor?: string;
+    limit?: number;
   };
 }
 
 export interface HostSessionWorkerJobEvent {
   jobId: string;
+  op?: HostSessionJobOp;
   harnessId: string;
   nativeSessionId: string;
-  mode: 'resume' | 'fork';
+  mode?: ContinueMode;
   status: 'claimed' | 'completed' | 'busy' | 'failed';
   error?: string;
 }
@@ -77,6 +101,8 @@ export interface HostSessionContinueWorkerOptions {
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   continuationRegistry?: HostHarnessContinuationRegistry;
+  scannerRegistry?: HostHarnessScannerRegistry;
+  homeDir?: string;
   allowedSessionRoots?: readonly string[];
   runner?: ContinueCommandRunner;
   timeoutMs?: number;
@@ -174,10 +200,67 @@ function parseClaimedJob(raw: unknown): ClaimedContinuationJob | null {
   return candidate as ClaimedContinuationJob;
 }
 
+export interface ExecuteReadMessagesJobResult {
+  messages: HostHarnessSessionMessage[];
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+/**
+ * Executes an on-demand `read_messages` RPC directly against local host harness
+ * logs, slicing by cursor and redacting secrets locally before bytes leave the host.
+ */
+export async function executeReadMessagesJob(
+  request: Pick<ReadMessagesJobRequest, 'harnessId' | 'nativeSessionId' | 'afterCursor' | 'limit'>,
+  options: { scannerRegistry?: HostHarnessScannerRegistry; homeDir?: string } = {},
+): Promise<ExecuteReadMessagesJobResult> {
+  const scannerRegistry = options.scannerRegistry ?? createDefaultScannerRegistry();
+  const limit = Math.max(1, Math.min(200, Math.floor(request.limit ?? 50)));
+  const sessions = await scannerRegistry.scan({
+    homeDir: options.homeDir,
+    harnessIds: [ request.harnessId ],
+    withMessages: true,
+    maxMessages: 200,
+    limit: 100,
+  });
+  const target = sessions.find(
+    (s) => s.harnessId === request.harnessId && s.nativeSessionId === request.nativeSessionId,
+  );
+  if (!target || !Array.isArray(target.messages)) {
+    return { messages: [], nextCursor: null, hasMore: false };
+  }
+
+  const all = target.messages;
+  let startIndex = 0;
+  if (request.afterCursor) {
+    const cursorIndex = all.findIndex((msg) => msg.key === request.afterCursor);
+    if (cursorIndex >= 0) {
+      startIndex = cursorIndex + 1;
+    } else {
+      const numeric = Number.parseInt(request.afterCursor, 10);
+      if (Number.isFinite(numeric) && numeric >= 0 && String(numeric) === request.afterCursor) {
+        startIndex = numeric;
+      }
+    }
+  }
+
+  const slice = all.slice(startIndex, startIndex + limit).map((msg) => ({
+    key: msg.key,
+    role: msg.role,
+    content: redactSecrets(msg.content),
+    createdAt: msg.createdAt,
+    ...(msg.senderName ? { senderName: redactSecrets(msg.senderName) } : {}),
+  }));
+  const hasMore = startIndex + limit < all.length;
+  const nextCursor = hasMore && slice.length > 0 ? slice[slice.length - 1]!.key : null;
+  return { messages: slice, nextCursor, hasMore };
+}
+
 /**
  * Long-poll worker loop that pulls cross-device host session continuation jobs
  * from Cloud/Gateway (`GET /api/host-sessions/device/jobs/next`), executes them
- * locally via `executeContinuation()`, and reports results back with `claimToken`.
+ * locally via `executeContinuation()` (or `executeReadMessagesJob()` for
+ * `op: 'read_messages'`), and reports results back with `claimToken`.
  */
 export async function runHostSessionContinueWorkerLoop(
   options: HostSessionContinueWorkerOptions,
@@ -221,56 +304,95 @@ export async function runHostSessionContinueWorkerLoop(
 
   const dispatchJob = async (job: ClaimedContinuationJob): Promise<void> => {
     const req = job.request;
+    const op: HostSessionJobOp = job.op === 'read_messages' ? 'read_messages' : 'continue';
+    const mode: ContinueMode = req.mode ?? 'resume';
     options.onJobEvent?.({
       jobId: job.jobId,
+      op,
       harnessId: req.harnessId,
       nativeSessionId: req.nativeSessionId,
-      mode: req.mode,
+      ...(op === 'continue' ? { mode } : {}),
       status: 'claimed',
     });
 
     let outcome:
       | { ok: true; replyText: string; newNativeSessionId?: string; model?: string }
-      | { ok: false; code: 'session_busy'; message: string; sessionStatus: 'active'; suggestion: 'fork_or_wait' }
+      | { ok: true; messages: HostHarnessSessionMessage[]; nextCursor: string | null; hasMore: boolean }
+      | {
+        ok: false;
+        code: 'session_busy';
+        message: string;
+        sessionStatus: 'active';
+        suggestion: 'fork_or_wait';
+        capabilities: HostSessionActionCapabilities;
+      }
       | { ok: false; code: 'execution_failed'; message: string };
 
     try {
-      const execResult = await executeContinuation({
-        harnessId: req.harnessId,
-        nativeSessionId: req.nativeSessionId,
-        prompt: req.prompt,
-        mode: req.mode,
-        sourcePath: req.sourcePath,
-        cwd: req.cwd,
-        handoffContext: req.handoffContext,
-        activeWithinSeconds: job.activeWithinSeconds,
-        allowedSessionRoots: req.harnessId === 'pi' ? allowedSessionRoots : undefined,
-        timeoutMs: options.timeoutMs,
-        registry,
-        runner: options.runner,
-      });
-
-      if (execResult.ok) {
+      if (op === 'read_messages') {
+        const page = await executeReadMessagesJob(
+          {
+            harnessId: req.harnessId,
+            nativeSessionId: req.nativeSessionId,
+            afterCursor: req.afterCursor,
+            limit: req.limit,
+          },
+          { scannerRegistry: options.scannerRegistry, homeDir: options.homeDir },
+        );
         outcome = {
           ok: true,
-          replyText: redactSecrets(execResult.replyText),
-          ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
-          ...(execResult.model ? { model: execResult.model } : {}),
-        };
-      } else if (execResult.code === 'session_busy') {
-        outcome = {
-          ok: false,
-          code: 'session_busy',
-          sessionStatus: 'active',
-          suggestion: 'fork_or_wait',
-          message: redactSecrets(execResult.message),
+          messages: page.messages,
+          nextCursor: page.nextCursor,
+          hasMore: page.hasMore,
         };
       } else {
-        outcome = {
-          ok: false,
-          code: 'execution_failed',
-          message: redactSecrets(execResult.message),
-        };
+        const execResult = await executeContinuation({
+          harnessId: req.harnessId,
+          nativeSessionId: req.nativeSessionId,
+          prompt: req.prompt ?? '',
+          mode,
+          sourcePath: req.sourcePath,
+          cwd: req.cwd,
+          handoffContext: req.handoffContext,
+          activeWithinSeconds: job.activeWithinSeconds,
+          allowedSessionRoots: req.harnessId === 'pi' ? allowedSessionRoots : undefined,
+          timeoutMs: options.timeoutMs,
+          registry,
+          runner: options.runner,
+        });
+
+        if (execResult.ok) {
+          outcome = {
+            ok: true,
+            replyText: redactSecrets(execResult.replyText),
+            ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
+            ...(execResult.model ? { model: execResult.model } : {}),
+          };
+        } else if (execResult.code === 'session_busy' && 'capabilities' in execResult) {
+          outcome = {
+            ok: false,
+            code: 'session_busy',
+            sessionStatus: 'active',
+            suggestion: 'fork_or_wait',
+            capabilities: execResult.capabilities,
+            message: redactSecrets(execResult.message),
+          };
+        } else if (execResult.code === 'session_busy') {
+          outcome = {
+            ok: false,
+            code: 'session_busy',
+            sessionStatus: 'active',
+            suggestion: 'fork_or_wait',
+            capabilities: { canTakeover: false, canFork: true },
+            message: redactSecrets(execResult.message),
+          };
+        } else {
+          outcome = {
+            ok: false,
+            code: 'execution_failed',
+            message: redactSecrets(execResult.message),
+          };
+        }
       }
     } catch (error) {
       outcome = {
@@ -312,18 +434,20 @@ export async function runHostSessionContinueWorkerLoop(
       stats.completed += 1;
       options.onJobEvent?.({
         jobId: job.jobId,
+        op,
         harnessId: req.harnessId,
         nativeSessionId: req.nativeSessionId,
-        mode: req.mode,
+        ...(op === 'continue' ? { mode } : {}),
         status: 'completed',
       });
     } else if (outcome.code === 'session_busy') {
       stats.busy += 1;
       options.onJobEvent?.({
         jobId: job.jobId,
+        op,
         harnessId: req.harnessId,
         nativeSessionId: req.nativeSessionId,
-        mode: req.mode,
+        ...(op === 'continue' ? { mode } : {}),
         status: 'busy',
         error: outcome.message,
       });
@@ -331,9 +455,10 @@ export async function runHostSessionContinueWorkerLoop(
       stats.failed += 1;
       options.onJobEvent?.({
         jobId: job.jobId,
+        op,
         harnessId: req.harnessId,
         nativeSessionId: req.nativeSessionId,
-        mode: req.mode,
+        ...(op === 'continue' ? { mode } : {}),
         status: 'failed',
         error: outcome.message,
       });

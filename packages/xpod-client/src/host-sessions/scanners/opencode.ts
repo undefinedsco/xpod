@@ -83,6 +83,8 @@ export class OpenCodeSessionScanner implements HostHarnessSessionScanner {
       model,
       sourcePath: filePath,
       resumable: this.resumable,
+      canTakeover: false,
+      canFork: true,
       createdAt,
       updatedAt,
       messages,

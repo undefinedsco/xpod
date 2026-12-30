@@ -1142,73 +1142,56 @@ describe('StaleRunWatchdog & TaskMaterializer lease heartbeats', () => {
     expect(renewSpy.mock.calls.length).toBe(renewCountAtCompletion);
   });
 
-  it('TaskMaterializer swallows transient heartbeat errors and supports stores without renewRunLease', async () => {
-    const baseStore = new InMemoryStore<StoreContext>();
-    const authBinding = await createBinding(baseStore);
-
-    // Strip renewRunLease to exercise the loadRun + saveRun fallback path.
-    const storeWithoutRenew = Object.create(baseStore) as InMemoryStore<StoreContext>;
-    (storeWithoutRenew as { renewRunLease?: unknown }).renewRunLease = undefined;
-
-    let loadAttempts = 0;
-    const originalLoadRun = baseStore.loadRun.bind(baseStore);
-    storeWithoutRenew.loadRun = async (id, ctx) => {
-      loadAttempts += 1;
-      if (loadAttempts === 2) {
-        throw new Error('transient network hiccup during heartbeat');
-      }
-      return originalLoadRun(id, ctx);
-    };
-
+  it.each([true, false])('TaskMaterializer never falls back to whole-Run heartbeat writes (atomic renewal available: %s)', async atomicRenewal => {
+    const store = new InMemoryStore<StoreContext>();
+    const authBinding = await createBinding(store);
+    const renew = vi.spyOn(store, 'renewRunLease');
+    if (atomicRenewal) {
+      renew.mockRejectedValueOnce(new Error('transient renewal failure'));
+    } else {
+      (store as { renewRunLease?: unknown }).renewRunLease = undefined;
+    }
     let releaseRun!: () => void;
-    const runGate = new Promise<void>((resolve) => {
-      releaseRun = resolve;
-    });
-
-    const executionBackend: RunExecutionBackend = {
-      async *start(): AsyncIterable<AgentRuntimeEvent> {
-        await runGate;
-        yield { type: 'text', text: 'Completed despite transient heartbeat error.' };
-      },
-    };
-
+    const held = new Promise<void>(resolve => { releaseRun = resolve; });
+    let started!: () => void;
+    const entered = new Promise<void>(resolve => { started = resolve; });
     const materializer = new TaskMaterializer({
-      store: storeWithoutRenew,
-      executionBackend,
-      leaseOwner: 'fallback-owner',
-      leaseDurationSeconds: 60,
-      heartbeatIntervalMs: 20,
+      store, leaseOwner: 'heartbeat-owner', leaseDurationSeconds: 60, heartbeatIntervalMs: 20,
+      executionBackend: {
+        async *start(): AsyncIterable<AgentRuntimeEvent> {
+          started();
+          await held;
+          yield { type: 'text', text: 'Finished after heartbeat checks.' };
+        },
+      },
     });
-
     const task: TaskRecordData = {
-      id: generateTaskResourceId({ key: 'fallback_hb', createdAt: nowTimestamp() }),
-      prompt: 'Fallback heartbeat test',
-      thread: 'task/fallback_hb/index.ttl#this',
-      workspace: WORKSPACE_REF,
-      runner: 'pi:pi',
-      status: TaskStatus.ACTIVE,
-      triggerKind: TaskTriggerKind.ONCE,
-      authBinding,
-      createdAt: nowTimestamp(),
-      updatedAt: nowTimestamp(),
+      id: generateTaskResourceId({ key: 'conditional_heartbeat', createdAt: nowTimestamp() }),
+      prompt: 'Check heartbeat ownership', thread: 'task/conditional_heartbeat/index.ttl#this',
+      workspace: WORKSPACE_REF, runner: 'pi:pi', status: TaskStatus.ACTIVE,
+      triggerKind: TaskTriggerKind.ONCE, authBinding, createdAt: nowTimestamp(), updatedAt: nowTimestamp(),
     };
-    await baseStore.saveTask(task, aliceContext);
-
-    const runPromise = materializer.materialize({
-      task,
-      context: aliceContext,
-      trigger: { kind: 'once' },
-    });
-
-    await vi.waitFor(() => {
-      expect(loadAttempts).toBeGreaterThanOrEqual(3);
-    }, { timeout: 2000 });
-
-    releaseRun();
-    const result = await runPromise;
+    await store.saveTask(task, aliceContext);
+    const save = vi.spyOn(store, 'saveRun');
+    const pending = materializer.materialize({ task, context: aliceContext, trigger: { kind: 'once' } });
+    await Promise.race([entered, pending.then(() => { throw new Error('Execution did not start'); })]);
+    let writesDuringExecution = 0;
+    try {
+      save.mockClear();
+      if (atomicRenewal) await vi.waitFor(() => expect(renew.mock.calls.length).toBeGreaterThanOrEqual(3));
+      else await new Promise(resolve => setTimeout(resolve, 80));
+      writesDuringExecution = save.mock.calls.length;
+    } finally {
+      releaseRun();
+    }
+    const result = await pending;
+    expect(writesDuringExecution).toBe(0);
     expect(result.run.status).toBe(RunStatus.COMPLETED);
     expect(result.run.leaseOwner).toBeUndefined();
-    expect(result.run.leaseExpiresAt).toBeUndefined();
+    if (atomicRenewal) {
+      expect(renew.mock.results[0]).toMatchObject({ type: 'throw', value: new Error('transient renewal failure') });
+      expect(renew.mock.results[1]).toMatchObject({ type: 'return', value: { leaseOwner: 'heartbeat-owner' } });
+    }
   });
 
   it('InngestTaskScheduler invokes sweepStaleRuns during materializeDueTasks / cron and isolates per-context errors', async () => {
@@ -1444,5 +1427,144 @@ describe('StaleRunWatchdog & TaskMaterializer lease heartbeats', () => {
     releaseRun();
     const finished = await runPromise;
     expect(finished.run.status).toBe(RunStatus.COMPLETED);
+  });
+});
+
+
+describe('TaskMaterializer conditional owner completion', () => {
+  const statuses = [RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED,
+    RunStatus.WAITING_INPUT, RunStatus.WAITING_RUNNER] as const;
+
+  function finisher(materializer: TaskMaterializer<StoreContext>) {
+    return materializer as unknown as {
+      finishRun(run: RunRecordData, status: RunRecordData['status'], context: StoreContext, error?: string): Promise<boolean>;
+    };
+  }
+
+  it.each(statuses)('does not mutate the caller or publish %s when ownership is refused', async status => {
+    const store = new InMemoryStore<StoreContext>();
+    const { task, run } = await seedTaskAndRun({
+      store, taskKey: 'refused_owner', runKey: 'refused_owner_run', now: nowTimestamp(),
+      runStatus: RunStatus.RUNNING, leaseOwner: 'original-owner', leaseExpiresAt: nowTimestamp() + 60,
+    });
+    const before = structuredClone(run);
+    const finishOwnedRun = vi.fn(async (_proposed: RunRecordData, _owner: string, _context: StoreContext) => false);
+    Object.assign(store, { finishOwnedRun });
+    const save = vi.spyOn(store, 'saveRun');
+    const taskSave = vi.spyOn(store, 'saveTask');
+    const steps = vi.spyOn(store, 'appendRunStep');
+    const materializer = new TaskMaterializer({ store, leaseOwner: 'different-materializer-owner' });
+
+    expect(await finisher(materializer).finishRun(run, status, aliceContext, 'execution outcome')).toBe(false);
+
+    expect(finishOwnedRun).toHaveBeenCalledOnce();
+    expect(finishOwnedRun).toHaveBeenCalledWith(expect.objectContaining({ id: run.id, status }),
+      'original-owner', aliceContext);
+    expect(finishOwnedRun.mock.calls[0][0]).not.toBe(run);
+    expect(run).toEqual(before);
+    expect(await store.loadRun(run.id, aliceContext)).toEqual(before);
+    expect(await store.loadTask(task.id, aliceContext)).toEqual(task);
+    expect(save).not.toHaveBeenCalled();
+    expect(taskSave).not.toHaveBeenCalled();
+    expect(steps).not.toHaveBeenCalled();
+  });
+
+  it('updates the caller only after its exact owner completion has committed', async () => {
+    const store = new InMemoryStore<StoreContext>();
+    const { run } = await seedTaskAndRun({
+      store, taskKey: 'accepted_owner', runKey: 'accepted_owner_run', now: nowTimestamp(),
+      runStatus: RunStatus.RUNNING, leaseOwner: 'claimed-owner', leaseExpiresAt: nowTimestamp() + 60,
+    });
+    const before = structuredClone(run);
+    const persist = store.saveRun.bind(store);
+    const finishOwnedRun = vi.fn(async (proposed: RunRecordData, owner: string, ctx: StoreContext) => {
+      expect(owner).toBe('claimed-owner');
+      expect(run).toEqual(before);
+      expect(proposed).not.toBe(run);
+      await persist(proposed, ctx);
+      return true;
+    });
+    Object.assign(store, { finishOwnedRun });
+    const save = vi.spyOn(store, 'saveRun');
+    const materializer = new TaskMaterializer({ store, leaseOwner: 'different-materializer-owner' });
+
+    expect(await finisher(materializer).finishRun(run, RunStatus.COMPLETED, aliceContext)).toBe(true);
+
+    expect(finishOwnedRun).toHaveBeenCalledOnce();
+    expect(save).not.toHaveBeenCalled();
+    expect(run.status).toBe(RunStatus.COMPLETED);
+    expect(run.leaseOwner).toBeUndefined();
+    expect(run.leaseExpiresAt).toBeUndefined();
+    expect(run).toEqual(await store.loadRun(run.id, aliceContext));
+    expect((await store.loadRunSteps(run.id, aliceContext)).map(step => step.type)).toEqual([RunStepType.COMPLETED]);
+  });
+
+  it('cannot downgrade a missing owner-completion capability to saveRun', async () => {
+    const store = new InMemoryStore<StoreContext>();
+    const { run } = await seedTaskAndRun({
+      store, taskKey: 'missing_finish', runKey: 'missing_finish_run', now: nowTimestamp(),
+      runStatus: RunStatus.RUNNING, leaseOwner: 'original-owner', leaseExpiresAt: nowTimestamp() + 60,
+    });
+    const before = structuredClone(run);
+    (store as unknown as { finishOwnedRun?: unknown }).finishOwnedRun = undefined;
+    const save = vi.spyOn(store, 'saveRun');
+    const materializer = new TaskMaterializer({ store });
+
+    await expect(finisher(materializer).finishRun(run, RunStatus.COMPLETED, aliceContext)).rejects.toThrow();
+
+    expect(run).toEqual(before);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['completed', { type: 'text', text: 'Finished work' }],
+    ['failed', { type: 'error', message: 'Execution failed' }],
+    ['waiting_input', { type: 'tool_call', requestId: 'request-1', name: 'request_approval', arguments: '{}' }],
+    ['waiting_runner', { type: 'waiting_runner', workspace: WORKSPACE_REF, message: 'Waiting for execution' }],
+  ] as const)('returns superseded without Task writes or outcome events after %s is refused', async (_outcome, event) => {
+    const store = new InMemoryStore<StoreContext>();
+    const authBinding = await createBinding(store);
+    const task: TaskRecordData = {
+      id: generateTaskResourceId({ key: 'lost_materializer', createdAt: nowTimestamp() }),
+      prompt: 'Work under an owned lease', thread: 'task/lost_materializer/index.ttl#this',
+      workspace: WORKSPACE_REF, runner: 'pi:pi', status: TaskStatus.ACTIVE,
+      triggerKind: TaskTriggerKind.ONCE, authBinding, createdAt: nowTimestamp(), updatedAt: nowTimestamp(),
+    };
+    await store.saveTask(task, aliceContext);
+    const finishOwnedRun = vi.fn(async (_proposed: RunRecordData, _owner: string, _context: StoreContext) => false);
+    Object.assign(store, { finishOwnedRun });
+    const saveRun = vi.spyOn(store, 'saveRun');
+    const saveTask = vi.spyOn(store, 'saveTask');
+    const onRunFinished = vi.fn();
+    const emitRunFinished = vi.fn();
+    let taskBeforeFinish: TaskRecordData | undefined;
+    const materializer = new TaskMaterializer({
+      store, leaseOwner: 'executing-owner', heartbeatIntervalMs: 0, onRunFinished,
+      executionBackend: {
+        emitRunFinished,
+        async *start(): AsyncIterable<AgentRuntimeEvent> {
+          taskBeforeFinish = await store.loadTask(task.id, aliceContext);
+          saveTask.mockClear();
+          saveRun.mockClear();
+          yield event;
+        },
+      },
+    });
+
+    const result = await materializer.materialize({ task, context: aliceContext, trigger: { kind: 'once' } });
+
+    expect(result).toMatchObject({ superseded: true });
+    expect(finishOwnedRun).toHaveBeenCalledOnce();
+    expect(result.run.status).toBe(RunStatus.RUNNING);
+    expect(result.run.leaseOwner).toBe('executing-owner');
+    expect(await store.loadTask(task.id, aliceContext)).toEqual(taskBeforeFinish);
+    expect(saveTask).not.toHaveBeenCalled();
+    expect(saveRun).not.toHaveBeenCalled();
+    expect(onRunFinished).not.toHaveBeenCalled();
+    expect(emitRunFinished).not.toHaveBeenCalled();
+    const outcomeTypes = [RunStepType.COMPLETED, RunStepType.FAILED, RunStepType.CANCELLED,
+      RunStepType.WAITING_INPUT, RunStepType.WAITING_RUNNER];
+    expect((await store.loadRunSteps(result.run.id, aliceContext))
+      .filter(step => outcomeTypes.includes(step.type as typeof outcomeTypes[number]))).toEqual([]);
   });
 });

@@ -27,6 +27,11 @@ import {
   buildRunResourceId,
   buildRunStepResourceId,
   canClaimRun,
+  runFinishChanges,
+  runFinishMetadataChanges,
+  isRunFinishStatus,
+  canStartClaimedRun,
+  type RunStartInput,
   isRunResourceId,
   isRunStaleAt,
   type RunListOptions,
@@ -496,6 +501,21 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
     this.attachments.delete(attachmentId);
   }
 
+  async finishOwnedRun(proposed: RunRecordData, owner: string, context: TContext): Promise<boolean> {
+    if (typeof owner !== 'string' || !owner.trim() || !isRunFinishStatus(proposed.status)) return false;
+    const key = this.getRunKey(proposed.id, context);
+    const current = this.runs.get(key);
+    if (current?.status !== RunStatus.RUNNING || current.leaseOwner !== owner) return false;
+    const merged = mergeRunCancellation({ ...current, ...runFinishChanges(proposed) }, current);
+    const metadataChanges = runFinishMetadataChanges({ ...proposed, status: merged.status }, current.metadata);
+    if (Object.keys(metadataChanges).length > 0) {
+      merged.metadata = { ...current.metadata, ...metadataChanges };
+    }
+    this.runs.set(key, merged);
+    Object.assign(proposed, merged);
+    return true;
+  }
+
   async saveRun(run: RunRecordData, context: TContext): Promise<void> {
     run.id = buildRunResourceId(run.id);
     const key = this.getRunKey(run.id, context);
@@ -554,6 +574,22 @@ export class InMemoryStore<TContext = StoreContext> implements ChatKitStore<TCon
 
   async loadRunSteps(runId: string, context: TContext): Promise<RunStepRecordData[]> {
     return [...(this.runSteps.get(this.getRunKey(runId, context)) ?? [])];
+  }
+
+  async startClaimedRun(input: RunStartInput, context: TContext): Promise<RunRecordData | undefined> {
+    if (!Number.isSafeInteger(input.now)) return undefined;
+    const key = this.getRunKey(input.runId, context);
+    const current = this.runs.get(key);
+    const now = Math.max(input.now, nowTimestamp());
+    if (!current || !canStartClaimedRun(current, { ...input, now })) return undefined;
+    const started: RunRecordData = {
+      ...current, status: RunStatus.RUNNING, startedAt: now, updatedAt: Math.max(now, current.updatedAt),
+      ...(input.acquireUntil === undefined ? {} : {
+        leaseOwner: input.leaseOwner, leaseExpiresAt: input.acquireUntil, heartbeatAt: now,
+      }),
+    };
+    this.runs.set(key, started);
+    return { ...started };
   }
 
   async claimRun(input: {

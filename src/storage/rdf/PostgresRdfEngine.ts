@@ -3,6 +3,8 @@ import { DataFactory, termToId } from 'n3';
 import type { Quad, Term } from '@rdfjs/types';
 import type { PGlite } from '@electric-sql/pglite';
 import { openPglite } from '../database/pglite';
+import { ConflictHttpError } from '@solid/community-server/dist/util/errors/ConflictHttpError';
+import { assertActiveFencingLeases } from '../locking/FencingToken';
 import { getLoggerFor } from 'global-logger-factory';
 import { getSharedPool, releaseSharedPool } from '../database/PostgresPoolManager';
 import { RDF_TERM_VALUE_HEAD_LENGTH, rdfTermValueHead } from './RdfTermDictionary';
@@ -154,6 +156,7 @@ const XSD_DECIMAL = 'http://www.w3.org/2001/XMLSchema#decimal';
 const RDF_LANG_STRING = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString';
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
 const POSTGRES_RDF_SCHEMA_VERSION = 1;
+const RDF_FENCING_TOKENS_TABLE = 'rdf_fencing_tokens';
 const PG_STRING_ESCAPE = '\u001f';
 const POSTGRES_RDF_WRITE_RETRY_DELAYS_MS = [100, 250, 500, 1000, 2000];
 const RETRYABLE_POSTGRES_WRITE_ERROR_CODES = new Set(['40P01', '40001']);
@@ -1989,6 +1992,7 @@ export class PostgresRdfEngine implements RdfEngineLike {
     const executor = this.requireExecutor();
     await this.withRetryableWrite(async () => {
       await executor.transaction(async (tx) => {
+        await this.assertAndRecordFencingLease(tx);
         const scopedDictionary = new PostgresRdfTermDictionary(tx);
         const sourceId = options?.source ? await this.upsertSource(options.source, tx) : null;
         if (options?.source) {
@@ -2010,12 +2014,12 @@ export class PostgresRdfEngine implements RdfEngineLike {
     const executor = this.requireExecutor();
     await this.withRetryableWrite(async () => {
       await executor.transaction(async (tx) => {
+        await this.assertAndRecordFencingLease(tx);
         const scopedDictionary = new PostgresRdfTermDictionary(tx);
         const sourceId = await this.upsertSource(source, tx);
         await this.markDirtySource(tx, source, 'upsert');
-        const replacedRows = await this.quadRowsForSource(sourceId, tx);
         await tx.exec('DELETE FROM rdf_quads WHERE source_file_id = $1', [sourceId]);
-        const insertedRows = await this.insertQuads(tx, scopedDictionary, quads, sourceId, null);
+        await this.insertQuads(tx, scopedDictionary, quads, sourceId, null);
         await this.bumpFactsDataVersion(tx);
         if (accessCacheInvalidation) {
           await this.invalidateAccessControlQueryCaches(tx, accessCacheInvalidation);
@@ -2040,6 +2044,7 @@ export class PostgresRdfEngine implements RdfEngineLike {
         sourceRow.source_version,
       );
       const result = await executor.transaction(async (tx) => {
+        await this.assertAndRecordFencingLease(tx);
         const deletedRows = await this.quadRowsForSource(sourceRow.id, tx);
         const deleteResult = await tx.query<{ count: number }>('DELETE FROM rdf_quads WHERE source_file_id = $1 RETURNING 1', [sourceRow.id]);
         await this.markDirtySourceRow(tx, sourceRow, 'delete');
@@ -2059,6 +2064,7 @@ export class PostgresRdfEngine implements RdfEngineLike {
     await this.ensureReady();
     const executor = this.requireExecutor();
     return await executor.transaction(async (tx) => {
+      await this.assertAndRecordFencingLease(tx);
       const scopedDictionary = new PostgresRdfTermDictionary(tx);
       const sourceRows = await tx.query<PostgresRdfSourceRow>('SELECT * FROM rdf_sources WHERE source = $1', [oldSource]);
       const sourceRow = sourceRows[0];
@@ -2124,6 +2130,7 @@ export class PostgresRdfEngine implements RdfEngineLike {
     const executor = this.requireExecutor();
     await this.withRetryableWrite(async () => {
       await executor.transaction(async (tx) => {
+        await this.assertAndRecordFencingLease(tx);
         const scopedDictionary = new PostgresRdfTermDictionary(tx);
         for (const value of scan.quads) {
           await this.deleteExactQuad(tx, scopedDictionary, value);
@@ -2154,6 +2161,7 @@ export class PostgresRdfEngine implements RdfEngineLike {
     let deletedRows = 0;
     deletedRows = await this.withRetryableWrite(async () => {
       deletedRows = await executor.transaction(async (tx) => {
+        await this.assertAndRecordFencingLease(tx);
         const scopedDictionary = new PostgresRdfTermDictionary(tx);
         let deletedRows = 0;
         for (const value of uniqueDeleteQuads) {
@@ -3238,6 +3246,7 @@ export class PostgresRdfEngine implements RdfEngineLike {
     `);
     await this.initializeDirtySourceQueueSchema(executor);
     await this.initializeAccessControlOverrideSchema(executor);
+    await this.initializeFencingTokenSchema(executor);
     await executor.exec(`
       CREATE TABLE IF NOT EXISTS rdf_quads (
         graph_id BIGINT NOT NULL,
@@ -3557,6 +3566,59 @@ export class PostgresRdfEngine implements RdfEngineLike {
     `);
   }
 
+
+  private async initializeFencingTokenSchema(executor: AsyncSqlExecutor): Promise<void> {
+    await executor.exec(`
+      CREATE TABLE IF NOT EXISTS ${RDF_FENCING_TOKENS_TABLE} (
+        resource_key TEXT PRIMARY KEY,
+        last_token BIGINT NOT NULL,
+        lease_id TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+  }
+
+  private async assertAndRecordFencingLease(tx: AsyncSqlExecutor): Promise<void> {
+    const stack = assertActiveFencingLeases();
+    if (stack.length === 0) {
+      return;
+    }
+    // Deduplicate identical (resourceKey, token, leaseId) entries and sort by
+    // resourceKey (then token, leaseId) for deadlock-free lock acquisition order.
+    const unique = new Map<string, (typeof stack)[number]>();
+    for (const lease of stack) {
+      unique.set(`${lease.resourceKey}\0${lease.token}\0${lease.leaseId}`, lease);
+    }
+    const ordered = [...unique.values()].sort((a, b) => {
+      if (a.resourceKey < b.resourceKey) return -1;
+      if (a.resourceKey > b.resourceKey) return 1;
+      if (a.token < b.token) return -1;
+      if (a.token > b.token) return 1;
+      if (a.leaseId < b.leaseId) return -1;
+      if (a.leaseId > b.leaseId) return 1;
+      return 0;
+    });
+    for (const lease of ordered) {
+      const rows = await tx.query<{ last_token: string | number }>(
+        `INSERT INTO ${RDF_FENCING_TOKENS_TABLE} (resource_key, last_token, lease_id, updated_at)
+         VALUES ($1, $2::BIGINT, $3, NOW())
+         ON CONFLICT (resource_key) DO UPDATE
+         SET last_token = EXCLUDED.last_token,
+             lease_id = EXCLUDED.lease_id,
+             updated_at = NOW()
+         WHERE ${RDF_FENCING_TOKENS_TABLE}.last_token < EXCLUDED.last_token
+            OR (${RDF_FENCING_TOKENS_TABLE}.last_token = EXCLUDED.last_token
+                AND ${RDF_FENCING_TOKENS_TABLE}.lease_id = EXCLUDED.lease_id)
+         RETURNING last_token`,
+        [lease.resourceKey, lease.token.toString(), lease.leaseId],
+      );
+      if (rows.length === 0) {
+        throw new ConflictHttpError(
+          `FENCING_TOKEN_STALE: rejected stale write for resource=${lease.resourceKey} token=${lease.token} leaseId=${lease.leaseId}`,
+        );
+      }
+    }
+  }
 
   private async initializeAccessControlOverrideSchema(executor: AsyncSqlExecutor): Promise<void> {
     await executor.exec(`

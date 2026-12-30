@@ -29,6 +29,37 @@ import {
 import { DisabledSparqlFeatureError, UnsupportedSparqlQueryError } from './rdf/RdfSparqlBoundary';
 import { ResourceWriteLock } from './ResourceWriteLock';
 
+const DEFAULT_SPARQL_UPDATE_TIMEOUT_MS = 30_000;
+const DEFAULT_PATCH_READ_TIMEOUT_MS = 30_000;
+
+async function readableToStringWithTimeout(
+  stream: Parameters<typeof readableToString>[0],
+  timeoutMs: number,
+): Promise<string> {
+  const readPromise = readableToString(stream);
+  // Prevent unhandled rejections if the timeout destroys the stream after losing the race.
+  readPromise.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      readPromise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const error = new HttpError(408, 'RequestTimeoutHttpError', `Timed out reading PATCH payload after ${timeoutMs}ms`);
+          if ('destroy' in stream && typeof stream.destroy === 'function') {
+            stream.destroy(error);
+          }
+          reject(error);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export interface SparqlUpdateResourceStoreOptions {
   accessor: DataAccessor;
   identifierStrategy: IdentifierStrategy;
@@ -114,7 +145,9 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
 
       this.logger.debug(`Applying SPARQL PATCH to ${identifier.path}: ${sparqlUpdate}`);
       try {
-        await accessor.executeSparqlUpdate(sparqlUpdate, identifier.path);
+        await accessor.executeSparqlUpdate(sparqlUpdate, identifier.path, undefined, {
+          timeoutMs: DEFAULT_SPARQL_UPDATE_TIMEOUT_MS,
+        });
       } catch (error: unknown) {
         if (error instanceof DisabledSparqlFeatureError) {
           throw new ForbiddenHttpError(error.message, { cause: error });
@@ -142,7 +175,7 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
       return undefined;
     }
 
-    const updateText = await readableToString(patch.data);
+    const updateText = await readableToStringWithTimeout(patch.data, DEFAULT_PATCH_READ_TIMEOUT_MS);
     return this.normalizeGraphs(updateText, identifier);
   }
 
@@ -312,42 +345,15 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
             return `<${term.value}>`;
           }
           if (term.termType === 'Literal') {
-            // Escape special characters in literal values
-            const hasQuotes = term.value.includes('"');
-            const hasNewlines = term.value.includes('\n') || term.value.includes('\r');
-
-            let escaped: string;
-            let useTripleQuotes = false;
-
-            if (hasQuotes || hasNewlines) {
-              // Use triple-quoted strings for values with quotes or newlines
-              useTripleQuotes = true;
-              escaped = term.value;
-              // Escape triple-quote sequences
-              escaped = escaped.replace(/"""/g, '"\\"\\""');
-              // Escape trailing quotes to avoid """content"""" sequences
-              if (escaped.endsWith('"')) {
-                const match = escaped.match(/"*$/);
-                const trailingQuotes = match ? match[0].length : 0;
-                if (trailingQuotes > 0) {
-                  escaped = escaped.slice(0, -trailingQuotes) + '\\"'.repeat(trailingQuotes);
-                }
-              }
-            } else {
-              // Regular escaping for simple strings
-              escaped = term.value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-            }
-
-            const quote = useTripleQuotes ? '"""' : '"';
-
-            // Handle language tags and datatypes
+            // The parser already decoded this lexical value. Quote it exactly once.
+            const lexical = JSON.stringify(term.value);
             if (term.language) {
-              return `${quote}${escaped}${quote}@${term.language}`;
+              return `${lexical}@${term.language}`;
             }
             if (term.datatype && term.datatype.value !== 'http://www.w3.org/2001/XMLSchema#string') {
-              return `${quote}${escaped}${quote}^^<${term.datatype.value}>`;
+              return `${lexical}^^<${term.datatype.value}>`;
             }
-            return `${quote}${escaped}${quote}`;
+            return lexical;
           }
           if (term.termType === 'BlankNode') {
             return `_:${term.value}`;
@@ -416,7 +422,12 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
   }
 
   private isSparqlCapable(accessor: unknown): accessor is {
-    executeSparqlUpdate: (query: string, baseIri?: string) => Promise<void>;
+    executeSparqlUpdate: (
+      query: string,
+      baseIri?: string,
+      accessScope?: unknown,
+      options?: { timeoutMs?: number; signal?: AbortSignal },
+    ) => Promise<void>;
     supportsSparqlUpdate?: (identifier: ResourceIdentifier) => boolean | Promise<boolean>;
     getMetadata: (identifier: ResourceIdentifier) => Promise<RepresentationMetadata>;
   } {
