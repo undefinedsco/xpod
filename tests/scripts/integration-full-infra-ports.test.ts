@@ -15,7 +15,7 @@ vi.mock('../../tests/helpers/dockerObjectStore', async importOriginal => ({
 }));
 import { hasHealthyComposeInfra, selectFullInfrastructurePorts, startFullRuntimes, waitForInfraServices } from '../../scripts/run-integration-full';
 import { fullIntegrationInfraEnv, fullIntegrationInfraPorts, parseFullIntegrationInfra } from '../../scripts/helpers/full-integration-infra';
-import { findGatewayIngressPort, requireFreePortForWildcard, getEphemeralLoopbackPort } from '../../src/runtime/port-finder';
+import { findGatewayIngressPort, isFreePortForWildcard, requireFreePortForWildcard } from '../../src/runtime/port-finder';
 import { reservedPorts } from '../../src/runtime/port-reservations';
 import { resolveFullIntegrationInfra } from '../helpers/fullIntegrationInfra';
 
@@ -166,7 +166,19 @@ describe('Full infrastructure host-port authority', () => {
   });
   it('protects pending explicit listeners from the real ingress allocator and restores foreign env', async () => {
     vi.stubEnv('XPOD_RESERVED_PORTS', '4599,4600');
-    const base = await getEphemeralLoopbackPort();
+    const reserved = reservedPorts();
+    const base = await (async () => {
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const listener = await boundListener();
+        const target = listener.port;
+        await closeListeners([listener]);
+        const candidate = target - 3;
+        if (candidate < 1 || candidate + 13 > 65535) continue;
+        if ([0, 3, 10, 11, 12, 13].some(offset => reserved.has(candidate + offset))) continue;
+        if (await isFreePortForWildcard(target)) return candidate;
+      }
+      throw new Error('No free wildcard-safe ephemeral target for ingress port');
+    })();
     const planned = { ...ports, local: { gateway: base, css: base + 10, api: base + 11 }, standalone: { gateway: base + 3, css: base + 12, api: base + 13 } };
     let ingress: number | undefined;
     startRuntime.mockImplementation(async options => {
