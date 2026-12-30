@@ -1,4 +1,6 @@
 import { expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { runCli } from '../src/core';
@@ -48,23 +50,26 @@ function fakeStore(calls: Array<{ id: string; args: string[] }>, exitCode = 0): 
   } as unknown as ModuleStore;
 }
 
-test('xpod runner --help and xpod runner start --help work without installing any modules', async () => {
-  const calls: Array<{ id: string; args: string[] }> = [];
-  const store = fakeStore(calls);
-
-  const rootHelp = await captureOutput(() => runCli(['runner', '--help'], store));
-  expect(rootHelp.stdout).toContain('runner start');
-  expect(rootHelp.stdout).toContain('runner status');
-  expect(calls).toEqual([]);
-
-  const startHelp = await captureOutput(() => runCli(['runner', 'start', '--help'], store));
-  expect(startHelp.stdout).toContain('--cloud');
-  expect(startHelp.stdout).toContain('--data');
-  expect(startHelp.stdout).toContain('--device-id');
-  expect(startHelp.stdout).toContain('--foreground');
-  expect(startHelp.stdout).toContain('--json');
-  expect(calls).toEqual([]);
-});
+for (const [args, expected] of [
+  [['runner', '--help'], ['runner start', 'runner status']],
+  [['runner', 'start', '--help'], ['--cloud', '--data', '--device-id', '--foreground', '--json']],
+] as const) {
+  test(`xpod ${args.join(' ')} works without installing any modules`, () => {
+    // Help intentionally exits the CLI process. Keep that behavior outside the test runner.
+    const core = pathToFileURL(path.resolve(import.meta.dir, '../src/core.ts')).href;
+    const script = `import { runCli } from ${JSON.stringify(core)};
+const forbidden = () => {
+  process.stderr.write('UNEXPECTED_MODULE_OPERATION');
+  throw new Error('Help must not access module storage');
+};
+await runCli(${JSON.stringify(args)}, { run: forbidden, current: forbidden, install: forbidden, remove: forbidden });`;
+    const result = spawnSync(process.execPath, ['--eval', script], { encoding: 'utf8', timeout: 10_000 });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    expect(result.stderr).not.toContain('UNEXPECTED_MODULE_OPERATION');
+    for (const text of expected) expect(result.stdout).toContain(text);
+  });
+}
 
 test('xpod runner status --json detects local ACP CLIs and reports status without css module or xpod start', async () => {
   await withTempDir(async dir => {
