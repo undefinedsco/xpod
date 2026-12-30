@@ -203,6 +203,11 @@ function reviewedExecutor(executor: ExecutorApproval, review: DeviceReview) {
 export async function loadApprovedNativeAcpReview(input: Pick<LocalDevicePodAccess, 'taskCredentials' | 'resolvePod'> & {
   storageRoot: string;
   deviceId: string;
+  /**
+   * Where the owner's Pod grants are read. A workspace's `routine` declaration is only a device
+   * ceiling: without this source every request still reaches the owner.
+   */
+  podGrants?: ReviewOptions['podGrants'];
 }): Promise<ReviewOptions | undefined> {
   const raw = await readReview(input.storageRoot);
   if (!raw) return undefined;
@@ -255,6 +260,7 @@ export async function loadApprovedNativeAcpReview(input: Pick<LocalDevicePodAcce
 
   return {
     executors,
+    ...(input.podGrants && { podGrants: input.podGrants }),
     async resolveContext(scope, signal) {
       const review = await readCurrent(signal);
       const match = review && matchScope(scope, review);

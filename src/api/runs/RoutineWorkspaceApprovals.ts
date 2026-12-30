@@ -3,17 +3,26 @@ import path from 'node:path';
 import { getLoggerFor } from 'global-logger-factory';
 import type { AcpPermissionBridge, AcpPermissionOption, AcpPermissionOutcome, AcpPermissionRequest } from '../chatkit/runtime/AcpAgentRuntime';
 import { isPathWithinOwnedPaths } from './DeterministicCodeGate';
+import type { PodGrantEvidence, WorkerActionClass } from './WorkerPodGrants';
 
 /**
- * Routine work inside one Run's own workspace that the device owner chose not
- * to be asked about one request at a time.
+ * Routine work inside one Run's own workspace that nobody needs to be asked
+ * about one request at a time.
  *
- * Nothing is answered by default. Two conditions must both hold:
+ * Nothing is answered by default. Every one of these must hold, and the
+ * first one that does not sends the request to the owner as before:
  *
- * 1. The owner declared a routine scope for this workspace in the device's
- *    native ACP review file (`RoutineWorkspaceScope`). The scope only selects
- *    from what this program can judge as safe; it cannot widen it.
- * 2. The executor runs inside a probe-certified OS sandbox (the ACP runtime
+ * 1. The operation is inside this program's hard boundary (below).
+ * 2. The device ceiling: the owner declared a routine scope for this workspace
+ *    in the device's native ACP review file (`RoutineWorkspaceScope`). The
+ *    scope only selects from what this program can judge as safe and is only
+ *    an upper limit: it never answers on its own.
+ * 3. The Pod grant: the owner's own Pod holds a grant covering the task's
+ *    repository (or workspace) and this operation class (`WorkerPodGrants`).
+ *    Without one the operation is asked, whatever the device declares.
+ * 4. The task limits (`ownedPaths`, read-only roles) wrap this bridge from the
+ *    outside and have already refused what they exclude.
+ * 5. The executor runs inside a probe-certified OS sandbox (the ACP runtime
  *    marks the request with `outerSandbox`).
  *
  * The policy judges what an ACP tool call does and where, never which executor
@@ -149,6 +158,33 @@ export const ROUTINE_WORKSPACE_OPERATIONS = {
 } as const;
 
 const P = ROUTINE_WORKSPACE_OPERATIONS;
+
+/**
+ * Program-owned declaration of which Pod action class covers each routine
+ * declaration. `deviceOnly` names the kinds that are none of read, edit or test:
+ * the device ceiling alone allows them, as before. A kind in neither list is
+ * never allowed.
+ */
+export const ROUTINE_GRANT_ACTIONS = {
+  classes: { workspaceRead: 'read', readCommand: 'read', workspaceWrite: 'edit', testCommand: 'test' },
+  /** The `xpod` claim, dispatch and report commands only reach this Run's own control relay. */
+  deviceOnly: [ 'superagentControl' ],
+} as const satisfies { classes: Record<string, WorkerActionClass>; deviceOnly: readonly string[] };
+
+/** The Pod action classes an operation needs a grant for, or `undefined` when it contains a kind this program cannot place. */
+export function routineGrantActions(grants: readonly RoutineGrant[]): WorkerActionClass[] | undefined {
+  const classes: Record<string, WorkerActionClass> = ROUTINE_GRANT_ACTIONS.classes;
+  const needed = new Set<WorkerActionClass>();
+  for (const { kind } of grants) {
+    if (Object.hasOwn(classes, kind)) needed.add(classes[kind]);
+    else if (!(ROUTINE_GRANT_ACTIONS.deviceOnly as readonly string[]).includes(kind)) return undefined;
+  }
+  return [ ...needed ];
+}
+
+/** Judges whether the owner's Pod grants every action class; the grants that cover them, or `undefined` to ask. */
+export type PodGrantCheck = (actions: readonly WorkerActionClass[], signal: AbortSignal) => Promise<readonly PodGrantEvidence[] | undefined>;
+
 const NOT_ROUTINE: RoutineDecision = { routine: false };
 
 /**
@@ -297,29 +333,62 @@ export function parseRoutineWorkspaceScope(value: unknown): RoutineWorkspaceScop
   });
 }
 
+export interface RoutineApprovalAudit {
+  rule: string;
+  operation: RoutineOperation;
+  toolCallId?: string;
+  /** IRIs of the Pod grants that covered the operation; empty for what only the device ceiling allows. */
+  grants: readonly string[];
+}
+
 /**
- * Answer the routine workspace operations the owner declared, while the
- * executor is inside a certified OS sandbox, and pass everything else to the
- * owner approval bridge unchanged. Each direct answer is logged with its rule.
+ * Answer routine workspace operations without asking while the device ceiling
+ * and the owner's Pod grant both allow them and the executor is inside a
+ * certified OS sandbox, and pass everything else to the owner approval bridge
+ * unchanged. Without `podGrants` nothing that needs a Pod grant is answered.
+ * Each direct answer is logged with its rule, grants and tool call id.
  */
 export function withRoutineWorkspaceApprovals(bridge: AcpPermissionBridge, roots: RoutineWorkspaceRoots,
-  scope: RoutineWorkspaceScope | undefined,
-  audit: (entry: { rule: string; operation: RoutineOperation; toolCallId?: string }) => void = logRoutineApproval): AcpPermissionBridge {
+  scope: RoutineWorkspaceScope | undefined, podGrants: PodGrantCheck | undefined,
+  audit: (entry: RoutineApprovalAudit) => void = logRoutineApproval): AcpPermissionBridge {
   if (!scope) return bridge;
   return {
     async requestPermission(request: AcpPermissionRequest, signal: AbortSignal) {
       const allow = request.options.filter(option => option.kind === 'allow_once');
       const decision = request.outerSandbox === true ? classifyRoutineToolCall(request.toolCall, roots) : NOT_ROUTINE;
       if (decision.routine && routineScopeCovers(scope, decision.grants) && allow.length === 1 && !signal.aborted) {
-        const toolCallId = isRecord(request.toolCall) && typeof request.toolCall.toolCallId === 'string'
-          ? request.toolCall.toolCallId : undefined;
-        audit({ rule: decision.rule, operation: decision.operation, ...(toolCallId && { toolCallId }) });
-        return { outcome: 'selected' as const, optionId: allow[0].optionId };
+        const evidence = await podEvidence(decision.grants, podGrants, signal);
+        // Reading the Pod takes time, in which the path may have come to lead elsewhere: judge the call again.
+        if (evidence && !signal.aborted && sameDecision(decision, classifyRoutineToolCall(request.toolCall, roots))) {
+          const toolCallId = isRecord(request.toolCall) && typeof request.toolCall.toolCallId === 'string'
+            ? request.toolCall.toolCallId : undefined;
+          audit({ rule: decision.rule, operation: decision.operation, ...(toolCallId && { toolCallId }),
+            grants: evidence.map(entry => entry.grant) });
+          return { outcome: 'selected' as const, optionId: allow[0].optionId };
+        }
       }
       return bridge.requestPermission(request, signal);
     },
     ...(bridge.responseWritten && { responseWritten: bridge.responseWritten.bind(bridge) }),
   };
+}
+
+function sameDecision(before: RoutineDecision, now: RoutineDecision): boolean {
+  return JSON.stringify(before) === JSON.stringify(now);
+}
+
+/** What the Pod says about one operation: the covering grants, none needed, or `undefined` (ask). */
+async function podEvidence(grants: readonly RoutineGrant[], podGrants: PodGrantCheck | undefined,
+  signal: AbortSignal): Promise<readonly PodGrantEvidence[] | undefined> {
+  const actions = routineGrantActions(grants);
+  if (!actions) return undefined;
+  if (actions.length === 0) return [];
+  if (!podGrants) return undefined;
+  try {
+    return await podGrants(actions, signal);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -479,9 +548,15 @@ export function withOwnedPathsPolicy(
 }
 
 const logger = getLoggerFor('RoutineWorkspaceApprovals');
-function logRoutineApproval(entry: { rule: string; operation: RoutineOperation; toolCallId?: string }): void {
-  logger.info(`Allowed routine workspace ${entry.operation} without owner approval (rule=${entry.rule}` +
-    `${entry.toolCallId ? `, toolCall=${entry.toolCallId}` : ''})`);
+
+/** The audit line: rule, Pod grants and tool call id. It never carries tool arguments, commands or local paths. */
+export function describeRoutineApproval(entry: RoutineApprovalAudit): string {
+  return `Allowed routine workspace ${entry.operation} without owner approval (rule=${entry.rule}, ` +
+    `grant=${entry.grants.length > 0 ? entry.grants.join(',') : 'none'}${entry.toolCallId ? `, toolCall=${entry.toolCallId}` : ''})`;
+}
+
+function logRoutineApproval(entry: RoutineApprovalAudit): void {
+  logger.info(describeRoutineApproval(entry));
 }
 
 /** The operation both the ACP kind and the tool name agree on; a conflict or an unknown is not routine. */
