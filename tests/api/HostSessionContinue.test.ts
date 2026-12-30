@@ -265,11 +265,28 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
     expect(fixture.requests[0]!.nativeSessionId).toBe('codex-original');
     expect(forked.json.newNativeSessionId).toBe('codex-explicit-fork');
     expect(forked.json.messagesWritten).toBe(2);
-    const [thread] = await fixture.db.select().from(threadResource).execute();
-    const protocol = getProtocolMetadata(parseHostSessionMetadata(thread.metadata), HOST_SESSION_PROTOCOL_NAMESPACE);
-    expect(protocol?.nativeSessionId).toBe('codex-original');
-    expect(protocol?.resumedNativeSessionId).toBe('codex-legacy-other');
-    expect(protocol?.latestNativeSessionId).toBe('codex-explicit-fork');
+    expect(forked.json.sourceThreadIri).toBe(fixture.threadIri);
+    expect(forked.json.forkedThreadIri).toBeTruthy();
+    expect(forked.json.forkedThreadIri).not.toBe(fixture.threadIri);
+    expect(forked.json.forkedThreadId).toMatch(/^hs_fork_/u);
+    expect(forked.json.threadIri).toBe(forked.json.forkedThreadIri);
+    const allThreads = await fixture.db.select().from(threadResource).execute();
+    expect(allThreads).toHaveLength(2);
+    const originalThread = allThreads.find((t: any) => fixture.db.resolveRowIri(threadResource, { id: t.id, parent: t.parent }) === fixture.threadIri)!;
+    const forkedThread = allThreads.find((t: any) => fixture.db.resolveRowIri(threadResource, { id: t.id, parent: t.parent }) === forked.json.forkedThreadIri)!;
+    const originalProtocol = getProtocolMetadata(parseHostSessionMetadata(originalThread.metadata), HOST_SESSION_PROTOCOL_NAMESPACE);
+    expect(originalProtocol?.nativeSessionId).toBe('codex-original');
+    expect(originalProtocol?.resumedNativeSessionId).toBe('codex-legacy-other');
+    expect(originalProtocol?.latestNativeSessionId).toBe('codex-history-fork');
+    expect(forkedThread.title).toBe('[分支] Original session');
+    const forkedProtocol = getProtocolMetadata(parseHostSessionMetadata(forkedThread.metadata), HOST_SESSION_PROTOCOL_NAMESPACE);
+    expect(forkedProtocol?.nativeSessionId).toBe('codex-explicit-fork');
+    expect(forkedProtocol?.forkedFromThreadIri).toBe(fixture.threadIri);
+    expect(forkedProtocol?.forkedFromNativeSessionId).toBe('codex-original');
+    expect(forkedProtocol?.resumable).toBe(true);
+    expect(forkedProtocol?.canTakeover).toBe(true);
+    expect(forkedProtocol?.canFork).toBe(true);
+    expect(forkedProtocol?.sessionStatus).toBe('completed');
   });
 
   it.each(['codex-other', undefined])('does not persist a Codex resume reply with unconfirmed identity (%s)', async (returnedId) => {
@@ -389,8 +406,30 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
       ],
     });
     const threadLocalId = hostHarnessThreadLocalId('dev_01', 'claude-code', 'cc-active-1');
+    const { db: inspectDb } = await pod.syncService.openPodDb(context);
+    await inspectDb.init(threadResource);
+    const [seededThread] = await inspectDb.select().from(threadResource).execute();
+    const sourceThreadIri = inspectDb.resolveRowIri(threadResource, { id: seededThread.id, parent: seededThread.parent });
+    const sourceThreadUpdatedBefore = pod.store.getQuads(
+      DataFactory.namedNode(sourceThreadIri),
+      DataFactory.namedNode(threadResource.columns.updatedAt.options.predicate!),
+      null,
+      null,
+    )[0]?.object.value;
+    const sessionIriBefore = pod.store.getQuads(
+      null,
+      DataFactory.namedNode(RDF_TYPE),
+      DataFactory.namedNode(sessionResource.config.type),
+      null,
+    )[0]!.subject.value;
+    const sessionUpdatedBefore = pod.store.getQuads(
+      DataFactory.namedNode(sessionIriBefore),
+      DataFactory.namedNode(sessionResource.columns.updatedAt.options.predicate!),
+      null,
+      null,
+    )[0]?.object.value;
 
-    // resume blocked with 409 session_busy
+    // resume blocked with 409 session_busy including capabilities
     const busy = await invokeRoute(handler, {
       method: 'POST',
       url: `/api/host-sessions/${threadLocalId}/continue`,
@@ -403,9 +442,10 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
     expect(busy.json.error).toBe('session_busy');
     expect(busy.json.sessionStatus).toBe('active');
     expect(busy.json.suggestion).toBe('fork_or_wait');
+    expect(busy.json.capabilities).toEqual({ canTakeover: true, canFork: true });
     expect(capturedExec).toHaveLength(0);
 
-    // fork bypasses busy guard, passes redacted handoff context, persists both messages, updates Thread/Session/Chat
+    // fork bypasses busy guard, passes redacted handoff context, creates a NEW forked Thread leaving original untouched
     const forked = await invokeRoute(handler, {
       method: 'POST',
       url: `/api/host-sessions/${threadLocalId}/continue`,
@@ -420,22 +460,38 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
     expect(forked.json.bypassedSuperAgent).toBe(true);
     expect(forked.json.replyText).toBe('Forked answer with Bearer [REDACTED]');
     expect(forked.json.messagesWritten).toBe(2);
-    expect(forked.json.messageCount).toBe(3);
+    expect(forked.json.messageCount).toBe(2);
+    expect(forked.json.sourceThreadId).toBe(threadLocalId);
+    expect(forked.json.sourceThreadIri).toBe(sourceThreadIri);
+    expect(forked.json.forkedThreadId).toMatch(/^hs_fork_/u);
+    expect(forked.json.forkedThreadIri).toBeTruthy();
+    expect(forked.json.forkedThreadIri).not.toBe(sourceThreadIri);
+    expect(forked.json.threadId).toBe(forked.json.forkedThreadId);
+    expect(forked.json.threadIri).toBe(forked.json.forkedThreadIri);
+    expect(forked.json.sessionStatus).toBe('completed');
 
     expect(capturedExec).toHaveLength(1);
     expect(capturedExec[0]!.handoffContext).toContain('Prior context with [REDACTED]');
     expect(capturedExec[0]!.handoffContext).not.toContain('sk-proj-1234567890abcdef1234');
 
-    // Verify real drizzle-solid persisted 3 total Messages (1 synced + 2 continued) linked to Thread
+    // Verify 3 total Messages (1 untouched on original thread + 2 on NEW forked thread)
     expect(pod.store.getQuads(null, DataFactory.namedNode(RDF_TYPE), DataFactory.namedNode(messageResource.config.type), null)).toHaveLength(3);
     expect(
       pod.store.getQuads(
-        DataFactory.namedNode(forked.json.threadIri),
+        DataFactory.namedNode(sourceThreadIri),
         DataFactory.namedNode(SIOC_HAS_MEMBER),
         null,
         null,
       ),
-    ).toHaveLength(3);
+    ).toHaveLength(1);
+    expect(
+      pod.store.getQuads(
+        DataFactory.namedNode(forked.json.forkedThreadIri),
+        DataFactory.namedNode(SIOC_HAS_MEMBER),
+        null,
+        null,
+      ),
+    ).toHaveLength(2);
 
     // Verify server-side redaction on persisted user & assistant message content
     const contentPred = DataFactory.namedNode(messageResource.columns.content.options.predicate!);
@@ -454,25 +510,33 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
     )[0]?.object.value;
     expect(chatPreview).toBe('Forked answer with Bearer [REDACTED]');
 
-    // Verify Thread & Session updatedAt advanced to replyTime
+    // Verify forked Thread updatedAt is replyTime while original Thread & Session remain untouched
     const expectedReplyIso = new Date(fixedNow.getTime() + 1).toISOString();
-    const threadUpdated = pod.store.getQuads(
-      DataFactory.namedNode(forked.json.threadIri),
+    const forkedUpdated = pod.store.getQuads(
+      DataFactory.namedNode(forked.json.forkedThreadIri),
       DataFactory.namedNode(threadResource.columns.updatedAt.options.predicate!),
       null,
       null,
     )[0]?.object.value;
-    expect(threadUpdated).toBe(expectedReplyIso);
+    expect(forkedUpdated).toBe(expectedReplyIso);
 
-    const sessionUpdated = pod.store.getQuads(
-      DataFactory.namedNode(forked.json.sessionIri),
+    const sourceThreadUpdatedAfter = pod.store.getQuads(
+      DataFactory.namedNode(sourceThreadIri),
+      DataFactory.namedNode(threadResource.columns.updatedAt.options.predicate!),
+      null,
+      null,
+    )[0]?.object.value;
+    expect(sourceThreadUpdatedAfter).toBe(sourceThreadUpdatedBefore);
+
+    const sessionUpdatedAfter = pod.store.getQuads(
+      DataFactory.namedNode(sessionIriBefore),
       DataFactory.namedNode(sessionResource.columns.updatedAt.options.predicate!),
       null,
       null,
     )[0]?.object.value;
-    expect(sessionUpdated).toBe(expectedReplyIso);
+    expect(sessionUpdatedAfter).toBe(sessionUpdatedBefore);
 
-    // Replaying same messageKeyPrefix writes zero duplicate messages
+    // Replaying same messageKeyPrefix hits the same deterministic forked thread and writes zero duplicate messages
     const replay = await invokeRoute(handler, {
       method: 'POST',
       url: `/api/host-sessions/${threadLocalId}/continue`,
@@ -487,8 +551,97 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
       },
     });
     expect(replay.status).toBe(200);
+    expect(replay.json.forkedThreadIri).toBe(forked.json.forkedThreadIri);
     expect(replay.json.messagesWritten).toBe(0);
     expect(pod.store.getQuads(null, DataFactory.namedNode(RDF_TYPE), DataFactory.namedNode(messageResource.config.type), null)).toHaveLength(3);
+  });
+
+  it('allows takeover through busy guard and rejects takeover with 400 when canTakeover is false', async () => {
+    const fixedNow = new Date('2026-12-26T10:00:00.000Z');
+    const capturedExec: HostSessionContinuationRequest[] = [];
+    const pod = createInMemorySolidPod({
+      now: () => fixedNow,
+      executor: {
+        continueSession: async (req) => {
+          capturedExec.push(req);
+          return {
+            replyText: 'Taken over cleanly',
+            newNativeSessionId: req.nativeSessionId,
+          };
+        },
+      },
+    });
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, { service: pod.syncService, continueService: pod.continueService });
+    const handler = routes.get('POST /api/host-sessions/:threadId/continue')!;
+
+    await pod.syncService.syncBatch(context, {
+      hostId: 'host_takeover',
+      hostName: 'Takeover Box',
+      deviceId: 'dev_takeover',
+      syncedAt: '2026-12-26T09:59:55.000Z',
+      sessions: [
+        {
+          harnessId: 'claude-code',
+          harnessName: 'Claude Code',
+          nativeSessionId: 'cc-takeover-1',
+          title: 'Active CLI session',
+          status: 'active',
+          resumable: true,
+          canTakeover: true,
+          canFork: true,
+          createdAt: '2026-12-26T09:50:00.000Z',
+          updatedAt: '2026-12-26T09:59:55.000Z',
+          messageCount: 1,
+          messages: [{ key: 'm1', role: 'user', content: 'In progress', createdAt: '2026-12-26T09:50:00.000Z' }],
+        },
+        {
+          harnessId: 'antigravity',
+          harnessName: 'Antigravity',
+          nativeSessionId: 'agy-app-locked',
+          title: 'Desktop App session',
+          status: 'active',
+          resumable: false,
+          canTakeover: false,
+          canFork: true,
+          sourcePath: '/Users/alice/.gemini/antigravity/brain/agy-app-locked/.system_generated/logs/transcript.jsonl',
+          createdAt: '2026-12-26T09:50:00.000Z',
+          updatedAt: '2026-12-26T09:59:55.000Z',
+          messageCount: 1,
+          messages: [{ key: 'm1', role: 'user', content: 'App chat', createdAt: '2026-12-26T09:50:00.000Z' }],
+        },
+      ],
+    });
+
+    const cliThreadId = hostHarnessThreadLocalId('dev_takeover', 'claude-code', 'cc-takeover-1');
+    const appThreadId = hostHarnessThreadLocalId('dev_takeover', 'antigravity', 'agy-app-locked');
+
+    const rejected = await invokeRoute(handler, {
+      method: 'POST',
+      url: `/api/host-sessions/${appThreadId}/continue`,
+      params: { threadId: appThreadId },
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: { prompt: 'Take over app', mode: 'takeover' },
+    });
+    expect(rejected.status).toBe(400);
+    expect(rejected.json.error).toBe('takeover_unsupported');
+    expect(rejected.json.capabilities).toEqual({ canTakeover: false, canFork: true });
+    expect(capturedExec).toHaveLength(0);
+
+    const takenOver = await invokeRoute(handler, {
+      method: 'POST',
+      url: `/api/host-sessions/${cliThreadId}/continue`,
+      params: { threadId: cliThreadId },
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: { prompt: 'Take over CLI', mode: 'takeover' },
+    });
+    expect(takenOver.status).toBe(200);
+    expect(takenOver.json.mode).toBe('takeover');
+    expect(takenOver.json.replyText).toBe('Taken over cleanly');
+    expect(capturedExec).toHaveLength(1);
+    expect(capturedExec[0]!.mode).toBe('takeover');
   });
 
   it('returns 202 pending_handoff when no local executor is wired for a remote/offline device', async () => {
@@ -647,7 +800,7 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
     expect(turn2.json.sessionIri).toBe(turn1.json.sessionIri);
     expect(turn2.json.messageCount).toBe(5);
 
-    // Turn 3: fork records latestNativeSessionId without overwriting resumedNativeSessionId
+    // Turn 3: fork creates a new forked Thread without mutating the original thread's native pointers
     clockMs += 60_000;
     const turn3 = await invokeRoute(handler, {
       method: 'POST',
@@ -658,9 +811,19 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
       body: { prompt: 'Fork branch', mode: 'fork', messageKeyPrefix: 't3' },
     });
     expect(turn3.status).toBe(200);
+    expect(turn3.json.forkedThreadIri).toBeTruthy();
+    expect(turn3.json.forkedThreadIri).not.toBe(turn1.json.threadIri);
     const ns3 = await readThreadProtocol();
-    expect(ns3?.latestNativeSessionId).toBe('agy-cli-fork-3');
+    expect(ns3?.latestNativeSessionId).toBe('agy-cli-new-2');
     expect(ns3?.resumedNativeSessionId).toBe('agy-cli-new-2');
+    const { db: forkDb } = await pod.syncService.openPodDb(context);
+    await forkDb.init(threadResource);
+    const forkRows: any[] = await forkDb.select().from(threadResource).execute();
+    const forkRow = forkRows.find((r) => forkDb.resolveRowIri(threadResource, { id: r.id, parent: r.parent }) === turn3.json.forkedThreadIri);
+    const forkProtocol = getProtocolMetadata(parseHostSessionMetadata(forkRow?.metadata), HOST_SESSION_PROTOCOL_NAMESPACE);
+    expect(forkProtocol?.nativeSessionId).toBe('agy-cli-fork-3');
+    expect(forkProtocol?.forkedFromThreadIri).toBe(turn1.json.threadIri);
+    expect(forkProtocol?.forkedFromNativeSessionId).toBe('agy-app-1');
   });
 
   it('scopes thread & handoff message queries without crawling /.data/ or decoy containers and handles direct IRIs & 404 chat container', async () => {

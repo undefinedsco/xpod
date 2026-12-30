@@ -4,6 +4,7 @@ import {
   defaultPiSessionRoots,
   executeContinuation,
   type ContinueExecutionResult,
+  type HostSessionActionCapabilities,
 } from '@undefineds.co/xpod-client';
 import { getLoggerFor } from 'global-logger-factory';
 import type {
@@ -42,6 +43,7 @@ export type HostSessionContinueJobOutcome =
     message?: string;
     sessionStatus?: 'active';
     suggestion?: 'fork_or_wait';
+    capabilities?: HostSessionActionCapabilities;
   }
   | {
     ok: false;
@@ -153,10 +155,12 @@ export class HostSessionContinueBusyError extends Error {
   public readonly code = 'session_busy' as const;
   public readonly sessionStatus = 'active' as const;
   public readonly suggestion = 'fork_or_wait' as const;
+  public readonly capabilities?: HostSessionActionCapabilities;
 
-  constructor(message: string) {
+  constructor(message: string, capabilities?: HostSessionActionCapabilities) {
     super(message);
     this.name = 'HostSessionContinueBusyError';
+    this.capabilities = capabilities;
   }
 }
 
@@ -296,7 +300,10 @@ export class HostSessionContinueBroker {
       };
     }
     if (result.code === 'session_busy') {
-      throw new HostSessionContinueBusyError(result.message);
+      throw new HostSessionContinueBusyError(
+        result.message,
+        'capabilities' in result ? result.capabilities : undefined,
+      );
     }
     throw httpError(result.status >= 400 && result.status < 600 ? result.status : 502, sanitizeHostSessionText(result.message, 500), result.code);
   }
@@ -564,6 +571,7 @@ export class HostSessionContinueBroker {
           error: 'session_busy',
           sessionStatus: 'active',
           suggestion: 'fork_or_wait',
+          ...(input.outcome.capabilities ? { capabilities: input.outcome.capabilities } : {}),
           message,
           threadId: record.request.threadId,
           threadIri: record.request.threadIri,
