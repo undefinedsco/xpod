@@ -3,8 +3,10 @@ import {
   DEFAULT_HOST_SESSION_SYNC_BATCH_SIZE,
   HostHarnessScannerRegistry,
   MAX_HOST_SESSION_SYNC_BATCH_SIZE,
+  createHostSessionWatchTrigger,
   normalizeHostSessionSyncBatchSize,
   runHostSessionSyncLoop,
+  type HostHarnessScanOptions,
   type HostHarnessSessionScanner,
   type HostHarnessSessionSummary,
   type HostSessionSyncCycleResult,
@@ -265,4 +267,50 @@ test('runHostSessionSyncLoop re-uploads when only session title changes', async 
   expect(stats.skippedUnchanged).toBe(1);
   expect(postedTitles).toEqual(['Raw prompt fallback', 'Native session title']);
   expect(cycles.map((c) => c.httpCalled)).toEqual([true, true, false]);
+});
+
+test('runHostSessionSyncLoop defaults to metadata-only (withMessages: false) and watch trigger debounces/falls back safely', async () => {
+  const seenOptions: HostHarnessScanOptions[] = [];
+  const registry = new HostHarnessScannerRegistry().register({
+    id: 'codex',
+    displayName: 'Codex',
+    resumable: true,
+    scan: async (opts) => {
+      seenOptions.push(opts);
+      return [makeSession({ messages: opts.withMessages ? makeSession().messages : undefined })];
+    },
+  });
+
+  await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-meta',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry,
+    once: true,
+    fetchImpl: (async () => new Response(JSON.stringify({ syncedCount: 1 }), { status: 200 })) as typeof fetch,
+  });
+  expect(seenOptions[0]?.withMessages).toBe(false);
+
+  // Debounced fs.watch trigger coalesces rapid events and falls back cleanly when watch throws
+  let listener: (() => void) | undefined;
+  let closed = false;
+  const trigger = createHostSessionWatchTrigger({
+    roots: ['/missing-throws', '/active-root'],
+    debounceMs: 500,
+    watchImpl: (dir, _opts, cb) => {
+      if (dir === '/missing-throws') throw new Error('ENOENT');
+      listener = cb;
+      return { close: () => { closed = true; } };
+    },
+  });
+  expect(listener).toBeDefined();
+  const started = Date.now();
+  const waiting = trigger.waitForNext(10_000);
+  listener!();
+  listener!();
+  await waiting;
+  expect(Date.now() - started).toBeGreaterThanOrEqual(450);
+  expect(Date.now() - started).toBeLessThan(5_000);
+  trigger.close();
+  expect(closed).toBe(true);
 });

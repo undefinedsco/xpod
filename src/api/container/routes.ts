@@ -88,6 +88,15 @@ import { registerHostSessionRoutes } from '../handlers/HostSessionSyncHandler';
 import { HostSessionContinueBroker } from '../service/HostSessionContinueBroker';
 import { HostSessionContinueService } from '../service/HostSessionContinueService';
 import { HostSessionSyncService } from '../service/HostSessionSyncService';
+import {
+  CloudBrokerRelayTransport,
+  DirectHttpTransport,
+  HostSessionDataPlane,
+  HostTransportRouter,
+  InMemoryHostSessionCatalogStore,
+  RedisHostSessionCatalogStore,
+} from '../service/host-sessions';
+import Redis from 'ioredis';
 import { AiClientConfigurationService } from '../service/AiClientConfigurationService';
 import type { EdgeNodeRepository } from '../../identity/drizzle/EdgeNodeRepository';
 import { UsageRepository } from '../../storage/quota/UsageRepository';
@@ -497,8 +506,28 @@ function registerSharedRoutes(
       return [...new Set(owned.flatMap((pod) => [pod.edgeNodeId, pod.nodeId]).filter((id): id is string => id !== undefined))];
     }
     : undefined;
+  const hostSessionCatalogRedis = config.redisUrl
+    ? new Redis(config.redisUrl, { lazyConnect: false, maxRetriesPerRequest: 2 })
+    : undefined;
+  if (hostSessionCatalogRedis) {
+    server.addShutdownHandler(async () => {
+      await hostSessionCatalogRedis.quit().catch(() => { hostSessionCatalogRedis.disconnect(false); });
+    });
+  }
+  const hostSessionCatalog = hostSessionCatalogRedis
+    ? new RedisHostSessionCatalogStore({ client: hostSessionCatalogRedis })
+    : new InMemoryHostSessionCatalogStore();
+  const hostSessionRouter = new HostTransportRouter([
+    new DirectHttpTransport(),
+    new CloudBrokerRelayTransport({ broker: hostSessionContinueBroker }),
+  ]);
+  const hostSessionDataPlane = new HostSessionDataPlane({
+    catalog: hostSessionCatalog,
+    router: hostSessionRouter,
+  });
   registerHostSessionRoutes(server, {
     service: hostSessionSyncService,
+    dataPlane: hostSessionDataPlane,
     continueService: new HostSessionContinueService({
       syncService: hostSessionSyncService,
       broker: hostSessionContinueBroker,
