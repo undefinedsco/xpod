@@ -1,6 +1,6 @@
 # Worker 工作区与权限的统一管理
 
-> 状态：**设计已获用户同意（2026-12-29），尚未实现**。
+> 状态：**设计已获用户同意（2026-12-29）。第 4 节“工作区”已在 `xpod worker` 实现（见下方现状）；其余部分按第 7 节的步骤推进。**
 > 范围：所有执行 Xpod 任务的 harness，不只 Claude。
 > 本文取代 [`autonomy-approval-and-decision-model.md`](autonomy-approval-and-decision-model.md) §2.4 第 1 条（保留本机 `routine` 直通）。实现合入前，运行时仍按旧规则执行。
 
@@ -17,8 +17,13 @@
 | 权限判断 | AGY、Claude、Codex、DSH 共用一个权限桥，规则按操作判断，不看 harness | `createReviewedAcpInstallation.ts`、`RoutineWorkspaceApprovals.ts` |
 | 免问范围 | 写在本机 `native-acp-review.json` 的 `routine` | `ApprovedNativeAcpReview.ts` |
 | Pod 授权 | 模型和 LinX 页面已有，Xpod 执行时不读取 | `grantResource` |
-| 自动建副本 | 有 `GitWorktreeService`，但经审核的启动路径遇到 `worktree` 直接拒绝 | `AcpAgentRuntime.ts`、`createReviewedAcpInstallation.ts` |
-| `xpod worker allow` | 只能登记 Claude 和 Codex；审批文件本身支持四种 | `AgentWorkerCommand.ts` |
+| 自动建副本 | **`xpod worker` 已实现**：任务带 `--repository` 和 `--base` 时，worker 按本机登记建独立副本、以副本为目录运行任意已审核 harness、把改动存成来源仓库的新分支 `xpod/<任务名>`、再回收。经审核的启动路径仍拒绝 `worktree`；`GitWorktreeService` 不用于此 | `ManagedWorkCopies.ts`、`RepositoryWork.ts`、`AgentWorker.ts`、`WorkCopyBranchWriter.ts` |
+| 仓库登记 | **已实现**：`xpod worker repo add/remove/list` 在本机登记来源目录、允许的 harness、设备上限（`--routine`）、可选准备命令、副本数和磁盘上限，并在 Pod 建立或复用 `repositoryResource` | `AgentWorkerRepositoryCommand.ts`、`WorkCopyRepositoryRegistry.ts`、`WorkCopyPodStore.ts` |
+| 派任务 | **已实现**：`xpod task dispatch --repository <IRI> --base <分支或提交>` 写入 Task 的 `repository`、`baseRef`；`Task.workspace` 必填，仓库任务把它设为仓库 IRI，设备不从任务里读任何本机路径 | `packages/xpod-cli/src/commands/task.ts` |
+| 准备命令 | **已实现**：只来自本机登记，程序按路径、摘要和版本固定，在系统沙箱里运行（只写副本和该仓库专属缓存，环境变量走短名单，仅此一次启动联网，有超时和进程树回收）；没有沙箱就不运行 | `SandboxedPrepareExecutor.ts` |
+| 副本检查 | **已实现**：对副本的 git 检查读取本机另建的可信 git 目录，并在系统沙箱里运行（断网、副本只读）；没有沙箱时退回只用可信 git 目录并提示 | `SandboxedGitRunner.ts`、`WorkCopyGit.ts` |
+| 副本状态回写 | **已实现**：每个副本的状态写入 `workCopyResource`（不含本机路径），写失败不影响本机状态，之后补发 | `WorkCopyPodStore.ts` |
+| `xpod worker allow` | 只能登记 Claude 和 Codex；审批文件本身支持四种；行为不变，仍可与仓库登记并存 | `AgentWorkerCommand.ts` |
 | Pi | 走自己的运行时，不经过上述权限桥 | `PiAgentRuntimeDriver.ts` |
 
 所以主要工作是补齐共用层，不为每个 harness 各写一套。
@@ -130,4 +135,5 @@
 - Pi 的工具执行前接入点能否覆盖它的全部写入路径。
 - AGY 官方登录能否按账号隔离目录。
 - 两个真实订阅同时运行；目前没有找到这项的验收记录。
-- 准备命令需要联网，沙箱内能否只对它放开网络。
+- 准备命令需要联网，沙箱内能否只对它放开网络。**已核实（macOS Seatbelt）**：沙箱的网络开关按次启动设置（`AgentProcessPolicy.isolateNetwork`），准备命令那一次放开、其余启动（harness 以外的 git 检查）断网，测试用同一程序在两种设置下分别连接本机端口证实。放开是整体的，不能只开放部分主机，也不过滤域名；联网时沿用宿主机的代理环境变量。Linux（bubblewrap）路径没有在本机核实。
+- 保存改动用来源仓库里的新分支，不推送；一个副本带有 stash、没有分支指向的提交（例如 `reset` 之后只剩 reflog 的提交）、子模块引用时不保存、不回收，待所有者处理。是否要把这类提交也收进某个 ref，需要所有者决定。

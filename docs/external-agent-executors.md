@@ -57,6 +57,7 @@ Claude 执行器与“Anthropic API 模型由 pi 执行”是两条不同路径�
   - 共用登录依靠 `CLAUDE_SECURESTORAGE_CONFIG_DIR`，它决定 Claude 的钥匙串条目、凭据文件和刷新锁的位置。macOS 沙箱内没有可用的登录钥匙串，登录因此存为该私有目录下的凭据文件。该变量在 Claude Code 2.1.308 中核实，官方文档尚未收录；换用新版本时须重新核实，失效的表现是每个目录又各自要求登录。
   - 任一批准目录中的任务都能读写这份登录，因此只在同一用户内共用。旧版按目录保存的登录不迁移，升级后重新登录一次。
 - 设备不运行本机 Xpod 服务时，由 `xpod worker` 接任务并启动同一执行器，见[模块分发规范](module-distribution.md#不运行本机服务只接任务xpod-worker)。
+- **按任务自动准备工作副本**（2026-12-29 用户同意的设计，已实现，见[Worker 工作区与权限](worker-workspace-and-permissions.md)）：任务引用仓库资源和基线（`Task.repository`、`Task.baseRef`）而不写本机路径，设备主人用 `xpod worker repo add` 登记来源目录、允许的 harness 和设备上限。worker 为每个任务建一份独立副本（固定提交，不共享对象，不用 git worktree），以副本为工作目录启动执行器，结束后把改动存成来源仓库里的新分支 `xpod/<任务名>`，再按规则回收。这一层对所有执行器相同，不按执行器名分支：副本目录只来自 worker 自己登记的副本，不来自任务里的任何路径；执行器照常经审核的启动路径、审批桥和系统沙箱运行，判断 Pod 授权时的对象改为仓库 IRI，设备上限取自仓库登记。同一仓库的不同任务各用各的副本，工作区锁按副本分别计。准备命令只来自本机登记，在系统沙箱里运行（见[模块分发规范](module-distribution.md#不运行本机服务只接任务xpod-worker)）。Pi 走自己的运行时，不经这条路径。
 - 实施时先核对已有原生会话和用户授权；普通已授权登录不重复索取确认，只有缺少必要用户操作、需要接受新协议或扩大权限时才按相应动作要求处理。
 
 ### 3.2.1 DeepSeek Harness（dsh）
@@ -144,7 +145,7 @@ Codex 通过 [codex-acp](https://github.com/agentclientprotocol/codex-acp) 接�
   - `workspaceRead`：读取工作区，以及执行器自己的临时目录（原生会话目录下的 `tmp/`，用于读回被截断的工具输出）。
   - `readCommands`：从程序内置的只读命令集合（`ROUTINE_WORKSPACE_OPERATIONS.readCommands` 与 `versionCommands`）中选用；机主只能收窄，不能加入集合外的命令。一行命令里的每条命令都必须被选中。
   - `testCommands`：从程序内置的测试命令中选用，目前是 `vitest run` 和 `tsc --noEmit`，且只认工作区自身 `node_modules/.bin` 下的程序。
-  - `superagentControl`：`xpod superagent …`、`xpod task dispatch`、`xpod report submit`，带 `--url`、`--pod-url`、`--workspace` 时不算。
+  - `superagentControl`：`xpod superagent …`、`xpod task dispatch`、`xpod report submit`，带 `--url`、`--pod-url`、`--workspace`、`--repository` 时不算。
   - 修改后的声明在服务下次加载审批文件后生效；运行中途改动不会扩大放行范围，期间按“未声明”处理。
 
   程序侧的硬性边界不受声明影响，始终进入审批：联网、安装依赖、`git` 写操作（commit/push/fetch/checkout 等）、工作区外读写、经链接逃逸、未知工具或命令，以及命令行里的变量展开、命令替换、文件重定向、通配符、环境变量前缀。命令行只接受引号、管道、`&&`/`||`/`;` 以及 `2>&1`、`>/dev/null`。`cd` 只接受一个不以 `-` 开头、确实存在的工作区目录，同一行只能用 `&&`/`|` 连接，且 `cd` 本身不在管道中，保证算出的工作目录与 shell 实际所在目录一致。递归读取时跟随链接的选项（grep `-R`、rg `-L`/`--follow`、find `-L`/`-H`/`-follow`、ls `-L`、递归 diff）按命令声明拒绝。
