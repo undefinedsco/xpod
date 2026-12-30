@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
+import { buildTaskDispatchSparqlUpdate } from '../../packages/xpod-cli/src/commands/task';
 import { runAgentWorkerCommand } from '../../src/api/runs/AgentWorkerCommand';
 import { readNativeAcpReviewDocument } from '../../src/api/runs/ApprovedNativeAcpReview';
 import { WorkCopyRepositoryRegistry } from '../../src/api/runs/WorkCopyRepositoryRegistry';
@@ -95,6 +96,13 @@ it.skipIf(process.platform === 'win32')('registers a repository in the Pod and o
   await expect(run('repo', 'frobnicate', source)).rejects.toThrow('Unknown command');
   // Nothing of a refused request was kept.
   expect((await WorkCopyRepositoryRegistry.load(workerRoot, review.deviceId)).get(resource)).toMatchObject({ maxCopies: 2 });
+
+  // A repository task reads back from the Pod with the shared fields and no local path.
+  const update = buildTaskDispatchSparqlUpdate({ instruction: 'say hello', repository: resource, baseRef: 'main', runner: 'acp:claude' });
+  await fixture.patch(update);
+  const dispatched = await fixture.load(`index.ttl#${/<#(task-[0-9a-f]{12})>/u.exec(update)![1]}`);
+  expect(dispatched).toMatchObject({ repository: resource, baseRef: 'main', workspace: resource, prompt: 'say hello' });
+  expect(JSON.stringify(dispatched)).not.toContain(source);
 
   // `worker allow` still approves a directory exactly as before, next to the repository.
   const project = path.join(fixture.root, 'project');

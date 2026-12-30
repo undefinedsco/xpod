@@ -17,6 +17,12 @@ export interface TaskRecordData {
   prompt: string;
   thread: string;
   workspace: WorkspaceRef;
+  /**
+   * The shared repository resource the task works in, with the baseline to start from. A task that names one
+   * does not name a local path: the executing device resolves its own managed copy.
+   */
+  repository?: string;
+  baseRef?: string;
   runner: string;
   status: TaskStatusType;
   triggerKind: TaskTriggerKindType;

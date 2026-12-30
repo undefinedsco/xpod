@@ -38,6 +38,26 @@ test('task dispatch SPARQL update carries swarm role and model tier only when pr
   expect(withoutSwarm).toContain('PREFIX xsd:');
 });
 
+test('task dispatch with a repository names it as the workspace and carries the baseline, never a path', () => {
+  const repository = 'https://pod.example/alice/.data/repositories/repo-1.ttl';
+  const update = buildTaskDispatchSparqlUpdate({ instruction: 'Fix it', repository, baseRef: 'release/1.2' });
+  expect(update).toContain(`udfs:workspace <${repository}>`);
+  expect(update).toContain(`udfs:repository <${repository}>`);
+  expect(update).toContain('udfs:baseRef "release/1.2"');
+  const bare = buildTaskDispatchSparqlUpdate({ instruction: 'Fix it', repository });
+  expect(bare).not.toContain('udfs:baseRef');
+  const plain = buildTaskDispatchSparqlUpdate({ instruction: 'Fix it', workspace: 'https://pod.example/alice/workspaces/app/' });
+  expect(plain).not.toContain('udfs:repository');
+  expect(() => buildTaskDispatchSparqlUpdate({ instruction: 'x', repository, workspace: 'https://pod.example/w/' })).toThrow('not both');
+  expect(() => buildTaskDispatchSparqlUpdate({ instruction: 'x', baseRef: 'main' })).toThrow('--base needs --repository');
+  for (const bad of [ '/work/app', 'file:///work/app', 'https://user:pw@pod.example/r', 'https://pod.example/r#frag', 'not a url' ]) {
+    expect(() => buildTaskDispatchSparqlUpdate({ instruction: 'x', repository: bad })).toThrow('Invalid repository IRI');
+  }
+  for (const bad of [ '../x', 'a..b', '-rf', 'main@{1}', 'a b', '--upload-pack=x', 'x.lock' ]) {
+    expect(() => buildTaskDispatchSparqlUpdate({ instruction: 'x', repository, baseRef: bad })).toThrow('Invalid base');
+  }
+});
+
 test('task cancel SPARQL update only matches an existing Task', () => {
   const update = buildTaskCancelSparqlUpdate({ taskId: 'https://pod.example/data/task/index.ttl#task-1', reason: 'No longer needed' });
   const where = update.slice(update.indexOf('WHERE {'));

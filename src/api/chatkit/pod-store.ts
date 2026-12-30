@@ -419,6 +419,8 @@ type TaskRecordSource = {
   prompt?: string | null;
   thread?: string | null;
   workspace?: string | null;
+  repository?: string | null;
+  baseRef?: string | null;
   runner?: string | null;
   status?: string | null;
   triggerKind?: string | null;
@@ -1436,6 +1438,8 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       priority: record.priority || undefined,
       thread: this.toResourceRelation(Thread, record.thread, context) ?? '',
       workspace: record.workspace || '',
+      ...(record.repository && { repository: record.repository }),
+      ...(record.baseRef && { baseRef: record.baseRef }),
       runner: record.runner || (typeof xpod?.runner === 'string' ? xpod.runner : ''),
       status: (record.status || 'active') as TaskRecordData['status'],
       triggerKind: (record.triggerKind || xpod?.triggerKind || 'once') as TaskRecordData['triggerKind'],
@@ -3959,6 +3963,8 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       instruction: task.prompt,
       prompt: task.prompt,
       workspace: task.workspace,
+      ...(task.repository && { repository: task.repository }),
+      ...(task.baseRef && { baseRef: task.baseRef }),
       status: task.status,
       metadata: this.jsonObjectOrNull(metadata),
       createdAt: this.timestampToIso(task.createdAt) ?? new Date().toISOString(),
