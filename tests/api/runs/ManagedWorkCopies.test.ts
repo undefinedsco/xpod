@@ -290,8 +290,8 @@ describe('state, reports and crash recovery', () => {
   });
 
   it('recovers from a crash in the middle of preparing and prepares again', async () => {
-    let release: () => void = () => undefined;
-    const hang: PrepareCommandExecutor = { run: () => new Promise(resolve => { release = () => resolve({ exitCode: 0 }); }) };
+    const run = vi.fn(() => new Promise<{ exitCode: number }>(() => undefined));
+    const hang: PrepareCommandExecutor = { run };
     const first = await open({ registry: { prepareCommand: [ 'x' ] }, executor: hang });
     void first.prepare(input()).catch(() => undefined);
     await vi.waitFor(async () => expect((await first.list())[0]?.state).toBe('preparing'));
@@ -300,8 +300,9 @@ describe('state, reports and crash recovery', () => {
     const [ partial ] = await first.list();
     expect(partial.state).toBe('preparing');
     expect(existsSync(partial.directory)).toBe(true);
-    await close(first); // the process "dies": its lock is released and it never writes again
-    release();
+    // The old process must have stopped writing before its lock is released.
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    await close(first); // leave preparation blocked: a dead process never resumes
 
     const second = await open({ registry: { prepareCommand: [ 'x' ] }, executor: { run: async () => ({ exitCode: 0 }) } });
     const [ recovered ] = await second.list();
