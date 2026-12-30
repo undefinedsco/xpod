@@ -5,6 +5,7 @@ export * from './continue.js';
 export * from './worker.js';
 export * from './registry.js';
 export * from './sync-loop.js';
+export * from './webrtc-peer.js';
 export { AntigravitySessionScanner } from './scanners/antigravity.js';
 export { ClaudeCodeSessionScanner } from './scanners/claude-code.js';
 export { CodexSessionScanner } from './scanners/codex.js';

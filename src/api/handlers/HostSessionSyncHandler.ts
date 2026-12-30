@@ -12,6 +12,11 @@ import {
 import type { HostSessionContinueService } from '../service/HostSessionContinueService';
 import type { HostSessionSyncContext, HostSessionSyncService } from '../service/HostSessionSyncService';
 import type { HostSessionDataPlane } from '../service/host-sessions';
+import {
+  InMemoryWebRtcSignalingStore,
+  WEBRTC_MAX_FRAME_BYTES,
+  validateSdpDescriptor,
+} from '../service/host-sessions/webrtc-signaling';
 import { sendPodAccessFailure } from './PodAccessFailureResponse';
 import { readBoundedRequestBody } from './readBoundedRequestBody';
 
@@ -27,6 +32,7 @@ export interface HostSessionSyncHandlerOptions {
   broker?: HostSessionContinueBroker;
   nodeAuth?: Pick<NodeTokenAuthenticator, 'canAuthenticate' | 'authenticate'>;
   ownedDeviceIds?: (webId: string) => Promise<string[]>;
+  webrtcSignaling?: InMemoryWebRtcSignalingStore;
 }
 
 function sendJson(response: ServerResponse, statusCode: number, payload: unknown, headers?: Record<string, string>): void {
@@ -86,6 +92,10 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
   }
   const obj = raw as Record<string, unknown>;
   if (obj.ok === true) {
+    if (obj.answer && typeof obj.answer === 'object' && !Array.isArray(obj.answer)) {
+      const answer = validateSdpDescriptor(obj.answer, 'answer', WEBRTC_MAX_FRAME_BYTES);
+      return { ok: true, answer };
+    }
     if (Array.isArray(obj.messages)) {
       const messages = obj.messages
         .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
@@ -302,12 +312,19 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
         const url = new URL(request.url ?? '', 'http://localhost');
         const deviceId = parseDeviceId(url.searchParams.get('deviceId'));
         const waitSeconds = parseWaitSeconds(url.searchParams.get('wait'));
+        const webrtcParam = url.searchParams.get('webrtc');
+        const webrtcSupported = webrtcParam === '1' || webrtcParam === 'true'
+          ? true
+          : webrtcParam === '0' || webrtcParam === 'false'
+            ? false
+            : undefined;
         const principal = await resolveDeviceAuth(request, deviceId);
 
         const job = await broker.waitForNextJob({
           deviceId,
           waitMs: waitSeconds * 1000,
           signal: abortController.signal,
+          ...(webrtcSupported !== undefined ? { webrtcSupported } : {}),
           ...(principal.kind === 'solid'
             ? { ownerWebId: principal.ownerWebId }
             : {
@@ -378,11 +395,194 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
             }),
         });
 
+        if (
+          options.webrtcSignaling
+          && job.op === 'webrtc_offer'
+          && job.status === 'completed'
+          && outcome.ok
+          && 'answer' in outcome
+        ) {
+          const signalId = typeof job.nativeSessionId === 'string' ? job.nativeSessionId : '';
+          if (signalId) {
+            options.webrtcSignaling.recordAnswer({
+              signalId,
+              ownerWebId: job.ownerWebId,
+              deviceId,
+              answer: outcome.answer,
+            });
+          }
+        }
+
         sendJson(response, 200, { job }, { 'Cache-Control': 'no-store' });
       } catch (error) {
         sendHandlerError(response, error);
       }
     });
+
+    if (options.webrtcSignaling) {
+      const signaling = options.webrtcSignaling;
+
+      server.post('/api/host-sessions/webrtc/sessions', guarded(async (request, context) => {
+        if (!isSolidAuth(context.auth)) {
+          throw Object.assign(new Error('Authentication required'), { statusCode: 401 });
+        }
+        const buffers = await readBoundedRequestBody(
+          request,
+          WEBRTC_MAX_FRAME_BYTES,
+          'WebRTC signaling offer payload exceeds 32 KiB',
+        );
+        const rawText = Buffer.concat(buffers).toString('utf8');
+        let parsed: unknown;
+        try {
+          parsed = rawText ? JSON.parse(rawText) : undefined;
+        } catch {
+          throw Object.assign(new Error('Request body must be valid JSON'), { statusCode: 400 });
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw Object.assign(new Error('Request body must be a JSON object'), { statusCode: 400 });
+        }
+        const body = parsed as Record<string, unknown>;
+        const deviceId = parseDeviceId(body.deviceId);
+        if (options.ownedDeviceIds) {
+          const owned = await options.ownedDeviceIds(context.auth.webId);
+          if (!owned.includes(deviceId)) {
+            throw Object.assign(new Error('Device does not belong to authenticated owner'), { statusCode: 403 });
+          }
+        }
+        const session = signaling.createSession({
+          ownerWebId: context.auth.webId,
+          deviceId,
+          offer: body.offer,
+        });
+        const job = broker.enqueueOpJob({
+          op: 'webrtc_offer',
+          ownerWebId: context.auth.webId,
+          podUrl: context.podUrl ?? '',
+          targetDeviceId: deviceId,
+          activeWithinSeconds: 60,
+          request: {
+            signalId: session.signalId,
+            deviceId,
+            offer: session.offer as { type: 'offer'; sdp: string },
+            threadId: session.signalId,
+            threadIri: '',
+            chatIri: '',
+            harnessId: 'webrtc',
+            harnessName: 'WebRTC',
+            nativeSessionId: session.signalId,
+            hostId: deviceId,
+          },
+        });
+        return {
+          statusCode: 201,
+          payload: {
+            signalId: session.signalId,
+            deviceId: session.deviceId,
+            status: session.status,
+            expiresAt: session.expiresAt,
+            jobId: job.jobId,
+          },
+          headers: { 'Cache-Control': 'no-store' },
+        };
+      }));
+
+      server.get('/api/host-sessions/webrtc/sessions/:signalId', async (request, response, params) => {
+        try {
+          const signalId = decodePathParam(params?.signalId).trim();
+          if (!signalId) {
+            throw Object.assign(new Error('signalId is required'), { statusCode: 400 });
+          }
+          const url = new URL(request.url ?? '', 'http://localhost');
+          let session;
+          if (request.auth?.type === 'solid') {
+            session = signaling.getSession(signalId, request.auth.webId);
+          } else {
+            const deviceId = parseDeviceId(url.searchParams.get('deviceId'));
+            const principal = await resolveDeviceAuth(request, deviceId);
+            if (principal.kind === 'solid') {
+              session = signaling.getSession(signalId, principal.ownerWebId);
+            } else {
+              session = await signaling.getSessionForDevice(signalId, principal.nodeId, async (ownerWebId) => {
+                const owned = await options.ownedDeviceIds!(ownerWebId);
+                return owned.includes(principal.nodeId);
+              });
+            }
+          }
+          if (!session) {
+            sendJson(response, 404, { error: 'signal_not_found' }, { 'Cache-Control': 'no-store' });
+            return;
+          }
+          sendJson(response, 200, session, { 'Cache-Control': 'no-store' });
+        } catch (error) {
+          sendHandlerError(response, error);
+        }
+      });
+
+      server.post('/api/host-sessions/webrtc/sessions/:signalId/candidates', async (request, response, params) => {
+        try {
+          const signalId = decodePathParam(params?.signalId).trim();
+          if (!signalId) {
+            throw Object.assign(new Error('signalId is required'), { statusCode: 400 });
+          }
+          const buffers = await readBoundedRequestBody(
+            request,
+            WEBRTC_MAX_FRAME_BYTES,
+            'WebRTC ICE candidate payload exceeds 32 KiB',
+          );
+          const rawText = Buffer.concat(buffers).toString('utf8');
+          let parsed: unknown;
+          try {
+            parsed = rawText ? JSON.parse(rawText) : undefined;
+          } catch {
+            throw Object.assign(new Error('Request body must be valid JSON'), { statusCode: 400 });
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw Object.assign(new Error('Request body must be a JSON object'), { statusCode: 400 });
+          }
+          const body = parsed as Record<string, unknown>;
+          const url = new URL(request.url ?? '', 'http://localhost');
+
+          let result;
+          if (request.auth?.type === 'solid') {
+            const role: 'client' | 'host' = body.role === 'host' ? 'host' : 'client';
+            result = await signaling.addCandidate({
+              signalId,
+              role,
+              candidate: body.candidate,
+              ownerWebId: request.auth.webId,
+              ...(typeof body.deviceId === 'string' && body.deviceId.trim() ? { deviceId: body.deviceId.trim() } : {}),
+            });
+          } else {
+            const deviceId = parseDeviceId(body.deviceId ?? url.searchParams.get('deviceId'));
+            const principal = await resolveDeviceAuth(request, deviceId);
+            if (principal.kind === 'solid') {
+              const role: 'client' | 'host' = body.role === 'host' ? 'host' : 'client';
+              result = await signaling.addCandidate({
+                signalId,
+                role,
+                candidate: body.candidate,
+                ownerWebId: principal.ownerWebId,
+                deviceId,
+              });
+            } else {
+              result = await signaling.addCandidate({
+                signalId,
+                role: 'host',
+                candidate: body.candidate,
+                deviceId: principal.nodeId,
+                authorizeOwner: async (ownerWebId) => {
+                  const owned = await options.ownedDeviceIds!(ownerWebId);
+                  return owned.includes(principal.nodeId);
+                },
+              });
+            }
+          }
+          sendJson(response, 200, { ok: true, ...result }, { 'Cache-Control': 'no-store' });
+        } catch (error) {
+          sendHandlerError(response, error);
+        }
+      });
+    }
   }
 
   if (options.dataPlane || options.continueService) {

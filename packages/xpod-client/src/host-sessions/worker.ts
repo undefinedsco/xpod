@@ -12,9 +12,17 @@ import {
 import { redactSecrets } from './redaction.js';
 import { createDefaultScannerRegistry, type HostHarnessScannerRegistry } from './registry.js';
 import type { HostHarnessSessionMessage } from './types.js';
+import {
+  HostWebRtcPeerManager,
+  type WebRtcIceCandidatePayload,
+  type WebRtcIceServerConfig,
+  type WebRtcSessionDescriptionPayload,
+  type WeriftModule,
+} from './webrtc-peer.js';
 
 const DEVICE_JOBS_NEXT_PATH = '/api/host-sessions/device/jobs/next';
 const DEVICE_JOBS_BASE_PATH = '/api/host-sessions/device/jobs';
+const WEBRTC_SESSIONS_BASE_PATH = '/api/host-sessions/webrtc/sessions';
 
 export const DEFAULT_WORKER_WAIT_SECONDS = 25;
 export const MAX_WORKER_WAIT_SECONDS = 30;
@@ -26,7 +34,7 @@ export type HostSessionWorkerAuth =
   | { type: 'solid'; token: string; podUrl?: string }
   | { type: 'node'; nodeToken: string };
 
-export type HostSessionJobOp = 'continue' | 'read_messages';
+export type HostSessionJobOp = 'continue' | 'read_messages' | 'webrtc_offer';
 
 export interface ReadMessagesJobRequest {
   threadId: string;
@@ -67,6 +75,9 @@ export interface ClaimedContinuationJob {
     sourcePath?: string;
     afterCursor?: string;
     limit?: number;
+    signalId?: string;
+    offer?: WebRtcSessionDescriptionPayload;
+    iceServers?: WebRtcIceServerConfig[];
   };
 }
 
@@ -111,6 +122,14 @@ export interface HostSessionContinueWorkerOptions {
   sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   onLog?: (message: string) => void;
   onJobEvent?: (event: HostSessionWorkerJobEvent) => void;
+  /** Advertise `webrtc=1` on heartbeat polls and lazily handle `op: 'webrtc_offer'` jobs. Defaults to `true`. */
+  enableWebRtc?: boolean;
+  webrtcPeerManager?: HostWebRtcPeerManager;
+  maxWebRtcPeers?: number;
+  webrtcIdleTimeoutMs?: number;
+  webrtcIceServers?: WebRtcIceServerConfig[];
+  /** Optional lazy `werift` module loader override for tests. */
+  loadWerift?: () => Promise<WeriftModule>;
 }
 
 function normalizeOrigin(raw: string): string {
@@ -299,12 +318,97 @@ export async function runHostSessionContinueWorkerLoop(
   };
 
   const activeTasks = new Set<Promise<void>>();
+  const enableWebRtc = options.enableWebRtc !== false;
+  const ownsPeerManager = !options.webrtcPeerManager;
+  let peerManager = options.webrtcPeerManager;
+  const candidatePollTimers = new Map<string, ReturnType<typeof setInterval>>();
+  const seenRemoteCandidates = new Map<string, Set<string>>();
+
+  const stopCandidatePolling = (signalId: string): void => {
+    const timer = candidatePollTimers.get(signalId);
+    if (timer) {
+      clearInterval(timer);
+      candidatePollTimers.delete(signalId);
+    }
+    seenRemoteCandidates.delete(signalId);
+  };
+
+  const ensurePeerManager = (): HostWebRtcPeerManager => {
+    if (!peerManager) {
+      peerManager = new HostWebRtcPeerManager({
+        scannerRegistry: options.scannerRegistry,
+        continuationRegistry: registry,
+        homeDir: options.homeDir,
+        allowedSessionRoots,
+        runner: options.runner,
+        timeoutMs: options.timeoutMs,
+        maxPeers: options.maxWebRtcPeers,
+        idleTimeoutMs: options.webrtcIdleTimeoutMs,
+        iceServers: options.webrtcIceServers,
+        onLog: options.onLog,
+        loadWerift: options.loadWerift,
+        onLocalCandidate: async (signalId, candidate) => {
+          const url = `${origin}${WEBRTC_SESSIONS_BASE_PATH}/${encodeURIComponent(signalId)}/candidates`;
+          await sendHostSessionRequest(fetchImpl, url, options.auth, options.getAuthHeaders, deviceId, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId, role: 'host', candidate }),
+            signal: AbortSignal.timeout(10_000),
+          });
+        },
+        onPeerStateChange: (signalId, state) => {
+          if (state === 'connected' || state === 'closed' || state === 'failed' || state === 'disconnected') {
+            stopCandidatePolling(signalId);
+          }
+        },
+      });
+    }
+    return peerManager;
+  };
+
+  const startCandidatePolling = (signalId: string): void => {
+    stopCandidatePolling(signalId);
+    const seen = new Set<string>();
+    seenRemoteCandidates.set(signalId, seen);
+    let attempts = 0;
+    const pollUrl = `${origin}${WEBRTC_SESSIONS_BASE_PATH}/${encodeURIComponent(signalId)}?deviceId=${encodeURIComponent(deviceId)}`;
+    const timer = setInterval(() => {
+      attempts += 1;
+      if (attempts > 30 || options.signal?.aborted) {
+        stopCandidatePolling(signalId);
+        return;
+      }
+      void sendHostSessionRequest(fetchImpl, pollUrl, options.auth, options.getAuthHeaders, deviceId, {
+        method: 'GET',
+        signal: AbortSignal.timeout(5_000),
+      }).then(async (res) => {
+        if (!res.ok) return;
+        const body = await res.json() as { clientCandidates?: WebRtcIceCandidatePayload[] };
+        const manager = peerManager;
+        if (!manager) return;
+        for (const candidate of body.clientCandidates ?? []) {
+          if (!candidate?.candidate) continue;
+          const key = `${candidate.candidate}|${candidate.sdpMid ?? ''}|${candidate.sdpMLineIndex ?? ''}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          await manager.addRemoteCandidate(signalId, candidate).catch(() => undefined);
+        }
+      }).catch(() => undefined);
+    }, 500);
+    timer.unref?.();
+    candidatePollTimers.set(signalId, timer);
+  };
+
   let backoffMs = backoffBaseMs;
   let logged404 = false;
 
   const dispatchJob = async (job: ClaimedContinuationJob): Promise<void> => {
     const req = job.request;
-    const op: HostSessionJobOp = job.op === 'read_messages' ? 'read_messages' : 'continue';
+    const op: HostSessionJobOp = job.op === 'read_messages'
+      ? 'read_messages'
+      : job.op === 'webrtc_offer'
+        ? 'webrtc_offer'
+        : 'continue';
     const mode: ContinueMode = req.mode ?? 'resume';
     options.onJobEvent?.({
       jobId: job.jobId,
@@ -318,6 +422,7 @@ export async function runHostSessionContinueWorkerLoop(
     let outcome:
       | { ok: true; replyText: string; newNativeSessionId?: string; model?: string }
       | { ok: true; messages: HostHarnessSessionMessage[]; nextCursor: string | null; hasMore: boolean }
+      | { ok: true; answer: WebRtcSessionDescriptionPayload }
       | {
         ok: false;
         code: 'session_busy';
@@ -329,7 +434,21 @@ export async function runHostSessionContinueWorkerLoop(
       | { ok: false; code: 'execution_failed'; message: string };
 
     try {
-      if (op === 'read_messages') {
+      if (op === 'webrtc_offer') {
+        if (!enableWebRtc) {
+          outcome = { ok: false, code: 'execution_failed', message: 'WebRTC host peer is disabled' };
+        } else if (!req.signalId || !req.offer?.sdp || req.offer.type !== 'offer') {
+          outcome = { ok: false, code: 'execution_failed', message: 'Invalid WebRTC offer job payload' };
+        } else {
+          const answer = await ensurePeerManager().acceptOffer({
+            signalId: req.signalId,
+            offer: req.offer,
+            iceServers: req.iceServers,
+          });
+          startCandidatePolling(req.signalId);
+          outcome = { ok: true, answer };
+        }
+      } else if (op === 'read_messages') {
         const page = await executeReadMessagesJob(
           {
             harnessId: req.harnessId,
@@ -472,7 +591,7 @@ export async function runHostSessionContinueWorkerLoop(
         continue;
       }
 
-      const pollUrl = `${origin}${DEVICE_JOBS_NEXT_PATH}?deviceId=${encodeURIComponent(deviceId)}&wait=${waitSeconds}`;
+      const pollUrl = `${origin}${DEVICE_JOBS_NEXT_PATH}?deviceId=${encodeURIComponent(deviceId)}&wait=${waitSeconds}${enableWebRtc ? '&webrtc=1' : ''}`;
       stats.polls += 1;
 
       let response: Response;
@@ -549,6 +668,12 @@ export async function runHostSessionContinueWorkerLoop(
   } finally {
     if (activeTasks.size > 0) {
       await Promise.allSettled(activeTasks);
+    }
+    for (const signalId of [...candidatePollTimers.keys()]) {
+      stopCandidatePolling(signalId);
+    }
+    if (ownsPeerManager && peerManager) {
+      await peerManager.closeAll();
     }
   }
 

@@ -9,7 +9,7 @@ import type { collectJavascriptNotices } from '@undefineds.co/xpod-cli/build-too
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 mkdirSync(path.join(root, 'dist'), { recursive: true });
 for (const args of [
-  ['build', '--target=node', '--format=cjs', '--external=./peer.cjs', '--external=@inrupt/solid-client-authn-node', '--metafile=dist/inputs.json', '--outfile=dist/library.cjs', 'src/index.ts'],
+  ['build', '--target=node', '--format=cjs', '--external=./peer.cjs', '--external=@inrupt/solid-client-authn-node', '--external=werift', '--metafile=dist/inputs.json', '--outfile=dist/library.cjs', 'src/index.ts'],
   ['x', '--no-install', 'tsc', '-p', 'tsconfig.json'],
 ]) {
   const result = spawnSync('bun', args, { cwd: root, stdio: 'inherit' });

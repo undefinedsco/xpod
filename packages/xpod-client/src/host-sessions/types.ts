@@ -35,6 +35,7 @@ export interface HostHarnessScanOptions {
   homeDir?: string;
   cwd?: string;
   limit?: number;
+  perHarnessLimit?: number;
   withMessages?: boolean;
   maxMessages?: number;
   maxMessageChars?: number;
@@ -57,10 +58,12 @@ export interface HostHarnessSyncBatch {
   hostName: string;
   deviceId: string;
   syncedAt: string;
+  webrtcSupported?: boolean;
   sessions: HostHarnessSessionSummary[];
 }
 
-export const DEFAULT_SCAN_LIMIT = 20;
+export const DEFAULT_SCAN_LIMIT = 60;
+export const DEFAULT_PER_HARNESS_SCAN_LIMIT = 20;
 export const DEFAULT_MAX_MESSAGES = 20;
 export const DEFAULT_MAX_MESSAGE_CHARS = 4_000;
 export const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024;

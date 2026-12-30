@@ -93,6 +93,7 @@ import {
   HostSessionDataPlane,
   HostTransportRouter,
   InMemoryHostSessionCatalogStore,
+  InMemoryWebRtcSignalingStore,
   RedisHostSessionCatalogStore,
 } from '../service/host-sessions';
 import { getLoggerFor } from 'global-logger-factory';
@@ -539,6 +540,7 @@ function registerSharedRoutes(
     catalog: hostSessionCatalog,
     router: hostSessionRouter,
   });
+  const hostSessionWebRtcSignaling = new InMemoryWebRtcSignalingStore();
   registerHostSessionRoutes(server, {
     service: hostSessionSyncService,
     dataPlane: hostSessionDataPlane,
@@ -549,6 +551,7 @@ function registerSharedRoutes(
     broker: hostSessionContinueBroker,
     nodeAuth: hostSessionNodeAuth,
     ownedDeviceIds: hostSessionOwnedDeviceIds,
+    webrtcSignaling: hostSessionWebRtcSignaling,
   });
   const aiConfigStore = new DrizzlePodAiConfigStore({
     podAccess: ownerPodAccess,
