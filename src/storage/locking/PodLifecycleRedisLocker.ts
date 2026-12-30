@@ -14,7 +14,14 @@ export class PodLifecycleRedisLocker extends UrlAwareRedisLocker implements Expi
   private shutdown?: Promise<void>;
 
   public constructor(options: UrlAwareRedisLockerOptions = {}) {
-    super({ ...options, namespacePrefix: `${options.namespacePrefix ?? ''}pod-lifecycle:` });
+    // Destructive whole-Pod deletion barriers span Postgres, MinIO, and local files
+    // without a single unified fencing token, so keep them explicitly persistent.
+    super({
+      ...options,
+      fencingEnabled: false,
+      writerLeaseTtlMs: 0,
+      namespacePrefix: `${options.namespacePrefix ?? ''}pod-lifecycle:`,
+    });
   }
 
   public override async initialize(): Promise<void> {

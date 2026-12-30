@@ -33,6 +33,7 @@
       "overrideParameters": {
         "@type": "SequenceHandler",
         "handlers": [
+          { "@type": "FinalizableHandler", "finalizable": { "@id": "urn:undefineds:xpod:ResourceChangeBridgeListener" } },
           { "@type": "FinalizableHandler", "finalizable": { "@id": "urn:undefineds:xpod:PodLifecycleLocker" } },
           { "@type": "FinalizableHandler", "finalizable": { "@id": "urn:solid-server:default:ResourceLocker" } },
           { "@type": "FinalizableHandler", "finalizable": { "@id": "urn:undefineds:xpod:SolidRdfDataAccessor" } },
@@ -41,7 +42,7 @@
       }
     },
     {
-      "comment": "Owner-checked Redis locks; do not expire in-flight writers without storage fencing.",
+      "comment": "Owner-checked Redis writer locks with monotonic fencing tokens, bounded lease TTL, and heartbeat renewal.",
       "@type": "Override",
       "overrideInstance": {
         "@id": "urn:solid-server:default:ResourceLocker"
@@ -465,7 +466,10 @@
       },
       "overrideParameters": {
         "@type": "ObservableResourceStore",
-        "source": { "@id": "urn:undefineds:xpod:TrackedResourceStore" }
+        "source": { "@id": "urn:undefineds:xpod:TrackedResourceStore" },
+        "options_listeners": [
+          { "@id": "urn:undefineds:xpod:ResourceChangeBridgeListener" }
+        ]
       }
     },
     {

@@ -73,6 +73,8 @@ export type HostSessionInput = {
   sourcePath?: string;
   status?: HostSessionStatus;
   resumable?: boolean;
+  canTakeover?: boolean;
+  canFork?: boolean;
   executorId?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -141,6 +143,8 @@ export interface ProjectedHostSession {
   status: HostSessionStatus;
   sessionStatus: HostSessionStatus;
   resumable: boolean;
+  canTakeover: boolean;
+  canFork: boolean;
   executorId?: string;
   messageCount: number;
   createdAt: string;
@@ -416,6 +420,8 @@ export function validateAndSanitizeBatch(raw: unknown): {
     sourcePath?: string;
     status: HostSessionStatus;
     resumable: boolean;
+    canTakeover: boolean;
+    canFork: boolean;
     executorId?: string;
     createdAt: Date;
     updatedAt: Date;
@@ -459,6 +465,8 @@ export function validateAndSanitizeBatch(raw: unknown): {
       ? item.status as HostSessionStatus
       : 'completed';
     const resumable = item.resumable === true;
+    const canTakeover = typeof item.canTakeover === 'boolean' ? item.canTakeover : resumable;
+    const canFork = typeof item.canFork === 'boolean' ? item.canFork : true;
     const executorId = optionalString(item.executorId, 80);
     const cwd = optionalString(item.cwd, 1024);
     const gitBranch = optionalString(item.gitBranch, 256);
@@ -521,6 +529,8 @@ export function validateAndSanitizeBatch(raw: unknown): {
       sourcePath,
       status,
       resumable,
+      canTakeover,
+      canFork,
       executorId,
       createdAt,
       updatedAt,
@@ -715,6 +725,8 @@ export class HostSessionSyncService {
         messageCount: session.messageCount,
         sessionStatus: session.status,
         resumable: session.resumable,
+        canTakeover: session.canTakeover,
+        canFork: session.canFork,
         ...(session.executorId ? { executorId: session.executorId } : {}),
         createdAt: threadCreatedAt.toISOString(),
         updatedAt: session.updatedAt.toISOString(),
@@ -849,6 +861,8 @@ export class HostSessionSyncService {
         messageCount: session.messageCount,
         sessionStatus: session.status,
         resumable: session.resumable,
+        canTakeover: session.canTakeover,
+        canFork: session.canFork,
         ...(session.executorId ? { executorId: session.executorId } : {}),
         createdAt: threadCreatedAt.toISOString(),
         updatedAt: session.updatedAt.toISOString(),
@@ -1029,6 +1043,8 @@ export class HostSessionSyncService {
         status: sessionStatus,
         sessionStatus,
         resumable: protocol.resumable === true,
+        canTakeover: typeof protocol.canTakeover === 'boolean' ? protocol.canTakeover : protocol.resumable === true,
+        canFork: typeof protocol.canFork === 'boolean' ? protocol.canFork : true,
         ...(typeof protocol.executorId === 'string' ? { executorId: protocol.executorId } : {}),
         messageCount: typeof protocol.messageCount === 'number' ? protocol.messageCount : 0,
         createdAt,

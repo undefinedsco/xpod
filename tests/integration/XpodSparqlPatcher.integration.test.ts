@@ -7,6 +7,45 @@ import { XpodTestStack } from '../helpers/XpodTestStack';
 import { fallbackPatcherCssRunner } from '../helpers/fallbackPatcherCssRunner';
 import { setupAccount, loginWithClientCredentials } from './helpers/solidAccount';
 
+describe.skipIf(process.env.XPOD_RUN_INTEGRATION_TESTS !== 'true')('SPARQL UPDATE on the default Xpod backend', () => {
+  it('preserves nested escapes, language and datatype after PATCH and a fresh Turtle GET', async () => {
+    // The shared integration stack uses SparqlUpdateResourceStore. The fallback
+    // fixture below deliberately replaces that backend and cannot test this path.
+    const base = process.env.CSS_BASE_URL;
+    if (!base) throw new Error('Expected the integration stack URL');
+    const account = await setupAccount(base, 'literal-patch');
+    if (!account) throw new Error('Could not create the isolated PATCH account');
+    const session = await loginWithClientCredentials(account);
+    const document = new URL('literal-probe.ttl', account.podUrl).href;
+    const value = JSON.stringify({ path: 'C:\\temp', text: 'line\n"two"', literal: '\\n' });
+    const label = 'café "test"\\n';
+    const created = await session.fetch(document, {
+      method: 'PUT', headers: { 'Content-Type': 'text/turtle', 'If-None-Match': '*' }, body: '<#item> a <urn:test:Item> .',
+    });
+    expect(created.ok, 'PUT ' + created.status).toBe(true);
+    // Exercise the wire syntax directly and assert the RDF lexical form, not
+    // the JSON decoded by a client mapping that might normalize the escapes.
+    const patched = await session.fetch(document, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/sparql-update' },
+      body: 'INSERT DATA { <#item> <urn:test:json> ' + JSON.stringify(value)
+        + '^^<urn:test:Json> ; <urn:test:label> ' + JSON.stringify(label) + '@fr . }',
+    });
+    expect(patched.ok, 'PATCH ' + patched.status).toBe(true);
+    const read = await session.fetch(document, { headers: { Accept: 'text/turtle' }, cache: 'no-store' });
+    expect(read.ok, 'GET ' + read.status).toBe(true);
+    const quads = new Parser({ baseIRI: document }).parse(await read.text());
+    const object = (predicate: string) => {
+      const matches = quads.filter(q => q.subject.value === document + '#item' && q.predicate.value === predicate);
+      expect(matches).toHaveLength(1);
+      const term = matches[0].object;
+      if (term.termType !== 'Literal') throw new Error('Expected an RDF literal');
+      return { value: term.value, datatype: term.datatype.value, language: term.language };
+    };
+    expect(object('urn:test:json')).toEqual({ value, datatype: 'urn:test:Json', language: '' });
+    expect(object('urn:test:label')).toMatchObject({ value: label, language: 'fr' });
+  }, 60_000);
+});
+
 describe.skipIf(process.env.XPOD_RUN_INTEGRATION_TESTS !== 'true')('CSS SPARQL UPDATE fallback with no original query engine', () => {
   it('roundtrips ORM setup and BGP updates through the real get/patch/set chain', async () => {
     const base = path.resolve('.test-data/pf');

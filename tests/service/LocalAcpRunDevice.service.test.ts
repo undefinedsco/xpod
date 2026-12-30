@@ -358,13 +358,13 @@ it('opens history from the accepted local binding and discards a replay if the w
   const openHistory = (webId = scope.webId) => installed.readSessionHistory(request.runId, { webId, podIri: scope.podIri },
     new AbortController().signal);
   try {
-    expect(await openHistory()).toEqual({ status: 'unavailable', items: [] });
+    expect(await openHistory()).toMatchObject({ status: 'unavailable', items: [], reason: expect.any(String) });
     expect(read).not.toHaveBeenCalled();
     const writer = await installed.resolve(scope, 'claude');
     if (!writer) throw new Error('Expected enrolled fixture');
     const accepted = await writer.accept(request, scope);
     await vi.waitFor(() => expect(f.start).toHaveBeenCalledOnce());
-    expect(await openHistory('https://id.example.test/other#me')).toEqual({ status: 'unavailable', items: [] });
+    expect(await openHistory('https://id.example.test/other#me')).toMatchObject({ status: 'unavailable', items: [], reason: expect.any(String) });
     expect(read).not.toHaveBeenCalled();
     expect((await openHistory()).status).toBe('complete');
     expect(read).toHaveBeenCalledWith({ scope, workspace: request.projection.workspace, executor: 'claude',
@@ -373,7 +373,7 @@ it('opens history from the accepted local binding and discards a replay if the w
       authorized = false;
       return { status: 'complete', items: [{ kind: 'agent_text', text: 'discard this' }] };
     });
-    expect(await openHistory()).toEqual({ status: 'unavailable', items: [] });
+    expect(await openHistory()).toMatchObject({ status: 'unavailable', items: [], reason: expect.any(String) });
     expect(f.start).toHaveBeenCalledOnce();
   } finally {
     await installed.close();
@@ -427,19 +427,19 @@ it('attaches the typed sign-in cause to the exact failed Run only after revalida
     read.mockResolvedValueOnce({ status: 'complete', items: [], failureReason: 'sign-in-required' });
     expect(await openHistory(ordinary.runId)).toEqual({ status: 'complete', items: [] });
     // A missing or foreign Run never inherits the sign-in cause.
-    expect(await openHistory('task/example/2026/11/25/runs.ttl#run_missing')).toEqual({ status: 'missing', items: [] });
+    expect(await openHistory('task/example/2026/11/25/runs.ttl#run_missing')).toMatchObject({ status: 'missing', items: [], reason: expect.any(String) });
     expect(await installed.readSessionHistory(request.runId,
       { webId: 'https://id.example.test/other#me', podIri: scope.podIri }, new AbortController().signal))
-      .toEqual({ status: 'unavailable', items: [] });
+      .toMatchObject({ status: 'unavailable', items: [], reason: expect.any(String) });
     // The final grant check also protects a read already in progress.
     read.mockImplementationOnce(async () => {
       authorized = false;
       return { status: 'complete', items: [{ kind: 'agent_text', text: 'prior history' }] };
     });
-    expect(await openHistory()).toEqual({ status: 'unavailable', items: [] });
+    expect(await openHistory()).toMatchObject({ status: 'unavailable', items: [], reason: expect.any(String) });
     // A revoked grant discards the replay and the cause with it.
     authorized = false;
-    expect(await openHistory()).toEqual({ status: 'unavailable', items: [] });
+    expect(await openHistory()).toMatchObject({ status: 'unavailable', items: [], reason: expect.any(String) });
   } finally {
     await installed.close();
     f.clean();

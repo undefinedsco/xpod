@@ -39,6 +39,7 @@ import { openManagedRunPodAuthority, type ManagedRunPodBinding } from '../api/ru
 import { createRunDevicePairingReconciler, registeredRunDeviceOrigin } from '../api/runs/RunDevicePairing';
 import type { RunProjectionScope } from '../api/runs/RunProjectionOutbox';
 import { InngestTaskScheduler } from '../api/tasks/InngestTaskScheduler';
+import { DeviceNotificationClient, type NotificationWebSocketLike } from '../notifications/DeviceNotificationClient';
 import type { TaskEventReference } from '../api/tasks/LocalTaskEventStore';
 import { TaskAuthBindingService } from '../api/tasks/TaskAuthBinding';
 import { TASK_CREDENTIAL_REF_PREFIX } from '../api/tasks/TaskCredentialStore';
@@ -49,6 +50,7 @@ export type HeadlessRunnerAcpCli = typeof HEADLESS_RUNNER_ACP_CLIS[number];
 
 export const HEADLESS_RUNNER_STATUS_FILENAME = 'runner.json';
 const DEFAULT_POLL_INTERVAL_MS = 15_000;
+const DEFAULT_WS_FALLBACK_POLL_INTERVAL_MS = 120_000;
 const RUNNER_CREDENTIAL_VERSION = 1;
 
 export interface HeadlessRunnerHarnessReport {
@@ -101,8 +103,10 @@ export interface HeadlessRunnerOptions {
   ownerPodAccess?: OwnerPodAccess;
   /** Optional fetch implementation (for tests). */
   fetch?: typeof fetch;
-  /** Background poll interval in ms (default: 15_000; 0 disables automatic timer). */
+  /** Background poll interval in ms (default: 15_000, or 120_000 when WS wakeup is active; 0 disables automatic timer). */
   pollIntervalMs?: number;
+  /** Optional WebSocket factory override for device notifications (for tests). */
+  createNotificationWebSocket?: (url: string, protocols: string[], options: { handshakeTimeout: number }) => NotificationWebSocketLike;
   /** Scan and sync local host harness sessions to the remote Pod by default (default: true). */
   syncHostSessions?: boolean;
   /** Host session sync scan interval in ms (default: 30_000). */
@@ -329,6 +333,15 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let inFlightPoll: Promise<void> | undefined;
   let hostSessionBridge: HostSessionBridgeHandle | undefined;
+  let notificationClient: DeviceNotificationClient | undefined;
+  const knownPodIris = new Set<string>();
+  if (cliLogin?.podIri) {
+    try {
+      knownPodIris.add(normalizeVerifiedPodRoot(cliLogin.podIri));
+    } catch {
+      // Ignore malformed fallback Pod IRI.
+    }
+  }
   let stopPromise: Promise<void> | undefined;
 
   const startedAt = new Date().toISOString();
@@ -553,11 +566,27 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
         });
       }
       if (!controller.signal.aborted && taskStore) {
+        let topicsChanged = false;
         for await (const context of taskDevices.managedScheduleContexts()) {
           if (controller.signal.aborted) break;
+          const auth = context.auth as { type?: string; authorizedPodUrl?: string } | undefined;
+          if (auth?.type === 'solid' && auth.authorizedPodUrl) {
+            try {
+              const podRoot = normalizeVerifiedPodRoot(auth.authorizedPodUrl);
+              if (!knownPodIris.has(podRoot)) {
+                knownPodIris.add(podRoot);
+                topicsChanged = true;
+              }
+            } catch {
+              // Ignore malformed Pod URL.
+            }
+          }
           await taskService.materializeDueTasks(context).catch(error => {
             logger.debug(`Headless runner schedule pass skipped: ${sanitizeHostSessionErrorMessage(error)}`);
           });
+        }
+        if (topicsChanged) {
+          notificationClient?.updateTopics();
         }
       }
       if (!controller.signal.aborted) {
@@ -635,9 +664,34 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
           logPrefix: 'Headless runner',
         });
       }
+      if (workerGetAuthHeaders) {
+        const cloudOrigin = new URL(cloudUrl).origin;
+        notificationClient = new DeviceNotificationClient({
+          origin: cloudOrigin,
+          deviceSessionId: `runner:${deviceId}`,
+          topics: () => [...knownPodIris]
+            .filter((podIri) => safeUrlOrigin(podIri) === cloudOrigin)
+            .map((podIri) => new URL('.data/task/', podIri).href),
+          fetch: async () => (async (input: string | URL | Request, init?: RequestInit) => {
+            const headers = await workerGetAuthHeaders();
+            const merged = new Headers(init?.headers);
+            for (const [key, value] of Object.entries(headers)) {
+              merged.set(key, value);
+            }
+            return await fetchImpl(input, { ...init, headers: merged });
+          }) as typeof fetch,
+          createWebSocket: options.createNotificationWebSocket,
+          logger,
+          onEvent: () => {
+            void pollNow();
+          },
+        });
+        notificationClient.start();
+      }
     }
 
-    const intervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    const defaultIntervalMs = notificationClient ? DEFAULT_WS_FALLBACK_POLL_INTERVAL_MS : DEFAULT_POLL_INTERVAL_MS;
+    const intervalMs = options.pollIntervalMs ?? defaultIntervalMs;
     if (intervalMs > 0) {
       pollTimer = setInterval(() => {
         void pollNow();
@@ -658,6 +712,7 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
       await new Promise<void>(resolve => statusServer!.close(() => resolve()));
     }
     await Promise.allSettled([
+      notificationClient?.close(),
       hostSessionBridge?.stop(),
       acpDevices?.close(),
       piDevices?.close(),
@@ -679,6 +734,11 @@ export async function startHeadlessRunner(options: HeadlessRunnerOptions = {}): 
       }
       if (inFlightPoll) {
         await inFlightPoll.catch(() => undefined);
+      }
+      if (notificationClient) {
+        const client = notificationClient;
+        notificationClient = undefined;
+        await client.close().catch(() => undefined);
       }
       if (hostSessionBridge) {
         const bridge = hostSessionBridge;

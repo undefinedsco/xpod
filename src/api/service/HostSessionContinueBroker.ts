@@ -4,6 +4,7 @@ import {
   defaultPiSessionRoots,
   executeContinuation,
   type ContinueExecutionResult,
+  type HostSessionActionCapabilities,
 } from '@undefineds.co/xpod-client';
 import { getLoggerFor } from 'global-logger-factory';
 import type {
@@ -29,6 +30,30 @@ export type HostSessionContinueJobStatus =
   | 'failed'
   | 'expired';
 
+export type HostSessionBrokerOp = 'continue' | 'read_messages';
+
+export interface HostSessionReadMessagesJobRequest {
+  threadId: string;
+  threadIri: string;
+  chatIri: string;
+  harnessId: string;
+  harnessName: string;
+  nativeSessionId: string;
+  deviceId: string;
+  hostId: string;
+  sourcePath?: string;
+  afterCursor?: string;
+  limit: number;
+}
+
+export interface HostSessionReadMessagesItem {
+  key: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  createdAt: string;
+  senderName?: string;
+}
+
 export type HostSessionContinueJobOutcome =
   | {
     ok: true;
@@ -37,11 +62,18 @@ export type HostSessionContinueJobOutcome =
     model?: string;
   }
   | {
+    ok: true;
+    messages: HostSessionReadMessagesItem[];
+    nextCursor?: string | null;
+    hasMore?: boolean;
+  }
+  | {
     ok: false;
     code: 'session_busy';
     message?: string;
     sessionStatus?: 'active';
     suggestion?: 'fork_or_wait';
+    capabilities?: HostSessionActionCapabilities;
   }
   | {
     ok: false;
@@ -51,11 +83,12 @@ export type HostSessionContinueJobOutcome =
 
 export interface HostSessionContinueJobRecord {
   jobId: string;
+  op: HostSessionBrokerOp;
   claimToken?: string;
   ownerWebId: string;
   podUrl: string;
   targetDeviceId: string;
-  request: HostSessionContinuationRequest;
+  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest;
   activeWithinSeconds: number;
   status: HostSessionContinueJobStatus;
   result?: Record<string, unknown>;
@@ -67,11 +100,12 @@ export interface HostSessionContinueJobRecord {
 
 export interface HostSessionContinueJobClaim {
   jobId: string;
+  op: HostSessionBrokerOp;
   claimToken: string;
   ownerWebId: string;
   podUrl: string;
   targetDeviceId: string;
-  request: HostSessionContinuationRequest;
+  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest;
   activeWithinSeconds: number;
   createdAt: string;
   expiresAt: string;
@@ -79,6 +113,7 @@ export interface HostSessionContinueJobClaim {
 
 export interface HostSessionContinueJobPublicView {
   jobId: string;
+  op: HostSessionBrokerOp;
   ownerWebId: string;
   podUrl: string;
   targetDeviceId: string;
@@ -89,7 +124,7 @@ export interface HostSessionContinueJobPublicView {
   harnessId: string;
   harnessName: string;
   nativeSessionId: string;
-  mode: HostSessionContinuationRequest['mode'];
+  mode?: HostSessionContinuationRequest['mode'];
   status: HostSessionContinueJobStatus;
   result?: Record<string, unknown>;
   error?: string;
@@ -109,6 +144,16 @@ export interface EnqueueHostSessionContinueJobInput {
   podUrl: string;
   targetDeviceId: string;
   request: HostSessionContinuationRequest;
+  activeWithinSeconds: number;
+  onCompleted?: HostSessionContinueJobCompletionCallback;
+}
+
+export interface EnqueueHostSessionOpJobInput {
+  op?: HostSessionBrokerOp;
+  ownerWebId: string;
+  podUrl: string;
+  targetDeviceId: string;
+  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest;
   activeWithinSeconds: number;
   onCompleted?: HostSessionContinueJobCompletionCallback;
 }
@@ -153,10 +198,12 @@ export class HostSessionContinueBusyError extends Error {
   public readonly code = 'session_busy' as const;
   public readonly sessionStatus = 'active' as const;
   public readonly suggestion = 'fork_or_wait' as const;
+  public readonly capabilities?: HostSessionActionCapabilities;
 
-  constructor(message: string) {
+  constructor(message: string, capabilities?: HostSessionActionCapabilities) {
     super(message);
     this.name = 'HostSessionContinueBusyError';
+    this.capabilities = capabilities;
   }
 }
 
@@ -296,12 +343,19 @@ export class HostSessionContinueBroker {
       };
     }
     if (result.code === 'session_busy') {
-      throw new HostSessionContinueBusyError(result.message);
+      throw new HostSessionContinueBusyError(
+        result.message,
+        'capabilities' in result ? result.capabilities : undefined,
+      );
     }
     throw httpError(result.status >= 400 && result.status < 600 ? result.status : 502, sanitizeHostSessionText(result.message, 500), result.code);
   }
 
   public enqueueJob(input: EnqueueHostSessionContinueJobInput): HostSessionContinueJobPublicView {
+    return this.enqueueOpJob({ ...input, op: 'continue' });
+  }
+
+  public enqueueOpJob(input: EnqueueHostSessionOpJobInput): HostSessionContinueJobPublicView {
     if (this.closed) {
       throw httpError(503, 'Host session continuation broker is shutting down', 'broker_closed');
     }
@@ -326,9 +380,11 @@ export class HostSessionContinueBroker {
     const createdAt = nowDate.toISOString();
     const expiresAt = new Date(nowDate.getTime() + this.jobTtlMs).toISOString();
     const jobId = `hscj_${randomBytes(12).toString('hex')}`;
+    const op: HostSessionBrokerOp = input.op === 'read_messages' ? 'read_messages' : 'continue';
 
     const record: HostSessionContinueJobRecord = {
       jobId,
+      op,
       ownerWebId: input.ownerWebId,
       podUrl: input.podUrl,
       targetDeviceId: input.targetDeviceId,
@@ -523,7 +579,23 @@ export class HostSessionContinueBroker {
       const callback = this.completionCallbacks.get(record.jobId);
       this.completionCallbacks.delete(record.jobId);
 
-      if (input.outcome.ok) {
+      if (input.outcome.ok && 'messages' in input.outcome) {
+        const sanitizedMessages = input.outcome.messages
+          .slice(0, 200)
+          .map((msg) => ({
+            key: sanitizeHostSessionText(msg.key, 256),
+            role: msg.role,
+            content: sanitizeHostSessionText(msg.content, 4_000),
+            createdAt: msg.createdAt,
+            ...(msg.senderName ? { senderName: sanitizeHostSessionText(msg.senderName, 160) } : {}),
+          }));
+        record.result = {
+          messages: sanitizedMessages,
+          nextCursor: typeof input.outcome.nextCursor === 'string' ? input.outcome.nextCursor : null,
+          hasMore: Boolean(input.outcome.hasMore),
+        };
+        record.status = 'completed';
+      } else if (input.outcome.ok) {
         const sanitizedReply = sanitizeHostSessionText(input.outcome.replyText, 4_000);
         if (callback) {
           try {
@@ -564,6 +636,7 @@ export class HostSessionContinueBroker {
           error: 'session_busy',
           sessionStatus: 'active',
           suggestion: 'fork_or_wait',
+          ...(input.outcome.capabilities ? { capabilities: input.outcome.capabilities } : {}),
           message,
           threadId: record.request.threadId,
           threadIri: record.request.threadIri,
@@ -596,6 +669,20 @@ export class HostSessionContinueBroker {
       return undefined;
     }
     return this.toPublicView(record);
+  }
+
+  public cancelJob(jobId: string): void {
+    const record = this.jobs.get(jobId);
+    if (!record || isTerminalStatus(record.status) || this.completingJobs.has(jobId)) {
+      return;
+    }
+    this.clearExpiryTimer(jobId);
+    record.status = 'expired';
+    record.error = 'Job timed out before host answered';
+    record.updatedAt = this.now().toISOString();
+    delete record.claimToken;
+    this.completionCallbacks.delete(jobId);
+    this.resolveCompletionWaiters(jobId, this.toPublicView(record));
   }
 
   public close(): void {
@@ -666,6 +753,7 @@ export class HostSessionContinueBroker {
 
       return {
         jobId: job.jobId,
+        op: job.op,
         claimToken,
         ownerWebId: job.ownerWebId,
         podUrl: job.podUrl,
@@ -752,8 +840,10 @@ export class HostSessionContinueBroker {
   }
 
   private toPublicView(record: HostSessionContinueJobRecord): HostSessionContinueJobPublicView {
+    const mode = 'mode' in record.request ? record.request.mode : undefined;
     return {
       jobId: record.jobId,
+      op: record.op,
       ownerWebId: record.ownerWebId,
       podUrl: record.podUrl,
       targetDeviceId: record.targetDeviceId,
@@ -764,7 +854,7 @@ export class HostSessionContinueBroker {
       harnessId: record.request.harnessId,
       harnessName: record.request.harnessName,
       nativeSessionId: record.request.nativeSessionId,
-      mode: record.request.mode,
+      ...(mode ? { mode } : {}),
       status: record.status,
       ...(record.result !== undefined ? { result: record.result } : {}),
       ...(record.error !== undefined ? { error: record.error } : {}),

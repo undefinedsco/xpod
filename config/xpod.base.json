@@ -241,10 +241,19 @@
       }
     },
     {
+      "comment": "Forward CSS resource changes to the API DeviceNotificationRuntime (Redis pub/sub in Cloud, loopback POST in Local/Standalone).",
+      "@id": "urn:undefineds:xpod:ResourceChangeBridgeListener",
+      "@type": "ResourceChangeBridgeListener"
+    },
+    {
       "comment": "Close the profile-owned RDF authority after writes stop.",
       "@id": "urn:solid-server:default:CleanupFinalizer",
       "@type": "SequenceHandler",
       "handlers": [
+        {
+          "@type": "FinalizableHandler",
+          "finalizable": { "@id": "urn:undefineds:xpod:ResourceChangeBridgeListener" }
+        },
         {
           "@type": "FinalizableHandler",
           "finalizable": { "@id": "urn:undefineds:xpod:SolidRdfDataAccessor" }

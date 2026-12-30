@@ -63,6 +63,7 @@ export interface CreateTaskInput {
 export interface CreateTaskResult {
   task: TaskRecordData;
   run?: MaterializedTaskRun['run'];
+  superseded?: true;
 }
 
 export interface TaskServiceOptions<TContext = StoreContext> {
@@ -235,7 +236,7 @@ export class TaskService<TContext = StoreContext> {
         scheduledFor: task.createdAt,
       },
     });
-    return { task: materialized.task, run: materialized.run };
+    return { task: materialized.task, run: materialized.run, ...(materialized.superseded && { superseded: true }) };
   }
 
   /** Finish an interrupted creation without starting a second Run. A device re-delivery is idempotent by itself. */

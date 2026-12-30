@@ -11,6 +11,7 @@ import {
 } from '../service/HostSessionContinueBroker';
 import type { HostSessionContinueService } from '../service/HostSessionContinueService';
 import type { HostSessionSyncContext, HostSessionSyncService } from '../service/HostSessionSyncService';
+import type { HostSessionDataPlane } from '../service/host-sessions';
 import { sendPodAccessFailure } from './PodAccessFailureResponse';
 import { readBoundedRequestBody } from './readBoundedRequestBody';
 
@@ -18,7 +19,10 @@ const MAX_SYNC_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CONTINUE_BODY_BYTES = 512 * 1024;
 
 export interface HostSessionSyncHandlerOptions {
-  service: HostSessionSyncService;
+  /** Legacy Pod-backed service (retained for backward compatibility). */
+  service?: HostSessionSyncService;
+  /** Orthogonal Zero-Pod data plane (preferred default for production). */
+  dataPlane?: HostSessionDataPlane;
   continueService?: HostSessionContinueService;
   broker?: HostSessionContinueBroker;
   nodeAuth?: Pick<NodeTokenAuthenticator, 'canAuthenticate' | 'authenticate'>;
@@ -82,8 +86,32 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
   }
   const obj = raw as Record<string, unknown>;
   if (obj.ok === true) {
+    if (Array.isArray(obj.messages)) {
+      const messages = obj.messages
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
+        .map((item) => {
+          const role: 'user' | 'assistant' | 'system' = item.role === 'user' || item.role === 'assistant' || item.role === 'system'
+            ? item.role
+            : 'user';
+          return {
+            key: typeof item.key === 'string' ? item.key : '',
+            role,
+            content: typeof item.content === 'string' ? item.content : '',
+            createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
+            ...(typeof item.senderName === 'string' && item.senderName.trim()
+              ? { senderName: item.senderName.trim().slice(0, 160) }
+              : {}),
+          };
+        });
+      return {
+        ok: true,
+        messages,
+        nextCursor: typeof obj.nextCursor === 'string' ? obj.nextCursor : null,
+        hasMore: Boolean(obj.hasMore),
+      };
+    }
     if (typeof obj.replyText !== 'string') {
-      throw Object.assign(new Error('outcome.replyText must be a string when ok=true'), { statusCode: 400 });
+      throw Object.assign(new Error('outcome.replyText must be a string (or messages array) when ok=true'), { statusCode: 400 });
     }
     return {
       ok: true,
@@ -98,11 +126,18 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
   }
   if (obj.ok === false) {
     if (obj.code === 'session_busy') {
+      const rawCaps = obj.capabilities && typeof obj.capabilities === 'object' && !Array.isArray(obj.capabilities)
+        ? obj.capabilities as Record<string, unknown>
+        : undefined;
+      const capabilities = rawCaps && typeof rawCaps.canTakeover === 'boolean' && typeof rawCaps.canFork === 'boolean'
+        ? { canTakeover: rawCaps.canTakeover, canFork: rawCaps.canFork }
+        : undefined;
       return {
         ok: false,
         code: 'session_busy',
         sessionStatus: 'active',
         suggestion: 'fork_or_wait',
+        ...(capabilities ? { capabilities } : {}),
         ...(typeof obj.message === 'string' ? { message: obj.message } : {}),
       };
     }
@@ -185,6 +220,12 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
     } catch {
       throw new Error('Request body must be valid JSON');
     }
+    if (options.dataPlane) {
+      return { payload: await options.dataPlane.syncCatalog(context, parsed) };
+    }
+    if (!options.service) {
+      throw Object.assign(new Error('Host session sync service is not configured'), { statusCode: 503 });
+    }
     return { payload: await options.service.syncBatch(context, parsed) };
   }));
 
@@ -195,8 +236,29 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
     const device = url.searchParams.get('device') ?? undefined;
     const rawLimit = url.searchParams.get('limit');
     const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+    if (options.dataPlane) {
+      return { payload: await options.dataPlane.listSessions(context, { harness, host, device, limit }) };
+    }
+    if (!options.service) {
+      throw Object.assign(new Error('Host session sync service is not configured'), { statusCode: 503 });
+    }
     return { payload: await options.service.listSessions(context, { harness, host, device, limit }) };
   }));
+
+  if (options.dataPlane) {
+    const dataPlane = options.dataPlane;
+    server.get('/api/host-sessions/:sessionKey/messages', guarded(async (request, context, params) => {
+      const url = new URL(request.url ?? '', 'http://localhost');
+      const afterCursor = url.searchParams.get('after') ?? undefined;
+      const rawLimit = url.searchParams.get('limit');
+      const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+      const sessionKey = decodePathParam(params.sessionKey);
+      return {
+        ...(await dataPlane.readMessages(context, sessionKey, { afterCursor, limit })),
+        headers: { 'Cache-Control': 'no-store' },
+      };
+    }));
+  }
 
   if (options.broker) {
     const broker = options.broker;
@@ -323,7 +385,8 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
     });
   }
 
-  if (options.continueService) {
+  if (options.dataPlane || options.continueService) {
+    const dataPlane = options.dataPlane;
     const continueService = options.continueService;
     server.post('/api/host-sessions/:threadId/continue', guarded(async (request, context, params) => {
       const buffers = await readBoundedRequestBody(
@@ -339,7 +402,14 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
         throw new Error('Request body must be valid JSON');
       }
       const threadId = decodePathParam(params.threadId);
-      return continueService.continueSession(context, threadId, parsed);
+      if (dataPlane) {
+        const result = await dataPlane.continueSession(context, threadId, parsed);
+        if (result.statusCode === 404 && result.payload.error === 'session_not_found' && continueService) {
+          return continueService.continueSession(context, threadId, parsed);
+        }
+        return result;
+      }
+      return continueService!.continueSession(context, threadId, parsed);
     }));
   }
 }

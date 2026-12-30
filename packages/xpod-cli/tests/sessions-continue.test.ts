@@ -14,7 +14,9 @@ import {
   defaultAntigravityCliBrainRoots,
   defaultPiSessionRoots,
   executeContinuation,
+  findOwningProcesses,
   isPathInsideRoots,
+  terminateOwningProcesses,
   validateNativeSessionId,
   type ContinueRunnerInput,
 } from '../src/lib/host-sessions';
@@ -371,6 +373,7 @@ describe('active-write conflict guard & executeContinuation', () => {
       expect(blocked.status).toBe(409);
       expect(blocked.sessionStatus).toBe('active');
       expect(blocked.suggestion).toBe('fork_or_wait');
+      expect(blocked.capabilities).toEqual({ canTakeover: true, canFork: true });
     } else {
       throw new Error('Expected session_busy conflict');
     }
@@ -415,6 +418,173 @@ describe('active-write conflict guard & executeContinuation', () => {
     expect(badId.ok).toBe(false);
     if (!badId.ok) {
       expect(badId.code).toBe('invalid_session_id');
+    }
+  });
+
+  it('finds owning CLI processes safely excluding self, parent, xpod, and GUI helpers', async () => {
+    const pids = await findOwningProcesses({
+      executable: 'claude',
+      nativeSessionId: 'cc-target-123',
+      sourcePath: '/tmp/sessions/cc-target-123.jsonl',
+      selfPid: 100,
+      parentPid: 101,
+      execCommand: async (file) => {
+        if (file === 'lsof') {
+          return { stdout: 'p200\np201\np100\n' };
+        }
+        return {
+          stdout: [
+            '100 claude --resume cc-target-123',
+            '101 claude --resume cc-target-123',
+            '200 claude --interactive',
+            '201 /Applications/Claude.app/Contents/MacOS/Claude --type=renderer cc-target-123',
+            '202 node /opt/xpod/bin/xpod worker cc-target-123',
+            '203 node /usr/local/lib/node_modules/@anthropic-ai/claude/cli.js --resume cc-target-123',
+            '204 codex exec resume cc-target-123',
+            '205 /usr/local/bin/claude --resume other-session',
+            '206 node /opt/app/server.js --prompt claude cc-target-123',
+          ].join('\n'),
+        };
+      },
+    });
+    expect(pids).toEqual([200, 203]);
+  });
+
+  it('terminates owning processes with SIGTERM and falls back to SIGKILL when still alive', async () => {
+    const events: string[] = [];
+    let checksFor301 = 0;
+    const result = await terminateOwningProcesses([300, 301], {
+      sigtermWaitMs: 100,
+      flushWaitMs: 10,
+      sleep: async (ms) => { events.push(`sleep:${ms}`); },
+      killProcess: (pid, signal) => {
+        events.push(`kill:${pid}:${String(signal)}`);
+        if (signal === 0 && pid === 300) {
+          throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+        }
+        if (signal === 0 && pid === 301) {
+          checksFor301 += 1;
+        }
+      },
+    });
+    expect(result.terminatedPids).toEqual([300, 301]);
+    expect(result.killedPids).toEqual([301]);
+    expect(checksFor301).toBeGreaterThanOrEqual(2);
+    expect(events).toContain('kill:300:SIGTERM');
+    expect(events).toContain('kill:301:SIGTERM');
+    expect(events).toContain('kill:301:SIGKILL');
+    expect(events[events.length - 1]).toBe('sleep:10');
+
+    const empty = await terminateOwningProcesses([], {
+      killProcess: () => { throw new Error('Should not kill'); },
+      sleep: async () => { throw new Error('Should not sleep'); },
+    });
+    expect(empty).toEqual({ terminatedPids: [], killedPids: [] });
+  });
+
+  it('executes takeover: kills owning process, proceeds when idle, and rejects non-takeoverable sources', async () => {
+    const nowMs = Date.parse('2026-12-26T10:00:00.000Z');
+    const sessionFile = path.join(tempHome, '.claude', 'projects', 'p', 'takeover.jsonl');
+    await writeJsonl(sessionFile, [{ type: 'user', sessionId: 'cc-to-1' }], nowMs - 2_000);
+
+    const signals: string[] = [];
+    const seenArgs: string[][] = [];
+    const takenOver = await executeContinuation({
+      harnessId: 'claude-code',
+      nativeSessionId: 'cc-to-1',
+      prompt: 'Take over now',
+      mode: 'takeover',
+      sourcePath: sessionFile,
+      activeWithinSeconds: 30,
+      nowMs,
+      takeover: {
+        findProcesses: async () => [420],
+        killProcess: (pid, sig) => {
+          signals.push(`${pid}:${String(sig)}`);
+          if (sig === 0) throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+        },
+        sleep: async () => undefined,
+        flushWaitMs: 0,
+      },
+      runner: async (input) => {
+        seenArgs.push(input.args);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ type: 'result', session_id: 'cc-to-1', result: 'Resumed after takeover' }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
+    });
+    expect(takenOver.ok).toBe(true);
+    if (takenOver.ok) {
+      expect(takenOver.mode).toBe('takeover');
+      expect(takenOver.strategy).toBe('native-resume');
+      expect(takenOver.replyText).toBe('Resumed after takeover');
+    }
+    expect(signals).toEqual(['420:SIGTERM', '420:0']);
+    expect(seenArgs[0]).toEqual(['--resume', 'cc-to-1', '-p', 'Take over now', '--output-format', 'stream-json']);
+
+    // When no owning process is running inside the busy window, takeover proceeds straight to resume.
+    let killCalled = false;
+    const idleTakeover = await executeContinuation({
+      harnessId: 'claude-code',
+      nativeSessionId: 'cc-to-1',
+      prompt: 'Idle takeover',
+      mode: 'takeover',
+      sourcePath: sessionFile,
+      activeWithinSeconds: 30,
+      nowMs,
+      takeover: {
+        findProcesses: async () => [],
+        killProcess: () => { killCalled = true; },
+      },
+      runner: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ type: 'result', session_id: 'cc-to-1', result: 'Idle resume ok' }),
+        stderr: '',
+        timedOut: false,
+      }),
+    });
+    expect(idleTakeover.ok).toBe(true);
+    expect(killCalled).toBe(false);
+
+    // Antigravity Desktop App vs CLI capabilities & takeover rejection.
+    const agyCliRoot = path.join(tempHome, '.gemini', 'antigravity-cli', 'brain');
+    const agyAppRoot = path.join(tempHome, '.gemini', 'antigravity', 'brain');
+    const agyCliTranscript = path.join(agyCliRoot, 'cli-1', '.system_generated', 'logs', 'transcript.jsonl');
+    const agyAppTranscript = path.join(agyAppRoot, 'app-1', '.system_generated', 'logs', 'transcript.jsonl');
+    await writeJsonl(agyCliTranscript, [{ type: 'USER_INPUT', content: 'hi' }]);
+    await writeJsonl(agyAppTranscript, [{ type: 'USER_INPUT', content: 'hi' }]);
+
+    const registry = createDefaultContinuationRegistry({
+      cliBrainRoots: [agyCliRoot],
+      appBrainRoots: [agyAppRoot],
+    });
+    const agy = registry.get('antigravity')!;
+    expect(agy.resolveCapabilities?.({ sourcePath: agyCliTranscript })).toEqual({
+      resumable: true,
+      canTakeover: true,
+      canFork: true,
+    });
+    expect(agy.resolveCapabilities?.({ sourcePath: agyAppTranscript })).toEqual({
+      resumable: false,
+      canTakeover: false,
+      canFork: true,
+    });
+
+    const appRejected = await executeContinuation({
+      harnessId: 'antigravity',
+      nativeSessionId: 'app-1',
+      prompt: 'Cannot takeover desktop app',
+      mode: 'takeover',
+      sourcePath: agyAppTranscript,
+      registry,
+    });
+    expect(appRejected.ok).toBe(false);
+    if (!appRejected.ok) {
+      expect(appRejected.code).toBe('takeover_unsupported');
+      expect(appRejected.status).toBe(400);
     }
   });
 });

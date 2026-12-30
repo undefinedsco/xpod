@@ -88,6 +88,16 @@ import { registerHostSessionRoutes } from '../handlers/HostSessionSyncHandler';
 import { HostSessionContinueBroker } from '../service/HostSessionContinueBroker';
 import { HostSessionContinueService } from '../service/HostSessionContinueService';
 import { HostSessionSyncService } from '../service/HostSessionSyncService';
+import {
+  CloudBrokerRelayTransport,
+  HostSessionDataPlane,
+  HostTransportRouter,
+  InMemoryHostSessionCatalogStore,
+  RedisHostSessionCatalogStore,
+} from '../service/host-sessions';
+import { getLoggerFor } from 'global-logger-factory';
+import Redis from 'ioredis';
+import { attachRedisClientErrorHandler, closeRedisClient } from '../../storage/redis/RedisClientLifecycle';
 import { AiClientConfigurationService } from '../service/AiClientConfigurationService';
 import type { EdgeNodeRepository } from '../../identity/drizzle/EdgeNodeRepository';
 import { UsageRepository } from '../../storage/quota/UsageRepository';
@@ -466,6 +476,8 @@ function registerSharedRoutes(
   const notificationOrigin = config.publicUrl ?? config.solidBaseUrl ?? process.env.CSS_BASE_URL ?? `http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${config.port}`;
   registerDeviceNotificationRuntime(server, {
     origin: notificationOrigin,
+    redisUrl: config.redisUrl,
+    internalAuthSecret: config.gatewayAdminProxyAuthSecret,
     authorizeTopic: createOwnerOnlyNotificationTopicAuthorizer(notificationOrigin),
   });
   registerSystemNotificationRoutes(server, {
@@ -495,8 +507,41 @@ function registerSharedRoutes(
       return [...new Set(owned.flatMap((pod) => [pod.edgeNodeId, pod.nodeId]).filter((id): id is string => id !== undefined))];
     }
     : undefined;
+  const hostSessionLogger = getLoggerFor('HostSessionCatalog');
+  let shuttingDownHostSessionRedis = false;
+  const hostSessionCatalogRedis = config.redisUrl
+    ? new Redis(config.redisUrl, { lazyConnect: true, maxRetriesPerRequest: 2 })
+    : undefined;
+  if (hostSessionCatalogRedis) {
+    attachRedisClientErrorHandler(hostSessionCatalogRedis, {
+      logger: hostSessionLogger,
+      label: 'HostSessionCatalog',
+      isShuttingDown: () => shuttingDownHostSessionRedis,
+    });
+    server.addShutdownHandler(async () => {
+      shuttingDownHostSessionRedis = true;
+      await closeRedisClient(hostSessionCatalogRedis, {
+        logger: hostSessionLogger,
+        label: 'HostSessionCatalog',
+      });
+    });
+  }
+  const hostSessionCatalog = hostSessionCatalogRedis
+    ? new RedisHostSessionCatalogStore({ client: hostSessionCatalogRedis })
+    : new InMemoryHostSessionCatalogStore();
+  // Cloud mode never registers DirectHttpTransport unconditionally. Direct HTTP
+  // remains available as a pluggable HostRpcTransport (with SSRF guard + DNS
+  // pinning) for explicit router wiring.
+  const hostSessionRouter = new HostTransportRouter([
+    new CloudBrokerRelayTransport({ broker: hostSessionContinueBroker }),
+  ]);
+  const hostSessionDataPlane = new HostSessionDataPlane({
+    catalog: hostSessionCatalog,
+    router: hostSessionRouter,
+  });
   registerHostSessionRoutes(server, {
     service: hostSessionSyncService,
+    dataPlane: hostSessionDataPlane,
     continueService: new HostSessionContinueService({
       syncService: hostSessionSyncService,
       broker: hostSessionContinueBroker,

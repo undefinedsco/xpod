@@ -1,5 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
+import { PodLifecycleRedisLocker } from '../../src/storage/locking/PodLifecycleRedisLocker';
+import { DEFAULT_WRITER_LEASE_TTL_MS, UrlAwareRedisLocker } from '../../src/storage/locking/UrlAwareRedisLocker';
 
 describe('CSS locking policy', () => {
   it.each([
@@ -26,7 +28,7 @@ describe('CSS locking policy', () => {
     expect(parameters?.expiration).toBe(6000);
   });
 
-  it('keeps Cloud owner locks free from an unfenced expiration wrapper', async () => {
+  it('enforces fenced writer lease TTL (no unfenced expiration wrapper, no unbounded writer locks) in Cloud mode', async () => {
     const config = JSON.parse(await readFile('config/cloud.json', 'utf8')) as {
       '@graph': Array<Record<string, unknown>>;
     };
@@ -35,6 +37,34 @@ describe('CSS locking policy', () => {
     expect(override?.overrideParameters).toMatchObject({ '@type': 'UrlAwareRedisLocker' });
     expect(override?.overrideParameters).not.toHaveProperty('expiration');
     expect(override?.overrideParameters).not.toHaveProperty('locker');
+    expect(override?.overrideParameters).not.toHaveProperty('fencingEnabled', false);
+    expect(override?.overrideParameters).not.toHaveProperty('writerLeaseTtlMs', 0);
+
+    // Default Cloud ResourceLocker must enable both fencing and bounded writer TTL.
+    const cloudLocker = new UrlAwareRedisLocker({ redisClient: '127.0.0.1:6379' });
+    try {
+      expect(cloudLocker.fencingEnabled).toBe(true);
+      expect(cloudLocker.writerLeaseTtlMs).toBe(DEFAULT_WRITER_LEASE_TTL_MS);
+      expect(cloudLocker.writerLeaseTtlMs).toBeGreaterThan(0);
+    } finally {
+      await cloudLocker.finalize();
+    }
+
+    // Refuse TTL > 0 without fencing guard.
+    expect(() => new UrlAwareRedisLocker({
+      redisClient: '127.0.0.1:6379',
+      fencingEnabled: false,
+      writerLeaseTtlMs: 30_000,
+    })).toThrow(/fencingEnabled=true/);
+
+    // Destructive whole-Pod barrier explicitly opts out (persistent, non-expiring).
+    const lifecycleLocker = new PodLifecycleRedisLocker({ redisClient: '127.0.0.1:6379' });
+    try {
+      expect(lifecycleLocker.fencingEnabled).toBe(false);
+      expect(lifecycleLocker.writerLeaseTtlMs).toBe(0);
+    } finally {
+      await lifecycleLocker.finalize();
+    }
   });
 
   it('drains Cloud Pod mutations and ordinary lock callbacks before closing the RDF authority', async () => {
@@ -49,6 +79,7 @@ describe('CSS locking policy', () => {
     const finalizer = config['@graph'].find((entry) =>
       entry.overrideInstance?.['@id'] === 'urn:solid-server:default:CleanupFinalizer');
     expect(finalizer?.overrideParameters?.handlers).toEqual([
+      'urn:undefineds:xpod:ResourceChangeBridgeListener',
       'urn:undefineds:xpod:PodLifecycleLocker',
       'urn:solid-server:default:ResourceLocker',
       'urn:undefineds:xpod:SolidRdfDataAccessor',
