@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
+import { watch as fsWatch, type FSWatcher } from 'node:fs';
 import * as os from 'node:os';
+import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { redactSecrets } from './redaction.js';
 import { createDefaultScannerRegistry, type HostHarnessScannerRegistry } from './registry.js';
@@ -15,6 +17,7 @@ export const DEFAULT_HOST_SESSION_SYNC_MAX_MESSAGES = 20;
 export const DEFAULT_HOST_SESSION_SYNC_TIMEOUT_MS = 90_000;
 export const DEFAULT_HOST_SESSION_SYNC_BACKOFF_BASE_MS = 5_000;
 export const DEFAULT_HOST_SESSION_SYNC_BACKOFF_MAX_MS = 120_000;
+export const DEFAULT_HOST_SESSION_WATCH_DEBOUNCE_MS = 750;
 
 export interface HostSessionSyncCycleResult {
   scanned: number;
@@ -48,9 +51,15 @@ export interface HostSessionSyncLoopOptions {
   harnessIds?: string[];
   limit?: number;
   batchSize?: number;
+  /** Defaults to `false` (metadata-only catalog sync; zero background message body uploads). */
   withMessages?: boolean;
   maxMessages?: number;
   intervalMs?: number;
+  /** Optional `fs.watch` debounce trigger on active harness session roots (gracefully falls back to timer). */
+  watch?: boolean;
+  watchRoots?: readonly string[];
+  watchDebounceMs?: number;
+  watchImpl?: (dir: string, options: { recursive?: boolean }, listener: () => void) => Pick<FSWatcher, 'close'>;
   timeoutMs?: number;
   backoffBaseMs?: number;
   backoffMaxMs?: number;
@@ -148,6 +157,103 @@ async function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   }
 }
 
+export function defaultHostSessionWatchRoots(homeDir = os.homedir()): string[] {
+  return [
+    path.join(homeDir, '.claude', 'projects'),
+    path.join(homeDir, '.codex', 'sessions'),
+    path.join(homeDir, '.gemini', 'antigravity-cli', 'brain'),
+    path.join(homeDir, '.gemini', 'antigravity', 'brain'),
+    path.join(homeDir, '.pi', 'agent', 'sessions'),
+    path.join(homeDir, '.local', 'share', 'opencode', 'storage'),
+  ];
+}
+
+export interface DebouncedWatchController {
+  waitForNext(ms: number, signal?: AbortSignal): Promise<void>;
+  close(): void;
+}
+
+export function createHostSessionWatchTrigger(options: {
+  roots: readonly string[];
+  debounceMs?: number;
+  watchImpl?: (dir: string, opts: { recursive?: boolean }, listener: () => void) => Pick<FSWatcher, 'close'>;
+}): DebouncedWatchController {
+  const debounceMs = Math.min(1_000, Math.max(500, Math.floor(options.debounceMs ?? DEFAULT_HOST_SESSION_WATCH_DEBOUNCE_MS)));
+  const watchFn = options.watchImpl ?? ((dir, opts, listener) => fsWatch(dir, opts, listener));
+  const watchers: Array<Pick<FSWatcher, 'close'>> = [];
+  let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+  let dirty = false;
+  let wakeWaiter: (() => void) | undefined;
+
+  const scheduleWake = () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = undefined;
+      dirty = true;
+      const wake = wakeWaiter;
+      wakeWaiter = undefined;
+      wake?.();
+    }, debounceMs);
+    debounceTimer.unref?.();
+  };
+
+  for (const dir of options.roots) {
+    try {
+      watchers.push(watchFn(dir, { recursive: true }, scheduleWake));
+    } catch {
+      // Missing dir or unsupported recursive fs.watch: gracefully fall back to timer.
+    }
+  }
+
+  return {
+    async waitForNext(ms: number, signal?: AbortSignal): Promise<void> {
+      if (signal?.aborted) return;
+      if (dirty) {
+        dirty = false;
+        return;
+      }
+      if (watchers.length === 0) {
+        await defaultSleep(ms, signal);
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+          if (wakeWaiter === finish) wakeWaiter = undefined;
+          dirty = false;
+          resolve();
+        };
+        const timer = setTimeout(finish, Math.max(0, ms));
+        timer.unref?.();
+        const onAbort = signal ? () => finish() : undefined;
+        if (onAbort && signal) signal.addEventListener('abort', onAbort, { once: true });
+        wakeWaiter = finish;
+      });
+    },
+    close(): void {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = undefined;
+      }
+      const wake = wakeWaiter;
+      wakeWaiter = undefined;
+      wake?.();
+      for (const watcher of watchers) {
+        try {
+          watcher.close();
+        } catch {
+          // Ignore close errors during shutdown.
+        }
+      }
+      watchers.length = 0;
+    },
+  };
+}
+
 function combineSignals(parent: AbortSignal | undefined, timeoutMs: number): AbortSignal {
   const timeout = AbortSignal.timeout(timeoutMs);
   if (!parent) return timeout;
@@ -182,9 +288,16 @@ export async function runHostSessionSyncLoop(
   const limit = Math.min(100, Math.max(1, Math.floor(options.limit ?? DEFAULT_HOST_SESSION_SYNC_LIMIT)));
   const batchSize = normalizeHostSessionSyncBatchSize(options.batchSize);
   const maxMessages = Math.min(50, Math.max(1, Math.floor(options.maxMessages ?? DEFAULT_HOST_SESSION_SYNC_MAX_MESSAGES)));
-  const withMessages = options.withMessages !== false;
+  const withMessages = options.withMessages === true;
   const backoffBaseMs = Math.max(1, Math.floor(options.backoffBaseMs ?? DEFAULT_HOST_SESSION_SYNC_BACKOFF_BASE_MS));
   const backoffMaxMs = Math.max(backoffBaseMs, Math.floor(options.backoffMaxMs ?? DEFAULT_HOST_SESSION_SYNC_BACKOFF_MAX_MS));
+  const watchTrigger = options.watch && !options.sleepImpl && !options.once
+    ? createHostSessionWatchTrigger({
+      roots: options.watchRoots ?? defaultHostSessionWatchRoots(options.homeDir),
+      debounceMs: options.watchDebounceMs,
+      watchImpl: options.watchImpl,
+    })
+    : undefined;
 
   const syncUrl = `${origin}${HOST_SESSIONS_SYNC_PATH}`;
   const stats: HostSessionSyncLoopStats = {
@@ -200,6 +313,7 @@ export async function runHostSessionSyncLoop(
   let backoffMs = backoffBaseMs;
   let logged404 = false;
 
+  try {
   while (!options.signal?.aborted) {
     stats.cycles += 1;
     let nextWaitMs = intervalMs;
@@ -350,7 +464,14 @@ export async function runHostSessionSyncLoop(
     if (options.once) break;
     if (options.maxCycles !== undefined && stats.cycles >= options.maxCycles) break;
     if (options.signal?.aborted) break;
-    await sleepImpl(nextWaitMs, options.signal);
+    if (watchTrigger) {
+      await watchTrigger.waitForNext(nextWaitMs, options.signal);
+    } else {
+      await sleepImpl(nextWaitMs, options.signal);
+    }
+  }
+  } finally {
+    watchTrigger?.close();
   }
 
   return stats;

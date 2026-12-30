@@ -4,6 +4,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { CliAuthContext, StoredCredentials } from '@undefineds.co/xpod-client';
 import {
+  HostHarnessScannerRegistry,
+  executeReadMessagesJob,
   runHostSessionContinueWorkerLoop,
   type ClaimedContinuationJob,
 } from '../src/lib/host-sessions';
@@ -23,6 +25,7 @@ function makeJob(overrides: Omit<Partial<ClaimedContinuationJob>, 'request'> & {
   const jobId = overrides.jobId ?? 'hscj_job1';
   return {
     jobId,
+    ...(overrides.op ? { op: overrides.op } : {}),
     claimToken: overrides.claimToken ?? `claim_${jobId}`,
     ownerWebId: overrides.ownerWebId ?? 'https://pod.example/alice/profile/card#me',
     podUrl: overrides.podUrl ?? 'https://pod.example/alice/',
@@ -138,6 +141,81 @@ describe('runHostSessionContinueWorkerLoop', () => {
     expect(postedOutcomes[0].outcome.sessionStatus).toBe('active');
     expect(postedOutcomes[0].outcome.suggestion).toBe('fork_or_wait');
     expect(postedOutcomes[0].outcome.capabilities).toEqual({ canTakeover: true, canFork: true });
+  });
+
+  it('handles op=read_messages with cursor slicing and local secret redaction', async () => {
+    const scannerRegistry = new HostHarnessScannerRegistry().register({
+      id: 'claude-code',
+      displayName: 'Claude Code',
+      resumable: true,
+      scan: async () => [
+        {
+          harnessId: 'claude-code',
+          harnessName: 'Claude Code',
+          nativeSessionId: 'cc-read-1',
+          title: 'On-demand read test',
+          sourcePath: '/tmp/cc-read-1.jsonl',
+          status: 'completed',
+          resumable: true,
+          createdAt: '2026-12-30T00:00:00.000Z',
+          updatedAt: '2026-12-30T00:00:05.000Z',
+          messageCount: 3,
+          messages: [
+            { key: 'm1', role: 'user', content: 'First msg', createdAt: '2026-12-30T00:00:01.000Z' },
+            { key: 'm2', role: 'assistant', content: 'Secret Bearer tok_hidden_abc123', createdAt: '2026-12-30T00:00:02.000Z' },
+            { key: 'm3', role: 'user', content: 'Third msg', createdAt: '2026-12-30T00:00:03.000Z' },
+          ],
+        },
+      ],
+    });
+
+    const directPage = await executeReadMessagesJob(
+      { harnessId: 'claude-code', nativeSessionId: 'cc-read-1', afterCursor: 'm1', limit: 1 },
+      { scannerRegistry },
+    );
+    expect(directPage.messages).toEqual([
+      { key: 'm2', role: 'assistant', content: 'Secret Bearer [REDACTED]', createdAt: '2026-12-30T00:00:02.000Z' },
+    ]);
+    expect(directPage.nextCursor).toBe('m2');
+    expect(directPage.hasMore).toBe(true);
+
+    const posted: any[] = [];
+    const job = makeJob({
+      jobId: 'hscj_read_1',
+      op: 'read_messages',
+      request: {
+        nativeSessionId: 'cc-read-1',
+        afterCursor: 'm2',
+        limit: 10,
+      },
+    });
+    const stats = await runHostSessionContinueWorkerLoop({
+      gatewayUrl: 'https://cloud.example',
+      deviceId: 'dev_worker_1',
+      auth: { type: 'node', nodeToken: 'tok' },
+      scannerRegistry,
+      once: true,
+      fetchImpl: async (input, init) => {
+        if (String(input).includes('/device/jobs/next')) {
+          return new Response(JSON.stringify({ job }), { status: 200 });
+        }
+        posted.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ job: { jobId: job.jobId, status: 'completed' } }), { status: 200 });
+      },
+      runner: async () => {
+        throw new Error('Runner must not spawn for read_messages');
+      },
+    });
+    expect(stats.completed).toBe(1);
+    expect(posted).toHaveLength(1);
+    expect(posted[0].outcome).toEqual({
+      ok: true,
+      messages: [
+        { key: 'm3', role: 'user', content: 'Third msg', createdAt: '2026-12-30T00:00:03.000Z' },
+      ],
+      nextCursor: null,
+      hasMore: false,
+    });
   });
 
   it('enforces bounded concurrency across claimed jobs', async () => {
