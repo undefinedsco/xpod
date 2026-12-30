@@ -64,14 +64,6 @@ export interface PodGrantQuery {
   readonly actions: readonly WorkerActionClass[];
 }
 
-/**
- * The IRIs a grant for this task's work may name: the task's repository when it
- * has one, otherwise its workspace. Never both, and never a containing resource.
- */
-export function grantTargets(input: { workspace: string; repository?: string }): string[] {
-  return [ input.repository ?? input.workspace ];
-}
-
 /** Parse the rows one Pod read returned. A row that cannot be read fails the whole document: nothing is granted from it. */
 export function parsePodGrantRows(rows: unknown): PodGrantRecord[] {
   if (!Array.isArray(rows)) throw new Error('The Pod grants are not a list');

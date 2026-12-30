@@ -9,7 +9,7 @@ import {
   reviewExecutor, ROUTINES,
   type ExecutorOptions,
 } from './AgentWorkerSetup';
-import { deviceLimit as repositoryDeviceLimit, repositoryUsage, runRepositoryCommand } from './AgentWorkerRepositoryCommand';
+import { repositoryUsage, runRepositoryCommand, WORK_COPY_NOTE } from './AgentWorkerRepositoryCommand';
 import {
   readNativeAcpReviewDocument, writeNativeAcpReviewDocument, type NativeAcpReviewDocument,
 } from './ApprovedNativeAcpReview';
@@ -215,8 +215,9 @@ async function printStatus(root: string): Promise<void> {
     ...workspaces.map(({ directory, uri, executor, account, routine }) =>
       `${directory}\n  ${uri} (acp:${executor}, account ${account ?? DEFAULT_CHOICE})\n  device limit ${deviceLimit(routine)}`),
     ...repositories.map(entry =>
-      `${entry.sourceDirectory}\n  ${entry.resource} (${entry.harnesses.map(harness => `acp:${harness}`).join(', ') || 'no harness'})\n  device limit ${repositoryDeviceLimit(entry.routine)}`),
-    ...(workspaces.some(({ routine }) => routine) || repositories.some(({ routine }) => routine) ? [ POD_GRANT_NOTE ] : []),
+      `${entry.sourceDirectory}\n  ${entry.resource} (${entry.harnesses.map(harness => `acp:${harness}`).join(', ') || 'no harness'})`),
+    ...(workspaces.some(({ routine }) => routine) ? [ POD_GRANT_NOTE ] : []),
+    ...(repositories.length > 0 ? [ WORK_COPY_NOTE ] : []),
   ].join('\n'));
 }
 
