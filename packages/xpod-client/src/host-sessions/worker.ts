@@ -12,6 +12,7 @@ import {
 import { redactSecrets } from './redaction.js';
 import { createDefaultScannerRegistry, type HostHarnessScannerRegistry } from './registry.js';
 import type { HostHarnessSessionMessage } from './types.js';
+import { HostDirectHttpServer } from './direct-http-server.js';
 import {
   HostWebRtcPeerManager,
   type WebRtcIceCandidatePayload,
@@ -22,7 +23,9 @@ import {
 
 const DEVICE_JOBS_NEXT_PATH = '/api/host-sessions/device/jobs/next';
 const DEVICE_JOBS_BASE_PATH = '/api/host-sessions/device/jobs';
+const DEVICE_DIRECT_ENDPOINT_PATH = '/api/host-sessions/device/direct-endpoint';
 const WEBRTC_SESSIONS_BASE_PATH = '/api/host-sessions/webrtc/sessions';
+const DIRECT_ENDPOINT_REFRESH_MS = 2 * 60_000;
 
 export const DEFAULT_WORKER_WAIT_SECONDS = 25;
 export const MAX_WORKER_WAIT_SECONDS = 30;
@@ -130,6 +133,10 @@ export interface HostSessionContinueWorkerOptions {
   webrtcIceServers?: WebRtcIceServerConfig[];
   /** Optional lazy `werift` module loader override for tests. */
   loadWerift?: () => Promise<WeriftModule>;
+  /** Optional public HTTPS (or loopback HTTP) direct RPC base URL (e.g., via frp tunnel). */
+  directUrl?: string;
+  /** Optional local listen address for direct HTTP RPC server (default `127.0.0.1:4190`). */
+  directListen?: string;
 }
 
 function normalizeOrigin(raw: string): string {
@@ -238,9 +245,10 @@ export async function executeReadMessagesJob(
   const sessions = await scannerRegistry.scan({
     homeDir: options.homeDir,
     harnessIds: [ request.harnessId ],
+    nativeSessionId: request.nativeSessionId,
     withMessages: true,
     maxMessages: 200,
-    limit: 100,
+    limit: 1,
   });
   const target = sessions.find(
     (s) => s.harnessId === request.harnessId && s.nativeSessionId === request.nativeSessionId,
@@ -323,6 +331,18 @@ export async function runHostSessionContinueWorkerLoop(
   let peerManager = options.webrtcPeerManager;
   const candidatePollTimers = new Map<string, ReturnType<typeof setInterval>>();
   const seenRemoteCandidates = new Map<string, Set<string>>();
+  let directServer: HostDirectHttpServer | undefined;
+  let lastDirectRegisterMs = 0;
+
+  const registerDirectEndpoint = async (payload: { directBaseUrl: string | null; directSecret?: string }): Promise<void> => {
+    const url = `${origin}${DEVICE_DIRECT_ENDPOINT_PATH}`;
+    await sendHostSessionRequest(fetchImpl, url, options.auth, options.getAuthHeaders, deviceId, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId, ...payload }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  };
 
   const stopCandidatePolling = (signalId: string): void => {
     const timer = candidatePollTimers.get(signalId);
@@ -585,7 +605,37 @@ export async function runHostSessionContinueWorkerLoop(
   };
 
   try {
+    if (options.directUrl?.trim()) {
+      directServer = new HostDirectHttpServer({
+        deviceId,
+        directBaseUrl: options.directUrl.trim(),
+        listenAddress: options.directListen,
+        scannerRegistry: options.scannerRegistry,
+        continuationRegistry: registry,
+        homeDir: options.homeDir,
+        allowedSessionRoots,
+        runner: options.runner,
+        timeoutMs: options.timeoutMs,
+        onLog: options.onLog,
+      });
+      await directServer.start();
+      await registerDirectEndpoint({
+        directBaseUrl: directServer.directBaseUrl,
+        directSecret: directServer.secret,
+      }).catch((error) => {
+        options.onLog?.(`Failed to register direct HTTP endpoint: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
+      });
+      lastDirectRegisterMs = Date.now();
+    }
+
     while (!options.signal?.aborted) {
+      if (directServer && Date.now() - lastDirectRegisterMs >= DIRECT_ENDPOINT_REFRESH_MS) {
+        lastDirectRegisterMs = Date.now();
+        void registerDirectEndpoint({
+          directBaseUrl: directServer.directBaseUrl,
+          directSecret: directServer.secret,
+        }).catch(() => undefined);
+      }
       if (activeTasks.size >= maxConcurrent) {
         await Promise.race(activeTasks);
         continue;
@@ -674,6 +724,10 @@ export async function runHostSessionContinueWorkerLoop(
     }
     if (ownsPeerManager && peerManager) {
       await peerManager.closeAll();
+    }
+    if (directServer) {
+      await registerDirectEndpoint({ directBaseUrl: null }).catch(() => undefined);
+      await directServer.close();
     }
   }
 

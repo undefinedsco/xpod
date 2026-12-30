@@ -12,6 +12,7 @@ import {
 import type { HostSessionContinueService } from '../service/HostSessionContinueService';
 import type { HostSessionSyncContext, HostSessionSyncService } from '../service/HostSessionSyncService';
 import type { HostSessionDataPlane } from '../service/host-sessions';
+import type { InMemoryDirectEndpointStore } from '../service/host-sessions/direct-endpoint';
 import {
   InMemoryWebRtcSignalingStore,
   WEBRTC_MAX_FRAME_BYTES,
@@ -33,6 +34,7 @@ export interface HostSessionSyncHandlerOptions {
   nodeAuth?: Pick<NodeTokenAuthenticator, 'canAuthenticate' | 'authenticate'>;
   ownedDeviceIds?: (webId: string) => Promise<string[]>;
   webrtcSignaling?: InMemoryWebRtcSignalingStore;
+  directEndpoints?: InMemoryDirectEndpointStore;
 }
 
 function sendJson(response: ServerResponse, statusCode: number, payload: unknown, headers?: Record<string, string>): void {
@@ -249,14 +251,20 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
     if (options.dataPlane) {
       const result = await options.dataPlane.listSessions(context, { harness, host, device, limit });
       const broker = options.broker;
+      const directEndpoints = options.directEndpoints;
+      const ownerWebId = isSolidAuth(context.auth) ? context.auth.webId : undefined;
       return {
-        payload: broker
+        payload: (broker || directEndpoints)
           ? {
             ...result,
-            sessions: result.sessions.map((session) => ({
-              ...session,
-              webrtcSupported: broker.isDeviceWebRtcSupported(session.deviceId),
-            })),
+            sessions: result.sessions.map((session) => {
+              const directBaseUrl = directEndpoints?.getPublicBaseUrl(session.deviceId, ownerWebId);
+              return {
+                ...session,
+                ...(broker ? { webrtcSupported: broker.isDeviceWebRtcSupported(session.deviceId) } : {}),
+                ...(directBaseUrl ? { directBaseUrl } : {}),
+              };
+            }),
           }
           : result,
       };
@@ -604,6 +612,86 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
         }
       });
     }
+  }
+
+  if (options.directEndpoints) {
+    const directEndpoints = options.directEndpoints;
+
+    server.post('/api/host-sessions/device/direct-endpoint', async (request, response) => {
+      try {
+        const buffers = await readBoundedRequestBody(
+          request,
+          16 * 1024,
+          'Direct endpoint registration payload exceeds 16 KiB',
+        );
+        const rawText = Buffer.concat(buffers).toString('utf8');
+        let parsed: unknown;
+        try {
+          parsed = rawText ? JSON.parse(rawText) : undefined;
+        } catch {
+          throw Object.assign(new Error('Request body must be valid JSON'), { statusCode: 400 });
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw Object.assign(new Error('Request body must be a JSON object'), { statusCode: 400 });
+        }
+        const body = parsed as Record<string, unknown>;
+        const deviceId = parseDeviceId(body.deviceId);
+        const principal = await resolveDeviceAuth(request, deviceId);
+        const directBaseUrl = body.directBaseUrl === null
+          ? null
+          : typeof body.directBaseUrl === 'string'
+            ? body.directBaseUrl
+            : '';
+        const directSecret = typeof body.directSecret === 'string' ? body.directSecret : undefined;
+        const result = directEndpoints.register({
+          deviceId,
+          ...(principal.kind === 'solid' ? { ownerWebId: principal.ownerWebId } : {}),
+          directBaseUrl,
+          directSecret,
+        });
+        sendJson(response, 200, result, { 'Cache-Control': 'no-store' });
+      } catch (error) {
+        sendHandlerError(response, error);
+      }
+    });
+
+    server.post('/api/host-sessions/direct/token', guarded(async (request, context) => {
+      if (!isSolidAuth(context.auth)) {
+        throw Object.assign(new Error('Authentication required'), { statusCode: 401 });
+      }
+      const buffers = await readBoundedRequestBody(
+        request,
+        8 * 1024,
+        'Direct token request payload exceeds 8 KiB',
+      );
+      const rawText = Buffer.concat(buffers).toString('utf8');
+      let parsed: unknown;
+      try {
+        parsed = rawText ? JSON.parse(rawText) : undefined;
+      } catch {
+        throw Object.assign(new Error('Request body must be valid JSON'), { statusCode: 400 });
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw Object.assign(new Error('Request body must be a JSON object'), { statusCode: 400 });
+      }
+      const body = parsed as Record<string, unknown>;
+      const deviceId = parseDeviceId(body.deviceId);
+      if (options.ownedDeviceIds) {
+        const owned = await options.ownedDeviceIds(context.auth.webId);
+        if (!owned.includes(deviceId)) {
+          throw Object.assign(new Error('Device does not belong to authenticated owner'), { statusCode: 403 });
+        }
+      }
+      const minted = directEndpoints.mintToken({ ownerWebId: context.auth.webId, deviceId });
+      if (!minted) {
+        throw Object.assign(new Error('No active direct HTTP endpoint for this device'), { statusCode: 404 });
+      }
+      return {
+        statusCode: 200,
+        payload: minted,
+        headers: { 'Cache-Control': 'no-store' },
+      };
+    }));
   }
 
   if (options.dataPlane || options.continueService) {

@@ -1,15 +1,8 @@
-import {
-  createDefaultContinuationRegistry,
-  defaultPiSessionRoots,
-  executeContinuation,
-  type ContinueCommandRunner,
-  type ContinueMode,
-  type HostHarnessContinuationRegistry,
-} from './continue.js';
+import { type ContinueCommandRunner, type ContinueMode, type HostHarnessContinuationRegistry } from './continue.js';
 import { redactSecrets } from './redaction.js';
 import type { HostHarnessScannerRegistry } from './registry.js';
+import { executeHostRpc } from './rpc-executor.js';
 import type { HostHarnessSessionMessage } from './types.js';
-import { executeReadMessagesJob } from './worker.js';
 
 export const WEBRTC_DATACHANNEL_LABEL = 'xpod-host-rpc';
 export const DEFAULT_WEBRTC_CHUNK_BYTES = 48 * 1024;
@@ -546,132 +539,18 @@ export class HostWebRtcPeerManager {
   }
 
   private async executeRpc(id: string, op: unknown, rawPayload: unknown): Promise<HostRpcDataChannelResponse> {
-    const payload = rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
-      ? rawPayload as Record<string, unknown>
-      : {};
-    try {
-      if (op === 'read_messages') {
-        const harnessId = typeof payload.harnessId === 'string' ? payload.harnessId.trim() : '';
-        const nativeSessionId = typeof payload.nativeSessionId === 'string' ? payload.nativeSessionId.trim() : '';
-        if (!harnessId || !nativeSessionId) {
-          return {
-            type: 'rpc_response',
-            id,
-            ok: false,
-            error: { code: 'invalid_request', message: 'harnessId and nativeSessionId are required' },
-          };
-        }
-        const page = await executeReadMessagesJob(
-          {
-            harnessId,
-            nativeSessionId,
-            ...(typeof payload.afterCursor === 'string' ? { afterCursor: payload.afterCursor } : {}),
-            ...(typeof payload.limit === 'number' ? { limit: payload.limit } : {}),
-          },
-          { scannerRegistry: this.options.scannerRegistry, homeDir: this.options.homeDir },
-        );
-        return {
-          type: 'rpc_response',
-          id,
-          ok: true,
-          result: {
-            messages: page.messages.map((msg) => ({
-              key: msg.key,
-              role: msg.role,
-              content: redactSecrets(msg.content),
-              createdAt: msg.createdAt,
-              ...(msg.senderName ? { senderName: redactSecrets(msg.senderName) } : {}),
-            })),
-            nextCursor: page.nextCursor,
-            hasMore: page.hasMore,
-          },
-        };
-      }
-
-      if (op === 'continue') {
-        const harnessId = typeof payload.harnessId === 'string' ? payload.harnessId.trim() : '';
-        const nativeSessionId = typeof payload.nativeSessionId === 'string' ? payload.nativeSessionId.trim() : '';
-        const prompt = typeof payload.prompt === 'string' ? payload.prompt : '';
-        if (!harnessId || !nativeSessionId) {
-          return {
-            type: 'rpc_response',
-            id,
-            ok: false,
-            error: { code: 'invalid_request', message: 'harnessId and nativeSessionId are required' },
-          };
-        }
-        const allowedSessionRoots = this.options.allowedSessionRoots ?? defaultPiSessionRoots();
-        const registry = this.options.continuationRegistry ?? createDefaultContinuationRegistry({
-          allowedSessionRoots,
-        });
-        const mode: ContinueMode = payload.mode === 'fork' || payload.mode === 'takeover' ? payload.mode : 'resume';
-        const execResult = await executeContinuation({
-          harnessId,
-          nativeSessionId,
-          prompt,
-          mode,
-          sourcePath: typeof payload.sourcePath === 'string' ? payload.sourcePath : undefined,
-          cwd: typeof payload.cwd === 'string' ? payload.cwd : undefined,
-          handoffContext: typeof payload.handoffContext === 'string' ? payload.handoffContext : undefined,
-          activeWithinSeconds: typeof payload.activeWithinSeconds === 'number' ? payload.activeWithinSeconds : 600,
-          allowedSessionRoots: harnessId === 'pi' ? allowedSessionRoots : undefined,
-          timeoutMs: this.options.timeoutMs,
-          registry,
-          runner: this.options.runner,
-        });
-        if (execResult.ok) {
-          return {
-            type: 'rpc_response',
-            id,
-            ok: true,
-            result: {
-              replyText: redactSecrets(execResult.replyText),
-              ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
-              ...(execResult.model ? { model: execResult.model } : {}),
-            },
-          };
-        }
-        if (execResult.code === 'session_busy') {
-          return {
-            type: 'rpc_response',
-            id,
-            ok: false,
-            error: {
-              code: 'session_busy',
-              sessionStatus: 'active',
-              suggestion: 'fork_or_wait',
-              capabilities: 'capabilities' in execResult ? execResult.capabilities : { canTakeover: false, canFork: true },
-              message: redactSecrets(execResult.message),
-            },
-          };
-        }
-        return {
-          type: 'rpc_response',
-          id,
-          ok: false,
-          error: {
-            code: execResult.code || 'execution_failed',
-            message: redactSecrets(execResult.message),
-          },
-        };
-      }
-
-      return {
-        type: 'rpc_response',
-        id,
-        ok: false,
-        error: { code: 'unsupported_op', message: `Unsupported host RPC op: ${String(op)}` },
-      };
-    } catch (error) {
-      return {
-        type: 'rpc_response',
-        id,
-        ok: false,
-        error: {
-          code: 'execution_failed',
-          message: redactSecrets(error instanceof Error ? error.message : String(error)),
-        },
-      };
-    }
+    const outcome = await executeHostRpc(op, rawPayload, {
+      scannerRegistry: this.options.scannerRegistry,
+      continuationRegistry: this.options.continuationRegistry,
+      homeDir: this.options.homeDir,
+      allowedSessionRoots: this.options.allowedSessionRoots,
+      runner: this.options.runner,
+      timeoutMs: this.options.timeoutMs,
+    });
+    return {
+      type: 'rpc_response',
+      id,
+      ...outcome,
+    };
   }
 }

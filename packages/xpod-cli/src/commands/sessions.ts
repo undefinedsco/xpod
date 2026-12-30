@@ -92,6 +92,8 @@ export interface SessionsSyncOptions extends HostSessionsClientDeps {
   acceptContinue?: boolean;
   waitSec?: number;
   maxConcurrent?: number;
+  directUrl?: string;
+  directListen?: string;
   fingerprints?: Map<string, string>;
   signal?: AbortSignal;
   maxIterations?: number;
@@ -105,6 +107,8 @@ export interface SessionsWorkerOptions extends HostSessionsClientDeps {
   podUrl?: string;
   waitSec?: number;
   maxConcurrent?: number;
+  directUrl?: string;
+  directListen?: string;
   once?: boolean;
   signal?: AbortSignal;
   nodeToken?: string;
@@ -681,6 +685,8 @@ export async function executeSessionsWorker(options: SessionsWorkerOptions = {})
     timeoutMs: options.timeoutMs,
     backoffBaseMs: options.backoffBaseMs,
     backoffMaxMs: options.backoffMaxMs,
+    directUrl: options.directUrl?.trim() || env.XPOD_HOST_DIRECT_URL?.trim() || undefined,
+    directListen: options.directListen?.trim() || env.XPOD_HOST_DIRECT_LISTEN?.trim() || undefined,
     onLog: options.onLog,
     onJobEvent: options.onJobEvent,
   });
@@ -1336,6 +1342,14 @@ export const sessionsCommand: CommandModule = {
           default: DEFAULT_WORKER_MAX_CONCURRENT,
           description: 'Maximum concurrent continuation jobs on this device',
         })
+        .option('direct-url', {
+          type: 'string',
+          description: 'Optional public HTTPS (or loopback HTTP) direct RPC base URL (env: XPOD_HOST_DIRECT_URL)',
+        })
+        .option('direct-listen', {
+          type: 'string',
+          description: 'Local listen address for direct HTTP RPC server (default: 127.0.0.1:4190, env: XPOD_HOST_DIRECT_LISTEN)',
+        })
         .option('once', {
           type: 'boolean',
           default: false,
@@ -1354,6 +1368,8 @@ export const sessionsCommand: CommandModule = {
             podUrl: argv['pod-url'],
             waitSec: argv.wait,
             maxConcurrent: argv['max-concurrent'],
+            directUrl: argv['direct-url'],
+            directListen: argv['direct-listen'],
             once: argv.once === true,
             onLog: (message) => {
               if (!argv.json) console.error(message);
