@@ -23,6 +23,7 @@ describe('isPublicIpAddress', () => {
       'fd12:3456::1',
       'fe80::1',
       '::ffff:127.0.0.1',
+      '::ffff:7f00:1',
     ]) {
       expect(isPublicIpAddress(address), address).toBe(false);
     }
@@ -42,6 +43,7 @@ describe('assertPublicProbeTarget', () => {
       'http://169.254.169.254/latest/meta-data/',
       'http://10.0.0.5/',
       'http://[::1]:8080/',
+      'http://[::ffff:127.0.0.1]:8080/',
       'http://[fd00::1]/',
     ]) {
       const decision = await assertPublicProbeTarget(new URL(target), resolveAddresses);

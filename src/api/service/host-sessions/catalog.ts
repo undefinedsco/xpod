@@ -40,6 +40,8 @@ export interface HostSessionCatalogEntry {
   executorId?: string;
   messageCount: number;
   lastMessagePreview?: string;
+  forkedFromThreadIri?: string;
+  forkedFromNativeSessionId?: string;
   createdAt: string;
   updatedAt: string;
   syncedAt: string;

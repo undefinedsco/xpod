@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import {
   createDefaultContinuationRegistry,
   type ContinueMode,
@@ -360,6 +361,7 @@ export class HostSessionDataPlane {
     }
 
     try {
+      const sourceThreadIri = `host-session://${entry.deviceId}/${entry.harnessId}/${entry.nativeSessionId}`;
       const routed = await this.router.invoke<Record<string, unknown>, Record<string, unknown>>(
         {
           ownerWebId,
@@ -370,7 +372,7 @@ export class HostSessionDataPlane {
         'continue',
         {
           threadId: entry.sessionKey,
-          threadIri: `host-session://${entry.deviceId}/${entry.harnessId}/${entry.nativeSessionId}`,
+          threadIri: sourceThreadIri,
           chatIri: `host-session://${entry.deviceId}/${entry.harnessId}`,
           harnessId: entry.harnessId,
           harnessName: entry.harnessName,
@@ -392,6 +394,76 @@ export class HostSessionDataPlane {
           payload: {
             ...routed.result,
             sessionKey: entry.sessionKey,
+            ...(mode === 'fork' ? { sourceThreadId: entry.sessionKey, sourceThreadIri } : {}),
+            mode,
+            transportId: routed.transportId,
+          },
+        };
+      }
+
+      if (mode === 'fork') {
+        const forkedThreadId = `hs_fork_${randomBytes(8).toString('hex')}`;
+        const rawNewNativeId = typeof routed.result.newNativeSessionId === 'string'
+          ? routed.result.newNativeSessionId.trim()
+          : '';
+        const forkedNativeSessionId = rawNewNativeId || entry.nativeSessionId;
+        const forkedThreadIri = `host-session://${entry.deviceId}/${entry.harnessId}/${forkedNativeSessionId}/${forkedThreadId}`;
+        const forkedTitle = entry.title.startsWith('[分支] ')
+          ? entry.title
+          : `[分支] ${entry.title}`;
+        const replyText = typeof routed.result.replyText === 'string' ? routed.result.replyText : undefined;
+        const nowIso = this.now().toISOString();
+        const forkedModel = typeof routed.result.model === 'string' && routed.result.model.trim()
+          ? routed.result.model.trim()
+          : entry.model;
+
+        await this.catalog.upsertBatch(ownerWebId, [ {
+          sessionKey: forkedThreadId,
+          ownerWebId,
+          podUrl: entry.podUrl,
+          harnessId: entry.harnessId,
+          harnessName: entry.harnessName,
+          nativeSessionId: forkedNativeSessionId,
+          title: forkedTitle,
+          deviceId: entry.deviceId,
+          hostId: entry.hostId,
+          hostName: entry.hostName,
+          ...(entry.cwd ? { cwd: entry.cwd } : {}),
+          ...(entry.gitBranch ? { gitBranch: entry.gitBranch } : {}),
+          ...(forkedModel ? { model: forkedModel } : {}),
+          ...(entry.sourcePath ? { sourcePath: entry.sourcePath } : {}),
+          ...(entry.directUrl ? { directUrl: entry.directUrl } : {}),
+          status: 'completed',
+          sessionStatus: 'completed',
+          resumable: true,
+          canTakeover: true,
+          canFork: true,
+          ...(entry.executorId ? { executorId: entry.executorId } : {}),
+          messageCount: 2,
+          ...(replyText ? { lastMessagePreview: sanitizeHostSessionText(replyText, 240) } : {}),
+          forkedFromThreadIri: sourceThreadIri,
+          forkedFromNativeSessionId: entry.nativeSessionId,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          syncedAt: nowIso,
+          surfaceRole: 'worker',
+          hideableAsWorker: true,
+          source: 'host-harness',
+        } ]);
+
+        return {
+          statusCode: 200,
+          payload: {
+            ...routed.result,
+            sessionKey: entry.sessionKey,
+            sourceThreadId: entry.sessionKey,
+            sourceThreadIri,
+            forkedThreadId,
+            forkedThreadIri,
+            threadId: forkedThreadId,
+            threadIri: forkedThreadIri,
+            nativeSessionId: forkedNativeSessionId,
+            ...(rawNewNativeId ? { newNativeSessionId: rawNewNativeId } : {}),
             mode,
             transportId: routed.transportId,
           },

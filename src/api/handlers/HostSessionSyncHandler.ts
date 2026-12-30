@@ -403,7 +403,11 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
       }
       const threadId = decodePathParam(params.threadId);
       if (dataPlane) {
-        return dataPlane.continueSession(context, threadId, parsed);
+        const result = await dataPlane.continueSession(context, threadId, parsed);
+        if (result.statusCode === 404 && result.payload.error === 'session_not_found' && continueService) {
+          return continueService.continueSession(context, threadId, parsed);
+        }
+        return result;
       }
       return continueService!.continueSession(context, threadId, parsed);
     }));

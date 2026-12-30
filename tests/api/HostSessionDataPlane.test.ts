@@ -115,10 +115,12 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
       directUrl: 'https://lan.example.local:8443',
     };
 
+    const publicResolver = async () => [ '93.184.216.34' ];
     const broker = new HostSessionContinueBroker({ defaultWaitMs: 2_000 });
     try {
       // DirectHttpTransport returns 503 -> falls through cleanly to CloudBrokerRelayTransport
       const directDown = new DirectHttpTransport({
+        resolveAddresses: publicResolver,
         fetchImpl: async () => {
           order.push('direct-http:503');
           return new Response('unavailable', { status: 503 });
@@ -174,6 +176,7 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
         },
       };
       const directBusy = new DirectHttpTransport({
+        resolveAddresses: publicResolver,
         fetchImpl: async () => new Response(JSON.stringify({ error: 'session_busy', message: 'busy' }), {
           status: 409,
           headers: { 'Content-Type': 'application/json' },
@@ -184,6 +187,7 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
       expect(fallbackCalled).toBe(false);
 
       const direct403 = new DirectHttpTransport({
+        resolveAddresses: publicResolver,
         fetchImpl: async () => new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 }),
       });
       await expect(new HostTransportRouter([ direct403, fallbackSpy ]).invoke(target, 'read_messages', {})).rejects.toMatchObject({
@@ -192,10 +196,35 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
       });
       expect(fallbackCalled).toBe(false);
 
-      // Direct URL validation rejects non-http and embedded credentials
-      expect(validateDirectHttpUrl('https://host.local:8443/')).toBe('https://host.local:8443');
-      expect(validateDirectHttpUrl('ftp://host.local/')).toBeUndefined();
-      expect(validateDirectHttpUrl('https://user:pass@host.local/')).toBeUndefined();
+      // Unexpected programming errors (TypeError) MUST NOT be swallowed!
+      const buggyInvoke: HostRpcTransport = {
+        id: 'buggy-invoke',
+        priority: 1,
+        canReach: async () => true,
+        invoke: async () => { throw new TypeError('cannot read property of undefined'); },
+      };
+      await expect(new HostTransportRouter([ buggyInvoke, fallbackSpy ]).invoke(target, 'read_messages', {})).rejects.toBeInstanceOf(TypeError);
+      expect(fallbackCalled).toBe(false);
+
+      const buggyCanReach: HostRpcTransport = {
+        id: 'buggy-can-reach',
+        priority: 1,
+        canReach: async () => { throw new TypeError('bad canReach'); },
+        invoke: async () => { throw new Error('unreachable'); },
+      };
+      await expect(new HostTransportRouter([ buggyCanReach, fallbackSpy ]).invoke(target, 'read_messages', {})).rejects.toBeInstanceOf(TypeError);
+      expect(fallbackCalled).toBe(false);
+
+      // Direct URL validation rejects non-http, embedded credentials, localhost, and non-public IP literals
+      expect(validateDirectHttpUrl('https://host.example:8443/')).toBe('https://host.example:8443');
+      expect(validateDirectHttpUrl('ftp://host.example/')).toBeUndefined();
+      expect(validateDirectHttpUrl('https://user:pass@host.example/')).toBeUndefined();
+      expect(validateDirectHttpUrl('http://localhost:3000/')).toBeUndefined();
+      expect(validateDirectHttpUrl('http://127.0.0.1:3000/')).toBeUndefined();
+      expect(validateDirectHttpUrl('http://169.254.169.254/latest/meta-data')).toBeUndefined();
+      expect(validateDirectHttpUrl('http://10.96.0.1:8080/')).toBeUndefined();
+      expect(validateDirectHttpUrl('http://[::1]:8080/')).toBeUndefined();
+      expect(validateDirectHttpUrl('http://[::ffff:127.0.0.1]:8080/')).toBeUndefined();
     } finally {
       broker.close();
     }
@@ -264,6 +293,46 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
     expect((await inMem.list(ALICE_WEB_ID)).map((e) => e.nativeSessionId)).toEqual([ 's3', 's2' ]);
   });
 
+  it('blocks SSRF targets (IMDS, loopback, RFC1918, IPv6, IPv4-mapped, private DNS) with zero outbound requests', async () => {
+    let fetchCalls = 0;
+    const direct = new DirectHttpTransport({
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return new Response('{}', { status: 200 });
+      },
+      resolveAddresses: async (hostname) => {
+        if (hostname === 'rebind-private.example') return [ '10.0.0.5' ];
+        if (hostname === 'rebind-mixed.example') return [ '93.184.216.34', '169.254.169.254' ];
+        if (hostname === 'rebind-v6.example') return [ '::ffff:127.0.0.1' ];
+        return [ '93.184.216.34' ];
+      },
+    });
+
+    const blockedUrls = [
+      'http://169.254.169.254/latest/meta-data/',
+      'http://127.0.0.1:3000/',
+      'http://10.96.0.1:443/',
+      'http://[::1]:8080/',
+      'http://[::ffff:127.0.0.1]:8080/',
+      'http://localhost:3000/',
+      'https://rebind-private.example:8443/',
+      'https://rebind-mixed.example:8443/',
+      'https://rebind-v6.example:8443/',
+    ];
+
+    for (const directUrl of blockedUrls) {
+      const target: HostRpcTarget = {
+        ownerWebId: ALICE_WEB_ID,
+        podUrl: ALICE_POD,
+        deviceId: 'dev_1',
+        directUrl,
+      };
+      expect(await direct.canReach(target), directUrl).toBe(false);
+      await expect(direct.invoke(target, 'read_messages', {}), directUrl).rejects.toBeInstanceOf(HostRpcUnreachableError);
+    }
+    expect(fetchCalls).toBe(0);
+  });
+
   it('serves sync, list, readMessages, and continue through HTTP routes with zero Pod RDF writes', async () => {
     const broker = new HostSessionContinueBroker({ defaultWaitMs: 2_000 });
     const catalog = new InMemoryHostSessionCatalogStore();
@@ -285,9 +354,21 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
       listSessions: async () => { throw new Error('Legacy Pod listSessions must NOT be called'); },
     } as any;
 
+    const legacyContinueCalls: string[] = [];
+    const mockLegacyContinueService = {
+      continueSession: async (_context: unknown, threadId: string) => {
+        legacyContinueCalls.push(threadId);
+        return {
+          statusCode: 200,
+          payload: { status: 'continued', source: 'legacy-pod', threadId },
+        };
+      },
+    } as any;
+
     const { routes, server } = makeMockServer();
     registerHostSessionRoutes(server, {
       service: poisonedLegacyService,
+      continueService: mockLegacyContinueService,
       dataPlane,
       broker,
     });
@@ -425,6 +506,58 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
       expect(contRes.status).toBe(200);
       expect(contRes.json.replyText).toBe('Continued ok');
       expect(contRes.json.transportId).toBe('cloud-broker-relay');
+      expect(legacyContinueCalls).toEqual([]);
+
+      // 7. Fork via dataPlane registers a new forked catalog entry and preserves #510 response fields
+      const forkWaiter = broker.waitForNextJob({ deviceId: 'dev_mac', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const forkPromise = invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${sessionKey}/continue`,
+        params: { threadId: sessionKey },
+        auth: aliceAuth,
+        body: { prompt: 'Branch off', mode: 'fork' },
+      });
+      const forkJob = (await forkWaiter)!;
+      expect(forkJob.op).toBe('continue');
+      expect((forkJob.request as any).mode).toBe('fork');
+      await broker.completeJob({
+        jobId: forkJob.jobId,
+        claimToken: forkJob.claimToken,
+        deviceId: 'dev_mac',
+        ownerWebId: ALICE_WEB_ID,
+        outcome: { ok: true, replyText: 'Forked answer', newNativeSessionId: 'cc-fork-99' },
+      });
+      const forkRes = await forkPromise;
+      expect(forkRes.status).toBe(200);
+      expect(forkRes.json.mode).toBe('fork');
+      expect(forkRes.json.sourceThreadId).toBe(sessionKey);
+      expect(forkRes.json.sourceThreadIri).toBe('host-session://dev_mac/claude-code/cc-zero-1');
+      expect(forkRes.json.forkedThreadId).toMatch(/^hs_fork_/u);
+      expect(forkRes.json.forkedThreadIri).toContain(forkRes.json.forkedThreadId);
+      expect(forkRes.json.threadId).toBe(forkRes.json.forkedThreadId);
+      expect(forkRes.json.threadIri).toBe(forkRes.json.forkedThreadIri);
+      expect(forkRes.json.newNativeSessionId).toBe('cc-fork-99');
+      expect(forkRes.json.nativeSessionId).toBe('cc-fork-99');
+
+      const afterForkEntry = await catalog.get(ALICE_WEB_ID, forkRes.json.forkedThreadId);
+      expect(afterForkEntry).toBeDefined();
+      expect(afterForkEntry?.title).toBe('[分支] Zero-Pod session');
+      expect(afterForkEntry?.forkedFromThreadIri).toBe('host-session://dev_mac/claude-code/cc-zero-1');
+      expect(afterForkEntry?.forkedFromNativeSessionId).toBe('cc-zero-1');
+      expect(afterForkEntry?.nativeSessionId).toBe('cc-fork-99');
+      expect(legacyContinueCalls).toEqual([]);
+
+      // 8. Unknown-in-catalog legacy Pod-backed thread falls back cleanly to legacy continueService
+      const legacyRes = await invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: '/api/host-sessions/hs_legacy_pod_thread/continue',
+        params: { threadId: 'hs_legacy_pod_thread' },
+        auth: aliceAuth,
+        body: { prompt: 'Legacy follow-up', mode: 'resume' },
+      });
+      expect(legacyRes.status).toBe(200);
+      expect(legacyRes.json.source).toBe('legacy-pod');
+      expect(legacyContinueCalls).toEqual([ 'hs_legacy_pod_thread' ]);
     } finally {
       broker.close();
     }

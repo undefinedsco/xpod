@@ -90,13 +90,14 @@ import { HostSessionContinueService } from '../service/HostSessionContinueServic
 import { HostSessionSyncService } from '../service/HostSessionSyncService';
 import {
   CloudBrokerRelayTransport,
-  DirectHttpTransport,
   HostSessionDataPlane,
   HostTransportRouter,
   InMemoryHostSessionCatalogStore,
   RedisHostSessionCatalogStore,
 } from '../service/host-sessions';
+import { getLoggerFor } from 'global-logger-factory';
 import Redis from 'ioredis';
+import { attachRedisClientErrorHandler, closeRedisClient } from '../../storage/redis/RedisClientLifecycle';
 import { AiClientConfigurationService } from '../service/AiClientConfigurationService';
 import type { EdgeNodeRepository } from '../../identity/drizzle/EdgeNodeRepository';
 import { UsageRepository } from '../../storage/quota/UsageRepository';
@@ -506,19 +507,32 @@ function registerSharedRoutes(
       return [...new Set(owned.flatMap((pod) => [pod.edgeNodeId, pod.nodeId]).filter((id): id is string => id !== undefined))];
     }
     : undefined;
+  const hostSessionLogger = getLoggerFor('HostSessionCatalog');
+  let shuttingDownHostSessionRedis = false;
   const hostSessionCatalogRedis = config.redisUrl
-    ? new Redis(config.redisUrl, { lazyConnect: false, maxRetriesPerRequest: 2 })
+    ? new Redis(config.redisUrl, { lazyConnect: true, maxRetriesPerRequest: 2 })
     : undefined;
   if (hostSessionCatalogRedis) {
+    attachRedisClientErrorHandler(hostSessionCatalogRedis, {
+      logger: hostSessionLogger,
+      label: 'HostSessionCatalog',
+      isShuttingDown: () => shuttingDownHostSessionRedis,
+    });
     server.addShutdownHandler(async () => {
-      await hostSessionCatalogRedis.quit().catch(() => { hostSessionCatalogRedis.disconnect(false); });
+      shuttingDownHostSessionRedis = true;
+      await closeRedisClient(hostSessionCatalogRedis, {
+        logger: hostSessionLogger,
+        label: 'HostSessionCatalog',
+      });
     });
   }
   const hostSessionCatalog = hostSessionCatalogRedis
     ? new RedisHostSessionCatalogStore({ client: hostSessionCatalogRedis })
     : new InMemoryHostSessionCatalogStore();
+  // Cloud mode never registers DirectHttpTransport unconditionally. Direct HTTP
+  // remains available as a pluggable HostRpcTransport (with SSRF guard + DNS
+  // pinning) for explicit router wiring.
   const hostSessionRouter = new HostTransportRouter([
-    new DirectHttpTransport(),
     new CloudBrokerRelayTransport({ broker: hostSessionContinueBroker }),
   ]);
   const hostSessionDataPlane = new HostSessionDataPlane({
