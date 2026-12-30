@@ -299,6 +299,8 @@ export interface FinalizeSessionInput {
   updatedAt?: string;
   status?: HostHarnessSessionStatus;
   resumable?: boolean;
+  canTakeover?: boolean;
+  canFork?: boolean;
   executorId?: string;
   messages: HostHarnessSessionMessage[];
   fileMtimeMs: number;
@@ -339,6 +341,8 @@ export function finalizeSession(
     sourcePath: input.sourcePath,
     status: input.status ?? deriveSessionStatus(updatedAt),
     resumable: input.resumable === true,
+    ...(input.canTakeover !== undefined ? { canTakeover: input.canTakeover } : {}),
+    ...(input.canFork !== undefined ? { canFork: input.canFork } : {}),
     ...(input.executorId ? { executorId: input.executorId } : {}),
     createdAt,
     updatedAt,

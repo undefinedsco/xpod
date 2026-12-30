@@ -1,6 +1,10 @@
 import { Parser } from 'n3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { AgentWorkerAnnouncement } from '../../../src/api/runs/AgentWorkerAnnouncement';
+import {
+  AgentWorkerAnnouncement,
+  resolveDefaultDeviceLabel,
+  type AgentWorkerAnnouncementOptions,
+} from '../../../src/api/runs/AgentWorkerAnnouncement';
 
 const target = { workspace: 'https://pod.example/alice/workspaces/app/', runner: 'acp:claude' };
 
@@ -12,12 +16,16 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function setup() {
+function setup(deviceLabel?: string) {
   const podFetch = vi.fn(async (_url: string, _init: RequestInit) => new Response(null, { status: 205 }));
-  const announcement = new AgentWorkerAnnouncement({
-    podIri: 'https://pod.example/alice/', deviceId: 'worker-1', podFetch: async () => podFetch as unknown as typeof fetch,
-  });
-  return { announcement, podFetch };
+  const options: AgentWorkerAnnouncementOptions = {
+    podIri: 'https://pod.example/alice/',
+    deviceId: 'worker-1',
+    deviceLabel,
+    podFetch: async () => podFetch as unknown as typeof fetch,
+  };
+  const announcement = new AgentWorkerAnnouncement(options);
+  return { announcement, options, podFetch };
 }
 
 it('writes again only for a change or before the announcement looks outdated', async () => {
@@ -95,4 +103,73 @@ it('falls back cleanly on body read failures and still cancels ok response bodie
   } as unknown as Response);
   await announcement.publish([ target ]);
   expect(cancel).toHaveBeenCalledTimes(1);
+});
+
+it('emits dcterms:title when deviceLabel is set, omits when blank/absent, and republishes when label changes', async () => {
+  const DCTERMS_TITLE = 'http://purl.org/dc/terms/title';
+  const blank = setup('   \n\t  ');
+  await blank.announcement.publish([ target ]);
+  const blankQuads = new Parser().parse(blank.podFetch.mock.calls[0][1].body as string);
+  expect(blankQuads.filter(({ predicate }) => predicate.value === DCTERMS_TITLE)).toEqual([]);
+
+  const labeled = setup('  GBB’s\nMac mini  ');
+  await labeled.announcement.publish([ target, { ...target, runner: 'acp:codex' } ]);
+  expect(labeled.podFetch).toHaveBeenCalledTimes(1);
+  const labeledQuads = new Parser().parse(labeled.podFetch.mock.calls[0][1].body as string);
+  expect(labeledQuads.filter(({ predicate }) => predicate.value === DCTERMS_TITLE).map(({ object }) => object.value)).toEqual([
+    'GBB’s Mac mini',
+    'GBB’s Mac mini',
+  ]);
+
+  // Same label and targets do not trigger another PUT.
+  await labeled.announcement.publish([ target, { ...target, runner: 'acp:codex' } ]);
+  expect(labeled.podFetch).toHaveBeenCalledTimes(1);
+
+  // Changing only deviceLabel triggers a re-publish with the new title.
+  labeled.options.deviceLabel = 'Studio Mini';
+  await labeled.announcement.publish([ target, { ...target, runner: 'acp:codex' } ]);
+  expect(labeled.podFetch).toHaveBeenCalledTimes(2);
+  const updatedQuads = new Parser().parse(labeled.podFetch.mock.calls[1][1].body as string);
+  expect(updatedQuads.filter(({ predicate }) => predicate.value === DCTERMS_TITLE).map(({ object }) => object.value)).toEqual([
+    'Studio Mini',
+    'Studio Mini',
+  ]);
+});
+
+it('resolves default device label via scutil on macOS and falls back safely to stripped hostname', () => {
+  const darwinOk = resolveDefaultDeviceLabel({
+    platform: 'darwin',
+    execFile: (file, args, opts) => {
+      expect(file).toBe('scutil');
+      expect(args).toEqual([ '--get', 'ComputerName' ]);
+      expect(opts.timeout).toBe(1_500);
+      return '  GBB’s Mac mini\n';
+    },
+    hostname: () => 'fallback-host.local',
+  });
+  expect(darwinOk).toBe('GBB’s Mac mini');
+
+  const darwinTimeout = resolveDefaultDeviceLabel({
+    platform: 'darwin',
+    execFile: () => {
+      throw new Error('ETIMEDOUT');
+    },
+    hostname: () => 'Mac-mini.local',
+  });
+  expect(darwinTimeout).toBe('Mac-mini');
+
+  const linux = resolveDefaultDeviceLabel({
+    platform: 'linux',
+    execFile: () => {
+      throw new Error('scutil must not be called on linux');
+    },
+    hostname: () => 'dev-box.local',
+  });
+  expect(linux).toBe('dev-box');
+
+  const empty = resolveDefaultDeviceLabel({
+    platform: 'linux',
+    hostname: () => '  .local  ',
+  });
+  expect(empty).toBeUndefined();
 });
