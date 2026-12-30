@@ -437,17 +437,34 @@ describe('commits a task replaced or discarded, and copies of repositories no lo
     if (!result.saved) throw new Error('expected a branch');
     expect(result.discarded).toBe(1);
     expect(git(source, 'log', '--format=%s', `${copy.commit}..${result.branch}`).split('\n')).toEqual([ 'Uncommitted changes of Amended', 'second try' ]);
-    const marked = await m.markChangesSaved(copy.copyId, result.fingerprint, { holdUntilExpiry: true });
-    expect(marked.holdUntilExpiry).toBe(true);
+    const marked = await m.markChangesSaved(copy.copyId, result.fingerprint, { reclaimLast: true });
+    expect(marked.reclaimLast).toBe(true);
 
-    // Room is never made by reclaiming it early.
-    expect(await m.prepare({ taskId: 'other', key: 'k', repository: REPO, baseline: 'main' })).toEqual({ status: 'waiting_for_space', reason: 'copy_limit_reached' });
-    expect(existsSync(copy.directory)).toBe(true);
     clock += 6 * DAY;
     expect((await m.reclaimExpired()).length).toBe(0);
     clock += 2 * DAY;
     expect((await m.reclaimExpired()).map(entry => entry.reclaimed)).toEqual([ true ]);
     expect(existsSync(copy.directory)).toBe(false);
+  });
+
+  it('makes room with every other copy before one that holds discarded commits, but never waits for it', async () => {
+    const m = await openWith(2);
+    const prepare = async (taskId: string) => {
+      clock += 1000;
+      return m.prepare({ taskId, key: 'k', repository: REPO, baseline: 'main' });
+    };
+    const mark = async (taskId: string, reclaimLast: boolean) => {
+      const made = await prepare(taskId);
+      if (!('copy' in made)) throw new Error('expected a copy');
+      await m.markChangesSaved(made.copy.copyId, (await m.inspect(made.copy.copyId)).fingerprint, { reclaimLast });
+      return made.copy.directory;
+    };
+    const holding = await mark('holding', true);
+    const plain = await mark('plain', false);
+    expect(await prepare('third')).toMatchObject({ status: 'ready' });
+    expect([ existsSync(holding), existsSync(plain) ]).toEqual([ true, false ]);
+    expect(await prepare('fourth')).toMatchObject({ status: 'ready' });
+    expect(existsSync(holding)).toBe(false);
   });
 
   it('counts a commit dropped by a reset even when nothing else is left to save', async () => {

@@ -52,7 +52,7 @@ export type PrepareOutcome =
 
 export type FinalizeOutcome =
   | { status: 'none'; discarded?: number }
-  /** `discarded` counts commits the task replaced or dropped that the branch does not hold; the copy keeps them until its retention ends. */
+  /** `discarded` counts commits the task replaced or dropped that the branch does not hold; the copy keeps them until it is reclaimed. */
   | { status: 'saved'; branch: string; commit: string; discarded?: number }
   /** The changes could not be saved; the copy is kept. */
   | { status: 'unsaved'; reason: string };
@@ -219,7 +219,7 @@ export class RepositoryWork {
       const discarded = saved.discarded > 0 ? { discarded: saved.discarded } : {};
       const outcome: FinalizeOutcome = saved.saved ? { status: 'saved', branch: saved.branch, commit: saved.commit, ...discarded } : { status: 'none', ...discarded };
       await this.writeOutcome(copyId, outcome);
-      await this.copies.markChangesSaved(copyId, saved.fingerprint, { holdUntilExpiry: saved.discarded > 0 });
+      await this.copies.markChangesSaved(copyId, saved.fingerprint, { reclaimLast: saved.discarded > 0 });
       await this.options.fault?.('marked');
       this.release(copyId);
       return outcome;

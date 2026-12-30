@@ -28,7 +28,7 @@ const TRANSITIONS: Record<WorkCopyState, readonly WorkCopyState[]> = {
 const LEDGER_FIELDS = [
   'schemaVersion', 'copyId', 'taskId', 'key', 'repository', 'baseline', 'commit', 'state', 'directory', 'createdAt',
   'updatedAt', 'settledAt', 'savedFingerprint', 'failure', 'reclaiming', 'revision', 'reportedRevision', 'ignoredCount',
-  'retentionDays', 'holdUntilExpiry',
+  'retentionDays', 'reclaimLast',
 ] as const;
 
 /** The locally persisted registration of one managed copy. It is the only authority for what may be deleted. */
@@ -59,8 +59,8 @@ export interface WorkCopyRecord {
   ignoredCount?: number;
   /** The repository's retention when the copy was made; reclaiming after it needs no registration to still exist. */
   retentionDays?: number;
-  /** Holds commits the task discarded, which only a reflog still names: kept for the whole retention, never reclaimed early. */
-  holdUntilExpiry?: boolean;
+  /** Holds commits the task discarded, which only a reflog still names: when room is needed, every other copy is reclaimed first. */
+  reclaimLast?: boolean;
 }
 
 export interface WorkCopyStateReport {
@@ -276,7 +276,7 @@ export class ManagedWorkCopies {
       if (waiting) return waiting;
       const at = this.now();
       const base: WorkCopyRecord = existing
-        ? { ...existing, state: 'reclaimed' as const, failure: undefined, savedFingerprint: undefined, settledAt: undefined, reclaiming: undefined, ignoredCount: undefined, holdUntilExpiry: undefined }
+        ? { ...existing, state: 'reclaimed' as const, failure: undefined, savedFingerprint: undefined, settledAt: undefined, reclaiming: undefined, ignoredCount: undefined, reclaimLast: undefined }
         : {
           schemaVersion: 1, copyId, taskId: input.taskId, key: input.key, repository: input.repository, baseline: input.baseline,
           state: 'reclaimed', directory: path.join(this.root, 'copies', copyId), createdAt: at, updatedAt: at, revision: 0, reportedRevision: 0,
@@ -412,7 +412,7 @@ export class ManagedWorkCopies {
    * The caller has persisted the copy's changes as they were when `fingerprint` came from inspect(), taken before
    * saving. A copy that looks different now has changes made after that point, so the mark is refused.
    */
-  async markChangesSaved(copyId: string, fingerprint: string, options: { holdUntilExpiry?: boolean } = {}): Promise<WorkCopyRecord> {
+  async markChangesSaved(copyId: string, fingerprint: string, options: { reclaimLast?: boolean } = {}): Promise<WorkCopyRecord> {
     const record = await this.mustGet(copyId);
     this.requireTransition(record, 'changes_saved');
     const directory = await this.verifiedDirectory(record);
@@ -421,7 +421,7 @@ export class ManagedWorkCopies {
     if (current.fingerprint !== fingerprint) {
       throw new WorkCopyError('fingerprint_mismatch', 'The work copy changed after the saved changes were captured', copyId);
     }
-    return this.exclusive(() => this.commit({ ...record, savedFingerprint: fingerprint, settledAt: this.now(), ...(options.holdUntilExpiry && { holdUntilExpiry: true }) }, 'changes_saved'));
+    return this.exclusive(() => this.commit({ ...record, savedFingerprint: fingerprint, settledAt: this.now(), ...(options.reclaimLast && { reclaimLast: true }) }, 'changes_saved'));
   }
 
   async markFailed(copyId: string, failure: WorkCopyErrorCode = 'prepare_failed'): Promise<WorkCopyRecord> {
@@ -615,8 +615,8 @@ export class ManagedWorkCopies {
       const reason = count >= repository.maxCopies ? 'copy_limit_reached'
         : bytes + estimatedBytes > repository.maxDiskBytes ? 'disk_limit_reached' : undefined;
       if (!reason) return undefined;
-      const candidates = live.filter(record => (record.state === 'changes_saved' && !record.holdUntilExpiry) || record.state === 'failed')
-        .sort((left, right) => left.createdAt - right.createdAt);
+      const candidates = live.filter(record => record.state === 'changes_saved' || record.state === 'failed')
+        .sort((left, right) => Number(left.reclaimLast ?? false) - Number(right.reclaimLast ?? false) || left.createdAt - right.createdAt);
       let freed = false;
       for (const candidate of candidates) {
         if ((await this.reclaimLocked(candidate.copyId)).reclaimed) {
@@ -979,7 +979,7 @@ function parseRecord(text: string, copyId: string): WorkCopyRecord {
   }
   if (value.commit !== undefined && !COMMIT_PATTERN.test(String(value.commit))) throw new Error('Invalid work copy registration');
   if ((value.retentionDays !== undefined && !Number.isSafeInteger(value.retentionDays)) ||
-      (value.holdUntilExpiry !== undefined && typeof value.holdUntilExpiry !== 'boolean')) throw new Error('Invalid work copy registration');
+      (value.reclaimLast !== undefined && typeof value.reclaimLast !== 'boolean')) throw new Error('Invalid work copy registration');
   return value as unknown as WorkCopyRecord;
 }
 

@@ -592,7 +592,7 @@ function describeSaved(outcome: FinalizeOutcome): string {
   const head = outcome.status === 'saved'
     ? `Changes saved to branch ${outcome.branch} (commit ${outcome.commit}) in the repository.` : 'The task left no changes to save.';
   return lost === 0 ? head
-    : `${head}\n\n${lost} ${lost === 1 ? 'commit' : 'commits'} replaced or discarded by the task ${lost === 1 ? 'was' : 'were'} not saved to the branch; the work copy is kept on this device until its retention ends.`;
+    : `${head}\n\n${lost} ${lost === 1 ? 'commit' : 'commits'} replaced or discarded by the task ${lost === 1 ? 'was' : 'were'} not saved to the branch; the work copy is kept on this device until its retention ends or its space is needed.`;
 }
 
 function workspaceUri(value: string | undefined): string | undefined {

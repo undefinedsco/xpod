@@ -466,7 +466,7 @@ describe.skipIf(process.platform === 'win32')('tasks that name a repository', ()
     expect(text).toContain('1 commit replaced or discarded by the task was not saved to the branch; the work copy is kept on this device until its retention ends.');
     expect(text).not.toContain(fixture.root);
     expect(gitIn(source, 'log', '--format=%s', 'main..refs/heads/xpod/amends-a-commit').split('\n')).toEqual([ 'Uncommitted changes of Amends a commit', 'second try' ]);
-    expect(copyOf(id)).toMatchObject({ state: 'changes_saved', holdUntilExpiry: true });
+    expect(copyOf(id)).toMatchObject({ state: 'changes_saved', reclaimLast: true });
     expect(existsSync(copyOf(id).directory)).toBe(true);
   }, 120_000);
 
