@@ -33,7 +33,7 @@ export interface RepositoryCommandOptions extends ExecutorOptions {
 }
 
 export const repositoryUsage = [
-  'xpod worker repo add <directory> [--name <title>] [--harness claude|codex] [--revoke-harness <name>] [--routine read|work|default] [--max-copies <n>] [--max-disk <GiB>] [--retention-days <n>]',
+  'xpod worker repo add <directory> [--name <title>] [--harness claude|codex] [--revoke-harness <name>] [--max-copies <n>] [--max-disk <GiB>] [--retention-days <n>]',
   '                                 [--prepare -- <program> <arguments…>] [--adapter <path>] [--cli <path>] [--node <path>] [--model <id>] [--proxy <URL>]',
   '                                 Let tasks that name this repository work in managed copies of it on this machine.',
   '                                 The prepare command runs once in each new copy inside the system sandbox; it is never run through a shell.',
@@ -127,11 +127,10 @@ async function addRepository(root: string, requested: string, options: Repositor
     `  repository        ${resource}`,
     `  execution device  ${document.deviceId}`,
     `  harnesses         ${chosen.map(harness => `acp:${harness}`).join(', ')}`,
-    `  device limit      ${deviceLimit(routine)}`,
     ...(pinned?.prepareCommand ? [ `  prepare command   ${pinned.prepareCommand.join(' ')} (runs in the system sandbox, never through a shell)` ] : []),
     `  copies            at most ${entry.maxCopies} at once, ${(entry.maxDiskBytes / GIB).toFixed(1)} GiB, kept ${entry.retentionDays} days after their changes are saved`,
     'Tasks dispatched with --repository get their own copy; their changes are saved as a new branch xpod/<task> in this repository.',
-    ...(routine ? [ 'A device limit alone never skips a question. Tasks are asked unless a grant in your Pod also allows the same work for this repository.' ] : []),
+    WORK_COPY_NOTE,
   ].join('\n'));
 }
 
@@ -155,15 +154,13 @@ async function listRepositories(root: string): Promise<void> {
   print(repositories.map(entry => [
     entry.sourceDirectory,
     `  ${entry.resource}`,
-    `  harnesses ${(entry.harnesses ?? []).map(harness => `acp:${harness}`).join(', ') || 'none'}; device limit ${deviceLimit(entry.routine)}`,
+    `  harnesses ${(entry.harnesses ?? []).map(harness => `acp:${harness}`).join(', ') || 'none'}`,
     ...(entry.prepareCommand ? [ `  prepare ${entry.prepareCommand.join(' ')}` ] : []),
   ].join('\n')).join('\n'));
 }
 
-export function deviceLimit(routine: RoutineWorkspaceScope | undefined): string {
-  if (routine?.workspaceWrite) return 'at most reading, editing and testing in a copy; everything else is always asked';
-  return routine ? 'at most reading in a copy; everything else is always asked' : 'none, everything is asked';
-}
+/** What the owner agrees to by registering a repository. */
+export const WORK_COPY_NOTE = 'Nothing inside a copy is asked about. What reaches past it (network, installs, pushes, other paths) is asked, and you or your assistant answer.';
 
 type StoredRow = WorkCopyRepositoryDocument['repositories'][number];
 

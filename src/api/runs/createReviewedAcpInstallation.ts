@@ -19,8 +19,8 @@ import {
   dshAcpDescriptor, dshDependencyRoot, probeDshAcpCapability, type ReviewedDshAcpBundle,
 } from './DshAcpCapability';
 import { prepareDshRun } from './DshRunConfiguration';
-import { withRoutineWorkspaceApprovals, withWorkspaceRoots, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
-import { createPodGrantAuthority, grantTargets, POD_GRANT_CACHE_MS, type PodGrantStore } from './WorkerPodGrants';
+import { withRoutineWorkspaceApprovals, withWorkCopyAutonomy, withWorkspaceRoots, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
+import { createPodGrantAuthority, POD_GRANT_CACHE_MS, type PodGrantStore } from './WorkerPodGrants';
 import type { StoreContext } from '../chatkit/store';
 import { openNativeLoginSession, NativeLoginOwnerReviewRequiredError, type NativeRemoteLoginSpec } from './NativeLoginSession';
 import { readAcpSessionHistory } from './AcpSessionHistoryReader';
@@ -529,14 +529,17 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
           return {
             policy,
             nativeSession: { store, attempt: { attemptId, expectedPredecessor } },
-            // Routine work is answered directly only while the owner's declaration for this workspace
+            // In a copy made for this task nothing inside it is asked. In the owner's own directory
+            // routine work is answered directly only while the owner's declaration for this workspace
             // (the device ceiling) and a grant in the owner's Pod both allow it; everything else
             // still reaches the owner through the Run's bridge. The judgement sees the operation
             // and the task's target, never the executor.
-            permissionBridge: binding.permissionBridge && withRoutineWorkspaceApprovals(
-              withWorkspaceRoots(binding.permissionBridge, roots), roots, routine,
-              grantAuthority && ((actions, signal) => grantAuthority.authorize(
-                scope, { targets: grantTargets({ workspace: input.workspace, repository }), actions }, signal))),
+            permissionBridge: binding.permissionBridge && (repository
+              ? withWorkCopyAutonomy(withWorkspaceRoots(binding.permissionBridge, roots), roots)
+              : withRoutineWorkspaceApprovals(
+                withWorkspaceRoots(binding.permissionBridge, roots), roots, routine,
+                grantAuthority && ((actions, signal) => grantAuthority.authorize(
+                  scope, { targets: [ input.workspace ], actions }, signal)))),
           };
         },
       } }),

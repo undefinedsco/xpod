@@ -9,6 +9,7 @@ import {
   parseRoutineWorkspaceScope,
   ROUTINE_WORKSPACE_OPERATIONS,
   withRoutineWorkspaceApprovals,
+  withWorkCopyAutonomy,
   type RoutineWorkspaceRoots,
   type PodGrantCheck,
   type RoutineWorkspaceScope,
@@ -318,5 +319,39 @@ describe('tool call scope analysis', () => {
     expect(analyzeToolCallScope(bash('grep -R foo .'), roots).limits).toEqual([ 'link-escape' ]);
     expect(analyzeToolCallScope(bash('grep -R a . && grep -R b .'), roots).limits).toEqual([ 'link-escape' ]);
     expect(analyzeToolCallScope('not a tool call', roots)).toEqual({ decision: { routine: false }, limits: [ 'unrecognized' ] });
+  });
+});
+
+describe('a copy made for one task', () => {
+  const ask = async (toolCall: Record<string, unknown>, sandboxed = true) => {
+    const asked = vi.fn(async () => ({ outcome: 'cancelled' as const }));
+    const request: AcpPermissionRequest = {
+      sessionId: 's', requestId: 'r', toolCall, ...(sandboxed && { outerSandbox: true as const }), options: [ { optionId: 'yes', kind: 'allow_once', name: 'Allow' } ],
+    };
+    await withWorkCopyAutonomy({ requestPermission: asked }, roots, () => undefined).requestPermission(request, new AbortController().signal);
+    return asked.mock.calls.length === 1;
+  };
+  const run = (command: string) => ({ kind: 'execute', rawInput: { command } });
+
+  it.each([ 'bun run build', 'node scripts/x.js > out.txt', 'rm -rf dist', 'git commit -m "x"', 'for f in *; do echo $f; done',
+    '/bin/zsh -lc "bun run build && git status"', 'grep -rn curl src', 'git log --grep "npm install"' ])(
+    'runs a command without a question: %s', async command => {
+      expect(await ask(run(command))).toBe(false);
+    });
+
+  it.each([ 'curl https://example.com', 'bun install', 'npm install jsdom && npm test', 'git push origin main', 'cat ../outside/x',
+    '/bin/zsh -lc "curl -s https://example.com"', 'bash -c \'cd src; npm ci\'', 'echo $(curl -s x)', 'TOKEN=1 env curl x', 'ls | xargs wget', '/usr/bin/curl x',
+    'python3 -m pip install x', 'npm publish', 'gh pr merge 1', '/bin/zsh -lc \'git push\'' ])(
+    'passes on what reaches past the copy: %s', async command => {
+      expect(await ask(run(command))).toBe(true);
+    });
+
+  it('passes on anything without the outer sandbox, unknown tools and calls that do not say what they do', async () => {
+    expect(await ask(run('ls'), false)).toBe(true);
+    expect(await ask({ kind: 'fetch' })).toBe(true);
+    expect(await ask({ kind: 'execute', rawInput: {} })).toBe(true);
+    expect(await ask({ kind: 'edit', rawInput: { body: 'x' } })).toBe(true);
+    expect(await ask({ kind: 'edit', rawInput: { file_path: path.join(outside, 'x') } })).toBe(true);
+    expect(await ask({ kind: 'edit', rawInput: { file_path: path.join(roots.workspace, 'src/a.ts') } })).toBe(false);
   });
 });
