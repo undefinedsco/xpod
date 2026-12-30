@@ -638,3 +638,24 @@ it('keeps the full detail of an open native approval only on the device and remo
     rmSync(workspace, { recursive: true, force: true });
   }
 }, 30_000);
+
+it.each([false, true])('keeps the receipt only for a completed turn (error=%s)', async failed => {
+  const f = fixture();
+  f.options.resolveContext.mockResolvedValue(f.context);
+  f.start.mockImplementation(async function* (input) {
+    input.localExecution?.confirmTurnCompleted?.({ requestedModel: 'model-1', reportedModel: 'model-1',
+      nativeSessionId: 'native-current', confirmationMethod: 'session-state', adapter: 'acp-exact-model',
+      confirmedAt: Date.now() / 1_000 });
+    if (failed) yield { type: 'error', message: 'failed after observation' };
+  });
+  const device = await LocalAcpRunDevice.open(f.options);
+  try {
+    const accepted = device.accept(request, scope);
+    await vi.waitFor(() => expect(f.published).toHaveLength(2), { timeout: 6_000 });
+    const terminal = f.published[1];
+    expect(terminal.status).toBe(failed ? 'failed' : 'completed');
+    if (failed) expect(terminal.modelReceipt).toBeUndefined();
+    else expect(terminal.modelReceipt).toMatchObject({ runId: request.runId, attemptId: accepted.attemptId,
+      ...scope, workspace: request.projection.workspace, executor: 'claude', nativeSessionId: 'native-current' });
+  } finally { await device.close(); f.clean(); }
+});

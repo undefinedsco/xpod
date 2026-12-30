@@ -10,6 +10,7 @@ import {
 import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output';
 import {
   executeTaskExecutorsCommand,
+  executeTaskModelReceiptCommand,
   executeTaskRunCommand,
   type TaskAgentRole,
   type TaskTriggerKind,
@@ -487,6 +488,25 @@ const executorsCommand: CommandModule<object, TaskBaseArgs> = {
   },
 };
 
+const modelReceiptCommand: CommandModule<object, TaskBaseArgs & { runId: string; model?: string }> = {
+  command: 'model-receipt <runId>',
+  describe: 'Read persisted model evidence (executor protocol confirmation, not provider computation proof)',
+  builder: (yargs) => taskOptions<TaskBaseArgs & { runId: string; model?: string }>(yargs)
+    .positional('runId', { type: 'string', demandOption: true, description: 'Exact Run resource ID' })
+    .option('model', { type: 'string', description: 'Optional expected requested model; mismatch is an error' }),
+  handler: async (argv) => {
+    try {
+      const result = await executeTaskModelReceiptCommand(argv.runId, {
+        url: argv.url, podUrl: argv['pod-url'], expectedModel: argv.model,
+      });
+      if (argv.json) writeJsonResult(result, 'task_model_receipt');
+      else process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } catch (error) {
+      handleCliError(error, argv.json);
+    }
+  },
+};
+
 const runCommand: CommandModule<object, TaskRunArgs> = {
   command: 'run',
   describe: 'Create and start a device-bound task using your signed-in human session (POST /api/tasks + POST /api/tasks/run)',
@@ -596,6 +616,7 @@ export const taskCommand: CommandModule<object, TaskBaseArgs> = {
   builder: (yargs) =>
     (yargs
       .command(runCommand)
+      .command(modelReceiptCommand)
       .command(executorsCommand)
       .command(dispatchCommand)
       .command(cancelCommand)

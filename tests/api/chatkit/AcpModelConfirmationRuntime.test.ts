@@ -85,7 +85,10 @@ function open(options: { trusted?: boolean; protocol?: number; role?: SwarmWorke
 describe('runtime model confirmation wiring', () => {
   it('passes the internal launch decision into session confirmation', async () => {
     const { calls, result } = open({ trusted: true });
-    await expect(result).resolves.toEqual({ sessionId: 's' });
+    await expect(result).resolves.toMatchObject({ sessionId: 's', modelObservation: {
+      requestedModel: 'requested', reportedModel: 'requested[medium]', nativeSessionId: 's',
+      adapter: 'reviewed-codex-composite', confirmationMethod: 'session-state',
+    } });
     expect(calls.map(([method]) => method)).toEqual(['initialize', 'session/new']);
   });
   it('does not trust peer claims of reviewed identity', async () => {

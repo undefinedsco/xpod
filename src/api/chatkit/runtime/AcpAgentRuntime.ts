@@ -1,3 +1,4 @@
+import type { AcpModelObservation } from '../../runs/RunModelReceipt';
 import { NATIVE_LOGIN_OWNER_REVIEW_MESSAGE, NativeLoginOwnerReviewRequiredError } from '../../runs/NativeLoginSession';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
@@ -504,9 +505,11 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         yield event;
       }
       await runPromise;
+      const confirmedSession = sessionOwner?.store.read(sessionOwner.attempt.attemptId);
       if (requireNativeSession && promptCompleted && !controller.signal.aborted &&
-          sessionOwner?.store.read(sessionOwner.attempt.attemptId).status === 'current') {
-        input.localExecution?.confirmTurnCompleted?.();
+          confirmedSession?.status === 'current' && confirmedSession.binding.nativeSessionId === sessionId &&
+          confirmedSession.binding.sessionAttemptId === sessionOwner?.attempt.attemptId) {
+        input.localExecution?.confirmTurnCompleted?.(opened.modelObservation);
       }
     } catch (error: any) {
       // A caller abort during the handshake is a cancellation, not a failure.
@@ -562,7 +565,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       reviewedCodexModel?: boolean;
       swarmRole?: SwarmWorkerRole;
     },
-  ): Promise<{ sessionId: string; replay?: AcpSessionHistoryReplay }> {
+  ): Promise<{ sessionId: string; replay?: AcpSessionHistoryReplay; modelObservation?: AcpModelObservation }> {
     const { agentConfig, signal, previousSession, model, modelTier, swarmRole } = input;
     // One total budget for initialize + session/new (+ optional set_model/set_mode), not one per request.
     const handshake = acpHandshakeBudget(this.options.initTimeoutMs);
@@ -611,7 +614,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         // for live output of the new turn. The live turn keeps only replay
         // message ids: its history text is display-only and already dropped.
         replay?.replay.sealForLiveTurn();
-        await this.applySessionPreferences(runner, previousSession, loaded, {
+        const modelObservation = await this.applySessionPreferences(runner, previousSession, loaded, {
           requireModelConfirmation: input.requireModelConfirmation,
           reviewedCodexModel: input.reviewedCodexModel,
           requestedModel: model?.trim() || agentConfig?.model?.trim() || undefined,
@@ -620,7 +623,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
           signal,
           handshake,
         });
-        return { sessionId: previousSession, replay: replay?.replay };
+        return { sessionId: previousSession, replay: replay?.replay, modelObservation };
       } catch (error) {
         replay?.replay.fail();
         throw error;
@@ -639,7 +642,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     if (!newSession?.sessionId) {
       throw new Error('ACP session/new did not return sessionId');
     }
-    await this.applySessionPreferences(runner, newSession.sessionId, newSession, {
+    const modelObservation = await this.applySessionPreferences(runner, newSession.sessionId, newSession, {
       requireModelConfirmation: input.requireModelConfirmation,
       reviewedCodexModel: input.reviewedCodexModel,
       requestedModel: model?.trim() || agentConfig?.model?.trim() || undefined,
@@ -648,7 +651,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       signal,
       handshake,
     });
-    return { sessionId: newSession.sessionId };
+    return { sessionId: newSession.sessionId, modelObservation };
   }
 
   /**
@@ -669,7 +672,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       signal?: AbortSignal;
       handshake: ReturnType<typeof acpHandshakeBudget>;
     },
-  ): Promise<void> {
+  ): Promise<AcpModelObservation | undefined> {
     const { requestedModel, requestedTier, swarmRole, signal, handshake } = options;
 
     if (!options.requireModelConfirmation && (requestedModel || requestedTier)) {
@@ -740,7 +743,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     }
     if (options.requireModelConfirmation) {
       if (!requestedModel) throw new Error('Missing required ACP model');
-      await confirmAcpModel(runner, sessionId, session, requestedModel, modeChanged, signal, handshake, options.reviewedCodexModel);
+      return confirmAcpModel(runner, sessionId, session, requestedModel, modeChanged, signal, handshake, options.reviewedCodexModel);
     }
   }
 

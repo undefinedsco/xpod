@@ -35,6 +35,25 @@ describe('Run projection outbox', () => {
     return new RunProjectionOutbox(db, scope);
   }
 
+  it('retains receipt after restart and rejects same-version replacement', async () => {
+    const modelReceipt = { schemaVersion: 1 as const, requestedModel: 'model-1', reportedModel: 'model-1',
+      nativeSessionId: 'native-1', confirmationMethod: 'session-state' as const, adapter: 'acp-exact-model' as const,
+      confirmedAt: 102, lifecycle: 'turn-completed' as const, runId, attemptId: 'attempt-1', ...scope,
+      workspace: `${scope.podIri}work/`, executor: 'claude' };
+    const snapshot = { ...completed, modelReceipt };
+    let outbox = new RunProjectionOutbox(db, scope);
+    outbox.enqueue(snapshot);
+    outbox = reopen();
+    expect(() => outbox.enqueue({ ...snapshot, modelReceipt: { ...modelReceipt, nativeSessionId: 'other' } })).toThrow('another snapshot');
+    expect(() => outbox.enqueue({ ...completed, version: 4 })).toThrow('cannot be replaced or removed');
+    expect(() => outbox.reconcile(completed)).toThrow('cannot be replaced or removed');
+    await expect(outbox.syncNext(async () => { throw new Error('offline'); })).rejects.toThrow('offline');
+    outbox = reopen();
+    const apply = vi.fn(async (projection: RunProjection) => projection);
+    await outbox.syncNext(apply);
+    expect(apply).toHaveBeenCalledWith(snapshot);
+  });
+
   it('repairs a missing projection, then confirms the persisted pending prefix after restart', async () => {
     let outbox = new RunProjectionOutbox(db, scope);
     expect(outbox.enqueue(queued)).toBe(true);

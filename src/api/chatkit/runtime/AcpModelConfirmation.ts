@@ -1,3 +1,4 @@
+import type { AcpModelObservation } from '../../runs/RunModelReceipt';
 import { acpHandshakeRequest, type AcpHandshakeBudget } from './AcpHandshake';
 import type { AcpRunner } from './AcpRunner';
 
@@ -91,19 +92,25 @@ function exactChoices(selector: ModelSelector, current: string): boolean {
 
 /** Confirm the model selected by this ACP session before submitting managed work. */
 export async function confirmAcpModel(runner: AcpRunner, sessionId: string, state: AcpModelState,
-  model: string, modeChanged: boolean, signal: AbortSignal | undefined, budget: AcpHandshakeBudget, reviewedCodex = false): Promise<void> {
+  model: string, modeChanged: boolean, signal: AbortSignal | undefined, budget: AcpHandshakeBudget, reviewedCodex = false): Promise<AcpModelObservation> {
   if (state.sessionId !== undefined && state.sessionId !== sessionId) {
     throw new Error('ACP returned model state for a different session');
   }
+  const observation = (actual: AcpModelState, method: AcpModelObservation['confirmationMethod']): AcpModelObservation => ({
+    requestedModel: model, reportedModel: legacyCurrentModel(actual) ?? modelSelector(actual, reviewedCodex)!.currentValue!,
+    nativeSessionId: sessionId, confirmationMethod: method,
+    adapter: reviewedCodex && confirmsCodexComposite(actual, model) ? 'reviewed-codex-composite' : 'acp-exact-model',
+    confirmedAt: Date.now() / 1_000,
+  });
   const selector = modelSelector(state, reviewedCodex);
   const legacy = legacyCurrentModel(state);
   // A composite snapshot must remain complete after mode/model changes. Never
   // splice its old inventory into a later selector-only acknowledgement.
   const composite = reviewedCodex && legacy !== model;
-  if (composite && !modeChanged && confirmsCodexComposite(state, model)) return;
-  if (!composite && !selector && !modeChanged && legacy === model) return;
+  if (composite && !modeChanged && confirmsCodexComposite(state, model)) return observation(state, 'session-state');
+  if (!composite && !selector && !modeChanged && legacy === model) return observation(state, 'session-state');
   if (selector && offers(selector, model)) {
-    if (!composite && !modeChanged && selector.currentValue === model && (legacy === undefined || legacy === model)) return;
+    if (!composite && !modeChanged && selector.currentValue === model && (legacy === undefined || legacy === model)) return observation(state, 'session-state');
     const updated = await acpHandshakeRequest<AcpModelState>(runner, 'session/set_config_option', {
       sessionId, configId: selector.id, value: model,
     }, signal, budget);
@@ -113,7 +120,7 @@ export async function confirmAcpModel(runner: AcpRunner, sessionId: string, stat
       actual && actual.id === selector.id && actual.currentValue === model && offers(actual, model) &&
       ((composite || (reviewedCodex && updatedLegacy !== model))
         ? confirmsCodexComposite(updated, model)
-        : (updatedLegacy === undefined || updatedLegacy === model))) return;
+        : (updatedLegacy === undefined || updatedLegacy === model))) return observation(updated, 'set-config-option');
   }
   throw new Error('ACP session did not confirm the required model');
 }

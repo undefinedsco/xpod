@@ -1,3 +1,4 @@
+import { validateRunModelReceipt, type RunModelReceipt } from './RunModelReceipt';
 import { NativeLoginOwnerReviewRequiredError } from './NativeLoginSession';
 import { chmod, lstat, mkdir, open as openFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -563,6 +564,7 @@ export class LocalAcpRunDevice {
     const signal = this.controller.signal;
     const { requestId, runId, attemptId } = accepted;
     let outcome: RunRecordData['status'] = 'failed';
+    let modelReceipt: RunModelReceipt | undefined;
     let terminalFailureReason: AgentRuntimeFailureReason | undefined;
     let modelAccess: OpenRunModelAccess | undefined;
     let control: OpenSuperAgentControl | undefined;
@@ -639,7 +641,14 @@ export class LocalAcpRunDevice {
           },
           context, signal: active.controller.signal,
           localExecution: { scope: this.options.scope, requestId, attemptId,
-            confirmTurnCompleted: () => { completed = true; },
+            confirmTurnCompleted: observation => {
+              if (!this.isActive(active) || active.controller.signal.aborted) return;
+              if (observation) modelReceipt = validateRunModelReceipt({ ...observation, schemaVersion: 1,
+                lifecycle: 'turn-completed', runId, attemptId, ...this.options.scope,
+                workspace: accepted.seed.workspace, executor: runner.type,
+                ...(accepted.seed.task ? { taskId: accepted.seed.task } : {}) });
+              completed = true;
+            },
             ...(superAgentControl ? { superAgentControl } : {}),
             ...(modelAccess && { modelAccess: { baseUrl: modelAccess.baseUrl, token: modelAccess.token, model: modelAccess.model } }),
             ...(accepted.seed.continueFrom && { requiresExistingSession: true }), ...(permissionBridge && { permissionBridge }),
@@ -674,14 +683,16 @@ export class LocalAcpRunDevice {
       const status = active.stopped ? 'cancelled' : outcome;
       // A cancelled or completed Run never carries a sign-in cause; only the
       // exact failed attempt keeps the reason observed during its turn.
-      this.finish(accepted, status, status === 'failed' ? terminalFailureReason : undefined);
+      this.finish(accepted, status, status === 'failed' ? terminalFailureReason : undefined,
+        status === 'completed' ? modelReceipt : undefined);
     }
   }
 
   private finish(receipt: LocalRunDispatchReceipt, status: RunRecordData['status'],
-    failureReason?: AgentRuntimeFailureReason): void {
+    failureReason?: AgentRuntimeFailureReason, modelReceipt?: RunModelReceipt): void {
     this.dispatch.finishAcp(receipt, () => {
-      this.outbox.reconcileNativeStatusInTransaction({ runId: receipt.runId, status, updatedAt: Date.now() / 1_000 });
+      this.outbox.reconcileNativeStatusInTransaction({ runId: receipt.runId, status, updatedAt: Date.now() / 1_000,
+        ...(modelReceipt ? { modelReceipt } : {}) });
     }, failureReason);
   }
 }

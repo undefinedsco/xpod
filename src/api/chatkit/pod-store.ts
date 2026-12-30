@@ -264,6 +264,7 @@ const RUN_FINISHED_RETRY_MS = 10 * 60_000;
 const RUN_FINISHED_MIN_ATTEMPTS = 5;
 
 interface RunProjectionMarker {
+  snapshot?: RunProjection;
   version: number;
   digest: string;
   deviceId: string;
@@ -303,7 +304,14 @@ function validateRunProjectionMarker(marker: unknown): RunProjectionMarker {
       !validProjectionLabel(entry.deviceId) || !validProjectionLabel(entry.attemptId)) {
     throw new Error('Invalid Run projection marker');
   }
-  return { version: entry.version, digest: entry.digest, deviceId: entry.deviceId, attemptId: entry.attemptId };
+  const snapshot = entry.snapshot === undefined ? undefined : validateRunProjection(entry.snapshot);
+  if (snapshot && (!snapshot.modelReceipt || snapshot.version !== entry.version ||
+      snapshot.modelReceipt.deviceId !== entry.deviceId || snapshot.modelReceipt.attemptId !== entry.attemptId ||
+      createHash('sha256').update(JSON.stringify(snapshot)).digest('hex') !== entry.digest)) {
+    throw new Error('Invalid Run model receipt projection digest or binding');
+  }
+  return { version: entry.version, digest: entry.digest, deviceId: entry.deviceId, attemptId: entry.attemptId,
+    ...(snapshot ? { snapshot } : {}) };
 }
 
 /** The verified owner/Pod/device and exact accepted Run attempt for approval delivery. */
@@ -1377,12 +1385,20 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     const metadata = this.parseJsonObject(record.metadata);
     const acceptedMarker = metadata?.[RUN_PROJECTION_METADATA];
     const accepted = acceptedMarker === undefined ? undefined : validateRunProjectionMarker(acceptedMarker);
+    // Receipt snapshots carry millisecond timestamps in their digest. Keep the
+    // matching Run columns precise; legacy rows retain their existing seconds representation.
+    const projectionTimestamp = (value: string | Date | null | undefined): number | undefined => {
+      const legacy = this.isoToTimestamp(value);
+      return accepted?.snapshot && legacy !== undefined ? new Date(value!).getTime() / 1_000 : legacy;
+    };
     const pending = metadata?.[RUN_PENDING_DELIVERY_METADATA];
     const deliveryState = accepted ? 'accepted'
       : pending !== undefined && readPendingRunDelivery(JSON.stringify(pending)) ? 'pending' : undefined;
+    const task = this.toResourceRelation(Task, record.task, context);
     return {
       id: record.id || '',
-      task: this.toResourceRelation(Task, record.task, context),
+      task,
+      ...(accepted?.snapshot && task ? { taskIri: Task.buildIriForDatabase(context._cachedDb, task) } : {}),
       delivery: this.toResourceRelation(deliveryResource, record.delivery, context),
       trigger: record.trigger || undefined,
       input: record.input || undefined,
@@ -1392,6 +1408,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       deliveryState,
       executionDeviceId: accepted?.deviceId,
       executionAttemptId: accepted?.attemptId,
+      executionProjection: accepted,
       runner: record.runner || '',
       prompt: record.prompt || undefined,
       externalRunId: record.externalRunId || undefined,
@@ -1402,9 +1419,9 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       error: record.error || undefined,
       metadata,
       createdAt: this.isoToTimestamp(record.createdAt) ?? nowTimestamp(),
-      startedAt: this.isoToTimestamp(record.startedAt),
-      completedAt: this.isoToTimestamp(record.completedAt),
-      updatedAt: this.isoToTimestamp(record.updatedAt) ?? nowTimestamp(),
+      startedAt: projectionTimestamp(record.startedAt),
+      completedAt: projectionTimestamp(record.completedAt),
+      updatedAt: projectionTimestamp(record.updatedAt) ?? nowTimestamp(),
     };
   }
 
@@ -2633,6 +2650,24 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
         if (committed.deviceId !== binding.deviceId || committed.attemptId !== binding.attemptId) {
           throw new Error('Run projection is bound to another execution attempt');
         }
+        if (committed.snapshot?.modelReceipt && snapshot.version > committed.version &&
+            JSON.stringify(snapshot.modelReceipt) !== JSON.stringify(committed.snapshot.modelReceipt)) {
+          throw new Error('A completed Run model receipt cannot be replaced or removed');
+        }
+        const receipt = snapshot.modelReceipt;
+        if (receipt) {
+          const task = readRunRelation(quads, iri, Run.columns.task.options.predicate!);
+          const workspace = readRunRelation(quads, iri, Run.columns.workspace.options.predicate!);
+          const runner = resourceLiteral(quads, iri, Run.columns.runner.options.predicate!);
+          const nativeSession = resourceLiteral(quads, iri, Run.columns.externalRunId.options.predicate!);
+          if (receipt.webId !== binding.webId || receipt.podIri !== binding.podIri ||
+              receipt.deviceId !== binding.deviceId || receipt.attemptId !== binding.attemptId ||
+              receipt.workspace !== workspace || runner !== `acp:${receipt.executor}` ||
+              (receipt.taskId ? this.resolveDataResource(receipt.taskId, context) : undefined) !== task ||
+              (nativeSession !== undefined && nativeSession !== receipt.nativeSessionId)) {
+            throw new Error('Run model receipt is bound to another execution');
+          }
+        }
         const readAdmitted = (status: RunRecordData['status']) => {
           admitted = { status, runThread: undefined, runCreatedAt: undefined, delivery: undefined };
           if (!isTerminalProjection(status)) return;
@@ -2669,12 +2704,14 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
           result: { runId: snapshot.runId, version: snapshot.version },
           values: {
             status: merged.status, startedAt: this.timestampToIso(snapshot.startedAt ?? current.startedAt),
+            ...(receipt ? { externalRunId: receipt.nativeSessionId } : {}),
             completedAt: this.timestampToIso(merged.completedAt),
             updatedAt: this.timestampToIso(Math.max(current.updatedAt, snapshot.updatedAt)),
           },
           inline: {
             column: 'metadata', key: RUN_PROJECTION_METADATA,
-            value: { version: snapshot.version, digest, deviceId: binding.deviceId, attemptId: binding.attemptId },
+            value: { version: snapshot.version, digest, deviceId: binding.deviceId, attemptId: binding.attemptId,
+              ...(receipt ? { snapshot } : {}) },
           },
         };
       },
