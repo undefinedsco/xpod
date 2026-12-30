@@ -137,6 +137,7 @@ describe('runHostSessionContinueWorkerLoop', () => {
     expect(postedOutcomes[0].outcome.code).toBe('session_busy');
     expect(postedOutcomes[0].outcome.sessionStatus).toBe('active');
     expect(postedOutcomes[0].outcome.suggestion).toBe('fork_or_wait');
+    expect(postedOutcomes[0].outcome.capabilities).toEqual({ canTakeover: true, canFork: true });
   });
 
   it('enforces bounded concurrency across claimed jobs', async () => {

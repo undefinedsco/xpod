@@ -340,6 +340,7 @@ describe('Phase 3 cross-device host session continuation bridge', () => {
       status: 409,
       sessionStatus: 'active',
       suggestion: 'fork_or_wait',
+      capabilities: { canTakeover: true, canFork: true },
       message: 'Session file written 2s ago',
       harnessId: 'claude-code',
       mode: 'resume',
@@ -358,6 +359,7 @@ describe('Phase 3 cross-device host session continuation bridge', () => {
     expect(busyRes.json.error).toBe('session_busy');
     expect(busyRes.json.sessionStatus).toBe('active');
     expect(busyRes.json.suggestion).toBe('fork_or_wait');
+    expect(busyRes.json.capabilities).toEqual({ canTakeover: true, canFork: true });
     pod.broker.close();
   });
 
@@ -458,6 +460,12 @@ describe('Phase 3 cross-device host session continuation bridge', () => {
       broker: pod.broker,
     });
     const threadLocalId = await seedRemoteSession(pod.syncService, 'dev_slow', 'cc-slow-1');
+    const sessionUpdatedBefore = pod.store.getQuads(
+      null,
+      DataFactory.namedNode(sessionResource.columns.updatedAt.options.predicate!),
+      null,
+      null,
+    )[0]?.object.value;
     const continueHandler = routes.get('POST /api/host-sessions/:threadId/continue')!;
     const statusHandler = routes.get('GET /api/host-sessions/jobs/:jobId')!;
     const nextHandler = routes.get('GET /api/host-sessions/device/jobs/next')!;
@@ -552,11 +560,14 @@ describe('Phase 3 cross-device host session continuation bridge', () => {
     expect(finalStatus.json.job.result.replyText).toBe('Late completed answer');
     expect(finalStatus.json.job.result.messagesWritten).toBe(2);
 
-    // Verify Thread & Session updatedAt advanced
+    // Verify forked Thread created with updatedAt = expectedIso while original Thread remains untouched
     const expectedIso = new Date(fixedNow.getTime() + 1).toISOString();
+    expect(finalStatus.json.job.result.forkedThreadIri).toBeTruthy();
+    expect(finalStatus.json.job.result.forkedThreadIri).not.toBe(accepted.json.threadIri);
+    expect(finalStatus.json.job.result.sourceThreadIri).toBe(accepted.json.threadIri);
     expect(
       pod.store.getQuads(
-        DataFactory.namedNode(accepted.json.threadIri),
+        DataFactory.namedNode(finalStatus.json.job.result.forkedThreadIri),
         DataFactory.namedNode(threadResource.columns.updatedAt.options.predicate!),
         null,
         null,
@@ -564,12 +575,20 @@ describe('Phase 3 cross-device host session continuation bridge', () => {
     ).toBe(expectedIso);
     expect(
       pod.store.getQuads(
-        DataFactory.namedNode(finalStatus.json.job.result.sessionIri),
+        DataFactory.namedNode(accepted.json.threadIri),
+        DataFactory.namedNode(threadResource.columns.updatedAt.options.predicate!),
+        null,
+        null,
+      )[0]?.object.value,
+    ).toBe('2026-12-26T10:00:00.000Z');
+    expect(
+      pod.store.getQuads(
+        null,
         DataFactory.namedNode(sessionResource.columns.updatedAt.options.predicate!),
         null,
         null,
       )[0]?.object.value,
-    ).toBe(expectedIso);
+    ).toBe(sessionUpdatedBefore);
 
     pod.broker.close();
   });
@@ -717,11 +736,17 @@ describe('Phase 3 cross-device host session continuation bridge', () => {
       claimToken: busyClaim.claimToken,
       deviceId: 'dev_err',
       ownerWebId: ALICE_WEB_ID,
-      outcome: { ok: false, code: 'session_busy', message: 'busy now' },
+      outcome: {
+        ok: false,
+        code: 'session_busy',
+        message: 'busy now',
+        capabilities: { canTakeover: false, canFork: true },
+      },
     });
     const busyResp = await busyContinue;
     expect(busyResp.status).toBe(409);
     expect(busyResp.json.error).toBe('session_busy');
+    expect(busyResp.json.capabilities).toEqual({ canTakeover: false, canFork: true });
 
     // Test failed inline
     const failWaiter = pod.broker.waitForNextJob({ deviceId: 'dev_err', waitMs: 2_000 });

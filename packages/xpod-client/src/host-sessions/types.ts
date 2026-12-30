@@ -21,6 +21,8 @@ export interface HostHarnessSessionSummary {
   sourcePath: string;
   status: HostHarnessSessionStatus;
   resumable: boolean;
+  canTakeover?: boolean;
+  canFork?: boolean;
   executorId?: string;
   createdAt: string;
   updatedAt: string;
@@ -44,6 +46,8 @@ export interface HostHarnessSessionScanner {
   readonly id: string;
   readonly displayName: string;
   readonly resumable: boolean;
+  readonly canTakeover?: boolean;
+  readonly canFork?: boolean;
   readonly executorId?: string;
   scan(options: HostHarnessScanOptions): Promise<HostHarnessSessionSummary[]>;
 }
