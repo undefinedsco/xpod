@@ -310,7 +310,7 @@ test('runHostSessionSyncLoop defaults to metadata-only (withMessages: false) and
   listener!();
   await waiting;
   expect(Date.now() - started).toBeGreaterThanOrEqual(450);
-  expect(Date.now() - started).toBeLessThan(5_000);
+  expect(Date.now() - started < 5_000).toBe(true);
   trigger.close();
   expect(closed).toBe(true);
 });
