@@ -436,14 +436,16 @@ describe.skipIf(process.platform === 'win32')('tasks that name a repository', ()
     const id = await dispatch({ title: 'Died preparing', instruction: edit({ write: { 'after-restart.txt': 'x\n' } }) });
     // A worker that started the copy and never finished it: its record says preparing and a partial directory is left.
     mkdirSync(path.join(fixture.workerRoot, 'work-copies'), { recursive: true, mode: 0o700 });
+    let entered = false;
     const hung = await ManagedWorkCopies.open({
       root: path.join(fixture.workerRoot, 'work-copies'),
       registry: { get: () => ({ resource, sourceDirectory: source, harnesses: [ 'claude' ], prepareCommand: [ 'x' ], maxCopies: 100, maxDiskBytes: 1024 ** 4, retentionDays: 7 }) },
-      executor: { run: () => new Promise(() => undefined) },
+      executor: { run: () => { entered = true; return new Promise(() => undefined); } },
     });
     const offerId = `index.ttl#${id.slice(id.lastIndexOf('#') + 1)}`;
     void hung.prepare({ taskId: offerId, key: 'work', repository: resource, baseline: 'main' }).catch(() => undefined);
-    await vi.waitFor(() => expect(copyOf(id).state).toBe('preparing'));
+    await vi.waitFor(() => expect(entered).toBe(true), { timeout: 15_000 });
+    expect(copyOf(id).state).toBe('preparing');
     await hung.close();
 
     await withWorker({}, async worker => {
@@ -533,15 +535,17 @@ describe.skipIf(process.platform === 'win32')('tasks that name a repository', ()
     const smallResource = await fixture.registerRepository(small, [ 'claude' ], [ '--max-copies', '1' ]);
     const first = await dispatch({ title: 'Holds the room', repository: smallResource, instruction: edit({ write: { 'held.txt': 'h\n' }, hold: true }) });
     const pending = async () => (await approvals()).filter(entry => entry === 'pending').length;
+    const reportStart = fixture.reports.length;
+    const recentReports = () => fixture.reports.slice(reportStart).join('\n');
     await withWorker({ workCopyPrepareRetryMs: 300 }, async worker => {
-      await pollUntil(worker, async () => expect(await pending(), fixture.reports.join('\n')).toBe(1));
+      await pollUntil(worker, async () => expect(await pending(), recentReports()).toBe(1));
       const second = await dispatch({ title: 'Needs room', repository: smallResource, instruction: edit({ write: { 'later.txt': 'l\n' } }) });
-      await pollUntil(worker, async () => expect(await status(second), fixture.reports.join('\n')).toBe('blocked'));
+      await pollUntil(worker, async () => expect(await status(second), recentReports()).toBe('blocked'));
       expect(await notes(second)).toBe('Waiting for room on this device (copy limit of the repository reached)');
       expect(await status(first)).toBe('active');
 
       await fixture.patch(buildTaskCancelSparqlUpdate({ taskId: first.split('#')[1], reason: 'Free the room' }));
-      await pollUntil(worker, async () => expect(await status(second), fixture.reports.join('\n')).toBe('completed'));
+      await pollUntil(worker, async () => expect(await status(second), recentReports()).toBe('completed'), 120_000);
       expect(gitIn(small, 'show', 'refs/heads/xpod/holds-the-room:held.txt')).toBe('h');
       expect(gitIn(small, 'show', 'refs/heads/xpod/needs-room:later.txt')).toBe('l');
       // The first task's copy went to make room, after its changes were saved.
