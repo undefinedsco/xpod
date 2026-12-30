@@ -73,6 +73,53 @@ describe('PodMatrixStore shared Pod contract', () => {
     await expect(store.joinRoom('#missing:example.test', context)).rejects.toMatchObject({ errcode: 'M_NOT_FOUND' });
   });
 
+  it('reads room invite snapshot in a single timeline pass', async () => {
+    const { store, context, db } = matrixHarness();
+    const bob = { ...context, webId: 'https://bob.example/profile/card#me' };
+    const bobId = (await store.getAccount(bob)).userId;
+    const ownerId = (await store.getAccount(context)).userId;
+    const room = await store.createRoom({
+      name: 'Snapshot Room',
+      invite: [bobId],
+      initial_state: [
+        {
+          type: 'co.undefineds.agents',
+          state_key: '',
+          content: {
+            agents: [{
+              agent: 'https://pod.example/a1',
+              executor: 'https://pod.example/exec',
+              workspace: 'https://pod.example/ws/',
+              allowedActors: [context.webId],
+              handoffTo: [],
+            }],
+          },
+        },
+      ],
+    }, context);
+    await store.joinRoom(room.roomId, bob);
+    const selectSpy = vi.spyOn(db, 'select');
+
+    const snapshot = await store.getRoomInviteSnapshot(room.roomId, context);
+    expect(snapshot).toEqual({
+      creatorUserId: ownerId,
+      isOwner: true,
+      roomName: 'Snapshot Room',
+      memberCount: 2,
+      superAgentCount: 1,
+    });
+    expect(selectSpy).toHaveBeenCalledTimes(1);
+
+    const bobSnapshot = await store.getRoomInviteSnapshot(room.roomId, bob);
+    expect(bobSnapshot.isOwner).toBe(false);
+
+    const carol = { ...context, webId: 'https://carol.example/profile/card#me' };
+    await expect(store.getRoomInviteSnapshot(room.roomId, carol)).rejects.toMatchObject({
+      status: 403,
+      errcode: 'M_FORBIDDEN',
+    });
+  });
+
   it.each(['m.room.create', 'm.room.member', 'm.room.encryption'])('rejects unsupported initial %s state without writing a partial room', async (type) => {
     const { store, context, rows } = matrixHarness();
     await expect(store.createRoom({ initial_state: [{ type, content: {} }] }, context)).rejects.toThrow('Unsupported initial state event');

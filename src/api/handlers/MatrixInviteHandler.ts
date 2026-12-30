@@ -74,18 +74,43 @@ export function registerMatrixInviteRoutes(server: ApiServer, options: MatrixInv
         allowSuperAgentJoin?: unknown;
         joinMode?: unknown;
         creatorDisplayName?: unknown;
+        roomName?: unknown;
       }>(request);
-
-      await assertRoomOwner(store, roomId, context);
-
-      const roomName = await readRoomName(store, roomId, context);
-      const { memberCount, superAgentCount } = await readRoomCounts(store, roomId, context);
 
       const expiresInSeconds = parseOptionalExpiresInSeconds(body?.expiresInSeconds);
       const maxUses = parseOptionalMaxUses(body?.maxUses);
       const allowSuperAgentJoin = parseOptionalBoolean(body?.allowSuperAgentJoin, 'allowSuperAgentJoin') ?? true;
       const joinMode = parseOptionalJoinMode(body?.joinMode);
       const creatorDisplayName = parseOptionalDisplayName(body?.creatorDisplayName);
+      const fallbackRoomName = parseOptionalDisplayName(body?.roomName, 'Room name');
+
+      let roomName: string | undefined;
+      let memberCount = 1;
+      let superAgentCount = 0;
+      if (typeof store.getRoomInviteSnapshot === 'function') {
+        const snapshot = await store.getRoomInviteSnapshot(roomId, context);
+        if (snapshot.isOwner === false) {
+          throw new MatrixError(403, 'M_FORBIDDEN', 'Room owner authority is required');
+        }
+        if (snapshot.isOwner === undefined && typeof snapshot.creatorUserId === 'string') {
+          const account = await store.getAccount(context);
+          if (snapshot.creatorUserId !== account.userId) {
+            throw new MatrixError(403, 'M_FORBIDDEN', 'Room owner authority is required');
+          }
+        }
+        roomName = snapshot.roomName?.trim() || fallbackRoomName;
+        memberCount = Math.max(1, snapshot.memberCount);
+        superAgentCount = Math.max(0, snapshot.superAgentCount);
+      } else {
+        await assertRoomOwner(store, roomId, context);
+        const [stateRoomName, counts] = await Promise.all([
+          readRoomName(store, roomId, context),
+          readRoomCounts(store, roomId, context),
+        ]);
+        roomName = stateRoomName ?? fallbackRoomName;
+        memberCount = counts.memberCount;
+        superAgentCount = counts.superAgentCount;
+      }
 
       const storage = context.roomStorage ?? context.podUrl;
       if (!storage) {
@@ -283,7 +308,7 @@ export function registerMatrixInviteRoutes(server: ApiServer, options: MatrixInv
         superAgentRedemptionStatus = agentResult.redemption.status;
       }
 
-      if (status === 'joined' && previousStatus !== 'joined') {
+      if (status === 'joined' && previousStatus !== 'joined' && context.webId !== invite.creatorWebId) {
         await inviteStore.updateRoomCounts(
           invite.storage,
           invite.roomId,
@@ -364,7 +389,7 @@ function parseBringSuperAgent(value: unknown): {
   agentUri: string;
   displayName?: string;
 } | undefined {
-  if (value === undefined || value === null) return undefined;
+  if (value === undefined || value === null || value === false) return undefined;
   if (typeof value !== 'object' || Array.isArray(value)) {
     throw new MatrixError(400, 'M_BAD_JSON', 'bringSuperAgent must be an object');
   }
@@ -426,15 +451,15 @@ function parseOptionalBoolean(value: unknown, field: string): boolean | undefine
   return value;
 }
 
-function parseOptionalDisplayName(value: unknown): string | undefined {
+function parseOptionalDisplayName(value: unknown, field = 'Display name'): string | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'string') {
-    throw new MatrixError(400, 'M_BAD_JSON', 'Display name must be a string');
+    throw new MatrixError(400, 'M_BAD_JSON', `${field} must be a string`);
   }
   const trimmed = value.trim();
   if (!trimmed) return undefined;
   if (trimmed.length > 80) {
-    throw new MatrixError(400, 'M_BAD_JSON', 'Display name must be at most 80 characters');
+    throw new MatrixError(400, 'M_BAD_JSON', `${field} must be at most 80 characters`);
   }
   return trimmed;
 }
