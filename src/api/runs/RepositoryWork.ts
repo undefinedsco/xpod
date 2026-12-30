@@ -78,10 +78,6 @@ const REASONS: Record<WorkCopyErrorCode, string> = {
   unsaved_refs: 'The work copy holds a stash or commits that no single branch contains',
 };
 
-export function describeWorkCopyError(error: unknown): string {
-  return error instanceof WorkCopyError ? REASONS[error.code] : 'The work copy could not be handled';
-}
-
 /** What a registered repository adds to the review: the copy a task may work in right now. */
 export interface ManagedWorkspace {
   workdir: string;
@@ -143,10 +139,6 @@ export class RepositoryWork {
     return this.live.get(resource);
   }
 
-  public hasRepositories(): boolean {
-    return this.live.size() > 0;
-  }
-
   /** The harnesses the owner allows for at least one repository: their executors must run even without a directory approval. */
   public harnesses(): string[] {
     return this.live.harnesses();
@@ -198,10 +190,6 @@ export class RepositoryWork {
   /** Keeps a copy from being reclaimed while its task may still use it. */
   public hold(copyId: string): void {
     if (!this.holds.has(copyId)) this.holds.set(copyId, this.copies.beginUse(copyId));
-  }
-
-  public isHeld(copyId: string): boolean {
-    return this.holds.has(copyId);
   }
 
   /**
@@ -263,10 +251,6 @@ export class RepositoryWork {
     }
   }
 
-  public async list(): Promise<WorkCopyRecord[]> {
-    return this.copies.list();
-  }
-
   public async close(): Promise<void> {
     for (const release of this.holds.values()) release();
     this.holds.clear();
@@ -312,10 +296,6 @@ class LiveRepositories implements WorkCopyRepositoryLookup {
 
   public get(resource: string): RegisteredRepository | undefined {
     return this.current.get(resource);
-  }
-
-  public size(): number {
-    return this.current.list().length;
   }
 
   public harnesses(): string[] {

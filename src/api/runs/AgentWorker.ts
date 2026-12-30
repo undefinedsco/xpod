@@ -18,7 +18,7 @@ import { LocalStorageLock, LocalStorageLockBusyError } from './PiDurableStorageL
 import { extractAcpWorkerTaskPolicy } from './LocalAcpRunDevice';
 import { PodDocumentChanges } from './PodDocumentChanges';
 import {
-  describeWorkCopyError, isCopyWorkspace, RepositoryWork, type FinalizeOutcome, type PrepareOutcome, type RepositoryWorkStep,
+  isCopyWorkspace, RepositoryWork, type FinalizeOutcome, type PrepareOutcome, type RepositoryWorkStep,
 } from './RepositoryWork';
 import { WorkCopyPodStore } from './WorkCopyPodStore';
 import { WorkCopyRepositoryRegistry } from './WorkCopyRepositoryRegistry';
