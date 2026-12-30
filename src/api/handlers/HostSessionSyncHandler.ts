@@ -98,11 +98,18 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
   }
   if (obj.ok === false) {
     if (obj.code === 'session_busy') {
+      const rawCaps = obj.capabilities && typeof obj.capabilities === 'object' && !Array.isArray(obj.capabilities)
+        ? obj.capabilities as Record<string, unknown>
+        : undefined;
+      const capabilities = rawCaps && typeof rawCaps.canTakeover === 'boolean' && typeof rawCaps.canFork === 'boolean'
+        ? { canTakeover: rawCaps.canTakeover, canFork: rawCaps.canFork }
+        : undefined;
       return {
         ok: false,
         code: 'session_busy',
         sessionStatus: 'active',
         suggestion: 'fork_or_wait',
+        ...(capabilities ? { capabilities } : {}),
         ...(typeof obj.message === 'string' ? { message: obj.message } : {}),
       };
     }

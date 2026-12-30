@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { AgentWorkerAnnouncement } from './AgentWorkerAnnouncement';
+import { AgentWorkerAnnouncement, resolveDefaultDeviceLabel } from './AgentWorkerAnnouncement';
 import {
   AGENT_WORKER_GRANT_VERSION, agentWorkerCredentialRef, createAgentWorkerPodAccess, type AgentWorkerLogin,
 } from './AgentWorkerPodAccess';
@@ -289,10 +289,11 @@ export class AgentWorker {
         return extractAcpWorkerTaskPolicy(task?.metadata);
       },
     });
+    const deviceLabel = resolveDefaultDeviceLabel();
     this.started.clear();
     this.opened = {
       openedAt: Date.now(), review, fingerprint, scope, installation, devices, approvedWorkspaces: loaded.taskWorkspaces,
-      announcement: new AgentWorkerAnnouncement({ podIri: scope.podIri, deviceId: scope.deviceId, podFetch: this.podFetch }),
+      announcement: new AgentWorkerAnnouncement({ podIri: scope.podIri, deviceId: scope.deviceId, deviceLabel, podFetch: this.podFetch }),
       tasks: new TaskService({
         store: this.store, bindExecutionDevice: devices.bindTaskExecution,
         resolveScheduledDevice: devices.resolveScheduledDevice.bind(devices),

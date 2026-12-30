@@ -178,6 +178,45 @@ describe('direct SPARQL PATCH resource capabilities', () => {
     expect(f.fallbackRun).not.toHaveBeenCalled();
   });
 
+  it('serializes Turtle once per direct PATCH and reuses it for text indexing', async () => {
+    const ttl = { path: `${root}alice/messages.ttl` };
+    const identifiers = new ClusterIdentifierStrategy({ baseUrl: root });
+    const auxiliary = new ComposedAuxiliaryStrategy(new SuffixAuxiliaryIdentifierStrategy('.meta'));
+    const insertedQuad = quad(namedNode(`${ttl.path}#m1`), namedNode(name), literal('hello'), namedNode(ttl.path));
+    const prepare = vi.fn(async () => ({
+      graphs: [{ graphIri: ttl.path, sourceUri: ttl.path, deletes: [], inserts: [insertedQuad] }],
+    }));
+    const indexTextSource = vi.fn(async (_source: unknown, _text: string) => undefined);
+    const writeRdfSourceDocument = vi.fn(async () => undefined);
+    const structured = Object.assign(new InMemoryDataAccessor(identifiers), {
+      prepareSparqlUpdate: prepare,
+      writeRdfSourceDocument,
+      deleteRdfSourceDocument: vi.fn(async () => undefined),
+      indexTextSource,
+      deleteTextSource: vi.fn(async () => 0),
+    });
+    const files = new InMemoryDataAccessor(identifiers);
+    const mix = new MixDataAccessor(structured, files, false, false, files, true);
+    const serializeSpy = vi.spyOn(mix as unknown as {
+      serializeQuadsForLocalFile: (id: { path: string }, quads: Quad[]) => Promise<string>;
+    }, 'serializeQuadsForLocalFile');
+    const store = new SparqlUpdateResourceStore({
+      accessor: mix,
+      identifierStrategy: identifiers,
+      auxiliaryStrategy: auxiliary,
+      metadataStrategy: auxiliary,
+      localFirstRdfRepresentationResolver: { resolve: async () => undefined },
+    });
+
+    await store.modifyResource(ttl, await patch(`INSERT DATA { <${ttl.path}#m1> <${name}> "hello" . }`, ttl));
+
+    expect(serializeSpy).toHaveBeenCalledTimes(1);
+    expect(writeRdfSourceDocument).toHaveBeenCalledTimes(1);
+    expect(indexTextSource).toHaveBeenCalledTimes(1);
+    const serialized = await serializeSpy.mock.results[0]!.value;
+    expect(indexTextSource.mock.calls[0]![1]).toBe(serialized);
+  });
+
   it('preserves the standard CSS patcher syntax and unsupported-operation errors', async () => {
     const f = fixture();
     await f.initialize();
