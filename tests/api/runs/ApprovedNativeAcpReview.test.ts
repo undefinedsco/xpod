@@ -68,6 +68,16 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     expect(await approved.resolveContext(f.scope, signal)).toBeUndefined();
   }));
 
+  it('hands the owner Pod grant source to the installation and never invents one', () => withReview(async f => {
+    await f.write();
+    expect(await f.load()).not.toHaveProperty('podGrants');
+    const podGrants = { listAutonomyGrants: vi.fn(async () => []) };
+    const approved = (await loadApprovedNativeAcpReview({
+      storageRoot: path.dirname(f.filename), deviceId: f.scope.deviceId, taskCredentials: { forRef: f.forRef }, resolvePod: f.resolvePod, podGrants,
+    }))!;
+    expect(approved.podGrants).toBe(podGrants);
+  }));
+
   it('carries the owner routine scope of one workspace and refuses an unknown or widening declaration', () => withReview(async f => {
     const routine = { workspaceWrite: true, readCommands: [ 'ls', 'git' ], testCommands: [ 'vitest run' ], superagentControl: true };
     const withRoutine = (value: unknown) => ({

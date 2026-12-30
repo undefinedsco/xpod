@@ -638,5 +638,12 @@ async function createConfiguredNativeAcp(
       taskCredentials: createTaskCredentialSource({ store, issuer }),
     });
   }
-  return review && createReviewedAcpInstallation({ ...review, storageRoot: nativeAcpRuntimeRoot(root) });
+  // The owner's Pod grants are read through the store that serves this device's Runs, resolved when
+  // the first grant is read: a managed installation's store only exists once its authority is open.
+  const podGrants: NonNullable<typeof review>['podGrants'] = {
+    listAutonomyGrants: (context, options) => (
+      container.resolve('managedDeviceTaskStore', { allowUnregistered: true }) ?? container.resolve('chatKitStore')
+    ).listAutonomyGrants(context, options),
+  };
+  return review && createReviewedAcpInstallation({ ...review, podGrants: review.podGrants ?? podGrants, storageRoot: nativeAcpRuntimeRoot(root) });
 }

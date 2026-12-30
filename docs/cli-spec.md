@@ -26,6 +26,9 @@ xpod auth status|login|logout|whoami
 xpod server start|stop|status|health|logs
 xpod server config get|set|list
 
+xpod worker [allow|remove|status|repo add|repo remove|repo list]
+xpod task dispatch|cancel|run|executors
+
 xpod rdf ...
 xpod obj ...
 xpod secret ...
@@ -536,6 +539,43 @@ xpod logs   -> xpod server logs
 
 Top-level `xpod config` should not mean Pod, AI, or model configuration. If it
 is retained for compatibility, it may only alias `xpod server config`.
+
+## Device Workers And Task Dispatch
+
+`xpod worker` runs on a device that has no local Xpod service. It takes tasks the
+owner offered through their Pod and runs them with the device's own, reviewed
+agent executors. It is the device owner's tool, not a Pod resource command.
+
+```text
+xpod worker [--no-sync-sessions]
+xpod worker allow <directory> [--executor claude|codex] [--account <name>] [--workspace <IRI>] [--model <id>] [--routine read|work|default] ...
+xpod worker remove <directory>
+xpod worker status
+xpod worker repo add <directory> [--name <title>] [--harness claude|codex] [--revoke-harness <name>]
+                     [--routine read|work|default] [--max-copies <n>] [--max-disk <GiB>] [--retention-days <n>]
+                     [--prepare -- <program> <arguments...>] [--no-prepare]
+xpod worker repo remove <directory|repository IRI>
+xpod worker repo list
+
+xpod task dispatch --instruction <text> --execution-device <id> [--runner acp:claude]
+                   ( --workspace <IRI> | --repository <IRI> [--base <branch-or-commit>] )
+                   [--title <text>] [--model <id>] [--owned-path <path>]...
+```
+
+- `worker allow` approves one fixed directory. `worker repo add` registers a git
+  repository instead: tasks that name it get their own managed copy, and their
+  changes come back as a new branch `xpod/<task title>` in the registered
+  repository. Registration is device-local (paths, harnesses, device limit,
+  prepare command, limits); only the shared repository resource is written to the
+  Pod. See [module distribution](module-distribution.md#不运行本机服务只接任务xpod-worker).
+- `task dispatch` writes the task into the owner's own Pod with the owner's login.
+  `--repository` replaces `--workspace`: giving both is an error. Because
+  `Task.workspace` is required by the shared model, a repository task carries the
+  repository IRI there; no local path is ever written into a task. `--base` needs
+  `--repository`. Inside a Run the same command goes through the invocation proxy
+  with an invocation token, which does not carry `--repository` or `--base`.
+- `--prepare` takes everything after `--` as a program and its arguments. It is
+  never passed through a shell and it runs only inside the system sandbox.
 
 ## Non-Goals
 

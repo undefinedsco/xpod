@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WorkerAction } from '@undefineds.co/models';
 import { PATH_FALLBACK, type AgentProcessPolicy } from '../../../src/api/runs/AgentProcessSupervisor';
 import type { AgentRuntimeEvent } from '../../../src/api/runs/AgentRuntimeTypes';
 import { createReviewedAcpInstallation, type ReviewedAcpExecutor } from '../../../src/api/runs/createReviewedAcpInstallation';
@@ -35,7 +36,7 @@ describe.skipIf(process.platform === 'win32')('ACP Run launch policy', () => {
   /** Runs one turn and returns the policies launched for it, without the installation probe. */
   async function launchTurn(localExecution: Partial<NonNullable<RunExecutionInput['localExecution']>>,
     patch: Partial<ReviewedAcpExecutor> = {}, prompt = 'hello',
-    workspace: { routine?: RoutineWorkspaceScope; uncertified?: boolean } = {},
+    workspace: { routine?: RoutineWorkspaceScope; uncertified?: boolean; podGrants?: unknown[] } = {},
   ): Promise<{ policies: AgentProcessPolicy[]; events: AgentRuntimeEvent[] }> {
     const workdir = path.join(root, 'workspace');
     fs.mkdirSync(workdir, { recursive: true });
@@ -48,6 +49,7 @@ describe.skipIf(process.platform === 'win32')('ACP Run launch policy', () => {
     const installed = await createReviewedAcpInstallation({
       storageRoot: path.join(root, 'private'), executors: [{ ...reviewedClaudeFixture(root).reviewed, ...patch }],
       resolveWorkspace: async () => ({ workdir, ...(workspace.routine && { routine: workspace.routine }) }), resolveContext: async () => context, supervisor: { launch },
+      ...(workspace.podGrants && { podGrants: { listAutonomyGrants: async () => workspace.podGrants! } }),
     });
     try {
       expect(installed.registry.hasProbedRuntime('claude')).toBe(true);
@@ -117,29 +119,40 @@ describe.skipIf(process.platform === 'win32')('ACP Run launch policy', () => {
     expect(new Set(homes).size).toBe(2);
   });
 
-  it('answers only declared routine commands in a certified sandbox and asks the owner for everything else', async () => {
+  it('answers only declared routine commands in a certified sandbox with a Pod grant and asks the owner for everything else', async () => {
     const requestPermission = vi.fn(async (_request: AcpPermissionRequest) => ({ outcome: 'cancelled' as const }));
     const permissionBridge = { requestPermission };
     const effect = path.join(root, 'workspace', 'fixture-approval-effect');
     const routine = parseRoutineWorkspaceScope({ readCommands: [ 'git' ] });
+    const podGrants = [ {
+      iri: `${scope.podIri}settings/autonomy/grants/read.ttl`, target: `${scope.podIri}work/`, action: WorkerAction.READ,
+      effect: 'allow', decisionBy: scope.webId, decisionRole: 'human', riskCeiling: 'low', revokedAt: null,
+    } ];
     const turn = (attemptId: string, command: string, workspace: Parameters<typeof launchTurn>[3]) =>
       launchTurn({ permissionBridge, attemptId }, {}, `fixture-request-command:${command}`, workspace);
 
-    // Nothing is answered without the owner's declaration.
+    // Nothing is answered without the owner's declaration, with or without a Pod grant.
     await turn('attempt-1', 'git status --short', {});
-    expect(requestPermission).toHaveBeenCalledTimes(1);
+    await turn('attempt-1b', 'git status --short', { podGrants });
+    expect(requestPermission).toHaveBeenCalledTimes(2);
     expect(fs.existsSync(effect)).toBe(false);
 
-    await turn('attempt-2', 'git status --short', { routine });
-    expect(requestPermission).toHaveBeenCalledTimes(1);
+    // The declaration is only a ceiling: without a grant in the owner's Pod the owner is still asked.
+    await turn('attempt-2a', 'git status --short', { routine });
+    await turn('attempt-2b', 'git status --short', { routine, podGrants: [] });
+    expect(requestPermission).toHaveBeenCalledTimes(4);
+    expect(fs.existsSync(effect)).toBe(false);
+
+    await turn('attempt-2', 'git status --short', { routine, podGrants });
+    expect(requestPermission).toHaveBeenCalledTimes(4);
     expect(fs.readFileSync(effect, 'utf8')).toBe('approved once');
     fs.rmSync(effect);
 
-    await turn('attempt-3', 'git push origin HEAD', { routine });
-    await turn('attempt-4', 'git status --short', { routine, uncertified: true });
-    expect(requestPermission).toHaveBeenCalledTimes(3);
+    await turn('attempt-3', 'git push origin HEAD', { routine, podGrants });
+    await turn('attempt-4', 'git status --short', { routine, podGrants, uncertified: true });
+    expect(requestPermission).toHaveBeenCalledTimes(6);
     expect(requestPermission.mock.calls.map(([ request ]) => request.outerSandbox))
-      .toEqual([ true, true, undefined ]);
+      .toEqual([ true, true, true, true, true, undefined ]);
     expect(fs.existsSync(effect)).toBe(false);
   });
 

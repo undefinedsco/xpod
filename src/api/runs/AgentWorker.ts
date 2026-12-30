@@ -1,8 +1,15 @@
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { AgentWorkerAnnouncement, resolveDefaultDeviceLabel } from './AgentWorkerAnnouncement';
+import {
+  AGENT_WORKER_GRANT_VERSION, agentWorkerCredentialRef, createAgentWorkerPodAccess, type AgentWorkerLogin,
+} from './AgentWorkerPodAccess';
 import { cancelRun } from './RunCancellation';
-import { loadApprovedNativeAcpReview, readNativeAcpReviewDocument, type NativeAcpReviewDocument } from './ApprovedNativeAcpReview';
-import type { AgentProcessSupervisor } from './AgentProcessSupervisor';
+import {
+  loadApprovedNativeAcpReview, readNativeAcpReviewDocument, type ManagedWorkspaceResolver, type NativeAcpReviewDocument,
+} from './ApprovedNativeAcpReview';
+import { AgentProcessSupervisor } from './AgentProcessSupervisor';
 import { parseRunnerReference } from './AgentRuntimeTypes';
 import { readExecutorReply, type ReplyUnavailable } from './AgentWorkerReply';
 import { createReviewedAcpInstallation, nativeAcpRuntimeRoot } from './createReviewedAcpInstallation';
@@ -10,33 +17,27 @@ import { InstalledAcpDevices, nativeAcpDeviceStorageRoot, type LocalAcpInstallat
 import { LocalStorageLock, LocalStorageLockBusyError } from './PiDurableStorageLock';
 import { extractAcpWorkerTaskPolicy } from './LocalAcpRunDevice';
 import { PodDocumentChanges } from './PodDocumentChanges';
+import {
+  isCopyWorkspace, RepositoryWork, type FinalizeOutcome, type PrepareOutcome, type RepositoryWorkStep,
+} from './RepositoryWork';
+import { WorkCopyPodStore } from './WorkCopyPodStore';
+import { WorkCopyRepositoryRegistry } from './WorkCopyRepositoryRegistry';
 import type { RunProjectionScope } from './RunProjectionOutbox';
-import { OwnerPodAccess, type TaskCredentialSource } from '../ai-gateway/pod/OwnerPodAccess';
+import type { TaskCredentialSource } from '../ai-gateway/pod/OwnerPodAccess';
 import { normalizeVerifiedPodRoot, type PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
-import { SolidSessionFactory } from '../auth/SolidSessionFactory';
 import { PodChatKitStore } from '../chatkit/pod-store';
 import type { StoreContext } from '../chatkit/store';
 import { TaskStatus } from '../tasks/schema';
 import { generateTaskResourceId, hasEndedTaskStatus, taskExecutionDevice, type TaskRecordData } from '../tasks/store';
 import { TaskAuthBindingService } from '../tasks/TaskAuthBinding';
-import { TASK_CREDENTIAL_REF_PREFIX } from '../tasks/TaskCredentialStore';
 import { TaskService } from '../tasks/TaskService';
 
-/** The login's grant is not rotated in place: another login is another binding. */
-export const AGENT_WORKER_GRANT_VERSION = 1;
-/** How many times the executor's reply is read before the task is settled without it. */
-export const REPLY_READ_ATTEMPTS = 3;
+export { AGENT_WORKER_GRANT_VERSION, agentWorkerCredentialRef, type AgentWorkerLogin };
 const EXECUTOR_RETRY_MS = 60_000;
 /** Longer than one pass of the device restoring its scopes, so two reads never fall into the same pass. */
 const REPLY_RETRY_MS = 20_000;
-
-/** The owner's existing CLI login. Its secret is read again for every use and is never stored by the worker. */
-export interface AgentWorkerLogin {
-  issuer: string;
-  webId: string;
-  podIri: string;
-  readCredential(): { clientId: string; clientSecret: string } | undefined;
-}
+/** How many times the executor's reply is read before the task is settled without it. */
+export const REPLY_READ_ATTEMPTS = 3;
 
 export interface AgentWorkerOptions {
   /** Private directory holding the approval file and this worker's own state. */
@@ -48,7 +49,27 @@ export interface AgentWorkerOptions {
   executorRetryMs?: number;
   /** Least pause between two reads of a finished execution's reply. */
   replyRetryMs?: number;
+  /** Starts the prepare commands and git checks of work copies; the system sandbox when absent. */
+  workCopySupervisor?: Pick<AgentProcessSupervisor, 'launch'> & Partial<Pick<AgentProcessSupervisor, 'getCapability'>>;
+  /** How often saved copies are reclaimed and state reports are retried. */
+  workCopyMaintenanceMs?: number;
+  /** Test seam: the fetch the state of copies is written to the Pod with; the worker's own login when absent. */
+  workCopyPodFetch?: () => Promise<typeof fetch | undefined>;
+  /** Least pause before a copy that could not be made is tried again. */
+  workCopyPrepareRetryMs?: number;
+  /** Least pause before the changes of a copy are saved again after saving failed. */
+  workCopySaveRetryMs?: number;
+  /** Test seams for the clock of the work copy retention and for crashes between the steps of one copy. */
+  workCopyNow?: () => number;
+  workCopyFault?: (step: RepositoryWorkStep) => void | Promise<void>;
 }
+
+/** How often copies that have been saved long enough are reclaimed, and failed state reports are sent again. */
+const COPY_MAINTENANCE_MS = 5 * 60_000;
+/** Least pause before the changes of a copy are saved again after saving failed. */
+const SAVE_RETRY_MS = 60_000;
+/** Least pause before a copy that could not be made (no room, a missing baseline) is tried again. */
+const PREPARE_RETRY_MS = 30_000;
 
 interface OpenedDevices {
   openedAt: number;
@@ -60,10 +81,6 @@ interface OpenedDevices {
   tasks: TaskService;
   approvedWorkspaces: NonNullable<LocalAcpInstallation['taskWorkspaces']>;
   announcement: AgentWorkerAnnouncement;
-}
-
-export function agentWorkerCredentialRef(login: Pick<AgentWorkerLogin, 'issuer' | 'webId'>): string {
-  return TASK_CREDENTIAL_REF_PREFIX + createHash('sha256').update(`${login.issuer}\0${login.webId}`).digest('hex').slice(0, 32);
 }
 
 /** The device-side Task created for one offer. The same offer always names the same Task, so taking it twice cannot run it twice. */
@@ -93,30 +110,22 @@ export class AgentWorker {
   /** Reads of a finished execution's reply that could not be completed yet, by offer. */
   private readonly replyReads = new Map<string, { count: number; at: number }>();
   private opened?: OpenedDevices;
+  private repositoryWork?: Promise<RepositoryWork>;
+  private workLookup: Promise<unknown> = Promise.resolve();
+  /** Copies being made in the background, by offer: a long prepare command must not hold up every other task. */
+  private readonly preparations = new Map<string, { outcome?: PrepareOutcome | Error }>();
+  private readonly prepareRetries = new Map<string, number>();
+  private readonly saveFailures = new Map<string, { at: number; outcome: FinalizeOutcome }>();
+  private lastMaintenance = 0;
 
   private constructor(private readonly options: AgentWorkerOptions, private readonly lock: LocalStorageLock) {
     const { login } = options;
-    const podIri = normalizeVerifiedPodRoot(login.podIri);
-    const credentialRef = agentWorkerCredentialRef(login);
-    const lease = (webId: string) => {
-      const credential = webId === login.webId ? login.readCredential() : undefined;
-      return credential && { ...credential, credentialRef, version: AGENT_WORKER_GRANT_VERSION };
-    };
-    this.taskCredentials = {
-      activeFor: async ownerWebId => lease(ownerWebId),
-      forRef: async ({ credentialRef: requested, ownerWebId, version }) =>
-        requested === credentialRef && (version === undefined || version === AGENT_WORKER_GRANT_VERSION) ? lease(ownerWebId) : undefined,
-    };
-    this.resolvePod = async (webId, requested) =>
-      webId === login.webId && (requested === undefined || normalizeVerifiedPodRoot(requested) === podIri) ? podIri : undefined;
-    const podAccess = new OwnerPodAccess({
-      sessions: new SolidSessionFactory({ tokenEndpoint: new URL('.oidc/token', login.issuer).href, publicBaseUrl: login.issuer }),
-      taskCredentials: this.taskCredentials,
-    });
-    this.store = new PodChatKitStore({ podAccess, podBaseUrlResolver: this.resolvePod });
-    this.podFetch = () => podAccess.getPodFetch(login.webId, {
-      podBaseUrl: podIri, taskCredential: { credentialRef, version: AGENT_WORKER_GRANT_VERSION },
-    });
+    const access = createAgentWorkerPodAccess(login);
+    const podIri = access.podIri;
+    this.taskCredentials = access.taskCredentials;
+    this.resolvePod = access.resolvePod;
+    this.store = new PodChatKitStore({ podAccess: access.podAccess, podBaseUrlResolver: this.resolvePod });
+    this.podFetch = access.podFetch;
     this.taskChanges = new PodDocumentChanges({
       topic: new URL('.data/task/index.ttl', podIri).href, podFetch: this.podFetch,
     });
@@ -144,6 +153,7 @@ export class AgentWorker {
     try {
       await this.taskChanges.close();
       await this.opened?.devices.close();
+      await (await this.repositoryWork?.catch(() => undefined))?.close();
     } finally {
       await this.lock.release();
     }
@@ -164,6 +174,7 @@ export class AgentWorker {
     await this.announce(opened);
     const listed = await this.store.listTasks({}, context);
     const statuses = new Map(listed.map(task => [ taskFragment(task.id), task.status ]));
+    const titles = new Map(listed.map(task => [ taskFragment(task.id), task.title ]));
     const offers: TaskRecordData[] = [];
     let busy = false;
     for (const { id, status } of listed) {
@@ -196,6 +207,49 @@ export class AgentWorker {
         this.reportOnce(`error:${offer.id}`, `${offer.title ?? offer.id}: ${messageOf(error)}. Trying again.`);
       }
     }
+    try {
+      await this.maintainCopies(opened, statuses, titles);
+      this.reported.delete('copies');
+    } catch (error) {
+      this.reportOnce('copies', `Work copies could not be looked after: ${messageOf(error)}. Trying again.`);
+    }
+  }
+
+  /**
+   * The copies of tasks whose offer no one reconciles any more (cancelled, or deleted) are saved and marked like
+   * the others, and saved copies past their retention are reclaimed. Both can be repeated after an interruption.
+   */
+  private async maintainCopies(opened: OpenedDevices, statuses: Map<string, string>, titles: Map<string, string | undefined>): Promise<void> {
+    const work = await this.repositoryWorkFor(opened.scope.deviceId, opened.scope.podIri);
+    if (!work) return;
+    await work.refresh();
+    for (const copy of await work.readyCopies()) {
+      const offerStatus = statuses.get(taskFragment(copy.taskId));
+      if (offerStatus !== undefined && !hasEndedTaskStatus(offerStatus)) continue;
+      const executionStatus = statuses.get(taskFragment(generateTaskResourceId(`task_${offeredTaskExecutionKey(copy.taskId, opened.scope.deviceId)}`)));
+      // A run that is still stopping keeps its copy; so does a copy that is only being prepared.
+      if ((executionStatus !== undefined && !hasEndedTaskStatus(executionStatus)) || this.preparations.has(copy.taskId)) continue;
+      const outcome = await this.saveCopy(work, copy.taskId, titles.get(taskFragment(copy.taskId)));
+      if (outcome.status === 'unsaved') {
+        this.reportOnce(`save:${copy.copyId}`, `${titles.get(taskFragment(copy.taskId)) ?? copy.taskId}: changes were not saved: ${outcome.reason}. The work copy is kept on this device.`);
+      } else {
+        this.reported.delete(`save:${copy.copyId}`);
+      }
+    }
+    if (Date.now() - this.lastMaintenance >= (this.options.workCopyMaintenanceMs ?? COPY_MAINTENANCE_MS)) {
+      this.lastMaintenance = Date.now();
+      await work.maintain();
+    }
+  }
+
+  /** Saves a copy's changes; after a failure it waits before trying again, so a broken copy does not keep git busy. */
+  private async saveCopy(work: RepositoryWork, taskId: string, title: string | undefined): Promise<FinalizeOutcome> {
+    const failed = this.saveFailures.get(taskId);
+    if (failed && Date.now() - failed.at < (this.options.workCopySaveRetryMs ?? SAVE_RETRY_MS)) return failed.outcome;
+    const outcome = await work.finalize({ taskId, title });
+    if (outcome.status === 'unsaved') this.saveFailures.set(taskId, { at: Date.now(), outcome });
+    else this.saveFailures.delete(taskId);
+    return outcome;
   }
 
   private async openDevices(): Promise<void> {
@@ -204,11 +258,20 @@ export class AgentWorker {
     const review = fingerprint === undefined ? undefined : JSON.parse(fingerprint) as NativeAcpReviewDocument;
     const approved = review?.scopes.find(scope => scope.webId === login.webId &&
       normalizeVerifiedPodRoot(scope.podIri) === normalizeVerifiedPodRoot(login.podIri));
-    if (!review || fingerprint === undefined || !approved?.workspaces.length) {
+    const repositories = review ? (await WorkCopyRepositoryRegistry.load(root, review.deviceId)).list() : [];
+    if (!review || fingerprint === undefined || !approved || (!approved.workspaces.length && repositories.length === 0)) {
       throw new Error('No directory is approved for this login. Run: xpod worker allow <directory>');
     }
+    const podIri = normalizeVerifiedPodRoot(login.podIri);
+    // Work copies are made on demand; nothing exists on disk for a device that registered no repository.
+    const managedWorkspaces: ManagedWorkspaceResolver = {
+      resolve: async input => isCopyWorkspace(podIri, input.workspace)
+        ? (await this.repositoryWorkFor(review.deviceId, podIri))?.resolve(input) : undefined,
+      harnesses: async () => (await this.repositoryWorkFor(review.deviceId, podIri))?.harnesses() ?? [],
+    };
     const loaded = await loadApprovedNativeAcpReview({
       storageRoot: root, deviceId: review.deviceId, resolvePod: this.resolvePod, taskCredentials: this.taskCredentials,
+      podGrants: this.store, managedWorkspaces,
     });
     if (!loaded?.taskWorkspaces) throw new Error('The approval file could not be read');
     const installation = await createReviewedAcpInstallation({
@@ -243,6 +306,29 @@ export class AgentWorker {
       else this.reportOnce(`executor:${id}`, `${executor.runner} cannot start${executor.reason ? `: ${executor.reason.code}` : ''}`);
     }
     devices.start();
+  }
+
+  /** The repository work of this device, started the first time a repository is registered or a copy already exists. */
+  private repositoryWorkFor(deviceId: string, podIri: string): Promise<RepositoryWork | undefined> {
+    const lookup = this.workLookup.then(() => this.openRepositoryWork(deviceId, podIri));
+    this.workLookup = lookup.then(() => undefined, () => undefined);
+    return lookup;
+  }
+
+  private async openRepositoryWork(deviceId: string, podIri: string): Promise<RepositoryWork | undefined> {
+    if (this.repositoryWork) return this.repositoryWork;
+    const { root, login } = this.options;
+    const registered = (await WorkCopyRepositoryRegistry.load(root, deviceId)).list().length > 0;
+    if (!registered && !existsSync(path.join(root, 'work-copies', 'ledger'))) return undefined;
+    const opening = RepositoryWork.open({
+      root, deviceId, podIri, report: message => this.options.report(message),
+      supervisor: this.options.workCopySupervisor ?? new AgentProcessSupervisor(),
+      podStore: new WorkCopyPodStore({ webId: login.webId, podUrl: podIri, fetch: this.options.workCopyPodFetch ?? this.podFetch }, deviceId),
+      now: this.options.workCopyNow, fault: this.options.workCopyFault,
+    });
+    this.repositoryWork = opening;
+    opening.catch(() => { this.repositoryWork = undefined; });
+    return opening;
   }
 
   private unavailableExecutors({ installation, review }: OpenedDevices) {
@@ -293,7 +379,18 @@ export class AgentWorker {
       const previous = this.replyReads.get(offer.id);
       // A poll woken early by a Pod change must not use up the attempts.
       if (previous && Date.now() - previous.at < (this.options.replyRetryMs ?? REPLY_RETRY_MS)) return;
-      const { notes, unavailable } = await this.describeResult(executionId, status, opened, context);
+      // What the task did is saved before its result is final, so a result never claims work that was lost.
+      let saved: FinalizeOutcome | undefined;
+      if (offer.repository) {
+        const work = await this.repositoryWorkFor(scope.deviceId, scope.podIri);
+        saved = work && await this.saveCopy(work, offer.id, offer.title);
+        if (saved?.status === 'unsaved') {
+          return this.blockOffer(offer, `Changes were not saved: ${saved.reason}. The work copy is kept on this device.`, context);
+        }
+      }
+      const result = await this.describeResult(executionId, status, opened, context);
+      const notes = saved ? [ result.notes, describeSaved(saved) ].join('\n\n') : result.notes;
+      const { unavailable } = result;
       const reads = (previous?.count ?? 0) + 1;
       if (unavailable?.retryable && reads < REPLY_READ_ATTEMPTS) {
         // The task stays active, so a later poll reads again without running anything twice.
@@ -316,6 +413,7 @@ export class AgentWorker {
       this.reportOnce(`wait:${offer.id}`, `${label} is waiting for ${unfinished.join(', ')}`);
       return;
     }
+    if (offer.repository) return this.startRepositoryOffer(offer, opened, executionId, key, context);
     const target = await this.approvedTarget(offer, opened);
     if (typeof target === 'string') {
       // The owner may just have approved it; the changed file is loaded once running work ends.
@@ -368,12 +466,95 @@ export class AgentWorker {
     if (!target) {
       return `${typeof requested === 'string' ? `${requested} in ` : ''}${offer.workspace} is not approved on this device`;
     }
+    return this.unapprovedModel(offer, target.runner, opened) ?? target;
+  }
+
+  /** Why the model the task asks for is not the one the owner approved for this runner, if it is not. */
+  private unapprovedModel(offer: TaskRecordData, runner: string, opened: OpenedDevices): string | undefined {
     const model = offer.metadata?.model;
-    const approvedModel = opened.review.executors.find(({ id }) => target.runner === `acp:${id}`)?.model;
+    const approvedModel = opened.review.executors.find(({ id }) => runner === `acp:${id}`)?.model;
     if (typeof model === 'string' && model !== approvedModel) {
       return `Model ${model} is not approved on this device${approvedModel ? `; it runs ${approvedModel}` : ''}`;
     }
-    return target;
+    return undefined;
+  }
+
+  /**
+   * A task that names a repository: the device checks its own registration, makes a copy in the background, and
+   * runs the task there. The workspace of the run is the copy's, never anything the task wrote.
+   */
+  private async startRepositoryOffer(offer: TaskRecordData, opened: OpenedDevices, executionId: string, key: string,
+    context: StoreContext): Promise<void> {
+    const { scope, review } = opened;
+    const label = offer.title ?? offer.id;
+    const work = await this.repositoryWorkFor(scope.deviceId, scope.podIri);
+    const repository = work?.repository(offer.repository ?? '');
+    if (!work || !repository) {
+      return this.blockOffer(offer, 'This repository is not registered on this device. Run: xpod worker repo add <directory>', context);
+    }
+    await work.refresh();
+    const requested = offer.metadata?.runner;
+    const allowed = repository.harnesses.map(harness => `acp:${harness}`)
+      .filter(runner => review.executors.some(({ id }) => runner === `acp:${id}`));
+    const runnerName = typeof requested === 'string' ? requested
+      : allowed.find(candidate => {
+        const reference = parseRunnerReference(candidate);
+        return reference?.protocol === 'acp' && reference.type !== 'pi' && opened.installation.registry.hasProbedRuntime(reference.type);
+      }) ?? allowed[0];
+    if (!runnerName || !repository.harnesses.some(harness => runnerName === `acp:${harness}`)) {
+      return this.blockOffer(offer, `${runnerName ?? 'This runner'} is not allowed for this repository on this device`, context);
+    }
+    const runner = parseRunnerReference(runnerName);
+    if (!allowed.includes(runnerName) || runner?.protocol !== 'acp' || runner.type === 'pi' || !opened.installation.registry.hasProbedRuntime(runner.type)) {
+      return this.blockOffer(offer, `${runnerName} cannot start on this device`, context);
+    }
+    const wrongModel = this.unapprovedModel(offer, runnerName, opened);
+    if (wrongModel) return this.blockOffer(offer, wrongModel, context);
+
+    const preparation = this.preparations.get(offer.id);
+    if (!preparation) {
+      const retryAt = this.prepareRetries.get(offer.id);
+      if (retryAt !== undefined && Date.now() < retryAt) return;
+      this.prepareRetries.delete(offer.id);
+      const started: { outcome?: PrepareOutcome | Error } = {};
+      this.preparations.set(offer.id, started);
+      void work.prepare({ taskId: offer.id, repository: offer.repository!, baseRef: offer.baseRef, runner: runnerName })
+        .then(outcome => { started.outcome = outcome; }, (error: unknown) => { started.outcome = error instanceof Error ? error : new Error(String(error)); });
+      this.reportOnce(`prepare:${offer.id}`, `${label}: preparing a copy of the repository`);
+      return;
+    }
+    const outcome = preparation.outcome;
+    if (!outcome) return;
+    this.preparations.delete(offer.id);
+    if (outcome instanceof Error) throw outcome;
+    if (outcome.status !== 'ready') {
+      // A later pass prepares again: the owner may have freed room or fixed the repository.
+      this.reported.delete(`prepare:${offer.id}`);
+      this.prepareRetries.set(offer.id, Date.now() + (this.options.workCopyPrepareRetryMs ?? PREPARE_RETRY_MS));
+      return this.blockOffer(offer, outcome.reason, context);
+    }
+    const agent = await opened.devices.managedTaskAgent(context, scope.deviceId);
+    if (!agent) throw new Error('The login no longer opens this Pod');
+    // This write is also the last check that the offer was not cancelled meanwhile.
+    if (!await this.store.settleOfferedTask(offer.id, {
+      status: TaskStatus.ACTIVE, notes: `Running on ${review.deviceId} as ${executionId}`,
+    }, context)) return;
+    const policy = extractAcpWorkerTaskPolicy(offer.metadata);
+    await opened.tasks.createTask({
+      prompt: offeredPrompt(offer), ...(offer.title && { title: offer.title }),
+      workspace: outcome.workspace, runner: runnerName, agentRole: 'worker', parentTaskId: offer.id,
+      executionDeviceId: scope.deviceId, idempotencyKey: key, ...agent.binding,
+      ...(policy ? {
+        metadata: {
+          ...(policy.model ? { model: policy.model } : {}),
+          ...(policy.modelTier ? { modelTier: policy.modelTier } : {}),
+          ...(policy.swarmRole ? { swarmRole: policy.swarmRole } : {}),
+          ...(policy.ownedPaths?.length ? { ownedPaths: policy.ownedPaths } : {}),
+        },
+      } : {}),
+    }, agent.context);
+    this.started.add(offer.id);
+    this.options.report(`${label}: started in a copy of the repository`);
   }
 
   /** The owner's own record of the outcome. The conversation itself stays with the agent on this device. */
@@ -403,6 +584,16 @@ function offeredPrompt(offer: TaskRecordData): string {
     ...(ownedPaths.length > 0 ? [ `Only change these paths:\n${ownedPaths.map(entry => `- ${entry}`).join('\n')}` ] : []),
     ...(contextRefs.length > 0 ? [ `Related context:\n${contextRefs.map(entry => `- ${entry}`).join('\n')}` ] : []),
   ].join('\n\n');
+}
+
+/** What the owner reads in the task result about the changes of a copy. No local path is ever named. */
+function describeSaved(outcome: FinalizeOutcome): string {
+  if (outcome.status === 'unsaved') return `Changes were not saved: ${outcome.reason}.`;
+  const lost = outcome.discarded ?? 0;
+  const head = outcome.status === 'saved'
+    ? `Changes saved to branch ${outcome.branch} (commit ${outcome.commit}) in the repository.` : 'The task left no changes to save.';
+  return lost === 0 ? head
+    : `${head}\n\n${lost} ${lost === 1 ? 'commit' : 'commits'} replaced or discarded by the task ${lost === 1 ? 'was' : 'were'} not saved to the branch; the work copy is kept on this device until its retention ends or its space is needed.`;
 }
 
 function workspaceUri(value: string | undefined): string | undefined {
