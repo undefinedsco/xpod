@@ -4,7 +4,9 @@ import {
   OWNER_PERMISSION_WAIT_MS, type AcpPermissionBridge, type AcpPermissionOutcome, type AcpPermissionRequest,
 } from '../chatkit/runtime/AcpAgentRuntime';
 import type { ApprovalDetailStore } from './ApprovalDetailStore';
+import type { ApprovalJudge } from './ApprovalJudge';
 import { buildApprovalDetail } from './ApprovalRequestDetail';
+import { DelegatedApproval } from './DelegatedApproval';
 import type { LocalPendingApproval } from './PiDurableToolRecovery';
 import type { RunApprovalSource } from './RunApprovalDelivery';
 
@@ -38,9 +40,15 @@ interface AgentPermissionOptions {
    * the request is open. Without it the owner sees the fixed Pod wording only.
    */
   detail?: { runId: string; store: Pick<ApprovalDetailStore, 'put' | 'delete'> };
+  /** The owner's assistant, which decides a request the owner leaves to it. Without it only the owner answers. */
+  assistant?: { judge: ApprovalJudge; goal: string };
 }
 
-/** Delivers explicit owner decisions only to the ACP prompt that requested them. */
+/**
+ * Delivers a decision only to the ACP prompt that requested it: the owner's own,
+ * read from the Pod, or the assistant's, which only this device makes. A decision
+ * in the Pod that names anybody but the owner is never taken as an answer.
+ */
 export function createAgentPermissionBridge(options: AgentPermissionOptions): AcpPermissionBridge {
   const { attemptId, deviceSignal, pollMs = POLL_MS } = options;
   // By approval ID: a turn that resumes after a sign-in restarts its request numbers.
@@ -63,6 +71,15 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
       const approval = pendingApproval(request, attemptId, options.target, createdAt, approvalMs, detailStore !== undefined);
       if (++pending === 1) options.setWaiting(true);
       let published = false;
+      let delegated: DelegatedApproval | undefined;
+      // Ends the assistant's judging together with the request.
+      const settled = new AbortController();
+      const answer = (outcome: 'approved' | 'rejected'): AcpPermissionOutcome => {
+        awaitingWrite.set(request, approval.approvalId);
+        // ACP: a refusal is a selected reject option so the agent can tell it from a cancelled
+        // turn. `cancelled` is only for turn cancellation, expiry and requests offering no reject.
+        return outcome === 'approved' ? { outcome: 'selected', optionId: allow[0].optionId } : rejectionOutcome(request);
+      };
       try {
         while (!signal.aborted) {
           try {
@@ -85,11 +102,14 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
               if (decision && !signal.aborted && Date.now() < approval.expiresAt) {
                 if (decision.outcome === 'expired' || decision.decidedAt === undefined ||
                     decision.decidedAt < createdAt || decision.decidedAt >= approval.expiresAt) return CANCELLED;
-                awaitingWrite.set(request, approval.approvalId);
-                if (decision.outcome === 'approved') return { outcome: 'selected', optionId: allow[0].optionId };
-                // ACP: a refusal is a selected reject option so the agent can tell it from a cancelled
-                // turn. `cancelled` is only for turn cancellation, expiry and requests offering no reject.
-                return rejectionOutcome(request);
+                return answer(decision.outcome);
+              }
+              if (options.assistant && source.delegation) {
+                delegated ??= new DelegatedApproval({ ...options.assistant, approvalId: approval.approvalId, request,
+                  signal: AbortSignal.any([ signal, settled.signal ]) });
+                const decided = await delegated.step(source.delegation, signal);
+                // Written already, so it is the answer even if the prompt's time ends now.
+                if (decided) return answer(decided);
               }
             }
           } catch {
@@ -103,6 +123,7 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
         // nobody decided, so this stays `cancelled` rather than reading as an owner refusal.
         return CANCELLED;
       } finally {
+        settled.abort();
         // Decided, expired or cancelled: the private detail ends with the request.
         if (detailStore) {
           try {
