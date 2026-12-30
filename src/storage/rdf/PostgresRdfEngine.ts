@@ -2018,9 +2018,8 @@ export class PostgresRdfEngine implements RdfEngineLike {
         const scopedDictionary = new PostgresRdfTermDictionary(tx);
         const sourceId = await this.upsertSource(source, tx);
         await this.markDirtySource(tx, source, 'upsert');
-        const replacedRows = await this.quadRowsForSource(sourceId, tx);
         await tx.exec('DELETE FROM rdf_quads WHERE source_file_id = $1', [sourceId]);
-        const insertedRows = await this.insertQuads(tx, scopedDictionary, quads, sourceId, null);
+        await this.insertQuads(tx, scopedDictionary, quads, sourceId, null);
         await this.bumpFactsDataVersion(tx);
         if (accessCacheInvalidation) {
           await this.invalidateAccessControlQueryCaches(tx, accessCacheInvalidation);
